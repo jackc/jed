@@ -310,6 +310,18 @@ fn run() -> Result<(), EngineError> {
             "COMMIT_EVENTS" => {
                 Ok(std::mem::take(&mut *events.lock().expect("events lock")).join("; "))
             }
+            // COMMIT_EVENTS_WAIT n: as COMMIT_EVENTS once at least n events arrived (at most 10 s):
+            // the events another process's commit sends arrive on a delivery thread.
+            "COMMIT_EVENTS_WAIT" => {
+                let want: usize = argument.parse().expect("COMMIT_EVENTS_WAIT count");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while events.lock().expect("events lock").len() < want
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(std::mem::take(&mut *events.lock().expect("events lock")).join("; "))
+            }
             "PAGE_COUNT" => Ok(database.page_count().to_string()),
             "CLOSE" => {
                 // Acknowledged at once: an owner then drains its clients before it exits

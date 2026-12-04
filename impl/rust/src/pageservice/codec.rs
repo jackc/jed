@@ -21,7 +21,7 @@ use std::io::{ErrorKind, Read};
 // --- contract constants (messages.toml top-level keys) --------------------------------------------
 
 /// The one protocol version this codec speaks (README.md §3).
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// The largest legal `length` field: the bytes after the length itself (README.md §2).
 pub const MAX_FRAME_LENGTH: u32 = 16_777_216;
 /// `length u32` + `code u8` + `request_id u32`.
@@ -36,6 +36,8 @@ pub const MAX_REUSE_PAGES: usize = 65_536;
 pub const INVALIDATION_WINDOW_COMMITS: u32 = 256;
 /// The longest endpoint socket path an owner binds (README.md §5.2).
 pub const ENDPOINT_MAX_PATH_BYTES: usize = 100;
+/// A watcher with more unwritten commit notices than this has them folded into one (README.md §3.8).
+pub const MAX_QUEUED_COMMIT_NOTICES: usize = 256;
 /// The owner record's leading magic (README.md §5.1).
 pub const OWNER_RECORD_MAGIC: &[u8; 8] = b"JEDOWNER";
 /// The owner record's `record_version`.
@@ -54,10 +56,11 @@ pub const CODE_COMMIT_END: u8 = 0x08;
 pub const CODE_ABORT: u8 = 0x09;
 pub const CODE_COMMIT_STATUS: u8 = 0x0A;
 pub const CODE_REQUEST_OWNERSHIP: u8 = 0x0B;
-/// Reserved (README.md §3.6: backup reads pages with read_pages); a decoder rejects it in protocol 1.
+/// Reserved (README.md §3.6: backup reads pages with read_pages); a decoder rejects it.
 pub const CODE_SNAPSHOT_STREAM: u8 = 0x0C;
-/// Reserved for phase 7 (replication); a decoder rejects it in protocol 1.
+/// Reserved for phase 7 (replication); a decoder rejects it.
 pub const CODE_SUBSCRIBE: u8 = 0x0D;
+pub const CODE_WATCH_COMMITS: u8 = 0x0E;
 pub const CODE_HELLO_OK: u8 = 0x41;
 pub const CODE_READ_BEGUN: u8 = 0x42;
 pub const CODE_PAGES: u8 = 0x43;
@@ -65,6 +68,8 @@ pub const CODE_WRITE_BEGUN: u8 = 0x45;
 pub const CODE_COMMITTED: u8 = 0x48;
 pub const CODE_COMMIT_STATUS_REPLY: u8 = 0x4A;
 pub const CODE_OWNERSHIP_REPLY: u8 = 0x4B;
+pub const CODE_COMMITS_WATCHED: u8 = 0x4E;
+pub const CODE_COMMIT_NOTICE: u8 = 0x7D;
 pub const CODE_NOTICE: u8 = 0x7E;
 pub const CODE_ERROR: u8 = 0x7F;
 
@@ -78,6 +83,12 @@ pub const HELLO_OK_FLAG_CONNECTION_READ_ONLY: u8 = 0x01;
 pub const HELLO_OK_FLAG_OWNER_READ_ONLY: u8 = 0x02;
 /// `hello_ok.flags` bit 2: the owner's ownership preference is `yield` (README.md §6.5).
 pub const HELLO_OK_FLAG_OWNER_YIELDS: u8 = 0x04;
+/// `commit_end.flags` / `commit_notice.flags` bit 0: the commit changed the catalog (README.md §3.5).
+pub const COMMIT_FLAG_SCHEMA_CHANGED: u8 = 0x01;
+/// `commit_end.flags` / `commit_notice.flags` bit 1: the table set is unknown (the list is empty).
+pub const COMMIT_FLAG_TABLES_UNKNOWN: u8 = 0x02;
+/// `watch_commits.flags` bit 0: send commit notices (README.md §3.8).
+pub const WATCH_FLAG_ON: u8 = 0x01;
 /// `hello.credential` kinds (README.md §1).
 pub const CREDENTIAL_NONE: u8 = 0;
 pub const CREDENTIAL_PASSPHRASE: u8 = 1;
@@ -243,6 +254,31 @@ pub struct Notice {
     pub connection_id: u64,
 }
 
+/// A commit's table set as `commit_end` and `commit_notice` carry it (README.md §3.5): `flags` bit 0
+/// schema changed, bit 1 unknown (then `tables` is empty); `tables` sorted by bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CommitEnd {
+    pub flags: u8,
+    pub tables: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchCommits {
+    pub flags: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitsWatched {
+    pub txid: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitNotice {
+    pub txid: u64,
+    pub flags: u8,
+    pub tables: Vec<String>,
+}
+
 /// The `error` frame's body. `sqlstate` is five ASCII digits or upper-case letters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrorReply {
@@ -252,7 +288,7 @@ pub struct ErrorReply {
     pub flags: u8,
 }
 
-/// Every catalog message with a defined body in protocol 1. The reserved `snapshot_stream` and
+/// Every catalog message with a defined body in protocol 2. The reserved `snapshot_stream` and
 /// `subscribe` have none, so a decoder rejects their codes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -267,13 +303,16 @@ pub enum Message {
     WriteBegun(WriteBegun),
     CommitBegin(CommitBegin),
     CommitPages(CommitPages),
-    CommitEnd,
+    CommitEnd(CommitEnd),
     Committed(Committed),
     Abort,
     CommitStatus(CommitStatus),
     CommitStatusReply(CommitStatusReply),
     RequestOwnership,
     OwnershipReply(OwnershipReply),
+    WatchCommits(WatchCommits),
+    CommitsWatched(CommitsWatched),
+    CommitNotice(CommitNotice),
     Notice(Notice),
     Error(ErrorReply),
 }
@@ -293,13 +332,16 @@ impl Message {
             Message::WriteBegun(_) => CODE_WRITE_BEGUN,
             Message::CommitBegin(_) => CODE_COMMIT_BEGIN,
             Message::CommitPages(_) => CODE_COMMIT_PAGES,
-            Message::CommitEnd => CODE_COMMIT_END,
+            Message::CommitEnd(_) => CODE_COMMIT_END,
             Message::Committed(_) => CODE_COMMITTED,
             Message::Abort => CODE_ABORT,
             Message::CommitStatus(_) => CODE_COMMIT_STATUS,
             Message::CommitStatusReply(_) => CODE_COMMIT_STATUS_REPLY,
             Message::RequestOwnership => CODE_REQUEST_OWNERSHIP,
             Message::OwnershipReply(_) => CODE_OWNERSHIP_REPLY,
+            Message::WatchCommits(_) => CODE_WATCH_COMMITS,
+            Message::CommitsWatched(_) => CODE_COMMITS_WATCHED,
+            Message::CommitNotice(_) => CODE_COMMIT_NOTICE,
             Message::Notice(_) => CODE_NOTICE,
             Message::Error(_) => CODE_ERROR,
         }
@@ -319,13 +361,16 @@ impl Message {
             Message::WriteBegun(_) => "write_begun",
             Message::CommitBegin(_) => "commit_begin",
             Message::CommitPages(_) => "commit_pages",
-            Message::CommitEnd => "commit_end",
+            Message::CommitEnd(_) => "commit_end",
             Message::Committed(_) => "committed",
             Message::Abort => "abort",
             Message::CommitStatus(_) => "commit_status",
             Message::CommitStatusReply(_) => "commit_status_reply",
             Message::RequestOwnership => "request_ownership",
             Message::OwnershipReply(_) => "ownership_reply",
+            Message::WatchCommits(_) => "watch_commits",
+            Message::CommitsWatched(_) => "commits_watched",
+            Message::CommitNotice(_) => "commit_notice",
             Message::Notice(_) => "notice",
             Message::Error(_) => "error",
         }
@@ -445,6 +490,14 @@ impl Writer {
         Ok(())
     }
 
+    fn string_list(&mut self, v: &[String]) -> Result<()> {
+        self.count(v.len(), "string_list")?;
+        for item in v {
+            self.string(item)?;
+        }
+        Ok(())
+    }
+
     fn digest_list(&mut self, v: &[(u32, u64)]) -> Result<()> {
         self.count(v.len(), "digest_list")?;
         for &(index, digest) in v {
@@ -546,7 +599,22 @@ pub fn encode_frame(request_id: u32, m: &Message) -> Result<Vec<u8>> {
         Message::CommitPages(b) => {
             w.indexed_page_list(&b.pages)?;
         }
-        Message::CommitEnd | Message::Abort | Message::RequestOwnership => {}
+        Message::Abort | Message::RequestOwnership => {}
+        Message::CommitEnd(b) => {
+            w.u8(b.flags);
+            w.string_list(&b.tables)?;
+        }
+        Message::WatchCommits(b) => {
+            w.u8(b.flags);
+        }
+        Message::CommitsWatched(b) => {
+            w.u64(b.txid);
+        }
+        Message::CommitNotice(b) => {
+            w.u64(b.txid);
+            w.u8(b.flags);
+            w.string_list(&b.tables)?;
+        }
         Message::Committed(b) => {
             w.u64(b.txid);
         }
@@ -708,6 +776,16 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    fn string_list(&mut self) -> Result<Vec<String>> {
+        // Each item is at least its 4-byte length.
+        let count = self.count(4, "string_list")?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.string()?);
+        }
+        Ok(out)
+    }
+
     fn digest_list(&mut self) -> Result<Vec<(u32, u64)>> {
         let count = self.count(12, "digest_list")?;
         let mut out = Vec::with_capacity(count);
@@ -850,7 +928,10 @@ fn decode_body(code: u8, r: &mut Reader<'_>, page_size: u32) -> Result<Message> 
         CODE_COMMIT_PAGES => Message::CommitPages(CommitPages {
             pages: r.indexed_page_list(page_size)?,
         }),
-        CODE_COMMIT_END => Message::CommitEnd,
+        CODE_COMMIT_END => Message::CommitEnd(CommitEnd {
+            flags: r.u8()?,
+            tables: r.string_list()?,
+        }),
         CODE_COMMITTED => Message::Committed(Committed { txid: r.u64()? }),
         CODE_ABORT => Message::Abort,
         CODE_COMMIT_STATUS => Message::CommitStatus(CommitStatus {
@@ -862,6 +943,13 @@ fn decode_body(code: u8, r: &mut Reader<'_>, page_size: u32) -> Result<Message> 
         }
         CODE_REQUEST_OWNERSHIP => Message::RequestOwnership,
         CODE_OWNERSHIP_REPLY => Message::OwnershipReply(OwnershipReply { status: r.u8()? }),
+        CODE_WATCH_COMMITS => Message::WatchCommits(WatchCommits { flags: r.u8()? }),
+        CODE_COMMITS_WATCHED => Message::CommitsWatched(CommitsWatched { txid: r.u64()? }),
+        CODE_COMMIT_NOTICE => Message::CommitNotice(CommitNotice {
+            txid: r.u64()?,
+            flags: r.u8()?,
+            tables: r.string_list()?,
+        }),
         CODE_NOTICE => Message::Notice(Notice {
             kind: r.u8()?,
             connection_id: r.u64()?,

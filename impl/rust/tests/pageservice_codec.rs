@@ -107,6 +107,14 @@ impl Fields<'_> {
         text.split(',').map(|v| v.parse().unwrap()).collect()
     }
 
+    fn string_list(&mut self, name: &str) -> Vec<String> {
+        let text = self.text(name);
+        if text.is_empty() {
+            return Vec::new();
+        }
+        text.split(',').map(str::to_string).collect()
+    }
+
     fn digest_list(&mut self, name: &str) -> Vec<(u32, u64)> {
         let text = self.text(name);
         if text.is_empty() {
@@ -219,7 +227,21 @@ fn build_message(name: &str, f: &mut Fields<'_>) -> Message {
         "commit_pages" => Message::CommitPages(CommitPages {
             pages: f.indexed_page_list("pages"),
         }),
-        "commit_end" => Message::CommitEnd,
+        "commit_end" => Message::CommitEnd(CommitEnd {
+            flags: f.u8("flags"),
+            tables: f.string_list("tables"),
+        }),
+        "watch_commits" => Message::WatchCommits(WatchCommits {
+            flags: f.u8("flags"),
+        }),
+        "commits_watched" => Message::CommitsWatched(CommitsWatched {
+            txid: f.u64("txid"),
+        }),
+        "commit_notice" => Message::CommitNotice(CommitNotice {
+            txid: f.u64("txid"),
+            flags: f.u8("flags"),
+            tables: f.string_list("tables"),
+        }),
         "committed" => Message::Committed(Committed {
             txid: f.u64("txid"),
         }),
@@ -249,7 +271,7 @@ fn build_message(name: &str, f: &mut Fields<'_>) -> Message {
     }
 }
 
-/// The codec's view of the catalog: every message with a body in protocol 1, its code, and its
+/// The codec's view of the catalog: every message with a body in protocol 2, its code, and its
 /// field names in wire order (the order `build_message` and the codec read them).
 const CODEC_MESSAGES: &[(&str, u8, &[&str])] = &[
     (
@@ -278,7 +300,8 @@ const CODEC_MESSAGES: &[(&str, u8, &[&str])] = &[
         &["txid", "meta", "manifest_pages"],
     ),
     ("commit_pages", CODE_COMMIT_PAGES, &["pages"]),
-    ("commit_end", CODE_COMMIT_END, &[]),
+    ("commit_end", CODE_COMMIT_END, &["flags", "tables"]),
+    ("watch_commits", CODE_WATCH_COMMITS, &["flags"]),
     ("abort", CODE_ABORT, &[]),
     ("commit_status", CODE_COMMIT_STATUS, &["txid", "digest"]),
     ("request_ownership", CODE_REQUEST_OWNERSHIP, &[]),
@@ -317,6 +340,12 @@ const CODEC_MESSAGES: &[(&str, u8, &[&str])] = &[
     ("committed", CODE_COMMITTED, &["txid"]),
     ("commit_status_reply", CODE_COMMIT_STATUS_REPLY, &["status"]),
     ("ownership_reply", CODE_OWNERSHIP_REPLY, &["status"]),
+    ("commits_watched", CODE_COMMITS_WATCHED, &["txid"]),
+    (
+        "commit_notice",
+        CODE_COMMIT_NOTICE,
+        &["txid", "flags", "tables"],
+    ),
     ("notice", CODE_NOTICE, &["kind", "connection_id"]),
     (
         "error",
@@ -325,7 +354,7 @@ const CODEC_MESSAGES: &[(&str, u8, &[&str])] = &[
     ),
 ];
 
-/// The reserved messages: a code but no body in protocol 1.
+/// The reserved messages: a code but no body.
 const RESERVED: &[(&str, u8)] = &[
     ("snapshot_stream", CODE_SNAPSHOT_STREAM),
     ("subscribe", CODE_SUBSCRIBE),

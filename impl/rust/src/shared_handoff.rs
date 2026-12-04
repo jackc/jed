@@ -211,6 +211,9 @@ impl Shared {
         };
         let Database(inner) = open_service_with(hosts, &real, opts, true)?;
         let _ = inner.name.set(name.to_string());
+        inner
+            .inline_notices
+            .store(self.inline_notices(), Ordering::Release);
         if inline_flush {
             // The simulator's inline cap flush reaches the attachment too.
             inner
@@ -349,6 +352,16 @@ impl Shared {
         drop(st);
         drop(live);
         self.plan_epoch.fetch_add(1, Ordering::Release);
+        // The watch follows the role (README.md §3.8): a client whose handle has a hook watches its
+        // new owner and reports the commits it missed meanwhile as one unknown-tables event; an
+        // owner hears of every commit itself.
+        self.notifier.watch_ended();
+        if let Some(conn) = &next.client {
+            conn.set_notifier(Arc::clone(&self.notifier));
+            if self.notifier.on() && conn.watch_commits(true, true).is_ok() {
+                self.notifier.deliver_async();
+            }
+        }
     }
 
     /// Re-elect in the background as soon as `role`'s connection ends (README.md §6.5).

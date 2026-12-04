@@ -39,14 +39,16 @@ use crate::error::{EngineError, Result, SqlState};
 use crate::file::Ownership;
 use crate::filehost::{FileHost, PageReader};
 use crate::pageservice::codec::{
-    BEGIN_WRITE_RELAXED, BeginRead, BeginWrite, COMMIT_STATUS_COMMITTED,
-    COMMIT_STATUS_NOT_COMMITTED, COMMIT_STATUS_UNKNOWN, CommitBegin, CommitPages,
-    CommitStatusReply, Committed, ERROR_FLAG_FATAL, ErrorReply, HELLO_FLAG_READ_ONLY,
+    BEGIN_WRITE_RELAXED, BeginRead, BeginWrite, COMMIT_FLAG_SCHEMA_CHANGED,
+    COMMIT_FLAG_TABLES_UNKNOWN, COMMIT_STATUS_COMMITTED, COMMIT_STATUS_NOT_COMMITTED,
+    COMMIT_STATUS_UNKNOWN, CommitBegin, CommitEnd, CommitNotice, CommitPages, CommitStatusReply,
+    CommitsWatched, Committed, ERROR_FLAG_FATAL, ErrorReply, HELLO_FLAG_READ_ONLY,
     HELLO_OK_FLAG_CONNECTION_READ_ONLY, HELLO_OK_FLAG_OWNER_READ_ONLY, HELLO_OK_FLAG_OWNER_YIELDS,
     Hello, HelloOk, INVALIDATE_ALL, INVALIDATE_EXACT, INVALIDATION_WINDOW_COMMITS, Id16,
-    MAX_INVALIDATION_ENTRIES, MAX_READ_PAGES_CAP, Message, NOTICE_SHUTDOWN_BEGUN,
-    NOTICE_YIELD_BEGUN, NOTICE_YIELD_CANCELLED, Notice, OWNERSHIP_REFUSED, OWNERSHIP_YIELDING,
-    OwnerRecord, OwnershipReply, PROTOCOL_VERSION, Pages, encode_frame, max_read_pages, read_frame,
+    MAX_INVALIDATION_ENTRIES, MAX_QUEUED_COMMIT_NOTICES, MAX_READ_PAGES_CAP, Message,
+    NOTICE_SHUTDOWN_BEGUN, NOTICE_YIELD_BEGUN, NOTICE_YIELD_CANCELLED, Notice, OWNERSHIP_REFUSED,
+    OWNERSHIP_YIELDING, OwnerRecord, OwnershipReply, PROTOCOL_VERSION, Pages, WATCH_FLAG_ON,
+    encode_frame, max_read_pages, read_frame,
 };
 use crate::pageservice::delta::{Delta, DeltaBase, begin_delta};
 use crate::pageservice::net::{PsListener, PsStream};
@@ -174,6 +176,29 @@ pub(crate) struct ServiceWindow {
     window_start: u64,
     /// The `(txid, digest)` pairs of the most recent published commits, oldest first.
     resolution: VecDeque<(u64, u64)>,
+    /// The connections watching commits (README.md §3.8), in connection-id order.
+    watchers: Vec<Arc<ServerConn>>,
+}
+
+/// The watchers a publication queued commit notices on. Each connection's notice writer sends
+/// them; under the deterministic simulator the publishing thread writes them itself, after its
+/// acknowledgement, in connection-id order ([`QueuedNotices::write_inline`]).
+#[must_use]
+pub(crate) struct QueuedNotices(Vec<Arc<ServerConn>>);
+
+impl QueuedNotices {
+    pub(crate) fn none() -> QueuedNotices {
+        QueuedNotices(Vec::new())
+    }
+
+    /// Write the queued notices now when `inline`; otherwise the connections' writers do.
+    pub(crate) fn write_inline(self, inline: bool) {
+        if inline {
+            for conn in self.0 {
+                conn.flush_notices();
+            }
+        }
+    }
 }
 
 impl ServiceWindow {
@@ -190,6 +215,7 @@ impl ServiceWindow {
             window: VecDeque::new(),
             window_start: txid,
             resolution,
+            watchers: Vec::new(),
         }
     }
 
@@ -279,6 +305,38 @@ impl ServiceWindow {
             }
         }
         (INVALIDATE_EXACT, indices.into_iter().collect())
+    }
+
+    /// Start (`on`) or stop `conn`'s watch (README.md §3.8). Returns the published version: the
+    /// watch covers the commits after it.
+    pub(crate) fn watch(&mut self, conn: &Arc<ServerConn>, on: bool) -> u64 {
+        self.watchers.retain(|c| c.id != conn.id);
+        if on {
+            let at = self.watchers.partition_point(|c| c.id < conn.id);
+            self.watchers.insert(at, Arc::clone(conn));
+        } else {
+            conn.clear_notices();
+        }
+        self.txid
+    }
+
+    /// Queue the notice of reported commit `txid` with table set `summary` on every watcher but
+    /// connection `except` (the committer; 0 for the owner's own commit). Called with the commit's
+    /// publication, under the registry lock, so the notice precedes any begin that pins it.
+    pub(crate) fn notify(&self, txid: u64, summary: &CommitEnd, except: u64) -> QueuedNotices {
+        let mut queued = Vec::new();
+        for conn in &self.watchers {
+            if conn.id == except {
+                continue;
+            }
+            conn.queue_notice(CommitNotice {
+                txid,
+                flags: summary.flags,
+                tables: summary.tables.clone(),
+            });
+            queued.push(Arc::clone(conn));
+        }
+        QueuedNotices(queued)
     }
 
     /// Answer `commit_status` (page-service.md §8.4): committed when the window holds `txid` with
@@ -455,8 +513,18 @@ struct ConnState {
     parked: Vec<Parked>,
 }
 
+/// A watcher's unwritten commit notices (README.md §3.8).
+#[derive(Default)]
+struct NoticeQueue {
+    queued: VecDeque<CommitNotice>,
+    /// A notice writer thread runs for the connection.
+    writer: bool,
+    /// The connection ended: the writer exits.
+    stopped: bool,
+}
+
 /// One client connection on the owner side.
-struct ServerConn {
+pub(crate) struct ServerConn {
     id: u64,
     /// The write half: replies come from the serve thread and from a `begin_write`'s gate waiter.
     sender: Mutex<Box<dyn PsStream>>,
@@ -468,19 +536,117 @@ struct ServerConn {
     /// Wakes the idle watchdog when the deadline moves or the connection closes.
     idle: Condvar,
     watchdog: Mutex<Option<JoinHandle<()>>>,
+    /// Commit notices queued for this connection, written before any later reply.
+    notices: Mutex<NoticeQueue>,
+    notice_ready: Condvar,
 }
 
 impl ServerConn {
+    /// Write the queued commit notices, then `message`: a reply never overtakes a notice queued
+    /// before it (README.md §3.8).
     fn send(&self, request_id: u32, message: &Message) -> bool {
-        match encode_frame(request_id, message) {
-            Ok(frame) => self
-                .sender
+        let Ok(frame) = encode_frame(request_id, message) else {
+            return false;
+        };
+        let mut sender = self
+            .sender
+            .lock()
+            .expect("page-service sender lock poisoned");
+        self.write_notices(&mut sender) && sender.write_all(&frame).is_ok()
+    }
+
+    /// Write every queued notice. The caller holds the send lock.
+    fn write_notices(&self, sender: &mut Box<dyn PsStream>) -> bool {
+        let queued = std::mem::take(
+            &mut self
+                .notices
                 .lock()
-                .expect("page-service sender lock poisoned")
-                .write_all(&frame)
-                .is_ok(),
-            Err(_) => false,
+                .expect("notice queue lock poisoned")
+                .queued,
+        );
+        for notice in queued {
+            let Ok(frame) = encode_frame(0, &Message::CommitNotice(notice)) else {
+                return false;
+            };
+            if sender.write_all(&frame).is_err() {
+                return false;
+            }
         }
+        true
+    }
+
+    /// Write the queued notices now.
+    fn flush_notices(&self) -> bool {
+        let mut sender = self
+            .sender
+            .lock()
+            .expect("page-service sender lock poisoned");
+        self.write_notices(&mut sender)
+    }
+
+    /// Queue a commit notice; past the backlog limit, fold the queue into one notice for its newest
+    /// commit with an unknown table set (README.md §3.8).
+    fn queue_notice(&self, notice: CommitNotice) {
+        let mut q = self.notices.lock().expect("notice queue lock poisoned");
+        q.queued.push_back(notice);
+        if q.queued.len() > MAX_QUEUED_COMMIT_NOTICES {
+            let newest = q.queued.back().map_or(0, |n| n.txid);
+            q.queued.clear();
+            q.queued.push_back(CommitNotice {
+                txid: newest,
+                flags: COMMIT_FLAG_SCHEMA_CHANGED | COMMIT_FLAG_TABLES_UNKNOWN,
+                tables: Vec::new(),
+            });
+        }
+        self.notice_ready.notify_one();
+    }
+
+    fn clear_notices(&self) {
+        self.notices
+            .lock()
+            .expect("notice queue lock poisoned")
+            .queued
+            .clear();
+    }
+
+    /// Start the connection's notice writer, once: it writes queued notices as they arrive, so a
+    /// watcher that reads slowly never holds up the commit that queued them.
+    fn start_notice_writer(self: &Arc<Self>) {
+        {
+            let mut q = self.notices.lock().expect("notice queue lock poisoned");
+            if q.writer || q.stopped {
+                return;
+            }
+            q.writer = true;
+        }
+        let conn = Arc::clone(self);
+        thread::spawn(move || {
+            loop {
+                {
+                    let mut q = conn.notices.lock().expect("notice queue lock poisoned");
+                    while q.queued.is_empty() && !q.stopped {
+                        q = conn
+                            .notice_ready
+                            .wait(q)
+                            .expect("notice queue lock poisoned");
+                    }
+                    if q.stopped {
+                        return;
+                    }
+                }
+                if !conn.flush_notices() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// The connection ended: its notice writer exits.
+    fn stop_notices(&self) {
+        let mut q = self.notices.lock().expect("notice queue lock poisoned");
+        q.stopped = true;
+        q.queued.clear();
+        self.notice_ready.notify_all();
     }
 
     /// Answer a request with a fatal error; the caller then closes the connection.
@@ -717,6 +883,8 @@ impl PageServiceOwner {
                 }),
                 idle: Condvar::new(),
                 watchdog: Mutex::new(None),
+                notices: Mutex::new(NoticeQueue::default()),
+                notice_ready: Condvar::new(),
             });
             conns.open.insert(id, Arc::clone(&conn));
             conns.threads.retain(|t| !t.is_finished());
@@ -1011,6 +1179,10 @@ impl PageServiceOwner {
         self.gate.wake();
         // Declared before the state guard, so a final drop of the core never runs under it.
         let shared = self.shared.upgrade();
+        if let Some(shared) = &shared {
+            shared.page_service_window(|w| w.watch(conn, false));
+        }
+        conn.stop_notices();
         {
             let mut state = conn.state.lock().expect("connection state lock poisoned");
             state.closed = true;
@@ -1090,7 +1262,17 @@ impl PageServiceOwner {
                 Message::BeginWrite(m) => self.begin_write(conn, request_id, m),
                 Message::CommitBegin(m) => self.commit_begin(&shared, conn, m),
                 Message::CommitPages(m) => self.commit_pages(&shared, conn, m),
-                Message::CommitEnd => self.commit_end(&shared, conn, request_id),
+                Message::CommitEnd(m) => self.commit_end(&shared, conn, request_id, m),
+                Message::WatchCommits(m) => {
+                    let on = m.flags & WATCH_FLAG_ON != 0;
+                    if on && !shared.inline_notices() {
+                        conn.start_notice_writer();
+                    }
+                    match shared.page_service_window(|w| w.watch(conn, on)) {
+                        Some(txid) => Ok(Some(Message::CommitsWatched(CommitsWatched { txid }))),
+                        None => Err(violation("watch_commits on an owner that does not serve")),
+                    }
+                }
                 Message::Abort => self.abort(&shared, conn),
                 Message::RequestOwnership => Ok(Some(self.request_ownership(conn))),
                 Message::CommitStatus(m) => {
@@ -1584,6 +1766,7 @@ impl PageServiceOwner {
         shared: &Shared,
         conn: &ServerConn,
         request_id: u32,
+        summary: CommitEnd,
     ) -> Result<Option<Message>> {
         let mut state = conn.state.lock().expect("connection state lock poisoned");
         if state.write.is_none() {
@@ -1596,7 +1779,9 @@ impl PageServiceOwner {
         if w.failure.is_none() {
             match &w.delta {
                 None => return Err(violation("commit_end before commit_begin")),
-                Some(delta) => w.failure = delta.complete().err(),
+                Some(delta) => {
+                    w.failure = delta.complete().err().or_else(|| table_set_fault(&summary));
+                }
             }
         }
         if let Some(failure) = w.failure.take() {
@@ -1609,7 +1794,7 @@ impl PageServiceOwner {
         let delta = w.delta.take().expect("checked above");
         state.idle_deadline = None;
         drop(state);
-        self.finish_client_commit(shared, conn, request_id, base, relaxed, delta)
+        self.finish_client_commit(shared, conn, request_id, base, relaxed, delta, summary)
     }
 
     /// Publish a validated delta (page-service.md §5.6): meta, the single durable barrier (a
@@ -1625,6 +1810,7 @@ impl PageServiceOwner {
         base: u64,
         relaxed: bool,
         mut delta: Delta,
+        summary: CommitEnd,
     ) -> Result<Option<Message>> {
         let _finish = self.finish_lock.lock().expect("finish lock poisoned");
         let commit = self.commit_lock.lock().expect("commit lock poisoned");
@@ -1643,18 +1829,21 @@ impl PageServiceOwner {
             conn.hang_up();
             return Ok(None);
         };
-        {
+        let notices = {
             let mut state = conn.state.lock().expect("connection state lock poisoned");
-            shared.page_service_publish_commit(
+            let notices = shared.page_service_publish_commit(
                 &mut state.pins,
                 base,
                 delta.txid,
                 delta.meta,
                 delta.written,
                 &self.foreign,
+                &summary,
+                conn.id,
             );
             state.write = None;
-        }
+            notices
+        };
         drop(commit);
         match self.next_ack.swap(ACK_NORMAL, Ordering::AcqRel) {
             ACK_HANG_UP => conn.hang_up(),
@@ -1666,6 +1855,7 @@ impl PageServiceOwner {
                 );
             }
         }
+        notices.write_inline(shared.inline_notices());
         // The flush runs at once, before any maintenance commit; a failed barrier revoked the
         // storage, and the owner stops serving.
         if cap_reached && shared.page_service_cap_flush().is_err() {
@@ -1677,8 +1867,33 @@ impl PageServiceOwner {
             shared.maintenance_commit(self);
         }
         self.gate.release();
+        // The client commit's event for the owner's own hook, queued at publication (§2.2).
+        shared.deliver_commit_events_async();
         Ok(None)
     }
+}
+
+/// Check C's table-set rule (README.md §3.5): names strictly ascending by bytes, none empty, and
+/// none when the set is unknown.
+fn table_set_fault(summary: &CommitEnd) -> Option<EngineError> {
+    if summary.flags & COMMIT_FLAG_TABLES_UNKNOWN != 0 && !summary.tables.is_empty() {
+        return Some(violation(
+            "commit_end lists tables for an unknown table set",
+        ));
+    }
+    if summary.tables.iter().any(String::is_empty) {
+        return Some(violation("commit_end lists an empty table name"));
+    }
+    if summary
+        .tables
+        .windows(2)
+        .any(|w| w[0].as_bytes() >= w[1].as_bytes())
+    {
+        return Some(violation(
+            "commit_end's table set is not strictly ascending",
+        ));
+    }
+    None
 }
 
 fn join_unless_current(handle: JoinHandle<()>) {

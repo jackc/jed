@@ -1400,6 +1400,7 @@ impl<'a> Runner<'a> {
         match opened {
             Ok(db) => {
                 db.sim_set_inline_flush(); // every flush lands in the step that caused it
+                db.sim_set_inline_notices(); // every notice lands in the step that caused it
                 self.net.settle();
                 Ok(db)
             }

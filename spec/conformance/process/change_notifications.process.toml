@@ -1,6 +1,6 @@
 schema_version = 1
 name = "change-notifications"
-description = "An owner and its page client each report their own commits with exact tables and the other's, at its next begin or data_version, as one unknown-tables event; data_version agrees on both sides and an unchanged commit reports nothing (spec/design/change-notifications.md)."
+description = "An owner and its page client each report their own commits and the other's with exact tables: the owner as it publishes a client commit, the idle client from its owner's commit notices; a later begin reports nothing more, data_version agrees on both sides, and an unchanged commit is reported nowhere (spec/design/change-notifications.md, spec/pageservice/README.md §3.8)."
 requires = ["file.page_service"]
 
 [[step]]
@@ -56,10 +56,13 @@ actor = "b"
 command = "commit_events"
 expect = "main 4 t; main 5 u"
 
+# The owner hears of each client commit, with its tables, as it publishes it.
+
 [[step]]
 actor = "a"
-command = "commit_events"
-expect = ""
+command = "commit_events_wait"
+argument = "2"
+expect = "main 4 t; main 5 u"
 
 [[step]]
 actor = "a"
@@ -69,7 +72,7 @@ expect = "5"
 [[step]]
 actor = "a"
 command = "commit_events"
-expect = "main 5 ? schema"
+expect = ""
 
 [[step]]
 actor = "a"
@@ -81,6 +84,14 @@ actor = "a"
 command = "commit_events"
 expect = "main 6 t"
 
+# The idle client is sent the owner's commit; a later begin reports nothing more.
+
+[[step]]
+actor = "b"
+command = "commit_events_wait"
+argument = "1"
+expect = "main 6 t"
+
 [[step]]
 actor = "b"
 command = "query_i64"
@@ -90,7 +101,7 @@ expect = "2"
 [[step]]
 actor = "b"
 command = "commit_events"
-expect = "main 6 ? schema"
+expect = ""
 
 [[step]]
 actor = "b"
@@ -118,6 +129,12 @@ expect = "main 7 t,v schema"
 
 [[step]]
 actor = "a"
+command = "commit_events_wait"
+argument = "1"
+expect = "main 7 t,v schema"
+
+[[step]]
+actor = "a"
 command = "query_i64"
 sql = "SELECT count(*) FROM t"
 expect = "2"
@@ -125,7 +142,25 @@ expect = "2"
 [[step]]
 actor = "a"
 command = "commit_events"
-expect = "main 7 ? schema"
+expect = ""
+
+# DDL that changes no rows lists no tables; an unchanged commit is reported nowhere.
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "CREATE INDEX u_id ON u (id)"
+
+[[step]]
+actor = "a"
+command = "commit_events"
+expect = "main 8 - schema"
+
+[[step]]
+actor = "b"
+command = "commit_events_wait"
+argument = "1"
+expect = "main 8 - schema"
 
 [[step]]
 actor = "b"
@@ -140,15 +175,20 @@ expect = ""
 [[step]]
 actor = "a"
 command = "data_version"
-expect = "7"
+expect = "8"
 
 [[step]]
 actor = "b"
 command = "data_version"
-expect = "7"
+expect = "8"
 
 [[step]]
 actor = "a"
+command = "commit_events"
+expect = ""
+
+[[step]]
+actor = "b"
 command = "commit_events"
 expect = ""
 

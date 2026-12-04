@@ -584,7 +584,7 @@ impl Engine {
             }
             return;
         }
-        let notify = self.core.as_ref().is_some_and(|c| c.notifier.on());
+        let notify = self.core.as_ref().is_some_and(|c| c.wants_table_sets());
         self.commit_changes = CommitChanges {
             main: work.is_some(),
             attached: false,
@@ -950,7 +950,7 @@ impl Engine {
         }
         // The commit hook's table sets (change-notifications.md §4), before the working sets move.
         let mut events = Vec::new();
-        if self.core.as_ref().is_some_and(|c| c.notifier.on()) {
+        if self.core.as_ref().is_some_and(|c| c.wants_table_sets()) {
             if tx.main_dirty {
                 events.push(tx.working.pending_event("main", &self.committed));
             }
@@ -1067,12 +1067,14 @@ impl Engine {
                 if let Some(c) = &core {
                     // A detached-mid-transaction attachment (unreachable under the writer gate) no-ops.
                     let base_txid = self.attached_committed.get(name).map_or(0, |a| a.txid);
+                    let summary = events.iter().find(|e| e.database == *name);
                     staged.extend(c.commit_attachment(
                         name,
                         &mut ws,
                         base_txid,
                         can_reclaim,
                         stages_rows,
+                        summary,
                     )?);
                 }
                 na.insert(name.clone(), std::sync::Arc::new(ws));

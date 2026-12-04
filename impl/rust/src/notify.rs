@@ -40,6 +40,9 @@ pub(crate) struct NotifyState {
     delivering: bool,
     /// Per database, the newest `txid` the hook has been (or will be) told of.
     seen: BTreeMap<String, u64>,
+    /// Main is watched: a page client's owner sends it commit notices (change-notifications.md
+    /// §2.2), so a begin does not report main's newer commits itself.
+    watching: bool,
 }
 
 /// The notification state with its fast-path flag: a handle without a hook tests one atomic.
@@ -67,6 +70,7 @@ impl Notifier {
         let mut st = self.lock();
         st.queue.clear();
         st.seen.clear();
+        st.watching = false;
         if hook.is_some() {
             st.seen.extend(current);
         }
@@ -129,6 +133,69 @@ impl Notifier {
         }
     }
 
+    /// Queue one event another process's commit produced — an owner's client commit, a watcher's
+    /// commit notice — unless the hook was already told of `txid` (§4). `tables` `None` is unknown.
+    pub(crate) fn foreign(
+        &self,
+        database: &str,
+        txid: u64,
+        tables: Option<Vec<String>>,
+        schema_changed: bool,
+    ) {
+        if !self.on() {
+            return;
+        }
+        let mut st = self.lock();
+        if st.hook.is_none() {
+            return;
+        }
+        let seen = st.seen.entry(database.to_string()).or_insert(0);
+        if txid <= *seen {
+            return;
+        }
+        *seen = txid;
+        let schema_changed = schema_changed || tables.is_none();
+        st.queue.push_back(CommitEvent {
+            database: database.to_string(),
+            txid,
+            tables,
+            schema_changed,
+        });
+    }
+
+    /// Main's watch took effect at `txid` (README.md §3.8): later commits arrive as notices. With
+    /// `report_gap` (a reconnect), the commits up to `txid` the hook was not told of fold into one
+    /// unknown-tables event; otherwise (a hook just installed) they are not reported.
+    pub(crate) fn watch_started(&self, txid: u64, report_gap: bool) {
+        if !self.on() {
+            return;
+        }
+        let mut st = self.lock();
+        if st.hook.is_none() {
+            return;
+        }
+        st.watching = true;
+        let seen = st.seen.entry("main".to_string()).or_insert(0);
+        if txid <= *seen {
+            return;
+        }
+        *seen = txid;
+        if report_gap {
+            st.queue.push_back(CommitEvent {
+                database: "main".to_string(),
+                txid,
+                tables: None,
+                schema_changed: true,
+            });
+        }
+    }
+
+    /// Main's watch ended (its connection did, or the hook was removed): a begin reports main's
+    /// newer commits again.
+    pub(crate) fn watch_ended(&self) {
+        self.lock().watching = false;
+    }
+
     /// A begin pinned these databases at these `txid`s: queue an unknown-tables event for each one
     /// newer than the hook has been told of (another process's commits, §2.2). `pinned` is main
     /// first, then the attachments in name order.
@@ -140,7 +207,11 @@ impl Notifier {
         if st.hook.is_none() {
             return;
         }
+        let watching = st.watching;
         for (database, txid) in pinned {
+            if watching && *database == "main" {
+                continue;
+            }
             match st.seen.get_mut(*database) {
                 Some(seen) if *txid > *seen => *seen = *txid,
                 Some(_) => continue,
@@ -158,6 +229,23 @@ impl Notifier {
                 schema_changed: true,
             });
         }
+    }
+
+    /// Deliver the queue on a thread of its own (§2.3): the events that arrive with no call to
+    /// deliver them. Nothing to deliver, or a delivery in progress (it delivers these too), starts
+    /// none.
+    pub(crate) fn deliver_async(self: &Arc<Self>) {
+        if !self.on() {
+            return;
+        }
+        {
+            let st = self.lock();
+            if st.delivering || st.queue.is_empty() || st.hook.is_none() {
+                return;
+            }
+        }
+        let notifier = Arc::clone(self);
+        std::thread::spawn(move || notifier.deliver());
     }
 
     /// Deliver the queue, one event at a time with no lock held, unless another delivery is in

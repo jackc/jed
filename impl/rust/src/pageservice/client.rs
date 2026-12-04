@@ -29,11 +29,12 @@ use crate::blockstore::BlockStore;
 use crate::coordinator::LockHost;
 use crate::error::{EngineError, Result, SqlState};
 use crate::pageservice::codec::{
-    BeginRead, BeginWrite, CommitBegin, CommitPages, CommitStatus, ERROR_FLAG_FATAL, EndRead,
-    HELLO_FLAG_READ_ONLY, HELLO_OK_FLAG_CONNECTION_READ_ONLY, HELLO_OK_FLAG_OWNER_READ_ONLY,
-    HELLO_OK_FLAG_OWNER_YIELDS, Hello, Id16, IndexedPage, MAX_FRAME_LENGTH, Message,
-    NOTICE_YIELD_BEGUN, NOTICE_YIELD_CANCELLED, PROTOCOL_VERSION, ReadBegun, ReadPages, WriteBegun,
-    encode_frame, read_frame,
+    BeginRead, BeginWrite, COMMIT_FLAG_SCHEMA_CHANGED, COMMIT_FLAG_TABLES_UNKNOWN, CommitBegin,
+    CommitEnd, CommitPages, CommitStatus, ERROR_FLAG_FATAL, EndRead, HELLO_FLAG_READ_ONLY,
+    HELLO_OK_FLAG_CONNECTION_READ_ONLY, HELLO_OK_FLAG_OWNER_READ_ONLY, HELLO_OK_FLAG_OWNER_YIELDS,
+    Hello, Id16, IndexedPage, MAX_FRAME_LENGTH, Message, NOTICE_YIELD_BEGUN,
+    NOTICE_YIELD_CANCELLED, PROTOCOL_VERSION, ReadBegun, ReadPages, WATCH_FLAG_ON, WatchCommits,
+    WriteBegun, encode_frame, read_frame,
 };
 use crate::pageservice::net::PsStream;
 
@@ -129,6 +130,16 @@ pub(crate) struct PsConnection {
     /// The adopted version's meta page, served for page indices 0 and 1.
     meta: Mutex<Vec<u8>>,
     pub(crate) cache: Mutex<CacheId>,
+    /// The handle's notification state: commit notices, the watch's start, and this client's own
+    /// commits are queued on it from the reader thread, in stream order
+    /// (change-notifications.md §4).
+    notifier: Mutex<Option<Arc<crate::notify::Notifier>>>,
+    /// The table set the handle staged for its commit of a txid (README.md §3.5).
+    staged: Mutex<Option<(u64, Option<crate::notify::PendingEvent>)>>,
+    /// The commit awaiting `committed`, with its table set: the reader thread queues its event.
+    inflight: Mutex<Option<(u64, crate::notify::PendingEvent)>>,
+    /// A `watch_commits` on awaiting its reply, and whether its start reports the missed commits.
+    watch_pending: Mutex<Option<bool>>,
 }
 
 /// A page index from a byte offset's quotient. Page indices are `u32` on the wire and in the file
@@ -221,6 +232,10 @@ pub(crate) fn connect(
             incarnation: [0; 16],
             adopted: 0,
         }),
+        notifier: Mutex::new(None),
+        staged: Mutex::new(None),
+        inflight: Mutex::new(None),
+        watch_pending: Mutex::new(None),
     });
     let reading = Arc::clone(&conn);
     std::thread::spawn(move || reading.read_loop(reader));
@@ -371,6 +386,87 @@ impl PsConnection {
         }
     }
 
+    /// The handle's notification state, which this connection's reader thread feeds.
+    pub(crate) fn set_notifier(&self, notifier: Arc<crate::notify::Notifier>) {
+        *self.notifier.lock().expect("notifier slot poisoned") = Some(notifier);
+    }
+
+    fn notifier(&self) -> Option<Arc<crate::notify::Notifier>> {
+        self.notifier
+            .lock()
+            .expect("notifier slot poisoned")
+            .clone()
+    }
+
+    /// Stage main's table set for the commit of `txid` (`None`: unknown).
+    pub(crate) fn stage_commit_summary(
+        &self,
+        txid: u64,
+        summary: Option<crate::notify::PendingEvent>,
+    ) {
+        *self.staged.lock().expect("staged summary poisoned") = Some((txid, summary));
+    }
+
+    /// `watch_commits` (README.md §3.8): start (`on`) or stop the owner's commit notices. The reader
+    /// thread starts the handle's watch when the reply arrives, in stream order; `report_gap` makes
+    /// the commits the handle missed before it one unknown-tables event (a reconnect).
+    pub(crate) fn watch_commits(&self, on: bool, report_gap: bool) -> Result<u64> {
+        let reply = self.round_trip(|| {
+            *self.watch_pending.lock().expect("watch slot poisoned") = on.then_some(report_gap);
+            Ok(Message::WatchCommits(WatchCommits {
+                flags: if on { WATCH_FLAG_ON } else { 0 },
+            }))
+        })?;
+        match reply {
+            Message::CommitsWatched(watched) => Ok(watched.txid),
+            _ => Err(violation("unexpected reply to watch_commits")),
+        }
+    }
+
+    /// Act on what the notification state learns from a frame, before the frame's request (if any)
+    /// sees its reply: a commit notice, the watch's start, or the acknowledgement of this client's
+    /// own commit.
+    fn notify_frame(&self, id: u32, message: &Message) {
+        match message {
+            Message::CommitNotice(notice) if id == 0 => {
+                if let Some(notifier) = self.notifier() {
+                    let tables = (notice.flags & COMMIT_FLAG_TABLES_UNKNOWN == 0)
+                        .then(|| notice.tables.clone());
+                    notifier.foreign(
+                        "main",
+                        notice.txid,
+                        tables,
+                        notice.flags & COMMIT_FLAG_SCHEMA_CHANGED != 0,
+                    );
+                    notifier.deliver_async();
+                }
+            }
+            Message::CommitsWatched(watched) => {
+                let pending = self
+                    .watch_pending
+                    .lock()
+                    .expect("watch slot poisoned")
+                    .take();
+                if let (Some(report_gap), Some(notifier)) = (pending, self.notifier()) {
+                    notifier.watch_started(watched.txid, report_gap);
+                    notifier.deliver_async();
+                }
+            }
+            Message::Committed(done) => {
+                let own = self.inflight.lock().expect("inflight slot poisoned").take();
+                if let (Some((txid, mut event)), Some(notifier)) = (own, self.notifier())
+                    && txid == done.txid
+                {
+                    // Queued here, before any later notice is read: the handle's own commit keeps
+                    // its place in main's order (change-notifications.md §4).
+                    event.database = "main".to_string();
+                    notifier.committed(vec![(event, txid)]);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Read every reply frame and hand it to the request it answers. On a lost connection or a
     /// frame no request is waiting for, break the connection and fail every waiting request.
     fn read_loop(self: Arc<Self>, mut stream: Box<dyn PsStream>) {
@@ -391,6 +487,10 @@ impl PsConnection {
                 && id == 0
             {
                 self.notice(notice.kind, notice.connection_id);
+                continue;
+            }
+            self.notify_frame(id, &message);
+            if matches!(message, Message::CommitNotice(_)) && id == 0 {
                 continue;
             }
             if let Message::HelloOk(ok) = &message
@@ -443,6 +543,11 @@ impl PsConnection {
         };
         for waiter in pending.into_values() {
             let _ = waiter.send(Err(broken.clone()));
+        }
+        // The watch ends with the connection: a begin reports main's commits again until the next
+        // connection watches.
+        if let Some(notifier) = self.notifier() {
+            notifier.watch_ended();
         }
         if let Some(on_break) = on_break {
             on_break();
@@ -789,6 +894,19 @@ impl PsConnection {
             )));
         }
         let digest = crate::format::resolution_digest(&meta);
+        // The table set staged for this commit, or unknown (README.md §3.5).
+        let staged = match self.staged.lock().expect("staged summary poisoned").take() {
+            Some((txid, summary)) if txid == m.txid => summary,
+            _ => None,
+        };
+        let summary = staged.as_ref().map_or(
+            CommitEnd {
+                flags: COMMIT_FLAG_SCHEMA_CHANGED | COMMIT_FLAG_TABLES_UNKNOWN,
+                tables: Vec::new(),
+            },
+            crate::shared::wire_summary,
+        );
+        *self.inflight.lock().expect("inflight slot poisoned") = staged.map(|e| (m.txid, e));
         let body: Vec<IndexedPage> = pages
             .into_iter()
             .map(|(index, page)| IndexedPage { index, page })
@@ -812,7 +930,7 @@ impl PsConnection {
                 )
                 .map_err(|e| self.not_committed(e))?;
             }
-            let receiver = self.send_locked(&mut outbox, &Message::CommitEnd, true);
+            let receiver = self.send_locked(&mut outbox, &Message::CommitEnd(summary), true);
             // The owner releases the write pin and the gate when it processes commit_end, whatever
             // its outcome, so no later request may name the write base.
             self.write_txid.store(0, Ordering::Release);

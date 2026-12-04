@@ -398,11 +398,16 @@ impl Shared {
     /// validated-COW commit, or a client's CommitDelta through its owner, with a lost acknowledgement
     /// resolved by re-election — then publish it here as a main commit is published. Returns the
     /// attachment's committed snapshot afterwards.
+    ///
+    /// `summary` is the commit's table set under this handle's name `main` (change-notifications.md
+    /// §2.2): a client sends it in `commit_end`, an owner sends its watchers notices of it.
     pub(crate) fn commit_service_attachment(
         &self,
         snap: &mut Snapshot,
         stages_rows: bool,
+        summary: Option<&crate::notify::PendingEvent>,
     ) -> Result<Arc<Snapshot>> {
+        self.stage_commit_summary(snap.txid, summary);
         self.persist(snap, stages_rows)?;
         snap.demote_clean_leaves(); // post-commit residency flip (bplus-reshape.md B4)
         let role_gen = self.writer_gen();
@@ -414,7 +419,7 @@ impl Shared {
             .clone();
         // A lost acknowledgement resolved as committed under a new role publishes nothing: that
         // role's committed state already holds the commit (README.md §6.5).
-        self.publish(Arc::new(snap.clone()), attached, role_gen);
+        self.publish(Arc::new(snap.clone()), attached, role_gen, summary);
         Ok(self.pin())
     }
 

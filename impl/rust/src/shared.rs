@@ -1846,7 +1846,10 @@ pub(crate) struct Shared {
     plan_epoch: AtomicU64,
     /// The commit hook, its event queue, and the newest txid reported per database
     /// (change-notifications.md §4).
-    pub(crate) notifier: crate::notify::Notifier,
+    pub(crate) notifier: Arc<crate::notify::Notifier>,
+    /// Under the deterministic simulator, an owner writes commit notices on the publishing thread
+    /// (README.md §3.8) instead of each watcher's writer thread.
+    pub(crate) inline_notices: std::sync::atomic::AtomicBool,
     /// The file attachments under the page service (shared_attach.rs). `held_gates` and
     /// `writer_pins` are the current writer's: the gates it took after the in-process writer gate,
     /// in real-path order, and its pins on read-only service attachments (set and cleared under the
@@ -2299,7 +2302,12 @@ impl Shared {
     /// Publish a client commit under the registry lock (README.md §6.4): release the connection's
     /// write pin on `base`, record the commit's meta, written indices, and resolution pair in the
     /// service window, and mark it for the owner's roots to adopt (`foreign`).
+    ///
+    /// The commit's table set (`summary`, from its `commit_end`) becomes the owner's own hook event
+    /// and a notice queued on every watcher but the committer, connection `committer`
+    /// (change-notifications.md §2.2): both before any begin can pin the commit.
     #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn page_service_publish_commit(
         &self,
         pins: &mut crate::pageservice::owner::ConnPins,
@@ -2308,13 +2316,70 @@ impl Shared {
         meta: Vec<u8>,
         written: Vec<u32>,
         foreign: &AtomicU64,
-    ) {
+        summary: &crate::pageservice::codec::CommitEnd,
+        committer: u64,
+    ) -> crate::pageservice::owner::QueuedNotices {
+        use crate::pageservice::codec::{COMMIT_FLAG_SCHEMA_CHANGED, COMMIT_FLAG_TABLES_UNKNOWN};
         let mut live = self.live.lock().expect("live lock not poisoned");
         unpin_connection(&mut live, pins, base);
+        let mut notices = crate::pageservice::owner::QueuedNotices::none();
         if let Some(window) = live.service.as_mut() {
             window.published(txid, meta, written);
+            notices = window.notify(txid, summary, committer);
         }
+        let tables =
+            (summary.flags & COMMIT_FLAG_TABLES_UNKNOWN == 0).then(|| summary.tables.clone());
+        self.notifier.foreign(
+            "main",
+            txid,
+            tables,
+            summary.flags & COMMIT_FLAG_SCHEMA_CHANGED != 0,
+        );
         foreign.store(txid, Ordering::Release);
+        notices
+    }
+
+    /// Run `f` on the serving owner's service window under the registry lock; `None` when this
+    /// handle does not serve.
+    #[cfg(unix)]
+    pub(crate) fn page_service_window<R>(
+        &self,
+        f: impl FnOnce(&mut crate::pageservice::owner::ServiceWindow) -> R,
+    ) -> Option<R> {
+        let mut live = self.live.lock().expect("live lock not poisoned");
+        live.service.as_mut().map(f)
+    }
+
+    /// Whether an owner writes commit notices on the publishing thread (the simulator).
+    pub(crate) fn inline_notices(&self) -> bool {
+        self.inline_notices.load(Ordering::Acquire)
+    }
+
+    /// Deliver queued commit events on a thread of their own (change-notifications.md §2.3): the
+    /// events no call is there to deliver.
+    pub(crate) fn deliver_commit_events_async(&self) {
+        self.notifier.deliver_async();
+    }
+
+    /// Whether a commit computes its table sets: a hook wants them, a page client sends them in
+    /// `commit_end`, a serving owner sends them to watchers (change-notifications.md §4).
+    pub(crate) fn wants_table_sets(&self) -> bool {
+        self.notifier.on() || self.has_shared_coordinator()
+    }
+
+    /// Hand main's table set for the commit of `txid` to the page client's connection, which sends
+    /// it in `commit_end` (README.md §3.5). A commit with no staged set sends it unknown.
+    pub(crate) fn stage_commit_summary(
+        &self,
+        txid: u64,
+        summary: Option<&crate::notify::PendingEvent>,
+    ) {
+        #[cfg(unix)]
+        if let Some(conn) = self.page_client() {
+            conn.stage_commit_summary(txid, summary.cloned());
+        }
+        #[cfg(not(unix))]
+        let _ = (txid, summary);
     }
 
     /// Answer `commit_status` from the resolution window (page-service.md §8.4).
@@ -2425,7 +2490,7 @@ impl Shared {
         snap.demote_clean_leaves();
         // Not a host transaction: the hook is not told of it (change-notifications.md §2.2).
         self.notifier.advanced("main", snap.txid);
-        self.publish(Arc::new(snap), attached, role.generation);
+        self.publish(Arc::new(snap), attached, role.generation, None);
         self.plan_epoch.fetch_add(1, Ordering::Release);
     }
 
@@ -2696,6 +2761,7 @@ impl Shared {
         base_txid: u64,
         can_reclaim: bool,
         stages_rows: bool,
+        summary: Option<&crate::notify::PendingEvent>,
     ) -> Result<Option<StagedCommit>> {
         // The attachment's committed root and the watermark, read before the attachments lock: the
         // budget's forced compaction rebuilds the free list from that root (memory.md §8.3).
@@ -2709,7 +2775,7 @@ impl Shared {
             // A file attachment under the page service commits through its inner handle, under the
             // gate this writer took for it (page-service.md §5.5).
             snap.txid = base_txid + 1;
-            let committed = inner.commit_service_attachment(snap, stages_rows)?;
+            let committed = inner.commit_service_attachment(snap, stages_rows, summary)?;
             *snap = (*committed).clone();
             return Ok(None);
         }
@@ -2971,11 +3037,15 @@ impl Shared {
     /// service). When the role changed since — a lost acknowledgement resolved as committed under a
     /// new role (README.md §6.5) — nothing is published, because the new role's committed state
     /// already holds the commit, and this returns `false`.
+    ///
+    /// `summary` is a reported commit's main table set: a serving owner queues its notice on every
+    /// watcher (README.md §3.8). `None` (a maintenance commit) sends none.
     fn publish(
         &self,
         committed: Arc<Snapshot>,
         attached: HashMap<String, Arc<Snapshot>>,
         role_gen: u64,
+        summary: Option<&crate::notify::PendingEvent>,
     ) -> bool {
         // Take `live` THEN `roots` (the same order as `pin_latest`), so a reader registering a pin is
         // serialized against this publish (transactions.md §8): it either sees the old committed and is
@@ -2997,13 +3067,20 @@ impl Shared {
             return false;
         }
         #[cfg(unix)]
+        let mut notices = crate::pageservice::owner::QueuedNotices::none();
+        #[cfg(unix)]
         let commit = match (live.service.as_mut(), commit) {
             (Some(window), Some((meta, written))) => {
                 window.published(txid, meta, written);
+                if let Some(summary) = summary {
+                    notices = window.notify(txid, &wire_summary(summary), 0);
+                }
                 None
             }
             (_, commit) => commit,
         };
+        #[cfg(not(unix))]
+        let _ = summary;
         let mut r = self.roots.write().expect("roots lock not poisoned");
         // A page client's reader may already have adopted this version, or the owner's maintenance
         // commit after it, through begin_read: never move the roots back.
@@ -3019,6 +3096,8 @@ impl Shared {
         }
         drop(r);
         drop(live);
+        #[cfg(unix)]
+        notices.write_inline(self.inline_notices());
         // A page client adopts its own commit: the owner published exactly this version, and no
         // other commit came between its base and it (README.md §6.4).
         #[cfg(unix)]
@@ -3245,6 +3324,34 @@ impl Drop for Shared {
 /// Drop one of a page-service connection's pins on `txid` from `pins` and the registry; `false`
 /// when the connection holds none.
 #[cfg(unix)]
+/// A commit's table set as `commit_end` and `commit_notice` carry it (README.md §3.5): unknown when
+/// its frame would exceed `max_frame_length`.
+#[cfg(unix)]
+pub(crate) fn wire_summary(
+    event: &crate::notify::PendingEvent,
+) -> crate::pageservice::codec::CommitEnd {
+    use crate::pageservice::codec::{
+        COMMIT_FLAG_SCHEMA_CHANGED, COMMIT_FLAG_TABLES_UNKNOWN, CommitEnd, MAX_FRAME_LENGTH,
+    };
+    // A commit_notice's length field covers code, request id, txid, flags and the list count.
+    let fixed = 1 + 4 + 8 + 1 + 4;
+    let listed: usize = event.tables.iter().map(|t| 4 + t.len()).sum();
+    if fixed + listed > MAX_FRAME_LENGTH as usize {
+        return CommitEnd {
+            flags: COMMIT_FLAG_SCHEMA_CHANGED | COMMIT_FLAG_TABLES_UNKNOWN,
+            tables: Vec::new(),
+        };
+    }
+    CommitEnd {
+        flags: if event.schema_changed {
+            COMMIT_FLAG_SCHEMA_CHANGED
+        } else {
+            0
+        },
+        tables: event.tables.clone(),
+    }
+}
+
 fn unpin_connection(
     live: &mut LiveRegistry,
     pins: &mut crate::pageservice::owner::ConnPins,
@@ -3408,7 +3515,8 @@ impl Database {
             #[cfg(unix)]
             writer_role: Mutex::new(None),
             plan_epoch: AtomicU64::new(0),
-            notifier: crate::notify::Notifier::default(),
+            notifier: Arc::default(),
+            inline_notices: std::sync::atomic::AtomicBool::new(false),
             service_attach_count: AtomicUsize::new(0),
             held_gates: Mutex::new(Vec::new()),
             writer_pins: Mutex::new(attach::AttachPins::default()),
@@ -3596,9 +3704,11 @@ impl Database {
 
     /// Install, replace (`Some`) or remove (`None`) the handle's commit hook
     /// (spec/design/change-notifications.md §2): after each commit, one [`CommitEvent`] per database
-    /// it changed, delivered in commit order with no engine lock held; another process's commits
-    /// arrive, with unknown tables, when this handle next begins a read or write. A new hook is told
-    /// of later commits only; removing it discards undelivered events.
+    /// it changed, delivered in commit order with no engine lock held. Other processes' commits
+    /// arrive with their tables: an owner hears of its clients' commits as it publishes them, and a
+    /// page client is sent its owner's notices, delivered on a thread of the handle's own while the
+    /// host is idle. A new hook is told of later commits only; removing it discards undelivered
+    /// events.
     ///
     /// [`CommitEvent`]: crate::CommitEvent
     pub fn set_commit_hook(&self, hook: Option<crate::notify::CommitHook>) {
@@ -3609,7 +3719,21 @@ impl Database {
                 .iter()
                 .map(|(name, snap)| (name.clone(), snap.txid)),
         );
+        let on = hook.is_some();
         self.0.notifier.set_hook(hook, current);
+        // A page client watches its owner's commits while it has a hook (README.md §3.8). Best
+        // effort: a lost connection watches again when its handle reconnects.
+        #[cfg(unix)]
+        if let Some(conn) = self.0.page_client() {
+            let _ = conn.watch_commits(on, false);
+        }
+        #[cfg(not(unix))]
+        let _ = on;
+    }
+
+    /// Write an owner's commit notices on the publishing thread (the deterministic simulator).
+    pub(crate) fn sim_set_inline_notices(&self) {
+        self.0.inline_notices.store(true, Ordering::Release);
     }
 
     /// The page payload size this database serializes at (the file's fixed page size for a file-backed
@@ -5371,6 +5495,14 @@ impl Session {
         }
         let mut snap = self.engine.committed.clone();
         snap.txid = self.base_version + 1; // main-domain version and reclamation watermark
+        // Main's table set: a page client sends it with the commit, a serving owner to its watchers.
+        let main_summary = changes
+            .events
+            .iter()
+            .find(|e| e.database == "main")
+            .cloned();
+        self.shared
+            .stage_commit_summary(snap.txid, main_summary.as_ref());
         // durable before publish (packs into the byte store, any host)
         self.shared
             .persist(&mut snap, self.engine.commit_stages_rows)?;
@@ -5397,10 +5529,12 @@ impl Session {
         // attachment's in-RAM store, adopted just below); an unchanged attachment carries its prior root
         // through. An empty map (nothing attached) is byte-for-byte the pre-attachment single-root
         // publish.
-        if !self
-            .shared
-            .publish(published, self.engine.attached_committed.clone(), role_gen)
-        {
+        if !self.shared.publish(
+            published,
+            self.engine.attached_committed.clone(),
+            role_gen,
+            main_summary.as_ref(),
+        ) {
             // A lost acknowledgement resolved as committed under a new page-service role
             // (README.md §6.5): that role's committed state already holds the commit.
             let (committed, attached) = self.shared.pin_roots();

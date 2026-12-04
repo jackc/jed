@@ -327,7 +327,8 @@ can report them while it is idle ([change-notifications.md](../design/change-not
   allowed on any connection, read-only or not, at any time after `hello`, and repeating the current
   setting is allowed. The reply's `txid` is the owner's published version when the setting took
   effect: a watcher is sent a `commit_notice` for every reported commit published after it, and for
-  none at or before it. After a stop, notices already queued may still arrive before the reply.
+  none at or before it. Notices of commits after that `txid` may arrive before the reply itself, and
+  after a stop, notices already queued may still arrive before the reply.
 - **Reported commits** are the owner's own commits and its clients' client commits — not the
   maintenance commit that may follow one (§6.4), not a compaction, not an unchanged commit (which
   publishes nothing). A notice's `txid` is the commit's; its `flags` and `tables` are the commit's
@@ -338,7 +339,9 @@ can report them while it is idle ([change-notifications.md](../design/change-not
   notices are written before any reply written after them; so a watcher always receives the notice
   of a commit before any `read_begun` or `write_begun` whose `txid` is at or past it.
 - **Backlog.** A watcher's unwritten notices never delay a commit: the owner queues them per
-  connection and writes them apart from the committing path. When more than **256** are queued, they
+  connection and writes them apart from the committing path (the deterministic simulator writes them
+  on the publishing thread right after the commit's acknowledgement, in connection-id order, so
+  every step's frames are the same in every core; simulation-testing.md §14). When more than **256** are queued, they
   are replaced by one notice for the newest of them with bit 1 set and an empty list (the client
   reports one unknown-tables event for them all).
 - A connection's watch ends with it. A client that reconnects (§6.5) watches again on the new

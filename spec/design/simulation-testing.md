@@ -537,9 +537,11 @@ key is the one it had when the backup was taken. A restore of a backup whose cop
 (a failed backup) is impossible: only successful backups are numbered.
 
 **Commit events** ([change-notifications.md](change-notifications.md)): every process installs a
-recording commit hook when it opens. After each step, each process's events must name, per database,
-strictly increasing versions, none past the latest attempted. The hook does no I/O, so it changes
-nothing a trace observes.
+recording commit hook when it opens, so every page client watches its owner's commits. After each
+step, each process's events must name, per database, strictly increasing versions, none past the
+latest attempted. Events another process's commit produces are delivered on a thread of their own,
+so a step's events may be checked at a later step. The hook does no I/O, so it changes nothing a
+trace observes.
 
 **Two more violations** need no checker: any statement or commit that reports `XX001` (corruption
 must never surface outside corruption mode), and **snapshot isolation** — when a reader closes, its
@@ -824,6 +826,10 @@ primitive) gets a simulated implementation.
      1000 ms of simulated time, and every wait (an election, a re-election, a drain) polls through the
      lock host, advancing the simulated clock. Incarnation ids are random but never reach a
      transcript. Each core writes each frame with one write, so frame counts agree across cores.
+     Commit notices ([spec/pageservice/README.md](../pageservice/README.md) §3.8) are written by the
+     publishing thread rather than each watcher's writer: a client commit's right after its
+     `committed`, an owner commit's right after its publication, each in connection-id order. Every
+     process installs a commit hook (§8.3), so every page client watches main.
    - **Faults.** Only the owner touches the file, so a disk fault (`process_crash`, `io_error`)
      armed on any step lands in the owner's I/O, and the faulted step kills the **owner**, whichever
      process's step drove the I/O; a power loss kills every process. `kill p` closes the process's
