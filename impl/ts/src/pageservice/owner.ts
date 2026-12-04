@@ -10,7 +10,7 @@
 // sessions otherwise run as on an unshared file. Node-only.
 
 import process from "node:process";
-import { MessageChannel, type MessagePort } from "node:worker_threads";
+import { MessageChannel, type MessagePort, receiveMessageOnPort } from "node:worker_threads";
 
 import { parseCommitMeta } from "../commit_manifest.ts";
 import { engineError } from "../errors.ts";
@@ -23,9 +23,22 @@ import { armClientBatch, bindBatchDeadline } from "../persist.ts";
 import type { ServiceEngineFacts, ServiceOwnerHandle, ServicePending } from "../shared.ts";
 import { type BlockingChannel, ProcessWorker } from "./blocking.ts";
 import { currentUid, newIncarnation } from "./endpoint.ts";
-import { PS_NOTICE_SHUTDOWN_BEGUN } from "./codec.ts";
+import type { PendingEvent } from "../notify.ts";
+import {
+  PS_COMMIT_FLAG_SCHEMA_CHANGED,
+  PS_COMMIT_FLAG_TABLES_UNKNOWN,
+  PS_NOTICE_SHUTDOWN_BEGUN,
+  psCommitSummary,
+  type PsCommitSummary,
+} from "./codec.ts";
 import type { OwnerLink, OwnerServeArgs } from "./net.ts";
-import type { OwnerNotice, OwnerPoison, OwnerServe, OwnerStop } from "./owner_worker.ts";
+import type {
+  CommitTableSet,
+  OwnerNotice,
+  OwnerPoison,
+  OwnerServe,
+  OwnerStop,
+} from "./owner_worker.ts";
 import {
   ACK_CRASH,
   ACK_HANG_UP,
@@ -76,11 +89,16 @@ class WorkerOwnerLink implements OwnerLink {
   private readonly channel: BlockingChannel;
   private readonly id = ++nextServedId;
   private readonly notify: MessagePort;
+  // events carries the client commits' table sets from the worker (each posted before its commit is
+  // published); onClientCommit reports them.
+  private readonly events: MessagePort;
+  private readonly onClientCommit: (txid: bigint, summary: PsCommitSummary) => void;
 
   // The worker binds the endpoint and serves; a bind failure throws.
   constructor(args: OwnerServeArgs) {
     const channel = serviceWorker.acquire();
     const { port1, port2 } = new MessageChannel();
+    const events = new MessageChannel();
     const serve: OwnerServe = {
       op: "serve",
       id: this.id,
@@ -97,10 +115,15 @@ class WorkerOwnerLink implements OwnerLink {
       idleSessionTimeoutMs: args.idleSessionTimeoutMs,
       maxConnections: args.maxConnections,
       notify: port2,
+      events: events.port2,
     };
-    const answer = channel.request(serve, [port2]) as { ok?: boolean; error?: string };
+    const answer = channel.request(serve, [port2, events.port2]) as {
+      ok?: boolean;
+      error?: string;
+    };
     if (answer.ok !== true) {
       port1.close();
+      events.port1.close();
       serviceWorker.release();
       throw engineError("io_error", `bind page-service endpoint: ${answer.error ?? "failed"}`);
     }
@@ -114,6 +137,28 @@ class WorkerOwnerLink implements OwnerLink {
     port1.unref();
     this.channel = channel;
     this.notify = port1;
+    this.events = events.port1;
+    this.onClientCommit = args.onClientCommit;
+    // A client commit's table set reaches the owner's hook at the next event-loop turn, or sooner when
+    // a transaction begin takes it (takeClientCommits).
+    this.events.on("message", (m: CommitTableSet) => this.clientCommit(m));
+    this.events.unref();
+  }
+
+  private clientCommit(m: CommitTableSet): void {
+    this.onClientCommit(m.txid, { flags: m.flags, tables: m.tables });
+  }
+
+  ownerCommitted(txid: bigint, summary: PsCommitSummary): void {
+    this.notify.postMessage({ txid, ...summary } satisfies CommitTableSet);
+  }
+
+  takeClientCommits(): void {
+    for (;;) {
+      const got = receiveMessageOnPort(this.events);
+      if (got === undefined) return;
+      this.clientCommit(got.message as CommitTableSet);
+    }
   }
 
   stop(): void {
@@ -124,6 +169,8 @@ class WorkerOwnerLink implements OwnerLink {
     // engine it closed. Detach the listener first so the engine is collectable at once.
     this.notify.removeAllListeners();
     this.notify.close();
+    this.events.removeAllListeners();
+    this.events.close();
   }
 
   poison(): void {
@@ -148,6 +195,11 @@ export class ServiceOwner implements ServiceOwnerHandle {
   private yieldRequested: (() => void) | null = null;
   // localOldest is the core's oldest local pin, for a same-thread service (the simulator).
   private localOldest: (() => bigint | null) | null = null;
+  // clientCommit is the core's handler for a client commit's table set (change-notifications.md §2.2):
+  // tables null when the committer did not know them.
+  private clientCommit:
+    | ((txid: bigint, tables: string[] | null, schemaChanged: boolean) => void)
+    | null = null;
 
   private constructor(dbPath: string, endpoint: string, host: LockHost) {
     this.dbPath = dbPath;
@@ -222,6 +274,12 @@ export class ServiceOwner implements ServiceOwnerHandle {
       onYield: () => owner.yieldRequested?.(),
       onBatch: () => armClientBatch(storage),
       localOldest: () => owner.localOldest?.() ?? null,
+      onClientCommit: (txid, summary) =>
+        owner.clientCommit?.(
+          txid,
+          (summary.flags & PS_COMMIT_FLAG_TABLES_UNKNOWN) === 0 ? summary.tables : null,
+          (summary.flags & PS_COMMIT_FLAG_SCHEMA_CHANGED) !== 0,
+        ),
     };
     try {
       owner.link =
@@ -247,8 +305,19 @@ export class ServiceOwner implements ServiceOwnerHandle {
     return this.state.oldestPinnedLocked();
   }
 
-  // published records a main-database commit with its root swap (README §4, §6.2).
-  published(txid: bigint, meta: Uint8Array, written: number[], facts: ServiceEngineFacts): void {
+  // published records a main-database commit with its root swap (README §4, §6.2). summary is a
+  // reported commit's table set: its notice goes to every watcher first (README §3.8); null (a
+  // maintenance commit) sends none.
+  published(
+    txid: bigint,
+    meta: Uint8Array,
+    written: number[],
+    facts: ServiceEngineFacts,
+    summary: PendingEvent | null,
+  ): void {
+    if (summary !== null) {
+      this.link?.ownerCommitted(txid, psCommitSummary(summary.tables, summary.schemaChanged));
+    }
     this.state.lock();
     try {
       this.state.publishLocked(txid, meta, written);
@@ -293,6 +362,19 @@ export class ServiceOwner implements ServiceOwnerHandle {
 
   epoch(): number {
     return this.state.epoch();
+  }
+
+  // takeClientCommits reports the client commits' table sets published so far that the core has not
+  // taken yet (change-notifications.md §2.2): called after adopting, so none it adopted is observed
+  // as another process's.
+  takeClientCommits(): void {
+    this.link?.takeClientCommits();
+  }
+
+  onClientCommit(
+    handler: (txid: bigint, tables: string[] | null, schemaChanged: boolean) => void,
+  ): void {
+    this.clientCommit = handler;
   }
 
   // pending reports the client commits published after since: the newest txid and meta, and the pages
@@ -454,6 +536,7 @@ export class ServiceOwner implements ServiceOwnerHandle {
     this.handoff = null;
     this.yieldRequested = null;
     this.localOldest = null;
+    this.clientCommit = null;
     this.host.removeOwnerRecord(this.dbPath);
   }
 }

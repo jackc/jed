@@ -16,6 +16,7 @@ import {
   type Database,
   EngineError,
 } from "../src/lib.ts";
+import { Notifier } from "../src/notify.ts";
 import { memDb } from "./mem_db.ts";
 
 // render spells an event as one line: `database txid tables [schema]`, `?` for unknown tables.
@@ -223,4 +224,46 @@ test("compaction is not reported", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// A notifier with a recording hook, seeded at main 3 (the watch's unit tests mirror Rust's notify.rs).
+function recordingNotifier(): { notifier: Notifier; events: CommitEvent[] } {
+  const notifier = new Notifier();
+  const events: CommitEvent[] = [];
+  notifier.setHook((e) => events.push(e), [["main", 3n]]);
+  return { notifier, events };
+}
+
+// A stale connection closed after a reconnect does not end the new connection's watch
+// (spec/pageservice/README.md §3.8): a begin then still leaves main to the notices.
+test("only the watching connection ends the watch", () => {
+  const { notifier, events } = recordingNotifier();
+  notifier.watchStarted(5n, true, 2);
+  notifier.watchEndedBy(1);
+  notifier.observed([["main", 6n]]);
+  notifier.foreign("main", 6n, ["t"], false);
+  notifier.watchEndedBy(2);
+  notifier.observed([["main", 7n]]);
+  notifier.deliver();
+  assert.deepEqual(
+    events.map((e) => [e.txid, e.tables]),
+    [
+      [5n, null],
+      [6n, ["t"]],
+      [7n, null],
+    ],
+  );
+});
+
+// A hook just installed starts from the watch's txid without reporting the commits before it.
+test("a new watch reports no gap", () => {
+  const { notifier, events } = recordingNotifier();
+  notifier.watchStarted(9n, false, 1);
+  notifier.foreign("main", 9n, [], false);
+  notifier.foreign("main", 10n, [], true);
+  notifier.deliver();
+  assert.deepEqual(
+    events.map((e) => e.txid),
+    [10n],
+  );
 });

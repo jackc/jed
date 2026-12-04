@@ -9,7 +9,7 @@ export type CommitEvent = {
   // txid is the database's `txid` after the commit.
   txid: bigint;
   // tables are the tables and materialized views the commit changed, sorted by UTF-8 bytes (§2.1);
-  // null for a commit another process made, whose table set this handle cannot know (§2.2).
+  // null when this handle could not learn them (§2.2).
   tables: string[] | null;
   // schemaChanged reports that the commit changed the database's catalog; true whenever tables is null.
   schemaChanged: boolean;
@@ -34,6 +34,10 @@ export class Notifier {
   private queue: CommitEvent[] = [];
   private delivering = false;
   private seen = new Map<string, bigint>();
+  // watcher is the connection whose watch covers main (0: none): a page client's owner sends it commit
+  // notices (§2.2), so a begin does not report main's newer commits itself. Only that connection's
+  // end stops it, not a stale one closed after a reconnect.
+  private watcher = 0;
 
   // on reports whether a hook is installed (the commit computes table sets only then).
   on(): boolean {
@@ -45,6 +49,7 @@ export class Notifier {
   setHook(hook: CommitHook | null, current: [string, bigint][]): void {
     this.queue = [];
     this.seen.clear();
+    this.watcher = 0;
     if (hook !== null) for (const [name, txid] of current) this.seen.set(name, txid);
     this.hook = hook;
   }
@@ -90,12 +95,52 @@ export class Notifier {
     }
   }
 
+  // foreign queues one event another process's commit produced — an owner's client commit, a
+  // watcher's commit notice — unless the hook was already told of txid (§4). tables null is unknown.
+  foreign(database: string, txid: bigint, tables: string[] | null, schemaChanged: boolean): void {
+    if (this.hook === null) return;
+    const seen = this.seen.get(database) ?? 0n;
+    if (txid <= seen) return;
+    this.seen.set(database, txid);
+    this.queue.push({ database, txid, tables, schemaChanged: schemaChanged || tables === null });
+  }
+
+  // watchStarted records that main's watch took effect at txid (spec/pageservice/README.md §3.8):
+  // later commits arrive as notices. With reportGap (a reconnect), the commits up to txid the hook
+  // was not told of fold into one unknown-tables event; otherwise (a hook just installed) they are
+  // not reported. connection is the watching connection's token (watchEndedBy).
+  watchStarted(txid: bigint, reportGap: boolean, connection: number): void {
+    if (this.hook === null) return;
+    this.watcher = connection;
+    const seen = this.seen.get("main") ?? 0n;
+    if (txid <= seen) return;
+    this.seen.set("main", txid);
+    if (reportGap) this.queue.push({ database: "main", txid, tables: null, schemaChanged: true });
+  }
+
+  // watchEnded records that main's watch ended (the role changed, or the hook did): a begin
+  // reports main's newer commits again.
+  watchEnded(): void {
+    this.watcher = 0;
+  }
+
+  // watchEndedBy records that connection ended: its watch, if it is the current one, ends with it.
+  watchEndedBy(connection: number): void {
+    if (this.watcher === connection) this.watcher = 0;
+  }
+
+  // waiting reports whether queued events wait for a delivery (none is in progress).
+  waiting(): boolean {
+    return this.hook !== null && !this.delivering && this.queue.length > 0;
+  }
+
   // observed records that a begin pinned these databases at these `txid`s: it queues an
   // unknown-tables event for each one newer than the hook has been told of (another process's
   // commits, §2.2). pinned is main first, then the attachments in name (byte) order.
   observed(pinned: [string, bigint][]): void {
     if (this.hook === null) return;
     for (const [database, txid] of pinned) {
+      if (this.watcher !== 0 && database === "main") continue;
       const seen = this.seen.get(database);
       if (seen === undefined) {
         // First sight (an attachment is seeded when attached; this is a fallback): start from here.

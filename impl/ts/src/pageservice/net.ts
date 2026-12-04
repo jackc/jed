@@ -8,6 +8,7 @@
 import type { Credential } from "../crypto.ts";
 import type { Engine } from "../executor.ts";
 import type { ClientAnswer } from "./client_worker.ts";
+import type { PsCommitSummary } from "./codec.ts";
 import type { ServiceState } from "./shared_state.ts";
 
 // ClientLink is one page client's connection as its engine thread drives it: the socket worker's
@@ -35,6 +36,12 @@ export interface ClientLink {
   lostAtMs(): number;
   // onLost installs the handler run on the event loop when the connection ends.
   onLost(handler: () => void): void;
+  // onCommitNotice installs the handler for the owner's commit notices (spec/pageservice/README.md
+  // §3.8), each a whole commit_notice frame, in stream order with the frames wait and next return:
+  // every notice that arrived before a frame is handed over before that frame is returned. A notice
+  // that arrives while the engine thread waits for nothing is handed over at a later event-loop turn
+  // (or, in the simulator, as it arrives).
+  onCommitNotice(handler: (frame: Uint8Array) => void): void;
 }
 
 // StreamTransport is how a remote database is reached (the stream transport, spec/pageservice/README.md
@@ -72,6 +79,9 @@ export type OwnerServeArgs = {
   onYield: () => void;
   onBatch: () => void;
   localOldest: () => bigint | null;
+  // onClientCommit reports a client commit's table set to the owner's hook (change-notifications.md
+  // §2.2), before any of its sessions can adopt the commit.
+  onClientCommit: (txid: bigint, summary: PsCommitSummary) => void;
 };
 
 // OwnerLink is the engine thread's handle on the service serving its database.
@@ -81,6 +91,13 @@ export interface OwnerLink {
   stop(): void;
   poison(): void;
   notice(kind: number): void;
+  // ownerCommitted queues the notice of the owner's own reported commit txid on every watcher
+  // (README §3.8), before the commit is published: a worker posts it to the service thread, which
+  // writes it before any reply that could name the commit; the simulator writes it at once.
+  ownerCommitted(txid: bigint, summary: PsCommitSummary): void;
+  // takeClientCommits reports, through onClientCommit, the client commits' table sets the service
+  // published and the engine thread has not taken yet (each is handed over before it is published).
+  takeClientCommits(): void;
   // gateWaits is false when the engine thread must not block on a held writer gate (a same-thread
   // service could never release it): the wait fails 55P03 at once.
   readonly gateWaits: boolean;

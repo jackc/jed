@@ -125,6 +125,8 @@ function parseValue(type: string, text: string, pageSize: number): unknown {
           });
     case "page_list":
       return text === "" ? [] : text.split(";").map((p) => parsePage(p, pageSize));
+    case "string_list":
+      return text === "" ? [] : text.split(",");
     case "indexed_page_list":
       return text === ""
         ? []
@@ -344,6 +346,8 @@ function zeroValue(type: string, pageSize: number): unknown {
       return [{ index: 4, digest: 0xfedcba9876543210n }];
     case "page_list":
       return [new Uint8Array(pageSize).fill(1)];
+    case "string_list":
+      return ["a", "b"];
     case "indexed_page_list":
       return [{ index: 5, page: new Uint8Array(pageSize).fill(2) }];
     default:

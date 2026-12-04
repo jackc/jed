@@ -17,7 +17,7 @@ import {
   writeSync,
 } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
-import { type MessagePort, workerData } from "node:worker_threads";
+import { type MessagePort, receiveMessageOnPort, workerData } from "node:worker_threads";
 
 import "../crc32_node.ts";
 // The worker checks and reseals an encrypted client commit's meta (spec/fileformat/encrypted.md §14).
@@ -25,9 +25,15 @@ import "../crypto_node.ts";
 import { osKeyEntropy } from "../crypto.ts";
 import type { RandomSource } from "../seam.ts";
 import { signalAnswer } from "./blocking.ts";
-import { PS_NOTICE_YIELD_CANCELLED, psMaxReadPages, type PsIndexedPage } from "./codec.ts";
+import {
+  PS_NOTICE_YIELD_CANCELLED,
+  psMaxReadPages,
+  type PsCommitSummary,
+  type PsIndexedPage,
+} from "./codec.ts";
 import type { Delta } from "./delta.ts";
 import {
+  CommitWatchers,
   type ConnSocket,
   Connection,
   Failure,
@@ -37,7 +43,10 @@ import {
 import { OWNER_SERVING, OWNER_YIELDING, ServiceState } from "./shared_state.ts";
 
 // OwnerServe asks the worker to serve one owned database (owner.ts); OwnerStop stops serving it.
-// notify is the engine thread's port for gate handoffs (a maintenance commit, README §6.4).
+// notify is the engine thread's port: the worker posts gate handoffs (a maintenance commit, README
+// §6.4) and other events on it, and the engine thread posts the table set of each of its own reported
+// commits (an OwnerCommitNotice) before publishing it. events carries client commits' table sets to
+// the engine thread (a ClientCommitEvent), posted before each is published.
 export type OwnerServe = {
   op: "serve";
   id: number;
@@ -57,7 +66,11 @@ export type OwnerServe = {
   idleSessionTimeoutMs: number;
   maxConnections: number;
   notify: MessagePort;
+  events: MessagePort;
 };
+// CommitTableSet is a reported commit's txid and table set (README §3.5, §3.8): the owner's own, on
+// its way to the watchers, or a client commit's, on its way to the owner's hook.
+export type CommitTableSet = { txid: bigint; flags: number; tables: string[] };
 export type OwnerStop = { op: "stop"; id: number };
 // OwnerNotice sends a notice to every connection of one database (a graceful close's kind 3).
 export type OwnerNotice = { op: "notice"; id: number; kind: number };
@@ -72,6 +85,8 @@ function socketOf(socket: Socket): ConnSocket {
     write: (frame) => void socket.write(frame),
     end: (frame) => void socket.end(frame),
     destroy: () => void socket.destroy(),
+    needsDrain: () => socket.writableNeedDrain,
+    onDrain: (handler) => void socket.once("drain", handler),
   };
 }
 
@@ -91,7 +106,9 @@ class Served implements ServedDb {
   readonly idleSessionTimeoutMs: number;
   readonly maxConnections: number;
   readonly notify: MessagePort;
+  readonly events: MessagePort;
   readonly connections = new Set<Connection>();
+  readonly watchers = new CommitWatchers();
   readonly server: Server;
   readonly gateWaits = true;
   // stopped is set once the owner stops serving (closed, or poisoned by a failed client commit).
@@ -115,6 +132,14 @@ class Served implements ServedDb {
     this.idleSessionTimeoutMs = m.idleSessionTimeoutMs;
     this.maxConnections = m.maxConnections;
     this.notify = m.notify;
+    this.events = m.events;
+    // The owner's own commits' notices are taken as they arrive, and before any reply (takeOwnerNotices).
+    this.notify.on("message", (message: unknown) => {
+      if (typeof message === "object" && message !== null)
+        this.ownerNotice(message as CommitTableSet);
+      this.takeOwnerNotices();
+    });
+    this.notify.unref();
     this.fd = openSync(m.dbPath, this.ownerReadOnly ? "r" : "r+");
     this.fdGeneration = this.state.fileGeneration();
     this.server = createServer((socket) => {
@@ -136,6 +161,30 @@ class Served implements ServedDb {
       this.fdGeneration = generation;
     }
     return this.fd;
+  }
+
+  // takeOwnerNotices queues and writes the notices of the owner's own commits its engine thread posted:
+  // each was posted before its commit was published, so any version a connection pins or is answered
+  // has its notice here by then (README §3.8).
+  takeOwnerNotices(): void {
+    for (;;) {
+      const got = receiveMessageOnPort(this.notify);
+      if (got === undefined) return;
+      if (typeof got.message === "object" && got.message !== null) {
+        this.ownerNotice(got.message as CommitTableSet);
+      }
+    }
+  }
+
+  private ownerNotice(m: CommitTableSet): void {
+    for (const conn of this.watchers.notify(m.txid, { flags: m.flags, tables: m.tables }, 0n)) {
+      conn.flushNotices();
+    }
+  }
+
+  // clientCommitted hands the engine thread a client commit's table set before it is published.
+  clientCommitted(txid: bigint, summary: PsCommitSummary): void {
+    this.events.postMessage({ txid, ...summary } satisfies CommitTableSet);
   }
 
   // keyEntropy: a worker thread shares no object with the engine, so its reseals draw from the OS.
@@ -341,6 +390,7 @@ function stop(id: number): void {
   db.server.close(() => {
     db.closeFile();
     db.notify.close();
+    db.events.close();
     signalAnswer(port, flag, { closed: true });
   });
   for (const connection of db.connections) connection.destroy();

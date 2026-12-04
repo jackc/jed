@@ -229,6 +229,17 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       case "COMMIT_EVENTS":
         value = events.splice(0, events.length).join("; ");
         break;
+      // COMMIT_EVENTS_WAIT n: as COMMIT_EVENTS once at least n events arrived (at most 10 s): the
+      // events another process's commit sends are delivered at a later event-loop turn.
+      case "COMMIT_EVENTS_WAIT": {
+        const want = Number.parseInt(argument, 10);
+        const deadline = Date.now() + 10_000;
+        while (events.length < want && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        value = events.splice(0, events.length).join("; ");
+        break;
+      }
       case "PAGE_COUNT":
         value = database.pageCount.toString();
         break;

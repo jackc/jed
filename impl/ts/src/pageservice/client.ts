@@ -21,7 +21,7 @@
 // end on an event port, so the handle can re-elect while its engine thread is idle. Node-only.
 
 import { tmpdir } from "node:os";
-import { MessageChannel, type MessagePort } from "node:worker_threads";
+import { MessageChannel, type MessagePort, receiveMessageOnPort } from "node:worker_threads";
 
 import type { BlockStore } from "../blockstore.ts";
 import { parseCommitMeta, resolutionDigest } from "../commit_manifest.ts";
@@ -37,6 +37,7 @@ import {
 } from "../format.ts";
 import { runSync } from "../execution.ts";
 import type { Environment } from "../environment.ts";
+import type { Notifier, PendingEvent } from "../notify.ts";
 import { Pager } from "../pager.ts";
 import { cacheBudget, DEFAULT_CACHE_BYTES, SharedPaging } from "../paging.ts";
 import { persistImpl } from "../persist.ts";
@@ -57,6 +58,8 @@ import {
   decodeFrame,
   encodeFrame,
   PS_BEGIN_WRITE_RELAXED,
+  PS_COMMIT_FLAG_SCHEMA_CHANGED,
+  PS_COMMIT_FLAG_TABLES_UNKNOWN,
   PS_ERROR_FLAG_FATAL,
   PS_HELLO_FLAG_READ_ONLY,
   PS_HELLO_OK_FLAG_CONNECTION_READ_ONLY,
@@ -65,7 +68,11 @@ import {
   PS_INVALIDATE_ALL,
   PS_MAX_FRAME_LENGTH,
   PS_PROTOCOL_VERSION,
+  PS_WATCH_FLAG_ON,
+  psCommitSummary,
   psMaxReadPages,
+  psUnknownSummary,
+  type PsCommitNotice,
   type PsIndexedPage,
   type PsMessage,
 } from "./codec.ts";
@@ -130,6 +137,9 @@ export class CommitLost extends Error {
   }
 }
 
+// nextWatchToken is the source of each connection's watch token (never 0).
+let nextWatchToken = 0;
+
 // readAheadDisabled turns read-ahead off for connections made afterwards
 // (setPageClientReadAheadForTesting).
 let readAheadDisabled = false;
@@ -157,7 +167,8 @@ let nextConn = 0;
 // WorkerLink is a connection on the process's socket worker (client_worker.ts): the engine thread posts
 // each request and blocks in Atomics.wait for the answer. The worker records the connection's end and
 // the owner's notices in a status buffer read here with atomic loads, and announces the end on an
-// event port.
+// event port. It posts each commit notice on the notice port, which this thread reads when the event
+// loop turns, and before any frame the worker tags as arriving after it.
 export class WorkerLink implements ClientLink {
   private readonly channel: BlockingChannel;
   private readonly conn = ++nextConn;
@@ -165,7 +176,12 @@ export class WorkerLink implements ClientLink {
   private readonly statusFlags = new Int32Array(this.status, 0, 2);
   private readonly events: MessagePort;
   private readonly remoteEvents: MessagePort;
-  // attached is set once the status buffer and the event port went to the worker.
+  private readonly notices: MessagePort;
+  private readonly remoteNotices: MessagePort;
+  // noticesTaken counts the commit notices handed to noticeHandler.
+  private noticesTaken = 0;
+  private noticeHandler: ((frame: Uint8Array) => void) | null = null;
+  // attached is set once the status buffer and the ports went to the worker.
   private attached = false;
   // stream is the stream transport this link's connections run (null: the owner's endpoint socket).
   private readonly stream: StreamTransport | null;
@@ -177,6 +193,34 @@ export class WorkerLink implements ClientLink {
     this.events = port1;
     this.remoteEvents = port2;
     this.events.unref();
+    const notices = new MessageChannel();
+    this.notices = notices.port1;
+    this.remoteNotices = notices.port2;
+    this.notices.on("message", (frame: Uint8Array) => this.takeNotice(frame));
+    this.notices.unref();
+  }
+
+  private takeNotice(frame: Uint8Array): void {
+    this.noticesTaken++;
+    this.noticeHandler?.(frame);
+  }
+
+  // takeNotices hands over the commit notices the worker posted before an answer's frame (all of them,
+  // for a lost connection), so they keep their place in the stream.
+  private takeNotices(answer: ClientAnswer): ClientAnswer {
+    let upTo = Number.POSITIVE_INFINITY;
+    if ("frame" in answer) upTo = answer.notices ?? 0;
+    else if (!("lost" in answer)) return answer;
+    while (this.noticesTaken < upTo) {
+      const got = receiveMessageOnPort(this.notices);
+      if (got === undefined) break;
+      this.takeNotice(got.message as Uint8Array);
+    }
+    return answer;
+  }
+
+  onCommitNotice(handler: (frame: Uint8Array) => void): void {
+    this.noticeHandler = handler;
   }
 
   connect(endpoint: string): ClientAnswer {
@@ -186,7 +230,10 @@ export class WorkerLink implements ClientLink {
     this.attached = true;
     request.status = this.status;
     request.events = this.remoteEvents;
-    return this.noted(this.channel.request(request, [this.remoteEvents]) as ClientAnswer);
+    request.notices = this.remoteNotices;
+    return this.noted(
+      this.channel.request(request, [this.remoteEvents, this.remoteNotices]) as ClientAnswer,
+    );
   }
 
   // noted records a stream transport's failure from a lost answer, for a failed open's message.
@@ -202,12 +249,14 @@ export class WorkerLink implements ClientLink {
   }
 
   wait(): ClientAnswer {
-    return this.noted(this.channel.wait() as ClientAnswer);
+    return this.takeNotices(this.noted(this.channel.wait() as ClientAnswer));
   }
 
   next(): ClientAnswer {
-    return this.noted(
-      this.channel.request({ op: "next", conn: this.conn } as ClientRequest) as ClientAnswer,
+    return this.takeNotices(
+      this.noted(
+        this.channel.request({ op: "next", conn: this.conn } as ClientRequest) as ClientAnswer,
+      ),
     );
   }
 
@@ -222,6 +271,9 @@ export class WorkerLink implements ClientLink {
     // turns, does not keep the engine its handler reaches.
     this.events.removeAllListeners();
     this.events.close();
+    this.noticeHandler = null;
+    this.notices.removeAllListeners();
+    this.notices.close();
   }
 
   lost(): boolean {
@@ -301,12 +353,71 @@ export class PageClient implements PageClientHandle {
   // discard holds the request ids whose replies nobody waits for (a fire-and-forget
   // request_ownership); they are dropped when they arrive.
   private readonly discard = new Set<number>();
+  // The handle's notification state (change-notifications.md §4), which this connection's commit
+  // notices, its watch's start, and its own acknowledged commits feed in stream order; deliver
+  // schedules their delivery at a later event-loop turn.
+  private notifier: Notifier | null = null;
+  private deliver: (() => void) | null = null;
+  // staged is the table set the handle staged for its commit of txid (README §3.5; null: unknown).
+  private staged: { txid: bigint; summary: PendingEvent | null } | null = null;
+  // watchToken is this connection's identity to the notifier, so only its own end stops the watch it
+  // started (a stale connection closed after a reconnect leaves the new one's).
+  private watchToken = ++nextWatchToken;
 
   constructor(dbPath: string, link?: ClientLink, stream: StreamTransport | null = null) {
     this.dbPath = dbPath;
     this.link = link ?? new WorkerLink(stream);
     this.stream = stream;
     this.readAhead = stream !== null && !readAheadDisabled;
+    this.link.onCommitNotice((frame) => this.commitNoticeFrame(frame));
+  }
+
+  // setNotifier gives the connection the handle's notification state.
+  setNotifier(notifier: Notifier, deliver: () => void): void {
+    this.notifier = notifier;
+    this.deliver = deliver;
+  }
+
+  // stageCommitSummary stages main's table set for the commit of txid (null: unknown).
+  stageCommitSummary(txid: bigint, summary: PendingEvent | null): void {
+    this.staged = { txid, summary };
+  }
+
+  // watchCommits sends watch_commits (README §3.8): start (on) or stop the owner's commit notices. A
+  // started watch takes effect at the reply's txid, in stream order; reportGap makes the commits the
+  // handle missed before it one unknown-tables event (a reconnect).
+  watchCommits(on: boolean, reportGap: boolean): bigint {
+    const reply = this.roundTrip({ kind: "watch_commits", flags: on ? PS_WATCH_FLAG_ON : 0 });
+    if (reply.kind !== "commits_watched") {
+      this.breakWith(engineError("protocol_violation", "unexpected reply to watch_commits"));
+      throw this.broken!;
+    }
+    if (on && this.notifier !== null) {
+      this.notifier.watchStarted(reply.txid, reportGap, this.watchToken);
+      this.deliver?.();
+    }
+    return reply.txid;
+  }
+
+  // commitNoticeFrame decodes a commit notice the link handed over.
+  private commitNoticeFrame(frame: Uint8Array): void {
+    let message: PsMessage;
+    try {
+      message = decodeFrame(frame, this.pageSize).message;
+    } catch (error) {
+      this.breakWith(error as EngineError);
+      return;
+    }
+    if (message.kind === "commit_notice") this.commitNotice(message);
+  }
+
+  // commitNotice queues the event of another process's commit the owner told this watcher of.
+  private commitNotice(m: PsCommitNotice): void {
+    const notifier = this.notifier;
+    if (notifier === null) return;
+    const tables = (m.flags & PS_COMMIT_FLAG_TABLES_UNKNOWN) === 0 ? m.tables : null;
+    notifier.foreign("main", m.txid, tables, (m.flags & PS_COMMIT_FLAG_SCHEMA_CHANGED) !== 0);
+    this.deliver?.();
   }
 
   // onLost installs the handler run (on the event loop) when the connection ends.
@@ -342,6 +453,7 @@ export class PageClient implements PageClientHandle {
     this.broken = null;
     this.nextId = 0;
     this.pageSize = 0;
+    this.watchToken = ++nextWatchToken;
     const answer = this.link.connect(endpoint);
     if (!("ok" in answer)) {
       return { ok: false, retry: true, error: connectionLost("lost" in answer ? answer.lost : "") };
@@ -395,6 +507,8 @@ export class PageClient implements PageClientHandle {
       if ("lost" in answer) {
         this.unsent = answer.unsent === true;
         this.broken = connectionLost(answer.lost);
+        // The watch ends with the connection (README §3.8).
+        this.notifier?.watchEndedBy(this.watchToken);
         throw this.broken;
       }
       if (!("frame" in answer)) {
@@ -411,6 +525,11 @@ export class PageClient implements PageClientHandle {
         throw error;
       }
       const reply = decoded.message;
+      if (decoded.requestId === 0 && reply.kind === "commit_notice") {
+        this.commitNotice(reply);
+        answer = this.link.next();
+        continue;
+      }
       if (
         (decoded.requestId === 0 && reply.kind === "notice") ||
         (decoded.requestId !== id && this.discard.delete(decoded.requestId))
@@ -451,6 +570,7 @@ export class PageClient implements PageClientHandle {
   private breakWith(error: EngineError): void {
     this.broken = error;
     this.link.disconnect();
+    this.notifier?.watchEndedBy(this.watchToken);
   }
 
   // request runs one request/reply round trip for a caller outside the engine paths (commit
@@ -682,6 +802,12 @@ export class PageClient implements PageClientHandle {
       );
     }
     const digest = resolutionDigest(meta);
+    // The table set staged for this commit, or unknown (README §3.5).
+    const staged = this.staged;
+    this.staged = null;
+    const own = staged !== null && staged.txid === m.txid ? staged.summary : null;
+    const summary =
+      own === null ? psUnknownSummary() : psCommitSummary(own.tables, own.schemaChanged);
     const sendPart = (part: PsMessage): void => {
       if (this.broken !== null) throw new NotCommitted(this.broken);
       this.send(part, false);
@@ -701,7 +827,7 @@ export class PageClient implements PageClientHandle {
     this.writeTxid = 0n;
     this.gateHeld = false;
     this.unsent = false;
-    const id = this.send({ kind: "commit_end" }, true);
+    const id = this.send({ kind: "commit_end", ...summary }, true);
     let reply: PsMessage;
     try {
       reply = this.awaitReply(id);
@@ -715,6 +841,9 @@ export class PageClient implements PageClientHandle {
       this.breakWith(engineError("protocol_violation", "unexpected reply to commit_end"));
       throw this.broken!;
     }
+    // Queued now, before any later notice is taken: the handle's own commit keeps its place in
+    // main's order (change-notifications.md §4).
+    if (own !== null) this.notifier?.committed([[{ ...own, database: "main" }, m.txid]]);
   }
 
   // releasePin sends end_read for a held version v.

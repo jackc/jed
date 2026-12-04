@@ -177,8 +177,23 @@ export interface ServiceOwnerHandle {
   // oldestPinnedLocked is the oldest version any client connection pins, or null (lock held).
   oldestPinnedLocked(): bigint | null;
   // published records a main-database commit: its version, meta page, written page indices, and the
-  // engine's facts after it.
-  published(txid: bigint, meta: Uint8Array, written: number[], facts: ServiceEngineFacts): void;
+  // engine's facts after it. summary is a reported commit's table set, whose notice every watcher is
+  // sent (spec/pageservice/README.md §3.8); null (a maintenance commit) sends none.
+  published(
+    txid: bigint,
+    meta: Uint8Array,
+    written: number[],
+    facts: ServiceEngineFacts,
+    summary: PendingEvent | null,
+  ): void;
+  // onClientCommit installs the core's handler for a client commit's table set (tables null:
+  // unknown), run before any of the core's sessions can adopt the commit or at a later event-loop
+  // turn (change-notifications.md §2.2); takeClientCommits runs it on every table set published so
+  // far that it has not seen.
+  onClientCommit(
+    handler: (txid: bigint, tables: string[] | null, schemaChanged: boolean) => void,
+  ): void;
+  takeClientCommits(): void;
   // compactedLocked resets the service after compaction published txid over paging (lock held).
   compactedLocked(txid: bigint, paging: SharedPaging, facts: ServiceEngineFacts): void;
   // keyBlockChanged records the key-block copy a credential change adopted once both pages were
@@ -392,6 +407,16 @@ export interface PageClientHandle {
   commitStatus(txid: bigint, digest: bigint): number;
   // lostCommit recognizes a commit failure whose acknowledgement was lost.
   lostCommit(error: unknown): { txid: bigint; digest: bigint; failure: Error } | null;
+  // --- change notifications (change-notifications.md §2.2, §4) ---
+  // setNotifier gives the connection the handle's notification state, which its commit notices, its
+  // watch's start, and its own acknowledged commits feed; deliver schedules their delivery.
+  setNotifier(notifier: Notifier, deliver: () => void): void;
+  // stageCommitSummary stages main's table set for the commit of txid, sent in its commit_end
+  // (README §3.5); a commit with none staged sends it unknown.
+  stageCommitSummary(txid: bigint, summary: PendingEvent | null): void;
+  // watchCommits starts (on) or stops the owner's commit notices (README §3.8) and returns the reply's
+  // txid; reportGap reports the commits missed before it as one unknown-tables event.
+  watchCommits(on: boolean, reportGap: boolean): bigint;
 }
 
 const pathEncoder = new TextEncoder();
@@ -503,8 +528,9 @@ class SharedCore {
   // name is the attachment an inner handle serves ("" for a host-facing handle: main).
   name = "";
   // notifier is the commit hook, its event queue, and the newest txid reported per database
-  // (change-notifications.md §4).
+  // (change-notifications.md §4); deliveryTimer is a delivery scheduled at a later event-loop turn.
   readonly notifier = new Notifier();
+  private deliveryTimer: ReturnType<typeof setTimeout> | null = null;
   // The handle's Environment (spec/design/environment.md §3): fixed at open/create and shared (by
   // reference) by every minted session, attachment, and temp domain — the storage owner's.
   readonly environment: Environment;
@@ -634,6 +660,61 @@ class SharedCore {
     return this.handoff !== null || this.serviceAttachCount > 0;
   }
 
+  // wantsTableSets reports whether a commit computes its table sets: a hook wants them, a page client
+  // sends them in commit_end, a serving owner sends them to watchers (change-notifications.md §4).
+  wantsTableSets(): boolean {
+    return this.notifier.on() || this.hasSharedCoordinator();
+  }
+
+  // stageCommitSummary hands main's table set for the commit of txid to a page client's connection,
+  // which sends it in commit_end (README §3.5).
+  stageCommitSummary(txid: bigint, summary: PendingEvent | null): void {
+    this.client?.stageCommitSummary(txid, summary);
+  }
+
+  // deliverLater delivers queued commit events at a later event-loop turn (change-notifications.md
+  // §2.3): the events that arrive with no call to deliver them — an owner's client commit, a
+  // watcher's commit notice. Never inside another call; and not while a session of this handle holds
+  // the writer gate, whose end delivers them. A hook that throws there ends that delivery; the events
+  // after it stay queued for the next delivery point.
+  deliverLater(): void {
+    if (this.deliveryTimer !== null || !this.notifier.waiting()) return;
+    this.deliveryTimer = setTimeout(() => {
+      this.deliveryTimer = null;
+      if (this.writerActive) return;
+      try {
+        this.notifier.deliver();
+      } catch {
+        // No call is there to report it to.
+      }
+    }, 0);
+    (this.deliveryTimer as { unref?: () => void }).unref?.();
+  }
+
+  // watchCommitsOn wires the current role to change notifications (change-notifications.md §4): a
+  // client's connection feeds the notifier and, while a hook is installed, watches its owner, a
+  // reconnect reporting the commits it missed meanwhile as one unknown-tables event; an owner hears of
+  // each client commit as its service publishes it.
+  watchCommitsOn(reportGap: boolean): void {
+    this.notifier.watchEnded();
+    const service = this.service;
+    if (service !== null) {
+      service.onClientCommit((txid, tables, schemaChanged) => {
+        this.notifier.foreign("main", txid, tables, schemaChanged);
+        this.deliverLater();
+      });
+    }
+    const client = this.client;
+    if (client === null) return;
+    client.setNotifier(this.notifier, () => this.deliverLater());
+    if (!this.notifier.on()) return;
+    try {
+      client.watchCommits(true, reportGap);
+    } catch {
+      // Best effort: a lost connection watches again when the handle reconnects.
+    }
+  }
+
   // refreshAndPinAll is a read begin over main and every service attachment: main first, then each
   // attachment in real-path order (refreshAndPin for each). It returns main's pinned version and role
   // generation and the attachment pins.
@@ -710,7 +791,14 @@ class SharedCore {
   // owner's validated-COW commit, or a client's CommitDelta through its owner, with a lost
   // acknowledgement resolved by re-election — then publishes it as a main commit is published. It
   // returns the attachment's committed snapshot afterwards.
-  commitServiceAttachment(snap: Snapshot, stagesRows: boolean): Snapshot {
+  // summary is the commit's table set (change-notifications.md §2.2): a client sends it in commit_end,
+  // an owner sends its watchers notices of it.
+  commitServiceAttachment(
+    snap: Snapshot,
+    stagesRows: boolean,
+    summary: PendingEvent | null,
+  ): Snapshot {
+    this.stageCommitSummary(snap.txid, summary);
     this.persist(snap, stagesRows);
     if (this.writerRoleChanged()) {
       // A lost acknowledgement resolved as committed under a new role: that role's committed state
@@ -719,7 +807,7 @@ class SharedCore {
     }
     snap.demoteCleanLeaves();
     if (this.client === null || snap.txid > this.committed.txid) this.committed = snap;
-    if (this.service !== null) this.publishService(snap.txid);
+    if (this.service !== null) this.publishService(snap.txid, summary);
     if (this.client !== null && this.storage.lastCommitMeta !== null) {
       this.client.adoptOwnCommit(snap.txid, this.storage.lastCommitMeta);
     }
@@ -842,8 +930,11 @@ class SharedCore {
       });
     }
     const client = this.client;
+    // The open-time pin goes first; then the watch follows the role (README §3.8), before a request for
+    // ownership: the Go and Rust frame order.
+    this.releaseIdlePins();
+    this.watchCommitsOn(true);
     if (client !== null) {
-      this.releaseIdlePins();
       if (this.handoff?.background !== false) client.onLost(() => this.backgroundReelect(gen));
       if (this.handoff?.ownership === "prefer" && client.ownerYields) {
         client.requestOwnershipNoWait();
@@ -1215,6 +1306,16 @@ class SharedCore {
   // count at the last reclamation stay the owner's: a client commit's free list is the committed one
   // minus the pages it reused.
   private adoptForeign(): void {
+    try {
+      this.adoptForeignCommits();
+    } finally {
+      // The adopted commits' table sets were handed over before they were published: queue their
+      // events now, so no begin observes one as an unknown commit (change-notifications.md §2.2).
+      this.service?.takeClientCommits();
+    }
+  }
+
+  private adoptForeignCommits(): void {
     const own = this.committed.txid;
     const pending = this.service!.pending(own);
     if (pending.txid <= own) return;
@@ -1294,23 +1395,31 @@ class SharedCore {
     // Not a host transaction: the hook is not told of it (change-notifications.md §2.2).
     this.notifier.advanced("main", snap.txid);
     this.committed = snap;
-    this.publishService(snap.txid);
+    this.publishService(snap.txid, null);
     this.planEpoch++;
   }
 
-  // publishService records a main-database commit of this engine in the service (README §4).
-  publishService(txid: bigint): void {
+  // publishService records a main-database commit of this engine in the service (README §4). summary
+  // is a reported commit's table set, whose notice the service sends every watcher (README §3.8); null
+  // for a maintenance commit.
+  publishService(txid: bigint, summary: PendingEvent | null): void {
     const st = this.storage;
     if (st.lastCommitMeta === null) return;
     let localOldest: bigint | null = null;
     for (const v of this.live.keys()) if (localOldest === null || v < localOldest) localOldest = v;
     this.serviceLocalOldest = localOldest !== null;
-    this.service!.published(txid, st.lastCommitMeta, st.lastCommitWritten, {
-      freeGenTxid: reuseGeneration(st),
-      liveAtCompaction: st.liveAtCompaction,
-      localOldest,
-      heldPages: st.incr?.held.length ?? 0,
-    });
+    this.service!.published(
+      txid,
+      st.lastCommitMeta,
+      st.lastCommitWritten,
+      {
+        freeGenTxid: reuseGeneration(st),
+        liveAtCompaction: st.liveAtCompaction,
+        localOldest,
+        heldPages: st.incr?.held.length ?? 0,
+      },
+      summary,
+    );
   }
 
   checkPid(): void {
@@ -1787,8 +1896,12 @@ class ServiceAttachment {
     this.realPath = realPath;
   }
 
-  commitServiceAttachment(snap: Snapshot, stagesRows: boolean): Snapshot {
-    return this.core.commitServiceAttachment(snap, stagesRows);
+  commitServiceAttachment(
+    snap: Snapshot,
+    stagesRows: boolean,
+    summary: PendingEvent | null,
+  ): Snapshot {
+    return this.core.commitServiceAttachment(snap, stagesRows, summary);
   }
 }
 
@@ -2203,6 +2316,7 @@ export class Database {
     core.client = pageService.client ?? null;
     // A gate the service hands over between transactions is taken at the next event-loop turn.
     core.service?.onHandoff(() => core.serviceHandoff());
+    core.watchCommitsOn(false);
     // No local reader follows an open, so a client's open-time pin is released at once.
     core.releaseIdlePins();
     return Database.over(core);
@@ -2251,6 +2365,13 @@ export class Database {
     const current: [string, bigint][] = [["main", this.core.committed.txid]];
     for (const [name, snap] of this.core.attached) current.push([name, snap.txid]);
     this.core.notifier.setHook(hook, current);
+    // A page client watches its owner's commits while it has a hook (spec/pageservice/README.md §3.8).
+    // Best effort: a lost connection watches again when its handle reconnects.
+    try {
+      this.core.client?.watchCommits(hook !== null, false);
+    } catch {
+      // See above.
+    }
   }
 
   // attach adds a database named `name` to this handle, reachable by the database qualifier
@@ -3836,8 +3957,11 @@ export class Session {
     const snap = this.engine.committed;
     // Attachment-only: main is unchanged, so its published root is reused as-is.
     if (!changes.main) this.queueCommitEvents(changes.events, 0n);
+    // Main's table set: a page client sends it with the commit, a serving owner to its watchers.
+    const mainSummary = changes.events.find((e) => e.database === "main") ?? null;
     if (changes.main) {
       snap.txid = this.baseVersion + 1n; // main-domain version and reclamation watermark
+      this.core.stageCommitSummary(snap.txid, mainSummary);
       // durable before publish (packs into the byte store, any host)
       yield* this.core.persistSteps(snap, this.engine.commitStagesRows);
       // Durable: queue the commit's events before its roots are visible (change-notifications.md §4),
@@ -3872,7 +3996,7 @@ export class Session {
     }
     if (changes.main && this.core.service !== null) {
       // The page service publishes the same version with its meta and written pages (README.md §4).
-      this.core.publishService(snap.txid);
+      this.core.publishService(snap.txid, mainSummary);
     }
     if (changes.main && this.core.client !== null && this.core.storage.lastCommitMeta !== null) {
       // A page client adopts its own commit: the owner published exactly this version, and no other

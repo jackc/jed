@@ -22,9 +22,11 @@ import type { Engine } from "../executor.ts";
 import type { FileHost } from "../filehost.ts";
 import type { ClientAnswer } from "../pageservice/client_worker.ts";
 import {
+  PS_CODE_COMMIT_NOTICE,
   PS_CODE_NOTICE,
   PS_NOTICE_YIELD_BEGUN,
   PS_NOTICE_YIELD_CANCELLED,
+  type PsCommitSummary,
   type PsIndexedPage,
   type PsOwnerRecord,
   psMaxReadPages,
@@ -33,6 +35,7 @@ import type { Delta } from "../pageservice/delta.ts";
 import type { ClientLink, OwnerLink, OwnerServeArgs, PageNet } from "../pageservice/net.ts";
 import { setClientCommitPlannedHook } from "../persist.ts";
 import {
+  CommitWatchers,
   type ConnSocket,
   Connection,
   type ServedDb,
@@ -234,16 +237,22 @@ class SimClientLink implements ClientLink {
   private readonly inbox: Uint8Array[] = [];
   private answer: ClientAnswer | null = null;
   private paused: bigint | null = null;
+  private commitNotice: ((frame: Uint8Array) => void) | null = null;
 
   constructor(net: SimNet, pid: number) {
     this.net = net;
     this.pid = pid;
   }
 
-  // arrive receives one frame from the owner: a notice is recorded (as the socket worker does), any
+  // arrive receives one frame from the owner: a notice is recorded (as the socket worker does), a
+  // commit notice handed to the client at once, in stream order (as Rust's reader thread does), any
   // other frame queued.
   arrive(frame: Uint8Array): void {
     const requestId = ((frame[5]! << 24) | (frame[6]! << 16) | (frame[7]! << 8) | frame[8]!) >>> 0;
+    if (requestId === 0 && frame[4] === PS_CODE_COMMIT_NOTICE) {
+      this.commitNotice?.(frame);
+      return;
+    }
     if (requestId !== 0 || frame[4] !== PS_CODE_NOTICE) {
       this.inbox.push(frame);
       return;
@@ -325,6 +334,10 @@ class SimClientLink implements ClientLink {
 
   // onLost: a simulated client never re-elects in the background (simulation-testing.md §14 S8).
   onLost(_handler: () => void): void {}
+
+  onCommitNotice(handler: (frame: Uint8Array) => void): void {
+    this.commitNotice = handler;
+  }
 }
 
 // SimServed is a simulated owner's service: the shared connection protocol on the engine thread. Its
@@ -344,6 +357,7 @@ class SimServed implements ServedDb, OwnerLink {
   readonly idleSessionTimeoutMs: number;
   readonly maxConnections: number;
   readonly connections = new Set<Connection>();
+  readonly watchers = new CommitWatchers();
   readonly gateWaits = false;
   stopped = false;
   private readonly net: SimNet;
@@ -385,6 +399,8 @@ class SimServed implements ServedDb, OwnerLink {
         net.close(end);
       },
       destroy: () => net.close(end),
+      needsDrain: () => false,
+      onDrain: () => {},
     };
     const connection = new Connection(this, socket);
     this.connections.add(connection);
@@ -532,7 +548,24 @@ class SimServed implements ServedDb, OwnerLink {
     for (const connection of this.connections) connection.answerParked();
   }
 
+  // takeOwnerNotices: the owner's own commits' notices are queued and written at publication
+  // (ownerCommitted), on this thread.
+  takeOwnerNotices(): void {}
+
+  // clientCommitted reports a client commit's table set to the owner's hook at once.
+  clientCommitted(txid: bigint, summary: PsCommitSummary): void {
+    this.args.onClientCommit(txid, summary);
+  }
+
   // --- OwnerLink ---
+
+  // ownerCommitted writes the owner's own commit's notices at once, in connection-id order, as the
+  // Go and Rust simulated owners write them on the publishing thread (simulation-testing.md §14).
+  ownerCommitted(txid: bigint, summary: PsCommitSummary): void {
+    for (const connection of this.watchers.notify(txid, summary, 0n)) connection.flushNotices();
+  }
+
+  takeClientCommits(): void {}
 
   stop(): void {
     this.stopped = true;

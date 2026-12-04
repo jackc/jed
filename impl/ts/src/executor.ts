@@ -4026,7 +4026,7 @@ export class Engine {
       }
       return;
     }
-    const notify = this.core?.notifier.on() ?? false;
+    const notify = this.core?.wantsTableSets() ?? false;
     this.commitChanges = {
       main: work !== null,
       attached: false,
@@ -4390,7 +4390,7 @@ export class Engine {
     }
     // The commit hook's table sets (change-notifications.md §4), before the working sets move.
     const events: PendingEvent[] = [];
-    if (this.core?.notifier.on() ?? false) {
+    if (this.core?.wantsTableSets() ?? false) {
       if (tx.mainDirty) events.push(working.pendingEvent("main", this.committed));
       for (const name of [...(tx.attachDirty ?? [])].sort(compareTextC)) {
         const ws = tx.attachWorking?.get(name);
@@ -4480,7 +4480,9 @@ export class Engine {
           // A file attachment under the page service commits through its inner handle, under the gate
           // this writer took for it (page-service.md §5.5).
           ws.txid = (this.attachedCommitted.get(name)?.txid ?? 0n) + 1n;
-          const committed = att.svc.commitServiceAttachment(ws, stagesRows);
+          // Its table set: a client sends it in commit_end, an owner to its watchers.
+          const summary = events.find((e) => e.database === name) ?? null;
+          const committed = att.svc.commitServiceAttachment(ws, stagesRows, summary);
           ws.freezeMutationGenerations();
           na.set(name, committed);
           continue;

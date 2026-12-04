@@ -9,7 +9,11 @@
 // notices, which the worker consumes itself and records in the connection's status buffer (a
 // SharedArrayBuffer the engine thread reads with atomic loads), and the connection's end, which it
 // records there too (waking an engine thread waiting for it) and announces on the connection's event
-// port, so the engine thread re-elects at its next idle event-loop turn. Node-only.
+// port, so the engine thread re-elects at its next idle event-loop turn. Commit notices
+// (spec/pageservice/README.md §3.8) carry a payload, so the worker posts each one whole on the
+// connection's notice port as it arrives, and tags every frame it hands the engine thread with how
+// many notices it posted before that frame: the engine thread takes those first, keeping the stream's
+// order, and takes the rest at its next idle event-loop turn. Node-only.
 
 import { spawn } from "node:child_process";
 import { createConnection } from "node:net";
@@ -17,6 +21,7 @@ import { type MessagePort, workerData } from "node:worker_threads";
 
 import { signalAnswer } from "./blocking.ts";
 import {
+  PS_CODE_COMMIT_NOTICE,
   PS_CODE_NOTICE,
   PS_MAX_FRAME_LENGTH,
   PS_NOTICE_YIELD_BEGUN,
@@ -38,21 +43,24 @@ export type ClientRequest =
       // command, when present, is the stream transport's command (spec/pageservice/README.md §5.3):
       // the connection is its stdin and stdout instead of a socket to endpoint.
       command?: string[];
-      // status and events are sent with a connection's first connect (events in the transfer list).
+      // status, events and notices are sent with a connection's first connect (the ports in the
+      // transfer list).
       status?: SharedArrayBuffer;
       events?: MessagePort;
+      notices?: MessagePort;
     }
   | { op: "send"; conn: number; frame: Uint8Array; reply: boolean }
   | { op: "next"; conn: number }
   | { op: "disconnect"; conn: number }
   | { op: "forget"; conn: number };
 
-// The worker's answers: connected (or a reply-less frame written), a reply frame, or the connection
-// is gone (unsent: it was already gone before the frame could be written; failure: a stream
+// The worker's answers: connected (or a reply-less frame written), a reply frame (notices: how many
+// commit notices the connection posted before it arrived, counted over the link's life), or the
+// connection is gone (unsent: it was already gone before the frame could be written; failure: a stream
 // transport's standard error tail, or why it could not run, for a failed open's message).
 export type ClientAnswer =
   | { ok: true }
-  | { frame: Uint8Array }
+  | { frame: Uint8Array; notices?: number }
   | { lost: string; unsent?: boolean; failure?: string };
 
 // STDERR_TAIL is how much of a stream transport's standard error a failed open reports.
@@ -78,17 +86,32 @@ class Connection {
   waiting = false;
   acking = false;
   buffered = new Uint8Array(0);
-  readonly frames: Uint8Array[] = [];
+  // frames are the received frames not yet handed over, each with the notice count before it.
+  readonly frames: { frame: Uint8Array; notices: number }[] = [];
+  // noticesPosted counts the commit notices posted on the notice port.
+  noticesPosted = 0;
+  notices: MessagePort | null = null;
   status: Int32Array | null = null;
   noticeConn: BigInt64Array | null = null;
   lostAt: Float64Array | null = null;
   events: MessagePort | null = null;
 
-  attach(status: SharedArrayBuffer, events: MessagePort | undefined): void {
+  attach(
+    status: SharedArrayBuffer,
+    events: MessagePort | undefined,
+    notices: MessagePort | undefined,
+  ): void {
     this.status = new Int32Array(status, 0, 2);
     this.noticeConn = new BigInt64Array(status, NOTICE_CONN_OFFSET, 1);
     this.lostAt = new Float64Array(status, LOST_AT_OFFSET, 1);
     if (events !== undefined) this.events = events;
+    if (notices !== undefined) this.notices = notices;
+  }
+
+  // handOver answers the waiting engine thread with the next received frame.
+  private handOver(): void {
+    const next = this.frames.shift()!;
+    this.answer({ frame: next.frame, notices: next.notices });
   }
 
   // markLost records the connection's end in the status buffer, wakes a waiting engine thread, and
@@ -155,10 +178,13 @@ class Connection {
       const requestId =
         ((frame[5]! << 24) | (frame[6]! << 16) | (frame[7]! << 8) | frame[8]!) >>> 0;
       if (requestId === 0 && frame[4] === PS_CODE_NOTICE) this.notice(frame);
-      else this.frames.push(frame);
+      else if (requestId === 0 && frame[4] === PS_CODE_COMMIT_NOTICE && this.notices !== null) {
+        this.notices.postMessage(frame);
+        this.noticesPosted++;
+      } else this.frames.push({ frame, notices: this.noticesPosted });
     }
     this.buffered = joined.slice(start);
-    if (this.waiting && this.frames.length > 0) this.answer({ frame: this.frames.shift()! });
+    if (this.waiting && this.frames.length > 0) this.handOver();
   }
 
   // lostAnswer is the answer for a lost connection, carrying a stream transport's failure.
@@ -262,7 +288,7 @@ class Connection {
     if (reply) {
       this.waiting = true;
       socket.write(frame);
-      if (this.frames.length > 0) this.answer({ frame: this.frames.shift()! });
+      if (this.frames.length > 0) this.handOver();
     } else {
       this.acking = true;
       socket.write(frame, () => {
@@ -274,7 +300,7 @@ class Connection {
   // next waits for the next frame (or the connection's loss) without sending.
   next(): void {
     if (this.frames.length > 0) {
-      this.answer({ frame: this.frames.shift()! });
+      this.handOver();
       return;
     }
     if (this.lost !== null || this.socket === null) {
@@ -302,7 +328,7 @@ port.on("message", (request: ClientRequest) => {
         c = new Connection();
         connections.set(request.conn, c);
       }
-      if (request.status !== undefined) c.attach(request.status, request.events);
+      if (request.status !== undefined) c.attach(request.status, request.events, request.notices);
       c.connect(request.endpoint, request.command);
       return;
     case "send":
@@ -319,6 +345,7 @@ port.on("message", (request: ClientRequest) => {
     case "forget":
       c?.disconnect();
       c?.events?.close();
+      c?.notices?.close();
       connections.delete(request.conn);
       return;
   }

@@ -15,7 +15,7 @@ import { type EngineError, engineError } from "../errors.ts";
 
 // --- constants (messages.toml top-level keys) ----------------------------------------------------
 
-export const PS_PROTOCOL_VERSION = 1;
+export const PS_PROTOCOL_VERSION = 2;
 export const PS_MAX_FRAME_LENGTH = 16777216;
 // length u32 + code u8 + request_id u32
 export const PS_HEADER_LENGTH = 9;
@@ -25,6 +25,8 @@ export const PS_MAX_INVALIDATION_ENTRIES = 65536;
 export const PS_MAX_REUSE_PAGES = 65536;
 export const PS_INVALIDATION_WINDOW_COMMITS = 256;
 export const PS_ENDPOINT_MAX_PATH_BYTES = 100;
+// A watcher with more unwritten commit notices than this has them folded into one (README §3.8).
+export const PS_MAX_QUEUED_COMMIT_NOTICES = 256;
 export const PS_OWNER_RECORD_MAGIC = "JEDOWNER";
 export const PS_OWNER_RECORD_VERSION = 1;
 
@@ -44,9 +46,10 @@ export const PS_CODE_COMMIT_END = 0x08;
 export const PS_CODE_ABORT = 0x09;
 export const PS_CODE_COMMIT_STATUS = 0x0a;
 export const PS_CODE_REQUEST_OWNERSHIP = 0x0b;
-// Reserved in protocol 1 (phases 6 and 7 define their bodies): decoding either is malformed.
+// Reserved (phases 6 and 7 define their bodies): decoding either is malformed.
 export const PS_CODE_SNAPSHOT_STREAM = 0x0c;
 export const PS_CODE_SUBSCRIBE = 0x0d;
+export const PS_CODE_WATCH_COMMITS = 0x0e;
 export const PS_CODE_HELLO_OK = 0x41;
 export const PS_CODE_READ_BEGUN = 0x42;
 export const PS_CODE_PAGES = 0x43;
@@ -54,6 +57,8 @@ export const PS_CODE_WRITE_BEGUN = 0x45;
 export const PS_CODE_COMMITTED = 0x48;
 export const PS_CODE_COMMIT_STATUS_REPLY = 0x4a;
 export const PS_CODE_OWNERSHIP_REPLY = 0x4b;
+export const PS_CODE_COMMITS_WATCHED = 0x4e;
+export const PS_CODE_COMMIT_NOTICE = 0x7d;
 export const PS_CODE_NOTICE = 0x7e;
 export const PS_CODE_ERROR = 0x7f;
 
@@ -68,6 +73,12 @@ export const PS_CREDENTIAL_KEY = 2;
 export const PS_HELLO_OK_FLAG_CONNECTION_READ_ONLY = 0x01;
 export const PS_HELLO_OK_FLAG_OWNER_READ_ONLY = 0x02;
 export const PS_HELLO_OK_FLAG_OWNER_YIELDS = 0x04;
+// commit_end.flags / commit_notice.flags: bit 0 the commit changed the catalog, bit 1 the table set
+// is unknown (the list is empty) (README §3.5)
+export const PS_COMMIT_FLAG_SCHEMA_CHANGED = 0x01;
+export const PS_COMMIT_FLAG_TABLES_UNKNOWN = 0x02;
+// watch_commits.flags bit 0: send commit notices (README §3.8)
+export const PS_WATCH_FLAG_ON = 0x01;
 // error.flags
 export const PS_ERROR_FLAG_FATAL = 0x01;
 // read_begun.invalidate / write_begun.invalidate
@@ -135,7 +146,17 @@ export type PsCommitBegin = {
   manifestPages: PsIndexedPage[];
 };
 export type PsCommitPages = { kind: "commit_pages"; pages: PsIndexedPage[] };
-export type PsCommitEnd = { kind: "commit_end" };
+// PsCommitEnd carries the commit's table set (README §3.5): flags bit 0 schema changed, bit 1
+// unknown (then tables is empty); tables sorted by bytes.
+export type PsCommitEnd = { kind: "commit_end"; flags: number; tables: string[] };
+export type PsWatchCommits = { kind: "watch_commits"; flags: number };
+export type PsCommitsWatched = { kind: "commits_watched"; txid: bigint };
+export type PsCommitNotice = {
+  kind: "commit_notice";
+  txid: bigint;
+  flags: number;
+  tables: string[];
+};
 export type PsAbort = { kind: "abort" };
 export type PsCommitStatus = { kind: "commit_status"; txid: bigint; digest: bigint };
 export type PsRequestOwnership = { kind: "request_ownership" };
@@ -182,7 +203,7 @@ export type PsError = {
   flags: number;
 };
 
-// PsMessage is every message with a defined body in protocol 1 (the reserved snapshot_stream and
+// PsMessage is every message with a defined body in protocol 2 (the reserved snapshot_stream and
 // subscribe have none). notice's catalog field `kind` is `noticeKind` here, since `kind` is the
 // union's discriminant.
 export type PsMessage =
@@ -204,6 +225,9 @@ export type PsMessage =
   | PsCommitted
   | PsCommitStatusReply
   | PsOwnershipReply
+  | PsWatchCommits
+  | PsCommitsWatched
+  | PsCommitNotice
   | PsNotice
   | PsError;
 
@@ -229,9 +253,33 @@ export const PS_MESSAGE_CODES: Record<PsMessage["kind"], number> = {
   committed: PS_CODE_COMMITTED,
   commit_status_reply: PS_CODE_COMMIT_STATUS_REPLY,
   ownership_reply: PS_CODE_OWNERSHIP_REPLY,
+  watch_commits: PS_CODE_WATCH_COMMITS,
+  commits_watched: PS_CODE_COMMITS_WATCHED,
+  commit_notice: PS_CODE_COMMIT_NOTICE,
   notice: PS_CODE_NOTICE,
   error: PS_CODE_ERROR,
 };
+
+// PsCommitSummary is a commit's table set as commit_end and commit_notice carry it (README §3.5).
+export type PsCommitSummary = { flags: number; tables: string[] };
+
+// psUnknownSummary is the table set a committer does not know: bit 1 set, the list empty, and
+// schema_changed with it.
+export function psUnknownSummary(): PsCommitSummary {
+  return { flags: PS_COMMIT_FLAG_SCHEMA_CHANGED | PS_COMMIT_FLAG_TABLES_UNKNOWN, tables: [] };
+}
+
+// psCommitSummary is the wire form of a commit's table set (tables sorted by bytes): unknown when its
+// commit_notice frame would exceed max_frame_length.
+export function psCommitSummary(tables: string[], schemaChanged: boolean): PsCommitSummary {
+  // A commit_notice's length field covers code, request id, txid, flags and the list count.
+  let length = 1 + 4 + 8 + 1 + 4;
+  for (const t of tables) {
+    length += 4 + UTF8_ENCODER.encode(t).length;
+    if (length > PS_MAX_FRAME_LENGTH) return psUnknownSummary();
+  }
+  return { flags: schemaChanged ? PS_COMMIT_FLAG_SCHEMA_CHANGED : 0, tables: tables.slice() };
+}
 
 function violation(message: string): EngineError {
   return engineError("protocol_violation", `page service: ${message}`);
@@ -370,6 +418,11 @@ class Writer {
     for (const p of list) this.page(p);
   }
 
+  stringList(list: string[]): void {
+    this.u32(list.length);
+    for (const s of list) this.string(s);
+  }
+
   indexedPageList(list: PsIndexedPage[]): void {
     this.u32(list.length);
     for (const item of list) {
@@ -419,6 +472,20 @@ function writeBody(w: Writer, m: PsMessage): void {
       w.indexedPageList(m.pages);
       return;
     case "commit_end":
+      w.u8(m.flags);
+      w.stringList(m.tables);
+      return;
+    case "watch_commits":
+      w.u8(m.flags);
+      return;
+    case "commits_watched":
+      w.u64(m.txid);
+      return;
+    case "commit_notice":
+      w.u64(m.txid);
+      w.u8(m.flags);
+      w.stringList(m.tables);
+      return;
     case "abort":
     case "request_ownership":
       return;
@@ -623,6 +690,14 @@ class Reader {
     return out;
   }
 
+  stringList(): string[] {
+    // Each item is at least its 4-byte length.
+    const count = this.count(4);
+    const out: string[] = [];
+    for (let i = 0; i < count; i++) out.push(this.string());
+    return out;
+  }
+
   indexedPageList(): PsIndexedPage[] {
     const count = this.count(4 + this.pageSize);
     const out: PsIndexedPage[] = [];
@@ -670,7 +745,7 @@ function readBody(r: Reader, code: number): PsMessage {
     case PS_CODE_COMMIT_PAGES:
       return { kind: "commit_pages", pages: r.indexedPageList() };
     case PS_CODE_COMMIT_END:
-      return { kind: "commit_end" };
+      return { kind: "commit_end", flags: r.u8(), tables: r.stringList() };
     case PS_CODE_ABORT:
       return { kind: "abort" };
     case PS_CODE_COMMIT_STATUS:
@@ -716,6 +791,12 @@ function readBody(r: Reader, code: number): PsMessage {
       return { kind: "commit_status_reply", status: r.u8() };
     case PS_CODE_OWNERSHIP_REPLY:
       return { kind: "ownership_reply", status: r.u8() };
+    case PS_CODE_WATCH_COMMITS:
+      return { kind: "watch_commits", flags: r.u8() };
+    case PS_CODE_COMMITS_WATCHED:
+      return { kind: "commits_watched", txid: r.u64() };
+    case PS_CODE_COMMIT_NOTICE:
+      return { kind: "commit_notice", txid: r.u64(), flags: r.u8(), tables: r.stringList() };
     case PS_CODE_NOTICE:
       return { kind: "notice", noticeKind: r.u8(), connectionId: r.u64() };
     case PS_CODE_ERROR:

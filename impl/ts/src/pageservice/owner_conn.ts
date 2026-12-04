@@ -41,20 +41,27 @@ import {
   FrameAccumulator,
   PS_ERROR_FLAG_FATAL,
   PS_BEGIN_WRITE_RELAXED,
+  PS_COMMIT_FLAG_TABLES_UNKNOWN,
   PS_HELLO_FLAG_READ_ONLY,
   PS_HELLO_OK_FLAG_CONNECTION_READ_ONLY,
   PS_HELLO_OK_FLAG_OWNER_READ_ONLY,
   PS_HELLO_OK_FLAG_OWNER_YIELDS,
   PS_INVALIDATE_ALL,
   PS_INVALIDATE_EXACT,
+  PS_MAX_QUEUED_COMMIT_NOTICES,
   PS_MAX_REUSE_PAGES,
   PS_NOTICE_YIELD_BEGUN,
   PS_OWNERSHIP_REFUSED,
   PS_OWNERSHIP_YIELDING,
   PS_PROTOCOL_VERSION,
+  PS_WATCH_FLAG_ON,
   type PsBeginWrite,
   type PsCommitBegin,
+  type PsCommitEnd,
+  type PsCommitNotice,
   type PsCommitPages,
+  type PsCommitSummary,
+  psUnknownSummary,
   type PsHello,
   type PsIndexedPage,
   type PsMessage,
@@ -76,11 +83,67 @@ let nextConnectionId = 0n;
 const GATE_POLL_MS = 500;
 
 // ConnSocket is one client connection's byte stream: write a frame, write a last frame and close, or
-// close at once.
+// close at once. needsDrain reports a stream whose buffered writes passed its high-water mark, and
+// onDrain runs a handler once when they drained: a watcher's commit notices wait for it (README §3.8).
 export interface ConnSocket {
   write(frame: Uint8Array): void;
   end(frame: Uint8Array): void;
   destroy(): void;
+  needsDrain(): boolean;
+  onDrain(handler: () => void): void;
+}
+
+// CommitWatchers are a served database's connections watching commits (README §3.8), in
+// connection-id order.
+export class CommitWatchers {
+  private list: Connection[] = [];
+
+  // watch starts (on) or stops conn's watch.
+  watch(conn: Connection, on: boolean): void {
+    this.list = this.list.filter((c) => c !== conn);
+    if (!on) return;
+    let at = 0;
+    while (at < this.list.length && this.list[at]!.id < conn.id) at++;
+    this.list.splice(at, 0, conn);
+  }
+
+  // notify queues the notice of reported commit txid with table set summary on every watcher but
+  // connection except (the committer; 0 for the owner's own commit), and returns those watchers, in
+  // connection-id order, for the caller to flush.
+  notify(txid: bigint, summary: PsCommitSummary, except: bigint): Connection[] {
+    const queued: Connection[] = [];
+    for (const conn of this.list) {
+      if (conn.id === except) continue;
+      if (conn.queueNotice({ kind: "commit_notice", txid, ...summary })) queued.push(conn);
+    }
+    return queued;
+  }
+}
+
+// tableSetFault is check C's table-set rule (README §3.5): names strictly ascending by bytes, none
+// empty, and none when the set is unknown. null when the set is well formed.
+function tableSetFault(m: PsCommitEnd): string | null {
+  if ((m.flags & PS_COMMIT_FLAG_TABLES_UNKNOWN) !== 0 && m.tables.length > 0) {
+    return "commit_end lists tables for an unknown table set";
+  }
+  if (m.tables.some((t) => t === "")) return "commit_end lists an empty table name";
+  for (let i = 1; i < m.tables.length; i++) {
+    if (compareBytes(m.tables[i - 1]!, m.tables[i]!) >= 0) {
+      return "commit_end's table set is not strictly ascending";
+    }
+  }
+  return null;
+}
+
+const UTF8 = new TextEncoder();
+
+// compareBytes orders two strings by their UTF-8 bytes.
+function compareBytes(left: string, right: string): number {
+  const a = UTF8.encode(left);
+  const b = UTF8.encode(right);
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
+  return a.length - b.length;
 }
 
 // ServedDb is one database a service serves, as its connections see it.
@@ -141,6 +204,15 @@ export interface ServedDb {
   stopServing(): void;
   broadcast(kind: number, connectionId: bigint): void;
   cancelYield(requester: bigint): void;
+  // watchers are the connections watching commits (README §3.8).
+  readonly watchers: CommitWatchers;
+  // takeOwnerNotices queues on the watchers the notices of the owner's own commits its engine thread
+  // published and this side has not queued yet (a worker thread's; a same-thread service queues them
+  // at publication).
+  takeOwnerNotices(): void;
+  // clientCommitted hands the owner's engine thread a client commit's table set, before the commit is
+  // published, so the owner reports it to its hook (change-notifications.md §2.2).
+  clientCommitted(txid: bigint, summary: PsCommitSummary): void;
 }
 
 // Failure is a protocol-level error answer: fatal ones close the connection.
@@ -239,7 +311,7 @@ export type WriteTxn = {
 export class Connection {
   private readonly db: ServedDb;
   private readonly socket: ConnSocket;
-  private readonly id: bigint;
+  readonly id: bigint;
   private readonly frames = new FrameAccumulator();
   private readonly pins = new Map<bigint, number>();
   private helloDone = false;
@@ -258,6 +330,12 @@ export class Connection {
   private parked: (() => void)[] = [];
   // session closes the connection after the idle-session timeout (page-service.md §11.1).
   private session: ReturnType<typeof setTimeout> | null = null;
+  // The connection's watch (README §3.8): watchFrom is the published version its watch_commits
+  // answered (null: not watching), and notices the commit notices queued and not yet written —
+  // written before any later reply, or as the socket drains.
+  private watchFrom: bigint | null = null;
+  private notices: PsCommitNotice[] = [];
+  private drainArmed = false;
 
   constructor(db: ServedDb, socket: ConnSocket) {
     this.db = db;
@@ -302,6 +380,9 @@ export class Connection {
   private teardown(): void {
     this.dead = true;
     this.parked = [];
+    this.db.watchers.watch(this, false);
+    this.watchFrom = null;
+    this.notices = [];
     if (this.session !== null) clearTimeout(this.session);
     this.session = null;
     if (this.write !== null && !this.write.finishing) this.abortWrite();
@@ -377,7 +458,7 @@ export class Connection {
         this.commitPages(m);
         return null;
       case "commit_end":
-        return this.commitEnd(requestId);
+        return this.commitEnd(requestId, m);
       case "abort":
         this.abort();
         return null;
@@ -385,6 +466,8 @@ export class Connection {
         return this.commitStatus(m.txid, m.digest);
       case "request_ownership":
         return this.requestOwnership();
+      case "watch_commits":
+        return this.watchCommits(m.flags);
       default:
         throw violation(`unexpected message ${m.kind}`);
     }
@@ -400,7 +483,7 @@ export class Connection {
     if (m.protocolMin > PS_PROTOCOL_VERSION || m.protocolMax < PS_PROTOCOL_VERSION) {
       throw new Failure(
         "0A000",
-        "unsupported page-service protocol; the owner speaks version 1",
+        "unsupported page-service protocol; the owner speaks version 2",
         true,
       );
     }
@@ -445,6 +528,70 @@ export class Connection {
       await state.waitFinishAsync(GATE_POLL_MS);
     }
     this.send(requestId, reply);
+  }
+
+  // watchCommits answers watch_commits (README §3.8): the connection becomes a watcher (or stops) as
+  // of the published version the reply names; it is sent a notice of every reported commit after it.
+  // The owner's own commits' notices may still wait to be taken from its engine thread, so the
+  // watcher skips those at or before the reply's version.
+  private watchCommits(flags: number): PsMessage {
+    const on = (flags & PS_WATCH_FLAG_ON) !== 0;
+    this.db.state.lock();
+    let txid: bigint;
+    try {
+      txid = this.db.state.committedTxidLocked();
+    } finally {
+      this.db.state.unlock();
+    }
+    if (on) {
+      if (this.watchFrom === null) this.watchFrom = txid;
+    } else {
+      this.watchFrom = null;
+      this.notices = [];
+    }
+    this.db.watchers.watch(this, on);
+    return { kind: "commits_watched", txid };
+  }
+
+  // queueNotice queues a commit notice; past the backlog limit the queue folds into one notice for its
+  // newest commit with an unknown table set (README §3.8). false when the connection does not take it
+  // (not watching, or the commit is at or before its watch).
+  queueNotice(notice: PsCommitNotice): boolean {
+    if (this.dead || this.watchFrom === null || notice.txid <= this.watchFrom) return false;
+    this.notices.push(notice);
+    if (this.notices.length > PS_MAX_QUEUED_COMMIT_NOTICES) {
+      this.notices = [{ kind: "commit_notice", txid: notice.txid, ...psUnknownSummary() }];
+    }
+    return true;
+  }
+
+  // flushNotices writes the queued notices while the socket takes them; a socket that needs to drain
+  // keeps the rest queued until it does, so a watcher that reads slowly never holds up a commit or
+  // grows the queue past the fold.
+  flushNotices(): void {
+    while (this.notices.length > 0 && !this.dead) {
+      if (this.socket.needsDrain()) {
+        if (!this.drainArmed) {
+          this.drainArmed = true;
+          this.socket.onDrain(() => {
+            this.drainArmed = false;
+            this.flushNotices();
+          });
+        }
+        return;
+      }
+      this.socket.write(encodeFrame(0, this.notices.shift()!, this.db.pageSize));
+    }
+  }
+
+  // writeNotices writes every queued notice, before a reply: a reply never overtakes a notice queued
+  // before it (README §3.8). The owner's own commits' notices are taken first.
+  private writeNotices(): void {
+    this.db.takeOwnerNotices();
+    const queued = this.notices;
+    if (queued.length === 0) return;
+    this.notices = [];
+    for (const notice of queued) this.socket.write(encodeFrame(0, notice, this.db.pageSize));
   }
 
   // requestOwnership answers request_ownership (README §6.5): an owner whose preference is yield, or
@@ -923,7 +1070,7 @@ export class Connection {
 
   // commitEnd runs check C; past it (the point of no return) the commit completes whatever the
   // connection does (README §3.5).
-  private commitEnd(requestId: number): PsMessage | null {
+  private commitEnd(requestId: number, m: PsCommitEnd): PsMessage | null {
     const w = this.write;
     if (w === null) {
       if (this.revoked) {
@@ -941,6 +1088,10 @@ export class Connection {
         w.failure = error;
       }
     }
+    if (w.failure === null) {
+      const fault = tableSetFault(m);
+      if (fault !== null) w.failure = new Error(fault);
+    }
     if (w.failure !== null) {
       const message = w.failure.message;
       this.abortWrite();
@@ -948,7 +1099,7 @@ export class Connection {
     }
     w.finishing = true;
     this.stopIdle();
-    this.finishClientCommit(requestId, w, w.delta!);
+    this.finishClientCommit(requestId, w, w.delta!, { flags: m.flags, tables: m.tables });
     return null;
   }
 
@@ -958,7 +1109,12 @@ export class Connection {
   // transaction begin), the acknowledgement, a cap flush when a relaxed commit filled the batch, then
   // either a gate handoff for a maintenance commit or the gate's release. A write or sync failure
   // poisons the owner.
-  private finishClientCommit(requestId: number, w: WriteTxn, d: Delta): void {
+  private finishClientCommit(
+    requestId: number,
+    w: WriteTxn,
+    d: Delta,
+    summary: PsCommitSummary,
+  ): void {
     const state = this.db.state;
     const codec = w.check.codec ?? null;
     if (codec !== null) {
@@ -992,6 +1148,12 @@ export class Connection {
     let quiet = false;
     let live = 0;
     let held = 0;
+    // The commit's table set (change-notifications.md §2.2): the owner's engine thread is handed it
+    // before the commit is published, so it reports it before any of its sessions can adopt the
+    // commit; every other watcher is queued its notice, after the owner's own commits' notices (this
+    // connection holds the gate, so every owner commit before it was published already).
+    this.db.takeOwnerNotices();
+    this.db.clientCommitted(d.txid, summary);
     state.lock();
     try {
       state.unpinLocked(w.base, 1);
@@ -1031,6 +1193,7 @@ export class Connection {
         leakDue(d.parsed, codec !== null, free.length, chain.length, held) ||
         free[free.length - 1] === d.parsed.pageCount - 1;
     }
+    const watchers = this.db.watchers.notify(d.txid, summary, this.id);
     const maintenance = this.db.maintenanceDue(due);
     const n = this.pins.get(w.base) ?? 0;
     if (n <= 1) this.pins.delete(w.base);
@@ -1045,6 +1208,9 @@ export class Connection {
     }
     if (hook === ACK_HANG_UP) this.socket.destroy();
     else this.send(requestId, { kind: "committed", txid: d.txid });
+    // The other watchers' notices go out right after the acknowledgement, in connection-id order
+    // (the simulator's frame order, spec/design/simulation-testing.md §14).
+    for (const conn of watchers) conn.flushNotices();
     // A relaxed client commit that brought the pending set to the batch cap is flushed now, before any
     // maintenance commit, and that flush shrinks nothing (README §3.5). A failed flush poisons the
     // owner, which stops serving.
@@ -1074,6 +1240,7 @@ export class Connection {
 
   private send(requestId: number, m: PsMessage): void {
     if (this.dead) return;
+    this.writeNotices();
     this.socket.write(encodeFrame(requestId, m, this.db.pageSize));
   }
 
@@ -1106,6 +1273,7 @@ export class Connection {
       { kind: "error", sqlstate, message, detail: "", flags: fatal ? PS_ERROR_FLAG_FATAL : 0 },
       this.db.pageSize,
     );
+    this.writeNotices();
     if (!fatal) {
       this.socket.write(frame);
       return;

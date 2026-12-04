@@ -50,7 +50,7 @@ import { entryBytes } from "./memsize.ts";
 import { chargeHashKeys } from "./key_meter.ts";
 import type { TableStore } from "./storage.ts";
 import type { KeyBound } from "./pmap.ts";
-import type { Notifier } from "./notify.ts";
+import type { Notifier, PendingEvent } from "./notify.ts";
 
 // ReadPin is a writable-CTE read pin (spec/design/writable-cte.md §2): the pre-statement snapshot of
 // each database domain a statement can read. A statement cannot attach or detach a database, so the
@@ -1005,7 +1005,13 @@ export type Attachment = {
 // (shared.ts implements it): commitServiceAttachment commits the attachment's working snapshot through
 // its inner handle, under the gate the writer holds, and returns the attachment's committed snapshot.
 export interface ServiceAttachmentHandle {
-  commitServiceAttachment(snap: Snapshot, stagesRows: boolean): Snapshot;
+  // summary is the commit's table set (change-notifications.md §2.2): a client sends it in
+  // commit_end, an owner sends its watchers notices of it; null when unknown.
+  commitServiceAttachment(
+    snap: Snapshot,
+    stagesRows: boolean,
+    summary: PendingEvent | null,
+  ): Snapshot;
 }
 
 // AttachmentCore is the minimal view of the shared core the executor needs for attachment routing
@@ -1015,9 +1021,11 @@ export interface ServiceAttachmentHandle {
 // shared.ts) because shared.ts imports the Engine, not the reverse.
 export interface AttachmentCore {
   attachments: Map<string, Attachment>;
-  // The handle's change-notification state (change-notifications.md §4): a commit computes its
-  // table sets only while a hook is installed.
+  // The handle's change-notification state (change-notifications.md §4).
   notifier: Notifier;
+  // wantsTableSets reports whether a commit computes its table sets: a hook wants them, a page client
+  // sends them in commit_end, a serving owner sends them to watchers (change-notifications.md §4).
+  wantsTableSets(): boolean;
   hasLiveReaders(): boolean;
   mainIsDurable(): boolean;
   // The committed-storage budget hooks (memory.md §8.3): an attachment's published committed root,
