@@ -4294,7 +4294,7 @@ func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []store
 		return encodeBool(src.cBool), false, true
 	case reConstUuid:
 		return src.cBytea, false, true
-	case reConstTimestamp, reConstTimestamptz:
+	case reConstTimestamp, reConstTimestamptz, reConstDate:
 		return encodeInt(pkType, src.cInt), false, true
 	case reConstText:
 		return encodeTextBound(src.cText, coll)

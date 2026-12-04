@@ -1,0 +1,67 @@
+# Lookups on a date key bounded by a date literal (types.md, date.md §2; cost.md §3 "bounded
+# scan"): a primary-key equality, a range, an IN list, and a secondary index, each with the date
+# spelled as a typed literal, as an adapted string, and as constant date arithmetic, which plan-time
+# folding turns into a literal (planner.md §3.7). Rows are PostgreSQL's.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, expr.in_list, query.constant_folding, expr.arithmetic, types.i32, types.date, resource.cost_metering
+
+statement ok
+CREATE TABLE dk (d date PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO dk VALUES ('2011-08-12', 1), ('2011-08-13', 2), ('2011-08-14', 3), ('2024-02-29', 4), ('1999-12-31', 5)
+
+# cost: 4
+query I nosort
+SELECT v FROM dk WHERE d = DATE '2011-08-13'
+----
+2
+
+query I nosort
+SELECT v FROM dk WHERE d = '2024-02-29'
+----
+4
+
+# cost: 4
+query I nosort
+SELECT v FROM dk WHERE d = DATE '2000-01-01' + 4242
+----
+2
+
+query I nosort
+SELECT v FROM dk WHERE d > DATE '2011-08-12' AND d <= DATE '2011-08-14' ORDER BY d
+----
+2
+3
+
+query I nosort
+SELECT v FROM dk WHERE d IN (DATE '1999-12-31', DATE '2011-08-14', DATE '2030-01-01') ORDER BY d
+----
+5
+3
+
+query I nosort
+SELECT v FROM dk WHERE d = DATE '2011-08-15'
+----
+
+statement ok
+CREATE TABLE ds (id i32 PRIMARY KEY, d date)
+
+statement ok
+CREATE INDEX ds_d ON ds (d)
+
+statement ok
+INSERT INTO ds VALUES (1, '2011-08-12'), (2, '2011-08-13'), (3, '2011-08-13'), (4, '2024-02-29'), (5, NULL)
+
+# cost: 13
+query I nosort
+SELECT id FROM ds WHERE d = DATE '2011-08-13' ORDER BY id
+----
+2
+3
+
+query I nosort
+SELECT id FROM ds WHERE d >= DATE '2000-01-01' + 4242 ORDER BY id
+----
+2
+3
+4

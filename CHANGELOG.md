@@ -221,6 +221,10 @@ All notable changes to jed are documented here. The format follows
 
 ### Fixed
 
+- **Go: a lookup on a `date` key compared with a `date` literal found no rows.** A primary-key or
+  secondary-index bound such as `WHERE d = DATE '2011-08-13'` (or `d = '2011-08-13'`, or a range on
+  `d`) encoded no key in the Go core, so an equality returned nothing. Rust and TypeScript were
+  correct (`query/date_key_lookup.test`).
 - **A page client resolving a lost commit acknowledgement resumes at a deterministic version**
   ([pageservice/README.md §3.1](spec/pageservice/README.md)). When the connection dropped before the
   owner acknowledged a client's commit, the Go and Rust owners could admit the reconnecting client
