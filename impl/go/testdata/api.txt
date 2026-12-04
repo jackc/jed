@@ -234,6 +234,11 @@ field CollationInfo.IsDefault bool
 field CollationInfo.Name string
 field CollationInfo.UnicodeVersion string
 field CollationInfo.Verdict CollationVerdict
+field CommitEvent.Database string
+field CommitEvent.SchemaChanged bool
+field CommitEvent.Tables []string
+field CommitEvent.TablesKnown bool
+field CommitEvent.Txid uint64
 field CreateOptions.Credential *Credential
 field CreateOptions.Environment *Environment
 field CreateOptions.FileLockTimeout *time.Duration
@@ -400,6 +405,7 @@ method (*Database) BeginFunc(context.Context, TxOptions, func(tx *Transaction) e
 method (*Database) ChangeCredential(context.Context, string, *Credential, Argon2Params) error
 method (*Database) Close() error
 method (*Database) Compact(context.Context, string) error
+method (*Database) DataVersion(string) (uint64, error)
 method (*Database) Detach(string) error
 method (*Database) Environment() *Environment
 method (*Database) Exec(context.Context, string, ...any) (Result, error)
@@ -419,6 +425,7 @@ method (*Database) ReadOnly() bool
 method (*Database) Rekey(context.Context, string, *Credential, Argon2Params) error
 method (*Database) Serialize(context.Context, string) ([]byte, error)
 method (*Database) Session(SessionOptions) (*Session, error)
+method (*Database) SetCommitHook(func(CommitEvent))
 method (*Database) SetMaxStorageBytes(string, int64) error
 method (*Database) StorageBytes(string) (int64, error)
 method (*Database) UpgradeCollations(context.Context) (int, error)
@@ -568,6 +575,7 @@ type AttachSource struct
 type ClockSource interface
 type CollationInfo struct
 type CollationVerdict int
+type CommitEvent struct
 type CreateOptions struct
 type Credential struct
 type Database struct

@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -406,6 +407,12 @@ type simProc struct {
 	db   *Database
 	host *simLockHost
 	env  *Environment // the Environment it opened with (newEnv)
+	// events are the commit events its hook has received and the oracle has not yet checked
+	// (change-notifications.md; simulation-testing.md §8.3); eventTxids is, per database, the newest
+	// event txid it has delivered.
+	eventsMu   sync.Mutex
+	events     []CommitEvent
+	eventTxids map[string]uint64
 }
 
 // simDB is one database's oracle state (simulation-testing.md §8.1–8.3): main, or a file attachment
@@ -849,7 +856,15 @@ func (r *simRunner) openProc(pid int) error {
 	if err != nil {
 		return err
 	}
-	r.procs[pid] = &simProc{pid: pid, db: db, env: env}
+	p := &simProc{pid: pid, db: db, env: env, eventTxids: make(map[string]uint64)}
+	// Every process records its commit events for the notification oracle (§8.3); the hook does no
+	// I/O, so it changes nothing the trace observes.
+	db.SetCommitHook(func(e CommitEvent) {
+		p.eventsMu.Lock()
+		p.events = append(p.events, e)
+		p.eventsMu.Unlock()
+	})
+	r.procs[pid] = p
 	r.cur, r.db = pid, db
 	if r.service {
 		// Every process attaches every tracked attachment whose file exists: the owner of the file, or
@@ -1029,7 +1044,7 @@ func (r *simRunner) run() {
 	m.addHistory(m.version, d)
 	r.observeGrowth(m)
 	for i := range r.tr.steps {
-		if !r.step(i) || r.violation != "" {
+		if !r.step(i) || !r.checkCommitEvents(i) || r.violation != "" {
 			return
 		}
 	}
@@ -1054,6 +1069,31 @@ func (r *simRunner) image(d *simDB) []byte {
 func (r *simRunner) mainImage() []byte { return r.image(r.main()) }
 
 // step runs one trace step; false stops the run. A panic anywhere is a violation.
+// checkCommitEvents is the notification oracle (change-notifications.md §2.3): each process's commit
+// events name, per database, strictly increasing versions, none past the newest attempted.
+func (r *simRunner) checkCommitEvents(i int) bool {
+	for _, pid := range r.livePids() {
+		p := r.procs[pid]
+		p.eventsMu.Lock()
+		events := p.events
+		p.events = nil
+		p.eventsMu.Unlock()
+		for _, e := range events {
+			last := p.eventTxids[e.Database]
+			if e.Txid <= last {
+				r.fail(i, "p%d was told of version %d of %s after version %d", pid, e.Txid, e.Database, last)
+				return false
+			}
+			p.eventTxids[e.Database] = e.Txid
+			if d := r.dbs[e.Database]; d != nil && e.Txid > d.maxAttempted {
+				r.fail(i, "p%d was told of version %d of %s, which was never attempted (latest attempted %d)", pid, e.Txid, e.Database, d.maxAttempted)
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (r *simRunner) step(i int) (cont bool) {
 	defer func() {
 		if p := recover(); p != nil {

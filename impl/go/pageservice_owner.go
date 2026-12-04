@@ -1510,6 +1510,8 @@ func (c *sharedCore) maintenanceCommit(o *pageServiceOwner) {
 		}
 		return
 	}
+	// Not a host transaction: the hook is not told of it (change-notifications.md §2.2).
+	c.notifier.advanced("main", snap.txid)
 	c.liveMu.Lock()
 	c.roots.Store(&roots{committed: snap, attached: rt.attached})
 	o.published(snap.txid, st.lastMeta, st.lastWritten)

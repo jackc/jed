@@ -195,7 +195,7 @@ func (db *engine) restoreSessionState(tx *activeTx) {
 // durable-write failure leaves committed untouched and propagates. Returns to autocommit.
 func (db *engine) commitTx() (outcome, error) {
 	db.stagedAttachments = nil
-	db.commitChanges.main, db.commitChanges.attached = false, false
+	db.commitChanges = commitChangeSet{}
 	tx := db.session.tx
 	if tx == nil {
 		return outcome{Kind: outcomeStatement, Cost: 0}, nil
@@ -262,6 +262,24 @@ func (db *engine) commitTx() (outcome, error) {
 		if err := db.core.precheckBudgets(main, db.core.committedVersion()+1, mainStagesRows, attached); err != nil {
 			db.restoreSessionState(tx)
 			return outcome{}, err
+		}
+	}
+	// The commit hook's table sets (change-notifications.md §4), before the working sets move.
+	var events []pendingEvent
+	if db.core != nil && db.core.notifier.enabled() {
+		if tx.mainDirty {
+			events = append(events, working.pendingEvent("main", db.committed))
+		}
+		names := make([]string, 0, len(tx.attachDirty))
+		for name := range tx.attachDirty {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			ws, base := tx.attachWorking[name], db.attachedCommitted[name]
+			if ws != nil && base != nil {
+				events = append(events, ws.pendingEvent(name, base))
+			}
 		}
 	}
 	// One durable writer per transaction (attached-databases.md §5): at most one FILE-backed database —
@@ -401,8 +419,7 @@ func (db *engine) commitTx() (outcome, error) {
 		db.attachedCommitted = na
 		db.stagedAttachments = staged
 	}
-	db.commitChanges.main = tx.mainDirty
-	db.commitChanges.attached = len(tx.attachDirty) > 0
+	db.commitChanges = commitChangeSet{main: tx.mainDirty, attached: len(tx.attachDirty) > 0, events: events}
 	return outcome{Kind: outcomeStatement, Cost: 0}, nil
 }
 

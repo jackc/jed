@@ -178,6 +178,7 @@ func (c *sharedCore) refreshAndPinAll() (*roots, uint64, uint64, []attachPin, er
 		c.deregisterPin(gen, v)
 		return nil, 0, 0, nil, err
 	}
+	c.observeCommits(rt.committed.txid, rt.attached)
 	return rt, v, gen, pins, nil
 }
 

@@ -30,7 +30,7 @@ type engine struct {
 	stmtParams *stmtParams
 	// commitChanges reports the changed domains of the last commit (or host catalog op) to the shared
 	// session, whose publish consumes and clears it so it persists only changed domains.
-	commitChanges struct{ main, attached bool }
+	commitChanges commitChangeSet
 	committed     *snapshot
 	// dirSynced is whether this single handle has made its file's directory entry durable; the first
 	// durable commit after open does it once (storage.syncDirectoryOnce, validated-cow.md §3).
@@ -1727,7 +1727,10 @@ func (db *engine) adoptHostWrite(work *snapshot, changed bool) {
 		}
 		return
 	}
-	db.commitChanges.main, db.commitChanges.attached = changed, false
+	db.commitChanges = commitChangeSet{main: changed}
+	if changed && db.core != nil && db.core.notifier.enabled() {
+		db.commitChanges.events = []pendingEvent{work.pendingEvent("main", db.committed)}
+	}
 	if changed {
 		work.freezeMutationGenerations()
 		db.committed = work

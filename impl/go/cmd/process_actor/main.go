@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	jed "github.com/jackc/jed/impl/go"
@@ -131,6 +132,9 @@ func run() error {
 
 	var reader *jed.Session
 	var writer *jed.Session
+	// The commit events a COMMIT_HOOK hook recorded, cleared by COMMIT_EVENTS.
+	var eventsMu sync.Mutex
+	var events []string
 	scanner := bufio.NewScanner(os.Stdin)
 	// A command line carries hex-encoded SQL, which may exceed bufio's 64 KiB default token.
 	scanner.Buffer(make([]byte, 64*1024), 16<<20)
@@ -225,6 +229,27 @@ func run() error {
 			}
 		case "TXID":
 			value = strconv.FormatUint(db.Version(), 10)
+		// Change notifications (spec/design/change-notifications.md): DATA_VERSION [database],
+		// COMMIT_HOOK installs a recording hook, COMMIT_EVENTS returns and clears its events.
+		case "DATA_VERSION":
+			name := argument
+			if name == "" {
+				name = "main"
+			}
+			var v uint64
+			v, err = db.DataVersion(name)
+			value = strconv.FormatUint(v, 10)
+		case "COMMIT_HOOK":
+			db.SetCommitHook(func(e jed.CommitEvent) {
+				eventsMu.Lock()
+				events = append(events, renderEvent(e))
+				eventsMu.Unlock()
+			})
+		case "COMMIT_EVENTS":
+			eventsMu.Lock()
+			value = strings.Join(events, "; ")
+			events = nil
+			eventsMu.Unlock()
 		case "PAGE_COUNT":
 			value = strconv.FormatUint(uint64(jed.PageCountForTesting(db)), 10)
 		case "CLOSE":
@@ -363,6 +388,23 @@ func ownerEnvironment(root string) (*jed.Environment, error) {
 // "<elapsed ns>:<checksum>". argument is "<iterations>[\t<rows>]". Probe k reads id
 // (k * 7919) mod rows + 1, so every core runs the same workload; the checksum is the sum of the
 // values read (TIME_LOOKUPS), the last scan's sum (TIME_SCAN), or 0 (TIME_COMMITS).
+// renderEvent renders a commit event as the process corpus spells it: `database txid tables[ schema]`,
+// the tables comma-separated, `-` for none, `?` for unknown (spec/design/change-notifications.md §2).
+func renderEvent(e jed.CommitEvent) string {
+	tables := "?"
+	if e.TablesKnown {
+		tables = "-"
+		if len(e.Tables) > 0 {
+			tables = strings.Join(e.Tables, ",")
+		}
+	}
+	schema := ""
+	if e.SchemaChanged {
+		schema = " schema"
+	}
+	return fmt.Sprintf("%s %d %s%s", e.Database, e.Txid, tables, schema)
+}
+
 func timed(db *jed.Database, command, argument string) (string, error) {
 	fields := strings.Split(argument, "\t")
 	n, _ := strconv.ParseInt(fields[0], 10, 64)

@@ -144,6 +144,9 @@ type sharedCore struct {
 	writerPins         []attachPin
 	// name is the attachment an inner handle serves ("" for a host-facing handle: main).
 	name string
+	// notifier is the commit hook, its event queue, and the newest txid reported per database
+	// (change-notifications.md §4).
+	notifier notifier
 	// env is the handle's Environment (spec/design/environment.md), supplied in the create/open
 	// options (or a fresh empty one), shared (by pointer) into every minted session's sessionState and
 	// every attachment's snapshot. Never nil; immutable for the handle's lifetime.
@@ -2267,6 +2270,7 @@ func (db *Database) attach(name string, source AttachSource, readOnly bool, done
 		na[k] = v
 	}
 	na[lname] = root
+	c.notifier.attached(lname, root.txid)
 	c.roots.Store(&roots{committed: old.committed, attached: na})
 	c.liveMu.Unlock()
 	return nil
@@ -2314,6 +2318,7 @@ func (db *Database) Detach(name string) error {
 		}
 	}
 	c.roots.Store(&roots{committed: old.committed, attached: na})
+	c.notifier.detached(lname)
 	c.liveMu.Unlock()
 	c.releaseWriter()
 	if att.svc != nil {
@@ -2961,7 +2966,23 @@ func (s *Session) queryValues(sql string, params []Value) (*Rows, error) {
 // a data-modifying WITH). Shared by Query (parse-then-route, sc nil) and a prepared query
 // (the *Prepared methods pass the statement's stmtCache), so a prepared query streams and pins its
 // snapshot exactly like an ad-hoc one but reuses its cached plan across executes.
-func (s *Session) queryStmt(stmt statement, params []Value, sc *stmtCache, ic *insertStmtCache) (*Rows, error) {
+func (s *Session) queryStmt(stmt statement, params []Value, sc *stmtCache, ic *insertStmtCache) (rows *Rows, err error) {
+	rows, err = s.queryStmtRouted(stmt, params, sc, ic)
+	// The statement's begin may have observed other processes' commits (change-notifications.md
+	// §2.2), and an autocommit write queued its own. A hook that panics does not leak the cursor's pin.
+	delivered := false
+	defer func() {
+		if !delivered && rows != nil {
+			_ = rows.Close()
+		}
+	}()
+	s.deliverCommitEvents()
+	delivered = true
+	return rows, err
+}
+
+// queryStmtRouted is queryStmt's routing, before it delivers queued commit events.
+func (s *Session) queryStmtRouted(stmt statement, params []Value, sc *stmtCache, ic *insertStmtCache) (*Rows, error) {
 	if s.pendingErr != nil {
 		return nil, s.pendingErr
 	}
@@ -3171,6 +3192,7 @@ func (s *Session) dispatch(stmt statement, params []Value, ic *insertStmtCache) 
 	}
 	s.core.releaseWriter()
 	s.gateHeld = false
+	s.deliverCommitEvents()
 	return out, err
 }
 
@@ -3220,6 +3242,11 @@ func (s *Session) beginBlock(writable, modeSet bool) (outcome, error) {
 		s.core.releaseWriter()
 		s.gateHeld = false
 	}
+	if err == nil {
+		// The begin may have observed other processes' commits (change-notifications.md §2.2); a
+		// writable block keeps them queued until it ends.
+		s.deliverCommitEvents()
+	}
 	return out, err
 }
 
@@ -3250,6 +3277,7 @@ func (s *Session) endBlock(commit bool) (outcome, error) {
 		out, err = s.engine.rollbackTx()
 	}
 	s.finishBlock()
+	s.deliverCommitEvents()
 	return out, err
 }
 
@@ -3309,6 +3337,7 @@ func (s *Session) refreshCommitted() {
 	s.baseVersion = rt.committed.txid
 	s.engine.committed = rt.committed
 	s.engine.attachedCommitted = s.core.writerView(rt) // the latest attached roots together (§5)
+	s.core.observeCommits(rt.committed.txid, s.engine.attachedCommitted)
 }
 
 // publish stores the engine's committed root into the shared cell at the next version (the §3 commit
@@ -3326,7 +3355,7 @@ func (s *Session) publish() error {
 	// reported, so no later publish can reuse them; an unchanged commit writes nothing and keeps main's
 	// version.
 	changes := s.engine.commitChanges
-	s.engine.commitChanges.main, s.engine.commitChanges.attached = false, false
+	s.engine.commitChanges = commitChangeSet{}
 	if !changes.main && !changes.attached {
 		return nil
 	}
@@ -3352,6 +3381,9 @@ func (s *Session) publish() error {
 		s.engine.committed = snap
 		s.baseVersion++
 	}
+	// Durable: queue the commit's events before its roots are visible (change-notifications.md §4), so
+	// no begin observes this commit as another process's.
+	s.queueCommitEvents(changes.events, snap.txid)
 	// The N-root commit (attached-databases.md §5): publish the new main root TOGETHER with the current
 	// attached roots in one atomic Store, so a reader pins a consistent cross-database snapshot. commitTx
 	// already adopted each dirtied attachment's working root into engine.attachedCommitted (and staged its
@@ -3390,6 +3422,32 @@ func (s *Session) publish() error {
 	}
 	s.core.adoptAttachments(staged, s.engine.attachedCommitted)
 	return nil
+}
+
+// queueCommitEvents queues a durable commit's events with their txids: main's is mainTxid, an
+// attachment's its new committed root's (change-notifications.md §4).
+func (s *Session) queueCommitEvents(events []pendingEvent, mainTxid uint64) {
+	if len(events) == 0 {
+		return
+	}
+	txids := make([]uint64, len(events))
+	for i, event := range events {
+		if event.database == "main" {
+			txids[i] = mainTxid
+		} else if att := s.engine.attachedCommitted[event.database]; att != nil {
+			txids[i] = att.txid
+		}
+	}
+	s.core.notifier.committed(events, txids)
+}
+
+// deliverCommitEvents delivers queued commit events (change-notifications.md §2.3), unless this
+// session holds the writer gate: a hook that writes would wait on it. They are delivered when the
+// block ends.
+func (s *Session) deliverCommitEvents() {
+	if !s.gateHeld {
+		s.core.notifier.deliver()
+	}
 }
 
 // commitBlock commits an open write block / write session (publish + release the gate, §2.4). With no open
@@ -3651,6 +3709,7 @@ func (s *Session) SetDefaultCollation(ctx context.Context, name string) error {
 	}
 	s.core.releaseWriter()
 	s.gateHeld = false
+	s.deliverCommitEvents()
 	return err
 }
 
@@ -3805,6 +3864,7 @@ func (s *Session) UpgradeCollations(ctx context.Context) (int, error) {
 	}
 	s.core.releaseWriter()
 	s.gateHeld = false
+	s.deliverCommitEvents()
 	return n, err
 }
 
