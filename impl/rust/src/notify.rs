@@ -40,9 +40,10 @@ pub(crate) struct NotifyState {
     delivering: bool,
     /// Per database, the newest `txid` the hook has been (or will be) told of.
     seen: BTreeMap<String, u64>,
-    /// Main is watched: a page client's owner sends it commit notices (change-notifications.md
-    /// §2.2), so a begin does not report main's newer commits itself.
-    watching: bool,
+    /// The connection whose watch covers main (0: none): a page client's owner sends it commit
+    /// notices (change-notifications.md §2.2), so a begin does not report main's newer commits
+    /// itself. Only that connection's end stops it, not a stale one closed after a reconnect.
+    watcher: u64,
 }
 
 /// The notification state with its fast-path flag: a handle without a hook tests one atomic.
@@ -70,7 +71,7 @@ impl Notifier {
         let mut st = self.lock();
         st.queue.clear();
         st.seen.clear();
-        st.watching = false;
+        st.watcher = 0;
         if hook.is_some() {
             st.seen.extend(current);
         }
@@ -166,7 +167,8 @@ impl Notifier {
     /// Main's watch took effect at `txid` (README.md §3.8): later commits arrive as notices. With
     /// `report_gap` (a reconnect), the commits up to `txid` the hook was not told of fold into one
     /// unknown-tables event; otherwise (a hook just installed) they are not reported.
-    pub(crate) fn watch_started(&self, txid: u64, report_gap: bool) {
+    /// `connection` is the watching connection's token ([`Notifier::watch_ended_by`]).
+    pub(crate) fn watch_started(&self, txid: u64, report_gap: bool, connection: u64) {
         if !self.on() {
             return;
         }
@@ -174,7 +176,7 @@ impl Notifier {
         if st.hook.is_none() {
             return;
         }
-        st.watching = true;
+        st.watcher = connection;
         let seen = st.seen.entry("main".to_string()).or_insert(0);
         if txid <= *seen {
             return;
@@ -193,7 +195,15 @@ impl Notifier {
     /// Main's watch ended (its connection did, or the hook was removed): a begin reports main's
     /// newer commits again.
     pub(crate) fn watch_ended(&self) {
-        self.lock().watching = false;
+        self.lock().watcher = 0;
+    }
+
+    /// Connection `connection` ended: its watch, if it is the current one, ends with it.
+    pub(crate) fn watch_ended_by(&self, connection: u64) {
+        let mut st = self.lock();
+        if st.watcher == connection {
+            st.watcher = 0;
+        }
     }
 
     /// A begin pinned these databases at these `txid`s: queue an unknown-tables event for each one
@@ -207,7 +217,7 @@ impl Notifier {
         if st.hook.is_none() {
             return;
         }
-        let watching = st.watching;
+        let watching = st.watcher != 0;
         for (database, txid) in pinned {
             if watching && *database == "main" {
                 continue;
@@ -291,5 +301,59 @@ impl Notifier {
             };
             hook(&event);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recording() -> (Notifier, Arc<Mutex<Vec<CommitEvent>>>) {
+        let notifier = Notifier::default();
+        let events: Arc<Mutex<Vec<CommitEvent>>> = Arc::default();
+        let sink = Arc::clone(&events);
+        notifier.set_hook(
+            Some(Arc::new(move |e: &CommitEvent| {
+                sink.lock().unwrap().push(e.clone())
+            })),
+            vec![("main".to_string(), 3)],
+        );
+        (notifier, events)
+    }
+
+    /// A stale connection closed after a reconnect does not end the new connection's watch
+    /// (README.md §3.8): a begin then still leaves main to the notices.
+    #[test]
+    fn only_the_watching_connection_ends_the_watch() {
+        let (notifier, events) = recording();
+        notifier.watch_started(5, true, 2);
+        notifier.watch_ended_by(1);
+        notifier.observed(&[("main", 6)]);
+        notifier.foreign("main", 6, Some(vec!["t".to_string()]), false);
+        notifier.watch_ended_by(2);
+        notifier.observed(&[("main", 7)]);
+        notifier.deliver();
+        let got: Vec<(u64, Option<Vec<String>>)> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| (e.txid, e.tables.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(5, None), (6, Some(vec!["t".to_string()])), (7, None)]
+        );
+    }
+
+    /// A hook just installed starts from the watch's txid without reporting the commits before it.
+    #[test]
+    fn a_new_watch_reports_no_gap() {
+        let (notifier, events) = recording();
+        notifier.watch_started(9, false, 1);
+        notifier.foreign("main", 9, Some(vec![]), false);
+        notifier.foreign("main", 10, Some(vec![]), true);
+        notifier.deliver();
+        let got: Vec<u64> = events.lock().unwrap().iter().map(|e| e.txid).collect();
+        assert_eq!(got, vec![10]);
     }
 }

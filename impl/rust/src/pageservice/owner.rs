@@ -1328,7 +1328,7 @@ impl PageServiceOwner {
                 request_id,
                 &EngineError::new(
                     SqlState::FeatureNotSupported,
-                    "unsupported page-service protocol; the owner speaks version 1",
+                    "unsupported page-service protocol; the owner speaks version 2",
                 ),
             );
             return false;

@@ -140,7 +140,12 @@ pub(crate) struct PsConnection {
     inflight: Mutex<Option<(u64, crate::notify::PendingEvent)>>,
     /// A `watch_commits` on awaiting its reply, and whether its start reports the missed commits.
     watch_pending: Mutex<Option<bool>>,
+    /// This connection's identity to the notifier, so only its own end stops the watch it started.
+    watch_token: u64,
 }
+
+/// The source of [`PsConnection::watch_token`]s (never 0).
+static NEXT_WATCH_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// A page index from a byte offset's quotient. Page indices are `u32` on the wire and in the file
 /// format, so an offset past that range is an error rather than a silently aliased low page.
@@ -236,6 +241,7 @@ pub(crate) fn connect(
         staged: Mutex::new(None),
         inflight: Mutex::new(None),
         watch_pending: Mutex::new(None),
+        watch_token: NEXT_WATCH_TOKEN.fetch_add(1, Ordering::Relaxed),
     });
     let reading = Arc::clone(&conn);
     std::thread::spawn(move || reading.read_loop(reader));
@@ -448,7 +454,7 @@ impl PsConnection {
                     .expect("watch slot poisoned")
                     .take();
                 if let (Some(report_gap), Some(notifier)) = (pending, self.notifier()) {
-                    notifier.watch_started(watched.txid, report_gap);
+                    notifier.watch_started(watched.txid, report_gap, self.watch_token);
                     notifier.deliver_async();
                 }
             }
@@ -545,9 +551,9 @@ impl PsConnection {
             let _ = waiter.send(Err(broken.clone()));
         }
         // The watch ends with the connection: a begin reports main's commits again until the next
-        // connection watches.
+        // connection watches. A stale connection closed after a reconnect leaves the new one's.
         if let Some(notifier) = self.notifier() {
-            notifier.watch_ended();
+            notifier.watch_ended_by(self.watch_token);
         }
         if let Some(on_break) = on_break {
             on_break();

@@ -164,7 +164,8 @@ watched.
   `commit_end`) and raises `seen`, before its own sessions can adopt the commit, and queues a notice
   on every other watching connection. Publishing its own commit queues the notices the same way.
 - **Watching.** Installing a hook on a page client sends `watch_commits` on (removing it, off) and
-  raises main's `seen` to the reply's `txid`. A connection that ends stops the watch; a client that
+  raises main's `seen` to the reply's `txid`. A connection that ends stops the watch it started (a
+stale connection closed after a reconnect leaves the new connection's watch alone); a client that
   reconnects with a hook installed watches again and, when the reply's `txid` is above `seen`,
   queues one unknown-tables event for it. A commit notice above `seen` queues its event and raises
   `seen`. A page client's own commit is queued when its `committed` reply is read, before any later
