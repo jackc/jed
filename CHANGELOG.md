@@ -239,6 +239,16 @@ All notable changes to jed are documented here. The format follows
 
 ### Fixed
 
+- **Commit-path races around the resident remap list** ([deferred-interior.md §9.11](spec/design/deferred-interior.md)).
+  A page client's commit that its owner refused after the commit had planned (a revoked write,
+  `25P03`) left that commit's remap list installed in every core, so the client's next commit could
+  publish an interior naming a leaf of another tree (`XX001` at the next read). A failed commit now
+  always restores the list it replaced (`sim/regress/service-revoked-commit-remap.sim`). In Go, a
+  page client's integrity check read the live list instead of the one pinned with its snapshot,
+  and could report `row_count_mismatch` when the owner committed during the check. In Rust, a page
+  client adopting a newer generation while a local commit was finishing could have that commit put
+  back the older list.
+
 - **Go: a lookup on a `date` key compared with a `date` literal found no rows.** A primary-key or
   secondary-index bound such as `WHERE d = DATE '2011-08-13'` (or `d = '2011-08-13'`, or a range on
   `d`) encoded no key in the Go core, so an equality returned nothing. Rust and TypeScript were

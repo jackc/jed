@@ -1447,7 +1447,7 @@ impl PageServiceOwner {
 
     /// Revoke every connection's write transaction, as the idle-in-transaction timeout would: the
     /// simulator's `revoke` step, where owner timers are off (simulation-testing.md §5).
-    #[cfg(feature = "sim")]
+    #[cfg(any(test, feature = "sim"))]
     pub(crate) fn sim_revoke_all(&self) {
         let mut conns: Vec<(u64, Arc<ServerConn>)> = self
             .conns

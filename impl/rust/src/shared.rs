@@ -72,6 +72,25 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 #[cfg(test)]
 pub(crate) static AFTER_PERSIST_HOOK: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
 
+#[cfg(test)]
+thread_local! {
+    /// A test-only seam: fires on the committing thread in a page client's `commit_file` once the
+    /// owner acknowledged the commit, with the storage lock held and before the commit's list is
+    /// installed for good (the adoption-race test, deferred-interior.md §9.11).
+    pub(crate) static CLIENT_COMMIT_SYNCED_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "sim"))]
+thread_local! {
+    /// A test and simulator seam: fires on the committing thread in a page client's `commit_file`
+    /// after its plan, with this commit's remap list installed and before its delta is sent, where
+    /// the simulator's `revoke commit` step revokes the write transaction (simulation-testing.md §5,
+    /// deferred-interior.md §9.11).
+    pub(crate) static CLIENT_COMMIT_PLANNED_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 use crate::api::{PreparedStatement, Rows, Transaction};
 use crate::ast::Statement;
 use crate::cancel::CancellationToken;
@@ -1321,7 +1340,9 @@ impl Storage {
             incr = Some((crate::incr_reclaim::IncrPlan { listed, due }, held));
         }
         // Deferral (deferred-interior.md §9): the walks below read interiors from disk, so they need
-        // this commit's list; the committed one comes back if planning fails.
+        // this commit's list; the committed one comes back on any failure (§9.11): a page client's
+        // commit the owner refused leaves the handle usable, and its next commit plans its deferral
+        // from the resident list, which must not name pages the refused commit wrote.
         let prev_remap = self.paging.remap();
         self.paging
             .set_remap(write.remap.clone().unwrap_or_default());
@@ -1356,8 +1377,16 @@ impl Storage {
                 return Err(e);
             }
         };
-        crate::format::verify_live_count(snap, &self.paging, &write, live)?;
-        let (cap_reached, sealed_meta) = {
+        #[cfg(any(test, feature = "sim"))]
+        if self.service_client {
+            CLIENT_COMMIT_PLANNED_HOOK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
+        }
+        let written = (|| -> Result<(bool, Vec<u8>)> {
+            crate::format::verify_live_count(snap, &self.paging, &write, live)?;
             let mut pager = self.paging.pager();
             pager.reserve(plan.page_count)?;
             for (index, bytes) in &plan.auxiliary {
@@ -1376,7 +1405,14 @@ impl Storage {
             // durable — now under synchronous = on, at the batch's flush under synchronous = off —
             // keeping one growth step of slack (pager.md §7).
             pager.settle_truncation(plan.page_count, plan.page_count < self.page_count, !relaxed);
-            (relaxed && pager.batch_cap_reached(), meta)
+            Ok((relaxed && pager.batch_cap_reached(), meta))
+        })();
+        let (cap_reached, sealed_meta) = match written {
+            Ok(written) => written,
+            Err(e) => {
+                self.paging.set_remap(prev_remap);
+                return Err(e);
+            }
         };
         // Invalidate rewritten pages AFTER the pager guard drops (pool-then-pager order, paging.rs):
         // evicts a stale pool decode of any free page this commit reused for new content.
@@ -1430,6 +1466,14 @@ impl Storage {
                 .as_mut()
                 .expect("incr_active creates the state")
                 .tolerated = leaked;
+        }
+        #[cfg(test)]
+        if self.service_client {
+            CLIENT_COMMIT_SYNCED_HOOK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
         }
         // Deferral (deferred-interior.md §9): the list this commit published.
         self.paging
@@ -5787,6 +5831,31 @@ impl Database {
         }
     }
 
+    /// As the page-service owner, arm a revocation of the next page-client commit on this thread,
+    /// once it has planned (the simulator's `revoke commit` step). False when this handle is not the
+    /// owner.
+    #[cfg(unix)]
+    pub(crate) fn sim_arm_commit_revoke(&self) -> bool {
+        let Some(owner) = self.0.service_owner() else {
+            return false;
+        };
+        let fired = std::cell::Cell::new(false);
+        CLIENT_COMMIT_PLANNED_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if !fired.replace(true) {
+                    owner.sim_revoke_all();
+                }
+            }));
+        });
+        true
+    }
+
+    /// Disarm a `revoke commit` that never fired (the end of a simulated trace).
+    #[cfg(unix)]
+    pub(crate) fn sim_disarm_commit_revoke() {
+        CLIENT_COMMIT_PLANNED_HOOK.with(|hook| *hook.borrow_mut() = None);
+    }
+
     /// As a page client, empty the main domain's buffer pool, so the next page read reaches the
     /// owner (the simulator's `revoke` step).
     #[cfg(unix)]
@@ -6792,6 +6861,205 @@ mod temp_reclaim_internal_tests {
                 .unwrap();
         }
         assert_eq!(rows(&mut sess, "SELECT id FROM d").len(), 0);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod rejected_client_commit_tests {
+    //! A page-client commit the owner certainly did not commit (here its write transaction was
+    //! revoked) leaves the client's resident remap list as it was (deferred-interior.md §9.11): the
+    //! commit installs its own list for its walks, and the next commit plans its deferral from the
+    //! resident list. Mirrors the Go TestRejectedClientCommitRestoresTheRemapList and the TS test.
+
+    use super::*;
+
+    #[test]
+    fn rejected_client_commit_restores_the_remap_list() {
+        let dir = std::env::temp_dir().join(format!("jed-rejected-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.jed");
+        let owner = Database::create(CreateOptions {
+            path: Some(path.clone()),
+            ..CreateOptions::default()
+        })
+        .unwrap();
+        owner
+            .execute("CREATE TABLE t (id i64 PRIMARY KEY, v text)", &[])
+            .unwrap();
+        owner
+            .execute(
+                "INSERT INTO t SELECT g, lpad(g::text, 200, 'x') FROM generate_series(1, 2000) g",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(owner.page_service_role_for_testing(), "owner");
+        let client = Database::open_remote_in_process(
+            &path,
+            false,
+            &format!("remote:{}", path.display()),
+            OpenOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(client.page_service_role_for_testing(), "client");
+        let remap = || client.0.storage.lock().unwrap().paging.remap();
+        let before = remap();
+
+        let mut s = client.session(SessionOptions::default());
+        s.begin(true).unwrap();
+        s.execute("UPDATE t SET v = 'changed' WHERE id = 1000", &[])
+            .unwrap();
+        // The owner revokes the write transaction while the client's commit is past its plan, after
+        // it installed the commit's list and before it sends the delta.
+        let service = owner.0.service_owner().expect("the owner serves");
+        let revoked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let fired = std::rc::Rc::clone(&revoked);
+        CLIENT_COMMIT_PLANNED_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if !fired.replace(true) {
+                    service.sim_revoke_all();
+                }
+            }));
+        });
+        let err = s.commit().unwrap_err();
+        CLIENT_COMMIT_PLANNED_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(revoked.get(), "the commit never reached its plan");
+        assert_eq!(err.code(), "25P03", "{err:?}");
+        let after = remap();
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "the rejected commit left its remap list ({} entries) installed",
+            after.len()
+        );
+        drop(s);
+
+        // The next commits plan from the restored list, and the file stays sound.
+        client
+            .execute("UPDATE t SET v = 'later' WHERE id = 10", &[])
+            .unwrap();
+        client
+            .execute("UPDATE t SET v = 'last' WHERE id = 1990", &[])
+            .unwrap();
+        let report = owner
+            .integrity_check("main", &crate::integrity::IntegrityCheckOptions::default())
+            .unwrap();
+        assert!(report.ok(), "{:?}", report.findings);
+        let rows: Vec<_> = owner
+            .query(
+                "SELECT v FROM t WHERE id IN (10, 1000, 1990) ORDER BY id",
+                &[],
+            )
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
+        let got: Vec<String> = rows
+            .iter()
+            .map(|r| match &r[0] {
+                crate::value::Value::Text(t) => t.to_string(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let pad = format!("{}1000", "x".repeat(196));
+        assert_eq!(got, vec!["later".to_string(), pad, "last".to_string()]);
+        drop(client);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A client reader adopting the owner's newer generation while this process's own commit is
+    /// finishing leaves the adopted generation's remap list resident (deferred-interior.md §9.11):
+    /// the adoption takes the storage lock before it loads, so it cannot install its list ahead of
+    /// the committing thread's own.
+    #[test]
+    fn client_adoption_during_a_local_commit_keeps_the_adopted_list() {
+        let dir = std::env::temp_dir().join(format!("jed-adopt-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.jed");
+        let owner = Database::create(CreateOptions {
+            path: Some(path.clone()),
+            ..CreateOptions::default()
+        })
+        .unwrap();
+        owner
+            .execute("CREATE TABLE t (id i64 PRIMARY KEY, v text)", &[])
+            .unwrap();
+        owner
+            .execute(
+                "INSERT INTO t SELECT g, lpad(g::text, 200, 'x') FROM generate_series(1, 2000) g",
+                &[],
+            )
+            .unwrap();
+        owner
+            .execute("CREATE TABLE u (id i64 PRIMARY KEY, v i64)", &[])
+            .unwrap();
+        owner.execute("INSERT INTO u VALUES (1, 0)", &[]).unwrap();
+        let client = std::sync::Arc::new(
+            Database::open_remote_in_process(
+                &path,
+                false,
+                &format!("remote:{}", path.display()),
+                OpenOptions::default(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(client.page_service_role_for_testing(), "client");
+        let remap = |db: &Database| db.0.storage.lock().unwrap().paging.remap();
+
+        // Inside the client's commit, after the owner acknowledged it: the owner commits a change that
+        // retains an interior, and a client reader starts adopting it.
+        let owner = std::sync::Arc::new(owner);
+        // The client's paging, taken before the commit holds the storage lock.
+        let paging = client.0.storage.lock().unwrap().paging.clone();
+        let reader: std::rc::Rc<std::cell::RefCell<Option<std::thread::JoinHandle<i64>>>> =
+            std::rc::Rc::default();
+        let slot = std::rc::Rc::clone(&reader);
+        let (o, c) = (
+            std::sync::Arc::clone(&owner),
+            std::sync::Arc::clone(&client),
+        );
+        CLIENT_COMMIT_SYNCED_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if slot.borrow().is_some() {
+                    return;
+                }
+                o.execute("DELETE FROM t WHERE id = 1000", &[]).unwrap();
+                let c = std::sync::Arc::clone(&c);
+                let before = paging.remap();
+                *slot.borrow_mut() = Some(std::thread::spawn(move || {
+                    let rows: Vec<_> = c
+                        .query("SELECT count(*) FROM t", &[])
+                        .unwrap()
+                        .collect::<Result<_>>()
+                        .unwrap();
+                    match rows[0][0] {
+                        crate::value::Value::Int(n) => n,
+                        ref other => panic!("{other:?}"),
+                    }
+                }));
+                // Give the reader time to reach its adoption: installing its list ahead of this
+                // commit's is the race.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                while std::time::Instant::now() < deadline && Arc::ptr_eq(&before, &paging.remap())
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }));
+        });
+        client
+            .execute("UPDATE u SET v = 1 WHERE id = 1", &[])
+            .unwrap();
+        CLIENT_COMMIT_SYNCED_HOOK.with(|hook| *hook.borrow_mut() = None);
+        let handle = reader.borrow_mut().take().expect("the hook fired");
+        assert_eq!(handle.join().unwrap(), 1999);
+        assert_eq!(
+            *remap(&client),
+            *remap(&owner),
+            "the client's resident remap list is not its adopted generation's"
+        );
+        drop(client);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

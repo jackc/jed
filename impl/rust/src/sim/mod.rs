@@ -306,7 +306,16 @@ fn parse(text: &str) -> Result<Trace, String> {
                 st.params.insert("j".to_string(), fields[1].to_string());
             }
             "corrupt" => params(&mut st, &fields[1..])?,
-            "check" | "reopen" | "tick" | "revoke" => {}
+            "revoke" => {
+                // revoke: now; revoke commit: inside the next page client's commit, after its plan.
+                if fields.len() > 2 || (fields.len() == 2 && fields[1] != "commit") {
+                    return Err(format!("line {}: revoke [commit]", n + 1));
+                }
+                if fields.len() == 2 {
+                    st.mode = fields[1].to_string();
+                }
+            }
+            "check" | "reopen" | "tick" => {}
             other => return Err(format!("line {}: unknown step {}", n + 1, go_quote(other))),
         }
         tr.steps.push(st);
@@ -1817,6 +1826,13 @@ impl<'a> Runner<'a> {
     }
 
     fn run(&mut self) {
+        self.run_trace();
+        // An armed `revoke commit` that never fired.
+        #[cfg(unix)]
+        Database::sim_disarm_commit_revoke();
+    }
+
+    fn run_trace(&mut self) {
         let processes = self.tr.header("processes");
         if !processes.is_empty() && processes != "service" {
             self.violation = format!("unsupported processes mode {processes}");
@@ -1961,6 +1977,14 @@ impl<'a> Runner<'a> {
                     self.emit(format!("{{\"i\":{i},\"op\":\"revoke\",\"skip\":true}}"));
                     return true;
                 };
+                if st.mode == "commit" {
+                    // Armed: the next page-client commit is revoked once it has planned, with its
+                    // remap list installed and before its delta reaches the owner
+                    // (deferred-interior.md §9.11).
+                    self.procs[&owner].db.sim_arm_commit_revoke();
+                    self.emit(format!("{{\"i\":{i},\"op\":\"revoke\",\"at\":\"commit\"}}"));
+                    return true;
+                }
                 self.procs[&owner].db.sim_revoke_clients();
                 // Every page client's buffer pool is emptied, so its next page read reaches the
                 // owner whatever the core's pool held: a revoked client learns of it at that read

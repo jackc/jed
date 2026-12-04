@@ -819,6 +819,12 @@ func (st *storage) commitDurable(snap *snapshot, canReclaim, canReuse bool, budg
 	return nil
 }
 
+// clientCommitPlannedHook is a test and simulator seam, nil otherwise: it fires in a page client's
+// commitFile after its plan, with the commit's remap list installed and before its delta is sent, where
+// the simulator's `revoke commit` step revokes the write transaction (simulation-testing.md §5,
+// deferred-interior.md §9.11).
+var clientCommitPlannedHook func()
+
 // commitFile writes body pages before planning reclamation so the reachability
 // walk sees the new catalog. It allocates the free-list and manifest together,
 // then publishes the alternate meta (carrying live, the live-page count this
@@ -851,8 +857,17 @@ func (st *storage) commitFile(snap *snapshot, write incrementalWrite, live liveC
 	// has yet to make durable (format.md *Trailing truncation*, validated-cow.md §4).
 	truncate := !st.serviceClient && len(pending) == 0
 	// Deferral (remap.go): the walks below read interiors from disk, so they need this commit's list.
+	// Any failure from here on restores the committed list (deferred-interior.md §9.11): a page
+	// client's commit the owner refused leaves the handle usable, and its next commit plans its
+	// deferral from the resident list, which must not name pages the refused commit wrote.
 	prevRemap := st.paging.remap
 	st.paging.remap = write.remap
+	published := false
+	defer func() {
+		if !published {
+			st.paging.remap = prevRemap
+		}
+	}()
 	var incr *incrPlan
 	var listed, held []uint32
 	if st.incrActive() {
@@ -861,8 +876,10 @@ func (st *storage) commitFile(snap *snapshot, write incrementalWrite, live liveC
 	}
 	plan, err := planValidatedCommit(snap, st.paging, write, st.pageSize, st.liveAtCompaction, st.freeGenTxid, canReclaim, canReuse, truncate, live.live, pending, allowed, incr)
 	if err != nil {
-		st.paging.remap = prevRemap
 		return false, err
+	}
+	if st.serviceClient && clientCommitPlannedHook != nil {
+		clientCommitPlannedHook()
 	}
 	if expFreeCheck != nil { // EXPERIMENT
 		expFreeCheck(st.freePages, plan.free, canReclaim && (st.liveAtCompaction == 0 || reclaimDue(write.pageCount, len(write.freeRemaining), st.liveAtCompaction)), len(pending) > 0, st.serviceClient, canReuse)
@@ -935,7 +952,7 @@ func (st *storage) commitFile(snap *snapshot, write incrementalWrite, live liveC
 	if incr != nil && incrVerify {
 		st.incrCheck(snap, write, plan)
 	}
-	st.paging.remap = write.remap // remap.go
+	published = true // the list stays: st.paging.remap is write.remap (remap.go)
 	switch {
 	case write.retained == 0 && prevRemap.len() > 0 && write.remap.len() == 0:
 		remapStat('f')

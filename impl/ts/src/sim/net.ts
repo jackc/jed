@@ -31,6 +31,7 @@ import {
 } from "../pageservice/codec.ts";
 import type { Delta } from "../pageservice/delta.ts";
 import type { ClientLink, OwnerLink, OwnerServeArgs, PageNet } from "../pageservice/net.ts";
+import { setClientCommitPlannedHook } from "../persist.ts";
 import {
   type ConnSocket,
   Connection,
@@ -197,6 +198,20 @@ export class SimNet implements PageNet {
     const served = new SimServed(this, pid, args);
     this.served.set(pid, served);
     return served;
+  }
+
+  // armCommitRevoke arms a revocation, through pid's service, of the next page-client commit once it has
+  // planned (the simulator's revoke commit step). False when pid serves nothing.
+  armCommitRevoke(pid: number): boolean {
+    const served = this.served.get(pid);
+    if (served === undefined || served.stopped) return false;
+    let fired = false;
+    setClientCommitPlannedHook(() => {
+      if (fired) return;
+      fired = true;
+      for (const connection of served.connections) connection.simRevoke();
+    });
+    return true;
   }
 
   // revokeWrites revokes every write transaction a page client holds through pid's service, as its

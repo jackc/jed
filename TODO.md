@@ -377,10 +377,13 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     client delta (manifest-crc32.md §4): the live check takes recovery's window, the delta check the
     delta's own stamp.
   - [ ] _follow-on:_ page-service validation of a client delta's remap list, with
-    `spec/pageservice/` wire fixtures (clients do not defer today). _(size: M)_
+    `spec/pageservice/` wire fixtures. Page clients do defer (deferred-interior.md §9.10–§9.11), so the
+    owner accepts their lists unchecked today. _(size: M)_
   - [ ] _follow-on:_ the simulator's `replay` step at a remap entry ([encryption.md §9](spec/design/encryption.md)). _(size: M)_
-  - [ ] _follow-on:_ a race review of the commit path, which sets page ids on the committing
-    snapshot's nodes and swaps the resident list during planning. _(size: S)_
+  - [x] _follow-on:_ a race review of the commit path, which sets page ids on the committing
+    snapshot's nodes and swaps the resident list during planning (deferred-interior.md §9.11: a
+    refused client commit's list left resident, Go's client integrity check, Rust's client
+    adoption; all fixed with tests). _(size: S)_
   - [ ] _follow-on:_ re-measure bytes written per commit, including a loosely packed tree mutated
     away from the right edge. _(size: S)_
   - [ ] _follow-on:_ a deferral planner in the Ruby reference, so it writes deferred histories from

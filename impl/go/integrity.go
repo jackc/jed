@@ -151,9 +151,17 @@ func (db *Database) IntegrityCheck(ctx context.Context, name string, opts Integr
 		return IntegrityReport{}, err
 	}
 	defer pin.release()
-	k := newIntegrityChecker(ctx, name, opts, pin.snap, pin.paging, pin.gen)
+	if integrityPinnedHook != nil {
+		integrityPinnedHook()
+	}
+	k := newIntegrityChecker(ctx, name, opts, pin.snap, pin.paging, pin.remap, pin.gen)
 	return k.run(func() error { return k.checkLiveGeneration(pin) })
 }
+
+// integrityPinnedHook is a test seam, nil otherwise: it fires in IntegrityCheck after the pin, before
+// the checker is built — where a commit or a page client's adoption can replace the resident remap list
+// (deferred-interior.md §9.11).
+var integrityPinnedHook func()
 
 func errIntegrityCanceled() error {
 	return newError(QueryCanceled, "canceling the integrity check due to user request")
@@ -172,8 +180,12 @@ type integrityGeneration struct {
 
 // integrityPin is a check's pinned snapshot with the generation descriptor captured beside it.
 type integrityPin struct {
-	snap    *snapshot
-	paging  *sharedPaging
+	snap   *snapshot
+	paging *sharedPaging
+	// remap is the generation's remap list (remap.go), captured with the pin under the storage lock: a
+	// commit or a page client's adoption replaces the resident list, and a check must not resolve its
+	// generation's child pointers through a later one (deferred-interior.md §9.11).
+	remap   *remapState
 	gen     integrityGeneration
 	release func()
 	// metaRaw is the generation's meta as the handle validated or wrote it; slotRaw the meta slots as
@@ -238,7 +250,7 @@ func (st *storage) integrityCapture(snap *snapshot) (*integrityPin, bool, error)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	paging := st.paging
-	pin := &integrityPin{snap: snap, paging: paging}
+	pin := &integrityPin{snap: snap, paging: paging, remap: paging.remap}
 	if st.path == "" {
 		// In memory: the last adopted commit's catalog root, or, before any commit (and after a
 		// compaction), the store's own meta — the slot holding the PINNED version (integrity-check.md
@@ -403,7 +415,7 @@ type integrityChecker struct {
 	indexClean      map[string]bool
 }
 
-func newIntegrityChecker(ctx context.Context, db string, opts IntegrityCheckOptions, snap *snapshot, paging *sharedPaging, gen integrityGeneration) *integrityChecker {
+func newIntegrityChecker(ctx context.Context, db string, opts IntegrityCheckOptions, snap *snapshot, paging *sharedPaging, remap *remapState, gen integrityGeneration) *integrityChecker {
 	max := opts.MaxFindings
 	switch {
 	case max == 0:
@@ -418,7 +430,7 @@ func newIntegrityChecker(ctx context.Context, db string, opts IntegrityCheckOpti
 		full:    opts.Level != IntegrityQuick,
 		max:     max,
 		snap:    snap,
-		remap:   paging.remap, // remap.go; a pinned generation replaces it with its own
+		remap:   remap, // remap.go; a re-read generation replaces it with its meta's own
 		paging:  paging,
 		gen:     gen,
 		pcap:    pcap,

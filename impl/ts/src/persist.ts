@@ -682,6 +682,17 @@ export function* writeKeyBlockSteps(db: Engine, block: Uint8Array): Steps<void> 
   codec.setKeyBlock(block);
 }
 
+// clientCommitPlannedHook is a test and simulator seam, null otherwise: it fires in a page client's
+// commitFileSteps after its plan, with the commit's remap list installed and before its delta is sent,
+// where the simulator's `revoke commit` step revokes the write transaction (simulation-testing.md §5,
+// deferred-interior.md §9.11).
+let clientCommitPlannedHook: (() => void) | null = null;
+
+// setClientCommitPlannedHook installs (or, with null, removes) the seam.
+export function setClientCommitPlannedHook(hook: (() => void) | null): void {
+  clientCommitPlannedHook = hook;
+}
+
 // Write tree/catalog first so reclamation can read the new catalog. Joint allocation then reserves
 // descriptor and free-list pages from the prior safe free set, protecting every new write from reuse.
 // The inline/overflow descriptor hashes those body pages and the single final sync publishes them.
@@ -717,12 +728,14 @@ function* commitFileSteps(
     incr = { listed, due: incrDue(db) };
   }
   // Deferral (deferred-interior.md §9): the walks below read interiors from disk, so they need this
-  // commit's list; the committed one comes back if planning fails.
+  // commit's list; the committed one comes back on any failure (§9.11): a page client's commit the
+  // owner refused leaves the handle usable, and its next commit plans its deferral from the resident
+  // list, which must not name pages the refused commit wrote.
   const prevRemap = paging.remap();
   paging.setRemap(write.remap ?? new RemapState());
-  let plan: FreeListPlan;
+  let published = false;
   try {
-    plan = yield* planFreeListSteps(
+    const plan: FreeListPlan = yield* planFreeListSteps(
       snap,
       paging,
       write.rootPage,
@@ -742,86 +755,86 @@ function* commitFileSteps(
       truncate && pending.length === 0,
       incr,
     );
-  } catch (e) {
-    paging.setRemap(prevRemap);
-    throw e;
-  }
-  yield* verifyLiveCountSteps(snap, paging, write, live);
-  yield* paging.reserveSteps(plan.newPageCount);
-  yield* paging.writePagesSteps(plan.pages);
-  // The commit's own entries (its body and free-list pages) join the pending set of a relaxed commit.
-  const codec = paging.codec();
-  const dirty = manifestEntriesOf([...write.pages, ...plan.pages], codec !== null);
-  const manifest = buildCommitManifest(
-    db.pageSize,
-    snap.txid,
-    [...pending, ...dirty],
-    plan.manifestIds,
-    codec !== null,
-  );
-  yield* paging.writePagesSteps(manifest.pages);
-  const meta = metaPage(
-    db.pageSize,
-    snap.txid,
-    write.rootPage,
-    plan.newPageCount,
-    plan.head,
-    live.live,
-    manifest,
-    codec !== null ? { root: write.rootTag, freeList: plan.headTag } : undefined,
-  );
-  // Deferral (deferred-interior.md §9.2): the list rides in the meta's last third, written before the
-  // checksum is final and before an encrypted meta is sealed.
-  if (write.remap !== null && write.remap.size > 0) {
-    write.remap.encode(meta);
-    new DataView(meta.buffer, meta.byteOffset, meta.byteLength).setUint32(
-      32,
-      metaChecksum(meta),
-      false,
+    if (clientCommitPlannedHook !== null && paging.trustsMeta()) clientCommitPlannedHook();
+    yield* verifyLiveCountSteps(snap, paging, write, live);
+    yield* paging.reserveSteps(plan.newPageCount);
+    yield* paging.writePagesSteps(plan.pages);
+    // The commit's own entries (its body and free-list pages) join the pending set of a relaxed commit.
+    const codec = paging.codec();
+    const dirty = manifestEntriesOf([...write.pages, ...plan.pages], codec !== null);
+    const manifest = buildCommitManifest(
+      db.pageSize,
+      snap.txid,
+      [...pending, ...dirty],
+      plan.manifestIds,
+      codec !== null,
     );
+    yield* paging.writePagesSteps(manifest.pages);
+    const meta = metaPage(
+      db.pageSize,
+      snap.txid,
+      write.rootPage,
+      plan.newPageCount,
+      plan.head,
+      live.live,
+      manifest,
+      codec !== null ? { root: write.rootTag, freeList: plan.headTag } : undefined,
+    );
+    // Deferral (deferred-interior.md §9.2): the list rides in the meta's last third, written before the
+    // checksum is final and before an encrypted meta is sealed.
+    if (write.remap !== null && write.remap.size > 0) {
+      write.remap.encode(meta);
+      new DataView(meta.buffer, meta.byteOffset, meta.byteLength).setUint32(
+        32,
+        metaChecksum(meta),
+        false,
+      );
+    }
+    // The slot not holding the floor (format.md, *Slot alternation*): txid & 1 under synchronous = on.
+    const slot = paging.commitSlot();
+    // An encrypted meta is sealed for its slot over its manifest chain (encrypted.md §6).
+    if (codec !== null) yield* codec.sealMetaSteps(slot, meta, manifest.pages);
+    yield* paging.writePagesSteps([{ index: slot, bytes: meta }]);
+    // One durability barrier covers body + descriptor + meta; a relaxed commit defers it to a flush.
+    if (!relaxed) yield* paging.syncSteps();
+    paging.finishDurableCommit(snap.txid, metaChecksum(meta));
+    paging.recordCommit(snap.txid, metaChecksum(meta), slot, !relaxed, dirty);
+    // Trailing truncation lowered the high-water: shorten the file once the new meta is durable — now
+    // under synchronous = on, at the batch's flush under synchronous = off — keeping one growth step of
+    // slack (pager.md §7).
+    yield* paging.settleTruncationSteps(
+      plan.newPageCount,
+      plan.newPageCount < db.pageCount,
+      !relaxed,
+    );
+    const capReached = relaxed && paging.batchCapReached();
+    db.lastCommitMeta = meta;
+    db.lastCommitWritten = [...write.pages, ...plan.pages, ...manifest.pages].map((pg) => pg.index);
+    if (incr !== null) incrAfter(db, snap.txid, write, plan, listed, held, pending);
+    db.pageCount = plan.newPageCount;
+    db.freePages = plan.persisted;
+    db.freeChain = plan.pages.map((pg) => pg.index);
+    if (paging.trustsMeta() && db.freeChain.length === 0) {
+      // A lone free page is not worth a chain and stays in memory (serializeFreeList). A page client
+      // may not keep it: its owner reads the free list from the file and would not grant the page
+      // (spec/pageservice/README.md §6.4). It is unlisted until the owner's next rebuild.
+      db.freePages = [];
+    }
+    db.liveAtCompaction = plan.newLive;
+    db.freeGenTxid = plan.newGen;
+    db.live = live;
+    // Deferral (deferred-interior.md §9): the list this commit published stays installed.
+    published = true;
+    if (incr !== null && db.incr!.unknownBefore) {
+      // A commit after a foreign one could not orphan that commit's wholesale pages: they stay
+      // unlisted until a rebuild.
+      db.incr!.tolerated = Math.max(0, incrLeaked(db));
+    }
+    if (capReached) yield* capFlushSteps(db);
+    return capReached;
+  } finally {
+    if (!published) paging.setRemap(prevRemap);
   }
-  // The slot not holding the floor (format.md, *Slot alternation*): txid & 1 under synchronous = on.
-  const slot = paging.commitSlot();
-  // An encrypted meta is sealed for its slot over its manifest chain (encrypted.md §6).
-  if (codec !== null) yield* codec.sealMetaSteps(slot, meta, manifest.pages);
-  yield* paging.writePagesSteps([{ index: slot, bytes: meta }]);
-  // One durability barrier covers body + descriptor + meta; a relaxed commit defers it to a flush.
-  if (!relaxed) yield* paging.syncSteps();
-  paging.finishDurableCommit(snap.txid, metaChecksum(meta));
-  paging.recordCommit(snap.txid, metaChecksum(meta), slot, !relaxed, dirty);
-  // Trailing truncation lowered the high-water: shorten the file once the new meta is durable — now
-  // under synchronous = on, at the batch's flush under synchronous = off — keeping one growth step of
-  // slack (pager.md §7).
-  yield* paging.settleTruncationSteps(
-    plan.newPageCount,
-    plan.newPageCount < db.pageCount,
-    !relaxed,
-  );
-  const capReached = relaxed && paging.batchCapReached();
-  db.lastCommitMeta = meta;
-  db.lastCommitWritten = [...write.pages, ...plan.pages, ...manifest.pages].map((pg) => pg.index);
-  if (incr !== null) incrAfter(db, snap.txid, write, plan, listed, held, pending);
-  db.pageCount = plan.newPageCount;
-  db.freePages = plan.persisted;
-  db.freeChain = plan.pages.map((pg) => pg.index);
-  if (paging.trustsMeta() && db.freeChain.length === 0) {
-    // A lone free page is not worth a chain and stays in memory (serializeFreeList). A page client
-    // may not keep it: its owner reads the free list from the file and would not grant the page
-    // (spec/pageservice/README.md §6.4). It is unlisted until the owner's next rebuild.
-    db.freePages = [];
-  }
-  db.liveAtCompaction = plan.newLive;
-  db.freeGenTxid = plan.newGen;
-  db.live = live;
-  // Deferral (deferred-interior.md §9): the list this commit published.
-  paging.setRemap(write.remap ?? new RemapState());
-  if (incr !== null && db.incr!.unknownBefore) {
-    // A commit after a foreign one could not orphan that commit's wholesale pages: they stay
-    // unlisted until a rebuild.
-    db.incr!.tolerated = Math.max(0, incrLeaked(db));
-  }
-  if (capReached) yield* capFlushSteps(db);
-  return capReached;
 }
 
 // commitInMemory is the IN-MEMORY branch of persistImpl: a MemoryBlockStore is never reopened, so it

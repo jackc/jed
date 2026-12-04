@@ -833,20 +833,24 @@ impl Shared {
             (true, false) => return Err(stale_key()),
             _ => {}
         }
-        conn.set_meta(meta);
-        paging.pager().refresh_allocated_pages()?;
-        let engine = match Engine::open_shared_paging(Arc::clone(paging), &self.env) {
-            Ok(engine) => engine,
-            Err(e) if e.state == SqlState::DataCorrupted && !held_key_authenticates(paging) => {
-                return Err(stale_key());
-            }
-            Err(e) => return Err(e),
-        };
+        // The storage lock keeps the load from interleaving with a local commit writing into the same
+        // store: loading installs the adopted generation's remap list, which a local commit also
+        // installs when it publishes, and the list must end up the adopted generation's
+        // (deferred-interior.md §9.11).
         {
             let mut storage = self.storage.lock().expect("storage lock not poisoned");
             if !self.role_is(role) {
                 return Err(stale_role());
             }
+            conn.set_meta(meta);
+            paging.pager().refresh_allocated_pages()?;
+            let engine = match Engine::open_shared_paging(Arc::clone(paging), &self.env) {
+                Ok(engine) => engine,
+                Err(e) if e.state == SqlState::DataCorrupted && !held_key_authenticates(paging) => {
+                    return Err(stale_key());
+                }
+                Err(e) => return Err(e),
+            };
             storage.page_count = engine.page_count;
             storage.free_pages = engine.free_pages.clone();
             storage.live_at_compaction = engine.live_at_compaction;

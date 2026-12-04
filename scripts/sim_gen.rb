@@ -834,8 +834,16 @@ module SimGen
     def revoke
       return unless @writer && @tx_dirty && !@aborted && @procs.length > 1
 
-      emit("revoke")
-      emit(@rng.chance(800) ? "commit #{@writer}" : "rollback #{@writer}")
+      if @rng.chance(500)
+        # Armed: the owner revokes the next page-client commit once it has planned, with its remap
+        # list installed (deferred-interior.md §9.11). A commit through the owner itself leaves it
+        # armed for a later client commit.
+        emit("revoke commit")
+        emit("commit #{@writer}")
+      else
+        emit("revoke")
+        emit(@rng.chance(800) ? "commit #{@writer}" : "rollback #{@writer}")
+      end
       merge_uncertain
       @writer = nil
       @working = nil

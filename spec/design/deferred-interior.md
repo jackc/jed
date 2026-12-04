@@ -846,8 +846,9 @@ Beyond the three cores and `verify.rb`:
 - **The simulator.** The `replay` step must put an old page back at a remap entry — a new kind of
   bound pointer. In an encrypted file the 2026-11 security review found the binding sound and left
   this test owed ([encryption.md](encryption.md) §9). The bounded-growth oracle needs no allowance (§9.5).
-- **A race review** of the commit path, which sets a page id on the committing snapshot's own nodes
-  and swaps the resident list during planning (§6).
+- ~~**A race review** of the commit path, which sets a page id on the committing snapshot's own nodes
+  and swaps the resident list during planning (§6).~~ Done (2026-12, §9.11): three defects found and
+  fixed, none in the node writes.
 - **`unassignPages`**, or its equivalent, must undo a retained interior when a plan is discarded --
   done in TS, the one core that discards deferred plans (§9.8); Go and Rust never do yet.
 - ~~**The stamp's remaining surface** ([manifest-crc32.md](manifest-crc32.md) §4): give the integrity
@@ -912,6 +913,65 @@ faster in every core, by a fifth to nearly half for the single-row UPDATE. The d
 dominated by the barrier (≈1.5–2 ms), and two base rounds of one lane differ by up to 20% (Rust
 `update_commit_durable`: 1,769 vs 1,466), so their deltas, including Rust's +9%, are within noise.
 Bytes written per commit were not re-measured.
+
+### 9.11 Race review of the commit path (2026-12)
+
+The review covered the two points §6 left open: a commit sets page ids on the committing snapshot's own
+nodes, and it replaces the resident list (`paging.remap`) while it plans. It also covered every reader
+of the resident list and every failed or discarded commit, in all three cores.
+
+**Safe by construction.**
+
+- *Node writes.* A commit assigns a page id, and records a retained interior's stale slots, only on the
+  working clone's copy-on-write nodes (those without a page yet). Nodes it shares with the committed
+  snapshot are only read. Publication is the atomic roots swap under the live lock, and a working
+  snapshot left behind by a failed publish is discarded when the next statement rebases. Rust's node page
+  reference is atomic as well. In TS, only the writer's job reaches the dirty nodes across its yields,
+  and the per-pass lists are clones, so `unassignPages` and pass retries touch no shared state.
+- *Readers of the list.* A leaf fault never consults it: interiors load eagerly with their children
+  already resolved. A backup reads its pinned meta's own list. The commit's own walks run under the
+  writer lock after the swap. The owner adopts a client's commit under the gate, the commit lock and the
+  storage lock. Under relaxed durability the list is swapped under the same lock as the unsynced meta
+  write, and recovery reads the list from whichever meta it selects.
+
+**Found and fixed.** Each fix has a test that fails without it.
+
+1. **A refused page-client commit left its list resident** (all three cores; not a race, but a
+   shared-state leak). A commit installs its own list for its walks and restored the committed one only
+   when free-list planning failed. The owner's refusal, such as an idle-in-transaction revocation,
+   arrives later, at the delta's sync. It leaves the handle usable, and since the owner's version did
+   not move, no reload follows. The next client commit planned its deferral from the refused commit's
+   list, which names pages that were never written. The owner accepted it, and the next read reported
+   `XX001` ("leaf page belongs to a different tree"). The commit now restores the committed list on
+   every failure after the swap. A lost acknowledgement re-elects and reloads the list from the file in
+   any case.
+   - Tests: Go `TestRejectedClientCommitRestoresTheRemapList`, Rust
+     `rejected_client_commit_restores_the_remap_list`.
+   - The simulator's new `revoke commit` step ([simulation-testing.md](simulation-testing.md) §5)
+     revokes a client's write transaction inside its commit, after the plan. Go and TS fail
+     `sim/regress/service-revoked-commit-remap.sim` without the fix.
+2. **Go: a page client's integrity check read the resident list unlocked.** For a page client the
+   check does not re-read the meta slots, so it resolved its pinned generation through whatever list
+   was resident when the checker was built, after the storage lock was released. An adoption in that
+   window, such as another process's commit seen by a local reader, made it walk a newer generation's
+   leaves and report `row_count_mismatch`. The pin now captures the list under the storage lock.
+   - Test: `TestClientIntegrityCheckUsesThePinnedRemapList`.
+   - Rust and TS already used the pinned list.
+3. **Rust: a page client's adoption loaded before it took the storage lock.** Loading the adopted
+   generation installs its list. The interleaving:
+   - a local commit, past the owner's acknowledgement, still holds the storage lock;
+   - another process commits;
+   - a local reader adopts that newer generation, installing its list;
+   - the local commit then installed its own list over it.
+   
+   The handle was left at the newer generation with the older list, and its next commit's deferral
+   started from the wrong list. Adoption now takes the storage lock before it adopts the meta, as Go's
+   always did. TS's client commit is synchronous, so no adoption interleaves with it.
+   - Test: `client_adoption_during_a_local_commit_keeps_the_adopted_list`.
+
+**Open (not a race).** §9.9's owner-side check of a client delta's list (no entry whose parent is in
+the delta's own dirty set) is not implemented in any core, and page clients do defer (§9.10). It stays
+a TODO item.
 
 ## 10. Format v56: the catalog tree joins the list (specified 2026-11-28)
 

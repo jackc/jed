@@ -237,7 +237,15 @@ func simParse(text string) (simTrace, error) {
 				}
 				st.pid = pid
 			}
-		case "check", "reopen", "tick", "revoke":
+		case "revoke":
+			// revoke: now; revoke commit: inside the next page client's commit, after its plan.
+			if len(fields) > 2 || (len(fields) == 2 && fields[1] != "commit") {
+				return tr, fmt.Errorf("line %d: revoke [commit]", n+1)
+			}
+			if len(fields) == 2 {
+				st.mode = fields[1]
+			}
+		case "check", "reopen", "tick":
 		default:
 			return tr, fmt.Errorf("line %d: unknown step %q", n+1, st.kind)
 		}
@@ -984,6 +992,7 @@ func (r *simRunner) openDatabase(env *Environment, coord *fileCoordinator) (*Dat
 }
 
 func (r *simRunner) run() {
+	defer func() { clientCommitPlannedHook = nil }() // an armed `revoke commit` that never fired
 	if p := r.tr.header["processes"]; p != "" && p != "service" {
 		r.violation = "unsupported processes mode " + p
 		return
@@ -1085,6 +1094,19 @@ func (r *simRunner) step(i int) (cont bool) {
 		}
 		if owner == nil {
 			r.emit(`{"i":%d,"op":"revoke","skip":true}`, i)
+			return true
+		}
+		if st.mode == "commit" {
+			// Armed: the next page-client commit is revoked once it has planned, with its remap list
+			// installed and before its delta reaches the owner (deferred-interior.md §9.11). The
+			// revocation reaches the client at that commit's next frame, the same in every core.
+			clientCommitPlannedHook = func() {
+				clientCommitPlannedHook = nil
+				for _, sc := range owner.connections() {
+					sc.revoke()
+				}
+			}
+			r.emit(`{"i":%d,"op":"revoke","at":"commit"}`, i)
 			return true
 		}
 		for _, sc := range owner.connections() {

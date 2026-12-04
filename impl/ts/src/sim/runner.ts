@@ -43,7 +43,7 @@ import type { PageClient } from "../pageservice/client.ts";
 import { readFreeListChain } from "../pageservice/delta.ts";
 import { ServiceHandoff } from "../pageservice/handoff.ts";
 import { cacheBudget, DEFAULT_CACHE_BYTES, SharedPaging } from "../paging.ts";
-import { persistImpl, setDurability } from "../persist.ts";
+import { persistImpl, setClientCommitPlannedHook, setDurability } from "../persist.ts";
 import { Environment, insecureSeededKeyEntropy } from "../environment.ts";
 import { type ClockSource, osRandomSource, type RandomSource, SeededRandom } from "../seam.ts";
 import { attachFile, Database, type Session } from "../shared.ts";
@@ -200,10 +200,16 @@ export function parseTrace(text: string): SimTrace {
         st.mode = f[1]!;
         st.pid = f.length === 3 ? parsePid(f[2]!, n + 1) : -1; // no p<N>: the lowest running process
         break;
+      case "revoke":
+        // revoke: now; revoke commit: inside the next page client's commit, after its plan.
+        if (f.length > 2 || (f.length === 2 && f[1] !== "commit")) {
+          throw new Error(`line ${n + 1}: revoke [commit]`);
+        }
+        if (f.length === 2) st.mode = f[1]!;
+        break;
       case "check":
       case "reopen":
       case "tick":
-      case "revoke":
         break;
       default:
         throw new Error(`line ${n + 1}: unknown step ${JSON.stringify(st.kind)}`);
@@ -1055,6 +1061,14 @@ export class SimRunner {
   }
 
   run(): void {
+    try {
+      this.runTrace();
+    } finally {
+      setClientCommitPlannedHook(null); // an armed revoke commit that never fired
+    }
+  }
+
+  private runTrace(): void {
     const processes = this.tr.header.get("processes");
     if (processes !== undefined && processes !== "" && processes !== "service") {
       this.violation = `unsupported processes mode ${processes}`;
@@ -1148,6 +1162,16 @@ export class SimRunner {
         // Main's owner revokes every write transaction a page client holds through it, as its
         // idle-in-transaction timeout would (page-service.md §11.1); owner timers are off here.
         const owner = this.ownerPid();
+        if (st.mode === "commit") {
+          // Armed: the next page-client commit is revoked once it has planned, with its remap list
+          // installed and before its delta reaches the owner (deferred-interior.md §9.11).
+          if (owner < 0 || !this.net.armCommitRevoke(owner)) {
+            this.emit(`{"i":${i},"op":"revoke","skip":true}`);
+            return true;
+          }
+          this.emit(`{"i":${i},"op":"revoke","at":"commit"}`);
+          return true;
+        }
         if (owner < 0 || !this.net.revokeWrites(owner)) {
           this.emit(`{"i":${i},"op":"revoke","skip":true}`);
           return true;

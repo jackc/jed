@@ -1,0 +1,35 @@
+# A page client's commit refused by its owner after it planned (simulation-testing.md §5
+# `revoke commit`), with a deferred interior in its remap list: the refusal must restore the client's
+# resident list, or its next commit plans from pages the refused one never wrote and the owner
+# publishes a generation whose interior names the wrong leaf (XX001 at the next check,
+# deferred-interior.md §9.11). Hand-written.
+# format: simulation
+# profile: service
+# seed: 1
+# page_size: 256
+# processes: service
+# clock: 1700000000000000
+open w1 write p0
+on w1 CREATE TABLE t (id i64 PRIMARY KEY, c text)
+on w1 INSERT INTO t (id, c) SELECT g, md5(CAST(g AS text)) FROM generate_series(1, 300) g
+on w1 CREATE TABLE u (id i64 PRIMARY KEY, c i64)
+on w1 INSERT INTO u (id, c) VALUES (1, 1)
+commit w1
+spawn p1
+open w2 write p1
+on w2 UPDATE t SET c = c || 'x' WHERE id = 150
+revoke commit
+commit w2
+open w3 write p1
+on w3 UPDATE u SET c = 2 WHERE id = 1
+commit w3
+check
+open w4 write p1
+on w4 UPDATE t SET c = c || 'x' WHERE id = 10
+commit w4
+check
+open r1 read p0
+on r1 SELECT id, c FROM t WHERE id IN (10, 150) ORDER BY id
+close r1
+reopen
+check

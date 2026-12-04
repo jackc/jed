@@ -556,7 +556,7 @@ func TestIntegrityDepthCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pin.release()
-	k := newIntegrityChecker(context.Background(), "main", IntegrityCheckOptions{MaxFindings: Unlimited}, pin.snap, pin.paging, pin.gen)
+	k := newIntegrityChecker(context.Background(), "main", IntegrityCheckOptions{MaxFindings: Unlimited}, pin.snap, pin.paging, pin.remap, pin.gen)
 	k.report.Findings = []IntegrityFinding{}
 	root := pin.snap.stores["t"].treeRoot().ref()
 	w := &integrityTree{k: k, object: "t", colTypes: pin.snap.stores["t"].colTypes, table: pin.snap.tables["t"], leafDepth: -1, readable: true}
@@ -696,7 +696,7 @@ func TestIntegrityUniqueEntrySplit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pin.release()
-	k := newIntegrityChecker(context.Background(), "main", IntegrityCheckOptions{}, pin.snap, pin.paging, pin.gen)
+	k := newIntegrityChecker(context.Background(), "main", IntegrityCheckOptions{}, pin.snap, pin.paging, pin.remap, pin.gen)
 	table, store := pin.snap.tables["u"], pin.snap.stores["u"]
 	for i := range table.Indexes {
 		def := &table.Indexes[i]
