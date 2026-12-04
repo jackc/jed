@@ -223,7 +223,10 @@ non-empty `pending`; otherwise the committed free list under a grant, and none w
   The manifest pages are then written.
 - **Check B, for each `commit_pages` page, before it is written:** its index is listed, not a `pending` page, and not yet
   received, its page type is a body type (1–7; from format v56 2–7, type 1 being retired), its CRC-32 is valid, and its manifest identity
-  (format.md *Commit manifest*) matches the manifest.
+  (format.md *Commit manifest*) matches the manifest; in a plaintext file its header stamp (offset 2,
+  format.md *Page header*) is also the low 16 bits of `txid`, since every page a delta sends is one
+  its own commit wrote (a relaxed delta's `pending` pages, stamped earlier, never arrive). An
+  encrypted page's stamp is sealed, so its manifest identity is the whole check there.
 - **Check C, at `commit_end`:** every listed page that is not a `pending` page arrived.
 
 When a check fails, the owner discards the rest of the delta and answers `commit_end` with a fatal

@@ -332,7 +332,17 @@ func (k *integrityChecker) checkLiveGeneration(pin *integrityPin) error {
 		}
 	}
 	k.remap, _ = decodeRemap(pin.metaRaw, k.pcap.firstBody(), k.gen.meta.pageCount)
-	protected, bad, valid, err := commitManifestDependencies(k.gen.meta, pin.metaRaw, k.paging.pgr.pageSize, k.paging.readBlock, stampWindow{})
+	// The stamp window, as recovery takes it (manifest-crc32.md §2.1): the other slot holds the
+	// generation's durability floor when it is older. A later commit only ever writes a newer txid there,
+	// so an older one is still the floor; a newer one (or a slot that does not parse) leaves the floor
+	// unknown, and the CRC-32 is the only check.
+	win := stampWindow{}
+	if slot < 2 {
+		if other, ok := parseMeta(pin.slotRaw[1-slot]); ok && other.txid < k.gen.meta.txid {
+			win = stampWindow{floor: other.txid, newest: k.gen.meta.txid}
+		}
+	}
+	protected, bad, valid, err := commitManifestDependencies(k.gen.meta, pin.metaRaw, k.paging.pgr.pageSize, k.paging.readBlock, win)
 	if err != nil {
 		return err
 	}

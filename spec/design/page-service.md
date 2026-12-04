@@ -286,8 +286,9 @@ granted free page, so none is reachable from any pinned snapshot or the fallback
 - before any page is written: `txid == committed + 1`, `page_size`, `format_version` and the file
   variant (plaintext or encrypted) match, the meta's CRC and bounds are valid, and every index the manifest lists is beyond the previous
   `page_count` or in the granted reusable set;
-- before each page is written: its index is listed in the manifest and not yet received, and its
-  manifest identity matches the manifest's;
+- before each page is written: its index is listed in the manifest and not yet received, its
+  manifest identity matches the manifest's, and (plaintext) its header stamp is the low 16 bits of
+  `txid`: a delta sends only pages its own commit wrote ([manifest-crc32.md](manifest-crc32.md) §2.1);
 - at the end: every page the manifest lists was received.
 
 A failed check rejects the delta with `08P01` and aborts the transaction. Pages already written are

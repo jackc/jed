@@ -16,6 +16,7 @@ import {
   manifestEntriesOf,
   manifestInlineCapacity,
   manifestOverflowCapacity,
+  stampOf,
 } from "../src/commit_manifest.ts";
 import "../src/crc32_node.ts";
 import "../src/crypto_node.ts";
@@ -172,15 +173,18 @@ test("pageservice endpoint: the bundle directory when the path fits, else a runt
 
 // testDelta builds a valid CommitDelta over a committed state of committedPages pages: dirty pages at
 // the given indices (the first is the catalog root), its meta, and its manifest chain.
+// Every body page carries stamp, the commit's own (stampOf(6n)) unless given.
 function testDelta(
   ps: number,
   committedPages: number,
   indices: number[],
+  stamp = stampOf(6n),
 ): { cb: PsCommitBegin; body: PsIndexedPage[] } {
   let pageCount = committedPages;
   const dirty = indices.map((index, i) => {
     pageCount = Math.max(pageCount, index + 1);
-    return { index, bytes: makePage(ps, i === 0 ? 1 : 2, 1, 0, Uint8Array.of(i, i >> 8, 7)) };
+    const payload = Uint8Array.of(i, i >> 8, 7);
+    return { index, bytes: makePage(ps, i === 0 ? 1 : 2, 1, 0, payload, stamp) };
   });
   const left = Math.max(0, dirty.length - manifestInlineCapacity(ps));
   const overflow = Math.ceil(left / manifestOverflowCapacity(ps));
@@ -303,6 +307,12 @@ test("pageservice delta: a valid delta passes; each structural fault is refused"
     const m = cloneDelta(cb, body);
     const pages = mutate(b, m.cb, m.body);
     assert.throws(() => applyDelta(b, m.cb, pages), DeltaFailure, name);
+  }
+  // A body page another commit stamped is refused even though the manifest lists its identity: every
+  // page a delta sends is its own commit's (manifest-crc32.md §2.1).
+  for (const stamp of [stampOf(5n), stampOf(7n), 0]) {
+    const s = testDelta(ps, 10, indices, stamp);
+    assert.throws(() => applyDelta(base, s.cb, s.body), /stamp/, `a page stamped ${stamp}`);
   }
   // Every single-byte change to the meta, the manifest, or a body page is caught: each is covered by
   // a CRC the owner checks before writing anything it guards.

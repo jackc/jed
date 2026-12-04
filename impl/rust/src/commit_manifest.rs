@@ -73,9 +73,11 @@ pub(crate) fn manifest_page_header_ok(page: &[u8], txid: u64) -> bool {
 /// Whether a listed page still carries the identity its manifest entry records. A plaintext entry is
 /// a copy of the page's own header checksum, so the page must also still verify against that checksum
 /// (manifest-crc32.md §2); an encrypted page's ciphertext digest is the whole keyless check.
-fn listed_page_matches(page: &[u8], encrypted: bool, expected: u64) -> bool {
+fn listed_page_matches(page: &[u8], encrypted: bool, expected: u64, window: StampWindow) -> bool {
     page_digest(page, encrypted) == expected
-        && (encrypted || crate::format::page_crc(page) == u32_at(page, 12))
+        && (encrypted
+            || (crate::format::page_crc(page) == u32_at(page, 12)
+                && window.contains(u16::from_be_bytes([page[2], page[3]]))))
 }
 
 fn read_entry(e: &[u8]) -> (u32, u64) {
@@ -385,9 +387,13 @@ fn validate_inner(
 /// listed page is read and compared. A manifest-overflow page that does not decode as one, or a
 /// chain whose digest no longer matches, is reported as that overflow page (the chain's head when no
 /// single page can be blamed), and ends the walk. Reads only pages inside `[first, physical)`.
+///
+/// `window` is the txid window a listed plaintext page's stamp must fall in (manifest-crc32.md
+/// §2.1); [`StampWindow::NONE`] admits every stamp.
 pub(super) fn audit(
     meta: &[u8],
     physical: u32,
+    window: StampWindow,
     mut read: impl FnMut(u32) -> Result<Vec<u8>>,
 ) -> Result<(HashSet<u32>, Vec<u32>)> {
     let encrypted = meta[6] != 0;
@@ -412,7 +418,7 @@ pub(super) fn audit(
                 bad.push(id);
                 continue;
             }
-            if !listed_page_matches(&read(id)?, encrypted, expected) {
+            if !listed_page_matches(&read(id)?, encrypted, expected, window) {
                 bad.push(id);
             }
         }

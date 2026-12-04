@@ -118,8 +118,12 @@ The check pins the database's committed snapshot exactly as a read session does 
 the generation that snapshot reads:
 
 - **Meta.** The selected meta slot decodes and its checksum is valid; the commit manifest of the
-  generation decodes, and each page it lists carries its recorded CRC-64 identity
-  ([validated-cow.md](validated-cow.md) §1). On a live handle these already passed at open or commit;
+  generation decodes, and each page it lists carries its recorded identity
+  ([validated-cow.md](validated-cow.md) §1) and, in a plaintext file, a header stamp inside the
+  generation's txid window, taken as recovery takes it: `(floor, txid]` with the floor the other meta
+  slot's txid when that slot parses and is older, else no window
+  ([manifest-crc32.md](manifest-crc32.md) §2.1). A later commit only writes a newer txid to the other
+  slot, so an older one there is still the generation's floor. On a live handle these already passed at open or commit;
   re-checking them finds a meta or manifest page damaged since.
 - **Catalog.** Every catalog page verifies (checksum or tag) and decodes, and re-encoding the
   snapshot's catalog reproduces the stored chain byte for byte. The check then continues from the

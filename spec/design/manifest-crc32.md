@@ -159,11 +159,17 @@ check** and need the same change.
 (deferred-interior.md §9.8), so the regression traces and a 550-trace image-checking sweep agree with
 it under these switches.
 
-**Not yet covered by the stamp**, each recorded for the landing (deferred-interior.md §9.9):
-the integrity check validates a live generation with no window (it holds one meta slot, not the
-floor); the page service checks a client delta's page digests but not its pages' stamps; and an
+**Not yet covered by the stamp** at the landing, each recorded for it (deferred-interior.md §9.9):
+the integrity check validated a live generation with no window (it holds one meta slot, not the
+floor); the page service checked a client delta's page digests but not its pages' stamps; and an
 encrypted page's stamp is sealed, so keyless manifest validation cannot read it — there the AEAD tag
-a pointer binds is the stronger check already.
+a pointer binds is the stronger check already. **The first two are closed (2026-12):** the live
+integrity check reads the other meta slot and takes recovery's window from it
+([integrity-check.md](integrity-check.md) §3.1; a per-core test moves the floor slot's txid past a
+relaxed batch's first commit and expects `manifest_page_mismatch`), and the owner's check B requires
+every plaintext page a delta sends to carry the delta's own stamp, an exact equality
+([../pageservice/README.md](../pageservice/README.md) §3.5; per-core delta tests send pages stamped by
+the previous commit, the next, and none). The third stays as it is.
 
 ## 5. Decided
 

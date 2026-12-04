@@ -230,6 +230,7 @@ pub(crate) use leaf_compact::{
     DistinctGroup, LeafScan, LeafShape, LeafSizes, SplitFacts, index_shape, leaf_overhead,
     leaf_prefix_saving,
 };
+pub(crate) use commit_manifest::stamp_of;
 #[cfg(test)]
 pub(crate) use leaf_lazy::leaf_patch_check;
 pub(crate) use leaf_lazy::{LazyView, replaced_columns, row_all_inline};
@@ -6524,6 +6525,12 @@ pub(crate) fn test_page(ps: usize, page_type: u8, payload: &[u8]) -> Vec<u8> {
     make_page(ps, page_type, 1, 0, payload)
 }
 
+/// [`test_page`] carrying a txid16 stamp (manifest-crc32.md §2.1).
+#[cfg(test)]
+pub(crate) fn test_stamped_page(ps: usize, page_type: u8, payload: &[u8], stamp: u16) -> Vec<u8> {
+    make_stamped_page(ps, page_type, 1, 0, payload, stamp)
+}
+
 /// Validate a standalone meta block; None if it is not a valid meta. Shared by `read_meta` (whole
 /// image) and the demand-paged loader (which reads meta slots 0/1 as individual blocks).
 pub(crate) fn parse_meta(m: &[u8]) -> Option<Meta> {
@@ -10773,8 +10780,19 @@ pub(crate) fn integrity_generation(
         let protected = if trusts {
             HashSet::new()
         } else {
+            // The stamp window, as recovery takes it (manifest-crc32.md §2.1): the other slot holds
+            // the generation's durability floor when it is older. A later commit only ever writes a
+            // newer txid there, so an older one is still the floor; a newer one (or a slot that does
+            // not parse) leaves the floor unknown, and the CRC-32 is the only check.
+            let window = match parse_meta(&blocks[slot ^ 1]) {
+                Some(other) if other.txid < m.txid => commit_manifest::StampWindow {
+                    floor: other.txid,
+                    newest: m.txid,
+                },
+                _ => commit_manifest::StampWindow::NONE,
+            };
             let (protected, bad) =
-                commit_manifest::audit(b, physical, |id| paging.pager().read_block(id))?;
+                commit_manifest::audit(b, physical, window, |id| paging.pager().read_block(id))?;
             findings.extend(bad.into_iter().map(|id| (MANIFEST_PAGE_MISMATCH, id)));
             protected
         };

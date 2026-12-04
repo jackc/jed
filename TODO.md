@@ -370,8 +370,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ split a lazy leaf from its page instead of decoding every row, and size a failed
     evening candidate from its page. _(size: M)_
 - [x] **Format v53: deferred interior pages + narrow commit manifest.** → [deferred-interior.md §9](spec/design/deferred-interior.md), [manifest-crc32.md](spec/design/manifest-crc32.md)
-  - [ ] _follow-on:_ use the page stamp in the integrity check and in the page service's check of a
-    client delta (manifest-crc32.md §4). _(size: S–M)_
+  - [x] _follow-on:_ use the page stamp in the integrity check and in the page service's check of a
+    client delta (manifest-crc32.md §4): the live check takes recovery's window, the delta check the
+    delta's own stamp.
   - [ ] _follow-on:_ page-service validation of a client delta's remap list, with
     `spec/pageservice/` wire fixtures (clients do not defer today). _(size: M)_
   - [ ] _follow-on:_ the simulator's `replay` step at a remap entry ([encryption.md §9](spec/design/encryption.md)). _(size: M)_

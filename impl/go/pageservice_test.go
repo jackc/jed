@@ -124,6 +124,12 @@ func TestPageServiceEndpointPath(t *testing.T) {
 // the given indices (the first is the catalog root), its meta, and its manifest chain.
 func testDelta(t *testing.T, ps, committedPages uint32, indices []uint32) (psCommitBegin, []psIndexedPage) {
 	t.Helper()
+	return testDeltaStamped(t, ps, committedPages, indices, stampOf(6))
+}
+
+// testDeltaStamped is testDelta with every body page carrying stamp (the commit's own is stampOf(6)).
+func testDeltaStamped(t *testing.T, ps, committedPages uint32, indices []uint32, stamp uint16) (psCommitBegin, []psIndexedPage) {
+	t.Helper()
 	dirty := make([]dirtyPage, len(indices))
 	pageCount := committedPages
 	for i, index := range indices {
@@ -131,7 +137,7 @@ func testDelta(t *testing.T, ps, committedPages uint32, indices []uint32) (psCom
 		if i == 0 {
 			pageType = pageCatalog
 		}
-		dirty[i] = dirtyPage{index: index, bytes: makePage(int(ps), pageType, 1, 0, []byte{byte(i), byte(i >> 8), 7})}
+		dirty[i] = dirtyPage{index: index, bytes: makeStampedPage(int(ps), pageType, 1, 0, []byte{byte(i), byte(i >> 8), 7}, stamp)}
 		pageCount = max(pageCount, index+1)
 	}
 	left := max(0, len(dirty)-manifestInlineCapacity(int(ps), plainCap(ps)))
@@ -224,6 +230,15 @@ func TestPageServiceDeltaValidation(t *testing.T) {
 		c.mutate(&b, &mc, &mb)
 		if err := applyDelta(b, mc, mb); err == nil || psErrCode(err) != "08P01" {
 			t.Errorf("%s: got %v, want 08P01", c.name, err)
+		}
+	}
+	// A body page another commit stamped is refused even though the manifest lists its identity: every
+	// page a delta sends is its own commit's (manifest-crc32.md §2.1).
+	for _, stamp := range []uint16{stampOf(5), stampOf(7), 0} {
+		scb, sbody := testDeltaStamped(t, ps, 10, indices, stamp)
+		err := applyDelta(base, scb, sbody)
+		if err == nil || psErrCode(err) != "08P01" || !strings.Contains(err.Error(), "stamp") {
+			t.Errorf("a page stamped %d: got %v, want 08P01 naming the stamp", stamp, err)
 		}
 	}
 	// Every single-byte change to the meta, the manifest, or a body page is caught: each is covered by

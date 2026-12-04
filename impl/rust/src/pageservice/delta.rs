@@ -265,8 +265,10 @@ pub(crate) fn begin_delta(base: &DeltaBase, cb: CommitBegin) -> Result<Delta> {
 }
 
 impl Delta {
-    /// Check B before one body page is written: it is listed, not yet received, and matches its
-    /// manifest identity.
+    /// Check B before one body page is written: it is listed, not yet received, matches its
+    /// manifest identity, and (plaintext) carries this commit's stamp (manifest-crc32.md §2.1): every
+    /// page a delta sends is written by the delta's own commit, so the stamp is an exact equality, as
+    /// for a manifest page. A relaxed delta's carried pages, stamped by earlier commits, are never sent.
     pub(crate) fn check_page(&mut self, page: &IndexedPage) -> Result<()> {
         let index = page.index;
         let Some(&crc) = self.expected.get(&index) else {
@@ -286,6 +288,13 @@ impl Delta {
         {
             return Err(invalid(format!(
                 "page {index} does not match its manifest identity"
+            )));
+        }
+        if !self.encrypted
+            && u16::from_be_bytes([b[2], b[3]]) != format::stamp_of(self.txid)
+        {
+            return Err(invalid(format!(
+                "page {index} does not carry its commit's stamp"
             )));
         }
         self.received.insert(index);
@@ -319,6 +328,15 @@ mod tests {
     /// A valid CommitDelta over a committed state of `committed_pages` pages: dirty pages at
     /// `indices` (the first is the catalog root), its meta, and its manifest chain.
     fn test_delta(committed_pages: u32, indices: &[u32]) -> (CommitBegin, Vec<IndexedPage>) {
+        test_delta_stamped(committed_pages, indices, format::stamp_of(6))
+    }
+
+    /// [`test_delta`] with every body page carrying `stamp` (the commit's own is `stamp_of(6)`).
+    fn test_delta_stamped(
+        committed_pages: u32,
+        indices: &[u32],
+        stamp: u16,
+    ) -> (CommitBegin, Vec<IndexedPage>) {
         let ps = PS as usize;
         let mut page_count = committed_pages;
         let mut dirty = Vec::new();
@@ -326,7 +344,7 @@ mod tests {
             let page_type = if i == 0 { 1 } else { 2 }; // catalog, then leaves
             dirty.push((
                 index,
-                format::test_page(ps, page_type, &[i as u8, (i >> 8) as u8, 7]),
+                format::test_stamped_page(ps, page_type, &[i as u8, (i >> 8) as u8, 7], stamp),
             ));
             page_count = page_count.max(index + 1);
         }
@@ -429,6 +447,17 @@ mod tests {
             match apply_delta(&b, c, &pages) {
                 Err(e) if e.state == SqlState::ProtocolViolation => {}
                 other => panic!("{name}: got {:?}, want 08P01", other.err()),
+            }
+        }
+
+        // A body page another commit stamped is refused even though the manifest lists its
+        // identity: every page a delta sends is its own commit's (manifest-crc32.md §2.1).
+        let stamp_of = format::stamp_of;
+        for stamp in [stamp_of(5), stamp_of(7), 0] {
+            let (scb, sbody) = test_delta_stamped(10, &indices, stamp);
+            match apply_delta(&base, scb, &sbody) {
+                Err(e) if e.state == SqlState::ProtocolViolation && e.message.contains("stamp") => {}
+                other => panic!("a page stamped {stamp}: got {:?}, want 08P01", other.err()),
             }
         }
 

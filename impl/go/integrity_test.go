@@ -7,6 +7,7 @@ package jed
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -726,5 +727,52 @@ func TestIntegrityUniqueEntrySplit(t *testing.T) {
 	report, err := db.IntegrityCheck(context.Background(), "main", IntegrityCheckOptions{Constraints: true, MaxFindings: Unlimited})
 	if err != nil || !report.OK() || len(report.Skipped) != 0 {
 		t.Fatalf("%v: %+v", err, report)
+	}
+}
+
+// The live check's stamp window (manifest-crc32.md §2.1): a relaxed batch's cumulative manifest lists
+// pages stamped by each of its commits, and the floor is the other meta slot. Moving that slot's txid
+// up past the batch's first commit — a valid meta, untouched pages and entries — leaves a page that
+// commit wrote outside the window, which only the stamp can report.
+func TestIntegrityLiveStampWindow(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "window.jed")
+	db := relaxedDB(t, path, 512, false)
+	defer db.Close()
+	mustExecDB(t, db, "CREATE TABLE a (id i32 PRIMARY KEY)")
+	mustExecDB(t, db, "CREATE TABLE b (id i32 PRIMARY KEY)")
+	floor := metaTxidAt(t, path, 1)
+	mustExecDB(t, db, "INSERT INTO a VALUES (1)")
+	first := db.txid() // a's leaf carries this commit's stamp and is listed by every later meta
+	mustExecDB(t, db, "INSERT INTO b VALUES (1)")
+	if report, err := db.IntegrityCheck(ctx, "main", IntegrityCheckOptions{}); err != nil || !report.OK() {
+		t.Fatalf("the batch should check clean: %+v %v", report, err)
+	}
+	if first <= floor {
+		t.Fatalf("the batch's first commit %d is not past the floor %d", first, floor)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := make([]byte, 512)
+	if _, err := f.ReadAt(slot, 512); err != nil {
+		t.Fatal(err)
+	}
+	if binary.BigEndian.Uint64(slot[12:20]) != floor {
+		t.Fatal("slot 1 should hold the floor")
+	}
+	binary.BigEndian.PutUint64(slot[12:20], first)
+	binary.BigEndian.PutUint32(slot[32:36], metaCRC(slot))
+	if _, err := f.WriteAt(slot, 512); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	report, err := db.IntegrityCheck(ctx, "main", IntegrityCheckOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kinds := integrityKinds(report); len(kinds) == 0 || kinds[0] != IntegrityManifestPageMismatch {
+		t.Fatalf("want manifest_page_mismatch from the stamp, got %v", kinds)
 	}
 }

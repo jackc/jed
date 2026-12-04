@@ -940,3 +940,51 @@ fn deferred_interior_ruby_histories() {
     let report = db.integrity_check("main", &options).unwrap();
     assert!(report.ok(), "{file}: {:#?}", report.findings);
 }
+
+/// The live check's stamp window (manifest-crc32.md §2.1): a relaxed batch's cumulative manifest
+/// lists pages stamped by each of its commits, and the floor is the other meta slot. Moving that
+/// slot's txid up past the batch's first commit — a valid meta, untouched pages and entries — leaves
+/// a page that commit wrote outside the window, which only the stamp can report.
+#[test]
+fn live_stamp_window() {
+    let path = tmp("integrity_stamp_window.jed");
+    let db = Database::create(CreateOptions {
+        path: Some(path.to_path_buf()),
+        page_size: 256,
+        synchronous: jed::Synchronous::Off,
+        flush_interval_ms: 0,
+        ..Default::default()
+    })
+    .expect("create file db");
+    run(&db, "CREATE TABLE a (id i32 PRIMARY KEY)");
+    run(&db, "CREATE TABLE b (id i32 PRIMARY KEY)");
+    let floor_of = |image: &[u8]| u64::from_be_bytes(image[256 + 12..256 + 20].try_into().unwrap());
+    let floor = floor_of(&std::fs::read(&path).unwrap());
+    run(&db, "INSERT INTO a VALUES (1)");
+    let first = db.txid(); // a's leaf carries this commit's stamp and every later meta lists it
+    run(&db, "INSERT INTO b VALUES (1)");
+    let clean = db
+        .integrity_check("main", &IntegrityCheckOptions::default())
+        .unwrap();
+    assert!(clean.ok(), "{:#?}", clean.findings);
+    assert!(first > floor, "the batch's first commit {first} is not past the floor {floor}");
+    let mut image = std::fs::read(&path).unwrap();
+    image[256 + 12..256 + 20].copy_from_slice(&first.to_be_bytes());
+    let crc = crc32(
+        image[256..256 + 32]
+            .iter()
+            .chain(&image[256 + 36..512])
+            .copied(),
+    );
+    image[256 + 32..256 + 36].copy_from_slice(&crc.to_be_bytes());
+    std::fs::write(&path, &image).unwrap();
+    let r = db
+        .integrity_check("main", &IntegrityCheckOptions::default())
+        .unwrap();
+    assert_eq!(
+        r.findings.first().map(|f| f.kind),
+        Some(kinds::MANIFEST_PAGE_MISMATCH),
+        "{:#?}",
+        r.findings
+    );
+}

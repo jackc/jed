@@ -37,9 +37,12 @@ import {
   getEntry,
   manifestOverflowCapacity,
   metaChecksum,
+  NO_STAMP_WINDOW,
   pageChecksum,
   pageDigest,
   parseCommitMeta,
+  type StampWindow,
+  stampInWindow,
 } from "./commit_manifest.ts";
 import { RemapState } from "./remap.ts";
 import { cancellationCheckpoint, throwIfAborted } from "./cancel.ts";
@@ -456,7 +459,16 @@ class Checker {
       if (meta === null) return null;
     }
     const block = blocks[slot!]!;
-    const protectedPages = yield* this.manifest(meta, slot!, block, !trusted);
+    // The stamp window, as recovery takes it (manifest-crc32.md §2.1): the other slot holds the
+    // generation's durability floor when it is older. A later commit only ever writes a newer txid
+    // there, so an older one is still the floor; a newer one (or a slot that does not parse) leaves the
+    // floor unknown, and the CRC-32 is the only check.
+    const sibling = parseCommitMeta(blocks[slot! ^ 1]!, ps, physical);
+    const stamps =
+      sibling !== null && sibling.txid < meta.txid
+        ? { floor: sibling.txid, newest: meta.txid }
+        : NO_STAMP_WINDOW;
+    const protectedPages = yield* this.manifest(meta, slot!, block, !trusted, stamps);
     return {
       rootPage: meta.rootPage,
       rootTag: meta.rootTag,
@@ -478,6 +490,7 @@ class Checker {
     slot: number,
     block: Uint8Array,
     report: boolean,
+    stamps: StampWindow,
   ): Steps<Set<number>> {
     const deps = new Set<number>();
     if (meta.dirtyCount === 0) return deps;
@@ -567,7 +580,10 @@ class Checker {
       if (
         pageDigest(bytes, encrypted) !== entry.checksum ||
         (!encrypted &&
-          (bytes[0]! < 1 || bytes[0]! > 7 || pageChecksum(bytes) !== dv.getUint32(12, false)))
+          (bytes[0]! < 1 ||
+            bytes[0]! > 7 ||
+            pageChecksum(bytes) !== dv.getUint32(12, false) ||
+            !stampInWindow(dv.getUint16(2, false), stamps)))
       ) {
         this.add(
           "manifest_page_mismatch",

@@ -850,9 +850,10 @@ Beyond the three cores and `verify.rb`:
   and swaps the resident list during planning (§6).
 - **`unassignPages`**, or its equivalent, must undo a retained interior when a plan is discarded --
   done in TS, the one core that discards deferred plans (§9.8); Go and Rust never do yet.
-- **The stamp's remaining surface** ([manifest-crc32.md](manifest-crc32.md) §4): give the integrity
-  check and the page service's delta check a window. The manifest-overflow header check is "flags
-  zero, stamp equals the meta's txid" in every core and the Ruby reference.
+- ~~**The stamp's remaining surface** ([manifest-crc32.md](manifest-crc32.md) §4): give the integrity
+  check and the page service's delta check a window.~~ Done (2026-12): the live integrity check
+  takes recovery's window, and the delta check requires the delta's own stamp. The manifest-overflow
+  header check is "flags zero, stamp equals the meta's txid" in every core and the Ruby reference.
 - ~~A re-measurement of §8.2's three workloads at the tip.~~ **Taken** (§8.5): unchanged at
   `03cc46acc`, so the saving stands as stated. What is still unmeasured is a loosely-packed tree
   mutated away from the right edge, where leaf evening's rebalance is common — a question about that

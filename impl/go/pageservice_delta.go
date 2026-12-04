@@ -209,8 +209,10 @@ func (d *psDelta) checkMeta(codec *pageCodec) error {
 	return errDelta("the meta does not authenticate under the database key")
 }
 
-// checkPage runs check B before one body page is written: it is listed, not yet received, and
-// matches its manifest identity.
+// checkPage runs check B before one body page is written: it is listed, not yet received, matches
+// its manifest identity, and (plaintext) carries this commit's stamp (manifest-crc32.md §2.1): every
+// page a delta sends is written by the delta's own commit, so the stamp is an exact equality, as for a
+// manifest page. A relaxed delta's carried pages, stamped by earlier commits, are never sent.
 func (d *psDelta) checkPage(pg psIndexedPage) error {
 	crc, ok := d.expected[pg.index]
 	if !ok {
@@ -223,6 +225,9 @@ func (d *psDelta) checkPage(pg psIndexedPage) error {
 	plainOK := d.encrypted || (b[0] >= 1 && b[0] <= 7 && pageCRC(b) == binary.BigEndian.Uint32(b[12:16]))
 	if len(b) != len(d.meta) || !plainOK || pageDigest(b, d.encrypted) != crc {
 		return errDelta("page " + strconv.FormatUint(uint64(pg.index), 10) + " does not match its manifest identity")
+	}
+	if !d.encrypted && binary.BigEndian.Uint16(b[2:4]) != stampOf(d.txid) {
+		return errDelta("page " + strconv.FormatUint(uint64(pg.index), 10) + " does not carry its commit's stamp")
 	}
 	d.received[pg.index] = true
 	return nil

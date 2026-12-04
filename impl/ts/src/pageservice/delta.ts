@@ -15,6 +15,7 @@ import {
   manifestOverflowCapacity,
   pageChecksum,
   parseCommitMeta,
+  stampOf,
   type CommitMeta,
   type ManifestEntry,
 } from "../commit_manifest.ts";
@@ -223,8 +224,10 @@ export class Delta {
     return d;
   }
 
-  // checkPage runs check B before one body page is written: it is listed, not yet received, and
-  // matches its manifest identity.
+  // checkPage runs check B before one body page is written: it is listed, not yet received, matches
+  // its manifest identity, and (plaintext) carries this commit's stamp (manifest-crc32.md §2.1): every
+  // page a delta sends is written by the delta's own commit, so the stamp is an exact equality, as for
+  // a manifest page. A relaxed delta's carried pages, stamped by earlier commits, are never sent.
   checkPage(pg: PsIndexedPage): void {
     const crc = this.expected.get(pg.index);
     if (crc === undefined) throw failure(`page ${pg.index} is not listed in the manifest`);
@@ -233,6 +236,9 @@ export class Delta {
     const plainOk = this.encrypted || (b[0]! >= 1 && b[0]! <= 7 && pageChecksum(b) === u32(b, 12));
     if (b.length !== this.meta.length || !plainOk || pageDigest(b, this.encrypted) !== crc) {
       throw failure(`page ${pg.index} does not match its manifest identity`);
+    }
+    if (!this.encrypted && ((b[2]! << 8) | b[3]!) !== stampOf(this.txid)) {
+      throw failure(`page ${pg.index} does not carry its commit's stamp`);
     }
     this.received.add(pg.index);
   }

@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { openDatabase as openAsync } from "../src/async/node.ts";
 import { withCancellation } from "../src/cancel.ts";
+import { metaChecksum } from "../src/commit_manifest.ts";
 import { pageCrc } from "../src/format.ts";
 import {
   attachMemory,
@@ -618,6 +619,40 @@ test("deferred-interior histories written by the Ruby reference", () => {
     assert.equal(count(db, "SELECT v FROM t WHERE id = 100"), 1001n);
     const r = db.integrityCheck("main", { level: "full", maxFindings: 0, constraints: true });
     assert.deepEqual(r.findings, [], "encrypted: integrity");
+  } finally {
+    db.close();
+  }
+});
+
+// The live check's stamp window (manifest-crc32.md §2.1): a relaxed batch's cumulative manifest lists
+// pages stamped by each of its commits, and the floor is the other meta slot. Moving that slot's txid
+// up past the batch's first commit — a valid meta, untouched pages and entries — leaves a page that
+// commit wrote outside the window, which only the stamp can report.
+test("the live check takes the stamp window from the floor slot", () => {
+  const ps = 512;
+  const path = join(scratch, "live_stamp_window.jed");
+  const db = createDatabase({ path, pageSize: ps, synchronous: "off", flushIntervalMs: 0 });
+  try {
+    const txidAt = (slot: number): bigint => {
+      const b = readFileSync(path);
+      return new DataView(b.buffer, b.byteOffset, b.byteLength).getBigUint64(slot * ps + 12, false);
+    };
+    db.execute("CREATE TABLE a (id i32 PRIMARY KEY)");
+    db.execute("CREATE TABLE b (id i32 PRIMARY KEY)");
+    const floor = txidAt(1);
+    db.execute("INSERT INTO a VALUES (1)");
+    const first = txidAt(0); // a's leaf carries this commit's stamp and every later meta lists it
+    db.execute("INSERT INTO b VALUES (1)");
+    assert.ok(db.integrityCheck("main").ok);
+    assert.ok(first > floor, `the batch's first commit ${first} is not past the floor ${floor}`);
+    const image = readFileSync(path);
+    const slot = image.subarray(ps, 2 * ps);
+    const dv = new DataView(slot.buffer, slot.byteOffset, slot.byteLength);
+    dv.setBigUint64(12, first, false);
+    dv.setUint32(32, metaChecksum(slot), false);
+    writeFileSync(path, image);
+    const kinds = db.integrityCheck("main").findings.map((f) => f.kind);
+    assert.equal(kinds[0], "manifest_page_mismatch", kinds.join());
   } finally {
     db.close();
   }
