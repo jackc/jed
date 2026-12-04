@@ -158,6 +158,15 @@ INSERT INTO one VALUES (1)
 # names: coalesce
 # cost: 4
 query I nosort
+SELECT COALESCE(id, 1 / 0) FROM one
+----
+1
+
+# A non-NULL constant argument ends the COALESCE at plan time (arm pruning, planner.md §3.7): the
+# later arguments are gone and the lone constant is the whole expression, which charges nothing.
+# names: coalesce
+# cost: 3
+query I nosort
 SELECT COALESCE(1, 1 / 0) FROM one
 ----
 1

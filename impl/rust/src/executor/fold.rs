@@ -48,6 +48,7 @@ fn fold_node(engine: &Engine, e: &mut RExpr) {
         }
     }
     fold_connective(e);
+    prune_arms(e);
 }
 
 /// Fold every child of `e` (bottom-up). A subquery body is resolved — and folded — by its own
@@ -274,6 +275,64 @@ fn fold_connective(e: &mut RExpr) {
         if b != decides {
             *e = std::mem::replace(&mut **l, RExpr::ConstNull);
         }
+    }
+}
+
+/// Prune a CASE's or COALESCE's constant arms (planner.md §3.7), its operands already folded. CASE
+/// drops each arm whose condition is a constant FALSE or NULL; the first arm whose condition is a
+/// constant TRUE ends it, its result becoming the ELSE. COALESCE drops each constant NULL argument;
+/// the first non-NULL constant ends it. A CASE left with no arm becomes its ELSE, a COALESCE left
+/// with one argument becomes it and with none becomes NULL. A node whose type is decimal is left as
+/// written: it widens integer results, which its bare result would not.
+fn prune_arms(e: &mut RExpr) {
+    match e {
+        RExpr::Case {
+            arms,
+            els,
+            coerce_decimal: false,
+        } => {
+            let mut kept: Vec<(RExpr, RExpr)> = Vec::with_capacity(arms.len());
+            for (cond, res) in std::mem::take(arms) {
+                match cond {
+                    RExpr::ConstBool(false) | RExpr::ConstNull => {}
+                    RExpr::ConstBool(true) => {
+                        **els = res;
+                        break;
+                    }
+                    _ => kept.push((cond, res)),
+                }
+            }
+            if kept.is_empty() {
+                *e = std::mem::replace(&mut **els, RExpr::ConstNull);
+            } else {
+                *arms = kept;
+            }
+        }
+        RExpr::Coalesce {
+            args,
+            coerce_decimal: false,
+        } => {
+            let mut kept: Vec<RExpr> = Vec::with_capacity(args.len());
+            for a in std::mem::take(args) {
+                if matches!(a, RExpr::ConstNull) {
+                    continue;
+                }
+                let last = fold_constant(&a);
+                kept.push(a);
+                if last {
+                    break;
+                }
+            }
+            *e = match kept.len() {
+                0 => RExpr::ConstNull,
+                1 => kept.pop().expect("one argument"),
+                _ => RExpr::Coalesce {
+                    args: kept,
+                    coerce_decimal: false,
+                },
+            };
+        }
+        _ => {}
     }
 }
 

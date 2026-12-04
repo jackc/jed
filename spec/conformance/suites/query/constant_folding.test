@@ -5,7 +5,7 @@
 # proofs, access-path bounds, estimates, and EXPLAIN VERBOSE.
 #
 # Format + the `requires` gate: ../../../design/conformance.md.
-# requires: query.constant_folding, harness.params, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.where_contradiction, query.explain, expr.arithmetic, expr.case, types.i32, types.text, types.decimal, null.three_valued, resource.cost_metering
+# requires: query.constant_folding, harness.params, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.where_contradiction, query.explain, expr.arithmetic, expr.case, expr.coalesce, types.i32, types.text, types.decimal, null.three_valued, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, x i32, s text)
@@ -216,3 +216,88 @@ UPDATE f SET a = 7 * 7 WHERE id = 1 RETURNING n, a + 1 * 1
 # The CHECK still rejects a row its folded form rejects.
 statement error 23514
 UPDATE f SET a = 50 * 2 WHERE id = 2
+
+# --- CASE / COALESCE arm pruning -------------------------------------------------------------------
+
+# COALESCE drops its constant NULL arguments; left with one, it is that argument, so the primary key
+# bounds the scan and the per-row cost is the comparison alone.
+# cost: 4
+query I nosort
+SELECT id FROM t WHERE COALESCE(NULL, id) = 2
+----
+2
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE COALESCE(NULL, id) = 2
+----
+0
+Filter
+conjuncts=1
+1
+4
+1
+Scan t
+PK bound: id = 2; touched=1
+1
+2
+
+# CASE drops an arm whose condition is constant FALSE or NULL, and a constant TRUE condition ends it.
+# cost: 4
+query I nosort
+SELECT id FROM t WHERE CASE WHEN 1 = 2 THEN x = 0 WHEN NULL THEN true WHEN 1 = 1 THEN id = 3 ELSE false END
+----
+3
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE CASE WHEN 1 = 2 THEN x = 0 WHEN NULL THEN true WHEN 1 = 1 THEN id = 3 ELSE false END
+----
+0
+Filter
+conjuncts=1
+1
+4
+1
+Scan t
+PK bound: id = 3; touched=1
+1
+2
+
+# Pruning keeps the arms whose conditions run per row; the CASE node still charges.
+# cost: 13
+query II nosort
+SELECT id, CASE WHEN 1 > 2 THEN 0 WHEN x > 6 THEN 1 ELSE 2 END FROM t ORDER BY id
+----
+1
+2
+2
+1
+3
+2
+
+# A non-NULL constant argument ends a COALESCE: the `1 / 0` after it is gone.
+# cost: 10
+query II nosort
+SELECT id, COALESCE(x, 5, 1 / 0) FROM t ORDER BY id
+----
+1
+6
+2
+7
+3
+5
+
+# A decimal CASE or COALESCE widens its integer results, so it is left as written.
+# cost: 10
+query D nosort
+SELECT COALESCE(NULL, x, 1.5) FROM t ORDER BY id
+----
+6
+7
+1.5
+
+# A pruned arm's error still surfaces where execution reaches it.
+statement error 22012
+SELECT COALESCE(NULL, 1 / 0) FROM t
+
+statement error 22012
+SELECT CASE WHEN x > 6 THEN 1 / 0 WHEN false THEN 5 ELSE 0 END FROM t

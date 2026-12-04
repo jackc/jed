@@ -6131,6 +6131,41 @@ def gen_constant_folding(seed)
               "SELECT x + #{e[1]}, count(*) FROM t GROUP BY x + #{e[1]} ORDER BY 1", params, "II", exp)
   end
 
+  # CASE / COALESCE arm pruning (planner.md §3.7): constant conditions and arguments beside column
+  # arms. The literal spelling prunes the constant FALSE / NULL arms (and everything after a TRUE
+  # one) at plan time; the bound spelling evaluates every arm per row.
+  4.times do
+    pc = []
+    c1 = gen_expr.call(1, pc)
+    d1 = gen_expr.call(1, pc)
+    c2 = gen_expr.call(1, pc)
+    d2 = gen_expr.call(1, pc)
+    r2 = gen_expr.call(1, pc)
+    pn = []
+    n1 = gen_expr.call(1, pn)
+    n2 = gen_expr.call(1, pn)
+    w1 = cmp3.call(c1[2], "<", d1[2])
+    w2 = cmp3.call(c2[2], "<", d2[2])
+    case_of = lambda do |x|
+      if w1 == true then x
+      elsif w2 == true then r2[2]
+      else x.nil? ? nil : x + 1
+      end
+    end
+    coalesce_of = ->(x) { [n1[2], x, n2[2]].compact.first }
+    cs = ->(i) { "CASE WHEN #{c1[i]} < #{d1[i]} THEN x WHEN #{c2[i]} < #{d2[i]} THEN #{r2[i]} ELSE x + 1 END" }
+    co = ->(i) { "COALESCE(#{n1[i]}, x, #{n2[i]})" }
+    k = rng.rand(-6..6)
+    [[cs, case_of, pc, "<="], [co, coalesce_of, pn, ">"]].each do |sp, fn, params, op|
+      exp = rows.flat_map { |id, x| [id.to_s, lit.call(fn.call(x))] }
+      pair.call(out, "SELECT id, #{sp.call(0)} FROM t ORDER BY id",
+                "SELECT id, #{sp.call(1)} FROM t ORDER BY id", params, "II", exp)
+      exp = rows.select { |_, x| cmp3.call(fn.call(x), op, k) == true }.map { |id, _| id.to_s }
+      pair.call(out, "SELECT id FROM t WHERE #{sp.call(0)} #{op} #{k} ORDER BY id",
+                "SELECT id FROM t WHERE #{sp.call(1)} #{op} #{k} ORDER BY id", params, "I", exp)
+    end
+  end
+
   # INSERT … VALUES, UPDATE … SET and RETURNING: the constant spelling inserts / assigns / returns
   # what the bound spelling does (each into its own row).
   stmt(out, "CREATE TABLE w (id i32 PRIMARY KEY, a i32)")

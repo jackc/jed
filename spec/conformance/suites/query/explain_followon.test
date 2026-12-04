@@ -37,14 +37,22 @@ PK bound: id = 1; touched=2
 streaming
 
 # The verbose printer covers resolved control-flow and function nodes, not only binary predicates.
-# It prints the plan's expressions after plan-time constant folding (planner.md §3.7): `1 = 1` is
-# shown as `true`, while the function call, which folding does not evaluate, stays as written.
+# It prints the plan's expressions after plan-time constant folding (planner.md §3.7): `1 = 2` is
+# FALSE, so its arm is pruned, while the function call, which folding does not evaluate, stays as
+# written. A CASE whose first remaining condition is TRUE is just that arm's result.
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT CASE WHEN v > 1 THEN upper('a') WHEN 1 = 2 THEN 'c' ELSE 'b' END FROM t
+----
+0
+Scan t
+Full scan; touched=1; output=[(case when (#1 > 1) then upper('a') else 'b' end)]
+
 query ITT nosort
 EXPLAIN (VERBOSE, COSTS FALSE) SELECT CASE WHEN 1 = 1 THEN upper('a') ELSE 'b' END
 ----
 0
 Result
-output=[(case when true then upper('a') else 'b' end)]
+output=[upper('a')]
 
 # bytea || prints as the binary operator; the SUBSTRING special form prints as its desugared call,
 # under the kernel name substring shares with substr.

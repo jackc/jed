@@ -687,6 +687,20 @@ a value context `x` still runs first, as written. (In a filter's top-level chain
 §3.0, then moves the zero-cost constant conjunct first, and the contradiction proof, §3.1, reads
 nothing.)
 
+**CASE and COALESCE arm pruning.** Whether or not the node folded, a CASE (either form; the
+simple form's conditions are its `operand = value` equalities) drops each arm whose condition is a
+constant FALSE or NULL, and the first arm whose condition is a constant TRUE ends it: that arm's
+result becomes the ELSE and the later arms and the old ELSE are dropped. A COALESCE drops each
+constant NULL argument, and the first non-NULL constant of the fold domain ends it: the later
+arguments are dropped. A CASE left with no arm becomes its ELSE (the arm's result, or NULL for an
+implicit ELSE); a COALESCE left with one argument becomes that argument, and with none becomes
+NULL. A CASE or COALESCE of type decimal is left as written, because its node widens integer
+results to decimal and a bare result would not. Each is exact: a dropped arm or argument is one
+execution's lazy evaluation ([cost.md](cost.md) §3) never reaches, or a constant whose evaluation
+changes nothing, so an error in a dropped result goes unraised exactly as it did. PostgreSQL's `eval_const_expressions`
+prunes the same arms; it keeps a lone non-constant COALESCE argument as `COALESCE(x)`, which jed
+reduces to `x` (identical results; the bare operand can then bound an access path).
+
 **What is never folded.** Columns, outer references, parameters (a bound parameter is a literal to
 the estimator — [estimator.md](estimator.md) §6.1 — but is not folded, so a cached plan never
 depends on a bound value), subqueries (the uncorrelated ones still fold at execution, §1), every
@@ -707,7 +721,10 @@ kind amplifies its input.
   ([cost.md](cost.md) §3), so every `operator_eval` and size-scaled unit (`decimal_work`,
   `varlen_compare`, `collate`, growth bytes) its subtree charged per evaluation is gone; the
   plan-time evaluation is not metered. A dropped connective operand charges nothing, and the
-  connective node that carried it is gone too. The same holds in every clause: a folded assignment,
+  connective node that carried it is gone too. A pruned CASE arm or COALESCE argument charges
+  nothing (a constant condition was already a free leaf), and a CASE or COALESCE reduced to one
+  operand loses its own `operator_eval` per evaluation (`SELECT CASE WHEN true THEN 100 … END FROM
+  one` costs 3, not 4; `expr/case.test`, `expr/coalesce.test`). The same holds in every clause: a folded assignment,
   VALUES slot, RETURNING item, CHECK, DEFAULT, or sort / grouping / window key charges nothing for
   its folded part on each row it is evaluated on (`INSERT INTO c VALUES (2, 10 + 1)` costs what
   `VALUES (2, 11)` costs, 0; `dml/insert_values_expr.test`, `query/constant_folding.test`). A `WHERE` that folds to `FALSE` or `NULL` is a
@@ -719,8 +736,9 @@ kind amplifies its input.
 - *NoREC relation:* `constant_folding` in `scripts/norec_gen.rb` compares random constant
   arithmetic / CASE / COALESCE / NULL trees, in a WHERE comparison, in the select list, as
   AND/OR/NOT operands beside a column predicate, in an ORDER BY and a GROUP BY key, in an
-  `INSERT … VALUES` slot, an UPDATE assignment, and a RETURNING item, with the same trees whose
-  every literal is bound as a parameter.
+  `INSERT … VALUES` slot, an UPDATE assignment, and a RETURNING item, and CASE / COALESCE trees
+  whose constant conditions and arguments sit beside column arms (arm pruning), with the same trees
+  whose every literal is bound as a parameter.
 
 **PostgreSQL.** PostgreSQL's `eval_const_expressions` folds more (every immutable function and
 operator, in every clause) and raises a folding error at plan time, so `SELECT 1 / 0 FROM t WHERE
