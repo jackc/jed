@@ -918,6 +918,7 @@ import type { ExplainRow, PrivReq, UnseenFrame, UnseenRel } from "./scope.ts";
 import type { ActiveTx, TxStatus } from "./snapshot.ts";
 import { Snapshot, txStatusOf } from "./snapshot.ts";
 import type { AttachmentCore, LaneAt, ReadPin } from "./session.ts";
+import type { PendingEvent } from "./notify.ts";
 import {
   SessionState,
   foldAggWholeSteps,
@@ -951,6 +952,9 @@ export * from "./resolve.ts";
 export * from "./kernels.ts";
 export * from "./eval_ops.ts";
 export * from "./store.ts";
+// CommitChanges are the changed domains handed from the executor commit to shared publication, with
+// each changed database's commit event (change-notifications.md §4).
+export type CommitChanges = { main: boolean; attached: boolean; events: PendingEvent[] };
 export type Outcome =
   | { kind: "statement"; cost: bigint; rowsAffected: number | null }
   | {
@@ -2412,7 +2416,10 @@ export class Engine {
     entries: new Map(),
   };
   domainPlanDepth = 0;
-  commitChanges = { main: false, attached: false };
+  // The changed domains the last commit reported to the shared publication, and each changed
+  // database's commit event (main first, then attachments by name), computed only while a commit hook
+  // is installed (change-notifications.md §4).
+  commitChanges: CommitChanges = { main: false, attached: false, events: [] };
   // The last committed, immutable state — what fresh readers (and autocommit reads) see.
   committed: Snapshot;
   // core is the shared core this engine's session belongs to (attached-databases.md §5), or null for a
@@ -4015,7 +4022,12 @@ export class Engine {
       }
       return;
     }
-    this.commitChanges = { main: work !== null, attached: false };
+    const notify = this.core?.notifier.on() ?? false;
+    this.commitChanges = {
+      main: work !== null,
+      attached: false,
+      events: work !== null && notify ? [work.pendingEvent("main", this.committed)] : [],
+    };
     if (work !== null) {
       work.freezeMutationGenerations();
       this.committed = work;
@@ -4304,7 +4316,7 @@ export class Engine {
 
   private *commitTxUncancelableSteps(): Steps<Outcome> {
     this.stagedAttachments = [];
-    this.commitChanges = { main: false, attached: false };
+    this.commitChanges = { main: false, attached: false, events: [] };
     const tx = this.session.tx;
     if (tx === null) return { kind: "statement", cost: 0n, rowsAffected: null };
     this.session.tx = null;
@@ -4371,6 +4383,16 @@ export class Engine {
         "feature_not_supported",
         "a transaction may modify at most one durable database",
       );
+    }
+    // The commit hook's table sets (change-notifications.md §4), before the working sets move.
+    const events: PendingEvent[] = [];
+    if (this.core?.notifier.on() ?? false) {
+      if (tx.mainDirty) events.push(working.pendingEvent("main", this.committed));
+      for (const name of [...(tx.attachDirty ?? [])].sort(compareTextC)) {
+        const ws = tx.attachWorking?.get(name);
+        const base = this.attachedCommitted.get(name);
+        if (ws !== undefined && base !== undefined) events.push(ws.pendingEvent(name, base));
+      }
     }
     // A dirty session-local temp domain stages its working snapshot into its store (compact packed
     // leaves; a spill to the host scratch sink once it outgrows temp_buffers) BEFORE the main persist,
@@ -4481,7 +4503,11 @@ export class Engine {
       this.attachedCommitted = na;
       this.stagedAttachments = staged;
     }
-    this.commitChanges = { main: tx.mainDirty, attached: (tx.attachDirty?.size ?? 0) > 0 };
+    this.commitChanges = {
+      main: tx.mainDirty,
+      attached: (tx.attachDirty?.size ?? 0) > 0,
+      events,
+    };
     return { kind: "statement", cost: 0n, rowsAffected: null };
   }
 

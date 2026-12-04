@@ -146,7 +146,8 @@ export function setAfterPersistHook(
 }
 import type { ScriptSummary } from "./split.ts";
 import type { Privileges, PrivilegeSet } from "./privileges.ts";
-import { renderIn, type Value } from "./value.ts";
+import { compareTextC, renderIn, type Value } from "./value.ts";
+import { type CommitHook, Notifier, type PendingEvent } from "./notify.ts";
 
 // ServiceEngineFacts are the owner's page-accounting facts its service needs to grant free-page reuse
 // and to decide a maintenance commit (spec/pageservice/README.md §3.5, §6.4): the free list's
@@ -501,6 +502,9 @@ class SharedCore {
   private writerPins: AttachPin[] = [];
   // name is the attachment an inner handle serves ("" for a host-facing handle: main).
   name = "";
+  // notifier is the commit hook, its event queue, and the newest txid reported per database
+  // (change-notifications.md §4).
+  readonly notifier = new Notifier();
   // The handle's Environment (spec/design/environment.md §3): fixed at open/create and shared (by
   // reference) by every minted session, attachment, and temp domain — the storage owner's.
   readonly environment: Environment;
@@ -646,7 +650,19 @@ class SharedCore {
         throw error;
       }
     }
+    if (this.notifier.on()) this.observeCommits(version, overlayAttachPins(this.attached, atts));
     return { version, gen, atts };
+  }
+
+  // observeCommits records that a begin pinned main at mainTxid and these attachments: it reports the
+  // commits in them this handle did not make (change-notifications.md §2.2), main first, then the
+  // attachments in name (byte) order.
+  observeCommits(mainTxid: bigint, attached: Map<string, Snapshot>): void {
+    if (!this.notifier.on()) return;
+    const pinned: [string, bigint][] = [["main", mainTxid]];
+    const names = [...attached.keys()].sort(compareTextC);
+    for (const name of names) pinned.push([name, attached.get(name)!.txid]);
+    this.notifier.observed(pinned);
   }
 
   // cursorAttachPins are the attachment pins a cursor takes beside its main pin: one more on each of
@@ -1275,6 +1291,8 @@ class SharedCore {
       throw error;
     }
     snap.demoteCleanLeaves();
+    // Not a host transaction: the hook is not told of it (change-notifications.md §2.2).
+    this.notifier.advanced("main", snap.txid);
     this.committed = snap;
     this.publishService(snap.txid);
     this.planEpoch++;
@@ -2202,6 +2220,36 @@ export class Database {
     return this.core.oldest();
   }
 
+  // dataVersion is the `txid` of the newest commit to database (`main` or an attachment) this handle
+  // can see now, after bringing it up to date with other processes as a read begin does
+  // (spec/design/change-notifications.md §1). Equal values mean nothing committed to it in between.
+  // Delivers queued commit events first. `temp` or a name not attached is 42704.
+  dataVersion(database: string): bigint {
+    this.core.checkPid();
+    const pinned = this.core.refreshAndPinAll();
+    const attached = overlayAttachPins(this.core.attached, pinned.atts);
+    this.core.deregister(pinned.version, pinned.gen);
+    releaseAttachPins(pinned.atts);
+    this.core.notifier.deliver();
+    if (database === "main") return pinned.version;
+    const snap = database === "temp" ? undefined : attached.get(database);
+    if (snap === undefined) {
+      throw engineError("undefined_object", `database "${database}" is not attached`);
+    }
+    return snap.txid;
+  }
+
+  // setCommitHook installs, replaces (a function) or removes (null) the handle's commit hook
+  // (spec/design/change-notifications.md §2): after each commit, one CommitEvent per database it
+  // changed, delivered in commit order once no session of this handle holds the writer gate; another
+  // process's commits arrive, with unknown tables, when this handle next begins a read or write. A new
+  // hook is told of later commits only; removing it discards undelivered events.
+  setCommitHook(hook: CommitHook | null): void {
+    const current: [string, bigint][] = [["main", this.core.committed.txid]];
+    for (const [name, snap] of this.core.attached) current.push([name, snap.txid]);
+    this.core.notifier.setHook(hook, current);
+  }
+
   // attach adds a database named `name` to this handle, reachable by the database qualifier
   // `name.table` (spec/design/attached-databases.md §4). Attaching is a HOST-API act, never SQL — an
   // untrusted, SQL-only session cannot attach anything (the pure-SQL safety spine, §4/§13). `source` is
@@ -2295,6 +2343,7 @@ export class Database {
           // Publish a NEW attached map so a live reader's pinned map is unaffected.
           const na = new Map(c.attached);
           na.set(lname, inner.committed);
+          c.notifier.attached(lname, inner.committed.txid);
           c.attached = na;
         } finally {
           c.releaseWriter();
@@ -2351,6 +2400,7 @@ export class Database {
       c.attachments.set(lname, { name: lname, readOnly, storage, coordinator, svc: null });
       const na = new Map(c.attached);
       na.set(lname, root);
+      c.notifier.attached(lname, root.txid);
       c.attached = na;
     } finally {
       c.releaseWriter();
@@ -2385,6 +2435,7 @@ export class Database {
       const na = new Map(c.attached);
       na.delete(lname);
       c.attached = na;
+      c.notifier.detached(lname);
     } finally {
       c.releaseWriter();
     }
@@ -3368,6 +3419,21 @@ export class Session {
     holder: ScanCacheHolder | null,
     insertHolder: InsertCacheHolder | null,
   ): Steps<Rows> {
+    try {
+      return yield* this.queryStmtRoutedSteps(stmt, params, holder, insertHolder);
+    } finally {
+      // The statement's begin may have observed other processes' commits (change-notifications.md
+      // §2.2), and an autocommit write queued its own.
+      this.deliverCommitEvents();
+    }
+  }
+
+  private *queryStmtRoutedSteps(
+    stmt: Statement,
+    params: Value[],
+    holder: ScanCacheHolder | null,
+    insertHolder: InsertCacheHolder | null,
+  ): Steps<Rows> {
     // Route the read before building the lazy cursor: an autocommit (non-block, writable access) read
     // re-pins the latest committed so the snapshot is current; a read-only session uses its existing
     // pin, and an open block uses its working set.
@@ -3620,6 +3686,7 @@ export class Session {
       return out;
     } finally {
       this.releaseGate();
+      this.deliverCommitEvents();
     }
   }
 
@@ -3644,7 +3711,9 @@ export class Session {
       this.pinGen = pinned.gen;
     }
     this.roleGen = this.core.roleGen;
-    return this.engine.beginTx(writable);
+    const outcome = this.engine.beginTx(writable);
+    this.deliverCommitEvents();
+    return outcome;
   }
 
   // endBlock ends the open block (spec/design/session.md §2.4). commit: a clean writable block
@@ -3677,6 +3746,7 @@ export class Session {
       return this.engine.rollbackTx();
     } finally {
       this.finishBlock();
+      this.deliverCommitEvents();
     }
   }
 
@@ -3719,6 +3789,7 @@ export class Session {
     this.engine.attachedCommitted = this.gateHeld
       ? this.core.writerView()
       : overlayAttachPins(this.core.attached, this.stmtAtts ?? this.pinAtts);
+    this.core.observeCommits(this.baseVersion, this.engine.attachedCommitted);
   }
 
   // publish stores the engine's committed root into the shared cell at the next version (the §3 commit
@@ -3746,14 +3817,19 @@ export class Session {
     // reported, so no later publish can reuse them; an unchanged commit writes nothing and keeps main's
     // version.
     const changes = this.engine.commitChanges;
-    this.engine.commitChanges = { main: false, attached: false };
+    this.engine.commitChanges = { main: false, attached: false, events: [] };
     if (!changes.main && !changes.attached) return;
     this.core.checkPid();
     const snap = this.engine.committed;
+    // Attachment-only: main is unchanged, so its published root is reused as-is.
+    if (!changes.main) this.queueCommitEvents(changes.events, 0n);
     if (changes.main) {
       snap.txid = this.baseVersion + 1n; // main-domain version and reclamation watermark
       // durable before publish (packs into the byte store, any host)
       yield* this.core.persistSteps(snap, this.engine.commitStagesRows);
+      // Durable: queue the commit's events before its roots are visible (change-notifications.md §4),
+      // so no begin observes this commit as another process's.
+      this.queueCommitEvents(changes.events, snap.txid);
       if (this.core.writerRoleChanged()) {
         // A lost acknowledgement resolved as committed under a new role (README §6.5): that role's
         // committed state already holds the commit, so this copy of it is not published.
@@ -3798,6 +3874,27 @@ export class Session {
     // single-root publish.
     this.core.attached = this.engine.attachedCommitted;
     this.core.adoptAttachments(staged, this.engine.attachedCommitted);
+  }
+
+  // queueCommitEvents queues a durable commit's events with their txids: main's is mainTxid, an
+  // attachment's its new committed root's (change-notifications.md §4).
+  private queueCommitEvents(events: PendingEvent[], mainTxid: bigint): void {
+    if (events.length === 0) return;
+    this.core.notifier.committed(
+      events.map((event): [PendingEvent, bigint] => [
+        event,
+        event.database === "main"
+          ? mainTxid
+          : (this.engine.attachedCommitted.get(event.database)?.txid ?? 0n),
+      ]),
+    );
+  }
+
+  // deliverCommitEvents delivers queued commit events (change-notifications.md §2.3), unless this
+  // session holds the writer gate: a hook that writes would find it taken. They are delivered when
+  // the block ends.
+  private deliverCommitEvents(): void {
+    if (!this.gateHeld) this.core.notifier.deliver();
   }
 
   // begin opens an explicit transaction block on this session (spec/design/session.md §2.2 — the

@@ -50,6 +50,7 @@ import { entryBytes } from "./memsize.ts";
 import { chargeHashKeys } from "./key_meter.ts";
 import type { TableStore } from "./storage.ts";
 import type { KeyBound } from "./pmap.ts";
+import type { Notifier } from "./notify.ts";
 
 // ReadPin is a writable-CTE read pin (spec/design/writable-cte.md §2): the pre-statement snapshot of
 // each database domain a statement can read. A statement cannot attach or detach a database, so the
@@ -1014,6 +1015,9 @@ export interface ServiceAttachmentHandle {
 // shared.ts) because shared.ts imports the Engine, not the reverse.
 export interface AttachmentCore {
   attachments: Map<string, Attachment>;
+  // The handle's change-notification state (change-notifications.md §4): a commit computes its
+  // table sets only while a hook is installed.
+  notifier: Notifier;
   hasLiveReaders(): boolean;
   mainIsDurable(): boolean;
   // The committed-storage budget hooks (memory.md §8.3): an attachment's published committed root,

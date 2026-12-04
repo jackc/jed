@@ -51,6 +51,7 @@ import type { PrivilegeSet } from "./privileges.ts";
 import { CAT_STORE_KEY, type CatSync } from "./catalog_tree.ts";
 import { markKeyColumns, tableKeyLen, type TreeRef } from "./format.ts";
 import type { ColumnStatistics } from "./statistics.ts";
+import type { PendingEvent } from "./notify.ts";
 export class Snapshot {
   // txid is the snapshot's version — the commit counter (transactions.md §8; the watermark unit).
   txid: bigint;
@@ -207,6 +208,34 @@ export class Snapshot {
     // The temp domain's paging is shared by reference (one pool per domain), like a store's paging.
     c.storePaging = this.storePaging;
     return c;
+  }
+
+  // changedRelations lists the relations whose row store differs from base's
+  // (change-notifications.md §2.1): changedSince's store test, per relation, plus the relations
+  // created or dropped (a rename is both). Sorted by UTF-8 bytes.
+  changedRelations(base: Snapshot): string[] {
+    const out: string[] = [];
+    for (const [name, store] of this.stores) {
+      const old = base.stores.get(name);
+      if (
+        old === undefined ||
+        store.nextSyntheticRowid() !== old.nextSyntheticRowid() ||
+        store.treeRoot() !== old.treeRoot()
+      )
+        out.push(name);
+    }
+    for (const name of base.stores.keys()) if (!this.stores.has(name)) out.push(name);
+    return out.sort(compareTextC);
+  }
+
+  // pendingEvent is the commit event of a change from base to this snapshot
+  // (change-notifications.md §2).
+  pendingEvent(database: string, base: Snapshot): PendingEvent {
+    return {
+      database,
+      tables: this.changedRelations(base),
+      schemaChanged: this.catGen !== base.catGen,
+    };
   }
 
   // Refine candidate dirty domains using runtime metadata and shared roots, never row scans.

@@ -48,6 +48,7 @@ import { persistImpl, setClientCommitPlannedHook, setDurability } from "../persi
 import { Environment, insecureSeededKeyEntropy } from "../environment.ts";
 import { type ClockSource, osRandomSource, type RandomSource, SeededRandom } from "../seam.ts";
 import { attachFile, Database, type Session } from "../shared.ts";
+import type { CommitEvent } from "../notify.ts";
 import { CheckError, checkImage, checkLive as checkLiveDatabase, pointerKinds } from "./check.ts";
 import { SimDeadlock, SimLockHost, SimLockTable } from "./locks.ts";
 import {
@@ -389,7 +390,17 @@ type SimSession = {
 // SimProc is one simulated process: a Database over the shared simulated filesystem, and in a service
 // trace its own lock host (S8).
 // env is the Environment it opened with (newEnv).
-type SimProc = { pid: number; db: Database; host: SimLockHost | null; env: Environment };
+// SimProc is one simulated process. events are the commit events its hook has received and the
+// notification oracle has not yet checked, and eventTxids, per database, the newest event txid it has
+// delivered (change-notifications.md; simulation-testing.md §8.3).
+type SimProc = {
+  pid: number;
+  db: Database;
+  host: SimLockHost | null;
+  env: Environment;
+  events: CommitEvent[];
+  eventTxids: Map<string, bigint>;
+};
 
 // SIM_SERVICE_GRACE_MS is a simulated owner's shutdown grace: its clients' pinned readers live in other
 // processes, which no single step can end, so a closing owner always waits out the grace.
@@ -887,7 +898,13 @@ export class SimRunner {
       host = new SimLockHost(this.locks, pid, this.net);
       db = this.openServiceProc(pid, host, env);
     } else db = this.openDatabase(env);
-    this.procs.set(pid, { pid, db, host, env });
+    // Every process records its commit events for the notification oracle (§8.3); the hook does no
+    // I/O, so it changes nothing the trace observes.
+    const events: CommitEvent[] = [];
+    db.setCommitHook((e) => {
+      events.push(e);
+    });
+    this.procs.set(pid, { pid, db, host, env, events, eventTxids: new Map() });
     this.cur = pid;
     this.db = db;
     if (this.service) {
@@ -1126,12 +1143,40 @@ export class SimRunner {
   // step runs one trace step; false stops the run. An unexpected throw anywhere is a violation.
   private step(i: number): boolean {
     try {
-      return this.stepInner(i);
+      return this.stepInner(i) && this.checkCommitEvents(i);
     } catch (e) {
       this.fail(i, "panic: " + errText(e));
       this.stack = e instanceof Error ? (e.stack ?? "") : String(e);
       return false;
     }
+  }
+
+  // checkCommitEvents is the notification oracle (change-notifications.md §2.3): each process's commit
+  // events name, per database, strictly increasing versions, none past the newest attempted.
+  private checkCommitEvents(i: number): boolean {
+    let violation: string | null = null;
+    const pids = [...this.procs.keys()].sort((a, b) => a - b);
+    for (const pid of pids) {
+      const p = this.procs.get(pid)!;
+      const events = p.events.splice(0, p.events.length);
+      for (const e of events) {
+        const last = p.eventTxids.get(e.database) ?? 0n;
+        if (e.txid <= last) {
+          violation = `p${pid} was told of version ${e.txid} of ${e.database} after version ${last}`;
+          break;
+        }
+        p.eventTxids.set(e.database, e.txid);
+        const m = this.dbs.get(e.database);
+        if (m !== undefined && e.txid > m.maxAttempted) {
+          violation = `p${pid} was told of version ${e.txid} of ${e.database}, which was never attempted (latest attempted ${m.maxAttempted})`;
+          break;
+        }
+      }
+      if (violation !== null) break;
+    }
+    if (violation === null) return true;
+    this.fail(i, violation);
+    return false;
   }
 
   private stepInner(i: number): boolean {

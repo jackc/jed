@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import process from "node:process";
 
 import {
+  type CommitEvent,
   createDatabase,
   type Database,
   EngineError,
@@ -118,6 +119,7 @@ try {
 console.log("READY");
 let reader: Session | null = null;
 let writer: Session | null = null;
+const events: string[] = [];
 
 for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
   const tab = line.indexOf("\t");
@@ -214,6 +216,19 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
       case "TXID":
         value = database.txid.toString();
         break;
+      // Change notifications (spec/design/change-notifications.md): DATA_VERSION [database],
+      // COMMIT_HOOK installs a recording hook, COMMIT_EVENTS returns and clears its events.
+      case "DATA_VERSION":
+        value = database.dataVersion(argument === "" ? "main" : argument).toString();
+        break;
+      case "COMMIT_HOOK":
+        database.setCommitHook((e) => {
+          events.push(renderEvent(e));
+        });
+        break;
+      case "COMMIT_EVENTS":
+        value = events.splice(0, events.length).join("; ");
+        break;
       case "PAGE_COUNT":
         value = database.pageCount.toString();
         break;
@@ -240,6 +255,13 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
   } catch (error) {
     replyError(error);
   }
+}
+
+// renderEvent spells a commit event as the process corpus does: `database txid tables[ schema]`, the
+// tables comma-separated, `-` for none, `?` for unknown (spec/design/change-notifications.md §2).
+function renderEvent(e: CommitEvent): string {
+  const tables = e.tables === null ? "?" : e.tables.length === 0 ? "-" : e.tables.join(",");
+  return `${e.database} ${e.txid} ${tables}${e.schemaChanged ? " schema" : ""}`;
 }
 
 function queryI64(handle: { query(sql: string): Iterable<unknown[]> }, query: string): string {
