@@ -185,7 +185,7 @@ SELECT t.*, sum(b) OVER w FROM t GROUP BY id WINDOW w AS (ORDER BY sum(b)) ORDER
 600
 
 # A join: the qualified star of one relation under the other's grouping.
-# cost: 20
+# cost: 16
 query III nosort
 SELECT l.* FROM t l JOIN t r ON l.id = r.id GROUP BY l.id, r.id ORDER BY l.id
 ----
@@ -199,7 +199,7 @@ SELECT l.* FROM t l JOIN t r ON l.id = r.id GROUP BY l.id, r.id ORDER BY l.id
 20
 300
 
-# cost: 20
+# cost: 16
 query III nosort
 SELECT l.* FROM t l JOIN t r ON l.id = r.id GROUP BY l.id ORDER BY l.id
 ----

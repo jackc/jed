@@ -152,6 +152,9 @@ type candidateEstimate struct {
 	units  [estimatorUnitCount]int64
 	cost   int64
 	tieKey string
+	// empty marks a candidate whose access predicate structurally selects no row (estimator.md §9.1):
+	// it wins an exact cost tie, since it reads nothing at run time.
+	empty bool
 }
 
 // planEstimate is P5's cumulative estimate for one rendered plan node. logicalRows carries the
@@ -409,6 +412,12 @@ func predicateSelectivity(expr *rExpr) selectivityExpr {
 		// `x = ANY(array)` is the OR of `x = element` over its elements (estimator.md §7); a NULL
 		// element contributes zero true rows.
 		return equalityDisjunction(estimatorArrayElements(expr.rhs))
+	case reSubquery:
+		// An uncorrelated membership subquery before the uncorrelated pass marks it: values unknown.
+		if queryPlanReferencesOuter(expr.subPlan, 0) {
+			return estimatorSelectivityClass(accessUnsupported)
+		}
+		return unknownMembershipSelectivity(expr)
 	case reInValues, reInitPlan:
 		// A folded `x [NOT] IN (SELECT ...)` reads its value list as `= ANY` / `<> ALL` over the
 		// same elements (estimator.md §7); so does a bound-capable one that already ran.
@@ -416,7 +425,10 @@ func predicateSelectivity(expr *rExpr) selectivityExpr {
 		if expr.kind == reInitPlan {
 			l, ok := expr.initInList()
 			if !ok {
-				return estimatorSelectivityClass(accessUnsupported)
+				// Not run yet: its values are unknown, so it reads as `= ANY` / `<> ALL` over
+				// default_array_elements entries of unknown value — the point-source rule its key-set
+				// access path uses (estimator.md §7).
+				return unknownMembershipSelectivity(expr)
 			}
 			list = l
 		}
@@ -836,6 +848,25 @@ func pairedRangeConjunction(lhs, rhs *rExpr) bool {
 	return aok && bok && aLower != bLower && rexprEqShifted(a, b, 0)
 }
 
+// unknownMembershipSelectivity estimates an uncorrelated `x [NOT] IN (SELECT …)` or
+// `x = ANY(SELECT …)` whose values are not known yet (not run): `= ANY` / `<> ALL` over
+// default_array_elements entries of unknown value — the point-source rule its key-set access path
+// uses (estimator.md §7). Any other subquery form stays opaque.
+func unknownMembershipSelectivity(expr *rExpr) selectivityExpr {
+	membership := expr.subKind == sqIn || (expr.subKind == sqQuantified && expr.op == opEq && !expr.quantAll)
+	if !membership || expr.lhs == nil || expr.rowValued {
+		return estimatorSelectivityClass(accessUnsupported)
+	}
+	elems := make([]*rExpr, defaultArrayElements)
+	for i := range elems {
+		elems[i] = expr
+	}
+	if expr.negated {
+		return equalityDisjunction(elems).Not()
+	}
+	return equalityDisjunction(elems)
+}
+
 func estimatorEqualitySourcesImpossible(sources []*rExpr, keyType scalarType) bool {
 	for i, source := range sources {
 		if estimatorIsNull(source) || (source.kind == reConstInt && keyType.IsInteger() && !keyType.InRange(source.cInt)) {
@@ -1210,11 +1241,109 @@ func tupleSetSelectivity(tuple []tupleMember, memberCount int, unique bool, memb
 	return result
 }
 
+// readableKeySetPoints counts a PK interval set's point intervals as execution builds them
+// (estimator.md §8.1): when every source of the set is plan-time readable, its canonical intervals
+// are built exactly as execution builds them — deduplicated, clipped, and adjacent fixed-width
+// points merged into ranges — and each remaining whole-key point is one descent. ok is false when
+// any source is unreadable (a correlated column, an unbound parameter, an unfolded subquery).
+func readableKeySetPoints(ks *pkKeySetPlan) (int64, bool) {
+	intervals, ok := readableKeySetIntervals(ks)
+	if !ok {
+		return 0, false
+	}
+	count := int64(0)
+	for _, b := range intervals {
+		if b.isPoint() {
+			count++
+		}
+	}
+	return count, true
+}
+
+// readableKeySetIntervals is a PK interval set's canonical intervals built at plan time, exactly as
+// execution builds them, when every source of the set is readable (estimatorSourceReadable).
+func readableKeySetIntervals(ks *pkKeySetPlan) ([]keyBound, bool) {
+	var frame *planFrame
+	readable := func(terms []boundTerm, specs []intervalSpec) bool {
+		for _, t := range terms {
+			if !estimatorSourceReadable(t.src, &frame) {
+				return false
+			}
+		}
+		for _, spec := range specs {
+			for _, t := range spec.terms {
+				if !estimatorSourceReadable(t.src, &frame) {
+					return false
+				}
+			}
+			if spec.array != nil && !estimatorSourceReadable(spec.array, &frame) {
+				return false
+			}
+		}
+		return true
+	}
+	if !readable(ks.clip, ks.specs) {
+		return nil, false
+	}
+	for i := range ks.tuple {
+		if !readable(ks.tuple[i].clip, ks.tuple[i].specs) {
+			return nil, false
+		}
+	}
+	var params []Value
+	if frame != nil {
+		params = frame.values
+	}
+	return ks.intervals(params, nil, nil), true
+}
+
+// estimatorSourceReadable reports whether a key-set source's value is known at plan time: a literal,
+// a parameter whose bound value a custom frame supplies (recorded in *frame), a folded membership
+// subquery's values, or an ARRAY[…] of readable elements.
+func estimatorSourceReadable(src *rExpr, frame **planFrame) bool {
+	switch src.kind {
+	case reParam:
+		if src.plan.value(src.index) == nil {
+			return false
+		}
+		*frame = src.plan
+		return true
+	case reQuantified:
+		return estimatorSourceReadable(src.rhs, frame)
+	case reInValues:
+		return true
+	case reInitPlan:
+		return src.init != nil && src.init.ran
+	case reArray:
+		if src.nested {
+			return false
+		}
+		for _, elem := range src.sargs {
+			if !estimatorSourceReadable(elem, frame) {
+				return false
+			}
+		}
+		return true
+	}
+	return estimatorLiteral(src)
+}
+
 // pkPointProbes is a PK candidate's estimated point descents (cost.md §3 "index_fetch", estimator.md
-// §8.1): 1 for a whole-key equality bound; for an interval set, its structurally non-empty
-// pure-equality disjuncts (a single-column key) or, for a composite tuple set consuming every member
-// as a point member, the product of the member counts. Any other candidate makes none.
-func pkPointProbes(candidate scanCandidate) int64 {
+// §8.1). None when the table's root is its only leaf. Otherwise 1 for a whole-key equality bound;
+// for an interval set whose sources are all readable, its point intervals as execution builds them;
+// else its structurally non-empty pure-equality disjuncts (a single-column key) or, for a composite
+// tuple set consuming every member as a point member, the product of the member counts. Any other
+// candidate makes none.
+func pkPointProbes(candidate scanCandidate, tableHeight int64) int64 {
+	// A descent into a tree whose root is its only leaf charges no index_fetch (cost.md §3).
+	if tableHeight < 2 {
+		return 0
+	}
+	if candidate.identity.kind == scanCandidatePKInterval && candidate.bound != nil && candidate.bound.pkSet != nil {
+		if count, ok := readableKeySetPoints(candidate.bound.pkSet); ok {
+			return count
+		}
+	}
 	switch {
 	case candidate.identity.kind == scanCandidatePK && candidate.bound != nil && candidate.bound.pk != nil:
 		bound := candidate.bound.pk
@@ -1632,6 +1761,22 @@ func clampEstimatedPages(rows, nodes, height int64) int64 {
 	return pages
 }
 
+// candidateProvablyEmpty reports that a candidate's access predicate selects no row before any
+// statistic (estimator.md §9.1): its structural selectivity is zero (a contradiction, a NULL or
+// out-of-range equality), or it is a PK interval set whose readable sources build no interval. Such a
+// candidate reads nothing at run time.
+func candidateProvablyEmpty(candidate scanCandidate, rel scopeRel) bool {
+	if candidate.identity.kind == scanCandidateFull {
+		return false
+	}
+	if candidate.identity.kind == scanCandidatePKInterval && candidate.bound != nil && candidate.bound.pkSet != nil {
+		if intervals, ok := readableKeySetIntervals(candidate.bound.pkSet); ok && len(intervals) == 0 {
+			return true
+		}
+	}
+	return candidateAccessSelectivity(candidate, rel).kind == selectivityZero
+}
+
 func (db *engine) estimateScanCandidates(candidates []scanCandidate, rel scopeRel, producesRows bool) []candidateEstimate {
 	store := db.lkpStoreScoped(rel.db, rel.table.Name)
 	if store == nil {
@@ -1689,12 +1834,14 @@ func (db *engine) estimateScanCandidates(candidates []scanCandidate, rel scopeRe
 		if estimate, ok := db.ginCandidateTermEstimate(candidate.bound, candidate.residual, rel); ok {
 			scanRows, accessWork, accessPages = estimate.rows, estimate.entries, estimate.pages
 		}
-		out = append(out, estimateCandidate(candidateEstimateInputs{
+		estimate := estimateCandidate(candidateEstimateInputs{
 			kind: kind, indexName: candidate.identity.indexName, scanRows: scanRows,
 			outputRows: outputRows, accessPages: accessPages, tableHeight: tableHeight,
-			filterNodes: filterNodes, accessWork: accessWork, pointProbes: pkPointProbes(candidate),
+			filterNodes: filterNodes, accessWork: accessWork, pointProbes: pkPointProbes(candidate, tableHeight),
 			producesRows: producesRows,
-		}))
+		})
+		estimate.empty = candidateProvablyEmpty(candidate, rel)
+		out = append(out, estimate)
 	}
 	return out
 }
@@ -2048,24 +2195,22 @@ func windowRows(rows int64, limit, offset *int64) int64 {
 	return rows
 }
 
-func requiredEstimateInput(selectivity selectivityExpr, target, maximum int64) int64 {
+// requiredEstimateInput is the rows a filtered streaming scan expects to read to deliver target
+// survivors (estimator.md §8.3). The survivors S are the filter applied once to the logical
+// population and capped by the scan's maximum rows N, exactly as the Filter node's rows are. Taken
+// as placed at random in scan order, the target-th survivor's expected position is
+// target × (N + 1) / (S + 1), so the scan reads min(N, ceil(target × (N + 1) / (S + 1))); fewer
+// survivors than target read every row.
+func requiredEstimateInput(selectivity selectivityExpr, target, maximum, logical int64) int64 {
 	target, maximum = clampEstimate(target), clampEstimate(maximum)
 	if target == 0 || maximum == 0 {
 		return 0
 	}
-	if estimateSelectivity(selectivity, maximum) < target {
+	survivors := min64(estimateSelectivity(selectivity, logical), maximum)
+	if survivors < target {
 		return maximum
 	}
-	lo, hi := int64(0), maximum
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		if estimateSelectivity(selectivity, mid) >= target {
-			hi = mid
-		} else {
-			lo = mid + 1
-		}
-	}
-	return lo
+	return min64(maximum, ceilEstimateMulDiv(target, satEstimateAdd(maximum, 1), satEstimateAdd(survivors, 1)))
 }
 
 func (db *engine) capStreamingScanEstimate(plan *estimatedPlan, sp *selectPlan, cap int64) {
@@ -2891,7 +3036,7 @@ func (db *engine) estimateSelectPlan(sp *selectPlan, ctx *estimateCTECtx) estima
 		}
 		cap := target
 		if sp.filter != nil {
-			cap = requiredEstimateInput(db.estimatePredicateSelectivityWithStatistics(sp, sp.filter), target, plan.root.rows)
+			cap = requiredEstimateInput(db.estimatePredicateSelectivityWithStatistics(sp, sp.filter), target, plan.root.rows, plan.root.logicalRows)
 		}
 		db.capStreamingScanEstimate(&plan, sp, cap)
 	}

@@ -12,16 +12,15 @@
 #     suites/collation/skew.test (skewed → full scan) / skew_full.test (Full → safe to seek).
 #
 # Engagement is pinned the cost way (the query/point_lookup.test model): a pushed-down query reads
-# only the rows in range, not the whole table. All units weigh 1 except index_fetch (32, once per point
-# descent or secondary-index row fetch), so for every record:
-#   cost = page_read (visited B-tree nodes) + index_fetch + storage_row_read (rows in range) + filter
+# only the rows in range, not the whole table. All units weigh 1, so for every record:
+#   cost = page_read (visited B-tree nodes) + storage_row_read (rows in range) + filter
 #          operator_evals (per scanned row) + row_produced + projection operator_evals,
 # and for an ORDERING comparison (`< <= > >=`) the residual filter ALSO charges
 # `collate × (codepoints(lhs) + codepoints(rhs))` per scanned row (collation.md §11); `=`/`<>`
 # charge no collate (deterministic-collation equality is byte-identity, §7). The drop is the
 # CROSS-CORE contract (Rust == Go == TS) — a full scan of each query would cost strictly more.
 #
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.point_lookup, query.index_range, query.limit, query.order_by_pk_scan, query.order_by_index_scan, query.bounded_limit_streaming, expr.collate, ddl.collate_column, ddl.secondary_index, types.i32, types.text, resource.cost_metering, dml.insert_select, dml.delete, query.set_returning, expr.text_concat
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.point_lookup, query.index_range, query.limit, query.order_by_pk_scan, query.order_by_index_scan, query.bounded_limit_streaming, expr.collate, ddl.collate_column, ddl.secondary_index, types.i32, types.text, resource.cost_metering
 
 # load-collation: unicode = collation/17.0.0/root.allkeys
 
@@ -31,26 +30,18 @@ CREATE TABLE cp (name text COLLATE "unicode" PRIMARY KEY)
 statement ok
 INSERT INTO cp VALUES ('a'), ('A'), ('b'), ('z')
 
-# Filler rows 'm10' … 'm49' (between b and z in unicode order) that no equality or range below admits:
-# they make cp large enough that a PK point descent (an index_fetch) beats a full scan. cp stays one
-# leaf. They are deleted again before the ORDER BY records, which read cp's four rows.
-statement ok
-INSERT INTO cp SELECT 'm' || g::text FROM generate_series(10, 49) AS g
-
 # unicode order: a < A < b < z (lowercase before uppercase at the tertiary level; both before b).
 
 # Collated PK equality: `name = 'A'` seeks the single sort-key leaf entry and reads ONLY that row,
-# not all 44: 1 page + 32 index_fetch + 1 row + 1 filter + 1 produced = 36. (`=` is byte-equality,
-# so no collate is charged.) A full scan would cost more.
-# cost: 36
+# not all four. (`=` is byte-equality, so no collate is charged.) A full scan would cost more.
+# cost: 4
 query T nosort
 SELECT name FROM cp WHERE name = 'A'
 ----
 A
 
-# Collated PK equality MISS: `name = 'q'` seeks the leaf to confirm absence but reads no row: 1 page
-# + 32 index_fetch = 33.
-# cost: 33
+# Collated PK equality MISS: `name = 'q'` seeks the leaf to confirm absence but reads no row.
+# cost: 1
 query T nosort
 SELECT name FROM cp WHERE name = 'q'
 ----
@@ -68,15 +59,11 @@ A
 # key, so the comparison does NOT match the key's collation and does NOT push down: a full scan.
 # Byte-equality still finds the exact-byte 'A'. The higher cost vs the first query is the proof that
 # the collation-match gate (not a blanket "any text comparison pushes down") is what admits the seek.
-# cost: 90
+# cost: 10
 query T nosort
 SELECT name FROM cp WHERE name = 'A' COLLATE "C"
 ----
 A
-
-# The filler is gone again: the ORDER BY records at the end read cp's own four rows.
-statement ok
-DELETE FROM cp WHERE name > 'm' AND name < 'n'
 
 # Collated SECONDARY INDEX equality: `name = 'A'` seeks the index by sortkey('A') and fetches the one
 # row by its PK — not a four-row table scan. page_read counts the index leaf plus the fetched row's leaf, and the

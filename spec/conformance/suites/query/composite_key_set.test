@@ -161,10 +161,10 @@ query I rowsort
 SELECT v FROM cp WHERE tenant = 1 AND id = ANY('{}'::i64[])
 ----
 
-# A leading member with no surviving points makes the set empty too, but with statistics the
-# `tenant > 5` range also estimates zero rows, ties, and wins the canonical tie order: it descends
-# the two levels (2 page_read) and reads no row.
-# cost: 2
+# So does a leading member with no surviving points. With statistics the `tenant > 5` range also
+# estimates zero rows and ties; a provably empty candidate wins a cost tie (estimator.md §9.1), so
+# no level is descended.
+# cost: 0
 query I rowsort
 SELECT v FROM cp WHERE tenant IN (1, 2) AND tenant > 5 AND id = ANY(ARRAY[1, 2])
 ----
@@ -331,9 +331,9 @@ west
 
 # 1,000 rows of a three-member key. 40 × 40 × 40 = 64,000 tuple points is within MAX_KEY_SET_PROBES
 # (65,536), so a tuple set may consume all three members; every member is fixed-width, so each
-# `(a, b)`'s consecutive `c` points are byte-adjacent and would merge into 1,600 ranges. The
-# estimator prices each of the 64,000 points as its own descent with an index_fetch, so the full
-# scan wins. 41 × 41 × 41 = 68,921 is over the cap, so `c` is not consumed (its array stays
+# `(a, b)`'s consecutive `c` points are byte-adjacent and merge into 1,600 ranges. The elements are
+# constants, so the estimator prices the 1,600 merged ranges execution reads, none a point descent
+# (estimator.md §8.1). 41 × 41 × 41 = 68,921 is over the cap, so `c` is not consumed (its array stays
 # residual) and the 1,681 `(a, b)` prefix ranges are scanned instead — which, consecutive again,
 # merge into 41. The rows are the same.
 statement ok
@@ -342,7 +342,7 @@ CREATE TABLE wide (a i32, b i32, c i32, PRIMARY KEY (a, b, c))
 statement ok
 INSERT INTO wide SELECT x, y, z FROM generate_series(1, 10) AS x, generate_series(1, 10) AS y, generate_series(1, 10) AS z
 
-# cost: 23504
+# cost: 26702
 query I nosort
 SELECT count(*) FROM wide WHERE a = ANY('{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40}'::i32[]) AND b = ANY('{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40}'::i32[]) AND c = ANY('{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40}'::i32[])
 ----

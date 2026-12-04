@@ -57,10 +57,9 @@ INSERT INTO t VALUES (7, 1, 2) RETURNING id, v * 2 AS dbl, w - 2
 
 # --- UPDATE / DELETE RETURNING ----------------------------------------------------------
 
-# UPDATE returns the NEW (post-assignment) values. On t's seven rows a full scan (the WHERE as its
-# filter) beats a PK point descent and its index_fetch (cost.md §3): page_read(1) +
-# storage_row_read(7) + filter(7) + assignment v+1 (1) + row_produced(1) = 17.
-# cost: 17
+# UPDATE returns the NEW (post-assignment) values. Under the PK point bound:
+# page_read(1) + storage_row_read(1) + filter(1) + assignment v+1 (1) + row_produced(1).
+# cost: 5
 query II nosort
 UPDATE t SET v = v + 1 WHERE id = 1 RETURNING id, v
 ----
@@ -74,7 +73,7 @@ UPDATE t SET v = 0 WHERE id = 999 RETURNING id
 ----
 
 # DELETE returns the deleted row's OLD values.
-# cost: 16
+# cost: 4
 query II nosort
 DELETE FROM t WHERE id = 7 RETURNING id, v
 ----
@@ -119,23 +118,22 @@ INSERT INTO t VALUES (8, 0, 0), (9, 0, 0) RETURNING id, (SELECT count(*) FROM t)
 8
 
 # An UPDATE's subquery sees the pre-update values: ids 8 and 9 still sum to 0.
-# cost: 34
+# cost: 16
 query I nosort
 UPDATE t SET v = 99 WHERE id = 8 RETURNING (SELECT sum(v) FROM t WHERE id > 7 AND id < 100)
 ----
 0
 
 # A DELETE's subquery sees the row still present: ids 8, 9, 100, 101 all count.
-# cost: 36
+# cost: 18
 query I nosort
 DELETE FROM t WHERE id = 9 RETURNING (SELECT count(*) FROM t WHERE id >= 8)
 ----
 4
 
 # Correlated: the outer reference reads the row being returned (the deleted row itself —
-# its own w is 0); the inner re-scan runs per returned row, here a filtered full scan (on these few
-# rows cheaper than a PK point descent).
-# cost: 41
+# its own w is 0); the inner re-scan is PK-bounded per returned row.
+# cost: 9
 query I nosort
 DELETE FROM t WHERE id = 8 RETURNING (SELECT s.w FROM t AS s WHERE s.id = t.id)
 ----
@@ -177,7 +175,7 @@ NULL
 # UPDATE: old = pre-assignment, new = bare = post-assignment; expressions span both
 # versions, and the qualifier never leaks into the output name (§8).
 # names: v, v, ?column?
-# cost: 22
+# cost: 6
 query III nosort
 UPDATE t SET v = v + 9 WHERE id = 70 RETURNING old.v, new.v, new.v - old.v
 ----
@@ -187,7 +185,7 @@ UPDATE t SET v = v + 9 WHERE id = 70 RETURNING old.v, new.v, new.v - old.v
 
 # DELETE: old = bare = the deleted row; new is the all-NULL row (which reads nothing —
 # cost.md §3).
-# cost: 20
+# cost: 4
 query II nosort
 DELETE FROM t WHERE id = 70 RETURNING old.v, new.v
 ----
@@ -195,8 +193,8 @@ DELETE FROM t WHERE id = 70 RETURNING old.v, new.v
 NULL
 
 # old/new resolve inside item subqueries like any outer reference; the correlated old.id
-# filters the inner re-scan (the pre-statement snapshot still holds the row).
-# cost: 37
+# bounds the inner re-scan (the pre-statement snapshot still holds the row).
+# cost: 9
 query I nosort
 DELETE FROM t WHERE id = 100 RETURNING (SELECT s.v FROM t AS s WHERE s.id = old.id)
 ----
@@ -243,7 +241,7 @@ NULL
 
 # Aliasing OLD hides only `old`; the unaliased NEW name remains available, including in a
 # correlated item subquery.
-# cost: 21
+# cost: 7
 query II nosort
 UPDATE t SET v = v + 1 WHERE id = 71 RETURNING WITH (OLD AS o) o.v, (SELECT new.v)
 ----
@@ -252,7 +250,7 @@ UPDATE t SET v = v + 1 WHERE id = 71 RETURNING WITH (OLD AS o) o.v, (SELECT new.
 
 # An explicit alias is installed before unaliased defaults. Here `new` names the OLD version,
 # suppressing the ordinary new-row pseudo-relation.
-# cost: 18
+# cost: 4
 query I nosort
 DELETE FROM t WHERE id = 71 RETURNING WITH (OLD AS new) new.v
 ----
@@ -357,7 +355,7 @@ NULL
 
 # UPDATE: old.* is the pre-image, new.* the post-image, mixable with other items.
 # names: id, v, v
-# cost: 9
+# cost: 5
 query III nosort
 UPDATE qs SET v = v + 1 WHERE id = 1 RETURNING old.*, new.v
 ----

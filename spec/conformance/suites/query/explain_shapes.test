@@ -2,7 +2,7 @@
 # functions, set operations, derived tables / subqueries, CTEs, VALUES, and set-returning functions.
 # The plan tree is rendered in pre-order (depth-numbered), so the rows read top-down as the executor's
 # pipeline reads bottom-up. Deterministic and cross-core-identical, asserted with `nosort`.
-# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.point_lookup, query.composite_pk_pushdown, query.interval_set, query.index_range, query.bounded_limit_streaming, query.limit, query.order_by, query.order_by_ordinal, query.order_by_index_scan, query.order_by_join_scan, query.order_by_join_inl, query.aggregates, query.group_by, query.having, query.join_inner, query.cross_join, query.join_pushdown, query.index_nested_loop, query.hash_join, query.union, query.setop_parenthesized, query.derived_table, query.subquery_scalar, query.cte, query.cte_nested, query.window, query.window_aggregate, query.set_returning, query.generate_series_numeric, types.decimal, func.regexp_matches, query.values, query.explain, cast.explicit, types.i16, types.i32, types.text, query.where_pushdown, query.values_query, dml.insert_select
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.point_lookup, query.composite_pk_pushdown, query.interval_set, query.index_range, query.bounded_limit_streaming, query.limit, query.order_by, query.order_by_ordinal, query.order_by_index_scan, query.order_by_join_scan, query.order_by_join_inl, query.aggregates, query.group_by, query.having, query.join_inner, query.cross_join, query.join_pushdown, query.index_nested_loop, query.hash_join, query.union, query.setop_parenthesized, query.derived_table, query.subquery_scalar, query.cte, query.cte_nested, query.window, query.window_aggregate, query.set_returning, query.generate_series_numeric, types.decimal, func.regexp_matches, query.values, query.explain, cast.explicit, types.i16, types.i32, types.text, query.where_pushdown, query.values_query
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v i32, s text)
@@ -16,11 +16,6 @@ INSERT INTO t VALUES (1, 10, 'a')
 statement ok
 INSERT INTO u VALUES (1, 1)
 
-# Filler rows no predicate below admits: they make the table large enough that a PK point descent
-# (an index_fetch, cost.md §3) beats a full scan.
-statement ok
-INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1000, 1100) AS g
-
 # A whole-table aggregate: no grouping keys, one aggregate, no touched columns for count(*).
 query ITTII nosort
 EXPLAIN SELECT count(*) FROM t
@@ -29,12 +24,12 @@ EXPLAIN SELECT count(*) FROM t
 Aggregate
 groups=0 aggs=1
 1
-206
+4
 1
 Scan t
 Full scan
-102
-103
+1
+2
 
 # GROUP BY + HAVING: the grouping-key / aggregate / HAVING-conjunct counts appear on the Aggregate.
 query ITTII nosort
@@ -43,16 +38,15 @@ EXPLAIN SELECT v, count(*) FROM t GROUP BY v HAVING count(*) > 1
 0
 Aggregate
 groups=1 aggs=2; having:conjuncts=1
-34
-443
+1
+6
 1
 Scan t
 Full scan; touched=1
-102
-103
+1
+2
 
-# P7 chooses the lower estimated nested loop for this equality join — the one-row u probes t's PK —
-# and each input is a Scan child.
+# P7 chooses the lower estimated nested loop for this small equality join; each input is a Scan child.
 query ITTII nosort
 EXPLAIN SELECT * FROM t JOIN u ON u.tid = t.id
 ----
@@ -60,17 +54,17 @@ EXPLAIN SELECT * FROM t JOIN u ON u.tid = t.id
 Nested Loop
 inner; on:conjuncts=1
 1
-38
+6
+1
+Scan t
+Full scan; touched=3
+1
+2
 1
 Scan u
 Full scan; touched=2
 1
 2
-1
-Scan t
-Index-nested-loop PK bound: id = join; touched=3
-1
-34
 
 # Index-nested-loop join: the inner relation `t` has its PK compared to the sibling `u.tid`, so its
 # scan is a per-outer-row seek — the access path shows `Index-nested-loop PK bound` (query.index_nested_loop).
@@ -81,7 +75,7 @@ EXPLAIN SELECT * FROM u JOIN t ON t.id = u.tid
 Nested Loop
 inner; on:conjuncts=1
 1
-38
+6
 1
 Scan u
 Full scan; touched=2
@@ -91,7 +85,7 @@ Full scan; touched=2
 Scan t
 Index-nested-loop PK bound: id = join; touched=3
 1
-34
+2
 
 # Join sort-elision and the inner per-outer bound are independent decisions and both stay visible.
 query ITTII nosort
@@ -101,12 +95,12 @@ EXPLAIN SELECT u.id, t.id FROM u JOIN t ON t.id = u.tid ORDER BY u.id LIMIT 2
 Limit
 limit=2
 1
-38
+6
 1
 Nested Loop
 inner; on:conjuncts=1; ordered: join pk ordered
 1
-37
+5
 2
 Scan u
 Full scan; touched=2
@@ -116,7 +110,7 @@ Full scan; touched=2
 Scan t
 Index-nested-loop PK bound: id = join; touched=1
 1
-34
+2
 
 # A CROSS JOIN with a single-relation WHERE: the PK bound and the pushed filter both show on t, and
 # nothing is left for a Filter node (planner.md §3.2).
@@ -127,12 +121,12 @@ EXPLAIN SELECT * FROM t CROSS JOIN u WHERE t.id = 1
 Nested Loop
 cross
 1
-38
+6
 1
 Scan t
 PK bound: id = 1; touched=3; filter:conjuncts=1
 1
-35
+3
 1
 Scan u
 Full scan; touched=2
@@ -146,13 +140,13 @@ EXPLAIN SELECT v FROM t UNION SELECT id FROM u
 0
 Union
 distinct
-103
-208
+2
+6
 1
 Scan t
 Full scan; touched=1
-102
-205
+1
+3
 1
 Scan u
 Full scan; touched=1
@@ -167,22 +161,22 @@ EXPLAIN (SELECT v FROM t ORDER BY v LIMIT 1) UNION ALL (SELECT id FROM u)
 Union
 all
 2
-107
+6
 1
 Limit
 limit=1
 1
-104
+3
 2
 Sort
 keys=1, top-k=1
-102
-103
+1
+2
 3
 Scan t
 Full scan; touched=1
-102
-103
+1
+2
 1
 Scan u
 Full scan; touched=1
@@ -196,8 +190,8 @@ EXPLAIN (SELECT v FROM t)
 0
 Scan t
 Full scan; touched=1
-102
-205
+1
+3
 
 # A trailing ORDER BY / LIMIT on a set operation sits above the Union.
 query ITTII nosort
@@ -206,23 +200,23 @@ EXPLAIN SELECT v FROM t UNION ALL SELECT id FROM u ORDER BY 1 LIMIT 3
 0
 Limit
 limit=3
-3
-208
+2
+6
 1
 Sort
 keys=1
-103
-208
+2
+6
 2
 Union
 all
-103
-208
+2
+6
 3
 Scan t
 Full scan; touched=1
-102
-205
+1
+3
 3
 Scan u
 Full scan; touched=1
@@ -237,17 +231,17 @@ EXPLAIN SELECT * FROM (SELECT v FROM t WHERE id = 1) x
 Subquery x
 -
 1
-37
+5
 1
 Filter
 conjuncts=1
 1
-36
+4
 2
 Scan t
 PK bound: id = 1; touched=2
 1
-34
+2
 
 # A WITH renders the WITH node, each CTE (with its materialization mode + body), then the main body.
 query ITTII nosort
@@ -256,23 +250,23 @@ EXPLAIN WITH c AS (SELECT v FROM t) SELECT * FROM c
 0
 WITH
 ctes=1
-102
-307
+1
+4
 1
 CTE c
 inlined
-102
+1
 0
 1
 CTE Scan c
 -
-102
-307
+1
+4
 2
 Scan t
 Full scan; touched=1
-102
-205
+1
+3
 
 # A nested WITH estimate retains the enclosing CTE body, so its inherited scan has the same
 # deterministic cardinality/cost facts as a top-level CTE scan.
@@ -283,43 +277,43 @@ SELECT * FROM (WITH inner_c AS (SELECT v FROM e) SELECT v FROM inner_c) s
 0
 WITH
 ctes=1
-102
-613
+1
+7
 1
 CTE e
 materialized
-102
-205
+1
+3
 2
 Scan t
 Full scan; touched=1
-102
-205
+1
+3
 1
 Subquery s
 -
-102
-408
+1
+4
 2
 WITH
 ctes=1
-102
-306
+1
+3
 3
 CTE inner_c
 inlined
-102
+1
 0
 3
 CTE Scan inner_c
 -
-102
-306
+1
+3
 4
 CTE Scan e
 -
-102
-204
+1
+2
 
 # The same with e inlined: each CTE is planned at its one reference, so the chain nests there
 # (planner.md §3.4).
@@ -330,43 +324,43 @@ SELECT * FROM (WITH inner_c AS (SELECT v FROM e) SELECT v FROM inner_c) s
 0
 WITH
 ctes=1
-102
-511
+1
+6
 1
 CTE e
 inlined
-102
+1
 0
 1
 Subquery s
 -
-102
-511
+1
+6
 2
 WITH
 ctes=1
-102
-409
+1
+5
 3
 CTE inner_c
 inlined
-102
+1
 0
 3
 CTE Scan inner_c
 -
-102
-409
+1
+5
 4
 CTE Scan e
 -
-102
-307
+1
+4
 5
 Scan t
 Full scan; touched=1
-102
-205
+1
+3
 
 # A window function adds a Window node carrying the number of window functions.
 query ITTII nosort
@@ -375,13 +369,13 @@ EXPLAIN SELECT sum(v) OVER (PARTITION BY id) FROM t
 0
 Window
 funcs=1
-102
-307
+1
+4
 1
 Scan t
 Full scan; touched=2
-102
-103
+1
+2
 
 # A FROM-less query is a single Result node.
 query ITTII nosort
@@ -475,22 +469,19 @@ rows=2
 statement ok
 CREATE TABLE cpk (a i32, b i16, v text, PRIMARY KEY (b, a))
 
-statement ok
-INSERT INTO cpk SELECT g, 9, NULL FROM generate_series(1000, 1100) AS g
-
 query ITTII nosort
 EXPLAIN SELECT v FROM cpk WHERE a = 2 AND b = 1
 ----
 0
 Filter
 conjuncts=2
-1
-38
+0
+0
 1
 Scan cpk
 PK bound: b = 1 and a = 2; touched=3
-1
-34
+0
+0
 
 query ITTII nosort
 EXPLAIN SELECT a FROM cpk WHERE b = 1 AND a >= 2
@@ -498,13 +489,13 @@ EXPLAIN SELECT a FROM cpk WHERE b = 1 AND a >= 2
 0
 Filter
 conjuncts=2
-1
-6
+0
+0
 1
 Scan cpk
 PK bound: b = 1 and a >= 2; touched=2
-1
-2
+0
+0
 
 # A non-leading member alone cannot seed a tuple bound.
 query ITTII nosort
@@ -513,13 +504,13 @@ EXPLAIN SELECT v FROM cpk WHERE a = 2
 0
 Filter
 conjuncts=1
-1
-204
+0
+0
 1
 Scan cpk
 Full scan; touched=2
-101
-102
+0
+0
 
 # A cast literal folds to a plain literal at plan time (planner.md §3.7), so it seeds a key bound
 # exactly as `b = 1` does.
@@ -529,13 +520,13 @@ EXPLAIN SELECT v FROM cpk WHERE b = 1::i32
 0
 Filter
 conjuncts=1
-1
-4
+0
+0
 1
 Scan cpk
 PK bound: b = 1; touched=2
-1
-2
+0
+0
 
 # Canonical interval sets expose a stable structural disjunct count, independent of runtime values.
 statement ok

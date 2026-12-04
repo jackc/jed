@@ -165,7 +165,7 @@ fn scan_stream_table_interval(
     ahead: &mut Option<ReadAhead>,
 ) -> Result<bool> {
     let (overlap, slabs) = store.overlap_scan_units(bound, &plan.rel_masks[0])?;
-    meter.charge_fetch_block(overlap, slabs, bound.point_fetches());
+    meter.charge_fetch_block(overlap, slabs, store.point_fetches(bound));
     if !can_pull {
         return Ok(false);
     }
@@ -709,7 +709,7 @@ impl Engine {
             (0, 0, 0)
         } else {
             let (overlap, slabs) = store.overlap_scan_units(&bound, &plan.rel_masks[0])?;
-            (overlap, slabs, bound.point_fetches())
+            (overlap, slabs, store.point_fetches(&bound))
         };
         meter.charge_fetch_block(overlap, slabs, fetches);
 
@@ -1089,14 +1089,14 @@ impl Engine {
                     (
                         pages,
                         slabs,
-                        1,
+                        store.descent_fetches(), // a whole-key descent (cost.md §3 "index_fetch")
                         StreamingFeed::Point(store.point_scan_prefetched(row)),
                     )
                 }
                 CompletePkPoint::Key(key) => (
                     store.point_node_count(),
                     0,
-                    1,
+                    store.descent_fetches(), // a whole-key descent (cost.md §3 "index_fetch")
                     StreamingFeed::Point(store.point_scan_deferred(key)),
                 ),
                 CompletePkPoint::Empty => (
@@ -1111,7 +1111,7 @@ impl Engine {
                     } else {
                         let (pages, slabs) =
                             store.overlap_scan_units(&bound, &plan.rel_masks[0])?;
-                        (pages, slabs, bound.point_fetches())
+                        (pages, slabs, store.point_fetches(&bound))
                     };
                     (
                         pages,
@@ -1531,7 +1531,7 @@ impl Engine {
             (0, 0, 0)
         } else {
             let (overlap, slabs) = store.overlap_scan_units(&bound, &plan.rel_masks[0])?;
-            (overlap, slabs, bound.point_fetches())
+            (overlap, slabs, store.point_fetches(&bound))
         };
         meter.charge_fetch_block(overlap, slabs, fetches);
 
@@ -2410,7 +2410,7 @@ impl Engine {
                         let (entries, pages, slabs) =
                             store.range_scan_with_units(&b, &plan.rel_masks[ri])?;
                         let rows = entries.into_iter().map(|(_, v)| v).collect();
-                        (rows, (pages, slabs, b.point_fetches()))
+                        (rows, (pages, slabs, store.point_fetches(&b)))
                     }
                     None => (Vec::new(), (0, 0, 0)),
                 },
@@ -2895,7 +2895,7 @@ impl Engine {
         }
         // A PK point bound is a point descent: one `index_fetch` with the block (cost.md §3).
         let fetch_cost = if do_scan {
-            COSTS.index_fetch * b.point_fetches() as i64
+            COSTS.index_fetch * store.point_fetches(&b) as i64
         } else {
             0
         };
@@ -3354,7 +3354,7 @@ impl Engine {
         }
         // A PK point bound is a point descent: one `index_fetch` with the block (cost.md §3).
         let fetch_cost = if do_scan {
-            COSTS.index_fetch * b.point_fetches() as i64
+            COSTS.index_fetch * store.point_fetches(&b) as i64
         } else {
             0
         };

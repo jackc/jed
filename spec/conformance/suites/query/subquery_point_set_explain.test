@@ -55,11 +55,11 @@ EXPLAIN SELECT count(*) FROM big WHERE id NOT IN (SELECT k FROM pick WHERE k IS 
 Aggregate
 groups=0 aggs=1
 1
-4686
+5919
 1
 Filter
 conjuncts=1
-667
+1900
 4018
 2
 Scan big

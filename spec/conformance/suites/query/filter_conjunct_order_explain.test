@@ -56,15 +56,15 @@ EXPLAIN (VERBOSE) SELECT z.id, b.id FROM z JOIN b ON z.id = b.k AND (b.w IS NULL
 0
 Nested Loop
 inner; on=(#0 = #3); output=[#0, #2]
-1
-33
-1
-Scan z
-Full scan; touched=1
-4
-5
+2
+27
 1
 Scan b
 Full scan; touched=3; filter=((#2 <> 3) and ((#4 is null) or (#4 > 5)))
 2
 19
+1
+Scan z
+Index-nested-loop PK bound: id = join; touched=1
+2
+4

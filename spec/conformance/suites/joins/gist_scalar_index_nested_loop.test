@@ -2,7 +2,7 @@
 # PostgreSQL-oracle-imported because PG requires the btree_gist extension for the DDL; the equality
 # rows are ordinary PG semantics. It also pins that a regular B-tree sibling bound wins when both
 # access methods index the same scalar column.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gist_scalar_index, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.join_left, query.cross_join, query.qualified_column, query.table_alias, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.limit, query.explain, query.index_nested_loop, query.gist_scalar_scan, query.gist_index_nested_loop, query.order_by_join_scan, query.order_by_join_inl, types.i32, null.three_valued, resource.cost_metering, query.where_pushdown, dml.insert_select, query.set_returning
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gist_scalar_index, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.join_left, query.cross_join, query.qualified_column, query.table_alias, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.limit, query.explain, query.index_nested_loop, query.gist_scalar_scan, query.gist_index_nested_loop, query.order_by_join_scan, query.order_by_join_inl, types.i32, null.three_valued, resource.cost_metering, query.where_pushdown
 
 statement ok
 CREATE TABLE room_probe (id i32 PRIMARY KEY, room i32)
@@ -126,11 +126,6 @@ CREATE INDEX seat_pk_room_gist ON seat_pk USING gist (room)
 statement ok
 INSERT INTO seat_pk VALUES (10, 1), (20, 2), (30, 3)
 
-# Filler rows no room_probe.room matches: they make seat_pk large enough that the PK probe's point
-# descents (each an index_fetch, cost.md §3) beat a full scan.
-statement ok
-INSERT INTO seat_pk SELECT g, NULL FROM generate_series(1000, 1100) AS g
-
 query ITTII nosort
 EXPLAIN SELECT p.id, s.id FROM room_probe p JOIN seat_pk s ON s.room = p.room
 ----
@@ -138,7 +133,7 @@ EXPLAIN SELECT p.id, s.id FROM room_probe p JOIN seat_pk s ON s.room = p.room
 Nested Loop
 inner; on:conjuncts=1
 4
-149
+21
 1
 Scan room_probe
 Full scan; touched=2
@@ -148,4 +143,4 @@ Full scan; touched=2
 Scan seat_pk
 Index-nested-loop PK bound: room = join; touched=2
 4
-136
+8

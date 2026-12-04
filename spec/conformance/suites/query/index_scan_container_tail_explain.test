@@ -155,14 +155,14 @@ EXPLAIN SELECT id, span FROM pc WHERE live = true ORDER BY span LIMIT 3
 Limit
 limit=3
 3
-284
+109
 1
 Filter
 conjuncts=1
-8
-281
+3
+106
 2
 Scan pc
 Index scan: using pc_live; touched=3; ordered: index order: pc_live
-8
-273
+3
+103

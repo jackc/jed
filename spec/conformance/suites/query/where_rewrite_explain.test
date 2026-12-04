@@ -4,7 +4,7 @@
 # node carries only the post-join residual and disappears when nothing is left. A contradiction keeps
 # the plan shape, appends `; contradiction` to the Filter detail, and estimates and charges every
 # relation subtree at zero. This rendering is jed-specific and not oracle-imported.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.qualified_column, query.join_inner, query.join_left, query.cross_join, query.join_pushdown, query.hash_join, query.index_nested_loop, query.where_pushdown, query.where_contradiction, query.aggregates, query.select_no_from, query.is_null, query.explain, query.explain_analyze, maintenance.analyze, expr.arithmetic, null.three_valued, types.i32, resource.cost_metering, dml.insert_select, query.set_returning
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.qualified_column, query.join_inner, query.join_left, query.cross_join, query.join_pushdown, query.hash_join, query.index_nested_loop, query.where_pushdown, query.where_contradiction, query.aggregates, query.select_no_from, query.is_null, query.explain, query.explain_analyze, maintenance.analyze, expr.arithmetic, null.three_valued, types.i32, resource.cost_metering
 
 statement ok
 CREATE TABLE a (id i32 PRIMARY KEY, k i32, v i32)
@@ -210,6 +210,47 @@ Full scan; touched=3; filter:conjuncts=1
 11
 11
 
+# An index-nested-loop inner evaluates its pushed filter on each per-outer-row fetch.
+statement ok
+CREATE TABLE o (id i32 PRIMARY KEY, bid i32)
+
+statement ok
+INSERT INTO o VALUES (1, 11), (2, 12), (3, 13), (4, 99)
+
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT o.id, b.id FROM o JOIN b ON b.id = o.bid WHERE b.w > 0 ORDER BY o.id
+----
+0
+Analyze
+cost=19 rows=2
+4
+25
+19
+1
+Sort
+keys=1
+4
+25
+19
+2
+Nested Loop
+inner; on:conjuncts=1
+4
+21
+17
+3
+Scan o
+Full scan; touched=2
+4
+5
+5
+3
+Scan b
+Index-nested-loop PK bound: id = join; touched=2; filter:conjuncts=1
+4
+12
+10
+
 # --- contradictions -------------------------------------------------------------------------
 
 query ITTII nosort
@@ -340,54 +381,3 @@ Scan b
 Full scan; touched=3; filter=(#5 is not null)
 4
 11
-
-# --- an index-nested-loop inner -------------------------------------------------------------
-
-# Filler rows no join key reaches (w NULL fails the pushed filter too): they make b large enough that
-# the inner's per-outer-row PK point descents (each an index_fetch, cost.md §3) beat a full scan.
-statement ok
-INSERT INTO b SELECT g, NULL, NULL FROM generate_series(1000, 1100) AS g
-
-statement ok
-ANALYZE b
-
-# An index-nested-loop inner evaluates its pushed filter on each per-outer-row fetch.
-statement ok
-CREATE TABLE o (id i32 PRIMARY KEY, bid i32)
-
-statement ok
-INSERT INTO o VALUES (1, 11), (2, 12), (3, 13), (4, 99)
-
-query ITTIII nosort
-EXPLAIN ANALYZE SELECT o.id, b.id FROM o JOIN b ON b.id = o.bid WHERE b.w > 0 ORDER BY o.id
-----
-0
-Analyze
-cost=147 rows=2
-4
-153
-147
-1
-Sort
-keys=1
-4
-153
-147
-2
-Nested Loop
-inner; on:conjuncts=1
-4
-149
-145
-3
-Scan o
-Full scan; touched=2
-4
-5
-5
-3
-Scan b
-Index-nested-loop PK bound: id = join; touched=2; filter:conjuncts=1
-4
-140
-138

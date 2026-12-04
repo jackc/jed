@@ -267,15 +267,14 @@ fn returning_costs() {
         ),
         4 // 2 x (row_produced + one operator_eval)
     );
-    // UPDATE/DELETE on t's seven rows: a full scan (the WHERE as its filter) beats a PK
-    // point descent and its index_fetch (cost.md §3): page_read(1) + storage_row_read(7) +
-    // filter eval(7), plus the projection (row_produced 1, leaves 0).
-    assert_eq!(cost(&mut db, "UPDATE t SET v = 9 WHERE id = 1"), 15);
+    // UPDATE/DELETE under a PK point bound: page_read(1) + storage_row_read(1) +
+    // the residual filter eval(1), plus the projection (row_produced 1, leaves 0).
+    assert_eq!(cost(&mut db, "UPDATE t SET v = 9 WHERE id = 1"), 3);
     assert_eq!(
         cost(&mut db, "UPDATE t SET v = 8 WHERE id = 1 RETURNING v"),
-        16
+        4
     );
-    assert_eq!(cost(&mut db, "DELETE FROM t WHERE id = 60 RETURNING v"), 16);
+    assert_eq!(cost(&mut db, "DELETE FROM t WHERE id = 60 RETURNING v"), 4);
 }
 
 #[test]
@@ -292,17 +291,16 @@ fn returning_subquery_costs() {
         ),
         10
     );
-    // A correlated one re-runs per RETURNED row. On these three rows a filtered full scan
-    // beats a PK point descent and its index_fetch (cost.md §3): outer DELETE = page 1 +
-    // rows 3 + filter 3 + row_produced 1 = 8; the subquery node charges operator_eval 1 +
-    // the inner count (page 1 + rows 3 + filter 3 + accumulate 1 + row_produced 1 = 9).
+    // A correlated one re-runs per RETURNED row: outer DELETE bound = page 1 + row 1 +
+    // filter 1 + row_produced 1; the subquery node charges operator_eval 1 + the inner
+    // bounded count (page 1 + row 1 + filter 1 + accumulate 1 + row_produced 1 = 5).
     let mut db = setup();
     assert_eq!(
         cost(
             &mut db,
             "DELETE FROM t WHERE id = 1 RETURNING (SELECT count(*) FROM t AS s WHERE s.id = t.id)"
         ),
-        18
+        10
     );
 }
 
@@ -390,7 +388,7 @@ fn returning_grows_the_touched_set() {
     );
     // RETURNING an UNASSIGNED compressed column is a logical read: the rewrite's own
     // 13 value_compress attempts (the over-RECORD_MAX row re-stores) + the projection's
-    // 13 value_decompress + row_produced, over the 3-unit one-row full scan.
+    // 13 value_decompress + row_produced, over the 3-unit bounded scan.
     let mut db = fresh();
     assert_eq!(cost(&mut db, "UPDATE big SET w = 1 WHERE id = 1"), 16);
     let mut db = fresh();
@@ -562,7 +560,7 @@ fn old_new_touched_set() {
         db
     };
     // RETURNING the ASSIGNED column's old version forces the decompress the new version
-    // avoided (4 there — see returning_grows_the_touched_set): 3-unit one-row full scan +
+    // avoided (4 there — see returning_grows_the_touched_set): 3-unit bounded scan +
     // 13 value_decompress + row_produced (the shrunken rewrite attempts no compression).
     let mut db = fresh();
     assert_eq!(

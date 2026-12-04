@@ -145,12 +145,6 @@ INSERT INTO g VALUES
   (1, ARRAY[1], 0), (2, ARRAY[1,2], 1), (3, ARRAY[1,3], 1),
   (4, ARRAY[2], 1), (5, ARRAY[1,4], 1)
 
-# Filler rows with NULL tags and keep = 0: no GIN entries, and no predicate below admits them. They
-# make the table large enough that the GIN bound's point fetches beat a full scan for the one query
-# that must gather every candidate (cost.md §3 "index_fetch").
-statement ok
-INSERT INTO g SELECT n, NULL, 0 FROM generate_series(1001, 1060) n
-
 # The cheaper conjunct `keep = 1` runs first (planner.md §3.0), and the one-page full scan wins:
 # page(1) + two rows(2) + residual 2 on row 1 (`and`, `=` FALSE) and 4 on row 2 + one produced = 10.
 # cost: 10
@@ -165,6 +159,14 @@ query I nosort
 SELECT id FROM g WHERE tags && ARRAY[1] AND keep = 1 ORDER BY id LIMIT 1
 ----
 2
+
+# Filler rows with NULL tags and keep = 0: no GIN entries, and no predicate below admits them. They
+# make the table large enough that the GIN bound's point fetches beat a full scan for the one query
+# that must gather every candidate (cost.md §3 "index_fetch"). The LIMIT 1 records above run before
+# them: on 65 rows the default selectivities estimate under one survivor, so a LIMIT 1 full scan would
+# be priced as reading the whole table (estimator.md §8.3) and the one-fetch GIN bound would win.
+statement ok
+INSERT INTO g SELECT n, NULL, 0 FROM generate_series(1001, 1060) n
 
 # cost: 154
 query I nosort

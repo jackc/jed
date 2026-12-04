@@ -95,7 +95,7 @@ impl Engine {
             entries.extend(es);
             pages += p;
             slabs += s;
-            fetches += b.point_fetches();
+            fetches += store.point_fetches(&b);
         }
         Ok((entries, (pages, slabs, fetches)))
     }
@@ -179,7 +179,7 @@ impl Engine {
             Some(ScanBound::Pk(bp)) => match build_key_bound(bp, params, env.outer, &[]) {
                 Some(bound) => {
                     let (entries, pages, slabs) = store.range_scan_with_units(&bound, mask)?;
-                    (entries, (pages, slabs, bound.point_fetches()))
+                    (entries, (pages, slabs, store.point_fetches(&bound)))
                 }
                 None => (Vec::new(), (0, 0, 0)),
             },

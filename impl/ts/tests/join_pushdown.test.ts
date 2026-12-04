@@ -70,17 +70,9 @@ test("join pushdown miss collapses to empty", () => {
 
 test("join pushdown both sides bounded", () => {
   const db = joinTables(1000);
-  // b gets filler rows 4..40 (k = -id, matching no a row; b.id = 1 admits none): each PK point
-  // descent charges an index_fetch (32, cost.md §3), so on b's three rows alone a full scan of b
-  // would beat its PK bound.
-  const filler: string[] = [];
-  for (let i = 4; i <= 40; i++) filler.push(`(${i},${-i})`);
-  db.execute("INSERT INTO b VALUES " + filler.join(","));
   // Bounding BOTH tables by their own PK: a.id = 500 (one a row, k=500) and b.id = 1 (one b row,
-  // k=500). They join on k. Sublinear in a's size. Each side is one point descent (its page_reads +
-  // index_fetch 32 + row + filter = 35), plus the ON eval and row_produced: 72. The bound is 30 of
-  // slack plus 2 × 32 — below the ~118 a full scan of b's 40 rows would cost instead.
+  // k=500). They join on k. Sublinear in a's size.
   const q = "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.id = 500 AND b.id = 1";
   assert.deepStrictEqual(ids(db, q), [500]);
-  assert.ok(cost(db, q) <= 30n + 2n * 32n, "both-sides-bounded join should be tiny, not ~1000");
+  assert.ok(cost(db, q) <= 30n, "both-sides-bounded join should be tiny, not ~1000");
 });

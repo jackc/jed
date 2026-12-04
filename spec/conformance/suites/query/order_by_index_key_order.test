@@ -231,7 +231,7 @@ SELECT id, b FROM o WHERE a = 7 AND b > 8
 11
 
 # The bound composes with the walk of the same index: a = 7 ORDER BY a NULLS FIRST, b DESC.
-# cost: 438
+# cost: 150
 query II nosort
 SELECT id, b FROM o WHERE a = 7 ORDER BY a NULLS FIRST, b DESC LIMIT 4
 ----

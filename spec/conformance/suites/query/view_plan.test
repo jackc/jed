@@ -2,8 +2,8 @@
 # (spec/design/views.md §4): the same rows, cost, plan, and EXPLAIN. Each view query below is paired
 # with its derived-table spelling (the stored definition as the body), and both must carry the same
 # `# cost:` and the same EXPLAIN rows. Predicate pushdown reaches into a view body exactly as into a
-# derived table (the pushed `a = 2` below). jed-specific (cost and EXPLAIN), so CROSS-CORE-checked,
-# NOT PostgreSQL-oracle-checked. The NoREC generator (scripts/norec_gen.rb `view`) sweeps the same
+# derived table (the PK bound below). jed-specific (cost and EXPLAIN), so CROSS-CORE-checked, NOT
+# PostgreSQL-oracle-checked. The NoREC generator (scripts/norec_gen.rb `view`) sweeps the same
 # relation over generated data.
 # requires: ddl.view, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_star, query.where_eq, query.join_inner, query.aggregates, query.derived_table, query.derived_pushdown, query.index_nested_loop, query.explain, resource.cost_metering, types.i32, types.text
 
@@ -19,11 +19,9 @@ CREATE VIEW v AS SELECT * FROM t WHERE c > 5
 statement ok
 CREATE VIEW v2 (p, q) AS SELECT a, b FROM t
 
-# --- a WHERE on the view is pushed into the body's filter -------------------------------------------
+# --- a WHERE on the view is pushed into the body and bounds t's primary key -------------------------
 
-# On three rows t's full scan is cheaper than a PK point descent (an index_fetch, cost.md §3), so the
-# pushed `a = 2` joins the body's `c > 5` as its residual Filter rather than bounding the key.
-# cost: 14
+# cost: 7
 query ITI nosort
 SELECT * FROM v WHERE a = 2
 ----
@@ -31,7 +29,7 @@ SELECT * FROM v WHERE a = 2
 y
 20
 
-# cost: 14
+# cost: 7
 query ITI nosort
 SELECT * FROM (SELECT "t"."a", "t"."b", "t"."c" FROM t WHERE c > 5) AS v (a, b, c) WHERE a = 2
 ----
@@ -46,17 +44,17 @@ EXPLAIN SELECT * FROM v WHERE a = 2
 Subquery v
 -
 1
-15
+7
 1
 Filter
 conjuncts=2
 1
-14
+6
 2
 Scan t
-Full scan; touched=3
-3
-4
+PK bound: a = 2; touched=3
+1
+2
 
 query ITTII nosort
 EXPLAIN SELECT * FROM (SELECT "t"."a", "t"."b", "t"."c" FROM t WHERE c > 5) AS v (a, b, c) WHERE a = 2
@@ -65,27 +63,27 @@ EXPLAIN SELECT * FROM (SELECT "t"."a", "t"."b", "t"."c" FROM t WHERE c > 5) AS v
 Subquery v
 -
 1
-15
+7
 1
 Filter
 conjuncts=2
 1
-14
+6
 2
 Scan t
-Full scan; touched=3
-3
-4
+PK bound: a = 2; touched=3
+1
+2
 
 # --- a join against the view chooses the same physical plan --------------------------------------
 
-# cost: 116
+# cost: 20
 query I nosort
 SELECT count(*) FROM v2 JOIN t ON v2.p = t.a
 ----
 3
 
-# cost: 116
+# cost: 20
 query I nosort
 SELECT count(*) FROM (SELECT a, b FROM t) AS v2 (p, q) JOIN t ON v2.p = t.a
 ----
@@ -98,12 +96,12 @@ EXPLAIN SELECT count(*) FROM v2 JOIN t ON v2.p = t.a
 Aggregate
 groups=0 aggs=1
 1
-116
+20
 1
 Nested Loop
 inner; on:conjuncts=1
 3
-112
+16
 2
 Subquery v2
 -
@@ -118,7 +116,7 @@ Full scan; touched=2
 Scan t
 Index-nested-loop PK bound: a = join; touched=1
 3
-102
+6
 
 # --- an alias and a column alias list on the reference relabel it like a derived table ------------
 

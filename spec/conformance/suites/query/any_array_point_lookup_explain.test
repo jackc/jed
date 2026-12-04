@@ -13,11 +13,6 @@ CREATE TABLE t (id i32 PRIMARY KEY, a i32)
 statement ok
 INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60)
 
-# Filler rows no predicate below admits: they make the table large enough that the set's point
-# descents (each an index_fetch) beat a full scan (cost.md §3 "index_fetch").
-statement ok
-INSERT INTO t SELECT g, NULL FROM generate_series(1001, 1100) g
-
 # An array disjunct is counted among the set's intervals and named by `arrays=`; its point count is
 # known only at execution.
 query ITTII nosort
@@ -27,12 +22,12 @@ EXPLAIN SELECT a FROM t WHERE id = ANY(ARRAY[1, 3, 5])
 Filter
 conjuncts=1
 3
-115
+19
 1
 Scan t
 PK interval set: id; intervals=1; arrays=1; touched=2
 3
-100
+4
 
 # params: ARRAY[1, 6]
 query ITTII nosort
@@ -42,12 +37,12 @@ EXPLAIN SELECT a FROM t WHERE id = ANY($1)
 Filter
 conjuncts=1
 2
-75
+11
 1
 Scan t
 PK interval set: id; intervals=1; arrays=1; touched=2
 2
-67
+3
 
 # The ANY may be one disjunct of a same-key OR.
 query ITTII nosort
@@ -57,12 +52,12 @@ EXPLAIN SELECT a FROM t WHERE id = ANY(ARRAY[1, 2]) OR id = 6
 Filter
 conjuncts=1
 3
-118
+22
 1
 Scan t
 PK interval set: id; intervals=2; arrays=1; touched=2
 3
-100
+4
 
 # An ANY under an AND leaf of a same-key OR is one disjunct, its points clipped by the leaf.
 query ITTII nosort
@@ -72,15 +67,15 @@ EXPLAIN SELECT a FROM t WHERE (id = ANY(ARRAY[1, 3, 5]) AND id > 2) OR id = 1
 Filter
 conjuncts=1
 2
-62
+30
 1
 Scan t
 PK interval set: id; intervals=2; arrays=1; touched=2
 3
-36
+4
 
 # ALL does not lower. `<> ALL` estimates as the complement of `= ANY` over the same elements: each of
-# the four equalities is one of 106 rows (rounded up), leaving 102. The Filter's cost counts one
+# the four equalities is one of six rows (rounded up), leaving two. The Filter's cost counts one
 # operator_eval per element the residual compares.
 query ITTII nosort
 EXPLAIN SELECT id FROM t WHERE id <> ALL(ARRAY[1, 2, 3, 4])
@@ -88,22 +83,19 @@ EXPLAIN SELECT id FROM t WHERE id <> ALL(ARRAY[1, 2, 3, 4])
 0
 Filter
 conjuncts=1
-102
-739
+2
+39
 1
 Scan t
 Full scan; touched=1
-106
-107
+6
+7
 
 statement ok
 CREATE TABLE big (id i64 PRIMARY KEY, a i32)
 
 statement ok
 INSERT INTO big VALUES (1, 10), (2, 20), (3, 30)
-
-statement ok
-INSERT INTO big SELECT g, NULL FROM generate_series(1001, 1100) g
 
 # An i32[] against an i64 key is promoted, but each element converts exactly to the key's type, so
 # it bounds the key; the estimator reads the converted elements.
@@ -114,12 +106,12 @@ EXPLAIN SELECT a FROM big WHERE id = ANY('{1,3}'::i32[])
 Filter
 conjuncts=1
 2
-75
+11
 1
 Scan big
 PK interval set: id; intervals=1; arrays=1; touched=2
 2
-67
+3
 
 # An element no key can equal estimates zero rows: 2.5 is not an integer.
 query ITTII nosort
@@ -144,21 +136,18 @@ EXPLAIN SELECT a FROM big WHERE id = ANY(ARRAY[1::i32, 3::i32])
 Filter
 conjuncts=1
 2
-75
+11
 1
 Scan big
 PK interval set: id; intervals=1; arrays=1; touched=2
 2
-67
+3
 
 statement ok
 CREATE TABLE fl (id f64 PRIMARY KEY, a i32)
 
 statement ok
 INSERT INTO fl VALUES (1, 10), (2, 20)
-
-statement ok
-INSERT INTO fl SELECT CAST(g AS f64), NULL FROM generate_series(1001, 1100) g
 
 # The float pair is a promoted element type: an f32[] against an f64 key bounds, each element widened
 # exactly to an f64 point.
@@ -169,12 +158,12 @@ EXPLAIN SELECT a FROM fl WHERE id = ANY('{1}'::f32[])
 Filter
 conjuncts=1
 1
-37
+5
 1
 Scan fl
 PK interval set: id; intervals=1; arrays=1; touched=2
 1
-34
+2
 
 # An f64[] against an f32 key bounds too; an element no f32 holds exactly contributes no point.
 statement ok
@@ -183,9 +172,6 @@ CREATE TABLE fl32 (id f32 PRIMARY KEY, a i32)
 statement ok
 INSERT INTO fl32 VALUES (1, 10), (2, 20)
 
-statement ok
-INSERT INTO fl32 SELECT CAST(g AS f32), NULL FROM generate_series(1001, 1100) g
-
 query ITTII nosort
 EXPLAIN SELECT a FROM fl32 WHERE id = ANY('{1,0.1}'::f64[])
 ----
@@ -193,12 +179,12 @@ EXPLAIN SELECT a FROM fl32 WHERE id = ANY('{1,0.1}'::f64[])
 Filter
 conjuncts=1
 1
-38
+6
 1
 Scan fl32
 PK interval set: id; intervals=1; arrays=1; touched=2
 1
-34
+2
 
 # An ARRAY[...] of literals adapts to the key's type, so it does bound.
 query ITTII nosort
@@ -208,12 +194,12 @@ EXPLAIN SELECT a FROM big WHERE id = ANY(ARRAY[1, 3])
 Filter
 conjuncts=1
 2
-75
+11
 1
 Scan big
 PK interval set: id; intervals=1; arrays=1; touched=2
 2
-67
+3
 
 statement ok
 CREATE TABLE s (id i32 PRIMARY KEY, x i32)
@@ -330,12 +316,12 @@ EXPLAIN SELECT id FROM t WHERE id <> ALL(NULL::i32[])
 Filter
 conjuncts=1
 0
-213
+13
 1
 Scan t
 Full scan; touched=1
-106
-107
+6
+7
 
 query ITTII nosort
 EXPLAIN SELECT id FROM t WHERE id <> ALL('{}'::i32[])
@@ -343,13 +329,13 @@ EXPLAIN SELECT id FROM t WHERE id <> ALL('{}'::i32[])
 0
 Filter
 conjuncts=1
-106
-319
+6
+19
 1
 Scan t
 Full scan; touched=1
-106
-107
+6
+7
 
 # Without statistics the complement uses the structural equality fraction per element.
 query ITTII nosort
@@ -358,10 +344,10 @@ EXPLAIN SELECT a FROM big WHERE a <> ALL(ARRAY[10, 20])
 0
 Filter
 conjuncts=1
-101
-514
+1
+14
 1
 Scan big
 Full scan; touched=1
-103
-104
+3
+4

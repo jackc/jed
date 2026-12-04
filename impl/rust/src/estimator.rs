@@ -101,6 +101,9 @@ pub(crate) struct CandidateEstimate {
     pub(crate) rows: i64,
     pub(crate) units: [i64; ESTIMATOR_UNIT_COUNT],
     pub(crate) cost: i64,
+    /// The candidate's access predicate structurally selects no row (estimator.md §9.1): it wins
+    /// an exact cost tie, since it reads nothing at run time.
+    pub(crate) empty: bool,
 }
 
 /// P5's cumulative estimate for one rendered plan node. `logical_rows` carries the unbounded
@@ -281,6 +284,7 @@ pub(crate) fn estimate_candidate(input: CandidateInputs) -> CandidateEstimate {
         rows: output_rows,
         units,
         cost,
+        empty: false,
     }
 }
 

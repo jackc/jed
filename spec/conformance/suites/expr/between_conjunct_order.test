@@ -125,7 +125,7 @@ SELECT count(*) FROM f WHERE b * 1 BETWEEN 2 AND 3 AND a = 4
 2
 
 # Inside a correlated EXISTS.
-# cost: 25459
+# cost: 6259
 query I nosort
 SELECT count(*) FROM f WHERE EXISTS (SELECT 1 FROM f g WHERE g.id = f.id AND g.a * 2 > 10 AND g.b BETWEEN 2 AND 3)
 ----

@@ -241,39 +241,27 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     re-planning; each needs a bounded deterministic contract.
   - [ ] _follow-on:_ cost the joins that still take an index nested loop unconditionally — a
     derived table, `VALUES`, set-returning function, CTE or set operation as the outer side, and a
-    `LEFT JOIN` onto a PK. Since PK point descents charge `index_fetch`, each probe of a tiny inner
-    costs 32 more than a hash join or plain nested loop would (e.g. `subquery/derived_pushdown.test`
-    31 → 159). Compare them with hash join / nested loop like a base-table join. _(size: M)_
-  - [ ] _follow-on:_ an un-analyzed composite-PK prefix bound's structural estimate now beats a small
-    tuple point set whose members are all points (`query/composite_key_set_explain.test` before
-    `ANALYZE`, `subquery_point_set_explain`, `inl_key_set_explain`): the prefix estimates far fewer
-    rows than it reads. Estimate a prefix's rows no lower than the point set it contains. _(size: S)_
-  - [ ] _follow-on:_ the estimator counts one `index_fetch` per point disjunct, but execution merges
-    adjacent fixed-width points (`id IN (1, 2, 3)`) into one range that charges none. Estimate the
-    merged runs when every point is a readable constant. _(size: S)_
-  - [ ] _follow-on:_ the `OFFSET + LIMIT` cap on an ordered, filtered full scan assumes survivors
-    come almost at once: `LIMIT 2` over a predicate admitting 10 of 2,000 rows estimates 4 rows read
-    (310 actual), even after `ANALYZE`. Since PK point descents are priced, this cap makes a
-    PK-ordered full scan beat a PK point set under every `ORDER BY id LIMIT n`
-    (`query/subquery_point_set.test`, `any_array_point_lookup.test`). Scale the cap by the filter's
-    selectivity. _(size: S)_
-  - [ ] _follow-on:_ with statistics, a PK range estimated at zero rows ties a provably empty tuple set
-    at estimated cost 0 and wins on tie order, though it still descends at run time
-    (`query/composite_key_set.test`, `tenant IN (1, 2) AND tenant > 5 AND id = ANY(…)`). Prefer a
-    provably empty candidate in a tie. _(size: S)_
-  - [ ] _follow-on:_ a PK equality on a one-leaf table (`pk_point_tiny`, 12 rows) now estimates
-    cheaper as a full scan, since the descent charges `index_fetch` (32) and the scan does not, but
-    the scan runs 20–36% slower in every core (Go 1.25 → 1.6 µs p50). A descent into a tree whose
-    root is its only leaf reads the same page the scan reads; price it without the fetch, in the
-    estimate and the charge alike, or charge the scan a per-row decode that reflects it. _(size: S)_
-  - [ ] _follow-on:_ a hash join of 50,000 outer rows into a 1,000-row PK inner estimates 4.2M but
-    meters 1.26M, so the planner keeps the index nested loop (1.95M actual). Tighten the hash join's
+    `LEFT JOIN` onto a PK. Since PK point descents into a multi-leaf inner charge `index_fetch`, each
+    probe of such an inner costs 32 more than a hash join or plain nested loop might. Compare them
+    with hash join / nested loop like a base-table join. _(size: M)_
+  - [ ] _follow-on:_ price the binary search of a one-leaf PK descent. Such a descent charges no
+    `index_fetch` (cost.md §3), so an index-nested-loop probe of a one-leaf inner meters 2 units
+    (page + row) and beats a hash join on the estimate, yet the hash join measured 1.6× faster on
+    `join_tiny_pk_inner` (5,000 outer rows into a 20-row inner; benchmarks.md "Cost as a plan input
+    follow-ons"). A charge of about the leaf's key comparisons (≈ log2 of its rows) would flip that
+    join and still keep `pk_point_tiny`'s descent below a one-leaf full scan. Re-pins every one-leaf
+    point lookup. _(size: M)_
+  - [ ] _follow-on:_ an un-analyzed composite-PK prefix bound estimates its leading equality at the
+    default `equality` fraction (6 of 1,200 rows where 400 match) and so beats a small all-point
+    tuple set it contains on the set's `index_fetch` charges (`query/composite_key_set_explain.test`
+    before `ANALYZE`: 47 estimated, 2,801 actual, against the set's 122). A row floor at the set's
+    estimate cannot flip it — the set already estimates fewer rows; the set loses on fetches. Needs
+    a structural rows-per-prefix estimate for a composite key without statistics, or a dominance
+    rule that does not hurt a large array (each tuple point is its own descent). _(size: M)_
+  - [ ] _follow-on:_ the hash join's estimate runs about 3× its metered charge (50,000 outer rows
+    into a 1,000-row PK inner: 4.2M estimated, 1.26M metered), so into a 3,000-row (multi-leaf) PK
+    inner the planner keeps the index nested loop (1.95M actual). Tighten the hash join's
     build/probe estimate against its metered charge. _(size: S)_
-  - [ ] _follow-on:_ NoREC generators built on tables of about a dozen rows (`or_in`, `interval_set`,
-    `any_array`, `composite_key_set`, `pushdown`, `composite_pk`, `correlated`, `index_nested_loop`)
-    now full-scan the PK predicates they meant to lower, now that PK point descents are priced. Grow
-    each with filler rows no predicate admits so the optimized PK path stays exercised;
-    `pk_point_descent` covers those paths at scale meanwhile. _(size: S)_
 - [ ] **Parallel execution within a query** — scans, joins, aggregation and sorts across threads over
   the pinned snapshot, with results, cost and errors identical to serial execution
   ([determinism.md](spec/design/determinism.md)). Needs the thread-count `CreateOptions` knob and a

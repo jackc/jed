@@ -162,7 +162,7 @@ SELECT t.id, l.z FROM t CROSS JOIN LATERAL (SELECT w AS z FROM (SELECT t.n AS w)
 # --- body pushdown (spec/design/planner.md §3.2) ---
 
 # `d.id = 2` moves into a body that reads the outer row; the replanned body keeps the enclosing scope
-# and filters t's scan (over t's three rows a full scan beats a PK point descent's index_fetch).
+# and seeks t's primary key.
 query II nosort
 SELECT o.id, (SELECT d.n FROM (SELECT t.id, t.n + o.x AS n FROM t) d WHERE d.id = 2) FROM o ORDER BY o.id
 ----
@@ -183,7 +183,7 @@ SELECT (SELECT z FROM (SELECT o.x AS z) d) FROM o ORDER BY 1
 20
 99
 
-# cost: 40
+# cost: 28
 query II nosort
 SELECT o.id, (SELECT d.n FROM (SELECT t.id, t.n + o.x AS n FROM t) d WHERE d.id = 2) FROM o ORDER BY o.id
 ----

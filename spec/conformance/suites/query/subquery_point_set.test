@@ -92,7 +92,7 @@ SELECT id, v FROM big WHERE (id IN (SELECT k FROM pick) OR id = 2000) AND id > 1
 # A LIMIT stops after the first survivors in key order. The estimator expects a PK-ordered full
 # scan to meet them within a few rows, so that scan wins over the point set's descents; it reads up
 # to the second survivor, id 42.
-# cost: 310
+# cost: 95
 query II nosort
 SELECT id, v FROM big WHERE id IN (SELECT k FROM pick) ORDER BY id LIMIT 2
 ----

@@ -272,6 +272,7 @@ func (db *engine) ruleScanBounds(plan *selectPlan, rels []scopeRel) {
 type singleRelationPipelineCandidate struct {
 	identity   scanCandidateIdentity
 	bound      *scanBound
+	empty      bool // the access predicate structurally selects no row (candidateProvablyEmpty)
 	pkOrdered  bool
 	pkReverse  bool
 	indexOrder *indexOrderPlan
@@ -305,7 +306,9 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 	pipelines := make([]singleRelationPipelineCandidate, 0, len(access)+len(indexOrders))
 	seen := make(map[string]struct{}, len(access)+len(indexOrders))
 	for _, candidate := range access {
-		pipeline := singleRelationPipelineCandidate{identity: candidate.identity, bound: candidate.bound}
+		pipeline := singleRelationPipelineCandidate{
+			identity: candidate.identity, bound: candidate.bound, empty: candidateProvablyEmpty(candidate, rel),
+		}
 		switch candidate.scanOrder.kind {
 		case scanOrderStorageKey:
 			if pkOrdered {
@@ -356,7 +359,8 @@ func (db *engine) ruleCostedSingleRelationPipeline(plan *selectPlan, rels []scop
 		trial.phys.joinPkOrdered = false
 		trial.phys.topK = nil
 		cost := db.estimateSelectPlan(&trial, nil).root.cost()
-		if winner == -1 || cost < winnerCost {
+		// An exact tie goes to a provably empty access path, which reads nothing (estimator.md §9.1).
+		if winner == -1 || cost < winnerCost || (cost == winnerCost && pipelines[i].empty && !pipelines[winner].empty) {
 			winner, winnerCost = i, cost
 		}
 	}

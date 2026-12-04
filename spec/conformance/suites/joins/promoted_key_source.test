@@ -35,7 +35,7 @@ CREATE INDEX u_d ON u (d)
 # --- decimal source, integer key ------------------------------------------------------------------
 
 # t.d = 2.0 and 3 find u.id 2 and 3; 1.5 and 4.25 equal no integer key.
-# cost: 77
+# cost: 13
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON u.id = t.d
 ----
@@ -131,7 +131,7 @@ SELECT t.id, u.id FROM t JOIN u ON u.n = t.big
 
 # --- correlated subqueries ------------------------------------------------------------------------
 
-# cost: 83
+# cost: 19
 query I nosort
 SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.d) ORDER BY id
 ----
@@ -155,7 +155,7 @@ SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.n <= t.d) ORDER BY id
 3
 4
 
-# cost: 91
+# cost: 27
 query I nosort
 SELECT id FROM t WHERE (SELECT count(*) FROM u WHERE u.id = t.d) > 0 ORDER BY id
 ----
@@ -183,7 +183,7 @@ SELECT id FROM u WHERE n < 3.5 ORDER BY id
 1
 2
 
-# cost: 37
+# cost: 5
 query I nosort
 SELECT id FROM u WHERE id = ANY(ARRAY[2.0, 3.5]) ORDER BY id
 ----

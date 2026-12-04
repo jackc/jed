@@ -3,7 +3,7 @@
 # meter is a deterministic cross-core contract, so the reported cost is byte-identical across cores
 # (unlike wall-clock ANALYZE) and asserted directly. The `actual_cost` column carries the inclusive
 # actual attribution for every node. EXPLAIN ANALYZE of a write EXECUTES the mutation.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.where_eq, query.point_lookup, query.aggregates, query.explain, query.explain_analyze, dml.explain, dml.explain_analyze, resource.cost_metering, types.i32, types.text, dml.insert_select, query.set_returning
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.where_eq, query.point_lookup, query.aggregates, query.explain, query.explain_analyze, dml.explain, dml.explain_analyze, resource.cost_metering, types.i32, types.text
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v i32, s text)
@@ -33,6 +33,29 @@ Full scan; touched=3
 2
 5
 5
+
+# A PK point lookup: cost = page_read + storage_row_read + filter operator_eval + row_produced = 4.
+query ITTIII nosort
+EXPLAIN ANALYZE SELECT v FROM t WHERE id = 1
+----
+0
+Analyze
+cost=4 rows=1
+1
+4
+4
+1
+Filter
+conjuncts=1
+1
+4
+4
+2
+Scan t
+PK bound: id = 1; touched=2
+1
+2
+2
 
 # A whole-table aggregate: page_read + 2 storage_row_read + 2 aggregate_accumulate + row_produced = 6.
 query ITTIII nosort
@@ -85,32 +108,3 @@ query I nosort
 SELECT count(*) FROM t
 ----
 3
-
-# Filler rows the predicate below does not admit: they make t large enough that a PK point descent
-# (an index_fetch) beats a full scan. (Last, so the whole-table records above keep two rows.)
-statement ok
-INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1000, 1100) AS g
-
-# A PK point lookup: cost = page_read + index_fetch (32, cost.md §3) + storage_row_read + filter
-# operator_eval + row_produced = 36.
-query ITTIII nosort
-EXPLAIN ANALYZE SELECT v FROM t WHERE id = 1
-----
-0
-Analyze
-cost=36 rows=1
-1
-36
-36
-1
-Filter
-conjuncts=1
-1
-36
-36
-2
-Scan t
-PK bound: id = 1; touched=2
-1
-34
-34

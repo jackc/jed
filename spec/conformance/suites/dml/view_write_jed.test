@@ -4,7 +4,7 @@
 # expression errors, 42701 for two view columns over one base column, the list-less INSERT arity
 # rule), and the plan/cost equivalence with the base statement (§15.5, §15.7).
 # CROSS-CORE-checked, NOT PostgreSQL-oracle-checked.
-# requires: ddl.view, dml.view_write, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_on_conflict, dml.view_on_conflict, dml.update, dml.delete, dml.returning, query.select, query.where_eq, query.order_by, query.group_by, query.aggregates, query.explain, dml.explain, func.abs, expr.arithmetic, resource.cost_metering, types.i32, types.text, dml.insert_select, query.set_returning, session.privileges
+# requires: ddl.view, dml.view_write, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_on_conflict, dml.view_on_conflict, dml.update, dml.delete, dml.returning, query.select, query.where_eq, query.order_by, query.group_by, query.aggregates, query.explain, dml.explain, func.abs, expr.arithmetic, resource.cost_metering, types.i32, types.text, session.privileges
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a i32, b text)
@@ -180,12 +180,6 @@ CREATE TABLE m (id i32 PRIMARY KEY, x i32, y i32)
 statement ok
 INSERT INTO m VALUES (1, 10, 1), (2, 20, 0), (3, 30, 1)
 
-# Filler rows the view excludes (y = 0) and no `id = 3` admits: they make m large enough that a PK
-# point descent (an index_fetch, cost.md §3) beats a full scan. They are dropped again before the
-# DELETE costs below, which read only the original rows.
-statement ok
-INSERT INTO m SELECT g, NULL, 0 FROM generate_series(1000, 1100) AS g
-
 statement ok
 CREATE VIEW mv AS SELECT id, x, x + y AS s FROM m WHERE y > 0
 
@@ -200,17 +194,17 @@ EXPLAIN UPDATE mv SET x = x + 1 WHERE id = 3
 Update m
 sets=1
 1
-37
+5
 1
 Filter
 conjuncts=2
 1
-37
+5
 2
 Scan m
 PK bound: id = 3; touched=3
 1
-34
+2
 
 # names: depth, node, detail, est_rows, est_cost
 # types: i32, text, text, i64, i64
@@ -221,30 +215,27 @@ EXPLAIN UPDATE m SET x = x + 1 WHERE y > 0 AND id = 3
 Update m
 sets=1
 1
-37
+5
 1
 Filter
 conjuncts=2
 1
-37
+5
 2
 Scan m
 PK bound: id = 3; touched=3
 1
-34
+2
 
 # The write is the base statement `UPDATE m SET x = x + 1 WHERE y > 0 AND id = 3 RETURNING id, s`,
-# and costs what it does: 1 page + 1 row + 1 index_fetch (32) + the 3-node WHERE + the assignment's
-# `+` + `x + y` for `s` + 1 produced = 40.
-# cost: 40
+# and costs what it does: 1 page + 1 row + the 3-node WHERE + the assignment's `+` + `x + y` for
+# `s` + 1 produced = 8.
+# cost: 8
 query II nosort
 UPDATE mv SET x = x + 1 WHERE id = 3 RETURNING id, s
 ----
 3
 32
-
-statement ok
-DELETE FROM m WHERE id >= 1000
 
 # The view's WHERE is the first conjunct of a filter, so `x * 2 > 50` runs only where `y > 0` is
 # TRUE: 1 page + 3 rows + the AND on every row (4 nodes on rows 1 and 3, 2 on row 2) + 1 produced

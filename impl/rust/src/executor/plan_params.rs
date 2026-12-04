@@ -63,6 +63,16 @@ pub(crate) fn param_bound_value(i: usize) -> Option<Value> {
     })
 }
 
+/// Every bound value of the current custom frame, for a plan-time build that reads parameters only
+/// after [`param_value`] confirmed each is available (the estimator's readable key-set intervals,
+/// estimator.md §8.1). Empty outside a custom frame.
+pub(crate) fn custom_param_values() -> Vec<Value> {
+    FRAMES.with(|frames| match frames.borrow().last() {
+        Some(Frame::Custom { values, .. }) => values.clone(),
+        _ => Vec::new(),
+    })
+}
+
 /// Whether bound parameter `i` is NULL. An unbound parameter is assumed non-NULL; a probe frame
 /// records the assumption so a NULL binding is planned again with its value.
 pub(crate) fn param_is_null(i: usize) -> bool {

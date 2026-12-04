@@ -477,8 +477,9 @@ an equality ends the prefix: its range may bind, but a later member cannot (no s
   the full tuple once (not duplicate `[lo, hi]` endpoints), performs one counted root→leaf descent,
   reconstructs a hit once, and emits no storage-key copy. The same fused `get_with_units` primitive
   supplies secondary/GIN/GiST candidate table fetches. This changes no units: a hit still pays tree
-  height + one `index_fetch` + its actual touched overflow/decompression units + one
-  `storage_row_read`; a miss pays the tree height and the `index_fetch` and reconstructs no row. General ranges and incomplete composite-key prefixes retain
+  height + one `index_fetch` (none in a one-leaf table, "`index_fetch`" below) + its actual touched
+  overflow/decompression units + one `storage_row_read`; a miss pays the tree height and the
+  `index_fetch` and reconstructs no row. General ranges and incomplete composite-key prefixes retain
   the range cursor.
 - **A provably empty range charges nothing.** A `pk = NULL` (3VL-unknown) or contradictory bounds
   (`pk > 5 AND pk < 5`) admit no key, so the scan reads no page and no row — `page_read` 0,
@@ -532,7 +533,7 @@ point-set/range intersection).
   emit once in key order even for overlapping source disjuncts. Cost is the **sum of canonical
   disjoint intervals'** bounded scans, not source leaves. Each surviving isolated point is one point
   probe and charges one `index_fetch` ("`index_fetch`" below; a merged run of adjacent points is a
-  range and charges none), and
+  range and charges none, and no probe of a one-leaf table charges one), and
   the probes' `page_read` (each probe's root→leaf path — for a secondary index, the index-tree path
   **plus** each admitted row's PK point lookup) and `storage_row_read` (the rows each probe admits)
   **add up**. So an *N*-key IN-list over a single-leaf table charges *N* × `page_read` (each probe
@@ -706,7 +707,8 @@ The index-bounded scan accrues, in place of the full-scan block:
 - **Per admitted entry, the row fetch**: `page_read` × the **table-tree** nodes overlapping
   the *point* bound of that entry's row storage key (the root→row descent), plus that row's
   touched-column `value_decompress` slabs, plus one **`index_fetch`** — i.e. each row fetch costs
-  exactly what a PK point lookup of that row costs, its one `index_fetch` included (below).
+  what a PK point lookup of that row costs, its one `index_fetch` included (below), even in a
+  one-leaf table, where the PK lookup itself charges none.
 - **`storage_row_read` per fetched row**, and the residual filter / projection /
   `row_produced` unchanged. The WHERE stays the residual filter; the bound only narrows
   which rows are fetched.
@@ -775,7 +777,7 @@ A GIN-bounded scan accrues, in place of the full-scan block:
 - **Per candidate row** (post-combine, point-looked-up in storage-key order): `page_read` × the
   table-tree nodes on its descent + its touched-column `value_decompress` slabs + one
   **`index_fetch`** + **`storage_row_read`** — each candidate fetch costs a PK point lookup of that
-  row, its one `index_fetch` included.
+  row, its one `index_fetch` included even in a one-leaf table.
 - **The residual filter** — the original `@>` / `<@` / `&&` / `= ANY` / `=` predicate stays the residual
   WHERE filter, so one `operator_eval` per candidate — and **`row_produced`**, unchanged.
 
@@ -874,6 +876,10 @@ inner, a MERGE target probe, a correlated subquery). It is charged where that de
 is: up front for an eager gather, with each interval a streaming scan starts. A PK range interval —
 including adjacent fixed-width points the interval set has merged into one range — a composite-PK
 prefix bound, and a full scan charge none: each is one descent amortized over the rows it walks.
+A point descent into a table whose B-tree is **one leaf** (height 0 or 1: the root is its only node)
+charges none either: it reads the one page a full scan reads, and its binary search in that leaf
+costs less than the scan's per-row decode and filter. The height is the tree's at the moment of the
+charge — the same skeleton fact the descent's `page_read` count uses — so every core agrees.
 
 It does **not** fire for a GIN/GiST full-scan fallback, a keys-only probe (the FK existence probe,
 UNIQUE/EXCLUDE checks, a keyed referential action's prefix probe of the child's PK — unmetered or a
@@ -893,10 +899,11 @@ exactly the metered units ([estimator.md](estimator.md) §2), chose a secondary-
 
 **Why PK points too.** A PK point lookup pays the same whole descent for one row. Priced by
 `page_read` alone, a large PK `IN` list or a PK index-nested-loop inner looked far cheaper than it
-runs against a full scan or a hash join. With every point descent at 32, an equality on a table of a
-dozen rows or so estimates cheaper as a full scan — as PostgreSQL's analyzed seq scan does on a tiny
-table — and point sets and index-nested-loop probes compete with scans and hash joins on the same
-footing as secondary-index fetches.
+runs against a full scan or a hash join. With every multi-level point descent at 32, point sets and
+index-nested-loop probes compete with scans and hash joins on the same footing as secondary-index
+fetches. The one-leaf exemption keeps a lookup on a small table a point descent: there the scan the
+fetch would tip the estimate toward measured 20–36% slower than the descent in every core
+([benchmarks.md](benchmarks.md) "Cost as a plan input follow-ons", `pk_point_tiny`).
 
 ### `collate` — a non-`C` collation's per-code-point sort-key work
 

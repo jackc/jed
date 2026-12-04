@@ -16,6 +16,7 @@ import type { ColType } from "./catalog.ts";
 import {
   decodedLeafCopy,
   decodedRows,
+  isPointBound,
   leafLazyOn,
   PMap,
   pmapFromSkeleton,
@@ -701,6 +702,20 @@ export class TableStore {
       slabs = units.decompress;
     }
     return { row: got.row, pages, slabs };
+  }
+
+  // descentFetches is the index_fetch a PK point descent into this tree charges (cost.md §3
+  // "index_fetch"): 1 when the tree has an interior level, 0 when its root is its only leaf (or it is
+  // empty) — that descent reads the one page a full scan reads, with a binary search in place of the
+  // scan's per-row work.
+  descentFetches(): number {
+    return this.rows.height() >= 2 ? 1 : 0;
+  }
+
+  // pointFetches is the index_fetch count a scan of bound b over this tree charges: descentFetches
+  // for a whole-key point, else 0 (a range walks its rows on one descent).
+  pointFetches(b: KeyBound): number {
+    return isPointBound(b) ? this.descentFetches() : 0;
   }
 
   pointNodeCount(): number {

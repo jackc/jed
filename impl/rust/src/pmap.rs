@@ -1806,15 +1806,10 @@ impl KeyBound {
     }
 
     /// Whether this bound is one whole storage key (`lo = hi`, both inclusive). Read on a table's
-    /// own B-tree it is a PK point descent, which charges one `index_fetch` (cost.md §3
+    /// own B-tree it is a PK point descent, which charges `TableStore::descent_fetches` (cost.md §3
     /// "`index_fetch`"); a range or a composite-PK prefix is never one.
     pub(crate) fn is_point(&self) -> bool {
         self.lo_inc && self.hi_inc && self.lo.is_some() && self.lo == self.hi
-    }
-
-    /// The `index_fetch` count of reading this bound on a table's own B-tree: 1 for a point.
-    pub(crate) fn point_fetches(&self) -> usize {
-        usize::from(self.is_point())
     }
 
     /// The contiguous window `[first ..= last]` of an **interior** node's child indices whose key

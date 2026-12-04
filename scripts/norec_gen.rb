@@ -386,12 +386,12 @@ DISK_SCENARIOS = { "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" 
 PUSHDOWN_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                   query.where_eq query.comparison_order query.point_lookup query.order_by
                   query.logical_connectives expr.arithmetic expr.between expr.comparison_value
-                  types.i32].freeze
+                  types.i32 dml.insert_select query.set_returning].freeze
 COMPOSITE_PK_REQ = %w[ddl.create_table ddl.primary_key ddl.composite_primary_key dml.insert
                       dml.insert_multi_row dml.update query.select query.where_eq
                       query.comparison_order query.logical_connectives query.order_by
                       query.point_lookup query.composite_pk_pushdown expr.arithmetic
-                      expr.between types.i32].freeze
+                      expr.between types.i32 dml.insert_select query.set_returning].freeze
 LIMIT_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                query.comparison_order query.order_by query.limit query.offset
                query.limit_short_circuit types.i32].freeze
@@ -403,14 +403,14 @@ CORRELATED_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi
                     query.where_eq query.comparison_order query.order_by query.qualified_column
                     query.subquery_scalar query.subquery_in query.subquery_exists
                     query.subquery_correlated query.correlated_pushdown expr.arithmetic types.i32
-                    null.three_valued].freeze
+                    null.three_valued dml.insert_select query.set_returning].freeze
 INL_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
              query.where_eq query.comparison_order query.order_by query.order_by_keys
              query.qualified_column query.join_inner query.join_left query.index_nested_loop
              query.point_lookup expr.arithmetic types.i32 null.three_valued
              query.any_array_point_lookup query.interval_set query.composite_key_set
              query.or_in_point_lookup query.logical_connectives ddl.composite_primary_key
-             func.array_quantified types.array cast.array expr.in_list].freeze
+             func.array_quantified types.array cast.array expr.in_list dml.insert_select query.set_returning].freeze
 INDEX_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert dml.insert_multi_row
                dml.update dml.delete query.select query.where_eq query.comparison_order
                query.order_by expr.arithmetic expr.comparison_value types.i32
@@ -507,24 +507,24 @@ OR_IN_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert d
                query.logical_connectives query.point_lookup query.or_in_point_lookup expr.in_list
                expr.arithmetic expr.comparison_value types.i32 null.three_valued
                resource.in_list_expansion query.any_array_point_lookup func.array_quantified
-               types.array].freeze
+               types.array dml.insert_select query.set_returning].freeze
 INTERVAL_SET_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row dml.update
                       query.select query.where_eq query.comparison_order query.order_by
                       query.logical_connectives query.point_lookup query.or_in_point_lookup
-                      query.interval_set expr.in_list expr.between expr.arithmetic types.i32].freeze
+                      query.interval_set expr.in_list expr.between expr.arithmetic types.i32 dml.insert_select query.set_returning].freeze
 ANY_ARRAY_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert dml.insert_multi_row
                    dml.update query.select query.where_eq query.comparison_order query.order_by
                    query.logical_connectives query.point_lookup query.or_in_point_lookup
                    query.interval_set query.any_array_point_lookup func.array_quantified types.array
                    types.array_multidim cast.array expr.arithmetic types.i32 types.i64 types.decimal types.f32 types.f64
-                   null.three_valued query.subquery_in query.subquery_quantified].freeze
+                   null.three_valued query.subquery_in query.subquery_quantified dml.insert_select query.set_returning].freeze
 COMPOSITE_KEY_SET_REQ = %w[ddl.create_table ddl.primary_key ddl.composite_primary_key dml.insert
                            dml.insert_multi_row dml.update query.select query.where_eq
                            query.comparison_order query.order_by query.logical_connectives
                            query.point_lookup query.composite_pk_pushdown query.or_in_point_lookup
                            query.interval_set query.any_array_point_lookup query.composite_key_set
                            func.array_quantified types.array cast.array expr.in_list expr.arithmetic
-                           types.i32 null.three_valued].freeze
+                           types.i32 null.three_valued dml.insert_select query.set_returning].freeze
 INDEX_KEY_SET_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert
                        dml.insert_multi_row dml.update query.select query.where_eq
                        query.comparison_order query.order_by query.logical_connectives
@@ -789,7 +789,7 @@ PK_POINT_DESCENT_REQ = %w[ddl.create_table ddl.primary_key ddl.composite_primary
                           func.array_quantified types.array query.join_inner query.join_left
                           query.index_nested_loop query.subquery_scalar query.subquery_correlated
                           query.correlated_pushdown expr.in_list expr.arithmetic types.i32
-                          null.three_valued].freeze
+                          null.three_valued dml.insert_select query.set_returning].freeze
 VIEW_REQ = %w[ddl.view ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
               query.where_eq query.comparison_order query.logical_connectives query.order_by
               query.order_by_keys query.qualified_column query.join_inner query.aggregates
@@ -869,6 +869,18 @@ def stmt(out, sql)
   out << "statement ok" << sql << ""
 end
 
+# Filler rows no predicate admits (cost.md §3 "index_fetch"): FILLER_ROWS rows keyed from FILLER_BASE
+# up grow a generator's table past one B-tree leaf, so its PK paths run as multi-level descents that
+# charge index_fetch — and must still win over the full scan. A descent into a one-leaf table charges
+# none, so without filler a generator exercises only that cheaper case. Every predicate or whole-table
+# read that could admit a filler row is clipped below FILLER_BASE. `select_list` is the filler row's
+# SELECT list over the series column `g`.
+FILLER_BASE = 1_000_000
+FILLER_ROWS = 2500
+def filler(out, table, select_list)
+  stmt(out, "INSERT INTO #{table} SELECT #{select_list} FROM generate_series(1, #{FILLER_ROWS}) AS g")
+end
+
 # --- scenario: primary-key pushdown (point lookup + range) ------------------------------------
 def gen_pushdown(seed)
   rng = Random.new(seed)
@@ -883,6 +895,7 @@ def gen_pushdown(seed)
   out = header(seed, PUSHDOWN_REQ, "primary-key pushdown (point lookup + range)")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)")
   stmt(out, "INSERT INTO t VALUES #{rows.map { |id, v| "(#{id}, #{v})" }.join(', ')}")
+  filler(out, "t", "#{FILLER_BASE} + g, 0")
 
   pair = lambda do |title, opt, scan, exp|
     out << "# #{title}"
@@ -921,6 +934,7 @@ def gen_composite_pk(seed)
   values = rows.map { |a, key_b, v| "(#{a}, #{key_b}, #{v})" }.join(', ')
   stmt(out, "CREATE TABLE t (a i32, b i32, v i32, PRIMARY KEY (b, a))")
   stmt(out, "INSERT INTO t VALUES #{values}")
+  filler(out, "t", "1, #{FILLER_BASE} + g, 0")
 
   pairs = [
     ["complete tuple", "b = #{b} AND a = #{point_a}", "b + 0 = #{b} AND a + 0 = #{point_a}",
@@ -938,12 +952,13 @@ def gen_composite_pk(seed)
 
   stmt(out, "CREATE TABLE t_scan (a i32, b i32, v i32, PRIMARY KEY (b, a))")
   stmt(out, "INSERT INTO t_scan VALUES #{values}")
+  filler(out, "t_scan", "1, #{FILLER_BASE} + g, 0")
   stmt(out, "UPDATE t SET v = v + 1000 WHERE b = #{b} AND a >= #{lo}")
   stmt(out, "UPDATE t_scan SET v = v + 1000 WHERE b + 0 = #{b} AND a + 0 >= #{lo}")
   updated = rows.map { |a, key_b, v| [a, key_b, key_b == b && a >= lo ? v + 1000 : v] }
   out << "# bounded and full-scan mutation end states"
-  q(out, "III", "SELECT a, b, v FROM t ORDER BY b, a", flat.call(updated))
-  q(out, "III", "SELECT a, b, v FROM t_scan ORDER BY b, a", flat.call(updated))
+  q(out, "III", "SELECT a, b, v FROM t WHERE b < #{FILLER_BASE} ORDER BY b, a", flat.call(updated))
+  q(out, "III", "SELECT a, b, v FROM t_scan WHERE b < #{FILLER_BASE} ORDER BY b, a", flat.call(updated))
 
   out.join("\n") + "\n"
 end
@@ -1072,6 +1087,7 @@ def gen_correlated(seed)
   stmt(out, "CREATE TABLE inr (id i32 PRIMARY KEY, v i32)")
   stmt(out, "INSERT INTO o VALUES #{o.map { |oid, k| "(#{oid}, #{k.nil? ? 'NULL' : k})" }.join(', ')}")
   stmt(out, "INSERT INTO inr VALUES #{inr.map { |id, v| "(#{id}, #{v})" }.join(', ')}")
+  filler(out, "inr", "#{FILLER_BASE} + g, 0")
 
   cpair = lambda do |title, coltypes, opt_sql, scan_sql, exp|
     out << "# #{title}"
@@ -1132,6 +1148,7 @@ def gen_index_nested_loop(seed)
   stmt(out, "CREATE TABLE inr (id i32 PRIMARY KEY, v i32)")
   stmt(out, "INSERT INTO o VALUES #{o.map { |oid, k| "(#{oid}, #{k.nil? ? 'NULL' : k})" }.join(', ')}")
   stmt(out, "INSERT INTO inr VALUES #{inr.map { |id, v| "(#{id}, #{v})" }.join(', ')}")
+  filler(out, "inr", "#{FILLER_BASE} + g, 0")
 
   ipair = lambda do |title, opt_sql, scan_sql, exp|
     out << "# #{title}"
@@ -1171,6 +1188,7 @@ def gen_index_nested_loop(seed)
   stmt(out, "CREATE TABLE ct (t i32, id i32, v i32, PRIMARY KEY (t, id))")
   ct = (1..15).to_a.sample(6, random: rng).flat_map { |t| (1..6).map { |id| [t, id, rng.rand(-20..20)] } }
   stmt(out, "INSERT INTO ct VALUES #{ct.map { |t, id, v| "(#{t}, #{id}, #{v})" }.join(', ')}")
+  filler(out, "ct", "#{FILLER_BASE} + g, 1, 0")
   picks = (1..6).to_a.sample(2, random: rng).sort
   ct_rows = o.sort_by(&:first).flat_map do |oid, ok|
     ct.select { |t, id, _v| ok && t == ok && picks.include?(id) }.sort_by { |_t, id, _v| id }.map { |_t, id, v| [oid, id, v] }
@@ -2077,6 +2095,7 @@ def gen_or_in(seed)
   out = header(seed, OR_IN_REQ, "OR / IN-list merged point lookups (union of point probes vs full scan)")
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, v i32, w i32)")
   stmt(out, "INSERT INTO t VALUES #{rows.map { |id, v, w| "(#{id}, #{v.nil? ? 'NULL' : v}, #{w})" }.join(', ')}")
+  filler(out, "t", "#{FILLER_BASE} + g, -1, 0")
   stmt(out, "CREATE INDEX t_v_idx ON t (v)")
 
   # An OPTIMIZED form (a bare key column disjunction -> merged point probes) and a
@@ -2126,8 +2145,9 @@ def gen_or_in(seed)
   pair.call("id = ANY(ARRAY[<#{long.size} elements>]) (the array spelling)",
             "id = ANY(ARRAY[#{long_sql}])", "id + 0 IN (#{long_sql})", in_long)
   not_long = flat.call(rows.reject { |id, _v, _w| long.include?(id) })
-  pair.call("id NOT IN (<#{long.size} elements>)", "id NOT IN (#{long_sql})",
-            "id + 0 NOT IN (#{long_sql})", not_long)
+  pair.call("id NOT IN (<#{long.size} elements>), clipped below the filler",
+            "id NOT IN (#{long_sql}) AND id < #{FILLER_BASE}",
+            "id + 0 NOT IN (#{long_sql}) AND id + 0 < #{FILLER_BASE}", not_long)
 
   # Maintenance under the metamorphic relation: a PK IN-list UPDATE (the point-set DML path) then a PK
   # IN-list DELETE change the state; the optimized and full-scan re-queries must keep agreeing with the
@@ -2161,11 +2181,12 @@ def gen_interval_set(seed)
   values = rows.map { |id, v| "(#{id}, #{v})" }.join(', ')
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)")
   stmt(out, "INSERT INTO t VALUES #{values}")
+  filler(out, "t", "#{FILLER_BASE} + g, 0")
 
   union = rows.select { |id, _v| id <= lo || id >= hi }
-  out << "# disjoint/overlapping range union"
-  q(out, "II", "SELECT id, v FROM t WHERE id <= #{lo} OR id >= #{hi} ORDER BY id", flat.call(union))
-  q(out, "II", "SELECT id, v FROM t WHERE id + 0 <= #{lo} OR id + 0 >= #{hi} ORDER BY id", flat.call(union))
+  out << "# disjoint/overlapping range union, clipped below the filler"
+  q(out, "II", "SELECT id, v FROM t WHERE (id <= #{lo} OR id >= #{hi}) AND id < #{FILLER_BASE} ORDER BY id", flat.call(union))
+  q(out, "II", "SELECT id, v FROM t WHERE (id + 0 <= #{lo} OR id + 0 >= #{hi}) AND id + 0 < #{FILLER_BASE} ORDER BY id", flat.call(union))
 
   inter = rows.select { |id, _v| points.include?(id) && id > cut }
   list = points.join(', ')
@@ -2175,12 +2196,13 @@ def gen_interval_set(seed)
 
   stmt(out, "CREATE TABLE t_scan (id i32 PRIMARY KEY, v i32)")
   stmt(out, "INSERT INTO t_scan VALUES #{values}")
-  stmt(out, "UPDATE t SET v = v + 1000 WHERE id <= #{lo} OR id >= #{hi}")
-  stmt(out, "UPDATE t_scan SET v = v + 1000 WHERE id + 0 <= #{lo} OR id + 0 >= #{hi}")
+  filler(out, "t_scan", "#{FILLER_BASE} + g, 0")
+  stmt(out, "UPDATE t SET v = v + 1000 WHERE (id <= #{lo} OR id >= #{hi}) AND id < #{FILLER_BASE}")
+  stmt(out, "UPDATE t_scan SET v = v + 1000 WHERE (id + 0 <= #{lo} OR id + 0 >= #{hi}) AND id + 0 < #{FILLER_BASE}")
   updated = rows.map { |id, v| [id, id <= lo || id >= hi ? v + 1000 : v] }
   out << "# canonical and full-scan mutation end states"
-  q(out, "II", "SELECT id, v FROM t ORDER BY id", flat.call(updated))
-  q(out, "II", "SELECT id, v FROM t_scan ORDER BY id", flat.call(updated))
+  q(out, "II", "SELECT id, v FROM t WHERE id < #{FILLER_BASE} ORDER BY id", flat.call(updated))
+  q(out, "II", "SELECT id, v FROM t_scan WHERE id < #{FILLER_BASE} ORDER BY id", flat.call(updated))
 
   out.join("\n") + "\n"
 end
@@ -2198,6 +2220,7 @@ def gen_any_array(seed)
   values = rows.map { |id, v, w| "(#{id}, #{v.nil? ? 'NULL' : v}, #{w})" }.join(', ')
   stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, v i32, w i32)")
   stmt(out, "INSERT INTO t VALUES #{values}")
+  filler(out, "t", "#{FILLER_BASE} + g, -1, 0")
   stmt(out, "CREATE INDEX t_v_idx ON t (v)")
 
   # The bare key lowers to point probes; `+ 0` makes the left operand an expression, so it full-scans.
@@ -2241,6 +2264,7 @@ def gen_any_array(seed)
   scaled = ->(id) { id % 3 == 0 ? id.to_s : "#{id}.#{'0' * (id % 3)}" }
   stmt(out, "CREATE TABLE td (id decimal PRIMARY KEY, w i32)")
   stmt(out, "INSERT INTO td VALUES #{rows.map { |id, _v, w| "(#{scaled.call(id)}, #{w})" }.join(', ')}")
+  filler(out, "td", "CAST(#{FILLER_BASE} + g AS decimal), 0")
   out << "# integer elements against a decimal key"
   td_exp = rows.select { |id, _v, _w| pick.first(2).include?(id) }.flat_map { |id, _v, w| [scaled.call(id), w.to_s] }
   q(out, "DI", "SELECT id, w FROM td WHERE id = ANY('{#{pick[0]},#{pick[1]},#{absent}}'::i32[]) ORDER BY id", td_exp)
@@ -2251,8 +2275,10 @@ def gen_any_array(seed)
   quarter = ->(id) { (id / 4.0).to_s }
   stmt(out, "CREATE TABLE tf (id f64 PRIMARY KEY, w i32)")
   stmt(out, "INSERT INTO tf VALUES #{rows.map { |id, _v, w| "(#{quarter.call(id)}, #{w})" }.join(', ')}")
+  filler(out, "tf", "CAST(#{FILLER_BASE} + g AS f64), 0")
   stmt(out, "CREATE TABLE tf32 (id f32 PRIMARY KEY, w i32)")
   stmt(out, "INSERT INTO tf32 VALUES #{rows.map { |id, _v, w| "(#{quarter.call(id)}, #{w})" }.join(', ')}")
+  filler(out, "tf32", "CAST(#{FILLER_BASE} + g AS f32), 0")
   f_elems = "#{quarter.call(pick[0])},#{quarter.call(pick[1])},#{quarter.call(absent)},0.1"
   f_exp = rows.select { |id, _v, _w| pick.first(2).include?(id) }.map { |_id, _v, w| w.to_s }
   out << "# an f32[] against an f64 key, and an f64[] against an f32 key"
@@ -2273,13 +2299,14 @@ def gen_any_array(seed)
 
   stmt(out, "CREATE TABLE t_scan (id i32 PRIMARY KEY, v i32, w i32)")
   stmt(out, "INSERT INTO t_scan VALUES #{values}")
+  filler(out, "t_scan", "#{FILLER_BASE} + g, -1, 0")
   bump = pick.first(3)
   stmt(out, "UPDATE t SET w = w + 1000 WHERE id = ANY(ARRAY[#{bump.join(', ')}, #{absent}])")
   stmt(out, "UPDATE t_scan SET w = w + 1000 WHERE id + 0 = ANY(ARRAY[#{bump.join(', ')}, #{absent}])")
   updated = rows.map { |id, v, w| [id, v, bump.include?(id) ? w + 1000 : w] }
   out << "# point-set and full-scan mutation end states"
-  q(out, "II", "SELECT id, w FROM t ORDER BY id", flat.call(updated))
-  q(out, "II", "SELECT id, w FROM t_scan ORDER BY id", flat.call(updated))
+  q(out, "II", "SELECT id, w FROM t WHERE id < #{FILLER_BASE} ORDER BY id", flat.call(updated))
+  q(out, "II", "SELECT id, w FROM t_scan WHERE id < #{FILLER_BASE} ORDER BY id", flat.call(updated))
 
   out.join("\n") + "\n"
 end
@@ -2385,8 +2412,9 @@ end
 # --- scenario: priced PK point descents ---------------------------------------------------------
 def gen_pk_point_descent(seed)
   rng = Random.new(seed)
-  # A large table whose PK points beat a full scan, and a tiny one whose full scan beats them: the same
-  # predicates take a point descent on one and a full scan on the other.
+  # A multi-leaf table (its sampled rows plus filler) whose PK descents charge index_fetch and still
+  # beat a full scan, and a one-leaf table whose descents charge none (cost.md §3 "index_fetch"): the
+  # same predicates take a priced descent on one and an unpriced one on the other.
   big = (1..2000).to_a.sample(rng.rand(150..300), random: rng).sort.map { |id| [id, rng.rand(-500..500)] }
   tiny = (1..20).to_a.sample(rng.rand(4..10), random: rng).sort.map { |id| [id, rng.rand(-500..500)] }
   out = header(seed, PK_POINT_DESCENT_REQ, "priced PK point descents (point / set / INL / correlated vs full scan)")
@@ -2394,6 +2422,7 @@ def gen_pk_point_descent(seed)
     stmt(out, "CREATE TABLE #{name} (id i32 PRIMARY KEY, w i32)")
     stmt(out, "INSERT INTO #{name} VALUES #{rows.map { |id, w| "(#{id}, #{w})" }.join(', ')}")
   end
+  filler(out, "big", "#{FILLER_BASE} + g, 0")
   state = { "big" => big, "tiny" => tiny }
   flat = ->(rs) { rs.flat_map { |id, w| [id.to_s, w.to_s] } }
   pair = lambda do |title, name, opt, scan, keys|
@@ -2462,7 +2491,7 @@ def gen_pk_point_descent(seed)
     stmt(out, "DELETE FROM #{name} WHERE id = #{gone}")
     pair.call("IN-list after DML", name, "id IN (#{set.join(', ')})", "id + 0 IN (#{set.join(', ')})", set)
     out << "# whole table after DML on #{name}"
-    q(out, "II", "SELECT id, w FROM #{name} ORDER BY id", flat.call(state[name]))
+    q(out, "II", "SELECT id, w FROM #{name} WHERE id < #{FILLER_BASE} ORDER BY id", flat.call(state[name]))
   end
   out.join("\n") + "\n"
 end
@@ -2480,6 +2509,7 @@ def gen_composite_key_set(seed)
   values = rows.map { |t, id, w| "(#{t}, #{id}, #{w})" }.join(', ')
   stmt(out, "CREATE TABLE c (t i32, id i32, w i32, PRIMARY KEY (t, id))")
   stmt(out, "INSERT INTO c VALUES #{values}")
+  filler(out, "c", "#{FILLER_BASE} + g, 1, 0")
 
   # The bare members lower to a tuple set; `{T}`/`{I}` spelled `t + 0`/`id + 0` full-scans.
   pair = lambda do |title, pred, exp|
@@ -2517,12 +2547,13 @@ def gen_composite_key_set(seed)
 
   stmt(out, "CREATE TABLE c_scan (t i32, id i32, w i32, PRIMARY KEY (t, id))")
   stmt(out, "INSERT INTO c_scan VALUES #{values}")
+  filler(out, "c_scan", "#{FILLER_BASE} + g, 1, 0")
   stmt(out, "UPDATE c SET w = w + 1000 WHERE t IN (#{ts.join(', ')}) AND id = ANY(ARRAY[#{ids.join(', ')}])")
   stmt(out, "UPDATE c_scan SET w = w + 1000 WHERE t + 0 IN (#{ts.join(', ')}) AND id + 0 = ANY(ARRAY[#{ids.join(', ')}])")
   updated = rows.map { |t, id, w| [t, id, ts.include?(t) && ids.include?(id) ? w + 1000 : w] }
   out << "# tuple-set and full-scan mutation end states"
-  q(out, "III", "SELECT t, id, w FROM c ORDER BY t, id", flat.call(updated))
-  q(out, "III", "SELECT t, id, w FROM c_scan ORDER BY t, id", flat.call(updated))
+  q(out, "III", "SELECT t, id, w FROM c WHERE t < #{FILLER_BASE} ORDER BY t, id", flat.call(updated))
+  q(out, "III", "SELECT t, id, w FROM c_scan WHERE t < #{FILLER_BASE} ORDER BY t, id", flat.call(updated))
 
   out.join("\n") + "\n"
 end

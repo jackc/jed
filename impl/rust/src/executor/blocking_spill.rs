@@ -122,7 +122,7 @@ impl Engine {
         meter.charge(COSTS.value_decompress * slabs as i64);
         meter.checkpoint()?;
         meter.charge(
-            COSTS.page_read * pages as i64 + COSTS.index_fetch * bound.point_fetches() as i64,
+            COSTS.page_read * pages as i64 + COSTS.index_fetch * store.point_fetches(&bound) as i64,
         );
         let pushed = plan.pushed_local_filter(ri);
         let width = store.col_types().len();

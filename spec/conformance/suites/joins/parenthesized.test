@@ -48,7 +48,7 @@ INSERT INTO d VALUES (1, 7), (2, 8)
 # ============================================================================================
 
 # names: id, x, id, y
-# cost: 19
+# cost: 13
 query IIII rowsort
 SELECT * FROM (a JOIN b ON a.id = b.id)
 ----
@@ -137,7 +137,7 @@ SELECT d.w, a.x, b.y FROM d, (a JOIN b ON a.id = b.id) WHERE d.id = 1
 
 # The inner INNER join must match as a whole: c rows 2 and 5 are NULL-extended.
 # names: id, x, y
-# cost: 70
+# cost: 64
 query III rowsort
 SELECT c.id, a.x, b.y FROM c LEFT JOIN (a JOIN b ON a.id = b.id) ON c.id = a.id
 ----
@@ -343,7 +343,7 @@ SELECT * FROM c NATURAL JOIN (a NATURAL JOIN b)
 # A merge hides its copies from `*`, but `a.id` and `b.id` still read each side: under a LEFT join
 # the merged id is a's, while b.id is NULL where b had no row.
 # names: id, z, id, x, y
-# cost: 173
+# cost: 77
 query IIIII rowsort
 SELECT * FROM c JOIN (a LEFT JOIN b USING (id)) ON c.id = a.id
 ----
@@ -441,7 +441,7 @@ SELECT * FROM c JOIN (a JOIN b USING (id)) AS g ON c.id = g.id
 300
 
 # names: id, x, y
-# cost: 68
+# cost: 62
 query III rowsort
 SELECT g.* FROM c JOIN (a JOIN b USING (id)) AS g ON c.id = g.id
 ----

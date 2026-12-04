@@ -65,6 +65,14 @@ export function paramValue(i: number): Value | null {
   return f.values[i] ?? null;
 }
 
+// customParamValues is the custom frame's bound values, or null outside a custom frame. A caller
+// reads it only after paramValue returned a value, so the read is already recorded.
+export function customParamValues(): Value[] | null {
+  const f = top();
+  if (f === undefined || !f.custom) return null;
+  return f.values;
+}
+
 // paramIsNull reports whether bound parameter i is NULL. An unbound parameter is assumed non-NULL; a
 // probe frame records the assumption so a NULL binding is planned again with its value.
 export function paramIsNull(i: number): boolean {

@@ -2203,30 +2203,38 @@ cores, builds and rounds.
 
 ### Cost as a plan input follow-ons
 
-Four lanes cover the five follow-on slices (cost.md §3, estimator.md §8.1).
+Four lanes cover the follow-on slices (cost.md §3, estimator.md §8.1).
 `any_array_f32_on_f64_pk` probes eight widened points of a 100k-row `double precision` key through
 `= ANY(real[])`. `derived_body_in_subquery_pk` folds an uncorrelated `IN (SELECT …)` inside a derived
 body once and probes 50 of 100k keys. Each pairs with an `id + 0` fallback that scans.
-`pk_point_tiny` and `join_tiny_pk_inner` watch the plans that flip once PK point descents charge
-`index_fetch`: a 12-row PK equality now full-scans, and a 5,000-row outer hash-joins a 20-row PK inner.
-Alternating runs of base (master `d2103ab51`) and the branch (base, after, base, after), each core's
-own jed harness. Load average was about 1.1–1.5. The base ran the two optimized lanes at 20 iterations
-rather than 2,000, so their checksums differ by iteration count only; at 20 iterations base and
-branch agree. p50, both rounds:
+`pk_point_tiny` (a 12-row PK equality) and `join_tiny_pk_inner` (5,000 outer rows into a 20-row PK
+inner) guard the one-leaf exemption: a point descent into a one-leaf tree charges no `index_fetch`, so
+both keep their base plans, a point descent and an index nested loop.
+
+A first cut priced every PK point descent, one-leaf trees included. That flipped `pk_point_tiny` to a
+one-leaf full scan, 20–36% slower in every core (p50 Go 1.25 → 1.60 µs, Rust 1.67 → 2.16–2.28 µs, TS
+5.65–5.80 → 6.26–6.74 µs), and `join_tiny_pk_inner` to a hash join that measured faster (Go 4.34 →
+2.64–2.76 ms, Rust 3.08 → 2.47–2.57 ms, TS 13.2–14.0 → 9.3–9.5 ms). The exemption gives the hash-join
+win back; [TODO.md](../../TODO.md) carries pricing a one-leaf descent's binary search, which would
+recover it without the point-lookup regression.
+
+Three alternating rounds of base (master `d2103ab51`) and the branch (base, after, base, after, base,
+after), each core's own jed harness, load average about 1–1.7. The base ran the two optimized lanes
+at 20 iterations rather than 2,000, so their checksums differ by iteration count only; rows per
+iteration agree. p50, all rounds:
 
 | lane | Go base → after | Rust base → after | TS base → after |
 |---|---|---|---|
-| `any_array_f32_on_f64_pk` | 8.6–8.7 ms → 8.1–8.6 µs | 15.1–15.2 ms → 7.7 µs | 41–43 ms → 39 µs |
-| `_fallback` | 9.4–9.8 → 9.7–10.0 ms | 16.2 → 16.1–16.2 ms | 46–46.5 → 46–48 ms |
-| `derived_body_in_subquery_pk` | 341 ms → 91–92 µs | 280–290 ms → 63–67 µs | 966–990 ms → 218–237 µs |
-| `_fallback` | 392–395 → 31 ms | 272 → 27–28 ms | 930 → 108–111 ms |
-| `join_tiny_pk_inner` | 4.34–4.36 → 2.64–2.76 ms | 3.08–3.11 → 2.47–2.57 ms | 13.2–14.0 → 9.3–9.5 ms |
-| `pk_point_tiny` | 1.25 → 1.60–1.61 µs | 1.67–1.68 → 2.16–2.28 µs | 5.65–5.80 → 6.26–6.74 µs |
+| `any_array_f32_on_f64_pk` | 8.50–8.85 ms → 8.54–8.62 µs | 14.7–15.2 ms → 7.35–7.60 µs | 40.6–44.4 ms → 38.4–39.2 µs |
+| `_fallback` | 9.39–9.46 → 9.49–9.98 ms | 16.2–17.0 → 16.3–16.5 ms | 46.2–47.3 → 45.9–48.6 ms |
+| `derived_body_in_subquery_pk` | 335–349 ms → 98–100 µs | 280–293 ms → 65–68 µs | 951–973 ms → 238 µs |
+| `_fallback` | 389–404 → 30.8–31.8 ms | 276–277 → 27.2 ms | 926–939 → 107–109 ms |
+| `join_tiny_pk_inner` | 4.42–4.44 → 4.44–4.54 ms | 2.97–3.10 → 2.94–3.07 ms | 13.3–13.5 → 13.6–14.3 ms |
+| `pk_point_tiny` | 1.22–1.28 → 1.26 µs | 1.66–1.71 → 1.69–1.75 µs | 5.74–5.80 → 5.69–5.94 µs |
 
 The derived-body fallback also gains about 10×: its membership subquery now runs once rather than per
-body row. `pk_point_tiny` is a regression of 20–36% in every core. The estimate prefers the one-leaf
-full scan, though a descent into that leaf reads the same page; [TODO.md](../../TODO.md) carries the
-follow-on. Every lane's checksum agreed across cores, builds and rounds.
+body row. `pk_point_tiny` and `join_tiny_pk_inner` are back at base within run-to-run noise in every
+core. Every lane's checksum agreed across cores, builds and rounds at equal iteration counts.
 
 ### Unchanged writable commit regression
 

@@ -456,7 +456,7 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 		overlap, slabs, fetches := 0, 0, 0
 		var pointScan *pointStoreScan
 		if isPoint && !empty {
-			fetches = 1 // a whole-key descent (cost.md §3 "index_fetch")
+			fetches = store.descentFetches() // a whole-key descent (cost.md §3 "index_fetch")
 		}
 		if isPoint && !empty && store.anySpillableTouched(sp.relMasks[0]) {
 			row, found, pages, decompress, getErr := store.GetWithUnits(pointKey, sp.relMasks[0])
@@ -478,7 +478,7 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 			if overlap, slabs, err = store.OverlapScanUnits(b, sp.relMasks[0]); err != nil {
 				return nil, false, err
 			}
-			fetches = b.pointFetches()
+			fetches = store.pointFetches(b)
 		}
 		meter := snap.session.newMeter()
 		meter.Accrued = subqueryCost // the folded constant cost (lifetime already charged)
@@ -1215,7 +1215,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			if err != nil {
 				return false, err
 			}
-			meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(b.pointFetches()))
+			meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(store.pointFetches(b)))
 		}
 		if !canPull {
 			return false, nil
@@ -1456,7 +1456,7 @@ func (db *engine) execWindowTopN(plan *selectPlan, env *evalEnv, meter *costMete
 		if overlap, slabs, err = store.OverlapScanUnits(b, plan.relMasks[0]); err != nil {
 			return emitter{}, err
 		}
-		fetches = b.pointFetches()
+		fetches = store.pointFetches(b)
 	}
 	meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(fetches))
 
@@ -1690,7 +1690,7 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 		if overlap, slabs, err = store.OverlapScanUnits(b, plan.relMasks[0]); err != nil {
 			return emitter{}, err
 		}
-		fetches = b.pointFetches()
+		fetches = store.pointFetches(b)
 	}
 	meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(fetches))
 
@@ -2542,7 +2542,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 			for i := range entries {
 				rows[i] = entries[i].Row
 			}
-			nodeCount, slabs, fetches = pages, sl, b.pointFetches()
+			nodeCount, slabs, fetches = pages, sl, store.pointFetches(b)
 		}
 	} else if sb != nil && sb.pkSet != nil {
 		// Merged PK point-set (cost.md §3 "OR / IN-list"): a union of point probes over the

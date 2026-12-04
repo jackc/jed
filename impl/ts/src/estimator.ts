@@ -132,6 +132,9 @@ export type CandidateEstimate = {
   units: bigint[];
   cost: bigint;
   tieKey: string;
+  // empty marks a candidate whose access predicate structurally selects no row (estimator.md §9.1):
+  // it wins an exact cost tie, since it reads nothing at run time.
+  empty: boolean;
 };
 
 export type PlanEstimate = {
@@ -262,5 +265,11 @@ export function estimateCandidate(input: CandidateEstimateInputs): CandidateEsti
       saturatingEstimateMultiply(units[i]!, ESTIMATOR_UNIT_WEIGHTS[i]!),
     );
   }
-  return { rows: outputRows, units, cost, tieKey: candidateTieKey(input.kind, input.indexName) };
+  return {
+    rows: outputRows,
+    units,
+    cost,
+    tieKey: candidateTieKey(input.kind, input.indexName),
+    empty: false,
+  };
 }

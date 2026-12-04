@@ -1267,6 +1267,8 @@ impl Engine {
         struct PipelineCandidate {
             identity: ScanCandidateIdentity,
             bound: Option<ScanBound>,
+            /// The access predicate structurally selects no row (`candidate_provably_empty`).
+            empty: bool,
             pk_ordered: bool,
             pk_reverse: bool,
             index_order: Option<IndexOrder>,
@@ -1287,9 +1289,12 @@ impl Engine {
                         .cloned(),
                 ),
             };
+            let empty =
+                candidate_provably_empty(candidate.bound.as_ref(), &candidate.identity, rel);
             pipelines.push(PipelineCandidate {
                 identity: candidate.identity,
                 bound: candidate.bound,
+                empty,
                 pk_ordered,
                 pk_reverse,
                 index_order,
@@ -1312,6 +1317,7 @@ impl Engine {
             pipelines.push(PipelineCandidate {
                 identity,
                 bound: None,
+                empty: false,
                 pk_ordered: false,
                 pk_reverse: false,
                 index_order: Some(order),
@@ -1330,7 +1336,11 @@ impl Engine {
             let cost = self.estimate_select_plan_cost(plan);
             candidate.bound = plan.phys.rel_bounds[0].take();
             candidate.index_order = plan.phys.index_order.take();
-            if winner.as_ref().is_none_or(|(prior, _)| cost < *prior) {
+            // An exact tie goes to a provably empty access path, which reads nothing (estimator.md
+            // §9.1).
+            if winner.as_ref().is_none_or(|(prior, prior_candidate)| {
+                cost < *prior || (cost == *prior && candidate.empty && !prior_candidate.empty)
+            }) {
                 winner = Some((cost, candidate));
             }
         }

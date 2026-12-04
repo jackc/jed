@@ -99,22 +99,22 @@ EXPLAIN SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s LIKE $1
 Filter
 conjuncts=1
 1
-66
+42
 1
 Nested Loop
 inner; on:conjuncts=1
-1
-64
-2
-Scan a
-Full scan; touched=2
-6
-7
+8
+33
 2
 Scan b
 Full scan; touched=2
 8
 9
+2
+Scan a
+Index-nested-loop PK bound: id = join; touched=2
+8
+16
 
 # ... where it traps as the joined rows reach it, as the literal spelling does.
 # params: 'ab\'

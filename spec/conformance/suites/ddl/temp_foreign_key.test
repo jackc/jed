@@ -158,10 +158,10 @@ INSERT INTO act_c VALUES (10, 1), (20, 1), (30, 2)
 statement ok
 INSERT INTO act_g VALUES (100, 10), (200, 20), (300, 30)
 
-# The same statement over the same main-database tables costs the same 10 (ddl/foreign_key_actions.test):
-# the parent UPDATE scans act_p's two rows, 1 page + 2 rows + 2 filter evals + 1 returned row = 6, and
-# the keyed cascade into act_c is one full scan, 1 page + 3 rows.
-# cost: 10
+# The same statement over the same main-database tables costs the same 8 (ddl/foreign_key_actions.test):
+# the parent UPDATE is 1 page + 1 row + 1 filter eval + 1 returned row = 4, and the keyed cascade
+# into act_c is one full scan, 1 page + 3 rows.
+# cost: 8
 query I nosort
 UPDATE act_p SET id = 11 WHERE id = 1 RETURNING id
 ----

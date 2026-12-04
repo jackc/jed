@@ -38,29 +38,31 @@ fn ceil_estimate_mul_div(a: i64, b: i64, d: i64) -> i64 {
     (((a as i128) * (b as i128) + (d as i128) - 1) / (d as i128)).min(MAX_ESTIMATE as i128) as i64
 }
 
+/// The rows a filtered streaming scan expects to read to deliver `target` survivors (estimator.md
+/// §8.3). The survivors S are the filter applied once to the logical population and capped by the
+/// scan's maximum rows N, exactly as the Filter node's rows are. Taken as placed at random in scan
+/// order, the target-th survivor's expected position is target × (N + 1) / (S + 1), so the scan reads
+/// min(N, ceil(target × (N + 1) / (S + 1))); fewer survivors than target read every row.
 fn required_estimate_input(
     selectivity: &crate::estimator::Selectivity,
     target: i64,
     maximum: i64,
+    logical: i64,
 ) -> i64 {
     let target = target.clamp(0, MAX_ESTIMATE);
     let maximum = maximum.clamp(0, MAX_ESTIMATE);
     if target == 0 || maximum == 0 {
         return 0;
     }
-    if estimate_rows(selectivity, maximum) < target {
+    let survivors = estimate_rows(selectivity, logical).min(maximum);
+    if survivors < target {
         return maximum;
     }
-    let (mut lo, mut hi) = (0, maximum);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if estimate_rows(selectivity, mid) >= target {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    lo
+    maximum.min(ceil_estimate_mul_div(
+        target,
+        crate::estimator::sat_add(maximum, 1),
+        crate::estimator::sat_add(survivors, 1),
+    ))
 }
 
 fn merge_expression_owner(
@@ -1176,6 +1178,7 @@ impl Engine {
                     &self.estimate_predicate_selectivity_with_statistics(sp, Some(filter)),
                     target,
                     plan.root.rows,
+                    plan.root.logical_rows,
                 )
             });
             self.cap_streaming_scan_estimate(&mut plan, sp, cap);

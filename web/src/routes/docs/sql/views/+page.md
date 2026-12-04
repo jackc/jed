@@ -14,9 +14,6 @@ INSERT INTO employee VALUES
   (3, 'Linus', 'ops',   7200.00, true),
   (4, 'Ken',   'ops',   6800.00, false),
   (5, 'Barb',  'sales', 5100.00, true);
--- Former staff: enough rows that a key lookup beats reading the table.
-INSERT INTO employee
-  SELECT g, 'Former ' || g, 'ops', 5000.00, false FROM generate_series(6, 300) AS g;
 CREATE VIEW active_staff AS
   SELECT id, name, dept FROM employee WHERE active;
 CREATE VIEW dept_payroll (dept, headcount, payroll) AS
@@ -372,7 +369,7 @@ write the table underneath:
 - The table's own rules still apply: `NOT NULL`, `CHECK`, `UNIQUE`, primary and foreign keys.
 
 A write through a view is planned like the same write on the table: `UPDATE open_tasks … WHERE id =
-1` gets the plan `UPDATE task … WHERE id = 1` would, and `EXPLAIN` shows `Update task`.
+1` is a primary-key lookup on `task`, and `EXPLAIN` shows `Update task`.
 
 Writing to any other view, such as `dept_payroll` (which groups its rows), is `55000` (*cannot
 delete from view …*).

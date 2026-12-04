@@ -90,11 +90,10 @@ true
 
 # Correlated: re-executed per outer row.
 # Correlated: the outer scan reads a (page_read 1 + 4 storage_row_read = 5). Each of the 4 outer rows
-# charges the Compare node (1) + the ROW constructor (1) + the subquery node (1) + the inner run, a
-# full scan of b's four rows (cheaper here than a b.id point descent's index_fetch): page_read 1 +
-# storage_row_read 4 + the b.id = a.id filter 4 + row_produced 1 = 10; so 13 per row, i.e. 52. Plus 4
-# row_produced. Total 5 + 52 + 4 = 61.
-# cost: 61
+# charges the Compare node (1) + the ROW constructor (1) + the subquery node (1) + the inner run,
+# bounded to a b.id point lookup (page_read 1 + storage_row_read 1 + the b.id = a.id recheck 1 +
+# row_produced 1 = 4) = 7, i.e. 28. Plus 4 row_produced. Total 5 + 28 + 4 = 37.
+# cost: 37
 query IB rowsort
 SELECT id, (x, y) = (SELECT x, y FROM b WHERE b.id = a.id) FROM a
 ----

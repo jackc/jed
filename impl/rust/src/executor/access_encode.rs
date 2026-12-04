@@ -1043,6 +1043,18 @@ pub(crate) fn estimator_predicate_selectivity(
                 estimator_equality_disjunction(&elems).not()
             }
         }
+        // Not run yet: its values are unknown, so it reads as `= ANY` / `<> ALL` over
+        // default_array_elements entries of unknown value — the point-source rule its key-set
+        // access path uses (estimator.md §7).
+        RExpr::InitPlan { .. } => estimator_unknown_membership_selectivity(expr),
+        // An uncorrelated membership subquery before the uncorrelated pass marks it: values
+        // unknown. A correlated one stays opaque.
+        RExpr::Subquery { plan, .. } => {
+            if query_plan_references_outer(plan, 0) {
+                return crate::estimator::selectivity_class(ACCESS_UNSUPPORTED);
+            }
+            estimator_unknown_membership_selectivity(expr)
+        }
         // A folded `x [NOT] IN (SELECT ...)` reads its value list as `= ANY` / `<> ALL` over the
         // same elements.
         RExpr::InValues { list, negated, .. } => {
@@ -1059,6 +1071,45 @@ pub(crate) fn estimator_predicate_selectivity(
             }
         }
         _ => crate::estimator::selectivity_class(ACCESS_UNSUPPORTED),
+    }
+}
+
+/// An uncorrelated `x [NOT] IN (SELECT …)` or `x = ANY(SELECT …)` whose values are not known yet
+/// (not run): `= ANY` / `<> ALL` over `default_array_elements` entries of unknown value — the
+/// point-source rule its key-set access path uses (estimator.md §7). Any other subquery form stays
+/// opaque.
+fn estimator_unknown_membership_selectivity(expr: &RExpr) -> crate::estimator::Selectivity {
+    use crate::estimator_constants::{ACCESS_UNSUPPORTED, DEFAULT_ARRAY_ELEMENTS};
+    let (kind, lhs, negated, row_valued) = match expr {
+        RExpr::Subquery {
+            kind,
+            lhs,
+            negated,
+            row_valued,
+            ..
+        } => (kind, lhs, *negated, *row_valued),
+        RExpr::InitPlan { slot, lhs } => (&slot.kind, lhs, slot.negated, slot.row_valued),
+        _ => return crate::estimator::selectivity_class(ACCESS_UNSUPPORTED),
+    };
+    let membership = matches!(
+        kind,
+        SubqueryKind::In
+            | SubqueryKind::Quantified {
+                op: CmpOp::Eq,
+                all: false,
+                ..
+            }
+    );
+    if !membership || lhs.is_none() || row_valued {
+        return crate::estimator::selectivity_class(ACCESS_UNSUPPORTED);
+    }
+    let elems: Vec<EstimatorValue<'_>> = (0..DEFAULT_ARRAY_ELEMENTS)
+        .map(|_| EstimatorValue::Literal(expr))
+        .collect();
+    if negated {
+        estimator_equality_disjunction(&elems).not()
+    } else {
+        estimator_equality_disjunction(&elems)
     }
 }
 
@@ -1921,11 +1972,104 @@ fn index_set_structural_selectivity(
     )
 }
 
-/// A PK candidate's estimated point descents (cost.md §3 "`index_fetch`", estimator.md §8.1): 1 for a
-/// whole-key equality bound; for an interval set, its structurally non-empty pure-equality disjuncts
-/// (a single-column key) or, for a composite tuple set consuming every member as a point member, the
-/// product of the member counts. Any other candidate makes none.
-pub(crate) fn pk_point_probes(bound: Option<&ScanBound>) -> i64 {
+/// A PK interval set's point intervals counted as execution builds them (estimator.md §8.1): when
+/// every source of the set is plan-time readable, its canonical intervals are built exactly as
+/// execution builds them — deduplicated, clipped, and adjacent fixed-width points merged into ranges
+/// — and each remaining whole-key point is one descent. `None` when any source is unreadable (a
+/// correlated column, an unbound parameter, an unfolded subquery).
+fn readable_key_set_points(ks: &PkKeySet) -> Option<i64> {
+    let intervals = readable_key_set_intervals(ks)?;
+    Some(intervals.iter().filter(|b| b.is_point()).count() as i64)
+}
+
+/// A PK interval set's canonical intervals built at plan time, exactly as execution builds them,
+/// when every source of the set is readable ([`estimator_source_readable`]).
+fn readable_key_set_intervals(ks: &PkKeySet) -> Option<Vec<KeyBound>> {
+    let mut reads_params = false;
+    let mut readable = |terms: &[BoundTerm], specs: &[IntervalSpec]| -> bool {
+        for t in terms {
+            if !estimator_source_readable(&t.src, &mut reads_params) {
+                return false;
+            }
+        }
+        for spec in specs {
+            for t in &spec.terms {
+                if !estimator_source_readable(&t.src, &mut reads_params) {
+                    return false;
+                }
+            }
+            if let Some(array) = &spec.array
+                && !estimator_array_source_readable(array, &mut reads_params)
+            {
+                return false;
+            }
+        }
+        true
+    };
+    if !readable(&ks.clip, &ks.specs) {
+        return None;
+    }
+    for m in &ks.tuple {
+        if !readable(&m.clip, m.specs.as_deref().unwrap_or_default()) {
+            return None;
+        }
+    }
+    let params = if reads_params {
+        plan_params::custom_param_values()
+    } else {
+        Vec::new()
+    };
+    Some(ks.intervals(&params, &[], &[]))
+}
+
+/// Whether a key-set source's value is known at plan time: a literal, or a parameter whose bound
+/// value a custom frame supplies (`reads_params` records it). The read goes through
+/// [`plan_params::param_value`], so a probe frame records the statement as parameter-sensitive.
+fn estimator_source_readable(src: &BoundSrc, reads_params: &mut bool) -> bool {
+    match src {
+        BoundSrc::Param(i) => {
+            if plan_params::param_value(*i).is_none() {
+                return false;
+            }
+            *reads_params = true;
+            true
+        }
+        BoundSrc::Outer { .. } | BoundSrc::Sibling(_) => false,
+        _ => true,
+    }
+}
+
+/// [`estimator_source_readable`] over an interval-set array operand: a constant or NULL array, a
+/// parameter whose bound value a custom frame supplies, a folded membership subquery's values, or an
+/// `ARRAY[…]` of readable elements.
+fn estimator_array_source_readable(array: &ArrayPointSource, reads_params: &mut bool) -> bool {
+    match array {
+        ArrayPointSource::Elements(elems) => elems
+            .iter()
+            .all(|elem| estimator_source_readable(elem, reads_params)),
+        ArrayPointSource::Param(i) => estimator_source_readable(&BoundSrc::Param(*i), reads_params),
+        ArrayPointSource::Outer { .. } | ArrayPointSource::Sibling(_) => false,
+        ArrayPointSource::Const(_) | ArrayPointSource::Null | ArrayPointSource::List(_) => true,
+        ArrayPointSource::Folded(points) => points.values.get().is_some(),
+    }
+}
+
+/// A PK candidate's estimated point descents (cost.md §3 "`index_fetch`", estimator.md §8.1). None
+/// when the table's root is its only leaf. Otherwise 1 for a whole-key equality bound; for an
+/// interval set whose sources are all readable, its point intervals as execution builds them; else
+/// its structurally non-empty pure-equality disjuncts (a single-column key) or, for a composite
+/// tuple set consuming every member as a point member, the product of the member counts. Any other
+/// candidate makes none.
+pub(crate) fn pk_point_probes(bound: Option<&ScanBound>, table_height: i64) -> i64 {
+    // A descent into a tree whose root is its only leaf charges no index_fetch (cost.md §3).
+    if table_height < 2 {
+        return 0;
+    }
+    if let Some(ScanBound::PkSet(ks)) = bound
+        && let Some(count) = readable_key_set_points(ks)
+    {
+        return count;
+    }
     match bound {
         Some(ScanBound::Pk(bound)) => {
             let whole = bound.eq_cols.len() == bound.member_count && bound.range.is_none();
@@ -2888,6 +3032,30 @@ pub(crate) fn gin_structural_pages(
     })
 }
 
+/// Whether a candidate's access predicate selects no row before any statistic (estimator.md
+/// §9.1): its structural selectivity is zero (a contradiction, a NULL or out-of-range equality), or
+/// it is a PK interval set whose readable sources build no interval. Such a candidate reads nothing
+/// at run time.
+pub(crate) fn candidate_provably_empty(
+    bound: Option<&ScanBound>,
+    identity: &ScanCandidateIdentity,
+    rel: &ScopeRel<'_>,
+) -> bool {
+    if identity.kind == ScanCandidateKind::Full {
+        return false;
+    }
+    if identity.kind == ScanCandidateKind::PkInterval
+        && let Some(ScanBound::PkSet(ks)) = bound
+        && readable_key_set_intervals(ks).is_some_and(|intervals| intervals.is_empty())
+    {
+        return true;
+    }
+    matches!(
+        estimator_candidate_selectivity(bound, identity, rel),
+        crate::estimator::Selectivity::Zero
+    )
+}
+
 pub(crate) fn estimate_scan_candidates(
     candidates: &[ScanCandidate<'_>],
     rel: &ScopeRel<'_>,
@@ -2960,7 +3128,7 @@ pub(crate) fn estimate_scan_candidates(
                 catalog,
             )
             .unwrap_or((scan_rows, access_work, access_pages));
-            estimate_candidate(CandidateInputs {
+            let mut estimate = estimate_candidate(CandidateInputs {
                 kind,
                 scan_rows,
                 output_rows,
@@ -2968,9 +3136,12 @@ pub(crate) fn estimate_scan_candidates(
                 table_height,
                 filter_nodes,
                 access_work,
-                point_probes: pk_point_probes(candidate.bound.as_ref()),
+                point_probes: pk_point_probes(candidate.bound.as_ref(), table_height),
                 produces_rows,
-            })
+            });
+            estimate.empty =
+                candidate_provably_empty(candidate.bound.as_ref(), &candidate.identity, rel);
+            estimate
         })
         .collect()
 }
@@ -3112,9 +3283,14 @@ pub(crate) fn estimate_selected_scan(
         table_height,
         filter_nodes: estimator_operator_nodes(residual),
         access_work,
-        point_probes: pk_point_probes(bound),
+        point_probes: pk_point_probes(bound, table_height),
         produces_rows: false,
     });
+    // The candidate path's provably-empty check reads the set's sources even when a one-leaf tree
+    // skips the point count; read them here too, so a probe frame records the same parameter reads.
+    if let Some(ScanBound::PkSet(ks)) = bound {
+        let _ = readable_key_set_intervals(ks);
+    }
     candidate.units[crate::estimator_constants::UNIT_OPERATOR_EVAL] = 0;
     candidate.units[crate::estimator_constants::UNIT_ROW_PRODUCED] = 0;
     PlanEstimate {
@@ -3199,7 +3375,14 @@ pub(crate) fn select_costed_scan_candidate(
     }
     let mut winner: Option<usize> = None;
     for (i, _) in candidates.iter().enumerate() {
-        if winner.is_none_or(|prior| estimates[i].cost < estimates[prior].cost) {
+        // An exact tie goes to a provably empty access path, which reads nothing (estimator.md
+        // §9.1).
+        if winner.is_none_or(|prior| {
+            estimates[i].cost < estimates[prior].cost
+                || (estimates[i].cost == estimates[prior].cost
+                    && estimates[i].empty
+                    && !estimates[prior].empty)
+        }) {
             winner = Some(i);
         }
     }

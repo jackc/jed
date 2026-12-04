@@ -153,7 +153,7 @@ SELECT count(*), sum(b.w) FROM a JOIN b ON a.k = b.k WHERE a.v < 100 AND b.w >= 
 
 # An uncorrelated subquery conjunct is never pushed; it is folded once before execution and the
 # residual sees the folded value (it is not re-run per joined row): EXISTS folds to TRUE, max(k) to 3.
-# cost: 35
+# cost: 31
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.v >= 20 AND EXISTS (SELECT 1 FROM c WHERE c.id = 22) ORDER BY a.id, b.id
 ----

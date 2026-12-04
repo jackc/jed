@@ -472,7 +472,7 @@ func (s *tableStore) chargeWholeBound(b keyBound, mask []bool, m *costMeter) err
 	if err != nil {
 		return err
 	}
-	m.Charge(costs.ValueDecompress*int64(slabs) + costs.PageRead*int64(pages) + costs.IndexFetch*int64(b.pointFetches()) + costs.StorageRowRead*int64(rows))
+	m.Charge(costs.ValueDecompress*int64(slabs) + costs.PageRead*int64(pages) + costs.IndexFetch*int64(s.pointFetches(b)) + costs.StorageRowRead*int64(rows))
 	return nil
 }
 
@@ -568,6 +568,26 @@ func (s *tableStore) GetWithUnits(key []byte, mask []bool) (storedRow, bool, int
 		slabs = decompress
 	}
 	return row, found, pages, slabs, nil
+}
+
+// descentFetches is the index_fetch a PK point descent into this tree charges (cost.md §3
+// "index_fetch"): 1 when the tree has an interior level, 0 when its root is its only leaf (or it is
+// empty) — that descent reads the one page a full scan reads, with a binary search in place of the
+// scan's per-row work.
+func (s *tableStore) descentFetches() int {
+	if s.rows.height() >= 2 {
+		return 1
+	}
+	return 0
+}
+
+// pointFetches is the index_fetch count a scan of bound b over this tree charges: descentFetches for
+// a whole-key point, else 0 (a range walks its rows on one descent).
+func (s *tableStore) pointFetches(b keyBound) int {
+	if b.isPoint() {
+		return s.descentFetches()
+	}
+	return 0
 }
 
 // pointNodeCount is the point probe's logical page_read count before touching a leaf: one node per

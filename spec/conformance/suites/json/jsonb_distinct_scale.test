@@ -46,7 +46,7 @@ SELECT count(DISTINCT b)::i32 FROM t
 4
 
 # UNION dedups across the arms by value.
-# cost: 292
+# cost: 276
 query T nosort
 SELECT b FROM t WHERE id <= 4 UNION SELECT b FROM t WHERE id = 9 ORDER BY b
 ----
@@ -54,13 +54,13 @@ SELECT b FROM t WHERE id <= 4 UNION SELECT b FROM t WHERE id = 9 ORDER BY b
 {"a": 2}
 
 # EXCEPT: every left row has a value-equal right row.
-# cost: 336
+# cost: 268
 query T nosort
 SELECT b FROM t WHERE id IN (1, 5, 7) EXCEPT SELECT b FROM t WHERE id IN (2, 6, 8) ORDER BY b
 ----
 
 # INTERSECT keeps the value-equal pairs (the left arm's spelling).
-# cost: 478
+# cost: 410
 query T nosort
 SELECT b FROM t WHERE id IN (1, 5, 9) INTERSECT SELECT b FROM t WHERE id IN (2, 6, 8) ORDER BY b
 ----
@@ -99,14 +99,14 @@ SELECT array_agg(DISTINCT b ORDER BY b) FROM t
 {7,"[1, 2.50]","{\"a\": 1}","{\"a\": 2}"}
 
 # A jsonb nested in a composite or an array dedups by the same structural key.
-# cost: 753
+# cost: 714
 query T nosort
 SELECT DISTINCT ROW(b, 1) FROM t WHERE id IN (1, 2, 7, 8) ORDER BY 1
 ----
 (7,1)
 ("{""a"": 1}",1)
 
-# cost: 1173
+# cost: 1134
 query T nosort
 SELECT DISTINCT ARRAY[b] FROM t WHERE id IN (1, 2, 7, 8) ORDER BY 1
 ----

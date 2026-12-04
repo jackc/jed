@@ -92,22 +92,13 @@ fn join_pushdown_miss_collapses_to_empty() {
 #[test]
 fn join_pushdown_both_sides_bounded() {
     let mut db = tables(1000);
-    // b gets filler rows 4..40 (k = -id, matching no a row; b.id = 1 admits none): each PK point
-    // descent charges an index_fetch (32, cost.md §3), so on b's three rows alone a full scan of b
-    // would beat its PK bound.
-    let filler: Vec<String> = (4..=40).map(|i| format!("({i},{})", -i)).collect();
-    db.query_outcome(&format!("INSERT INTO b VALUES {}", filler.join(",")), &[])
-        .unwrap();
     // Bounding BOTH tables by their own PK: a.id = 500 (one a row, k=500) and b.id = 1 (one b row,
-    // k=500). They join on k. Sublinear in a's size on both counts. Each side is one point descent
-    // (its page_reads + index_fetch 32 + row + filter = 35), plus the ON eval and row_produced: 72.
-    // The bound is 30 of slack plus 2 × 32 — below the ~118 a full scan of b's 40 rows would cost
-    // instead.
+    // k=500). They join on k. Sublinear in a's size on both counts.
     let q = "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.id = 500 AND b.id = 1";
     assert_eq!(ids(&mut db, q), vec![500]); // a.id projected first
     let c = cost(&mut db, q);
     assert!(
-        c <= 30 + 2 * 32,
+        c <= 30,
         "both-sides-bounded join {c} should be tiny, not ~1000"
     );
 }

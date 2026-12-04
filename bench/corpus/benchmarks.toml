@@ -4547,13 +4547,12 @@ setup_sql = [
   "INSERT INTO body_ref_picks SELECT g * 1999 FROM generate_series(1, 50) AS g"
 ]
 
-# PK point descents priced (cost.md §3 "index_fetch"): on a 12-row table an equality now estimates
-# cheaper as a full scan of its one leaf, as PostgreSQL's seq scan on a tiny table does. The flip
-# measured 20-36% slower than the point descent (benchmarks.md "Cost as a plan input follow-ons");
-# this lane tracks the TODO follow-on that prices a descent into a one-leaf tree.
+# PK point descents are priced (cost.md §3 "index_fetch"), except into a one-leaf tree: on this
+# 12-row table an equality stays a point descent. Pricing that descent flipped it to a one-leaf full
+# scan, measured 20-36% slower (benchmarks.md "Cost as a plan input follow-ons"); this lane guards it.
 [[bench]]
 name = "pk_point_tiny"
-description = "PK equality on a 12-row table; a one-leaf full scan since point descents are priced"
+description = "PK equality on a 12-row table; a point descent into its one leaf"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT v FROM tiny_pk WHERE id = $1"
@@ -4573,11 +4572,11 @@ gen = "int_uniform"
 min = 1
 max = 12
 
-# A join into a 20-row PK inner: with each probe priced as an index_fetch, 5,000 outer rows hash-join
-# the inner instead of descending its PK once per row.
+# A join into a 20-row PK inner. Its one-leaf probes charge no index_fetch, so 5,000 outer rows
+# descend its PK once per row; a hash join measured faster (TODO: price a one-leaf descent's search).
 [[bench]]
 name = "join_tiny_pk_inner"
-description = "5,000-row outer equijoined to a 20-row PK inner; a hash join since point descents are priced"
+description = "5,000-row outer equijoined to a 20-row PK inner; an index nested loop into one leaf"
 dataset = "scratch"
 kind = "query"
 sql = "SELECT count(*), max(i.v) FROM tiny_join_outer o JOIN tiny_join_inner i ON i.id = o.k"

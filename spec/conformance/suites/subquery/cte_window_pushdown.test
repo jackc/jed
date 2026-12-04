@@ -260,10 +260,9 @@ SELECT u.id, d.id, d.rn FROM u JOIN (SELECT id, k, row_number() OVER (PARTITION 
 # ---------------------------------------------------------------------------------------------------
 # Into an inlined CTE body.
 
-# A single-reference CTE is planned at its reference: the conjunct moves into the body and filters
-# t's scan (over twelve rows a full scan beats a PK point descent's index_fetch;
-# query/cte_window_pushdown_explain.test shows the moved conjunct bounding t's primary key).
-# cost: 27
+# A single-reference CTE is planned at its reference: the conjunct moves into the body and bounds t's
+# primary key.
+# cost: 5
 query III nosort
 WITH c AS (SELECT id, k, v FROM t) SELECT * FROM c WHERE c.id = 5
 ----
@@ -271,9 +270,8 @@ WITH c AS (SELECT id, k, v FROM t) SELECT * FROM c WHERE c.id = 5
 2
 NULL
 
-# The same through a join: c's conjunct moves into its body, and u's primary key is probed only for
-# its rows (an index nested loop, one index_fetch per probe).
-# cost: 157
+# The same through a join: c's conjunct moves into its body, and the hash join reads only its rows.
+# cost: 29
 query II nosort
 WITH c AS (SELECT id, k FROM t) SELECT c.id, u.w FROM c JOIN u ON c.k = u.id WHERE c.id < 5 ORDER BY c.id
 ----
@@ -287,7 +285,7 @@ NULL
 10
 
 # NOT MATERIALIZED on a single reference is the same inlined CTE.
-# cost: 27
+# cost: 5
 query III nosort
 WITH c AS NOT MATERIALIZED (SELECT id, k, v FROM t) SELECT * FROM c WHERE c.id = 5
 ----
@@ -361,7 +359,7 @@ WITH s AS (SELECT id FROM t UNION SELECT id FROM u) SELECT s.id FROM s WHERE s.i
 2
 
 # The CTE's column rename list renames the outputs the conjunct references.
-# cost: 27
+# cost: 5
 query II nosort
 WITH c(x, y) AS (SELECT id, v FROM t) SELECT c.x, c.y FROM c WHERE c.x = 9
 ----
@@ -389,7 +387,7 @@ WITH c AS (SELECT id, k, v FROM t) SELECT u.id, (SELECT count(*) FROM c WHERE c.
 1
 
 # A nested WITH in a derived table is inlined at its reference the same way.
-# cost: 28
+# cost: 6
 query II nosort
 SELECT s.id, s.v FROM (WITH c AS (SELECT id, v FROM t) SELECT id, v FROM c WHERE c.id = 7) s
 ----
@@ -467,7 +465,7 @@ WITH c AS (SELECT id, k FROM t) SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM c
 9
 
 # A single reference inside an IN subquery.
-# cost: 110
+# cost: 65
 query I rowsort
 WITH c AS (SELECT id, k FROM t) SELECT t.id FROM t WHERE t.id IN (SELECT c.id FROM c WHERE c.k = 2)
 ----
@@ -477,7 +475,7 @@ WITH c AS (SELECT id, k FROM t) SELECT t.id FROM t WHERE t.id IN (SELECT c.id FR
 8
 
 # A query CTE read only by the query primary of a data-modifying WITH is expanded; the INSERT runs.
-# cost: 54
+# cost: 10
 query II rowsort
 WITH q AS (SELECT id, v FROM t), i AS (INSERT INTO w SELECT id, v FROM t WHERE id = 1 RETURNING id) SELECT q.id, q.v FROM q WHERE q.id = 2
 ----
@@ -494,7 +492,7 @@ WITH q AS (SELECT id, v FROM t), i AS (INSERT INTO w SELECT id, v FROM q WHERE q
 0
 
 # A CTE body reading a view: the conjunct moves through the CTE into the view's body.
-# cost: 28
+# cost: 6
 query III rowsort
 WITH c AS (SELECT id, k, v FROM tv) SELECT * FROM c WHERE c.id = 4
 ----

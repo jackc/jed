@@ -180,9 +180,8 @@ fn planner_costs_are_pinned() {
     assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = NULL"), 0);
     assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = 1 AND v = 2"), 0);
     // The PK bound wins over the index (a point lookup, no second tree).
-    // page_read(1) + index_fetch(32) + 1 row + 3 operator_evals (two compares + AND) +
-    // 1 produced = 38.
-    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE id = 7 AND v = 2"), 38);
+    // page_read(1) + 1 row + 3 operator_evals (two compares + AND) + 1 produced = 6.
+    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE id = 7 AND v = 2"), 6);
     // A non-first-column equality cannot use the index: full scan.
     run(&mut db, "CREATE INDEX two ON t (w, v)");
     assert_eq!(cost(&mut db, "SELECT id FROM t WHERE v = 3"), 145); // t_v_idx still

@@ -19,8 +19,6 @@ INSERT INTO city VALUES
   (8, 'Berlin', 4, 8),
   (9, 'Bonn',   4, 9),
   (10, 'Lima',  5, 10);
--- More towns, so a key lookup beats reading the whole table.
-INSERT INTO city SELECT g, 'Town ' || g, 6, 11 FROM generate_series(11, 300) AS g;
 CREATE TABLE trip (id i32 PRIMARY KEY, city_id i32 NOT NULL);
 INSERT INTO trip VALUES
   (1, 3), (2, 1), (3, 3), (4, 4), (5, 5),
@@ -326,16 +324,17 @@ join, shown as `filter:conjuncts=N` on its node.)
 <LiveSql demo="derivedPushdown" seed={seed} query={derivedPushdown} rows={4} />
 
 A grouped subquery takes the condition too when it only compares **grouping columns**: it then decides
-which whole groups exist, so it runs before the grouping — here it bounds the `city_region` index
-under the `Aggregate`, and only one region's cities are counted. A condition on an aggregate result, or on a
+which whole groups exist, so it runs before the grouping — here it filters `city`'s scan under the
+`Aggregate` (on a larger table it could bound the `city_region` index), and only one region's cities
+are counted. A condition on an aggregate result, or on a
 `ROLLUP`/`CUBE`/`GROUPING SETS` subquery, stays outside.
 
 <LiveSql demo="groupedPushdown" seed={seed} query={groupedPushdown} rows={4} />
 
 A subquery with a window function takes the condition when every window is `PARTITION BY` the columns
 it compares: it then keeps or drops whole partitions, so each row's window value is unchanged. Here
-`r.region = 2` runs below the `Window` as a `city_region` index bound, and only region 2's cities
-are numbered. A condition on any other column — or on a window without `PARTITION BY` — stays outside,
+`r.region = 2` runs below the `Window` as a filter on `city`'s scan, and only region 2's cities are
+numbered. A condition on any other column — or on a window without `PARTITION BY` — stays outside,
 since filtering first would change the numbering.
 
 <LiveSql demo="windowPushdown" seed={seed} query={windowPushdown} rows={4} />

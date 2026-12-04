@@ -1,7 +1,7 @@
 # Two-table join top-N combined with index-nested-loop (cost.md §3): ORDER BY the forward outer PK
 # preserves the eager INL nested-loop order, while LIMIT stops opening later per-outer inner bounds.
 # A started PK/index bound is materialized completely; only later outer-row probes disappear.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.cross_join, query.qualified_column, query.table_alias, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.limit, query.offset, query.index_nested_loop, query.order_by_join_scan, query.order_by_join_inl, types.i32, null.three_valued, resource.cost_metering, query.where_pushdown, dml.insert_select, query.set_returning
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.cross_join, query.qualified_column, query.table_alias, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.limit, query.offset, query.index_nested_loop, query.order_by_join_scan, query.order_by_join_inl, types.i32, null.three_valued, resource.cost_metering, query.where_pushdown
 
 statement ok
 CREATE TABLE o (id i32 PRIMARY KEY, k i32)
@@ -15,15 +15,10 @@ INSERT INTO o VALUES (1, 2), (2, 5), (3, 9), (4, NULL), (5, 4)
 statement ok
 INSERT INTO i VALUES (2, 20), (4, 40), (5, 50)
 
-# Filler rows no o.k reaches: they make i large enough that its per-outer PK point descents (each an
-# index_fetch, cost.md §3) beat scanning i.
-statement ok
-INSERT INTO i SELECT g, NULL FROM generate_series(1000, 1100) AS g
-
 # Two hits fill the window, so the miss, NULL-empty bound, and final hit are never opened.
-# outer full scan: 1 page + 5 rows; two inner point bounds: 2 × (1 page + 1 row + 32 index_fetch);
-# two ON evaluations + two produced = 78.
-# cost: 78
+# outer full scan: 1 page + 5 rows; two inner point bounds: 2 × (1 page + 1 row);
+# two ON evaluations + two produced = 14.
+# cost: 14
 query II nosort
 SELECT o.id, i.id FROM o JOIN i ON i.id = o.k ORDER BY o.id LIMIT 2
 ----
@@ -39,9 +34,8 @@ SELECT o.id, i.id FROM o JOIN i ON i.id = o.k ORDER BY o.id LIMIT 0
 ----
 
 # OFFSET consumes the first two hits. Execution must continue through the miss (one page), the
-# NULL-empty bound (zero), and the final hit: outer 6 + inner 7 + four descents' index_fetch (128) +
-# ON 3 + produced 1 = 145.
-# cost: 145
+# NULL-empty bound (zero), and the final hit: outer 6 + inner 7 + ON 3 + produced 1 = 17.
+# cost: 17
 query II nosort
 SELECT o.id, i.id FROM o JOIN i ON i.id = o.k ORDER BY o.id LIMIT 2 OFFSET 2
 ----
@@ -49,8 +43,8 @@ SELECT o.id, i.id FROM o JOIN i ON i.id = o.k ORDER BY o.id LIMIT 2 OFFSET 2
 4
 
 # A WHERE-derived sibling bound composes with CROSS JOIN. There is no ON evaluation; the residual
-# WHERE is evaluated on the two hits: outer 6 + inner 4 + index_fetch 64 + WHERE 2 + produced 2 = 78.
-# cost: 78
+# WHERE is evaluated on the two hits: outer 6 + inner 4 + WHERE 2 + produced 2 = 14.
+# cost: 14
 query II nosort
 SELECT o.id, i.id FROM o CROSS JOIN i WHERE i.id = o.k ORDER BY o.id LIMIT 2
 ----
@@ -61,9 +55,8 @@ SELECT o.id, i.id FROM o CROSS JOIN i WHERE i.id = o.k ORDER BY o.id LIMIT 2
 
 # Pushed ON rejection: `i.v > 20` is pushed to i (planner.md §3.3) and rechecked on each of the three
 # INL hits before two survive; the residual ON is the key equality over the two. Outer 6 + inner 7 +
-# four descents' index_fetch (the miss included: 128) + three filter evals + two ON + two produced =
-# 148.
-# cost: 148
+# three filter evals + two ON + two produced = 20.
+# cost: 20
 query II nosort
 SELECT o.id, i.id FROM o JOIN i ON i.id = o.k AND i.v > 20 ORDER BY o.id LIMIT 2
 ----
@@ -73,9 +66,8 @@ SELECT o.id, i.id FROM o JOIN i ON i.id = o.k AND i.v > 20 ORDER BY o.id LIMIT 2
 4
 
 # The inner-only WHERE conjunct runs on each INL fetch (planner.md §3.2), so the rejected first hit
-# never reaches ON: outer 6 + inner 4 + index_fetch 64 + two pushed filters + one ON + one produced =
-# 78.
-# cost: 78
+# never reaches ON: outer 6 + inner 4 + two pushed filters + one ON + one produced = 14.
+# cost: 14
 query II nosort
 SELECT o.id, i.id FROM o JOIN i ON i.id = o.k WHERE i.v > 20 ORDER BY o.id LIMIT 1
 ----

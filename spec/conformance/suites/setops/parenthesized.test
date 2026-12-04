@@ -123,7 +123,7 @@ statement error 42601
 SELECT a FROM t ORDER BY a UNION SELECT a FROM u
 
 # A parenthesized WITH query is an operand, a statement, or a WITH's body.
-# cost: 15
+# cost: 11
 query I rowsort
 (WITH c AS (SELECT a FROM u) SELECT a FROM c) UNION ALL SELECT a FROM t WHERE id = 1
 ----
@@ -211,13 +211,13 @@ SELECT id FROM t WHERE a = ANY ((SELECT a FROM u) UNION (SELECT 10))
 2
 
 # A parenthesized expression around a scalar subquery stays an expression.
-# cost: 8
+# cost: 6
 query I nosort
 SELECT ((SELECT a FROM u WHERE id = 1) + 1)
 ----
 21
 
-# cost: 8
+# cost: 6
 query I nosort
 SELECT ((SELECT a FROM u WHERE id = 1)) * 2
 ----

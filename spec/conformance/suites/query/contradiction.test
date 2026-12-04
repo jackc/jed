@@ -155,7 +155,7 @@ SELECT 1 WHERE false
 ----
 
 # Each set-operation arm is its own SELECT: only the contradictory arm skips its scan.
-# cost: 10
+# cost: 4
 query I nosort
 SELECT id FROM t WHERE x > 5 AND x < 3 UNION ALL SELECT id FROM t WHERE id = 2
 ----

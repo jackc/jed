@@ -150,7 +150,7 @@ NULL
 5
 0
 
-# cost: 251
+# cost: 157
 query IIII nosort
 SELECT x, y, (SELECT count(*) FROM b WHERE b.x = a.x), (SELECT count(*) FROM b WHERE b.id = a.y) FROM a GROUP BY GROUPING SETS ((x), (y)) ORDER BY 1, 2
 ----
@@ -192,7 +192,7 @@ NULL
 0
 
 # Grouping by the primary key: every column is reachable.
-# cost: 105
+# cost: 42
 query III nosort
 SELECT id, x, (SELECT count(*) FROM b WHERE b.id = a.id AND b.x = a.y) FROM a GROUP BY id ORDER BY 1
 ----
@@ -213,7 +213,7 @@ NULL
 0
 
 # Two levels down, and the grouped column projected back by a FROM-less subquery.
-# cost: 110
+# cost: 94
 query II nosort
 SELECT x, (SELECT count(*) FROM b WHERE b.x = a.x AND EXISTS (SELECT 1 FROM b b2 WHERE b2.id = a.x)) FROM a GROUP BY x ORDER BY 1
 ----

@@ -109,6 +109,7 @@ import type {
   RowCount,
 } from "./ast.ts";
 import {
+  customParamValues,
   paramIsNull,
   paramValue,
   PLAN_MEMO_CAPACITY,
@@ -513,7 +514,7 @@ import {
   colNumSlot,
   colIsNull,
   compareBytes,
-  pointFetches,
+  isPointBound,
   unboundedBound,
 } from "./pmap.ts";
 import {
@@ -5451,19 +5452,27 @@ export class Engine {
     return result;
   }
 
-  private requiredEstimateInput(selectivity: Selectivity, target: bigint, maximum: bigint): bigint {
+  // requiredEstimateInput is the rows a filtered streaming scan expects to read to deliver target
+  // survivors (estimator.md §8.3). The survivors S are the filter applied once to the logical
+  // population and capped by the scan's maximum rows N, exactly as the Filter node's rows are. Taken
+  // as placed at random in scan order, the target-th survivor's expected position is
+  // target × (N + 1) / (S + 1), so the scan reads min(N, ceil(target × (N + 1) / (S + 1))); fewer
+  // survivors than target read every row.
+  private requiredEstimateInput(
+    selectivity: Selectivity,
+    target: bigint,
+    maximum: bigint,
+    logical: bigint,
+  ): bigint {
     target = target < 0n ? 0n : target > MAX_ESTIMATE ? MAX_ESTIMATE : target;
     maximum = maximum < 0n ? 0n : maximum > MAX_ESTIMATE ? MAX_ESTIMATE : maximum;
     if (target === 0n || maximum === 0n) return 0n;
-    if (estimateSelectivity(selectivity, maximum) < target) return maximum;
-    let lo = 0n;
-    let hi = maximum;
-    while (lo < hi) {
-      const mid = lo + (hi - lo) / 2n;
-      if (estimateSelectivity(selectivity, mid) >= target) hi = mid;
-      else lo = mid + 1n;
-    }
-    return lo;
+    let survivors = estimateSelectivity(selectivity, logical);
+    if (survivors > maximum) survivors = maximum;
+    if (survivors < target) return maximum;
+    const plusOne = (x: bigint): bigint => (x + 1n > MAX_ESTIMATE ? MAX_ESTIMATE : x + 1n);
+    const pulled = ceilEstimateMultiplyDivide(target, plusOne(maximum), plusOne(survivors));
+    return pulled < maximum ? pulled : maximum;
   }
 
   private capStreamingScanEstimate(plan: EstimatedPlan, sp: SelectPlan, requested: bigint): void {
@@ -6322,6 +6331,7 @@ export class Engine {
               this.estimatePredicateSelectivityWithStatistics(sp, sp.filter),
               target,
               plan.root.rows,
+              plan.root.logicalRows,
             );
       this.capStreamingScanEstimate(plan, sp, cap);
     }
@@ -14455,7 +14465,7 @@ export class Engine {
       }
       pages += u.pages;
       slabs += u.slabs;
-      fetches += pointFetches(b);
+      fetches += store.pointFetches(b);
     }
     return { entries, pages, slabs, fetches };
   }
@@ -27736,17 +27746,18 @@ export class Engine {
         | { kind: "deferred"; key: Uint8Array }
         | { kind: "prefetched"; row: Row | undefined }
         | null = null;
-      // fetches: a whole-key descent charges one index_fetch (cost.md §3 "index_fetch").
+      // fetches: a whole-key descent charges one index_fetch when the tree has an interior level
+      // (cost.md §3 "index_fetch").
       let su: { pages: number; slabs: number };
       let fetches = 0;
       if (point.kind === "key" && store.anySpillableTouched(sp.relMasks[0]!)) {
         const got = yield* store.getWithUnitsSteps(point.key, sp.relMasks[0]!);
         su = { pages: got.pages, slabs: got.slabs };
-        fetches = 1;
+        fetches = store.descentFetches();
         pointInput = { kind: "prefetched", row: got.row };
       } else if (point.kind === "key") {
         su = { pages: store.pointNodeCount(), slabs: 0 };
-        fetches = 1;
+        fetches = store.descentFetches();
         pointInput = { kind: "deferred", key: point.key };
       } else if (point.kind === "empty") {
         su = { pages: 0, slabs: 0 };
@@ -27755,7 +27766,7 @@ export class Engine {
         su = { pages: 0, slabs: 0 };
       } else {
         su = yield* store.overlapScanUnitsSteps(keyB, sp.relMasks[0]!);
-        fetches = pointFetches(keyB);
+        fetches = store.pointFetches(keyB);
       }
       const meter = snap.session.newMeter();
       meter.accrued = subqueryCost; // the folded constant cost (lifetime already charged)
@@ -28101,7 +28112,7 @@ export class Engine {
         meter.charge(
           COSTS.pageRead * BigInt(su.pages) +
             COSTS.valueDecompress * BigInt(su.slabs) +
-            COSTS.indexFetch * BigInt(pointFetches(bound)),
+            COSTS.indexFetch * BigInt(store.pointFetches(bound)),
         );
         if (!canPull) return false;
         if (ra !== null) {
@@ -28394,7 +28405,7 @@ export class Engine {
     const su = empty
       ? { pages: 0, slabs: 0 }
       : yield* store.overlapScanUnitsSteps(bound, plan.relMasks[0]!);
-    const fetches = empty ? 0 : pointFetches(bound);
+    const fetches = empty ? 0 : store.pointFetches(bound);
     meter.charge(
       COSTS.pageRead * BigInt(su.pages) +
         COSTS.valueDecompress * BigInt(su.slabs) +
@@ -28595,7 +28606,7 @@ export class Engine {
     const su = empty
       ? { pages: 0, slabs: 0 }
       : yield* store.overlapScanUnitsSteps(bound, plan.relMasks[0]!);
-    const fetches = empty ? 0 : pointFetches(bound);
+    const fetches = empty ? 0 : store.pointFetches(bound);
     meter.charge(
       COSTS.pageRead * BigInt(su.pages) +
         COSTS.valueDecompress * BigInt(su.slabs) +
@@ -29514,7 +29525,7 @@ export class Engine {
         rows = u.entries.map((e) => e.row);
         nodeCount = u.pages;
         slabs = u.slabs;
-        fetches = pointFetches(b); // a whole-key point is a PK point descent (cost.md §3)
+        fetches = store.pointFetches(b); // a whole-key point is a PK point descent (cost.md §3)
       }
     } else if (relBound !== null && relBound.kind === "pkSet") {
       // Merged PK point-set (cost.md §3 "OR / IN-list"): a union of point probes over the distinct
@@ -29795,7 +29806,7 @@ export class Engine {
       else b = bb;
     }
     // A PK point bound is a point descent: one index_fetch with the block (cost.md §3).
-    const fetchCost = doScan ? COSTS.indexFetch * BigInt(pointFetches(b)) : 0n;
+    const fetchCost = doScan ? COSTS.indexFetch * BigInt(store.pointFetches(b)) : 0n;
     const span =
       plan.filter === null ? null : compileLaneFilter(plan.filter, store.columnTypes(), mask, env);
     const scratch = new ScratchRow(mask.length);
@@ -30178,7 +30189,7 @@ export class Engine {
       else b = bb;
     }
     // A PK point bound is a point descent: one index_fetch with the block (cost.md §3).
-    const fetchCost = doScan ? COSTS.indexFetch * BigInt(pointFetches(b)) : 0n;
+    const fetchCost = doScan ? COSTS.indexFetch * BigInt(store.pointFetches(b)) : 0n;
 
     const grouped = gset.keyCols.length === 1;
     const keyCol = grouped ? gset.keyCols[0]! : 0;
@@ -31169,7 +31180,7 @@ export class Engine {
           meter.charge(
             COSTS.valueDecompress * BigInt(units.slabs) +
               COSTS.pageRead * BigInt(units.pages) +
-              COSTS.indexFetch * BigInt(pointFetches(bound)),
+              COSTS.indexFetch * BigInt(store.pointFetches(bound)),
           );
           // Walk the bound a leaf at a time reading only the touched columns, each resolved
           // straight from its leaf (the columnar lanes' walk, packed-leaf.md §11 Track A5): an
@@ -35820,10 +35831,25 @@ function estimatorPredicateSelectivity(expr: RExpr | null): Selectivity {
       if (expr.list.some((v) => v.kind === "null")) return { kind: "zero" };
       return notSelectivity(estimatorEqualityDisjunction(elems));
     }
+    // An uncorrelated membership subquery before the uncorrelated pass marks it: values unknown.
+    case "subquery":
+      if (queryPlanReferencesOuter(expr.plan, 0)) return selectivityClass(ACCESS_UNSUPPORTED);
+      return estimatorUnknownMembershipSelectivity(expr, expr);
     // A bound-capable `x IN (SELECT ...)` that already ran reads as the folded list would.
     case "initPlan": {
       const list = initInList(expr.slot);
-      if (list === null) return selectivityClass(ACCESS_UNSUPPORTED);
+      // Not run yet: its values are unknown, so it reads as `= ANY` / `<> ALL` over
+      // DEFAULT_ARRAY_ELEMENTS entries of unknown value — the point-source rule its key-set access
+      // path uses (estimator.md §7).
+      if (list === null)
+        return estimatorUnknownMembershipSelectivity(expr, {
+          subKind: expr.slot.subKind,
+          op: expr.slot.op,
+          all: expr.slot.all,
+          lhs: expr.lhs,
+          rowValued: expr.slot.rowValued,
+          negated: expr.slot.negated,
+        });
       const elems = list.map((v) => valueToRExpr(v));
       if (!expr.slot.negated) return estimatorEqualityDisjunction(elems);
       if (list.some((v) => v.kind === "null")) return { kind: "zero" };
@@ -35832,6 +35858,31 @@ function estimatorPredicateSelectivity(expr: RExpr | null): Selectivity {
     default:
       return selectivityClass(ACCESS_UNSUPPORTED);
   }
+}
+
+// estimatorUnknownMembershipSelectivity estimates an uncorrelated `x [NOT] IN (SELECT …)` or
+// `x = ANY(SELECT …)` whose values are not known yet (not run): `= ANY` / `<> ALL` over
+// DEFAULT_ARRAY_ELEMENTS entries of unknown value — the point-source rule its key-set access path
+// uses (estimator.md §7). Any other subquery form stays opaque.
+function estimatorUnknownMembershipSelectivity(
+  expr: RExpr,
+  form: {
+    subKind: SubqueryKind;
+    op?: BinaryOp;
+    all?: boolean;
+    lhs: RExpr | null;
+    rowValued: boolean;
+    negated: boolean;
+  },
+): Selectivity {
+  const membership =
+    form.subKind === "in" || (form.subKind === "quantified" && form.op === "eq" && !form.all);
+  if (!membership || form.lhs === null || form.rowValued)
+    return selectivityClass(ACCESS_UNSUPPORTED);
+  const elems: RExpr[] = [];
+  for (let i = 0; i < DEFAULT_ARRAY_ELEMENTS; i++) elems.push(expr);
+  if (form.negated) return notSelectivity(estimatorEqualityDisjunction(elems));
+  return estimatorEqualityDisjunction(elems);
 }
 
 // estimatorEqualityDisjunction is §7.1's OR of one equality per estimator element; a NULL element
@@ -36412,12 +36463,91 @@ function estimatorIntervalSelectivity(
   return clip.length === 0 ? result : andSelectivity(result, estimatorRangeTerms(clip, keyType));
 }
 
+// readableKeySetPoints counts a PK interval set's point intervals as execution builds them
+// (estimator.md §8.1): when every source of the set is plan-time readable, its canonical intervals
+// are built exactly as execution builds them — deduplicated, clipped, and adjacent fixed-width
+// points merged into ranges — and each remaining whole-key point is one descent. null when any
+// source is unreadable (a correlated column, an unbound parameter, an unfolded subquery).
+function readableKeySetPoints(ks: PkKeySet): bigint | null {
+  const intervals = readableKeySetIntervals(ks);
+  if (intervals === null) return null;
+  let count = 0n;
+  for (const b of intervals) {
+    if (isPointBound(b)) count++;
+  }
+  return count;
+}
+
+// readableKeySetIntervals is a PK interval set's canonical intervals built at plan time, exactly as
+// execution builds them, when every source of the set is readable (estimatorSourceReadable); null
+// otherwise.
+function readableKeySetIntervals(ks: PkKeySet): KeyBound[] | null {
+  const seen = { param: false };
+  const readable = (terms: BoundTerm[], specs: IntervalSpec[] | null): boolean => {
+    for (const t of terms) {
+      if (!estimatorSourceReadable(t.src, seen)) return false;
+    }
+    if (specs === null) return true;
+    for (const spec of specs) {
+      for (const t of spec.terms) {
+        if (!estimatorSourceReadable(t.src, seen)) return false;
+      }
+      if (spec.array !== undefined && !estimatorSourceReadable(spec.array, seen)) return false;
+    }
+    return true;
+  };
+  if (!readable(ks.clip, ks.specs)) return null;
+  if (ks.tuple !== undefined) {
+    for (const m of ks.tuple) {
+      if (!readable(m.clip, m.specs)) return null;
+    }
+  }
+  // A parameter read above went through paramValue, which returned a value only in a custom frame.
+  const params = seen.param ? (customParamValues() ?? []) : [];
+  return pkKeySetIntervals(ks, params, [], []);
+}
+
+// estimatorSourceReadable reports whether a key-set source's value is known at plan time: a literal,
+// a parameter whose bound value a custom frame supplies (recorded in seen.param), a folded
+// membership subquery's values, or an ARRAY[…] of readable elements.
+function estimatorSourceReadable(src: RExpr, seen: { param: boolean }): boolean {
+  switch (src.kind) {
+    case "param":
+      // estimatorValue reads the value through paramValue, which records a probe frame's read.
+      if (estimatorValue(src) === null) return false;
+      seen.param = true;
+      return true;
+    case "quantified":
+      return estimatorSourceReadable(src.array, seen);
+    case "inValues":
+      return true;
+    case "initPlan":
+      return src.slot.result !== null;
+    case "array":
+      if (src.nested) return false;
+      for (const elem of src.elements) {
+        if (!estimatorSourceReadable(elem, seen)) return false;
+      }
+      return true;
+  }
+  return estimatorLiteral(src);
+}
+
 // pkPointProbes is a PK candidate's estimated point descents (cost.md §3 "index_fetch", estimator.md
-// §8.1): 1 for a whole-key equality bound; for an interval set, its structurally non-empty
-// pure-equality disjuncts (a single-column key) or, for a composite tuple set consuming every member
-// as a point member, the product of the member counts. Any other candidate makes none.
-function pkPointProbes(bound: ScanBound | null): bigint {
+// §8.1). None when the table's root is its only leaf. Otherwise 1 for a whole-key equality bound;
+// for an interval set whose sources are all readable, its point intervals as execution builds them;
+// else its structurally non-empty pure-equality disjuncts (a single-column key) or, for a composite
+// tuple set consuming every member as a point member, the product of the member counts. Any other
+// candidate makes none.
+function pkPointProbes(candidate: ScanCandidate, tableHeight: bigint): bigint {
+  // A descent into a tree whose root is its only leaf charges no index_fetch (cost.md §3).
+  if (tableHeight < 2n) return 0n;
+  const bound = candidate.bound;
   if (bound === null) return 0n;
+  if (candidate.identity.kind === "pk_interval" && bound.kind === "pkSet") {
+    const count = readableKeySetPoints(bound.pkSet);
+    if (count !== null) return count;
+  }
   if (bound.kind === "pk") {
     const pk = bound.pk;
     if (pk.eqCols.length !== pk.memberCount || pk.range !== null) return 0n;
@@ -37153,6 +37283,23 @@ function estimatorClampPages(rows: bigint, nodes: bigint, height: bigint): bigin
   return rows < height ? height : rows > nodes ? nodes : rows;
 }
 
+// candidateProvablyEmpty reports that a candidate's access predicate selects no row before any
+// statistic (estimator.md §9.1): its structural selectivity is zero (a contradiction, a NULL or
+// out-of-range equality), or it is a PK interval set whose readable sources build no interval. Such a
+// candidate reads nothing at run time.
+export function candidateProvablyEmpty(candidate: ScanCandidate, rel: ScopeRel): boolean {
+  if (candidate.identity.kind === "full") return false;
+  if (
+    candidate.identity.kind === "pk_interval" &&
+    candidate.bound !== null &&
+    candidate.bound.kind === "pkSet"
+  ) {
+    const intervals = readableKeySetIntervals(candidate.bound.pkSet);
+    if (intervals !== null && intervals.length === 0) return true;
+  }
+  return estimatorCandidateSelectivity(candidate, rel).kind === "zero";
+}
+
 export function estimateScanCandidates(
   candidates: ScanCandidate[],
   rel: ScopeRel,
@@ -37203,7 +37350,7 @@ export function estimateScanCandidates(
       accessWork = term.entries;
       accessPages = term.pages;
     }
-    return estimateCandidate({
+    const estimate = estimateCandidate({
       kind: candidate.identity.kind,
       indexName: candidate.identity.indexName,
       scanRows,
@@ -37212,9 +37359,11 @@ export function estimateScanCandidates(
       tableHeight,
       filterNodes,
       accessWork,
-      pointProbes: pkPointProbes(candidate.bound),
+      pointProbes: pkPointProbes(candidate, tableHeight),
       producesRows,
     });
+    estimate.empty = candidateProvablyEmpty(candidate, rel);
+    return estimate;
   });
 }
 
@@ -37280,7 +37429,14 @@ export function selectCostedScanCandidate(
   if (candidates.length === 0 || candidates.length !== estimates.length) return legacy;
   let winner = -1;
   for (let i = 0; i < candidates.length; i++) {
-    if (winner === -1 || estimates[i]!.cost < estimates[winner]!.cost) winner = i;
+    if (
+      winner === -1 ||
+      estimates[i]!.cost < estimates[winner]!.cost ||
+      (estimates[i]!.cost === estimates[winner]!.cost &&
+        estimates[i]!.empty &&
+        !estimates[winner]!.empty)
+    )
+      winner = i;
   }
   return winner === -1 ? legacy : candidates[winner]!.bound;
 }
@@ -42467,7 +42623,7 @@ export function* scanEntriesSteps(
     if (b === null) return { entries: null, overlap: 0, slabs: 0, fetches: 0 };
     const u = yield* store.rangeScanWithUnitsSteps(b, mask);
     // A whole-key point bound is a PK point descent: one index_fetch (cost.md §3).
-    return { entries: u.entries, overlap: u.pages, slabs: u.slabs, fetches: pointFetches(b) };
+    return { entries: u.entries, overlap: u.pages, slabs: u.slabs, fetches: store.pointFetches(b) };
   }
   const u = yield* store.scanWithUnitsSteps(mask);
   return { entries: u.entries, overlap: u.pages, slabs: u.slabs, fetches: 0 };

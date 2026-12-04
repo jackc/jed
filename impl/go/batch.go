@@ -499,7 +499,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	// A PK point bound is a point descent: one index_fetch with the block (cost.md §3).
 	var fetchCost int64
 	if scan {
-		fetchCost = costs.IndexFetch * int64(b.pointFetches())
+		fetchCost = costs.IndexFetch * int64(store.pointFetches(b))
 	}
 
 	grouped := len(gset.keyCols) == 1
@@ -971,7 +971,7 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 	// A PK point bound is a point descent: one index_fetch with the block (cost.md §3).
 	var fetchCost int64
 	if scan {
-		fetchCost = costs.IndexFetch * int64(b.pointFetches())
+		fetchCost = costs.IndexFetch * int64(store.pointFetches(b))
 	}
 	var span *laneFilter
 	if plan.filter != nil {

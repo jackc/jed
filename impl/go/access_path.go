@@ -911,7 +911,8 @@ func selectCostedScanCandidate(candidates []scanCandidate, estimates []candidate
 	}
 	winner := -1
 	for i := range candidates {
-		if winner == -1 || estimates[i].cost < estimates[winner].cost {
+		if winner == -1 || estimates[i].cost < estimates[winner].cost ||
+			(estimates[i].cost == estimates[winner].cost && estimates[i].empty && !estimates[winner].empty) {
 			winner = i
 		}
 	}
@@ -2848,7 +2849,7 @@ func (db *engine) pkKeySetRows(store *tableStore, ks *pkKeySetPlan, params []Val
 		entries = append(entries, es...)
 		pages += p
 		slabs += sl
-		fetches += b.pointFetches() // a point interval is a PK point descent (cost.md §3)
+		fetches += store.pointFetches(b) // a point interval is a PK point descent (cost.md §3)
 	}
 	return entries, pages, slabs, fetches, nil
 }
@@ -2962,7 +2963,7 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 			return mutationScanBatch{empty: true}, nil
 		}
 		entries, pages, slabs, err := store.RangeScanWithUnits(kb, mask)
-		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: kb.pointFetches()}, err
+		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: store.pointFetches(kb)}, err
 	}
 	if b.index != nil {
 		entries, pages, slabs, fetches, err := db.indexBoundEntries(tableName, b.index, params, env.outer, mask, nil)

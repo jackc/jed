@@ -23,6 +23,7 @@ import type {
 } from "./executor.ts";
 import {
   SCAN_CANDIDATE_KINDS,
+  candidateProvablyEmpty,
   compareName,
   collectTouched,
   detectINLBound,
@@ -311,6 +312,7 @@ function ruleScanBounds(plan: SelectPlan, rels: ScopeRel[], snap: Snapshot, eng:
 type SingleRelationPipelineCandidate = {
   identity: ScanCandidateIdentity;
   bound: ScanBound | null;
+  empty: boolean; // the access predicate structurally selects no row (candidateProvablyEmpty)
   pkOrdered: boolean;
   pkReverse: boolean;
   indexOrder: IndexOrder | null;
@@ -370,6 +372,7 @@ function ruleCostedSingleRelationPipeline(
     return {
       identity: candidate.identity,
       bound: candidate.bound,
+      empty: candidateProvablyEmpty(candidate, rel),
       pkOrdered: storageOrder && pkDir !== null,
       pkReverse: storageOrder && (pkDir?.reverse ?? false),
       indexOrder,
@@ -385,6 +388,7 @@ function ruleCostedSingleRelationPipeline(
     pipelines.push({
       identity,
       bound: null,
+      empty: false,
       pkOrdered: false,
       pkReverse: false,
       indexOrder,
@@ -413,7 +417,12 @@ function ruleCostedSingleRelationPipeline(
       },
     };
     const cost = eng.estimateSelectPlanCost(trial);
-    if (winner === null || cost < winnerCost) {
+    // An exact tie goes to a provably empty access path, which reads nothing (estimator.md §9.1).
+    if (
+      winner === null ||
+      cost < winnerCost ||
+      (cost === winnerCost && candidate.empty && !winner.empty)
+    ) {
       winner = candidate;
       winnerCost = cost;
     }

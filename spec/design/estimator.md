@@ -331,7 +331,11 @@ Let `N` be a base relation's exact row count.
   to the `x = ANY(A)` estimate, except that a NULL array, or a NULL element among `A`'s estimator
   elements, proves zero true rows. An empty array keeps every row.
 - A folded uncorrelated `x [NOT] IN (SELECT ...)` (its value list, known after folding): the
-  `= ANY` / `<> ALL` rule over the list's values as literals.
+  `= ANY` / `<> ALL` rule over the list's values as literals. Before the subquery runs — at plan
+  time, and in EXPLAIN, which never runs it — an uncorrelated `x [NOT] IN (SELECT ...)` or
+  `x = ANY (SELECT ...)` has `default_array_elements` entries of unknown value, the same stand-in
+  its key-set point source uses above, so the WHERE and the access path it bounds agree. A correlated
+  membership subquery, a row-valued one, and every other subquery form keep `opaque`.
 - Other `ALL` forms, other operators, and other array operands keep `opaque`.
 - `<>`: `N - equality_rows`.
 - One-sided `<`, `<=`, `>`, or `>=`: `scale_ceil(N, inequality)`.
@@ -468,15 +472,21 @@ weight; the owning base unit still counts the operation. Runtime metering remain
   candidate's fetched rows: its scan rows, capped by a streaming `OFFSET + LIMIT` prefix exactly as
   its `storage_row_read` is; an order-only B-tree walk fetches one row per row it reads.
 - A PK candidate estimates one `index_fetch` per point descent it will make ([cost.md](cost.md) §3
-  "`index_fetch`"), with no extra `page_read` (the descent's pages are its bound's pages): `1` for a
-  whole-key equality bound that is not structurally impossible; for a single-column interval set,
-  the number of its estimator disjuncts (§7, an array expanded to its elements) that are non-empty
-  and made only of equalities; for a composite tuple set, the product of the member counts when the
-  member walk below consumes every PK member as a point member, else `0`. Any other PK bound — a
+  "`index_fetch`"), with no extra `page_read` (the descent's pages are its bound's pages). A table
+  whose tree is one leaf (`table_height` below 2) estimates none, as it charges none. Otherwise: `1`
+  for a whole-key equality bound that is not structurally impossible. For an interval set every one
+  of whose sources is readable at plan time — each equality, comparison and array operand of its
+  disjuncts, members and clips is a literal, a parameter read in its custom plan (§6.1), a folded
+  membership subquery's values, or an `ARRAY[…]` of those — the count is exact: the set's canonical
+  intervals are built exactly as execution builds them (de-duplicated, clipped, adjacent fixed-width
+  points merged into ranges) and each whole-key point interval left is one descent, so
+  `id IN (1, 2, 3)` estimates none. For any other single-column interval set, the count is the
+  number of its estimator disjuncts (§7, an array expanded to its elements) that are non-empty and
+  made only of equalities; for any other composite tuple set, the product of the member counts when
+  the member walk below consumes every PK member as a point member, else `0`. Any other PK bound — a
   range, a composite prefix, a disjunct mixing an equality with a range comparison — estimates none.
   A streaming PK interval set under an `OFFSET + LIMIT` prefix caps this count at the capped
-  `storage_row_read`, as it starts only the intervals the prefix needs. The count is structural:
-  adjacent fixed-width points that execution merges into one range still estimate one descent each.
+  `storage_row_read`, as it starts only the intervals the prefix needs.
 - `storage_row_read` equals the candidate rows fetched from table storage, before residual filter.
 - Overflow-chain `page_read` and `value_decompress` are zero until persisted size statistics exist;
   planning never scans leaves to discover them.
@@ -583,7 +593,19 @@ tree has no separate Project node. A lone Scan/Result is outermost when no wrapp
 
 LIMIT/ordered-stream short-circuit is a physical-plan property: eligible single-relation scans and
 backward-safe window top-N plans reduce their child scan to the rows/pages expected to be pulled,
-not an eagerly estimated full input sliced only at the Limit node. An unbounded secondary-index
+not an eagerly estimated full input sliced only at the Limit node. With `T = OFFSET + LIMIT`, an
+unfiltered stream pulls `T` rows. A filtered one pulls `min(N, ceil(T * (N + 1) / (S + 1)))`, where
+`N` is the rows its access path delivers and `S` its survivors: the WHERE applied once to the logical
+population and capped by `N`, exactly as the Filter node's rows are. That is the expected position of
+the `T`-th of `S` survivors placed at random among `N` rows; `S < T` pulls all `N`, and the
+multiply/divide is exact (each `+ 1` saturating). Survivors are a count over the whole input, not a
+fraction re-applied to a prefix: a selectivity whose estimate does not scale with its input — a
+unique-key equality's one row — would otherwise claim the first rows read all survive. The model
+departs from PostgreSQL's LIMIT fraction `T / S` of a path's cost and from §8.2's join prefix
+`T * L / J` only for a few survivors: PostgreSQL clamps a row estimate to at least one, so a
+`LIMIT 1` over one estimated survivor prices the whole scan, while the order statistic prices half of
+it, which keeps a PK-ordered `LIMIT 1` scan ahead of an index whose survivors the default
+selectivity undercounts (`query/index_scan.test`). An unbounded secondary-index
 order prices the expected index prefix plus table point fetches. Bound index/GiST/GIN paths retain
 their conservative structural descent and reduce admitted table fetches. A join-PK-ordered
 stream applies §8.2's deterministic final-step prefix model while retaining its complete left
@@ -736,8 +758,11 @@ The resulting rule is deterministic:
 2. compose each access path with its one canonical natural-order property;
 3. add any missing eligible order-only B-tree identities;
 4. estimate every complete pipeline through its final LIMIT/OFFSET; and
-5. choose minimum cumulative cost, retaining the first candidate on an exact cost tie because the
-   candidate list is already in §9 order.
+5. choose minimum cumulative cost. On an exact cost tie a **provably empty** candidate wins over
+   one that is not — its access predicate's structural selectivity is zero (a contradiction, a NULL
+   or out-of-range equality), or it is a PK interval set whose readable sources (§8.1) build no
+   interval — since it reads nothing at run time while a range estimated at zero rows still
+   descends. Otherwise the first candidate wins, because the candidate list is already in §9 order.
 
 UPDATE and DELETE use §9.3.
 
@@ -795,8 +820,8 @@ is the single-relation rule without composition:
 2. estimate each with §8.1's base-candidate rule and no `row_produced` — the selected Scan's access
    work plus the complete WHERE evaluated once per scan row — against the visible snapshot the
    mutation scan reads (under a writable-CTE read pin, the pre-statement state); and
-3. choose the minimum cost, retaining the first candidate on an exact tie because the inventory is
-   already in §9 order.
+3. choose the minimum cost; on an exact tie a provably empty candidate (§9.1) wins, else the first
+   candidate, because the inventory is already in §9 order.
 
 The former fixed precedence — PK before any B-tree, GIN before GiST, a clipped interval set over
 its contiguous bound — no longer applies to mutations; it survives only for SELECT's staged

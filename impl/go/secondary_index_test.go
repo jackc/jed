@@ -188,9 +188,9 @@ func TestIndexPlannerCostsArePinned(t *testing.T) {
 	if got := siIds(t, db, "SELECT id FROM t WHERE v = 3 ORDER BY id"); !slices.Equal(got, []int64{3, 8, 13, 18}) {
 		t.Fatalf("ids = %v", got)
 	}
-	pin("SELECT id FROM t WHERE v = NULL", 0)          // 3VL-empty
-	pin("SELECT id FROM t WHERE v = 1 AND v = 2", 0)   // contradiction
-	pin("SELECT id FROM t WHERE id = 7 AND v = 2", 38) // the PK bound wins: 6 + one index_fetch (32)
+	pin("SELECT id FROM t WHERE v = NULL", 0)         // 3VL-empty
+	pin("SELECT id FROM t WHERE v = 1 AND v = 2", 0)  // contradiction
+	pin("SELECT id FROM t WHERE id = 7 AND v = 2", 6) // the PK bound wins
 	siRun(t, db, "CREATE INDEX two ON t (w, v)")
 	pin("SELECT id FROM t WHERE v = 3", 145) // t_v_idx still serves v
 	siRun(t, db, "DROP INDEX t_v_idx")

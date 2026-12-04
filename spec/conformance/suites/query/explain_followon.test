@@ -1,7 +1,7 @@
 # EXPLAIN follow-on surface: parenthesized boolean options, canonical verbose expressions, exact
 # float literal text, lane classification, per-node ANALYZE costs, DML touched sets, and writable
 # WITH plans. This is jed-owned deterministic output (spec/design/explain.md).
-# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.sequence, dml.insert, dml.insert_multi_row, dml.insert_select, query.set_returning, dml.update, dml.returning, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.limit, query.order_by, query.order_by_pk_scan, query.order_by_index_scan, query.order_by_join_inl, query.order_by_topk, query.window, query.window_ranking, query.cte, query.cte_data_modifying, query.union, query.explain, query.explain_analyze, query.aggregates, query.subquery_scalar, query.derived_table, query.join_inner, query.qualified_column, query.hash_join, dml.explain, expr.arithmetic, expr.json_query_fns, expr.json_behavior_default, func.sequence, func.array, func.jsonb_path, types.i32, types.i64, types.f64, types.bytea, types.jsonb, types.json, types.jsonpath, expr.jsonpath_match, expr.jsonpath_arith, expr.jsonpath_vars, expr.text_concat, expr.nullif, types.decimal, resource.cost_metering
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.sequence, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.returning, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.limit, query.order_by, query.order_by_pk_scan, query.order_by_index_scan, query.order_by_join_inl, query.order_by_topk, query.window, query.window_ranking, query.cte, query.cte_data_modifying, query.union, query.explain, query.explain_analyze, query.aggregates, query.subquery_scalar, query.derived_table, query.join_inner, query.qualified_column, query.hash_join, dml.explain, expr.arithmetic, expr.json_query_fns, expr.json_behavior_default, func.sequence, func.array, func.jsonb_path, types.i32, types.i64, types.f64, types.bytea, types.jsonb, types.json, types.jsonpath, expr.jsonpath_match, expr.jsonpath_arith, expr.jsonpath_vars, expr.text_concat, expr.nullif, types.decimal, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v i32)
@@ -19,7 +19,7 @@ Filter
 conjuncts=1
 1
 Scan t
-Full scan; touched=2
+PK bound: id = 1; touched=2
 
 # VERBOSE replaces predicate counts with a fully parenthesized resolved-expression spelling and
 # appends the projection list to the outermost SELECT node. LANE is statement-wide.
@@ -33,7 +33,7 @@ filter=((#0 = 1) and (#1 > 0)); output=[(#1 + 1)]
 streaming
 1
 Scan t
-Full scan; touched=2
+PK bound: id = 1; touched=2
 streaming
 
 # The verbose printer covers resolved control-flow and function nodes, not only binary predicates.
@@ -159,7 +159,7 @@ conjuncts=1
 buffered
 4
 Scan t
-Full scan; touched=2
+PK bound: id = 1; touched=2
 buffered
 1
 CTE Scan u
@@ -193,12 +193,12 @@ EXPLAIN (ANALYZE, COSTS FALSE) WITH unused AS (SELECT v FROM t) SELECT v FROM t 
 ----
 0
 Analyze
-cost=6 rows=1
-6
+cost=4 rows=1
+4
 1
 WITH
 ctes=1
-6
+4
 2
 CTE unused
 inlined
@@ -210,25 +210,25 @@ Full scan; touched=1
 2
 Filter
 conjuncts=1
-6
+4
 3
 Scan t
-Full scan; touched=2
-3
+PK bound: id = 1; touched=2
+2
 
 # A derived query is a separate actual-cost frame. When both frames scan the same table, the outer
-# and inner scans keep their structural identities despite sharing the `Scan t` label.
+# full scan and inner point scan keep their structural identities despite sharing the `Scan t` label.
 query ITTI nosort
 EXPLAIN (ANALYZE, COSTS FALSE) SELECT o.id FROM t o JOIN (SELECT id FROM t WHERE id = 1) d ON o.id = d.id
 ----
 0
 Analyze
-cost=31 rows=1
-31
+cost=29 rows=1
+29
 1
 Hash Join
 inner; keys=1; on:conjuncts=1
-31
+29
 2
 Scan t
 Full scan; touched=1
@@ -236,15 +236,15 @@ Full scan; touched=1
 2
 Subquery d
 -
-6
+4
 3
 Filter
 conjuncts=1
-6
+4
 4
 Scan t
-Full scan; touched=1
-3
+PK bound: id = 1; touched=1
+2
 
 # An uncorrelated predicate subquery folds before the visible SELECT runs. Its hidden work belongs
 # to the inclusive Filter checkpoint (and parents), while the visible table scan remains scan-only.
@@ -319,16 +319,16 @@ EXPLAIN (ANALYZE ON, COSTS FALSE) SELECT v FROM t WHERE id = 1
 ----
 0
 Analyze
-cost=6 rows=1
-6
+cost=4 rows=1
+4
 1
 Filter
 conjuncts=1
-6
+4
 2
 Scan t
-Full scan; touched=2
-3
+PK bound: id = 1; touched=2
+2
 
 # Inclusive checkpoints cover the complete pipeline: scan, residual filter, expression sort key,
 # and output-emitting Limit root.
@@ -337,36 +337,32 @@ EXPLAIN (ANALYZE, COSTS FALSE) SELECT v + 1 FROM t WHERE id = 1 ORDER BY v + 1 L
 ----
 0
 Analyze
-cost=8 rows=1
-8
+cost=6 rows=1
+6
 1
 Limit
 limit=1
-8
+6
 2
 Sort
 keys=1, top-k=1
-6
+4
 3
 Filter
 conjuncts=1
-5
+3
 4
 Scan t
-Full scan; touched=2
-3
+PK bound: id = 1; touched=2
+2
 
-# Float constants render as PostgreSQL's float8out text (float.md §9) in the expression and in the
-# compact PK bound, the same in every core. Filler keys no predicate admits make the point descent
-# cheaper than a full scan (cost.md §3 "index_fetch").
+# Float constants render as PostgreSQL's float8out text (float.md §9) in both the expression and
+# the compact bound, the same in every core.
 statement ok
 CREATE TABLE f (x f64 PRIMARY KEY)
 
 statement ok
 INSERT INTO f VALUES (1.25)
-
-statement ok
-INSERT INTO f SELECT CAST(g AS f64) FROM generate_series(1001, 1100) g
 
 # names: depth, node, detail
 query ITT nosort
@@ -403,7 +399,7 @@ Filter
 conjuncts=1
 2
 Scan t
-Full scan; touched=2
+PK bound: id = 1; touched=2
 
 query ITT nosort
 EXPLAIN (COSTS FALSE) DELETE FROM t WHERE id = 2 RETURNING v
@@ -416,7 +412,7 @@ Filter
 conjuncts=1
 2
 Scan t
-Full scan; touched=2
+PK bound: id = 2; touched=2
 
 # A writable CTE is rendered without running it. Data-modifying CTEs are always materialized, and
 # their mutation subtree appears at the definition site before the primary query.
@@ -437,7 +433,7 @@ Filter
 conjuncts=1
 4
 Scan t
-Full scan; touched=2
+PK bound: id = 1; touched=2
 1
 CTE Scan u
 -
@@ -461,7 +457,7 @@ Filter
 conjuncts=1
 3
 Scan t
-Full scan; touched=2
+PK bound: id = 1; touched=2
 1
 CTE i
 materialized
@@ -498,7 +494,7 @@ Filter
 conjuncts=1
 4
 Scan t
-Full scan; touched=2
+PK bound: id = 1; touched=2
 1
 Delete t
 -
@@ -507,7 +503,7 @@ Filter
 conjuncts=1
 3
 Scan t
-Full scan; touched=1
+PK bound: id = 2; touched=1
 
 # Plain EXPLAIN did not run either update.
 query II rowsort
@@ -552,7 +548,7 @@ Index bound: using ai_v_idx; touched=2
 
 # The specialized ordered lanes expose the same execution-derived checkpoints: an index-ordered
 # scan that rejects two candidates, a streaming external/top-k sort, a windowed PK prefix, and an
-# ordered nested-loop join. These values deliberately differ by stage, preventing a fallback
+# ordered index-nested-loop join. These values deliberately differ by stage, preventing a fallback
 # to the root total or the estimate stream.
 statement ok
 CREATE TABLE io (id i32 PRIMARY KEY, v i32, w i32)
@@ -565,9 +561,14 @@ INSERT INTO io VALUES (1, 1, 0), (2, 2, 0), (3, 3, 1)
 
 # Filler rows with NULL v sort after every real key, so the LIMIT 1 ordered walk below stops at id 3
 # before reaching them; they make the table large enough that the index-ordered prefix's point
-# fetches beat sorting the whole table (cost.md §3 "index_fetch").
+# fetches beat sorting the whole table (cost.md §3 "index_fetch"). Their w = 1 and the statistics
+# let the estimate see that nearly every row survives `w = 1`, so the walk is priced as a short
+# prefix (estimator.md §8.3); the default equality selectivity would price it as every row's fetch.
 statement ok
-INSERT INTO io SELECT g, NULL, 0 FROM generate_series(1001, 1100) g
+INSERT INTO io SELECT g, NULL, 1 FROM generate_series(1001, 1100) g
+
+statement ok
+ANALYZE io
 
 query ITTI nosort
 EXPLAIN (ANALYZE, COSTS FALSE) SELECT id FROM io WHERE w = 1 ORDER BY v LIMIT 1
@@ -644,46 +645,46 @@ EXPLAIN (ANALYZE, COSTS FALSE) SELECT a.id FROM t a JOIN t b ON a.id = b.id ORDE
 ----
 0
 Analyze
-cost=8 rows=1
-8
+cost=7 rows=1
+7
 1
 Limit
 limit=1
-8
+7
 2
 Nested Loop
 inner; on:conjuncts=1; ordered: join pk ordered
-7
+6
 3
 Scan t
 Full scan; touched=1
 3
 3
 Scan t
-Full scan; touched=1
-3
+Index-nested-loop PK bound: id = join; touched=1
+2
 
-# Outside the streaming LIMIT lane, the inner side's repeated physical scans (one per outer row) are
-# summed into the one inner scan node. The identical self-join labels also pin physical-tree queue order.
+# Outside the streaming LIMIT lane, repeated physical probes are summed into the one inner scan
+# node. The identical self-join labels also pin physical-tree queue order.
 query ITTI nosort
 EXPLAIN (ANALYZE, COSTS FALSE) SELECT a.id FROM t a JOIN t b ON a.id = b.id
 ----
 0
 Analyze
-cost=12 rows=2
-12
+cost=11 rows=2
+11
 1
 Nested Loop
 inner; on:conjuncts=1
-12
+11
 2
 Scan t
 Full scan; touched=1
 3
 2
 Scan t
-Full scan; touched=1
-3
+Index-nested-loop PK bound: id = join; touched=1
+4
 
 # Same-named operators in sibling query branches retain pre-order attribution rather than being
 # reversed by each branch's inclusive completion checkpoint.
@@ -692,20 +693,20 @@ EXPLAIN (ANALYZE, COSTS FALSE) SELECT v FROM t WHERE id = 1 UNION ALL SELECT v F
 ----
 0
 Analyze
-cost=13 rows=3
-13
+cost=11 rows=3
+11
 1
 Union
 all
-13
+11
 2
 Filter
 conjuncts=1
-6
+4
 3
 Scan t
-Full scan; touched=2
-3
+PK bound: id = 1; touched=2
+2
 2
 Filter
 conjuncts=1
@@ -739,7 +740,7 @@ conjuncts=1
 3
 3
 Scan ad
-Full scan; touched=2
+PK bound: id = 1; touched=2
 2
 
 # Writable-WITH attribution includes both metadata wrappers and the nested DML root; only ANALYZE
@@ -775,7 +776,7 @@ conjuncts=1
 3
 5
 Scan aw
-Full scan; touched=2
+PK bound: id = 1; touched=2
 2
 2
 CTE Scan u
@@ -789,8 +790,7 @@ SELECT id, v FROM aw
 11
 
 # Repeated DML/operator labels in sibling writable CTEs stay in authored pre-order. Their different
-# SET lists deliberately produce different costs (`v + 1` charges an operator_eval), so a reversed
-# completion queue is observable.
+# access paths deliberately produce different costs, so a reversed completion queue is observable.
 statement ok
 CREATE TABLE ax (id i32 PRIMARY KEY, v i32)
 
@@ -802,28 +802,28 @@ EXPLAIN (ANALYZE, COSTS FALSE) WITH a AS (UPDATE ax SET v = v + 1 WHERE id = 1 R
 ----
 0
 Analyze
-cost=15 rows=1
-15
+cost=13 rows=1
+13
 1
 WITH
 ctes=2
-15
+13
 2
 CTE a
 materialized
-7
+5
 3
 Update ax
 sets=1
-7
+5
 4
 Filter
 conjuncts=1
-5
+3
 5
 Scan ax
-Full scan; touched=2
-3
+PK bound: id = 1; touched=2
+2
 2
 CTE b
 materialized
@@ -844,36 +844,3 @@ Full scan; touched=2
 CTE Scan b
 -
 2
-
-# An ordered self-join LIMIT streams an index nested loop in the outer's PK order: each outer row
-# probes the inner's PK once (an index_fetch), and the LIMIT stops after the first match. sj is large
-# enough that the probe beats re-scanning the inner.
-statement ok
-CREATE TABLE sj (id i32 PRIMARY KEY)
-
-statement ok
-INSERT INTO sj SELECT g FROM generate_series(1, 200) g
-
-query ITTI nosort
-EXPLAIN (ANALYZE, COSTS FALSE) SELECT a.id FROM sj a JOIN sj b ON a.id = b.id ORDER BY a.id LIMIT 1
-----
-0
-Analyze
-cost=237 rows=1
-237
-1
-Limit
-limit=1
-237
-2
-Nested Loop
-inner; on:conjuncts=1; ordered: join pk ordered
-236
-3
-Scan sj
-Full scan; touched=1
-201
-3
-Scan sj
-Index-nested-loop PK bound: id = join; touched=1
-34

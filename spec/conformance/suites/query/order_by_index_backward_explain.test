@@ -244,17 +244,17 @@ EXPLAIN SELECT id, a FROM r WHERE a IN (3, 17, 30) ORDER BY a DESC, id LIMIT 5
 Limit
 limit=5
 5
-357
+201
 1
 Filter
 conjuncts=1
-9
-352
+5
+196
 2
 Scan r
 Index interval set: using r_a; intervals=3; touched=2; ordered: index order: r_a (reverse)
-9
-307
+5
+171
 
 query ITTII nosort
 EXPLAIN SELECT id, a, b FROM r WHERE a = 5 ORDER BY a DESC, b DESC, id LIMIT 4

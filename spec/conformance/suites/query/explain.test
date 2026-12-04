@@ -45,12 +45,12 @@ EXPLAIN SELECT v FROM t WHERE id = 1
 Filter
 conjuncts=1
 1
-36
+4
 1
 Scan t
 PK bound: id = 1; touched=2
 1
-34
+2
 
 # A primary-key range bound (BETWEEN-style AND-chain): two residual conjuncts.
 query ITTII nosort

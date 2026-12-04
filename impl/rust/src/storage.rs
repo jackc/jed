@@ -538,6 +538,24 @@ impl TableStore {
         self.rows.height()
     }
 
+    /// The `index_fetch` a PK point descent into this tree charges (cost.md §3 "`index_fetch`"):
+    /// 1 when the tree has an interior level, 0 when its root is its only leaf (or it is empty) —
+    /// that descent reads the one page a full scan reads, with a binary search in place of the
+    /// scan's per-row work.
+    pub(crate) fn descent_fetches(&self) -> usize {
+        if self.rows.height() >= 2 { 1 } else { 0 }
+    }
+
+    /// The `index_fetch` count a scan of `bound` over this tree charges: [`Self::descent_fetches`]
+    /// for a whole-key point, else 0 (a range walks its rows on one descent).
+    pub(crate) fn point_fetches(&self, bound: &KeyBound) -> usize {
+        if bound.is_point() {
+            self.descent_fetches()
+        } else {
+            0
+        }
+    }
+
     /// All `(encoded key, row)` pairs in key order, as **owned** pairs (spec/design/pager.md §4,
     /// [`PMap::iter`]). Used by the executor's UPDATE/DELETE scan and the on-disk free-list rowid
     /// reconstruction (spec/fileformat/format.md). Eager; bounded resident leaves as `iter_in_key_order`.
