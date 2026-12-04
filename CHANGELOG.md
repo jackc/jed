@@ -28,6 +28,13 @@ All notable changes to jed are documented here. The format follows
 
 ### Added
 
+- **The integrity check finds more damage** ([integrity-check.md](spec/design/integrity-check.md)): a
+  new finding, `leaf_not_canonical`, reports a table or index leaf that is not the writer's own
+  encoding of its keys and values (a shorter key prefix than the longest shared one, or a column
+  region in a larger kind than the smallest that fits); the live check reads each page's commit
+  stamp against recovery's window, so a page left over from an older commit reports
+  `manifest_page_mismatch`; and a page-service owner refuses (`08P01`) a client commit whose pages
+  do not carry that commit's own stamp ([manifest-crc32.md §4](spec/design/manifest-crc32.md)).
 - **More GiST indexes, and `EXCLUDE` on temporary tables** ([gist.md](spec/design/gist.md)): a
   partial GiST index (`CREATE INDEX … USING gist (col) WHERE …`) serves a query whose `WHERE`
   implies its predicate, as the backing index of a partial `EXCLUDE … WHERE` now does too; a GiST
