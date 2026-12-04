@@ -28,6 +28,14 @@ All notable changes to jed are documented here. The format follows
 
 ### Added
 
+- **Change notifications** ([change-notifications.md](spec/design/change-notifications.md)): a
+  host-installed commit hook receives, after each commit, the database, its new `txid` and the
+  tables the commit changed, in commit order and with no lock held; `data_version(database)` returns
+  the newest visible `txid`, for a cheap "has anything committed since" check. Both see commits
+  other processes make through the page service (as events with unknown tables). Rust
+  `Database::set_commit_hook` / `data_version`, Go `SetCommitHook` / `DataVersion`, TS
+  `setCommitHook` / `dataVersion` on the synchronous core; the TS async runtime does not expose them
+  yet.
 - **The integrity check re-checks more constraints** ([integrity-check.md §3.4](spec/design/integrity-check.md)):
   the `constraints` pass now reports a NULL in a `NOT NULL` composite field (`not_null_violation`),
   a value its domain's `NOT NULL` or `CHECK` rejects (`domain_violation`, or `domain_check_error`
@@ -93,6 +101,13 @@ All notable changes to jed are documented here. The format follows
 
 ### Changed
 
+- **Unknown-typed arguments reach more functions** ([functions.md §9.1](spec/design/functions.md)). A
+  bare `NULL` or untyped `$N` now resolves against host-registered functions and takes the parameter's
+  declared type; built-in overloads still decide first. It also resolves against the array and range
+  functions, the range constructors' flags, and `jsonb_set` / `jsonb_set_lax` / `jsonb_insert` /
+  `json_object`. A placeholder typed earlier in the statement keeps that type in a later function
+  argument: `SELECT $1::i64, abs($1)` now works. `array_append($1, $2)` is a `text[]`, and
+  `array_ndims(NULL)` is now `42804`, as in PostgreSQL.
 - **An in-memory attachment's commits advance its version**, as a file attachment's do, so its
   serialized image carries the advanced txid and the integrity check sees a racing commit
   ([integrity-check.md §2](spec/design/integrity-check.md)).

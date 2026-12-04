@@ -22,6 +22,7 @@ export const DOCS_NAV: readonly DocSection[] = [
       { title: 'Opening a database', href: '/docs/api/opening-a-database/' },
       { title: 'Queries & parameters', href: '/docs/api/queries/' },
       { title: 'Transactions', href: '/docs/api/transactions/' },
+      { title: 'Change notifications', href: '/docs/api/change-notifications/' },
       { title: 'Running scripts', href: '/docs/api/scripts/' },
       { title: 'Authorization', href: '/docs/api/authorization/' },
       { title: 'Resource limits', href: '/docs/api/resource-limits/' },

@@ -406,9 +406,20 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ `CreateOptions` fields for a spill `temp_dir` and a thread count; optionally fold
     the async OPFS host into `create(opts)`.
 - [x] **Unknown-typed function arguments.** → [functions.md §9.1](spec/design/functions.md)
-  - [ ] _follow-on:_ the same rule for host-registered functions (`42883` today) and the dedicated
-    resolvers (array, range-constructor, json-set); a parameter typed by an earlier occurrence still
-    counts as unknown in a later function argument.
+  - [x] _follow-on:_ the same rule for host-registered functions and the dedicated resolvers (array,
+    range-constructor, json-set); a parameter typed by an earlier occurrence keeps that type in a later
+    function argument.
+  - [ ] _follow-on:_ JSON image functions (`to_json($1)`, `array_to_json($1)` still `42P18`) and the
+    other dedicated resolvers (regex, `make_*`, `timezone` / `date_trunc`).
+  - [ ] _follow-on:_ the `#>` / `#-` / `->` operators with an untyped `$N` path.
+  - _decide (maintainer):_ built-in overloads decide an unknown argument before any host function is
+    consulted. Pool them instead, as PostgreSQL pools all of `pg_proc` (built-ins winning ties)? Then
+    `abs(NULL)` with a host `abs(text)` would pick the host function by the text preference.
+  - _decide (maintainer):_ adopt PostgreSQL's clause resolution order (select list, WHERE, HAVING,
+    ORDER BY, GROUP BY)? jed resolves FROM/ON, GROUP BY, select list, HAVING, WHERE, ORDER BY, so
+    `SELECT abs($1) FROM t WHERE n = $1` is `42725` where PostgreSQL types `$1` from WHERE (ledgered).
+  - _decide (maintainer):_ `isempty(NULL)` / `lower_inc(NULL)` are `42804` like every all-unknown
+    strict polymorphic call; PostgreSQL says `42725` for these two (ledgered). Keep the uniform rule?
 - [x] **Integrity check + `jed check`.** → [integrity-check.md](spec/design/integrity-check.md)
   - [x] _follow-on:_ check exclusion constraints and composite fields' `NOT NULL` (§3.4).
   - [x] _follow-on:_ re-check domain `NOT NULL` / `CHECK` constraints in the `constraints` pass
@@ -416,9 +427,14 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] _follow-on:_ give an in-memory attachment's commits distinct versions (§2).
   - [x] _follow-on:_ report an encrypted database's key block altered at rest under a live owner
     (`key_block_mismatch`, §3.1).
-- [ ] **Change notifications** — post-commit host callbacks (tables touched, `txid`) and a cheap
-  "anything committed since" counter (SQLite's commit hooks and `PRAGMA data_version`), covering
-  commits from other page-service clients. _(size: M)_
+- [x] **Change notifications.** → [change-notifications.md](spec/design/change-notifications.md)
+  - [ ] _follow-on:_ the TS async runtime: `dataVersion` as a worker request and events forwarded to
+    a main-thread hook (§8).
+  - _decide (maintainer):_ should a client commit carry its table set over the page service, so
+    other processes' events can name tables instead of reporting them unknown (a protocol version
+    bump, §7)?
+  - _decide (maintainer):_ should an owner push a notice to idle page clients when a commit lands,
+    so they learn of it without beginning a read (§7)?
 - [x] **Database ↔ bytes.** → [api.md §2.8](spec/design/api.md)
   - [ ] _follow-on:_ encrypted databases (both directions fail closed today).
   - [ ] _follow-on:_ attach from bytes, and chunked transfer past the TS worker's message limits.
