@@ -145,7 +145,8 @@ extension, in the cwd) — is reached by qualifying its path (`jed ./migrate`); 
 carry a `.jed` extension, so it is a non-issue in practice.
 
 ```
-jed migrate [-d TARGET] [-m DIR] [--version-table NAME] DBFILE   apply migrations up/down to TARGET
+jed migrate [-d TARGET] [-m DIR] [--version-table NAME] [--single-transaction] DBFILE
+                                                                 apply migrations up/down to TARGET
 jed migrate status       [-m DIR] [--version-table NAME] DBFILE  current version, target, pending count
 jed migrate set-version VERSION [-m DIR] [--version-table NAME] DBFILE
                                                                  record VERSION without running migrations
@@ -155,6 +156,7 @@ jed migrate renumber start|finish [-m DIR]                       renumber merged
   -d, --destination TARGET   integer | +N | -N | -+N | last   (tern's grammar; default: last)
   -m, --migrations DIR       migrations directory              (default: ./migrations)
       --version-table NAME   override the default `schema_version`
+      --single-transaction   apply only: run every step in one transaction (all or nothing)
 ```
 
 `status`, `set-version`, `new`, and `renumber` are the fixed, small set of `migrate` sub-verbs; a first argument after `migrate`
@@ -162,7 +164,11 @@ that is not one of them is the DBFILE for the default apply action. Bare `jed mi
 to `last` (the tern-parity default), **creating DBFILE if it does not exist** (the migration-bootstrap
 workflow — the one place the CLI opens-or-creates, since a migrate run is expected to bring a fresh
 project's database into being); `-d`'s relative grammar is resolved to an absolute target before the
-library runs (design.md §6/§9). `migrate set-version VERSION` is the baseline that adopts an
+library runs (design.md §6/§9). Each step commits on its own unless **`--single-transaction`**
+(apply only, no short form — design.md §6.3/§9) runs the whole walk in one transaction: the
+database reaches TARGET or is left at the version it started at. It refuses a redo destination
+(`-+N`, two runs) as a usage error, and prints the per-step lines only once the run has committed.
+`migrate set-version VERSION` is the baseline that adopts an
 existing database (design.md §6.1): VERSION is an absolute integer in `0 … N` (out of range exits
 `1`), DBFILE must already exist, and no migration runs. `migrate new` needs no database, nor does
 `migrate renumber` (design.md §9.1, tern's workflow): `start` records the well-numbered migration set

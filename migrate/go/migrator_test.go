@@ -477,3 +477,200 @@ func TestOnStartSkipsRefusedIrreversibleStepAndPrecedesFailure(t *testing.T) {
 		t.Fatalf("events for failing step = %+v; want %+v", events, want)
 	}
 }
+
+const allOrNothingDir = "../testdata/all_or_nothing"
+
+// newDirMigrator loads dir and builds a Migrator over db with opts, closed at test cleanup.
+func newDirMigrator(t *testing.T, db *jed.Database, dir string, opts Options) *Migrator {
+	t.Helper()
+	migrations, err := LoadMigrations(dir)
+	if err != nil {
+		t.Fatalf("LoadMigrations(%s): %v", dir, err)
+	}
+	m, err := NewMigrator(db, migrations, opts)
+	if err != nil {
+		t.Fatalf("NewMigrator: %v", err)
+	}
+	t.Cleanup(m.Close)
+	return m
+}
+
+func TestSingleTransactionRoundTrips(t *testing.T) {
+	db := memDB(t)
+	var events []startEvent
+	m := newDirMigrator(t, db, blogDir, Options{
+		SingleTransaction: true,
+		OnStart: func(sequence int, name, direction, sql string) {
+			events = append(events, startEvent{sequence, name, direction, sql})
+		},
+	})
+	mg := m.Migrations()
+
+	// Up 0 → 3 in one transaction: OnStart still fires once per step, in walk order.
+	if err := m.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if v, _ := m.CurrentVersion(); v != 3 {
+		t.Fatalf("version = %d, want 3", v)
+	}
+	want := []string{"posts", "schema_version", "users"}
+	if got := tableNames(t, db); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tables = %v; want %v", got, want)
+	}
+	wantEvents := []startEvent{
+		{1, mg[0].Name, "up", mg[0].Up},
+		{2, mg[1].Name, "up", mg[1].Up},
+		{3, mg[2].Name, "up", mg[2].Up},
+	}
+	if !reflect.DeepEqual(events, wantEvents) {
+		t.Fatalf("up events = %+v; want %+v", events, wantEvents)
+	}
+
+	// The fast path runs nothing.
+	events = nil
+	if err := m.Migrate(); err != nil || len(events) != 0 {
+		t.Fatalf("Migrate (no-op) = %v, events %+v; want nil, none", err, events)
+	}
+
+	// Down 3 → 0 in one transaction: each step reports the migration it reverses.
+	if err := m.MigrateTo(0); err != nil {
+		t.Fatalf("MigrateTo(0): %v", err)
+	}
+	if v, _ := m.CurrentVersion(); v != 0 {
+		t.Fatalf("version after down = %d, want 0", v)
+	}
+	if got := tableNames(t, db); !reflect.DeepEqual(got, []string{"schema_version"}) {
+		t.Fatalf("tables after down = %v; want [schema_version]", got)
+	}
+	wantEvents = []startEvent{
+		{3, mg[2].Name, "down", mg[2].Down},
+		{2, mg[1].Name, "down", mg[1].Down},
+		{1, mg[0].Name, "down", mg[0].Down},
+	}
+	if !reflect.DeepEqual(events, wantEvents) {
+		t.Fatalf("down events = %+v; want %+v", events, wantEvents)
+	}
+}
+
+func TestSingleTransactionFailureRollsBackTheWholeRun(t *testing.T) {
+	// Per step, the failing 003 leaves the database at 2.
+	perStep := newDirMigrator(t, memDB(t), allOrNothingDir, Options{})
+	var me *MigrationError
+	if err := perStep.Migrate(); !errors.As(err, &me) {
+		t.Fatalf("per-step Migrate error = %v; want *MigrationError", err)
+	}
+	if v, _ := perStep.CurrentVersion(); v != 2 {
+		t.Fatalf("per-step version = %d, want 2", v)
+	}
+
+	// In one transaction, the same failure leaves the database at 0, with neither table.
+	db := memDB(t)
+	var events []startEvent
+	m := newDirMigrator(t, db, allOrNothingDir, Options{
+		SingleTransaction: true,
+		OnStart: func(sequence int, name, direction, sql string) {
+			events = append(events, startEvent{sequence, name, direction, sql})
+		},
+	})
+	err := m.Migrate()
+	if !errors.As(err, &me) {
+		t.Fatalf("Migrate error = %v (%T); want *MigrationError", err, err)
+	}
+	if me.Name != "003_fill_parts" || me.Direction != "up" || me.SQLState() != "42P01" {
+		t.Errorf("MigrationError = %q/%q/%q; want 003_fill_parts/up/42P01", me.Name, me.Direction, me.SQLState())
+	}
+	if v, _ := m.CurrentVersion(); v != 0 {
+		t.Fatalf("version = %d, want 0 (the whole run rolled back)", v)
+	}
+	if got := tableNames(t, db); !reflect.DeepEqual(got, []string{"schema_version"}) {
+		t.Fatalf("tables = %v; want [schema_version]", got)
+	}
+	// Every step that ran was reported; the last names the one that failed.
+	if len(events) != 3 || events[2].Name != "003_fill_parts" {
+		t.Fatalf("events = %+v; want steps 1, 2, 3", events)
+	}
+	// No transaction is left open: the migrator keeps working.
+	if err := m.MigrateTo(2); err != nil {
+		t.Fatalf("MigrateTo(2) after the failed run: %v", err)
+	}
+}
+
+func TestSingleTransactionRefusesIrreversibleUpFront(t *testing.T) {
+	// Per step, the down walk 2 → 0 commits 002's down, then refuses 001.
+	perStep := newDirMigrator(t, memDB(t), allOrNothingDir, Options{})
+	if err := perStep.MigrateTo(2); err != nil {
+		t.Fatalf("per-step MigrateTo(2): %v", err)
+	}
+	var im *IrreversibleMigration
+	if err := perStep.MigrateTo(0); !errors.As(err, &im) || im.Sequence != 1 {
+		t.Fatalf("per-step MigrateTo(0) error = %v; want *IrreversibleMigration for 1", err)
+	}
+	if v, _ := perStep.CurrentVersion(); v != 1 {
+		t.Fatalf("per-step version = %d, want 1", v)
+	}
+
+	// In one transaction it is refused before anything runs: no step, no OnStart call.
+	db := memDB(t)
+	var events []startEvent
+	m := newDirMigrator(t, db, allOrNothingDir, Options{
+		SingleTransaction: true,
+		OnStart: func(sequence int, name, direction, sql string) {
+			events = append(events, startEvent{sequence, name, direction, sql})
+		},
+	})
+	if err := m.MigrateTo(2); err != nil {
+		t.Fatalf("MigrateTo(2): %v", err)
+	}
+	events = nil
+	if err := m.MigrateTo(0); !errors.As(err, &im) || im.Sequence != 1 || im.Name != "001_create_gadgets" {
+		t.Fatalf("MigrateTo(0) error = %v; want *IrreversibleMigration for 001_create_gadgets", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("events = %+v; want none", events)
+	}
+	if v, _ := m.CurrentVersion(); v != 2 {
+		t.Fatalf("version = %d, want 2 (unmoved)", v)
+	}
+	want := []string{"gadgets", "parts", "schema_version"}
+	if got := tableNames(t, db); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tables = %v; want %v", got, want)
+	}
+	// A down walk that stops above the irreversible migration still runs.
+	if err := m.MigrateTo(1); err != nil {
+		t.Fatalf("MigrateTo(1): %v", err)
+	}
+}
+
+func TestSingleTransactionPanickingOnStartRollsBack(t *testing.T) {
+	db := memDB(t)
+	m := newDirMigrator(t, db, blogDir, Options{
+		SingleTransaction: true,
+		OnStart: func(sequence int, _, _, _ string) {
+			if sequence == 2 {
+				panic("boom")
+			}
+		},
+	})
+	func() {
+		defer func() {
+			if r := recover(); r != "boom" {
+				t.Fatalf("recovered %v; want the callback's panic", r)
+			}
+		}()
+		_ = m.Migrate()
+	}()
+	// Step 1 ran inside the run's transaction, so it rolled back with it.
+	if v, _ := m.CurrentVersion(); v != 0 {
+		t.Fatalf("version = %d, want 0", v)
+	}
+	if got := tableNames(t, db); !reflect.DeepEqual(got, []string{"schema_version"}) {
+		t.Fatalf("tables = %v; want [schema_version]", got)
+	}
+	// No transaction is left open: a run that stops short of step 2 commits.
+	if err := m.MigrateTo(1); err != nil {
+		t.Fatalf("MigrateTo(1) after the panic: %v", err)
+	}
+	if v, _ := m.CurrentVersion(); v != 1 {
+		t.Fatalf("version = %d, want 1", v)
+	}
+}

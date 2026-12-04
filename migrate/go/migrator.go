@@ -37,6 +37,13 @@ type Options struct {
 	// already-at-target fast path, for a refused target, or for a down step refused as
 	// irreversible, and it fires before the step's transaction opens.
 	OnStart func(sequence int, name, direction, sql string)
+
+	// SingleTransaction runs the whole migrate walk in one write transaction instead of one
+	// per step (design.md §6.3): the database reaches the target version, or nothing changes
+	// and the version is unmoved. A down walk through an irreversible migration is refused
+	// before the transaction opens; OnStart fires inside it, so a panicking callback rolls back
+	// every step. The run holds the single writer until it commits. SetVersion ignores it.
+	SingleTransaction bool
 }
 
 // Migrator applies a set of migrations to a jed database, tracking progress in a
@@ -47,6 +54,7 @@ type Migrator struct {
 	migrations   []Migration
 	versionTable string
 	onStart      func(sequence int, name, direction, sql string)
+	singleTx     bool
 }
 
 // NewMigrator builds a Migrator over db and the (already loaded, e.g. via LoadMigrations)
@@ -76,6 +84,7 @@ func NewMigrator(db *jed.Database, migrations []Migration, opts Options) (*Migra
 		migrations:   sorted,
 		versionTable: table,
 		onStart:      opts.OnStart,
+		singleTx:     opts.SingleTransaction,
 	}, nil
 }
 
@@ -94,7 +103,8 @@ func (m *Migrator) Migrate() error { return m.MigrateTo(len(m.migrations)) }
 
 // MigrateTo brings the database to an absolute target version in 0 … N by stepping one
 // migration at a time (design.md §6). Each step is its own committed transaction, so an
-// interrupted run leaves the database at a clean intermediate version (resumable). A target
+// interrupted run leaves the database at a clean intermediate version (resumable) — unless
+// Options.SingleTransaction runs every step in one transaction (design.md §6.3). A target
 // outside 0 … N, or a version-table value outside it, is a *BadVersion error.
 func (m *Migrator) MigrateTo(target int) error {
 	if err := m.ensureVersionTable(); err != nil {
@@ -113,6 +123,9 @@ func (m *Migrator) MigrateTo(target int) error {
 	}
 	if current == target {
 		return nil // fast path: already there, no write transaction opened
+	}
+	if m.singleTx {
+		return m.migrateInOneTransaction(current, target)
 	}
 	if target > current {
 		for v := current + 1; v <= target; v++ {
@@ -200,6 +213,50 @@ func (m *Migrator) down(v int) error {
 	return m.runStep(mg, "down", mg.Down, v-1)
 }
 
+// migrateInOneTransaction walks from current to target with every step inside one write
+// transaction (design.md §6.3). A down walk through an irreversible migration is refused before
+// the transaction opens, so nothing runs. Any later failure — a statement, a version bump, the
+// commit, or a panicking OnStart — rolls the whole run back: the deferred Rollback is a no-op
+// once Commit has run, and it also runs while a panic unwinds.
+func (m *Migrator) migrateInOneTransaction(current, target int) error {
+	for v := current; v > target; v-- {
+		if mg := m.migrations[v-1]; mg.Irreversible {
+			return &IrreversibleMigration{Sequence: mg.Sequence, Name: mg.Name}
+		}
+	}
+	ctx := context.Background()
+	tx, err := m.session.Begin(ctx, jed.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if target > current {
+		for v := current + 1; v <= target; v++ {
+			mg := m.migrations[v-1]
+			if err := m.applyStep(mg, "up", mg.Up, v); err != nil {
+				return err
+			}
+		}
+	} else {
+		for v := current; v > target; v-- {
+			mg := m.migrations[v-1]
+			if err := m.applyStep(mg, "down", mg.Down, v-1); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// applyStep reports one step to OnStart, then runs its half and the version bump inside the
+// already-open run transaction (design.md §6.3). It neither commits nor rolls back.
+func (m *Migrator) applyStep(mg Migration, direction, sql string, newVersion int) error {
+	if m.onStart != nil {
+		m.onStart(mg.Sequence, mg.Name, direction, sql)
+	}
+	return m.runHalf(mg, direction, sql, newVersion)
+}
+
 // runStep runs one migration half plus the version bump in a single write transaction
 // (design.md §6). Each statement in the half runs via ExecuteScript joining the open
 // transaction, which rejects in-script BEGIN/COMMIT/ROLLBACK (0A000) so the schema change
@@ -216,18 +273,27 @@ func (m *Migrator) runStep(mg Migration, direction, sql string, newVersion int) 
 	if err != nil {
 		return err
 	}
+	if err := m.runHalf(mg, direction, sql, newVersion); err != nil {
+		_ = tx.Rollback(ctx)
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// runHalf runs each statement of one migration half, then bumps the version to newVersion, on
+// the session's open transaction. A failing statement is a *MigrationError naming the migration
+// and the statement; the caller rolls back.
+func (m *Migrator) runHalf(mg Migration, direction, sql string, newVersion int) error {
 	for span := range jed.SplitStatements(sql) {
 		if _, err := m.session.ExecuteScript(context.Background(), span.Text); err != nil {
-			_ = tx.Rollback(ctx)
 			return &MigrationError{Name: mg.Name, Direction: direction, Statement: span.Text, Err: err}
 		}
 	}
 	bump := fmt.Sprintf("update %s set version = %d", m.versionTable, newVersion)
 	if _, err := m.session.ExecuteScript(context.Background(), bump); err != nil {
-		_ = tx.Rollback(ctx)
 		return fmt.Errorf("migrate: updating %s to version %d: %w", m.versionTable, newVersion, err)
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 // ensureVersionTable creates the version table (seeded with 0) if it does not already exist,

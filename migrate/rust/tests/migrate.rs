@@ -459,3 +459,157 @@ fn on_start_skips_refused_irreversible_step_and_precedes_failure() {
         [(1, "001_bad".to_string(), "up".to_string(), up)]
     );
 }
+
+// ───────────────────────────── single-transaction mode ─────────────────────────────
+
+/// `recording_options` with the single-transaction mode on (design.md §6.3).
+fn single_tx_recording_options() -> (Options, Rc<RefCell<Vec<StartEvent>>>) {
+    let (mut opts, events) = recording_options();
+    opts.single_transaction = true;
+    (opts, events)
+}
+
+fn single_tx_options() -> Options {
+    Options {
+        single_transaction: true,
+        ..Options::default()
+    }
+}
+
+#[test]
+fn single_transaction_round_trips() {
+    let db = mem_db();
+    let migrations = load_migrations(&testdata("blog")).unwrap();
+    let (opts, events) = single_tx_recording_options();
+    let mut m = Migrator::new(&db, migrations, opts).unwrap();
+    let mg = m.migrations().to_vec();
+    let ev = |seq: u32, direction: &str, sql: &str| -> StartEvent {
+        let name = mg[(seq - 1) as usize].name.clone();
+        (seq, name, direction.into(), sql.into())
+    };
+
+    // Up 0 → 3 in one transaction: on_start still fires once per step, in walk order.
+    m.migrate().unwrap();
+    assert_eq!(m.current_version().unwrap(), 3);
+    assert_eq!(table_names(&db), vec!["posts", "schema_version", "users"]);
+    assert_eq!(
+        *events.borrow(),
+        [
+            ev(1, "up", &mg[0].up),
+            ev(2, "up", &mg[1].up),
+            ev(3, "up", &mg[2].up)
+        ]
+    );
+
+    // The fast path runs nothing.
+    events.borrow_mut().clear();
+    m.migrate().unwrap();
+    assert!(events.borrow().is_empty());
+
+    // Down 3 → 0 in one transaction: each step reports the migration it reverses.
+    m.migrate_to(0).unwrap();
+    assert_eq!(m.current_version().unwrap(), 0);
+    assert_eq!(table_names(&db), vec!["schema_version"]);
+    let down = |i: usize| mg[i].down.clone().unwrap();
+    assert_eq!(
+        *events.borrow(),
+        [
+            ev(3, "down", &down(2)),
+            ev(2, "down", &down(1)),
+            ev(1, "down", &down(0))
+        ]
+    );
+}
+
+#[test]
+fn single_transaction_failure_rolls_back_the_whole_run() {
+    // Per step, the failing 003 leaves the database at 2.
+    let per_step_db = mem_db();
+    let migrations = load_migrations(&testdata("all_or_nothing")).unwrap();
+    let mut per_step = Migrator::new(&per_step_db, migrations.clone(), Options::default()).unwrap();
+    assert!(matches!(
+        per_step.migrate(),
+        Err(MigrateError::Migration { .. })
+    ));
+    assert_eq!(per_step.current_version().unwrap(), 2);
+
+    // In one transaction, the same failure leaves the database at 0, with neither table.
+    let db = mem_db();
+    let (opts, events) = single_tx_recording_options();
+    let mut m = Migrator::new(&db, migrations, opts).unwrap();
+    let err = m.migrate().expect_err("003 fails");
+    match &err {
+        MigrateError::Migration {
+            name, direction, ..
+        } => assert_eq!((name.as_str(), *direction), ("003_fill_parts", "up")),
+        other => panic!("expected MigrateError::Migration, got {other:?}"),
+    }
+    assert_eq!(err.sql_state(), Some("42P01"));
+    assert_eq!(m.current_version().unwrap(), 0, "the whole run rolled back");
+    assert_eq!(table_names(&db), vec!["schema_version"]);
+    // Every step that ran was reported; the last names the one that failed.
+    let names: Vec<String> = events.borrow().iter().map(|e| e.1.clone()).collect();
+    assert_eq!(
+        names,
+        ["001_create_gadgets", "002_create_parts", "003_fill_parts"]
+    );
+    // No transaction is left open: the migrator keeps working.
+    m.migrate_to(2).unwrap();
+    assert_eq!(m.current_version().unwrap(), 2);
+}
+
+#[test]
+fn single_transaction_refuses_irreversible_up_front() {
+    let migrations = load_migrations(&testdata("all_or_nothing")).unwrap();
+
+    // Per step, the down walk 2 → 0 commits 002's down, then refuses 001.
+    let per_step_db = mem_db();
+    let mut per_step = Migrator::new(&per_step_db, migrations.clone(), Options::default()).unwrap();
+    per_step.migrate_to(2).unwrap();
+    assert!(matches!(
+        per_step.migrate_to(0),
+        Err(MigrateError::Irreversible { sequence: 1, .. })
+    ));
+    assert_eq!(per_step.current_version().unwrap(), 1);
+
+    // In one transaction it is refused before anything runs: no step, no on_start call.
+    let db = mem_db();
+    let (opts, events) = single_tx_recording_options();
+    let mut m = Migrator::new(&db, migrations, opts).unwrap();
+    m.migrate_to(2).unwrap();
+    events.borrow_mut().clear();
+    match m.migrate_to(0) {
+        Err(MigrateError::Irreversible { sequence, name }) => {
+            assert_eq!((sequence, name.as_str()), (1, "001_create_gadgets"))
+        }
+        other => panic!("expected MigrateError::Irreversible, got {other:?}"),
+    }
+    assert!(events.borrow().is_empty());
+    assert_eq!(m.current_version().unwrap(), 2, "version must be unmoved");
+    assert_eq!(table_names(&db), vec!["gadgets", "parts", "schema_version"]);
+    // A down walk that stops above the irreversible migration still runs.
+    m.migrate_to(1).unwrap();
+}
+
+#[test]
+fn single_transaction_panicking_on_start_rolls_back() {
+    let db = mem_db();
+    let migrations = load_migrations(&testdata("blog")).unwrap();
+    let opts = Options {
+        on_start: Some(Box::new(|seq, _, _, _| {
+            if seq == 2 {
+                panic!("boom");
+            }
+        })),
+        ..single_tx_options()
+    };
+    let mut m = Migrator::new(&db, migrations, opts).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.migrate()));
+    assert!(result.is_err(), "the callback's panic propagates");
+    // Step 1 ran inside the run's transaction, so it rolled back with it.
+    assert_eq!(m.current_version().unwrap(), 0);
+    assert_eq!(table_names(&db), vec!["schema_version"]);
+    // No transaction is left open: a run that stops short of step 2 commits.
+    m.migrate_to(1).unwrap();
+    assert_eq!(m.current_version().unwrap(), 1);
+}

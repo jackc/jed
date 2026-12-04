@@ -235,9 +235,9 @@ bracket per step.
 
 **One transaction per step, not one per run.** This mirrors tern and suits jed: steps are small,
 jed commits are cheap (incremental copy-on-write, only dirty pages — CLAUDE.md §9), and per-step
-commit gives resumability. An *all-or-nothing across the entire run* mode (wrap every step in one
-outer transaction) is a possible option flag (§11) but is **not** the default — a giant migration run
-would otherwise hold the single writer and the whole staging buffer for its entire duration.
+commit gives resumability. An *all-or-nothing across the entire run* mode (every step in one
+transaction) is an opt-in option (§6.3), **not** the default — a giant migration run would otherwise
+hold the single writer and the whole staging buffer for its entire duration.
 
 ### 6.1 Baseline: `set-version`
 
@@ -287,6 +287,50 @@ When it fires, exactly:
 It is purely observational: it returns nothing, cannot veto or alter the step, and has no effect
 on the database, the version table, or the result.
 
+Under the single-transaction mode (§6.3) the same rules hold — once per step that will run, in walk
+order, immediately before that step, never for a refused run — except that the run's one transaction
+is already open when it fires, so a callback that panics or throws rolls back **every** step of the
+run, not only the one it was about to start.
+
+### 6.3 All-or-nothing: the single-transaction mode
+
+An opt-in option runs **the whole walk in one write transaction** instead of one per step: either the
+database reaches the target version, or nothing changes and the version is unmoved. It is spelled
+`Options.SingleTransaction` (Go, `bool`), `Options::single_transaction` (Rust, `bool`), and
+`options.singleTransaction` (TS, `boolean`), after psql's `--single-transaction`, which wraps a whole
+script the same way; it defaults to off, so the per-step walk of §6 stays the default. It changes only
+the migrate operation (`MigrateTo` and `Migrate`); `set-version` (§6.1, one statement, already atomic)
+and the read-only status/current-version calls ignore it.
+
+The walk under it, against §6's numbering:
+
+1. **The version table is ensured first, in its own committed transaction**, exactly as §5 — the
+   version must be read, and the fast path decided, before any write transaction opens. The table is
+   bookkeeping, not part of any migration: a failed first run on a never-migrated database leaves it
+   created at version `0` ("nothing applied"), the same state `status` creates, while every
+   migration's schema and data changes roll back.
+2. **The range checks and the fast path are unchanged** (§6 steps 1 and 3): `current == target` opens
+   no transaction, and a `BadVersion` is refused before one opens.
+3. **An irreversible migration is refused up front.** On a down walk, every migration the walk would
+   reverse (`current` down to `target + 1`) is checked **before the transaction opens**; the first one
+   the walk would meet (the highest such sequence) is reported as `IrreversibleMigration`, nothing
+   runs, and `OnStart` is not called. (The per-step walk commits the down steps above an irreversible
+   migration and refuses only on reaching it; refusing first is what makes "nothing changes" hold
+   without opening a transaction it already knows must roll back.)
+4. **One transaction, every step inside it.** Open one write transaction; for each step in walk
+   order fire `OnStart`, run the half with `execute_script` joining the transaction, and bump the
+   version to the step's landing version — the same statements, in the same order, as the per-step
+   walk, so the version table tracks the schema within the transaction too. Then commit once.
+
+On **any** failure — a failing statement, a failed version bump, the commit itself, or an `OnStart`
+callback that panics or throws — the transaction is rolled back: the schema, the data, and the
+version are exactly as they were before the run, and no transaction is left open (the migrator stays
+usable). The error is the one the per-step walk would return for the same failure (§8: a
+`MigrationError` naming the failing migration and statement; a callback's own panic or exception
+propagates unchanged, after the rollback). The price is the one §6 names: the run holds the single
+writer and the whole staging buffer until it commits, and a failed run is not resumable — it restarts
+from the version it started at.
+
 ---
 
 ## 7. Loading migrations (the source seam)
@@ -323,7 +367,9 @@ adding migration context:
 - **load-time errors** — missing/duplicate sequence number, empty up half, unreadable source.
 
 Under stop-on-first-error (the only mode), a failed step's transaction has already rolled back
-(§6), so the database is left at the last cleanly-committed version — never half-applied.
+(§6), so the database is left at the last cleanly-committed version — never half-applied. Under the
+single-transaction mode (§6.3) that version is the one the run started at: the error wrapping is the
+same, only the extent of the rollback differs.
 
 ---
 
@@ -355,7 +401,8 @@ stays minimal and predictable:
 **The subcommand surface** (exact flags to be finalized in cli.md when this lands):
 
 ```
-jed migrate [-d TARGET] [-m DIR] [--version-table NAME] DBFILE   # apply up/down to TARGET (default: last)
+jed migrate [-d TARGET] [-m DIR] [--version-table NAME] [--single-transaction] DBFILE
+                                                                 # apply up/down to TARGET (default: last)
 jed migrate status       [-m DIR] [--version-table NAME] DBFILE  # current version, target, pending count
 jed migrate set-version VERSION [-m DIR] [--version-table NAME] DBFILE  # baseline: record VERSION, run nothing
 jed migrate new NAME     [-m DIR]                                # scaffold NNN_NAME.sql (next sequence), no DB
@@ -364,11 +411,19 @@ jed migrate renumber start|finish [-m DIR]                       # resolve merge
   -d, --destination TARGET   integer | +N | -N | -+N | last   (tern's target grammar; default: last)
   -m, --migrations DIR       migrations directory              (default: ./migrations)
       --version-table NAME   override the default `schema_version`
+      --single-transaction   apply action only: the whole run in one transaction (§6.3)
 ```
 
 - **Bare `jed migrate DBFILE` applies to `last`** — the tern-parity default (`tern migrate`), the
   dominant startup case. `-d`/`--destination` carries tern's relative grammar (`+N` / `-N` / `-+N` /
   `last` / an integer), resolved to an absolute target before calling the library (§6).
+- **`--single-transaction` selects the all-or-nothing mode (§6.3)** for the apply action; the other
+  sub-verbs refuse it as an unknown flag. It has **no short form**: psql spells it `-1`, but a tern
+  user writes `-d -1` for "down one", and a bare `-1` meaning something else would be a trap. A redo
+  destination (`-+N`) resolves to two library targets (down, then back up) and so to two runs; under
+  `--single-transaction` it is a usage error (exit `1`) rather than two transactions that could leave
+  the database at the bottom of the redo. The per-step progress lines print only after the commit;
+  on a failure nothing was applied, and the CLI says the database is still at its starting version.
 - **`status`, `set-version`, `new`, and `renumber` are sub-sub-commands of `migrate`**, so the top
   level gains no generic verbs. The `migrate`-subverb vocabulary is fixed and small (`status`,
   `set-version`, `new`, `renumber`); a first argument after `migrate` that is not one of them is
@@ -449,8 +504,8 @@ Called out explicitly so they can be settled before or shortly after the first s
   `status` — remains only a *potential* future option: **not planned**, and revisited only if a
   definite need arises. If it ever lands it would be an additive second table, leaving
   `schema_version` unchanged.
-- **All-or-nothing run mode.** An option to wrap the entire run in one transaction rather than one
-  per step (§6). Deferred; the per-step default is safer for large runs.
+- **All-or-nothing run mode — landed (§6.3).** The opt-in single-transaction mode runs the whole
+  walk in one transaction; the per-step walk (§6) stays the default, being safer for large runs.
 - **CLI spelling.** §9 fixes the shape — a `migrate` subcommand with `status` / `new` sub-verbs — but
   the exact flag names and output formatting are settled in [cli.md](../spec/design/cli.md) when the
   CLI slice lands. Introducing the first reserved first-token verb (`migrate`) is itself a small

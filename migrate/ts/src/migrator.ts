@@ -42,6 +42,12 @@ export type Options = {
   // path, for a refused target, or for a down step refused as irreversible, and it fires before
   // the step's transaction opens.
   onStart?: OnStart;
+  // singleTransaction runs the whole migrate walk in one write transaction instead of one per
+  // step (design.md §6.3): the database reaches the target version, or nothing changes and the
+  // version is unmoved. A down walk through an irreversible migration is refused before the
+  // transaction opens; onStart fires inside it, so a throwing callback rolls back every step. The
+  // run holds the single writer until it commits. setVersion ignores it.
+  singleTransaction?: boolean;
 };
 
 // Status is the result of Migrator.status.
@@ -59,6 +65,7 @@ export class Migrator {
   private readonly _migrations: Migration[];
   private readonly _versionTable: string;
   private readonly onStart: OnStart | undefined;
+  private readonly singleTransaction: boolean;
 
   // Build a Migrator over db and the (already loaded, e.g. via loadMigrations) migrations. It
   // mints one internal read-write session that every step runs on — load-bearing: jed's bare
@@ -76,6 +83,7 @@ export class Migrator {
     this._migrations = sorted;
     this._versionTable = table;
     this.onStart = opts.onStart;
+    this.singleTransaction = opts.singleTransaction ?? false;
   }
 
   // close releases the Migrator's internal session. Idempotent.
@@ -101,7 +109,8 @@ export class Migrator {
 
   // migrateTo brings the database to an absolute target version in 0 … N by stepping one
   // migration at a time (design.md §6). Each step is its own committed transaction, so an
-  // interrupted run leaves the database at a clean intermediate version (resumable). A target
+  // interrupted run leaves the database at a clean intermediate version (resumable) — unless
+  // options.singleTransaction runs every step in one transaction (design.md §6.3). A target
   // outside 0 … N, or a version-table value outside it, throws BadVersionError.
   migrateTo(target: number): void {
     this.ensureVersionTable();
@@ -110,6 +119,10 @@ export class Migrator {
     const current = this.readVersion();
     if (current < 0 || current > n) throw new BadVersionError(current, n, "database");
     if (current === target) return; // fast path: already there, no write transaction opened
+    if (this.singleTransaction) {
+      this.migrateInOneTransaction(current, target);
+      return;
+    }
     if (target > current) {
       for (let v = current + 1; v <= target; v++) this.up(v);
     } else {
@@ -160,6 +173,39 @@ export class Migrator {
     this.runStep(mg, "down", mg.down as string, v - 1);
   }
 
+  // migrateInOneTransaction walks from current to target with every step inside one write
+  // transaction (design.md §6.3). A down walk through an irreversible migration is refused before
+  // the transaction opens, so nothing runs. Any later failure — a statement, a version bump, the
+  // commit, or a throwing onStart — rolls the whole run back (a rollback after a failed commit is
+  // a no-op) and rethrows.
+  private migrateInOneTransaction(current: number, target: number): void {
+    for (let v = current; v > target; v--) {
+      const mg = this._migrations[v - 1];
+      if (isIrreversible(mg)) throw new IrreversibleMigrationError(mg.sequence, mg.name);
+    }
+    this.session.begin(true);
+    try {
+      if (target > current) {
+        for (let v = current + 1; v <= target; v++) {
+          const mg = this._migrations[v - 1];
+          this.onStart?.(mg.sequence, mg.name, "up", mg.up);
+          this.runHalf(mg, "up", mg.up, v);
+        }
+      } else {
+        for (let v = current; v > target; v--) {
+          const mg = this._migrations[v - 1];
+          const down = mg.down as string;
+          this.onStart?.(mg.sequence, mg.name, "down", down);
+          this.runHalf(mg, "down", down, v - 1);
+        }
+      }
+      this.session.commit();
+    } catch (e) {
+      this.session.rollback();
+      throw e;
+    }
+  }
+
   // runStep runs one migration half plus the version bump in a single write transaction
   // (design.md §6). Each statement runs via executeScript joining the open transaction, which
   // rejects in-script BEGIN/COMMIT/ROLLBACK (0A000) so the schema change and the version bump
@@ -170,24 +216,30 @@ export class Migrator {
   private runStep(mg: Migration, direction: Direction, sql: string, newVersion: number): void {
     this.onStart?.(mg.sequence, mg.name, direction, sql);
     this.session.begin(true);
+    try {
+      this.runHalf(mg, direction, sql, newVersion);
+    } catch (e) {
+      this.session.rollback();
+      throw e;
+    }
+    this.session.commit();
+  }
+
+  // runHalf runs each statement of one migration half, then bumps the version to newVersion, on
+  // the session's open transaction. A failing statement throws a MigrationError naming the
+  // migration and the statement; the caller rolls back.
+  private runHalf(mg: Migration, direction: Direction, sql: string, newVersion: number): void {
     for (const span of splitStatements(sql)) {
       try {
         this.session.executeScript(span.text);
       } catch (e) {
-        this.session.rollback();
         if (e instanceof EngineError) {
           throw new MigrationError(mg.name, direction, span.text, e);
         }
         throw e;
       }
     }
-    try {
-      this.session.executeScript(`update ${this._versionTable} set version = ${newVersion}`);
-    } catch (e) {
-      this.session.rollback();
-      throw e;
-    }
-    this.session.commit();
+    this.session.executeScript(`update ${this._versionTable} set version = ${newVersion}`);
   }
 
   // ensureVersionTable creates the version table (seeded with 0) if it does not already exist,

@@ -28,6 +28,12 @@ pub struct Options {
     /// already-at-target fast path, for a refused target, or for a down step refused as
     /// irreversible, and it fires before the step's transaction opens.
     pub on_start: Option<OnStart>,
+    /// Run the whole migrate walk in one write transaction instead of one per step
+    /// (design.md §6.3): the database reaches the target version, or nothing changes and the
+    /// version is unmoved. A down walk through an irreversible migration is refused before the
+    /// transaction opens; `on_start` fires inside it, so a panicking callback rolls back every
+    /// step. The run holds the single writer until it commits. `set_version` ignores it.
+    pub single_transaction: bool,
 }
 
 impl std::fmt::Debug for Options {
@@ -35,6 +41,7 @@ impl std::fmt::Debug for Options {
         f.debug_struct("Options")
             .field("version_table", &self.version_table)
             .field("on_start", &self.on_start.as_ref().map(|_| "<callback>"))
+            .field("single_transaction", &self.single_transaction)
             .finish()
     }
 }
@@ -58,6 +65,7 @@ pub struct Migrator {
     migrations: Vec<Migration>,
     version_table: String,
     on_start: Option<OnStart>,
+    single_transaction: bool,
 }
 
 impl Migrator {
@@ -87,6 +95,7 @@ impl Migrator {
             migrations,
             version_table: table,
             on_start: opts.on_start,
+            single_transaction: opts.single_transaction,
         })
     }
 
@@ -108,7 +117,8 @@ impl Migrator {
 
     /// Bring the database to an absolute `target` version in `0 … N` by stepping one
     /// migration at a time (design.md §6). Each step is its own committed transaction, so an
-    /// interrupted run leaves the database at a clean intermediate version (resumable). A
+    /// interrupted run leaves the database at a clean intermediate version (resumable) — unless
+    /// [`Options::single_transaction`] runs every step in one transaction (design.md §6.3). A
     /// target outside `0 … N`, or a version-table value outside it, is [`MigrateError::BadVersion`].
     pub fn migrate_to(&mut self, target: u32) -> Result<(), MigrateError> {
         self.ensure_version_table()?;
@@ -131,6 +141,9 @@ impl Migrator {
         let current = current as u32;
         if current == target {
             return Ok(()); // fast path: already there, no write transaction opened
+        }
+        if self.single_transaction {
+            return self.migrate_in_one_transaction(current, target);
         }
         if target > current {
             for v in (current + 1)..=target {
@@ -215,6 +228,63 @@ impl Migrator {
         }
     }
 
+    /// Walk from `current` to `target` with every step inside one write transaction
+    /// (design.md §6.3). A down walk through an irreversible migration is refused before the
+    /// transaction opens, so nothing runs. Any later failure — a statement, a version bump, the
+    /// commit, or a panicking `on_start` — rolls the whole run back: [`RollbackGuard`] rolls
+    /// back on every exit but a successful commit, including while a panic unwinds.
+    fn migrate_in_one_transaction(
+        &mut self,
+        current: u32,
+        target: u32,
+    ) -> Result<(), MigrateError> {
+        // The steps in walk order: (sequence, landing version, direction).
+        let steps: Vec<(u32, u32, &'static str)> = if target > current {
+            ((current + 1)..=target).map(|v| (v, v, "up")).collect()
+        } else {
+            ((target + 1)..=current)
+                .rev()
+                .map(|v| (v, v - 1, "down"))
+                .collect()
+        };
+        for &(v, _, direction) in &steps {
+            let mg = &self.migrations[(v - 1) as usize];
+            if direction == "down" && mg.down.is_none() {
+                return Err(MigrateError::Irreversible {
+                    sequence: mg.sequence,
+                    name: mg.name.clone(),
+                });
+            }
+        }
+        self.session.begin(true)?;
+        let mut guard = RollbackGuard {
+            session: &mut self.session,
+            armed: true,
+        };
+        for (v, new_version, direction) in steps {
+            let mg = &self.migrations[(v - 1) as usize];
+            let sql = if direction == "up" {
+                mg.up.as_str()
+            } else {
+                mg.down.as_deref().unwrap_or_default()
+            };
+            if let Some(on_start) = self.on_start.as_mut() {
+                on_start(v, &mg.name, direction, sql);
+            }
+            run_half(
+                guard.session,
+                &self.version_table,
+                &mg.name,
+                direction,
+                sql,
+                new_version,
+            )?;
+        }
+        guard.session.commit()?;
+        guard.armed = false;
+        Ok(())
+    }
+
     /// Run one migration half plus the version bump in a single write transaction
     /// (design.md §6). Each statement runs via `execute_script` joining the open
     /// transaction, which rejects in-script `BEGIN`/`COMMIT`/`ROLLBACK` (`0A000`) so the
@@ -234,24 +304,16 @@ impl Migrator {
             on_start(sequence, name, direction, sql);
         }
         self.session.begin(true)?;
-        for span in split_statements(sql) {
-            if let Err(e) = self.session.execute_script(span.text()) {
-                let _ = self.session.rollback();
-                return Err(MigrateError::Migration {
-                    name: name.to_string(),
-                    direction,
-                    statement: span.text().to_string(),
-                    source: e,
-                });
-            }
-        }
-        let bump = format!(
-            "update {} set version = {}",
-            self.version_table, new_version
-        );
-        if let Err(e) = self.session.execute_script(&bump) {
+        if let Err(e) = run_half(
+            &mut self.session,
+            &self.version_table,
+            name,
+            direction,
+            sql,
+            new_version,
+        ) {
             let _ = self.session.rollback();
-            return Err(MigrateError::Engine(e));
+            return Err(e);
         }
         self.session.commit()?;
         Ok(())
@@ -288,6 +350,48 @@ impl Migrator {
                 "version table {} has no row",
                 self.version_table
             ))),
+        }
+    }
+}
+
+/// Run each statement of one migration half, then bump the version to `new_version`, on the
+/// session's open transaction. A failing statement is a [`MigrateError::Migration`] naming the
+/// migration and the statement; the caller rolls back.
+fn run_half(
+    session: &mut Session,
+    version_table: &str,
+    name: &str,
+    direction: &'static str,
+    sql: &str,
+    new_version: u32,
+) -> Result<(), MigrateError> {
+    for span in split_statements(sql) {
+        if let Err(e) = session.execute_script(span.text()) {
+            return Err(MigrateError::Migration {
+                name: name.to_string(),
+                direction,
+                statement: span.text().to_string(),
+                source: e,
+            });
+        }
+    }
+    let bump = format!("update {version_table} set version = {new_version}");
+    session.execute_script(&bump)?;
+    Ok(())
+}
+
+/// Rolls back the single-transaction run's open transaction when dropped while armed — on an
+/// error return and while a panic from `on_start` unwinds (design.md §6.3). Disarmed only after
+/// a successful commit. A rollback with no open transaction is a no-op.
+struct RollbackGuard<'a> {
+    session: &'a mut Session,
+    armed: bool,
+}
+
+impl Drop for RollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.session.rollback();
         }
     }
 }

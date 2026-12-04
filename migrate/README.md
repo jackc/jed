@@ -94,12 +94,34 @@ const m = new Migrator(db, migrations, {
 });
 ```
 
+## All or nothing
+
+By default each migration step commits on its own, so a failed run stops at the last migration
+that succeeded and a re-run resumes from there. The single-transaction option runs the whole run in
+one transaction instead: the database reaches the target version, or nothing changes. A down run
+through an irreversible migration is refused before anything runs ([`design.md`](design.md) §6.3):
+
+```go
+m, _ := migrate.NewMigrator(db, migrations, migrate.Options{SingleTransaction: true})
+```
+
+```rust
+let opts = jed_migrate::Options { single_transaction: true, ..Default::default() };
+```
+
+```ts
+const m = new Migrator(db, migrations, { singleTransaction: true });
+```
+
+The run holds jed's single writer until it commits, which is why it is not the default.
+
 ## CLI
 
 The `jed` CLI bundles the Rust crate as the `jed migrate` subcommand:
 
 ```
 jed migrate app.jed                 # apply every migration (creates app.jed if absent)
+jed migrate --single-transaction app.jed  # ... all or nothing, in one transaction
 jed migrate -d 2 app.jed            # migrate up/down to version 2
 jed migrate status app.jed          # current version, target, pending count
 jed migrate set-version 2 app.jed   # adopt an existing database: record version 2, run nothing

@@ -369,6 +369,147 @@ test("a throwing onStart aborts before the step's transaction opens", () => {
   }
 });
 
+// ───────────────────────────── single-transaction mode ─────────────────────────────
+
+test("singleTransaction round-trips", () => {
+  const db = memDb();
+  const { opts, events } = recordingOptions();
+  const m = new Migrator(db, loadMigrations(testdata("blog")), {
+    ...opts,
+    singleTransaction: true,
+  });
+  try {
+    const mg = m.migrations;
+    // Up 0 → 3 in one transaction: onStart still fires once per step, in walk order.
+    m.migrate();
+    assert.equal(m.currentVersion(), 3);
+    assert.deepEqual(tableNames(db), ["posts", "schema_version", "users"]);
+    assert.deepEqual(events, [
+      [1, mg[0].name, "up", mg[0].up],
+      [2, mg[1].name, "up", mg[1].up],
+      [3, mg[2].name, "up", mg[2].up],
+    ]);
+    // The fast path runs nothing.
+    events.length = 0;
+    m.migrate();
+    assert.deepEqual(events, []);
+    // Down 3 → 0 in one transaction: each step reports the migration it reverses.
+    m.migrateTo(0);
+    assert.equal(m.currentVersion(), 0);
+    assert.deepEqual(tableNames(db), ["schema_version"]);
+    assert.deepEqual(events, [
+      [3, mg[2].name, "down", mg[2].down],
+      [2, mg[1].name, "down", mg[1].down],
+      [1, mg[0].name, "down", mg[0].down],
+    ]);
+  } finally {
+    m.close();
+  }
+});
+
+test("singleTransaction rolls back the whole run on a failure", () => {
+  const migrations = loadMigrations(testdata("all_or_nothing"));
+  // Per step, the failing 003 leaves the database at 2.
+  const perStep = new Migrator(memDb(), migrations);
+  try {
+    assert.throws(() => perStep.migrate(), MigrationError);
+    assert.equal(perStep.currentVersion(), 2);
+  } finally {
+    perStep.close();
+  }
+  // In one transaction, the same failure leaves the database at 0, with neither table.
+  const db = memDb();
+  const { opts, events } = recordingOptions();
+  const m = new Migrator(db, migrations, { ...opts, singleTransaction: true });
+  try {
+    let caught: unknown;
+    try {
+      m.migrate();
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught instanceof MigrationError, `expected MigrationError, got ${caught}`);
+    assert.equal(caught.migration, "003_fill_parts");
+    assert.equal(caught.direction, "up");
+    assert.equal(caught.sqlState(), "42P01");
+    assert.equal(m.currentVersion(), 0); // the whole run rolled back
+    assert.deepEqual(tableNames(db), ["schema_version"]);
+    // Every step that ran was reported; the last names the one that failed.
+    assert.deepEqual(
+      events.map((e) => e[1]),
+      ["001_create_gadgets", "002_create_parts", "003_fill_parts"],
+    );
+    // No transaction is left open: the migrator keeps working.
+    m.migrateTo(2);
+    assert.equal(m.currentVersion(), 2);
+  } finally {
+    m.close();
+  }
+});
+
+test("singleTransaction refuses an irreversible down up front", () => {
+  const migrations = loadMigrations(testdata("all_or_nothing"));
+  // Per step, the down walk 2 → 0 commits 002's down, then refuses 001.
+  const perStep = new Migrator(memDb(), migrations);
+  try {
+    perStep.migrateTo(2);
+    assert.throws(
+      () => perStep.migrateTo(0),
+      (e: unknown) => e instanceof IrreversibleMigrationError && e.sequence === 1,
+    );
+    assert.equal(perStep.currentVersion(), 1);
+  } finally {
+    perStep.close();
+  }
+  // In one transaction it is refused before anything runs: no step, no onStart call.
+  const db = memDb();
+  const { opts, events } = recordingOptions();
+  const m = new Migrator(db, migrations, { ...opts, singleTransaction: true });
+  try {
+    m.migrateTo(2);
+    events.length = 0;
+    assert.throws(
+      () => m.migrateTo(0),
+      (e: unknown) =>
+        e instanceof IrreversibleMigrationError &&
+        e.sequence === 1 &&
+        e.migration === "001_create_gadgets",
+    );
+    assert.deepEqual(events, []);
+    assert.equal(m.currentVersion(), 2); // unmoved
+    assert.deepEqual(tableNames(db), ["gadgets", "parts", "schema_version"]);
+    // A down walk that stops above the irreversible migration still runs.
+    m.migrateTo(1);
+  } finally {
+    m.close();
+  }
+});
+
+test("singleTransaction rolls back the whole run when onStart throws", () => {
+  const db = memDb();
+  const boom = new Error("boom");
+  const m = new Migrator(db, loadMigrations(testdata("blog")), {
+    singleTransaction: true,
+    onStart: (sequence) => {
+      if (sequence === 2) throw boom;
+    },
+  });
+  try {
+    assert.throws(
+      () => m.migrate(),
+      (e: unknown) => e === boom,
+    );
+    // Step 1 ran inside the run's transaction, so it rolled back with it.
+    assert.equal(m.currentVersion(), 0);
+    assert.deepEqual(tableNames(db), ["schema_version"]);
+    // No transaction is left open: a run that stops short of step 2 commits.
+    m.migrateTo(1);
+    assert.equal(m.currentVersion(), 1);
+  } finally {
+    m.close();
+  }
+});
+
 test("custom version table", () => {
   const db = memDb();
   const m = new Migrator(db, loadMigrations(testdata("blog")), { versionTable: "migration_state" });

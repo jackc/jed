@@ -634,6 +634,121 @@ fn migrate_failing_statement_exits_2() {
 }
 
 #[test]
+fn migrate_single_transaction_is_all_or_nothing() {
+    let db = tmp("migrate_single_tx.jed");
+    let db_str = db.to_str().unwrap();
+    let migs = migrate_testdata("all_or_nothing");
+    let tables = |db_str: &str| {
+        let r = run(
+            &["-c", "SELECT name FROM jed_tables ORDER BY name", db_str],
+            "",
+        );
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        r.stdout
+    };
+
+    // 003 fails: in one transaction nothing is applied (exit 2), and no step line prints.
+    let r = run(
+        &["migrate", "--single-transaction", "-m", &migs, db_str],
+        "",
+    );
+    assert_eq!(r.code, 2, "{}", r.stderr);
+    assert!(r.stderr.contains("003_fill_parts"), "{}", r.stderr);
+    assert!(
+        r.stderr
+            .contains("nothing was applied: the database is still at version 0"),
+        "{}",
+        r.stderr
+    );
+    assert!(!r.stdout.contains("up "), "{}", r.stdout);
+    let r = run(&["migrate", "status", "-m", &migs, db_str], "");
+    assert!(r.stdout.contains("version:  0 of 3"), "{}", r.stdout);
+    let t = tables(db_str);
+    assert!(!t.contains("gadgets") && !t.contains("parts"), "{t}");
+
+    // Up to 2 in one transaction: the step lines print after the commit.
+    let r = run(
+        &[
+            "migrate",
+            "--single-transaction",
+            "-d",
+            "2",
+            "-m",
+            &migs,
+            db_str,
+        ],
+        "",
+    );
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    assert!(
+        r.stdout.contains("up    001_create_gadgets"),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("up    002_create_parts"), "{}", r.stdout);
+    assert!(
+        r.stdout
+            .contains("done — now at version 2 (one transaction)"),
+        "{}",
+        r.stdout
+    );
+
+    // Down through the irreversible 001 is refused before anything runs: 002 is not reversed.
+    let r = run(
+        &[
+            "migrate",
+            "--single-transaction",
+            "-d",
+            "0",
+            "-m",
+            &migs,
+            db_str,
+        ],
+        "",
+    );
+    assert_eq!(r.code, 2);
+    assert!(r.stderr.contains("irreversible"), "{}", r.stderr);
+    assert!(tables(db_str).contains("parts"));
+    let r = run(&["migrate", "status", "-m", &migs, db_str], "");
+    assert!(r.stdout.contains("version:  2 of 3"), "{}", r.stdout);
+
+    // A redo is two runs, so it is a usage error; the flag is apply-only.
+    let r = run(
+        &[
+            "migrate",
+            "--single-transaction",
+            "-d",
+            "-+1",
+            "-m",
+            &migs,
+            db_str,
+        ],
+        "",
+    );
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("cannot redo"), "{}", r.stderr);
+    let r = run(
+        &[
+            "migrate",
+            "status",
+            "--single-transaction",
+            "-m",
+            &migs,
+            db_str,
+        ],
+        "",
+    );
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr.contains("unknown flag: --single-transaction"),
+        "{}",
+        r.stderr
+    );
+
+    remove_db(&db);
+}
+
+#[test]
 fn migrate_bad_target_exits_1() {
     let db = tmp("migrate_bad.jed");
     let db_str = db.to_str().unwrap();

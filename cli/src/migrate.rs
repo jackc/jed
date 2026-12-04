@@ -25,6 +25,8 @@ usage: jed migrate [OPTIONS] DBFILE          apply migrations up/down to a targe
   -d, --destination TARGET   integer | +N | -N | -+N | last   (default: last)
   -m, --migrations DIR       migrations directory              (default: ./migrations)
       --version-table NAME   override the default `schema_version` table
+      --single-transaction   apply only: run every step in one transaction, so a failure
+                             leaves DBFILE at the version it started at
       --key-file FILE        the 32-byte key of an encrypted DBFILE (or of a new one)
       --passphrase-file FILE the passphrase of an encrypted DBFILE, from FILE
       --passphrase           prompt for that passphrase on the terminal
@@ -58,6 +60,8 @@ struct Common {
     dir: PathBuf,
     version_table: Option<String>,
     dest: String, // apply only; ignored by status
+    /// apply only: the whole run in one transaction (design.md §6.3).
+    single_transaction: bool,
     /// The credential of an encrypted DBFILE (cli.md §3).
     credential: Option<crate::credential::CredentialSource>,
 }
@@ -69,14 +73,16 @@ impl Default for Common {
             dir: PathBuf::from("migrations"),
             version_table: None,
             dest: "last".to_string(),
+            single_transaction: false,
             credential: None,
         }
     }
 }
 
 /// Parse the flags shared by `apply`, `status`, and `set-version` (`-d`/`-m`/`--version-table`) plus one
-/// positional DBFILE. `allow_dest` gates whether `-d`/`--destination` is accepted.
-fn parse_common(argv: &[String], allow_dest: bool) -> Result<Common, String> {
+/// positional DBFILE. `apply` gates the apply-only flags, `-d`/`--destination` and
+/// `--single-transaction`.
+fn parse_common(argv: &[String], apply: bool) -> Result<Common, String> {
     let mut c = Common::default();
     let mut it = argv.iter();
     while let Some(arg) = it.next() {
@@ -90,7 +96,8 @@ fn parse_common(argv: &[String], allow_dest: bool) -> Result<Common, String> {
             continue;
         }
         match arg.as_str() {
-            "-d" | "--destination" if allow_dest => c.dest = value_for("-d")?,
+            "-d" | "--destination" if apply => c.dest = value_for("-d")?,
+            "--single-transaction" if apply => c.single_transaction = true,
             "-m" | "--migrations" => c.dir = PathBuf::from(value_for("-m")?),
             "--version-table" => c.version_table = Some(value_for("--version-table")?),
             s if s.starts_with('-') && s != "-" => return Err(format!("unknown flag: {s}")),
@@ -115,6 +122,13 @@ fn run_apply(argv: &[String]) -> u8 {
     let Some(db_path) = c.db.clone() else {
         return usage_error("a DBFILE is required");
     };
+    // A redo resolves to two targets, so to two library runs; one transaction cannot span them
+    // (design.md §9). Refused before DBFILE is opened or created.
+    if c.single_transaction && c.dest.trim().starts_with("-+") {
+        return usage_error(
+            "--single-transaction cannot redo (-d -+N): a redo is two runs, a down then an up",
+        );
+    }
     let db = match open_or_create(&db_path, &c) {
         Ok(db) => db,
         Err(code) => return code,
@@ -132,9 +146,21 @@ fn run_apply(argv: &[String]) -> u8 {
         Ok(t) => t,
         Err(e) => return usage_error(&e.to_string()),
     };
-    match apply_targets(&mut m, &targets) {
+    if !c.single_transaction {
+        return match apply_targets(&mut m, &targets) {
+            Ok(()) => 0,
+            Err(e) => migrate_error(&e),
+        };
+    }
+    match apply_in_one_transaction(&mut m, current, &targets) {
         Ok(()) => 0,
-        Err(e) => migrate_error(&e),
+        Err(e) => {
+            let code = migrate_error(&e);
+            eprintln!(
+                "jed migrate: nothing was applied: the database is still at version {current}"
+            );
+            code
+        }
     }
 }
 
@@ -160,6 +186,37 @@ fn apply_targets(m: &mut Migrator, targets: &[u32]) -> Result<(), MigrateError> 
         println!("already at version {cur}, nothing to do");
     } else {
         println!("done — now at version {cur}");
+    }
+    Ok(())
+}
+
+/// `--single-transaction`: run the whole walk to the one resolved target as a single library
+/// call (design.md §6.3), then print the per-step lines — they hold only once the run has
+/// committed. On a failure nothing was applied, so the database is still at `current` (the
+/// caller says so after the error).
+fn apply_in_one_transaction(
+    m: &mut Migrator,
+    current: u32,
+    targets: &[u32],
+) -> Result<(), MigrateError> {
+    let target = *targets.last().unwrap_or(&current);
+    let mut lines = Vec::new();
+    let mut cur = current;
+    while cur != target {
+        let up = target > cur;
+        let seq = if up { cur + 1 } else { cur }; // the migration being applied/reversed
+        let name = &m.migrations()[(seq - 1) as usize].name;
+        lines.push(format!("{}  {name}", if up { "up  " } else { "down" }));
+        cur = if up { cur + 1 } else { cur - 1 };
+    }
+    m.migrate_to(target)?;
+    if lines.is_empty() {
+        println!("already at version {current}, nothing to do");
+    } else {
+        for line in &lines {
+            println!("{line}");
+        }
+        println!("done — now at version {target} (one transaction)");
     }
     Ok(())
 }
@@ -575,6 +632,7 @@ fn build_migrator(db: &Database, c: &Common) -> Result<Migrator, u8> {
         migrations,
         Options {
             version_table: c.version_table.clone(),
+            single_transaction: c.single_transaction,
             ..Options::default()
         },
     )
