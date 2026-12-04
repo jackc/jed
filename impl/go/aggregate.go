@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // Aggregate accumulation and aggregate/window detection (spec/design/aggregates.md). This file holds
@@ -533,12 +534,27 @@ func (a *acc) clone() *acc {
 	return &c
 }
 
+// minMaxCompareCharge meters one MIN/MAX fold comparison of a variable-length pair as GREATEST/LEAST
+// meters theirs (spec/design/cost.md §3): a pair of text or bpchar values under a collation charges
+// collate over both operands' code points, any other text, bpchar or bytea pair the size-scaled
+// varlen_compare. Other types charge nothing: their folds stay direct compares like the sort's.
+func minMaxCompareCharge(coll *compiledCollation, cur, v Value, m *costMeter) error {
+	if x, y, ok := stringPair(v, cur); coll != nil && ok {
+		m.Charge(costs.Collate * int64(utf8.RuneCountInString(x)+utf8.RuneCountInString(y)))
+	} else if w := varlenCompareWork(v, cur); w > 1 {
+		m.Charge(costs.VarlenCompare * (w - 1))
+	} else {
+		return nil
+	}
+	return m.Guard()
+}
+
 // fold folds one input value into the accumulator. NULL arguments are skipped (COUNT(*)
 // ignores the value and always counts). Traps 22003 on SUM/AVG overflow at the result bound.
 // A decimal SUM/AVG fold charges size-scaled decimal_work against the running accumulator
-// (the `+` formula — spec/design/cost.md §3 "decimal_work"); MIN/MAX folds are direct Value
-// compares like the sort's and stay unmetered — under a collation too, where they compare sort keys
-// like a collated sort (spec/design/collation.md §11).
+// (the `+` formula — spec/design/cost.md §3 "decimal_work"); a MIN/MAX fold over text, bpchar or
+// bytea charges each comparison like GREATEST/LEAST's (minMaxCompareCharge) — under a collation it
+// compares sort keys like a collated sort (spec/design/collation.md §11).
 func (a *acc) fold(v Value, m *costMeter) error {
 	switch a.plan {
 	case planCountStar:
@@ -578,6 +594,9 @@ func (a *acc) fold(v Value, m *costMeter) error {
 			if !a.hasCur {
 				a.cur, a.hasCur = v, true
 			} else {
+				if err := minMaxCompareCharge(a.collation, a.cur, v, m); err != nil {
+					return err
+				}
 				c, err := collatedOrValueCmp(a.collation, a.cur, v)
 				if err != nil {
 					return err

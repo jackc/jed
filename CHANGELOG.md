@@ -73,6 +73,11 @@ All notable changes to jed are documented here. The format follows
 
 ### Changed
 
+- **`MIN` and `MAX` over `text`, `char(n)` and `bytea` are metered.** Each comparison of an
+  aggregate fold now charges what the same comparison costs in `GREATEST`/`LEAST`: `varlen_compare`
+  by the shorter operand's length, or `collate` by both operands' code points under a collation.
+  A query folding long strings costs more units and can now reach `max_cost`; other types' folds
+  are unchanged ([cost.md §3](spec/design/cost.md)).
 - **More writes keep a large value's stored chain instead of reading and rewriting it.** An
   `ON CONFLICT DO UPDATE` that leaves a large column alone, a table rewrite (`ALTER TABLE … ADD
   COLUMN … DEFAULT`, `DROP COLUMN`, a type change of another column), and later statements on a

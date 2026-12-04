@@ -384,8 +384,12 @@ The rules:
   `lt3 OR eq3` internally (the "helpers are not separately charged" rule above).
 - **Aggregate folds**: each `SUM`/`AVG` accumulate over decimals charges the `+` formula
   against the running accumulator (deterministic — rows fold in scan order, which is key
-  order). `MIN`/`MAX` folds are direct `Value` compares like the sort's, and stay unmetered
-  (the boundary below).
+  order). A `MIN`/`MAX` fold over decimals is a direct `Value` compare like the sort's and stays
+  unmetered (the boundary below). A `MIN`/`MAX` fold over `text`, `bpchar` or `bytea` is metered
+  as `GREATEST`/`LEAST` meter theirs (2026-12): each comparison after the group's first non-NULL
+  input charges `varlen_compare · (W − 1)`, or under a collation `collate` over both operands' code
+  points (the collated comparison of § "`varlen_compare`"), then checks the ceiling. The batched
+  and columnar folds charge the same. Integer, float and other fixed-width folds charge nothing.
 - **Linear single-pass work stays flat**: unary `−` / `abs`, casts and `round`/typmod
   rescale, literal parse, rendering, and the key-canonicalization in GROUP BY/DISTINCT are
   all O(digits) one-pass over a value the scan already paid for (`page_read` chains +
@@ -1096,10 +1100,10 @@ from analyzed average widths is a follow-on under [estimator.md](estimator.md) �
 metered event is re-pinned before the estimator counts it.
 
 **Still unmetered, and still open.** The comparisons inside a sort, a hash table's probes and
-collision checks, and sort merge passes remain unmetered; the per-row charge bounds them. Two
-amplifiers of the same kind stay open: an aggregate `MIN`/`MAX` fold over `text` or `bytea` makes one
-unmetered comparison per row (§ "`decimal_work`" — unlike `GREATEST`/`LEAST`, which are metered), and
-an index build sorts its entries as unmetered maintenance (§ "What is NOT metered").
+collision checks, and sort merge passes remain unmetered; the per-row charge bounds them. One
+amplifier of the same kind stays open: an index build sorts its entries as unmetered maintenance
+(§ "What is NOT metered"). An aggregate `MIN`/`MAX` fold over `text`, `bpchar` or `bytea` was the
+other; it is metered since 2026-12 (§ "`decimal_work`", "Aggregate folds").
 
 **Existing costs.** A query that sorts, groups, dedups, or partitions on a variable-width key costs
 more under these units. A core that implements them re-pins the affected `# cost:` directives in the
@@ -2074,8 +2078,8 @@ evaluation. It deliberately does **not** meter:
   on join search so untrusted SQL cannot request unbounded exponential planning work.
 - **`ORDER BY` sort-internal comparisons** — the sort compares `Value`s directly, not
   through the expression evaluator, so they are outside the `operator_eval` unit (and the
-  `decimal_work` unit — `MIN`/`MAX` folds are the same direct compare and share this
-  boundary). This holds for a **multi-key** sort too (each key's comparison is the same
+  `decimal_work` unit — a decimal `MIN`/`MAX` fold is the same direct compare and shares this
+  boundary; a `text`/`bpchar`/`bytea` one is metered, § "`decimal_work`" "Aggregate folds"). This holds for a **multi-key** sort too (each key's comparison is the same
   direct `Value` compare), so adding keys or `NULLS FIRST|LAST` placement changes no cost. It
   also holds when the sort **spills to disk** under `work_mem` ([spill.md](spill.md)): the
   external merge sort's run-spill / k-way-merge comparisons and its temp-file I/O are

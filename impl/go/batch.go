@@ -1312,7 +1312,10 @@ func foldAggBatch(a *acc, spec *aggSpec, survivors []storedRow, env *evalEnv, me
 				continue
 			}
 			// A text MIN/MAX under a collation compares sort keys, exactly like acc.fold
-			// (spec/design/collation.md §1).
+			// (spec/design/collation.md §1), and is metered as acc.fold meters it.
+			if err := minMaxCompareCharge(a.collation, a.cur, v, meter); err != nil {
+				return err
+			}
 			c, err := collatedOrValueCmp(a.collation, a.cur, v)
 			if err != nil {
 				return err

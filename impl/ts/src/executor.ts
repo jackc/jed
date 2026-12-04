@@ -668,6 +668,7 @@ import {
   zoneRenderCount,
   sqlLiteral,
   bpcharTrim,
+  stringPair,
 } from "./value.ts";
 import {
   type EvalOpts as JsonPathEvalOpts,
@@ -749,6 +750,8 @@ import {
   passingBindingsSteps,
   subqueryRowValue,
   toDecimal,
+  varlenCompareCost,
+  varlenCompareWork,
 } from "./eval.ts";
 import {
   assignmentError,
@@ -48161,12 +48164,28 @@ function foldSmallValue(a: Acc, v: Value, m: Meter): boolean {
 
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
+// minMaxCompareCharge meters one MIN/MAX fold comparison of a variable-length pair as GREATEST/LEAST
+// meters theirs (spec/design/cost.md §3): a pair of text or bpchar values under a collation charges
+// collate over both operands' code points, any other text, bpchar or bytea pair the size-scaled
+// varlen_compare. Other types charge nothing: their folds stay direct compares like the sort's.
+function minMaxCompareCharge(coll: Collation | null, cur: Value, v: Value, m: Meter): void {
+  const pair = coll !== null ? stringPair(v, cur) : null;
+  if (pair !== null) {
+    m.charge(COSTS.collate * BigInt(Array.from(pair[0]).length + Array.from(pair[1]).length));
+  } else {
+    const w = varlenCompareWork(v, cur);
+    if (w <= 1) return;
+    m.charge(varlenCompareCost(w - 1));
+  }
+  m.guard();
+}
+
 // foldAcc folds one input value into the accumulator. NULL arguments are skipped (COUNT(*)
 // ignores the value and always counts). Traps 22003 on SUM overflow at the result bound.
 // A decimal SUM/AVG fold charges size-scaled decimal_work against the running accumulator
-// (the `+` formula — spec/design/cost.md §3 "decimal_work"); MIN/MAX folds are direct Value
-// compares like the sort's and stay unmetered — under a collation too, where they compare sort keys
-// like a collated sort (spec/design/collation.md §11).
+// (the `+` formula — spec/design/cost.md §3 "decimal_work"); a MIN/MAX fold over text, bpchar or
+// bytea charges each comparison like GREATEST/LEAST's (minMaxCompareCharge) — under a collation it
+// compares sort keys like a collated sort (spec/design/collation.md §11).
 export function foldAcc(a: Acc, v: Value, m: Meter): void {
   switch (a.plan) {
     case "regrCount":
@@ -48264,6 +48283,7 @@ export function foldAcc(a: Acc, v: Value, m: Meter): void {
       if (v.kind !== "null") {
         if (a.cur === null) a.cur = v;
         else {
+          minMaxCompareCharge(a.collation ?? null, a.cur, v, m);
           const c = collatedOrValueCmp(a.collation ?? null, a.cur, v);
           const keepCur = a.plan === "min" ? c <= 0 : c >= 0;
           if (!keepCur) a.cur = v;

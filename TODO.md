@@ -346,7 +346,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ bound the interior skeleton and resident GiST R-tree once they page
     ([memory.md §8](spec/design/memory.md)).
 - [x] **Per-row key metering.** → [cost.md §3](spec/design/cost.md)
-  - [ ] _follow-on:_ meter `MIN`/`MAX` over `text`/`bytea` (one unmetered comparison per row).
+  - [x] _follow-on:_ meter `MIN`/`MAX` over `text`/`bytea` (one unmetered comparison per row):
+    metered like `GREATEST`/`LEAST` (cost.md §3 "Aggregate folds", `expr/minmax_varlen_cost.test`).
   - [ ] _follow-on:_ price the key units in the estimator from analyzed widths ([estimator.md §2](spec/design/estimator.md)).
 - [x] **Point-lookup, cold-read and INSERT performance.** → [benchmarks.md](spec/design/benchmarks.md), [pager.md](spec/design/pager.md)
   - [ ] _follow-on:_ Rust's in-place dirty DELETE/rebalance ([transactions.md §3](spec/design/transactions.md))

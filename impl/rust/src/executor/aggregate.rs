@@ -185,9 +185,10 @@ impl Acc {
     /// Fold one input value into the accumulator. NULL arguments are skipped (COUNT(*) ignores
     /// the value and always counts). Traps 22003 on SUM/AVG overflow at the result bound.
     /// A decimal SUM/AVG fold charges size-scaled `decimal_work` against the running
-    /// accumulator (the `+` formula — spec/design/cost.md §3 "decimal_work"); MIN/MAX folds
-    /// are direct Value compares like the sort's and stay unmetered — under a collation too, where
-    /// they compare sort keys like a collated sort (spec/design/collation.md §11).
+    /// accumulator (the `+` formula — spec/design/cost.md §3 "decimal_work"); a MIN/MAX fold
+    /// over text, bpchar or bytea charges each comparison like GREATEST/LEAST's
+    /// (`min_max_compare_charge`) — under a collation it compares sort keys like a collated sort
+    /// (spec/design/collation.md §11).
     pub(crate) fn fold(&mut self, value: Value, m: &mut Meter) -> Result<()> {
         match self {
             Acc::CountStar(n) => *n += 1,
@@ -275,6 +276,7 @@ impl Acc {
                     let next = match cur.take() {
                         None => value,
                         Some(c) => {
+                            min_max_compare_charge(collation.as_deref(), &c, &value, m)?;
                             let ord = collated_or_value_cmp(collation.as_deref(), &c, &value)?;
                             let keep_current = if *is_min {
                                 ord != std::cmp::Ordering::Greater
@@ -924,6 +926,28 @@ fn push_string_agg_bytes(out: &mut Vec<u8>, v: &Value) {
 /// PostgreSQL's float8_accum (and float4_accum, which widens to f64 first) — the Youngs-Cramer update
 /// of the one-argument float moments (aggregates.md §23). A finite input whose update overflows to
 /// ±Inf traps 22003; an infinite or NaN input makes Sxx NaN.
+/// Meters one MIN/MAX fold comparison of a variable-length pair as GREATEST/LEAST meters theirs
+/// (spec/design/cost.md §3): a pair of text or bpchar values under a collation charges `collate`
+/// over both operands' code points, any other text, bpchar or bytea pair the size-scaled
+/// `varlen_compare`. Other types charge nothing: their folds stay direct compares like the sort's.
+fn min_max_compare_charge(
+    collation: Option<&Collation>,
+    cur: &Value,
+    v: &Value,
+    m: &mut Meter,
+) -> Result<()> {
+    if let (Some(_), Some((x, y))) = (collation, crate::value::string_pair(v, cur)) {
+        m.charge(COSTS.collate * (x.chars().count() + y.chars().count()) as i64);
+    } else {
+        let w = varlen_compare_work(v, cur);
+        if w <= 1 {
+            return Ok(());
+        }
+        m.charge(COSTS.varlen_compare * (w - 1));
+    }
+    m.guard()
+}
+
 fn fold_float_moment(n: &mut f64, sx: &mut f64, sxx: &mut f64, x: f64) -> Result<()> {
     let n1 = *n + 1.0;
     let sx1 = *sx + x;
