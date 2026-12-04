@@ -30,6 +30,7 @@ All integers are **big-endian** and unsigned, as in the file format. The field t
 | `digest_list` | `u32` count, then `count` × (`u32` page index, `u64` page digest: the page's manifest identity, a CRC-32 in the low bits since format v53) |
 | `page_list` | `u32` count, then `count` × `page` |
 | `indexed_page_list` | `u32` count, then `count` × (`u32` page index, `page`) |
+| `string_list` | `u32` count, then `count` × `string` |
 | `credential` | `u8` kind, then: `0` none (nothing follows); `1` a passphrase (a `string`); `2` a key (32 raw bytes). Any other kind is malformed |
 
 A decoder rejects a body that ends before its last field or that has bytes after it. A `flags`
@@ -63,11 +64,15 @@ A client may pipeline: it may send further requests before earlier replies arriv
 ## 3. Messages
 
 [messages.toml](messages.toml) is the catalog. Request codes are `0x01`–`0x3F`, reply codes
-`0x40`–`0x7D`, and `0x7E`/`0x7F` are `notice` and `error`. A message's `phase` is the
+`0x40`–`0x7C`, `0x7D`/`0x7E` are the owner's unsolicited `commit_notice` and `notice`, and `0x7F` is
+`error`. A message's `phase` is the
 page-service.md §16 phase that first uses it. Phases 2, 3, 4, and 6 have landed (phase 6, backup, needs no
 message of its own: §6.6). **Messages of phases not
-yet landed are provisional: the phase that lands them may revise their bodies.** The protocol version stays **1** until the first
-release that ships the page service; after that, any change to a landed message needs a new version.
+yet landed are provisional: the phase that lands them may revise their bodies.** Version **1** shipped with the page service
+(v0.3.0); any change to a landed message needs a new version. **Version 2** gave `commit_end` the
+commit's table set and added commit notices (§3.8, change-notifications.md). Every core speaks only
+version 2: a version-1 peer's `hello` is refused with `0A000`, which the on-disk format change in the
+same release already forces (a process of another format cannot share the file).
 
 ### 3.1 `hello` → `hello_ok` (phase 2)
 
@@ -158,7 +163,7 @@ it ends. Its messages:
 | `begin_write` | `incarnation id16`, `last_txid u64` (as `begin_read`), `lock_timeout_ms u64` (the client session's; 0 = no deadline), `flags u8` (bit 0: **relaxed** — the client's handle runs `synchronous = off`; bits 1–7 are 0) | `write_begun`: `incarnation id16`, `txid u64`, `invalidate u8`, `indices u32_list` (as `read_begun`), `reuse_grant bool`, `meta page`, `pending digest_list`, `reuse u32_list` |
 | `commit_begin` | `txid u64` (the new one), `meta page`, `manifest_pages indexed_page_list` (the manifest overflow chain, in chain order) | none |
 | `commit_pages` | `pages indexed_page_list` | none |
-| `commit_end` | empty | `committed`: `txid u64` |
+| `commit_end` | `flags u8` (bit 0: the commit changed the catalog; bit 1: the table set is unknown; bits 2–7 are 0), `tables string_list` (the table set) | `committed`: `txid u64` |
 | `abort` | empty | none |
 | `commit_status` | `txid u64`, `digest u64` | `commit_status_reply`: `status u8` (0 committed, 1 not committed, 2 unknown) |
 
@@ -227,7 +232,9 @@ non-empty `pending`; otherwise the committed free list under a grant, and none w
   format.md *Page header*) is also the low 16 bits of `txid`, since every page a delta sends is one
   its own commit wrote (a relaxed delta's `pending` pages, stamped earlier, never arrive). An
   encrypted page's stamp is sealed, so its manifest identity is the whole check there.
-- **Check C, at `commit_end`:** every listed page that is not a `pending` page arrived.
+- **Check C, at `commit_end`:** every listed page that is not a `pending` page arrived, and the
+  table set is well formed: its names strictly ascending by bytes (so without duplicates), each
+  non-empty, and none at all when bit 1 is set.
 
 When a check fails, the owner discards the rest of the delta and answers `commit_end` with a fatal
 `08P01`; the write transaction ends with it. Pages already written are unreachable orphans (beyond the
@@ -247,6 +254,16 @@ the connection. A write or sync failure poisons the owner: it stops serving
 (every connection closes) and its own handle refuses commits until reopened. A failure after check C
 sends no error frame, since the meta may already be durable: the client sees a lost connection and
 resolves the outcome (§6.4).
+
+**The table set** is what the commit hook reports for the commit
+([change-notifications.md](../design/change-notifications.md) §2.1): the tables and materialized
+views whose rows the commit changed, sorted by bytes, and bit 0 its `schema_changed`. The owner
+validates only its shape (check C), never its truth: a client could misreport its own commit's table
+set, as it could misreport anything else a host does through its own handle, and the set decides
+nothing in the owner but the events it reports. A client sends bit 1 with an empty list when it
+does not know the set: the commit came through a path that did not compute one, or the list would
+not fit `max_frame_length`. Bit 1 makes the commit's event an unknown-tables one, with
+`schema_changed` true.
 
 **`abort`** ends the write transaction: the write pin and the gate are released and any partial delta
 is discarded. It is a protocol violation without a write transaction (unless revoked, below).
@@ -285,7 +302,7 @@ and is allowed on a read-only connection.
 
 ### 3.7 `notice` and `error`
 
-- `notice` (owner → client, `request_id` 0): `kind u8`, `connection_id u64`. Kinds: `1` yield begun,
+- `notice` (owner → client, `request_id` 0, code `0x7E`): `kind u8`, `connection_id u64`. Kinds: `1` yield begun,
   naming the requester's connection; `2` yield cancelled; `3` shutdown begun. Unused
   `connection_id` is 0. A notice answers no request; a client acts on it as §6.5 says and otherwise
   ignores it, and a notice of an unknown kind is ignored. Phase 4.
@@ -294,6 +311,39 @@ and is allowed on a read-only connection.
   `request_id` it carries. A protocol violation is answered with a fatal `08P01` carrying the
   offending `request_id` (0 when the frame could not be decoded that far); the owner then closes the
   connection, which releases its pins.
+
+### 3.8 Commit notices (phase 8)
+
+A client whose host installed a commit hook asks its owner to tell it of commits as they land, so it
+can report them while it is idle ([change-notifications.md](../design/change-notifications.md)
+§2.2). One request, its reply, and an unsolicited frame:
+
+| Message | Body | Reply |
+|---|---|---|
+| `watch_commits` | `flags u8` (bit 0: on; bits 1–7 are 0) | `commits_watched`: `txid u64` |
+| `commit_notice` (owner → client, `request_id` 0, code `0x7D`) | `txid u64`, `flags u8` (as `commit_end`'s), `tables string_list` | — |
+
+- **`watch_commits`** with bit 0 set makes the connection a **watcher**; without it, stops. It is
+  allowed on any connection, read-only or not, at any time after `hello`, and repeating the current
+  setting is allowed. The reply's `txid` is the owner's published version when the setting took
+  effect: a watcher is sent a `commit_notice` for every reported commit published after it, and for
+  none at or before it. After a stop, notices already queued may still arrive before the reply.
+- **Reported commits** are the owner's own commits and its clients' client commits — not the
+  maintenance commit that may follow one (§6.4), not a compaction, not an unchanged commit (which
+  publishes nothing). A notice's `txid` is the commit's; its `flags` and `tables` are the commit's
+  table set: a client commit's as its `commit_end` carried it, the owner's own as its hook reports it.
+  The committing connection is not sent the notice of its own commit.
+- **Order.** Notices are sent in commit order. The owner queues a commit's notice on every other
+  watcher **when it publishes the commit**, under the lock that pins (§4), and a connection's queued
+  notices are written before any reply written after them; so a watcher always receives the notice
+  of a commit before any `read_begun` or `write_begun` whose `txid` is at or past it.
+- **Backlog.** A watcher's unwritten notices never delay a commit: the owner queues them per
+  connection and writes them apart from the committing path. When more than **256** are queued, they
+  are replaced by one notice for the newest of them with bit 1 set and an empty list (the client
+  reports one unknown-tables event for them all).
+- A connection's watch ends with it. A client that reconnects (§6.5) watches again on the new
+  connection; the commits it did not hear of in between are those after its last report and up to
+  the new reply's `txid`, which it reports as one unknown-tables event.
 
 ## 4. Owner state
 
@@ -310,6 +360,7 @@ and is allowed on a read-only connection.
 - **Resolution window.** The `(txid, digest)` pairs of the owner's most recent **256** published
   commits (its own, its clients', maintenance commits, and compactions), seeded at open with the
   committed meta slot and, when the other slot holds the commit just before it, that one too.
+- **Watchers.** The connections watching commits (§3.8), each with its queue of unwritten notices.
 - **Writer gate.** One gate per owned database, taken by the owner's own write transactions (after
   its in-process writer gate), by its compaction (without waiting), and by client write transactions.
 

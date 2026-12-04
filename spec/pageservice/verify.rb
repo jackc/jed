@@ -21,7 +21,7 @@ FIXTURES_PATH = File.join(DIR, "fixtures.toml")
 FIXTURES = TomlRB.load_file(FIXTURES_PATH)
 
 MAX_FRAME = CATALOG.fetch("max_frame_length")
-TYPES = %w[u8 u16 u32 u64 bool id16 sqlstate string page u32_list digest_list page_list indexed_page_list credential].freeze
+TYPES = %w[u8 u16 u32 u64 bool id16 sqlstate string page u32_list digest_list page_list indexed_page_list string_list credential].freeze
 
 class Malformed < StandardError
   attr_reader :kind
@@ -64,13 +64,13 @@ def check_catalog
       target = BY_NAME[reply] or fail!("#{name}: unknown reply #{reply}")
       fail!("#{name}: reply #{reply} is not a reply") unless target["direction"] == "reply"
     when "reply"
-      fail!("#{name}: reply codes are 0x40-0x7d or 0x7f") unless (0x40..0x7d).cover?(code) || code == 0x7f
+      fail!("#{name}: reply codes are 0x40-0x7c or 0x7f") unless (0x40..0x7c).cover?(code) || code == 0x7f
     when "notice"
-      fail!("#{name}: the notice code is 0x7e") unless code == 0x7e
+      fail!("#{name}: notice codes are 0x7d-0x7e") unless (0x7d..0x7e).cover?(code)
     else
       fail!("#{name}: unknown direction #{direction}")
     end
-    fail!("#{name}: phase must be 2..7") unless (2..7).cover?(m.fetch("phase"))
+    fail!("#{name}: phase must be 2..8") unless (2..8).cover?(m.fetch("phase"))
     fail!("#{name}: duplicate field") unless m["fields"].map(&:first).uniq.size == m["fields"].size
   end
 end
@@ -110,6 +110,7 @@ def parse_value(type, text, page_size)
   when "credential" then parse_credential(text)
   when "page" then parse_page(text, page_size)
   when "u32_list" then text.empty? ? [] : text.split(",").map { |v| Integer(v, 10) }
+  when "string_list" then text.empty? ? [] : text.split(",", -1)
   when "digest_list"
     text.empty? ? [] : text.split(",").map { |item| item.split("=", 2).map { |v| Integer(v, 10) } }
   when "page_list" then text.empty? ? [] : text.split(";").map { |p| parse_page(p, page_size) }
@@ -147,6 +148,7 @@ def encode_value(type, value, page_size)
     fail!("page is not page_size bytes") unless value.bytesize == page_size && page_size.positive?
     value.b
   when "u32_list" then [value.size].pack("N") + value.map { |v| encode_value("u32", v, 0) }.join
+  when "string_list" then [value.size].pack("N") + value.map { |v| encode_value("string", v, 0) }.join
   when "digest_list"
     [value.size].pack("N") + value.map { |i, d| encode_value("u32", i, 0) + encode_value("u64", d, 0) }.join
   when "page_list" then [value.size].pack("N") + value.map { |p| encode_value("page", p, page_size) }.join
@@ -215,9 +217,10 @@ def decode_value(type, reader, page_size)
     raise Malformed.new("page", "no connection page size") unless page_size.positive?
 
     reader.take(page_size)
-  when "u32_list", "digest_list", "page_list", "indexed_page_list"
+  when "u32_list", "digest_list", "page_list", "indexed_page_list", "string_list"
     count = decode_value("u32", reader, page_size)
-    item = { "u32_list" => 4, "digest_list" => 12, "page_list" => page_size, "indexed_page_list" => 4 + page_size }.fetch(type)
+    # A string_list item is at least its 4-byte length.
+    item = { "u32_list" => 4, "digest_list" => 12, "page_list" => page_size, "indexed_page_list" => 4 + page_size, "string_list" => 4 }.fetch(type)
     raise Malformed.new("count", "#{count} items of #{item} bytes") if count * item > reader.remaining
 
     Array.new(count) do
@@ -225,6 +228,7 @@ def decode_value(type, reader, page_size)
       when "u32_list" then decode_value("u32", reader, page_size)
       when "page_list" then decode_value("page", reader, page_size)
       when "digest_list" then [decode_value("u32", reader, page_size), decode_value("u64", reader, page_size)]
+      when "string_list" then decode_value("string", reader, page_size)
       else [decode_value("u32", reader, page_size), decode_value("page", reader, page_size)]
       end
     end

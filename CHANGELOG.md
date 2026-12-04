@@ -25,6 +25,9 @@ All notable changes to jed are documented here. The format follows
 - **`GENERATED ALWAYS AS (expr)` without `STORED` or `VIRTUAL` now creates a virtual generated
   column**, PostgreSQL 18's default. Until this release jed rejected that form (`0A000`), so no
   statement that used to succeed changes meaning; write `STORED` to keep a computed value on disk.
+- **The page-service protocol moves to version 2** (a client commit's table set, commit notices).
+  Processes of this release refuse a version-1 peer (`0A000`); the format change already requires
+  every process sharing a file to run this release.
 
 ### Added
 
@@ -32,7 +35,9 @@ All notable changes to jed are documented here. The format follows
   host-installed commit hook receives, after each commit, the database, its new `txid` and the
   tables the commit changed, in commit order and with no lock held; `data_version(database)` returns
   the newest visible `txid`, for a cheap "has anything committed since" check. Both see commits
-  other processes make through the page service (as events with unknown tables). Rust
+  other processes make through the page service, with their tables: a client commit carries its
+  table set to the owner, and the owner pushes each commit to clients that installed a hook, so an
+  idle client hears of it at once. Rust
   `Database::set_commit_hook` / `data_version`, Go `SetCommitHook` / `DataVersion`, TS
   `setCommitHook` / `dataVersion` on the synchronous core; the TS async runtime does not expose them
   yet.

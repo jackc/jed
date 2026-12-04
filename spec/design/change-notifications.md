@@ -48,7 +48,7 @@ one **commit event** per database a commit changed:
 |---|---|
 | `database` | `main` or the attachment's name |
 | `txid` | that database's `txid` after the commit |
-| `tables` | the tables the commit changed, sorted (§2.1); **unknown** for another process's commit |
+| `tables` | the tables the commit changed, sorted (§2.1); **unknown** when the handle could not learn them (§2.2) |
 | `schema_changed` | the commit changed the database's catalog; `true` when `tables` is unknown |
 
 A transaction that changes main and an attachment yields two events, main's first, then the
@@ -72,18 +72,40 @@ the same order (CLAUDE.md §8).
 
 ### 2.2 Another process's commits
 
-A handle learns of another process's commit only when it next looks: at a transaction begin, an
-autocommit statement's begin, or `data_version` (§1), the same points where it adopts the newer
-snapshot. The page service pushes nothing to an idle client ([page-service.md](page-service.md) §5),
-and a commit's table set does not travel over its protocol. So when a handle observes a database at
-a `txid` newer than any it has reported, it delivers **one** event for it: `txid` is the newest
-observed, `tables` is unknown, and `schema_changed` is true. Several commits observed at once fold
-into that one event. A host treats an unknown table set as "anything may have changed".
+Under the page service ([page-service.md](page-service.md)) every commit to a database passes
+through its one owner, and a client commit carries its table set to it (`commit_end`,
+[spec/pageservice/README.md](../pageservice/README.md) §3.5). So:
 
-A page client's own commits are local: they are reported with their exact tables. So is an owner's
-adoption of nothing new. An owner's maintenance commit is not reported by the owner (it changes no
-table); a page client that observes it reports it as an unknown-tables event, like any other commit
-it did not make.
+- **An owner** reports each client commit with its exact table set when it publishes it, as it
+  reports its own commits.
+- **A page client with a hook watches its owner** (README.md §3.8): the owner sends it a notice of
+  each commit another process makes, with that commit's table set, as the commit lands. The client
+  reports it at once, while idle too; it need not begin a transaction to hear of it. Its own commits
+  it reports itself, and the owner does not echo them.
+
+Only a commit whose committer did not know its set is reported with `tables` unknown (and
+`schema_changed` true). A host treats an unknown table set as "anything may have changed".
+
+What a handle hears of by no notice, it learns of when it next looks: at a transaction begin, an
+autocommit statement's begin, or `data_version` (§1), the points where it adopts a newer snapshot.
+When it observes a database at a `txid` newer than any it has reported, and the database is not one
+it watches, it delivers **one** event for it: `txid` is the newest observed, `tables` is unknown,
+and `schema_changed` is true. Several commits observed at once fold into that one event. That
+covers:
+
+- an attached database served by another process: attachments are not watched (§8);
+- the commits a client missed while it had no connection to watch on: when it reconnects after a
+  lost connection or a handoff (README.md §6.5) and watches again, the commits between its last
+  report and the new watch's `txid` fold into one unknown-tables event;
+- a backlog the owner folded: a watcher that fell more than 256 notices behind receives one notice
+  for the newest commit with its tables unknown (README.md §3.8).
+
+A hook installed on a page client starts from its owner's published `txid` when the watch takes
+effect, not from the client's older snapshot: the commits before it are not reported.
+
+An owner's maintenance commit (page-service.md §6) is reported by no one: it changes no table, the
+owner does not report it, and its notices skip it. A client that observes it while not watching
+reports it within an unknown-tables event, like any other commit it did not make.
 
 ### 2.3 Delivery
 
@@ -94,7 +116,11 @@ it did not make.
   begin on top of it. The committing call delivers the queue after it has released the writer gate
   and every lock, before returning to the host. If another thread is already delivering, that
   thread delivers the new events too, and the committing call returns without waiting. Observed
-  events (§2.2) are delivered by the call that observed them, the same way.
+  events (§2.2) are delivered by the call that observed them, the same way. Events that arrive with
+  no call to deliver them — an owner's client commit, a watcher's commit notice — are delivered by a
+  delivery thread the handle starts for them, which ends when the queue is empty (TS: a later turn
+  of the engine thread's event loop, never inside another call). The hook therefore runs while the
+  host is idle, on a thread the host did not choose.
 - **Reentrancy.** A hook may use the handle, including committing. A commit made inside a hook
   queues its events; they are delivered after the running hook returns, by the delivery already in
   progress.
@@ -107,7 +133,9 @@ it did not make.
 - **Not reported.** Unchanged commits (transactions.md §2.1), rolled-back transactions, a failed
   commit, temp-only work, and `compact` (it rewrites the file, not its contents).
 - **Cost.** A handle without a hook does no notification work beyond one flag test per commit and
-  per read begin; the table set is computed only when a hook is installed.
+  per read begin, and its owner sends it no notices. A commit computes its table set when a hook is
+  installed or the handle takes part in the page service (a client sends every commit's set; a
+  serving owner sends its own commits' sets to watchers): one identity comparison per relation.
 
 The hook runs on whichever host thread delivers. It sees no wall clock and no per-core detail: an
 event is the four fields above, identical in every core for the same commits.
@@ -123,18 +151,30 @@ event is the four fields above, identical in every core for the same commits.
 ## 4. Implementation
 
 Each `Database` keeps a notification state behind one lock: the hook, a queue of events, a
-`delivering` flag, and, per database, the newest `txid` it has reported (`seen`).
+`delivering` flag, per database the newest `txid` it has reported (`seen`), and whether main is
+watched.
 
-- **Local commits.** When a hook is installed, the commit computes each changed database's table
-  set by comparing every relation's row store in the working snapshot with the committed one (the
-  identity test the unchanged-commit rule already uses, per relation instead of per database) and
-  its `schema_changed` from the catalog generation. Once the database's commit is durable, it
-  queues the event and raises `seen`, before publishing the new root.
+- **Local commits.** When a hook is installed or the handle is a page client or a serving owner, the
+  commit computes each changed database's table set by comparing every relation's row store in the
+  working snapshot with the committed one (the identity test the unchanged-commit rule already uses,
+  per relation instead of per database) and its `schema_changed` from the catalog generation. Once
+  the database's commit is durable, it queues the event and raises `seen`, before publishing the new
+  root. A page client sends main's set in its `commit_end`.
+- **Owner.** When it publishes a client commit, an owner queues the commit's event (from the
+  `commit_end`) and raises `seen`, before its own sessions can adopt the commit, and queues a notice
+  on every other watching connection. Publishing its own commit queues the notices the same way.
+- **Watching.** Installing a hook on a page client sends `watch_commits` on (removing it, off) and
+  raises main's `seen` to the reply's `txid`. A connection that ends stops the watch; a client that
+  reconnects with a hook installed watches again and, when the reply's `txid` is above `seen`,
+  queues one unknown-tables event for it. A commit notice above `seen` queues its event and raises
+  `seen`. A page client's own commit is queued when its `committed` reply is read, before any later
+  notice: the reply and the notices share one stream, so the per-database order holds without the
+  engine thread having published the commit yet.
 - **Observation.** After a read or write begin pins the committed roots, and in `data_version`,
-  each pinned database whose `txid` is above `seen` queues an unknown-tables event and raises
-  `seen`. A local commit raises `seen` before its root is visible, so its own commit is never also
-  observed as another process's; a writer observes its base before it commits on top of it, so
-  per-database order holds.
+  each pinned database that is not watched and whose `txid` is above `seen` queues an unknown-tables
+  event and raises `seen`. A local commit raises `seen` before its root is visible, so its own commit
+  is never also observed as another process's; a writer observes its base before it commits on top of
+  it, so per-database order holds.
 - **Delivery** takes the queue's head under the lock, releases it, runs the hook, and repeats until
   the queue is empty; the `delivering` flag makes a second deliverer (another thread, or a hook's own
   commit) leave its events to the first.
@@ -150,9 +190,11 @@ and `data_version` over all of these.
 
 The cross-process case lives in the process corpus
 (`spec/conformance/process/change_notifications.process.toml`, concurrency-testing.md §10): an owner
-and a page client (every Rust/Go/Node pairing) commit in turn; each reports its own commits with
-exact tables and the other's as unknown-tables events at its next begin, and `data_version` agrees
-on both sides. Running in every pairing pins the table sets and event text across cores.
+and a page client (every Rust/Go/Node pairing) commit in turn; each reports its own commits and the
+other's with exact tables — the client while idle, from the owner's notices — and `data_version`
+agrees on both sides. Running in every pairing pins the table sets, the wire encoding of
+`commit_end` and `commit_notice`, and the event text across cores. The simulator checks every
+process's events under faults (simulation-testing.md §8.3).
 
 ## 6. Decisions and alternatives
 
@@ -164,20 +206,32 @@ on both sides. Running in every pairing pins the table sets and event text acros
   ignores the connection's own commits. jed's is the database's `txid`, which already exists, is
   the same in every process, and matches the event's `txid`; including this handle's own commits is
   what a cache invalidator wants.
-- **Unknown table sets for other processes.** Deriving them by comparing catalogs is unreliable:
-  under deferred interiors a table's root page may not move when its rows change
-  ([format.md](../fileformat/format.md), table state entry). Carrying them would extend the
-  page-service protocol (§7).
+- **Table sets travel with the commit.** A process that did not make a commit cannot derive its
+  table set by comparing catalogs: under deferred interiors a table's root page may not move when its
+  rows change ([format.md](../fileformat/format.md), table state entry). The committer knows it
+  exactly, and every client commit already passes through the owner, so `commit_end` carries it
+  (protocol version 2). The owner trusts it as it trusts the rest of the delta's meaning: it decides
+  nothing but the events reported.
+- **Pushed, not polled.** A client hears of a commit from its owner's notice rather than at its next
+  begin, so a UI or cache in another process reacts while idle. Only clients with a hook watch, so a
+  process that does not ask pays nothing; the owner already serializes every commit, so a notice
+  costs one small frame per watcher per commit. A watcher's notices are queued apart from the commit
+  path and fold past 256, so a stalled client never holds up a commit or grows the owner's memory
+  without bound.
+- **No replay window.** A watch reports commits from its reply onward; the owner keeps no history of
+  table sets. A client that reconnects reports the commits it missed as one unknown-tables event, as
+  a handle without notices would. A replay window would make reconnection exact at the cost of
+  owner state and a cursor in `watch_commits`; reconnection is rare enough that it was left out.
 
-## 7. Open questions
+## 7. Decisions recorded
 
-- _decide (maintainer):_ should a client commit carry its table set over the page service (a
-  `commit_begin` field the owner records and returns with `read_begun`), so other processes'
-  events can name tables? It is a protocol version bump.
-- _decide (maintainer):_ should the owner push a notice to idle page clients when a commit lands
-  (the `notice` frame), so they learn of commits without beginning a read?
+- Client commits carry their table set in `commit_end`, and the owner pushes commit notices to
+  watching clients (decided 2026-12-04; spec/pageservice/README.md §3.5, §3.8; protocol version 2).
 
 ## 8. Follow-ons
 
+- **Watching attached databases.** An attachment served by another process is still reported by
+  observation (§2.2). Watching it means its inner connection forwards notices to the handle's
+  notifier under the attachment's name, and re-watches when it reconnects.
 - The TS async runtime ([ts-runtime.md](ts-runtime.md)): `dataVersion` as a worker request, and
   events forwarded from the worker to a main-thread hook.

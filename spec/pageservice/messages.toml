@@ -10,9 +10,12 @@
 # reply   the reply message's name, or "none" (no reply on success).
 # phase   the page-service.md §16 phase that first uses the message. Phases not yet landed are
 #         provisional (README.md §3).
+#
+# Protocol version 2 (README.md §3) added commit_end's fields, watch_commits, commits_watched, and
+# commit_notice; version 1 is no longer spoken.
 
 schema_version = 1
-protocol_version = 1
+protocol_version = 2
 max_frame_length = 16777216
 # length u32 + code u8 + request_id u32
 header_length = 9
@@ -89,7 +92,7 @@ code = 0x08
 direction = "request"
 reply = "committed"
 phase = 3
-fields = []
+fields = ["flags:u8", "tables:string_list"]
 
 [[message]]
 name = "abort"
@@ -114,6 +117,14 @@ direction = "request"
 reply = "ownership_reply"
 phase = 4
 fields = []
+
+[[message]]
+name = "watch_commits"
+code = 0x0E
+direction = "request"
+reply = "commits_watched"
+phase = 8
+fields = ["flags:u8"]
 
 # Reserved. snapshot_stream: phase 6 (backup) needs no message of its own — the backup reads pages
 # with read_pages (README.md §6.6); the code is kept for an owner-side page stream, should SSH
@@ -184,6 +195,20 @@ code = 0x4B
 direction = "reply"
 phase = 4
 fields = ["status:u8"]
+
+[[message]]
+name = "commits_watched"
+code = 0x4E
+direction = "reply"
+phase = 8
+fields = ["txid:u64"]
+
+[[message]]
+name = "commit_notice"
+code = 0x7D
+direction = "notice"
+phase = 8
+fields = ["txid:u64", "flags:u8", "tables:string_list"]
 
 [[message]]
 name = "notice"

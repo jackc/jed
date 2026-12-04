@@ -430,11 +430,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] **Change notifications.** → [change-notifications.md](spec/design/change-notifications.md)
   - [ ] _follow-on:_ the TS async runtime: `dataVersion` as a worker request and events forwarded to
     a main-thread hook (§8).
-  - _decide (maintainer):_ should a client commit carry its table set over the page service, so
-    other processes' events can name tables instead of reporting them unknown (a protocol version
-    bump, §7)?
-  - _decide (maintainer):_ should an owner push a notice to idle page clients when a commit lands,
-    so they learn of it without beginning a read (§7)?
+  - [x] _follow-on:_ client commits carry their table set, and owners push commit notices to
+    watching clients (page-service protocol version 2, §2.2; spec/pageservice/README.md §3.8).
+  - [ ] _follow-on:_ watch attached databases served by another process (§8).
 - [x] **Database ↔ bytes.** → [api.md §2.8](spec/design/api.md)
   - [ ] _follow-on:_ encrypted databases (both directions fail closed today).
   - [ ] _follow-on:_ attach from bytes, and chunked transfer past the TS worker's message limits.

@@ -187,6 +187,9 @@ got from its meta re-read at transaction begin.
 which owner-pushed commit notices let a client begin locally: that would make a client's freshness
 depend on notice delivery timing, a second consistency mode for every test to cover, for a saving of
 one local round trip.
+The commit notices that do exist (phase 8, [spec/pageservice/README.md](../pageservice/README.md)
+§3.8) drive only the commit hook ([change-notifications.md](change-notifications.md)); a client's
+snapshot never moves on one.
 
 The `begin_read` reply carries the **committed meta page itself** — the exact bytes of the meta slot
 that published the pinned snapshot. The client's pager decodes it with the ordinary meta parser, so
@@ -833,6 +836,10 @@ carries socket and stream connections alike. Unix only, like serving.
    name is open.
 7. **Replication**: the tee, retained log, `subscribe`, lineage and timelines (format change),
    replicas and read replicas; amend replication.md.
+8. ✅ **Commit notices** (landed in Rust, Go, and TS; protocol version 2): a client commit's table
+   set in `commit_end`, and `watch_commits`/`commit_notice` pushing each commit's table set to the
+   clients whose hosts installed a commit hook ([spec/pageservice/README.md](../pageservice/README.md)
+   §3.5, §3.8; [change-notifications.md](change-notifications.md) §2.2).
 
 **The page service replaced shared mode; the two never ran as alternatives.** During phases 2–3 the
 service was reachable only through a test-only `locking = service` value, and shared mode remained what
