@@ -260,7 +260,12 @@ func (n *notifier) deliverAsync() {
 	if idle {
 		return
 	}
-	go n.deliver()
+	go func() {
+		// No call is there to report a panicking hook to: the delivery ends, and the events after it
+		// stay queued for the next delivery point (change-notifications.md §2.3).
+		defer func() { _ = recover() }()
+		n.deliver()
+	}()
 }
 
 // deliver delivers the queue, one event at a time with no lock held, unless another delivery is in

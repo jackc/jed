@@ -119,14 +119,16 @@ reports it within an unknown-tables event, like any other commit it did not make
   events (§2.2) are delivered by the call that observed them, the same way. Events that arrive with
   no call to deliver them — an owner's client commit, a watcher's commit notice — are delivered by a
   delivery thread the handle starts for them, which ends when the queue is empty (TS: a later turn
-  of the engine thread's event loop, never inside another call). The hook therefore runs while the
-  host is idle, on a thread the host did not choose.
+  of the engine thread's event loop, never inside another call; while a session on the handle holds
+  the writer gate, the block's end delivers them instead, since TS cannot wait for the gate). The
+  hook therefore runs while the host is idle, on a thread the host did not choose.
 - **Reentrancy.** A hook may use the handle, including committing. A commit made inside a hook
   queues its events; they are delivered after the running hook returns, by the delivery already in
   progress.
 - **Failure.** A hook cannot fail the commit: the commit is already durable. If a hook panics or
   throws, the error propagates out of the call that was delivering; the events after it stay queued
-  and are delivered at the next delivery point.
+  and are delivered at the next delivery point. On a delivery thread (or TS event-loop turn) no call
+  is there to receive it: that delivery ends and the process carries on.
 - **Installing.** A newly installed hook starts from the handle's current committed `txid`s: it is
   told of later commits only. Removing the hook discards queued events. Attaching a database starts
   reporting it from its `txid` at attach; detaching stops.
