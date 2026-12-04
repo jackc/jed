@@ -843,20 +843,21 @@ fn is_insert(sql: &str) -> bool {
         .is_some_and(|f| f.eq_ignore_ascii_case("INSERT"))
 }
 
-// The target table of a write statement — the word after INTO (INSERT), UPDATE, or FROM (DELETE) —
-// for the post-run count.
+// The target table of a write statement — the word after INTO (INSERT), UPDATE, FROM (DELETE), or
+// TABLE (ALTER TABLE) — for the post-run count.
 fn write_table(sql: &str) -> String {
     let fields: Vec<&str> = sql.split_whitespace().collect();
     for (i, f) in fields.iter().enumerate() {
         if (f.eq_ignore_ascii_case("INTO")
             || f.eq_ignore_ascii_case("UPDATE")
-            || f.eq_ignore_ascii_case("FROM"))
+            || f.eq_ignore_ascii_case("FROM")
+            || f.eq_ignore_ascii_case("TABLE"))
             && i + 1 < fields.len()
         {
             return fields[i + 1].split('(').next().unwrap().to_string();
         }
     }
-    panic!("write bench SQL has no INSERT / UPDATE / DELETE target table: {sql}");
+    panic!("write bench SQL has no INSERT / UPDATE / DELETE / ALTER TABLE target table: {sql}");
 }
 
 /// Uniform binary entrypoint: bench-<engine> <corpus_dir> <data_dir> <out_path> [filter].
@@ -943,6 +944,7 @@ mod tests {
         assert_eq!(write_table("INSERT INTO orders VALUES ($1)"), "orders");
         assert_eq!(write_table("UPDATE orders SET v = $1"), "orders");
         assert_eq!(write_table("DELETE FROM orders WHERE id=$1"), "orders");
+        assert_eq!(write_table("ALTER TABLE orders ADD COLUMN x integer"), "orders");
     }
 
     #[test]

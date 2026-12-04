@@ -711,17 +711,17 @@ export function isInsert(sql: string): boolean {
   return /^\s*INSERT\b/i.test(sql);
 }
 
-// The target table of a write statement — the word after INTO (INSERT), UPDATE, or FROM (DELETE) —
-// for the post-run count.
+// The target table of a write statement — the word after INTO (INSERT), UPDATE, FROM (DELETE), or
+// TABLE (ALTER TABLE) — for the post-run count.
 export function writeTable(sql: string): string {
   const fields = sql.split(/\s+/);
   for (let i = 0; i < fields.length - 1; i++) {
     const kw = fields[i].toUpperCase();
-    if (kw === "INTO" || kw === "UPDATE" || kw === "FROM") {
+    if (kw === "INTO" || kw === "UPDATE" || kw === "FROM" || kw === "TABLE") {
       return fields[i + 1].split("(")[0];
     }
   }
-  throw new Error(`write bench SQL has no INSERT / UPDATE / DELETE target table: ${sql}`);
+  throw new Error(`write bench SQL has no INSERT / UPDATE / DELETE / ALTER TABLE target table: ${sql}`);
 }
 
 // Uniform binary entrypoint: bench-<engine> <corpus_dir> <data_dir> <out_path> [filter].

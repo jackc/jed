@@ -1647,7 +1647,8 @@ set does not replace the full-corpus write/concurrency evidence above or select 
 Two write kinds:
 
 - **`write_rollback`** — per iteration: open a transaction, run `batch` bound writes
-  (`INSERT`, `UPDATE`, or `DELETE`),
+  (`INSERT`, `UPDATE`, `DELETE`, or `ALTER TABLE`, which names its table after `TABLE`: a table
+  rewrite, `alter_rewrite_large_rollback`),
   roll back (jed `begin(writable)` … `rollback()`; PG/SQLite `BEGIN` … `ROLLBACK`).
   Measures executor/binding throughput without growing the database. The post-run sanity
   `count(*)` must equal the dataset's committed row count.

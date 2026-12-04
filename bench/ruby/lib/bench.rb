@@ -147,16 +147,16 @@ module Bench
     sql.split.first.to_s.casecmp?("INSERT")
   end
 
-  # The target table of a write statement — the word after INTO (INSERT), UPDATE, or FROM (DELETE) —
-  # for the post-run count.
+  # The target table of a write statement — the word after INTO (INSERT), UPDATE, FROM (DELETE), or
+  # TABLE (ALTER TABLE) — for the post-run count.
   def write_table(sql)
     fields = sql.split
     fields.each_with_index do |f, i|
-      if (f.casecmp?("INTO") || f.casecmp?("UPDATE") || f.casecmp?("FROM")) && i + 1 < fields.length
+      if (f.casecmp?("INTO") || f.casecmp?("UPDATE") || f.casecmp?("FROM") || f.casecmp?("TABLE")) && i + 1 < fields.length
         return fields[i + 1].split("(").first
       end
     end
-    raise "write bench SQL has no INSERT / UPDATE / DELETE target table: #{sql}"
+    raise "write bench SQL has no INSERT / UPDATE / DELETE / ALTER TABLE target table: #{sql}"
   end
 
   # One stream of args across warmup + measured iterations (benchmarks.md §3) — a serial counter or

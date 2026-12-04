@@ -556,14 +556,14 @@ func isInsert(sql string) bool {
 }
 
 // writeTable extracts the target table of a write statement — the word after INTO
-// (INSERT), UPDATE, or FROM (DELETE) — for the post-run count.
+// (INSERT), UPDATE, FROM (DELETE), or TABLE (ALTER TABLE) — for the post-run count.
 func writeTable(sql string) string {
 	fields := strings.Fields(sql)
 	for i, f := range fields {
-		if (strings.EqualFold(f, "INTO") || strings.EqualFold(f, "UPDATE") || strings.EqualFold(f, "FROM")) && i+1 < len(fields) {
+		if (strings.EqualFold(f, "INTO") || strings.EqualFold(f, "UPDATE") || strings.EqualFold(f, "FROM") || strings.EqualFold(f, "TABLE")) && i+1 < len(fields) {
 			name, _, _ := strings.Cut(fields[i+1], "(")
 			return name
 		}
 	}
-	panic("write bench SQL has no INSERT / UPDATE / DELETE target table: " + sql)
+	panic("write bench SQL has no INSERT / UPDATE / DELETE / ALTER TABLE target table: " + sql)
 }

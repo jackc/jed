@@ -2658,8 +2658,11 @@ setup_sql = [
 gen = "int_uniform"
 min = 3
 max = 3
-seed = 4297
-expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 99999
 
 [[bench]]
 name = "alter_rewrite_large_rollback"
