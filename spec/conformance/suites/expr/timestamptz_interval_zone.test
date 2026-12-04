@@ -165,16 +165,17 @@ SELECT timestamptz '2024-03-09 12:00:00+00' + interval '1 day'
 ----
 2024-03-10 12:00:00+00
 
-# a zoneless timestamp or date never consults the session zone (a day is 24 h)
+# a zoneless timestamp or date never consults the session zone (a day is 24 h), so a constant one
+# folds at plan time (planner.md §3.7) and costs only its produced row
 # timezone: America/New_York
-# cost: 2
+# cost: 1
 query T nosort
 SELECT timestamp '2024-03-09 12:00:00' + interval '1 day'
 ----
 2024-03-10 12:00:00
 
 # timezone: America/New_York
-# cost: 2
+# cost: 1
 query T nosort
 SELECT date '2024-03-09' + interval '1 day'
 ----
@@ -191,13 +192,13 @@ SELECT timestamptz '2024-03-09 12:00:00' + '1 day'
 ----
 2024-03-10 12:00:00-04
 
-# cost: 2
+# cost: 1
 query T nosort
 SELECT timestamp '2024-01-01 00:00:00' + '1 day'
 ----
 2024-01-02 00:00:00
 
-# cost: 2
+# cost: 1
 query T nosort
 SELECT '1 day' + timestamp '2024-01-01 00:00:00'
 ----
@@ -208,7 +209,7 @@ statement error 22007
 SELECT timestamp '2024-01-01 00:00:00' + 'x'
 
 # `-` keeps the sibling's type: timestamp - timestamp
-# cost: 2
+# cost: 1
 query T nosort
 SELECT timestamp '2024-01-01 00:00:00' - '2023-01-01 00:00:00'
 ----

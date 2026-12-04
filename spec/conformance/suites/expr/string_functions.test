@@ -54,9 +54,9 @@ bb
 3
 ccc
 
-# the cost of a single length() over a constant is the uniform scalar-function shape — node
-# operator_eval + the literal argument's own eval + the one produced row — identical cross-core.
-# cost: 2
+# length() over a constant folds at plan time (`traps = false`, planner.md §3.7), so the statement
+# charges only the one produced row.
+# cost: 1
 query I
 SELECT length('abc')
 ----

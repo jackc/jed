@@ -41,7 +41,7 @@ fn fold_node(engine: &Engine, e: &mut RExpr) {
         };
         let mut meter = Meter::with_limit(FOLD_COST_LIMIT);
         if let Ok(v) = e.eval(&[], &env, &mut meter) {
-            if fold_value_in_domain(&v) {
+            if fold_value_in_domain(&v) && fold_size_ok(e, &v) {
                 *e = value_to_rexpr(&v);
                 return;
             }
@@ -353,13 +353,42 @@ fn fold_admitted(e: &RExpr) -> bool {
             | RExpr::Coalesce { .. }
             | RExpr::GreatestLeast { .. }
             | RExpr::Array { .. }
-    )
+            | RExpr::Like { .. }
+            | RExpr::Casing { .. }
+    ) || matches!(e, RExpr::ScalarFunc { func, .. } if scalar_func_foldable(*func))
 }
+
+/// A built-in function call folds when the catalog classifies its name `traps = false`
+/// (functions.md §15): immutable, reading only its arguments, and raising nothing — so no guardrail
+/// (`54P04`'s scalar allowance) can fire in it — and in-contract across cores.
+fn scalar_func_foldable(func: ScalarFunc) -> bool {
+    let name = super::resolve_func::explain_scalar_func(func);
+    let mut rows = crate::operators::OPERATORS
+        .iter()
+        .filter(|d| d.name == name)
+        .peekable();
+    rows.peek().is_some() && rows.all(|d| !d.traps)
+}
+
+/// The output-size bound on a folded function call (planner.md §3.7): its value's payload is at
+/// most [`FOLD_MAX_CALL_BYTES`], so folding never puts a large constructed value into the plan.
+fn fold_size_ok(e: &RExpr, v: &Value) -> bool {
+    !matches!(e, RExpr::ScalarFunc { .. } | RExpr::Casing { .. })
+        || crate::memsize::payload_bytes(v) <= FOLD_MAX_CALL_BYTES
+}
+
+/// The largest folded function-call value (planner.md §3.7), in payload bytes.
+const FOLD_MAX_CALL_BYTES: i64 = 1024;
 
 /// Whether every operand of an admitted node is a constant in the fold value domain.
 fn fold_operands_constant(e: &RExpr) -> bool {
     match e {
-        RExpr::Cast { inner, .. } => fold_constant(inner),
+        // Text → date / timestamp / interval parses the clock-relative specials (date.md §6).
+        RExpr::Cast { inner, target, .. } => {
+            fold_constant(inner)
+                && !(matches!(**inner, RExpr::ConstText(_) | RExpr::ConstBpchar(_))
+                    && (target.is_date() || target.is_timestamp() || target.is_interval()))
+        }
         RExpr::Neg { operand, .. } | RExpr::IsNull { operand, .. } => fold_constant(operand),
         RExpr::Not(x) => fold_constant(x),
         RExpr::Arith { lhs, rhs, .. }
@@ -375,6 +404,9 @@ fn fold_operands_constant(e: &RExpr) -> bool {
             args.iter().all(fold_constant)
         }
         RExpr::Array { elems, .. } => elems.iter().all(fold_constant),
+        RExpr::Like { lhs, rhs, .. } => fold_constant(lhs) && fold_constant(rhs),
+        RExpr::ScalarFunc { args, .. } => args.iter().all(fold_constant),
+        RExpr::Casing { arg, .. } => fold_constant(arg),
         _ => false,
     }
 }
@@ -391,14 +423,18 @@ fn fold_constant(e: &RExpr) -> bool {
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
         | RExpr::ConstFloat32(_)
-        | RExpr::ConstFloat64(_) => true,
+        | RExpr::ConstFloat64(_)
+        | RExpr::ConstDate(_)
+        | RExpr::ConstTimestamp(_)
+        | RExpr::ConstInterval(_) => true,
         RExpr::ConstArray(a) => fold_array_in_domain(&a.elements),
         _ => false,
     }
 }
 
 /// The fold value domain (planner.md §3.7): NULL, the integers, decimal, f32/f64, boolean, text,
-/// bytea, uuid, and arrays of those.
+/// bytea, uuid, date, timestamp, interval, and arrays of those. `timestamptz` is out: nearly every
+/// operation over it reads the session time zone.
 fn fold_value_in_domain(v: &Value) -> bool {
     match v {
         Value::Null
@@ -409,7 +445,10 @@ fn fold_value_in_domain(v: &Value) -> bool {
         | Value::Bytea(_)
         | Value::Uuid(_)
         | Value::Float32(_)
-        | Value::Float64(_) => true,
+        | Value::Float64(_)
+        | Value::Date(_)
+        | Value::Timestamp(_)
+        | Value::Interval(_) => true,
         Value::Array(a) => fold_array_in_domain(&a.elements),
         _ => false,
     }

@@ -657,15 +657,26 @@ kinds** and every operand is a **constant of the fold domain**:
 
 - admitted kinds: cast (to a scalar type), unary minus, NOT, the arithmetic operators `+ - * / %`
   (not `||`, which resolves to a function call), comparison (any collation), AND, OR,
-  IS [NOT] NULL, IS [NOT] DISTINCT FROM, CASE (both forms), COALESCE, GREATEST/LEAST, and the
-  `ARRAY[…]` constructor;
-- the fold domain: NULL, the integer types, decimal, f32/f64, boolean, text, bytea, uuid, and a
-  one-level array whose elements are all of those.
+  IS [NOT] NULL, IS [NOT] DISTINCT FROM, CASE (both forms), COALESCE, GREATEST/LEAST, the
+  `ARRAY[…]` constructor, [NOT] LIKE / ILIKE, and a call of a built-in function whose name the
+  catalog classifies `traps = false` ([functions.md](functions.md) §15: `length`, `lower`, `upper`,
+  `left`, `strpos`, `md5`, `sha256`, `sign`, `trim_scale`, …). Such a kernel is immutable, reads
+  only its arguments (and the handle's immutable casing tables), and raises nothing, so it cannot
+  trip a guardrail — no amplifier reserves against the scalar allowance among them;
+- the fold domain: NULL, the integer types, decimal, f32/f64, boolean, text, bytea, uuid, date,
+  timestamp (without time zone), interval, and a one-level array whose elements are all of those.
+  The session-free datetime types are in the domain; `timestamptz` is not, since nearly every
+  operation over it reads the session time zone. A cast admitted for folding moves between domain
+  types only, and never from text to date, timestamp, or interval: those parse the clock-relative
+  specials (`'now'`, `'today'`, …, [date.md](date.md) §6), so they read the statement clock.
 
 The node is evaluated once by the ordinary evaluator — no row, no parameter, and a fresh meter whose
 ceiling is **10000** cost units — and replaced by the constant it produces, when that constant is
-itself in the fold domain. If the evaluation raises any error (including that ceiling), or its value
-is outside the domain, the node stays as written and its error surfaces only where execution reaches
+itself in the fold domain and, for a function call, its payload ([memory.md](memory.md) §3: UTF-8
+bytes of a text, bytes of a bytea, element headers plus payloads of an array) is at most **1024**
+bytes — the output-size bound, which keeps a constructed value out of the plan and EXPLAIN. If the
+evaluation raises any error (including that ceiling), or its value is outside the domain or the
+bound, the node stays as written and its error surfaces only where execution reaches
 it, exactly as before.
 
 Then, whether or not the node folded, AND and OR drop a constant operand that cannot change the
@@ -704,11 +715,16 @@ reduces to `x` (identical results; the bare operand can then bound an access pat
 **What is never folded.** Columns, outer references, parameters (a bound parameter is a literal to
 the estimator — [estimator.md](estimator.md) §6.1 — but is not folded, so a cached plan never
 depends on a bound value), subqueries (the uncorrelated ones still fold at execution, §1), every
-function call, LIKE/regex, the JSON, range, and array operators other than the constructor, array
-casts, and any value of a datetime, interval, json, jsonb, jsonpath, range, or composite type. These
-exclusions keep the pass free of session state (the time zone, input zone, and loaded zone data),
-clock, entropy, sequences, and host code, and they keep folded output O(query text): no admitted
-kind amplifies its input.
+function call the catalog does not classify `traps = false` (an amplifier such as `repeat`, a
+growth kernel, anything that can raise, every stable or volatile function, host functions), a
+regular-expression match (its `regex_compile` / `regex_step` work and program limit are what a
+statement's cost ceiling bounds, [regex.md](regex.md) §6), the JSON, range, and array operators other than the constructor, array
+casts, a cast from text to a datetime type, and any value of type timestamptz, json, jsonb,
+jsonpath, range, or composite. These exclusions keep the pass free of session state (the time zone,
+input zone, and loaded zone data), clock, entropy, sequences, and host code, and they keep folded
+output O(query text): no admitted kind amplifies its input. Date, timestamp, and interval
+arithmetic, comparison, and rendering read none of them (jed has no `DateStyle` or `IntervalStyle`
+setting; [interval.md](interval.md) §4).
 
 **Contract (§3).**
 
@@ -724,7 +740,11 @@ kind amplifies its input.
   connective node that carried it is gone too. A pruned CASE arm or COALESCE argument charges
   nothing (a constant condition was already a free leaf), and a CASE or COALESCE reduced to one
   operand loses its own `operator_eval` per evaluation (`SELECT CASE WHEN true THEN 100 … END FROM
-  one` costs 3, not 4; `expr/case.test`, `expr/coalesce.test`). The same holds in every clause: a folded assignment,
+  one` costs 3, not 4; `expr/case.test`, `expr/coalesce.test`). A folded function call or LIKE charges nothing per row, so
+  `SELECT length('abc')` costs 1, the produced row (`expr/string_functions.test`), and
+  `id = length('ab')` bounds the primary key like `id = 2`. Date, timestamp, and interval
+  subtrees fold the same way (`SELECT INTERVAL '1 month 1 day' * 0.75` costs 1,
+  `expr/interval_scale_cascade.test`); a timestamptz one still charges, `timezone` units included. The same holds in every clause: a folded assignment,
   VALUES slot, RETURNING item, CHECK, DEFAULT, or sort / grouping / window key charges nothing for
   its folded part on each row it is evaluated on (`INSERT INTO c VALUES (2, 10 + 1)` costs what
   `VALUES (2, 11)` costs, 0; `dml/insert_values_expr.test`, `query/constant_folding.test`). A `WHERE` that folds to `FALSE` or `NULL` is a
@@ -737,7 +757,10 @@ kind amplifies its input.
   arithmetic / CASE / COALESCE / NULL trees, in a WHERE comparison, in the select list, as
   AND/OR/NOT operands beside a column predicate, in an ORDER BY and a GROUP BY key, in an
   `INSERT … VALUES` slot, an UPDATE assignment, and a RETURNING item, and CASE / COALESCE trees
-  whose constant conditions and arguments sit beside column arms (arm pruning), with the same trees
+  whose constant conditions and arguments sit beside column arms (arm pruning), and non-trapping
+  built-in calls (`length`, `strpos`, `sign`, `lower`, `left`, `md5`) and LIKE over constants,
+  date / timestamp / interval arithmetic and renders,
+  with the same trees
   whose every literal is bound as a parameter.
 
 **PostgreSQL.** PostgreSQL's `eval_const_expressions` folds more (every immutable function and

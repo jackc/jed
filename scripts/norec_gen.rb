@@ -362,6 +362,8 @@
 require "json"
 require "open3"
 require "fileutils"
+require "digest"
+require "date"
 
 # Each core ships a conformance binary that WALKS spec/conformance/suites and prints one
 # `PASS|FAIL|SKIP <relpath>` line per file (identical format across cores). So we generate every
@@ -808,7 +810,8 @@ CONSTANT_FOLDING_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert
                           query.where_eq query.comparison_order query.logical_connectives query.order_by
                           query.constant_folding harness.params expr.arithmetic expr.case expr.coalesce
                           expr.comparison_value null.three_valued types.i32 dml.update dml.returning
-                          query.group_by query.aggregates query.order_by_keys query.order_by_expr].freeze
+                          query.group_by query.aggregates query.order_by_keys query.order_by_expr types.text expr.like
+                          types.date types.timestamp types.interval cast.scalar_text].freeze
 
 CONTRADICTION_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                        query.where_eq query.comparison_order query.logical_connectives query.order_by
@@ -6164,6 +6167,74 @@ def gen_constant_folding(seed)
       pair.call(out, "SELECT id FROM t WHERE #{sp.call(0)} #{op} #{k} ORDER BY id",
                 "SELECT id FROM t WHERE #{sp.call(1)} #{op} #{k} ORDER BY id", params, "I", exp)
     end
+  end
+
+  # Non-trapping built-in calls and LIKE over constants (planner.md §3.7): `length`, `strpos`,
+  # `sign`, `lower`, `left`, `md5` and a LIKE match fold; the bound spelling evaluates them per row.
+  words = %w[ab Abc aBC xyz abab Hello hello]
+  3.times do
+    w = words.sample(random: rng)
+    v = words.sample(random: rng)
+    n = rng.rand(-3..3)
+    pat = ["#{v[0]}%", "%#{v[-1]}", "_#{v[1..]}", v].sample(random: rng)
+    k = rng.rand(-2..4)
+    like = File.fnmatch?(pat.tr("%_", "*?"), w, File::FNM_DOTMATCH)
+    val = w.length + (w.index(v[0]) ? w.index(v[0]) + 1 : 0) + (n <=> 0) + (w.downcase[0, 2] == v.downcase[0, 2] ? 1 : 0)
+    opt = "length('#{w}') + strpos('#{w}', '#{v[0]}') + sign(#{n}) + " \
+          "CASE WHEN lower(left('#{w}', 2)) = lower(left('#{v}', 2)) THEN 1 ELSE 0 END"
+    ref = "length($1::text) + strpos($1::text, $2::text) + sign($3::i32) + " \
+          "CASE WHEN lower(left($1::text, 2)) = lower(left($4::text, 2)) THEN 1 ELSE 0 END"
+    params = [w, v[0], n, v]
+    lq = ->(x) { "'#{x}'" }
+    out << "# folded (literals)"
+    exp = rows.select { |_, x| cmp3.call(x, "<", val) == true }.map { |id, _| id.to_s }
+    q(out, "I", "SELECT id FROM t WHERE x < #{opt} ORDER BY id", exp)
+    out << "# evaluated per row (every literal bound)"
+    out << "# params: #{lq.call(w)}, #{lq.call(v[0])}, #{n}, #{lq.call(v)}"
+    q(out, "I", "SELECT id FROM t WHERE x < #{ref} ORDER BY id", exp)
+    exp = rows.select { |_, x| like || cmp3.call(x, ">", k) == true }.map { |id, _| id.to_s }
+    out << "# folded (literals)"
+    q(out, "I", "SELECT id FROM t WHERE '#{w}' LIKE '#{pat}' OR x > #{k} ORDER BY id", exp)
+    out << "# evaluated per row (every literal bound)"
+    out << "# params: #{lq.call(w)}, #{lq.call(pat)}"
+    q(out, "I", "SELECT id FROM t WHERE $1::text LIKE $2::text OR x > #{k} ORDER BY id", exp)
+    out << "# folded (literals)"
+    q(out, "T", "SELECT md5(lower('#{w}')) FROM t WHERE id = #{rows.first[0]}", [Digest::MD5.hexdigest(w.downcase)])
+    out << "# evaluated per row (every literal bound)"
+    out << "# params: #{lq.call(w)}"
+    q(out, "T", "SELECT md5(lower($1::text)) FROM t WHERE id = #{rows.first[0]}", [Digest::MD5.hexdigest(w.downcase)])
+  end
+
+  # Date, timestamp, and interval arithmetic over constants (planner.md §3.7): the day count of a
+  # date difference and an interval product's rendering, folded vs bound.
+  2.times do
+    base = Date.new(2024, 1, 1) + rng.rand(0..400)
+    n = rng.rand(-6..6)
+    m = rng.rand(1..9)
+    k = rng.rand(1..4)
+    ds = base.strftime("%Y-%m-%d")
+    exp = rows.select { |_, x| cmp3.call(x, "<", n + m) == true }.map { |id, _| id.to_s }
+    out << "# folded (literals)"
+    q(out, "I", "SELECT id FROM t WHERE x < ((date '#{ds}' + #{n}) + #{m}) - date '#{ds}' ORDER BY id", exp)
+    out << "# evaluated per row (every literal bound)"
+    out << "# params: '#{ds}', #{n}, #{m}"
+    q(out, "I", "SELECT id FROM t WHERE x < (($1::date + $2::i32) + $3::i32) - $1::date ORDER BY id", exp)
+    hours = m * k
+    render = hours.zero? ? "00:00:00" : format("%02d:00:00", hours)
+    # PostgreSQL's interval output signs the time part `+` after a negative day count.
+    exp = ["#{n.abs} #{n == 1 ? 'day' : 'days'}".then { |d| n.zero? ? render : "#{n.negative? ? '-' : ''}#{d} #{n.negative? ? '+' : ''}#{render}" }]
+    out << "# folded (literals)"
+    q(out, "T", "SELECT CAST(interval '#{n} days' + interval '#{m} hours' * #{k} AS text) FROM t WHERE id = #{rows.first[0]}", exp)
+    out << "# evaluated per row (every literal bound)"
+    out << "# params: '#{n} days', '#{m} hours', #{k}"
+    q(out, "T", "SELECT CAST($1::interval + $2::interval * $3::i32 AS text) FROM t WHERE id = #{rows.first[0]}", exp)
+    ts = "#{ds} 0#{rng.rand(0..9)}:30:00"
+    exp = rows.select { |_, x| cmp3.call(x, "<=", k) == true }.map { |id, _| id.to_s }
+    out << "# folded (literals)"
+    q(out, "I", "SELECT id FROM t WHERE timestamp '#{ts}' + interval '#{k} days' > timestamp '#{ts}' + x * interval '1 day' ORDER BY id", exp.reject { |id| rows.find { |r| r[0].to_s == id }[1] == k })
+    out << "# evaluated per row (every literal bound)"
+    out << "# params: '#{ts}', '#{k} days'"
+    q(out, "I", "SELECT id FROM t WHERE $1::timestamp + $2::interval > $1::timestamp + x * interval '1 day' ORDER BY id", exp.reject { |id| rows.find { |r| r[0].to_s == id }[1] == k })
   end
 
   # INSERT … VALUES, UPDATE … SET and RETURNING: the constant spelling inserts / assigns / returns

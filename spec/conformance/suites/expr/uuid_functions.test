@@ -84,7 +84,7 @@ SELECT uuid_extract_timestamp(uuid 'c232ab07-9414-11ec-b3c8-9e6bdeced846')
 ----
 2022-02-22 19:22:22+00
 
-# cost: 2
+# cost: 1
 query I nosort
 SELECT uuid_extract_version(uuid '0190b6f7-8000-7000-8000-000000000000')
 ----
