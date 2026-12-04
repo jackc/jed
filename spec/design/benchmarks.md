@@ -2236,6 +2236,47 @@ The derived-body fallback also gains about 10×: its membership subquery now run
 body row. `pk_point_tiny` and `join_tiny_pk_inner` are back at base within run-to-run noise in every
 core. Every lane's checksum agreed across cores, builds and rounds at equal iteration counts.
 
+### Pushdown and folding follow-ons
+
+Five lanes cover the predicate-pushdown and plan-time-folding follow-ons (planner.md §3, §3.5,
+§3.7; §5.3):
+- `safe_conjunct_pushdown_join_mod`: an integer `%` conjunct and a `LIKE` are now gate-safe, so they
+  filter inside each scan, leaving 80×80 nested-loop pairs instead of 4,000×80.
+- `hash_join_residual_arith`: a hash join carries an arithmetic residual ON (`l.id < r.id / 2`)
+  instead of falling back to a nested loop over 1M candidates.
+- `coalesce_pk_fold`: `COALESCE(NULL, id)` prunes to `id`, so the equality seeks a 100k-row primary
+  key.
+- `function_fold_pk`: `length('abcdef') * 7000` folds to a literal key bound.
+- `date_fold_pk`: `DATE '2000-01-01' + 4242` folds to a literal key bound.
+
+Before the change, each of these lanes scanned or nested-looped.
+
+The `date_fold_pk` lane exposed a pre-existing Go bug. Go's bound-key encoder had no `date` constant
+case, so a date-keyed lookup bound by a date literal returned no rows. The lane caught it once
+folding produced such a bound; `query/date_key_lookup.test` now covers it.
+
+Two alternating rounds of base (master `406aff446`) and the branch (base, after, base, after), each
+core's own jed harness pinned to one CPU, load average about 0.3. p50:
+
+| lane | Go base → after | Rust base → after | TS base → after |
+|---|---|---|---|
+| `safe_conjunct_pushdown_join_mod` | 28.2–28.3 → 1.15–1.20 ms | 42.3–42.5 → 1.55 ms | 73.7–74.7 → 3.96–4.01 ms |
+| `hash_join_residual_arith` | 55.1 → 1.22–1.25 ms | 90.5–91.2 → 1.52–1.53 ms | 165.1–165.5 → 5.87–5.94 ms |
+| `coalesce_pk_fold` | 2.83 ms → 1.26 µs | 4.66–4.71 ms → 1.87–1.88 µs | 29.6–29.8 ms → 5.9–7.5 µs |
+| `function_fold_pk` | 5.40–5.45 ms → 913–914 ns | 7.47–7.48 ms → 1.86–1.89 µs | 31.6–32.0 ms → 7.2–7.4 µs |
+| `date_fold_pk` | 3.23 ms → 856–865 ns | 6.18–6.91 ms → 1.85 µs | 22.3–22.4 ms → 6.4–6.5 µs |
+
+The same rounds also ran 24 existing lanes as a regression check: the pushdown, folding, join, tiny
+PK, regex, decimal, window and write lanes. Every one landed within ±4% of base, except
+for two single samples. Four extra alternating rounds of the two flagged lanes, eight more in TS,
+put them at base:
+- Rust `constant_folding_scan` measured 3.55–3.64 against 3.55–3.73 ms.
+- TS `safe_conjunct_pushdown_join` and `constant_folding_scan` occasionally fell into a slow mode,
+  about 1.5×, for a whole process. Base processes did too (`constant_folding_scan` base 11.29 ms
+  against a 7.7–8.2 ms norm), so it is V8 run-to-run variance, not the change.
+
+Every lane's checksum and rows per iteration agreed across cores, builds and rounds.
+
 ### Unchanged writable commit regression
 
 `go test -C impl/go -run '^$' -bench BenchmarkWritableNoopCommit -benchtime=300x -count=3`
