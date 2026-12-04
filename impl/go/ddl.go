@@ -5527,14 +5527,27 @@ func (db *engine) executeCreateSequence(cs *createSequence) (outcome, error) {
 }
 
 // executeDropSequence analyzes and runs a DROP SEQUENCE (spec/design/sequences.md §1).
-// A missing sequence is 42P01 unless IF EXISTS; an owning serial column, a column DEFAULT that names
-// the sequence, or (under RESTRICT) a view blocks the drop with 2BP01. Multiple names are dropped
-// left to right.
+// A missing sequence is 42P01 unless IF EXISTS; an owning identity or serial column, a column DEFAULT
+// that names the sequence, or (under RESTRICT) a view blocks the drop with 2BP01. Every name resolves
+// before any dependency is checked, and an identity column's sequence is refused before any other
+// dependency, PostgreSQL's order; then the names are dropped left to right.
 func (db *engine) executeDropSequence(ds *dropSequence) (outcome, error) {
+	// A missing name is 42P01 even after a name the drop would refuse (PostgreSQL resolves the whole
+	// list first, RemoveRelations).
 	for _, name := range ds.Names {
-		// Missing → 42P01 (unless IF EXISTS). An OWNED (serial) sequence has a dependent — its
-		// column's default — so RESTRICT (the only mode this slice; CASCADE 0A000) is 2BP01
-		// (spec/design/sequences.md §12).
+		if db.sequence(name) == nil && !ds.IfExists {
+			return outcome{}, newError(UndefinedTable, "sequence does not exist: "+name)
+		}
+	}
+	for _, name := range ds.Names {
+		if err := db.identitySequenceDropError(name); err != nil {
+			return outcome{}, err
+		}
+	}
+	for _, name := range ds.Names {
+		// Missing → 42P01 (unless IF EXISTS; a name listed twice is gone the second time). An OWNED
+		// (serial) sequence has a dependent — its column's default — so RESTRICT (the only mode this
+		// slice; CASCADE 0A000) is 2BP01 (spec/design/sequences.md §12).
 		seq := db.sequence(name)
 		if seq == nil {
 			if ds.IfExists {
@@ -5551,24 +5564,16 @@ func (db *engine) executeDropSequence(ds *dropSequence) (outcome, error) {
 			// first), so the column name for the detail resolves. The scope-aware lkpTable finds an
 			// owned TEMP sequence's temp owner (temp-tables.md §8).
 			colName, tableName := "", seq.OwnedBy.Table
-			identity := false
 			if t, ok := db.lkpTable(seq.OwnedBy.Table); ok {
 				tableName = t.Name
 				if int(seq.OwnedBy.Column) < len(t.Columns) {
 					colName = t.Columns[seq.OwnedBy.Column].Name
-					identity = t.Columns[seq.OwnedBy.Column].Identity != nil
 				}
-			}
-			// An identity column's sequence is internal to the column: PostgreSQL refuses the drop
-			// as "column … requires it", with no dependent list (error-fields.md §9.11).
-			detail := ""
-			if !identity {
-				detail = db.dropSequenceDetail(seq, true)
 			}
 			return outcome{}, newError(DependentObjectsStillExist, fmt.Sprintf(
 				"cannot drop sequence %s because other objects depend on it: default value for column %s of table %s depends on sequence %s",
 				seq.Name, colName, tableName, seq.Name,
-			)).withDetail(detail)
+			)).withDetail(db.dropSequenceDetail(seq, true))
 		}
 		// A column DEFAULT that names the sequence depends on it (sequences.md §1): 2BP01, as in
 		// PostgreSQL. Its CASCADE would drop the default too: not supported.
@@ -5600,6 +5605,28 @@ func (db *engine) executeDropSequence(ds *dropSequence) (outcome, error) {
 		db.removeSequenceRouted(name)
 	}
 	return outcome{Kind: outcomeStatement, Cost: 0}, nil
+}
+
+// identitySequenceDropError is the 2BP01 for dropping name when it is an identity column's sequence,
+// else nil. The sequence is internal to its column, so PostgreSQL refuses the drop as soon as it
+// finds it, even under CASCADE: "cannot drop sequence s because column c of table t requires it",
+// with the Hint "You can drop column c of table t instead." and no Detail (findDependentObjects;
+// error-fields.md §11.9).
+func (db *engine) identitySequenceDropError(name string) error {
+	seq := db.sequence(name)
+	if seq == nil || seq.OwnedBy == nil {
+		return nil
+	}
+	// The scope-aware lkpTable finds an owned TEMP sequence's temp owner (temp-tables.md §8).
+	t, ok := db.lkpTable(seq.OwnedBy.Table)
+	ci := int(seq.OwnedBy.Column)
+	if !ok || ci >= len(t.Columns) || t.Columns[ci].Identity == nil {
+		return nil
+	}
+	seqDesc := "sequence " + quoteIdentifier(seq.Name)
+	columnDesc := db.depColumnDesc(t, ci)
+	return newError(DependentObjectsStillExist, "cannot drop "+seqDesc+" because "+columnDesc+" requires it").
+		hinted(dropColumnInsteadHint(columnDesc))
 }
 
 // executeAlterSequence analyzes and runs an ALTER SEQUENCE [IF EXISTS] s <action>

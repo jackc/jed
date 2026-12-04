@@ -437,6 +437,7 @@ import {
   FUNCTION_AMBIGUOUS,
   FUNCTION_NO_MATCH,
   NO_ORDERING_OPERATOR,
+  dropColumnInstead,
   dropOwnerInstead,
 } from "./error_hint.ts";
 import {
@@ -444,6 +445,7 @@ import {
   type DepEdge,
   type DepObject,
   dependentsDetail,
+  describeDep,
   edgesDetail,
   viewsReading,
 } from "./dependents.ts";
@@ -14157,14 +14159,25 @@ export class Engine {
   }
 
   // executeDropSequence analyzes and runs a DROP SEQUENCE (spec/design/sequences.md §1).
-  // A missing sequence is 42P01 unless IF EXISTS; an owning serial column, a column DEFAULT that
-  // names the sequence, or (under RESTRICT) a view blocks the drop with 2BP01. Multiple names are
-  // dropped left to right.
+  // A missing sequence is 42P01 unless IF EXISTS; an owning identity or serial column, a column
+  // DEFAULT that names the sequence, or (under RESTRICT) a view blocks the drop with 2BP01. Every
+  // name resolves before any dependency is checked, and an identity column's sequence is refused
+  // before any other dependency, PostgreSQL's order; then the names are dropped left to right.
   private executeDropSequence(ds: DropSequence): Outcome {
+    // A missing name is 42P01 even after a name the drop would refuse (PostgreSQL resolves the
+    // whole list first, RemoveRelations).
     for (const name of ds.names) {
-      // Missing → 42P01 (unless IF EXISTS). An OWNED (serial) sequence has a dependent — its
-      // column's default — so RESTRICT (the only mode this slice; CASCADE 0A000) is 2BP01
-      // (spec/design/sequences.md §12).
+      if (this.sequence(name) === undefined && !ds.ifExists)
+        throw engineError("undefined_table", `sequence does not exist: ${name}`);
+    }
+    for (const name of ds.names) {
+      const err = this.identitySequenceDropError(name);
+      if (err !== undefined) throw err;
+    }
+    for (const name of ds.names) {
+      // Missing → 42P01 (unless IF EXISTS; a name listed twice is gone the second time). An OWNED
+      // (serial) sequence has a dependent — its column's default — so RESTRICT (the only mode this
+      // slice; CASCADE 0A000) is 2BP01 (spec/design/sequences.md §12).
       const seq = this.sequence(name);
       if (seq === undefined) {
         if (ds.ifExists) continue;
@@ -14184,15 +14197,11 @@ export class Engine {
         const owner = seq.ownedBy;
         const t = this.lkpTable(owner.table);
         const tableName = t?.name ?? owner.table;
-        const ownerCol = t?.columns[owner.column];
-        const colName = ownerCol?.name ?? "";
-        // An identity column's sequence keeps this message with no Detail: PostgreSQL reports it
-        // differently, with none (error-fields.md §11.9); a serial column's carries the Detail.
-        const identity = ownerCol !== undefined && ownerCol.identity !== null;
+        const colName = t?.columns[owner.column]?.name ?? "";
         throw engineError(
           "dependent_objects_still_exist",
           `cannot drop sequence ${seq.name} because other objects depend on it: default value for column ${colName} of table ${tableName} depends on sequence ${seq.name}`,
-        ).withDetail(identity ? undefined : seqDetail());
+        ).withDetail(seqDetail());
       }
       // A column DEFAULT that names the sequence depends on it (sequences.md §1): 2BP01, as in
       // PostgreSQL. Its CASCADE would drop the default too: not supported.
@@ -14225,6 +14234,26 @@ export class Engine {
       this.removeSequenceRouted(name);
     }
     return { kind: "statement", cost: 0n, rowsAffected: null };
+  }
+
+  // identitySequenceDropError is the 2BP01 for dropping `name` when it is an identity column's
+  // sequence, else undefined. The sequence is internal to its column, so PostgreSQL refuses the drop
+  // as soon as it finds it, even under CASCADE: "cannot drop sequence s because column c of table t
+  // requires it", with the Hint "You can drop column c of table t instead." and no Detail
+  // (findDependentObjects; error-fields.md §11.9).
+  private identitySequenceDropError(name: string): EngineError | undefined {
+    const seq = this.sequence(name);
+    if (seq === undefined || seq.ownedBy === undefined) return undefined;
+    // The scope-aware lkpTable finds an owned TEMP sequence's temp owner (temp-tables.md §8).
+    const t = this.lkpTable(seq.ownedBy.table);
+    const col = t?.columns[seq.ownedBy.column];
+    if (t === undefined || col === undefined || col.identity === null) return undefined;
+    const seqDesc = describeDep({ kind: "sequence", name: seq.name });
+    const columnDesc = describeDep({ kind: "column", table: t.name, column: col.name });
+    return engineError(
+      "dependent_objects_still_exist",
+      `cannot drop ${seqDesc} because ${columnDesc} requires it`,
+    ).hinted(dropColumnInstead(columnDesc));
   }
 
   // executeAlterSequence analyzes and runs an ALTER SEQUENCE [IF EXISTS] s <action>

@@ -599,7 +599,8 @@ column's owned sequence when its table drops, and — when a `DROP TYPE` / `DROP
 — that column's own default and generation expression, and every CHECK or index that reads it (they
 go with the column). So `a ty DEFAULT 'a'::ty CHECK (a = 'a'::ty)` lists only `column a of table t`,
 while a CHECK on another column naming the type is listed. `DROP INDEX` of an index a
-constraint owns keeps its own message and Hint with no Detail (§11.9).
+constraint owns, and `DROP SEQUENCE` of an identity column's sequence, keep their own message and
+Hint with no Detail (§11.9).
 
 ## 10. `Position` — where in the query
 
@@ -986,6 +987,7 @@ cross-core identical, unmetered, and changing no code, cost, or abort point):
 | an UPDATE (or `DO UPDATE`) of such a column to anything but `DEFAULT` | `428C9` | | `Column "{column}" is an identity column defined as GENERATED ALWAYS.` |
 | a `DROP TABLE`, `DROP VIEW`, `ALTER TABLE … DROP COLUMN`, `DROP CONSTRAINT`, or `DROP PRIMARY KEY` that other objects depend on, without `CASCADE` | `2BP01` | `Use DROP ... CASCADE to drop the dependent objects too.` | |
 | a `DROP INDEX` of the index an `EXCLUDE` constraint owns | `2BP01` | `You can drop constraint {name} on table {table} instead.` | |
+| a `DROP SEQUENCE` (with or without `CASCADE`) of an identity column's sequence ([sequences.md](sequences.md) §12.3) | `2BP01` | `You can drop column {column} of table {table} instead.` | |
 | a read of an unpopulated materialized view ([materialized-views.md](materialized-views.md) §4) | `55000` | `Use the REFRESH MATERIALIZED VIEW command.` | |
 | `REFRESH MATERIALIZED VIEW CONCURRENTLY` with no qualifying unique index (materialized-views.md §3.2) | `55000` | `Create a unique index with no WHERE clause on one or more columns of the materialized view.` | |
 | `DROP TABLE` or `DROP VIEW` naming a materialized view (materialized-views.md §6) | `42809` | `Use DROP MATERIALIZED VIEW to remove a materialized view.` | |
@@ -994,15 +996,19 @@ cross-core identical, unmetered, and changing no code, cost, or abort point):
 
 Two different **explicit** collations (`42P21`) carry no hint, as in PostgreSQL.
 
+An identity column's sequence is internal to the column, so its `2BP01` is PostgreSQL's
+`findDependentObjects` refusal rather than a dependent list: the message *cannot drop sequence {s}
+because column {column} of table {table} requires it* and the Hint above, with no Detail. The names
+are described as in §9.11 (the sequence and table quoted by the identifier rule, the column
+verbatim). Every name of a `DROP SEQUENCE` list resolves first (a missing one is `42P01`), and the
+identity refusal comes before any other name's dependency ([sequences.md](sequences.md) §12.3).
+
 **Recorded divergences.**
 
-- jed's `DROP TYPE` and `DROP SEQUENCE` take no `CASCADE`, so their `2BP01` carries no hint:
-  PostgreSQL's sentence would suggest a form jed rejects.
+- jed's `DROP TYPE` and `DROP SEQUENCE` take no `CASCADE`, so their `2BP01` carries no CASCADE
+  hint: PostgreSQL's sentence would suggest a form jed rejects.
 - jed's `2BP01` Detail lists every dependent object as PostgreSQL's does, but orders siblings by
   their description's bytes rather than by OID (§9.11).
-- `DROP SEQUENCE` of an identity column's owned sequence keeps jed's owned-sequence `2BP01` message
-  with no Detail and no Hint. PostgreSQL says *cannot drop sequence {s} because column {c} of table
-  {t} requires it* with the Hint *You can drop column {c} of table {t} instead.* (TODO.md).
 
 ## 12. `DatabaseName` — PostgreSQL's `SchemaName`
 

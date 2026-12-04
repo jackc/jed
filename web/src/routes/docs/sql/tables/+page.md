@@ -408,7 +408,9 @@ SELECT * FROM event;
 The column must be `smallint`, `integer`, or `bigint`, and is implicitly `NOT NULL`. You can tune the
 backing sequence inline — `GENERATED ALWAYS AS IDENTITY (START WITH 100 INCREMENT BY 5)` — and, as
 with `serial`, the owned sequence is named `event_id_seq` and is dropped with the table.
-`SEQUENCE NAME` among those options picks a different name.
+`SEQUENCE NAME` among those options picks a different name. The sequence belongs to the column, so
+`DROP SEQUENCE event_id_seq` is refused (`2BP01`), even with `CASCADE`, with PostgreSQL's hint
+`You can drop column id of table event instead.`
 
 <span id="changing-an-identity-column"></span>
 

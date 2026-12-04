@@ -1121,12 +1121,19 @@ run: DROP SEQUENCE t_a_seq
 code: 2BP01
 detail: default value for column a of table t depends on sequence t_a_seq
 
-# jed: PostgreSQL reports this as "cannot drop sequence t_a_seq because column a of table t requires
-# it" with a Hint and no Detail; jed keeps its owned-sequence message, also with no Detail.
+# PostgreSQL's findDependentObjects message, with no Detail (position_cases.txt pins the Hint).
 case: drop sequence an identity column owns has no detail
 setup: CREATE TABLE t (a int GENERATED ALWAYS AS IDENTITY)
 run: DROP SEQUENCE t_a_seq
 code: 2BP01
+message: cannot drop sequence t_a_seq because column a of table t requires it
+no-detail
+
+case: drop sequence an identity column with quoted names owns
+setup: CREATE TABLE "T" ("My A" int GENERATED ALWAYS AS IDENTITY)
+run: DROP SEQUENCE "T_My A_seq"
+code: 2BP01
+message: cannot drop sequence "T_My A_seq" because column My A of table "T" requires it
 no-detail
 
 case: drop sequence a view reads

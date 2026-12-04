@@ -79,6 +79,12 @@ func dropOwnerInsteadHint(constraint, table string) string {
 	return "You can drop constraint " + constraint + " on table " + table + " instead."
 }
 
+// dropColumnInsteadHint — 2BP01, dropping an identity column's sequence (findDependentObjects,
+// dependency.c): column is the column's description, "column c of table t".
+func dropColumnInsteadHint(column string) string {
+	return "You can drop " + column + " instead."
+}
+
 // unreachableColumnDetail — 42703 Detail: one relation the reference cannot see has the column
 // (errorMissingColumn, spec/design/error-fields.md §11.8).
 func unreachableColumnDetail(column, label string) string {

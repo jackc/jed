@@ -59,6 +59,12 @@ export const DROP_SEQUENCE_INSTEAD = "Use DROP SEQUENCE to remove a sequence.";
 export function dropOwnerInstead(constraint: string, table: string): string {
   return `You can drop constraint ${constraint} on table ${table} instead.`;
 }
+
+// dropColumnInstead is the 2BP01 hint for dropping an identity column's sequence
+// (findDependentObjects, dependency.c): `column` is the column's description, "column c of table t".
+export function dropColumnInstead(column: string): string {
+  return `You can drop ${column} instead.`;
+}
 // 42703 — the column is in a FROM item to the left of a non-LATERAL subquery (errorMissingColumn).
 export const LATERAL_COLUMN = "To reference that column, you must mark this subquery with LATERAL.";
 // 42P01 — the table is a FROM item to the left of a non-LATERAL subquery (errorMissingRTE).

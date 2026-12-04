@@ -7393,14 +7393,31 @@ impl Engine {
     }
 
     /// Analyze and run a DROP SEQUENCE (spec/design/sequences.md §1). A missing sequence is 42P01
-    /// unless `IF EXISTS`; an owning serial column, a column DEFAULT that names the sequence, or
-    /// (under RESTRICT) a view blocks the drop with 2BP01. Multiple names are dropped left to right.
+    /// unless `IF EXISTS`; an owning identity or serial column, a column DEFAULT that names the
+    /// sequence, or (under RESTRICT) a view blocks the drop with 2BP01. Every name resolves before
+    /// any dependency is checked, and an identity column's sequence is refused before any other
+    /// dependency, PostgreSQL's order; then the names are dropped left to right.
     pub(crate) fn execute_drop_sequence(&mut self, ds: DropSequence) -> Result<Outcome> {
+        // A missing name is 42P01 even after a name the drop would refuse (PostgreSQL resolves the
+        // whole list first, `RemoveRelations`).
         for name in &ds.names {
-            // Missing → 42P01 (unless IF EXISTS). An OWNED (serial) sequence has a dependent — its
-            // column's default — so RESTRICT (the only mode this slice; CASCADE 0A000) is 2BP01
-            // (spec/design/sequences.md §12). Clone the owner ref out so the snapshot borrow ends
-            // before the working-snapshot mutation.
+            if self.sequence(name).is_none() && !ds.if_exists {
+                return Err(EngineError::new(
+                    SqlState::UndefinedTable,
+                    format!("sequence does not exist: {name}"),
+                ));
+            }
+        }
+        for name in &ds.names {
+            if let Some(err) = self.identity_sequence_drop_error(name) {
+                return Err(err);
+            }
+        }
+        for name in &ds.names {
+            // Missing → 42P01 (unless IF EXISTS; a name listed twice is gone the second time). An
+            // OWNED (serial) sequence has a dependent — its column's default — so RESTRICT (the
+            // only mode this slice; CASCADE 0A000) is 2BP01 (spec/design/sequences.md §12). Clone
+            // the owner ref out so the snapshot borrow ends before the working-snapshot mutation.
             let owner = match self.sequence(name) {
                 None => {
                     if ds.if_exists {
@@ -7490,6 +7507,33 @@ impl Engine {
             cost: 0,
             rows_affected: None,
         })
+    }
+
+    /// The 2BP01 for dropping `name` when it is an identity column's sequence, else `None`. The
+    /// sequence is internal to its column, so PostgreSQL refuses the drop as soon as it finds it,
+    /// even under CASCADE: *cannot drop sequence s because column c of table t requires it*, with
+    /// the Hint *You can drop column c of table t instead.* and no Detail (`findDependentObjects`;
+    /// error-fields.md §11.9).
+    fn identity_sequence_drop_error(&self, name: &str) -> Option<EngineError> {
+        let seq = self.sequence(name)?;
+        let owner = seq.owned_by.as_ref()?;
+        // The scope-aware `table` funnel finds an owned TEMP sequence's temp owner (temp-tables.md
+        // §8).
+        let table = self.table(&owner.table)?;
+        let column = table.columns.get(owner.column as usize)?;
+        column.identity.as_ref()?;
+        let seq_desc = self.describe_dep(&DepObject::Sequence(seq.name.clone()));
+        let column_desc = self.describe_dep(&DepObject::Column {
+            table: table.name.clone(),
+            column: column.name.clone(),
+        });
+        Some(
+            EngineError::new(
+                SqlState::DependentObjectsStillExist,
+                format!("cannot drop {seq_desc} because {column_desc} requires it"),
+            )
+            .hinted(&error_hint::drop_column_instead(&column_desc)),
+        )
     }
 
     /// Analyze and run an `ALTER SEQUENCE [IF EXISTS] s <action>` (spec/design/sequences.md §4/§15).

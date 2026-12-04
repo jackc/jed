@@ -75,8 +75,11 @@ SELECT lastval()               -- the value the most recent nextval returned thi
   no argument (the first 0-arg sequence function). `setval`/`lastval` land in **S2** (§11) — their
   precise semantics are §4 (`setval`) and §6 (`lastval`).
 - **`DROP SEQUENCE`** is `RESTRICT` by default. `CASCADE` drops the views that depend on the sequence
-  ([views.md](views.md) §6.1); `CASCADE` of an owned sequence stays `0A000`. A missing sequence is
-  `42P01` (sequences share the relation namespace — like `DROP TABLE`), unless `IF EXISTS`. A view
+  ([views.md](views.md) §6.1); `CASCADE` of a `serial` column's owned sequence stays `0A000`, and an
+  identity column's is `2BP01` as under `RESTRICT` (§12.3). A missing sequence is `42P01` (sequences
+  share the relation namespace — like `DROP TABLE`), unless `IF EXISTS`; every name of the list is
+  resolved before any dependency is checked, so a missing one is `42P01` even after a name the drop
+  would refuse (PostgreSQL's order). A view
   that names the sequence in a constant `nextval` / `currval` / `setval` argument blocks the drop with
   `2BP01` (views.md §6). **A column `DEFAULT` that names the sequence depends on it** the same way:
   PostgreSQL reads a constant `nextval` / `currval` / `setval` argument as a `regclass` and records a
@@ -338,7 +341,7 @@ flat per-call weight is a sound bound.
 | `nextval`/`currval` on a missing sequence | `42P01` undefined_table |
 | `nextval`/`currval`/`setval` name text that is not a valid identifier (empty, unterminated quote, internal whitespace, trailing characters, or a dotted name — §4) | `42602` invalid_name |
 | `DROP SEQUENCE` of a missing sequence (no `IF EXISTS`) | `42P01` undefined_table |
-| `DROP SEQUENCE` of an `OWNED` (`serial`) sequence, RESTRICT (§12) | `2BP01` dependent_objects_still_exist |
+| `DROP SEQUENCE` of an `OWNED` (`serial`) sequence, RESTRICT; of an identity column's sequence, RESTRICT or `CASCADE` (§12.3) | `2BP01` dependent_objects_still_exist |
 | `serial` column with an explicit `DEFAULT` (§12) | `42601` syntax_error |
 | `setval`/`ALTER … RESTART`/`ALTER … <options>`/`ALTER … RENAME`/`nextval`/`currval` on a missing sequence (no `IF EXISTS`) | `42P01` undefined_table |
 | `currval` before `nextval`/`setval(…,true)`; `lastval` before any `nextval`, this session | `55000` object_not_in_prerequisite_state |
@@ -538,11 +541,17 @@ jed — decision 4, a PG divergence). It drives two behaviors, both matching PG:
   the `FOREIGN KEY`-dependent check, which an owned sequence never trips). The owned sequences are
   removed from the catalog before the table; the drop stays zero-cost. After reopening a persisted
   database the link is still present (v14), so the auto-drop survives a close/open cycle.
-- **`DROP SEQUENCE s`** where `s` is owned is `2BP01 dependent_objects_still_exist` —
-  "cannot drop sequence *s* because other objects depend on it: default value for column *c* of table
-  *t* depends on sequence *s*" (RESTRICT; `CASCADE` of an owned sequence is `0A000`). The owner table is always
-  present when this fires (the table's own `DROP TABLE` would have auto-dropped the sequence first),
-  so the column name for the detail is always resolvable.
+- **`DROP SEQUENCE s`** where `s` is owned is `2BP01 dependent_objects_still_exist`. The owner table
+  is always present when this fires (the table's own `DROP TABLE` would have auto-dropped the
+  sequence first), so the column name is always resolvable.
+  - A `serial` column's sequence: "cannot drop sequence *s* because other objects depend on it:
+    default value for column *c* of table *t* depends on sequence *s*", with the dependent-object
+    Detail ([error-fields.md](error-fields.md) §9.11) (RESTRICT; `CASCADE` is `0A000`).
+  - An identity column's sequence (§13) is internal to the column, so PostgreSQL refuses its drop as
+    soon as it finds it, under `CASCADE` too: *cannot drop sequence s because column c of table t
+    requires it*, with the Hint *You can drop column c of table t instead.* and no Detail
+    (error-fields.md §11.9; names described as in §9.11). In a multi-name `DROP SEQUENCE` it is
+    refused before any other name's dependency, after every name has resolved.
 
 `DROP TYPE` / `DROP INDEX` are unaffected (a sequence is owned only by a table column). There is no
 standalone `OWNED BY` / `ALTER SEQUENCE … OWNED BY` surface this slice — ownership is established

@@ -63,6 +63,12 @@ pub(crate) fn drop_owner_instead(constraint: &str, table: &str) -> String {
     format!("You can drop constraint {constraint} on table {table} instead.")
 }
 
+/// `2BP01` — dropping an identity column's sequence (`findDependentObjects`, `dependency.c`):
+/// `column` is the column's description, `column c of table t`.
+pub(crate) fn drop_column_instead(column: &str) -> String {
+    format!("You can drop {column} instead.")
+}
+
 /// `42703` — the column is in a FROM item to the left of a non-LATERAL subquery (`errorMissingColumn`).
 pub(crate) const LATERAL_COLUMN: &str =
     "To reference that column, you must mark this subquery with LATERAL.";
