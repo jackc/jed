@@ -179,8 +179,18 @@ export class ServiceState {
   private readonly pendingIndex: Uint32Array;
 
   // constructor makes fresh state, or (given buffer) another view of existing state.
+  //
+  // Fresh state is a growable SharedArrayBuffer at its full (and maximum) size, never grown. That only
+  // changes how V8 backs it: from reserved pages committed on first touch, not a calloc'd heap block,
+  // so the ~1.2 MiB buffer costs resident memory for the pages actually used (the header, a few pins,
+  // the meta, the window's head). It matters because a closed owner's buffer is freed only once BOTH
+  // the engine thread and the service worker have collected their views, and V8 charges a shared
+  // backing store to neither isolate's external-memory pressure (it is never a reason to collect): a
+  // process that opens and closes databases in a loop otherwise keeps every closed owner's 1.2 MiB
+  // until some unrelated collection in both isolates (the TS disk-mode conformance walk, one reopen
+  // per record, peaked at 6.2 GB RSS this way; mise-tasks/conformance/all).
   constructor(shared?: SharedArrayBuffer) {
-    const buffer = shared ?? new SharedArrayBuffer(TOTAL_BYTES);
+    const buffer = shared ?? new SharedArrayBuffer(TOTAL_BYTES, { maxByteLength: TOTAL_BYTES });
     this.buffer = buffer;
     this.header = new Int32Array(buffer, 0, HEADER_I32);
     this.big = new BigInt64Array(buffer, BIG_OFFSET, BIG_SLOTS);

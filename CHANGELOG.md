@@ -276,6 +276,12 @@ All notable changes to jed are documented here. The format follows
 
 ### Fixed
 
+- **TS: opening and closing a file database in a loop no longer piles up resident memory**
+  ([page-service.md §14](spec/design/page-service.md)). Each open with the default `locking: "auto"`
+  shares ~1.2 MiB of state with the page-service worker, and V8 frees a closed owner's copy only
+  after both threads collect it, which shared memory never prompts. That memory is now committed
+  only as it is touched, so a closed owner holds a few KiB until it is collected. The TS disk-mode
+  conformance walk, which reopens before every record, went from 6.6 GB to 1.7 GB peak RSS.
 - **Commit-path races around the resident remap list** ([deferred-interior.md §9.11](spec/design/deferred-interior.md)).
   A page client's commit that its owner refused after the commit had planned (a revoked write,
   `25P03`) left that commit's remap list installed in every core, so the client's next commit could

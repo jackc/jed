@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 
 import {
   buildCommitManifest,
@@ -83,6 +84,28 @@ test("pageservice state: a second view of the buffer shares the state", () => {
   s.resetLocked(4n, meta(5), true);
   s.unlock();
   assert.equal(other.fileGeneration(), generation + 1);
+});
+
+// A fresh state's buffer is growable at its full size: V8 then backs it with pages committed on first
+// touch, so a closed owner's buffer that waits for both isolates to collect it holds only the pages it
+// used, not 1.2 MiB of resident memory (shared_state.ts, ServiceState's constructor). It never grows.
+test("pageservice state: a fresh buffer is growable at its full size", () => {
+  const s = new ServiceState();
+  assert.equal(s.buffer.growable, true);
+  assert.equal(s.buffer.byteLength, s.buffer.maxByteLength);
+  // Posted to the service worker, the buffer stays one shared, growable backing store.
+  const { port1, port2 } = new MessageChannel();
+  port1.postMessage(s.buffer);
+  const posted = receiveMessageOnPort(port2)?.message as SharedArrayBuffer;
+  port1.close();
+  assert.equal(posted.growable, true);
+  const other = new ServiceState(posted);
+  s.lock();
+  s.resetLocked(7n, meta(3), false);
+  s.unlock();
+  other.lock();
+  assert.equal(other.committedTxidLocked(), 7n);
+  other.unlock();
 });
 
 test("pageservice state: invalidation lists exactly the indices written after last_txid", () => {

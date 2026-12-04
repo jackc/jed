@@ -741,6 +741,12 @@ native code (the OS locks still use `impl/ts/native-lock`):
   with `Atomics.wait`, and at each transaction begin it compares the shared committed `txid` with its
   own (an atomic load, no syscall, so the alone fast path is unchanged). It adopts a client's commit
   by reloading its catalog from the committed meta, as for any foreign `txid`.
+  That buffer (~1.2 MiB, mostly the written-index arena) is allocated *growable* at its full size,
+  never grown. A closed owner's buffer is freed only after both threads have garbage-collected their
+  views, and V8 does not count shared memory toward either thread's collection pressure. A plain
+  buffer is calloc'd and fully resident, so a process that opens and closes databases in a loop held
+  1.2 MiB per closed owner (the TS disk-mode conformance walk reached 6.2 GB RSS). A growable buffer
+  is backed by pages committed on first touch, so a dead one holds only the pages it used.
 - **Performance caveat.** The service worker reads pages through its own file handle, not the engine
   thread's buffer pool, so clients of a TS owner are served from the OS page cache. Client page
   fetches pay the thread handoff above. Both are slower than the Rust and Go owners and clients,
