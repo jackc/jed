@@ -290,9 +290,7 @@ impl Delta {
                 "page {index} does not match its manifest identity"
             )));
         }
-        if !self.encrypted
-            && u16::from_be_bytes([b[2], b[3]]) != format::stamp_of(self.txid)
-        {
+        if !self.encrypted && u16::from_be_bytes([b[2], b[3]]) != format::stamp_of(self.txid) {
             return Err(invalid(format!(
                 "page {index} does not carry its commit's stamp"
             )));
@@ -456,7 +454,8 @@ mod tests {
         for stamp in [stamp_of(5), stamp_of(7), 0] {
             let (scb, sbody) = test_delta_stamped(10, &indices, stamp);
             match apply_delta(&base, scb, &sbody) {
-                Err(e) if e.state == SqlState::ProtocolViolation && e.message.contains("stamp") => {}
+                Err(e) if e.state == SqlState::ProtocolViolation && e.message.contains("stamp") => {
+                }
                 other => panic!("a page stamped {stamp}: got {:?}, want 08P01", other.err()),
             }
         }

@@ -967,7 +967,10 @@ fn live_stamp_window() {
         .integrity_check("main", &IntegrityCheckOptions::default())
         .unwrap();
     assert!(clean.ok(), "{:#?}", clean.findings);
-    assert!(first > floor, "the batch's first commit {first} is not past the floor {floor}");
+    assert!(
+        first > floor,
+        "the batch's first commit {first} is not past the floor {floor}"
+    );
     let mut image = std::fs::read(&path).unwrap();
     image[256 + 12..256 + 20].copy_from_slice(&first.to_be_bytes());
     let crc = crc32(

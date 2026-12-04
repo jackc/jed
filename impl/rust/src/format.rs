@@ -218,6 +218,7 @@ mod leaf_compact;
 mod leaf_lazy;
 #[path = "leaf_pfor.rs"]
 mod leaf_pfor;
+pub(crate) use commit_manifest::stamp_of;
 #[cfg(test)]
 use leaf_compact::leaf_saving;
 use leaf_compact::{
@@ -230,7 +231,6 @@ pub(crate) use leaf_compact::{
     DistinctGroup, LeafScan, LeafShape, LeafSizes, SplitFacts, index_shape, leaf_overhead,
     leaf_prefix_saving,
 };
-pub(crate) use commit_manifest::stamp_of;
 #[cfg(test)]
 pub(crate) use leaf_lazy::leaf_patch_check;
 pub(crate) use leaf_lazy::{LazyView, replaced_columns, row_all_inline};
