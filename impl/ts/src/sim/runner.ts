@@ -36,6 +36,7 @@ import {
   loadEnginePaged,
   trailingRun,
   unlockPagerSteps,
+  verifyLivePages,
 } from "../format.ts";
 import { MemoryBlockStore } from "../memoryblockstore.ts";
 import { growthStep, Pager } from "../pager.ts";
@@ -1061,9 +1062,13 @@ export class SimRunner {
   }
 
   run(): void {
+    // Every commit's verification walk reads the whole tree after the commit's plan (`verify_live`, simulation-testing.md §5).
+    const verify = verifyLivePages.enabled;
+    if (this.tr.header.get("verify_live") === "1") verifyLivePages.enabled = true;
     try {
       this.runTrace();
     } finally {
+      verifyLivePages.enabled = verify;
       setClientCommitPlannedHook(null); // an armed revoke commit that never fired
     }
   }

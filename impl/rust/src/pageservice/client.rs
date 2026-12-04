@@ -611,12 +611,15 @@ impl PsConnection {
 
     /// A `read_pages` naming `txid` reported that the owner revoked the write transaction
     /// (README.md §3.5). The report clears the revocation at the owner, so if `txid` is the write
-    /// pin the transaction is over here too: no `abort` and no commit frame may follow it.
+    /// pin the transaction is over here too: no `abort` and no commit frame may follow it. A commit
+    /// whose own page read reports it (its plan's or its verification walk's, after the pager began
+    /// the commit) certainly did not commit, so the pager stays usable (deferred-interior.md §9.11).
     fn write_revoked(&self, txid: u64) {
         let _outbox = self.outbox.lock().expect("page-service send lock poisoned");
         if txid != 0 && self.write_txid.load(Ordering::Acquire) == txid {
             self.write_txid.store(0, Ordering::Release);
             self.gate_held.store(false, Ordering::Release);
+            self.uncommitted.store(true, Ordering::Release);
         }
     }
 

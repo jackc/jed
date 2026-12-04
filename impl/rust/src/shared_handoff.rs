@@ -963,6 +963,8 @@ impl Shared {
             stages_rows,
             oldest: None,
         };
+        // A mark a revoked read left before this commit began is not this commit's.
+        conn.take_uncommitted();
         let result = st.commit_durable(snap, false, conn.reuse_grant(), Some(&budget));
         // The commit ends the write transaction, whatever its outcome: the owner's batch it named is
         // gone.

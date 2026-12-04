@@ -968,6 +968,20 @@ of the resident list and every failed or discarded commit, in all three cores.
    started from the wrong list. Adoption now takes the storage lock before it adopts the meta, as Go's
    always did. TS's client commit is synchronous, so no adoption interleaves with it.
    - Test: `client_adoption_during_a_local_commit_keeps_the_adopted_list`.
+4. **A revocation a commit's own page read reported left the handle refusing commits** (all three
+   cores). The owner's refusal can reach the client at a page read the commit makes after the pager
+   began it, whenever that read misses the client's pool: for one, the live-page verification walk (test
+   tooling, which the Rust lib tests leave on process-wide, so the Rust test for fix 1 failed under the
+   full suite). The read reported `25P03` and ended the write transaction, but only the commit's own send
+   marked a failure "certainly not committed", so the pager kept its commit open and every later commit
+   failed `58030` until reopen. The owner holds no write transaction after a revocation and no commit
+   frame was sent, so such a failure is now treated as not committed: the Rust read marks it, and Go and
+   TS check the revocation the read recorded.
+   - Tests: Go `TestRevocationACommitReadReportsLeavesTheHandleUsable`, Rust
+     `a_revocation_a_commit_read_reports_leaves_the_handle_usable`, TS
+     `tests/sim_revoked_commit.test.ts` (the simulator under `verify_live: 1`, a new header knob).
+   - `sim/regress/service-revoked-commit-read.sim` runs the same trace across cores. All three cores
+     failed it the same way without the fix, so it pins agreement; the per-core tests catch the defect.
 
 **Open (not a race).** §9.9's owner-side check of a client delta's list (no entry whose parent is in
 the delta's own dirty set) is not implemented in any core, and page clients do defer (§9.10). It stays

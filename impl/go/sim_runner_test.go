@@ -993,6 +993,12 @@ func (r *simRunner) openDatabase(env *Environment, coord *fileCoordinator) (*Dat
 
 func (r *simRunner) run() {
 	defer func() { clientCommitPlannedHook = nil }() // an armed `revoke commit` that never fired
+	if r.tr.header["verify_live"] == "1" {
+		// Every commit's verification walk reads the whole tree after the commit's plan (`verify_live`, simulation-testing.md §5).
+		prev := verifyLivePages.Load()
+		setVerifyLivePages(true)
+		defer setVerifyLivePages(prev)
+	}
 	if p := r.tr.header["processes"]; p != "" && p != "service" {
 		r.violation = "unsupported processes mode " + p
 		return

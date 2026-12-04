@@ -76,6 +76,62 @@ func TestRejectedClientCommitRestoresTheRemapList(t *testing.T) {
 	}
 }
 
+// A revocation a page read reports inside the commit, after the pager began it (here the live-page
+// verification walk's), also leaves the handle usable (deferred-interior.md §9.11): the owner holds
+// no write transaction and no commit frame was sent, so the next commit runs.
+func TestRevocationACommitReadReportsLeavesTheHandleUsable(t *testing.T) {
+	owner, client := remoteFixture(t)
+	prev := verifyLivePages.Load()
+	setVerifyLivePages(true)
+	defer setVerifyLivePages(prev)
+	st := client.core.storage
+
+	s := mustSession(client, SessionOptions{})
+	tx, err := s.Begin(t.Context(), TxOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(t.Context(), "UPDATE t SET v = 'changed' WHERE id = 1000"); err != nil {
+		t.Fatal(err)
+	}
+	po := owner.core.pageOwner()
+	if po == nil {
+		t.Fatal("the owner handle has no page-service owner")
+	}
+	// Revoke after the plan and empty the client's pool, so the verification walk's next page read
+	// reaches the owner and reports the revocation before any commit frame is sent.
+	revoked := false
+	clientCommitPlannedHook = func() {
+		if !revoked {
+			revoked = true
+			for _, sc := range po.connections() {
+				sc.revoke()
+			}
+			st.paging.pool.invalidateAll()
+		}
+	}
+	defer func() { clientCommitPlannedHook = nil }()
+	err = tx.Commit(t.Context())
+	clientCommitPlannedHook = nil
+	if !revoked {
+		t.Fatal("the commit never reached its plan")
+	}
+	var e *EngineError
+	if !errors.As(err, &e) || e.Code() != "25P03" {
+		t.Fatalf("commit after the revocation: %v, want 25P03", err)
+	}
+	if _, err := client.Exec(t.Context(), "UPDATE t SET v = 'later' WHERE id = 10"); err != nil {
+		t.Fatalf("the next client commit: %v", err)
+	}
+	report, err := owner.IntegrityCheck(t.Context(), "main", IntegrityCheckOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.OK() {
+		t.Fatalf("integrity findings: %+v", report.Findings)
+	}
+}
+
 func lpadX(s string) string {
 	b := make([]byte, 200-len(s))
 	for i := range b {

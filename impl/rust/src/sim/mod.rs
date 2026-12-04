@@ -1826,6 +1826,18 @@ impl<'a> Runner<'a> {
     }
 
     fn run(&mut self) {
+        // Every commit's verification walk reads the whole tree after the commit's plan (`verify_live`, simulation-testing.md §5). The
+        // guard restores the setting even if the trace panics.
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::format::VERIFY_LIVE_PAGES.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _restore = Restore(crate::format::VERIFY_LIVE_PAGES.load(Ordering::Relaxed));
+        if self.tr.header("verify_live") == "1" {
+            crate::format::VERIFY_LIVE_PAGES.store(true, Ordering::Relaxed);
+        }
         self.run_trace();
         // An armed `revoke commit` that never fired.
         #[cfg(unix)]

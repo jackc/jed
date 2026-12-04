@@ -693,11 +693,18 @@ func (c *sharedCore) persistClient(snap *snapshot, stagesRows bool, r *serviceRo
 		if store, ok := p.store.(*serviceBlockStore); ok {
 			store.discard()
 		}
+		// A page read the commit made after the pager began it (its plan's or its verification walk's)
+		// can report the owner's revocation of the write transaction (writeRevoked): the owner then
+		// holds no write transaction and no commit frame was sent, so it certainly did not commit
+		// (deferred-interior.md §9.11).
 		var notCommitted *psCommitNotCommitted
 		if errors.As(err, &notCommitted) {
 			p.poisoned = false
 			p.abandonValidatedCommit()
 			err = notCommitted.err
+		} else if r.client.revoked.Load() {
+			p.poisoned = false
+			p.abandonValidatedCommit()
 		}
 		return nil
 	})

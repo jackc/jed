@@ -6869,7 +6869,8 @@ mod rejected_client_commit_tests {
     //! A page-client commit the owner certainly did not commit (here its write transaction was
     //! revoked) leaves the client's resident remap list as it was (deferred-interior.md §9.11): the
     //! commit installs its own list for its walks, and the next commit plans its deferral from the
-    //! resident list. Mirrors the Go TestRejectedClientCommitRestoresTheRemapList and the TS test.
+    //! resident list. Mirrors the Go TestRejectedClientCommitRestoresTheRemapList; the simulator's
+    //! `revoke commit` regression traces cover every core.
 
     use super::*;
 
@@ -6961,6 +6962,80 @@ mod rejected_client_commit_tests {
             .collect();
         let pad = format!("{}1000", "x".repeat(196));
         assert_eq!(got, vec!["later".to_string(), pad, "last".to_string()]);
+        drop(client);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A revocation a page read reports inside the commit, after the pager began it (here the
+    /// live-page verification walk's), also leaves the handle usable (deferred-interior.md §9.11):
+    /// the owner holds no write transaction and no commit frame was sent, so the next commit runs.
+    /// The verification setting is process-wide and is left on, as the chain-sharing tests leave it.
+    #[test]
+    fn a_revocation_a_commit_read_reports_leaves_the_handle_usable() {
+        let dir = std::env::temp_dir().join(format!("jed-revoked-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.jed");
+        let owner = Database::create(CreateOptions {
+            path: Some(path.clone()),
+            ..CreateOptions::default()
+        })
+        .unwrap();
+        owner
+            .execute("CREATE TABLE t (id i64 PRIMARY KEY, v text)", &[])
+            .unwrap();
+        owner
+            .execute(
+                "INSERT INTO t SELECT g, lpad(g::text, 200, 'x') FROM generate_series(1, 2000) g",
+                &[],
+            )
+            .unwrap();
+        let client = Database::open_remote_in_process(
+            &path,
+            false,
+            &format!("remote:{}", path.display()),
+            OpenOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(client.page_service_role_for_testing(), "client");
+        crate::format::VERIFY_LIVE_PAGES.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let mut s = client.session(SessionOptions::default());
+        s.begin(true).unwrap();
+        s.execute("UPDATE t SET v = 'changed' WHERE id = 1000", &[])
+            .unwrap();
+        // Revoke after the plan and empty the client's pool, so the verification walk's next page
+        // read reaches the owner and reports the revocation before any commit frame is sent.
+        let service = owner.0.service_owner().expect("the owner serves");
+        let paging = client
+            .0
+            .current_role()
+            .and_then(|role| role.paging.clone())
+            .expect("a page client's paging");
+        let revoked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let fired = std::rc::Rc::clone(&revoked);
+        CLIENT_COMMIT_PLANNED_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if !fired.replace(true) {
+                    service.sim_revoke_all();
+                    paging.invalidate_all();
+                }
+            }));
+        });
+        let err = s.commit().unwrap_err();
+        CLIENT_COMMIT_PLANNED_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(revoked.get(), "the commit never reached its plan");
+        assert_eq!(err.code(), "25P03", "{err:?}");
+        drop(s);
+
+        client
+            .execute("UPDATE t SET v = 'later' WHERE id = 10", &[])
+            .unwrap();
+        let report = owner
+            .integrity_check("main", &crate::integrity::IntegrityCheckOptions::default())
+            .unwrap();
+        assert!(report.ok(), "{:?}", report.findings);
         drop(client);
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

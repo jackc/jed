@@ -155,7 +155,10 @@ checks are part of the step. There is no separate `recover` step.
 §4, and runs the cap flush inline so the barrier lands in the step that reached the cap),
 `flush_interval_ms` (absent or 0: no time-based flush; otherwise a relaxed batch's deadline,
 validated-cow.md §4.1, measured on the simulated clock, with no idle flusher, so a deadline flush
-lands in the commit that finds the deadline passed), and the
+lands in the commit that finds the deadline passed), `verify_live` (`1`: every commit recounts its
+live pages by a reachability walk after its plan, the test tooling the conformance disk pass uses; the
+walk reads pages a client commit would not otherwise read, so a revocation can reach the client there,
+[deferred-interior.md](deferred-interior.md) §9.11; the generator never sets it), and the
 informational `profile`, and `encrypted: 1` (S12: main and every file attachment are created
 encrypted under key 0, and every process seals its scratch files; each process's key entropy is the
 insecure seeded source, seeded from lane 14 of the decision function so the cores' images stay

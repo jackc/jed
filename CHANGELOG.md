@@ -247,7 +247,10 @@ All notable changes to jed are documented here. The format follows
   page client's integrity check read the live list instead of the one pinned with its snapshot,
   and could report `row_count_mismatch` when the owner committed during the check. In Rust, a page
   client adopting a newer generation while a local commit was finishing could have that commit put
-  back the older list.
+  back the older list. And in every core, a revocation that reached a page client at a page read
+  inside its commit (rather than at the commit's send) left the handle failing every later commit
+  with `58030` until it was reopened; that commit is now known not committed, and the handle stays
+  usable.
 
 - **Go: a lookup on a `date` key compared with a `date` literal found no rows.** A primary-key or
   secondary-index bound such as `WHERE d = DATE '2011-08-13'` (or `d = '2011-08-13'`, or a range on

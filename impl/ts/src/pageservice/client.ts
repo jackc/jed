@@ -282,6 +282,9 @@ export class PageClient implements PageClientHandle {
   // (0 when none).
   private gateHeld = false;
   private writeTxid = 0n;
+  // revoked is set when a read_pages naming the write pin reported the owner's revocation of the write
+  // transaction (README.md §3.5); a write_begun clears it.
+  private revoked = false;
   // link is the connection's transport: the socket worker, or the simulator's in-memory network.
   private readonly link: ClientLink;
   // stream is the stream transport the link runs, whose hellos carry its credential and whose scans
@@ -521,6 +524,7 @@ export class PageClient implements PageClientHandle {
       throw this.broken!;
     }
     this.gateHeld = true;
+    this.revoked = false;
     this.reuseGrant = reply.reuseGrant;
     this.writeTxid = reply.txid;
     return {
@@ -564,9 +568,12 @@ export class PageClient implements PageClientHandle {
     this.store?.discard();
   }
 
+  // A page read the commit made after the pager began it (its plan's or its verification walk's) can
+  // report the owner's revocation of the write transaction: the owner then holds no write transaction
+  // and no commit frame was sent, so it certainly did not commit (deferred-interior.md §9.11).
   failedCommit(error: unknown): { error: unknown; notCommitted: boolean } {
     if (error instanceof NotCommitted) return { error: error.failure, notCommitted: true };
-    return { error, notCommitted: false };
+    return { error, notCommitted: this.revoked };
   }
 
   // lostCommit recognizes a commit whose acknowledgement was lost (CommitLost), or returns null.
@@ -612,6 +619,7 @@ export class PageClient implements PageClientHandle {
           // abort and no commit frame may follow it.
           this.gateHeld = false;
           this.writeTxid = 0n;
+          this.revoked = true;
         }
         throw e;
       }
