@@ -195,3 +195,34 @@ fn replacing_and_removing_the_hook() {
     assert_eq!(take(&first).len(), 1);
     assert_eq!(take(&second).len(), 1);
 }
+
+#[test]
+fn compaction_is_not_reported() {
+    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("notify-{}-compact.jed", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = Database::create(CreateOptions {
+        path: Some(path.clone()),
+        skip_fsync: true,
+        ..Default::default()
+    })
+    .unwrap();
+    db.execute("CREATE TABLE t (id i64 PRIMARY KEY)", &[])
+        .unwrap();
+    let base = db.data_version("main").unwrap();
+    let log = record(&db);
+    db.execute("INSERT INTO t VALUES (1)", &[]).unwrap();
+    db.compact("main").unwrap();
+    // The compaction advances the version but is no commit the hook hears of.
+    assert_eq!(db.data_version("main").unwrap(), base + 2);
+    db.execute("INSERT INTO t VALUES (2)", &[]).unwrap();
+    assert_eq!(
+        take(&log),
+        vec![
+            format!("main {} t", base + 1),
+            format!("main {} t", base + 3)
+        ]
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
+}

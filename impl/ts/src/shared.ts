@@ -1504,6 +1504,9 @@ class SharedCore {
               this.storage.spillSink,
               name,
             );
+      // Compaction rewrites the file, not its contents: the hook is not told of it
+      // (change-notifications.md §2.3).
+      this.notifier.advanced(lname, compacted.txid);
       if (main) {
         this.committed = compacted;
         service?.compactedLocked(compacted.txid, this.storage.paging!, {
@@ -3419,13 +3422,23 @@ export class Session {
     holder: ScanCacheHolder | null,
     insertHolder: InsertCacheHolder | null,
   ): Steps<Rows> {
+    // The statement's begin may have observed other processes' commits (change-notifications.md
+    // §2.2), and an autocommit write queued its own.
+    let rows: Rows;
     try {
-      return yield* this.queryStmtRoutedSteps(stmt, params, holder, insertHolder);
-    } finally {
-      // The statement's begin may have observed other processes' commits (change-notifications.md
-      // §2.2), and an autocommit write queued its own.
+      rows = yield* this.queryStmtRoutedSteps(stmt, params, holder, insertHolder);
+    } catch (error) {
       this.deliverCommitEvents();
+      throw error;
     }
+    try {
+      this.deliverCommitEvents();
+    } catch (error) {
+      // A throwing hook: release the cursor's reader pin before the error reaches the caller.
+      rows.close();
+      throw error;
+    }
+    return rows;
   }
 
   private *queryStmtRoutedSteps(
@@ -4205,6 +4218,7 @@ export class Session {
       this.publish();
     } finally {
       this.releaseGate();
+      this.deliverCommitEvents();
     }
   }
   // upgradeCollations runs the COLLATION UPGRADE migration (collation.md §12), returning the number of
@@ -4234,6 +4248,7 @@ export class Session {
       return n;
     } finally {
       this.releaseGate();
+      this.deliverCommitEvents();
     }
   }
 }

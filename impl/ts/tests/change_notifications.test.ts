@@ -5,8 +5,17 @@
 // impl/rust/tests/change_notifications.rs and impl/go/notify_test.go.
 
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { attachMemory, type CommitEvent, type Database, EngineError } from "../src/lib.ts";
+import {
+  attachMemory,
+  type CommitEvent,
+  createDatabase,
+  type Database,
+  EngineError,
+} from "../src/lib.ts";
 import { memDb } from "./mem_db.ts";
 
 // render spells an event as one line: `database txid tables [schema]`, `?` for unknown tables.
@@ -195,4 +204,23 @@ test("a throwing hook propagates and leaves later events queued", () => {
   // The commit stands; the event after the failed one is delivered at the next delivery point.
   assert.equal(db.dataVersion("main"), main + 1n);
   assert.deepEqual(take(log), [`aux ${aux + 1n} x`]);
+});
+
+test("compaction is not reported", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jed-notify-"));
+  try {
+    const db = createDatabase({ path: join(dir, "compact.jed"), pageSize: 4096, skipFsync: true });
+    db.execute("CREATE TABLE t (id i64 PRIMARY KEY)");
+    const base = db.dataVersion("main");
+    const log = record(db);
+    db.execute("INSERT INTO t VALUES (1)");
+    db.compact("main");
+    // The compaction advances the version but is no commit the hook hears of.
+    assert.equal(db.dataVersion("main"), base + 2n);
+    db.execute("INSERT INTO t VALUES (2)");
+    assert.deepEqual(take(log), [`main ${base + 1n} t`, `main ${base + 3n} t`]);
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

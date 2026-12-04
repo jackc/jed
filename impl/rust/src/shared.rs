@@ -2552,6 +2552,9 @@ impl Shared {
         })?;
         #[cfg(unix)]
         let compacted_txid = compacted.txid;
+        // Compaction rewrites the file, not its contents: the hook is not told of it
+        // (change-notifications.md §2.3).
+        self.notifier.advanced(lname, compacted.txid);
         let mut roots = self.roots.write().expect("roots lock not poisoned");
         if main {
             roots.committed = Arc::new(compacted);
@@ -5680,6 +5683,7 @@ impl Session {
         };
         self.shared.release_writer();
         self.gate_held = false;
+        self.deliver_commit_events();
         result
     }
 
@@ -5877,6 +5881,7 @@ impl Session {
         };
         self.shared.release_writer();
         self.gate_held = false;
+        self.deliver_commit_events();
         result
     }
     /// Parse `sql` once into a reusable [`PreparedStatement`] (spec/design/api.md §2.4); run it with

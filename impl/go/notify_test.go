@@ -9,6 +9,7 @@ package jed
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -315,4 +316,24 @@ func TestAPanickingHookLeavesLaterEventsQueued(t *testing.T) {
 	if v := dataVersion(t, db, "main"); v != base+2 {
 		t.Fatalf("DataVersion = %d, want %d", v, base+2)
 	}
+}
+
+func TestCompactionIsNotReported(t *testing.T) {
+	db := createCompactFile(t, filepath.Join(t.TempDir(), "notify-compact.jed"))
+	t.Cleanup(func() { _ = db.Close() })
+	notifyExec(t, db, "CREATE TABLE t (id i64 PRIMARY KEY)")
+	base := dataVersion(t, db, "main")
+	log := recordEvents(db)
+	notifyExec(t, db, "INSERT INTO t VALUES (1)")
+	if err := db.Compact(context.Background(), "main"); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	// The compaction advances the version but is no commit the hook hears of.
+	if v := dataVersion(t, db, "main"); v != base+2 {
+		t.Fatalf("data version %d, want %d", v, base+2)
+	}
+	notifyExec(t, db, "INSERT INTO t VALUES (2)")
+	expectEvents(t, log.take(),
+		fmt.Sprintf("main %d t", base+1),
+		fmt.Sprintf("main %d t", base+3))
 }

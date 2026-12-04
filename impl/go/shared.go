@@ -2607,6 +2607,9 @@ func (c *sharedCore) compactLocked(lname, name string, rekey *rekeyTarget) error
 	if err != nil {
 		return err
 	}
+	// Compaction rewrites the file, not its contents: the hook is not told of it
+	// (change-notifications.md §2.3).
+	c.notifier.advanced(lname, compacted.txid)
 	if main {
 		c.roots.Store(&roots{committed: compacted, attached: rt.attached})
 		if o := c.pageOwner(); o != nil {
