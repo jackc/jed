@@ -86,6 +86,8 @@ type pageServiceOwner struct {
 	window      []psWindowEntry
 	windowStart uint64
 	resolution  []psResolution
+	// watchers are the connections watching commits (README.md §3.8), in connection-id order.
+	watchers []*psServerConn
 
 	// gate is the writer gate: a one-slot semaphore, held by whoever is writing the database (an owner
 	// write transaction, a compaction, or a client between write_begun and its commit's publication).
@@ -178,6 +180,15 @@ type psServerConn struct {
 	parked []func()
 	// session closes the connection after the idle-session timeout (page-service.md §11.1).
 	session *time.Timer
+
+	// noticeMu guards the commit notices queued for this connection (README.md §3.8), written before
+	// any later reply; noticeWriter is set while a notice writer goroutine runs, and noticesStopped
+	// once the connection ended. noticeReady wakes the writer.
+	noticeMu       sync.Mutex
+	notices        []psCommitNotice
+	noticeWriter   bool
+	noticesStopped bool
+	noticeReady    *sync.Cond
 }
 
 func newIncarnation() id16 {
@@ -299,6 +310,56 @@ func (o *pageServiceOwner) seedResolution(paging *sharedPaging, txid uint64, met
 		})
 	}
 	o.resolution = append(o.resolution, psResolution{txid: txid, digest: resolutionDigest(meta)})
+}
+
+// watch starts (on) or stops sc's watch (README.md §3.8) and returns the published version: the
+// watch covers the commits after it. Caller holds core.liveMu.
+func (o *pageServiceOwner) watch(sc *psServerConn, on bool) uint64 {
+	kept := o.watchers[:0]
+	for _, w := range o.watchers {
+		if w != sc {
+			kept = append(kept, w)
+		}
+	}
+	clear(o.watchers[len(kept):])
+	o.watchers = kept
+	if on {
+		at := sort.Search(len(o.watchers), func(i int) bool { return o.watchers[i].id >= sc.id })
+		o.watchers = append(o.watchers, nil)
+		copy(o.watchers[at+1:], o.watchers[at:])
+		o.watchers[at] = sc
+	} else {
+		sc.clearNotices()
+	}
+	return o.metaTxid
+}
+
+// notify queues the notice of reported commit txid with table set summary on every watcher but
+// connection except (the committer; 0 for the owner's own commit), and returns the watchers it
+// queued on. Called with the commit's publication, under core.liveMu, so the notice precedes any
+// begin that pins the commit.
+func (o *pageServiceOwner) notify(txid uint64, summary psCommitEnd, except uint64) []*psServerConn {
+	var queued []*psServerConn
+	for _, w := range o.watchers {
+		if w.id == except {
+			continue
+		}
+		w.queueNotice(psCommitNotice{txid: txid, flags: summary.flags, tables: summary.tables})
+		queued = append(queued, w)
+	}
+	return queued
+}
+
+// writeNoticesInline writes the notices a publication queued now, in connection-id order, when the
+// handle writes them on the publishing goroutine (the deterministic simulator); otherwise each
+// connection's notice writer does.
+func (c *sharedCore) writeNoticesInline(queued []*psServerConn) {
+	if !c.inlineNotices.Load() {
+		return
+	}
+	for _, w := range queued {
+		w.flushNotices()
+	}
 }
 
 // published records a main-domain commit: its meta, the indices it wrote, and its resolution pair.
@@ -658,6 +719,7 @@ func (o *pageServiceOwner) acceptLoop() {
 		}
 		o.nextConn++
 		sc := &psServerConn{owner: o, conn: conn, id: o.nextConn, pins: map[uint64]int{}, done: make(chan struct{})}
+		sc.noticeReady = sync.NewCond(&sc.noticeMu)
 		sc.armSessionLocked()
 		o.conns[sc] = struct{}{}
 		o.wg.Add(1)
@@ -671,6 +733,11 @@ func (o *pageServiceOwner) acceptLoop() {
 func (sc *psServerConn) serve() {
 	o := sc.owner
 	defer func() {
+		// The watch ends with the connection (README.md §3.8).
+		o.core.liveMu.Lock()
+		o.watch(sc, false)
+		o.core.liveMu.Unlock()
+		sc.stopNotices()
 		sc.mu.Lock()
 		sc.closed = true
 		sc.parked = nil
@@ -728,7 +795,9 @@ func (sc *psServerConn) serve() {
 		case psCommitPages:
 			err = sc.commitPages(m)
 		case psCommitEnd:
-			reply, err = sc.commitEnd(requestID)
+			reply, err = sc.commitEnd(requestID, m)
+		case psWatchCommits:
+			reply, err = sc.watchCommits(m)
 		case psAbort:
 			err = sc.abort()
 		case psCommitStatus:
@@ -758,7 +827,7 @@ func (sc *psServerConn) hello(requestID uint32, m psHello) bool {
 		return false
 	}
 	if m.protocolMin > psProtocolVersion || m.protocolMax < psProtocolVersion {
-		sc.fail(requestID, newError(FeatureNotSupported, "unsupported page-service protocol; the owner speaks version 1"))
+		sc.fail(requestID, newError(FeatureNotSupported, "unsupported page-service protocol; the owner speaks version 2"))
 		return false
 	}
 	if m.formatVersion != formatVersion {
@@ -1267,9 +1336,66 @@ func (sc *psServerConn) commitPages(m psCommitPages) error {
 	return sc.writeDeltaPages(w, m.pages)
 }
 
+// watchCommits answers watch_commits (README.md §3.8).
+func (sc *psServerConn) watchCommits(m psWatchCommits) (psMessage, error) {
+	o := sc.owner
+	c := o.core
+	on := m.flags&psWatchFlagOn != 0
+	if on && !c.inlineNotices.Load() {
+		sc.startNoticeWriter()
+	}
+	c.liveMu.Lock()
+	defer c.liveMu.Unlock()
+	if c.pageOwner() != o {
+		return nil, newError(ProtocolViolation, "watch_commits on an owner that does not serve")
+	}
+	return psCommitsWatched{txid: o.watch(sc, on)}, nil
+}
+
+// tableSetFault is check C's table-set rule (README.md §3.5): names strictly ascending by bytes, none
+// empty, and none when the set is unknown.
+func tableSetFault(summary psCommitEnd) error {
+	if summary.flags&psCommitFlagTablesUnknown != 0 && len(summary.tables) > 0 {
+		return newError(ProtocolViolation, "commit_end lists tables for an unknown table set")
+	}
+	for _, t := range summary.tables {
+		if t == "" {
+			return newError(ProtocolViolation, "commit_end lists an empty table name")
+		}
+	}
+	for i := 1; i < len(summary.tables); i++ {
+		if summary.tables[i-1] >= summary.tables[i] {
+			return newError(ProtocolViolation, "commit_end's table set is not strictly ascending")
+		}
+	}
+	return nil
+}
+
+// wireSummary is a commit's table set as commit_end and commit_notice carry it (README.md §3.5):
+// unknown when its frame would exceed max_frame_length.
+func wireSummary(event pendingEvent) psCommitEnd {
+	// A commit_notice's length field covers code, request id, txid, flags and the list count.
+	size := 1 + 4 + 8 + 1 + 4
+	for _, t := range event.tables {
+		size += 4 + len(t)
+	}
+	if size > psMaxFrameLength {
+		return psCommitEnd{flags: psCommitFlagSchemaChanged | psCommitFlagTablesUnknown, tables: []string{}}
+	}
+	var flags uint8
+	if event.schemaChanged {
+		flags = psCommitFlagSchemaChanged
+	}
+	tables := event.tables
+	if tables == nil {
+		tables = []string{}
+	}
+	return psCommitEnd{flags: flags, tables: tables}
+}
+
 // commitEnd runs check C; past it (the point of no return) the commit completes whatever the
 // connection does (README.md §3.5).
-func (sc *psServerConn) commitEnd(requestID uint32) (psMessage, error) {
+func (sc *psServerConn) commitEnd(requestID uint32, summary psCommitEnd) (psMessage, error) {
 	sc.mu.Lock()
 	w := sc.write
 	if w == nil {
@@ -1286,6 +1412,9 @@ func (sc *psServerConn) commitEnd(requestID uint32) (psMessage, error) {
 	}
 	if w.failure == nil {
 		w.failure = w.delta.complete()
+		if w.failure == nil {
+			w.failure = tableSetFault(summary)
+		}
 	}
 	if w.failure != nil {
 		err := w.failure
@@ -1296,14 +1425,18 @@ func (sc *psServerConn) commitEnd(requestID uint32) (psMessage, error) {
 	w.finishing = true
 	sc.stopIdleLocked()
 	sc.mu.Unlock()
-	return nil, sc.finishClientCommit(requestID, w)
+	return nil, sc.finishClientCommit(requestID, w, summary)
 }
 
 // finishClientCommit publishes a validated delta (page-service.md §5.6): meta, the single durable
 // barrier, structural adoption (page accounting, the invalidation and resolution windows), the
 // acknowledgement, then — still holding the gate — the catalog adoption and a maintenance commit if
 // one is due. A write or sync failure poisons the owner, which stops serving.
-func (sc *psServerConn) finishClientCommit(requestID uint32, w *psWriteTxn) error {
+//
+// The commit's table set (summary, from its commit_end) becomes the owner's own hook event and a
+// notice queued on every watcher but the committer (change-notifications.md §2.2): both before any
+// begin can pin the commit.
+func (sc *psServerConn) finishClientCommit(requestID uint32, w *psWriteTxn, summary psCommitEnd) error {
 	o := sc.owner
 	c := o.core
 	st := c.storage
@@ -1369,6 +1502,9 @@ func (sc *psServerConn) finishClientCommit(requestID uint32, w *psWriteTxn) erro
 	c.liveMu.Lock()
 	sc.unpinLocked(w.base)
 	o.published(d.txid, d.meta, d.written)
+	queued := o.notify(d.txid, summary, sc.id)
+	known := summary.flags&psCommitFlagTablesUnknown == 0
+	c.notifier.foreign("main", d.txid, summary.tables, known, summary.flags&psCommitFlagSchemaChanged != 0)
 	o.foreign.Store(d.txid)
 	c.liveMu.Unlock()
 	o.commitMu.Unlock()
@@ -1383,6 +1519,10 @@ func (sc *psServerConn) finishClientCommit(requestID uint32, w *psWriteTxn) erro
 	default:
 		sc.send(requestID, psCommitted{txid: d.txid})
 	}
+	c.writeNoticesInline(queued)
+	// The client commit's event for the owner's own hook, queued at publication (§2.2), is delivered
+	// on a goroutine of its own once the gate is released.
+	defer c.notifier.deliverAsync()
 	if capReached && !o.capFlushClientCommit() {
 		o.releaseGate()
 		return nil
@@ -1425,6 +1565,8 @@ func (sc *psServerConn) commitStatus(m psCommitStatus) psMessage {
 	return psCommitStatusReply{status: o.resolve(m.txid, m.digest)}
 }
 
+// send writes the queued commit notices, then m: a reply never overtakes a notice queued before it
+// (README.md §3.8).
 func (sc *psServerConn) send(requestID uint32, m psMessage) bool {
 	frame, err := encodePSFrame(requestID, m)
 	if err != nil {
@@ -1432,8 +1574,89 @@ func (sc *psServerConn) send(requestID uint32, m psMessage) bool {
 	}
 	sc.sendMu.Lock()
 	defer sc.sendMu.Unlock()
+	if !sc.writeNoticesLocked() {
+		return false
+	}
 	_, err = sc.conn.Write(frame)
 	return err == nil
+}
+
+// writeNoticesLocked writes every queued commit notice, one write per frame. Caller holds sendMu.
+func (sc *psServerConn) writeNoticesLocked() bool {
+	sc.noticeMu.Lock()
+	queued := sc.notices
+	sc.notices = nil
+	sc.noticeMu.Unlock()
+	for _, n := range queued {
+		frame, err := encodePSFrame(0, n)
+		if err != nil {
+			return false
+		}
+		if _, err := sc.conn.Write(frame); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// flushNotices writes the queued commit notices now.
+func (sc *psServerConn) flushNotices() bool {
+	sc.sendMu.Lock()
+	defer sc.sendMu.Unlock()
+	return sc.writeNoticesLocked()
+}
+
+// queueNotice queues a commit notice; past the backlog limit, it folds the queue into one notice for
+// its newest commit with an unknown table set (README.md §3.8).
+func (sc *psServerConn) queueNotice(n psCommitNotice) {
+	sc.noticeMu.Lock()
+	defer sc.noticeMu.Unlock()
+	sc.notices = append(sc.notices, n)
+	if len(sc.notices) > psMaxQueuedCommitNotices {
+		newest := sc.notices[len(sc.notices)-1].txid
+		sc.notices = []psCommitNotice{{txid: newest, flags: psCommitFlagSchemaChanged | psCommitFlagTablesUnknown, tables: []string{}}}
+	}
+	sc.noticeReady.Signal()
+}
+
+func (sc *psServerConn) clearNotices() {
+	sc.noticeMu.Lock()
+	sc.notices = nil
+	sc.noticeMu.Unlock()
+}
+
+// startNoticeWriter starts the connection's notice writer, once: it writes queued notices as they
+// arrive, so a watcher that reads slowly never holds up the commit that queued them.
+func (sc *psServerConn) startNoticeWriter() {
+	sc.noticeMu.Lock()
+	if sc.noticeWriter || sc.noticesStopped {
+		sc.noticeMu.Unlock()
+		return
+	}
+	sc.noticeWriter = true
+	sc.noticeMu.Unlock()
+	go func() {
+		for {
+			sc.noticeMu.Lock()
+			for len(sc.notices) == 0 && !sc.noticesStopped {
+				sc.noticeReady.Wait()
+			}
+			stopped := sc.noticesStopped
+			sc.noticeMu.Unlock()
+			if stopped || !sc.flushNotices() {
+				return
+			}
+		}
+	}()
+}
+
+// stopNotices ends the connection's notice writer: the connection ended.
+func (sc *psServerConn) stopNotices() {
+	sc.noticeMu.Lock()
+	sc.noticesStopped = true
+	sc.notices = nil
+	sc.noticeReady.Broadcast()
+	sc.noticeMu.Unlock()
 }
 
 // fail answers a request with a fatal error; the caller then closes the connection.

@@ -147,6 +147,9 @@ type sharedCore struct {
 	// notifier is the commit hook, its event queue, and the newest txid reported per database
 	// (change-notifications.md §4).
 	notifier notifier
+	// inlineNotices makes a serving owner write commit notices on the publishing goroutine (the
+	// deterministic simulator) instead of each watcher's writer (spec/pageservice/README.md §3.8).
+	inlineNotices atomic.Bool
 	// env is the handle's Environment (spec/design/environment.md), supplied in the create/open
 	// options (or a fresh empty one), shared (by pointer) into every minted session's sessionState and
 	// every attachment's snapshot. Never nil; immutable for the handle's lifetime.
@@ -217,6 +220,21 @@ func (c *sharedCore) tryAcquireWriterLocal(busy string) error {
 		}
 	}
 	return nil
+}
+
+// wantsTableSets reports whether a commit computes its table sets: a hook wants them, a page client
+// sends them in commit_end, a serving owner sends them to watchers (change-notifications.md §4).
+func (c *sharedCore) wantsTableSets() bool {
+	return c.notifier.enabled() || c.hasSharedCoordinator()
+}
+
+// stageCommitSummary hands main's table set for the commit of txid to the page client's connection,
+// which sends it in commit_end (spec/pageservice/README.md §3.5). A commit with no staged set sends it
+// unknown.
+func (c *sharedCore) stageCommitSummary(txid uint64, summary *pendingEvent) {
+	if cl := c.pageClient(); cl != nil {
+		cl.stageCommitSummary(txid, summary)
+	}
 }
 
 // hasSharedCoordinator reports whether other processes may commit to this database or one of its
@@ -3366,8 +3384,17 @@ func (s *Session) publish() error {
 		return err
 	}
 	snap := s.engine.committed
+	// Main's table set: a page client sends it with the commit, a serving owner to its watchers.
+	var mainSummary *pendingEvent
+	for i := range changes.events {
+		if changes.events[i].database == "main" {
+			mainSummary = &changes.events[i]
+			break
+		}
+	}
 	if changes.main {
 		snap.txid = s.baseVersion + 1 // main-domain version and reclamation watermark
+		s.core.stageCommitSummary(snap.txid, mainSummary)
 		if err := s.core.persist(snap, s.engine.commitStagesRows); err != nil {
 			return err // durable before publish; nothing is stored on failure
 		}
@@ -3412,12 +3439,18 @@ func (s *Session) publish() error {
 	if r == nil || r.client == nil || snap.txid > s.core.roots.Load().committed.txid {
 		s.core.roots.Store(&roots{committed: snap, attached: s.engine.attachedCommitted})
 	}
+	var queued []*psServerConn
 	if changes.main && r != nil && r.owner != nil {
-		// The page service publishes the same version with its meta and written pages (README.md §4).
+		// The page service publishes the same version with its meta and written pages (README.md §4),
+		// and queues its notice on every watcher (§3.8).
 		st := s.core.storage
 		r.owner.published(snap.txid, st.lastMeta, st.lastWritten)
+		if mainSummary != nil {
+			queued = r.owner.notify(snap.txid, wireSummary(*mainSummary), 0)
+		}
 	}
 	s.core.liveMu.Unlock()
+	s.core.writeNoticesInline(queued)
 	if changes.main && r != nil && r.client != nil {
 		// A page client adopts its own commit: the owner published exactly this version, and no other
 		// commit came between its base and it (README.md §6.4).

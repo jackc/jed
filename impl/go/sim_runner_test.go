@@ -926,6 +926,7 @@ func (r *simRunner) openServiceProc(pid int, env *Environment) (*Database, error
 		return nil, err
 	}
 	db.core.storage.inlineFlush = true // every flush lands in the step that caused it
+	db.core.inlineNotices.Store(true)  // every notice lands in the step that caused it
 	r.net.settle()
 	return db, nil
 }

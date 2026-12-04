@@ -1728,7 +1728,7 @@ func (db *engine) adoptHostWrite(work *snapshot, changed bool) {
 		return
 	}
 	db.commitChanges = commitChangeSet{main: changed}
-	if changed && db.core != nil && db.core.notifier.enabled() {
+	if changed && db.core != nil && db.core.wantsTableSets() {
 		db.commitChanges.events = []pendingEvent{work.pendingEvent("main", db.committed)}
 	}
 	if changed {

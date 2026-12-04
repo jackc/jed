@@ -99,8 +99,30 @@ type psClient struct {
 	gateHeld   bool
 	reuseGrant bool
 
+	// notifyMu guards the notification fields below (change-notifications.md §4). notifier is the
+	// handle's notification state: commit notices, the watch's start, and this client's own commits
+	// are queued on it from the read loop, in stream order. staged is the table set the handle staged
+	// for its commit of stagedTxid (nil: unknown; README.md §3.5); inflight is the commit awaiting
+	// `committed`, with its table set; watchPending is a watch_commits on awaiting its reply, and
+	// watchGap whether its start reports the commits missed before it.
+	notifyMu     sync.Mutex
+	notifier     *notifier
+	stagedSet    bool
+	stagedTxid   uint64
+	staged       *pendingEvent
+	inflightTxid uint64
+	inflight     *pendingEvent
+	watchPending bool
+	watchGap     bool
+	// watchToken is this connection's identity to the notifier, so only its own end stops the watch
+	// it started.
+	watchToken uint64
+
 	closeOnce sync.Once
 }
+
+// psNextWatchToken is the source of psClient.watchToken values (never 0).
+var psNextWatchToken atomic.Uint64
 
 // readAheadDisabled turns read-ahead off for connections made afterwards
 // (setPageClientReadAheadForTesting).
@@ -130,7 +152,7 @@ func connectPageClient(host lockHost, dbPath, endpoint string, readOnly bool) (c
 	if err != nil {
 		return nil, true, err
 	}
-	cl = &psClient{dbPath: dbPath, conn: conn, pending: map[uint32]chan psReply{}, held: map[uint64]bool{}, reserved: map[uint64]int{}, done: make(chan struct{}), now: host.now}
+	cl = &psClient{dbPath: dbPath, conn: conn, pending: map[uint32]chan psReply{}, held: map[uint64]bool{}, reserved: map[uint64]int{}, done: make(chan struct{}), now: host.now, watchToken: psNextWatchToken.Add(1)}
 	go cl.readLoop()
 	var flags uint8
 	if readOnly {
@@ -180,6 +202,10 @@ func (cl *psClient) readLoop() {
 			cl.notice(notice)
 			continue
 		}
+		cl.notifyFrame(id, msg)
+		if _, isCommitNotice := msg.(psCommitNotice); isCommitNotice && id == 0 {
+			continue
+		}
 		if ok, isOK := msg.(psHelloOK); isOK && pageSizeValid(int(ok.pageSize)) {
 			// Later frames carry pages of this size: set it before reading the next one.
 			cl.pageSize.Store(ok.pageSize)
@@ -193,6 +219,87 @@ func (cl *psClient) readLoop() {
 			return
 		}
 		ch <- psReply{msg: msg}
+	}
+}
+
+// setNotifier sets the handle's notification state, which this connection's read loop feeds.
+func (cl *psClient) setNotifier(n *notifier) {
+	cl.notifyMu.Lock()
+	cl.notifier = n
+	cl.notifyMu.Unlock()
+}
+
+func (cl *psClient) currentNotifier() *notifier {
+	cl.notifyMu.Lock()
+	defer cl.notifyMu.Unlock()
+	return cl.notifier
+}
+
+// stageCommitSummary stages main's table set for the commit of txid (nil: unknown).
+func (cl *psClient) stageCommitSummary(txid uint64, summary *pendingEvent) {
+	cl.notifyMu.Lock()
+	cl.stagedSet, cl.stagedTxid, cl.staged = true, txid, summary
+	cl.notifyMu.Unlock()
+}
+
+// watchCommits sends watch_commits (README.md §3.8): start (on) or stop the owner's commit notices.
+// The read loop starts the handle's watch when the reply arrives, in stream order; reportGap makes the
+// commits the handle missed before it one unknown-tables event (a reconnect).
+func (cl *psClient) watchCommits(on, reportGap bool) (uint64, error) {
+	reply, err := cl.roundTripWith(func() (psMessage, error) {
+		cl.notifyMu.Lock()
+		cl.watchPending, cl.watchGap = on, reportGap
+		cl.notifyMu.Unlock()
+		var flags uint8
+		if on {
+			flags = psWatchFlagOn
+		}
+		return psWatchCommits{flags: flags}, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	watched, ok := reply.(psCommitsWatched)
+	if !ok {
+		return 0, newError(ProtocolViolation, "unexpected reply to watch_commits")
+	}
+	return watched.txid, nil
+}
+
+// notifyFrame acts on what the notification state learns from a frame, before the frame's request
+// (if any) sees its reply: a commit notice, the watch's start, or the acknowledgement of this
+// client's own commit.
+func (cl *psClient) notifyFrame(id uint32, msg psMessage) {
+	switch m := msg.(type) {
+	case psCommitNotice:
+		if id != 0 {
+			return
+		}
+		if n := cl.currentNotifier(); n != nil {
+			n.foreign("main", m.txid, m.tables, m.flags&psCommitFlagTablesUnknown == 0, m.flags&psCommitFlagSchemaChanged != 0)
+			n.deliverAsync()
+		}
+	case psCommitsWatched:
+		cl.notifyMu.Lock()
+		pending, gap, n := cl.watchPending, cl.watchGap, cl.notifier
+		cl.watchPending = false
+		cl.notifyMu.Unlock()
+		if pending && n != nil {
+			n.watchStarted(m.txid, gap, cl.watchToken)
+			n.deliverAsync()
+		}
+	case psCommitted:
+		cl.notifyMu.Lock()
+		txid, own, n := cl.inflightTxid, cl.inflight, cl.notifier
+		cl.inflightTxid, cl.inflight = 0, nil
+		cl.notifyMu.Unlock()
+		if own != nil && n != nil && txid == m.txid {
+			// Queued here, before any later notice is read: the handle's own commit keeps its place in
+			// main's order (change-notifications.md §4).
+			event := *own
+			event.database = "main"
+			n.committed([]pendingEvent{event}, []uint64{txid})
+		}
 	}
 }
 
@@ -233,6 +340,11 @@ func (cl *psClient) breakWith(err error) {
 	cl.pendMu.Unlock()
 	for _, ch := range pending {
 		ch <- psReply{err: broken}
+	}
+	// The watch ends with the connection: a begin reports main's commits again until the next
+	// connection watches. A stale connection closed after a reconnect leaves the new one's.
+	if n := cl.currentNotifier(); n != nil {
+		n.watchEndedBy(cl.watchToken)
 	}
 	if first {
 		close(cl.done)
@@ -928,6 +1040,22 @@ func (cl *psClient) commit(meta []byte, pages map[uint32][]byte) error {
 		return &psCommitNotCommitted{newError(ProgramLimitExceeded, "the transaction is too large to commit through the page service")}
 	}
 	digest := resolutionDigest(meta)
+	// The table set staged for this commit, or unknown (README.md §3.5).
+	cl.notifyMu.Lock()
+	var staged *pendingEvent
+	if cl.stagedSet && cl.stagedTxid == m.txid {
+		staged = cl.staged
+	}
+	cl.stagedSet, cl.stagedTxid, cl.staged = false, 0, nil
+	cl.inflightTxid, cl.inflight = 0, nil
+	if staged != nil {
+		cl.inflightTxid, cl.inflight = m.txid, staged
+	}
+	cl.notifyMu.Unlock()
+	summary := psCommitEnd{flags: psCommitFlagSchemaChanged | psCommitFlagTablesUnknown, tables: []string{}}
+	if staged != nil {
+		summary = wireSummary(*staged)
+	}
 	cl.sendMu.Lock()
 	if _, err := cl.sendLocked(psCommitBegin{txid: m.txid, meta: meta, manifestPages: manifest}, false); err != nil {
 		cl.sendMu.Unlock()
@@ -944,7 +1072,7 @@ func (cl *psClient) commit(meta []byte, pages map[uint32][]byte) error {
 			return &psCommitNotCommitted{err}
 		}
 	}
-	ch, err := cl.sendLocked(psCommitEnd{}, true)
+	ch, err := cl.sendLocked(summary, true)
 	// The owner releases the write pin and the gate when it processes commit_end, whatever its outcome,
 	// so no later request may name the write base.
 	cl.writeTxid.Store(0)

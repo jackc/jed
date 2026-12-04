@@ -337,3 +337,39 @@ func TestCompactionIsNotReported(t *testing.T) {
 		fmt.Sprintf("main %d t", base+1),
 		fmt.Sprintf("main %d t", base+3))
 }
+
+// recordingNotifier is a notifier with a recording hook, starting from main at txid 3.
+func recordingNotifier() (*notifier, *[]string) {
+	n := &notifier{}
+	var events []string
+	n.setHook(func(e CommitEvent) { events = append(events, renderCommitEvent(e)) }, []dbTxid{{database: "main", txid: 3}})
+	return n, &events
+}
+
+// A stale connection closed after a reconnect does not end the new connection's watch
+// (spec/pageservice/README.md §3.8): a begin then still leaves main to the notices.
+func TestOnlyTheWatchingConnectionEndsTheWatch(t *testing.T) {
+	n, events := recordingNotifier()
+	n.watchStarted(5, true, 2)
+	n.watchEndedBy(1)
+	n.observed([]dbTxid{{database: "main", txid: 6}})
+	n.foreign("main", 6, []string{"t"}, true, false)
+	n.watchEndedBy(2)
+	n.observed([]dbTxid{{database: "main", txid: 7}})
+	n.deliver()
+	if got, want := strings.Join(*events, "; "), "main 5 ? schema; main 6 t; main 7 ? schema"; got != want {
+		t.Fatalf("events %q, want %q", got, want)
+	}
+}
+
+// A hook just installed starts from the watch's txid without reporting the commits before it.
+func TestANewWatchReportsNoGap(t *testing.T) {
+	n, events := recordingNotifier()
+	n.watchStarted(9, false, 1)
+	n.foreign("main", 9, []string{}, true, false)
+	n.foreign("main", 10, []string{}, true, true)
+	n.deliver()
+	if got, want := strings.Join(*events, "; "), "main 10 - schema"; got != want {
+		t.Fatalf("events %q, want %q", got, want)
+	}
+}

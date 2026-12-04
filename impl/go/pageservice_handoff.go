@@ -217,6 +217,18 @@ func (c *sharedCore) installRole(next *serviceRole, e *engine) {
 	c.liveMu.Unlock()
 	st.mu.Unlock()
 	c.planEpoch.Add(1)
+	// The watch follows the role (spec/pageservice/README.md §3.8): a client whose handle has a hook
+	// watches its new owner and reports the commits it missed meanwhile as one unknown-tables event; an
+	// owner hears of every commit itself.
+	c.notifier.watchEnded()
+	if next.client != nil {
+		next.client.setNotifier(&c.notifier)
+		if c.notifier.enabled() {
+			if _, err := next.client.watchCommits(true, true); err == nil {
+				c.notifier.deliverAsync()
+			}
+		}
+	}
 }
 
 // watchClient re-elects in the background as soon as r's connection ends (README.md §6.5).

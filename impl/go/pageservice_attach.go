@@ -121,6 +121,7 @@ func (c *sharedCore) openServiceAttachment(name, path string, source AttachSourc
 		return nil, "", err
 	}
 	inner.core.name = name
+	inner.core.inlineNotices.Store(c.inlineNotices.Load())
 	if c.storage.inlineFlush {
 		// The simulator's inline cap flush reaches the attachment too.
 		st := inner.core.storage
@@ -353,7 +354,11 @@ func (c *sharedCore) writerStale() error {
 // path — an owner's validated-COW commit, or a client's CommitDelta through its owner, with a lost
 // acknowledgement resolved by re-election — then publishes it to the inner handle as a main commit is
 // published. It returns the attachment's committed snapshot afterwards.
-func (c *sharedCore) commitServiceAttachment(snap *snapshot, stagesRows bool) (*snapshot, error) {
+//
+// summary is the commit's table set under this handle's name main (change-notifications.md §2.2): a
+// client sends it in commit_end, an owner sends its watchers notices of it.
+func (c *sharedCore) commitServiceAttachment(snap *snapshot, stagesRows bool, summary *pendingEvent) (*snapshot, error) {
+	c.stageCommitSummary(snap.txid, summary)
 	if err := c.persist(snap, stagesRows); err != nil {
 		return nil, err
 	}
@@ -372,10 +377,15 @@ func (c *sharedCore) commitServiceAttachment(snap *snapshot, stagesRows bool) (*
 	if r.client == nil || snap.txid > rt.committed.txid {
 		c.roots.Store(&roots{committed: snap, attached: rt.attached})
 	}
+	var queued []*psServerConn
 	if r.owner != nil {
 		r.owner.published(snap.txid, st.lastMeta, st.lastWritten)
+		if summary != nil {
+			queued = r.owner.notify(snap.txid, wireSummary(*summary), 0)
+		}
 	}
 	c.liveMu.Unlock()
+	c.writeNoticesInline(queued)
 	if r.client != nil {
 		c.clientAdoptOwnCommit(r.client, snap.txid, st.lastMeta)
 	}

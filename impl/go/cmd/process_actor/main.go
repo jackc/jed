@@ -250,6 +250,27 @@ func run() error {
 			value = strings.Join(events, "; ")
 			events = nil
 			eventsMu.Unlock()
+		// COMMIT_EVENTS_WAIT n: as COMMIT_EVENTS once at least n events arrived (at most 10 s): the
+		// events another process's commit sends arrive on a delivery goroutine.
+		case "COMMIT_EVENTS_WAIT":
+			want, parseErr := strconv.Atoi(argument)
+			if parseErr != nil {
+				panic("COMMIT_EVENTS_WAIT count: " + parseErr.Error())
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				eventsMu.Lock()
+				n := len(events)
+				eventsMu.Unlock()
+				if n >= want || !time.Now().Before(deadline) {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			eventsMu.Lock()
+			value = strings.Join(events, "; ")
+			events = nil
+			eventsMu.Unlock()
 		case "PAGE_COUNT":
 			value = strconv.FormatUint(uint64(jed.PageCountForTesting(db)), 10)
 		case "CLOSE":

@@ -19,7 +19,7 @@ import (
 
 // Framing and protocol constants (messages.toml top-level keys).
 const (
-	psProtocolVersion           = 1
+	psProtocolVersion           = 2
 	psMaxFrameLength            = 16777216 // the most bytes `length` may count
 	psHeaderLength              = 9        // length u32 + code u8 + request_id u32
 	psMaxReadPagesCap           = 1024     // the cap in hello_ok's max_read_pages formula
@@ -27,11 +27,13 @@ const (
 	psMaxReuse                  = 65536    // the most floor-free pages a relaxed write_begun offers
 	psInvalidationWindowCommits = 256      // commits whose written-index sets an owner retains
 	psEndpointMaxPathBytes      = 100      // the longest socket path an owner binds
+	psMaxQueuedCommitNotices    = 256      // a watcher's backlog past which notices fold (README.md §3.8)
 	psOwnerRecordMagic          = "JEDOWNER"
 	psOwnerRecordVersion        = 1
 )
 
-// Message codes (messages.toml). Requests are 0x01-0x3F, replies 0x40-0x7D, then notice and error.
+// Message codes (messages.toml). Requests are 0x01-0x3F, replies 0x40-0x7C, then commit_notice,
+// notice and error.
 const (
 	psCodeHello             byte = 0x01
 	psCodeBeginRead         byte = 0x02
@@ -46,6 +48,7 @@ const (
 	psCodeRequestOwnership  byte = 0x0B
 	psCodeSnapshotStream    byte = 0x0C // reserved (README.md §3.6): decoded as an unknown code
 	psCodeSubscribe         byte = 0x0D // reserved (phase 7): decoded as an unknown code
+	psCodeWatchCommits      byte = 0x0E
 	psCodeHelloOK           byte = 0x41
 	psCodeReadBegun         byte = 0x42
 	psCodePages             byte = 0x43
@@ -53,6 +56,8 @@ const (
 	psCodeCommitted         byte = 0x48
 	psCodeCommitStatusReply byte = 0x4A
 	psCodeOwnershipReply    byte = 0x4B
+	psCodeCommitsWatched    byte = 0x4E
+	psCodeCommitNotice      byte = 0x7D
 	psCodeNotice            byte = 0x7E
 	psCodeError             byte = 0x7F
 )
@@ -65,6 +70,9 @@ const (
 	psHelloOKFlagOwnerYields   uint8 = 1 << 2 // hello_ok: the owner's ownership preference is yield
 	psErrorFlagFatal           uint8 = 1 << 0 // error: the owner closes the connection after it
 	psOwnerFlagServing         uint8 = 1 << 0 // owner record: the owner serves
+	psCommitFlagSchemaChanged  uint8 = 1 << 0 // commit_end / commit_notice: the catalog changed
+	psCommitFlagTablesUnknown  uint8 = 1 << 1 // commit_end / commit_notice: the table set is unknown
+	psWatchFlagOn              uint8 = 1 << 0 // watch_commits: send commit notices (README.md §3.8)
 )
 
 // read_begun / write_begun `invalidate` values.
@@ -157,7 +165,12 @@ type psCommitPages struct {
 	pages []psIndexedPage
 }
 
-type psCommitEnd struct{}
+// psCommitEnd carries a commit's table set (README.md §3.5): flags bit 0 schema changed, bit 1
+// unknown (then tables is empty); tables sorted by bytes. commit_notice carries the same pair.
+type psCommitEnd struct {
+	flags  uint8
+	tables []string
+}
 
 type psAbort struct{}
 
@@ -219,6 +232,20 @@ type psNotice struct {
 	connectionID uint64
 }
 
+type psWatchCommits struct {
+	flags uint8
+}
+
+type psCommitsWatched struct {
+	txid uint64
+}
+
+type psCommitNotice struct {
+	txid   uint64
+	flags  uint8
+	tables []string
+}
+
 type psError struct {
 	sqlstate string
 	message  string
@@ -245,6 +272,9 @@ func (psCommitted) psCode() byte         { return psCodeCommitted }
 func (psCommitStatusReply) psCode() byte { return psCodeCommitStatusReply }
 func (psOwnershipReply) psCode() byte    { return psCodeOwnershipReply }
 func (psNotice) psCode() byte            { return psCodeNotice }
+func (psWatchCommits) psCode() byte      { return psCodeWatchCommits }
+func (psCommitsWatched) psCode() byte    { return psCodeCommitsWatched }
+func (psCommitNotice) psCode() byte      { return psCodeCommitNotice }
 func (psError) psCode() byte             { return psCodeError }
 
 // --- encoding --------------------------------------------------------------------------------------
@@ -345,6 +375,13 @@ func (w *psWriter) u32List(v []uint32) {
 	}
 }
 
+func (w *psWriter) stringList(v []string) {
+	w.count(len(v))
+	for _, x := range v {
+		w.str(x)
+	}
+}
+
 func (w *psWriter) digestList(v []manifestEntry) {
 	w.count(len(v))
 	for _, e := range v {
@@ -404,7 +441,20 @@ func (m psCommitBegin) psEncodeBody(w *psWriter) {
 
 func (m psCommitPages) psEncodeBody(w *psWriter) { w.indexedPageList(m.pages) }
 
-func (psCommitEnd) psEncodeBody(*psWriter)        {}
+func (m psCommitEnd) psEncodeBody(w *psWriter) {
+	w.u8(m.flags)
+	w.stringList(m.tables)
+}
+
+func (m psWatchCommits) psEncodeBody(w *psWriter)   { w.u8(m.flags) }
+func (m psCommitsWatched) psEncodeBody(w *psWriter) { w.u64(m.txid) }
+
+func (m psCommitNotice) psEncodeBody(w *psWriter) {
+	w.u64(m.txid)
+	w.u8(m.flags)
+	w.stringList(m.tables)
+}
+
 func (psAbort) psEncodeBody(*psWriter)            {}
 func (psRequestOwnership) psEncodeBody(*psWriter) {}
 
@@ -658,6 +708,19 @@ func (r *psReader) u32List() []uint32 {
 	return out
 }
 
+func (r *psReader) stringList() []string {
+	// Each item is at least its 4-byte length.
+	n := r.count(4)
+	if r.err != nil {
+		return nil
+	}
+	out := make([]string, n)
+	for i := range out {
+		out[i] = r.str()
+	}
+	return out
+}
+
 func (r *psReader) digestList() []manifestEntry {
 	n := r.count(12)
 	if r.err != nil {
@@ -739,7 +802,7 @@ func decodePSFrame(frame []byte, pageSize uint32) (uint32, psMessage, error) {
 	case psCodeCommitPages:
 		m = psCommitPages{pages: r.indexedPageList()}
 	case psCodeCommitEnd:
-		m = psCommitEnd{}
+		m = psCommitEnd{flags: r.u8(), tables: r.stringList()}
 	case psCodeAbort:
 		m = psAbort{}
 	case psCodeCommitStatus:
@@ -760,6 +823,12 @@ func decodePSFrame(frame []byte, pageSize uint32) (uint32, psMessage, error) {
 		m = psCommitStatusReply{status: r.u8()}
 	case psCodeOwnershipReply:
 		m = psOwnershipReply{status: r.u8()}
+	case psCodeWatchCommits:
+		m = psWatchCommits{flags: r.u8()}
+	case psCodeCommitsWatched:
+		m = psCommitsWatched{txid: r.u64()}
+	case psCodeCommitNotice:
+		m = psCommitNotice{txid: r.u64(), flags: r.u8(), tables: r.stringList()}
 	case psCodeNotice:
 		m = psNotice{kind: r.u8(), connectionID: r.u64()}
 	case psCodeError:

@@ -266,7 +266,7 @@ func (db *engine) commitTx() (outcome, error) {
 	}
 	// The commit hook's table sets (change-notifications.md §4), before the working sets move.
 	var events []pendingEvent
-	if db.core != nil && db.core.notifier.enabled() {
+	if db.core != nil && db.core.wantsTableSets() {
 		if tx.mainDirty {
 			events = append(events, working.pendingEvent("main", db.committed))
 		}
@@ -379,7 +379,14 @@ func (db *engine) commitTx() (outcome, error) {
 				// A file attachment under the page service commits through its inner handle, under the
 				// gate this writer took for it (page-service.md §5.5).
 				ws.txid = db.attachedCommitted[name].txid + 1
-				committed, err := att.svc.core.commitServiceAttachment(ws, stagesRows)
+				var summary *pendingEvent
+				for i := range events {
+					if events[i].database == name {
+						summary = &events[i]
+						break
+					}
+				}
+				committed, err := att.svc.core.commitServiceAttachment(ws, stagesRows, summary)
 				if err != nil {
 					return outcome{}, err
 				}

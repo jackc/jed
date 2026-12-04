@@ -59,6 +59,10 @@ type notifier struct {
 	delivering bool
 	// seen is, per database, the newest txid the hook has been (or will be) told of.
 	seen map[string]uint64
+	// watcher is the connection whose watch covers main (0: none): a page client's owner sends it
+	// commit notices (change-notifications.md §2.2), so a begin does not report main's newer commits
+	// itself. Only that connection's end stops it, not a stale one closed after a reconnect.
+	watcher uint64
 }
 
 // enabled reports whether a hook is installed (the commit computes table sets only then).
@@ -71,6 +75,7 @@ func (n *notifier) setHook(hook func(CommitEvent), current []dbTxid) {
 	defer n.mu.Unlock()
 	n.queue = nil
 	n.seen = make(map[string]uint64)
+	n.watcher = 0
 	if hook != nil {
 		for _, c := range current {
 			n.seen[c.database] = c.txid
@@ -141,6 +146,76 @@ func (n *notifier) committed(events []pendingEvent, txids []uint64) {
 	}
 }
 
+// foreign queues one event another process's commit produced — an owner's client commit, a
+// watcher's commit notice — unless the hook was already told of txid (§4). known false is an unknown
+// table set.
+func (n *notifier) foreign(database string, txid uint64, tables []string, known, schemaChanged bool) {
+	if !n.enabled() {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.hook == nil {
+		return
+	}
+	if txid <= n.seen[database] {
+		return
+	}
+	n.seen[database] = txid
+	if !known {
+		tables = nil
+	} else if tables == nil {
+		tables = []string{}
+	}
+	n.queue = append(n.queue, CommitEvent{
+		Database:      database,
+		Txid:          txid,
+		Tables:        tables,
+		TablesKnown:   known,
+		SchemaChanged: schemaChanged || !known,
+	})
+}
+
+// watchStarted records that main's watch took effect at txid (README.md §3.8): later commits arrive
+// as notices. With reportGap (a reconnect), the commits up to txid the hook was not told of fold into
+// one unknown-tables event; otherwise (a hook just installed) they are not reported. connection is the
+// watching connection's token (watchEndedBy).
+func (n *notifier) watchStarted(txid uint64, reportGap bool, connection uint64) {
+	if !n.enabled() {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.hook == nil {
+		return
+	}
+	n.watcher = connection
+	if txid <= n.seen["main"] {
+		return
+	}
+	n.seen["main"] = txid
+	if reportGap {
+		n.queue = append(n.queue, CommitEvent{Database: "main", Txid: txid, SchemaChanged: true})
+	}
+}
+
+// watchEnded records that main's watch ended (its connection did, or the hook was removed): a begin
+// reports main's newer commits again.
+func (n *notifier) watchEnded() {
+	n.mu.Lock()
+	n.watcher = 0
+	n.mu.Unlock()
+}
+
+// watchEndedBy records that connection ended: its watch, if it is the current one, ends with it.
+func (n *notifier) watchEndedBy(connection uint64) {
+	n.mu.Lock()
+	if n.watcher == connection {
+		n.watcher = 0
+	}
+	n.mu.Unlock()
+}
+
 // observed records that a begin pinned these databases at these txids: it queues an unknown-tables
 // event for each one newer than the hook has been told of (another process's commits, §2.2). pinned
 // is main first, then the attachments in name order.
@@ -154,6 +229,9 @@ func (n *notifier) observed(pinned []dbTxid) {
 		return
 	}
 	for _, p := range pinned {
+		if n.watcher != 0 && p.database == "main" {
+			continue
+		}
 		seen, ok := n.seen[p.database]
 		if !ok {
 			// First sight (an attachment attached before the hook was installed is seeded; this is
@@ -167,6 +245,22 @@ func (n *notifier) observed(pinned []dbTxid) {
 		n.seen[p.database] = p.txid
 		n.queue = append(n.queue, CommitEvent{Database: p.database, Txid: p.txid, SchemaChanged: true})
 	}
+}
+
+// deliverAsync delivers the queue on a goroutine of its own (§2.3): the events that arrive with no
+// call to deliver them. Nothing to deliver, or a delivery in progress (it delivers these too), starts
+// none.
+func (n *notifier) deliverAsync() {
+	if !n.enabled() {
+		return
+	}
+	n.mu.Lock()
+	idle := n.delivering || len(n.queue) == 0 || n.hook == nil
+	n.mu.Unlock()
+	if idle {
+		return
+	}
+	go n.deliver()
 }
 
 // deliver delivers the queue, one event at a time with no lock held, unless another delivery is in
@@ -286,8 +380,11 @@ func (db *Database) DataVersion(database string) (uint64, error) {
 // SetCommitHook installs or replaces the handle's commit hook; nil removes it
 // (spec/design/change-notifications.md §2). After each commit the hook receives one [CommitEvent]
 // per database the commit changed, in commit order, with no engine lock held, on whichever
-// goroutine delivers; it may use the handle. Another process's commits arrive, with unknown tables,
-// when this handle next begins a read or write or calls [Database.DataVersion]. A new hook is told
+// goroutine delivers; it may use the handle. Other processes' commits arrive with their tables: an
+// owner hears of its clients' commits as it publishes them, and a page client is sent its owner's
+// notices, delivered on a goroutine of the handle's own while the host is idle; a commit whose table
+// set is unknown (an attachment another process serves, commits missed across a reconnect) arrives
+// with unknown tables when this handle next begins a read or write or calls [Database.DataVersion]. A new hook is told
 // of later commits only; removing it discards undelivered events. A panic in the hook propagates
 // out of the call that was delivering, and the events after it stay queued.
 func (db *Database) SetCommitHook(hook func(CommitEvent)) {
@@ -298,4 +395,9 @@ func (db *Database) SetCommitHook(hook func(CommitEvent)) {
 		current = append(current, dbTxid{database: name, txid: snap.txid})
 	}
 	db.core.notifier.setHook(hook, current)
+	// A page client watches its owner's commits while it has a hook (spec/pageservice/README.md §3.8).
+	// Best effort: a lost connection watches again when its handle reconnects.
+	if cl := db.core.pageClient(); cl != nil {
+		_, _ = cl.watchCommits(hook != nil, false)
+	}
 }

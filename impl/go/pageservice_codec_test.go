@@ -78,7 +78,30 @@ var psCatalog = map[string]psCatalogEntry{
 		[]string{"pages:indexed_page_list"},
 		func(f psFixtureFields) psMessage { return psCommitPages{pages: f.indexedPageList("pages")} },
 	},
-	"commit_end":        {psCodeCommitEnd, []string{}, func(psFixtureFields) psMessage { return psCommitEnd{} }},
+	"commit_end": {
+		psCodeCommitEnd,
+		[]string{"flags:u8", "tables:string_list"},
+		func(f psFixtureFields) psMessage {
+			return psCommitEnd{flags: f.u8("flags"), tables: f.stringList("tables")}
+		},
+	},
+	"watch_commits": {
+		psCodeWatchCommits,
+		[]string{"flags:u8"},
+		func(f psFixtureFields) psMessage { return psWatchCommits{flags: f.u8("flags")} },
+	},
+	"commits_watched": {
+		psCodeCommitsWatched,
+		[]string{"txid:u64"},
+		func(f psFixtureFields) psMessage { return psCommitsWatched{txid: f.u64("txid")} },
+	},
+	"commit_notice": {
+		psCodeCommitNotice,
+		[]string{"txid:u64", "flags:u8", "tables:string_list"},
+		func(f psFixtureFields) psMessage {
+			return psCommitNotice{txid: f.u64("txid"), flags: f.u8("flags"), tables: f.stringList("tables")}
+		},
+	},
 	"abort":             {psCodeAbort, []string{}, func(psFixtureFields) psMessage { return psAbort{} }},
 	"request_ownership": {psCodeRequestOwnership, []string{}, func(psFixtureFields) psMessage { return psRequestOwnership{} }},
 	"commit_status": {
@@ -241,6 +264,14 @@ func (f psFixtureFields) u32List(name string) []uint32 {
 		out = append(out, uint32(n))
 	}
 	return out
+}
+
+func (f psFixtureFields) stringList(name string) []string {
+	out := []string{}
+	if f.str(name) == "" {
+		return out
+	}
+	return append(out, strings.Split(f.str(name), ",")...)
 }
 
 func (f psFixtureFields) digestList(name string) []manifestEntry {
