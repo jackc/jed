@@ -701,6 +701,14 @@ import's bytes count against `runtime.maxQueuedBytes`, as `unicodeData` does; an
 `runtime.maxResultBytes` fails `RESULT_TOO_LARGE` (ts-runtime.md §10), and its buffer is transferred,
 not copied. A host with larger databases raises those limits; a chunked transfer is a follow-on.
 
+### 2.9 Change notifications (`data_version` / commit hook)
+
+A host may ask whether anything committed since it last looked — `data_version(database)`, the
+database's newest visible `txid`, SQLite's `PRAGMA data_version` — and install one post-commit hook
+that receives each commit's database, `txid` and changed tables, SQLite's commit hook (after the
+commit, never a veto). Both cover other processes' commits through the page service. The contract is
+in [change-notifications.md](change-notifications.md).
+
 ## 3. Persistence & durability
 
 The on-disk model is the **page-backed copy-on-write B-tree** with **incremental commit**

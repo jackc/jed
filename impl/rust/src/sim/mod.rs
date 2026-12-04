@@ -593,6 +593,11 @@ struct Proc {
     db: Database,
     /// The Environment it opened with ([`Runner::new_env`]).
     env: Environment,
+    /// The commit events its hook has received and the oracle has not yet checked
+    /// (change-notifications.md; simulation-testing.md §8.3).
+    events: Arc<Mutex<Vec<crate::CommitEvent>>>,
+    /// Per database, the newest event `txid` it has delivered.
+    event_txids: BTreeMap<String, u64>,
 }
 
 /// One database's oracle state (simulation-testing.md §8.1–8.3): main, or a file attachment (S4),
@@ -1300,11 +1305,22 @@ impl<'a> Runner<'a> {
             }
             db
         };
+        // Every process records its commit events for the notification oracle (§8.3); the hook does
+        // no I/O, so it changes nothing the trace observes.
+        let events: Arc<Mutex<Vec<crate::CommitEvent>>> = Arc::default();
+        let sink = Arc::clone(&events);
+        db.set_commit_hook(Some(Arc::new(move |e: &crate::CommitEvent| {
+            sink.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(e.clone());
+        })));
         self.procs.insert(
             pid,
             Proc {
                 db: db.clone(),
                 env,
+                events,
+                event_txids: BTreeMap::new(),
             },
         );
         self.cur = pid;
@@ -1905,10 +1921,49 @@ impl<'a> Runner<'a> {
     }
 
     /// Run one trace step; false stops the run. A panic anywhere is a violation.
+    /// The notification oracle (change-notifications.md §2.3): each process's commit events name, per
+    /// database, strictly increasing versions, none past the newest attempted.
+    fn check_commit_events(&mut self, i: usize) -> bool {
+        let mut violation = None;
+        for (pid, p) in self.procs.iter_mut() {
+            let events = std::mem::take(&mut *p.events.lock().unwrap_or_else(|e| e.into_inner()));
+            for e in events {
+                let last = p.event_txids.entry(e.database.clone()).or_insert(0);
+                if e.txid <= *last {
+                    violation = Some(format!(
+                        "p{pid} was told of version {} of {} after version {last}",
+                        e.txid, e.database
+                    ));
+                    break;
+                }
+                *last = e.txid;
+                if let Some(m) = self.dbs.get(&e.database)
+                    && e.txid > m.max_attempted
+                {
+                    violation = Some(format!(
+                        "p{pid} was told of version {} of {}, which was never attempted (latest attempted {})",
+                        e.txid, e.database, m.max_attempted
+                    ));
+                    break;
+                }
+            }
+            if violation.is_some() {
+                break;
+            }
+        }
+        match violation {
+            Some(msg) => {
+                self.fail(i, msg);
+                false
+            }
+            None => true,
+        }
+    }
+
     fn step(&mut self, i: usize) -> bool {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.step_inner(i)));
         match outcome {
-            Ok(cont) => cont,
+            Ok(cont) => cont && self.check_commit_events(i),
             Err(payload) => {
                 let msg = if let Some(s) = payload.downcast_ref::<&str>() {
                     s.to_string()

@@ -67,6 +67,7 @@ mod leaf_vec;
 mod lexer;
 mod lz4;
 mod memsize;
+mod notify;
 mod operators;
 mod pager;
 mod pageservice;
@@ -151,6 +152,7 @@ pub use file::{
     DEFAULT_SHUTDOWN_GRACE_MS, DEFAULT_YIELD_GRACE_MS, DeserializeOptions, Locking, OpenOptions,
     Ownership, ScratchEncryption, Synchronous,
 };
+pub use notify::{CommitEvent, CommitHook};
 pub use privileges::{Privilege, PrivilegeSet, Privileges};
 pub use seam::{
     AdvancingClock, ClockSource, ManualClock, RandomSource, SeededRandom, advancing_clock,

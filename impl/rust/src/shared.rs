@@ -1844,6 +1844,9 @@ pub(crate) struct Shared {
     writer_role: Mutex<Option<Arc<handoff::ServiceRole>>>,
     /// Advances when a foreign txid is adopted; prepared plans clear lazily when this changes.
     plan_epoch: AtomicU64,
+    /// The commit hook, its event queue, and the newest txid reported per database
+    /// (change-notifications.md §4).
+    pub(crate) notifier: crate::notify::Notifier,
     /// The file attachments under the page service (shared_attach.rs). `held_gates` and
     /// `writer_pins` are the current writer's: the gates it took after the in-process writer gate,
     /// in real-path order, and its pins on read-only service attachments (set and cleared under the
@@ -2420,6 +2423,8 @@ impl Shared {
         }
         drop(st);
         snap.demote_clean_leaves();
+        // Not a host transaction: the hook is not told of it (change-notifications.md §2.2).
+        self.notifier.advanced("main", snap.txid);
         self.publish(Arc::new(snap), attached, role.generation);
         self.plan_epoch.fetch_add(1, Ordering::Release);
     }
@@ -2589,6 +2594,26 @@ impl Shared {
             .spill
             .as_ref()
             .is_some_and(|s| !s.encrypts())
+    }
+
+    /// A begin pinned main at `main_txid` and these attachments: report the commits in them this
+    /// handle did not make (change-notifications.md §2.2).
+    pub(crate) fn observe_commits(
+        &self,
+        main_txid: u64,
+        attached: &HashMap<String, Arc<Snapshot>>,
+    ) {
+        if !self.notifier.on() {
+            return;
+        }
+        let mut pinned: Vec<(&str, u64)> = vec![("main", main_txid)];
+        let mut names: Vec<(&str, u64)> = attached
+            .iter()
+            .map(|(name, snap)| (name.as_str(), snap.txid))
+            .collect();
+        names.sort();
+        pinned.extend(names);
+        self.notifier.observed(&pinned);
     }
 
     /// Pin the committed root (an `Arc` clone under a momentary read lock) — returns the file
@@ -3380,6 +3405,7 @@ impl Database {
             #[cfg(unix)]
             writer_role: Mutex::new(None),
             plan_epoch: AtomicU64::new(0),
+            notifier: crate::notify::Notifier::default(),
             service_attach_count: AtomicUsize::new(0),
             held_gates: Mutex::new(Vec::new()),
             writer_pins: Mutex::new(attach::AttachPins::default()),
@@ -3538,6 +3564,49 @@ impl Database {
     /// the on-disk-format name for the same monotonic counter.
     pub fn txid(&self) -> u64 {
         self.version()
+    }
+
+    /// The `txid` of the newest commit to `database` (`main` or an attachment) this handle can see
+    /// now, after bringing it up to date with other processes as a read begin does
+    /// (spec/design/change-notifications.md §1). Equal values mean nothing committed to it in
+    /// between. Delivers queued commit events first. `temp` or a name not attached is `42704`.
+    pub fn data_version(&self, database: &str) -> Result<u64> {
+        let ((snap, attached, version, generation), atts) = self.0.refresh_and_pin_all()?;
+        self.0
+            .live
+            .lock()
+            .expect("live lock not poisoned")
+            .deregister_in(generation, version);
+        drop(atts);
+        self.0.notifier.deliver();
+        if database == "main" {
+            return Ok(snap.txid);
+        }
+        match attached.get(database) {
+            Some(snap) if database != "temp" => Ok(snap.txid),
+            _ => Err(EngineError::new(
+                SqlState::UndefinedObject,
+                format!("database \"{database}\" is not attached"),
+            )),
+        }
+    }
+
+    /// Install, replace (`Some`) or remove (`None`) the handle's commit hook
+    /// (spec/design/change-notifications.md §2): after each commit, one [`CommitEvent`] per database
+    /// it changed, delivered in commit order with no engine lock held; another process's commits
+    /// arrive, with unknown tables, when this handle next begins a read or write. A new hook is told
+    /// of later commits only; removing it discards undelivered events.
+    ///
+    /// [`CommitEvent`]: crate::CommitEvent
+    pub fn set_commit_hook(&self, hook: Option<crate::notify::CommitHook>) {
+        let (main, attached) = self.0.pin_roots();
+        let mut current = vec![("main".to_string(), main.txid)];
+        current.extend(
+            attached
+                .iter()
+                .map(|(name, snap)| (name.clone(), snap.txid)),
+        );
+        self.0.notifier.set_hook(hook, current);
     }
 
     /// The page payload size this database serializes at (the file's fixed page size for a file-backed
@@ -4486,6 +4555,7 @@ impl Database {
             // since attach and detach hold no service gate.
             let _live = self.0.live.lock().expect("live lock not poisoned");
             let mut r = self.0.roots.write().expect("roots lock not poisoned");
+            self.0.notifier.attached(&lname, root.txid);
             r.attached.insert(lname.clone(), Arc::new(root));
             Ok(())
         })();
@@ -4548,6 +4618,7 @@ impl Database {
             let _live = self.0.live.lock().expect("live lock not poisoned");
             let mut r = self.0.roots.write().expect("roots lock not poisoned");
             r.attached.remove(&lname);
+            self.0.notifier.detached(&lname);
             Ok(())
         })();
         self.0.release_writer();
@@ -4845,6 +4916,20 @@ impl Session {
         cache: Option<&RefCell<Option<CachedPlan>>>,
         insert_cache: Option<&RefCell<Option<CachedInsert>>>,
     ) -> Result<Rows> {
+        let rows = self.query_ast_routed(ast, params, cache, insert_cache);
+        // The statement's begin may have observed other processes' commits (change-notifications.md
+        // §2.2), and an autocommit write queued its own.
+        self.deliver_commit_events();
+        rows
+    }
+
+    fn query_ast_routed(
+        &mut self,
+        ast: &Statement,
+        params: &[Value],
+        cache: Option<&RefCell<Option<CachedPlan>>>,
+        insert_cache: Option<&RefCell<Option<CachedInsert>>>,
+    ) -> Result<Rows> {
         if let Some(error) = &self.pending_error {
             return Err(error.clone());
         }
@@ -5083,6 +5168,7 @@ impl Session {
         };
         self.shared.release_writer();
         self.gate_held = false;
+        self.deliver_commit_events();
         result
     }
 
@@ -5119,7 +5205,10 @@ impl Session {
             self.role_gen = generation;
         }
         match self.engine.begin_tx(writable) {
-            Ok(outcome) => Ok(outcome),
+            Ok(outcome) => {
+                self.deliver_commit_events();
+                Ok(outcome)
+            }
             Err(e) => {
                 // begin_tx rejected (e.g. `BEGIN READ WRITE` on a read-only session → 25006): release
                 // the writer gate this begin eagerly acquired so the session is not left holding it
@@ -5164,6 +5253,7 @@ impl Session {
             self.engine.rollback_tx()
         };
         self.finish_block();
+        self.deliver_commit_events();
         result
     }
 
@@ -5241,6 +5331,8 @@ impl Session {
         self.engine.committed = (*snap).clone();
         // The latest attached roots together (§5), with the writer's service attachments.
         self.engine.attached_committed = self.shared.writer_view(attached);
+        self.shared
+            .observe_commits(snap.txid, &self.engine.attached_committed);
     }
 
     /// Publish the engine's committed root into the shared cell at the next version (the §3 commit
@@ -5267,6 +5359,7 @@ impl Session {
         self.shared.check_coordinator_pids()?;
         if !changes.main {
             // Attachment-only: main is unchanged, so its published root is reused as-is.
+            self.queue_commit_events(changes.events, 0);
             self.shared
                 .publish_attached(self.engine.attached_committed.clone());
             self.shared
@@ -5288,6 +5381,9 @@ impl Session {
         // session's own committed base takes the same flipped shape, so a long-lived writer sheds
         // residency too (read-your-writes for the NEXT statement re-faults — one read path).
         snap.demote_clean_leaves();
+        // Durable: queue the commit's events before its roots are visible (change-notifications.md
+        // §4), so no begin observes this commit as another process's.
+        self.queue_commit_events(changes.events, snap.txid);
         let role_gen = self.shared.writer_gen();
         let published = Arc::new(snap.clone());
         self.engine.committed = snap;
@@ -5313,6 +5409,37 @@ impl Session {
         self.shared
             .adopt_attachments(staged, &self.engine.attached_committed);
         Ok(())
+    }
+
+    /// Queue a durable commit's events with their txids: main's is `main_txid`, an attachment's its
+    /// new committed root's (change-notifications.md §4).
+    fn queue_commit_events(&self, events: Vec<crate::notify::PendingEvent>, main_txid: u64) {
+        if events.is_empty() {
+            return;
+        }
+        let with_txids = events
+            .into_iter()
+            .map(|event| {
+                let txid = if event.database == "main" {
+                    main_txid
+                } else {
+                    self.engine
+                        .attached_committed
+                        .get(&event.database)
+                        .map_or(0, |s| s.txid)
+                };
+                (event, txid)
+            })
+            .collect();
+        self.shared.notifier.committed(with_txids);
+    }
+
+    /// Deliver queued commit events (change-notifications.md §2.3), unless this session holds the
+    /// writer gate: a hook that writes would wait on it. They are delivered when the block ends.
+    fn deliver_commit_events(&self) {
+        if !self.gate_held {
+            self.shared.notifier.deliver();
+        }
     }
 
     /// Commit an open write block / write session (publish + release the gate, §2.4). With no open

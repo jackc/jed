@@ -124,6 +124,7 @@ Historical records: [durable-commit-experiments.md](durable-commit-experiments.m
 ## Host API and embedding
 
 - [api.md](api.md) — the host API across cores.
+- [change-notifications.md](change-notifications.md) — `data_version` and the post-commit hook.
 - [session.md](session.md) — sessions, the configured host context.
 - [environment.md](environment.md) — the immutable `Environment` of outside inputs.
 - [entropy.md](entropy.md) — the host-injected randomness and clock seam.

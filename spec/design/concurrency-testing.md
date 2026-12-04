@@ -433,7 +433,9 @@ attachment's writer gate (`55P03`), that a writer killed holding it releases it,
 hands off when the owner detaches or dies; `attachment_gate_order` has two processes each own one file
 and attach the other's, so writers crossing owners queue in real-path order instead of deadlocking;
 `attachment_read_only` has a read-only attachment own its file and yield it to another process's
-writer. `compact` refuses compaction while a page client or a local
+writer. `change_notifications` has an owner and its page client each report their own commits
+with exact tables and the other's, at its next begin or `data_version`, as one unknown-tables event
+([change-notifications.md](change-notifications.md) §2.2). `compact` refuses compaction while a page client or a local
 reader pins a snapshot and succeeds after; a connected client continues on the compacted image.
 
 The page service's read path (page-service.md phase 2): `service_reads` elects the creator

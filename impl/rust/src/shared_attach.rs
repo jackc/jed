@@ -202,7 +202,10 @@ impl Shared {
     pub(crate) fn refresh_and_pin_all(&self) -> Result<(PinnedRoots, AttachPins)> {
         let (snap, mut attached, version, generation) = self.refresh_and_pin()?;
         match self.pin_service_attachments(&mut attached, true) {
-            Ok(pins) => Ok(((snap, attached, version, generation), pins)),
+            Ok(pins) => {
+                self.observe_commits(snap.txid, &attached);
+                Ok(((snap, attached, version, generation), pins))
+            }
             Err(error) => {
                 self.live
                     .lock()

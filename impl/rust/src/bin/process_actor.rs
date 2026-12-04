@@ -172,6 +172,7 @@ fn run() -> Result<(), EngineError> {
 
     let mut reader: Option<Session> = None;
     let mut writer: Option<Session> = None;
+    let events: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     for line in io::stdin().lock().lines() {
         let line = line.expect("read actor command");
         let (command, argument) = line.split_once('\t').unwrap_or((&line, ""));
@@ -290,6 +291,25 @@ fn run() -> Result<(), EngineError> {
                 .page_service_attachment_role_for_testing(argument)
                 .to_string()),
             "TXID" => Ok(database.txid().to_string()),
+            // Change notifications (spec/design/change-notifications.md): DATA_VERSION [database],
+            // COMMIT_HOOK installs a recording hook, COMMIT_EVENTS returns and clears its events.
+            "DATA_VERSION" => database
+                .data_version(if argument.is_empty() {
+                    "main"
+                } else {
+                    argument
+                })
+                .map(|v| v.to_string()),
+            "COMMIT_HOOK" => {
+                let sink = std::sync::Arc::clone(&events);
+                database.set_commit_hook(Some(std::sync::Arc::new(move |e: &jed::CommitEvent| {
+                    sink.lock().expect("events lock").push(render_event(e));
+                })));
+                Ok(String::new())
+            }
+            "COMMIT_EVENTS" => {
+                Ok(std::mem::take(&mut *events.lock().expect("events lock")).join("; "))
+            }
             "PAGE_COUNT" => Ok(database.page_count().to_string()),
             "CLOSE" => {
                 // Acknowledged at once: an owner then drains its clients before it exits
@@ -369,6 +389,18 @@ fn owner_environment(root: &std::path::Path) -> Result<Environment, EngineError>
 /// "<elapsed ns>:<checksum>". `argument` is "<iterations>[\t<rows>]". Probe k reads id
 /// (k * 7919) mod rows + 1, so every core runs the same workload; the checksum is the sum of the
 /// values read (TIME_LOOKUPS), the last scan's sum (TIME_SCAN), or 0 (TIME_COMMITS).
+/// A commit event as the process corpus spells it: `database txid tables[ schema]`, the tables
+/// comma-separated, `-` for none, `?` for unknown (spec/design/change-notifications.md §2).
+fn render_event(e: &jed::CommitEvent) -> String {
+    let tables = match &e.tables {
+        Some(t) if t.is_empty() => "-".to_string(),
+        Some(t) => t.join(","),
+        None => "?".to_string(),
+    };
+    let schema = if e.schema_changed { " schema" } else { "" };
+    format!("{} {} {}{}", e.database, e.txid, tables, schema)
+}
+
 fn timed(database: &mut Database, command: &str, argument: &str) -> Result<String, EngineError> {
     let mut fields = argument.split('\t');
     let n: i64 = fields

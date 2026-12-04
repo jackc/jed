@@ -584,9 +584,14 @@ impl Engine {
             }
             return;
         }
+        let notify = self.core.as_ref().is_some_and(|c| c.notifier.on());
         self.commit_changes = CommitChanges {
             main: work.is_some(),
             attached: false,
+            events: match &work {
+                Some(work) if notify => vec![work.pending_event("main", &self.committed)],
+                _ => Vec::new(),
+            },
         };
         if let Some(work) = work {
             self.committed = work;
@@ -943,6 +948,23 @@ impl Engine {
                 return Err(e);
             }
         }
+        // The commit hook's table sets (change-notifications.md §4), before the working sets move.
+        let mut events = Vec::new();
+        if self.core.as_ref().is_some_and(|c| c.notifier.on()) {
+            if tx.main_dirty {
+                events.push(tx.working.pending_event("main", &self.committed));
+            }
+            let mut names: Vec<&String> = tx.attach_dirty.iter().collect();
+            names.sort();
+            for name in names {
+                if let (Some(ws), Some(base)) = (
+                    tx.attach_working.get(name),
+                    self.attached_committed.get(name),
+                ) {
+                    events.push(ws.pending_event(name, base));
+                }
+            }
+        }
         let main_dirty = tx.main_dirty;
         let temp_dirty = tx.temp_dirty;
         let mut temp_working = tx.temp_working;
@@ -1061,6 +1083,7 @@ impl Engine {
         self.commit_changes = CommitChanges {
             main: main_dirty,
             attached: !attach_dirty.is_empty(),
+            events,
         };
         if main_dirty && self.core.is_some() {
             self.commit_memo = compress_memo;

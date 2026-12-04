@@ -550,10 +550,13 @@ pub(crate) struct FkDependent {
 }
 
 /// Changed domains handed from the executor commit to shared publication.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CommitChanges {
     pub main: bool,
     pub attached: bool,
+    /// Each changed database's commit event, main first then attachments by name, computed only
+    /// while a commit hook is installed (change-notifications.md §4).
+    pub events: Vec<crate::notify::PendingEvent>,
 }
 
 /// The database handle: the last **committed** `Snapshot` plus, while a transaction is open, the

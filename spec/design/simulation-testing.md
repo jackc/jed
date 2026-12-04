@@ -536,6 +536,11 @@ from the abandoned history); the floor and the latest attempted version are the 
 key is the one it had when the backup was taken. A restore of a backup whose copy was not checked
 (a failed backup) is impossible: only successful backups are numbered.
 
+**Commit events** ([change-notifications.md](change-notifications.md)): every process installs a
+recording commit hook when it opens. After each step, each process's events must name, per database,
+strictly increasing versions, none past the latest attempted. The hook does no I/O, so it changes
+nothing a trace observes.
+
 **Two more violations** need no checker: any statement or commit that reports `XX001` (corruption
 must never surface outside corruption mode), and **snapshot isolation** — when a reader closes, its
 digest must be one recorded for the version it pinned, however many commits, reclamations, and page

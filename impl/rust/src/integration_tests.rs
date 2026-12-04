@@ -51,6 +51,8 @@ mod cast_text_string_native;
 mod cast_uuid;
 #[path = "../tests/chain_sharing.rs"]
 mod chain_sharing;
+#[path = "../tests/change_notifications.rs"]
+mod change_notifications;
 #[path = "../tests/check_constraint.rs"]
 mod check_constraint;
 #[path = "../tests/checksum.rs"]

@@ -8,6 +8,46 @@ use super::*;
 impl Snapshot {
     /// Refine candidate dirty domains without scanning rows or faulting pages. The transaction's
     /// clone keeps every unchanged tree root shared, including before the first durable commit.
+    /// The relations whose row store differs from `base`'s (change-notifications.md §2.1): the
+    /// unchanged-commit rule's store test, per relation, plus the relations created or dropped
+    /// (a rename is both). Sorted by bytes.
+    pub(crate) fn changed_relations(&self, base: &Snapshot) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (name, store) in self.stores.iter() {
+            let changed = base.stores.get(name).is_none_or(|old| {
+                store.next_rowid() != old.next_rowid()
+                    || match (store.tree_root(), old.tree_root()) {
+                        (None, None) => false,
+                        (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
+                        _ => true,
+                    }
+            });
+            if changed {
+                out.push(name.clone());
+            }
+        }
+        for name in base.stores.keys() {
+            if !self.stores.contains_key(name) {
+                out.push(name.clone());
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The commit event of a change from `base` to this snapshot (change-notifications.md §2).
+    pub(crate) fn pending_event(
+        &self,
+        database: &str,
+        base: &Snapshot,
+    ) -> crate::notify::PendingEvent {
+        crate::notify::PendingEvent {
+            database: database.to_string(),
+            tables: self.changed_relations(base),
+            schema_changed: self.cat_gen != base.cat_gen,
+        }
+    }
+
     pub(crate) fn changed_since(&self, base: &Snapshot) -> bool {
         fn stores_changed(
             stores: &HashMap<String, TableStore>,
