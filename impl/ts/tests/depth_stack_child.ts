@@ -205,7 +205,8 @@ function viewChain(): { name: string; depth: number; deepest: string; past: stri
 // (so it neither folds nor lowers to a point set), negated, on the primary key (so it does), and
 // rendered by EXPLAIN (VERBOSE), each on the budgeted stack (spec/design/cost.md §7f): the list
 // resolves to one flat node, so no walk descends once per element. Each line reports the statement's
-// outcome ("ok", a SQLSTATE, or "overflow") and its wall time, which catches quadratic planning.
+// outcome ("ok", a SQLSTATE, or "overflow") and its CPU time, which catches quadratic planning. CPU,
+// not wall, time: a loaded or swapping machine stretches wall time many times over.
 function longInList(): void {
   const db = session();
   db.setMaxSqlLength(0);
@@ -217,7 +218,7 @@ function longInList(): void {
     `SELECT count(*) FROM t WHERE id IN (${list})`,
     `EXPLAIN (VERBOSE) SELECT id FROM t WHERE v IN (${list}) OR id IN (${list})`,
   ]) {
-    const started = performance.now();
+    const started = process.cpuUsage();
     let code = "ok";
     try {
       db.execute(sql);
@@ -226,7 +227,8 @@ function longInList(): void {
       else if (e instanceof EngineError) code = e.code();
       else throw e;
     }
-    const ms = Math.round(performance.now() - started);
+    const used = process.cpuUsage(started);
+    const ms = Math.round((used.user + used.system) / 1000);
     console.log(JSON.stringify({ sql: sql.slice(0, 60), code, ms }));
   }
 }

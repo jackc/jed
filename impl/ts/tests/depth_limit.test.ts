@@ -151,9 +151,9 @@ test("a long IN list fits the stack budget", () => {
     .split("\n")
     .map((line) => JSON.parse(line) as { sql: string; code: string; ms: number });
   assert.strictEqual(results.length, 4);
-  // Each statement takes under 2 s on an idle machine (EXPLAIN, over both 200 000-element lists, the
-  // longest, ~1.4 s). The bound is loose so a loaded gate never trips it: a walk quadratic in the
-  // list length would take minutes.
+  // Each statement takes about 2 s of CPU or less (EXPLAIN, over both 200 000-element lists, is the
+  // longest; GC threads count too). The child reports CPU time, not wall time, so a loaded gate does
+  // not stretch it; the bound is still loose, as a walk quadratic in the list length takes minutes.
   for (const { sql, code, ms } of results) {
     assert.strictEqual(code, "ok", sql);
     assert.ok(ms < 15_000, `${sql} took ${ms} ms`);

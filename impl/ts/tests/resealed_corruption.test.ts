@@ -31,14 +31,16 @@ test("resealed page corruption fails closed", async (t) => {
   const failures: string[] = [];
   let files: string[] = [];
   const summary = await new Promise<string>((resolve, reject) => {
-    let lastCase = -1;
-    let stalledSince = Date.now();
+    // The clock starts at the first case, not at spawn: loading the worker's modules and the first
+    // fixture is not a case, and on a loaded machine it alone can outlast HANG_MS.
+    let lastCase = 0;
+    let stalledSince = 0;
     const timer = setInterval(() => {
       const now = Atomics.load(cell, 3);
       if (now !== lastCase) {
         lastCase = now;
         stalledSince = Date.now();
-      } else if (Date.now() - stalledSince > HANG_MS) {
+      } else if (lastCase > 0 && Date.now() - stalledSince > HANG_MS) {
         clearInterval(timer);
         const where = `fixture #${Atomics.load(cell, 0)} page ${Atomics.load(cell, 1)} mutation ${Atomics.load(cell, 2)}`;
         void worker.terminate();
