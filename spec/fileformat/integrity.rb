@@ -998,6 +998,17 @@ INTEGRITY_MATVIEW_VIEWS = [
     deps: [{ kind: 0, name: "t", columns: %w[id note v] }], materialized: true, populated: true }
 ].freeze
 
+# A table whose primary key is a `text` column: a leaf stores a text key member (it is not
+# key-derivable, format.md v52 "Leaf node"), so a row whose stored key and stored value disagree is
+# `row_key_not_primary_key`. 60 rows keyed "key 001".."key 060", so a key can move into the gap
+# above it ("key 005" -> "key 005~") without breaking key order; an index on v keeps several leaves to agree with.
+INTEGRITY_TEXT_PK_TABLE = {
+  name: "s",
+  columns: [col("k", "text", pk: true), col("v", "i32")],
+  indexes: [{ name: "s_v_idx", cols: [1] }],
+  rows: (1..60).map { |i| [format("key %03d", i), (i * 37) % 101] }
+}.freeze
+
 INTEGRITY_FIXTURES = [
   { name: "clean", damage: nil },
   { name: "leaf_checksum", damage: :leaf_checksum },
@@ -1040,6 +1051,8 @@ INTEGRITY_FIXTURES = [
     runs: INTEGRITY_CONSTRAINT_RUNS },
   { name: "typmod_decimal_scales", damage: nil, types: INTEGRITY_DECIMAL_SCALE_TYPES,
     tables: INTEGRITY_DECIMAL_SCALE_TABLES, runs: INTEGRITY_CONSTRAINT_RUNS },
+  { name: "text_pk_clean", damage: nil, table: INTEGRITY_TEXT_PK_TABLE },
+  { name: "text_pk_rekeyed", damage: :text_pk_rekeyed, table: INTEGRITY_TEXT_PK_TABLE },
   { name: "matview_clean", damage: nil, tables: INTEGRITY_MATVIEW_TABLES, views: INTEGRITY_MATVIEW_VIEWS },
   { name: "matview_index_entry_dropped", damage: :matview_index_entry_dropped,
     tables: INTEGRITY_MATVIEW_TABLES, views: INTEGRITY_MATVIEW_VIEWS }
@@ -1100,6 +1113,7 @@ def integrity_fixture_image(fx)
   return integrity_matview_damage(image, ps, roots, fx[:damage]) if roots.key?("m")
   return integrity_u_damage(image, ps, roots, fx[:damage]) if roots.key?("u")
   return integrity_constraint_damage(image, ps, roots, fx[:damage]) if roots.key?("p")
+  return integrity_text_pk_damage(image, ps, roots, fx[:damage]) if roots.key?("s")
 
   table_cols = leaf_table_cols(fx[:table] || INTEGRITY_TABLE)
   table_leaves = integrity_leaves(image, ps, roots["t"])
@@ -1294,6 +1308,27 @@ def integrity_constraint_damage(image, ps, roots, damage)
     integrity_write_index_leaf(image, ps, leaf, keys)
   else
     raise "unknown integrity damage #{damage}"
+  end
+  image
+end
+
+# The text-primary-key fixture's damage: the second row of s's second leaf is stored under the key of
+# its value plus "~", which still sorts below the next row's. The leaf stores k (a text member is
+# never elided), so the row decodes as before and its storage key is no longer its primary-key
+# encoding: row_key_not_primary_key. Under full, the index entry the row derives carries the moved
+# storage key, which the index does not hold: index_entry_missing and a count mismatch.
+def integrity_text_pk_damage(image, ps, roots, damage)
+  return image if damage.nil?
+  raise "unknown text-primary-key integrity damage #{damage}" unless damage == :text_pk_rekeyed
+
+  leaves = integrity_leaves(image, ps, roots["s"])
+  raise "the text-keyed table needs several leaves" unless leaves.size >= 3
+
+  rewrite_leaf(image, ps, leaves[1], leaf_table_cols(INTEGRITY_TEXT_PK_TABLE)) do |keys, _vals|
+    k = INTEGRITY_TEXT_PK_TABLE[:rows].map(&:first).find { |v| key_body("text", v).b == keys[1].b }
+    raise "the second row's key is not a fixture key" if k.nil?
+
+    keys[1] = key_body("text", "#{k}~").b
   end
   image
 end

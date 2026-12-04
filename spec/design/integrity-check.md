@@ -159,8 +159,8 @@ Neither page is read. Then:
   primary-key encoding ([encoding.md](encoding.md)), else `row_key_not_primary_key`. Since format
   v52 a leaf does not store a key-derivable primary-key column (format.md *Leaf node*): its value is
   read from the key, so the two cannot disagree, and this finding can arise only for a primary key
-  with a member the leaf stores (`text`, `decimal`, a float, …). No damaged fixture produces it at
-  present ([TODO.md](../../TODO.md));
+  with a member the leaf stores (`text`, `decimal`, a float, …); the `text_pk_rekeyed` fixture
+  produces it (§6);
 - after its tree, a table's persisted row count equals its leaf total (`row_count_mismatch`, format
   v28), unless the tree was unreadable (§5.2);
 - a GIN tree's records are posting runs ([gin.md](gin.md) §4.5). The walk counts each run's
@@ -440,7 +440,11 @@ The check is host API, so it is not in the SQL corpus. Its contract is tested wi
   index entries they no longer match), a row re-keyed into a gap (clean under `quick`;
   `index_entry_missing` and `index_entry_count_mismatch` under `full`), a dropped index entry and
   an extra one (`full` only), a wrong row count, a wrong live count, a live page on the free list,
-  and a table interior naming an index leaf (`page_corrupt`, `page_reached_twice`). I3 adds
+  and a table interior naming an index leaf (`page_corrupt`, `page_reached_twice`). A table `s`
+  keyed by a `text` column (stored in the leaf, so not derivable from the key) has a clean fixture and
+  one with a row re-keyed into the gap above its key (`row_key_not_primary_key`; under `full` also
+  `index_entry_missing` and `index_entry_count_mismatch`, since its index entry names the old storage
+  key). I3 adds
   fixtures over a second table, `u`, carrying an expression index `(v + 1)`, a partial index `(v) WHERE
   v < 50`, a GIN over an `i32[]` and a GiST over an `i32range`, each several pages deep, with damage
   to each kind: a posting dropped from a run and one added, a run whose recorded body overruns it

@@ -359,8 +359,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     the trainer must be pinned bit-exactly across cores, and the table's scope chosen — one leaf, a
     group of leaves, or the column ([leaf-structural.md §10](spec/design/leaf-structural.md); scope
     measurements in §10.3).
-  - [ ] _follow-on:_ an integrity fixture with a `text` primary key, so `row_key_not_primary_key` is
-    produced again. _(size: S)_
+  - [x] _follow-on:_ an integrity fixture with a `text` primary key, so `row_key_not_primary_key` is
+    produced again (`text_pk_rekeyed`).
   - [ ] _follow-on:_ have the integrity check verify content-dependent choices (the longest stored
     prefix, each region's smallest kind). _(size: S)_
   - [ ] _follow-on:_ fixed-length keys for index trees with all-`NOT NULL` key columns, and a shared
