@@ -26,10 +26,15 @@ the hook is reported after the hook returns. Rolled-back transactions and commit
 nothing are not reported.
 
 Both tools also cover commits that **other processes** make to the same file through jed's page
-service. The handle learns of those when it next begins a transaction or statement, or calls
-`data_version`. The event says which `txid` it reached but not which tables changed (the table list
-is unknown), so treat it as "anything may have changed". Several such commits seen at once arrive
-as one event.
+service, with the tables each one changed. The process that owns the file hears of every other
+process's commit as it lands. Any other process with a hook installed asks the owner to tell it
+too, so its hook runs even while it is idle. These events run on a thread the handle starts for
+them, not on one of yours (in TypeScript, on a later turn of the event loop).
+
+Sometimes the table list is unknown, and the event says only which `txid` the database reached.
+This happens after a lost connection to the owner (the commits missed meanwhile arrive as one
+event), and for attached databases another process owns. Treat an unknown list as "anything may
+have changed".
 
 <CodeTabs topic="change-notifications" />
 
