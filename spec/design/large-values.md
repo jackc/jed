@@ -617,6 +617,18 @@ a node boundary, or a cost.
   are physical rules only: the bytes other than page numbers, the plan, and the cost are the same
   either way, but every core applies the same rule so that page numbers agree.
 
+Measured (2026-12, `bench/corpus/benchmarks.toml`, median per iteration, base/after/base/after
+against the commit before these three rules):
+
+| Lane | Go | Rust | TS |
+|---|---|---|---|
+| `upsert_untouched_large_rollback` | 47 → 14 µs | 48 → 9 µs | 111 → 32 µs |
+| `alter_rewrite_large_rollback` (2,000 rows) | 102 → 2.6 ms | 50 → 1.3 ms | 187 → 6.0 ms |
+| `root_leaf_large_durable` | 201 → 106 µs | 69 → 47 µs | 232 → 149 µs |
+
+The existing write lanes (`update_untouched_large_*`, `large_value_*`, `insert_*`,
+`update_commit_durable`) moved within their run-to-run noise.
+
 ### 15.3 Ownership and lifetime
 
 A chain page is immutable once written, so sharing one between the previous snapshot and the new one
