@@ -807,7 +807,8 @@ VIEW_WRITE_REQ = %w[ddl.view dml.view_write dml.view_on_conflict ddl.create_tabl
 CONSTANT_FOLDING_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                           query.where_eq query.comparison_order query.logical_connectives query.order_by
                           query.constant_folding harness.params expr.arithmetic expr.case expr.coalesce
-                          expr.comparison_value null.three_valued types.i32].freeze
+                          expr.comparison_value null.three_valued types.i32 dml.update dml.returning
+                          query.group_by query.aggregates query.order_by_keys query.order_by_expr].freeze
 
 CONTRADICTION_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                        query.where_eq query.comparison_order query.logical_connectives query.order_by
@@ -6114,6 +6115,38 @@ def gen_constant_folding(seed)
     end.map { |id, _| id.to_s }
     pair.call(out, "SELECT id FROM t WHERE #{pred_opt} ORDER BY id",
               "SELECT id FROM t WHERE #{pred_ref} ORDER BY id", params, "I", exp)
+  end
+
+  # A constant subtree in an ORDER BY key and a GROUP BY key (planner.md §3.7).
+  2.times do
+    params = []
+    e = gen_expr.call(3, params)
+    shifted = rows.map { |id, x| [id, x.nil? || e[2].nil? ? nil : x + e[2]] }
+    exp = shifted.sort_by { |id, v| [v.nil? ? 1 : 0, v || 0, id] }.map { |id, _| id.to_s }
+    pair.call(out, "SELECT id FROM t ORDER BY x + #{e[0]}, id",
+              "SELECT id FROM t ORDER BY x + #{e[1]}, id", params, "I", exp)
+    groups = shifted.group_by { |_, v| v }.map { |v, members| [v, members.size] }
+    exp = groups.sort_by { |v, _| [v.nil? ? 1 : 0, v || 0] }.flat_map { |v, n| [lit.call(v), n.to_s] }
+    pair.call(out, "SELECT x + #{e[0]}, count(*) FROM t GROUP BY x + #{e[0]} ORDER BY 1",
+              "SELECT x + #{e[1]}, count(*) FROM t GROUP BY x + #{e[1]} ORDER BY 1", params, "II", exp)
+  end
+
+  # INSERT … VALUES, UPDATE … SET and RETURNING: the constant spelling inserts / assigns / returns
+  # what the bound spelling does (each into its own row).
+  stmt(out, "CREATE TABLE w (id i32 PRIMARY KEY, a i32)")
+  2.times do |j|
+    params = []
+    e = gen_expr.call(3, params)
+    k = 100 + 2 * j
+    pair.call(out, "INSERT INTO w VALUES (#{k}, #{e[0]}) RETURNING id - #{k}, a",
+              "INSERT INTO w VALUES (#{k + 1}, #{e[1]}) RETURNING id - #{k + 1}, a", params, "II",
+              ["0", lit.call(e[2])])
+    params = []
+    f = gen_expr.call(3, params)
+    g = f[2].nil? ? nil : f[2] * 2
+    pair.call(out, "UPDATE w SET a = #{f[0]} WHERE id = #{k} RETURNING a, (#{f[0]}) * 2",
+              "UPDATE w SET a = #{f[1]} WHERE id = #{k + 1} RETURNING a, (#{f[1]}) * 2", params, "II",
+              [lit.call(f[2]), lit.call(g)])
   end
 
   out.join("\n") + "\n"

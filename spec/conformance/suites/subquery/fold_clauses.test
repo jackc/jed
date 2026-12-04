@@ -14,9 +14,9 @@ CREATE TABLE t (id i32 PRIMARY KEY, a i32)
 statement ok
 INSERT INTO t VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 3)
 
-# GROUP BY a constant subquery: one group. The literal twin `GROUP BY 1 + 1` charges one
-# operator_eval per row for its `+` (17); the folded key is a leaf, so 1 page + 5 storage_row_read
-# + 5 aggregate_accumulate + 1 row_produced = 12, plus the subquery's 1 = 13.
+# GROUP BY a constant subquery: one group. The folded key is a leaf (as `GROUP BY 1 + 1`, which
+# folds at plan time — planner.md §3.7), so 1 page + 5 storage_row_read + 5 aggregate_accumulate +
+# 1 row_produced = 12, plus the subquery's 1 = 13.
 # names: count
 # cost: 13
 query I nosort

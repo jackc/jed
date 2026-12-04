@@ -15,10 +15,11 @@ CREATE TABLE t (id i32 PRIMARY KEY, g uuid DEFAULT uuidv7(), n i32 DEFAULT 1 + 1
 
 # an omitted column evaluates its default expression for THIS row: g = uuidv7() (counter 0 under
 # the injected seed/clock), n = 1 + 1 = 2. The INSERT accrues nonzero cost (one operator_eval per
-# default expression node) — the documented exception to "VALUES inserts cost zero".
+# default expression node) — the documented exception to "VALUES inserts cost zero". The constant
+# `1 + 1` folds when the default is resolved (planner.md §3.7), so only uuidv7() charges.
 # seed: 1
 # clock: 1721056591872000
-# cost: 2
+# cost: 1
 statement ok
 INSERT INTO t (id) VALUES (1)
 

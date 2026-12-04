@@ -7,7 +7,7 @@ CREATE TABLE alter_add (id i32 PRIMARY KEY)
 statement ok
 INSERT INTO alter_add VALUES (1), (2)
 
-# cost: 5
+# cost: 3
 statement ok
 ALTER TABLE alter_add ADD COLUMN amount i32 DEFAULT 1 + 1 NOT NULL
 

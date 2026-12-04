@@ -1365,8 +1365,10 @@ pub(crate) fn resolve_scalar_assign(
             .map_err(|err| err.with_position(pos.0))?;
         return Ok(node);
     }
-    let (source, ty) = resolve(scope, e, Some(target), &mut AggCtx::Forbidden, params)?;
+    let (mut source, ty) = resolve(scope, e, Some(target), &mut AggCtx::Forbidden, params)?;
     require_assignable(&ty, target, col).map_err(|err| err.with_position(e.location().0))?;
+    // An assigned value folds like any other expression (planner.md §3.7).
+    fold::fold_constants(scope.catalog, &mut source);
     Ok(source)
 }
 
@@ -1758,7 +1760,10 @@ pub(crate) fn resolve_container_assign(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<RExpr> {
-    resolve_container_assign_ty(scope, &col.ty, &col.name, e, agg, params)
+    let mut node = resolve_container_assign_ty(scope, &col.ty, &col.name, e, agg, params)?;
+    // An assigned value folds like any other expression (planner.md §3.7).
+    fold::fold_constants(scope.catalog, &mut node);
+    Ok(node)
 }
 
 /// How a `ROW(…)` constructor's fields coerce to a named composite's field types

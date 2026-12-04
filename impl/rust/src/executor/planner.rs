@@ -2064,10 +2064,19 @@ impl Engine {
                     })
                 })
                 .collect();
-            // Plan-time constant folding of the select list (planner.md §3.7); the WHERE, each ON,
-            // and HAVING were folded as they resolved.
+            // Plan-time constant folding of the select list and the GROUP BY, window, and ORDER BY
+            // keys (planner.md §3.7), after every structural match between them; the WHERE, each
+            // ON, and HAVING were folded as they resolved.
             let mut projections = projections;
-            for p in &mut projections {
+            let mut group_exprs = group_exprs;
+            let mut window_keys = window_keys;
+            let mut order_exprs = order_exprs;
+            for p in projections
+                .iter_mut()
+                .chain(group_exprs.iter_mut())
+                .chain(window_keys.iter_mut())
+                .chain(order_exprs.iter_mut())
+            {
                 fold::fold_constants(scope.catalog, p);
             }
             let mut filter = filter;

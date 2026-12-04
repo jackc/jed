@@ -640,11 +640,17 @@ access-path and join detector, the estimator, the touched-set walk, and EXPLAIN 
 tree. It applies to every expression resolved as a
 filter (a WHERE of a SELECT, UPDATE, or DELETE; a join ON; a partial-index predicate; a view filter,
 read or written through; `ON CONFLICT … DO UPDATE … WHERE`), to HAVING, to each select-list item,
-and to each expression-index key. Partial-index predicates and index keys fold by the same rules as
-queries, so structural matching between a query and an index is unchanged in effect. (Not yet
-folded: UPDATE assignments, `INSERT … VALUES` slots, RETURNING lists, CHECK expressions, DEFAULTs,
-and ORDER BY, GROUP BY, and window keys. ORDER BY skip-sort matches only bare index columns, so an
-unfolded ORDER BY key loses no access path.)
+to each expression-index key, and to every other clause that evaluates an expression per row: each
+UPDATE / `ON CONFLICT … DO UPDATE` / MERGE assignment, each `INSERT … VALUES` slot, each RETURNING
+item (of INSERT, UPDATE, DELETE, and MERGE), each CHECK expression and column DEFAULT as a statement
+resolves them, and each ORDER BY, GROUP BY, and window `PARTITION BY` / `ORDER BY` key. Partial-index
+predicates and index keys fold by the same rules as queries, so structural matching between a query
+and an index is unchanged in effect. The select list and the ORDER BY, GROUP BY, and window keys fold
+**after** resolution has matched them against each other (a grouped select item against its GROUP BY
+key, a `DISTINCT` query's ORDER BY key against its select list, windows that share a sort), so every
+structural match sees the trees as written; each then folds by the same rules, so equal keys stay
+equal. ORDER BY skip-sort matches only bare index columns, so a folded key gains or loses no access
+path.
 
 **The rule.** The tree is folded bottom-up. A node is folded when it is one of the **admitted
 kinds** and every operand is a **constant of the fold domain**:
@@ -701,16 +707,20 @@ kind amplifies its input.
   ([cost.md](cost.md) §3), so every `operator_eval` and size-scaled unit (`decimal_work`,
   `varlen_compare`, `collate`, growth bytes) its subtree charged per evaluation is gone; the
   plan-time evaluation is not metered. A dropped connective operand charges nothing, and the
-  connective node that carried it is gone too. A `WHERE` that folds to `FALSE` or `NULL` is a
+  connective node that carried it is gone too. The same holds in every clause: a folded assignment,
+  VALUES slot, RETURNING item, CHECK, DEFAULT, or sort / grouping / window key charges nothing for
+  its folded part on each row it is evaluated on (`INSERT INTO c VALUES (2, 10 + 1)` costs what
+  `VALUES (2, 11)` costs, 0; `dml/insert_values_expr.test`, `query/constant_folding.test`). A `WHERE` that folds to `FALSE` or `NULL` is a
   contradiction (§3.1), which reads nothing. Folded literals can also change access paths and
   estimates (`b = 1::i32` bounds an i16 key; `ARRAY[1, 2+1]` is a plan-time array to the interval-
   set path), and those changes are deliberate.
 - *EXPLAIN shows the folded tree.* VERBOSE prints a folded constant as a literal (`(#1 = 6)`; a
   folded array prints as its text literal, `'{1,5}'`), as PostgreSQL's EXPLAIN VERBOSE does.
 - *NoREC relation:* `constant_folding` in `scripts/norec_gen.rb` compares random constant
-  arithmetic / CASE / COALESCE / NULL trees, in a WHERE comparison, in the select list, and as
-  AND/OR/NOT operands beside a column predicate, with the same trees whose every literal is bound
-  as a parameter.
+  arithmetic / CASE / COALESCE / NULL trees, in a WHERE comparison, in the select list, as
+  AND/OR/NOT operands beside a column predicate, in an ORDER BY and a GROUP BY key, in an
+  `INSERT … VALUES` slot, an UPDATE assignment, and a RETURNING item, with the same trees whose
+  every literal is bound as a parameter.
 
 **PostgreSQL.** PostgreSQL's `eval_const_expressions` folds more (every immutable function and
 operator, in every clause) and raises a folding error at plan time, so `SELECT 1 / 0 FROM t WHERE

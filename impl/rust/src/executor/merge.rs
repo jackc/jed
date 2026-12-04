@@ -600,8 +600,12 @@ impl Engine {
                     self.merge_returning_scope(table, vw, alias, &src_table, &label, ret)?;
                 with_source_group(&mut scope, group, 0);
                 scope.ctes = bindings;
-                let (nodes, names, types, derivs, typmods) =
+                let (mut nodes, names, types, derivs, typmods) =
                     resolve_projections(&scope, &ret.items, &mut AggCtx::Forbidden, ptypes)?;
+                // A RETURNING list folds like a select list (planner.md §3.7).
+                for n in &mut nodes {
+                    super::fold::fold_constants(self, n);
+                }
                 Some((nodes, names, types, derivs, typmods))
             }
         };

@@ -7,7 +7,7 @@
 # any row is written, so an evaluation error stores nothing. Cost: each expression slot accrues
 # its evaluated tree per row (operator_eval per node, cost.md §3); an uncorrelated subquery folds
 # once. Format + the `requires` directive: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.not_null, ddl.column_default, ddl.check, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_values_expr, dml.returning, dml.insert_on_conflict, query.select, query.where_eq, query.order_by, query.aggregates, query.subquery_scalar, query.cte, expr.arithmetic, expr.case, expr.decimal_arithmetic, func.abs, func.now, types.i16, types.i32, types.i64, types.text, types.varchar_length, types.decimal, types.boolean, types.date, types.array, types.range, types.composite, ddl.sequence, ddl.identity, error.overflow_trap, resource.cost_metering
+# requires: harness.params, ddl.create_table, ddl.primary_key, ddl.not_null, ddl.column_default, ddl.check, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_values_expr, dml.returning, dml.insert_on_conflict, query.select, query.where_eq, query.order_by, query.aggregates, query.subquery_scalar, query.cte, expr.arithmetic, expr.case, expr.decimal_arithmetic, func.abs, func.now, types.i16, types.i32, types.i64, types.text, types.varchar_length, types.decimal, types.boolean, types.date, types.array, types.range, types.composite, ddl.sequence, ddl.identity, error.overflow_trap, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a i64, s text)
@@ -291,6 +291,13 @@ CREATE TABLE c (id i32 PRIMARY KEY, a i32)
 statement ok
 INSERT INTO c VALUES (1, 10)
 
-# cost: 2
+# a constant expression slot folds at plan time (planner.md §3.7), so it evaluates nothing either
+# cost: 0
 statement ok
 INSERT INTO c VALUES (2, 10 + 1), (3, 10 + 2)
+
+# a slot over a parameter is evaluated per row: one operator_eval each
+# params: 10
+# cost: 2
+statement ok
+INSERT INTO c VALUES (4, $1 + 1), (5, $1 + 2)

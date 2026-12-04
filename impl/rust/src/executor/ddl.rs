@@ -5503,7 +5503,9 @@ impl Engine {
             if c.unparsed {
                 return Err(unparsable_check_error(&table.name, &c.name));
             }
-            let (node, _) = resolve(&scope, &c.expr, None, &mut AggCtx::Forbidden, params)?;
+            let (mut node, _) = resolve(&scope, &c.expr, None, &mut AggCtx::Forbidden, params)?;
+            // A CHECK folds like any other expression (planner.md §3.7).
+            fold::fold_constants(self, &mut node);
             // Reopen soundness (spec/design/extensibility.md §7.1.2): every host call must still match
             // the dependency persisted with the check, else XX002 before any mutation.
             verify_check_host_deps(&c.name, &node, self.session.env.functions(), &c.host_deps)?;
@@ -5728,7 +5730,10 @@ impl Engine {
         let scope = Scope::single(self, table);
         let params = &mut ParamTypes::default();
         let node = match resolve(&scope, &check.expr, None, &mut AggCtx::Forbidden, params) {
-            Ok((node, _)) => node,
+            Ok((mut node, _)) => {
+                fold::fold_constants(self, &mut node);
+                node
+            }
             Err(e) if e.state == SqlState::UndefinedFunction => {
                 return Ok(Err(IndexDeriveSkip::HostFunction));
             }
@@ -5913,7 +5918,7 @@ impl Engine {
                 }
                 Some(de) => {
                     let scope = Scope::empty(self);
-                    let node = match &col.ty {
+                    let mut node = match &col.ty {
                         Type::Scalar(s) => {
                             resolve(&scope, &de.expr, Some(*s), &mut AggCtx::Forbidden, params)?.0
                         }
@@ -5928,6 +5933,8 @@ impl Engine {
                             params,
                         )?,
                     };
+                    // A DEFAULT folds like any other expression (planner.md §3.7).
+                    fold::fold_constants(self, &mut node);
                     out.push(Some(node));
                 }
                 None => out.push(None),

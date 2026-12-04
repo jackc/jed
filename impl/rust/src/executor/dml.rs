@@ -925,6 +925,9 @@ impl Engine {
                         ))
                         .with_position(e.location().0));
                     }
+                    // A VALUES slot folds like any other expression (planner.md §3.7).
+                    let mut node = node;
+                    fold::fold_constants(self, &mut node);
                     node
                 }
                 Type::Range(_)
@@ -3282,8 +3285,12 @@ impl Engine {
             .expect("INSERT target resolved above");
         let mut scope = Scope::returning(self, tdef, base_is_old, returning, vw, alias)?;
         scope.ctes = ctes;
-        let (nodes, names, types, _, _) =
+        let (mut nodes, names, types, _, _) =
             resolve_projections(&scope, &returning.items, &mut AggCtx::Forbidden, ptypes)?;
+        // A RETURNING list folds like a select list (planner.md §3.7).
+        for n in &mut nodes {
+            fold::fold_constants(self, n);
+        }
         Ok((nodes, names, type_names(&types)))
     }
 
@@ -3922,12 +3929,16 @@ impl Engine {
             Some(returning) => {
                 let mut rscope = Scope::returning(self, table, true, returning, vw.as_ref(), None)?;
                 rscope.ctes = ctx.bindings;
-                let (nodes, names, types, _, _) = resolve_projections(
+                let (mut nodes, names, types, _, _) = resolve_projections(
                     &rscope,
                     &returning.items,
                     &mut AggCtx::Forbidden,
                     &mut ptypes,
                 )?;
+                // A RETURNING list folds like a select list (planner.md §3.7).
+                for n in &mut nodes {
+                    fold::fold_constants(self, n);
+                }
                 Some((nodes, names, type_names(&types)))
             }
             None => None,
@@ -4385,12 +4396,16 @@ impl Engine {
                 let mut rscope =
                     Scope::returning(self, table, false, returning, vw.as_ref(), None)?;
                 rscope.ctes = ctx.bindings;
-                let (nodes, names, types, _, _) = resolve_projections(
+                let (mut nodes, names, types, _, _) = resolve_projections(
                     &rscope,
                     &returning.items,
                     &mut AggCtx::Forbidden,
                     &mut ptypes,
                 )?;
+                // A RETURNING list folds like a select list (planner.md §3.7).
+                for n in &mut nodes {
+                    fold::fold_constants(self, n);
+                }
                 Some((nodes, names, type_names(&types)))
             }
             None => None,

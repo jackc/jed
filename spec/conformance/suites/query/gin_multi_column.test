@@ -102,7 +102,7 @@ SELECT id FROM t WHERE tags @> ARRAY[1] OR doc ? 'k' ORDER BY id
 
 # ---- maintenance --------------------------------------------------------------------------------
 
-# cost: 38
+# cost: 37
 statement ok
 UPDATE t SET doc = '{"k": "z"}', tags = ARRAY[9] WHERE words @> ARRAY['green']
 

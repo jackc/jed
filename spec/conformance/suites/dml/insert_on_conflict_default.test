@@ -69,7 +69,7 @@ y
 # The default-expression node (6 * 7) is charged once for the proposed row's omitted n and
 # once more for the conflicting row's SET n = DEFAULT, plus one RETURNING row. The constant-default
 # assignment and the arbiter probe are free.
-# cost: 3
+# cost: 1
 query II nosort
 INSERT INTO kv (k) VALUES (2) ON CONFLICT (k) DO UPDATE SET n = DEFAULT, c = DEFAULT RETURNING k, n
 ----
