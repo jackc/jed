@@ -1160,6 +1160,31 @@ export function unselectedKeyPage(page2: Uint8Array, page3: Uint8Array): number 
   return 3;
 }
 
+// keyBlockMismatch is the integrity check's key-block audit (spec/design/integrity-check.md §3.1): null
+// when the copy open would select from page2 and page3 is held, the copy the owner holds; else the page
+// to report — the selected copy's, or 2 when no copy can be selected.
+export function keyBlockMismatch(
+  page2: Uint8Array,
+  page3: Uint8Array,
+  held: Uint8Array,
+): number | null {
+  const a = parseKeyBlock(page2);
+  const b = parseKeyBlock(page3);
+  // No valid copy, or two valid copies of one generation that differ: selectKeyBlock's XX001.
+  if (a === null && b === null) return 2;
+  if (a !== null && b !== null && a.generation === b.generation && !sameBytes(a.block, b.block))
+    return 2;
+  const fromPage3 = b !== null && (a === null || b.generation > a.generation);
+  const selected = fromPage3 ? b.block : a!.block;
+  return sameBytes(selected, held) ? null : fromPage3 ? 3 : 2;
+}
+
+function sameBytes(x: Uint8Array, y: Uint8Array): boolean {
+  if (x.length !== y.length) return false;
+  for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+  return true;
+}
+
 // selectedKeyPage is the whole key-block page holding the selected copy (encrypted.md §5): a backup
 // writes it to both pages 2 and 3 (§13), and a promoting client adopts it (§14).
 export function selectedKeyPage(page2: Uint8Array, page3: Uint8Array): Uint8Array {

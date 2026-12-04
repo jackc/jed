@@ -11,6 +11,7 @@ import { after, test } from "node:test";
 import { openDatabase as openAsync } from "../src/async/node.ts";
 import { withCancellation } from "../src/cancel.ts";
 import { metaChecksum } from "../src/commit_manifest.ts";
+import { crc32Ieee } from "../src/crc32.ts";
 import { pageCrc } from "../src/format.ts";
 import {
   attachMemory,
@@ -162,7 +163,7 @@ test("every clean golden checks with no findings at both levels and with constra
         assert.ok(r.ok);
       }
       // full with constraints: no findings; the definition-level skips are the I3 ones plus the
-      // unparsed CHECK (the test below).
+      // unparsed CHECK and the exclusion whose backing index's predicate is unparsed (the test below).
       const r = db.integrityCheck("main", { maxFindings: 0, constraints: true });
       assert.deepEqual(r.findings, [], `${name} constraints`);
       assert.deepEqual(
@@ -173,6 +174,7 @@ test("every clean golden checks with no findings at both levels and with constra
               { object: "p_future_idx", reason: "unparsable_definition" },
               { object: "x_future_idx", reason: "unparsable_definition" },
               { object: "c_v_check", reason: "unparsable_definition" },
+              { object: "e_r_excl", reason: "unparsable_definition" },
             ]
           : [],
         `${name} constraints`,
@@ -249,8 +251,9 @@ test("indexes whose definition or environment cannot be evaluated are skipped", 
   assert.deepEqual([r.findings, r.skipped], [[], []]);
 });
 
-// A CHECK's definition-level skips (§3.5) under constraints: an unparsed CHECK, and one calling a host
-// function the environment does not register. The goldens' rows are empty or satisfy their checks.
+// A CHECK's definition-level skips (§3.5) under constraints: an unparsed CHECK, an exclusion whose
+// backing index's predicate is unparsed, and a CHECK calling a host function the environment does not
+// register. The goldens' rows are empty or satisfy their checks.
 test("CHECK constraints whose definition or environment cannot be evaluated are skipped", () => {
   const check = (golden: string, environment: Environment): IntegrityReport => {
     const db = openDatabase(copyOf(join(GOLDEN_DIR, golden)), { readOnly: true, environment });
@@ -262,7 +265,10 @@ test("CHECK constraints whose definition or environment cannot be evaluated are 
   };
   let r = check("unparsable_definitions.jed", GOLDEN_ENV);
   assert.deepEqual(r.findings, []);
-  assert.deepEqual(r.skipped, [{ object: "c_v_check", reason: "unparsable_definition" }]);
+  assert.deepEqual(r.skipped, [
+    { object: "c_v_check", reason: "unparsable_definition" },
+    { object: "e_r_excl", reason: "unparsable_definition" },
+  ]);
   r = check("hostfunc_check_table.jed", new Environment());
   assert.deepEqual(r.findings, []);
   assert.deepEqual(r.skipped, [{ object: "t_a_check1", reason: "missing_host_function" }]);
@@ -281,14 +287,17 @@ test("every kind and skip reason the check emits is registered", () => {
   const emitted = [...source.matchAll(/(?:this|self)\.add\(\s*(?:\n\s*)?"([a-z_]+)"/g)].map(
     (m) => m[1]!,
   );
-  // The constraint pass (§3.4) emits each of its six kinds.
+  // The constraint pass (§3.4) emits each of its nine kinds.
   for (const k of [
     "not_null_violation",
     "typmod_violation",
+    "domain_violation",
+    "domain_check_error",
     "check_violation",
     "check_error",
     "unique_violation",
     "foreign_key_violation",
+    "exclusion_violation",
   ])
     assert.ok(emitted.includes(k), `constraint kind ${k} is never emitted`);
   emitted.push(...[...source.matchAll(/e\.kind/g)].map(() => "page_out_of_range"));
@@ -653,6 +662,100 @@ test("the live check takes the stamp window from the floor slot", () => {
     writeFileSync(path, image);
     const kinds = db.integrityCheck("main").findings.map((f) => f.kind);
     assert.equal(kinds[0], "manifest_page_mismatch", kinds.join());
+  } finally {
+    db.close();
+  }
+});
+
+// Every commit to an in-memory attachment advances its version (integrity-check.md §2), so a commit
+// that lands between the check's pin and its capture is seen. The version is observable as the meta
+// txid of the attachment's serialized image.
+test("in-memory attachment commits advance its version", () => {
+  const db = createDatabase();
+  try {
+    db.attach("m", attachMemory(), false);
+    const txidOf = (): bigint => {
+      const image = db.serialize("m");
+      return new DataView(image.buffer, image.byteOffset, image.byteLength).getBigUint64(12, false);
+    };
+    const before = txidOf();
+    db.execute("CREATE TABLE m.t (id i32 PRIMARY KEY, v i32)");
+    db.execute("INSERT INTO m.t SELECT g, g FROM generate_series(1, 50) g");
+    db.execute("UPDATE m.t SET v = v + 1 WHERE id % 2 = 0");
+    assert.equal(txidOf(), before + 3n);
+    const r = db.integrityCheck("m", { level: "full", maxFindings: 0, constraints: true });
+    assert.ok(r.ok, JSON.stringify(r.findings));
+    assert.equal(r.rows, 50);
+    // A commit to main alone leaves the attachment's version where it was.
+    db.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+    assert.equal(txidOf(), before + 3n);
+  } finally {
+    db.close();
+  }
+});
+
+const KEY_PAGE = 4096;
+
+function createEncrypted(path: string, fill: number): Database {
+  return createDatabase({
+    path,
+    pageSize: KEY_PAGE,
+    skipFsync: true,
+    credential: { key: new Uint8Array(32).fill(fill) },
+  });
+}
+
+// A key-block copy planted at rest under a running owner is key_block_mismatch (integrity-check.md
+// §3.1); a credential change is not.
+test("a key block altered under a live owner is reported", () => {
+  const path = join(scratch, "integrity_key_block.jed");
+  const db = createEncrypted(path, 1);
+  try {
+    db.execute("CREATE TABLE t (id i32 PRIMARY KEY, v i32, note text)");
+    db.execute("CREATE INDEX t_v ON t (v)");
+    db.execute(
+      "INSERT INTO t SELECT g, g % 7, repeat('n', g % 300) FROM generate_series(1, 200) g",
+    );
+    db.execute("CREATE SEQUENCE s");
+    const check = (): IntegrityReport => db.integrityCheck("main");
+    assert.ok(check().ok, JSON.stringify(check().findings));
+    db.changeCredential("main", { key: new Uint8Array(32).fill(2) });
+    assert.ok(check().ok, JSON.stringify(check().findings));
+
+    // Another file's key blocks: generation 1, and generation 3 after two changes.
+    const otherPath = join(scratch, "integrity_key_block_other.jed");
+    const other = createEncrypted(otherPath, 3);
+    const page = (image: Uint8Array, n: number): Uint8Array =>
+      image.slice(n * KEY_PAGE, (n + 1) * KEY_PAGE);
+    const gen1 = page(new Uint8Array(readFileSync(otherPath)), 2);
+    for (const k of [4, 5]) other.changeCredential("main", { key: new Uint8Array(32).fill(k) });
+    const gen3 = page(new Uint8Array(readFileSync(otherPath)), 2);
+    other.close();
+
+    const original = new Uint8Array(readFileSync(path));
+    const findings = (p2: Uint8Array, p3: Uint8Array): [string, number | null][] => {
+      const image = original.slice();
+      image.set(p2, 2 * KEY_PAGE);
+      image.set(p3, 3 * KEY_PAGE);
+      writeFileSync(path, image);
+      return check().findings.map((f) => [f.kind, f.page]);
+    };
+    const held = page(original, 2);
+    // Both copies replaced: the selected copy (page 2 on a tie) is not the held one.
+    assert.deepEqual(findings(gen1, gen1), [["key_block_mismatch", 2]]);
+    // A newer valid copy at page 3 is the one open would select.
+    assert.deepEqual(findings(held, gen3), [["key_block_mismatch", 3]]);
+    // Two copies of one generation that differ: no copy can be selected.
+    const twin = held.slice();
+    twin[40]! ^= 1; // inside the KDF salt
+    new DataView(twin.buffer).setUint32(124, crc32Ieee(twin.subarray(0, 124)), false);
+    assert.deepEqual(findings(held, twin), [["key_block_mismatch", 2]]);
+    // An older or damaged unselected copy is no finding: the held copy is still selected.
+    const damaged = held.slice();
+    damaged[0]! ^= 1;
+    assert.deepEqual(findings(held, damaged), []);
+    writeFileSync(path, original);
+    assert.ok(check().ok);
   } finally {
     db.close();
   }

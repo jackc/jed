@@ -23,6 +23,7 @@ import type {
   CheckConstraint,
   ColType,
   Column,
+  ExclusionConstraint,
   ForeignKey,
   HostFuncDep,
   IndexDef,
@@ -50,10 +51,15 @@ import { EngineError, engineError } from "./errors.ts";
 import { COOPERATE, shouldCooperate, type Steps } from "./execution.ts";
 import { Meter } from "./cost.ts";
 import { type KeyOrder, keyOrderNullTag, keyOrderPresentTag } from "./encoding.ts";
+import { keyBlockMismatch } from "./crypto.ts";
+import type { DomainPlan } from "./domain.ts";
 import { evalExprSteps } from "./eval.ts";
 import {
   encodePkKey,
   type Engine,
+  type ExclusionCheck,
+  type ExclusionKey,
+  exclusionConflictKeySteps,
   fkMatchFullViolated,
   fkProbeSteps,
   gistOpclassFor,
@@ -136,9 +142,10 @@ export type IntegrityCheckOptions = {
   /** `quick` or `full` (the default). */
   level?: IntegrityLevel;
   /**
-   * Also re-check declared constraints against the stored rows (default false): NOT NULL and column
-   * typmods, CHECK, uniqueness of every unique B-tree index, and FOREIGN KEY (§3.4). Independent of
-   * `level`; a CHECK may need host functions or loaded data the handle lacks, which it then skips.
+   * Also re-check declared constraints against the stored rows (default false): NOT NULL (composite
+   * fields' included), column typmods, domains, CHECK, uniqueness of every unique B-tree index,
+   * FOREIGN KEY, and EXCLUDE (§3.4). Independent of `level`; a CHECK, domain, or exclusion may need
+   * host functions or loaded data the handle lacks, which it then skips.
    */
   constraints?: boolean;
   /** Stop after this many findings (default 100); 0 means no limit. */
@@ -469,6 +476,23 @@ class Checker {
         ? { floor: sibling.txid, newest: meta.txid }
         : NO_STAMP_WINDOW;
     const protectedPages = yield* this.manifest(meta, slot!, block, !trusted, stamps);
+    // The key block (§3.1), on the owner only: a page client's reads of pages 2–3 are answered with the
+    // owner's held copy. A handle runs one operation at a time, and a credential change writes both
+    // pages and adopts its new copy within one, so the pair read here is before or after a change.
+    const codec = paging.codec();
+    if (codec !== null && !trusted) {
+      const page2 = yield* paging.readPageSteps(2);
+      const page3 = yield* paging.readPageSteps(3);
+      const page = keyBlockMismatch(page2, page3, codec.keyBlock);
+      if (page !== null)
+        this.add(
+          "key_block_mismatch",
+          null,
+          page,
+          null,
+          `the key-block copy at page ${page} is not the copy this owner holds`,
+        );
+    }
     return {
       rootPage: meta.rootPage,
       rootTag: meta.rootTag,
@@ -745,20 +769,12 @@ class Checker {
       this.indexClean.set(def.name, indexReadable && this.findings.length === before);
       if (this.level !== "full") continue;
       // §3.5: the definition's own skips first, decided before any row is read.
-      let reason = this.definitionSkip(def);
-      let rindex: ResolvedIndex | null = null;
-      if (reason === null) {
-        try {
-          rindex = this.target.storage.resolveIndex(table, def);
-        } catch (e) {
-          reason = resolveSkip(e);
-        }
-        if (rindex !== null && this.collationSkip(table, rindex)) reason = "missing_loaded_data";
-      }
-      if (reason !== null) {
-        this.skipped.push({ object: def.name, reason });
+      const resolved = this.resolveForCheck(table, def);
+      if (typeof resolved === "string") {
+        this.skipped.push({ object: def.name, reason: resolved });
         continue;
       }
+      const rindex = resolved;
       if (!tableReadable) {
         this.skipped.push({ object: def.name, reason: "table_unreadable" });
         continue;
@@ -769,8 +785,22 @@ class Checker {
         this.skipped.push({ object: def.name, reason: "index_unreadable" });
         continue;
       }
-      yield* this.agreement(name, def, rindex!, ops, colTypes, colls, entries);
+      yield* this.agreement(name, def, rindex, ops, colTypes, colls, entries);
     }
+  }
+
+  // resolveForCheck resolves an index for the check, or returns the first of its definition-level
+  // skips (§3.5): definitionSkip's, then a failure to resolve, then collationSkip's.
+  private resolveForCheck(table: Table, def: IndexDef): ResolvedIndex | IntegritySkipReasonName {
+    const reason = this.definitionSkip(def);
+    if (reason !== null) return reason;
+    let rindex: ResolvedIndex;
+    try {
+      rindex = this.target.storage.resolveIndex(table, def);
+    } catch (e) {
+      return resolveSkip(e);
+    }
+    return this.collationSkip(table, rindex) ? "missing_loaded_data" : rindex;
   }
 
   // definitionSkip is the first of the definition-level skips (§3.5) that applies to an index, decided
@@ -1311,7 +1341,8 @@ class Checker {
 
   // tableConstraints re-checks one table's declared constraints against its stored rows (§3.4, stage
   // 3 of §4): the column pass, then every named constraint in name byte order, ties by kind (CHECK,
-  // then unique index, then foreign key). A table whose tree was unreadable skips every one of them.
+  // then unique index, then foreign key, then EXCLUDE). A table whose tree was unreadable skips every
+  // one of them.
   private *tableConstraints(name: string): Steps<void> {
     const snap = this.target.snap;
     const table = snap.tables.get(name)!;
@@ -1321,6 +1352,7 @@ class Checker {
         .filter((d) => d.unique && d.kind === "btree")
         .map((d): Named => ({ name: d.name, kind: 1, index: d })),
       ...table.fks.map((fk): Named => ({ name: fk.name, kind: 2, fk })),
+      ...table.exclusions.map((exc): Named => ({ name: exc.name, kind: 3, exc })),
     ].sort((a, b) => compareTextC(a.name, b.name) || a.kind - b.kind);
     if (!this.tableReadable.get(name)) {
       this.skipped.push({ object: name, reason: "table_unreadable" });
@@ -1331,7 +1363,8 @@ class Checker {
     for (const n of named) {
       if (n.kind === 0) yield* this.checkPass(table, n.check);
       else if (n.kind === 1) yield* this.uniquePass(table, n.index);
-      else yield* this.foreignKeyPass(table, n.fk);
+      else if (n.kind === 2) yield* this.foreignKeyPass(table, n.fk);
+      else yield* this.exclusionPass(table, n.exc);
     }
   }
 
@@ -1362,23 +1395,45 @@ class Checker {
     );
   }
 
-  // columnPass reports, per row and column in ordinal order, a NULL in a NOT NULL or primary-key
-  // column (not_null_violation) and a value its column's write-time typmod coercion would raise on or
-  // change (typmod_violation) — a scalar against its column's typmod, and inside an array or a
-  // composite each element or field against its own (§3.4).
+  // columnPass reports, per row and column in ordinal order, at most one finding per column value, the
+  // first that applies (§3.4): a NULL in a NOT NULL or primary-key column, or in a composite field
+  // declared NOT NULL at any depth (not_null_violation); a value its column's write-time typmod
+  // coercion would raise on or change (typmod_violation) — a scalar against its column's typmod, and
+  // inside an array or a composite each element or field against its own; and a value its column's
+  // domain check plan rejects (domain_violation) or raises on (domain_check_error).
   private *columnPass(table: Table): Steps<void> {
     const colTypes = this.target.snap.stores.get(table.name)!.columnTypes();
     const pk = new Set(table.pk);
+    const storage = this.target.storage;
+    // Each column's domain plan, built before any row is read; a plan this environment cannot build is
+    // the column's skip (§3.5).
+    const plans: (DomainPlan | null)[] = table.columns.map((col) => {
+      if (col.generated && col.generatedVirtual === true) return null;
+      try {
+        return storage.columnDomainPlan(col);
+      } catch (e) {
+        this.skipped.push({ object: `${table.name}.${col.name}`, reason: resolveSkip(e) });
+        return null;
+      }
+    });
     yield* this.tableRows(table, null, (key, row): undefined => {
       for (let c = 0; c < table.columns.length; c++) {
         const col = table.columns[c]!;
         // A virtual generated column's slot is never read (generated-columns.md §9).
         if (col.generated && col.generatedVirtual === true) continue;
         const v = row[c]!;
-        if (v.kind === "null") {
-          if (col.notNull || col.primaryKey || pk.has(c))
-            this.add("not_null_violation", table.name, null, key, `column ${col.name} is NULL`);
-        } else if (typmodViolated(col, colTypes[c]!, v)) {
+        const ct = colTypes[c]!;
+        if (v.kind === "null" && (col.notNull || col.primaryKey || pk.has(c))) {
+          this.add("not_null_violation", table.name, null, key, `column ${col.name} is NULL`);
+        } else if (!valueNotNullHolds(ct, v)) {
+          this.add(
+            "not_null_violation",
+            table.name,
+            null,
+            key,
+            `column ${col.name} holds NULL in a NOT NULL field`,
+          );
+        } else if (v.kind !== "null" && typmodViolated(col, ct, v)) {
           this.add(
             "typmod_violation",
             table.name,
@@ -1386,6 +1441,30 @@ class Checker {
             key,
             `column ${col.name} exceeds its typmod`,
           );
+        } else if (plans[c] !== null) {
+          // Each value's checks have a write's scalar allowance, as one INSERT would.
+          try {
+            storage.applyDomainPlan(plans[c]!, v, storage.indexMaintenanceEnv(), new Meter());
+          } catch (e) {
+            if (evalFatal(e)) throw e;
+            const err = e as EngineError;
+            if (err.code() === "23502" || err.code() === "23514")
+              this.add(
+                "domain_violation",
+                table.name,
+                null,
+                key,
+                `column ${col.name}: ${err.message}`,
+              );
+            else
+              this.add(
+                "domain_check_error",
+                table.name,
+                null,
+                key,
+                `column ${col.name}: ${err.code()}: ${err.message}`,
+              );
+          }
         }
       }
     });
@@ -1562,6 +1641,56 @@ class Checker {
               .length > 0;
       }
       if (!found) self.add("foreign_key_violation", fk.name, null, key, "no referenced row");
+    });
+  }
+
+  // exclusionPass re-checks an EXCLUDE constraint (§3.4; gist.md §7): each participating row is
+  // probed through the backing index as the write path probes a new row, and reported when the least
+  // storage key of a conflicting row other than itself is less than its own, so each conflicting pair
+  // is reported once, at its later row. A row whose predicate raises takes no part.
+  private *exclusionPass(table: Table, exc: ExclusionConstraint): Steps<void> {
+    const def = table.indexes.find((d) => d.name === exc.index);
+    if (def === undefined) return;
+    const resolved = this.resolveForCheck(table, def);
+    if (typeof resolved === "string") {
+      this.skipped.push({ object: exc.name, reason: resolved });
+      return;
+    }
+    if (!this.indexClean.get(def.name)) {
+      this.skipped.push({ object: exc.name, reason: "index_unreadable" });
+      return;
+    }
+    const snap = this.target.snap;
+    const storage = this.target.storage;
+    const chk: ExclusionCheck = { exc, rindex: resolved };
+    const colTypes = snap.stores.get(table.name)!.columnTypes();
+    const colls: (Collation | null)[] = table.columns.map((c) =>
+      c.collation !== null ? (snap.resolveCollation(c.collation) ?? null) : null,
+    );
+    const indexes = {
+      index: (name: string) => snap.indexStore(name),
+      gist: (name: string) => snap.gistTreeFor(name),
+    };
+    const self = this;
+    yield* this.tableRows(table, null, function* (key, row) {
+      let probe: ExclusionKey | null;
+      try {
+        probe = yield* storage.exclusionKeySteps(chk, table.columns, colTypes, colls, row);
+      } catch (e) {
+        if (evalFatal(e)) throw e;
+        return;
+      }
+      if (probe === null) return;
+      const own = new Set([key.join(",")]);
+      const other = yield* exclusionConflictKeySteps(indexes, chk, probe, own);
+      if (other !== null && compareBytes(other, key) < 0)
+        self.add(
+          "exclusion_violation",
+          exc.name,
+          null,
+          key,
+          "the row conflicts with a row of lesser storage key",
+        );
     });
   }
 
@@ -1802,7 +1931,8 @@ function rexprColumns(root: unknown): number[] {
 type Named =
   | { name: string; kind: 0; check: CheckConstraint }
   | { name: string; kind: 1; index: IndexDef }
-  | { name: string; kind: 2; fk: ForeignKey };
+  | { name: string; kind: 2; fk: ForeignKey }
+  | { name: string; kind: 3; exc: ExclusionConstraint };
 
 // One B-tree key element as an entry splitter reads it: its resolved type, whether a text body is a
 // collation sort key, and its sort order (encoding.md §2.16).
@@ -1831,6 +1961,22 @@ function splitIndexEntry(
     at += 1 + n;
   }
   return at <= entry.length ? { prefixLen: at, hasNull } : null;
+}
+
+// valueNotNullHolds reports whether a value of type ct holds no NULL in a composite field declared NOT
+// NULL, descending into each field of a non-NULL composite and each element of a non-NULL array as the
+// write path's store coercion does (§3.4).
+function valueNotNullHolds(ct: ColType, v: Value): boolean {
+  if (ct.kind === "array" && v.kind === "array")
+    return v.elements.every((e) => valueNotNullHolds(ct.elem, e));
+  if (ct.kind === "composite" && v.kind === "composite") {
+    return ct.fields.every((f, i) => {
+      const fv = v.fields[i];
+      if (fv === undefined) return true;
+      return fv.kind === "null" ? !f.notNull : valueNotNullHolds(f.type, fv);
+    });
+  }
+  return true;
 }
 
 // typmodViolated reports whether a stored non-NULL value of a column would raise, or change its

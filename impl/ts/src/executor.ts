@@ -4465,6 +4465,9 @@ export class Engine {
           // watermark drains.
           yield* commitDurableAttachmentSteps(att.storage, ws, canReclaim, canReclaim, budget);
         } else {
+          // Every commit advances an in-memory attachment's version as a file attachment's, so the
+          // integrity check can tell a commit that raced its capture (integrity-check.md §2).
+          ws.txid = (this.attachedCommitted.get(name)?.txid ?? 0n) + 1n;
           // The budget's forced compaction rebuilds the free list from the attachment's committed
           // root (memory.md §8.3).
           const budget = prev === undefined ? null : { name, prev, canCompact, stagesRows };
@@ -16751,28 +16754,15 @@ export class Engine {
     key: ExclusionKey,
     rewritten: Set<string>,
   ): Steps<Row | null> {
-    let hit: Uint8Array | null = null;
-    if (key.kind === "btree") {
-      // Entries sharing the prefix sit adjacent in storage-key order (indexes.md §8).
-      const entries = yield* this.lkpIndexStoreScoped(dbScope, chk.rindex.name).rangeEntriesSteps(
-        uniqueProbeBound(key.prefix),
-      );
-      for (const e of entries) {
-        if (shouldCooperate()) yield COOPERATE;
-
-        const suffix = e.key.slice(key.prefix.length);
-        if (!rewritten.has(suffix.join(","))) {
-          hit = suffix;
-          break;
-        }
-      }
-    } else {
-      const tree = this.lkpGistTree(chk.rindex.name);
-      if (tree !== undefined)
-        hit = leastKey(
-          gistSearch(tree, key.query, key.strats).keys.filter((h) => !rewritten.has(h.join(","))),
-        );
-    }
+    const hit = yield* exclusionConflictKeySteps(
+      {
+        index: (name) => this.lkpIndexStoreScoped(dbScope, name),
+        gist: (name) => this.lkpGistTree(name),
+      },
+      chk,
+      key,
+      rewritten,
+    );
     if (hit === null) return null;
     // A matched entry always names a stored row; one that does not is a corrupt index.
     const other = yield* this.lkpStoreScoped(dbScope, table.name).getSteps(hit);
@@ -39542,6 +39532,43 @@ export type ExclusionCheck = { exc: ExclusionConstraint; rindex: ResolvedIndex }
 export type ExclusionKey =
   | { kind: "btree"; prefix: Uint8Array }
   | { kind: "gist"; query: GistQuery[]; strats: GistStrategy[] };
+
+// ExclusionIndexes is where an exclusion probe reads its backing index (gist.md §7): the write path's
+// scoped lookups, or the integrity check's pinned snapshot.
+export type ExclusionIndexes = {
+  index: (name: string) => TableStore;
+  gist: (name: string) => GistTree | undefined;
+};
+
+// exclusionConflictKeySteps is the least storage key of a stored row outside rewritten (storage keys,
+// joined) that a participating row with probe key `key` conflicts with under one exclusion constraint
+// (gist.md §7), found through the backing index as the write path probes it, or null. The integrity
+// check passes the row's own storage key as rewritten (spec/design/integrity-check.md §3.4).
+export function* exclusionConflictKeySteps(
+  indexes: ExclusionIndexes,
+  chk: ExclusionCheck,
+  key: ExclusionKey,
+  rewritten: Set<string>,
+): Steps<Uint8Array | null> {
+  if (key.kind === "btree") {
+    // Entries sharing the prefix sit adjacent in storage-key order (indexes.md §8).
+    const entries = yield* indexes
+      .index(chk.rindex.name)
+      .rangeEntriesSteps(uniqueProbeBound(key.prefix));
+    for (const e of entries) {
+      if (shouldCooperate()) yield COOPERATE;
+
+      const suffix = e.key.slice(key.prefix.length);
+      if (!rewritten.has(suffix.join(","))) return suffix;
+    }
+    return null;
+  }
+  const tree = indexes.gist(chk.rindex.name);
+  if (tree === undefined) return null;
+  return leastKey(
+    gistSearch(tree, key.query, key.strats).keys.filter((h) => !rewritten.has(h.join(","))),
+  );
+}
 
 // exclusionKeysConflict reports whether two participating rows conflict under one exclusion
 // constraint, given their probe keys (gist.md §7): equal prefixes for a btree exclusion, the full
