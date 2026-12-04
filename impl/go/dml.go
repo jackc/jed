@@ -1346,14 +1346,16 @@ func (db *engine) resolveOnConflict(table *catTable, oc *onConflict, alias *stri
 
 // arbiterExisting looks up the EXISTING (committed) conflicting row for an arbiter key
 // (spec/design/upsert.md §3): always a committed row (an in-batch row sharing the arbiter key was
-// caught earlier by the proposed-arbiter set). Returns (storageKey, fully-resident row, found).
+// caught earlier by the proposed-arbiter set). Returns (storageKey, row, found): the row's large values
+// stay deferred, so an expression reads one through the evaluator's demand fault (unmetered) and DO
+// UPDATE carries an unwritten one over in its stored form (large-values.md §15.2).
 func (db *engine) arbiterExisting(arb *arbiter, store *tableStore, table *catTable, ak []byte) ([]byte, storedRow, bool, error) {
 	if arb.isPK {
 		row, exists, err := store.Get(ak)
 		if err != nil || !exists {
 			return nil, nil, false, err
 		}
-		row, err = store.resolveAll(row)
+		row, err = store.resolveInlineColumns(row)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -1376,7 +1378,7 @@ func (db *engine) arbiterExisting(arb *arbiter, store *tableStore, table *catTab
 	if !exists {
 		return nil, nil, false, newError(DataCorrupted, "a unique-index entry points at a live row")
 	}
-	row, err = store.resolveAll(row)
+	row, err = store.resolveInlineColumns(row)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -3482,11 +3484,24 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 			return 0, nil, err
 		}
 		// Assigning a key member re-keys the row (upsert.md §5).
+		// A key member is resolved, as an UPDATE's is.
+		for _, m := range pk {
+			if newRow[m].kind == valUnfetched {
+				if newRow[m], err = store.resolveValue(m, newRow[m].unfetched()); err != nil {
+					return 0, nil, err
+				}
+			}
+		}
 		newKey := existKey
 		if pkAssigned {
 			if newKey, err = encodePkKey(store.colTypes, pk, colls, newRow); err != nil {
 				return 0, nil, err
 			}
+		}
+		// An unwritten large value carried from the existing row stays deferred where the new row's
+		// plan stores it in its stored form, as an UPDATE's does (large-values.md §15.2).
+		if newRow, err = store.settleCarried(newKey, newRow); err != nil {
+			return 0, nil, err
 		}
 		for a := range plan.arbiters {
 			nak, ok, err := db.arbiterProbeKey(&plan.arbiters[a], store.colTypes, pk, colls, rindexes, newRow)

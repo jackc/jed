@@ -352,8 +352,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ Rust's in-place dirty DELETE/rebalance ([transactions.md §3](spec/design/transactions.md))
     for Go and TS. Measure first. _(size: M)_
 - [x] **Large values, with chain sharing on rewrite.** → [large-values.md](spec/design/large-values.md)
-  - [ ] _follow-on:_ keep chains on `ON CONFLICT DO UPDATE`, table rewrites, and in-session rows of a
-    table whose single root leaf stays resident after commit (physical only). _(size: S–M)_
+  - [x] _follow-on:_ keep chains on `ON CONFLICT DO UPDATE`, table rewrites, and in-session rows of a
+    table whose single root leaf stays resident after commit (physical only; large-values.md §15.2,
+    bench lanes `upsert_untouched_large_rollback`, `root_leaf_large_durable`,
+    `alter_rewrite_large_rollback`). _(size: S–M)_
 - [x] **The compact leaf (format v52).** → [leaf-structural.md](spec/design/leaf-structural.md)
   - [ ] _decide (maintainer):_ per-column symbol tables for text and `jsonb` (prototyped and held):
     the trainer must be pinned bit-exactly across cores, and the table's scope chosen — one leaf, a

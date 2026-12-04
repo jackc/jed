@@ -118,6 +118,70 @@ func TestChainSharingRewritesNeverReadAKeptChain(t *testing.T) {
 	}
 }
 
+// ON CONFLICT DO UPDATE and a table rewrite (ALTER TABLE) keep an unwritten large value's chain as an
+// UPDATE does (large-values.md §15.2): with every chain payload corrupt, both succeed, and the
+// corruption is still there afterwards.
+func TestChainSharingUpsertAndTableRewriteNeverReadAKeptChain(t *testing.T) {
+	setVerifyLivePages(true)
+	t.Cleanup(func() { setVerifyLivePages(false) })
+	path := filepath.Join(t.TempDir(), "chain_share_upsert.jed")
+	chainCreate(t, path)
+	corruptOverflowPayloads(t, path)
+	db, err := openWithOptions(path, OpenOptions{SkipFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, db, "INSERT INTO t VALUES (1, 'a', 0), (2, 'b', 0) ON CONFLICT (id) DO UPDATE SET n = t.n + 100")
+	mustExec(t, db, "ALTER TABLE t ADD COLUMN extra i32 DEFAULT 7")
+	mustExec(t, db, "ALTER TABLE t DROP COLUMN extra")
+	if got := renderedRows(t, db, "SELECT sum(n) FROM t"); got[0][0] != "278" {
+		t.Fatalf("sum(n) = %s, want 278", got[0][0])
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = openWithOptions(path, OpenOptions{SkipFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, id := range []int{1, 2} {
+		if got := fkErr(t, db, fmt.Sprintf("SELECT body FROM t WHERE id = %d", id)); got != "XX001" {
+			t.Fatalf("id %d: the kept chain should still be the corrupt one, got %s", id, got)
+		}
+	}
+}
+
+// A table whose rows all fit one leaf keeps that root leaf in memory after a commit, re-read from the
+// page the commit wrote, so a row written in this session keeps its chain when a later commit
+// rewrites the leaf: no overflow page is written or changed.
+func TestChainSharingRootLeafKeepsInSessionChains(t *testing.T) {
+	setVerifyLivePages(true)
+	t.Cleanup(func() { setVerifyLivePages(false) })
+	path := filepath.Join(t.TempDir(), "chain_share_root.jed")
+	host, err := Create(CreateOptions{Path: path, PageSize: lazyPageSize, SkipFsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	db := mustSession(host, SessionOptions{})
+	defer db.Close()
+	mustExec(t, db, "CREATE TABLE r (id i32 PRIMARY KEY, body text, n i32)")
+	mustExec(t, db, fmt.Sprintf("INSERT INTO r VALUES (1, '%s', 1)", fillerText(600)))
+	before := overflowPages(t, path)
+	if len(before) != 3 {
+		t.Fatalf("got %d overflow pages, want 3", len(before))
+	}
+	mustExec(t, db, "INSERT INTO r VALUES (2, 'small', 2)")
+	mustExec(t, db, "UPDATE r SET n = n + 10")
+	if !reflect.DeepEqual(overflowPages(t, path), before) {
+		t.Fatal("a chain page was written")
+	}
+	if got := renderedRows(t, db, "SELECT length(body), n FROM r ORDER BY id"); !reflect.DeepEqual(got, [][]string{{"600", "11"}, {"5", "12"}}) {
+		t.Fatalf("rows = %v", got)
+	}
+}
+
 // A rewrite keeps a chain even when the statement reads the column (in its WHERE), as long as it does
 // not assign it: no overflow page is written or changed, and the values, a compaction of the result,
 // and the costs all come back exactly.

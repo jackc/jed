@@ -2048,7 +2048,9 @@ impl Engine {
     /// Look up the EXISTING (committed) conflicting row for an arbiter key `ak`
     /// (spec/design/upsert.md §3): the row is always a committed one (an in-batch row sharing
     /// the arbiter key was caught earlier by the proposed-arbiter set). Returns `(storage_key,
-    /// fully-resident row)`, or `None` when no committed row carries that arbiter key.
+    /// row)`, or `None` when no committed row carries that arbiter key. The row's large values stay
+    /// deferred, so an expression reads one through the evaluator's demand fault (unmetered) and DO
+    /// UPDATE carries an unwritten one over in its stored form (large-values.md §15.2).
     pub(crate) fn arbiter_existing(
         &self,
         arb: &Arbiter,
@@ -2081,9 +2083,9 @@ impl Engine {
         };
         match fetched {
             Some((key, mut row)) => {
-                // Resolve any lazily-loaded large values so bare references in the DO UPDATE
-                // SET/WHERE read real values (large-values.md §14).
-                self.store(table).resolve_all(&mut row)?;
+                // Only the inline-deferred values are resolved: a large value stays deferred
+                // (large-values.md §15.2).
+                self.store(table).resolve_inline_columns(&mut row)?;
                 Ok(Some((key, row)))
             }
             None => Ok(None),
@@ -2398,12 +2400,26 @@ impl Engine {
                                 }
                                 self.eval_checks(checks, &new_row, rng, &relation, meter)?;
                                 view_check(&new_row, meter)?;
+                                // A key member is resolved, as an UPDATE's is.
+                                for (m, _) in pk {
+                                    if let Value::Unfetched(u) = &new_row[*m] {
+                                        new_row[*m] = self.store(table).resolve_value(*m, u)?;
+                                    }
+                                }
                                 // Assigning a key member re-keys the row (upsert.md §5).
                                 let new_key = if pk_assigned {
                                     encode_pk_key(pk, &col_types, &colls, &new_row)?
                                 } else {
                                     ekey.clone()
                                 };
+                                // An unwritten large value carried from the existing row stays
+                                // deferred where the new row's plan stores it in its stored form,
+                                // as an UPDATE's does (large-values.md §15.2).
+                                self.store(table).settle_carried(
+                                    &new_key,
+                                    &mut new_row,
+                                    self.compress_memo(),
+                                )?;
                                 for (a, arb) in arbs.iter().enumerate() {
                                     if let Some(nak) = self.arbiter_probe_key(
                                         arb, pk, &col_types, &colls, &rindexes, &new_row,

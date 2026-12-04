@@ -539,7 +539,13 @@ import {
   SpoolSorter,
 } from "./blocking.ts";
 import { KeyMap, KeySet, type RowKey, SegKey } from "./keyset.ts";
-import { type Entry, type Row, retainedOldRow, TableStore } from "./storage.ts";
+import {
+  type Entry,
+  type Row,
+  retainedOldRow,
+  settleRewrittenSteps,
+  TableStore,
+} from "./storage.ts";
 import {
   type DecimalTypmod,
   type TemporalTypmod,
@@ -11621,7 +11627,10 @@ export class Engine {
       for (const entry of scan.entries) {
         meter.guard();
         meter.charge(COSTS.storageRowRead);
-        const row = [...(yield* store.resolveAllSteps(entry.row))];
+        // A large value stays deferred: a step's expression reads it through the evaluator's demand
+        // fault, and one the rewrite copies unchanged keeps its stored form and chain
+        // (large-values.md §15.2), settled below once the row's key is known.
+        let row = [...store.resolveInlineColumns(entry.row)];
         for (const step of rowSteps) {
           if (step.kind === "add") {
             // A virtual generated column's slot is NULL (generated-columns.md §6.1); its NOT NULL
@@ -11676,6 +11685,12 @@ export class Engine {
           if (table.columns[i]!.notNull && !isVirtual(table.columns[i]!) && value.kind === "null")
             throw notNullViolation(table.columns[i]!.name);
         });
+        // A key member is resolved before the key is encoded from it.
+        for (const k of table.pk) {
+          const v = row[k];
+          if (v !== undefined && v.kind === "unfetched")
+            row[k] = yield* resolveUnfetchedSelfSteps(v.ref);
+        }
         const key = pkRekeyed
           ? table.pk.length === 0
             ? encodeInt("i64", rewriteNextRowid++)
@@ -11698,6 +11713,9 @@ export class Engine {
         }
         // The stored shape: a key column the leaf does not store has no weight (format.md "Record").
         rewriteStoreTypes ??= markKeyColumns(rewriteColTypes!, table.pk);
+        // A copied large value of a non-key column stays deferred where the new row's plan stores
+        // it in its stored form; every other deferred value is resolved, unmetered.
+        row = yield* settleRewrittenSteps(rewriteStoreTypes, table.pk, key, row, rewriteCap);
         compressUnits += BigInt(recordCompressUnits(rewriteStoreTypes, key, row, rewriteCap));
         rewriteRows.push({ key, row });
       }
@@ -17017,7 +17035,10 @@ export class Engine {
 
   // arbiterExisting looks up the EXISTING (committed) conflicting row for an arbiter key
   // (spec/design/upsert.md §3): always a committed row (an in-batch row sharing the arbiter key was
-  // caught earlier by the proposed-arbiter set). Returns { key, row } or null.
+  // caught earlier by the proposed-arbiter set). Returns { key, row } or null: the row's large
+  // values stay deferred, so an expression reads one through the evaluator's demand fault
+  // (unmetered) and DO UPDATE carries an unwritten one over in its stored form (large-values.md
+  // §15.2).
   private arbiterExisting(
     arb: Arbiter,
     store: TableStore,
@@ -17036,7 +17057,7 @@ export class Engine {
     if (arb.kind === "pk") {
       const row = yield* store.getSteps(ak);
       if (row === undefined) return null;
-      return { key: ak, row: yield* store.resolveAllSteps(row) };
+      return { key: ak, row: store.resolveInlineColumns(row) };
     }
     if (arb.kind === "exclusion") throw new Error("an exclusion arbiter has no existing-row probe");
     const def = table.indexes[arb.indexPos]!;
@@ -17048,7 +17069,7 @@ export class Engine {
     const row = yield* store.getSteps(suffix);
     if (row === undefined)
       throw engineError("data_corrupted", "a unique-index entry points at a live row");
-    return { key: suffix, row: yield* store.resolveAllSteps(row) };
+    return { key: suffix, row: store.resolveInlineColumns(row) };
   }
 
   // rowConflictsCommitted reports whether a candidate row conflicts with a COMMITTED row on the
@@ -17579,8 +17600,16 @@ export class Engine {
         throw yield* this.notNullRowViolationSteps(relation, table.columns[nullCol]!.name, newRow);
       if (checks.length > 0) yield* evalChecksSteps(checks, relation, newRow, checkEnv(), meter);
       yield* viewCheck(newRow);
+      // A key member is resolved, as an UPDATE's is.
+      for (const m of pk) {
+        const v = newRow[m]!;
+        if (v.kind === "unfetched") newRow[m] = yield* store.resolveValueSteps(m, v.ref);
+      }
       // Assigning a key member re-keys the row (upsert.md §5).
       const newKey = pkAssigned ? encodePkKey(colTypes, pk, colls, newRow) : existing.key;
+      // An unwritten large value carried from the existing row stays deferred where the new row's
+      // plan stores it in its stored form, as an UPDATE's does (large-values.md §15.2).
+      yield* store.settleCarriedSteps(newKey, newRow);
       for (let a = 0; a < plan.arbs.length; a++) {
         const nak = yield* this.arbiterProbeKeySteps(
           plan.arbs[a]!,

@@ -722,6 +722,43 @@ func (s *tableStore) settleCarried(key []byte, row storedRow) (storedRow, error)
 	return row, nil
 }
 
+// settleRewritten settles the deferred values of a row a table rewrite copied (ALTER TABLE;
+// large-values.md §15.2), as settleCarried does an UPDATE's: a large value of a column outside the
+// new primary key stays deferred where the row's plan under the new column types stores it in its
+// stored form; any other is resolved through its own handles, unmetered. row is the caller's own copy
+// and is updated in place.
+func settleRewritten(colTypes []colType, pk []int, key []byte, row storedRow, capacity pageCap) (storedRow, error) {
+	deferred := false
+	for i, v := range row {
+		if v.kind != valUnfetched {
+			continue
+		}
+		if v.unfetched().Form == 0x00 || slices.Contains(pk, i) {
+			r, err := resolveUnfetchedSelf(v.unfetched())
+			if err != nil {
+				return nil, err
+			}
+			row[i] = r
+			continue
+		}
+		deferred = true
+	}
+	if !deferred {
+		return row, nil
+	}
+	kept := deferredInStoredForm(colTypes, key, row, capacity)
+	for i, v := range row {
+		if v.kind == valUnfetched && !kept[i] {
+			r, err := resolveUnfetchedSelf(v.unfetched())
+			if err != nil {
+				return nil, err
+			}
+			row[i] = r
+		}
+	}
+	return row, nil
+}
+
 // resolveInlineColumns returns row with only its inline-deferred values — the Form 0x00 unfetchedValue
 // form L2 introduces (lazy-record.md §5b) — materialized, leaving the large-value forms
 // (tagExternal/tagInlineComp/tagExternalComp) deferred for the §14 touched-set path. The internal
@@ -843,18 +880,15 @@ func (s *tableStore) treeRoot() *pnode { return s.rows.rootNode() }
 // domain pager at creation (snapshot.storePaging), so it flips like a loaded one; the flipped
 // leaves fault back through the pool.
 //
-// A root leaf has no parent to hold an OnDisk reference, so it stays resident. When the commit that
-// just persisted it resolved unfetched overflow references to re-encode its rows, it wrote those
-// values into fresh chains and the old chains joined the free list (large-values.md §14) — the
-// resident rows' references would then point at pages the next commit may reuse. Such a root is
-// re-faulted from the page just written, so its references are the ones on disk. If that read fails
-// the pager is poisoned: no later commit can reuse the old chains, which stay intact until reopen.
-//
-// With lazy leaves on (leaf_lazy.go) any other persisted root leaf is re-faulted too, so the next
-// write finds it packed and edits it lazily — but only when its page holds no overflow pointer. A
-// resident value is written to a fresh chain by the next commit that rewrites its leaf, and a
-// re-faulted one would keep its chain instead: different page numbers. Such a root stays decoded, as
-// without lazy leaves, so file bytes do not depend on the setting.
+// A root leaf has no parent to hold an OnDisk reference, so it stays in the tree, re-faulted from the
+// page the commit just wrote: its rows become the stored forms on disk, so the next commit that
+// rewrites the leaf writes them from their stored bytes and keeps their chains (large-values.md §15.2),
+// as it does for any other leaf. A resident root would instead re-plan its values and write them to
+// fresh chains. When the commit resolved unfetched overflow references to re-encode the root's rows, it
+// wrote those values into fresh chains and the old chains joined the free list (§14), so the resident
+// rows' references would point at pages the next commit may reuse: if that re-fault fails the pager is
+// poisoned, and no later commit can reuse the old chains, which stay intact until reopen. Any other
+// failed re-fault keeps the root as it is, and a later read reports the page.
 func (s *tableStore) demoteCleanLeaves() {
 	if s.paging == nil {
 		return
@@ -866,30 +900,22 @@ func (s *tableStore) demoteCleanLeaves() {
 	}
 	// must: the root's rows hold references the commit may have invalidated.
 	must := rootReferencesChains(root)
-	if !must && !leafLazy.Load() && root.lazyBase == nil {
+	fresh, err := s.paging.faultLeaf(root.ref(), s.colTypes)
+	if err == nil {
+		s.rows.root = fresh
 		return
 	}
-	fresh, err := s.paging.faultLeaf(root.ref(), s.colTypes)
-	if err != nil {
-		if must {
-			_ = s.paging.withPager(func(p *pager) error { p.poison(); return nil })
-			return
-		}
-		fresh = nil // an optional re-fault: the root is kept, and a later read reports the page
-	}
-	if fresh != nil && (must || !fresh.packed.hasChains()) {
-		s.rows.root = fresh
+	if must {
+		_ = s.paging.withPager(func(p *pager) error { p.poison(); return nil })
 		return
 	}
 	if root.lazyBase == nil {
 		return
 	}
-	// A lazy root that keeps resident values becomes the decoded root it would be without lazy
-	// leaves: its untouched rows decoded from its old page, which it holds.
+	// A lazy root whose page just written does not read back keeps its rows decoded from its old
+	// page, which it holds.
 	if decoded, err := decodedLeafCopy(root); err == nil {
 		s.rows.root = decoded
-	} else if fresh != nil {
-		s.rows.root = fresh // the old page no longer decodes; the page just written is the root
 	} else {
 		_ = s.paging.withPager(func(p *pager) error { p.poison(); return nil })
 	}

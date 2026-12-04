@@ -866,6 +866,47 @@ impl TableStore {
         Ok(())
     }
 
+    /// Settle the deferred values of a row a table rewrite copied (ALTER TABLE; large-values.md
+    /// §15.2), as [`settle_carried`](TableStore::settle_carried) does an UPDATE's: a large value of a
+    /// column outside the new primary key `pk` stays deferred where the row's plan under the new
+    /// stored `shape` and storage `key` stores it in its stored form; any other deferred value is
+    /// resolved through its own handles, unmetered. `memo` is the writing transaction's compression
+    /// memo, as for [`write_compress_units`](TableStore::write_compress_units).
+    pub(crate) fn settle_rewritten(
+        shape: &crate::format::LeafShape,
+        pk: &[usize],
+        key: &[u8],
+        row: &mut Row,
+        cap: crate::format::Cap,
+        memo: Option<&CompressMemo>,
+    ) -> Result<()> {
+        let mut deferred = false;
+        for (i, v) in row.iter_mut().enumerate() {
+            let Value::Unfetched(u) = v else {
+                continue;
+            };
+            if matches!(u, Unfetched::Inline { .. }) || pk.contains(&i) {
+                let resolved = crate::format::resolve_unfetched_self(u)?;
+                *v = resolved;
+                continue;
+            }
+            deferred = true;
+        }
+        if !deferred {
+            return Ok(());
+        }
+        let kept = crate::format::deferred_in_stored_form(shape, key, row, cap, memo);
+        for (i, v) in row.iter_mut().enumerate() {
+            if let Value::Unfetched(u) = v
+                && !kept[i]
+            {
+                let resolved = crate::format::resolve_unfetched_self(u)?;
+                *v = resolved;
+            }
+        }
+        Ok(())
+    }
+
     /// The old row a rewrite keeps until its maintenance runs (index entries, foreign-key actions,
     /// RETURNING old.*): `resolved`, except that each column whose `stored` value is a large form
     /// (out of line or compressed) returns to that stored, deferred form unless `keep` marks it.
@@ -1001,20 +1042,16 @@ impl TableStore {
     /// created in-session bound the domain pager at creation (`Snapshot::store_paging`), so it flips
     /// like a loaded one; the flipped leaves fault back through the pool.
     ///
-    /// A root leaf has no parent to hold an `OnDisk` reference, so it stays resident. When the
-    /// commit that just persisted it resolved unfetched overflow references to re-encode its rows,
-    /// it wrote those values into fresh chains and the old chains joined the free list
-    /// (large-values.md §14) — the resident rows' references would then point at pages the next
-    /// commit may reuse. Such a root is re-faulted from the page just written, so its references are
-    /// the ones on disk. If that read fails the pager is poisoned: no later commit can reuse the old
-    /// chains, which stay intact until reopen.
-    ///
-    /// With lazy leaf edits on (leaf_lazy.rs) any other persisted root leaf is re-faulted too, so
-    /// the next write finds it packed and edits it lazily — but only when its page holds no
-    /// overflow pointer. A resident value is written to a fresh chain by the next commit that
-    /// rewrites its leaf, and a re-faulted one would keep its chain instead: different page
-    /// numbers. Such a root stays decoded, as without lazy leaf edits, so file bytes do not
-    /// depend on the switch.
+    /// A root leaf has no parent to hold an `OnDisk` reference, so it stays in the tree, re-faulted
+    /// from the page the commit just wrote: its rows become the stored forms on disk, so the next
+    /// commit that rewrites the leaf writes them from their stored bytes and keeps their chains
+    /// (large-values.md §15.2), as it does for any other leaf. A resident root would instead re-plan
+    /// its values and write them to fresh chains. When the commit resolved unfetched overflow
+    /// references to re-encode the root's rows, it wrote those values into fresh chains and the old
+    /// chains joined the free list (§14), so the resident rows' references would point at pages the
+    /// next commit may reuse: if that re-fault fails the pager is poisoned, and no later commit can
+    /// reuse the old chains, which stay intact until reopen. Any other failed re-fault keeps the root
+    /// as it is, and a later read reports the page.
     pub(crate) fn demote_clean_leaves(&mut self) {
         let Some(paging) = self.paging.clone() else {
             return;
@@ -1030,25 +1067,20 @@ impl TableStore {
         let lazy_root = root.lazy.is_some();
         // must: the root's rows hold references the commit may have invalidated.
         let must = root_references_chains(root);
-        if !must && !lazy_root && !crate::pmap::leaf_lazy::on() {
-            return;
-        }
         match paging.fault_leaf(page, &self.shape) {
-            Ok(fresh) if must || !fresh.packed.as_ref().is_some_and(|p| p.has_chains()) => {
+            Ok(fresh) => {
                 self.rows.replace_root(fresh);
                 return;
             }
-            Ok(_) => {}
             Err(_) if must => {
                 paging.pager().poison();
                 return;
             }
-            // An optional re-fault that fails changes nothing: the root is kept.
             Err(_) => {}
         }
         if lazy_root {
-            // A lazy root that keeps resident values becomes the decoded root it would be without
-            // lazy leaf edits: its untouched rows decoded from its old page, which it holds.
+            // A lazy root whose page just written does not read back keeps its rows decoded from
+            // its old page, which it holds.
             let root = self.rows.root().expect("the root checked above");
             match root.decoded_leaf_copy() {
                 Ok(copy) => self.rows.replace_root(Arc::new(copy)),

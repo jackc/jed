@@ -596,13 +596,26 @@ a node boundary, or a cost.
   CHECK constraints, index maintenance, and `RETURNING` read a carried value through the evaluator's
   demand fault (bplus-reshape.md §5), unmetered like the resolution it replaces. Re-keying and the
   foreign-key `ON UPDATE` actions run through the same path.
+- **`INSERT … ON CONFLICT DO UPDATE`** (2026-12). The existing row is read with its large values
+  deferred; the `SET` and `WHERE` expressions and `RETURNING` read them through the demand fault,
+  unmetered like the whole-row resolution it replaces. A column the action does not write (not
+  assigned, not a recomputed generated column) and not a primary-key member keeps its stored value,
+  and the new row is settled under its new key as an UPDATE's is.
+- **A table rewrite** (`ALTER TABLE`, 2026-12). Each row is read with its large values deferred, and
+  the rewrite's steps read them through the demand fault. A value the rewrite copies unchanged (no
+  step replaced it), of a column outside the new primary key, stays deferred, and the row is settled
+  under its new key and the new stored column types: a value the new plan stores in another form is
+  resolved. The scan's `page_read` and `value_decompress` block is charged as before.
+- **The rows of a table's single root leaf.** A root leaf has no parent to hold an on-disk reference,
+  so it stays in the tree after a commit (bplus-reshape.md B4), re-read from the page the commit just
+  wrote (2026-12): its rows hold the stored forms on disk, so a row written in this session keeps its
+  chain at the next commit that rewrites the leaf, as a row of any other leaf does. Before, the root
+  kept its rows as written, and each such commit wrote their large values to fresh chains.
 - **Not kept**: an assigned column (its value is new), a primary-key column (resolved for the new
-  key), a value written in this session and still resident (it has no chain yet, or has one the
-  resident value does not name), and rows rewritten by `INSERT … ON CONFLICT DO UPDATE` or by a table
-  rewrite (`ALTER TABLE`), which resolve the whole row as before. A table whose rows all fit one leaf
-  keeps that root leaf resident after a commit (bplus-reshape.md B4), so its in-session rows rewrite
-  their chains until they are next read from disk. These are physical follow-ons only: the bytes
-  other than page numbers, the plan, and the cost are the same either way.
+  key), and a value written in this session and still resident (it has no chain yet), which a commit
+  writes to a fresh chain once; after that commit it is read back from the page like any row. These
+  are physical rules only: the bytes other than page numbers, the plan, and the cost are the same
+  either way, but every core applies the same rule so that page numbers agree.
 
 ### 15.3 Ownership and lifetime
 

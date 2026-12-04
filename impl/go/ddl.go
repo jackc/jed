@@ -3369,7 +3369,10 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				return outcome{}, err
 			}
 			meter.Charge(costs.StorageRowRead)
-			row, err := store.resolveAll(rows[i].Row)
+			// A large value stays deferred: a step's expression reads it through the evaluator's
+			// demand fault, and one the rewrite copies unchanged keeps its stored form and chain
+			// (large-values.md §15.2), settled below once the row's key is known.
+			row, err := store.resolveInlineColumns(rows[i].Row)
 			if err != nil {
 				return outcome{}, err
 			}
@@ -3434,6 +3437,14 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 					return outcome{}, newNotNullViolation(table.Columns[ci].Name)
 				}
 			}
+			// A key member is resolved before the key is encoded from it.
+			for _, k := range table.PK {
+				if k >= 0 && k < len(row) && row[k].kind == valUnfetched {
+					if row[k], err = resolveUnfetchedSelf(row[k].unfetched()); err != nil {
+						return outcome{}, err
+					}
+				}
+			}
 			rows[i].Row = row
 			if pkRekeyed {
 				var key []byte
@@ -3457,6 +3468,12 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				// The stored shape: a key column the leaf does not store has no weight (format.md "Record").
 				rewriteStoreTypes = markKeyColumns(rewriteColTypes, table.PK)
 			}
+			// A copied large value of a non-key column stays deferred where the new row's plan stores
+			// it in its stored form; every other deferred value is resolved, unmetered.
+			if row, err = settleRewritten(rewriteStoreTypes, table.PK, rows[i].Key, row, rewriteCap); err != nil {
+				return outcome{}, err
+			}
+			rows[i].Row = row
 			compressUnits += int64(recordCompressUnits(rewriteStoreTypes, rows[i].Key, row, rewriteCap, nil))
 		}
 		meter.Charge(costs.ValueCompress * compressUnits)

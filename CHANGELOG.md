@@ -73,6 +73,12 @@ All notable changes to jed are documented here. The format follows
 
 ### Changed
 
+- **More writes keep a large value's stored chain instead of reading and rewriting it.** An
+  `ON CONFLICT DO UPDATE` that leaves a large column alone, a table rewrite (`ALTER TABLE … ADD
+  COLUMN … DEFAULT`, `DROP COLUMN`, a type change of another column), and later statements on a
+  small table whose single leaf stays in memory after its commit now carry the existing overflow
+  chain over unread, as an ordinary `UPDATE` already did. Results and file bytes are unchanged
+  ([large-values.md §15.2](spec/design/large-values.md)).
 - **An index is walked backward to serve the reverse of its order.** `ORDER BY a DESC` (NULLs first)
   now reads an `ASC` index on `a` without sorting, and `ORDER BY … DESC LIMIT n` stops after `n`
   entries; rows with equal keys still come in primary-key order. The `ORDER BY` may also continue

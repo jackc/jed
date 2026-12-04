@@ -184,6 +184,78 @@ fn rewrites_never_read_a_kept_chain() {
     remove_db(&path);
 }
 
+/// ON CONFLICT DO UPDATE and a table rewrite (ALTER TABLE) keep an unwritten large value's chain as
+/// an UPDATE does (large-values.md §15.2): with every chain payload corrupt, both succeed, and the
+/// corruption is still there afterwards.
+#[test]
+fn upsert_and_table_rewrite_never_read_a_kept_chain() {
+    jed::tooling::VERIFY_LIVE_PAGES.store(true, std::sync::atomic::Ordering::Relaxed);
+    let path = tmp("jed_chain_share_upsert.jed");
+    {
+        let mut db = create(&path);
+        seed(&mut db);
+    }
+    corrupt_overflow_payloads(&path);
+    {
+        let mut db = open(&path).session(SessionOptions::default());
+        db.query_outcome(
+            "INSERT INTO t VALUES (1, 'a', 0), (2, 'b', 0) ON CONFLICT (id) DO UPDATE SET n = t.n + 100",
+            &[],
+        )
+        .unwrap();
+        db.query_outcome("ALTER TABLE t ADD COLUMN extra i32 DEFAULT 7", &[])
+            .unwrap();
+        db.query_outcome("ALTER TABLE t DROP COLUMN extra", &[])
+            .unwrap();
+        assert_eq!(
+            rendered(&mut db, "SELECT sum(n) FROM t"),
+            vec![vec!["278".to_string()]]
+        );
+    }
+    let mut db = open(&path).session(SessionOptions::default());
+    for id in [1, 2] {
+        let err = db
+            .query_outcome(&format!("SELECT body FROM t WHERE id = {id}"), &[])
+            .expect_err("the kept chain is still the corrupt one");
+        assert_eq!(err.code(), "XX001", "id {id}");
+    }
+    drop(db);
+    remove_db(&path);
+}
+
+/// A table whose rows all fit one leaf keeps that root leaf in memory after a commit, re-read from
+/// the page the commit wrote, so a row written in this session keeps its chain when a later commit
+/// rewrites the leaf: no overflow page is written or changed.
+#[test]
+fn root_leaf_keeps_in_session_chains() {
+    jed::tooling::VERIFY_LIVE_PAGES.store(true, std::sync::atomic::Ordering::Relaxed);
+    let path = tmp("jed_chain_share_root.jed");
+    {
+        let mut db = create(&path);
+        db.query_outcome("CREATE TABLE r (id i32 PRIMARY KEY, body text, n i32)", &[])
+            .unwrap();
+        db.query_outcome(
+            &format!("INSERT INTO r VALUES (1, '{}', 1)", filler_text(600)),
+            &[],
+        )
+        .unwrap();
+        let before = overflow_pages(&path);
+        assert_eq!(before.len(), 3);
+        db.query_outcome("INSERT INTO r VALUES (2, 'small', 2)", &[])
+            .unwrap();
+        db.query_outcome("UPDATE r SET n = n + 10", &[]).unwrap();
+        assert_eq!(overflow_pages(&path), before, "no chain page written");
+        assert_eq!(
+            rendered(&mut db, "SELECT length(body), n FROM r ORDER BY id"),
+            vec![
+                vec!["600".to_string(), "11".to_string()],
+                vec!["5".to_string(), "12".to_string()]
+            ]
+        );
+    }
+    remove_db(&path);
+}
+
 /// A rewrite keeps a chain even when the statement reads the column (in its WHERE), as long as it
 /// does not assign it: no overflow page is written or changed, and the values, a compaction of the
 /// result, and the costs all come back exactly.

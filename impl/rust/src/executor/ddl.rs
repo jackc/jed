@@ -4446,7 +4446,10 @@ impl Engine {
             for (key, row) in &mut rows {
                 meter.checkpoint()?;
                 meter.charge(COSTS.storage_row_read);
-                store.resolve_all(row)?;
+                // A large value stays deferred: a step's expression reads it through the
+                // evaluator's demand fault, and one the rewrite copies unchanged keeps its stored
+                // form and chain (large-values.md §15.2), settled below once the row's key is known.
+                store.resolve_inline_columns(row)?;
                 for step in &row_steps {
                     match step {
                         RowStep::Add {
@@ -4521,6 +4524,12 @@ impl Engine {
                     }
                 }
                 *row = next_row;
+                // A key member is resolved before the key is encoded from it.
+                for &k in &table.pk {
+                    if let Some(Value::Unfetched(u)) = row.get(k) {
+                        row[k] = crate::format::resolve_unfetched_self(u)?;
+                    }
+                }
                 if pk_rekeyed {
                     if pk.is_empty() {
                         *key = crate::encoding::encode_int(ScalarType::Int64, rewrite_next_rowid);
@@ -4543,8 +4552,19 @@ impl Engine {
                         )));
                     }
                 }
+                let shape = rewrite_shape.as_ref().expect("rewrite leaf shape");
+                // A copied large value of a non-key column stays deferred where the new row's plan
+                // stores it in its stored form; every other deferred value is resolved, unmetered.
+                crate::storage::TableStore::settle_rewritten(
+                    shape,
+                    &table.pk,
+                    key,
+                    row,
+                    rewrite_cap,
+                    self.compress_memo(),
+                )?;
                 compress_units += crate::format::record_compress_units(
-                    rewrite_shape.as_ref().expect("rewrite leaf shape"),
+                    shape,
                     key,
                     row,
                     rewrite_cap,

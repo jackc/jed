@@ -17,7 +17,6 @@ import {
   decodedLeafCopy,
   decodedRows,
   isPointBound,
-  leafLazyOn,
   PMap,
   pmapFromSkeleton,
   storedIndex,
@@ -30,6 +29,7 @@ import { runSync, type StepIterator, type Steps } from "./execution.ts";
 import {
   resolveUnfetched,
   resolveUnfetchedSteps,
+  resolveUnfetchedSelfSteps,
   deferredInStoredForm,
   anySpillable,
   anySpillableMasked,
@@ -1004,27 +1004,24 @@ export class TableStore {
   // bound the domain pager at creation (Snapshot.storePaging), so it flips like a loaded one; the
   // flipped leaves fault back through the pool.
   //
-  // A root leaf has no parent to hold an OnDisk reference, so it stays resident. When the commit
-  // that just persisted it resolved unfetched overflow references to re-encode its rows, it wrote
-  // those values into fresh chains and the old chains joined the free list (large-values.md §14) —
-  // the resident rows' references would then point at pages the next commit may reuse. Such a root
-  // is re-faulted from the page just written, so its references are the ones on disk. If that read
-  // fails the pager is poisoned: no later commit can reuse the old chains, which stay intact until
-  // reopen.
-  //
-  // With lazy leaves on (pmap.ts setLeafLazy) any other persisted root leaf is re-faulted too, so the
-  // next write finds it Packed and edits it lazily — but only when its page holds no overflow
-  // pointer. A resident value is written to a fresh chain by the next commit that rewrites its leaf,
-  // and a re-faulted one would keep its chain instead: different page numbers. Such a root stays
-  // Decoded, as without lazy leaves, so file bytes do not depend on the setting.
+  // A root leaf has no parent to hold an OnDisk reference, so it stays in the tree, re-faulted from
+  // the page the commit just wrote: its rows become the stored forms on disk, so the next commit that
+  // rewrites the leaf writes them from their stored bytes and keeps their chains (large-values.md
+  // §15.2), as it does for any other leaf. A resident root would instead re-plan its values and write
+  // them to fresh chains. When the commit resolved unfetched overflow references to re-encode the
+  // root's rows, it wrote those values into fresh chains and the old chains joined the free list
+  // (§14), so the resident rows' references would point at pages the next commit may reuse: if that
+  // re-fault fails the pager is poisoned, and no later commit can reuse the old chains, which stay
+  // intact until reopen. Any other failed re-fault keeps the root as it is, and a later read reports
+  // the page.
   demoteCleanLeaves(): void {
     const page = this.demoteForRefault();
     if (page !== 0) runSync(this.refaultRootSteps(page));
   }
 
   // demoteForRefault runs the residency flip and returns the root leaf page to re-fault, or 0. The
-  // re-fault is split off so Snapshot.demoteCleanLeavesSteps awaits only that read and the common
-  // case pays no continuation.
+  // re-fault is split off so Snapshot.demoteCleanLeavesSteps awaits only that read and a store with
+  // no persisted, unpacked root leaf pays no continuation.
   demoteForRefault(): number {
     const paging = this.paging;
     if (paging === null) return 0;
@@ -1032,8 +1029,7 @@ export class TableStore {
     const root = this.rows.rootNode();
     if (root === null || root.children.length > 0 || root.page === 0 || root.packed !== undefined)
       return 0;
-    if (leafLazyOn() || root.lazyBase !== undefined) return root.page;
-    return rootReferencesChains(root) ? root.page : 0;
+    return root.page;
   }
 
   *refaultRootSteps(page: number): Steps<void> {
@@ -1046,18 +1042,27 @@ export class TableStore {
     try {
       fresh = yield* paging.faultLeafSteps(page, this.colTypes, tag);
     } catch {
-      if (must) {
-        paging.poison();
-        return;
-      }
+      fresh = null;
     }
-    if (fresh !== null && (must || !fresh.packed!.hasChains())) {
+    if (fresh !== null) {
       this.rows.replaceRoot(fresh);
-    } else if (root.lazyBase !== undefined) {
-      // A lazy root that keeps resident values becomes the Decoded root it would be without lazy
-      // leaves: its untouched rows decoded from its old page, which it holds.
-      this.rows.replaceRoot(decodedLeafCopy(root));
+      return;
     }
+    if (must) {
+      paging.poison();
+      return;
+    }
+    if (root.lazyBase === undefined) return;
+    // A lazy root whose page just written does not read back keeps its rows decoded from its old
+    // page, which it holds.
+    let decoded: PNode;
+    try {
+      decoded = decodedLeafCopy(root);
+    } catch {
+      paging.poison();
+      return;
+    }
+    this.rows.replaceRoot(decoded);
   }
 
   // faultLeaf faults the clean leaf at page through this store's pool — the whole-image
@@ -1107,11 +1112,18 @@ const FORM_EXTERNAL = 0x02;
 const FORM_EXTERNAL_COMP = 0x04;
 
 // rootReferencesChains reports whether a persisted root leaf's rows hold an unfetched reference to an
-// overflow chain: the rows in vals, and a lazy root's untouched rows on its base page.
+// overflow chain: the rows in vals, and a lazy root's untouched rows on its base page. A lazy root
+// whose base rows do not decode counts as holding one, so it is re-faulted from the page just written.
 function rootReferencesChains(root: PNode): boolean {
   const base = root.lazyBase;
   if (base === undefined || !base.hasChains()) return rowsReferenceChains(root.vals);
-  return rowsReferenceChains(decodedRows(root));
+  let rows: Row[];
+  try {
+    rows = decodedRows(root);
+  } catch {
+    return true;
+  }
+  return rowsReferenceChains(rows);
 }
 
 // rowsReferenceChains reports whether any value is an unfetched reference to an overflow chain.
@@ -1127,6 +1139,37 @@ function rowsReferenceChains(rows: Row[]): boolean {
     }
   }
   return false;
+}
+
+// settleRewrittenSteps settles the deferred values of a row a table rewrite copied (ALTER TABLE;
+// large-values.md §15.2), as TableStore.settleCarried does an UPDATE's: a large value of a column
+// outside the new primary key stays deferred where the row's plan under the new column types stores
+// it in its stored form; any other is resolved through its own handles, unmetered. `row` is the
+// caller's own copy and is updated in place.
+export function* settleRewrittenSteps(
+  colTypes: ColType[],
+  pk: number[],
+  key: Uint8Array,
+  row: Row,
+  cap: Cap,
+): Steps<Row> {
+  let deferred = false;
+  for (let i = 0; i < row.length; i++) {
+    const v = row[i]!;
+    if (v.kind !== "unfetched") continue;
+    if (v.ref.form === 0x00 || pk.includes(i)) {
+      row[i] = yield* resolveUnfetchedSelfSteps(v.ref);
+      continue;
+    }
+    deferred = true;
+  }
+  if (!deferred) return row;
+  const kept = deferredInStoredForm(colTypes, key, row, cap);
+  for (let i = 0; i < row.length; i++) {
+    const v = row[i]!;
+    if (v.kind === "unfetched" && !kept[i]) row[i] = yield* resolveUnfetchedSelfSteps(v.ref);
+  }
+  return row;
 }
 
 // retainedOldRow is the old row a rewrite keeps until its maintenance runs (index entries,

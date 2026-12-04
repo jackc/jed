@@ -147,6 +147,75 @@ test("chain sharing: rewrites never read a kept chain", () => {
   }
 });
 
+// ON CONFLICT DO UPDATE and a table rewrite (ALTER TABLE) keep an unwritten large value's chain as an
+// UPDATE does (large-values.md §15.2): with every chain payload corrupt, both succeed, and the
+// corruption is still there afterwards.
+test("chain sharing: upsert and table rewrite never read a kept chain", () => {
+  verifyLivePages.enabled = true;
+  try {
+    withDir("jed-chain-upsert-", (dir) => {
+      const path = join(dir, "upsert.jed");
+      createSeeded(path);
+      corruptOverflowPayloads(path);
+      let db = openDatabase(path, { skipFsync: true });
+      db.execute(
+        "INSERT INTO t VALUES (1, 'a', 0), (2, 'b', 0) ON CONFLICT (id) DO UPDATE SET n = t.n + 100",
+      );
+      db.execute("ALTER TABLE t ADD COLUMN extra i32 DEFAULT 7");
+      db.execute("ALTER TABLE t DROP COLUMN extra");
+      assert.deepEqual(rendered(db, "SELECT sum(n) FROM t"), [["278"]]);
+      db.close();
+      db = openDatabase(path, { skipFsync: true });
+      try {
+        for (const id of [1, 2]) {
+          assert.equal(
+            errCode(() => db.execute(`SELECT body FROM t WHERE id = ${id}`)),
+            "XX001",
+            `id ${id}: the kept chain is still the corrupt one`,
+          );
+        }
+      } finally {
+        db.close();
+      }
+    });
+  } finally {
+    verifyLivePages.enabled = false;
+  }
+});
+
+// A table whose rows all fit one leaf keeps that root leaf in memory after a commit, re-read from the
+// page the commit wrote, so a row written in this session keeps its chain when a later commit
+// rewrites the leaf: no overflow page is written or changed. Runs through the database's session (the
+// host path), which runs the post-commit flip.
+test("chain sharing: a root leaf keeps in-session chains", () => {
+  verifyLivePages.enabled = true;
+  try {
+    withDir("jed-chain-root-", (dir) => {
+      const path = join(dir, "root.jed");
+      const db = createDatabase({ path, pageSize: PAGE_SIZE, skipFsync: true });
+      const s = db.session();
+      try {
+        s.execute("CREATE TABLE r (id i32 PRIMARY KEY, body text, n i32)");
+        s.execute(`INSERT INTO r VALUES (1, '${fillerText(600)}', 1)`);
+        const before = overflowPages(path);
+        assert.equal(before.size, 3);
+        s.execute("INSERT INTO r VALUES (2, 'small', 2)");
+        s.execute("UPDATE r SET n = n + 10");
+        assert.deepEqual(overflowPages(path), before, "no chain page written");
+        assert.deepEqual(rendered(s, "SELECT length(body), n FROM r ORDER BY id"), [
+          ["600", "11"],
+          ["5", "12"],
+        ]);
+      } finally {
+        s.close();
+        db.close();
+      }
+    });
+  } finally {
+    verifyLivePages.enabled = false;
+  }
+});
+
 // A rewrite keeps a chain even when the statement reads the column (in its WHERE), as long as it
 // does not assign it: no overflow page is written or changed, and the values, a compaction of the
 // result, and the costs all come back exactly.

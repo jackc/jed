@@ -2610,6 +2610,74 @@ iterations = 3
 seed = 4820
 expect_rows_per_iter = 1
 
+# Chain sharing follow-ons (large-values.md §15.2): an upsert's DO UPDATE and a table rewrite keep
+# an unwritten body's stored form and chain as an UPDATE does, and a table whose rows fit one root leaf
+# re-reads that leaf from the page each commit wrote, so a body written in this session keeps its chain
+# at the next commit. Before, the upsert and the rewrite resolved every body (chain read and
+# decompression) and the commit re-planned and wrote it again; the root-leaf table rewrote its bodies'
+# chains on every commit until it was reopened.
+[[bench]]
+name = "upsert_untouched_large_rollback"
+description = "INSERT … ON CONFLICT DO UPDATE of an integer column on 2k rows with ~9.6k-character out-of-line bodies (bodies untouched), rolled back each iteration"
+dataset = "scratch"
+kind = "write_rollback"
+sql = "INSERT INTO wide VALUES ($1, 1, 'x') ON CONFLICT (id) DO UPDATE SET n = wide.n + excluded.n"
+batch = 1
+warmup = 920
+iterations = 9200
+seed = 4294
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS wide",
+  "CREATE TABLE wide (id bigint PRIMARY KEY, n integer, body text)",
+  "INSERT INTO wide SELECT g, 0, CASE WHEN g % 2 = 0 THEN (SELECT string_agg(md5(CAST(g * 1000 + i AS text)), '' ORDER BY i) FROM generate_series(1, 300) i) ELSE repeat(md5(CAST(g AS text)), 300) END FROM generate_series(1, 2000) g"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 2000
+
+[[bench]]
+name = "root_leaf_large_durable"
+description = "Durable single-row UPDATE commits of a small row in a 3-row table (one root leaf) whose other rows hold ~9.6k-character out-of-line bodies written in the same session"
+dataset = "scratch"
+kind = "write_durable"
+sql = "UPDATE tiny SET n = $2 WHERE id = $1"
+warmup = 100
+iterations = 400
+seed = 4296
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS tiny",
+  "CREATE TABLE tiny (id bigint PRIMARY KEY, n integer, body text)",
+  "INSERT INTO tiny SELECT g, 0, CASE WHEN g = 3 THEN 'small' WHEN g = 1 THEN (SELECT string_agg(md5(CAST(g * 1000 + i AS text)), '' ORDER BY i) FROM generate_series(1, 300) i) ELSE repeat(md5(CAST(g AS text)), 300) END FROM generate_series(1, 3) g"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 3
+max = 3
+seed = 4297
+expect_rows_per_iter = 1
+
+[[bench]]
+name = "alter_rewrite_large_rollback"
+description = "ALTER TABLE ADD COLUMN with a default (a table rewrite) of 2k rows with ~9.6k-character out-of-line bodies, rolled back each iteration"
+dataset = "scratch"
+kind = "write_rollback"
+sql = "ALTER TABLE wide ADD COLUMN extra integer DEFAULT 7"
+batch = 1
+warmup = 3
+iterations = 30
+seed = 4298
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS wide",
+  "CREATE TABLE wide (id bigint PRIMARY KEY, n integer, body text)",
+  "INSERT INTO wide SELECT g, 0, CASE WHEN g % 2 = 0 THEN (SELECT string_agg(md5(CAST(g * 1000 + i AS text)), '' ORDER BY i) FROM generate_series(1, 300) i) ELSE repeat(md5(CAST(g AS text)), 300) END FROM generate_series(1, 2000) g"
+]
+
 # Large-value writes (large-values.md §12/§13): 64 rows of 256 KiB each per statement, so every value
 # is compressed or externalized by the record's disposition plan. The compressible lane stores each
 # value inline-compressed; the copy lane reads md5-concatenation bodies (compressible only about 2:1,
