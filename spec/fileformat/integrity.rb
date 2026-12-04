@@ -307,7 +307,8 @@ class IntegrityCheck
     rows = @tables[t[:name]][:rows]
     named = (t[:checks] || []).map { |c| [c[:name], 0, c] } +
             t[:indexes].select { |ix| ix[:unique] }.map { |ix| [ix[:name], 1, ix] } +
-            (t[:fks] || []).map { |fk| [fk[:name], 2, fk] }
+            (t[:fks] || []).map { |fk| [fk[:name], 2, fk] } +
+            (t[:exclusions] || []).map { |ex| [ex[:name], 3, ex] }
     named = named.sort_by { |name, kind, _| [name.b, kind] }
     return ([t[:name]] + named.map(&:first)).each { |o| skip(o, "table_unreadable") } if rows.nil?
 
@@ -316,7 +317,8 @@ class IntegrityCheck
       case kind
       when 0 then check_check(t, rows, c)
       when 1 then check_unique(t, c)
-      else check_foreign_key(t, rows, c)
+      when 2 then check_foreign_key(t, rows, c)
+      else check_exclusion(t, rows, c)
       end
     rescue StoredExpr::Unsupported
       @unchecked << { object: name, check: "constraints" }
@@ -336,19 +338,132 @@ class IntegrityCheck
         # A virtual generated column's slot is never read (generated-columns.md §9).
         next if c[:virtual]
 
+        # At most one finding per column value, the first that applies (integrity-check.md §3.4).
         v = row[ci]
-        if v.nil?
-          if c[:not_null] || c[:pk]
-            found << ["not_null_violation", t[:name], key, "column #{c[:name]} is NULL"]
-          end
-        elsif !typmod_fixed?(c, v)
+        if v.nil? && (c[:not_null] || c[:pk])
+          found << ["not_null_violation", t[:name], key, "column #{c[:name]} is NULL"]
+        elsif !not_null_fields_hold?(c[:type], v)
+          found << ["not_null_violation", t[:name], key, "column #{c[:name]} holds NULL in a NOT NULL field"]
+        elsif !v.nil? && !typmod_fixed?(c, v)
           found << ["typmod_violation", t[:name], key, "column #{c[:name]} exceeds its typmod"]
+        elsif (failure = c[:domain] ? domain_failure(c[:domain], v) : base_domain_failure(c[:type], v))
+          found << [failure[0], t[:name], key, "column #{c[:name]}: #{failure[1]}"]
         end
       end
     end
     report_all(found)
   rescue StoredExpr::Unsupported
     @unchecked << { object: t[:name], check: "constraints" }
+  end
+
+  # Whether a value holds no NULL in a composite field declared NOT NULL, descending into each field
+  # of a non-NULL composite and each element of a non-NULL array as store coercion does (§3.4).
+  def not_null_fields_hold?(type, v)
+    return true if v.nil?
+    if (elem = array_elem(type))
+      return (v.is_a?(Hash) ? v[:elements] : v).all? { |e| not_null_fields_hold?(elem, e) }
+    end
+    if (fields = composite_fields(type))
+      return fields.each_with_index.all? { |f, i| v[i].nil? ? !f[:not_null] : not_null_fields_hold?(f[:type], v[i]) }
+    end
+
+    true
+  end
+
+  # The check plan of a domain use `decl` (`d` or `d[]`, ../design/domain.md §3) applied to a stored
+  # value: nil when it passes, else [kind, detail]. A domain over another domain is its chain: the
+  # innermost base's own plan first, then NOT NULL at any level, then each level's checks, innermost
+  # first, each level's in name order.
+  def domain_failure(decl, v)
+    if decl.end_with?("[]")
+      return nil if v.nil?
+
+      (v.is_a?(Hash) ? v[:elements] : v).each do |e|
+        failure = domain_failure(decl.delete_suffix("[]"), e)
+        return failure if failure
+      end
+      return nil
+    end
+    chain = [$dtypes.fetch(decl)]
+    chain << $dtypes[chain.last[:base]] while $dtypes.key?(chain.last[:base])
+    base = chain.last[:base]
+    unless v.nil?
+      failure = base.end_with?("[]") && $dtypes.key?(base.delete_suffix("[]")) ? domain_failure(base, v) : base_domain_failure(base, v)
+      return failure if failure
+    end
+    return ["domain_violation", "domain #{decl} does not allow null values"] if v.nil? && chain.any? { |d| d[:not_null] }
+
+    value_col = [{ name: "value", type: erase_domain_decl(decl)[0] }]
+    chain.reverse_each do |d|
+      d[:checks].each do |cname, text, _not_valid|
+        ok = StoredExpr.truth(StoredExpr.value_of(StoredExpr.parse(text), value_col, [v]))
+        return ["domain_violation", "value for domain #{decl} violates check constraint #{cname}"] if ok == false
+      rescue StoredExpr::EvalError => e
+        return ["domain_check_error", "#{e.code}: #{e.message}"]
+      end
+    end
+    nil
+  end
+
+  # The check plan of a type that is no domain use but may hold one: a composite's domain-typed
+  # fields (directly or nested), or the elements of an array of such composites.
+  def base_domain_failure(type, v)
+    return nil if v.nil?
+    if (elem = array_elem(type))
+      (v.is_a?(Hash) ? v[:elements] : v).each do |e|
+        failure = base_domain_failure(elem, e)
+        return failure if failure
+      end
+      return nil
+    end
+    (composite_fields(type) || []).each_with_index do |f, i|
+      failure = f[:domain] ? domain_failure(f[:domain], v[i]) : base_domain_failure(f[:type], v[i])
+      return failure if failure
+    end
+    nil
+  end
+
+  # An EXCLUDE constraint (../design/gist.md §7): each participating row — its predicate TRUE, no
+  # element NULL, no `&&` element empty — conflicts with a row of lesser storage key when every element
+  # comparison holds. Pairwise here; the cores probe the backing index, which a clean walk makes equal.
+  def check_exclusion(t, rows, ex)
+    ix = t[:indexes].find { |i| i[:name] == ex[:index] }
+    predicate = ix[:predicate] && StoredExpr.parse(ix[:predicate])
+    return skip(ex[:name], "index_unreadable") unless @index_clean[ix[:name]]
+
+    found = []
+    seen = []
+    rows.each do |key, row|
+      takes_part = begin
+        (predicate.nil? || StoredExpr.filter?(predicate, t[:columns], row)) &&
+          ex[:elements].none? { |ci, op| row[ci].nil? || (op == "&&" && row[ci] == :empty) }
+      rescue StoredExpr::EvalError
+        false
+      end
+      next unless takes_part
+
+      if seen.any? { |other| exclusion_conflict?(ex, row, other) }
+        found << ["exclusion_violation", ex[:name], key, "the row conflicts with a row of lesser storage key"]
+      end
+      seen << row
+    end
+    report_all(found)
+  end
+
+  def exclusion_conflict?(ex, a, b)
+    ex[:elements].all? do |ci, op|
+      op == "&&" ? ranges_overlap?(a[ci], b[ci]) : a[ci] == b[ci]
+    end
+  end
+
+  # Two non-empty ranges overlap unless one ends before the other begins (an unbounded side never does).
+  def ranges_overlap?(a, b)
+    before = lambda do |x, y|
+      next false if x[:upper].nil? || y[:lower].nil?
+
+      x[:upper] < y[:lower] || (x[:upper] == y[:lower] && !(x[:upper_inc] && y[:lower_inc]))
+    end
+    !before.call(a, b) && !before.call(b, a)
   end
 
   # Whether the column's write-time typmod coercion leaves the stored value unchanged (and does not
@@ -998,6 +1113,63 @@ INTEGRITY_DECIMAL_SCALE_TABLES = [
            [8, nil, nil, nil, nil, nil]] }
 ].freeze
 
+# The I6 constraint tables (../design/integrity-check.md §3.4). `x` carries three EXCLUDE constraints
+# (../design/gist.md §7): a GiST `(room WITH =, span WITH &&)`, a partial GiST `(span WITH &&) WHERE
+# (b > 0)`, and a btree `(a WITH =, c WITH =)`. `y` carries a NOT NULL domain, a CHECK domain, a
+# domain over it, an array of a domain, a domain whose check can overflow, a composite with a NOT NULL
+# field and a domain field, and a composite nesting it. The cores build them via
+#   CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)
+#   CREATE DOMAIN nn AS i32 NOT NULL
+#   CREATE DOMAIN small AS posint CHECK (VALUE < 100)
+#   CREATE DOMAIN inc AS i32 CHECK (VALUE + 1 > 0)
+#   CREATE TYPE pr AS (a i32 NOT NULL, b posint)
+#   CREATE TYPE wrap AS (inner pr, note text)
+# A broken file is one the engine never writes: rows that break each rule, indexes built from them.
+INTEGRITY_EXT_TYPES = [
+  dtype("inc", "i32", checks: [["inc_check", "value + 1 > 0", false]]),
+  dtype("nn", "i32", not_null: "nn_not_null"),
+  dtype("posint", "i32", checks: [["posint_check", "value > 0", false]]),
+  dtype("small", "posint", checks: [["small_check", "value < 100", false]]),
+  ctype("pr", [field("a", "i32", not_null: true), field("b", "posint")]),
+  ctype("wrap", [field("inner", "pr"), field("note", "text")])
+].freeze
+
+def integrity_ext_tables(broken:)
+  x_rows = [[1, 101, rng(10, 20), 1, 1, "x"], [4, nil, rng(10, 20), nil, nil, "x"],
+            [5, 101, :empty, 2, 1, nil], [6, 103, rng(1, 5), 5, 3, "y"]]
+  y_rows = [[1, 1, 1, 1, [1, 2], [1, 2], [[1, 3], "a"], 1], [2, 5, nil, nil, nil, nil, nil, nil],
+            [10, 6, 2, 3, [], [4, nil], [nil, "z"], nil]]
+  if broken
+    # x: 2 overlaps 1 in room 101 (b = 0: not in the partial one); 3 repeats 1's (a, c) and, b > 0,
+    # overlaps its span; 7 conflicts under all three, with more than one lesser row each.
+    x_rows += [[2, 101, rng(15, 25), 0, 2, "x"], [3, 102, rng(10, 20), 1, 1, "x"],
+               [7, 101, rng(18, 22), 3, 3, "y"]]
+    # y: 3 a NULL nn; 4 p fails posint; 5 s fails small (the outer level); 6 s fails posint (the
+    # inner level); 7 an array element fails posint; 8 a NULL NOT NULL field; 9 a field fails posint;
+    # 11 that NULL at depth two; 12 inc's check overflows; 13 a NULL nn and a failing p together.
+    y_rows += [[3, nil, 1, 1, nil, nil, nil, nil], [4, 1, 0, nil, nil, nil, nil, nil],
+               [5, 1, nil, 150, nil, nil, nil, nil], [6, 1, nil, 0, nil, nil, nil, nil],
+               [7, 1, nil, nil, [1, -1], nil, nil, nil], [8, 1, nil, nil, nil, [nil, 2], nil, nil],
+               [9, 1, nil, nil, nil, [1, -2], nil, nil], [11, 1, nil, nil, nil, nil, [[nil, 1], "z"], nil],
+               [12, 1, nil, nil, nil, nil, nil, 2**31 - 1], [13, nil, -5, nil, nil, nil, nil, nil]]
+  end
+  [{ name: "x",
+     columns: [col("id", "i32", pk: true), col("room", "i32"), col("span", "i32range"), col("b", "i32"),
+               col("a", "i32"), col("c", "text")],
+     indexes: [{ name: "x_a_c_excl", cols: [4, 5] },
+               { name: "x_room_span_excl", cols: [1, 2], kind: "gist" },
+               { name: "x_span_excl", cols: [2], kind: "gist", predicate: "b > 0",
+                 where: ->(row) { !row[3].nil? && row[3] > 0 } }],
+     exclusions: [{ name: "x_a_c_excl", index: "x_a_c_excl", elements: [[4, "="], [5, "="]] },
+                  { name: "x_room_span_excl", index: "x_room_span_excl", elements: [[1, "="], [2, "&&"]] },
+                  { name: "x_span_excl", index: "x_span_excl", elements: [[2, "&&"]] }],
+     rows: x_rows.sort_by(&:first) },
+   { name: "y",
+     columns: [col("id", "i32", pk: true), col("n", "nn"), col("p", "posint"), col("s", "small"),
+               col("ps", "posint[]"), col("r", "pr"), col("w", "wrap"), col("i", "inc")],
+     rows: y_rows.sort_by(&:first) }]
+end
+
 INTEGRITY_CONSTRAINT_RUNS = [{ level: "quick", max_findings: 100, constraints: true },
                              { level: "full", max_findings: 100, constraints: true }].freeze
 
@@ -1069,6 +1241,10 @@ INTEGRITY_FIXTURES = [
     runs: INTEGRITY_CONSTRAINT_RUNS },
   { name: "typmod_decimal_scales", damage: nil, types: INTEGRITY_DECIMAL_SCALE_TYPES,
     tables: INTEGRITY_DECIMAL_SCALE_TABLES, runs: INTEGRITY_CONSTRAINT_RUNS },
+  { name: "constraints_ext_clean", damage: nil, types: INTEGRITY_EXT_TYPES, page_size: 1024,
+    tables: integrity_ext_tables(broken: false), runs: INTEGRITY_CONSTRAINT_RUNS },
+  { name: "constraints_ext_broken", damage: nil, types: INTEGRITY_EXT_TYPES, page_size: 1024,
+    tables: integrity_ext_tables(broken: true), runs: INTEGRITY_CONSTRAINT_RUNS },
   { name: "text_pk_clean", damage: nil, table: INTEGRITY_TEXT_PK_TABLE },
   { name: "text_pk_rekeyed", damage: :text_pk_rekeyed, table: INTEGRITY_TEXT_PK_TABLE },
   { name: "leaf_prefix_short", damage: :leaf_prefix_short, table: INTEGRITY_TEXT_PK_TABLE },
@@ -1123,7 +1299,8 @@ def integrity_write_index_leaf(image, ps, page, keys)
 end
 
 def integrity_fixture_image(fx)
-  ps = 256
+  # 256-byte pages keep trees several pages deep; a fixture whose rows are too wide says otherwise.
+  ps = fx[:page_size] || 256
   image = build_image(fx[:types] || [], [], fx[:tables] || [fx[:table] || INTEGRITY_TABLE], ps,
                       views: fx[:views] || [])
   # A fixture with types is undamaged: its findings are in its stored values.

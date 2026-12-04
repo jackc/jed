@@ -183,7 +183,7 @@ on disk. A database file literally named `check` is reached as `jed ./check`.
 jed check [--quick] [--constraints] [--max-findings N] [--format text|json] [credential flags] DBFILE
 
   --quick              skip index ↔ table agreement (SQLite's quick_check)
-  --constraints        also re-check NOT NULL, typmods, CHECK, UNIQUE and foreign keys
+  --constraints        also re-check NOT NULL, typmods, domains, CHECK, UNIQUE, FK, EXCLUDE
   --max-findings N     stop after N findings (default 100; 0 = no limit)
   --format FORMAT      text (default) | json
 ```

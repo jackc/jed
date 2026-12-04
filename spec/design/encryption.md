@@ -385,7 +385,8 @@ for a purpose that outlives it: compaction, a backup, and a client's read of tho
 copy the owner unwrapped or wrote. A copy planted at rest under a running owner is then met only by
 the next open (`28P01`), and never copied into a backup or handed to a client. Two limits remain: an
 owner that promoted with a held key adopted its copy unchecked, and the owner does not *detect* the
-alteration — a live integrity-check finding for it is a follow-on (integrity-check.md §8).
+alteration by itself: an integrity check run on the owner reports it (`key_block_mismatch`,
+[integrity-check.md](integrity-check.md) §3.1).
 
 **Replication.** A credential change is an item in the stream, ordered after the commit it
 follows; the cursor is `(txid, key_generation)`. The replica applies it with the same

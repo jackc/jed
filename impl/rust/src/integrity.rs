@@ -22,14 +22,15 @@ use std::sync::Arc;
 
 use crate::cancel::CancellationToken;
 use crate::catalog::{
-    CheckConstraint, ColType, ForeignKeyConstraint, IndexDef, IndexKey, IndexKind, Table,
+    CheckConstraint, ColType, ExclusionConstraint, ForeignKeyConstraint, IndexDef, IndexKey,
+    IndexKind, Table,
 };
 use crate::collation::Collation;
 use crate::encoding::KeyOrder;
 use crate::error::{EngineError, Result};
 use crate::executor::{
-    Engine, IndexDeriveSkip, ResolvedIndex, ResolvedKey, Snapshot, Typmod, encode_pk_key,
-    fk_match_full_violated, fk_probe, key_body_len, store_value,
+    DomainPlan, Engine, ExclusionCheck, IndexDeriveSkip, ResolvedIndex, ResolvedKey, Snapshot,
+    Typmod, encode_pk_key, fk_match_full_violated, fk_probe, key_body_len, store_value,
 };
 use crate::format::{Cap, IntegrityFree, IntegrityGeneration, PageRef, TreeRead};
 use crate::gist::{DecodedBound, GistOpclass};
@@ -59,8 +60,9 @@ pub struct IntegrityCheckOptions {
     /// Stop after this many findings and set [`IntegrityReport::truncated`]; `0` means no limit.
     /// `100` by default.
     pub max_findings: u32,
-    /// Also re-check declared constraints against the stored rows — `NOT NULL`, column typmods,
-    /// `CHECK`, uniqueness, and foreign keys (§3.4) — as a stage after every table's trees.
+    /// Also re-check declared constraints against the stored rows — `NOT NULL` (composite fields'
+    /// included), column typmods, domains, `CHECK`, uniqueness, foreign keys, and `EXCLUDE` (§3.4) —
+    /// as a stage after every table's trees.
     /// Independent of `level`; `false` by default.
     pub constraints: bool,
     /// Cancels the check (`57014`) when cancelled; polled at every page and row.
@@ -363,6 +365,8 @@ impl Checker<'_> {
         for &(kind, page) in &generation.findings {
             let detail = if kind == kinds::META_INVALID {
                 format!("meta slot {page} no longer verifies")
+            } else if kind == kinds::KEY_BLOCK_MISMATCH {
+                format!("the key-block copy at page {page} is not the copy this owner holds")
             } else {
                 format!("page {page} no longer carries its manifest identity")
             };
@@ -1242,6 +1246,12 @@ impl Checker<'_> {
                 .iter()
                 .map(|f| (f.name.as_str(), 2, Named::ForeignKey(f))),
         );
+        named.extend(
+            table
+                .exclusions
+                .iter()
+                .map(|e| (e.name.as_str(), 3, Named::Exclusion(e))),
+        );
         named.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
         if !self.tables_ok.get(name).copied().unwrap_or(false) {
             self.skip(name, kinds::SKIP_TABLE_UNREADABLE);
@@ -1257,15 +1267,35 @@ impl Checker<'_> {
                 Named::Check(c) => self.check_check(&ctx, c)?,
                 Named::Unique(i) => self.check_unique(&ctx, i)?,
                 Named::ForeignKey(f) => self.check_foreign_key(&ctx, f)?,
+                Named::Exclusion(e) => self.check_exclusion(&ctx, e)?,
             }
         }
         Ok(())
     }
 
-    /// The column pass (§3.4): per row, per column in ordinal order, a NULL in a `NOT NULL` column,
-    /// or a value its column's write-time typmod coercion would reject or change.
+    /// The column pass (§3.4): per row, per column in ordinal order, the first of a NULL in a
+    /// `NOT NULL` column or composite field, a value its column's write-time typmod coercion would
+    /// reject or change, and a value its column's domain check plan rejects or fails on.
     fn check_columns(&mut self, ctx: &TableCtx<'_>) -> Step<()> {
         let table = ctx.table;
+        // Each column's domain plan, built before any row is read; a plan this environment cannot
+        // build is the column's skip (§3.5).
+        let mut plans: Vec<Option<Arc<DomainPlan>>> = Vec::with_capacity(table.columns.len());
+        for col in &table.columns {
+            let virt = col.generated.is_some() && col.generated_virtual;
+            plans.push(if virt {
+                None
+            } else {
+                match self.engine.domain_plan_for_check(col)? {
+                    Ok(plan) => plan,
+                    Err(skip) => {
+                        self.skip(&format!("{}.{}", table.name, col.name), skip_reason(skip));
+                        None
+                    }
+                }
+            });
+        }
+        let object = Some(table.name.as_str());
         self.for_each_row(ctx, &mut |c, key, row| {
             for (ci, col) in table.columns.iter().enumerate() {
                 // A virtual generated column's slot is never read (generated-columns.md §9).
@@ -1273,17 +1303,46 @@ impl Checker<'_> {
                     continue;
                 }
                 let v = &row[ci];
-                if matches!(v, Value::Null) {
-                    if col.not_null || col.primary_key {
-                        let detail = format!("column {} is NULL", col.name);
-                        let object = Some(table.name.as_str());
-                        c.add(kinds::NOT_NULL_VIOLATION, object, None, Some(key), detail)?;
-                    }
-                } else if !c.typmod_holds(col, &ctx.col_types[ci], v) {
+                let (kind, detail) = if matches!(v, Value::Null)
+                    && (col.not_null || col.primary_key)
+                {
+                    (
+                        kinds::NOT_NULL_VIOLATION,
+                        format!("column {} is NULL", col.name),
+                    )
+                } else if !value_not_null_holds(&ctx.col_types[ci], v) {
+                    let detail = format!("column {} holds NULL in a NOT NULL field", col.name);
+                    (kinds::NOT_NULL_VIOLATION, detail)
+                } else if !matches!(v, Value::Null) && !c.typmod_holds(col, &ctx.col_types[ci], v) {
                     let detail = format!("column {} does not fit its typmod", col.name);
-                    let object = Some(table.name.as_str());
-                    c.add(kinds::TYPMOD_VIOLATION, object, None, Some(key), detail)?;
-                }
+                    (kinds::TYPMOD_VIOLATION, detail)
+                } else if let Some(plan) = &plans[ci] {
+                    // Each value's checks have a write's scalar allowance, as one INSERT would.
+                    c.engine.session.scalar_bytes.set(0);
+                    match c.engine.apply_domain_plan_for_check(plan, v) {
+                        Ok(()) => continue,
+                        Err(e) if e.state == SqlState::QueryCanceled => {
+                            return Err(Halt::Error(e));
+                        }
+                        Err(e)
+                            if matches!(
+                                e.state,
+                                SqlState::NotNullViolation | SqlState::CheckViolation
+                            ) =>
+                        {
+                            let detail = format!("column {}: {}", col.name, e.message);
+                            (kinds::DOMAIN_VIOLATION, detail)
+                        }
+                        Err(e) => {
+                            let detail =
+                                format!("column {}: {}: {}", col.name, e.code(), e.message);
+                            (kinds::DOMAIN_CHECK_ERROR, detail)
+                        }
+                    }
+                } else {
+                    continue;
+                };
+                c.add(kind, object, None, Some(key), detail)?;
             }
             Ok(())
         })
@@ -1474,6 +1533,51 @@ impl Checker<'_> {
         })
     }
 
+    /// An `EXCLUDE` constraint (§3.4): each participating row probed through the backing index as
+    /// the write path probes a new row, reported when a conflicting row has a lesser storage key.
+    fn check_exclusion(&mut self, ctx: &TableCtx<'_>, exc: &ExclusionConstraint) -> Step<()> {
+        let Some(def) = ctx.table.indexes.iter().find(|i| i.name == exc.index) else {
+            return Ok(());
+        };
+        let rindex = match self.engine.resolve_index_for_check(ctx.table, def)? {
+            Ok(rindex) => rindex,
+            Err(skip) => {
+                self.skip(&exc.name, skip_reason(skip));
+                return Ok(());
+            }
+        };
+        if !self.index_clean.get(&def.name).copied().unwrap_or(false) {
+            self.skip(&exc.name, kinds::SKIP_INDEX_UNREADABLE);
+            return Ok(());
+        }
+        let chk = ExclusionCheck {
+            exc: exc.clone(),
+            rindex,
+        };
+        let object = Some(exc.name.as_str());
+        self.for_each_row(ctx, &mut |c, key, row| {
+            c.engine.session.scalar_bytes.set(0);
+            let probe =
+                c.engine
+                    .exclusion_key(&chk, &ctx.table.columns, &ctx.col_types, &ctx.colls, row);
+            let probe = match probe {
+                Ok(Some(probe)) => probe,
+                // A row that cannot conflict, or whose predicate raises, takes no part.
+                Ok(None) => return Ok(()),
+                Err(e) if e.state == SqlState::QueryCanceled => return Err(Halt::Error(e)),
+                Err(_) => return Ok(()),
+            };
+            let own: HashSet<&[u8]> = HashSet::from([key]);
+            match c.engine.exclusion_conflict_key(&chk, &probe, &own)? {
+                Some(other) if other.as_slice() < key => {
+                    let detail = "the row conflicts with a row of lesser storage key".to_string();
+                    c.add(kinds::EXCLUSION_VIOLATION, object, None, Some(key), detail)
+                }
+                _ => Ok(()),
+            }
+        })
+    }
+
     /// The free list (§3.3): its chain pages first, then each entry in list order.
     fn check_free_list(&mut self, free: &IntegrityFree, protected: &HashSet<u32>) -> Step<()> {
         let mut chain: Vec<PageRef> = Vec::new();
@@ -1618,6 +1722,7 @@ enum Named<'t> {
     Check(&'t CheckConstraint),
     Unique(&'t IndexDef),
     ForeignKey(&'t ForeignKeyConstraint),
+    Exclusion(&'t ExclusionConstraint),
 }
 
 fn skip_reason(skip: IndexDeriveSkip) -> &'static str {
@@ -1910,6 +2015,27 @@ mod tests {
         };
         assert_eq!(list("finding", "kind"), kinds::FINDING_KINDS);
         assert_eq!(list("skip", "reason"), kinds::SKIP_REASONS);
+    }
+}
+
+/// Whether a value of type `ct` holds no NULL in a composite field declared `NOT NULL`, descending
+/// into each field of a non-NULL composite and each element of a non-NULL array as the write path's
+/// store coercion does (§3.4).
+fn value_not_null_holds(ct: &ColType, v: &Value) -> bool {
+    match (ct, v) {
+        (ColType::Array(elem), Value::Array(a)) => {
+            a.elements.iter().all(|e| value_not_null_holds(elem, e))
+        }
+        (ColType::Composite { fields, .. }, Value::Composite(vals)) => {
+            fields.iter().zip(vals.iter()).all(|(f, fv)| {
+                if matches!(fv, Value::Null) {
+                    !f.not_null
+                } else {
+                    value_not_null_holds(&f.ty, fv)
+                }
+            })
+        }
+        _ => true,
     }
 }
 

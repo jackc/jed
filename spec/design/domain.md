@@ -296,8 +296,6 @@ corpus exercises them:
 - `RENAME TO` rewriting the stored expressions and view bodies that name the domain (§5).
 - `DROP … CASCADE` dropping the defaults, constraints, indexes, and columns whose stored expressions
   name the domain (§6), shared with every user-defined type ([composite.md](composite.md) §7).
-- The integrity check's `constraints` pass re-checking domain constraints against stored values
-  ([integrity-check.md](integrity-check.md) §8).
 - An array of a domain whose base is an array (§2), with nested arrays. (One whose base carries a
   type modifier landed with array element typmods, [array.md](array.md) §13.)
 - `jed_types` rows for domains (and enums), with a `kind`; today `jed_columns.type` and

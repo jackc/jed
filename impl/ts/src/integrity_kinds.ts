@@ -6,6 +6,8 @@ export const IntegrityKind = {
   metaInvalid: "meta_invalid",
   /** A page the generation's commit manifest lists, or a manifest-overflow page, no longer carries its recorded identity. */
   manifestPageMismatch: "manifest_page_mismatch",
+  /** An encrypted file's selected key-block copy (pages 2-3, selected as open selects) is not the copy the owning process holds: altered at rest under a live owner. page is the selected copy's page, or 2 when no copy can be selected. */
+  keyBlockMismatch: "key_block_mismatch",
   /** A catalog page fails verification or does not decode. */
   catalogPageCorrupt: "catalog_page_corrupt",
   /** The stored catalog is not the encoding of the snapshot's catalog. */
@@ -56,10 +58,14 @@ export const IntegrityKind = {
   indexEntryCountMismatch: "index_entry_count_mismatch",
   /** Deriving a row's index entry raised an error, where the write that stored it succeeded. */
   indexEntryError: "index_entry_error",
-  /** A NOT NULL column holds NULL. object is the table. */
+  /** A NOT NULL column holds NULL, or a non-NULL value holds NULL in a composite field declared NOT NULL (at any depth). object is the table. */
   notNullViolation: "not_null_violation",
   /** A value exceeds its column's typmod (varchar length, char(n) length, numeric precision or scale, temporal precision), including an array element (the array's element typmod) and a composite field (its field's typmod). object is the table. */
   typmodViolation: "typmod_violation",
+  /** A value fails its column's domain check plan: a NULL where the domain chain is NOT NULL, or a domain CHECK that is FALSE, on the value or an element or field of it. object is the table. */
+  domainViolation: "domain_violation",
+  /** A domain CHECK raises an error evaluating a stored value. object is the table. */
+  domainCheckError: "domain_check_error",
   /** A row does not satisfy a CHECK constraint. object is the constraint. */
   checkViolation: "check_violation",
   /** Evaluating a CHECK constraint on a row raised an error. object is the constraint. */
@@ -68,6 +74,8 @@ export const IntegrityKind = {
   uniqueViolation: "unique_violation",
   /** A referencing row's key has no referenced row. object is the constraint. */
   foreignKeyViolation: "foreign_key_violation",
+  /** A row conflicts under an EXCLUDE constraint with a row of lesser storage key (each conflicting pair reported once, at its later row). object is the constraint; key is the later row's storage key. */
+  exclusionViolation: "exclusion_violation",
 } as const;
 
 export type IntegrityKindName = (typeof IntegrityKind)[keyof typeof IntegrityKind];

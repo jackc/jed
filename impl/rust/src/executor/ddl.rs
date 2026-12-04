@@ -5776,6 +5776,43 @@ impl Engine {
     /// Evaluate a resolved `CHECK` over one stored row for the integrity check (§3.4), as the write
     /// path does ([`eval_checks`](Self::eval_checks)) but unmetered — maintenance evaluation, like
     /// [`index_entries`](Self::index_entries). The caller resets the scalar allowance per row.
+    /// The integrity check's domain check plan of a column (spec/design/integrity-check.md §3.4),
+    /// or the skip it takes when this environment cannot build the plan.
+    pub(crate) fn domain_plan_for_check(
+        &self,
+        col: &Column,
+    ) -> Result<std::result::Result<Option<std::sync::Arc<DomainPlan>>, IndexDeriveSkip>> {
+        match self.column_domain_plan(col) {
+            Ok(plan) => Ok(Ok(plan)),
+            Err(e) if e.state == SqlState::UnparsableStoredDefinition => {
+                Ok(Err(IndexDeriveSkip::Unparsable))
+            }
+            Err(e) if e.state == SqlState::UndefinedFunction => {
+                Ok(Err(IndexDeriveSkip::HostFunction))
+            }
+            Err(e) if e.state == SqlState::CollationVersionMismatch => {
+                Ok(Err(IndexDeriveSkip::LoadedData))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Apply a domain check plan to one stored value for the integrity check, unmetered as its
+    /// `CHECK` evaluation is.
+    pub(crate) fn apply_domain_plan_for_check(&self, plan: &DomainPlan, v: &Value) -> Result<()> {
+        let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let env = EvalEnv {
+            exec: self,
+            params: &[],
+            outer: &[],
+            rng: &rng,
+            ctes: CteCtx::empty(),
+            host_batch: None,
+        };
+        let mut m = self.session.scratch_meter();
+        self.apply_domain_plan(plan, v, &env, &mut m)
+    }
+
     pub(crate) fn eval_check_for_check(&self, check: &RExpr, row: &Row) -> Result<Value> {
         let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
         let env = EvalEnv {

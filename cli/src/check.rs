@@ -16,7 +16,7 @@ usage: jed check [OPTIONS] DBFILE
 Check DBFILE's pages, trees, free list and index agreement (spec/design/integrity-check.md).
 
   --quick              skip index agreement (SQLite's quick_check)
-  --constraints        also re-check NOT NULL, typmods, CHECK, UNIQUE and foreign keys
+  --constraints        also re-check NOT NULL, typmods, domains, CHECK, UNIQUE, FK, EXCLUDE
   --max-findings N     stop after N findings (default 100; 0 = no limit)
   --format FORMAT      text (default) | json
   --key-file PATH | --passphrase-file PATH | --passphrase

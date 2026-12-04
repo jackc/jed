@@ -356,7 +356,10 @@ const GOLDEN_SKIPS: &[(&str, &[(&str, &str)])] = &[
 /// table's trees, §4).
 const GOLDEN_CONSTRAINT_SKIPS: &[(&str, &[(&str, &str)])] = &[(
     "unparsable_definitions.jed",
-    &[("c_v_check", kinds::SKIP_UNPARSABLE_DEFINITION)],
+    &[
+        ("c_v_check", kinds::SKIP_UNPARSABLE_DEFINITION),
+        ("e_r_excl", kinds::SKIP_UNPARSABLE_DEFINITION),
+    ],
 )];
 
 /// Every golden that opens checks with no findings at both levels and at `full` with
@@ -791,16 +794,20 @@ fn constraint_skips(db: &Database) -> Vec<(String, &'static str)> {
         .collect()
 }
 
-/// A `CHECK` whose stored text this binary does not parse is skipped by the constraint stage, after
-/// every index skip (integrity-check.md §3.5, §4).
+/// A `CHECK` whose stored text this binary does not parse, and an exclusion whose backing index's
+/// predicate does not, are skipped by the constraint stage, after every index skip
+/// (integrity-check.md §3.5, §4).
 #[test]
 fn unparsable_check_is_skipped() {
     let image = std::fs::read(spec("fileformat/fixtures/unparsable_definitions.jed")).unwrap();
     let db = open_copy("unparsable_check.jed", &image, None).unwrap();
     let got = constraint_skips(&db);
     assert_eq!(
-        got.last(),
-        Some(&("c_v_check".to_string(), kinds::SKIP_UNPARSABLE_DEFINITION)),
+        got[got.len() - 2..],
+        [
+            ("c_v_check".to_string(), kinds::SKIP_UNPARSABLE_DEFINITION),
+            ("e_r_excl".to_string(), kinds::SKIP_UNPARSABLE_DEFINITION)
+        ],
         "{got:?}"
     );
     assert_eq!(got.iter().filter(|(o, _)| o == "c_v_check").count(), 1);
@@ -990,4 +997,115 @@ fn live_stamp_window() {
         "{:#?}",
         r.findings
     );
+}
+
+/// Every commit to an in-memory attachment advances its version (integrity-check.md §2), so a commit
+/// that lands between the check's pin and its capture is seen and the check pins again. The version
+/// is observable as the meta txid of the attachment's serialized image.
+#[test]
+fn in_memory_attachment_commits_advance_its_version() {
+    let db = Database::default();
+    db.attach("m", jed::AttachSource::memory(), false).unwrap();
+    let txid_of = |db: &Database| {
+        let image = db.serialize("m").unwrap();
+        u64::from_be_bytes(image[12..20].try_into().unwrap())
+    };
+    let before = txid_of(&db);
+    run(&db, "CREATE TABLE m.t (id i32 PRIMARY KEY, v i32)");
+    run(
+        &db,
+        "INSERT INTO m.t SELECT g, g FROM generate_series(1, 50) g",
+    );
+    run(&db, "UPDATE m.t SET v = v + 1 WHERE id % 2 = 0");
+    assert_eq!(txid_of(&db), before + 3);
+    let r = db
+        .integrity_check("m", &with_constraints(IntegrityLevel::Full, 0))
+        .unwrap();
+    assert!(r.ok(), "{:#?}", r.findings);
+    assert_eq!(r.rows, 50);
+    // A commit to main alone leaves the attachment's version where it was.
+    run(&db, "CREATE TABLE t (id i32 PRIMARY KEY)");
+    assert_eq!(txid_of(&db), before + 3);
+}
+
+const KEY_PAGE: usize = 4096;
+
+fn create_encrypted(path: &Path, key: [u8; 32]) -> Database {
+    Database::create(CreateOptions {
+        path: Some(path.to_path_buf()),
+        page_size: KEY_PAGE as u32,
+        skip_fsync: true,
+        credential: Some(Credential::Key(key)),
+        ..Default::default()
+    })
+    .expect("create encrypted db")
+}
+
+/// A key-block copy planted at rest under a running owner is `key_block_mismatch`
+/// (integrity-check.md §3.1); a credential change is not.
+#[test]
+fn key_block_altered_under_a_live_owner() {
+    let path = tmp("integrity_key_block.jed");
+    let db = create_encrypted(&path, [1; 32]);
+    populate(&db);
+    let check = |db: &Database| {
+        db.integrity_check("main", &IntegrityCheckOptions::default())
+            .unwrap()
+    };
+    assert!(check(&db).ok(), "{:#?}", check(&db).findings);
+    db.change_credential("main", Credential::Key([2; 32]), Default::default())
+        .unwrap();
+    assert!(check(&db).ok(), "{:#?}", check(&db).findings);
+
+    // Another file's key blocks: generation 1, and generation 3 after two changes.
+    let other_path = tmp("integrity_key_block_other.jed");
+    let other = create_encrypted(&other_path, [3; 32]);
+    let page = |image: &[u8], n: usize| image[n * KEY_PAGE..(n + 1) * KEY_PAGE].to_vec();
+    let gen1 = page(&std::fs::read(&other_path).unwrap(), 2);
+    for k in [4u8, 5] {
+        other
+            .change_credential("main", Credential::Key([k; 32]), Default::default())
+            .unwrap();
+    }
+    let gen3 = page(&std::fs::read(&other_path).unwrap(), 2);
+    other.close().unwrap();
+
+    let original = std::fs::read(&path).unwrap();
+    let findings = |p2: &[u8], p3: &[u8]| {
+        let mut image = original.clone();
+        image[2 * KEY_PAGE..3 * KEY_PAGE].copy_from_slice(p2);
+        image[3 * KEY_PAGE..4 * KEY_PAGE].copy_from_slice(p3);
+        std::fs::write(&path, &image).unwrap();
+        check(&db)
+            .findings
+            .iter()
+            .map(|f| (f.kind, f.page))
+            .collect::<Vec<_>>()
+    };
+    let held = page(&original, 2);
+    // Both copies replaced: the selected copy (page 2 on a tie) is not the held one.
+    assert_eq!(
+        findings(&gen1, &gen1),
+        [(kinds::KEY_BLOCK_MISMATCH, Some(2))]
+    );
+    // A newer valid copy at page 3 is the one open would select.
+    assert_eq!(
+        findings(&held, &gen3),
+        [(kinds::KEY_BLOCK_MISMATCH, Some(3))]
+    );
+    // Two copies of one generation that differ: no copy can be selected.
+    let mut twin = held.clone();
+    twin[40] ^= 1; // inside the KDF salt
+    let crc = crc32(twin[..124].iter().copied());
+    twin[124..128].copy_from_slice(&crc.to_be_bytes());
+    assert_eq!(
+        findings(&held, &twin),
+        [(kinds::KEY_BLOCK_MISMATCH, Some(2))]
+    );
+    // An older or damaged unselected copy is no finding: the held copy is still selected.
+    let mut damaged = held.clone();
+    damaged[0] ^= 1;
+    assert_eq!(findings(&held, &damaged), []);
+    std::fs::write(&path, &original).unwrap();
+    assert!(check(&db).ok());
 }

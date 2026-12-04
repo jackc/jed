@@ -21,6 +21,10 @@ const (
 	// IntegrityManifestPageMismatch means a page the generation's commit manifest lists, or a
 	// manifest-overflow page, no longer carries its recorded identity.
 	IntegrityManifestPageMismatch IntegrityKind = "manifest_page_mismatch"
+	// IntegrityKeyBlockMismatch means an encrypted file's selected key-block copy (pages 2-3,
+	// selected as open selects) is not the copy the owning process holds: altered at rest under a
+	// live owner. Page is the selected copy's page, or 2 when no copy can be selected.
+	IntegrityKeyBlockMismatch IntegrityKind = "key_block_mismatch"
 	// IntegrityCatalogPageCorrupt means a catalog page fails verification or does not decode.
 	IntegrityCatalogPageCorrupt IntegrityKind = "catalog_page_corrupt"
 	// IntegrityCatalogMismatch means the stored catalog is not the encoding of the snapshot's
@@ -93,12 +97,20 @@ const (
 	// IntegrityIndexEntryError means deriving a row's index entry raised an error, where the write
 	// that stored it succeeded.
 	IntegrityIndexEntryError IntegrityKind = "index_entry_error"
-	// IntegrityNotNullViolation means a NOT NULL column holds NULL. Object is the table.
+	// IntegrityNotNullViolation means a NOT NULL column holds NULL, or a non-NULL value holds NULL
+	// in a composite field declared NOT NULL (at any depth). Object is the table.
 	IntegrityNotNullViolation IntegrityKind = "not_null_violation"
 	// IntegrityTypmodViolation means a value exceeds its column's typmod (varchar length, char(n)
 	// length, numeric precision or scale, temporal precision), including an array element (the
 	// array's element typmod) and a composite field (its field's typmod). Object is the table.
 	IntegrityTypmodViolation IntegrityKind = "typmod_violation"
+	// IntegrityDomainViolation means a value fails its column's domain check plan: a NULL where the
+	// domain chain is NOT NULL, or a domain CHECK that is FALSE, on the value or an element or
+	// field of it. Object is the table.
+	IntegrityDomainViolation IntegrityKind = "domain_violation"
+	// IntegrityDomainCheckError means a domain CHECK raises an error evaluating a stored value.
+	// Object is the table.
+	IntegrityDomainCheckError IntegrityKind = "domain_check_error"
 	// IntegrityCheckViolation means a row does not satisfy a CHECK constraint. Object is the
 	// constraint.
 	IntegrityCheckViolation IntegrityKind = "check_violation"
@@ -111,6 +123,10 @@ const (
 	// IntegrityForeignKeyViolation means a referencing row's key has no referenced row. Object is
 	// the constraint.
 	IntegrityForeignKeyViolation IntegrityKind = "foreign_key_violation"
+	// IntegrityExclusionViolation means a row conflicts under an EXCLUDE constraint with a row of
+	// lesser storage key (each conflicting pair reported once, at its later row). Object is the
+	// constraint; Key is the later row's storage key.
+	IntegrityExclusionViolation IntegrityKind = "exclusion_violation"
 )
 
 // The integrity-check skip reasons.
@@ -136,6 +152,7 @@ const (
 var integrityFindingKinds = []IntegrityKind{
 	IntegrityMetaInvalid,
 	IntegrityManifestPageMismatch,
+	IntegrityKeyBlockMismatch,
 	IntegrityCatalogPageCorrupt,
 	IntegrityCatalogMismatch,
 	IntegritySequenceOutOfRange,
@@ -163,10 +180,13 @@ var integrityFindingKinds = []IntegrityKind{
 	IntegrityIndexEntryError,
 	IntegrityNotNullViolation,
 	IntegrityTypmodViolation,
+	IntegrityDomainViolation,
+	IntegrityDomainCheckError,
 	IntegrityCheckViolation,
 	IntegrityCheckError,
 	IntegrityUniqueViolation,
 	IntegrityForeignKeyViolation,
+	IntegrityExclusionViolation,
 }
 
 // integritySkipReasons lists every skip reason, in registry order.

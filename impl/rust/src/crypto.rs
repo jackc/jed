@@ -488,6 +488,24 @@ fn select_key_block<'a>(page2: &'a [u8], page3: &'a [u8]) -> Result<&'a [u8]> {
     }
 }
 
+/// The integrity check's key-block audit (spec/design/integrity-check.md §3.1): `None` when the
+/// copy open would select from `page2` and `page3` is `held`, the copy the owner holds; else the
+/// page to report — the selected copy's, or 2 when no copy can be selected.
+pub(crate) fn key_block_mismatch(page2: &[u8], page3: &[u8], held: &[u8]) -> Option<u32> {
+    let Ok(selected) = select_key_block(page2, page3) else {
+        return Some(2);
+    };
+    if selected == held {
+        return None;
+    }
+    let from_page3 = match (parse_key_block(page2), parse_key_block(page3)) {
+        (None, Some(_)) => true,
+        (Some((_, ga)), Some((_, gb))) => gb > ga,
+        _ => false,
+    };
+    Some(if from_page3 { 3 } else { 2 })
+}
+
 /// The selected key-block copy of `page2` and `page3` as a whole page — what a backup writes to
 /// both pages (encrypted.md §13).
 pub(crate) fn selected_key_page(page2: &[u8], page3: &[u8]) -> Result<Vec<u8>> {

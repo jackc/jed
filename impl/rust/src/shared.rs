@@ -597,8 +597,27 @@ impl Storage {
         )>,
     > {
         if self.path.is_some() {
-            let found = crate::format::integrity_generation(&self.paging, txid)?;
-            return Ok(found.map(|g| (g, Arc::clone(&self.paging))));
+            let Some(mut generation) = crate::format::integrity_generation(&self.paging, txid)?
+            else {
+                return Ok(None);
+            };
+            // The key block (integrity-check.md §3.1), on the owner only: a page client's reads of
+            // pages 2–3 are answered with the owner's held copy. A credential change writes both
+            // pages under this storage lock, so the pair read here is before or after it.
+            if let Some(codec) = self.paging.codec() {
+                let mut pager = self.paging.pager();
+                if !pager.trusts_meta() {
+                    let (page2, page3) = (pager.read_block(2)?, pager.read_block(3)?);
+                    if let Some(page) =
+                        crate::crypto::key_block_mismatch(&page2, &page3, &codec.key_block())
+                    {
+                        generation
+                            .findings
+                            .push((crate::integrity_kinds::KEY_BLOCK_MISMATCH, page));
+                    }
+                }
+            }
+            return Ok(Some((generation, Arc::clone(&self.paging))));
         }
         // In memory (integrity-check.md §2): the catalog root, high-water and free list are the
         // handle's, and there is no live count or manifest to check. They must be the pinned
@@ -2692,6 +2711,10 @@ impl Shared {
                 att_storage.commit_durable(snap, can_reclaim, can_reclaim, Some(&budget))?;
                 snap.demote_clean_leaves(); // post-commit residency flip (bplus-reshape.md B4)
             } else {
+                // Every commit advances an in-memory attachment's version as a file attachment's,
+                // so the integrity check can tell a commit that raced its capture
+                // (spec/design/integrity-check.md §2).
+                snap.txid = base_txid + 1;
                 let budget = prev.as_deref().map(|prev| BudgetCtx {
                     name,
                     prev,

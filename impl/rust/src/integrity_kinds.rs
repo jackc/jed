@@ -6,6 +6,8 @@
 pub const META_INVALID: &str = "meta_invalid";
 /// A page the generation's commit manifest lists, or a manifest-overflow page, no longer carries its recorded identity.
 pub const MANIFEST_PAGE_MISMATCH: &str = "manifest_page_mismatch";
+/// An encrypted file's selected key-block copy (pages 2-3, selected as open selects) is not the copy the owning process holds: altered at rest under a live owner. page is the selected copy's page, or 2 when no copy can be selected.
+pub const KEY_BLOCK_MISMATCH: &str = "key_block_mismatch";
 /// A catalog page fails verification or does not decode.
 pub const CATALOG_PAGE_CORRUPT: &str = "catalog_page_corrupt";
 /// The stored catalog is not the encoding of the snapshot's catalog.
@@ -56,10 +58,14 @@ pub const INDEX_ENTRY_MISSING: &str = "index_entry_missing";
 pub const INDEX_ENTRY_COUNT_MISMATCH: &str = "index_entry_count_mismatch";
 /// Deriving a row's index entry raised an error, where the write that stored it succeeded.
 pub const INDEX_ENTRY_ERROR: &str = "index_entry_error";
-/// A NOT NULL column holds NULL. object is the table.
+/// A NOT NULL column holds NULL, or a non-NULL value holds NULL in a composite field declared NOT NULL (at any depth). object is the table.
 pub const NOT_NULL_VIOLATION: &str = "not_null_violation";
 /// A value exceeds its column's typmod (varchar length, char(n) length, numeric precision or scale, temporal precision), including an array element (the array's element typmod) and a composite field (its field's typmod). object is the table.
 pub const TYPMOD_VIOLATION: &str = "typmod_violation";
+/// A value fails its column's domain check plan: a NULL where the domain chain is NOT NULL, or a domain CHECK that is FALSE, on the value or an element or field of it. object is the table.
+pub const DOMAIN_VIOLATION: &str = "domain_violation";
+/// A domain CHECK raises an error evaluating a stored value. object is the table.
+pub const DOMAIN_CHECK_ERROR: &str = "domain_check_error";
 /// A row does not satisfy a CHECK constraint. object is the constraint.
 pub const CHECK_VIOLATION: &str = "check_violation";
 /// Evaluating a CHECK constraint on a row raised an error. object is the constraint.
@@ -68,11 +74,14 @@ pub const CHECK_ERROR: &str = "check_error";
 pub const UNIQUE_VIOLATION: &str = "unique_violation";
 /// A referencing row's key has no referenced row. object is the constraint.
 pub const FOREIGN_KEY_VIOLATION: &str = "foreign_key_violation";
+/// A row conflicts under an EXCLUDE constraint with a row of lesser storage key (each conflicting pair reported once, at its later row). object is the constraint; key is the later row's storage key.
+pub const EXCLUSION_VIOLATION: &str = "exclusion_violation";
 
 /// Every finding kind, in registry order.
 pub const FINDING_KINDS: &[&str] = &[
     META_INVALID,
     MANIFEST_PAGE_MISMATCH,
+    KEY_BLOCK_MISMATCH,
     CATALOG_PAGE_CORRUPT,
     CATALOG_MISMATCH,
     SEQUENCE_OUT_OF_RANGE,
@@ -100,10 +109,13 @@ pub const FINDING_KINDS: &[&str] = &[
     INDEX_ENTRY_ERROR,
     NOT_NULL_VIOLATION,
     TYPMOD_VIOLATION,
+    DOMAIN_VIOLATION,
+    DOMAIN_CHECK_ERROR,
     CHECK_VIOLATION,
     CHECK_ERROR,
     UNIQUE_VIOLATION,
     FOREIGN_KEY_VIOLATION,
+    EXCLUSION_VIOLATION,
 ];
 
 /// The object's stored text does not parse in this binary (XX003).

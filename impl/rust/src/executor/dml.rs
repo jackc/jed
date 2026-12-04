@@ -2845,7 +2845,27 @@ impl Engine {
         key: &ExclusionKey,
         rewritten: &HashSet<&[u8]>,
     ) -> Result<Option<Row>> {
-        let hit: Option<Vec<u8>> = match key {
+        let Some(hit) = self.exclusion_conflict_key(chk, key, rewritten)? else {
+            return Ok(None);
+        };
+        // A matched entry always names a stored row; one that does not is a corrupt index.
+        let row = self.store(table).get(&hit)?.ok_or_else(|| {
+            EngineError::data_corrupted("an exclusion index entry references a stored row")
+        })?;
+        Ok(Some(row))
+    }
+
+    /// The least storage key of a stored row outside `rewritten` that a participating row with
+    /// probe key `key` conflicts with under one exclusion constraint (gist.md §7), found through
+    /// the backing index as the write path probes it. The integrity check passes the row's own
+    /// storage key as `rewritten` (spec/design/integrity-check.md §3.4).
+    pub(crate) fn exclusion_conflict_key(
+        &self,
+        chk: &ExclusionCheck,
+        key: &ExclusionKey,
+        rewritten: &HashSet<&[u8]>,
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(match key {
             ExclusionKey::Btree(prefix) => {
                 // Entries sharing the prefix sit adjacent in storage-key order (indexes.md §8).
                 let istore = self.index_store(&chk.rindex.name);
@@ -2864,15 +2884,7 @@ impl Engine {
                         .min()
                 })
             }
-        };
-        let Some(hit) = hit else {
-            return Ok(None);
-        };
-        // A matched entry always names a stored row; one that does not is a corrupt index.
-        let row = self.store(table).get(&hit)?.ok_or_else(|| {
-            EngineError::data_corrupted("an exclusion index entry references a stored row")
-        })?;
-        Ok(Some(row))
+        })
     }
 
     /// Whether a proposed `ON CONFLICT DO NOTHING` row conflicts under one exclusion constraint with

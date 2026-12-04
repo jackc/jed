@@ -33,6 +33,13 @@ fresh = false
 description = "A page the generation's commit manifest lists, or a manifest-overflow page, no longer carries its recorded identity."
 
 [[finding]]
+kind = "key_block_mismatch"
+check = "generation"
+fields = ["page"]
+fresh = false
+description = "An encrypted file's selected key-block copy (pages 2-3, selected as open selects) is not the copy the owning process holds: altered at rest under a live owner. page is the selected copy's page, or 2 when no copy can be selected."
+
+[[finding]]
 kind = "catalog_page_corrupt"
 check = "generation"
 fields = ["page"]
@@ -220,7 +227,7 @@ kind = "not_null_violation"
 check = "constraints"
 fields = ["object", "key"]
 fresh = true
-description = "A NOT NULL column holds NULL. object is the table."
+description = "A NOT NULL column holds NULL, or a non-NULL value holds NULL in a composite field declared NOT NULL (at any depth). object is the table."
 
 [[finding]]
 kind = "typmod_violation"
@@ -228,6 +235,20 @@ check = "constraints"
 fields = ["object", "key"]
 fresh = true
 description = "A value exceeds its column's typmod (varchar length, char(n) length, numeric precision or scale, temporal precision), including an array element (the array's element typmod) and a composite field (its field's typmod). object is the table."
+
+[[finding]]
+kind = "domain_violation"
+check = "constraints"
+fields = ["object", "key"]
+fresh = true
+description = "A value fails its column's domain check plan: a NULL where the domain chain is NOT NULL, or a domain CHECK that is FALSE, on the value or an element or field of it. object is the table."
+
+[[finding]]
+kind = "domain_check_error"
+check = "constraints"
+fields = ["object", "key"]
+fresh = true
+description = "A domain CHECK raises an error evaluating a stored value. object is the table."
 
 [[finding]]
 kind = "check_violation"
@@ -256,6 +277,13 @@ check = "constraints"
 fields = ["object", "key"]
 fresh = true
 description = "A referencing row's key has no referenced row. object is the constraint."
+
+[[finding]]
+kind = "exclusion_violation"
+check = "constraints"
+fields = ["object", "key"]
+fresh = true
+description = "A row conflicts under an EXCLUDE constraint with a row of lesser storage key (each conflicting pair reported once, at its later row). object is the constraint; key is the later row's storage key."
 
 # --- skip reasons (§3.5) -----------------------------------------------------
 

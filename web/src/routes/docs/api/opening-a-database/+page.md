@@ -235,8 +235,11 @@ primary key, row counts, GiST bounding boxes, the free list, and the live page c
 exactly the entries its table's rows produce; `quick` skips that. An index the check cannot evaluate
 (its definition names a host function this environment does not register, or time-zone or collation
 data that is not loaded) is listed under `skipped` rather than reported as damage. Set `constraints`
-(`constraints: true` / `Constraints: true` / `{ constraints: true }`) to also re-check the stored rows against `NOT NULL`, column typmods (`varchar(n)`, `decimal(p,s)`,
-timestamp precision), `CHECK`, `UNIQUE` and foreign keys, which a file jed wrote always satisfies.
+(`constraints: true` / `Constraints: true` / `{ constraints: true }`) to also re-check the stored rows against `NOT NULL` (including composite fields
+declared `NOT NULL`), column typmods (`varchar(n)`, `decimal(p,s)`, timestamp precision), domain
+`NOT NULL` and `CHECK` constraints, `CHECK`, `UNIQUE`, foreign keys and `EXCLUDE` constraints, which
+a file jed wrote always satisfies. On an encrypted file, the process that owns it also reports a
+key block replaced on disk while it runs (`key_block_mismatch`).
 The check reads a snapshot like any reader, so it never blocks writers, and it never writes.
 
 It returns a report rather than failing: a list of findings, each with a stable `kind` (such as

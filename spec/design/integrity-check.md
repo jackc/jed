@@ -3,7 +3,9 @@
 > A host-API operation that checks one database's storage on a live handle and returns structured
 > findings: SQLite's `PRAGMA integrity_check` / `quick_check`, and the job PostgreSQL's `amcheck`
 > (`bt_index_check … heapallindexed`) does for its B-trees. **Status: slices I1 (the reference and
-> fixtures), I2 (the cores) and I3 (every index kind), I4 (constraints) and I5 (`jed check`) landed.** The invariants first existed as test-only
+> fixtures), I2 (the cores) and I3 (every index kind), I4 (constraints) and I5 (`jed check`) landed,
+> and I6 (exclusion, domain and composite-field constraints, the key block, in-memory attachment
+> versions).** The invariants first existed as test-only
 > checkers in each core's simulation runner and in `spec/fileformat/verify.rb --check-image`
 > ([simulation-testing.md](simulation-testing.md) §8.3); this doc moves them into the engine, extends
 > them where they stop short, and fixes the result as a cross-core contract.
@@ -50,7 +52,10 @@ Both backings are supported: a file, and an in-memory database or attachment (it
 `MemoryBlockStore` has the same pages, so the same walk applies; corruption there means an engine bug,
 which is worth finding). An in-memory store persists no live count, manifest, or free list, so the
 check takes the catalog root, high-water, and free list from the handle's memory, and
-`live_count_mismatch` and the manifest checks do not apply. `temp` is session-local and not a target.
+`live_count_mismatch` and the manifest checks do not apply. Those must be the pinned version's, so
+every commit to an in-memory database or attachment advances its version (an attachment's is its
+own: one more than its last, as a file attachment's is): a commit that lands between the check's pin
+and its capture is seen, and the check pins again. `temp` is session-local and not a target.
 
 **Options** (each core's idiomatic struct; the defaults are the zero/omitted values where the
 language allows):
@@ -132,6 +137,18 @@ the generation that snapshot reads:
   B+tree: every node of it verifies, every entry decodes, and the stored entries equal the encoding
   of the snapshot's catalog entry for entry (`catalog_mismatch` otherwise). A damaged node of it is
   `catalog_page_corrupt`, as a damaged chain page is, not `page_corrupt`.
+- **Key block** (an encrypted file, checked by the process that owns it). The check reads pages 2–3
+  from the device under the lock a credential change holds while it writes them, selects a copy as
+  open does ([encryption.md](encryption.md) §5: the valid copy with the greater generation), and
+  reports `key_block_mismatch` when the selected copy is not the copy the owner holds: a copy altered
+  at rest under the running owner, which only the next open would otherwise meet
+  ([encryption.md](encryption.md) §8). Its `page` is the selected copy's page, or 2 when no copy can
+  be selected (no valid copy, or two valid copies of one generation that differ: the next open fails
+  `XX001`). A credential change writes both pages and adopts its new copy before it releases that
+  lock, so the check sees the pair before or after a change, never inside one; a change that failed
+  partway has already left the handle to be reopened (encryption.md §5). A page client does not run
+  this check: the owner answers its reads of pages 2–3 with the held copy. The finding comes after
+  the generation's meta and manifest findings and before the catalog's.
 - **Sequences.** Each sequence's current value lies within its bounds ([sequences.md](sequences.md)).
 
 ### 3.2 Trees and pages (both levels)
@@ -245,8 +262,27 @@ which a valid file always satisfies. It runs as its own stage after every table'
 foreign key knows whether the table it references was readable. Per table, in this order:
 
 1. **The column pass** (object: the table). For each row in storage-key order, each column in
-   ordinal order: a `NOT NULL` column (primary-key columns included) holding NULL is
-   `not_null_violation`; otherwise a non-NULL value of a column with a typmod is `typmod_violation`
+   ordinal order, at most one finding per column value, the first of these that applies:
+   - `not_null_violation`: a `NOT NULL` column (primary-key columns included) holds NULL, or a
+     non-NULL value holds NULL in a composite field declared `NOT NULL` — at any depth, descending
+     as the write path's store coercion does: into each field of a non-NULL composite and each
+     element of a non-NULL array ([composite.md](composite.md) §3). A NULL composite is not
+     descended into;
+   - `typmod_violation`, below;
+   - `domain_violation`: the value fails the check plan of the column's domain use
+     ([domain.md](domain.md) §3), applied as at write time: a NULL where a level of the domain chain
+     is `NOT NULL`, or a domain `CHECK` that is FALSE, on the value or (through the plan) on an
+     element or field of it;
+   - `domain_check_error`: a domain `CHECK` raises.
+
+   A column whose domain plan cannot be built in this environment records one skip whose object is
+   `table.column` (`unparsable_definition` for a domain check the binary cannot parse,
+   `missing_host_function`, `missing_loaded_data` for a collation the check needs), at the start of
+   its table's column pass in column ordinal order; that column's domain checks are not evaluated,
+   and its `NOT NULL` and typmod still are. Each value's domain checks have a write's
+   `max_scalar_bytes` allowance.
+
+   A non-NULL value of a column with a typmod is `typmod_violation`
    when the column's write-time typmod coercion would raise or change its stored bytes. The typmods
    are `varchar(n)` (more than `n` characters, trailing spaces past `n` included, since the coercion
    would cut them), `char(n)` (other than exactly `n` characters — the coercion pads or cuts to `n`,
@@ -259,10 +295,10 @@ foreign key knows whether the table it references was readable. Per table, in th
    descends into containers: each non-NULL element of an array column is checked against the
    array's element typmod ([array.md](array.md) §13), and each non-NULL field of a composite value
    against its field's typmod (an array field's elements, a nested composite's fields, likewise).
-   One finding per column value, however many elements or fields are out of range. A NULL field of
-   a `NOT NULL` composite field is not reported (§8). A **virtual generated column** is skipped: its
-   slot is never read ([generated-columns.md §9](generated-columns.md)).
-2. **Named constraints, in name byte order**, ties by kind in the order below:
+   One finding per column value, however many elements or fields are out of range. A **virtual
+   generated column** is skipped: its slot is never read
+   ([generated-columns.md §9](generated-columns.md)).
+2. **Named constraints, in name byte order**, ties by kind in the order below (`CHECK`, uniqueness, `FOREIGN KEY`, `EXCLUDE`):
    - **`CHECK`** (object: the constraint). Each row in storage-key order is evaluated as at write time
      ([constraints.md](constraints.md) §4): FALSE is `check_violation`, an error `check_error`; TRUE
      and NULL pass. A virtual generated column the check reads is its expression over the row.
@@ -281,7 +317,14 @@ foreign key knows whether the table it references was readable. Per table, in th
      prefix lookup in the first unique index, in name order, whose key columns are exactly that set.
      Not found, or a key that cannot be converted, is `foreign_key_violation` keyed by the
      referencing row.
-3. Exclusion constraints are a follow-on (§8).
+   - **`EXCLUDE`** (object: the constraint; [gist.md](gist.md) §7). Each row in storage-key order
+     that participates — its partial predicate (§7.1) TRUE, no excluded element NULL, no `&&`
+     element the empty range — is probed through the backing index exactly as the write path
+     probes a new row: the GiST conjunction query, or a btree exclusion's key prefix (§7.2). The
+     row is `exclusion_violation`, keyed by its own storage key, when the least storage key of a
+     conflicting row other than itself is less than its own, so each conflicting pair is reported
+     once, at its later row. A row whose predicate raises takes no part (under `full` it is the
+     backing index's `index_entry_error`).
 
 Skips, each decided before rows are read (§3.5), with one exception to §3.5's order: a table whose
 tree was unreadable records `table_unreadable` for each of its constraint objects (the table itself
@@ -296,7 +339,10 @@ for the column pass) and nothing else. Otherwise:
 - a foreign key records `missing_loaded_data` when a referenced column's collation is not loaded or
   is skewed (its probe would encode under the wrong collation), then `table_unreadable` when the
   referenced table's tree was unreadable, then `index_unreadable` when the referenced unique index's
-  walk reported a finding.
+  walk reported a finding;
+- an exclusion constraint takes its backing index's definition skip (§3.5: its predicate and its
+  key columns' collations), then records `index_unreadable` when the backing index's walk reported a
+  finding.
 
 A uniqueness pass that meets an entry it cannot split (possible only in an index whose walk was
 clean but whose bytes are not an entry) compares nothing across it.
@@ -331,11 +377,11 @@ on a freshly opened handle (`fresh`), and a description. The kinds, by check:
 
 | check | kinds |
 |---|---|
-| generation | `meta_invalid`, `manifest_page_mismatch`, `catalog_page_corrupt`, `catalog_mismatch`, `sequence_out_of_range` |
+| generation | `meta_invalid`, `manifest_page_mismatch`, `key_block_mismatch`, `catalog_page_corrupt`, `catalog_mismatch`, `sequence_out_of_range` |
 | trees and pages | `page_out_of_range`, `page_reached_twice`, `page_corrupt`, `page_type_wrong`, `tree_depth_uneven`, `keys_unordered`, `separator_violation`, `leaf_not_canonical`, `row_key_not_primary_key`, `value_undecodable`, `overflow_chain_corrupt`, `row_count_mismatch`, `gist_bounds_violation` |
 | space accounting | `live_count_mismatch`, `free_list_corrupt`, `free_page_out_of_range`, `free_page_duplicate`, `free_page_live`, `free_page_manifest_dependency` |
 | index agreement | `index_entry_missing`, `index_entry_count_mismatch`, `index_entry_error` |
-| constraints | `not_null_violation`, `typmod_violation`, `check_violation`, `check_error`, `unique_violation`, `foreign_key_violation` |
+| constraints | `not_null_violation`, `typmod_violation`, `domain_violation`, `domain_check_error`, `check_violation`, `check_error`, `unique_violation`, `foreign_key_violation`, `exclusion_violation` |
 
 A `fresh = false` kind needs damage that happened after the handle opened: on a fresh open the same
 damage fails `open` with `XX001` (the meta, manifest, catalog, and free list are all read and
@@ -473,7 +519,13 @@ The check is host API, so it is not in the SQL corpus. Its contract is tested wi
   from rows that break every constraint kind (a file the engine never writes, its indexes consistent
   with its rows), one whose parent leaf fails its checksum (`table_unreadable` for the parent's
   constraints and the foreign keys into it), and one whose unique index is misordered
-  (`index_unreadable` for its uniqueness and the foreign key through it). The
+  (`index_unreadable` for its uniqueness and the foreign key through it). I6 adds two more,
+  run with `constraints`: `constraints_ext_clean` and `constraints_ext_broken`, over a table with a
+  GiST exclusion (`room WITH =, span WITH &&`), a partial one, and a btree one; a composite column
+  with a `NOT NULL` field, plain and in an array; and columns over a `NOT NULL` domain, a domain
+  with a `CHECK`, a domain over that domain, an array of a domain and a composite with a domain
+  field. The broken file holds overlapping and equal-keyed rows (participating and not), NULL
+  `NOT NULL` fields at both depths, and values every domain rejects. The
   `.json` holds the expected report (§2 minus `detail`) for `quick` and `full`, and for one fixture a
   truncated run.
   Every core must reproduce each exactly when it opens the fixture as a file (an in-memory copy has
@@ -492,7 +544,9 @@ The check is host API, so it is not in the SQL corpus. Its contract is tested wi
   step's oracle gains "the check reports a finding naming the flipped page, or the flip was harmless".
   The live checker stays as it is.
 - **Per-core unit tests** for the host surface only: `42704`, cancellation, `max_findings`
-  truncation, and running beside an open writer.
+  truncation, running beside an open writer, an in-memory attachment committed to between pin and
+  capture, and `key_block_mismatch` (a copy planted at rest under an open owner, and none after a
+  credential change).
 
 ## 7. CLI
 
@@ -512,21 +566,10 @@ this file sound?". Attachments are checked by opening them directly. The output 
 
 ## 8. Follow-ons
 
-- exclusion-constraint re-checking (GiST probe per row);
-- composite fields' `NOT NULL`;
-- domain constraints ([domain.md](domain.md)): a domain-typed column's (or field's or element's)
-  `NOT NULL` and `CHECK`s, which the `constraints` pass does not re-check today;
 - a metered SQL form, if a use appears;
 - checking all attached databases in one call (today the host loops);
-- an in-memory attachment's version does not advance per commit, so a commit to one racing its check
-  cannot be detected and may produce spurious findings; giving those commits distinct versions in
-  every core closes it (in-memory main and file databases already retry);
 - an offline mode that checks every recoverable generation, not only the one recovery selects
   (`verify.rb --check-image` covers that for diagnosis);
-- an encrypted database's key block on a live owner: a finding when the selected copy at pages 2–3 is
-  not the copy the owner holds (a copy altered at rest; [encryption.md](encryption.md) §8). It is a
-  live-handle finding with no damaged fixture, and must accept a credential change in progress (the
-  held copy or the change's new one).
 
 ## 9. Slices
 
@@ -537,5 +580,6 @@ this file sound?". Attachments are checked by opening them directly. The output 
 | **I3** ✅ | `full` for every other index kind (expression, partial, GIN, GiST) and GiST bounds, in the cores and the reference, with fixtures |
 | **I4** ✅ | `constraints` option, in the cores and the reference (`CHECK` within its expression subset), with fixtures |
 | **I5** ✅ | `jed check` in the CLI and cli.md; `/web` docs |
+| **I6** ✅ | `EXCLUDE`, domain and composite-field `NOT NULL` re-checks in the `constraints` pass, in the cores and the reference, with fixtures; the live key-block finding; distinct versions for an in-memory attachment's commits |
 
 I2 is the largest, and I3–I5 each depend only on it, so they can run in parallel once it lands.
