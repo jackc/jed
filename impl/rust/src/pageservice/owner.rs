@@ -523,6 +523,21 @@ struct NoticeQueue {
     stopped: bool,
 }
 
+/// Append `notice` to a watcher's queue; past [`MAX_QUEUED_COMMIT_NOTICES`], fold the queue into
+/// one notice for its newest commit with an unknown table set (README.md §3.8).
+fn push_notice(queued: &mut VecDeque<CommitNotice>, notice: CommitNotice) {
+    queued.push_back(notice);
+    if queued.len() > MAX_QUEUED_COMMIT_NOTICES {
+        let newest = queued.back().map_or(0, |n| n.txid);
+        queued.clear();
+        queued.push_back(CommitNotice {
+            txid: newest,
+            flags: COMMIT_FLAG_SCHEMA_CHANGED | COMMIT_FLAG_TABLES_UNKNOWN,
+            tables: Vec::new(),
+        });
+    }
+}
+
 /// One client connection on the owner side.
 pub(crate) struct ServerConn {
     id: u64,
@@ -587,17 +602,14 @@ impl ServerConn {
     /// Queue a commit notice; past the backlog limit, fold the queue into one notice for its newest
     /// commit with an unknown table set (README.md §3.8).
     fn queue_notice(&self, notice: CommitNotice) {
-        let mut q = self.notices.lock().expect("notice queue lock poisoned");
-        q.queued.push_back(notice);
-        if q.queued.len() > MAX_QUEUED_COMMIT_NOTICES {
-            let newest = q.queued.back().map_or(0, |n| n.txid);
-            q.queued.clear();
-            q.queued.push_back(CommitNotice {
-                txid: newest,
-                flags: COMMIT_FLAG_SCHEMA_CHANGED | COMMIT_FLAG_TABLES_UNKNOWN,
-                tables: Vec::new(),
-            });
-        }
+        push_notice(
+            &mut self
+                .notices
+                .lock()
+                .expect("notice queue lock poisoned")
+                .queued,
+            notice,
+        );
         self.notice_ready.notify_one();
     }
 
@@ -1964,6 +1976,33 @@ mod tests {
         w.reset(13, meta(13));
         assert_eq!(w.invalidation(&me, 12, 13).0, INVALIDATE_ALL);
         assert_eq!(w.invalidation(&me, 13, 13), (INVALIDATE_EXACT, vec![]));
+    }
+
+    #[test]
+    fn a_watchers_backlog_folds_past_256_notices() {
+        let mut queued = VecDeque::new();
+        let notice = |txid: u64| CommitNotice {
+            txid,
+            flags: 0,
+            tables: vec!["t".to_string()],
+        };
+        for txid in 1..=256 {
+            push_notice(&mut queued, notice(txid));
+        }
+        assert_eq!(queued.len(), 256);
+        assert_eq!(queued.back(), Some(&notice(256)));
+        push_notice(&mut queued, notice(257));
+        assert_eq!(
+            queued.iter().cloned().collect::<Vec<_>>(),
+            vec![CommitNotice {
+                txid: 257,
+                flags: COMMIT_FLAG_SCHEMA_CHANGED | COMMIT_FLAG_TABLES_UNKNOWN,
+                tables: Vec::new(),
+            }]
+        );
+        // The folded notice stays queued with the next ones.
+        push_notice(&mut queued, notice(258));
+        assert_eq!(queued.len(), 2);
     }
 
     #[test]
