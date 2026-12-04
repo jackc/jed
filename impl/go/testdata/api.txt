@@ -61,6 +61,7 @@ const IntegrityIndexEntryCountMismatch IntegrityKind
 const IntegrityIndexEntryError IntegrityKind
 const IntegrityIndexEntryMissing IntegrityKind
 const IntegrityKeysUnordered IntegrityKind
+const IntegrityLeafNotCanonical IntegrityKind
 const IntegrityLiveCountMismatch IntegrityKind
 const IntegrityManifestPageMismatch IntegrityKind
 const IntegrityMetaInvalid IntegrityKind
