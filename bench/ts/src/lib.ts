@@ -721,7 +721,9 @@ export function writeTable(sql: string): string {
       return fields[i + 1].split("(")[0];
     }
   }
-  throw new Error(`write bench SQL has no INSERT / UPDATE / DELETE / ALTER TABLE target table: ${sql}`);
+  throw new Error(
+    `write bench SQL has no INSERT / UPDATE / DELETE / ALTER TABLE target table: ${sql}`,
+  );
 }
 
 // Uniform binary entrypoint: bench-<engine> <corpus_dir> <data_dir> <out_path> [filter].
