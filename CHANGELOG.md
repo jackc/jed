@@ -28,6 +28,19 @@ All notable changes to jed are documented here. The format follows
 
 ### Added
 
+- **The integrity check re-checks more constraints** ([integrity-check.md §3.4](spec/design/integrity-check.md)):
+  the `constraints` pass now reports a NULL in a `NOT NULL` composite field (`not_null_violation`),
+  a value its domain's `NOT NULL` or `CHECK` rejects (`domain_violation`, or `domain_check_error`
+  when the check raises), and rows an `EXCLUDE` constraint forbids together
+  (`exclusion_violation`). On the owner of an encrypted database, the live check reports a key
+  block altered at rest (`key_block_mismatch`, §3.1).
+- **jed-migrate all-or-nothing runs.** An opt-in single-transaction mode runs a whole migrate run in
+  one transaction, so the database reaches the target version or is left unchanged
+  ([migrate/design.md §6.3](migrate/design.md)): `Options.SingleTransaction` (Go),
+  `Options::single_transaction` (Rust), `singleTransaction` (TS), and `jed migrate
+  --single-transaction`. A down run through an irreversible migration is refused before anything
+  runs. Each step still commits on its own by default.
+
 - **The integrity check finds more damage** ([integrity-check.md](spec/design/integrity-check.md)): a
   new finding, `leaf_not_canonical`, reports a table or index leaf that is not the writer's own
   encoding of its keys and values (a shorter key prefix than the longest shared one, or a column
@@ -79,6 +92,15 @@ All notable changes to jed are documented here. The format follows
   as `REINDEX INDEX`'s is ([indexes.md §2](spec/design/indexes.md)).
 
 ### Changed
+
+- **An in-memory attachment's commits advance its version**, as a file attachment's do, so its
+  serialized image carries the advanced txid and the integrity check sees a racing commit
+  ([integrity-check.md §2](spec/design/integrity-check.md)).
+- `DROP SEQUENCE` of an identity column's sequence now raises PostgreSQL's error, *cannot drop
+  sequence s because column c of table t requires it*, with the hint *You can drop column c of table
+  t instead.* This also applies with `CASCADE`, which used to be `0A000`. A `DROP SEQUENCE` list now
+  resolves every name before checking dependencies, so a missing name is `42P01` even when listed
+  after a sequence the drop refuses ([error-fields.md §11.9](spec/design/error-fields.md)).
 
 - **`MIN` and `MAX` over `text`, `char(n)` and `bytea` are metered.** Each comparison of an
   aggregate fold now charges what the same comparison costs in `GREATEST`/`LEAST`: `varlen_compare`

@@ -410,13 +410,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     resolvers (array, range-constructor, json-set); a parameter typed by an earlier occurrence still
     counts as unknown in a later function argument.
 - [x] **Integrity check + `jed check`.** → [integrity-check.md](spec/design/integrity-check.md)
-  - [ ] _follow-on:_ check exclusion constraints and composite fields' `NOT NULL` (§8).
-  - [ ] _follow-on:_ re-check domain `NOT NULL` / `CHECK` constraints in the `constraints` pass
-    ([domain.md §9](spec/design/domain.md), §8).
-  - [ ] _follow-on:_ an in-memory attachment's commits share one version, so the check cannot detect
-    a racing commit; give them distinct versions (§8).
-  - [ ] _follow-on:_ report an encrypted database's key block altered at rest under a live owner
-    ([encryption.md §8](spec/design/encryption.md)).
+  - [x] _follow-on:_ check exclusion constraints and composite fields' `NOT NULL` (§3.4).
+  - [x] _follow-on:_ re-check domain `NOT NULL` / `CHECK` constraints in the `constraints` pass
+    (§3.4).
+  - [x] _follow-on:_ give an in-memory attachment's commits distinct versions (§2).
+  - [x] _follow-on:_ report an encrypted database's key block altered at rest under a live owner
+    (`key_block_mismatch`, §3.1).
 - [ ] **Change notifications** — post-commit host callbacks (tables touched, `txid`) and a cheap
   "anything committed since" counter (SQLite's commit hooks and `PRAGMA data_version`), covering
   commits from other page-service clients. _(size: M)_
@@ -431,11 +430,15 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     ([delivery report](bench/ts/results/2026-10-19-delivery-optimization/report.md)); optional Rust
     delivery parity.
 - [x] **jed-migrate.** → [migrate/design.md](migrate/design.md)
-  - [ ] _follow-on:_ an all-or-nothing whole-run transaction mode ([design.md §11](migrate/design.md)).
+  - [x] _follow-on:_ an all-or-nothing whole-run transaction mode ([design.md §6.3](migrate/design.md)).
+    - _decide (maintainer):_ a redo (`-d -+N`, a down run then an up run) with `--single-transaction`
+      is refused as a usage error today. Should it run both halves in one transaction instead?
 - [x] **Structured error fields.** → [error-fields.md](spec/design/error-fields.md)
-  - [ ] _follow-on:_ `DROP SEQUENCE` of an identity column's sequence: PostgreSQL's *… because column c
+  - [x] _follow-on:_ `DROP SEQUENCE` of an identity column's sequence: PostgreSQL's *… because column c
     of table t requires it* message and its *You can drop column … instead* Hint
     ([error-fields.md §11.9](spec/design/error-fields.md)).
+  - [ ] _follow-on:_ the `DROP INDEX` of an `EXCLUDE`/`UNIQUE` backing index Hint (*You can drop
+    constraint c on table t instead.*) prints the table name raw; PostgreSQL quotes it when needed.
 
 ---
 
