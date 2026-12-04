@@ -2,8 +2,9 @@ package jed
 
 // integrity_constraints.go — the integrity check's constraint stage (spec/design/integrity-check.md
 // §3.4, §4 step 3): under IntegrityCheckOptions.Constraints, each table in name byte order re-checks
-// its declared constraints against its stored rows — the column pass (NOT NULL, typmods), then its
-// named constraints (CHECK, unique index, FOREIGN KEY) in name byte order, ties by that kind order.
+// its declared constraints against its stored rows — the column pass (NOT NULL, composite fields'
+// NOT NULL, typmods, domains), then its named constraints (CHECK, unique index, FOREIGN KEY, EXCLUDE)
+// in name byte order, ties by that kind order.
 // Every pass re-reads the rows (or index entries) in key order, so memory stays bounded.
 
 import (
@@ -21,6 +22,7 @@ const (
 	integrityNamedCheck integrityNamedKind = iota
 	integrityNamedUnique
 	integrityNamedForeignKey
+	integrityNamedExclusion
 )
 
 // integrityNamed is one named constraint object of a table.
@@ -30,6 +32,7 @@ type integrityNamed struct {
 	check *checkConstraint
 	index *indexDef
 	fk    *foreignKey
+	exc   *exclusionConstraint
 }
 
 // checkConstraints runs the constraint stage for table name: its column pass, then its named
@@ -49,6 +52,9 @@ func (k *integrityChecker) checkConstraints(name string) error {
 	}
 	for i := range table.ForeignKeys {
 		named = append(named, integrityNamed{name: table.ForeignKeys[i].Name, kind: integrityNamedForeignKey, fk: &table.ForeignKeys[i]})
+	}
+	for i := range table.Exclusions {
+		named = append(named, integrityNamed{name: table.Exclusions[i].Name, kind: integrityNamedExclusion, exc: &table.Exclusions[i]})
 	}
 	sort.SliceStable(named, func(a, b int) bool {
 		if named[a].name != named[b].name {
@@ -77,8 +83,10 @@ func (k *integrityChecker) checkConstraints(name string) error {
 			err = k.checkCheck(table, store, root, n.check)
 		case integrityNamedUnique:
 			err = k.checkUnique(table, store, n.index)
-		default:
+		case integrityNamedForeignKey:
 			err = k.checkForeignKey(table, store, root, n.fk)
+		default:
+			err = k.checkExclusion(table, store, root, n.exc)
 		}
 		if err != nil {
 			return err
@@ -88,16 +96,38 @@ func (k *integrityChecker) checkConstraints(name string) error {
 }
 
 // checkColumns is the column pass (§3.4 step 1): per row in storage-key order, per column in ordinal
-// order, a NULL in a NOT NULL or primary-key column is not_null_violation; a non-NULL value is
-// typmod_violation when the column's write-time typmod coercion (storeValue, as INSERT applies it)
-// raises or changes the value's stored bytes — a scalar against the column's typmod, each element of
-// an array against its element typmod, and each field of a composite against the field's.
+// order, at most one finding per value, the first that applies: a NULL in a NOT NULL or primary-key
+// column, or a NULL in a composite field declared NOT NULL at any depth, is not_null_violation; a
+// non-NULL value is typmod_violation when the column's write-time typmod coercion (storeValue, as
+// INSERT applies it) raises or changes the value's stored bytes — a scalar against the column's
+// typmod, each element of an array against its element typmod, and each field of a composite against
+// the field's; a value the column's domain check plan rejects (23502/23514) is domain_violation, and
+// one it fails on otherwise domain_check_error.
 func (k *integrityChecker) checkColumns(table *catTable, store *tableStore, root pageRef) error {
 	notNull := make([]bool, len(table.Columns))
 	for c := range table.Columns {
 		notNull[c] = table.Columns[c].NotNull || slices.Contains(table.PK, c)
 	}
-	iz := k.engine().inputZone()
+	eng := k.engine()
+	// Each column's domain plan, built before any row is read; a plan this environment cannot build
+	// is the column's skip (§3.5).
+	plans := make([]*domainPlan, len(table.Columns))
+	for c := range table.Columns {
+		col := &table.Columns[c]
+		if isVirtual(col) {
+			continue
+		}
+		plan, reason, err := k.columnDomainPlan(col)
+		if err != nil {
+			return err
+		}
+		if reason != "" {
+			k.skip(table.Name+"."+col.Name, reason)
+			continue
+		}
+		plans[c] = plan
+	}
+	iz := eng.inputZone()
 	return k.scanRows(root, store.colTypes, 0, func(key []byte, row storedRow) error {
 		for c := range table.Columns {
 			col := &table.Columns[c]
@@ -106,27 +136,109 @@ func (k *integrityChecker) checkColumns(table *catTable, store *tableStore, root
 				continue
 			}
 			v := row[c]
-			if v.kind == ValNull {
-				if notNull[c] {
-					if err := k.add(IntegrityNotNullViolation, table.Name, nil, key, "column "+col.Name+" is NULL"); err != nil {
+			var kind IntegrityKind
+			var detail string
+			switch {
+			case v.kind == ValNull && notNull[c]:
+				kind, detail = IntegrityNotNullViolation, "column "+col.Name+" is NULL"
+			case !valueNotNullHolds(store.colTypes[c], v):
+				kind, detail = IntegrityNotNullViolation, "column "+col.Name+" holds NULL in a NOT NULL field"
+			default:
+				if v.kind != ValNull {
+					holds, err := valueTypmodHolds(store.colTypes[c], columnTypmod(col), v, col.Name, iz)
+					if err != nil {
 						return err
 					}
+					if !holds {
+						kind, detail = IntegrityTypmodViolation, "column "+col.Name+" does not fit its typmod"
+						break
+					}
 				}
-				continue
+				if plans[c] == nil {
+					continue
+				}
+				// Each value's checks have a write's scalar allowance, as one INSERT would.
+				eng.session.resetStatementMemory()
+				err := eng.applyDomainPlan(plans[c], v, newStmtRng(), eng.session.scratchMeter())
+				if err == nil {
+					continue
+				}
+				var ee *EngineError
+				if !errors.As(err, &ee) || ee.State == QueryCanceled {
+					return err
+				}
+				if ee.State == NotNullViolation || ee.State == CheckViolation {
+					kind, detail = IntegrityDomainViolation, "column "+col.Name+": "+ee.Message
+				} else {
+					kind, detail = IntegrityDomainCheckError, "column "+col.Name+": "+err.Error()
+				}
 			}
-			holds, err := valueTypmodHolds(store.colTypes[c], columnTypmod(col), v, col.Name, iz)
-			if err != nil {
-				return err
-			}
-			if holds {
-				continue
-			}
-			if err := k.add(IntegrityTypmodViolation, table.Name, nil, key, "column "+col.Name+" does not fit its typmod"); err != nil {
+			if err := k.add(kind, table.Name, nil, key, detail); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// columnDomainPlan is a column's domain check plan as the write path builds it (columnDomainPlan), or
+// names the skip that prevents building it in this environment (§3.5): a domain check this binary
+// cannot parse, a host function it calls that is not registered, a collation it needs that is not
+// loaded or is at another version.
+func (k *integrityChecker) columnDomainPlan(col *catColumn) (*domainPlan, IntegritySkipReason, error) {
+	plan, err := k.engine().columnDomainPlan(col)
+	if err == nil {
+		return plan, "", nil
+	}
+	var ee *EngineError
+	if !errors.As(err, &ee) {
+		return nil, "", err
+	}
+	switch ee.State {
+	case UnparsableStoredDefinition:
+		return nil, IntegritySkipUnparsableDefinition, nil
+	case UndefinedFunction:
+		return nil, IntegritySkipMissingHostFunction, nil
+	case CollationVersionMismatch:
+		return nil, IntegritySkipMissingLoadedData, nil
+	}
+	return nil, "", err
+}
+
+// valueNotNullHolds reports whether a value of type ct holds no NULL in a composite field declared
+// NOT NULL, descending into each field of a non-NULL composite and each element of a non-NULL array
+// as the write path's store coercion does (§3.4).
+func valueNotNullHolds(ct colType, v Value) bool {
+	switch {
+	case ct.Elem != nil:
+		if v.kind != ValArray {
+			return true
+		}
+		for _, el := range v.arrayVal().Elements {
+			if !valueNotNullHolds(*ct.Elem, el) {
+				return false
+			}
+		}
+	case ct.Composite:
+		if v.kind != ValComposite {
+			return true
+		}
+		vals := *v.composite()
+		for i := range ct.Fields {
+			if i >= len(vals) {
+				break
+			}
+			f := &ct.Fields[i]
+			if vals[i].kind == ValNull {
+				if f.NotNull {
+					return false
+				}
+			} else if !valueNotNullHolds(f.Type, vals[i]) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // valueTypmodHolds reports whether storing v (of type ct) under typmod tm through the write path's
@@ -468,4 +580,66 @@ func (k *integrityChecker) fkProbeFound(probe fkProbe, parentStore, ist *tableSt
 		})
 		return found, err
 	}
+}
+
+// checkExclusion checks an EXCLUDE constraint (§3.4): each participating row in storage-key order is
+// probed through the backing index as the write path probes a new row, and reported
+// exclusion_violation when the least storage key of a conflicting row other than itself is less than
+// its own — each conflicting pair once, at its later row. The backing index's definition skip comes
+// first, then index_unreadable when its walk reported a finding.
+func (k *integrityChecker) checkExclusion(table *catTable, store *tableStore, root pageRef, exc *exclusionConstraint) error {
+	var def *indexDef
+	for i := range table.Indexes {
+		if table.Indexes[i].Name == exc.Index {
+			def = &table.Indexes[i]
+			break
+		}
+	}
+	if def == nil {
+		return nil
+	}
+	rindex, reason, err := k.resolveForAgreement(table, *def)
+	if err != nil {
+		return err
+	}
+	if reason != "" {
+		k.skip(exc.Name, reason)
+		return nil
+	}
+	if !k.indexClean[def.Name] {
+		k.skip(exc.Name, IntegritySkipIndexUnreadable)
+		return nil
+	}
+	chk := &exclusionCheck{exc: *exc, rindex: rindex}
+	eng := k.engine()
+	colls := make([]*compiledCollation, len(table.Columns))
+	for i, col := range table.Columns {
+		if col.Collation != "" {
+			colls[i] = k.snap.resolveCollation(col.Collation)
+		}
+	}
+	return k.scanRows(root, store.colTypes, 0, func(key []byte, row storedRow) error {
+		eng.session.resetStatementMemory()
+		probe, ok, err := eng.exclusionKeyFor(chk, table.Columns, store.colTypes, colls, row)
+		if err != nil {
+			// A row whose predicate raises takes no part.
+			var ee *EngineError
+			if !errors.As(err, &ee) || ee.State == QueryCanceled {
+				return err
+			}
+			return nil
+		}
+		if !ok {
+			return nil // a row that cannot conflict
+		}
+		own := map[string]struct{}{string(key): {}}
+		other, found, err := eng.exclusionConflictKey(nil, chk, probe, own)
+		if err != nil {
+			return err
+		}
+		if found && bytes.Compare(other, key) < 0 {
+			return k.add(IntegrityExclusionViolation, exc.Name, nil, key, "the row conflicts with a row of lesser storage key")
+		}
+		return nil
+	})
 }

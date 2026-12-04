@@ -195,6 +195,10 @@ type integrityPin struct {
 	slotRaw [2][]byte
 	slot    uint32
 	reread  bool
+	// keyBlockPage is the key-block finding's page (§3.1), when keyBlockBad: an encrypted file's owner
+	// read pages 2–3 under the storage lock and the copy open would select is not the one it holds.
+	keyBlockPage uint32
+	keyBlockBad  bool
 }
 
 // integrityPin pins database name's committed snapshot (main through a read begin, an attachment
@@ -310,6 +314,20 @@ func (st *storage) integrityCapture(snap *snapshot) (*integrityPin, bool, error)
 			}
 			pin.slotRaw[slot] = b
 		}
+		// The key block (integrity-check.md §3.1), on the owner only: a page client's reads of pages
+		// 2–3 are answered with the owner's held copy. A credential change writes both pages under
+		// this storage lock, so the pair read here is before or after it.
+		if codec := paging.codec(); codec != nil {
+			page2, err := p.readBlock(2)
+			if err != nil {
+				return err
+			}
+			page3, err := p.readBlock(3)
+			if err != nil {
+				return err
+			}
+			pin.keyBlockPage, pin.keyBlockBad = keyBlockMismatch(page2, page3, codec.selectedKeyBlock())
+		}
 		return nil
 	})
 	if err != nil {
@@ -325,7 +343,8 @@ func (st *storage) integrityCapture(snap *snapshot) (*integrityPin, bool, error)
 }
 
 // checkLiveGeneration re-verifies a live handle's pinned generation (§3.1): its meta slot still holds
-// the meta the handle validated or wrote, and its commit manifest still validates. On a fresh open
+// the meta the handle validated or wrote, its commit manifest still validates, and (an encrypted
+// file's owner) the key-block copy open would select is the one it holds. On a fresh open
 // neither can fail. A valid manifest's dependencies become the generation's protected set.
 func (k *integrityChecker) checkLiveGeneration(pin *integrityPin) error {
 	if !pin.reread {
@@ -360,16 +379,24 @@ func (k *integrityChecker) checkLiveGeneration(pin *integrityPin) error {
 	}
 	if valid {
 		k.gen.protected = protected
-		return nil
-	}
-	page := bad
-	if page == 0 {
-		page = pin.slot
-		if slot < 2 {
-			page = slot
+	} else {
+		page := bad
+		if page == 0 {
+			page = pin.slot
+			if slot < 2 {
+				page = slot
+			}
+		}
+		if err := k.add(IntegrityManifestPageMismatch, "", integrityPage(page), nil, "the commit manifest no longer validates"); err != nil {
+			return err
 		}
 	}
-	return k.add(IntegrityManifestPageMismatch, "", integrityPage(page), nil, "the commit manifest no longer validates")
+	// The key block's finding follows the meta and manifest findings (§3.1).
+	if pin.keyBlockBad {
+		detail := fmt.Sprintf("the key-block copy at page %d is not the copy this owner holds", pin.keyBlockPage)
+		return k.add(IntegrityKeyBlockMismatch, "", integrityPage(pin.keyBlockPage), nil, detail)
+	}
+	return nil
 }
 
 // integrityMaxTreeDepth bounds a tree walk (spec/design/integrity-check.md §5.2): the root is at depth

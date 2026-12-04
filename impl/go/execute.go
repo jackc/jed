@@ -385,6 +385,10 @@ func (db *engine) commitTx() (outcome, error) {
 				}
 				ws.demoteCleanLeaves() // post-commit residency flip (bplus-reshape.md B4), like Session.publish
 			} else {
+				// Every commit advances an in-memory attachment's version as a file attachment's, so
+				// the integrity check can tell a commit that raced its capture
+				// (spec/design/integrity-check.md §2).
+				ws.txid = db.attachedCommitted[name].txid + 1
 				commit, err := att.storage.stageInMemory(ws, db.core.attachmentBudget(name, stagesRows), name)
 				if err != nil {
 					return outcome{}, err

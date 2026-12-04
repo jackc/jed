@@ -49,6 +49,9 @@ const IntegrityCatalogMismatch IntegrityKind
 const IntegrityCatalogPageCorrupt IntegrityKind
 const IntegrityCheckError IntegrityKind
 const IntegrityCheckViolation IntegrityKind
+const IntegrityDomainCheckError IntegrityKind
+const IntegrityDomainViolation IntegrityKind
+const IntegrityExclusionViolation IntegrityKind
 const IntegrityForeignKeyViolation IntegrityKind
 const IntegrityFreeListCorrupt IntegrityKind
 const IntegrityFreePageDuplicate IntegrityKind
@@ -60,6 +63,7 @@ const IntegrityGistBoundsViolation IntegrityKind
 const IntegrityIndexEntryCountMismatch IntegrityKind
 const IntegrityIndexEntryError IntegrityKind
 const IntegrityIndexEntryMissing IntegrityKind
+const IntegrityKeyBlockMismatch IntegrityKind
 const IntegrityKeysUnordered IntegrityKind
 const IntegrityLeafNotCanonical IntegrityKind
 const IntegrityLiveCountMismatch IntegrityKind

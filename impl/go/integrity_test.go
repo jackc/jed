@@ -170,8 +170,10 @@ var integrityGoldenSkips = map[string][]IntegritySkip{
 		{Object: "e_r_excl", Reason: IntegritySkipUnparsableDefinition},
 		{Object: "p_future_idx", Reason: IntegritySkipUnparsableDefinition},
 		{Object: "x_future_idx", Reason: IntegritySkipUnparsableDefinition},
-		// The constraint stage, after every table's indexes: a CHECK whose text does not parse.
+		// The constraint stage, after every table's indexes: a CHECK whose text does not parse, and
+		// an exclusion whose backing index's predicate does not.
 		{Object: "c_v_check", Reason: IntegritySkipUnparsableDefinition},
+		{Object: "e_r_excl", Reason: IntegritySkipUnparsableDefinition},
 	},
 }
 
@@ -261,6 +263,8 @@ func TestIntegrityKindsRegistered(t *testing.T) {
 		string(IntegrityNotNullViolation): "IntegrityNotNullViolation", string(IntegrityTypmodViolation): "IntegrityTypmodViolation",
 		string(IntegrityCheckViolation): "IntegrityCheckViolation", string(IntegrityCheckError): "IntegrityCheckError",
 		string(IntegrityUniqueViolation): "IntegrityUniqueViolation", string(IntegrityForeignKeyViolation): "IntegrityForeignKeyViolation",
+		string(IntegrityKeyBlockMismatch): "IntegrityKeyBlockMismatch", string(IntegrityDomainViolation): "IntegrityDomainViolation",
+		string(IntegrityDomainCheckError): "IntegrityDomainCheckError", string(IntegrityExclusionViolation): "IntegrityExclusionViolation",
 		string(IntegritySkipTableUnreadable): "IntegritySkipTableUnreadable", string(IntegritySkipIndexUnreadable): "IntegritySkipIndexUnreadable",
 		string(IntegritySkipUnparsableDefinition): "IntegritySkipUnparsableDefinition",
 		string(IntegritySkipMissingHostFunction):  "IntegritySkipMissingHostFunction",
@@ -774,5 +778,175 @@ func TestIntegrityLiveStampWindow(t *testing.T) {
 	}
 	if kinds := integrityKinds(report); len(kinds) == 0 || kinds[0] != IntegrityManifestPageMismatch {
 		t.Fatalf("want manifest_page_mismatch from the stamp, got %v", kinds)
+	}
+}
+
+// Every commit to an in-memory attachment advances its version (integrity-check.md §2), so a commit
+// that lands between the check's pin and its capture is seen and the check pins again. The version is
+// observable as the meta txid of the attachment's serialized image.
+func TestIntegrityInMemoryAttachmentCommitsAdvanceItsVersion(t *testing.T) {
+	ctx := context.Background()
+	db, err := Create(CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Attach(ctx, "m", AttachMemory(), AttachOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	txidOf := func() uint64 {
+		image, err := db.Serialize(ctx, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return binary.BigEndian.Uint64(image[12:20])
+	}
+	s := mustSession(db, SessionOptions{})
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := s.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	before := txidOf()
+	exec("CREATE TABLE m.t (id i32 PRIMARY KEY, v i32)")
+	exec("INSERT INTO m.t SELECT g, g FROM generate_series(1, 50) g")
+	exec("UPDATE m.t SET v = v + 1 WHERE id % 2 = 0")
+	if got := txidOf(); got != before+3 {
+		t.Fatalf("txid %d after three commits, want %d", got, before+3)
+	}
+	r, err := db.IntegrityCheck(ctx, "m", IntegrityCheckOptions{Level: IntegrityFull, MaxFindings: Unlimited, Constraints: true})
+	if err != nil || !r.OK() || r.Rows != 50 {
+		t.Fatalf("check: %v %d %+v", err, r.Rows, r.Findings)
+	}
+	// A commit to main alone leaves the attachment's version where it was.
+	exec("CREATE TABLE t (id i32 PRIMARY KEY)")
+	if got := txidOf(); got != before+3 {
+		t.Fatalf("txid %d after a main commit, want %d", got, before+3)
+	}
+}
+
+// A key-block copy planted at rest under a running owner is key_block_mismatch (integrity-check.md
+// §3.1); a credential change is not.
+func TestIntegrityKeyBlockAlteredUnderALiveOwner(t *testing.T) {
+	const keyPage = 4096
+	ctx := context.Background()
+	dir := t.TempDir()
+	create := func(path string, key byte) *Database {
+		t.Helper()
+		db, err := Create(CreateOptions{Path: path, PageSize: keyPage, SkipFsync: true, Credential: KeyCredential(filledKey(key))})
+		if err != nil {
+			t.Fatalf("create encrypted db: %v", err)
+		}
+		return db
+	}
+	path := filepath.Join(dir, "integrity_key_block.jed")
+	db := create(path, 1)
+	defer db.Close()
+	s := mustSession(db, SessionOptions{})
+	for _, sql := range []string{
+		"CREATE TABLE t (id i32 PRIMARY KEY, v i32, note text)",
+		"CREATE INDEX t_v ON t (v)",
+		"INSERT INTO t SELECT g, g % 7, repeat('n', g % 300) FROM generate_series(1, 200) g",
+		"CREATE SEQUENCE s",
+	} {
+		if _, err := s.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	check := func() IntegrityReport {
+		t.Helper()
+		r, err := db.IntegrityCheck(ctx, "main", IntegrityCheckOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	if r := check(); !r.OK() {
+		t.Fatalf("fresh: %+v", r.Findings)
+	}
+	if err := db.ChangeCredential(ctx, "main", KeyCredential(filledKey(2)), Argon2Params{}); err != nil {
+		t.Fatal(err)
+	}
+	if r := check(); !r.OK() {
+		t.Fatalf("after a credential change: %+v", r.Findings)
+	}
+
+	// Another file's key blocks: generation 1, and generation 3 after two changes.
+	page := func(image []byte, n int) []byte {
+		return append([]byte(nil), image[n*keyPage:(n+1)*keyPage]...)
+	}
+	readFile := func(p string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	otherPath := filepath.Join(dir, "integrity_key_block_other.jed")
+	other := create(otherPath, 3)
+	gen1 := page(readFile(otherPath), 2)
+	for _, k := range []byte{4, 5} {
+		if err := other.ChangeCredential(ctx, "main", KeyCredential(filledKey(k)), Argon2Params{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gen3 := page(readFile(otherPath), 2)
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	original := readFile(path)
+	type found struct {
+		kind IntegrityKind
+		page uint32
+	}
+	findings := func(p2, p3 []byte) []found {
+		t.Helper()
+		image := append([]byte(nil), original...)
+		copy(image[2*keyPage:3*keyPage], p2)
+		copy(image[3*keyPage:4*keyPage], p3)
+		if err := os.WriteFile(path, image, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out := []found{}
+		for _, f := range check().Findings {
+			g := found{kind: f.Kind}
+			if f.Page != nil {
+				g.page = *f.Page
+			}
+			out = append(out, g)
+		}
+		return out
+	}
+	want := func(name string, got []found, w ...found) {
+		t.Helper()
+		if w == nil {
+			w = []found{}
+		}
+		if !slices.Equal(got, w) {
+			t.Errorf("%s: got %+v, want %+v", name, got, w)
+		}
+	}
+	held := page(original, 2)
+	// Both copies replaced: the selected copy (page 2 on a tie) is not the held one.
+	want("both replaced", findings(gen1, gen1), found{IntegrityKeyBlockMismatch, 2})
+	// A newer valid copy at page 3 is the one open would select.
+	want("newer at page 3", findings(held, gen3), found{IntegrityKeyBlockMismatch, 3})
+	// Two copies of one generation that differ: no copy can be selected.
+	twin := append([]byte(nil), held...)
+	twin[40] ^= 1 // inside the KDF salt
+	binary.BigEndian.PutUint32(twin[124:128], crc32IEEE(twin[:124]))
+	want("twins", findings(held, twin), found{IntegrityKeyBlockMismatch, 2})
+	// An older or damaged unselected copy is no finding: the held copy is still selected.
+	damaged := append([]byte(nil), held...)
+	damaged[0] ^= 1
+	want("damaged unselected", findings(held, damaged))
+	if err := os.WriteFile(path, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := check(); !r.OK() {
+		t.Fatalf("restored: %+v", r.Findings)
 	}
 }

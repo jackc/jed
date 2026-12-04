@@ -3007,8 +3007,26 @@ func (db *engine) exclusionKeyFor(chk *exclusionCheck, columns []catColumn, colT
 // the least storage key (a deterministic Detail — error-fields.md §9.2). The backing index holds
 // only participating rows (a partial index), so every hit participates.
 func (db *engine) exclusionStoredConflict(dbScope *string, table string, chk *exclusionCheck, key exclusionKey, rewritten map[string]struct{}) (storedRow, bool, error) {
-	var hit []byte
-	found := false
+	hit, found, err := db.exclusionConflictKey(dbScope, chk, key, rewritten)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	// A matched entry always names a stored row; one that does not is a corrupt index.
+	other, exists, err := db.lkpStoreScoped(dbScope, table).Get(hit)
+	if err != nil {
+		return nil, false, err
+	}
+	if !exists {
+		return nil, false, newError(DataCorrupted, "an exclusion index entry references a stored row")
+	}
+	return other, true, nil
+}
+
+// exclusionConflictKey is the least storage key of a stored row outside rewritten that a
+// participating row with probe key key conflicts with under one exclusion constraint (gist.md §7),
+// found through the backing index as the write path probes it. The integrity check passes the row's
+// own storage key as rewritten (spec/design/integrity-check.md §3.4).
+func (db *engine) exclusionConflictKey(dbScope *string, chk *exclusionCheck, key exclusionKey, rewritten map[string]struct{}) ([]byte, bool, error) {
 	if key.btree {
 		// Entries sharing the prefix sit adjacent in storage-key order (indexes.md §8).
 		entries, err := db.lkpIndexStoreScoped(dbScope, chk.rindex.Name).RangeEntries(uniqueProbeBound(key.prefix))
@@ -3020,25 +3038,16 @@ func (db *engine) exclusionStoredConflict(dbScope *string, table string, chk *ex
 			if _, own := rewritten[string(suffix)]; own {
 				continue
 			}
-			hit, found = suffix, true
-			break
+			return suffix, true, nil
 		}
-	} else if tree := db.lkpGistTree(chk.rindex.Name); tree != nil {
-		hits, _, _ := tree.search(key.query, key.strats)
-		hit, found = leastKey(hits, rewritten)
-	}
-	if !found {
 		return nil, false, nil
 	}
-	// A matched entry always names a stored row; one that does not is a corrupt index.
-	other, exists, err := db.lkpStoreScoped(dbScope, table).Get(hit)
-	if err != nil {
-		return nil, false, err
+	if tree := db.lkpGistTree(chk.rindex.Name); tree != nil {
+		hits, _, _ := tree.search(key.query, key.strats)
+		hit, found := leastKey(hits, rewritten)
+		return hit, found, nil
 	}
-	if !exists {
-		return nil, false, newError(DataCorrupted, "an exclusion index entry references a stored row")
-	}
-	return other, true, nil
+	return nil, false, nil
 }
 
 // exclusionConflictsPlanned reports whether a proposed ON CONFLICT DO NOTHING row conflicts under

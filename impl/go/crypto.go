@@ -523,6 +523,25 @@ func selectKeyBlock(page2, page3 []byte) ([]byte, error) {
 	}
 }
 
+// keyBlockMismatch is the integrity check's key-block audit (spec/design/integrity-check.md §3.1):
+// ok=false when the copy open would select from page2 and page3 is held, the copy the owner holds;
+// else the page to report — the selected copy's, or 2 when no copy can be selected.
+func keyBlockMismatch(page2, page3, held []byte) (uint32, bool) {
+	selected, err := selectKeyBlock(page2, page3)
+	if err != nil {
+		return 2, true
+	}
+	if bytes.Equal(selected, held) {
+		return 0, false
+	}
+	_, ga, okA := parseKeyBlock(page2)
+	_, gb, okB := parseKeyBlock(page3)
+	if okB && (!okA || gb > ga) {
+		return 3, true
+	}
+	return 2, true
+}
+
 // unselectedKeyPage is the key-block page a credential change writes first (encrypted.md §5): the copy
 // that is not the selected one — the older or invalid copy, page 3 when both are equal — so the only
 // valid copy is never the first overwritten.
