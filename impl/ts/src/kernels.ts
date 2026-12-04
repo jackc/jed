@@ -34,6 +34,7 @@ import type { BinaryOp, Expr, SrcLoc, TypeMod } from "./ast.ts";
 import type { AggCtx, RExpr, ResolvedType } from "./executor.ts";
 import { EngineError, atPosition, engineError, positionedAt } from "./errors.ts";
 import { assignableTo, exprLocation } from "./eval_ops.ts";
+import { foldConstants } from "./fold.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { emptyRangeValue, parseByteaHex, parseRecordTokens, parseUuid } from "./value.ts";
 import { canonicalName, minOf, rank, typeCanonicalName } from "./types.ts";
@@ -596,7 +597,9 @@ export function resolveContainerAssign(
   ag: AggCtx,
   params: ParamTypes,
 ): RExpr {
-  return resolveContainerAssignTy(scope, col.type, col.name, e, ag, params);
+  const node = resolveContainerAssignTy(scope, col.type, col.name, e, ag, params);
+  // An assigned value folds like any other expression (planner.md §3.7).
+  return foldConstants(node, scope.catalog.foldEnv());
 }
 
 // RowCoercion is how a ROW(…) constructor's fields coerce to a named composite's field types

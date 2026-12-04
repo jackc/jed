@@ -1624,7 +1624,12 @@ func coerceStringToComposite(text string, ct *compositeType, catalog *engine, iz
 // record that is not a ROW(…) constructor (a CASE, a subquery, a derived column), which is
 // PostgreSQL's 42846 "cannot cast type record to addr".
 func resolveContainerAssign(s *scope, col catColumn, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, error) {
-	return resolveContainerAssignTy(s, col.Type, col.Name, e, ag, params)
+	node, err := resolveContainerAssignTy(s, col.Type, col.Name, e, ag, params)
+	if err != nil {
+		return nil, err
+	}
+	// An assigned value folds like any other expression (planner.md §3.7).
+	return foldConstants(s, node), nil
 }
 
 // rowCoercion is how a ROW(…) constructor's fields coerce to a named composite's field types

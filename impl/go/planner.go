@@ -1483,10 +1483,13 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	if filter != nil {
 		filter = orderFilterConjuncts(filter)
 	}
-	// Plan-time constant folding of the select list (planner.md §3.7); the WHERE, each ON, and
-	// HAVING were folded as they resolved.
-	for _, p := range projections {
-		foldConstants(s, p)
+	// Plan-time constant folding of the select list and the GROUP BY, window, and ORDER BY keys
+	// (planner.md §3.7), after every structural match between them; the WHERE, each ON, and HAVING
+	// were folded as they resolved.
+	for _, list := range [][]*rExpr{projections, groupExprs, windowKeys, orderExprs} {
+		for _, p := range list {
+			foldConstants(s, p)
+		}
 	}
 	planRels := make([]planRel, len(s.rels))
 	for i, rel := range s.rels {

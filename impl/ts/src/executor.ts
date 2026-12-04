@@ -979,7 +979,8 @@ function resolveScalarAssign(
     ptypes,
   );
   atPosition(exprLocation(e), () => requireAssignable(type, colTy, col));
-  return node;
+  // An assigned value folds like any other expression (planner.md §3.7).
+  return foldConstants(node, scope.catalog.foldEnv());
 }
 
 function retypeIdentitySequence(
@@ -9009,13 +9010,15 @@ export class Engine {
     ptypes: ParamTypes,
   ): RExpr {
     if (c.unparsed) throw unparsableCheckError(table.name, c.name);
-    const node = resolve(
+    const resolved = resolve(
       scope,
       c.expr,
       null,
       { collecting: false, groupKeys: [], specs: [] },
       ptypes,
     ).node;
+    // A CHECK folds like any other expression (planner.md §3.7).
+    const node = foldConstants(resolved, this.foldEnv());
     // Reopen soundness (spec/design/extensibility.md §7.1.2): every host call must still match the
     // dependency persisted with the check, else XX002 before any mutation.
     verifyCheckHostDeps(c.name, node, this.session.environment.hostFunctions(), c.hostDeps ?? []);
@@ -9249,12 +9252,14 @@ export class Engine {
       if (de === null) return null;
       if (de.unparsed) throw unparsableDefaultError(table.name, col.name);
       const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
-      if (col.type.kind === "scalar") {
-        return resolve(Scope.empty(this), de.expr, col.type.scalar, forbidden, ptypes).node;
-      }
       // A composite column's default resolves by the container assignment rule it was validated
       // with (a ROW(…) coerces field-by-field).
-      return resolveContainerAssignTy(Scope.empty(this), col.type, col.name, de.expr, forbidden, ptypes);
+      const node =
+        col.type.kind === "scalar"
+          ? resolve(Scope.empty(this), de.expr, col.type.scalar, forbidden, ptypes).node
+          : resolveContainerAssignTy(Scope.empty(this), col.type, col.name, de.expr, forbidden, ptypes);
+      // A DEFAULT folds like any other expression (planner.md §3.7).
+      return foldConstants(node, this.foldEnv());
     });
   }
 
@@ -15101,7 +15106,8 @@ export class Engine {
             exprLocation(value.expr),
           );
         }
-        out[p] = node;
+        // A VALUES slot folds like any other expression (planner.md §3.7).
+        out[p] = foldConstants(node, this.foldEnv());
       } else {
         // A range/array/composite column shares UPDATE's container rule (a ROW(…) coerces
         // field-by-field to a composite column's type — composite.md §12).
@@ -17960,6 +17966,9 @@ export class Engine {
       { collecting: false, groupKeys: [], specs: [] },
       ptypes,
     );
+    // A RETURNING list folds like a select list (planner.md §3.7).
+    const foldEnv = this.foldEnv();
+    for (let i = 0; i < nodes.length; i++) nodes[i] = foldConstants(nodes[i]!, foldEnv);
     return { nodes, names, types: typeNames(types) };
   }
 
@@ -19721,6 +19730,10 @@ export class Engine {
       withSourceGroup(scope, group, 0);
       scope.ctes = bindings;
       returning = resolveProjections(scope, m.returning.items, forbidden(), ptypes);
+      // A RETURNING list folds like a select list (planner.md §3.7).
+      const foldEnv = this.foldEnv();
+      const nodes = returning.nodes;
+      for (let i = 0; i < nodes.length; i++) nodes[i] = foldConstants(nodes[i]!, foldEnv);
     }
     return {
       source,
@@ -25029,11 +25042,14 @@ export class Engine {
     for (const c of pushed)
       fullFilter = fullFilter === null ? c : { kind: "and", lhs: fullFilter, rhs: c };
     if (fullFilter !== null) fullFilter = orderFilterConjuncts(fullFilter);
-    // Plan-time constant folding of the select list (planner.md §3.7); the WHERE, each ON, and HAVING
+    // Plan-time constant folding of the select list and the GROUP BY, window, and ORDER BY keys
+    // (planner.md §3.7), after every structural match between them; the WHERE, each ON, and HAVING
     // were folded as they resolved.
     const foldEnv = this.foldEnv();
-    for (let i = 0; i < projections.length; i++) {
-      projections[i] = foldConstants(projections[i]!, foldEnv);
+    for (const list of [projections, groupExprs, windowKeys, orderExprs]) {
+      for (let i = 0; i < list.length; i++) {
+        list[i] = foldConstants(list[i]!, foldEnv);
+      }
     }
 
     // Assemble the owned LOGICAL plan (table NAMES + offsets/widths replace the scope's tables, so

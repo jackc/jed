@@ -1031,7 +1031,8 @@ func resolveScalarAssign(s *scope, e exprNode, colTy scalarType, col string, par
 	if err := requireAssignable(ty, colTy, col); err != nil {
 		return nil, positionError(err, exprLocation(e))
 	}
-	return src, nil
+	// An assigned value folds like any other expression (planner.md §3.7).
+	return foldConstants(s, src), nil
 }
 
 // resolveTypeAndTypmod resolves a column-definition or CAST target type name + optional type

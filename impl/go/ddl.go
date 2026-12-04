@@ -1825,6 +1825,8 @@ func (db *engine) resolveChecksWithParams(table *catTable, ptypes *paramTypes) (
 		if err != nil {
 			return nil, err
 		}
+		// A CHECK folds like any other expression (planner.md §3.7).
+		foldConstants(s, node)
 		// Reopen soundness (spec/design/extensibility.md §7.1.2): every host call must still match the
 		// dependency persisted with the check, else XX002 before any mutation.
 		if err := verifyCheckHostDeps(table.Checks[i].Name, node, db.session.env.hosts, table.Checks[i].HostDeps); err != nil {
@@ -1891,7 +1893,8 @@ func (db *engine) resolveDefaultExprsFor(table *catTable, need []bool, ptypes *p
 			if err != nil {
 				return nil, err
 			}
-			out[i] = node
+			// A DEFAULT folds like any other expression (planner.md §3.7).
+			out[i] = foldConstants(emptyScope(db), node)
 			continue
 		}
 		colScalar := col.Type.ScalarTy()
@@ -1899,7 +1902,8 @@ func (db *engine) resolveDefaultExprsFor(table *catTable, need []bool, ptypes *p
 		if err != nil {
 			return nil, err
 		}
-		out[i] = node
+		// A DEFAULT folds like any other expression (planner.md §3.7).
+		out[i] = foldConstants(emptyScope(db), node)
 	}
 	return out, nil
 }

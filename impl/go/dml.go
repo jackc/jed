@@ -1994,7 +1994,8 @@ func (db *engine) resolveInsertRowExprs(values []insertValue, columns []catColum
 					col.Name, col.Type.CanonicalName(), rtName(ty),
 				)), exprLocation(*v.Expr))
 			}
-			node = n
+			// A VALUES slot folds like any other expression (planner.md §3.7).
+			node = foldConstants(s, n)
 		}
 		out[p] = node
 	}
@@ -3941,6 +3942,10 @@ func (db *engine) resolveReturning(table *catTable, returning returningClause, b
 	nodes, names, types, _, _, err := resolveProjections(s, returning.Items, &aggCtx{collecting: false}, ptypes)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	// A RETURNING list folds like a select list (planner.md §3.7).
+	for _, n := range nodes {
+		foldConstants(s, n)
 	}
 	return nodes, names, typeNames(types), nil
 }

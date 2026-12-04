@@ -447,6 +447,10 @@ func (db *engine) planMerge(m *mergeStmt, table *catTable, mv *mergeView, bindin
 		if err != nil {
 			return nil, err
 		}
+		// A RETURNING list folds like a select list (planner.md §3.7).
+		for _, n := range nodes {
+			foldConstants(s, n)
+		}
 		returning = &mergeReturning{nodes: nodes, names: names, types: types, derivs: derivs, typmods: typmods}
 	}
 	return &mergePlan{

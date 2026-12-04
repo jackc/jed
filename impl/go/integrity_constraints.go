@@ -197,8 +197,10 @@ func (k *integrityChecker) resolveCheck(table *catTable, c *checkConstraint) (*r
 			return nil, IntegritySkipMissingHostFunction, nil
 		}
 	}
-	node, _, err := resolve(singleScope(k.engine(), table), c.Expr, nil, &aggCtx{collecting: false}, &paramTypes{})
+	s := singleScope(k.engine(), table)
+	node, _, err := resolve(s, c.Expr, nil, &aggCtx{collecting: false}, &paramTypes{})
 	if err == nil {
+		foldConstants(s, node)
 		err = verifyCheckHostDeps(c.Name, node, env.hosts, c.HostDeps)
 		if err != nil {
 			return nil, IntegritySkipMissingHostFunction, nil
