@@ -37,3 +37,4 @@ reindex = 3
 enum_label = 3
 domain_alter = 3
 matview = 4
+catalog_split = 4

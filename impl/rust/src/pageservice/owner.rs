@@ -1445,6 +1445,28 @@ impl PageServiceOwner {
         }
     }
 
+    /// Revoke every connection's write transaction, as the idle-in-transaction timeout would: the
+    /// simulator's `revoke` step, where owner timers are off (simulation-testing.md §5).
+    #[cfg(feature = "sim")]
+    pub(crate) fn sim_revoke_all(&self) {
+        let mut conns: Vec<(u64, Arc<ServerConn>)> = self
+            .conns
+            .lock()
+            .expect("connections lock poisoned")
+            .open
+            .iter()
+            .map(|(id, conn)| (*id, Arc::clone(conn)))
+            .collect();
+        conns.sort_by_key(|(id, _)| *id);
+        // Upgrade the core outside any state guard, so its final drop never runs under one.
+        let shared = self.shared.upgrade();
+        for (_, conn) in conns {
+            let mut state = conn.state.lock().expect("connection state lock poisoned");
+            self.revoke_locked(shared.as_deref(), &mut state);
+        }
+        drop(shared);
+    }
+
     /// End a write transaction for the idle-in-transaction timeout: the gate is released, and the
     /// next write-path request reports `25P03`.
     fn revoke_locked(&self, shared: Option<&Shared>, state: &mut ConnState) {

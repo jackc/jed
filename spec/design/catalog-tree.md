@@ -321,6 +321,11 @@ Each step is testable on its own:
    only format of each, and the mixed-core corpora pass for every pairing.**
 4. Grow the simulator's generator with DDL and `ANALYZE` histories that split and merge catalog
    leaves ([simulation-testing.md](simulation-testing.md)).
+   **Done 2026-12:** the `catalog_split` weight (`ddl-churn`, `service`, `service-relaxed`) creates
+   and drops views whose long literal definitions split and merge the catalog's leaves; the `noop`
+   weight commits a transaction that changes no page (§13.1), and the `revoke` step revokes a page
+   client's write transaction at its owner (§14.1). Both run through page clients in the service
+   profiles.
 
 ## 9. The Go prototype (2026-11-21)
 

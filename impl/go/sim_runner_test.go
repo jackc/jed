@@ -237,7 +237,7 @@ func simParse(text string) (simTrace, error) {
 				}
 				st.pid = pid
 			}
-		case "check", "reopen", "tick":
+		case "check", "reopen", "tick", "revoke":
 		default:
 			return tr, fmt.Errorf("line %d: unknown step %q", n+1, st.kind)
 		}
@@ -1072,6 +1072,34 @@ func (r *simRunner) step(i int) (cont bool) {
 		return true
 	case "tick":
 		r.emit(`{"i":%d,"op":"tick"}`, i)
+		return true
+	case "revoke":
+		// Main's owner revokes every write transaction a page client holds through it, as its
+		// idle-in-transaction timeout would (page-service.md §11.1); owner timers are off here.
+		var owner *pageServiceOwner
+		for _, pid := range r.livePids() {
+			if o := r.procs[pid].db.core.pageOwner(); o != nil {
+				owner = o
+				break
+			}
+		}
+		if owner == nil {
+			r.emit(`{"i":%d,"op":"revoke","skip":true}`, i)
+			return true
+		}
+		for _, sc := range owner.connections() {
+			sc.revoke()
+		}
+		// Every page client's buffer pool is emptied, so its next page read reaches the owner whatever
+		// the core's pool held: a revoked client learns of it at that read (README.md §3.5) in every
+		// core alike, rather than at its commit in one and at a cached read's miss in another.
+		for _, pid := range r.livePids() {
+			if role := r.procs[pid].db.core.role.Load(); role != nil && role.client != nil {
+				role.paging.pool.invalidateAll()
+			}
+		}
+		r.net.settle()
+		r.emit(`{"i":%d,"op":"revoke"}`, i)
 		return true
 	case "disconnect":
 		// The process's connection to the owner ends (S8): both ends see end of stream.

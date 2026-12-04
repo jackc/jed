@@ -72,6 +72,8 @@ export class SimNet implements PageNet {
   readonly records = new Map<string, PsOwnerRecord>();
   private readonly listeners = new Map<string, SimListener>();
   private readonly ends = new Set<SimEnd>();
+  // served is each process's latest service, for the revoke step.
+  private readonly served = new Map<number, SimServed>();
   // frames counts the frames written during the step; at disconnectAt (0: none) the connection
   // carrying that frame ends instead of delivering it (the armed `disconnect` fault).
   frames = 0;
@@ -192,7 +194,18 @@ export class SimNet implements PageNet {
   }
 
   serve(pid: number, args: OwnerServeArgs): OwnerLink {
-    return new SimServed(this, pid, args);
+    const served = new SimServed(this, pid, args);
+    this.served.set(pid, served);
+    return served;
+  }
+
+  // revokeWrites revokes every write transaction a page client holds through pid's service, as its
+  // idle-in-transaction timeout would (the simulator's revoke step). False when pid serves nothing.
+  revokeWrites(pid: number): boolean {
+    const served = this.served.get(pid);
+    if (served === undefined || served.stopped) return false;
+    for (const connection of served.connections) connection.simRevoke();
+    return true;
   }
 }
 

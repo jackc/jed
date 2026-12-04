@@ -306,7 +306,7 @@ fn parse(text: &str) -> Result<Trace, String> {
                 st.params.insert("j".to_string(), fields[1].to_string());
             }
             "corrupt" => params(&mut st, &fields[1..])?,
-            "check" | "reopen" | "tick" => {}
+            "check" | "reopen" | "tick" | "revoke" => {}
             other => return Err(format!("line {}: unknown step {}", n + 1, go_quote(other))),
         }
         tr.steps.push(st);
@@ -1947,6 +1947,29 @@ impl<'a> Runner<'a> {
             }
             "tick" => {
                 self.emit(format!("{{\"i\":{i},\"op\":\"tick\"}}"));
+                return true;
+            }
+            "revoke" => {
+                // Main's owner revokes every write transaction a page client holds through it, as
+                // its idle-in-transaction timeout would (page-service.md §11.1); owner timers are
+                // off here.
+                let owner = self
+                    .live_pids()
+                    .into_iter()
+                    .find(|pid| self.procs[pid].db.sim_is_owner());
+                let Some(owner) = owner else {
+                    self.emit(format!("{{\"i\":{i},\"op\":\"revoke\",\"skip\":true}}"));
+                    return true;
+                };
+                self.procs[&owner].db.sim_revoke_clients();
+                // Every page client's buffer pool is emptied, so its next page read reaches the
+                // owner whatever the core's pool held: a revoked client learns of it at that read
+                // (README.md §3.5) in every core alike.
+                for pid in self.live_pids() {
+                    self.procs[&pid].db.sim_invalidate_client_pool();
+                }
+                self.net.settle();
+                self.emit(format!("{{\"i\":{i},\"op\":\"revoke\"}}"));
                 return true;
             }
             "disconnect" => {

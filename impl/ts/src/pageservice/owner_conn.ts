@@ -839,6 +839,13 @@ export class Connection {
     this.idle = null;
   }
 
+  // simRevoke revokes the write transaction now, as the idle-in-transaction timeout would: the
+  // simulator's revoke step, where owner timers are off (simulation-testing.md §5).
+  simRevoke(): void {
+    this.stopIdle();
+    this.revoke();
+  }
+
   // revoke ends a write transaction that received nothing for the idle-in-transaction timeout
   // (page-service.md §11.1): the gate is released, and the next write-path request reports 25P03.
   private revoke(): void {

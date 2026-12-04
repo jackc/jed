@@ -5774,6 +5774,31 @@ impl Database {
         self.0.service_owner().is_some()
     }
 
+    /// As the page-service owner, revoke every client write transaction held through it (the
+    /// simulator's `revoke` step). False when this handle is not the owner.
+    #[cfg(unix)]
+    pub(crate) fn sim_revoke_clients(&self) -> bool {
+        match self.0.service_owner() {
+            Some(owner) => {
+                owner.sim_revoke_all();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// As a page client, empty the main domain's buffer pool, so the next page read reaches the
+    /// owner (the simulator's `revoke` step).
+    #[cfg(unix)]
+    pub(crate) fn sim_invalidate_client_pool(&self) {
+        if let Some(role) = self.0.current_role()
+            && role.client.is_some()
+            && let Some(paging) = role.paging.as_ref()
+        {
+            paging.invalidate_all();
+        }
+    }
+
     /// Open the database at `path` under the page service over the simulator's hosts (S8): the
     /// election, then the owner or page-client role it wins.
     #[cfg(unix)]

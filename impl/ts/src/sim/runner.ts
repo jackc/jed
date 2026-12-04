@@ -203,6 +203,7 @@ export function parseTrace(text: string): SimTrace {
       case "check":
       case "reopen":
       case "tick":
+      case "revoke":
         break;
       default:
         throw new Error(`line ${n + 1}: unknown step ${JSON.stringify(st.kind)}`);
@@ -1143,6 +1144,25 @@ export class SimRunner {
       case "tick":
         this.emit(`{"i":${i},"op":"tick"}`);
         return true;
+      case "revoke": {
+        // Main's owner revokes every write transaction a page client holds through it, as its
+        // idle-in-transaction timeout would (page-service.md §11.1); owner timers are off here.
+        const owner = this.ownerPid();
+        if (owner < 0 || !this.net.revokeWrites(owner)) {
+          this.emit(`{"i":${i},"op":"revoke","skip":true}`);
+          return true;
+        }
+        // Every page client's buffer pool is emptied, so its next page read reaches the owner whatever
+        // the core's pool held: a revoked client learns of it at that read (README.md §3.5) in every
+        // core alike.
+        for (const pid of this.livePids()) {
+          const core = coreOf(this.procs.get(pid)!.db);
+          if (core.client !== null) core.storage.paging?.invalidateAll();
+        }
+        this.net.pump();
+        this.emit(`{"i":${i},"op":"revoke"}`);
+        return true;
+      }
       case "disconnect": {
         // The process's connection to the owner ends (S8): both ends see end of stream.
         const p = this.procs.get(st.pid);

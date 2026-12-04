@@ -70,7 +70,7 @@ module SimGen
       "spawn" => 0, "exit" => 0, "kill" => 0, "disconnect" => 0,
       "attach" => 0, "corrupt" => 0, "temp_table" => 0, "temp_insert" => 0, "temp_read" => 0,
       "change_key" => 0, "rekey" => 0, "replay" => 0, "restore" => 0, "enum_label" => 0,
-      "domain_alter" => 0, "matview" => 0
+      "domain_alter" => 0, "matview" => 0, "catalog_split" => 0, "noop" => 0, "revoke" => 0
     },
     "values" => {
       "short" => 10, "long_compressible" => 3, "long_incompressible" => 3, "null" => 2, "uuid" => 1,
@@ -193,10 +193,13 @@ module SimGen
       @temps = {}           # the write session's temp tables: name => next id
       @knobs = {}           # the handle settings drawn for the header
       @backups = 0          # backup steps emitted: a restore needs one (the runner skips it otherwise)
+      @catviews = []        # catalog_split's views on main that may exist (catalog-tree.md §8 step 4)
+      @tx_dirty = false     # the open write transaction has issued a statement
     end
 
     def generate
       page_size = @rng.pick(@p["page_sizes"])
+      @page_size = page_size
       cache = @rng.pick(@p["cache_bytes"])
       header = ["# format: simulation", "# profile: #{@p['name']}", "# seed: #{@seed}",
                 "# page_size: #{page_size}"]
@@ -310,6 +313,7 @@ module SimGen
       when "exit" then exit_process if @service
       when "kill" then kill_process_step if @service
       when "disconnect" then emit("disconnect p#{@rng.pick(@procs)}") if @service
+      when "revoke" then revoke if @service
       when "attach" then attach
       when "corrupt" then corrupt
       when "temp_table", "temp_insert", "temp_read" then temp_statement(action)
@@ -326,6 +330,7 @@ module SimGen
       @aborted = false
       @txdb = nil
       @temps = {}
+      @tx_dirty = false
       emit("open #{@writer} write#{in_process(@writer)}")
     end
 
@@ -771,10 +776,70 @@ module SimGen
       when "enum_label" then enum_label
       when "domain_alter" then domain_alter
       when "matview" then matview
+      when "catalog_split" then catalog_split
+      when "noop" then noop
       end
     end
 
-    def on(sql) = emit("on #{@writer} #{sql}")
+    def on(sql)
+      @tx_dirty = true
+      emit("on #{@writer} #{sql}")
+    end
+
+    # Catalog-splitting DDL (catalog-tree.md §8 step 4): views on main whose definitions are long
+    # literals, sized against the page, created and dropped several at a time, so the catalog tree's
+    # leaves split and merge (and its bodies take the compressed and out-of-line forms). The views read
+    # no table, so no other statement depends on them; IF [NOT] EXISTS keeps every statement valid
+    # whether or not an uncertain commit landed. A dropped view whose transaction rolls back is
+    # forgotten, which only leaves it in the catalog.
+    def catalog_split
+      return unless @txdb.nil? || @txdb == "main"
+
+      @txdb = "main"
+      if @catviews.empty? || (@catviews.length < 12 && @rng.chance(600))
+        @rng.range(1, 4).times do
+          name = fresh("cv")
+          pad = Array.new(@rng.range(@page_size / 8, @page_size * 3 / 2)) { "0123456789abcdef"[@rng.range(0, 15)] }.join
+          pad = pad[0, pad.length / 2] * 2 if @rng.chance(400) # compressible
+          on("CREATE VIEW IF NOT EXISTS #{name} AS SELECT '#{pad}' AS pad")
+          @catviews << name
+        end
+      else
+        names = @catviews.sort.select { @rng.chance(500) }
+        names = [@rng.pick(@catviews.sort)] if names.empty?
+        on("DROP VIEW IF EXISTS #{names.join(', ')}")
+        @catviews -= names
+      end
+    end
+
+    # A commit that changes no page (catalog-tree.md §13.1): re-adding a column that exists, as the first
+    # statement of its transaction, then committing. Through a page client such a commit puts the
+    # database entry unchanged, so its delta still lists a page. Re-establishing an uncertain table
+    # first makes the commit an ordinary one.
+    def noop
+      return if @tx_dirty
+
+      t = pick_table
+      return unless t
+
+      on("ALTER TABLE #{t.name} ADD COLUMN IF NOT EXISTS id i64")
+      commit
+    end
+
+    # The owner revokes the write transaction a page client holds through it, as its idle-in-transaction
+    # timeout would (page-service.md §11.1; the simulation runs with owner timers off): the client's
+    # next write-path request fails 25P03, and so does its commit. The model does not track which
+    # process owns, and an owner's own writer is not revoked, so the transaction's changes become
+    # uncertain, as a faulted commit's do.
+    def revoke
+      return unless @writer && @tx_dirty && !@aborted && @procs.length > 1
+
+      emit("revoke")
+      emit(@rng.chance(800) ? "commit #{@writer}" : "rollback #{@writer}")
+      merge_uncertain
+      @writer = nil
+      @working = nil
+    end
 
     # A table the working transaction can use, re-established first if its existence is uncertain.
     def pick_table(only_main: false)

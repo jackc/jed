@@ -387,8 +387,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     SQL. _(size: M)_
 - [x] **Format v56: the catalog as a copy-on-write tree.** → [catalog-tree.md](spec/design/catalog-tree.md)
   - [x] _follow-on:_ the corpus entry for the stricter repair exemption ([catalog-tree.md §10.3](spec/design/catalog-tree.md)): `resource/storage_memory_catalog_exemption.test`. _(size: S)_
-  - [ ] _follow-on:_ grow the simulation generator with catalog-splitting DDL histories and with no-op
-    and revoked commits through a page client (catalog-tree.md §8 step 4). _(size: M)_
+  - [x] _follow-on:_ grow the simulation generator with catalog-splitting DDL histories and with no-op
+    and revoked commits through a page client (catalog-tree.md §8 step 4; the `catalog_split` and
+    `noop` weights and the `revoke` trace step). _(size: M)_
 - [ ] **File upgrade path + on-disk stability commitment (1.0 blocker)** — a reader accepts only the
   current `format_version`, so every bump strands existing files. Decide: upgrade on open, a
   `jed upgrade` carrying older readers, or a frozen format with additive changes only; ratify or
