@@ -261,6 +261,14 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     at estimated cost 0 and wins on tie order, though it still descends at run time
     (`query/composite_key_set.test`, `tenant IN (1, 2) AND tenant > 5 AND id = ANY(…)`). Prefer a
     provably empty candidate in a tie. _(size: S)_
+  - [ ] _follow-on:_ a PK equality on a one-leaf table (`pk_point_tiny`, 12 rows) now estimates
+    cheaper as a full scan, since the descent charges `index_fetch` (32) and the scan does not, but
+    the scan runs 20–36% slower in every core (Go 1.25 → 1.6 µs p50). A descent into a tree whose
+    root is its only leaf reads the same page the scan reads; price it without the fetch, in the
+    estimate and the charge alike, or charge the scan a per-row decode that reflects it. _(size: S)_
+  - [ ] _follow-on:_ a hash join of 50,000 outer rows into a 1,000-row PK inner estimates 4.2M but
+    meters 1.26M, so the planner keeps the index nested loop (1.95M actual). Tighten the hash join's
+    build/probe estimate against its metered charge. _(size: S)_
   - [ ] _follow-on:_ NoREC generators built on tables of about a dozen rows (`or_in`, `interval_set`,
     `any_array`, `composite_key_set`, `pushdown`, `composite_pk`, `correlated`, `index_nested_loop`)
     now full-scan the PK predicates they meant to lower, now that PK point descents are priced. Grow

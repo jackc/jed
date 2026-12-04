@@ -2201,6 +2201,33 @@ Re-run alone, alternating three times, they matched base (overlaps 1.95–2.02 m
 contains 247–248 vs 246–248 µs, text 204–222 vs 223–228 µs). Every answer checksum agreed across
 cores, builds and rounds.
 
+### Cost as a plan input follow-ons
+
+Four lanes cover the five follow-on slices (cost.md §3, estimator.md §8.1).
+`any_array_f32_on_f64_pk` probes eight widened points of a 100k-row `double precision` key through
+`= ANY(real[])`. `derived_body_in_subquery_pk` folds an uncorrelated `IN (SELECT …)` inside a derived
+body once and probes 50 of 100k keys. Each pairs with an `id + 0` fallback that scans.
+`pk_point_tiny` and `join_tiny_pk_inner` watch the plans that flip once PK point descents charge
+`index_fetch`: a 12-row PK equality now full-scans, and a 5,000-row outer hash-joins a 20-row PK inner.
+Alternating runs of base (master `d2103ab51`) and the branch (base, after, base, after), each core's
+own jed harness. Load average was about 1.1–1.5. The base ran the two optimized lanes at 20 iterations
+rather than 2,000, so their checksums differ by iteration count only; at 20 iterations base and
+branch agree. p50, both rounds:
+
+| lane | Go base → after | Rust base → after | TS base → after |
+|---|---|---|---|
+| `any_array_f32_on_f64_pk` | 8.6–8.7 ms → 8.1–8.6 µs | 15.1–15.2 ms → 7.7 µs | 41–43 ms → 39 µs |
+| `_fallback` | 9.4–9.8 → 9.7–10.0 ms | 16.2 → 16.1–16.2 ms | 46–46.5 → 46–48 ms |
+| `derived_body_in_subquery_pk` | 341 ms → 91–92 µs | 280–290 ms → 63–67 µs | 966–990 ms → 218–237 µs |
+| `_fallback` | 392–395 → 31 ms | 272 → 27–28 ms | 930 → 108–111 ms |
+| `join_tiny_pk_inner` | 4.34–4.36 → 2.64–2.76 ms | 3.08–3.11 → 2.47–2.57 ms | 13.2–14.0 → 9.3–9.5 ms |
+| `pk_point_tiny` | 1.25 → 1.60–1.61 µs | 1.67–1.68 → 2.16–2.28 µs | 5.65–5.80 → 6.26–6.74 µs |
+
+The derived-body fallback also gains about 10×: its membership subquery now runs once rather than per
+body row. `pk_point_tiny` is a regression of 20–36% in every core. The estimate prefers the one-leaf
+full scan, though a descent into that leaf reads the same page; [TODO.md](../../TODO.md) carries the
+follow-on. Every lane's checksum agreed across cores, builds and rounds.
+
 ### Unchanged writable commit regression
 
 `go test -C impl/go -run '^$' -bench BenchmarkWritableNoopCommit -benchtime=300x -count=3`

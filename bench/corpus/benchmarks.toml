@@ -4466,3 +4466,131 @@ setup_sql = [
   "CREATE TABLE in_items (id bigint PRIMARY KEY, v bigint)",
   "INSERT INTO in_items SELECT g, g * 7 FROM generate_series(1, 100000) AS g"
 ]
+
+# `f64key = ANY(f32[])` (query.any_array_point_lookup, the float pair): each f32 element widens
+# exactly to an f64 point, so the array bounds the key and the scan probes eight points. The fallback
+# hides the key in arithmetic, so it scans 100k rows.
+[[bench]]
+name = "any_array_f32_on_f64_pk"
+description = "double precision PK = ANY(real[]) on 100k rows; eight widened point probes"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(v) FROM float_pk_orders WHERE id = ANY(CAST('{17,4242,90001,555,77777,31,12345,64000}' AS real[]))"
+warmup = 100
+iterations = 2000
+seed = 4401
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS float_pk_orders",
+  "CREATE TABLE float_pk_orders (id double precision PRIMARY KEY, v bigint)",
+  "INSERT INTO float_pk_orders SELECT CAST(g AS double precision), g * 3 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "any_array_f32_on_f64_pk_fallback"
+description = "Full-scan reference for any_array_f32_on_f64_pk: id + 0 defeats the bound"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(v) FROM float_pk_ref WHERE id + 0 = ANY(CAST('{17,4242,90001,555,77777,31,12345,64000}' AS real[]))"
+warmup = 2
+iterations = 20
+seed = 4402
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS float_pk_ref",
+  "CREATE TABLE float_pk_ref (id double precision PRIMARY KEY, v bigint)",
+  "INSERT INTO float_pk_ref SELECT CAST(g AS double precision), g * 3 FROM generate_series(1, 100000) AS g"
+]
+
+# An uncorrelated `IN (SELECT …)` inside a derived-table body (cost.md §3 "Subqueries"): it runs once
+# when the body is set up, so the body's PK interval set probes the 50 picked keys of 100k rows. The
+# fallback hides the key in arithmetic, so the body scans every row and tests membership per row.
+[[bench]]
+name = "derived_body_in_subquery_pk"
+description = "Derived body id IN (SELECT k FROM 50 picks) over 100k rows; the subquery folds once and probes"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(d.v) FROM (SELECT v FROM body_orders WHERE id IN (SELECT k FROM body_picks)) AS d"
+warmup = 100
+iterations = 2000
+seed = 4403
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS body_orders",
+  "DROP TABLE IF EXISTS body_picks",
+  "CREATE TABLE body_orders (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO body_orders SELECT g, g * 3 FROM generate_series(1, 100000) AS g",
+  "CREATE TABLE body_picks (k bigint PRIMARY KEY)",
+  "INSERT INTO body_picks SELECT g * 1999 FROM generate_series(1, 50) AS g"
+]
+
+[[bench]]
+name = "derived_body_in_subquery_pk_fallback"
+description = "Full-scan reference for derived_body_in_subquery_pk: id + 0 defeats the bound"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(d.v) FROM (SELECT v FROM body_ref_orders WHERE id + 0 IN (SELECT k FROM body_ref_picks)) AS d"
+warmup = 2
+iterations = 20
+seed = 4404
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS body_ref_orders",
+  "DROP TABLE IF EXISTS body_ref_picks",
+  "CREATE TABLE body_ref_orders (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO body_ref_orders SELECT g, g * 3 FROM generate_series(1, 100000) AS g",
+  "CREATE TABLE body_ref_picks (k bigint PRIMARY KEY)",
+  "INSERT INTO body_ref_picks SELECT g * 1999 FROM generate_series(1, 50) AS g"
+]
+
+# PK point descents priced (cost.md §3 "index_fetch"): on a 12-row table an equality now estimates
+# cheaper as a full scan of its one leaf, as PostgreSQL's seq scan on a tiny table does. The flip
+# measured 20-36% slower than the point descent (benchmarks.md "Cost as a plan input follow-ons");
+# this lane tracks the TODO follow-on that prices a descent into a one-leaf tree.
+[[bench]]
+name = "pk_point_tiny"
+description = "PK equality on a 12-row table; a one-leaf full scan since point descents are priced"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT v FROM tiny_pk WHERE id = $1"
+warmup = 5000
+iterations = 100000
+seed = 4405
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS tiny_pk",
+  "CREATE TABLE tiny_pk (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO tiny_pk SELECT g, g * 3 FROM generate_series(1, 12) AS g"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 12
+
+# A join into a 20-row PK inner: with each probe priced as an index_fetch, 5,000 outer rows hash-join
+# the inner instead of descending its PK once per row.
+[[bench]]
+name = "join_tiny_pk_inner"
+description = "5,000-row outer equijoined to a 20-row PK inner; a hash join since point descents are priced"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(i.v) FROM tiny_join_outer o JOIN tiny_join_inner i ON i.id = o.k"
+warmup = 50
+iterations = 1000
+seed = 4406
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS tiny_join_outer",
+  "DROP TABLE IF EXISTS tiny_join_inner",
+  "CREATE TABLE tiny_join_outer (id bigint PRIMARY KEY, k bigint)",
+  "INSERT INTO tiny_join_outer SELECT g, g % 20 + 1 FROM generate_series(1, 5000) AS g",
+  "CREATE TABLE tiny_join_inner (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO tiny_join_inner SELECT g, g * 3 FROM generate_series(1, 20) AS g"
+]

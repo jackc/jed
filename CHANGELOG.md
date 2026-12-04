@@ -173,6 +173,25 @@ All notable changes to jed are documented here. The format follows
   reach a `max_cost` ceiling sooner. The planner now prefers a full scan unless an index admits a
   small share of the table: before this change it chose a secondary-index range up to about 50%
   selectivity, 2–20× slower than the full scan.
+- **Cost of primary-key point lookups.** A whole-key primary-key lookup (`WHERE id = 5`, each point
+  of an `IN` list or `= ANY`, each probe of an index nested loop or correlated subquery into a primary
+  key) now charges one `index_fetch` too, hit or miss ([cost.md §3](spec/design/cost.md)). A primary-key
+  range, a composite-key prefix and adjacent points merged into one range charge none. Point lookups
+  report 32 more cost each. On a table of about a dozen rows the planner now full-scans an equality, as
+  PostgreSQL's analyzed seq scan does, and large `IN` lists and index-nested-loop joins compete with
+  full scans and hash joins on the same terms as secondary-index lookups. That tiny-table scan runs
+  20–36% slower than the lookup did (about 0.4 µs per query); pricing a lookup into a one-page table
+  is a follow-on in [TODO.md](TODO.md).
+- **Planning reads more values** ([estimator.md](spec/design/estimator.md)):
+  - an uncorrelated subquery inside a derived table, view, `LATERAL` or CTE body runs once when the
+    body is set up, so a key-bound `IN (SELECT …)` there probes the key instead of scanning
+    ([cost.md §3](spec/design/cost.md) "Subqueries");
+  - a subquery in an `INSERT … VALUES` slot is planned with the bound parameter values, as a
+    `SELECT` is (estimator.md §6.1);
+  - an analyzed partial index's scan estimates its rows from the predicate columns' statistics
+    rather than a fixed fraction ([indexes.md §9.2](spec/design/indexes.md));
+  - `f64key = ANY('{…}'::f32[])`, and an `f64[]` against an `f32` key, now bound the key: each
+    element converts exactly to the key's type, and one no `f32` holds contributes no point.
 
 ### Fixed
 
