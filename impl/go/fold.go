@@ -74,7 +74,7 @@ func foldSelf(db *engine, e *rExpr) {
 	if foldOperandsConstant(e) {
 		env := &evalEnv{exec: db}
 		v, err := e.eval(nil, env, newMeterWithLimit(foldCostLimit))
-		if err == nil && foldValueInDomain(v) {
+		if err == nil && foldValueInDomain(v) && foldSizeOK(e, v) {
 			*e = *valueToRExpr(v)
 			return
 		}
@@ -188,15 +188,50 @@ func pruneArms(e *rExpr) {
 func foldAdmitted(e *rExpr) bool {
 	switch e.kind {
 	case reCast, reNeg, reNot, reArith, reCompare, reAnd, reOr, reIsNull, reDistinct,
-		reCase, reCoalesce, reGreatestLeast, reArray:
+		reCase, reCoalesce, reGreatestLeast, reArray, reLike, reCasing:
 		return true
+	case reScalarFunc:
+		return scalarFuncFoldable(e.sfunc)
 	}
 	return false
+}
+
+// scalarFuncFoldable reports whether a built-in call folds: the catalog classifies its name
+// traps = false (functions.md §15) — immutable, reading only its arguments, raising nothing.
+func scalarFuncFoldable(f scalarFunc) bool {
+	if f == sfByteaConcat || f == sfTextConcat {
+		// The || forms have no catalog row (Rust names them bytea_concat / text_concat).
+		return false
+	}
+	name := explainScalarFunc(f)
+	found := false
+	for i := range operators {
+		if operators[i].Name == name {
+			if operators[i].Traps {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+
+// foldMaxCallBytes is the largest folded function-call value (planner.md §3.7), in payload bytes.
+const foldMaxCallBytes = 1024
+
+// foldSizeOK is the output-size bound on a folded function call (planner.md §3.7).
+func foldSizeOK(e *rExpr, v Value) bool {
+	return (e.kind != reScalarFunc && e.kind != reCasing) || memPayloadBytes(v) <= foldMaxCallBytes
 }
 
 // foldOperandsConstant reports whether every operand of an admitted node is a constant in the
 // fold value domain.
 func foldOperandsConstant(e *rExpr) bool {
+	// Text → date / timestamp / interval parses the clock-relative specials (date.md §6).
+	if e.kind == reCast && (e.operand.kind == reConstText || e.operand.kind == reConstBpchar) &&
+		(e.result.IsDate() || e.result.IsTimestamp() || e.result.IsInterval()) {
+		return false
+	}
 	for _, c := range []*rExpr{e.operand, e.lhs, e.rhs, e.caseEls} {
 		if c != nil && !foldConstant(c) {
 			return false
@@ -219,7 +254,7 @@ func foldOperandsConstant(e *rExpr) bool {
 func foldConstant(e *rExpr) bool {
 	switch e.kind {
 	case reConstNull, reConstInt, reConstBool, reConstText, reConstBpchar, reConstDecimal, reConstBytea,
-		reConstUuid, reConstFloat32, reConstFloat64:
+		reConstUuid, reConstFloat32, reConstFloat64, reConstDate, reConstTimestamp, reConstInterval:
 		return true
 	case reConstArray:
 		return foldArrayInDomain(e.cArray)
@@ -228,10 +263,12 @@ func foldConstant(e *rExpr) bool {
 }
 
 // foldValueInDomain is the fold value domain (planner.md §3.7): NULL, the integers, decimal,
-// f32/f64, boolean, text, bytea, uuid, and arrays of those.
+// f32/f64, boolean, text, bytea, uuid, date, timestamp, interval, and arrays of those.
+// timestamptz is out: nearly every operation over it reads the session time zone.
 func foldValueInDomain(v Value) bool {
 	switch v.kind {
-	case ValNull, ValInt, ValBool, ValText, ValDecimal, ValBytea, ValUUID, ValFloat32, ValFloat64:
+	case ValNull, ValInt, ValBool, ValText, ValDecimal, ValBytea, ValUUID, ValFloat32, ValFloat64,
+		ValDate, ValTimestamp, ValInterval:
 		return true
 	case ValArray:
 		return foldArrayInDomain(v.arrayVal())

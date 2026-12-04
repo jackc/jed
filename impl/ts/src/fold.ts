@@ -11,7 +11,9 @@
 import { Meter } from "./cost.ts";
 import { EngineError } from "./errors.ts";
 import { evalExpr } from "./eval.ts";
-import { type EvalEnv, type RExpr, valueToRExpr } from "./executor.ts";
+import { type EvalEnv, type RExpr, type ScalarFuncName, valueToRExpr } from "./executor.ts";
+import { payloadBytes } from "./memsize.ts";
+import { OPERATORS } from "./operators.ts";
 import type { Value } from "./value.ts";
 
 // FOLD_COST_LIMIT bounds one fold attempt's evaluation work (planner.md §3.7). An attempt that
@@ -37,7 +39,7 @@ function foldNode(e: RExpr, env: EvalEnv): RExpr {
       if (!(err instanceof EngineError)) throw err;
       v = null;
     }
-    if (v !== null && foldValueInDomain(v)) return valueToRExpr(v);
+    if (v !== null && foldValueInDomain(v) && foldSizeOk(e, v)) return valueToRExpr(v);
   }
   return pruneArms(foldConnective(e));
 }
@@ -253,10 +255,34 @@ function foldAdmitted(e: RExpr): boolean {
     case "coalesce":
     case "greatestLeast":
     case "array":
+    case "like":
+    case "casing":
       return true;
+    case "scalarFunc":
+      return scalarFuncFoldable(e.func);
     default:
       return false;
   }
+}
+
+// scalarFuncFoldable reports whether a built-in call folds: the catalog classifies its name
+// traps = false (functions.md §15) — immutable, reading only its arguments, raising nothing.
+function scalarFuncFoldable(func: ScalarFuncName): boolean {
+  let found = false;
+  for (const op of OPERATORS) {
+    if (op.name !== func) continue;
+    if (op.traps) return false;
+    found = true;
+  }
+  return found;
+}
+
+// FOLD_MAX_CALL_BYTES is the largest folded function-call value (planner.md §3.7), in payload bytes.
+const FOLD_MAX_CALL_BYTES = 1024;
+
+// foldSizeOk is the output-size bound on a folded function call (planner.md §3.7).
+function foldSizeOk(e: RExpr, v: Value): boolean {
+  return (e.kind !== "scalarFunc" && e.kind !== "casing") || payloadBytes(v) <= FOLD_MAX_CALL_BYTES;
 }
 
 // foldOperandsConstant reports whether every operand of an admitted node is a constant in the fold
@@ -264,6 +290,14 @@ function foldAdmitted(e: RExpr): boolean {
 function foldOperandsConstant(e: RExpr): boolean {
   switch (e.kind) {
     case "cast":
+      // Text → date / timestamp / interval parses the clock-relative specials (date.md §6).
+      return (
+        foldConstant(e.operand) &&
+        !(
+          (e.operand.kind === "constText" || e.operand.kind === "constBpchar") &&
+          (e.target === "date" || e.target === "timestamp" || e.target === "interval")
+        )
+      );
     case "neg":
     case "not":
     case "isNull":
@@ -284,6 +318,12 @@ function foldOperandsConstant(e: RExpr): boolean {
       return e.args.every(foldConstant);
     case "array":
       return e.elements.every(foldConstant);
+    case "like":
+      return foldConstant(e.lhs) && foldConstant(e.rhs);
+    case "scalarFunc":
+      return e.args.every(foldConstant);
+    case "casing":
+      return foldConstant(e.arg);
     default:
       return false;
   }
@@ -301,6 +341,9 @@ function foldConstant(e: RExpr): boolean {
     case "constBytea":
     case "constUuid":
     case "constFloat":
+    case "constDate":
+    case "constTimestamp":
+    case "constInterval":
       return true;
     case "constArray":
       return foldValueInDomain(e.value);
@@ -310,7 +353,8 @@ function foldConstant(e: RExpr): boolean {
 }
 
 // foldValueInDomain is the fold value domain (planner.md §3.7): NULL, the integers, decimal,
-// f32/f64, boolean, text, bytea, uuid, and arrays of those.
+// f32/f64, boolean, text, bytea, uuid, date, timestamp, interval, and arrays of those. timestamptz
+// is out: nearly every operation over it reads the session time zone.
 function foldValueInDomain(v: Value): boolean {
   switch (v.kind) {
     case "null":
@@ -322,6 +366,9 @@ function foldValueInDomain(v: Value): boolean {
     case "uuid":
     case "f32":
     case "f64":
+    case "date":
+    case "timestamp":
+    case "interval":
       return true;
     case "array":
       return v.elements.every((el) => el.kind !== "array" && foldValueInDomain(el));
