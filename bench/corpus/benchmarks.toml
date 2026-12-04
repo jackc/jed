@@ -4593,3 +4593,105 @@ setup_sql = [
   "CREATE TABLE tiny_join_inner (id bigint PRIMARY KEY, v bigint)",
   "INSERT INTO tiny_join_inner SELECT g, g * 3 FROM generate_series(1, 20) AS g"
 ]
+
+# The safe-conjunct gate's value proofs (planner.md §3.5): an integer `%` by a literal divisor
+# outside {0, −1} cannot trap, so `l.id % 50 = 0` runs inside the left scan. As in
+# safe_conjunct_pushdown_join, each 4,000-row input keeps 2% and the expression ON key keeps a nested
+# loop: ON runs over 80 × 80 pairs. Before the proof the modulus stayed above the join (4,000 × 80).
+[[bench]]
+name = "safe_conjunct_pushdown_join_mod"
+description = "An integer `%` conjunct runs inside the scan: 80×80 nested-loop pairs instead of 4,000×80"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM scm_left l JOIN scm_right r ON l.k + 0 = r.k WHERE l.id % 50 = 0 AND r.s LIKE 'ab_'"
+warmup = 27
+iterations = 270
+seed = 4501
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS scm_right",
+  "DROP TABLE IF EXISTS scm_left",
+  "CREATE TABLE scm_left (id bigint PRIMARY KEY, k bigint, s text)",
+  "CREATE TABLE scm_right (id bigint PRIMARY KEY, k bigint, s text)",
+  "INSERT INTO scm_left SELECT g, g % 400, CASE WHEN g % 50 = 0 THEN 'abc' ELSE 'abcdef' END FROM generate_series(1, 4000) AS g",
+  "INSERT INTO scm_right SELECT g, g % 400, CASE WHEN g % 50 = 0 THEN 'abc' ELSE 'abcdef' END FROM generate_series(1, 4000) AS g"
+]
+
+# A costed hash join's residual ON may hold any gate-safe conjunct (planner.md §5.3): beside the
+# bare key `l.k = r.k`, `l.id < r.id / 2` is checked on key-matched pairs only. Before, an arithmetic
+# residual kept the join a nested loop over all 1,000 × 1,000 candidates.
+[[bench]]
+name = "hash_join_residual_arith"
+description = "Hash join with an arithmetic residual ON: 5,000 key matches checked instead of 1M candidates"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM hjr_left l JOIN hjr_right r ON l.k = r.k AND l.id < r.id / 2"
+warmup = 18
+iterations = 180
+seed = 4502
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS hjr_right",
+  "DROP TABLE IF EXISTS hjr_left",
+  "CREATE TABLE hjr_left (id bigint PRIMARY KEY, k bigint)",
+  "CREATE TABLE hjr_right (id bigint PRIMARY KEY, k bigint)",
+  "INSERT INTO hjr_left SELECT g, g % 200 FROM generate_series(1, 1000) AS g",
+  "INSERT INTO hjr_right SELECT g, g % 200 FROM generate_series(1, 1000) AS g"
+]
+
+# CASE / COALESCE arm pruning (planner.md §3.7): `COALESCE(NULL, id)` folds to `id`, so the equality
+# seeks the primary key of 100k rows. Before, the COALESCE hid the key and every row was scanned.
+[[bench]]
+name = "coalesce_pk_fold"
+description = "COALESCE(NULL, id) = k on 100k rows; arm pruning leaves a PK point lookup"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT v FROM coalesce_orders WHERE COALESCE(NULL, id) = 42424"
+warmup = 100
+iterations = 2000
+seed = 4503
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS coalesce_orders",
+  "CREATE TABLE coalesce_orders (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO coalesce_orders SELECT g, g * 3 FROM generate_series(1, 100000) AS g"
+]
+
+# Folding a non-trapping built-in call and date arithmetic (planner.md §3.7): `length('abcdef') * 7000`
+# and `DATE '2000-01-01' + 4242` fold to literals, so each equality seeks its primary key.
+[[bench]]
+name = "function_fold_pk"
+description = "id = length('abcdef') * 7000 on 100k rows; the folded call bounds the PK"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT v FROM fnfold_orders WHERE id = length('abcdef') * 7000"
+warmup = 100
+iterations = 2000
+seed = 4504
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS fnfold_orders",
+  "CREATE TABLE fnfold_orders (id bigint PRIMARY KEY, v bigint)",
+  "INSERT INTO fnfold_orders SELECT g, g * 3 FROM generate_series(1, 100000) AS g"
+]
+
+[[bench]]
+name = "date_fold_pk"
+description = "d = DATE '2000-01-01' + 4242 on a 100k-row date PK; the folded date bounds the key"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT v FROM datefold_orders WHERE d = DATE '2000-01-01' + 4242"
+warmup = 100
+iterations = 2000
+seed = 4505
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS datefold_orders",
+  "CREATE TABLE datefold_orders (d date PRIMARY KEY, v bigint)",
+  "INSERT INTO datefold_orders SELECT DATE '2000-01-01' + g, g * 3 FROM generate_series(1, 100000) AS g"
+]

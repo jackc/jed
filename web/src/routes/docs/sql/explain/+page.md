@@ -282,9 +282,11 @@ Before choosing access paths, jed rewrites the `WHERE` in two ways. In a join, a
 mentions only one base table and **cannot raise an error** runs **inside that table's scan**, so
 rejected rows never reach the join. That covers comparisons, `IS [NOT] NULL`, `IS [NOT] DISTINCT
 FROM`, and `AND`/`OR`/`NOT` over columns, literals, and parameters, plus the casts and functions that
-never fail (`length`, `lower`/`upper`, the trims, `starts_with`, `strpos`, integer → `text`/`decimal`/
-float casts, …) and a `LIKE`/`ILIKE` whose pattern is known not to end in a lone `\` (a bound
-parameter counts, see below). Arithmetic and anything else that can fail stays where you wrote it. EXPLAIN shows it on the `Scan` as `filter:conjuncts=N`
+never fail (`length`, `lower`/`upper`, the trims, `starts_with`, `strpos`, `left`/`right`, the digests,
+integer → `text`/`decimal`/float casts, date/time → `text` casts, …), a `LIKE`/`ILIKE` whose pattern is
+known not to end in a lone `\`, a regular-expression match whose pattern compiles, and integer `/` or
+`%` by a divisor other than `0` and `-1` (a bound parameter counts, see below). Other arithmetic and
+anything else that can fail stays where you wrote it. EXPLAIN shows it on the `Scan` as `filter:conjuncts=N`
 (`VERBOSE` spells the expression), and the `Filter` node above the join keeps only what still needs
 both sides (it disappears when nothing is left). Conditions on the NULL-extended side of an outer join
 stay above the join, where they see the NULL-extended rows.
@@ -301,11 +303,17 @@ none of its `SET` or `RETURNING` expressions, and changes nothing.
 
 An expression built only from literals is computed once, while the query is planned, and replaced by
 its value: arithmetic, comparisons, casts, `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `CASE`, `COALESCE`,
-`GREATEST`/`LEAST`, and `ARRAY[…]` over numbers, booleans, text, `bytea`, and `uuid`. The folded value
-costs nothing per row, and it counts as a literal for everything above: `id = 1 + 2` bounds the
-primary key, and a `1 = 1` beside another condition drops out of the filter. `VERBOSE` shows the
-folded expressions. An expression that would fail (`1 / 0`) is left as written, so it still fails
-only if a row reaches it. Parameters, columns, function calls, and date/time values are not folded.
+`GREATEST`/`LEAST`, `ARRAY[…]`, `LIKE`, and the functions that never fail (`length`, `lower`, `md5`, …,
+when the result is at most 1 KiB), over numbers, booleans, text, `bytea`, `uuid`, `date`, `timestamp`,
+and `interval`. This happens in every clause — the select list, `WHERE`, `ORDER BY`, `GROUP BY`,
+`SET`, `VALUES`, `RETURNING`, `CHECK`, and `DEFAULT`. A `CASE` arm whose condition is a constant false
+or `NULL` is dropped, and a constant true one ends the `CASE`; `COALESCE` drops `NULL` arguments and
+stops at a constant one. The folded value costs nothing per row, and it counts as a literal for
+everything above: `id = 1 + 2` and `COALESCE(NULL, id) = 3` bound the primary key, and a `1 = 1`
+beside another condition drops out of the filter. `VERBOSE` shows the folded expressions. An
+expression that would fail (`1 / 0`) is left as written, so it still fails only if a row reaches it.
+Parameters, columns, functions that can fail or that read the session (`now()`, `repeat`, …), regular
+expressions, and `timestamptz`, JSON, range, and composite values are not folded.
 
 <LiveSql demo="constantFolding" seed={seed} query={constantFolding} rows={4} />
 

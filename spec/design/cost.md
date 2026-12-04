@@ -120,7 +120,11 @@ hard-fenced inputs retain their staged policies ([estimator.md §9–§10](estim
   cost track how many literals the parser happened to fold, an accidental property; cost
   must track genuine evaluation work. A subtree of constants that plan-time constant folding
   ([planner.md](planner.md) §3.7) evaluates once becomes such a leaf, so it charges nothing at
-  run time either. A **decimal** arithmetic/comparison node additionally
+  run time either — in every clause it folds in (assignments, `VALUES` slots, `RETURNING`,
+  `CHECK`, `DEFAULT`, sort / grouping / window keys), including a folded `traps = false` function
+  call, `LIKE`, and a date / timestamp / interval subtree. A `CASE` or `COALESCE` that arm pruning
+  reduces to one operand loses its own `operator_eval` too (planner.md §3.7 states each decision and
+  its corpus pins). A **decimal** arithmetic/comparison node additionally
   charges size-scaled `decimal_work` — the dedicated subsection below. A reference to a **virtual
   generated column** is not a leaf: it is its expansion, charged like the written-out expression,
   plus one `operator_eval` for an assignment coercion to the column type and two for a

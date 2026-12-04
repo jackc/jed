@@ -146,6 +146,25 @@ All notable changes to jed are documented here. The format follows
   table of typical values is about 15% larger on disk ([decimal.md §6a](spec/design/decimal.md)).
 - **Plan-time constant folding.** Constant subexpressions are evaluated once while planning and
   charge no cost; folded constants can also bound an index scan ([planner.md §3.7](spec/design/planner.md)).
+  Folding covers:
+  - every clause that evaluates an expression per row: `UPDATE`, `ON CONFLICT … DO UPDATE` and
+    `MERGE` assignments, `INSERT … VALUES` slots, `RETURNING`, `CHECK`, column `DEFAULT`s, and
+    `ORDER BY`, `GROUP BY` and window keys (`INSERT INTO c VALUES (2, 10 + 1)` now costs what
+    `VALUES (2, 11)` costs);
+  - `CASE` and `COALESCE` arms: a constant `FALSE`/`NULL` condition or `NULL` argument is dropped
+    and a constant `TRUE` condition or non-`NULL` argument ends the expression, so
+    `WHERE COALESCE(NULL, id) = 2` uses the primary key;
+  - calls of built-in functions that cannot raise (`length`, `lower`, `upper`, `left`, `strpos`,
+    `md5`, `sha256`, `sign`, …) with a result of at most 1 KiB, and `LIKE` / `ILIKE`;
+  - `date`, `timestamp` and `interval` arithmetic, comparisons and casts to text.
+
+  Statements with such constant parts report a lower cost.
+- **More predicates move toward the tables they filter** ([planner.md §3.5](spec/design/planner.md)):
+  integer `/` and `%` by a literal or bound divisor other than `0` and `-1`; regular-expression
+  matches whose pattern compiles at plan time; `left`, `right`, `to_hex`, `sign`, `scale`,
+  `min_scale`, `trim_scale`, `uuid_extract_version`, `uuid_extract_timestamp`, the SHA-2 digests and
+  `pi`; and `date`, `timestamp` and `interval` casts to text. A cost-chosen hash join may now check
+  any such condition as part of its `ON` on matched pairs, not only column comparisons.
 - **Uncorrelated subqueries run at most once, on first use**, in every clause of a query (inside a
   derived-table, view or CTE body they still run with the body). One that no row reaches no longer
   raises an error or charges cost, as in PostgreSQL.

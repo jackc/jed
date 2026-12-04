@@ -267,20 +267,48 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   ([determinism.md](spec/design/determinism.md)). Needs the thread-count `CreateOptions` knob and a
   design doc first. _(size: XL)_
 - [x] **Predicate pushdown + contradiction detection.** → [planner.md §3](spec/design/planner.md)
-  - [ ] _follow-on:_ push into each reference of a multiply-referenced `NOT MATERIALIZED` CTE (needs a
-    planning-work bound), into a CTE referenced from a data-modifying part, and through a lateral
-    relation.
-  - [ ] _follow-on:_ more proofs for the safe-conjunct gate ([planner.md §3.5](spec/design/planner.md)):
-    integer `/` and `%` by a divisor outside {0, −1}, regexes that compile at plan time, the remaining
-    non-trapping built-ins, the datetime renders; and widening the hash join's residual gate beyond
-    bare-column comparisons.
+  - [ ] _follow-on:_ push into each reference of a multiply-referenced `NOT MATERIALIZED` CTE. Each
+    reference would plan its own copy of the body with its own pushed conjuncts, so planning work
+    grows with references × body size; needs a specified planning-work bound (and a cost decision
+    for the re-planned copies) before any core implements it. _(size: M)_
+  - [ ] _follow-on:_ push into a CTE referenced from a data-modifying part (`WITH c AS (SELECT …)
+    UPDATE t … FROM c WHERE c.k = 1`). A data-modifying part is planned only when it runs, after
+    the `WITH` has fixed each CTE's mode from the static reference count, so such a reference
+    disqualifies inlining (planner.md §3.4); the DML planners' FROM / USING references would have to
+    expand the body themselves, in all three cores. _(size: M)_
+  - [ ] _follow-on:_ push through a lateral relation (a conjunct on a `LATERAL (SELECT …)` output into
+    its body). The body must be re-planned against the prefix scope of the relations before it
+    (`plan_derived_bodies` / `planDerivedBodies` rebuild over `finalized[..i]`), in all three
+    planners. _(size: M)_
+  - [ ] _follow-on:_ more safe-conjunct proofs ([planner.md §3.5](spec/design/planner.md)): a regex
+    flag string or `SIMILAR TO … ESCAPE` pattern proven at plan time, and the remaining trapping
+    built-ins whose trap is value-provable (`substr` with a literal non-negative length, say).
 - [x] **Plan-time constant folding.** → [planner.md §3.7](spec/design/planner.md)
-  - [ ] _follow-on (each its own cost decision + NoREC growth):_ immutable functions and LIKE/regex by
-    catalog volatility (with an output-size bound); the datetime/interval/json/range/composite types;
-    the remaining clauses (UPDATE assignments, `INSERT … VALUES`, RETURNING, CHECK, DEFAULT, ORDER BY /
-    GROUP BY / window keys); bound parameters in a custom plan; CASE/COALESCE arm pruning.
-  - [ ] _follow-on:_ CSE, and eliding a pushed recheck its access bound already guarantees (each
-    needs its own cost decision).
+  - [ ] _decide (maintainer):_ fold the remaining immutable functions and regex matches. Folding runs
+    under its own 10,000-unit meter, outside the statement's cost ceiling and scalar allowance, so a
+    constant `repeat`, `replace` or regex call would no longer raise the `54P01` / `54P04` its
+    statement's limits set (`resource/scalar_memory.test`, `resource/regex_program_limit.test`). Only
+    the `traps = false` built-ins and LIKE fold today. Choose between charging fold work to the
+    statement (it is not metered today, and cached plans are shared) and keeping the guardrail
+    kernels unfolded; the float transcendentals stay out either way (cross-core ULP differences
+    would reach estimates and EXPLAIN). _(size: M)_
+  - [ ] _decide (maintainer):_ fold bound parameters in a custom plan. estimator.md §6.1 promises
+    that a custom plan executes the same expressions as the generic one and renders `$N`
+    symbolically; folding a bound value breaks both, and every plan with a parameter in a foldable
+    tree would become parameter-sensitive (custom-planned on every execution, filling the
+    sensitive-plan memo). _(size: M)_
+  - [ ] _follow-on:_ fold the json/jsonb, range and composite types. Each needs its operators
+    admitted (they are function-call or operator nodes the fold does not take) and range ops over
+    `timestamptz` read the input zone; json needs an output-size bound like function calls.
+    _(size: M)_
+  - [ ] _follow-on:_ fold a timestamptz subtree whose evaluation reads no zone (a comparison of two
+    instants, `tstz - tstz`); today every timestamptz value is outside the fold domain. _(size: S)_
+  - [ ] _follow-on:_ CSE (each evaluation of a repeated subexpression charges today; a cost decision
+    and a cross-core rule for which repeats are shared). _(size: L)_
+  - [ ] _follow-on:_ elide a pushed recheck an access bound already guarantees (`id = 5` stays a
+    filter over the PK-bound scan and charges one `operator_eval` per fetched row). Re-pins most
+    point- and range-lookup costs in every core; each access-path kind (PK, secondary range, GIN,
+    GiST, interval set) needs its own proof that the bound implies the conjunct. _(size: L)_
 
 ---
 

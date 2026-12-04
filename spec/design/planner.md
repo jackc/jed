@@ -1027,8 +1027,8 @@ bound.
 ## 7. Where future passes plug in
 
 - **Further stage-2 rewrites** (TODO.md) — pushdown into widened set-operation arms and through
-  lateral relations; widening constant folding (§3.7) to immutable functions, the remaining
-  operators and types, and the remaining clauses — each under the §3 contract with its own cost
-  decision.
+  lateral relations; widening constant folding (§3.7) to the remaining immutable functions, regex,
+  bound parameters, and the json, range, composite, and timestamptz types — each under the §3
+  contract with its own cost decision (TODO.md records the open decisions).
 - **New physical rules** (the hash join above and later access paths tracked in TODO.md) land as
   discrete rule functions in the §4 inventory, each with its NoREC relation.
