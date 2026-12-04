@@ -39,7 +39,7 @@ function foldNode(e: RExpr, env: EvalEnv): RExpr {
     }
     if (v !== null && foldValueInDomain(v)) return valueToRExpr(v);
   }
-  return foldConnective(e);
+  return pruneArms(foldConnective(e));
 }
 
 // foldChildren folds every child of e (bottom-up) in place. A subquery body is resolved — and
@@ -198,6 +198,42 @@ function foldConnective(e: RExpr): RExpr {
     return e.lhs.value === decides ? { kind: "constBool", value: decides } : e.rhs;
   }
   if (e.rhs.kind === "constBool" && e.rhs.value !== decides) return e.lhs;
+  return e;
+}
+
+// pruneArms prunes a CASE's or COALESCE's constant arms (planner.md §3.7), its operands already
+// folded. CASE drops each arm whose condition is a constant FALSE or NULL; the first arm whose
+// condition is a constant TRUE ends it, its result becoming the ELSE. COALESCE drops each constant
+// NULL argument; the first non-NULL constant ends it. A CASE left with no arm becomes its ELSE, a
+// COALESCE left with one argument becomes it and with none becomes NULL. A node whose type is
+// decimal is left as written: it widens integer results, which its bare result would not.
+function pruneArms(e: RExpr): RExpr {
+  if (e.kind === "case" && !e.coerceDecimal) {
+    const kept: { cond: RExpr; result: RExpr }[] = [];
+    let els = e.els;
+    for (const arm of e.arms) {
+      const c = arm.cond;
+      if (c.kind === "constNull" || (c.kind === "constBool" && !c.value)) continue;
+      if (c.kind === "constBool" && c.value) {
+        els = arm.result;
+        break;
+      }
+      kept.push(arm);
+    }
+    if (kept.length === 0) return els;
+    return { kind: "case", arms: kept, els, coerceDecimal: false };
+  }
+  if (e.kind === "coalesce" && !e.coerceDecimal) {
+    const kept: RExpr[] = [];
+    for (const a of e.args) {
+      if (a.kind === "constNull") continue;
+      kept.push(a);
+      if (foldConstant(a)) break;
+    }
+    if (kept.length === 0) return { kind: "constNull" };
+    if (kept.length === 1) return kept[0]!;
+    return { kind: "coalesce", args: kept, coerceDecimal: false };
+  }
   return e;
 }
 

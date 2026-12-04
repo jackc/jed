@@ -80,6 +80,7 @@ func foldSelf(db *engine, e *rExpr) {
 		}
 	}
 	foldConnective(e)
+	pruneArms(e)
 }
 
 // foldInList folds a reInList (its operands already folded) exactly as its left-deep OR chain folds
@@ -130,6 +131,56 @@ func foldConnective(e *rExpr) {
 	}
 	if e.rhs.kind == reConstBool && e.rhs.cBool != decides {
 		*e = *e.lhs
+	}
+}
+
+// pruneArms prunes a CASE's or COALESCE's constant arms (planner.md §3.7), its operands already
+// folded. CASE drops each arm whose condition is a constant FALSE or NULL; the first arm whose
+// condition is a constant TRUE ends it, its result becoming the ELSE. COALESCE drops each constant
+// NULL argument; the first non-NULL constant ends it. A CASE left with no arm becomes its ELSE, a
+// COALESCE left with one argument becomes it and with none becomes NULL. A node whose type is
+// decimal is left as written: it widens integer results, which its bare result would not.
+func pruneArms(e *rExpr) {
+	if e.caseDecimal {
+		return
+	}
+	switch e.kind {
+	case reCase:
+		kept := make([]rCaseArm, 0, len(e.caseArms))
+		for _, arm := range e.caseArms {
+			if arm.cond.kind == reConstNull || (arm.cond.kind == reConstBool && !arm.cond.cBool) {
+				continue
+			}
+			if arm.cond.kind == reConstBool && arm.cond.cBool {
+				e.caseEls = arm.result
+				break
+			}
+			kept = append(kept, arm)
+		}
+		if len(kept) == 0 {
+			*e = *e.caseEls
+			return
+		}
+		e.caseArms = kept
+	case reCoalesce:
+		kept := make([]*rExpr, 0, len(e.sargs))
+		for _, a := range e.sargs {
+			if a.kind == reConstNull {
+				continue
+			}
+			kept = append(kept, a)
+			if foldConstant(a) {
+				break
+			}
+		}
+		switch len(kept) {
+		case 0:
+			*e = rExpr{kind: reConstNull}
+		case 1:
+			*e = *kept[0]
+		default:
+			e.sargs = kept
+		}
 	}
 }
 
