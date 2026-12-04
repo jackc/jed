@@ -44,6 +44,12 @@ func resolvedScalarName(t resolvedType) string {
 		return "bpchar"
 	case rtUuid:
 		return "uuid"
+	case rtTimestamp:
+		return "timestamp"
+	case rtDate:
+		return "date"
+	case rtInterval:
+		return "interval"
 	default:
 		return ""
 	}
@@ -118,6 +124,13 @@ func nodeTrapClass(e *rExpr) trapClass {
 		return e.trap
 	case reScalarFunc, reCasing:
 		return functionTrapClass(e)
+	case reArith:
+		// Integer / and % trap only on a zero divisor (22012) and on MIN / -1 (22003): a plan-time
+		// divisor outside {0, -1} (or NULL, which yields NULL) proves neither can happen.
+		if (e.op == opDiv || e.op == opMod) && e.result.IsInteger() && integerDivisorProven(e.rhs) {
+			return trapNone
+		}
+		return trapMay
 	default:
 		if estimatorLiteral(e) {
 			return trapNone
@@ -182,6 +195,52 @@ func likePatternWellFormed(pattern string) bool {
 		}
 	}
 	return true
+}
+
+// integerDivisorProven is the plan-time integer divisor proof (planner.md §3.5): the divisor is a
+// plan-time literal (read through the custom-plan frame for a parameter) that is NULL or an integer
+// outside {0, -1}.
+func integerDivisorProven(d *rExpr) bool {
+	if !estimatorLiteral(d) {
+		return false
+	}
+	if estimatorIsNull(d) {
+		return true
+	}
+	v := estimatorValue(d)
+	return v != nil && v.kind == reConstInt && v.cInt != 0 && v.cInt != -1
+}
+
+// regexPatternProven is the plan-time regex pattern proof (planner.md §3.5): a match traps only
+// when its pattern fails to compile (2201B, 54001). A constant pattern was compiled at resolve
+// (precompiled); a case-sensitive parameter pattern is compiled from its value read through the
+// custom-plan frame; a NULL pattern yields NULL without compiling. A ~* parameter pattern is never
+// proven (its case fold reads the Environment's casing table, which can change which patterns
+// compile).
+func regexPatternProven(precompiled bool, p *rExpr, insensitive, similar bool) bool {
+	if precompiled {
+		return true
+	}
+	if !estimatorLiteral(p) {
+		return false
+	}
+	if estimatorIsNull(p) {
+		return true
+	}
+	if insensitive {
+		return false
+	}
+	v := estimatorValue(p)
+	if v == nil || v.kind != reConstText {
+		return false
+	}
+	var err error
+	if similar {
+		_, err = compileSimilar(v.cText)
+	} else {
+		_, err = compileRegex(v.cText)
+	}
+	return err == nil
 }
 
 // armWidening decides how a set-operation arm column of type leaf reaches the unified output type

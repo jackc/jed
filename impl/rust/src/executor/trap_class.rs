@@ -39,6 +39,9 @@ fn resolved_scalar_name(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Text => "text",
         ResolvedType::Bpchar => "bpchar",
         ResolvedType::Uuid => "uuid",
+        ResolvedType::Timestamp => "timestamp",
+        ResolvedType::Date => "date",
+        ResolvedType::Interval => "interval",
         _ => return None,
     })
 }
@@ -109,6 +112,14 @@ fn node_trap_class(e: &RExpr) -> TrapClass {
         RExpr::Column(_) | RExpr::Param(_) => TrapClass::None,
         RExpr::Cast { trap, .. } => *trap,
         RExpr::ScalarFunc { .. } | RExpr::Casing { .. } => function_trap_class(e),
+        // Integer `/` and `%` trap only on a zero divisor (22012) and on `MIN / -1` (22003): a
+        // plan-time divisor outside {0, −1} (or NULL, which yields NULL) proves neither can happen.
+        RExpr::Arith {
+            op: ArithOp::Div | ArithOp::Mod,
+            rhs,
+            result,
+            ..
+        } if result.is_integer() && integer_divisor_proven(rhs) => TrapClass::None,
         _ if estimator_literal(e) => TrapClass::None,
         _ => TrapClass::May,
     }
@@ -159,6 +170,49 @@ fn like_pattern_well_formed(pattern: &str) -> bool {
         }
     }
     true
+}
+
+/// The plan-time integer divisor proof (planner.md §3.5): the divisor is a plan-time literal (read
+/// through the custom-plan frame for a parameter) that is NULL or an integer outside {0, −1}.
+fn integer_divisor_proven(d: &RExpr) -> bool {
+    if !estimator_literal(d) {
+        return false;
+    }
+    if estimator_is_null(d) {
+        return true;
+    }
+    estimator_value(d)
+        .is_some_and(|v| matches!(v.as_ref(), RExpr::ConstInt(n) if *n != 0 && *n != -1))
+}
+
+/// The plan-time regex pattern proof (planner.md §3.5): a match traps only when its pattern fails
+/// to compile (2201B, 54001). A constant pattern was compiled at resolve (`precompiled`); a
+/// case-sensitive parameter pattern is compiled from its value read through the custom-plan frame;
+/// a NULL pattern yields NULL without compiling. A `~*` parameter pattern is never proven (its
+/// case fold reads the Environment's casing table, which can change which patterns compile).
+pub(crate) fn regex_pattern_proven(
+    precompiled: bool,
+    p: &RExpr,
+    insensitive: bool,
+    similar: bool,
+) -> bool {
+    if precompiled {
+        return true;
+    }
+    if !estimator_literal(p) {
+        return false;
+    }
+    if estimator_is_null(p) {
+        return true;
+    }
+    if insensitive {
+        return false;
+    }
+    estimator_value(p).is_some_and(|v| match v.as_ref() {
+        RExpr::ConstText(s) if similar => crate::regex::compile_similar(s).is_ok(),
+        RExpr::ConstText(s) => crate::regex::compile(s).is_ok(),
+        _ => false,
+    })
 }
 
 /// How a set-operation arm column of type `leaf` reaches the unified output type `want`

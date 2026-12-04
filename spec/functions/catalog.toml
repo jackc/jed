@@ -2494,6 +2494,8 @@ arg_resolution = "none"
 result         = "f64"
 null           = "propagates"
 errors         = []
+traps          = false
+preserves_equality = true
 volatility     = "immutable"
 
 # radians(x) — degrees → radians (float.md §8): x · RADIANS_PER_DEGREE, where the constant is
@@ -2696,6 +2698,8 @@ result         = "decimal"
 null           = "propagates"
 errors         = []
 
+traps          = false
+preserves_equality = true
 [[operator]]
 volatility     = "immutable"
 name           = "sign"
@@ -2707,6 +2711,8 @@ result         = "f64"
 null           = "propagates"
 errors         = []
 
+traps          = false
+preserves_equality = true
 # factorial(n) — n! as an EXACT numeric at scale 0 (PG factorial(bigint) → numeric). A NEGATIVE
 # operand is undefined → 22003 ("factorial of a negative number is undefined", PG's SQLSTATE).
 # factorial(0) = factorial(1) = 1. The product 1·2·…·n is built limb-exactly, so it is
@@ -2743,6 +2749,8 @@ result         = "i32"
 null           = "propagates"
 errors         = []
 
+traps          = false
+preserves_equality = false
 [[operator]]
 volatility     = "immutable"
 name           = "min_scale"
@@ -2754,6 +2762,8 @@ result         = "i32"
 null           = "propagates"
 errors         = []
 
+traps          = false
+preserves_equality = true
 [[operator]]
 volatility     = "immutable"
 name           = "trim_scale"
@@ -2765,6 +2775,8 @@ result         = "decimal"
 null           = "propagates"
 errors         = []
 
+traps          = false
+preserves_equality = true
 # width_bucket(operand, low, high, count) — the bucket index (1..count) of `operand` in an equi-width
 # histogram over [low, high) with `count` buckets; 0 below low, count+1 at/above high; handles a
 # reversed (low > high) range. RESOLVER-ROUTED (like gcd/lcm) so the three value operands reconcile
@@ -3212,6 +3224,8 @@ arg_resolution = "none"
 result         = "i16"
 null           = "propagates"
 errors         = []
+traps          = false
+preserves_equality = true
 volatility     = "immutable"
 
 [[operator]]
@@ -3223,6 +3237,8 @@ arg_resolution = "none"
 result         = "timestamptz"
 null           = "propagates"
 errors         = []
+traps          = false
+preserves_equality = true
 volatility     = "immutable"
 
 # --- uuid functions (generators) ---------------------------------------------
@@ -4548,6 +4564,8 @@ result         = "text"
 null           = "propagates"
 errors         = []
 
+traps          = false
+preserves_equality = true
 # right(text, n int) → text — the last n characters (code points); a NEGATIVE n returns all but the
 # first |n| characters. right('abcde', 2) = 'de', right('abcde', -2) = 'cde'. NULL args propagate.
 [[operator]]
@@ -4561,6 +4579,8 @@ result         = "text"
 null           = "propagates"
 errors         = []
 
+traps          = false
+preserves_equality = true
 # lpad(text, length int[, fill text]) → text — pad on the LEFT to `length` characters (code points)
 # using `fill` (cyclically; default a single space); if the string is longer than `length` it is
 # TRUNCATED to the first `length` characters. lpad('hi',5,'xy') = 'xyxhi', lpad('hi',1) = 'h'. A
@@ -4940,6 +4960,8 @@ result         = "text"
 null           = "propagates"
 errors         = []
 
+traps          = false
+preserves_equality = true
 # encode(bytea, format text) → text — render binary data as text in one of three formats: 'hex' (two
 # lowercase hex digits per byte), 'base64' (RFC 4648, wrapped at 76 chars with '\n' as PG does), or
 # 'escape' (printable bytes as-is, 0x00 → \000, backslash doubled, high-bit bytes → \nnn octal). An
@@ -5071,6 +5093,8 @@ result         = "bytea"
 null           = "propagates"
 errors         = []
 
+traps          = false
+preserves_equality = true
 [[operator]]
 volatility     = "immutable"
 name           = "sha256"
@@ -5082,6 +5106,8 @@ result         = "bytea"
 null           = "propagates"
 errors         = []
 
+traps          = false
+preserves_equality = true
 [[operator]]
 volatility     = "immutable"
 name           = "sha384"
@@ -5093,6 +5119,8 @@ result         = "bytea"
 null           = "propagates"
 errors         = []
 
+traps          = false
+preserves_equality = true
 [[operator]]
 volatility     = "immutable"
 name           = "sha512"
@@ -5104,6 +5132,8 @@ result         = "bytea"
 null           = "propagates"
 errors         = []
 
+traps          = false
+preserves_equality = true
 # quote_literal(text) → text — the string wrapped as a SQL string literal: surrounded by single
 # quotes with each internal quote doubled, and (if it contains a backslash) doubled backslashes plus
 # an E-string prefix. quote_literal('a''b') = '''a''''b'''. STRICT (NULL → NULL — distinct from

@@ -37,6 +37,7 @@ import {
   armWidening,
   conjunctLossy,
   likePatternProven,
+  regexPatternProven,
   nonMatchingBody,
   nonTrapping,
 } from "./trap_class.ts";
@@ -436,6 +437,8 @@ function pushedChildren(e: RExpr): RExpr[] {
     case "compare":
     case "distinct":
     case "like":
+    case "regex":
+    case "arith":
       return [e.lhs, e.rhs];
     case "inList":
       return e.operands;
@@ -468,7 +471,10 @@ function mapPushedColumns(e: RExpr, column: (col: RExpr & { kind: "column" }) =>
     case "compare":
     case "distinct":
     case "like":
+    case "arith":
       return { ...e, lhs: map(e.lhs), rhs: map(e.rhs) };
+    case "regex":
+      return { ...e, lhs: map(e.lhs), rhs: map(e.rhs), compileCharged: false };
     case "not":
       return { kind: "not", operand: map(e.operand) };
     case "isNull":
@@ -581,7 +587,7 @@ function relationOfSlot(plan: SelectPlan, slot: number): number {
 // functions), plus a boolean-valued non-trapping expression. A collated ordering comparison is
 // excluded (its sort-key kernel can fail on unloaded data); every other node kind — arithmetic,
 // trapping casts and functions, subqueries, outer references — stays in the residual.
-function pushdownSafe(e: RExpr): boolean {
+export function pushdownSafe(e: RExpr): boolean {
   switch (e.kind) {
     case "and":
     case "or":
@@ -599,6 +605,12 @@ function pushdownSafe(e: RExpr): boolean {
       return nonTrapping(e.operand);
     case "like":
       return nonTrapping(e.lhs) && likePatternProven(e.rhs);
+    case "regex":
+      return (
+        nonTrapping(e.lhs) &&
+        nonTrapping(e.rhs) &&
+        regexPatternProven(e.program !== null, e.rhs, e.insensitive, e.similar)
+      );
     default:
       return nonTrapping(e);
   }

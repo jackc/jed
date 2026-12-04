@@ -527,6 +527,9 @@ func pushdownSafe(e *rExpr) bool {
 		return nonTrapping(e.operand)
 	case reLike:
 		return nonTrapping(e.lhs) && likePatternProven(e.rhs)
+	case reRegex:
+		return nonTrapping(e.lhs) && nonTrapping(e.rhs) &&
+			regexPatternProven(e.rxProgram != nil, e.rhs, e.insensitive, e.rxSimilar)
 	default:
 		return nonTrapping(e)
 	}

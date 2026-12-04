@@ -11,7 +11,9 @@ import {
   resolvedTypeEqual,
 } from "./executor.ts";
 import { NON_TRAPPING_CASTS, OPERATORS } from "./operators.ts";
+import { compileRegex, compileSimilar } from "./regex.ts";
 import type { ScalarType } from "./types.ts";
+import { isInteger } from "./types.ts";
 
 // TrapClass is the trap classification of a cast or function (functions.md §15): "may" raises (the
 // default, for anything unclassified); "none" raises nothing and gives equal results for equal
@@ -39,6 +41,12 @@ function resolvedScalarName(t: ResolvedType): string | null {
       return "bpchar";
     case "uuid":
       return "uuid";
+    case "timestamp":
+      return "timestamp";
+    case "date":
+      return "date";
+    case "interval":
+      return "interval";
     default:
       return null;
   }
@@ -82,8 +90,53 @@ function nodeTrapClass(e: RExpr): TrapClass {
       return FUNCTION_TRAPS.get(e.func) ?? "may";
     case "casing":
       return FUNCTION_TRAPS.get(e.upper ? "upper" : "lower") ?? "may";
+    case "arith":
+      // Integer / and % trap only on a zero divisor (22012) and on MIN / -1 (22003): a plan-time
+      // divisor outside {0, -1} (or NULL, which yields NULL) proves neither can happen.
+      return (e.op === "div" || e.op === "mod") &&
+        isInteger(e.result) &&
+        integerDivisorProven(e.rhs)
+        ? "none"
+        : "may";
     default:
       return estimatorLiteral(e) ? "none" : "may";
+  }
+}
+
+// integerDivisorProven is the plan-time integer divisor proof (planner.md §3.5): the divisor is a
+// plan-time literal (read through the custom-plan frame for a parameter) that is NULL or an integer
+// outside {0, -1}.
+function integerDivisorProven(d: RExpr): boolean {
+  if (!estimatorLiteral(d)) return false;
+  if (estimatorIsNull(d)) return true;
+  const v = estimatorValue(d);
+  return v !== null && v.kind === "constInt" && v.value !== 0n && v.value !== -1n;
+}
+
+// regexPatternProven is the plan-time regex pattern proof (planner.md §3.5): a match traps only when
+// its pattern fails to compile (2201B, 54001). A constant pattern was compiled at resolve
+// (precompiled); a case-sensitive parameter pattern is compiled from its value read through the
+// custom-plan frame; a NULL pattern yields NULL without compiling. A ~* parameter pattern is never
+// proven (its case fold reads the Environment's casing table, which can change which patterns
+// compile).
+export function regexPatternProven(
+  precompiled: boolean,
+  p: RExpr,
+  insensitive: boolean,
+  similar: boolean,
+): boolean {
+  if (precompiled) return true;
+  if (!estimatorLiteral(p)) return false;
+  if (estimatorIsNull(p)) return true;
+  if (insensitive) return false;
+  const v = estimatorValue(p);
+  if (v === null || v.kind !== "constText") return false;
+  try {
+    if (similar) compileSimilar(v.value);
+    else compileRegex(v.value);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -92,6 +145,8 @@ function valueChildren(e: RExpr): RExpr[] {
   switch (e.kind) {
     case "cast":
       return [e.operand];
+    case "arith":
+      return [e.lhs, e.rhs];
     case "scalarFunc":
       return e.args;
     case "casing":
@@ -117,6 +172,8 @@ export function conjunctLossy(e: RExpr): boolean {
     case "compare":
     case "distinct":
     case "like":
+    case "regex":
+    case "arith":
       return conjunctLossy(e.lhs) || conjunctLossy(e.rhs);
     case "inList":
       return e.operands.some(conjunctLossy);

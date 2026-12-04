@@ -669,7 +669,7 @@ fn relation_of_slot(plan: &SelectPlan, slot: usize) -> Option<usize> {
 /// functions), plus a boolean-valued non-trapping expression. A collated ordering comparison is
 /// excluded (its sort-key kernel can fail on unloaded data); every other node kind — arithmetic,
 /// trapping casts and functions, subqueries, outer references — stays in the residual.
-fn pushdown_safe(e: &RExpr) -> bool {
+pub(crate) fn pushdown_safe(e: &RExpr) -> bool {
     match e {
         RExpr::And(l, r) | RExpr::Or(l, r) => pushdown_safe(l) && pushdown_safe(r),
         RExpr::InList(operands) => operands.iter().all(pushdown_safe),
@@ -688,6 +688,18 @@ fn pushdown_safe(e: &RExpr) -> bool {
         RExpr::Distinct { lhs, rhs, .. } => non_trapping(lhs) && non_trapping(rhs),
         RExpr::IsNull { operand, .. } => non_trapping(operand),
         RExpr::Like { lhs, rhs, .. } => non_trapping(lhs) && like_pattern_proven(rhs),
+        RExpr::Regex {
+            lhs,
+            rhs,
+            insensitive,
+            similar,
+            program,
+            ..
+        } => {
+            non_trapping(lhs)
+                && non_trapping(rhs)
+                && regex_pattern_proven(program.is_some(), rhs, *insensitive, *similar)
+        }
         _ => non_trapping(e),
     }
 }
@@ -759,6 +771,34 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
             rhs: boxed(rhs)?,
             negated: *negated,
             insensitive: *insensitive,
+        },
+        RExpr::Regex {
+            lhs,
+            rhs,
+            negated,
+            insensitive,
+            similar,
+            program,
+            ..
+        } => RExpr::Regex {
+            lhs: boxed(lhs)?,
+            rhs: boxed(rhs)?,
+            negated: *negated,
+            insensitive: *insensitive,
+            similar: *similar,
+            program: program.clone(),
+            compile_charged: std::cell::Cell::new(false),
+        },
+        RExpr::Arith {
+            op,
+            lhs,
+            rhs,
+            result,
+        } => RExpr::Arith {
+            op: *op,
+            lhs: boxed(lhs)?,
+            rhs: boxed(rhs)?,
+            result: *result,
         },
         RExpr::Cast {
             inner,

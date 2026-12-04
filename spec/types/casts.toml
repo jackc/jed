@@ -97,7 +97,8 @@
 #   the planner's trap classification (../design/functions.md §15, ../design/planner.md §3.5).
 #   traps = false asserts the cast raises nothing for any source value (no on_overflow row, and
 #   not text parsing — text -> boolean above has no on_overflow field yet still traps 22P02), is
-#   immutable (so not timestamptz -> text, which renders in the session zone), and reads only its
+#   immutable (so not timestamptz -> text, which renders in the session zone; timestamp, date and
+#   interval -> text render the value alone, in the fixed ISO style), and reads only its
 #   operand. preserves_equality = true asserts equal sources give equal results (false: decimal and
 #   float renders, where 1.5 = 1.50 and -0 = 0 render differently). A decimal target's numeric(p,s)
 #   typmod can still trap 22003; the resolver drops the classification for such a cast. Codegen'd
@@ -657,6 +658,8 @@ mode = "explicit"
 from = "timestamp"
 to = "text"
 mode = "explicit"
+traps = false
+preserves_equality = true
 
 [[cast]]
 from = "timestamptz"
@@ -667,11 +670,15 @@ mode = "explicit"
 from = "date"
 to = "text"
 mode = "explicit"
+traps = false
+preserves_equality = true
 
 [[cast]]
 from = "interval"
 to = "text"
 mode = "explicit"
+traps = false
+preserves_equality = false
 
 [[cast]]
 from = "json"

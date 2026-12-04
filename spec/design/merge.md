@@ -131,7 +131,7 @@ A `NULL`-bearing or absent join never matches: such a source row is not matched.
 **The hash form.** When the probe's selected path is a full scan, the matching loop may instead
 take a **hash** form, the deterministic in-memory hash join of [cost.md](cost.md) §3 "JOIN" with the
 target as its build side. It applies when the join condition passes that join's structural
-non-trapping gate (bare-column comparisons; a trapping or function conjunct keeps the nested loop),
+non-trapping gate (the safe-conjunct gate of [planner.md](planner.md) §3.5; a trapping conjunct keeps the nested loop),
 at least one top-level conjunct equates a target column with a source column of the same keyable
 type, and its estimate is strictly cheaper than the nested loop's ([estimator.md](estimator.md)
 §9.4). The choice is made once, at plan time, so EXPLAIN shows the form execution runs. In the hash

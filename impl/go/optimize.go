@@ -70,7 +70,7 @@ func (db *engine) optimizeSelectRules(plan *selectPlan, rels []scopeRel) {
 }
 
 // ruleHashJoin selects the deterministic two-input in-memory hash operator after INL has had first
-// refusal. The ON tree must be an AND-chain of non-trapping leaf equality/inequality comparisons,
+// refusal. The ON tree must be an AND-chain of leaf equality/inequality comparisons,
 // with at least one same-type bare-column equality crossing from the left input to the right. Every
 // crossing equality becomes a key, in source order. The full ON remains authoritative at execution.
 func (db *engine) ruleHashJoin(plan *selectPlan, rels []scopeRel) {
@@ -79,14 +79,20 @@ func (db *engine) ruleHashJoin(plan *selectPlan, rels []scopeRel) {
 		(plan.joins[0].kind != joinInner && plan.joins[0].kind != joinLeft) || plan.joins[0].on == nil {
 		return
 	}
-	plan.phys.hashJoin = buildHashJoinPlan(plan, rels, 0, 1)
+	plan.phys.hashJoin = buildHashJoinPlanForOns(plan, rels, []int{0}, 1, []int{0}, false)
 }
 
+// buildHashJoinPlan builds a costed two-input hash candidate (planner.md §5.3): its residual gate is
+// the wide one.
 func buildHashJoinPlan(plan *selectPlan, rels []scopeRel, outer, inner int) *hashJoinPlan {
-	return buildHashJoinPlanForOns(plan, rels, []int{outer}, inner, []int{0})
+	return buildHashJoinPlanForOns(plan, rels, []int{outer}, inner, []int{0}, true)
 }
 
-func buildHashJoinPlanForOns(plan *selectPlan, rels []scopeRel, outers []int, inner int, onIndices []int) *hashJoinPlan {
+// buildHashJoinPlanForOns finds the hash keys of the newly-ready ON trees onIndices between outers
+// and inner. costed selects the residual gate: a candidate the cost search weighs against the nested
+// loop takes the safe-conjunct gate (planner.md §3.5); the staged fixed choice (rule 3), which takes
+// the hash form whenever it applies, keeps the leaf =/<> gate.
+func buildHashJoinPlanForOns(plan *selectPlan, rels []scopeRel, outers []int, inner int, onIndices []int, costed bool) *hashJoinPlan {
 	if len(onIndices) == 0 {
 		return nil
 	}
@@ -109,10 +115,14 @@ func buildHashJoinPlanForOns(plan *selectPlan, rels []scopeRel, outers []int, in
 		return false
 	}
 	for _, expr := range conjuncts {
-		if !hashJoinSafeConjunct(expr) {
+		admitted := hashJoinLeafConjunct(expr)
+		if costed {
+			admitted = hashJoinSafeConjunct(expr)
+		}
+		if !admitted {
 			return nil
 		}
-		if expr.op != opEq || expr.lhs.kind != reColumn || expr.rhs.kind != reColumn {
+		if expr.kind != reCompare || expr.op != opEq || expr.lhs.kind != reColumn || expr.rhs.kind != reColumn {
 			continue
 		}
 		left, right := expr.lhs.index, expr.rhs.index
@@ -144,7 +154,15 @@ func flattenHashJoinConjuncts(expr *rExpr, out *[]*rExpr) {
 	*out = append(*out, expr)
 }
 
+// hashJoinSafeConjunct is the hash join's residual gate (planner.md §4 rule 3, cost.md §3 "hash
+// JOIN"): the hash form evaluates the ON only on exact-key candidates, so every newly-ready conjunct
+// must be one the safe-conjunct gate (planner.md §3.5) admits — unable to trap, reading only the pair.
 func hashJoinSafeConjunct(expr *rExpr) bool {
+	return pushdownSafe(expr)
+}
+
+// hashJoinLeafConjunct is the staged hash join's leaf gate: an = or <> between columns or literals.
+func hashJoinLeafConjunct(expr *rExpr) bool {
 	return expr.kind == reCompare && (expr.op == opEq || expr.op == opNe) &&
 		hashJoinLeaf(expr.lhs) && hashJoinLeaf(expr.rhs)
 }
@@ -690,7 +708,7 @@ func (db *engine) installJoinSearchState(plan *selectPlan, rels []scopeRel, stat
 		inner := state.order[position+1]
 		var hash *hashJoinPlan
 		if step.algorithm == joinAlgorithmHash {
-			hash = buildHashJoinPlanForOns(plan, rels, state.order[:position+1], inner, step.onIndices)
+			hash = buildHashJoinPlanForOns(plan, rels, state.order[:position+1], inner, step.onIndices, true)
 		}
 		plan.phys.joinSteps[position] = physicalJoinStep{onIndices: append([]int(nil), step.onIndices...), hashJoin: hash}
 	}
@@ -759,7 +777,7 @@ func (db *engine) expandJoinSearchState(plan *selectPlan, rels []scopeRel, state
 			db.refreshJoinSearchState(plan, rels, &candidate)
 			out = append(out, candidate)
 		}
-		hasHash := buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices) != nil
+		hasHash := buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices, true) != nil
 		for _, access := range inventoryScanCandidates(plan.accessPredicate(), rels[inner], db) {
 			if hasHash {
 				candidate := cloneJoinSearchState(state)

@@ -181,7 +181,9 @@
 #              an arm the set operation widens, through the widening cast (planner.md §3.5/§3.6). The
 #              spelling over `col || ''` / `col + 0` never moves. Every join kind, a grouped body, a
 #              DISTINCT body the lossy decimal render must stay out of, a UNION ALL body it moves into,
-#              and i32/decimal, i32/i64, and f32/f64 arms must match by-construction rows.
+#              and i32/decimal, i32/i64, and f32/f64 arms must match by-construction rows. Proven integer
+#              `/` and `%`, literal regexes, left/right/to_hex, and a hash join's gate-safe residual ON
+#              are among the spellings.
 #   agg_order — an in-aggregate ORDER BY (aggregates.md §22) folds its input in key order; the same
 #              aggregate WITHOUT the clause over a derived table ordered by the same keys folds in that
 #              (input) order. Whole-table and grouped jsonb_agg, every direction / NULL placement, a
@@ -6965,6 +6967,11 @@ SAFE_TEXT_TEMPLATES = [
   lambda { |c, r| p = %w[a% %b _b% %B%].sample(random: r); ["#{c} NOT ILIKE '#{p}'", ->(x) { x.nil? ? nil : !norec_like_regex(p, true).match?(x) }] },
   lambda { |c, r| p = %w[A% %B].sample(random: r); ["upper(#{c}) LIKE '#{p}'", ->(x) { x.nil? ? nil : norec_like_regex(p, false).match?(x.upcase) }] },
   lambda { |c, _| ["#{c} IS NOT NULL AND length(#{c}) = length(btrim(#{c}))", ->(x) { x.nil? ? false : true }] },
+  # Regular expressions whose literal pattern compiles at plan time (planner.md §3.5).
+  lambda { |c, r| p = %w[^a b$ ^.b [bx]].sample(random: r); ["#{c} ~ '#{p}'", ->(x) { x.nil? ? nil : Regexp.new(p).match?(x) }] },
+  lambda { |c, r| p = %w[^a b$ B].sample(random: r); ["#{c} !~* '#{p}'", ->(x) { x.nil? ? nil : !Regexp.new(p, Regexp::IGNORECASE).match?(x) }] },
+  lambda { |c, r| k = r.rand(1..2); w = %w[a ab b A].sample(random: r); ["left(#{c}, #{k}) = '#{w}'", ->(x) { x.nil? ? nil : x[0, k] == w }] },
+  lambda { |c, r| w = %w[b c B x].sample(random: r); ["right(#{c}, 1) = '#{w}'", ->(x) { x.nil? ? nil : x[-1..].to_s == w }] },
 ].freeze
 
 SAFE_INT_TEMPLATES = [
@@ -6972,6 +6979,11 @@ SAFE_INT_TEMPLATES = [
   lambda { |c, r| k = r.rand(0..6); ["CAST(#{c} AS decimal) >= #{k}", ->(x) { x.nil? ? nil : x >= k }] },
   lambda { |c, r| k = r.rand(0..6); ["CAST(#{c} AS f64) < #{k}", ->(x) { x.nil? ? nil : x < k }] },
   lambda { |c, r| k = r.rand(0..6); ["length(CAST(#{c} AS text)) = 1 AND CAST(#{c} AS i64) <> #{k}", ->(x) { x.nil? ? nil : (x.to_s.length == 1 && x != k) }] },
+  # Integer division and modulus by a literal outside {0, -1} cannot trap (planner.md §3.5). The
+  # columns are non-negative, so Ruby's floor division agrees with SQL's truncation.
+  lambda { |c, r| d = [2, 3, -2].sample(random: r); k = r.rand(-2..2); ["(#{c}) / #{d} = #{k}", ->(x) { x.nil? ? nil : (x.abs / d.abs) * (d.negative? ? -1 : 1) * (x.negative? ? -1 : 1) == k }] },
+  lambda { |c, r| d = [2, 3].sample(random: r); k = r.rand(0..2); ["(#{c}) % #{d} = #{k}", ->(x) { x.nil? ? nil : x.remainder(d) == k }] },
+  lambda { |c, r| k = r.rand(1..6); ["to_hex(#{c}) = '#{k.to_s(16)}'", ->(x) { x.nil? ? nil : x == k }] },
 ].freeze
 
 SAFE_CONJUNCT_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
@@ -7054,6 +7066,15 @@ def gen_safe_conjunct_pushdown(seed)
   out << "# INNER: a classified-cast conjunct"
   pair.call(out, "II", lambda { |m|
     "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE #{[pk_sql, pk_scan][m]} ORDER BY a.id, b.id"
+  }, flat.call(exp))
+
+  # A costed hash join's residual ON may hold any gate-safe conjunct (planner.md §4 rule 3): the
+  # cross-input modulus comparison rides the hash join; `a.k + 0` removes its key.
+  dm = [2, 3].sample(random: rng)
+  exp = matched.select { |ar, br| ar.first % dm != br.first % dm }.map { |ar, br| [ar.first, br.first] }
+  out << "# INNER: a gate-safe residual ON beside the hash key"
+  pair.call(out, "II", lambda { |m|
+    "SELECT a.id, b.id FROM a JOIN b ON #{["a.k", "a.k + 0"][m]} = b.k AND a.id % #{dm} <> b.id % #{dm} ORDER BY a.id, b.id"
   }, flat.call(exp))
 
   # A function over a grouping column moves below the grouping.

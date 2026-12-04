@@ -214,7 +214,7 @@ impl Engine {
         {
             return;
         }
-        plan.phys.hash_join = build_hash_join_plan(plan, scope, 0, 1);
+        plan.phys.hash_join = build_hash_join_plan_for_ons(plan, scope, &[0], 1, &[0], false);
     }
 
     fn hash_join_plan_for(
@@ -822,7 +822,7 @@ impl Engine {
         inner: usize,
         on_indices: &[usize],
     ) -> Option<HashJoinPlan> {
-        build_hash_join_plan_for_ons(plan, scope, outer_relations, inner, on_indices)
+        build_hash_join_plan_for_ons(plan, scope, outer_relations, inner, on_indices, true)
     }
 
     fn join_pk_ordered_for_candidate(&self, plan: &SelectPlan, scope: &Scope<'_>) -> bool {
@@ -1057,21 +1057,27 @@ fn newly_ready_on_indices(plan: &SelectPlan, before: &[bool], after: &[bool]) ->
         .collect()
 }
 
+/// A costed two-input hash candidate (planner.md §5.3): the residual gate is the wide one.
 fn build_hash_join_plan(
     plan: &SelectPlan,
     scope: &Scope<'_>,
     outer: usize,
     inner: usize,
 ) -> Option<HashJoinPlan> {
-    build_hash_join_plan_for_ons(plan, scope, &[outer], inner, &[0])
+    build_hash_join_plan_for_ons(plan, scope, &[outer], inner, &[0], true)
 }
 
+/// The hash keys of the newly-ready ON trees `on_indices` between `outer_relations` and `inner`.
+/// `costed` selects the residual gate: a candidate the cost search weighs against the nested loop
+/// takes the safe-conjunct gate (planner.md §3.5); the staged fixed choice (rule 3), which takes the
+/// hash form whenever it applies, keeps the leaf `=`/`<>` gate.
 fn build_hash_join_plan_for_ons(
     plan: &SelectPlan,
     scope: &Scope<'_>,
     outer_relations: &[usize],
     inner: usize,
     on_indices: &[usize],
+    costed: bool,
 ) -> Option<HashJoinPlan> {
     if on_indices.is_empty() {
         return None;
@@ -1089,7 +1095,12 @@ fn build_hash_join_plan_for_ons(
     };
     let mut keys = Vec::new();
     for expr in conjuncts {
-        if !hash_join_safe_conjunct(expr) {
+        let admitted = if costed {
+            hash_join_safe_conjunct(expr)
+        } else {
+            hash_join_leaf_conjunct(expr)
+        };
+        if !admitted {
             return None;
         }
         let RExpr::Compare {
@@ -1499,16 +1510,11 @@ pub(crate) fn flatten_hash_join_conjuncts<'a>(expr: &'a RExpr, out: &mut Vec<&'a
     }
 }
 
+/// The hash join's residual gate (planner.md §4 rule 3, cost.md §3 "hash JOIN"): the hash form
+/// evaluates the ON only on exact-key candidates, so every newly-ready conjunct must be one the
+/// safe-conjunct gate (planner.md §3.5) admits — unable to trap, reading only the pair.
 pub(crate) fn hash_join_safe_conjunct(expr: &RExpr) -> bool {
-    matches!(
-        expr,
-        RExpr::Compare {
-            op: CmpOp::Eq | CmpOp::Ne,
-            lhs,
-            rhs,
-            ..
-        } if hash_join_leaf(lhs) && hash_join_leaf(rhs)
-    )
+    super::rewrite::pushdown_safe(expr)
 }
 
 fn hash_join_leaf(expr: &RExpr) -> bool {
@@ -1535,6 +1541,19 @@ fn hash_join_leaf(expr: &RExpr) -> bool {
             | RExpr::ConstNull
             | RExpr::ConstArray(_)
             | RExpr::ConstRange(_)
+    )
+}
+
+/// The staged hash join's leaf gate: an `=` or `<>` between columns or literals.
+fn hash_join_leaf_conjunct(expr: &RExpr) -> bool {
+    matches!(
+        expr,
+        RExpr::Compare {
+            op: CmpOp::Eq | CmpOp::Ne,
+            lhs,
+            rhs,
+            ..
+        } if hash_join_leaf(lhs) && hash_join_leaf(rhs)
     )
 }
 

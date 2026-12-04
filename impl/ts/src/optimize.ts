@@ -43,7 +43,7 @@ import {
   selectLegacyScanCandidate,
 } from "./executor.ts";
 import { JOIN_DP_LIMIT } from "./estimator_constants.ts";
-import { accessPredicate } from "./rewrite.ts";
+import { accessPredicate, pushdownSafe } from "./rewrite.ts";
 import type { Snapshot } from "./snapshot.ts";
 import { isAttachmentScope } from "./session.ts";
 import type { ScalarType, Type } from "./types.ts";
@@ -115,24 +115,31 @@ function ruleHashJoin(plan: SelectPlan, rels: ScopeRel[]): void {
   ) {
     return;
   }
-  plan.phys.hashJoin = buildHashJoinPlan(plan, rels, 0, 1);
+  plan.phys.hashJoin = buildHashJoinPlanForOns(plan, rels, [0], 1, [0], false);
 }
 
+// buildHashJoinPlan builds a costed two-input hash candidate (planner.md §5.3): its residual gate is
+// the wide one.
 function buildHashJoinPlan(
   plan: SelectPlan,
   rels: ScopeRel[],
   outer: number,
   inner: number,
 ): HashJoinPlan | null {
-  return buildHashJoinPlanForOns(plan, rels, [outer], inner, [0]);
+  return buildHashJoinPlanForOns(plan, rels, [outer], inner, [0], true);
 }
 
+// buildHashJoinPlanForOns finds the hash keys of the newly-ready ON trees onIndices between outers and
+// inner. costed selects the residual gate: a candidate the cost search weighs against the nested loop
+// takes the safe-conjunct gate (planner.md §3.5); the staged fixed choice (rule 3), which takes the
+// hash form whenever it applies, keeps the leaf =/<> gate.
 function buildHashJoinPlanForOns(
   plan: SelectPlan,
   rels: ScopeRel[],
   outers: number[],
   inner: number,
   onIndices: number[],
+  costed: boolean,
 ): HashJoinPlan | null {
   if (onIndices.length === 0) return null;
   const conjuncts: RExpr[] = [];
@@ -154,7 +161,7 @@ function buildHashJoinPlanForOns(
     });
   const keys: { left: number; right: number; type: Type }[] = [];
   for (const expr of conjuncts) {
-    if (!hashJoinSafeConjunct(expr)) return null;
+    if (!(costed ? hashJoinSafeConjunct(expr) : hashJoinLeafConjunct(expr))) return null;
     if (
       expr.kind !== "compare" ||
       expr.op !== "eq" ||
@@ -232,7 +239,15 @@ function flattenHashJoinConjuncts(expr: RExpr, out: RExpr[]): void {
   }
 }
 
+// hashJoinSafeConjunct is the hash join's residual gate (planner.md §4 rule 3, cost.md §3 "hash
+// JOIN"): the hash form evaluates the ON only on exact-key candidates, so every newly-ready conjunct
+// must be one the safe-conjunct gate (planner.md §3.5) admits — unable to trap, reading only the pair.
 function hashJoinSafeConjunct(expr: RExpr): boolean {
+  return pushdownSafe(expr);
+}
+
+// hashJoinLeafConjunct is the staged hash join's leaf gate: an = or <> between columns or literals.
+function hashJoinLeafConjunct(expr: RExpr): boolean {
   return (
     expr.kind === "compare" &&
     (expr.op === "eq" || expr.op === "ne") &&
@@ -720,6 +735,7 @@ function installJoinSearchState(plan: SelectPlan, rels: ScopeRel[], state: JoinS
             state.order.slice(0, position + 1),
             inner,
             step.onIndices,
+            true,
           )
         : null;
     return { onIndices: [...step.onIndices], hashJoin };
@@ -826,7 +842,8 @@ function expandJoinSearchState(
       refreshJoinSearchState(plan, rels, candidate, eng);
       out.push(candidate);
     }
-    const hasHash = buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices) !== null;
+    const hasHash =
+      buildHashJoinPlanForOns(plan, rels, state.order, inner, onIndices, true) !== null;
     for (const access of inventoryScanCandidates(accessPredicate(plan), rels[inner]!, snap, eng)) {
       if (hasHash) {
         const candidate = cloneJoinSearchState(state);

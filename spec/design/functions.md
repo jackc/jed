@@ -885,16 +885,24 @@ kernels cannot fail — `length`, `char_length`, `character_length`, `octet_leng
 `lower`, `upper`, `btrim`, `ltrim`, `rtrim`, `reverse`, `strpos`, `position`, `starts_with`, `ascii`,
 `initcap`, `md5` — all `preserves_equality = true` (text and bytea equality is byte identity, and
 equal ranges have equal bounds) except `octet_length`, whose `bpchar` row counts the padding that
-`bpchar` equality ignores (`'a'::bpchar = 'a  '::bpchar`, [bpchar.md](bpchar.md) §7). The amplifiers (`replace`, `repeat`, the pads), the growth kernels,
+`bpchar` equality ignores (`'a'::bpchar = 'a  '::bpchar`, [bpchar.md](bpchar.md) §7) — and the
+remaining total kernels: `left`, `right`, `to_hex`, `sha224`, `sha256`, `sha384`, `sha512`, `sign`,
+`min_scale`, `trim_scale`, `uuid_extract_version`, `uuid_extract_timestamp`, and `pi` (all
+`preserves_equality = true`: `sign` and `trim_scale` of equal decimals agree), and `scale`
+(`preserves_equality = false`: `scale(1.5) = 1`, `scale(1.50) = 2`). Still unclassified, on purpose:
+the transcendental float functions (native libm, a determinism exemption) and `trunc`, the json
+functions (a json argument is parsed on demand), and the array and range functions (other node
+kinds). The amplifiers (`replace`, `repeat`, the pads), the growth kernels,
 and everything that can raise stay unclassified.
 
 Casts carry the same two fields in [../types/casts.toml](../types/casts.toml), per `(from, to)` row:
 the integer widenings, integer → `decimal` / `f32` / `f64`, `f32` → `f64`, `boolean` ↔ `i32`, and
-integer / `boolean` / `uuid` → `text` are `traps = false, preserves_equality = true`; `decimal` /
-`f32` / `f64` → `text` are `traps = false, preserves_equality = false`. A cast row with an
+integer / `boolean` / `uuid` / `timestamp` / `date` → `text` are `traps = false, preserves_equality =
+true`; `decimal` / `f32` / `f64` / `interval` → `text` are `traps = false, preserves_equality = false`
+(`'1 day' = '24 hours'` as intervals, but they render differently). A cast row with an
 `on_overflow` trap is never `traps = false`. The codegen emits the classified functions and casts
 into each core's descriptor tables (`operators.*`). Unclassified casts (narrowing, text parsing, the
-datetime family, `timestamptz` → `text` in the session zone) keep their traps.
+other datetime casts, `timestamptz` → `text` in the session zone) keep their traps.
 
 Beyond the classification, one predicate is proven safe at plan time from a literal operand: a LIKE
 whose pattern has no unpaired trailing escape (planner.md §3.5), read through the custom-plan frame

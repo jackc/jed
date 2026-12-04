@@ -547,11 +547,15 @@ have yielded where it was written. The gate is decided per node over the resolve
   - a call of a **built-in function** whose catalog name is classified `traps = false`
     ([functions.md](functions.md) §15) — the scalar function calls and the text case folders
     (`lower`/`upper`, collation.md §16). The classification is name-level, so the planner looks it up
-    by the call's catalog name.
+    by the call's catalog name;
+  - an **integer `/` or `%`** (both operands, and so the result, of an integer type) whose divisor is
+    a **plan-time literal** (below) that is NULL or an integer outside {0, −1}: integer division and
+    modulus trap only on a zero divisor (`22012`) and on `MIN / −1` (`22003`).
 
-Everything else stays in place: arithmetic (overflow, division by zero), every trapping cast or
-function, `CASE` / `COALESCE` / `GREATEST` / `LEAST`, array, range, and json operators, regular
-expressions, subqueries, outer references, and host functions (opaque, CLAUDE.md §13). A
+Everything else stays in place: `+ - *` and unary minus (overflow), a decimal or float `/` or `%`,
+an integer one by a column or by 0 or −1, every trapping cast or function, `CASE` / `COALESCE` /
+`GREATEST` / `LEAST`, array, range, and json operators, an unproven regular expression, subqueries,
+outer references, and host functions (opaque, CLAUDE.md §13). A
 `traps = false` classification asserts that the kernel raises nothing for any argument values, is
 immutable, and reads only its arguments and the handle's immutable Environment data; cost (`54P01`)
 and the plan-defined query-memory aborts are not traps — their visitation is defined by the selected
@@ -566,21 +570,40 @@ never reaches the error. ILIKE folds both sides 1:1 by code point and no charact
 the unfolded pattern decides. `LIKE … ESCAPE e` desugars to `like_escape(p, e)`, which traps, so it is
 never admitted.
 
+**Plan-time pattern proofs (regular expressions).** `s ~ p`, `~*`, `!~`, `!~*`, and `SIMILAR TO`
+trap only when the pattern fails to compile (`2201B` malformed, `54001` too large, regex.md §7); the
+match itself is a total Pike-VM run, bounded only by the cost meter. The gate admits one when `s` is a
+non-trapping value expression and either the pattern was a constant compiled at resolve (regex.md
+§5 — a malformed constant fails the statement there), or it is a plan-time literal whose value is
+NULL (no match runs) or text that compiles — for a case-sensitive match. A `~*` / `!~*` **parameter**
+pattern is never proven: its case fold reads the Environment's casing table, which can change which
+patterns compile (`[Z-a]` is valid, `[z-a]` is not). A `SIMILAR TO` pattern is proven in its
+dot-all compile mode (regex.md §8f.2). The proof compiles
+the pattern once at plan time (unmetered, bounded by `MAX_REGEX_PROGRAM`); execution compiles it
+exactly as before, so no cost changes but the conjunct's placement.
+
 A plan-time literal is a literal or a **parameter**, read through the custom-plan frame exactly as
 contradiction detection reads it (§3.1, [estimator.md](estimator.md) §6.1): in the probe frame,
 reading the parameter's value marks the statement parameter-sensitive and the proof fails, so the
 probe plan keeps the conjunct in place; each execution then plans with its binding, where the bound
 value decides. An unbound parameter is never proven. So `WHERE a.s LIKE $1` is pushed when `$1` is
 bound to `'ab%'` and kept in the residual when it is bound to `'ab\'`, where it raises `22025` on the
-first joined row it is evaluated on.
+first joined row it is evaluated on. The integer-divisor and regex proofs read a parameter the same
+way (`WHERE a.k % $1 = 0` moves when `$1` is 2 and stays when it is 0;
+`joins/safe_conjunct_proofs_explain.test`).
 
 **Cost decision.** The gate decides only *which* conjuncts move; each moved conjunct is charged by its
 form exactly as §3.2–§3.4 state, now including the casts and functions inside it: their
 `operator_eval` (and any size-scaled or output-byte units, cost.md §8.1) are charged on every row the
 pushed conjunct is evaluated on, instead of on the joined or combined rows. Conjuncts the old
-structural gate admitted are unchanged; conjuncts with a `traps = false` cast or function, or a proven
-LIKE, now move where they used to stay in the residual, so their costs change as §3.2 describes
-(usually down, not monotone). The estimator counts their nodes exactly as it counts a residual's
+structural gate admitted are unchanged; conjuncts with a `traps = false` cast or function, a proven
+LIKE or regular expression, or a proven integer `/` / `%`, now move where they used to stay in the
+residual, so their costs change as §3.2 describes (usually down, not monotone).
+
+**NoREC relation:** `safe_conjunct_pushdown` in `scripts/norec_gen.rb` compares each pushed
+spelling — the classified functions and casts, LIKE/ILIKE, literal regexes, `left`/`right`/`to_hex`,
+integer `/` and `%` by a literal, and a hash join's gate-safe residual ON — with the same predicate
+over `col || ''` / `col + 0`, which never moves. The estimator counts their nodes exactly as it counts a residual's
 ([estimator.md](estimator.md) §8.3).
 
 ### 3.6 Widened set-operation arms (`query.derived_pushdown`)
@@ -706,10 +729,10 @@ then takes the unoptimized path (full scan, eager sort), which is always correct
 |---|---|---|---|---|
 | 1 | **scan bounds** | per base relation (not SRF/derived): inventory and estimate every legal path; one-base-relation and eligible cost-searched SELECT relations and UPDATE/DELETE targets consume the complete inventory, while fixed barrier inputs retain §5.1's explicit staged boundary | `relBounds[i]` | cost.md §3 "bounded scan", "index-bounded scan", "GIN-bounded scan", "GiST-bounded scan", "canonical interval sets" |
 | 2 | **index-nested-loop** | a join inner base relation (INNER/CROSS/LEFT right side, not lateral/CTE) with a PK / leading B-tree comparison or GIN/GiST query operand from a bare **earlier sibling** column in ON or WHERE | `relINLBounds[i]` | cost.md §3 "JOIN" (per-outer-row seek/gather) |
-| 3 | **hash join** | exactly two non-lateral inputs; INNER/LEFT ON contains one or more same-type, key-encodable bare-column equalities across the inputs; no inner INL; every remaining ON conjunct is an `=` or `<>` between leaves (columns or literals). The gate reads the complete authored ON (§3), so a conjunct §3.2 moved into a derived body still counts (`LEFT JOIN (SELECT …) d ON a.k = d.k AND d.w > 4` stays a nested loop) | `hashJoin` | cost.md §3 "hash JOIN" (`hash_build`/`hash_probe`; ON only for bucket candidates) |
+| 3 | **hash join** | exactly two non-lateral inputs; INNER/LEFT ON contains one or more same-type, key-encodable bare-column equalities across the inputs; no inner INL; every remaining ON conjunct is an `=` or `<>` between leaves (columns or literals). This staged choice is not costed, so it keeps the leaf gate; the costed hash candidates of rules 6 and §5.3 admit any conjunct the safe-conjunct gate (§3.5) admits. The gate reads the complete authored ON (§3), so a conjunct §3.2 moved into a derived body still counts (`LEFT JOIN (SELECT …) d ON a.k = d.k AND d.w > 4` stays a nested loop) | `hashJoin` | cost.md §3 "hash JOIN" (`hash_build`/`hash_probe`; ON only for bucket candidates) |
 | 4 | **ORDER BY via PK scan order** | single base relation, non-aggregate, column-only keys: the ORDER BY is a one-direction PK prefix (ASC) or the full PK (DESC ⇒ reverse scan), collation-matching the stored key | `pkOrdered`, `pkReverse` | cost.md §3 "ORDER BY satisfied by primary-key order" (sort elided; with LIMIT, a top-N) |
 | 5 | **single-relation pipeline choice / ORDER BY via secondary-index order** | one base relation: compose every access candidate with its natural PK/index order (an ordered index's declared ASC/DESC + NULL placement, indexes.md §11), add every eligible order-only B-tree walk when LIMIT is present, and minimize cumulative scheduled cost through LIMIT/OFFSET; exact index-order shape/type gates remain | `relBounds[0]`, `pkOrdered`, `pkReverse`, `indexOrder` | estimator.md §9.1; cost.md §3 "ORDER BY satisfied by secondary-index order" |
-| 6 | **bounded costed join search** | maximal hard-fenced base INNER/CROSS islands: exhaustive Pareto-frontier left-deep DP through 8 movable relations, deterministic cheapest-next above it; ordinary access, physically-dependent INL, and safe ON-equijoin hash are chosen per step | `relationOrder`, `joinSteps`, `relBounds`, `relINLBounds` | estimator.md §9.2/§10; cost.md §3 "JOIN" |
+| 6 | **bounded costed join search** | maximal hard-fenced base INNER/CROSS islands: exhaustive Pareto-frontier left-deep DP through 8 movable relations, deterministic cheapest-next above it; ordinary access, physically-dependent INL, and ON-equijoin hash (residual ON through the §3.5 gate) are chosen per step | `relationOrder`, `joinSteps`, `relBounds`, `relINLBounds` | estimator.md §9.2/§10; cost.md §3 "JOIN" |
 | 7 | **join sort-elision** | a selected fence-free left-deep INNER/CROSS tree, a LIMIT, forward driver-PK ORDER BY with no key beyond that PK, no eager non-PK bound on the driver; the materialized left subtree feeds a streaming final join step | `joinPkOrdered` | estimator.md §10.4; cost.md §3 "JOIN" (the join top-N) |
 | 8 | **blocking ORDER BY top-k** | rules 4–7 did not elide the sort; plain SELECT (no DISTINCT or DISTINCT ON, aggregate/group, or window), ORDER BY + constant LIMIT; checked `K = OFFSET + LIMIT` (`LIMIT 0` ⇒ K=0) | `topK` | cost.md §3 "blocking ORDER BY top-k" (full scan/evaluation and cost retained; sort work reduced) |
 
@@ -873,8 +896,9 @@ elides its sort only when the source emits the requested PK order or walks the e
 An eligible exactly-two-base-relation INNER/CROSS SELECT consumes both complete ordinary access
 inventories and a sibling-bound inventory for each possible physical inner. It compares both source
 orientations and all legal nested-loop, hash, and index-nested-loop candidates as complete pipelines.
-The hash gate remains the existing safe ON-equijoin gate; deriving hash keys from WHERE is not part
-of physical selection. A sibling INL source must lie in the selected physical outer relation,
+A hash candidate needs a same-type bare-column ON equijoin key, and every ON conjunct must pass the
+safe-conjunct gate (§3.5), since the hash form skips the ON on non-candidate pairs; deriving hash
+keys from WHERE is not part of physical selection. A sibling INL source must lie in the selected physical outer relation,
 independent of its original FROM ordinal.
 
 `relationOrder` is physical-position → source-ordinal. The executor materializes/scans by that map,

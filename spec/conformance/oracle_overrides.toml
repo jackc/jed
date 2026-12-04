@@ -2279,3 +2279,8 @@ reason = "jed compares an integer column with a decimal constant directly and it
 file = "query/index_partial_refutation.test"
 sql = "SELECT k, amt, price FROM pd"
 reason = "Follows from the previous record's divergence: jed's upsert inferred the `amt > 0` arbiter and updated amt to 7, where PostgreSQL raised 42P10 and left the row (1, 5, 1.5)."
+
+[[override]]
+file = "joins/safe_conjunct_proofs.test"
+sql = "SELECT g.n FROM (SELECT iv, count(*) AS n FROM a GROUP BY iv) g WHERE CAST(g.iv AS text) = '1 day' ORDER BY g.n"
+reason = "jed moves a conjunct below a grouping only when it gives every member of a group one answer (planner.md §3.2); the interval render is preserves_equality = false ('1 day' = '24 hours' render differently), so it stays above the grouping and judges the group's first-seen value ('1 day', a group of 2). PostgreSQL pushes the qual below the GROUP BY regardless, filtering the input to the '1 day' row alone (a group of 1)."

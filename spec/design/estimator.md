@@ -783,8 +783,8 @@ For each of the two source-ordinal orientations, inventory in §9 order:
 1. every legal ordinary access candidate for the outer relation;
 2. every legal ordinary access candidate for the inner relation;
 3. materializing nested loop for each outer/inner access pair;
-4. deterministic hash join for the same pair when the existing safe ON-only bare-column equijoin
-   gate accepts it; and
+4. deterministic hash join for the same pair when the ON holds a same-type bare-column equijoin
+   key and every ON conjunct passes the safe-conjunct gate (planner.md §3.5); and
 5. every legal INL inner access whose bare sibling source belongs to the chosen physical outer.
 
 The selector does not derive a hash key from WHERE and therefore does not turn
@@ -916,7 +916,7 @@ the authored position. The selected physical order defines deterministic error v
 An INL bound for the newly appended relation may use a sibling column from any relation already in
 the physical left prefix. A hash alternative may use equality keys from any newly-ready `ON` tree
 between that prefix and the appended relation. Hash remains legal only when the *complete* newly-ready
-set passes the hash join's structural non-trapping leaf gate (cost.md §3; not the broader pushdown gate of planner.md §3.5); every newly-ready tree remains an
+set passes the safe-conjunct gate of planner.md §3.5 (cost.md §3); every newly-ready tree remains an
 authoritative residual recheck in authored order.
 
 ### 10.2 Partial state and exhaustive DP

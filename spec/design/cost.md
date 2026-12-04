@@ -1554,8 +1554,19 @@ at an INNER island step when a newly-ready authored `ON` tree supplies equality 
 accumulated physical prefix and the appended relation. Every newly-ready tree remains an
 authoritative residual recheck in authored order.
 
-The complete newly-ready predicate set must pass the hash join's structural non-trapping leaf gate (bare-column comparisons; not the broader pushdown gate of planner.md §3.5);
-expression keys and arithmetic/function predicates therefore retain nested loop at that step.
+Where the hash form is a costed candidate — the two-relation and N-way searches (planner.md §5.3,
+§5.4) and MERGE's hash form — the complete newly-ready predicate set must pass the safe-conjunct gate
+of planner.md §3.5: every conjunct unable to trap (an ordering comparison, a proven integer `/` or
+`%`, a classified function, a proven LIKE or regex, …), because the hash form skips the ON on every
+non-candidate pair. A trapping predicate (overflowing arithmetic, a trapping cast or function, a
+subquery) retains the nested loop at that step, as do expression keys. The staged fixed choice
+(planner.md §4 rule 3), which takes the hash form whenever it applies — an outer join, or an inner
+join over a derived, CTE, or SRF input — keeps the narrower leaf gate (each other conjunct an `=` or
+`<>` between columns or literals), so it never trades a cheap nested loop for a hash join with a
+richer residual. **Cost decision:** a costed hash candidate's residual ON charges its
+`operator_eval` (and size-scaled units) on exact-key candidates only, as for the leaf gate; queries
+whose ON the wider gate newly admits may now select the hash form when the estimate prefers it
+(`aggregates/blocking_spill.test` 484 → 369).
 RIGHT/FULL and wider outer-join barrier steps also retain their fixed operator. Keys admit the
 existing key-encodable scalars plus scalar-element arrays/ranges; composite and
 json/jsonb/jsonpath keys retain nested loop. Equality keys are selected in authored predicate and
