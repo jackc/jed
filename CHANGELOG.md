@@ -31,6 +31,11 @@ All notable changes to jed are documented here. The format follows
 
 ### Added
 
+- **Pivoted query synthesis in the metamorphic sweep** ([conformance.md §8.1](spec/design/conformance.md)):
+  the `pqs` scenario draws random integer, text and boolean expressions, evaluates them in the
+  harness (`scripts/pqs.rb`) and checks each rectified predicate's exact rows and each projected value
+  on every core. `mise run corpus:norec_sweep` runs it with the other relations;
+  `ruby scripts/norec_gen.rb --scenarios pqs` runs it alone.
 - **Coverage-guided fuzzing of SQL text** ([conformance.md §9](spec/design/conformance.md)): Go
   `testing.F` targets for the parser and for whole scripts through the executor, checked by the
   integrity check. `mise run fuzz:sql [time]` seeds them from the conformance corpus. Rust and

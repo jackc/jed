@@ -730,7 +730,8 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   same projected pairs through different execution shapes; **paren_lateral** — a parenthesized join
   whose `LATERAL` item or table function reaches the relation to its left (grammar.md §15) equals the
   flat left-deep chain with the lateral item after both relations and the lateral-free join with the
-  lateral filter folded into its `ON`, for INNER, LEFT (NULL-extended), and aliased groups.
+  lateral filter folded into its `ON`, for INNER, LEFT (NULL-extended), and aliased groups. Finally **pqs** — pivoted query synthesis over
+  a generated expression subset with exact expected rows (§8.1).
 - **NOT yet covered (needs a new relation):** any future optimization without a scenario in
   `scripts/norec_gen.rb`. Each is a future relation the sweep does **not** yet exercise — add a
   scenario when it lands.
@@ -751,8 +752,53 @@ granularity only — shrinking the data or the failing SQL would change the expe
 the signature, so finer trimming is left to the author. A fixed synthetic case guards the reducer in
 `mise run ci` (`mise run corpus:reduce_selftest`).
 
-Further SQLancer oracles remain open ([TODO.md](../../TODO.md)): **PQS** (pivoted query synthesis — needs an
-in-harness expression evaluator) and broader NoREC/TLP relations as new optimizations land.
+### 8.1 Pivoted query synthesis (PQS)
+
+A third family, **PQS** (pivoted query synthesis, Rigger & Su, OSDI 2020), is the `pqs` scenario.
+It rests on an **in-harness expression generator and evaluator**,
+[scripts/pqs.rb](../../scripts/pqs.rb). PQS picks a row (the *pivot*) and builds a random
+expression tree. The harness evaluates the predicate on the pivot, then *rectifies* it so it is TRUE
+there: `p` if it was TRUE, `NOT (p)` if FALSE, `(p) IS NULL` if NULL. The engine must then return
+the pivot. Because the evaluator is total over the subset below, jed's scenario checks more than
+that. It evaluates each predicate on **every** row, so a query's expected rows are known exactly
+(the pivot among them), not just "contains the pivot". It also checks projected expressions value
+by value.
+
+Each seed builds:
+
+- a nine-row table `t` with columns `a i32`, `b i64`, `c text` and `d boolean` (each NULL about a
+  fifth of the time), plus secondary indexes on `a` and `c`, so a rectified predicate can reach an
+  index path as well as the full scan;
+- 14 rectified predicates over successive pivots: `SELECT id FROM t WHERE <rectified> ORDER BY id`;
+- 6 projections: `SELECT id, <expr> FROM t ORDER BY id`.
+
+The subset is the contract, and pqs.rb's header restates it — keep the two in step:
+
+| | covered |
+|---|---|
+| types | `i32`, `i64`, `text` (byte order), `boolean`, typed NULLs (`NULL::i32`, `NULL::text`, `NULL::boolean`) |
+| integer | literals −20..20, unary `-`, `+ - * / %`, `abs`, `coalesce`, `nullif`, `greatest`, `least`, `CASE WHEN … THEN … ELSE … END`, `length(text)` |
+| text | literals from a fixed non-empty ASCII set, `\|\|`, `upper`, `lower`, `coalesce`, `CASE` |
+| boolean | literals, `= <> < <= > >=` on integers and on text, `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, `IN (list)` with NULL elements, `LIKE` with `%` and `_` |
+
+Semantics are PostgreSQL's:
+
+- NULL propagates through operators and functions; `AND`/`OR`/`NOT` are Kleene.
+- `IN` is NULL when nothing matches and the probe or some element is NULL.
+- Integer `/` truncates toward zero, and `%` takes the dividend's sign.
+- Text compares byte-wise (the C collation, so `'B' < 'a'`).
+
+An expression that could **raise** on any row is discarded and drawn again. That means a zero
+divisor, or an intermediate outside the `i32` range (the narrowest type an operand can have). So no
+expected result depends on evaluation order or short-circuiting, which SQL leaves open.
+
+Growing the subset means extending the generator, the evaluator and this table together.
+Candidates are `numeric`, `f64`, arrays and other functions from the catalog. A type joins only
+once its semantics can be evaluated exactly in Ruby; for `f64` that means a tolerance-free value
+set.
+
+Further SQLancer oracles remain open as new optimizations land: broader NoREC/TLP relations, and
+PQS over joins and aggregates.
 
 ### Scalar allocation directive
 

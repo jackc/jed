@@ -467,9 +467,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   (`mise run corpus:import` / `corpus:check`, ledger `spec/conformance/oracle_overrides.toml`).
   Remaining: bulk bootstrap from PostgreSQL's own test suite, gated on user-provisioned references
   (§12). _(size: M)_
-- [ ] **Metamorphic testing** — *partial*: NoREC, TLP and the ddmin reducer are built
-  (`mise run corpus:norec_sweep`, in `ci`). Remaining: PQS (needs an in-harness expression
-  evaluator). _(size: M)_
+- [x] **Metamorphic testing** — NoREC, TLP, PQS (the `pqs` scenario over the in-harness evaluator
+  `scripts/pqs.rb`, subset in [conformance.md §8.1](spec/design/conformance.md)) and the ddmin
+  reducer are built (`mise run corpus:norec_sweep`, in `ci`). New relations come with new
+  optimizations under **Corpus growth**.
+- [ ] **PQS breadth** — widen the `pqs` subset to `numeric`, arrays and more catalog functions, and
+  to pivots over joins and aggregates ([conformance.md §8.1](spec/design/conformance.md)). _(size: M)_
 - [ ] **Corpus growth** (standing) — oracle-check new PG-comparable files and ledger divergences;
   add a NoREC relation to `scripts/norec_gen.rb` for every new optimization or evaluable shape.
 - [x] **Coverage-guided fuzzing of SQL text (Go)** — `FuzzSQLParse` and `FuzzSQLScript`

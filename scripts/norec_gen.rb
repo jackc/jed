@@ -358,12 +358,14 @@
 #   ruby scripts/norec_gen.rb [seed]            # one seed, all scenarios, run on Go + TS
 #   ruby scripts/norec_gen.rb --sweep 20        # seeds 1..20 × all scenarios, all three cores
 #   ruby scripts/norec_gen.rb 7 --keep          # generate seed 7 and LEAVE the files for inspection
+#   ruby scripts/norec_gen.rb --seeds 1,2 --scenarios pqs,tlp   # only the named scenarios
 
 require "json"
 require "open3"
 require "fileutils"
 require "digest"
 require "date"
+require_relative "pqs"
 
 # Each core ships a conformance binary that WALKS spec/conformance/suites and prints one
 # `PASS|FAIL|SKIP <relpath>` line per file (identical format across cores). So we generate every
@@ -6792,11 +6794,20 @@ def gen_view_write(seed)
             fresh.map { |id, k, v| [id, plus.call(v, k)] })
 
   # INSERT … ON CONFLICT through a view (views.md §15.7): the arbiter, SET, and WHERE name view
-  # columns, `excluded.s` is the read-only column over the proposed row, and the view's WHERE does
-  # not limit which existing row is updated. Proposed ids mix existing and new ones.
+  # columns, and `excluded.s` is the read-only column over the proposed row. The existing row DO
+  # UPDATE would update must be visible through the view (else 55000), so the proposed ids mix new
+  # ones with existing ones the view shows; a hidden one is checked to fail on its own.
   bound = rng.rand(0..12)
-  proposed = (1..45).to_a.sample(5, random: rng).sort.map { |id| [id, rng.rand(1..5), val.call] }
+  hidden = rows.reject { |r| in_wv.call(r) }.map(&:first)
+  candidates = (1..45).to_a - hidden
+  proposed = candidates.sample(5, random: rng).sort.map { |id| [id, rng.rand(1..5), val.call] }
   values = proposed.map { |id, k, v| "(#{id}, #{k}, #{lit.call(v)})" }.join(", ")
+  unless hidden.empty?
+    out << "# a conflict with a row the view hides is 55000; nothing changes"
+    out << "statement error 55000"
+    out << "INSERT INTO wv (id, k, v) VALUES (#{hidden.sample(random: rng)}, 1, 1) ON CONFLICT (id) DO UPDATE SET v = 0"
+    out << ""
+  end
   affected = []
   proposed.each do |id, k, v|
     at = rows.index { |r| r[0] == id }
@@ -7335,6 +7346,74 @@ def gen_execution_specialization(seed)
   out.join("\n") + "\n"
 end
 
+# --- scenario: pivoted query synthesis (PQS) ----------------------------------------------------
+# A random predicate is evaluated by the in-harness evaluator (scripts/pqs.rb, conformance.md §8.1)
+# on a pivot row and rectified to be TRUE there: `p`, `NOT (p)` or `(p) IS NULL`. The evaluator also
+# evaluates it on every other row, so the rectified query's rows — the pivot among them — are known
+# exactly. Random projected expressions of each type are checked value by value the same way. The
+# table has secondary indexes on a and c, so a predicate's index-able conjuncts may take an index path
+# the evaluator knows nothing of.
+PQS_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert dml.insert_multi_row
+             query.select query.where_eq query.comparison_order query.order_by query.is_null
+             query.is_distinct_from query.logical_connectives expr.arithmetic expr.unary_minus
+             expr.comparison_value expr.between expr.in_list expr.like expr.text_concat expr.case
+             expr.coalesce expr.nullif expr.greatest_least func.abs cast.explicit types.i32
+             types.i64 types.text types.boolean types.boolean_storable null.three_valued].freeze
+PQS_NOTE = ["# Pivoted query synthesis: each predicate is rectified to hold on a pivot row by the in-harness",
+            "# evaluator (scripts/pqs.rb), which also gives every query's exact rows. No oracle."].freeze
+PQS_PREDICATES = 14
+PQS_PROJECTIONS = 6
+
+def gen_pqs(seed)
+  rng = Random.new(seed)
+  gen = PQS::Gen.new(rng)
+  rows = (1..9).map do |id|
+    { id: id,
+      a: rng.rand < 0.2 ? nil : rng.rand(-3..12),
+      b: rng.rand < 0.2 ? nil : rng.rand(-50..50),
+      c: rng.rand < 0.2 ? nil : PQS::TEXTS.sample(random: rng),
+      d: rng.rand < 0.2 ? nil : rng.rand < 0.5 }
+  end
+  lit = lambda do |v|
+    case v
+    when nil then "NULL"
+    when String then "'#{v}'"
+    else v.to_s
+    end
+  end
+
+  out = header(seed, PQS_REQ, "pivoted query synthesis (rectified predicates hold on their pivot)", note: PQS_NOTE)
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i64, c text, d boolean)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |r| "(#{r[:id]}, #{lit.call(r[:a])}, #{lit.call(r[:b])}, #{lit.call(r[:c])}, #{lit.call(r[:d])})" }.join(', ')}")
+  stmt(out, "CREATE INDEX t_a ON t (a)")
+  stmt(out, "CREATE INDEX t_c ON t (c)")
+
+  PQS_PREDICATES.times do |i|
+    p = PQS.draw(gen, :bool, 1 + (i % 4), rows) or next
+    pivot = rows.sample(random: rng)
+    rect = case p.ev.(pivot)
+           when true then p.sql
+           when false then "NOT #{p.sql}"
+           else "#{p.sql} IS NULL"
+           end
+    holds = ->(r) { v = p.ev.(r); rect.equal?(p.sql) ? v == true : (rect.start_with?("NOT ") ? v == false : v.nil?) }
+    ids = rows.select { |r| holds.call(r) }.map { |r| r[:id].to_s }
+    out << "# pivot id = #{pivot[:id]}: p is #{PQS.render(p.ev.(pivot)).sub('NULL', 'NULL (unknown)')} there, so the rectified predicate holds — the pivot is among the rows"
+    q(out, "I", "SELECT id FROM t WHERE #{rect} ORDER BY id", ids)
+  end
+
+  PQS_PROJECTIONS.times do |i|
+    type = %i[int text bool][i % 3]
+    e = PQS.draw(gen, type, 2 + (i % 2), rows) or next
+    tag = { int: "I", text: "T", bool: "B" }[type]
+    out << "# projection: every row is a pivot for #{type} expression e"
+    q(out, "I#{tag}", "SELECT id, #{e.sql} FROM t ORDER BY id",
+      rows.flat_map { |r| [r[:id].to_s, PQS.render(e.ev.(r))] })
+  end
+
+  out.join("\n") + "\n"
+end
+
 SCENARIOS = {
   "row_materialization" => method(:gen_row_materialization),
   "execution_specialization" => method(:gen_execution_specialization),
@@ -7411,6 +7490,7 @@ SCENARIOS = {
   "gist_multicol" => method(:gen_gist_multicol),
   "exclude_btree" => method(:gen_exclude_btree),
   "tlp" => method(:gen_tlp),
+  "pqs" => method(:gen_pqs),
   "cte" => method(:gen_cte),
   "window" => method(:gen_window_frame),
   "window_share" => method(:gen_window_share),
@@ -7455,6 +7535,7 @@ keep = !args.delete("--keep").nil?
 sweep = (i = args.index("--sweep")) ? args[i + 1].to_i : nil
 seeds_arg = (i = args.index("--seeds")) ? args[i + 1].split(",").map(&:to_i) : nil
 cores_arg = (i = args.index("--cores")) ? args[i + 1].split(",") : nil
+scenarios_arg = (i = args.index("--scenarios")) ? args[i + 1].split(",") : nil
 bare = args.find { |x| x =~ /\A\d+\z/ }
 
 seeds = seeds_arg || (sweep ? (1..sweep).to_a : [bare ? bare.to_i : 1])
@@ -7462,6 +7543,8 @@ seeds = seeds_arg || (sweep ? (1..sweep).to_a : [bare ? bare.to_i : 1])
 # dev pair (Go + TS) unless cores are named explicitly.
 cores = cores_arg || ((sweep || seeds_arg) ? CORES.keys : %w[go ts])
 cores.each { |c| abort "unknown core #{c.inspect} (have: #{CORES.keys.join(', ')})" unless CORES[c] }
+(scenarios_arg || []).each { |n| abort "unknown scenario #{n.inspect}" unless SCENARIOS.key?(n) }
+scenarios = scenarios_arg ? SCENARIOS.slice(*scenarios_arg) : SCENARIOS
 
 repo = File.expand_path("..", __dir__)
 dir = File.join(repo, "spec/conformance/suites/metamorphic")
@@ -7470,7 +7553,7 @@ dir = File.join(repo, "spec/conformance/suites/metamorphic")
 FileUtils.mkdir_p(dir)
 specs = []
 seeds.each do |s|
-  SCENARIOS.each do |scn, gen|
+  scenarios.each do |scn, gen|
     text = gen.call(s)
     base = "_norec_#{scn}_seed#{s}.test"
     File.write(File.join(dir, base), text)
@@ -7479,7 +7562,7 @@ seeds.each do |s|
 end
 total_rels = specs.sum { |sp| sp[:rels] }
 span = seeds.size == 1 ? "seed #{seeds.first}" : "seeds #{seeds.first}..#{seeds.last}"
-puts "NoREC metamorphic sweep — #{span} × {#{SCENARIOS.keys.join(', ')}} = #{specs.size} files " \
+puts "NoREC metamorphic sweep — #{span} × {#{scenarios.keys.join(', ')}} = #{specs.size} files " \
      "(#{total_rels} relations), cores: #{cores.join(', ')}"
 
 failures = 0
@@ -7519,7 +7602,7 @@ end
 checks = specs.size * cores.size
 if failures.zero?
   puts "\nsweep PASS — #{checks} checks (#{specs.size} files × #{cores.size} cores), " \
-       "#{SCENARIOS.size} relations/seed, all green."
+       "#{scenarios.size} relations/seed, all green."
   exit 0
 else
   puts "\nsweep FAIL — #{failures}/#{checks} checks failed."
