@@ -96,27 +96,35 @@ module Sim
     File.exist?(path) ? File.read(path) : nil
   end
 
-  # SQLSTATEs a statement gets only when its SQL is malformed or ill-typed, whatever the database
-  # holds (simulation-testing.md §9): a datatype mismatch, no such function or operator, an
-  # impossible coercion, a syntax error, an undeterminable or ambiguous type. Model uncertainty
-  # after a fault (a lost relaxed commit, a maybe table) explains a missing table, column or index,
-  # never one of these, so any of them is a generator bug, or an engine one, and fails the run.
-  ILL_TYPED = %w[42804 42883 42846 42601 42P18 42725].freeze
+  # SQLSTATEs the generator's model should make impossible (simulation-testing.md §9), each with what
+  # it means. A malformed or ill-typed statement fails these whatever the database holds: a datatype
+  # mismatch, no such function or operator, an impossible coercion, a syntax error, an undeterminable
+  # or ambiguous type. A missing column or index means the model lost track of the schema: every
+  # uncertain outcome (a faulted, revoked or cut-off commit, a relaxed commit a crash may have lost)
+  # marks the table maybe, and its next use re-establishes it. A missing table (42P01) stays
+  # tolerated: the generator emits some on purpose, and a reader may name a maybe table. Any of these
+  # is a generator bug, or an engine one, that would abort its write block silently; it fails the run.
+  REJECTED = {
+    "42804" => "an ill-typed statement", "42883" => "an ill-typed statement",
+    "42846" => "an ill-typed statement", "42601" => "a malformed statement",
+    "42P18" => "an ill-typed statement", "42725" => "an ill-typed statement",
+    "42703" => "a column the model lost track of", "42704" => "an object the model lost track of"
+  }.freeze
 
-  # The first statement of `text` (a transcript) that failed with an ILL_TYPED code, as a failure
-  # string quoting the step from the trace at `path`; nil when there is none.
-  def ill_typed(path, core, text)
+  # The first statement of `text` (a transcript) that failed with a REJECTED code, as a failure string
+  # quoting the step from the trace at `path`; nil when there is none.
+  def rejected(path, core, text)
     text.each_line do |line|
       next unless line.include?('"op":"on"') && line.include?('"error"')
 
       r = JSON.parse(line)
-      next unless ILL_TYPED.include?(r["error"])
+      what = REJECTED[r["error"]] or next
 
       steps = File.readlines(path, chomp: true).reject { |l| l.start_with?("#") || l.strip.empty? }
       stmt = steps[r["i"]].to_s
       stmt = "#{stmt[0, 300]}…" if stmt.size > 300
       return "#{File.basename(path, '.sim')} [#{core}]: step #{r['i']} failed #{r['error']}, " \
-             "an ill-typed statement the generator should never emit: #{stmt}"
+             "#{what}, which the generator should never emit: #{stmt}"
     end
     nil
   end
@@ -137,7 +145,7 @@ module Sim
         end
       end
       transcripts = cores.to_h { |core| [core, transcript(out, name, core)] }.compact
-      transcripts.each { |core, text| (f = ill_typed(path, core, text)) && failures << f }
+      transcripts.each { |core, text| (f = rejected(path, core, text)) && failures << f }
       next if transcripts.values.uniq.size <= 1
       next if per_core?(path)
 

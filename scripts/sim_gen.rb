@@ -11,7 +11,9 @@
 # It keeps a model of the schema, the open sessions, and the writer gate, so it emits mostly valid
 # statements. After a faulted commit it cannot know whether the commit landed, so every table the
 # transaction changed becomes "maybe": its next use re-establishes it idempotently
-# (CREATE TABLE IF NOT EXISTS, ADD COLUMN IF NOT EXISTS, CREATE INDEX IF NOT EXISTS).
+# (CREATE TABLE IF NOT EXISTS, ADD COLUMN IF NOT EXISTS, CREATE INDEX IF NOT EXISTS). So does every
+# table a crash may have rolled back under synchronous = off, and every commit the model cannot be
+# sure ran (a service writer cut off from its owner, a revocation still armed).
 #
 #   ruby scripts/sim_gen.rb --profile mixed --seed 7               # print one trace
 #   ruby scripts/sim_gen.rb --profile mixed --seed 7 --steps 2000  # a longer one
@@ -197,6 +199,28 @@ module SimGen
       @catviews = []        # catalog_split's views on main that may exist (catalog-tree.md §8 step 4)
       @tx_dirty = false     # the open write transaction has issued a statement
       @posint_array_dropped = false # a dropped table held a posint[] column (its drop may be lost)
+      # Under synchronous = off an acknowledged commit is durable only once a flush covers it, so a
+      # crash may lose every commit since the last flush the model knows of (simulation-testing.md
+      # §8.2). @unflushed is the union of every schema the model held since that flush, which a crash
+      # folds back into @committed as maybe. It starts empty: the bootstrap commit is not flushed.
+      @relaxed = false
+      @unflushed = {}
+      # A fault killed some service process the model cannot name (the owner), so a process it thinks
+      # runs may be dead and every step of a session opened in it skipped: until every process ends,
+      # no commit is certain to have run.
+      @lost_owner = false
+      # The open writer outlived a step that may have cut it off from main's owner (an exit or kill of
+      # another process, which may have been the owner, or a lost connection): its statements and
+      # commit may fail 08006, so its commit is uncertain.
+      @writer_cut = false
+      # Service processes that may hold a stale data key after a credential change or rekey: the next
+      # session opened in one may fail 28P04 (or 28P02), and the host then reopens that process, ending
+      # its sessions (simulation-testing.md §8.3). The key step runs in the lowest running process.
+      @stale_pids = []
+      # An armed `revoke commit` fires at the next page-client commit, which need not be the one the
+      # generator follows it with (an owner's own commit leaves it armed); it can do harm only while
+      # the owner that armed it runs, so until every process restarts no commit is certain.
+      @revoke_armed = false
     end
 
     def generate
@@ -220,6 +244,7 @@ module SimGen
       # that leaves it at "on" generates exactly the traces it did before the mode existed.
       synchronous = knob_value(@p["synchronous"])
       header << "# synchronous: #{synchronous}" if synchronous != "on"
+      @relaxed = synchronous == "off"
       # Its time-based flush (§4.1), on the simulated clock: drawn only for a relaxed trace, so a profile
       # that leaves it at 0 generates exactly the traces it did before the knob existed.
       if synchronous == "off"
@@ -318,7 +343,7 @@ module SimGen
       when "spawn" then spawn if @service
       when "exit" then exit_process if @service
       when "kill" then kill_process_step if @service
-      when "disconnect" then emit("disconnect p#{@rng.pick(@procs)}") if @service
+      when "disconnect" then disconnect if @service
       when "revoke" then revoke if @service
       when "attach" then attach
       when "corrupt" then corrupt
@@ -337,6 +362,7 @@ module SimGen
       @txdb = nil
       @temps = {}
       @tx_dirty = false
+      @writer_cut = false
       emit("open #{@writer} write#{in_process(@writer)}")
     end
 
@@ -355,6 +381,9 @@ module SimGen
 
       pid = @rng.pick(@procs)
       @pid_of[sid] = pid
+      # A stale key fails this open and reopens the process, so a writer there, this one or an older
+      # one, may be gone; after that the process holds the current key.
+      @writer_cut = true if @stale_pids.delete(pid) && @writer && @pid_of[@writer] == pid
       " p#{pid}"
     end
 
@@ -377,13 +406,22 @@ module SimGen
       pid = @rng.pick(@procs)
       emit("exit p#{pid}")
       end_process(pid)
+      @writer_cut = true if @writer # an exiting owner ends its clients' connections too
     end
 
     def kill_process_step
       pid = @rng.pick(@procs)
       emit("kill p#{pid}")
-      @after_crash = true
+      crashed
       end_process(pid)
+      @writer_cut = true if @writer
+    end
+
+    # A process loses its connection to main's owner: a writer there fails 08006 from then on.
+    def disconnect
+      pid = @rng.pick(@procs)
+      emit("disconnect p#{pid}")
+      @writer_cut = true if @writer && @pid_of[@writer] == pid
     end
 
     # end_process forgets pid's sessions. When no process is left, the runner reopens p0.
@@ -394,6 +432,7 @@ module SimGen
         @working = nil
       end
       @procs.delete(pid)
+      @stale_pids.delete(pid)
       @procs = [0] if @procs.empty?
     end
 
@@ -407,7 +446,7 @@ module SimGen
       elsif !@service || line.start_with?("fault power_loss") || @procs.length < 2
         kill_sessions
       else
-        @after_crash = true
+        owner_crashed
         if @writer && @pid_of[@writer] == pid
           @writer = nil
           @working = nil
@@ -437,12 +476,13 @@ module SimGen
         fault_kills(line, @pid_of[@writer])
         @writer = nil
         @working = nil
-      elsif @limited
+      elsif @limited || @lost_owner || @writer_cut || @revoke_armed
         merge_uncertain
         @writer = nil
         @working = nil
       else
         @committed = @working unless @aborted
+        remember_unflushed
         @writer = nil
         @working = nil
         # Right after a commit the newest manifest is that commit's, so a big commit's overflow pages
@@ -468,7 +508,9 @@ module SimGen
       @working = nil
       @readers.clear
       @procs = [0]
+      processes_restarted
       emit("reopen")
+      flushed # a clean close flushes every database's batch (validated-cow.md §4)
     end
 
     # Host compaction (api.md §2.6). An open session makes it fail 55006, which is worth seeing too. A
@@ -494,7 +536,7 @@ module SimGen
       if !@service || line.start_with?("fault power_loss") || @procs.length < 2
         kill_sessions
       else
-        @after_crash = true
+        owner_crashed
       end
     end
 
@@ -516,6 +558,7 @@ module SimGen
       db = dbs.empty? || @rng.chance(500) ? nil : @rng.pick(dbs)
       target = kind == "rekey" && @p["conversion"].positive? && @rng.chance(@p["conversion"]) ? "plain" : @rng.range(1, 3)
       emit(["#{kind} #{target}", db].compact.join(" "))
+      @stale_pids |= @procs - [@procs.min] if @service
       fault_kills_owner(line) if faulted
     end
 
@@ -543,7 +586,9 @@ module SimGen
       @working = nil
       @readers.clear
       @procs = [0]
+      processes_restarted
       @committed.each_value { |t| t.maybe = true if db_of(t.name) == "main" }
+      flushed # every process ended cleanly, and the copy replaced main durably
     end
 
     # A backup of main (page-service.md §9) in either form, from a random running process: it pins
@@ -577,11 +622,11 @@ module SimGen
       # necessarily the backup's process, so a writer elsewhere may live on: forget the sessions only
       # when every process dies.
       if line.start_with?("fault disconnect")
-        nil # a lost connection kills no process
+        @writer_cut = true if @writer # a lost connection kills no process, but may be the writer's
       elsif !@service || line.start_with?("fault power_loss") || @procs.length < 2
         kill_sessions
       else
-        @after_crash = true
+        owner_crashed
       end
     end
 
@@ -688,7 +733,8 @@ module SimGen
 
     # Every crash ends every session of the crashed Database (simulation-testing.md §5).
     def kill_sessions
-      @after_crash = true
+      crashed
+      processes_restarted
       @writer = nil
       @working = nil
       @readers.clear
@@ -731,12 +777,19 @@ module SimGen
     def merge_uncertain
       return if @aborted || @working.nil?
 
+      @committed = union_schemas(@committed, @working)
+      remember_unflushed
+    end
+
+    # The union of two schemas: a table in both alike stays as it is; any other is kept with every
+    # column, index and materialized view either side has, the larger next_id, and maybe set.
+    def union_schemas(committed, working)
       merged = {}
-      (@committed.keys | @working.keys).sort.each do |name|
-        c = @committed[name]
-        w = @working[name]
+      (committed.keys | working.keys).sort.each do |name|
+        c = committed[name]
+        w = working[name]
         if c && w && c.same?(w)
-          merged[name] = c
+          merged[name] = c.deep_dup
           next
         end
         base = (w || c).deep_dup
@@ -749,7 +802,45 @@ module SimGen
         base.maybe = true
         merged[name] = base
       end
-      @committed = merged
+      merged
+    end
+
+    # A crash ended a process. In a relaxed trace it may have lost every commit since the last flush
+    # (the owner's, in a service trace: the model cannot name it, so any crash counts), so every table
+    # changed since then becomes maybe, a dropped one comes back as maybe, and a writer that lived on
+    # in another process sees the same uncertainty.
+    def crashed
+      @after_crash = true
+      return unless @relaxed
+
+      @committed = union_schemas(@unflushed, @committed)
+      @working = union_schemas(@unflushed, @working) if @working
+      remember_unflushed
+    end
+
+    # Every process ended (a reopen, a restore, a crash of them all), so none is dead unbeknownst to the
+    # model, holds a stale key, or can fire an armed revocation.
+    def processes_restarted
+      @lost_owner = false
+      @stale_pids = []
+      @revoke_armed = false
+    end
+
+    # A fault killed the owner of a database, which the model cannot name, while other processes ran.
+    def owner_crashed
+      crashed
+      @lost_owner = true
+    end
+
+    # Fold the committed schema into the union since the last flush, so a later crash can bring back
+    # any state it passed through (a table dropped since keeps the largest next_id it reached).
+    def remember_unflushed
+      @unflushed = union_schemas(@unflushed, @committed) if @relaxed
+    end
+
+    # A known flush point: everything committed is durable.
+    def flushed
+      @unflushed = @committed.transform_values(&:deep_dup) if @relaxed
     end
 
     # --- statements in the write session --------------------------------------------------------
@@ -846,6 +937,7 @@ module SimGen
         # armed for a later client commit.
         emit("revoke commit")
         emit("commit #{@writer}")
+        @revoke_armed = true
       else
         emit("revoke")
         emit(@rng.chance(800) ? "commit #{@writer}" : "rollback #{@writer}")

@@ -617,16 +617,39 @@ Every value it writes already has its column's type: an array value is built wit
 element type (`ARRAY[…]::i32[]`, a `::numeric` element), because array assignment applies no
 element-wise cast ([array.md](array.md) §4), and the element typmod then applies on storage. A
 statement that fails as ill-typed or malformed (`42804`, `42883`, `42846`, `42601`, `42P18`,
-`42725`) fails the run: the driver (`scripts/sim.rb`) scans each core's transcript for those codes
-and reports the step. Model uncertainty after a fault can explain a missing table, column or index
-(`42P01`, `42703`, `42704`), never one of those, so a rejected statement there is a generator bug
-that would otherwise abort the block silently and leave its writes unexercised.
+`42725`), or that names a column or index that does not exist (`42703`, `42704`), fails the run: the
+driver (`scripts/sim.rb`) scans each core's transcript for those codes and reports the step. The
+model's uncertainty is meant to cover every missing column or index (below), so a rejected statement
+there is a generator bug that would otherwise abort the block silently and leave its writes
+unexercised. A missing table (`42P01`) stays tolerated: the generator emits some on purpose, and a
+reader may name a table whose existence the model is unsure of.
 Inserts take fresh ids and unique indexes cover only id-derived columns, so constraint errors occur
 only when intended. After a faulted commit the model cannot know whether the commit landed, so every
 table the transaction changed becomes *maybe*: its next use re-establishes it idempotently
 (`CREATE TABLE IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`). A table's materialized views are part of its model, so an uncertain
 table also re-creates them (`CREATE MATERIALIZED VIEW IF NOT EXISTS`) and refreshes each, which
 settles whether it is populated; only a populated materialized view of a certain table is read.
+
+Other commits are just as uncertain, and the model merges them the same way:
+
+- **A crash under `synchronous = off`.** An acknowledged relaxed commit is durable only once a flush
+  covers it, so a crash may roll the database back to the last flush (§8.2). The only flush points the
+  generator knows are a `reopen` (close flushes) and a `restore`; it does not model the cap or the
+  deadline flush. So in a relaxed trace it keeps the union of every schema it held since the last
+  of them, which starts empty because the bootstrap commit is not flushed, and every crash (the
+  owner's, in a service trace, which the model cannot name, so any process crash counts) folds that
+  union back in: every table created, altered or dropped since becomes *maybe*, a dropped one comes
+  back, and each keeps the largest `next_id` it reached, so a resurrected table's rows never collide.
+- **A service writer cut off from main's owner.** An `exit` or `kill` of another process (it may have
+  been the owner), a `disconnect` of the writer's process, or a lost connection in a backup can make
+  the writer's statements and commit fail `08006`; after a credential change or rekey, the next
+  session opened in each other process may fail `28P04` and have the host reopen that process, ending
+  the writer there.
+- **A dead process the model still counts.** A fault that kills only the owner leaves the model
+  unable to say which process died, so a session it opens there may be skipped, commit and all. Until
+  every process restarts, no commit is certain.
+- **An armed `revoke commit`.** It fires at the next page-client commit, which need not be the one
+  the generator follows it with, so until every process restarts no commit is certain.
 
 With attachments, the model keys an attachment's tables by qualified name (`a1.t3`) and tracks each
 attachment as attached or *maybe* (its `attach` step crashed, so its file may not exist). A write
