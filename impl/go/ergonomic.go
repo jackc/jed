@@ -34,6 +34,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"uuid"
 )
 
 // ErrNoRows is returned by [Row.Scan] when the query produced no rows. Test for it with errors.Is.
@@ -322,7 +323,7 @@ func (row *Row) Scan(dest ...any) error {
 // Scan copies the current row's columns into dest, one pointer per column. Supported
 // destinations are *int64, *int, *int32 and *int16 (an out-of-range value is an error),
 // *float64 and *float32 (from either float type or an integer), *bool, *string (text), *[]byte
-// (bytea or uuid), *[Decimal], *[Interval], *time.Time (a finite timestamp, timestamptz or date,
+// (bytea or uuid), *uuid.UUID (uuid), *[Decimal], *[Interval], *time.Time (a finite timestamp, timestamptz or date,
 // in UTC), *time.Duration (a time of day, since midnight), *[ArrayVal], *[RangeVal], *[JSONNode]
 // (jsonb), *[]Value (a composite's fields), *[Value] (the raw value), *any (as [Rows.Values] converts it), and any [Scanner]. Scanning NULL
 // into any other destination is an error; use *Null[T], *any, *Value or a Scanner to accept
@@ -698,6 +699,8 @@ func toValue(a any) (Value, error) {
 		return DecimalValue(v), nil
 	case Interval:
 		return IntervalValue(v), nil
+	case uuid.UUID:
+		return UUIDValue(v[:]), nil
 	case time.Time:
 		// time.Time binds as timestamptz here, carrying the time itself in ref so the §5 binder can
 		// re-coerce it to the inferred temporal type (timestamp / date) by its calendar fields in its
@@ -813,6 +816,11 @@ func assignValue(v Value, dest any) error {
 			return typeErr(v, "[]byte")
 		}
 		*d = []byte(v.str())
+	case *uuid.UUID:
+		if v.kind != ValUUID {
+			return typeErr(v, "uuid.UUID")
+		}
+		copy(d[:], v.str())
 	case *float64:
 		f, err := asFloat(v)
 		if err != nil {

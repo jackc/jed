@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"uuid"
 )
 
 // Struct tags are a Go host API contract, outside the SQL conformance corpus.
@@ -69,5 +70,34 @@ func TestScanIntBounds(t *testing.T) {
 				t.Fatalf("Scan(%d) = %d, %v", n, got, err)
 			}
 		})
+	}
+}
+
+// The standard library's uuid.UUID binds and scans as a jed uuid: a Go host API concern, outside the
+// SQL conformance corpus (api.md §11.2).
+func TestUUIDArgAndScan(t *testing.T) {
+	ctx := context.Background()
+	db := memDB()
+	if _, err := db.Exec(ctx, "CREATE TABLE t (id uuid PRIMARY KEY, n text)"); err != nil {
+		t.Fatal(err)
+	}
+	want := uuid.MustParse("0192e1a4-7b3c-7d2e-9f10-123456789abc")
+	if _, err := db.Exec(ctx, "INSERT INTO t VALUES ($1, 'a')", want); err != nil {
+		t.Fatal(err)
+	}
+	var got uuid.UUID
+	var text string
+	if err := db.QueryRow(ctx, "SELECT id, id::text FROM t WHERE id = $1", want).Scan(&got, &text); err != nil {
+		t.Fatal(err)
+	}
+	if got != want || text != want.String() {
+		t.Fatalf("scanned %v (text %q), want %v", got, text, want)
+	}
+	var n Null[uuid.UUID]
+	if err := db.QueryRow(ctx, "SELECT NULL::uuid").Scan(&n); err != nil || n.Valid {
+		t.Fatalf("NULL scan = %+v, %v", n, err)
+	}
+	if err := db.QueryRow(ctx, "SELECT 'x'::text").Scan(&got); err == nil {
+		t.Fatal("text into *uuid.UUID: expected an error")
 	}
 }

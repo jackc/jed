@@ -71,6 +71,9 @@ Go also accepts `time.Time` and `[]time.Time`. A `timestamptz` parameter keeps t
 `timestamp` and `date` use the value's local calendar fields. A value outside the target type's
 finite range returns `22008`, including an out-of-range array element.
 
+Go binds the standard library's `uuid.UUID` as a `uuid` and scans a `uuid` column into a
+`*uuid.UUID` (or `*jed.Null[uuid.UUID]` when it may be `NULL`).
+
 ### Arrays, ranges, and composite values
 
 A parameter can also be an array, a range, or a composite type. It takes the container type it is

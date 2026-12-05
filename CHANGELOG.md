@@ -25,6 +25,8 @@ All notable changes to jed are documented here. The format follows
 - **`GENERATED ALWAYS AS (expr)` without `STORED` or `VIRTUAL` now creates a virtual generated
   column**, PostgreSQL 18's default. Until this release jed rejected that form (`0A000`), so no
   statement that used to succeed changes meaning; write `STORED` to keep a computed value on disk.
+- **Go requires Go 1.27 or later.** Go binds the standard library's `uuid.UUID` as a `uuid`
+  parameter and scans a `uuid` column into `*uuid.UUID`.
 - **The page-service protocol moves to version 2** (a client commit's table set, commit notices).
   Processes of this release refuse a version-1 peer (`0A000`); the format change already requires
   every process sharing a file to run this release.

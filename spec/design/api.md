@@ -1224,7 +1224,8 @@ no path around the strict type system**, it only saves the caller from hand-buil
 
 **Args (native → `Value`).** A type switch with an escape hatch (`Valuer`): `nil`→NULL; `bool`;
 the integer widths (range-checked into `i64`); `f32`/`f64`; `string`→`text`; bytes→`bytea`;
-the host time type→a temporal `Value`; the engine's own `Decimal`/`Interval`/`uuid` types (Go builds
+the host time type→a temporal `Value`; the engine's own `Decimal`/`Interval`/`uuid` types (Go's
+`uuid` is the standard library's `uuid.UUID`, which is why the Go module requires Go 1.27; Go builds
 a `Decimal` from its text form with `ParseDecimal`, keeping the written scale); a list→a
 one-dimensional array, for an array parameter (§5: a Go slice other than `[]byte`, nil binding NULL;
 a JS array; in Rust the `Array(vec![…])` newtype, because a bare `Vec<T>` is a parameter *set* and
@@ -1247,7 +1248,7 @@ does not fit a timestamp's microsecond range.
 
 **Scan (`Value` → native `*T`).** The mirror, an **inline type switch with explicit cases for the
 common destinations** (`*i64/i32/i16/int`, `*string`, `*bool`, `*f64/f32`, `*[]byte`, the temporal
-type, the engine value types, `*any`) — **never reflection on this path**, and the destination must
+type, the engine value types, the host uuid type (Go `*uuid.UUID`), `*any`) — **never reflection on this path**, and the destination must
 not escape (so it stays allocation-free). Narrowing integer destinations are range-checked
 (`22003`-style), including Go `*int` at the host's native integer width.
 **NULL into a plain scalar destination is an error**; the nullable targets are the
