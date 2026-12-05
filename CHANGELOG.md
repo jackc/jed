@@ -106,6 +106,11 @@ All notable changes to jed are documented here. The format follows
 
 ### Changed
 
+- **`INSERT … ON CONFLICT DO UPDATE` through a view updates only a row the view shows**
+  ([views.md §15.7](spec/design/views.md)), matching PostgreSQL 18.7. A conflicting existing row
+  that fails the `WHERE` of any view in the chain now raises `55000` *conflicting row is not
+  visible through view*, before `SET` or `DO UPDATE WHERE` runs; earlier releases updated it.
+  `DO NOTHING` still skips such a row.
 - **Unknown-typed arguments reach more functions** ([functions.md §9.1](spec/design/functions.md)). A
   bare `NULL` or untyped `$N` now resolves against host-registered functions and takes the parameter's
   declared type; built-in overloads still decide first. It also resolves against the array and range

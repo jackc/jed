@@ -829,6 +829,9 @@ type conflictPlan struct {
 	// generated is the stored generated columns the DO UPDATE recomputes, one slot per column
 	// (generated-columns.md §3.2): those reading a SET target. nil when none.
 	generated []*rExpr
+	// visibility is, through a view, the WHERE of every view in the chain, nearest the table first,
+	// which the existing row must pass before the update (views.md §15.7, 55000). nil on a table.
+	visibility []viewCheck
 }
 
 // written reports whether the DO UPDATE writes column i: an assigned column or a recomputed
@@ -1341,7 +1344,11 @@ func (db *engine) resolveOnConflict(table *catTable, oc *onConflict, alias *stri
 		}
 		generated = g
 	}
-	return &conflictPlan{arbiters: arbiters, doUpdate: true, assignments: plans, filter: filter, generated: generated}, nil
+	visibility, err := db.resolveConflictVisibility(table, vw)
+	if err != nil {
+		return nil, err
+	}
+	return &conflictPlan{arbiters: arbiters, doUpdate: true, assignments: plans, filter: filter, generated: generated, visibility: visibility}, nil
 }
 
 // arbiterExisting looks up the EXISTING (committed) conflicting row for an arbiter key
@@ -3144,6 +3151,11 @@ func (db *engine) foldConflictPlan(plan *conflictPlan, bound []Value, accrued *i
 	if plan == nil || !plan.doUpdate {
 		return nil
 	}
+	for _, q := range plan.visibility {
+		if err := db.foldUncorrelatedInRExpr(q.expr, bound, cteCtx{}, accrued); err != nil {
+			return err
+		}
+	}
 	for i := range plan.assignments {
 		if err := db.foldUncorrelatedInRExpr(plan.assignments[i].source, bound, cteCtx{}, accrued); err != nil {
 			return err
@@ -3432,6 +3444,12 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 		combined := make(storedRow, 0, 2*n)
 		combined = append(combined, existRow...)
 		combined = append(combined, row...)
+		// Through a view, the existing row must be visible through every view in the chain before
+		// anything else of the DO UPDATE runs (views.md §15.7, 55000). A view's WHERE reads no
+		// parameter.
+		if err := evalConflictVisibility(plan.visibility, existRow, &evalEnv{exec: db, rng: rng}, meter); err != nil {
+			return 0, nil, err
+		}
 		env := &evalEnv{exec: db, params: params, rng: rng}
 		// An optional WHERE that is not TRUE skips the update (existing row unchanged, not
 		// returned, and still unaffected — a later proposal may conflict with it again).

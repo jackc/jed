@@ -2530,6 +2530,9 @@ pub(crate) enum ConflictActionPlan {
         /// The stored generated columns the DO UPDATE recomputes, one slot per column
         /// (generated-columns.md §3.2): those reading a SET target. Empty when none.
         generated: Vec<Option<RExpr>>,
+        /// Through a view, the WHERE of every view in the chain, nearest the table first, which
+        /// the existing row must pass before the update (views.md §15.7, 55000). Empty on a table.
+        visibility: Vec<(String, RExpr)>,
     },
 }
 

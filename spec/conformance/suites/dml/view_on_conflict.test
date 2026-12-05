@@ -3,12 +3,12 @@
 # mapped to what it denotes on the base table (a read-only column, its select item — which here no
 # unique index matches: 42P10; ON CONSTRAINT names no constraint of the view: 42704). DO UPDATE SET assigns view columns (a read-only one is 0A000,
 # `= DEFAULT` the view column's default, NULL); its SET and WHERE read the existing row through the
-# view's columns, and `excluded` exposes the view's columns over the proposed row. The view's WHERE
-# does not limit which existing row the conflict path updates, but a check option applies to every
-# row inserted or updated. RETURNING projects the view's columns. Every record here is
+# view's columns, and `excluded` exposes the view's columns over the proposed row. The existing row
+# DO UPDATE would update must be visible through every view in the chain (55000, before its SET and
+# WHERE); DO NOTHING skips a hidden one. A check option applies to every row inserted or updated. RETURNING projects the view's columns. Every record here is
 # PostgreSQL-oracle-checked; jed-only behavior (privileges, cost, divergences) lives in
 # view_write_jed.test.
-# requires: ddl.view, dml.view_write, dml.view_on_conflict, dml.view_check_option, ddl.create_table, ddl.primary_key, ddl.unique, ddl.column_default, dml.insert, dml.insert_multi_row, dml.insert_column_list, dml.insert_select, dml.insert_on_conflict, dml.insert_on_conflict_default, dml.insert_alias, dml.returning, dml.returning_old_new, query.select, query.select_star, query.where_eq, query.order_by, query.table_alias, query.table_column_alias, query.subquery_scalar, query.subquery_correlated, query.cte, query.cte_data_modifying, query.aggregates, expr.arithmetic, null.three_valued, types.i32, types.text
+# requires: ddl.view, dml.view_write, dml.view_on_conflict, dml.view_check_option, ddl.create_table, ddl.primary_key, ddl.unique, ddl.column_default, dml.insert, dml.update, dml.insert_multi_row, dml.insert_column_list, dml.insert_select, dml.insert_on_conflict, dml.insert_on_conflict_default, dml.insert_alias, dml.returning, dml.returning_old_new, query.select, query.select_star, query.where_eq, query.order_by, query.table_alias, query.table_column_alias, query.subquery_scalar, query.subquery_correlated, query.cte, query.cte_data_modifying, query.aggregates, expr.arithmetic, null.three_valued, types.i32, types.text
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, b i32 DEFAULT 7, c i32 DEFAULT 9, u i32 UNIQUE, note text)
@@ -41,14 +41,18 @@ INSERT INTO v (id, bb) VALUES (1, 0) ON CONFLICT (id) DO UPDATE SET bb = exclude
 106
 6
 
-# The view's WHERE does not limit the conflict path: row 2 (c = -1) is hidden yet updated.
-query IIII nosort
+# The existing row DO UPDATE would update must be visible through the view: row 2 (c = -1) is
+# hidden, so the statement fails with 55000 — before its WHERE, which would skip the row.
+statement error 55000
 INSERT INTO v (id, bb) VALUES (2, 21) ON CONFLICT (id) DO UPDATE SET bb = excluded.bb RETURNING *
+
+statement error 55000
+INSERT INTO v (id, bb) VALUES (2, 21) ON CONFLICT (id) DO UPDATE SET bb = 1 WHERE false
+
+# DO NOTHING skips a hidden conflicting row.
+query IIII nosort
+INSERT INTO v (id, bb) VALUES (2, 21) ON CONFLICT (id) DO NOTHING RETURNING *
 ----
-2
-21
-0
-200
 
 # A DO UPDATE WHERE reads view columns: false on the existing row skips the update.
 query IIII nosort
@@ -94,16 +98,16 @@ INSERT INTO v (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET bb = (SELECT count(
 
 # INSERT … SELECT as the source.
 query IIII rowsort
-INSERT INTO v (id, bb) SELECT id, b + 1000 FROM t WHERE id IN (1, 2) ON CONFLICT (id) DO UPDATE SET bb = excluded.bb RETURNING *
+INSERT INTO v (id, bb) SELECT id, b + 1000 FROM t WHERE id IN (1, 6) ON CONFLICT (id) DO UPDATE SET bb = excluded.bb RETURNING *
 ----
 1
 1006
 6
 100
-2
-1021
-0
-200
+6
+NULL
+10
+600
 
 # The target alias labels the view's columns.
 query II nosort
@@ -122,7 +126,7 @@ SELECT * FROM t
 100
 one
 2
-1021
+20
 -1
 200
 two
@@ -232,7 +236,7 @@ SELECT id, b, c, u FROM t
 9
 1100
 2
-1021
+20
 -1
 200
 6
@@ -255,11 +259,15 @@ statement ok
 CREATE VIEW w AS SELECT k, x + 1 AS x1, x FROM v AS q (k, x) WHERE x < 5000
 
 query III nosort
-INSERT INTO w (k, x) VALUES (2, 3) ON CONFLICT (k) DO UPDATE SET x = excluded.x1 + w.x1 RETURNING *
+INSERT INTO w (k, x) VALUES (7, 3) ON CONFLICT (k) DO UPDATE SET x = excluded.x1 + w.x1 RETURNING *
 ----
-2
-1027
-1026
+7
+76
+75
+
+# Row 2 is hidden by v's WHERE, below w: the visibility check applies every view's WHERE in the chain.
+statement error 55000
+INSERT INTO w (k, x) VALUES (2, 3) ON CONFLICT (k) DO UPDATE SET x = 0
 
 statement error 0A000
 INSERT INTO w (k, x) VALUES (2, 3) ON CONFLICT (k) DO UPDATE SET x1 = 1
@@ -276,7 +284,7 @@ query II nosort
 WITH up AS (INSERT INTO v (id, bb) VALUES (7, 77) ON CONFLICT (id) DO UPDATE SET bb = v.bb + excluded.bb RETURNING id, bb) SELECT * FROM up
 ----
 7
-147
+152
 
 # --- WITH CHECK OPTION -----------------------------------------------------------------------------
 
@@ -284,7 +292,7 @@ statement ok
 CREATE TABLE k (id i32 PRIMARY KEY, a i32, c i32 DEFAULT 1)
 
 statement ok
-INSERT INTO k VALUES (1, 10, 1), (2, -20, 2), (3, 30, -3)
+INSERT INTO k VALUES (1, 10, 1), (2, -20, 2), (3, 30, 3)
 
 statement ok
 CREATE VIEW kv AS SELECT id, a, c FROM k WHERE a > 0 WITH CHECK OPTION
@@ -293,13 +301,10 @@ CREATE VIEW kv AS SELECT id, a, c FROM k WHERE a > 0 WITH CHECK OPTION
 statement error 44000
 INSERT INTO kv VALUES (1, 1, 1) ON CONFLICT (id) DO UPDATE SET a = -1
 
-# A hidden existing row (a = -20) is updated to a row the view shows.
-query III nosort
+# A hidden existing row (a = -20) is not visible through the view: 55000, though the update would
+# make it pass the check option.
+statement error 55000
 INSERT INTO kv VALUES (2, 1, 1) ON CONFLICT (id) DO UPDATE SET a = 5 RETURNING *
-----
-2
-5
-2
 
 # The proposed row would fail, but it conflicts: the updated row is what is checked.
 query III nosort
@@ -357,6 +362,9 @@ CREATE VIEW kl AS SELECT id, a, c FROM kc WHERE a < 100 WITH LOCAL CHECK OPTION
 statement ok
 CREATE VIEW kcc AS SELECT id, a, c FROM kc WHERE a < 100 WITH CASCADED CHECK OPTION
 
+statement error 44000
+INSERT INTO kl VALUES (3, 0, 0) ON CONFLICT (id) DO UPDATE SET a = 300
+
 query III nosort
 INSERT INTO kl VALUES (3, 0, 0) ON CONFLICT (id) DO UPDATE SET c = -30 RETURNING *
 ----
@@ -364,8 +372,12 @@ INSERT INTO kl VALUES (3, 0, 0) ON CONFLICT (id) DO UPDATE SET c = -30 RETURNING
 30
 -30
 
-statement error 44000
-INSERT INTO kl VALUES (3, 0, 0) ON CONFLICT (id) DO UPDATE SET a = 300
+# Row 3 is now hidden by kc's WHERE, below kl: every view's WHERE in the chain applies, checked or not.
+statement error 55000
+INSERT INTO kl VALUES (3, 0, 0) ON CONFLICT (id) DO UPDATE SET c = 3
+
+statement ok
+UPDATE k SET c = 3 WHERE id = 3
 
 statement error 44000
 INSERT INTO kcc VALUES (3, 0, 0) ON CONFLICT (id) DO UPDATE SET c = -31
@@ -384,7 +396,7 @@ SELECT * FROM k
 23
 1
 2
-5
+-20
 2
 3
 30

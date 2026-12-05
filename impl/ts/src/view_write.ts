@@ -114,6 +114,16 @@ export function checkOptionViolation(view: string): EngineError {
   );
 }
 
+// conflictNotVisible is the 55000 an INSERT … ON CONFLICT DO UPDATE through a view raises when the
+// existing row it would update fails a WHERE in the view chain (views.md §15.7): PostgreSQL's
+// "conflicting row is not visible through view".
+export function conflictNotVisible(view: string): EngineError {
+  return engineError(
+    "object_not_in_prerequisite_state",
+    `conflicting row is not visible through view "${view}"`,
+  );
+}
+
 // columnRefPosition is the position of the FROM item's column a select item names, when the item is
 // a plain column reference (bare, or qualified by the FROM item's label) — an updatable view column
 // (§15.1) — else -1.

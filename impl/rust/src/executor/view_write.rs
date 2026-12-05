@@ -123,6 +123,37 @@ pub(crate) fn check_option_violation(view: &str) -> EngineError {
     )
 }
 
+/// The 55000 an `INSERT … ON CONFLICT DO UPDATE` through a view raises when the existing row it
+/// would update fails a WHERE in the view chain (views.md §15.7): PostgreSQL's
+/// *conflicting row is not visible through view*.
+pub(crate) fn conflict_not_visible(view: &str) -> EngineError {
+    EngineError::new(
+        SqlState::ObjectNotInPrerequisiteState,
+        format!("conflicting row is not visible through view \"{view}\""),
+    )
+}
+
+/// Evaluate the visibility quals of an `ON CONFLICT DO UPDATE` through a view (views.md §15.7) on
+/// the existing row, nearest the table first: FALSE or NULL fails with 55000 naming the view.
+/// Metered expression work.
+pub(crate) fn eval_conflict_visibility(
+    quals: &[(String, RExpr)],
+    row: &Row,
+    env: &EvalEnv,
+    meter: &mut Meter,
+) -> Result<()> {
+    if quals.is_empty() {
+        return Ok(());
+    }
+    meter.guard()?;
+    for (view, qual) in quals {
+        if !qual.eval_filter(row, env, meter)? {
+            return Err(conflict_not_visible(view));
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate the check-option checks (views.md §15.6) on one new row, nearest the table first: each
 /// WHERE is a filter, so FALSE or NULL fails with 44000 naming the view. Metered expression work.
 pub(crate) fn eval_view_checks(
@@ -610,6 +641,26 @@ impl Engine {
         table: &Table,
         vw: Option<&ViewWrite>,
     ) -> Result<Vec<(String, RExpr)>> {
+        self.resolve_view_quals(table, vw, false)
+    }
+
+    /// The WHERE of every view in the chain, checked or not, nearest the table first: the
+    /// visibility quals an `ON CONFLICT DO UPDATE` through a view applies to the existing row
+    /// (views.md §15.7).
+    pub(crate) fn resolve_conflict_visibility(
+        &self,
+        table: &Table,
+        vw: Option<&ViewWrite>,
+    ) -> Result<Vec<(String, RExpr)>> {
+        self.resolve_view_quals(table, vw, true)
+    }
+
+    fn resolve_view_quals(
+        &self,
+        table: &Table,
+        vw: Option<&ViewWrite>,
+        all: bool,
+    ) -> Result<Vec<(String, RExpr)>> {
         let mut out = Vec::new();
         let Some(vw) = vw else {
             return Ok(out);
@@ -618,7 +669,7 @@ impl Engine {
         let mut layer = Some(&vw.top);
         while let Some(l) = layer {
             if let Some(view) = &l.view {
-                if (l.check.is_some() || cascaded)
+                if (all || l.check.is_some() || cascaded)
                     && let Some(filter) = &l.filter
                 {
                     let below = l

@@ -182,9 +182,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on (each once its type/operator surface exists):_ opclasses for multiranges, a future
     map type, `pg_trgm`-style trigram `text`, and `intarray`-style array signatures.
 - [x] **`ON CONFLICT`.** → [upsert.md](spec/design/upsert.md)
-  - [ ] _follow-on:_ re-decide `dml/view_on_conflict.test` (record near line 45) and [views.md §15.7](spec/design/views.md):
-    PostgreSQL 18.7 now raises *conflicting row is not visible through view* where the corpus expects
-    the update to go through, so `mise run corpus:check` on that file fails.
+  - [x] _follow-on:_ re-decided `dml/view_on_conflict.test` and [views.md §15.7](spec/design/views.md)
+    to match PostgreSQL 18.7: `DO UPDATE` through a view raises `55000` *conflicting row is not
+    visible through view* when the existing row fails a view's `WHERE`.
 - [x] **`ALTER TABLE`.** → [alter.md](spec/design/alter.md)
   - [ ] _follow-on:_ the CLI dump writes neither standalone sequences nor a `serial` column's owned
     sequence, so a replayed `serial` default names a missing sequence (cli.md §3).

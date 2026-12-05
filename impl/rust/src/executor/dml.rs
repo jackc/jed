@@ -2035,10 +2035,12 @@ impl Engine {
                     Some(need) => self.resolve_generated_exprs(tdef, Some(&need), ptypes)?,
                     None => Vec::new(),
                 };
+                let visibility = self.resolve_conflict_visibility(tdef, vw)?;
                 ConflictActionPlan::DoUpdate {
                     assignments: plans,
                     filter,
                     generated,
+                    visibility,
                 }
             }
         };
@@ -2336,6 +2338,7 @@ impl Engine {
                                 assignments,
                                 filter,
                                 generated,
+                                visibility,
                             } => {
                                 // The combined eval row [existing | proposed] the §5 scope resolves
                                 // against (bare/qualified = existing, `excluded.col` = proposed).
@@ -2349,6 +2352,20 @@ impl Engine {
                                     ctes: CteCtx::empty(),
                                     host_batch: None,
                                 };
+                                // Through a view, the existing row must be visible through every
+                                // view in the chain before anything else of the DO UPDATE runs
+                                // (views.md §15.7, 55000). A view's WHERE reads no parameter.
+                                if !visibility.is_empty() {
+                                    let venv = EvalEnv {
+                                        exec: self,
+                                        params: &[],
+                                        outer: &[],
+                                        rng,
+                                        ctes: CteCtx::empty(),
+                                        host_batch: None,
+                                    };
+                                    eval_conflict_visibility(visibility, &erow, &venv, meter)?;
+                                }
                                 // An optional WHERE that is not TRUE skips the update (existing row
                                 // unchanged, not returned, and still unaffected — a later proposal
                                 // may conflict with it again, upsert.md §4).
@@ -3196,11 +3213,15 @@ impl Engine {
                 ConflictActionPlan::DoUpdate {
                     assignments,
                     filter,
+                    visibility,
                     ..
                 },
             ..
         }) = plan
         {
+            for (_, q) in visibility {
+                self.fold_uncorrelated_in_rexpr(q, bound, CteCtx::empty(), accrued)?;
+            }
             for ap in assignments {
                 self.fold_uncorrelated_in_rexpr(&mut ap.source, bound, CteCtx::empty(), accrued)?;
             }

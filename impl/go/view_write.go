@@ -132,6 +132,35 @@ func checkOptionViolation(view string) error {
 	return newError(WithCheckOptionViolation, fmt.Sprintf("new row violates check option for view \"%s\"", view))
 }
 
+// conflictNotVisible is the 55000 an INSERT … ON CONFLICT DO UPDATE through a view raises when the
+// existing row it would update fails a WHERE in the view chain (views.md §15.7): PostgreSQL's
+// "conflicting row is not visible through view".
+func conflictNotVisible(view string) error {
+	return newError(ObjectNotInPrerequisiteState, fmt.Sprintf("conflicting row is not visible through view \"%s\"", view))
+}
+
+// evalConflictVisibility evaluates the visibility quals of an ON CONFLICT DO UPDATE through a view
+// (views.md §15.7) on the existing row, nearest the table first: FALSE or NULL fails with 55000
+// naming the view. Metered expression work.
+func evalConflictVisibility(quals []viewCheck, row storedRow, env *evalEnv, m *costMeter) error {
+	if len(quals) == 0 {
+		return nil
+	}
+	if err := m.Guard(); err != nil {
+		return err
+	}
+	for _, q := range quals {
+		keep, err := q.expr.evalFilter(row, env, m)
+		if err != nil {
+			return err
+		}
+		if !keep {
+			return conflictNotVisible(q.view)
+		}
+	}
+	return nil
+}
+
 // evalViewChecks evaluates the check-option checks (views.md §15.6) on one new row, nearest the table
 // first: each WHERE is a filter, so FALSE or NULL fails with 44000 naming the view. Metered
 // expression work.
@@ -566,6 +595,17 @@ func (db *engine) resolveWriteFilter(s *scope, table *catTable, vw *viewWrite, u
 // table first, each resolved in its body's isolated scope over the base row. Empty when the target is
 // a table or no view in the chain is checked.
 func (db *engine) resolveViewChecks(table *catTable, vw *viewWrite) ([]viewCheck, error) {
+	return db.resolveViewQuals(table, vw, false)
+}
+
+// resolveConflictVisibility returns the WHERE of every view in the chain, checked or not, nearest
+// the table first: the visibility quals an ON CONFLICT DO UPDATE through a view applies to the
+// existing row (views.md §15.7).
+func (db *engine) resolveConflictVisibility(table *catTable, vw *viewWrite) ([]viewCheck, error) {
+	return db.resolveViewQuals(table, vw, true)
+}
+
+func (db *engine) resolveViewQuals(table *catTable, vw *viewWrite, all bool) ([]viewCheck, error) {
 	if vw == nil {
 		return nil, nil
 	}
@@ -575,7 +615,7 @@ func (db *engine) resolveViewChecks(table *catTable, vw *viewWrite) ([]viewCheck
 		if layer.view == "" {
 			continue
 		}
-		if (layer.check != checkOptionNone || cascaded) && layer.filter != nil {
+		if (all || layer.check != checkOptionNone || cascaded) && layer.filter != nil {
 			ls := layerBodyScope(db, table, 0, layer.belowLabel, layer.below)
 			node, err := resolveBooleanFilter(ls, layer.filter, &paramTypes{})
 			if err != nil {

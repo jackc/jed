@@ -68,7 +68,7 @@ DELETE FROM open_tasks WHERE owner_tag = 'KEN';
 SELECT * FROM task ORDER BY id;`;
 
 	const upsertQuery = `INSERT INTO open_tasks (id, title)
-  VALUES (2, 'ship it again'), (5, 'triage')
+  VALUES (1, 'write more docs'), (5, 'triage')
   ON CONFLICT (id) DO UPDATE SET title = excluded.title
   RETURNING id, title, owner_tag;`;
 
@@ -390,9 +390,11 @@ Everything in the clause is written in the view's columns:
   column's default, or `NULL`).
   `excluded.col` and the view's name (or the `AS` alias) read the proposed and the existing row
   through the view's columns, computed ones included.
-- The view's `WHERE` does not limit which existing row is updated: task 2 is done, so the view does
-  not show it, yet the conflict updates it. `WITH CHECK OPTION` ([below](#with-check-option)) checks
-  every row the statement inserts or updates; a row `DO NOTHING` skips is not checked.
+- `DO UPDATE` updates only a row the view shows: a proposed row for task 2, which is done and so
+  hidden, fails with `55000` (*conflicting row is not visible through view*), before `SET` or the
+  `DO UPDATE WHERE` runs. Every view's `WHERE` in a chain applies. `DO NOTHING` skips a hidden row.
+  `WITH CHECK OPTION` ([below](#with-check-option)) checks every row the statement inserts or
+  updates; a row `DO NOTHING` skips is not checked.
 
 `CREATE INDEX … ON` a view and a foreign key that references a view are `42809`. `ANALYZE` on a view
 succeeds and does nothing.

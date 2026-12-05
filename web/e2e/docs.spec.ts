@@ -944,12 +944,21 @@ test('the views page writes through an updatable view', async ({ page }) => {
 
 test('the views page upserts through an updatable view', async ({ page }) => {
   await page.goto('./docs/sql/views/');
-  // INSERT … ON CONFLICT through open_tasks (views.md §15.7): the done task 2, which the view hides,
-  // is updated anyway, and task 5 is inserted.
+  // INSERT … ON CONFLICT through open_tasks (views.md §15.7): task 1 is updated and task 5 is
+  // inserted.
   const panel = livePanel(page, 'upsertQuery');
-  await expect(panel.getByTestId('result-rows')).toContainText('ship it again');
+  await expect(panel.getByTestId('result-rows')).toContainText('write more docs');
   await expect(panel.getByTestId('result-rows')).toContainText('triage');
   await expect(panel.getByTestId('error-code')).toHaveCount(0);
+
+  // The done task 2 is hidden by the view, so DO UPDATE on it is 55000.
+  await panel
+    .getByTestId('sql-input')
+    .fill(
+      "INSERT INTO open_tasks (id, title) VALUES (2, 'x') ON CONFLICT (id) DO UPDATE SET title = excluded.title"
+    );
+  await panel.getByTestId('run-button').click();
+  await expect(panel.getByTestId('error-code')).toHaveText('55000');
 
   // A computed view column matches no unique constraint (42P10).
   await panel

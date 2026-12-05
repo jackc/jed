@@ -811,8 +811,9 @@ Deferred follow-ons, none foreclosed:
    is not updatable, the `format_version` 39 view entry, `jed_views.check_option`, the dump, and
    the `44000` check on `INSERT` and `UPDATE` through a view.
 10. **V10 — `INSERT … ON CONFLICT` through an updatable view** (§15.7): the conflict target mapped
-    through the view, `DO UPDATE` in the view's columns on the existing row and on `excluded`, and
-    the check option on every inserted and updated row.
+    through the view, `DO UPDATE` in the view's columns on the existing row and on `excluded`, the
+    existing row's visibility through the view (`55000`), and the check option on every inserted and
+    updated row.
 11. **V11 — `CREATE RECURSIVE VIEW`** (§17).
 12. **V12 — temporary views** (§10), including views that become temporary.
 13. **V13 — view column defaults** (§16.1), `format_version` 48.
@@ -1045,7 +1046,7 @@ UPDATE` changes, and no row it skips (§15.7).
 
 `INSERT INTO v … ON CONFLICT` through an updatable view is the equivalent base statement's `ON
 CONFLICT` ([upsert.md](upsert.md)), with every part of the clause written in `v`'s columns, as
-PostgreSQL's rewriter does it. Behavior below was pinned against the PostgreSQL 18 oracle; the
+PostgreSQL's rewriter does it. Behavior below was pinned against the PostgreSQL 18.7 oracle; the
 divergences are in §12.
 
 **The conflict target.** An inference target is written in view columns: a column element must be
@@ -1074,10 +1075,15 @@ proposed row, after its defaults are filled in. Base columns `v` does not output
 either (`42703`), nor is the base table's name (`42P01`). `RETURNING` projects `v`'s columns over each
 inserted or updated row, with `old` and `new` as in [upsert.md](upsert.md) §6.
 
-**The view's `WHERE`** is not part of the conflict path, as in PostgreSQL. It does not limit which
-existing row conflicts or is updated: a proposed row that conflicts with a row `v` does not show
-updates that row (or skips it, under `DO NOTHING`). `DO UPDATE WHERE` is the statement's own
-condition only.
+**The view's `WHERE`** does not limit which existing row conflicts: the arbiters probe the table.
+Under `DO UPDATE`, the existing row must be visible through `v`: the `WHERE` of every view in the
+chain, checked or not, nearest the table first, is evaluated on the existing row, and the first one
+that is not TRUE (FALSE or NULL) fails the statement with `55000` *conflicting row is not visible
+through view "name"*, naming that view, with no detail. This is PostgreSQL 18.7's rule (its
+`WCO_VIEW_CHECK`-style conflict check). It runs after the second-affect check (`21000`, [upsert.md](upsert.md)
+§4) and before anything else of the `DO UPDATE`: the `DO UPDATE WHERE`, `SET`, and the check option.
+A row `DO UPDATE WHERE` would skip still fails. `DO NOTHING` skips a hidden conflicting row like any
+other. The view's uncorrelated subqueries fold once per statement, as a check option's do (§15.6).
 
 **Check option.** With a check option in the chain (§15.6), every row the statement inserts and
 every row its `DO UPDATE` produces is checked, nearest the table first. A proposed row that conflicts
@@ -1092,7 +1098,8 @@ is reported before them (§12).
 second-affect rule (`21000`), a primary-key assignment re-keying the row, the `DO UPDATE` narrowings
 (a container column is `0A000`), two-phase validation, privileges checked on `v` exactly as on a table (§15.4), and cost: no charge for the view, so a statement without a
 check option costs its equivalent base statement, and a check option adds its `WHERE` evaluations
-(§15.6). `EXPLAIN` renders the base statement (`Insert t`). A writable CTE may hold the statement.
+(§15.6), and a `DO UPDATE` adds the visibility check's `WHERE` evaluations on each conflicting
+existing row. `EXPLAIN` renders the base statement (`Insert t`). A writable CTE may hold the statement.
 
 ### 15.8 `MERGE`
 

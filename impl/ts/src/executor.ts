@@ -858,6 +858,7 @@ import {
   type WriteKind,
   type WriteLayer,
   checkOptionViolation,
+  conflictNotVisible,
   columnRefPosition,
   renamedNames,
   checkConflictOrdering,
@@ -17084,7 +17085,8 @@ export class Engine {
     const setTargets = table.columns.map((_, i) => plans.some((p) => p.idx === i));
     const need = generatedRecomputeSet(table, setTargets);
     const generated = need !== null ? this.resolveGeneratedExprs(table, need, ptypes) : [];
-    return { arbs, doUpdate: true, assignments: plans, filter, generated };
+    const visibility = this.resolveConflictVisibility(table, vw);
+    return { arbs, doUpdate: true, assignments: plans, filter, generated, visibility };
   }
 
   // arbiterExisting looks up the EXISTING (committed) conflicting row for an arbiter key
@@ -17194,6 +17196,16 @@ export class Engine {
       });
     }
     plan.assignments = assignments;
+    if (plan.visibility !== undefined) {
+      const folded: ViewCheck[] = [];
+      for (const q of plan.visibility) {
+        folded.push({
+          view: q.view,
+          check: yield* this.foldUncorrelatedInRExprSteps(q.check, bound, EMPTY_CTE_CTX, foldCost),
+        });
+      }
+      plan.visibility = folded;
+    }
     if (plan.filter !== null) {
       plan.filter = yield* this.foldUncorrelatedInRExprSteps(
         plan.filter,
@@ -17599,6 +17611,17 @@ export class Engine {
         continue;
       }
       if (!plan.doUpdate) continue; // DO NOTHING → skip
+      // Through a view, the existing row must be visible through every view in the chain before
+      // anything else of the DO UPDATE runs (views.md §15.7, 55000). A view's WHERE reads no
+      // parameter.
+      if (plan.visibility !== undefined && plan.visibility.length > 0) {
+        meter.guard();
+        const venv = checkEnv();
+        for (const q of plan.visibility) {
+          if (!(yield* evalFilterSteps(q.check, existing.row, venv, meter)))
+            throw conflictNotVisible(q.view);
+        }
+      }
       // DO UPDATE: the combined eval row [existing | proposed] the §5 scope resolves against.
       const combined = existing.row.concat(row);
       const env: EvalEnv = {
@@ -22334,12 +22357,23 @@ export class Engine {
   // nearest the table first, each resolved in its body's isolated scope over the base row. Empty
   // when the target is a table or no view in the chain is checked.
   resolveViewChecks(table: Table, vw: ViewWrite | null): ViewCheck[] {
+    return this.resolveViewQuals(table, vw, false);
+  }
+
+  // resolveConflictVisibility resolves the WHERE of every view in the chain, checked or not, nearest
+  // the table first: the visibility quals an ON CONFLICT DO UPDATE through a view applies to the
+  // existing row (views.md §15.7).
+  resolveConflictVisibility(table: Table, vw: ViewWrite | null): ViewCheck[] {
+    return this.resolveViewQuals(table, vw, true);
+  }
+
+  private resolveViewQuals(table: Table, vw: ViewWrite | null, all: boolean): ViewCheck[] {
     const out: ViewCheck[] = [];
     if (vw === null) return out;
     let cascaded = false;
     for (let l: WriteLayer | null = vw.top; l !== null; l = l.below) {
       if (l.view === null) continue;
-      if ((l.check !== null || cascaded) && l.filter !== null) {
+      if ((all || l.check !== null || cascaded) && l.filter !== null) {
         const lscope = Scope.layerBody(this, table, 0, l.belowLabel, l.below!);
         out.push({ view: l.view, check: resolveBooleanFilter(lscope, l.filter, new ParamTypes()) });
       }
@@ -40573,6 +40607,9 @@ export type ConflictPlan = {
   // The stored generated columns the DO UPDATE recomputes, one slot per column
   // (generated-columns.md §3.2): those reading a SET target. Empty when none.
   generated?: (RExpr | null)[];
+  // Through a view, the WHERE of every view in the chain, nearest the table first, which the
+  // existing row must pass before the update (views.md §15.7, 55000). Empty or absent on a table.
+  visibility?: ViewCheck[];
 };
 
 // checkConflictNames is the decoration-name check on one ON CONFLICT inference element
