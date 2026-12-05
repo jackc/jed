@@ -4205,10 +4205,16 @@ impl Engine {
                                     }
                                     None => type_name.clone(),
                                 };
+                                // The text is the canonical token rendering of the
+                                // cast (format.md "Check-expression text"), as a DEFAULT
+                                // written that way stores it: `cast ( … as numeric )`.
+                                let cast_text =
+                                    format!("CAST ( {} AS {} )", default.expr_text, type_sql);
+                                let cast_tokens = crate::lexer::lex(&cast_text)?;
                                 target.default_expr = Some(DefaultExpr {
-                                    expr_text: format!(
-                                        "CAST ( {} AS {} )",
-                                        default.expr_text, type_sql
+                                    // Every token but the closing `Eof`.
+                                    expr_text: crate::parser::render_tokens(
+                                        &cast_tokens[..cast_tokens.len() - 1],
                                     ),
                                     expr: default_cast,
                                     unparsed: false,

@@ -186,8 +186,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     to match PostgreSQL 18.7: `DO UPDATE` through a view raises `55000` *conflicting row is not
     visible through view* when the existing row fails a view's `WHERE`.
 - [x] **`ALTER TABLE`.** → [alter.md](spec/design/alter.md)
-  - [ ] _follow-on:_ the CLI dump writes neither standalone sequences nor a `serial` column's owned
-    sequence, so a replayed `serial` default names a missing sequence (cli.md §3).
+  - [x] _follow-on:_ the CLI dump writes standalone sequences and a `serial` column's owned sequence
+    (as the pseudo-type, renamed and reset to its state), so a replayed `serial` default names its
+    sequence (cli.md §3).
+  - [ ] _follow-on:_ the CLI dump writes no user-defined types (enum, domain, composite), so a table
+    with such a column does not replay (cli.md §3).
 - [x] **Generated columns**, stored (format v55) and virtual (format v62), with `SET EXPRESSION` and
   `ALTER TYPE`. → [generated-columns.md](spec/design/generated-columns.md)
   - [ ] _follow-on:_ host functions and timezone-dependent expressions in a generation expression

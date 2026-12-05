@@ -383,6 +383,10 @@ identity column) get a sequence bounded to that integer type's range, so it tops
 column does — a `smallserial` sequence stops at `32767`. A standalone `CREATE SEQUENCE` can choose the
 type the same way with `AS smallint | integer | bigint` (default `bigint`).
 
+The CLI's `--dump` writes standalone sequences first, with their options and current values, and a
+`serial` column as `serial`, followed by the statements that put its sequence back: its name if it
+was renamed, its options, and its counter. A restored table keeps numbering where it left off.
+
 ## Identity columns — `GENERATED … AS IDENTITY`
 
 The SQL-standard spelling of an auto-numbered column. Like `serial` it creates an owned sequence and

@@ -510,7 +510,10 @@ fn dump_replays_into_an_identical_database() {
             "-c",
             "CREATE TABLE t (id i32 PRIMARY KEY, name text, score numeric(5,2) DEFAULT 1.00); \
              INSERT INTO t (id, name) VALUES (2, 'it''s b'), (1, NULL); \
-             CREATE TABLE u (a i64, b i32 UNIQUE); INSERT INTO u VALUES (5, 6)",
+             CREATE TABLE u (a i64, b i32 UNIQUE); INSERT INTO u VALUES (5, 6); \
+             CREATE SEQUENCE counter START 10; SELECT nextval('counter'); \
+             CREATE TABLE w (id serial PRIMARY KEY, n i64 DEFAULT nextval('counter')); \
+             INSERT INTO w DEFAULT VALUES; ALTER SEQUENCE w_id_seq RENAME TO w_ids",
         ],
         "",
     );
@@ -528,6 +531,18 @@ fn dump_replays_into_an_identical_database() {
         first.contains("CREATE UNIQUE INDEX u_b_key ON u (b);"),
         "dump: {first}"
     );
+    // Sequences (cli.md §3): a standalone one with its counter; a serial column as its pseudo-type,
+    // its owned sequence renamed back and set to its counter.
+    assert!(
+        first.contains("CREATE SEQUENCE counter INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 10 CACHE 1 NO CYCLE;\nSELECT setval('counter', 11, true);"),
+        "dump: {first}"
+    );
+    assert!(first.contains("  id serial,"), "dump: {first}");
+    assert!(
+        first
+            .contains("ALTER SEQUENCE w_id_seq RENAME TO w_ids;\nSELECT setval('w_ids', 1, true);"),
+        "dump: {first}"
+    );
 
     // Replay into a fresh database; its dump is byte-identical.
     let replayed = tmp("dump_replay.jed");
@@ -537,6 +552,17 @@ fn dump_replays_into_an_identical_database() {
     let r = run(&[replayed_str, "--dump"], "");
     assert_eq!((r.code, r.stderr.as_str()), (0, ""));
     assert_eq!(r.stdout, first);
+    // The replayed serial default names its sequence and continues it.
+    let r = run(
+        &[
+            replayed_str,
+            "-c",
+            "INSERT INTO w DEFAULT VALUES RETURNING id, n",
+        ],
+        "",
+    );
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    assert!(r.stdout.contains("  2 | 12"), "{}", r.stdout);
 
     // --dump is exclusive of SQL sources and needs a DBFILE.
     let r = run(&[db_str, "--dump", "-c", "SELECT 1"], "");

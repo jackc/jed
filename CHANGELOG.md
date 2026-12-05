@@ -286,6 +286,12 @@ All notable changes to jed are documented here. The format follows
 
 ### Fixed
 
+- **`jed --dump` writes sequences** ([cli.md §3](spec/design/cli.md)): every standalone sequence
+  with its options and current value, and a `serial` column as its pseudo-type with its owned
+  sequence's name, options and counter restored. A replayed `serial` default used to name a
+  sequence the dump never created.
+- **`ALTER COLUMN … TYPE` stores a converted default in canonical form**, `cast ( old as type )`,
+  as the same `DEFAULT` written by hand stores it, instead of `CAST ( old AS type )`.
 - **TS: opening and closing a file database in a loop no longer piles up resident memory**
   ([page-service.md §14](spec/design/page-service.md)). Each open with the default `locking: "auto"`
   shares ~1.2 MiB of state with the page-service worker, and V8 frees a closed owner's copy only

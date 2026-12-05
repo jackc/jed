@@ -62,7 +62,8 @@ jed check [--quick] [--constraints] [--max-findings N] [--format text|json] DBFI
   -c SQL                  execute the statements, then exit (repeatable) — script mode
   -f FILE                 execute a SQL file, then exit (repeatable; '-' = stdin) — script mode
   --import-csv TABLE=FILE import an RFC 4180 CSV into TABLE (repeatable) — script mode
-  --dump                  write the database as SQL (schema, rows, indexes, views), then exit
+  --dump                  write the database as SQL (sequences, schema, rows, indexes, views),
+                          then exit
   --format FORMAT         script-mode output format:
                           aligned (default) | box | markdown | csv | json
   -o FILE                 script mode: write results to FILE instead of stdout
@@ -224,7 +225,11 @@ a quoted `""` as the empty string (the PG `COPY ... CSV` convention — the inve
 §5 export policy). Imports are sources like `-c`/`-f` and run in command-line order, so
 `-c 'CREATE TABLE ...' --import-csv t=data.csv` works in one invocation.
 
-**`--dump` writes the database as SQL** (the sqlite3 `.dump` role): per table — in the
+**`--dump` writes the database as SQL** (the sqlite3 `.dump` role). First every standalone
+sequence, in name byte order, as pg_dump writes them before the tables a default may name them
+from: `CREATE SEQUENCE s INCREMENT BY … MINVALUE … MAXVALUE … START WITH … CACHE … [NO] CYCLE`
+with every option spelled out ([sequences.md](sequences.md) §1), then, unless the counter is
+untouched, `SELECT setval('s', last_value, is_called)`. Then, per table — in the
 catalog's standing order — a `CREATE TABLE` (columns with typmods, NOT NULL, DEFAULT;
 table-level `PRIMARY KEY` in key order; named `CHECK`s from their persisted text), one
 `INSERT` per row in primary-key order (a no-PK table dumps in storage order, which replays
@@ -235,7 +240,19 @@ its table's rows it becomes an identity column again through `ALTER TABLE … AL
 GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY (SEQUENCE NAME s START WITH … INCREMENT BY … MINVALUE
 … MAXVALUE … CACHE … [NO] CYCLE)` — pg_dump's form ([alter.md](alter.md) §2.8) — followed, unless
 the counter is untouched, by `SELECT setval('s', last_value, is_called)`, so a GENERATED ALWAYS column
-takes its dumped values and the sequence keeps its name and position. A generated column
+takes its dumped values and the sequence keeps its name and position. A `serial` column — one
+that owns a sequence and is not an identity column — is written as its pseudo-type (`smallserial`,
+`serial` or `bigserial`, by the column type), so the replay recreates the owned sequence, its
+`OWNED BY` link and its `nextval` default ([sequences.md](sequences.md) §12.2): `OWNED BY` has no
+statement of its own in jed. Right after the `CREATE TABLE`, before the rows, the dump puts that
+sequence back as it is: `ALTER SEQUENCE replayed RENAME TO s` when the replay would name it otherwise
+(a renamed sequence, or one suffixed past a relation that no longer exists — through scratch names
+when two of the table's sequences trade names); `ALTER SEQUENCE s … RESTART WITH last_value` with
+every option when the options differ from what `serial` creates, then the counter by `setval`; and a
+column changed since — `ALTER COLUMN … TYPE` for a type other than `i16`/`i32`/`i64`, `DROP NOT
+NULL`, and `SET DEFAULT` / `DROP DEFAULT` for a default that is no longer the `nextval`. The dump
+learns the name the replay chooses by replaying its own DDL, without rows, into a scratch in-memory
+database as it writes: the engine's naming rule decides, not a copy of it. A generated column
 is written with its `GENERATED ALWAYS AS (…) STORED` or `… VIRTUAL` clause from the persisted text,
 and its table's `INSERT`s name the other columns (`INSERT INTO t (a, c) VALUES …`), so the replay
 recomputes a stored one ([generated-columns.md](generated-columns.md) §7). After every table, each view follows as `CREATE VIEW name

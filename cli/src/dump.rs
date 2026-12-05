@@ -1,6 +1,7 @@
 //! `.dump`-style SQL export (spec/design/cli.md §3): `--dump` writes a SQL script that
-//! recreates the database — schema (CREATE TABLE with PRIMARY KEY / NOT NULL / DEFAULT /
-//! CHECK), one INSERT per row, then CREATE INDEX statements (after the rows, so a replay
+//! recreates the database — every standalone sequence with its current value, then the schema
+//! (CREATE TABLE with PRIMARY KEY / NOT NULL / DEFAULT / CHECK; a `serial` column as its
+//! pseudo-type, which recreates its owned sequence), one INSERT per row, then CREATE INDEX statements (after the rows, so a replay
 //! builds each index once), then every view (spec/design/views.md §11) and materialized view
 //! (materialized-views.md §11) with its indexes, then a REFRESH of each populated materialized
 //! view — wrapped in one
@@ -10,13 +11,86 @@
 use std::io::{self, Write};
 
 use jed::Value;
-use jed::tooling::{CheckOption, IdentityKind, Table};
+use jed::tooling::{CheckOption, IdentityKind, SequenceDef, Table};
+
+/// A schema-only replay of the dump's DDL into a scratch in-memory database with the source's
+/// environment, kept in step as the dump is written. The replay names a `serial` column's owned
+/// sequence by the engine's own rule against the relations that exist at that point
+/// (sequences.md §12.2), so asking the shadow is how the dump learns that name without restating
+/// the rule. Rows never matter to a name, so the shadow gets none. If a statement fails here it
+/// would fail in the real replay too; the shadow is then dropped and the dump writes no renames.
+struct Shadow(Option<jed::Session>);
+
+impl Shadow {
+    fn new(env: &jed::Environment) -> Shadow {
+        let opts = jed::CreateOptions {
+            environment: env.clone(),
+            ..jed::CreateOptions::default()
+        };
+        Shadow(
+            jed::Database::create(opts)
+                .ok()
+                .map(|d| d.session(jed::SessionOptions::default())),
+        )
+    }
+
+    fn run(&mut self, sql: &str) {
+        // The dump writes each statement with its terminator; the engine takes one statement.
+        if let Some(s) = &mut self.0
+            && s.execute(sql.trim_end_matches(';'), &[]).is_err()
+        {
+            self.0 = None;
+        }
+    }
+
+    /// The sequence the shadow's `table.column` owns, if the shadow is alive.
+    fn owned_sequence(&mut self, table: &str, column: &str) -> Option<String> {
+        let s = self.0.as_mut()?;
+        let rows = s
+            .query(
+                "SELECT name FROM jed_sequences WHERE owned_by_table = $1 AND owned_by_column = $2",
+                &[Value::Text(table.into()), Value::Text(column.into())],
+            )
+            .ok()?;
+        for row in rows {
+            if let Ok(row) = row
+                && let Some(Value::Text(name)) = row.first()
+            {
+                return Some(name.to_string());
+            }
+        }
+        None
+    }
+}
 
 /// Write the whole database as SQL. Tables come out in the catalog's standing order
 /// (sorted by lowercased name — api.md §6); rows in primary-key order via `ORDER BY`
 /// (a no-PK table dumps in storage order, which replays into the same rowid order).
 pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
     writeln!(out, "BEGIN;")?;
+    let mut shadow = Shadow::new(db.environment());
+    // Standalone sequences come first, in name byte order, as pg_dump writes them: a column default
+    // may name one. Each is created with its options spelled out, then set to its current value.
+    // An owned sequence (a `serial` or identity column's) is recreated with its column below.
+    let sequences = sequence_names(db)?;
+    for name in &sequences {
+        let Some(seq) = db.sequence(name) else {
+            continue;
+        };
+        if seq.owned_by.is_some() {
+            continue;
+        }
+        let create = format!(
+            "CREATE SEQUENCE {} {};",
+            q(&seq.name),
+            sequence_options(seq, None)
+        );
+        writeln!(out, "{create}")?;
+        shadow.run(&create);
+        if let Some(setval) = setval_sql(seq) {
+            writeln!(out, "{setval}")?;
+        }
+    }
     let names = db.table_names();
     let views = db.views_in_dependency_order();
     for name in &names {
@@ -24,15 +98,20 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
         if views.iter().any(|v| v.materialized && &v.name == name) {
             continue;
         }
+        let serials = serial_columns(db, &sequences, name);
         let (create, order_by, stored_cols) = {
             let table = db.table(name).expect("listed table exists");
             (
-                create_table_sql(table),
+                create_table_sql(table, &serials),
                 pk_order_by(table),
                 stored_column_list(table),
             )
         };
         writeln!(out, "{create}")?;
+        shadow.run(&create);
+        for stmt in serial_sql(db, &mut shadow, name, &serials) {
+            writeln!(out, "{stmt}")?;
+        }
         // A generated column takes no value on replay (a stored one is recomputed from the row, a
         // virtual one is never stored — spec/design/generated-columns.md §7), so such a table dumps
         // and inserts the other columns by name.
@@ -63,10 +142,12 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
         };
         for stmt in identity {
             writeln!(out, "{stmt}")?;
+            shadow.run(&stmt);
         }
         let table = db.table(name).expect("listed table exists");
         for stmt in index_sql(table) {
             writeln!(out, "{stmt}")?;
+            shadow.run(&stmt);
         }
     }
     // Views come after every table, its rows, and its indexes, in dependency order (a view after
@@ -187,9 +268,22 @@ fn index_sql(table: &Table) -> Vec<String> {
 /// (introspection.md §5, typmods included: `decimal(p,s)`, `varchar(n)`), NOT
 /// NULL (skipped on PK members — implied), DEFAULT; then a table-level PRIMARY KEY in key
 /// order and each CHECK with its persisted name and text.
-fn create_table_sql(table: &Table) -> String {
+fn create_table_sql(table: &Table, serials: &[(usize, String)]) -> String {
     let mut parts: Vec<String> = Vec::new();
-    for col in &table.columns {
+    for (i, col) in table.columns.iter().enumerate() {
+        // A column that owns a sequence through `serial` is written as its pseudo-type, which
+        // recreates the owned sequence, NOT NULL, and the `nextval` default (sequences.md §12.2);
+        // `serial_sql` then restores the sequence's name and state and any later change to the
+        // column. The pseudo-type follows the column type; another type is `serial`, retyped after.
+        if serials.iter().any(|(c, _)| *c == i) {
+            let pseudo = match col.type_text().as_str() {
+                "i16" => "smallserial",
+                "i64" => "bigserial",
+                _ => "serial",
+            };
+            parts.push(format!("  {} {pseudo}", q(&col.name)));
+            continue;
+        }
         let mut line = format!("  {} {}", q(&col.name), col.type_text());
         if col.not_null && !col.primary_key {
             line.push_str(" NOT NULL");
@@ -252,6 +346,205 @@ fn stored_column_list(table: &Table) -> Option<String> {
         .map(|c| q(&c.name))
         .collect();
     Some(cols.join(", "))
+}
+
+/// Every sequence name of the main database, in name byte order (the `jed_sequences` listing).
+fn sequence_names(db: &mut jed::Session) -> io::Result<Vec<String>> {
+    let rows = db
+        .query("SELECT name FROM jed_sequences", &[])
+        .map_err(io::Error::other)?;
+    let mut names = Vec::new();
+    for row in rows {
+        let row = row.map_err(io::Error::other)?;
+        if let Some(Value::Text(name)) = row.first() {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// A sequence's options spelled out in full, in pg_dump's order, so a replay rebuilds the same
+/// definition whatever the defaults: `INCREMENT BY … MINVALUE … MAXVALUE … START WITH …`, then
+/// `RESTART WITH r` when given (an `ALTER SEQUENCE`), `CACHE …` and `[NO] CYCLE`.
+fn sequence_options(seq: &SequenceDef, restart: Option<i64>) -> String {
+    let restart = match restart {
+        Some(r) => format!(" RESTART WITH {r}"),
+        None => String::new(),
+    };
+    format!(
+        "INCREMENT BY {} MINVALUE {} MAXVALUE {} START WITH {}{restart} CACHE {} {}",
+        seq.increment,
+        seq.min_value,
+        seq.max_value,
+        seq.start,
+        seq.cache,
+        if seq.cycle { "CYCLE" } else { "NO CYCLE" },
+    )
+}
+
+/// The `setval` that restores a sequence's counter, or `None` when the counter is untouched (it
+/// still holds `start` and `nextval` has not been called).
+fn setval_sql(seq: &SequenceDef) -> Option<String> {
+    (seq.is_called || seq.last_value != seq.start).then(|| {
+        format!(
+            "SELECT setval('{}', {}, {});",
+            q(&seq.name).replace('\'', "''"),
+            seq.last_value,
+            seq.is_called
+        )
+    })
+}
+
+/// The columns of table `name` that own a sequence through `serial` (an owned sequence whose
+/// column is not an identity column), by ordinal with the sequence's name, in column order.
+fn serial_columns(db: &jed::Session, seqs: &[String], name: &str) -> Vec<(usize, String)> {
+    let table = db.table(name).expect("listed table exists");
+    let mut out: Vec<(usize, String)> = seqs
+        .iter()
+        .filter_map(|s| db.sequence(s))
+        .filter_map(|seq| {
+            let owner = seq.owned_by.as_ref()?;
+            let col = table.columns.get(owner.column as usize)?;
+            (owner.table == table.name && col.identity.is_none())
+                .then(|| (owner.column as usize, seq.name.clone()))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The statements that follow the `CREATE TABLE` of a table with `serial` columns (cli.md §3), for
+/// each in column order: the replay's owned sequence is renamed to the dumped one's name when they
+/// differ (the shadow says what the replay named it); its options are spelled out with `RESTART`
+/// when they differ from what `serial` created, and its counter restored; then a column changed
+/// since `CREATE TABLE` is changed back — its type, a dropped `NOT NULL`, a replaced or dropped
+/// default. Renames go through a scratch name when one would take a name another sequence of the
+/// same table still holds.
+fn serial_sql(
+    db: &jed::Session,
+    shadow: &mut Shadow,
+    table_name: &str,
+    serials: &[(usize, String)],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if serials.is_empty() {
+        return out;
+    }
+    let table = db.table(table_name).expect("listed table exists");
+    let tq = q(&table.name);
+    // The replay's name for each serial column's sequence.
+    let replayed: Vec<Option<String>> = serials
+        .iter()
+        .map(|(c, _)| shadow.owned_sequence(&table.name, &table.columns[*c].name))
+        .collect();
+    let renames: Vec<(String, String)> = serials
+        .iter()
+        .zip(&replayed)
+        .filter_map(|((_, want), got)| {
+            let got = got.as_ref()?;
+            (got != want).then(|| (got.clone(), want.clone()))
+        })
+        .collect();
+    let clash = renames
+        .iter()
+        .any(|(_, want)| renames.iter().any(|(got, _)| got == want));
+    let mut rename = |from: &str, to: &str, out: &mut Vec<String>| {
+        let stmt = format!("ALTER SEQUENCE {} RENAME TO {};", q(from), q(to));
+        shadow.run(&stmt);
+        out.push(stmt);
+    };
+    if clash {
+        for (i, (got, _)) in renames.iter().enumerate() {
+            rename(got, &format!("{got}_dump_{i}"), &mut out);
+        }
+        for (i, (got, want)) in renames.iter().enumerate() {
+            rename(&format!("{got}_dump_{i}"), want, &mut out);
+        }
+    } else {
+        for (got, want) in &renames {
+            rename(got, want, &mut out);
+        }
+    }
+    for (c, seq_name) in serials {
+        let col = &table.columns[*c];
+        let Some(seq) = db.sequence(seq_name) else {
+            continue;
+        };
+        let created = shadow
+            .0
+            .as_ref()
+            .and_then(|s| s.sequence(seq_name))
+            .map(|s| {
+                (
+                    s.increment,
+                    s.min_value,
+                    s.max_value,
+                    s.start,
+                    s.cache,
+                    s.cycle,
+                )
+            });
+        let wanted = (
+            seq.increment,
+            seq.min_value,
+            seq.max_value,
+            seq.start,
+            seq.cache,
+            seq.cycle,
+        );
+        if created != Some(wanted) {
+            let alter = format!(
+                "ALTER SEQUENCE {} {};",
+                q(seq_name),
+                sequence_options(seq, Some(seq.last_value))
+            );
+            shadow.run(&alter);
+            out.push(alter);
+            if seq.is_called {
+                out.push(format!(
+                    "SELECT setval('{}', {}, true);",
+                    q(seq_name).replace('\'', "''"),
+                    seq.last_value
+                ));
+            }
+        } else if let Some(setval) = setval_sql(seq) {
+            out.push(setval);
+        }
+        let cq = q(&col.name);
+        // Each column change runs in the shadow at once: a retype rewrites the default there as it
+        // will in the replay, so the default comparison below sees the replay's text.
+        let mut changes = Vec::new();
+        if !matches!(col.type_text().as_str(), "i16" | "i32" | "i64") {
+            changes.push(format!(
+                "ALTER TABLE {tq} ALTER COLUMN {cq} TYPE {};",
+                col.type_text()
+            ));
+        }
+        if !col.not_null {
+            changes.push(format!("ALTER TABLE {tq} ALTER COLUMN {cq} DROP NOT NULL;"));
+        }
+        for stmt in changes {
+            shadow.run(&stmt);
+            out.push(stmt);
+        }
+        let replayed_default = shadow
+            .0
+            .as_ref()
+            .and_then(|s| s.table(&table.name))
+            .and_then(|t| t.columns.get(*c))
+            .and_then(|c| c.default_text());
+        let default = col.default_text();
+        if shadow.0.is_some() && replayed_default != default {
+            let stmt = match &default {
+                Some(d) => format!("ALTER TABLE {tq} ALTER COLUMN {cq} SET DEFAULT {d};"),
+                None => format!("ALTER TABLE {tq} ALTER COLUMN {cq} DROP DEFAULT;"),
+            };
+            shadow.run(&stmt);
+            out.push(stmt);
+        }
+    }
+    out
 }
 
 /// The statements that make each identity column of `table` an identity column again once its rows
@@ -559,6 +852,148 @@ mod tests {
                 vec![jed::Value::Int(10), jed::Value::Int(6)],
                 vec![jed::Value::Int(14), jed::Value::Int(8)]
             ]
+        );
+    }
+
+    fn replay(script: &str) -> jed::Session {
+        let mut replayed = jed::Database::create(jed::CreateOptions::default())
+            .expect("in-memory create is infallible")
+            .session(jed::SessionOptions::default());
+        for stmt in crate::splitter::split(script).unwrap() {
+            replayed
+                .execute(&stmt.sql, &[])
+                .unwrap_or_else(|e| panic!("{}: {e}", stmt.sql));
+        }
+        replayed
+    }
+
+    fn one_i64(db: &mut jed::Session, sql: &str) -> i64 {
+        let rows: Vec<Vec<jed::Value>> = db
+            .query(sql, &[])
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        match &rows[..] {
+            [row] => match row[..] {
+                [jed::Value::Int(v)] => v,
+                _ => panic!("{sql}: {rows:?}"),
+            },
+            _ => panic!("{sql}: {rows:?}"),
+        }
+    }
+
+    // Standalone sequences dump first with their options and counters; a `serial` column dumps as
+    // its pseudo-type, so the replay recreates the owned sequence (cli.md §3). The dump restores the
+    // owned sequence's name when the replay would choose another (a rename, a name suffixed past a
+    // relation that is gone), its altered options and counter, and a changed column — so the
+    // replayed `serial` default names a sequence that exists, at the same position, still owned.
+    #[test]
+    fn sequences_and_serial_columns_round_trip() {
+        let mut db = jed::Database::create(jed::CreateOptions::default())
+            .expect("in-memory create is infallible")
+            .session(jed::SessionOptions::default());
+        for sql in [
+            "CREATE SEQUENCE plain",
+            "CREATE SEQUENCE \"Odd's\" AS integer INCREMENT BY -2 CACHE 3 CYCLE",
+            "SELECT nextval('\"Odd''s\"')",
+            "CREATE SEQUENCE ordered START 100",
+            "SELECT setval('ordered', 120, false)",
+            // `t3_id_seq` is taken, so t3's serial sequence is `t3_id_seq1`; then it is dropped.
+            "CREATE SEQUENCE t3_id_seq",
+            "CREATE TABLE t3 (id serial PRIMARY KEY, v i32 DEFAULT nextval('ordered'))",
+            "DROP SEQUENCE t3_id_seq",
+            "INSERT INTO t3 (v) VALUES (1)",
+            "CREATE TABLE t1 (id serial PRIMARY KEY, big bigserial, small smallserial, note text)",
+            "INSERT INTO t1 (note) VALUES ('a'), ('b')",
+            "ALTER SEQUENCE t1_big_seq RENAME TO renamed",
+            "ALTER SEQUENCE t1_id_seq INCREMENT BY 10 MAXVALUE 1000",
+            "INSERT INTO t1 (note) VALUES ('c')",
+            "ALTER TABLE t1 ALTER COLUMN small DROP NOT NULL",
+            "ALTER TABLE t1 ALTER COLUMN small SET DEFAULT 7",
+            "CREATE TABLE t2 (a serial, b serial)",
+            "ALTER TABLE t2 ALTER COLUMN a TYPE i64",
+            "ALTER SEQUENCE t2_a_seq RENAME TO swap",
+            "ALTER SEQUENCE t2_b_seq RENAME TO t2_a_seq",
+            "ALTER SEQUENCE swap RENAME TO t2_b_seq",
+        ] {
+            db.execute(sql, &[])
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let first = dump_to_string(&mut db);
+        assert_eq!(
+            first,
+            "BEGIN;\n\
+             CREATE SEQUENCE \"Odd's\" INCREMENT BY -2 MINVALUE -2147483648 MAXVALUE -1 START WITH -1 CACHE 3 CYCLE;\n\
+             SELECT setval('\"Odd''s\"', -1, true);\n\
+             CREATE SEQUENCE ordered INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 100 CACHE 1 NO CYCLE;\n\
+             SELECT setval('ordered', 120, false);\n\
+             CREATE SEQUENCE plain INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 1 CACHE 1 NO CYCLE;\n\
+             CREATE TABLE t1 (\n\
+             \x20 id serial,\n\
+             \x20 big bigserial,\n\
+             \x20 small smallserial,\n\
+             \x20 note text,\n\
+             \x20 PRIMARY KEY (id)\n\
+             );\n\
+             ALTER SEQUENCE t1_big_seq RENAME TO renamed;\n\
+             ALTER SEQUENCE t1_id_seq INCREMENT BY 10 MINVALUE 1 MAXVALUE 1000 START WITH 1 RESTART WITH 12 CACHE 1 NO CYCLE;\n\
+             SELECT setval('t1_id_seq', 12, true);\n\
+             SELECT setval('renamed', 3, true);\n\
+             SELECT setval('t1_small_seq', 3, true);\n\
+             ALTER TABLE t1 ALTER COLUMN small DROP NOT NULL;\n\
+             ALTER TABLE t1 ALTER COLUMN small SET DEFAULT 7;\n\
+             INSERT INTO t1 VALUES (1, 1, 1, 'a');\n\
+             INSERT INTO t1 VALUES (2, 2, 2, 'b');\n\
+             INSERT INTO t1 VALUES (12, 3, 3, 'c');\n\
+             CREATE TABLE t2 (\n\
+             \x20 a bigserial,\n\
+             \x20 b serial\n\
+             );\n\
+             ALTER SEQUENCE t2_a_seq RENAME TO t2_a_seq_dump_0;\n\
+             ALTER SEQUENCE t2_b_seq RENAME TO t2_b_seq_dump_1;\n\
+             ALTER SEQUENCE t2_a_seq_dump_0 RENAME TO t2_b_seq;\n\
+             ALTER SEQUENCE t2_b_seq_dump_1 RENAME TO t2_a_seq;\n\
+             ALTER SEQUENCE t2_b_seq INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 RESTART WITH 1 CACHE 1 NO CYCLE;\n\
+             CREATE TABLE t3 (\n\
+             \x20 id serial,\n\
+             \x20 v i32 DEFAULT nextval ( 'ordered' ),\n\
+             \x20 PRIMARY KEY (id)\n\
+             );\n\
+             ALTER SEQUENCE t3_id_seq RENAME TO t3_id_seq1;\n\
+             SELECT setval('t3_id_seq1', 1, true);\n\
+             INSERT INTO t3 VALUES (1, 1);\n\
+             COMMIT;\n"
+        );
+        let mut replayed = replay(&first);
+        assert_eq!(dump_to_string(&mut replayed), first);
+        // The serial defaults name sequences that exist, continue where they were, and stay owned.
+        replayed
+            .execute("INSERT INTO t1 (note) VALUES ('d')", &[])
+            .unwrap();
+        assert_eq!(
+            one_i64(&mut replayed, "SELECT id FROM t1 WHERE note = 'd'"),
+            22
+        );
+        assert_eq!(
+            one_i64(&mut replayed, "SELECT big FROM t1 WHERE note = 'd'"),
+            4
+        );
+        assert_eq!(
+            one_i64(&mut replayed, "SELECT small FROM t1 WHERE note = 'd'"),
+            7
+        );
+        replayed
+            .execute("INSERT INTO t3 DEFAULT VALUES", &[])
+            .unwrap();
+        assert_eq!(one_i64(&mut replayed, "SELECT max(id) FROM t3"), 2);
+        assert_eq!(one_i64(&mut replayed, "SELECT max(v) FROM t3"), 120);
+        replayed.execute("DROP TABLE t1", &[]).unwrap();
+        assert_eq!(
+            one_i64(
+                &mut replayed,
+                "SELECT count(*) FROM jed_sequences WHERE name IN ('t1_id_seq', 'renamed', 't1_small_seq')"
+            ),
+            0
         );
     }
 

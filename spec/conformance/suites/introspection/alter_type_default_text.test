@@ -1,0 +1,28 @@
+# The default ALTER COLUMN … TYPE writes over the old one when the old default does not take the new
+# type as is: `CAST ( old AS type )` in the canonical token rendering every stored expression uses
+# (spec/fileformat/format.md "Check-expression text", alter.md §2.4), so it reads the same as the
+# same DEFAULT written by hand, and a dump of the column replays to identical text. jed-specific
+# (jed_columns), so CROSS-CORE-checked, NOT PostgreSQL-oracle-checked.
+# requires: introspect.columns, ddl.alter_table, ddl.create_table, ddl.column_default, ddl.serial, ddl.sequence, func.sequence, query.select, query.where_eq, query.order_by, types.i32, types.decimal, types.text
+
+statement ok
+CREATE TABLE m (a i32 DEFAULT abs(-1), s serial)
+
+statement ok
+ALTER TABLE m ALTER COLUMN a TYPE numeric(10,2), ALTER COLUMN s TYPE numeric
+
+statement ok
+CREATE TABLE h (a numeric(10,2) DEFAULT cast ( abs ( - 1 ) as numeric ( 10 , 2 ) ))
+
+query TT nosort
+SELECT name, column_default FROM jed_columns WHERE table_name = 'm' ORDER BY ordinal
+----
+a
+cast ( abs ( - 1 ) as numeric ( 10 , 2 ) )
+s
+cast ( nextval ( 'm_s_seq' ) as numeric )
+
+query T nosort
+SELECT column_default FROM jed_columns WHERE table_name = 'h'
+----
+cast ( abs ( - 1 ) as numeric ( 10 , 2 ) )

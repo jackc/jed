@@ -3185,7 +3185,13 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 							typeSQL += " " + r
 						}
 					}
-					target.DefaultExpr = &defaultExprDef{ExprText: "CAST ( " + oldColumn.DefaultExpr.ExprText + " AS " + typeSQL + " )", Expr: defaultCast}
+					// The text is the canonical token rendering of the cast (format.md
+					// "Check-expression text"), as a DEFAULT written that way stores it.
+					castTokens, err := lex("CAST ( " + oldColumn.DefaultExpr.ExprText + " AS " + typeSQL + " )")
+					if err != nil {
+						return outcome{}, err
+					}
+					target.DefaultExpr = &defaultExprDef{ExprText: renderTokens(castTokens[:len(castTokens)-1]), Expr: defaultCast}
 				}
 				if oldColumn.Identity != nil {
 					if err := db.retypeAlterIdentitySequence(&table, original, ci, oldColumn.Type, target.Type, columnSources, pendingSerials, snap); err != nil {

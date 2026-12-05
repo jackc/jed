@@ -11532,7 +11532,11 @@ export class Engine {
                 target = {
                   ...target,
                   defaultExpr: {
-                    exprText: `CAST ( ${oldColumn.defaultExpr.exprText} AS ${typeSql} )`,
+                    // The canonical token rendering of the cast (format.md "Check-expression
+                    // text"), as a DEFAULT written that way stores it.
+                    exprText: renderTokens(
+                      lex(`CAST ( ${oldColumn.defaultExpr.exprText} AS ${typeSql} )`).slice(0, -1),
+                    ),
                     expr: defaultCast,
                   },
                 };

@@ -375,6 +375,9 @@ converts without `USING` by assignment, so a `varchar(n)` (or `varchar(n)[]`) ta
 `22001` for a value jed cuts — a divergence recorded in array.md §10.12 and tracked in TODO.md. Actions apply left-to-right,
 so a `USING` expression sees the row shape and types produced by earlier actions in the same
 statement. Existing defaults are converted and retained; an incompatible default aborts the ALTER.
+A default that does not take the new type as it is becomes `cast ( old as type )`, stored in the
+canonical token rendering every expression text uses ([format.md](../fileformat/format.md)
+"Check-expression text"), so it reads as the same `DEFAULT` written by hand would.
 Every surviving CHECK, UNIQUE, FK, EXCLUDE, expression index, and partial predicate is re-resolved
 and validated against the end state, and all secondary indexes are rebuilt because an expression
 may reference the changed column indirectly.
