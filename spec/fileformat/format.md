@@ -2666,7 +2666,9 @@ batch is pending: the floor, the one generation a crash is sure to recover, may 
 or above the new `page_count`, and cutting them would leave no usable meta slot. The next flush that
 covers the newest generation — the batch cap's flush, `close`, detaching the attachment, an
 ownership release — shortens the file to `P + step(P)`, with `P` the newest generation's high-water
-(the batch's later commits may have grown it again). The page service's flush before granting a
+(the batch's later commits may have grown it again, and under the page service that includes a page
+client's commit the owner published since: its high-water, never lower than the owner's, is the
+target, so the shrink never cuts pages a client commit grew the file by). The page service's flush before granting a
 client's `begin_write` shrinks nothing, in every core: in the Node core it runs on the service
 worker, outside the engine's pager. The shrink then waits for the owner's next barrier that covers a
 commit of its own; a client's commit never shrinks the file. A crash, a failed flush, or compaction

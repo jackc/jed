@@ -204,6 +204,8 @@ export interface ServiceOwnerHandle {
   epoch(): number;
   // pending reports the client commits published after since.
   pending(since: bigint): ServicePending;
+  // pageCount is the newest published generation's page_count (an owner commit's or a client's).
+  pageCount(): number;
   // acquireGate waits for the writer gate at most timeoutMs (0: no deadline; 55P03 on expiry). It
   // returns true when the gate was handed over for a maintenance commit rather than free.
   acquireGate(timeoutMs: number): boolean;
@@ -904,6 +906,7 @@ class SharedCore {
           ? null
           : () => {
               if (!service.tryGate()) return null;
+              noteServiceHighWater(engine, service);
               return () => service.releaseGate();
             };
       engine.storageBudget.limit = this.storage.storageBudget.limit;
@@ -1151,6 +1154,7 @@ class SharedCore {
     const storage = this.storage;
     const coordinator = this.coordinator;
     service.close();
+    noteServiceHighWater(storage, service);
     this.installRole(
       { kind: "none", engine: null, service: null, client: null, coordinator: null },
       pauseUntilMs,
@@ -1190,6 +1194,7 @@ class SharedCore {
         handoff.pause();
       }
       service.close();
+      noteServiceHighWater(this.storage, service);
     }
     this.service = null;
     this.client?.close();
@@ -1343,6 +1348,7 @@ class SharedCore {
     // A commit published while this reload ran: its written pages were not dropped above.
     if (loaded.committed.txid !== pending.txid) paging.invalidateAll();
     if (loaded.committed.txid <= own) return;
+    paging.noteNewestHighWater(loaded.pageCount);
     this.storage.pageCount = loaded.pageCount;
     this.storage.freePages = loaded.freePages;
     this.storage.freeChain = loaded.freeChain;
@@ -1843,6 +1849,15 @@ class SharedCore {
     if (pinned !== null && pinned < oldest) oldest = pinned;
     return oldest;
   }
+}
+
+// noteServiceHighWater points a shrink an owner commit deferred at the newest generation's high-water
+// before a flush the owner's engine thread runs without adopting the client commits published since
+// (its idle flusher, a release, close): the service publishes them on its worker, outside this pager,
+// and one may have grown the file past the owner's own last generation (format.md *Trailing
+// truncation*). The caller holds the writer gate or stopped the service, so no commit lands meanwhile.
+function noteServiceHighWater(st: Engine, service: ServiceOwnerHandle): void {
+  st.paging?.noteNewestHighWater(service.pageCount());
 }
 
 // closeDomain flushes a storage domain's pending relaxed commits (validated-cow.md §4) and closes its

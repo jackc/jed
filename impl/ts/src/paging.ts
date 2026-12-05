@@ -280,6 +280,12 @@ export class SharedPaging {
     this.pager.settleTruncation(pageCount, lowered, durable);
   }
 
+  // noteNewestHighWater records a page client's newer generation's high-water, the target of a shrink
+  // an owner commit deferred (pager.ts noteNewestHighWater).
+  noteNewestHighWater(pageCount: number): void {
+    this.pager.noteNewestHighWater(pageCount);
+  }
+
   writeBlock(index: number, bytes: Uint8Array): void {
     this.pager.writeBlock(index, bytes);
   }

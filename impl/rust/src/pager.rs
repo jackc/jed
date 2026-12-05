@@ -591,6 +591,15 @@ impl Pager {
         }
     }
 
+    /// Record the high-water of a page client's commit this owner published (page-service.md §6).
+    /// A client commit never lowers the high-water, so it never sets a shrink, but it is now the
+    /// newest generation: a shrink an owner commit deferred targets its high-water, so the flush that
+    /// performs it never cuts the pages the client commit grew the file by (format.md *Trailing
+    /// truncation*).
+    pub(crate) fn note_client_commit(&mut self, page_count: u32) {
+        self.shrink_pages = page_count;
+    }
+
     /// Shorten the file to the newest generation's high-water plus one growth step when a commit
     /// since the last barrier lowered it. Called right after a successful barrier.
     fn shrink_after_barrier(&mut self) {

@@ -364,6 +364,15 @@ export class ServiceOwner implements ServiceOwnerHandle {
     return this.state.epoch();
   }
 
+  pageCount(): number {
+    this.state.lock();
+    try {
+      return this.state.pageCountLocked();
+    } finally {
+      this.state.unlock();
+    }
+  }
+
   // takeClientCommits reports the client commits' table sets published so far that the core has not
   // taken yet (change-notifications.md §2.2): called after adopting, so none it adopted is observed
   // as another process's.

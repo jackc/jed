@@ -937,6 +937,13 @@ primitive) gets a simulated implementation.
     | a relaxed commit shrinks the file before its batch's flush | `truncation` | 8 / 60 |
     | the flush that ends a batch never shrinks a file the batch lowered | `truncation` | 25 / 60 |
 
+    A wider `service-relaxed` sweep later found an engine bug in all three cores: an owner commit
+    lowered the high-water and deferred its shrink, a relaxed page client's commit then grew the file
+    again, and close's flush cut the file to the owner commit's stale high-water, below the client
+    generation the close had just made durable (the durable-floor check). The shrink now targets the
+    newest generation's high-water, a client commit's included (format.md *Trailing truncation*;
+    regression `service-relaxed-client-grows-after-lowering`).
+
 11. **S11 — File attachments under the page service. Landed.** The `service-attachments` profile puts
     `attach` in `# processes: service` traces ([spec/pageservice/README.md](../pageservice/README.md)
     §6.6). An `attach` step attaches the file in every running process: main's owner first, so it owns

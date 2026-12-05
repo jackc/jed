@@ -1468,6 +1468,7 @@ func (sc *psServerConn) finishClientCommit(requestID uint32, w *psWriteTxn, summ
 			}
 		}
 		p.finishValidatedCommit(d.meta, slot, !w.relaxed, d.own())
+		p.noteClientCommit(d.m.pageCount)
 		p.manifestProtected = d.protected
 		capReached = w.relaxed && p.batchCapReached()
 		return nil

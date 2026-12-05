@@ -258,7 +258,9 @@ only at a durable barrier, with nothing pending. Two rules keep it inside the ba
   above the new `page_count` stay in the file, so the floor's meta stays usable (open skips a slot
   whose `page_count` exceeds the file). The owner's flushes for its page clients (before a
   synchronous client's `begin_write`, after a relaxed client commit reaches the cap) shrink nothing;
-  the shrink waits for the owner's next barrier over a commit of its own.
+  the shrink waits for the owner's next barrier over a commit of its own. The newest generation may
+  then be a client commit published after the lowering, which may have grown the file again: the
+  shrink targets its high-water, never the lowering commit's.
 
 The cap flush may run **in the background** (a goroutine in Go, a thread in Rust): the commit that
 reached the cap returns at once, and the domain's next commit, compaction, flush, or close first waits

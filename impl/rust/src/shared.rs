@@ -2232,6 +2232,7 @@ impl Shared {
                 pager.sync()?;
             }
             pager.finish_commit(&delta.meta, slot, !relaxed, &delta.own());
+            pager.note_client_commit(delta.page_count);
             // The owner validated this commit's dependencies itself, so its reload need not
             // re-read them.
             pager.cache_validation(&delta.meta, Arc::new(delta.protected.clone()));

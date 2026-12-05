@@ -372,7 +372,10 @@ carry everything required.
   maintenance commit follows a client commit. Under `synchronous = off` the owner's flush before granting a
   `begin_write`, and its cap flush after a relaxed client commit, shrink nothing, in every core (the Node core runs it on the service worker, outside
   the engine's pager): a truncation an owner commit deferred waits for the owner's next barrier over a
-  commit of its own ([validated-cow.md](validated-cow.md) §4).
+  commit of its own ([validated-cow.md](validated-cow.md) §4). That barrier shortens the file to the
+  newest generation's high-water, a client commit's when one was published after the lowering: the
+  owner's pager records each client commit's page count as it publishes it (the Node owner's engine
+  thread reads it from the service's published meta before any flush it runs without adopting).
 - **Compaction** is an ordinary owner operation: it requires the owner's watermark drained (now
   including client pins) and the writer gate, and fails `55006` rather than waiting, as today. After
   the rename, clients' next `begin_read` receives "invalidate all"; a pinned client blocks compaction.

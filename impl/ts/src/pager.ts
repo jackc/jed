@@ -738,6 +738,15 @@ export class Pager {
     if (durable) yield* this.shrinkAfterBarrierSteps();
   }
 
+  // noteNewestHighWater records the newest generation's high-water when that generation is a page
+  // client's commit, which the service publishes on its worker, outside this pager (page-service.md
+  // §6). A client commit never lowers the high-water, so it never sets a shrink, but a shrink an owner
+  // commit deferred targets the newest generation's high-water, so the flush that performs it never cuts
+  // the pages a client commit grew the file by (format.md *Trailing truncation*).
+  noteNewestHighWater(pageCount: number): void {
+    this.shrinkPages = pageCount;
+  }
+
   // shrinkAfterBarrierSteps shortens the file to the newest generation's high-water plus one growth
   // step when a commit since the last barrier lowered it. Called right after a successful barrier.
   private *shrinkAfterBarrierSteps(): Steps<void> {
