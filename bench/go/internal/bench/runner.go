@@ -89,6 +89,10 @@ type Config struct {
 	// bench (benchmarks.md §8). A jed driver without it skips such a bench; PostgreSQL and SQLite
 	// switch modes through the bench's setup_sql_override instead.
 	OpenRelaxed func(dataDir string) (Engine, error)
+	// OpenCache opens a dataset with a jed page-cache budget of cacheBytes, for a bench that sets
+	// `cache_bytes` (the larger-than-pool lanes, benchmarks.md §8.1). A jed driver without it skips
+	// such a bench; the other engines ignore the field.
+	OpenCache func(dataDir, dataset string, cacheBytes int) (Engine, error)
 }
 
 // Result is one JSONL line (spec/design/benchmarks.md §6); field order is the contract.
@@ -166,6 +170,13 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 			return res, errSkip
 		}
 		open = func(dataDir, _ string) (Engine, error) { return cfg.OpenRelaxed(dataDir) }
+	}
+	if b.CacheBytes > 0 && cfg.Engine == "jed" {
+		if cfg.OpenCache == nil {
+			fmt.Fprintf(os.Stderr, "  skip: %s/%s/%s cannot set a page-cache budget\n", cfg.Engine, cfg.Lang, cfg.Variant)
+			return res, errSkip
+		}
+		open = func(dataDir, dataset string) (Engine, error) { return cfg.OpenCache(dataDir, dataset, b.CacheBytes) }
 	}
 	eng, err := open(dataDir, b.Dataset)
 	if err != nil {
@@ -276,8 +287,22 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 				elapsed = append(elapsed, time.Since(start).Nanoseconds())
 			}
 		case "write_durable":
+			// batch > 1 commits that many statements as one durable transaction (the batch-size
+			// sweep, benchmarks.md §8); otherwise each statement is its own autocommit.
 			start := time.Now()
-			if err := stmt.Exec(stream.Next()); err != nil {
+			if b.Batch > 1 {
+				if err := eng.Exec("BEGIN"); err != nil {
+					return err
+				}
+				for j := 0; j < b.Batch; j++ {
+					if err := stmt.Exec(stream.Next()); err != nil {
+						return err
+					}
+				}
+				if err := eng.Exec("COMMIT"); err != nil {
+					return err
+				}
+			} else if err := stmt.Exec(stream.Next()); err != nil {
 				return err
 			}
 			if measured {
@@ -325,7 +350,7 @@ func runOne(cfg Config, b *Bench, datasets *Datasets, dataDir, want string) (Res
 		case "write_durable":
 			expect = scratchRows
 			if isInsert(b.SQL) {
-				expect += int64(b.Warmup + b.Iterations)
+				expect += int64(b.Warmup+b.Iterations) * int64(max(b.Batch, 1))
 			}
 		}
 		if n != expect {

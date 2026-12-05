@@ -18,6 +18,7 @@ fn main() {
         variant: "core",
         open,
         open_relaxed: Some(open_relaxed),
+        open_cache: Some(open_with),
     });
 }
 
@@ -66,12 +67,18 @@ fn open(data_dir: &str, dataset: &str) -> BoxResult<Box<dyn Engine>> {
     if dataset == "scratch" {
         return open_scratch(data_dir, Synchronous::On);
     }
+    open_with(data_dir, dataset, 0)
+}
+
+/// Opens a dataset file with a page-cache budget of `cache_bytes` (0 = the default).
+fn open_with(data_dir: &str, dataset: &str, cache_bytes: usize) -> BoxResult<Box<dyn Engine>> {
     let locking = bench_locking()?;
     let db = Database::open_with_options(
         format!("{data_dir}/{dataset}.jed"),
         OpenOptions {
             locking,
             environment: bench_environment()?,
+            cache_bytes,
             ..Default::default()
         },
     )

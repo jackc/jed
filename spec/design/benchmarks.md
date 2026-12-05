@@ -1253,7 +1253,8 @@ Optional keys:
   different row count.
 - `engines = ["postgres", ...]` — allowlist; default is all three. The escape hatch for
   a benchmark only some engines can run.
-- `batch = N` — write kinds only: statements per iteration (§8).
+- `batch = N` — write kinds only: statements per iteration (§8). For `write_durable`, N > 1
+  wraps them in one durable commit.
 - `readers = N` — `concurrent_read` only: the number of reader `Session`s minted from the
   one shared `Database` (§8.1).
 - `setup_sql = ["..."]` — write kinds only: statements run once before warmup.
@@ -1261,6 +1262,8 @@ Optional keys:
   does not register them skips it.
 - `relaxed = true` — `write_durable` only: run the lane under each engine's relaxed-durability
   mode (§8). A jed driver that cannot open with `synchronous = off` skips it.
+- `cache_bytes = N` — open the jed dataset with an N-byte page-cache budget (§8.1). A jed driver
+  that cannot set it skips the bench; the other engines ignore it.
 - `[bench.sql_override]` / `[bench.setup_sql_override]` — per-engine SQL text keyed by
   `jed` / `postgres` / `sqlite`, used only where dialects genuinely diverge (v1 uses it
   once, for the scratch table's SQLite rowid-pk DDL — §8).
@@ -1659,9 +1662,12 @@ Two write kinds:
   newest commits to a power failure but never corrupts: jed opens the scratch file with
   `synchronous = off` (one barrier per batch, [validated-cow.md](validated-cow.md) §4),
   PostgreSQL sets `synchronous_commit = off`, and SQLite runs `journal_mode=WAL` with
-  `synchronous=NORMAL` — the latter two through the bench's `setup_sql_override`. The final `count(*)` must equal the count right after `setup_sql`, plus
-  `warmup + iterations` when the statement is an `INSERT` (an `UPDATE` lane such as
-  `update_commit_durable` changes rows in place).
+  `synchronous=NORMAL` — the latter two through the bench's `setup_sql_override`. With
+  `batch = N` (N > 1) an iteration is instead `BEGIN`, N bound statements, `COMMIT`: one durable
+  commit of N rows, the batch-size sweep (`insert_commit_durable_b100`, `_b1000`; the 1-row point
+  is `insert_commit_durable`). The final `count(*)` must equal the count right after `setup_sql`,
+  plus `(warmup + iterations) × max(batch, 1)` when the statement is an `INSERT` (an `UPDATE` lane
+  such as `update_commit_durable` changes rows in place).
 
 A `write_rollback` bench may also use `dataset = "scratch"` when its `setup_sql` builds the
 written table; its expected post-run `count(*)` is then the count observed right after
@@ -1693,9 +1699,9 @@ model but not jed's or SQLite's.
 `Database`** — the slice-7 convergence (session.md §2.4/§10): `open`/`create` return a
 `Database` that mints concurrently-usable reader `Session`s sharing one committed snapshot +
 buffer pool, and the §3 read path is lock-free against everything but a commit. The corpus
-ships two r1/r4 pairs: `concurrent_read_pk_r{1,4}` is fully resident, while
+ships three r1/r4 pairs: `concurrent_read_pk_r{1,4}` is fully resident,
 `concurrent_read_pk_cold_r{1,4}` starts measured work with most of the million-row leaf working set
-absent. Within each pair the SQL and parameter stream are identical and only reader count changes,
+absent, and `concurrent_read_pk_evict_r{1,4}` runs over a pool far smaller than that working set. Within each pair the SQL and parameter stream are identical and only reader count changes,
 so r1's `ns_per_op` over r4's is the realized speedup.
 
 Per iteration of the run loop the kind does **not** apply (it is not a per-statement loop).
@@ -1722,18 +1728,31 @@ a resident B-tree seek per reader) and shows near-linear scaling on a multi-core
 uses **`large`** with the same short 2,000-probe warmup as the point-lookup ramp: most of its roughly
 6,900 leaves are absent when measurement starts, but all fit inside the default 32,768-leaf pool. It
 therefore isolates concurrent page-cache population, including read/checksum/PAX parse, without
-eviction. A truly larger-than-pool variant remains a separate **pager eviction/thrashing** follow-on.
+eviction. The **eviction** pair runs the same lookups with `cache_bytes = 4194304`: a bench field
+that opens the dataset with that jed page-cache budget (`OpenOptions.CacheBytes` / `cache_bytes` /
+`cacheBytes`). 4 MiB is about a fourteenth of the roughly 55 MiB leaf working set, so the pool stays
+full, nearly every probe misses, and each miss evicts. The OS page cache still holds the file, so a
+miss costs a read syscall, checksum and PAX parse rather than a disk seek. A jed driver without the
+hook (the wrapped hosts) skips a `cache_bytes` bench; the other engines ignore the field, so these
+lanes are jed-only.
 
-**Scope — jed-only.** `concurrent_read` benches set `engines = ["jed"]`. This validates jed's
-own concurrent sessions and keeps the three-way **cross-core** answer-agreement gate (Go ==
-Rust == TS under three threading models — a new differential test of the concurrent read
-path). The drivers that cannot model it opt out and the runner **skips** them: a driver
-implements an optional capability (Go `ConcurrentEngine`, Rust `Engine::concurrent_read`
+**Scope.** Every `concurrent_read` bench runs on jed, which keeps the three-way **cross-core**
+answer-agreement gate (Go == Rust == TS under three threading models — a differential test of the
+concurrent read path). The drivers that cannot model it opt out and the runner **skips** them: a
+driver implements an optional capability (Go `ConcurrentEngine`, Rust `Engine::concurrent_read`
 defaulting to `None`, TS optional `Engine.concurrentRead`); the Ruby gem wrap (autocommit, no
 `Session` handle, GIL-bound) and the wasm wrap have no such capability, so they print a skip
-line and emit no result. **Deferred follow-on:** a cross-*engine* concurrent comparison
-(PostgreSQL connection pools, SQLite multi-connection readers) — a larger driver effort
-(thread-per-connection pools across every binary) that is not the slice-7 feature under test.
+line and emit no result.
+
+**Cross-engine.** The resident pair also lists `postgres` and `sqlite`, which the **Go** harnesses
+serve (`bench-pg`, `bench-sqlite`, `bench-sqlite-cgo`). Their reader pool opens one connection per
+reader: a PostgreSQL backend each, or a SQLite connection onto the one file. Each reader holds a
+read-only transaction (`REPEATABLE READ READ ONLY` in PostgreSQL, a deferred `BEGIN` in SQLite), so
+it reads one snapshot as a jed reader does. Two asymmetries remain. Those readers prepare each SQL
+text once per connection (pgx's statement cache, a per-connection `sql.Stmt`), while a jed reader
+re-parses every call. And every PostgreSQL query crosses the Unix socket (§8). The Rust and TS
+PostgreSQL and SQLite harnesses have no reader pool and skip the pair; a single-threaded event loop
+would add nothing to the Go measurement.
 
 ## 8.2 Host-function benchmarks (`host_functions = true`)
 
@@ -1976,8 +1995,9 @@ datasets (10k / 1M rows). Known gaps (TODO.md, *Benchmark backfill*):
 - ✅ **`Database` concurrent-reader throughput** — landed as the `concurrent_read` kind
   (§8.1): `concurrent_read_pk_r{1,4}` over the resident `small` dataset plus
   `concurrent_read_pk_cold_r{1,4}` over cold population of the cache-fitting `large` dataset,
-  jed-only. Remaining concurrency follow-ons: a truly larger-than-pool eviction/thrashing variant,
-  and a cross-*engine* comparison (PG/SQLite connection pools);
+  plus the larger-than-pool pair `concurrent_read_pk_evict_r{1,4}` (a 4 MiB `cache_bytes`) and a
+  cross-*engine* run of the resident pair on PostgreSQL and SQLite through the Go harnesses (§8.1;
+  numbers in *Concurrency and batch-size backfill* below);
 - ✅ **cold-open time** — `cold_open_pk_small` / `cold_open_pk`, the `cold_open` kind (§8.3),
   jed and SQLite;
 - ✅ **exact-decimal scans and aggregates** — the `decimal_*` lanes over a 200k-row scratch ledger
@@ -1986,7 +2006,9 @@ datasets (10k / 1M rows). Known gaps (TODO.md, *Benchmark backfill*):
   grouping returned in order, and a top-N by a decimal, plus `decimal_wide_*` lanes over
   `numeric(24,4)` columns (the 16-byte slot of format v61) — jed and PostgreSQL (SQLite has no exact
   decimal; a decimal result is cast to text for the checksum);
-- durable-commit batch-size sweep (1 vs 100 vs 1000 rows per commit).
+- ✅ **durable-commit batch-size sweep** — `insert_commit_durable` (1 row per commit),
+  `insert_commit_durable_b100` and `insert_commit_durable_b1000` (§8; numbers in *Concurrency and
+  batch-size backfill* below).
 
 **Standing obligation** (CLAUDE.md §10): a perf-relevant feature lands with a benchmark
 the same way an optimization lands with a NoREC relation; a perf-sensitive change runs
@@ -2288,6 +2310,65 @@ At baseline `cb80cdff`, the Linux/amd64 local five-sample medians were 46.4 µs 
 were 1.59 µs, 4.35 µs, and 60.3 µs respectively (the UPDATE control is unchanged within noise). These are local filesystem measurements,
 not predictions for macOS/APFS. Storage regression tests separately require zero writes/barriers
 for unchanged domains; timings are not conformance assertions.
+
+### Concurrency and batch-size backfill
+
+Three §11 gaps closed together:
+
+- the cross-engine resident concurrent pair (§8.1);
+- the larger-than-pool eviction pair `concurrent_read_pk_evict_r{1,4}` (§8.1);
+- the durable-commit batch-size sweep `insert_commit_durable{,_b100,_b1000}` (§8).
+
+Each harness ran twice, one after another, on a 24-core Linux machine at `a3dd9182b` plus this
+change. Nothing was pinned to a CPU. Each cell gives the two runs' `ns_per_op`; one value means
+they agreed within about 3%. Every engine and core returned the same checksum per lane in both
+rounds.
+
+**Concurrent readers**, µs per lookup (wall clock / iterations). PostgreSQL and SQLite come from
+the Go harnesses (pgx, modernc):
+
+| lane | Go | Rust | TS | PostgreSQL | SQLite |
+|---|---|---|---|---|---|
+| `concurrent_read_pk_r1` (resident) | 18.6–18.8 | 11.5–11.9 | 33.8–34.1 | 10.3–11.2 | 2.1–2.3 |
+| `concurrent_read_pk_r4` | 6.6 | 4.7–5.2 | 27.3 | 3.5–3.7 | 1.5 |
+| `concurrent_read_pk_cold_r1` | 25.1–25.3 | 13.1–13.6 | 38.5–39.7 | | |
+| `concurrent_read_pk_cold_r4` | 8.1–8.4 | 5.8 | 38.1–38.8 | | |
+| `concurrent_read_pk_evict_r1` (4 MiB pool) | 28.8–29.6 | 13.5 | 41.1–42.2 | | |
+| `concurrent_read_pk_evict_r4` | 12.3–12.5 | 5.0–5.6 | 38.1–40.1 | | |
+
+Four readers speed things up by these factors:
+
+- jed: 2.8× in Go and 2.4× in Rust. TS runs the blocks one after another, so its 1.2× is
+  per-query overhead it no longer repeats, not parallelism.
+- PostgreSQL: about 3.0×, from four backends.
+- SQLite: 1.5×.
+
+SQLite's single-reader 2 µs against jed's 12–19 µs is mostly the §8.1 asymmetry: the SQLite and
+PostgreSQL readers run a prepared statement, while a jed reader parses and plans the SQL on every
+call. PostgreSQL's 10 µs includes the socket round trip.
+
+The cold lanes already miss on most probes: 20,000 uniform probes reach about 95% of the 6,900
+leaves. So eviction adds little beyond the miss itself:
+
+- Go: +15% with one reader and +50% with four, which points at contention on the pool's
+  eviction path;
+- Rust: within noise of the cold lanes;
+- TS: about +7%.
+
+**Durable-commit batch size**, ms per commit (fsync on; PostgreSQL `synchronous_commit = on`;
+SQLite `journal_mode = DELETE`, `synchronous = FULL`):
+
+| rows per commit | Go | Rust | TS | PostgreSQL | SQLite |
+|---|---|---|---|---|---|
+| 1 (`insert_commit_durable`) | 2.11–2.51 | 1.93–2.12 | 1.84–1.97 | 1.46–1.64 | 12.0–12.1 |
+| 100 (`_b100`) | 2.67–2.96 | 1.99–2.11 | 2.83–2.91 | 2.68–2.91 | 13.9–14.6 |
+| 1,000 (`_b1000`) | 4.95–5.05 | 3.80–4.76 | 7.81–7.93 | 12.3–13.1 | 14.7–14.8 |
+
+The commit barrier dominates up to 100 rows: every engine's 100-row commit costs within about 1 ms
+of its 1-row commit. At 1,000 rows the per-row cost shows: about 5 µs in Go, 4 µs in Rust, 8 µs in
+TS, 12–13 µs in PostgreSQL (each `INSERT` is a socket round trip) and 15 µs in SQLite. That ranks
+jed's batched-insert path ahead of both reference engines. SQLite pays its two journal fsyncs
+whatever the batch size.
 
 ## 12. Page-service benchmarks
 

@@ -15,6 +15,7 @@ fn main() {
         variant: "rusqlite",
         open,
         open_relaxed: None,
+        open_cache: None,
     });
 }
 

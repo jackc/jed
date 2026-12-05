@@ -238,4 +238,11 @@ await mainWith({
   async openRelaxed(dataDir: string): Promise<Engine> {
     return openScratch(dataDir, "off");
   },
+  async openCache(dataDir: string, dataset: string, cacheBytes: number): Promise<Engine> {
+    const db = openDatabase(join(dataDir, `${dataset}.jed`), {
+      environment: benchEnvironment(),
+      cacheBytes,
+    });
+    return new JedEngine(db, dataDir, dataset, null);
+  },
 });

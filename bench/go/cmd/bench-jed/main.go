@@ -13,7 +13,10 @@ import (
 )
 
 func main() {
-	bench.Main(bench.Config{Engine: "jed", Lang: "go", Variant: "core", Open: open, OpenRelaxed: openRelaxed})
+	bench.Main(bench.Config{Engine: "jed", Lang: "go", Variant: "core", Open: open, OpenRelaxed: openRelaxed,
+		OpenCache: func(dataDir, dataset string, cacheBytes int) (bench.Engine, error) {
+			return openWith(dataDir, dataset, cacheBytes)
+		}})
 }
 
 // openRelaxed creates a fresh scratch database under synchronous = off (spec/design/validated-cow.md
@@ -59,12 +62,17 @@ func open(dataDir, dataset string) (bench.Engine, error) {
 	if dataset == "scratch" {
 		return openScratch(dataDir, jed.SynchronousOn)
 	}
+	return openWith(dataDir, dataset, 0)
+}
+
+// openWith opens a dataset file with a page-cache budget of cacheBytes (0 = the default).
+func openWith(dataDir, dataset string, cacheBytes int) (bench.Engine, error) {
 	e := &engine{dataDir: dataDir, dataset: dataset}
 	env, err := benchEnvironment()
 	if err != nil {
 		return nil, err
 	}
-	db, err := jed.Open(filepath.Join(dataDir, dataset+".jed"), jed.OpenOptions{Environment: env})
+	db, err := jed.Open(filepath.Join(dataDir, dataset+".jed"), jed.OpenOptions{Environment: env, CacheBytes: cacheBytes})
 	if err != nil {
 		return nil, err
 	}

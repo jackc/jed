@@ -2358,6 +2358,58 @@ gen = "int_uniform"
 min = 0
 max = 99999
 
+# The durable-commit batch-size sweep (benchmarks.md §8, §11): the same INSERT as
+# insert_commit_durable, but `batch` of them per durable commit (BEGIN, batch INSERTs, COMMIT), so
+# each iteration is one fsync'd commit of 100 or 1,000 rows. insert_commit_durable is the 1-row point.
+# ns_per_op is per COMMIT; divide by the batch for per-row cost.
+[[bench]]
+name = "insert_commit_durable_b100"
+description = "Durable commits of 100 single-row INSERTs each (batch-size sweep; per-commit time)"
+dataset = "scratch"
+kind = "write_durable"
+sql = "INSERT INTO scratch (id, v) VALUES ($1, $2)"
+batch = 100
+warmup = 3
+iterations = 100
+seed = 4206
+setup_sql = ["CREATE TABLE scratch (id bigint PRIMARY KEY, v integer)"]
+
+[bench.setup_sql_override]
+sqlite = ["CREATE TABLE scratch (id INTEGER PRIMARY KEY, v INTEGER)"]
+
+[[bench.param]]
+gen = "serial"
+start = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 99999
+
+[[bench]]
+name = "insert_commit_durable_b1000"
+description = "Durable commits of 1,000 single-row INSERTs each (batch-size sweep; per-commit time)"
+dataset = "scratch"
+kind = "write_durable"
+sql = "INSERT INTO scratch (id, v) VALUES ($1, $2)"
+batch = 1000
+warmup = 2
+iterations = 30
+seed = 4206
+setup_sql = ["CREATE TABLE scratch (id bigint PRIMARY KEY, v integer)"]
+
+[bench.setup_sql_override]
+sqlite = ["CREATE TABLE scratch (id INTEGER PRIMARY KEY, v INTEGER)"]
+
+[[bench.param]]
+gen = "serial"
+start = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 99999
+
 # The same durable single-row commit on a table with a variable-width column. Each commit's
 # live-page delta (memory.md §8.7) reads the replaced leaf to count the overflow pages it owned, a
 # read the integer-only table above never needs.
@@ -3742,13 +3794,13 @@ expect_rows_per_iter = 10000
 # The dataset is `small` (10k rows) ON PURPOSE: the whole working set is RESIDENT after warmup, so the
 # bench isolates the concurrent READ PATH (parse + plan + a resident B-tree seek per reader) from the
 # buffer pool's page-fault path. The cold-population r1/r4 pair below measures that separate pager
-# concern over a working set that still fits in the pool. A truly larger-than-pool eviction/thrashing
-# variant remains a follow-on (benchmarks.md §8.1).
+# concern over a working set that still fits in the pool, and the eviction pair after it a pool far
+# smaller than the working set.
 #
-# jed-only (engines = ["jed"]): this validates jed's own concurrent sessions and keeps the three-way
-# cross-core answer-agreement gate (Go == Rust == TS under three threading models — a new differential
-# test of the concurrent read path). Cross-ENGINE concurrent comparison (PostgreSQL connection pools,
-# SQLite multi-connection readers) is a deferred follow-on (benchmarks.md §8.1). The answer checksum
+# The resident pair also runs on PostgreSQL and SQLite (benchmarks.md §8.1): the Go harnesses open
+# one connection per reader (PostgreSQL backends; SQLite connections onto the one file), each inside
+# a read-only transaction. The Rust and TS PostgreSQL/SQLite harnesses skip it. The cross-core gate
+# still holds: Go == Rust == TS for jed, and every engine returns the same checksum. The answer checksum
 # is partition-folded so it is identical regardless of scheduling or reader count's effect on timing:
 # each reader folds its block in order to a per-block hash, and the blocks combine in reader-index
 # order (benchmarks.md §6). The two benches differ ONLY in `readers`, so r1 is the single-reader
@@ -3758,7 +3810,7 @@ name = "concurrent_read_pk_r1"
 description = "Concurrent PK point lookup on the resident 10k-row table, 1 reader Session (the single-reader baseline for the scaling comparison)"
 dataset = "small"
 kind = "concurrent_read"
-engines = ["jed"]
+engines = ["jed", "postgres", "sqlite"]
 readers = 1
 sql = "SELECT id, customer_id, amount, note FROM orders WHERE id = $1"
 warmup = 2000
@@ -3776,7 +3828,7 @@ name = "concurrent_read_pk_r4"
 description = "Concurrent PK point lookup on the resident 10k-row table, 4 reader Sessions sharing one Database — the §3 lock-free read path (read against concurrent_read_pk_r1 for the realized speedup)"
 dataset = "small"
 kind = "concurrent_read"
-engines = ["jed"]
+engines = ["jed", "postgres", "sqlite"]
 readers = 4
 sql = "SELECT id, customer_id, amount, note FROM orders WHERE id = $1"
 warmup = 2000
@@ -3823,6 +3875,51 @@ sql = "SELECT id, customer_id, amount, note FROM orders WHERE id = $1"
 warmup = 2000
 iterations = 20000
 seed = 4231
+expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 1000000
+
+# Larger-than-pool EVICTION (benchmarks.md §8.1, §11): the cold pair's lookups with jed's page cache
+# cut to 4 MiB (`cache_bytes`), about a fourteenth of the roughly 55 MiB leaf working set. The pool
+# stays full, nearly every probe misses, and each miss evicts a leaf another reader may want next, so
+# the lanes measure miss handling and eviction under contention rather than one-time population. The
+# OS page cache still holds the file, so a miss costs a read syscall + checksum + PAX parse, not a
+# disk seek. jed-only: the other engines' caches are server or connection settings this field does
+# not reach. A jed driver that cannot set the budget (the wrapped hosts) skips the pair.
+[[bench]]
+name = "concurrent_read_pk_evict_r1"
+description = "PK point lookup over the 1M-row table with a 4 MiB page cache, 1 reader Session (eviction baseline)"
+dataset = "large"
+kind = "concurrent_read"
+engines = ["jed"]
+readers = 1
+cache_bytes = 4194304
+sql = "SELECT id, customer_id, amount, note FROM orders WHERE id = $1"
+warmup = 2000
+iterations = 20000
+seed = 4232
+expect_rows_per_iter = 1
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 1000000
+
+[[bench]]
+name = "concurrent_read_pk_evict_r4"
+description = "PK point lookup over the 1M-row table with a 4 MiB page cache, 4 reader Sessions sharing one Database"
+dataset = "large"
+kind = "concurrent_read"
+engines = ["jed"]
+readers = 4
+cache_bytes = 4194304
+sql = "SELECT id, customer_id, amount, note FROM orders WHERE id = $1"
+warmup = 2000
+iterations = 20000
+seed = 4232
 expect_rows_per_iter = 1
 
 [[bench.param]]

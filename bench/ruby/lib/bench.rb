@@ -278,9 +278,17 @@ module Bench
         eng.exec("ROLLBACK")
         elapsed << (now_ns - t0) if measured
       when "write_durable"
-        args = stream.next_args
-        t0 = now_ns
-        eng.exec_prepared(args)
+        if w.batch > 1
+          # `batch` statements as one durable commit (the batch-size sweep, benchmarks.md §8).
+          t0 = now_ns
+          eng.exec("BEGIN")
+          w.batch.times { eng.exec_prepared(stream.next_args) }
+          eng.exec("COMMIT")
+        else
+          args = stream.next_args
+          t0 = now_ns
+          eng.exec_prepared(args)
+        end
         elapsed << (now_ns - t0) if measured
       else
         raise "unknown bench kind #{w.kind}"
@@ -294,7 +302,7 @@ module Bench
     if w.kind != "query"
       table = write_table(w.sql)
       n = eng.query_int("SELECT count(*) FROM #{table}")
-      expect = if w.kind != "write_rollback" then scratch_rows.to_i + (insert?(w.sql) ? w.warmup + w.iterations : 0)
+      expect = if w.kind != "write_rollback" then scratch_rows.to_i + (insert?(w.sql) ? (w.warmup + w.iterations) * [w.batch, 1].max : 0)
                elsif w.dataset == "scratch" then scratch_rows
                else dataset_table_rows(corpus_dir, w.dataset, table)
                end

@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
@@ -14,6 +15,8 @@ import (
 // no driver, so cgo stays confined to the mattn binary (spec/design/benchmarks.md §7).
 type SQLiteEngine struct {
 	db      *sql.DB
+	driver  string
+	path    string
 	dataDir string
 	dataset string
 	scratch string // temp dir holding the scratch file, removed on Close ("" otherwise)
@@ -32,7 +35,7 @@ func rewritePlaceholders(sqlText string) string {
 // PRAGMAs (journal_mode=DELETE, synchronous=FULL — SQLite's classic durable
 // configuration) are set unconditionally; they only matter for write benches.
 func OpenSQLite(driver, dataDir, dataset string) (*SQLiteEngine, error) {
-	e := &SQLiteEngine{dataDir: dataDir, dataset: dataset}
+	e := &SQLiteEngine{driver: driver, dataDir: dataDir, dataset: dataset}
 	path := filepath.Join(dataDir, dataset+".sqlite")
 	if dataset == "scratch" {
 		dir, err := os.MkdirTemp(dataDir, "scratch-")
@@ -44,6 +47,7 @@ func OpenSQLite(driver, dataDir, dataset string) (*SQLiteEngine, error) {
 	} else if _, err := os.Stat(path); err != nil {
 		return nil, StaleErr(dataset, "sqlite")
 	}
+	e.path = path
 	db, err := sql.Open(driver, path)
 	if err != nil {
 		return nil, err
@@ -105,6 +109,11 @@ func (s *sqliteStmt) Query(args []any, sum *Checksum) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	return foldSQLiteRows(rows, sum)
+}
+
+// foldSQLiteRows consumes rows, folding each into sum (nil folds nothing), and returns the count.
+func foldSQLiteRows(rows *sql.Rows, sum *Checksum) (int, error) {
 	defer rows.Close()
 	cols, err := rows.Columns()
 	if err != nil {
@@ -148,3 +157,72 @@ func (s *sqliteStmt) Query(args []any, sum *Checksum) (int, error) {
 }
 
 func (s *sqliteStmt) Close() error { return s.stmt.Close() }
+
+// NewReaderPool opens n independent SQLite connections onto the dataset file, the cross-engine
+// side of the concurrent_read kind (spec/design/benchmarks.md §8.1). Each reader holds its own
+// connection with a read transaction open, so its first query takes a shared lock and every later
+// one reads the same snapshot, as a jed reader Session's read-only transaction does. Readers
+// prepare each SQL text once per connection.
+func (e *SQLiteEngine) NewReaderPool(n int) (ReaderPool, error) {
+	db, err := sql.Open(e.driver, e.path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(n)
+	db.SetMaxIdleConns(n)
+	p := &sqlitePool{db: db}
+	for i := 0; i < n; i++ {
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			p.Close()
+			return nil, err
+		}
+		r := &sqliteReader{conn: conn, stmts: map[string]*sql.Stmt{}}
+		p.readers = append(p.readers, r)
+		if _, err := conn.ExecContext(context.Background(), "BEGIN"); err != nil {
+			p.Close()
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+type sqlitePool struct {
+	db      *sql.DB
+	readers []*sqliteReader
+}
+
+func (p *sqlitePool) Reader(i int) Reader { return p.readers[i] }
+
+func (p *sqlitePool) Close() error {
+	for _, r := range p.readers {
+		for _, st := range r.stmts {
+			st.Close()
+		}
+		r.conn.ExecContext(context.Background(), "COMMIT")
+		r.conn.Close()
+	}
+	return p.db.Close()
+}
+
+type sqliteReader struct {
+	conn  *sql.Conn
+	stmts map[string]*sql.Stmt
+}
+
+func (r *sqliteReader) Query(sqlText string, args []any, sum *Checksum) (int, error) {
+	st, ok := r.stmts[sqlText]
+	if !ok {
+		var err error
+		st, err = r.conn.PrepareContext(context.Background(), rewritePlaceholders(sqlText))
+		if err != nil {
+			return 0, err
+		}
+		r.stmts[sqlText] = st
+	}
+	rows, err := st.Query(args...)
+	if err != nil {
+		return 0, err
+	}
+	return foldSQLiteRows(rows, sum)
+}

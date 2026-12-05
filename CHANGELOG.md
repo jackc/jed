@@ -31,6 +31,10 @@ All notable changes to jed are documented here. The format follows
 
 ### Added
 
+- **Benchmarks: cross-engine concurrent readers, a larger-than-pool lane and a durable-commit
+  batch-size sweep** ([benchmarks.md §11](spec/design/benchmarks.md)). The Go PostgreSQL and SQLite
+  harnesses gained reader pools; `cache_bytes` opens a lane's jed dataset with a small page cache;
+  and a `write_durable` lane with `batch = N` commits N rows per fsync.
 - **Pivoted query synthesis in the metamorphic sweep** ([conformance.md §8.1](spec/design/conformance.md)):
   the `pqs` scenario draws random integer, text and boolean expressions, evaluates them in the
   harness (`scripts/pqs.rb`) and checks each rectified predicate's exact rows and each projected value

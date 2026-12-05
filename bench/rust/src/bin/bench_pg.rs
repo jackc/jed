@@ -15,6 +15,7 @@ fn main() {
         variant: "postgres-crate",
         open,
         open_relaxed: None,
+        open_cache: None,
     });
 }
 

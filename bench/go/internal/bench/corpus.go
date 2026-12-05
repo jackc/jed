@@ -29,6 +29,7 @@ type Bench struct {
 	Readers           int                 `toml:"readers"`              // concurrent_read: reader Sessions
 	HostFunctions     bool                `toml:"host_functions"`       // calls the bench host functions (benchmarks.md §8.2)
 	Relaxed           bool                `toml:"relaxed"`              // write_durable under relaxed durability (benchmarks.md §8)
+	CacheBytes        int                 `toml:"cache_bytes"`          // jed page-cache budget for this bench; 0 = default (benchmarks.md §8.1)
 	SetupSQL          []string            `toml:"setup_sql"`            // write kinds: run once before warmup
 	SQLOverride       map[string]string   `toml:"sql_override"`
 	SetupSQLOverride  map[string][]string `toml:"setup_sql_override"`

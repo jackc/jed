@@ -18,8 +18,9 @@ func main() {
 }
 
 type engine struct {
-	conn *pgx.Conn
-	n    int // prepared-statement name counter
+	conn    *pgx.Conn
+	dataset string
+	n       int // prepared-statement name counter
 }
 
 func open(_, dataset string) (bench.Engine, error) {
@@ -34,7 +35,7 @@ func open(_, dataset string) (bench.Engine, error) {
 			return nil, err
 		}
 	}
-	return &engine{conn: conn}, nil
+	return &engine{conn: conn, dataset: dataset}, nil
 }
 
 func (e *engine) Exec(sql string) error {
@@ -87,6 +88,11 @@ func (s *pgStmt) Query(args []any, sum *bench.Checksum) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	return foldRows(rows, sum)
+}
+
+// foldRows consumes rows, folding each into sum (nil folds nothing), and returns the count.
+func foldRows(rows pgx.Rows, sum *bench.Checksum) (int, error) {
 	defer rows.Close()
 	n := 0
 	for rows.Next() {
@@ -120,3 +126,47 @@ func (s *pgStmt) Query(args []any, sum *bench.Checksum) (int, error) {
 }
 
 func (s *pgStmt) Close() error { return nil }
+
+// NewReaderPool opens n connections to the dataset's database, the cross-engine side of the
+// concurrent_read kind (spec/design/benchmarks.md §8.1): n server backends serve the readers in
+// parallel. Each reader runs inside a REPEATABLE READ, READ ONLY transaction, so it reads one
+// snapshot, as a jed reader Session's read-only transaction does. pgx's statement cache prepares
+// each SQL text once per connection.
+func (e *engine) NewReaderPool(n int) (bench.ReaderPool, error) {
+	p := &pgPool{}
+	for i := 0; i < n; i++ {
+		conn, err := pgx.Connect(context.Background(), "dbname=jed_bench_"+e.dataset)
+		if err != nil {
+			p.Close()
+			return nil, err
+		}
+		p.conns = append(p.conns, conn)
+		if _, err := conn.Exec(context.Background(), "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"); err != nil {
+			p.Close()
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+type pgPool struct{ conns []*pgx.Conn }
+
+func (p *pgPool) Reader(i int) bench.Reader { return pgReader{conn: p.conns[i]} }
+
+func (p *pgPool) Close() error {
+	for _, c := range p.conns {
+		c.Exec(context.Background(), "COMMIT")
+		c.Close(context.Background())
+	}
+	return nil
+}
+
+type pgReader struct{ conn *pgx.Conn }
+
+func (r pgReader) Query(sql string, args []any, sum *bench.Checksum) (int, error) {
+	rows, err := r.conn.Query(context.Background(), sql, args...)
+	if err != nil {
+		return 0, err
+	}
+	return foldRows(rows, sum)
+}

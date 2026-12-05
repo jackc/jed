@@ -131,6 +131,7 @@ export interface Bench {
   readers: number; // concurrent_read: reader Sessions
   hostFunctions: boolean; // calls the bench host functions (benchmarks.md §8.2)
   relaxed: boolean; // write_durable under each engine's relaxed-durability mode (benchmarks.md §8)
+  cacheBytes: number; // the jed page-cache budget for this bench; 0 = default (benchmarks.md §8.1)
   setupSql: string[];
   sqlOverride: Record<string, string>;
   setupSqlOverride: Record<string, string[]>;
@@ -210,6 +211,7 @@ export function loadCorpus(corpusDir: string): Bench[] {
       readers: num(raw.readers),
       hostFunctions: raw.host_functions === true,
       relaxed: raw.relaxed === true,
+      cacheBytes: num(raw.cache_bytes),
       setupSql: strList(raw.setup_sql),
       sqlOverride: (raw.sql_override as Record<string, string> | undefined) ?? {},
       setupSqlOverride: (raw.setup_sql_override as Record<string, string[]> | undefined) ?? {},
@@ -366,6 +368,10 @@ export interface Config {
   // (benchmarks.md §8). A jed driver without it skips such a bench; PostgreSQL and SQLite switch
   // modes through the bench's setup_sql_override instead.
   openRelaxed?(dataDir: string): Promise<Engine>;
+  // OPTIONAL: open a dataset with a jed page-cache budget, for a bench that sets `cache_bytes` (the
+  // larger-than-pool lanes, benchmarks.md §8.1). A jed driver without it skips such a bench; the
+  // other engines ignore the field.
+  openCache?(dataDir: string, dataset: string, cacheBytes: number): Promise<Engine>;
 }
 
 // --- $N → ?N for SQLite (benchmarks.md §3) ---
@@ -455,6 +461,14 @@ async function runOne(
       return null;
     }
     eng = await cfg.openRelaxed(dataDir);
+  } else if (b.cacheBytes > 0 && cfg.engine === "jed") {
+    if (cfg.openCache === undefined) {
+      process.stderr.write(
+        `  skip: ${cfg.engine}/${cfg.lang}/${cfg.variant} cannot set a page-cache budget\n`,
+      );
+      return null;
+    }
+    eng = await cfg.openCache(dataDir, b.dataset, b.cacheBytes);
   } else {
     eng = await cfg.open(dataDir, b.dataset);
   }
@@ -576,6 +590,18 @@ async function runOne(
           break;
         }
         case "write_durable": {
+          // batch > 1 commits that many statements as one durable transaction (the batch-size
+          // sweep, benchmarks.md §8); otherwise each statement is its own autocommit.
+          if (b.batch > 1) {
+            const start = process.hrtime.bigint();
+            await eng.exec("BEGIN");
+            for (let j = 0; j < b.batch; j++) {
+              await eng.execPrepared(stream.next());
+            }
+            await eng.exec("COMMIT");
+            if (measured) elapsed.push(process.hrtime.bigint() - start);
+            break;
+          }
           const args = stream.next();
           const start = process.hrtime.bigint();
           await eng.execPrepared(args);
@@ -593,7 +619,8 @@ async function runOne(
       const n = await eng.queryInt(`SELECT count(*) FROM ${table}`);
       const expect =
         b.kind !== "write_rollback"
-          ? scratchRows + (isInsert(b.sql) ? BigInt(b.warmup + b.iterations) : 0n)
+          ? scratchRows +
+            (isInsert(b.sql) ? BigInt((b.warmup + b.iterations) * Math.max(b.batch, 1)) : 0n)
           : b.dataset === "scratch"
             ? scratchRows
             : datasetTableRows(corpusDir, b.dataset, table);

@@ -481,8 +481,15 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [ ] **Rust and TypeScript SQL fuzzers** — pending a CLAUDE.md §14 dependency approval (cargo-fuzz /
   libFuzzer for Rust, a coverage-guided JS fuzzer for TS). Until then, Go-found crashes reach the
   other cores through corpus entries. _(size: S once approved)_
-- [ ] **Benchmark backfill** (standing) — cross-engine concurrent readers, larger-than-pool
-  eviction, a durable-commit batch-size sweep ([benchmarks.md §11](spec/design/benchmarks.md)). _(size: M)_
+- [ ] **Benchmark backfill** (standing) — the listed gaps are closed: cross-engine concurrent
+  readers (Go PostgreSQL/SQLite reader pools), larger-than-pool eviction
+  (`concurrent_read_pk_evict_r{1,4}`), and the durable-commit batch-size sweep
+  (`insert_commit_durable_b{100,1000}`) ([benchmarks.md §11](spec/design/benchmarks.md)). Add a lane
+  with each perf-relevant feature.
+- [ ] **Go pool eviction under concurrent readers** — with a 4 MiB pool, four Go readers run 50%
+  slower than the cache-fitting cold lanes, while one reader runs 15% slower and Rust shows no
+  difference ([benchmarks.md §11](spec/design/benchmarks.md) *Concurrency and batch-size
+  backfill*). Profile the Go buffer pool's eviction path under contention. _(size: S)_
 
 ---
 

@@ -137,6 +137,8 @@ pub struct Bench {
     pub host_functions: bool,
     /// `write_durable` under each engine's relaxed-durability mode (benchmarks.md §8).
     pub relaxed: bool,
+    /// The jed page-cache budget for this bench in bytes; 0 is the default (benchmarks.md §8.1).
+    pub cache_bytes: usize,
     pub setup_sql: Vec<String>,
     pub sql_override: Vec<(String, String)>,
     pub setup_sql_override: Vec<(String, Vec<String>)>,
@@ -262,6 +264,7 @@ pub fn load_corpus(corpus_dir: &str) -> BoxResult<Vec<Bench>> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
             relaxed: t.get("relaxed").and_then(|v| v.as_bool()).unwrap_or(false),
+            cache_bytes: int_field(t, "cache_bytes") as usize,
             setup_sql: str_list(t, "setup_sql"),
             sql_override: t
                 .get("sql_override")
@@ -452,6 +455,11 @@ pub struct Config {
     /// (benchmarks.md §8). A jed driver without it skips such a bench; PostgreSQL and SQLite switch
     /// modes through the bench's setup_sql_override instead.
     pub open_relaxed: Option<fn(data_dir: &str) -> BoxResult<Box<dyn Engine>>>,
+    /// Opens a dataset with a jed page-cache budget, for a bench that sets `cache_bytes` (the
+    /// larger-than-pool lanes, benchmarks.md §8.1). A jed driver without it skips such a bench; the
+    /// other engines ignore the field.
+    pub open_cache:
+        Option<fn(data_dir: &str, dataset: &str, cache_bytes: usize) -> BoxResult<Box<dyn Engine>>>,
 }
 
 // --- one JSONL result line (benchmarks.md §6; field order is the contract) ---
@@ -570,6 +578,15 @@ fn run_one(
             return Ok(None);
         };
         open_relaxed(data_dir)?
+    } else if b.cache_bytes > 0 && cfg.engine == "jed" {
+        let Some(open_cache) = cfg.open_cache else {
+            eprintln!(
+                "  skip: {}/{}/{} cannot set a page-cache budget",
+                cfg.engine, cfg.lang, cfg.variant
+            );
+            return Ok(None);
+        };
+        open_cache(data_dir, &b.dataset, b.cache_bytes)?
     } else {
         (cfg.open)(data_dir, &b.dataset)?
     };
@@ -654,6 +671,19 @@ fn run_one(
                     elapsed.push(start.elapsed().as_nanos() as i64);
                 }
             }
+            "write_durable" if b.batch > 1 => {
+                // `batch` statements as one durable commit (the batch-size sweep, benchmarks.md §8).
+                let start = Instant::now();
+                eng.exec("BEGIN")?;
+                for _ in 0..b.batch {
+                    let args = stream.next_args();
+                    eng.exec_prepared(&args)?;
+                }
+                eng.exec("COMMIT")?;
+                if measured {
+                    elapsed.push(start.elapsed().as_nanos() as i64);
+                }
+            }
             "write_durable" => {
                 let args = stream.next_args();
                 let start = Instant::now();
@@ -673,7 +703,9 @@ fn run_one(
         let expect = match b.kind.as_str() {
             "write_rollback" if b.dataset == "scratch" => scratch_rows,
             "write_rollback" => dataset_table_rows(corpus_dir, &b.dataset, &table)?,
-            _ if is_insert(&b.sql) => scratch_rows + (b.warmup + b.iterations) as i64,
+            _ if is_insert(&b.sql) => {
+                scratch_rows + ((b.warmup + b.iterations) * b.batch.max(1)) as i64
+            }
             _ => scratch_rows,
         };
         if n != expect {
