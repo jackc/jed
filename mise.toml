@@ -45,6 +45,12 @@ _.file = ['.dev/ports.env', '.dev/derived.env']
 # Keep Go builds inside the writable checkout in sandboxed environments. An explicit cache
 # remains authoritative (for example, a shared CI cache).
 GOCACHE = "{{ get_env(name='GOCACHE', default=config_root ~ '/.dev/go-build') }}"
+# Node's on-disk compile cache: every Node process otherwise type-strips and compiles the TS core
+# (~7 MB of source, ~0.45 CPU-s) from scratch, and the gate starts hundreds of them (one per
+# unit-test file, the process-corpus actors, the sim runners). Entries are keyed by source content,
+# so an edited file is recompiled, never served stale. Measured Dec 2026: unit:ts 455 → 340 CPU-s,
+# concurrency:process 267 → 114. An explicit value (or an empty one, to disable) is authoritative.
+NODE_COMPILE_CACHE = "{{ get_env(name='NODE_COMPILE_CACHE', default=config_root ~ '/.dev/node-compile-cache') }}"
 
 # Homebrew's postgresql@18 is KEG-ONLY: nothing is linked into the prefix bin, so psql,
 # pg_isready, and initdb are not on PATH after `brew install`. The scripts that need the SERVER

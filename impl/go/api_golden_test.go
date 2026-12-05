@@ -2,11 +2,14 @@ package jed_test
 
 import (
 	"bytes"
+	"embed"
+	"fmt"
 	"go/ast"
 	"go/build"
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,6 +24,12 @@ import (
 //	JED_UPDATE_API=1 go test -run TestAPIGolden .
 
 const apiGoldenPath = "testdata/api.txt"
+
+// packageSources is the package's .go files as compiled into this test, so the file list tracks
+// their content rather than the directory's mtime (see exportedAPI).
+//
+//go:embed *.go
+var packageSources embed.FS
 
 func TestAPIGolden(t *testing.T) {
 	got := exportedAPI(t)
@@ -60,6 +69,36 @@ func TestAPIGolden(t *testing.T) {
 func exportedAPI(t *testing.T) string {
 	t.Helper()
 	ctx := build.Default
+	// go/build lists the package directory from the embedded copy of its .go files, not from disk:
+	// `go test` caches a result against every directory the test reads, keyed by the directory's
+	// mtime, and other tasks write into impl/go (the gate rebuilds process_actor here every run), so
+	// a disk listing re-ran the whole package on every gate. The files themselves are still read from
+	// disk, and their content is what decides the result.
+	ctx.IsDir = func(path string) bool {
+		if path == "." {
+			return true
+		}
+		info, err := os.Stat(path)
+		return err == nil && info.IsDir()
+	}
+	ctx.ReadDir = func(dir string) ([]fs.FileInfo, error) {
+		if dir != "." {
+			return nil, fmt.Errorf("exportedAPI: unexpected directory %q", dir)
+		}
+		entries, err := packageSources.ReadDir(".")
+		if err != nil {
+			return nil, err
+		}
+		infos := make([]fs.FileInfo, 0, len(entries))
+		for _, e := range entries {
+			info, err := e.Info()
+			if err != nil {
+				return nil, err
+			}
+			infos = append(infos, info)
+		}
+		return infos, nil
+	}
 	pkg, err := ctx.ImportDir(".", 0)
 	if err != nil {
 		t.Fatal(err)
