@@ -295,6 +295,7 @@ fn value_kind(v: &Value) -> &'static str {
         Value::Timestamp(_) => "timestamp",
         Value::Timestamptz(_) => "timestamptz",
         Value::Date(_) => "date",
+        Value::Time(_) => "time",
         Value::Interval(_) => "interval",
         Value::Composite(_) => "composite",
         Value::Array(_) => "array",

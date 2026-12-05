@@ -90,6 +90,7 @@ mod split;
 mod sqlstate;
 mod stack;
 mod storage;
+mod time;
 mod timestamp;
 mod timezone;
 mod token;
@@ -1036,6 +1037,9 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // infinity sentinels, comparison/ordering, a date PRIMARY KEY (key encoding = i32). A
     // strict island — no compare/cast to timestamp this slice. spec/design/date.md.
     "types.date",
+    "types.time",
+    "func.local_clock",
+    "grammar.datetime_typmod_zone_literal",
     // interval ± interval → interval and unary minus (interval.md §5).
     "expr.interval_arithmetic",
     // interval ×÷ number → interval (the exact field-scaling cascade — interval.md §5).

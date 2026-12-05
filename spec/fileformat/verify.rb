@@ -27,7 +27,9 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 65 # v65: GiST follow-ons — the v27 has_predicate bit is legal on any GiST index, not only
+VERSION = 66 # v66: time — type code 24, a timestamp's 8-byte body, u8 precision typmod slot, leaf
+# slot and key in every byte rule; a decoded time outside 0..86_400_000_000 is corrupt (../design/time.md §5).
+# v65: GiST follow-ons — the v27 has_predicate bit is legal on any GiST index, not only
 # one that backs a partial exclusion (a partial GiST index serves reads, ../design/gist.md §5.1).
 # v64: GIN follow-ons — every array_ops GIN posting prefix leads with a category byte
 # (0x00 ‖ element key for an element term; 0x02 alone, the empty item, for a row whose array has no
@@ -502,11 +504,11 @@ def seal_meta(meta, slot)
 end
 
 WIDTH = { "i16" => 2, "i32" => 4, "i64" => 8, "timestamp" => 8, "timestamptz" => 8,
-          "date" => 4 }.freeze
+          "date" => 4, "time" => 8 }.freeze
 TYPECODE = { "i16" => 1, "i32" => 2, "i64" => 3, "text" => 4, "boolean" => 5, "decimal" => 6,
              "bytea" => 7, "uuid" => 8, "timestamp" => 9, "timestamptz" => 10, "interval" => 11,
              "f64" => 12, "f32" => 13, "date" => 16, "json" => 18, "jsonb" => 19,
-             "bpchar" => 23 }.freeze
+             "bpchar" => 23, "time" => 24 }.freeze
 CODETYPE = TYPECODE.invert.freeze
 # The text-shaped scalars: `bpchar` (code 23, v60) takes every byte rule of `text` (code 4) — the
 # u32 typmod slot, the value codec, the leaf tag, large values — except the key (format.md v60).
@@ -563,7 +565,7 @@ end
 # `precision` 0..6 or nil.
 def temporal(fields: 0, precision: nil) = { fields: fields, precision: precision }
 
-TEMPORAL_TYPES = %w[timestamp timestamptz interval].freeze
+TEMPORAL_TYPES = %w[timestamp timestamptz time interval].freeze
 NO_TEMPORAL_PRECISION = 0xFF
 
 # The v43 temporal typmod slot of a timestamp/timestamptz (u8 precision) or interval (u8 fields ‖ u8
@@ -571,7 +573,7 @@ NO_TEMPORAL_PRECISION = 0xFF
 def temporal_typmod_bytes(type, tm)
   prec = tm&.dig(:precision) || NO_TEMPORAL_PRECISION
   case type
-  when "timestamp", "timestamptz" then [prec].pack("C")
+  when "timestamp", "timestamptz", "time" then [prec].pack("C")
   when "interval" then [tm&.dig(:fields) || 0, prec].pack("CC")
   else "".b
   end
@@ -1431,6 +1433,39 @@ DATE_TABLE = {
   name: "t",
   columns: [col("id", "i32", pk: true), col("d", "date")],
   rows: [[1, 19_737], [2, -1], [3, -735_160], [4, -2_147_483_648], [5, 2_147_483_647], [6, nil]]
+}.freeze
+
+# The v66 time type (format.md, ../design/time.md §5): a time PRIMARY KEY (key-derivable, so elided
+# from the leaf — the int-be-signflip width-8 key), a time(3) column (the u8 precision typmod slot), a
+# time(2)[] column (the element typmod in the descriptor) and, in a second table, a composite with
+# time(0) / time fields. Values are µs since midnight, already rounded as the cores store them:
+# 24:00:00 (86_400_000_000) is the largest key. The cores build this via
+#   CREATE TYPE span AS (starts time(0), ends time)
+#   CREATE TABLE t (k time PRIMARY KEY, a time(3), tags time(2)[])
+#   CREATE TABLE v (id i32 PRIMARY KEY, s span)
+#   INSERT INTO t VALUES ('00:00', '12:34:56.1234', '{10:00:00.123,NULL}'), ('01:02:03.5', NULL, NULL),
+#                        ('24:00', '23:59:59.9996', '{}')
+#   INSERT INTO v VALUES (1, ROW('09:00:00.5', '10:30')), (2, NULL)
+TIME_TABLE = {
+  types: [ctype("span", [field("starts", "time", temporal: temporal(precision: 0)), field("ends", "time")])],
+  tables: [{ name: "t",
+             columns: [col("k", "time", pk: true),
+                       col("a", "time", temporal: temporal(precision: 3)),
+                       col("tags", "time[]", temporal: temporal(precision: 2))],
+             rows: [[0, 45_296_123_000, [36_000_120_000, nil]],
+                    [3_723_500_000, nil, nil],
+                    [86_400_000_000, 86_400_000_000, []]] },
+           { name: "v",
+             columns: [col("id", "i32", pk: true), col("s", "span")],
+             rows: [[1, [32_401_000_000, 37_800_000_000]], [2, nil]] }]
+}.freeze
+
+# The malformed-time source (v66): row 2's v is 12:34:56, which the forge overwrites with
+# 24:00:00.000001 — one microsecond past the largest time.
+MALFORMED_TIME_TABLE = {
+  name: "t",
+  columns: [col("id", "i32", pk: true), col("v", "time")],
+  rows: [[1, 0], [2, 45_296_000_000], [3, 86_400_000_000]]
 }.freeze
 
 # A table with a f64 column (type code 12): exercises the value codec's 8-byte IEEE branch.
@@ -2606,6 +2641,8 @@ MALFORMED_FIXTURES = [
     malformed: :interior_cycle, reject: true },
   { file: "malformed_decimal_group.jed", page_size: 256, tables: [DECIMAL_TABLE],
     malformed: :decimal_group, reject: true },
+  { file: "malformed_time_value.jed", page_size: 256, tables: [MALFORMED_TIME_TABLE],
+    malformed: :time_value, reject: true },
   { file: "malformed_overflow_cycle.jed", page_size: 256, tables: [OVERFLOW_TABLE],
     malformed: :overflow_cycle, reject: true },
   # The catalog claims 25 rows over a 20-row tree: invisible until a write's count disagrees with it.
@@ -2795,6 +2832,7 @@ FIXTURES = ([
   { file: "array_typmod_table.jed", page_size: 256, types: ARRAY_TYPMOD_TABLE[:types],
     tables: ARRAY_TYPMOD_TABLE[:tables] },
   { file: "bpchar_table.jed", page_size: 256, types: BPCHAR_TABLE[:types], tables: BPCHAR_TABLE[:tables] },
+  { file: "time_table.jed", page_size: 256, types: TIME_TABLE[:types], tables: TIME_TABLE[:tables] },
   { file: "decimal_wide_table.jed", page_size: 1024, types: DECIMAL_WIDE_TABLE[:types],
     tables: DECIMAL_WIDE_TABLE[:tables] },
   { file: "array_composite_table.jed", page_size: 256,
@@ -3792,7 +3830,7 @@ def table_statistics(table)
 end
 
 # The GIN-admitted array element types (gin.md §3); with jsonb, the term-eligible column types.
-GIN_ELEMENT_TYPES = %w[i16 i32 i64 boolean uuid date timestamp timestamptz f32 f64 interval text bytea
+GIN_ELEMENT_TYPES = %w[i16 i32 i64 boolean uuid date time timestamp timestamptz f32 f64 interval text bytea
                        decimal].freeze
 def term_eligible?(type) = type == "jsonb" || GIN_ELEMENT_TYPES.include?(array_elem(type))
 
@@ -4653,7 +4691,7 @@ def record_max(cap, k) = [(cap - [12, 12 + 16 * k].max) / 2, 0].max
 # bitmap + dense untagged slots; variable regions are kind + a u16 end-offset value directory + the
 # values' leaf bytes (NULL = a zero-length span). v52 adds the other region kinds (encode_leaf_region).
 STORAGE_WIDTH = { "i16" => 2, "i32" => 4, "i64" => 8, "boolean" => 1, "uuid" => 16,
-                  "timestamp" => 8, "timestamptz" => 8, "date" => 4, "interval" => 16,
+                  "timestamp" => 8, "timestamptz" => 8, "time" => 8, "date" => 4, "interval" => 16,
                   "f64" => 8, "f32" => 4 }.freeze
 def fixed_width(col) = col[:type].is_a?(String) ? (STORAGE_WIDTH[col[:type]] || fixed_decimal_width(col)) : nil
 
@@ -4715,9 +4753,9 @@ end
 # leading run of its key is elided; a fixed-key table tree stores its key length once; an offset
 # column's region may be base plus offsets (kind 1); an integer-array column's may be packed (kind 4).
 STRING_TYPES = %w[text bpchar bytea json].freeze
-KEY_DERIVABLE_TYPES = %w[i16 i32 i64 date timestamp timestamptz boolean uuid].freeze
+KEY_DERIVABLE_TYPES = %w[i16 i32 i64 date time timestamp timestamptz boolean uuid].freeze
 FIXED_KEY_TYPES = (KEY_DERIVABLE_TYPES + %w[f32 f64 interval]).freeze
-OFFSET_TYPES = %w[i16 i32 i64 date timestamp timestamptz].freeze
+OFFSET_TYPES = %w[i16 i32 i64 date time timestamp timestamptz].freeze
 PACKED_ARRAY_WIDTH = { "i16[]" => 2, "i32[]" => 4, "i64[]" => 8 }.freeze
 TAG_INLINE_BARE = 0x05
 LEAF_FIXED_KEY = 1
@@ -6096,6 +6134,16 @@ def malformed_fixture_image(fx)
 
     image[leaf * ps + at + 6, 2] = u16(0xFFFF)
     refresh_body_crc(image, ps, leaf)
+  when :time_value
+    # Row 2's v (12:34:56) is now 24:00:00.000001, a valid int body but no time (v66).
+    leaf = roots["t"]
+    pattern = encode_int(8, 45_296_000_000)
+    payload = image.byteslice(leaf * ps, ps)
+    at = payload.index(pattern)
+    raise "time pattern not unique" unless at && payload.index(pattern, at + 1).nil?
+
+    image[leaf * ps + at, 8] = encode_int(8, 86_400_000_001)
+    refresh_body_crc(image, ps, leaf)
   when :overflow_cycle
     # The first overflow page of a multi-page chain now links back to itself.
     first = (2...image.bytesize / ps).find do |i|
@@ -7360,7 +7408,11 @@ def decode_value(type, buf, pos, fetch = nil)
     [vb.unpack1("g"), pos]
   else
     vb, pos = take(buf, pos, WIDTH.fetch(type))
-    [decode_int(WIDTH.fetch(type), vb), pos]
+    v = decode_int(WIDTH.fetch(type), vb)
+    # A time outside 0 ..= 24:00:00 is no time at all (v66, ../design/time.md §5).
+    raise "time value out of range: #{v}" if type == "time" && !(0..86_400_000_000).cover?(v)
+
+    [v, pos]
   end
 end
 

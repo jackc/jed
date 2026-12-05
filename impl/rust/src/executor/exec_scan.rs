@@ -1752,6 +1752,7 @@ impl Engine {
                         | ScalarType::Float32
                         | ScalarType::Float64
                         | ScalarType::Date
+                        | ScalarType::Time
                 )
             )
         }) {

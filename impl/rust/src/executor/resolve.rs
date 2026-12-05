@@ -139,7 +139,10 @@ fn resolve_arith(
         let (lit, other) = if lit_is_lhs { (lhs, rhs) } else { (rhs, lhs) };
         if !is_adaptable_operand(other) {
             let (ro, ot) = resolve(scope, other, None, agg, params)?;
-            if matches!(ot, ResolvedType::Timestamp | ResolvedType::Timestamptz) {
+            if matches!(
+                ot,
+                ResolvedType::Timestamp | ResolvedType::Timestamptz | ResolvedType::Time
+            ) {
                 let (rlit, lit_t) = resolve(scope, lit, Some(ScalarType::Interval), agg, params)?;
                 pre = Some(if lit_is_lhs {
                     (rlit, lit_t, ro, ot)
@@ -181,6 +184,26 @@ fn resolve_arith(
         // rules below: a `date ± interval` pair has an interval operand, which would otherwise
         // make `temporal_arith_result` report a 42804 (date is not one of its temporal types).
         // Any other arithmetic combination involving a date is a 42804 from `date_arith_result`.
+        // Time arithmetic (spec/design/time.md §6): time − time → interval, time ± interval /
+        // interval + time → time, date + time / time + date → timestamp. Checked before the date
+        // rule (a `date + time` pair has a date operand). Any other combination is a 42804.
+        if matches!(lt, ResolvedType::Time) || matches!(rt, ResolvedType::Time) {
+            let result = time_arith_result(op, &lt, &rt)?;
+            let aop = if matches!(op, BinaryOp::Add) {
+                ArithOp::Add
+            } else {
+                ArithOp::Sub
+            };
+            return Ok((
+                RExpr::Arith {
+                    op: aop,
+                    lhs: Box::new(rl),
+                    rhs: Box::new(rr),
+                    result,
+                },
+                resolved_type_of(result),
+            ));
+        }
         if matches!(lt, ResolvedType::Date) || matches!(rt, ResolvedType::Date) {
             let result = date_arith_result(op, &lt, &rt)?;
             let aop = if matches!(op, BinaryOp::Add) {
@@ -2243,6 +2266,8 @@ pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
         // A date sibling offers its type so a string literal parses as a date.
         ResolvedType::Date => Some(ScalarType::Date),
+        // A time sibling offers its type so a string literal parses as a time (time.md §5).
+        ResolvedType::Time => Some(ScalarType::Time),
         // An interval sibling offers its type so a string literal parses as an interval.
         ResolvedType::Interval => Some(ScalarType::Interval),
         // A float sibling offers its width so an integer/decimal literal ADAPTS to a float
@@ -2333,6 +2358,27 @@ pub(crate) fn date_arith_result(
     Ok(st)
 }
 
+/// The result type of a `time` arithmetic operator (spec/design/time.md §6). A bare NULL partner
+/// takes the type PostgreSQL's unknown-literal resolution picks: `time + NULL` / `NULL + time` is
+/// `time ± interval` (→ time), `time − NULL` / `NULL − time` is `time − time` (→ interval).
+pub(crate) fn time_arith_result(
+    op: BinaryOp,
+    lt: &ResolvedType,
+    rt: &ResolvedType,
+) -> Result<ScalarType> {
+    use BinaryOp::{Add, Sub};
+    use ResolvedType as R;
+    let st = match (op, lt, rt) {
+        (Sub, R::Time, R::Time | R::Null) | (Sub, R::Null, R::Time) => ScalarType::Interval,
+        (Add, R::Time, R::Interval | R::Null)
+        | (Add, R::Interval | R::Null, R::Time)
+        | (Sub, R::Time, R::Interval) => ScalarType::Time,
+        (Add, R::Date, R::Time) | (Add, R::Time, R::Date) => ScalarType::Timestamp,
+        _ => return Err(type_error("unsupported operand types for time arithmetic")),
+    };
+    Ok(st)
+}
+
 /// The result type of an interval `×÷` number (spec/design/interval.md §5): `interval * number`,
 /// `number * interval` (commute), `interval / number` → interval. `None` when no interval is
 /// involved (or the op is not `*`/`/`). A NULL operand counts as a numeric partner (propagates).
@@ -2382,6 +2428,7 @@ pub(crate) fn require_numeric_operand(ty: &ResolvedType) -> Result<()> {
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
+        | ResolvedType::Time
         | ResolvedType::Interval
         | ResolvedType::Float(_)
         | ResolvedType::Json
@@ -2521,6 +2568,12 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         (Date, Null) | (Null, Date) => Ok(()),
         (Date, _) | (_, Date) => Err(type_error(
             "cannot compare a date value with a value of a different type",
+        )),
+        // time compares only within its own family (or with a bare NULL), by the µs count
+        // (spec/design/time.md §5). time vs any other family is a 42804.
+        (ResolvedType::Time, ResolvedType::Time | Null) | (Null, ResolvedType::Time) => Ok(()),
+        (ResolvedType::Time, _) | (_, ResolvedType::Time) => Err(type_error(
+            "cannot compare a time value with a value of a different type",
         )),
         // bpchar compares with bpchar (trailing spaces stripped) and with text (the bpchar side
         // promoted to text — compare.toml `promote-to-text`, bpchar.md §5), or a bare NULL. Any

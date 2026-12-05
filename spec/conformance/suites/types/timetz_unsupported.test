@@ -1,0 +1,34 @@
+# time with time zone (timetz) is NOT a jed type — a maintainer decision recorded in
+# spec/design/time.md: every spelling of it in a type position, typed literal or cast is 0A000
+# (feature not supported), not the 42704 of an unknown name, and CURRENT_TIME (which returns timetz)
+# is 0A000 too (expr/local_clock.test). PostgreSQL implements timetz, so this file is CROSS-CORE
+# checked, NOT PostgreSQL-oracle-checked.
+# requires: ddl.create_table, query.select, query.select_no_from, cast.explicit, types.i32, types.time
+
+statement error 0A000
+CREATE TABLE t (id i32 PRIMARY KEY, v time with time zone)
+
+statement error 0A000
+CREATE TABLE t (id i32 PRIMARY KEY, v timetz)
+
+statement error 0A000
+CREATE TABLE t (id i32 PRIMARY KEY, v time(3) with time zone)
+
+statement error 0A000
+SELECT '10:00+02'::timetz
+
+statement error 0A000
+SELECT CAST('10:00+02' AS time with time zone)
+
+statement error 0A000
+SELECT TIME WITH TIME ZONE '10:00+02'
+
+statement error 0A000
+SELECT TIME(2) WITH TIME ZONE '10:00+02'
+
+statement error 0A000
+SELECT timetz '10:00+02'
+
+# time without time zone is time
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v time without time zone)

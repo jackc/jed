@@ -2305,3 +2305,79 @@ reason = "Follows from the previous record's divergence: jed's upsert inferred t
 file = "joins/safe_conjunct_proofs.test"
 sql = "SELECT g.n FROM (SELECT iv, count(*) AS n FROM a GROUP BY iv) g WHERE CAST(g.iv AS text) = '1 day' ORDER BY g.n"
 reason = "jed moves a conjunct below a grouping only when it gives every member of a group one answer (planner.md §3.2); the interval render is preserves_equality = false ('1 day' = '24 hours' render differently), so it stays above the grouping and judges the group's first-seen value ('1 day', a group of 2). PostgreSQL pushes the qual below the GROUP BY regardless, filtering the input to the '1 day' row alone (a group of 1)."
+
+# --- time (spec/design/time.md) -------------------------------------------------------------------
+[[override]]
+file = "types/time.test"
+sql = "SELECT TIME '01:02:03.1234565', TIME '01:02:03.1234564', TIME '23:59:59.9999995'"
+reason = "jed: sub-µs time fractions round half-away from zero (engine-wide rounding, decimal.md §3; the timestamp rule — time.md §2) → .123457. PostgreSQL reads the fraction through a double and rint()s it → .123456. A documented divergence, as for timestamp."
+
+[[override]]
+file = "types/time.test"
+sql = "SELECT TIME '10:00' = TIMESTAMP '2024-01-01 10:00'"
+reason = "jed: time is a strict island (time.md §5) — a comparison with any other family is the 42804 datatype mismatch jed reports for every cross-family compare. PostgreSQL has no time = timestamp operator either and reports 42883 (operator does not exist)."
+
+[[override]]
+file = "types/time.test"
+sql = "SELECT v FROM t WHERE v = 1"
+reason = "jed: time is a strict island (time.md §5) — time = integer is jed's cross-family 42804. PostgreSQL reports 42883 (operator does not exist)."
+
+[[override]]
+file = "types/time.test"
+sql = "SELECT TIME '10:00' < INTERVAL '10 hours'"
+reason = "jed: no implicit datetime casts (timezones.md §9.1, time.md §9) — time < interval is 42804. PostgreSQL implicitly casts the time to interval and compares the spans (false). Write t::interval."
+
+[[override]]
+file = "types/time.test"
+sql = "INSERT INTO t VALUES (9, TIMESTAMP '2024-01-01 10:00')"
+reason = "jed: assignment never converts across datetime families (time.md §7: timestamp → time is explicit) — 42804. PostgreSQL applies its timestamp → time assignment cast and stores 10:00:00. Write ts::time."
+
+[[override]]
+file = "expr/time_arithmetic.test"
+sql = "SELECT TIME '10:00' + TIME '01:00'"
+reason = "jed: time + time has no meaning and no implicit cast (time.md §6) — 42804, jed's arithmetic type error. PostgreSQL finds two candidates through its implicit time → interval cast (time + interval and interval + time) and reports 42725 (operator is not unique)."
+
+[[override]]
+file = "expr/time_arithmetic.test"
+sql = "SELECT TIME '10:00' * 2"
+reason = "jed: no implicit datetime casts (time.md §9) — time * integer is 42804. PostgreSQL implicitly casts the time to interval and returns the interval 20:00:00. Write t::interval * 2."
+
+[[override]]
+file = "expr/time_arithmetic.test"
+sql = "SELECT INTERVAL '1 hour' - TIME '10:00'"
+reason = "jed: no implicit datetime casts (time.md §9) — interval − time is 42804. PostgreSQL implicitly casts the time to interval and returns the interval -09:00:00. Write iv - t::interval."
+
+[[override]]
+file = "expr/time_arithmetic.test"
+sql = "SELECT TIMESTAMP '2024-01-15 00:00' + TIME '01:00'"
+reason = "jed: no implicit datetime casts (time.md §9) — timestamp + time is 42804. PostgreSQL implicitly casts the time to interval and shifts the timestamp by an hour. Write ts + t::interval (or date + time)."
+
+[[override]]
+file = "expr/time_arithmetic.test"
+sql = "SELECT DATE '2024-01-15' - TIME '01:00'"
+reason = "jed: no implicit datetime casts (time.md §9) — date − time is 42804. PostgreSQL implicitly casts the time to interval and returns the timestamp 2024-01-14 23:00:00. Write d - t::interval."
+
+[[override]]
+file = "expr/time_arithmetic.test"
+sql = "SELECT TIME '10:00' + 1"
+reason = "jed: time + integer is jed's arithmetic type error 42804. PostgreSQL has no such operator and reports 42883."
+
+[[override]]
+file = "cast/time_casts.test"
+sql = "SELECT DATE '2024-01-15'::time"
+reason = "jed: a forbidden cast pair is 42804 (jed's datatype-mismatch code for every forbidden cast, types.md §5). PostgreSQL has no date → time cast and reports 42846 (cannot coerce)."
+
+[[override]]
+file = "cast/time_casts.test"
+sql = "SELECT TIME '10:00'::date"
+reason = "jed: a forbidden cast pair is 42804 (types.md §5). PostgreSQL has no time → date cast and reports 42846."
+
+[[override]]
+file = "cast/time_casts.test"
+sql = "SELECT TIME '10:00'::timestamp"
+reason = "jed: a forbidden cast pair is 42804 (types.md §5). PostgreSQL has no time → timestamp cast and reports 42846; date + time builds a timestamp in both."
+
+[[override]]
+file = "cast/time_casts.test"
+sql = "SELECT 3600::time"
+reason = "jed: a forbidden cast pair is 42804 (types.md §5). PostgreSQL has no integer → time cast and reports 42846."

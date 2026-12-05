@@ -1,0 +1,105 @@
+# LOCALTIME / LOCALTIMESTAMP and the clock precision forms (spec/design/functions.md §12, time.md §8):
+# the STATEMENT clock (entropy.md §5) read as a wall clock in the SESSION zone — LOCALTIMESTAMP the
+# whole wall clock as timestamp, LOCALTIME its time of day as time — one timezone cost unit, STABLE.
+# CURRENT_TIMESTAMP(p) / LOCALTIMESTAMP(p) / LOCALTIME(p) are a cast of the clock call to
+# timestamptz(p) / timestamp(p) / time(p) (rounded half up). The parser desugars the bare keywords to
+# the localtime() / localtimestamp() catalog functions, whose explicit call spellings jed also
+# resolves (PostgreSQL rejects them — the current_date() precedent). CURRENT_TIME returns time with
+# time zone, which jed does not implement: 0A000. The `# clock:` directive pins the statement clock
+# (1721056591872000 µs = 2024-07-15 15:16:31.872 UTC). NOT oracle-imported (PG's wall clock
+# differs); values are exact and byte-identical across Rust/Go/TS.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, dml.insert, query.select, query.select_no_from, types.i32, types.boolean, types.time, types.timestamp, types.timestamptz, types.timestamp_precision, func.now, func.local_clock, cast.explicit, session.timezone, resource.cost_metering
+
+# load-timezone: Asia/Kolkata
+
+# --- the bare keywords: one STABLE node (operator_eval + timezone) -----------------------------
+# clock: 1721056591872000
+# types: time
+# names: localtime
+# cost: 3
+query T nosort
+SELECT localtime
+----
+15:16:31.872
+
+# clock: 1721056591872000
+# types: timestamp
+# names: localtimestamp
+# cost: 3
+query T nosort
+SELECT localtimestamp
+----
+2024-07-15 15:16:31.872
+
+# the explicit call spellings resolve too (PostgreSQL rejects them — jed-lenient)
+# clock: 1721056591872000
+query TT nosort
+SELECT localtime(), localtimestamp()
+----
+15:16:31.872
+2024-07-15 15:16:31.872
+
+# --- the session zone moves the wall clock ----------------------------------------------------
+# timezone: Asia/Kolkata
+# clock: 1721056591872000
+query TT nosort
+SELECT localtime, localtimestamp
+----
+20:46:31.872
+2024-07-15 20:46:31.872
+
+# timezone: Asia/Kolkata
+# clock: 1721056591872000
+query B nosort
+SELECT localtimestamp = now()::timestamp AND localtime = now()::time
+----
+true
+
+# --- STABLE: the statement clock is read once, even under an advancing clock -----------------
+# clock_advance: 1721056591872000,1000000
+query B nosort
+SELECT localtime = localtime AND localtimestamp = localtimestamp
+----
+true
+
+# --- the precision forms round half up -------------------------------------------------------
+# clock: 1721056591872500
+# types: timestamptz,timestamp,time
+query TTT nosort
+SELECT current_timestamp(2), localtimestamp(0), localtime(3)
+----
+2024-07-15 15:16:31.87+00
+2024-07-15 15:16:32
+15:16:31.873
+
+# clock: 1721056591872500
+query TTT nosort
+SELECT current_timestamp(6), localtimestamp(6), localtime(6)
+----
+2024-07-15 15:16:31.8725+00
+2024-07-15 15:16:31.8725
+15:16:31.8725
+
+# --- composes as a time value ----------------------------------------------------------------
+# clock: 1721056591872000
+query T nosort
+SELECT localtime + INTERVAL '9 hours'
+----
+00:16:31.872
+
+# --- CURRENT_TIME returns time with time zone: not implemented -------------------------------
+statement error 0A000
+SELECT current_time
+
+statement error 0A000
+SELECT current_time(2)
+
+# --- un-indexable (42P17), like every clock reader --------------------------------------------
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, v time)
+
+statement error 42P17
+CREATE INDEX bad_lt ON t ((v - localtime))
+
+statement error 42P17
+CREATE INDEX bad_lts ON t ((localtimestamp(0)))

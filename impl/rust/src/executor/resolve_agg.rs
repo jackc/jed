@@ -353,6 +353,7 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
         | RExpr::ConstJsonPath(_)
         | RExpr::ConstTimestamp(_)
         | RExpr::ConstTimestamptz(_)
+        | RExpr::ConstTime(_)
         | RExpr::ConstDate(_)
         | RExpr::ConstInterval(_)
         | RExpr::ConstArray(_)
@@ -551,6 +552,7 @@ pub(crate) fn arg_family(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Timestamp => Some("timestamp"),
         ResolvedType::Timestamptz => Some("timestamptz"),
         ResolvedType::Date => Some("date"),
+        ResolvedType::Time => Some("time"),
         ResolvedType::Interval => Some("interval"),
         ResolvedType::Json => Some("json"),
         ResolvedType::JsonPath => Some("jsonpath"),
@@ -742,6 +744,7 @@ pub(crate) fn family_param_type(family: &str) -> Option<ScalarType> {
         "bytea" => ScalarType::Bytea,
         "uuid" => ScalarType::Uuid,
         "date" => ScalarType::Date,
+        "time" => ScalarType::Time,
         "timestamp" => ScalarType::Timestamp,
         "timestamptz" => ScalarType::Timestamptz,
         "interval" => ScalarType::Interval,
@@ -802,6 +805,9 @@ pub(crate) fn scalar_func_id(name: &str) -> ScalarFunc {
         "make_timestamp" => ScalarFunc::MakeTimestamp,
         "make_timestamptz" => ScalarFunc::MakeTimestamptz,
         "make_date" => ScalarFunc::MakeDate,
+        "make_time" => ScalarFunc::MakeTime,
+        "localtime" => ScalarFunc::LocalTime,
+        "localtimestamp" => ScalarFunc::LocalTimestamp,
         "current_date" => ScalarFunc::CurrentDate,
         "date_part" => ScalarFunc::DatePart,
         // data-type formatting (formatting.md); to_char's int8 overload is refined by its
@@ -938,6 +944,7 @@ pub(crate) fn resolved_to_scalar(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Timestamp => ScalarType::Timestamp,
         ResolvedType::Timestamptz => ScalarType::Timestamptz,
         ResolvedType::Date => ScalarType::Date,
+        ResolvedType::Time => ScalarType::Time,
         ResolvedType::Interval => ScalarType::Interval,
         ResolvedType::Composite(_)
         | ResolvedType::Array(_)
@@ -1189,6 +1196,7 @@ pub(crate) fn elem_scalar_hint(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Timestamp => Some(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
         ResolvedType::Date => Some(ScalarType::Date),
+        ResolvedType::Time => Some(ScalarType::Time),
         ResolvedType::Interval => Some(ScalarType::Interval),
         ResolvedType::Json => Some(ScalarType::Json),
         ResolvedType::JsonPath => Some(ScalarType::JsonPath),

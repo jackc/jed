@@ -70,6 +70,10 @@ pub enum ScalarType {
     /// type code 23) whose trailing spaces are insignificant to comparison, hashing and keys. The
     /// `char(n)` length lives in the column's `varchar_len`, as `varchar(n)`'s does.
     Bpchar,
+    /// A time of day — i64 microseconds since midnight, `0 ..= 24:00:00` (spec/design/time.md). A
+    /// `timestamp` for every byte rule (on-disk type code 24, the 8-byte body, the precision typmod
+    /// slot, the i64 key encoding), but its own family.
+    Time,
 }
 
 impl ScalarType {
@@ -94,6 +98,7 @@ impl ScalarType {
             ScalarType::Jsonb => "jsonb",
             ScalarType::JsonPath => "jsonpath",
             ScalarType::Bpchar => "bpchar",
+            ScalarType::Time => "time",
         }
     }
 
@@ -119,6 +124,7 @@ impl ScalarType {
             ScalarType::Date => "date_ops",
             ScalarType::Jsonb => "jsonb_ops",
             ScalarType::Bpchar => "bpchar_ops",
+            ScalarType::Time => "time_ops",
             ScalarType::Json | ScalarType::JsonPath => return None,
         })
     }
@@ -160,6 +166,9 @@ impl ScalarType {
             // spellings are type-grammar keywords the parser turns into `bpchar` with a length, so
             // a quoted "char" reaches here as an unknown name.
             "bpchar" => Some(ScalarType::Bpchar),
+            // The time-of-day type (time.md). `time with time zone` / `timetz` are not implemented
+            // (a maintainer decision) — the type-name resolver reports them 0A000.
+            "time" | "time without time zone" => Some(ScalarType::Time),
             _ => None,
         }
     }
@@ -221,6 +230,11 @@ impl ScalarType {
         matches!(self, ScalarType::Date)
     }
 
+    /// Whether this is the `time` (time of day) type.
+    pub fn is_time(self) -> bool {
+        matches!(self, ScalarType::Time)
+    }
+
     /// Whether this is the verbatim-text `json` type.
     pub fn is_json(self) -> bool {
         matches!(self, ScalarType::Json)
@@ -255,6 +269,7 @@ impl ScalarType {
                 | ScalarType::Float32
                 | ScalarType::Float64
                 | ScalarType::Date
+                | ScalarType::Time
         )
     }
 
@@ -296,7 +311,10 @@ impl ScalarType {
             ScalarType::Bool => 1,
             ScalarType::Int16 => 2,
             ScalarType::Int32 => 4,
-            ScalarType::Int64 | ScalarType::Timestamp | ScalarType::Timestamptz => 8,
+            ScalarType::Int64
+            | ScalarType::Timestamp
+            | ScalarType::Timestamptz
+            | ScalarType::Time => 8,
             ScalarType::Uuid => 16,
             // `date` is a fixed-width 4-byte i32 day count (reuses the i32 codec — it is a
             // key this slice, like timestamp; spec/design/date.md).
@@ -357,6 +375,7 @@ impl ScalarType {
             | ScalarType::Float32
             | ScalarType::Float64
             | ScalarType::Date
+            | ScalarType::Time
             | ScalarType::Json
             | ScalarType::Jsonb
             | ScalarType::JsonPath => {
@@ -385,6 +404,7 @@ impl ScalarType {
             | ScalarType::Float32
             | ScalarType::Float64
             | ScalarType::Date
+            | ScalarType::Time
             | ScalarType::Json
             | ScalarType::Jsonb
             | ScalarType::JsonPath => {
@@ -418,6 +438,7 @@ impl ScalarType {
             | ScalarType::Timestamptz
             | ScalarType::Interval
             | ScalarType::Date
+            | ScalarType::Time
             | ScalarType::Json
             | ScalarType::Jsonb
             | ScalarType::JsonPath => {
@@ -434,7 +455,7 @@ impl ScalarType {
     }
 
     /// All types, for exhaustive iteration in tests.
-    pub fn all() -> [ScalarType; 18] {
+    pub fn all() -> [ScalarType; 19] {
         [
             ScalarType::Int16,
             ScalarType::Int32,
@@ -454,6 +475,7 @@ impl ScalarType {
             ScalarType::Jsonb,
             ScalarType::JsonPath,
             ScalarType::Bpchar,
+            ScalarType::Time,
         ]
     }
 }
@@ -704,6 +726,9 @@ impl Type {
     }
     pub fn is_date(&self) -> bool {
         matches!(self, Type::Scalar(s) if s.is_date())
+    }
+    pub fn is_time(&self) -> bool {
+        matches!(self, Type::Scalar(s) if s.is_time())
     }
     pub fn is_interval(&self) -> bool {
         matches!(self, Type::Scalar(s) if s.is_interval())

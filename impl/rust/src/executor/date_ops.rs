@@ -123,6 +123,36 @@ pub(crate) fn eval_date_convert(
                 .ok_or_else(crate::timestamp::zone_shift_out_of_range)?;
             Ok(Value::Timestamptz(instant))
         }
+        // text -> time (time.md §7): the literal's parse_time per row (22007/22008). Zone-free.
+        (Value::Text(s), ScalarType::Time) => Ok(Value::Time(crate::time::parse_time(&s)?)),
+        // timestamp -> time: the wall clock's time of day; ±infinity is NULL (PG timestamp_time).
+        (Value::Timestamp(mc), ScalarType::Time) => Ok(if is_inf(mc) {
+            Value::Null
+        } else {
+            Value::Time(crate::time::time_of_day(mc))
+        }),
+        // timestamptz -> time: the session-zone wall clock's time of day; ±infinity is NULL.
+        (Value::Timestamptz(mc), ScalarType::Time) => {
+            if is_inf(mc) {
+                return Ok(Value::Null);
+            }
+            let zr = env.exec.session.time_zone.clone();
+            m.charge(COSTS.timezone);
+            m.guard()?;
+            let local = crate::timezone::instant_to_local_micros(&zr, mc)
+                .ok_or_else(crate::timestamp::zone_shift_out_of_range)?;
+            Ok(Value::Time(crate::time::time_of_day(local)))
+        }
+        // interval -> time: the micros field modulo a day (floor); months and days ignored.
+        (Value::Interval(iv), ScalarType::Time) => Ok(Value::Time(
+            iv.micros.rem_euclid(crate::time::MICROS_PER_DAY),
+        )),
+        // time -> interval: the span since midnight.
+        (Value::Time(t), ScalarType::Interval) => Ok(Value::Interval(Interval {
+            months: 0,
+            days: 0,
+            micros: t,
+        })),
         _ => unreachable!(
             "resolver restricts DateConvert to cross-family datetime casts and text → datetime"
         ),
@@ -240,4 +270,46 @@ pub(crate) fn eval_date_arith(
         return Err(dt_oflow("date out of range"));
     }
     Ok(Value::Date(days))
+}
+
+/// Evaluate a `time` arithmetic node (spec/design/time.md §6): `time − time → interval` (the µs
+/// difference, months and days zero), `time ± interval` / `interval + time → time` (the interval's
+/// µs part only, wrapped into one day by a floor modulo — its months and days are ignored, as
+/// PostgreSQL's `time_pl_interval`), and `date + time` / `time + date → timestamp` (the date's
+/// midnight plus the time of day; a ±infinity date stays ±infinity; a result past the timestamp
+/// range traps `22008`). The resolver guarantees a Time operand is present and settled `result`.
+pub(crate) fn eval_time_arith(
+    op: ArithOp,
+    a: Value,
+    b: Value,
+    result: ScalarType,
+) -> Result<Value> {
+    use crate::time::{time_add_micros, time_sub_micros};
+    match (a, b) {
+        (Value::Time(x), Value::Time(y)) => Ok(Value::Interval(crate::interval::Interval {
+            months: 0,
+            days: 0,
+            micros: x - y,
+        })),
+        (Value::Time(t), Value::Interval(iv)) | (Value::Interval(iv), Value::Time(t)) => {
+            debug_assert!(result.is_time());
+            if matches!(op, ArithOp::Sub) {
+                Ok(Value::Time(time_sub_micros(t, iv.micros)))
+            } else {
+                Ok(Value::Time(time_add_micros(t, iv.micros)))
+            }
+        }
+        (Value::Date(d), Value::Time(t)) | (Value::Time(t), Value::Date(d)) => {
+            let mid = date_midnight_micros(d)?;
+            let iv = crate::interval::Interval {
+                months: 0,
+                days: 0,
+                micros: t,
+            };
+            Ok(Value::Timestamp(crate::interval::ts_shift(
+                mid, &iv, false,
+            )?))
+        }
+        _ => unreachable!("resolver guarantees a time arithmetic pair"),
+    }
 }

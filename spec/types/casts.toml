@@ -929,3 +929,59 @@ to = "jsonpath"
 mode = "explicit"
 on_overflow = "trap"
 overflow_error = "42601"
+
+# --- time (../design/time.md §7) ----------------------------------------------------------------
+# The time-of-day type's casts, all EXPLICIT. text / bpchar -> time run the time parse per row
+# (22007 malformed / 22008 out of range); STABLE like PostgreSQL's time_in (it admits `now`), so an
+# index expression containing one is 42P17. time -> text / bpchar render HH:MM:SS[.ffffff]
+# (immutable, never traps). timestamp -> time takes the wall clock's time of day (±infinity -> NULL,
+# PostgreSQL's timestamp_time); timestamptz -> time does so in the SESSION zone (stable, one timezone
+# unit). interval -> time keeps the micros field modulo a day (floor modulo; months and days ignored);
+# time -> interval is the span since midnight. PostgreSQL makes timestamp/timestamptz/interval ->
+# time ASSIGNMENT casts and time -> interval IMPLICIT; jed keeps every cross-family datetime cast
+# explicit (time.md §9). date <-> time and every other pair are forbidden (42804).
+[[cast]]
+from = "text"
+to = "time"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22008"
+
+[[cast]]
+from = "bpchar"
+to = "time"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22008"
+
+[[cast]]
+from = "time"
+to = "text"
+mode = "explicit"
+traps = false
+preserves_equality = true
+
+[[cast]]
+from = "time"
+to = "bpchar"
+mode = "explicit"
+
+[[cast]]
+from = "timestamp"
+to = "time"
+mode = "explicit"
+
+[[cast]]
+from = "timestamptz"
+to = "time"
+mode = "explicit"
+
+[[cast]]
+from = "interval"
+to = "time"
+mode = "explicit"
+
+[[cast]]
+from = "time"
+to = "interval"
+mode = "explicit"

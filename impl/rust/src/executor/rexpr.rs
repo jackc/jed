@@ -38,6 +38,9 @@ pub(crate) enum ResolvedType {
     /// The `date` family (calendar date). A strict island — compares only with itself (by the
     /// i32 day count); no implicit cast to `timestamp` this slice (spec/design/date.md §4).
     Date,
+    /// The `time` family (time of day, spec/design/time.md). A strict island — compares only with
+    /// itself; no implicit `time → interval` (time.md §9).
+    Time,
     /// The float family, carrying its width (spec/design/float.md §2). The two widths form a
     /// promotion tower: `f32 → f64` is the one implicit float cast; mixed-width arithmetic
     /// and comparison promote to `f64` first. A strict island — no implicit int/decimal ↔ float.
@@ -120,6 +123,7 @@ impl ResolvedType {
             ResolvedType::Timestamptz => "timestamptz".to_string(),
             ResolvedType::Interval => "interval".to_string(),
             ResolvedType::Date => "date".to_string(),
+            ResolvedType::Time => "time".to_string(),
             ResolvedType::Float(st) => st.canonical_name().to_string(),
             ResolvedType::Null => "unknown".to_string(),
             ResolvedType::Composite(c) => c.name.clone().unwrap_or_else(|| "record".to_string()),
@@ -178,6 +182,7 @@ impl ResolvedType {
             ResolvedType::Timestamptz => col_ty.is_timestamptz(),
             ResolvedType::Interval => col_ty.is_interval(),
             ResolvedType::Date => col_ty.is_date(),
+            ResolvedType::Time => col_ty.is_time(),
             // A float assigns to a float column of equal-or-wider width: f32 → f32/f64
             // (the implicit widening cast), f64 → f64 only (f64 → f32 is explicit).
             // store_value enforces the same rule per row (spec/types/casts.toml).
@@ -197,6 +202,7 @@ pub(crate) fn string_literal_adapts_to(col_ty: ScalarType) -> bool {
         || col_ty.is_timestamptz()
         || col_ty.is_interval()
         || col_ty.is_date()
+        || col_ty.is_time()
 }
 
 /// Render a projection's resolved types as their canonical names for the public `Outcome::Query`
@@ -380,6 +386,14 @@ pub(crate) enum ScalarFunc {
     /// make_date(year, month, day) → date — the MakeTimestamp sibling (functions.md §11); a
     /// negative year is BC, year zero / bad fields trap 22008.
     MakeDate,
+    /// make_time(hour, min, sec) → time (spec/design/time.md §8): PG's `float_time_overflows`
+    /// checks, 22008 past them.
+    MakeTime,
+    /// localtime() → time / localtimestamp() → timestamp (LOCALTIME / LOCALTIMESTAMP desugar —
+    /// functions.md §12, time.md §8): the statement clock as a session-zone wall clock. STABLE;
+    /// one timezone unit beyond operator_eval.
+    LocalTime,
+    LocalTimestamp,
     /// CURRENT_DATE (parser-desugared, also callable — functions.md §12, date.md §6): the
     /// statement clock's day in the session zone — the 'today' literal as a function. STABLE;
     /// charges one timezone unit beyond operator_eval.
@@ -884,6 +898,8 @@ pub(crate) enum RExpr {
     ConstTimestamptz(i64),
     /// A parsed `date` literal: the i32 day count since 1970-01-01 (spec/design/date.md).
     ConstDate(i32),
+    /// A parsed `time` literal: µs since midnight (spec/design/time.md).
+    ConstTime(i64),
     /// A parsed `interval` literal: the three-field span (spec/design/interval.md).
     ConstInterval(Interval),
     ConstNull,

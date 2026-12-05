@@ -324,6 +324,8 @@ pub enum ExtractSrc {
     },
     Date(i32),
     Interval(Interval),
+    /// A `time` (µs since midnight — spec/design/time.md §8).
+    Time(i64),
 }
 
 /// Split wall-clock micros into the Julian Day number of its date (PG's `date2j`) and the
@@ -395,12 +397,14 @@ pub fn extract_part(field: &str, src: ExtractSrc) -> Result<ExtractOut> {
         ExtractSrc::Timestamptz { .. } => timestamp_type_name(true),
         ExtractSrc::Date(_) => "date",
         ExtractSrc::Interval(_) => "interval",
+        ExtractSrc::Time(_) => "time without time zone",
     };
     let unit = match decode_field(&name) {
         FieldName::Unit(u) => u,
         // A reserved word other than `epoch` is unsupported for the date/time types but
         // unrecognized for an interval — PostgreSQL's interval_part_common checks only epoch.
-        FieldName::Reserved if !matches!(src, ExtractSrc::Interval(_)) => {
+        // `time` likewise (PG's time_part_common).
+        FieldName::Reserved if !matches!(src, ExtractSrc::Interval(_) | ExtractSrc::Time(_)) => {
             return Err(not_supported(&name, type_name));
         }
         _ => return Err(not_recognized(&name, type_name)),
@@ -414,6 +418,7 @@ pub fn extract_part(field: &str, src: ExtractSrc) -> Result<ExtractOut> {
         } => extract_datetime(unit, &name, local, Some((instant, offset_secs))),
         ExtractSrc::Date(days) => extract_date(unit, &name, days),
         ExtractSrc::Interval(iv) => extract_interval(unit, &name, iv).map(ExtractOut::Value),
+        ExtractSrc::Time(t) => extract_time(unit, &name, t).map(ExtractOut::Value),
     }
 }
 
@@ -521,6 +526,23 @@ fn extract_date(unit: &str, name: &str, days: i32) -> Result<ExtractOut> {
         _ => return Err(not_supported(name, "date")),
     };
     Ok(ExtractOut::Value(v))
+}
+
+/// `EXTRACT(field FROM time)` (spec/design/time.md §8) — PostgreSQL's `time_part_common`: the
+/// time-of-day fields and `epoch` (seconds since midnight, scale 6); `hour` of `24:00:00` is 24.
+/// Every other recognized unit is `0A000`.
+fn extract_time(unit: &str, name: &str, t: i64) -> Result<Decimal> {
+    let sec_us = t % MICROS_PER_MIN;
+    let v = match unit {
+        "microseconds" => decimal_scaled(sec_us, 0),
+        "milliseconds" => decimal_scaled(sec_us, 3),
+        "second" => decimal_scaled(sec_us, 6),
+        "minute" => Decimal::from_i64((t / MICROS_PER_MIN) % 60),
+        "hour" => Decimal::from_i64(t / MICROS_PER_HOUR),
+        "epoch" => decimal_scaled(t, 6),
+        _ => return Err(not_supported(name, "time without time zone")),
+    };
+    Ok(v)
 }
 
 /// `EXTRACT(field FROM interval)` (spec/design/timezones.md §9.2). The interval's months/days/micros

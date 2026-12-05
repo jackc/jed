@@ -323,6 +323,7 @@ fn statistics_interpolates(ty: &Type) -> bool {
                 | ScalarType::Int32
                 | ScalarType::Int64
                 | ScalarType::Date
+                | ScalarType::Time
                 | ScalarType::Timestamp
                 | ScalarType::Timestamptz
                 | ScalarType::Decimal
@@ -335,7 +336,9 @@ fn statistics_interpolates(ty: &Type) -> bool {
 fn statistics_bucket_offset(lo: &Value, v: &Value, hi: &Value) -> Option<i64> {
     fn position(value: &Value) -> Option<i64> {
         match value {
-            Value::Int(v) | Value::Timestamp(v) | Value::Timestamptz(v) => Some(*v),
+            Value::Int(v) | Value::Timestamp(v) | Value::Timestamptz(v) | Value::Time(v) => {
+                Some(*v)
+            }
             Value::Date(v) => Some(i64::from(*v)),
             _ => None,
         }
@@ -810,6 +813,7 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
                     | (ScalarType::Timestamp, Value::Timestamp(_))
                     | (ScalarType::Timestamptz, Value::Timestamptz(_))
                     | (ScalarType::Date, Value::Date(_))
+                    | (ScalarType::Time, Value::Time(_))
                     | (ScalarType::Interval, Value::Interval(_))
                     | (ScalarType::Float32, Value::Float32(_))
                     | (ScalarType::Float64, Value::Float64(_))
@@ -927,6 +931,7 @@ fn statistics_bound_value(src: &BoundSrc, ty: ScalarType) -> Option<Value> {
         BoundSrc::Timestamp(value) if ty == ScalarType::Timestamptz => Value::Timestamptz(*value),
         BoundSrc::Timestamp(value) => Value::Timestamp(*value),
         BoundSrc::Date(value) => Value::Date(*value),
+        BoundSrc::Time(value) => Value::Time(*value),
         BoundSrc::Text(value) => Value::Text(value.clone()),
         BoundSrc::Bytea(value) => Value::Bytea(value.clone()),
         BoundSrc::Decimal(value) => Value::Decimal(value.clone()),

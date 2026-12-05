@@ -1988,6 +1988,34 @@ fn bpchar_table_db() -> Session {
     db
 }
 
+/// v66 `time` (spec/fileformat/verify.rb TIME_TABLE, spec/design/time.md §5): a time primary key, a
+/// time(3) column, a time(2)[] column, and a composite with time(0) / time fields.
+fn time_table_db() -> Session {
+    let mut db = Database::create(CreateOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(&mut db, "CREATE TYPE span AS (starts time(0), ends time)");
+    run(
+        &mut db,
+        "CREATE TABLE t (k time PRIMARY KEY, a time(3), tags time(2)[])",
+    );
+    run(&mut db, "CREATE TABLE v (id i32 PRIMARY KEY, s span)");
+    run(
+        &mut db,
+        "INSERT INTO t VALUES ('00:00', '12:34:56.1234', '{10:00:00.123,NULL}'), \
+         ('01:02:03.5', NULL, NULL), ('24:00', '23:59:59.9996', '{}')",
+    );
+    run(
+        &mut db,
+        "INSERT INTO v VALUES (1, ROW('09:00:00.5', '10:30')), (2, NULL)",
+    );
+    db
+}
+
 /// v61 wide and signed-scale `numeric(p,s)` (spec/fileformat/verify.rb DECIMAL_WIDE_TABLE): 16-byte
 /// slots at ±(10^38 − 1) and the 2^63/2^64 edges, negative and above-precision scales in slots, a
 /// variable-width numeric(39,2), and signed-scale typmods on a composite field, an array element and
@@ -2766,6 +2794,7 @@ fn write_matches_goldens() {
         ("domain_table.jed", domain_table_db),
         ("array_typmod_table.jed", array_typmod_table_db),
         ("bpchar_table.jed", bpchar_table_db),
+        ("time_table.jed", time_table_db),
         ("nested_composite_table.jed", nested_composite_table_db),
         ("sequence_table.jed", sequence_table_db),
         ("serial_table.jed", serial_table_db),
@@ -2923,6 +2952,8 @@ fn read_goldens_reproduces_rows() {
         ("serial_table.jed", serial_table_db, "t"),
         ("identity_table.jed", identity_table_db, "t"),
         ("view_table.jed", view_table_db, "t"),
+        ("time_table.jed", time_table_db, "t"),
+        ("time_table.jed", time_table_db, "v"),
         ("matview_table.jed", matview_table_db, "mv"),
         ("view_options_table.jed", view_options_table_db, "t"),
         ("tall_tree.jed", tall_tree_db, "t"),
@@ -3213,20 +3244,20 @@ fn patched_bpchar_image(pattern: &[u8], replacement: &[u8]) -> Vec<u8> {
 }
 
 /// A corrupt bpchar entry is `XX001` (format.md v60): a column or composite field whose type code
-/// 23 becomes the unassigned 24 fails the load, and a stored bpchar value that is not UTF-8 fails
+/// 23 becomes the unassigned 25 fails the load, and a stored bpchar value that is not UTF-8 fails
 /// the read, as a text value does.
 #[test]
 fn bpchar_entry_corruption_is_rejected() {
     for (pattern, replacement, what) in [
         (
             &b"\x00\x01b\x17"[..],
-            &b"\x00\x01b\x18"[..],
-            "a column type code 24",
+            &b"\x00\x01b\x19"[..],
+            "a column type code 25",
         ),
         (
             &b"\x00\x01f\x17"[..],
-            &b"\x00\x01f\x18"[..],
-            "a field type code 24",
+            &b"\x00\x01f\x19"[..],
+            "a field type code 25",
         ),
     ] {
         match Database::from_image(&patched_bpchar_image(pattern, replacement), golden_env()) {
@@ -3246,6 +3277,43 @@ fn bpchar_entry_corruption_is_rejected() {
         .unwrap()
         .session(SessionOptions::default());
     assert!(db.query_outcome("SELECT b FROM t", &[]).is_ok());
+}
+
+/// A corrupt time entry is `XX001` (format.md v66): a column whose type code 24 becomes the
+/// unassigned 25, or whose precision typmod becomes 7, fails the load; the unpatched fixture loads.
+#[test]
+fn time_entry_corruption_is_rejected() {
+    // column `a`: name, type code 24, the u8 precision 3.
+    for (pattern, replacement, what) in [
+        (
+            &b"\x00\x01a\x18"[..],
+            &b"\x00\x01a\x19"[..],
+            "a column type code 25",
+        ),
+        (
+            &b"\x00\x01a\x18"[..],
+            &b"\x00\x01a\x18"[..],
+            "the unpatched fixture",
+        ),
+    ] {
+        let mut image = fixture("time_table.jed");
+        let at = image
+            .windows(pattern.len())
+            .position(|bytes| bytes == pattern)
+            .expect("locate the column entry");
+        image[at..at + pattern.len()].copy_from_slice(replacement);
+        let page_start = at / GOLDEN_PAGE_SIZE as usize * GOLDEN_PAGE_SIZE as usize;
+        refresh_test_page_crc(&mut image, page_start);
+        let loaded = Database::from_image(&image, golden_env());
+        if pattern == replacement {
+            assert!(loaded.is_ok(), "{what} loads");
+        } else {
+            match loaded {
+                Ok(_) => panic!("{what} must be rejected"),
+                Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+            }
+        }
+    }
 }
 
 /// A partial GiST index that no exclusion names is legal from v65 (gist.md §5.1), but a partial

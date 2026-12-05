@@ -599,6 +599,9 @@ pub(crate) fn eval_float_func(func: ScalarFunc, x: f64, arg2: Option<&Value>) ->
         | ScalarFunc::MakeTimestamp
         | ScalarFunc::MakeTimestamptz
         | ScalarFunc::MakeDate
+        | ScalarFunc::MakeTime
+        | ScalarFunc::LocalTime
+        | ScalarFunc::LocalTimestamp
         | ScalarFunc::CurrentDate
         | ScalarFunc::DatePart
         | ScalarFunc::ToChar

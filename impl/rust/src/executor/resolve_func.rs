@@ -92,7 +92,11 @@ pub(crate) fn resolve_func_call(
     // make_timestamp / make_timestamptz are its named (un-defaulted) siblings (§11); make_timestamptz
     // is overloaded on arity (a session-zone 6-arg form + an explicit-zone 7-arg form). Their own
     // resolver picks the overload and normalizes named notation.
-    if lname == "make_timestamp" || lname == "make_timestamptz" || lname == "make_date" {
+    if lname == "make_timestamp"
+        || lname == "make_timestamptz"
+        || lname == "make_date"
+        || lname == "make_time"
+    {
         return resolve_make_timestamp(scope, &lname, args, arg_names, star, agg, params);
     }
     // lower/upper are overloaded across TWO families: the range accessors (range → element,
@@ -924,7 +928,7 @@ pub(crate) fn resolve_make_interval(
 /// string to the `text` `timezone` slot); a wrong family in a slot is 42883.
 pub(crate) fn resolve_make_timestamp(
     scope: &Scope,
-    name: &str, // "make_timestamp" | "make_timestamptz" | "make_date" (the exact name)
+    name: &str, // "make_timestamp" | "make_timestamptz" | "make_date" | "make_time"
     args: &[Expr],
     arg_names: Option<&[Option<String>]>,
     star: bool,
@@ -941,7 +945,7 @@ pub(crate) fn resolve_make_timestamp(
     // Pick the overload: the 7-arg explicit-zone form is selected by a 7th positional argument or a
     // named `timezone`; otherwise the 6-arg form. make_timestamp has only the 6-arg form and
     // make_date only its 3-arg (year, month, day) form.
-    let arity = if name == "make_date" {
+    let arity = if name == "make_date" || name == "make_time" {
         3
     } else if is_tz {
         let positional = args
@@ -989,6 +993,8 @@ pub(crate) fn resolve_make_timestamp(
     }
     let (func, result) = if name == "make_date" {
         (ScalarFunc::MakeDate, ScalarType::Date)
+    } else if name == "make_time" {
+        (ScalarFunc::MakeTime, ScalarType::Time)
     } else if is_tz {
         (ScalarFunc::MakeTimestamptz, ScalarType::Timestamptz)
     } else {
@@ -2100,6 +2106,7 @@ pub(crate) fn resolve_boolean_filter(
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
+        | ResolvedType::Time
         | ResolvedType::Interval
         | ResolvedType::Float(_)
         | ResolvedType::Json
@@ -2900,6 +2907,7 @@ pub(crate) fn render_bound_src(src: &BoundSrc) -> String {
         BoundSrc::Uuid(_)
         | BoundSrc::Timestamp(_)
         | BoundSrc::Date(_)
+        | BoundSrc::Time(_)
         | BoundSrc::Bytea(_)
         | BoundSrc::Interval(_)
         | BoundSrc::Null => "<value>".to_string(),
@@ -2980,6 +2988,9 @@ pub(crate) fn explain_scalar_func(func: ScalarFunc) -> &'static str {
         ScalarFunc::MakeTimestamp => "make_timestamp",
         ScalarFunc::MakeTimestamptz => "make_timestamptz",
         ScalarFunc::MakeDate => "make_date",
+        ScalarFunc::MakeTime => "make_time",
+        ScalarFunc::LocalTime => "localtime",
+        ScalarFunc::LocalTimestamp => "localtimestamp",
         ScalarFunc::CurrentDate => "current_date",
         ScalarFunc::DatePart => "date_part",
         ScalarFunc::ToChar => "to_char",
@@ -3326,6 +3337,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::ConstTimestamp(v) => quote_explain_text(&Value::Timestamp(*v).render()),
         RExpr::ConstTimestamptz(v) => quote_explain_text(&Value::Timestamptz(*v).render()),
         RExpr::ConstDate(v) => quote_explain_text(&Value::Date(*v).render()),
+        RExpr::ConstTime(v) => quote_explain_text(&Value::Time(*v).render()),
         RExpr::ConstInterval(v) => quote_explain_text(&Value::Interval(*v).render()),
         RExpr::ConstJson(s) | RExpr::ConstJsonPath(s) => quote_explain_text(s),
         RExpr::ConstJsonb(v) => quote_explain_text(&Value::Jsonb((**v).clone()).render()),
@@ -4959,6 +4971,8 @@ pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
         ResolvedType::Interval
     } else if ty.is_date() {
         ResolvedType::Date
+    } else if ty.is_time() {
+        ResolvedType::Time
     } else if ty.is_json() {
         ResolvedType::Json
     } else if ty.is_jsonb() {
@@ -5616,6 +5630,7 @@ fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
+        | ResolvedType::Time
         | ResolvedType::Json
         | ResolvedType::Jsonb
         | ResolvedType::JsonPath
@@ -6121,6 +6136,11 @@ fn resolve_node(
                     }
                     Ok((RExpr::ConstDate(parse_date(s)?), ResolvedType::Date))
                 }
+                // A string adapts to a TIME context (spec/design/time.md §2).
+                Some(t) if t.is_time() => Ok((
+                    RExpr::ConstTime(crate::time::parse_time(s)?),
+                    ResolvedType::Time,
+                )),
                 // A string adapts to an INTERVAL context (PostgreSQL's interval input,
                 // 22007/22008 — spec/design/interval.md), exactly like timestamp adaptation.
                 Some(t) if t.is_interval() => Ok((
@@ -6357,6 +6377,7 @@ fn resolve_node(
                         offset_secs: 0,
                     },
                     ResolvedType::Date => ExtractSrc::Date(0),
+                    ResolvedType::Time => ExtractSrc::Time(0),
                     ResolvedType::Interval => ExtractSrc::Interval(crate::interval::Interval {
                         months: 0,
                         days: 0,
@@ -7049,6 +7070,49 @@ fn resolve_node(
                     // like PostgreSQL's interval_in, so it flags the plan non-immutable (42P17 in an index
                     // expression). An interval operand is the identity; `$1::interval` declares the param as
                     // interval; a NULL adapts. Any other source is a forbidden pair (42804).
+                    // A time TARGET (time.md §7): runtime text / bpchar parses per row (STABLE — 42P17 in
+                    // an index expression, like PostgreSQL's time_in); timestamp / interval take their
+                    // time of day (immutable); timestamptz does so in the session zone (stable); a time
+                    // operand is the identity (a `time(p)` target rounds it). `$1::time` declares the
+                    // parameter as time; a NULL adapts. Any other source is a forbidden pair (42804).
+                    if target.is_time() {
+                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
+                            let (rinner, _) =
+                                resolve(scope, inner, Some(ScalarType::Time), agg, params)?;
+                            return Ok((scale(rinner), ResolvedType::Time));
+                        }
+                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+                        return match ity {
+                            ResolvedType::Null => Ok((rinner, ResolvedType::Time)),
+                            ResolvedType::Time => Ok((scale(rinner), ResolvedType::Time)),
+                            ResolvedType::Text
+                            | ResolvedType::Bpchar
+                            | ResolvedType::Timestamp
+                            | ResolvedType::Timestamptz
+                            | ResolvedType::Interval => {
+                                params.nonimmutable |= matches!(
+                                    ity,
+                                    ResolvedType::Text
+                                        | ResolvedType::Bpchar
+                                        | ResolvedType::Timestamptz
+                                );
+                                Ok((
+                                    scale(RExpr::DateConvert {
+                                        inner: Box::new(rinner),
+                                        to: ScalarType::Time,
+                                    }),
+                                    ResolvedType::Time,
+                                ))
+                            }
+                            ResolvedType::Enum(_) => {
+                                Err(enum_cast_error(&ity, target.canonical_name()))
+                            }
+                            _ => Err(type_error(format!(
+                                "cannot cast {} to time",
+                                ity.type_name()
+                            ))),
+                        };
+                    }
                     if target.is_interval() {
                         if matches!(inner.as_ref(), Expr::Param(_, _)) {
                             let (rinner, _) =
@@ -7059,6 +7123,15 @@ fn resolve_node(
                         return match ity {
                             ResolvedType::Null => Ok((rinner, ResolvedType::Interval)),
                             ResolvedType::Interval => Ok((scale(rinner), ResolvedType::Interval)),
+                            // time → interval: the span since midnight (time.md §7), then any
+                            // qualifier/precision cut.
+                            ResolvedType::Time => Ok((
+                                scale(RExpr::DateConvert {
+                                    inner: Box::new(rinner),
+                                    to: ScalarType::Interval,
+                                }),
+                                ResolvedType::Interval,
+                            )),
                             // A qualified target cuts the parsed text (interval.md §6.1), so the one Cast
                             // both parses and scales.
                             ResolvedType::Text | ResolvedType::Bpchar => {
@@ -7215,6 +7288,13 @@ fn resolve_node(
                                 SqlState::FeatureNotSupported,
                                 "casting from a date type is not supported yet",
                             ));
+                        }
+                        // A time casts only to text/bpchar, interval, and time (time.md §7).
+                        ResolvedType::Time => {
+                            return Err(type_error(format!(
+                                "cannot cast time to {}",
+                                target.canonical_name()
+                            )));
                         }
                         // An enum casts only to text / varchar / itself (enum.md §2): 42846.
                         ResolvedType::Enum(_) => {
@@ -8823,6 +8903,7 @@ pub(crate) fn cast_to_text(
         | ResolvedType::Uuid
         | ResolvedType::Timestamp
         | ResolvedType::Date
+        | ResolvedType::Time
         | ResolvedType::Interval
         | ResolvedType::Json
         | ResolvedType::Jsonb

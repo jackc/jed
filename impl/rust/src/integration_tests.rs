@@ -215,6 +215,8 @@ mod split_shape;
 mod streaming;
 #[path = "../tests/subquery.rs"]
 mod subquery;
+#[path = "../tests/time.rs"]
+mod time;
 #[path = "../tests/timestamp.rs"]
 mod timestamp;
 #[path = "../tests/timestamptz_session_input.rs"]

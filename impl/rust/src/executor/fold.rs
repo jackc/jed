@@ -210,6 +210,7 @@ fn fold_children(engine: &Engine, e: &mut RExpr) {
         | RExpr::ConstJsonb(_)
         | RExpr::ConstTimestamp(_)
         | RExpr::ConstTimestamptz(_)
+        | RExpr::ConstTime(_)
         | RExpr::ConstDate(_)
         | RExpr::ConstInterval(_)
         | RExpr::ConstArray(_)

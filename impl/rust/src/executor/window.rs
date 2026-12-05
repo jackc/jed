@@ -1547,6 +1547,7 @@ pub(crate) fn value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Timestamp(x), Value::Timestamp(y)) => x.cmp(y),
         (Value::Timestamptz(x), Value::Timestamptz(y)) => x.cmp(y),
         (Value::Date(x), Value::Date(y)) => x.cmp(y),
+        (Value::Time(x), Value::Time(y)) => x.cmp(y),
         // Intervals order by the canonical 128-bit span (spec/design/interval.md §2).
         (Value::Interval(x), Value::Interval(y)) => x.cmp(y),
         // A composite sorts lexicographically, NULLs-last per field (the composite sort key —
@@ -1641,6 +1642,7 @@ pub(crate) fn family_rank(v: &Value) -> u8 {
         Value::JsonPath(_) => 17,
         Value::Enum(_) => 18,
         Value::Bpchar(_) => 19,
+        Value::Time(_) => 20,
         // Poisoned (large-values.md §14): ORDER BY slots are in the touched set, so a sort
         // key is always resolved before it reaches the comparator.
         Value::Unfetched(_) => panic!("BUG: unfetched large value escaped the storage layer"),

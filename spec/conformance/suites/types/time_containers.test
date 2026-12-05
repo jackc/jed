@@ -1,0 +1,154 @@
+# time inside containers (spec/design/time.md §10): time[] columns and literals (array_in reads each
+# element through the time input), the ARRAY constructor, a time composite field, a domain over time
+# (its CHECK sees the time value), a GIN array_ops index over a time[] column, and the JSON
+# conversions — to_json / json_build_object render the time text, and json_populate_record reads a
+# JSON string into a time field. Oracle-checked against PostgreSQL.
+# requires: ddl.create_table, ddl.primary_key, ddl.gin_index, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, cast.explicit, cast.string_literal, types.i32, types.text, types.time, types.array, types.composite, types.domain, types.json, types.jsonb, func.json_builders, func.json_populate, func.row_to_json, func.json_agg, func.to_jsonb, query.gin_scan
+
+statement ok
+CREATE TABLE sched (id i32 PRIMARY KEY, slots time[])
+
+statement ok
+INSERT INTO sched VALUES (1, '{09:00,12:30,17:00}'), (2, ARRAY[TIME '08:00', TIME '24:00']), (3, '{}'), (4, '{10:00:00.5,NULL}')
+
+query IT nosort
+SELECT id, slots FROM sched ORDER BY id
+----
+1
+{09:00:00,12:30:00,17:00:00}
+2
+{08:00:00,24:00:00}
+3
+{}
+4
+{10:00:00.5,NULL}
+
+query IT nosort
+SELECT id, slots[1] FROM sched ORDER BY id
+----
+1
+09:00:00
+2
+08:00:00
+3
+NULL
+4
+10:00:00.5
+
+# array ordering compares element-wise by the time
+query I nosort
+SELECT id FROM sched ORDER BY slots, id
+----
+3
+2
+1
+4
+
+statement ok
+CREATE INDEX sched_slots ON sched USING gin (slots)
+
+query I nosort
+SELECT id FROM sched WHERE slots @> ARRAY[TIME '12:30'] ORDER BY id
+----
+1
+
+query I nosort
+SELECT id FROM sched WHERE slots && '{08:00,17:00}'::time[] ORDER BY id
+----
+1
+2
+
+statement error 22008
+SELECT '{09:00,25:00}'::time[]
+
+# --- a composite field ----------------------------------------------------------------------------
+statement ok
+CREATE TYPE span AS (starts time, ends time)
+
+statement ok
+CREATE TABLE booking (id i32 PRIMARY KEY, s span)
+
+statement ok
+INSERT INTO booking VALUES (1, ROW('09:00', '10:30')), (2, '(13:00:00.25,14:00)'), (3, ROW(NULL, '24:00'))
+
+query IT nosort
+SELECT id, s FROM booking ORDER BY id
+----
+1
+(09:00:00,10:30:00)
+2
+(13:00:00.25,14:00:00)
+3
+(,24:00:00)
+
+query ITT nosort
+SELECT id, (s).starts, (s).ends - (s).starts FROM booking ORDER BY id
+----
+1
+09:00:00
+01:30:00
+2
+13:00:00.25
+00:59:59.75
+3
+NULL
+NULL
+
+query I nosort
+SELECT id FROM booking ORDER BY s, id
+----
+1
+2
+3
+
+# --- a domain over time ----------------------------------------------------------------------------
+statement ok
+CREATE DOMAIN workhour AS time CHECK (VALUE BETWEEN '09:00' AND '17:00')
+
+statement ok
+CREATE TABLE shift (id i32 PRIMARY KEY, at workhour)
+
+statement ok
+INSERT INTO shift VALUES (1, '09:00'), (2, '16:59:59.999999')
+
+statement error 23514
+INSERT INTO shift VALUES (3, '17:00:00.000001')
+
+query IT nosort
+SELECT id, at + INTERVAL '30 minutes' FROM shift ORDER BY id
+----
+1
+09:30:00
+2
+17:29:59.999999
+
+# --- JSON -------------------------------------------------------------------------------------------
+query TT nosort
+SELECT to_json(TIME '10:00:00.5'), to_jsonb(TIME '24:00')
+----
+"10:00:00.5"
+"24:00:00"
+
+query T nosort
+SELECT json_build_object('opens', TIME '09:00', 'closes', TIME '17:30:15.125')
+----
+{"opens" : "09:00:00", "closes" : "17:30:15.125"}
+
+query T nosort
+SELECT row_to_json(b) FROM booking b WHERE id = 1
+----
+{"id":1,"s":{"starts":"09:00:00","ends":"10:30:00"}}
+
+query T nosort
+SELECT json_agg(slots) FROM sched WHERE id = 1
+----
+[["09:00:00","12:30:00","17:00:00"]]
+
+query TT nosort
+SELECT starts, ends FROM json_populate_record(NULL::span, '{"starts": "08:15", "ends": "2024-01-15 09:45:30.5"}')
+----
+08:15:00
+09:45:30.5
+
+statement error 22007
+SELECT starts FROM json_populate_record(NULL::span, '{"starts": "quarter past"}')

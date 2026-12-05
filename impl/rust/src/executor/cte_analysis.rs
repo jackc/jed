@@ -947,6 +947,7 @@ pub(crate) fn type_from_resolved(rt: &ResolvedType) -> Result<Type> {
         ResolvedType::Timestamp => Type::Scalar(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Type::Scalar(ScalarType::Timestamptz),
         ResolvedType::Date => Type::Scalar(ScalarType::Date),
+        ResolvedType::Time => Type::Scalar(ScalarType::Time),
         ResolvedType::Interval => Type::Scalar(ScalarType::Interval),
         ResolvedType::Composite(r) => match &r.name {
             Some(n) => Type::Composite(crate::types::CompositeRef { name: n.clone() }),
@@ -976,6 +977,7 @@ pub(crate) fn resolved_range_element_scalar(elem: &ResolvedType) -> Option<Scala
         ResolvedType::Timestamp => Some(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
         ResolvedType::Date => Some(ScalarType::Date),
+        ResolvedType::Time => Some(ScalarType::Time),
         _ => None,
     }
 }

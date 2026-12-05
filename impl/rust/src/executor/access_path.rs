@@ -977,6 +977,7 @@ fn gin_value_fits(ct: &ColType, v: &Value) -> bool {
             Value::Timestamp(_) => *s == ScalarType::Timestamp,
             Value::Timestamptz(_) => *s == ScalarType::Timestamptz,
             Value::Date(_) => *s == ScalarType::Date,
+            Value::Time(_) => *s == ScalarType::Time,
             Value::Interval(_) => *s == ScalarType::Interval,
             Value::Float32(_) => *s == ScalarType::Float32,
             Value::Float64(_) => *s == ScalarType::Float64,

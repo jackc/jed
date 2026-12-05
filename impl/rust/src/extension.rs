@@ -434,6 +434,7 @@ pub(crate) fn value_matches_result(v: &Value, ty: ScalarType) -> bool {
         Value::Timestamp(_) => ty == ScalarType::Timestamp,
         Value::Timestamptz(_) => ty == ScalarType::Timestamptz,
         Value::Date(_) => ty == ScalarType::Date,
+        Value::Time(_) => ty == ScalarType::Time,
         Value::Interval(_) => ty == ScalarType::Interval,
         Value::Json(_) => ty == ScalarType::Json,
         Value::Jsonb(_) => ty == ScalarType::Jsonb,

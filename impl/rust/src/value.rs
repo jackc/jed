@@ -64,6 +64,9 @@ pub enum Value {
     /// A `date` — i32 days since the Unix epoch (the two sentinels i32::MIN/i32::MAX are
     /// -infinity/+infinity). Compares by the day count; renders `YYYY-MM-DD` (spec/design/date.md).
     Date(i32),
+    /// A `time` of day — i64 microseconds since midnight, `0 ..= 86_400_000_000` (`24:00:00` at
+    /// the top). Compares by the count; renders `HH:MM:SS[.ffffff]` (spec/design/time.md).
+    Time(i64),
     /// An `interval` span — months/days/micros (spec/design/interval.md). Its `PartialEq`/`Eq`/
     /// `Hash` are **span-canonical** (`'1 mon' == '30 days'`), so DISTINCT/GROUP BY compare by the
     /// 128-bit span while `render` still preserves each value's field representation.
@@ -563,6 +566,7 @@ impl PartialEq for Value {
             (Value::Timestamp(a), Value::Timestamp(b)) => a == b,
             (Value::Timestamptz(a), Value::Timestamptz(b)) => a == b,
             (Value::Date(a), Value::Date(b)) => a == b,
+            (Value::Time(a), Value::Time(b)) => a == b,
             (Value::Interval(a), Value::Interval(b)) => a == b,
             // Composite equality is structural: same arity and every field equal (recursing into
             // each field's own canonical equality, so a `Decimal`/`Interval`/float field compares
@@ -618,6 +622,7 @@ impl std::hash::Hash for Value {
             Value::Timestamp(m) => m.hash(state),
             Value::Timestamptz(m) => m.hash(state),
             Value::Date(d) => d.hash(state),
+            Value::Time(t) => t.hash(state),
             Value::Interval(iv) => iv.hash(state),
             // Hash each field in order (the discriminant tag above already separates a composite
             // from a scalar), consistent with the structural `PartialEq` (the Hash/Eq contract).
@@ -766,6 +771,8 @@ impl Value {
             // A date renders via the calendar formatter (spec/design/date.md): `YYYY-MM-DD`,
             // ±infinity bare, a ` BC` suffix for an astronomical year ≤ 0.
             Value::Date(d) => date::render_date(*d),
+            // A time renders `HH:MM:SS[.ffffff]` (spec/design/time.md §3).
+            Value::Time(t) => crate::time::render_time(*t),
             // Interval renders via the shared formatter (PG `IntervalStyle = postgres`).
             Value::Interval(iv) => interval::render_interval(iv),
             // A composite renders as PG `record_out`: `(f1,f2,…)` with per-field quoting
@@ -897,6 +904,7 @@ impl Value {
             (Value::Timestamptz(a), Value::Timestamptz(b)) => bool3(a == b),
             // Dates compare by the i32 day count; infinity is just an extreme value.
             (Value::Date(a), Value::Date(b)) => bool3(a == b),
+            (Value::Time(a), Value::Time(b)) => bool3(a == b),
             // Intervals compare by the canonical 128-bit span (spec/design/interval.md §2).
             (Value::Interval(a), Value::Interval(b)) => bool3(a == b),
             // Enums compare by sort key (enum.md §3).
@@ -965,6 +973,7 @@ impl Value {
             (Value::Timestamp(a), Value::Timestamp(b)) => bool3(a < b),
             (Value::Timestamptz(a), Value::Timestamptz(b)) => bool3(a < b),
             (Value::Date(a), Value::Date(b)) => bool3(a < b),
+            (Value::Time(a), Value::Time(b)) => bool3(a < b),
             (Value::Interval(a), Value::Interval(b)) => bool3(a < b),
             (Value::Enum(a), Value::Enum(b)) => bool3(a.sort_key < b.sort_key),
             // Composite `<` is lexicographic with PG row-comparison NULL propagation
@@ -1017,6 +1026,7 @@ impl Value {
             (Value::Timestamp(a), Value::Timestamp(b)) => bool3(a > b),
             (Value::Timestamptz(a), Value::Timestamptz(b)) => bool3(a > b),
             (Value::Date(a), Value::Date(b)) => bool3(a > b),
+            (Value::Time(a), Value::Time(b)) => bool3(a > b),
             (Value::Interval(a), Value::Interval(b)) => bool3(a > b),
             (Value::Enum(a), Value::Enum(b)) => bool3(a.sort_key > b.sort_key),
             // Composite `>` — the lexicographic mirror of `<` (spec/design/composite.md §5).

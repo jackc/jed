@@ -2107,7 +2107,19 @@ impl Parser {
             };
             i = next;
         }
-        matches!(tok(i), Some(Token::RParen)) && matches!(tok(i + 1), Some(Token::Str(_)))
+        if !matches!(tok(i), Some(Token::RParen)) {
+            return false;
+        }
+        // `TIMESTAMP(p) WITH|WITHOUT TIME ZONE '…'` / `TIME(p) …` (grammar.md §36).
+        let word = |k: usize, w: &str| matches!(tok(k), Some(Token::Word(x)) if x == w);
+        if matches!(self.peek(), Token::Word(w) if w == "timestamp" || w == "time")
+            && (word(i + 1, "with") || word(i + 1, "without"))
+            && word(i + 2, "time")
+            && word(i + 3, "zone")
+        {
+            return matches!(tok(i + 4), Some(Token::Str(_)));
+        }
+        matches!(tok(i + 1), Some(Token::Str(_)))
     }
 
     fn parse_type_mod(&mut self) -> Result<Option<TypeMod>> {
@@ -2149,10 +2161,10 @@ impl Parser {
         }
         let tm = self.parse_type_mod()?;
         if tm.is_some()
-            && base_type == "timestamp"
+            && (base_type == "timestamp" || base_type == "time")
             && let Some(with) = self.consume_time_zone_suffix()
         {
-            *base_type = timestamp_alias(with).to_string();
+            *base_type = datetime_alias(base_type, with)?.to_string();
         }
         Ok(tm)
     }
@@ -2174,9 +2186,9 @@ impl Parser {
         Some(with)
     }
 
-    /// Whether the cursor is at `TIMESTAMP WITH|WITHOUT TIME ZONE` (four bare words).
+    /// Whether the cursor is at `TIMESTAMP|TIME WITH|WITHOUT TIME ZONE` (four bare words).
     fn at_timestamp_time_zone(&self) -> bool {
-        self.peek_keyword() == Some("timestamp")
+        matches!(self.peek_keyword(), Some("timestamp" | "time"))
             && matches!(self.peek_keyword_at(1), Some("with" | "without"))
             && self.peek_keyword_at(2) == Some("time")
             && self.peek_keyword_at(3) == Some("zone")
@@ -7606,6 +7618,7 @@ impl Parser {
             return outline(|| {
                 let type_pos = self.here();
                 let type_name = self.expect_identifier()?;
+                reject_timetz(&type_name)?;
                 let pos = self.here();
                 if let Token::Str(text) = self.advance() {
                     // `INTERVAL '…' DAY TO SECOND` — a trailing field qualifier makes the literal
@@ -7649,7 +7662,15 @@ impl Parser {
                     // `char(3) 'x'` — the bare keyword spells bpchar (bpchar.md §1).
                     type_name = "bpchar".to_string();
                 }
+                reject_timetz(&type_name)?;
                 let type_mod = self.parse_type_mod()?;
+                // `TIMESTAMP(3) WITH TIME ZONE '…'` / `TIME(3) WITHOUT TIME ZONE '…'` (grammar.md
+                // §36): the zone suffix renames the type to its two-word alias.
+                if (type_name == "timestamp" || type_name == "time")
+                    && let Some(with) = self.consume_time_zone_suffix()
+                {
+                    type_name = datetime_alias(&type_name, with)?.to_string();
+                }
                 let pos = self.here();
                 if let Token::Str(text) = self.advance() {
                     return Ok(Expr::Cast {
@@ -7907,6 +7928,51 @@ impl Parser {
             Token::Word(w) if w.eq_ignore_ascii_case("false") => {
                 self.bump();
                 Ok(Expr::Literal(Literal::Bool(false), here))
+            }
+            // `CURRENT_TIME[(p)]` returns `time with time zone`, which jed does not implement
+            // (spec/design/time.md §8): 0A000 in every spelling.
+            Token::Word(w) if w == "current_time" => Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "CURRENT_TIME is not supported (it returns time with time zone); use LOCALTIME",
+            )),
+            // `CURRENT_TIMESTAMP(p)` / `LOCALTIMESTAMP(p)` / `LOCALTIME(p)` — the precision forms
+            // (functions.md §12, time.md §8): a cast of the clock call to `timestamptz(p)` /
+            // `timestamp(p)` / `time(p)`, PostgreSQL's `AdjustTimestampForTypmod` on the value.
+            Token::Word(w)
+                if matches!(
+                    w.as_str(),
+                    "current_timestamp" | "localtimestamp" | "localtime"
+                ) && matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
+                    && matches!(self.tokens.get(self.pos + 2), Some(Token::Int(_)))
+                    && matches!(self.tokens.get(self.pos + 3), Some(Token::RParen)) =>
+            {
+                let (func, type_name) = match w.as_str() {
+                    "current_timestamp" => ("now", "timestamptz"),
+                    "localtimestamp" => ("localtimestamp", "timestamp"),
+                    _ => ("localtime", "time"),
+                };
+                self.bump(); // keyword
+                let type_mod = self.parse_type_mod()?;
+                Ok(Expr::Cast {
+                    inner: Box::new(clock_call(func, here)),
+                    type_name: type_name.to_string(),
+                    type_mod,
+                    pos: here,
+                    cast_pos: here,
+                    type_pos: here,
+                    noop: Default::default(),
+                })
+            }
+            // `LOCALTIME` / `LOCALTIMESTAMP` — the bare SQL keywords, desugared to the localtime() /
+            // localtimestamp() catalog functions like CURRENT_DATE (functions.md §12, time.md §8). A
+            // following `(` is the explicit call spelling, which jed also resolves.
+            Token::Word(w)
+                if matches!(w.as_str(), "localtime" | "localtimestamp")
+                    && !matches!(self.tokens.get(self.pos + 1), Some(Token::LParen)) =>
+            {
+                let name = w.clone();
+                self.bump();
+                Ok(clock_call(&name, here))
             }
             // `current_timestamp` — the SQL-standard bare keyword (no parens), reserved like the
             // value literals above. Pure sugar: desugar to a `now()` call so resolution / execution
@@ -8611,13 +8677,19 @@ impl Parser {
             return Ok("character varying".to_string());
         }
         if self.at_timestamp_time_zone() {
-            self.bump(); // TIMESTAMP
+            let base = self
+                .peek_keyword()
+                .expect("peeked TIMESTAMP|TIME")
+                .to_string();
+            self.bump(); // TIMESTAMP | TIME
             let with = self
                 .consume_time_zone_suffix()
                 .expect("peeked WITH|WITHOUT TIME ZONE");
-            return Ok(timestamp_alias(with).to_string());
+            return Ok(datetime_alias(&base, with)?.to_string());
         }
-        self.expect_identifier()
+        let name = self.expect_identifier()?;
+        reject_timetz(&name)?;
+        Ok(name)
     }
 
     /// The length of the character-type keyword sequence at the cursor (bpchar.md §1): `char`,
@@ -9361,11 +9433,49 @@ fn bpchar_name(name: String) -> String {
     }
 }
 
-/// The catalog alias `TIMESTAMP WITH|WITHOUT TIME ZONE` names (spec/types/scalars.toml).
-fn timestamp_alias(with: bool) -> &'static str {
-    if with {
-        "timestamp with time zone"
-    } else {
-        "timestamp without time zone"
+/// A zero-argument clock call (`now()`, `localtime()`, `localtimestamp()`) — the desugaring of the
+/// SQL clock keywords (functions.md §12).
+fn clock_call(name: &str, pos: SrcPos) -> Expr {
+    Expr::FuncCall {
+        name: name.to_string(),
+        args: Vec::new(),
+        arg_names: None,
+        star: false,
+        distinct: false,
+        filter: None,
+        variadic: false,
+        over: None,
+        over_name: None,
+        within_group: None,
+        agg_order: None,
+        pos,
     }
+}
+
+/// The catalog alias `TIMESTAMP|TIME WITH|WITHOUT TIME ZONE` names (spec/types/scalars.toml).
+/// `TIME WITH TIME ZONE` is `timetz`, which jed does not implement (spec/design/time.md): 0A000.
+fn datetime_alias(base: &str, with: bool) -> Result<&'static str> {
+    Ok(match (base, with) {
+        ("time", true) => return Err(timetz_unsupported()),
+        ("time", false) => "time without time zone",
+        (_, true) => "timestamp with time zone",
+        (_, false) => "timestamp without time zone",
+    })
+}
+
+/// `time with time zone` / `timetz` is not a jed type (spec/design/time.md — a maintainer
+/// decision): `0A000`, not the `42704` of an unknown name.
+fn timetz_unsupported() -> EngineError {
+    EngineError::new(
+        SqlState::FeatureNotSupported,
+        "type time with time zone is not supported",
+    )
+}
+
+/// Reject the `timetz` type name in a type position (spec/design/time.md).
+fn reject_timetz(name: &str) -> Result<()> {
+    if name == "timetz" {
+        return Err(timetz_unsupported());
+    }
+    Ok(())
 }

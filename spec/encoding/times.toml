@@ -1,0 +1,102 @@
+# Time parse / render / typmod vectors — CANONICAL DATA (CLAUDE.md §8).
+#
+# The parse/render/rounding arithmetic of spec/design/time.md, pinned as vectors. A core's time
+# implementation is conformant iff, for every vector below:
+#   parse        parse_time(input) == micros       (µs since midnight, 0 ..= 86_400_000_000)
+#   parse_error  parse_time(input) traps `error`   (the SQLSTATE)
+#   render       render_time(micros) == text       (the canonical output string)
+#   typmod       adjust_time_for_typmod(micros, precision) == result
+# Reasoning lives in ../design/time.md. Test-time only.
+
+schema_version = 1
+
+# --- parse: time -------------------------------------------------------------
+[[parse]]
+type = "time"
+cases = [
+  { input = "00:00",                       micros = 0 },
+  { input = "00:00:00",                    micros = 0 },
+  { input = "12:34",                       micros = 45240000000 },
+  { input = "12:34:56",                    micros = 45296000000 },
+  { input = "1:2:3",                       micros = 3723000000 },          # digit counts are free
+  { input = "01:02:03.5",                  micros = 3723500000 },
+  { input = "01:02:03.123456",             micros = 3723123456 },
+  { input = "01:02:03.1234565",            micros = 3723123457 },          # 7th digit rounds half away
+  { input = "01:02:03.1234564",            micros = 3723123456 },
+  { input = "23:59:59.999999",             micros = 86399999999 },
+  { input = "23:59:59.9999995",            micros = 86400000000 },         # a carry may reach 24:00:00
+  { input = "24:00",                       micros = 86400000000 },
+  { input = "24:00:00",                    micros = 86400000000 },
+  { input = "24:00:00.0000001",            micros = 86400000000 },         # fraction rounds to zero
+  { input = "  10:00:00  ",                micros = 36000000000 },         # surrounding ws trimmed
+  { input = "10:00:00Z",                   micros = 36000000000 },         # offset ignored
+  { input = "10:00:00+05",                 micros = 36000000000 },
+  { input = "10:00:00-03:30",              micros = 36000000000 },
+  { input = "10:00:00+14:59:59",           micros = 36000000000 },
+  { input = "2024-01-15 12:34:56",         micros = 45296000000 },         # date validated, dropped
+  { input = "2024-01-15 12:34:56.5",       micros = 45296500000 },
+  { input = "2024-01-15 12:34:56+02 BC",   micros = 45296000000 },
+  { input = "10:00:00 bc",                 micros = 36000000000 },         # an era is accepted, unused
+  { input = "allballs",                    micros = 0 },
+  { input = "  AllBalls ",                 micros = 0 },
+]
+
+# --- parse_error: 22007 malformed / 22008 field out of range -----------------
+[[parse_error]]
+type = "time"
+cases = [
+  { input = "",                            error = "22007" },
+  { input = "   ",                         error = "22007" },
+  { input = "12",                          error = "22007" },  # a lone hour is not a time
+  { input = "-10:00",                      error = "22007" },
+  { input = "10 : 00",                     error = "22007" },
+  { input = "10:00:00.",                   error = "22007" },  # a '.' needs digits
+  { input = "infinity",                    error = "22007" },  # time has no infinity
+  { input = "now",                         error = "22007" },  # clock-relative: deferred
+  { input = "epoch",                       error = "22007" },
+  { input = "1:00 pm",                     error = "22007" },  # AM/PM: PG accepts (divergence)
+  { input = "040506",                      error = "22007" },  # ISO basic: PG accepts (divergence)
+  { input = "12:34:56 PST",                error = "22007" },  # zone abbreviation: PG accepts
+  { input = "2024-01-15",                  error = "22007" },  # a date alone has no time
+  { input = "2024-01-15T12:34:56",         error = "22007" },  # PG rejects the ISO T for time too
+  { input = "10:00:00 +05",                error = "22007" },  # interior spacing is strict (PG accepts)
+  { input = "25:00",                       error = "22008" },
+  { input = "24:00:01",                    error = "22008" },
+  { input = "24:01",                       error = "22008" },
+  { input = "24:00:00.1",                  error = "22008" },
+  { input = "10:60",                       error = "22008" },
+  { input = "12:00:60",                    error = "22008" },  # :60 PG rolls (divergence)
+  { input = "10:00:00+16",                 error = "22008" },  # offset out of range (PG 22009)
+  { input = "2024-13-01 10:00",            error = "22008" },  # the dropped date is validated
+  { input = "2023-02-29 10:00",            error = "22008" },
+]
+
+# --- render: time ------------------------------------------------------------
+[[render]]
+type = "time"
+cases = [
+  { micros = 0,            text = "00:00:00" },
+  { micros = 1,            text = "00:00:00.000001" },
+  { micros = 100,          text = "00:00:00.0001" },
+  { micros = 36000500000,  text = "10:00:00.5" },
+  { micros = 45296000000,  text = "12:34:56" },
+  { micros = 3723123456,   text = "01:02:03.123456" },
+  { micros = 86399999999,  text = "23:59:59.999999" },
+  { micros = 86400000000,  text = "24:00:00" },
+]
+
+# --- typmod: time(p) rounding (half up from midnight) ------------------------
+[[typmod]]
+type = "time"
+cases = [
+  { micros = 45296500000, precision = 0, result = 45297000000 },  # 12:34:56.5 → 12:34:57
+  { micros = 45296450000, precision = 1, result = 45296500000 },  # .45 → .5
+  { micros = 45296449999, precision = 1, result = 45296400000 },
+  { micros = 36000125000, precision = 2, result = 36000130000 },  # .125 → .13 (half up)
+  { micros = 86399500000, precision = 0, result = 86400000000 },  # 23:59:59.5 → 24:00:00
+  { micros = 86399995000, precision = 2, result = 86400000000 },
+  { micros = 500000,      precision = 0, result = 1000000 },      # 00:00:00.5 → 00:00:01
+  { micros = 86400000000, precision = 0, result = 86400000000 },
+  { micros = 3723123456,  precision = 6, result = 3723123456 },
+  { micros = 3723123456,  precision = 3, result = 3723123000 },
+]

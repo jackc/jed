@@ -511,6 +511,11 @@ class IntegrityCheck
       half = unit / 2
       rounded = v >= 0 ? (v + half) / unit * unit : -((-v + half) / unit * unit)
       rounded == v
+    when "time"
+      # A time(p) value is a multiple of 10^(6-p) µs: rounding (half up from midnight) would change
+      # any other (../design/time.md §4).
+      p = c[:temporal]&.dig(:precision)
+      p.nil? || (v % 10**(6 - p)).zero?
     when "interval"
       raise StoredExpr::Unsupported, "interval typmod" if c[:temporal]
 
@@ -1088,6 +1093,20 @@ INTEGRITY_TYPMOD_TABLES = [
            [5, [nil, nil, nil]]] }
 ].freeze
 
+# The typmod_time table (../design/integrity-check.md §3, ../design/time.md §4): a time(2) column and
+# a time(0)[] column. Row 1 is clean (24:00:00 is a whole second), row 4 all NULL; row 2's t is not a
+# multiple of 10 ms and row 3 holds an array element with a fraction. A file the engine would never
+# write.
+INTEGRITY_TIME_TYPMOD_TABLES = [
+  { name: "tm",
+    columns: [col("id", "i32", pk: true), col("t", "time", temporal: temporal(precision: 2)),
+              col("ts", "time[]", temporal: temporal(precision: 0))],
+    rows: [[1, 36_000_120_000, [86_400_000_000, nil]],
+           [2, 36_000_125_000, nil],
+           [3, nil, [1_000_000, 1_500_000]],
+           [4, nil, nil]] }
+].freeze
+
 # The typmod_decimal_scales table (../design/integrity-check.md §3, ../design/decimal.md §2/§6a, format
 # v61): a 16-byte slot (`big numeric(20,2)`), a negative-scale slot (`h numeric(3,-2)`), a slot whose
 # scale exceeds its precision (`f numeric(2,5)`), a variable-width negative-scale column
@@ -1238,6 +1257,8 @@ INTEGRITY_FIXTURES = [
   { name: "constraints_unique_unreadable", damage: :unique_keys_swapped, tables: integrity_constraint_tables,
     runs: INTEGRITY_CONSTRAINT_RUNS },
   { name: "typmod_nested", damage: nil, types: INTEGRITY_TYPMOD_TYPES, tables: INTEGRITY_TYPMOD_TABLES,
+    runs: INTEGRITY_CONSTRAINT_RUNS },
+  { name: "typmod_time", damage: nil, types: [], tables: INTEGRITY_TIME_TYPMOD_TABLES,
     runs: INTEGRITY_CONSTRAINT_RUNS },
   { name: "typmod_decimal_scales", damage: nil, types: INTEGRITY_DECIMAL_SCALE_TYPES,
     tables: INTEGRITY_DECIMAL_SCALE_TABLES, runs: INTEGRITY_CONSTRAINT_RUNS },

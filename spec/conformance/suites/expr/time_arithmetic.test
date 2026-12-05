@@ -1,0 +1,103 @@
+# time arithmetic (spec/design/time.md §6):
+#   time − time        → interval  (the µs difference; negative when the left is earlier)
+#   time ± interval    → time      (the interval's time part only — months and days are ignored —
+#   interval + time    → time       wrapped into one day by a floor modulo; never 24:00:00)
+#   date + time        → timestamp (the date's midnight plus the time of day)
+#   time + date        → timestamp
+# A NULL operand propagates. Any other combination with a time is a 42804 (PostgreSQL resolves several
+# of them through its implicit time → interval cast; jed has no implicit datetime casts — ledgered).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.order_by, types.i32, types.date, types.time, types.interval, types.timestamp, cast.explicit
+
+query TTT nosort
+SELECT TIME '10:00' - TIME '08:30', TIME '08:30' - TIME '10:00', TIME '24:00' - TIME '00:00'
+----
+01:30:00
+-01:30:00
+24:00:00
+
+query TTT nosort
+SELECT TIME '10:00' + INTERVAL '90 minutes', TIME '10:00' - INTERVAL '90 minutes', INTERVAL '90 minutes' + TIME '10:00'
+----
+11:30:00
+08:30:00
+11:30:00
+
+# the sum wraps around midnight
+query TTT nosort
+SELECT TIME '22:00' + INTERVAL '5 hours', TIME '01:00' - INTERVAL '2 hours', TIME '10:00' + INTERVAL '-1 hour'
+----
+03:00:00
+23:00:00
+09:00:00
+
+# an interval's months and days are ignored; whole days of hours wrap away
+query TTT nosort
+SELECT TIME '10:00' + INTERVAL '1 month 3 days 2 hours', TIME '10:00' + INTERVAL '49 hours', TIME '10:00' - INTERVAL '1000 hours 1 microsecond'
+----
+12:00:00
+11:00:00
+17:59:59.999999
+
+# 24:00:00 plus nothing wraps to 00:00:00
+query TT nosort
+SELECT TIME '24:00' + INTERVAL '0', TIME '23:59:59.999999' + INTERVAL '1 microsecond'
+----
+00:00:00
+00:00:00
+
+query TTT nosort
+SELECT DATE '2024-01-15' + TIME '10:30', TIME '10:30' + DATE '2024-01-15', DATE '2024-01-15' + TIME '24:00'
+----
+2024-01-15 10:30:00
+2024-01-15 10:30:00
+2024-01-16 00:00:00
+
+query T nosort
+SELECT DATE 'infinity' + TIME '10:30'
+----
+infinity
+
+# a string literal operand adapts to the sibling: time − 'time' is a time difference, time + 'span'
+# an interval shift
+query TT nosort
+SELECT TIME '10:00' - '09:15', TIME '10:00' + '1 hour'
+----
+00:45:00
+11:00:00
+
+statement ok
+CREATE TABLE shifts (id i32 PRIMARY KEY, starts time, ends time, lunch interval)
+
+statement ok
+INSERT INTO shifts VALUES (1, '09:00', '17:30', '45 minutes'), (2, '22:00', '06:00', '30 minutes'), (3, NULL, '12:00', '1 hour')
+
+query ITT nosort
+SELECT id, ends - starts, starts + lunch FROM shifts ORDER BY id
+----
+1
+08:30:00
+09:45:00
+2
+-16:00:00
+22:30:00
+3
+NULL
+NULL
+
+statement error 42804
+SELECT TIME '10:00' + TIME '01:00'
+
+statement error 42804
+SELECT TIME '10:00' * 2
+
+statement error 42804
+SELECT INTERVAL '1 hour' - TIME '10:00'
+
+statement error 42804
+SELECT TIMESTAMP '2024-01-15 00:00' + TIME '01:00'
+
+statement error 42804
+SELECT DATE '2024-01-15' - TIME '01:00'
+
+statement error 42804
+SELECT TIME '10:00' + 1

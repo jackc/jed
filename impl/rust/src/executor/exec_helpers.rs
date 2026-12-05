@@ -980,6 +980,7 @@ pub(crate) fn value_to_rexpr(v: &Value) -> RExpr {
         Value::Timestamp(m) => RExpr::ConstTimestamp(*m),
         Value::Timestamptz(m) => RExpr::ConstTimestamptz(*m),
         Value::Date(d) => RExpr::ConstDate(*d),
+        Value::Time(t) => RExpr::ConstTime(*t),
         Value::Interval(iv) => RExpr::ConstInterval(*iv),
         // A folded composite constant: fold each field and wrap in a ROW node so eval rebuilds the
         // `Value::Composite` (spec/design/composite.md).
@@ -1238,6 +1239,7 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
         | RExpr::ConstJsonb(_)
         | RExpr::ConstTimestamp(_)
         | RExpr::ConstTimestamptz(_)
+        | RExpr::ConstTime(_)
         | RExpr::ConstDate(_)
         | RExpr::ConstInterval(_)
         | RExpr::ConstArray(_)
@@ -1448,6 +1450,7 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
         | RExpr::ConstJsonb(_)
         | RExpr::ConstTimestamp(_)
         | RExpr::ConstTimestamptz(_)
+        | RExpr::ConstTime(_)
         | RExpr::ConstDate(_)
         | RExpr::ConstInterval(_)
         | RExpr::ConstArray(_)

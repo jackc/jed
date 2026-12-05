@@ -161,6 +161,13 @@ pub(crate) fn store_value(
                 // A string literal adapts to a date column (spec/design/date.md); malformed
                 // input traps 22007, an out-of-range field 22008.
                 Ok(Value::Date(parse_date(&s)?))
+            } else if col_ty.is_time() {
+                // A string literal adapts to a time column (spec/design/time.md §2); a `time(p)`
+                // column rounds it (§4).
+                Ok(Value::Time(adjust_time_typmod(
+                    crate::time::parse_time(&s)?,
+                    tm.temporal,
+                )))
             } else if col_ty.is_float32() {
                 // A string literal adapts to a float column via float's input parse (the float8in
                 // spellings — sign/digits/e-notation/Infinity/NaN; spec/design/float.md §4).
@@ -230,6 +237,16 @@ pub(crate) fn store_value(
             } else {
                 Err(type_error(format!(
                     "cannot store a date value in {} column {col_name}",
+                    col_ty.canonical_name()
+                )))
+            }
+        }
+        Value::Time(t) => {
+            if col_ty.is_time() {
+                Ok(Value::Time(adjust_time_typmod(t, tm.temporal)))
+            } else {
+                Err(type_error(format!(
+                    "cannot store a time value in {} column {col_name}",
                     col_ty.canonical_name()
                 )))
             }
@@ -543,6 +560,14 @@ pub(crate) fn adjust_timestamp_typmod(m: i64, tm: Option<TemporalTypmod>) -> Res
     }
 }
 
+/// Round a time to a `time(p)` typmod (time.md §4); no typmod (or no precision) passes it through.
+pub(crate) fn adjust_time_typmod(t: i64, tm: Option<TemporalTypmod>) -> i64 {
+    match tm.and_then(|t| t.precision) {
+        Some(p) => crate::time::adjust_time_for_typmod(t, p),
+        None => t,
+    }
+}
+
 /// Cut an interval to its qualifier and precision typmod (interval.md §6.1); no typmod passes it
 /// through.
 pub(crate) fn adjust_interval_typmod(iv: Interval, tm: Option<TemporalTypmod>) -> Result<Interval> {
@@ -591,6 +616,7 @@ pub(crate) fn cast_array_typmod(v: Value, tm: Typmod) -> Result<Value> {
             Value::Timestamp(m) => Value::Timestamp(adjust_timestamp_typmod(m, tm.temporal)?),
             Value::Timestamptz(m) => Value::Timestamptz(adjust_timestamp_typmod(m, tm.temporal)?),
             Value::Interval(iv) => Value::Interval(adjust_interval_typmod(iv, tm.temporal)?),
+            Value::Time(t) => Value::Time(adjust_time_typmod(t, tm.temporal)),
             other => other,
         });
     }
@@ -1149,6 +1175,7 @@ pub(crate) fn rexpr_const_to_value(node: &RExpr) -> Result<Value> {
         RExpr::ConstTimestamp(m) => Value::Timestamp(*m),
         RExpr::ConstTimestamptz(m) => Value::Timestamptz(*m),
         RExpr::ConstDate(d) => Value::Date(*d),
+        RExpr::ConstTime(t) => Value::Time(*t),
         RExpr::ConstInterval(iv) => Value::Interval(*iv),
         RExpr::ConstJson(s) => Value::Json(s.clone()),
         RExpr::ConstJsonPath(s) => Value::JsonPath(s.clone()),

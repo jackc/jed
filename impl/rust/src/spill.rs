@@ -573,6 +573,11 @@ fn write_value<W: Write>(w: &mut W, v: &Value) -> io::Result<()> {
             w.write_all(&[17])?;
             w.write_all(&d.to_le_bytes())
         }
+        // Time — tag 25 (the i64 µs since midnight); internal scratch format (spec/design/time.md).
+        Value::Time(t) => {
+            w.write_all(&[25])?;
+            w.write_all(&t.to_le_bytes())
+        }
         // Interval — tag 12 (tags 9/10/11 are the Unfetched forms below); months, days, micros.
         Value::Interval(iv) => {
             w.write_all(&[12])?;
@@ -803,6 +808,7 @@ fn read_value<R: Read>(r: &mut R) -> io::Result<Value> {
         7 => Value::Timestamp(read_i64(r)?),
         8 => Value::Timestamptz(read_i64(r)?),
         17 => Value::Date(read_u32(r)? as i32),
+        25 => Value::Time(read_i64(r)?),
         // The page block this value once referenced is long gone, so reconstitute a degenerate
         // form (a): a fresh single-body `Arc` it owns alone (off 0, full length) — lazy-record.md §5a.
         21 => {

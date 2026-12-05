@@ -1,0 +1,92 @@
+# The time casts (spec/design/time.md §7, spec/types/casts.toml) — all explicit:
+#   text / bpchar → time   the §2 parse per row (22007/22008); STABLE like PostgreSQL's time_in
+#   time → text / bpchar   the §3 rendering
+#   timestamp → time       the wall clock's time of day; ±infinity → NULL
+#   timestamptz → time     the session-zone wall clock's time of day; ±infinity → NULL
+#   interval → time        the interval's µs part modulo a day (floor); months and days ignored
+#   time → interval        the time as a span of hours/minutes/seconds
+# date ↔ time is a forbidden pair (42804; PostgreSQL 42846).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.order_by, cast.explicit, cast.string_literal, cast.operator, types.i32, types.text, types.date, types.time, types.interval, types.timestamp, types.timestamptz, types.bpchar, session.timezone
+
+# load-timezone: Asia/Kolkata
+
+statement ok
+CREATE TABLE src (id i32 PRIMARY KEY, s text, ts timestamp, iv interval)
+
+statement ok
+INSERT INTO src VALUES (1, '10:11:12.5', '2024-01-15 10:11:12.123456', '26 hours 30 minutes'), (2, '24:00', '1969-12-31 23:59:59', '-1 hour'), (3, ' 2024-02-29 08:00:00+02 ', 'infinity', '1 month 2 days 03:00'), (4, NULL, NULL, NULL)
+
+query ITTT nosort
+SELECT id, s::time, ts::time, iv::time FROM src ORDER BY id
+----
+1
+10:11:12.5
+10:11:12.123456
+02:30:00
+2
+24:00:00
+23:59:59
+23:00:00
+3
+08:00:00
+NULL
+03:00:00
+4
+NULL
+NULL
+NULL
+
+query T nosort
+SELECT CAST(TIME '10:00:00.25' AS text)
+----
+10:00:00.25
+
+query TT nosort
+SELECT TIME '01:02:03'::interval, TIME '24:00'::interval
+----
+01:02:03
+24:00:00
+
+query T nosort
+SELECT CAST(TIME '07:08:09' AS varchar(5))
+----
+07:08
+
+query T nosort
+SELECT TIMESTAMP '-infinity'::time
+----
+NULL
+
+# timezone: Asia/Kolkata
+query TT nosort
+SELECT TIMESTAMPTZ '2024-01-15 23:30:00+00'::time, TIMESTAMPTZ 'infinity'::time
+----
+05:00:00
+NULL
+
+statement ok
+CREATE TABLE bad (id i32 PRIMARY KEY, s text)
+
+statement ok
+INSERT INTO bad VALUES (1, '25:00')
+
+statement error 22008
+SELECT s::time FROM bad
+
+statement ok
+UPDATE bad SET s = 'noon'
+
+statement error 22007
+SELECT s::time FROM bad
+
+statement error 42804
+SELECT DATE '2024-01-15'::time
+
+statement error 42804
+SELECT TIME '10:00'::date
+
+statement error 42804
+SELECT TIME '10:00'::timestamp
+
+statement error 42804
+SELECT 3600::time

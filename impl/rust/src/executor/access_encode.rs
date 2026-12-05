@@ -1246,6 +1246,7 @@ pub(crate) fn estimator_literal(expr: &RExpr) -> bool {
             | RExpr::ConstJsonb(_)
             | RExpr::ConstTimestamp(_)
             | RExpr::ConstTimestamptz(_)
+            | RExpr::ConstTime(_)
             | RExpr::ConstDate(_)
             | RExpr::ConstInterval(_)
             | RExpr::ConstArray(_)
@@ -1443,6 +1444,7 @@ fn estimator_const_cmp(a: &RExpr, b: &RExpr) -> Option<std::cmp::Ordering> {
         (RExpr::ConstTimestamp(x), RExpr::ConstTimestamp(y))
         | (RExpr::ConstTimestamptz(x), RExpr::ConstTimestamptz(y)) => Some(x.cmp(y)),
         (RExpr::ConstDate(x), RExpr::ConstDate(y)) => Some(x.cmp(y)),
+        (RExpr::ConstTime(x), RExpr::ConstTime(y)) => Some(x.cmp(y)),
         (RExpr::ConstInterval(x), RExpr::ConstInterval(y)) => Some(x.span().cmp(&y.span())),
         _ => None,
     }
@@ -1552,6 +1554,7 @@ fn estimator_bound_src_cmp(
         (BoundSrc::Uuid(x), BoundSrc::Uuid(y)) => Some(x.cmp(y)),
         (BoundSrc::Timestamp(x), BoundSrc::Timestamp(y)) => Some(x.cmp(y)),
         (BoundSrc::Date(x), BoundSrc::Date(y)) => Some(x.cmp(y)),
+        (BoundSrc::Time(x), BoundSrc::Time(y)) => Some(x.cmp(y)),
         (BoundSrc::Text(x), BoundSrc::Text(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
         (BoundSrc::Bytea(x), BoundSrc::Bytea(y)) => Some(x.cmp(y)),
         (BoundSrc::Decimal(x), BoundSrc::Decimal(y)) => Some(x.cmp_value(y)),
@@ -2522,6 +2525,7 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
         | RExpr::ConstJsonb(_)
         | RExpr::ConstTimestamp(_)
         | RExpr::ConstTimestamptz(_)
+        | RExpr::ConstTime(_)
         | RExpr::ConstDate(_)
         | RExpr::ConstInterval(_)
         | RExpr::ConstArray(_)
@@ -2829,6 +2833,7 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
         | RExpr::ConstJsonb(_)
         | RExpr::ConstTimestamp(_)
         | RExpr::ConstTimestamptz(_)
+        | RExpr::ConstTime(_)
         | RExpr::ConstDate(_)
         | RExpr::ConstInterval(_)
         | RExpr::ConstArray(_)
@@ -5412,6 +5417,7 @@ pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: 
         | RExpr::ConstJsonb(_)
         | RExpr::ConstTimestamp(_)
         | RExpr::ConstTimestamptz(_)
+        | RExpr::ConstTime(_)
         | RExpr::ConstDate(_)
         | RExpr::ConstInterval(_)
         | RExpr::ConstNull
@@ -5578,6 +5584,7 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
         ResolvedType::Timestamptz => Type::Scalar(ScalarType::Timestamptz),
         ResolvedType::Interval => Type::Scalar(ScalarType::Interval),
         ResolvedType::Date => Type::Scalar(ScalarType::Date),
+        ResolvedType::Time => Type::Scalar(ScalarType::Time),
         ResolvedType::Array(elem) => {
             let et = resolved_to_key_type(elem)?;
             if !is_keyable_scalar(&et) && !et.is_enum() {
@@ -5953,6 +5960,7 @@ pub(crate) fn is_gist_scalar_type(ty: &Type) -> bool {
         || ty.is_timestamp()
         || ty.is_timestamptz()
         || ty.is_date()
+        || ty.is_time()
 }
 
 /// A keyable scalar the GiST scalar `=` opclass will eventually admit but defers this slice
@@ -6273,7 +6281,8 @@ pub(crate) fn encode_key_value(
         | ScalarType::Int64
         | ScalarType::Timestamp
         | ScalarType::Timestamptz
-        | ScalarType::Date => Ok(encode_int(ty, n)),
+        | ScalarType::Date
+        | ScalarType::Time => Ok(encode_int(ty, n)),
         _ => Err(key_kind_mismatch()),
     };
     Ok(match value {
@@ -6282,6 +6291,7 @@ pub(crate) fn encode_key_value(
         Value::Uuid(u) => u.to_vec(),
         Value::Timestamp(m) | Value::Timestamptz(m) => int_key(*m)?,
         Value::Date(d) => int_key(*d as i64)?,
+        Value::Time(t) => int_key(*t)?,
         Value::Text(s) => match coll {
             Some(c) => collation::sort_key(c, s)?,
             None => encode_terminated(s.as_bytes()),
@@ -6483,6 +6493,7 @@ pub(crate) fn is_keyable_scalar(ty: &Type) -> bool {
         || ty.is_timestamp()
         || ty.is_timestamptz()
         || ty.is_date()
+        || ty.is_time()
         || ty.is_interval()
         || ty.is_float()
 }
@@ -7238,6 +7249,7 @@ pub(crate) fn const_source(
         RExpr::ConstTimestamp(m) if pk_type.is_timestamp() => Some(BoundSrc::Timestamp(*m)),
         RExpr::ConstTimestamptz(m) if pk_type.is_timestamptz() => Some(BoundSrc::Timestamp(*m)),
         RExpr::ConstDate(d) if pk_type.is_date() => Some(BoundSrc::Date(*d)),
+        RExpr::ConstTime(t) if pk_type.is_time() => Some(BoundSrc::Time(*t)),
         RExpr::ConstText(s) if pk_type.is_text() => Some(BoundSrc::Text(s.clone())),
         // A bpchar key holds the stripped value, so the probe is the stripped string (§2.18).
         RExpr::ConstBpchar(s) if pk_type.is_bpchar() => {
@@ -8064,6 +8076,7 @@ pub(crate) fn encode_bound_key(
         BoundSrc::Uuid(u) => BoundKey::Key(u.to_vec()),
         BoundSrc::Timestamp(m) => BoundKey::Key(encode_int(pk_ty, *m)),
         BoundSrc::Date(d) => BoundKey::Key(encode_int(pk_ty, *d as i64)),
+        BoundSrc::Time(t) => BoundKey::Key(encode_int(pk_ty, *t)),
         BoundSrc::Text(s) => encode_text_bound(s, coll),
         BoundSrc::Bytea(b) => BoundKey::Key(encode_terminated(b)),
         BoundSrc::Decimal(d) => BoundKey::Key(d.encode_key()),
@@ -8136,6 +8149,7 @@ pub(crate) fn encode_value_key(pk_ty: ScalarType, v: &Value, coll: Option<&Colla
         }
         Value::Timestamp(m) | Value::Timestamptz(m) => BoundKey::Key(encode_int(pk_ty, *m)),
         Value::Date(d) => BoundKey::Key(encode_int(pk_ty, *d as i64)),
+        Value::Time(t) => BoundKey::Key(encode_int(pk_ty, *t)),
         Value::Text(s) => encode_text_bound(s, coll),
         Value::Bpchar(s) => encode_text_bound(crate::value::bpchar_trim(s), coll),
         Value::Bytea(b) => BoundKey::Key(encode_terminated(b)),
@@ -8496,6 +8510,7 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
         | RExpr::ConstEnum(_)
         | RExpr::ConstTimestamp(_)
         | RExpr::ConstTimestamptz(_)
+        | RExpr::ConstTime(_)
         | RExpr::ConstDate(_)
         | RExpr::ConstInterval(_)
         | RExpr::ConstNull => true,

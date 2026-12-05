@@ -1647,6 +1647,7 @@ impl Engine {
                 | ResolvedType::Timestamp
                 | ResolvedType::Timestamptz
                 | ResolvedType::Date
+                | ResolvedType::Time
                 | ResolvedType::Interval
                 | ResolvedType::Float(_)
                 | ResolvedType::Json

@@ -698,6 +698,7 @@ pub(crate) enum BoundSrc {
     Uuid([u8; 16]),
     Timestamp(i64),
     Date(i32),
+    Time(i64),
     Text(String),
     Bytea(Vec<u8>),
     Decimal(Decimal),

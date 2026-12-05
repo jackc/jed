@@ -350,7 +350,13 @@ pub(crate) fn resolve_json_passing(
                 | ResolvedType::Text,
                 false,
             ) => r,
-            (ResolvedType::Date | ResolvedType::Timestamp | ResolvedType::Timestamptz, false) => {
+            (
+                ResolvedType::Date
+                | ResolvedType::Time
+                | ResolvedType::Timestamp
+                | ResolvedType::Timestamptz,
+                false,
+            ) => {
                 return unsupported("date/time");
             }
             (_, false) => to_jsonb(r, ty, params),

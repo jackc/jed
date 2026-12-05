@@ -154,6 +154,7 @@ impl RExpr {
             RExpr::ConstTimestamp(m) => Ok(Value::Timestamp(*m)),
             RExpr::ConstTimestamptz(m) => Ok(Value::Timestamptz(*m)),
             RExpr::ConstDate(d) => Ok(Value::Date(*d)),
+            RExpr::ConstTime(t) => Ok(Value::Time(*t)),
             RExpr::ConstInterval(iv) => Ok(Value::Interval(*iv)),
             RExpr::ConstJson(s) => Ok(Value::Json(s.clone())),
             RExpr::ConstJsonPath(s) => Ok(Value::JsonPath(s.clone())),
@@ -333,6 +334,11 @@ impl RExpr {
                     Value::Interval(iv) if target.is_interval() => {
                         Ok(Value::Interval(adjust_interval_typmod(iv, *temporal)?))
                     }
+                    // time(p) over a time (spec/design/time.md §4): round to the precision.
+                    Value::Time(t) if target.is_time() => {
+                        Ok(Value::Time(adjust_time_typmod(t, *temporal)))
+                    }
+                    Value::Time(_) => unreachable!("resolver rejects a time cast operand"),
                     Value::Timestamp(_) | Value::Timestamptz(_) => {
                         unreachable!("resolver rejects a timestamp cast operand")
                     }
@@ -596,6 +602,7 @@ impl RExpr {
                         unreachable!("resolver rejects a timestamp unary minus")
                     }
                     Value::Date(_) => unreachable!("resolver rejects a date unary minus"),
+                    Value::Time(_) => unreachable!("resolver rejects a time unary minus"),
                     Value::Interval(iv) => Ok(Value::Interval(iv.neg()?)),
                     Value::Composite(_) => {
                         unreachable!("resolver rejects a composite unary minus")
@@ -636,6 +643,11 @@ impl RExpr {
                 // date ± interval → timestamp. A Date operand is present iff this is date
                 // arithmetic (the resolver settled `result` accordingly), so intercept it before
                 // the interval/timestamp/integer dispatch below (which assume non-date operands).
+                // Time arithmetic (spec/design/time.md §6) — checked first: `date + time` has a
+                // Date operand but is time arithmetic.
+                if matches!(a, Value::Time(_)) || matches!(b, Value::Time(_)) {
+                    return eval_time_arith(*op, a, b, *result);
+                }
                 if matches!(a, Value::Date(_)) || matches!(b, Value::Date(_)) {
                     return eval_date_arith(*op, a, b, *result);
                 }
@@ -1970,6 +1982,7 @@ impl RExpr {
                     Value::Null => return Ok(Value::Null),
                     Value::Timestamp(mc) => ExtractSrc::Timestamp(mc),
                     Value::Date(d) => ExtractSrc::Date(d),
+                    Value::Time(t) => ExtractSrc::Time(t),
                     Value::Interval(iv) => ExtractSrc::Interval(iv),
                     Value::Timestamptz(mc) => {
                         // `epoch` is zone-independent (the instant); every other field decomposes in
@@ -2626,6 +2639,37 @@ impl RExpr {
                             geti(2),
                         )?))
                     }
+                    ScalarFunc::MakeTime => {
+                        // make_time(hour, min, sec) (spec/design/time.md §8): PG's
+                        // float_time_overflows bounds; `sec` folds to µs like make_timestamp's.
+                        let geti = |k: usize| match &vals[k] {
+                            Value::Int(n) => *n,
+                            _ => unreachable!("resolver restricts make_time's fields to integers"),
+                        };
+                        let sec = match &vals[2] {
+                            Value::Float64(f) => *f,
+                            Value::Float32(f) => *f as f64,
+                            _ => unreachable!("resolver restricts make_time's sec to a float"),
+                        };
+                        Ok(Value::Time(crate::time::make_time(geti(0), geti(1), sec)?))
+                    }
+                    ScalarFunc::LocalTime | ScalarFunc::LocalTimestamp => {
+                        // LOCALTIME / LOCALTIMESTAMP (functions.md §12, time.md §8): the statement
+                        // clock read as a session-zone wall clock — one timezone unit.
+                        let zr = env.exec.session.time_zone.clone();
+                        m.charge(COSTS.timezone);
+                        m.guard()?;
+                        let mut r = env.rng.get();
+                        let clock = r.statement_clock_micros(&env.exec.session.env);
+                        env.rng.set(r);
+                        let local = crate::timezone::instant_to_local_micros(&zr, clock)
+                            .ok_or_else(crate::timestamp::zone_shift_out_of_range)?;
+                        Ok(if matches!(func, ScalarFunc::LocalTime) {
+                            Value::Time(crate::time::time_of_day(local))
+                        } else {
+                            Value::Timestamp(local)
+                        })
+                    }
                     ScalarFunc::CurrentDate => {
                         // CURRENT_DATE (functions.md §12, date.md §6): the statement clock's day
                         // in the session zone — the 'today' literal as a function. STABLE;
@@ -2652,6 +2696,7 @@ impl RExpr {
                             Value::Date(d) => ExtractSrc::Timestamp(date_midnight_micros(*d)?),
                             Value::Timestamp(mc) => ExtractSrc::Timestamp(*mc),
                             Value::Interval(iv) => ExtractSrc::Interval(*iv),
+                            Value::Time(t) => ExtractSrc::Time(*t),
                             Value::Timestamptz(mc) => {
                                 let mc = *mc;
                                 if field == "epoch"
@@ -4010,6 +4055,7 @@ fn array_has_scalar_elems(a: &ArrayVal, to_elem: &Option<ColType>) -> bool {
         Value::Bpchar(_) => s.is_bpchar(),
         Value::Timestamp(_) => s.is_timestamp(),
         Value::Timestamptz(_) => s.is_timestamptz(),
+        Value::Time(_) => s.is_time(),
         Value::Interval(_) => s.is_interval(),
         _ => false,
     })

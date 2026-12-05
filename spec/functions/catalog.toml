@@ -1931,6 +1931,94 @@ null           = "propagates"
 precedence     = 40
 errors         = ["22008"]
 
+# --- arithmetic operators (time) ---------------------------------------------
+# PostgreSQL's time operators (../design/time.md §6). `time − time → interval` (micros = a − b,
+# months/days 0). `time ± interval → time` and `interval + time → time` add/subtract the interval's
+# MICROS only (months and days are ignored) and wrap modulo a day with a FLOOR modulo
+# (time_pl_interval), so the result is 00:00:00 … 23:59:59.999999 — never 24:00:00. `date + time` /
+# `time + date → timestamp` widens the date to midnight (the date → timestamp cast, 22008 past the
+# timestamp range) and adds the time; a ±infinity date stays that infinity. Every other time
+# combination (time + time, time * n, interval − time, timestamp ± time) is 42804 — PostgreSQL
+# reaches those only through its implicit time → interval cast (time.md §9).
+
+[[operator]]
+volatility     = "immutable"
+name           = "sub"
+symbol         = "-"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["time", "time"]
+arg_resolution = "none"
+result         = "interval"
+null           = "propagates"
+precedence     = 40
+errors         = []
+
+[[operator]]
+volatility     = "immutable"
+name           = "add"
+symbol         = "+"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["time", "interval"]
+arg_resolution = "none"
+result         = "time"
+null           = "propagates"
+precedence     = 40
+errors         = []
+
+[[operator]]
+volatility     = "immutable"
+name           = "add"
+symbol         = "+"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["interval", "time"]
+arg_resolution = "none"
+result         = "time"
+null           = "propagates"
+precedence     = 40
+errors         = []
+
+[[operator]]
+volatility     = "immutable"
+name           = "sub"
+symbol         = "-"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["time", "interval"]
+arg_resolution = "none"
+result         = "time"
+null           = "propagates"
+precedence     = 40
+errors         = []
+
+[[operator]]
+volatility     = "immutable"
+name           = "add"
+symbol         = "+"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["date", "time"]
+arg_resolution = "none"
+result         = "timestamp"
+null           = "propagates"
+precedence     = 40
+errors         = ["22008"]
+
+[[operator]]
+volatility     = "immutable"
+name           = "add"
+symbol         = "+"
+kind           = "arithmetic"
+arity          = 2
+arg_families   = ["time", "date"]
+arg_resolution = "none"
+result         = "timestamp"
+null           = "propagates"
+precedence     = 40
+errors         = ["22008"]
+
 # --- arithmetic operators (f64) ------------------------------------------
 # The float-family OVERLOAD of the arithmetic operators. f64 ⊕ f64 → f64 for
 # + - * / % and unary -, each the IEEE 754 CORRECTLY-ROUNDED operation (round-ties-to-even),
@@ -3074,6 +3162,67 @@ result         = "f64"
 null           = "propagates"
 errors         = ["22023", "0A000"]
 volatility     = "immutable"
+
+# --- time functions (../design/time.md §8) -------------------------------------
+# make_time(hour, min, sec) → time: PostgreSQL's make_time with float_time_overflows' checks — hour
+# 0..24, min 0..59, sec (double precision) rounded to µs within 0 ..= 60 s, and the whole time of day
+# not past 24:00:00, else 22008. sec folds to µs as make_timestamp's does (half away from zero;
+# PostgreSQL's rint differs only at an exact half-µs tie). PostgreSQL's parameter names. Immutable.
+[[operator]]
+name           = "make_time"
+kind           = "function"
+arity          = 3
+arg_families   = ["integer", "integer", "float"]
+arg_names      = ["hour", "min", "sec"]
+arg_resolution = "none"
+result         = "time"
+null           = "propagates"
+errors         = ["22008"]
+volatility     = "immutable"
+
+# date_part(field, time) → f64: PostgreSQL's time_part_common through the shared extract kernel —
+# microseconds / milliseconds / second / minute / hour / epoch; any other recognized unit is 0A000,
+# an unknown unit or a reserved word 22023, validated per row at eval. Immutable.
+[[operator]]
+name           = "date_part"
+kind           = "function"
+arity          = 2
+arg_families   = ["text", "time"]
+arg_resolution = "none"
+result         = "f64"
+null           = "propagates"
+errors         = ["22023", "0A000"]
+volatility     = "immutable"
+
+# localtime() → time and localtimestamp() → timestamp: the statement clock (entropy.md §5) read as a
+# wall clock in the SESSION zone — its time of day, or the whole wall clock (one timezone cost unit
+# beyond the call's operator_eval). STABLE like now(). Normally spelled as the bare SQL keywords
+# LOCALTIME / LOCALTIMESTAMP, which the parser desugars to these calls; LOCALTIME(p) /
+# LOCALTIMESTAMP(p) desugar to a cast of the call to time(p) / timestamp(p), and CURRENT_TIMESTAMP(p)
+# to now()::timestamptz(p) (functions.md §12). jed also resolves the explicit localtime() /
+# localtimestamp() call spellings, which PostgreSQL rejects — the current_date() precedent.
+# Un-indexable (42P17), like every clock reader.
+[[operator]]
+name           = "localtime"
+kind           = "function"
+arity          = 0
+arg_families   = []
+arg_resolution = "none"
+result         = "time"
+null           = "propagates"
+errors         = []
+volatility     = "stable"
+
+[[operator]]
+name           = "localtimestamp"
+kind           = "function"
+arity          = 0
+arg_families   = []
+arg_resolution = "none"
+result         = "timestamp"
+null           = "propagates"
+errors         = []
+volatility     = "stable"
 
 # --- data-type formatting functions --------------------------------------------
 # PostgreSQL's template-driven formatting surface (../design/formatting.md): to_char renders a

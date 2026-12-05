@@ -66,6 +66,7 @@ pub(crate) fn datum_to_json(
         }
         // The datetimes take PostgreSQL's JsonEncodeDateTime (XSD) form.
         Value::Date(d) => json::write_json_string(&crate::date::render_date(*d), out),
+        Value::Time(t) => json::write_json_string(&crate::time::render_time(*t), out),
         Value::Timestamp(m) => {
             json::write_json_string(&crate::timestamp::render_timestamp_xsd(*m), out)
         }
@@ -179,6 +180,7 @@ pub(crate) fn datum_to_jsonb(
             }
         }
         Value::Date(d) => JsonNode::String(crate::date::render_date(*d)),
+        Value::Time(t) => JsonNode::String(crate::time::render_time(*t)),
         Value::Timestamp(m) => JsonNode::String(crate::timestamp::render_timestamp_xsd(*m)),
         Value::Timestamptz(m) => {
             JsonNode::String(crate::timestamp::render_timestamptz_xsd_in(*m, zone)?)
@@ -239,6 +241,7 @@ pub(crate) fn json_key_text(v: &Value, zone: &crate::timezone::ZoneRef) -> Resul
         Value::Decimal(d) => d.render(),
         Value::Text(s) | Value::Bpchar(s) => s.clone(),
         Value::Date(d) => crate::date::render_date(*d),
+        Value::Time(t) => crate::time::render_time(*t),
         Value::Timestamp(m) => crate::timestamp::render_timestamp_xsd(*m),
         Value::Timestamptz(m) => crate::timestamp::render_timestamptz_xsd_in(*m, zone)?,
         Value::Float32(_) | Value::Float64(_) => {

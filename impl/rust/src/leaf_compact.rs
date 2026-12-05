@@ -104,6 +104,7 @@ fn key_derivable(ty: &ColType) -> bool {
                 | ScalarType::Timestamp
                 | ScalarType::Timestamptz
                 | ScalarType::Date
+                | ScalarType::Time
         )
     )
 }
@@ -115,6 +116,7 @@ fn fixed_key_width(ty: &ColType) -> Option<usize> {
             ScalarType::Int16 => Some(2),
             ScalarType::Int32 | ScalarType::Date | ScalarType::Float32 => Some(4),
             ScalarType::Int64
+            | ScalarType::Time
             | ScalarType::Timestamp
             | ScalarType::Timestamptz
             | ScalarType::Float64 => Some(8),
@@ -139,6 +141,7 @@ pub(super) fn for_eligible(ty: &ColType) -> bool {
                 | ScalarType::Timestamp
                 | ScalarType::Timestamptz
                 | ScalarType::Date
+                | ScalarType::Time
         ) | ColType::FixedDecimal {
             width: 2 | 4 | 8,
             ..
@@ -383,6 +386,7 @@ pub(super) fn for_slot(ty: &ColType, w: usize, v: &Value) -> u64 {
         (_, Value::Int(n)) => *n,
         (_, Value::Timestamp(m) | Value::Timestamptz(m)) => *m,
         (_, Value::Date(d)) => *d as i64,
+        (_, Value::Time(t)) => *t,
         (ColType::FixedDecimal { scale, .. }, Value::Decimal(d)) => if *scale >= 0 {
             d.unscaled_i64(*scale as u32)
         } else {

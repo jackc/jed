@@ -2139,6 +2139,7 @@ impl Engine {
             | RExpr::ConstJsonb(_)
             | RExpr::ConstTimestamp(_)
             | RExpr::ConstTimestamptz(_)
+            | RExpr::ConstTime(_)
             | RExpr::ConstDate(_)
             | RExpr::ConstInterval(_)
             | RExpr::ConstArray(_)

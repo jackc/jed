@@ -1,0 +1,109 @@
+# Functions over time (spec/design/time.md §8): EXTRACT / date_part (microseconds, milliseconds,
+# second, minute, hour — 24 at 24:00:00 — and epoch, the seconds since midnight; every other
+# recognized unit is 0A000, an unknown unit 22023), make_time(hour, min, sec) (PostgreSQL's bounds:
+# hour 0..24, min 0..59, sec 0..60, the total at most 24:00:00, else 22008), and min / max.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.order_by, query.aggregates, query.group_by, types.i32, types.time, types.f64, func.date_part, expr.extract
+
+query DDDDDD nosort
+SELECT EXTRACT(microseconds FROM TIME '10:11:12.123456'), EXTRACT(milliseconds FROM TIME '10:11:12.123456'), EXTRACT(second FROM TIME '10:11:12.123456'), EXTRACT(minute FROM TIME '10:11:12.123456'), EXTRACT(hour FROM TIME '10:11:12.123456'), EXTRACT(epoch FROM TIME '10:11:12.123456')
+----
+12123456
+12123.456
+12.123456
+11
+10
+36672.123456
+
+query DDD nosort
+SELECT EXTRACT(hour FROM TIME '24:00'), EXTRACT(second FROM TIME '24:00'), EXTRACT(epoch FROM TIME '24:00')
+----
+24
+0.000000
+86400.000000
+
+query DD nosort
+SELECT EXTRACT(epoch FROM TIME '00:00:00.000001'), EXTRACT(HOURS FROM TIME '05:00')
+----
+0.000001
+5
+
+query RRRR nosort
+SELECT date_part('hour', TIME '10:11:12.5'), date_part('second', TIME '10:11:12.5'), date_part('epoch', TIME '10:11:12.123456'), date_part('milliseconds', TIME '00:00:01.5')
+----
+10
+12.5
+36672.123456
+1500
+
+statement error 0A000
+SELECT EXTRACT(day FROM TIME '10:00')
+
+statement error 0A000
+SELECT date_part('year', TIME '10:00')
+
+statement error 0A000
+SELECT EXTRACT(timezone FROM TIME '10:00')
+
+statement error 22023
+SELECT EXTRACT(fortnight FROM TIME '10:00')
+
+statement error 22023
+SELECT date_part('infinity', TIME '10:00')
+
+query TTTT nosort
+SELECT make_time(8, 15, 23.5), make_time(0, 0, 0), make_time(24, 0, 0), make_time(10, 11, 60)
+----
+08:15:23.5
+00:00:00
+24:00:00
+10:12:00
+
+query T nosort
+SELECT make_time(hour => 1, min => 2, sec => 3.25)
+----
+01:02:03.25
+
+statement error 22008
+SELECT make_time(24, 0, 0.000001)
+
+statement error 22008
+SELECT make_time(-1, 0, 0)
+
+statement error 22008
+SELECT make_time(10, 60, 0)
+
+statement error 22008
+SELECT make_time(10, 0, 60.000001)
+
+statement error 22008
+SELECT make_time(10, 0, -0.5)
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, v time)
+
+statement ok
+INSERT INTO t VALUES (1, 1, '09:00'), (2, 1, '17:30'), (3, 2, '24:00'), (4, 2, '00:00:00.5'), (5, 2, NULL)
+
+query ITT nosort
+SELECT g, min(v), max(v) FROM t GROUP BY g ORDER BY g
+----
+1
+09:00:00
+17:30:00
+2
+00:00:00.5
+24:00:00
+
+query ID nosort
+SELECT id, EXTRACT(hour FROM v) FROM t ORDER BY id
+----
+1
+9
+2
+17
+3
+24
+4
+0
+5
+NULL

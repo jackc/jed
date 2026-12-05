@@ -1029,6 +1029,7 @@ pub(crate) fn scalar_for_param_hint(rt: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Timestamp => Some(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
         ResolvedType::Date => Some(ScalarType::Date),
+        ResolvedType::Time => Some(ScalarType::Time),
         ResolvedType::Interval => Some(ScalarType::Interval),
         ResolvedType::Json => Some(ScalarType::Json),
         ResolvedType::JsonPath => Some(ScalarType::JsonPath),
@@ -1322,6 +1323,7 @@ pub(crate) fn require_bool(ty: &ResolvedType, msg: &str) -> Result<()> {
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
+        | ResolvedType::Time
         | ResolvedType::Interval
         | ResolvedType::Float(_)
         | ResolvedType::Json
@@ -1455,7 +1457,7 @@ pub(crate) fn resolve_type_and_typmod(
                         ..Typmod::NONE
                     },
                 ))
-            } else if ty.is_timestamp() || ty.is_timestamptz() || ty.is_interval() {
+            } else if ty.is_timestamp() || ty.is_timestamptz() || ty.is_time() || ty.is_interval() {
                 Ok((
                     ty,
                     Typmod {
@@ -2080,6 +2082,11 @@ pub(crate) fn coerce_string_literal(
             ResolvedType::Interval,
         ),
         ScalarType::Date => (RExpr::ConstDate(parse_date(s)?), ResolvedType::Date),
+        // A `time(p)` target rounds the parsed value (time.md §4).
+        ScalarType::Time => (
+            RExpr::ConstTime(adjust_time_typmod(crate::time::parse_time(s)?, tm.temporal)),
+            ResolvedType::Time,
+        ),
         // `json '…'` / CAST('…' AS json) — validate well-formedness, store the bytes verbatim
         // (spec/design/json.md §4); malformed → 22P02.
         ScalarType::Json => {
@@ -2574,7 +2581,7 @@ pub(crate) fn check_conflict_names(catalog: &Engine, c: &ConflictColumn) -> Resu
 }
 
 /// Every scalar type, for the operator-class name set.
-const ALL_SCALARS: [ScalarType; 17] = [
+const ALL_SCALARS: [ScalarType; 18] = [
     ScalarType::Int16,
     ScalarType::Int32,
     ScalarType::Int64,
@@ -2589,6 +2596,7 @@ const ALL_SCALARS: [ScalarType; 17] = [
     ScalarType::Float32,
     ScalarType::Float64,
     ScalarType::Date,
+    ScalarType::Time,
     ScalarType::Json,
     ScalarType::Jsonb,
     ScalarType::JsonPath,

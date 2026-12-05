@@ -446,6 +446,27 @@ family = "date"
 storable = true
 encoding = { method = "int-be-signflip", width_bytes = 4 }
 
+# --- time: a time of day (../design/time.md) ---------------------------------
+# PostgreSQL's `time` (`time without time zone`): hours/minutes/seconds/µs with NO date and NO
+# zone. A value is an i64 count of MICROSECONDS SINCE MIDNIGHT, 0 ..= 86_400_000_000 — the top
+# value is 24:00:00, a distinct end-of-day time (PG). No infinity sentinels. STORABLE (on-disk type
+# code 24, format_version 66 — ../fileformat/format.md): a timestamp (type code 9) for every byte
+# rule — the 8-byte body, the u8 precision typmod slot (time(p), 0..6), the fixed-width leaf slot —
+# plus a reader range check (XX001). The int-be-signflip KEY encoding (width 8) is exercised: a time
+# PRIMARY KEY / index is supported. A value is written as a single-quoted string in a time context
+# or with the `TIME '...'` keyword literal: HH:MM[:SS[.frac]], optionally behind a validated-then-
+# dropped date, with an ignored numeric offset (time.md §2). Malformed input traps 22007; an
+# out-of-range field 22008. Its own family: no implicit time -> interval (a documented PG
+# divergence, time.md §9). `time with time zone` / `timetz` is NOT implemented (a maintainer
+# decision, time.md) — 0A000. No bits/min/max/overflow/rank; no collation. width_bytes = 8.
+[[type]]
+id = "time"
+btree_opclass = "time_ops"
+aliases = ["time without time zone"]
+family = "time"
+storable = true
+encoding = { method = "int-be-signflip", width_bytes = 8 }
+
 # --- json: JSON text stored VERBATIM (../design/json.md §4) --------------------
 # PostgreSQL's `json` type: `json_in` validates RFC-8259 well-formedness and stores the
 # original UTF-8 bytes VERBATIM — insignificant whitespace, original object key order, and

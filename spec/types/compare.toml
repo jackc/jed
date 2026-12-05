@@ -86,6 +86,13 @@ strategy = "none"
 family = "date"
 strategy = "none"
 
+# time has a single type with no promotion tower: two time operands compare directly by the i64
+# microseconds since midnight (../design/time.md §5). No cross-family rule — time × interval /
+# timestamp / text is 42804 (PG's implicit time -> interval cast is not adopted, time.md §9).
+[[promotion]]
+family = "time"
+strategy = "none"
+
 # float (f32, f64) forms a PROMOTION TOWER like the integers (strategy = "max-rank"):
 # when two floats of different width meet, both widen to the higher-rank type (f32 -> f64,
 # lossless) before comparison/arithmetic — exactly the integer rule, and matching PG (real promotes
@@ -218,6 +225,13 @@ via = "none"
 [[comparable]]
 left_family = "date"
 right_family = "date"
+via = "none"
+
+# time × time only (../design/time.md §5): signed numeric order of the µs since midnight, so
+# 24:00:00 is the largest value. Every cross-family pair is 42804.
+[[comparable]]
+left_family = "time"
+right_family = "time"
 via = "none"
 
 # float × float (either width). via = "promote": a mixed-width pair widens to the higher rank

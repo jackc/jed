@@ -199,7 +199,9 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // element key, or `0x02` alone, the empty item an element-less array carries (spec/design/gin.md §4).
 // v65: GiST follow-ons — the v27 `has_predicate` bit is legal on any GiST index, not only one that
 // backs a partial exclusion (a partial GiST index serves reads, spec/design/gist.md §5.1).
-pub(crate) const FORMAT_VERSION: u16 = 65;
+// v66: time — type code 24 with a timestamp's body, typmod slot, leaf slot and key; a decoded
+// time outside 0..=24:00:00 is corrupt (spec/design/time.md §5).
+pub(crate) const FORMAT_VERSION: u16 = 66;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -602,6 +604,8 @@ pub(crate) fn type_code_for_scalar(ty: ScalarType) -> u8 {
         ScalarType::JsonPath => 20,
         // `bpchar` (spec/design/bpchar.md §8, format v60): a text-shaped body and typmod slot.
         ScalarType::Bpchar => 23,
+        // `time` (spec/design/time.md §5, format v66): a timestamp's body and typmod slot.
+        ScalarType::Time => 24,
     }
 }
 
@@ -772,6 +776,7 @@ fn scalar_for_type_code(code: u8) -> Option<ScalarType> {
         // `jsonpath` reserves code 20 (non-storable this slice, so never actually decoded off disk).
         20 => Some(ScalarType::JsonPath),
         23 => Some(ScalarType::Bpchar),
+        24 => Some(ScalarType::Time),
         _ => None,
     }
 }
@@ -1322,6 +1327,8 @@ fn encode_scalar(ty: ScalarType, v: &Value) -> Vec<u8> {
         // A date stores its i32 day count via the same fixed-width (4-byte) order-preserving
         // codec as i32 (the sentinels are ordinary extreme values; spec/design/date.md).
         Value::Date(d) => encode_nullable(ty, Some(*d as i64)),
+        // A time stores its i64 µs since midnight as a timestamp does (spec/design/time.md §5).
+        Value::Time(t) => encode_nullable(ty, Some(*t)),
         Value::Text(s) | Value::Bpchar(s) => {
             let bytes = s.as_bytes();
             let mut out = Vec::with_capacity(3 + bytes.len());
@@ -1499,7 +1506,7 @@ pub(crate) fn fixed_value_width(ty: &ColType) -> Option<usize> {
             ScalarType::Int64 => Some(8),
             ScalarType::Bool => Some(1),
             ScalarType::Uuid => Some(16),
-            ScalarType::Timestamp | ScalarType::Timestamptz => Some(8),
+            ScalarType::Timestamp | ScalarType::Timestamptz | ScalarType::Time => Some(8),
             ScalarType::Date => Some(4),
             ScalarType::Interval => Some(16),
             ScalarType::Float64 => Some(8),
@@ -10018,6 +10025,16 @@ fn read_inline_scalar(
             let vb = take(buf, pos, ty.width_bytes())?;
             Ok(Value::Date(decode_int(ty, vb) as i32))
         }
+        ScalarType::Time => {
+            // 8-byte µs since midnight, a timestamp's codec; outside 0..=24:00:00 is corrupt
+            // (spec/design/time.md §5).
+            let vb = take(buf, pos, ty.width_bytes())?;
+            let t = decode_int(ty, vb);
+            if !crate::time::is_valid_time(t) {
+                return Err(corrupt("time value out of range"));
+            }
+            Ok(Value::Time(t))
+        }
         ScalarType::Interval => {
             // Fixed 16-byte body: i32 months + i32 days + i64 micros, big-endian (no sign-flip).
             let months = i32::from_be_bytes(
@@ -10479,7 +10496,7 @@ fn push_temporal_typmod(out: &mut Vec<u8>, s: ScalarType, tm: Option<TemporalTyp
     let precision = tm
         .and_then(|t| t.precision)
         .unwrap_or(NO_TEMPORAL_PRECISION);
-    if s.is_timestamp() || s.is_timestamptz() {
+    if s.is_timestamp() || s.is_timestamptz() || s.is_time() {
         out.push(precision);
     } else if s.is_interval() {
         out.push(tm.map_or(0, |t| t.fields));
@@ -10494,7 +10511,7 @@ fn read_temporal_typmod(
     pos: &mut usize,
     s: ScalarType,
 ) -> Result<Option<TemporalTypmod>> {
-    let is_ts = s.is_timestamp() || s.is_timestamptz();
+    let is_ts = s.is_timestamp() || s.is_timestamptz() || s.is_time();
     if !is_ts && !s.is_interval() {
         return Ok(None);
     }
