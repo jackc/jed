@@ -96,6 +96,31 @@ module Sim
     File.exist?(path) ? File.read(path) : nil
   end
 
+  # SQLSTATEs a statement gets only when its SQL is malformed or ill-typed, whatever the database
+  # holds (simulation-testing.md §9): a datatype mismatch, no such function or operator, an
+  # impossible coercion, a syntax error, an undeterminable or ambiguous type. Model uncertainty
+  # after a fault (a lost relaxed commit, a maybe table) explains a missing table, column or index,
+  # never one of these, so any of them is a generator bug, or an engine one, and fails the run.
+  ILL_TYPED = %w[42804 42883 42846 42601 42P18 42725].freeze
+
+  # The first statement of `text` (a transcript) that failed with an ILL_TYPED code, as a failure
+  # string quoting the step from the trace at `path`; nil when there is none.
+  def ill_typed(path, core, text)
+    text.each_line do |line|
+      next unless line.include?('"op":"on"') && line.include?('"error"')
+
+      r = JSON.parse(line)
+      next unless ILL_TYPED.include?(r["error"])
+
+      steps = File.readlines(path, chomp: true).reject { |l| l.start_with?("#") || l.strip.empty? }
+      stmt = steps[r["i"]].to_s
+      stmt = "#{stmt[0, 300]}…" if stmt.size > 300
+      return "#{File.basename(path, '.sim')} [#{core}]: step #{r['i']} failed #{r['error']}, " \
+             "an ill-typed statement the generator should never emit: #{stmt}"
+    end
+    nil
+  end
+
   # Run `paths` on `cores` and report. Returns the list of failure strings. With `images`, every
   # recovery's image is also decoded by the independent checker (check_images).
   def run_and_compare(paths, cores, out, jobs:, images: false)
@@ -112,6 +137,7 @@ module Sim
         end
       end
       transcripts = cores.to_h { |core| [core, transcript(out, name, core)] }.compact
+      transcripts.each { |core, text| (f = ill_typed(path, core, text)) && failures << f }
       next if transcripts.values.uniq.size <= 1
       next if per_core?(path)
 

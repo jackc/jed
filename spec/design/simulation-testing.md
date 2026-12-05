@@ -613,6 +613,14 @@ looks right.
 `scripts/sim_gen.rb` keeps a model of the schema, open sessions, gate holder, and pinned readers.
 With that model it emits mostly valid statements, plus a configurable small fraction of invalid ones
 (`42P01`, `22012`, `23502`), which abort the write block so commit-of-an-aborted-block runs too.
+Every value it writes already has its column's type: an array value is built with the column's
+element type (`ARRAY[…]::i32[]`, a `::numeric` element), because array assignment applies no
+element-wise cast ([array.md](array.md) §4), and the element typmod then applies on storage. A
+statement that fails as ill-typed or malformed (`42804`, `42883`, `42846`, `42601`, `42P18`,
+`42725`) fails the run: the driver (`scripts/sim.rb`) scans each core's transcript for those codes
+and reports the step. Model uncertainty after a fault can explain a missing table, column or index
+(`42P01`, `42703`, `42704`), never one of those, so a rejected statement there is a generator bug
+that would otherwise abort the block silently and leave its writes unexercised.
 Inserts take fresh ids and unique indexes cover only id-derived columns, so constraint errors occur
 only when intended. After a faulted commit the model cannot know whether the commit landed, so every
 table the transaction changed becomes *maybe*: its next use re-establishes it idempotently

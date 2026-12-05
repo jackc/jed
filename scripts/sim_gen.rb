@@ -196,6 +196,7 @@ module SimGen
       @backups = 0          # backup steps emitted: a restore needs one (the runner skips it otherwise)
       @catviews = []        # catalog_split's views on main that may exist (catalog-tree.md §8 step 4)
       @tx_dirty = false     # the open write transaction has issued a statement
+      @posint_array_dropped = false # a dropped table held a posint[] column (its drop may be lost)
     end
 
     def generate
@@ -946,6 +947,7 @@ module SimGen
       t = @working[@rng.pick(names.sort)]
       @txdb = "main"
       @working.delete(t.name)
+      @posint_array_dropped ||= t.cols.any? { |_, type, _| type == "posint[]" }
       @freed = true
       # CASCADE drops the table's materialized views with it (the only objects that depend on it).
       on("DROP TABLE IF EXISTS #{t.name}#{@p.dig('weights', 'matview').positive? ? ' CASCADE' : ''}")
@@ -1106,7 +1108,9 @@ module SimGen
     # ALTER DOMAIN (domain.md §5), rewriting the domain's catalog entry under faults: a check every
     # generated value satisfies (added NOT VALID, or validated by a scan of the posint columns), a
     # check dropped, the default set or dropped. IF EXISTS / fresh names keep each statement valid
-    # whether or not a faulted commit landed. ALTER DOMAIN writes main's catalog.
+    # whether or not a faulted commit landed. ALTER DOMAIN writes main's catalog. A validated ADD is
+    # refused 0A000 while any column holds posint inside an array, so it is NOT VALID whenever a
+    # posint[] column may exist: in a table of the model, or in one whose drop a fault may have lost.
     def domain_alter
       return unless @p["domain"].positive?
       return if @txdb && @txdb != "main"
@@ -1114,11 +1118,16 @@ module SimGen
       @txdb = "main"
       case @rng.range(0, 3)
       when 0
-        on("ALTER DOMAIN posint ADD CONSTRAINT #{fresh('dc')} CHECK (VALUE < 1000000)#{@rng.chance(500) ? ' NOT VALID' : ''}")
+        not_valid = @rng.chance(500) || posint_array_may_exist?
+        on("ALTER DOMAIN posint ADD CONSTRAINT #{fresh('dc')} CHECK (VALUE < 1000000)#{' NOT VALID' if not_valid}")
       when 1 then on("ALTER DOMAIN posint DROP CONSTRAINT IF EXISTS dc#{@rng.range(1, [@next['dc'], 1].max)}")
       when 2 then on("ALTER DOMAIN posint SET DEFAULT #{@rng.range(0, 999)}")
       else on("ALTER DOMAIN posint DROP DEFAULT")
       end
+    end
+
+    def posint_array_may_exist?
+      @posint_array_dropped || @working.each_value.any? { |t| t.cols.any? { |_, type, _| type == "posint[]" } }
     end
 
     def invalid
@@ -1218,9 +1227,11 @@ module SimGen
       when "mood[]" then "ARRAY[#{enum_expr(x)}, #{enum_expr("(#{x} + 1)")}]"
       when "posint" then "(#{x} * #{@rng.range(1, 97)} + #{@rng.range(0, 50)}) % 1000"
       when "posint[]" then "ARRAY[(#{x} % 1000)::posint, NULL]"
+      # An array value must already have the column's array type (array.md §4: no element-wise
+      # assignment cast, unlike PostgreSQL), so integer elements are cast to its element type.
       # Stored through the element typmod: decimals round to scale 2; a text element is cut to 8 by
       # the explicit cast, or fits on assignment (array.md §13).
-      when "decimal(5,2)[]" then "ARRAY[(#{x} % 1000) / 7.0, NULL, #{x} % 997]"
+      when "decimal(5,2)[]" then "ARRAY[(#{x} % 1000) / 7.0, NULL, (#{x} % 997)::decimal]"
       when "varchar(8)[]"
         @rng.chance(500) ? "ARRAY[md5(#{x}::text), NULL]::varchar(8)[]" : "ARRAY[substr(md5(#{x}::text), 1, 8)]"
       # A char(12) value is padded on assignment, or cut by the explicit cast (bpchar.md §3); a
@@ -1235,7 +1246,7 @@ module SimGen
       when "numeric(38,-3)" then "(#{x}) % 1000003 * 98765432109876543210.0"
       when "numeric(5,-2)" then "(#{x}) % 9999900"
       when "numeric(3,5)" then "(#{x}) % 999 / 100000.0"
-      when "numeric(4,-1)[]" then "ARRAY[(#{x}) % 99990, NULL]"
+      when "numeric(4,-1)[]" then "ARRAY[((#{x}) % 99990)::numeric, NULL]"
       # Seconds and milliseconds of the day (time.md §6 wraps modulo a day); every 97th row is the
       # 24:00:00 end of day, the largest value. time(2) rounds the milliseconds on assignment; a
       # time(0)[] rounds each element.
@@ -1248,7 +1259,7 @@ module SimGen
       when "i32[]"
         m = @rng.range(1, 9)
         "CASE (#{x}) % 6 WHEN 0 THEN '{}'::i32[] WHEN 1 THEN NULL WHEN 2 THEN ARRAY[NULL::i32] " \
-          "ELSE ARRAY[(#{x}) % #{m}, (#{x} * 3) % 11, (#{x}) % #{m}] END"
+          "ELSE ARRAY[(#{x}) % #{m}, (#{x} * 3) % 11, (#{x}) % #{m}]::i32[] END"
       end
     end
 
@@ -1279,7 +1290,7 @@ module SimGen
       when "numeric(38,-3)" then "id * #{@rng.range(1, 999_999)}0000000000000000.0"
       when "numeric(5,-2)" then "id * #{@rng.range(1, 97)} % 9999900"
       when "numeric(3,5)" then "-(id % 999) / 100000.0"
-      when "numeric(4,-1)[]" then "ARRAY[id * #{@rng.range(1, 97)} % 99990]"
+      when "numeric(4,-1)[]" then "ARRAY[(id * #{@rng.range(1, 97)} % 99990)::numeric]"
       when "time" then @rng.chance(500) ? "#{name} + interval '#{@rng.range(1, 600)} minutes'" : "time '24:00'"
       when "time(2)" then "#{name} - interval '#{@rng.range(1, 9999)} milliseconds'"
       when "time(0)[]" then "ARRAY[time '12:00:00.5']::time(0)[]"
