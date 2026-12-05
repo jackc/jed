@@ -9,7 +9,7 @@ import (
 )
 
 func main() {
-	db, err := jed.Create(jed.CreateOptions{Path: "app.jed"})
+	db, err := jed.Create("app.jed", jed.CreateOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -8,10 +8,10 @@
 //! generated_row cost contract + the max_cost ceiling, and the deferred-form errors.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn db_with(stmts: &[&str]) -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for s in stmts {
@@ -55,7 +55,7 @@ fn ints(ns: &[i64]) -> Vec<Vec<Value>> {
 
 #[test]
 fn zero_step_is_invalid_parameter_value() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let e = db
@@ -69,7 +69,7 @@ fn zero_step_is_invalid_parameter_value() {
 
 #[test]
 fn alias_forms_and_qualified_column() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // PG's single-column function-alias rule: `AS g` (or the implicit `g`) renames the output
@@ -109,7 +109,7 @@ fn alias_forms_and_qualified_column() {
 
 #[test]
 fn param_argument() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let out = db
@@ -143,7 +143,7 @@ fn sibling_reference_works_implicitly_lateral() {
 
 #[test]
 fn generated_row_cost_and_ceiling() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // 4 generated_row + 4 row_produced.
@@ -161,7 +161,7 @@ fn generated_row_cost_and_ceiling() {
 
 #[test]
 fn mixed_width_promotes_to_the_wider_type() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let out = db
@@ -181,7 +181,7 @@ fn mixed_width_promotes_to_the_wider_type() {
 
 #[test]
 fn i64_overflow_while_stepping_stops_cleanly() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // Stepping past i64::MAX must STOP, not trap: the last representable element is emitted then
@@ -199,7 +199,7 @@ fn i64_overflow_while_stepping_stops_cleanly() {
 
 #[test]
 fn deferred_and_bad_call_errors() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // SELECT-list SRF is deferred — `generate_series` is not a scalar function.

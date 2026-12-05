@@ -32,13 +32,18 @@ fn open_scratch(data_dir: &str, synchronous: Synchronous) -> BoxResult<Box<dyn E
     let locking = bench_locking()?;
     let dir = format!("{data_dir}/scratch-rust-{}", std::process::id());
     std::fs::create_dir_all(&dir)?;
-    let db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(format!("{dir}/scratch.jed"))),
-        locking,
-        environment: bench_environment()?,
-        synchronous,
-        ..Default::default()
-    })
+    let db = Database::create(
+        std::path::PathBuf::from(format!("{dir}/scratch.jed")),
+        CreateOptions {
+            open: OpenOptions {
+                locking,
+                environment: bench_environment()?,
+                synchronous,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .map_err(|e| e.to_string())?;
     let sess = db.session(SessionOptions::default());
     Ok(Box::new(JedEngine {

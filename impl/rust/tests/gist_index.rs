@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, OpenOptions, Outcome, Session, SessionOptions};
+use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) -> Outcome {
     db.query_outcome(sql, &[])
@@ -36,7 +36,7 @@ fn err_code(db: &mut Session, sql: &str) -> String {
 
 /// A table of i32 ranges, one per row, plus a NULL-range and an empty-range row.
 fn ranges_db() -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, r i32range)");
@@ -117,7 +117,7 @@ fn drop_gist_index() {
 
 #[test]
 fn gist_on_unsupported_type_is_42704() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, f f64)");
@@ -133,7 +133,7 @@ fn gist_on_unsupported_type_is_42704() {
 /// the roadmap like each GIN element type — NOT `42704` (which means no opclass exists at all).
 #[test]
 fn gist_on_deferred_scalar_is_0a000() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(
@@ -156,7 +156,7 @@ fn gist_on_deferred_scalar_is_0a000() {
 /// gather (not a PK/btree bound) is what fires.
 #[test]
 fn scalar_gist_equal_gather() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, room i32)");
@@ -212,12 +212,17 @@ fn scalar_gist_file_backed_round_trip() {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gist_scalar_round_trip.jed");
     let _ = std::fs::remove_file(&path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(&path)),
-            skip_fsync: true,
-            page_size: 256,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: 256,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap()
         .session(SessionOptions::default());
         run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, room i32)");
@@ -269,7 +274,7 @@ fn scalar_gist_file_backed_round_trip() {
 
 #[test]
 fn gist_unique_is_0a000() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(
@@ -284,7 +289,7 @@ fn gist_unique_is_0a000() {
 
 #[test]
 fn gist_unknown_access_method_is_42704() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, r i32range)");
@@ -303,12 +308,17 @@ fn gist_file_backed_round_trip() {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gist_round_trip.jed");
     let _ = std::fs::remove_file(&path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(&path)),
-            skip_fsync: true,
-            page_size: 256,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: 256,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap()
         .session(SessionOptions::default());
         run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, r i32range)");
@@ -394,7 +404,7 @@ fn gist_file_backed_round_trip() {
 /// — no two rows may share a `room` AND have overlapping `during`. Needs the scalar `=` opclass
 /// (GX2) for `room` and `range_ops` (GX1) for `during`.
 fn booking_db() -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(
@@ -518,7 +528,7 @@ fn exclude_update_end_state_swap_succeeds() {
 
 #[test]
 fn single_column_range_exclude() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(
@@ -536,7 +546,7 @@ fn single_column_range_exclude() {
 
 #[test]
 fn exclude_type_errors() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // `&&` over a non-range column → 42704 (no range_ops opclass for it).
@@ -590,12 +600,17 @@ fn exclude_file_backed_round_trip() {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gist_exclude_round_trip.jed");
     let _ = std::fs::remove_file(&path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(&path)),
-            skip_fsync: true,
-            page_size: 256,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: 256,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap()
         .session(SessionOptions::default());
         run(

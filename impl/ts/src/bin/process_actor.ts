@@ -97,8 +97,7 @@ try {
     action === "open-remote" || action === "open-remote-read-only"
       ? remoteDatabase()
       : action === "create"
-        ? createDatabase({
-            path,
+        ? createDatabase(path, {
             locking,
             fileLockTimeoutMs,
             idleInTransactionTimeoutMs,

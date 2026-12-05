@@ -185,8 +185,7 @@ function goldens(): { name: string; sql: string[] }[] {
 
 test("the asynchronous image path writes every encrypted golden", async () => {
   for (const g of goldens()) {
-    const db = createDatabase({
-      path: join(scratch, `golden_${g.name}`),
+    const db = createDatabase(join(scratch, `golden_${g.name}`), {
       pageSize: PAGE,
       skipFsync: true,
       credential: ENC_KEY,
@@ -329,8 +328,7 @@ async function opfsRun(): Promise<{ bytes: Uint8Array; summary: string[] }> {
 
 test("an encrypted OPFS database through WebCrypto writes the Node file host's bytes", async () => {
   const path = join(scratch, "webcrypto_control.jed");
-  const control = createDatabase({
-    path,
+  const control = createDatabase(path, {
     pageSize: PAGE,
     skipFsync: true,
     environment: seeded(),
@@ -374,8 +372,7 @@ test("an OPFS credential change through WebCrypto writes the Node file host's by
   const pass: Credential = { passphrase: "changed" };
   const kdf = { memoryKib: 64, iterations: 1, parallelism: 1 };
   const path = join(scratch, "webcrypto_credential.jed");
-  const control = createDatabase({
-    path,
+  const control = createDatabase(path, {
     pageSize: PAGE,
     skipFsync: true,
     environment: seeded(),
@@ -462,8 +459,7 @@ test("OPFS compaction and rekey through WebCrypto write the Node file host's byt
   const pass: Credential = { passphrase: "rotated" };
   const kdf = { memoryKib: 64, iterations: 1, parallelism: 1 };
   const path = join(scratch, "webcrypto_compact.jed");
-  const control = createDatabase({
-    path,
+  const control = createDatabase(path, {
     pageSize: PAGE,
     skipFsync: true,
     environment: seeded(),

@@ -4,7 +4,9 @@ import { parentPort } from "node:worker_threads";
 import { Database } from "../shared.ts";
 import {
   createDatabase,
+  createMemoryDatabase,
   type CreateOptions,
+  type MemoryOptions,
   openDatabase,
   type OpenOptions,
   openRemoteDatabase,
@@ -47,7 +49,21 @@ const server = new RuntimeServer({
       await extension.configure(builder);
     }
     const configured = { ...options, environment: builder.build() };
-    if (args.mode === "create") return createDatabase(configured as CreateOptions);
+    if (args.mode === "create") {
+      const { path, ...rest } = configured as Record<string, unknown>;
+      if (typeof path !== "string") {
+        throw new TransportError("PROTOCOL", "creating a database requires a file path");
+      }
+      return createDatabase(path, rest as CreateOptions);
+    }
+    if (args.mode === "memory") {
+      const { pageSize, maxStorageBytes, environment } = configured as Record<string, unknown>;
+      return createMemoryDatabase({
+        pageSize: pageSize as number | undefined,
+        maxStorageBytes: maxStorageBytes as bigint | undefined,
+        environment: environment as Environment,
+      } as MemoryOptions);
+    }
     if (args.mode === "deserialize") {
       const { image, maxStorageBytes, environment } = configured as Record<string, unknown>;
       if (!(image instanceof Uint8Array)) {

@@ -5,7 +5,7 @@
 //! number grammar). The agreeing behavior (the canonical render, malformed → 42601, the item
 //! methods) is oracle-clean in suites/json/jsonpath_literal.test and jsonpath_methods.test.
 
-use jed::{CreateOptions, Database, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Session, SessionOptions};
 
 fn err(db: &mut Session, sql: &str) -> String {
     db.query_outcome(sql, &[])
@@ -19,7 +19,7 @@ fn err(db: &mut Session, sql: &str) -> String {
 /// compiles them, so each is a documented divergence; the supported surface is oracle-clean in suites/json/.
 #[test]
 fn jsonpath_unsupported_constructs_are_0a000() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for path in [
@@ -43,7 +43,7 @@ fn jsonpath_unsupported_constructs_are_0a000() {
 /// as for jsonpath numbers (jsonpath.md §2): `42601` where PostgreSQL accepts them.
 #[test]
 fn jsonpath_any_level_literal() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for path in ["$.**{1_000}", "$.**{0x10}", "$.**{2 to 0b11}"] {
@@ -59,7 +59,7 @@ fn jsonpath_any_level_literal() {
 /// only ARE has is `2201B` when the path compiles, where PostgreSQL accepts it (jsonpath.md §4.3).
 #[test]
 fn jsonpath_like_regex_subset() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for pattern in [r"\\y", r"\\u0041", "(?i)a", r"a\\b"] {
@@ -78,7 +78,7 @@ fn jsonpath_like_regex_subset() {
 /// opclass). A documented contract (jsonpath.md §1); only `IS [NOT] NULL` applies.
 #[test]
 fn jsonpath_is_not_comparable() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -95,7 +95,7 @@ fn jsonpath_is_not_comparable() {
 /// column). PostgreSQL allows a jsonpath column, so this is a documented divergence.
 #[test]
 fn jsonpath_column_is_unsupported() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(err(&mut db, "CREATE TABLE t (p jsonpath)"), "0A000");
@@ -105,7 +105,7 @@ fn jsonpath_column_is_unsupported() {
 /// it is a documented divergence (jsonpath.md §3.1).
 #[test]
 fn jsonpath_deferred_constructs_are_0a000() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -122,7 +122,7 @@ fn jsonpath_deferred_constructs_are_0a000() {
 /// distinction against the 0A000 ones above.)
 #[test]
 fn malformed_jsonpath_is_42601() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(err(&mut db, "SELECT '$.'::jsonpath"), "42601");
@@ -135,7 +135,7 @@ fn malformed_jsonpath_is_42601() {
 /// The integer and decimal methods read PostgreSQL's input forms (the corpus).
 #[test]
 fn jsonpath_method_number_grammar_divergence() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for (doc, path) in [("\"0x10\"", "$.double()")] {

@@ -1,4 +1,4 @@
-use jed::{CreateOptions, Database, Environment, HostFunction, ScalarType, Value, Volatility};
+use jed::{Database, Environment, HostFunction, MemoryOptions, ScalarType, Value, Volatility};
 
 fn main() -> jed::Result<()> {
     // A host registers its own SCALAR FUNCTIONS over the built-in types on an environment builder,
@@ -51,7 +51,7 @@ fn main() -> jed::Result<()> {
     )?
         .build();
 
-    let db = Database::create(CreateOptions { environment: env, ..Default::default() })?;
+    let db = Database::create_memory(MemoryOptions { environment: env, ..Default::default() })?;
 
     db.execute("CREATE TABLE product (id i32 PRIMARY KEY, name text, price_cents i64)", &[])?;
     db.execute("INSERT INTO product VALUES (1, 'Mug', 1250), (2, 'Notebook', 400)", &[])?;

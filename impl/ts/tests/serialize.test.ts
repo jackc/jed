@@ -13,13 +13,14 @@ import { after, test } from "node:test";
 import {
   attachMemory,
   createDatabase,
+  createMemoryDatabase,
   Database,
   Environment,
   intValue,
   type Value,
 } from "../src/lib.ts";
 import {
-  createDatabase as createAsync,
+  createMemoryDatabase as createAsync,
   deserializeDatabase,
   EngineError,
   TransportError,
@@ -33,7 +34,7 @@ const scratch = mkdtempSync(join(tmpdir(), "jed-serialize-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 function memory(): Database {
-  return createDatabase({ pageSize: PAGE });
+  return createMemoryDatabase({ pageSize: PAGE });
 }
 
 // growAndShrink grows table t to 2000 wide rows, then deletes all but 100: most pages end up dead.
@@ -133,7 +134,7 @@ test("empty database round trips", () => {
 
 test("raw file bytes load and export matches", () => {
   const path = join(scratch, "file.jed");
-  const db = createDatabase({ path, pageSize: PAGE, skipFsync: true });
+  const db = createDatabase(path, { pageSize: PAGE, skipFsync: true });
   growAndShrink(db);
   const exported = db.serialize("main");
   const raw = new Uint8Array(readFileSync(path));
@@ -165,8 +166,7 @@ test("attachments by name", () => {
 
 test("encrypted and malformed inputs fail", () => {
   const path = join(scratch, "encrypted.jed");
-  const db = createDatabase({
-    path,
+  const db = createDatabase(path, {
     pageSize: 1024,
     skipFsync: true,
     environment: insecureSeededKeyEntropy(Environment.builder(), 1n).build(),

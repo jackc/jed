@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createDatabase, openDatabase } from "../src/file.ts";
+import { createDatabase, createMemoryDatabase, openDatabase } from "../src/file.ts";
 import { FileBlockStore } from "../src/fileblockstore.ts";
 import { EngineError } from "../src/errors.ts";
 import { runAsync, runSync, type Steps } from "../src/execution.ts";
@@ -134,7 +134,7 @@ const statements: { label: string; sql: string; params?: Value[] }[] = [
 test("DML steps preserve values and cost with asynchronous page reads only", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "jed-dml-steps-"));
   const path = join(dir, "data.jed");
-  let db = createDatabase({ path, pageSize: 256, skipFsync: true });
+  let db = createDatabase(path, { pageSize: 256, skipFsync: true });
   try {
     const seed = db.writeSession();
     try {
@@ -221,7 +221,7 @@ test("DML steps preserve values and cost with asynchronous page reads only", asy
 });
 
 test("cancellation after partial DML writes rolls back the implicit statement and releases the writer", async () => {
-  const db = createDatabase();
+  const db = createMemoryDatabase();
   const session = db.session();
   try {
     session.execute("CREATE TABLE t (id i32 PRIMARY KEY, v i32)");

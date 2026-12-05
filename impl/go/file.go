@@ -97,6 +97,9 @@ type databaseOptions struct {
 	// spec/fileformat/encrypted.md); kdf stretches a passphrase credential (zero: the default).
 	credential *Credential
 	kdf        Argon2Params
+	// cacheBytes is the created handle's buffer-pool budget in bytes, as OpenOptions.CacheBytes after
+	// normalizeLimits: 0 (or negative) selects defaultCacheBytes. A handle setting, not stored.
+	cacheBytes int
 }
 
 // defaultDatabaseOptions returns the default create settings (the default page size).
@@ -161,7 +164,11 @@ func createVia(files fileHost, path string, opts databaseOptions) (*engine, erro
 	// Both slots carry the bootstrap txid, so the floor slot is txid & 1 (format.md, *Slot alternation*).
 	p.floorSlot = uint32(db.committed.txid & 1)
 	p.codec = codec
-	db.paging = newSharedPaging(p, cacheBudget(defaultCacheBytes))
+	cacheBytes := opts.cacheBytes
+	if cacheBytes <= 0 {
+		cacheBytes = defaultCacheBytes
+	}
+	db.paging = newSharedPaging(p, cacheBudget(cacheBytes))
 	db.committed.storePaging = db.paging
 	// The image's catalog tree (one leaf holding the database entry) is the database's from here on:
 	// the first commit edits it, and the leaf that commit replaces is found by the orphan walk like

@@ -76,7 +76,7 @@ func encFillerBytesHex(n int) string {
 func checkEncryptedGolden(t *testing.T, name string, sql []string, probe string) {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := Create(CreateOptions{Path: filepath.Join(dir, "golden.jed"), PageSize: encGoldenPage, SkipFsync: true, Credential: encGoldenKey()})
+	db, err := Create(filepath.Join(dir, "golden.jed"), CreateOptions{PageSize: encGoldenPage, Open: OpenOptions{SkipFsync: true, Credential: encGoldenKey()}})
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -179,10 +179,10 @@ func TestEncryptedGoldenRekeyIndexTable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "golden_rekey_index_table.jed")
 	env := NewEnvironmentBuilder()
 	env.setInsecureSeededKeyEntropy(encGoldenSeed)
-	db, err := Create(CreateOptions{
-		Path: path, PageSize: encGoldenPage, SkipFsync: true, Environment: env.Build(),
+	db, err := Create(path, CreateOptions{PageSize: encGoldenPage, Open: OpenOptions{
+		SkipFsync: true, Environment: env.Build(),
 		ScratchEncryption: ScratchEncryptionOn, Locking: LockingExclusive,
-	})
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}

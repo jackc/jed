@@ -21,11 +21,7 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn create(path: &Path) {
-    let db = Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        ..CreateOptions::default()
-    })
-    .unwrap();
+    let db = Database::create(path, CreateOptions::default()).unwrap();
     db.execute("CREATE TABLE t (id i64 PRIMARY KEY, v text)", &[])
         .unwrap();
     db.execute(
@@ -145,11 +141,16 @@ fn read_only_transport_refuses_writes() {
 const KEY: [u8; 32] = [0x5a; 32];
 
 fn create_encrypted(path: &Path) {
-    let db = Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        credential: Some(Credential::Key(KEY)),
-        ..CreateOptions::default()
-    })
+    let db = Database::create(
+        path,
+        CreateOptions {
+            open: OpenOptions {
+                credential: Some(Credential::Key(KEY)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     db.execute("CREATE TABLE t (id i64 PRIMARY KEY, v text)", &[])
         .unwrap();

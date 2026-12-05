@@ -6,7 +6,7 @@
 //! plan reuses the pushdown across executions with different values.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 const PARAM: &str =
     "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.v >= $1 AND b.w > $2 ORDER BY a.id, b.id";
@@ -35,7 +35,7 @@ fn query(s: &mut Session, sql: &str, params: &[Value]) -> (Vec<(i64, i64)>, i64)
 
 #[test]
 fn where_pushdown_bound_parameters() {
-    let mut s = Database::create(CreateOptions::default())
+    let mut s = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for sql in [
@@ -89,7 +89,7 @@ fn ids(rows: &[Vec<Value>]) -> Vec<i64> {
 /// was planned again once, before bind).
 #[test]
 fn derived_and_on_pushdown_bound_parameters() {
-    let mut s = Database::create(CreateOptions::default())
+    let mut s = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for sql in [

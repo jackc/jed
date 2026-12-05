@@ -32,7 +32,7 @@ func encSeededEnv() *Environment {
 
 func encCreate(t *testing.T, path string, cred *Credential) *Database {
 	t.Helper()
-	db, err := Create(CreateOptions{Path: path, PageSize: encPage, SkipFsync: true, Environment: encSeededEnv(), Credential: cred})
+	db, err := Create(path, CreateOptions{PageSize: encPage, Open: OpenOptions{SkipFsync: true, Environment: encSeededEnv(), Credential: cred}})
 	if err != nil {
 		t.Fatalf("create encrypted db: %v", err)
 	}
@@ -157,7 +157,7 @@ func TestEncryptedCredentialsFailClosed(t *testing.T) {
 	}
 
 	plain := filepath.Join(dir, "enc_plain.jed")
-	pdb, err := Create(CreateOptions{Path: plain, PageSize: encPage, SkipFsync: true})
+	pdb, err := Create(plain, CreateOptions{PageSize: encPage, Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,16 +166,13 @@ func TestEncryptedCredentialsFailClosed(t *testing.T) {
 		t.Fatalf("plaintext file: %s", c)
 	}
 
-	if c := code(Create(CreateOptions{Credential: encKey()})); c != "55000" {
-		t.Fatalf("in-memory: %s", c)
-	}
-	if c := code(Create(CreateOptions{Path: filepath.Join(dir, "enc_small.jed"), PageSize: 512, SkipFsync: true, Credential: encKey()})); c != "0A000" {
+	if c := code(Create(filepath.Join(dir, "enc_small.jed"), CreateOptions{PageSize: 512, Open: OpenOptions{SkipFsync: true, Credential: encKey()}})); c != "0A000" {
 		t.Fatalf("small page: %s", c)
 	}
 
 	// An in-memory attachment has nothing at rest; an encrypted one may not join a handle whose
 	// scratch files are plaintext (spec/design/encryption.md §6).
-	host, err := Create(CreateOptions{Path: filepath.Join(dir, "enc_host.jed"), PageSize: encPage, SkipFsync: true})
+	host, err := Create(filepath.Join(dir, "enc_host.jed"), CreateOptions{PageSize: encPage, Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,10 +191,10 @@ func TestEncryptedCredentialsFailClosed(t *testing.T) {
 func TestEncryptedPassphraseUnlocksAndTheKeyIsRedacted(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "enc_passphrase.jed")
-	db, err := Create(CreateOptions{
-		Path: path, PageSize: encPage, SkipFsync: true,
-		Credential: PassphraseCredential("correct horse"),
-		KDF:        Argon2Params{MemoryKiB: 64, Iterations: 1, Parallelism: 1},
+	db, err := Create(path, CreateOptions{
+		PageSize: encPage,
+		KDF:      Argon2Params{MemoryKiB: 64, Iterations: 1, Parallelism: 1},
+		Open:     OpenOptions{SkipFsync: true, Credential: PassphraseCredential("correct horse")},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -693,7 +690,7 @@ func TestEncryptedCredentialChangeErrors(t *testing.T) {
 	}
 	_ = ro.Close()
 
-	memory, err := Create(CreateOptions{})
+	memory, err := CreateMemory(MemoryOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -701,7 +698,7 @@ func TestEncryptedCredentialChangeErrors(t *testing.T) {
 	if got := encCode(memory.ChangeCredential(context.Background(), "main", newCred, Argon2Params{})); got != "55000" {
 		t.Fatalf("in-memory: %q", got)
 	}
-	plain, err := Create(CreateOptions{Path: filepath.Join(dir, "enc_change_plain.jed"), PageSize: encPage, SkipFsync: true})
+	plain, err := Create(filepath.Join(dir, "enc_change_plain.jed"), CreateOptions{PageSize: encPage, Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -917,7 +914,7 @@ func TestScratchEncryptionGatesEncryptedAttachments(t *testing.T) {
 	_ = encCreate(t, enc, encKey()).Close()
 	plain := func(name string, scratch ScratchEncryption) *Database {
 		t.Helper()
-		db, err := Create(CreateOptions{Path: filepath.Join(dir, name), PageSize: encPage, SkipFsync: true, ScratchEncryption: scratch})
+		db, err := Create(filepath.Join(dir, name), CreateOptions{PageSize: encPage, Open: OpenOptions{SkipFsync: true, ScratchEncryption: scratch}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -951,10 +948,10 @@ func TestScratchEncryptionGatesEncryptedAttachments(t *testing.T) {
 // stream, exclusively locked (so it can be rekeyed); cred nil creates it plaintext.
 func encSealedHandle(t *testing.T, path string, cred *Credential, pageSize uint32) *Database {
 	t.Helper()
-	db, err := Create(CreateOptions{
-		Path: path, PageSize: pageSize, SkipFsync: true, Environment: encSeededEnv(), Credential: cred,
+	db, err := Create(path, CreateOptions{PageSize: pageSize, Open: OpenOptions{
+		SkipFsync: true, Environment: encSeededEnv(), Credential: cred,
 		ScratchEncryption: ScratchEncryptionOn, Locking: LockingExclusive,
-	})
+	}})
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -1044,7 +1041,7 @@ func TestEncryptedRekeyErrors(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	// A handle whose scratch files are plaintext cannot encrypt.
-	plain, err := Create(CreateOptions{Path: filepath.Join(dir, "enc_rekey_plain.jed"), PageSize: encPage, SkipFsync: true, Locking: LockingExclusive})
+	plain, err := Create(filepath.Join(dir, "enc_rekey_plain.jed"), CreateOptions{PageSize: encPage, Open: OpenOptions{SkipFsync: true, Locking: LockingExclusive}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1053,7 +1050,7 @@ func TestEncryptedRekeyErrors(t *testing.T) {
 	}
 	_ = plain.Close()
 	// The owner of a database the page service shares rekeys it (encrypted.md §14).
-	served, err := Create(CreateOptions{Path: filepath.Join(dir, "enc_rekey_served.jed"), PageSize: encPage, SkipFsync: true, ScratchEncryption: ScratchEncryptionOn})
+	served, err := Create(filepath.Join(dir, "enc_rekey_served.jed"), CreateOptions{PageSize: encPage, Open: OpenOptions{SkipFsync: true, ScratchEncryption: ScratchEncryptionOn}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1066,7 +1063,7 @@ func TestEncryptedRekeyErrors(t *testing.T) {
 		t.Fatalf("small page: %q", got)
 	}
 	_ = small.Close()
-	memory, err := Create(CreateOptions{})
+	memory, err := CreateMemory(MemoryOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

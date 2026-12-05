@@ -159,7 +159,7 @@ async function opfsSize(name: string): Promise<number | null> {
 // async API (hosts.md §5.1): the file shrinks, the journal is gone, and a fresh handle reads the rows.
 // Sizes are read with no handle open (an open sync access handle locks the file).
 async function compactScenario(name: string): Promise<Record<string, unknown>> {
-  const db = await createDatabase({ path: name });
+  const db = await createDatabase(name);
   try {
     await db.execute("CREATE TABLE t (k i32 PRIMARY KEY, v text)");
     await db.execute(

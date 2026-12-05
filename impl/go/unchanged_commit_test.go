@@ -38,7 +38,7 @@ func countCommitIO(t *testing.T, st *storage) *commitCountingStore {
 
 func TestUnchangedCommits(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "noop.jed")
-	db, err := Create(CreateOptions{Path: path})
+	db, err := Create(path, CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestUnchangedCommits(t *testing.T) {
 func BenchmarkWritableNoopCommit(b *testing.B) {
 	for _, sql := range []string{"", "SELECT 1", "UPDATE t SET v = v WHERE id = 1"} {
 		b.Run(sql, func(b *testing.B) {
-			db, err := Create(CreateOptions{Path: filepath.Join(b.TempDir(), "bench.jed")})
+			db, err := Create(filepath.Join(b.TempDir(), "bench.jed"), CreateOptions{})
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -171,12 +171,12 @@ func TestAttachmentCommitLeavesMainUntouched(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "main.jed")
 	attached := filepath.Join(dir, "attached.jed")
-	seed, err := Create(CreateOptions{Path: attached})
+	seed, err := Create(attached, CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	seed.Close()
-	db, err := Create(CreateOptions{Path: path})
+	db, err := Create(path, CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

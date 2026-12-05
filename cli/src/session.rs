@@ -159,7 +159,7 @@ mod tests {
 
     fn mem() -> Session {
         Session::new(
-            jed::Database::create(jed::CreateOptions::default())
+            jed::Database::create_memory(jed::MemoryOptions::default())
                 .expect("in-memory create is infallible")
                 .session(jed::SessionOptions::default()),
             "memory".to_string(),

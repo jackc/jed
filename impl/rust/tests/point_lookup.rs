@@ -5,11 +5,11 @@
 //! node_count) is an in-crate unit test in `pmap.rs`.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 /// A table of `n` rows (id i32 PRIMARY KEY, v i32; v == id), wide enough to span several leaves.
 fn big_table(n: i64) -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
@@ -108,7 +108,7 @@ fn limit_short_circuit_is_sublinear() {
 
     // Trap windowing: streaming projects ONLY the windowed rows, so a later trapping row is never
     // reached under a LIMIT that excludes it (matches the eager window-before-project).
-    let mut dz = Database::create(CreateOptions::default())
+    let mut dz = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     dz.query_outcome("CREATE TABLE z (id i32 PRIMARY KEY, c i32)", &[])

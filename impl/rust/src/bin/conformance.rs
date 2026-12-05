@@ -16,8 +16,8 @@
 //! independent cross-core check that all cores agree on the new costs (CLAUDE.md §8).
 
 use jed::{
-    ClockSource, CreateOptions, Database, Environment, RandomSource, SUPPORTED_CAPABILITIES,
-    Session as JedSession,
+    ClockSource, CreateOptions, Database, Environment, MemoryOptions, OpenOptions, RandomSource,
+    SUPPORTED_CAPABILITIES, Session as JedSession,
 };
 
 use std::collections::{BTreeSet, HashMap};
@@ -1064,17 +1064,22 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
         // fsync=off (api.md §2.1): the disk pass reopens a throwaway temp image before every record to
         // exercise the on-disk faulted read path — durability across an OS crash is irrelevant, so skip
         // the per-commit fdatasync (the ~20x cost) while keeping the identical on-disk bytes + read path.
-        Some(p) => Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(p)),
-            skip_fsync: true,
-            locking,
-            environment: env.clone(),
-            credential: mode_credential(),
-            ..Default::default()
-        })
+        Some(p) => Database::create(
+            std::path::PathBuf::from(p),
+            CreateOptions {
+                open: OpenOptions {
+                    skip_fsync: true,
+                    locking,
+                    environment: env.clone(),
+                    credential: mode_credential(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .map_err(|e| format!("disk mode: create {}: {}", p.display(), e.message))?,
         None => {
-            let db = Database::create(CreateOptions {
+            let db = Database::create_memory(MemoryOptions {
                 environment: env.clone(),
                 ..Default::default()
             })
@@ -1492,7 +1497,7 @@ fn rebaseline_file(text: &str, explain_too: bool) -> Option<String> {
     let mut out: Vec<String> = text.lines().map(str::to_string).collect();
     let sources = HarnessSources::new();
     let env = sources.file_environment(text).ok()?;
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: env.clone(),
         ..Default::default()
     })
@@ -2191,7 +2196,7 @@ fn end_session(kind: &str, sess: Session) -> Result<(), String> {
 /// a schedule step. An attach failure is a corpus authoring error (a reserved/duplicate name), so it
 /// panics rather than threading an error out of every call site.
 fn schedule_db(header: &[String]) -> Database {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     for rest in header {
         if let Some(name) = parse_attach_directive(rest) {
             db.attach(&name, jed::AttachSource::memory(), false)

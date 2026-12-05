@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   attachMemory,
-  createDatabase,
+  createMemoryDatabase,
   EngineError,
   Environment,
   PrivilegeSet,
@@ -313,7 +313,7 @@ test("error fields: position and hint shared cases", () => {
     .build();
   const failures: string[] = [];
   for (const c of cases) {
-    const handle = createDatabase(c.unicode ? { environment: unicode } : {});
+    const handle = createMemoryDatabase(c.unicode ? { environment: unicode } : {});
     for (const name of c.attach) handle.attach(name, attachMemory(), false);
     const db = handle.session();
     for (const s of c.setup) {
@@ -391,7 +391,7 @@ test("error fields: float overflow data types", () => {
     ["format_dynamic_width", "SELECT format('%*s', 2147483648::i64, 'x')", "i32"],
   ];
   for (const [name, sql, dataType] of cases) {
-    const db = createDatabase({});
+    const db = createMemoryDatabase();
     try {
       const e = efErr(db, sql);
       assert.equal(e.code(), "22003", name);

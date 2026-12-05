@@ -7,7 +7,7 @@
 //! (§7). Mirrored in impl/go/writable_cte_test.go and impl/ts/tests/writable_cte.test.ts.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) -> Outcome {
     db.query_outcome(sql, &[])
@@ -54,7 +54,7 @@ fn setup(db: &mut Session) {
 
 #[test]
 fn with_on_insert_primary_no_returning_reports_affected_count() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     setup(&mut db);
@@ -71,7 +71,7 @@ fn with_on_insert_primary_no_returning_reports_affected_count() {
 
 #[test]
 fn with_on_delete_primary_no_returning_reports_affected_count() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     setup(&mut db);
@@ -85,7 +85,7 @@ fn with_on_delete_primary_no_returning_reports_affected_count() {
 
 #[test]
 fn with_on_update_primary_no_returning_reports_affected_count() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     setup(&mut db);
@@ -98,7 +98,7 @@ fn with_on_update_primary_no_returning_reports_affected_count() {
 
 #[test]
 fn data_modifying_cte_count_not_surfaced_under_select_primary() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     setup(&mut db);
@@ -120,7 +120,7 @@ fn data_modifying_cte_count_not_surfaced_under_select_primary() {
 
 #[test]
 fn same_row_two_updates_last_write_wins() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     setup(&mut db);
@@ -148,7 +148,7 @@ fn same_row_two_updates_last_write_wins() {
 
 #[test]
 fn same_row_update_then_delete_delete_wins() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     setup(&mut db);
@@ -161,7 +161,7 @@ fn same_row_update_then_delete_delete_wins() {
     ));
     assert_eq!(upd, vec![100]);
     // Reset and run the combined conflict.
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     setup(&mut db);

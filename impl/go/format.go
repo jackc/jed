@@ -1063,8 +1063,8 @@ func (s *snapshot) toImageSealed(pageSize uint32, txid uint64, codec *pageCodec)
 
 // checkPageSize is the 0A000 check on a page size an image is built at: a power of two in
 // [minPageSize, maxPageSize] (format.md *Page model*), and at least minEncryptedPageSize when the
-// image is encrypted. Create runs it before choosing a backing, so an in-memory database refuses
-// the same sizes a file does (api.md §2.1).
+// image is encrypted. Create and CreateMemory both run it before building anything, so an
+// in-memory database refuses the same sizes a file does (api.md §2.1).
 func checkPageSize(ps int, encrypted bool) error {
 	if ps < minPageSize || (encrypted && ps < minEncryptedPageSize) {
 		return newError(FeatureNotSupported, "page size too small for the format")

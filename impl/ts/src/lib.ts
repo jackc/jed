@@ -1190,8 +1190,14 @@ export { PreparedStatement, Rows, Transaction } from "./api.ts";
 // is unchanged.
 export { Statement } from "./ergonomic.ts";
 export type { JsParam, JsValue, Row, RunResult } from "./ergonomic.ts";
-export { createDatabase, openDatabase, openRemoteDatabase } from "./file.ts";
-export type { CreateOptions, Locking, OpenOptions, ScratchEncryption } from "./file.ts";
+export { createDatabase, createMemoryDatabase, openDatabase, openRemoteDatabase } from "./file.ts";
+export type {
+  CreateOptions,
+  Locking,
+  MemoryOptions,
+  OpenOptions,
+  ScratchEncryption,
+} from "./file.ts";
 // Encryption at rest (spec/design/encryption.md): the credential CreateOptions/OpenOptions/attachFile
 // take, and the Argon2id parameters a passphrase is stretched with at create.
 export { DEFAULT_ARGON2_PARAMS } from "./crypto.ts";
@@ -1211,7 +1217,7 @@ export type {
 } from "./integrity.ts";
 // The Environment (spec/design/environment.md): every outside input except storage — loaded Unicode
 // and time-zone data, host functions (extensibility.md §4.2), and the random + clock sources — built
-// by an EnvironmentBuilder and handed to createDatabase/openDatabase via CreateOptions/OpenOptions.
+// by an EnvironmentBuilder and handed to createDatabase/createMemoryDatabase/openDatabase via their options.
 export { Environment, EnvironmentBuilder } from "./environment.ts";
 export type { HostBatchKernel, HostFunctionSpec, HostKernel, Volatility } from "./extension.ts";
 export {

@@ -154,12 +154,17 @@ fn pad_of(db: &mut Session, id: i64) -> Option<String> {
 
 fn setup(path: &PathBuf, rows: i64) -> Session {
     let _ = std::fs::remove_file(path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(path)),
-        skip_fsync: true,
-        page_size: PS as u32,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        std::path::PathBuf::from(path),
+        CreateOptions {
+            page_size: PS as u32,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, pad text)", &[])

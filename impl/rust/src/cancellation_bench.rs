@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 #[test]
 #[ignore]
 fn cancellation_benchmark() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     for sql in [
         "CREATE TABLE t (id i32 PRIMARY KEY, v i32)",
         "INSERT INTO t SELECT i, i % 100 FROM generate_series(1, 10000) AS g(i)",
@@ -67,7 +67,7 @@ fn cancellation_benchmark() {
 #[test]
 #[ignore]
 fn cancellation_latency_measurement() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     for sql in [
         "CREATE TABLE t (id i32 PRIMARY KEY, v i32)",
         "INSERT INTO t SELECT i, i % 100 FROM generate_series(1, 1000000) AS g(i)",

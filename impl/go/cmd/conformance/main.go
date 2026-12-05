@@ -1072,14 +1072,14 @@ func runFile(text string, disk bool) error {
 		// fsync=off (api.md §2.1): the disk pass reopens a throwaway temp image before every record to
 		// exercise the on-disk faulted read path — durability across an OS crash is irrelevant, so skip
 		// the per-commit fdatasync (the ~20x cost) while keeping the identical on-disk bytes + read path.
-		db, err = jed.Create(jed.CreateOptions{Path: tmpPath, SkipFsync: true, Environment: env, Locking: serviceLocking(), Credential: modeCredential()})
+		db, err = jed.Create(tmpPath, jed.CreateOptions{Open: jed.OpenOptions{SkipFsync: true, Environment: env, Locking: serviceLocking(), Credential: modeCredential()}})
 		if err != nil {
 			removeTempDB(tmpPath)
 			return fmt.Errorf("disk mode: create %s: %w", tmpPath, err)
 		}
 	} else {
 		var err error
-		db, err = jed.Create(jed.CreateOptions{Environment: env}) // in-memory: no path
+		db, err = jed.CreateMemory(jed.MemoryOptions{Environment: env})
 		if err != nil {
 			return fmt.Errorf("in-memory create: %w", err)
 		}

@@ -1,6 +1,6 @@
 import { createDatabase, EngineError, PrivilegeSet } from 'jed-ts';
 
-const db = await createDatabase({ path: 'app.jed' });
+const db = await createDatabase('app.jed');
 try {
   await db.execute('CREATE TABLE report (id i32 PRIMARY KEY, body text)');
   await db.execute("INSERT INTO report VALUES (1, 'hello')");

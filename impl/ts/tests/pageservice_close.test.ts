@@ -23,7 +23,7 @@ function liveEngines(): number {
 
 test("pageservice close: a closed serving owner keeps no engine alive", () => {
   const path = join(scratch, "close.jed");
-  createDatabase({ path, pageSize: 4096, skipFsync: true }).close();
+  createDatabase(path, { pageSize: 4096, skipFsync: true }).close();
   const before = liveEngines();
   // Each open is the database's serving owner. (A page client needs a second process: one process
   // shares one handle per file. Its close detaches its port the same way.)

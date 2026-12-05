@@ -133,7 +133,7 @@ test("variable-width lanes match the row path", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-varwidth-lanes-"));
   try {
     const path = join(dir, "vt.jed");
-    const filedb = createDatabase({ path, skipFsync: true });
+    const filedb = createDatabase(path, { skipFsync: true });
     const seed = filedb.session();
     for (const sql of SEED) seed.execute(sql);
     // Incompressible text and a large text array, stored out of line (large-values.md §12).

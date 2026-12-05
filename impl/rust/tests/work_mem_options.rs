@@ -14,11 +14,16 @@ fn seed(name: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_file(&path);
     // `create` writes the initial durable image immediately; the temporary handle drops → file closed.
-    Database::create(CreateOptions {
-        path: Some(path.clone()),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     path
 }

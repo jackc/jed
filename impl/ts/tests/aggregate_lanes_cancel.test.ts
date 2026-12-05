@@ -14,6 +14,7 @@ import { withCancellation } from "../src/cancel.ts";
 import { runAsync, type Steps } from "../src/execution.ts";
 import {
   createDatabase,
+  createMemoryDatabase,
   EngineError,
   laneGroupHandovers,
   openDatabase,
@@ -37,7 +38,7 @@ const BUDGET = 1n << 40n; // huge but active, so every reservation is measured
 // withDbAsync is withDb for a body that awaits: the database stays open until the body settles.
 async function withDbAsync(file: boolean, fn: (s: Session) => Promise<void>): Promise<void> {
   if (!file) {
-    const db = createDatabase({});
+    const db = createMemoryDatabase();
     try {
       const s = db.session();
       for (const sql of GT_SEED) s.execute(sql);
@@ -50,7 +51,7 @@ async function withDbAsync(file: boolean, fn: (s: Session) => Promise<void>): Pr
   const dir = mkdtempSync(join(tmpdir(), "jed-aggregate-lanes-cancel-"));
   try {
     const path = join(dir, "t.jed");
-    const created = createDatabase({ path, skipFsync: true });
+    const created = createDatabase(path, { skipFsync: true });
     const seeder = created.session();
     for (const sql of GT_SEED) seeder.execute(sql);
     created.close();

@@ -15,6 +15,7 @@ import type { Engine } from "../src/executor.ts";
 import {
   attachMemory,
   createDatabase,
+  createMemoryDatabase,
   type Database,
   EngineError,
   type Session,
@@ -78,7 +79,7 @@ function assertCode(f: () => void, code: string): void {
 test("failed main persist leaves an in-memory attachment intact", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-multi-root-"));
   try {
-    const db = createDatabase({ path: join(dir, "main.jed"), pageSize: 256, skipFsync: true });
+    const db = createDatabase(join(dir, "main.jed"), { pageSize: 256, skipFsync: true });
     db.attach("a", attachMemory(), false);
     const s = db.session();
     s.execute("CREATE TABLE t (id i64 PRIMARY KEY)");
@@ -117,7 +118,7 @@ test("failed main persist leaves an in-memory attachment intact", () => {
 });
 
 test("failed later attachment leaves an earlier in-memory attachment intact", () => {
-  const db = createDatabase({ pageSize: 256 });
+  const db = createMemoryDatabase({ pageSize: 256 });
   db.attach("a", attachMemory(), false);
   db.attach("b", attachMemory(), false);
   const s = db.session();

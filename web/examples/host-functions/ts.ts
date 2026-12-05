@@ -44,8 +44,7 @@ export function configure(builder: EnvironmentBuilder): void {
 }
 
 // In a separate Node application module:
-// const db = await createDatabase({
-//   path: 'shop.jed',
+// const db = await createDatabase('shop.jed', {
 //   extensionModule: new URL('./discount.ts', import.meta.url).href
 // });
 // await db.get('SELECT discount(1250, 15) AS sale'); // { sale: 1063n }
@@ -58,8 +57,7 @@ export function configure(builder: EnvironmentBuilder): void {
 //
 // In the browser application:
 // import { createDatabase } from 'jed-ts/browser';
-// const db = await createDatabase({
-//   path: 'shop.jed',
+// const db = await createDatabase('shop.jed', {
 //   workerFactory: () =>
 //     new Worker(new URL('./database-worker.ts', import.meta.url), { type: 'module' })
 // });

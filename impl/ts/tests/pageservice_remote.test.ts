@@ -42,7 +42,7 @@ let fixtures = 0;
 // through the relay.
 function remoteFixture(): { owner: Database; remote: Database; close: () => void } {
   const path = join(scratch, `remote-${++fixtures}.jed`);
-  const owner = createDatabase({ path, pageSize: 4096, skipFsync: true });
+  const owner = createDatabase(path, { pageSize: 4096, skipFsync: true });
   owner.run("CREATE TABLE t (id i64 PRIMARY KEY, v text)");
   owner.run("INSERT INTO t SELECT g, repeat('x', 200) FROM generate_series(1, 2000) g");
   const record = readOwnerRecord(canonicalOpenPath(path));

@@ -2,9 +2,9 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { arch, cpus, platform, release } from "node:os";
 import { join, resolve } from "node:path";
-import { createDatabase as createWorker } from "../../../impl/ts/src/async/node.ts";
+import { createMemoryDatabase as createWorker } from "../../../impl/ts/src/async/node.ts";
 import { runtimeLimits } from "../../../impl/ts/src/async/protocol.ts";
-import { createDatabase as createDirect } from "../../../impl/ts/src/file.ts";
+import { createMemoryDatabase as createDirect } from "../../../impl/ts/src/file.ts";
 import {
   heavyConfigFrom,
   heavyRuntimeFrom,

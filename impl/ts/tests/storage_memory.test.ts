@@ -14,6 +14,7 @@ import {
   attachFile,
   attachMemory,
   createDatabase,
+  createMemoryDatabase,
   type Database,
   EngineError,
   openDatabase,
@@ -29,7 +30,7 @@ function batch(lo: number, n: number): string {
 }
 
 test("storage limit options and gauge", () => {
-  let db = createDatabase();
+  let db = createMemoryDatabase();
   const fresh = db.storageBytes("main");
   assert.ok(fresh > 0n && fresh % PAGE === 0n, "a fresh image holds its meta and catalog pages");
   let s = db.session();
@@ -48,7 +49,7 @@ test("storage limit options and gauge", () => {
   db.close();
 
   // The create option limits from the first commit.
-  db = createDatabase({ maxStorageBytes: 8n * PAGE });
+  db = createMemoryDatabase({ maxStorageBytes: 8n * PAGE });
   s = db.session();
   s.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)");
   assert.throws(() => s.execute(batch(0, 200)), is("54P06"));
@@ -72,7 +73,7 @@ test("storage limit options and gauge", () => {
 function fileDb(dir: string, tag: string, maxStorageBytes = 0n): { db: Database; path: string } {
   verifyLivePages.enabled = true;
   const path = join(dir, `${tag}.jed`);
-  return { db: createDatabase({ path, skipFsync: true, maxStorageBytes }), path };
+  return { db: createDatabase(path, { skipFsync: true, maxStorageBytes }), path };
 }
 
 function withDir(body: (dir: string) => void): void {
@@ -173,7 +174,7 @@ test("file attachment storage limit", () => {
     const { db: file, path } = fileDb(dir, "attach");
     file.execute("CREATE TABLE a (id i32 PRIMARY KEY, v text)");
     file.close();
-    const host = createDatabase();
+    const host = createMemoryDatabase();
     host.attach("f", attachFile(path, { maxStorageBytes: 4n * PAGE }), false);
     const s = host.session();
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)");
@@ -203,7 +204,7 @@ test("file attachment storage limit", () => {
 });
 
 test("multi-root rejection packs no attachment", () => {
-  const db = createDatabase();
+  const db = createMemoryDatabase();
   db.attach("aux", attachMemory(), false);
   const s = db.session();
   s.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)");
@@ -224,7 +225,7 @@ test("multi-root rejection packs no attachment", () => {
 });
 
 test("pinned reader blocks forced compaction", () => {
-  const db = createDatabase();
+  const db = createMemoryDatabase();
   const w = db.session();
   w.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)");
   w.execute(batch(0, 100));

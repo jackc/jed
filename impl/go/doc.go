@@ -4,8 +4,8 @@
 //
 // # Opening a database
 //
-// Create makes a new database: set CreateOptions.Path for a file, or leave it empty for an
-// in-memory database. Open opens an existing file. Close the Database when you are done and check
+// Create makes a new database file, CreateMemory a new in-memory database, and Open opens an
+// existing file. Close the Database when you are done and check
 // the error: closing can flush pending durable writes.
 //
 // # Queries and results

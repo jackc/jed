@@ -113,106 +113,56 @@ impl Default for DatabaseOptions {
 #[derive(Clone, Debug, Default)]
 pub struct DeserializeOptions {
     /// The environment the database runs in (spec/design/environment.md), as for
-    /// [`CreateOptions::environment`]; the image's collation references resolve against it.
+    /// [`MemoryOptions::environment`]; the image's collation references resolve against it.
     pub environment: Environment,
     /// The committed-storage limit in bytes (spec/design/memory.md §8), as for
-    /// [`CreateOptions::max_storage_bytes`]. Zero or negative is unlimited (the default).
+    /// [`MemoryOptions::max_storage_bytes`]. Zero or negative is unlimited (the default).
     pub max_storage_bytes: i64,
 }
 
-/// Settings for creating a fresh database (spec/design/api.md §2.1). `path` selects the backing:
-/// `None` builds an **in-memory** database (never touches the filesystem); `Some(p)` builds a
-/// **single-file** database at `p` (`58P02` if it already exists). `page_size` (`0` →
-/// [`DEFAULT_PAGE_SIZE`](crate::executor::DEFAULT_PAGE_SIZE)) is locked into a file's meta at
-/// creation and fixes an in-memory database's tree fan-out, so it is meaningful for both backings.
-/// The default value (`path: None`, `page_size: 0`) is a default in-memory database at the default
-/// page size.
-#[derive(Clone, Debug)]
-pub struct CreateOptions {
-    pub path: Option<PathBuf>,
+/// Settings for [`Database::create_memory`](crate::Database::create_memory) (spec/design/api.md
+/// §2.1): a **new in-memory** database, which never touches the filesystem. It has exactly the
+/// settings an in-memory database uses; file-only settings (durability, locking, encryption, the
+/// cache budget) are not fields. The default is the default page size, a fresh empty environment,
+/// and no storage limit.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryOptions {
+    /// The page size (`0` → [`DEFAULT_PAGE_SIZE`](crate::executor::DEFAULT_PAGE_SIZE)): it fixes
+    /// the tree fan-out the database would serialize to. A power of two in `[256, 65536]`
+    /// (`0A000` otherwise).
     pub page_size: u32,
-    /// Turn off the per-commit fsync for this handle (the `fsync=off` host setting, api.md §2.1):
-    /// commits write identical bytes in the same order but skip the `fdatasync` barrier. DEV/TESTING
-    /// ONLY — durable across a process crash, not an OS crash / power loss. Ignored for an in-memory
-    /// database (`path: None`) which never fsyncs. Byte/cost/result-neutral; default `false`.
-    pub skip_fsync: bool,
-    /// The durability mode ([`Synchronous::On`], the default, or [`Synchronous::Off`] —
-    /// transactions.md §9). Ignored for an in-memory database. A handle setting, not stored in the
-    /// file.
-    pub synchronous: Synchronous,
-    /// How long a [`Synchronous::Off`] batch may stay pending, in milliseconds, before it is flushed
-    /// (spec/design/validated-cow.md §4.1), measured on the environment's clock. `0` turns the
-    /// time-based flush off. Ignored under [`Synchronous::On`]. Default [`DEFAULT_FLUSH_INTERVAL_MS`].
-    pub flush_interval_ms: u64,
-    pub locking: Locking,
-    pub file_lock_timeout_ms: u64,
-    /// The environment this database runs in (spec/design/environment.md): the loaded Unicode and
+    /// The environment the database runs in (spec/design/environment.md): the loaded Unicode and
     /// time-zone data, the host functions, and the random and clock sources. One per handle — its
     /// attachments, temp domains, and every session use it. The default is a fresh empty environment
     /// (built-in `C` collation and ASCII casing, `UTC` and fixed offsets, no host functions, OS
-    /// randomness, the wall clock). Not stored in the file — a reopening host brings its own.
+    /// randomness, the wall clock).
     pub environment: Environment,
-    /// The committed-storage limit in bytes (spec/design/memory.md §8): a commit that would grow the
-    /// database past it fails `54P06`. An in-memory database measures its page high-water
-    /// (`page_count × page_size`, §8.2), a file-backed one its live pages (`live_pages × page_size`,
-    /// §8.7). Zero or negative is unlimited (the default). Not stored anywhere;
-    /// [`Database::set_max_storage_bytes`] changes it.
+    /// The committed-storage limit in bytes over the page high-water (`page_count × page_size`,
+    /// spec/design/memory.md §8.2): a commit that would grow the database past it fails `54P06`.
+    /// Zero or negative is unlimited (the default). [`Database::set_max_storage_bytes`] changes it.
     pub max_storage_bytes: i64,
-    /// A page-service owner's idle-in-transaction timeout for client write transactions
-    /// (spec/design/page-service.md §11.1): a client holding the writer gate that sends nothing for
-    /// this long is revoked (`25P03` at its next request). `0` disables it. Only
-    /// the page service ([`Locking::Auto`]) reads it. Default
-    /// [`DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS`] (60 s).
-    pub idle_in_transaction_timeout_ms: u64,
-    /// The page-service handoff options (spec/pageservice/README.md §6.5): an owner's yield and
-    /// shutdown graces (`None`: [`DEFAULT_YIELD_GRACE_MS`], [`DEFAULT_SHUTDOWN_GRACE_MS`]), its
-    /// idle-session timeout (`None` or `Some(0)`: never), and its connection limit (`0`: unlimited;
-    /// `53300` beyond it). Only the page service ([`Locking::Auto`]) reads them, as an owner's limits; a client keeps
-    /// them for the day it becomes owner.
-    pub yield_grace_ms: Option<u64>,
-    pub shutdown_grace_ms: Option<u64>,
-    pub idle_session_timeout_ms: Option<u64>,
-    pub max_connections: usize,
-    /// The ownership preference under the page service (spec/design/page-service.md §8.2). Only
-    /// the page service ([`Locking::Auto`]) reads it.
-    pub ownership: Ownership,
-    /// Create the file **encrypted** under this credential (spec/design/encryption.md,
-    /// spec/fileformat/encrypted.md): its pages are sealed under a random data key that only the
-    /// credential unwraps. Needs a `page_size` of at least 1024 (`0A000` otherwise); an in-memory
-    /// database with a credential is `55000`. `None` (the default) creates a plaintext file.
-    pub credential: Option<crate::crypto::Credential>,
-    /// The Argon2id parameters a [`Credential::Passphrase`](crate::Credential::Passphrase) is
-    /// stretched with (default RFC 9106's second recommendation; `22023` outside the format's
-    /// bounds). Ignored for a host key or a plaintext file.
-    pub kdf: crate::crypto::Argon2Params,
-    /// Whether the handle seals its scratch files (encryption.md §6): `Auto` seals them when the
-    /// database is encrypted.
-    pub scratch_encryption: ScratchEncryption,
 }
 
-impl Default for CreateOptions {
-    fn default() -> Self {
-        CreateOptions {
-            path: None,
-            page_size: 0,
-            skip_fsync: false,
-            synchronous: Synchronous::On,
-            flush_interval_ms: DEFAULT_FLUSH_INTERVAL_MS,
-            locking: Locking::Auto,
-            file_lock_timeout_ms: DEFAULT_FILE_LOCK_TIMEOUT_MS,
-            environment: Environment::default(),
-            max_storage_bytes: 0,
-            idle_in_transaction_timeout_ms: DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS,
-            yield_grace_ms: None,
-            shutdown_grace_ms: None,
-            idle_session_timeout_ms: None,
-            max_connections: 0,
-            ownership: Ownership::Prefer,
-            credential: None,
-            kdf: crate::crypto::Argon2Params::default(),
-            scratch_encryption: ScratchEncryption::Auto,
-        }
-    }
+/// Settings for [`Database::create`](crate::Database::create) (spec/design/api.md §2.1): a **new**
+/// single-file database. `page_size` and `kdf` are recorded in the file; `open` is the handle's
+/// open settings, which configure the returned handle exactly as
+/// [`Database::open_with_options`](crate::Database::open_with_options) would (cache budget,
+/// `work_mem`, durability, locking, owner settings, environment, storage limit, credential,
+/// scratch encryption). `open.read_only` contradicts creating a file and is `22023`.
+#[derive(Clone, Debug, Default)]
+pub struct CreateOptions {
+    /// The page size (`0` → [`DEFAULT_PAGE_SIZE`](crate::executor::DEFAULT_PAGE_SIZE)), locked
+    /// into the file's meta at creation. A power of two in `[256, 65536]` (`0A000` otherwise); an
+    /// encrypted file needs at least 1024.
+    pub page_size: u32,
+    /// The Argon2id parameters a [`Credential::Passphrase`](crate::Credential::Passphrase) in
+    /// `open.credential` is stretched with (default RFC 9106's second recommendation; `22023`
+    /// outside the format's bounds). Ignored for a host key or a plaintext file.
+    pub kdf: crate::crypto::Argon2Params,
+    /// The handle's open settings. `open.credential` creates the file **encrypted** under that
+    /// credential (spec/design/encryption.md, spec/fileformat/encrypted.md); `None` creates a
+    /// plaintext file.
+    pub open: OpenOptions,
 }
 
 /// Open-time settings for a file-backed database (spec/design/api.md §2.1). Unlike
@@ -365,16 +315,24 @@ impl Engine {
     /// the file). The path must not already exist — `58P02` otherwise. An initial empty image is
     /// written durably immediately, so the file exists with its page size fixed (api.md §2).
     pub fn create<P: AsRef<Path>>(path: P, opts: DatabaseOptions) -> Result<Engine> {
-        Engine::create_via(&crate::filehost::OsFileHost, path.as_ref(), opts, None)
+        Engine::create_via(
+            &crate::filehost::OsFileHost,
+            path.as_ref(),
+            opts,
+            None,
+            DEFAULT_CACHE_BYTES,
+        )
     }
 
     /// [`create`](Engine::create) through the file host `files` ([`crate::filehost`]): the existence
     /// check, the temp file, its rename, the directory barrier, and the open all go through it.
+    /// `cache_bytes` is the buffer-pool budget, as [`OpenOptions::cache_bytes`].
     pub(crate) fn create_via(
         files: &dyn FileHost,
         path: &Path,
         opts: DatabaseOptions,
         encryption: Option<Encryption<'_>>,
+        cache_bytes: usize,
     ) -> Result<Engine> {
         if encryption.is_some() && (opts.page_size as usize) < crate::crypto::MIN_PAGE_SIZE {
             return Err(EngineError::new(
@@ -422,7 +380,7 @@ impl Engine {
         // Both slots carry the bootstrap txid, so the floor slot is txid & 1 (format.md, *Slot
         // alternation*).
         pager.set_floor_slot((db.committed.txid & 1) as u32);
-        let paging = SharedPaging::with_codec(pager, cache_budget(DEFAULT_CACHE_BYTES), codec);
+        let paging = SharedPaging::with_codec(pager, cache_budget(cache_bytes), codec);
         db.committed.set_store_paging(paging.clone());
         // The image's catalog tree (one leaf holding the database entry) is the database's from here
         // on: the first commit edits it, and the leaf that commit replaces is found by the orphan

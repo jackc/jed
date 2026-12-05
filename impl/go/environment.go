@@ -17,7 +17,8 @@ import "sort"
 // Environment is the immutable set of inputs a database takes from the host rather than from its
 // file: loaded Unicode data (collations and case mapping), loaded time-zone data, host functions,
 // and the random and clock sources. Build one with an [EnvironmentBuilder] (or [NewEnvironment]
-// for an empty one) and pass it in [OpenOptions], [CreateOptions] or [DeserializeOptions].
+// for an empty one) and pass it in [OpenOptions] (also inside [CreateOptions]), [MemoryOptions] or
+// [DeserializeOptions].
 // Opening without one gives the database a fresh, empty Environment; there is no process-wide
 // default.
 //

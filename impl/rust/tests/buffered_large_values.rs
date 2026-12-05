@@ -75,12 +75,17 @@ fn outcome(db: &mut Session, sql: &str) -> jed::Result<(Vec<Vec<jed::Value>>, i6
 
 fn create_file(path: &std::path::Path) -> Session {
     let _ = std::fs::remove_file(path);
-    Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        skip_fsync: true,
-        page_size: PAGE_SIZE,
-        ..Default::default()
-    })
+    Database::create(
+        path,
+        CreateOptions {
+            page_size: PAGE_SIZE,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default())
 }

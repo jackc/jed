@@ -1,6 +1,6 @@
 import { createDatabase, EngineError } from 'jed-ts';
 
-const db = await createDatabase({ path: 'app.jed' });
+const db = await createDatabase('app.jed');
 
 try {
   // Serve untrusted queries through a session with independent work and memory limits:

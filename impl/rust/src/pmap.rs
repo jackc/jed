@@ -4142,7 +4142,7 @@ mod tests {
 #[cfg(test)]
 mod leaf_sizes_tests {
     use super::leaf_sizes_check;
-    use crate::{CreateOptions, Database, SessionOptions};
+    use crate::{Database, MemoryOptions, SessionOptions};
 
     /// A dirty leaf keeps its content-dependent size facts across inserts, deletes and row
     /// replacements (`LeafSizes::add_row` / `remove_row`). They must equal a fresh measurement at
@@ -4150,7 +4150,7 @@ mod leaf_sizes_tests {
     #[test]
     fn leaf_size_facts_follow_deletes_and_updates() {
         leaf_sizes_check::set(true);
-        let db = Database::create(CreateOptions::default()).unwrap();
+        let db = Database::create_memory(MemoryOptions::default()).unwrap();
         let mut s = db.session(SessionOptions::default());
         let steps = [
             "CREATE TABLE t (id bigint PRIMARY KEY, v bigint, w integer, s text, a bigint[])",
@@ -4188,7 +4188,7 @@ mod leaf_sizes_tests {
         leaf_sizes_check::set(true);
         for lazy in [true, false] {
             super::leaf_lazy::set(lazy);
-            let db = Database::create(CreateOptions::default()).unwrap();
+            let db = Database::create_memory(MemoryOptions::default()).unwrap();
             let mut s = db.session(SessionOptions::default());
             let steps = [
                 "CREATE TABLE u (id bigint PRIMARY KEY, name text, tag text, n bigint, \

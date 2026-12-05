@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use jed::{CreateOptions, Database, OpenOptions, Outcome, Session, SessionOptions};
+use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, Outcome, Session, SessionOptions};
 
 const PAGE_SIZE: u32 = 256;
 
@@ -39,12 +39,17 @@ fn remove_db(path: &std::path::Path) {
 
 fn create(path: &std::path::Path) -> Session {
     remove_db(path);
-    Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        skip_fsync: true,
-        page_size: PAGE_SIZE,
-        ..Default::default()
-    })
+    Database::create(
+        path,
+        CreateOptions {
+            page_size: PAGE_SIZE,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default())
 }
@@ -312,7 +317,7 @@ fn read_but_unassigned_values_keep_their_chains() {
 #[test]
 fn rewrite_costs_do_not_depend_on_residency() {
     let path = tmp("jed_chain_share_cost.jed");
-    let mut mem = Database::create(CreateOptions {
+    let mut mem = Database::create_memory(MemoryOptions {
         page_size: PAGE_SIZE,
         ..Default::default()
     })
@@ -386,7 +391,7 @@ fn ownership_sql(sql: &str) -> String {
 fn kept_chains_stay_exclusive_across_savepoints_and_rekeys() {
     jed::tooling::VERIFY_LIVE_PAGES.store(true, std::sync::atomic::Ordering::Relaxed);
     let path = tmp("jed_chain_share_ownership.jed");
-    let mut mem = Database::create(CreateOptions {
+    let mut mem = Database::create_memory(MemoryOptions {
         page_size: PAGE_SIZE,
         ..Default::default()
     })

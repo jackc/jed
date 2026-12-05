@@ -39,6 +39,7 @@ import {
   attachFile,
   attachMemory,
   createDatabase,
+  createMemoryDatabase,
   type Database,
   Environment,
   openDatabase,
@@ -61,8 +62,7 @@ function seededEnv(): Environment {
 }
 
 function create(path: string, credential: Credential): Database {
-  return createDatabase({
-    path,
+  return createDatabase(path, {
     pageSize: PAGE,
     skipFsync: true,
     environment: seededEnv(),
@@ -204,31 +204,21 @@ test("credentials fail closed", () => {
   );
 
   const plain = tmp("enc_plain.jed");
-  createDatabase({ path: plain, pageSize: PAGE, skipFsync: true }).close();
+  createDatabase(plain, { pageSize: PAGE, skipFsync: true }).close();
   assert.equal(
     code(() => open(plain, KEY)),
     "28P03",
   );
 
   assert.equal(
-    code(() => createDatabase({ credential: KEY })),
-    "55000",
-  );
-  assert.equal(
     code(() =>
-      createDatabase({
-        path: tmp("enc_small.jed"),
-        pageSize: 512,
-        skipFsync: true,
-        credential: KEY,
-      }),
+      createDatabase(tmp("enc_small.jed"), { pageSize: 512, skipFsync: true, credential: KEY }),
     ),
     "0A000",
   );
   assert.equal(
     code(() =>
-      createDatabase({
-        path: tmp("enc_short_key.jed"),
+      createDatabase(tmp("enc_short_key.jed"), {
         pageSize: PAGE,
         skipFsync: true,
         credential: { key: new Uint8Array(16) },
@@ -240,8 +230,7 @@ test("credentials fail closed", () => {
 
 test("a passphrase unlocks and the credential reaches no error message", () => {
   const path = tmp("enc_passphrase.jed");
-  let db = createDatabase({
-    path,
+  let db = createDatabase(path, {
     pageSize: PAGE,
     skipFsync: true,
     credential: { passphrase: "correct horse" },
@@ -263,8 +252,7 @@ test("a passphrase unlocks and the credential reaches no error message", () => {
   }
   assert.equal(
     errCode(() =>
-      createDatabase({
-        path: tmp("enc_bad_kdf.jed"),
+      createDatabase(tmp("enc_bad_kdf.jed"), {
         pageSize: PAGE,
         skipFsync: true,
         credential: { passphrase: "p" },
@@ -371,7 +359,7 @@ test("attachments fail closed", () => {
   enc.close();
 
   // An in-memory main has no spill target: the attachment unlocks with its credential.
-  const mem = createDatabase({});
+  const mem = createMemoryDatabase();
   assert.equal(
     errCode(() => mem.attach("x", attachFile(path))),
     "28P02",
@@ -394,11 +382,7 @@ test("attachments fail closed", () => {
 
   // A file main spills to plaintext scratch files under scratch encryption "auto": an encrypted
   // attachment is refused (scratch_encryption_gates_encrypted_attachments covers "on").
-  const plain = createDatabase({
-    path: tmp("enc_attach_main.jed"),
-    pageSize: PAGE,
-    skipFsync: true,
-  });
+  const plain = createDatabase(tmp("enc_attach_main.jed"), { pageSize: PAGE, skipFsync: true });
   assert.equal(
     errCode(() => plain.attach("x", attachFile(path, { credential: KEY }))),
     "55000",
@@ -509,17 +493,13 @@ test("credential change errors", () => {
   );
   ro.close();
 
-  const memory = createDatabase({});
+  const memory = createMemoryDatabase();
   assert.equal(
     code(() => memory.changeCredential("main", key(2))),
     "55000",
   );
   memory.close();
-  const plain = createDatabase({
-    path: tmp("enc_change_plain.jed"),
-    pageSize: PAGE,
-    skipFsync: true,
-  });
+  const plain = createDatabase(tmp("enc_change_plain.jed"), { pageSize: PAGE, skipFsync: true });
   assert.equal(
     code(() => plain.changeCredential("main", key(2))),
     "28P03",
@@ -670,18 +650,13 @@ test("an encrypted database spills to sealed scratch", () => {
 test("scratch encryption gates encrypted attachments", () => {
   const enc = tmp("enc_scratch_att.jed");
   create(enc, KEY).close();
-  const plain = createDatabase({
-    path: tmp("enc_scratch_p1.jed"),
-    pageSize: PAGE,
-    skipFsync: true,
-  });
+  const plain = createDatabase(tmp("enc_scratch_p1.jed"), { pageSize: PAGE, skipFsync: true });
   assert.equal(
     errCode(() => plain.attach("e", attachFile(enc, { credential: KEY }))),
     "55000",
   );
   plain.close();
-  const sealed = createDatabase({
-    path: tmp("enc_scratch_p2.jed"),
+  const sealed = createDatabase(tmp("enc_scratch_p2.jed"), {
     pageSize: PAGE,
     skipFsync: true,
     scratchEncryption: "on",
@@ -698,8 +673,7 @@ test("scratch encryption gates encrypted attachments", () => {
 });
 
 function sealedHandle(path: string, credential?: Credential, pageSize = PAGE): Database {
-  return createDatabase({
-    path,
+  return createDatabase(path, {
     pageSize,
     skipFsync: true,
     environment: seededEnv(),
@@ -766,8 +740,7 @@ test("rekey rotates, encrypts and decrypts", () => {
 
 test("rekey errors", () => {
   // A handle whose scratch files are plaintext cannot encrypt.
-  const plain = createDatabase({
-    path: tmp("enc_rekey_plain.jed"),
+  const plain = createDatabase(tmp("enc_rekey_plain.jed"), {
     pageSize: PAGE,
     skipFsync: true,
     locking: "exclusive",
@@ -778,8 +751,7 @@ test("rekey errors", () => {
   );
   plain.close();
   // The owner of a database the page service shares rekeys it (here it encrypts it).
-  const served = createDatabase({
-    path: tmp("enc_rekey_served.jed"),
+  const served = createDatabase(tmp("enc_rekey_served.jed"), {
     pageSize: PAGE,
     skipFsync: true,
     scratchEncryption: "on",
@@ -792,7 +764,7 @@ test("rekey errors", () => {
     "0A000",
   );
   small.close();
-  const memory = createDatabase({});
+  const memory = createMemoryDatabase();
   assert.equal(
     errCode(() => memory.rekey("main", KEY)),
     "55000",
@@ -1058,7 +1030,7 @@ test("the page service serves a plaintext database's pages 2 and 3 as stored", {
   skip: !pageServiceSupported(),
 }, () => {
   const path = tmp("plain_served.jed");
-  const db = createDatabase({ path, pageSize: PAGE, skipFsync: true });
+  const db = createDatabase(path, { pageSize: PAGE, skipFsync: true });
   exec(db, "CREATE TABLE t (id i64 PRIMARY KEY, note text)");
   exec(db, "INSERT INTO t SELECT g, 'row-' || g FROM generate_series(1, 200) g");
   const real = realpathSync(path);

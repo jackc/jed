@@ -84,7 +84,7 @@ test("paged inline values match resident across query shapes", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-l2-shapes-"));
   try {
     const path = join(dir, "shapes.jed");
-    const filedb = createDatabase({ path, skipFsync: true });
+    const filedb = createDatabase(path, { skipFsync: true });
     seed(filedb);
     filedb.close();
 
@@ -154,7 +154,7 @@ test("mutations preserve untouched inline values", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-l2-mut-"));
   try {
     const path = join(dir, "mut.jed");
-    const filedb = createDatabase({ path, skipFsync: true });
+    const filedb = createDatabase(path, { skipFsync: true });
     seed(filedb);
     filedb.close();
 
@@ -210,7 +210,7 @@ test("untouched corrupt inline body defers its error (read-on-touch)", () => {
   try {
     const path = join(dir, "corrupt.jed");
     const marker = "Zq7Zq7Zq7Zq7Zq7Zq7Zq7Zq7Zq7Zq7Zq"; // 32 chars, not in catalog text
-    const filedb = createDatabase({ path, skipFsync: true });
+    const filedb = createDatabase(path, { skipFsync: true });
     filedb.execute("CREATE TABLE t (id i32 PRIMARY KEY, body text, n i32)");
     filedb.execute(`INSERT INTO t VALUES (1, '${marker}', 42), (2, 'clean', 7)`);
     // Use a flushed snapshot image so this test isolates lazy decoding of inherited bytes from
@@ -260,7 +260,7 @@ test("untouched deferred column rides a spilling sort", () => {
   try {
     const path = join(dir, "spill.jed");
     const mem = memDb().session();
-    const filedb = createDatabase({ path, skipFsync: true });
+    const filedb = createDatabase(path, { skipFsync: true });
     for (const db of [mem, filedb]) {
       db.execute("CREATE TABLE t (id i32 PRIMARY KEY, k i32, label text, doc jsonb)");
     }

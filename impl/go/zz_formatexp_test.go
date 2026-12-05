@@ -96,7 +96,7 @@ func expScale(n int) int {
 }
 
 func expBuild(t testing.TB, path string, pageSize uint32) *Database {
-	db, err := Create(CreateOptions{Path: path, PageSize: pageSize, SkipFsync: true, Credential: expCredential()})
+	db, err := Create(path, CreateOptions{PageSize: pageSize, Open: OpenOptions{SkipFsync: true, Credential: expCredential()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1226,11 +1226,11 @@ func deferInteriorStress(t *testing.T, cred *Credential) {
 	setVerifyLivePages(true)
 	defer setVerifyLivePages(false)
 	path := filepath.Join(t.TempDir(), "defer.jed")
-	db, err := Create(CreateOptions{Path: path, SkipFsync: true, Credential: cred})
+	db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true, Credential: cred}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mem, err := Create(CreateOptions{})
+	mem, err := CreateMemory(MemoryOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

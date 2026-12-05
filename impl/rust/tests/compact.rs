@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use jed::value::Value;
-use jed::{AttachSource, CreateOptions, Database, OpenOptions, SessionOptions};
+use jed::{AttachSource, CreateOptions, Database, MemoryOptions, OpenOptions, SessionOptions};
 
 const PAGE: u32 = 4096;
 
@@ -29,12 +29,17 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn create_file(path: &Path) -> Database {
-    Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        page_size: PAGE,
-        skip_fsync: true,
-        ..Default::default()
-    })
+    Database::create(
+        path,
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .expect("create file db")
 }
 
@@ -146,7 +151,7 @@ fn compaction_of_a_compact_file_is_a_fixed_point() {
 
 #[test]
 fn in_memory_compaction_lowers_storage_bytes() {
-    let db = Database::create(CreateOptions {
+    let db = Database::create_memory(MemoryOptions {
         page_size: PAGE,
         ..Default::default()
     })
@@ -170,7 +175,7 @@ fn in_memory_compaction_lowers_storage_bytes() {
 
 #[test]
 fn prepared_statements_survive_compaction() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     grow_and_shrink(&db);
     let mut s = db.session(SessionOptions::default());
     let stmt = s.prepare("SELECT count(*) FROM t WHERE n = $1").unwrap();
@@ -240,7 +245,7 @@ fn attachments_compact_independently() {
         grow_and_shrink(&db);
         db.close().unwrap();
     }
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     db.attach("work", AttachSource::file(&work), false).unwrap();
     db.attach("scratch", AttachSource::memory(), false).unwrap();
     let main_version = db.version();

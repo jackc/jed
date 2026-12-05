@@ -6,14 +6,14 @@
 //! spec/conformance/suites/types/decimal_fixed_width.test, and the bytes by the
 //! `decimal_fixed_table.jed` golden.
 
-use jed::{CreateOptions, Database, Outcome, SessionOptions, Value};
+use jed::{Database, MemoryOptions, Outcome, SessionOptions, Value};
 
 const ROWS: i64 = 5000;
 
 /// The committed size of a `ROWS`-row table `(id i64 PRIMARY KEY, v <ty>)` whose `v` is `expr` of
 /// the row number `g`.
 fn table_bytes(ty: &str, expr: &str) -> i64 {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut s = db.session(SessionOptions::default());
     s.execute(&format!("CREATE TABLE t (id i64 PRIMARY KEY, v {ty})"), &[])
         .unwrap();

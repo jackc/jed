@@ -2,7 +2,7 @@
 //! spec/cost/memory_sizes.toml (spec/design/memory.md §3). Every core runs the same vectors, so the
 //! measurement — and therefore a `54P05` threshold — is cross-core identical.
 
-use jed::{CreateOptions, Database, SessionOptions};
+use jed::{Database, MemoryOptions, SessionOptions};
 use std::path::Path;
 
 #[test]
@@ -13,7 +13,7 @@ fn memory_size_vectors_match_spec() {
     assert_eq!(doc["schema_version"].as_integer(), Some(1));
     for v in doc["vector"].as_array().expect("[[vector]]") {
         let sql = v["sql"].as_str().unwrap();
-        let db = Database::create(CreateOptions::default()).unwrap();
+        let db = Database::create_memory(MemoryOptions::default()).unwrap();
         let mut s = db.session(SessionOptions::default());
         if let Some(setup) = v.get("setup") {
             for stmt in setup.as_array().unwrap() {

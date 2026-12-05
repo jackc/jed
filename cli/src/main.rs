@@ -18,7 +18,7 @@ mod tui;
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
 
-use jed::{CreateOptions, Database, OpenOptions, SessionOptions};
+use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, SessionOptions};
 
 use args::Source;
 use session::Session;
@@ -150,7 +150,7 @@ fn run() -> u8 {
 fn open_database(a: &args::Args) -> Result<(jed::Session, String), u8> {
     let Some(path) = &a.db_path else {
         return Ok((
-            Database::create(CreateOptions::default())
+            Database::create_memory(MemoryOptions::default())
                 .expect("in-memory create is infallible")
                 .session(SessionOptions::default()),
             "memory".to_string(),
@@ -170,12 +170,17 @@ fn open_database(a: &args::Args) -> Result<(jed::Session, String), u8> {
         None => None,
     };
     let result = if a.create {
-        Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(path)),
-            page_size: a.page_size.unwrap_or(jed::DEFAULT_PAGE_SIZE),
-            credential,
-            ..Default::default()
-        })
+        Database::create(
+            std::path::PathBuf::from(path),
+            CreateOptions {
+                page_size: a.page_size.unwrap_or(jed::DEFAULT_PAGE_SIZE),
+                open: OpenOptions {
+                    credential,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
     } else {
         Database::open_with_options(
             path,

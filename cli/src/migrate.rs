@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use jed::{CreateOptions, Database};
+use jed::{CreateOptions, Database, OpenOptions};
 use jed_migrate::{
     MigrateError, Migrator, Options, load_migrations, new_migration, resolve_targets,
 };
@@ -569,12 +569,17 @@ fn open_or_create(path: &Path, c: &Common) -> Result<Database, u8> {
             },
         )
     } else {
-        Database::create(CreateOptions {
-            path: Some(path.to_path_buf()),
-            page_size: jed::DEFAULT_PAGE_SIZE,
-            credential,
-            ..Default::default()
-        })
+        Database::create(
+            path.to_path_buf(),
+            CreateOptions {
+                page_size: jed::DEFAULT_PAGE_SIZE,
+                open: OpenOptions {
+                    credential,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
     };
     result.map_err(|e| {
         eprintln!("jed migrate: {}: {e}", path.display());

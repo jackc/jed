@@ -46,7 +46,7 @@ File.write("#{dir}/rust/src/main.rs", <<~'RS')
   }
   fn main() {
       let sql = std::env::args().nth(1).unwrap();
-      let db = jed::Database::create(Default::default()).unwrap();
+      let db = jed::Database::create_memory(Default::default()).unwrap();
       let mut session = db.session(Default::default());
       let mut rows = session.query(&sql, &[]).unwrap();
       let mut count = 0;
@@ -72,7 +72,7 @@ File.write("#{dir}/go/main.go", <<~'GO')
   var ciphers []func([]byte)
   func main() {
     sql := os.Args[1]
-    db, err := jed.CreateDatabase(jed.CreateOptions{}); if err != nil { panic(err) }
+    db, err := jed.CreateMemory(jed.MemoryOptions{}); if err != nil { panic(err) }
     session := db.Session(jed.SessionOptions{})
     rows, err := session.Query(context.Background(), sql); if err != nil { panic(err) }
     count := 0; for rows.Next() { count++ }; rows.Close(); if rows.Err()!=nil { panic(rows.Err()) }

@@ -290,7 +290,7 @@ func (s *specializationReadStore) readAt(off int64, n int) ([]byte, error) {
 
 func TestSpecializationFileFaultOrder(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "faults.jed")
-	db, err := Create(CreateOptions{Path: path, SkipFsync: true, PageSize: 256})
+	db, err := Create(path, CreateOptions{PageSize: 256, Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}

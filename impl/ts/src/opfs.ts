@@ -30,6 +30,7 @@ import { engineError } from "./errors.ts";
 import { runAsync, runSync, type Steps } from "./execution.ts";
 import {
   adoptImageCatalogSteps,
+  checkPageSize,
   loadEnginePagedSteps,
   toImageSteps,
   unlockPagerSteps,
@@ -67,9 +68,13 @@ import {
 // credential creates or opens the file encrypted (spec/fileformat/encrypted.md; file.ts CreateOptions):
 // through the WebCrypto backend in a browser, every seal and open an awaited stage of the continuation
 // (encryption.md §9). kdf stretches a passphrase at create. OPFS has no scratch target, so there is
-// nothing more to seal.
+// nothing more to seal. A create takes the open settings too (api.md §2.1): cacheBytes and workMem
+// configure the created handle as an open's do, and readOnly is 22023.
 export type DatabaseOptions = {
   pageSize?: number;
+  cacheBytes?: number;
+  workMem?: number;
+  readOnly?: boolean;
   environment?: Environment;
   synchronous?: "on" | "off";
   flushIntervalMs?: number;
@@ -158,7 +163,11 @@ export function* createOpfsWithHandleSteps(
   // Adopt the just-written handle as the open pager + buffer pool, so later commits write through the
   // seam without re-acquiring (spec/design/pager.md). Pager.fromStore reads the page size from the meta
   // header just written.
-  db.paging = new SharedPaging(Pager.fromStore(store), cacheBudget(DEFAULT_CACHE_BYTES), codec);
+  db.paging = new SharedPaging(
+    Pager.fromStore(store),
+    cacheBudget(opts.cacheBytes ?? DEFAULT_CACHE_BYTES),
+    codec,
+  );
   // Tables built in this session bind this pager at creation (Snapshot.storePaging), so their
   // committed leaves demote at each commit — same residency shape as after a reopen (file.ts create).
   // Both slots carry the bootstrap txid, so the floor slot is txid & 1 (format.md, *Slot alternation*).
@@ -168,6 +177,8 @@ export function* createOpfsWithHandleSteps(
   // The image's catalog tree is the database's from here on (format.ts adoptImageCatalogSteps).
   yield* adoptImageCatalogSteps(db.committed, db.paging, bytes.subarray(0, db.pageSize));
   db.rewriter = journal === null ? null : opfsRewriter(handle, journal);
+  // As at open: 0 (or unset) ⇒ the default budget, not unlimited (api.md §2.1).
+  if (opts.workMem) db.session.workMem = opts.workMem;
   return db;
 }
 
@@ -283,6 +294,16 @@ function opfsStorage(): OpfsStorageManager {
 // only. On a mid-create failure (e.g. an invalid page size from createOpfsWithHandle) the half-created
 // file is rolled back: the handle is released and the entry removed (write-in-place create — hosts.md §5).
 export async function createOpfs(name: string, opts: DatabaseOptions = {}): Promise<Engine> {
+  // The create's option checks run before anything is created (api.md §2.1).
+  if (name === "") {
+    throw engineError("invalid_parameter_value", "database path must not be empty");
+  }
+  if (opts.readOnly === true) {
+    throw engineError("invalid_parameter_value", "a database cannot be created read-only");
+  }
+  const pageSize = opts.pageSize || DEFAULT_PAGE_SIZE;
+  checkPageSize(pageSize, false);
+  opts = { ...opts, pageSize };
   const dir = await opfsStorage().getDirectory();
   // create must not clobber: getFileHandle WITHOUT { create } throwing means the file is absent.
   let exists = true;

@@ -421,7 +421,7 @@ func TestErrorFieldsFloatOverflowDataTypes(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			db, err := Create(CreateOptions{})
+			db, err := CreateMemory(MemoryOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}

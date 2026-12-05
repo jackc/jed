@@ -234,12 +234,9 @@ impl NativeDatabase {
 
     #[napi(factory)]
     pub fn create(path: String) -> Result<NativeDatabase> {
-        Database::create(CreateOptions {
-            path: Some(PathBuf::from(path)),
-            ..Default::default()
-        })
-        .map(NativeDatabase::from_database)
-        .map_err(node_error)
+        Database::create(PathBuf::from(path), CreateOptions::default())
+            .map(NativeDatabase::from_database)
+            .map_err(node_error)
     }
 
     #[napi]

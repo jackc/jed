@@ -38,7 +38,7 @@ func forxWorkload(t *testing.T) string {
 	leafPatchCheck.Store(true)
 
 	path := filepath.Join(t.TempDir(), "forx.jed")
-	db, err := Create(CreateOptions{Path: path, PageSize: 4096, SkipFsync: true})
+	db, err := Create(path, CreateOptions{PageSize: 4096, Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}

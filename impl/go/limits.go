@@ -71,17 +71,6 @@ func applyOpenWorkMem(e *engine, workMem int) {
 	}
 }
 
-func (o *CreateOptions) normalizeLimits() error {
-	var err error
-	if o.MaxStorageBytes, err = hostLimit("MaxStorageBytes", o.MaxStorageBytes, 0, 0); err != nil {
-		return err
-	}
-	if o.MaxConnections, err = hostLimitInt("MaxConnections", o.MaxConnections, 0, 0); err != nil {
-		return err
-	}
-	return nil
-}
-
 func (o *DeserializeOptions) normalizeLimits() (err error) {
 	o.MaxStorageBytes, err = hostLimit("MaxStorageBytes", o.MaxStorageBytes, 0, 0)
 	return err

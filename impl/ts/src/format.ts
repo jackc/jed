@@ -299,8 +299,8 @@ function pageSizeValid(ps: number): boolean {
 
 // checkPageSize is the 0A000 check on a page size an image is built at: a power of two in
 // [MIN_PAGE_SIZE, MAX_PAGE_SIZE] (format.md *Page model*), and at least ENCRYPTED_MIN_PAGE_SIZE when
-// the image is encrypted. createDatabase runs it before choosing a backing, so an in-memory database
-// refuses the same sizes a file does (api.md §2.1). A non-integer is not a power of two (Go and Rust
+// the image is encrypted. createDatabase and createMemoryDatabase run it before building anything, so an
+// in-memory database refuses the same sizes a file does (api.md §2.1). A non-integer is not a power of two (Go and Rust
 // take an unsigned integer, so only TS can be handed one).
 export function checkPageSize(ps: number, encrypted: boolean): void {
   if (ps < MIN_PAGE_SIZE || (encrypted && ps < ENCRYPTED_MIN_PAGE_SIZE)) {

@@ -15,12 +15,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("cache_bytes must be positive".into());
     }
     let db = if args[1] == "create" {
-        Database::create(CreateOptions {
-            path: Some(args[2].clone().into()),
-            skip_fsync: true,
-            locking: Locking::None,
-            ..Default::default()
-        })?
+        Database::create(
+            args[2].clone(),
+            CreateOptions {
+                open: OpenOptions {
+                    skip_fsync: true,
+                    locking: Locking::None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?
     } else {
         Database::open_with_options(
             &args[2],

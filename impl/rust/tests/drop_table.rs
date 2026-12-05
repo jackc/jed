@@ -5,7 +5,7 @@
 //! (`DROP TABLE a, b`), and CASCADE/RESTRICT behaviors all agree with PostgreSQL and live in
 //! the corpus (suites/ddl/drop_table.test).
 
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) -> jed::Result<Outcome> {
     db.query_outcome(sql, &[])
@@ -13,7 +13,7 @@ fn run(db: &mut Session, sql: &str) -> jed::Result<Outcome> {
 
 #[test]
 fn drop_removes_table_and_rows() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i16)").unwrap();
@@ -34,7 +34,7 @@ fn drop_removes_table_and_rows() {
 
 #[test]
 fn name_is_free_to_recreate_after_drop() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i16)").unwrap();
@@ -48,7 +48,7 @@ fn name_is_free_to_recreate_after_drop() {
 
 #[test]
 fn drop_is_case_insensitive() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "create table T (id i32 primary key)").unwrap();
@@ -58,7 +58,7 @@ fn drop_is_case_insensitive() {
 
 #[test]
 fn drop_leaves_other_tables_intact() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE a (id i32 PRIMARY KEY)").unwrap();
@@ -72,7 +72,7 @@ fn drop_leaves_other_tables_intact() {
 
 #[test]
 fn syntax_errors_are_reported() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // A bare DROP TABLE with no name.

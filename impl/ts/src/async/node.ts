@@ -1,6 +1,6 @@
 // Node entry point: application code never imports the engine or Node storage host.
 import { Worker } from "node:worker_threads";
-import type { CreateOptions, OpenOptions } from "../file.ts";
+import type { CreateOptions, MemoryOptions, OpenOptions } from "../file.ts";
 import { acquireWorker, AsyncDatabase, RuntimeConnection } from "./client.ts";
 import type { RuntimeLimits, RuntimeTransport } from "./protocol.ts";
 import { TransportError } from "./errors.ts";
@@ -45,6 +45,7 @@ type WorkerOptions = {
   extensionModule?: string;
 };
 export type AsyncCreateOptions = Omit<CreateOptions, "environment"> & WorkerOptions;
+export type AsyncMemoryOptions = Omit<MemoryOptions, "environment"> & WorkerOptions;
 export type AsyncOpenOptions = Omit<OpenOptions, "environment"> & WorkerOptions;
 export type AsyncDeserializeOptions = { maxStorageBytes?: bigint } & WorkerOptions;
 
@@ -66,9 +67,10 @@ function nodeTransport(worker: Worker): RuntimeTransport {
 }
 
 async function connect(
-  mode: "create" | "open" | "remote" | "deserialize",
+  mode: "create" | "memory" | "open" | "remote" | "deserialize",
   options:
-    | AsyncCreateOptions
+    | AsyncMemoryOptions
+    | (AsyncCreateOptions & { path: string })
     | (AsyncDeserializeOptions & { image: Uint8Array })
     | (AsyncOpenOptions & { path: string })
     | (AsyncOpenOptions & { command: string[]; name: string }),
@@ -103,8 +105,19 @@ async function connect(
   }
 }
 
-export function createDatabase(options: AsyncCreateOptions = {}): Promise<AsyncDatabase> {
-  return connect("create", options);
+/**
+ * Create a new database file at `path` (spec/design/api.md §2.1): `58P02` if it exists, `22023` for
+ * an empty path or `readOnly`. The open settings configure the handle exactly as `openDatabase`'s do.
+ */
+export function createDatabase(
+  path: string,
+  options: AsyncCreateOptions = {},
+): Promise<AsyncDatabase> {
+  return connect("create", { ...options, path });
+}
+/** Create a new in-memory database (spec/design/api.md §2.1); it never touches the filesystem. */
+export function createMemoryDatabase(options: AsyncMemoryOptions = {}): Promise<AsyncDatabase> {
+  return connect("memory", options);
 }
 export function openDatabase(path: string, options: AsyncOpenOptions = {}): Promise<AsyncDatabase> {
   return connect("open", { ...options, path });

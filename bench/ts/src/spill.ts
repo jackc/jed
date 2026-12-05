@@ -11,7 +11,7 @@ const cache = Number(cacheBytes);
 if (!Number.isSafeInteger(cache) || cache <= 0) throw new Error("invalid cache_bytes");
 const db =
   mode === "create"
-    ? createDatabase({ path, skipFsync: true, locking: "none" })
+    ? createDatabase(path, { skipFsync: true, locking: "none" })
     : openDatabase(path, { cacheBytes: cache, locking: "none" });
 const session = db.session();
 if (mode === "temp") {

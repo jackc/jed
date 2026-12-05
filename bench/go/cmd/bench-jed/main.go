@@ -36,7 +36,7 @@ func openScratch(dataDir string, synchronous jed.Synchronous) (bench.Engine, err
 		return nil, err
 	}
 	e.scratch = dir
-	db, err := jed.Create(jed.CreateOptions{Path: filepath.Join(dir, "scratch.jed"), Environment: env, Synchronous: synchronous})
+	db, err := jed.Create(filepath.Join(dir, "scratch.jed"), jed.CreateOptions{Open: jed.OpenOptions{Environment: env, Synchronous: synchronous}})
 	if err != nil {
 		os.RemoveAll(dir)
 		return nil, err

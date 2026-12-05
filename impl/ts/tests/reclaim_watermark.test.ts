@@ -26,7 +26,7 @@ test("fallback reader stays snapshot-isolated under within-session reclamation (
   const path = join(dir, "fallback.jed");
   try {
     {
-      const db = createDatabase({ path, pageSize: 256, skipFsync: true });
+      const db = createDatabase(path, { pageSize: 256, skipFsync: true });
       db.execute("CREATE TABLE t (id i64 PRIMARY KEY)");
       // A multi-leaf tree so within-session compaction runs and a free-list accumulates.
       for (let i = 1; i <= 120; i++) db.execute(`INSERT INTO t VALUES (${i})`);

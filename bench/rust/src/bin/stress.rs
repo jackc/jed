@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use jed::{CreateOptions, Database, Session, Value};
+use jed::{Database, MemoryOptions, Session, Value};
 
 use jed_bench::{Checksum, Prng};
 
@@ -515,7 +515,7 @@ fn run_file(path: &str, force_sequential: bool) -> StressResult {
     }
     res.mode = if sequential { "sequential" } else { "threaded" }.into();
 
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     if let Err(e) = setup(&db, &f) {
         res.status = "fail".into();
         res.error = e;

@@ -32,7 +32,8 @@ const limits =
     : null;
 const config = comparisonConfigFrom(process.env);
 const startupStart = performance.now();
-const database = await engine.createDatabase({ pageSize: 8192 });
+// A revision from before createMemoryDatabase creates in memory with createDatabase(options).
+const database = await (engine.createMemoryDatabase ?? engine.createDatabase)({ pageSize: 8192 });
 const databaseMs = performance.now() - startupStart;
 const sessionStart = performance.now();
 const session = await database.session();

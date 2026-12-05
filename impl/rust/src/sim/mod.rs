@@ -1884,6 +1884,7 @@ impl<'a> Runner<'a> {
                 kdf: crate::crypto::Argon2Params::default(),
                 environment: &env,
             }),
+            crate::paging::DEFAULT_CACHE_BYTES,
         );
         match created {
             Ok(e) => {
@@ -3489,6 +3490,7 @@ impl<'a> Runner<'a> {
                     kdf: crate::crypto::Argon2Params::default(),
                     environment: &env,
                 }),
+                crate::paging::DEFAULT_CACHE_BYTES,
             );
             match created {
                 Ok(e) => {

@@ -5,14 +5,48 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"time"
 
 	jed "github.com/jackc/jed/impl/go"
 )
 
 func ExampleCreate() {
-	// Set Path: "app.jed" to create a durable file instead.
-	db, err := jed.Create(jed.CreateOptions{})
+	dir, err := os.MkdirTemp("", "jed-example")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	// The handle takes the same settings Open does, here a 64 MiB page cache.
+	db, err := jed.Create(filepath.Join(dir, "app.jed"), jed.CreateOptions{
+		Open: jed.OpenOptions{CacheBytes: 64 << 20},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := db.Exec(context.Background(), "CREATE TABLE t (id i32 PRIMARY KEY)"); err != nil {
+		log.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		log.Fatal(err)
+	}
+	db, err = jed.Open(filepath.Join(dir, "app.jed"), jed.OpenOptions{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer db.Close()
+	var n int64
+	if err := db.QueryRow(context.Background(), "SELECT count(*) FROM t").Scan(&n); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(n)
+	// Output: 0
+}
+
+func ExampleCreateMemory() {
+	// Use Create with a path for a durable file instead.
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -28,7 +62,7 @@ func ExampleCreate() {
 }
 
 func ExampleDatabase_Query() {
-	db, err := jed.Create(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -52,7 +86,7 @@ func ExampleDatabase_Query() {
 }
 
 func ExampleDatabase_Session() {
-	db, err := jed.Create(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -75,7 +109,7 @@ func ExampleDatabase_Session() {
 
 func ExampleDatabase_BeginFunc() {
 	ctx := context.Background()
-	db, err := jed.Create(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -104,7 +138,7 @@ func ExampleDatabase_BeginFunc() {
 
 func ExampleDatabase_Begin() {
 	ctx := context.Background()
-	db, err := jed.Create(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -132,7 +166,7 @@ func ExampleDatabase_Begin() {
 }
 
 func ExampleDatabase_QueryRowPrepared() {
-	db, err := jed.Create(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -158,7 +192,7 @@ func ExampleMapRows() {
 		ID   int64
 		Name string
 	}
-	db, err := jed.Create(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -188,7 +222,7 @@ func exampleInsert(ctx context.Context, q exampleExecer, id int64) error {
 
 func ExampleQueryer() {
 	ctx := context.Background()
-	db, err := jed.Create(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -221,7 +255,7 @@ func ExampleQueryer() {
 
 func ExampleEngineError() {
 	ctx := context.Background()
-	db, err := jed.Create(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -242,7 +276,7 @@ func ExampleEngineError() {
 
 func ExampleNull() {
 	ctx := context.Background()
-	db, err := jed.Create(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -265,7 +299,7 @@ func ExampleNull() {
 
 func ExampleSession_Begin() {
 	ctx := context.Background()
-	db, err := jed.Create(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -319,7 +353,7 @@ func ExampleEnvironmentBuilder_RegisterFunction() {
 	if err := b.RegisterFunction(discount); err != nil {
 		log.Fatal(err)
 	}
-	db, err := jed.Create(jed.CreateOptions{Environment: b.Build()})
+	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: b.Build()})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -334,7 +368,7 @@ func ExampleEnvironmentBuilder_RegisterFunction() {
 
 func ExampleDatabase_Attach() {
 	ctx := context.Background()
-	db, err := jed.Create(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -358,7 +392,7 @@ func ExampleDatabase_Attach() {
 }
 
 func ExampleDatabase_Query_cancellation() {
-	db, err := jed.Create(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -26,7 +26,7 @@ var inPlaceGroupQueries = []string{
 // around each statement's peak (so the same reservation is rejected).
 func TestGroupedFoldInPlaceMatchesLoadAndPut(t *testing.T) {
 	dir := t.TempDir()
-	db, err := Create(CreateOptions{Path: filepath.Join(dir, "inplace.jed"), SkipFsync: true})
+	db, err := Create(filepath.Join(dir, "inplace.jed"), CreateOptions{Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}

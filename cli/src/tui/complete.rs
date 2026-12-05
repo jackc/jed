@@ -162,7 +162,7 @@ mod tests {
     use super::*;
 
     fn db() -> jed::Session {
-        let mut db = jed::Database::create(jed::CreateOptions::default())
+        let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         db.execute(

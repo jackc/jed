@@ -3,7 +3,7 @@
 //! `array_lower`/`array_upper`/`cardinality`/`array_dims`) and builder (`array_append`/
 //! `array_prepend`/`array_cat`) functions. Every expected value is pinned against PostgreSQL 18.
 
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn err(db: &mut Session, sql: &str) -> String {
     db.query_outcome(sql, &[])
@@ -30,7 +30,7 @@ fn val(db: &mut Session, sql: &str) -> String {
 
 #[test]
 fn introspection_custom_lower_bound_and_multidim() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -64,7 +64,7 @@ fn introspection_custom_lower_bound_and_multidim() {
 
 #[test]
 fn error_cases() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // array_append/prepend reject a multidimensional array (22000).
@@ -106,7 +106,7 @@ fn error_cases() {
 
 #[test]
 fn result_types_polymorphic() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // text[] flows through the builders; introspection returns i32/text regardless of element.

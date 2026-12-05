@@ -6,7 +6,7 @@
 //! impl/ts/tests/returning.test.ts.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) -> Outcome {
     db.query_outcome(sql, &[])
@@ -42,7 +42,7 @@ fn err_code(db: &mut Session, sql: &str) -> String {
 }
 
 fn setup() -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for s in [
@@ -352,7 +352,7 @@ fn returning_grows_the_touched_set() {
     // ceil(100000/8180) = 13 slabs.
     let big = format!("INSERT INTO big VALUES (1, 0, '{}')", "x".repeat(100_000));
     let fresh = || {
-        let mut db = Database::create(CreateOptions::default())
+        let mut db = Database::create_memory(MemoryOptions::default())
             .unwrap()
             .session(SessionOptions::default());
         run(
@@ -487,7 +487,7 @@ fn old_new_naming_and_star() {
 fn old_new_shadowed_by_table_name() {
     // A target table literally named old (or new) keeps the ordinary table-qualified
     // meaning — the row-version pseudo-relation is suppressed (PG-probed).
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE old (x i32)");
@@ -549,7 +549,7 @@ fn old_new_touched_set() {
     // nothing. Compressed 100k text at page_size 8192 = 13 slabs.
     let big = format!("INSERT INTO big VALUES (1, 0, '{}')", "x".repeat(100_000));
     let fresh = || {
-        let mut db = Database::create(CreateOptions::default())
+        let mut db = Database::create_memory(MemoryOptions::default())
             .unwrap()
             .session(SessionOptions::default());
         run(

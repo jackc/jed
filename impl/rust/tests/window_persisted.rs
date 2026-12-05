@@ -30,12 +30,17 @@ fn remove_db(path: &std::path::Path) {
 fn seed_persisted_window(path: &std::path::Path) -> Session {
     let _ = std::fs::remove_file(path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(path)),
-            skip_fsync: true,
-            page_size: PAGE_SIZE,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            std::path::PathBuf::from(path),
+            CreateOptions {
+                page_size: PAGE_SIZE,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap()
         .session(SessionOptions::default());
         db.query_outcome(

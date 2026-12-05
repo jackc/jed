@@ -87,7 +87,7 @@ test("spilling sort matches the in-memory rows and cost", () => {
     seedSpill(mem, 200);
 
     // A file-backed database with a tiny workMem so every shape spills many runs and k-way-merges.
-    const db = createDatabase({ path: join(dir, "spill_match.jed"), skipFsync: true }).session();
+    const db = createDatabase(join(dir, "spill_match.jed"), { skipFsync: true }).session();
     seedSpill(db, 200);
     db.setWorkMem(128); // ~2-3 rows per run → dozens of runs, deep merge
 
@@ -114,7 +114,7 @@ test("spilling sort matches the in-memory rows and cost", () => {
 test("spill leaves no temp files", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-spill-clean-"));
   try {
-    const database = createDatabase({ path: join(dir, "spill_cleanup.jed"), skipFsync: true });
+    const database = createDatabase(join(dir, "spill_cleanup.jed"), { skipFsync: true });
     // Isolate this cleanup assertion from other test files spilling in parallel to the OS temp dir.
     setSpillDirForTest(database, dir);
     const db = database.session();
@@ -140,7 +140,7 @@ test("a read-only database directory spills to host scratch", {
   let readOnly = false;
   try {
     {
-      const db = createDatabase({ path, skipFsync: true });
+      const db = createDatabase(path, { skipFsync: true });
       const s = db.session();
       seedSpill(s, 150);
       s.close();
@@ -184,7 +184,7 @@ test("a read-only database directory spills to host scratch", {
 test("an unavailable spill target aborts with 58030", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-spill-io-error-"));
   try {
-    const db = createDatabase({ path: join(dir, "db.jed"), skipFsync: true });
+    const db = createDatabase(join(dir, "db.jed"), { skipFsync: true });
     setSpillDirForTest(db, join(dir, "missing"));
     const s = db.session();
     seedSpill(s, 50);
@@ -206,7 +206,7 @@ test("spilling sort is stable on ties", () => {
   // by (run, position) = input order (spill.md §6).
   const dir = mkdtempSync(join(tmpdir(), "jed-spill-stable-"));
   try {
-    const db = createDatabase({ path: join(dir, "spill_stable.jed"), skipFsync: true }).session();
+    const db = createDatabase(join(dir, "spill_stable.jed"), { skipFsync: true }).session();
     db.execute("CREATE TABLE t (id i32 PRIMARY KEY, k i32)");
     for (let id = 0; id < 100; id++) db.execute(`INSERT INTO t VALUES (${id}, 5)`);
     db.setWorkMem(96); // force spilling so the merge tie-break is exercised

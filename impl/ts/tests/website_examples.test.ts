@@ -94,7 +94,7 @@ for (const [topic, example] of Object.entries(cases)) {
       copyFileSync(join(examples, topic, "ts.ts"), join(directory, "example.ts"));
 
       if (example.seed) {
-        const db = await createDatabase({ path: join(directory, example.database!) });
+        const db = await createDatabase(join(directory, example.database!));
         try {
           await db.executeScript(example.seed);
         } finally {
@@ -107,8 +107,8 @@ for (const [topic, example] of Object.entries(cases)) {
       const launcher =
         topic === "host-functions"
           ? `import assert from "node:assert/strict";
-import { createDatabase } from "jed-ts";
-const db = await createDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+import { createMemoryDatabase } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
   assert.deepEqual(await db.get("SELECT discount(1250, 15) AS sale, with_tax(1250) AS taxed, discount(NULL::i64, 15) AS missing"),
     { sale: 1063n, taxed: 1350n, missing: null });

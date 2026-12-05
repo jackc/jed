@@ -6,10 +6,10 @@
 //! is the corpus's job. Mirrored in impl/go/on_conflict_test.go and
 //! impl/ts/tests/on_conflict.test.ts.
 
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn db_with(sql: &[&str]) -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for s in sql {

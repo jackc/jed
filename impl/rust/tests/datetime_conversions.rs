@@ -14,7 +14,7 @@
 //!   * a non-datetime, non-text source to a datetime target — jed `42804` (PG `42846`)
 //!     (timezones.md §9.3, casts.toml).
 
-use jed::{CreateOptions, Database, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Session, SessionOptions};
 
 fn err_code(db: &mut Session, sql: &str) -> String {
     match db.query_outcome(sql, &[]) {
@@ -83,7 +83,7 @@ fn datetime_boundary_regressions() {
         -104311404.0 + 71946.0 / 86400.0
     );
 
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for sql in [
@@ -105,7 +105,7 @@ fn datetime_boundary_regressions() {
 /// decimal is finite-only); PG returns numeric ±Infinity.
 #[test]
 fn extract_monotonic_field_from_infinity_traps() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for field in [
@@ -130,7 +130,7 @@ fn extract_monotonic_field_from_infinity_traps() {
 /// PG returns NULL (its NonFiniteTimestampTzPart accepts every unit).
 #[test]
 fn extract_timezone_from_infinite_timestamp_is_unsupported() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for field in ["timezone", "timezone_hour", "timezone_minute"] {
@@ -143,7 +143,7 @@ fn extract_timezone_from_infinite_timestamp_is_unsupported() {
 /// runtime text → datetime casts have landed (tests/cast_text_string_native.rs).
 #[test]
 fn non_datetime_source_to_datetime_is_forbidden() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // int → timestamp: jed 42804, PG 42846.
@@ -157,7 +157,7 @@ fn non_datetime_source_to_datetime_is_forbidden() {
 // construction does. These BC dates are outside PostgreSQL's supported range.
 #[test]
 fn timestamp_month_shift_preserves_earliest_finite_second() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for ty in ["timestamp", "timestamptz"] {
@@ -181,7 +181,7 @@ fn timestamp_month_shift_preserves_earliest_finite_second() {
 // These tests use jed's own finite boundaries, which differ from PostgreSQL's.
 #[test]
 fn timestamp_calendar_steps_reject_nonfinite_intermediates() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for ty in ["timestamp", "timestamptz"] {

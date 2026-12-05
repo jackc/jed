@@ -5,10 +5,10 @@
 // statistics classes, and a memo hit equals fresh planning.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Session, SessionOptions};
 
 fn mem() -> Session {
-    Database::create(CreateOptions::default())
+    Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default())
 }

@@ -42,7 +42,7 @@ function int(v: Value): bigint {
   return v.int;
 }
 
-const db = createDatabase({ path, skipFsync: true, locking: "none", credential });
+const db = createDatabase(path, { skipFsync: true, locking: "none", credential });
 const s = db.session();
 s.execute("CREATE TABLE t (id i64 PRIMARY KEY, v text)");
 let start = performance.now();

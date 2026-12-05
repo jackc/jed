@@ -112,11 +112,11 @@ func run() error {
 		}
 		db, err = jed.OpenRemote(transport, "remote:"+os.Args[2], jed.OpenOptions{FileLockTimeout: &timeout, Credential: credential})
 	} else if os.Args[1] == "create" {
-		db, err = jed.Create(jed.CreateOptions{
-			Path: os.Args[2], Locking: locking, FileLockTimeout: &timeout, IdleInTransactionTimeout: idle,
+		db, err = jed.Create(os.Args[2], jed.CreateOptions{Open: jed.OpenOptions{
+			Locking: locking, FileLockTimeout: &timeout, IdleInTransactionTimeout: idle,
 			IdleSessionTimeout: millis("idle_session"), YieldGrace: millis("yield_grace"), ShutdownGrace: millis("shutdown_grace"), MaxConnections: maxConnections, Ownership: ownership,
 			Credential: credential, Synchronous: synchronous,
-		})
+		}})
 	} else {
 		db, err = jed.Open(os.Args[2], jed.OpenOptions{
 			Locking: locking, FileLockTimeout: &timeout, IdleInTransactionTimeout: idle, ReadOnly: readOnly,

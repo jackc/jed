@@ -101,7 +101,7 @@ test("buffered: large values resolve when read", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-buffered-"));
   const path = join(dir, "buffered.jed");
   try {
-    let db = createDatabase({ path, pageSize: PAGE_SIZE, skipFsync: true });
+    let db = createDatabase(path, { pageSize: PAGE_SIZE, skipFsync: true });
     seed(db);
     // A fully flushed snapshot image isolates lazy value decoding from v33 recovery validation,
     // which deliberately reads every newest-generation dirty page before accepting its descriptor.
@@ -148,12 +148,11 @@ test("buffered: disk-read rows match resident rows", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-buffered-"));
   const path = join(dir, "buffered_intact.jed");
   try {
-    let disk = createDatabase({ path, pageSize: PAGE_SIZE, skipFsync: true });
+    let disk = createDatabase(path, { pageSize: PAGE_SIZE, skipFsync: true });
     seed(disk);
     disk.close();
     disk = openDatabase(path, { skipFsync: true });
-    const resident = createDatabase({
-      path: join(dir, "buffered_resident.jed"),
+    const resident = createDatabase(join(dir, "buffered_resident.jed"), {
       pageSize: PAGE_SIZE,
       skipFsync: true,
     });

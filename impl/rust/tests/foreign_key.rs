@@ -7,10 +7,10 @@
 //! 23503 enforcement at every write site, MATCH SIMPLE, the batch end state, 42830/2BP01 — is the
 //! corpus's job. Mirrored in impl/go/foreign_key_test.go and impl/ts/tests/foreign_key.test.ts.
 
-use jed::{CreateOptions, Database, Session, SessionOptions, Value};
+use jed::{Database, MemoryOptions, Session, SessionOptions, Value};
 
 fn db_with(sql: &[&str]) -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for s in sql {
@@ -129,7 +129,7 @@ fn parent_update_end_state_swap_allowed() {
 /// table created before another session created the persistent child (temp-tables.md §3).
 #[test]
 fn action_preserves_main_scope_across_temp_overlap() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut shadowed = db.session(SessionOptions::default());
     shadowed
         .query_outcome(

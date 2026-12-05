@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, OpenOptions, Outcome, SessionOptions};
+use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, Outcome, SessionOptions};
 
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
@@ -16,11 +16,16 @@ fn create_commit_reopen_round_trips() {
     let path = tmp("round_trip.jed");
     let _ = std::fs::remove_file(&path);
 
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     assert_eq!(db.txid(), 1); // the initial empty image is committed at create
@@ -65,19 +70,29 @@ fn open_missing_file_is_58p01() {
 fn create_over_existing_file_is_58p02() {
     let path = tmp("already_here.jed");
     let _ = std::fs::remove_file(&path);
-    Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     assert_eq!(
-        Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(&path)),
-            skip_fsync: true,
-            ..Default::default()
-        })
+        Database::create(
+            &path,
+            CreateOptions {
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .err()
         .unwrap()
         .code(),
@@ -86,7 +101,7 @@ fn create_over_existing_file_is_58p02() {
 }
 
 /// An invalid page size is 0A000 for an in-memory create too, not a panic (api.md §2.1): the
-/// in-memory image is built at the page size, so `create` checks it before choosing a backing.
+/// in-memory image is built at the page size, so `create_memory` checks it before building it.
 #[test]
 fn in_memory_create_rejects_invalid_page_size() {
     for (page_size, cause) in [
@@ -94,7 +109,7 @@ fn in_memory_create_rejects_invalid_page_size() {
         (128, "too small"),
         (131072, "too large"),
     ] {
-        let err = Database::create(CreateOptions {
+        let err = Database::create_memory(MemoryOptions {
             page_size,
             ..Default::default()
         })
@@ -109,16 +124,105 @@ fn in_memory_create_rejects_invalid_page_size() {
     }
 }
 
+/// An empty path is 22023, never the in-memory backing (api.md §2.1).
+#[test]
+fn create_rejects_an_empty_path() {
+    let err = Database::create("", CreateOptions::default())
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), "22023");
+    assert_eq!(err.message, "database path must not be empty");
+}
+
+/// `open.read_only` contradicts creating a file: 22023, and nothing is created (api.md §2.1).
+#[test]
+fn create_rejects_read_only() {
+    let path = tmp(&format!("create_read_only_{}.jed", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let err = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                read_only: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.code(), "22023");
+    assert_eq!(err.message, "a database cannot be created read-only");
+    assert!(!path.exists(), "a refused create left a file");
+    assert!(
+        !PathBuf::from(format!("{}.lock", path.display())).exists(),
+        "a refused create left a lock bundle"
+    );
+}
+
+/// An invalid page size on a file create is 0A000 before anything is created (api.md §2.1).
+#[test]
+fn file_create_rejects_invalid_page_size_before_creating() {
+    let path = tmp(&format!("create_bad_page_{}.jed", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let err = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 1000,
+            ..Default::default()
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.code(), "0A000");
+    assert!(!path.exists(), "a refused create left a file");
+}
+
+/// An in-memory database round-trips rows and honours its page size and storage limit.
+#[test]
+fn create_memory_round_trips() {
+    let db = Database::create_memory(MemoryOptions {
+        page_size: 1024,
+        max_storage_bytes: 1 << 30,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(db.page_size(), 1024);
+    assert!(!db.read_only());
+    db.execute("CREATE TABLE t (id i32 PRIMARY KEY, s text)", &[])
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')", &[])
+        .unwrap();
+    let rows: Vec<_> = db
+        .query("SELECT id, s FROM t ORDER BY id", &[])
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Int(1), Value::Text("a".into())],
+            vec![Value::Int(2), Value::Text("b".into())],
+        ]
+    );
+    db.close().unwrap();
+}
+
 #[test]
 fn create_with_custom_page_size_round_trips() {
     let path = tmp("page256.jed");
     let _ = std::fs::remove_file(&path);
-    let db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        page_size: 256,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 256,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     assert_eq!(db.page_size(), 256);
@@ -146,11 +250,16 @@ fn autocommit_persists_each_write_across_close() {
     // original "no autocommit" model this test used to assert.
     let path = tmp("autocommit.jed");
     let _ = std::fs::remove_file(&path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
@@ -182,7 +291,7 @@ fn autocommit_persists_each_write_across_close() {
 #[test]
 fn commit_and_rollback_are_noops_under_autocommit() {
     // With no explicit transaction open, both are lenient no-op successes (transactions.md §4.2).
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
@@ -198,7 +307,7 @@ fn commit_and_rollback_are_noops_under_autocommit() {
 
 #[test]
 fn prepare_execute_and_query_with_params() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
@@ -219,7 +328,7 @@ fn prepare_execute_and_query_with_params() {
 
 #[test]
 fn one_shot_query_iterates_rows() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
@@ -239,7 +348,7 @@ fn query_on_non_query_statement_is_total() {
     // `query` is the one total seam (spec/design/api.md §11): a non-query statement is observably a
     // `Rows` with no output columns, carrying its command tag — NOT a "use execute" error (the removed
     // effect-then-error surprise). A DDL run through `query` succeeds and yields an empty result.
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let mut rows = db
@@ -259,7 +368,7 @@ fn execute_returns_affected_row_count() {
     // The raw `execute` seam is exec-side sugar over the total `query` seam: it drains the cursor and
     // returns the command tag as an affected-row count (rusqlite's `execute -> usize`). A SELECT / DDL
     // carries no count and reports 0 (spec/design/api.md §11).
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -286,7 +395,7 @@ fn execute_returns_affected_row_count() {
 
 #[test]
 fn errors_surface_with_sqlstate() {
-    let db = Database::create(CreateOptions::default())
+    let db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(db.prepare("SELCT 1").err().unwrap().code(), "42601");
@@ -294,7 +403,7 @@ fn errors_surface_with_sqlstate() {
 
 #[test]
 fn commit_on_in_memory_is_noop_success() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
@@ -314,11 +423,16 @@ fn incremental_commit_round_trips_to_canonical_image() {
     // db's, byte-for-byte (spec/fileformat/format.md, *Allocation & incremental commit*).
     let path = tmp("incremental_canonical.jed");
     let _ = std::fs::remove_file(&path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
@@ -354,11 +468,16 @@ fn open_read_only_blocks_writes_and_never_touches_the_file() {
     // 25006, and the file bytes are never touched.
     let path = tmp("readonly.jed");
     let _ = std::fs::remove_file(&path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
@@ -450,7 +569,7 @@ fn rows_affected_reports_dml_counts() {
     // how many rows they touched (PostgreSQL's command-tag count); a DML statement that
     // matched nothing reports Some(0); DDL and transaction control report None; DML with
     // RETURNING is a query outcome (its row count is the result's length).
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let affected = |out: Outcome| match out {

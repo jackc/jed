@@ -71,7 +71,7 @@ func TestStorageAndOpenLimitRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantState(t, db.SetMaxStorageBytes("main", -2), InvalidParameterValue)
-	_, err := Create(CreateOptions{MaxStorageBytes: -3})
+	_, err := CreateMemory(MemoryOptions{MaxStorageBytes: -3})
 	wantState(t, err, InvalidParameterValue)
 	_, err = Open(t.TempDir()+"/missing.jed", OpenOptions{CacheBytes: -3})
 	wantState(t, err, InvalidParameterValue)
@@ -84,7 +84,7 @@ func TestStorageAndOpenLimitRule(t *testing.T) {
 
 func mustDB(t *testing.T) *Database {
 	t.Helper()
-	db, err := Create(CreateOptions{})
+	db, err := CreateMemory(MemoryOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

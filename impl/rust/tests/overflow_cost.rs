@@ -7,7 +7,7 @@
 //! inline — the cost delta is exactly the chain pages. Mirrored in Go
 //! (overflow_cost_test.go) and TS (tests/overflow_cost.test.ts).
 
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 // page_size 256 ⇒ cap = 240, RECORD_MAX = 114. A 600-byte text payload spills into
 // ceil(600/240) = 3 overflow pages; a 300-byte bytea into ceil(300/240) = 2. Payloads are
@@ -67,7 +67,7 @@ fn stream_cost(db: &mut Session, sql: &str) -> i64 {
 /// Two tables of identical shape: `spill` row 1 carries a 600-char text (3-page chain),
 /// `control` keeps every value inline. Row 2 is inline in both.
 fn two_tables() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         page_size: PAGE_SIZE,
         ..Default::default()
     })
@@ -123,7 +123,7 @@ fn limit_does_not_lower_the_block() {
     // The spilled record is row 2, so LIMIT 1 emits only the inline row 1 — yet the page_read
     // block (which never short-circuits — cost.md §3 "LIMIT short-circuit") still counts the
     // bound's chain pages.
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         page_size: PAGE_SIZE,
         ..Default::default()
     })
@@ -187,7 +187,7 @@ fn untouched_columns_charge_nothing() {
 #[test]
 fn multiple_chains_sum() {
     // One record with two externalized values charges the sum of both chains: 3 + 2 = 5.
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         page_size: PAGE_SIZE,
         ..Default::default()
     })

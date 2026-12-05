@@ -319,7 +319,7 @@ func TestIntegrityKindsRegistered(t *testing.T) {
 func integrityTestDB(t *testing.T) (*Database, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "check.jed")
-	db, err := Create(CreateOptions{Path: path, PageSize: 512, SkipFsync: true, Locking: LockingExclusive})
+	db, err := Create(path, CreateOptions{PageSize: 512, Open: OpenOptions{SkipFsync: true, Locking: LockingExclusive}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -639,7 +639,7 @@ func TestIntegrityEnvironmentSkips(t *testing.T) {
 // clean under full: each row's write-path entries are found through each index's own lookup.
 func TestIntegrityEveryIndexKindClean(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "kinds.jed")
-	db, err := Create(CreateOptions{Path: path, PageSize: 512, SkipFsync: true, Locking: LockingExclusive})
+	db, err := Create(path, CreateOptions{PageSize: 512, Open: OpenOptions{SkipFsync: true, Locking: LockingExclusive}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -786,7 +786,7 @@ func TestIntegrityLiveStampWindow(t *testing.T) {
 // observable as the meta txid of the attachment's serialized image.
 func TestIntegrityInMemoryAttachmentCommitsAdvanceItsVersion(t *testing.T) {
 	ctx := context.Background()
-	db, err := Create(CreateOptions{})
+	db, err := CreateMemory(MemoryOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -834,7 +834,7 @@ func TestIntegrityKeyBlockAlteredUnderALiveOwner(t *testing.T) {
 	dir := t.TempDir()
 	create := func(path string, key byte) *Database {
 		t.Helper()
-		db, err := Create(CreateOptions{Path: path, PageSize: keyPage, SkipFsync: true, Credential: KeyCredential(filledKey(key))})
+		db, err := Create(path, CreateOptions{PageSize: keyPage, Open: OpenOptions{SkipFsync: true, Credential: KeyCredential(filledKey(key))}})
 		if err != nil {
 			t.Fatalf("create encrypted db: %v", err)
 		}

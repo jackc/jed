@@ -83,10 +83,13 @@ import { RemoteLockHost } from "./pageservice/remote.ts";
 // setting. DEV/TESTING only (durable across a process crash, not an OS crash). environment is the
 // handle's Environment (spec/design/environment.md); absent ⇒ a fresh empty one (§7).
 // credential creates the file encrypted (spec/fileformat/encrypted.md) and kdf stretches a passphrase
-// credential (CreateOptions below).
+// credential (CreateOptions below). cacheBytes and workMem are the created handle's buffer-pool and
+// work-memory budgets, with OpenOptions' defaults (spec/design/api.md §2.1).
 export type DatabaseOptions = {
   pageSize?: number;
   noSync?: boolean;
+  cacheBytes?: number;
+  workMem?: number;
   environment?: Environment;
   credential?: Credential;
   kdf?: Argon2Params;
@@ -105,16 +108,6 @@ function scratchSink(encrypt: boolean, environment: Environment): SpillSink {
   return sealScratch(new FileSpillSink(tmpdir()), encrypt, environment)!;
 }
 
-// CreateOptions are the settings for creating a fresh database (spec/design/api.md §2.1/§2.1.1).
-// path selects the backing: absent → an in-memory database (never touches the filesystem); present
-// → a single file at that path (58P02 if it already exists). It is a genuine optional, not an
-// overloaded empty-string sentinel (api.md §2.1). pageSize (absent/0 → DEFAULT_PAGE_SIZE) is locked
-// into a file's meta at creation and fixes an in-memory database's tree fan-out (the page-backed
-// B-tree's fan-out tracks the page size), so it is meaningful for both backings.
-// skipFsync turns off the per-commit fsync for this handle (the fsync=off host setting, api.md
-// §2.1): commits write identical bytes in the same order but skip the fdatasync barrier.
-// DEV/TESTING ONLY — durable across a process crash, not an OS crash / power loss. Ignored for an
-// in-memory database (no path) which never fsyncs. Byte/cost/result-neutral; default false.
 // Locking selects how a file database coordinates with other processes (spec/design/locking.md,
 // page-service.md): "auto" (the default) is the page service — the opener that takes presence EX
 // owns the file and serves it, every other opener is its page client (read-only exactly when the
@@ -134,49 +127,28 @@ export type Synchronous = "on" | "off";
 // DEFAULT_FLUSH_INTERVAL_MS is the default flushIntervalMs (spec/design/validated-cow.md §4.1).
 export { DEFAULT_FLUSH_INTERVAL_MS };
 
-export type CreateOptions = {
-  path?: string;
+// CreateOptions are the settings for creating a new database file (spec/design/api.md §2.1/§2.1.1):
+// the create-time file settings — pageSize (absent/0 → DEFAULT_PAGE_SIZE, locked into the file's meta)
+// and kdf (the Argon2id parameters a passphrase credential is stretched with; default RFC 9106's
+// second recommendation, 22023 outside the format's bounds; ignored for a host key or a plaintext
+// file) — plus every OpenOptions setting, which configures the returned handle exactly as
+// openDatabase would. A credential creates the file ENCRYPTED (spec/design/encryption.md; it needs a
+// pageSize of at least 1024, 0A000 otherwise). readOnly contradicts creating a file: set, it is 22023.
+export type CreateOptions = OpenOptions & {
   pageSize?: number;
-  skipFsync?: boolean;
-  synchronous?: Synchronous;
-  // flushIntervalMs is how long a synchronous = "off" batch may stay pending, in milliseconds, before it
-  // is flushed (spec/design/validated-cow.md §4.1), measured on the environment's clock source. 0 turns
-  // the time-based flush off. Ignored under synchronous = "on". Default DEFAULT_FLUSH_INTERVAL_MS.
-  flushIntervalMs?: number;
-  locking?: Locking;
-  fileLockTimeoutMs?: number;
-  // idleInTransactionTimeoutMs, idleSessionTimeoutMs, yieldGraceMs, shutdownGraceMs, maxConnections,
-  // and ownership are the OpenOptions fields of the same names, for a creator under the page service:
-  // it is the owner, whatever its ownership preference, and keeps them for later roles.
-  idleInTransactionTimeoutMs?: number;
-  idleSessionTimeoutMs?: number;
-  yieldGraceMs?: number;
-  shutdownGraceMs?: number;
-  maxConnections?: number;
-  ownership?: Ownership;
-  // The handle's Environment (spec/design/environment.md): its loaded Unicode and time-zone data,
-  // host functions, and random + clock sources, fixed for the handle's lifetime and shared by every
-  // session, attachment, and temp domain. Not stored in the file — a reopening host supplies its own.
-  // Absent ⇒ a fresh empty environment (§7), never a process-wide default.
-  environment?: Environment;
-  // The committed-storage limit in bytes (spec/design/memory.md §8): a commit that would grow the
-  // database past it fails 54P06. An in-memory database measures its page high-water (pageCount ×
-  // pageSize, §8.2), a file-backed one its live pages (livePages × pageSize, §8.7). Zero, negative, or
-  // absent is unlimited (the default). Not stored anywhere; Database.setMaxStorageBytes changes it.
-  maxStorageBytes?: bigint;
-  // credential creates the file ENCRYPTED (spec/design/encryption.md, spec/fileformat/encrypted.md):
-  // its pages are sealed under a random data key that only the credential — a passphrase or a 32-byte
-  // host key — unwraps. Needs a pageSize of at least 1024 (0A000 otherwise); an in-memory database
-  // with a credential is 55000. An encrypted file is served by the page service like a plaintext one
-  // (every process holds the key, encrypted.md §14) and seals its scratch files (§11). Absent (the
-  // default) creates a plaintext file.
-  credential?: Credential;
-  // kdf is the Argon2id parameters a passphrase credential is stretched with (default RFC 9106's second
-  // recommendation; 22023 outside the format's bounds). Ignored for a host key or a plaintext file.
   kdf?: Argon2Params;
-  // scratchEncryption is whether the handle seals its scratch files (ScratchEncryption above): "auto"
-  // (the default) seals them when the database is encrypted.
-  scratchEncryption?: ScratchEncryption;
+};
+
+// MemoryOptions are the settings of a new in-memory database (spec/design/api.md §2.1): exactly the
+// ones an in-memory database uses. pageSize (absent/0 → DEFAULT_PAGE_SIZE) fixes the tree fan-out the
+// database would serialize to. environment is the handle's Environment (spec/design/environment.md;
+// absent ⇒ a fresh empty one). maxStorageBytes is the committed-storage limit over the page
+// high-water (pageCount × pageSize, spec/design/memory.md §8.2): a commit past it fails 54P06; zero,
+// negative, or absent is unlimited.
+export type MemoryOptions = {
+  pageSize?: number;
+  environment?: Environment;
+  maxStorageBytes?: bigint;
 };
 
 // create makes a new file-backed database at path with opts (the page size is locked into the
@@ -226,7 +198,7 @@ export function createVia(files: FileHost, path: string, opts: DatabaseOptions =
     store.close();
     throw e;
   }
-  db.paging = new SharedPaging(pager, cacheBudget(DEFAULT_CACHE_BYTES), codec);
+  db.paging = new SharedPaging(pager, cacheBudget(opts.cacheBytes ?? DEFAULT_CACHE_BYTES), codec);
   // Both slots carry the bootstrap txid, so the floor slot is txid & 1 (format.md, *Slot alternation*).
   db.paging.setFloorSlot(Number(db.committed.txid & 1n), db.committed.txid);
   db.committed.storePaging = db.paging;
@@ -241,6 +213,8 @@ export function createVia(files: FileHost, path: string, opts: DatabaseOptions =
   // able to serve a bounded ORDER BY (spill.md §4, api.md §2.1). An encrypted database never spills
   // plaintext: its scratch files are sealed (encrypted.md §11).
   db.spillSink = scratchSink(codec !== null || opts.scratchEncryption === "on", environment);
+  // As at open: 0 (or unset) is the default budget, not unlimited (api.md §2.1).
+  if (opts.workMem) db.session.workMem = opts.workMem;
   return db;
 }
 
@@ -786,78 +760,69 @@ function removeQuietly(path: string): void {
   }
 }
 
-// createDatabase makes a fresh database — in-memory (opts.path absent) or file-backed (opts.path set)
-// — and returns the host Database handle with its default session (spec/design/api.md §2.1/§2.1.1). A
-// file that already exists is 58P02; the page size is locked into the file. The in-memory path cannot
-// fail in substance (it never touches the filesystem) but shares the uniform signature — a caller
-// wanting an infallible in-memory handle wraps this (the tests' memDb helper does). This is the one
-// create constructor for both backings; the in-memory-specific constructors are removed.
-export function createDatabase(opts: CreateOptions = {}): Database {
+// createDatabase makes a new database file at path and returns the host Database handle with its
+// default session (spec/design/api.md §2.1). An empty path is 22023 (no string selects the in-memory
+// backing — createMemoryDatabase does); a file that already exists is 58P02; the page size is locked
+// into the file. The open settings in opts configure the handle exactly as openDatabase would; readOnly
+// is 22023. Invalid options fail before anything is created.
+export function createDatabase(path: string, opts: CreateOptions = {}): Database {
+  if (path === "") {
+    throw engineError("invalid_parameter_value", "database path must not be empty");
+  }
+  if (opts.readOnly === true) {
+    throw engineError("invalid_parameter_value", "a database cannot be created read-only");
+  }
   const pageSize = opts.pageSize || DEFAULT_PAGE_SIZE;
-  // Checked before either backing: the in-memory image is built at this size too.
   checkPageSize(pageSize, false);
-  const maxStorageBytes = opts.maxStorageBytes ?? 0n;
-  if (opts.path === undefined && opts.credential !== undefined) {
-    // Nothing is at rest in an in-memory database (spec/design/encryption.md §5).
-    throw engineError(
-      "object_not_in_prerequisite_state",
-      "an in-memory database cannot be encrypted",
-    );
-  }
-  if (opts.path !== undefined) {
-    const coordinator = FileCoordinator.create(
-      opts.path,
-      resolvedLocking(opts.locking),
-      opts.fileLockTimeoutMs,
-    );
-    try {
-      const engine = create(coordinator?.path ?? opts.path, {
-        pageSize,
-        noSync: opts.skipFsync,
-        environment: opts.environment,
-        credential: opts.credential,
-        kdf: opts.kdf,
-        scratchEncryption: opts.scratchEncryption,
-      });
-      engine.storageBudget.limit = maxStorageBytes;
-      setDurability(engine, durabilityOptions(opts));
-      if (coordinator?.serving === true) {
-        // The creator is the owner (README §6.1); its handle keeps the path claim across roles.
-        const path = coordinator.path;
-        const environment = engine.environment;
-        const handoff = new ServiceHandoff(
-          path,
-          opts,
-          false,
-          opts.fileLockTimeoutMs,
-          { scratchEncryption: opts.scratchEncryption, credential: opts.credential },
-          environment,
-          (held) =>
-            openVia(
-              osFiles,
-              path,
-              {
-                skipFsync: opts.skipFsync,
-                synchronous: opts.synchronous,
-                flushIntervalMs: opts.flushIntervalMs,
-                environment,
-                locking: "none",
-                scratchEncryption: opts.scratchEncryption,
-                credential: opts.credential,
-              },
-              held,
-            ),
-        );
-        return startServiceOwner(engine, coordinator, handoff);
-      }
-      return Database.fromEngine(engine, coordinator);
-    } catch (error) {
-      coordinator?.close();
-      throw error;
+  const coordinator = FileCoordinator.create(
+    path,
+    resolvedLocking(opts.locking),
+    opts.fileLockTimeoutMs,
+  );
+  try {
+    const engine = create(coordinator?.path ?? path, {
+      pageSize,
+      noSync: opts.skipFsync,
+      cacheBytes: opts.cacheBytes,
+      workMem: opts.workMem,
+      environment: opts.environment,
+      credential: opts.credential,
+      kdf: opts.kdf,
+      scratchEncryption: opts.scratchEncryption,
+    });
+    engine.storageBudget.limit = opts.maxStorageBytes ?? 0n;
+    setDurability(engine, durabilityOptions(opts));
+    if (coordinator?.serving === true) {
+      // The creator is the owner (README §6.1); its handle keeps the path claim across roles, and a
+      // later role opens with the create's open settings, as an open's handle does.
+      const real = coordinator.path;
+      const environment = engine.environment;
+      const handoff = new ServiceHandoff(
+        real,
+        opts,
+        false,
+        opts.fileLockTimeoutMs,
+        opts,
+        environment,
+        (held) => openVia(osFiles, real, { ...opts, locking: "none", environment }, held),
+      );
+      return startServiceOwner(engine, coordinator, handoff);
     }
+    return Database.fromEngine(engine, coordinator);
+  } catch (error) {
+    coordinator?.close();
+    throw error;
   }
-  // in-memory never fsyncs; skipFsync is a no-op
-  return buildInMemory(pageSize, opts.environment ?? new Environment(), maxStorageBytes);
+}
+
+// createMemoryDatabase makes a new in-memory database — it never touches the filesystem — and returns
+// the host Database handle with its default session (spec/design/api.md §2.1). Only an invalid page
+// size can fail it (0A000), but it shares the uniform fallible signature: a caller wanting an
+// infallible in-memory handle wraps it (the tests' memDb helper does).
+export function createMemoryDatabase(opts: MemoryOptions = {}): Database {
+  const pageSize = opts.pageSize || DEFAULT_PAGE_SIZE;
+  checkPageSize(pageSize, false);
+  return buildInMemory(pageSize, opts.environment ?? new Environment(), opts.maxStorageBytes ?? 0n);
 }
 
 // openDatabase opens an existing file-backed database at path with optional open settings and returns

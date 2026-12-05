@@ -6,11 +6,11 @@
 //! primary-key lookup survives a ceiling a full scan would blow, and that the abort threads through
 //! SELECT / DELETE / UPDATE and a pathological expression.
 
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 /// A table of `n` rows (id i32 PRIMARY KEY, v i32; v == id).
 fn table(n: i64) -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])

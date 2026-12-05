@@ -92,12 +92,17 @@ fn exec(s: &mut Session, sql: &str) {
 #[test]
 fn catalog_tree_defers_and_migrates() {
     let path = tmp("catalog-tree.jed");
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        page_size: PAGE,
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .expect("create file db");
     let mut s = db.session(SessionOptions::default());
     for i in 0..60 {
@@ -235,7 +240,7 @@ fn catalog_tree_defers_and_migrates() {
 /// second plan finds the catalog tree already edited.
 #[test]
 fn catalog_tree_growth_survives_replan() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut s = db.session(SessionOptions::default());
     exec(&mut s, "CREATE TABLE t (id i32 PRIMARY KEY, v text)");
     exec(
@@ -299,7 +304,7 @@ fn catalog_tree_image_ignores_ddl_history() {
     };
     let image = |db: &Database| committed(db).to_image(8192, 1).unwrap();
 
-    let a = Database::create(CreateOptions::default()).unwrap();
+    let a = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut sa = a.session(SessionOptions::default());
     for i in 0..TABLES {
         fill(&mut sa, i);
@@ -308,7 +313,7 @@ fn catalog_tree_image_ignores_ddl_history() {
         exec(&mut sa, &format!("ANALYZE h{i:02}"));
     }
 
-    let b = Database::create(CreateOptions::default()).unwrap();
+    let b = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut sb = b.session(SessionOptions::default());
     for i in (0..TABLES).rev() {
         exec(

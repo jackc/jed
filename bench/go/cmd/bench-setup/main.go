@@ -106,7 +106,7 @@ func setupJed(dataDir string, ds *bench.Dataset, fingerprint string, force bool)
 	os.Remove(path)
 	os.Remove(bench.SidecarPath(dataDir, ds.Name, "jed"))
 
-	db, err := jed.Create(jed.CreateOptions{Path: path})
+	db, err := jed.Create(path, jed.CreateOptions{})
 	if err != nil {
 		return err
 	}

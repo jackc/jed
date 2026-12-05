@@ -3,7 +3,7 @@
 
 use jed::catalog::Table;
 use jed::types::ScalarType;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn create(db: &mut Session, sql: &str) -> jed::Result<Outcome> {
     db.query_outcome(sql, &[])
@@ -11,7 +11,7 @@ fn create(db: &mut Session, sql: &str) -> jed::Result<Outcome> {
 
 #[test]
 fn creates_table_with_resolved_types_and_pk() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let out = create(
@@ -45,7 +45,7 @@ fn creates_table_with_resolved_types_and_pk() {
 
 #[test]
 fn sql_standard_type_aliases_resolve() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     create(
@@ -63,7 +63,7 @@ fn sql_standard_type_aliases_resolve() {
 #[test]
 fn bare_names_fold_and_host_lookup_is_exact() {
     // A bare name folds to lowercase; the host API looks a name up exactly (grammar.md §3).
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     create(&mut db, "create table T (Id I32 primary key)").unwrap();
@@ -77,7 +77,7 @@ fn bare_names_fold_and_host_lookup_is_exact() {
 
 #[test]
 fn duplicate_table_is_rejected() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     create(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)").unwrap();
@@ -87,7 +87,7 @@ fn duplicate_table_is_rejected() {
 
 #[test]
 fn duplicate_column_is_rejected() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let err = create(&mut db, "CREATE TABLE t (a i32, a i16)").unwrap_err();
@@ -96,7 +96,7 @@ fn duplicate_column_is_rejected() {
 
 #[test]
 fn unknown_type_is_rejected() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let err = create(&mut db, "CREATE TABLE t (a int128)").unwrap_err();
@@ -123,7 +123,7 @@ fn pg_byte_shorthand_type_names_are_accepted() {
     // byte-namespace, so PG's byte-shorthand is accepted as aliases (CLAUDE.md §1/§4;
     // types.md §11): int2→i16, int4→i32, int8→i64, float4→f32, float8→f64. There is no
     // int8-means-8-bit collision, and a future 8-bit i8 stays free.
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     create(
@@ -146,7 +146,7 @@ fn pg_byte_shorthand_type_names_are_accepted() {
 
 #[test]
 fn multiple_primary_keys_are_rejected() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let err = create(
@@ -159,7 +159,7 @@ fn multiple_primary_keys_are_rejected() {
 
 #[test]
 fn syntax_errors_are_reported() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -179,7 +179,7 @@ fn syntax_errors_are_reported() {
 /// keeps every name exact (a bare lookup never reaches a mixed-case name).
 #[test]
 fn catalog_order_is_exact_name_bytes_across_reload() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for sql in [

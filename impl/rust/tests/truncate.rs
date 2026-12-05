@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, SessionOptions};
+use jed::{CreateOptions, Database, OpenOptions, SessionOptions};
 
 const PAGE: u32 = 4096;
 const PROBE: &str = "SELECT id, length(pad), n FROM t WHERE n = 3 ORDER BY id";
@@ -22,12 +22,17 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn create_file(path: &Path) -> Database {
-    Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        page_size: PAGE,
-        skip_fsync: true,
-        ..Default::default()
-    })
+    Database::create(
+        path,
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .expect("create file db")
 }
 

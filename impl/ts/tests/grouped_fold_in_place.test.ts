@@ -23,7 +23,7 @@ const QUERIES = [
 
 test("grouped fold in place matches load and put", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-grouped-fold-in-place-"));
-  const db = createDatabase({ path: join(dir, "in_place.jed"), skipFsync: true });
+  const db = createDatabase(join(dir, "in_place.jed"), { skipFsync: true });
   const s = db.session();
   try {
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY, g i32, h text, d decimal, v i32, b bool)");

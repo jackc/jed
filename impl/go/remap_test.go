@@ -140,7 +140,7 @@ func TestRemapResolve(t *testing.T) {
 func TestRemapEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "remap.jed")
-	db, err := Create(CreateOptions{Path: path, PageSize: 512, SkipFsync: true, Locking: LockingExclusive})
+	db, err := Create(path, CreateOptions{PageSize: 512, Open: OpenOptions{SkipFsync: true, Locking: LockingExclusive}})
 	if err != nil {
 		t.Fatal(err)
 	}

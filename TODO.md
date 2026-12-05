@@ -268,7 +268,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     build/probe estimate against its metered charge. _(size: S)_
 - [ ] **Parallel execution within a query** — scans, joins, aggregation and sorts across threads over
   the pinned snapshot, with results, cost and errors identical to serial execution
-  ([determinism.md](spec/design/determinism.md)). Needs the thread-count `CreateOptions` knob and a
+  ([determinism.md](spec/design/determinism.md)). Needs a thread-count options knob and a
   design doc first. _(size: XL)_
 - [x] **Predicate pushdown + contradiction detection.** → [planner.md §3](spec/design/planner.md)
   - [ ] _follow-on:_ push into each reference of a multiply-referenced `NOT MATERIALIZED` CTE. Each
@@ -406,9 +406,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 ## Embedding / host API
 
-- [x] **Unified create constructor.** → [api.md §2.1.1](spec/design/api.md)
-  - [ ] _follow-on:_ `CreateOptions` fields for a spill `temp_dir` and a thread count; optionally fold
-    the async OPFS host into `create(opts)`.
+- [x] **Create constructors: file, in-memory, open.** `create(path, opts)` / `create_memory(opts)` /
+  `open(path, opts)`; a file create carries the open settings. → [api.md §2.1.1](spec/design/api.md)
+  - [ ] _follow-on:_ options for a spill `temp_dir` and a thread count; optionally fold the async
+    OPFS host into `create(path, opts)`.
+  - [ ] _follow-on:_ a race-free open-or-create host helper (open, create on `58P01`, reopen on
+    `58P02`) for hosts driven by one configuration string.
 - [x] **Unknown-typed function arguments.** → [functions.md §9.1](spec/design/functions.md)
   - [x] _follow-on:_ the same rule for host-registered functions and the dedicated resolvers (array,
     range-constructor, json-set); a parameter typed by an earlier occurrence keeps that type in a later

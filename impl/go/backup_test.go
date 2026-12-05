@@ -224,7 +224,7 @@ func TestBackupPreconditions(t *testing.T) {
 		t.Fatalf("a refused backup overwrote its destination")
 	}
 
-	mem, _ := Create(CreateOptions{PageSize: compactPage})
+	mem, _ := CreateMemory(MemoryOptions{PageSize: compactPage})
 	defer mem.Close()
 	if _, err := mem.Exec(t.Context(), "CREATE TABLE m (id i64 PRIMARY KEY, v text)"); err != nil {
 		t.Fatal(err)

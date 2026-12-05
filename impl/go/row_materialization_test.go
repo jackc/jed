@@ -88,11 +88,15 @@ func TestRowReuseDeferredReads(t *testing.T) {
 
 func rowReuseDB(t *testing.T, file bool) *Database {
 	t.Helper()
-	opts := CreateOptions{SkipFsync: true}
+	var path string
+	var db *Database
+	var err error
 	if file {
-		opts.Path = filepath.Join(t.TempDir(), "rows.jed")
+		path = filepath.Join(t.TempDir(), "rows.jed")
+		db, err = Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
+	} else {
+		db, err = CreateMemory(MemoryOptions{})
 	}
-	db, err := Create(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +112,7 @@ func rowReuseDB(t *testing.T, file bool) *Database {
 		if err := db.Close(); err != nil {
 			t.Fatal(err)
 		}
-		db, err = Open(opts.Path, OpenOptions{SkipFsync: true})
+		db, err = Open(path, OpenOptions{SkipFsync: true})
 		if err != nil {
 			t.Fatal(err)
 		}

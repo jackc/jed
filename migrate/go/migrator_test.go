@@ -13,7 +13,7 @@ import (
 // no filesystem needed).
 func memDB(t *testing.T) *jed.Database {
 	t.Helper()
-	db, err := jed.Create(jed.CreateOptions{})
+	db, err := jed.CreateMemory(jed.MemoryOptions{})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}

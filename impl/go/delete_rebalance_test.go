@@ -29,7 +29,7 @@ func TestDeleteRebalanceNeverOverflowsTheParent(t *testing.T) {
 			t.Parallel()
 			rng := rand.New(rand.NewSource(seed))
 			path := filepath.Join(t.TempDir(), "rebalance.jed")
-			db, err := Create(CreateOptions{Path: path, PageSize: 256, SkipFsync: true})
+			db, err := Create(path, CreateOptions{PageSize: 256, Open: OpenOptions{SkipFsync: true}})
 			if err != nil {
 				t.Fatal(err)
 			}

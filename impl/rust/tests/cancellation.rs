@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use jed::cost::{Lifetime, Meter};
-use jed::{CancellationToken, CreateOptions, Database, SessionOptions};
+use jed::{CancellationToken, Database, MemoryOptions, SessionOptions};
 
 /// The meter's `checkpoint` aborts with `57014` the instant the cancel poll is flipped, independently of
 /// the cost ceilings (a zero-limit meter never aborts on cost). The token is `Arc`-shared, so flipping
@@ -37,7 +37,7 @@ fn meter_checkpoint_honors_cancel() {
 /// runs through `Session::execute_cancelable`).
 #[test]
 fn cancel_before_run_aborts_at_boundary() {
-    let mut db = Database::create(CreateOptions::default()).unwrap();
+    let mut db = Database::create_memory(MemoryOptions::default()).unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
 
@@ -69,7 +69,7 @@ fn cancel_before_run_aborts_at_boundary() {
 /// rows, proving the arming adds no spurious abort (the §8 cost determinism is untouched).
 #[test]
 fn armed_but_not_cancelled_completes() {
-    let mut db = Database::create(CreateOptions::default()).unwrap();
+    let mut db = Database::create_memory(MemoryOptions::default()).unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
     for i in 1..=20 {
@@ -95,7 +95,7 @@ fn armed_but_not_cancelled_completes() {
 /// closure returns the error and `update` rolls back, exactly as for any other error.)
 #[test]
 fn cancel_in_transaction_rolls_back() {
-    let mut db = Database::create(CreateOptions::default()).unwrap();
+    let mut db = Database::create_memory(MemoryOptions::default()).unwrap();
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
 
@@ -123,7 +123,7 @@ fn cancel_in_transaction_rolls_back() {
 
 #[test]
 fn cancellation_batches_and_cost_limits() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     for sql in [
         "CREATE TABLE t (id i32 PRIMARY KEY, v i32)",
         "INSERT INTO t SELECT i, i % 7 FROM generate_series(1, 2000) AS g(i)",
@@ -206,7 +206,7 @@ fn cancel_during_next_with_executor_barrier() {
         ))
         .unwrap()
         .build();
-    let db = Database::create(CreateOptions {
+    let db = Database::create_memory(MemoryOptions {
         environment: env,
         ..Default::default()
     })

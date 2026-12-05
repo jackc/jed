@@ -12,7 +12,13 @@ import { NO_TAG } from "../src/cap.ts";
 import { CAT_STORE_KEY, catMigrateTarget, catTreeVerify } from "../src/catalog_tree.ts";
 import type { Engine, Snapshot } from "../src/executor.ts";
 import { PageAlloc, toImage } from "../src/format.ts";
-import { backupForTesting, createDatabase, type Database, openDatabase } from "../src/tooling.ts";
+import {
+  backupForTesting,
+  createDatabase,
+  createMemoryDatabase,
+  type Database,
+  openDatabase,
+} from "../src/tooling.ts";
 import { onDiskRef, type PNode, residentRef } from "../src/pmap.ts";
 import { beginPass, type DeferPlan, planCatalog, RemapState } from "../src/remap.ts";
 import { byteaValue } from "../src/value.ts";
@@ -72,7 +78,7 @@ function pad(i: number): string {
 // shorten, and the file reopens to the same catalog.
 test("the catalog tree defers and migrates", () => {
   const path = join(scratch, "catalog-tree.jed");
-  let db = createDatabase({ path, pageSize: PAGE, skipFsync: true });
+  let db = createDatabase(path, { pageSize: PAGE, skipFsync: true });
   let s = db.session();
   for (let i = 0; i < 60; i++) {
     s.execute(`CREATE TABLE w${pad(i)} (id i64 PRIMARY KEY, a text, b i64, c text)`);
@@ -181,7 +187,7 @@ test("the catalog tree defers and migrates", () => {
 // catalog, and a commit keeps that fact when forced compaction makes it plan a second time: the second
 // plan finds the catalog tree already edited.
 test("catalog growth survives a second plan", () => {
-  const db = createDatabase({});
+  const db = createMemoryDatabase();
   const s = db.session();
   s.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)");
   s.execute("INSERT INTO t SELECT g, lpad(g::text, 1000, 'x') FROM generate_series(0, 199) g");
@@ -319,11 +325,11 @@ test("a from-scratch image ignores the DDL history", () => {
     s.execute(sql);
     s.close();
   };
-  const a = createDatabase({});
+  const a = createMemoryDatabase();
   for (let i = 0; i < TABLES; i++) fill(a, i);
   for (let i = 0; i < TABLES; i++) run(a, `ANALYZE h${pad(i)}`);
 
-  const b = createDatabase({});
+  const b = createMemoryDatabase();
   for (let i = TABLES - 1; i >= 0; i--) {
     run(b, `CREATE TABLE scratch${pad(i)} (id i64 PRIMARY KEY, pad text)`);
     fill(b, i);

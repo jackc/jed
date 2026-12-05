@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, OpenOptions, Outcome, Session, SessionOptions};
+use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, Outcome, Session, SessionOptions};
 
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
@@ -36,7 +36,7 @@ fn err_code(db: &mut Session, sql: &str) -> String {
 /// (PostgreSQL keeps it — its sequences are non-transactional). jed is deterministic instead.
 #[test]
 fn nextval_rolls_back() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE SEQUENCE s", &[]).unwrap();
@@ -61,7 +61,7 @@ fn nextval_rolls_back() {
 /// A failed autocommit statement does not advance the sequence either (the per-statement rollback).
 #[test]
 fn failed_statement_does_not_advance() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // A two-value [1, 2] sequence (MINVALUE == MAXVALUE is rejected, matching PG — §15.2).
@@ -79,7 +79,7 @@ fn failed_statement_does_not_advance() {
 /// allowed there (spec/design/sequences.md §4/§6).
 #[test]
 fn nextval_in_read_only_is_25006() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE SEQUENCE s", &[]).unwrap();
@@ -99,7 +99,7 @@ fn nextval_in_read_only_is_25006() {
 /// currval is session-local and 55000 before the first nextval.
 #[test]
 fn currval_session_state() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE SEQUENCE s", &[]).unwrap();
@@ -116,7 +116,7 @@ fn currval_session_state() {
 /// is discarded — PostgreSQL would keep it.
 #[test]
 fn setval_rolls_back() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE SEQUENCE s START 1", &[]).unwrap();
@@ -133,7 +133,7 @@ fn setval_rolls_back() {
 /// An `ALTER SEQUENCE … RESTART` is transactional as well (the same §5 divergence).
 #[test]
 fn alter_restart_rolls_back() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE SEQUENCE s START 10", &[]).unwrap();
@@ -155,7 +155,7 @@ fn alter_restart_rolls_back() {
 /// sequence — live in the oracle corpus; this asserts only the rollback, which the corpus cannot.)
 #[test]
 fn lastval_rolls_back() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE SEQUENCE a START 100", &[])
@@ -180,7 +180,7 @@ fn lastval_rolls_back() {
 /// (The option set INCREMENT/MINVALUE/… and RENAME TO are now supported — see ddl/alter_sequence.test.)
 #[test]
 fn alter_unsupported_actions_are_0a000() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE SEQUENCE s", &[]).unwrap();
@@ -198,7 +198,7 @@ fn alter_unsupported_actions_are_0a000() {
 /// (PG's sequence definition change is non-transactional), so a per-core unit test, not corpus.
 #[test]
 fn alter_options_roll_back() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE SEQUENCE s INCREMENT 1", &[])
@@ -216,7 +216,7 @@ fn alter_options_roll_back() {
 /// its own block, since the error poisons the block). `lastval`/`currval` (pure reads) are allowed.
 #[test]
 fn setval_alter_in_read_only_is_25006() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE SEQUENCE s", &[]).unwrap();
@@ -247,7 +247,7 @@ fn setval_alter_in_read_only_is_25006() {
 /// auto-created OWNED sequence named `<table>_<col>_seq`. Inserts auto-number from 1.
 #[test]
 fn serial_desugars_to_owned_sequence() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome(
@@ -280,7 +280,7 @@ fn serial_desugars_to_owned_sequence() {
 /// the default and does NOT advance the sequence (PG).
 #[test]
 fn serial_not_null_and_explicit_override() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id serial PRIMARY KEY, v text)", &[])
@@ -304,7 +304,7 @@ fn serial_not_null_and_explicit_override() {
 /// An explicit DEFAULT on a serial column conflicts with the synthesized one — 42601 (PG).
 #[test]
 fn serial_with_explicit_default_is_42601() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -316,7 +316,7 @@ fn serial_with_explicit_default_is_42601() {
 /// The auto-name collision-resolves with a numeric suffix when `<table>_<col>_seq` is taken (PG).
 #[test]
 fn serial_seq_name_collision_resolves() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE SEQUENCE t_id_seq", &[]).unwrap();
@@ -332,7 +332,7 @@ fn serial_seq_name_collision_resolves() {
 /// DROP SEQUENCE of an OWNED (serial) sequence is 2BP01; DROP TABLE auto-drops it.
 #[test]
 fn owned_sequence_drop_rules() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id serial PRIMARY KEY)", &[])
@@ -353,11 +353,16 @@ fn owned_link_survives_reopen() {
     let path = tmp("serial_owned_reopen.jed");
     let _ = std::fs::remove_file(&path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(&path)),
-            skip_fsync: true,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap()
         .session(SessionOptions::default());
         db.query_outcome("CREATE TABLE t (id serial PRIMARY KEY, v text)", &[])
@@ -389,7 +394,7 @@ fn owned_link_survives_reopen() {
 /// `serial` is recognized only in a column-type position — a CAST to it is an undefined type.
 #[test]
 fn serial_is_not_a_castable_type() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // 42704 undefined_object (serial is not a real type outside CREATE TABLE).
@@ -401,7 +406,7 @@ fn serial_is_not_a_castable_type() {
 /// documented divergence, so it cannot live in the PG-clean corpus).
 #[test]
 fn dotted_sequence_name_text_is_invalid_name() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE SEQUENCE b", &[]).unwrap();
@@ -420,7 +425,7 @@ fn dotted_sequence_name_text_is_invalid_name() {
 /// and a sequence RENAME rewrites it the same way.
 #[test]
 fn serial_default_text_quotes_the_sequence_name() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let default_text = |db: &Session, table: &str| -> String {

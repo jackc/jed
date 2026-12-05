@@ -823,8 +823,8 @@ Not one slice — a sequence of vertical slices (CLAUDE.md §10), each independe
      `web/examples/*` topics (open-database, transactions, scripts, authorization, resource-limits,
      session-variables) × {Rust, Go, TS} were rewritten to the `Database` handle and its delegators —
      `Database::create`/`open` (Rust), `jed.CreateDatabase`/`OpenDatabase` (Go),
-     `createDatabase`/`openDatabase` (TS) — an in-memory database is `create` with no path
-     ([api.md §2.1.1](api.md)) — running SQL via `db.execute`/
+     `createDatabase`/`openDatabase` (TS) — an in-memory database was then `create` with no path;
+     it is now its own constructor, `create_memory` ([api.md §2.1.1](api.md)) — running SQL via `db.execute`/
      `db.query`, minting an untrusted/concurrent **session** with `db.session(opts)` (whose `execute`/
      `query` no longer take a `db` argument — the session owns its `Engine`), and `tx`/`update`/`view`
      in Rust/Go (TS drives the block via `begin`/`commit`/`rollback`, having no closure helper). The

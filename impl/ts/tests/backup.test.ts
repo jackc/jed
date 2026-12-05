@@ -18,6 +18,7 @@ import type { SharedPaging } from "../src/paging.ts";
 import {
   backupForTesting,
   createDatabase,
+  createMemoryDatabase,
   type Database,
   openDatabase,
   type Value,
@@ -39,7 +40,7 @@ const PROBE = "SELECT id, length(pad), n FROM t WHERE n = 3 ORDER BY id";
 // backupFixture builds a file database with dead pages, a persisted free list, overflow chains, a
 // secondary index, and a GiST index, so a page-identical backup must walk every kind of page.
 function backupFixture(path: string): Database {
-  const db = createDatabase({ path, pageSize: PAGE, skipFsync: true });
+  const db = createDatabase(path, { pageSize: PAGE, skipFsync: true });
   const s = db.session();
   for (const sql of [
     // growAndShrink (compact.test.ts): 2000 wide rows, all but 100 deleted.
@@ -204,7 +205,7 @@ test("backup preconditions", () => {
   assert.equal(readFileSync(dest, "utf8"), "keep", "a refused backup overwrote its destination");
   db.close();
 
-  const mem = createDatabase({ pageSize: PAGE });
+  const mem = createMemoryDatabase({ pageSize: PAGE });
   mem.execute("CREATE TABLE m (id i64 PRIMARY KEY, v text)");
   mem.execute("INSERT INTO m SELECT g, g::text FROM generate_series(1, 50) g");
   assert.equal(

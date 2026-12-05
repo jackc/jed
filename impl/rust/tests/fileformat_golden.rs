@@ -8,7 +8,7 @@
 
 use jed::types::ScalarType;
 use jed::value::Value;
-use jed::{CreateOptions, Database, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Session, SessionOptions};
 
 use std::path::PathBuf;
 
@@ -85,7 +85,7 @@ fn run(db: &mut Session, sql: &str) {
 /// `CREATE TABLE t (id i32 PRIMARY KEY, v i16)` with 20 rows (id 3 has a NULL
 /// value) — enough rows to span more than one data page at page_size 256.
 fn pk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -105,7 +105,7 @@ fn pk_table_db() -> Session {
 }
 
 fn one_table_empty_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -117,7 +117,7 @@ fn one_table_empty_db() -> Session {
 }
 
 fn row_count_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -130,7 +130,7 @@ fn row_count_table_db() -> Session {
 }
 
 fn statistics_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -157,7 +157,7 @@ fn statistics_table_db() -> Session {
 /// the statistics entries the self-describing decimal codec. Must match verify.rb's
 /// STATISTICS_DECIMAL_TABLE.
 fn statistics_decimal_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -180,7 +180,7 @@ fn statistics_decimal_table_db() -> Session {
 /// truncate to the 100-term list and whose four documents give key and value terms. Must match
 /// verify.rb's STATISTICS_TERMS_TABLE.
 fn statistics_terms_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -207,7 +207,7 @@ fn statistics_terms_table_db() -> Session {
 /// Rows insert in ascending tuple order (the tree shape is order-sensitive), with a negative
 /// first component and first-component ties broken by the second.
 fn composite_pk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -239,7 +239,7 @@ fn composite_pk_table_db() -> Session {
 /// quote, decimal literals, `>=`/`<=`), stored in name order
 /// (price_range < t_b_check < t_note_check).
 fn check_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -266,7 +266,7 @@ fn check_table_db() -> Session {
 /// encoding.md §2.2 presence tag in stored index order — NULL last), and the unnamed
 /// index auto-names to `t_a_b_idx`. Index records have empty payloads (key only).
 fn index_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -291,7 +291,7 @@ fn index_table_db() -> Session {
 /// DISTINCT — both stored), the named two-column constraint `wv`, a CREATE UNIQUE INDEX
 /// `uq`, and the plain index `nu` (flags 0 beside flags 1).
 fn unique_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -316,7 +316,7 @@ fn unique_table_db() -> Session {
 /// `t_lower_idx` over `lower(email)`. The table is EMPTY (both index trees empty, root 0), so the
 /// fixture isolates the v26 catalog change. Must match verify.rb's EXPR_INDEX_TABLE.
 fn expr_index_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -335,7 +335,7 @@ fn expr_index_table_db() -> Session {
 /// (bit1 clear, byte-identical to v26). The table is EMPTY (all three trees empty, root 0), so the
 /// fixture isolates the v27 catalog change. Must match verify.rb's PARTIAL_INDEX_TABLE.
 fn partial_index_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -359,7 +359,7 @@ fn partial_index_table_db() -> Session {
 /// FIRST / DESC NULLS LAST elements (index_flags bit4 + the option bytes, the ordered entry slots)
 /// beside a plain index. Must match verify.rb's ORDERED_INDEX_TABLE.
 fn ordered_index_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -385,7 +385,7 @@ fn ordered_index_table_db() -> Session {
 }
 
 fn timezone_index_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -428,7 +428,7 @@ pub(crate) fn geo_hash_golden_function() -> jed::HostFunction {
 /// version 1. The table is EMPTY (the tree empty, root 0), so the fixture isolates the v31 catalog
 /// change. Must match verify.rb's HOSTFUNC_INDEX_TABLE.
 fn hostfunc_index_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -445,7 +445,7 @@ fn hostfunc_index_table_db() -> Session {
 /// `t_a_check1` calls `geo_hash(a)` (flags 1 + the list). EMPTY table, so the fixture isolates the
 /// v35 catalog change. Must match verify.rb's HOSTFUNC_CHECK_TABLE.
 fn hostfunc_check_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -466,7 +466,7 @@ fn hostfunc_check_table_db() -> Session {
 /// FK to the two-column UNIQUE (`c_x_y_fkey`, MATCH FULL). Their action bytes collectively pin
 /// every v30 action code and the v40 match_full bit. Must match the Ruby reference's FK_TABLE (spec/fileformat/verify.rb).
 fn fk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -502,7 +502,7 @@ fn fk_table_db() -> Session {
 /// array (ndim=0), row 3 a NULL element (the HAS_NULLS bitmap) and a whole-value NULL array (the
 /// lone 0x01 tag). Must match the Ruby reference's ARRAY_TABLE (spec/fileformat/verify.rb).
 fn array_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -539,7 +539,7 @@ fn array_table_db() -> Session {
 /// (lower-only, both), a NULL range, an exclusive-lower literal with infinite upper (`(5,)` →
 /// `[6,)`), and a singleton (`[1,1]` → `[1,2)`). Pins range_table.jed cross-core.
 fn range_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -563,7 +563,7 @@ fn range_table_db() -> Session {
 /// Rows are inserted in ASCENDING range_total_cmp order (empty, unbounded-lower, fully-unbounded,
 /// then finite-bound) to match verify.rb's ascending-key tree builder.
 fn range_pk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -586,7 +586,7 @@ fn range_pk_table_db() -> Session {
 /// order (empty, shorter-prefix, element-wise, NULL element last) to match verify.rb's ascending-key
 /// tree builder. Pins array_pk_table.jed cross-core.
 fn array_pk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -606,7 +606,7 @@ fn array_pk_table_db() -> Session {
 /// stored bytes are the input text exactly (whitespace/key-order preserved), so this pins the
 /// length-prefixed text-shaped json body. Pins json_table.jed cross-core.
 fn json_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -625,7 +625,7 @@ fn json_table_db() -> Session {
 /// number (NTAG_NUMBER), a nested array (NTAG_ARRAY) of a boolean (NTAG_TRUE) and JSON null
 /// (NTAG_NULL); a bare string (NTAG_STRING); a bare number; and a SQL NULL. Pins jsonb_table.jed.
 fn jsonb_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -644,7 +644,7 @@ fn jsonb_table_db() -> Session {
 }
 
 fn gin_array_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -671,7 +671,7 @@ fn gin_array_table_db() -> Session {
 /// (row 2's duplicate bb), an EMPTY and a NULL whole-value array (rows 3/4 → no entries), and a NULL
 /// element (row 5). An ordinary ordered index `i_n` sits beside it (kind 0).
 fn gin_uuid_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -702,7 +702,7 @@ fn gin_uuid_table_db() -> Session {
 /// interior root over two leaves), exercising both page types + post-order page allocation. Row 8's
 /// NULL range is not indexed. Mirrors the Ruby reference's `GIST_RANGE_TABLE`.
 fn gist_range_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -726,7 +726,7 @@ fn gist_range_table_db() -> Session {
 /// levels, exercising both page types + post-order allocation with the scalar bound codec. Row 9's
 /// NULL is not indexed. Mirrors the Ruby reference's `GIST_SCALAR_TABLE`.
 fn gist_scalar_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -750,7 +750,7 @@ fn gist_scalar_table_db() -> Session {
 /// `GIST_FANOUT = 4`, so the backing R-tree is two levels. Row 8's NULL room is exempt (not indexed).
 /// Mirrors the Ruby reference's `GIST_EXCLUDE_TABLE`.
 fn gist_exclude_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -776,7 +776,7 @@ fn gist_exclude_table_db() -> Session {
 /// WHERE (b > 0)` whose GiST index carries the predicate and holds only rows 1 and 4. Mirrors the Ruby
 /// reference's `EXCLUDE_FOLLOWON_TABLE`.
 fn exclude_followon_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -800,7 +800,7 @@ fn exclude_followon_table_db() -> Session {
 /// The v65 GiST follow-ons (spec/design/gist.md §5.1): a standalone partial GiST index over a range
 /// column beside a plain scalar GiST index. Mirrors the Ruby reference's `GIST_FOLLOWON_TABLE`.
 fn gist_followon_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -830,7 +830,7 @@ fn gist_followon_table_db() -> Session {
 /// 2), while the stored values keep -0's sign bit. Rows 3/4 hold an empty and a NULL whole-value
 /// array (no entries) and row 5 NULL elements + a duplicate. An ordered index i_n sits beside them.
 fn gin_float_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -861,7 +861,7 @@ fn gin_float_table_db() -> Session {
 /// hold an empty and a NULL whole-value array (no entries) and row 5 a NULL element. An ordered
 /// index i_n sits beside it.
 fn gin_interval_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -887,7 +887,7 @@ fn gin_interval_table_db() -> Session {
 /// is the element's C text key; a duplicate, the empty string, a two-byte character, NULL elements,
 /// and empty / NULL arrays. An ordered index i_n sits beside it.
 fn gin_text_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -913,7 +913,7 @@ fn gin_text_table_db() -> Session {
 /// embedded 0x00 and the empty bytea are terms, NULL elements and empty / NULL arrays have none. An
 /// ordered index i_n sits beside them. Must match verify.rb's GIN_DECIMAL_BYTEA_TABLE.
 fn gin_decimal_bytea_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -939,7 +939,7 @@ fn gin_decimal_bytea_table_db() -> Session {
 /// A multi-column GIN index over an i32[] and a jsonb column (the v47 golden, spec/design/gin.md
 /// §4.4): every entry is column_tag ‖ term ‖ storage key; NULL and empty values contribute nothing.
 fn gin_multi_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -966,7 +966,7 @@ fn gin_multi_table_db() -> Session {
 /// and a JSON null; a top-level array whose 1.5 and 1.50 are ONE number term; a top-level string; `{}`
 /// and a SQL NULL (no entries); a negative number. An ordered index i_n sits beside it.
 fn gin_jsonb_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -991,7 +991,7 @@ fn gin_jsonb_table_db() -> Session {
 
 /// A table with no primary key — exercises the stored synthetic i64 rowid key.
 fn nopk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1014,7 +1014,7 @@ fn nopk_table_db() -> Session {
 /// pinned `N = 2 → m = 1` interior split and leaves a legal N = 0 interior on disk. The table
 /// rows externalize their (incompressible filler64) text. Must match verify.rb's MAX_SEP_TABLE.
 fn max_sep_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1032,7 +1032,7 @@ fn max_sep_table_db() -> Session {
 }
 
 fn tall_tree_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1051,7 +1051,7 @@ fn tall_tree_db() -> Session {
 /// UTF-8 bytes): the empty string, an embedded quote, a 2-byte char (é), a NULL text
 /// value, and a 4-byte astral char (😀). The PK stays i32 (no text key this slice).
 fn text_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1072,7 +1072,7 @@ fn text_table_db() -> Session {
 /// text-column `u32 varchar_max_len` typmod slot (spec/design/types.md §15). Stored values are
 /// within the limit. Must match `spec/fileformat/verify.rb`'s `VARCHAR_TABLE`.
 fn varchar_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1093,7 +1093,7 @@ fn varchar_table_db() -> Session {
 /// bool-byte, 0x00 false / 0x01 true) plus a NULL boolean. The PK stays i32 (the boolean
 /// PRIMARY KEY case is `bool_pk_table_db`).
 fn bool_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1113,7 +1113,7 @@ fn bool_table_db() -> Session {
 /// Rows go in via INSERT and the store sorts them into key (byte) order: false (0x00) then true
 /// (0x01). Must match spec/fileformat/verify.rb's BOOL_PK_TABLE.
 fn bool_pk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1131,7 +1131,7 @@ fn bool_pk_table_db() -> Session {
 /// the store sorts them into key (code-point / byte) order: "" < "Zeta"(0x5A) < "apple"(0x61) <
 /// "banana"(0x62) < "é"(0xC3). Must match spec/fileformat/verify.rb's TEXT_PK_TABLE.
 fn text_pk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1152,7 +1152,7 @@ fn text_pk_table_db() -> Session {
 /// unsigned-byte (key) order: '' < \x00 < \x61 < \x6100ff62 < \x6161 < \x62. Must match
 /// spec/fileformat/verify.rb's BYTEA_PK_TABLE.
 fn bytea_pk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1174,7 +1174,7 @@ fn bytea_pk_table_db() -> Session {
 /// (= key) order: -2.5 < -0.5 < 0 < 0.25 < 1.5 < 10 < 100.50; "100.50" stores scale 2 in its value
 /// body but normalizes in the key. Must match spec/fileformat/verify.rb's DECIMAL_PK_TABLE.
 fn decimal_pk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1199,7 +1199,7 @@ fn decimal_pk_table_db() -> Session {
 /// builder splits a node by inserting ascending (verify.rb `build_tree`), so the core must match
 /// that order for byte-identical pages; the out-of-order-insert proof lives in the conformance test.
 fn interval_pk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1222,7 +1222,7 @@ fn interval_pk_table_db() -> Session {
 /// column `d` and a constrained `numeric(10,2)` column `m` (values already at scale 2, so a
 /// no-op coercion). Covers positive, negative, zero, a multi-group coefficient, and a NULL.
 fn decimal_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1255,7 +1255,7 @@ fn decimal_table_db() -> Session {
 /// and either group holds 17, which no region stores whole, no two-way split fits, and each leaf
 /// splits in three. Table b: keys outside a shared prefix land at a leaf's edge and split two-way.
 fn multiway_split_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: golden_page_size_of("multiway_split.jed"),
         ..Default::default()
@@ -1299,7 +1299,7 @@ fn multiway_split_db() -> Session {
 }
 
 fn compact_leaf_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1352,7 +1352,7 @@ fn compact_leaf_table_db() -> Session {
 /// `numeric(9,0)`, and an 8-byte `numeric(18,6)` slot column beside a `numeric(19,2)` column, which
 /// keeps the variable-width codec. Each column's extremes, zero, a NULL, and a second leaf.
 fn decimal_fixed_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1390,7 +1390,7 @@ fn decimal_fixed_table_db() -> Session {
 /// byte (0xFF), a NULL, and a lone 0x00. The PK stays i32 (no bytea key this slice).
 /// Literals are the `\x` hex input form, adapting to the bytea column (types.md §6).
 fn bytea_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1447,7 +1447,7 @@ fn filler_bytes_hex(n: usize) -> String {
 /// both columns (multi-page chains), row 2 stays inline, row 3 is NULL/NULL. Must match the Ruby
 /// reference's OVERFLOW_TABLE (spec/fileformat/verify.rb).
 fn overflow_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1477,7 +1477,7 @@ fn overflow_table_db() -> Session {
 /// but still over RECORD_MAX → 0x04 external-compressed (a chain carrying the COMPRESSED block);
 /// row 3 stays inline-plain; row 4 is NULL/NULL. Must match the Ruby reference's COMPRESSED_TABLE.
 fn compressed_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1515,7 +1515,7 @@ fn compressed_table_db() -> Session {
 /// a present and a NULL uuid value, and the nil/max boundary UUIDs. Rows go in via INSERT and
 /// the store sorts them into key (byte) order. Must match spec/fileformat/verify.rb's UUID_TABLE.
 fn uuid_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1539,7 +1539,7 @@ fn uuid_table_db() -> Session {
 /// default, a DEFAULT NULL, a NOT NULL column with a default, a decimal default coerced to
 /// numeric(6,2), and a plain no-default column. Row 1 takes every default; row 2 provides all.
 fn default_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1565,7 +1565,7 @@ fn default_table_db() -> Session {
 /// CONSTANT default beside them (bit2), and a plain no-default column. EMPTY table — the catalog
 /// encoding is the cross-core proof; the per-row evaluation is covered by the conformance corpus.
 fn default_expr_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1584,7 +1584,7 @@ fn default_expr_table_db() -> Session {
 /// `is_generated` with bit3, the generation text in the expr-text slot — scalar, NOT NULL text,
 /// array and range entries. EMPTY table — the catalog encoding is the cross-core proof.
 fn generated_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1606,7 +1606,7 @@ fn generated_table_db() -> Session {
 /// `generated_virtual` with bit7 and bit3 on scalar, NOT NULL decimal(6,1), array and range entries,
 /// beside a stored one. Every row stores NULL in every virtual slot.
 fn generated_virtual_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1631,7 +1631,7 @@ fn generated_virtual_table_db() -> Session {
 /// and a NULL. The literals parse to the same micros the golden stores. The PK stays i32 (a
 /// timestamp PK is supported, but the value-codec branch is the point here).
 fn timestamp_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1654,7 +1654,7 @@ fn timestamp_table_db() -> Session {
 /// A table with a timestamptz column (type code 9) — the same 8-byte branch; the `+05` literal
 /// normalizes to UTC before storage.
 fn timestamptz_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1688,7 +1688,7 @@ fn timestamptz_table_db() -> Session {
 /// zero interval, a months-only `'1 mon'` vs a span-equal-but-byte-distinct `'30 days'`, and a
 /// NULL. The bare-string literals adapt to the interval column. PK stays i32.
 fn interval_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1713,7 +1713,7 @@ fn interval_table_db() -> Session {
 /// literals this slice — float.md). PK stays i32 here so this exercises the float VALUE codec in a
 /// nullable non-key column (the float PRIMARY KEY form is `float64_pk_table_db`).
 fn float64_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1740,7 +1740,7 @@ fn float64_table_db() -> Session {
 /// coverage as `float64_table_db` (canonicalized NaN → `0x7FC00000`) plus 100.25 (exactly
 /// representable in binary32). PK stays i32.
 fn float32_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1767,7 +1767,7 @@ fn float32_table_db() -> Session {
 /// set matches `FLOAT64_PK_TABLE` in spec/fileformat/verify.rb; insertion order is irrelevant (the PK
 /// store sorts by encoded key).
 fn float64_pk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1786,7 +1786,7 @@ fn float64_pk_table_db() -> Session {
 
 /// As `float64_pk_table_db`, for a `f32` PRIMARY KEY (the 4-byte `float-order-preserving` key §2.8).
 fn float32_pk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1808,7 +1808,7 @@ fn float32_pk_table_db() -> Session {
 /// the −infinity/+infinity sentinels (i32::MIN/MAX), and a NULL. The bare-string literals adapt to
 /// the date column. PK stays i32. (spec/design/date.md)
 fn date_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1829,7 +1829,7 @@ fn date_table_db() -> Session {
 /// the recursive value codec — the null bitmap, a present-field body, and a NULL field's
 /// zero-byte omission (row 2's `zip`) — spec/design/composite.md §4.
 fn composite_type_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1853,7 +1853,7 @@ fn composite_type_table_db() -> Session {
 /// interval.md §6.1): the temporal typmod slot on columns and composite fields; stored values are
 /// rounded/cut on INSERT. Must match `spec/fileformat/verify.rb`'s `TEMPORAL_TYPMOD_TABLE`.
 fn temporal_typmod_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1898,7 +1898,7 @@ fn temporal_typmod_table_db() -> Session {
 /// order (lexicographic — street, then zip breaking the 'Main' tie); the tree shape is
 /// insertion-order sensitive.
 fn composite_key_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1924,7 +1924,7 @@ fn composite_key_table_db() -> Session {
 /// with an expression DEFAULT, a varchar(5) domain with a "C" collation, an array of a domain, a
 /// domain over an array of a domain, and a composite with domain-typed fields.
 fn domain_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1968,7 +1968,7 @@ fn domain_table_db() -> Session {
 /// the row keeps it), a `char(3)` column, an unbounded `bpchar`, a `char(2)[]` and a composite with a
 /// `char(3)` field. Must match `spec/fileformat/verify.rb`'s `BPCHAR_TABLE`.
 fn bpchar_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -1991,7 +1991,7 @@ fn bpchar_table_db() -> Session {
 /// v66 `time` (spec/fileformat/verify.rb TIME_TABLE, spec/design/time.md §5): a time primary key, a
 /// time(3) column, a time(2)[] column, and a composite with time(0) / time fields.
 fn time_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2021,7 +2021,7 @@ fn time_table_db() -> Session {
 /// variable-width numeric(39,2), and signed-scale typmods on a composite field, an array element and
 /// a domain. Integer literals past i64 are written as decimals (`.0`).
 fn decimal_wide_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: 1024,
         ..Default::default()
@@ -2064,7 +2064,7 @@ fn decimal_wide_table_db() -> Session {
 }
 
 fn array_typmod_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2116,7 +2116,7 @@ fn array_typmod_table_db() -> Session {
 /// with an enum field, and an enum column with an expression DEFAULT. `meh` is added BEFORE 'ok', so
 /// its sort key is the two-byte midpoint `80 80`. Rows are INSERTed in key order.
 fn enum_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2152,7 +2152,7 @@ fn enum_table_db() -> Session {
 /// element has a NULL `zip` field (the composite null-bitmap inside an element); row 3 mixes a
 /// present composite element with a NULL element (the array HAS_NULLS bitmap).
 fn array_composite_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2180,7 +2180,7 @@ fn array_composite_table_db() -> Session {
 /// and the value body recurses (a composite body whose `pts` field is an array body). Row 2 has an
 /// empty array field `{}` (ndim 0); row 3 a NULL array field (the composite null-bitmap).
 fn composite_array_field_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2200,7 +2200,7 @@ fn composite_array_field_table_db() -> Session {
 /// the value body recurses (a composite body whose range fields are range bodies). Row 2 has the
 /// empty range and a NULL numrange field; row 3 a NULL i32range field and an unbounded-lower numrange.
 fn composite_range_field_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2227,7 +2227,7 @@ fn composite_range_field_table_db() -> Session {
 /// references, so the two-pass load (collect all, then resolve) is exercised; the row pins the
 /// recursive value codec descending through a composite field.
 fn nested_composite_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2251,7 +2251,7 @@ fn nested_composite_table_db() -> Session {
 /// `s2` descending/fresh with non-default cache + cycle — plus a one-row table, pinning the
 /// sequence catalog entry (entry_kind 2) and the catalog emission order (sequences before tables).
 fn sequence_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2277,7 +2277,7 @@ fn sequence_table_db() -> Session {
 /// zero columns and no check option. Must match the Ruby reference's VIEW_TABLE
 /// (spec/fileformat/verify.rb), spec/design/views.md §3.
 fn view_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2302,7 +2302,7 @@ fn view_table_db() -> Session {
 /// populated materialized view with a unique index, an unpopulated one, and a view over the first
 /// (a `dep_kind 1` dependency). Must match the Ruby reference's MATVIEW_TABLE.
 fn matview_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2405,7 +2405,7 @@ fn matview_populated_without_materialized_is_rejected() {
 /// defaults, the view flags byte, sequence and type dependencies, and a view entry spanning catalog
 /// pages.
 fn view_options_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2609,7 +2609,7 @@ fn view_dangling_dependency_is_rejected() {
 /// alongside; one INSERT advances it once. Must match the Ruby reference's SERIAL_TABLE
 /// (spec/fileformat/verify.rb), spec/design/sequences.md §12.
 fn serial_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2627,7 +2627,7 @@ fn serial_table_db() -> Session {
 /// owned default-i64 sequence + an expression DEFAULT nextval('<seq>'). One INSERT advances both.
 /// Must match the Ruby reference's IDENTITY_TABLE (spec/fileformat/verify.rb), sequences.md §13.
 fn identity_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2651,7 +2651,7 @@ fn identity_table_db() -> Session {
 /// its metadata entry is emitted because the schema references it. Must match the Ruby reference's
 /// COLLATION_TABLE (spec/fileformat/verify.rb), spec/design/collation.md §5.
 fn collation_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2674,7 +2674,7 @@ fn collation_table_db() -> Session {
 /// (not the default; its entry is emitted because the columns reference it). Must match the Ruby
 /// reference's COLLATION_PK_TABLE.
 fn collation_pk_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2697,7 +2697,7 @@ fn collation_pk_table_db() -> Session {
 // §2.14), so the rows are stored {a} < {a,Z} < {A} < {b}. Must match the Ruby reference's
 // COLLATION_ARRAY_TABLE.
 fn collation_array_table_db() -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: GOLDEN_PAGE_SIZE,
         ..Default::default()
@@ -2724,7 +2724,7 @@ fn write_matches_goldens() {
         (
             "empty_db.jed",
             (|| {
-                Database::create(CreateOptions {
+                Database::create_memory(MemoryOptions {
                     environment: golden_env(),
                     ..Default::default()
                 })
@@ -3073,7 +3073,7 @@ fn rowid_counter_survives_serialize_and_load() {
 /// page-backed B-tree's fan-out tracks the page size — spec/fileformat/format.md).
 #[test]
 fn round_trip_at_default_page_size() {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: golden_env(),
         page_size: 8192,
         ..Default::default()

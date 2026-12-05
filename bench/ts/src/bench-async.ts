@@ -12,13 +12,13 @@ import {
   type AsyncRows,
   RuntimeConnection,
 } from "../../../impl/ts/src/async/client.ts";
-import { createDatabase as createAsync } from "../../../impl/ts/src/async/node.ts";
+import { createMemoryDatabase as createAsync } from "../../../impl/ts/src/async/node.ts";
 import {
   type RuntimeReply,
   type RuntimeTransport,
   runtimeLimits,
 } from "../../../impl/ts/src/async/protocol.ts";
-import { createDatabase as createDirect } from "../../../impl/ts/src/file.ts";
+import { createMemoryDatabase as createDirect } from "../../../impl/ts/src/file.ts";
 import type { Value } from "../../../impl/ts/src/value.ts";
 
 function setting(name: string, fallback: number): number {

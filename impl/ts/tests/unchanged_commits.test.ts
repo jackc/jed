@@ -96,8 +96,8 @@ test("attachment-only commit persists its file and leaves main unchanged", async
   const path = join(dir, "main.jed");
   const attached = join(dir, "attached.jed");
   try {
-    createDatabase({ path: attached }).close();
-    const db = createDatabase({ path });
+    createDatabase(attached).close();
+    const db = createDatabase(path);
     try {
       db.attach("a", attachFile(attached), false);
       const s = db.session();

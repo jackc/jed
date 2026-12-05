@@ -6,7 +6,7 @@
 //! impl/ts/tests/unique.test.ts.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) -> Outcome {
     db.query_outcome(sql, &[])
@@ -62,7 +62,7 @@ fn index_names(db: &Session, table: &str) -> Vec<(String, bool)> {
 /// exact index name.
 #[test]
 fn constraint_naming_matches_postgres() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE other (x i32)");
@@ -100,7 +100,7 @@ fn constraint_naming_matches_postgres() {
 /// identical to the primary key's folds away entirely; a differing ORDER is distinct.
 #[test]
 fn dedup_and_pk_fold_match_postgres() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // Repeated bare UNIQUE + the table-level twin all fold into one auto-named index.
@@ -145,7 +145,7 @@ fn dedup_and_pk_fold_match_postgres() {
 /// table's constraint names).
 #[test]
 fn ddl_errors_match_postgres() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE other (x i32)");
@@ -220,7 +220,7 @@ fn ddl_errors_match_postgres() {
 /// the catalog (name) order.
 #[test]
 fn insert_enforcement() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(
@@ -286,7 +286,7 @@ fn insert_enforcement() {
 /// untouched rows and in-batch collisions trap 23505; nothing is written on failure.
 #[test]
 fn update_enforcement_end_state() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE m (id i32 PRIMARY KEY, v i32 UNIQUE)");
@@ -323,7 +323,7 @@ fn update_enforcement_end_state() {
 /// thereafter it enforces like a constraint-backed index. The auto-name keeps `_idx`.
 #[test]
 fn create_unique_index_build() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE d (id i32 PRIMARY KEY, a i32, n i32)");
@@ -351,7 +351,7 @@ fn create_unique_index_build() {
 /// scan. The planner treats a unique index like any other (the bounded-scan cost).
 #[test]
 fn costs_are_unchanged_by_unique() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32, w i32)");
@@ -380,7 +380,7 @@ fn costs_are_unchanged_by_unique() {
 /// database still enforces), and the image is byte-stable across a second serialize.
 #[test]
 fn round_trip_preserves_unique() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(
@@ -409,7 +409,7 @@ fn round_trip_preserves_unique() {
 /// definition, no store, no enforcement (the §3 snapshot model).
 #[test]
 fn transactional_ddl_rolls_back() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");

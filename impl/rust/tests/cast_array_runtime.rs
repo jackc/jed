@@ -10,7 +10,7 @@
 //!   (d) runtime text → f32[]/f64[] element casts, kept out of the corpus because the float renderer
 //!       is in the determinism-exception ledger.
 
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 /// The rendered scalar of `SELECT <expr>` (single row, single column).
 fn scalar(db: &mut Session, expr: &str) -> String {
@@ -36,7 +36,7 @@ fn err(db: &mut Session, sql: &str) -> String {
 
 #[test]
 fn array_to_text_is_explicit_only() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, label text)", &[])
@@ -62,7 +62,7 @@ fn array_to_text_is_explicit_only() {
 
 #[test]
 fn uuid_array_to_bytea_array_and_back() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // uuid[] → bytea[]: each element is its 16 raw bytes; bytea[] → uuid[] reverses it. PG has no
@@ -86,7 +86,7 @@ fn uuid_array_to_bytea_array_and_back() {
 
 #[test]
 fn forbidden_element_pairs() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // A scalar element pair with no cast between the element types → 42804 (jed's strict-matrix
@@ -111,7 +111,7 @@ fn forbidden_element_pairs() {
 
 #[test]
 fn runtime_text_to_float_arrays() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, s text)", &[])

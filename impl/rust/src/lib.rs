@@ -127,7 +127,7 @@ pub use executor::{
 };
 // The environment (spec/design/environment.md) — every input from outside the engine except storage:
 // loaded Unicode and time-zone data, host functions, and the random and clock sources. A host builds
-// one and hands it to `create`/`open` via `CreateOptions`/`OpenOptions`.
+// one and hands it to `create_memory`/`create`/`open` via `MemoryOptions`/`OpenOptions`.
 pub use environment::{Environment, EnvironmentBuilder};
 // Host extensibility (spec/design/extensibility.md §4.2) — the host registers scalar functions on an
 // `EnvironmentBuilder`.
@@ -150,8 +150,8 @@ pub(crate) use executor::Engine;
 pub(crate) use executor::Outcome;
 pub use file::{
     CreateOptions, DEFAULT_FLUSH_INTERVAL_MS, DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS,
-    DEFAULT_SHUTDOWN_GRACE_MS, DEFAULT_YIELD_GRACE_MS, DeserializeOptions, Locking, OpenOptions,
-    Ownership, ScratchEncryption, Synchronous,
+    DEFAULT_SHUTDOWN_GRACE_MS, DEFAULT_YIELD_GRACE_MS, DeserializeOptions, Locking, MemoryOptions,
+    OpenOptions, Ownership, ScratchEncryption, Synchronous,
 };
 pub use notify::{CommitEvent, CommitHook};
 pub use privileges::{Privilege, PrivilegeSet, Privileges};

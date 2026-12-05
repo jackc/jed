@@ -4,10 +4,10 @@
 //! end-state-valid key swap / cascade that PG rejects on the per-row transient) live here
 //! rather than the oracle corpus, the same divergence UNIQUE carries (indexes.md §8).
 
-use jed::{CreateOptions, Database, Session, SessionOptions, Value};
+use jed::{Database, MemoryOptions, Session, SessionOptions, Value};
 
 fn db_with(stmts: &[&str]) -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for s in stmts {
@@ -40,7 +40,7 @@ fn setup() -> Session {
 
 #[test]
 fn update_missing_table_traps() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(

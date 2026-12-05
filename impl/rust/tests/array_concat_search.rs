@@ -2,7 +2,7 @@
 //! concatenation operator and the search/edit functions `array_remove`, `array_replace`,
 //! `array_position`, `array_positions`. Every expected value is pinned against PostgreSQL 18.
 
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn err(db: &mut Session, sql: &str) -> String {
     db.query_outcome(sql, &[])
@@ -29,7 +29,7 @@ fn val(db: &mut Session, sql: &str) -> String {
 
 #[test]
 fn concat_three_forms() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // array || array → array_cat; array || element → array_append; element || array → array_prepend.
@@ -57,7 +57,7 @@ fn concat_three_forms() {
 
 #[test]
 fn concat_null_prefers_cat() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // A BARE untyped NULL operand resolves to array_cat (the NULL array is the identity) — PG.
@@ -73,7 +73,7 @@ fn concat_null_prefers_cat() {
 
 #[test]
 fn concat_errors() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // Element-type conflict / non-array / text||text — no overload (42883).
@@ -94,7 +94,7 @@ fn concat_errors() {
 
 #[test]
 fn array_remove_kernel() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -142,7 +142,7 @@ fn array_remove_kernel() {
 
 #[test]
 fn array_replace_kernel() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -186,7 +186,7 @@ fn array_replace_kernel() {
 
 #[test]
 fn array_position_kernel() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -253,7 +253,7 @@ fn array_position_kernel() {
 
 #[test]
 fn array_positions_kernel() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(

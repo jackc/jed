@@ -68,7 +68,7 @@ func recordEvents(db *Database) *eventLog {
 
 func notifyMemory(t *testing.T) *Database {
 	t.Helper()
-	db, err := Create(CreateOptions{})
+	db, err := CreateMemory(MemoryOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

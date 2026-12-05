@@ -188,7 +188,7 @@ func TestViewBodyFunctionsNeedTheReadersExecute(t *testing.T) {
 // api.md §2.6).
 func TestViewsSurviveCommitReopenAndCompaction(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "views.jed")
-	db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+	db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}

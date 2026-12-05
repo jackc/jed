@@ -18,7 +18,7 @@ const scratch = mkdtempSync(join(tmpdir(), "jed-truncate-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 function createFile(path: string): Database {
-  return createDatabase({ path, pageSize: PAGE, skipFsync: true });
+  return createDatabase(path, { pageSize: PAGE, skipFsync: true });
 }
 
 // growAndShrink grows table t to 2000 wide rows, then deletes all but 100: most pages end up dead.

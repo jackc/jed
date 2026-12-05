@@ -29,7 +29,7 @@ func countOf(db *Database, rd *Session) (int64, error) {
 
 func TestFallbackReaderSnapshotIsolationUnderReclamation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fallback.jed")
-	db, err := Create(CreateOptions{Path: path, PageSize: 256, SkipFsync: true})
+	db, err := Create(path, CreateOptions{PageSize: 256, Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}

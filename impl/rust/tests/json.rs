@@ -5,7 +5,7 @@
 //! serialize + reload). The agreeing behavior (store + canonical/verbatim round-trip, NULL) lives
 //! in suites/json/json_storage.test.
 
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
@@ -38,7 +38,7 @@ fn query(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
 /// a jsonb PK (it has a jsonb btree opclass), so this is a documented divergence.
 #[test]
 fn jsonb_primary_key_is_unsupported() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -51,7 +51,7 @@ fn jsonb_primary_key_is_unsupported() {
 /// json opclass at all, so PG rejects it too, but with its own undefined-function shape).
 #[test]
 fn json_primary_key_is_unsupported() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(err(&mut db, "CREATE TABLE t (k json PRIMARY KEY)"), "0A000");
@@ -60,12 +60,12 @@ fn json_primary_key_is_unsupported() {
 /// A jsonb secondary index / UNIQUE is likewise `0A000` (no key encoding exercised yet).
 #[test]
 fn jsonb_index_and_unique_are_unsupported() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, j jsonb)");
     assert_eq!(err(&mut db, "CREATE INDEX i ON t (j)"), "0A000");
-    let mut db2 = Database::create(CreateOptions::default())
+    let mut db2 = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -83,7 +83,7 @@ fn jsonb_index_and_unique_are_unsupported() {
 /// jsonb × jsonb ordering live in suites/json/json_compare.test.
 #[test]
 fn jsonb_cross_family_comparison_is_42804() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, b jsonb)");
@@ -101,7 +101,7 @@ fn jsonb_cross_family_comparison_is_42804() {
 /// (json↔jsonb, json/jsonb→text, text→json/jsonb) is oracle-clean in suites/json/json_casts.test.
 #[test]
 fn invalid_json_cast_source_is_42804() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(err(&mut db, "SELECT 5::jsonb"), "42804");
@@ -114,7 +114,7 @@ fn invalid_json_cast_source_is_42804() {
 /// oracle; the multi-line output can't live in the line-based corpus.
 #[test]
 fn jsonb_pretty_matches_pg() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let q = |db: &mut Session, sql: &str| -> String {
@@ -144,7 +144,7 @@ fn jsonb_pretty_matches_pg() {
 /// cursor off the gathered chain). The rendered canonical form is preserved exactly.
 #[test]
 fn large_jsonb_spills_and_round_trips() {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         page_size: 4096,
         ..Default::default()
     })
@@ -172,7 +172,7 @@ fn large_jsonb_spills_and_round_trips() {
 /// (insignificant whitespace included — the json verbatim contract, §4).
 #[test]
 fn large_json_spills_verbatim() {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         page_size: 4096,
         ..Default::default()
     })
@@ -203,7 +203,7 @@ fn large_json_spills_verbatim() {
 /// The json-input behavior is oracle-clean in suites/json/json_ctor.test.
 #[test]
 fn json_serialize_jsonb_diverges_from_pg() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -218,7 +218,7 @@ fn json_serialize_jsonb_diverges_from_pg() {
 /// documented divergences; the scalar-field behavior is oracle-clean in suites/json/json_populate.test.
 #[test]
 fn json_populate_non_composite_and_complex_field_divergences() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
@@ -244,7 +244,7 @@ fn json_populate_non_composite_and_complex_field_divergences() {
 /// documented divergence; the scalar columns are oracle-clean in suites/json/json_record.test.
 #[test]
 fn json_record_composite_array_column_is_0a000() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
@@ -272,7 +272,7 @@ fn json_record_composite_array_column_is_0a000() {
 /// oracle-clean in suites/json/json_query_fns.test.
 #[test]
 fn json_query_fn_deferred_clauses_are_0a000() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for sql in [
@@ -289,7 +289,7 @@ fn json_query_fn_deferred_clauses_are_0a000() {
 /// in suites/json/json_table.test.
 #[test]
 fn json_table_deferred_features_are_0a000() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for sql in [
@@ -311,7 +311,7 @@ fn json_table_deferred_features_are_0a000() {
 
 #[test]
 fn jsonb_all_node_kinds_round_trip() {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         page_size: 4096,
         ..Default::default()
     })

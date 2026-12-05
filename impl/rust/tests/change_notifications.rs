@@ -6,7 +6,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use jed::{AttachSource, CommitEvent, CreateOptions, Database, SessionOptions};
+use jed::{
+    AttachSource, CommitEvent, CreateOptions, Database, MemoryOptions, OpenOptions, SessionOptions,
+};
 
 /// An event as one line: `database txid tables [schema]`, `?` for unknown tables.
 fn render(e: &CommitEvent) -> String {
@@ -34,7 +36,7 @@ fn take(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
 }
 
 fn memory() -> Database {
-    Database::create(CreateOptions::default()).expect("create")
+    Database::create_memory(MemoryOptions::default()).expect("create")
 }
 
 #[test]
@@ -227,11 +229,16 @@ fn compaction_is_not_reported() {
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("notify-{}-compact.jed", std::process::id()));
     let _ = std::fs::remove_file(&path);
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     db.execute("CREATE TABLE t (id i64 PRIMARY KEY)", &[])
         .unwrap();

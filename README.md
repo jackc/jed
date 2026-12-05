@@ -39,11 +39,11 @@ import (
 )
 
 func main() {
-	// Create and Open return a *Database — the handle you run SQL through. A path gives a
-	// single-file database on disk; jed.Create(jed.CreateOptions{}) (no path) is a transient
+	// Create, CreateMemory and Open return a *Database — the handle you run SQL through. Create
+	// makes a single-file database on disk; jed.CreateMemory(jed.MemoryOptions{}) makes a transient
 	// in-memory one. Each bare Exec autocommits durably (it runs on a fresh session); for a
 	// multi-statement transaction use db.BeginFunc(ctx, jed.TxOptions{}, ...) or mint a Session.
-	db, err := jed.Create(jed.CreateOptions{Path: "people.jed"})
+	db, err := jed.Create("people.jed", jed.CreateOptions{})
 	if err != nil {
 		log.Fatal(err)
 	}

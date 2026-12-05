@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use jed::{CreateOptions, Database, SessionOptions};
+use jed::{Database, MemoryOptions, SessionOptions};
 use jed_migrate::{
     MigrateError, Migrator, Options, load_migrations, load_migrations_from_entries, new_migration,
     resolve_targets,
@@ -18,7 +18,7 @@ fn testdata(sub: &str) -> PathBuf {
 }
 
 fn mem_db() -> Database {
-    Database::create(CreateOptions::default()).expect("in-memory create is infallible")
+    Database::create_memory(MemoryOptions::default()).expect("in-memory create is infallible")
 }
 
 /// Mint a throwaway session to read a scalar count, so tests need no `&mut Database`.

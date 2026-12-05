@@ -15,7 +15,7 @@
 //   import { createDatabase } from "jed-ts";
 //   import { loadMigrations, Migrator } from "jed-migrate";
 //
-//   const db = createDatabase({ path: "app.jed" });
+//   const db = createDatabase("app.jed");
 //   const migrations = loadMigrations("migrations");
 //   const m = new Migrator(db, migrations);
 //   try {

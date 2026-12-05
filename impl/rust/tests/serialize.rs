@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use jed::value::Value;
 use jed::{
     AttachSource, CreateOptions, Credential, Database, DeserializeOptions, Environment,
-    SessionOptions,
+    MemoryOptions, OpenOptions, SessionOptions,
 };
 
 const PAGE: u32 = 4096;
@@ -29,7 +29,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn memory() -> Database {
-    Database::create(CreateOptions {
+    Database::create_memory(MemoryOptions {
         page_size: PAGE,
         ..Default::default()
     })
@@ -137,12 +137,17 @@ fn empty_database_round_trips() {
 #[test]
 fn raw_file_bytes_load_and_export_matches() {
     let path = tmp("serialize-file.jed");
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        page_size: PAGE,
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     grow_and_shrink(&db);
     let exported = db.serialize("main").unwrap();
@@ -179,16 +184,21 @@ fn attachments_by_name() {
 #[test]
 fn encrypted_and_malformed_inputs_fail() {
     let path = tmp("serialize-encrypted.jed");
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        page_size: 1024,
-        skip_fsync: true,
-        environment: Environment::builder()
-            .insecure_seeded_key_entropy(1)
-            .build(),
-        credential: Some(Credential::Key([0x4A; 32])),
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 1024,
+            open: OpenOptions {
+                skip_fsync: true,
+                environment: Environment::builder()
+                    .insecure_seeded_key_entropy(1)
+                    .build(),
+                credential: Some(Credential::Key([0x4A; 32])),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     assert_eq!(code(db.serialize("main")), "0A000");
     db.close().unwrap();

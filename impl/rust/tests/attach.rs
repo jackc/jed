@@ -11,7 +11,9 @@
 use std::path::PathBuf;
 
 use jed::value::Value;
-use jed::{AttachSource, CreateOptions, Database, OpenOptions, Session, SessionOptions};
+use jed::{
+    AttachSource, CreateOptions, Database, MemoryOptions, OpenOptions, Session, SessionOptions,
+};
 
 /// A path under Cargo's per-test temp dir (never the repo tree), matching tests/api.rs.
 fn tmp(name: &str) -> PathBuf {
@@ -24,12 +26,17 @@ fn tmp(name: &str) -> PathBuf {
 /// statement (autocommitting durably), and close it — the reusable fixture for the file-attach tests
 /// (a self-describing jed file another handle can attach). Returns `path`.
 fn make_file_db(path: PathBuf, page_size: u32, stmts: &[&str]) -> PathBuf {
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        skip_fsync: true,
-        page_size,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            page_size,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .expect("create file db");
     let mut s = db.session(SessionOptions::default());
     for sql in stmts {
@@ -85,7 +92,7 @@ fn query_ints(s: &mut Session, sql: &str) -> Vec<i64> {
 }
 
 fn mem_db() -> Database {
-    Database::create(CreateOptions::default()).unwrap()
+    Database::create_memory(MemoryOptions::default()).unwrap()
 }
 
 /// Drives the whole single-handle arc: attach an in-memory database, create + populate a table in it

@@ -59,7 +59,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use jed::{
-    CreateOptions, Database, Locking, OpenOptions, PreparedStatement, Rows, Session,
+    CreateOptions, Database, Locking, MemoryOptions, OpenOptions, PreparedStatement, Rows, Session,
     SessionOptions, Value,
 };
 use std::ffi::CStr;
@@ -331,7 +331,8 @@ fn new_conn(db: Database) -> Conn {
 pub extern "C" fn jed_open_memory() -> *mut u8 {
     guard(|| {
         ok_handle(Box::into_raw(Box::new(new_conn(
-            Database::create(CreateOptions::default()).expect("in-memory create is infallible"),
+            Database::create_memory(MemoryOptions::default())
+                .expect("in-memory create is infallible"),
         ))) as usize as u64)
     })
 }
@@ -364,11 +365,16 @@ pub extern "C" fn jed_create(path: *const c_char, locking: u8) -> *mut u8 {
             Ok(l) => l,
             Err(b) => return b,
         };
-        match Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(path)),
-            locking,
-            ..Default::default()
-        }) {
+        match Database::create(
+            std::path::PathBuf::from(path),
+            CreateOptions {
+                open: OpenOptions {
+                    locking,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ) {
             Ok(db) => ok_handle(Box::into_raw(Box::new(new_conn(db))) as usize as u64),
             Err(e) => err_buf(e.code(), &e.message),
         }

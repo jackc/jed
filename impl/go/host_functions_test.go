@@ -46,7 +46,7 @@ func envWith(t *testing.T, funcs ...*HostFunction) *Environment {
 
 func dbExt(t *testing.T, env *Environment, stmts ...string) *Session {
 	t.Helper()
-	db, err := Create(CreateOptions{Environment: env})
+	db, err := CreateMemory(MemoryOptions{Environment: env})
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -303,7 +303,7 @@ func TestDeclaredCostGatesMaxCostCeiling(t *testing.T) {
 	// A declared weight above the ceiling aborts 54P01 before the kernel runs (guard after charge).
 	heavy := NewHostFunction("host_heavy", nil, "i64",
 		func(args []Value) (Value, error) { return IntValue(0), nil }).WithCost(1_000_000)
-	db, _ := Create(CreateOptions{Environment: envWith(t, heavy)})
+	db, _ := CreateMemory(MemoryOptions{Environment: envWith(t, heavy)})
 	s := mustSession(db, SessionOptions{})
 	s.setMaxCostRaw(1000)
 	_, err := queryOutcome(s, "SELECT host_heavy()", nil)
@@ -405,7 +405,7 @@ func geoIDs(t *testing.T, q valueQuerier, sql string) []int64 {
 // (each autocommits durably), then closes it.
 func createGeoFile(t *testing.T, path string, env *Environment, stmts ...string) {
 	t.Helper()
-	db, err := Create(CreateOptions{Path: path, SkipFsync: true, Environment: env})
+	db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true, Environment: env}})
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}

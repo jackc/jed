@@ -159,7 +159,7 @@ func TestChainSharingRootLeafKeepsInSessionChains(t *testing.T) {
 	setVerifyLivePages(true)
 	t.Cleanup(func() { setVerifyLivePages(false) })
 	path := filepath.Join(t.TempDir(), "chain_share_root.jed")
-	host, err := Create(CreateOptions{Path: path, PageSize: lazyPageSize, SkipFsync: true})
+	host, err := Create(path, CreateOptions{PageSize: lazyPageSize, Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}

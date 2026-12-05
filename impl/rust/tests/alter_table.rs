@@ -1,6 +1,6 @@
 //! Byte-level ALTER TABLE rewrite checks that the shared SQL corpus cannot express.
 
-use jed::{CreateOptions, Database, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
@@ -9,14 +9,14 @@ fn run(db: &mut Session, sql: &str) {
 
 #[test]
 fn add_column_rewrite_matches_fresh_table_bytes() {
-    let mut altered = Database::create(CreateOptions::default())
+    let mut altered = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut altered, "CREATE TABLE t (id i32 PRIMARY KEY)");
     run(&mut altered, "INSERT INTO t VALUES (1), (2)");
     run(&mut altered, "ALTER TABLE t ADD v i32 DEFAULT 7");
 
-    let mut fresh = Database::create(CreateOptions::default())
+    let mut fresh = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(
@@ -33,7 +33,7 @@ fn add_column_rewrite_matches_fresh_table_bytes() {
 
 #[test]
 fn drop_column_rewrite_matches_fresh_table_bytes() {
-    let mut altered = Database::create(CreateOptions::default())
+    let mut altered = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(
@@ -46,7 +46,7 @@ fn drop_column_rewrite_matches_fresh_table_bytes() {
     );
     run(&mut altered, "ALTER TABLE t DROP obsolete");
 
-    let mut fresh = Database::create(CreateOptions::default())
+    let mut fresh = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(
@@ -64,7 +64,7 @@ fn drop_column_rewrite_matches_fresh_table_bytes() {
 #[test]
 fn type_and_primary_key_rewrites_match_fresh_table_bytes() {
     let image = |setup: &[&str]| {
-        let mut db = Database::create(CreateOptions::default())
+        let mut db = Database::create_memory(MemoryOptions::default())
             .unwrap()
             .session(SessionOptions::default());
         for sql in setup {
@@ -103,7 +103,7 @@ fn type_and_primary_key_rewrites_match_fresh_table_bytes() {
 /// corpus (ddl/alter_table.test) pins the behavior; this pins the persisted bytes of the text.
 #[test]
 fn rename_rewrite_quotes_the_substituted_name() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(

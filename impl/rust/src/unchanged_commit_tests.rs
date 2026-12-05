@@ -118,18 +118,8 @@ fn attachment_commit_leaves_main_unchanged() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("main.jed");
     let attached = dir.join("attached.jed");
-    drop(
-        Database::create(CreateOptions {
-            path: Some(attached.clone()),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        ..Default::default()
-    })
-    .unwrap();
+    drop(Database::create(attached.clone(), CreateOptions::default()).unwrap());
+    let db = Database::create(path.clone(), CreateOptions::default()).unwrap();
     db.attach("a", AttachSource::file(&attached), false)
         .unwrap();
     let mut s = db.session(SessionOptions::default());

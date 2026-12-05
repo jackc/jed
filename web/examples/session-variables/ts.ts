@@ -1,6 +1,6 @@
 import { createDatabase } from 'jed-ts';
 
-const db = await createDatabase({ path: 'app.jed' });
+const db = await createDatabase('app.jed');
 try {
   const session = await db.session();
   try {

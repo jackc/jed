@@ -1,6 +1,6 @@
 //! Host state, persisted dependency lifetime, and argument-sensitive PG admission extensions.
 use jed::timezone::{open_bundle, save_bundle};
-use jed::{CreateOptions, Database, Engine, Environment, Outcome, SessionOptions, Value};
+use jed::{Database, Engine, Environment, MemoryOptions, Outcome, SessionOptions, Value};
 const BUNDLE: &[u8] = include_bytes!("../../../spec/tz/fixtures/tzdata.jtz");
 /// An environment that loaded the pinned tz bundle.
 fn tz_env() -> Environment {
@@ -198,7 +198,7 @@ fn timezone_session_independence() {
 #[test]
 fn dynamic_zone_cache() {
     let env = tz_env();
-    let db = Database::create(CreateOptions {
+    let db = Database::create_memory(MemoryOptions {
         environment: env.clone(),
         ..Default::default()
     })

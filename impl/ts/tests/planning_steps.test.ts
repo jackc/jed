@@ -2,7 +2,7 @@
 // interleave in one realm. The public worker also serializes engine operations.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createDatabase } from "../src/file.ts";
+import { createMemoryDatabase } from "../src/file.ts";
 import type { Rows } from "../src/api.ts";
 import { EngineError } from "../src/errors.ts";
 import { COOPERATE, runAsync, runSync, type Steps } from "../src/execution.ts";
@@ -30,7 +30,7 @@ function* collect(
 }
 
 test("interleaved WITH and EXPLAIN continuations isolate bound planning values", async () => {
-  const db = createDatabase();
+  const db = createMemoryDatabase();
   const first = db.session();
   const second = db.session();
   const withSql = "WITH x AS (SELECT g FROM generate_series(1, $1::i64) AS g) SELECT sum(g) FROM x";
@@ -69,7 +69,7 @@ test("interleaved WITH and EXPLAIN continuations isolate bound planning values",
 });
 
 test("cancellation unwinds its planning frames while nested sync work shares the active scope", async () => {
-  const db = createDatabase();
+  const db = createMemoryDatabase();
   const session = db.session();
   const caller = Planning.begin();
   const callerValue = intValue(37n);

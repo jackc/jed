@@ -7,10 +7,10 @@
 //! shapes; this exercises the per-vector boundary and that the abort is independent of `max_cost`.
 
 use jed::parser::{MAX_EXPR_DEPTH, Parser};
-use jed::{CreateOptions, Database, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Session, SessionOptions};
 
 fn db() -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])

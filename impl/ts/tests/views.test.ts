@@ -147,7 +147,7 @@ test("views survive commit, reopen, and compaction", () => {
   try {
     const path = join(dir, "views.jed");
     {
-      const db = createDatabase({ path, skipFsync: true });
+      const db = createDatabase(path, { skipFsync: true });
       const s = db.session();
       s.execute("CREATE TABLE t (a i32 PRIMARY KEY, b text)");
       s.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y')");

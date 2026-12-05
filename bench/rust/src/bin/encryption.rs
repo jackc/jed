@@ -23,13 +23,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = std::fs::remove_file(&path);
     let rows: i64 = args[3].parse()?;
 
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        skip_fsync: true,
-        locking: Locking::None,
-        credential: credential.clone(),
-        ..Default::default()
-    })?;
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                locking: Locking::None,
+                credential: credential.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )?;
     let mut s = db.session(SessionOptions::default());
     s.execute("CREATE TABLE t (id i64 PRIMARY KEY, v text)", &[])?;
     let start = Instant::now();

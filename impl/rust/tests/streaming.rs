@@ -13,11 +13,11 @@
 //! projection of the rows it never pulls (the top-N-over-the-buffer win, §4).
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, Outcome, Session, SessionOptions};
 
 /// Seed an in-memory shared db with `t(id i32 PK, v i32)` holding `1..=n` (v = id * 10).
 fn seeded(n: i64) -> Database {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut w = db.write_session();
     w.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])
         .unwrap();
@@ -279,12 +279,17 @@ fn bare_handle_query_pins_watermark_under_reclamation() {
     let path =
         std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bare_handle_watermark.jed");
     let _ = std::fs::remove_file(&path);
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        page_size: 256,
-        skip_fsync: true,
-        ..CreateOptions::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 256,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     db.execute("CREATE TABLE t (id i64 PRIMARY KEY, v i64)", &[])
         .unwrap();
@@ -557,11 +562,16 @@ fn sorted_spill_merge_streams_lazily() {
             .count()
     };
 
-    let db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     db.set_spill_dir_for_test(dir.clone()); // isolate live-run assertions from parallel OS-temp spills
     {

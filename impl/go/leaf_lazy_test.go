@@ -18,7 +18,7 @@ func lazyWorkload(t *testing.T, lazy bool) (string, []byte) {
 		t.Skip("lazy leaves are off while a symbol-table switch is on")
 	}
 	path := filepath.Join(t.TempDir(), "lazy.jed")
-	db, err := Create(CreateOptions{Path: path, PageSize: 4096, SkipFsync: true})
+	db, err := Create(path, CreateOptions{PageSize: 4096, Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func rootWorkload(t *testing.T, lazy bool) (string, []byte) {
 		t.Skip("lazy leaves are off while a symbol-table switch is on")
 	}
 	path := filepath.Join(t.TempDir(), "root.jed")
-	db, err := Create(CreateOptions{Path: path, PageSize: 512, SkipFsync: true})
+	db, err := Create(path, CreateOptions{PageSize: 512, Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}

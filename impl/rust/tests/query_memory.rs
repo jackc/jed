@@ -2,11 +2,11 @@
 //! default and normalization, cursor lifetime, and the engine-owned `query_rows` collector. Abort
 //! thresholds themselves are pinned in spec/conformance/suites/resource/query_memory.test.
 
-use jed::{CreateOptions, Database, SessionOptions};
+use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, SessionOptions};
 
 #[test]
 fn query_memory_setting_defaults_to_unlimited() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut s = db.session(SessionOptions::default());
     assert_eq!(s.max_query_memory_bytes(), 0);
     s.set_max_query_memory_bytes(4096);
@@ -26,7 +26,7 @@ fn query_memory_setting_defaults_to_unlimited() {
 
 #[test]
 fn query_rows_collector_is_admitted() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut s = db.session(SessionOptions::default());
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
@@ -53,7 +53,7 @@ fn query_rows_collector_is_admitted() {
 
 #[test]
 fn query_memory_budget_stays_with_cursor() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut s = db.session(SessionOptions {
         max_query_memory_bytes: 1 << 20,
         ..Default::default()
@@ -76,7 +76,7 @@ fn query_memory_budget_stays_with_cursor() {
 
 #[test]
 fn rejected_collector_admission_reports_a_reached_cost_ceiling() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut s = db.session(SessionOptions::default());
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
         .unwrap();
@@ -112,11 +112,16 @@ fn rejected_collector_admission_reports_a_reached_cost_ceiling() {
 fn spilling_operator_state_releases_its_charge() {
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("query_memory_spill.jed");
     let _ = std::fs::remove_file(&path);
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     let mut s = db.session(SessionOptions::default());
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY, s text)", &[])

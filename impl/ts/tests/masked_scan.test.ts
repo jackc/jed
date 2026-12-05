@@ -82,7 +82,7 @@ test("paged masked scan matches resident across query shapes", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-masked-wide-"));
   try {
     const path = join(dir, "wide.jed");
-    const filedb = createDatabase({ path, skipFsync: true });
+    const filedb = createDatabase(path, { skipFsync: true });
     seed(filedb);
     filedb.close();
 
@@ -196,7 +196,7 @@ test("paged columnar multilevel matches resident", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-masked-multilevel-"));
   try {
     const path = join(dir, "multilevel.jed");
-    const filedb = createDatabase({ path, skipFsync: true });
+    const filedb = createDatabase(path, { skipFsync: true });
     seedMultilevel(filedb);
     filedb.close();
 

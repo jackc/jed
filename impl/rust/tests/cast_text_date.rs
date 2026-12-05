@@ -9,11 +9,11 @@
 //! resolve-time literal fold. Mirrors impl/go/cast_text_date_test.go.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 /// Build `t(id i32 pk, s text)` seeded with `rows` (id = 1.., s = each str).
 fn seeded(rows: &[&str]) -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, s text)", &[])
@@ -51,7 +51,7 @@ fn leap_second_traps_22008_at_runtime() {
 
 #[test]
 fn null_propagates_through_the_runtime_cast() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, s text)", &[])

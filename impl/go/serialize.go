@@ -9,11 +9,11 @@ import (
 // size and contents come from the image itself.
 type DeserializeOptions struct {
 	// Environment supplies the loaded Unicode and time-zone data, host functions, and random and
-	// clock sources, as for CreateOptions.Environment; the image's collation references resolve
+	// clock sources, as for MemoryOptions.Environment; the image's collation references resolve
 	// against it. nil uses a fresh, empty Environment.
 	Environment *Environment
 	// MaxStorageBytes is the committed-storage limit in bytes, as for
-	// CreateOptions.MaxStorageBytes. 0 selects the default, no limit; Unlimited also sets none.
+	// MemoryOptions.MaxStorageBytes. 0 selects the default, no limit; Unlimited also sets none.
 	MaxStorageBytes int64
 }
 

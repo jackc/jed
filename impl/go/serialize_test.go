@@ -18,7 +18,7 @@ import (
 
 func serializeMemory(t *testing.T) *Database {
 	t.Helper()
-	db, err := Create(CreateOptions{PageSize: compactPage})
+	db, err := CreateMemory(MemoryOptions{PageSize: compactPage})
 	if err != nil {
 		t.Fatal(err)
 	}

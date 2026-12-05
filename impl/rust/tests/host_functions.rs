@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use jed::value::Value;
 use jed::{
-    CreateOptions, Database, Environment, HostFunction, OpenOptions, Outcome, ScalarType, Session,
-    SessionOptions, Volatility,
+    CreateOptions, Database, Environment, HostFunction, MemoryOptions, OpenOptions, Outcome,
+    ScalarType, Session, SessionOptions, Volatility,
 };
 
 /// `host_add(i64, i64) -> i64` — integer sum (strict: never sees NULL).
@@ -56,7 +56,7 @@ fn registry(funcs: Vec<HostFunction>) -> Environment {
 }
 
 fn db_with_ext(environment: Environment, stmts: &[&str]) -> Session {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment,
         ..Default::default()
     })
@@ -348,7 +348,7 @@ fn declared_cost_gates_max_cost_ceiling() {
         Box::new(|_: &[Value]| -> jed::Result<Value> { Ok(Value::Int(0)) }),
     )
     .cost(1_000_000);
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: registry(vec![heavy]),
         ..Default::default()
     })
@@ -481,12 +481,17 @@ fn remove_db(path: &std::path::Path) {
 
 fn create_file(path: &std::path::Path, ext: Environment, stmts: &[&str]) {
     let _ = std::fs::remove_file(path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        skip_fsync: true,
-        environment: ext,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                environment: ext,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     for s in stmts {
         db.query_outcome(s, &[])
@@ -1483,12 +1488,17 @@ fn batch_streaming_scan_storage_errors_match_row_kernel() {
     let cpath = dir.join("jed_host_batch_defer_corrupt.jed");
     let _ = std::fs::remove_file(&path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(path.clone()),
-            skip_fsync: true,
-            page_size: PAGE,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: PAGE,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap()
         .session(SessionOptions::default());
         db.query_outcome("CREATE TABLE t (id i64 PRIMARY KEY, a i64)", &[])

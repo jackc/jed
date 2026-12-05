@@ -214,8 +214,7 @@ function runReaderQuery(sess: Session, sql: string, args: Arg[], sum: Checksum |
 
 function openScratch(dataDir: string, synchronous: "on" | "off"): Engine {
   const dir = mkdtempSync(join(dataDir, "scratch-"));
-  const db = createDatabase({
-    path: join(dir, "scratch.jed"),
+  const db = createDatabase(join(dir, "scratch.jed"), {
     environment: benchEnvironment(),
     synchronous,
   });

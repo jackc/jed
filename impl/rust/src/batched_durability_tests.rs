@@ -95,14 +95,19 @@ fn relaxed_db_timed(
     interval_ms: u64,
     env: Environment,
 ) -> Database {
-    let db = Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        page_size,
-        synchronous: Synchronous::Off,
-        flush_interval_ms: interval_ms,
-        environment: env,
-        ..CreateOptions::default()
-    })
+    let db = Database::create(
+        path,
+        CreateOptions {
+            page_size,
+            open: OpenOptions {
+                synchronous: Synchronous::Off,
+                flush_interval_ms: interval_ms,
+                environment: env,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     db.0.storage.lock().unwrap().inline_flush = inline;
     db
@@ -432,11 +437,16 @@ fn relaxed_close_reports_a_failed_flush() {
 fn synchronous_on_keeps_txid_parity_slots() {
     let dir = scratch("on");
     let path = dir.join("on.jed");
-    let mut db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        skip_fsync: true,
-        ..CreateOptions::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     exec(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY)");
     for i in 1..=5 {
@@ -464,12 +474,17 @@ fn relaxed_trailing_truncation_waits_for_the_flush() {
     const PAGE: u32 = 4096;
     let dir = scratch("truncate");
     let path = dir.join("truncate.jed");
-    let mut db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        page_size: PAGE,
-        skip_fsync: true,
-        ..CreateOptions::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     exec(
         &mut db,
@@ -698,11 +713,16 @@ fn relaxed_deadline_is_per_database() {
     let (clock, env) = manual_env();
     let mut db = relaxed_db_timed(&path, 0, true, 1_000, env.clone());
     let other = dir.join("other.jed");
-    Database::create(CreateOptions {
-        path: Some(other.clone()),
-        environment: env,
-        ..CreateOptions::default()
-    })
+    Database::create(
+        &other,
+        CreateOptions {
+            open: OpenOptions {
+                environment: env,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .close()
     .unwrap();
@@ -746,12 +766,17 @@ fn relaxed_storage_precheck_ignores_the_deadline() {
         let path = dir.join(format!("precheck{k}.jed"));
         let (clock, env) = manual_env();
         let mut db = if mode == "on" {
-            Database::create(CreateOptions {
-                path: Some(path.clone()),
-                page_size: 512,
-                environment: env,
-                ..CreateOptions::default()
-            })
+            Database::create(
+                &path,
+                CreateOptions {
+                    page_size: 512,
+                    open: OpenOptions {
+                        environment: env,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
             .unwrap()
         } else {
             let interval = if mode == "deadline" { 1 } else { 0 };

@@ -2,6 +2,7 @@
 // execution worker; examples and the tool use identical session/cursor lifecycles.
 import {
   createDatabase,
+  createMemoryDatabase,
   openDatabase,
   type AsyncDatabase,
   type AsyncSession
@@ -218,7 +219,7 @@ export class JedDb {
     if (this.mode !== 'memory') throw new JedError('XX000', 'only in-memory examples can be reset');
     if (this.closed) throw new JedError('XX000', 'database is closed');
     await this.database.close();
-    this.database = await createDatabase({ runtime: WEBSITE_RUNTIME });
+    this.database = await createMemoryDatabase({ runtime: WEBSITE_RUNTIME });
     try {
       this.session = await this.database.session(this.settings);
     } catch (error) {
@@ -268,7 +269,7 @@ async function wrap(
 export async function openMemory(options: Settings = {}): Promise<JedDb> {
   const settings = { ...options, maxCost: options.maxCost ?? DEFAULT_MEMORY_MAX_COST };
   return displayed(async () =>
-    wrap(await createDatabase({ runtime: WEBSITE_RUNTIME }), 'memory', settings)
+    wrap(await createMemoryDatabase({ runtime: WEBSITE_RUNTIME }), 'memory', settings)
   );
 }
 
@@ -283,7 +284,7 @@ async function openFile(
   try {
     return await displayed(async () => {
       const database = create
-        ? await createDatabase({ path: name, pageSize: options.pageSize, runtime: WEBSITE_RUNTIME })
+        ? await createDatabase(name, { pageSize: options.pageSize, runtime: WEBSITE_RUNTIME })
         : await openDatabase(name, {
             readOnly: options.readOnly,
             workMem: options.workMem,

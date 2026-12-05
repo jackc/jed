@@ -18,11 +18,15 @@ func TestRowMaterializationTrace(t *testing.T) {
 	}
 	var trace strings.Builder
 	for _, file := range []bool{false, true} {
-		opts := CreateOptions{SkipFsync: true}
+		var path string
+		var db *Database
+		var err error
 		if file {
-			opts.Path = filepath.Join(t.TempDir(), "trace.jed")
+			path = filepath.Join(t.TempDir(), "trace.jed")
+			db, err = Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
+		} else {
+			db, err = CreateMemory(MemoryOptions{})
 		}
-		db, err := Create(opts)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -36,7 +40,7 @@ func TestRowMaterializationTrace(t *testing.T) {
 		}
 		if file {
 			_ = db.Close()
-			db, err = Open(opts.Path, OpenOptions{SkipFsync: true})
+			db, err = Open(path, OpenOptions{SkipFsync: true})
 			if err != nil {
 				t.Fatal(err)
 			}

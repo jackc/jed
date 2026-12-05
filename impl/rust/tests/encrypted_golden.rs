@@ -32,13 +32,18 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn create(path: &Path) -> Database {
-    Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        page_size: PAGE,
-        skip_fsync: true,
-        credential: Some(Credential::Key(ENC_KEY)),
-        ..Default::default()
-    })
+    Database::create(
+        path,
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                credential: Some(Credential::Key(ENC_KEY)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .expect("create encrypted db")
 }
 
@@ -198,17 +203,22 @@ fn encrypted_catalog() {
 #[test]
 fn encrypted_rekey_index_table() {
     let path = tmp("golden_rekey_index_table.jed");
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        page_size: PAGE,
-        skip_fsync: true,
-        environment: jed::Environment::builder()
-            .insecure_seeded_key_entropy(ENC_SEED)
-            .build(),
-        scratch_encryption: jed::ScratchEncryption::On,
-        locking: jed::Locking::Exclusive,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                environment: jed::Environment::builder()
+                    .insecure_seeded_key_entropy(ENC_SEED)
+                    .build(),
+                scratch_encryption: jed::ScratchEncryption::On,
+                locking: jed::Locking::Exclusive,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     run(&db, "CREATE TABLE t (a i32 PRIMARY KEY, v i64, r i32range)");
     run(&db, "CREATE INDEX t_r ON t USING gist (r)");

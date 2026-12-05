@@ -456,12 +456,17 @@ fn clean_goldens_check_clean() {
 }
 
 fn create_file(path: &Path) -> Database {
-    Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        page_size: 256,
-        skip_fsync: true,
-        ..Default::default()
-    })
+    Database::create(
+        path,
+        CreateOptions {
+            page_size: 256,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .expect("create file db")
 }
 
@@ -955,13 +960,18 @@ fn deferred_interior_ruby_histories() {
 #[test]
 fn live_stamp_window() {
     let path = tmp("integrity_stamp_window.jed");
-    let db = Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        page_size: 256,
-        synchronous: jed::Synchronous::Off,
-        flush_interval_ms: 0,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 256,
+            open: OpenOptions {
+                synchronous: jed::Synchronous::Off,
+                flush_interval_ms: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .expect("create file db");
     run(&db, "CREATE TABLE a (id i32 PRIMARY KEY)");
     run(&db, "CREATE TABLE b (id i32 PRIMARY KEY)");
@@ -1031,13 +1041,18 @@ fn in_memory_attachment_commits_advance_its_version() {
 const KEY_PAGE: usize = 4096;
 
 fn create_encrypted(path: &Path, key: [u8; 32]) -> Database {
-    Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        page_size: KEY_PAGE as u32,
-        skip_fsync: true,
-        credential: Some(Credential::Key(key)),
-        ..Default::default()
-    })
+    Database::create(
+        path,
+        CreateOptions {
+            page_size: KEY_PAGE as u32,
+            open: OpenOptions {
+                skip_fsync: true,
+                credential: Some(Credential::Key(key)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .expect("create encrypted db")
 }
 

@@ -12,10 +12,13 @@ const adapter = mode === "direct"
   ? `import { buildInMemory } from ${JSON.stringify(`${root}/impl/ts/src/shared.ts`)};
      export const comparisonRuntimeLimits = null;
      export function createComparisonDatabase() { return buildInMemory(8192); }`
-  : `import { createDatabase } from ${JSON.stringify(`${root}/impl/ts/src/browser/async.ts`)};
+  : `import * as core from ${JSON.stringify(`${root}/impl/ts/src/browser/async.ts`)};
      import { runtimeLimits } from ${JSON.stringify(`${root}/impl/ts/src/async/protocol.ts`)};
      export const comparisonRuntimeLimits = runtimeLimits();
-     export function createComparisonDatabase() { return createDatabase({ pageSize: 8192 }); }`;
+     // A revision from before createMemoryDatabase creates in memory with createDatabase(options).
+     export function createComparisonDatabase() {
+       return (core.createMemoryDatabase ?? core.createDatabase)({ pageSize: 8192 });
+     }`;
 
 export default {
   root: fileURLToPath(new URL(".", import.meta.url)),

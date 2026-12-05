@@ -16,16 +16,18 @@ functions** — your own code, callable from SQL by name, resolved and evaluated
 built-in catalog.
 
 A host registers functions on an **environment builder**, builds the **`Environment`**, and passes it
-in the create/open options. An environment is immutable — it also carries the loaded Unicode and
-time-zone data and the random and clock sources — so the set of functions is fixed for the handle's
-lifetime and shared into every session. One environment can serve many databases. Registering code never mutates
+in the options of any constructor: `create` and `open` take it among the open settings, and
+`create_memory` / `CreateMemory` / `createMemoryDatabase` in `MemoryOptions`. An environment is
+immutable — it also carries the loaded Unicode and time-zone data and the random and clock sources —
+so the set of functions is fixed for the handle's lifetime and shared into every session. One environment can serve many databases. Registering code never mutates
 schema, and the function itself is never written to the file: a reopening host brings its own. Only
 an index or `CHECK` that uses a host function records which implementation it was built against
 (below).
 
 For TypeScript, register functions in a module that exports `configure(builder)`, as shown below.
 Registration runs inside the database's worker. Node loads the module from the trusted file URL
-passed as `extensionModule` to `await createDatabase(...)` or `await openDatabase(...)`.
+passed as `extensionModule` to `await createDatabase(path, ...)`,
+`await createMemoryDatabase(...)` or `await openDatabase(path, ...)`.
 Browser applications import it into a custom worker, using the public helper shown below.
 Application closures and `Environment` instances cannot cross the worker boundary.
 
@@ -53,7 +55,7 @@ import { createDatabase, openDatabase } from 'jed-ts/browser';
 const workerFactory = () =>
   new Worker(new URL('./database-worker.ts', import.meta.url), { type: 'module' });
 
-const db = await createDatabase({ path: 'shop.jed', workerFactory });
+const db = await createDatabase('shop.jed', { workerFactory });
 try {
   console.log(await db.get('SELECT discount(1250, 15) AS sale')); // { sale: 1063n }
 } finally {
@@ -72,7 +74,7 @@ Omitting `workerFactory` uses the ordinary package worker with no custom functio
 Call `startDatabaseWorker` once, synchronously. It installs the message listener immediately and
 awaits `configure(builder)` before building the environment and opening storage. Configuration
 can load data asynchronously; scalar and batch SQL kernels remain synchronous. A configuration
-error rejects `createDatabase` or `openDatabase` and releases the worker.
+error rejects `createDatabase`, `createMemoryDatabase` or `openDatabase` and releases the worker.
 
 The `jed-ts/browser/worker` entry point exports `EnvironmentBuilder`, `HostFunctionSpec`,
 `HostKernel`, `HostBatchKernel`, `Value`, `intValue`, and `Decimal` for registration code. A module

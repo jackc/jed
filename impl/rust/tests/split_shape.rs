@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{CreateOptions, Database, OpenOptions, Outcome, Session, SessionOptions};
 
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
@@ -40,12 +40,17 @@ fn split_shape_db(name: &str, shuffled: bool) -> (Database, Session) {
 fn split_shape_order_db(name: &str, pk: impl Fn(i64) -> i64) -> (Database, Session) {
     let path = tmp(name);
     let _ = std::fs::remove_file(&path);
-    let database = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        page_size: 256,
-        ..Default::default()
-    })
+    let database = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 256,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     let mut db = database.session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (id bigint PRIMARY KEY, v integer)");

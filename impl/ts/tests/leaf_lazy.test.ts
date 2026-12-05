@@ -20,7 +20,7 @@ import { query } from "./util.ts";
 function lazyWorkload(dir: string, lazy: boolean): { rows: string; file: Uint8Array } {
   setLeafLazy(lazy);
   const path = join(dir, lazy ? "lazy.jed" : "eager.jed");
-  let db = createDatabase({ path, pageSize: 4096, skipFsync: true });
+  let db = createDatabase(path, { pageSize: 4096, skipFsync: true });
   let sess = db.session();
   const out: string[] = [];
   const show = (sql: string): void => {
@@ -227,7 +227,7 @@ function checkPackedSizes(path: string, table: string): void {
 function rootWorkload(dir: string, lazy: boolean): { rows: string; file: Uint8Array } {
   setLeafLazy(lazy);
   const path = join(dir, lazy ? "root-lazy.jed" : "root-eager.jed");
-  let db = createDatabase({ path, pageSize: 512, skipFsync: true });
+  let db = createDatabase(path, { pageSize: 512, skipFsync: true });
   let sess = db.session();
   const out: string[] = [];
   const show = (sql: string): void => {

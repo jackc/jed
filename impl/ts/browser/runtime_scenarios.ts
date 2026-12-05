@@ -1,12 +1,12 @@
 // Browser-only runtime contract probes, called by Playwright through the demo page.
-import { createDatabase, openDatabase } from "../src/browser/async.ts";
+import { createDatabase, createMemoryDatabase, openDatabase } from "../src/browser/async.ts";
 import { Decimal } from "../src/decimal.ts";
 import { EngineError } from "../src/errors.ts";
 import { TransportError } from "../src/async/errors.ts";
 import { byteaValue, decimalValue, intValue, render } from "../src/value.ts";
 
 export async function typedScenario() {
-  const db = await createDatabase({ runtime: { maxBatchRows: 1 } });
+  const db = await createMemoryDatabase({ runtime: { maxBatchRows: 1 } });
   try {
     const statement = await db.prepare(
       "SELECT $1::i64 AS huge, $2::decimal AS exact, $3::bytea AS bytes, NULL::text AS missing, ARRAY[1,2] AS items, ROW(1, 'x') AS pair, '[1,5)'::i32range AS span",
@@ -41,7 +41,7 @@ export async function typedScenario() {
 }
 
 export async function lifecycleScenario(name: string) {
-  const db = await createDatabase({ path: name, runtime: { maxBatchRows: 1, maxCursors: 1 } });
+  const db = await createDatabase(name, { runtime: { maxBatchRows: 1, maxCursors: 1 } });
   try {
     await db.execute("CREATE TABLE t (k i32 PRIMARY KEY)");
     const a = await db.session();
@@ -86,7 +86,7 @@ export async function lifecycleScenario(name: string) {
 }
 
 export async function errorScenario() {
-  const db = await createDatabase({ runtime: { maxQueuedRequests: 1, maxBatchBytes: 1024 } });
+  const db = await createMemoryDatabase({ runtime: { maxQueuedRequests: 1, maxBatchBytes: 1024 } });
   try {
     const first = db.execute("SELECT 1");
     let queue = "";
@@ -129,7 +129,7 @@ export async function errorScenario() {
 
 export async function failureScenario() {
   let created: Worker | undefined;
-  const db = await createDatabase({
+  const db = await createMemoryDatabase({
     workerFactory() {
       created = new Worker(new URL("./workers/custom_worker.ts", import.meta.url), {
         type: "module",
@@ -155,7 +155,7 @@ export async function failureScenario() {
 }
 
 export async function cancellationScenario() {
-  const db = await createDatabase({ runtime: { maxBatchRows: 1 } });
+  const db = await createMemoryDatabase({ runtime: { maxBatchRows: 1 } });
   try {
     await db.execute("CREATE TABLE t (k i32 PRIMARY KEY)");
     await db.execute("INSERT INTO t SELECT generate_series FROM generate_series(1, 20)");
@@ -203,7 +203,7 @@ export async function cancellationScenario() {
 }
 
 export async function cooperativeCancellationScenario() {
-  const db = await createDatabase();
+  const db = await createMemoryDatabase();
   try {
     await db.execute("CREATE TABLE t (k i32)");
     await db.execute("INSERT INTO t SELECT g FROM generate_series(1, 200000) g");
@@ -245,7 +245,7 @@ export async function cooperativeCancellationScenario() {
 }
 
 export async function hostControlsScenario(path?: string) {
-  const db = await createDatabase({ path });
+  const db = path === undefined ? await createMemoryDatabase() : await createDatabase(path);
   try {
     await db.execute("CREATE TABLE t (id i32 PRIMARY KEY, body text)");
     const before = await db.storageBytes("main");

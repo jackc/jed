@@ -3,10 +3,10 @@
 //! tag tolerates layout, but these finite values render identically), the total order, the trap
 //! model, strict-island coercion, the casts, the canonical-order-fold SUM/AVG, and a transcendental.
 
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn db_with(stmts: &[&str]) -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for s in stmts {
@@ -128,7 +128,7 @@ fn distinct_and_group_by_collapse_neg_zero_and_nan() {
 
 #[test]
 fn rendering_of_special_values() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(one(&mut db, "SELECT float 'Infinity'"), "Infinity");

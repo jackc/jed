@@ -64,7 +64,7 @@ func BenchmarkProductionRelaxedCommit(b *testing.B) {
 				}
 				defer os.RemoveAll(dir)
 				path := filepath.Join(dir, "db.jed")
-				db, err := CreateDatabase(CreateOptions{Path: path, Synchronous: mode})
+				db, err := Create(path, CreateOptions{Open: OpenOptions{Synchronous: mode}})
 				if err != nil {
 					b.Fatal(err)
 				}

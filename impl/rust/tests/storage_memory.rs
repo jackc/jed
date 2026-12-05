@@ -4,7 +4,7 @@
 //! file form's live-page measure (§8.7). Trip points themselves are pinned in
 //! spec/conformance/suites/resource/storage_memory.test and storage_file.test.
 
-use jed::{AttachSource, CreateOptions, Database, SessionOptions};
+use jed::{AttachSource, CreateOptions, Database, MemoryOptions, OpenOptions, SessionOptions};
 
 const PAGE: i64 = 8192;
 
@@ -24,7 +24,7 @@ fn temp_path(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn storage_limit_options_and_gauge() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let fresh = db.storage_bytes("main").unwrap();
     assert!(
         fresh > 0 && fresh % PAGE == 0,
@@ -50,7 +50,7 @@ fn storage_limit_options_and_gauge() {
     s.execute(&batch(200, 200), &[]).unwrap();
 
     // The create option limits from the first commit.
-    let db = Database::create(CreateOptions {
+    let db = Database::create_memory(MemoryOptions {
         max_storage_bytes: 8 * PAGE,
         ..Default::default()
     })
@@ -89,12 +89,17 @@ fn file_db(tag: &str, max_storage_bytes: i64) -> (Database, std::path::PathBuf) 
     let path = temp_path(tag);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        skip_fsync: true,
-        max_storage_bytes,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                max_storage_bytes,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     (db, path)
 }
@@ -232,7 +237,7 @@ fn file_attachment_storage_limit() {
     file.execute("CREATE TABLE a (id i32 PRIMARY KEY, v text)", &[])
         .unwrap();
     drop(file);
-    let host = Database::create(CreateOptions::default()).unwrap();
+    let host = Database::create_memory(MemoryOptions::default()).unwrap();
     host.attach(
         "f",
         AttachSource::file(&path).max_storage_bytes(4 * PAGE),
@@ -274,7 +279,7 @@ fn file_attachment_storage_limit() {
 
 #[test]
 fn multi_root_rejection_packs_no_attachment() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     db.attach("aux", AttachSource::memory(), false).unwrap();
     let mut s = db.session(SessionOptions::default());
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)", &[])
@@ -301,7 +306,7 @@ fn multi_root_rejection_packs_no_attachment() {
 
 #[test]
 fn pinned_reader_blocks_forced_compaction() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut w = db.session(SessionOptions::default());
     w.execute("CREATE TABLE t (id i32 PRIMARY KEY, v text)", &[])
         .unwrap();

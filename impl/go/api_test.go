@@ -25,7 +25,7 @@ func mustExec(t *testing.T, db dbHandle, sql string) {
 func TestCreateCommitReopenRoundTrips(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "round_trip.jed")
-	db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+	db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,14 +66,14 @@ func TestOpenMissingFileIs58P01(t *testing.T) {
 func TestCreateOverExistingFileIs58P02(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "here.jed")
-	db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+	db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Create(CreateOptions{Path: path, SkipFsync: true}); err == nil {
+	if _, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}}); err == nil {
 		t.Fatal("expected error")
 	} else if ee, ok := err.(*EngineError); !ok || ee.Code() != "58P02" {
 		t.Fatalf("code = %v want 58P02", err)
@@ -83,7 +83,7 @@ func TestCreateOverExistingFileIs58P02(t *testing.T) {
 func TestCreateWithCustomPageSizeRoundTrips(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "page256.jed")
-	db, err := Create(CreateOptions{Path: path, PageSize: 256, SkipFsync: true})
+	db, err := Create(path, CreateOptions{PageSize: 256, Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestAutocommitPersistsEachWriteAcrossClose(t *testing.T) {
 	// succeeds, so it survives a Close with no explicit Commit — the opposite of the original
 	// "no autocommit" model this test used to assert.
 	path := filepath.Join(t.TempDir(), "autocommit.jed")
-	db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+	db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +403,7 @@ func TestOpenReadOnlyBlocksWritesAndNeverTouchesTheFile(t *testing.T) {
 	// transaction defaults to READ ONLY, an explicit READ WRITE request and any write are
 	// 25006, and the file bytes are never touched.
 	path := filepath.Join(t.TempDir(), "readonly.jed")
-	db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+	db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}

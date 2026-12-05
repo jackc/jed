@@ -44,7 +44,7 @@ function sqlCall(fn,sql) {
   finally {w.jed_dealloc(ptr,data.length);}
 }
 // Each backend owns a different scratch file. WASI lacks OS locks; TS uses the same external-ownership assumption.
-const db = createDatabase({path:`${dir}/ts.jed`,locking:'none'}), session=db.session();
+const db = createDatabase(`${dir}/ts.jed`, { locking:'none' }), session=db.session();
 const setup = ['CREATE TABLE t (id i64 PRIMARY KEY, v i64)', 'BEGIN',
   ...Array.from({length:10},(_,b)=>'INSERT INTO t VALUES '+Array.from({length:1000},(_,i)=>`(${b*1000+i},${(b*1000+i)%97})`).join(',')), 'COMMIT'];
 for (const sql of setup) {session.execute(sql,[]);sqlCall(w.jed_execute,sql);native.execute(sql);}

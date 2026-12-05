@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::os::unix::fs::PermissionsExt;
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, OpenOptions, Outcome, Session, SessionOptions};
+use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, Outcome, Session, SessionOptions};
 
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
@@ -33,11 +33,16 @@ fn blocking_spill_cursor_cleanup_and_failure_paths() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = tmp("blocking_spill_cleanup.jed");
     let _ = std::fs::remove_file(&path);
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     db.set_spill_dir_for_test(dir.clone());
     let mut session = db.session(SessionOptions::default());
@@ -131,17 +136,22 @@ fn spilling_sort_matches_in_memory_rows_and_cost() {
 
     // The source of truth: the same data + queries against a pure in-memory database, which never
     // spills (spill.md §2).
-    let mut mem = Database::create(CreateOptions::default())
+    let mut mem = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     seed(&mut mem, 200);
 
     // A file-backed database with a tiny work_mem so every shape spills many runs and k-way-merges.
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     seed(&mut db, 200);
@@ -189,11 +199,16 @@ fn spill_leaves_no_temp_files() {
     };
     let before = count_spill_files();
 
-    let db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     // Isolate this cleanup assertion from other parallel spill tests. Production file hosts use the
     // OS temp directory; this crate-private override is test-only.
@@ -233,11 +248,16 @@ fn read_only_database_directory_spills_to_host_temp() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("db.jed");
 
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     {
         let mut s = db.session(SessionOptions::default());
@@ -285,11 +305,16 @@ fn read_only_database_directory_spills_to_host_temp() {
 fn unavailable_spill_scratch_aborts_with_58030() {
     let path = tmp("spill_io_error.jed");
     let _ = std::fs::remove_file(&path);
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     let missing = tmp("missing_spill_dir");
     let _ = std::fs::remove_dir_all(&missing);
@@ -314,11 +339,16 @@ fn spilling_sort_is_stable_on_ties() {
     let path = tmp("spill_stable.jed");
     let _ = std::fs::remove_file(&path);
 
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, k i32)", &[])

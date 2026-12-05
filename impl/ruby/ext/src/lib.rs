@@ -78,8 +78,8 @@
 
 use jed::{
     AdvancingClock, ClockSource, CreateOptions, Database, EngineError, Environment,
-    EnvironmentBuilder, HostFunction, ManualClock, OpenOptions, RandomSource, Rows, ScalarType,
-    SeededRandom, Session, SessionOptions, SqlState, Value, Volatility,
+    EnvironmentBuilder, HostFunction, ManualClock, MemoryOptions, OpenOptions, RandomSource, Rows,
+    ScalarType, SeededRandom, Session, SessionOptions, SqlState, Value, Volatility,
 };
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -385,7 +385,7 @@ pub extern "C" fn jed_abi_version() -> u32 {
 pub extern "C" fn jed_open_memory(env: *const Env) -> *mut Conn {
     match catch_unwind(AssertUnwindSafe(|| {
         Box::into_raw(Box::new(new_conn(
-            Database::create(CreateOptions {
+            Database::create_memory(MemoryOptions {
                 environment: environment(env),
                 ..Default::default()
             })
@@ -407,11 +407,16 @@ pub extern "C" fn jed_create(path: *const c_char, env: *const Env) -> *mut u8 {
             Ok(s) => s,
             Err(b) => return b,
         };
-        match Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(path)),
-            environment: environment(env),
-            ..Default::default()
-        }) {
+        match Database::create(
+            std::path::PathBuf::from(path),
+            CreateOptions {
+                open: OpenOptions {
+                    environment: environment(env),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ) {
             Ok(db) => ok_handle(db),
             Err(e) => err_buf(e.code(), &e.message),
         }

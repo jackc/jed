@@ -6,10 +6,10 @@
 //! impl/go/composite_pk_test.go and impl/ts/tests/composite_pk.test.ts.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Session, SessionOptions};
 
 fn db_with(sql: &[&str]) -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for s in sql {
@@ -86,7 +86,7 @@ fn uniqueness_is_the_whole_tuple() {
 /// (0A000): out-of-declaration-order list, non-keyable member type.
 #[test]
 fn ddl_errors_match_postgres_and_narrowings() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(

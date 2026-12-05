@@ -14,10 +14,10 @@
 //!   on this thread (which waiting would deadlock), and fine once it ends.
 
 use jed::value::Value;
-use jed::{AttachSource, CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{AttachSource, Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn mem() -> Database {
-    Database::create(CreateOptions::default()).unwrap()
+    Database::create_memory(MemoryOptions::default()).unwrap()
 }
 
 fn count(s: &mut Session, table: &str) -> usize {

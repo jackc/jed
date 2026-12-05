@@ -11,7 +11,9 @@
 //! writer's uncommitted (Decoded) leaves. Mirrors Go (varwidth_lanes_test.go) and TS
 //! (tests/varwidth_lanes.test.ts).
 
-use jed::{CreateOptions, Database, OpenOptions, Outcome, Session, SessionOptions, Value};
+use jed::{
+    CreateOptions, Database, MemoryOptions, OpenOptions, Outcome, Session, SessionOptions, Value,
+};
 
 fn remove_db(path: &std::path::Path) {
     let _ = std::fs::remove_file(path);
@@ -237,12 +239,17 @@ fn decimal_folds_match_row_path() {
         std::env::temp_dir().join(format!("{}-jed_decimal_fold_lanes.jed", std::process::id()));
     remove_db(&path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(path.clone()),
-            skip_fsync: true,
-            page_size: jed::DEFAULT_PAGE_SIZE,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: jed::DEFAULT_PAGE_SIZE,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap()
         .session(SessionOptions::default());
         for s in seed {
@@ -280,7 +287,7 @@ fn decimal_folds_match_row_path() {
     remove_db(&path);
 
     // The same over an in-memory database.
-    let mut mem = Database::create(CreateOptions::default())
+    let mut mem = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for s in seed {
@@ -325,6 +332,28 @@ const ORDERED_GROUP_QUERIES: &[&str] = &[
     "SELECT n, max(s) FROM gt GROUP BY n ORDER BY n LIMIT 0",
 ];
 
+/// A fresh database at the default page size: file-backed at `path` (fsync off), or in memory.
+fn create_at(path: Option<&std::path::Path>) -> Database {
+    match path {
+        Some(p) => Database::create(
+            p,
+            CreateOptions {
+                page_size: jed::DEFAULT_PAGE_SIZE,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ),
+        None => Database::create_memory(MemoryOptions {
+            page_size: jed::DEFAULT_PAGE_SIZE,
+            ..Default::default()
+        }),
+    }
+    .unwrap()
+}
+
 /// The `gt` table — narrow and wide decimals, text, floats, NULLs in every column — in a fresh
 /// database: file-backed at `file` in the temp directory and reopened (clean Packed leaves), or in
 /// memory.
@@ -333,14 +362,7 @@ fn gt_session(file: Option<&str>) -> (Option<std::path::PathBuf>, Session) {
     if let Some(p) = &path {
         remove_db(p);
     }
-    let mut db = Database::create(CreateOptions {
-        path: path.clone(),
-        skip_fsync: true,
-        page_size: jed::DEFAULT_PAGE_SIZE,
-        ..Default::default()
-    })
-    .unwrap()
-    .session(SessionOptions::default());
+    let mut db = create_at(path.as_deref()).session(SessionOptions::default());
     exec(
         &mut db,
         "CREATE TABLE gt (id i32 PRIMARY KEY, n i32, k i64, big i64, d numeric(12,2), \
@@ -558,12 +580,17 @@ fn varwidth_lanes_match_row_path() {
     let path = std::env::temp_dir().join(format!("{}-jed_varwidth_lanes.jed", std::process::id()));
     remove_db(&path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(path.clone()),
-            skip_fsync: true,
-            page_size: jed::DEFAULT_PAGE_SIZE,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: jed::DEFAULT_PAGE_SIZE,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap()
         .session(SessionOptions::default());
         for s in SEED {
@@ -712,14 +739,7 @@ fn ct_session(file: Option<&str>) -> (Option<std::path::PathBuf>, Session) {
     if let Some(p) = &path {
         remove_db(p);
     }
-    let mut db = Database::create(CreateOptions {
-        path: path.clone(),
-        skip_fsync: true,
-        page_size: jed::DEFAULT_PAGE_SIZE,
-        ..Default::default()
-    })
-    .unwrap()
-    .session(SessionOptions::default());
+    let mut db = create_at(path.as_deref()).session(SessionOptions::default());
     exec(
         &mut db,
         "CREATE TABLE ct (id i32 PRIMARY KEY, n i32, big i64, d numeric(12,2), s text)",

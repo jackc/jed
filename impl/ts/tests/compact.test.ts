@@ -25,6 +25,7 @@ import {
   attachFile,
   attachMemory,
   createDatabase,
+  createMemoryDatabase,
   Database,
   intValue,
   openDatabase,
@@ -49,7 +50,7 @@ function tmp(name: string): string {
 }
 
 function createFile(path: string): Database {
-  return createDatabase({ path, pageSize: PAGE, skipFsync: true });
+  return createDatabase(path, { pageSize: PAGE, skipFsync: true });
 }
 
 // growAndShrink grows table t to 2000 wide rows, then deletes all but 100: most pages end up dead.
@@ -153,7 +154,7 @@ test("compaction of a compact file is a fixed point", () => {
 });
 
 test("in-memory compaction lowers storage bytes", () => {
-  const db = createDatabase({ pageSize: PAGE });
+  const db = createMemoryDatabase({ pageSize: PAGE });
   growAndShrink(db);
   const before = db.storageBytes("main");
   const probe = rowsAndCost(db, PROBE);
@@ -169,7 +170,7 @@ test("in-memory compaction lowers storage bytes", () => {
 });
 
 test("prepared statements survive compaction", () => {
-  const db = createDatabase();
+  const db = createMemoryDatabase();
   growAndShrink(db);
   const s = db.session();
   const stmt = s.prepareStatement("SELECT count(*) FROM t WHERE n = $1");
@@ -248,7 +249,7 @@ test("attachments compact independently", () => {
     growAndShrink(db);
     db.close();
   }
-  const db = createDatabase();
+  const db = createMemoryDatabase();
   db.attach("work", attachFile(work), false);
   db.attach("scratch", attachMemory(), false);
   const mainVersion = db.version;

@@ -31,7 +31,7 @@ test("ADD VALUE over a demand-paged file", () => {
   const path = join(dir, "paged.jed");
   try {
     {
-      const database = createDatabase({ path, pageSize: 256, skipFsync: true });
+      const database = createDatabase(path, { pageSize: 256, skipFsync: true });
       const db = database.session();
       run(db, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
       run(db, "CREATE TYPE note AS (m mood, n i32)");

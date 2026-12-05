@@ -39,6 +39,7 @@ import {
   attachMemory,
   type ClockSource,
   createDatabase,
+  createMemoryDatabase,
   Database,
   drainOutcomeSteps,
   openWithTransformSteps,
@@ -954,8 +955,7 @@ async function runFile(text: string, disk: boolean): Promise<void> {
   let dbHandle: Database | null = null;
   if (tmpDir !== null && tmpPath !== null) {
     try {
-      dbHandle = createDatabase({
-        path: tmpPath,
+      dbHandle = createDatabase(tmpPath, {
         skipFsync: true,
         environment: env,
         locking: serviceLocking(),
@@ -974,7 +974,7 @@ async function runFile(text: string, disk: boolean): Promise<void> {
   if (dbHandle !== null) {
     attachDb = dbHandle;
   } else {
-    attachDb = createDatabase({ environment: env });
+    attachDb = createMemoryDatabase({ environment: env });
     // Forced temp spill (JED_CONFORMANCE_TEMP_BUFFERS, temp-tables.md §6): an in-memory database has no
     // spill target, so give it one — temp domains then spill to scratch files.
     if (forcedTempBuffers() !== null) setSpillDirForTest(attachDb, tmpdir());
@@ -1422,7 +1422,7 @@ function parseAttaches(text: string): string[] {
 // schedule assert cross-database snapshot isolation and the watermark over an attachment. Attaching is
 // host-API, never SQL, so it happens here before any session opens, not as a schedule step.
 function scheduleDatabase(header: string[]): Database {
-  const db = createDatabase({});
+  const db = createMemoryDatabase();
   for (const line of header) {
     const name = parseAttachDirective(line);
     if (name !== null) {

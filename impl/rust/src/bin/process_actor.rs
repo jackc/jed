@@ -134,20 +134,25 @@ fn run() -> Result<(), EngineError> {
         #[cfg(not(unix))]
         panic!("the stream transport is Unix-only")
     } else if action == "create" {
-        Database::create(CreateOptions {
-            path: Some(path),
-            locking,
-            file_lock_timeout_ms: timeout,
-            idle_in_transaction_timeout_ms: idle,
-            idle_session_timeout_ms: millis("idle_session"),
-            yield_grace_ms: millis("yield_grace"),
-            shutdown_grace_ms: millis("shutdown_grace"),
-            max_connections,
-            ownership,
-            credential,
-            synchronous,
-            ..CreateOptions::default()
-        })?
+        Database::create(
+            path,
+            CreateOptions {
+                open: OpenOptions {
+                    locking,
+                    file_lock_timeout_ms: timeout,
+                    idle_in_transaction_timeout_ms: idle,
+                    idle_session_timeout_ms: millis("idle_session"),
+                    yield_grace_ms: millis("yield_grace"),
+                    shutdown_grace_ms: millis("shutdown_grace"),
+                    max_connections,
+                    ownership,
+                    credential,
+                    synchronous,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?
     } else {
         Database::open_with_options(
             path,

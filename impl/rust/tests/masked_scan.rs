@@ -21,7 +21,7 @@
 //! scalar group machinery on rows AND cost (the conformance corpus proves the in-memory row path; this
 //! battery proves the paged columnar path against the resident oracle).
 
-use jed::{CreateOptions, Database, OpenOptions, Outcome, Session, SessionOptions};
+use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, Outcome, Session, SessionOptions};
 
 fn tmp(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("{}-{name}", std::process::id()))
@@ -117,18 +117,23 @@ fn paged_masked_scan_matches_resident_across_query_shapes() {
     let path = tmp("jed_masked_wide_fixed.jed");
     let _ = std::fs::remove_file(&path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(&path)),
-            skip_fsync: true,
-            page_size: jed::DEFAULT_PAGE_SIZE,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: jed::DEFAULT_PAGE_SIZE,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap()
         .session(SessionOptions::default());
         seed(&mut db);
         drop(db);
     }
-    let mut mem = Database::create(CreateOptions {
+    let mut mem = Database::create_memory(MemoryOptions {
         page_size: jed::DEFAULT_PAGE_SIZE,
         ..Default::default()
     })
@@ -269,18 +274,23 @@ fn paged_columnar_multilevel_matches_resident() {
     let path = tmp("jed_masked_multilevel.jed");
     let _ = std::fs::remove_file(&path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(&path)),
-            skip_fsync: true,
-            page_size: jed::DEFAULT_PAGE_SIZE,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: jed::DEFAULT_PAGE_SIZE,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap()
         .session(SessionOptions::default());
         seed_multilevel(&mut db);
         drop(db);
     }
-    let mut mem = Database::create(CreateOptions {
+    let mut mem = Database::create_memory(MemoryOptions {
         page_size: jed::DEFAULT_PAGE_SIZE,
         ..Default::default()
     })

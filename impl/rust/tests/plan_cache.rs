@@ -8,7 +8,7 @@
 
 use jed::value::Value;
 use jed::{
-    AttachSource, CreateOptions, Database, Privilege, PrivilegeSet, Session, SessionOptions,
+    AttachSource, Database, MemoryOptions, Privilege, PrivilegeSet, Session, SessionOptions,
 };
 
 // Compile-time guard (the `static_assertions::assert_not_impl_any!` pattern): `PreparedStatement` is
@@ -34,7 +34,7 @@ const _: fn() = || {
 };
 
 fn mem() -> Session {
-    Database::create(CreateOptions::default())
+    Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default())
 }
@@ -270,7 +270,7 @@ fn insert_cache_invalidation_identities() {
         "DROP/CREATE served stale plan"
     );
 
-    let db2 = Database::create(CreateOptions::default()).unwrap();
+    let db2 = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut s2 = db2.session(SessionOptions::default());
     exec(&mut s2, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     let before_other = insert_plan_ptr(&stmt);
@@ -282,7 +282,7 @@ fn insert_cache_invalidation_identities() {
         "cross-database false hit"
     );
 
-    let attached_db = Database::create(CreateOptions::default()).unwrap();
+    let attached_db = Database::create_memory(MemoryOptions::default()).unwrap();
     attached_db
         .attach("aux", AttachSource::memory(), false)
         .unwrap();
@@ -315,7 +315,7 @@ fn insert_cache_invalidation_identities() {
         "re-attached database false hit"
     );
 
-    let shadow_db = Database::create(CreateOptions::default()).unwrap();
+    let shadow_db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut b = shadow_db.session(SessionOptions::default());
     exec(&mut b, "CREATE TEMP TABLE t (id i32 PRIMARY KEY, v i32)");
     let mut a = shadow_db.session(SessionOptions::default());
@@ -338,7 +338,7 @@ fn insert_cache_invalidation_identities() {
 
 #[test]
 fn insert_cache_rechecks_privilege_and_read_only() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut writer = db.session(SessionOptions::default());
     exec(&mut writer, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     let stmt = db.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
@@ -399,8 +399,8 @@ fn insert_cache_collation_upgrade_invalidates() {
 
 #[test]
 fn insert_cache_hit_matches_fresh_resolution() {
-    let db_cached = Database::create(CreateOptions::default()).unwrap();
-    let db_fresh = Database::create(CreateOptions::default()).unwrap();
+    let db_cached = Database::create_memory(MemoryOptions::default()).unwrap();
+    let db_fresh = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut cached = db_cached.session(SessionOptions::default());
     let mut fresh = db_fresh.session(SessionOptions::default());
     for s in [&mut cached, &mut fresh] {
@@ -624,7 +624,7 @@ fn estimator_revision_rollback_restores_cache_hit() {
 /// Attachment-only plans key their owning attachment, not main's catalog/statistics state.
 #[test]
 fn attachment_has_independent_estimator_signature() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     db.attach("aux", AttachSource::memory(), false).unwrap();
     let mut s = db.session(SessionOptions::default());
     exec(&mut s, "CREATE TABLE aux.t (id i32 PRIMARY KEY, v i32)");
@@ -788,7 +788,7 @@ fn subquery_plan_correct_across_executes() {
 /// the filling session), and reuse stays result- and cost-identical.
 #[test]
 fn statement_shared_across_sessions() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut a = db.session(SessionOptions::default());
     seed_orders(&mut a, 5);
     let stmt = db
@@ -809,8 +809,8 @@ fn statement_shared_across_sessions() {
 /// The entry's core identity forces a re-plan against the other database.
 #[test]
 fn distinct_databases_no_false_hit() {
-    let db1 = Database::create(CreateOptions::default()).unwrap();
-    let db2 = Database::create(CreateOptions::default()).unwrap();
+    let db1 = Database::create_memory(MemoryOptions::default()).unwrap();
+    let db2 = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut s1 = db1.session(SessionOptions::default());
     let mut s2 = db2.session(SessionOptions::default());
     // One CREATE each → both cores sit at the SAME catalog generation with different table shapes.
@@ -837,7 +837,7 @@ fn distinct_databases_no_false_hit() {
 /// the executing session's temp domain and re-plans.
 #[test]
 fn temp_shadow_replans() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     // Session B creates its temp table FIRST (a temp name may not shadow an existing persistent
     // table, but a later persistent CREATE in another session cannot see B's temp domain).
     let mut b = db.session(SessionOptions::default());
@@ -876,7 +876,7 @@ fn temp_shadow_replans() {
 /// read-your-writes inside the block, and the same statement value works before and after.
 #[test]
 fn transaction_runs_prepared() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut s = db.session(SessionOptions::default());
     exec(&mut s, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
     let insert = db.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();

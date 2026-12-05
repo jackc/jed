@@ -1,8 +1,8 @@
-use jed::{CreateOptions, Database, SessionOptions};
+use jed::{Database, MemoryOptions, SessionOptions};
 
 #[test]
 fn scalar_budget_stays_with_cursor() {
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut s = db.session(SessionOptions {
         max_scalar_bytes: 3,
         ..Default::default()

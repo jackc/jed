@@ -16,7 +16,7 @@ func TestGistCommittedLoadHasNoPendingWrites(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			path := filepath.Join(t.TempDir(), "source.jed")
-			source, err := jed.Create(jed.CreateOptions{Path: path, SkipFsync: true, Locking: jed.LockingNone})
+			source, err := jed.Create(path, jed.CreateOptions{Open: jed.OpenOptions{SkipFsync: true, Locking: jed.LockingNone}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -42,7 +42,7 @@ func TestGistCommittedLoadHasNoPendingWrites(t *testing.T) {
 			if mode == "deserialize" {
 				db, err = jed.Deserialize(image, jed.DeserializeOptions{})
 			} else {
-				db, err = jed.Create(jed.CreateOptions{})
+				db, err = jed.CreateMemory(jed.MemoryOptions{})
 				if err == nil {
 					err = db.Attach(context.Background(), "aux", jed.AttachFile(path, jed.AttachFileOptions{Locking: jed.LockingNone}), jed.AttachOptions{})
 				}

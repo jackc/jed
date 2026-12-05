@@ -250,7 +250,7 @@ mod tests {
     }
 
     fn demo_table() -> jed::Session {
-        let mut db = jed::Database::create(jed::CreateOptions::default())
+        let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         db.execute("CREATE TABLE t (id i32 PRIMARY KEY, name text, score numeric(5,2), ok boolean DEFAULT true)", &[])

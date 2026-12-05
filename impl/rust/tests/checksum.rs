@@ -66,12 +66,17 @@ fn scan(path: &std::path::Path) -> Result<Vec<Vec<String>>> {
 /// Seed a file whose tree spans every body-page kind at `page_size = 256`: a multi-leaf B-tree
 /// (interior root) of ~30 rows, with row 1 a 600-char incompressible body that spills out-of-line.
 fn seed(path: &std::path::Path) {
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(path)),
-        skip_fsync: true,
-        page_size: PAGE_SIZE,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        std::path::PathBuf::from(path),
+        CreateOptions {
+            page_size: PAGE_SIZE,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, body text)", &[])

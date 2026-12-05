@@ -15,13 +15,14 @@ Style (CLAUDE.md §10): **boring, explicit code over clever abstraction.**
 ## Async application API
 
 The `jed-ts` entry point executes SQL in a long-lived Node worker. `jed-ts/browser` uses
-a dedicated browser worker and OPFS (or memory when no path is supplied). Both expose the
-same async database/session/transaction/prepared/cursor lifecycle:
+a dedicated browser worker and OPFS. Both expose `createDatabase(path, options)` (a new file),
+`createMemoryDatabase(options)` (a new in-memory database) and `openDatabase(path, options)` (an
+existing file), and the same async database/session/transaction/prepared/cursor lifecycle:
 
 ```ts
 import { createDatabase } from "jed-ts"; // "jed-ts/browser" in a browser bundle
 
-const db = await createDatabase({ path: "app.jed" });
+const db = await createDatabase("app.jed");
 try {
   await db.execute("CREATE TABLE items (id i64 PRIMARY KEY, title text)");
   await db.update(async (tx) => {
@@ -90,7 +91,7 @@ import { createDatabase, openDatabase } from "jed-ts/browser";
 
 const workerFactory = () =>
   new Worker(new URL("./database-worker.ts", import.meta.url), { type: "module" });
-const db = await createDatabase({ path: "app.jed", workerFactory });
+const db = await createDatabase("app.jed", { workerFactory });
 try {
   console.log(await db.get("SELECT add_one(41) AS answer")); // { answer: 42n }
 } finally {

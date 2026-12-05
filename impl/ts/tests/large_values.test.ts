@@ -97,7 +97,7 @@ test("external value through the default demand-paged file path, with reclamatio
   const path = join(dir, "large_values.jed");
   const big = fillerText(1500); // incompressible ≫ RECORD_MAX at ps 256 ⇒ a multi-page overflow chain
   try {
-    let db = createDatabase({ path, pageSize: 256, skipFsync: true });
+    let db = createDatabase(path, { pageSize: 256, skipFsync: true });
     db.execute("CREATE TABLE t (id i32 PRIMARY KEY, body text)");
     db.execute(`INSERT INTO t VALUES (1, '${big}')`);
     db.execute("INSERT INTO t VALUES (2, 'small')");

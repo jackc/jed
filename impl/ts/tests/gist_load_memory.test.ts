@@ -4,13 +4,20 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { attachFile, createDatabase, Database, EngineError, intValue } from "../src/lib.ts";
+import {
+  attachFile,
+  createDatabase,
+  createMemoryDatabase,
+  Database,
+  EngineError,
+  intValue,
+} from "../src/lib.ts";
 
 for (const mode of ["deserialize", "attach"]) {
   test(`GiST ${mode} begins with no pending writes`, () => {
     const dir = mkdtempSync(join(tmpdir(), "jed-gist-load-memory-"));
     const path = join(dir, "source.jed");
-    const source = createDatabase({ path, skipFsync: true, locking: "none" });
+    const source = createDatabase(path, { skipFsync: true, locking: "none" });
     let db: Database | undefined;
     try {
       const initial = source.session();
@@ -29,7 +36,7 @@ for (const mode of ["deserialize", "attach"]) {
       let name = "t";
       if (mode === "deserialize") db = Database.deserialize(image);
       else {
-        db = createDatabase();
+        db = createMemoryDatabase();
         db.attach("aux", attachFile(path, { locking: "none" }), false);
         name = "aux.t";
       }

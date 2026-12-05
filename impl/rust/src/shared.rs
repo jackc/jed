@@ -101,7 +101,7 @@ use crate::executor::{
     CachedInsert, CachedPlan, CollationInfo, Engine, Outcome, ScriptSummary, SessionOptions,
     SessionState, Snapshot, TxStatus,
 };
-use crate::file::{CreateOptions, DatabaseOptions, Locking, OpenOptions};
+use crate::file::{CreateOptions, DatabaseOptions, Locking, MemoryOptions, OpenOptions};
 use crate::privileges::{PrivilegeSet, Privileges};
 use crate::value::Value;
 use std::cell::RefCell;
@@ -329,6 +329,18 @@ fn not_encrypted() -> EngineError {
 }
 
 /// A credential for an in-memory database: `55000` — nothing is at rest (encryption.md §5).
+/// A create's page size: `0` is the default, and the result must be a legal page size (`0A000`
+/// otherwise, spec/design/api.md §2.1). Checked before either backing is built.
+fn create_page_size(page_size: u32) -> Result<u32> {
+    let page_size = if page_size == 0 {
+        crate::executor::DEFAULT_PAGE_SIZE
+    } else {
+        page_size
+    };
+    crate::format::check_page_size(page_size as usize, false)?;
+    Ok(page_size)
+}
+
 fn credential_without_file() -> EngineError {
     EngineError::new(
         SqlState::ObjectNotInPrerequisiteState,
@@ -3417,16 +3429,16 @@ impl Default for Database {
 
 impl Database {
     /// A fresh, empty in-memory shared core that serializes/splits at `page_size` (private —
-    /// [`Database::create`]'s in-memory branch, [`Database::default`], and the test helpers are its
+    /// [`Database::create_memory`], [`Database::default`], and the test helpers are its
     /// callers). The page-backed B-tree's fan-out tracks the page size (spec/fileformat/format.md),
     /// so an in-memory tree must be built at the size it will serialize to; that is why
-    /// [`CreateOptions::page_size`] is meaningful for the in-memory backing too.
+    /// [`MemoryOptions::page_size`] is meaningful for the in-memory backing too.
     fn in_memory(page_size: u32) -> Database {
         Self::in_memory_with(page_size, &crate::environment::Environment::default())
     }
 
-    /// [`in_memory`](Self::in_memory) over the environment `env` (the in-memory branch of
-    /// [`Database::create`] with `CreateOptions::environment`).
+    /// [`in_memory`](Self::in_memory) over the environment `env` ([`Database::create_memory`] with
+    /// `MemoryOptions::environment`).
     fn in_memory_with(page_size: u32, env: &crate::environment::Environment) -> Database {
         // B3 (bplus-reshape.md): an in-memory database is a `MemoryBlockStore` seeded with the
         // empty from-scratch image, read/written through the same pager + Packed path as a file.
@@ -4283,119 +4295,115 @@ impl Database {
         snap.rows_in_key_order(name)
     }
 
-    /// Create a **new** shared database — in-memory (`opts.path` is `None`) or file-backed
-    /// (`opts.path` is `Some`) — and return the host handle (spec/design/api.md §2.1). A file that
-    /// already exists is `58P02`; the page size (`0` → [`DEFAULT_PAGE_SIZE`](crate::executor::DEFAULT_PAGE_SIZE))
-    /// is locked into a file's meta at creation. The in-memory path cannot fail in substance (its
-    /// returned `Result` is always `Ok`) but shares the uniform `Result` signature — a caller
-    /// wanting an infallible in-memory handle wraps this (api.md §2.1.1).
-    pub fn create(opts: CreateOptions) -> Result<Database> {
-        let page_size = if opts.page_size == 0 {
-            crate::executor::DEFAULT_PAGE_SIZE
-        } else {
-            opts.page_size
-        };
-        // Checked before either backing: the in-memory image is built at this size too.
-        crate::format::check_page_size(page_size as usize, false)?;
-        // The handle's environment (environment.md), shared into every minted session. Captured
-        // before the `opts.path` move below.
-        let env = opts.environment.clone();
-        if opts.path.is_none() && opts.credential.is_some() {
-            return Err(credential_without_file());
+    /// Create a **new in-memory** shared database that never touches the filesystem and return
+    /// the host handle (spec/design/api.md §2.1). The page size (`0` →
+    /// [`DEFAULT_PAGE_SIZE`](crate::executor::DEFAULT_PAGE_SIZE)) fixes its tree fan-out and must
+    /// be a power of two in `[256, 65536]` (`0A000` otherwise); once the options are valid this
+    /// cannot fail. A caller wanting an infallible in-memory handle wraps it (api.md §2.1.1).
+    pub fn create_memory(opts: MemoryOptions) -> Result<Database> {
+        let page_size = create_page_size(opts.page_size)?;
+        let db = Database::in_memory_with(page_size, &opts.environment);
+        db.0.storage
+            .lock()
+            .expect("storage lock not poisoned")
+            .budget
+            .limit = opts.max_storage_bytes;
+        Ok(db)
+    }
+
+    /// Create a **new** single-file shared database at `path` and return the host handle
+    /// (spec/design/api.md §2.1). An empty path is `22023`; a path that already exists is
+    /// `58P02`. The page size (`0` → [`DEFAULT_PAGE_SIZE`](crate::executor::DEFAULT_PAGE_SIZE)) is
+    /// locked into the file's meta. `opts.open` configures the returned handle exactly as
+    /// [`open_with_options`](Database::open_with_options) would; `opts.open.read_only` is `22023`
+    /// (a database cannot be created read-only), and `opts.open.credential` creates the file
+    /// encrypted. Invalid options fail before anything is created.
+    pub fn create<P: AsRef<Path>>(path: P, opts: CreateOptions) -> Result<Database> {
+        let path = path.as_ref();
+        if path.as_os_str().is_empty() {
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                "database path must not be empty",
+            ));
         }
-        match opts.path {
-            Some(path) => {
-                let mut coordinator =
-                    FileCoordinator::create(&path, opts.locking, opts.file_lock_timeout_ms)?;
-                let canonical = coordinator
-                    .as_ref()
-                    .map_or(path.as_path(), FileCoordinator::path)
-                    .to_path_buf();
-                let canonical = canonical.as_path();
-                let mut engine = Engine::create_via(
-                    &crate::filehost::OsFileHost,
-                    canonical,
-                    DatabaseOptions {
-                        page_size,
-                        no_sync: opts.skip_fsync,
-                    },
-                    opts.credential
-                        .as_ref()
-                        .map(|credential| crate::file::Encryption {
-                            credential,
-                            kdf: opts.kdf,
-                            environment: &env,
-                        }),
-                )?;
-                engine.set_environment(env.clone());
-                if opts.scratch_encryption == crate::file::ScratchEncryption::On {
-                    engine.spill = engine
-                        .spill
-                        .take()
-                        .map(|host| crate::file::seal_scratch(host, true, &env));
-                }
-                let canonical = canonical.to_path_buf();
-                if coordinator.as_ref().is_some_and(FileCoordinator::serving) {
-                    // The creator took presence EX: it is the owner and serves, whatever its
-                    // ownership preference (README.md §6.1). The handle keeps the path claim
-                    // through its roles.
-                    let coordinator = coordinator.take().expect("service creation coordinates");
-                    let db = Database::from_engine_coordinated(engine, None);
-                    db.0.storage
-                        .lock()
-                        .expect("storage lock not poisoned")
-                        .budget
-                        .limit = opts.max_storage_bytes;
-                    let open_opts = OpenOptions {
-                        skip_fsync: opts.skip_fsync,
-                        synchronous: opts.synchronous,
-                        flush_interval_ms: opts.flush_interval_ms,
-                        locking: Locking::Auto,
-                        file_lock_timeout_ms: opts.file_lock_timeout_ms,
-                        environment: env,
-                        max_storage_bytes: opts.max_storage_bytes,
-                        idle_in_transaction_timeout_ms: opts.idle_in_transaction_timeout_ms,
-                        yield_grace_ms: opts.yield_grace_ms,
-                        shutdown_grace_ms: opts.shutdown_grace_ms,
-                        idle_session_timeout_ms: opts.idle_session_timeout_ms,
-                        max_connections: opts.max_connections,
-                        ownership: opts.ownership,
-                        scratch_encryption: opts.scratch_encryption,
-                        // A creator that later yields reconnects as a page client with it.
-                        credential: opts.credential.clone(),
-                        ..OpenOptions::default()
-                    };
-                    return start_service_owner(
-                        db,
-                        &canonical,
-                        coordinator,
-                        open_opts,
-                        os_service_hosts(),
-                    );
-                }
-                let db = Database::from_engine_coordinated(engine, coordinator);
-                {
-                    let mut storage = db.0.storage.lock().expect("storage lock not poisoned");
-                    storage.budget.limit = opts.max_storage_bytes;
-                    storage.set_synchronous(
-                        opts.synchronous == crate::file::Synchronous::Off,
-                        opts.flush_interval_ms,
-                        &db.0.env,
-                    );
-                }
-                Ok(db)
-            }
-            // in-memory never fsyncs; skip_fsync is a no-op
-            None => {
-                let db = Database::in_memory_with(page_size, &env);
-                db.0.storage
-                    .lock()
-                    .expect("storage lock not poisoned")
-                    .budget
-                    .limit = opts.max_storage_bytes;
-                Ok(db)
-            }
+        let CreateOptions {
+            page_size,
+            kdf,
+            open,
+        } = opts;
+        if open.read_only {
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                "a database cannot be created read-only",
+            ));
         }
+        let page_size = create_page_size(page_size)?;
+        // Locking support is a file check, after the option checks (api.md §2.1 check order).
+        let locking = crate::coordinator::resolve_mode(open.locking)?;
+        // The handle's environment (environment.md), shared into every minted session.
+        let env = open.environment.clone();
+        let mut coordinator = FileCoordinator::create(path, locking, open.file_lock_timeout_ms)?;
+        let canonical = coordinator
+            .as_ref()
+            .map_or(path, FileCoordinator::path)
+            .to_path_buf();
+        let mut engine = Engine::create_via(
+            &crate::filehost::OsFileHost,
+            &canonical,
+            DatabaseOptions {
+                page_size,
+                no_sync: open.skip_fsync,
+            },
+            open.credential
+                .as_ref()
+                .map(|credential| crate::file::Encryption {
+                    credential,
+                    kdf,
+                    environment: &env,
+                }),
+            open.cache_bytes,
+        )?;
+        engine.set_environment(env.clone());
+        if open.scratch_encryption == crate::file::ScratchEncryption::On {
+            engine.spill = engine
+                .spill
+                .take()
+                .map(|host| crate::file::seal_scratch(host, true, &env));
+        }
+        // `0` means the default budget, as for open (api.md §2.1).
+        if open.work_mem != 0 {
+            engine.session.work_mem = open.work_mem;
+        }
+        if coordinator.as_ref().is_some_and(FileCoordinator::serving) {
+            // The creator took presence EX: it is the owner and serves, whatever its ownership
+            // preference (README.md §6.1). The handle keeps the path claim through its roles.
+            let coordinator = coordinator.take().expect("service creation coordinates");
+            let db = Database::from_engine_coordinated(engine, None);
+            db.0.storage
+                .lock()
+                .expect("storage lock not poisoned")
+                .budget
+                .limit = open.max_storage_bytes;
+            // A creator that later yields reconnects as a page client with these settings (its
+            // credential included).
+            let open_opts = OpenOptions {
+                locking: Locking::Auto,
+                environment: env,
+                ..open
+            };
+            return start_service_owner(db, &canonical, coordinator, open_opts, os_service_hosts());
+        }
+        let db = Database::from_engine_coordinated(engine, coordinator);
+        {
+            let mut storage = db.0.storage.lock().expect("storage lock not poisoned");
+            storage.budget.limit = open.max_storage_bytes;
+            storage.set_synchronous(
+                open.synchronous == crate::file::Synchronous::Off,
+                open.flush_interval_ms,
+                &db.0.env,
+            );
+        }
+        Ok(db)
     }
 
     /// Open an **existing** file-backed shared database at `path` with default open settings.
@@ -6444,6 +6452,78 @@ impl Database {
 }
 
 #[cfg(test)]
+mod create_options_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("jed-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn capacity(db: &Database) -> usize {
+        db.0.storage
+            .lock()
+            .expect("storage lock not poisoned")
+            .paging
+            .capacity()
+    }
+
+    /// A file create configures its handle from `open` exactly as an open does
+    /// (spec/design/api.md §2.1): the cache budget and `work_mem` reach the created handle.
+    #[test]
+    fn create_honours_open_cache_bytes_and_work_mem() {
+        for locking in [Locking::None, Locking::Auto] {
+            let path = tmp(&format!("create_cache_{locking:?}.jed"));
+            let open = OpenOptions {
+                cache_bytes: 4 * 1024,
+                work_mem: 1 << 20,
+                skip_fsync: true,
+                locking,
+                ..OpenOptions::default()
+            };
+            let db = Database::create(
+                &path,
+                CreateOptions {
+                    page_size: 1024,
+                    open: open.clone(),
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(capacity(&db), 4 * 1024, "{locking:?}");
+            let created_work_mem = db.session(SessionOptions::default()).work_mem();
+            db.close().unwrap();
+
+            // The same settings on an open give the same handle.
+            let reopened = Database::open_with_options(&path, open).unwrap();
+            assert_eq!(capacity(&reopened), 4 * 1024, "{locking:?}");
+            let opened_work_mem = reopened.session(SessionOptions::default()).work_mem();
+            assert_eq!(created_work_mem, opened_work_mem, "{locking:?}");
+            reopened.close().unwrap();
+
+            // The default budget when unset.
+            let _ = std::fs::remove_file(&path);
+            let db = Database::create(
+                &path,
+                CreateOptions {
+                    open: OpenOptions {
+                        skip_fsync: true,
+                        locking,
+                        ..OpenOptions::default()
+                    },
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(capacity(&db), crate::paging::DEFAULT_CACHE_BYTES);
+            db.close().unwrap();
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg(test)]
 mod compress_memo_tests {
     use super::*;
 
@@ -6453,7 +6533,7 @@ mod compress_memo_tests {
     fn the_publish_drops_the_committed_transactions_memo() {
         let large = "INSERT INTO t SELECT g, repeat(CAST(g AS text) || 'ab', 50000) \
                      FROM generate_series(1, 3) g";
-        let db = Database::create(CreateOptions::default()).unwrap();
+        let db = Database::create_memory(MemoryOptions::default()).unwrap();
         let mut s = db.session(SessionOptions::default());
         s.execute("CREATE TABLE t (id bigint PRIMARY KEY, body text)", &[])
             .unwrap();
@@ -6502,7 +6582,7 @@ mod cancel_internal_tests {
     /// surface-during-iteration contract S4 adds; the cancel-threads-through-the-meter proof is unchanged.)
     #[test]
     fn cancel_mid_scan_aborts_via_meter() {
-        let mut db = Database::create(CreateOptions::default()).unwrap();
+        let mut db = Database::create_memory(MemoryOptions::default()).unwrap();
         db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
             .unwrap();
         for i in 1..=20 {
@@ -6569,7 +6649,7 @@ mod temp_reclaim_internal_tests {
     /// compaction on the (single) main storage domain — a white-box reach into the private core (the
     /// analogue of the Go test's `db.core.storage`; the main domain is reconstruct-on-open by default).
     fn churn_in_memory(reclaim: bool, rounds: usize) -> (u32, Database) {
-        let db = Database::create(CreateOptions {
+        let db = Database::create_memory(MemoryOptions {
             page_size: 256,
             ..Default::default()
         })
@@ -6633,7 +6713,7 @@ mod temp_reclaim_internal_tests {
 
     #[test]
     fn compaction_defers_while_older_reader_pinned() {
-        let db = Database::create(CreateOptions {
+        let db = Database::create_memory(MemoryOptions {
             page_size: 256,
             ..Default::default()
         })
@@ -6734,12 +6814,17 @@ mod temp_reclaim_internal_tests {
         let path =
             std::env::temp_dir().join(format!("jed_reclaim_trigger_{}.jed", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let db = Database::create(CreateOptions {
-            path: Some(path.clone()),
-            skip_fsync: true,
-            page_size: 256,
-            ..Default::default()
-        })
+        let db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: 256,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap();
         let mut sess = db.session(SessionOptions::default());
         sess.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, pad text)", &[])
@@ -6782,7 +6867,7 @@ mod temp_reclaim_internal_tests {
 
     #[test]
     fn reclaim_trigger_in_memory_commits_do_not_walk_every_time() {
-        let db = Database::create(CreateOptions {
+        let db = Database::create_memory(MemoryOptions {
             page_size: 256,
             ..Default::default()
         })
@@ -6793,7 +6878,7 @@ mod temp_reclaim_internal_tests {
 
     #[test]
     fn session_local_temp_runs_through_blockstore() {
-        let db = Database::create(CreateOptions {
+        let db = Database::create_memory(MemoryOptions {
             page_size: 256,
             ..Default::default()
         })
@@ -6846,7 +6931,7 @@ mod temp_reclaim_internal_tests {
     fn multi_leaf_temp_past_page_budget_aborts_54p03() {
         // ~20 pages of budget: a single leaf (≤ ~240 record bytes) is far under it, so a record-byte
         // measure would never abort; the page footprint crosses it as the tree grows past ~20 pages.
-        let db = Database::create(CreateOptions {
+        let db = Database::create_memory(MemoryOptions {
             page_size: 256,
             ..Default::default()
         })
@@ -6945,7 +7030,7 @@ mod temp_reclaim_internal_tests {
 
     #[test]
     fn create_table_as_binds_parameters() {
-        let db = Database::create(CreateOptions::default()).unwrap();
+        let db = Database::create_memory(MemoryOptions::default()).unwrap();
         let mut sess = db.session(SessionOptions::default());
         sess.query_outcome("CREATE TABLE src (id i32 PRIMARY KEY, name text)", &[])
             .unwrap();
@@ -7027,7 +7112,7 @@ mod temp_reclaim_internal_tests {
 
     #[test]
     fn temp_on_commit_host_transaction() {
-        let db = Database::create(CreateOptions::default()).unwrap();
+        let db = Database::create_memory(MemoryOptions::default()).unwrap();
         let mut sess = db.session(SessionOptions::default());
         sess.query_outcome(
             "CREATE TEMP TABLE d (id i32 PRIMARY KEY) ON COMMIT DELETE ROWS",
@@ -7134,7 +7219,7 @@ mod temp_reclaim_internal_tests {
         // their commit empties the table; compaction reclaims the freed pages, so many autocommit inserts
         // never reach the ceiling the same inserts into an ordinary temp table cross
         // (multi_leaf_temp_past_page_budget_aborts_54p03).
-        let db = Database::create(CreateOptions {
+        let db = Database::create_memory(MemoryOptions {
             page_size: 256,
             ..Default::default()
         })
@@ -7172,11 +7257,7 @@ mod rejected_client_commit_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.jed");
-        let owner = Database::create(CreateOptions {
-            path: Some(path.clone()),
-            ..CreateOptions::default()
-        })
-        .unwrap();
+        let owner = Database::create(path.clone(), CreateOptions::default()).unwrap();
         owner
             .execute("CREATE TABLE t (id i64 PRIMARY KEY, v text)", &[])
             .unwrap();
@@ -7269,11 +7350,7 @@ mod rejected_client_commit_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.jed");
-        let owner = Database::create(CreateOptions {
-            path: Some(path.clone()),
-            ..CreateOptions::default()
-        })
-        .unwrap();
+        let owner = Database::create(path.clone(), CreateOptions::default()).unwrap();
         owner
             .execute("CREATE TABLE t (id i64 PRIMARY KEY, v text)", &[])
             .unwrap();
@@ -7343,11 +7420,7 @@ mod rejected_client_commit_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("db.jed");
-        let owner = Database::create(CreateOptions {
-            path: Some(path.clone()),
-            ..CreateOptions::default()
-        })
-        .unwrap();
+        let owner = Database::create(path.clone(), CreateOptions::default()).unwrap();
         owner
             .execute("CREATE TABLE t (id i64 PRIMARY KEY, v text)", &[])
             .unwrap();
@@ -7507,9 +7580,9 @@ mod residency_flip_tests {
 
     #[test]
     fn in_memory_table_joins_residency_flip() {
-        let mut db = Database::create(CreateOptions {
+        let mut db = Database::create_memory(MemoryOptions {
             page_size: 256,
-            ..CreateOptions::default()
+            ..Default::default()
         })
         .unwrap();
         run(&mut db);
@@ -7520,11 +7593,13 @@ mod residency_flip_tests {
         let path =
             std::env::temp_dir().join(format!("{}-jed_residency_flip.jed", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let mut db = Database::create(CreateOptions {
-            path: Some(path.clone()),
-            page_size: 256,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: 256,
+                ..Default::default()
+            },
+        )
         .unwrap();
         run(&mut db);
         db.close().unwrap();
@@ -7570,12 +7645,17 @@ mod reclaim_watermark_tests {
     fn incr_reclaim_reader_holds_only_newer_generations() {
         let path = std::env::temp_dir().join(format!("jed_incr_reader_{}.jed", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let db = Database::create(CreateOptions {
-            path: Some(path.clone()),
-            page_size: 256,
-            skip_fsync: true,
-            ..Default::default()
-        })
+        let db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: 256,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap();
         let exec = |sql: &str| {
             db.session(SessionOptions::default())
@@ -7657,12 +7737,17 @@ mod reclaim_watermark_tests {
         ));
         let _ = std::fs::remove_file(&path);
         {
-            let mut db = Database::create(CreateOptions {
-                path: Some(path.clone()),
-                page_size: 256,
-                skip_fsync: true,
-                ..Default::default()
-            })
+            let mut db = Database::create(
+                &path,
+                CreateOptions {
+                    page_size: 256,
+                    open: OpenOptions {
+                        skip_fsync: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
             .unwrap();
             db.query_outcome("CREATE TABLE t (id i64 PRIMARY KEY)", &[])
                 .unwrap();
@@ -7829,12 +7914,17 @@ mod multi_root_failure_tests {
             std::env::temp_dir().join(format!("jed_multi_root_failure_{}.jed", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));
-        let db = Database::create(CreateOptions {
-            path: Some(path.clone()),
-            page_size: 256,
-            skip_fsync: true,
-            ..Default::default()
-        })
+        let db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: 256,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap();
         db.attach("a", AttachSource::memory(), false).unwrap();
         let mut s = db.session(SessionOptions::default());
@@ -7882,7 +7972,7 @@ mod multi_root_failure_tests {
 
     #[test]
     fn failed_later_attachment_leaves_earlier_attachment_intact() {
-        let db = Database::create(CreateOptions {
+        let db = Database::create_memory(MemoryOptions {
             page_size: 256,
             ..Default::default()
         })
@@ -7971,7 +8061,7 @@ mod temp_spill_internal_tests {
     ];
 
     fn spill_db(dir: &std::path::Path) -> Database {
-        let db = Database::create(CreateOptions {
+        let db = Database::create_memory(MemoryOptions {
             page_size: 256,
             ..Default::default()
         })
@@ -8037,7 +8127,7 @@ mod temp_spill_internal_tests {
     #[test]
     fn spill_needs_a_spill_target() {
         // An in-memory database has no spill directory, so temp stays resident past temp_buffers.
-        let db = Database::create(CreateOptions {
+        let db = Database::create_memory(MemoryOptions {
             page_size: 256,
             ..Default::default()
         })

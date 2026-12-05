@@ -1888,11 +1888,16 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        let db = crate::Database::create(crate::CreateOptions {
-            path: Some(path.clone()),
-            skip_fsync: true,
-            ..Default::default()
-        })
+        let db = crate::Database::create(
+            &path,
+            crate::CreateOptions {
+                open: crate::OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap();
         let mut session = db.session(crate::SessionOptions::default());
         session
@@ -2013,11 +2018,16 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        let db = crate::Database::create(crate::CreateOptions {
-            path: Some(path.clone()),
-            skip_fsync: true,
-            ..Default::default()
-        })
+        let db = crate::Database::create(
+            &path,
+            crate::CreateOptions {
+                open: crate::OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap();
         let mut session = db.session(crate::SessionOptions::default());
         session

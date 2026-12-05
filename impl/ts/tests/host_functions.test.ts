@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import {
   createDatabase,
+  createMemoryDatabase,
   type Database,
   EngineError,
   Environment,
@@ -57,7 +58,7 @@ function regWith(...specs: HostFunctionSpec[]): Environment {
 }
 
 function dbExt(environment: Environment, stmts: string[] = []): Session {
-  const s = createDatabase({ environment }).session();
+  const s = createMemoryDatabase({ environment }).session();
   for (const stmt of stmts) s.execute(stmt);
   return s;
 }
@@ -293,7 +294,7 @@ test("declared cost is charged per call", () => {
 
 test("declared cost gates the max_cost ceiling", () => {
   // A declared weight above the ceiling aborts 54P01 before the kernel runs (guard after charge).
-  const s = createDatabase({
+  const s = createMemoryDatabase({
     environment: regWith({
       name: "host_heavy",
       argTypes: [],
@@ -357,7 +358,7 @@ test("no extensions is unaffected", () => {
     "42883",
   );
   // A handle opened with no environment option (a fresh empty one) behaves the same.
-  const s2 = createDatabase({}).session();
+  const s2 = createMemoryDatabase().session();
   assert.equal(
     errCodeOf(() => queryOutcome(s2, "SELECT host_add(1, 2)")),
     "42883",
@@ -399,7 +400,7 @@ function tmpFile(name: string): string {
 }
 
 function createFile(path: string, reg: Environment, stmts: string[]): void {
-  const db = createDatabase({ path, skipFsync: true, environment: reg });
+  const db = createDatabase(path, { skipFsync: true, environment: reg });
   for (const s of stmts) db.execute(s);
   db.close();
 }

@@ -240,24 +240,9 @@ field CommitEvent.SchemaChanged bool
 field CommitEvent.Tables []string
 field CommitEvent.TablesKnown bool
 field CommitEvent.Txid uint64
-field CreateOptions.Credential *Credential
-field CreateOptions.Environment *Environment
-field CreateOptions.FileLockTimeout *time.Duration
-field CreateOptions.FlushInterval *time.Duration
-field CreateOptions.IdleInTransactionTimeout *time.Duration
-field CreateOptions.IdleSessionTimeout *time.Duration
 field CreateOptions.KDF Argon2Params
-field CreateOptions.Locking Locking
-field CreateOptions.MaxConnections int
-field CreateOptions.MaxStorageBytes int64
-field CreateOptions.Ownership Ownership
+field CreateOptions.Open OpenOptions
 field CreateOptions.PageSize uint32
-field CreateOptions.Path string
-field CreateOptions.ScratchEncryption ScratchEncryption
-field CreateOptions.ShutdownGrace *time.Duration
-field CreateOptions.SkipFsync bool
-field CreateOptions.Synchronous Synchronous
-field CreateOptions.YieldGrace *time.Duration
 field DeserializeOptions.Environment *Environment
 field DeserializeOptions.MaxStorageBytes int64
 field EngineError.ColumnName string
@@ -297,6 +282,9 @@ field JSONNode.Kind JSONNodeKind
 field JSONNode.Num Decimal
 field JSONNode.Obj []JSONMember
 field JSONNode.S string
+field MemoryOptions.Environment *Environment
+field MemoryOptions.MaxStorageBytes int64
+field MemoryOptions.PageSize uint32
 field Null.Val T
 field Null.Valid bool
 field OpenOptions.CacheBytes int
@@ -349,7 +337,8 @@ func AttachMemory() AttachSource
 func BoolValue(bool) Value
 func ByteaValue([]byte) Value
 func CompositeValue([]Value) Value
-func Create(CreateOptions) (*Database, error)
+func Create(string, CreateOptions) (*Database, error)
+func CreateMemory(MemoryOptions) (*Database, error)
 func DateValue(int32) Value
 func DecimalValue(Decimal) Value
 func DefaultArgon2Params() Argon2Params
@@ -602,6 +591,7 @@ type JSONNode struct
 type JSONNodeKind int
 type Locking uint8
 type ManualClock struct
+type MemoryOptions struct
 type Null[T any] struct
 type OpenOptions struct
 type Ownership uint8

@@ -26,7 +26,7 @@ const compactProbe = "SELECT id, length(pad), n FROM t WHERE n = 3 ORDER BY id"
 // createCompactFile creates a file database at path with the test page size and fsync off.
 func createCompactFile(t *testing.T, path string) *Database {
 	t.Helper()
-	db, err := Create(CreateOptions{Path: path, PageSize: compactPage, SkipFsync: true})
+	db, err := Create(path, CreateOptions{PageSize: compactPage, Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatalf("create %s: %v", path, err)
 	}
@@ -191,7 +191,7 @@ func unstamped(body []byte) []byte {
 
 func TestInMemoryCompactionLowersStorageBytes(t *testing.T) {
 	t.Parallel()
-	db, err := Create(CreateOptions{PageSize: compactPage})
+	db, err := CreateMemory(MemoryOptions{PageSize: compactPage})
 	if err != nil {
 		t.Fatal(err)
 	}

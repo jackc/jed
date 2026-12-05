@@ -11,7 +11,10 @@
 //! Mirrored by impl/go/collation_host_test.go and impl/ts/tests/collation_host.test.ts.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Environment, OpenOptions, Outcome, Session, SessionOptions};
+use jed::{
+    CreateOptions, Database, Environment, MemoryOptions, OpenOptions, Outcome, Session,
+    SessionOptions,
+};
 
 use std::path::{Path, PathBuf};
 
@@ -66,7 +69,7 @@ fn loaded_collations_is_the_real_set() {
     // production bundle, the real version-pinned set (`es`, `unicode`), ascending by name, no
     // `is_default` (an engine property, not a per-db one). `C` is built in and never listed. The pin
     // is UCA/UCD 17.0.0 (spec/collation/17.0.0).
-    let db = Database::create(CreateOptions {
+    let db = Database::create_memory(MemoryOptions {
         environment: unicode_env(),
         ..Default::default()
     })
@@ -90,7 +93,7 @@ fn loaded_collation_used_in_an_expression() {
     // `COLLATE "unicode"` resolves from the engine's loaded set with no import: 'ä' < 'z' is true
     // under the root (ä sorts near a), the opposite of the C byte order where it is false. A transient
     // query COLLATE does not make the database REFERENCE the collation, so db.collations() stays empty.
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: unicode_env(),
         ..Default::default()
     })
@@ -107,7 +110,7 @@ fn loaded_collation_used_in_an_expression() {
 fn es_orders_enye_as_a_distinct_letter() {
     // The `es` tailoring (&N<ñ<<<Ñ) makes ñ a distinct PRIMARY letter after n: 'nz' < 'ña' (n < ñ),
     // whereas under the untailored root ñ is n+accent so 'ña' < 'nz'. The Spanish-collation headline.
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: unicode_env(),
         ..Default::default()
     })
@@ -126,7 +129,7 @@ fn es_orders_enye_as_a_distinct_letter() {
 #[test]
 fn unknown_collation_is_42704() {
     // A collation neither loaded nor referenced is 42704 (the loaded-set fallback must not mask it).
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: unicode_env(),
         ..Default::default()
     })
@@ -145,7 +148,7 @@ fn per_column_collation_orders_implicitly_and_is_referenced() {
     // A column declared `COLLATE "unicode"` (loaded, no import) sorts by that collation with no
     // explicit COLLATE on the query — unicode puts ä next to a. Because the SCHEMA now references
     // unicode, db.collations() (the per-file view) lists exactly it.
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: unicode_env(),
         ..Default::default()
     })
@@ -180,7 +183,7 @@ fn per_column_collation_orders_implicitly_and_is_referenced() {
 fn implicit_conflict_is_42p22() {
     // Two columns with DIFFERENT implicit (loaded) collations compared with no explicit COLLATE →
     // 42P22 (PG-matching). C counts as a distinct implicit collation, so unicode vs C also conflicts.
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: unicode_env(),
         ..Default::default()
     })
@@ -217,7 +220,7 @@ fn implicit_conflict_is_42p22() {
 
 #[test]
 fn non_text_collate_is_42804_unknown_name_42704() {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: unicode_env(),
         ..Default::default()
     })
@@ -243,7 +246,7 @@ fn non_text_collate_is_42804_unknown_name_42704() {
 fn default_collation_inherited_by_unannotated_column() {
     // set_default_collation moves the per-database default to a LOADED collation (no import); an
     // un-annotated text column created AFTER inherits it (frozen), one created BEFORE keeps C.
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: unicode_env(),
         ..Default::default()
     })
@@ -278,7 +281,7 @@ fn default_collation_inherited_by_unannotated_column() {
 
 #[test]
 fn set_default_unknown_is_42704() {
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: unicode_env(),
         ..Default::default()
     })
@@ -295,7 +298,7 @@ fn set_default_unknown_is_42704() {
 fn collation_host_ops_rejected_in_read_only_or_failed_block() {
     // A host collation op inside an open block follows the block's statement rules: a READ ONLY
     // block is 25006 and an aborted block is 25P02, never a success that COMMIT then discards.
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: unicode_env(),
         ..Default::default()
     })
@@ -326,7 +329,7 @@ fn collated_primary_key_is_stored_in_collation_order() {
     // A collated text PRIMARY KEY's storage key is the UCA sort key (encoding.md §2.12), so the B-tree
     // physically iterates in COLLATION order. unicode (loaded, no import): a < A < b < Z; C bytes:
     // A < Z < a < b. A no-ORDER-BY single-table scan returns jed's stored (key) order.
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: unicode_env(),
         ..Default::default()
     })
@@ -357,7 +360,7 @@ fn collated_primary_key_is_stored_in_collation_order() {
 fn collated_unique_dedups_by_byte_identity() {
     // A collated UNIQUE key dedups by byte-identity (a deterministic collation: 'a' and 'A' are
     // DISTINCT, both admitted — collation.md §7), like a C unique key; only a byte-duplicate violates.
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: unicode_env(),
         ..Default::default()
     })
@@ -391,13 +394,18 @@ fn reference_only_file_round_trip() {
     // host must have loaded one providing it BEFORE open — collation.md §4/§9).
     let path = tmp("collation_refonly_roundtrip.jed");
     let _ = std::fs::remove_file(&path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        page_size: 256,
-        environment: unicode_env(),
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 256,
+            open: OpenOptions {
+                skip_fsync: true,
+                environment: unicode_env(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     db.set_default_collation("unicode").unwrap(); // loaded — no import
@@ -462,13 +470,18 @@ fn text_array_collation_inherits_default_and_round_trips() {
     // entry's has_collation bit + name), and a write after reopen keys under the same collation.
     let path = tmp("text_array_collation.jed");
     remove_db(&path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        skip_fsync: true,
-        page_size: 256,
-        environment: unicode_env(),
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 256,
+            open: OpenOptions {
+                skip_fsync: true,
+                environment: unicode_env(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     db.set_default_collation("unicode").unwrap();
@@ -515,7 +528,7 @@ fn text_array_collation_conflict_is_raised_at_plan_time() {
     // A deliberate PG divergence (collation.md §15): PostgreSQL raises 42P22 for `a = c` over two
     // differently-collated text[] values only once its element texteq runs, so an empty table (or
     // arrays of different lengths) succeeds there; jed derives the conflict when the query is planned.
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: unicode_env(),
         ..Default::default()
     })

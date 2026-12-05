@@ -7,7 +7,7 @@
 //! `type '(…)'` (S6).
 
 use jed::types::Type;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
@@ -38,7 +38,7 @@ fn query(db: &mut Session, sql: &str) -> Vec<Vec<String>> {
 
 #[test]
 fn create_type_registers_fields() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(
@@ -59,7 +59,7 @@ fn create_type_registers_fields() {
 
 #[test]
 fn drop_type_removes_it() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE addr AS (a i32)");
@@ -71,7 +71,7 @@ fn drop_type_removes_it() {
 /// `ROW(ROW(…),…)` constructor's PostgreSQL-checked surface is dml/composite_row_assign.test).
 #[test]
 fn nested_composite_value_roundtrip() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE point AS (x i32, y i32)");
@@ -95,7 +95,7 @@ fn nested_composite_value_roundtrip() {
 /// Composite values survive a serialize → load round-trip (the v9 recursive value codec).
 #[test]
 fn composite_values_persist_through_image() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
@@ -119,7 +119,7 @@ fn composite_values_persist_through_image() {
 /// parenthesized column, a `ROW(…)` literal, and chains through a nested composite.
 #[test]
 fn field_access_selects_field() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
@@ -144,7 +144,7 @@ fn field_access_selects_field() {
 /// FALSE; else UNKNOWN if any field is UNKNOWN; else TRUE.
 #[test]
 fn composite_equality_3vl() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE rec AS (a i32, b i32)");
@@ -174,7 +174,7 @@ fn composite_equality_3vl() {
 /// `ORDER BY` over the composite column sorts lexicographically.
 #[test]
 fn composite_column_compare_and_order() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
@@ -204,7 +204,7 @@ fn composite_column_compare_and_order() {
 /// non-null values) and `IS NOT NULL` = TRUE.
 #[test]
 fn composite_is_null_non_recursive() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE point AS (x i32, y i32)");
@@ -231,7 +231,7 @@ fn composite_is_null_non_recursive() {
 
 #[test]
 fn nested_type_self_or_forward_reference_is_42704() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // Forward reference (point not yet defined) — and self-reference — are unknown types.
@@ -243,7 +243,7 @@ fn nested_type_self_or_forward_reference_is_42704() {
 /// serialize → load, byte-backed by the v9 catalog type-definition section.
 #[test]
 fn types_persist_through_image() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(
@@ -283,7 +283,7 @@ fn types_persist_through_image() {
 /// `CREATE TYPE t AS (xs i32[])` registers an array-typed field.
 #[test]
 fn create_type_with_array_field_registers() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE poly AS (name text, pts i32[])");
@@ -300,7 +300,7 @@ fn create_type_with_array_field_registers() {
 /// entry + the recursive value codec); the in-memory type is rebuilt as an array.
 #[test]
 fn composite_with_array_field_image_roundtrip() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE poly AS (name text, pts i32[])");
@@ -329,7 +329,7 @@ fn composite_with_array_field_image_roundtrip() {
 /// catalog field carries element code 14 + name, the value codec nests array-over-composite.
 #[test]
 fn composite_with_array_of_composite_field() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
@@ -356,7 +356,7 @@ fn composite_with_array_of_composite_field() {
 /// dependency check looks through the array level (spec/design/array.md §12).
 #[test]
 fn drop_type_blocked_by_array_field_dependent() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
@@ -370,7 +370,7 @@ fn drop_type_blocked_by_array_field_dependent() {
 /// `DROP TYPE addr` is blocked while a *table column* is `addr[]` too (the same look-through).
 #[test]
 fn drop_type_blocked_by_array_column_dependent() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");
@@ -382,7 +382,7 @@ fn drop_type_blocked_by_array_column_dependent() {
 /// array column's (spec/design/array.md §13); `decimal(10,2)[]` is the element typmod.
 #[test]
 fn array_field_type_modifier_is_0a000() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(err(&mut db, "CREATE TYPE t AS (xs i32(5)[])"), "0A000");
@@ -392,7 +392,7 @@ fn array_field_type_modifier_is_0a000() {
 /// An unknown element type in an array field is 42704.
 #[test]
 fn array_field_unknown_element_is_42704() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(err(&mut db, "CREATE TYPE t AS (xs nope[])"), "42704");

@@ -7,7 +7,7 @@
 //! impl/go/zone_shift_range_test.go and impl/ts/tests/zone_shift_range.test.ts.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 // i64::MAX µs is 294247-01-10 04:00:54.775807 UTC; i64::MIN µs is 290309-12-21 19:59:05.224192 BC.
 // Each seeded value sits within a few hours of an end. Session zones use the POSIX fixed-offset
@@ -21,7 +21,7 @@ const TZ_LO: &str = "290309-12-22 00:00:00+00 BC"; // − 5h overflows
 
 /// `t(id i32 pk, ts timestamp, tz timestamptz, d date)` with the near-range rows, session zone UTC.
 fn seeded() -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for sql in [

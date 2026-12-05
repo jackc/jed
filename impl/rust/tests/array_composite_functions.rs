@@ -6,7 +6,7 @@
 //! and (b) finer assertions on the composite-specific NULL rules. Every expected value is pinned
 //! against PostgreSQL 18.
 
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
@@ -48,7 +48,7 @@ fn col(db: &mut Session, sql: &str) -> Vec<String> {
 }
 
 fn addr_db() -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE addr AS (street text, zip i32)");

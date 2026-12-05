@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createDatabase, Environment, ManualClock, type Session } from "../src/lib.ts";
+import { createMemoryDatabase, Environment, ManualClock, type Session } from "../src/lib.ts";
 import { query } from "./util.ts";
 
 // 2024-07-15 23:30:00 UTC — half an hour before a UTC midnight, so a UTC+2 session zone is
@@ -18,7 +18,7 @@ const NEAR_MIDNIGHT_UTC = 1721086200000000n;
 // clockDB opens a session over a database whose environment reads `clock`, then runs stmts.
 function clockDB(clock: ManualClock, stmts: string[]): Session {
   const env = Environment.builder().clockSource(clock).build();
-  const db = createDatabase({ environment: env }).session();
+  const db = createMemoryDatabase({ environment: env }).session();
   for (const s of stmts) db.execute(s);
   return db;
 }

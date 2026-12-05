@@ -1,10 +1,10 @@
 import { readFileSync } from "node:fs";
-import { createDatabase } from "../../impl/ts/src/file.ts";
+import { createMemoryDatabase } from "../../impl/ts/src/file.ts";
 import { nullValue, render, intValue } from "../../impl/ts/src/value.ts";
 
 const cycles = Number(process.env.JOIN_CYCLES ?? 1),
   warmCycles = Number(process.env.JOIN_WARM_CYCLES ?? 1);
-const db = createDatabase();
+const db = createMemoryDatabase();
 const session = db.session();
 let repetitions = 0,
   validation = 0;

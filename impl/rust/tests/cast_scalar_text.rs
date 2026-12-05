@@ -6,10 +6,10 @@
 //! `$1::text` parameter declaration. Mirrors impl/go/cast_scalar_text_test.go.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn db() -> Session {
-    Database::create(CreateOptions::default())
+    Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default())
 }

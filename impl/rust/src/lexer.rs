@@ -870,10 +870,10 @@ mod text_encoding_tests {
     //! message (spec/design/types.md §11), the same report the Go core gives for the same bytes.
 
     use super::*;
-    use crate::{CreateOptions, Database, Session, SessionOptions, Value};
+    use crate::{Database, MemoryOptions, Session, SessionOptions, Value};
 
     fn session() -> Session {
-        Database::create(CreateOptions::default())
+        Database::create_memory(MemoryOptions::default())
             .unwrap()
             .session(SessionOptions::default())
     }

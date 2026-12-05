@@ -35,9 +35,7 @@ function tmpDir(): string {
 // tests (a self-describing jed file another handle can attach). Returns the path.
 function makeFileDb(dir: string, name: string, pageSize: number, stmts: string[]): string {
   const path = join(dir, name);
-  const db = createDatabase(
-    pageSize === 0 ? { path, skipFsync: true } : { path, pageSize, skipFsync: true },
-  );
+  const db = createDatabase(path, { pageSize, skipFsync: true });
   const s = db.session();
   for (const sql of stmts) s.execute(sql);
   s.close();

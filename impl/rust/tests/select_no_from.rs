@@ -8,10 +8,10 @@
 //! `SELECT distinct` lookahead consequence — → 42703; an untyped $1 → 42P18).
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn db_with(stmts: &[&str]) -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for s in stmts {
@@ -49,7 +49,7 @@ fn err_code(db: &mut Session, sql: &str) -> String {
 
 #[test]
 fn literal_select_returns_one_row_costing_one_row_produced() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let out = db.query_outcome("SELECT 1", &[]).unwrap();
@@ -68,7 +68,7 @@ fn literal_select_returns_one_row_costing_one_row_produced() {
 
 #[test]
 fn constant_expression_select_folds_at_plan_time() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(query(&mut db, "SELECT 1 + 2"), vec![vec![Value::Int(3)]]);
@@ -78,7 +78,7 @@ fn constant_expression_select_folds_at_plan_time() {
 
 #[test]
 fn where_filters_the_virtual_row() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -96,7 +96,7 @@ fn where_filters_the_virtual_row() {
 
 #[test]
 fn aggregates_fold_the_single_group() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // The virtual row is the one input row of the whole-table group (aggregates.md §4).
@@ -118,7 +118,7 @@ fn aggregates_fold_the_single_group() {
 
 #[test]
 fn distinct_and_limit_apply_to_the_single_row() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -136,7 +136,7 @@ fn distinct_and_limit_apply_to_the_single_row() {
 
 #[test]
 fn set_operation_operands() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let mut got: Vec<i64> = query(&mut db, "SELECT 1 UNION SELECT 2")
@@ -192,7 +192,7 @@ fn insert_select_source() {
 
 #[test]
 fn star_with_no_tables_is_42601_with_pg_message() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let err = db.query_outcome("SELECT *", &[]).unwrap_err();
@@ -205,7 +205,7 @@ fn star_with_no_tables_is_42601_with_pg_message() {
 
 #[test]
 fn bare_columns_resolve_nothing() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(err_code(&mut db, "SELECT nope"), "42703");
@@ -220,7 +220,7 @@ fn bare_columns_resolve_nothing() {
 
 #[test]
 fn untyped_param_is_42p18_and_a_sibling_operand_types_it() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let err = db.query_outcome("SELECT $1", &[Value::Int(7)]).unwrap_err();

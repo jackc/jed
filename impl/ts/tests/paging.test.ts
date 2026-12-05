@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { close, create, EngineError, execute, loadEngine, open } from "../src/tooling.ts";
-import { createDatabase, residentLeaves } from "../src/file.ts";
+import { createMemoryDatabase, residentLeaves } from "../src/file.ts";
 import type { Engine } from "../src/executor.ts";
 import type { Value } from "../src/lib.ts";
 
@@ -192,7 +192,7 @@ test("page-size hardening: load rejects an oversized page_size", () => {
 // An invalid page size is 0A000 for an in-memory createDatabase too (api.md §2.1): the in-memory
 // image is built at the page size, so createDatabase checks it before choosing a backing. A
 // non-integer is not a power of two (it used to reach the image builder and read back as XX001).
-test("in-memory createDatabase rejects an invalid page size", () => {
+test("createMemoryDatabase rejects an invalid page size", () => {
   for (const [pageSize, cause] of [
     [1000, "power of two"],
     [128, "too small"],
@@ -202,7 +202,7 @@ test("in-memory createDatabase rejects an invalid page size", () => {
     let code = "";
     let message = "";
     try {
-      createDatabase({ pageSize }).close();
+      createMemoryDatabase({ pageSize }).close();
     } catch (e) {
       if (e instanceof EngineError) {
         code = e.code();

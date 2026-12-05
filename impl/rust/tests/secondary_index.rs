@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, OpenOptions, Outcome, Session, SessionOptions};
+use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, Outcome, Session, SessionOptions};
 
 fn tmp(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
@@ -48,7 +48,7 @@ fn err_code(db: &mut Session, sql: &str) -> String {
 /// The 20-row fixture the planner/cost tests run against: `v = i % 5` gives 4 rows per
 /// value, so an equality admits 4 of 20.
 fn db20() -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32, w i32)");
@@ -73,7 +73,7 @@ fn db20() -> Session {
 /// catalog holds indexes in ascending name byte order.
 #[test]
 fn auto_naming_matches_postgres() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE T (A i32 PRIMARY KEY, B i32)");
@@ -115,7 +115,7 @@ fn auto_naming_matches_postgres() {
 /// tables; DROP mismatches are 42704/42809.
 #[test]
 fn ddl_errors_match_postgres() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (a i32 PRIMARY KEY, s f64)");
@@ -250,12 +250,17 @@ fn index_ddl_is_transactional() {
 fn file_backed_paged_reopen_uses_the_index() {
     let path = tmp("secondary_index_paged.jed");
     let _ = std::fs::remove_file(&path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        page_size: 256,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 256,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32, w i32)");

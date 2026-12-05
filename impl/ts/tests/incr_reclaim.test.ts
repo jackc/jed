@@ -32,7 +32,7 @@ function storageOf(db: Database): Engine {
 test("a pinned reader holds back only the newer free-list generations", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-incr-"));
   try {
-    const db = createDatabase({ path: join(dir, "incr.jed"), pageSize: 256, skipFsync: true });
+    const db = createDatabase(join(dir, "incr.jed"), { pageSize: 256, skipFsync: true });
     try {
       db.execute("CREATE TABLE t (id i64 PRIMARY KEY, v text)");
       db.execute("INSERT INTO t SELECT g, repeat('a', 30) FROM generate_series(1, 200) g");

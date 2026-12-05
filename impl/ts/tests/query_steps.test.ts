@@ -5,7 +5,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createDatabase, openDatabase } from "../src/file.ts";
+import { createDatabase, createMemoryDatabase, openDatabase } from "../src/file.ts";
 import { FileBlockStore } from "../src/fileblockstore.ts";
 import { Environment } from "../src/environment.ts";
 import { EngineError } from "../src/errors.ts";
@@ -204,7 +204,10 @@ for (const mode of ["memory", "file"] as const) {
   test(`query steps preserve values, types and cost across ${mode} execution paths`, async (t) => {
     const dir = mode === "file" ? mkdtempSync(join(tmpdir(), "jed-query-steps-")) : undefined;
     const path = dir === undefined ? undefined : join(dir, "data.jed");
-    let db = createDatabase({ path, pageSize: 256, skipFsync: true });
+    let db =
+      path === undefined
+        ? createMemoryDatabase({ pageSize: 256 })
+        : createDatabase(path, { pageSize: 256, skipFsync: true });
     try {
       seed(db);
       if (path !== undefined) {
@@ -258,7 +261,7 @@ function hasState(state: string): (error: unknown) => boolean {
 }
 
 test("message-only cancellation interrupts generated work and releases its cursor pin", async () => {
-  const db = createDatabase();
+  const db = createMemoryDatabase();
   const session = db.session();
   try {
     session.begin(true);
@@ -306,7 +309,7 @@ test("message cancellation reaches resident operators before their first output 
       return args[0]!;
     },
   });
-  const db = createDatabase({ environment: builder.build() });
+  const db = createMemoryDatabase({ environment: builder.build() });
   const session = db.session();
   const cases = [
     {
@@ -358,7 +361,7 @@ test("message cancellation reaches resident operators before their first output 
 test("async blocking operators spill with identical results and release scratch resources", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "jed-query-spill-steps-"));
   const path = join(dir, "data.jed");
-  let db = createDatabase({ path, pageSize: 256, skipFsync: true });
+  let db = createDatabase(path, { pageSize: 256, skipFsync: true });
   try {
     seed(db);
     db.close();
@@ -476,7 +479,7 @@ test("async page suspension invokes each projected host function exactly once", 
   const environment = builder.build();
   const dir = mkdtempSync(join(tmpdir(), "jed-query-effect-"));
   const path = join(dir, "data.jed");
-  let db = createDatabase({ path, pageSize: 256, skipFsync: true, environment });
+  let db = createDatabase(path, { pageSize: 256, skipFsync: true, environment });
   try {
     seed(db);
     db.close();

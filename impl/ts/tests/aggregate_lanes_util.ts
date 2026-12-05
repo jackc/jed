@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createDatabase,
+  createMemoryDatabase,
   EngineError,
   laneCeiling,
   openDatabase,
@@ -111,7 +112,7 @@ export function checkUnderBudgets(
 // — and runs `fn` over a session on it.
 export function withDb(file: boolean, seed: string[], fn: (s: Session) => void): void {
   if (!file) {
-    const db = createDatabase({});
+    const db = createMemoryDatabase();
     try {
       const s = db.session();
       for (const sql of seed) s.execute(sql);
@@ -124,7 +125,7 @@ export function withDb(file: boolean, seed: string[], fn: (s: Session) => void):
   const dir = mkdtempSync(join(tmpdir(), "jed-aggregate-lanes-"));
   try {
     const path = join(dir, "t.jed");
-    const created = createDatabase({ path, skipFsync: true });
+    const created = createDatabase(path, { skipFsync: true });
     const seeder = created.session();
     for (const sql of seed) seeder.execute(sql);
     created.close();

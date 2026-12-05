@@ -24,7 +24,7 @@ func TestSessionConfigurationValidation(t *testing.T) {
 			var db *Database
 			if readOnly {
 				path := filepath.Join(t.TempDir(), "db.jed")
-				created, err := Create(CreateOptions{Path: path, Locking: LockingNone})
+				created, err := Create(path, CreateOptions{Open: OpenOptions{Locking: LockingNone}})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -100,28 +100,20 @@ func TestSessionConfigurationValidation(t *testing.T) {
 func TestDurationOptionsRejectNegativeBeforeIO(t *testing.T) {
 	negative := -time.Nanosecond
 	cases := []struct {
-		name   string
-		create CreateOptions
-		open   OpenOptions
+		name string
+		open OpenOptions
 	}{
-		{"flush", CreateOptions{FlushInterval: &negative}, OpenOptions{FlushInterval: &negative}},
-		{"file lock", CreateOptions{FileLockTimeout: &negative}, OpenOptions{FileLockTimeout: &negative}},
-		{"idle transaction", CreateOptions{IdleInTransactionTimeout: &negative}, OpenOptions{IdleInTransactionTimeout: &negative}},
-		{"idle session", CreateOptions{IdleSessionTimeout: &negative}, OpenOptions{IdleSessionTimeout: &negative}},
-		{"yield", CreateOptions{YieldGrace: &negative}, OpenOptions{YieldGrace: &negative}},
-		{"shutdown", CreateOptions{ShutdownGrace: &negative}, OpenOptions{ShutdownGrace: &negative}},
+		{"flush", OpenOptions{FlushInterval: &negative}},
+		{"file lock", OpenOptions{FileLockTimeout: &negative}},
+		{"idle transaction", OpenOptions{IdleInTransactionTimeout: &negative}},
+		{"idle session", OpenOptions{IdleSessionTimeout: &negative}},
+		{"yield", OpenOptions{YieldGrace: &negative}},
+		{"shutdown", OpenOptions{ShutdownGrace: &negative}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			db, err := Create(tc.create)
-			requireInvalidOption(t, err)
-			if db != nil {
-				db.Close()
-				t.Fatal("invalid options created a memory database")
-			}
 			path := filepath.Join(t.TempDir(), "new.jed")
-			tc.create.Path = path
-			db, err = Create(tc.create)
+			db, err := Create(path, CreateOptions{Open: tc.open})
 			requireInvalidOption(t, err)
 			if db != nil {
 				db.Close()
@@ -197,7 +189,7 @@ func TestDurationOptionDefaultsAndZero(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "db.jed")
-			db, err := Create(CreateOptions{Path: path, Locking: LockingNone, FlushInterval: tc.value})
+			db, err := Create(path, CreateOptions{Open: OpenOptions{Locking: LockingNone, FlushInterval: tc.value}})
 			if err != nil {
 				t.Fatal(err)
 			}

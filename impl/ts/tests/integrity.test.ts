@@ -16,6 +16,7 @@ import { pageCrc } from "../src/format.ts";
 import {
   attachMemory,
   createDatabase,
+  createMemoryDatabase,
   type Database,
   EngineError,
   Environment,
@@ -310,7 +311,10 @@ test("every kind and skip reason the check emits is registered", () => {
 });
 
 function populated(path?: string): Database {
-  const db = createDatabase({ path, pageSize: 1024, skipFsync: true });
+  const db =
+    path === undefined
+      ? createMemoryDatabase({ pageSize: 1024 })
+      : createDatabase(path, { pageSize: 1024, skipFsync: true });
   db.execute("CREATE TABLE t (id i64 PRIMARY KEY, v i32, note text, r i32range)");
   db.execute("CREATE INDEX t_v ON t (v)");
   db.execute("CREATE INDEX t_r ON t USING gist (r)");
@@ -640,7 +644,7 @@ test("deferred-interior histories written by the Ruby reference", () => {
 test("the live check takes the stamp window from the floor slot", () => {
   const ps = 512;
   const path = join(scratch, "live_stamp_window.jed");
-  const db = createDatabase({ path, pageSize: ps, synchronous: "off", flushIntervalMs: 0 });
+  const db = createDatabase(path, { pageSize: ps, synchronous: "off", flushIntervalMs: 0 });
   try {
     const txidAt = (slot: number): bigint => {
       const b = readFileSync(path);
@@ -671,7 +675,7 @@ test("the live check takes the stamp window from the floor slot", () => {
 // that lands between the check's pin and its capture is seen. The version is observable as the meta
 // txid of the attachment's serialized image.
 test("in-memory attachment commits advance its version", () => {
-  const db = createDatabase();
+  const db = createMemoryDatabase();
   try {
     db.attach("m", attachMemory(), false);
     const txidOf = (): bigint => {
@@ -697,8 +701,7 @@ test("in-memory attachment commits advance its version", () => {
 const KEY_PAGE = 4096;
 
 function createEncrypted(path: string, fill: number): Database {
-  return createDatabase({
-    path,
+  return createDatabase(path, {
     pageSize: KEY_PAGE,
     skipFsync: true,
     credential: { key: new Uint8Array(32).fill(fill) },

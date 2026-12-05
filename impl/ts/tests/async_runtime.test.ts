@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import test from "node:test";
 import {
   createDatabase,
+  createMemoryDatabase,
   openDatabase,
   EngineError,
   TransportError,
@@ -17,7 +18,7 @@ import {
 } from "../src/async/node.ts";
 
 test("Node worker returns typed values and reuses prepared parameters", async () => {
-  const db = await createDatabase();
+  const db = await createMemoryDatabase();
   try {
     const statement = await db.prepare("SELECT $1::i64 AS n, $2::decimal AS d, $3::bytea AS b");
     try {
@@ -50,7 +51,7 @@ test("Node worker returns typed values and reuses prepared parameters", async ()
 test("application event loop cancels resident SQL in the execution worker", {
   timeout: 10000,
 }, async () => {
-  const db = await createDatabase();
+  const db = await createMemoryDatabase();
   try {
     const session = await db.session();
     const tx = await session.begin();
@@ -88,7 +89,7 @@ test("file worker close rolls back uncommitted changes and releases ownership", 
   const directory = mkdtempSync(join(tmpdir(), "jed-async-file-"));
   const path = join(directory, "test.jed");
   try {
-    const db = await createDatabase({ path });
+    const db = await createDatabase(path);
     await db.executeScript(
       "CREATE TABLE t (id i32 PRIMARY KEY, value text); INSERT INTO t VALUES (1, 'committed')",
     );
@@ -123,10 +124,10 @@ test("failed open releases worker admission and preserves SQLSTATE", async () =>
         (error: unknown) => error instanceof EngineError && error.code() === "58P01",
       );
     }
-    const db = await createDatabase({ runtime: { maxWorkers: 1 } });
+    const db = await createMemoryDatabase({ runtime: { maxWorkers: 1 } });
     try {
       await assert.rejects(
-        createDatabase({ runtime: { maxWorkers: 1 } }),
+        createMemoryDatabase({ runtime: { maxWorkers: 1 } }),
         (error: unknown) => error instanceof TransportError && error.code === "WORKER_LIMIT",
       );
     } finally {
@@ -138,7 +139,7 @@ test("failed open releases worker admission and preserves SQLSTATE", async () =>
 });
 
 test("SQL structured diagnostics and bounded transport errors remain distinct", async () => {
-  const db = await createDatabase({
+  const db = await createMemoryDatabase({
     runtime: { maxBatchBytes: 1024, maxResultBytes: 1024, maxBatchRows: 1, maxQueuedRequests: 1 },
   });
   try {
@@ -170,7 +171,7 @@ test("SQL structured diagnostics and bounded transport errors remain distinct", 
 });
 
 test("Node can reuse registration code importing the public browser worker entry", async () => {
-  const db = await createDatabase({
+  const db = await createMemoryDatabase({
     extensionModule: new URL("../browser/workers/host_functions.ts", import.meta.url).href,
   });
   try {
@@ -198,7 +199,7 @@ test("trusted extensions register in the execution worker, including worker deat
   `,
   );
   try {
-    const db = await createDatabase({ extensionModule: pathToFileURL(modulePath).href });
+    const db = await createMemoryDatabase({ extensionModule: pathToFileURL(modulePath).href });
     try {
       const row = await db.get("SELECT host_thread() AS id");
       assert.ok(typeof row?.id === "bigint" && row.id > 0n);
@@ -224,7 +225,9 @@ test("trusted extensions register in the execution worker, including worker deat
 for (const file of [false, true]) {
   test(`async storage controls apply at commit and recover (${file ? "file" : "memory"})`, async () => {
     const directory = mkdtempSync(join(tmpdir(), "jed-async-storage-"));
-    const db = await createDatabase(file ? { path: join(directory, "test.jed") } : {});
+    const db = file
+      ? await createDatabase(join(directory, "test.jed"))
+      : await createMemoryDatabase();
     try {
       await db.execute("CREATE TABLE t (id i64 PRIMARY KEY, body text)");
       const before = await db.storageBytes("main");
@@ -269,7 +272,7 @@ for (const file of [false, true]) {
 }
 
 test("async resetVar preserves session ordering, isolation and non-transactional state", async () => {
-  const db = await createDatabase();
+  const db = await createMemoryDatabase();
   try {
     const a = await db.session();
     const b = await db.session();

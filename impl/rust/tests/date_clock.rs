@@ -7,7 +7,7 @@
 //! across clock changes on ONE handle. Mirrors impl/go/date_clock_test.go.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Environment, ManualClock, Outcome, Session, SessionOptions};
+use jed::{Database, Environment, ManualClock, MemoryOptions, Outcome, Session, SessionOptions};
 use std::sync::Arc;
 
 /// 2024-07-15 23:30:00 UTC — half an hour before a UTC midnight, so a UTC+2 session zone is
@@ -19,7 +19,7 @@ const NEAR_MIDNIGHT_UTC: i64 = 1_721_086_200_000_000;
 fn clock_db(micros: i64, stmts: &[&str]) -> (Session, Arc<ManualClock>) {
     let clock = jed::manual_clock(0);
     let env = Environment::builder().clock_source(clock.clone()).build();
-    let mut db = Database::create(CreateOptions {
+    let mut db = Database::create_memory(MemoryOptions {
         environment: env,
         ..Default::default()
     })

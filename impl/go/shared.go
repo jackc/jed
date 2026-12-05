@@ -1786,7 +1786,7 @@ func sharedCoreFromEngineCoordinated(e *engine, coordinator *fileCoordinator) *s
 	return c
 }
 
-// Database is a handle to an open database, returned by [Create], [Open], [OpenRemote], and
+// Database is a handle to an open database, returned by [Create], [CreateMemory], [Open], [OpenRemote], and
 // [Deserialize]. It is safe for concurrent use by multiple goroutines. Close it when done.
 //
 // The methods that run SQL directly on a Database (Exec, Query, QueryRow, ExecuteScript, and the
@@ -1863,84 +1863,37 @@ func errNotEncrypted() error {
 	return newError(CredentialNotApplicable, "the database is not encrypted")
 }
 
-// CreateOptions are the settings for [Create]. The zero value creates an in-memory database with
-// the default settings. Fields that also appear in [OpenOptions] mean the same thing here, and
-// like them are handle settings that are not stored in the file. Duration and limit fields follow
-// the same rules as in OpenOptions.
-type CreateOptions struct {
-	// Path is the database file to create. The empty string, the default, creates an in-memory
-	// database that never touches the filesystem. If the file already exists, Create fails with
-	// SQLSTATE 58P02.
-	Path string
+// MemoryOptions are the settings for [CreateMemory]: exactly the settings an in-memory database
+// uses. The zero value selects every default.
+type MemoryOptions struct {
 	// PageSize is the page size in bytes, a power of two from 256 to 65536; another value fails
-	// with SQLSTATE 0A000. 0 selects DefaultPageSize. It is fixed for the life of a file and
-	// determines the bytes of a serialized in-memory database.
-	PageSize uint32
-	// SkipFsync turns off the fsync after each commit, as for OpenOptions.SkipFsync. It is for
-	// development and testing only and is ignored for an in-memory database.
-	SkipFsync bool
-	// Synchronous is the durability mode, SynchronousOn by default. It is ignored for an in-memory
+	// with SQLSTATE 0A000. 0 selects DefaultPageSize. It determines the bytes of the serialized
 	// database.
-	Synchronous Synchronous
-	// FlushInterval is how long SynchronousOff commits may wait before they are made durable.
-	// nil selects DefaultFlushInterval; a pointer to zero turns the time-based flush off.
-	FlushInterval *time.Duration
-	// Locking selects how the new file coordinates with other processes; LockingAuto by default.
-	Locking Locking
-	// FileLockTimeout is how long Create waits for the file's lock. nil selects the default, five
-	// seconds; a pointer to zero tries once without waiting.
-	FileLockTimeout *time.Duration
-	// IdleInTransactionTimeout is the OpenOptions field of the same name. Under LockingAuto the
-	// creating handle owns the new file, so the owner settings apply to it from the start.
-	IdleInTransactionTimeout *time.Duration
-	// IdleSessionTimeout is the OpenOptions field of the same name.
-	IdleSessionTimeout *time.Duration
-	// YieldGrace is the OpenOptions field of the same name.
-	YieldGrace *time.Duration
-	// ShutdownGrace is the OpenOptions field of the same name.
-	ShutdownGrace *time.Duration
-	// MaxConnections is the OpenOptions field of the same name.
-	MaxConnections int
-	// Ownership is the OpenOptions field of the same name.
-	Ownership Ownership
+	PageSize uint32
 	// Environment supplies the loaded Unicode and time-zone data, the host functions, and the
 	// random and clock sources. Every session, attachment, and temporary table of the handle
-	// shares it. It is not stored in the file. nil uses a fresh, empty Environment.
+	// shares it. nil uses a fresh, empty Environment.
 	Environment *Environment
-	// MaxStorageBytes limits the database's committed storage in bytes: a commit that would grow
-	// it past the limit fails with SQLSTATE 54P06. An in-memory database counts its highest page
-	// count times the page size, a file its live pages times the page size. 0 selects the
-	// default, no limit; Unlimited also sets none. It is not stored;
-	// Database.SetMaxStorageBytes changes it later.
+	// MaxStorageBytes limits the database's committed storage, counted as its highest page count
+	// times the page size: a commit that would grow it past the limit fails with SQLSTATE 54P06.
+	// 0 selects the default, no limit; Unlimited also sets none; any other negative value fails
+	// with 22023. Database.SetMaxStorageBytes changes it later.
 	MaxStorageBytes int64
-	// Credential, when non-nil, creates an encrypted file that only this credential unlocks. An
-	// encrypted file needs a PageSize of at least 1024 (SQLSTATE 0A000 otherwise), and an
-	// in-memory database cannot be encrypted (55000). nil, the default, creates a plaintext file.
-	Credential *Credential
-	// KDF holds the Argon2id parameters that stretch a passphrase Credential. The zero value
-	// selects DefaultArgon2Params. It is ignored for a key credential or a plaintext file.
-	KDF Argon2Params
-	// ScratchEncryption selects whether the handle encrypts its scratch files; by default it does
-	// when the database is encrypted.
-	ScratchEncryption ScratchEncryption
 }
 
-// Create creates a new database and returns its handle: an in-memory database when opts.Path is
-// empty, otherwise a new database file at opts.Path. Creating a file that already exists fails
-// with SQLSTATE 58P02. Invalid options fail with SQLSTATE 22023 before anything is created. The
-// caller must Close the returned Database.
-func Create(opts CreateOptions) (*Database, error) {
-	if err := validateDurationOptions(opts.FlushInterval, opts.FileLockTimeout, opts.IdleInTransactionTimeout, opts.IdleSessionTimeout, opts.YieldGrace, opts.ShutdownGrace); err != nil {
-		return nil, err
-	}
-	if err := opts.normalizeLimits(); err != nil {
+// CreateMemory creates a new, empty in-memory database that never touches the filesystem; its
+// contents are lost when it is closed. Invalid options fail before anything is built: a bad
+// PageSize with SQLSTATE 0A000, a bad MaxStorageBytes with 22023. The caller must Close the
+// returned Database.
+func CreateMemory(opts MemoryOptions) (*Database, error) {
+	var err error
+	if opts.MaxStorageBytes, err = hostLimit("MaxStorageBytes", opts.MaxStorageBytes, 0, 0); err != nil {
 		return nil, err
 	}
 	pageSize := opts.PageSize
 	if pageSize == 0 {
 		pageSize = DefaultPageSize
 	}
-	// Checked before either backing: the in-memory image is built at this size too.
 	if err := checkPageSize(int(pageSize), false); err != nil {
 		return nil, err
 	}
@@ -1948,60 +1901,89 @@ func Create(opts CreateOptions) (*Database, error) {
 	if env == nil {
 		env = NewEnvironment()
 	}
-	if opts.Path == "" {
-		if opts.Credential != nil {
-			return nil, errCredentialWithoutFile()
-		}
-		db := newInMemoryWithPageSize(pageSize, env)
-		db.core.storage.budget.limit = opts.MaxStorageBytes
-		return db, nil
+	db := newInMemoryWithPageSize(pageSize, env)
+	db.core.storage.budget.limit = opts.MaxStorageBytes
+	return db, nil
+}
+
+// CreateOptions are the settings for [Create]: the create-time settings recorded in the new file,
+// and the open settings of the returned handle. The zero value selects every default.
+type CreateOptions struct {
+	// PageSize is the page size in bytes, a power of two from 256 to 65536; another value fails
+	// with SQLSTATE 0A000. 0 selects DefaultPageSize. It is fixed for the life of the file.
+	PageSize uint32
+	// KDF holds the Argon2id parameters that stretch a passphrase Open.Credential; they are
+	// recorded in the file. The zero value selects DefaultArgon2Params. It is ignored for a key
+	// credential or a plaintext file.
+	KDF Argon2Params
+	// Open configures the returned handle exactly as the same OpenOptions would configure a handle
+	// from [Open]: cache budget, work memory, durability, locking, owner settings, Environment,
+	// storage limit, and scratch encryption. A non-nil Open.Credential creates an encrypted file
+	// that only that credential unlocks; it needs a PageSize of at least 1024 (SQLSTATE 0A000
+	// otherwise). Open.ReadOnly contradicts creating a file and fails with SQLSTATE 22023.
+	Open OpenOptions
+}
+
+// Create creates a new database file at path and returns its handle. An empty path fails with
+// SQLSTATE 22023 (use [CreateMemory] for an in-memory database), and a file that already exists
+// with 58P02. Invalid options fail before anything is created. The caller must Close the returned
+// Database.
+func Create(path string, opts CreateOptions) (*Database, error) {
+	if path == "" {
+		return nil, newError(InvalidParameterValue, "database path must not be empty")
 	}
-	coordinator, path, err := prepareCreateCoordinator(opts.Path, opts.Locking, durationMillisPtr(opts.FileLockTimeout))
+	o := opts.Open
+	if err := o.validateDurations(); err != nil {
+		return nil, err
+	}
+	if err := o.normalizeLimits(); err != nil {
+		return nil, err
+	}
+	if o.ReadOnly {
+		return nil, newError(InvalidParameterValue, "a database cannot be created read-only")
+	}
+	pageSize := opts.PageSize
+	if pageSize == 0 {
+		pageSize = DefaultPageSize
+	}
+	if err := checkPageSize(int(pageSize), false); err != nil {
+		return nil, err
+	}
+	if o.Environment == nil {
+		o.Environment = NewEnvironment()
+	}
+	env := o.Environment
+	coordinator, real, err := prepareCreateCoordinator(path, o.Locking, durationMillisPtr(o.FileLockTimeout))
 	if err != nil {
 		return nil, err
 	}
-	e, err := create(path, databaseOptions{PageSize: pageSize, noSync: opts.SkipFsync, env: env, credential: opts.Credential, kdf: opts.KDF})
+	e, err := create(real, databaseOptions{PageSize: pageSize, noSync: o.SkipFsync, env: env, credential: o.Credential, kdf: opts.KDF, cacheBytes: o.CacheBytes})
 	if err != nil {
 		if coordinator != nil {
 			coordinator.close()
 		}
 		return nil, err
 	}
-	if opts.ScratchEncryption == ScratchEncryptionOn {
+	if o.ScratchEncryption == ScratchEncryptionOn {
 		e.spill = sealScratch(e.spill, true, env)
 	}
+	applyOpenWorkMem(e, o.WorkMem)
 	if coordinator != nil && coordinator.lease() == leaseServiceOwner {
-		openOpts := OpenOptions{
-			SkipFsync:                opts.SkipFsync,
-			Synchronous:              opts.Synchronous,
-			FlushInterval:            opts.FlushInterval,
-			Locking:                  LockingAuto,
-			FileLockTimeout:          opts.FileLockTimeout,
-			IdleInTransactionTimeout: opts.IdleInTransactionTimeout,
-			IdleSessionTimeout:       opts.IdleSessionTimeout,
-			YieldGrace:               opts.YieldGrace,
-			ShutdownGrace:            opts.ShutdownGrace,
-			MaxConnections:           opts.MaxConnections,
-			Ownership:                opts.Ownership,
-			Environment:              env,
-			MaxStorageBytes:          opts.MaxStorageBytes,
-			ScratchEncryption:        opts.ScratchEncryption,
-			// A creator that later yields reconnects as a page client with the credential.
-			Credential: opts.Credential,
-		}
-		return startServiceOwner(e, coordinator, newServiceHandoff(osLocks, path, openOpts))
+		// A creator that later yields reconnects as a page client with these settings, the
+		// credential included.
+		o.Locking = LockingAuto
+		return startServiceOwner(e, coordinator, newServiceHandoff(osLocks, real, o))
 	}
 	c := sharedCoreFromEngineCoordinated(e, coordinator)
-	c.storage.budget.limit = opts.MaxStorageBytes
-	c.storage.setSynchronous(opts.Synchronous == SynchronousOff, flushIntervalMs(opts.FlushInterval), c.env)
+	c.storage.budget.limit = o.MaxStorageBytes
+	c.storage.setSynchronous(o.Synchronous == SynchronousOff, flushIntervalMs(o.FlushInterval), c.env)
 	return databaseOver(c), nil
 }
 
 // newInMemoryWithPageSize builds a fresh, empty in-memory database that serializes/splits at
-// pageSize (unexported — Create and the test helpers are its callers). The page-backed
+// pageSize (unexported — CreateMemory and the test helpers are its callers). The page-backed
 // B-tree's fan-out tracks the page size (spec/fileformat/format.md), so an in-memory tree must be
-// built at the size it will serialize to; that is why PageSize is a CreateOptions field for the
-// in-memory backing too.
+// built at the size it will serialize to; that is why PageSize is a MemoryOptions field.
 //
 // B3 (bplus-reshape.md): an in-memory database is a memoryBlockStore seeded with the empty
 // from-scratch image, read/written through the same pager + Packed path as a file. txid 0 is the

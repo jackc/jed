@@ -13,6 +13,7 @@ import {
   attachFile,
   attachMemory,
   createDatabase,
+  createMemoryDatabase,
   type Database,
   Environment,
   EnvironmentBuilder,
@@ -56,8 +57,8 @@ test("the default environment is the empty one", () => {
   assert.deepEqual(Environment.empty().loadedCollations(), []);
 
   // A database created or opened with no environment gets a FRESH empty one — never a shared default.
-  const a = createDatabase();
-  const b = createDatabase();
+  const a = createMemoryDatabase();
+  const b = createMemoryDatabase();
   assert.notEqual(a.environment(), b.environment());
   assert.deepEqual(a.loadedCollations(), []);
   assert.equal(
@@ -79,8 +80,8 @@ test("two environments in one process are isolated", () => {
     .clockSource(manualClock(JAN_2025))
     .registerFunction(doubled)
     .build();
-  const a = createDatabase({ environment: envA });
-  const b = createDatabase({ environment: envB });
+  const a = createMemoryDatabase({ environment: envA });
+  const b = createMemoryDatabase({ environment: envB });
   const sa = a.session();
   const sb = b.session();
 
@@ -171,8 +172,8 @@ test("toBuilder derives an environment that shares contents and changes only wha
   assert.equal(second.loadedCollations().length, 2);
 
   // The two databases see their own clock while sharing everything else.
-  const a = createDatabase({ environment: base }).session();
-  const b = createDatabase({ environment: derived }).session();
+  const a = createMemoryDatabase({ environment: base }).session();
+  const b = createMemoryDatabase({ environment: derived }).session();
   assert.deepEqual(query(a, `SELECT now() = timestamptz '2024-01-01 00:00:00+00'`), [["true"]]);
   assert.deepEqual(query(b, `SELECT now() = timestamptz '2025-01-01 00:00:00+00'`), [["true"]]);
   assert.deepEqual(query(b, `SELECT doubled(4), 'ä' < 'z' COLLATE "unicode"`), [["8", "true"]]);
@@ -183,7 +184,7 @@ test("a controllable source is driven through the environment, not the handle", 
   const random = new SeededRandom(1n);
   const clock = new ManualClock(JAN_2024);
   const env = Environment.builder().randomSource(random).clockSource(clock).build();
-  const s = createDatabase({ environment: env }).session();
+  const s = createMemoryDatabase({ environment: env }).session();
   const first = query(s, "SELECT uuidv4()")[0]![0];
   assert.equal(first, "910a2dec-8902-4cc1-beeb-8da1658eec67");
   random.reseed(1n);
@@ -204,7 +205,7 @@ test("a database outlives the caller's reference to its environment", () => {
         .clockSource(manualClock(JAN_2024))
         .build();
       return create
-        ? createDatabase({ path, skipFsync: true, environment })
+        ? createDatabase(path, { skipFsync: true, environment })
         : openDatabase(path, { skipFsync: true, environment });
     };
     let db = open(true);
@@ -227,13 +228,13 @@ test("a database outlives the caller's reference to its environment", () => {
     );
 
     // A file attachment opens under the attaching handle's environment (environment.md §3).
-    const bare = createDatabase();
+    const bare = createMemoryDatabase();
     assert.equal(
       errCode(() => bare.attach("f", attachFile(path), true)),
       "XX002",
     );
     bare.close();
-    const host = createDatabase({
+    const host = createMemoryDatabase({
       environment: Environment.builder().loadUnicodeData(unicodeBundle()).build(),
     });
     host.attach("f", attachFile(path), true);
@@ -253,7 +254,7 @@ test("attachments and temp tables use the handle's environment", () => {
     .loadUnicodeData(unicodeBundle())
     .loadTimeZoneData(tzBundle())
     .build();
-  const db = createDatabase({ environment: env });
+  const db = createMemoryDatabase({ environment: env });
   db.attach("aux", attachMemory(), false);
   const s = db.session();
   s.execute(`CREATE TABLE aux.t (id i32 PRIMARY KEY, name text)`);

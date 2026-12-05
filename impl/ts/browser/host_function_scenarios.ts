@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 // Application code exercises the package exports and Vite's normal worker bundling pattern.
-import { createDatabase, openDatabase, TransportError } from "jed-ts/browser";
+import { createDatabase, createMemoryDatabase, openDatabase, TransportError } from "jed-ts/browser";
 import customWorkerUrl from "./workers/custom_worker.ts?worker&url";
 import probeWorkerUrl from "./workers/probe_worker.ts?worker&url";
 
@@ -19,8 +19,8 @@ function trackTermination(worker: Worker): () => number {
 }
 
 export async function isolatedFunctionsScenario() {
-  const a = await createDatabase({ workerFactory: customWorker });
-  const b = await createDatabase({ workerFactory: customWorker });
+  const a = await createMemoryDatabase({ workerFactory: customWorker });
+  const b = await createMemoryDatabase({ workerFactory: customWorker });
   try {
     const exact = await a.get("SELECT app_add($1::i64) AS n", 9007199254740993n);
     const first = await a.get("SELECT app_next() AS n");
@@ -39,7 +39,7 @@ export async function isolatedFunctionsScenario() {
 }
 
 export async function persistentFunctionsScenario(name: string) {
-  const db = await createDatabase({ path: name, workerFactory: customWorker });
+  const db = await createDatabase(name, { workerFactory: customWorker });
   try {
     await db.execute("CREATE TABLE t (n i64)");
     await db.execute("INSERT INTO t VALUES (app_add(1::i64))");
@@ -56,7 +56,7 @@ export async function persistentFunctionsScenario(name: string) {
 }
 
 export async function failedConfigurationScenario(name: string) {
-  const seed = await createDatabase({ path: name });
+  const seed = await createDatabase(name);
   try {
     await seed.execute("CREATE TABLE t (n i64)");
     await seed.execute("INSERT INTO t VALUES (7)");
@@ -67,8 +67,7 @@ export async function failedConfigurationScenario(name: string) {
   let code = "";
   let message = "";
   try {
-    const unexpected = await createDatabase({
-      path: name,
+    const unexpected = await createDatabase(name, {
       runtime: { maxWorkers: 1 },
       workerFactory() {
         const worker = new Worker(new URL("./workers/failing_worker.ts", import.meta.url), {
@@ -102,7 +101,7 @@ export async function workerOwnershipScenario() {
   const factoryError = new Error("worker construction failed");
   let preservedError = false;
   try {
-    await createDatabase({
+    await createMemoryDatabase({
       runtime: { maxWorkers: 1 },
       workerFactory() {
         throw factoryError;
@@ -114,17 +113,17 @@ export async function workerOwnershipScenario() {
   const worker = customWorker();
   const terminations = trackTermination(worker);
   // This limit also proves that the throwing factory released its reservation.
-  const a = await createDatabase({ workerFactory: () => worker, runtime: { maxWorkers: 1 } });
+  const a = await createMemoryDatabase({ workerFactory: () => worker, runtime: { maxWorkers: 1 } });
   let reused = "";
   try {
     try {
-      await createDatabase({ workerFactory: () => worker, runtime: { maxWorkers: 2 } });
+      await createMemoryDatabase({ workerFactory: () => worker, runtime: { maxWorkers: 2 } });
     } catch (error) {
       if (!(error instanceof TransportError)) throw error;
       reused = error.code;
     }
     // Rejection must preserve the first owner's connection and release the failed reservation.
-    const b = await createDatabase({
+    const b = await createMemoryDatabase({
       workerFactory: customWorker,
       runtime: { maxWorkers: 2 },
     });
@@ -133,7 +132,7 @@ export async function workerOwnershipScenario() {
       await Promise.all([a.close(), a.close()]);
       let reusedClosed = "";
       try {
-        await createDatabase({ workerFactory: () => worker, runtime: { maxWorkers: 2 } });
+        await createMemoryDatabase({ workerFactory: () => worker, runtime: { maxWorkers: 2 } });
       } catch (error) {
         if (!(error instanceof TransportError)) throw error;
         reusedClosed = error.code;
@@ -196,7 +195,7 @@ export async function crossRealmWorkerScenario() {
   });
   let db: Awaited<ReturnType<typeof createDatabase>> | undefined;
   try {
-    db = await createDatabase({ workerFactory: () => worker });
+    db = await createMemoryDatabase({ workerFactory: () => worker });
     const result = await db.get("SELECT app_add(1::i64) AS n");
     return { foreignRealm: !(worker instanceof Worker), value: String(result?.n) };
   } finally {

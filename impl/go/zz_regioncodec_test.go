@@ -1659,7 +1659,7 @@ func TestColumnSymbolTablesSurviveChange(t *testing.T) {
 	setVerifyLivePages(true)
 	t.Cleanup(func() { setVerifyLivePages(false) })
 	path := filepath.Join(t.TempDir(), "coltab.jed")
-	db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+	db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1775,7 +1775,7 @@ func TestSymDriftExperiment(t *testing.T) {
 	path := filepath.Join(dir, "drift.jed")
 	os.Remove(path)
 	os.RemoveAll(path + ".lock")
-	db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+	db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}

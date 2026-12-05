@@ -241,7 +241,7 @@ func TestAttachNameErrors(t *testing.T) {
 func makeFileDB(t *testing.T, dir, name string, pageSize uint32, stmts ...string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
-	db, err := Create(CreateOptions{Path: path, PageSize: pageSize, SkipFsync: true})
+	db, err := Create(path, CreateOptions{PageSize: pageSize, Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatalf("create %s: %v", name, err)
 	}

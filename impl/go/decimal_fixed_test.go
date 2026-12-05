@@ -189,7 +189,7 @@ func TestFixedDecimalRejectsUncoercedValues(t *testing.T) {
 // holds slots.
 func TestFixedDecimalStatisticsStaySingleValue(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "stats.jed")
-	db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+	db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}

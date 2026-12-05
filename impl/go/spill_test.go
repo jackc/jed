@@ -186,7 +186,7 @@ func TestReadOnlyDatabaseDirectorySpillsToHostTemp(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "read_only_spill.jed")
-	db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+	db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}

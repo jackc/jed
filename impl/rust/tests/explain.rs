@@ -5,7 +5,7 @@
 //! core, so it is deliberately NOT re-tested here (CLAUDE.md §10 — corpus by default).
 
 use jed::{
-    CreateOptions, Database, Outcome, Privilege, PrivilegeSet, Session, SessionOptions, Value,
+    Database, MemoryOptions, Outcome, Privilege, PrivilegeSet, Session, SessionOptions, Value,
 };
 
 fn ok(db: &mut Session, sql: &str) -> Outcome {
@@ -36,7 +36,7 @@ fn scalar_int(db: &mut Session, sql: &str) -> i64 {
 /// even though plain EXPLAIN never executes.
 #[test]
 fn explain_delegates_inner_privileges() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     ok(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
@@ -56,7 +56,7 @@ fn explain_delegates_inner_privileges() {
 /// transaction; EXPLAIN ANALYZE of a write IS a write and is rejected 25006.
 #[test]
 fn explain_write_classification() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     ok(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
@@ -74,7 +74,7 @@ fn explain_write_classification() {
 /// Plain EXPLAIN of a DELETE does not mutate; EXPLAIN ANALYZE of an INSERT does (and persists).
 #[test]
 fn explain_analyze_executes_writes() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     ok(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");
@@ -98,7 +98,7 @@ fn explain_analyze_executes_writes() {
 /// (larger) inner cost reported inside the Analyze root.
 #[test]
 fn explain_owns_render_cost() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     ok(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32)");

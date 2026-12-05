@@ -7,7 +7,7 @@ import {
   openDatabase,
   type AsyncDatabase,
   type AsyncSession,
-  type BrowserDatabaseOptions,
+  type BrowserCreateOptions,
   type BrowserOpenOptions,
 } from "./async.ts";
 
@@ -41,12 +41,9 @@ export class OpfsDatabase {
     this.session = session;
   }
 
-  static async create(
-    name: string,
-    options: Omit<BrowserDatabaseOptions, "path"> = {},
-  ): Promise<OpfsDatabase> {
+  static async create(name: string, options: BrowserCreateOptions = {}): Promise<OpfsDatabase> {
     return legacyError(async () => {
-      const database = await createDatabase({ ...options, path: name });
+      const database = await createDatabase(name, options);
       try {
         return new OpfsDatabase(database, await database.session());
       } catch (error) {

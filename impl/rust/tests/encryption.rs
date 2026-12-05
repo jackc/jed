@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use jed::value::Value;
 use jed::{
-    Argon2Params, CreateOptions, Credential, Database, Environment, OpenOptions, SessionOptions,
+    Argon2Params, CreateOptions, Credential, Database, Environment, MemoryOptions, OpenOptions,
+    SessionOptions,
 };
 
 const PAGE: u32 = 1024;
@@ -37,14 +38,19 @@ fn seeded_env() -> Environment {
 }
 
 fn create(path: &Path, credential: Credential) -> Database {
-    Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        page_size: PAGE,
-        skip_fsync: true,
-        environment: seeded_env(),
-        credential: Some(credential),
-        ..Default::default()
-    })
+    Database::create(
+        path,
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                environment: seeded_env(),
+                credential: Some(credential),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .expect("create encrypted db")
 }
 
@@ -157,48 +163,56 @@ fn credentials_fail_closed() {
     assert_eq!(code(open(&path, None)), "28P02");
 
     let plain = tmp("enc_plain.jed");
-    Database::create(CreateOptions {
-        path: Some(plain.clone()),
-        page_size: PAGE,
-        skip_fsync: true,
-        ..Default::default()
-    })
+    Database::create(
+        &plain,
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .close()
     .unwrap();
     assert_eq!(code(open(&plain, Some(Credential::Key(KEY)))), "28P03");
 
-    let memory = Database::create(CreateOptions {
-        credential: Some(Credential::Key(KEY)),
-        ..Default::default()
-    });
-    assert_eq!(code(memory), "55000");
-
-    let small = Database::create(CreateOptions {
-        path: Some(tmp("enc_small.jed")),
-        page_size: 512,
-        skip_fsync: true,
-        credential: Some(Credential::Key(KEY)),
-        ..Default::default()
-    });
+    let small = Database::create(
+        tmp("enc_small.jed"),
+        CreateOptions {
+            page_size: 512,
+            open: OpenOptions {
+                skip_fsync: true,
+                credential: Some(Credential::Key(KEY)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
     assert_eq!(code(small), "0A000");
 }
 
 #[test]
 fn passphrase_unlocks_and_the_key_is_redacted() {
     let path = tmp("enc_passphrase.jed");
-    let db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        page_size: PAGE,
-        skip_fsync: true,
-        credential: Some(Credential::Passphrase("correct horse".into())),
-        kdf: Argon2Params {
-            memory_kib: 64,
-            iterations: 1,
-            parallelism: 1,
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: PAGE,
+            kdf: Argon2Params {
+                memory_kib: 64,
+                iterations: 1,
+                parallelism: 1,
+            },
+            open: OpenOptions {
+                skip_fsync: true,
+                credential: Some(Credential::Passphrase("correct horse".into())),
+                ..Default::default()
+            },
         },
-        ..Default::default()
-    })
+    )
     .unwrap();
     exec(&db, "CREATE TABLE t (id i32 PRIMARY KEY)");
     exec(&db, "INSERT INTO t VALUES (7)");
@@ -410,18 +424,23 @@ fn credential_change_errors() {
     );
     ro.close().unwrap();
 
-    let memory = Database::create(CreateOptions::default()).unwrap();
+    let memory = Database::create_memory(MemoryOptions::default()).unwrap();
     assert_eq!(
         code(memory.change_credential("main", new(), Argon2Params::default())),
         "55000"
     );
     let plain = tmp("enc_change_plain.jed");
-    let plain = Database::create(CreateOptions {
-        path: Some(plain),
-        page_size: PAGE,
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let plain = Database::create(
+        plain,
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     assert_eq!(
         code(plain.change_credential("main", new(), Argon2Params::default())),
@@ -630,11 +649,13 @@ fn an_encrypted_database_spills_to_sealed_scratch() {
 fn scratch_encryption_gates_encrypted_attachments() {
     let enc = tmp("enc_scratch_att.jed");
     create(&enc, Credential::Key(KEY)).close().unwrap();
-    let plain_options = |name: &str, scratch| CreateOptions {
-        path: Some(tmp(name)),
+    let plain_options = |scratch| CreateOptions {
         page_size: PAGE,
-        skip_fsync: true,
-        scratch_encryption: scratch,
+        open: OpenOptions {
+            skip_fsync: true,
+            scratch_encryption: scratch,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let attach = |db: &Database| {
@@ -644,33 +665,38 @@ fn scratch_encryption_gates_encrypted_attachments() {
             false,
         )
     };
-    let plain = Database::create(plain_options(
-        "enc_scratch_p1.jed",
-        jed::ScratchEncryption::Auto,
-    ))
+    let plain = Database::create(
+        tmp("enc_scratch_p1.jed"),
+        plain_options(jed::ScratchEncryption::Auto),
+    )
     .unwrap();
     assert_eq!(attach(&plain).err().unwrap().code(), "55000");
     plain.close().unwrap();
-    let sealed = Database::create(plain_options(
-        "enc_scratch_p2.jed",
-        jed::ScratchEncryption::On,
-    ))
+    let sealed = Database::create(
+        tmp("enc_scratch_p2.jed"),
+        plain_options(jed::ScratchEncryption::On),
+    )
     .unwrap();
     attach(&sealed).unwrap();
     sealed.close().unwrap();
 }
 
 fn sealed_handle(path: &Path, credential: Option<Credential>) -> Database {
-    Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        page_size: PAGE,
-        skip_fsync: true,
-        environment: seeded_env(),
-        credential,
-        scratch_encryption: jed::ScratchEncryption::On,
-        locking: jed::Locking::Exclusive,
-        ..Default::default()
-    })
+    Database::create(
+        path,
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                environment: seeded_env(),
+                credential,
+                scratch_encryption: jed::ScratchEncryption::On,
+                locking: jed::Locking::Exclusive,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
 }
 
@@ -747,13 +773,18 @@ fn rekey_errors() {
     let code = |r: jed::Result<()>| r.expect_err("must fail").code().to_string();
     let key = || Some(Credential::Key(KEY));
     // A handle whose scratch files are plaintext cannot encrypt.
-    let plain = Database::create(CreateOptions {
-        path: Some(tmp("enc_rekey_plain.jed")),
-        page_size: PAGE,
-        skip_fsync: true,
-        locking: jed::Locking::Exclusive,
-        ..Default::default()
-    })
+    let plain = Database::create(
+        tmp("enc_rekey_plain.jed"),
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                locking: jed::Locking::Exclusive,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     assert_eq!(
         code(plain.rekey("main", key(), Argon2Params::default())),
@@ -761,13 +792,18 @@ fn rekey_errors() {
     );
     plain.close().unwrap();
     // The owner of a database the page service shares rekeys it (here it encrypts it).
-    let served = Database::create(CreateOptions {
-        path: Some(tmp("enc_rekey_served.jed")),
-        page_size: PAGE,
-        skip_fsync: true,
-        scratch_encryption: jed::ScratchEncryption::On,
-        ..Default::default()
-    })
+    let served = Database::create(
+        tmp("enc_rekey_served.jed"),
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                scratch_encryption: jed::ScratchEncryption::On,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     served
         .rekey("main", key(), Argon2Params::default())
@@ -778,7 +814,7 @@ fn rekey_errors() {
         code(small.rekey("main", key(), Argon2Params::default())),
         "0A000"
     );
-    let memory = Database::create(CreateOptions::default()).unwrap();
+    let memory = Database::create_memory(MemoryOptions::default()).unwrap();
     assert_eq!(
         code(memory.rekey("main", key(), Argon2Params::default())),
         "55000"
@@ -801,14 +837,19 @@ fn rekey_errors() {
 }
 
 fn sealed_handle_page(path: &Path, page_size: u32) -> Database {
-    Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        page_size,
-        skip_fsync: true,
-        scratch_encryption: jed::ScratchEncryption::On,
-        locking: jed::Locking::Exclusive,
-        ..Default::default()
-    })
+    Database::create(
+        path,
+        CreateOptions {
+            page_size,
+            open: OpenOptions {
+                skip_fsync: true,
+                scratch_encryption: jed::ScratchEncryption::On,
+                locking: jed::Locking::Exclusive,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
 }
 

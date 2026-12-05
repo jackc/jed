@@ -26,7 +26,7 @@ test("lazy: reverse foreign key leaves unrelated payloads deferred", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-lazy-fk-"));
   const path = join(dir, "fk.jed");
   try {
-    let db = createDatabase({ path, pageSize: PAGE_SIZE, skipFsync: true });
+    let db = createDatabase(path, { pageSize: PAGE_SIZE, skipFsync: true });
     db.execute("CREATE TABLE p (id text PRIMARY KEY)");
     db.execute("INSERT INTO p VALUES ('keep'),('delete'),('update')");
     seed(db);
@@ -124,7 +124,7 @@ test("lazy: chains are read only when touched", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-lazy-"));
   const path = join(dir, "touch.jed");
   try {
-    let db = createDatabase({ path, pageSize: PAGE_SIZE, skipFsync: true });
+    let db = createDatabase(path, { pageSize: PAGE_SIZE, skipFsync: true });
     seed(db);
     // A fully flushed snapshot image isolates lazy value decoding from v33 recovery validation,
     // which deliberately reads every newest-generation dirty page before accepting its descriptor.
@@ -163,7 +163,7 @@ test("lazy: values round-trip exactly through the paged path", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-lazy-"));
   const path = join(dir, "roundtrip.jed");
   try {
-    let db = createDatabase({ path, pageSize: PAGE_SIZE, skipFsync: true });
+    let db = createDatabase(path, { pageSize: PAGE_SIZE, skipFsync: true });
     seed(db);
     db.close();
     db = openDatabase(path, { skipFsync: true });
@@ -185,7 +185,7 @@ test("lazy: UPDATE of other columns preserves spilled values", () => {
   const path = join(dir, "update.jed");
   const big = fillerText(600);
   try {
-    let db = createDatabase({ path, pageSize: PAGE_SIZE, skipFsync: true });
+    let db = createDatabase(path, { pageSize: PAGE_SIZE, skipFsync: true });
     db.execute("CREATE TABLE t (id i32 PRIMARY KEY, body text, n i32)");
     db.execute(`INSERT INTO t VALUES (1, '${big}', 10), (2, 'small', 20)`);
     db.close();
@@ -219,7 +219,7 @@ test("lazy: paged and resident costs match", () => {
   try {
     const mem = memDb(PAGE_SIZE).session();
     seed(mem);
-    const filedb = createDatabase({ path, pageSize: PAGE_SIZE, skipFsync: true });
+    const filedb = createDatabase(path, { pageSize: PAGE_SIZE, skipFsync: true });
     seed(filedb);
     filedb.close();
     const paged = openDatabase(path, { skipFsync: true });

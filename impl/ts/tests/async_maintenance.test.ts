@@ -12,6 +12,7 @@ import {
   type Argon2Params,
   type AsyncDatabase,
   createDatabase,
+  createMemoryDatabase,
   type Credential,
   EngineError,
   openDatabase,
@@ -47,7 +48,7 @@ async function populate(db: AsyncDatabase): Promise<void> {
 
 test("compact returns dead pages and never waits for a session", async () => {
   const path = join(scratch, "compact.jed");
-  const db = await createDatabase({ path, pageSize: PAGE, skipFsync: true });
+  const db = await createDatabase(path, { pageSize: PAGE, skipFsync: true });
   try {
     await populate(db);
     await db.execute("DELETE FROM t WHERE id > 100");
@@ -86,7 +87,7 @@ test("compact returns dead pages and never waits for a session", async () => {
 });
 
 test("an in-memory database compacts but has no credential", async () => {
-  const db = await createDatabase();
+  const db = await createMemoryDatabase();
   try {
     await populate(db);
     await db.execute("DELETE FROM t WHERE id > 10");
@@ -102,7 +103,7 @@ test("an in-memory database compacts but has no credential", async () => {
 test("changeCredential rewraps the key so only the new credential opens the file", async () => {
   const path = join(scratch, "credential.jed");
   const pass: Credential = { passphrase: "new passphrase" };
-  const db = await createDatabase({ path, pageSize: PAGE, skipFsync: true, credential: KEY });
+  const db = await createDatabase(path, { pageSize: PAGE, skipFsync: true, credential: KEY });
   try {
     await populate(db);
     const session = await db.session();
@@ -137,7 +138,7 @@ test("changeCredential rewraps the key so only the new credential opens the file
   } finally {
     await reopened.close();
   }
-  const plain = await createDatabase({ path: join(scratch, "plain.jed"), skipFsync: true });
+  const plain = await createDatabase(join(scratch, "plain.jed"), { skipFsync: true });
   try {
     await assert.rejects(plain.changeCredential("main", KEY), sqlstate("28P03"));
   } finally {
@@ -147,7 +148,7 @@ test("changeCredential rewraps the key so only the new credential opens the file
 
 test("rekey encrypts, rotates and decrypts through the worker", async () => {
   const path = join(scratch, "rekey.jed");
-  let db = await createDatabase({ path, pageSize: PAGE, skipFsync: true });
+  let db = await createDatabase(path, { pageSize: PAGE, skipFsync: true });
   try {
     await populate(db);
     // A handle whose scratch files are plaintext cannot encrypt.
@@ -199,7 +200,7 @@ test("rekey encrypts, rotates and decrypts through the worker", async () => {
 
 test("a read-only handle refuses maintenance", async () => {
   const path = join(scratch, "readonly.jed");
-  const db = await createDatabase({ path, pageSize: PAGE, skipFsync: true, credential: KEY });
+  const db = await createDatabase(path, { pageSize: PAGE, skipFsync: true, credential: KEY });
   await populate(db);
   await db.close();
   const ro = await openDatabase(path, { readOnly: true, credential: KEY });

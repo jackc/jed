@@ -4,15 +4,15 @@
 //! never on a structured field — CLAUDE.md §10), so this is the host-API surface test.
 //! Mirrored in impl/go/error_fields_test.go and impl/ts/tests/error_fields.test.ts.
 
-use jed::{CreateOptions, Database, EngineError, Privilege, PrivilegeSet, Session, SessionOptions};
+use jed::{Database, EngineError, MemoryOptions, Privilege, PrivilegeSet, Session, SessionOptions};
 
 fn db_with(sql: &[&str]) -> Session {
-    db_in(CreateOptions::default(), sql)
+    db_in(MemoryOptions::default(), sql)
 }
 
 /// A session over a fresh in-memory database created with `opts`, after running `sql`.
-fn db_in(opts: CreateOptions, sql: &[&str]) -> Session {
-    let mut db = Database::create(opts)
+fn db_in(opts: MemoryOptions, sql: &[&str]) -> Session {
+    let mut db = Database::create_memory(opts)
         .unwrap()
         .session(SessionOptions::default());
     for s in sql {
@@ -403,11 +403,11 @@ fn position_hint_shared_cases() {
     let unicode = unicode_environment();
     let mut failures = Vec::new();
     for c in &cases {
-        let mut opts = CreateOptions::default();
+        let mut opts = MemoryOptions::default();
         if c.unicode {
             opts.environment = unicode.clone();
         }
-        let handle = Database::create(opts).unwrap();
+        let handle = Database::create_memory(opts).unwrap();
         for name in &c.attach {
             handle
                 .attach(name, jed::AttachSource::memory(), false)
@@ -537,7 +537,7 @@ fn float_overflow_data_types() {
         ),
     ];
     for &(name, sql, data_type) in cases {
-        let handle = Database::create(CreateOptions::default()).unwrap();
+        let handle = Database::create_memory(MemoryOptions::default()).unwrap();
         let mut db = handle.session(SessionOptions::default());
         let e = db.execute(sql, &[]).expect_err(name);
         assert_eq!(e.code(), "22003", "{name}: {}", e.message);

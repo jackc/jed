@@ -5,7 +5,7 @@ use super::*;
 use crate::file::Locking;
 use crate::format::{leaf_patch_check, pfor_test};
 use crate::pmap::{leaf_lazy, leaf_sizes_check};
-use crate::{CreateOptions, OpenOptions};
+use crate::{CreateOptions, MemoryOptions, OpenOptions};
 
 fn open_options() -> OpenOptions {
     OpenOptions {
@@ -26,13 +26,18 @@ fn lazy_workload(lazy: bool) -> (String, Vec<u8>) {
         if lazy { "lazy" } else { "eager" }
     ));
     let _ = std::fs::remove_file(&path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        page_size: 4096,
-        skip_fsync: true,
-        locking: Locking::Exclusive,
-        ..CreateOptions::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 4096,
+            open: OpenOptions {
+                skip_fsync: true,
+                locking: Locking::Exclusive,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     let mut sess = db.session(SessionOptions::default());
     let mut out = String::new();
@@ -279,13 +284,18 @@ fn root_workload(lazy: bool) -> (String, Vec<u8>) {
         if lazy { "lazy" } else { "eager" }
     ));
     let _ = std::fs::remove_file(&path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        page_size: 512,
-        skip_fsync: true,
-        locking: Locking::Exclusive,
-        ..CreateOptions::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 512,
+            open: OpenOptions {
+                skip_fsync: true,
+                locking: Locking::Exclusive,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     let mut sess = db.session(SessionOptions::default());
     let mut out = String::new();
@@ -402,7 +412,7 @@ fn lazy_root_leaves_match_eager_root_leaves() {
 /// committed storage after every statement and the query results.
 fn shrink_workload(lazy: bool) -> String {
     leaf_lazy::set(lazy);
-    let db = Database::create(CreateOptions::default()).unwrap();
+    let db = Database::create_memory(MemoryOptions::default()).unwrap();
     let mut sess = db.session(SessionOptions::default());
     let mut out = String::new();
 
@@ -490,13 +500,18 @@ fn exceptions_workload(lazy: bool, exceptions: bool) -> (String, Vec<u8>) {
         if exceptions { "exc" } else { "plain" }
     ));
     let _ = std::fs::remove_file(&path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        page_size: 4096,
-        skip_fsync: true,
-        locking: Locking::Exclusive,
-        ..CreateOptions::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 4096,
+            open: OpenOptions {
+                skip_fsync: true,
+                locking: Locking::Exclusive,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     let mut sess = db.session(SessionOptions::default());
     let mut out = String::new();

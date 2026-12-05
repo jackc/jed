@@ -271,7 +271,7 @@ func wantEnumRows(t *testing.T, db dbHandle, sql string, want [][]string) {
 func TestEnumAddValueOverDemandPagedFile(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "paged.jed")
-	db, err := Create(CreateOptions{Path: path, PageSize: 256, SkipFsync: true})
+	db, err := Create(path, CreateOptions{PageSize: 256, Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}

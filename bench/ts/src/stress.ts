@@ -19,7 +19,12 @@ import { join } from "node:path";
 
 import { parse as parseToml } from "smol-toml";
 
-import { createDatabase, type Database, type Session, render } from "../../../impl/ts/src/lib.ts";
+import {
+  createMemoryDatabase,
+  type Database,
+  type Session,
+  render,
+} from "../../../impl/ts/src/lib.ts";
 
 import { Checksum, Prng } from "./lib.ts";
 
@@ -313,7 +318,7 @@ function runFile(path: string, forceSequential: boolean): StressResult {
   res.mode = sequential ? "sequential" : "threaded";
 
   try {
-    const db = createDatabase({});
+    const db = createMemoryDatabase();
     setup(db, f.setup);
     res.invariant_checks = runSequential(db, f);
     res.duration_ms = Math.round(performance.now() - start);

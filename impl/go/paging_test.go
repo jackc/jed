@@ -290,16 +290,16 @@ func TestRejectsNonPowerOfTwoPageSize(t *testing.T) {
 	}
 }
 
-// TestInMemoryCreateRejectsInvalidPageSize: an invalid page size is 0A000 for an in-memory Create
-// too, not a panic (api.md §2.1) — the in-memory image is built at the page size, so Create checks
-// it before choosing a backing.
+// TestInMemoryCreateRejectsInvalidPageSize: an invalid page size is 0A000 for CreateMemory
+// too, not a panic (api.md §2.1) — the in-memory image is built at the page size, so CreateMemory
+// checks it before building anything.
 func TestInMemoryCreateRejectsInvalidPageSize(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		pageSize uint32
 		cause    string
 	}{{1000, "power of two"}, {128, "too small"}, {131072, "too large"}} {
-		db, err := Create(CreateOptions{PageSize: tc.pageSize})
+		db, err := CreateMemory(MemoryOptions{PageSize: tc.pageSize})
 		if db != nil {
 			db.Close()
 			t.Fatalf("page size %d was accepted", tc.pageSize)
@@ -410,7 +410,7 @@ func TestInSessionTableJoinsResidencyFlip(t *testing.T) {
 		}
 	}
 	t.Run("in-memory", func(t *testing.T) {
-		db, err := Create(CreateOptions{PageSize: 256})
+		db, err := CreateMemory(MemoryOptions{PageSize: 256})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -418,7 +418,7 @@ func TestInSessionTableJoinsResidencyFlip(t *testing.T) {
 		run(t, db)
 	})
 	t.Run("file-create-session", func(t *testing.T) {
-		db, err := Create(CreateOptions{Path: filepath.Join(t.TempDir(), "flip.jed"), PageSize: 256, SkipFsync: true})
+		db, err := Create(filepath.Join(t.TempDir(), "flip.jed"), CreateOptions{PageSize: 256, Open: OpenOptions{SkipFsync: true}})
 		if err != nil {
 			t.Fatal(err)
 		}

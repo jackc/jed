@@ -29,7 +29,7 @@ func relaxedDB(t *testing.T, path string, pageSize uint32, inline bool) *Databas
 func relaxedDBTimed(t *testing.T, path string, pageSize uint32, inline bool, intervalMs uint64, env *Environment) *Database {
 	t.Helper()
 	interval := millisDuration(intervalMs)
-	db, err := Create(CreateOptions{Path: path, PageSize: pageSize, Synchronous: SynchronousOff, FlushInterval: &interval, Environment: env})
+	db, err := Create(path, CreateOptions{PageSize: pageSize, Open: OpenOptions{Synchronous: SynchronousOff, FlushInterval: &interval, Environment: env}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +328,7 @@ func TestRelaxedCloseReportsAFailedFlush(t *testing.T) {
 
 func TestSynchronousOnKeepsTxidParitySlots(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "on.jed")
-	db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+	db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -519,7 +519,7 @@ func TestRelaxedDeadlineIsPerDatabase(t *testing.T) {
 	db := relaxedDBTimed(t, path, 0, true, 1000, env)
 	defer db.Close()
 	other := filepath.Join(dir, "other.jed")
-	created, err := Create(CreateOptions{Path: other, Environment: env})
+	created, err := Create(other, CreateOptions{Open: OpenOptions{Environment: env}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -569,7 +569,7 @@ func TestRelaxedStoragePrecheckIgnoresTheDeadline(t *testing.T) {
 		var db *Database
 		if mode == "on" {
 			var err error
-			db, err = Create(CreateOptions{Path: path, PageSize: 512, Environment: env})
+			db, err = Create(path, CreateOptions{PageSize: 512, Open: OpenOptions{Environment: env}})
 			if err != nil {
 				t.Fatal(err)
 			}

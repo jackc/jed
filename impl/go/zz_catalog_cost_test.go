@@ -44,7 +44,7 @@ func TestCatalogCostExperiment(t *testing.T) {
 		t.Skip("set JED_FORMAT_EXP=1")
 	}
 	ctx := context.Background()
-	db, err := Create(CreateOptions{Path: filepath.Join(t.TempDir(), "cat.jed"), SkipFsync: true, Locking: LockingNone})
+	db, err := Create(filepath.Join(t.TempDir(), "cat.jed"), CreateOptions{Open: OpenOptions{SkipFsync: true, Locking: LockingNone}})
 	if err != nil {
 		t.Fatal(err)
 	}

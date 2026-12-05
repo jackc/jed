@@ -2,10 +2,10 @@
 //! NOT NULL (23502) and unique-PK (23505) enforcement, storage in PK order.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn db_with(sql: &[&str]) -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for s in sql {
@@ -82,7 +82,7 @@ fn int32_and_int64_overflow_boundaries() {
 
 #[test]
 fn insert_into_missing_table_traps() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let err = db

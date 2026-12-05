@@ -822,8 +822,8 @@ file, which would otherwise grow until the disk fills (§8.7).
 ### 8.1 The setting
 
 `max_storage_bytes` is a **database setting**, not a session setting. It is fixed
-when an in-memory database is created (`create(opts)` with no `path`, Rust
-`CreateOptions { max_storage_bytes }`, Go `CreateOptions.MaxStorageBytes`, TS
+when an in-memory database is created (`create_memory(opts)`, Rust
+`MemoryOptions { max_storage_bytes }`, Go `MemoryOptions.MaxStorageBytes`, TS
 `maxStorageBytes`) or when an in-memory database is attached (an option on the in-memory attach source,
 Rust `AttachSource::memory().max_storage_bytes(n)`,
 [attached-databases.md](attached-databases.md) §4). It can be changed on an open handle with
@@ -833,7 +833,7 @@ on the handle shares it. It is not persisted, not transactional, and not reachab
 from SQL. A positive value is the limit in bytes; **zero or negative means
 unlimited, which is the default**, for the same reason Q1 has no finite default
 (§2): a finite default would reject RAM-sized workloads that run today. This
-retires the provisional `memory_limit` `CreateOptions` knob in TODO.md and gives it
+retires the provisional `memory_limit` create knob in TODO.md and gives it
 the `max_*_bytes` name its siblings use.
 
 The same setting limits a **file-backed** database or file attachment (Q4c), over a

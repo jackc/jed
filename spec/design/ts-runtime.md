@@ -381,10 +381,15 @@ application interface would still need a concrete use case and evidence.
 ## 10. Implemented async host contract
 
 `jed-ts` exports the Node worker API; `jed-ts/browser` exports the browser worker API.
-Both expose `createDatabase(options)` and `openDatabase(path, options)` returning an
-`AsyncDatabase`. `backend` is fixed to `typescript` (the default); another value fails
-with `UNSUPPORTED`. A path selects a Node file or an OPFS name; create without a path
-selects the same page-backed in-memory host. `jed-ts/internal` and repository-relative
+Both expose `createDatabase(path, options)`, `createMemoryDatabase(options)` and
+`openDatabase(path, options)` returning an `AsyncDatabase` ([api.md](api.md) §2.1). `backend`
+is fixed to `typescript` (the default); another value fails with `UNSUPPORTED`. A path names a
+Node file or an OPFS name; `createMemoryDatabase` selects the page-backed in-memory host. The
+async option types layer the host fields (backend, runtime, Unicode/time-zone data, extension
+module; in the browser also `workerFactory`) over the core ones: Node `AsyncCreateOptions` /
+`AsyncMemoryOptions` / `AsyncOpenOptions`; browser `BrowserHostOptions`, `BrowserOpenOptions`,
+`BrowserCreateOptions = BrowserOpenOptions & { pageSize, kdf }`, `BrowserMemoryOptions`. An empty
+path or `readOnly` on a create fails in the worker as the core does (`22023`). `jed-ts/internal` and repository-relative
 core modules retain synchronous entry points for conformance and existing host tooling;
 they are not the application entry point. Rust and Go APIs are unchanged. `jed-ts` also exports
 `openRemoteDatabase(command, name, options)`, a page client over the stream transport run inside the
@@ -575,7 +580,7 @@ Data-only Unicode/time-zone bundles can be provided at open. Node additionally a
 trusted `extensionModule` file URL exporting `configure(EnvironmentBuilder)`; it loads and
 registers host functions inside the execution worker before opening storage.
 
-Browser `createDatabase` and `openDatabase` accept an optional `workerFactory: () => Worker`.
+Browser `createDatabase`, `createMemoryDatabase` and `openDatabase` accept an optional `workerFactory: () => Worker`.
 The factory runs in the calling thread and is omitted from the wire options. It must return a
 fresh, dedicated worker for that database handle; returning a worker already claimed by jed
 fails `PROTOCOL`, including after its original handle closed. Jed owns the returned worker,

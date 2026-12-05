@@ -61,37 +61,47 @@ mapping table in §6.
 
 ### 2.1 Opening a database
 
-Two lifecycle constructors, deliberately split — **`create` vs `open`** — because bringing a
-*fresh* database into being and attaching to an *existing* file are genuinely different
-operations (different preconditions, error modes, and which options apply). **`create` covers
-both backings**, in-memory and file: an in-memory database **is** a create — a fresh empty
-database that simply has no file behind it — so the backing is a **property of the create
-options**, not a separate constructor. This is why there is **no** in-memory-specific constructor
-(the former `new()` / `NewDatabase()` / `newInMemory()` are **removed**); see §2.1.1.
+Three lifecycle constructors, one per operation: **`create(path, opts)`** makes a new database
+file, **`create_memory(opts)`** makes a new in-memory database, and **`open(path, opts)`** opens an
+existing file. The backing is chosen by **which constructor is called**, never by an empty or
+sentinel path, and each takes only the options that mean something for it (§2.1.1).
 
-- **`create(opts)`** — make a **new** database, in-memory or file-backed. **`opts.path`** selects
-  the backing — **absent → in-memory** (never touches the filesystem), **present → a single file
-  at that path**. It is expressed as a genuine *optional*, never an overloaded empty-string
-  sentinel: Rust `path: Option<PathBuf>`, TS `path?: string`, Go `Path string` where the zero
-  value (`""`) is the documented "unset" (Go has no option type; the field name + doc carry the
-  intent, and no *positional* `create("")` exists to be hit by an uninitialized argument). This
-  deliberately does **not** follow SQLite/DuckDB's overloaded path string, whose `""` means
-  *opposite* things across those two engines (SQLite: a temp on-disk DB; DuckDB: in-memory).
-  **`opts.page_size`** (default **8192**, the [storage.md](storage.md) §3 default) is **locked into
-  the file's meta at creation** and cannot change thereafter; for an **in-memory** database it fixes
-  the tree fan-out the database would serialize to (the page-backed B-tree's fan-out tracks the page
-  size — [../fileformat/format.md](../fileformat/format.md), §9), so it is meaningful for both
-  backings. It must be a **power of two** in **`[256, 65536]`** — `MIN_PAGE_SIZE` (256) through
-  `MAX_PAGE_SIZE` (64 KiB; [../fileformat/format.md](../fileformat/format.md) *Page model*, the nine
-  legal values); a page size below the minimum is `0A000 feature_not_supported` "page size too
-  small", one above the maximum `0A000` "page size too large" (the cap bounds the largest single
-  allocation, including against a hostile file — §2.1 *open*), and a non-power-of-two value in range
-  `0A000` "page size must be a power of two". When a **path is given**, `create` writes an initial
-  empty durable image immediately (§3), so the file exists with its page size fixed, and if the path
-  **already exists** it is `58P02 duplicate_file` — `create` never clobbers. The **in-memory** path
-  cannot fail in substance, but `create` still returns the uniform `Result` / `(Database, error)`
-  signature (the error is invariably success in-memory) — a caller who wants an infallible in-memory
-  handle wraps `create` (§2.1.1).
+- **`create(path, opts)`** — make a **new** database file at `path`. `create` writes an initial
+  empty durable image immediately (§3), so the file exists with its page size fixed. If the path
+  **already exists** it is `58P02 duplicate_file` — `create` never clobbers. An **empty** path is
+  `22023 invalid_parameter_value` ("database path must not be empty"): no string selects the
+  in-memory backing. `opts` is the **create-time file settings** — `page_size` and the passphrase
+  `kdf` parameters, both recorded in the file — plus the **open settings** (`OpenOptions`, below),
+  which configure the returned handle exactly as `open` would (cache budget, `work_mem`,
+  durability, locking, owner settings, environment, storage limit, credential, scratch
+  encryption). `read_only` is the one open setting that contradicts creating a file: set on a
+  create it is `22023`. Rust `CreateOptions { page_size, kdf, open: OpenOptions }` and Go
+  `CreateOptions{PageSize, KDF, Open OpenOptions}` carry the open settings as a nested field; TS
+  flattens them (`CreateOptions = OpenOptions & { pageSize?, kdf? }`), the idiomatic object form.
+- **`create_memory(opts)`** — make a **new in-memory** database that never touches the
+  filesystem. `opts` (`MemoryOptions`) has exactly the settings an in-memory database uses:
+  `page_size`, `environment`, and `max_storage_bytes` — the same set `deserialize` takes (§2.8),
+  plus the page size an empty image has no other source for. File-only settings (durability,
+  locking, encryption, cache budget) are not fields, so they cannot be passed and silently
+  ignored.
+- **`page_size`** (both creates; default **8192**, the [storage.md](storage.md) §3 default) is
+  **locked into the file's meta at creation** and cannot change thereafter; for an **in-memory**
+  database it fixes the tree fan-out the database would serialize to (the page-backed B-tree's
+  fan-out tracks the page size — [../fileformat/format.md](../fileformat/format.md), §9), so it is
+  meaningful for both backings. It must be a **power of two** in **`[256, 65536]`** —
+  `MIN_PAGE_SIZE` (256) through `MAX_PAGE_SIZE` (64 KiB; [../fileformat/format.md](../fileformat/format.md)
+  *Page model*, the nine legal values); a page size below the minimum is `0A000
+  feature_not_supported` "page size too small for the format", one above the maximum `0A000` "page
+  size too large for the format" (the cap bounds the largest single allocation, including against a hostile file — §2.1
+  *open*), and a non-power-of-two value in range `0A000` "page size must be a power of two". Both
+  creates check it **before** building anything.
+- **Check order (pinned, so cores agree when several checks fail).** File `create`: (1) empty path
+  `22023`; (2) the open settings' own validation, as `open` does it (durations, limits — `22023`);
+  (3) `read_only` `22023`; (4) `page_size` `0A000`; then the file checks (encrypted minimum page
+  size `0A000`, existing path `58P02`, locking). `create_memory`: (1) `max_storage_bytes` `22023`;
+  (2) `page_size` `0A000`. Every one of these fails before anything is created. Once its options
+  are valid the in-memory create cannot fail in substance, but it still returns the uniform
+  `Result` / `(Database, error)` signature (§2.1.1).
 - **`open(path, opts?)`** — open an **existing** file: load it ([../fileformat/format.md](../fileformat/format.md)),
   adopting its recorded `page_size` and `txid`. The recorded `page_size` is validated to the same
   **power-of-two `[256, 65536]`** rule as `create` (above); a value outside the range *or* not a power
@@ -216,8 +226,8 @@ siblings, whose option default genuinely *is* `0` ⇒ unlimited). An **in-memory
 mirroring the buffer pool's in-memory residency). Same shape across cores; the bare `open(path)`
 form uses the default.
 
-**Fsync off — a dev/testing handle setting.** `create`/`open`'s `skip_fsync` (Rust
-`CreateOptions.skip_fsync` + `OpenOptions.skip_fsync` / Go `.SkipFsync` / TS `{ skipFsync }`; default
+**Fsync off — a dev/testing handle setting.** `open`'s `skip_fsync`, which a file `create`
+takes through its open settings (Rust `OpenOptions.skip_fsync` / Go `.SkipFsync` / TS `{ skipFsync }`; default
 **off**) turns the per-commit `fdatasync` barrier into a **no-op**. A commit still writes the
 **identical bytes in the same order** — the setting is byte/cost/result-neutral and **never changes
 what a query observes** — only the flush-to-platter is skipped, so a steady-state commit pays no I/O
@@ -232,8 +242,8 @@ stored in the file); an **in-memory** database ignores it (it never fsyncs). Dis
 cores. (The positively-oriented name `skip_fsync` reads as the action it performs, in the stdlib
 `SkipVerify` tradition — the safe default is the zero value.)
 
-**Relaxed durability — `synchronous`.** `create`/`open`'s `synchronous` (Rust
-`CreateOptions.synchronous` + `OpenOptions.synchronous: Synchronous::{On, Off}` / Go `.Synchronous`
+**Relaxed durability — `synchronous`.** `open`'s `synchronous`, which a file `create`
+takes through its open settings (Rust `OpenOptions.synchronous: Synchronous::{On, Off}` / Go `.Synchronous`
 with `SynchronousOn` (the zero value) and `SynchronousOff` / TS `{ synchronous: 'on' | 'off' }`; default
 **`on`**) chooses when a commit's durable barrier runs (transactions.md §9). Under `off` a commit is
 visible and acknowledged once its pages and meta are written, and one later **flush** makes a run of
@@ -249,37 +259,47 @@ it. Results, plans, cost, and file bytes are the same as without the background 
 flusher, in every core: file bytes are a function of the commit sequence and its clock readings.
 Combined with `skip_fsync`, the deferred barrier is itself a no-op.
 
-#### 2.1.1 One create, no in-memory constructor
+#### 2.1.1 Three constructors, one per operation
 
-The interface is deliberately **two constructors** — `create` (fresh, either backing) and `open`
-(existing file) — and nothing else. The earlier surface had **five** overlapping entry points
-(an in-memory `new()`, an in-memory-with-page-size variant, a file `create`, a file `open`, and a
-hidden open-with-options); the first two **collapse into `create`** because they are the same
-operation on a different backing. Three decisions fix the shape:
+The interface is **three constructors** — `create` (new file), `create_memory` (new in-memory
+database) and `open` (existing file) — and nothing else. The earlier surface had five overlapping
+entry points; a later one folded the in-memory and file creates into a single `create(opts)`
+whose absent `path` meant in-memory. That was reversed for three reasons:
 
-- **In-memory is signalled by an absent path, not its own constructor.** The knob analysis is
-  what makes this clean: every option an in-memory database will *ever* accept is a **subset** of a
-  file's (see the "future create-time knobs" note below), so one `CreateOptions` carries both
-  backings and only grows in shared directions — parallel constructors would drift, a single
-  `create(opts)` absorbs each new knob in one place.
-- **No infallible in-memory convenience in the core surface.** `create` returns the fallible
-  `Result` / `(Database, error)` uniformly, even though the in-memory path cannot fail. Wrapping it
-  in an infallible helper is trivial and belongs to the **caller**, not the core API — and the
-  cores' own **test suites are exactly that caller**, unwrapping the infallible in-memory `create`
-  in whatever form suits each test layout (Go an in-package `memDB()` helper; TS a `memDb()` test
-  util; Rust, whose integration tests are separate crates, an inline
-  `Database::create(CreateOptions::default()).unwrap()` or a shared `tests/common` helper). That is
-  where an infallible in-memory handle lives — a test/host convenience, never public core API.
+- **An absent path is not an explicit choice.** `create(CreateOptions{Path: cfg.Path})` with an
+  unset configuration value silently created an in-memory database, and every write was lost at
+  close. The struct field hid the empty-string sentinel without removing it. A file create now
+  refuses an empty path (`22023`), and in-memory is spelled at the call site.
+- **The in-memory backing uses a small subset of the options.** Of the single create's ~20
+  fields, an in-memory database used three (`page_size`, `environment`, `max_storage_bytes`); the
+  rest were ignored or rejected at runtime (a credential was `55000`). A dedicated `MemoryOptions`
+  makes those misuses unrepresentable.
+- **The real drift was between create and open.** The file create copied ~13 of `open`'s fields by
+  hand and had already lost `cache_bytes` and `work_mem`, so a created handle could not set its
+  cache budget without closing and reopening. Carrying `OpenOptions` inside `CreateOptions` makes
+  every open setting a create setting by construction.
+
+Two earlier decisions stand:
+
+- **No infallible in-memory convenience in the core surface.** `create_memory` returns the
+  fallible `Result` / `(Database, error)` (an invalid `page_size` is `0A000`, an invalid
+  `max_storage_bytes` `22023`). Wrapping it in an
+  infallible helper belongs to the **caller** — the cores' own test suites are exactly that caller
+  (Go an in-package `memDB()` helper; TS a `memDb()` test util; Rust an inline
+  `Database::create_memory(MemoryOptions::default()).unwrap()` or a shared `tests/common` helper).
 - **`open` is *not* folded into `create`.** Open-existing is a genuinely different operation — the
   file must exist (`58P01` otherwise), it adopts the file's already-locked `page_size`/`txid` and so
-  takes **no** `page_size`, and its failure modes differ. Collapsing it into `create` would be
-  SQLite's flag-soup (`SQLITE_OPEN_CREATE` toggling create-vs-open on one call); keeping the two
-  split keeps each intent explicit.
+  takes **no** `page_size`, and its failure modes differ. A create-or-open flag would be SQLite's
+  flag-soup (`SQLITE_OPEN_CREATE`). A host that reads one configuration string ("memory" or a
+  path, created if missing) maps it onto these constructors in its own layer; a race-free
+  open-or-create helper built from `open` and `create` (retrying on `58P01`/`58P02`) is a possible
+  host-layer addition, not a mode of either constructor.
 
-**Future create-time knobs (the shared `CreateOptions` is their one home).** `page_size` is the only
-create-time knob today. The neighbouring embedded engines point at what comes next, and every
-candidate is either backing-agnostic or a subset of the file case — so each lands as a new
-`CreateOptions` field, not a new constructor:
+**Future create-time knobs.** `page_size` and `kdf` are the only create-time knobs today; a
+handle setting that also applies to an in-memory database lands in both `OpenOptions` and
+`MemoryOptions`. The neighbouring embedded engines point at what comes next, and every
+candidate is either backing-agnostic or a subset of the file case — so each lands as an options
+field, not a new constructor:
 
 - **A memory ceiling** — the standout. It is the in-memory twin of the file handle's
   `open` `cache_bytes` buffer-pool budget (§2.1): `cache_bytes` bounds the resident *cache* of a
@@ -898,11 +918,11 @@ the values unknown.
 
 | Concept / op | Rust | Go | TS |
 |---|---|---|---|
-| create (in-memory or file) | `Database::create(opts) -> Result<Database>` (`opts.path: Option<PathBuf>`) | `Create(opts) (*Database, error)` (`opts.Path string`) | `createDatabase(opts): Database` (`opts.path?`) |
+| create file | `Database::create(path, CreateOptions) -> Result<Database>` | `Create(path, CreateOptions) (*Database, error)` | `createDatabase(path, opts?): Database` |
+| create in-memory | `Database::create_memory(MemoryOptions) -> Result<Database>` | `CreateMemory(MemoryOptions) (*Database, error)` | `createMemoryDatabase(opts?): Database` |
 | open file | `Database::open(path) -> Result<Database>` | `Open(path, OpenOptions{}) (*Database, error)` | `openDatabase(path): Database` |
 | open file with options | `Database::open_with_options(path, OpenOptions) -> Result<Database>` | `Open(path, OpenOptions) (*Database, error)` | `openDatabase(path, OpenOptions): Database` |
-| in-memory (no path) | `Database::create(CreateOptions::default())` | `Create(CreateOptions{})` | `createDatabase({})` |
-| infallible in-memory (test/host helper) | `fn mem_db()` wrapping `create` | `memDB()` wrapping `Create` | `memDb()` wrapping `createDatabase` |
+| infallible in-memory (test/host helper) | `fn mem_db()` wrapping `create_memory` | `memDB()` wrapping `CreateMemory` | `memDb()` wrapping `createMemoryDatabase` |
 | commit (current tx) | `db.commit() -> Result<()>` | — (end the `Transaction`, §11.8) | `commit(db): void` |
 | rollback (current tx) | `db.rollback() -> Result<()>` | — (end the `Transaction`, §11.8) | `rollback(db): void` |
 | begin | `db.begin(writable) -> Result<Transaction>` | `db.Begin(ctx, TxOptions) (*Transaction, error)` (also on `Session`) | `begin(db, writable): Transaction` |
@@ -923,7 +943,7 @@ the values unknown.
 | set cost ceiling (§8) | `db.set_max_cost(limit)` | `session.SetMaxCost(limit) error` (§11.8 limit rule) | `db.setMaxCost(limit)` |
 | set input-size limit (§8) | `db.set_max_sql_length(bytes)` | `session.SetMaxSQLLength(bytes) error` | `db.setMaxSqlLength(bytes)` |
 | build an environment (§10, environment.md) | `Environment::builder()…build()` | `NewEnvironmentBuilder()` … `b.Build()` | `Environment.builder()…build()` |
-| install an environment | `CreateOptions { environment, .. }` / `OpenOptions { environment, .. }` | `CreateOptions{Environment: env}` / `OpenOptions{Environment: env}` | `createDatabase({ environment })` / `openDatabase(path, { environment })` |
+| install an environment | `MemoryOptions { environment, .. }` / `OpenOptions { environment, .. }` | `MemoryOptions{Environment: env}` / `OpenOptions{Environment: env}` | `createMemoryDatabase({ environment })` / `openDatabase(path, { environment })` |
 | read the handle's environment | `db.environment()` | `db.Environment()` | `db.environment()` |
 | load Unicode / time-zone data (collation.md §4, timezones.md §3.3) | `builder.load_unicode_data(&b)?` / `.load_time_zone_data(&b)?` | `b.LoadUnicodeData(data)` / `b.LoadTimeZoneData(data)` | `builder.loadUnicodeData(bytes)` / `.loadTimeZoneData(bytes)` |
 | install random / clock source (§10) | `builder.random_source(s)` / `.clock_source(c)` | `b.SetRandomSource(s)` / `b.SetClockSource(c)` | `builder.randomSource(s)` / `.clockSource(c)` |
@@ -1478,7 +1498,7 @@ shared millisecond units, page-service protocol, and other language APIs are unc
 - `SessionOptions.LockTimeout` is a duration; zero retains the unlimited default.
   `Session.LockTimeout()` returns a duration and `SetLockTimeout(time.Duration) error`
   rejects a negative value without changing the current setting.
-- `CreateOptions` and `OpenOptions` expose `FlushInterval`, `FileLockTimeout`,
+- `OpenOptions` (and so a file create's `CreateOptions.Open`) exposes `FlushInterval`, `FileLockTimeout`,
   `IdleInTransactionTimeout`, `IdleSessionTimeout`, `YieldGrace`, and `ShutdownGrace`
   as `*time.Duration`. `AttachFileOptions.FileLockTimeout` uses the same type.
   Nil selects the existing default; a pointer to zero retains each field's explicit-zero
@@ -1559,7 +1579,7 @@ behavior, SQL results, errors and costs are unchanged; only the Go host surface 
 - **Limits.** Every size and count limit takes one rule: a positive value is the limit, `0` the
   documented default, `Unlimited` (`-1`) no limit, and any other negative value `22023`. It covers
   `SessionOptions`, the `Session` setters (which return an error) and getters (which report a
-  default as its number and no limit as `Unlimited`), `CreateOptions` / `OpenOptions` /
+  default as its number and no limit as `Unlimited`), `MemoryOptions` / `OpenOptions` /
   `DeserializeOptions` (`MaxStorageBytes`, `CacheBytes`, `WorkMem`, `MaxConnections`),
   `AttachSource.WithMaxStorageBytes`, `Database.SetMaxStorageBytes` and
   `IntegrityCheckOptions.MaxFindings`. The defaults are the shared ones, so `MaxCost: 0` is still
@@ -1656,7 +1676,7 @@ cost** — the defaults match):
 | register | `let b = b.register_function(HostFunction::new("f", vec![ScalarType::Int64, ScalarType::Int64], ScalarType::Int64, Box::new(\|a\| Ok(...))).cost(3))?` | `b.RegisterFunction(NewHostFunction("f", []string{"i64","i64"}, "i64", func(a []Value) (Value, error) { ... }).WithCost(3))` | `b.registerFunction({ name: "f", argTypes: ["i64","i64"], result: "i64", kernel: (a) => ..., cost: 3n })` |
 | batch kernel | `HostFunction::batched("f", vec![ScalarType::Int64], ScalarType::Int64, Box::new(\|args, out\| { out.extend(…); Ok(()) }))` | `NewHostBatchFunction("f", []string{"i64"}, "i64", func(args [][]Value, out []Value) ([]Value, error) { …; return out, nil })` | `b.registerFunction({ name: "f", argTypes: ["i64"], result: "i64", batchKernel: (args, out) => { out.push(…) } })` |
 | index-backing | `HostFunction::new(…).volatility(Volatility::Immutable).component_id("com.example/f").semantic_version(1)` | `NewHostFunction(…).WithVolatility(VolatilityImmutable).WithComponentID("com.example/f").WithSemanticVersion(1)` | `{ …, volatility: "immutable", componentId: "com.example/f", semanticVersion: 1 }` |
-| install | `Database::create(CreateOptions { environment: b.build(), ..Default::default() })` | `Create(CreateOptions{Environment: b.Build()})` | `createDatabase({ environment: b.build() })` |
+| install | `Database::create_memory(MemoryOptions { environment: b.build(), ..Default::default() })` | `CreateMemory(MemoryOptions{Environment: b.Build()})` | `createMemoryDatabase({ environment: b.build() })` |
 
 Then a query calls the function by name: `SELECT f(a, b) FROM t`. The kernel receives the evaluated
 argument values (never NULL) and returns a `Value` (or raises an `EngineError` — a Rust `Result`, a
@@ -1706,9 +1726,9 @@ iterators — are the host's memory.
 size (§8.2); a **file-backed** database by its live pages — those reachable from
 its catalog root — times its page size (§8.7), so neither free pages nor the
 file's length count. It belongs to the database, not a session: set it with
-`CreateOptions { max_storage_bytes }` (Rust i64) / `CreateOptions.MaxStorageBytes`
-(Go int64) / `maxStorageBytes` (TS) on `create`, with the same field of the open
-options on a file `open`, with the attach source's option (Rust
+`MemoryOptions { max_storage_bytes }` (Rust i64) / `MemoryOptions.MaxStorageBytes`
+(Go int64) / `maxStorageBytes` (TS) on `create_memory`, with the same field of the open
+options on a file `create` or `open`, with the attach source's option (Rust
 `AttachSource::memory().max_storage_bytes(n)` or `AttachSource::file(p).max_storage_bytes(n)`
 and their Go/TS equivalents), or later with `set_max_storage_bytes(name, n)` /
 `SetMaxStorageBytes` / `setMaxStorageBytes`, where `name` is `main` or an
@@ -1728,7 +1748,7 @@ always admitted. Not persisted, not transactional, and not reachable from SQL.
 A file database may be created **encrypted** ([encryption.md](encryption.md); bytes in
 [../fileformat/encrypted.md](../fileformat/encrypted.md)): pass a **credential** on `create` —
 a passphrase (stretched with Argon2id) or a 32-byte key the host keeps elsewhere — and the same
-credential to every later `open` and file `attach` (Rust `CreateOptions { credential, kdf }`,
+credential to every later `open` and file `attach` (Rust `CreateOptions { kdf, open: OpenOptions { credential, .. }, .. }`,
 `OpenOptions { credential }`, `AttachSource::file(p).credential(c)` with
 `Credential::Passphrase` / `Credential::Key`; Go and TS carry the same fields on their options). The
 credential is a host argument only: it is never stored, never a setting, and never reaches SQL or
@@ -1736,7 +1756,8 @@ an error message. An encrypted file needs a `page_size` of at least 1024.
 
 Failures are fail-closed: a credential that does not unwrap the file's key is `28P01`, an
 encrypted file opened without one `28P02`, a credential offered for a plaintext file `28P03`, a
-credential for an in-memory database `55000`, a page size below 1024 `0A000`. Under `locking =
+page size below 1024 `0A000`. An in-memory database has no credential field (`MemoryOptions`,
+§2.1), so it cannot be asked to encrypt. Under `locking =
 auto` an encrypted database is served like any other (encrypted.md §14): every process passes its
 own credential, a page client unlocks from the key block it reads through the owner, and a client
 connected across a rekey gets `28P04` and reopens. Compaction and backups keep the key (encrypted.md

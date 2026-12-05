@@ -1120,7 +1120,7 @@ cleanup, not a prerequisite. A suggested sequence:
 3. **Runtime host scalar *functions* over existing types only** (§4.2), *no persisted use* — the
    function-registry injection seam + signature overloading + volatility/cross-core/cost, batch-of-one.
    ✅ **landed (all three cores)**: an `ExtensionRegistry` (since absorbed into the `Environment`, environment.md) a host builds and passes in
-   `CreateOptions`/`OpenOptions`, frozen for the handle and shared into every session (streaming
+   `MemoryOptions`/`OpenOptions`, frozen for the handle and shared into every session (streaming
    included); a separate `HostFunc`/`hostFunc` resolved node reached **by id** through the registry
    alongside the untouched built-in dispatch; built-ins win an exact-signature collision (and, since the
    argument-coercion pass, a tied coercion — arg-coercion.md §4.2); `cost`

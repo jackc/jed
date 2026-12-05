@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createDatabase, type Database } from "../../../impl/ts/src/lib.ts";
+import { createMemoryDatabase, type Database } from "../../../impl/ts/src/lib.ts";
 import {
   BadVersionError,
   IrreversibleMigrationError,
@@ -24,7 +24,7 @@ const TESTDATA = join(import.meta.dirname, "../../testdata");
 const testdata = (sub: string): string => join(TESTDATA, sub);
 
 function memDb(): Database {
-  return createDatabase({});
+  return createMemoryDatabase();
 }
 
 function count(db: Database, sql: string): number {

@@ -1,5 +1,8 @@
 //! Host-only loading paths must not stage already committed GiST entries (§7).
-use jed::{AttachSource, CreateOptions, Database, DeserializeOptions, Locking, SessionOptions};
+use jed::{
+    AttachSource, CreateOptions, Database, DeserializeOptions, Locking, MemoryOptions, OpenOptions,
+    SessionOptions,
+};
 
 #[test]
 fn gist_deserialize_has_no_pending_writes() {
@@ -15,12 +18,17 @@ fn check_gist_load(mode: &str) {
     let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("gist_load_memory_{mode}.jed"));
     let _ = std::fs::remove_file(&path);
-    let source = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        skip_fsync: true,
-        locking: Locking::None,
-        ..Default::default()
-    })
+    let source = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                locking: Locking::None,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap();
     let mut initial = source.session(SessionOptions::default());
     for sql in [
@@ -39,7 +47,7 @@ fn check_gist_load(mode: &str) {
             "t",
         )
     } else {
-        let db = Database::create(CreateOptions::default()).unwrap();
+        let db = Database::create_memory(MemoryOptions::default()).unwrap();
         db.attach(
             "aux",
             AttachSource::file(&path).locking(Locking::None),

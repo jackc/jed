@@ -232,7 +232,7 @@ test("a throwing hook propagates and leaves later events queued", () => {
 test("compaction is not reported", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-notify-"));
   try {
-    const db = createDatabase({ path: join(dir, "compact.jed"), pageSize: 4096, skipFsync: true });
+    const db = createDatabase(join(dir, "compact.jed"), { pageSize: 4096, skipFsync: true });
     db.execute("CREATE TABLE t (id i64 PRIMARY KEY)");
     const base = db.dataVersion("main");
     const log = record(db);

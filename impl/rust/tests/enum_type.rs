@@ -4,7 +4,7 @@
 //! sort-key exhaustion bound (`54000`) after well over a thousand insertions at one position.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, OpenOptions, Outcome, Session, SessionOptions};
+use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, Outcome, Session, SessionOptions};
 
 fn run(db: &mut Session, sql: &str) {
     db.query_outcome(sql, &[])
@@ -61,12 +61,17 @@ fn add_value_over_a_demand_paged_file() {
     let path = tmp("paged");
     remove_db(&path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(path.clone()),
-            skip_fsync: true,
-            page_size: 256,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: 256,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap()
         .session(SessionOptions::default());
         run(&mut db, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
@@ -145,7 +150,7 @@ fn add_value_over_a_demand_paged_file() {
 /// is usable at once (enum.md §1.1, the ledgered divergence from PostgreSQL's 55P04).
 #[test]
 fn add_value_rolls_back() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE mood AS ENUM ('sad', 'happy')");
@@ -170,7 +175,7 @@ fn add_value_rolls_back() {
 /// catalog generation moved, and a bound text parameter reads by `enum_in`.
 #[test]
 fn prepared_plan_sees_an_added_label() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE mood AS ENUM ('sad', 'happy')");
@@ -212,7 +217,7 @@ fn query_values(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
 /// past 255 bytes `ADD VALUE` is `54000` and changes nothing (enum.md §3).
 #[test]
 fn sort_key_exhaustion_is_54000() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE e AS ENUM ('a', 'b')");
@@ -245,7 +250,7 @@ fn sort_key_exhaustion_is_54000() {
 /// `enum_in` and keeps its default as the label's expression default; retyped back, the labels render.
 #[test]
 fn view_dependency_and_retype() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     run(&mut db, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");

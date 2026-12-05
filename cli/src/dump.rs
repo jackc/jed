@@ -23,12 +23,12 @@ struct Shadow(Option<jed::Session>);
 
 impl Shadow {
     fn new(env: &jed::Environment) -> Shadow {
-        let opts = jed::CreateOptions {
+        let opts = jed::MemoryOptions {
             environment: env.clone(),
-            ..jed::CreateOptions::default()
+            ..jed::MemoryOptions::default()
         };
         Shadow(
-            jed::Database::create(opts)
+            jed::Database::create_memory(opts)
                 .ok()
                 .map(|d| d.session(jed::SessionOptions::default())),
         )
@@ -643,7 +643,7 @@ mod tests {
     }
 
     fn rich_db() -> jed::Session {
-        let mut db = jed::Database::create(jed::CreateOptions::default())
+        let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         for sql in [
@@ -733,7 +733,7 @@ mod tests {
     fn dump_replays_to_an_identical_dump() {
         let mut db = rich_db();
         let first = dump_to_string(&mut db);
-        let mut replayed = jed::Database::create(jed::CreateOptions::default())
+        let mut replayed = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         for stmt in crate::splitter::split(&first).unwrap() {
@@ -752,7 +752,7 @@ mod tests {
 
     #[test]
     fn materialized_views_round_trip() {
-        let mut db = jed::Database::create(jed::CreateOptions::default())
+        let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         for sql in [
@@ -782,7 +782,7 @@ mod tests {
              REFRESH MATERIALIZED VIEW m2;\n\
              COMMIT;\n"
         );
-        let mut replayed = jed::Database::create(jed::CreateOptions::default())
+        let mut replayed = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         for stmt in crate::splitter::split(&first).unwrap() {
@@ -799,7 +799,7 @@ mod tests {
 
     #[test]
     fn empty_database_dumps_an_empty_transaction() {
-        let mut db = jed::Database::create(jed::CreateOptions::default())
+        let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         assert_eq!(dump_to_string(&mut db), "BEGIN;\nCOMMIT;\n");
@@ -810,7 +810,7 @@ mod tests {
     // byte-identical.
     #[test]
     fn generated_columns_round_trip() {
-        let mut db = jed::Database::create(jed::CreateOptions::default())
+        let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         for sql in [
@@ -835,7 +835,7 @@ mod tests {
              INSERT INTO g (id, a, c) VALUES (2, 7, NULL);\n\
              COMMIT;\n"
         );
-        let mut replayed = jed::Database::create(jed::CreateOptions::default())
+        let mut replayed = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         for stmt in crate::splitter::split(&first).unwrap() {
@@ -856,7 +856,7 @@ mod tests {
     }
 
     fn replay(script: &str) -> jed::Session {
-        let mut replayed = jed::Database::create(jed::CreateOptions::default())
+        let mut replayed = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         for stmt in crate::splitter::split(script).unwrap() {
@@ -889,7 +889,7 @@ mod tests {
     // replayed `serial` default names a sequence that exists, at the same position, still owned.
     #[test]
     fn sequences_and_serial_columns_round_trip() {
-        let mut db = jed::Database::create(jed::CreateOptions::default())
+        let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         for sql in [
@@ -1002,7 +1002,7 @@ mod tests {
     // its dumped values, a renamed sequence keeps its name, and the counter carries over.
     #[test]
     fn identity_columns_round_trip_with_their_sequences() {
-        let mut db = jed::Database::create(jed::CreateOptions::default())
+        let mut db = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         for sql in [
@@ -1037,7 +1037,7 @@ mod tests {
              SELECT setval('ids_fresh_seq', 2, true);\n\
              COMMIT;\n"
         );
-        let mut replayed = jed::Database::create(jed::CreateOptions::default())
+        let mut replayed = jed::Database::create_memory(jed::MemoryOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         for stmt in crate::splitter::split(&first).unwrap() {

@@ -223,7 +223,7 @@ test("file-backed paged reopen uses the index", () => {
   // (page_read is logical — buffer-pool-invisible), and stays maintainable.
   const dir = mkdtempSync(join(tmpdir(), "jed-"));
   const path = join(dir, "secondary_index_paged.jed");
-  const db = createDatabase({ path, pageSize: 256, skipFsync: true });
+  const db = createDatabase(path, { pageSize: 256, skipFsync: true });
   run(db, "CREATE TABLE t (id i32 PRIMARY KEY, v i32, w i32)");
   for (let i = 1; i <= 20; i++) {
     run(db, `INSERT INTO t VALUES (${i}, ${i % 5}, ${i})`);

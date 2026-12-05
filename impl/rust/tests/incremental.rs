@@ -47,12 +47,17 @@ fn a_single_row_commit_appends_only_the_dirty_path() {
     let path = tmp("incremental_small_growth.jed");
     let _ = std::fs::remove_file(&path);
     let ps = 256u64;
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        page_size: 256,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 256,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, pad text)", &[])
@@ -120,12 +125,17 @@ fn delete_heavy_history_reopens_correctly() {
     let path = tmp("incremental_deletes.jed");
     let _ = std::fs::remove_file(&path);
     let pad = "x".repeat(48);
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        page_size: 256,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 256,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, pad text)", &[])
@@ -159,11 +169,16 @@ fn delete_heavy_history_reopens_correctly() {
 fn meta_slots_alternate_across_commits() {
     let path = tmp("incremental_alternation.jed");
     let _ = std::fs::remove_file(&path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
 
@@ -198,11 +213,16 @@ fn meta_slots_alternate_across_commits() {
 fn torn_latest_commit_falls_back_to_prior_snapshot() {
     let path = tmp("incremental_torn_meta.jed");
     let _ = std::fs::remove_file(&path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY)", &[])
@@ -244,12 +264,17 @@ fn torn_latest_commit_falls_back_to_prior_snapshot() {
 fn small_database_file_stays_proportional() {
     let path = tmp("prealloc_small.jed");
     let _ = std::fs::remove_file(&path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(std::path::PathBuf::from(&path)),
-        skip_fsync: true,
-        page_size: 256,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        &path,
+        CreateOptions {
+            page_size: 256,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32)", &[])

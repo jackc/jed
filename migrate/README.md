@@ -64,7 +64,7 @@ m.migrate()?;
 **TypeScript**
 
 ```ts
-const db = createDatabase({ path: "app.jed" });
+const db = createDatabase("app.jed");
 const m = new Migrator(db, loadMigrations("migrations"));
 try { m.migrate(); } finally { m.close(); }
 ```

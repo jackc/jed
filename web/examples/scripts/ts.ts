@@ -1,6 +1,6 @@
 import { createDatabase, splitStatements, render } from 'jed-ts';
 
-const db = await createDatabase({ path: 'app.jed' });
+const db = await createDatabase('app.jed');
 try {
   // One implicit transaction: any statement error rolls the whole script back.
   // Result rows are discarded inside the worker, leaving an O(1) summary.

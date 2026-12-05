@@ -1,10 +1,10 @@
 //! Step 6: DELETE — predicate-matched removal, no-WHERE clears, three-valued logic,
 //! and the no-PK monotonic-rowid regression (DELETE then INSERT must not collide).
 
-use jed::{CreateOptions, Database, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Session, SessionOptions};
 
 fn db_with(stmts: &[&str]) -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for s in stmts {
@@ -26,7 +26,7 @@ fn setup() -> Session {
 
 #[test]
 fn delete_from_missing_table_traps() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(

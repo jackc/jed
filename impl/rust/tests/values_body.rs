@@ -8,7 +8,7 @@
 //! cost, and the error / narrowing codes (42601 / 42804 / 42703 / 42803 / 42P18).
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match db
@@ -60,7 +60,7 @@ fn cost(db: &mut Session, sql: &str) -> i64 {
 
 #[test]
 fn single_column_rows_default_name() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // Default column name is column1 (PostgreSQL), one row per VALUES row, in body order.
@@ -79,7 +79,7 @@ fn single_column_rows_default_name() {
 
 #[test]
 fn multi_column_and_rename_list() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // Two columns -> column1, column2; the rename list renames left-to-right.
@@ -110,7 +110,7 @@ fn multi_column_and_rename_list() {
 
 #[test]
 fn column_type_unification() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // int + int -> int (widths widen): all bare integer literals are i64 in jed.
@@ -150,7 +150,7 @@ fn column_type_unification() {
 
 #[test]
 fn params_typed_by_sibling_rows() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // A $1 in a column with a concrete sibling literal is typed by the unified column type.
@@ -172,7 +172,7 @@ fn params_typed_by_sibling_rows() {
 
 #[test]
 fn intrinsic_cost() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // The VALUES body charges row_produced per row (3); the outer SELECT charges row_produced per
@@ -193,7 +193,7 @@ fn intrinsic_cost() {
 
 #[test]
 fn errors() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     let cases: &[(&str, &str)] = &[

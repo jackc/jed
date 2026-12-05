@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Environment, HostFunction, ScalarType, SessionOptions};
+use jed::{Database, Environment, HostFunction, MemoryOptions, ScalarType, SessionOptions};
 
 fn unicode_bytes() -> Vec<u8> {
     let path =
@@ -31,7 +31,7 @@ fn answer(n: i64) -> HostFunction {
 }
 
 fn db_in(env: &Environment) -> Database {
-    Database::create(CreateOptions {
+    Database::create_memory(MemoryOptions {
         environment: env.clone(),
         ..Default::default()
     })

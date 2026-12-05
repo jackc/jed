@@ -49,7 +49,7 @@ func run() error {
 	}
 	ctx := context.Background()
 
-	db, err := jed.Create(jed.CreateOptions{Path: path, SkipFsync: true, Locking: jed.LockingNone, Credential: credential})
+	db, err := jed.Create(path, jed.CreateOptions{Open: jed.OpenOptions{SkipFsync: true, Locking: jed.LockingNone, Credential: credential}})
 	if err != nil {
 		return err
 	}

@@ -6,7 +6,7 @@
 //! jed types a bare integer literal / `ARRAY[…]` constructor as `i64`, so the bare cases use
 //! `i64`; column adaptation (`i32` column vs a bare `ARRAY[…]`) is exercised via a table.
 
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn err(db: &mut Session, sql: &str) -> String {
     db.query_outcome(sql, &[])
@@ -33,7 +33,7 @@ fn val(db: &mut Session, sql: &str) -> String {
 
 #[test]
 fn any_equality_is_in() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // x = ANY(arr) is x IN (the elements).
@@ -50,7 +50,7 @@ fn any_equality_is_in() {
 
 #[test]
 fn all_universal() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(val(&mut db, "SELECT 3 = ALL(ARRAY[3,3,3])"), "true");
@@ -66,7 +66,7 @@ fn all_universal() {
 
 #[test]
 fn ordering_operators() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(val(&mut db, "SELECT 5 < ANY(ARRAY[1,2,10])"), "true");
@@ -78,7 +78,7 @@ fn ordering_operators() {
 
 #[test]
 fn flattens_multidim_and_custom_lbounds() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // The comparison is over the FLATTENED element multiset (any dimensionality).
@@ -99,7 +99,7 @@ fn flattens_multidim_and_custom_lbounds() {
 
 #[test]
 fn text_elements() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(val(&mut db, "SELECT 'b' = ANY(ARRAY['a','b','c'])"), "true");
@@ -108,7 +108,7 @@ fn text_elements() {
 
 #[test]
 fn column_literal_adaptation() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, xs i32[])", &[])
@@ -136,7 +136,7 @@ fn column_literal_adaptation() {
 
 #[test]
 fn errors() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // A non-array right side is 42809 (op ANY/ALL (array) requires array on right side).

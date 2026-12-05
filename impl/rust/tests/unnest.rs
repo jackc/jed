@@ -7,7 +7,7 @@
 //! position 42883, the bare-untyped-NULL 42P18, a wrong arity / non-array 42883).
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn query(db: &mut Session, sql: &str) -> Vec<Vec<Value>> {
     match db
@@ -41,7 +41,7 @@ fn ints(ns: &[i64]) -> Vec<Vec<Value>> {
 
 #[test]
 fn names_and_types_its_column_at_the_element_type() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // An untyped ARRAY[…] literal is i64[] (jed's literal typing), so the column is i64.
@@ -75,7 +75,7 @@ fn names_and_types_its_column_at_the_element_type() {
 
 #[test]
 fn empty_and_null_arrays_yield_zero_rows() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     assert_eq!(
@@ -95,7 +95,7 @@ fn empty_and_null_arrays_yield_zero_rows() {
 
 #[test]
 fn alias_renames_the_single_column() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // PG's single-column function-alias rule: `AS g` makes the column `g`, so `g.unnest` is 42703.
@@ -114,7 +114,7 @@ fn alias_renames_the_single_column() {
 
 #[test]
 fn correlated_outer_array_column_and_sibling_are_legal_args() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, xs i32[])", &[])
@@ -157,7 +157,7 @@ fn correlated_outer_array_column_and_sibling_are_legal_args() {
 
 #[test]
 fn non_array_and_wrong_arity_are_undefined_function() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // A non-array argument has no anyarray overload.
@@ -172,7 +172,7 @@ fn non_array_and_wrong_arity_are_undefined_function() {
 
 #[test]
 fn bare_untyped_null_is_indeterminate_datatype() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // A bare untyped NULL leaves ELEM undeterminable — jed's polymorphic posture (PG would default
@@ -182,7 +182,7 @@ fn bare_untyped_null_is_indeterminate_datatype() {
 
 #[test]
 fn select_list_srf_position_is_deferred() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // unnest is a FROM-clause row source only this slice; in the SELECT list it is not a scalar
@@ -194,7 +194,7 @@ fn select_list_srf_position_is_deferred() {
 
 #[test]
 fn generated_row_cost_and_ceiling() {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     // '{…}'::i32[] is a const (no operator_eval): 3 generated_row + 3 row_produced.

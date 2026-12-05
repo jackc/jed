@@ -37,7 +37,7 @@ function seed(db: Handle): void {
 }
 
 function createSeeded(path: string): void {
-  const db = createDatabase({ path, pageSize: PAGE_SIZE, skipFsync: true });
+  const db = createDatabase(path, { pageSize: PAGE_SIZE, skipFsync: true });
   seed(db);
   db.close();
 }
@@ -192,7 +192,7 @@ test("chain sharing: a root leaf keeps in-session chains", () => {
   try {
     withDir("jed-chain-root-", (dir) => {
       const path = join(dir, "root.jed");
-      const db = createDatabase({ path, pageSize: PAGE_SIZE, skipFsync: true });
+      const db = createDatabase(path, { pageSize: PAGE_SIZE, skipFsync: true });
       const s = db.session();
       try {
         s.execute("CREATE TABLE r (id i32 PRIMARY KEY, body text, n i32)");

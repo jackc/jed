@@ -189,7 +189,7 @@ function pforWorkload(dir: string, cap: number): string {
   setLeafSizesCheck(true);
   setLeafPatchCheck(true);
   const path = join(dir, `pfor-${cap}.jed`);
-  let db = createDatabase({ path, pageSize: 4096, skipFsync: true });
+  let db = createDatabase(path, { pageSize: 4096, skipFsync: true });
   let sess = db.session();
   const out: string[] = [];
   try {

@@ -6,10 +6,13 @@
 // dependency-order tooling accessor the CLI dump uses.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Privilege, PrivilegeSet, Session, SessionOptions};
+use jed::{
+    CreateOptions, Database, MemoryOptions, Outcome, Privilege, PrivilegeSet, Session,
+    SessionOptions,
+};
 
 fn mem() -> Session {
-    Database::create(CreateOptions::default())
+    Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default())
 }
@@ -176,11 +179,7 @@ fn views_survive_commit_and_reopen() {
     let dir = tempfile_dir();
     let path = dir.join("views.jed");
     {
-        let db = Database::create(CreateOptions {
-            path: Some(path.clone()),
-            ..Default::default()
-        })
-        .unwrap();
+        let db = Database::create(path.clone(), CreateOptions::default()).unwrap();
         let mut s = db.session(SessionOptions::default());
         exec(&mut s, "CREATE TABLE t (a i32 PRIMARY KEY, b text)");
         exec(&mut s, "INSERT INTO t VALUES (1, 'x'), (2, 'y')");

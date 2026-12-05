@@ -61,7 +61,7 @@ class CountedSink implements SpillSink {
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "jed-blocking-test-"));
-  const database = createDatabase({ path: join(dir, "db.jed"), skipFsync: true });
+  const database = createDatabase(join(dir, "db.jed"), { skipFsync: true });
   const sink = new CountedSink(dir);
   (database as unknown as { core: { storage: Engine } }).core.storage.spillSink = sink;
   const db = database.session();

@@ -62,8 +62,7 @@ function query(db: Database, sql: string): Value[][] {
 // check builds name's logical database with sql, compares its sealed image with the golden, and reads
 // the golden back, checking probe against what the built database returns.
 function check(name: string, sql: string[], probe: string): void {
-  const db = createDatabase({
-    path: join(scratch, `golden_${name}`),
+  const db = createDatabase(join(scratch, `golden_${name}`), {
     pageSize: PAGE,
     skipFsync: true,
     credential: ENC_KEY,
@@ -140,8 +139,7 @@ test("encrypted_catalog", () => {
 // key-entropy draws.
 test("encrypted_rekey_index_table", () => {
   const path = join(scratch, "golden_rekey_index_table.jed");
-  const db = createDatabase({
-    path,
+  const db = createDatabase(path, {
     pageSize: PAGE,
     skipFsync: true,
     environment: insecureSeededKeyEntropy(Environment.builder(), ENC_SEED).build(),

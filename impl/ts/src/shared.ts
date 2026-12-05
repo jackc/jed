@@ -3404,9 +3404,9 @@ export class Database {
 }
 
 // buildInMemory builds a fresh, empty in-memory Database whose stores serialize/split at pageSize —
-// the in-memory backing of the unified createDatabase (spec/design/api.md §2.1.1). NOT part of the
+// the in-memory backing of createMemoryDatabase (spec/design/api.md §2.1.1). NOT part of the
 // public API: it is a module-level function, NOT re-exported by lib.ts. Its callers are file.ts's
-// createDatabase (the in-memory branch) and the tests' memDb helper; keeping it here (not in file.ts)
+// createMemoryDatabase and the tests' memDb helper; keeping it here (not in file.ts)
 // keeps shared.ts browser-clean (file.ts imports from shared.ts, never the reverse). The page-backed
 // B-tree's fan-out tracks the page size (spec/fileformat/format.md), so an in-memory tree must be
 // built at the size it will serialize to — a caller that round-trips through toImage(pageSize) passes
@@ -3420,11 +3420,11 @@ export class Database {
 // DeserializeOptions are the handle settings of an in-memory database built from bytes
 // (Database.deserialize, spec/design/api.md §2.8). Its page size and contents come from the image.
 export type DeserializeOptions = {
-  // The handle's Environment, as for CreateOptions.environment; the image's collation references
+  // The handle's Environment, as for MemoryOptions.environment; the image's collation references
   // resolve against it. Absent ⇒ a fresh empty environment.
   environment?: Environment;
   // The committed-storage limit in bytes (spec/design/memory.md §8), as for
-  // CreateOptions.maxStorageBytes. Zero, negative, or absent is unlimited (the default).
+  // MemoryOptions.maxStorageBytes. Zero, negative, or absent is unlimited (the default).
   maxStorageBytes?: bigint;
 };
 

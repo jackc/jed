@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, OpenOptions, SessionOptions};
+use jed::{CreateOptions, Database, MemoryOptions, OpenOptions, SessionOptions};
 
 const PAGE: u32 = 4096;
 const PS: usize = PAGE as usize;
@@ -40,12 +40,17 @@ fn exec(db: &Database, sql: &str) {
 /// A file database with dead pages, a persisted free list, overflow chains, a secondary index, and
 /// a GiST index, so a page-identical backup must walk every kind of page.
 fn backup_fixture(path: &Path) -> Database {
-    let db = Database::create(CreateOptions {
-        path: Some(path.to_path_buf()),
-        page_size: PAGE,
-        skip_fsync: true,
-        ..Default::default()
-    })
+    let db = Database::create(
+        path,
+        CreateOptions {
+            page_size: PAGE,
+            open: OpenOptions {
+                skip_fsync: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .expect("create file db");
     for sql in [
         "CREATE TABLE t (id i64 PRIMARY KEY, pad text, n i64)",
@@ -268,7 +273,7 @@ fn backup_preconditions() {
     );
     db.close().unwrap();
 
-    let mem = Database::create(CreateOptions {
+    let mem = Database::create_memory(MemoryOptions {
         page_size: PAGE,
         ..Default::default()
     })

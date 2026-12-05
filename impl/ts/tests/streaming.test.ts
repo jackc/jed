@@ -14,7 +14,13 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createDatabase, type Database, EngineError, type Session } from "../src/lib.ts";
+import {
+  createDatabase,
+  createMemoryDatabase,
+  type Database,
+  EngineError,
+  type Session,
+} from "../src/lib.ts";
 import { setAfterPersistHook } from "../src/shared.ts";
 import { Environment } from "../src/environment.ts";
 import {
@@ -187,7 +193,7 @@ test("direct row iteration and close do not evaluate or charge another row", () 
       return arg;
     },
   });
-  const db = createDatabase({ environment: builder.build() });
+  const db = createMemoryDatabase({ environment: builder.build() });
   const session = db.session();
   try {
     session.execute("CREATE TABLE t (id i64 PRIMARY KEY)");
@@ -342,7 +348,7 @@ test("bare-handle query pins its watermark under reclamation", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-bare-"));
   const path = join(dir, "bare.jed");
   try {
-    const db = createDatabase({ path, pageSize: 256, skipFsync: true });
+    const db = createDatabase(path, { pageSize: 256, skipFsync: true });
     try {
       db.execute("CREATE TABLE t (id i64 PRIMARY KEY, v i64)");
       // A multi-leaf tree; every churn commit below rewrites all of it (whole-table UPDATE),
@@ -612,7 +618,7 @@ test("sorted output early exit charges less", () => {
 test("sorted output spilling merge streams lazily", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-sorted-lazy-"));
   try {
-    const db = createDatabase({ path: join(dir, "db.jed"), skipFsync: true });
+    const db = createDatabase(join(dir, "db.jed"), { skipFsync: true });
     setSpillDirForTest(db, dir); // isolate live-run assertions from parallel OS-temp spills
     const w = db.writeSession();
     w.execute("CREATE TABLE t (id i32 PRIMARY KEY, k i32)");

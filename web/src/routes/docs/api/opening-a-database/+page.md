@@ -9,9 +9,9 @@
 
 # Opening a database
 
-A jed database is a single file on disk. Open or create one, run SQL against it, and commit when
-you're done. Pass a path for a durable file, or open a transient **in-memory** database for tests
-and scratch work.
+A jed database is a single file on disk. Create or open one, run SQL against it, and commit when
+you're done. Create a durable file at a path, or a transient **in-memory** database for tests and
+scratch work.
 
 Opening or creating returns a **`Database`** — the handle you run SQL through. Its `execute`, `query`,
 `executeScript`, and the `update` / `view` transaction helpers each run on a **fresh session** and
@@ -24,6 +24,54 @@ Use the **language selector** in the top bar to switch this example between Rust
 TypeScript.
 
 <CodeTabs topic="open-database" />
+
+## Three constructors
+
+Each way of getting a database has its own constructor, so the call site says which one you get:
+
+| | Rust | Go | TypeScript |
+|---|---|---|---|
+| a new file | `Database::create(path, CreateOptions { .. })` | `jed.Create(path, jed.CreateOptions{...})` | `await createDatabase(path, { ... })` |
+| a new in-memory database | `Database::create_memory(MemoryOptions { .. })` | `jed.CreateMemory(jed.MemoryOptions{...})` | `await createMemoryDatabase({ ... })` |
+| an existing file | `Database::open(path)` / `open_with_options(path, OpenOptions { .. })` | `jed.Open(path, jed.OpenOptions{...})` | `await openDatabase(path, { ... })` |
+
+**Creating a file** fails with `58P02` if something already exists at the path, so `create` never
+overwrites a database. It writes an empty database straight away, with its page size fixed. An
+empty path fails with `22023`: no path string means "in memory". The options are the page size
+and the passphrase `kdf` parameters, which are stored in the file, plus every **open** setting
+(cache budget, `work_mem`, durability, locking, the environment, the storage limit, the credential),
+which apply to the new handle exactly as they would on `open`. Rust and Go carry those in a nested
+field, `CreateOptions { open: OpenOptions { .. }, .. }` and `jed.CreateOptions{Open: jed.OpenOptions{...}}`;
+TypeScript takes them in the same object. `read_only` / `ReadOnly` / `readOnly` makes no sense on a
+new file and fails with `22023`.
+
+```rust
+let db = Database::create("app.jed", CreateOptions {
+    page_size: 4096,
+    open: OpenOptions { cache_bytes: 64 << 20, ..Default::default() },
+    ..Default::default()
+})?;
+```
+
+```go
+db, err := jed.Create("app.jed", jed.CreateOptions{
+	PageSize: 4096,
+	Open:     jed.OpenOptions{CacheBytes: 64 << 20},
+})
+```
+
+```ts
+const db = await createDatabase("app.jed", { pageSize: 4096, cacheBytes: 64 * 1024 * 1024 });
+```
+
+**An in-memory database** never touches the filesystem, and its options are only the ones it uses:
+the page size, the environment, and the storage limit (`max_storage_bytes`). The page size must be
+a power of two from 256 to 65536 bytes (default 8192) for either kind of create; anything else fails
+with `0A000` before anything is created.
+
+**Opening** needs the file to exist (`58P01` otherwise) and adopts the page size it was created
+with. If your application reads one setting that is either "memory" or a path, choose the
+constructor in your own code; jed has no create-or-open mode.
 
 TypeScript's public entry points are asynchronous: import from `jed-ts` on Node or
 `jed-ts/browser` in a browser. Both execute SQL in a dedicated worker and return the same typed
@@ -81,7 +129,7 @@ require reopening; discard the failed transaction and continue using the handle.
 ### Relaxed durability
 
 If losing the last few commits in a power failure is acceptable but a damaged file is not, open or
-create the database with `synchronous` off: `synchronous: Synchronous::Off` (Rust),
+create the database with `synchronous` off (on a create it is one of the open settings): `synchronous: Synchronous::Off` (Rust),
 `Synchronous: jed.SynchronousOff` (Go), or `{ synchronous: "off" }` (TypeScript, including the
 browser's OPFS `create` / `open`). A commit then returns as soon as its pages are written, and a single
 flush later makes a whole run of commits durable together — when the run fills its batch, once it has
@@ -259,18 +307,21 @@ credential every time you open or attach it:
 
 ```rust
 let key: [u8; 32] = load_key_from_your_secret_store();
-let db = Database::create(CreateOptions {
-    path: Some("secret.jed".into()),
-    credential: Some(Credential::Key(key)), // or Credential::Passphrase(...)
+let db = Database::create("secret.jed", CreateOptions {
+    open: OpenOptions {
+        credential: Some(Credential::Key(key)), // or Credential::Passphrase(...)
+        ..Default::default()
+    },
     ..Default::default()
 })?;
 let db = Database::open_with_options("secret.jed", OpenOptions { credential: Some(Credential::Key(key)), ..Default::default() })?;
 ```
 
-In Go, set `CreateOptions.Credential` / `OpenOptions.Credential` to `jed.KeyCredential(key)` or
-`jed.PassphraseCredential(s)`, and attach with `jed.AttachFile(path).WithCredential(c)`. In
-TypeScript (Node), pass `credential: { key }` (a 32-byte `Uint8Array`) or `credential: { passphrase }`
-to `createDatabase` / `openDatabase`, and to `attachFile(path, { credential })`. The browser
+In Go, set `OpenOptions.Credential` (on a create, `CreateOptions.Open.Credential`) to
+`jed.KeyCredential(key)` or `jed.PassphraseCredential(s)`, and attach with
+`jed.AttachFile(path).WithCredential(c)`. In TypeScript (Node), pass `credential: { key }` (a 32-byte
+`Uint8Array`) or `credential: { passphrase }` to `createDatabase` / `openDatabase`, and to
+`attachFile(path, { credential })`. The browser
 (`jed-ts/browser`) takes the same `credential` and `kdf` options; its worker seals and opens every
 page through WebCrypto, so an encrypted database works on OPFS too.
 
@@ -285,7 +336,6 @@ of at least 1024 bytes.
 | `28P01` | the credential does not unlock the file |
 | `28P02` | an encrypted file was opened without a credential |
 | `28P03` | a credential was given for a file that is not encrypted |
-| `55000` | a credential was given for an in-memory database |
 | `0A000` | the page size is below 1024 |
 | `28P04` | another process rotated the key while this one was connected; reopen |
 
@@ -346,9 +396,10 @@ no key.
 ## In-memory databases
 
 Every example on the **SQL** pages of these docs runs against an in-memory database, right in your
-browser — the same engine, no file. Create one by calling the unified create constructor with no path:
-`Database::create(CreateOptions::default())` (Rust), `jed.Create(jed.CreateOptions{})` (Go), or
-`await createDatabase({})` (TypeScript).
+browser — the same engine, no file. Create one with
+`Database::create_memory(MemoryOptions::default())` (Rust), `jed.CreateMemory(jed.MemoryOptions{})`
+(Go), or `await createMemoryDatabase()` (TypeScript). An in-memory database cannot be encrypted, so
+its options have no credential.
 
 <span id="a-database-as-bytes"></span>
 

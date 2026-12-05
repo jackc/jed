@@ -43,8 +43,7 @@ const GOLDENS = [
 const dir = mkdtempSync(join(tmpdir(), "jed-e2e-encryption-"));
 try {
   const path = join(dir, "control.jed");
-  const db = createDatabase({
-    path,
+  const db = createDatabase(path, {
     pageSize: PAGE,
     skipFsync: true,
     environment: insecureSeededKeyEntropy(Environment.builder(), SEED).build(),

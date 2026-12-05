@@ -2,10 +2,10 @@
 //! (spec/design/decimal.md). Assertions are on the **rendered** output — the cross-core
 //! contract — since decimal value-equality (1.5 == 1.50) is intentionally scale-insensitive.
 
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn db_with(stmts: &[&str]) -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     for s in stmts {

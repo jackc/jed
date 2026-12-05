@@ -219,7 +219,7 @@ func timezoneIndexTableDB(t *testing.T) *Session {
 
 func hostfuncIndexTableDB(t *testing.T) *Session {
 	env := envWith(t, geoHash("com.example/geo_hash", 1))
-	db, err := Create(CreateOptions{PageSize: goldenPageSize, Environment: env})
+	db, err := CreateMemory(MemoryOptions{PageSize: goldenPageSize, Environment: env})
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -235,7 +235,7 @@ func hostfuncIndexTableDB(t *testing.T) *Session {
 // catalog change. Must match verify.rb's HOSTFUNC_CHECK_TABLE.
 func hostfuncCheckTableDB(t *testing.T) *Session {
 	env := envWith(t, geoHash("com.example/geo_hash", 1))
-	db, err := Create(CreateOptions{PageSize: goldenPageSize, Environment: env})
+	db, err := CreateMemory(MemoryOptions{PageSize: goldenPageSize, Environment: env})
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}

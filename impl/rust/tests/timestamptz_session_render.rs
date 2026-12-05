@@ -9,10 +9,10 @@
 //! impl/ts/tests/timestamptz_session_render.test.ts.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Outcome, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Outcome, Session, SessionOptions};
 
 fn mem() -> Session {
-    Database::create(CreateOptions::default())
+    Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default())
 }

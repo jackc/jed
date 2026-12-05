@@ -29,7 +29,7 @@ func TestFileBackedRoundtripAndReopen(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "file_sessions_roundtrip.jed")
 	func() {
-		db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+		db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 		if err != nil {
 			t.Fatalf("create: %v", err)
 		}
@@ -70,7 +70,7 @@ func TestFileBackedExplicitTransactionPersistsThenRollsBack(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "file_sessions_explicit_tx.jed")
 	func() {
-		db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+		db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 		if err != nil {
 			t.Fatalf("create: %v", err)
 		}
@@ -127,7 +127,7 @@ func TestFileBackedExecuteScriptIsAllOrNothing(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "file_sessions_script.jed")
 	func() {
-		db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+		db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 		if err != nil {
 			t.Fatalf("create: %v", err)
 		}
@@ -160,7 +160,7 @@ func TestFileBackedReadOnlyOpenRejectsWrites(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "file_sessions_read_only.jed")
 	func() {
-		db, err := Create(CreateOptions{Path: path, SkipFsync: true})
+		db, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true}})
 		if err != nil {
 			t.Fatalf("create: %v", err)
 		}
@@ -199,7 +199,7 @@ func TestFileBackedReadersRunConcurrentlyWithAWriter(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "file_sessions_concurrent.jed")
 	func() {
 		// Small pages so the table spans several leaves (real faults).
-		db, err := Create(CreateOptions{Path: path, PageSize: 256, SkipFsync: true})
+		db, err := Create(path, CreateOptions{PageSize: 256, Open: OpenOptions{SkipFsync: true}})
 		if err != nil {
 			t.Fatalf("create: %v", err)
 		}

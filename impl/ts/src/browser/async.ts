@@ -36,10 +36,21 @@ export { PrivilegeSet } from "../privileges.ts";
 export { splitStatements } from "../split.ts";
 export { DEFAULT_FLUSH_INTERVAL_MS } from "../idle_flush.ts";
 
-export type BrowserDatabaseOptions = {
+/** The worker host settings every browser constructor takes. */
+export type BrowserHostOptions = {
   backend?: "typescript";
-  path?: string;
-  pageSize?: number;
+  unicodeData?: Uint8Array;
+  timeZoneData?: Uint8Array;
+  runtime?: Partial<RuntimeLimits>;
+  /** Creates a fresh dedicated worker running startDatabaseWorker. Jed owns its lifetime. */
+  workerFactory?: () => Worker;
+};
+
+/** The handle settings of an OPFS open (and of a create, which takes every one but readOnly). */
+export type BrowserOpenOptions = BrowserHostOptions & {
+  readOnly?: boolean;
+  cacheBytes?: number;
+  workMem?: number;
   synchronous?: "on" | "off";
   /**
    * How long a synchronous "off" batch may stay pending, in milliseconds, before it is flushed
@@ -47,30 +58,30 @@ export type BrowserDatabaseOptions = {
    */
   flushIntervalMs?: number;
   maxStorageBytes?: bigint;
-  unicodeData?: Uint8Array;
-  timeZoneData?: Uint8Array;
   /**
    * Creates or opens the file encrypted (a passphrase or a 32-byte key; spec/fileformat/encrypted.md).
    * Pages are sealed and opened through WebCrypto in the worker. Needs a pageSize of at least 1024.
    */
   credential?: Credential;
+};
+
+/**
+ * A new OPFS file's settings (spec/design/api.md §2.1): the open settings plus the create-time file
+ * settings. readOnly is 22023 on a create.
+ */
+export type BrowserCreateOptions = BrowserOpenOptions & {
+  pageSize?: number;
   /** Argon2id parameters a passphrase credential is stretched with at create. */
   kdf?: Argon2Params;
-  runtime?: Partial<RuntimeLimits>;
-  /** Creates a fresh dedicated worker running startDatabaseWorker. Jed owns its lifetime. */
-  workerFactory?: () => Worker;
 };
 
-export type BrowserDeserializeOptions = Pick<
-  BrowserDatabaseOptions,
-  "backend" | "maxStorageBytes" | "unicodeData" | "timeZoneData" | "runtime" | "workerFactory"
->;
-
-export type BrowserOpenOptions = Omit<BrowserDatabaseOptions, "path" | "pageSize"> & {
-  readOnly?: boolean;
-  cacheBytes?: number;
-  workMem?: number;
+/** A new in-memory database's settings (spec/design/api.md §2.1). */
+export type BrowserMemoryOptions = BrowserHostOptions & {
+  pageSize?: number;
+  maxStorageBytes?: bigint;
 };
+
+export type BrowserDeserializeOptions = BrowserHostOptions & { maxStorageBytes?: bigint };
 
 // A worker cannot serve two connections or be restarted after a database closes.
 // Weak ownership tracking does not retain workers after application references disappear.
@@ -100,9 +111,10 @@ function browserTransport(worker: Worker): RuntimeTransport {
 }
 
 async function connect(
-  mode: "create" | "open" | "deserialize",
+  mode: "create" | "memory" | "open" | "deserialize",
   options:
-    | BrowserDatabaseOptions
+    | BrowserMemoryOptions
+    | (BrowserCreateOptions & { path: string })
     | (BrowserOpenOptions & { path: string })
     | (BrowserDeserializeOptions & { image: Uint8Array }),
 ): Promise<AsyncDatabase> {
@@ -165,9 +177,20 @@ async function connect(
   }
 }
 
-/** Create a worker-owned database. A path stores it in OPFS; no path creates an in-memory database. */
-export function createDatabase(options: BrowserDatabaseOptions = {}): Promise<AsyncDatabase> {
-  return connect("create", options);
+/**
+ * Create a new worker-owned database stored in OPFS under `path` (spec/design/api.md §2.1): `58P02`
+ * if it exists, `22023` for an empty path or `readOnly`.
+ */
+export function createDatabase(
+  path: string,
+  options: BrowserCreateOptions = {},
+): Promise<AsyncDatabase> {
+  return connect("create", { ...options, path });
+}
+
+/** Create a new worker-owned in-memory database (spec/design/api.md §2.1). */
+export function createMemoryDatabase(options: BrowserMemoryOptions = {}): Promise<AsyncDatabase> {
+  return connect("memory", options);
 }
 
 /** Open an existing OPFS file. A handle owns its exclusive access until close resolves. */

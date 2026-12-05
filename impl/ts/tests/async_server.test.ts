@@ -24,7 +24,7 @@ import { Rows } from "../src/api.ts";
 import { newQueryAccount } from "../src/cost.ts";
 import { Cursor } from "../src/cursor.ts";
 import { ioSteps, type Steps } from "../src/execution.ts";
-import { createDatabase } from "../src/file.ts";
+import { createDatabase, createMemoryDatabase } from "../src/file.ts";
 import { PrivilegeSet } from "../src/privileges.ts";
 import { type Database, setAfterPersistHook } from "../src/shared.ts";
 import { render } from "../src/value.ts";
@@ -208,7 +208,7 @@ async function schedule(text: string, core: Database): Promise<void> {
 for (const name of files) {
   const text = readFileSync(new URL(name, suites), "utf8");
   test(`async runtime shared concurrency corpus: ${name}`, { timeout: 15_000 }, async () => {
-    await schedule(text, createDatabase());
+    await schedule(text, createMemoryDatabase());
   });
   // resource.storage_memory intentionally specifies memory-only forced-compaction behavior.
   if (!text.includes("resource.storage_memory")) {
@@ -217,11 +217,7 @@ for (const name of files) {
       try {
         await schedule(
           text,
-          createDatabase({
-            path: join(directory, "database.jed"),
-            locking: "none",
-            skipFsync: true,
-          }),
+          createDatabase(join(directory, "database.jed"), { locking: "none", skipFsync: true }),
         );
       } finally {
         rmSync(directory, { recursive: true, force: true });
@@ -231,7 +227,7 @@ for (const name of files) {
 }
 
 test("runtime close during asynchronous open releases the opened database", async () => {
-  const core = createDatabase();
+  const core = createMemoryDatabase();
   let release!: () => void;
   const opening = new Promise<void>((resolve) => {
     release = resolve;
@@ -262,7 +258,7 @@ test("runtime close during asynchronous open releases the opened database", asyn
 });
 
 test("runtime rejects duplicate operation ids without executing SQL twice", async () => {
-  const core = createDatabase();
+  const core = createMemoryDatabase();
   const { connection, server, db } = harness(core);
   await connection.call("open");
   await db.execute("CREATE TABLE t (id i32)");
@@ -281,7 +277,7 @@ test("runtime rejects duplicate operation ids without executing SQL twice", asyn
 });
 
 test("read sessions preserve resource limits and reconstructed privileges", async () => {
-  const { db, connection } = harness(createDatabase());
+  const { db, connection } = harness(createMemoryDatabase());
   await connection.call("open");
   try {
     await db.execute("CREATE TABLE t (id i32)");
@@ -303,7 +299,10 @@ test("read sessions preserve resource limits and reconstructed privileges", asyn
 });
 
 test("oversized result row releases its cursor capacity", async () => {
-  const { db, connection } = harness(createDatabase(), { maxBatchBytes: 1024, maxCursors: 1 });
+  const { db, connection } = harness(createMemoryDatabase(), {
+    maxBatchBytes: 1024,
+    maxCursors: 1,
+  });
   await connection.call("open", { limits: connection.limits });
   try {
     const rows = await db.query("SELECT repeat('x', 1000)");
@@ -328,7 +327,7 @@ test("fetch row limits bound evaluation before early cursor close", async (t) =>
   ];
   for (const { name, limits, expected } of cases) {
     await t.test(name, async () => {
-      const core = createDatabase();
+      const core = createMemoryDatabase();
       const originalSession = core.session.bind(core);
       let pulled = 0;
       let closed = 0;
@@ -391,7 +390,7 @@ test("fetch row limits bound evaluation before early cursor close", async (t) =>
 });
 
 test("packed transfers retain the byte boundary and pending row across fetches", async () => {
-  const core = createDatabase();
+  const core = createMemoryDatabase();
   const sql = "SELECT g::i64 AS n, repeat('x',100) AS s FROM generate_series(1,3) g";
   const direct = core.query(sql);
   const expected = [...direct];
@@ -416,7 +415,7 @@ test("packed transfers retain the byte boundary and pending row across fetches",
 });
 
 test("message cancellation interrupts a larger fetch before queued work and releases its cursor", async () => {
-  const core = createDatabase();
+  const core = createMemoryDatabase();
   const originalSession = core.session.bind(core);
   const controller = new AbortController();
   const events: string[] = [];
@@ -491,7 +490,10 @@ test("message cancellation interrupts a larger fetch before queued work and rele
 });
 
 test("oversized RETURNING transport preserves committed writes and uncertain outcome", async () => {
-  const { db, connection } = harness(createDatabase(), { maxBatchBytes: 1024, maxCursors: 1 });
+  const { db, connection } = harness(createMemoryDatabase(), {
+    maxBatchBytes: 1024,
+    maxCursors: 1,
+  });
   await connection.call("open", { limits: connection.limits });
   try {
     await db.execute("CREATE TABLE t (v text)");
@@ -510,7 +512,7 @@ test("oversized RETURNING transport preserves committed writes and uncertain out
 });
 
 test("cancellation before commit releases the transaction owned by its closed proxy", async () => {
-  const { db, connection } = harness(createDatabase());
+  const { db, connection } = harness(createMemoryDatabase());
   await connection.call("open");
   try {
     const { session } = (await connection.call("session.open")) as { session: number };
@@ -544,7 +546,7 @@ test("cancellation before commit releases the transaction owned by its closed pr
 });
 
 test("canceling a queued cursor fetch closes it and preserves failed transaction state", async () => {
-  const { db, connection } = harness(createDatabase(), { maxCursors: 1 });
+  const { db, connection } = harness(createMemoryDatabase(), { maxCursors: 1 });
   await connection.call("open", { limits: connection.limits });
   try {
     const session = await db.session();
@@ -572,7 +574,7 @@ test("canceling a queued cursor fetch closes it and preserves failed transaction
 // semantics remain in the corpus above; here we verify worker control handling and continuation
 // ownership while a provider promise is pending, including hosts without SharedArrayBuffer.
 function suspendedHarness() {
-  const core = createDatabase();
+  const core = createMemoryDatabase();
   let release!: () => void;
   let notifyStarted!: () => void;
   const started = new Promise<void>((resolve) => {
@@ -676,7 +678,7 @@ test("close waits for suspended fetch cleanup before releasing its session", asy
 });
 
 test("resident filtered scans accept message cancellation before producing a row", async () => {
-  const core = createDatabase();
+  const core = createMemoryDatabase();
   core.execute("CREATE TABLE t (id i32)");
   core.execute("INSERT INTO t SELECT g FROM generate_series(1, 2000) g");
   const { db, connection } = harness(core, {}, false);
@@ -708,7 +710,7 @@ test("resident filtered scans accept message cancellation before producing a row
 });
 
 test("canceled suspended scripts discard earlier writes and release the writer", async () => {
-  const core = createDatabase();
+  const core = createMemoryDatabase();
   core.execute("CREATE TABLE source (id i32)");
   core.execute("CREATE TABLE target (id i32)");
   core.execute("INSERT INTO source SELECT g FROM generate_series(1, 2000) g");
@@ -738,8 +740,7 @@ test("canceled suspended scripts discard earlier writes and release the writer",
 
 test("abort after durable commit reports success while discarding RETURNING rows", async () => {
   const directory = mkdtempSync(join(tmpdir(), "jed-async-committed-"));
-  const core = createDatabase({
-    path: join(directory, "database.jed"),
+  const core = createDatabase(join(directory, "database.jed"), {
     locking: "none",
     skipFsync: true,
   });
@@ -805,7 +806,7 @@ test("row close releases its snapshot pin once when source cleanup fails", () =>
 });
 
 test("storage controls address attachments and reject malformed worker requests", async () => {
-  const core = createDatabase();
+  const core = createMemoryDatabase();
   core.attach("aux");
   const { connection, db } = harness(core);
   await connection.call("open", { mode: "create", limits: connection.limits });

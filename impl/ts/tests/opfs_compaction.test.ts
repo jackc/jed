@@ -169,8 +169,7 @@ function fileControl(
   after: (db: Database) => void,
 ): { bytes: Uint8Array; rows: Value[][] } {
   const path = join(scratch, name);
-  const db = createDatabase({
-    path,
+  const db = createDatabase(path, {
     pageSize: PAGE,
     skipFsync: true,
     environment: seeded(),

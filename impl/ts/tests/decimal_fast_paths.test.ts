@@ -16,7 +16,7 @@ import { type ColType, fixedDecimalWidth } from "../src/catalog.ts";
 import { Decimal, workLinear } from "../src/decimal.ts";
 import { decodeIntAt, encodeInt } from "../src/encoding.ts";
 import { encodeValue, readInlineBody } from "../src/format.ts";
-import { createDatabase, openDatabase } from "../src/tooling.ts";
+import { createDatabase, createMemoryDatabase, openDatabase } from "../src/tooling.ts";
 import { decimalValue, render, type Value } from "../src/value.ts";
 
 const MAGNITUDES: bigint[] = [
@@ -182,7 +182,7 @@ test("cmpValue orders a zero against a value at a far scale", () => {
 
 test("the value codec decodes a decimal to the value that was stored", () => {
   // Through a stored column, so the bytes take the inline decode both lanes and row reads use.
-  const db = createDatabase({});
+  const db = createMemoryDatabase();
   try {
     const s = db.session();
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY, d numeric)");
@@ -302,7 +302,7 @@ test("a numeric(p,s) column stores fixed-width slots and reads the values back",
   const dir = mkdtempSync(join(tmpdir(), "jed-fixed-decimal-"));
   try {
     const path = join(dir, "t.jed");
-    let db = createDatabase({ path });
+    let db = createDatabase(path);
     let s = db.session();
     s.execute(
       "CREATE TABLE t (id i32 PRIMARY KEY, a numeric(4,2), b numeric(9,0), c numeric(18,6), " +

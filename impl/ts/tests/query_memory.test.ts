@@ -177,7 +177,7 @@ test("a rejected collector admission reports a reached cost ceiling", () => {
 // host-observed peaks, so it lives here rather than in the corpus.
 test("spilling operator state releases its charge", () => {
   const dir = mkdtempSync(join(tmpdir(), "jed-query-memory-spill-"));
-  const db = createDatabase({ path: join(dir, "query_memory_spill.jed"), skipFsync: true });
+  const db = createDatabase(join(dir, "query_memory_spill.jed"), { skipFsync: true });
   const s = db.session();
   try {
     s.execute("CREATE TABLE t (id i32 PRIMARY KEY, s text)");

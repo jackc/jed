@@ -44,11 +44,16 @@ fn create_default_session_persists_and_reopens() {
     let path = tmp("file_sessions_roundtrip.jed");
     let _ = std::fs::remove_file(&path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(&path)),
-            skip_fsync: true,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap();
         assert_eq!(db.version(), 1); // the initial empty image is committed as version 1
         db.query_outcome("CREATE TABLE t (id i64 PRIMARY KEY)", &[])
@@ -81,11 +86,16 @@ fn explicit_transaction_on_a_session_persists_then_rolls_back() {
     let path = tmp("file_sessions_explicit_tx.jed");
     let _ = std::fs::remove_file(&path);
     {
-        let db = Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(&path)),
-            skip_fsync: true,
-            ..Default::default()
-        })
+        let db = Database::create(
+            &path,
+            CreateOptions {
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap();
         // Explicit transactions live on a Session (the persistent default-session bridge was removed
         // from `Database`): mint one over the file-backed core and drive BEGIN/COMMIT/ROLLBACK on it.
@@ -121,11 +131,16 @@ fn execute_script_on_a_file_backed_default_session_is_all_or_nothing() {
     let path = tmp("file_sessions_script.jed");
     let _ = std::fs::remove_file(&path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(&path)),
-            skip_fsync: true,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap();
         let summary = db
             .execute_script(
@@ -152,11 +167,16 @@ fn read_only_open_rejects_writes() {
     let path = tmp("file_sessions_read_only.jed");
     let _ = std::fs::remove_file(&path);
     {
-        let mut db = Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(&path)),
-            skip_fsync: true,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap();
         db.query_outcome("CREATE TABLE t (id i64 PRIMARY KEY)", &[])
             .unwrap();
@@ -200,12 +220,17 @@ fn file_backed_readers_run_concurrently_with_a_committing_writer() {
     {
         // Small pages so the table spans several leaves (exercising real page faults), and a tiny
         // cache so reads genuinely fault from disk rather than staying fully resident.
-        let mut db = Database::create(CreateOptions {
-            path: Some(std::path::PathBuf::from(&path)),
-            skip_fsync: true,
-            page_size: 256,
-            ..Default::default()
-        })
+        let mut db = Database::create(
+            &path,
+            CreateOptions {
+                page_size: 256,
+                open: OpenOptions {
+                    skip_fsync: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
         .unwrap();
         db.query_outcome("CREATE TABLE t (id i64 PRIMARY KEY)", &[])
             .unwrap();

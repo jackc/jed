@@ -28,11 +28,16 @@ fn int(v: &Value) -> i64 {
 /// byte-identical files.
 fn build_sample_db(path: &PathBuf, skip_fsync: bool) {
     let _ = std::fs::remove_file(path);
-    let mut db = Database::create(CreateOptions {
-        path: Some(path.clone()),
-        skip_fsync,
-        ..Default::default()
-    })
+    let mut db = Database::create(
+        path,
+        CreateOptions {
+            open: OpenOptions {
+                skip_fsync,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
     .unwrap()
     .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE t (id i32 PRIMARY KEY, v i32, s text)", &[])

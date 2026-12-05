@@ -93,7 +93,7 @@ let env: jed::Environment = jed::Environment::builder()
     .build();
 
 let db = jed::Database::open_with(path, OpenOptions { environment: env.clone(), .. })?;
-let mem = jed::Database::create(CreateOptions { environment: env.clone(), .. })?;
+let mem = jed::Database::create_memory(MemoryOptions { environment: env.clone(), .. })?;
 ```
 
 - **A builder produces it; an `Environment` is immutable.** All loads, registrations, and source

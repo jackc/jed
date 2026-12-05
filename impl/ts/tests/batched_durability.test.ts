@@ -96,8 +96,7 @@ function relaxedDbTimed(
   environment: Environment,
 ): { db: Database; path: string } {
   const path = join(dir, name);
-  const db = createDatabase({
-    path,
+  const db = createDatabase(path, {
     pageSize,
     synchronous: "off",
     flushIntervalMs: intervalMs,
@@ -260,7 +259,7 @@ test("close reports a failed flush", () => {
 
 test("synchronous = on keeps txid-parity slots", () => {
   const path = join(dir, "on.jed");
-  const db = createDatabase({ path, skipFsync: true, locking: "none" });
+  const db = createDatabase(path, { skipFsync: true, locking: "none" });
   try {
     db.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
     for (let i = 1; i <= 5; i++) {
@@ -314,7 +313,7 @@ test("relaxed trailing truncation waits for the flush", () => {
   const growthStep = (pages: number) =>
     Math.min((1024 * 1024) / PAGE, Math.max((16 * 1024) / PAGE, pages));
   const path = join(dir, "truncate.jed");
-  const seed = createDatabase({ path, pageSize: PAGE, skipFsync: true, locking: "none" });
+  const seed = createDatabase(path, { pageSize: PAGE, skipFsync: true, locking: "none" });
   seed.execute("CREATE TABLE t (id i64 PRIMARY KEY, pad text, n i64)");
   seed.execute(
     "INSERT INTO t SELECT g, lpad(g::text, 300, 'x'), g % 7 FROM generate_series(1, 100) g",
@@ -487,7 +486,7 @@ test("a relaxed deadline is per database", () => {
   const { db } = relaxedDbTimed("deadline-main.jed", undefined, 1000, env);
   try {
     const other = join(dir, "deadline-other.jed");
-    createDatabase({ path: other, environment: env, locking: "none" }).close();
+    createDatabase(other, { environment: env, locking: "none" }).close();
     db.attach("o", { file: true, path: other, locking: "none" });
     db.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
     clock.advance(500_000n);
@@ -550,8 +549,7 @@ test("the storage precheck ignores the deadline", () => {
     const { clock, env } = manualEnv();
     const db =
       mode === "on"
-        ? createDatabase({
-            path: join(dir, `precheck${k}.jed`),
+        ? createDatabase(join(dir, `precheck${k}.jed`), {
             pageSize: 512,
             environment: env,
             locking: "none",

@@ -7,10 +7,10 @@
 //! timestamptz parameter (host-API surface). Mirrors impl/go/timestamptz_session_input_test.go.
 
 use jed::value::Value;
-use jed::{CreateOptions, Database, Session, SessionOptions};
+use jed::{Database, MemoryOptions, Session, SessionOptions};
 
 fn mem() -> Session {
-    let mut db = Database::create(CreateOptions::default())
+    let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
     db.query_outcome("CREATE TABLE ev (id i32 PRIMARY KEY, at timestamptz)", &[])
