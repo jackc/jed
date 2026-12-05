@@ -220,6 +220,8 @@ mod leaf_compact;
 mod leaf_lazy;
 #[path = "leaf_pfor.rs"]
 mod leaf_pfor;
+// Used outside this module only by the page service's delta validation, which is unix-only.
+#[cfg(unix)]
 pub(crate) use commit_manifest::stamp_of;
 #[cfg(test)]
 use leaf_compact::leaf_saving;

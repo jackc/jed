@@ -313,8 +313,9 @@ pub extern "C" fn jed_abi_version() -> u32 {
 /// A persistent connection: the shared core (kept so the handle can close the backing file) plus the
 /// one long-lived [`Session`] the handle drives. `Database` no longer owns a default session, so the
 /// connection owns its own — this makes a `jed_execute("BEGIN")` block span calls (discarded on
-/// `jed_close`, since this C-ABI has no commit), exactly like a database connection.
-struct Conn {
+/// `jed_close`, since this C-ABI has no commit), exactly like a database connection. `pub` only
+/// because the exported functions name `*mut Conn`; its fields stay private, so it is opaque.
+pub struct Conn {
     db: Database,
     sess: Session,
 }

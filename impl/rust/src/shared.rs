@@ -3321,9 +3321,6 @@ impl Drop for Shared {
     }
 }
 
-/// Drop one of a page-service connection's pins on `txid` from `pins` and the registry; `false`
-/// when the connection holds none.
-#[cfg(unix)]
 /// A commit's table set as `commit_end` and `commit_notice` carry it (README.md §3.5): unknown when
 /// its frame would exceed `max_frame_length`.
 #[cfg(unix)]
@@ -3352,6 +3349,9 @@ pub(crate) fn wire_summary(
     }
 }
 
+/// Drop one of a page-service connection's pins on `txid` from `pins` and the registry; `false`
+/// when the connection holds none.
+#[cfg(unix)]
 fn unpin_connection(
     live: &mut LiveRegistry,
     pins: &mut crate::pageservice::owner::ConnPins,

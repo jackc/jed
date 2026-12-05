@@ -31,6 +31,10 @@ cargo build --release --target wasm32-wasip1 --manifest-path impl/wasm/Cargo.tom
 
 Output: `impl/wasm/target/wasm32-wasip1/release/jed_wasm.wasm`.
 
+`mise run lint:rust` (a `ci` step) type-checks this crate for `wasm32-wasip1`. It is the core's only
+non-unix build, so it is where a `#[cfg(unix)]` item used unconditionally (the page service is
+unix-only) fails the gate.
+
 ## The C ABI
 
 `memory`, `jed_alloc`/`jed_dealloc` (host writes inputs into linear memory), and:
