@@ -15,9 +15,12 @@ const BASE = process.env.BASE_PATH ?? '/jed';
 
 export default defineConfig({
   testDir: 'e2e',
-  // OPFS files are origin-scoped; keep specs from racing the exclusive handle.
-  fullyParallel: false,
-  workers: 1,
+  // Every test gets its own browser context, and Chromium partitions OPFS per context, so tests
+  // never share files and can run in parallel, within a spec as well as across specs. Six workers
+  // run the suite in about a third of the serial time (Dec 2026: ~25s vs ~85s on 24 cores); more
+  // gain little and add load while the rest of the gate runs.
+  fullyParallel: true,
+  workers: 6,
   // Each live panel owns a database worker and autoruns independently. Pages with many examples
   // (the select page has 28, types 37) load and execute several workers concurrently, especially
   // expensive while the full gate is running. These bound how long a correct page may take;
