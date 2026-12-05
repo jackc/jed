@@ -16,6 +16,19 @@ async function setEditor(page: Page, sql: string): Promise<void> {
   await page.keyboard.insertText(sql);
 }
 
+// awaitAutorun waits for the tool's load to finish: the Run button is enabled as soon as the database
+// opens, but the page then refreshes its sidebars and autoruns the default SQL (which creates `note`).
+// A test that edits and runs before that races the autorun: the autorun may read the test's SQL, run
+// after it, or land on a database the test just opened.
+async function awaitAutorun(page: Page): Promise<void> {
+  await expect(page.getByTestId('result-rows')).toContainText('hello');
+}
+
+async function openTool(page: Page): Promise<void> {
+  await page.goto('./tool/');
+  await awaitAutorun(page);
+}
+
 test('autoruns the default SQL and populates the schema sidebar', async ({ page }) => {
   await page.goto('./tool/');
   await expect(page.getByTestId('result-rows')).toContainText('hello');
@@ -37,8 +50,7 @@ test('output-format selector renders csv / json / markdown', async ({ page }) =>
 });
 
 test('editing and running updates the grid and shows cost', async ({ page }) => {
-  await page.goto('./tool/');
-  await expect(page.getByTestId('run-button')).toBeEnabled();
+  await openTool(page);
   await setEditor(page, 'SELECT count(*) AS n FROM note');
   await page.getByTestId('run-button').click();
   await expect(page.getByTestId('result-rows')).toContainText('2');
@@ -49,8 +61,7 @@ test('schema sidebar refreshes with column and expression indexes', async ({ pag
   const pageErrors: string[] = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
 
-  await page.goto('./tool/');
-  await expect(page.getByTestId('run-button')).toBeEnabled();
+  await openTool(page);
   await setEditor(
     page,
     'CREATE INDEX note_body_idx ON note (body); CREATE INDEX note_lower_idx ON note (lower(body));'
@@ -70,8 +81,7 @@ test('OPFS is supported and the file manager is available', async ({ page }) => 
 });
 
 test('OPFS: create, insert, then reopen across a reload persists data', async ({ page }) => {
-  await page.goto('./tool/');
-  await expect(page.getByTestId('run-button')).toBeEnabled();
+  await openTool(page);
 
   await page.getByTestId('new-db-name').fill('persist');
   await page.getByTestId('create-db').click();
@@ -86,7 +96,7 @@ test('OPFS: create, insert, then reopen across a reload persists data', async ({
 
   // Reload (same context → OPFS survives) and reopen the file from the list.
   await page.reload();
-  await expect(page.getByTestId('run-button')).toBeEnabled();
+  await awaitAutorun(page);
   await page.getByRole('button', { name: 'persist.jed' }).click();
   await setEditor(page, 'SELECT v FROM t');
   await page.getByTestId('run-button').click();
@@ -94,8 +104,7 @@ test('OPFS: create, insert, then reopen across a reload persists data', async ({
 });
 
 test('OPFS: export then re-import round-trips a database', async ({ page }) => {
-  await page.goto('./tool/');
-  await expect(page.getByTestId('run-button')).toBeEnabled();
+  await openTool(page);
 
   await page.getByTestId('new-db-name').fill('rt');
   await page.getByTestId('create-db').click();
@@ -129,8 +138,7 @@ test('OPFS: export then re-import round-trips a database', async ({ page }) => {
 });
 
 test('OPFS: importing a non-jed file surfaces XX001 on open', async ({ page }) => {
-  await page.goto('./tool/');
-  await expect(page.getByTestId('run-button')).toBeEnabled();
+  await openTool(page);
 
   await page.getByTestId('import-input').setInputFiles({
     name: 'bad.jed',
