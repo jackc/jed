@@ -33,7 +33,10 @@ end
 def test_steps(checked:)
   [
     step("conformance:all", *("--checked" if checked)),
-    step("unit"),
+    # Three steps, not `unit` (which runs them one after another), so the cores' suites overlap.
+    step("unit:rust"),
+    step("unit:go"),
+    step("unit:ts"),
     step("cli:test"),
     step("ruby:test"),
     step("migrate:test"),
@@ -66,7 +69,7 @@ def ci_steps
 end
 
 # Start the longest steps first; the rest fit around them.
-SLOW = ["conformance:all", "concurrency:process", "verify", "unit"].freeze
+SLOW = ["conformance:all", "concurrency:process", "verify", "unit:go", "unit:rust"].freeze
 
 gate = ARGV.fetch(0) { abort "usage: ruby scripts/gate.rb test|ci" }
 steps = case gate
