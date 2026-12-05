@@ -629,7 +629,7 @@ func estimatorDuplicateEqualities(disjuncts []*rExpr) []bool {
 func estimatorLiteral(expr *rExpr) bool {
 	switch expr.kind {
 	case reConstInt, reConstBool, reConstText, reConstBpchar, reConstDecimal, reConstBytea, reConstUuid, reConstEnum,
-		reConstTimestamp, reConstTimestamptz, reConstDate, reConstInterval, reConstFloat32,
+		reConstTimestamp, reConstTimestamptz, reConstDate, reConstTime, reConstInterval, reConstFloat32,
 		reConstFloat64, reConstJson, reConstJsonb, reConstJsonPath, reConstNull, reConstArray,
 		reConstRange, reParam:
 		return true
@@ -721,7 +721,7 @@ func estimatorLiteralCmp(a, b *rExpr) (int, bool) {
 		return 0
 	}
 	switch a.kind {
-	case reConstInt, reConstTimestamp, reConstTimestamptz, reConstDate:
+	case reConstInt, reConstTimestamp, reConstTimestamptz, reConstDate, reConstTime:
 		return cmpInt(a.cInt, b.cInt), true
 	case reConstBool:
 		if a.cBool == b.cBool {
@@ -1697,7 +1697,7 @@ func estimatorOperatorNodes(expr *rExpr) int64 {
 	}
 	switch expr.kind {
 	case reColumn, reOuterColumn, reParam, reConstInt, reConstBool, reConstText, reConstDecimal,
-		reConstBytea, reConstUuid, reConstTimestamp, reConstTimestamptz, reConstDate,
+		reConstBytea, reConstUuid, reConstTimestamp, reConstTimestamptz, reConstDate, reConstTime,
 		reConstInterval, reConstFloat32, reConstFloat64, reConstJson, reConstJsonb,
 		reConstJsonPath, reConstNull, reConstArray, reConstRange, reDateClock, reConstEnum, reConstBpchar:
 		return 0

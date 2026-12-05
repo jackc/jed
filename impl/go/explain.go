@@ -1478,6 +1478,8 @@ func renderRExpr(e *rExpr) string {
 		return quoteExplainText(TimestamptzValue(e.cInt).String())
 	case reConstDate:
 		return quoteExplainText(DateValue(int32(e.cInt)).String())
+	case reConstTime:
+		return quoteExplainText(TimeValue(e.cInt).String())
 	case reConstInterval:
 		return quoteExplainText(IntervalValue(e.cIv).String())
 	case reConstFloat32:
@@ -1803,6 +1805,12 @@ func explainScalarFunc(f scalarFunc) string {
 		return "make_timestamptz"
 	case sfMakeDate:
 		return "make_date"
+	case sfMakeTime:
+		return "make_time"
+	case sfLocalTime:
+		return "localtime"
+	case sfLocalTimestamp:
+		return "localtimestamp"
 	case sfCurrentDate:
 		return "current_date"
 	case sfDatePart:

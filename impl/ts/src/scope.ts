@@ -68,6 +68,7 @@ import {
   isBool,
   isBytea,
   isDate,
+  isTime,
   isDecimal,
   isFloat,
   isInteger,
@@ -1062,6 +1063,7 @@ export function resolvedTypeOf(ty: ScalarType): ResolvedType {
   if (isTimestamp(ty)) return { kind: "timestamp" };
   if (isTimestamptz(ty)) return { kind: "timestamptz" };
   if (isDate(ty)) return { kind: "date" };
+  if (isTime(ty)) return { kind: "time" };
   if (isInterval(ty)) return { kind: "interval" };
   if (isJson(ty)) return { kind: "json" };
   if (isJsonb(ty)) return { kind: "jsonb" };
@@ -1145,6 +1147,8 @@ export function rtName(t: ResolvedType): string {
       return "timestamptz";
     case "date":
       return "date";
+    case "time":
+      return "time";
     case "interval":
       return "interval";
     case "json":
@@ -1189,6 +1193,8 @@ export function resolvedRangeElementScalar(elem: ResolvedType): ScalarType | und
       return "timestamptz";
     case "date":
       return "date";
+    case "time":
+      return "time";
     default:
       return undefined;
   }
@@ -2032,6 +2038,8 @@ export function typeFromResolved(rt: ResolvedType): Type {
       return scalarT("timestamptz");
     case "date":
       return scalarT("date");
+    case "time":
+      return scalarT("time");
     case "interval":
       return scalarT("interval");
     case "json":
@@ -3622,6 +3630,8 @@ export function renderRExpr(e: RExpr): string {
       return quoteExplainText(render({ kind: "timestamptz", micros: e.value }));
     case "constDate":
       return quoteExplainText(render({ kind: "date", days: e.value }));
+    case "constTime":
+      return quoteExplainText(render({ kind: "time", micros: e.value }));
     case "constInterval":
       return quoteExplainText(render({ kind: "interval", iv: e.value }));
     case "constJson":

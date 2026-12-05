@@ -37,6 +37,7 @@ const TAG = {
   jsonb: 18,
   enum: 19,
   bpchar: 20,
+  time: 21,
 } as const;
 const JSON_TAG = { null: 0, bool: 1, number: 2, string: 3, array: 4, object: 5 } as const;
 
@@ -192,6 +193,7 @@ export class PackedRowsWriter {
         return;
       case "timestamp":
       case "timestamptz":
+      case "time":
         this.i64(value.micros);
         return;
       case "interval":
@@ -424,6 +426,11 @@ class PackedReader {
         return this.build
           ? { kind: tag === TAG.timestamp ? "timestamp" : "timestamptz", micros }
           : undefined;
+      }
+      case TAG.time: {
+        this.reserve(8);
+        const micros = this.i64();
+        return this.build ? { kind: "time", micros } : undefined;
       }
       case TAG.interval: {
         this.reserve(56);

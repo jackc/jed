@@ -174,6 +174,7 @@ function measureDatum(value: WireDatum, budget: WireBudget, depth: number, decod
       return;
     case "timestamp":
     case "timestamptz":
+    case "time":
       int64(value.micros);
       budget.reserve(8);
       return;
@@ -292,6 +293,7 @@ function copyDatum(value: WireDatum, decode: boolean): WireDatum {
       return { kind: "date", days: value.days };
     case "timestamp":
     case "timestamptz":
+    case "time":
       return { kind: value.kind, micros: value.micros };
     case "interval":
       return {

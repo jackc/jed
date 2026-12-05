@@ -76,6 +76,7 @@ import {
   isBool,
   isBytea,
   isDate,
+  isTime,
   isDecimal,
   isFloat,
   isInteger,
@@ -981,6 +982,8 @@ export function scalarForParamHint(rt: ResolvedType): ScalarType | null {
       return "timestamptz";
     case "date":
       return "date";
+    case "time":
+      return "time";
     case "interval":
       return "interval";
     case "json":
@@ -1371,7 +1374,8 @@ export function stringLiteralAdaptsTo(colTy: ScalarType): boolean {
     isTimestamp(colTy) ||
     isTimestamptz(colTy) ||
     isInterval(colTy) ||
-    isDate(colTy)
+    isDate(colTy) ||
+    isTime(colTy)
   );
 }
 
@@ -1415,6 +1419,8 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
       return isTimestamptz(colTy);
     case "date":
       return isDate(colTy);
+    case "time":
+      return isTime(colTy);
     case "interval":
       return isInterval(colTy);
     case "json":
@@ -1460,7 +1466,7 @@ export function resolveTypeAndTypmod(
   // varchar(n) and char(n) share the length typmod (types.md §15, bpchar.md §1).
   if (isText(ty)) return [ty, null, validateVarcharTypmod(typeMod), null];
   if (isBpchar(ty)) return [ty, null, validateLengthTypmod(typeMod, "char"), null];
-  if (ty === "timestamp" || ty === "timestamptz" || ty === "interval") {
+  if (ty === "timestamp" || ty === "timestamptz" || ty === "time" || ty === "interval") {
     return [ty, null, null, validateTemporalTypmod(typeMod)];
   }
   throw engineError(

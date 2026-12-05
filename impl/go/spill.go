@@ -537,6 +537,10 @@ func spillWriteValue(w *bufio.Writer, v Value) {
 	case ValDate:
 		_ = w.WriteByte(17)
 		spillWriteU64(w, uint64(v.num))
+	case ValTime:
+		// Time — tag 25 (the i64 µs since midnight); internal scratch format (spec/design/time.md).
+		_ = w.WriteByte(25)
+		spillWriteU64(w, uint64(v.num))
 	case ValTimestamp:
 		_ = w.WriteByte(7)
 		spillWriteU64(w, uint64(v.num))
@@ -773,6 +777,9 @@ func spillReadValue(r *bufio.Reader) (Value, error) {
 			kind = ValDate
 		}
 		return Value{kind: kind, num: int64(n)}, err
+	case 25:
+		n, err := spillReadU64(r)
+		return TimeValue(int64(n)), err
 	case 7:
 		n, err := spillReadU64(r)
 		return TimestampValue(int64(n)), err

@@ -2338,9 +2338,13 @@ func (p *parser) parseTypeModFor(baseType *string) (*typeMod, error) {
 	if err != nil {
 		return nil, err
 	}
-	if tm != nil && *baseType == "timestamp" {
+	if tm != nil && (*baseType == "timestamp" || *baseType == "time") {
 		if with, ok := p.consumeTimeZoneSuffix(); ok {
-			*baseType = timestampAlias(with)
+			alias, err := datetimeAlias(*baseType, with)
+			if err != nil {
+				return nil, err
+			}
+			*baseType = alias
 		}
 	}
 	return tm, nil
@@ -2366,16 +2370,14 @@ func (p *parser) consumeTimeZoneSuffix() (with bool, ok bool) {
 	return with, true
 }
 
-// atTimestampTimeZone reports whether the cursor is at `TIMESTAMP WITH|WITHOUT TIME ZONE` (four
-// bare words).
+// atTimestampTimeZone reports whether the cursor is at `TIMESTAMP|TIME WITH|WITHOUT TIME ZONE`
+// (four bare words).
 func (p *parser) atTimestampTimeZone() bool {
-	kw1 := p.peekKeywordAt(1)
-	return p.peekKeyword() == "timestamp" && (kw1 == "with" || kw1 == "without") &&
+	kw0, kw1 := p.peekKeyword(), p.peekKeywordAt(1)
+	return (kw0 == "timestamp" || kw0 == "time") && (kw1 == "with" || kw1 == "without") &&
 		p.peekKeywordAt(2) == "time" && p.peekKeywordAt(3) == "zone"
 }
 
-// timestampAlias is the catalog alias `TIMESTAMP WITH|WITHOUT TIME ZONE` names
-// (spec/types/scalars.toml).
 // charKW is the internal type-name marker expectTypeName returns for the bare character-type
 // keywords (`char`, `character`, `nchar`, `national char[acter]` — spec/design/bpchar.md §1). It holds
 // a NUL, which no SQL text can contain (types.md §11), so no identifier can collide with it;
@@ -2406,11 +2408,34 @@ func (p *parser) peekCharKeyword() int {
 	return 0
 }
 
-func timestampAlias(with bool) string {
-	if with {
-		return "timestamp with time zone"
+// datetimeAlias is the catalog alias `TIMESTAMP|TIME WITH|WITHOUT TIME ZONE` names
+// (spec/types/scalars.toml). `TIME WITH TIME ZONE` is timetz, which jed does not implement
+// (spec/design/time.md): 0A000.
+func datetimeAlias(base string, with bool) (string, error) {
+	switch {
+	case base == "time" && with:
+		return "", errTimetzUnsupported()
+	case base == "time":
+		return "time without time zone", nil
+	case with:
+		return "timestamp with time zone", nil
+	default:
+		return "timestamp without time zone", nil
 	}
-	return "timestamp without time zone"
+}
+
+// errTimetzUnsupported is the error for `time with time zone` / `timetz`, which is not a jed type
+// (spec/design/time.md — a maintainer decision): 0A000, not the 42704 of an unknown name.
+func errTimetzUnsupported() error {
+	return newError(FeatureNotSupported, "type time with time zone is not supported")
+}
+
+// rejectTimetz rejects the `timetz` type name in a type position (spec/design/time.md).
+func rejectTimetz(name string) error {
+	if name == "timetz" {
+		return errTimetzUnsupported()
+	}
+	return nil
 }
 
 // intervalFieldWord reports whether w is one of the six interval field words.
@@ -8224,6 +8249,9 @@ func (p *parser) parsePrimary() (exprNode, error) {
 	if t0 := p.peek(); isIdentKind(t0.Kind) && !(t0.Kind == tokWord && (t0.Word == "null" || t0.Word == "true" || t0.Word == "false")) && p.peekKindAt(1) == tokStr {
 		typePos := p.here()
 		name := p.advance().Word // the named type (folded or quoted; resolved byte-exactly)
+		if err := rejectTimetz(name); err != nil {
+			return exprNode{}, err
+		}
 		pos := p.here()
 		t := p.advance()
 		// `INTERVAL '…' DAY TO SECOND` — a trailing field qualifier makes the literal
@@ -8254,9 +8282,21 @@ func (p *parser) parsePrimary() (exprNode, error) {
 			// `char(3) 'x'` — the bare keyword spells bpchar (bpchar.md §1).
 			name = "bpchar"
 		}
+		if err := rejectTimetz(name); err != nil {
+			return exprNode{}, err
+		}
 		tm, err := p.parseTypeMod()
 		if err != nil {
 			return exprNode{}, err
+		}
+		// `TIMESTAMP(3) WITH TIME ZONE '…'` / `TIME(3) WITHOUT TIME ZONE '…'` (grammar.md §36): the
+		// zone suffix renames the type to its two-word alias.
+		if name == "timestamp" || name == "time" {
+			if with, ok := p.consumeTimeZoneSuffix(); ok {
+				if name, err = datetimeAlias(name, with); err != nil {
+					return exprNode{}, err
+				}
+			}
 		}
 		pos := p.here()
 		t := p.advance()
@@ -8539,6 +8579,37 @@ func (p *parser) parsePrimary() (exprNode, error) {
 	case t.Kind == tokWord && t.Word == "false":
 		p.advance()
 		return exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalBool, Bool: false}, Pos: here}, nil
+	case t.Kind == tokWord && t.Word == "current_time":
+		// `CURRENT_TIME[(p)]` returns `time with time zone`, which jed does not implement
+		// (spec/design/time.md §8): 0A000 in every spelling.
+		return exprNode{}, newError(FeatureNotSupported,
+			"CURRENT_TIME is not supported (it returns time with time zone); use LOCALTIME")
+	case t.Kind == tokWord && (t.Word == "current_timestamp" || t.Word == "localtimestamp" || t.Word == "localtime") &&
+		p.peekKindAt(1) == tokLParen && p.peekKindAt(2) == tokInt && p.peekKindAt(3) == tokRParen:
+		// `CURRENT_TIMESTAMP(p)` / `LOCALTIMESTAMP(p)` / `LOCALTIME(p)` — the precision forms
+		// (functions.md §12, time.md §8): a cast of the clock call to `timestamptz(p)` /
+		// `timestamp(p)` / `time(p)`, PostgreSQL's AdjustTimestampForTypmod on the value.
+		fn, typeName := "localtime", "time"
+		switch t.Word {
+		case "current_timestamp":
+			fn, typeName = "now", "timestamptz"
+		case "localtimestamp":
+			fn, typeName = "localtimestamp", "timestamp"
+		}
+		p.advance() // keyword
+		tm, err := p.parseTypeMod()
+		if err != nil {
+			return exprNode{}, err
+		}
+		call := exprNode{Kind: exprFuncCall, FuncCall: &funcCallExpr{Name: fn}, Pos: here}
+		return exprNode{Kind: exprCast, Cast: &castExpr{Inner: call, TypeName: typeName, TypeMod: tm, CastPos: here, TypePos: here}, Pos: here}, nil
+	case t.Kind == tokWord && (t.Word == "localtime" || t.Word == "localtimestamp") &&
+		!(p.pos+1 < len(p.tokens) && p.tokens[p.pos+1].Kind == tokLParen):
+		// `LOCALTIME` / `LOCALTIMESTAMP` — the bare SQL keywords, desugared to the localtime() /
+		// localtimestamp() catalog functions like CURRENT_DATE (functions.md §12, time.md §8). A
+		// following `(` is the explicit call spelling, which jed also resolves.
+		p.advance()
+		return exprNode{Kind: exprFuncCall, FuncCall: &funcCallExpr{Name: t.Word}, Pos: here}, nil
 	case t.Kind == tokWord && t.Word == "current_timestamp" &&
 		!(p.pos+1 < len(p.tokens) && p.tokens[p.pos+1].Kind == tokLParen):
 		// `current_timestamp` — the SQL-standard bare keyword (no parens), reserved like the value
@@ -9222,7 +9293,20 @@ func (p *parser) typmodLiteralLookahead() int {
 			return 0
 		}
 	}
-	if p.peekKindAt(i) != tokRParen || p.peekKindAt(i+1) != tokStr {
+	if p.peekKindAt(i) != tokRParen {
+		return 0
+	}
+	// `TIMESTAMP(p) WITH|WITHOUT TIME ZONE '…'` / `TIME(p) …` (grammar.md §36).
+	if kw := p.peekKeyword(); kw == "timestamp" || kw == "time" {
+		if w := p.peekKeywordAt(i + 1); (w == "with" || w == "without") &&
+			p.peekKeywordAt(i+2) == "time" && p.peekKeywordAt(i+3) == "zone" {
+			if p.peekKindAt(i+4) != tokStr {
+				return 0
+			}
+			return i + 5
+		}
+	}
+	if p.peekKindAt(i+1) != tokStr {
 		return 0
 	}
 	return i + 2
@@ -9371,11 +9455,19 @@ func (p *parser) expectTypeName() (string, error) {
 		return "character varying", nil
 	}
 	if p.atTimestampTimeZone() {
-		p.advance() // TIMESTAMP
+		base := p.peekKeyword()
+		p.advance() // TIMESTAMP | TIME
 		with, _ := p.consumeTimeZoneSuffix()
-		return timestampAlias(with), nil
+		return datetimeAlias(base, with)
 	}
-	return p.expectIdentifier()
+	name, err := p.expectIdentifier()
+	if err != nil {
+		return "", err
+	}
+	if err := rejectTimetz(name); err != nil {
+		return "", err
+	}
+	return name, nil
 }
 
 // expectIdentifier consumes the current token, requiring it to be an identifier — a bare word

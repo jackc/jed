@@ -48,6 +48,8 @@ func resolvedScalarName(t resolvedType) string {
 		return "timestamp"
 	case rtDate:
 		return "date"
+	case rtTime:
+		return "time"
 	case rtInterval:
 		return "interval"
 	default:

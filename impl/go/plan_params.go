@@ -239,7 +239,7 @@ func appendMemoValue(b []byte, v Value) []byte {
 	switch v.kind {
 	case ValNull:
 		return b
-	case ValInt, ValBool, ValTimestamp, ValTimestamptz, ValDate, ValFloat32, ValFloat64:
+	case ValInt, ValBool, ValTimestamp, ValTimestamptz, ValDate, ValTime, ValFloat32, ValFloat64:
 		u := uint64(v.num)
 		for i := 0; i < 8; i++ {
 			b = append(b, byte(u>>(8*i)))

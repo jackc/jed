@@ -2077,9 +2077,9 @@ class Parser {
       if (tm !== null) return { baseType, typeMod: tm };
     }
     const typeMod = this.parseTypeMod();
-    if (typeMod !== null && baseType === "timestamp") {
+    if (typeMod !== null && (baseType === "timestamp" || baseType === "time")) {
       const withZone = this.consumeTimeZoneSuffix();
-      if (withZone !== null) return { baseType: timestampAlias(withZone), typeMod };
+      if (withZone !== null) return { baseType: datetimeAlias(baseType, withZone), typeMod };
     }
     return { baseType, typeMod };
   }
@@ -2096,12 +2096,13 @@ class Parser {
     return kw === "with";
   }
 
-  // atTimestampTimeZone reports whether the cursor is at `TIMESTAMP WITH|WITHOUT TIME ZONE` (four
-  // bare words).
+  // atTimestampTimeZone reports whether the cursor is at `TIMESTAMP|TIME WITH|WITHOUT TIME ZONE`
+  // (four bare words).
   private atTimestampTimeZone(): boolean {
+    const kw = this.peekKeyword();
     const kw1 = this.peekKeywordAt(1);
     return (
-      this.peekKeyword() === "timestamp" &&
+      (kw === "timestamp" || kw === "time") &&
       (kw1 === "with" || kw1 === "without") &&
       this.peekKeywordAt(2) === "time" &&
       this.peekKeywordAt(3) === "zone"
@@ -6304,8 +6305,64 @@ class Parser {
       return { kind: "nullIf", args: [a, b], loc };
     }
     if (this.peekKeyword() === "case") return this.parseCasePrimary();
+    {
+      const clock = this.parseClockKeyword();
+      if (clock !== null) return clock;
+    }
     if (this.atFunctionCall()) return this.parseFunctionCall();
     return this.parseLiteralOrName();
+  }
+
+  // parseClockKeyword parses the SQL clock keywords that are not plain calls (functions.md §12,
+  // time.md §8), or returns null when none is at the cursor:
+  // - `CURRENT_TIME[(p)]` returns `time with time zone`, which jed does not implement: 0A000 in
+  //   every spelling.
+  // - `CURRENT_TIMESTAMP(p)` / `LOCALTIMESTAMP(p)` / `LOCALTIME(p)` — the precision forms: a cast of
+  //   the clock call to `timestamptz(p)` / `timestamp(p)` / `time(p)`, PostgreSQL's
+  //   AdjustTimestampForTypmod on the value.
+  // - `LOCALTIME` / `LOCALTIMESTAMP` — the bare keywords, desugared to the localtime() /
+  //   localtimestamp() catalog functions like CURRENT_DATE. A following `(` is the explicit call
+  //   spelling, which resolves through the catalog.
+  private parseClockKeyword(): Expr | null {
+    const t = this.peek();
+    if (t.kind !== "word") return null;
+    const w = t.word!;
+    const loc = this.here();
+    if (w === "current_time") {
+      throw engineError(
+        "feature_not_supported",
+        "CURRENT_TIME is not supported (it returns time with time zone); use LOCALTIME",
+      );
+    }
+    if (
+      (w === "current_timestamp" || w === "localtimestamp" || w === "localtime") &&
+      this.peekKindAt(1) === "lparen" &&
+      this.peekKindAt(2) === "int" &&
+      this.peekKindAt(3) === "rparen"
+    ) {
+      const [func, typeName] =
+        w === "current_timestamp"
+          ? ["now", "timestamptz"]
+          : w === "localtimestamp"
+            ? ["localtimestamp", "timestamp"]
+            : ["localtime", "time"];
+      this.advance(); // keyword
+      const typeMod = this.parseTypeMod();
+      return {
+        kind: "cast",
+        inner: clockCall(func, loc),
+        typeName,
+        typeMod,
+        loc,
+        castLoc: loc,
+        typeLoc: loc,
+      };
+    }
+    if ((w === "localtime" || w === "localtimestamp") && this.peekKindAt(1) !== "lparen") {
+      this.advance();
+      return clockCall(w, loc);
+    }
+    return null;
   }
 
   // atFunctionCall reports whether the cursor is on a function call: a bare or quoted identifier
@@ -6414,6 +6471,7 @@ class Parser {
   private parseTypedLiteral(): Expr {
     const typeLoc = this.here();
     const typeName = this.expectIdentifier(); // the named type (folded or quoted — exact)
+    rejectTimetz(typeName);
     const loc = this.here();
     const t = this.advance();
     // `INTERVAL '…' DAY TO SECOND` — a trailing field qualifier makes the literal
@@ -6454,7 +6512,21 @@ class Parser {
       i = intAt(i + 1);
       if (i < 0) return false;
     }
-    return kind(i) === "rparen" && kind(i + 1) === "str";
+    if (kind(i) !== "rparen") return false;
+    // `TIMESTAMP(p) WITH|WITHOUT TIME ZONE '…'` / `TIME(p) …` (grammar.md §36).
+    const word = (k: number, w: string) => {
+      const t = this.tokens[this.pos + k];
+      return t !== undefined && t.kind === "word" && t.word === w;
+    };
+    if (
+      (kw === "timestamp" || kw === "time") &&
+      (word(i + 1, "with") || word(i + 1, "without")) &&
+      word(i + 2, "time") &&
+      word(i + 3, "zone")
+    ) {
+      return kind(i + 4) === "str";
+    }
+    return kind(i + 1) === "str";
   }
 
   // parseTypmodLiteral parses a `type(p[, s]) '…'` typed literal (a parsePrimary arm) into
@@ -6465,7 +6537,14 @@ class Parser {
     let typeName = this.expectIdentifier();
     // `char(3) 'x'` — the bare keyword spells bpchar (bpchar.md §1).
     if (isChar) typeName = "bpchar";
+    rejectTimetz(typeName);
     const typeMod = this.parseTypeMod();
+    // `TIMESTAMP(3) WITH TIME ZONE '…'` / `TIME(3) WITHOUT TIME ZONE '…'` (grammar.md §36): the zone
+    // suffix renames the type to its two-word alias.
+    if (typeName === "timestamp" || typeName === "time") {
+      const withZone = this.consumeTimeZoneSuffix();
+      if (withZone !== null) typeName = datetimeAlias(typeName, withZone);
+    }
     const loc = this.here();
     const t = this.advance();
     return {
@@ -7527,10 +7606,13 @@ class Parser {
       return "character varying";
     }
     if (this.atTimestampTimeZone()) {
-      this.advance(); // TIMESTAMP
-      return timestampAlias(this.consumeTimeZoneSuffix()!);
+      const base = this.peekKeyword();
+      this.advance(); // TIMESTAMP | TIME
+      return datetimeAlias(base, this.consumeTimeZoneSuffix()!);
     }
-    return this.expectIdentifier();
+    const name = this.expectIdentifier();
+    rejectTimetz(name);
+    return name;
   }
 
   // peekCharKeyword is the length of the character-type keyword sequence at the cursor (bpchar.md
@@ -8009,8 +8091,39 @@ function bpcharName(name: string): string {
   return name === CHAR_KW ? "bpchar" : name;
 }
 
-// timestampAlias is the catalog alias `TIMESTAMP WITH|WITHOUT TIME ZONE` names
-// (spec/types/scalars.toml).
-function timestampAlias(withZone: boolean): string {
+// datetimeAlias is the catalog alias `TIMESTAMP|TIME WITH|WITHOUT TIME ZONE` names
+// (spec/types/scalars.toml). `TIME WITH TIME ZONE` is timetz, which jed does not implement
+// (spec/design/time.md): 0A000.
+function datetimeAlias(base: string, withZone: boolean): string {
+  if (base === "time") {
+    if (withZone) throw timetzUnsupported();
+    return "time without time zone";
+  }
   return withZone ? "timestamp with time zone" : "timestamp without time zone";
+}
+
+// timetzUnsupported: `time with time zone` / `timetz` is not a jed type (spec/design/time.md — a
+// maintainer decision): 0A000, not the 42704 of an unknown name.
+function timetzUnsupported(): EngineError {
+  return engineError("feature_not_supported", "type time with time zone is not supported");
+}
+
+// rejectTimetz rejects the `timetz` type name in a type position (spec/design/time.md).
+function rejectTimetz(name: string): void {
+  if (name === "timetz") throw timetzUnsupported();
+}
+
+// clockCall is a zero-argument clock call (`now()`, `localtime()`, `localtimestamp()`) — the
+// desugaring of the SQL clock keywords (functions.md §12).
+function clockCall(name: string, loc: SrcLoc | undefined): Expr {
+  return {
+    kind: "funcCall",
+    name,
+    args: [],
+    argNames: [],
+    star: false,
+    distinct: false,
+    variadic: false,
+    loc,
+  };
 }

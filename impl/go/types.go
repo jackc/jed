@@ -71,6 +71,10 @@ const (
 	// hashing and keys. The `char(n)` length lives in the column's varchar length, as `varchar(n)`'s
 	// does.
 	scalarBpchar
+	// Time is a time of day — i64 microseconds since midnight, 0 ..= 24:00:00
+	// (spec/design/time.md). A timestamp for every byte rule (on-disk type code 24, the 8-byte body,
+	// the precision typmod slot, the i64 key encoding), but its own family.
+	scalarTime
 )
 
 // scalarNone is the Scalar field of a non-scalar type that has no other discriminant field set
@@ -125,6 +129,8 @@ func (t scalarType) BtreeOpclass() string {
 		return "jsonb_ops"
 	case scalarBpchar:
 		return "bpchar_ops"
+	case scalarTime:
+		return "time_ops"
 	}
 	return ""
 }
@@ -193,6 +199,8 @@ func (t scalarType) CanonicalName() string {
 		return "jsonpath"
 	case scalarBpchar:
 		return "bpchar"
+	case scalarTime:
+		return "time"
 	default:
 		return "?"
 	}
@@ -254,6 +262,10 @@ func scalarTypeFromName(name string) (scalarType, bool) {
 		// spellings are type-grammar keywords the parser turns into `bpchar` with a length, so a
 		// quoted "char" reaches here as an unknown name.
 		return scalarBpchar, true
+	case "time", "time without time zone":
+		// The time-of-day type (time.md). `time with time zone` / `timetz` are not implemented (a
+		// maintainer decision) — the parser reports them 0A000.
+		return scalarTime, true
 	default:
 		return 0, false
 	}
@@ -294,6 +306,9 @@ func (t scalarType) IsInterval() bool { return t == scalarInterval }
 // IsDate reports whether this is the date (calendar date) type.
 func (t scalarType) IsDate() bool { return t == scalarDate }
 
+// IsTime reports whether this is the time (time of day) type.
+func (t scalarType) IsTime() bool { return t == scalarTime }
+
 // IsJson reports whether this is the verbatim-text json type.
 func (t scalarType) IsJson() bool { return t == scalarJson }
 
@@ -309,7 +324,7 @@ func (t scalarType) IsJsonPath() bool { return t == scalarJsonPath }
 // element gates. Mirrors isKeyableScalarType.
 func (t scalarType) IsKeyable() bool {
 	return t.IsInteger() || t.IsBool() || t.IsTextLike() || t.IsBytea() || t.IsDecimal() ||
-		t.IsUuid() || t.IsTimestamp() || t.IsTimestamptz() || t.IsDate() || t.IsInterval() ||
+		t.IsUuid() || t.IsTimestamp() || t.IsTimestamptz() || t.IsDate() || t.IsTime() || t.IsInterval() ||
 		t.IsFloat()
 }
 
@@ -343,7 +358,7 @@ func (t scalarType) WidthBytes() int {
 		return 2
 	case scalarInt32:
 		return 4
-	case scalarInt64, scalarTimestamp, scalarTimestamptz:
+	case scalarInt64, scalarTimestamp, scalarTimestamptz, scalarTime:
 		// The two timestamps are i64-microsecond instants — fixed-width 8-byte, reusing the
 		// i64 key/value codec (spec/design/timestamp.md §6).
 		return 8
@@ -428,7 +443,7 @@ func (t scalarType) InRange(v int64) bool {
 
 // AllScalarTypes returns every type, for exhaustive iteration in tests.
 func allScalarTypes() []scalarType {
-	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarBytea, scalarUuid, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarJson, scalarJsonb, scalarJsonPath, scalarBpchar}
+	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarBytea, scalarUuid, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarJson, scalarJsonb, scalarJsonPath, scalarBpchar, scalarTime}
 }
 
 // Type is a column / value type: either a built-in ScalarType or a reference to a user-defined
@@ -681,6 +696,9 @@ func (t dataType) IsTimestamptz() bool { return t.isScalar() && t.Scalar.IsTimes
 
 // IsDate reports whether this is the scalar date type (false for a composite/array).
 func (t dataType) IsDate() bool { return t.isScalar() && t.Scalar.IsDate() }
+
+// IsTime reports whether this is the scalar time type (false for a composite/array).
+func (t dataType) IsTime() bool { return t.isScalar() && t.Scalar.IsTime() }
 
 // IsInterval reports whether this is the scalar interval type (false for a composite/array).
 func (t dataType) IsInterval() bool { return t.isScalar() && t.Scalar.IsInterval() }

@@ -15,6 +15,7 @@ import { Decimal, floatShortestExact } from "./decimal.ts";
 import { type Interval, intervalCmp, renderInterval } from "./interval.ts";
 import { NEG_INFINITY, POS_INFINITY, renderTimestamp, renderTimestamptz } from "./timestamp.ts";
 import { renderDate } from "./date.ts";
+import { renderTime } from "./time.ts";
 import { type EngineError, engineError } from "./errors.ts";
 import { rangeOut, rangeOutZoned, rangeTotalCmp } from "./range.ts";
 import { type ZoneRef, renderTimestamptzIn } from "./timezone.ts";
@@ -34,6 +35,10 @@ export type Value =
   // uniform-integer discipline; the sentinels DATE_NEG_INFINITY/DATE_POS_INFINITY are
   // -infinity/+infinity). Compares by the day count; renders YYYY-MM-DD (spec/design/date.md).
   | { kind: "date"; days: bigint }
+  // A time of day; micros is the i64 count of microseconds since midnight, 0 ..= 86_400_000_000
+  // (24:00:00 at the top; held as `bigint`). Compares by the count; renders HH:MM:SS[.ffffff]
+  // (spec/design/time.md).
+  | { kind: "time"; micros: bigint }
   // An interval span — months/days/micros (spec/design/interval.md). Comparison/dedup go through
   // the canonical 128-bit span (intervalSpan), NOT field equality, so '1 mon' == '30 days' while
   // render preserves each value's fields. micros is a bigint (i64 exactness).
@@ -403,6 +408,11 @@ export function dateValue(days: bigint): Value {
   return { kind: "date", days };
 }
 
+// timeValue builds a non-null time from its µs since midnight (spec/design/time.md).
+export function timeValue(micros: bigint): Value {
+  return { kind: "time", micros };
+}
+
 // jsonValue builds a non-null json value from its verbatim UTF-8 text (spec/design/json.md §4).
 export function jsonValue(text: string): Value {
   return { kind: "json", text };
@@ -751,6 +761,8 @@ export function render(v: Value): string {
       return renderTimestamptz(v.micros);
     case "date":
       return renderDate(v.days);
+    case "time":
+      return renderTime(v.micros);
     case "interval":
       return renderInterval(v.iv);
     case "composite":
@@ -1507,6 +1519,7 @@ export function eq3(a: Value, b: Value): ThreeValued {
   if (a.kind === "timestamp" && b.kind === "timestamp") return bool3(a.micros === b.micros);
   if (a.kind === "timestamptz" && b.kind === "timestamptz") return bool3(a.micros === b.micros);
   if (a.kind === "date" && b.kind === "date") return bool3(a.days === b.days);
+  if (a.kind === "time" && b.kind === "time") return bool3(a.micros === b.micros);
   // Intervals compare by the canonical 128-bit span (spec/design/interval.md §2).
   if (a.kind === "interval" && b.kind === "interval") return bool3(intervalCmp(a.iv, b.iv) === 0);
   // Composite `=` is element-wise 3VL (PG row comparison, spec/design/composite.md §5): FALSE if any
@@ -1658,6 +1671,7 @@ export function lt3(a: Value, b: Value): ThreeValued {
   if (a.kind === "timestamp" && b.kind === "timestamp") return bool3(a.micros < b.micros);
   if (a.kind === "timestamptz" && b.kind === "timestamptz") return bool3(a.micros < b.micros);
   if (a.kind === "date" && b.kind === "date") return bool3(a.days < b.days);
+  if (a.kind === "time" && b.kind === "time") return bool3(a.micros < b.micros);
   if (a.kind === "interval" && b.kind === "interval") return bool3(intervalCmp(a.iv, b.iv) < 0);
   // Composite `<` is lexicographic with PG row-comparison NULL propagation (spec/design/composite.md
   // §5): the first field that is not equal decides via its own `<`; a field whose `=` is UNKNOWN (a
@@ -1700,6 +1714,7 @@ export function gt3(a: Value, b: Value): ThreeValued {
   if (a.kind === "timestamp" && b.kind === "timestamp") return bool3(a.micros > b.micros);
   if (a.kind === "timestamptz" && b.kind === "timestamptz") return bool3(a.micros > b.micros);
   if (a.kind === "date" && b.kind === "date") return bool3(a.days > b.days);
+  if (a.kind === "time" && b.kind === "time") return bool3(a.micros > b.micros);
   if (a.kind === "interval" && b.kind === "interval") return bool3(intervalCmp(a.iv, b.iv) > 0);
   // Composite `>` — the lexicographic mirror of `<` (spec/design/composite.md §5).
   if (a.kind === "composite" && b.kind === "composite")

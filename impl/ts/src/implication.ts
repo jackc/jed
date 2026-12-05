@@ -96,6 +96,7 @@ type ProverConst =
   | { kind: "text"; v: string }
   | { kind: "decimal"; v: Decimal }
   | { kind: "date"; v: bigint }
+  | { kind: "time"; v: bigint }
   | { kind: "timestamp"; v: bigint }
   | { kind: "timestamptz"; v: bigint }
   | { kind: "bool"; v: boolean }
@@ -111,6 +112,8 @@ function constFromRExpr(e: RExpr): ProverConst | null {
       return { kind: "decimal", v: e.value };
     case "constDate":
       return { kind: "date", v: e.value };
+    case "constTime":
+      return { kind: "time", v: e.value };
     case "constTimestamp":
       return { kind: "timestamp", v: e.value };
     case "constTimestamptz":
@@ -134,6 +137,8 @@ function constFromValue(v: Value): ProverConst | null {
       return { kind: "decimal", v: v.dec };
     case "date":
       return { kind: "date", v: v.days };
+    case "time":
+      return { kind: "time", v: v.micros };
     case "timestamp":
       return { kind: "timestamp", v: v.micros };
     case "timestamptz":
@@ -164,6 +169,7 @@ function constCmp(a: ProverConst, b: ProverConst): number | null {
   switch (a.kind) {
     case "int":
     case "date":
+    case "time":
     case "timestamp":
     case "timestamptz":
       return cmpBig(a.v, b.v as bigint);

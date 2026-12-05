@@ -510,6 +510,8 @@ func TestRegistryCoversCatalog(t *testing.T) {
 			return resolvedType{kind: rtTimestamp}
 		case "timestamptz":
 			return resolvedType{kind: rtTimestamptz}
+		case "time":
+			return resolvedType{kind: rtTime}
 		case "text":
 			return resolvedType{kind: rtText}
 		case "bpchar":

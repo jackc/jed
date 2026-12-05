@@ -1278,6 +1278,23 @@ function bpcharTableDB(): Engine {
   return db;
 }
 
+// timeTableDB: v66 time (spec/design/time.md §5): a time PRIMARY KEY, a time(3) column, a time(2)[]
+// column, and a composite with time(0) / time fields. Must match spec/fileformat/verify.rb's
+// TIME_TABLE.
+function timeTableDB(): Engine {
+  const db = goldenDb();
+  run(db, "CREATE TYPE span AS (starts time(0), ends time)");
+  run(db, "CREATE TABLE t (k time PRIMARY KEY, a time(3), tags time(2)[])");
+  run(db, "CREATE TABLE v (id i32 PRIMARY KEY, s span)");
+  run(
+    db,
+    "INSERT INTO t VALUES ('00:00', '12:34:56.1234', '{10:00:00.123,NULL}'), " +
+      "('01:02:03.5', NULL, NULL), ('24:00', '23:59:59.9996', '{}')",
+  );
+  run(db, "INSERT INTO v VALUES (1, ROW('09:00:00.5', '10:30')), (2, NULL)");
+  return db;
+}
+
 // arrayTypmodTableDB: array element typmods (format v59, spec/design/array.md §13): every element
 // descriptor carries its scalar's typmod slot — on array columns, a composite's array field, and a
 // domain's array base; a `dn[]` column takes its domain's typmod. Values are coerced on INSERT.
@@ -1617,6 +1634,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "domain_table.jed", build: domainTableDB },
     { name: "array_typmod_table.jed", build: arrayTypmodTableDB },
     { name: "bpchar_table.jed", build: bpcharTableDB },
+    { name: "time_table.jed", build: timeTableDB },
     { name: "nested_composite_table.jed", build: nestedCompositeTableDB },
     { name: "sequence_table.jed", build: sequenceTableDB },
     { name: "serial_table.jed", build: serialTableDB },
@@ -1723,6 +1741,8 @@ test("read goldens reproduces rows", () => {
     { name: "serial_table.jed", build: serialTableDB, table: "t" },
     { name: "identity_table.jed", build: identityTableDB, table: "t" },
     { name: "view_table.jed", build: viewTableDB, table: "t" },
+    { name: "time_table.jed", build: timeTableDB, table: "t" },
+    { name: "time_table.jed", build: timeTableDB, table: "v" },
     { name: "matview_table.jed", build: matviewTableDB, table: "mv" },
     { name: "view_options_table.jed", build: viewOptionsTableDB, table: "t" },
     { name: "collation_table.jed", build: collationTableDB, table: "t" },
@@ -2292,12 +2312,12 @@ function patchedBpcharImage(pattern: number[], replacement: number[]): Uint8Arra
 }
 
 // A corrupt bpchar entry is XX001 (format.md v60): a column or composite field whose type code 23
-// becomes the unassigned 24 fails the load, and a stored bpchar value that is not UTF-8 fails the
+// becomes the unassigned 25 fails the load, and a stored bpchar value that is not UTF-8 fails the
 // read, as a text value does.
 test("bpchar entry corruption is rejected", () => {
   const cases: [number[], number[], string][] = [
-    [[0x00, 0x01, ...ascii("b"), 0x17], [0x00, 0x01, ...ascii("b"), 0x18], "a column type code 24"],
-    [[0x00, 0x01, ...ascii("f"), 0x17], [0x00, 0x01, ...ascii("f"), 0x18], "a field type code 24"],
+    [[0x00, 0x01, ...ascii("b"), 0x17], [0x00, 0x01, ...ascii("b"), 0x19], "a column type code 25"],
+    [[0x00, 0x01, ...ascii("f"), 0x17], [0x00, 0x01, ...ascii("f"), 0x19], "a field type code 25"],
   ];
   for (const [pattern, replacement, what] of cases) {
     assert.throws(
@@ -2314,6 +2334,27 @@ test("bpchar entry corruption is rejected", () => {
   );
   // The unpatched fixture loads and reads, so each rejection is the patch's doing.
   rows(loadEngine(fixture("bpchar_table.jed"), GOLDEN_ENV), "SELECT b FROM t");
+});
+
+// A corrupt time entry is XX001 (format.md v66): a column whose type code 24 becomes the unassigned
+// 25 fails the load; the unpatched fixture loads.
+test("time entry corruption is rejected", () => {
+  // column `a`: name, type code 24, the u8 precision 3.
+  const pattern = [0x00, 0x01, ...ascii("a"), 0x18];
+  const patched = (replacement: number[]): Uint8Array => {
+    const image = fixture("time_table.jed");
+    const at = findBytes(image, Uint8Array.from(pattern));
+    image.set(replacement, at);
+    refreshPageCrc(image, at);
+    return image;
+  };
+  assert.throws(
+    () => loadEngine(patched([0x00, 0x01, ...ascii("a"), 0x19]), GOLDEN_ENV),
+    (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+    "a column type code 25",
+  );
+  // The unpatched fixture loads, so the rejection is the patch's doing.
+  loadEngine(patched(pattern), GOLDEN_ENV);
 });
 
 // A partial GiST index that no exclusion names is legal from v65 (gist.md §5.1), but a partial index

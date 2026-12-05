@@ -193,13 +193,13 @@ export function readEncodingCases(path: string): EncCase[] {
 // A timestamp vector row (spec/encoding/timestamps.toml). `fields` holds the inline-table
 // keys (input / micros / error / text) with surrounding quotes already stripped.
 export type TsCase = {
-  section: "parse" | "parse_error" | "render";
+  section: "parse" | "parse_error" | "render" | "typmod";
   typ: string;
   fields: Record<string, string>;
 };
 
 // readTimestampCases scans the inline-table case rows under each [[parse]] / [[parse_error]]
-// / [[render]] group (the tiny reader above does not capture nested case arrays).
+// / [[render]] / [[typmod]] group (the tiny reader above does not capture nested case arrays).
 export function readTimestampCases(path: string): TsCase[] {
   const data = readFileSync(path, "utf8");
   const out: TsCase[] = [];
@@ -215,6 +215,9 @@ export function readTimestampCases(path: string): TsCase[] {
       typ = "";
     } else if (line === "[[render]]") {
       section = "render";
+      typ = "";
+    } else if (line === "[[typmod]]") {
+      section = "typmod"; // spec/encoding/times.toml's time(p) rounding vectors
       typ = "";
     } else if (line.startsWith("type =")) {
       typ = unquote(stripComment(line.slice("type =".length)).trim());

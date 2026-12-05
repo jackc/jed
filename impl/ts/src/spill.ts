@@ -478,6 +478,11 @@ function writeValue(w: ByteWriter, v: Value): void {
       w.u8(17);
       w.u64(v.days);
       break;
+    case "time":
+      // Time — tag 25 (the i64 µs since midnight); internal scratch format (spec/design/time.md).
+      w.u8(25);
+      w.u64(v.micros);
+      break;
     case "f64":
       // The 8 IEEE bytes (DataView, the spill format is per-core internal — bits round-trip incl
       // -0/NaN/±Inf so an ORDER BY over / carrying a float column spills correctly).
@@ -654,6 +659,8 @@ function readValue(r: SpillByteReader): Value {
       return { kind: "timestamptz", micros: BigInt.asIntN(64, r.u64()) };
     case 17:
       return { kind: "date", days: BigInt.asIntN(64, r.u64()) };
+    case 25:
+      return { kind: "time", micros: BigInt.asIntN(64, r.u64()) };
     case 9:
       // A reloaded deferred value carries SENTINEL handles (the run file cannot carry runtime
       // handles): it rides the sort output UNREAD by contract (spill.md §4), and touching one stays

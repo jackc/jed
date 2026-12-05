@@ -370,12 +370,13 @@ func datePartJulian(micros int64) float64 {
 // (for `epoch`), and the zone OffsetSecs (for the timezone* fields); for a timestamp only the wall
 // micros (in Local).
 type extractSrc struct {
-	kind       int // 0=timestamp, 1=timestamptz, 2=date, 3=interval
+	kind       int // 0=timestamp, 1=timestamptz, 2=date, 3=interval, 4=time
 	local      int64
 	instant    int64
 	offsetSecs int64
 	days       int32
 	iv         Interval
+	time       int64 // µs since midnight (srcTime)
 }
 
 const (
@@ -383,6 +384,7 @@ const (
 	srcTstz = 1
 	srcDate = 2
 	srcIv   = 3
+	srcTime = 4
 )
 
 // The kind of an extractOut: a finite value, or — over a ±infinity source — PostgreSQL's
@@ -458,14 +460,17 @@ func extractPart(field string, src extractSrc) (extractOut, error) {
 		typeName = timestampTypeName(true)
 	case srcDate:
 		typeName = "date"
+	case srcTime:
+		typeName = "time without time zone"
 	default:
 		typeName = "interval"
 	}
 	f := decodeField(name)
 	switch {
-	case f.kind == fieldReserved && src.kind != srcIv:
+	case f.kind == fieldReserved && src.kind != srcIv && src.kind != srcTime:
 		// A reserved word other than epoch is unsupported for the date/time types but unrecognized
-		// for an interval — PostgreSQL's interval_part_common checks only epoch.
+		// for an interval — PostgreSQL's interval_part_common checks only epoch. `time` likewise
+		// (PG's time_part_common).
 		return extractOut{}, unitNotSupported(name, typeName)
 	case f.kind != fieldUnit:
 		return extractOut{}, unitNotRecognized(name, typeName)
@@ -498,6 +503,8 @@ func extractPart(field string, src extractSrc) (extractOut, error) {
 			}
 		}
 		d, err = extractDate(f.unit, name, int64(src.days))
+	case srcTime:
+		d, err = extractTime(f.unit, name, src.time)
 	default:
 		d, err = extractInterval(f.unit, name, src.iv)
 	}
@@ -611,6 +618,29 @@ func extractDate(unit, name string, days int64) (Decimal, error) {
 		return decimalFromInt64(days + unixEpochJD), nil
 	default:
 		return Decimal{}, unitNotSupported(name, "date")
+	}
+}
+
+// extractTime extracts the canonical `unit` (written as `name`, for messages) from a time
+// (spec/design/time.md §8) — PostgreSQL's time_part_common: the time-of-day fields and epoch
+// (seconds since midnight, scale 6); hour of 24:00:00 is 24. Every other recognized unit is 0A000.
+func extractTime(unit, name string, t int64) (Decimal, error) {
+	secUs := t % microsPerMinDT
+	switch unit {
+	case "microseconds":
+		return decimalScaled(secUs, 0), nil
+	case "milliseconds":
+		return decimalScaled(secUs, 3), nil
+	case "second":
+		return decimalScaled(secUs, 6), nil
+	case "minute":
+		return decimalFromInt64((t / microsPerMinDT) % 60), nil
+	case "hour":
+		return decimalFromInt64(t / microsPerHourDT), nil
+	case "epoch":
+		return decimalScaled(t, 6), nil
+	default:
+		return Decimal{}, unitNotSupported(name, "time without time zone")
 	}
 }
 

@@ -1453,6 +1453,8 @@ func valueCmp(a, b Value) int {
 		return cmpInt64(a.num, b.num)
 	case a.kind == ValDate && b.kind == ValDate:
 		return cmpInt64(a.num, b.num)
+	case a.kind == ValTime && b.kind == ValTime:
+		return cmpInt64(a.num, b.num)
 	case a.kind == ValInterval && b.kind == ValInterval:
 		// Intervals order by the canonical 128-bit span (spec/design/interval.md §2).
 		return a.interval().spanCmp(b.interval())
@@ -1582,6 +1584,8 @@ func familyRank(v Value) int {
 		return 18
 	case ValBpchar:
 		return 19
+	case ValTime:
+		return 20
 	default:
 		return 12
 	}

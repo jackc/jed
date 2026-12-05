@@ -164,7 +164,7 @@ func statisticsInterpolates(ty dataType) bool {
 		return false
 	}
 	switch scalar {
-	case scalarInt16, scalarInt32, scalarInt64, scalarDate, scalarTimestamp, scalarTimestamptz, scalarDecimal:
+	case scalarInt16, scalarInt32, scalarInt64, scalarDate, scalarTime, scalarTimestamp, scalarTimestamptz, scalarDecimal:
 		return true
 	}
 	return false
@@ -199,7 +199,7 @@ func statisticsBucketOffset(lo, v, hi Value) (int64, bool) {
 	}
 	position := func(value Value) bool {
 		switch value.kind {
-		case ValInt, ValDate, ValTimestamp, ValTimestamptz:
+		case ValInt, ValDate, ValTime, ValTimestamp, ValTimestamptz:
 			return true
 		}
 		return false
@@ -698,6 +698,7 @@ func statisticsKeyValue(value Value, ty dataType) (Value, bool) {
 		(ty.Scalar == scalarTimestamp && value.kind == ValTimestamp) ||
 		(ty.Scalar == scalarTimestamptz && value.kind == ValTimestamptz) ||
 		(ty.Scalar == scalarDate && value.kind == ValDate) ||
+		(ty.Scalar == scalarTime && value.kind == ValTime) ||
 		(ty.Scalar == scalarInterval && value.kind == ValInterval) ||
 		(ty.Scalar == scalarFloat32 && value.kind == ValFloat32) ||
 		(ty.Scalar == scalarFloat64 && value.kind == ValFloat64) ||

@@ -105,6 +105,7 @@ import {
 import { starHiddenCount } from "./search_cycle.ts";
 import { castTrapClass } from "./trap_class.ts";
 import { castArrayTypmod, coerceStringToArray, overflow, typeError } from "./store.ts";
+import { parseTime } from "./time.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { foldConstants } from "./fold.ts";
 import { followLayer } from "./view_write.ts";
@@ -117,6 +118,7 @@ import {
   coerceStringToRangeExpr,
   ctxOf,
   dateArithResult,
+  timeArithResult,
   decodeByteaLiteral,
   decodeUuidLiteral,
   floatFromDecimalLiteral,
@@ -147,6 +149,7 @@ import {
   isBool,
   isBytea,
   isDate,
+  isTime,
   isDecimal,
   isFloat,
   isInteger,
@@ -1787,6 +1790,13 @@ function resolveLiteralExpr(
           type: { kind: "date" },
         };
       }
+      if (ctx !== null && isTime(ctx)) {
+        // A string adapts to a TIME context (spec/design/time.md §2).
+        return {
+          node: { kind: "constTime", value: parseTime(e.literal.text) },
+          type: { kind: "time" },
+        };
+      }
       if (ctx !== null && isInterval(ctx)) {
         // A string adapts to an INTERVAL context (PostgreSQL's interval input,
         // 22007/22008 — spec/design/interval.md), like timestamp adaptation.
@@ -2054,6 +2064,9 @@ function resolveExtractExpr(
         break;
       case "date":
         probe = { kind: "date", days: 0n };
+        break;
+      case "time":
+        probe = { kind: "time", micros: 0n };
         break;
       case "interval":
         probe = { kind: "interval", iv: { months: 0, days: 0, micros: 0n } };
@@ -2592,6 +2605,36 @@ function resolveCastExpr(
     if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
     throw typeError(`cannot cast ${rtName(inner.type)} to ${canonicalName(target)}`);
   }
+  // A time TARGET (time.md §7): runtime text / bpchar parses per row (STABLE — 42P17 in an index
+  // expression, like PostgreSQL's time_in); timestamp / interval take their time of day
+  // (immutable); timestamptz does so in the session zone (stable); a time operand is the identity
+  // (a time(p) target rounds it). `$1::time` declares the parameter as time; a NULL adapts. Any
+  // other source is a forbidden pair (42804).
+  if (isTime(target)) {
+    if (e.inner.kind === "param") {
+      const pinner = resolve(scope, e.inner, "time", ag, params);
+      return { node: scale(pinner.node), type: { kind: "time" } };
+    }
+    const inner = resolve(scope, e.inner, null, ag, params);
+    const ik = inner.type.kind;
+    if (ik === "null") return { node: inner.node, type: { kind: "time" } };
+    if (ik === "time") return { node: scale(inner.node), type: { kind: "time" } };
+    if (
+      ik === "text" ||
+      ik === "bpchar" ||
+      ik === "timestamp" ||
+      ik === "timestamptz" ||
+      ik === "interval"
+    ) {
+      params.nonimmutable ||= ik === "text" || ik === "bpchar" || ik === "timestamptz";
+      return {
+        node: scale({ kind: "dateConvert", inner: inner.node, to: target }),
+        type: { kind: "time" },
+      };
+    }
+    if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
+    throw typeError("cannot cast " + rtName(inner.type) + " to time");
+  }
   // An interval TARGET (interval.md §6, types.md §5): runtime text → interval parses the per-row
   // string with the literal's own parseInterval (22007/22008 per row) — STABLE, like PostgreSQL's
   // interval_in, so it flags the plan non-immutable (42P17 in an index expression). An interval
@@ -2606,6 +2649,13 @@ function resolveCastExpr(
     const ik = inner.type.kind;
     if (ik === "null") return { node: inner.node, type: { kind: "interval" } };
     if (ik === "interval") return { node: scale(inner.node), type: { kind: "interval" } };
+    // time → interval: the span since midnight (time.md §7), then any qualifier/precision cut.
+    if (ik === "time") {
+      return {
+        node: scale({ kind: "dateConvert", inner: inner.node, to: target }),
+        type: { kind: "interval" },
+      };
+    }
     // A qualified target cuts the parsed text (interval.md §6.1), so the one cast both parses and
     // scales.
     if (ik === "text" || ik === "bpchar") {
@@ -2745,6 +2795,10 @@ function resolveCastExpr(
   // Casting FROM a date is likewise deferred (0A000; date↔timestamp unblocks the cross-family comparison — date.md §4/§6).
   if (inner.type.kind === "date") {
     throw engineError("feature_not_supported", "casting from a date type is not supported yet");
+  }
+  // A time casts only to text/bpchar, interval, and time (time.md §7).
+  if (inner.type.kind === "time") {
+    throw typeError("cannot cast time to " + canonicalName(target));
   }
   // An enum casts only to text / varchar / itself (enum.md §2): 42846.
   if (inner.type.kind === "enum") throw enumCastError(inner.type, canonicalName(target));
@@ -3968,7 +4022,11 @@ export function resolveBinary(
         const other = litIsLhs ? rhs : lhs;
         if (!isAdaptableOperand(other)) {
           const o = resolve(scope, other, null, ag, params);
-          if (o.type.kind === "timestamp" || o.type.kind === "timestamptz") {
+          if (
+            o.type.kind === "timestamp" ||
+            o.type.kind === "timestamptz" ||
+            o.type.kind === "time"
+          ) {
             const l = resolve(scope, lit, "interval", ag, params);
             pre = litIsLhs
               ? { rl: l.node, lt: l.type, rr: o.node, rt: o.type }
@@ -4007,6 +4065,16 @@ export function resolveBinary(
       // a `date ± interval` pair has an interval operand, which would otherwise make
       // temporalArithResult throw a 42804 (date is not one of its temporal kinds). Any other
       // arithmetic combination involving a date throws a 42804 from dateArithResult.
+      // Time arithmetic (spec/design/time.md §6): time − time → interval, time ± interval /
+      // interval + time → time, date + time / time + date → timestamp. Checked before the date rule
+      // (a `date + time` pair has a date operand). Any other combination is a 42804.
+      if (p.lt.kind === "time" || p.rt.kind === "time") {
+        const tresult = timeArithResult(op, p.lt.kind, p.rt.kind);
+        return {
+          node: { kind: "arith", op, result: tresult, lhs: p.rl, rhs: p.rr },
+          type: resolvedTypeOf(tresult),
+        };
+      }
       if (p.lt.kind === "date" || p.rt.kind === "date") {
         const dresult = dateArithResult(op, p.lt.kind, p.rt.kind);
         return {
@@ -5398,7 +5466,12 @@ export function resolveJsonPassing(
       ty.kind === "text"
     ) {
       value = r.node;
-    } else if (ty.kind === "date" || ty.kind === "timestamp" || ty.kind === "timestamptz") {
+    } else if (
+      ty.kind === "date" ||
+      ty.kind === "time" ||
+      ty.kind === "timestamp" ||
+      ty.kind === "timestamptz"
+    ) {
       throw unsupported("date/time");
     } else {
       value = toJsonb();
@@ -5954,6 +6027,7 @@ export function castToText(
     case "uuid":
     case "timestamp":
     case "date":
+    case "time":
     case "interval":
     case "json":
     case "jsonb":

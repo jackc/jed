@@ -1077,7 +1077,7 @@ func resolveTypeAndTypmod(name string, tm *typeMod) (scalarType, typmod, error) 
 		}
 		return ty, typmod{VarcharLen: vl}, nil
 	}
-	if ty.IsTimestamp() || ty.IsTimestamptz() || ty.IsInterval() {
+	if ty.IsTimestamp() || ty.IsTimestamptz() || ty.IsTime() || ty.IsInterval() {
 		t, err := validateTemporalTypmod(tm)
 		if err != nil {
 			return 0, typmod{}, err
@@ -1353,6 +1353,39 @@ func evalDateConvert(v Value, to scalarType, env *evalEnv, m *costMeter) (Value,
 			return Value{}, errZoneShiftOutOfRange()
 		}
 		return TimestamptzValue(inst), nil
+	case v.kind == ValText && to == scalarTime:
+		// text → time (time.md §7): the literal's parseTime per row (22007/22008). Zone-free.
+		t, err := parseTime(v.str())
+		if err != nil {
+			return Value{}, err
+		}
+		return TimeValue(t), nil
+	case v.kind == ValTimestamp && to == scalarTime:
+		// timestamp → time: the wall clock's time of day; ±infinity is NULL (PG timestamp_time).
+		if isInf(v.num) {
+			return NullValue(), nil
+		}
+		return TimeValue(timeOfDay(v.num)), nil
+	case v.kind == ValTimestamptz && to == scalarTime:
+		// timestamptz → time: the session-zone wall clock's time of day; ±infinity is NULL.
+		if isInf(v.num) {
+			return NullValue(), nil
+		}
+		zr, err := zoneCharge()
+		if err != nil {
+			return Value{}, err
+		}
+		local, ok := instantToLocalMicros(zr, v.num)
+		if !ok {
+			return Value{}, errZoneShiftOutOfRange()
+		}
+		return TimeValue(timeOfDay(local)), nil
+	case v.kind == ValInterval && to == scalarTime:
+		// interval → time: the micros field modulo a day (floor); months and days ignored.
+		return TimeValue(floorMod(v.interval().Micros, microsPerDay)), nil
+	case v.kind == ValTime && to == scalarInterval:
+		// time → interval: the span since midnight.
+		return IntervalValue(Interval{Micros: v.num}), nil
 	default:
 		panic("resolver restricts DateConvert to cross-family datetime casts and text → datetime")
 	}
@@ -1551,6 +1584,8 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		return TimestamptzValue(e.cInt), nil
 	case reConstDate:
 		return DateValue(int32(e.cInt)), nil
+	case reConstTime:
+		return TimeValue(e.cInt), nil
 	case reConstInterval:
 		return IntervalValue(e.cIv), nil
 	case reConstFloat32:
@@ -1788,7 +1823,11 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		// Date arithmetic (spec/design/date.md §6): date ± int → date, date − date → i32, date ±
 		// interval → timestamp. A Date operand is present iff this is date arithmetic (the resolver
 		// settled e.result accordingly), so intercept it before the interval/timestamp/integer
-		// dispatch below (which assume non-date operands).
+		// dispatch below (which assume non-date operands). Time arithmetic (spec/design/time.md §6)
+		// is checked first: `date + time` has a Date operand but is time arithmetic.
+		if a.kind == ValTime || b.kind == ValTime {
+			return evalTimeArith(e.op, a, b)
+		}
 		if a.kind == ValDate || b.kind == ValDate {
 			return evalDateArith(e.op, a, b, e.result)
 		}
@@ -2790,6 +2829,8 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			src = extractSrc{kind: srcTs, local: vv.num}
 		case ValDate:
 			src = extractSrc{kind: srcDate, days: int32(vv.num)}
+		case ValTime:
+			src = extractSrc{kind: srcTime, time: vv.num}
 		case ValInterval:
 			src = extractSrc{kind: srcIv, iv: vv.interval()}
 		case ValTimestamptz:
@@ -3145,6 +3186,31 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 				return Value{}, err
 			}
 			return DateValue(d), nil
+		case sfMakeTime:
+			// make_time(hour, min, sec) (spec/design/time.md §8): PG's float_time_overflows bounds;
+			// sec folds to µs like make_timestamp's.
+			t, err := makeTime(vals[0].num, vals[1].num, vals[2].asF64())
+			if err != nil {
+				return Value{}, err
+			}
+			return TimeValue(t), nil
+		case sfLocalTime, sfLocalTimestamp:
+			// LOCALTIME / LOCALTIMESTAMP (functions.md §12, time.md §8): the statement clock read as a
+			// session-zone wall clock — one timezone unit.
+			zr := env.exec.session.timeZone
+			m.Charge(costs.Timezone)
+			if err := m.Guard(); err != nil {
+				return Value{}, err
+			}
+			clock := env.rng.statementClockMicros(env.exec.session.env)
+			local, ok := instantToLocalMicros(zr, clock)
+			if !ok {
+				return Value{}, errZoneShiftOutOfRange()
+			}
+			if e.sfunc == sfLocalTime {
+				return TimeValue(timeOfDay(local)), nil
+			}
+			return TimestampValue(local), nil
 		case sfCurrentDate:
 			// CURRENT_DATE (functions.md §12, date.md §6): the statement clock's day in the
 			// session zone — the 'today' literal as a function. STABLE; dateClockValue charges the
@@ -3172,6 +3238,8 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 				src = extractSrc{kind: srcTs, local: vals[1].num}
 			case ValInterval:
 				src = extractSrc{kind: srcIv, iv: vals[1].interval()}
+			case ValTime:
+				src = extractSrc{kind: srcTime, time: vals[1].num}
 			case ValTimestamptz:
 				mc := vals[1].num
 				if field == "epoch" || mc == posInfinity || mc == negInfinity {
@@ -4935,6 +5003,44 @@ func evalDateArith(op binaryOp, a, b Value, result scalarType) (Value, error) {
 	return DateValue(int32(shifted)), nil
 }
 
+// evalTimeArith evaluates a time arithmetic node (spec/design/time.md §6): time − time → interval
+// (the µs difference, months and days zero), time ± interval / interval + time → time (the
+// interval's µs part only, wrapped into one day by a floor modulo — its months and days are ignored,
+// as PostgreSQL's time_pl_interval), and date + time / time + date → timestamp (the date's midnight
+// plus the time of day; a ±infinity date stays ±infinity; a result past the timestamp range traps
+// 22008). The resolver guarantees a time operand is present and settled the result type.
+func evalTimeArith(op binaryOp, a, b Value) (Value, error) {
+	switch {
+	case a.kind == ValTime && b.kind == ValTime:
+		return IntervalValue(Interval{Micros: a.num - b.num}), nil
+	case a.kind == ValInterval || b.kind == ValInterval:
+		t, iv := a.num, b
+		if a.kind == ValInterval {
+			t, iv = b.num, a
+		}
+		if op == opSub {
+			return TimeValue(timeSubMicros(t, iv.interval().Micros)), nil
+		}
+		return TimeValue(timeAddMicros(t, iv.interval().Micros)), nil
+	case a.kind == ValDate || b.kind == ValDate:
+		d, t := int32(a.num), b.num
+		if b.kind == ValDate {
+			d, t = int32(b.num), a.num
+		}
+		mid, err := dateMidnightMicros(d)
+		if err != nil {
+			return Value{}, err
+		}
+		r, err := tsShift(mid, Interval{Micros: t}, false)
+		if err != nil {
+			return Value{}, err
+		}
+		return TimestampValue(r), nil
+	default:
+		panic("resolver guarantees a time arithmetic pair")
+	}
+}
+
 // evalArith evaluates an integer arithmetic op in 64-bit, trapping 22012 on a zero
 // divisor and 22003 if the op overflows i64 OR the in-range result falls outside the
 // declared result type (the i16+i16 → i16 boundary — spec/design/functions.md §7).
@@ -5117,6 +5223,10 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 			return Value{}, err
 		}
 		return IntervalValue(iv), nil
+	}
+	// time(p) over a time (spec/design/time.md §4): round to the precision.
+	if v.kind == ValTime && target.IsTime() {
+		return TimeValue(adjustTimeTypmod(v.num, temporal)), nil
 	}
 	// uuid → bytea (the 16 raw bytes) — the uuid cast slice (casts.toml/types.md §14). uuid → text
 	// is scalarToText.
@@ -5679,6 +5789,8 @@ func arrayHasScalarElems(a *ArrayVal, to *colType) bool {
 			ok = sc.IsTimestamptz()
 		case ValInterval:
 			ok = sc.IsInterval()
+		case ValTime:
+			ok = sc.IsTime()
 		}
 		if !ok {
 			return false

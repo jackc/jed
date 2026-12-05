@@ -41,6 +41,7 @@ fn resolved_scalar_name(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Uuid => "uuid",
         ResolvedType::Timestamp => "timestamp",
         ResolvedType::Date => "date",
+        ResolvedType::Time => "time",
         ResolvedType::Interval => "interval",
         _ => return None,
     })

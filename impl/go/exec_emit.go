@@ -3055,6 +3055,8 @@ func valueToRExpr(v Value) *rExpr {
 		return &rExpr{kind: reConstTimestamptz, cInt: v.num}
 	case ValDate:
 		return &rExpr{kind: reConstDate, cInt: v.num}
+	case ValTime:
+		return &rExpr{kind: reConstTime, cInt: v.num}
 	case ValInterval:
 		return &rExpr{kind: reConstInterval, cIv: v.interval()}
 	case ValComposite:
@@ -3293,6 +3295,10 @@ func writeRowKey(b *rowKeyBuilder, row []Value) {
 		case ValDate:
 			// The i32 day count (held in Int), under a distinct 'd' tag.
 			b.WriteByte('d')
+			b.WriteString(strconv.FormatInt(v.num, 10))
+		case ValTime:
+			// The i64 µs since midnight (held in Int), under a distinct 'T' tag.
+			b.WriteByte('T')
 			b.WriteString(strconv.FormatInt(v.num, 10))
 		case ValInterval:
 			// The canonical 128-bit span as a decimal string, under a distinct 'v' tag, so

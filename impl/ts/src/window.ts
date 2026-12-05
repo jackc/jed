@@ -1362,6 +1362,9 @@ export function valueCmp(a: Value, b: Value): number {
   if (a.kind === "date" && b.kind === "date") {
     return a.days < b.days ? -1 : a.days > b.days ? 1 : 0;
   }
+  if (a.kind === "time" && b.kind === "time") {
+    return a.micros < b.micros ? -1 : a.micros > b.micros ? 1 : 0;
+  }
   // Intervals order by the canonical 128-bit span (spec/design/interval.md §2).
   if (a.kind === "interval" && b.kind === "interval") return intervalCmp(a.iv, b.iv);
   // A composite sorts lexicographically, NULLs-last per field (the composite sort key —
@@ -1457,6 +1460,8 @@ export function familyRank(v: Value): number {
       return 18;
     case "bpchar":
       return 19;
+    case "time":
+      return 20;
     default:
       return 13;
   }

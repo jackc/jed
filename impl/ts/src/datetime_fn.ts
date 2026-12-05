@@ -319,7 +319,9 @@ export type ExtractSrc =
   | { kind: "ts"; micros: bigint }
   | { kind: "tstz"; instant: bigint; local: bigint; offsetSecs: bigint }
   | { kind: "date"; days: bigint }
-  | { kind: "interval"; iv: Interval };
+  | { kind: "interval"; iv: Interval }
+  // A time (µs since midnight — spec/design/time.md §8).
+  | { kind: "time"; micros: bigint };
 
 // ExtractOut is the result of the shared EXTRACT / date_part kernel: a finite value, or — over a
 // ±infinity source — PostgreSQL's NonFiniteTimestampTzPart answer (timezones.md §9.2): NULL for an
@@ -394,11 +396,14 @@ export function extractPart(field: string, src: ExtractSrc): ExtractOut {
       ? timestampTypeName(false)
       : src.kind === "tstz"
         ? timestampTypeName(true)
-        : src.kind;
+        : src.kind === "time"
+          ? "time without time zone"
+          : src.kind;
   const f = decodeField(name);
-  if (f.kind === "reserved" && src.kind !== "interval") {
+  if (f.kind === "reserved" && src.kind !== "interval" && src.kind !== "time") {
     // A reserved word other than epoch is unsupported for the date/time types but unrecognized for
-    // an interval — PostgreSQL's interval_part_common checks only epoch.
+    // an interval — PostgreSQL's interval_part_common checks only epoch. `time` likewise (PG's
+    // time_part_common).
     throw unitNotSupported(name, typeName);
   }
   if (f.kind !== "unit") throw unitNotRecognized(name, typeName);
@@ -423,6 +428,31 @@ export function extractPart(field: string, src: ExtractSrc): ExtractOut {
       return { kind: "value", dec: extractDate(f.unit, name, src.days) };
     case "interval":
       return { kind: "value", dec: extractInterval(f.unit, name, src.iv) };
+    case "time":
+      return { kind: "value", dec: extractTime(f.unit, name, src.micros) };
+  }
+}
+
+// extractTime is EXTRACT(field FROM time) (spec/design/time.md §8) — PostgreSQL's
+// time_part_common: the time-of-day fields and epoch (seconds since midnight, scale 6); hour of
+// 24:00:00 is 24. Every other recognized unit is 0A000. The value is never negative.
+function extractTime(unit: string, name: string, t: bigint): Decimal {
+  const secUs = t % MICROS_PER_MIN;
+  switch (unit) {
+    case "microseconds":
+      return decimalScaled(secUs, 0);
+    case "milliseconds":
+      return decimalScaled(secUs, 3);
+    case "second":
+      return decimalScaled(secUs, 6);
+    case "minute":
+      return Decimal.fromBigInt((t / MICROS_PER_MIN) % 60n);
+    case "hour":
+      return Decimal.fromBigInt(t / MICROS_PER_HOUR);
+    case "epoch":
+      return decimalScaled(t, 6);
+    default:
+      throw unitNotSupported(name, "time without time zone");
   }
 }
 

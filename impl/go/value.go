@@ -85,6 +85,9 @@ const (
 	// its padding, so a char(n) value is exactly n code points. Its equality and ordering ignore
 	// trailing spaces ('a' equals 'a  '). Scan produces string, the padded text.
 	ValBpchar
+	// ValTime is a time of day (time, time without time zone): microseconds since midnight, from
+	// 00:00:00 through 24:00:00 inclusive. Scan produces a [time.Duration] since midnight.
+	ValTime
 )
 
 // unfetchedValue is the on-disk form of a lazily-loaded value (spec/design/large-values.md §14,
@@ -390,6 +393,10 @@ func IntervalValue(iv Interval) Value { return Value{kind: ValInterval, ref: iv}
 // [math.MaxInt32] are -infinity and infinity.
 func DateValue(d int32) Value { return Value{kind: ValDate, num: int64(d)} }
 
+// TimeValue returns a time (of day) Value. micros is the number of microseconds since midnight,
+// from 0 through 86_400_000_000 (24:00:00) inclusive.
+func TimeValue(micros int64) Value { return Value{kind: ValTime, num: micros} }
+
 // JSONValue returns a json Value holding s verbatim. s is not validated here; it should be valid
 // JSON text.
 func JSONValue(s string) Value { return Value{kind: ValJSON, ref: s} }
@@ -692,6 +699,8 @@ func (v Value) String() string {
 		return renderTimestamptz(v.num)
 	case ValDate:
 		return renderDate(int32(v.num))
+	case ValTime:
+		return renderTime(v.num)
 	case ValInterval:
 		return renderInterval(v.interval())
 	case ValFloat32:
@@ -880,6 +889,9 @@ func (v Value) eq3(o Value) threeValued {
 	if v.kind == ValDate && o.kind == ValDate {
 		return bool3(v.num == o.num)
 	}
+	if v.kind == ValTime && o.kind == ValTime {
+		return bool3(v.num == o.num)
+	}
 	// Intervals compare by the canonical 128-bit span (spec/design/interval.md §2).
 	if v.kind == ValInterval && o.kind == ValInterval {
 		return bool3(v.interval().spanCmp(o.interval()) == 0)
@@ -1014,6 +1026,9 @@ func (v Value) lt3(o Value) threeValued {
 	if v.kind == ValDate && o.kind == ValDate {
 		return bool3(v.num < o.num)
 	}
+	if v.kind == ValTime && o.kind == ValTime {
+		return bool3(v.num < o.num)
+	}
 	if v.kind == ValInterval && o.kind == ValInterval {
 		return bool3(v.interval().spanCmp(o.interval()) < 0)
 	}
@@ -1085,6 +1100,9 @@ func (v Value) gt3(o Value) threeValued {
 		return bool3(v.num > o.num)
 	}
 	if v.kind == ValDate && o.kind == ValDate {
+		return bool3(v.num > o.num)
+	}
+	if v.kind == ValTime && o.kind == ValTime {
 		return bool3(v.num > o.num)
 	}
 	if v.kind == ValInterval && o.kind == ValInterval {

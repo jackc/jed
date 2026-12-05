@@ -31,7 +31,11 @@ export type ScalarType =
   // A text-shaped value (the same codec, leaf layout and length typmod slot as text, on-disk type
   // code 23) whose trailing spaces are insignificant to comparison, hashing and keys. The `char(n)`
   // length lives in the column's varcharLen, as varchar(n)'s does.
-  | "bpchar";
+  | "bpchar"
+  // A time of day — i64 microseconds since midnight, 0 ..= 24:00:00 (spec/design/time.md). A
+  // timestamp for every byte rule (on-disk type code 24, the 8-byte body, the precision typmod slot,
+  // the i64 key encoding), but its own family.
+  | "time";
 
 export const ALL_SCALAR_TYPES: readonly ScalarType[] = [
   "i16",
@@ -52,6 +56,7 @@ export const ALL_SCALAR_TYPES: readonly ScalarType[] = [
   "jsonb",
   "jsonpath",
   "bpchar",
+  "time",
 ];
 
 // DecimalTypmod is a decimal column's numeric(precision, scale) type modifier. precision >= 1;
@@ -109,6 +114,7 @@ export function scalarIsKeyable(t: ScalarType): boolean {
     t === "timestamp" ||
     t === "timestamptz" ||
     t === "date" ||
+    t === "time" ||
     t === "interval" ||
     t === "f32" ||
     t === "f64"
@@ -156,6 +162,11 @@ export function isInterval(t: ScalarType): boolean {
 // isDate reports whether this is the date (calendar date) type (spec/design/date.md).
 export function isDate(t: ScalarType): boolean {
   return t === "date";
+}
+
+// isTime reports whether this is the time (time of day) type (spec/design/time.md).
+export function isTime(t: ScalarType): boolean {
+  return t === "time";
 }
 
 // isJson reports whether this is the verbatim-text json type (spec/design/json.md §4).
@@ -220,6 +231,8 @@ export function btreeOpclass(t: ScalarType): string | null {
       return "float8_ops";
     case "date":
       return "date_ops";
+    case "time":
+      return "time_ops";
     case "jsonb":
       return "jsonb_ops";
     case "bpchar":
@@ -299,6 +312,11 @@ export function scalarTypeFromName(name: string): ScalarType | undefined {
       return "interval";
     case "date":
       return "date";
+    // The time-of-day type (time.md). `time with time zone` / `timetz` are not implemented (a
+    // maintainer decision) — the parser reports them 0A000.
+    case "time":
+    case "time without time zone":
+      return "time";
     case "json":
       return "json";
     case "jsonb":
@@ -337,6 +355,7 @@ export function widthBytes(t: ScalarType): number {
     // i64 key/value codec (spec/design/timestamp.md §6).
     case "timestamp":
     case "timestamptz":
+    case "time":
       return 8;
     case "uuid":
       return 16;
@@ -422,6 +441,8 @@ export function minOf(t: ScalarType): bigint {
       throw new Error("interval has no integer range");
     case "date":
       throw new Error("date has no integer range");
+    case "time":
+      throw new Error("time has no integer range");
     case "json":
       throw new Error("json has no integer range");
     case "jsonb":
@@ -461,6 +482,8 @@ export function maxOf(t: ScalarType): bigint {
       throw new Error("interval has no integer range");
     case "date":
       throw new Error("date has no integer range");
+    case "time":
+      throw new Error("time has no integer range");
     case "json":
       throw new Error("json has no integer range");
     case "jsonb":
@@ -501,6 +524,8 @@ export function rank(t: ScalarType): number {
       throw new Error("interval has no promotion rank");
     case "date":
       throw new Error("date has no promotion rank");
+    case "time":
+      throw new Error("time has no promotion rank");
     case "json":
       throw new Error("json has no promotion rank");
     case "jsonb":
@@ -739,6 +764,9 @@ export function typeIsTimestamptz(t: Type): boolean {
 }
 export function typeIsDate(t: Type): boolean {
   return t.kind === "scalar" && isDate(t.scalar);
+}
+export function typeIsTime(t: Type): boolean {
+  return t.kind === "scalar" && isTime(t.scalar);
 }
 export function typeIsInterval(t: Type): boolean {
   return t.kind === "scalar" && isInterval(t.scalar);

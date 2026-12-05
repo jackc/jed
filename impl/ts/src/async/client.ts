@@ -657,6 +657,7 @@ function renderedChars(value: Value, limit: number): number {
     case "uuid":
       return checked(36);
     case "date":
+    case "time":
       return checked(64);
     case "timestamp":
     case "timestamptz":

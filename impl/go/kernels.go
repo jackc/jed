@@ -1282,6 +1282,28 @@ func dateArithResult(op binaryOp, lt, rt rtKind) (scalarType, error) {
 	}
 }
 
+// timeArithResult settles the result type of a time arithmetic operator (spec/design/time.md §6):
+// time − time → interval, time ± interval / interval + time → time, date + time / time + date →
+// timestamp. A bare NULL partner takes the type PostgreSQL's unknown-literal resolution picks:
+// `time + NULL` / `NULL + time` is `time ± interval` (→ time), `time − NULL` / `NULL − time` is
+// `time − time` (→ interval). Any other combination is a 42804.
+func timeArithResult(op binaryOp, lt, rt rtKind) (scalarType, error) {
+	switch {
+	case op == opSub && lt == rtTime && (rt == rtTime || rt == rtNull),
+		op == opSub && lt == rtNull && rt == rtTime:
+		return scalarInterval, nil
+	case op == opAdd && lt == rtTime && (rt == rtInterval || rt == rtNull),
+		op == opAdd && (lt == rtInterval || lt == rtNull) && rt == rtTime,
+		op == opSub && lt == rtTime && rt == rtInterval:
+		return scalarTime, nil
+	case op == opAdd && lt == rtDate && rt == rtTime,
+		op == opAdd && lt == rtTime && rt == rtDate:
+		return scalarTimestamp, nil
+	default:
+		return 0, typeError("unsupported operand types for time arithmetic")
+	}
+}
+
 // classifyComparable requires that a comparison operand pair is comparable
 // (spec/types/compare.toml): both numeric (integer and/or decimal — the integer promotes to
 // decimal), both text, or both boolean (NULL counts as either). A mixed numeric/text pair, or
@@ -1367,6 +1389,22 @@ func classifyComparable(lt, rt resolvedType) error {
 		return classifyComparable(*lt.elem, *rt.elem)
 	case arrL || arrR:
 		return typeError("cannot compare an array value with a value of a different type")
+	}
+	// time compares only within its own family (or with a bare NULL), by the µs count
+	// (spec/design/time.md §5). time vs any other family is a 42804; a float / interval / timestamp /
+	// date other side reports its own family's message below, the Rust core's arm order.
+	if lt.kind == rtTime || rt.kind == rtTime {
+		other := rt
+		if lt.kind != rtTime {
+			other = lt
+		}
+		switch other.kind {
+		case rtTime, rtNull:
+			return nil
+		case rtFloat32, rtFloat64, rtInterval, rtTimestamp, rtTimestamptz, rtDate:
+		default:
+			return typeError("cannot compare a time value with a value of a different type")
+		}
 	}
 	// bpchar compares with bpchar (trailing spaces stripped) and with text (the bpchar side promoted
 	// to text — compare.toml promote-to-text, bpchar.md §5), or a bare NULL. Any other family is a
@@ -1942,6 +1980,13 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 			return nil, resolvedType{}, err
 		}
 		return &rExpr{kind: reConstDate, cInt: int64(d)}, resolvedType{kind: rtDate}, nil
+	case scalarTime:
+		// A time(p) target rounds the parsed value (time.md §4).
+		t, err := parseTime(s)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		return &rExpr{kind: reConstTime, cInt: adjustTimeTypmod(t, tm.Temporal)}, resolvedType{kind: rtTime}, nil
 	case scalarJson:
 		// `json '…'` / CAST('…' AS json) — validate well-formedness, store the bytes verbatim
 		// (spec/design/json.md §4); malformed → 22P02.

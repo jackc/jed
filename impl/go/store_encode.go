@@ -213,6 +213,15 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			}
 			return DateValue(d), nil
 		}
+		if colTy.IsTime() {
+			// A string literal adapts to a time column (spec/design/time.md §2); a time(p) column
+			// rounds it (§4).
+			t, err := parseTime(v.str())
+			if err != nil {
+				return Value{}, err
+			}
+			return TimeValue(adjustTimeTypmod(t, tm.Temporal)), nil
+		}
 		if colTy.IsFloat() {
 			// A string literal adapts to a float column via float's input parse (the float8in
 			// spellings — sign/digits/e-notation/Infinity/NaN; spec/design/float.md §4). Malformed
@@ -293,6 +302,14 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			return v, nil
 		}
 		return Value{}, typeError("cannot store a date value in " + colTy.CanonicalName() + " column " + colName)
+	case ValTime:
+		if colTy.IsTime() {
+			if tm.Temporal == nil {
+				return v, nil
+			}
+			return TimeValue(adjustTimeTypmod(v.num, tm.Temporal)), nil
+		}
+		return Value{}, typeError("cannot store a time value in " + colTy.CanonicalName() + " column " + colName)
 	case ValInterval:
 		if colTy.IsInterval() {
 			if tm.Temporal == nil {
@@ -551,6 +568,8 @@ func castArrayTypmod(v Value, tm typmod) (Value, error) {
 				return Value{}, err
 			}
 			out[i] = IntervalValue(iv)
+		case el.kind == ValTime:
+			out[i] = TimeValue(adjustTimeTypmod(el.num, tm.Temporal))
 		default:
 			out[i] = el
 		}
@@ -998,6 +1017,8 @@ func rExprConstToValue(e *rExpr) (Value, error) {
 		return TimestamptzValue(e.cInt), nil
 	case reConstDate:
 		return DateValue(int32(e.cInt)), nil
+	case reConstTime:
+		return TimeValue(e.cInt), nil
 	case reConstInterval:
 		return IntervalValue(e.cIv), nil
 	case reConstFloat32:
@@ -1175,7 +1196,7 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 		return encodeBool(value.boolVal()), nil
 	case ValUUID:
 		return []byte(value.str()), nil
-	case ValTimestamp, ValTimestamptz, ValDate:
+	case ValTimestamp, ValTimestamptz, ValDate, ValTime:
 		return encodeInt(ty, value.num), nil
 	case ValText:
 		return collatedTextKey(coll, value.str())
@@ -1346,7 +1367,7 @@ func encodeCompositeKey(fields []colField, vals []Value) ([]byte, error) {
 // composite container is excluded (it is not a ScalarType).
 func isKeyableScalarType(s scalarType) bool {
 	return s.IsInteger() || s.IsBool() || s.IsTextLike() || s.IsBytea() || s.IsDecimal() ||
-		s.IsUuid() || s.IsTimestamp() || s.IsTimestamptz() || s.IsDate() || s.IsInterval() ||
+		s.IsUuid() || s.IsTimestamp() || s.IsTimestamptz() || s.IsDate() || s.IsTime() || s.IsInterval() ||
 		s.IsFloat()
 }
 

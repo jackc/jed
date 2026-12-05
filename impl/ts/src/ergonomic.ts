@@ -138,8 +138,8 @@ export function valueToJs(v: Value): JsValue {
     case "bytea":
       return v.bytes;
     default:
-      // decimal / uuid / timestamp[tz] / date / interval / array / range / json / jsonb / jsonpath:
-      // the canonical text — lossless and predictable. (A structured mapping is an api.md §11 follow-up.)
+      // decimal / uuid / timestamp[tz] / date / time / interval / array / range / json / jsonb /
+      // jsonpath: the canonical text — lossless and predictable. (A structured mapping is an api.md §11 follow-up.)
       return render(v);
   }
 }

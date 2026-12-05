@@ -1947,7 +1947,7 @@ func topKPruneUntouched(row storedRow, mask []bool) storedRow {
 func topKFixedScalar(ty scalarType) bool {
 	switch ty {
 	case scalarInt16, scalarInt32, scalarInt64, scalarBool, scalarUuid, scalarTimestamp,
-		scalarTimestamptz, scalarFloat32, scalarFloat64, scalarDate:
+		scalarTimestamptz, scalarFloat32, scalarFloat64, scalarDate, scalarTime:
 		return true
 	default:
 		return false

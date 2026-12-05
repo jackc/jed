@@ -114,6 +114,7 @@ import { indexUnparsed } from "./unparsed.ts";
 import {
   adjustIntervalTypmod,
   adjustTimestampTypmod,
+  adjustTimeTypmod,
   coerceDecimal,
   coerceVarcharStore,
   coerceBpcharStore,
@@ -2037,6 +2038,11 @@ function valueTypmodHolds(
       case "interval":
         if (temporal === null) return true;
         out = intervalValue(adjustIntervalTypmod(v.iv, temporal));
+        break;
+      // A time(p) value is rounded to p digits (time.md §4).
+      case "time":
+        if (temporal === null) return true;
+        out = { kind: "time", micros: adjustTimeTypmod(v.micros, temporal) };
         break;
       default:
         return true;

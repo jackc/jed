@@ -3466,6 +3466,8 @@ func ginValueFits(ct colType, v Value) bool {
 		return s == scalarTimestamptz
 	case ValDate:
 		return s == scalarDate
+	case ValTime:
+		return s == scalarTime
 	case ValInterval:
 		return s == scalarInterval
 	case ValFloat32:
@@ -4115,6 +4117,8 @@ func isConstSource(e *rExpr, pkType scalarType, siblingColumns columnRanges) boo
 		return pkType.IsTimestamptz()
 	case reConstDate:
 		return pkType.IsDate()
+	case reConstTime:
+		return pkType.IsTime()
 	case reConstText:
 		return pkType.IsText()
 	case reConstBpchar:
@@ -4294,7 +4298,7 @@ func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []store
 		return encodeBool(src.cBool), false, true
 	case reConstUuid:
 		return src.cBytea, false, true
-	case reConstTimestamp, reConstTimestamptz, reConstDate:
+	case reConstTimestamp, reConstTimestamptz, reConstDate, reConstTime:
 		return encodeInt(pkType, src.cInt), false, true
 	case reConstText:
 		return encodeTextBound(src.cText, coll)

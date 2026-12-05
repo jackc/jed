@@ -17,6 +17,7 @@ import {
   byteaValue,
   compositeValue,
   dateValue,
+  timeValue,
   decimalValue,
   eq3,
   float32Value,
@@ -41,6 +42,7 @@ import {
   isBool,
   isBytea,
   isDate,
+  isTime,
   isDecimal,
   isFloat,
   isInteger,
@@ -74,6 +76,7 @@ import {
 } from "./timestamp.ts";
 import { DATE_NEG_INFINITY, DATE_POS_INFINITY, dateClockSpecial, parseDate } from "./date.ts";
 import { adjustIntervalForTypmod, parseIntervalTypmod, tsShift } from "./interval.ts";
+import { adjustTimeForTypmod, parseTime, timeAddMicros, timeOfDay, timeSubMicros } from "./time.ts";
 import { jsonbIn, jsonbOut, validateJson } from "./json.ts";
 import type { BinaryOp, InsertValue, Literal } from "./ast.ts";
 import type { ColField, ColType } from "./catalog.ts";
@@ -177,6 +180,8 @@ export function storeValue(
         return timestamptzValue(adjustTimestampTypmod(iz.parseTimestamptz(v.text), temporal));
       }
       if (isDate(colTy)) return dateValue(parseDate(v.text));
+      // ... or to a time column (spec/design/time.md §2); a time(p) column rounds it (§4).
+      if (isTime(colTy)) return timeValue(adjustTimeTypmod(parseTime(v.text), temporal));
       // ... or to an interval column (spec/design/interval.md); bad input traps 22007/22008. A
       // qualified column reads it under its qualifier and cuts it (§6.1).
       if (isInterval(colTy)) return intervalValue(parseIntervalTypmod(v.text, temporal));
@@ -222,6 +227,11 @@ export function storeValue(
       throw typeError(
         "cannot store a date value in " + canonicalName(colTy) + " column " + colName,
       );
+    case "time":
+      if (isTime(colTy)) return timeValue(adjustTimeTypmod(v.micros, temporal));
+      throw typeError(
+        "cannot store a time value in " + canonicalName(colTy) + " column " + colName,
+      );
     case "interval":
       if (isInterval(colTy)) return intervalValue(adjustIntervalTypmod(v.iv, temporal));
       throw typeError(
@@ -265,6 +275,13 @@ export function adjustTimestampTypmod(m: bigint, tm: TemporalTypmod | null): big
   return adjustTimestampForTypmod(m, tm.precision);
 }
 
+// adjustTimeTypmod rounds a time to a time(p) typmod (time.md §4); no typmod (or no precision)
+// passes it through.
+export function adjustTimeTypmod(t: bigint, tm: TemporalTypmod | null): bigint {
+  if (tm === null || tm.precision === null) return t;
+  return adjustTimeForTypmod(t, tm.precision);
+}
+
 // adjustIntervalTypmod cuts an interval to its qualifier and precision typmod (interval.md §6.1);
 // no typmod passes it through.
 export function adjustIntervalTypmod(iv: Interval, tm: TemporalTypmod | null): Interval {
@@ -306,6 +323,8 @@ export function castArrayTypmod(
         return { kind: "timestamptz", micros: adjustTimestampTypmod(e.micros, tm.temporal) };
       case "interval":
         return { kind: "interval", iv: adjustIntervalTypmod(e.iv, tm.temporal) };
+      case "time":
+        return { kind: "time", micros: adjustTimeTypmod(e.micros, tm.temporal) };
       default:
         return e;
     }
@@ -798,6 +817,8 @@ export function rexprConstToValue(e: RExpr): Value {
       return timestamptzValue(e.value);
     case "constDate":
       return dateValue(e.value);
+    case "constTime":
+      return timeValue(e.value);
     case "constInterval":
       return intervalValue(e.value);
     case "constJson":
@@ -957,6 +978,32 @@ export function evalDateArith(op: BinaryOp, a: Value, b: Value, result: ScalarTy
   return dateValue(shifted);
 }
 
+// evalTimeArith evaluates a time arithmetic node (spec/design/time.md §6): time − time → interval
+// (the µs difference, months and days zero), time ± interval / interval + time → time (the
+// interval's µs part only, wrapped into one day by a floor modulo — its months and days are ignored,
+// as PostgreSQL's time_pl_interval), and date + time / time + date → timestamp (the date's midnight
+// plus the time of day; a ±infinity date stays ±infinity; a result past the timestamp range traps
+// 22008). The resolver guarantees a Time operand is present and settled `result`.
+export function evalTimeArith(op: BinaryOp, a: Value, b: Value): Value {
+  if (a.kind === "time" && b.kind === "time") {
+    return intervalValue({ months: 0, days: 0, micros: a.micros - b.micros });
+  }
+  if (
+    (a.kind === "time" && b.kind === "interval") ||
+    (a.kind === "interval" && b.kind === "time")
+  ) {
+    const t = a.kind === "time" ? a.micros : (b as { micros: bigint }).micros;
+    const iv = a.kind === "interval" ? a.iv : (b as { iv: Interval }).iv;
+    return timeValue(op === "sub" ? timeSubMicros(t, iv.micros) : timeAddMicros(t, iv.micros));
+  }
+  if ((a.kind === "date" && b.kind === "time") || (a.kind === "time" && b.kind === "date")) {
+    const d = a.kind === "date" ? a.days : (b as { days: bigint }).days;
+    const t = a.kind === "time" ? a.micros : (b as { micros: bigint }).micros;
+    return timestampValue(tsShift(dateMidnightMicros(d), { months: 0, days: 0, micros: t }, false));
+  }
+  throw new Error("unreachable: resolver guarantees a time arithmetic pair");
+}
+
 // evalDateConvert evaluates a cross-family datetime cast (timezones.md §9.3) — or a runtime
 // text → datetime cast (date.md §6, types.md §5) — of the non-NULL value v to `to`
 // (timestamp/timestamptz/date). The casts crossing the timestamptz boundary consult the session
@@ -1022,6 +1069,23 @@ export function evalDateConvert(v: Value, to: ScalarType, env: EvalEnv, m: Meter
     const mid = dateMidnightMicros(v.days);
     if (isInf(mid)) return timestamptzValue(mid);
     return timestamptzValue(localToInstantMicros(zoneCharge(), mid));
+  }
+  // text -> time (time.md §7): the literal's parseTime per row (22007/22008). Zone-free.
+  if (v.kind === "text" && to === "time") return timeValue(parseTime(v.text));
+  // timestamp -> time: the wall clock's time of day; ±infinity is NULL (PG timestamp_time).
+  if (v.kind === "timestamp" && to === "time") {
+    return isInf(v.micros) ? nullValue() : timeValue(timeOfDay(v.micros));
+  }
+  // timestamptz -> time: the session-zone wall clock's time of day; ±infinity is NULL.
+  if (v.kind === "timestamptz" && to === "time") {
+    if (isInf(v.micros)) return nullValue();
+    return timeValue(timeOfDay(instantToLocalMicros(zoneCharge(), v.micros)));
+  }
+  // interval -> time: the micros field modulo a day (floor); months and days ignored.
+  if (v.kind === "interval" && to === "time") return timeValue(timeOfDay(v.iv.micros));
+  // time -> interval: the span since midnight.
+  if (v.kind === "time" && to === "interval") {
+    return intervalValue({ months: 0, days: 0, micros: v.micros });
   }
   throw new Error(
     "unreachable: resolver restricts dateConvert to cross-family datetime casts and text → datetime",

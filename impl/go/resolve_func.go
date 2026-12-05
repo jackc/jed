@@ -54,6 +54,8 @@ func argFamily(t resolvedType) string {
 		return "timestamptz"
 	case rtDate:
 		return "date"
+	case rtTime:
+		return "time"
 	case rtInterval:
 		return "interval"
 	case rtJson:
@@ -299,6 +301,8 @@ func familyParamType(family string) (scalarType, bool) {
 		return scalarUuid, true
 	case "date":
 		return scalarDate, true
+	case "time":
+		return scalarTime, true
 	case "timestamp":
 		return scalarTimestamp, true
 	case "timestamptz":
@@ -409,6 +413,12 @@ func scalarFuncID(name string, tys []resolvedType) scalarFunc {
 		return sfMakeTimestamptz
 	case "make_date":
 		return sfMakeDate
+	case "make_time":
+		return sfMakeTime
+	case "localtime":
+		return sfLocalTime
+	case "localtimestamp":
+		return sfLocalTimestamp
 	case "current_date":
 		return sfCurrentDate
 	case "date_part":
@@ -728,6 +738,8 @@ func resolvedToScalar(t resolvedType) (scalarType, bool) {
 		return scalarTimestamptz, true
 	case rtDate:
 		return scalarDate, true
+	case rtTime:
+		return scalarTime, true
 	case rtInterval:
 		return scalarInterval, true
 	case rtFloat32:
@@ -957,6 +969,8 @@ func elemScalarHint(t resolvedType) (scalarType, bool) {
 		return scalarTimestamptz, true
 	case rtDate:
 		return scalarDate, true
+	case rtTime:
+		return scalarTime, true
 	case rtInterval:
 		return scalarInterval, true
 	case rtJson:
@@ -3001,7 +3015,7 @@ func resolveJSONPassing(s *scope, passing []jsonPassing, ag *aggCtx, params *par
 		case ty.kind == rtBool || ty.kind == rtInt || ty.kind == rtDecimal || ty.kind == rtText ||
 			ty.kind == rtFloat32 || ty.kind == rtFloat64:
 			value = r
-		case ty.kind == rtDate || ty.kind == rtTimestamp || ty.kind == rtTimestamptz:
+		case ty.kind == rtDate || ty.kind == rtTime || ty.kind == rtTimestamp || ty.kind == rtTimestamptz:
 			return nil, nil, unsupported("date/time")
 		default:
 			value = toJsonb()
@@ -3650,7 +3664,7 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 	// make_timestamp / make_timestamptz / make_date are its named (un-defaulted) siblings (§11);
 	// make_timestamptz is overloaded on arity (a session-zone 6-arg form + an explicit-zone 7-arg
 	// form). Their own resolver picks the overload and normalizes named notation.
-	if name == "make_timestamp" || name == "make_timestamptz" || name == "make_date" {
+	if name == "make_timestamp" || name == "make_timestamptz" || name == "make_date" || name == "make_time" {
 		return resolveMakeTimestamp(s, name, fc, ag, params)
 	}
 	// lower/upper are overloaded across the range accessors (range → element) and the text casing
@@ -4216,7 +4230,7 @@ func resolveMakeTimestamp(s *scope, name string, fc *funcCallExpr, ag *aggCtx, p
 	// named timezone; otherwise the 6-arg form. make_timestamp has only the 6-arg form and
 	// make_date only its 3-arg (year, month, day) form.
 	arity := 6
-	if name == "make_date" {
+	if name == "make_date" || name == "make_time" {
 		arity = 3
 	}
 	if isTz {
@@ -4281,6 +4295,9 @@ func resolveMakeTimestamp(s *scope, name string, fc *funcCallExpr, ag *aggCtx, p
 	}
 	if name == "make_date" {
 		sf, result = sfMakeDate, scalarDate
+	}
+	if name == "make_time" {
+		sf, result = sfMakeTime, scalarTime
 	}
 	return &rExpr{kind: reScalarFunc, sfunc: sf, sargs: rargs, result: result},
 		resolvedTypeOf(result), nil

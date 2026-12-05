@@ -572,6 +572,7 @@ import {
   isTimestamptz,
   isInterval,
   isDate,
+  isTime,
   promoteFloat,
   rangeT,
   rank,
@@ -589,6 +590,7 @@ import {
   typeIsTimestamp,
   typeIsTimestamptz,
   typeIsDate,
+  typeIsTime,
   typeIsInterval,
   typeIsRange,
   typeIsJsonb,
@@ -645,6 +647,7 @@ import {
   compositeValue,
   compareTextC,
   dateValue,
+  timeValue,
   decimalValue,
   encodeFloat32Key,
   encodeFloat64Key,
@@ -29228,6 +29231,7 @@ export class Engine {
       "f32",
       "f64",
       "date",
+      "time",
     ]);
     let decimalBytes = 0;
     for (let i = 0; i < table.columns.length; i++) {
@@ -34635,6 +34639,7 @@ function statisticsInterpolates(ty: Type): boolean {
       ty.scalar === "i32" ||
       ty.scalar === "i64" ||
       ty.scalar === "date" ||
+      ty.scalar === "time" ||
       ty.scalar === "timestamp" ||
       ty.scalar === "timestamptz" ||
       ty.scalar === "decimal")
@@ -34649,6 +34654,7 @@ function statisticsPosition(value: Value): bigint | null {
       return value.days;
     case "timestamp":
     case "timestamptz":
+    case "time":
       return value.micros;
     default:
       return null;
@@ -34835,6 +34841,8 @@ function statisticsConstantValue(expr: RExpr): Value | null {
       return timestamptzValue(expr.value);
     case "constDate":
       return dateValue(expr.value);
+    case "constTime":
+      return timeValue(expr.value);
     case "constInterval":
       return intervalValue(expr.value);
     case "constJson":
@@ -34996,6 +35004,7 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
     (ty.scalar === "timestamp" && value.kind === "timestamp") ||
     (ty.scalar === "timestamptz" && value.kind === "timestamptz") ||
     (ty.scalar === "date" && value.kind === "date") ||
+    (ty.scalar === "time" && value.kind === "time") ||
     (ty.scalar === "interval" && value.kind === "interval") ||
     (ty.scalar === "f32" && value.kind === "f32") ||
     (ty.scalar === "f64" && value.kind === "f64") ||
@@ -36270,6 +36279,11 @@ export function estimatorLiteralCmp(lhs: RExpr, rhs: RExpr): number | null {
       const y = b.value;
       return a.value < y ? -1 : a.value > y ? 1 : 0;
     }
+    case "constTime": {
+      if (b.kind !== "constTime") return null;
+      const y = b.value;
+      return a.value < y ? -1 : a.value > y ? 1 : 0;
+    }
     case "constBool": {
       if (b.kind !== "constBool") return null;
       return a.value === b.value ? 0 : a.value ? 1 : -1;
@@ -37134,6 +37148,7 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "constTimestamp":
     case "constTimestamptz":
     case "constDate":
+    case "constTime":
     case "constInterval":
     case "constJson":
     case "constJsonb":
@@ -39344,6 +39359,8 @@ export function resolvedToKeyType(rt: ResolvedType): Type | null {
       return scalarT("interval");
     case "date":
       return scalarT("date");
+    case "time":
+      return scalarT("time");
     case "array": {
       const et = resolvedToKeyType(rt.elem);
       if (et === null || (!typeIsKeyableScalar(et) && et.kind !== "enum")) return null; // a composite-element array is not keyable
@@ -39991,6 +40008,8 @@ function ginValueFits(ct: ColType, v: Value): boolean {
           return s === "timestamptz";
         case "date":
           return s === "date";
+        case "time":
+          return s === "time";
         case "interval":
           return s === "interval";
         case "f32":
@@ -40117,7 +40136,8 @@ export function isGistScalarType(ty: Type): boolean {
     typeIsUuid(ty) ||
     typeIsTimestamp(ty) ||
     typeIsTimestamptz(ty) ||
-    typeIsDate(ty)
+    typeIsDate(ty) ||
+    typeIsTime(ty)
   );
 }
 
@@ -41130,6 +41150,7 @@ export function encodeKeyValue(ty: ScalarType, value: Value, coll: Collation | n
   if (value.kind === "timestamp" || value.kind === "timestamptz")
     return encodeInt(ty, value.micros);
   if (value.kind === "date") return encodeInt(ty, value.days);
+  if (value.kind === "time") return encodeInt(ty, value.micros);
   if (value.kind === "text") return collatedTextKey(coll, value.text);
   // A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
   if (value.kind === "bpchar") return collatedTextKey(coll, bpcharTrim(value.text));
@@ -41440,6 +41461,7 @@ export function typeIsKeyableScalar(t: Type): boolean {
     typeIsTimestamp(t) ||
     typeIsTimestamptz(t) ||
     typeIsDate(t) ||
+    typeIsTime(t) ||
     typeIsInterval(t) ||
     typeIsFloat(t)
   );
@@ -41993,6 +42015,8 @@ export function isConstSource(e: RExpr, pkType: ScalarType, siblingRange: Column
       return isTimestamptz(pkType);
     case "constDate":
       return isDate(pkType);
+    case "constTime":
+      return isTime(pkType);
     case "constText":
       return isText(pkType);
     case "constBpchar":
@@ -42252,6 +42276,7 @@ export function encodeBoundKey(
     case "constTimestamp":
     case "constTimestamptz":
     case "constDate":
+    case "constTime":
       return { kind: "key", key: encodeInt(pkType, src.value) };
     case "constText":
       return encodeTextBound(src.value, coll);
@@ -42335,7 +42360,7 @@ export function encodeValueKey(pkType: ScalarType, v: Value, coll: Collation | n
       ? { kind: "key", key: encodeInt(pkType, v.int) }
       : { kind: "outOfRange" };
   if (v.kind === "date") return { kind: "key", key: encodeInt(pkType, v.days) };
-  if (v.kind === "timestamp" || v.kind === "timestamptz")
+  if (v.kind === "timestamp" || v.kind === "timestamptz" || v.kind === "time")
     return { kind: "key", key: encodeInt(pkType, v.micros) };
   return { kind: "outOfRange" };
 }
@@ -44436,6 +44461,8 @@ export function valueToRExpr(v: Value): RExpr {
       return { kind: "constTimestamptz", value: v.micros };
     case "date":
       return { kind: "constDate", value: v.days };
+    case "time":
+      return { kind: "constTime", value: v.micros };
     case "interval":
       return { kind: "constInterval", value: v.iv };
     case "json":
@@ -44595,6 +44622,9 @@ export function distinctValueKey(v: Value): string {
     case "date":
       // The i32 day count under a distinct 'D' tag (date.md §4 — one value per calendar day).
       return "D" + v.days.toString();
+    case "time":
+      // The i64 µs since midnight under a distinct 'T' tag (time.md §5).
+      return "T" + v.micros.toString();
     case "interval":
       // The canonical 128-bit span as a decimal string under a distinct 'v' tag, so
       // span-equal intervals ('1 mon' / '30 days' / '720:00:00') collapse to one DISTINCT/
@@ -44678,6 +44708,7 @@ export type ResolvedType =
   | { kind: "timestamp" } // zoneless instant; does not compare/cast to timestamptz
   | { kind: "timestamptz" } // UTC instant; does not compare/cast to timestamp
   | { kind: "date" } // calendar date (i32 days); strict island, no compare/cast to timestamp
+  | { kind: "time" } // time of day (i64 µs since midnight); strict island (spec/design/time.md)
   | { kind: "interval" } // a span; compares only with itself, by the canonical span
   // The json family (verbatim text — spec/design/json.md §4). NOT comparable (PG ships no btree/hash
   // opclass — §5): a comparison/ORDER BY/DISTINCT on json resolves to 42883.
@@ -44781,6 +44812,8 @@ export type RExpr =
   | { kind: "constTimestamp"; value: bigint }
   | { kind: "constTimestamptz"; value: bigint }
   | { kind: "constDate"; value: bigint }
+  // A parsed time literal: µs since midnight (spec/design/time.md).
+  | { kind: "constTime"; value: bigint }
   | { kind: "constInterval"; value: Interval }
   // A json constant — JSON text stored VERBATIM (spec/design/json.md §4), validated well-formed at
   // resolve.
@@ -45340,6 +45373,14 @@ export type ScalarFuncName =
   | "make_timestamp"
   | "make_timestamptz"
   | "make_date"
+  // make_time(hour, min, sec) → time (spec/design/time.md §8): PG's float_time_overflows checks,
+  // 22008 past them.
+  | "make_time"
+  // localtime() → time / localtimestamp() → timestamp (LOCALTIME / LOCALTIMESTAMP desugar —
+  // functions.md §12, time.md §8): the statement clock as a session-zone wall clock. STABLE; one
+  // timezone unit beyond operator_eval.
+  | "localtime"
+  | "localtimestamp"
   | "current_date"
   | "date_part"
   // interval normalizers (spec/design/interval.md §5.1): justify_hours / justify_days /
@@ -51369,6 +51410,8 @@ export function argFamily(t: ResolvedType): string | null {
       return "timestamptz";
     case "date":
       return "date";
+    case "time":
+      return "time";
     case "interval":
       return "interval";
     case "json":
@@ -51542,6 +51585,7 @@ export function familyParamType(family: string): ScalarType | null {
     case "bytea":
     case "uuid":
     case "date":
+    case "time":
     case "timestamp":
     case "timestamptz":
     case "interval":
@@ -51846,7 +51890,12 @@ export function resolveFuncCall(
   // make_timestamp / make_timestamptz are its named (un-defaulted) siblings (§11); make_timestamptz
   // is overloaded on arity (a session-zone 6-arg form + an explicit-zone 7-arg form). Their own
   // resolver picks the overload and normalizes named notation.
-  if (lname === "make_timestamp" || lname === "make_timestamptz" || lname === "make_date") {
+  if (
+    lname === "make_timestamp" ||
+    lname === "make_timestamptz" ||
+    lname === "make_date" ||
+    lname === "make_time"
+  ) {
     return resolveMakeTimestamp(scope, lname, e, ag, params);
   }
   // lower/upper are overloaded across the range accessors (range → element) and the text casing
@@ -52454,7 +52503,7 @@ export function resolveMakeInterval(
 // timezone slot); a wrong family in a slot is 42883.
 export function resolveMakeTimestamp(
   scope: Scope,
-  name: string, // "make_timestamp" | "make_timestamptz" | "make_date"
+  name: string, // "make_timestamp" | "make_timestamptz" | "make_date" | "make_time"
   e: { name: string; args: Expr[]; argNames: (string | null)[]; star: boolean },
   ag: AggCtx,
   params: ParamTypes,
@@ -52464,7 +52513,7 @@ export function resolveMakeTimestamp(
   // Pick the overload: the 7-arg explicit-zone form is selected by a 7th positional argument or a
   // named timezone; otherwise the 6-arg form. make_timestamp has only the 6-arg form and
   // make_date only its 3-arg (year, month, day) form.
-  let arity = name === "make_date" ? 3 : 6;
+  let arity = name === "make_date" || name === "make_time" ? 3 : 6;
   if (isTz) {
     const namesEmpty = e.argNames.length === 0;
     let positional = 0;
@@ -52501,6 +52550,7 @@ export function resolveMakeTimestamp(
     params.attemptUnsafe ||= desc.volatility === "volatile";
   }
   if (name === "make_date") return scalarFuncNode("make_date", rargs, "date", undefined);
+  if (name === "make_time") return scalarFuncNode("make_time", rargs, "time", undefined);
   return isTz
     ? scalarFuncNode("make_timestamptz", rargs, "timestamptz", undefined)
     : scalarFuncNode("make_timestamp", rargs, "timestamp", undefined);
@@ -53199,6 +53249,8 @@ export function resolvedToScalar(t: ResolvedType): ScalarType | null {
       return "timestamptz";
     case "date":
       return "date";
+    case "time":
+      return "time";
     case "interval":
       return "interval";
     default:
@@ -53414,6 +53466,8 @@ export function elemScalarHint(t: ResolvedType): ScalarType | null {
       return "timestamptz";
     case "date":
       return "date";
+    case "time":
+      return "time";
     case "interval":
       return "interval";
     case "json":
@@ -54218,6 +54272,7 @@ export function discardSafe(e: RExpr): boolean {
     case "constTimestamp":
     case "constTimestamptz":
     case "constDate":
+    case "constTime":
     case "constInterval":
     case "constNull":
       return true;

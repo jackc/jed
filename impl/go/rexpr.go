@@ -61,6 +61,9 @@ const (
 	// spaces stripped; meets rtText by the implicit bpchar → text cast (§5). The `char(n)` length is
 	// a typmod carried beside the type, as `varchar(n)`'s is.
 	rtBpchar
+	// rtTime is the time family (time of day, spec/design/time.md). A strict island — compares only
+	// with itself; no implicit `time → interval` (time.md §9).
+	rtTime
 )
 
 // isFloatKind reports whether a resolvedType is one of the two float kinds.
@@ -157,6 +160,8 @@ func resolvedOfColumn(ty scalarType) resolvedType {
 		return resolvedType{kind: rtTimestamptz}
 	case ty.IsDate():
 		return resolvedType{kind: rtDate}
+	case ty.IsTime():
+		return resolvedType{kind: rtTime}
 	case ty.IsInterval():
 		return resolvedType{kind: rtInterval}
 	case ty.IsFloat32():
@@ -207,6 +212,8 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 		return colTy.IsTimestamptz()
 	case rtDate:
 		return colTy.IsDate()
+	case rtTime:
+		return colTy.IsTime()
 	case rtInterval:
 		return colTy.IsInterval()
 	case rtFloat32:
@@ -229,7 +236,7 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 // the target column (spec/design/grammar.md §24); a numeric or boolean target still rejects it (42804).
 func stringLiteralAdaptsTo(colTy scalarType) bool {
 	return colTy.IsUuid() || colTy.IsBytea() || colTy.IsTimestamp() || colTy.IsTimestamptz() ||
-		colTy.IsInterval() || colTy.IsDate()
+		colTy.IsInterval() || colTy.IsDate() || colTy.IsTime()
 }
 
 // rtName is t's type name, for a 42804 assignability message (the integer width is exact).
@@ -267,6 +274,8 @@ func rtName(t resolvedType) string {
 		return "timestamptz"
 	case rtDate:
 		return "date"
+	case rtTime:
+		return "time"
 	case rtInterval:
 		return "interval"
 	case rtFloat32:
@@ -323,6 +332,8 @@ func resolvedRangeElementScalar(elem *resolvedType) (scalarType, bool) {
 		return scalarTimestamptz, true
 	case rtDate:
 		return scalarDate, true
+	case rtTime:
+		return scalarTime, true
 	default:
 		return 0, false
 	}
@@ -366,6 +377,10 @@ func ctxOf(t resolvedType) *scalarType {
 	case rtDate:
 		ty := scalarDate
 		return &ty
+	case rtTime:
+		// A time sibling offers its type so a string literal parses as a time (time.md §5).
+		ty := scalarTime
+		return &ty
 	case rtInterval:
 		ty := scalarInterval
 		return &ty
@@ -408,6 +423,8 @@ const (
 	reConstTimestamp
 	reConstTimestamptz
 	reConstDate
+	// reConstTime is a parsed time literal: µs since midnight in cInt (spec/design/time.md).
+	reConstTime
 	reConstInterval
 	reConstFloat32
 	reConstFloat64
@@ -874,6 +891,14 @@ const (
 	// sfMakeDate builds a date from (year, month, day) — the make_timestamp sibling
 	// (spec/design/functions.md §11); a negative year is BC, year zero / bad fields trap 22008.
 	sfMakeDate
+	// sfMakeTime builds a time from (hour, min, sec) — PG's make_time with its float_time_overflows
+	// checks, 22008 past them (spec/design/time.md §8).
+	sfMakeTime
+	// sfLocalTime / sfLocalTimestamp are localtime() → time / localtimestamp() → timestamp (the
+	// LOCALTIME / LOCALTIMESTAMP desugar — functions.md §12, time.md §8): the statement clock as a
+	// session-zone wall clock. STABLE; one timezone unit beyond operator_eval.
+	sfLocalTime
+	sfLocalTimestamp
 	// sfCurrentDate is the SQL-standard niladic CURRENT_DATE (parser-desugared, also callable):
 	// the statement clock's day in the session zone — the 'today' literal as a function
 	// (spec/design/date.md §6). STABLE; charges one timezone unit beyond operator_eval.

@@ -146,7 +146,7 @@ func keyDerivable(ty colType) bool {
 		return false
 	}
 	switch ty.Scalar {
-	case scalarInt16, scalarInt32, scalarInt64, scalarBool, scalarUuid, scalarTimestamp, scalarTimestamptz, scalarDate:
+	case scalarInt16, scalarInt32, scalarInt64, scalarBool, scalarUuid, scalarTimestamp, scalarTimestamptz, scalarDate, scalarTime:
 		return true
 	}
 	return false
@@ -220,7 +220,7 @@ func forEligible(ty colType) bool {
 		return false
 	}
 	switch ty.Scalar {
-	case scalarInt16, scalarInt32, scalarInt64, scalarTimestamp, scalarTimestamptz, scalarDate:
+	case scalarInt16, scalarInt32, scalarInt64, scalarTimestamp, scalarTimestamptz, scalarDate, scalarTime:
 		return true
 	}
 	return ty.DecSlot != 0 && ty.DecSlot != 16

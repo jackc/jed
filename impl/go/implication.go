@@ -84,6 +84,7 @@ const (
 	pcText
 	pcDecimal
 	pcDate
+	pcTime
 	pcTimestamp
 	pcTimestamptz
 	pcBool
@@ -94,7 +95,7 @@ const (
 // own family (and integer against decimal, by value).
 type proverConst struct {
 	kind proverConstKind
-	i    int64  // pcInt / pcDate / pcTimestamp / pcTimestamptz / pcBool (0/1)
+	i    int64  // pcInt / pcDate / pcTime / pcTimestamp / pcTimestamptz / pcBool (0/1)
 	s    string // pcText / pcUuid
 	dec  Decimal
 }
@@ -109,6 +110,8 @@ func proverConstFromRExpr(e *rExpr) (proverConst, bool) {
 		return proverConst{kind: pcDecimal, dec: e.cDec}, true
 	case reConstDate:
 		return proverConst{kind: pcDate, i: int64(int32(e.cInt))}, true
+	case reConstTime:
+		return proverConst{kind: pcTime, i: e.cInt}, true
 	case reConstTimestamp:
 		return proverConst{kind: pcTimestamp, i: e.cInt}, true
 	case reConstTimestamptz:
@@ -131,6 +134,8 @@ func proverConstFromValue(v Value) (proverConst, bool) {
 		return proverConst{kind: pcDecimal, dec: *v.decimal()}, true
 	case ValDate:
 		return proverConst{kind: pcDate, i: v.num}, true
+	case ValTime:
+		return proverConst{kind: pcTime, i: v.num}, true
 	case ValTimestamp:
 		return proverConst{kind: pcTimestamp, i: v.num}, true
 	case ValTimestamptz:

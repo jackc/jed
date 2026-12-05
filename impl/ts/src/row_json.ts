@@ -4,6 +4,7 @@
 // array_to_json, row_to_json, the json[b] builders, and the json[b] aggregates all convert their
 // arguments here (spec/design/json-sql-functions.md §2.2).
 
+import { renderTime } from "./time.ts";
 import type { ResolvedType } from "./executor.ts";
 import { Decimal } from "./decimal.ts";
 import { engineError } from "./errors.ts";
@@ -89,6 +90,9 @@ export function datumToJson(v: Value, ty: ResolvedType, zone: ZoneRef, out: stri
     // The datetimes take PostgreSQL's JsonEncodeDateTime (XSD) form.
     case "date":
       writeJsonString(renderDate(v.days), out);
+      return;
+    case "time":
+      writeJsonString(renderTime(v.micros), out);
       return;
     case "timestamp":
       writeJsonString(renderTimestampXsd(v.micros), out);
@@ -199,6 +203,8 @@ export function datumToJsonb(v: Value, ty: ResolvedType, zone: ZoneRef): JsonNod
     }
     case "date":
       return { kind: "string", value: renderDate(v.days) };
+    case "time":
+      return { kind: "string", value: renderTime(v.micros) };
     case "timestamp":
       return { kind: "string", value: renderTimestampXsd(v.micros) };
     case "timestamptz":
@@ -268,6 +274,8 @@ export function jsonKeyText(v: Value, zone: ZoneRef): string {
       return v.e.label;
     case "date":
       return renderDate(v.days);
+    case "time":
+      return renderTime(v.micros);
     case "timestamp":
       return renderTimestampXsd(v.micros);
     case "timestamptz":

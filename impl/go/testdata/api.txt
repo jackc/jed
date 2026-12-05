@@ -209,6 +209,7 @@ const ValJSONPath ValueKind
 const ValNull ValueKind
 const ValRange ValueKind
 const ValText ValueKind
+const ValTime ValueKind
 const ValTimestamp ValueKind
 const ValTimestamptz ValueKind
 const ValUUID ValueKind
@@ -381,6 +382,7 @@ func RowToStructByName[T any](*Rows) (T, error)
 func RowTo[T any](*Rows) (T, error)
 func SplitStatements(string) iter.Seq[StatementSpan]
 func TextValue(string) Value
+func TimeValue(int64) Value
 func TimestampValue(int64) Value
 func TimestamptzValue(int64) Value
 func UUIDValue([]byte) Value

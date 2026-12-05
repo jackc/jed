@@ -41,6 +41,7 @@ import {
   byteaValue,
   compositeValue,
   dateValue,
+  timeValue,
   decimalValue,
   eq3,
   float32Value,
@@ -68,6 +69,7 @@ import { parseNameText } from "./parser.ts";
 import {
   adjustIntervalTypmod,
   adjustTimestampTypmod,
+  adjustTimeTypmod,
   castArrayTypmod,
   bpcharCastToLen,
   coerceForStore,
@@ -76,6 +78,7 @@ import {
 } from "./store.ts";
 import { COSTS } from "./costs.ts";
 import { makeDate } from "./date.ts";
+import { makeTime, timeOfDay } from "./time.ts";
 import {
   I64_MIN,
   applyJsonBehaviorSteps,
@@ -100,6 +103,7 @@ import {
   arrayToStringValue,
   evalArrayFunc,
   evalDateArith,
+  evalTimeArith,
   evalDateConvert,
   evalJsonSqlResultSteps,
   evalJsonpath,
@@ -690,6 +694,8 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
       return timestamptzValue(e.value);
     case "constDate":
       return dateValue(e.value);
+    case "constTime":
+      return timeValue(e.value);
     case "constInterval":
       return intervalValue(e.value);
     case "constJson":
@@ -963,6 +969,8 @@ function evalTemporalCast(v: Value, target: ScalarType, tm: TemporalTypmod): Val
   if (v.kind === "interval" && target === "interval") {
     return intervalValue(adjustIntervalTypmod(v.iv, tm));
   }
+  // time(p) over a time (spec/design/time.md §4): round to the precision.
+  if (v.kind === "time" && target === "time") return timeValue(adjustTimeTypmod(v.micros, tm));
   const out = evalCast(v, target, null);
   if (out.kind === "interval") return intervalValue(adjustIntervalTypmod(out.iv, tm));
   return out;
@@ -1009,6 +1017,8 @@ function arrayHasScalarElems(a: Value[], toElem: ColType | null): boolean {
         return s === "timestamp";
       case "timestamptz":
         return s === "timestamptz";
+      case "time":
+        return s === "time";
       case "interval":
         return s === "interval";
       default:
@@ -1192,6 +1202,9 @@ function applyArith(e: Of<"arith">, a: Value, b: Value, _env: EvalEnv, m: Meter)
   // interval → timestamp. A Date operand is present iff this is date arithmetic (the resolver
   // settled e.result accordingly), so intercept it before the interval/timestamp/integer
   // dispatch below (which assume non-date operands).
+  // Time arithmetic (spec/design/time.md §6) — checked first: `date + time` has a Date operand but
+  // is time arithmetic.
+  if (a.kind === "time" || b.kind === "time") return evalTimeArith(e.op, a, b);
   if (a.kind === "date" || b.kind === "date") return evalDateArith(e.op, a, b, e.result);
   if (isInterval(e.result) && (e.op === "mul" || e.op === "div")) {
     // interval ×÷ number → interval (the exact cascade; spec/design/interval.md §5). Mul
@@ -2123,6 +2136,7 @@ function* evalExtractNodeSteps(e: Of<"extract">, row: Row, env: EvalEnv, m: Mete
   let src: ExtractSrc;
   if (vv.kind === "timestamp") src = { kind: "ts", micros: vv.micros };
   else if (vv.kind === "date") src = { kind: "date", days: vv.days };
+  else if (vv.kind === "time") src = { kind: "time", micros: vv.micros };
   else if (vv.kind === "interval") src = { kind: "interval", iv: vv.iv };
   else if (vv.kind === "timestamptz") {
     const mc = vv.micros;
@@ -2374,6 +2388,22 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     const geti = (k: number): bigint => (vals[k] as { int: bigint }).int;
     return dateValue(makeDate(geti(0), geti(1), geti(2)));
   }
+  if (e.func === "make_time") {
+    // make_time(hour, min, sec) (spec/design/time.md §8): PG's float_time_overflows bounds; sec
+    // folds to µs like make_timestamp's. A f32 sec reads as its exact f64 value.
+    const geti = (k: number): bigint => (vals[k] as { int: bigint }).int;
+    return timeValue(makeTime(geti(0), geti(1), (vals[2] as { value: number }).value));
+  }
+  if (e.func === "localtime" || e.func === "localtimestamp") {
+    // LOCALTIME / LOCALTIMESTAMP (functions.md §12, time.md §8): the statement clock read as a
+    // session-zone wall clock — one timezone unit.
+    const zr = env.exec.session.timeZone;
+    m.charge(COSTS.timezone);
+    m.guard();
+    const clock = env.rng.statementClockMicros(env.environment);
+    const local = instantToLocalMicros(zr, clock);
+    return e.func === "localtime" ? timeValue(timeOfDay(local)) : timestampValue(local);
+  }
   if (e.func === "current_date") {
     // CURRENT_DATE (functions.md §12, date.md §6): the statement clock's day in the session
     // zone — the 'today' literal as a function. STABLE; dateClockValue charges the timezone
@@ -2398,6 +2428,8 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
       src = { kind: "ts", micros: sv.micros };
     } else if (sv.kind === "interval") {
       src = { kind: "interval", iv: sv.iv };
+    } else if (sv.kind === "time") {
+      src = { kind: "time", micros: sv.micros };
     } else if (sv.kind === "timestamptz") {
       const mc = sv.micros;
       if (field === "epoch" || mc === POS_INFINITY || mc === NEG_INFINITY) {

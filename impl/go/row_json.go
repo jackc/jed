@@ -71,6 +71,8 @@ func datumToJSON(v Value, ty resolvedType, zone zoneRef, out *strings.Builder) e
 	// The datetimes take PostgreSQL's JsonEncodeDateTime (XSD) form.
 	case ValDate:
 		writeJSONString(renderDate(int32(v.num)), out)
+	case ValTime:
+		writeJSONString(renderTime(v.num), out)
 	case ValTimestamp:
 		writeJSONString(renderTimestampXSD(v.num), out)
 	case ValTimestamptz:
@@ -179,6 +181,8 @@ func datumToJSONB(v Value, ty resolvedType, zone zoneRef) (JSONNode, error) {
 		return arrayDimToJSONB(a, 0, *ty.elem, zone, &next)
 	case ValDate:
 		return JSONNode{Kind: JString, S: renderDate(int32(v.num))}, nil
+	case ValTime:
+		return JSONNode{Kind: JString, S: renderTime(v.num)}, nil
 	case ValTimestamp:
 		return JSONNode{Kind: JString, S: renderTimestampXSD(v.num)}, nil
 	case ValTimestamptz:
@@ -248,6 +252,8 @@ func jsonKeyText(v Value, zone zoneRef) (string, error) {
 		return v.enumLabel().Label, nil
 	case ValDate:
 		return renderDate(int32(v.num)), nil
+	case ValTime:
+		return renderTime(v.num), nil
 	case ValTimestamp:
 		return renderTimestampXSD(v.num), nil
 	case ValTimestamptz:

@@ -323,8 +323,8 @@ func (row *Row) Scan(dest ...any) error {
 // destinations are *int64, *int, *int32 and *int16 (an out-of-range value is an error),
 // *float64 and *float32 (from either float type or an integer), *bool, *string (text), *[]byte
 // (bytea or uuid), *[Decimal], *[Interval], *time.Time (a finite timestamp, timestamptz or date,
-// in UTC), *[ArrayVal], *[RangeVal], *[JSONNode] (jsonb), *[]Value (a composite's fields),
-// *[Value] (the raw value), *any (as [Rows.Values] converts it), and any [Scanner]. Scanning NULL
+// in UTC), *time.Duration (a time of day, since midnight), *[ArrayVal], *[RangeVal], *[JSONNode]
+// (jsonb), *[]Value (a composite's fields), *[Value] (the raw value), *any (as [Rows.Values] converts it), and any [Scanner]. Scanning NULL
 // into any other destination is an error; use *Null[T], *any, *Value or a Scanner to accept
 // NULL.
 //
@@ -841,6 +841,12 @@ func assignValue(v Value, dest any) error {
 			return err
 		}
 		*d = t
+	case *time.Duration:
+		// A time of day scans as the duration since midnight (spec/design/time.md §10).
+		if v.kind != ValTime {
+			return typeErr(v, "time.Duration")
+		}
+		*d = time.Duration(v.num) * time.Microsecond
 	case *ArrayVal:
 		if v.kind != ValArray {
 			return typeErr(v, "ArrayVal")
@@ -890,6 +896,9 @@ func valueToAny(v Value) any {
 		return v.f32()
 	case ValFloat64:
 		return v.f64()
+	case ValTime:
+		// A time of day reads as the time.Duration since midnight (spec/design/time.md §10).
+		return time.Duration(v.num) * time.Microsecond
 	case ValTimestamp, ValTimestamptz, ValDate:
 		// An infinite value has no time.Time form (asTime): it stays the raw Value.
 		if t, err := asTime(v); err == nil {
@@ -1031,6 +1040,8 @@ func kindName(k ValueKind) string {
 		return "timestamptz"
 	case ValDate:
 		return "date"
+	case ValTime:
+		return "time"
 	case ValInterval:
 		return "interval"
 	case ValFloat32:

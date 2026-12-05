@@ -2,6 +2,7 @@
 // 0 below low / count+1 at-or-above high, and the reversed (low > high) range. The bucket is an EXACT
 // truncated decimal quotient (all-positive in range, so trunc == floor). Returns the raw index (the
 // caller range-checks it to int4). count > 0 is checked by the caller.
+import { parseTime } from "./time.ts";
 import { Decimal, EXP_LIMIT, decimalFromParts } from "./decimal.ts";
 import { float32FromText } from "./float_input.ts";
 import {
@@ -20,6 +21,7 @@ import {
 } from "./executor.ts";
 import {
   adjustTimestampTypmod,
+  adjustTimeTypmod,
   assignmentError,
   castArrayTypmod,
   coerceStringToArray,
@@ -410,9 +412,24 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
       other.kind !== "interval" &&
       other.kind !== "timestamp" &&
       other.kind !== "timestamptz" &&
-      other.kind !== "date"
+      other.kind !== "date" &&
+      other.kind !== "time"
     )
       throw typeError("cannot compare a bpchar value with a value of a different type");
+  }
+  // time compares only within its own family (or with a bare NULL), by the µs count
+  // (spec/design/time.md §5). A float / interval / timestamp / date partner reports its own family's
+  // message below (the Rust arm order); any other family is a time 42804 here.
+  if ((lt.kind === "time") !== (rt.kind === "time") && lt.kind !== "null" && rt.kind !== "null") {
+    const other = lt.kind === "time" ? rt : lt;
+    if (
+      other.kind !== "float" &&
+      other.kind !== "interval" &&
+      other.kind !== "timestamp" &&
+      other.kind !== "timestamptz" &&
+      other.kind !== "date"
+    )
+      throw typeError("cannot compare a time value with a value of a different type");
   }
   // Boolean compares only with boolean (or NULL); boolean with a number/text is a mismatch.
   const boolL = lt.kind === "bool";
@@ -467,6 +484,11 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   if (ivL !== ivR && lt.kind !== "null" && rt.kind !== "null") {
     throw typeError("cannot compare an interval value with a value of a different type");
   }
+  const timeL = lt.kind === "time";
+  const timeR = rt.kind === "time";
+  if (timeL !== timeR && lt.kind !== "null" && rt.kind !== "null") {
+    throw typeError("cannot compare a time value with a value of a different type");
+  }
 }
 
 // isAdaptableOperand reports whether e is an adaptable operand — one that takes its type from its
@@ -505,6 +527,8 @@ export function ctxOf(t: ResolvedType): ScalarType | null {
   if (t.kind === "timestamptz") return "timestamptz";
   if (t.kind === "interval") return "interval";
   if (t.kind === "date") return "date";
+  // A time sibling offers its type so a string literal parses as a time (time.md §5).
+  if (t.kind === "time") return "time";
   // A json/jsonb/jsonpath sibling offers its type so a string literal parses as that type.
   if (t.kind === "json") return "json";
   if (t.kind === "jsonb") return "jsonb";
@@ -865,6 +889,12 @@ export function coerceStringLiteral(
       return {
         node: { kind: "constDate", value: parseDate(s) },
         type: { kind: "date" },
+      };
+    // A time(p) target rounds the parsed value (time.md §4).
+    case "time":
+      return {
+        node: { kind: "constTime", value: adjustTimeTypmod(parseTime(s), temporal) },
+        type: { kind: "time" },
       };
     case "interval":
       return {
@@ -1334,6 +1364,7 @@ export function requireNumericOperand(t: ResolvedType): void {
     t.kind === "timestamptz" ||
     t.kind === "interval" ||
     t.kind === "date" ||
+    t.kind === "time" ||
     t.kind === "json" ||
     t.kind === "jsonb" ||
     t.kind === "jsonpath" ||
@@ -1440,6 +1471,28 @@ export function dateArithResult(op: BinaryOp, lt: RtKind, rt: RtKind): ScalarTyp
   throw typeError("unsupported operand types for date arithmetic");
 }
 
+// timeArithResult settles the result type of a time arithmetic operator (spec/design/time.md §6):
+// time − time → interval; time ± interval / interval + time → time; date + time / time + date →
+// timestamp. A bare NULL partner takes the type PostgreSQL's unknown-literal resolution picks:
+// `time + NULL` / `NULL + time` is time ± interval (→ time), `time − NULL` / `NULL − time` is
+// time − time (→ interval). Any other combination is a 42804.
+export function timeArithResult(op: BinaryOp, lt: RtKind, rt: RtKind): ScalarType {
+  if (
+    op === "sub" &&
+    ((lt === "time" && (rt === "time" || rt === "null")) || (lt === "null" && rt === "time"))
+  )
+    return "interval";
+  if (
+    (op === "add" && lt === "time" && (rt === "interval" || rt === "null")) ||
+    (op === "add" && (lt === "interval" || lt === "null") && rt === "time") ||
+    (op === "sub" && lt === "time" && rt === "interval")
+  )
+    return "time";
+  if (op === "add" && ((lt === "date" && rt === "time") || (lt === "time" && rt === "date")))
+    return "timestamp";
+  throw typeError("unsupported operand types for time arithmetic");
+}
+
 export function requireBool(t: ResolvedType, msg: string): void {
   if (
     t.kind === "int" ||
@@ -1453,6 +1506,7 @@ export function requireBool(t: ResolvedType, msg: string): void {
     t.kind === "timestamptz" ||
     t.kind === "interval" ||
     t.kind === "date" ||
+    t.kind === "time" ||
     t.kind === "json" ||
     t.kind === "jsonb" ||
     t.kind === "jsonpath" ||

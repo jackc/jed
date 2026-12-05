@@ -1232,6 +1232,20 @@ func bpcharTableDB(t *testing.T) *Session {
 	return db
 }
 
+// timeTableDB exercises time (format v66, spec/design/time.md §5): a time PRIMARY KEY, a time(3)
+// column, a time(2)[] column, and a composite with time(0) / time fields. Must match
+// spec/fileformat/verify.rb's TIME_TABLE.
+func timeTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE TYPE span AS (starts time(0), ends time)")
+	run(t, db, "CREATE TABLE t (k time PRIMARY KEY, a time(3), tags time(2)[])")
+	run(t, db, "CREATE TABLE v (id i32 PRIMARY KEY, s span)")
+	run(t, db, "INSERT INTO t VALUES ('00:00', '12:34:56.1234', '{10:00:00.123,NULL}'), "+
+		"('01:02:03.5', NULL, NULL), ('24:00', '23:59:59.9996', '{}')")
+	run(t, db, "INSERT INTO v VALUES (1, ROW('09:00:00.5', '10:30')), (2, NULL)")
+	return db
+}
+
 // enumTableDB exercises enum types (format v57, spec/design/enum.md): an enum PRIMARY KEY, an enum[]
 // column, a composite with an enum field, and an enum column with an expression DEFAULT. `meh` is
 // added BEFORE 'ok', so its sort key is the two-byte midpoint `80 80`. Rows are INSERTed in key order.
@@ -1517,6 +1531,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"domain_table.jed", domainTableDB},
 		{"array_typmod_table.jed", arrayTypmodTableDB},
 		{"bpchar_table.jed", bpcharTableDB},
+		{"time_table.jed", timeTableDB},
 		{"nested_composite_table.jed", nestedCompositeTableDB},
 		{"array_table.jed", arrayTableDB},
 		{"range_table.jed", rangeTableDB},
@@ -1622,6 +1637,8 @@ func TestReadGoldensReproducesRows(t *testing.T) {
 		{"temporal_typmod_table.jed", temporalTypmodTableDB, "u"},
 		{"temporal_typmod_table.jed", temporalTypmodTableDB, "v"},
 		{"composite_key_table.jed", compositeKeyTableDB, "t"},
+		{"time_table.jed", timeTableDB, "t"},
+		{"time_table.jed", timeTableDB, "v"},
 		{"enum_table.jed", enumTableDB, "t"},
 		{"domain_table.jed", domainTableDB, "t"},
 		{"nested_composite_table.jed", nestedCompositeTableDB, "t"},
@@ -2399,15 +2416,15 @@ func patchedBpcharImage(t *testing.T, pattern, replacement []byte) []byte {
 }
 
 // A corrupt bpchar entry is XX001 (format.md v60): a column or composite field whose type code 23
-// becomes the unassigned 24 fails the load, and a stored bpchar value that is not UTF-8 fails the
+// becomes the unassigned 25 fails the load, and a stored bpchar value that is not UTF-8 fails the
 // read, as a text value does.
 func TestBpcharEntryCorruptionIsRejected(t *testing.T) {
 	cases := []struct {
 		pattern, replacement []byte
 		what                 string
 	}{
-		{[]byte("\x00\x01b\x17"), []byte("\x00\x01b\x18"), "a column type code 24"},
-		{[]byte("\x00\x01f\x17"), []byte("\x00\x01f\x18"), "a field type code 24"},
+		{[]byte("\x00\x01b\x17"), []byte("\x00\x01b\x19"), "a column type code 25"},
+		{[]byte("\x00\x01f\x17"), []byte("\x00\x01f\x19"), "a field type code 25"},
 	}
 	for _, c := range cases {
 		_, err := loadEngine(patchedBpcharImage(t, c.pattern, c.replacement), goldenEnv())
@@ -2430,6 +2447,39 @@ func TestBpcharEntryCorruptionIsRejected(t *testing.T) {
 	}
 	if _, err := queryOutcome(intact, "SELECT b FROM t", nil); err != nil {
 		t.Fatalf("the unpatched fixture must read: %v", err)
+	}
+}
+
+// A corrupt time entry is XX001 (format.md v66): column a's type code 24 becomes the unassigned 25
+// and fails the load; the unpatched fixture (the same pattern written back unchanged) loads.
+func TestTimeEntryCorruptionIsRejected(t *testing.T) {
+	// column `a`: name, type code 24, then the u8 precision 3.
+	cases := []struct {
+		pattern, replacement []byte
+		what                 string
+	}{
+		{[]byte("\x00\x01a\x18"), []byte("\x00\x01a\x19"), "a column type code 25"},
+		{[]byte("\x00\x01a\x18"), []byte("\x00\x01a\x18"), "the unpatched fixture"},
+	}
+	for _, c := range cases {
+		image := fixture(t, "time_table.jed")
+		at := bytes.Index(image, c.pattern)
+		if at < 0 {
+			t.Fatalf("%s: locate the column entry", c.what)
+		}
+		copy(image[at:], c.replacement)
+		refreshGoldenPageCRC(image, at)
+		_, err := loadEngine(image, goldenEnv())
+		if bytes.Equal(c.pattern, c.replacement) {
+			if err != nil {
+				t.Fatalf("%s must load: %v", c.what, err)
+			}
+			continue
+		}
+		var ee *EngineError
+		if err == nil || !asEngineError(err, &ee) || ee.Code() != "XX001" {
+			t.Fatalf("%s: want XX001, got %v", c.what, err)
+		}
 	}
 }
 

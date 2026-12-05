@@ -211,6 +211,8 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 		return scalarT(scalarInterval), true
 	case rtDate:
 		return scalarT(scalarDate), true
+	case rtTime:
+		return scalarT(scalarTime), true
 	case rtEnum:
 		// An enum keys by its label's sort key (encoding.md §2.17).
 		return enumT(rt.enum.Name), true
@@ -500,7 +502,7 @@ func ginElementAdmitted(elem colType) bool {
 // surfaces evolve independently.
 func isGistScalarType(ty dataType) bool {
 	return ty.IsInteger() || ty.IsBool() || ty.IsUuid() ||
-		ty.IsTimestamp() || ty.IsTimestamptz() || ty.IsDate()
+		ty.IsTimestamp() || ty.IsTimestamptz() || ty.IsDate() || ty.IsTime()
 }
 
 // isGistDeferredScalarType reports a keyable scalar the GiST scalar `=` opclass will eventually admit

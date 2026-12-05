@@ -943,6 +943,11 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // infinity sentinels, comparison/ordering, a date PRIMARY KEY (key encoding = i32). A
   // strict island — no compare/cast to timestamp this slice. spec/design/date.md.
   "types.date",
+  // time-of-day type (spec/design/time.md), LOCALTIME / LOCALTIMESTAMP (functions.md §12), and
+  // TIMESTAMP(p) WITH TIME ZONE / TIME(p) WITHOUT TIME ZONE typed literals (grammar.md §36).
+  "types.time",
+  "func.local_clock",
+  "grammar.datetime_typmod_zone_literal",
   // interval ± interval → interval and unary minus (interval.md §5).
   "expr.interval_arithmetic",
   // interval ×÷ number → interval (the exact field-scaling cascade — interval.md §5).

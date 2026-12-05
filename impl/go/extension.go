@@ -444,6 +444,8 @@ func valueMatchesResult(v Value, ty scalarType) bool {
 		return ty == scalarTimestamptz
 	case ValDate:
 		return ty == scalarDate
+	case ValTime:
+		return ty == scalarTime
 	case ValInterval:
 		return ty == scalarInterval
 	case ValJSON:
