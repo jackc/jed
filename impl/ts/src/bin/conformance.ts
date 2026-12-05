@@ -163,8 +163,11 @@ function repoRoot(): string {
   }
 }
 
+// The corpus root: spec/conformance/suites, or JED_CONFORMANCE_SUITES when set (a tooling override,
+// so a generator such as the NoREC sweep walks its files from a scratch directory instead of writing
+// them into the shared corpus tree).
 function suitesDir(): string {
-  return join(repoRoot(), "spec", "conformance", "suites");
+  return process.env.JED_CONFORMANCE_SUITES || join(repoRoot(), "spec", "conformance", "suites");
 }
 
 // parseLoadCollationDirective parses a `# load-collation: <name> = <fixture>[, <fixture>…]` line —

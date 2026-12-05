@@ -599,9 +599,10 @@ description = "Generate one metamorphic NoREC seed (SQLancer-style) and run it o
 usage = 'arg "[seed]" help="The seed (default: random)"'
 run = 'ruby scripts/norec_gen.rb ${usage_seed:+"$usage_seed"}'
 
-# A fixed, reproducible sweep of seeds 1..N generated into suites/metamorphic, run once per core,
-# and removed. Runs all THREE cores, so each seed is checked metamorphically (optimized vs full
-# scan agree) AND differentially (the cores agree). Default N=20 (= 100 metamorphic pairs/core).
+# A fixed, reproducible sweep of seeds 1..N generated into a scratch corpus root (never into
+# spec/conformance/suites, so it runs alongside the corpus walks), run once per core with the cores
+# concurrent, and removed. Runs all THREE cores, so each seed is checked metamorphically (optimized
+# vs full scan agree) AND differentially (the cores agree). Default N=20.
 [tasks."corpus:norec_sweep"]
 description = "CI sweep: N reproducible NoREC seeds (default 20) on all three cores; fails on any divergence"
 usage = 'arg "[count]" default="20" help="Number of seeds"'

@@ -10,11 +10,11 @@
 # another fails, and the gate fails if any did.
 #
 # Steps that already fan out (conformance:all, concurrency:process, unit:ts) share the machine with
-# the rest; the OS schedules them. The one constraint is the corpus tree: corpus:norec_sweep and
-# corpus:reduce_selftest WRITE files into spec/conformance/suites, which `verify` and
-# conformance:all READ, so they start only after those finish. Likewise e2e:web builds the website
-# (`vite build` rewrites web/.svelte-kit), which web:check's `svelte-kit sync` also writes, so it
-# starts after web:check.
+# the rest; the OS schedules them. No step may write into spec/conformance/suites, which `verify` and
+# conformance:all read: corpus:norec_sweep and corpus:reduce_selftest generate their .test files
+# under a scratch corpus root (JED_CONFORMANCE_SUITES), so they start with everything else. The one
+# ordering constraint is e2e:web: it builds the website (`vite build` rewrites web/.svelte-kit),
+# which web:check's `svelte-kit sync` also writes, so it starts after web:check.
 #
 # `ci` is `test` plus the steps below it, by construction: add a step to test_steps and both gates run it.
 
@@ -46,7 +46,6 @@ end
 # traces plus a fixed sweep), the real-browser e2e suites (headless Chromium: the TS core's OPFS host
 # and the website), and generative differential testing.
 def ci_steps
-  corpus_readers = ["verify", "conformance:all --checked"]
   [
     step("verify"),
     step("fmt"),
@@ -61,8 +60,8 @@ def ci_steps
     step("sim:sweep", "1..8"),
     step("e2e:ts"),
     step("e2e:web", after: ["web:check"]),
-    step("corpus:norec_sweep", after: corpus_readers),
-    step("corpus:reduce_selftest", after: corpus_readers),
+    step("corpus:norec_sweep"),
+    step("corpus:reduce_selftest"),
   ]
 end
 

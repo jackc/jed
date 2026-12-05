@@ -37,19 +37,22 @@
 
 require "open3"
 require "fileutils"
+require "tmpdir"
 
 REPO = File.expand_path("..", __dir__)
 
-# The candidate is written INTO the suites tree so the (unmodified) harness picks it up on its
-# normal walk; we read back only this file's PASS/FAIL/SKIP line. Always removed on exit.
+# The candidate is written under a scratch corpus root that the harness walks via
+# JED_CONFORMANCE_SUITES (never into spec/conformance/suites, so a reduction can run alongside the
+# corpus walks); we read back only this file's PASS/FAIL/SKIP line. Removed on exit unless --keep.
+TMP_ROOT = Dir.mktmpdir("jed-reduce")
 TMP_REL = "_reduce_tmp/candidate.test"
-TMP_DIR = File.join(REPO, "spec/conformance/suites/_reduce_tmp")
+TMP_DIR = File.join(TMP_ROOT, "_reduce_tmp")
 TMP_PATH = File.join(TMP_DIR, "candidate.test")
 
 # Build the chosen core's harness once and return how to invoke it. rust/go run a prebuilt binary
 # (the harness is ~40 ms, so ddmin's dozens of oracle calls stay fast); ts runs via npm. The
-# harness locates spec/conformance/suites itself (the rust binary via CARGO_MANIFEST_DIR, go/ts by
-# walking up from the run dir), so the candidate at TMP_REL is found regardless of core.
+# harness reads its corpus root from JED_CONFORMANCE_SUITES, so the candidate at TMP_REL is found
+# regardless of core.
 def prepare_core(name)
   case name
   when "rust"
@@ -77,7 +80,8 @@ end
 def harness_status(core)
   # Walk only the candidate: the rest of the corpus is irrelevant to its status, and a full debug
   # walk per ddmin probe costs seconds each (it dominated `mise run ci` via reduce_selftest).
-  out, = Open3.capture2e({ "JED_CONFORMANCE_FILTER" => TMP_REL }, *core[:cmd], chdir: core[:dir])
+  env = { "JED_CONFORMANCE_SUITES" => TMP_ROOT, "JED_CONFORMANCE_FILTER" => TMP_REL }
+  out, = Open3.capture2e(env, *core[:cmd], chdir: core[:dir])
   lines = out.lines
   start = lines.index { |l| l =~ /\A(PASS|FAIL|SKIP)\s+#{Regexp.escape(TMP_REL)}(\s|:|\z)/ }
   return [nil, out] unless start # candidate not run at all — surface the whole output
@@ -188,8 +192,9 @@ begin
     puts reduced
   end
 ensure
-  unless keep
-    FileUtils.rm_f(TMP_PATH)
-    Dir.rmdir(TMP_DIR) if Dir.exist?(TMP_DIR) && Dir.empty?(TMP_DIR)
+  if keep
+    warn "reduce: kept the candidate at #{TMP_PATH}"
+  else
+    FileUtils.rm_rf(TMP_ROOT)
   end
 end

@@ -229,7 +229,13 @@ func parseSkip(text, mode string) bool {
 	return false
 }
 
+// suitesDir is the corpus root: spec/conformance/suites, or JED_CONFORMANCE_SUITES when set (a
+// tooling override, so a generator such as the NoREC sweep walks its files from a scratch directory
+// instead of writing them into the shared corpus tree).
 func suitesDir() string {
+	if dir := os.Getenv("JED_CONFORMANCE_SUITES"); dir != "" {
+		return dir
+	}
 	wd, _ := os.Getwd()
 	// Walk up to the repo root (the dir containing spec/) so the harness works from
 	// anywhere under impl/go.

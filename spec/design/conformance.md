@@ -544,10 +544,11 @@ comparisons above. `ci`
 passes `--checked`; `JED_CONFORMANCE_JOBS` caps concurrency (1 runs the walks serially). The
 individual tasks remain for running one family alone.
 
-`test` and `ci` themselves run their steps concurrently the same way (`scripts/gate.rb`), with one
-ordering constraint: `corpus:norec_sweep` and `corpus:reduce_selftest` write temporary files into
-`suites/`, so they start only after the steps that read the whole tree (`verify`, `conformance:all`)
-have finished.
+`test` and `ci` themselves run their steps concurrently the same way (`scripts/gate.rb`). No step
+writes into `suites/` while others read it: tools that generate `.test` files
+(`corpus:norec_sweep`, `scripts/reduce.rb` and its `corpus:reduce_selftest`) write them under a
+scratch corpus root and point every runner at it with the harness-only `JED_CONFORMANCE_SUITES`
+(the directory the runner walks in place of `spec/conformance/suites`; unset means the real tree).
 
 ## 7. Open / deferred
 

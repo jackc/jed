@@ -367,13 +367,15 @@
 require "json"
 require "open3"
 require "fileutils"
+require "tmpdir"
 require "digest"
 require "date"
 require_relative "pqs"
 
-# Each core ships a conformance binary that WALKS spec/conformance/suites and prints one
-# `PASS|FAIL|SKIP <relpath>` line per file (identical format across cores). So we generate every
-# file into the tree, then run each core ONCE — 3 harness runs total, not 3×(files).
+# Each core ships a conformance binary that WALKS a corpus root (spec/conformance/suites, or
+# JED_CONFORMANCE_SUITES) and prints one `PASS|FAIL|SKIP <relpath>` line per file (identical format
+# across cores). So we generate every file into a scratch root's metamorphic/ (the real tree with
+# --keep), then run each core ONCE, all three at the same time — 3 harness runs, not 3×(files).
 #
 # Every core walks only the generated files: the full-corpus walks are `mise run conformance` and,
 # for Rust's debug-assertion / overflow-check pass, `mise run conformance:rust:checked`. Rust runs
@@ -7638,7 +7640,13 @@ cores.each { |c| abort "unknown core #{c.inspect} (have: #{CORES.keys.join(', ')
 scenarios = scenarios_arg ? SCENARIOS.slice(*scenarios_arg) : SCENARIOS
 
 repo = File.expand_path("..", __dir__)
-dir = File.join(repo, "spec/conformance/suites/metamorphic")
+# By default the files go to a scratch corpus root that every core walks via JED_CONFORMANCE_SUITES,
+# so the sweep never writes into spec/conformance/suites and can run alongside the corpus walks and
+# `verify`, which read that tree. --keep writes into the real tree instead, so the files stay where
+# `mise run conformance` and scripts/reduce.rb find them.
+scratch = keep ? nil : Dir.mktmpdir("jed-norec")
+suites_env = scratch ? { "JED_CONFORMANCE_SUITES" => scratch } : {}
+dir = File.join(scratch || File.join(repo, "spec/conformance/suites"), "metamorphic")
 
 # --- generate every (scenario × seed), run each core once, report -----------------------------
 FileUtils.mkdir_p(dir)
@@ -7656,27 +7664,34 @@ span = seeds.size == 1 ? "seed #{seeds.first}" : "seeds #{seeds.first}..#{seeds.
 puts "NoREC metamorphic sweep — #{span} × {#{scenarios.keys.join(', ')}} = #{specs.size} files " \
      "(#{total_rels} relations), cores: #{cores.join(', ')}"
 
-failures = 0
-begin
-  cores.each do |name|
-    status, detail = run_core(repo, CORES[name])
-    # A disk scenario's files run again on disk (memory.md §6.6.2), once per work_mem; each must pass
-    # every pass.
-    DISK_SCENARIOS.each do |scn, passes|
-      next unless specs.any? { |sp| sp[:scn] == scn }
+# One core's verdict on every generated file: its memory walk, then a disk scenario's files again on
+# disk (memory.md §6.6.2), once per work_mem; each must pass every pass. Returns [status, detail].
+def check_core(repo, core, specs, suites_env)
+  status, detail = run_core(repo, core, env: suites_env)
+  DISK_SCENARIOS.each do |scn, passes|
+    next unless specs.any? { |sp| sp[:scn] == scn }
 
-      passes.each do |env|
-        filter = { "JED_CONFORMANCE_FILTER" => "metamorphic/_norec_#{scn}_" }
-        disk_status, disk_detail = run_core(repo, CORES[name], args: CORES[name][:disk], env: filter.merge(env))
-        specs.select { |sp| sp[:scn] == scn }.each do |sp|
-          next if disk_status[sp[:base]] == "PASS"
+    passes.each do |env|
+      filter = { "JED_CONFORMANCE_FILTER" => "metamorphic/_norec_#{scn}_" }
+      disk_status, disk_detail = run_core(repo, core, args: core[:disk], env: suites_env.merge(filter, env))
+      specs.select { |sp| sp[:scn] == scn }.each do |sp|
+        next if disk_status[sp[:base]] == "PASS"
 
-          status[sp[:base]] = "FAIL"
-          detail[sp[:base]] = "disk#{env.empty? ? '' : " #{env.map { |k, v| "#{k}=#{v}" }.join(' ')}"}: " \
-                              "#{disk_detail[sp[:base]] || "#{sp[:base]} (not run)"}"
-        end
+        status[sp[:base]] = "FAIL"
+        detail[sp[:base]] = "disk#{env.empty? ? '' : " #{env.map { |k, v| "#{k}=#{v}" }.join(' ')}"}: " \
+                            "#{disk_detail[sp[:base]] || "#{sp[:base]} (not run)"}"
       end
     end
+  end
+  [status, detail]
+end
+
+failures = 0
+begin
+  # The cores are independent processes over the same read-only files, so they run at once; the
+  # report below is still in `cores` order.
+  verdicts = cores.map { |name| Thread.new { check_core(repo, CORES[name], specs, suites_env) } }.map(&:value)
+  cores.zip(verdicts).each do |name, (status, detail)|
     failed = specs.reject { |sp| status[sp[:base]] == "PASS" }
     failures += failed.size
     printf("  %-4s %3d/%-3d files PASS%s\n", name, specs.size - failed.size, specs.size,
@@ -7684,10 +7699,7 @@ begin
     failed.each { |sp| puts "       #{detail[sp[:base]] || "#{sp[:base]} (not run / skipped)"}" }
   end
 ensure
-  unless keep
-    specs.each { |sp| FileUtils.rm_f(File.join(dir, sp[:base])) }
-    Dir.rmdir(dir) if Dir.exist?(dir) && Dir.empty?(dir)
-  end
+  FileUtils.rm_rf(scratch) if scratch
 end
 
 checks = specs.size * cores.size

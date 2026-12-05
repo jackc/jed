@@ -117,7 +117,7 @@ fn main() -> ExitCode {
     let mut mode = if disk { "disk" } else { "memory" }.to_string();
     if service_mode {
         let core = std::env::var("JED_SERVICE_OWNER").unwrap_or_default();
-        let root = suites.join("../../..");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         if let Err(e) = service::start(&core, &root) {
             eprintln!("{e}");
             return ExitCode::FAILURE;
@@ -248,8 +248,14 @@ fn main() -> ExitCode {
     }
 }
 
+/// The corpus root: `spec/conformance/suites`, or `JED_CONFORMANCE_SUITES` when set (a tooling
+/// override, so a generator such as the NoREC sweep walks its files from a scratch directory instead
+/// of writing them into the shared corpus tree).
 fn suites_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/conformance/suites")
+    match std::env::var_os("JED_CONFORMANCE_SUITES") {
+        Some(dir) => PathBuf::from(dir),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/conformance/suites"),
+    }
 }
 
 /// Parse a `# load-collation: <name> = <fixture-path>[, <fixture-path>…]` directive body — the

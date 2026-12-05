@@ -28,8 +28,7 @@ type ownerActor struct {
 }
 
 func startOwnerActor(core string) (*ownerActor, error) {
-	root := filepath.Dir(filepath.Dir(suitesDir())) // spec/conformance/suites → repo root
-	root = filepath.Dir(root)
+	root := repoRoot()
 	var argv []string
 	switch core {
 	case "rust":
