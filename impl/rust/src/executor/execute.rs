@@ -1021,6 +1021,12 @@ impl Engine {
             self.commit_stages_rows = working.staged_bytes() != 0;
             working.clear_staged();
             self.persist(&mut working)?; // no-op for an in-memory database
+            if self.paging.is_some() {
+                // The post-commit residency flip (bplus-reshape.md B4), as `Session::publish` does:
+                // the committed tree sheds its written leaves, so the next edit patches the stored
+                // page instead of re-encoding a resident leaf, and residency stays bounded.
+                working.demote_clean_leaves();
+            }
             self.committed = working;
         }
         // Adopt the staged temp commit's page accounting and run within-session compaction relative to

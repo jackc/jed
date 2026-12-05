@@ -329,10 +329,13 @@ test("unchanged shared meta reuses a successful descriptor validation", () => {
   execute(db, `INSERT INTO t VALUES ${rows.join(", ")}`);
   const metaWrite = store.writes.findLast((write) => write.offset < 512)!;
   const meta = parseCommitMeta(metaWrite.bytes, 256, store.size() / 256)!;
+  // A cold pool over the same store: the commit's post-commit residency flip re-faults a root
+  // leaf into the writer's pool, which would hide one descriptor read from the count.
+  const paging = new SharedPaging(Pager.fromStore(store), 64);
   store.reads = 0;
-  loadEnginePaged(db.paging!);
+  loadEnginePaged(paging);
   const first = store.reads;
   store.reads = 0;
-  loadEnginePaged(db.paging!);
+  loadEnginePaged(paging);
   assert.equal(first - store.reads, meta.dirtyCount + meta.overflowCount);
 });

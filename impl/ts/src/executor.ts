@@ -4432,6 +4432,10 @@ export class Engine {
       // left untouched (the commit failed; the working snapshot is discarded).
       if (this.persistHook === persistImpl) yield* persistSteps(this, working);
       else if (this.persistHook !== null) this.persistHook(this, working);
+      // The post-commit residency flip (bplus-reshape.md B4), as Session.publish does: the committed
+      // tree sheds its written leaves, so the next edit patches the stored page instead of
+      // re-encoding a resident leaf, and residency stays bounded.
+      if (this.persistHook !== null) working.demoteCleanLeaves();
       working.freezeMutationGenerations();
       this.committed = working;
     }

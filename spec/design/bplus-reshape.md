@@ -53,6 +53,14 @@
 > in-session-created store demotes at each commit exactly like a loaded one. Binding at creation
 > (not at flip time) keeps the flip race-free: a store wrapper shared with an older pinned snapshot
 > is never written after publish.
+> **A second fix (2026-12-05) closed the single-handle hole:** the flip ran only where a shared
+> core publishes (`Session.publish`, attachments, the in-memory stage), so a bare engine's own
+> durable commit (`commitTx` → `persist`) never demoted. Every leaf it wrote stayed `Decoded`
+> for the handle's lifetime, and each later edit of that leaf took the full encoder instead of
+> patching the stored page. That path is internal (hosts open through `Database`), but the
+> benchmarks and per-core tests that drive it measured it: 1-row updates on a 200k-row table
+> fell from ~660 to ~180 µs per commit, and 10-row updates from ~4.0 to ~1.2 ms (Go,
+> `synchronous = off`). Every core now flips after a file-backed `commitTx` persist.
 > Supersedes the "in-memory path deliberately
 > left separate" carve-outs in [hosts.md §7](hosts.md) and [lazy-record.md §4/§11/§12](lazy-record.md),
 > and the B-tree shape decided in [transactions.md §3](transactions.md). Absorbs the PAX

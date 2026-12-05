@@ -319,6 +319,12 @@ func (db *engine) commitTx() (outcome, error) {
 		if err := db.persist(working); err != nil { // no-op for an in-memory database
 			return outcome{}, err
 		}
+		if db.paging != nil {
+			// The post-commit residency flip (bplus-reshape.md B4), as Session.publish does: the
+			// committed tree sheds its written leaves, so the next edit patches the stored page
+			// instead of re-encoding a resident leaf, and residency stays bounded.
+			working.demoteCleanLeaves()
+		}
 		working.freezeMutationGenerations()
 		db.committed = working
 	}
