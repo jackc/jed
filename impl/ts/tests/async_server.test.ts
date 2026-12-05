@@ -29,13 +29,20 @@ import { PrivilegeSet } from "../src/privileges.ts";
 import { type Database, setAfterPersistHook } from "../src/shared.ts";
 import { render } from "../src/value.ts";
 
-function harness(core: Database, limits: Partial<RuntimeLimits> = {}, sharedCancellation = true) {
+// `observe` sees every reply the server sends, before the connection does.
+function harness(
+  core: Database,
+  limits: Partial<RuntimeLimits> = {},
+  sharedCancellation = true,
+  observe: (reply: RuntimeReply) => void = () => {},
+) {
   let receive: (reply: RuntimeReply) => void = () => {};
   const transferredBatches: number[] = [];
   const server = new RuntimeServer({
     open: () => core,
     send: (reply, transfer) => {
       const copied = structuredClone(reply, { transfer });
+      observe(copied);
       if (transfer !== undefined) {
         assert.equal(transfer.length, 1);
         assert.equal(transfer[0].byteLength, 0, "the worker relinquishes its result buffer");
@@ -226,26 +233,36 @@ for (const name of files) {
   }
 }
 
-test("runtime close during asynchronous open releases the opened database", async () => {
+test("runtime close during asynchronous open releases the opened database", {
+  timeout: 30_000,
+}, async () => {
   const core = createMemoryDatabase();
   let release!: () => void;
   const opening = new Promise<void>((resolve) => {
     release = resolve;
   });
   const replies: RuntimeReply[] = [];
+  // Wait for both replies rather than a fixed delay, which a loaded machine can outlast.
+  let bothReplied!: () => void;
+  const replied = new Promise<void>((resolve) => {
+    bothReplied = resolve;
+  });
   const server = new RuntimeServer({
     open: async () => {
       await opening;
       return core;
     },
-    send: (reply) => replies.push(reply),
+    send: (reply) => {
+      replies.push(reply);
+      if (replies.length === 2) bothReplied();
+    },
   });
   const req = (id: number, op: string): RuntimeRequest => ({ version: 2, id, op, args: {} });
   server.receive(req(1, "open"));
   await new Promise((resolve) => setTimeout(resolve, 5));
   server.receive(req(2, "close"));
   release();
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await replied;
   assert.deepEqual(
     replies.map((reply) => [reply.id, reply.ok]),
     [
@@ -257,9 +274,22 @@ test("runtime close during asynchronous open releases the opened database", asyn
   assert.equal(replies.at(-1)?.ok, false);
 });
 
-test("runtime rejects duplicate operation ids without executing SQL twice", async () => {
+test("runtime rejects duplicate operation ids without executing SQL twice", {
+  timeout: 30_000,
+}, async () => {
   const core = createMemoryDatabase();
-  const { connection, server, db } = harness(core);
+  // Wait for both replies to id 100 rather than a fixed delay: the duplicate is refused at once,
+  // the original runs on a later task, and a loaded machine can take any time to get there.
+  const outcomes: boolean[] = [];
+  let bothReplied!: () => void;
+  const replied = new Promise<void>((resolve) => {
+    bothReplied = resolve;
+  });
+  const { connection, server, db } = harness(core, {}, true, (reply) => {
+    if (reply.id !== 100) return;
+    outcomes.push(reply.ok);
+    if (outcomes.length === 2) bothReplied();
+  });
   await connection.call("open");
   await db.execute("CREATE TABLE t (id i32)");
   const request: RuntimeRequest = {
@@ -270,7 +300,8 @@ test("runtime rejects duplicate operation ids without executing SQL twice", asyn
   };
   server.receive(request);
   server.receive(request);
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await replied;
+  assert.deepEqual(outcomes.toSorted(), [false, true]);
   assert.equal(core.get("SELECT count(*) AS n FROM t")!.n, 1n);
   // The direct high id intentionally makes the connection unusable; close via the protocol.
   server.receive({ version: 2, id: 101, op: "close", args: {} });
