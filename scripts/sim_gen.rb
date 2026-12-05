@@ -48,6 +48,7 @@ module SimGen
     "array_typmod" => 0, # array element typmods (format v59): `decimal(5,2)[]` / `varchar(8)[]` columns, also added by ADD COLUMN
     "bpchar" => 0,       # bpchar (format v60): `char(12)` / `bpchar` / `char(4)[]` columns, also added by ADD COLUMN and indexed
     "decimal_wide" => 0, # wide and signed-scale numeric (format v61): 16-byte slots, negative and above-precision scales
+    "time" => 0,         # time (format v66): `time` / `time(2)` / `time(0)[]` columns holding 24:00:00, also added by ADD COLUMN and indexed
     "gin" => 0,          # GIN (format v64): `i32[]` columns holding `{}`, NULL and element arrays, GIN-indexed
     "generated" => 0,    # generated columns (format v55/v62): stored and virtual columns over id, created and added, never written
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
@@ -263,6 +264,10 @@ module SimGen
     # negative scale, a 2-byte slot at a negative scale, a slot whose scale exceeds its precision, and
     # an array whose element typmod has a negative scale.
     DECIMAL_WIDE_TYPES = %w[numeric(30,4) numeric(38,-3) numeric(5,-2) numeric(3,5) numeric(4,-1)[]].freeze
+
+    # The `time` knob's column types (time.md): a plain time (the 8-byte slot, base plus offsets, and
+    # the 24:00:00 end of day), a time(2) rounded on assignment, and a time(0)[] with its element typmod.
+    TIME_TYPES = %w[time time(2) time(0)[]].freeze
 
     # The first transaction creates one table so most draws have something to act on. Under the `enum`
     # knob it first creates the enum type, so every later table may use it.
@@ -917,6 +922,7 @@ module SimGen
       types += ARRAY_TYPMOD_TYPES if @p["array_typmod"].positive?
       types += BPCHAR_TYPES if @p["bpchar"].positive?
       types += DECIMAL_WIDE_TYPES if @p["decimal_wide"].positive?
+      types += TIME_TYPES if @p["time"].positive?
       types += %w[i32[]] if @p["gin"].positive?
       n.times do |i|
         type = @rng.pick(types)
@@ -1000,7 +1006,7 @@ module SimGen
     # B-tree on an integer one.
     def create_index
       t = pick_table or return
-      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4) i32[]].include?(type) }
+      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4) time i32[]].include?(type) }
       return if cols.empty?
 
       col, type, role = @rng.pick(cols)
@@ -1034,6 +1040,7 @@ module SimGen
       type = @rng.pick(%w[i32 text] + (@p["array_typmod"].positive? ? ARRAY_TYPMOD_TYPES : []) +
                        (@p["bpchar"].positive? ? BPCHAR_TYPES : []) +
                        (@p["decimal_wide"].positive? ? DECIMAL_WIDE_TYPES : []) +
+                       (@p["time"].positive? ? TIME_TYPES : []) +
                        (@p["gin"].positive? ? %w[i32[]] : []))
       name = "c#{t.cols.length}x#{@next['col'] += 1}"
       if @p["generated"].positive? && @rng.chance(400)
@@ -1229,6 +1236,13 @@ module SimGen
       when "numeric(5,-2)" then "(#{x}) % 9999900"
       when "numeric(3,5)" then "(#{x}) % 999 / 100000.0"
       when "numeric(4,-1)[]" then "ARRAY[(#{x}) % 99990, NULL]"
+      # Seconds and milliseconds of the day (time.md §6 wraps modulo a day); every 97th row is the
+      # 24:00:00 end of day, the largest value. time(2) rounds the milliseconds on assignment; a
+      # time(0)[] rounds each element.
+      when "time"
+        "CASE WHEN (#{x}) % 97 = 0 THEN time '24:00' ELSE time '00:00' + (#{x}) * interval '#{@rng.range(1, 86_399)} seconds' END"
+      when "time(2)" then "time '00:00' + (#{x}) * interval '#{@rng.range(1, 86_399_999)} milliseconds'"
+      when "time(0)[]" then "ARRAY[time '00:00' + (#{x}) * interval '1.5 seconds', NULL, time '24:00']"
       # A GIN-indexed array (gin.md §2, §4): an empty array carries the empty item, a NULL array or an
       # all-NULL one no entry, the rest one entry per distinct element.
       when "i32[]"
@@ -1266,6 +1280,9 @@ module SimGen
       when "numeric(5,-2)" then "id * #{@rng.range(1, 97)} % 9999900"
       when "numeric(3,5)" then "-(id % 999) / 100000.0"
       when "numeric(4,-1)[]" then "ARRAY[id * #{@rng.range(1, 97)} % 99990]"
+      when "time" then @rng.chance(500) ? "#{name} + interval '#{@rng.range(1, 600)} minutes'" : "time '24:00'"
+      when "time(2)" then "#{name} - interval '#{@rng.range(1, 9999)} milliseconds'"
+      when "time(0)[]" then "ARRAY[time '12:00:00.5']::time(0)[]"
       when "i32[]"
         case @rng.range(0, 3)
         when 0 then "'{}'::i32[]"

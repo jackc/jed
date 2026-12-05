@@ -248,6 +248,21 @@ test('the types page autoruns the bytea digest demo', async ({ page }) => {
   await expect(rows).toContainText('64');
 });
 
+test('the types page autoruns the time-of-day demos', async ({ page }) => {
+  await page.goto('./docs/sql/types/');
+  // time ± interval wraps at midnight, time − time is an interval, date + time a timestamp,
+  // ::time(1) rounds .25 up, EXTRACT(hour FROM '24:00') is 24, make_time takes fractional seconds.
+  const rows = livePanel(page, 'timeDemo').getByTestId('result-rows');
+  await expect(rows).toContainText('10:00:00');
+  await expect(rows).toContainText('01:00:00');
+  await expect(rows).toContainText('08:30:00');
+  await expect(rows).toContainText('2024-01-15 12:34:56');
+  await expect(rows).toContainText('22:05:30.3');
+  await expect(rows).toContainText('09:05:30.5');
+  // time with time zone is not implemented.
+  await expect(livePanel(page, 'timeErrorDemo').getByTestId('error-code')).toHaveText('0A000');
+});
+
 test('the types page autoruns the to_char demo', async ({ page }) => {
   await page.goto('./docs/sql/types/');
   // to_char over a timestamp (FM, TH, AM), an ISO week, an interval, grouping, PR, and RN.

@@ -4863,3 +4863,54 @@ setup_sql = [
   "CREATE TABLE datefold_orders (d date PRIMARY KEY, v bigint)",
   "INSERT INTO datefold_orders SELECT DATE '2000-01-01' + g, g * 3 FROM generate_series(1, 100000) AS g"
 ]
+
+[[bench]]
+name = "time_pk_lookup"
+description = "k = TIME '…' point lookup on a 100k-row time PK (800 ms apart); the literal bounds the key"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT v FROM time_slots WHERE k = TIME '09:25:36'"
+warmup = 100
+iterations = 2000
+seed = 4510
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS time_slots",
+  "CREATE TABLE time_slots (k time PRIMARY KEY, v bigint, t time)",
+  "INSERT INTO time_slots SELECT TIME '00:00' + g * INTERVAL '800 milliseconds', g * 3, TIME '00:00' + ((g * 7919) % 86400) * INTERVAL '1 second' FROM generate_series(0, 99999) AS g"
+]
+
+[[bench]]
+name = "time_range_scan"
+description = "k BETWEEN two times on a 100k-row time PK: a 4500-row key range"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v) FROM time_slots WHERE k BETWEEN TIME '10:00' AND TIME '11:00'"
+warmup = 20
+iterations = 400
+seed = 4511
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS time_slots",
+  "CREATE TABLE time_slots (k time PRIMARY KEY, v bigint, t time)",
+  "INSERT INTO time_slots SELECT TIME '00:00' + g * INTERVAL '800 milliseconds', g * 3, TIME '00:00' + ((g * 7919) % 86400) * INTERVAL '1 second' FROM generate_series(0, 99999) AS g"
+]
+
+[[bench]]
+name = "time_order_by_limit"
+description = "Top-100 by an unindexed time column over 100k rows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k, t FROM time_slots ORDER BY t DESC, k LIMIT 100"
+warmup = 4
+iterations = 39
+seed = 4512
+expect_rows_per_iter = 100
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS time_slots",
+  "CREATE TABLE time_slots (k time PRIMARY KEY, v bigint, t time)",
+  "INSERT INTO time_slots SELECT TIME '00:00' + g * INTERVAL '800 milliseconds', g * 3, TIME '00:00' + ((g * 7919) % 86400) * INTERVAL '1 second' FROM generate_series(0, 99999) AS g"
+]

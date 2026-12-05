@@ -18,6 +18,7 @@ domain = 0                       # 1: a `posint` domain at bootstrap, `posint` /
 array_typmod = 0                 # 1: `decimal(5,2)[]` / `varchar(8)[]` columns (array element typmods), also via ADD COLUMN
 bpchar = 0                       # 1: `char(12)` / `bpchar` / `char(4)[]` columns (bpchar), also via ADD COLUMN and indexed
 decimal_wide = 0                 # 1: `numeric(30,4)` / `numeric(38,-3)` / `numeric(5,-2)` / `numeric(3,5)` / `numeric(4,-1)[]` columns (16-byte and signed-scale slots), also via ADD COLUMN and indexed
+time = 0                         # 1: `time` / `time(2)` / `time(0)[]` columns (the 8-byte slot, 24:00:00, typmod rounding), also via ADD COLUMN and indexed
 gin = 0                          # 1: `i32[]` columns holding `{}` / NULL / element arrays, GIN-indexed (the empty item), also via ADD COLUMN
 generated = 0                    # 1: stored and virtual generated columns over id (`i64` / `text`), created and added by ADD COLUMN, never written
 

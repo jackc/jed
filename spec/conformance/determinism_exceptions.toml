@@ -105,6 +105,17 @@ test         = "injected-clock-exact: the `# clock:` / `# clock_advance:` direct
 status       = "ratified"
 reason       = "The wall clock is intrinsic to a 'current day' literal. It is pushed to the SAME host clock seam as now() (determinism.md §5) and decomposed in the session zone through the loaded tz reader (timezones.md §10 — zone use is itself deterministic): with a clock injected the engine is a deterministic function of it, so the only irreducible production non-determinism is the single raw clock read — G1+G2 hold on the injected/test path. A DISTINCT ledger entry from now-clock: a different surface (a date literal, not a function call) with a zone-dependent decomposition, and jed deliberately DIVERGES from PG here by never folding (PG's parse-time fold makes PG's own behavior clock-dependent at DDL/prepare time instead). NOT oracle-imported."
 
+# --- localtimestamp / localtime: STABLE clock seam (statement clock + session zone) -------------
+[[exception]]
+id           = "local-clock"
+surface      = "localtimestamp / localtime [the bare keywords, their (p) precision forms, and the explicit localtimestamp() / localtime() calls] (../design/time.md §8, ../design/functions.md §12) — the STATEMENT clock as a wall clock in the SESSION zone, a timestamp / time"
+class        = "B"
+drops        = []
+blast_radius = "the timestamp / time result column; promotes to the row multiset ONLY if the value flows through a WHERE / ORDER BY...LIMIT / a key. STABLE: both read the SAME once-per-statement statement clock now() caches. On the INJECTED path (`# clock:` / `# clock_advance:`) NOTHING is dropped: the value is a deterministic function of the injected clock + the session zone. In PRODUCTION the single read is the wall clock — the only non-determinism."
+test         = "injected-clock-exact: suites/expr/local_clock.test asserts both readers, their precision forms (and current_timestamp(p)), statement-stability under an advancing clock, a non-UTC session zone and the 42P17 index rejection byte-for-byte across all cores. # cost: is exact (one operator_eval + one timezone per evaluation) and clock-independent."
+status       = "ratified"
+reason       = "The wall clock is intrinsic to a 'current local time' reader. It is pushed to the SAME host clock seam as now() (determinism.md §5) and decomposed in the session zone through the loaded tz reader — G1+G2 hold on the injected/test path. A DISTINCT entry from date-clock-literal (a different result type). NOT oracle-imported (PG's wall clock differs)."
+
 # --- f64: control-flow promotion of an exempted value --------------------
 [[exception]]
 id           = "float-control-flow"

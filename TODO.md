@@ -73,9 +73,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     stage spools copying each row twice; a grouped fold over ~100k groups is bound by per-group heap
     accumulators (a flat per-aggregate state array is the next step).
 - [x] **`timestamp` / `timestamptz`.** → [timestamp.md](spec/design/timestamp.md), [timezones.md](spec/design/timezones.md), [formatting.md](spec/design/formatting.md)
-  - [ ] _follow-on:_ a `time` type; `current_timestamp(p)` / `localtimestamp(p)`; the
-    `timestamp(p) with[out] time zone '…'` typed literal; zone abbreviations in `to_timestamp` input
-    (`0A000` until the abbreviation-table decision, [timezones.md §15](spec/design/timezones.md)).
+  - [x] _follow-on:_ the `time` type, `current_timestamp(p)` / `localtimestamp(p)` / `localtime(p)`,
+    and the `timestamp(p) with[out] time zone '…'` typed literal → [time.md](spec/design/time.md)
+  - [ ] _follow-on:_ zone abbreviations in `to_timestamp` input (`0A000` until the
+    abbreviation-table decision, [timezones.md §15](spec/design/timezones.md)).
 - [x] **`json` / `jsonb` + SQL/JSON.** → [json.md](spec/design/json.md), [jsonpath.md](spec/design/jsonpath.md), [json-sql-functions.md](spec/design/json-sql-functions.md), [json-table.md](spec/design/json-table.md)
   - [ ] _follow-ons (each `0A000` today):_ the string-dictionary builder ([json.md §3](spec/design/json.md));
     `jsonb` as a key ([encoding.md §2.13](spec/design/encoding.md)); a composite/array column in a

@@ -13,6 +13,10 @@
 #   pushdown — `pk = K` / `pk BETWEEN a AND b` seek a B-tree node; `pk + 0 = K` is a `BinaryOp`,
 #              so `detect_pk_bound` (which matches only a bare `RExpr::Column`) does NOT push it
 #              and it full-scans. Both must return identical rows.
+#   time_key — the pushdown/index relations over a `time` key (time.md §5): a bare `time` PRIMARY KEY
+#              or secondary-indexed column takes `=`, `BETWEEN`, `IN` and an ordered-index LIMIT walk;
+#              the same predicates over `k - time '00:00'` (an interval, no bound) full-scan. Both
+#              must return identical rows, 24:00:00 (the largest value) included.
 #   composite_pk — `(b, a)` tuple equality / leading-prefix + range binds a composite PK; wrapping
 #              the key operands in `+ 0` defeats the bound. SELECT and identically-seeded UPDATE
 #              paths must produce the same by-construction rows.
@@ -393,6 +397,10 @@ PUSHDOWN_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_r
                   query.where_eq query.comparison_order query.point_lookup query.order_by
                   query.logical_connectives expr.arithmetic expr.between expr.comparison_value
                   types.i32 dml.insert_select query.set_returning].freeze
+TIME_KEY_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert dml.insert_multi_row
+                  query.select query.where_eq query.comparison_order query.point_lookup query.order_by
+                  query.limit query.order_by_index_scan expr.between expr.in_list expr.comparison_value
+                  types.i32 types.time types.interval dml.insert_select query.set_returning].freeze
 COMPOSITE_PK_REQ = %w[ddl.create_table ddl.primary_key ddl.composite_primary_key dml.insert
                       dml.insert_multi_row dml.update query.select query.where_eq
                       query.comparison_order query.logical_connectives query.order_by
@@ -923,6 +931,85 @@ def gen_pushdown(seed)
             block.call(->(id, _v) { id >= lo && id <= hi }))
   pair.call("range 41..50 (empty)", "id BETWEEN 41 AND 50", "id + 0 BETWEEN 41 AND 50",
             block.call(->(id, _v) { id >= 41 && id <= 50 }))
+
+  out.join("\n") + "\n"
+end
+
+# --- scenario: time keys (PK + secondary index) ------------------------------------------------
+# Times render as PostgreSQL's time_out: HH:MM:SS, then the fraction with trailing zeros trimmed.
+def render_time_micros(us)
+  h, rem = us.divmod(3_600_000_000)
+  m, rem = rem.divmod(60_000_000)
+  sec, frac = rem.divmod(1_000_000)
+  base = format("%02d:%02d:%02d", h, m, sec)
+  frac.zero? ? base : "#{base}.#{format('%06d', frac).sub(/0+\z/, '')}"
+end
+
+def gen_time_key(seed)
+  rng = Random.new(seed)
+  hour = 3_600_000_000
+  # Keys below 21:00 (filler occupies 22:00..22:00:02.5) plus, half the time, the 24:00:00 end of day.
+  pick = -> { rng.rand(0..(21 * 3600 - 1)) * 1_000_000 + [0, 0, 500_000, 250_000, 123_456].sample(random: rng) }
+  keys = Array.new(14) { pick.call }.uniq.first(12)
+  keys << 24 * hour if rng.rand(2).zero?
+  keys << 0 if rng.rand(2).zero?
+  keys = keys.uniq.sort
+  vals = keys.map { [pick.call, 24 * hour, 0].sample(random: rng) }
+  rows = keys.zip(vals).each_with_index.map { |(k, v), i| [k, v, i + 1] }
+  lit = ->(us) { "'#{render_time_micros(us)}'" }
+  ival = ->(us) { "interval '#{render_time_micros(us)}'" }
+  flat = ->(rs) { rs.flat_map { |k, v, n| [render_time_micros(k), render_time_micros(v), n.to_s] } }
+
+  out = header(seed, TIME_KEY_REQ, "time key pushdown (PK + secondary index)")
+  stmt(out, "CREATE TABLE t (k time PRIMARY KEY, v time, n i32)")
+  stmt(out, "CREATE INDEX t_v ON t (v)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |k, v, n| "(#{lit.call(k)}, #{lit.call(v)}, #{n})" }.join(', ')}")
+  stmt(out, "INSERT INTO t SELECT time '22:00' + g * interval '1 millisecond', " \
+            "time '22:00' + g * interval '1 millisecond', 0 FROM generate_series(1, #{FILLER_ROWS}) AS g")
+
+  pair = lambda do |title, col, opt_pred, scan_pred, selected, order: col|
+    exp = flat.call(selected.sort_by { |k, v, n| col == "k" ? [k] : [v, k, n] })
+    out << "# #{title}"
+    out << "# bounded (bare #{col})"
+    q(out, "TTI", "SELECT k, v, n FROM t WHERE #{opt_pred} ORDER BY #{order == 'k' ? 'k' : 'v, k'}", exp)
+    out << "# full scan (an interval expression defeats the bound) — MUST match"
+    q(out, "TTI", "SELECT k, v, n FROM t WHERE #{scan_pred} ORDER BY #{order == 'k' ? 'k' : 'v, k'}", exp)
+  end
+  span = ->(c) { "#{c} - time '00:00'" }
+
+  [keys.sample(random: rng), keys.max, pick.call].each do |x|
+    pair.call("PK point k = #{render_time_micros(x)}", "k", "k = #{lit.call(x)}",
+              "#{span.call('k')} = #{ival.call(x)}", rows.select { |k, _, _| k == x })
+  end
+  lo, hi = [pick.call, pick.call].sort
+  pair.call("PK range", "k", "k BETWEEN #{lit.call(lo)} AND #{lit.call(hi)}",
+            "#{span.call('k')} BETWEEN #{ival.call(lo)} AND #{ival.call(hi)}",
+            rows.select { |k, _, _| k.between?(lo, hi) })
+  pair.call("PK open range", "k", "k > #{lit.call(hi)} AND k < '21:00'",
+            "#{span.call('k')} > #{ival.call(hi)} AND #{span.call('k')} < interval '21:00'",
+            rows.select { |k, _, _| k > hi && k < 21 * hour })
+  pair.call("PK range reaching 24:00:00", "k", "k >= '23:00'", "#{span.call('k')} >= interval '23:00'",
+            rows.select { |k, _, _| k >= 23 * hour })
+  set = keys.sample(3, random: rng) + [pick.call]
+  pair.call("PK IN list", "k", "k IN (#{set.map { |x| lit.call(x) }.join(', ')})",
+            "#{span.call('k')} IN (#{set.map { |x| ival.call(x) }.join(', ')})",
+            rows.select { |k, _, _| set.include?(k) })
+  x = vals.sample(random: rng)
+  pair.call("index point v = #{render_time_micros(x)}", "v", "v = #{lit.call(x)}",
+            "#{span.call('v')} = #{ival.call(x)}", rows.select { |_, v, _| v == x })
+  lo, hi = [pick.call, pick.call].sort
+  pair.call("index range", "v", "v BETWEEN #{lit.call(lo)} AND #{lit.call(hi)}",
+            "#{span.call('v')} BETWEEN #{ival.call(lo)} AND #{ival.call(hi)}",
+            rows.select { |_, v, _| v.between?(lo, hi) })
+  pair.call("index end of day v = '24:00'", "v", "v = '24:00'",
+            "#{span.call('v')} = interval '24:00'", rows.select { |_, v, _| v == 24 * hour })
+
+  # ORDER BY v LIMIT walks the secondary index; the + interval '0' spelling sorts (both v, k order).
+  lim = rng.rand(2..5)
+  top = rows.sort_by { |k, v, _| [v, k] }.first(lim)
+  out << "# ordered-index LIMIT walk vs. sort over an expression — MUST match"
+  q(out, "TTI", "SELECT k, v, n FROM t ORDER BY v, k LIMIT #{lim}", flat.call(top))
+  q(out, "TTI", "SELECT k, v, n FROM t ORDER BY #{span.call('v')}, k LIMIT #{lim}", flat.call(top))
 
   out.join("\n") + "\n"
 end
@@ -7358,7 +7445,8 @@ PQS_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert dml
              query.is_distinct_from query.logical_connectives expr.arithmetic expr.unary_minus
              expr.comparison_value expr.between expr.in_list expr.like expr.text_concat expr.case
              expr.coalesce expr.nullif expr.greatest_least func.abs cast.explicit types.i32
-             types.i64 types.text types.boolean types.boolean_storable null.three_valued].freeze
+             types.i64 types.text types.boolean types.boolean_storable types.time types.interval
+             null.three_valued].freeze
 PQS_NOTE = ["# Pivoted query synthesis: each predicate is rectified to hold on a pivot row by the in-harness",
             "# evaluator (scripts/pqs.rb), which also gives every query's exact rows. No oracle."].freeze
 PQS_PREDICATES = 14
@@ -7372,21 +7460,23 @@ def gen_pqs(seed)
       a: rng.rand < 0.2 ? nil : rng.rand(-3..12),
       b: rng.rand < 0.2 ? nil : rng.rand(-50..50),
       c: rng.rand < 0.2 ? nil : PQS::TEXTS.sample(random: rng),
-      d: rng.rand < 0.2 ? nil : rng.rand < 0.5 }
+      d: rng.rand < 0.2 ? nil : rng.rand < 0.5,
+      e: rng.rand < 0.2 ? nil : PQS::TimeV.new(PQS::TIMES_US.sample(random: rng)) }
   end
   lit = lambda do |v|
     case v
     when nil then "NULL"
-    when String then "'#{v}'"
+    when String, PQS::TimeV then "'#{v}'"
     else v.to_s
     end
   end
 
   out = header(seed, PQS_REQ, "pivoted query synthesis (rectified predicates hold on their pivot)", note: PQS_NOTE)
-  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i64, c text, d boolean)")
-  stmt(out, "INSERT INTO t VALUES #{rows.map { |r| "(#{r[:id]}, #{lit.call(r[:a])}, #{lit.call(r[:b])}, #{lit.call(r[:c])}, #{lit.call(r[:d])})" }.join(', ')}")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i64, c text, d boolean, e time)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |r| "(#{r[:id]}, #{lit.call(r[:a])}, #{lit.call(r[:b])}, #{lit.call(r[:c])}, #{lit.call(r[:d])}, #{lit.call(r[:e])})" }.join(', ')}")
   stmt(out, "CREATE INDEX t_a ON t (a)")
   stmt(out, "CREATE INDEX t_c ON t (c)")
+  stmt(out, "CREATE INDEX t_e ON t (e)")
 
   PQS_PREDICATES.times do |i|
     p = PQS.draw(gen, :bool, 1 + (i % 4), rows) or next
@@ -7403,9 +7493,9 @@ def gen_pqs(seed)
   end
 
   PQS_PROJECTIONS.times do |i|
-    type = %i[int text bool][i % 3]
+    type = %i[int text bool time][i % 4]
     e = PQS.draw(gen, type, 2 + (i % 2), rows) or next
-    tag = { int: "I", text: "T", bool: "B" }[type]
+    tag = { int: "I", text: "T", bool: "B", time: "T" }[type]
     out << "# projection: every row is a pivot for #{type} expression e"
     q(out, "I#{tag}", "SELECT id, #{e.sql} FROM t ORDER BY id",
       rows.flat_map { |r| [r[:id].to_s, PQS.render(e.ev.(r))] })
@@ -7418,6 +7508,7 @@ SCENARIOS = {
   "row_materialization" => method(:gen_row_materialization),
   "execution_specialization" => method(:gen_execution_specialization),
   "pushdown" => method(:gen_pushdown),
+  "time_key" => method(:gen_time_key),
   "composite_pk" => method(:gen_composite_pk),
   "limit" => method(:gen_limit),
   "join" => method(:gen_join),

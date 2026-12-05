@@ -472,6 +472,8 @@ the others are zone-free:
 | `timestamp` → `date` | the date part (zone-free) |
 | `date` → `timestamp` | midnight (zone-free) |
 | `date` → `timestamptz` | midnight **in the session zone** → the instant |
+| `timestamptz` → `time` | the time of day of that local wall clock (session zone); `±infinity` → NULL ([time.md](time.md) §7) |
+| `timestamp` → `time` | the time of day (zone-free); `±infinity` → NULL |
 
 These reuse the §5 reader kernels (`instant_to_local_micros` / `local_to_instant_micros`) with the
 session zone, so they inherit `AT TIME ZONE`'s oracle-clean DST behavior and its range guard (a shift

@@ -1231,7 +1231,9 @@ language's idiom plus a generic `Null[T]` (Go) — which implements the `Scanner
 per-type case — and `*any` (→ the language's null). A `Scanner`/`ScanJed` hook covers custom types.
 
 `Values()` returns a whole row as native values (pgx's `Values` — for callers that don't know the
-schema), disambiguating `timestamp`/`timestamptz`/`date` via the column type (§4 `ColumnTypes`).
+schema), disambiguating `timestamp`/`timestamptz`/`date` via the column type (§4 `ColumnTypes`). A
+`time` (time of day) is not a `time.Time`: Go scans it into a `*time.Duration` since midnight
+([time.md](time.md) §10).
 **An infinite `timestamp`/`timestamptz`/`date` has no `time.Time` form** (`time.Time` is finite,
 and the `±infinity` sentinels are the extreme instants, which would otherwise read as real dates
 in the year ±292 277): `Scan` into a `*time.Time` is an error naming the infinite value, and

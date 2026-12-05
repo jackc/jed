@@ -586,7 +586,7 @@ alter_sequence_option ::= sequence_option | "RESTART" ("WITH"? signed_integer)?
  * ../design/interval.md §6.1). type_name appears in a column_def and in CAST(expr AS type_name). */
 type_name      ::= type_word ("(" typmod_int ("," typmod_int)? ")")?
 typmod_int     ::= "-"? integer
-                 | "timestamp" "(" integer ")" time_zone_words
+                 | ("timestamp" | "time") "(" integer ")" time_zone_words
                  | "interval" interval_typmod?
 /* The thirteen SQL interval qualifiers (../types/datetime_units.toml interval_qualifier), bare
  * words only; any other TO pairing, or a precision after a field other than a trailing SECOND, is
@@ -604,12 +604,14 @@ interval_second ::= "second" ("(" integer ")")?
  * PostgreSQL's "character varying", the alias of text/varchar, so `character varying(n)` is
  * varchar(n) (../design/types.md §15); "double precision", the f64 alias; and the SQL-standard
  * "timestamp with time zone" / "timestamp without time zone", the timestamptz / timestamp
- * aliases. Every type position (column/field definition, ALTER … TYPE, CAST, `::`, a typed
+ * aliases, and "time without time zone", the time alias ("time with time zone" and the identifier
+ * timetz name the unsupported timetz — 0A000 in every type position, ../design/time.md §0).
+ * Every type position (column/field definition, ALTER … TYPE, CAST, `::`, a typed
  * literal, JSON RETURNING, a JSON_TABLE column, CREATE SEQUENCE … AS) reads type_word. A
- * precision typmod sits between "timestamp" and the zone words, PostgreSQL's
+ * precision typmod sits between "timestamp" / "time" and the zone words, PostgreSQL's
  * TIMESTAMP '(' Iconst ')' opt_timezone. ../design/grammar.md §14. */
 type_word      ::= char_word "varying"? | "double" "precision"
-                 | "timestamp" time_zone_words | identifier
+                 | ("timestamp" | "time") time_zone_words | identifier
 /* The blank-padded character type (../design/bpchar.md §1). char_word is a sequence of BARE keywords
  * (a quoted "char" / "character" is an ordinary identifier naming no type, 42704). Without
  * "varying" it is `bpchar` with length 1 unless a "(" n ")" modifier follows; with "varying" it is
@@ -1439,8 +1441,10 @@ primary        ::= number
                  | string
                  | "TRUE" | "FALSE"
                  | "NULL"
-                 | "CURRENT_TIMESTAMP"
+                 | "CURRENT_TIMESTAMP" ( "(" integer ")" )?
                  | "CURRENT_DATE"
+                 | "LOCALTIMESTAMP" ( "(" integer ")" )?
+                 | "LOCALTIME" ( "(" integer ")" )?
                  | parameter
                  | typed_literal
                  | "CAST" "(" expr "AS" type_name ")"
@@ -1461,9 +1465,16 @@ primary        ::= number
 /* CURRENT_TIMESTAMP is the SQL-standard BARE keyword (no parens) for the transaction/statement
  * timestamp (../design/functions.md §12). It is pure sugar: the parser desugars it to a now() call,
  * so it shares now()'s resolution / execution / cost / STABLE volatility / default `now` column
- * label. Reserved as a primary like TRUE/FALSE/NULL (recognized only when NOT followed by "(" — the
- * precision-typmod form current_timestamp(p) is deferred, so a "(" falls through to ordinary
- * resolution, 42883). now() and clock_timestamp() are ordinary function_calls, not keywords.
+ * label. Reserved as a primary like TRUE/FALSE/NULL. The PRECISION form CURRENT_TIMESTAMP "(" integer
+ * ")" (an unsigned integer literal and nothing else) desugars to CAST(now() AS timestamptz(p)), so
+ * p > 6 is the cast's own warning-free clamp to 6 and a non-integer argument is 42601.
+ * LOCALTIMESTAMP and LOCALTIME desugar the same way to the localtimestamp() / localtime() catalog
+ * functions (functions.md §12, time.md §8 — the statement clock in the session zone, as timestamp /
+ * time), their precision forms to a CAST to timestamp(p) / time(p). The explicit call spellings
+ * localtimestamp() / localtime() also resolve (their own catalog rows), a jed-lenient divergence as for
+ * current_date(). CURRENT_TIME, bare or with a precision, is 0A000: it would return the unsupported
+ * `time with time zone` (time.md §0). now() and clock_timestamp() are ordinary function_calls, not
+ * keywords.
  * CURRENT_DATE desugars the same way, to the current_date() catalog function (functions.md §12,
  * date.md §6 — the statement clock's day in the session zone); unlike current_timestamp the
  * fall-through call spelling current_date() RESOLVES (its own catalog row), where PostgreSQL
@@ -1495,6 +1506,7 @@ primary        ::= number
 typed_literal  ::= type_word string
                  | "interval" string interval_field_q
                  | type_word "(" integer ( "," integer )? ")" string
+                 | ("timestamp" | "time") "(" integer ")" time_zone_words string
 
 /* A bind parameter — "$" followed by a 1-based decimal index ($1, $2, …). A parameter
  * is bound by the host API (../design/api.md; the corpus binds through the `# params:`

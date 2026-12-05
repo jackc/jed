@@ -37,7 +37,9 @@ stored first. The sign-bit flip — equivalently, **add the bias `2^(bits-1)` an
 sum as an unsigned big-endian integer** — maps the two's-complement signed range
 monotonically onto `[0, 2^bits)`, so negatives sort below positives. Width is the type's
 width (`i16` → 2 bytes, `i32` → 4, `i64` → 8); the value is assumed already
-range-checked by the caller.
+range-checked by the caller. The `i64`-backed temporal types take the 8-byte rule over their
+stored integer: `timestamp` / `timestamptz` (microseconds since the epoch) and `time` (microseconds
+since midnight, `0 … 86 400 000 000` — [time.md](time.md) §5); `date` takes the 4-byte rule.
 
 ### 2.2 Nullable key slot — the presence tag
 
@@ -908,7 +910,7 @@ order with no comparator), proving the executor key path generalizes beyond inte
 concatenates its fixed-width components per §2.3, pinned by the `composite_pk_table.jed`
 golden. Nullable **secondary indexes** have since **landed** ([indexes.md](indexes.md),
 `index_table.jed` golden) — the first place §2.2's presence-tag sort order is load-bearing
-rather than spec-only — as have `timestamp`/`timestamptz` keys (the i64 rule), `text`/`bytea`
+rather than spec-only — as have `timestamp`/`timestamptz` and `time` keys (the i64 rule), `text`/`bytea`
 keys (the `…-terminated-escape` rules §2.4/§2.6), `decimal` keys (the
 `decimal-order-preserving` rule §2.5, `decimal_pk_table.jed`), `interval` keys (the
 `interval-span-i128` span rule §2.10, `interval_pk_table.jed`), `range` keys (the recursive

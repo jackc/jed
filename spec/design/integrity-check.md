@@ -291,7 +291,8 @@ foreign key knows whether the table it references was readable. Per table, in th
    10^p`, [decimal.md](decimal.md) §2; a fixed-width slot, [decimal.md](decimal.md) §6a, always reads
    at that scale and rounding, so only the magnitude can fail),
    `timestamp(p)` / `timestamptz(p)` (microseconds not already rounded to `p` digits, half away from
-   zero; infinities are unchanged), and an `interval` field qualifier or precision. The check
+   zero; infinities are unchanged), `time(p)` (microseconds since midnight not a multiple of
+   `10^(6−p)` — [time.md](time.md) §4; fixture `typmod_time`), and an `interval` field qualifier or precision. The check
    descends into containers: each non-NULL element of an array column is checked against the
    array's element typmod ([array.md](array.md) §13), and each non-NULL field of a composite value
    against its field's typmod (an array field's elements, a nested composite's fields, likewise).

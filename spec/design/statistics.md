@@ -443,7 +443,7 @@ boolean, interval, floats, ranges). It cannot tell where in a bucket a value fal
 `1 / (B - 1)` of the histogram mass, so a range strictly inside one bucket estimates to zero, and a
 one-sided bound is placed at its bucket's upper edge.
 
-The **interpolating types** — `i16`, `i32`, `i64`, `date`, `timestamp`, `timestamptz` and
+The **interpolating types** — `i16`, `i32`, `i64`, `date`, `time`, `timestamp`, `timestamptz` and
 `decimal` — treat each bucket as uniform over its numeric interval, PostgreSQL's
 `ineq_histogram_selectivity` with exact integer arithmetic in place of its `double` conversion:
 
@@ -460,7 +460,7 @@ else:                            -- lo = bound(below - 1) < v < hi = bound(below
 A run of equal bounds keeps the mass it sampled: `<` stops before the run and `<=` passes through it.
 A probe below the first bound or above the last has no histogram mass on that side.
 
-The distance is exact. Integers, `date` (days), and the timestamps (microseconds) take their stored
+The distance is exact. Integers, `date` (days), `time` and the timestamps (microseconds) take their stored
 `i64` value, so `v - lo` and `hi - lo` are below `2^64` and the product below `2^84`; cores use a
 128-bit or wider temporary (Rust `i128`, Go `math/big`, TypeScript `bigint`). The `±infinity`
 sentinels are the type's extreme integers and need no special case: a bucket ending at one is wide,

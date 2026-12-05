@@ -672,7 +672,7 @@ Deliberate divergences from PostgreSQL, each registered in
   comparison path before the `f64` type landed; with `f64` available, removing it costs no
   determinism. (D-numbering kept stable — D1/D4 unchanged.) `ROWS`/`GROUPS` frames over a float key
   were always fine (no key arithmetic).
-- **D4 — `timestamp`/`timestamptz`/`date`-keyed `RANGE`-offset frames are `0A000` (deferred).** PG
+- **D4 — `timestamp`/`timestamptz`/`date`/`time`-keyed `RANGE`-offset frames are `0A000` (deferred).** PG
   supports an `interval` offset over a timestamp key (and the standard's `'1 day' PRECEDING`); jed
   defers the timestamp/date families (only integer/decimal ordering keys take a value offset this
   slice), so they are `0A000` — a deferred follow-on, not a permanent refusal like D3. (A `date`

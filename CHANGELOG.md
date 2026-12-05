@@ -12,7 +12,7 @@ All notable changes to jed are documented here. The format follows
 
 ### Upgrading
 
-- **The on-disk format moves from 54 to 65.** There is no automatic migration; see the v0.3.0
+- **The on-disk format moves from 54 to 66.** There is no automatic migration; see the v0.3.0
   upgrade notes. Format 55 adds stored generated columns. Format 56 stores the catalog as a
   copy-on-write tree, so a commit rewrites only the catalog entries it changes: a single-row commit
   in a database with 40 analyzed tables went from about 4 ms and 1.1 MiB written to about 0.13 ms
@@ -21,7 +21,7 @@ All notable changes to jed are documented here. The format follows
   value and gives `numeric(p,s)` columns with `19 ≤ p ≤ 38` a 16-byte fixed-width slot. Format 62
   marks virtual generated columns. Format 63 adds materialized views. Format 64 makes GIN array
   indexes record rows holding an empty array, so `<@` and `= '{}'` can use them. Format 65 lets a
-  GiST index be partial without backing an `EXCLUDE` constraint.
+  GiST index be partial without backing an `EXCLUDE` constraint. Format 66 adds the `time` type.
 - **`GENERATED ALWAYS AS (expr)` without `STORED` or `VIRTUAL` now creates a virtual generated
   column**, PostgreSQL 18's default. Until this release jed rejected that form (`0A000`), so no
   statement that used to succeed changes meaning; write `STORED` to keep a computed value on disk.
@@ -31,6 +31,16 @@ All notable changes to jed are documented here. The format follows
 
 ### Added
 
+- **The `time` type** ([time.md](spec/design/time.md)): a time of day in microseconds,
+  `00:00:00` to `24:00:00`, with `time(p)`, the `TIME '…'` literal, `time − time`,
+  `time ± interval`, `date + time`, casts to and from `text`, `timestamp`, `timestamptz` and
+  `interval`, `EXTRACT` / `date_part`, `make_time`, keys, indexes, arrays and composites.
+  `time with time zone` (`timetz`) is not implemented and is `0A000`.
+- **`LOCALTIME`, `LOCALTIMESTAMP` and the clock precision forms** `CURRENT_TIMESTAMP(p)`,
+  `LOCALTIMESTAMP(p)` and `LOCALTIME(p)` ([functions.md §12](spec/design/functions.md)).
+  `CURRENT_TIME` is `0A000`.
+- **The `timestamp(p) with[out] time zone '…'` and `time(p) without time zone '…'` typed literals**
+  ([grammar.md §14](spec/design/grammar.md)).
 - **Benchmarks: cross-engine concurrent readers, a larger-than-pool lane and a durable-commit
   batch-size sweep** ([benchmarks.md §11](spec/design/benchmarks.md)). The Go PostgreSQL and SQLite
   harnesses gained reader pools; `cache_bytes` opens a lane's jed dataset with a small page cache;

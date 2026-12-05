@@ -317,9 +317,10 @@ carried beside the column like `numeric(p,s)` and `varchar(n)`
   or a composite field carries ([create-table-as.md](create-table-as.md) §2), so `CREATE TABLE … AS`
   keeps it. `jed_columns.type` shows PostgreSQL's `format_type` modifier on jed's canonical name
   (`timestamp(3)`, `timestamptz(0)` — [introspection.md](introspection.md) §5).
-- **Not supported** — the multi-word `timestamp(p) with time zone` spelling (jed has no multi-word
-  `timestamp … time zone` name at all, grammar.md §36), `current_timestamp(p)` /
-  `localtimestamp(p)` (deferred, [grammar.ebnf](../grammar/grammar.ebnf)).
+- **Precision spellings** — the multi-word `timestamp(p) with[out] time zone` type and typed literal
+  (`timestamp(3) with time zone '…'` is `CAST('…' AS timestamptz(3))`, grammar.md §14), and the
+  clock forms `current_timestamp(p)` / `localtimestamp(p)` (a cast around `now()` /
+  `localtimestamp()`, [functions.md](functions.md) §12).
 - **Arrays** — `timestamp(p)[]`, `timestamptz(p)[]` and `interval(p)[]` / a qualified `interval …[]`
   round (and cut) every element, on assignment and on cast ([array.md](array.md) §13).
 - **On disk** (`format_version` 43, [format.md](../fileformat/format.md)): a `timestamp` /

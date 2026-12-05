@@ -27,7 +27,7 @@ engine in context (CLAUDE.md §10). A doc's own status line says what is built; 
 - [encoding.md](encoding.md) — order-preserving key encoding.
 - [decimal.md](decimal.md) — exact `decimal`/`numeric`, including the fixed-width stored form.
 - [float.md](float.md) — `f32`/`f64`: total order, trapping arithmetic, order-independent sums.
-- [date.md](date.md), [timestamp.md](timestamp.md), [interval.md](interval.md) — the datetime types.
+- [date.md](date.md), [time.md](time.md), [timestamp.md](timestamp.md), [interval.md](interval.md) — the datetime types.
 - [timezones.md](timezones.md) — host-loaded time-zone data (`JTZ` bundles) and its consumers.
 - [collation.md](collation.md) — linguistic collation: the UCA executor, host-loaded `JUCD` bundles,
   version skew.

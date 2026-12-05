@@ -218,9 +218,11 @@ corpus shows one.
 - **Ranges** — PostgreSQL ships no `time` range type; `time` is not a range subtype.
 - **JSON** — the conversions render §3's text; a JSON record / `JSON_TABLE` column of type `time`
   reads a JSON string through §2's parse.
-- **Host API** — Rust `Value::Time(i64)`, Go `jed.Time` (`int64` µs since midnight) with a
-  `time.Duration` ergonomic mapping, TS `{ kind: 'time', micros: bigint }`; bind parameters typed
-  `time` read a text value through §2.
+- **Host API** — the engine value is µs since midnight: Rust `Value::Time(i64)`, Go the `ValTime`
+  kind built by `TimeValue(int64)` (`Scan` into a `*time.Duration`, which `Values()` returns), TS
+  `{ kind: "time", micros: bigint }` (the ergonomic layer returns the canonical text, as for `date`);
+  a parameter typed `time` binds a value of that kind or reads a text value through §2. A Go
+  `time.Duration` is not bound as a `time` (it is not a time of day).
 - **Statistics and the estimator** treat a `time` column as a fixed-width 8-byte integer-ordered
   column, like `timestamp` ([statistics.md](statistics.md)).
 

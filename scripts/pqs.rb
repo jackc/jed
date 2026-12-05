@@ -13,12 +13,16 @@
 #
 # The subset (conformance.md §8.1 is the contract; keep the two in step):
 #   types      i32 (column a), i64 (column b), text (column c, C collation), boolean (column d),
-#              and NULL of each (typed: NULL::i32, NULL::text, NULL::boolean)
+#              time (column e), and NULL of each (typed: NULL::i32, NULL::text, NULL::boolean,
+#              NULL::time)
 #   integer    literals -20..20, unary -, + - * / %, abs, coalesce, nullif, greatest, least,
 #              CASE WHEN … THEN … ELSE … END, length(text)
 #   text       literals from a fixed non-empty ASCII set, ||, upper, lower, coalesce, CASE
-#   boolean    literals, = <> < <= > >= on integers and on text, AND OR NOT, IS [NOT] NULL,
-#              IS [NOT] DISTINCT FROM, BETWEEN, IN (list), LIKE with % and _
+#   time       TIME '…' literals from a fixed set (00:00:00 and 24:00:00 among them), ± interval
+#              'N minutes' (wrapping modulo a day, time.md §6), coalesce
+#   boolean    literals, = <> < <= > >= on integers, on text and on times, AND OR NOT,
+#              IS [NOT] NULL, IS [NOT] DISTINCT FROM (integers, times), BETWEEN (integers, times),
+#              IN (list), LIKE with % and _
 #
 # Semantics are PostgreSQL's: NULL propagates through operators and functions; AND / OR / NOT are
 # Kleene; IN is NULL when nothing matches and the value or a list element is NULL; integer division
@@ -32,6 +36,24 @@ module PQS
   INT_MAX = 2**31 - 1
   TEXTS = %w[a ab abc B Ba z zz x_y Qq].freeze
   LIKE_PATTERNS = %w[a% %b% _ __ %z a_c %].freeze
+  DAY_US = 86_400_000_000
+  TIMES_US = [0, 1_500_000, 3_600_000_000, 45_296_500_000, 45_296_500_001, 82_800_000_000,
+              86_399_999_999, DAY_US].freeze
+
+  # A time of day in microseconds since midnight, compared numerically, rendered as time_out.
+  TimeV = Struct.new(:us) do
+    include Comparable
+
+    def <=>(other) = us <=> other.us
+
+    def to_s
+      h, rem = us.divmod(3_600_000_000)
+      m, rem = rem.divmod(60_000_000)
+      sec, frac = rem.divmod(1_000_000)
+      base = format("%02d:%02d:%02d", h, m, sec)
+      frac.zero? ? base : "#{base}.#{format('%06d', frac).sub(/0+\z/, '')}"
+    end
+  end
 
   # An evaluation error: the expression is discarded.
   class Raise < StandardError; end
@@ -90,11 +112,12 @@ module PQS
   end
 
   def lit(v, type)
-    return Node.new("NULL::#{{ int: 'i32', text: 'text', bool: 'boolean' }[type]}", type, ->(_r) {}) if v.nil?
+    return Node.new("NULL::#{{ int: 'i32', text: 'text', bool: 'boolean', time: 'time' }[type]}", type, ->(_r) {}) if v.nil?
 
     sql = case type
           when :int then v.negative? ? "(#{v})" : v.to_s
           when :text then "'#{v}'"
+          when :time then "TIME '#{v}'"
           else v.to_s
           end
     Node.new(sql, type, ->(_r) { v })
@@ -114,7 +137,36 @@ module PQS
       case type
       when :int then int(d)
       when :text then text(d)
+      when :time then time(d)
       else bool(d)
+      end
+    end
+
+    def time(d)
+      if d <= 0 || chance(0.3)
+        return case @rng.rand(5)
+               when 0, 1 then Node.new("e", :time, ->(r) { r[:e] })
+               when 2 then PQS.lit(nil, :time)
+               else PQS.lit(TimeV.new(pick(TIMES_US)), :time)
+               end
+      end
+      case @rng.rand(3)
+      when 0
+        x = time(d - 1)
+        n = pick([-1500, -90, -1, 1, 30, 60, 1440])
+        Node.new("(#{x.sql} + interval '#{n} minutes')", :time, lambda { |r|
+          (v = x.ev.(r)).nil? ? nil : TimeV.new((v.us + n * 60_000_000) % DAY_US)
+        })
+      when 1
+        x = time(d - 1)
+        y = time(d - 1)
+        Node.new("coalesce(#{x.sql}, #{y.sql})", :time, lambda { |r|
+          u = x.ev.(r)
+          v = y.ev.(r)
+          u.nil? ? v : u
+        })
+      else
+        Node.new("e", :time, ->(r) { r[:e] })
       end
     end
 
@@ -246,7 +298,7 @@ module PQS
       end
       case @rng.rand(10)
       when 0, 1
-        ty = pick(%i[int int text])
+        ty = pick(%i[int int text time])
         x = node(ty, d - 1)
         y = node(ty, d - 1)
         op = pick(%w[= <> < <= > >=])
@@ -264,12 +316,13 @@ module PQS
         x = bool(d - 1)
         Node.new("(NOT #{x.sql})", :bool, ->(r) { PQS.k_not(x.ev.(r)) })
       when 4
-        x = node(pick(%i[int text bool]), d - 1)
+        x = node(pick(%i[int text bool time]), d - 1)
         neg = chance(0.5)
         Node.new("(#{x.sql} IS #{neg ? 'NOT ' : ''}NULL)", :bool, ->(r) { x.ev.(r).nil? ^ neg })
       when 5
-        x = int(d - 1)
-        y = int(d - 1)
+        ty = pick(%i[int int time])
+        x = node(ty, d - 1)
+        y = node(ty, d - 1)
         neg = chance(0.5)
         Node.new("(#{x.sql} IS #{neg ? 'NOT ' : ''}DISTINCT FROM #{y.sql})", :bool, lambda { |r|
           u = x.ev.(r)
@@ -278,9 +331,10 @@ module PQS
           distinct ^ neg
         })
       when 6
-        x = int(d - 1)
-        lo = int(d - 1)
-        hi = int(d - 1)
+        ty = pick(%i[int int time])
+        x = node(ty, d - 1)
+        lo = node(ty, d - 1)
+        hi = node(ty, d - 1)
         Node.new("(#{x.sql} BETWEEN #{lo.sql} AND #{hi.sql})", :bool, lambda { |r|
           v = x.ev.(r)
           PQS.k_and(PQS.cmp(">=", v, lo.ev.(r)), PQS.cmp("<=", v, hi.ev.(r)))

@@ -230,8 +230,9 @@ datatype mismatch (PostgreSQL reports `42883` "operator does not exist"; jed nam
 mismatch, the **same documented error-class divergence** the interval-arithmetic rule carries —
 interval.md §5, recorded in `oracle_overrides.toml`).
 
-The `date + time → timestamp` shape PostgreSQL also defines is **not** implemented — jed has no
-separate `time` type yet (timezones.md §9); it lands with that type.
+`date + time` / `time + date → timestamp` (the date at midnight plus the time of day) landed with
+the `time` type ([time.md](time.md) §6); `date - time` stays `42804` where PostgreSQL resolves it
+through `timestamp - interval` (ledgered).
 
 ### Still deferred
 

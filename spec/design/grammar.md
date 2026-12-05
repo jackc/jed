@@ -1011,14 +1011,19 @@ name, which no type has (`42704` at resolve; the blank-padded `char(n)` / `chara
 scope). This two-token lookahead is a §8 determinism surface the three parsers match exactly.
 
 **The other multi-word type names.** `double precision` (the `f64` alias, [types.md](types.md) §2)
-follows the same two-bare-word rule. The SQL-standard `timestamp with time zone` and `timestamp
-without time zone` (the `timestamptz` and `timestamp` aliases) are four bare words — `timestamp`,
+follows the same two-bare-word rule. The SQL-standard `timestamp with time zone`, `timestamp
+without time zone` and `time without time zone` (the `timestamptz`, `timestamp` and `time` aliases)
+are four bare words — `timestamp`,
 `with` or `without`, `time`, `zone`, any case — recognized in every type position above; a typed
 literal (`timestamp with time zone '…'`) is recognized by a four-token lookahead to the string. As
-in PostgreSQL (`TIMESTAMP '(' Iconst ')' opt_timezone`), a precision goes between `timestamp` and the
-zone words: `timestamp(3) with time zone` is `timestamptz(3)`. Fewer than all four words, or a quoted
-one, leaves the rest as stray input (`42601`). (A typed literal with a precision and the zone words,
-`timestamp(3) with time zone '…'`, is not recognized; `timestamp(3) '…'` is, §36.)
+in PostgreSQL (`TIMESTAMP '(' Iconst ')' opt_timezone`), a precision goes between `timestamp` /
+`time` and the zone words: `timestamp(3) with time zone` is `timestamptz(3)`, `time(2) without time
+zone` is `time(2)`. Fewer than all four words, or a quoted one, leaves the rest as stray input
+(`42601`). The typed literal takes the precision too: `timestamp(3) with time zone '…'` and `time(2)
+without time zone '…'` are recognized by the lookahead `(` integer `)` zone words string, and mean
+`CAST('…' AS timestamptz(3))` / `CAST('…' AS time(2))`. `time with time zone` and the identifier
+`timetz` name PostgreSQL's `timetz`, which jed does not implement — `0A000` ("type time with time zone
+is not supported") in every type position and typed literal ([time.md](time.md) §0).
 
 ## 15. Multi-table `FROM` and `JOIN`
 
@@ -3064,12 +3069,14 @@ suites/types/typmod_typed_literal.test (oracle-checked).
   range check loses to the junk (`'0x80000000x'::int` is `22P02`). The one divergence is
   **`NaN` / `±Infinity`** (`numeric 'NaN'` — jed's decimal is always finite,
   [decimal.md](decimal.md) §2), which traps `22P02` where PG accepts it.
-- PG's multi-word `TIMESTAMP WITH TIME ZONE '…'` is a typed literal here too (§14), but not with
-  a precision before the zone words (`TIMESTAMP(3) WITH TIME ZONE '…'`).
+- PG's multi-word `TIMESTAMP WITH TIME ZONE '…'` and `TIME WITHOUT TIME ZONE '…'` are typed
+  literals here too (§14), with or without a precision before the zone words
+  (`TIMESTAMP(3) WITH TIME ZONE '…'`).
 - **ISO-8601 / SQL-standard combined interval forms** inside `INTERVAL '…'` remain deferred
   ([interval.md](interval.md) §3) — a parse-subset gap, not a literal-syntax one.
 
-`TIME '…'` is absent only because `time` is not in the scalar set (`42704`).
+`TIME '…'` is the `time` literal ([time.md](time.md) §2); `TIMETZ '…'` and `TIME WITH TIME ZONE
+'…'` are `0A000`.
 
 ## 37. The `::` cast operator (`expr :: type`)
 

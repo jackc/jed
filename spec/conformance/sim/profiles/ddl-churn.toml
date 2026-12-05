@@ -19,6 +19,7 @@ domain = 1
 array_typmod = 1
 bpchar = 1
 decimal_wide = 1
+time = 1
 generated = 1
 gin = 1
 gist = 1

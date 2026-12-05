@@ -766,8 +766,8 @@ by value.
 
 Each seed builds:
 
-- a nine-row table `t` with columns `a i32`, `b i64`, `c text` and `d boolean` (each NULL about a
-  fifth of the time), plus secondary indexes on `a` and `c`, so a rectified predicate can reach an
+- a nine-row table `t` with columns `a i32`, `b i64`, `c text`, `d boolean` and `e time` (each NULL
+  about a fifth of the time), plus secondary indexes on `a`, `c` and `e`, so a rectified predicate can reach an
   index path as well as the full scan;
 - 14 rectified predicates over successive pivots: `SELECT id FROM t WHERE <rectified> ORDER BY id`;
 - 6 projections: `SELECT id, <expr> FROM t ORDER BY id`.
@@ -776,10 +776,11 @@ The subset is the contract, and pqs.rb's header restates it — keep the two in 
 
 | | covered |
 |---|---|
-| types | `i32`, `i64`, `text` (byte order), `boolean`, typed NULLs (`NULL::i32`, `NULL::text`, `NULL::boolean`) |
+| types | `i32`, `i64`, `text` (byte order), `boolean`, `time`, typed NULLs (`NULL::i32`, `NULL::text`, `NULL::boolean`, `NULL::time`) |
 | integer | literals −20..20, unary `-`, `+ - * / %`, `abs`, `coalesce`, `nullif`, `greatest`, `least`, `CASE WHEN … THEN … ELSE … END`, `length(text)` |
 | text | literals from a fixed non-empty ASCII set, `\|\|`, `upper`, `lower`, `coalesce`, `CASE` |
-| boolean | literals, `= <> < <= > >=` on integers and on text, `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM`, `BETWEEN`, `IN (list)` with NULL elements, `LIKE` with `%` and `_` |
+| time | `TIME '…'` literals from a fixed set (`00:00:00` and `24:00:00` among them), `± interval 'N minutes'` (wrapping modulo a day), `coalesce` |
+| boolean | literals, `= <> < <= > >=` on integers, text and times, `AND`/`OR`/`NOT`, `IS [NOT] NULL`, `IS [NOT] DISTINCT FROM` and `BETWEEN` (integers, times), `IN (list)` with NULL elements, `LIKE` with `%` and `_` |
 
 Semantics are PostgreSQL's:
 

@@ -309,6 +309,17 @@ FROM (VALUES (date '2024-01-15'), (date '2024-02-15')) AS v(d);`;
   make_date(2024, 2, 29)        AS built,
   'tomorrow'::date - 'today'    AS one_day;`;
 
+	const timeDemo = `SELECT
+  time '08:30' + interval '90 minutes'          AS later,
+  time '23:00' + interval '2 hours'             AS wraps,
+  time '17:45' - time '09:15'                   AS worked,
+  date '2024-01-15' + time '12:34:56'           AS stamp,
+  (timestamp '2024-01-15 22:05:30.25')::time(1) AS time_of_day,
+  EXTRACT(hour FROM time '24:00')               AS end_of_day_hour,
+  make_time(9, 5, 30.5)                         AS built;`;
+
+	const timeErrorDemo = `SELECT time with time zone '10:00+02';`;
+
 	const toCharDemo = `SELECT
   to_char(timestamp '2024-03-05 13:04:05', 'FMDay, FMDDth FMMonth YYYY HH12:MI AM') AS long_date,
   to_char(timestamp '2024-03-05 13:04:05', 'IYYY-"W"IW-ID')                          AS iso_week,
@@ -560,7 +571,7 @@ in such a column or cast to such a type is **rounded**, not truncated, exactly a
 including PostgreSQL's quirk that a half second rounds *up* after 2000-01-01 and *down* before it.
 The SQL-standard spellings `timestamp with time zone` (= `timestamptz`) and `timestamp without time
 zone` (= `timestamp`) work in every type position, with the precision before the zone words:
-`timestamp(3) with time zone`.
+`timestamp(3) with time zone`, including in a typed literal: `timestamp(3) with time zone '…'`.
 
 An `interval` may declare **fields** — `YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND`, or a range
 such as `YEAR TO MONTH`, `DAY TO SECOND`, `MINUTE TO SECOND` — and a precision, `interval(3)` or
@@ -1056,6 +1067,25 @@ prepared statement tracks the clock, and an index expression containing one is r
 than silently frozen. `make_date(year, month, day)` builds a date from parts:
 
 <LiveSql demo="dateClockDemo" query={dateClockDemo} rows={1} />
+
+### Times of day
+
+A `time` (also spelled `time without time zone`) is a time of day from `00:00:00` to `24:00:00`,
+stored as microseconds since midnight; `24:00:00` is a distinct end-of-day value that sorts last. It
+takes a precision like a timestamp, `time(0)` through `time(6)`. Adding or subtracting an interval
+wraps around midnight, subtracting two times gives an interval, and adding a `time` to a `date`
+gives a `timestamp`. Casting a `timestamp` or `timestamptz` to `time` keeps the time of day (the
+`timestamptz` in the session time zone). A `time` compares only with another `time`, and casts to
+and from other types must be written out, as everywhere in jed:
+
+<LiveSql demo="timeDemo" query={timeDemo} rows={1} />
+
+`localtime` and `localtimestamp` read the current statement time in the session time zone as a
+`time` and a `timestamp`; `localtime(0)`, `localtimestamp(3)` and `current_timestamp(2)` round it to
+a precision. jed does not implement `time with time zone` (`timetz`), which PostgreSQL itself
+discourages, so it and `current_time` raise `0A000`:
+
+<LiveSql demo="timeErrorDemo" query={timeErrorDemo} rows={1} />
 
 ### Formatting and parsing with templates
 

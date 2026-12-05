@@ -17,12 +17,26 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 65)
+## Version scope (`format_version` 66)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **66** — **`time`**, the time-of-day type ([../design/time.md](../design/time.md)).
+The *Stable type codes* gain **`24` = `time`**, legal wherever a scalar type code is persisted: a
+column, a composite field, an array element descriptor, and a domain's base (not a range element —
+there is no `time` range type). **Type code 24 is a `timestamp` (type code
+9) for every byte rule of this document** — the 8-byte `int-be-signflip` value body and key (an `i64`
+count of microseconds since midnight), the `u8 ts_precision` typmod slot (`0xFF` = none, `0 … 6` =
+`time(p)`), the fixed 8-byte leaf slot and base plus offsets (region kinds 1 and 6), primary-key
+elision from the leaf, GIN element terms and the statistics (interpolating, like `timestamp`) —
+wherever a rule below names `timestamp` or type code `9`, it applies to `24` identically. Only the
+**value range** differs: a decoded `time` outside `0 … 86 400 000 000` is `XX001`. A file with no
+`time` is byte-identical to v65 apart from the version byte and the meta CRC. The new `time_table`
+golden pins the shape and `malformed_time_value` the range check. Readers accept only the exact
+current version.
 
 `format_version` **65** — **GiST follow-ons** ([../design/gist.md §5.1](../design/gist.md)). No byte
 layout change. The `index_flags` bit1 `has_predicate` (and the v31/v32 dependency lists after it) is
@@ -1211,7 +1225,7 @@ after the checks, and retires column-flag bit0; **v56** drops the name, and move
 | &nbsp;&nbsp;`precision` | u16 — **only present when `type_code == 6` (decimal)**; `0` = unconstrained, else `1 … 1000` |
 | &nbsp;&nbsp;`scale` | i16 (two's complement; **v61**, a `u16 ≤ precision` before) — **only present when `type_code == 6` (decimal)**; `−1000 … 1000`, `0` when unconstrained |
 | &nbsp;&nbsp;`varchar_max_len` | u32 — **only present when `type_code == 4` (text)** (**new in v22**) **or `23` (bpchar)** (**v60**); `0` = unbounded (`text`/`varchar`/`string`; `bpchar`), `1 … 10485760` = the `varchar(n)` / `char(n)` length ([../design/types.md §15](../design/types.md), [../design/bpchar.md §8](../design/bpchar.md)) |
-| &nbsp;&nbsp;`ts_precision` | u8 — **only present when `type_code` is 9 or 10 (timestamp / timestamptz)** (**new in v43**); `0xFF` = none, `0 … 6` = `timestamp(p)` ([../design/timestamp.md §8](../design/timestamp.md)) |
+| &nbsp;&nbsp;`ts_precision` | u8 — **only present when `type_code` is 9 or 10 (timestamp / timestamptz)** (**new in v43**) **or 24 (time)** (**v66**); `0xFF` = none, `0 … 6` = `timestamp(p)` / `time(p)` ([../design/timestamp.md §8](../design/timestamp.md), [../design/time.md §4](../design/time.md)) |
 | &nbsp;&nbsp;`interval_fields` | u8 — **only present when `type_code == 11` (interval)** (**new in v43**); `0` = no qualifier, `1 … 13` = the [datetime_units.toml](../types/datetime_units.toml) qualifier code ([../design/interval.md §6.1](../design/interval.md)) |
 | &nbsp;&nbsp;`interval_precision` | u8 — **only present when `type_code == 11`** (**new in v43**), after `interval_fields`; `0xFF` = none, `0 … 6`; set only with no qualifier or one whose least field is `second` (else `XX001`) |
 | &nbsp;&nbsp;`default` | value-codec bytes — **only present when `flags` bit2 (`has_default`)**; written *after* the typmod |
@@ -1485,7 +1499,7 @@ Its body:
 | &nbsp;&nbsp;`precision` | u16 — **only when `field_type_code == 6` (decimal)**; `0` = unconstrained, else `1 … 1000` |
 | &nbsp;&nbsp;`scale` | i16 (**v61**) — **only when `field_type_code == 6` (decimal)**; as the column entry's |
 | &nbsp;&nbsp;`varchar_max_len` | u32 — **only when `field_type_code == 4` (text)** (**new in v22**) **or `23` (bpchar)** (**v60**); `0` = unbounded, `1 … 10485760` = the `varchar(n)` / `char(n)` length |
-| &nbsp;&nbsp;`ts_precision` | u8 — **only when `field_type_code` is 9 or 10** (**new in v43**); as the column entry's |
+| &nbsp;&nbsp;`ts_precision` | u8 — **only when `field_type_code` is 9 or 10** (**new in v43**) **or 24** (**v66**); as the column entry's |
 | &nbsp;&nbsp;`interval_fields`, `interval_precision` | u8, u8 — **only when `field_type_code == 11`** (**new in v43**); as the column entry's |
 
 Fields are emitted in **declaration order** (the order they appear in `CREATE TYPE`). A field
@@ -1683,6 +1697,7 @@ Independent of any in-memory enum discriminant (which may be reordered):
 | 19 | `jsonb` (a self-describing tagged-node tree body, **not** a fixed body; v19 — [../design/json.md §2](../design/json.md)) |
 | 21 | enum (a user-defined enum type — followed by `u16 name_len` + the type name, **not** a fixed body; v57 — [../design/enum.md](../design/enum.md)) |
 | 23 | `bpchar` (`char(n)` — a `text`-shaped body and typmod slot; every byte rule of `text` applies, only the key strips trailing spaces; v60 — [../design/bpchar.md](../design/bpchar.md)) |
+| 24 | `time` (a time of day — i64 microseconds since midnight, `0 … 86 400 000 000`; every byte rule of `timestamp` applies, including the `u8 ts_precision` typmod slot; v66 — [../design/time.md](../design/time.md)) |
 | 22 | domain (a user-defined domain — followed by `u16 name_len` + the domain's name; it adds no value body: a value is its base type's; v58 — [../design/domain.md](../design/domain.md)) |
 | 20 | `jsonpath` (**RESERVED, not yet landed** — a compiled-path type stored as normalized source text, a `text`-shaped body; [../design/jsonpath.md §1](../design/jsonpath.md)) |
 
@@ -2716,6 +2731,7 @@ the interior-node format and the split contract.
 | `default_expr_table.jed` | columns with an **expression** `DEFAULT` (v8) — the `default_is_expr` flag (bit3) + the expr-text after the typmod: a `uuid DEFAULT uuidv7()`, an `i32 DEFAULT 1 + 1`, beside a plain no-default column and a constant-default column (bit2) in the same catalog (empty table — the row eval is covered by the conformance corpus) |
 | `timestamp_table.jed` | a timestamp column — the 8-byte i64 branch; epoch, pre-1970, BC-era, `±infinity`, NULL |
 | `timestamptz_table.jed` | a timestamptz column — the same 8-byte branch under type code 10 |
+| `time_table.jed` | **v66** `time` (type code 24) — table `t(k time PRIMARY KEY, a time(3), tags time(2)[])` with midnight, `24:00:00` (the largest value, in the key and a typmod column), a fractional key, a NULL and an empty array; table `v(id, s span)` over the composite `span(starts time(0), ends time)` |
 | `interval_table.jed` | an interval column — the fixed 16-byte branch (i32 months ‖ i32 days ‖ i64 micros, big-endian); a positive multi-field value, a negative value, the zero interval, a months-only/`'1 mon'` value (vs a `'30 days'` value that is span-equal but byte-distinct), and a NULL (single leaf) |
 | `nopk_table.jed` | a no-PK table — the stored synthetic `i64` rowid key |
 | `composite_pk_table.jed` | a **composite PRIMARY KEY** (`i32` ‖ `i16`) — the concatenated key encoding (encoding.md §2.3) + the v5 `pk_ordinal` list; negative first component and tie-breaking second |

@@ -56,7 +56,8 @@ usable as a `PRIMARY KEY`** (its fixed-width key encoding is exercised, lifting 
 the other non-integer types still defer). The temporal types
 (`timestamp`/`timestamptz`/`interval`) and the binary floats (`f32`/`f64`) have since
 landed, each with its own design doc ([timestamp.md](timestamp.md), [interval.md](interval.md),
-[float.md](float.md)); `boolean`, `timestamp`, `timestamptz`, `date`, the variable-width
+[float.md](float.md)), and so has the time of day `time` ([time.md](time.md)); `boolean`,
+`timestamp`, `timestamptz`, `date`, `time`, the variable-width
 `text`/`bytea` (the `…-terminated-escape` key encoding, encoding.md §2.4/§2.6) and `decimal`
 (the `decimal-order-preserving` encoding, encoding.md §2.5), and `interval` (the
 `interval-span-i128` 16-byte span encoding, encoding.md §2.10) join `uuid` as non-integer
@@ -237,7 +238,8 @@ listed).
   cast node's `operator_eval`, trapping
   `22P02` / `22003` **per row**. The runtime `text → uuid` cast also landed (the uuid cast slice,
   §14: `uuid_in` at eval), and so did `text → date` (the literal's `parse_date` per row,
-  `22007`/`22008` — STABLE and un-indexable, [date.md](date.md) §6). The remaining
+  `22007`/`22008` — STABLE and un-indexable, [date.md](date.md) §6), and `text → time` (the
+  literal's `parse_time`, the same codes and volatility — [time.md](time.md) §7). The remaining
   **string-native** scalars have landed too, each running its literal's parser per row: `timestamp`
   (an offset validated then ignored), `interval` (the [interval.md](interval.md) §3 subset), and
   `bytea` (the §13 `\x` hex input, `22P02`), with `22007` malformed / `22008` out of range for the
@@ -257,7 +259,7 @@ listed).
   that type shows: integers and decimals in base 10 (decimal keeps its display scale), `true` /
   `false` (PostgreSQL's `bool → text` cast, not `boolout`'s `t`/`f`), floats via each core's
   shortest round-trip formatter, `bytea` as `\x` hex, `uuid` canonical lowercase, `timestamp` /
-  `date` / `interval` in the ISO / `postgres` styles, `json` verbatim, `jsonb` / `jsonpath`
+  `date` / `time` / `interval` in the ISO / `postgres` styles, `json` verbatim, `jsonb` / `jsonpath`
   canonical. The one context-dependent render is **`timestamptz`, which renders in the session
   zone** with PostgreSQL's offset spelling (`+HH`, `+HH:MM`, `+HH:MM:SS` for a local-mean-time
   offset — [timezones.md](timezones.md) §9.5); that cast charges one `timezone` unit per finite
@@ -274,7 +276,7 @@ listed).
 - **Strictness is preserved.** The string→number/bool coercion fires only when the type is
   **named** (a literal or CAST). A **bare** string in a numeric context does **not** silently
   become a number: `WHERE int_col = '42'` is `42804` (§4), and a bare string adapts *only* to the
-  string-native types (bytea/uuid/date/timestamp/timestamptz/interval/json/jsonb/jsonpath, where the
+  string-native types (bytea/uuid/date/time/timestamp/timestamptz/interval/json/jsonb/jsonpath, where the
   string is the only literal form) and to the array and range containers — never to
   int/decimal/boolean. Beside an array or range operand — a comparison, `IN`, `BETWEEN`, the
   containment/overlap/positional operators, array `||`, range `+`/`*`/`-` — the literal takes that

@@ -725,6 +725,12 @@ parameters (PG's exact `year`/`month`/`day`), none defaulted, the same shared re
 window traps `22008`. Built on the same `days_from_civil` core as the date literal
 ([date.md §6](date.md)); `immutable` — legal in an index expression.
 
+**`make_time` (landed).** The time-of-day constructor takes PostgreSQL's named `hour`/`min`
+(integers) and `sec` (`f64`), none defaulted, through the same shared resolver. `sec` folds to
+microseconds exactly as `make_timestamp`'s does; an hour outside `0 … 24`, a minute outside `0 … 59`,
+a second outside `0 … 60`, or a total past `24:00:00` traps `22008` ([time.md §8](time.md));
+`immutable`.
+
 **Hand-resolved named functions — the jsonb path mutators.** `jsonb_set`, `jsonb_set_lax`, and
 `jsonb_insert` have no catalog row (their `text[]` path and adapting literals are outside the family
 mold, [json-sql-functions.md §2](json-sql-functions.md)), and `jsonb_set_lax`'s
@@ -800,8 +806,9 @@ differs), so they are NOT oracle-imported; the corpus pins them under an injecte
 - **`current_timestamp`** — the SQL-standard **bare keyword** (no parens), reserved like the
   `true`/`false`/`null` value literals. Pure **parser sugar**: it desugars to a `now()` call node, so
   resolution / execution / cost / volatility / the default `now` column label are all shared. (No
-  catalog entry, resolver branch, or executor path of its own. The precision-typmod form
-  `current_timestamp(p)` is deferred — a `(` after it falls through to ordinary resolution, 42883.)
+  catalog entry, resolver branch, or executor path of its own.) The precision form
+  `current_timestamp(p)` desugars to `CAST(now() AS timestamptz(p))` — the cast's rounding, with
+  its default label `current_timestamp`, as PostgreSQL's.
 - **`clock_timestamp()`** — **VOLATILE**. Reads the seam on **every** call (`StmtRng.clock_now_micros`,
   a fresh read that does *not* touch the statement-clock cache), so it may advance within a statement.
   The reads follow expression-evaluation order. Tested with an injected **advancing** clock
@@ -814,10 +821,18 @@ differs), so they are NOT oracle-imported; the corpus pins them under an injecte
   (`current_date()`, default label `current_date`), so the explicit call spelling also resolves —
   where PG rejects it as a syntax error (a documented jed-lenient divergence). Un-indexable
   (`42P17`), like every clock reader.
+- **`localtimestamp`** / **`localtime`** — the SQL-standard bare keywords returning the statement clock
+  read in the **session zone** as a **`timestamp`** / **`time`** ([time.md §8](time.md)). Like
+  `current_date` each desugars to its own catalog function (`localtimestamp()` / `localtime()`, the
+  explicit call spellings also resolving), **STABLE**, sharing `now()`'s once-per-statement clock
+  read plus one `timezone` unit. The precision forms `localtimestamp(p)` / `localtime(p)` are a cast to
+  `timestamp(p)` / `time(p)` around the call. `current_time` (any form) is `0A000`: it returns the
+  unsupported `time with time zone`.
 
 Each charges the uniform one `operator_eval` per call (independent of the clock value; the
 session-zone decomposers add their `timezone` unit). The clock reads are class-**B**
-determinism-ledger entries (`now-clock`, `clock-timestamp-clock`, `date-clock-literal`).
+determinism-ledger entries (`now-clock`, `clock-timestamp-clock`, `date-clock-literal`); the
+session-zone readers `current_date` / `localtimestamp` / `localtime` read the same statement clock.
 
 ## 13. Purity — the built-in surface is safe for untrusted queries
 
