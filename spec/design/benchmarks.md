@@ -2370,6 +2370,37 @@ TS, 12–13 µs in PostgreSQL (each `INSERT` is a socket round trip) and 15 µs 
 jed's batched-insert path ahead of both reference engines. SQLite pays its two journal fsyncs
 whatever the batch size.
 
+### The `time` type (format_version 66)
+
+Three lanes cover the new type ([time.md](time.md)) over `time_slots`, 100k rows whose `time`
+primary key steps 800 ms through the day:
+
+- `time_pk_lookup` — a `k = TIME '…'` point lookup;
+- `time_range_scan` — a 4500-row `BETWEEN` key range, counted;
+- `time_order_by_limit` — top-100 by an unindexed `time` column, rendered as text (the checksum
+  hashes integers and text only, §6).
+
+Measured on a 24-core Linux machine at `a368fab96`, jed only, one run each; p50 per query. The
+checksums agree across the cores. PostgreSQL was not run for these lanes yet.
+
+| lane | Go | Rust | TS |
+|---|---|---|---|
+| `time_pk_lookup` | 1.34 µs | 1.80 µs | 8.8 µs |
+| `time_range_scan` | 359 µs | 379 µs | 1.61 ms |
+| `time_order_by_limit` | 3.19 ms | 2.64 ms | 14.6 ms |
+| `date_fold_pk` (for scale) | 1.29 µs | 1.86 µs | 9.7 µs |
+
+**Regression check.** The change adds `time` arms to type switches across the cores, and Go's
+base-plus-offsets read now returns an error so it can range-check a decoded time. Nine
+existing lanes were compared with alternating runs: base (`1683e4128`), after, three times
+each per core, then four more alternating runs of the two lanes whose first gaps did not
+overlap. Those lanes were `date_fold_pk`, `interval_set_pk`, `constant_folding_scan`,
+`hash_join_equijoin`, `decimal_order_by_limit`, `where_pushdown_join`,
+`statistics_uniform_after`, `order_only_index_limit` and `point_lookup_pk_miss`. Every median
+moved by less than the same-kind spread. Rust `hash_join_equijoin` was +1.1% and TS
+`constant_folding_scan` +2.6% on the re-runs, against TS run-to-run swings of 7.5–9.3 ms. No
+regression was found.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
