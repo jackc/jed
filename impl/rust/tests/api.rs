@@ -85,6 +85,30 @@ fn create_over_existing_file_is_58p02() {
     );
 }
 
+/// An invalid page size is 0A000 for an in-memory create too, not a panic (api.md §2.1): the
+/// in-memory image is built at the page size, so `create` checks it before choosing a backing.
+#[test]
+fn in_memory_create_rejects_invalid_page_size() {
+    for (page_size, cause) in [
+        (1000, "power of two"),
+        (128, "too small"),
+        (131072, "too large"),
+    ] {
+        let err = Database::create(CreateOptions {
+            page_size,
+            ..Default::default()
+        })
+        .err()
+        .unwrap_or_else(|| panic!("page size {page_size} was accepted"));
+        assert_eq!(err.code(), "0A000", "page size {page_size}");
+        assert!(
+            err.message.contains(cause),
+            "page size {page_size}: {}",
+            err.message
+        );
+    }
+}
+
 #[test]
 fn create_with_custom_page_size_round_trips() {
     let path = tmp("page256.jed");

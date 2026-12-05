@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { close, create, EngineError, execute, loadEngine, open } from "../src/tooling.ts";
-import { residentLeaves } from "../src/file.ts";
+import { createDatabase, residentLeaves } from "../src/file.ts";
 import type { Engine } from "../src/executor.ts";
 import type { Value } from "../src/lib.ts";
 
@@ -187,6 +187,31 @@ test("page-size hardening: load rejects an oversized page_size", () => {
     if (e instanceof EngineError) code = e.code();
   }
   assert.equal(code, "XX001", "an out-of-range page size is data_corrupted");
+});
+
+// An invalid page size is 0A000 for an in-memory createDatabase too (api.md §2.1): the in-memory
+// image is built at the page size, so createDatabase checks it before choosing a backing. A
+// non-integer is not a power of two (it used to reach the image builder and read back as XX001).
+test("in-memory createDatabase rejects an invalid page size", () => {
+  for (const [pageSize, cause] of [
+    [1000, "power of two"],
+    [128, "too small"],
+    [131072, "too large"],
+    [256.5, "power of two"],
+  ] as const) {
+    let code = "";
+    let message = "";
+    try {
+      createDatabase({ pageSize }).close();
+    } catch (e) {
+      if (e instanceof EngineError) {
+        code = e.code();
+        message = e.message;
+      }
+    }
+    assert.equal(code, "0A000", `page size ${pageSize}`);
+    assert.ok(message.includes(cause), `page size ${pageSize}: ${message}`);
+  }
 });
 
 // Page-size hardening (format.md *Page model*): a page size in range but not a power of two is

@@ -42,6 +42,7 @@ import {
 import {
   adoptHeldCodecSteps,
   adoptImageCatalogSteps,
+  checkPageSize,
   heldKeyStaleSteps,
   loadEnginePagedSteps,
   toImage,
@@ -793,6 +794,8 @@ function removeQuietly(path: string): void {
 // create constructor for both backings; the in-memory-specific constructors are removed.
 export function createDatabase(opts: CreateOptions = {}): Database {
   const pageSize = opts.pageSize || DEFAULT_PAGE_SIZE;
+  // Checked before either backing: the in-memory image is built at this size too.
+  checkPageSize(pageSize, false);
   const maxStorageBytes = opts.maxStorageBytes ?? 0n;
   if (opts.path === undefined && opts.credential !== undefined) {
     // Nothing is at rest in an in-memory database (spec/design/encryption.md §5).

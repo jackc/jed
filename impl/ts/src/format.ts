@@ -297,6 +297,23 @@ function pageSizeValid(ps: number): boolean {
   return ps !== 0 && (ps & (ps - 1)) === 0 && ps >= MIN_PAGE_SIZE && ps <= MAX_PAGE_SIZE;
 }
 
+// checkPageSize is the 0A000 check on a page size an image is built at: a power of two in
+// [MIN_PAGE_SIZE, MAX_PAGE_SIZE] (format.md *Page model*), and at least ENCRYPTED_MIN_PAGE_SIZE when
+// the image is encrypted. createDatabase runs it before choosing a backing, so an in-memory database
+// refuses the same sizes a file does (api.md §2.1). A non-integer is not a power of two (Go and Rust
+// take an unsigned integer, so only TS can be handed one).
+export function checkPageSize(ps: number, encrypted: boolean): void {
+  if (ps < MIN_PAGE_SIZE || (encrypted && ps < ENCRYPTED_MIN_PAGE_SIZE)) {
+    throw engineError("feature_not_supported", "page size too small for the format");
+  }
+  if (ps > MAX_PAGE_SIZE) {
+    throw engineError("feature_not_supported", "page size too large for the format");
+  }
+  if (!Number.isInteger(ps) || (ps & (ps - 1)) !== 0) {
+    throw engineError("feature_not_supported", "page size must be a power of two");
+  }
+}
+
 const UTF8 = new TextEncoder();
 // ignoreBOM keeps a leading U+FEFF: in a stored value it is an ordinary code point, never a byte-order
 // mark (the TextDecoder default would silently drop it).
@@ -6093,15 +6110,7 @@ export function writeImage(
   codec: PageCodec | null = null,
 ): number {
   const ps = pageSize;
-  if (ps < MIN_PAGE_SIZE || (codec !== null && ps < ENCRYPTED_MIN_PAGE_SIZE)) {
-    throw engineError("feature_not_supported", "page size too small for the format");
-  }
-  if (ps > MAX_PAGE_SIZE) {
-    throw engineError("feature_not_supported", "page size too large for the format");
-  }
-  if ((ps & (ps - 1)) !== 0) {
-    throw engineError("feature_not_supported", "page size must be a power of two");
-  }
+  checkPageSize(ps, codec !== null);
   const seal = new Sealer(ps, codec).stamped(txid);
   const cap = seal.cap;
   // Every check that can refuse the image runs before the first page is sealed.

@@ -4295,6 +4295,8 @@ impl Database {
         } else {
             opts.page_size
         };
+        // Checked before either backing: the in-memory image is built at this size too.
+        crate::format::check_page_size(page_size as usize, false)?;
         // The handle's environment (environment.md), shared into every minted session. Captured
         // before the `opts.path` move below.
         let env = opts.environment.clone();

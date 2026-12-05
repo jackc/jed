@@ -543,6 +543,32 @@ const MAX_PAGE_SIZE: usize = 65536;
 pub(crate) fn page_size_valid(ps: usize) -> bool {
     ps.is_power_of_two() && (MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(&ps)
 }
+
+/// The `0A000` check on a page size an image is built at: a power of two in
+/// `[MIN_PAGE_SIZE, MAX_PAGE_SIZE]` (format.md *Page model*), and at least the encrypted minimum
+/// when the image is encrypted. [`crate::Database::create`] runs it before choosing a backing, so
+/// an in-memory database refuses the same sizes a file does (api.md §2.1).
+pub(crate) fn check_page_size(ps: usize, encrypted: bool) -> Result<()> {
+    if ps < MIN_PAGE_SIZE || (encrypted && ps < crate::crypto::MIN_PAGE_SIZE) {
+        return Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            "page size too small for the format",
+        ));
+    }
+    if ps > MAX_PAGE_SIZE {
+        return Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            "page size too large for the format",
+        ));
+    }
+    if !ps.is_power_of_two() {
+        return Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            "page size must be a power of two",
+        ));
+    }
+    Ok(())
+}
 // `page_type` 1 was the catalog chain's page through v55; v56 retires it (the catalog is a tree).
 /// `page_type` for a B-tree leaf node.
 const PAGE_LEAF: u8 = 2;
@@ -2184,24 +2210,7 @@ impl Snapshot {
         sink: &mut dyn FnMut(u32, &[u8]) -> Result<()>,
     ) -> Result<u32> {
         let ps = page_size as usize;
-        if ps < MIN_PAGE_SIZE || (codec.is_some() && ps < crate::crypto::MIN_PAGE_SIZE) {
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                "page size too small for the format",
-            ));
-        }
-        if ps > MAX_PAGE_SIZE {
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                "page size too large for the format",
-            ));
-        }
-        if !ps.is_power_of_two() {
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                "page size must be a power of two",
-            ));
-        }
+        check_page_size(ps, codec.is_some())?;
         let seal = Sealer {
             ps,
             cap: Cap::of(page_size, codec.is_some()),

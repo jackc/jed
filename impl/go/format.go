@@ -1061,6 +1061,23 @@ func (s *snapshot) toImageSealed(pageSize uint32, txid uint64, codec *pageCodec)
 	return image, nil
 }
 
+// checkPageSize is the 0A000 check on a page size an image is built at: a power of two in
+// [minPageSize, maxPageSize] (format.md *Page model*), and at least minEncryptedPageSize when the
+// image is encrypted. Create runs it before choosing a backing, so an in-memory database refuses
+// the same sizes a file does (api.md §2.1).
+func checkPageSize(ps int, encrypted bool) error {
+	if ps < minPageSize || (encrypted && ps < minEncryptedPageSize) {
+		return newError(FeatureNotSupported, "page size too small for the format")
+	}
+	if ps > maxPageSize {
+		return newError(FeatureNotSupported, "page size too large for the format")
+	}
+	if ps&(ps-1) != 0 {
+		return newError(FeatureNotSupported, "page size must be a power of two")
+	}
+	return nil
+}
+
 // writeImage streams this snapshot's from-scratch image (the bytes ToImage returns) to sink one full
 // page at a time, as (page index, page bytes), and returns the image's page count. Pages arrive in no
 // particular index order; both meta slots arrive last. The sink sees each page exactly once, so a
@@ -1070,14 +1087,8 @@ func (s *snapshot) toImageSealed(pageSize uint32, txid uint64, codec *pageCodec)
 // 2 and 3, body pages from 4, sealed in seal order (§7).
 func (s *snapshot) writeImage(pageSize uint32, txid uint64, codec *pageCodec, sink func(index uint32, page []byte) error) (uint32, error) {
 	ps := int(pageSize)
-	if ps < minPageSize || (codec != nil && ps < minEncryptedPageSize) {
-		return 0, newError(FeatureNotSupported, "page size too small for the format")
-	}
-	if ps > maxPageSize {
-		return 0, newError(FeatureNotSupported, "page size too large for the format")
-	}
-	if ps&(ps-1) != 0 {
-		return 0, newError(FeatureNotSupported, "page size must be a power of two")
+	if err := checkPageSize(ps, codec != nil); err != nil {
+		return 0, err
 	}
 	seal := sealer{ps: ps, cap: capOf(pageSize, codec != nil), codec: codec}.stamped(txid)
 	pcap := seal.cap

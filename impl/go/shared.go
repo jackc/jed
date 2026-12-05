@@ -1940,6 +1940,10 @@ func Create(opts CreateOptions) (*Database, error) {
 	if pageSize == 0 {
 		pageSize = DefaultPageSize
 	}
+	// Checked before either backing: the in-memory image is built at this size too.
+	if err := checkPageSize(int(pageSize), false); err != nil {
+		return nil, err
+	}
 	env := opts.Environment
 	if env == nil {
 		env = NewEnvironment()

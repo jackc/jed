@@ -290,6 +290,27 @@ func TestRejectsNonPowerOfTwoPageSize(t *testing.T) {
 	}
 }
 
+// TestInMemoryCreateRejectsInvalidPageSize: an invalid page size is 0A000 for an in-memory Create
+// too, not a panic (api.md §2.1) — the in-memory image is built at the page size, so Create checks
+// it before choosing a backing.
+func TestInMemoryCreateRejectsInvalidPageSize(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		pageSize uint32
+		cause    string
+	}{{1000, "power of two"}, {128, "too small"}, {131072, "too large"}} {
+		db, err := Create(CreateOptions{PageSize: tc.pageSize})
+		if db != nil {
+			db.Close()
+			t.Fatalf("page size %d was accepted", tc.pageSize)
+		}
+		ee, ok := err.(*EngineError)
+		if !ok || ee.Code() != "0A000" || !strings.Contains(ee.Message, tc.cause) {
+			t.Fatalf("page size %d: want 0A000 naming %q, got %v", tc.pageSize, tc.cause, err)
+		}
+	}
+}
+
 // TestRejectsPageSizeBelowFloor exercises the new 256 floor (format.md *Page model*): 128 — a power
 // of two but below minPageSize — is rejected on Create.
 func TestRejectsPageSizeBelowFloor(t *testing.T) {
