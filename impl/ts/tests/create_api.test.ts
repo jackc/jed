@@ -231,3 +231,17 @@ test("async createDatabase and createMemoryDatabase follow the same rules", asyn
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// cacheBytes 0 is the default budget, never a one-leaf cache (api.md §2.1): the options-0-is-default
+// rule workMem follows, uniform across cores.
+test("cacheBytes 0 selects the default buffer-pool budget on create and open", () => {
+  withDir((dir) => {
+    const path = join(dir, "cache0.jed");
+    const created = createDatabase(path, { cacheBytes: 0, locking: "none", skipFsync: true });
+    assert.equal(pool(created).capacity(), DEFAULT_CACHE_BYTES);
+    created.close();
+    const opened = openDatabase(path, { cacheBytes: 0, locking: "none", skipFsync: true });
+    assert.equal(pool(opened).capacity(), DEFAULT_CACHE_BYTES);
+    opened.close();
+  });
+});

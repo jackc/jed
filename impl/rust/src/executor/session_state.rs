@@ -27,10 +27,13 @@ pub struct SessionOptions {
     pub max_sql_length: usize,
     /// Cross-process writer-gate deadline in milliseconds (`0` = wait without a deadline).
     pub lock_timeout_ms: u64,
-    /// Work-memory budget in bytes; `0` ⇒ **the default** (256 MiB), same as unset (unlike its
-    /// `max_cost`/`lifetime_max_cost` siblings, whose default genuinely is `0` ⇒ unlimited). An
+    /// Work-memory budget in bytes; `0` ⇒ **the default**, same as unset (unlike its
+    /// `max_cost`/`lifetime_max_cost` siblings, whose default genuinely is `0` ⇒ unlimited). For a
+    /// session minted by [`Database::session`](crate::Database::session) the default is the handle's
+    /// [`OpenOptions::work_mem`](crate::OpenOptions::work_mem) (api.md §2.1, session.md §8); with no
+    /// handle setting it is [`DEFAULT_WORK_MEM`] (256 MiB). An
     /// unbounded/never-spill budget is a runtime-only mode via [`set_work_mem`](SessionState::set_work_mem)`(0)`,
-    /// never a bare-options value. Default [`DEFAULT_WORK_MEM`].
+    /// never a bare-options value. Default `0` (unset ⇒ the handle's budget).
     pub work_mem: usize,
     /// The table-privilege set granted to **every** table — the `GRANT … ON ALL TABLES` default
     /// (spec/design/session.md §5.3). Default: all four (`SELECT`/`INSERT`/`UPDATE`/`DELETE`), so a
@@ -76,7 +79,8 @@ impl Default for SessionOptions {
             lifetime_max_cost: 0,
             max_sql_length: DEFAULT_MAX_SQL_LENGTH,
             lock_timeout_ms: 0,
-            work_mem: crate::spill::DEFAULT_WORK_MEM,
+            // `0` = unset: the minting handle's budget (api.md §2.1), else DEFAULT_WORK_MEM.
+            work_mem: 0,
             default_privileges: PrivilegeSet::ALL_TABLE,
             allow_ddl: true,
             allow_temp_ddl: None,

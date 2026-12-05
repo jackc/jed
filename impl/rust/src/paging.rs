@@ -30,10 +30,16 @@ use crate::pmap::Node;
 /// The pool charges each resident leaf what it holds against it ([`crate::bufferpool::Weigh`]).
 pub(crate) const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
-/// The buffer pool's byte budget for a `cache_bytes` setting: the setting itself, at least 1 (pager.md
-/// §3). The pool keeps one leaf resident whatever the budget — the minimum to walk a root→leaf path.
+/// The buffer pool's byte budget for a `cache_bytes` setting: the setting itself, with `0` selecting
+/// [`DEFAULT_CACHE_BYTES`] (api.md §2.1: an option's zero value is the default, never a one-leaf
+/// cache). The pool keeps one leaf resident whatever the budget — the minimum to walk a root→leaf
+/// path (pager.md §3).
 pub(crate) fn cache_budget(cache_bytes: usize) -> usize {
-    cache_bytes.max(1)
+    if cache_bytes == 0 {
+        DEFAULT_CACHE_BYTES
+    } else {
+        cache_bytes
+    }
 }
 
 /// One database's pager + leaf buffer pool, shared (`Arc`) by all its stores and snapshots.

@@ -132,7 +132,8 @@ database too (bplus-reshape.md B3 — its pool is pinned/unbounded, so the gauge
 faulted set). An in-memory database ignores the
 budget (it is fully resident, nothing to page). Same shape across cores (Rust `OpenOptions {
 cache_bytes }` / Go `OpenOptions { CacheBytes }` / TS `{ cacheBytes }`); the bare `open(path)` form uses
-the default.
+the default. As with `work_mem` (below), an option value of **`0` means the default**, never a
+one-leaf cache: a zero value must not silently cripple the pool. Uniform across cores.
 
 **Read-only open — a handle setting.** `open`'s `opts.read_only` (Rust `OpenOptions {
 read_only }` / Go `OpenOptions { ReadOnly }` / TS `{ readOnly }`; default off) opens the file
@@ -215,7 +216,10 @@ metadata beyond the threshold; it is not a total heap cap. It is PostgreSQL's
 `work_mem`, stated in the same unit (**bytes**), and like
 `cache_bytes` / `max_cost` it is a **handle** setting (not stored in the file) that **never changes
 what a query observes** — results and cost are invariant to it (spill.md §6), it only changes *when*
-an operator spills. `db.set_work_mem(bytes)` / `SetWorkMem` / `setWorkMem` sets it on an open handle
+an operator spills. The handle's value is the **default of every session minted from it** (session.md §8): a session
+whose own `work_mem` option is unset or `0` starts from the handle's budget, an explicit session
+value wins, and the per-call sessions behind the bare `Database` conveniences use the handle's
+budget. `db.set_work_mem(bytes)` / `SetWorkMem` / `setWorkMem` sets it on an open handle
 (mirroring `set_max_cost`), where **`0` means unlimited** (never spill). As an **`open` / `session`
 option**, however, `work_mem = 0` (or unset) means **the default** (256 MiB), *not* unlimited — the
 zero value stays a safe finite budget so a bare options struct never silently disables spill; the

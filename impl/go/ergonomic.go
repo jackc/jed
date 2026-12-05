@@ -142,7 +142,7 @@ func ergoExec(ctx context.Context, eng *engine, args []any, raw func([]Value) (*
 // [Rows.Err]. If ctx is canceled before or during execution, the statement fails with SQLSTATE
 // 57014 and the error wraps ctx.Err().
 func (db *Database) Query(ctx context.Context, sql string, args ...any) (*Rows, error) {
-	s := db.sessionWithState(newSession(db.core.env))
+	s := db.sessionWithState(db.core.newSession())
 	defer s.Close()
 	return ergoQuery(ctx, s.engine, args, func(p []Value) (*Rows, error) { return s.queryValues(sql, p) })
 }
@@ -151,7 +151,7 @@ func (db *Database) Query(ctx context.Context, sql string, args ...any) (*Rows, 
 // [Database.Query]. A query run through Exec is valid; its rows are read and discarded. If ctx is
 // canceled before or during execution, the statement fails with SQLSTATE 57014.
 func (db *Database) Exec(ctx context.Context, sql string, args ...any) (Result, error) {
-	s := db.sessionWithState(newSession(db.core.env))
+	s := db.sessionWithState(db.core.newSession())
 	defer s.Close()
 	return ergoExec(ctx, s.engine, args, func(p []Value) (*Rows, error) { return s.queryValues(sql, p) })
 }
@@ -194,7 +194,7 @@ func (tx *Transaction) QueryRow(ctx context.Context, sql string, args ...any) *R
 // QueryPrepared runs stmt in a new autocommit session and returns its rows, as [Database.Query]
 // does for SQL text.
 func (db *Database) QueryPrepared(ctx context.Context, stmt *PreparedStatement, args ...any) (*Rows, error) {
-	s := db.sessionWithState(newSession(db.core.env))
+	s := db.sessionWithState(db.core.newSession())
 	defer s.Close()
 	return ergoQuery(ctx, s.engine, args, func(p []Value) (*Rows, error) { return s.queryStmt(stmt.ast, p, &stmt.sc, &stmt.ic) })
 }
@@ -202,7 +202,7 @@ func (db *Database) QueryPrepared(ctx context.Context, stmt *PreparedStatement, 
 // ExecPrepared runs stmt in a new autocommit session and returns its command tag, as
 // [Database.Exec] does for SQL text.
 func (db *Database) ExecPrepared(ctx context.Context, stmt *PreparedStatement, args ...any) (Result, error) {
-	s := db.sessionWithState(newSession(db.core.env))
+	s := db.sessionWithState(db.core.newSession())
 	defer s.Close()
 	return ergoExec(ctx, s.engine, args, func(p []Value) (*Rows, error) { return s.queryStmt(stmt.ast, p, &stmt.sc, &stmt.ic) })
 }

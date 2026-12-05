@@ -59,7 +59,8 @@ import {
 } from "./opfsrewrite.ts";
 
 // DatabaseOptions / OpenOptions mirror file.ts (spec/design/api.md §2/§2.1): create-time pageSize is
-// fixed into the file's meta; open-time cacheBytes / readOnly / workMem are handle settings.
+// fixed into the file's meta; open-time cacheBytes / readOnly / workMem are handle settings (workMem is
+// the default of every session minted from the handle; 0 or unset ⇒ DEFAULT_WORK_MEM).
 // environment is the handle's Environment (spec/design/environment.md); absent ⇒ a fresh empty one.
 // synchronous is the durability mode (file.ts Synchronous, spec/design/transactions.md §9): "off"
 // batches the barrier (spec/design/validated-cow.md §4). Default "on"; a handle setting. flushIntervalMs
@@ -165,7 +166,7 @@ export function* createOpfsWithHandleSteps(
   // header just written.
   db.paging = new SharedPaging(
     Pager.fromStore(store),
-    cacheBudget(opts.cacheBytes ?? DEFAULT_CACHE_BYTES),
+    cacheBudget(opts.cacheBytes || DEFAULT_CACHE_BYTES),
     codec,
   );
   // Tables built in this session bind this pager at creation (Snapshot.storePaging), so their
@@ -207,7 +208,7 @@ export function* openOpfsWithHandleSteps(
   transform: PageTransform | null = null,
   journal: OpfsJournal | null = null,
 ): Steps<Engine> {
-  const cacheBytes = opts.cacheBytes ?? DEFAULT_CACHE_BYTES;
+  const cacheBytes = opts.cacheBytes || DEFAULT_CACHE_BYTES;
   // Even a read-only open finishes a committed replace: the database's bytes may be a partial copy.
   if (journal !== null) yield* recoverJournalSteps(handle, journal);
   const readOnly = opts.readOnly ?? false;

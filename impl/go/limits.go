@@ -155,10 +155,10 @@ func (s *Session) SetMaxSQLLength(bytes int) error {
 func (s *Session) WorkMem() int { return int(reportLimit(int64(s.workMemRaw()), 0)) }
 
 // SetWorkMem sets the memory, in bytes, a blocking operator holds before it spills to scratch
-// storage. It never changes a query's results or cost. 0 restores the default (256 MiB);
-// Unlimited never spills.
+// storage. It never changes a query's results or cost. 0 restores the handle's default
+// (OpenOptions.WorkMem, 256 MiB unless set); Unlimited never spills.
 func (s *Session) SetWorkMem(bytes int) error {
-	n, err := hostLimitInt("WorkMem", bytes, defaultWorkMem, 0)
+	n, err := hostLimitInt("WorkMem", bytes, int64(s.core.workMem), 0)
 	if err == nil {
 		s.setWorkMemRaw(n)
 	}

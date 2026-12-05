@@ -63,7 +63,8 @@ Two scope refinements, both mirroring the buffer pool ([pager.md](pager.md) §1)
   `OpenOptions { WorkMem }` / TS `{ workMem }`), default `DEFAULT_WORK_MEM`. As an **option**,
   `work_mem = 0` (or unset) means **the default** budget, *not* unlimited — the zero value stays a
   safe finite budget; the unbounded/never-spill mode is reached only via the setter below (uniform
-  across cores, api.md §2.1).
+  across cores, api.md §2.1). It is the handle's budget, and the default of every session minted
+  from the handle; a session's own `work_mem` option overrides it.
 - `db.set_work_mem(bytes)` / `SetWorkMem` / `setWorkMem` sets it on an open handle (the test hook,
   and the runtime knob), mirroring `set_max_cost`. Here `0` means **unlimited** (never spill — the
   whole operator stays resident, the pre-spill behavior).

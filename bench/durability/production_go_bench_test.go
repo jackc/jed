@@ -116,7 +116,7 @@ func BenchmarkProductionRelaxedCommit(b *testing.B) {
 					b.Fatalf("reopen rows=%d", len(out.Rows))
 				}
 				for i, row := range out.Rows {
-					if row[0].Int != int64(i) || row[1].Int != counts[i] {
+					if row[0].num != int64(i) || row[1].num != counts[i] {
 						b.Fatalf("row%d=%v expectedcount%d", i, row, counts[i])
 					}
 				}
@@ -189,7 +189,7 @@ func BenchmarkProductionDurableCommit(b *testing.B) {
 				b.Fatalf("reopen rows=%d", len(out.Rows))
 			}
 			for i, row := range out.Rows {
-				if row[0].Int != int64(i) || row[1].Int != counts[i] {
+				if row[0].num != int64(i) || row[1].num != counts[i] {
 					b.Fatalf("row%d=%v expectedcount%d", i, row, counts[i])
 				}
 			}

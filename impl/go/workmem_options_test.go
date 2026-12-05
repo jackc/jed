@@ -60,3 +60,87 @@ func TestOpenOptionsWorkMemZeroIsDefaultBudget(t *testing.T) {
 		t.Fatalf("SetWorkMem(0): runtime workMem = %d, want 0 (unlimited)", got)
 	}
 }
+
+// TestHandleWorkMemReachesSessions: OpenOptions.WorkMem is the handle's default (api.md §2.1), so a
+// session minted with SessionOptions.WorkMem unset starts from it, an explicit session value wins,
+// and SetWorkMem(0) returns to the handle's value — for Open and Create alike. It once reached only
+// the engine that opened the file, so every Database session reported 256 MiB.
+func TestHandleWorkMemReachesSessions(t *testing.T) {
+	t.Parallel()
+	const handle, explicit = 1 << 20, 2 << 20
+	path := filepath.Join(t.TempDir(), "handle_wm.jed")
+	created, err := Create(path, CreateOptions{Open: OpenOptions{SkipFsync: true, Locking: LockingNone, WorkMem: handle}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := func() *Database {
+		if err := created.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err := Open(path, OpenOptions{SkipFsync: true, Locking: LockingNone, WorkMem: handle})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	for _, tc := range []struct {
+		name string
+		db   func() *Database
+	}{{"create", func() *Database { return created }}, {"open", opened}} {
+		db := tc.db()
+		s, err := db.Session(SessionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := s.WorkMem(); got != handle {
+			t.Fatalf("%s: unset session WorkMem = %d, want the handle's %d", tc.name, got, handle)
+		}
+		if err := s.SetWorkMem(explicit); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetWorkMem(0); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.WorkMem(); got != handle {
+			t.Fatalf("%s: SetWorkMem(0) = %d, want the handle's %d", tc.name, got, handle)
+		}
+		s.Close()
+		s, err = db.Session(SessionOptions{WorkMem: explicit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := s.WorkMem(); got != explicit {
+			t.Fatalf("%s: explicit session WorkMem = %d, want %d", tc.name, got, explicit)
+		}
+		s.Close()
+		if tc.name == "open" {
+			db.Close()
+		}
+	}
+
+	// An Unlimited handle gives Unlimited sessions; an in-memory handle keeps the default.
+	path2 := filepath.Join(t.TempDir(), "unl_wm.jed")
+	db, err := Create(path2, CreateOptions{Open: OpenOptions{SkipFsync: true, Locking: LockingNone, WorkMem: Unlimited}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s, err := db.Session(SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got := s.WorkMem(); got != Unlimited {
+		t.Fatalf("Unlimited handle: session WorkMem = %d, want Unlimited", got)
+	}
+	mem := memDB()
+	defer mem.Close()
+	ms, err := mem.Session(SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ms.Close()
+	if got := ms.WorkMem(); got != defaultWorkMem {
+		t.Fatalf("in-memory session WorkMem = %d, want %d", got, defaultWorkMem)
+	}
+}

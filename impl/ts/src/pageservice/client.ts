@@ -973,6 +973,8 @@ class ServiceBlockStore implements BlockStore {
 // (§11), as an encrypted database's always are.
 export type ClientOpenOptions = {
   cacheBytes?: number;
+  // workMem is the handle's default work-memory budget (OpenOptions.workMem): every session minted
+  // from the handle starts from it; 0 or unset ⇒ DEFAULT_WORK_MEM.
   workMem?: number;
   scratchEncryption?: "auto" | "on";
   credential?: Credential;
@@ -1006,7 +1008,7 @@ export function openPageClient(
   } else codec = runSync(unlockPagerSteps(pager, opts.credential, environment));
   const paging = new SharedPaging(
     pager,
-    cacheBudget(opts.cacheBytes ?? DEFAULT_CACHE_BYTES),
+    cacheBudget(opts.cacheBytes || DEFAULT_CACHE_BYTES),
     codec,
   );
   let db: Engine;

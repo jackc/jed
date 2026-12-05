@@ -177,7 +177,7 @@ pub struct OpenOptions {
     /// resident leaf the bytes it holds (its used payload and its descriptors) and evicts until a new
     /// leaf fits, keeping at least one. The bound that lets a database far larger than RAM be served
     /// (pager.md §1); it never changes what a query observes (§3/§5). Default
-    /// [`DEFAULT_CACHE_BYTES`](crate::paging) (256 MiB).
+    /// [`DEFAULT_CACHE_BYTES`](crate::paging) (256 MiB); `0` also selects the default.
     pub cache_bytes: usize,
     /// Open the file **read-only** (api.md §2.1). The handle then behaves like PostgreSQL hot
     /// standby: every transaction defaults to READ ONLY, an explicit READ WRITE request and any
@@ -188,8 +188,11 @@ pub struct OpenOptions {
     /// (spec/design/spill.md §3, api.md §2.1): the `ORDER BY` external merge sort holds at most
     /// roughly this many bytes of rows resident, then spills sorted runs. `0` ⇒ **the default**
     /// (256 MiB), identical to leaving it unset — an unbounded/never-spill budget is a *runtime*
-    /// mode reached via [`set_work_mem`](crate::Database::set_work_mem)`(0)`, never a bare-options
-    /// value, so the zero value stays a safe finite budget (matching Go/TS — api.md §2.1). Like
+    /// mode reached via [`Session::set_work_mem`](crate::Session::set_work_mem)`(0)`, never a
+    /// bare-options value, so the zero value stays a safe finite budget (matching Go/TS — api.md
+    /// §2.1). It is the **handle's default**: every session minted from the [`Database`](crate::Database)
+    /// (`session` with an unset [`SessionOptions::work_mem`](crate::SessionOptions::work_mem), the bare
+    /// `execute`/`query` conveniences, read/write sessions) starts from it (session.md §8). Like
     /// `cache_bytes` it is a handle setting that never changes what a query observes (spill.md §6).
     /// Default [`DEFAULT_WORK_MEM`](crate::spill::DEFAULT_WORK_MEM) (256 MiB).
     pub work_mem: usize,

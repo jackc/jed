@@ -452,6 +452,8 @@ function databaseFromSnapshot(snap: Snapshot, core: SharedCore): Engine {
   db.path = core.storage.path;
   db.spillSink = core.storage.spillSink;
   db.readOnly = core.readOnly;
+  // Every session minted from the handle starts from the handle's work_mem (api.md §2.1).
+  db.session.workMem = core.workMem;
   return db;
 }
 
@@ -536,12 +538,26 @@ class SharedCore {
   // The handle's Environment (spec/design/environment.md §3): fixed at open/create and shared (by
   // reference) by every minted session, attachment, and temp domain — the storage owner's.
   readonly environment: Environment;
+  // workMem is the handle's default work-memory budget in the internal form (0 never spills):
+  // OpenOptions.workMem, or DEFAULT_WORK_MEM — taken from the opened/created engine's session, where
+  // the open path applied it. Every session minted from the handle starts from it, and a session
+  // whose SessionOptions.workMem is unset/0 keeps it (api.md §2.1, spill.md §3, session.md §8).
+  readonly workMem: number;
 
   constructor(snap: Snapshot, storage: Engine, coordinator: FileCoordinatorHost | null = null) {
     this.committed = snap;
     this.storage = storage;
     this.coordinator = coordinator;
     this.environment = storage.environment;
+    this.workMem = storage.session.workMem;
+  }
+
+  // newSessionState builds a session envelope for this handle from opts: an unset (or 0) workMem
+  // takes the handle's default rather than DEFAULT_WORK_MEM; an explicit value wins.
+  newSessionState(opts: SessionOptions): SessionState {
+    const state = new SessionState(this.environment, opts);
+    if (!opts.workMem) state.workMem = this.workMem;
+    return state;
   }
 
   acquireWriter(timeoutMs: number): void {
@@ -2918,7 +2934,7 @@ export class Database {
     const pinned = this.core.refreshAndPinAll();
     const snap = this.core.committed; // pinned (immutable — no clone)
     const engine = databaseFromSnapshot(snap, this.core);
-    if (opts !== undefined) engine.session = new SessionState(this.core.environment, opts);
+    if (opts !== undefined) engine.session = this.core.newSessionState(opts);
     // The attached roots are pinned together with the committed root (attached-databases.md §5), so the
     // session sees a consistent cross-database snapshot; it routes attachment persists via the core.
     // Each service attachment's pinned snapshot is overlaid (page-service.md §5.5).
@@ -2966,7 +2982,7 @@ export class Database {
     const atts = this.core.readOnly ? this.core.refreshAndPinAll().atts : [];
     const snap = this.core.committed;
     const engine = databaseFromSnapshot(snap, this.core);
-    engine.session = new SessionState(this.core.environment, opts);
+    engine.session = this.core.newSessionState(opts);
     engine.core = this.core;
     // pin the attached roots together (§5), each service attachment's pinned snapshot overlaid
     engine.attachedCommitted = overlayAttachPins(this.core.attached, atts);

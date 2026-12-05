@@ -8,7 +8,10 @@
 
 use std::path::PathBuf;
 
-use jed::{CreateOptions, DEFAULT_WORK_MEM, Database, Engine, OpenOptions};
+use jed::{
+    CreateOptions, DEFAULT_WORK_MEM, Database, Engine, Locking, MemoryOptions, OpenOptions,
+    SessionOptions,
+};
 
 fn seed(name: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -68,4 +71,61 @@ fn set_work_mem_zero_is_unlimited() {
     assert_eq!(db.session.work_mem, DEFAULT_WORK_MEM);
     db.session.set_work_mem(0);
     assert_eq!(db.session.work_mem, 0);
+}
+
+/// Every session minted from a handle reports the handle's `work_mem` (api.md §2.1, session.md §8)
+/// unless its own options set one; the runtime setter's `0` stays "unlimited" (there is no
+/// back-to-default setter input). Covers a created and a reopened file; an in-memory handle keeps the
+/// default.
+fn assert_handle_work_mem(db: &Database) {
+    assert_eq!(db.session(SessionOptions::default()).work_mem(), 1 << 20);
+    let explicit = db.session(SessionOptions {
+        work_mem: 2 << 20,
+        ..Default::default()
+    });
+    assert_eq!(explicit.work_mem(), 2 << 20);
+    let mut s = db.session(SessionOptions::default());
+    s.set_work_mem(0);
+    assert_eq!(
+        s.work_mem(),
+        0,
+        "runtime 0 is unlimited, not the handle default"
+    );
+    // Read and write sessions mint from the handle too.
+    assert_eq!(db.read_session().work_mem(), 1 << 20);
+    let mut w = db.write_session();
+    assert_eq!(w.work_mem(), 1 << 20);
+    w.rollback().unwrap();
+}
+
+#[test]
+fn sessions_inherit_handle_work_mem() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("wm_handle_default.jed");
+    let _ = std::fs::remove_file(&path);
+    let open = OpenOptions {
+        work_mem: 1 << 20,
+        locking: Locking::None,
+        skip_fsync: true,
+        ..Default::default()
+    };
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: open.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_handle_work_mem(&db);
+    db.close().unwrap();
+
+    let db = Database::open_with_options(&path, open).unwrap();
+    assert_handle_work_mem(&db);
+    db.close().unwrap();
+
+    let mem = Database::create_memory(MemoryOptions::default()).unwrap();
+    assert_eq!(
+        mem.session(SessionOptions::default()).work_mem(),
+        DEFAULT_WORK_MEM
+    );
 }

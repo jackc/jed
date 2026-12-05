@@ -31,11 +31,11 @@ func main() {
 				}
 				return jed.IntValue(cents - cents*pct/100), nil
 			}).
-			WithVolatility(jed.VolatilityImmutable).      // same inputs ⇒ same output
-			WithCrossCore(true).                          // results are byte-identical on every core
-			WithCost(2).                                  //
-			WithComponentID("com.example/discount").      // a stable identity for index-backing
-			WithSemanticVersion(1))                       // bump when a formula change invalidates keys
+			WithVolatility(jed.VolatilityImmutable). // same inputs ⇒ same output
+			WithCrossCore(true).                     // results are byte-identical on every core
+			WithCost(2).                             //
+			WithComponentID("com.example/discount"). // a stable identity for index-backing
+			WithSemanticVersion(1))                  // bump when a formula change invalidates keys
 	if err != nil {
 		log.Fatal(err)
 	}

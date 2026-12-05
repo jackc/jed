@@ -50,6 +50,7 @@ export type BrowserHostOptions = {
 export type BrowserOpenOptions = BrowserHostOptions & {
   readOnly?: boolean;
   cacheBytes?: number;
+  /** The default work-memory budget of every session on the handle; 0 or unset ⇒ 256 MiB. */
   workMem?: number;
   synchronous?: "on" | "off";
   /**

@@ -976,7 +976,10 @@ mod tests {
         assert_eq!(write_table("INSERT INTO orders VALUES ($1)"), "orders");
         assert_eq!(write_table("UPDATE orders SET v = $1"), "orders");
         assert_eq!(write_table("DELETE FROM orders WHERE id=$1"), "orders");
-        assert_eq!(write_table("ALTER TABLE orders ADD COLUMN x integer"), "orders");
+        assert_eq!(
+            write_table("ALTER TABLE orders ADD COLUMN x integer"),
+            "orders"
+        );
     }
 
     #[test]

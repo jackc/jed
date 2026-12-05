@@ -100,6 +100,10 @@ func (r *roots) attachSnapshot(name string) *snapshot {
 // sharedCore is the goroutine-safe state shared by every handle minted from one Database
 // (CLAUDE.md §3): the published committed roots, the single-writer gate, and the live registry.
 type sharedCore struct {
+	// workMem is the handle's default work-memory budget in the internal form (0 never spills):
+	// OpenOptions.WorkMem, or the default. A session whose SessionOptions.WorkMem is 0 starts from it,
+	// and Session.SetWorkMem(0) returns to it (api.md §2.1, spill.md §3).
+	workMem int
 	// roots is the published committed root (the file Snapshot). A reader pins it with a lock-free
 	// Load; a writer publishes a new one with a single Store — the §3 short commit window. A
 	// published roots and its Snapshot are immutable, so concurrent readers never race.
@@ -1763,7 +1767,9 @@ func sharedCoreFromEngineCoordinated(e *engine, coordinator *fileCoordinator) *s
 	if e.paging == nil {
 		panic("every engine lifted into a shared core carries a paging context (B3)")
 	}
-	c := &sharedCore{live: make(map[uint64]int), coordinator: coordinator, env: e.session.env}
+	// The opened engine's work_mem is the handle's default (OpenOptions.WorkMem, applied by
+	// applyOpenWorkMem); every session minted from the handle starts from it (api.md §2.1).
+	c := &sharedCore{live: make(map[uint64]int), coordinator: coordinator, env: e.session.env, workMem: e.session.workMem}
 	c.roots.Store(&roots{committed: e.committed})
 	c.storage = &storage{
 		pageSize:  e.pageSize,
@@ -2036,6 +2042,14 @@ func Open(path string, opts OpenOptions) (*Database, error) {
 	c.storage.budget.limit = opts.MaxStorageBytes
 	c.storage.setSynchronous(opts.Synchronous == SynchronousOff, flushIntervalMs(opts.FlushInterval), c.env)
 	return databaseOver(c), nil
+}
+
+// newSession is a default session state for this handle: newSession over its Environment, with
+// the handle's work_mem.
+func (c *sharedCore) newSession() sessionState {
+	s := newSession(c.env)
+	s.workMem = c.workMem
+	return s
 }
 
 // databaseOver wraps a shared core as the host handle.
@@ -2641,7 +2655,7 @@ func (db *Database) committedEngine() *engine {
 	return &engine{
 		committed: rt.committed,
 		pageSize:  db.core.pageSize(),
-		session:   newSession(db.core.env),
+		session:   db.core.newSession(),
 	}
 }
 
@@ -2695,7 +2709,7 @@ func (db *Database) readSession() *Session {
 	snap := rt.committed
 	// Reads never mutate the snapshot (a write is rejected before dispatch), so the engine shares the
 	// immutable pinned snapshot directly — no clone. The attached roots are pinned together (§5).
-	engine := &engine{committed: snap, pageSize: db.core.pageSize(), path: db.core.storage.path, spill: db.core.storage.spill, session: newSession(db.core.env)}
+	engine := &engine{committed: snap, pageSize: db.core.pageSize(), path: db.core.storage.path, spill: db.core.storage.spill, session: db.core.newSession()}
 	engine.core = db.core
 	engine.attachedCommitted = rt.attached
 	engine.readOnly = true // the executor rejects writes (25006) / poisons a read-only block
@@ -2723,7 +2737,7 @@ func (db *Database) writeSession() *Session {
 	rt := db.core.roots.Load()
 	base := rt.committed
 	// committed is the immutable base (the writer mutates only working, which beginTx clones off it).
-	engine := &engine{committed: base, pageSize: db.core.pageSize(), path: db.core.storage.path, spill: db.core.storage.spill, session: newSession(db.core.env)}
+	engine := &engine{committed: base, pageSize: db.core.pageSize(), path: db.core.storage.path, spill: db.core.storage.spill, session: db.core.newSession()}
 	engine.core = db.core
 	engine.attachedCommitted = db.core.writerView(rt)
 	_, _ = engine.beginTx(true, true)
@@ -2740,6 +2754,9 @@ func (db *Database) Session(opts SessionOptions) (*Session, error) {
 	state, err := newSessionWithOptions(opts, db.core.env)
 	if err != nil {
 		return nil, err
+	}
+	if opts.WorkMem == 0 {
+		state.workMem = db.core.workMem
 	}
 	return db.sessionWithState(state), nil
 }
@@ -2777,7 +2794,7 @@ func (db *Database) sessionWithState(state sessionState) *Session {
 // the transient session is closed; its watermark pin is held by the Rows (released on its Close), not
 // by the session. Total: a non-query statement returns a no-column cursor carrying the command tag.
 func (db *Database) queryValues(sql string, params []Value) (*Rows, error) {
-	s := db.sessionWithState(newSession(db.core.env))
+	s := db.sessionWithState(db.core.newSession())
 	defer s.Close()
 	return s.queryValues(sql, params)
 }
@@ -2786,7 +2803,7 @@ func (db *Database) queryValues(sql string, params []Value) (*Rows, error) {
 // any rows; see [Session.ExecuteScript]. The whole script runs as one transaction: either every
 // statement takes effect or none does.
 func (db *Database) ExecuteScript(ctx context.Context, sql string) (ScriptSummary, error) {
-	s := db.sessionWithState(newSession(db.core.env))
+	s := db.sessionWithState(db.core.newSession())
 	defer s.Close()
 	return s.ExecuteScript(ctx, sql)
 }
@@ -2795,7 +2812,7 @@ func (db *Database) ExecuteScript(ctx context.Context, sql string) (ScriptSummar
 // Rollback ends both. The transaction must be ended; defer Rollback after a successful Begin.
 // ctx bounds the wait for the writer slot of a read-write transaction; see [Session.Begin].
 func (db *Database) Begin(ctx context.Context, opts TxOptions) (*Transaction, error) {
-	s := db.sessionWithState(newSession(db.core.env))
+	s := db.sessionWithState(db.core.newSession())
 	tx, err := s.Begin(ctx, opts)
 	if err != nil {
 		_ = s.Close()
@@ -2808,7 +2825,7 @@ func (db *Database) Begin(ctx context.Context, opts TxOptions) (*Transaction, er
 // BeginFunc runs fn in a transaction on a new session. The transaction commits when fn returns
 // nil and rolls back when fn returns an error or panics; see Session.BeginFunc.
 func (db *Database) BeginFunc(ctx context.Context, opts TxOptions, fn func(tx *Transaction) error) error {
-	s := db.sessionWithState(newSession(db.core.env))
+	s := db.sessionWithState(db.core.newSession())
 	defer s.Close()
 	return s.BeginFunc(ctx, opts, fn)
 }
@@ -2818,7 +2835,7 @@ func (db *Database) BeginFunc(ctx context.Context, opts TxOptions, fn func(tx *T
 // transactions. The statement is not tied to a session. Syntax errors (SQLSTATE 42601, …) and
 // SQL text longer than the default MaxSQLLength (54000) fail here.
 func (db *Database) Prepare(sql string) (*PreparedStatement, error) {
-	s := db.sessionWithState(newSession(db.core.env))
+	s := db.sessionWithState(db.core.newSession())
 	defer s.Close()
 	return s.Prepare(sql)
 }
@@ -2826,7 +2843,7 @@ func (db *Database) Prepare(sql string) (*PreparedStatement, error) {
 // UpgradeCollations records the loaded Unicode version for every collation whose stored version
 // differs and returns how many it updated; see [Session.UpgradeCollations].
 func (db *Database) UpgradeCollations(ctx context.Context) (int, error) {
-	s := db.sessionWithState(newSession(db.core.env))
+	s := db.sessionWithState(db.core.newSession())
 	defer s.Close()
 	return s.UpgradeCollations(ctx)
 }

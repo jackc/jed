@@ -84,7 +84,8 @@ import { RemoteLockHost } from "./pageservice/remote.ts";
 // handle's Environment (spec/design/environment.md); absent ⇒ a fresh empty one (§7).
 // credential creates the file encrypted (spec/fileformat/encrypted.md) and kdf stretches a passphrase
 // credential (CreateOptions below). cacheBytes and workMem are the created handle's buffer-pool and
-// work-memory budgets, with OpenOptions' defaults (spec/design/api.md §2.1).
+// work-memory budgets, with OpenOptions' defaults (spec/design/api.md §2.1); workMem is the default
+// of every session minted from the handle.
 export type DatabaseOptions = {
   pageSize?: number;
   noSync?: boolean;
@@ -198,7 +199,7 @@ export function createVia(files: FileHost, path: string, opts: DatabaseOptions =
     store.close();
     throw e;
   }
-  db.paging = new SharedPaging(pager, cacheBudget(opts.cacheBytes ?? DEFAULT_CACHE_BYTES), codec);
+  db.paging = new SharedPaging(pager, cacheBudget(opts.cacheBytes || DEFAULT_CACHE_BYTES), codec);
   // Both slots carry the bootstrap txid, so the floor slot is txid & 1 (format.md, *Slot alternation*).
   db.paging.setFloorSlot(Number(db.committed.txid & 1n), db.committed.txid);
   db.committed.storePaging = db.paging;
@@ -248,7 +249,7 @@ function writeFullImage(
 // P6.4b/c). Bytes, not a page count: the pool charges each resident leaf the bytes it holds (its used
 // payload and an estimate of its objects) and evicts until a new leaf fits, keeping at least one. The
 // bound that lets a database far larger than RAM be served (pager.md §1); it never changes what a query
-// observes (§3/§5). Default DEFAULT_CACHE_BYTES (256 MiB).
+// observes (§3/§5). Default DEFAULT_CACHE_BYTES (256 MiB); 0 (or unset) selects the default.
 // readOnly opens the file read-only (api.md §2.1): the handle then behaves like PostgreSQL hot
 // standby — every transaction defaults to READ ONLY, an explicit READ WRITE request and any write
 // statement are 25006, and the file is opened without write access, so it is never written.
@@ -257,7 +258,9 @@ function writeFullImage(
 // many bytes of rows resident, then spills sorted runs. Like cacheBytes it is a handle setting that
 // never changes what a query observes (spill.md §6). 0 (or unset) ⇒ the default (256 MiB), NOT
 // unlimited — the zero value stays a safe finite budget (matching Go/Rust); an unbounded/never-spill
-// budget is a runtime-only mode via setWorkMem(0). Default DEFAULT_WORK_MEM (256 MiB).
+// budget is a runtime-only mode via setWorkMem(0). Default DEFAULT_WORK_MEM (256 MiB). It is the
+// handle's default: every session minted from the Database (db.session, readSession/writeSession, and
+// the fresh sessions behind execute/query/begin) starts from it unless its SessionOptions.workMem is set.
 // skipFsync turns off the per-commit fsync (the fsync=off host setting, api.md §2.1): a commit still writes
 // the same bytes in the same order but the fdatasync barrier becomes a no-op — much faster. DEV/TESTING
 // ONLY: the data survives a process crash (the OS page cache still flushes) but NOT an OS crash / power
@@ -373,7 +376,7 @@ export function* openViaSteps(
   transform: PageTransform | null,
   held: PageCodec | null = null,
 ): Steps<Engine> {
-  const cacheBytes = opts.cacheBytes ?? DEFAULT_CACHE_BYTES;
+  const cacheBytes = opts.cacheBytes || DEFAULT_CACHE_BYTES;
   const readOnly = opts.readOnly ?? false;
   const store = files.openStore(path, opts.skipFsync ?? false, readOnly);
   try {

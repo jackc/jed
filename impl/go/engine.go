@@ -207,8 +207,8 @@ type SessionOptions struct {
 	// Default: Unlimited.
 	MaxQueryMemoryBytes int64
 	// WorkMem is the memory, in bytes, a sort or other blocking operator holds before it spills
-	// to scratch storage. It never changes results or cost. Default: 256 MiB; Unlimited never
-	// spills.
+	// to scratch storage. It never changes results or cost. Default: the handle's
+	// OpenOptions.WorkMem (256 MiB unless set); Unlimited never spills.
 	WorkMem int
 	// TempBuffers is the memory, in bytes, the session's temporary tables keep resident before
 	// they move to a scratch file. It never changes results or cost. Default: DefaultTempBuffers;

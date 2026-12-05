@@ -1876,6 +1876,11 @@ pub(crate) struct Shared {
     /// minted session, attachment, temp domain, and reload uses it. `Send + Sync`, so the `Send +
     /// Sync` [`Database`] is unaffected.
     env: crate::environment::Environment,
+    /// The handle's default work-memory budget in bytes (spec/design/api.md §2.1, spill.md §3), in
+    /// the internal form (`0` ⇒ never spill): `OpenOptions::work_mem` as applied to the opened/created
+    /// engine, else [`DEFAULT_WORK_MEM`](crate::spill::DEFAULT_WORK_MEM). A handle setting relocated
+    /// onto sessions (session.md §8): every session minted from this core starts from it.
+    work_mem: usize,
 }
 
 impl Shared {
@@ -3151,6 +3156,8 @@ impl Shared {
         engine.path = facts.path.clone();
         engine.spill = facts.spill.clone();
         engine.read_only = facts.read_only;
+        // A minted session starts from the handle's work-memory budget (api.md §2.1).
+        engine.session.work_mem = self.work_mem;
     }
 
     /// Whether this core is a read-only file-backed database (a write is `25006`). In-memory cores
@@ -3465,6 +3472,7 @@ impl Database {
 
     fn from_engine_coordinated(engine: Engine, coordinator: Option<FileCoordinator>) -> Database {
         let env = engine.session.env.clone();
+        let work_mem = engine.session.work_mem;
         let coordinator = coordinator.map(Arc::new);
         let paging = engine
             .paging
@@ -3535,6 +3543,7 @@ impl Database {
             writer_pins: Mutex::new(attach::AttachPins::default()),
             name: std::sync::OnceLock::new(),
             env,
+            work_mem,
         });
         Database(shared)
     }
@@ -4897,7 +4906,12 @@ impl Database {
         self.0.configure_engine(&mut engine);
         engine.core = Some(self.0.clone()); // route to the attachment registry (§5)
         engine.attached_committed = attached; // pin the attached roots together (§5)
+        // An unset (`0`) `work_mem` takes the handle's budget; an explicit value wins (api.md §2.1).
+        let explicit_work_mem = opts.work_mem != 0;
         engine.session = SessionState::with_options(opts, self.0.env.clone());
+        if !explicit_work_mem {
+            engine.session.work_mem = self.0.work_mem;
+        }
         if pinned.is_some() {
             // The engine enforces read-only too, so `begin_tx` rejects an explicit `BEGIN READ WRITE`
             // (25006) and downgrades a plain `BEGIN` to a read-only block (the access check above only
@@ -6469,6 +6483,33 @@ mod create_options_tests {
             .capacity()
     }
 
+    /// `cache_bytes: 0` is the default budget, never a one-leaf cache (api.md §2.1), on create
+    /// and open alike — the options-0-is-default rule `work_mem` follows.
+    #[test]
+    fn cache_bytes_zero_selects_the_default() {
+        let path = tmp("cache_zero.jed");
+        let open = OpenOptions {
+            cache_bytes: 0,
+            skip_fsync: true,
+            locking: Locking::None,
+            ..OpenOptions::default()
+        };
+        let db = Database::create(
+            &path,
+            CreateOptions {
+                open: open.clone(),
+                ..CreateOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(capacity(&db), crate::paging::DEFAULT_CACHE_BYTES);
+        drop(db);
+        let db = Database::open_with_options(&path, open).unwrap();
+        assert_eq!(capacity(&db), crate::paging::DEFAULT_CACHE_BYTES);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// A file create configures its handle from `open` exactly as an open does
     /// (spec/design/api.md §2.1): the cache budget and `work_mem` reach the created handle.
     #[test]
@@ -6493,6 +6534,7 @@ mod create_options_tests {
             .unwrap();
             assert_eq!(capacity(&db), 4 * 1024, "{locking:?}");
             let created_work_mem = db.session(SessionOptions::default()).work_mem();
+            assert_eq!(created_work_mem, 1 << 20, "{locking:?}");
             db.close().unwrap();
 
             // The same settings on an open give the same handle.
