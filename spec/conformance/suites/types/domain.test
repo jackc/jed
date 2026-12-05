@@ -552,3 +552,18 @@ true
 
 statement error 23514
 SELECT false::yes
+
+# A check that casts to another domain compiles that domain's checks inside its own, so checks that
+# cast to each other in a cycle are 54001 once they nest 32 deep (domain.md §3, cost.md §7b), where
+# PostgreSQL recurses until its stack depth limit (also 54001).
+statement ok
+CREATE DOMAIN cyc_a AS i32
+
+statement ok
+CREATE DOMAIN cyc_b AS i32 CHECK (VALUE::cyc_a > 0)
+
+statement ok
+ALTER DOMAIN cyc_a ADD CONSTRAINT k CHECK (VALUE::cyc_b > 0)
+
+statement error 54001
+SELECT 1::cyc_a

@@ -139,6 +139,13 @@ first, so `'abcd'` into a `varchar(3)` domain is `22001` before any domain check
 
 A plan is built per statement from the catalog of the statement's snapshot, so an `ALTER DOMAIN`
 reaches the next statement. A type with no domain anywhere in it has no plan and costs nothing.
+Building a plan compiles each level's checks; a check that casts to a domain compiles that domain's
+checks inside its own, so checks that cast to each other in a cycle would never finish. Such nested
+compiles are bounded at 32 (`MAX_COMPOSITE_DEPTH`): one more is `54001` *domain check plans nest more
+than 32 levels deep* ([cost.md §7b](cost.md)), where PostgreSQL recurses to its stack depth limit
+(also `54001`). Only check compiles count: the walk over a type's composites, arrays and domain
+chain is already bounded by the composite depth gate, so a column of a depth-32 composite with a
+domain-typed field at the bottom plans like any other.
 
 **Cost.** Applying a plan charges exactly its check expressions' evaluation as the evaluator meters
 any expression ([cost.md §3](cost.md)); the plan itself (the NULL test, the walk over elements and

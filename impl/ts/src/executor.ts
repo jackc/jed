@@ -9350,16 +9350,31 @@ export class Engine {
   // volatility and cacheability flow into `params` (a domain cast is immutable when its checks are).
   compileDomainCheck(d: DomainType, c: DomainCheck, params: ParamTypes): RExpr {
     if (c.unparsed) throw unparsableDomainCheckError(d.name, c.name);
+    // Checks that cast to each other's domains compile inside one another; a cycle is bounded here
+    // (domain.md §3, cost.md §7b). A plan's walk over a type's structure is bounded by the composite
+    // depth gate, so only check compiles count.
+    if (this.domainPlanDepth >= MAX_COMPOSITE_DEPTH) {
+      throw engineError(
+        "statement_too_complex",
+        `domain check plans nest more than ${MAX_COMPOSITE_DEPTH} levels deep`,
+      );
+    }
     const table = domainValueTable(d, this.readSnap().defaultCollation);
     const scope = Scope.single(this, table);
     const sub = new ParamTypes();
-    const node = resolve(
-      scope,
-      c.expr,
-      null,
-      { collecting: false, groupKeys: [], specs: [] },
-      sub,
-    ).node;
+    this.domainPlanDepth++;
+    let node: RExpr;
+    try {
+      node = resolve(
+        scope,
+        c.expr,
+        null,
+        { collecting: false, groupKeys: [], specs: [] },
+        sub,
+      ).node;
+    } finally {
+      this.domainPlanDepth--;
+    }
     params.nonimmutable ||= sub.nonimmutable;
     params.uncacheable ||= sub.uncacheable;
     return node;
@@ -9369,18 +9384,7 @@ export class Engine {
   // null when nothing in it is a domain. A Direct or element use reads its chain from the main
   // catalog; with no use, a composite or an array of one plans its domain-typed fields.
   domainPlan(ty: Type, du: DomainUse | null | undefined, params: ParamTypes): DomainPlan | null {
-    if (this.domainPlanDepth >= MAX_COMPOSITE_DEPTH) {
-      throw engineError(
-        "statement_too_complex",
-        `domain check plans nest more than ${MAX_COMPOSITE_DEPTH} levels deep`,
-      );
-    }
-    this.domainPlanDepth++;
-    try {
-      return this.domainPlanInner(ty, du, params);
-    } finally {
-      this.domainPlanDepth--;
-    }
+    return this.domainPlanInner(ty, du, params);
   }
 
   private domainPlanInner(

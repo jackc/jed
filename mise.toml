@@ -770,6 +770,25 @@ for name in FuzzCorruptFile FuzzCommitCrash; do
 done
 '''
 
+# Coverage-guided fuzzing of SQL text (spec/design/conformance.md §9): FuzzSQLParse feeds the
+# parser, FuzzSQLScript runs NUL-separated statement scripts on a fresh in-memory database and then
+# integrity-checks it. JED_FUZZ_CORPUS=1 seeds both from the conformance corpus. A crash lands in
+# impl/go/testdata/fuzz/<target>/, where every later `go test` (so `ci`) replays it; reduce it to a
+# corpus `.test` entry and fix it in every core. Outside CI.
+[tasks."fuzz:sql"]
+description = "Fuzz SQL text through the Go parser and executor, seeded from the corpus (default 60s per target)"
+usage = '''
+arg "[time]" default="60s" help="Fuzz time per target, e.g. 300s"
+arg "[parallel]" default="4" help="Fuzzing worker processes"
+'''
+dir = "{{config_root}}/impl/go"
+env = { JED_FUZZ_CORPUS = "1" }
+run = '''
+for name in FuzzSQLParse FuzzSQLScript; do
+  go test -run '^$' -fuzz "^$name\$" -fuzztime "$usage_time" -parallel "$usage_parallel" ./
+done
+'''
+
 [tasks."fuzz:one"]
 description = "Fuzz one crash/corruption target (default 60s)"
 usage = '''

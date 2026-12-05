@@ -231,9 +231,18 @@ func (db *engine) compileDomainCheck(d *domainType, c *domainCheck, params *para
 	if c.Unparsed {
 		return nil, unparsableError(fmt.Sprintf("check constraint %q of domain %q", c.Name, d.Name))
 	}
+	// Checks that cast to each other's domains compile inside one another; a cycle is bounded here
+	// (domain.md §3, cost.md §7b). A plan's walk over a type's structure is bounded by the composite
+	// depth gate, so only check compiles count.
+	if db.domainPlanDepth >= maxDomainPlanDepth {
+		return nil, newError(StatementTooComplex, fmt.Sprintf(
+			"domain check plans nest more than %d levels deep", maxDomainPlanDepth))
+	}
 	table := domainValueTable(d, db.readSnap().defaultCollation)
 	sub := &paramTypes{}
+	db.domainPlanDepth++
 	node, _, err := resolve(singleScope(db, table), c.Expr, nil, &aggCtx{collecting: false}, sub)
+	db.domainPlanDepth--
 	if err != nil {
 		return nil, err
 	}
@@ -245,14 +254,7 @@ func (db *engine) compileDomainCheck(d *domainType, c *domainCheck, params *para
 // domainPlanFor builds the check plan of a declaration — a type and its domain use (domain.md §3).
 // nil when nothing in it is a domain.
 func (db *engine) domainPlanFor(ty dataType, du *domainUse, params *paramTypes) (*domainPlan, error) {
-	if db.domainPlanDepth >= maxDomainPlanDepth {
-		return nil, newError(StatementTooComplex, fmt.Sprintf(
-			"domain check plans nest more than %d levels deep", maxDomainPlanDepth))
-	}
-	db.domainPlanDepth++
-	p, err := db.domainPlanInner(ty, du, params)
-	db.domainPlanDepth--
-	return p, err
+	return db.domainPlanInner(ty, du, params)
 }
 
 func (db *engine) domainPlanInner(ty dataType, du *domainUse, params *paramTypes) (*domainPlan, error) {

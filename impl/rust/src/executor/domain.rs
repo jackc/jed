@@ -6,9 +6,11 @@ use super::*;
 use crate::catalog::{DomainType, DomainUse, OnCommit};
 use std::sync::Arc;
 
-/// How deeply domain plans may nest while one is built — a domain whose check casts to another
-/// domain builds that domain's plan inside its own. A self-referential check would otherwise recurse
-/// forever; past this depth the build is `54001`, the bound composites use (cost.md §7b).
+/// How deeply domain check expressions may nest while a plan is built — a domain whose check casts
+/// to another domain compiles that domain's checks inside its own, so checks that cast to each
+/// other in a cycle would otherwise recurse forever; past this depth the build is `54001`, the bound
+/// composites use (cost.md §7b, domain.md §3). Only check compiles count: a plan's walk over a
+/// type's composites, arrays and domain chain is bounded by the composite depth gate.
 pub(crate) const MAX_DOMAIN_PLAN_DEPTH: usize = MAX_COMPOSITE_DEPTH;
 
 /// A declared type name with its domain erased (spec/design/domain.md §2): the base type's name
@@ -303,10 +305,20 @@ impl Engine {
                 c.name, d.name
             )));
         }
+        let depth = self.domain_plan_depth.get();
+        if depth >= MAX_DOMAIN_PLAN_DEPTH {
+            return Err(EngineError::new(
+                SqlState::StatementTooComplex,
+                format!("domain check plans nest more than {MAX_DOMAIN_PLAN_DEPTH} levels deep"),
+            ));
+        }
         let table = domain_value_table(d, self.read_snap().default_collation());
         let scope = Scope::single(self, &table);
         let mut sub = ParamTypes::default();
-        let (node, _) = resolve(&scope, &c.expr, None, &mut AggCtx::Forbidden, &mut sub)?;
+        self.domain_plan_depth.set(depth + 1);
+        let resolved = resolve(&scope, &c.expr, None, &mut AggCtx::Forbidden, &mut sub);
+        self.domain_plan_depth.set(depth);
+        let (node, _) = resolved?;
         params.nonimmutable |= sub.nonimmutable;
         params.uncacheable |= sub.uncacheable;
         Ok(node)
@@ -321,17 +333,7 @@ impl Engine {
         du: Option<&DomainUse>,
         params: &mut ParamTypes,
     ) -> Result<Option<DomainPlan>> {
-        let depth = self.domain_plan_depth.get();
-        if depth >= MAX_DOMAIN_PLAN_DEPTH {
-            return Err(EngineError::new(
-                SqlState::StatementTooComplex,
-                format!("domain check plans nest more than {MAX_DOMAIN_PLAN_DEPTH} levels deep"),
-            ));
-        }
-        self.domain_plan_depth.set(depth + 1);
-        let r = self.domain_plan_inner(ty, du, params);
-        self.domain_plan_depth.set(depth);
-        r
+        self.domain_plan_inner(ty, du, params)
     }
 
     fn domain_plan_inner(

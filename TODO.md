@@ -472,10 +472,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   evaluator). _(size: M)_
 - [ ] **Corpus growth** (standing) — oracle-check new PG-comparable files and ledger divergences;
   add a NoREC relation to `scripts/norec_gen.rb` for every new optimization or evaluable shape.
-- [ ] **Coverage-guided fuzzing of SQL text** — only on-disk pages are fuzzed today
-  (`impl/go/corruption_fuzz_test.go`). Add parser → executor targets in every core (Go's
-  `testing.F`; a Rust/TS fuzzer needs §14 approval), seeded from the corpus, with crashes reduced to
-  `.test` entries. _(size: M)_
+- [x] **Coverage-guided fuzzing of SQL text (Go)** — `FuzzSQLParse` and `FuzzSQLScript`
+  (`impl/go/sql_fuzz_test.go`, [conformance.md §9](spec/design/conformance.md)), seeded from the
+  corpus by `mise run fuzz:sql [time]`; crashes are reduced to `.test` entries and fixed in every core.
+- [ ] **Rust and TypeScript SQL fuzzers** — pending a CLAUDE.md §14 dependency approval (cargo-fuzz /
+  libFuzzer for Rust, a coverage-guided JS fuzzer for TS). Until then, Go-found crashes reach the
+  other cores through corpus entries. _(size: S once approved)_
 - [ ] **Benchmark backfill** (standing) — cross-engine concurrent readers, larger-than-pool
   eviction, a durable-commit batch-size sweep ([benchmarks.md §11](spec/design/benchmarks.md)). _(size: M)_
 

@@ -31,6 +31,10 @@ All notable changes to jed are documented here. The format follows
 
 ### Added
 
+- **Coverage-guided fuzzing of SQL text** ([conformance.md §9](spec/design/conformance.md)): Go
+  `testing.F` targets for the parser and for whole scripts through the executor, checked by the
+  integrity check. `mise run fuzz:sql [time]` seeds them from the conformance corpus. Rust and
+  TypeScript fuzzers wait on a dependency approval.
 - **Change notifications** ([change-notifications.md](spec/design/change-notifications.md)): a
   host-installed commit hook receives, after each commit, the database, its new `txid` and the
   tables the commit changed, in commit order and with no lock held; `data_version(database)` returns
@@ -286,6 +290,11 @@ All notable changes to jed are documented here. The format follows
 
 ### Fixed
 
+- **A table whose composite column nests the full 32 levels accepts rows again.** Inserting into it,
+  or checking its integrity, failed with `54001` "domain check plans nest more than 32 levels deep",
+  because the domain-check depth guard counted every composite level as a domain plan. The guard now
+  counts only nested domain checks, the case it exists for ([domain.md §3](spec/design/domain.md)).
+  The new SQL fuzzer found it.
 - **`jed --dump` writes sequences** ([cli.md §3](spec/design/cli.md)): every standalone sequence
   with its options and current value, and a `serial` column as its pseudo-type with its owned
   sequence's name, options and counter restored. A replayed `serial` default used to name a

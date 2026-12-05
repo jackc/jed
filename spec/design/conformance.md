@@ -782,3 +782,42 @@ record only, in bytes; zero is unlimited (never spill). It overrides the forced-
 `JED_CONFORMANCE_WORK_MEM` override, and absent restores the handle default. On a
 file-backed database a query-memory threshold can depend on when operators spill, so
 such a record pins `work_mem` to keep its threshold fixed across the forced-spill passes.
+
+## 9. Coverage-guided fuzzing of SQL text
+
+The metamorphic sweep (§8) checks the semantics of *well-formed* queries. Coverage-guided fuzzing
+checks robustness on *arbitrary* text. The Go core's native fuzzer (`testing.F`) drives two targets
+in [impl/go/sql_fuzz_test.go](../../impl/go/sql_fuzz_test.go):
+
+- **`FuzzSQLParse`** — arbitrary text to the parser.
+- **`FuzzSQLScript`** — a script of NUL-separated statements (at most 48) run on a fresh in-memory
+  database through the parser, planner and executor. The database's integrity check, with
+  constraints, runs afterwards.
+
+The oracle is **intrinsic**, so no second engine is consulted:
+
+1. the engine never panics or hangs;
+2. every error is a structured engine error whose SQLSTATE is in the registry
+   (`spec/errors/registry.toml`) and is not internal (class `XX`);
+3. after the script, storage and every declared constraint check clean.
+
+Each statement runs under a cost ceiling, a query-memory limit and a scalar-size limit
+(CLAUDE.md §13). This keeps one input's work bounded; a guardrail trip is an ordinary error.
+
+**Seeds.** A plain `go test` replays a few hand-written seeds plus every recorded crash under
+`impl/go/testdata/fuzz/<target>/`, so `mise run ci` runs them. `mise run fuzz:sql [time] [parallel]`
+(default 60 s per target, outside CI) also seeds from the **whole conformance corpus**:
+
+- every `statement`/`query` record's SQL for the parser target;
+- each file's statement sequence, cut to 48, for the script target.
+
+That seed pass alone executes some 870 real scripts, so a regression in any corpus file's statements
+under the fuzz limits shows up before mutation starts.
+
+**A crash** is reduced by hand to a corpus `.test` entry that reproduces it, and fixed in **all
+three cores**. The `testdata/fuzz` input may be kept as a Go-side regression. The corpus entry is
+the durable, cross-core artifact.
+
+**Rust and TypeScript fuzzers** (cargo-fuzz/libFuzzer, or a JS coverage-guided fuzzer) are new
+third-party dependencies, so they wait on a CLAUDE.md §14 approval ([TODO.md](../../TODO.md)).
+Until then, a Go-found crash is reproduced in the other cores through the corpus entry.
