@@ -8836,9 +8836,9 @@ func appendHostDeps(out []byte, deps []hostFuncDep) []byte {
 		out = appendString(out, dep.Name)
 		out = appendU16(out, uint16(len(dep.ArgTypes)))
 		for _, a := range dep.ArgTypes {
-			out = append(out, typeCodeForScalar(a))
+			out = appendSigType(out, a)
 		}
-		out = append(out, typeCodeForScalar(dep.Result))
+		out = appendSigType(out, dep.Result)
 		out = appendString(out, dep.ComponentID)
 		out = appendU32(out, dep.SemanticVersion)
 	}
@@ -8865,25 +8865,17 @@ func readHostDeps(buf []byte, pos *int) ([]hostFuncDep, error) {
 		if err != nil {
 			return nil, err
 		}
-		argTypes := make([]scalarType, 0, ac)
+		argTypes := make([]hostSigType, 0, minCap(uint64(ac)))
 		for m := uint16(0); m < ac; m++ {
-			tc, err := readU8(buf, pos)
+			st, err := readSigType(buf, pos)
 			if err != nil {
 				return nil, err
 			}
-			st, ok := scalarForTypeCode(tc)
-			if !ok {
-				return nil, newError(DataCorrupted, "invalid host-dep argument type code")
-			}
 			argTypes = append(argTypes, st)
 		}
-		rtc, err := readU8(buf, pos)
+		result, err := readSigType(buf, pos)
 		if err != nil {
 			return nil, err
-		}
-		result, ok := scalarForTypeCode(rtc)
-		if !ok {
-			return nil, newError(DataCorrupted, "invalid host-dep result type code")
 		}
 		componentID, err := readString(buf, pos)
 		if err != nil {

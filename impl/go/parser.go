@@ -7696,6 +7696,10 @@ func (p *parser) parseConcat() (exprNode, error) {
 			op = opStrictlyLeft
 		case tokStrictlyRight:
 			op = opStrictlyRight
+		case tokStrictlyLeftEq:
+			op = opStrictlyLeftEq
+		case tokStrictlyRightEq:
+			op = opStrictlyRightEq
 		case tokNotExtendRight:
 			op = opNotExtendRight
 		case tokNotExtendLeft:
@@ -9803,6 +9807,10 @@ func renderToken(t token) string {
 		return "<<"
 	case tokStrictlyRight:
 		return ">>"
+	case tokStrictlyLeftEq:
+		return "<<="
+	case tokStrictlyRightEq:
+		return ">>="
 	case tokNotExtendRight:
 		return "&<"
 	case tokNotExtendLeft:

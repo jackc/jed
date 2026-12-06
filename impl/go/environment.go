@@ -59,6 +59,9 @@ type EnvironmentBuilder struct {
 	property   *propertyTable
 	zones      map[string]*zone
 	functions  []hostFuncEntry
+	types      []*hostTypeEntry
+	casts      []hostCastEntry
+	operators  []hostOperatorEntry
 	random     RandomSource
 	clock      ClockSource
 	keySeed    *uint64
@@ -143,12 +146,12 @@ func (b *EnvironmentBuilder) LoadTimeZoneData(data []byte) error {
 // argument types is already registered. A function with the same signature as a built-in is
 // accepted but never called: the built-in wins.
 func (b *EnvironmentBuilder) RegisterFunction(f *HostFunction) error {
-	entry, err := resolveHostFunction(f)
+	entry, err := b.resolveHostFunction(f)
 	if err != nil {
 		return err
 	}
 	for i := range b.functions {
-		if b.functions[i].name == entry.name && sameHostSig(b.functions[i].argTypes, entry.argTypes) {
+		if b.functions[i].name == entry.name && sameSig(b.functions[i].argTypes, entry.argTypes) {
 			return newError(DuplicateFunction, "host function "+f.name+" already registered with this signature")
 		}
 	}
@@ -214,14 +217,13 @@ func (b *EnvironmentBuilder) Build() *Environment {
 			zonesFolded[f] = zones[k]
 		}
 	}
-	functions := make([]hostFuncEntry, len(b.functions))
-	copy(functions, b.functions)
+	hosts := b.freezeHosts()
 	return &Environment{
 		collations:  collations,
 		property:    b.property,
 		zones:       zones,
 		zonesFolded: zonesFolded,
-		hosts:       &hostRegistry{functions: functions},
+		hosts:       hosts,
 		random:      b.random,
 		clock:       b.clock,
 		keySeed:     b.keySeed,
@@ -236,7 +238,6 @@ func (e *Environment) ToBuilder() *EnvironmentBuilder {
 		collations: make(map[string]*compiledCollation, len(e.collations)),
 		property:   e.property,
 		zones:      make(map[string]*zone, len(e.zones)),
-		functions:  make([]hostFuncEntry, len(e.hosts.functions)),
 		random:     e.random,
 		clock:      e.clock,
 		keySeed:    e.keySeed,
@@ -247,7 +248,7 @@ func (e *Environment) ToBuilder() *EnvironmentBuilder {
 	for k, v := range e.zones {
 		b.zones[k] = v
 	}
-	copy(b.functions, e.hosts.functions)
+	b.thawHosts(e.hosts)
 	return b
 }
 

@@ -3053,8 +3053,11 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		// Defend jed's own strict type system against a misbehaving host kernel (CLAUDE.md §13 — the
 		// host owns its consequences, but a wrong-typed value must never reach jed's codecs /
 		// comparators): the returned value must be NULL or match the declared scalar result type.
-		if !valueMatchesResult(out, e.result) {
-			return Value{}, newError(DataException, "host function returned a value not matching its declared result type "+e.result.CanonicalName())
+		if !valueMatchesResult(out, hf.result) {
+			return Value{}, newError(DataException, "host function returned a value not matching its declared result type "+hf.result.CanonicalName())
+		}
+		if out.kind == ValHost && out.host().t != hf.result.host {
+			out = hostValueOf(hf.result.host, out.host().body)
 		}
 		// An integer must also fit the declared width: ValInt is one int64 carrier for i16/i32/i64,
 		// so a kernel declared `-> i32` returning 2^40 matches the type above yet would leak an

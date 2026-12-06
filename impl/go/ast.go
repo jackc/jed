@@ -1834,6 +1834,10 @@ const (
 	// OpJsonPathMatch is the `@@` jsonpath-match operator (`jsonb @@ jsonpath` = `jsonb_path_match`)
 	// — jsonpath.md §6.
 	opJsonPathMatch
+	// OpStrictlyLeftEq / OpStrictlyRightEq are `<<=` / `>>=`: no built-in operator uses them; they
+	// resolve only to a host operator (spec/design/host-types.md §6.1).
+	opStrictlyLeftEq
+	opStrictlyRightEq
 )
 
 // Expr is a general expression, shared by the SELECT list, WHERE, and UPDATE ... SET.

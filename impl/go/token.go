@@ -113,6 +113,10 @@ const (
 	tokStrictlyLeft
 	// TokStrictlyRight is the ">>" range strictly-right operator (a >> b). Two ">". range-functions.md §3 (RF3).
 	tokStrictlyRight
+	// TokStrictlyLeftEq / TokStrictlyRightEq are "<<=" / ">>=": lexed operators with no built-in
+	// meaning, for a host to overload (spec/design/host-types.md §6.1).
+	tokStrictlyLeftEq
+	tokStrictlyRightEq
 	// TokNotExtendRight is the "&<" range not-extend-right operator (a &< b). "&" then "<". range-functions.md §3.
 	tokNotExtendRight
 	// TokNotExtendLeft is the "&>" range not-extend-left operator (a &> b). "&" then ">". range-functions.md §3.

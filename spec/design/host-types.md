@@ -1,0 +1,405 @@
+# Host types, host casts, host operators and host GiST opclasses — design
+
+> The contract for **extensibility.md §14 steps 4c, 5, 6 and 7**: a host application registers its
+> own scalar **types** (§2), **casts** between them and other types (§5), **operators** over them
+> (§6, the decided [extensibility.md §4.2.2](extensibility.md)), and a **GiST operator class** that
+> lets jed's built-in GiST index accelerate those operators (§7). All of it is registered on the
+> immutable `Environment` (Model B, [extensibility.md §7](extensibility.md)); none of it is SQL DDL.
+> The worked example, built only on this surface, is PostgreSQL's `inet` and `cidr` (§11) — shipped
+> with each core as an example extension and exercised by the corpus. This doc is the contract all
+> three cores implement in lockstep (CLAUDE.md §2); the bytes are in
+> [../fileformat/format.md](../fileformat/format.md) (`format_version` 67).
+>
+> Status: **built** in all three cores. Capabilities `host.types`, `host.operators`,
+> `host.gist_opclass`; corpus `suites/types/host_inet.test`, `suites/types/host_inet_jed.test`,
+> `suites/query/host_inet_gist.test`, `suites/query/host_inet_gist_jed.test`.
+
+## 1. The decisions this slice takes
+
+[extensibility.md §3.2](extensibility.md) describes a capability ladder a host type climbs
+(Storable → Equatable → Ordered → Keyable → Indexed) with host-supplied `compare` and `key-encode`
+methods. This slice collapses the middle rungs into one rule, which removes every host comparator
+from the engine:
+
+> **A host type's value is its canonical body — a byte string the host's text input produces. Two
+> values are equal iff their bodies are equal, and one sorts before another iff its body is
+> bytewise smaller.**
+
+So every host type is Storable, Equatable, Ordered and Keyable at once, with no host `compare` or
+key encoder, and the compare/key invariant of extensibility.md §3.2 holds by construction (the key
+is the body under the `bytea` key encoding, whose `memcmp` order is the body order). A host whose
+type has a natural order designs its body so that bytes sort that way (an order-preserving prefix
+followed by whatever else the value needs — §11 does this for `inet`). A host type with no
+meaningful order still gets the byte order; its `ORDER BY` is then deterministic but arbitrary,
+which is the cost of the simplification. A host comparator, for a type whose order cannot be its
+bytes, is a follow-on (§12).
+
+The other decisions:
+
+- **Bytes are `bytea`'s.** On disk a host value is a `bytea` for every byte rule (value codec,
+  leaf regions, large values, key encoding, statistics). Only its type descriptor is new (§8).
+- **Identity is persisted inline.** Every persisted reference to a host type carries its name,
+  component id and version. There is no host-type catalog entry and so no lifecycle to manage.
+- **One version.** A host type carries `component_id` and one `version`. A file whose recorded
+  identity differs from the registration (or whose type is not registered) treats the type as
+  unavailable (§9). The five-field tuple of extensibility.md §7 is not needed yet.
+- **The GiST opclass is part of the type's registration** (one default opclass per type), so the
+  type's identity covers it. Its routines are `leaf_key`, `union` and `consistent`; jed keeps its
+  own deterministic `penalty` and `picksplit` (§7).
+- **Host operators are built as decided** in [extensibility.md §4.2.2](extensibility.md), with two
+  new lexed symbols, `<<=` and `>>=`, that have no built-in meaning (§6.1).
+
+## 2. Registering a type
+
+A host type has a name and two functions:
+
+- **input** — text → body, or an error. It is the type's `typinput`: it validates and
+  canonicalizes. A host error that is a jed error (one carrying a SQLSTATE) is raised as is; any
+  other error is `22P02` *invalid input syntax for type NAME: "TEXT"*.
+- **output** — body → text. It is the type's `typoutput`; it cannot fail.
+
+and an identity:
+
+- **`component_id`** — a non-empty string naming the implementation (`"jed.example/inet"`);
+  required.
+- **`version`** — a `u32`, default 0. Bump it when a change to the body format or its order would
+  make stored values or index entries wrong.
+
+Optionally, a **GiST opclass** (§7).
+
+| | Go | Rust | TS |
+|---|---|---|---|
+| type | `NewHostType(name, componentID, input, output)` → `*HostType`; `.WithVersion(v)`, `.WithGistOpclass(op)` | `HostType::new(name, component_id, input, output)`; `.with_version(v)`, `.with_gist_opclass(op)` | `{ name, componentId, version?, input, output, gist? }` |
+| input | `func(text string) ([]byte, error)` | `Fn(&str) -> Result<Vec<u8>>` | `(text: string) => Uint8Array` (throw to fail) |
+| output | `func(body []byte) string` | `Fn(&[u8]) -> String` | `(body: Uint8Array) => string` |
+| register | `EnvironmentBuilder.RegisterType(t)` | `EnvironmentBuilder::register_type(t)` | `EnvironmentBuilder.registerType(t)` |
+
+**Registration errors** (raised by the register call):
+
+| Case | SQLSTATE |
+|---|---|
+| The name is not a lowercase identifier (`[a-z_][a-z0-9_]*`, at most 63 bytes) | `42602` |
+| The name is a built-in type name or alias (`int4`, `text`, `bool`, …), or `record` | `42710` |
+| A host type of that name is already registered | `42710` |
+| An empty `component_id` | `22023` |
+
+Types are registered before the functions, casts and operators that name them; a host function's
+argument or result type may then be the host type's name. A host type name is case-folded like any
+identifier in SQL (`INET` is `inet`).
+
+**Name resolution.** A host type is found by name wherever SQL names a type: a column, a composite
+field, a domain's base, an array element (`inet[]`), `CAST(x AS inet)`, `x::inet`, a typed literal
+`inet '…'`, and a column-definition list. Host types are looked up after the built-in types and
+before the database's own types (composite, enum, domain), the way PostgreSQL finds `pg_catalog`
+first. `CREATE TYPE` or `CREATE DOMAIN` of a registered host type's name is `42710`. A type
+modifier on a host type (`inet(3)`) is `42601` *type modifier is not allowed for type "inet"*. There
+is no range over a host type.
+
+## 3. Values
+
+A host value is the pair (type, body). In the host API:
+
+| | Go | Rust | TS |
+|---|---|---|---|
+| kind | `ValHost` | `Value::Host` | `{ kind: "host", type, body }` |
+| build | `HostValue(typeName, body)` | `Value::host(type_name, body)` | `hostValue(typeName, body)` |
+| read | `v.HostTypeName()`, `v.HostBody()`; `v.String()` is the output text | `host_type_name()`, `host_body()`; `Display` is the output text | `.type`, `.body`; `renderValue` is the output text |
+
+- **Output to the client.** A result value of a host type is a host value. Its text form (the CLI,
+  `Value.String()`, `Scan` into a string) is the type's output.
+- **Parameters.** A bind parameter in a host-type context accepts a host value of that type, or a
+  text value, which the type's input parses (`22P02` on failure, as for any input). A host value of
+  another type is `22000`. An untyped `$N` whose only context is a host-type slot takes that type.
+- **Kernel arguments and results.** A host function whose argument is a host type receives host
+  values; a host function whose declared result is a host type returns one, built with the type's
+  name. The checked-result rule ([extensibility.md §4.2](extensibility.md)) extends: a host value
+  of another type, or any non-host value, is `22000`. The body a kernel returns is taken as
+  canonical — jed does not run it back through the input.
+- **Equality and order** compare bodies (§1): `=` `<>` `<` `<=` `>` `>=`, `IS [NOT] DISTINCT FROM`,
+  `IN`, `BETWEEN`, `= ANY`, `ORDER BY`, `MIN`/`MAX`, `DISTINCT`, `GROUP BY`, the set operations,
+  joins, hash and merge joins. Both sides must be the same host type, unless an implicit cast
+  reconciles them (§5.2). PostgreSQL's built-in `inet` order agrees with the bytes because §11
+  designs the body that way.
+- **Text in containers.** In an array (`array_out`) or composite (`record_out`) a host value is
+  rendered by its output and quoted by the text rules, as an enum label is. `to_json`/`to_jsonb`
+  render it as a JSON string of its output. `||` with text renders it by its output (PostgreSQL's
+  `anynonarray || text`), as do `concat` and `format`.
+- **`pg_typeof`**, `jed_columns.data_type`, `EXPLAIN` and error messages name the type by its name.
+  A constant renders in `EXPLAIN` and persisted expression text as `'OUTPUT'::name`.
+
+## 4. Where a host type may be used
+
+| Use | Allowed |
+|---|---|
+| table column, `NOT NULL`, `DEFAULT`, `CHECK`, generated column (stored or virtual) | yes |
+| `PRIMARY KEY`, `UNIQUE`, an ordered B-tree index, `FOREIGN KEY` between equal types | yes — keys are the `bytea` key of the body |
+| expression or partial index over a host-typed expression | yes, as for any keyable type |
+| `USING gist` index | yes when the type registers a GiST opclass (§7); otherwise `42704` |
+| `USING gin` (over `host[]`) | `0A000` (follow-on) |
+| `EXCLUDE` with a host operator | `0A000` (follow-on) |
+| array element (`inet[]`), composite field, domain base | yes |
+| range subtype | no such type (`42704`) |
+| attached database table | `0A000`, as for every user-defined type |
+
+## 5. Casts
+
+### 5.1 The I/O casts every host type has
+
+| Cast | Context | Runs |
+|---|---|---|
+| `text`/`varchar`/`bpchar` → `H` | explicit | input |
+| `H` → `text`/`varchar(n)`/`bpchar` | explicit | output (truncated to `n` by the varchar rule) |
+| `H` → `H` | identity | nothing |
+| an untyped string literal in an `H` context | implicit | input |
+
+The I/O casts are **immutable** (the host's input and output must be pure, §10). As for every
+cast to text in jed, `H → text` is explicit only ([types.md §5](types.md)). One level down,
+`text[] → H[]` and `H[] → text[]` cast element-wise. Any other cast to or from `H` is `42846`
+unless one is registered (§5.2).
+
+### 5.2 Registered casts
+
+A host registers a cast from one type to another, backed by a registered host function of
+exactly that one-argument signature:
+
+```
+register_cast(source, target, function_name, context)   -- context: explicit | assignment | implicit
+```
+
+At least one of `source` and `target` must be a host type. A registered cast **replaces** the I/O
+cast of the same pair (so a host can make `inet::text` render differently from the output, as
+PostgreSQL's `text(inet)` cast does). The cast takes the function's volatility, cost and identity;
+a persisted expression containing it records the function as a dependency
+([extensibility.md §7.1/§8.1](extensibility.md)), exactly as a call would.
+
+| Context | Applies in |
+|---|---|
+| explicit | `CAST(x AS T)`, `x::T` |
+| assignment | the above, and storing into a column, a composite field, or a domain of type `T` (`INSERT`, `UPDATE`, `MERGE`, `ON CONFLICT`, a `DEFAULT`, a generated column) |
+| implicit | the above, and reconciling operands: a comparison between `S` and `T` (§3), and the argument matching of host functions and host operators (§6.2) |
+
+Implicit casts are used in exactly those two places. `CASE`/`COALESCE`/`GREATEST`/`LEAST`, `VALUES`
+columns and set-operation columns do not unify a host type with another type (`42804`, follow-on).
+A comparison between `S` and `T` applies the implicit cast `S → T` when one is registered and
+`T → S` is not, and the reverse when only `T → S` is; with neither or both, it is `42883`.
+
+**Registration errors:**
+
+| Case | SQLSTATE |
+|---|---|
+| An unknown type name | `42704` |
+| Neither type is a host type | `0A000` |
+| `source` equals `target` | `42P17` |
+| No registered function of that name taking exactly (`source`) and returning `target` | `42883` |
+| A second cast for the same (`source`, `target`) | `42710` |
+
+## 6. Host operators
+
+Built as decided in [extensibility.md §4.2.2](extensibility.md): `register_operator(symbol,
+function_name, left_type, right_type)` binds an existing binary symbol to a registered host
+function of exactly that two-argument signature, for operand types the built-in operators reject.
+The registration errors, the not-overloadable set (comparisons, regex operators, keyword forms,
+prefix operators), and "the built-in resolution runs first and its error stands when no host
+operator matches" are as written there. The overloadable symbols are carried as shared data
+(`overloadable_operators` in [../functions/catalog.toml](../functions/catalog.toml)).
+
+| | Go | Rust | TS |
+|---|---|---|---|
+| register | `EnvironmentBuilder.RegisterOperator(symbol, function, left, right)` | `register_operator(symbol, function, left, right)` | `registerOperator({ symbol, function, left, right })` |
+
+### 6.1 Two new symbols: `<<=` and `>>=`
+
+The lexer gains `<<=` and `>>=` as single tokens at the "any other operator" precedence (the rung of
+`<<` and `&&`, left-associative). **No built-in operator uses them**: they exist so that a host can
+overload them, as PostgreSQL's `inet` does (*is contained by or equals*, *contains or equals*). This
+does not make lexing depend on the environment — the tokens are lexed always — and it changes no
+SQL that parsed before: `a <<= b` was `a << = b`, a syntax error. `->>=` still lexes as `->>` `=`
+and `#>>=` as `#>>` `=`. With no host overload, `a <<= b` is `42883` *operator does not exist*.
+
+### 6.2 Implicit casts in matching
+
+Host function and host operator matching ([arg-coercion.md §4](arg-coercion.md)) gains one
+coercion: an argument of type `S` admits a host slot of type `T` when an **implicit** cast `S → T`
+is registered, at a cost of **10** per such argument (above every built-in band, so a built-in
+conversion is always preferred). The argument is converted by the cast function before the kernel
+runs, on the row and batch paths alike. A tie is `42725`.
+
+## 7. Host GiST operator classes
+
+A host type may carry one GiST operator class. It is the default opclass for (type, `gist`):
+
+```
+gist_opclass {
+  name                                   -- e.g. "inet_ops"; accepted in CREATE INDEX (§7.3)
+  operators: [(symbol, right_type)]      -- each a registered host operator (symbol, this type, right_type)
+  leaf_key(body)            -> bytes     -- optional; the identity by default
+  union(a: bytes, b: bytes) -> bytes     -- a bound covering both
+  consistent(bound: bytes, symbol, query: Value) -> bool
+}
+```
+
+| | Go | Rust | TS |
+|---|---|---|---|
+| opclass | `HostGistOpclass{Name, Operators, LeafKey, Union, Consistent}` | `HostGistOpclass { name, operators, leaf_key, union, consistent }` | `{ name, operators, leafKey?, union, consistent }` |
+
+- **`consistent(bound, symbol, query)`** answers *could a row whose value lies under `bound`
+  satisfy `value SYMBOL query`?* It is called on interior bounds (descend iff true) and on leaf
+  bounds (a candidate iff true). It may be lossy: every candidate row is **always rechecked** by
+  evaluating the operator ([gist.md §5](gist.md), the GIN always-recheck posture), so a `true` that
+  should have been `false` costs work, never a wrong row. A `false` that should have been `true`
+  loses rows — the host's soundness obligation. `query` is the operator's right operand, already
+  of `right_type` (never NULL: a NULL query matches nothing and the gather is skipped).
+- **`union(a, b)`** must cover both: every value whose leaf key is under `a` or `b` must be under
+  the result, in the sense `consistent` uses.
+- **The tree is jed's.** The bound order is the bound's **bytes** (the scalar `=` opclass rule,
+  [gist.md §4](gist.md)); `penalty` is jed's merged-bytes rule and `picksplit` its median split
+  ([gist.md §3/§4.1](gist.md)), both computed through the host `union`. So the tree's shape — and
+  its pages — is a pure function of the leaf set and the host routines, and is cross-core identical
+  when they are.
+- **Registration errors:** an operator `(symbol, type, right)` that is not a registered host
+  operator is `42883`; an empty name is `42602`.
+
+### 7.1 Bound bytes
+
+A host component bound is `u16 len ‖ bytes` — self-delimiting, so it composes in a multi-column
+bound ([gist.md §5.2](gist.md)) like any component. A bound longer than 1024 bytes is `54000`
+*index row size exceeds maximum for index* at the write that produces it (the page must hold a
+node of `GIST_FANOUT` entries).
+
+### 7.2 Reads
+
+A conjunct `col SYMBOL q` of a `WHERE` (an AND-chain conjunct, as for range_ops) is a **host GiST
+bound** when `col` is a bare column of a GiST index key whose type's opclass lists
+`(SYMBOL, right_type)`, the conjunct resolved to that host operator with `col` as its left operand
+uncast, and `q` is a constant or parameter as [gin.md §6](gin.md) defines one. The gather descends
+the resident tree with `consistent`, fetches candidates in storage-key order, and rechecks the full
+`WHERE`. It serves `SELECT` and GiST-bounded `UPDATE`/`DELETE`, partial GiST indexes (§5.1 of
+gist.md), and a multi-column GiST index whose every column is constrained (gist.md §5.2, a host
+component counting as accelerable). The commuted form `q SYMBOL col`, the join-sibling query
+(gist.md §6.1) and `EXCLUDE` are follow-ons. A GiST bound ranks as range_ops does
+([cost.md §3](cost.md)); the scan charges the descent's `page_read` and `gist_descent`, and nothing
+for the host routines (§10). The estimator gives a host GiST bound the `matching` access class
+([estimator.md §7](estimator.md)) — the class it gives a range `&&`.
+
+### 7.3 The opclass name in `CREATE INDEX`
+
+`index_element` gains an optional operator-class name after the key, PostgreSQL's
+`index_elem opt_qualified_name`:
+
+```sql
+CREATE INDEX ON hosts USING gist (addr inet_ops)
+```
+
+An opclass name is accepted only when it names the default opclass the key already gets: a host
+type's registered opclass name for `gist`. Any other name — including a built-in opclass name,
+whose acceptance is a follow-on — is `42704` *operator class "x" does not exist for access method
+"gist"*. The name is not persisted (it changes nothing), and `jed_indexes` and the CLI dump omit
+it. (PostgreSQL's `inet` has no *default* GiST opclass, so a PostgreSQL index needs the name; jed
+accepts it with or without.)
+
+## 8. Format (`format_version` 67)
+
+The *Stable type codes* gain **`25` = host type**, legal wherever a type is persisted: a column, a
+composite field, an array element descriptor, and a domain's base. After the code (in a column, in
+its typmod slot) come
+
+```
+u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version
+```
+
+with `name` a valid host type name (§2) and `component_id` non-empty (`XX001` otherwise). **Type
+code 25 is a `bytea` for every other byte rule**: the value codec, the leaf regions, large values,
+the key encoding (and so a primary-key member is never elided from the leaf), GIN eligibility
+(none), and the statistics. A GiST component bound over a host column is §7.1's. A file with no
+host type is byte-identical to v66 apart from the version byte and the meta CRC. The
+`host_inet_table` golden pins the shape (written with the inet example extension, §11). Readers
+accept only the exact current version.
+
+## 9. A host type that is missing or changed on reopen
+
+A file records each host type's identity where it is used (§8). When a database is opened, a
+persisted host type whose name is not registered, or whose registered `component_id` or `version`
+differs, is **unavailable** for that handle. The database opens; the verdict is per object
+([extensibility.md §11](extensibility.md)):
+
+- A statement that **references a column** whose type is or contains an unavailable host type
+  (`SELECT *` included) is `XX002` *type "inet" is not available: …* naming the reason (not
+  registered / registered with a different component or version).
+- A **write** to a table with such a column (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`) is
+  `XX002`, as is `CREATE INDEX` on it, `ALTER TABLE` other than `DROP COLUMN` of the column, and
+  `REINDEX`.
+- Statements that touch neither — other tables, `SELECT count(*)`, other columns by name — work.
+- `DROP TABLE` and `ALTER TABLE … DROP COLUMN` of the unavailable column work.
+- A GiST index over the column is not loaded into a resident tree (its routines are unknown) and is
+  never used.
+- A view, composite or domain over the type fails the same way when used.
+
+The rule is conservative on purpose: jed cannot interpret the bytes without the host, so it neither
+renders, compares, nor rewrites them. Because a host type's order is its bytes, an index that is
+merely *read* would be sound, but no read reaches one without referencing the column.
+
+## 10. Cost and determinism
+
+- **Cost.** An I/O cast charges what any cast charges (`operator_eval`). A registered cast, a host
+  function and a host operator charge the function's declared cost. GiST routines charge nothing of
+  their own; the scan charges `page_read`/`gist_descent` as for any GiST index. Comparison,
+  hashing and key encoding of a host value are jed's byte operations, metered as for `bytea`. A
+  host input or output is host code ([extensibility.md §9](extensibility.md)): it is not a sandbox.
+- **Determinism.** The host owns cross-core identity of its input, output and opclass routines
+  ([extensibility.md §2](extensibility.md)). Given identical host code, every jed operation over a
+  host type is byte-identical across cores, because equality, order, keys and the GiST tree shape
+  are functions of the bytes the host produced. The inet example is held to this by the corpus.
+
+## 11. The worked example: `inet` and `cidr`
+
+Each core ships an **inet extension**, written only against §2–§7 (Go
+`impl/go/hostext/inet`, Rust `jed::hostext::inet`, TS `impl/ts/src/hostext/inet.ts`), that
+registers PostgreSQL's `inet` and `cidr` ([network types](https://www.postgresql.org/docs/18/datatype-net-types.html)).
+The corpus loads it with the directive `# load-extension: inet`. Its behavior tracks PostgreSQL 18
+(`network.c`, `inet_net_pton.c`, `inet_cidr_ntop.c`), oracle-checked.
+
+**Body.** `family ‖ network ‖ bits ‖ address`: `family` is `0x04` (IPv4) or `0x06` (IPv6),
+`network` the address masked to `bits` (4 or 16 bytes), `bits` the mask length, `address` the full
+address. Byte order is PostgreSQL's `network_cmp` order: family, then the common network prefix,
+then the mask length, then the whole address. `inet` and `cidr` share the layout; a `cidr`'s
+address equals its network.
+
+**Input/output.** `inet` accepts `address[/bits]` (IPv4 dotted quad, IPv6 in any RFC 4291 form
+including an embedded IPv4 tail); `cidr` also accepts PostgreSQL's abbreviated IPv4 forms (`10/8`,
+`10.1`, the classful default mask) and rejects bits set right of the mask (`22P02` *invalid cidr
+value*, detail *Value has bits set to right of mask.*). Output follows PostgreSQL: `inet` omits
+`/32` (`/128`) on a host, `cidr` always shows the mask, IPv6 is compressed by
+`inet_cidr_ntop`'s rules.
+
+**Casts.** `cidr → inet` implicit, `inet → cidr` assignment (both via functions, as PostgreSQL's
+`inet(cidr)`/`cidr(inet)`), and `inet → text`/`cidr → text` explicit via `text(inet)` (always with
+the mask, as PostgreSQL's cast does).
+
+**Functions** (all immutable, cross-core): `abbrev`, `broadcast`, `family`, `host`, `hostmask`,
+`inet_merge`, `inet_same_family`, `masklen`, `netmask`, `network`, `set_masklen`, `text`,
+`cidr`, `inet`.
+
+**Operators:** `<<` `<<=` `>>` `>>=` `&&` over `(inet, inet)`; `+ (inet, i64)`, `+ (i64, inet)`,
+`- (inet, i64)` and `- (inet, inet) → i64`. A `cidr` operand reaches them through the implicit cast,
+except the four opclass operators also registered over `(cidr, inet)`, `(inet, cidr)` and
+`(cidr, cidr)` so a `cidr` column is indexable without a cast. PostgreSQL's `~`, `&` and `|` are
+not available: jed lexes no `&`/`|` operator and no prefix operator is overloadable
+(extensibility.md §4.2.2).
+
+**GiST opclass `inet_ops`** on both types, accelerating `&&`, `<<`, `<<=`, `>>`, `>>=`. A bound is
+`family ‖ bits ‖ prefix` (the common prefix of every network under it, `bits` its length; family
+`0x00` covers both families). `union` keeps the common prefix; `consistent` descends iff the bound's
+prefix and the query's network agree on their first `min(bits, query bits)` bits (and the family
+matches) — necessary for all five operators, so it is sound; the recheck makes it exact.
+
+## 12. Follow-ons
+
+- A host **comparator** (and key encoder) for a type whose order cannot be its bytes; a
+  non-orderable host type (no `<`, `ORDER BY` `42883`).
+- Implicit host casts in `CASE`/`COALESCE`/`VALUES`/set-operation unification.
+- `GIN` over a host-type array; a host GIN opclass.
+- `EXCLUDE` with a host operator; the commuted `q SYMBOL col` and join-sibling GiST bounds.
+- Built-in opclass names in `CREATE INDEX`.
+- A declared per-type cost for input/output; the §9 cost-admission gate for host types.
+- Separate storage and semantic versions, so a semantic bump invalidates indexes but not values.
+- Prefix host operators (PostgreSQL's `~inet`).

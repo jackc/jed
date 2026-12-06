@@ -1,6 +1,9 @@
 package jed
 
-import "fmt"
+import (
+	"fmt"
+	"sync"
+)
 
 // Host extensions (spec/design/extensibility.md §4.2 / §5.1 / §7) — the injection seam a host
 // application uses to register its own SCALAR FUNCTIONS OVER EXISTING TYPES. This is delivery step 3
@@ -161,8 +164,8 @@ func (f *HostFunction) WithSemanticVersion(v uint32) *HostFunction { f.semanticV
 // resolver + evaluator use).
 type hostFuncEntry struct {
 	name       string
-	argTypes   []scalarType
-	result     scalarType
+	argTypes   []hostSigType
+	result     hostSigType
 	volatility Volatility
 	crossCore  bool
 	cost       int64
@@ -243,9 +246,14 @@ func (f *hostFuncEntry) callBatch(args [][]Value, n int) ([]Value, error) {
 // only ever sees values of its declared types. needed is false when v is already of that type.
 func (f *hostFuncEntry) coerceArg(i int, v Value) (out Value, needed bool) {
 	switch {
-	case f.argTypes[i] == scalarDecimal && v.kind == ValInt:
+	case f.argTypes[i].host != nil:
+		if v.kind == ValHost && v.host().t != f.argTypes[i].host {
+			return hostValueOf(f.argTypes[i].host, v.host().body), true
+		}
+		return v, false
+	case f.argTypes[i].scalar == scalarDecimal && v.kind == ValInt:
 		return DecimalValue(decimalFromInt64(v.num)), true
-	case f.argTypes[i] == scalarFloat64 && v.kind == ValFloat32:
+	case f.argTypes[i].scalar == scalarFloat64 && v.kind == ValFloat32:
 		return Float64Value(float64(v.f32())), true
 	}
 	return v, false
@@ -317,25 +325,90 @@ func (f *hostFuncEntry) shapeError(n, got int) error {
 // stable resolved id.
 type hostRegistry struct {
 	functions []hostFuncEntry
+	// types is every registered host type (host-types.md §2), by name in typesByName.
+	types       []*hostTypeEntry
+	typesByName map[string]*hostTypeEntry
+	casts       []hostCastEntry
+	operators   []hostOperatorEntry
+	// placeholders caches the unavailable entries bindType makes for persisted identities the
+	// environment does not provide (keyed by name, component and version), under mu.
+	mu           sync.Mutex
+	placeholders map[string]*hostTypeEntry
+}
+
+// freezeHosts builds the frozen registry of an Environment from the builder: the host type entries
+// are copied, and every signature type in the functions, casts, operators and opclasses is remapped
+// to the copies, so later builder changes never reach a built Environment.
+func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
+	r := &hostRegistry{typesByName: make(map[string]*hostTypeEntry, len(b.types))}
+	remap := make(map[*hostTypeEntry]*hostTypeEntry, len(b.types))
+	for _, e := range b.types {
+		c := *e
+		remap[e] = &c
+		r.types = append(r.types, &c)
+		r.typesByName[c.name] = &c
+	}
+	sig := func(t hostSigType) hostSigType {
+		if t.host != nil {
+			t.host = remap[t.host]
+		}
+		return t
+	}
+	for _, c := range r.types {
+		if c.gist != nil {
+			g := *c.gist
+			g.ops = make([]hostGistOp, len(c.gist.ops))
+			for i, op := range c.gist.ops {
+				g.ops[i] = hostGistOp{symbol: op.symbol, right: sig(op.right)}
+			}
+			c.gist = &g
+		}
+	}
+	r.functions = make([]hostFuncEntry, len(b.functions))
+	for i, f := range b.functions {
+		f.argTypes = append([]hostSigType(nil), f.argTypes...)
+		for j := range f.argTypes {
+			f.argTypes[j] = sig(f.argTypes[j])
+		}
+		f.result = sig(f.result)
+		r.functions[i] = f
+	}
+	for _, c := range b.casts {
+		c.source, c.target = sig(c.source), sig(c.target)
+		r.casts = append(r.casts, c)
+	}
+	for _, o := range b.operators {
+		o.left, o.right = sig(o.left), sig(o.right)
+		r.operators = append(r.operators, o)
+	}
+	return r
+}
+
+// thawHosts fills a builder from a frozen registry (Environment.ToBuilder): the entries are copied
+// back the same way, so the builder never mutates the Environment's.
+func (b *EnvironmentBuilder) thawHosts(r *hostRegistry) {
+	frozen := &EnvironmentBuilder{types: r.types, functions: r.functions, casts: r.casts, operators: r.operators}
+	copied := frozen.freezeHosts()
+	b.types, b.functions, b.casts, b.operators = copied.types, copied.functions, copied.casts, copied.operators
 }
 
 // resolveHostFunction validates a host function and resolves its type names (the registration half
 // of EnvironmentBuilder.RegisterFunction): a negative cost is 22023, an unknown argument/result type
 // name 42704.
-func resolveHostFunction(f *HostFunction) (hostFuncEntry, error) {
+func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry, error) {
 	if f.cost < 0 {
 		return hostFuncEntry{}, newError(InvalidParameterValue, "host function "+f.name+": cost must be non-negative")
 	}
-	argTypes := make([]scalarType, len(f.argTypeNames))
+	argTypes := make([]hostSigType, len(f.argTypeNames))
 	for i, n := range f.argTypeNames {
-		st, ok := scalarTypeFromName(n)
-		if !ok {
+		st, err := b.sigType(n)
+		if err != nil {
 			return hostFuncEntry{}, newError(UndefinedObject, "host function "+f.name+": unknown argument type "+n)
 		}
 		argTypes[i] = st
 	}
-	result, ok := scalarTypeFromName(f.resultName)
-	if !ok {
+	result, err := b.sigType(f.resultName)
+	if err != nil {
 		return hostFuncEntry{}, newError(UndefinedObject, "host function "+f.name+": unknown result type "+f.resultName)
 	}
 	return hostFuncEntry{
@@ -368,12 +441,12 @@ func (r *hostRegistry) hasFunction(name string) bool {
 
 // resolveHost resolves (name, arg types) to a host-function id (a stable index) by exact scalar
 // signature. Reports false ⇒ no host overload (the caller falls through to 42883). nil-safe.
-func (r *hostRegistry) resolveHost(name string, argTypes []scalarType) (int, bool) {
+func (r *hostRegistry) resolveHost(name string, argTypes []hostSigType) (int, bool) {
 	if r == nil {
 		return 0, false
 	}
 	for i := range r.functions {
-		if r.functions[i].name == name && sameHostSig(r.functions[i].argTypes, argTypes) {
+		if r.functions[i].name == name && sameSig(r.functions[i].argTypes, argTypes) {
 			return i, true
 		}
 	}
@@ -399,24 +472,16 @@ func (r *hostRegistry) overloads(name string, arity int) []int {
 // function returns the registered function at id (an index from resolveHost).
 func (r *hostRegistry) function(id int) *hostFuncEntry { return &r.functions[id] }
 
-func sameHostSig(a, b []scalarType) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // valueMatchesResult reports whether v is a valid value for declared scalar result type ty — used
 // to check a host kernel's return against its declared result type, so a misbehaving host function
 // cannot leak a wrong-typed value into jed's strict type system (defense of jed's own invariants —
 // the host owns its consequences, CLAUDE.md §13, but jed's codecs/comparators must never see a type
 // violation). NULL is always valid (a strict function may still return NULL for non-null args).
-func valueMatchesResult(v Value, ty scalarType) bool {
+func valueMatchesResult(v Value, sig hostSigType) bool {
+	if sig.host != nil || v.kind == ValHost {
+		return v.kind == ValNull || (v.kind == ValHost && sig.host != nil && v.host().name == sig.host.name)
+	}
+	ty := sig.scalar
 	switch v.kind {
 	case ValNull:
 		return true

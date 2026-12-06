@@ -64,6 +64,9 @@ const (
 	// rtTime is the time family (time of day, spec/design/time.md). A strict island — compares only
 	// with itself; no implicit `time → interval` (time.md §9).
 	rtTime
+	// rtHost is a host type (spec/design/host-types.md): host carries its registered entry.
+	// Comparable only with the same host type, by canonical body (§3).
+	rtHost
 )
 
 // isFloatKind reports whether a resolvedType is one of the two float kinds.
@@ -84,6 +87,7 @@ type resolvedType struct {
 	comp  *compositeRType // valid when kind == rtComposite
 	elem  *resolvedType   // valid when kind == rtArray (the element type)
 	enum  *enumType       // valid when kind == rtEnum
+	host  *hostTypeEntry  // valid when kind == rtHost
 }
 
 // compositeRType is the resolved shape of a composite type — its (optional) name and resolved field
@@ -290,6 +294,8 @@ func rtName(t resolvedType) string {
 		return "jsonpath"
 	case rtEnum:
 		return t.enum.Name
+	case rtHost:
+		return t.host.name
 	case rtComposite:
 		// A named composite is its type name; an anonymous ROW(...) is "record" (PG).
 		if t.comp != nil && t.comp.named {
@@ -706,6 +712,9 @@ const (
 	// reConstEnum is an enum constant (spec/design/enum.md): the shared label entry of its type, held
 	// in cEnum. Outside the fold value domain (planner.md §3.7).
 	reConstEnum
+	// reConstHost is a host-type constant (spec/design/host-types.md §3): a literal read by the
+	// type's input at resolve, held in cHost.
+	reConstHost
 	// reConstBpchar is a bpchar constant — the value with its padding, held in cText
 	// (spec/design/bpchar.md §2): a string literal adapted to bpchar, or a folded `'x'::char(n)`.
 	reConstBpchar
@@ -1459,6 +1468,11 @@ type rExpr struct {
 	init *initPlan
 	// reConstEnum: the enum constant's shared label entry.
 	cEnum *enumLabel
+	// reConstHost: the host value.
+	cHost Value
+	// reHostFunc: the call is a host OPERATOR (cText its symbol), rendered infix (extensibility.md
+	// §4.2.2).
+	hostOp bool
 	// reEnumFunc: the support function and the enum type's label table captured at resolve.
 	efunc  enumFunc
 	enumTy *enumType

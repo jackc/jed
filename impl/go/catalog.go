@@ -322,10 +322,11 @@ type foreignKey struct {
 type hostFuncDep struct {
 	// Name is the (exact) SQL function name — the correlation key to a re-resolved reHostFunc node.
 	Name string
-	// ArgTypes is the exact scalar argument signature — with Name, identifies which overload this pins.
-	ArgTypes []scalarType
-	// Result is the declared scalar result type at CREATE INDEX (recorded for completeness).
-	Result scalarType
+	// ArgTypes is the exact argument signature — with Name, identifies which overload this pins. A
+	// host-type argument is persisted with its type's identity (host-types.md §8).
+	ArgTypes []hostSigType
+	// Result is the declared result type at CREATE INDEX (recorded for completeness).
+	Result hostSigType
 	// ComponentID is the host's stable component identity at CREATE INDEX. Required for an
 	// index-backing function; a reopen whose registry supplies a different one makes the index unusable.
 	ComponentID string
@@ -773,6 +774,10 @@ type colType struct {
 	// (spec/design/enum.md §3), else nil: the codec maps a stored sort key to its shared label entry
 	// through it. Rebuilt for every table that uses the type when ALTER TYPE … ADD VALUE changes it.
 	Enum *enumType
+	// Host is the host type's entry when this is a host ColType (spec/design/host-types.md §8),
+	// else nil. Scalar is scalarBytea: the codec, leaf regions, keys and statistics treat the body
+	// as a bytea, and the decode entry points wrap each body in a host value of this type.
+	Host *hostTypeEntry
 }
 
 // mentionsEnum reports whether this resolved type mentions the enum type name, at any depth (a

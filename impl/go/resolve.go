@@ -5193,7 +5193,9 @@ func collatedValueCmp(coll *compiledCollation, a, b Value, m *costMeter) (int, e
 	return collatedCmp(coll, a.stringView(), b.stringView())
 }
 
-func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+// resolveBuiltinBinary is the built-in resolution of a binary operator (resolveBinary adds the host
+// operators).
+func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	switch b.Op {
 	case opAdd, opSub, opMul, opDiv, opMod:
 		// jsonb `-` is the delete operator (json-sql-functions.md §1, J6), NOT arithmetic — its right
@@ -5486,6 +5488,18 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 				fmt.Sprintf("operator does not exist: %s #- text[]", rtName(baseTy)))
 		}
 		return resolveJSONbDelete(s, true, b.Rhs, rbase, ag, params)
+	case opStrictlyLeftEq, opStrictlyRightEq:
+		// No built-in operator uses `<<=` / `>>=` (host-types.md §6.1).
+		_, lt, err := resolve(s, b.Lhs, nil, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		_, rt, err := resolve(s, b.Rhs, nil, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		return nil, resolvedType{}, newError(UndefinedFunction,
+			fmt.Sprintf("operator does not exist: %s %s %s", rtName(lt), binaryOpSymbol(b.Op), rtName(rt))).hinted(hintOperatorNoMatch)
 	default: // OpAnd, OpOr
 		rl, lt, err := resolve(s, b.Lhs, nil, ag, params)
 		if err != nil {

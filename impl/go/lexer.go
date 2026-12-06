@@ -439,6 +439,10 @@ func lexRaw(sql string, starts *[]int, tokStart *int) ([]token, error) {
 				// `<@` is the array contained-by operator (grammar.md §40), scanned greedily.
 				tokens = append(tokens, token{Kind: tokContainedBy})
 				i += 2
+			} else if i+2 < len(b) && b[i+1] == '<' && b[i+2] == '=' {
+				// `<<=` has no built-in meaning: a host may overload it (host-types.md §6.1).
+				tokens = append(tokens, token{Kind: tokStrictlyLeftEq})
+				i += 3
 			} else if i+1 < len(b) && b[i+1] == '<' {
 				// `<<` is the range strictly-left operator (range-functions.md §3), scanned greedily.
 				tokens = append(tokens, token{Kind: tokStrictlyLeft})
@@ -538,6 +542,10 @@ func lexRaw(sql string, starts *[]int, tokStart *int) ([]token, error) {
 			if i+1 < len(b) && b[i+1] == '=' {
 				tokens = append(tokens, token{Kind: tokGe})
 				i += 2
+			} else if i+2 < len(b) && b[i+1] == '>' && b[i+2] == '=' {
+				// `>>=` has no built-in meaning: a host may overload it (host-types.md §6.1).
+				tokens = append(tokens, token{Kind: tokStrictlyRightEq})
+				i += 3
 			} else if i+1 < len(b) && b[i+1] == '>' {
 				// `>>` is the range strictly-right operator (range-functions.md §3), scanned greedily.
 				tokens = append(tokens, token{Kind: tokStrictlyRight})

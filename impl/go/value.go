@@ -88,6 +88,10 @@ const (
 	// ValTime is a time of day (time, time without time zone): microseconds since midnight, from
 	// 00:00:00 through 24:00:00 inclusive. Scan produces a [time.Duration] since midnight.
 	ValTime
+	// ValHost is a value of a host type (spec/design/host-types.md): its type name and canonical
+	// body. [Value.String] returns the type's text output; [Value.HostTypeName] and
+	// [Value.HostBody] read it; Scan into *string reads the output text. Build one with [HostValue].
+	ValHost
 )
 
 // unfetchedValue is the on-disk form of a lazily-loaded value (spec/design/large-values.md §14,
@@ -735,6 +739,9 @@ func (v Value) String() string {
 	case ValEnum:
 		// An enum renders its label (enum_out, spec/design/enum.md §2).
 		return v.enumLabel().Label
+	case ValHost:
+		// A host value renders through its type's output (host-types.md §3).
+		return v.host().output()
 	case valUnfetched:
 		panic("BUG: unfetched large value escaped the storage layer")
 	default:
@@ -900,6 +907,10 @@ func (v Value) eq3(o Value) threeValued {
 	if v.kind == ValEnum && o.kind == ValEnum {
 		return bool3(bytes.Equal(v.enumLabel().SortKey, o.enumLabel().SortKey))
 	}
+	// Host values compare by canonical body (host-types.md §1).
+	if v.kind == ValHost && o.kind == ValHost {
+		return bool3(v.host().body == o.host().body)
+	}
 	// Composite `=` is element-wise 3VL (PG row comparison, spec/design/composite.md §5): FALSE if
 	// any field is FALSE; else UNKNOWN if any field is UNKNOWN; else TRUE. So a FALSE field
 	// dominates a NULL field. Arity matches (the resolver only compares two composites of the same
@@ -1035,6 +1046,9 @@ func (v Value) lt3(o Value) threeValued {
 	if v.kind == ValEnum && o.kind == ValEnum {
 		return bool3(bytes.Compare(v.enumLabel().SortKey, o.enumLabel().SortKey) < 0)
 	}
+	if v.kind == ValHost && o.kind == ValHost {
+		return bool3(v.host().body < o.host().body)
+	}
 	// Composite `<` is lexicographic with PG row-comparison NULL propagation
 	// (spec/design/composite.md §5): the first field that is not equal decides via its own `<`; a
 	// field whose `=` is UNKNOWN (a NULL operand) makes the whole comparison UNKNOWN; all-equal rows
@@ -1110,6 +1124,9 @@ func (v Value) gt3(o Value) threeValued {
 	}
 	if v.kind == ValEnum && o.kind == ValEnum {
 		return bool3(bytes.Compare(v.enumLabel().SortKey, o.enumLabel().SortKey) > 0)
+	}
+	if v.kind == ValHost && o.kind == ValHost {
+		return bool3(v.host().body > o.host().body)
 	}
 	// Composite `>` — the lexicographic mirror of `<` (spec/design/composite.md §5).
 	if v.kind == ValComposite && o.kind == ValComposite {

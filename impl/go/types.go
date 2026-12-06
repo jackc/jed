@@ -483,7 +483,10 @@ type dataType struct {
 	// Enum is the enum reference when this is a user-defined enum type (spec/design/enum.md), else
 	// nil — by name, like Comp; the label table lives once in the catalog.
 	Enum *enumRef
-	// Scalar is the inner scalar type when Comp, Array, Range, Record, and Enum are all nil.
+	// Host is the host type reference when this is a host type (spec/design/host-types.md), else
+	// nil — its persisted identity, bound to the environment's entry.
+	Host *hostTypeRef
+	// Scalar is the inner scalar type when Comp, Array, Range, Record, Enum, and Host are all nil.
 	// Meaningless otherwise.
 	Scalar scalarType
 }
@@ -575,6 +578,9 @@ func (t dataType) ScalarTy() scalarType {
 		panic("BUG: enum type " + t.Enum.Name + " used where a scalar was expected; the enum " +
 			"path must branch before this point (spec/design/enum.md)")
 	}
+	if t.Host != nil {
+		panic("BUG: host type " + t.Host.Name + " used where a scalar was expected (spec/design/host-types.md)")
+	}
 	return t.Scalar
 }
 
@@ -630,6 +636,9 @@ func (t dataType) CanonicalName() string {
 	if t.Enum != nil {
 		return t.Enum.Name
 	}
+	if t.Host != nil {
+		return t.Host.Name
+	}
 	if t.Record != nil {
 		return "record"
 	}
@@ -651,7 +660,7 @@ func (t dataType) CanonicalName() string {
 // (0A000), and family branches fall through to their composite/array handling.
 
 func (t dataType) isScalar() bool {
-	return t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil
+	return t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil && t.Host == nil
 }
 
 // IsInteger reports whether this is a scalar integer type (false for a composite/array).

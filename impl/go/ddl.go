@@ -67,9 +67,9 @@ func walkIndexExprHostFuncs(node *rExpr, visit func(*rExpr) error) error {
 // hostDepArgCodes maps a dependency's argument types to their stable on-disk type codes — the
 // tie-break key for the (name, arg-type codes) sort that fixes the on-disk dependency order (§8).
 func hostDepArgCodes(d hostFuncDep) []byte {
-	out := make([]byte, len(d.ArgTypes))
-	for i, a := range d.ArgTypes {
-		out[i] = typeCodeForScalar(a)
+	var out []byte
+	for _, a := range d.ArgTypes {
+		out = appendSigType(out, a)
 	}
 	return out
 }
@@ -128,13 +128,13 @@ func collectHostDeps(node *rExpr, reg *hostRegistry, requireImmutable bool, site
 				"host function "+n.cText+" used in "+site+" must declare a component identity")
 		}
 		for _, d := range *out {
-			if d.Name == hf.name && sameHostSig(d.ArgTypes, hf.argTypes) {
+			if d.Name == hf.name && sameSig(d.ArgTypes, hf.argTypes) {
 				return nil // already recorded this signature
 			}
 		}
 		*out = append(*out, hostFuncDep{
 			Name:            hf.name,
-			ArgTypes:        append([]scalarType(nil), hf.argTypes...),
+			ArgTypes:        append([]hostSigType(nil), hf.argTypes...),
 			Result:          hf.result,
 			ComponentID:     *hf.componentID,
 			SemanticVersion: hf.semanticVersion,
@@ -181,7 +181,7 @@ func verifyCheckHostDeps(name string, node *rExpr, reg *hostRegistry, deps []hos
 // by signature, component identity, and semantic version.
 func hostDepMatches(hf *hostFuncEntry, deps []hostFuncDep) bool {
 	for _, d := range deps {
-		if d.Name == hf.name && sameHostSig(d.ArgTypes, hf.argTypes) &&
+		if d.Name == hf.name && sameSig(d.ArgTypes, hf.argTypes) &&
 			hf.componentID != nil && *hf.componentID == d.ComponentID &&
 			hf.semanticVersion == d.SemanticVersion {
 			return true

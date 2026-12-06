@@ -3493,6 +3493,10 @@ func binaryOpSymbol(op binaryOp) string {
 		return "#-"
 	case opJsonPathExists:
 		return "@?"
+	case opStrictlyLeftEq:
+		return "<<="
+	case opStrictlyRightEq:
+		return ">>="
 	default: // OpJsonPathMatch
 		return "@@"
 	}
@@ -4363,9 +4367,11 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 	}
 	// Host-registered scalar function (extensibility.md §4.2): exact scalar signature, no implicit
 	// promotion. index holds the frozen-registry id; cText carries the name for EXPLAIN.
-	if id, result, ok := resolveHostScalar(s, name, tys); ok {
+	hostIDs := hostRegistryOf(s).overloads(name, len(tys))
+	if id, ok := hostExactMatch(hostRegistryOf(s), hostIDs, tys); ok {
 		params.attemptUnsafe = true
-		return &rExpr{kind: reHostFunc, index: id, cText: name, sargs: rargs, result: result}, resolvedTypeOf(result), nil
+		r, t := hostCallNode(hostRegistryOf(s), id, name, rargs, false)
+		return r, t, nil
 	}
 	// No signature matches as written: the cheapest implicit argument coercions select among the
 	// built-in and host overloads (arg-coercion.md §4) — sqrt(2) takes sqrt(decimal), sin(1)
@@ -4384,7 +4390,7 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 		if desc != nil {
 			return adoptScalarOverload(s, fc, desc, rargs, tys, literals, ag, params)
 		}
-		if r, t, ok, err := resolveHostLiteralCall(s, fc, rargs, tys, literals, ag, params); err != nil || ok {
+		if r, t, ok, err := resolveHostLiteralCall(s, fc, hostIDs, rargs, tys, literals, false, ag, params); err != nil || ok {
 			return r, t, err
 		}
 	}
@@ -4396,26 +4402,27 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 // exactly, an untyped NULL / $N matching any slot and a bare string literal any slot whose family it
 // can be read as. Among several, the unknown-position rule picks one (42725 otherwise). The selected
 // function's unknown arguments then adopt their slots' types. ok=false when no host function matches.
-func resolveHostLiteralCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolvedType, literals []bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+func resolveHostLiteralCall(s *scope, fc *funcCallExpr, cands []int, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	name := fc.Name
-	reg := s.catalog.session.env.hosts
+	reg := hostRegistryOf(s)
 	unknown := make([]bool, len(fc.Args))
 	for i := range fc.Args {
 		unknown[i] = literals[i] || tys[i].kind == rtNull
 	}
 	var ids []int
 	var slots [][]string
-	for _, id := range reg.overloads(name, len(fc.Args)) {
+	for _, id := range cands {
 		argTypes := reg.function(id).argTypes
 		match := true
 		for i, slot := range argTypes {
 			switch {
 			case literals[i]:
-				match = literalAdapts(argFamily(resolvedTypeOf(slot)))
+				// A literal is read by a host type's input, or a scalar family's.
+				match = slot.isHost() || literalAdapts(argFamily(resolvedTypeOf(slot.scalar)))
 			case unknown[i]:
 			default:
-				st, ok := resolvedToScalar(tys[i])
-				match = ok && st == slot
+				sig, ok := sigOfResolved(tys[i])
+				match = ok && sig.equal(slot)
 			}
 			if !match {
 				break
@@ -4442,20 +4449,14 @@ func resolveHostLiteralCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []re
 		if !unknown[i] {
 			continue
 		}
-		if literals[i] {
-			// The literal becomes the input of its slot's type (22P02 on malformed input).
-			r, _, err := resolve(s, *fc.Args[i], &slot, ag, params)
-			if err != nil {
-				return nil, resolvedType{}, false, err
-			}
-			rargs[i] = r
-		} else if _, err := adoptUnknownArg(s, *fc.Args[i], scalarColType(slot), &rargs[i], params); err != nil {
+		// The literal becomes the input of its slot's type (22P02 on malformed input).
+		if _, err := adoptHostSlot(s, *fc.Args[i], literals[i], slot, &rargs[i], ag, params); err != nil {
 			return nil, resolvedType{}, false, err
 		}
 	}
 	params.attemptUnsafe = true
-	result := reg.function(id).result
-	return &rExpr{kind: reHostFunc, index: id, cText: name, sargs: rargs, result: result}, resolvedTypeOf(result), true, nil
+	r, t := hostCallNode(reg, id, name, rargs, op)
+	return r, t, true, nil
 }
 
 // argSourceKind is where one argument of a call comes from, for the argument-coercion pass
@@ -4477,9 +4478,10 @@ const (
 // argSource is one argument's source for the argument-coercion pass.
 type argSource struct {
 	kind     argSourceKind
-	scalar   scalarType // argTyped: the value's scalar type (when isScalar)
-	scalarOK bool       // argTyped: false for a container type
-	lit      int64      // argIntLiteral: the constant
+	scalar   scalarType     // argTyped: the value's scalar type (when isScalar)
+	scalarOK bool           // argTyped: false for a container type
+	host     *hostTypeEntry // argTyped: a host type (scalarOK false)
+	lit      int64          // argIntLiteral: the constant
 }
 
 func argSourceOf(e *exprNode, t resolvedType) argSource {
@@ -4491,8 +4493,21 @@ func argSourceOf(e *exprNode, t resolvedType) argSource {
 	case e.Kind == exprLiteral && e.Literal.Kind == literalDecimal:
 		return argSource{kind: argDecimalLiteral}
 	}
+	if t.kind == rtHost {
+		return argSource{kind: argTyped, host: t.host}
+	}
 	st, ok := resolvedToScalar(t)
 	return argSource{kind: argTyped, scalar: st, scalarOK: ok}
+}
+
+// sig is a typed source's host signature type; ok=false for an unknown or container argument. A
+// literal is its default type.
+func (a argSource) sig() (hostSigType, bool) {
+	if a.host != nil {
+		return hostSig(a.host), true
+	}
+	own, ok := a.ownType()
+	return scalarSig(own), ok
 }
 
 // ownType is the type a source has as written: a literal's default type (i64, decimal); ok=false
@@ -4565,6 +4580,9 @@ type coercedCandidate struct {
 	score     int
 	targets   []scalarType
 	hasTarget []bool
+	// casts holds, per position, the registered implicit host cast that converts it (host-types.md
+	// §6.2), or nil.
+	casts []*hostCastEntry
 }
 
 // scoreBuiltin scores a built-in row against the call (arg-coercion.md §4): a family slot costs 0
@@ -4588,18 +4606,36 @@ func scoreBuiltin(desc *operatorDesc, srcs []argSource, tys []resolvedType) (coe
 	return c, true
 }
 
+// hostCastCost is the cost of one registered implicit host cast in matching (host-types.md §6.2):
+// above every built-in band, so a built-in conversion is always preferred.
+const hostCastCost = 10
+
 // scoreHost scores a host function against the call: a host slot names one type, which only that
-// type, or an unknown-typed argument (functions.md §9.1), matches at 0.
-func scoreHost(id int, argTypes []scalarType, srcs []argSource) (coercedCandidate, bool) {
-	c := coercedCandidate{host: id, targets: make([]scalarType, len(srcs)), hasTarget: make([]bool, len(srcs))}
+// type, or an unknown-typed argument (functions.md §9.1), matches at 0; a registered implicit cast
+// into it costs hostCastCost.
+func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSource) (coercedCandidate, bool) {
+	c := coercedCandidate{host: id, targets: make([]scalarType, len(srcs)), hasTarget: make([]bool, len(srcs)), casts: make([]*hostCastEntry, len(srcs))}
 	for i, slot := range argTypes {
 		if srcs[i].kind == argUnknown {
 			continue
 		}
-		if own, ok := srcs[i].ownType(); ok && own == slot {
+		own, ok := srcs[i].sig()
+		if ok && own.equal(slot) {
 			continue
 		}
-		cost, to, ok := cheapestCoercion(srcs[i], func(to scalarType) bool { return to == slot })
+		if slot.isHost() || srcs[i].host != nil {
+			hc := (*hostCastEntry)(nil)
+			if ok {
+				hc = reg.implicitCast(own, slot)
+			}
+			if hc == nil {
+				return coercedCandidate{}, false
+			}
+			c.score += hostCastCost
+			c.casts[i] = hc
+			continue
+		}
+		cost, to, ok := cheapestCoercion(srcs[i], func(to scalarType) bool { return to == slot.scalar })
 		if !ok {
 			return coercedCandidate{}, false
 		}
@@ -4616,6 +4652,16 @@ func scoreHost(id int, argTypes []scalarType, srcs []argSource) (coercedCandidat
 // tied built-ins (or, with none, the tied host functions), and anything still tied is 42725.
 // ok=false when no candidate admits the call.
 func resolveCoercedCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	return resolveCoercedCallWith(s, fc, hostRegistryOf(s).overloads(fc.Name, len(fc.Args)), true, false, rargs, tys, ag, params)
+}
+
+// resolveCoercedHostCall is the argument-coercion pass over host candidates alone (a host
+// operator's, extensibility.md §4.2.2).
+func resolveCoercedHostCall(s *scope, fc *funcCallExpr, ids []int, rargs []*rExpr, tys []resolvedType, op bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	return resolveCoercedCallWith(s, fc, ids, false, op, rargs, tys, ag, params)
+}
+
+func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	name := fc.Name
 	srcs := make([]argSource, len(fc.Args))
 	for i, a := range fc.Args {
@@ -4623,6 +4669,9 @@ func resolveCoercedCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolv
 	}
 	var cands []coercedCandidate
 	for i := range operators {
+		if !builtins {
+			break
+		}
 		o := &operators[i]
 		if o.Kind != "function" || o.Name != name || len(o.ArgFamilies) != len(fc.Args) {
 			continue
@@ -4631,9 +4680,9 @@ func resolveCoercedCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolv
 			cands = append(cands, c)
 		}
 	}
-	reg := s.catalog.session.env.hosts
-	for _, id := range reg.overloads(name, len(fc.Args)) {
-		if c, ok := scoreHost(id, reg.function(id).argTypes, srcs); ok {
+	reg := hostRegistryOf(s)
+	for _, id := range hostIDs {
+		if c, ok := scoreHost(reg, id, reg.function(id).argTypes, srcs); ok {
 			cands = append(cands, c)
 		}
 	}
@@ -4706,6 +4755,11 @@ func resolveCoercedCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolv
 	// decimal slot, and a value, stay as resolved and convert inside the call (nothing charged).
 	ctys := append([]resolvedType(nil), tys...)
 	for i := range chosen.targets {
+		if chosen.casts != nil && chosen.casts[i] != nil {
+			rargs[i] = hostCastNode(reg, chosen.casts[i], rargs[i])
+			ctys[i] = chosen.casts[i].target.resolved()
+			continue
+		}
 		if !chosen.hasTarget[i] {
 			continue
 		}
@@ -4738,15 +4792,15 @@ func resolveCoercedCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolv
 		if !unknown[i] {
 			continue
 		}
-		t, err := adoptUnknownArg(s, *fc.Args[i], scalarColType(slot), &rargs[i], params)
+		t, err := adoptUnknownArg(s, *fc.Args[i], slot.colType(), &rargs[i], params)
 		if err != nil {
 			return nil, resolvedType{}, false, err
 		}
 		ctys[i] = t
 	}
 	params.attemptUnsafe = true
-	result := reg.function(chosen.host).result
-	return &rExpr{kind: reHostFunc, index: chosen.host, cText: name, sargs: rargs, result: result}, resolvedTypeOf(result), true, nil
+	r, t := hostCallNode(reg, chosen.host, name, rargs, op)
+	return r, t, true, nil
 }
 
 // bareStringLiterals marks the arguments that are bare string literals ('…', not a typed literal or
@@ -4811,31 +4865,6 @@ func adoptScalarOverload(s *scope, fc *funcCallExpr, desc *operatorDesc, rargs [
 		}
 	}
 	return &rExpr{kind: reScalarFunc, sfunc: fn, sargs: rargs, result: result}, resolvedTypeOf(result), nil
-}
-
-// resolveHostScalar resolves (name, arg types) against the session's frozen host-function registry
-// (spec/design/extensibility.md §4.2): every argument must be a scalar type (a container/NULL
-// argument matches no host signature this slice), and the whole signature must match a registered
-// function exactly. Returns the host-function id (a stable registry index) + its declared scalar
-// result type, or ok=false (the caller falls through to 42883).
-func resolveHostScalar(s *scope, name string, tys []resolvedType) (int, scalarType, bool) {
-	reg := s.catalog.session.env.hosts
-	if reg == nil {
-		return 0, 0, false
-	}
-	argScalars := make([]scalarType, len(tys))
-	for i, t := range tys {
-		st, ok := resolvedToScalar(t)
-		if !ok {
-			return 0, 0, false
-		}
-		argScalars[i] = st
-	}
-	id, ok := reg.resolveHost(name, argScalars)
-	if !ok {
-		return 0, 0, false
-	}
-	return id, reg.function(id).result, true
 }
 
 // fixedSlotMatches reports whether a VARIADIC function's FIXED parameter (concat_ws's separator,
