@@ -1,0 +1,176 @@
+# Plan-time constant folding of HOST code declared immutable (spec/design/planner.md §3.7): a host
+# function, a host operator, a registered host cast and a host type's I/O casts fold when every operand
+# is a constant, as a traps = false built-in does — the folded node charges nothing per row (neither
+# the function's declared cost nor an operator_eval), EXPLAIN VERBOSE prints the constant, and a folded
+# host constant bounds a key. A host call whose evaluation raises is left as written and raises only
+# where execution reaches it. Every inet function, operator and cast is immutable (host-types.md §11);
+# a stable or volatile host function never folds (per-core unit tests). Cross-core-checked, not
+# oracle-checked (EXPLAIN and cost are jed's own).
+# requires: host.types, host.operators, host.constant_folding, host.key_bounds, query.constant_folding, ddl.create_table, ddl.primary_key, ddl.check, introspect.constraints, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.point_lookup, query.explain, cast.explicit, cast.string_literal, types.i32, types.text, types.boolean, resource.cost_metering
+# load-extension: inet
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, addr inet)
+
+statement ok
+INSERT INTO t VALUES (1, '10.1.2.3/16'), (2, '10.9.9.9'), (3, '192.168.0.1/24'), (4, '::1'), (5, NULL)
+
+# ---- calls, operators and casts of constants fold ---------------------------------------------------
+
+# A host function over a constant: masklen(…) is the constant 8, charged nothing.
+# cost: 1
+query I nosort
+SELECT masklen('10.0.0.0/8'::cidr)
+----
+8
+
+# A registered cast (inet → cidr runs cidr(inet)), the text output (host → text) and a host operator.
+# cost: 1
+query TTBT nosort
+SELECT '10.1.2.3/8'::inet::cidr, '10.1.2.3'::inet::text, '10.0.0.0/8'::inet >> '10.1.0.0/16'::inet, '10.0.0.255'::inet + 1
+----
+10.0.0.0/8
+10.1.2.3/32
+true
+10.0.1.0
+
+# The text input (text → host) of a folded text constant: lower(…) folds, then the cast.
+# cost: 1
+query T nosort
+SELECT lower('2001:DB8::1')::inet
+----
+2001:db8::1
+
+# VERBOSE prints the folded constants: the filter's right operand is the network, the output the
+# masklen; only the per-row operator over the column remains.
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT id, masklen('10.0.0.0/8'::cidr) FROM t WHERE addr << network('10.1.2.3/8')
+----
+0
+Filter
+filter=<<(#1, '10.0.0.0/8'::cidr); output=[#0, 8]
+1
+Scan t
+Full scan; touched=2
+
+# The per-row charge of the folded call is gone: the folded form costs what the literal form costs —
+# one `<<` call per row (the operator's declared cost) beside the scan and the produced rows.
+# cost: 13
+query I nosort
+SELECT id FROM t WHERE addr << network('10.1.2.3/8') ORDER BY id
+----
+1
+2
+
+# cost: 13
+query I nosort
+SELECT id FROM t WHERE addr << '10.0.0.0/8'::cidr ORDER BY id
+----
+1
+2
+
+# A call over a column is evaluated per row: network(addr) charges its declared cost on every row.
+# cost: 16
+query I nosort
+SELECT id FROM t WHERE addr << network(addr) ORDER BY id
+----
+
+# ---- a folded host constant bounds a key ---------------------------------------------------------
+
+statement ok
+CREATE TABLE k (a inet PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO k VALUES ('10.0.0.1', 1), ('10.0.0.2', 2), ('10.0.0.3', 3), ('10.0.0.4', 4)
+
+query ITTII nosort
+EXPLAIN SELECT v FROM k WHERE a = host('10.0.0.2/8')::inet
+----
+0
+Filter
+conjuncts=1
+1
+4
+1
+Scan k
+PK bound: a = <value>; touched=2
+1
+2
+
+# cost: 13
+query I nosort
+SELECT v FROM k WHERE a = host('10.0.0.2/8')::inet
+----
+2
+
+query ITTII nosort
+EXPLAIN SELECT v FROM k WHERE a >= '10.0.0.1'::inet + 2
+----
+0
+Filter
+conjuncts=1
+2
+7
+1
+Scan k
+PK bound: a >= <value>; touched=2
+2
+3
+
+# cost: 25
+query I nosort
+SELECT v FROM k WHERE a >= '10.0.0.1'::inet + 2 ORDER BY v
+----
+3
+4
+
+# ---- a raising host call is not folded ---------------------------------------------------------------
+
+# set_masklen(…, 33) raises 22023: it stays a call, never reached over an empty input or behind a
+# conjunct that rejects every row first.
+query I nosort
+SELECT id FROM t WHERE id > 100 AND addr = set_masklen('10.0.0.1'::inet, 33)
+----
+
+query T nosort
+SELECT set_masklen('10.0.0.1'::inet, 33) FROM t WHERE id > 100
+----
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT id FROM t WHERE addr = set_masklen('10.0.0.1'::inet, 33)
+----
+0
+Filter
+filter=(#1 = set_masklen('10.0.0.1'::inet, 33)); output=[#0]
+1
+Scan t
+Full scan; touched=2
+
+# Where execution reaches it, it raises as without folding.
+statement error 22023
+SELECT id FROM t WHERE addr = set_masklen('10.0.0.1'::inet, 33)
+
+statement error 22003
+SELECT '255.255.255.255'::inet + 1 FROM t
+
+# An unfoldable operand blocks only its own subtree: masklen(…) beside it still folds.
+statement error 22023
+SELECT masklen('10.0.0.0/8'::cidr) + masklen(set_masklen('10.0.0.1'::inet, 33)) FROM t
+
+# ---- persisted expressions -------------------------------------------------------------------------
+
+# A CHECK over a folded host call keeps its text and enforces the folded value.
+statement ok
+CREATE TABLE nets (n cidr PRIMARY KEY, CHECK (masklen(n) >= masklen('10.0.0.0/8'::cidr)))
+
+# cost: 6
+statement ok
+INSERT INTO nets VALUES ('10.1.0.0/16'), ('10.0.0.0/8')
+
+statement error 23514
+INSERT INTO nets VALUES ('0.0.0.0/0')
+
+query T nosort
+SELECT expression FROM jed_constraints WHERE table_name = 'nets' AND type = 'check'
+----
+masklen ( n ) >= masklen ( '10.0.0.0/8' :: cidr )

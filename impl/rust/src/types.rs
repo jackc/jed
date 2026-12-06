@@ -598,6 +598,17 @@ impl Type {
         }
     }
 
+    /// The scalar key form a bound detector seeks the type by (indexes.md §5.1): the type's own
+    /// scalar, or bytea for a host type, whose key is its body's bytea key (host-types.md §8).
+    /// `None` for a type no bound seeks (composite, array, range, record, enum). A host key never
+    /// meets a bytea operand: a comparison pairs a host type only with itself (host-types.md §3).
+    pub(crate) fn key_scalar(&self) -> Option<ScalarType> {
+        match self {
+            Type::Host(_) => Some(ScalarType::Bytea),
+            _ => self.as_scalar(),
+        }
+    }
+
     /// Whether this is a host type (spec/design/host-types.md).
     pub fn is_host(&self) -> bool {
         matches!(self, Type::Host(_))

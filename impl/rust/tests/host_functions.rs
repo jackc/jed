@@ -1111,7 +1111,9 @@ fn batch_kernel_serves_a_lone_call() {
 fn zero_arg_batch_kernel_is_never_prefetched() {
     // A zero-argument batch kernel receives no columns, so it cannot learn a batch's row count;
     // the engine therefore never prefetches a zero-argument call and always hands it a one-row
-    // batch (§4.2.1). A kernel that appends one result per call is correct.
+    // batch (§4.2.1). A kernel that appends one result per call is correct. STABLE, not IMMUTABLE:
+    // an immutable call of no arguments is a constant folded once at plan time (planner.md §3.7),
+    // while a stable one is evaluated per row and still eligible for prefetch.
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = calls.clone();
     let seven = HostFunction::batched(
@@ -1127,7 +1129,7 @@ fn zero_arg_batch_kernel_is_never_prefetched() {
             },
         ),
     )
-    .volatility(Volatility::Immutable);
+    .volatility(Volatility::Stable);
     let mut db = batch_db(seven, 30);
     let (rows, _) = run(&mut db, "SELECT id, host_seven() FROM t").unwrap();
     assert_eq!(rows.len(), 30);

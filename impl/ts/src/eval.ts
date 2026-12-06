@@ -203,7 +203,7 @@ import { Decimal, workDiv, workLinear, workLinearInt, workMod, workMul } from ".
 import type { Interval } from "./interval.ts";
 import { type EngineError, engineError } from "./errors.ts";
 import { checkHostResult } from "./extension.ts";
-import { evalHostArrayCast } from "./host_resolve.ts";
+import { convertMembershipValues, evalHostArrayCast } from "./host_resolve.ts";
 import { hostOutput, parseHost } from "./host_type.ts";
 import {
   NO_VARS,
@@ -3662,6 +3662,10 @@ function* evalSubqueryNodeSteps(e: Of<"subquery">, row: Row, env: EvalEnv, m: Me
     // column into an array and run the SAME 3VL fold as the array form.
     const lv = yield* evalExprSteps(e.lhs!, row, env, m);
     const elements = r.rows.map((rr) => subqueryRowValue(rr, e.rowValued));
+    // A host implicit cast reconciling the body's column converts each value (host-types.md §5.2).
+    m.charge(
+      convertMembershipValues(env.exec.session.environment.hostFunctions(), e.hostFn, elements),
+    );
     out = quantifiedMembership(
       e.op!,
       e.all!,
@@ -3675,6 +3679,7 @@ function* evalSubqueryNodeSteps(e: Of<"subquery">, row: Row, env: EvalEnv, m: Me
     // in
     const lv = yield* evalExprSteps(e.lhs!, row, env, m);
     const list = r.rows.map((rr) => subqueryRowValue(rr, e.rowValued));
+    m.charge(convertMembershipValues(env.exec.session.environment.hostFunctions(), e.hostFn, list));
     out = inMembership(lv, list, e.negated, m);
   }
   m.releaseQuery(held);
@@ -4635,6 +4640,10 @@ export function varlenCompareWork(a: Value, b: Value): number {
     n = Math.min(codePointCount(bpcharTrim(a.text)), codePointCount(bpcharTrim(b.text)));
   } else if (a.kind === "bytea" && b.kind === "bytea") {
     n = Math.min(a.bytes.length, b.bytes.length);
+  } else if (a.kind === "host" && b.kind === "host") {
+    // A host value is a bytea body (layout class varbytes), metered as bytea is (host-types.md §10,
+    // layout-classes.md §10).
+    n = Math.min(a.body.length, b.body.length);
   } else {
     return 1;
   }

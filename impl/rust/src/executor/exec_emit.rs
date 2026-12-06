@@ -1540,12 +1540,22 @@ impl Engine {
             return Ok((std::rc::Rc::clone(r), 0));
         }
         let r = self.exec_hidden_query_plan(&slot.plan, &[], params, ctes)?;
-        let cost = r.cost;
+        let mut cost = r.cost;
         let values = || -> Vec<Value> {
             r.rows
                 .iter()
                 .map(|row| subquery_row_value(row.clone(), slot.row_valued))
                 .collect()
+        };
+        // A host implicit cast reconciling the body's column with the left operand converts each
+        // value (host-types.md §5.2).
+        let mut converted = |mut vals: Vec<Value>| -> Result<Vec<Value>> {
+            cost += convert_membership_values(
+                self.session.env.functions(),
+                slot.host_elem_cast,
+                &mut vals,
+            )?;
+            Ok(vals)
         };
         let result = match slot.kind {
             SubqueryKind::Scalar => {
@@ -1560,14 +1570,14 @@ impl Engine {
             }
             SubqueryKind::Exists => InitResult::Exists(!r.rows.is_empty() != slot.negated),
             SubqueryKind::In => {
-                let list = values();
+                let list = converted(values())?;
                 if let Some(p) = &slot.points {
                     let _ = p.values.set(list.clone());
                 }
                 InitResult::List(list)
             }
             SubqueryKind::Quantified { .. } => {
-                let elements = values();
+                let elements = converted(values())?;
                 if let Some(p) = &slot.points {
                     let _ = p.values.set(elements.clone());
                 }
@@ -1912,6 +1922,7 @@ impl Engine {
                 row_valued,
                 points,
                 attempt_safe,
+                host_elem_cast,
             } = taken
             else {
                 unreachable!("guarded by matches! above")
@@ -1923,6 +1934,7 @@ impl Engine {
                 row_valued,
                 points: points.clone(),
                 attempt_safe,
+                host_elem_cast,
                 result: std::cell::RefCell::new(None),
             });
             *e = RExpr::InitPlan { slot, lhs };

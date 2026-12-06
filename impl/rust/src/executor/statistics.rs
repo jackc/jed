@@ -935,6 +935,7 @@ fn statistics_bound_value(src: &BoundSrc, ty: ScalarType) -> Option<Value> {
         BoundSrc::Time(value) => Value::Time(*value),
         BoundSrc::Text(value) => Value::Text(value.clone()),
         BoundSrc::Bytea(value) => Value::Bytea(value.clone()),
+        BoundSrc::Host(value) => value.clone(),
         BoundSrc::Decimal(value) => Value::Decimal(value.clone()),
         BoundSrc::Float32(value) => Value::Float32(*value),
         BoundSrc::Float64(value) => Value::Float64(*value),

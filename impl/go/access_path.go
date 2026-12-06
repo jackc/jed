@@ -605,7 +605,7 @@ func (db *engine) buildIndexAccessPredicate(filter *rExpr, rel scopeRel, idx ind
 		var matcher keyMatch
 		if key.Expr == nil {
 			ci := key.Col
-			s, ok := rel.table.Columns[ci].Type.AsScalar()
+			s, ok := rel.table.Columns[ci].Type.keyScalar()
 			if !ok {
 				break // a range/array/composite column cannot be seeked
 			}
@@ -620,7 +620,7 @@ func (db *engine) buildIndexAccessPredicate(filter *rExpr, rel scopeRel, idx ind
 			// An expression key seeks only when its result is a scalar and its collation is C (the
 			// common lower(email) shape). A collated-expression bound is a deferred follow-on (§5).
 			// Match a WHERE operand structurally against the key.
-			s, ok := key.Ty.AsScalar()
+			s, ok := key.Ty.keyScalar()
 			if !ok {
 				break
 			}
@@ -826,7 +826,7 @@ func inventoryScanCandidates(filter *rExpr, rel scopeRel, db *engine) []scanCand
 	}
 	pkIntervals := db.detectTupleIntervalSet(filter, rel)
 	if pkLocal := rel.table.PrimaryKeyIndex(); pkLocal >= 0 {
-		if sty, ok := rel.table.Columns[pkLocal].Type.AsScalar(); ok {
+		if sty, ok := rel.table.Columns[pkLocal].Type.keyScalar(); ok {
 			if coll, push := db.keyCollationCtx(rel.table.Columns[pkLocal]); push {
 				if specs, clip := detectIntervalSet(filter, rel.offset+pkLocal, sty, coll); specs != nil {
 					pkIntervals = &pkKeySetPlan{pkType: sty, coll: coll, specs: specs, clip: clip}
@@ -1112,7 +1112,7 @@ func flattenConjuncts(filter *rExpr) []*rExpr {
 // is the final member and ends it. hasSet reports that some consumed member has a set.
 func (db *engine) walkTupleMembers(conjuncts []*rExpr, rel scopeRel, cols []int, siblings columnRanges) (members []tupleMember, hasSet bool) {
 	for _, ci := range cols {
-		ty, ok := rel.table.Columns[ci].Type.AsScalar()
+		ty, ok := rel.table.Columns[ci].Type.keyScalar()
 		if !ok {
 			break
 		}
@@ -1578,7 +1578,7 @@ func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, sibling
 			continue
 		}
 		ci := cols[0]
-		ty, ok := rel.table.Columns[ci].Type.AsScalar()
+		ty, ok := rel.table.Columns[ci].Type.keyScalar()
 		if !ok {
 			continue
 		}
@@ -1631,7 +1631,7 @@ func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, sibling
 	conjuncts := append(flattenConjuncts(on), flattenConjuncts(whereFilter)...)
 	pkSet := db.detectTupleIntervalSetConjuncts(conjuncts, rel, siblingColumns)
 	if pkLocal := rel.table.PrimaryKeyIndex(); pkLocal >= 0 {
-		if sty, ok := rel.table.Columns[pkLocal].Type.AsScalar(); ok {
+		if sty, ok := rel.table.Columns[pkLocal].Type.keyScalar(); ok {
 			if coll, push := db.keyCollationCtx(rel.table.Columns[pkLocal]); push {
 				if specs, clip := detectIntervalSetConjuncts(conjuncts, rel.offset+pkLocal, sty, coll, siblingColumns); specs != nil {
 					pkSet = &pkKeySetPlan{pkType: sty, coll: coll, specs: specs, clip: clip}
@@ -3823,7 +3823,7 @@ func (db *engine) detectPKBound(filters []*rExpr, rel scopeRel, siblingColumns c
 	}
 	bp := &pkBoundPlan{memberCount: len(pk)}
 	for _, ci := range pk {
-		ty, ok := rel.table.Columns[ci].Type.AsScalar()
+		ty, ok := rel.table.Columns[ci].Type.keyScalar()
 		if !ok {
 			break
 		}
@@ -4153,7 +4153,9 @@ func isConstSource(e *rExpr, pkType scalarType, siblingColumns columnRanges) boo
 		return pkType.IsText()
 	case reConstBpchar:
 		return pkType.IsBpchar()
-	case reConstBytea:
+	case reConstBytea, reConstHost:
+		// A host constant seeks a host key as its body's bytea key (indexes.md §5.1); the
+		// comparison's resolution pairs a host key only with a constant of its own type.
 		return pkType.IsBytea()
 	case reConstDecimal:
 		return pkType.IsDecimal()
@@ -4337,6 +4339,9 @@ func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []store
 		return encodeTextBound(bpcharTrim(src.cText), coll)
 	case reConstBytea:
 		return encodeTerminated(src.cBytea), false, true
+	case reConstHost:
+		// A host value's key is its body's bytea key (host-types.md §8).
+		return encodeTerminated([]byte(src.cHost.str())), false, true
 	case reConstDecimal:
 		return src.cDec.encodeKey(), false, true
 	case reConstFloat32:

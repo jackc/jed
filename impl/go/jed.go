@@ -785,6 +785,9 @@ var supportedCapabilities = []string{
 	"host.types",
 	"host.operators",
 	"host.gist_opclass",
+	"host.key_bounds",
+	"host.constant_folding",
+	"host.comparison_casts",
 	"func.local_clock",
 	"grammar.datetime_typmod_zone_literal",
 	// interval ± interval → interval and unary minus (interval.md §5).

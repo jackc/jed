@@ -68,7 +68,7 @@ func foldNode(db *engine, e *rExpr) {
 
 // foldSelf folds e itself, its children already folded.
 func foldSelf(db *engine, e *rExpr) {
-	if !foldAdmitted(e) {
+	if !foldAdmitted(db, e) {
 		return
 	}
 	if foldOperandsConstant(e) {
@@ -185,15 +185,42 @@ func pruneArms(e *rExpr) {
 }
 
 // foldAdmitted is the admitted interior node set (planner.md §3.7).
-func foldAdmitted(e *rExpr) bool {
+func foldAdmitted(db *engine, e *rExpr) bool {
 	switch e.kind {
 	case reCast, reNeg, reNot, reArith, reCompare, reAnd, reOr, reIsNull, reDistinct,
 		reCase, reCoalesce, reGreatestLeast, reArray, reLike, reCasing:
 		return true
 	case reScalarFunc:
 		return scalarFuncFoldable(e.sfunc)
+	case reHostFunc:
+		// A host function, host operator or registered host cast whose function is declared
+		// immutable (planner.md §3.7, layout-classes.md §4).
+		reg := foldHostRegistry(db)
+		return reg != nil && reg.function(e.index).volatility == VolatilityImmutable
+	case reCompositeCast:
+		return hostIOCast(e)
 	}
 	return false
+}
+
+// hostIOCast reports whether e is a host type's I/O cast (host-types.md §5.1): text → host runs the
+// type's input, host → text its output; both immutable.
+func hostIOCast(e *rExpr) bool {
+	if e.kind != reCompositeCast {
+		return false
+	}
+	if e.castElem != nil {
+		return e.castElem.Host != nil
+	}
+	return e.operand.kind == reConstHost
+}
+
+// foldHostRegistry is the environment's host registry the fold calls host code through, or nil.
+func foldHostRegistry(db *engine) *hostRegistry {
+	if db == nil || db.session.env == nil {
+		return nil
+	}
+	return db.session.env.hosts
 }
 
 // scalarFuncFoldable reports whether a built-in call folds: the catalog classifies its name
@@ -219,9 +246,14 @@ func scalarFuncFoldable(f scalarFunc) bool {
 // foldMaxCallBytes is the largest folded function-call value (planner.md §3.7), in payload bytes.
 const foldMaxCallBytes = 1024
 
-// foldSizeOK is the output-size bound on a folded function call (planner.md §3.7).
+// foldSizeOK is the output-size bound on a folded function call (planner.md §3.7): a built-in
+// call, and a host call or I/O cast (host code; a host value's payload is its body).
 func foldSizeOK(e *rExpr, v Value) bool {
-	return (e.kind != reScalarFunc && e.kind != reCasing) || memPayloadBytes(v) <= foldMaxCallBytes
+	switch e.kind {
+	case reScalarFunc, reCasing, reHostFunc, reCompositeCast:
+		return memPayloadBytes(v) <= foldMaxCallBytes
+	}
+	return true
 }
 
 // foldOperandsConstant reports whether every operand of an admitted node is a constant in the
@@ -254,7 +286,8 @@ func foldOperandsConstant(e *rExpr) bool {
 func foldConstant(e *rExpr) bool {
 	switch e.kind {
 	case reConstNull, reConstInt, reConstBool, reConstText, reConstBpchar, reConstDecimal, reConstBytea,
-		reConstUuid, reConstFloat32, reConstFloat64, reConstDate, reConstTimestamp, reConstInterval:
+		reConstUuid, reConstFloat32, reConstFloat64, reConstDate, reConstTimestamp, reConstInterval,
+		reConstHost:
 		return true
 	case reConstArray:
 		return foldArrayInDomain(e.cArray)
@@ -263,12 +296,12 @@ func foldConstant(e *rExpr) bool {
 }
 
 // foldValueInDomain is the fold value domain (planner.md §3.7): NULL, the integers, decimal,
-// f32/f64, boolean, text, bytea, uuid, date, timestamp, interval, and arrays of those.
+// f32/f64, boolean, text, bytea, uuid, date, timestamp, interval, a host value, and arrays of those.
 // timestamptz is out: nearly every operation over it reads the session time zone.
 func foldValueInDomain(v Value) bool {
 	switch v.kind {
 	case ValNull, ValInt, ValBool, ValText, ValDecimal, ValBytea, ValUUID, ValFloat32, ValFloat64,
-		ValDate, ValTimestamp, ValInterval:
+		ValDate, ValTimestamp, ValInterval, ValHost:
 		return true
 	case ValArray:
 		return foldArrayInDomain(v.arrayVal())

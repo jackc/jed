@@ -482,22 +482,23 @@ expanded row vectors.
      - `col IS [NOT] NULL` over any non-composite column (a composite's `IS NULL` is the all-fields
        rule, composite.md §5, so it stays generic): reads only nullness, never the value (an
        out-of-line value is non-NULL by construction).
-     - `col = k` / `col <> k` (either operand order) over `text` or `bytea`, `k` a constant: equality
-       is byte identity under every collation (collation.md §7), so the atom compares the body's bytes
-       (after the `u16` length) with `k`'s bytes.
+     - `col = k` / `col <> k` (either operand order) over `text`, `bytea`, or a host type (a host
+       body is stored as a `bytea`'s and its equality is byte identity, host-types.md §1/§8), `k` a
+       constant: equality is byte identity under every collation (collation.md §7), so the atom
+       compares the body's bytes (after the `u16` length) with `k`'s bytes (a host constant's body).
      - `col @> k` / `col <@ k` / `col && k` (either operand order) over a `text[]` / `bytea[]` /
        `i16[]` / `i32[]` / `i64[]` column, `k` a constant array: the array body (array.md §4) is walked
        and its non-NULL element bodies compared bytewise with `k`'s encoded element bodies — equal
        bodies ⇔ `strict_elem_eq` for these element types; a NULL element matches nothing, any
        dimensionality.
-     The constant operand `k` must be a literal shape — a text / bytea / integer / NULL literal, a
+     The constant operand `k` must be a literal shape — a text / bytea / host / integer / NULL literal, a
      folded array constant, a bind parameter, or a flat `ARRAY[...]` of those — whose evaluation
      charges at most the constructor's `operator_eval` and reserves nothing; any other operand keeps
      the leaf generic. It is evaluated **once** at compile time with a private meter; its value is
      encoded and its charge is replayed per evaluated row, so a per-row atom charges exactly what the
      evaluator charges for the same subtree: the node's operator charge, the constant's replayed
      charge, and for `=`/`<>` the data-dependent `varlen_compare × (max(min(W_col, W_k), 1) − 1)`
-     (`W` = code points of text, bytes of bytea; nothing extra for a NULL operand) — the code points
+     (`W` = code points of text, bytes of bytea or of a host body; nothing extra for a NULL operand) — the code points
      counted from the UTF-8 bytes. A constant whose value does not fit the column (a NULL `k`, an
      integer outside the element type, an element too long for a `u16` length) keeps the leaf
      generic.

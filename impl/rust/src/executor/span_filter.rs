@@ -405,8 +405,8 @@ fn array_element_spans(
 }
 
 /// A row-independent constant operand, evaluated once: its value and the charge the evaluator
-/// accrues evaluating it (replayed per row). Only literal shapes qualify — a text / bytea / integer /
-/// NULL literal, a folded array constant, a bind parameter, or a flat `ARRAY[...]` of those — whose
+/// accrues evaluating it (replayed per row). Only literal shapes qualify — a text / bytea / host /
+/// integer / NULL literal, a folded array constant, a bind parameter, or a flat `ARRAY[...]` of those — whose
 /// evaluation charges at most the constructor's `operator_eval` and reserves nothing.
 fn constant_operand(e: &RExpr, env: &EvalEnv) -> Option<(Value, i64)> {
     fn literal(e: &RExpr) -> bool {
@@ -415,6 +415,7 @@ fn constant_operand(e: &RExpr, env: &EvalEnv) -> Option<(Value, i64)> {
             RExpr::ConstText(_)
                 | RExpr::ConstBpchar(_)
                 | RExpr::ConstBytea(_)
+                | RExpr::ConstHost(_)
                 | RExpr::ConstInt(_)
                 | RExpr::ConstNull
                 | RExpr::ConstArray(_)
@@ -476,6 +477,12 @@ fn compile_atom<'a>(
                 (ColType::Scalar(s), Value::Bytea(b)) if s.is_bytea() => {
                     let w = b.len();
                     (false, b, w)
+                }
+                // A host body is stored as a bytea's and its equality is byte identity
+                // (packed-leaf.md Track A4): the atom compares the body with the constant's body.
+                (ColType::Host(t), Value::Host(h)) if *t == h.ty => {
+                    let w = h.body.len();
+                    (false, h.body, w)
                 }
                 _ => return None,
             };

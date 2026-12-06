@@ -2274,6 +2274,9 @@ func resolveQuantified(s *scope, q *quantifiedExpr, ag *aggCtx, params *paramTyp
 		return nil, resolvedType{}, newError(WrongObjectType,
 			"op ANY/ALL (array) requires array on right side")
 	}
+	// Different host types are reconciled by an implicit cast against the element type, as for `=`
+	// (host-types.md §5.2).
+	rl, lt, ra, at = reconcileHostArrayComparison(s, rl, lt, ra, at, params)
 	// `x` and the element type must be comparable; PG reports operator-not-found (42883) here, NOT
 	// the bare 42804 a plain `int = text` raises — matching AF4's element-mismatch posture (§10.2).
 	if err := classifyComparable(lt, *at.elem); err != nil {
@@ -2301,7 +2304,7 @@ func resolveQuantified(s *scope, q *quantifiedExpr, ag *aggCtx, params *paramTyp
 		}
 	}
 	lc, ec := ctxOf(lt), ctxOf(*at.elem)
-	elemExact := lc != nil && ec != nil && *lc == *ec
+	elemExact := (lc != nil && ec != nil && *lc == *ec) || sameHostType(lt, *at.elem)
 	elemPromoted := !elemExact && lc != nil && ec != nil && arrayPointPromotable(*lc, *ec)
 	return &rExpr{kind: reQuantified, op: q.Op, quantAll: q.All, lhs: rl, rhs: ra, collation: coll, elemExact: elemExact, elemPromoted: elemPromoted}, resolvedType{kind: rtBool}, nil
 }
@@ -2321,6 +2324,11 @@ func resolveQuantifiedSubquery(s *scope, q *quantifiedSubqueryExpr, ag *aggCtx, 
 		return nil, resolvedType{}, err
 	}
 	attemptSafe := params.lastSubqueryAttemptSafe
+	// Different host types are reconciled by an implicit cast, as for `=` (host-types.md §5.2).
+	elemFn := -1
+	if !rowValued {
+		rlhs, lt, elem, elemFn = reconcileHostMembership(s, rlhs, lt, elem, params)
+	}
 	if err := classifyComparable(lt, elem); err != nil {
 		return nil, resolvedType{}, newError(UndefinedFunction,
 			fmt.Sprintf("operator does not exist: %s %s %s", rtName(lt), binaryOpSymbol(q.Op), rtName(elem)))
@@ -2332,7 +2340,27 @@ func resolveQuantifiedSubquery(s *scope, q *quantifiedSubqueryExpr, ag *aggCtx, 
 		return nil, resolvedType{}, err
 	}
 	exact, promoted := subqueryElemPoints(lt, elem, rowValued)
-	return &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqQuantified, op: q.Op, quantAll: q.All, lhs: rlhs, rowValued: rowValued, collation: coll, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe}, resolvedType{kind: rtBool}, nil
+	node := &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqQuantified, op: q.Op, quantAll: q.All, lhs: rlhs, rowValued: rowValued, collation: coll, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe}
+	setMembershipElemCast(node, elemFn)
+	return node, resolvedType{kind: rtBool}, nil
+}
+
+// setMembershipElemCast records on a membership subquery node the host cast function (elemFn ≥ 0)
+// converting each value its body produces to the left operand's type (reconcileHostMembership).
+func setMembershipElemCast(node *rExpr, elemFn int) {
+	if elemFn < 0 {
+		return
+	}
+	// The conversion runs host code when the body runs, so a discarded lane attempt cannot simply
+	// forget the run (cost.md §6.1).
+	node.hostElemMode, node.hostElemFn = hostElemCall, elemFn
+	node.attemptSafe = false
+}
+
+// sameHostType reports whether a and b are the same host type (host-types.md §3): a comparison of
+// them compares bodies, so a value of one is a key point of the other.
+func sameHostType(a, b resolvedType) bool {
+	return a.kind == rtHost && b.kind == rtHost && a.host != nil && b.host != nil && a.host.name == b.host.name
 }
 
 // subqueryElemPoints is a membership subquery's elemExact/elemPromoted flags (cost.md §3 "OR /
@@ -2343,7 +2371,7 @@ func subqueryElemPoints(lt, elem resolvedType, rowValued bool) (exact, promoted 
 		return false, false
 	}
 	lc, ec := ctxOf(lt), ctxOf(elem)
-	exact = lc != nil && ec != nil && *lc == *ec
+	exact = (lc != nil && ec != nil && *lc == *ec) || sameHostType(lt, elem)
 	promoted = !exact && lc != nil && ec != nil && pointPromotable(*lc, *ec)
 	return exact, promoted
 }

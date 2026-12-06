@@ -1102,6 +1102,9 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "host.types",
   "host.operators",
   "host.gist_opclass",
+  "host.key_bounds",
+  "host.constant_folding",
+  "host.comparison_casts",
   // The `# attach: <name>` directive attaches a fresh empty read-write in-memory database to the
   // running handle before the records run, so the corpus can populate + join across attachments
   // (spec/design/attached-databases.md §6). In-memory attachments cannot survive the disk reopen, so

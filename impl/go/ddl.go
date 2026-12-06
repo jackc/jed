@@ -1839,13 +1839,14 @@ func (db *engine) resolveChecksWithParams(table *catTable, ptypes *paramTypes) (
 		if err != nil {
 			return nil, err
 		}
-		// A CHECK folds like any other expression (planner.md §3.7).
-		foldConstants(s, node)
 		// Reopen soundness (spec/design/extensibility.md §7.1.2): every host call must still match the
-		// dependency persisted with the check, else XX002 before any mutation.
+		// dependency persisted with the check, else XX002 before any mutation. Verified before folding,
+		// so a folded immutable host call is checked too (planner.md §3.7).
 		if err := verifyCheckHostDeps(table.Checks[i].Name, node, db.session.env.hosts, table.Checks[i].HostDeps); err != nil {
 			return nil, err
 		}
+		// A CHECK folds like any other expression (planner.md §3.7).
+		foldConstants(s, node)
 		out = append(out, namedCheck{name: table.Checks[i].Name, node: node})
 	}
 	return out, nil
@@ -1965,14 +1966,14 @@ func (db *engine) resolveIndexWithParams(table *catTable, def indexDef, ptypes *
 		if err != nil {
 			return resolvedIndex{}, err
 		}
-		keys = append(keys, resolvedKey{Expr: foldConstants(s, node), Ty: ty, Coll: coll})
+		keys = append(keys, resolvedKey{Expr: node, Ty: ty, Coll: coll})
 	}
 	// A partial index's predicate (indexes.md §9), re-resolved against the table's columns — it was
 	// validated boolean + immutable at CREATE INDEX, so this cannot newly fail.
 	var predicate *rExpr
 	if def.Predicate != nil {
 		s := indexScope(db, table)
-		node, err := resolveBooleanFilter(s, &def.Predicate.Expr, ptypes)
+		node, err := resolveBooleanFilterUnfolded(s, &def.Predicate.Expr, ptypes)
 		if err != nil {
 			return resolvedIndex{}, err
 		}
@@ -1997,6 +1998,17 @@ func (db *engine) resolveIndexWithParams(table *catTable, def indexDef, ptypes *
 				return resolvedIndex{}, err
 			}
 		}
+	}
+	// Each key and the predicate fold like any other expression (planner.md §3.7), after the
+	// verification above has seen every host call they make.
+	s := indexScope(db, table)
+	for i := range keys {
+		if keys[i].Expr != nil {
+			foldConstants(s, keys[i].Expr)
+		}
+	}
+	if predicate != nil {
+		foldConstants(s, predicate)
 	}
 	return resolvedIndex{Name: def.Name, Unique: def.Unique, Kind: def.Kind, Keys: keys, Orders: def.keyOrders(), Predicate: predicate}, nil
 }
@@ -5045,7 +5057,8 @@ func (db *engine) admitIndexExpr(table *catTable, expr exprNode, predicate bool,
 	pt := &paramTypes{indexContext: true}
 	var node *rExpr
 	if predicate {
-		pnode, err := resolveBooleanFilter(s, &expr, pt)
+		// Unfolded: a folded immutable host call is still a dependency (planner.md §3.7).
+		pnode, err := resolveBooleanFilterUnfolded(s, &expr, pt)
 		if err != nil {
 			return err
 		}

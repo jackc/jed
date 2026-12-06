@@ -450,12 +450,12 @@ func arrayElementSpans(body []byte, elem elemCodec, spans *[][2]int) (anyNull, o
 
 // constantOperand evaluates a row-independent constant operand once: its value and the charge the
 // evaluator accrues evaluating it (replayed per row). Only literal shapes qualify — a text / bytea /
-// integer / NULL literal, a folded array constant, a bind parameter, or a flat ARRAY[...] of those —
+// host / integer / NULL literal, a folded array constant, a bind parameter, or a flat ARRAY[...] of those —
 // whose evaluation charges at most the constructor's operator_eval and reserves nothing.
 func constantOperand(e *rExpr, env *evalEnv) (Value, int64, bool) {
 	literal := func(e *rExpr) bool {
 		switch e.kind {
-		case reConstText, reConstBpchar, reConstBytea, reConstInt, reConstNull, reConstArray, reParam:
+		case reConstText, reConstBpchar, reConstBytea, reConstHost, reConstInt, reConstNull, reConstArray, reParam:
 			return true
 		}
 		return false
@@ -520,7 +520,11 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		switch {
 		case isScalar(t) && t.Scalar.IsText() && k.kind == ValText:
 			a.text, a.k, a.kWidth = true, []byte(k.str()), utf8.RuneCountInString(k.str())
-		case isScalar(t) && t.Scalar.IsBytea() && k.kind == ValBytea:
+		case isScalar(t) && t.Host == nil && t.Scalar.IsBytea() && k.kind == ValBytea:
+			a.k, a.kWidth = []byte(k.str()), len(k.str())
+		case t.Host != nil && k.kind == ValHost && k.hostType() == t.Host:
+			// A host body is stored as a bytea's and its equality is byte identity (packed-leaf.md
+			// Track A4): the atom compares the body with the constant's body.
 			a.k, a.kWidth = []byte(k.str()), len(k.str())
 		default:
 			return nil

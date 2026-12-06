@@ -5574,11 +5574,12 @@ impl Engine {
                 return Err(unparsable_check_error(&table.name, &c.name));
             }
             let (mut node, _) = resolve(&scope, &c.expr, None, &mut AggCtx::Forbidden, params)?;
+            // Reopen soundness (spec/design/extensibility.md §7.1.2): every host call must still match
+            // the dependency persisted with the check, else XX002 before any mutation. Verified
+            // before folding, so a folded immutable host call is checked too (planner.md §3.7).
+            verify_check_host_deps(&c.name, &node, self.session.env.functions(), &c.host_deps)?;
             // A CHECK folds like any other expression (planner.md §3.7).
             fold::fold_constants(self, &mut node);
-            // Reopen soundness (spec/design/extensibility.md §7.1.2): every host call must still match
-            // the dependency persisted with the check, else XX002 before any mutation.
-            verify_check_host_deps(&c.name, &node, self.session.env.functions(), &c.host_deps)?;
             out.push((c.name.clone(), node));
         }
         Ok(out)
@@ -5620,7 +5621,7 @@ impl Engine {
             None => None,
             Some(p) => {
                 let scope = Scope::index(self, table);
-                Some(resolve_boolean_filter(&scope, &p.expr, params)?)
+                Some(resolve_boolean_filter_unfolded(&scope, &p.expr, params)?)
             }
         };
         // Reopen soundness (extensibility.md §8.1/§11, step 4): if this index depends on host
@@ -5639,6 +5640,9 @@ impl Engine {
                 verify_index_host_deps(pred, reg, &def.host_deps)?;
             }
         }
+        // Each key and the predicate fold like any other expression (planner.md §3.7), after the
+        // verification above has seen every host call they make.
+        let (keys, predicate) = self.fold_index_exprs(keys, predicate);
         Ok(ResolvedIndex {
             name: def.name.clone(),
             unique: def.unique,
@@ -5647,6 +5651,25 @@ impl Engine {
             keys,
             predicate,
         })
+    }
+
+    /// Fold an index's resolved expression keys and predicate (planner.md §3.7) — after their host
+    /// dependencies were verified over the unfolded expressions, so a folded immutable host call is
+    /// still checked.
+    fn fold_index_exprs(
+        &self,
+        mut keys: Vec<ResolvedKey>,
+        mut predicate: Option<RExpr>,
+    ) -> (Vec<ResolvedKey>, Option<RExpr>) {
+        for k in &mut keys {
+            if let ResolvedKey::Expr(rexpr, ..) = k {
+                fold::fold_constants(self, rexpr);
+            }
+        }
+        if let Some(pred) = &mut predicate {
+            fold::fold_constants(self, pred);
+        }
+        (keys, predicate)
     }
 
     /// One index key element resolved for maintenance: a column keeps its ordinal; an expression
@@ -5661,9 +5684,10 @@ impl Engine {
             IndexKey::Column(ord) => Ok(ResolvedKey::Column(*ord)),
             IndexKey::Expr(e) => {
                 let scope = Scope::index(self, table);
-                let (mut rexpr, rtype) =
+                // Unfolded: the caller verifies its host dependencies, then folds it
+                // ([`fold_index_exprs`](Self::fold_index_exprs), planner.md §3.7).
+                let (rexpr, rtype) =
                     resolve(&scope, &e.expr, None, &mut AggCtx::Forbidden, params)?;
-                fold::fold_constants(self, &mut rexpr);
                 let ty = resolved_to_key_type(&rtype)
                     .expect("index expression result type validated indexable at CREATE INDEX");
                 let coll = resolve_deriv(scope.catalog, derive_collation(&scope, &e.expr)?)?;
@@ -5708,7 +5732,7 @@ impl Engine {
             None => None,
             Some(p) => {
                 let scope = Scope::index(self, table);
-                match resolve_boolean_filter(&scope, &p.expr, params) {
+                match resolve_boolean_filter_unfolded(&scope, &p.expr, params) {
                     Ok(pred) => Some(pred),
                     Err(e) => {
                         note(e);
@@ -5756,6 +5780,8 @@ impl Engine {
         if let Some(e) = other {
             return Err(e);
         }
+        // Fold after the host verification above (planner.md §3.7).
+        let (keys, predicate) = self.fold_index_exprs(keys, predicate);
         // The collations the index's keys encode under or its expressions compare with — a key
         // column's, an expression key's derived collation, and every column an expression key or the
         // predicate reads — must be loaded at the catalog's pinned version (`C` never counts).
@@ -5811,11 +5837,8 @@ impl Engine {
         }
         let scope = Scope::single(self, table);
         let params = &mut ParamTypes::default();
-        let node = match resolve(&scope, &check.expr, None, &mut AggCtx::Forbidden, params) {
-            Ok((mut node, _)) => {
-                fold::fold_constants(self, &mut node);
-                node
-            }
+        let mut node = match resolve(&scope, &check.expr, None, &mut AggCtx::Forbidden, params) {
+            Ok((node, _)) => node,
             Err(e) if e.state == SqlState::UndefinedFunction => {
                 return Ok(Err(IndexDeriveSkip::HostFunction));
             }
@@ -5828,6 +5851,8 @@ impl Engine {
         if verify_check_host_deps(&check.name, &node, reg, &check.host_deps).is_err() {
             return Ok(Err(IndexDeriveSkip::HostFunction));
         }
+        // Verified before folding, so a folded immutable host call is checked too.
+        fold::fold_constants(self, &mut node);
         let unavailable = |name: Option<&str>| self.collation_unavailable(name);
         if reads_unavailable_collation(&node, table, &unavailable) {
             return Ok(Err(IndexDeriveSkip::LoadedData));
@@ -6846,7 +6871,8 @@ impl Engine {
         let scope = Scope::index(self, table);
         let mut pt = ParamTypes::for_index();
         let node = if predicate {
-            let node = resolve_boolean_filter(&scope, expr, &mut pt)?;
+            // Unfolded: a folded immutable host call is still a dependency (planner.md §3.7).
+            let node = resolve_boolean_filter_unfolded(&scope, expr, &mut pt)?;
             if pt.nonimmutable {
                 return Err(EngineError::new(
                     SqlState::InvalidObjectDefinition,

@@ -42,8 +42,7 @@ import {
 } from "./host_type.ts";
 
 // A host function's planning volatility (PostgreSQL's notion). Recorded on registration; only
-// "immutable" will later admit constant-folding / an index-backing expression. This slice folds no
-// host function regardless.
+// "immutable" admits plan-time constant folding (planner.md §3.7) and an index-backing expression.
 export type Volatility = "immutable" | "stable" | "volatile";
 
 // A host scalar-function kernel: maps evaluated argument values to a result value, or throws an

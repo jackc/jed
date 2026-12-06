@@ -1583,12 +1583,17 @@ func (db *engine) runInitPlan(e *rExpr, params []Value, ctes cteCtx) (int64, err
 	if err != nil {
 		return 0, err
 	}
-	values := func() []Value {
+	cost := r.cost
+	values := func() ([]Value, error) {
 		out := make([]Value, len(r.rows))
 		for i, row := range r.rows {
 			out[i] = subqueryRowValue(row, e.rowValued)
 		}
-		return out
+		// A host implicit cast reconciling the body's column with the left operand converts each
+		// value (host-types.md §5.2).
+		c, err := convertMembershipValues(db.session.env.hosts, e, out)
+		cost += c
+		return out, err
 	}
 	switch e.subKind {
 	case sqScalar:
@@ -1603,17 +1608,25 @@ func (db *engine) runInitPlan(e *rExpr, params []Value, ctes cteCtx) (int64, err
 	case sqExists:
 		slot.exists = (len(r.rows) > 0) != e.negated
 	case sqQuantified:
-		slot.values = values()
+		vals, err := values()
+		if err != nil {
+			return 0, err
+		}
+		slot.values = vals
 		slot.array = ArrayValue(slot.values)
 	default: // sqIn
-		slot.values = values()
+		vals, err := values()
+		if err != nil {
+			return 0, err
+		}
+		slot.values = vals
 	}
 	slot.ran = true
 	// An open lane attempt forgets this run if it is discarded (cost.md §6.1).
 	if n := len(db.attemptInits); n > 0 {
 		db.attemptInits[n-1] = append(db.attemptInits[n-1], slot)
 	}
-	return r.cost, nil
+	return cost, nil
 }
 
 // beginAttemptInits opens a lane attempt's record of the uncorrelated subqueries it runs.

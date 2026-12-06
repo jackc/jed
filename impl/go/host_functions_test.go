@@ -904,7 +904,9 @@ func TestHostZeroArgBatchKernelIsNeverPrefetched(t *testing.T) {
 	t.Parallel()
 	// A zero-argument batch kernel receives no columns, so it cannot learn a batch's row count; the
 	// engine therefore never prefetches a zero-argument call and always hands it a one-row batch
-	// (§4.2.1). A kernel that appends one result per call is correct.
+	// (§4.2.1). A kernel that appends one result per call is correct. STABLE, not IMMUTABLE: an
+	// immutable call of no arguments is a constant folded once at plan time (planner.md §3.7), while a
+	// stable one is evaluated per row and still eligible for prefetch.
 	calls := &hostCalls{}
 	seven := NewHostBatchFunction("host_seven", []string{}, "i64",
 		func(args [][]Value, out []Value) ([]Value, error) {
@@ -913,7 +915,7 @@ func TestHostZeroArgBatchKernelIsNeverPrefetched(t *testing.T) {
 			}
 			calls.record(1)
 			return append(out, IntValue(7)), nil
-		}).WithVolatility(VolatilityImmutable)
+		}).WithVolatility(VolatilityStable)
 	s := batchDB(t, seven, 30)
 	rows := hostRows(t, s, "SELECT id, host_seven() FROM t")
 	if len(rows) != 30 {

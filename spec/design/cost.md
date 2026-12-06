@@ -961,11 +961,15 @@ The **`varlen_compare`** unit (weight 1) closes that gap — the text/bytea anal
 charged at the **comparison-operator evaluation** site (the deterministic, cross-core-identical
 metering point, like `collate`):
 
-- A comparison (`= <> < <= > >=`) over two **non-NULL** `text` or two **non-NULL** `bytea` operands
-  charges `varlen_compare × (W − 1)`, where **W = max(1, min(len(lhs), len(rhs)))** — the **shorter**
+- A comparison (`= <> < <= > >=`) over two **non-NULL** `text`, two **non-NULL** `bytea`, or two
+  **non-NULL** values of one host type ([host-types.md §10](host-types.md): a host value is a `bytea`
+  body, its layout class `varbytes`, [layout-classes.md §10](layout-classes.md)) charges
+  `varlen_compare × (W − 1)`, where **W = max(1, min(len(lhs), len(rhs)))** — the **shorter**
   operand's length, counted in **code points** for `text` (the cross-core count, **not** UTF-16 units
-  or UTF-8 bytes — CLAUDE.md §8) and in **bytes** for `bytea` — *in addition to* the node's one
-  `operator_eval`. The charge is guarded immediately, so a cost ceiling aborts a runaway comparison
+  or UTF-8 bytes — CLAUDE.md §8) and in **bytes** for `bytea` and a host body — *in addition to* the
+  node's one `operator_eval`. A host pair is charged exactly where a `bytea` pair is — every site
+  below (`NULLIF`, `GREATEST`/`LEAST`, the `MIN`/`MAX` fold, `width_bucket`'s search, a span atom) —
+  and nowhere else (`IS [NOT] DISTINCT FROM` charges no `varlen_compare` for either). The charge is guarded immediately, so a cost ceiling aborts a runaway comparison
   (54P01) **before** the byte scan.
 - **Why `min`, not the `max` decimal-compare uses.** A byte / code-point comparison stops at the first
   differing position or the end of the **shorter** operand (equality of unequal lengths is O(1); an

@@ -332,12 +332,22 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 	if hc := reg.cast(hostSig(ity.host), scalarSig(target)); hc != nil {
 		params.attemptUnsafe = true
 		node := hostCastNode(reg, hc, rinner)
-		if target.IsTextLike() && tm.VarcharLen != nil {
+		// A target with a type modifier coerces the cast function's result to it, as the built-in
+		// cast to that modifier does (host-types.md §5.2): PostgreSQL's length-coercion step.
+		switch {
+		case target.IsTextLike() && tm.VarcharLen != nil:
 			if target.IsBpchar() {
 				node, err = castToBpchar(node, resolvedType{kind: rtText}, tm.VarcharLen, params)
 			} else {
 				node, err = castToText(node, resolvedType{kind: rtText}, target, tm.VarcharLen, params)
 			}
+		case target.IsDecimal() && tm.Decimal != nil:
+			// numeric(p,s) rounds and checks the precision (22003), the decimal identity cast.
+			node = &rExpr{kind: reCast, operand: node, result: target, typmod: tm.Decimal, trap: castTrapClass(resolvedTypeOf(target), target, tm.Decimal)}
+		case tm.Temporal != nil:
+			// timestamp(p) / timestamptz(p) / time(p) / a qualified interval rounds or cuts the
+			// value, as the built-in cast's scaling reCast does.
+			node = &rExpr{kind: reCast, operand: node, result: target, temporal: tm.Temporal}
 		}
 		return node, resolvedTypeOf(target), true, err
 	}
@@ -372,24 +382,85 @@ func hostAssignCast(s *scope, node *rExpr, from, to resolvedType) (*rExpr, bool)
 // whose types differ and include a host type (host-types.md §5.2): S → T when only that direction
 // is implicit, T → S when only the reverse is. With neither or both, the operands are returned
 // unchanged and classifyComparable rejects them (42883).
-func reconcileHostComparison(s *scope, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType) (*rExpr, resolvedType, *rExpr, resolvedType) {
+func reconcileHostComparison(s *scope, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType, params *paramTypes) (*rExpr, resolvedType, *rExpr, resolvedType) {
+	toR, toL := hostComparisonCasts(s, lt, rt)
+	reg := hostRegistryOf(s)
+	if (toR != nil || toL != nil) && params != nil {
+		params.attemptUnsafe = true
+	}
+	switch {
+	case toR != nil:
+		return hostCastNode(reg, toR, rl), rt, rr, rt
+	case toL != nil:
+		return rl, lt, hostCastNode(reg, toL, rr), lt
+	}
+	return rl, lt, rr, rt
+}
+
+// hostComparisonCasts is the implicit cast reconciling a comparison of a left operand of type lt
+// with a right operand (or element) of type rt (host-types.md §5.2): toR casts the left operand to
+// rt when only that direction is implicit, toL casts the right to lt when only the reverse is. Both
+// nil when the types are equal, involve no host type, or neither or both directions are implicit.
+func hostComparisonCasts(s *scope, lt, rt resolvedType) (toR, toL *hostCastEntry) {
 	if lt.kind != rtHost && rt.kind != rtHost {
-		return rl, lt, rr, rt
+		return nil, nil
 	}
 	reg := hostRegistryOf(s)
 	ls, ok1 := sigOfResolved(lt)
 	rs, ok2 := sigOfResolved(rt)
 	if reg == nil || !ok1 || !ok2 || ls.equal(rs) {
-		return rl, lt, rr, rt
+		return nil, nil
 	}
-	toR, toL := reg.implicitCast(ls, rs), reg.implicitCast(rs, ls)
+	r, l := reg.implicitCast(ls, rs), reg.implicitCast(rs, ls)
 	switch {
-	case toR != nil && toL == nil:
-		return hostCastNode(reg, toR, rl), rt, rr, rt
-	case toL != nil && toR == nil:
-		return rl, lt, hostCastNode(reg, toL, rr), lt
+	case r != nil && l == nil:
+		return r, nil
+	case l != nil && r == nil:
+		return nil, l
 	}
-	return rl, lt, rr, rt
+	return nil, nil
+}
+
+// reconcileHostArrayComparison is reconcileHostComparison for `lhs op ANY/ALL (array)`, whose right
+// type is the array's element type (host-types.md §5.2): the left operand is cast to the element
+// type, or every element of the array to the left operand's type (an element-wise array cast).
+func reconcileHostArrayComparison(s *scope, rl *rExpr, lt resolvedType, ra *rExpr, at resolvedType, params *paramTypes) (*rExpr, resolvedType, *rExpr, resolvedType) {
+	if at.kind != rtArray || at.elem == nil {
+		return rl, lt, ra, at
+	}
+	toR, toL := hostComparisonCasts(s, lt, *at.elem)
+	reg := hostRegistryOf(s)
+	if (toR != nil || toL != nil) && params != nil {
+		params.attemptUnsafe = true
+	}
+	switch {
+	case toR != nil:
+		return hostCastNode(reg, toR, rl), *at.elem, ra, at
+	case toL != nil:
+		elem := hostColType(lt.host)
+		node := &rExpr{kind: reArrayCast, operand: ra, castElem: &elem, hostElemMode: hostElemCall, hostElemFn: toL.fn}
+		e := lt
+		return rl, lt, node, resolvedType{kind: rtArray, elem: &e}
+	}
+	return rl, lt, ra, at
+}
+
+// reconcileHostMembership is reconcileHostComparison for `lhs IN (subquery)` and `lhs op ANY/ALL
+// (subquery)`, whose right type is the body's single column elem (host-types.md §5.2): the left
+// operand is cast to elem, or (elemFn ≥ 0) every value the body produces is converted by the cast
+// function elemFn to the left operand's type, as an element-wise array cast converts each element.
+func reconcileHostMembership(s *scope, rl *rExpr, lt, elem resolvedType, params *paramTypes) (*rExpr, resolvedType, resolvedType, int) {
+	toR, toL := hostComparisonCasts(s, lt, elem)
+	if (toR != nil || toL != nil) && params != nil {
+		params.attemptUnsafe = true
+	}
+	switch {
+	case toR != nil:
+		return hostCastNode(hostRegistryOf(s), toR, rl), elem, elem, -1
+	case toL != nil:
+		return rl, lt, lt, toL.fn
+	}
+	return rl, lt, elem, -1
 }
 
 // hostStoreCastAt is a registered assignment cast applied to one source column of INSERT … SELECT.
@@ -430,20 +501,54 @@ func applyHostStoreCasts(reg *hostRegistry, casts []hostStoreCastAt, rows [][]Va
 			if err := m.Checkpoint(); err != nil {
 				return err
 			}
-			out, err := hf.callOne([]Value{v})
+			out, err := hostCastValue(hf, v)
 			if err != nil {
 				return err
-			}
-			if !valueMatchesResult(out, hf.result) {
-				return newError(DataException, "host function returned a value not matching its declared result type "+hf.result.CanonicalName())
-			}
-			if out.kind == ValHost && out.hostType() != hf.result.host {
-				out = hostValueOf(hf.result.host, out.str())
 			}
 			row[c.pos] = out
 		}
 	}
 	return nil
+}
+
+// hostCastValue runs the registered cast function hf on one non-NULL value v and checks its result
+// against the declared result type, retagging a host body to that type.
+func hostCastValue(hf *hostFuncEntry, v Value) (Value, error) {
+	out, err := hf.callOne([]Value{v})
+	if err != nil {
+		return Value{}, err
+	}
+	if !valueMatchesResult(out, hf.result) {
+		return Value{}, newError(DataException, "host function returned a value not matching its declared result type "+hf.result.CanonicalName())
+	}
+	if out.kind == ValHost && out.hostType() != hf.result.host {
+		out = hostValueOf(hf.result.host, out.str())
+	}
+	return out, nil
+}
+
+// convertMembershipValues converts the values a membership subquery's body produced to the left
+// operand's type by the implicit cast reconciling them (reconcileHostMembership: e.hostElemFn when
+// e.hostElemMode is hostElemCall), in place. Each non-NULL value charges the cast function's
+// declared cost, which is returned. A node with no conversion returns 0.
+func convertMembershipValues(reg *hostRegistry, e *rExpr, vals []Value) (int64, error) {
+	if e.hostElemMode != hostElemCall {
+		return 0, nil
+	}
+	hf := reg.function(e.hostElemFn)
+	var cost int64
+	for i, v := range vals {
+		if v.kind == ValNull {
+			continue
+		}
+		cost += hf.cost
+		out, err := hostCastValue(hf, v)
+		if err != nil {
+			return cost, err
+		}
+		vals[i] = out
+	}
+	return cost, nil
 }
 
 // The element conversions of a host array cast (rExpr.hostElemMode).
@@ -496,15 +601,9 @@ func (e *rExpr) evalHostArrayCast(v Value, env *evalEnv, m *costMeter) (Value, e
 			if err := m.Checkpoint(); err != nil {
 				return Value{}, err
 			}
-			r, err := hf.callOne([]Value{el})
+			r, err := hostCastValue(hf, el)
 			if err != nil {
 				return Value{}, err
-			}
-			if !valueMatchesResult(r, hf.result) {
-				return Value{}, newError(DataException, "host function returned a value not matching its declared result type "+hf.result.CanonicalName())
-			}
-			if r.kind == ValHost && r.hostType() != hf.result.host {
-				r = hostValueOf(hf.result.host, r.str())
 			}
 			out[i] = r
 		case hostElemInput:

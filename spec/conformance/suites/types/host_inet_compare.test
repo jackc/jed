@@ -1,0 +1,148 @@
+# inet against cidr in every comparison form (spec/design/host-types.md §3, §5.2): the implicit cast
+# cidr → inet reconciles the operands of IS [NOT] DISTINCT FROM, NULLIF, op ANY/ALL over an array (the
+# element type) and IN / op ANY/ALL over a subquery (its column), as it does `=`. NULLIF returns the
+# first argument of the implied `=` — a cidr first argument comes back as an inet (abbrev and the /32
+# rendering tell the two apart). Oracle-checked against PostgreSQL's built-in inet and cidr.
+# requires: host.types, host.operators, host.comparison_casts, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, query.is_distinct_from, query.subquery_in, query.subquery_quantified, query.subquery_correlated, func.array_quantified, expr.nullif, cast.explicit, cast.string_literal, types.i32, types.boolean, types.array
+# load-extension: inet
+
+statement ok
+CREATE TABLE hosts (id i32 PRIMARY KEY, addr inet, net cidr)
+
+statement ok
+INSERT INTO hosts VALUES (1, '10.1.2.3/16', '10.1.0.0/16'), (2, '10.0.0.0/8', '10.0.0.0/8'), (3, '192.168.0.0/24', '192.168.0.0/24'), (4, '::1', '::1/128'), (5, NULL, '10.0.0.0/8'), (6, '10.0.0.1', NULL)
+
+# ---- IS [NOT] DISTINCT FROM --------------------------------------------------------------------
+
+query BBBB nosort
+SELECT '10.0.0.0/8'::inet IS DISTINCT FROM '10.0.0.0/8'::cidr, '10.0.0.1/8'::inet IS NOT DISTINCT FROM '10.0.0.0/8'::cidr, NULL::cidr IS DISTINCT FROM '10.0.0.0/8'::inet, NULL::inet IS NOT DISTINCT FROM NULL::cidr
+----
+false
+false
+true
+true
+
+query I nosort
+SELECT id FROM hosts WHERE addr IS NOT DISTINCT FROM net ORDER BY id
+----
+2
+3
+4
+
+query I nosort
+SELECT id FROM hosts WHERE net IS DISTINCT FROM addr ORDER BY id
+----
+1
+5
+6
+
+# ---- NULLIF ------------------------------------------------------------------------------------
+
+query TT nosort
+SELECT NULLIF('10.0.0.0/8'::cidr, '10.0.0.0/8'::inet), NULLIF('10.0.0.0/8'::inet, '10.0.0.0/8'::cidr)
+----
+NULL
+NULL
+
+# A cidr first argument is cast to inet: its /32 host renders without the mask, abbrev as an inet.
+query TTT nosort
+SELECT NULLIF('10.1.2.3/32'::cidr, '10.0.0.1'::inet), abbrev(NULLIF('10.1.0.0/16'::cidr, '10.0.0.1'::inet)), abbrev(NULLIF('10.1.0.0/16'::inet, '10.0.0.0/8'::cidr))
+----
+10.1.2.3
+10.1.0.0/16
+10.1.0.0/16
+
+query IT nosort
+SELECT id, NULLIF(net, addr) FROM hosts ORDER BY id
+----
+1
+10.1.0.0/16
+2
+NULL
+3
+NULL
+4
+NULL
+5
+10.0.0.0/8
+6
+NULL
+
+# ---- op ANY / ALL over an array ------------------------------------------------------------------
+
+query BBBB nosort
+SELECT '10.0.0.0/8'::inet = ANY (ARRAY['10.0.0.0/8'::cidr, '10.1.0.0/16'::cidr]), '10.0.0.0/8'::cidr = ANY (ARRAY['10.0.0.1/8'::inet]), '10.0.0.1'::inet <> ALL (ARRAY['10.0.0.0/8'::cidr, '10.0.0.1/32'::cidr]), '10.0.0.0/8'::cidr < ALL (ARRAY['10.0.0.1/8'::inet, '11.0.0.0/8'::inet])
+----
+true
+false
+false
+true
+
+query I nosort
+SELECT id FROM hosts WHERE addr = ANY (ARRAY['10.0.0.0/8'::cidr, '192.168.0.0/24'::cidr, NULL]) ORDER BY id
+----
+2
+3
+
+query I nosort
+SELECT id FROM hosts WHERE net = ANY (ARRAY['10.1.2.3/16'::inet, '::1'::inet]) ORDER BY id
+----
+4
+
+query I nosort
+SELECT id FROM hosts WHERE addr > ALL (ARRAY['10.0.0.0/8'::cidr, '10.1.0.0/16'::cidr]) ORDER BY id
+----
+1
+3
+4
+
+# ---- IN and op ANY / ALL over a subquery -----------------------------------------------------------
+
+query I nosort
+SELECT id FROM hosts WHERE addr IN (SELECT net FROM hosts) ORDER BY id
+----
+2
+3
+4
+
+query I nosort
+SELECT id FROM hosts WHERE net IN (SELECT addr FROM hosts) ORDER BY id
+----
+2
+3
+4
+5
+
+query I nosort
+SELECT id FROM hosts WHERE addr NOT IN (SELECT net FROM hosts WHERE net IS NOT NULL) ORDER BY id
+----
+1
+6
+
+query I nosort
+SELECT id FROM hosts WHERE addr = ANY (SELECT net FROM hosts WHERE id < 4) ORDER BY id
+----
+2
+3
+
+query I nosort
+SELECT id FROM hosts WHERE net < ANY (SELECT addr FROM hosts WHERE id IN (1, 6)) ORDER BY id
+----
+1
+2
+5
+
+query I nosort
+SELECT id FROM hosts h WHERE addr IN (SELECT n.net FROM hosts n WHERE n.id = h.id) ORDER BY id
+----
+2
+3
+4
+
+query I nosort
+SELECT id FROM hosts h WHERE net >= ALL (SELECT n.addr FROM hosts n WHERE n.id = h.id AND n.addr IS NOT NULL) ORDER BY id
+----
+2
+3
+4
+5

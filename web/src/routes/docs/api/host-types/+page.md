@@ -14,7 +14,9 @@ host type is a name, a text **input** that turns a string into a canonical byte 
 *body*), and a text **output** that turns a body back into text. jed stores the body, and two
 values are equal, and sort, by their bodies' bytes. So a host type works everywhere a built-in type
 does: columns, `NOT NULL`, `DEFAULT`, `CHECK`, `PRIMARY KEY`, `UNIQUE`, B-tree indexes, foreign
-keys, arrays (`inet[]`), composite fields and domains.
+keys, arrays (`inet[]`), composite fields and domains. A comparison or `IN` list on a host-typed key
+seeks the index as it would for a `bytea` key, and a host function or cast registered `immutable`
+is evaluated once when its arguments are constants.
 
 On the same environment builder, a host also registers:
 

@@ -889,7 +889,9 @@ test("batch kernel serves a lone call", () => {
 test("zero-argument batch kernel is never prefetched", () => {
   // A zero-argument batch kernel receives no columns, so it cannot learn a batch's row count; the
   // engine therefore never prefetches a zero-argument call and always hands it a one-row batch
-  // (§4.2.1). A kernel that appends one result per call is correct.
+  // (§4.2.1). A kernel that appends one result per call is correct. STABLE, not IMMUTABLE: an
+  // immutable call of no arguments is a constant folded once at plan time (planner.md §3.7), while a
+  // stable one is evaluated per row and still eligible for prefetch.
   let calls = 0;
   const seven: HostFunctionSpec = {
     name: "host_seven",
@@ -900,7 +902,7 @@ test("zero-argument batch kernel is never prefetched", () => {
       calls++;
       out.push(intValue(7n));
     },
-    volatility: "immutable",
+    volatility: "stable",
   };
   const s = batchDb(seven, 30);
   const rows = rowsOf(s, "SELECT id, host_seven() FROM t");

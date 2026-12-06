@@ -376,12 +376,13 @@ fn resolve_comparison(
                 row_valued: true,
                 points: None,
                 attempt_safe: params.last_subquery_attempt_safe,
+                host_elem_cast: None,
             };
             Ok((rl, lt, rr, rt))
         })?,
         _ => {
             let (rl, lt, rr, rt) = resolve_operand_pair(scope, lhs, rhs, agg, params)?;
-            reconcile_host_comparison(scope, rl, lt, rr, rt)
+            reconcile_host_comparison(scope, rl, lt, rr, rt, params)
         }
     };
     // The rest of the arm runs in its own frame, off the recursive path (cost.md §7.1).
@@ -1640,6 +1641,9 @@ pub(crate) fn resolve_quantified(
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
     let (rl, lt, ra, at) = resolve_scalar_array_operands(scope, lhs, array, agg, params)?;
+    // Different host types are reconciled by an implicit cast against the element type, as for `=`
+    // (host-types.md §5.2).
+    let (rl, lt, ra, at) = reconcile_host_array_comparison(scope, rl, lt, ra, at, params);
     // The right operand must be an array.
     let elem = match &at {
         ResolvedType::Array(e) => (**e).clone(),
@@ -1693,7 +1697,8 @@ pub(crate) fn resolve_quantified(
     };
     let (elem_exact, elem_promoted) = match (ctx_of(&lt), ctx_of(&elem)) {
         (Some(l), Some(e)) => (l == e, l != e && array_point_promotable(l, e)),
-        _ => (false, false),
+        // Two values of one host type compare by body, so each element is a key point of the other.
+        _ => (same_host_type(&lt, &elem), false),
     };
     Ok((
         RExpr::Quantified {

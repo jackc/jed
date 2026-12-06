@@ -24,8 +24,8 @@
 //     a batch at the sites that hold a chunk of rows and replays the row-at-a-time evaluation against
 //     it, so cost, error order, and results are identical to batch-of-one by construction.
 //
-// Two forward-looking declarations are RECORDED but not yet enforced this slice: `volatility` (only
-// `Immutable` will later admit constant-folding / index-backing — no host function is folded now) and
+// `volatility` is enforced: only `Immutable` admits plan-time constant folding (planner.md §3.7) and
+// an index-backing expression. One forward-looking declaration is RECORDED but not yet enforced:
 // `cross_core` (governs the determinism ledger / taint containment of §10 — jed has no runtime taint
 // mechanism yet, for floats or anything else, so this is carried for the future, not enforced). `cost`
 // IS enforced: a host function's declared static weight is charged per call (cost.md §6 design (a)).
@@ -36,12 +36,12 @@ use crate::types::ScalarType;
 use crate::value::Value;
 
 /// A host function's planning **volatility** (PostgreSQL's notion). Recorded on registration;
-/// only `Immutable` will later admit constant-folding / an index-backing expression
-/// (extensibility.md §4.2 / §8.1). This slice folds no host function regardless.
+/// only `Immutable` admits plan-time constant folding (planner.md §3.7) and an index-backing
+/// expression (extensibility.md §4.2 / §8.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Volatility {
-    /// Same inputs ⇒ same output, forever (no clock/entropy/state). The only rung that will later
-    /// back an index expression or be constant-folded.
+    /// Same inputs ⇒ same output, forever (no clock/entropy/state). The only rung that backs an
+    /// index expression or is constant-folded.
     Immutable,
     /// Stable within a single statement (may read committed state / settings), not across.
     Stable,

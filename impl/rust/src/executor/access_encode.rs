@@ -571,7 +571,7 @@ pub(crate) fn build_index_access_predicate(
         let (ty, coll, matcher): (ScalarType, Option<std::sync::Arc<Collation>>, KeyMatch) =
             match key {
                 ResolvedKey::Column(ci) => {
-                    let Some(ty) = rel.table.columns[*ci].ty.as_scalar() else {
+                    let Some(ty) = rel.table.columns[*ci].ty.key_scalar() else {
                         break; // a range/array/composite column cannot be seeked
                     };
                     // Collation.md §8/§12: a `Skewed` collated column refuses the bound (its stored
@@ -585,7 +585,7 @@ pub(crate) fn build_index_access_predicate(
                     // An expression key seeks only when its result is a scalar and its collation is
                     // `C` (the common `lower(email)` shape). A collated-expression bound is a
                     // deferred follow-on (§5). Match a WHERE operand structurally against the key.
-                    let Some(ty) = ety.as_scalar() else { break };
+                    let Some(ty) = ety.key_scalar() else { break };
                     if ecoll.is_some() {
                         break;
                     }
@@ -910,7 +910,7 @@ pub(crate) fn inventory_scan_candidates<'a>(
     }
     let pk_intervals = detect_tuple_interval_set(filter_expr, rel, catalog).or_else(|| {
         let pk_local = rel.table.primary_key_index()?;
-        let sty = rel.table.columns[pk_local].ty.as_scalar()?;
+        let sty = rel.table.columns[pk_local].ty.key_scalar()?;
         let coll = key_collation_ctx(catalog, &rel.table.columns[pk_local])?;
         let (specs, clip) =
             detect_interval_set(filter_expr, rel.offset + pk_local, sty, coll.as_deref())?;
@@ -3677,7 +3677,7 @@ fn walk_tuple_members(
     let mut tuple = Vec::new();
     let mut has_set = false;
     for ci in cols {
-        let Some(ty) = rel.table.columns[*ci].ty.as_scalar() else {
+        let Some(ty) = rel.table.columns[*ci].ty.key_scalar() else {
             break;
         };
         let Some(coll) = key_collation_ctx(catalog, &rel.table.columns[*ci]) else {
@@ -4263,7 +4263,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
             continue;
         };
         let ci = cols[0];
-        let Some(ty) = rel.table.columns[ci].ty.as_scalar() else {
+        let Some(ty) = rel.table.columns[ci].ty.key_scalar() else {
             continue;
         };
         // Every trailing column is skipped by its self-delimiting slot (indexes.md §5.1).
@@ -4321,7 +4321,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
     let pk_set = detect_tuple_interval_set_conjuncts(&conjuncts, rel, catalog, sibling_range)
         .or_else(|| {
             let pk_local = rel.table.primary_key_index()?;
-            let sty = rel.table.columns[pk_local].ty.as_scalar()?;
+            let sty = rel.table.columns[pk_local].ty.key_scalar()?;
             let coll = key_collation_ctx(catalog, &rel.table.columns[pk_local])?;
             let (specs, clip) = detect_interval_set_conjuncts(
                 &conjuncts,
@@ -6943,7 +6943,7 @@ pub(crate) fn detect_pk_bound(
     let mut eq_cols = Vec::new();
     let mut range = None;
     for ci in pk {
-        let Some(ty) = rel.table.columns[*ci].ty.as_scalar() else {
+        let Some(ty) = rel.table.columns[*ci].ty.key_scalar() else {
             break;
         };
         let Some(coll) = key_collation_ctx(catalog, &rel.table.columns[*ci]) else {
@@ -7326,6 +7326,9 @@ pub(crate) fn const_source(
             Some(BoundSrc::Text(crate::value::bpchar_trim(s).to_string()))
         }
         RExpr::ConstBytea(b) if pk_type.is_bytea() => Some(BoundSrc::Bytea(b.clone())),
+        // A host constant seeks a host key as its body's bytea key (indexes.md §5.1); the
+        // comparison's resolution pairs a host key only with a constant of its own type.
+        RExpr::ConstHost(v) if pk_type.is_bytea() => Some(BoundSrc::Host(v.clone())),
         RExpr::ConstDecimal(d) if pk_type.is_decimal() => Some(BoundSrc::Decimal(d.clone())),
         RExpr::ConstFloat32(v) if pk_type == ScalarType::Float32 => Some(BoundSrc::Float32(*v)),
         RExpr::ConstFloat64(v) if pk_type == ScalarType::Float64 => Some(BoundSrc::Float64(*v)),
@@ -8149,6 +8152,8 @@ pub(crate) fn encode_bound_key(
         BoundSrc::Time(t) => BoundKey::Key(encode_int(pk_ty, *t)),
         BoundSrc::Text(s) => encode_text_bound(s, coll),
         BoundSrc::Bytea(b) => BoundKey::Key(encode_terminated(b)),
+        // A host value's key is its body's bytea key (host-types.md §8).
+        BoundSrc::Host(v) => encode_value_key(pk_ty, v, coll),
         BoundSrc::Decimal(d) => BoundKey::Key(d.encode_key()),
         BoundSrc::Float32(v) => BoundKey::Key(encode_f32_key(*v)),
         BoundSrc::Float64(v) => BoundKey::Key(encode_f64_key(*v)),
@@ -8222,7 +8227,10 @@ pub(crate) fn encode_value_key(pk_ty: ScalarType, v: &Value, coll: Option<&Colla
         Value::Time(t) => BoundKey::Key(encode_int(pk_ty, *t)),
         Value::Text(s) => encode_text_bound(s, coll),
         Value::Bpchar(s) => encode_text_bound(crate::value::bpchar_trim(s), coll),
-        Value::Bytea(b) => BoundKey::Key(encode_terminated(b)),
+        // A host body keys as a bytea (host-types.md §8).
+        Value::Bytea(b) | Value::Host(crate::host_type::HostValue { body: b, .. }) => {
+            BoundKey::Key(encode_terminated(b))
+        }
         Value::Decimal(d) => BoundKey::Key(d.encode_key()),
         Value::Interval(iv) => BoundKey::Key(iv.encode_key()),
         Value::Float32(v) if pk_ty == ScalarType::Float32 => BoundKey::Key(encode_f32_key(*v)),

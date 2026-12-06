@@ -662,9 +662,18 @@ kinds** and every operand is a **constant of the fold domain**:
   catalog classifies `traps = false` ([functions.md](functions.md) §15: `length`, `lower`, `upper`,
   `left`, `strpos`, `md5`, `sha256`, `sign`, `trim_scale`, …). Such a kernel is immutable, reads
   only its arguments (and the handle's immutable casing tables), and raises nothing, so it cannot
-  trip a guardrail — no amplifier reserves against the scalar allowance among them;
+  trip a guardrail — no amplifier reserves against the scalar allowance among them. **Host code
+  declared `immutable`** is admitted too ([layout-classes.md §4](layout-classes.md)): a call of a
+  host function registered `immutable`, a host operator whose function is `immutable`, a registered
+  host cast whose function is `immutable`, and a host type's I/O casts (text → host type runs its
+  input, host type → text its output; both immutable, [host-types.md §5.1](host-types.md)). A host
+  kernel may raise; an evaluation that raises is simply not folded (below). Host code at plan time
+  is called through the same row path execution uses (a batch kernel with one row), with the
+  declared cost charged to the fold meter. A `stable` or `volatile` host function is never folded,
+  as PostgreSQL's `eval_const_expressions` folds only immutable functions;
 - the fold domain: NULL, the integer types, decimal, f32/f64, boolean, text, bytea, uuid, date,
-  timestamp (without time zone), interval, and a one-level array whose elements are all of those.
+  timestamp (without time zone), interval, a value of a registered, available host type, and a
+  one-level array whose elements are all of those.
   The session-free datetime types are in the domain; `timestamptz` is not, since nearly every
   operation over it reads the session time zone. A cast admitted for folding moves between domain
   types only, and never from text to date, timestamp, or interval: those parse the clock-relative
@@ -715,14 +724,21 @@ reduces to `x` (identical results; the bare operand can then bound an access pat
 **What is never folded.** Columns, outer references, parameters (a bound parameter is a literal to
 the estimator — [estimator.md](estimator.md) §6.1 — but is not folded, so a cached plan never
 depends on a bound value), subqueries (the uncorrelated ones still fold at execution, §1), every
-function call the catalog does not classify `traps = false` (an amplifier such as `repeat`, a
-growth kernel, anything that can raise, every stable or volatile function, host functions), a
+built-in function call the catalog does not classify `traps = false` (an amplifier such as
+`repeat`, a growth kernel, anything that can raise, every stable or volatile function), a host
+function, operator or cast that is not `immutable`, a
 regular-expression match (its `regex_compile` / `regex_step` work and program limit are what a
 statement's cost ceiling bounds, [regex.md](regex.md) §6), the JSON, range, and array operators other than the constructor, array
 casts, a cast from text to a datetime type, and any value of type timestamptz, json, jsonb,
 jsonpath, range, or composite. These exclusions keep the pass free of session state (the time zone,
-input zone, and loaded zone data), clock, entropy, sequences, and host code, and they keep folded
-output O(query text): no admitted kind amplifies its input. Date, timestamp, and interval
+input zone, and loaded zone data), clock, entropy, sequences, and every host code that is not
+declared `immutable`, and they keep folded output O(query text): no admitted built-in kind
+amplifies its input, and a host call's output is held to the same 1024-byte bound (a host value's
+payload is its body). Whether an immutable host kernel is pure is the host's promise
+([extensibility.md §2](extensibility.md)); the fold calls it once, where execution would have
+called it once per row. A persisted expression (a `DEFAULT`, `CHECK`, view, or index key) keeps its
+text and its recorded host dependencies as written: folding happens when a statement resolves it,
+never in what is stored ([extensibility.md §8.1](extensibility.md)). Date, timestamp, and interval
 arithmetic, comparison, and rendering read none of them (jed has no `DateStyle` or `IntervalStyle`
 setting; [interval.md](interval.md) §4).
 
@@ -742,7 +758,10 @@ setting; [interval.md](interval.md) §4).
   operand loses its own `operator_eval` per evaluation (`SELECT CASE WHEN true THEN 100 … END FROM
   one` costs 3, not 4; `expr/case.test`, `expr/coalesce.test`). A folded function call or LIKE charges nothing per row, so
   `SELECT length('abc')` costs 1, the produced row (`expr/string_functions.test`), and
-  `id = length('ab')` bounds the primary key like `id = 2`. Date, timestamp, and interval
+  `id = length('ab')` bounds the primary key like `id = 2`. A folded immutable host call or cast
+  charges neither its declared cost nor its `operator_eval` per row, so `addr << '10.0.0.0/8'::cidr`
+  and `masklen('10.0.0.0/8'::cidr)` reach the operator as constants
+  (`types/host_fold_jed.test`). Date, timestamp, and interval
   subtrees fold the same way (`SELECT INTERVAL '1 month 1 day' * 0.75` costs 1,
   `expr/interval_scale_cascade.test`); a timestamptz one still charges, `timezone` units included. The same holds in every clause: a folded assignment,
   VALUES slot, RETURNING item, CHECK, DEFAULT, or sort / grouping / window key charges nothing for

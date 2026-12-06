@@ -30,13 +30,17 @@ export function foldConstants(e: RExpr, env: EvalEnv): RExpr {
 
 // foldNode folds e itself, its children already folded.
 function foldNode(e: RExpr, env: EvalEnv): RExpr {
-  if (!foldAdmitted(e)) return e;
+  if (!foldAdmitted(e, env)) return e;
   if (foldOperandsConstant(e)) {
     let v: Value | null = null;
     try {
       v = evalExpr(e, [], env, new Meter(FOLD_COST_LIMIT));
     } catch (err) {
-      if (!(err instanceof EngineError)) throw err;
+      // Host code may raise anything; its raise is simply not folded and surfaces where execution
+      // reaches it.
+      if (!(err instanceof EngineError) && e.kind !== "hostFunc" && e.kind !== "compositeCast") {
+        throw err;
+      }
       v = null;
     }
     if (v !== null && foldValueInDomain(v) && foldSizeOk(e, v)) return valueToRExpr(v);
@@ -240,7 +244,7 @@ function pruneArms(e: RExpr): RExpr {
 }
 
 // foldAdmitted is the admitted interior node set (planner.md §3.7).
-function foldAdmitted(e: RExpr): boolean {
+function foldAdmitted(e: RExpr, env: EvalEnv): boolean {
   switch (e.kind) {
     case "cast":
     case "neg":
@@ -260,9 +264,24 @@ function foldAdmitted(e: RExpr): boolean {
       return true;
     case "scalarFunc":
       return scalarFuncFoldable(e.func);
+    case "hostFunc": {
+      // A host function, host operator or registered host cast whose function is declared
+      // immutable (planner.md §3.7, layout-classes.md §4).
+      const reg = env.exec.session.environment.hostFunctions();
+      return reg !== null && reg.functionAt(e.id).volatility === "immutable";
+    }
+    case "compositeCast":
+      return hostIOCast(e);
     default:
       return false;
   }
+}
+
+// hostIOCast reports whether e is a host type's I/O cast (host-types.md §5.1): text → host runs the
+// type's input, host → text its output; both immutable.
+function hostIOCast(e: RExpr & { kind: "compositeCast" }): boolean {
+  if (e.to !== null) return e.to.kind === "scalar" && e.to.host !== undefined;
+  return e.operand.kind === "constHost";
 }
 
 // scalarFuncFoldable reports whether a built-in call folds: the catalog classifies its name
@@ -280,9 +299,18 @@ function scalarFuncFoldable(func: ScalarFuncName): boolean {
 // FOLD_MAX_CALL_BYTES is the largest folded function-call value (planner.md §3.7), in payload bytes.
 const FOLD_MAX_CALL_BYTES = 1024;
 
-// foldSizeOk is the output-size bound on a folded function call (planner.md §3.7).
+// foldSizeOk is the output-size bound on a folded function call (planner.md §3.7): a built-in
+// call, and a host call or I/O cast (host code; a host value's payload is its body).
 function foldSizeOk(e: RExpr, v: Value): boolean {
-  return (e.kind !== "scalarFunc" && e.kind !== "casing") || payloadBytes(v) <= FOLD_MAX_CALL_BYTES;
+  switch (e.kind) {
+    case "scalarFunc":
+    case "casing":
+    case "hostFunc":
+    case "compositeCast":
+      return payloadBytes(v) <= FOLD_MAX_CALL_BYTES;
+    default:
+      return true;
+  }
 }
 
 // foldOperandsConstant reports whether every operand of an admitted node is a constant in the fold
@@ -321,7 +349,10 @@ function foldOperandsConstant(e: RExpr): boolean {
     case "like":
       return foldConstant(e.lhs) && foldConstant(e.rhs);
     case "scalarFunc":
+    case "hostFunc":
       return e.args.every(foldConstant);
+    case "compositeCast":
+      return foldConstant(e.operand);
     case "casing":
       return foldConstant(e.arg);
     default:
@@ -344,6 +375,7 @@ function foldConstant(e: RExpr): boolean {
     case "constDate":
     case "constTimestamp":
     case "constInterval":
+    case "constHost":
       return true;
     case "constArray":
       return foldValueInDomain(e.value);
@@ -353,8 +385,8 @@ function foldConstant(e: RExpr): boolean {
 }
 
 // foldValueInDomain is the fold value domain (planner.md §3.7): NULL, the integers, decimal,
-// f32/f64, boolean, text, bytea, uuid, date, timestamp, interval, and arrays of those. timestamptz
-// is out: nearly every operation over it reads the session time zone.
+// f32/f64, boolean, text, bytea, uuid, date, timestamp, interval, a host value, and arrays of those.
+// timestamptz is out: nearly every operation over it reads the session time zone.
 function foldValueInDomain(v: Value): boolean {
   switch (v.kind) {
     case "null":
@@ -369,6 +401,7 @@ function foldValueInDomain(v: Value): boolean {
     case "date":
     case "timestamp":
     case "interval":
+    case "host":
       return true;
     case "array":
       return v.elements.every((el) => el.kind !== "array" && foldValueInDomain(el));

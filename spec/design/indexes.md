@@ -357,7 +357,7 @@ whose length its own encoding fixes:
 |---|---|
 | integers, `bool`, `uuid`, `date`, `timestamp[tz]`, `f32`/`f64` | the type's fixed width |
 | `interval` (`interval-span-i128`, §2.10) | 16 |
-| `C` `text` / `bytea` (`*-terminated-escape`, §2.4/§2.6) | through the first `0x00 0x01` (a `0x00 0xFF` pair is an escaped NUL) |
+| `C` `text` / `bytea` / a host type (`*-terminated-escape`, §2.4/§2.6; a host body is a `bytea`'s, [host-types.md §8](host-types.md)) | through the first `0x00 0x01` (a `0x00 0xFF` pair is an escaped NUL) |
 | `decimal` (`decimal-order-preserving`, §2.5) | `1` for zero (`0x04`); else the class byte, the 4-byte exponent, and the pair bytes through the terminator — `0x00` for a positive (`0x05`), `0xFF` for a negative (`0x03`) |
 | collated `text` (`text-collated-sortkey`, §2.12) | 2-byte weight units through the third `0x0000` separator, then a terminated `C` text body |
 
@@ -386,6 +386,16 @@ indexed-column update, a PK-rekeying update, and a partial/expression-index boun
 candidate walk in progress. With a non-blocking `LIMIT`, the same bound is pulled in index-entry
 order and table point-lookups stop at `OFFSET+LIMIT` residual survivors. If `ORDER BY` is exactly the
 same index order, its sort is also elided; an incompatible order retains eager gather + sort.
+
+A **host-typed** element ([host-types.md](host-types.md)) is a scalar key element here: its key is
+its body's `bytea` key, so it seeks exactly as a `bytea` element does — an equality or range on it
+encodes the constant's body (a host constant, a parameter bound to a host value, or an outer or
+sibling column of the same host type), and `IN` lists, `= ANY`, the interval-set and key-set paths,
+composite-key tuple sets, and index-nested-loop seeks take it as they take `bytea`. Only a
+comparison that resolved to the type's own `=` `<` `<=` `>` `>=` with the bare column on one side
+bounds it; a comparison reached through a registered cast of the column (`cidr_col = inet_value`
+compares `inet(cidr_col)`) does not, as a cast column never does
+([layout-classes.md §13](layout-classes.md), step 0).
 
 Any scalar key element may be the **range element** or a **trailing element**: a range on a
 variable-width element encodes its endpoints exactly as an equality does (a collated text element's

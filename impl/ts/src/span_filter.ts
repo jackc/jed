@@ -584,13 +584,14 @@ export function arrayElementSpans(
 
 // constantOperand evaluates a row-independent constant operand once: its value and the charge the
 // evaluator accrues evaluating it (replayed per row). Only literal shapes qualify — a text / bytea /
-// integer / NULL literal, a folded array constant, a bind parameter, or a flat ARRAY[...] of those —
+// host / integer / NULL literal, a folded array constant, a bind parameter, or a flat ARRAY[...] of those —
 // whose evaluation charges at most the constructor's operator_eval and reserves nothing.
 function constantOperand(e: RExpr, env: EvalEnv): { value: Value; charge: bigint } | null {
   const literal = (x: RExpr): boolean =>
     x.kind === "constText" ||
     x.kind === "constBpchar" ||
     x.kind === "constBytea" ||
+    x.kind === "constHost" ||
     x.kind === "constInt" ||
     x.kind === "constNull" ||
     x.kind === "constArray" ||
@@ -713,8 +714,23 @@ function compileSpanAtom(
           base,
         };
       }
-      if (isBytea(t.scalar) && k.value.kind === "bytea") {
+      if (t.host === undefined && isBytea(t.scalar) && k.value.kind === "bytea") {
         const bytes = k.value.bytes;
+        return {
+          expr: e,
+          col,
+          kind: "bytesEq",
+          negated,
+          text: false,
+          k: bytes,
+          kWidth: bytes.length,
+          base,
+        };
+      }
+      if (t.host !== undefined && k.value.kind === "host" && k.value.type === t.host.name) {
+        // A host body is stored as a bytea's and its equality is byte identity (packed-leaf.md
+        // Track A4): the atom compares the body with the constant's body.
+        const bytes = k.value.body;
         return {
           expr: e,
           col,

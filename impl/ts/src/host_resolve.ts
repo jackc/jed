@@ -48,10 +48,12 @@ import {
   type ScalarType,
   type Type,
   isBpchar,
+  isDecimal,
   isText,
   isTextLike,
   typeHostEntry,
 } from "./types.ts";
+import { castTrapClass } from "./trap_class.ts";
 import { textValue, type Value } from "./value.ts";
 
 // ---- signature helpers -----------------------------------------------------------------------
@@ -389,15 +391,32 @@ export function resolveHostCast(
   const r = resolve(scope, inner, null, ag, params);
   const ity = r.type;
   if (ity.kind !== "host") return null;
-  const [target, , varcharLen] = resolveTypeAndTypmod(e.typeName, e.typeMod);
+  const [target, typmod, varcharLen, temporal] = resolveTypeAndTypmod(e.typeName, e.typeMod);
   const hc = reg.cast(ity.t, target);
   if (hc !== null) {
     params.attemptUnsafe = true;
     let node = hostCastNode(reg, hc, r.node);
+    // A target with a type modifier coerces the cast function's result to it, as the built-in cast
+    // to that modifier does (host-types.md §5.2): PostgreSQL's length-coercion step.
     if (isTextLike(target) && varcharLen !== null) {
       node = isBpchar(target)
         ? castToBpchar(node, { kind: "text" }, varcharLen, params)
         : castToText(node, { kind: "text" }, target, varcharLen, params);
+    } else if (isDecimal(target) && typmod !== null) {
+      // numeric(p,s) rounds and checks the precision (22003), the decimal identity cast.
+      node = {
+        kind: "cast",
+        target,
+        typmod,
+        varcharLen: null,
+        temporal: null,
+        operand: node,
+        trap: castTrapClass(resolvedTypeOf(target), target, typmod),
+      };
+    } else if (temporal !== null) {
+      // timestamp(p) / timestamptz(p) / time(p) / a qualified interval rounds or cuts the value, as
+      // the built-in cast's scaling cast does.
+      node = { kind: "cast", target, typmod: null, varcharLen: null, temporal, operand: node };
     }
     return { node, type: resolvedTypeOf(target) };
   }
@@ -434,21 +453,105 @@ export function hostAssignCast(
 export function reconcileHostComparison(
   scope: Scope,
   p: { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: ResolvedType },
+  params: ParamTypes,
 ): { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: ResolvedType } {
-  if (p.lt.kind !== "host" && p.rt.kind !== "host") return p;
+  const { toR, toL } = hostComparisonCasts(scope, p.lt, p.rt);
   const reg = hostRegistryOf(scope);
-  const ls = sigOfResolved(p.lt);
-  const rs = sigOfResolved(p.rt);
-  if (reg === null || ls === null || rs === null || sigEqual(ls, rs)) return p;
-  const toR = reg.implicitCast(ls, rs);
-  const toL = reg.implicitCast(rs, ls);
-  if (toR !== null && toL === null) {
-    return { rl: hostCastNode(reg, toR, p.rl), lt: p.rt, rr: p.rr, rt: p.rt };
-  }
-  if (toL !== null && toR === null) {
-    return { rl: p.rl, lt: p.lt, rr: hostCastNode(reg, toL, p.rr), rt: p.lt };
+  if (toR !== null || toL !== null) params.attemptUnsafe = true;
+  if (toR !== null) return { rl: hostCastNode(reg!, toR, p.rl), lt: p.rt, rr: p.rr, rt: p.rt };
+  if (toL !== null) return { rl: p.rl, lt: p.lt, rr: hostCastNode(reg!, toL, p.rr), rt: p.lt };
+  return p;
+}
+
+// hostComparisonCasts is the implicit cast reconciling a comparison of a left operand of type lt
+// with a right operand (or element) of type rt (host-types.md §5.2): toR casts the left operand to
+// rt when only that direction is implicit, toL casts the right to lt when only the reverse is. Both
+// null when the types are equal, involve no host type, or neither or both directions are implicit.
+function hostComparisonCasts(
+  scope: Scope,
+  lt: ResolvedType,
+  rt: ResolvedType,
+): { toR: HostCastEntry | null; toL: HostCastEntry | null } {
+  const none = { toR: null, toL: null };
+  if (lt.kind !== "host" && rt.kind !== "host") return none;
+  const reg = hostRegistryOf(scope);
+  const ls = sigOfResolved(lt);
+  const rs = sigOfResolved(rt);
+  if (reg === null || ls === null || rs === null || sigEqual(ls, rs)) return none;
+  const r = reg.implicitCast(ls, rs);
+  const l = reg.implicitCast(rs, ls);
+  if (r !== null && l === null) return { toR: r, toL: null };
+  if (l !== null && r === null) return { toR: null, toL: l };
+  return none;
+}
+
+// reconcileHostArrayComparison is reconcileHostComparison for `lhs op ANY/ALL (array)`, whose right
+// type is the array's element type (host-types.md §5.2): the left operand is cast to the element
+// type, or every element of the array to the left operand's type (an element-wise array cast).
+export function reconcileHostArrayComparison(
+  scope: Scope,
+  p: { rl: RExpr; lt: ResolvedType; ra: RExpr; at: ResolvedType },
+  params: ParamTypes,
+): { rl: RExpr; lt: ResolvedType; ra: RExpr; at: ResolvedType } {
+  if (p.at.kind !== "array") return p;
+  const elem = p.at.elem;
+  const { toR, toL } = hostComparisonCasts(scope, p.lt, elem);
+  const reg = hostRegistryOf(scope);
+  if (toR !== null || toL !== null) params.attemptUnsafe = true;
+  if (toR !== null) return { rl: hostCastNode(reg!, toR, p.rl), lt: elem, ra: p.ra, at: p.at };
+  if (toL !== null && p.lt.kind === "host") {
+    const node: RExpr = {
+      kind: "arrayCast",
+      toElem: hostColType(p.lt.t),
+      operand: p.ra,
+      typmod: null,
+      hostElem: "call",
+      hostFn: toL.fn,
+    };
+    return { rl: p.rl, lt: p.lt, ra: node, at: { kind: "array", elem: p.lt } };
   }
   return p;
+}
+
+// reconcileHostMembership is reconcileHostComparison for `lhs IN (subquery)` and `lhs op ANY/ALL
+// (subquery)`, whose right type is the body's single column elem (host-types.md §5.2): the left
+// operand is cast to elem, or (elemFn ≥ 0) every value the body produces is converted by the cast
+// function elemFn to the left operand's type, as an element-wise array cast converts each element.
+export function reconcileHostMembership(
+  scope: Scope,
+  rl: RExpr,
+  lt: ResolvedType,
+  elem: ResolvedType,
+  params: ParamTypes,
+): { rl: RExpr; lt: ResolvedType; elem: ResolvedType; elemFn: number } {
+  const { toR, toL } = hostComparisonCasts(scope, lt, elem);
+  if (toR !== null || toL !== null) params.attemptUnsafe = true;
+  if (toR !== null) {
+    return { rl: hostCastNode(hostRegistryOf(scope)!, toR, rl), lt: elem, elem, elemFn: -1 };
+  }
+  if (toL !== null) return { rl, lt, elem: lt, elemFn: toL.fn };
+  return { rl, lt, elem, elemFn: -1 };
+}
+
+// convertMembershipValues converts the values a membership subquery's body produced to the left
+// operand's type by the implicit cast reconciling them (reconcileHostMembership: hostFn), in place.
+// Each non-NULL value costs the cast function's declared cost; the total is returned for the caller
+// to charge. A node with no conversion (hostFn undefined) returns 0.
+export function convertMembershipValues(
+  reg: HostFunctions | null,
+  hostFn: number | undefined,
+  vals: Value[],
+): bigint {
+  if (hostFn === undefined || reg === null) return 0n;
+  const hf = reg.functionAt(hostFn);
+  let cost = 0n;
+  for (let i = 0; i < vals.length; i++) {
+    const v = vals[i]!;
+    if (v.kind === "null") continue;
+    cost += hf.cost;
+    vals[i] = checkHostResult(hf.result, hf.callOne([v]));
+  }
+  return cost;
 }
 
 // HostStoreCastAt is a registered assignment cast applied to one source column of INSERT … SELECT.

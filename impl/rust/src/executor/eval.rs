@@ -3688,6 +3688,7 @@ impl RExpr {
                 lhs,
                 negated,
                 row_valued,
+                host_elem_cast,
                 ..
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
@@ -3723,11 +3724,24 @@ impl RExpr {
                             .as_ref()
                             .expect("an IN subquery carries its resolved lhs")
                             .eval(row, env, m)?;
-                        let list: Vec<Value> = r
+                        let mut list: Vec<Value> = r
                             .rows
                             .into_iter()
                             .map(|row| subquery_row_value(row, *row_valued))
                             .collect();
+                        // The summed conversion cost is charged once every value converted; a
+                        // conversion error is raised without it (host-types.md §5.2).
+                        match convert_membership_values(
+                            env.exec.session.env.functions(),
+                            *host_elem_cast,
+                            &mut list,
+                        ) {
+                            Ok(c) => m.charge(c),
+                            Err(e) => {
+                                m.release_query(held);
+                                return Err(e);
+                            }
+                        }
                         in_membership(&lv, &list, *negated, m)
                     }
                     // A correlated quantified subquery (array-functions.md §11.6): gather the body's
@@ -3737,11 +3751,24 @@ impl RExpr {
                             .as_ref()
                             .expect("a quantified subquery carries its resolved lhs")
                             .eval(row, env, m)?;
-                        let elements: Vec<Value> = r
+                        let mut elements: Vec<Value> = r
                             .rows
                             .into_iter()
                             .map(|row| subquery_row_value(row, *row_valued))
                             .collect();
+                        // The summed conversion cost is charged once every value converted; a
+                        // conversion error is raised without it (host-types.md §5.2).
+                        match convert_membership_values(
+                            env.exec.session.env.functions(),
+                            *host_elem_cast,
+                            &mut elements,
+                        ) {
+                            Ok(c) => m.charge(c),
+                            Err(e) => {
+                                m.release_query(held);
+                                return Err(e);
+                            }
+                        }
                         let arr = if elements.is_empty() {
                             ArrayVal::empty()
                         } else {
@@ -4091,8 +4118,7 @@ fn eval_host_array_cast(
                 let hf = reg.function(*id);
                 m.charge(hf.cost);
                 m.checkpoint()?;
-                let r = hf.call_one(vec![el])?;
-                reg.checked_result(hf, r)?
+                super::host_resolve::host_cast_value(reg, hf, el)?
             }
             HostElemCast::Input => {
                 let Some(ColType::Host(e)) = to_elem else {

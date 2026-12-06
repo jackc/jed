@@ -2163,14 +2163,24 @@ pub(crate) fn resolve_boolean_filter(
     e: &Expr,
     params: &mut ParamTypes,
 ) -> Result<RExpr> {
+    let mut node = resolve_boolean_filter_unfolded(scope, e, params)?;
+    fold::fold_constants(scope.catalog, &mut node);
+    Ok(node)
+}
+
+/// [`resolve_boolean_filter`] before constant folding: a persisted predicate's host dependencies
+/// are collected and verified over it, so a folded immutable host call is still recorded
+/// (planner.md §3.7).
+pub(crate) fn resolve_boolean_filter_unfolded(
+    scope: &Scope,
+    e: &Expr,
+    params: &mut ParamTypes,
+) -> Result<RExpr> {
     // WHERE / ON filters run before any grouping, so an aggregate here is 42803 (Forbidden).
     let mut agg = AggCtx::Forbidden;
-    let (mut node, ty) = resolve(scope, e, None, &mut agg, params)?;
+    let (node, ty) = resolve(scope, e, None, &mut agg, params)?;
     match ty {
-        ResolvedType::Bool | ResolvedType::Null => {
-            fold::fold_constants(scope.catalog, &mut node);
-            Ok(node)
-        }
+        ResolvedType::Bool | ResolvedType::Null => Ok(node),
         ResolvedType::Int(_)
         | ResolvedType::Text
         | ResolvedType::Bpchar
@@ -2995,6 +3005,7 @@ pub(crate) fn render_bound_src(src: &BoundSrc) -> String {
         | BoundSrc::Date(_)
         | BoundSrc::Time(_)
         | BoundSrc::Bytea(_)
+        | BoundSrc::Host(_)
         | BoundSrc::Interval(_)
         | BoundSrc::Null => "<value>".to_string(),
     }
@@ -6402,6 +6413,7 @@ fn resolve_node(
                     row_valued: false,
                     points: None,
                     attempt_safe: params.last_subquery_attempt_safe,
+                    host_elem_cast: None,
                 },
                 out_type,
             ))
@@ -6419,6 +6431,7 @@ fn resolve_node(
                     row_valued: false,
                     points: None,
                     attempt_safe: params.last_subquery_attempt_safe,
+                    host_elem_cast: None,
                 },
                 ResolvedType::Bool,
             ))
@@ -6436,6 +6449,13 @@ fn resolve_node(
             let (rlhs, lt) = resolve(scope, lhs, None, agg, params)?;
             let (plan, elem, row_valued) =
                 plan_membership_subquery(scope, lhs, query, agg, params)?;
+            // Different host types are reconciled by an implicit cast, as for `=` (host-types.md
+            // §5.2).
+            let (rlhs, lt, elem, host_elem_cast) = if row_valued {
+                (rlhs, lt, elem, None)
+            } else {
+                reconcile_host_membership(scope, rlhs, lt, elem, params)
+            };
             classify_comparable(&lt, &elem)?;
             // `=` ignores the collation at eval (byte identity, collation.md §7), but a conflict
             // between the operand and the body column is still 42P22 (PostgreSQL's texteq demands
@@ -6450,7 +6470,10 @@ fn resolve_node(
                     negated: *negated,
                     row_valued,
                     points,
-                    attempt_safe: params.last_subquery_attempt_safe,
+                    // The conversion runs host code when the body runs, so a discarded lane
+                    // attempt cannot simply forget the run (cost.md §6.1).
+                    attempt_safe: params.last_subquery_attempt_safe && host_elem_cast.is_none(),
+                    host_elem_cast,
                 },
                 ResolvedType::Bool,
             ))
@@ -7698,6 +7721,9 @@ fn resolve_node(
             // the operands be comparable (both integer-ish or both text-ish; a mixed pair
             // is 42804). The result is always a definite boolean (functions.md §3).
             let (rl, lt, rr, rt) = resolve_operand_pair(scope, lhs, rhs, agg, params)?;
+            // Different host types are reconciled by an implicit cast, as for `=` (host-types.md
+            // §5.2).
+            let (rl, lt, rr, rt) = reconcile_host_comparison(scope, rl, lt, rr, rt, params);
             classify_comparable(&lt, &rt)?;
             // A mixed-width float pair widens its f32 side through the implicit f32 → f64 cast,
             // exactly as `=` does (spec/design/float.md §2).
@@ -7739,6 +7765,13 @@ fn resolve_node(
             let (rlhs, lt) = resolve(scope, lhs, None, agg, params)?;
             let (plan, elem, row_valued) =
                 plan_membership_subquery(scope, lhs, query, agg, params)?;
+            // Different host types are reconciled by an implicit cast, as for `=` (host-types.md
+            // §5.2).
+            let (rlhs, lt, elem, host_elem_cast) = if row_valued {
+                (rlhs, lt, elem, None)
+            } else {
+                reconcile_host_membership(scope, rlhs, lt, elem, params)
+            };
             classify_comparable(&lt, &elem).map_err(|_| {
                 EngineError::new(
                     SqlState::UndefinedFunction,
@@ -7775,7 +7808,9 @@ fn resolve_node(
                     negated: false,
                     row_valued,
                     points,
-                    attempt_safe: params.last_subquery_attempt_safe,
+                    // The conversion runs host code when the body runs (cost.md §6.1).
+                    attempt_safe: params.last_subquery_attempt_safe && host_elem_cast.is_none(),
+                    host_elem_cast,
                 },
                 ResolvedType::Bool,
             ))
@@ -8215,6 +8250,10 @@ fn resolve_node(
             // with `a` evaluated once. The operands resolve exactly as an `=` pair: an adaptable
             // literal or parameter takes its type from its sibling.
             let (rl, lt, rr, rt) = resolve_operand_pair(scope, &args[0], &args[1], agg, params)?;
+            // Different host types are reconciled as `=` reconciles them (host-types.md §5.2); `a`
+            // cast to `b`'s type is then the result, PostgreSQL's "the first argument of the
+            // implied = operator".
+            let (rl, lt, rr, rt) = reconcile_host_comparison(scope, rl, lt, rr, rt, params);
             // The `=` comparability gate, exactly as for `a = b` (42883 json/jsonpath, 42804 for a
             // cross-family or structurally mismatched pair).
             classify_comparable(&lt, &rt)?;
@@ -9143,6 +9182,12 @@ pub(crate) fn cast_to_bpchar(
 /// A membership subquery's point cell (cost.md §3 "OR / IN-list"): present when its single column's
 /// values are points of the scalar left operand's type, exactly or after an integer/decimal
 /// conversion, as for the array form. A row-valued subquery has none.
+/// Whether `a` and `b` are the same host type (host-types.md §3): a comparison of them compares
+/// bodies, so a value of one is a key point of the other.
+pub(crate) fn same_host_type(a: &ResolvedType, b: &ResolvedType) -> bool {
+    matches!((a, b), (ResolvedType::Host(x), ResolvedType::Host(y)) if x.name == y.name)
+}
+
 fn subquery_points(
     lt: &ResolvedType,
     elem: &ResolvedType,
@@ -9151,11 +9196,14 @@ fn subquery_points(
     if row_valued {
         return None;
     }
-    let (Some(l), Some(e)) = (ctx_of(lt), ctx_of(elem)) else {
-        return None;
+    // Two values of one host type compare by body, so a value of one is a key point of the other.
+    let (elem_exact, elem_promoted) = match (ctx_of(lt), ctx_of(elem)) {
+        (Some(l), Some(e)) => (
+            l == e,
+            l != e && super::access_encode::point_promotable(l, e),
+        ),
+        _ => (same_host_type(lt, elem), false),
     };
-    let elem_exact = l == e;
-    let elem_promoted = !elem_exact && super::access_encode::point_promotable(l, e);
     (elem_exact || elem_promoted).then(|| {
         std::sync::Arc::new(super::FoldedPoints {
             values: std::sync::OnceLock::new(),

@@ -546,10 +546,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ `EXCLUDE` with a host operator; the commuted `q OP col` and join-sibling GiST
     bounds for a host opclass.
   - [ ] _follow-on:_ built-in opclass names in `CREATE INDEX`.
-  - [ ] _follow-on:_ PK and B-tree bounds (`=`, `<`, `IN`, …) over a host-typed key. Today a
-    comparison on a host (or enum, or composite) key column full-scans: the bound detectors take
-    only scalar key types (`AsScalar`). Host bodies already are their key bytes, so this is planner
-    work in all three cores, not a format change.
+  - [ ] _follow-on:_ PK and B-tree bounds (`=`, `<`, `IN`, …) over an enum or composite key (host
+    keys seek since layout-classes step 0). The bound detectors take only scalar key types.
   - [ ] _follow-on:_ a declared per-type cost for host input/output; separate storage and semantic
     versions.
 - [ ] **Host aggregate and table-valued functions** — not yet designed; design in
@@ -561,6 +559,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] Step 0 — engine plumbing: key bounds over a host-typed key, stored-bytes equality for host
     columns, folding of immutable host functions, the host call-path floor, and the audit's
     defects. _(size: L)_
+    - [x] Key bounds, span atoms, folding, comparison-form reconciliation, typmod after a host
+      cast, `varlen_compare` for host pairs (all three cores).
+    - [ ] The call-path floor (§11), batching at the remaining sites, and an assignment cast from a
+      host type into a built-in column (host-types.md §5.2; today `42804`).
   - [ ] Step 1 — the cores' per-type lists become tests on the layout class
     (behavior-preserving). _(size: L)_
   - [ ] Step 2 — host types of class `bytes(n)` and `int*` (format bump). _(size: L)_

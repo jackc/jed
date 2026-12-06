@@ -404,11 +404,34 @@ pub(crate) fn resolve_host_cast(
     {
         params.attempt_unsafe = true;
         let mut node = host_cast_node(registry, hc, rinner);
+        // A target with a type modifier coerces the cast function's result to it, as the built-in
+        // cast to that modifier does (host-types.md §5.2): PostgreSQL's length-coercion step.
         if target.is_text_like() && tm.varchar_len.is_some() {
             node = if target.is_bpchar() {
                 cast_to_bpchar(node, ResolvedType::Text, tm.varchar_len, params)?
             } else {
                 cast_to_text(node, ResolvedType::Text, target, tm.varchar_len, params)?
+            };
+        } else if target.is_decimal() && tm.decimal.is_some() {
+            // numeric(p,s) rounds and checks the precision (22003), the decimal identity cast.
+            node = RExpr::Cast {
+                inner: Box::new(node),
+                target,
+                typmod: tm.decimal,
+                varchar_len: None,
+                trap: cast_trap_class(&resolved_type_of(target), target, tm.decimal.as_ref()),
+                temporal: None,
+            };
+        } else if tm.temporal.is_some() {
+            // timestamp(p) / timestamptz(p) / time(p) / a qualified interval rounds or cuts the
+            // value, as the built-in cast's scaling Cast does.
+            node = RExpr::Cast {
+                inner: Box::new(node),
+                target,
+                typmod: None,
+                varchar_len: None,
+                trap: TrapClass::May,
+                temporal: tm.temporal,
             };
         }
         return Ok(Some((node, resolved_type_of(target))));
@@ -454,31 +477,160 @@ pub(crate) fn host_assign_cast(
 /// Apply a registered implicit cast between the operands of a comparison whose types differ and
 /// include a host type (host-types.md §5.2): S → T when only that direction is implicit, T → S when
 /// only the reverse is. With neither or both, the operands are returned unchanged and
-/// `classify_comparable` rejects them (42883).
+/// `classify_comparable` rejects them (42883). A reconciling cast runs host code, so the statement
+/// is not attempt-safe (cost.md §6.1).
 pub(crate) fn reconcile_host_comparison(
     scope: &Scope,
     rl: RExpr,
     lt: ResolvedType,
     rr: RExpr,
     rt: ResolvedType,
+    params: &mut ParamTypes,
 ) -> (RExpr, ResolvedType, RExpr, ResolvedType) {
+    let registry = host_registry(scope);
+    match host_comparison_casts(scope, &lt, &rt) {
+        (Some(to_r), _) => {
+            params.attempt_unsafe = true;
+            (host_cast_node(registry, to_r, rl), rt.clone(), rr, rt)
+        }
+        (None, Some(to_l)) => {
+            params.attempt_unsafe = true;
+            (rl, lt.clone(), host_cast_node(registry, to_l, rr), lt)
+        }
+        (None, None) => (rl, lt, rr, rt),
+    }
+}
+
+/// The implicit cast reconciling a comparison of a left operand of type `lt` with a right operand
+/// (or element) of type `rt` (host-types.md §5.2): the first casts the left operand to `rt` when
+/// only that direction is implicit, the second casts the right to `lt` when only the reverse is.
+/// Both `None` when the types are equal, involve no host type, or neither or both directions are
+/// implicit.
+pub(crate) fn host_comparison_casts<'a>(
+    scope: &Scope<'a>,
+    lt: &ResolvedType,
+    rt: &ResolvedType,
+) -> (Option<&'a HostCastEntry>, Option<&'a HostCastEntry>) {
     if !matches!(lt, ResolvedType::Host(_)) && !matches!(rt, ResolvedType::Host(_)) {
-        return (rl, lt, rr, rt);
+        return (None, None);
     }
     let registry = host_registry(scope);
-    let (Some(ls), Some(rs)) = (sig_of_resolved(&lt), sig_of_resolved(&rt)) else {
-        return (rl, lt, rr, rt);
+    let (Some(ls), Some(rs)) = (sig_of_resolved(lt), sig_of_resolved(rt)) else {
+        return (None, None);
     };
     if ls == rs {
-        return (rl, lt, rr, rt);
+        return (None, None);
     }
-    let to_r = registry.hosts.implicit_cast(&ls, &rs);
-    let to_l = registry.hosts.implicit_cast(&rs, &ls);
-    match (to_r, to_l) {
-        (Some(c), None) => (host_cast_node(registry, c, rl), rt.clone(), rr, rt),
-        (None, Some(c)) => (rl, lt.clone(), host_cast_node(registry, c, rr), lt),
-        _ => (rl, lt, rr, rt),
+    match (
+        registry.hosts.implicit_cast(&ls, &rs),
+        registry.hosts.implicit_cast(&rs, &ls),
+    ) {
+        (Some(r), None) => (Some(r), None),
+        (None, Some(l)) => (None, Some(l)),
+        _ => (None, None),
     }
+}
+
+/// [`reconcile_host_comparison`] for `lhs op ANY/ALL (array)`, whose right type is the array's
+/// element type (host-types.md §5.2): the left operand is cast to the element type, or every element
+/// of the array to the left operand's type (an element-wise array cast).
+pub(crate) fn reconcile_host_array_comparison(
+    scope: &Scope,
+    rl: RExpr,
+    lt: ResolvedType,
+    ra: RExpr,
+    at: ResolvedType,
+    params: &mut ParamTypes,
+) -> (RExpr, ResolvedType, RExpr, ResolvedType) {
+    let ResolvedType::Array(elem) = &at else {
+        return (rl, lt, ra, at);
+    };
+    let registry = host_registry(scope);
+    match host_comparison_casts(scope, &lt, elem) {
+        (Some(to_r), _) => {
+            params.attempt_unsafe = true;
+            let elem = (**elem).clone();
+            (host_cast_node(registry, to_r, rl), elem, ra, at)
+        }
+        (None, Some(to_l)) => {
+            params.attempt_unsafe = true;
+            let ResolvedType::Host(h) = &lt else {
+                unreachable!("a cast converting the elements targets the left operand's host type")
+            };
+            let node = RExpr::ArrayCast {
+                inner: Box::new(ra),
+                to_elem: Some(ColType::Host(h.clone())),
+                typmod: None,
+                host: Some(HostElemCast::Call(to_l.func)),
+            };
+            let at = ResolvedType::Array(Box::new(lt.clone()));
+            (rl, lt, node, at)
+        }
+        (None, None) => (rl, lt, ra, at),
+    }
+}
+
+/// [`reconcile_host_comparison`] for `lhs IN (subquery)` and `lhs op ANY/ALL (subquery)`, whose
+/// right type is the body's single column `elem` (host-types.md §5.2): the left operand is cast to
+/// `elem`, or (`Some(fn)`) every value the body produces is converted by the cast function `fn` to
+/// the left operand's type, as an element-wise array cast converts each element. Returns the left
+/// operand, its type, the element type the comparison then sees, and the conversion.
+pub(crate) fn reconcile_host_membership(
+    scope: &Scope,
+    rl: RExpr,
+    lt: ResolvedType,
+    elem: ResolvedType,
+    params: &mut ParamTypes,
+) -> (RExpr, ResolvedType, ResolvedType, Option<usize>) {
+    match host_comparison_casts(scope, &lt, &elem) {
+        (Some(to_r), _) => {
+            params.attempt_unsafe = true;
+            let node = host_cast_node(host_registry(scope), to_r, rl);
+            (node, elem.clone(), elem, None)
+        }
+        (None, Some(to_l)) => {
+            params.attempt_unsafe = true;
+            (rl, lt.clone(), lt, Some(to_l.func))
+        }
+        (None, None) => (rl, lt, elem, None),
+    }
+}
+
+/// Run the registered cast function `hf` on one non-NULL value `v` and check its result against
+/// the declared result type, retagging a host body to that type.
+pub(crate) fn host_cast_value(
+    registry: &ExtensionRegistry,
+    hf: &crate::extension::HostFunction,
+    v: Value,
+) -> Result<Value> {
+    let out = hf.call_one(vec![v])?;
+    registry.checked_result(hf, out)
+}
+
+/// Convert the values a membership subquery's body produced to the left operand's type by the
+/// implicit cast reconciling them ([`reconcile_host_membership`]: `elem_cast`), in place, returning
+/// the cost to charge: the cast function's declared cost per non-NULL value, charged by the caller
+/// once every value converted. A conversion that raises returns the error, charging nothing
+/// (host-types.md §5.2). No conversion costs nothing.
+pub(crate) fn convert_membership_values(
+    registry: &ExtensionRegistry,
+    elem_cast: Option<usize>,
+    vals: &mut [Value],
+) -> Result<i64> {
+    let Some(id) = elem_cast else {
+        return Ok(0);
+    };
+    let hf = registry.function(id);
+    let mut cost = 0;
+    for v in vals.iter_mut() {
+        if matches!(v, Value::Null) {
+            continue;
+        }
+        cost += hf.cost;
+        let taken = std::mem::replace(v, Value::Null);
+        *v = host_cast_value(registry, hf, taken)?;
+    }
+    Ok(cost)
 }
 
 /// The registered assignment-or-implicit cast storing a value of type `from` into a slot of type
@@ -520,8 +672,7 @@ pub(crate) fn apply_host_store_casts(
             m.charge(hf.cost);
             m.checkpoint()?;
             let v = std::mem::replace(&mut row[*pos], Value::Null);
-            let out = hf.call_one(vec![v])?;
-            row[*pos] = registry.checked_result(hf, out)?;
+            row[*pos] = host_cast_value(registry, hf, v)?;
         }
     }
     Ok(())

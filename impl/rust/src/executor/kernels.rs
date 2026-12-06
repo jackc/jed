@@ -1001,6 +1001,9 @@ pub(crate) fn varlen_compare_work(a: &Value, b: &Value) -> i64 {
             x.chars().count().min(y.chars().count())
         }
         (Value::Bytea(x), Value::Bytea(y)) => x.len().min(y.len()),
+        // A host value is a bytea body (layout class varbytes), metered as bytea is
+        // (host-types.md §10, layout-classes.md §10).
+        (Value::Host(x), Value::Host(y)) => x.body.len().min(y.body.len()),
         _ => return 1,
     };
     (n as i64).max(1)

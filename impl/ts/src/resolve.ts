@@ -105,7 +105,9 @@ import {
 import {
   hostBinaryCandidate,
   hostRegistryOf,
+  reconcileHostArrayComparison,
   reconcileHostComparison,
+  reconcileHostMembership,
   resolveBinaryWithHosts,
   resolveHostArrayCast,
   resolveHostCast,
@@ -480,6 +482,13 @@ export function orderAliasMatch(items: SelectItems, name: string, scope: Scope):
 // resolveBooleanFilter resolves a WHERE / ON expression; it must resolve to boolean (or an
 // untyped NULL, always unknown → no rows). An integer- or text-valued one is a 42804.
 export function resolveBooleanFilter(scope: Scope, e: Expr, params: ParamTypes): RExpr {
+  return foldConstants(resolveBooleanFilterUnfolded(scope, e, params), scope.catalog.foldEnv());
+}
+
+// resolveBooleanFilterUnfolded is resolveBooleanFilter before constant folding: a persisted
+// predicate's host dependencies are collected and verified over it, so a folded immutable host call
+// is still recorded (planner.md §3.7).
+export function resolveBooleanFilterUnfolded(scope: Scope, e: Expr, params: ParamTypes): RExpr {
   // WHERE / ON filters run before any grouping, so an aggregate here is 42803 (Forbidden).
   const { node, type } = resolve(
     scope,
@@ -491,7 +500,7 @@ export function resolveBooleanFilter(scope: Scope, e: Expr, params: ParamTypes):
   if (type.kind !== "bool" && type.kind !== "null") {
     throw positionedAt(typeError("argument of WHERE must be boolean"), exprLocation(e));
   }
-  return foldConstants(node, scope.catalog.foldEnv());
+  return node;
 }
 
 // resolveWholeRowRecord resolves a record whole-row reference (spec/design/grammar.md §15
@@ -1372,8 +1381,14 @@ function resolveNullIfExpr(
 ): { node: RExpr; type: ResolvedType } {
   // NULLIF(a, b) (grammar.md §58) is PostgreSQL's `CASE WHEN a = b THEN NULL ELSE a END` with `a`
   // evaluated once. The operands resolve exactly as an `=` pair (an adaptable literal or parameter
-  // takes its type from its sibling) and pass the `=` comparability gate.
-  const p = resolveOperandPair(scope, e.args[0]!, e.args[1]!, ag, params);
+  // takes its type from its sibling) and pass the `=` comparability gate. Different host types are
+  // reconciled as `=` reconciles them (host-types.md §5.2); `a` cast to `b`'s type is then the
+  // result, PostgreSQL's "the first argument of the implied = operator".
+  const p = reconcileHostComparison(
+    scope,
+    resolveOperandPair(scope, e.args[0]!, e.args[1]!, ag, params),
+    params,
+  );
   classifyComparable(p.lt, p.rt);
   // A text pair derives the comparison collation like `=` does, so a conflict is 42P21 and an
   // indeterminate implicit pair 42P22. Equality ignores the collation itself.
@@ -1975,26 +1990,39 @@ function resolveInSubqueryExpr(
   // yields the single membership column. The test is `lhs = element`, so the pair must be
   // comparable (42804), exactly like a literal IN. A row-constructor LHS makes it ROW-VALUED: N
   // body columns, each row one anonymous composite element.
-  const { node: lhs, type: lt } = resolve(scope, e.lhs, null, ag, params);
-  const { plan, elem, rowValued } = planMembershipSubquery(scope, e.lhs, e.query, ag, params);
+  const r = resolve(scope, e.lhs, null, ag, params);
+  const {
+    plan,
+    elem: bodyElem,
+    rowValued,
+  } = planMembershipSubquery(scope, e.lhs, e.query, ag, params);
+  const attemptSafe = params.lastSubqueryAttemptSafe;
+  // Different host types are reconciled by an implicit cast, as for `=` (host-types.md §5.2).
+  const {
+    rl: lhs,
+    lt,
+    elem,
+    elemFn,
+  } = rowValued
+    ? { rl: r.node, lt: r.type, elem: bodyElem, elemFn: -1 }
+    : reconcileHostMembership(scope, r.node, r.type, bodyElem, params);
   classifyComparable(lt, elem);
   // = ignores the collation at eval (byte identity, collation.md §7), but a conflict between
   // the operand and the body column is still 42P22 (PostgreSQL's texteq demands one).
   membershipCollation(scope, e.lhs, lt, elem, rowValued, plan);
   const points = subqueryPoints(lt, elem, rowValued);
-  return {
-    node: {
-      kind: "subquery",
-      plan,
-      attemptSafe: params.lastSubqueryAttemptSafe,
-      subKind: "in",
-      lhs,
-      negated: e.negated,
-      rowValued,
-      ...(points !== null ? { points } : {}),
-    },
-    type: { kind: "bool" },
+  const node: RExpr = {
+    kind: "subquery",
+    plan,
+    attemptSafe,
+    subKind: "in",
+    lhs,
+    negated: e.negated,
+    rowValued,
+    ...(points !== null ? { points } : {}),
   };
+  setMembershipElemCast(node, elemFn);
+  return { node, type: { kind: "bool" } };
 }
 
 function resolveQuantifiedSubqueryExpr(
@@ -2007,8 +2035,22 @@ function resolveQuantifiedSubqueryExpr(
   // pattern with the comparison + 3VL fold. Resolve the outer lhs, plan the body, require ONE
   // column (42601), and require comparability — reporting operator-not-found (42883) the way the
   // array quantifier does (§11.3), not the plain 42804. No 21000 cardinality limit.
-  const { node: lhs, type: lt } = resolve(scope, e.lhs, null, ag, params);
-  const { plan, elem, rowValued } = planMembershipSubquery(scope, e.lhs, e.query, ag, params);
+  const r = resolve(scope, e.lhs, null, ag, params);
+  const {
+    plan,
+    elem: bodyElem,
+    rowValued,
+  } = planMembershipSubquery(scope, e.lhs, e.query, ag, params);
+  const attemptSafe = params.lastSubqueryAttemptSafe;
+  // Different host types are reconciled by an implicit cast, as for `=` (host-types.md §5.2).
+  const {
+    rl: lhs,
+    lt,
+    elem,
+    elemFn,
+  } = rowValued
+    ? { rl: r.node, lt: r.type, elem: bodyElem, elemFn: -1 }
+    : reconcileHostMembership(scope, r.node, r.type, bodyElem, params);
   try {
     classifyComparable(lt, elem);
   } catch {
@@ -2019,22 +2061,37 @@ function resolveQuantifiedSubqueryExpr(
   }
   const collation = membershipCollation(scope, e.lhs, lt, elem, rowValued, plan);
   const points = subqueryPoints(lt, elem, rowValued);
-  return {
-    node: {
-      kind: "subquery",
-      plan,
-      attemptSafe: params.lastSubqueryAttemptSafe,
-      subKind: "quantified",
-      lhs,
-      negated: false,
-      rowValued,
-      op: e.op,
-      all: e.all,
-      collation,
-      ...(points !== null ? { points } : {}),
-    },
-    type: { kind: "bool" },
+  const node: RExpr = {
+    kind: "subquery",
+    plan,
+    attemptSafe,
+    subKind: "quantified",
+    lhs,
+    negated: false,
+    rowValued,
+    op: e.op,
+    all: e.all,
+    collation,
+    ...(points !== null ? { points } : {}),
   };
+  setMembershipElemCast(node, elemFn);
+  return { node, type: { kind: "bool" } };
+}
+
+// setMembershipElemCast records on a membership subquery node the host cast function (elemFn ≥ 0)
+// converting each value its body produces to the left operand's type (reconcileHostMembership).
+function setMembershipElemCast(node: RExpr, elemFn: number): void {
+  if (elemFn < 0 || node.kind !== "subquery") return;
+  // The conversion runs host code when the body runs, so a discarded lane attempt cannot simply
+  // forget the run (cost.md §6.1).
+  node.hostFn = elemFn;
+  node.attemptSafe = false;
+}
+
+// sameHostType reports whether a and b are the same host type (host-types.md §3): a comparison of
+// them compares bodies, so a value of one is a key point of the other.
+function sameHostType(a: ResolvedType, b: ResolvedType): boolean {
+  return a.kind === "host" && b.kind === "host" && a.t.name === b.t.name;
 }
 
 // subqueryPoints is a membership subquery's point cell (cost.md §3 "OR / IN-list"): present when
@@ -2046,6 +2103,7 @@ function subqueryPoints(
   rowValued: boolean,
 ): FoldedPoints | null {
   if (rowValued) return null;
+  if (sameHostType(lt, elem)) return { values: null, elemExact: true, elemPromoted: false };
   const lc = ctxOf(lt);
   const ec = ctxOf(elem);
   if (lc === null || ec === null) return null;
@@ -3036,8 +3094,13 @@ function resolveIsDistinctExpr(
   // NULL-safe equality: the SAME operand contract as `=` — resolve the pair (a literal
   // adapts to its sibling; a text literal stays text), then require the operands be
   // comparable (both integer-ish or both text-ish; a mixed pair is 42804). The result
-  // is always a definite boolean (functions.md §3).
-  const p = resolveOperandPair(scope, e.lhs, e.rhs, ag, params);
+  // is always a definite boolean (functions.md §3). Different host types are reconciled by an
+  // implicit cast, as for `=` (host-types.md §5.2).
+  const p = reconcileHostComparison(
+    scope,
+    resolveOperandPair(scope, e.lhs, e.rhs, ag, params),
+    params,
+  );
   classifyComparable(p.lt, p.rt);
   // A mixed-width float pair widens its f32 side through the implicit f32 → f64 cast, exactly as
   // `=` does (float.md §2).
@@ -4226,7 +4289,7 @@ export function resolveBuiltinBinary(
         };
         p = { rl: l.node, lt: l.type, rr, rt: r.type };
       } else {
-        p = reconcileHostComparison(scope, resolveOperandPair(scope, lhs, rhs, ag, params));
+        p = reconcileHostComparison(scope, resolveOperandPair(scope, lhs, rhs, ag, params), params);
       }
       classifyComparable(p.lt, p.rt);
       // A mixed-width float comparison promotes the narrower operand to f64 (float.md §3), so
@@ -5829,9 +5892,9 @@ export function resolveQuantified(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
-  const [rl, ra] = resolveScalarArrayOperands(scope, lhs, array, ag, params);
+  const [l0, a0] = resolveScalarArrayOperands(scope, lhs, array, ag, params);
   // The right operand must be an array.
-  if (ra.type.kind === "null") {
+  if (a0.type.kind === "null") {
     // A bare untyped NULL leaves the array type undeterminable — jed's polymorphic posture (§11; the
     // unnest(NULL) / §5 #6 precedent), a documented degenerate divergence from PG.
     throw engineError(
@@ -5839,10 +5902,19 @@ export function resolveQuantified(
       "could not determine the array element type of a NULL ANY/ALL operand",
     );
   }
-  if (ra.type.kind !== "array") {
+  if (a0.type.kind !== "array") {
     throw engineError("wrong_object_type", "op ANY/ALL (array) requires array on right side");
   }
-  const elem = ra.type.elem;
+  // Different host types are reconciled by an implicit cast against the element type, as for `=`
+  // (host-types.md §5.2).
+  const rec = reconcileHostArrayComparison(
+    scope,
+    { rl: l0.node, lt: l0.type, ra: a0.node, at: a0.type },
+    params,
+  );
+  const rl = { node: rec.rl, type: rec.lt };
+  const ra = { node: rec.ra, type: rec.at };
+  const elem = (rec.at as ResolvedType & { kind: "array" }).elem;
   // `x` and the element type must be comparable; PG reports operator-not-found (42883) here, NOT the
   // bare 42804 a plain `int = text` raises — matching AF4's element-mismatch posture (§10.2).
   try {
@@ -5866,7 +5938,7 @@ export function resolveQuantified(
   // element is then a point in the left operand's key space (cost.md §3 "OR / IN-list").
   const lc = ctxOf(rl.type);
   const ec = ctxOf(elem);
-  const elemExact = lc !== null && ec !== null && lc === ec;
+  const elemExact = (lc !== null && ec !== null && lc === ec) || sameHostType(rl.type, elem);
   const elemPromoted = !elemExact && lc !== null && ec !== null && arrayPointPromotable(lc, ec);
   return {
     node: {

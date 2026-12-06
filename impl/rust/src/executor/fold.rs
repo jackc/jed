@@ -26,7 +26,7 @@ pub(crate) fn fold_constants(engine: &Engine, e: &mut RExpr) {
 
 /// Fold `e` itself, its children already folded.
 fn fold_node(engine: &Engine, e: &mut RExpr) {
-    if !fold_admitted(e) {
+    if !fold_admitted(engine, e) {
         return;
     }
     if fold_operands_constant(e) {
@@ -339,7 +339,16 @@ fn prune_arms(e: &mut RExpr) {
 }
 
 /// The admitted interior node set (planner.md §3.7).
-fn fold_admitted(e: &RExpr) -> bool {
+fn fold_admitted(engine: &Engine, e: &RExpr) -> bool {
+    // A host function, host operator or registered host cast whose function is declared immutable
+    // (planner.md §3.7, layout-classes.md §4), and a host type's I/O casts.
+    if let RExpr::HostFunc { id, .. } = e {
+        return engine.session.env.functions().function(*id).volatility
+            == crate::extension::Volatility::Immutable;
+    }
+    if matches!(e, RExpr::CompositeCast { .. }) {
+        return host_io_cast(e);
+    }
     matches!(
         e,
         RExpr::Cast { .. }
@@ -360,6 +369,16 @@ fn fold_admitted(e: &RExpr) -> bool {
     ) || matches!(e, RExpr::ScalarFunc { func, .. } if scalar_func_foldable(*func))
 }
 
+/// Whether `e` is a host type's I/O cast (host-types.md §5.1): text → host runs the type's input,
+/// host → text its output; both immutable.
+fn host_io_cast(e: &RExpr) -> bool {
+    match e {
+        RExpr::CompositeCast { to: Some(to), .. } => matches!(to, ColType::Host(_)),
+        RExpr::CompositeCast { inner, to: None } => matches!(**inner, RExpr::ConstHost(_)),
+        _ => false,
+    }
+}
+
 /// A built-in function call folds when the catalog classifies its name `traps = false`
 /// (functions.md §15): immutable, reading only its arguments, and raising nothing — so no guardrail
 /// (`54P04`'s scalar allowance) can fire in it — and in-contract across cores.
@@ -373,10 +392,17 @@ fn scalar_func_foldable(func: ScalarFunc) -> bool {
 }
 
 /// The output-size bound on a folded function call (planner.md §3.7): its value's payload is at
-/// most [`FOLD_MAX_CALL_BYTES`], so folding never puts a large constructed value into the plan.
+/// most [`FOLD_MAX_CALL_BYTES`], so folding never puts a large constructed value into the plan. It
+/// bounds a built-in call, and a host call or I/O cast (host code; a host value's payload is its
+/// body).
 fn fold_size_ok(e: &RExpr, v: &Value) -> bool {
-    !matches!(e, RExpr::ScalarFunc { .. } | RExpr::Casing { .. })
-        || crate::memsize::payload_bytes(v) <= FOLD_MAX_CALL_BYTES
+    !matches!(
+        e,
+        RExpr::ScalarFunc { .. }
+            | RExpr::Casing { .. }
+            | RExpr::HostFunc { .. }
+            | RExpr::CompositeCast { .. }
+    ) || crate::memsize::payload_bytes(v) <= FOLD_MAX_CALL_BYTES
 }
 
 /// The largest folded function-call value (planner.md §3.7), in payload bytes.
@@ -407,8 +433,11 @@ fn fold_operands_constant(e: &RExpr) -> bool {
         }
         RExpr::Array { elems, .. } => elems.iter().all(fold_constant),
         RExpr::Like { lhs, rhs, .. } => fold_constant(lhs) && fold_constant(rhs),
-        RExpr::ScalarFunc { args, .. } => args.iter().all(fold_constant),
+        RExpr::ScalarFunc { args, .. } | RExpr::HostFunc { args, .. } => {
+            args.iter().all(fold_constant)
+        }
         RExpr::Casing { arg, .. } => fold_constant(arg),
+        RExpr::CompositeCast { inner, .. } => fold_constant(inner),
         _ => false,
     }
 }
@@ -428,14 +457,15 @@ fn fold_constant(e: &RExpr) -> bool {
         | RExpr::ConstFloat64(_)
         | RExpr::ConstDate(_)
         | RExpr::ConstTimestamp(_)
-        | RExpr::ConstInterval(_) => true,
+        | RExpr::ConstInterval(_)
+        | RExpr::ConstHost(_) => true,
         RExpr::ConstArray(a) => fold_array_in_domain(&a.elements),
         _ => false,
     }
 }
 
 /// The fold value domain (planner.md §3.7): NULL, the integers, decimal, f32/f64, boolean, text,
-/// bytea, uuid, date, timestamp, interval, and arrays of those. `timestamptz` is out: nearly every
+/// bytea, uuid, date, timestamp, interval, a host value, and arrays of those. `timestamptz` is out: nearly every
 /// operation over it reads the session time zone.
 fn fold_value_in_domain(v: &Value) -> bool {
     match v {
@@ -450,7 +480,8 @@ fn fold_value_in_domain(v: &Value) -> bool {
         | Value::Float64(_)
         | Value::Date(_)
         | Value::Timestamp(_)
-        | Value::Interval(_) => true,
+        | Value::Interval(_)
+        | Value::Host(_) => true,
         Value::Array(a) => fold_array_in_domain(&a.elements),
         _ => false,
     }

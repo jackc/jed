@@ -1472,6 +1472,10 @@ pub(crate) enum RExpr {
         /// Nothing in the body leaves an effect a discarded lane attempt cannot take back (no
         /// volatile built-in, host function or precompiled regex): `ParamTypes::attempt_unsafe`.
         attempt_safe: bool,
+        /// For a membership (`In` / `Quantified`) subquery: the host cast function converting each
+        /// value the body produces to the left operand's type, the implicit cast reconciling two
+        /// host types (host-types.md §5.2, `reconcile_host_membership`); `None` for no conversion.
+        host_elem_cast: Option<usize>,
     },
     /// An **uncorrelated** subquery (spec/design/grammar.md §26) after the uncorrelated pass: its
     /// shared `slot` runs once, on first use, and every evaluation reads the slot's result. A scalar

@@ -4769,6 +4769,14 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			for i, rr := range r.rows {
 				elems[i] = subqueryRowValue(rr, e.rowValued)
 			}
+			// The summed conversion cost is charged once every value converted; a conversion
+			// error is raised without it (host-types.md §5.2).
+			c, cerr := convertMembershipValues(env.exec.session.env.hosts, e, elems)
+			if cerr != nil {
+				m.releaseQuery(held)
+				return Value{}, cerr
+			}
+			m.Charge(c)
 			v, qerr := quantifiedMembership(e.op, e.quantAll, e.rowValued, lv, ArrayValue(elems), e.collation, m)
 			m.releaseQuery(held)
 			return v, qerr
@@ -4781,6 +4789,14 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			for i, rr := range r.rows {
 				list[i] = subqueryRowValue(rr, e.rowValued)
 			}
+			// The summed conversion cost is charged once every value converted; a conversion
+			// error is raised without it (host-types.md §5.2).
+			c, cerr := convertMembershipValues(env.exec.session.env.hosts, e, list)
+			if cerr != nil {
+				m.releaseQuery(held)
+				return Value{}, cerr
+			}
+			m.Charge(c)
 			v, ierr := inMembership(lv, list, e.negated, m)
 			m.releaseQuery(held)
 			return v, ierr
@@ -5441,7 +5457,9 @@ func varlenCompareWork(a, b Value) int64 {
 		if m := utf8.RuneCountInString(bpcharTrim(b.str())); m < n {
 			n = m
 		}
-	case a.kind == ValBytea && b.kind == ValBytea:
+	case a.kind == ValBytea && b.kind == ValBytea, a.kind == ValHost && b.kind == ValHost:
+		// A host value is a bytea body (layout class varbytes): it is metered as bytea is
+		// (spec/design/host-types.md §10, layout-classes.md §10).
 		n = len(a.str())
 		if len(b.str()) < n {
 			n = len(b.str())

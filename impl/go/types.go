@@ -593,6 +593,17 @@ func (t dataType) AsScalar() (scalarType, bool) {
 	return t.Scalar, true
 }
 
+// keyScalar is the scalar key form a bound detector seeks the type by (indexes.md §5.1): the
+// type's own scalar, or bytea for a host type, whose key is its body's bytea key (host-types.md
+// §8). ok=false for a type no bound seeks (composite, array, range, record, enum). A host key never
+// meets a bytea operand: a comparison pairs a host type only with itself (host-types.md §3).
+func (t dataType) keyScalar() (scalarType, bool) {
+	if t.Host != nil && t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil {
+		return scalarBytea, true
+	}
+	return t.AsScalar()
+}
+
 // IsComposite reports whether this is a composite (user-defined row) type.
 func (t dataType) IsComposite() bool { return t.Comp != nil }
 

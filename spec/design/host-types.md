@@ -120,9 +120,11 @@ A host value is the pair (type, body). In the host API:
   of another type, or any non-host value, is `22000`. The body a kernel returns is taken as
   canonical — jed does not run it back through the input.
 - **Equality and order** compare bodies (§1): `=` `<>` `<` `<=` `>` `>=`, `IS [NOT] DISTINCT FROM`,
-  `IN`, `BETWEEN`, `= ANY`, `ORDER BY`, `MIN`/`MAX`, `DISTINCT`, `GROUP BY`, the set operations,
-  joins, hash and merge joins. Both sides must be the same host type, unless an implicit cast
-  reconciles them (§5.2). PostgreSQL's built-in `inet` order agrees with the bytes because §11
+  `IN` (a list or a subquery), `BETWEEN`, `NULLIF`, `op ANY`/`op ALL` (an array or a subquery),
+  `ORDER BY`, `MIN`/`MAX`, `DISTINCT`, `GROUP BY`, the set operations, joins and hash joins. Both
+  sides must be the same host type, unless an implicit cast reconciles them (§5.2) — in every one of
+  those comparison forms, not only the binary operators. A comparison of two host values charges as
+  a `bytea` comparison does (§10). PostgreSQL's built-in `inet` order agrees with the bytes because §11
   designs the body that way.
 - **Text in containers.** In an array (`array_out`) or composite (`record_out`) a host value is
   rendered by its output and quoted by the text rules, as an enum label is. `to_json`/`to_jsonb`
@@ -136,7 +138,7 @@ A host value is the pair (type, body). In the host API:
 | Use | Allowed |
 |---|---|
 | table column, `NOT NULL`, `DEFAULT`, `CHECK`, generated column (stored or virtual; a host type is not a user-defined type for the virtual-column rule) | yes |
-| `PRIMARY KEY`, `UNIQUE`, an ordered B-tree index, `FOREIGN KEY` between equal types | yes — keys are the `bytea` key of the body. A foreign key between two different host types, or a host type and `bytea`, is `42804` (PostgreSQL accepts `inet` referencing `cidr` through `cidr`'s binary coercion; host types have none) |
+| `PRIMARY KEY`, `UNIQUE`, an ordered B-tree index, `FOREIGN KEY` between equal types | yes — keys are the `bytea` key of the body, and a comparison, `IN` list or join on the key seeks it as it seeks a `bytea` key ([indexes.md §5.1](indexes.md)), a primary key included. A foreign key between two different host types, or a host type and `bytea`, is `42804` (PostgreSQL accepts `inet` referencing `cidr` through `cidr`'s binary coercion; host types have none) |
 | expression or partial index over a host-typed expression | yes, as for any keyable type |
 | `USING gist` index | yes when the type registers a GiST opclass (§7); otherwise `42704` |
 | `USING gin` (over `host[]`) | `0A000` (follow-on) |
@@ -182,7 +184,25 @@ a persisted expression containing it records the function as a dependency
 | assignment | the above, and storing into a column, a composite field, or a domain of type `T` (`INSERT`, `UPDATE`, `MERGE`, `ON CONFLICT`, a `DEFAULT`, a generated column) |
 | implicit | the above, and reconciling operands: a comparison between `S` and `T` (§3), and the argument matching of host functions and host operators (§6.2) |
 
-Implicit casts are used in exactly those two places. `CASE`/`COALESCE`/`GREATEST`/`LEAST`, `VALUES`
+Implicit casts are used in exactly those two places. "A comparison" is every form §3 lists:
+`= <> < <= > >=`, `IS [NOT] DISTINCT FROM`, `NULLIF`, `IN` over a list or a subquery, and
+`op ANY`/`op ALL` over an array (its element type) or a subquery, each reconciled by the rule below.
+When the side to convert is the left operand, the cast wraps it, as for `=`. When it is the array or
+the subquery's column, its values are converted to the left operand's type: an array by the
+element-wise cast (§5.1; each element charged and guarded before its call, as a cast is), a
+subquery's values each time its body runs: every non-NULL value is converted, then the cast
+function's declared cost times the number converted is charged once, before any comparison; a
+conversion that raises ends the statement with its error and charges nothing for the conversion. A reconciling cast makes the
+statement ineligible for the columnar lanes' attempt (a host function, [cost.md §6.1](cost.md)).
+`NULLIF(a, b)` keeps PostgreSQL's type rule: its result has the type the implied `a = b` gives `a`,
+so a `cidr` first argument reconciled to `inet` returns `inet`.
+
+**A target with a type modifier.** A registered cast whose target is a built-in type written with a
+modifier (`CAST(x AS numeric(6,2))`, `x::timestamp(0)`, `x::varchar(3)`) runs the cast function and
+then coerces its result to the modifier, exactly as the built-in cast to that modifier would
+(`numeric(p,s)` rounds and checks precision, `22003`; a temporal precision rounds; `varchar(n)`
+truncates on an explicit cast), PostgreSQL's length-coercion step after a cast function. The same
+holds in an assignment to a column declared with a modifier. `CASE`/`COALESCE`/`GREATEST`/`LEAST`, `VALUES`
 columns and set-operation columns do not unify a host type with another type (`42804`, follow-on).
 A comparison between `S` and `T` applies the implicit cast `S → T` when one is registered and
 `T → S` is not, and the reverse when only `T → S` is; with neither or both, it is `42883`.
@@ -365,7 +385,9 @@ merely *read* would be sound, but no read reaches one without referencing the co
 - **Cost.** An I/O cast charges what any cast charges (`operator_eval`). A registered cast, a host
   function and a host operator charge the function's declared cost. GiST routines charge nothing of
   their own; the scan charges `page_read`/`gist_descent` as for any GiST index. Comparison,
-  hashing and key encoding of a host value are jed's byte operations, metered as for `bytea`. A
+  hashing and key encoding of a host value are jed's byte operations, metered as for `bytea`
+  (a comparison charges `varlen_compare` wherever a `bytea` comparison does,
+  [cost.md](cost.md) §3). A
   host input or output is host code ([extensibility.md §9](extensibility.md)): it is not a sandbox.
 - **Determinism.** The host owns cross-core identity of its input, output and opclass routines
   ([extensibility.md §2](extensibility.md)). Given identical host code, every jed operation over a
@@ -427,8 +449,6 @@ doc describes what is built and is edited as each step of that design lands.
 - `GIN` over a host-type array; a host GIN opclass.
 - `EXCLUDE` with a host operator; the commuted `q SYMBOL col` and join-sibling GiST bounds.
 - Built-in opclass names in `CREATE INDEX`.
-- PK and B-tree key bounds over a host-typed key (as over an enum or composite key, the bound
-  detectors take only scalar keys today, so `k = c` full-scans; the body already is the key).
 - A declared per-type cost for input/output; the §9 cost-admission gate for host types.
 - Separate storage and semantic versions, so a semantic bump invalidates indexes but not values.
 - Prefix host operators (PostgreSQL's `~inet`).

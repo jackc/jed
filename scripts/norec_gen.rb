@@ -153,6 +153,16 @@
 #   gist_host — a GiST index over the HOST type inet (inet_ops, host-types.md §7) bounds `addr OP Q`
 #              for << <<= >> >>= &&; the commuted `Q OP' addr` spelling full-scans. Mixed IPv4/IPv6
 #              rows with varied masks and a NULL; expected ids are computed by construction.
+#   host_key — an inet PRIMARY KEY, secondary B-tree index and composite-PK member seek as a bytea
+#              key does (indexes.md §5.1): `k = c`, ranges, BETWEEN, IN, `= ANY (ARRAY[…])`, a
+#              composite tuple set and an index-nested-loop join; the same predicates over `k + 0`
+#              (inet + i64, a host operator the bound detector does not see through) full-scan. Mixed
+#              IPv4/IPv6 keys with varied masks over filler rows; an UPDATE and a DELETE move rows
+#              across the predicates. Expected rows by construction (the body's byte order,
+#              host-types.md §11).
+#   host_span — the columnar lanes' stored-byte atom over a host column (packed-leaf.md Track A4):
+#              `a = k` / `a <> k` (either operand order) against `a + 0` the span compiler leaves to
+#              the evaluator, over NULLs and IPv4/IPv6 bodies. Same counts and rows.
 #   exclude_btree — an EXCLUDE USING btree constraint's ordered backing index (and a partial one's,
 #              under its predicate conjunct) bounds `code = c`; `code + 0 = c` full-scans. Same rows.
 #   where_pushdown — single-relation WHERE conjuncts over a join run as their (preserved) base
@@ -724,6 +734,18 @@ GIST_MULTICOL_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_index ddl.gist_
 GIST_HOST_REQ = %w[host.types host.operators host.gist_opclass ddl.create_table ddl.primary_key
                    ddl.gist_index query.gist_scan dml.insert dml.insert_multi_row query.select
                    query.order_by types.i32].freeze
+HOST_KEY_REQ = %w[host.types host.operators host.key_bounds ddl.create_table ddl.primary_key
+                  ddl.composite_primary_key ddl.secondary_index dml.insert dml.insert_multi_row
+                  dml.insert_select dml.update dml.delete query.select query.where_eq
+                  query.comparison_order query.order_by query.qualified_column query.join_inner
+                  query.point_lookup query.composite_pk_pushdown query.or_in_point_lookup
+                  query.interval_set query.any_array_point_lookup query.composite_key_set
+                  query.index_range query.index_nested_loop query.logical_connectives
+                  func.array_quantified types.array expr.in_list expr.between cast.explicit
+                  types.i32 null.three_valued query.set_returning].freeze
+HOST_SPAN_REQ = %w[host.types host.operators host.key_bounds ddl.create_table ddl.primary_key
+                   dml.insert dml.insert_multi_row query.select query.where_eq query.order_by
+                   query.aggregates query.logical_connectives cast.explicit types.i32].freeze
 GIST_SCALAR_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_scalar_index query.gist_scalar_scan
                      dml.insert dml.insert_multi_row query.select query.order_by
                      query.comparison_order query.logical_connectives types.i32 query.where_eq].freeze
@@ -4238,6 +4260,183 @@ def gen_gist_host(seed)
   out.join("\n") + "\n"
 end
 
+# --- the inet model of host_key / host_span (host-types.md §11) -----------------------------------
+# An inet value is [family_bits (32|128), int address, masklen]. Its body orders as PostgreSQL's
+# network_cmp: family, then the network (the address masked to masklen), then masklen, then the
+# whole address — host_inet_key compares the same tuple.
+def host_inet_v4(rng)
+  [32, (10 << 24) | (rng.rand(0..3) << 16) | (rng.rand(0..3) << 8) | rng.rand(0..3), [8, 16, 24, 32, 32].sample(random: rng)]
+end
+
+def host_inet_v6(rng)
+  [128, (0x20010db8 << 96) | (rng.rand(0..3) << 80) | rng.rand(0..3), [32, 64, 128, 128].sample(random: rng)]
+end
+
+def host_inet_text((fam, a, m))
+  if fam == 32
+    "#{[24, 16, 8, 0].map { |sh| (a >> sh) & 255 }.join('.')}/#{m}"
+  else
+    "#{[112, 96, 80, 64, 48, 32, 16, 0].map { |sh| ((a >> sh) & 0xffff).to_s(16) }.join(':')}/#{m}"
+  end
+end
+
+def host_inet_key((fam, a, m))
+  net = m.zero? ? 0 : (a >> (fam - m)) << (fam - m)
+  [fam, net, m, a]
+end
+
+def host_inet_lit(v) = "'#{host_inet_text(v)}'::inet"
+
+# --- scenario: host-typed key bounds (indexes.md §5.1, host-types.md §4) ---------------------------
+# An inet PRIMARY KEY k, a secondary B-tree index on the inet column a, and a composite PK (g, k)
+# seek like a bytea key; `k + 0` (inet + i64 → inet, the same value) is a host-operator call the bound
+# detectors do not see through, so it full-scans. Every bounded spelling must return the rows of its
+# `+ 0` twin, which are computed by construction from the body order. Filler keys (172.16.x.x, ids at
+# FILLER_BASE) put the keys past one leaf; every query clips them with `id < FILLER_BASE`.
+def gen_host_key(seed)
+  rng = Random.new(seed)
+  vals = []
+  while vals.size < 26
+    v = vals.size % 4 == 3 ? host_inet_v6(rng) : host_inet_v4(rng)
+    vals << v unless vals.any? { |w| host_inet_key(w) == host_inet_key(v) }
+  end
+  domain = Array.new(4) { host_inet_v4(rng) } + [host_inet_v6(rng)]
+  ids = (1..60).to_a.sample(vals.size, random: rng)
+  # [id, k, a, g]
+  rows = vals.each_with_index.map { |k, i| [ids[i], k, rng.rand(6).zero? ? nil : domain.sample(random: rng), i % 3] }
+  cmp = ->(x, y) { host_inet_key(x) <=> host_inet_key(y) }
+  eq = ->(x, y) { !x.nil? && !y.nil? && cmp.call(x, y).zero? }
+  sorted_ids = ->(rs) { rs.map { |r| r[0] }.sort.map(&:to_s) }
+
+  out = header(seed, HOST_KEY_REQ, "host-typed key bounds (inet PK / index / composite PK seek vs `k + 0` full scan)")
+  out.insert(-2, "# load-extension: inet")
+  stmt(out, "CREATE TABLE t (k inet PRIMARY KEY, id i32, a inet)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |id, k, a, _g| "(#{host_inet_lit(k)}, #{id}, #{a ? host_inet_lit(a) : 'NULL'})" }.join(', ')}")
+  filler(out, "t", "('172.16.' || (g / 256)::text || '.' || (g % 256)::text)::inet, #{FILLER_BASE} + g, NULL::inet")
+  stmt(out, "CREATE INDEX t_a ON t (a)")
+  stmt(out, "CREATE TABLE c (g i32, k inet, id i32, PRIMARY KEY (g, k))")
+  stmt(out, "INSERT INTO c SELECT id % 3, k, id FROM t")
+
+  pair = lambda do |title, fast, slow, exp, table: "t"|
+    out << "# #{title}: bound"
+    q(out, "I", "SELECT id FROM #{table} WHERE #{fast} AND id < #{FILLER_BASE} ORDER BY id", exp)
+    out << "# full scan (+ 0 defeats the bound) — MUST match"
+    q(out, "I", "SELECT id FROM #{table} WHERE #{slow} AND id < #{FILLER_BASE} ORDER BY id", exp)
+  end
+
+  check = lambda do
+    keys = rows.map { |r| r[1] }
+    k1 = keys.sample(random: rng)
+    absent = host_inet_v4(rng)
+    pair.call("k = #{host_inet_text(k1)}", "k = #{host_inet_lit(k1)}", "k + 0 = #{host_inet_lit(k1)}",
+              sorted_ids.call(rows.select { |r| eq.call(r[1], k1) }))
+    pair.call("k = #{host_inet_text(absent)} (maybe absent)", "k = #{host_inet_lit(absent)}",
+              "k + 0 = #{host_inet_lit(absent)}", sorted_ids.call(rows.select { |r| eq.call(r[1], absent) }))
+    lo, hi = keys.sample(2, random: rng).sort { |x, y| cmp.call(x, y) }
+    in_range = ->(r) { cmp.call(r[1], lo) >= 0 && cmp.call(r[1], hi) <= 0 }
+    pair.call("k BETWEEN #{host_inet_text(lo)} AND #{host_inet_text(hi)}",
+              "k BETWEEN #{host_inet_lit(lo)} AND #{host_inet_lit(hi)}",
+              "k + 0 BETWEEN #{host_inet_lit(lo)} AND #{host_inet_lit(hi)}", sorted_ids.call(rows.select(&in_range)))
+    pair.call("k > #{host_inet_text(lo)} AND k < #{host_inet_text(hi)}",
+              "k > #{host_inet_lit(lo)} AND k < #{host_inet_lit(hi)}",
+              "k + 0 > #{host_inet_lit(lo)} AND k + 0 < #{host_inet_lit(hi)}",
+              sorted_ids.call(rows.select { |r| cmp.call(r[1], lo).positive? && cmp.call(r[1], hi).negative? }))
+    set = keys.sample(3, random: rng) + [absent]
+    pair.call("k IN (…)", "k IN (#{set.map { |v| host_inet_lit(v) }.join(', ')})",
+              "k + 0 IN (#{set.map { |v| host_inet_lit(v) }.join(', ')})",
+              sorted_ids.call(rows.select { |r| set.any? { |v| eq.call(r[1], v) } }))
+    pair.call("k = ANY (ARRAY[…])", "k = ANY (ARRAY[#{set.map { |v| host_inet_lit(v) }.join(', ')}])",
+              "k + 0 = ANY (ARRAY[#{set.map { |v| host_inet_lit(v) }.join(', ')}])",
+              sorted_ids.call(rows.select { |r| set.any? { |v| eq.call(r[1], v) } }))
+    av = domain.sample(random: rng)
+    pair.call("a = #{host_inet_text(av)} (index)", "a = #{host_inet_lit(av)}", "a + 0 = #{host_inet_lit(av)}",
+              sorted_ids.call(rows.select { |r| eq.call(r[2], av) }))
+    alo, ahi = domain.sample(2, random: rng).sort { |x, y| cmp.call(x, y) }
+    pair.call("a >= #{host_inet_text(alo)} AND a <= #{host_inet_text(ahi)} (index range)",
+              "a >= #{host_inet_lit(alo)} AND a <= #{host_inet_lit(ahi)}",
+              "a + 0 >= #{host_inet_lit(alo)} AND a + 0 <= #{host_inet_lit(ahi)}",
+              sorted_ids.call(rows.select { |r| !r[2].nil? && cmp.call(r[2], alo) >= 0 && cmp.call(r[2], ahi) <= 0 }))
+    aset = domain.sample(2, random: rng)
+    pair.call("a IN (…) (index key set)", "a IN (#{aset.map { |v| host_inet_lit(v) }.join(', ')})",
+              "a + 0 IN (#{aset.map { |v| host_inet_lit(v) }.join(', ')})",
+              sorted_ids.call(rows.select { |r| aset.any? { |v| eq.call(r[2], v) } }))
+    g = rng.rand(0..2)
+    pair.call("g = #{g} AND k IN (…) (composite PK)", "g = #{g} AND k IN (#{set.map { |v| host_inet_lit(v) }.join(', ')})",
+              "g + 0 = #{g} AND k + 0 IN (#{set.map { |v| host_inet_lit(v) }.join(', ')})",
+              sorted_ids.call(rows.select { |r| r[0] % 3 == g && set.any? { |v| eq.call(r[1], v) } }), table: "c")
+    pair.call("g IN (0, #{g}) AND k = #{host_inet_text(k1)} (composite tuple set)",
+              "g IN (0, #{g}) AND k = #{host_inet_lit(k1)}", "g + 0 IN (0, #{g}) AND k + 0 = #{host_inet_lit(k1)}",
+              sorted_ids.call(rows.select { |r| [0, g].include?(r[0] % 3) && eq.call(r[1], k1) }), table: "c")
+    # An index-nested-loop join: probes on the PK (k) and the secondary index (a).
+    probes = keys.sample(3, random: rng) + [absent]
+    stmt(out, "DELETE FROM p")
+    stmt(out, "INSERT INTO p VALUES #{probes.each_with_index.map { |v, i| "(#{i + 1}, #{host_inet_lit(v)})" }.join(', ')}, (#{probes.size + 1}, NULL)")
+    exp = probes.each_with_index.flat_map do |v, i|
+      rows.select { |r| eq.call(r[1], v) }.map { |r| [i + 1, r[0]] }
+    end.sort.flat_map { |x, y| [x.to_s, y.to_s] }
+    out << "# index-nested-loop on the inet PK"
+    q(out, "II", "SELECT p.pid, t.id FROM p JOIN t ON t.k = p.addr ORDER BY p.pid, t.id", exp)
+    out << "# full scan (+ 0 defeats the seek) — MUST match"
+    q(out, "II", "SELECT p.pid, t.id FROM p JOIN t ON t.k + 0 = p.addr ORDER BY p.pid, t.id", exp)
+    exp = probes.each_with_index.flat_map do |v, i|
+      rows.select { |r| eq.call(r[2], v) }.map { |r| [i + 1, r[0]] }
+    end.sort.flat_map { |x, y| [x.to_s, y.to_s] }
+    out << "# index-nested-loop on the inet index"
+    q(out, "II", "SELECT p.pid, t.id FROM p JOIN t ON t.a = p.addr ORDER BY p.pid, t.id", exp)
+    out << "# full scan (+ 0 defeats the seek) — MUST match"
+    q(out, "II", "SELECT p.pid, t.id FROM p JOIN t ON t.a + 0 = p.addr ORDER BY p.pid, t.id", exp)
+  end
+
+  stmt(out, "CREATE TABLE p (pid i32 PRIMARY KEY, addr inet)")
+  check.call
+  # Maintenance under the relation: a bounded UPDATE moves rows into a, a bounded DELETE removes a key.
+  target = domain.sample(random: rng)
+  moved = rows.sample(3, random: rng).map { |r| r[1] }
+  stmt(out, "UPDATE t SET a = #{host_inet_lit(target)} WHERE k IN (#{moved.map { |v| host_inet_lit(v) }.join(', ')})")
+  rows = rows.map { |r| moved.any? { |v| eq.call(r[1], v) } ? [r[0], r[1], target, r[3]] : r }
+  victim = rows.sample(random: rng)
+  stmt(out, "DELETE FROM t WHERE k = #{host_inet_lit(victim[1])}")
+  stmt(out, "DELETE FROM c WHERE k = #{host_inet_lit(victim[1])}")
+  rows = rows.reject { |r| r[0] == victim[0] }
+  check.call
+  out.join("\n") + "\n"
+end
+
+# --- scenario: the span atom over a host column (packed-leaf.md Track A4) ----------------------------
+# `a = k` / `a <> k` over an inet column compares the stored body with the constant's body; `a + 0`
+# keeps the leaf generic. Counts, the ordered rows and the columnar projection lane must agree.
+def gen_host_span(seed)
+  rng = Random.new(seed)
+  domain = Array.new(4) { host_inet_v4(rng) } + Array.new(2) { host_inet_v6(rng) }
+  rows = (1..30).map { |id| [id, rng.rand(6).zero? ? nil : domain.sample(random: rng)] }
+  eq = ->(x, y) { !x.nil? && host_inet_key(x) == host_inet_key(y) }
+
+  out = header(seed, HOST_SPAN_REQ, "host span atom (stored-body equality vs the evaluator)")
+  out.insert(-2, "# load-extension: inet")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, a inet)")
+  rows.each_slice(10) do |chunk|
+    stmt(out, "INSERT INTO t VALUES #{chunk.map { |id, a| "(#{id}, #{a ? host_inet_lit(a) : 'NULL'})" }.join(', ')}")
+  end
+  (domain.sample(3, random: rng) + [host_inet_v6(rng)]).each do |k|
+    lit = host_inet_lit(k)
+    ids = rows.select { |_id, a| eq.call(a, k) }.map { |id, _| id.to_s }
+    out << "# a = #{host_inet_text(k)}: span atom"
+    q(out, "I", "SELECT id FROM t WHERE a = #{lit} ORDER BY id", ids)
+    out << "# the columnar projection lane (no ORDER BY) — MUST match"
+    out << "query I rowsort" << "SELECT id FROM t WHERE #{lit} = a" << "----"
+    out.concat(ids.sort)
+    out << ""
+    out << "# not a span atom — MUST match"
+    q(out, "I", "SELECT id FROM t WHERE a + 0 = #{lit} ORDER BY id", ids)
+    ne = [rows.count { |_id, a| !a.nil? && !eq.call(a, k) }.to_s]
+    out << "# a <> #{host_inet_text(k)}: span atom"
+    q(out, "I", "SELECT count(*) FROM t WHERE a <> #{lit}", ne)
+    out << "# not a span atom — MUST match"
+    q(out, "I", "SELECT count(*) FROM t WHERE a + 0 <> #{lit}", ne)
+  end
+  out.join("\n") + "\n"
+end
+
 # --- scenario: partial GiST index (gist.md §5.1) ----------------------------------------------------
 # A partial GiST index `USING gist (r) WHERE live` holds only the live rows. `live AND r && Q` implies
 # its predicate, so the planner descends it; `live AND Q && COALESCE(r, r)` is the same predicate with no
@@ -7653,6 +7852,8 @@ SCENARIOS = {
   "gist_partial" => method(:gen_gist_partial),
   "gist_multicol" => method(:gen_gist_multicol),
   "gist_host" => method(:gen_gist_host),
+  "host_key" => method(:gen_host_key),
+  "host_span" => method(:gen_host_span),
   "exclude_btree" => method(:gen_exclude_btree),
   "tlp" => method(:gen_tlp),
   "pqs" => method(:gen_pqs),

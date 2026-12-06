@@ -140,6 +140,15 @@ All notable changes to jed are documented here. The format follows
 
 ### Changed
 
+- **Host types are planned and metered like `bytea`** (step 0 of
+  [layout-classes.md](spec/design/layout-classes.md)). A comparison, `IN` list, `= ANY` or join on a
+  host-typed primary key or B-tree index key now seeks the index instead of scanning the table, and
+  `host_col = constant` is evaluated on the stored bytes. A host function, operator or cast
+  registered `immutable` is folded when its arguments are constants, so it no longer charges its
+  declared cost on every row. Comparing two host values charges `varlen_compare` as a `bytea`
+  comparison does, so long host values cost more units than before. A registered implicit cast now
+  reconciles `IS [NOT] DISTINCT FROM`, `NULLIF`, `IN (subquery)` and `op ANY/ALL` as it already did
+  `=`, and a registered cast to `numeric(p,s)` or `timestamp(p)` applies the modifier.
 - **`INSERT … ON CONFLICT DO UPDATE` through a view updates only a row the view shows**
   ([views.md §15.7](spec/design/views.md)), matching PostgreSQL 18.7. A conflicting existing row
   that fails the `WHERE` of any view in the chain now raises `55000` *conflicting row is not

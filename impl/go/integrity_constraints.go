@@ -312,11 +312,12 @@ func (k *integrityChecker) resolveCheck(table *catTable, c *checkConstraint) (*r
 	s := singleScope(k.engine(), table)
 	node, _, err := resolve(s, c.Expr, nil, &aggCtx{collecting: false}, &paramTypes{})
 	if err == nil {
-		foldConstants(s, node)
+		// Verified before folding, so a folded immutable host call is checked too.
 		err = verifyCheckHostDeps(c.Name, node, env.hosts, c.HostDeps)
 		if err != nil {
 			return nil, IntegritySkipMissingHostFunction, nil
 		}
+		foldConstants(s, node)
 	}
 	if err != nil {
 		var ee *EngineError

@@ -468,6 +468,7 @@ import {
   adoptHostSlot,
   alterHostGate,
   applyHostStoreCasts,
+  convertMembershipValues,
   type HostStoreCastAt,
   hostStoreCast,
   missingGistErr,
@@ -630,6 +631,7 @@ import {
   typeIsJsonb,
   typeIsUuid,
   typeAsScalar,
+  typeKeyScalar,
   typeScalar,
   widthBytes,
   isFixedWidth,
@@ -872,6 +874,7 @@ import {
   resolveArg,
   resolveBinary,
   resolveBooleanFilter,
+  resolveBooleanFilterUnfolded,
   resolveCollationName,
   resolveDeriv,
   resolveFirst,
@@ -3973,7 +3976,8 @@ export class Engine {
     rejectIndexPredicateStructure(pred.expr);
     const predPt = new ParamTypes();
     predPt.indexContext = true;
-    const predNode = resolveBooleanFilter(Scope.index(this, table), pred.expr, predPt);
+    // Unfolded: a folded immutable host call is still a dependency (planner.md §3.7).
+    const predNode = resolveBooleanFilterUnfolded(Scope.index(this, table), pred.expr, predPt);
     // Dependencies accumulate at each resolved operation, through every child.
     if (predPt.nonimmutable) {
       throw engineError(
@@ -9117,12 +9121,17 @@ export class Engine {
       { collecting: false, groupKeys: [], specs: [] },
       ptypes,
     ).node;
-    // A CHECK folds like any other expression (planner.md §3.7).
-    const node = foldConstants(resolved, this.foldEnv());
     // Reopen soundness (spec/design/extensibility.md §7.1.2): every host call must still match the
-    // dependency persisted with the check, else XX002 before any mutation.
-    verifyCheckHostDeps(c.name, node, this.session.environment.hostFunctions(), c.hostDeps ?? []);
-    return node;
+    // dependency persisted with the check, else XX002 before any mutation. Verified before folding,
+    // so a folded immutable host call is checked too (planner.md §3.7).
+    verifyCheckHostDeps(
+      c.name,
+      resolved,
+      this.session.environment.hostFunctions(),
+      c.hostDeps ?? [],
+    );
+    // A CHECK folds like any other expression (planner.md §3.7).
+    return foldConstants(resolved, this.foldEnv());
   }
 
   // maintenanceEnv builds the unmetered eval env for phase-1 index-expression / CHECK evaluation
@@ -9184,13 +9193,13 @@ export class Engine {
         throw new Error("index expression result type validated indexable at CREATE INDEX");
       }
       const coll = resolveDeriv(scope.catalog, deriveCollation(scope, k.expr));
-      return { kind: "expr", expr: foldConstants(node, this.foldEnv()), type: ty, coll };
+      return { kind: "expr", expr: node, type: ty, coll };
     });
     // A partial index's predicate (indexes.md §9), re-resolved against the table's columns — it was
     // validated boolean + immutable at CREATE INDEX, so this cannot newly fail.
     let predicate: RExpr | undefined;
     if (def.predicate) {
-      predicate = resolveBooleanFilter(Scope.index(this, table), def.predicate.expr, ptypes);
+      predicate = resolveBooleanFilterUnfolded(Scope.index(this, table), def.predicate.expr, ptypes);
     }
     // Reopen soundness (extensibility.md §8.1/§11, step 4): if this index depends on host functions,
     // verify each still matches the dependency persisted with the index. A mismatch is XX002, which
@@ -9205,6 +9214,13 @@ export class Engine {
       }
       if (predicate) verifyIndexHostDeps(predicate, reg, def.hostDeps);
     }
+    // Each key and the predicate fold like any other expression (planner.md §3.7), after the
+    // verification above has seen every host call they make.
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!;
+      if (k.kind === "expr") keys[i] = { ...k, expr: foldConstants(k.expr, this.foldEnv()) };
+    }
+    if (predicate) predicate = foldConstants(predicate, this.foldEnv());
     // Each key element's sort order (indexes.md §11), always full length here.
     const orders = keys.map((_, i) => indexKeyOrder(def, i));
     return { name: def.name, unique: def.unique, kind: def.kind, keys, orders, predicate };
@@ -13227,7 +13243,8 @@ export class Engine {
     pt.indexContext = true;
     let node: RExpr;
     if (predicate) {
-      node = resolveBooleanFilter(scope, expr, pt);
+      // Unfolded: a folded immutable host call is still a dependency (planner.md §3.7).
+      node = resolveBooleanFilterUnfolded(scope, expr, pt);
       if (pt.nonimmutable) {
         throw engineError(
           "invalid_object_definition",
@@ -33095,7 +33112,14 @@ export class Engine {
   ): Steps<{ result: InitResult; cost: bigint }> {
     if (slot.result !== null) return { result: slot.result, cost: 0n };
     const r = yield* this.execHiddenQueryPlanSteps(slot.plan, [], params, ctes);
-    const values = (): Value[] => r.rows.map((row) => subqueryRowValue(row, slot.rowValued));
+    let cost = r.cost;
+    const values = (): Value[] => {
+      const out = r.rows.map((row) => subqueryRowValue(row, slot.rowValued));
+      // A host implicit cast reconciling the body's column with the left operand converts each
+      // value (host-types.md §5.2).
+      cost += convertMembershipValues(this.session.environment.hostFunctions(), slot.hostFn, out);
+      return out;
+    };
     let result: InitResult;
     if (slot.subKind === "scalar") {
       if (r.rows.length > 1) {
@@ -33128,7 +33152,7 @@ export class Engine {
     const frames = currentAttemptFrames();
     const top = frames[frames.length - 1];
     if (top !== undefined) top.push(slot);
-    return { result, cost: r.cost };
+    return { result, cost };
   }
 
   // runBoundCapableInitsSteps runs, now, the uncorrelated subqueries a filter could take a key bound
@@ -33482,6 +33506,7 @@ export class Engine {
         if (e.all !== undefined) slot.all = e.all;
         if (e.collation !== undefined) slot.collation = e.collation;
         if (e.points !== undefined) slot.points = e.points;
+        if (e.hostFn !== undefined) slot.hostFn = e.hostFn;
         return { kind: "initPlan", slot, lhs: e.lhs };
       }
       case "cast":
@@ -34453,7 +34478,7 @@ export function buildIndexAccessPredicate(
     let matcher: KeyMatch;
     if (key.kind === "column") {
       const ci = key.column;
-      const s = typeAsScalar(rel.table.columns[ci]!.type);
+      const s = typeKeyScalar(rel.table.columns[ci]!.type);
       if (s === undefined) break; // a range/array/composite column cannot be seeked
       // Collation.md §8/§12: a Skewed collated column refuses the bound (its stored keys are wrong
       // for the loaded bundle) — stop the prefix. C/Full admissible.
@@ -34466,7 +34491,7 @@ export function buildIndexAccessPredicate(
       // An expression key seeks only when its result is a scalar and its collation is C (the common
       // `lower(email)` shape). A collated-expression bound is a deferred follow-on (§5). Match a
       // WHERE operand structurally against the key.
-      const s = typeAsScalar(key.type);
+      const s = typeKeyScalar(key.type);
       if (s === undefined) break;
       if (key.coll !== null) break;
       ty = s;
@@ -34669,7 +34694,7 @@ export function inventoryScanCandidates(
   const pkLocal = primaryKeyIndex(rel.table);
   let pkIntervals: PkKeySet | null = detectTupleIntervalSet(filter, rel, snap);
   if (pkIntervals === null && pkLocal >= 0) {
-    const sty = typeAsScalar(rel.table.columns[pkLocal]!.type);
+    const sty = typeKeyScalar(rel.table.columns[pkLocal]!.type);
     if (sty !== undefined) {
       const ctx = keyCollationCtx(snap, rel.table.columns[pkLocal]!);
       if (ctx !== null) {
@@ -37920,7 +37945,7 @@ function walkTupleMembers(
   let hasSet = false;
   for (const ci of cols) {
     const column = rel.table.columns[ci]!;
-    const ty = typeAsScalar(column.type);
+    const ty = typeKeyScalar(column.type);
     if (ty === undefined) break;
     const ctx = keyCollationCtx(snap, column);
     if (ctx === null) break;
@@ -38434,7 +38459,7 @@ export function inventoryINLCandidates(
     const cols = indexColumnOrdinals(idx);
     if (cols === null) continue;
     const ci = cols[0]!;
-    const ty = typeAsScalar(rel.table.columns[ci]!.type);
+    const ty = typeKeyScalar(rel.table.columns[ci]!.type);
     if (ty === undefined) continue;
     // Every trailing column is skipped by its self-delimiting slot (indexes.md §5.1).
     const suffix: KeySlot[] = [];
@@ -38484,7 +38509,7 @@ export function inventoryINLCandidates(
   let pkSet: PkKeySet | null = detectTupleIntervalSetConjuncts(conjuncts, rel, snap, siblingRange);
   const pkLocal = primaryKeyIndex(rel.table);
   if (pkSet === null && pkLocal >= 0) {
-    const sty = typeAsScalar(rel.table.columns[pkLocal]!.type);
+    const sty = typeKeyScalar(rel.table.columns[pkLocal]!.type);
     const ctx = keyCollationCtx(snap, rel.table.columns[pkLocal]!);
     if (sty !== undefined && ctx !== null) {
       const set = detectIntervalSetConjuncts(
@@ -41913,7 +41938,7 @@ export function detectPkBound(
   let range: PkRange | null = null;
   for (const ci of members) {
     const column = rel.table.columns[ci]!;
-    const ty = typeAsScalar(column.type);
+    const ty = typeKeyScalar(column.type);
     if (ty === undefined) break;
     const ctx = keyCollationCtx(snap, column);
     if (ctx === null) break;
@@ -42187,7 +42212,10 @@ export function isConstSource(e: RExpr, pkType: ScalarType, siblingRange: Column
       return isText(pkType);
     case "constBpchar":
       return isBpchar(pkType);
+    // A host constant seeks a host key as its body's bytea key (indexes.md §5.1); the comparison's
+    // resolution pairs a host key only with a constant of its own type.
     case "constBytea":
+    case "constHost":
       return isBytea(pkType);
     case "constDecimal":
       return isDecimal(pkType);
@@ -42451,6 +42479,9 @@ export function encodeBoundKey(
       return encodeTextBound(bpcharTrim(src.value), coll);
     case "constBytea":
       return { kind: "key", key: encodeTerminated(src.value) };
+    // A host value's key is its body's bytea key (host-types.md §8).
+    case "constHost":
+      return { kind: "key", key: encodeTerminated(src.value.body) };
     case "constDecimal":
       return { kind: "key", key: src.value.encodeKey() };
     case "constFloat":
@@ -44941,6 +44972,8 @@ export type InitPlanSlot = {
   points?: FoldedPoints;
   // Nothing in the body leaves an effect a discarded lane attempt cannot take back.
   attemptSafe: boolean;
+  // The host cast converting each value the body produces (the subquery node's hostFn).
+  hostFn?: number;
   result: InitResult | null;
 };
 
@@ -45404,7 +45437,10 @@ export type RExpr =
       // Nothing in the body leaves an effect a discarded lane attempt cannot take back (no
       // volatile built-in, host function or precompiled regex): ParamTypes.attemptUnsafe. Absent
       // reads as false.
-      attemptSafe?: boolean;
+      attemptSafe?: boolean;      // For a non-row-valued "in" / "quantified" whose left operand is a host type the body's column
+      // reconciles to by an implicit cast (host-types.md §5.2): the cast function converting each
+      // value the body produces, before any comparison.
+      hostFn?: number;
     }
   // An UNCORRELATED subquery (grammar.md §26) after the uncorrelated pass: its shared `slot` runs
   // once, on first use, and every evaluation reads the slot's result. A scalar / EXISTS one is then

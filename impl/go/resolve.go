@@ -1699,6 +1699,17 @@ func orderAliasMatch(items selectItems, name string, s *scope) (*exprNode, error
 // resolveBooleanFilter resolves a WHERE / ON expression; it must resolve to boolean (or an
 // untyped NULL, which is always unknown → no rows). An integer- or text-valued one is 42804.
 func resolveBooleanFilter(s *scope, e *exprNode, params *paramTypes) (*rExpr, error) {
+	node, err := resolveBooleanFilterUnfolded(s, e, params)
+	if err != nil {
+		return nil, err
+	}
+	return foldConstants(s, node), nil
+}
+
+// resolveBooleanFilterUnfolded is resolveBooleanFilter before constant folding: a persisted
+// predicate's host dependencies are collected and verified over it, so a folded immutable host call
+// is still recorded (planner.md §3.7).
+func resolveBooleanFilterUnfolded(s *scope, e *exprNode, params *paramTypes) (*rExpr, error) {
 	// WHERE / ON filters run before any grouping, so an aggregate here is 42803 (Forbidden).
 	node, ty, err := resolve(s, *e, nil, &aggCtx{collecting: false}, params)
 	if err != nil {
@@ -1707,7 +1718,7 @@ func resolveBooleanFilter(s *scope, e *exprNode, params *paramTypes) (*rExpr, er
 	if ty.kind != rtBool && ty.kind != rtNull {
 		return nil, positionError(typeError("argument of WHERE must be boolean"), exprLocation(*e))
 	}
-	return foldConstants(s, node), nil
+	return node, nil
 }
 
 // resolveOrderedFilter resolves a WHERE or join ON clause and cost-orders its top-level conjuncts
@@ -3158,6 +3169,11 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, err
 		}
 		attemptSafe := params.lastSubqueryAttemptSafe
+		// Different host types are reconciled by an implicit cast, as for `=` (host-types.md §5.2).
+		elemFn := -1
+		if !rowValued {
+			rlhs, lt, elem, elemFn = reconcileHostMembership(s, rlhs, lt, elem, params)
+		}
 		if err := classifyComparable(lt, elem); err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -3167,7 +3183,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, err
 		}
 		exact, promoted := subqueryElemPoints(lt, elem, rowValued)
-		return &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqIn, lhs: rlhs, negated: is.Negated, rowValued: rowValued, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe}, resolvedType{kind: rtBool}, nil
+		node := &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqIn, lhs: rlhs, negated: is.Negated, rowValued: rowValued, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe}
+		setMembershipElemCast(node, elemFn)
+		return node, resolvedType{kind: rtBool}, nil
 	case exprCollate:
 		// `expr COLLATE "name"` (spec/design/collation.md §1) — a postfix collation operator. Resolve
 		// the inner expression, require a collatable (text / text[]) type (42804, PG-matching), and validate
@@ -3982,6 +4000,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
+		rl, lt, rr, rt = reconcileHostComparison(s, rl, lt, rr, rt, params)
 		if err := classifyComparable(lt, rt); err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -5452,7 +5471,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
-			rl, lt, rr, rt = reconcileHostComparison(s, rl, lt, rr, rt)
+			rl, lt, rr, rt = reconcileHostComparison(s, rl, lt, rr, rt, params)
 		}
 		if err := classifyComparable(lt, rt); err != nil {
 			return nil, resolvedType{}, err
@@ -6097,6 +6116,9 @@ func resolveNullIf(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
+	// Different host types are reconciled as `=` reconciles them (host-types.md §5.2); `a` cast to
+	// `b`'s type is then the result, PostgreSQL's "the first argument of the implied = operator".
+	rl, lt, rr, rt = reconcileHostComparison(s, rl, lt, rr, rt, params)
 	if err := classifyComparable(lt, rt); err != nil {
 		return nil, resolvedType{}, err
 	}

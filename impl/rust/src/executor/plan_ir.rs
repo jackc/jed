@@ -705,6 +705,10 @@ pub(crate) enum BoundSrc {
     Float32(f32),
     Float64(f64),
     Interval(Interval),
+    /// A host constant (`Value::Host`): its key is its body's bytea key (host-types.md §8). Kept
+    /// apart from `Bytea` so the estimator sees a host literal (never compared at plan time) and
+    /// the statistics probe a host value.
+    Host(Value),
     Null,
     Param(usize),
     Outer {
@@ -784,6 +788,9 @@ pub(crate) struct InitPlan {
     /// The subquery has no effect a discarded lane attempt cannot take back, so an attempt may
     /// run it and, if discarded, forget the result (cost.md §6.1).
     pub(crate) attempt_safe: bool,
+    /// The host cast function converting each value the body produces (`RExpr::Subquery`'s
+    /// `host_elem_cast`).
+    pub(crate) host_elem_cast: Option<usize>,
     /// What the subquery produced, once it ran. A discarded attempt clears it again.
     pub(crate) result: std::cell::RefCell<Option<std::rc::Rc<InitResult>>>,
 }
