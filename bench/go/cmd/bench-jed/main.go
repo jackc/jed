@@ -3,9 +3,11 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	jed "github.com/jackc/jed/impl/go"
 
@@ -13,10 +15,12 @@ import (
 )
 
 func main() {
-	bench.Main(bench.Config{Engine: "jed", Lang: "go", Variant: "core", Open: open, OpenRelaxed: openRelaxed,
+	bench.Main(bench.Config{
+		Engine: "jed", Lang: "go", Variant: "core", Open: open, OpenRelaxed: openRelaxed,
 		OpenCache: func(dataDir, dataset string, cacheBytes int) (bench.Engine, error) {
 			return openWith(dataDir, dataset, cacheBytes)
-		}})
+		},
+	})
 }
 
 // openRelaxed creates a fresh scratch database under synchronous = off (spec/design/validated-cow.md
@@ -93,10 +97,38 @@ func benchMix(v jed.Value) jed.Value {
 	return jed.IntValue(n * 2654435761 % 1000003)
 }
 
+// benchValueType is the bench host type (benchmarks.md §8.2): its body is a signed 64-bit integer,
+// 8 bytes big-endian, and its text form that integer in decimal. The bench_value_* kernels build their
+// results from it (HostType.Value), so binding a host-typed result is on the measured path.
+var benchValueType = jed.NewHostType("bench_value", "jed.bench/bench_value",
+	func(text string) ([]byte, error) {
+		n, err := strconv.ParseInt(text, 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		return binary.BigEndian.AppendUint64(nil, uint64(n)), nil
+	},
+	func(body []byte) string {
+		return strconv.FormatInt(int64(binary.BigEndian.Uint64(body)), 10)
+	})
+
+// benchValue is benchMix's result as a bench_value.
+func benchValue(v jed.Value) jed.Value {
+	var n int64
+	_ = v.Scan(&n)
+	var body [8]byte
+	binary.BigEndian.PutUint64(body[:], uint64(n*2654435761%1000003))
+	return benchValueType.Value(body[:])
+}
+
 // benchEnvironment builds the Environment every handle opens under, carrying the bench host functions:
-// the same arithmetic as a single-row kernel (bench_mix_row) and a batch kernel (bench_mix_batch).
+// the same arithmetic as a single-row kernel (bench_mix_row) and a batch kernel (bench_mix_batch), and
+// returning the bench host type (bench_value_row, bench_value_batch).
 func benchEnvironment() (*jed.Environment, error) {
 	b := jed.NewEnvironmentBuilder()
+	if err := b.RegisterType(benchValueType); err != nil {
+		return nil, err
+	}
 	err := b.RegisterFunction(jed.NewHostFunction("bench_mix_row", []string{"i32"}, "i64",
 		func(args []jed.Value) (jed.Value, error) {
 			return benchMix(args[0]), nil
@@ -108,6 +140,23 @@ func benchEnvironment() (*jed.Environment, error) {
 		func(args [][]jed.Value, out []jed.Value) ([]jed.Value, error) {
 			for _, v := range args[0] {
 				out = append(out, benchMix(v))
+			}
+			return out, nil
+		}).WithVolatility(jed.VolatilityImmutable))
+	if err != nil {
+		return nil, err
+	}
+	err = b.RegisterFunction(jed.NewHostFunction("bench_value_row", []string{"i32"}, "bench_value",
+		func(args []jed.Value) (jed.Value, error) {
+			return benchValue(args[0]), nil
+		}).WithVolatility(jed.VolatilityImmutable))
+	if err != nil {
+		return nil, err
+	}
+	err = b.RegisterFunction(jed.NewHostBatchFunction("bench_value_batch", []string{"i32"}, "bench_value",
+		func(args [][]jed.Value, out []jed.Value) ([]jed.Value, error) {
+			for _, v := range args[0] {
+				out = append(out, benchValue(v))
 			}
 			return out, nil
 		}).WithVolatility(jed.VolatilityImmutable))
@@ -226,6 +275,9 @@ func (s *jedStmt) Query(args []any, sum *bench.Checksum) (int, error) {
 				x, _ := rows.Int(i)
 				sum.Int(x)
 			case jed.ValText:
+				sum.Text(v.String())
+			case jed.ValHost:
+				// A host value (the bench_value results) hashes as its type's output text.
 				sum.Text(v.String())
 			default:
 				return n, fmt.Errorf("unexpected result kind %d", v.Kind())

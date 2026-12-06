@@ -1028,6 +1028,8 @@ func resolveScalarAssign(s *scope, e exprNode, colTy scalarType, col string, par
 	if err != nil {
 		return nil, err
 	}
+	// A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
+	src, ty, _ = hostAssignToScalar(s, src, ty, colTy, params)
 	if err := requireAssignable(ty, colTy, col); err != nil {
 		return nil, positionError(err, exprLocation(e))
 	}
@@ -3019,64 +3021,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		}
 		return coerceCase(a, e.caseDecimal), nil
 	case reHostFunc:
-		// A host-defined scalar function (spec/design/extensibility.md §4.2 / §5.1): the injection
-		// seam. The kernel is reached BY ID through the frozen registry — the path the compiled
-		// scalarFunc switch cannot offer a host.
-		hf := env.exec.session.env.hosts.function(e.index)
-		// The declared static cost (cost.md §6 design (a)), charged once per call; arguments charge
-		// their own. Guard immediately after (the size-scaled-charge discipline) so a large declared
-		// weight aborts BEFORE the kernel runs.
-		m.Charge(hf.cost)
-		if err := m.Checkpoint(); err != nil {
-			return Value{}, err
-		}
-		// The kernel's outcome for this row: prefetched by the site's batch (§4.2.1 — speculative
-		// batch, scalar replay), or a batch-of-one call when it has none. A prefetched outcome proves
-		// every argument is trivially evaluable (free, cannot raise) and non-NULL on this row, so
-		// evaluating them again here would charge nothing, raise nothing, and not short-circuit — the
-		// replay skips it.
-		out, ok, err := env.hostBatch.take(e)
-		if !ok {
-			// STRICT: every argument is evaluated, then a NULL one yields NULL before the kernel runs
-			// (§4.2), so the kernel never sees a NULL — exactly like the built-in scalar-function arm.
-			hvals := make([]Value, 0, len(e.sargs))
-			anyNull := false
-			for _, a := range e.sargs {
-				v, err := a.eval(row, env, m)
-				if err != nil {
-					return Value{}, err
-				}
-				anyNull = anyNull || v.kind == ValNull
-				hvals = append(hvals, v)
-			}
-			if anyNull {
-				return NullValue(), nil // NULL propagates
-			}
-			out, err = hf.callOne(hvals)
-		}
-		if err != nil {
-			return Value{}, err
-		}
-		if err := m.Poll(); err != nil {
-			return Value{}, err
-		}
-		// Defend jed's own strict type system against a misbehaving host kernel (CLAUDE.md §13 — the
-		// host owns its consequences, but a wrong-typed value must never reach jed's codecs /
-		// comparators): the returned value must be NULL or match the declared scalar result type.
-		if !valueMatchesResult(out, hf.result) {
-			return Value{}, newError(DataException, "host function returned a value not matching its declared result type "+hf.result.CanonicalName())
-		}
-		if out.kind == ValHost && out.hostType() != hf.result.host {
-			out = hostValueOf(hf.result.host, out.str())
-		}
-		// An integer must also fit the declared width: ValInt is one int64 carrier for i16/i32/i64,
-		// so a kernel declared `-> i32` returning 2^40 matches the type above yet would leak an
-		// out-of-range i32 into comparisons / casts / key encodings. Trap 22003 here, on this row,
-		// exactly as a built-in's result-boundary check does.
-		if out.kind == ValInt && !e.result.InRange(out.num) {
-			return Value{}, overflowErr(e.result)
-		}
-		return out, nil
+		return e.evalHostFunc(row, env, m)
 	case reScalarFunc:
 		// One operator_eval per call (the uniform weight); arguments charge their own.
 		m.Charge(costs.OperatorEval)
@@ -5831,4 +5776,74 @@ func arrayHasScalarElems(a *ArrayVal, to *colType) bool {
 		}
 	}
 	return true
+}
+
+// hostInlineArgs is the arity whose arguments a batch-of-one host call evaluates into stack storage;
+// a wider call allocates its argument slice.
+const hostInlineArgs = 4
+
+// evalHostFunc evaluates a host-defined scalar function call (spec/design/extensibility.md §4.2 /
+// §5.1): the injection seam. The kernel is reached BY ID through the frozen registry — the path the
+// compiled scalarFunc switch cannot offer a host. Kept out of eval's switch so its argument storage
+// does not grow every eval frame.
+func (e *rExpr) evalHostFunc(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
+	hf := env.exec.session.env.hosts.function(e.index)
+	// The declared static cost (cost.md §6 design (a)), charged once per call; arguments charge
+	// their own. Guard immediately after (the size-scaled-charge discipline) so a large declared
+	// weight aborts BEFORE the kernel runs.
+	m.Charge(hf.cost)
+	if err := m.Checkpoint(); err != nil {
+		return Value{}, err
+	}
+	// The kernel's outcome for this row: prefetched by the site's batch (§4.2.1 — speculative
+	// batch, scalar replay), or a batch-of-one call when it has none. A prefetched outcome proves
+	// every argument is trivially evaluable (free, cannot raise) and non-NULL on this row, so
+	// evaluating them again here would charge nothing, raise nothing, and not short-circuit — the
+	// replay skips it.
+	out, ok, err := env.hostBatch.take(e)
+	if !ok {
+		// STRICT: every argument is evaluated, then a NULL one yields NULL before the kernel runs
+		// (§4.2), so the kernel never sees a NULL — exactly like the built-in scalar-function arm.
+		// The arguments go to local storage first: a host call nested in an argument uses the
+		// evaluation's call storage while this call is still gathering.
+		var inline [hostInlineArgs]Value
+		args := inline[:0]
+		if len(e.sargs) > hostInlineArgs {
+			args = make([]Value, 0, len(e.sargs))
+		}
+		anyNull := false
+		for _, a := range e.sargs {
+			v, err := a.eval(row, env, m)
+			if err != nil {
+				return Value{}, err
+			}
+			anyNull = anyNull || v.kind == ValNull
+			args = append(args, v)
+		}
+		if anyNull {
+			return NullValue(), nil // NULL propagates
+		}
+		out, err = hf.callOneIn(env.callScratch(), args)
+	}
+	if err != nil {
+		return Value{}, err
+	}
+	if err := m.Poll(); err != nil {
+		return Value{}, err
+	}
+	// Defend jed's own strict type system against a misbehaving host kernel (CLAUDE.md §13 — the
+	// host owns its consequences, but a wrong-typed value must never reach jed's codecs /
+	// comparators): the returned value must be NULL or match the declared result type, and a host
+	// value is bound to the declared type's entry.
+	if out, err = hf.checkResult(out); err != nil {
+		return Value{}, err
+	}
+	// An integer must also fit the declared width: ValInt is one int64 carrier for i16/i32/i64,
+	// so a kernel declared `-> i32` returning 2^40 matches the type above yet would leak an
+	// out-of-range i32 into comparisons / casts / key encodings. Trap 22003 here, on this row,
+	// exactly as a built-in's result-boundary check does.
+	if out.kind == ValInt && !e.result.InRange(out.num) {
+		return Value{}, overflowErr(e.result)
+	}
+	return out, nil
 }

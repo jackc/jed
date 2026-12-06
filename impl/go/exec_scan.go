@@ -760,6 +760,10 @@ type bufferedScanCursor struct {
 	// blocking part has run.
 	ahead      *readAhead
 	projectEnv *evalEnv
+	// scratch is the batch-of-one host-call storage every row's projection env shares
+	// (extensibility.md §4.2.1 "The call path's floor") — the cursor is pulled by one goroutine at a
+	// time, and a call holds the storage only while its kernel runs.
+	scratch hostCallScratch
 }
 
 func (c *bufferedScanCursor) nextRow() ([]Value, bool, error) {
@@ -785,7 +789,7 @@ func (c *bufferedScanCursor) nextRow() ([]Value, bool, error) {
 		if em.mode == emitSorted && !em.precharged && !em.identity {
 			if ra := newReadAhead(nil, c.plan.projections, c.eng.session.env.hosts); ra != nil {
 				c.ahead = ra
-				c.projectEnv = &evalEnv{exec: c.eng, params: c.params, outer: nil, rng: c.rng, ctes: cteCtx{}, hostBatch: ra.project}
+				c.projectEnv = &evalEnv{exec: c.eng, params: c.params, outer: nil, rng: c.rng, ctes: cteCtx{}, hostBatch: ra.project, hostScratch: &c.scratch}
 			}
 		}
 	}
@@ -841,7 +845,7 @@ func (c *bufferedScanCursor) nextRow() ([]Value, bool, error) {
 		if c.em.identity {
 			return row, true, nil
 		}
-		env := &evalEnv{exec: c.eng, params: c.params, outer: nil, rng: c.rng, ctes: cteCtx{}}
+		env := &evalEnv{exec: c.eng, params: c.params, outer: nil, rng: c.rng, ctes: cteCtx{}, hostScratch: &c.scratch}
 		if at >= 0 {
 			c.ahead.setRow(c.ahead.project, at, env, c.meter)
 			env = c.projectEnv
@@ -907,7 +911,7 @@ func (c *bufferedScanCursor) nextRow() ([]Value, bool, error) {
 			return nil, false, err
 		}
 		c.meter.Charge(costs.RowProduced)
-		env := &evalEnv{exec: c.eng, params: c.params, outer: nil, rng: c.rng, ctes: cteCtx{}, hostBatch: c.batch}
+		env := &evalEnv{exec: c.eng, params: c.params, outer: nil, rng: c.rng, ctes: cteCtx{}, hostBatch: c.batch, hostScratch: &c.scratch}
 		if c.batch != nil {
 			c.batch.setRow(ri, c.em.src, int(c.em.end), env, c.meter)
 		}

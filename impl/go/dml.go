@@ -1764,6 +1764,13 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 					}
 					continue
 				}
+				// A host source stores through a registered assignment (or implicit) cast
+				// (host-types.md §5.2), applied per row below; the store then coerces it to the
+				// column's type modifier.
+				if c := hostStoreCast(db.session.env.hosts, q.columnTypes[p], resolvedTypeOf(col.Type.ScalarTy())); c != nil {
+					storeCasts = append(storeCasts, hostStoreCastAt{pos: p, cast: c})
+					continue
+				}
 				literalAdapts := q.columnTypes[p].kind == rtText &&
 					stringLiteralAdaptsTo(col.Type.ScalarTy()) && outputColumnIsStringLiteral(*ins.Query, p)
 				if !assignableTo(q.columnTypes[p], col.Type.ScalarTy()) && !literalAdapts {
@@ -2027,6 +2034,9 @@ func (db *engine) resolveInsertRowExprs(values []insertValue, columns []catColum
 			if err != nil {
 				return nil, err
 			}
+			// A host value stores through a registered assignment or implicit cast (host-types.md
+			// §5.2).
+			n, ty, _ = hostAssignToScalar(s, n, ty, target, ptypes)
 			if !assignableTo(ty, target) {
 				return nil, positionError(assignmentError(fmt.Sprintf(
 					"column %s is of type %s but expression is of type %s",
@@ -4032,12 +4042,8 @@ func (db *engine) resolveReturning(table *catTable, returning returningClause, b
 // row (INSERT's old side, DELETE's new side).
 func (db *engine) projectReturning(nodes []*rExpr, rows []storedRow, others []storedRow, params []Value, ctes cteCtx, meter *costMeter) ([][]Value, error) {
 	env := &evalEnv{exec: db, params: params, rng: newStmtRng(), ctes: ctes}
-	out := make([][]Value, 0, len(rows))
-	for i, row := range rows {
-		if err := meter.Step(); err != nil {
-			return nil, err
-		}
-		meter.Charge(costs.RowProduced)
+	combine := func(i int) storedRow {
+		row := rows[i]
 		combined := make(storedRow, 0, 2*len(row))
 		combined = append(combined, row...)
 		if others != nil {
@@ -4046,6 +4052,27 @@ func (db *engine) projectReturning(nodes []*rExpr, rows []storedRow, others []st
 			for range row {
 				combined = append(combined, NullValue())
 			}
+		}
+		return combined
+	}
+	// The written rows are in hand, so the items' host calls prefetch over a window of their
+	// [base | other] rows (extensibility.md §4.2.1 "in-hand mutation sites").
+	var window *hostRowWindow
+	if b := newHostBatch(nodes, db.session.env.hosts); b != nil {
+		window = &hostRowWindow{batch: b}
+		env.hostBatch = b
+	}
+	out := make([][]Value, 0, len(rows))
+	for i := range rows {
+		if err := meter.Step(); err != nil {
+			return nil, err
+		}
+		meter.Charge(costs.RowProduced)
+		var combined storedRow
+		if window != nil {
+			combined = window.setRow(i, len(rows), combine, env, meter)
+		} else {
+			combined = combine(i)
 		}
 		vals := make([]Value, 0, len(nodes))
 		for _, node := range nodes {
@@ -5087,7 +5114,25 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 	filterActual := scanActual
 	assignedCol := make([]bool, len(store.colTypes))
 	copy(assignedCol, written)
-	for _, e := range entries {
+	// The SET expressions' host calls prefetch over the scanned rows, which are in hand
+	// (extensibility.md §4.2.1 "in-hand mutation sites"): a chunk is gathered at the first row that
+	// reaches the assignments, from the stored rows — a column the lazy load left unfetched is not
+	// read, and its row is answered alone at replay.
+	var setBatch *hostBatch
+	var scanned []storedRow
+	{
+		sources := make([]*rExpr, len(plans))
+		for i := range plans {
+			sources[i] = plans[i].source
+		}
+		if setBatch = newHostBatch(sources, db.session.env.hosts); setBatch != nil {
+			scanned = make([]storedRow, len(entries))
+			for i := range entries {
+				scanned[i] = entries[i].Row
+			}
+		}
+	}
+	for ei, e := range entries {
 		if err := meter.Step(); err != nil { // enforce the cost ceiling per scanned row (CLAUDE.md §13)
 			return outcome{}, err
 		}
@@ -5136,6 +5181,10 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 		newRow := make(storedRow, len(row))
 		copy(newRow, row)
 		nullCol := -1
+		if setBatch != nil {
+			setBatch.setRow(ei, scanned, len(scanned), env, meter)
+			env.hostBatch = setBatch
+		}
 		for _, p := range plans {
 			raw, err := p.source.eval(row, env, meter)
 			if err != nil {
@@ -5167,6 +5216,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			}
 			newRow[p.idx] = checked
 		}
+		env.hostBatch = nil
 		// Recompute the generated columns over the assigned row, before NOT NULL
 		// (generated-columns.md §3.1 step 2); a NULL into NOT NULL joins the row-wide check.
 		if generated != nil {

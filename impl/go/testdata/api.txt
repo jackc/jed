@@ -456,6 +456,7 @@ method (*HostFunction) WithCost(int64) *HostFunction
 method (*HostFunction) WithCrossCore(bool) *HostFunction
 method (*HostFunction) WithSemanticVersion(uint32) *HostFunction
 method (*HostFunction) WithVolatility(Volatility) *HostFunction
+method (*HostType) Value([]byte) Value
 method (*HostType) WithVersion(uint32) *HostType
 method (*ManualClock) Advance(int64)
 method (*ManualClock) NowMicros() int64

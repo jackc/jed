@@ -107,8 +107,14 @@ A host value is the pair (type, body). In the host API:
 |---|---|---|---|
 | kind | `ValHost` | `Value::Host` | `{ kind: "host", type, body }` |
 | build | `HostValue(typeName, body)` | `Value::host(type_name, body)` | `hostValue(typeName, body)` |
+| build from the type | `t.Value(body)` on the `*HostType` | `t.handle()` → `HostTypeHandle` (cheap to clone, `Send + Sync`); `h.value(body)` | — (`hostValue` takes no lock and the engine binds its result in place) |
 | read | `v.HostTypeName()`, `v.HostBody()`; `v.String()` is the output text | `host_type_name()`, `host_body()`; `Display` is the output text | `.type`, `.body`; `renderValue` is the output text |
 
+- **Building a value.** The by-name constructors resolve the name at each call (Go and Rust
+  through a process-wide table under a lock). A kernel that returns many values builds them from
+  the type instead, which resolves nothing per value ([layout-classes.md §11](layout-classes.md):
+  the host call path has no name lookup or global lock per value). Both build the same value; the
+  example extensions (§11) use the type form.
 - **Output to the client.** A result value of a host type is a host value. Its text form (the CLI,
   `Value.String()`, `Scan` into a string) is the type's output.
 - **Parameters.** A bind parameter in a host-type context accepts a host value of that type, or a
@@ -181,7 +187,7 @@ a persisted expression containing it records the function as a dependency
 | Context | Applies in |
 |---|---|
 | explicit | `CAST(x AS T)`, `x::T` |
-| assignment | the above, and storing into a column, a composite field, or a domain of type `T` (`INSERT`, `UPDATE`, `MERGE`, `ON CONFLICT`, a `DEFAULT`, a generated column) |
+| assignment | the above, and storing into a column, a composite field, or a domain of type `T` (`INSERT`, `UPDATE`, `MERGE`, `ON CONFLICT`, a `DEFAULT`), whether `T` is a host or a built-in type; a generated column's expression may call no host function, the cast's included (`0A000`, [generated-columns.md §2.3](generated-columns.md)) |
 | implicit | the above, and reconciling operands: a comparison between `S` and `T` (§3), and the argument matching of host functions and host operators (§6.2) |
 
 Implicit casts are used in exactly those two places. "A comparison" is every form §3 lists:

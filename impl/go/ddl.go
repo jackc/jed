@@ -1111,10 +1111,14 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 				if err := rejectDefaultStructure(def.Default.Expr); err != nil {
 					return outcome{}, err
 				}
-				_, rt, err := resolve(emptyScope(db), def.Default.Expr, &ty, &aggCtx{collecting: false}, &paramTypes{})
+				ds := emptyScope(db)
+				dn, rt, err := resolve(ds, def.Default.Expr, &ty, &aggCtx{collecting: false}, &paramTypes{})
 				if err != nil {
 					return outcome{}, err
 				}
+				// A host value stores through a registered assignment or implicit cast
+				// (host-types.md §5.2).
+				_, rt, _ = hostAssignToScalar(ds, dn, rt, ty, nil)
 				if !assignableTo(rt, ty) {
 					return outcome{}, assignmentError(fmt.Sprintf(
 						"column %s is of type %s but default expression is of type %s",
@@ -1913,10 +1917,13 @@ func (db *engine) resolveDefaultExprsFor(table *catTable, need []bool, ptypes *p
 			continue
 		}
 		colScalar := col.Type.ScalarTy()
-		node, _, err := resolve(emptyScope(db), de.Expr, &colScalar, &aggCtx{collecting: false}, ptypes)
+		ds := emptyScope(db)
+		node, rt, err := resolve(ds, de.Expr, &colScalar, &aggCtx{collecting: false}, ptypes)
 		if err != nil {
 			return nil, err
 		}
+		// A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
+		node, _, _ = hostAssignToScalar(ds, node, rt, colScalar, ptypes)
 		// A DEFAULT folds like any other expression (planner.md §3.7).
 		out[i] = foldConstants(emptyScope(db), node)
 	}
@@ -3826,10 +3833,13 @@ func (db *engine) buildDomainDefault(ty dataType, name string, def *defaultDef) 
 		if err := rejectDefaultStructure(def.Expr); err != nil {
 			return nil, err
 		}
-		_, rt, err := resolve(emptyScope(db), def.Expr, &sty, &aggCtx{collecting: false}, &paramTypes{})
+		ds := emptyScope(db)
+		dn, rt, err := resolve(ds, def.Expr, &sty, &aggCtx{collecting: false}, &paramTypes{})
 		if err != nil {
 			return nil, err
 		}
+		// A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
+		_, rt, _ = hostAssignToScalar(ds, dn, rt, sty, nil)
 		if !assignableTo(rt, sty) {
 			return nil, assignmentError(fmt.Sprintf(
 				"column %s is of type %s but default expression is of type %s", name, sty.CanonicalName(), rtName(rt)))
@@ -3879,10 +3889,13 @@ func (db *engine) buildAlterDefault(col catColumn, def *defaultDef) (*Value, *de
 	if err := rejectDefaultStructure(def.Expr); err != nil {
 		return nil, nil, err
 	}
-	_, rt, err := resolve(emptyScope(db), def.Expr, &ty, &aggCtx{collecting: false}, &paramTypes{})
+	ds := emptyScope(db)
+	dn, rt, err := resolve(ds, def.Expr, &ty, &aggCtx{collecting: false}, &paramTypes{})
 	if err != nil {
 		return nil, nil, err
 	}
+	// A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
+	_, rt, _ = hostAssignToScalar(ds, dn, rt, ty, nil)
 	if !assignableTo(rt, ty) {
 		return nil, nil, assignmentError(fmt.Sprintf("column %s is of type %s but default expression is of type %s", col.Name, ty.CanonicalName(), rtName(rt)))
 	}

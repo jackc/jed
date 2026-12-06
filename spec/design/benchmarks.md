@@ -1758,13 +1758,21 @@ would add nothing to the Go measurement.
 
 The `host_function_*` triples measure the cost of calling a host-registered scalar function and
 what the batched kernel ABI ([extensibility.md](extensibility.md) §4.2.1) saves. A
-driver that supports the bench host functions registers both of these at open, on every handle,
+driver that supports the bench host functions registers all of these at open, on every handle,
 immutable with the default unit cost:
 
 | name | signature | kernel |
 |---|---|---|
 | `bench_mix_row` | `(i32) → i64` | single-row: `x * 2654435761 % 1000003` |
 | `bench_mix_batch` | `(i32) → i64` | batch: the same arithmetic over the column |
+| `bench_value_row` | `(i32) → bench_value` | single-row: the same arithmetic, as a `bench_value` |
+| `bench_value_batch` | `(i32) → bench_value` | batch: the same, over the column |
+
+`bench_value` is a bench host type (component identity `jed.bench/bench_value`, version 0,
+registered before the functions): its body is the signed 64-bit integer as 8 bytes big-endian, its
+output that integer in decimal, its input the decimal text back. The `bench_value_*` kernels build
+each result from the type (`HostType.Value` and its Rust/TS counterparts, host-types.md §3
+"Building a value"), and a driver's answer checksum hashes a host value as its output text.
 
 The arithmetic is cheap on purpose, so the timings expose per-call overhead rather than kernel
 work, and identical in both forms, so the row and batch answers agree. Two triples share that
@@ -1777,6 +1785,11 @@ design and differ in the evaluation site:
 - `host_function_stream_{none,row,batch}` — `WHERE id BETWEEN $1 AND $2 ORDER BY id` (a 1,000-wide
   primary-key window). It streams, so this is the **pulled** site: the batch kernel is prefetched
   from a 64-row read-ahead window (extensibility.md §4.2.1 "In-hand and pulled sites").
+- `host_function_value_{row,batch}` — the in-hand site of the first triple (same query shape,
+  seed and parameters, `host_function_none` its baseline) projecting `bench_value_row` /
+  `bench_value_batch`, so building a host value and binding it to the declared result type are
+  on the measured path ([extensibility.md](extensibility.md) §4.2.1 "The call path's floor").
+  `(value_row − row) / rows` is what a host-typed result costs over an `i64` one.
 
 Within a triple only the projected expression differs, so `(row − none) / rows` is the per-call
 cost of a single-row kernel and `(batch − none) / rows` the cost of the batch kernel as prefetched.

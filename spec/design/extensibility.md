@@ -421,7 +421,8 @@ call node is eligible when:
    raise — so that row is not prefetched and replay evaluates its arguments and calls the kernel for
    it alone, after resolving it at the usual point;
 3. it is evaluated **unconditionally, once per row**, at the site — reached from a root of the
-   evaluated expression list (a projection item, or the `WHERE` predicate at a site that filters)
+   evaluated expression list (a projection item, an assigned value, an aggregate operand, or the
+   `WHERE` predicate at a site that filters)
    only through nodes that evaluate every operand: a cast, unary minus, `NOT`, `IS [NOT] NULL`, an
    arithmetic operator, or a comparison. A call beneath `CASE`/`COALESCE`/`NULLIF`/`AND`/`OR`, another
    function's arguments, or inside a subquery stays batch-of-one. (A failing *earlier* operand ends
@@ -483,16 +484,50 @@ allocation choice, invisible to rows, cost, and errors.
   `LIMIT`/`OFFSET`, through both the materialized drive and the lazy cursor) — for its projection
   **and** its `WHERE` predicate, each with its own prefetch over the shared window (the filter's at
   every pulled row, the projection's at each row that reaches it);
-- the **streaming sort's** and the **spooled blocking buffer's** projecting emission (pulled).
+- the **streaming sort's** and the **spooled blocking buffer's** projecting emission (pulled);
+- the **in-hand mutation sites** ([layout-classes.md §13](layout-classes.md) step 0): `UPDATE … SET`
+  over the scanned target rows (from the first row that reaches the assignments, read from the
+  stored rows); `MERGE … WHEN MATCHED … UPDATE SET`, for a call that reads only the source row (and
+  constants or parameters), over the source rows placed in the `[target | source]` evaluation layout,
+  from the first source row whose pair reaches the clause's assignments; and `RETURNING` over the
+  `[new | old]` rows a statement wrote — each prefetching in chunks before its per-row evaluation;
+- the **`WHERE` over rows in hand**: the blocking path's filter over the relation's rows, or a join's
+  combined rows, once they are all read (the residual after pushdown, planner.md §3.2);
+- **aggregate operands** on the grouped path: the operand of every aggregate without a `FILTER`,
+  over the post-`WHERE` rows, prefetched afresh for each grouping set;
+- the **per-value cast loops**: a registered cast applied to a column of `INSERT … SELECT` rows on
+  storing, the element-wise host cast of an array (§5.1 of host-types.md), and the conversion of a
+  membership subquery's values (host-types.md §5.2). Each is one function over a run of values in
+  hand, so it prefetches the run in chunks exactly as the buffer does — the per-value charge, the
+  guard where the loop has one (the membership conversion's summed charge is made after the run, so
+  its chunk is not capped by the meter) and the result check are replayed value by value, and a
+  kernel error is answered at its value.
 
 Each applies wherever that SELECT runs, including as a derived table, a CTE body, a set-operation arm,
 or an `INSERT … SELECT` source. The other row-evaluation sites still call the kernel batch-of-one, as
 follow-ons: the index-driven streaming scans (an ordered secondary-index, GIN, or GiST feed charges a
 per-row point lookup at pull time, so its window would have to carry those charges to replay),
-streaming joins, `WHERE`/`ON` filters inside blocking scans and joins, aggregate arguments,
-`INSERT … VALUES`, `UPDATE … SET`, `RETURNING`, and index build/maintenance over a host expression
+streaming joins, a join's `ON` condition (its candidate pairs are produced per outer row — by a hash
+probe or an index-nested-loop seek, each charged as it runs — and combined one pair at a time, so no
+run of pairs is in hand), the `WHERE` the columnar lane and the streaming sort's input evaluate
+inside the tree walk (on each record as the walk decodes it into a reused scratch record,
+packed-leaf.md §11 A3 — no rows are in hand, so it would need a read-ahead window inside the walk),
+an aggregate operand under `FILTER` (evaluated only on the rows the filter passes) or on the
+bounded-spill lane (its input is pushed to the fold row by row from a spool, memory.md §6.6), a
+`MERGE` assignment call that reads the target row (a source row's target rows are found by its probe
+inside the matching loop) or sits in a `NOT MATCHED BY SOURCE` clause, `INSERT … VALUES` (whose
+constant arguments now fold, planner.md §3.7), and index build/maintenance over a host expression
 (§8.1). Which rows a kernel is called with, and how often, is host-observable only; it is not part of
 the cross-core contract.
+
+**The call path's floor** ([layout-classes.md §11](layout-classes.md)). A host call costs a fixed
+overhead above a built-in kernel; each core keeps it to: the function reached by its registry
+index (no name lookup), no lock, no allocation per call beyond the argument and result storage a
+batch reuses, and a result bound to its declared type without a lookup (a host value a kernel built
+by name is re-tagged with the declared result type's entry, which costs a comparison, not a
+search). In TypeScript a call that needs no asynchronous step runs without a generator. These are
+per-core properties, invisible to rows, cost and errors; [benchmarks.md §8.2](benchmarks.md)
+measures them.
 
 ### 4.2.2 Host operators — new overloads of the built-in symbols (decided 2026-12-05, not built)
 

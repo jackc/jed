@@ -51,7 +51,8 @@ const (
 // HostKernel computes a host function's result for one row. args holds one value per declared
 // argument, already converted to the declared types. Host functions are strict: when any argument
 // is NULL the result is NULL and the kernel is not called, so args never contains a NULL. A
-// returned error fails the statement.
+// returned error fails the statement. args is valid only during the call: the engine reuses its
+// storage, so the kernel must not keep the slice.
 type HostKernel func(args []Value) (Value, error)
 
 // HostBatchKernel computes a host function's results for a batch of rows in one call. args is
@@ -63,7 +64,9 @@ type HostKernel func(args []Value) (Value, error)
 // To fail, it returns the results of the rows before the failing one together with the error, so
 // the number of results returned is the index of the failing row and the statement fails at the
 // same row a one-row-at-a-time call would. Returning too few or too many results otherwise fails
-// with SQLSTATE 22000. Result i must depend only on row i's arguments.
+// with SQLSTATE 22000. Result i must depend only on row i's arguments. args, its columns and out
+// are valid only during the call: the engine reuses their storage, so the kernel must not keep
+// them.
 type HostBatchKernel func(args [][]Value, out []Value) ([]Value, error)
 
 // HostFunction describes a scalar function written in Go that SQL can call. Create one with
@@ -186,34 +189,90 @@ func (f *hostFuncEntry) batchable() bool {
 	return f.batchKernel != nil && f.volatility != VolatilityVolatile
 }
 
-// callOne calls the kernel for ONE row (args non-NULL, one per parameter) — the batch-of-one path of
-// every site that does not prefetch. A batch kernel is handed a one-row batch and held to the same
-// shape rules as callBatch.
-func (f *hostFuncEntry) callOne(args []Value) (Value, error) {
-	args = f.coerceRow(args)
+// hostCallScratch is the reusable argument and result storage of the batch-of-one host calls made
+// under one evaluation (extensibility.md §4.2.1 "The call path's floor"): a call copies its
+// evaluated arguments in, runs the kernel, and reads its result out, and no engine evaluation runs
+// between the copy and the read — so the calls nested in one another's arguments share it safely
+// (each argument is evaluated, into the caller's own local storage, before the copy). It lives on an
+// evalEnv, never on a plan node, so concurrent statements over one shared plan never share it.
+type hostCallScratch struct {
+	args []Value
+	cols [][]Value
+	out  []Value
+}
+
+// callScratch returns the evaluation's batch-of-one call storage, made on first use.
+func (env *evalEnv) callScratch() *hostCallScratch {
+	if env.hostScratch == nil {
+		env.hostScratch = &hostCallScratch{}
+	}
+	return env.hostScratch
+}
+
+// callOneIn calls the kernel for ONE row (vals non-NULL, one per parameter) — the batch-of-one path
+// of every site that does not prefetch — through sc's reusable storage: vals is copied in, so the
+// caller's slice (often on its stack) never reaches the kernel. A batch kernel is handed a one-row
+// batch and held to the same shape rules as callBatch.
+func (f *hostFuncEntry) callOneIn(sc *hostCallScratch, vals []Value) (Value, error) {
+	sc.args = append(sc.args[:0], vals...)
+	args := f.coerceRow(sc.args)
 	if f.batchKernel == nil {
 		return f.kernel(args)
 	}
-	cols := make([][]Value, len(args))
-	for j, v := range args {
-		cols[j] = []Value{v}
+	if cap(sc.cols) < len(args) {
+		sc.cols = make([][]Value, len(args))
 	}
-	results, err := f.callBatch(cols, 1)
+	cols := sc.cols[:len(args)]
+	for j := range args {
+		cols[j] = args[j : j+1 : j+1]
+	}
+	if sc.out == nil {
+		sc.out = make([]Value, 0, 1)
+	}
+	results, err := f.callBatch(cols, 1, sc.out[:0])
 	if err != nil {
 		return Value{}, err
 	}
 	return results[0], nil
 }
 
-// callBatch runs the kernel over args (column-major, n ≥ 1 rows, no NULLs) and returns the results of
-// the leading rows the kernel answered and, when that is fewer than n, the error of the row after them
-// (every later row was never computed); so err == nil ⇒ len(results) == n. Enforces the ABI shape
-// (§4.2.1, all 22000): a successful return with too few results fails at the first unanswered row; too
-// many results, or an error after answering every row, fails at the first row. Results are NOT
-// type-checked here — the replay does that per row, so a type error surfaces at its own row.
-func (f *hostFuncEntry) callBatch(args [][]Value, n int) ([]Value, error) {
+// checkResult checks a kernel's result against the declared result type (22000 otherwise) and binds
+// a host value to the declared type's entry. A host value a kernel built by name or from its
+// HostType carries a name-only entry; re-tagging it compares interned ids and the name — it looks
+// nothing up and allocates nothing (extensibility.md §4.2.1 "The call path's floor").
+func (f *hostFuncEntry) checkResult(out Value) (Value, error) {
+	if out.kind == ValHost {
+		res := f.result.host
+		if res == nil {
+			return Value{}, f.resultTypeError()
+		}
+		if id := res.internID(); out.num != id {
+			if out.hostType().name != res.name {
+				return Value{}, f.resultTypeError()
+			}
+			out.num = id
+		}
+		return out, nil
+	}
+	if !valueMatchesResult(out, f.result) {
+		return Value{}, f.resultTypeError()
+	}
+	return out, nil
+}
+
+func (f *hostFuncEntry) resultTypeError() error {
+	return newError(DataException, "host function returned a value not matching its declared result type "+f.result.CanonicalName())
+}
+
+// callBatch runs the kernel over args (column-major, n ≥ 1 rows, no NULLs), appending to out (the
+// caller's reusable result storage, passed empty), and returns the results of the leading rows the
+// kernel answered and, when that is fewer than n, the error of the row after them (every later row
+// was never computed); so err == nil ⇒ len(results) == n. Enforces the ABI shape (§4.2.1, all 22000):
+// a successful return with too few results fails at the first unanswered row; too many results, or an
+// error after answering every row, fails at the first row. Results are NOT type-checked here — the
+// replay does that per row, so a type error surfaces at its own row.
+func (f *hostFuncEntry) callBatch(args [][]Value, n int, out []Value) ([]Value, error) {
 	args = f.coerceBatch(args)
-	out := make([]Value, 0, n)
 	var err error
 	if f.batchKernel != nil {
 		out, err = f.batchKernel(args, out)

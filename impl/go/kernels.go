@@ -1746,6 +1746,9 @@ func resolveRowToComposite(s *scope, items []exprNode, ct *compositeType, mode r
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
+			// A host value stores into a field through a registered assignment or implicit cast
+			// (host-types.md §5.2).
+			node, ty, _ = hostAssignToScalar(s, node, ty, target, params)
 			if !assignableTo(ty, target) {
 				return nil, resolvedType{}, positionError(recordCastError(ct.Name,
 					"field "+f.Name+" is of type "+f.Type.CanonicalName()+" but expression is of type "+rtName(ty)),

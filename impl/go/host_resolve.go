@@ -378,6 +378,27 @@ func hostAssignCast(s *scope, node *rExpr, from, to resolvedType) (*rExpr, bool)
 	return hostCastNode(reg, c, node), true
 }
 
+// hostAssignToScalar converts node, a host-typed value stored into a built-in scalar target — a
+// column, a composite field, or a domain over that type — by a registered assignment or implicit
+// cast (host-types.md §5.2). The store then coerces the cast's result to the target's type modifier,
+// as it does any assigned value of that type. ok=false (node and ty unchanged) when ty is not a host
+// type or no such cast is registered: the caller's assignment gate then raises its 42804, as it does
+// for an explicit-only cast.
+func hostAssignToScalar(s *scope, node *rExpr, ty resolvedType, target scalarType, params *paramTypes) (*rExpr, resolvedType, bool) {
+	if ty.kind != rtHost {
+		return node, ty, false
+	}
+	to := resolvedTypeOf(target)
+	cast, ok := hostAssignCast(s, node, ty, to)
+	if !ok {
+		return node, ty, false
+	}
+	if params != nil {
+		params.attemptUnsafe = true
+	}
+	return cast, to, true
+}
+
 // reconcileHostComparison applies a registered implicit cast between the operands of a comparison
 // whose types differ and include a host type (host-types.md §5.2): S → T when only that direction
 // is implicit, T → S when only the reverse is. With neither or both, the operands are returned
@@ -488,61 +509,53 @@ func hostStoreCast(reg *hostRegistry, from, to resolvedType) *hostCastEntry {
 }
 
 // applyHostStoreCasts runs each column's cast function over the materialized source rows, charging
-// the function's declared cost per non-NULL value, as a call would.
+// the function's declared cost per non-NULL value, as a call would. The rows are in hand, so each
+// column's run prefetches in chunks (extensibility.md §4.2.1 "per-value cast loops").
 func applyHostStoreCasts(reg *hostRegistry, casts []hostStoreCastAt, rows [][]Value, m *costMeter) error {
 	for _, c := range casts {
 		hf := reg.function(c.cast.fn)
-		for _, row := range rows {
-			v := row[c.pos]
-			if v.kind == ValNull {
+		run := newHostValueRun(hf)
+		pos := c.pos
+		at := func(k int) Value { return rows[k][pos] }
+		for k, row := range rows {
+			if row[pos].kind == ValNull {
 				continue
 			}
 			m.Charge(hf.cost)
 			if err := m.Checkpoint(); err != nil {
 				return err
 			}
-			out, err := hostCastValue(hf, v)
+			out, err := run.call(k, len(rows), at, m)
 			if err != nil {
 				return err
 			}
-			row[c.pos] = out
+			row[pos] = out
 		}
 	}
 	return nil
 }
 
-// hostCastValue runs the registered cast function hf on one non-NULL value v and checks its result
-// against the declared result type, retagging a host body to that type.
-func hostCastValue(hf *hostFuncEntry, v Value) (Value, error) {
-	out, err := hf.callOne([]Value{v})
-	if err != nil {
-		return Value{}, err
-	}
-	if !valueMatchesResult(out, hf.result) {
-		return Value{}, newError(DataException, "host function returned a value not matching its declared result type "+hf.result.CanonicalName())
-	}
-	if out.kind == ValHost && out.hostType() != hf.result.host {
-		out = hostValueOf(hf.result.host, out.str())
-	}
-	return out, nil
-}
-
 // convertMembershipValues converts the values a membership subquery's body produced to the left
 // operand's type by the implicit cast reconciling them (reconcileHostMembership: e.hostElemFn when
-// e.hostElemMode is hostElemCall), in place. Each non-NULL value charges the cast function's
-// declared cost, which is returned. A node with no conversion returns 0.
+// e.hostElemMode is hostElemCall), in place, prefetching the run in chunks (extensibility.md
+// §4.2.1). Each non-NULL value charges the cast function's declared cost, which is returned. A node
+// with no conversion returns 0.
 func convertMembershipValues(reg *hostRegistry, e *rExpr, vals []Value) (int64, error) {
 	if e.hostElemMode != hostElemCall {
 		return 0, nil
 	}
 	hf := reg.function(e.hostElemFn)
+	run := newHostValueRun(hf)
+	at := func(k int) Value { return vals[k] }
 	var cost int64
 	for i, v := range vals {
 		if v.kind == ValNull {
 			continue
 		}
 		cost += hf.cost
-		out, err := hostCastValue(hf, v)
+		// The summed cost is charged by the caller, so nothing here can abort mid-run: the run is
+		// unmetered.
+		out, err := run.call(i, len(vals), at, nil)
 		if err != nil {
 			return cost, err
 		}
@@ -587,9 +600,13 @@ func (e *rExpr) evalHostArrayCast(v Value, env *evalEnv, m *costMeter) (Value, e
 	src := v.arrayVal()
 	out := make([]Value, len(src.Elements))
 	var hf *hostFuncEntry
+	var run *hostValueRun
 	if e.hostElemMode == hostElemCall {
 		hf = env.exec.session.env.hosts.function(e.hostElemFn)
+		// The elements are in hand: the cast prefetches them in chunks (extensibility.md §4.2.1).
+		run = newHostValueRun(hf)
 	}
+	at := func(k int) Value { return src.Elements[k] }
 	for i, el := range src.Elements {
 		if el.kind == ValNull {
 			out[i] = el
@@ -601,7 +618,7 @@ func (e *rExpr) evalHostArrayCast(v Value, env *evalEnv, m *costMeter) (Value, e
 			if err := m.Checkpoint(); err != nil {
 				return Value{}, err
 			}
-			r, err := hostCastValue(hf, el)
+			r, err := run.call(i, len(src.Elements), at, m)
 			if err != nil {
 				return Value{}, err
 			}

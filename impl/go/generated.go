@@ -219,6 +219,9 @@ func (db *engine) admitGeneratedExpr(table *catTable, ci int) error {
 		if err != nil {
 			return err
 		}
+		// A host value would store through a registered assignment or implicit cast (host-types.md
+		// §5.2) — a host function call, which the narrowing below refuses (0A000).
+		n, r, _ = hostAssignToScalar(s, n, r, sty, nil)
 		node, rt = n, r
 	} else {
 		n, err := resolveContainerAssignTy(s, col.Type, col.Name, ge.Expr, &aggCtx{collecting: false}, pt)

@@ -46,6 +46,9 @@ type hostBatchSlot struct {
 	// return an argument column as its results (an identity map); that is harmless, since a chunk's
 	// results are dead once the next prefetch refills cols.
 	cols [][]Value
+	// out is the result storage handed to the kernel, reused from chunk to chunk (its capacity is the
+	// largest chunk so far, so a well-shaped kernel never grows it).
+	out []Value
 }
 
 // hostBatch holds the prefetched host-function outcomes of one evaluation site (extensibility.md
@@ -237,7 +240,10 @@ rows:
 	slot.results, slot.err = nil, nil
 	slot.valid = n
 	if batchRows > 0 {
-		slot.results, slot.err = hf.callBatch(cols, batchRows)
+		if cap(slot.out) < batchRows {
+			slot.out = make([]Value, 0, n)
+		}
+		slot.results, slot.err = hf.callBatch(cols, batchRows, slot.out[:0])
 	}
 	if slot.err != nil {
 		// The chunk settles through the failing row; a later row starts a new chunk.
@@ -354,4 +360,151 @@ func readAheadCap(meter *costMeter, unit int64, remaining int64, limited bool) i
 		}
 	}
 	return n
+}
+
+// keepSlots drops the slots whose call node keep rejects, returning nil when none is left. nil-safe.
+func (b *hostBatch) keepSlots(keep func(call *rExpr) bool) *hostBatch {
+	if b == nil {
+		return nil
+	}
+	kept := b.slots[:0]
+	for _, slot := range b.slots {
+		if keep(slot.node) {
+			kept = append(kept, slot)
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	b.slots = kept
+	return b
+}
+
+// hostRowWindow is an in-hand site's chunk of evaluation rows built from rows it holds in another
+// shape (extensibility.md §4.2.1): RETURNING's [base | other] rows, MERGE's source rows placed in
+// the [target | source] layout. The batch prefetches from the window, rebuilt (and the batch reset)
+// whenever the site's row leaves it. Owned by one site; never shared.
+type hostRowWindow struct {
+	batch *hostBatch
+	// base is the site row index of rows[0].
+	base int
+	rows []storedRow
+}
+
+// setRow makes site row i (of n) current for the window's batch, rebuilding the window from i
+// (at most hostBatchRows rows, each made by build) when i is outside it, and prefetching as needed.
+// It returns the window's row i.
+func (w *hostRowWindow) setRow(i, n int, build func(k int) storedRow, env *evalEnv, meter *costMeter) storedRow {
+	if i < w.base || i >= w.base+len(w.rows) {
+		w.base = i
+		w.rows = w.rows[:0]
+		for k := i; k < n && k-i < hostBatchRows; k++ {
+			w.rows = append(w.rows, build(k))
+		}
+		w.batch.reset()
+	}
+	w.batch.setRow(i-w.base, w.rows, len(w.rows), env, meter)
+	return w.rows[i-w.base]
+}
+
+// hostValueRun is the prefetch of one registered cast's function over a run of values in hand — a
+// per-value cast loop (extensibility.md §4.2.1): the loop replays its per-value charge, guard and
+// result check unchanged and takes each value's kernel outcome from the run's current chunk. A
+// single-row kernel or a volatile function is never prefetched: each value is then a batch-of-one
+// call. Owned by one loop; never shared.
+type hostValueRun struct {
+	hf *hostFuncEntry
+	// base and valid are the chunk's first value and how many values it settled (all of them, or
+	// through the value the kernel reported failing).
+	base, valid int
+	// member maps each chunk value to its batch row, -1 for a NULL value.
+	member  []int32
+	col     [][]Value
+	out     []Value
+	results []Value
+	err     error
+	sc      hostCallScratch
+}
+
+func newHostValueRun(hf *hostFuncEntry) *hostValueRun {
+	return &hostValueRun{hf: hf}
+}
+
+// call returns the cast function's checked result for value k (non-NULL) of a run of n values, where
+// at(j) reads value j. A metered loop passes its meter, which caps a chunk at the values its headroom
+// could pay the declared cost for, plus the one that trips it; an unmetered loop passes nil.
+func (r *hostValueRun) call(k, n int, at func(int) Value, meter *costMeter) (Value, error) {
+	if !r.hf.batchable() {
+		var one [1]Value
+		one[0] = at(k)
+		out, err := r.hf.callOneIn(&r.sc, one[:])
+		if err != nil {
+			return Value{}, err
+		}
+		return r.hf.checkResult(out)
+	}
+	if k < r.base || k >= r.base+r.valid {
+		r.prefetch(k, n, at, meter)
+	}
+	m := int(r.member[k-r.base])
+	switch {
+	case m < len(r.results):
+		return r.hf.checkResult(r.results[m])
+	case m == len(r.results) && r.err != nil:
+		return Value{}, r.err
+	}
+	// Unreachable for a non-NULL value inside the settled chunk; answer it alone to be safe.
+	out, err := r.hf.callOneIn(&r.sc, []Value{at(k)})
+	if err != nil {
+		return Value{}, err
+	}
+	return r.hf.checkResult(out)
+}
+
+// prefetch calls the kernel once over the non-NULL values of the chunk starting at value start.
+func (r *hostValueRun) prefetch(start, n int, at func(int) Value, meter *costMeter) {
+	size := min(n-start, hostBatchRows)
+	if meter != nil && r.hf.cost > 0 {
+		if headroom, metered := meter.headroom(); metered {
+			if payable := max(headroom, 0) / r.hf.cost; payable < int64(size) {
+				size = int(payable) + 1
+			}
+		}
+	}
+	r.base = start
+	if cap(r.member) < size {
+		r.member = make([]int32, size)
+	}
+	r.member = r.member[:size]
+	if r.col == nil {
+		r.col = make([][]Value, 1)
+	}
+	col := r.col[0][:0]
+	for k := range size {
+		v := at(start + k)
+		if v.kind == ValNull {
+			r.member[k] = -1
+			continue
+		}
+		r.member[k] = int32(len(col))
+		col = append(col, v)
+	}
+	r.col[0] = col
+	r.results, r.err = nil, nil
+	r.valid = size
+	if len(col) == 0 {
+		return
+	}
+	if cap(r.out) < len(col) {
+		r.out = make([]Value, 0, size)
+	}
+	r.results, r.err = r.hf.callBatch(r.col, len(col), r.out[:0])
+	if r.err != nil {
+		for k, m := range r.member {
+			if int(m) == len(r.results) {
+				r.valid = k + 1
+				break
+			}
+		}
+	}
 }

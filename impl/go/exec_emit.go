@@ -983,14 +983,25 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// combined row's filter accrues operator_eval. After a pushdown only the residual remains
 	// (planner.md §3.2); the pushed conjuncts already ran as each relation was read.
 	filter := plan.postJoinFilter()
+	// The combined rows are in hand: the WHERE's host calls prefetch over them (extensibility.md
+	// §4.2.1).
+	var filterBatch *hostBatch
+	if filter != nil {
+		filterBatch = newHostBatch([]*rExpr{filter}, db.session.env.hosts)
+	}
 	var rows []storedRow
-	for _, row := range running {
+	for ri, row := range running {
 		if err := meter.PollStep(); err != nil {
 			return emitter{}, err
 		}
 		keep := true
 		if filter != nil {
+			if filterBatch != nil {
+				filterBatch.setRow(ri, running, len(running), env, meter)
+				env.hostBatch = filterBatch
+			}
 			v, err := filter.evalFilter(row, env, meter)
+			env.hostBatch = nil
 			if err != nil {
 				return emitter{}, err
 			}
@@ -1160,10 +1171,25 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 				}
 			}
 		}
+		// The post-WHERE rows are in hand: the operands of the aggregates without a FILTER (each
+		// evaluated once per row) prefetch their host calls over them, once per grouping set
+		// (extensibility.md §4.2.1).
+		var operandBatch *hostBatch
+		{
+			var operands []*rExpr
+			for i := range plan.aggSpecs {
+				spec := &plan.aggSpecs[i]
+				if spec.filter == nil && spec.hypo == nil && spec.operand != nil {
+					operands = append(operands, spec.operand)
+				}
+			}
+			operandBatch = newHostBatch(operands, db.session.env.hosts)
+		}
 		var groupRows []storedRow
 		for gsi := range plan.groupSets {
 			gset := &plan.groupSets[gsi]
 			index := newKeyMap[int]()
+			operandBatch.reset()
 			var groups []group
 			// An empty grouping set (the () / whole-table grand total) is one pre-created group, so it
 			// emits ONE row even over zero input; a non-empty set over empty input emits nothing.
@@ -1178,7 +1204,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 				groups = append(groups, group{keys: nil, accs: newAccs(), seen: newSeen(), charge: entry})
 				index.set(rowKey{}, 0)
 			}
-			for _, row := range rows {
+			for ri, row := range rows {
 				if err := meter.Step(); err != nil { // enforce the cost ceiling per folded row (CLAUDE.md §13)
 					return emitter{}, err
 				}
@@ -1249,8 +1275,14 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 					}
 					v := NullValue() // COUNT(*) ignores the value
 					if spec.operand != nil {
+						if operandBatch != nil {
+							operandBatch.setRow(ri, rows, len(rows), env, meter)
+							env.hostBatch = operandBatch
+						}
 						var verr error
-						if v, verr = spec.operand.eval(row, env, meter); verr != nil {
+						v, verr = spec.operand.eval(row, env, meter)
+						env.hostBatch = nil
+						if verr != nil {
 							return emitter{}, verr
 						}
 					}

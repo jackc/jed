@@ -415,6 +415,9 @@ func (db *engine) planMerge(m *mergeStmt, table *catTable, mv *mergeView, bindin
 					if err != nil {
 						return nil, err
 					}
+					// A host value stores through a registered assignment or implicit cast
+					// (host-types.md §5.2).
+					node, ty, _ = hostAssignToScalar(s, node, ty, target, ptypes)
 					if !assignableTo(ty, target) {
 						return nil, positionError(assignmentError(fmt.Sprintf(
 							"column %s is of type %s but expression is of type %s",
@@ -772,6 +775,40 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 	affected := map[string]struct{}{}
 	matched := map[string]struct{}{}
 
+	// A WHEN MATCHED … UPDATE SET host call that reads only the source row (and constants or
+	// parameters) prefetches over the source rows, which are in hand (extensibility.md §4.2.1
+	// "in-hand mutation sites"): a chunk is gathered at the first source row whose pair reaches the
+	// clause's assignments, from the source rows placed in the [target | source] evaluation layout.
+	// A call reading the target row stays batch-of-one: a source row's target rows are found by its
+	// probe inside the matching loop, so they are never in hand ahead of it.
+	setWindows := make([]*hostRowWindow, len(plan.clauses))
+	for ci := range plan.clauses {
+		c := &plan.clauses[ci]
+		if c.kind != mergeMatched || c.action != mergeUpdate {
+			continue
+		}
+		sources := make([]*rExpr, len(c.assigns))
+		for i := range c.assigns {
+			sources[i] = c.assigns[i].source
+		}
+		b := newHostBatch(sources, db.session.env.hosts).keepSlots(func(call *rExpr) bool {
+			for _, a := range call.sargs {
+				if a.kind == reColumn && a.index < n {
+					return false
+				}
+			}
+			return true
+		})
+		if b != nil {
+			setWindows[ci] = &hostRowWindow{batch: b}
+		}
+	}
+	placeSource := func(k int) storedRow {
+		r := make(storedRow, n+len(srcRows[k]))
+		copy(r[n:], srcRows[k])
+		return r
+	}
+
 	// actOnTarget plans the action a target row's chosen clause takes (§4): the 21000 check, then an
 	// UPDATE's new row (assignments, NOT NULL over the whole row, carried large values, CHECK, the
 	// re-key) or a DELETE. stored is the row as the scan returned it, before any resolution.
@@ -792,6 +829,10 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 			copy(newRow, row)
 			nullCol := -1
 			assigned := make([]bool, n)
+			if w := setWindows[ci]; w != nil && src >= 0 {
+				w.setRow(src, len(srcRows), placeSource, env, meter)
+				env.hostBatch = w.batch
+			}
 			for _, a := range c.assigns {
 				assigned[a.idx] = true
 				raw, err := a.source.eval(evalRow, env, meter)
@@ -817,6 +858,7 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 				}
 				newRow[a.idx] = checked
 			}
+			env.hostBatch = nil
 			// Recompute generated columns reading a SET target, before NOT NULL
 			// (generated-columns.md §3.2). A recomputed column is written like an assigned one.
 			if c.generated != nil {

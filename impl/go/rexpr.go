@@ -2241,6 +2241,10 @@ type evalEnv struct {
 	// hostBatch is the evaluating site's prefetched host-function outcomes (extensibility.md §4.2.1),
 	// or nil — a host call then invokes its kernel for the current row alone.
 	hostBatch *hostBatch
+	// hostScratch is the reusable storage of the batch-of-one host calls evaluated under this
+	// environment (extensibility.md §4.2.1 "The call path's floor"), made on first use (callScratch).
+	// A copied environment shares it, which is safe: a call holds it only while its kernel runs.
+	hostScratch *hostCallScratch
 }
 
 // rCaseArm is one resolved (condition, result) branch of a reCase node (spec/design/grammar.md

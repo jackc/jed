@@ -46,10 +46,10 @@ func functions() []function {
 				return jed.Value{}, &jed.EngineError{State: jed.InvalidParameterValue, Message: "invalid mask length: " + strconv.Itoa(bits)}
 			}
 			if cidr {
-				return hostValue("cidr", setMasklen(a, bits)), nil
+				return hostValue(cidrType, setMasklen(a, bits)), nil
 			}
 			a.bits = bits
-			return hostValue("inet", a), nil
+			return hostValue(inetType, a), nil
 		})
 	}
 	add("broadcast", []string{"inet"}, "inet", func(args []jed.Value) (jed.Value, error) {
@@ -69,7 +69,7 @@ func functions() []function {
 			}
 			a.ip[k] |= mask
 		}
-		return hostValue("inet", a), nil
+		return hostValue(inetType, a), nil
 	})
 	add("family", []string{"inet"}, "i32", func(args []jed.Value) (jed.Value, error) {
 		if arg(args[0]).family == familyV4 {
@@ -97,7 +97,7 @@ func functions() []function {
 			}
 		}
 		d.bits = a.maxbits()
-		return hostValue("inet", d), nil
+		return hostValue(inetType, d), nil
 	})
 	add("netmask", []string{"inet"}, "inet", func(args []jed.Value) (jed.Value, error) {
 		a := arg(args[0])
@@ -114,14 +114,14 @@ func functions() []function {
 			}
 		}
 		d.bits = a.maxbits()
-		return hostValue("inet", d), nil
+		return hostValue(inetType, d), nil
 	})
 	add("masklen", []string{"inet"}, "i32", func(args []jed.Value) (jed.Value, error) {
 		return jed.IntValue(int64(arg(args[0]).bits)), nil
 	})
 	add("network", []string{"inet"}, "cidr", func(args []jed.Value) (jed.Value, error) {
 		a := arg(args[0])
-		return hostValue("cidr", setMasklen(a, a.bits)), nil
+		return hostValue(cidrType, setMasklen(a, a.bits)), nil
 	})
 	add("inet_merge", []string{"inet", "inet"}, "cidr", func(args []jed.Value) (jed.Value, error) {
 		a, b := arg(args[0]), arg(args[1])
@@ -132,7 +132,7 @@ func functions() []function {
 		if b.bits < n {
 			n = b.bits
 		}
-		return hostValue("cidr", setMasklen(a, bitncommon(a.bytes(), b.bytes(), n))), nil
+		return hostValue(cidrType, setMasklen(a, bitncommon(a.bytes(), b.bytes(), n))), nil
 	})
 	add("inet_same_family", []string{"inet", "inet"}, "bool", func(args []jed.Value) (jed.Value, error) {
 		return jed.BoolValue(arg(args[0]).family == arg(args[1]).family), nil
@@ -141,10 +141,10 @@ func functions() []function {
 	// coercion), since a cidr's body is already a valid inet body.
 	add("cidr", []string{"inet"}, "cidr", func(args []jed.Value) (jed.Value, error) {
 		a := arg(args[0])
-		return hostValue("cidr", setMasklen(a, a.bits)), nil
+		return hostValue(cidrType, setMasklen(a, a.bits)), nil
 	})
 	add("inet", []string{"cidr"}, "inet", func(args []jed.Value) (jed.Value, error) {
-		return jed.HostValue("inet", args[0].HostBody()), nil
+		return inetType.Value(args[0].HostBody()), nil
 	})
 	// The operator functions, over every inet/cidr operand pair so a cidr column is indexable
 	// without a cast.
@@ -200,7 +200,7 @@ func intArg(v jed.Value) int64 {
 	return n
 }
 
-func hostValue(typ string, a addr) jed.Value { return jed.HostValue(typ, a.body()) }
+func hostValue(t *jed.HostType, a addr) jed.Value { return t.Value(a.body()) }
 
 // boolOp wraps a family-checked binary predicate: different families are never related.
 func boolOp(f func(a, b addr) bool) jed.HostKernel {
@@ -240,7 +240,7 @@ func inetpl(a addr, addend int64) (jed.Value, error) {
 	if !((addend == 0 && carry == 0) || (addend == -1 && carry == 1)) {
 		return jed.Value{}, outOfRange()
 	}
-	return hostValue("inet", d), nil
+	return hostValue(inetType, d), nil
 }
 
 // inetmi is network.c's inetmi: the difference of two addresses as an i64.

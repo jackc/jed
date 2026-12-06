@@ -19,13 +19,17 @@ import (
 // ComponentID is the component identity recorded for both types and every function.
 const ComponentID = "jed.example/inet"
 
+// The two types. The kernels build their results from these (HostType.Value), which resolves no
+// type name per value (spec/design/host-types.md §3 "Building a value").
+var (
+	inetType = jed.NewHostType("inet", ComponentID, func(text string) ([]byte, error) { return input(text, false) }, func(body []byte) string { return output(body, false) })
+	cidrType = jed.NewHostType("cidr", ComponentID, func(text string) ([]byte, error) { return input(text, true) }, func(body []byte) string { return output(body, true) })
+)
+
 // Register adds the inet and cidr types, their functions, casts, operators and the inet_ops GiST
 // operator class to b.
 func Register(b *jed.EnvironmentBuilder) error {
-	for _, t := range []*jed.HostType{
-		jed.NewHostType("inet", ComponentID, func(text string) ([]byte, error) { return input(text, false) }, func(body []byte) string { return output(body, false) }),
-		jed.NewHostType("cidr", ComponentID, func(text string) ([]byte, error) { return input(text, true) }, func(body []byte) string { return output(body, true) }),
-	} {
+	for _, t := range []*jed.HostType{inetType, cidrType} {
 		if err := b.RegisterType(t); err != nil {
 			return err
 		}

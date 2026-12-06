@@ -40,13 +40,25 @@ type HostType struct {
 	version     uint32
 	input       HostTypeInput
 	output      HostTypeOutput
+	// valueID is the interned id of the name-only entry a value built by Value carries, resolved
+	// once here so building a value takes no lock and looks nothing up (host-types.md §3 "Building a
+	// value").
+	valueID int64
 }
 
 // NewHostType returns a host type named name (a lowercase SQL identifier) with the given component
 // identity — a stable string naming the implementation, such as "com.example/inet" — and text
 // input and output. Its version starts at 0.
 func NewHostType(name, componentID string, input HostTypeInput, output HostTypeOutput) *HostType {
-	return &HostType{name: name, componentID: componentID, input: input, output: output}
+	return &HostType{name: name, componentID: componentID, input: input, output: output, valueID: nameOnlyHostType(name).internID()}
+}
+
+// Value builds a value of this type with the given canonical body, to return from a host function
+// or bind as a parameter. It builds the same value as [HostValue] with the type's name, but resolves
+// nothing per call, so a kernel that returns many values should build them this way. The body is
+// taken as canonical: it is not run through the type's input.
+func (t *HostType) Value(body []byte) Value {
+	return Value{kind: ValHost, num: t.valueID, ref: string(body)}
 }
 
 // WithVersion sets the type's version (default 0) and returns t. Increase it whenever a change to
