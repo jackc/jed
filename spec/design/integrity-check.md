@@ -358,13 +358,14 @@ no longer evaluates.
 
 A requested check that cannot run on an object is a `Skip`, not a finding and not an error, so the
 rest of the check proceeds. An object takes at most one skip per check: the first reason, in the
-order below, that applies. The first three are decided from the definition and the environment
+order below, that applies. The first four are decided from the definition and the environment
 before any row is read, so an empty table's index still records them. Registered reasons:
 
 | reason | when |
 |---|---|
 | `unparsable_definition` | the object's stored text does not parse in this binary (`XX003`, [unparsable-definitions.md](unparsable-definitions.md)) |
 | `missing_host_function` | an expression names a host function the environment does not register at the component and version the index pinned |
+| `missing_host_type` | a GiST index is over a host type whose operator class the environment does not provide (unregistered, at another component or version, or registered without one), so its entries cannot be derived; its stored interior bounds may be empty and count as covering ([host-types.md §9](host-types.md)) |
 | `missing_loaded_data` | a time zone the object pins, or a collation its entries depend on, is not loaded or is at another version than the catalog pins (`XX002`, [collation.md](collation.md)); for an index of any kind the collations are a bare key column's, an expression key's derived collation, and those of every column an expression key or the predicate references |
 | `table_unreadable` | the table's tree left rows unread, so its indexes' agreement and its constraints are not checked (§5.2) |
 | `index_unreadable` | the index's walk reported a finding, so its agreement, its uniqueness, and the foreign keys that reference through it are not checked (§5.2) |

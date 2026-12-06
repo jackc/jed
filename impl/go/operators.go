@@ -8986,3 +8986,7 @@ var argCoercions = []argCoercionDesc{
 	{From: "decimal_literal", To: "f64", Cost: 4},
 	{From: "decimal_literal", To: "f32", Cost: 5},
 }
+
+// overloadableOperators are the binary operator symbols a host may overload (catalog.toml
+// overloadable_operators).
+var overloadableOperators = []string{"+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "<<=", ">>=", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"}

@@ -139,4 +139,15 @@ func TestHostInetGoldenRead(t *testing.T) {
 			t.Errorf("%s\n got: %s\nwant: %s", c.sql, got, c.want)
 		}
 	}
+	// Under the extension the golden checks clean at every level, its GiST and expression indexes
+	// included (nothing skipped).
+	for _, level := range []jed.IntegrityLevel{jed.IntegrityQuick, jed.IntegrityFull} {
+		report, err := db.IntegrityCheck(context.Background(), "main", jed.IntegrityCheckOptions{Level: level, MaxFindings: jed.Unlimited, Constraints: level == jed.IntegrityFull})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !report.OK() || len(report.Skipped) > 0 {
+			t.Errorf("level %d: %+v skipped %+v", level, report.Findings, report.Skipped)
+		}
+	}
 }

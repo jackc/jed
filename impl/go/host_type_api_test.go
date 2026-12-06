@@ -1,0 +1,208 @@
+package jed_test
+
+// The host-type registration surface and the host-value seams the corpus cannot reach
+// (spec/design/host-types.md §2–§7, CLAUDE.md §7): registration errors, parameter binding, the
+// checked kernel result, the version-mismatch verdict and the GiST bound size limit.
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	jed "github.com/jackc/jed/impl/go"
+)
+
+// blob is a toy host type: its body is its text, its GiST leaf key the whole body.
+func blobType(version uint32) *jed.HostType {
+	return jed.NewHostType("blob", "test/blob", func(s string) ([]byte, error) {
+		if strings.HasPrefix(s, "!") {
+			return nil, &jed.EngineError{State: jed.InvalidTextRepresentation, Message: "bad blob"}
+		}
+		return []byte(s), nil
+	}, func(b []byte) string { return string(b) }).WithVersion(version)
+}
+
+func stateOf(err error) string {
+	var ee *jed.EngineError
+	if errors.As(err, &ee) {
+		return ee.State.Code()
+	}
+	if err == nil {
+		return ""
+	}
+	return "?" + err.Error()
+}
+
+func TestHostTypeRegistrationErrors(t *testing.T) {
+	b := jed.NewEnvironmentBuilder()
+	in := func(string) ([]byte, error) { return nil, nil }
+	out := func([]byte) string { return "" }
+	for _, c := range []struct {
+		t    *jed.HostType
+		want string
+	}{
+		{jed.NewHostType("Blob", "c", in, out), "42602"},
+		{jed.NewHostType("9x", "c", in, out), "42602"},
+		{jed.NewHostType("text", "c", in, out), "42710"},
+		{jed.NewHostType("int4", "c", in, out), "42710"},
+		{jed.NewHostType("record", "c", in, out), "42710"},
+		{jed.NewHostType("ok", "", in, out), "22023"},
+		{jed.NewHostType("ok", "c", nil, out), "22023"},
+	} {
+		if got := stateOf(b.RegisterType(c.t)); got != c.want {
+			t.Errorf("RegisterType(%v): got %s, want %s", c.t, got, c.want)
+		}
+	}
+	if err := b.RegisterType(blobType(0)); err != nil {
+		t.Fatal(err)
+	}
+	if got := stateOf(b.RegisterType(blobType(0))); got != "42710" {
+		t.Errorf("duplicate type: got %s", got)
+	}
+	ident := func(a []jed.Value) (jed.Value, error) { return a[0], nil }
+	both := func(a []jed.Value) (jed.Value, error) { return jed.BoolValue(true), nil }
+	for _, f := range []*jed.HostFunction{
+		jed.NewHostFunction("blob_text", []string{"blob"}, "text", func(a []jed.Value) (jed.Value, error) { return jed.TextValue(string(a[0].HostBody())), nil }),
+		jed.NewHostFunction("blob_id", []string{"blob"}, "blob", ident),
+		jed.NewHostFunction("blob_has", []string{"blob", "blob"}, "bool", both),
+		jed.NewHostFunction("blob_bad", []string{"blob"}, "blob", func(a []jed.Value) (jed.Value, error) { return jed.TextValue("x"), nil }),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		src, dst, fn string
+		want         string
+	}{
+		{"nope", "text", "blob_text", "42704"},
+		{"i32", "text", "blob_text", "0A000"},
+		{"blob", "blob", "blob_id", "42P17"},
+		{"blob", "text", "missing", "42883"},
+		{"blob", "text", "blob_text", ""},
+		{"blob", "text", "blob_text", "42710"},
+	} {
+		if got := stateOf(b.RegisterCast(c.src, c.dst, c.fn, jed.CastExplicit)); got != c.want {
+			t.Errorf("RegisterCast(%s, %s, %s): got %s, want %s", c.src, c.dst, c.fn, got, c.want)
+		}
+	}
+	for _, c := range []struct {
+		sym, fn, l, r string
+		want          string
+	}{
+		{"&", "blob_has", "blob", "blob", "42601"},
+		{"=", "blob_has", "blob", "blob", "0A000"},
+		{"~", "blob_has", "blob", "blob", "0A000"},
+		{"@>", "blob_has", "blob", "nope", "42704"},
+		{"@>", "missing", "blob", "blob", "42883"},
+		{"@>", "blob_has", "blob", "blob", ""},
+		{"@>", "blob_has", "blob", "blob", "42723"},
+	} {
+		if got := stateOf(b.RegisterOperator(c.sym, c.fn, c.l, c.r)); got != c.want {
+			t.Errorf("RegisterOperator(%s, %s, %s, %s): got %s, want %s", c.sym, c.fn, c.l, c.r, got, c.want)
+		}
+	}
+	union := func(a, b []byte) []byte { return a }
+	cons := func([]byte, string, jed.Value) bool { return true }
+	for _, c := range []struct {
+		typ  string
+		op   *jed.HostGistOpclass
+		want string
+	}{
+		{"nope", &jed.HostGistOpclass{Name: "x", Union: union, Consistent: cons}, "42704"},
+		{"blob", &jed.HostGistOpclass{Name: "", Union: union, Consistent: cons}, "42602"},
+		{"blob", &jed.HostGistOpclass{Name: "x", Consistent: cons}, "22023"},
+		{"blob", &jed.HostGistOpclass{Name: "x", Union: union, Consistent: cons, Operators: []jed.HostGistOperator{{Symbol: "&&", Right: "blob"}}}, "42883"},
+		{"blob", &jed.HostGistOpclass{Name: "blob_ops", Union: union, Consistent: cons, Operators: []jed.HostGistOperator{{Symbol: "@>", Right: "blob"}}}, ""},
+		{"blob", &jed.HostGistOpclass{Name: "y", Union: union, Consistent: cons}, "42710"},
+	} {
+		if got := stateOf(b.RegisterGistOpclass(c.typ, c.op)); got != c.want {
+			t.Errorf("RegisterGistOpclass(%s, %+v): got %s, want %s", c.typ, c.op.Name, got, c.want)
+		}
+	}
+
+	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: b.Build()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	exec := func(sql string, args ...any) error {
+		rows, err := db.Query(ctx, sql, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+		}
+		rows.Close()
+		return rows.Err()
+	}
+	if err := exec("CREATE TABLE t (id i32 PRIMARY KEY, v blob)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec("CREATE INDEX t_v ON t USING gist (v)"); err != nil {
+		t.Fatal(err)
+	}
+	// Parameters: a host value of the type, or text through the input; another type is 22000.
+	for _, c := range []struct {
+		arg  any
+		want string
+	}{
+		{jed.HostValue("blob", []byte("a")), ""},
+		{"b", ""},
+		{"!b", "22P02"},
+		{jed.HostValue("other", []byte("c")), "22000"},
+	} {
+		if got := stateOf(exec("INSERT INTO t VALUES ((SELECT count(*) FROM t)::i32 + 1, $1)", c.arg)); got != c.want {
+			t.Errorf("bind %v: got %s, want %s", c.arg, got, c.want)
+		}
+	}
+	// A kernel result of another type is 22000 (the checked-result rule).
+	if got := stateOf(exec("SELECT blob_bad(v) FROM t")); got != "22000" {
+		t.Errorf("blob_bad: got %s", got)
+	}
+	// A leaf bound over 1024 bytes is 54000 at the write.
+	if got := stateOf(exec("INSERT INTO t VALUES (99, $1)", strings.Repeat("x", 1025))); got != "54000" {
+		t.Errorf("long bound: got %s", got)
+	}
+	if got := stateOf(exec("INSERT INTO t VALUES (99, $1)", strings.Repeat("x", 1024))); got != "" {
+		t.Errorf("1024-byte bound: got %s", got)
+	}
+}
+
+// TestHostTypeVersionMismatch: a file reopened with a different version of a host type is XX002 for
+// the column, naming both identities (host-types.md §9).
+func TestHostTypeVersionMismatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v.jed")
+	env := func(v uint32) *jed.Environment {
+		b := jed.NewEnvironmentBuilder()
+		if err := b.RegisterType(blobType(v)); err != nil {
+			t.Fatal(err)
+		}
+		return b.Build()
+	}
+	db, err := jed.Create(path, jed.CreateOptions{Open: jed.OpenOptions{Environment: env(1)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{"CREATE TABLE t (id i32 PRIMARY KEY, v blob)", "INSERT INTO t VALUES (1, 'a')"} {
+		rows, err := db.Query(context.Background(), sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows.Close()
+	}
+	db.Close()
+	db, err = jed.Open(path, jed.OpenOptions{Environment: env(2)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Query(context.Background(), "SELECT v FROM t")
+	var ee *jed.EngineError
+	if !errors.As(err, &ee) || ee.State.Code() != "XX002" || !strings.Contains(ee.Message, `component "test/blob" version 1, but component "test/blob" version 2 is registered`) {
+		t.Fatalf("got %v", err)
+	}
+}

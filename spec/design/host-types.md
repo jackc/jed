@@ -69,7 +69,7 @@ Optionally, a **GiST opclass** (§7).
 
 | | Go | Rust | TS |
 |---|---|---|---|
-| type | `NewHostType(name, componentID, input, output)` → `*HostType`; `.WithVersion(v)`, `.WithGistOpclass(op)` | `HostType::new(name, component_id, input, output)`; `.with_version(v)`, `.with_gist_opclass(op)` | `{ name, componentId, version?, input, output, gist? }` |
+| type | `NewHostType(name, componentID, input, output)` → `*HostType`; `.WithVersion(v)` | `HostType::new(name, component_id, input, output)`; `.with_version(v)` | `{ name, componentId, version?, input, output }` |
 | input | `func(text string) ([]byte, error)` | `Fn(&str) -> Result<Vec<u8>>` | `(text: string) => Uint8Array` (throw to fail) |
 | output | `func(body []byte) string` | `Fn(&[u8]) -> String` | `(body: Uint8Array) => string` |
 | register | `EnvironmentBuilder.RegisterType(t)` | `EnvironmentBuilder::register_type(t)` | `EnvironmentBuilder.registerType(t)` |
@@ -224,9 +224,19 @@ is registered, at a cost of **10** per such argument (above every built-in band,
 conversion is always preferred). The argument is converted by the cast function before the kernel
 runs, on the row and batch paths alike. A tie is `42725`.
 
+An **unknown** operand — a bare string literal, `NULL` or an untyped `$N` — of a host operator first
+assumes the other operand's type, PostgreSQL's rule: when `(T, T)` is registered for the other
+operand's type `T`, it is chosen outright (so `addr <<= '10.0.0.0/8'` is `inet <<= inet` although
+`(inet, cidr)` is registered too). Otherwise every registration whose slot the literal can fill is a
+candidate, and more than one is `42725`. Host types have no type category, so PostgreSQL's
+preferred-type tie-break does not exist: `abbrev('10.0.0.0/8')` (both `abbrev(inet)` and
+`abbrev(cidr)` match) is `42725` where PostgreSQL picks `inet` — a deliberate divergence, pinned in
+`suites/types/host_inet_jed.test`.
+
 ## 7. Host GiST operator classes
 
-A host type may carry one GiST operator class. It is the default opclass for (type, `gist`):
+A host type may carry one GiST operator class, registered after its operators. It is the default
+opclass for (type, `gist`):
 
 ```
 gist_opclass {
@@ -241,6 +251,7 @@ gist_opclass {
 | | Go | Rust | TS |
 |---|---|---|---|
 | opclass | `HostGistOpclass{Name, Operators, LeafKey, Union, Consistent}` | `HostGistOpclass { name, operators, leaf_key, union, consistent }` | `{ name, operators, leafKey?, union, consistent }` |
+| register | `EnvironmentBuilder.RegisterGistOpclass(typeName, op)` | `register_gist_opclass(type_name, op)` | `registerGistOpclass(typeName, op)` |
 
 - **`consistent(bound, symbol, query)`** answers *could a row whose value lies under `bound`
   satisfy `value SYMBOL query`?* It is called on interior bounds (descend iff true) and on leaf
@@ -256,15 +267,17 @@ gist_opclass {
   ([gist.md §3/§4.1](gist.md)), both computed through the host `union`. So the tree's shape — and
   its pages — is a pure function of the leaf set and the host routines, and is cross-core identical
   when they are.
-- **Registration errors:** an operator `(symbol, type, right)` that is not a registered host
-  operator is `42883`; an empty name is `42602`.
+- **Registration errors:** an unknown type is `42704`; a type that already has an opclass `42710`;
+  an empty name `42602`; a missing `union` or `consistent` `22023`; an operator `(symbol, type,
+  right)` that is not a registered host operator `42883`.
 
 ### 7.1 Bound bytes
 
 A host component bound is `u16 len ‖ bytes` — self-delimiting, so it composes in a multi-column
-bound ([gist.md §5.2](gist.md)) like any component. A bound longer than 1024 bytes is `54000`
-*index row size exceeds maximum for index* at the write that produces it (the page must hold a
-node of `GIST_FANOUT` entries).
+bound ([gist.md §5.2](gist.md)) like any component. A row whose leaf bound is longer than 1024 bytes is
+`54000` *index row size N exceeds maximum 1024 for index* at the write (the page must hold a node of
+`GIST_FANOUT` entries). A `union` must return a bound no longer than the longer of its inputs — the
+host's obligation, which inet_ops meets (a union is a common prefix).
 
 ### 7.2 Reads
 
@@ -325,9 +338,14 @@ differs, is **unavailable** for that handle. The database opens; the verdict is 
 - A statement that **references a column** whose type is or contains an unavailable host type
   (`SELECT *` included) is `XX002` *type "inet" is not available: …* naming the reason (not
   registered / registered with a different component or version).
-- A **write** to a table with such a column (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`) is
-  `XX002`, as is `CREATE INDEX` on it, `ALTER TABLE` other than `DROP COLUMN` of the column, and
-  `REINDEX`.
+- A **write** to a table with such a column (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) is `XX002`, as
+  are `CREATE INDEX` on the table, `REINDEX` of it, and every `ALTER TABLE` of it except one whose
+  every action is `DROP COLUMN` of an unavailable column.
+- A **commit** that rewrites the file's GiST trees (any commit) keeps such an index's leaves and
+  writes its interior bounds empty, since `union` is unknown. The index stays unused while the type
+  is unavailable; the integrity check skips its agreement with reason `missing_host_type`
+  ([integrity-check.md](integrity-check.md)) and treats an empty interior bound as covering. A
+  later handle with the type registered rebuilds the resident tree from the leaves.
 - Statements that touch neither — other tables, `SELECT count(*)`, other columns by name — work.
 - `DROP TABLE` and `ALTER TABLE … DROP COLUMN` of the unavailable column work.
 - A GiST index over the column is not loaded into a resident tree (its routines are unknown) and is

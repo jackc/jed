@@ -60,6 +60,12 @@ func TestReopenVerdict(t *testing.T) {
 	expect(db, "SELECT addr FROM hosts", unavailable)
 	expect(db, "INSERT INTO hosts (id, addr) VALUES (9, NULL)", unavailable)
 	expect(db, "DELETE FROM hosts", unavailable)
+	expect(db, "UPDATE hosts SET note = 'z'", unavailable)
+	expect(db, "CREATE INDEX hosts_note ON hosts (note)", unavailable)
+	expect(db, "ALTER TABLE hosts ADD COLUMN extra i32", unavailable)
+	expect(db, "ALTER TABLE hosts RENAME TO h2", unavailable)
+	expect(db, "REINDEX TABLE hosts", unavailable)
+	expect(db, "SELECT * FROM (SELECT id FROM hosts) s ORDER BY id", "1; 2; 3")
 	expect(db, "SELECT count(*) FROM other", "2")
 	// A commit while the opclass is unknown rewrites the GiST tree from its unchanged leaves.
 	expect(db, "INSERT INTO other VALUES (3)", "")
@@ -88,6 +94,12 @@ func TestReopenVerdict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Dropping the unavailable columns is the one ALTER TABLE allowed; with them gone the table is
+	// ordinary again.
+	expect(db, "ALTER TABLE hosts DROP COLUMN note, DROP COLUMN addr", `ERROR XX002: type "inet" is not available: it is not registered`)
+	expect(db, "ALTER TABLE hosts DROP COLUMN addr, DROP COLUMN net, DROP COLUMN tags", "")
+	expect(db, "INSERT INTO hosts VALUES (9, 'n')", "")
+	expect(db, "SELECT * FROM hosts ORDER BY id", "1|a; 2|b; 3|c; 4|d; 9|n")
 	expect(db, "DROP TABLE hosts", "")
 	expect(db, "SELECT count(*) FROM other", "3")
 	checkIntegrity(t, db)

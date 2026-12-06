@@ -8694,3 +8694,6 @@ export const ARG_COERCIONS: readonly ArgCoercionDesc[] = [
   { from: "decimal_literal", to: "f64", cost: 4 },
   { from: "decimal_literal", to: "f32", cost: 5 },
 ];
+
+// The binary operator symbols a host may overload (catalog.toml overloadable_operators).
+export const OVERLOADABLE_OPERATORS: readonly string[] = ["+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "<<=", ">>=", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"];

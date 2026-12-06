@@ -8988,3 +8988,6 @@ pub const ARG_COERCIONS: &[ArgCoercionDesc] = &[
     ArgCoercionDesc { from: "decimal_literal", to: "f64", cost: 4 },
     ArgCoercionDesc { from: "decimal_literal", to: "f32", cost: 5 },
 ];
+
+/// The binary operator symbols a host may overload (catalog.toml `overloadable_operators`).
+pub const OVERLOADABLE_OPERATORS: &[&str] = &["+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "<<=", ">>=", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"];

@@ -197,13 +197,8 @@ func isOperatorMismatch(err error) bool {
 }
 
 // overloadableSymbols is the set of binary symbols a host may overload (extensibility.md §4.2.2,
-// host-types.md §6.1), checked against catalog.toml's overloadable_operators.
-var overloadableSymbols = []string{
-	"+", "-", "*", "/", "%",
-	"||", "@>", "<@", "&&",
-	"<<", ">>", "&<", "&>", "-|-", "<<=", ">>=",
-	"->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@",
-}
+// host-types.md §6.1): catalog.toml's overloadable_operators.
+var overloadableSymbols = overloadableOperators
 
 // lexedBinarySymbols is every binary operator symbol jed lexes (the comparisons and regex operators
 // included), for RegisterOperator's 42601-vs-0A000 split.

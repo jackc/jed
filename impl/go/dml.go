@@ -383,7 +383,11 @@ func gistEntries(columns []catColumn, cols []int, storageKey []byte, row storedR
 				return nil, missingGistErr(col.Type.Host)
 			}
 			ops[i] = gistOpclass{host: g}
-			bound[i] = gistBound{host: g, hb: g.leafBound(v.str())}
+			hb := g.leafBound(v.str())
+			if len(hb) > maxHostGistBound {
+				return nil, newError(ProgramLimitExceeded, fmt.Sprintf("index row size %d exceeds maximum %d for index", len(hb), maxHostGistBound))
+			}
+			bound[i] = gistBound{host: g, hb: hb}
 			continue
 		}
 		if rt, ok := col.Type.RangeElement(); ok {

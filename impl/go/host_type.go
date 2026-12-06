@@ -818,6 +818,37 @@ func (s *snapshot) unavailableHostColumn(t *catTable) error {
 	return nil
 }
 
+// alterHostGate is the XX002 of an ALTER TABLE on a table with a column of an unavailable host type
+// (host-types.md §9), or nil: the one ALTER allowed there drops such columns and nothing else.
+func (s *snapshot) alterHostGate(t *catTable, at *alterTable) error {
+	err := s.unavailableHostColumn(t)
+	if err == nil {
+		return nil
+	}
+	if at.RenameTable != "" || at.RenameColumn != nil || at.RenameConstraint != nil || len(at.Actions) == 0 {
+		return err
+	}
+	for _, a := range at.Actions {
+		if a.DropColumn == nil {
+			return err
+		}
+		dropsUnavailable := false
+		for _, c := range t.Columns {
+			if c.Name == a.DropColumn.Name && c.Type.unavailableHost(s.compositeType) != nil {
+				dropsUnavailable = true
+			}
+		}
+		if !dropsUnavailable {
+			return err
+		}
+	}
+	return nil
+}
+
+// maxHostGistBound is the longest host GiST bound a row may produce (host-types.md §7.1): a node of
+// GIST_FANOUT entries must fit a page.
+const maxHostGistBound = 1024
+
 // leafBound is a row's GiST bound: LeafKey of its body, or the body itself when LeafKey is nil.
 func (g *hostGistEntry) leafBound(body string) []byte {
 	if g.leafKey == nil {

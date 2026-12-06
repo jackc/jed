@@ -106,6 +106,15 @@ def arg_coercions
 end
 
 # The two trap-classification fields of an operator row (functions.md §15): absent traps ⇒ true.
+# The binary operator symbols a host may overload (extensibility.md §4.2.2, host-types.md §6.1), in
+# catalog order.
+def overloadable_operators
+  syms = TomlRB.load_file(CATALOG)["overloadable_operators"] || []
+  fail!("#{CATALOG}: overloadable_operators is empty") if syms.empty?
+  fail!("#{CATALOG}: overloadable_operators has a duplicate") if syms.uniq.length != syms.length
+  syms
+end
+
 def op_traps(op) = op.fetch("traps", true)
 def op_preserves_equality(op) = op_traps(op) ? false : op.fetch("preserves_equality")
 
@@ -347,6 +356,9 @@ def rust_file(ops, aggs, srfs, wins)
     pub const ARG_COERCIONS: &[ArgCoercionDesc] = &[
     #{arg_coercions.map { |f, t, c| "    ArgCoercionDesc { from: #{rust_str(f)}, to: #{rust_str(t)}, cost: #{c} }," }.join("\n")}
     ];
+
+    /// The binary operator symbols a host may overload (catalog.toml `overloadable_operators`).
+    pub const OVERLOADABLE_OPERATORS: &[&str] = #{rust_slice(overloadable_operators)};
   RS
 end
 
@@ -615,6 +627,10 @@ def go_file(ops, aggs, srfs, wins)
     var argCoercions = []argCoercionDesc{
     #{arg_coercions.map { |f, t, c| "\t{From: #{go_str(f)}, To: #{go_str(t)}, Cost: #{c}}," }.join("\n")}
     }
+
+    // overloadableOperators are the binary operator symbols a host may overload (catalog.toml
+    // overloadable_operators).
+    var overloadableOperators = #{go_slice(overloadable_operators)}
   GO
 end
 
@@ -873,6 +889,9 @@ def ts_file(ops, aggs, srfs, wins)
     export const ARG_COERCIONS: readonly ArgCoercionDesc[] = [
     #{arg_coercions.map { |f, t, c| "  { from: #{ts_str(f)}, to: #{ts_str(t)}, cost: #{c} }," }.join("\n")}
     ];
+
+    // The binary operator symbols a host may overload (catalog.toml overloadable_operators).
+    export const OVERLOADABLE_OPERATORS: readonly string[] = #{ts_arr(overloadable_operators)};
   TS
 end
 

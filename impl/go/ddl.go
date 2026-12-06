@@ -2339,6 +2339,9 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 		}
 		return outcome{}, newError(UndefinedTable, "table does not exist: "+at.Name)
 	}
+	if err := db.readSnap().alterHostGate(original, at); err != nil {
+		return outcome{}, err
+	}
 	oldKey := original.Name
 	table := *original
 	table.Columns = append([]catColumn(nil), original.Columns...)
@@ -4564,6 +4567,10 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 	if err := db.ensureCollationsWritable(columns); err != nil {
 		return outcome{}, err
 	}
+	// An index on a table with a column of an unavailable host type is XX002 (host-types.md §9).
+	if err := db.readSnap().unavailableHostColumn(table); err != nil {
+		return outcome{}, err
+	}
 	// Resolve the access method (spec/design/gin.md §3): the default / "btree" is the ordered
 	// B-tree, "gin" a GIN inverted index; an unknown method is 42704. Resolved here (not in the
 	// parser) so the error is the resolve-time undefined_object, after the table-exists check.
@@ -4833,6 +4840,9 @@ func (db *engine) executeReindex(rx *reindexStmt) (outcome, error) {
 		table, ok := db.snapForScope(scope).table(tg.tableKey)
 		if !ok {
 			panic("a REINDEX target table resolved above")
+		}
+		if err := db.readSnap().unavailableHostColumn(table); err != nil {
+			return outcome{}, err
 		}
 		if err := db.ensureCollationsWritable(table.Columns); err != nil {
 			return outcome{}, err

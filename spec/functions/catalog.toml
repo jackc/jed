@@ -12,6 +12,17 @@
 
 schema_version = 2
 
+# The binary operator symbols a HOST may overload with a host function over typed operands
+# (extensibility.md §4.2.2, host-types.md §6.1). Every one is a binary operator jed lexes; the
+# comparisons, the regex operators and the keyword forms are deliberately absent (their meaning is
+# fixed). Codegen'd per core (OVERLOADABLE_OPERATORS).
+overloadable_operators = [
+  "+", "-", "*", "/", "%",
+  "||", "@>", "<@", "&&",
+  "<<", ">>", "&<", "&>", "-|-", "<<=", ">>=",
+  "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@",
+]
+
 # field doc -------------------------------------------------------------------
 # name            internal identity; the codegen handle and AST node name (eq/lt/
 #                 gt/le/ge, is_distinct_from/is_not_distinct_from, add/sub/mul/div/
