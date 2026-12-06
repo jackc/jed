@@ -47,6 +47,9 @@ export type Volatility = "immutable" | "stable" | "volatile";
 
 // A host scalar-function kernel: maps evaluated argument values to a result value, or throws an
 // EngineError. STRICT — never invoked with a NULL argument (the engine short-circuits NULL→NULL).
+// `args` is valid only during the call: the engine reuses its storage, so the kernel must not keep
+// the array. A host-typed result is built with hostValue (by name); the engine binds it to the
+// declared result type in place (host-types.md §3).
 export type HostKernel = (args: Value[]) => Value;
 
 // A host BATCH kernel (extensibility.md §4.2.1) — the column-in → column-out ABI every host function
@@ -55,13 +58,39 @@ export type HostKernel = (args: Value[]) => Value;
 // kernel pushes one result per row, in row order, to `out` (handed in empty). On a throw, out.length
 // is the index of the failing row — the rows before it succeeded — so a batch raises for the same row
 // a single-row call would. Must be the row-wise map of a scalar function: result i depends only on
-// row i's arguments. A zero-argument kernel (no columns) is always handed exactly one row.
+// row i's arguments. A zero-argument kernel (no columns) is always handed exactly one row. `args`, its
+// columns and `out` are valid only during the call: the engine reuses their storage, so the kernel
+// must not keep them.
 export type HostBatchKernel = (args: Value[][], out: Value[]) => void;
 
-// One row's outcome of a batch call (HostFuncEntry.callBatch): a returned result, or the error the
-// kernel raised for that row. A row after a reported error has no outcome (undefined — never
-// computed).
-export type HostOutcome = { value: Value } | { error: unknown };
+// The error a batch call (HostFuncEntry.callBatch) ended with, for the row after the ones it answered.
+// Boxed so a thrown undefined is still an error.
+export type HostBatchFailure = { error: unknown };
+
+// HostCallFrame is the reusable storage of one batch-of-one host call (extensibility.md §4.2.1 "The
+// call path's floor"): the arguments, a batch kernel's one-row columns, and its result buffer. A call
+// takes a frame from its function's free list (HostFuncEntry.takeFrame), fills args, and the kernel
+// call returns it — so a call allocates nothing once its function has a free frame. A call nested in
+// another's arguments, or one held across an asynchronous argument, simply holds a different frame;
+// a frame dropped by a throw is garbage, never reused. Frames hang off the function entry, never a
+// plan node: JavaScript runs one evaluation at a time, and a frame is out of the free list for as long
+// as a call holds it.
+export class HostCallFrame {
+  readonly args: Value[];
+  readonly cols: Value[][];
+  readonly out: Value[] = [];
+
+  constructor(arity: number) {
+    this.args = new Array<Value>(arity);
+    this.cols = [];
+    for (let i = 0; i < arity; i++) this.cols.push(new Array<Value>(1));
+  }
+}
+
+// Whether coerceArg converts a value of a built-in declared type t.
+function coercesValue(t: ScalarType, v: Value): boolean {
+  return (t === "decimal" && v.kind === "int") || (t === "f64" && v.kind === "f32");
+}
 
 // The spec a host passes to EnvironmentBuilder.registerFunction. `argTypes`/`result` are canonical
 // ScalarType names ("i64", "text", …) or the names of registered host types (host-types.md §2). Optional fields default to safe values (Volatile, not
@@ -111,6 +140,10 @@ export class HostFuncEntry {
   private readonly kernel: HostKernel | null;
   private readonly batchKernel: HostBatchKernel | null;
   private readonly spec: HostFunctionSpec;
+  // Whether any declared argument type may need coerceArg (a host, decimal or f64 parameter).
+  private readonly coerces: boolean;
+  // The free batch-of-one call frames (HostCallFrame).
+  private readonly frames: HostCallFrame[] = [];
 
   // withSigs is this entry with its signature types re-pointed (freezing / thawing a registry's host
   // type entries).
@@ -146,6 +179,7 @@ export class HostFuncEntry {
     this.semanticVersion = spec.semanticVersion ?? 0;
     this.kernel = kernel;
     this.batchKernel = batchKernel;
+    this.coerces = argTypes.some((t) => sigIsHost(t) || t === "decimal" || t === "f64");
   }
 
   // Whether the executor may prefetch this function's results in a batch ahead of the row-at-a-time
@@ -156,29 +190,67 @@ export class HostFuncEntry {
     return this.batchKernel !== null && this.volatility !== "volatile";
   }
 
-  // Call the kernel for ONE row (`args` non-NULL, one per parameter) — the batch-of-one path of every
-  // site that does not prefetch. A single-row kernel's throw propagates unchanged; a batch kernel is
-  // handed a one-row batch and held to the same shape rules as callBatch.
-  callOne(args: Value[]): Value {
-    args = args.map((v, i) => this.coerceArg(i, v));
-    if (this.kernel !== null) return this.kernel(args);
-    const outcome = this.callBatch(
-      args.map((v) => [v]),
-      1,
-    )[0]!;
-    if ("error" in outcome) throw outcome.error;
-    return outcome.value;
+  // takeFrame hands out reusable storage for one batch-of-one call (HostCallFrame): a free frame of
+  // this function's, or a new one when every frame is in use (a call of this function nested in
+  // another's arguments, or one held across an asynchronous argument).
+  takeFrame(): HostCallFrame {
+    return this.frames.pop() ?? new HostCallFrame(this.argTypes.length);
   }
 
-  // Run the kernel over `args` (column-major, n ≥ 1 rows, no NULLs) and return one outcome per row:
-  // {value} for a returned result, {error} for the row the kernel reported failing, and undefined for
-  // every row after it (never computed). Enforces the ABI shape (§4.2.1, all 22000): a normal return
-  // with too few results fails at the first unanswered row; too many results, or a throw after
-  // answering every row, fails at the first row. Results are NOT type-checked here — the replay does
-  // that per row, so a type error surfaces at its own row.
-  callBatch(args: Value[][], n: number): (HostOutcome | undefined)[] {
-    if (this.needsCoercion(args)) args = args.map((col, i) => col.map((v) => this.coerceArg(i, v)));
-    const out: Value[] = [];
+  // releaseFrame returns a frame whose call ended without reaching the kernel (a NULL argument).
+  releaseFrame(frame: HostCallFrame): void {
+    this.frames.push(frame);
+  }
+
+  // callFrame calls the kernel for ONE row — the batch-of-one path of every site that does not
+  // prefetch — whose arguments (non-NULL, one per parameter) fill frame.args, and returns the frame
+  // to the free list. A single-row kernel's throw propagates unchanged (the frame is then dropped); a
+  // batch kernel is handed a one-row batch built in the frame and held to the same shape rules as
+  // callBatch.
+  callFrame(frame: HostCallFrame): Value {
+    const args = frame.args;
+    if (this.coerces) for (let i = 0; i < args.length; i++) args[i] = this.coerceArg(i, args[i]!);
+    let out: Value;
+    if (this.kernel !== null) {
+      out = this.kernel(args);
+    } else {
+      const cols = frame.cols;
+      for (let i = 0; i < args.length; i++) cols[i]![0] = args[i]!;
+      const results = frame.out;
+      results.length = 0;
+      const failure = this.runBatch(cols, 1, results);
+      if (failure !== null) throw failure.error;
+      out = results[0]!;
+      results.length = 0;
+    }
+    this.frames.push(frame);
+    return out;
+  }
+
+  // callOne calls the kernel for ONE row of one argument (non-NULL) through a reusable frame — a
+  // per-value cast loop's batch-of-one call.
+  callOne(v: Value): Value {
+    const frame = this.takeFrame();
+    frame.args[0] = v;
+    return this.callFrame(frame);
+  }
+
+  // Run the kernel over `args` (column-major, n ≥ 1 rows, no NULLs), pushing to `out` (the caller's
+  // reusable result storage, handed in empty) the results of the leading rows the kernel answered,
+  // and return null when it answered all n, else the error of row out.length (every later row was
+  // never computed). Enforces the ABI shape (§4.2.1, all 22000): a normal return with too few results
+  // fails at the first unanswered row; too many results, or a throw after answering every row, fails
+  // at the first row (out is emptied). Results are NOT type-checked here — the replay does that per
+  // row, so a type error surfaces at its own row.
+  callBatch(args: Value[][], n: number, out: Value[]): HostBatchFailure | null {
+    if (this.coerces && this.needsCoercion(args)) {
+      args = args.map((col, i) => col.map((v) => this.coerceArg(i, v)));
+    }
+    return this.runBatch(args, n, out);
+  }
+
+  // runBatch is callBatch over arguments already of the declared types.
+  private runBatch(args: Value[][], n: number, out: Value[]): HostBatchFailure | null {
     let failed = false;
     let err: unknown;
     try {
@@ -192,16 +264,13 @@ export class HostFuncEntry {
       failed = true;
       err = e;
     }
-    const outcomes: (HostOutcome | undefined)[] = [];
     const got = out.length;
     if (got > n || (got === n && failed)) {
-      outcomes.push({ error: this.shapeError(n, got) });
-    } else {
-      for (const v of out) outcomes.push({ value: v });
-      if (got < n) outcomes.push({ error: failed ? err : this.shapeError(n, got) });
+      out.length = 0;
+      return { error: this.shapeError(n, got) };
     }
-    while (outcomes.length < n) outcomes.push(undefined);
-    return outcomes;
+    if (got < n) return { error: failed ? err : this.shapeError(n, got) };
+    return null;
   }
 
   // Convert an argument the coercion pass admitted to this function's declared type
@@ -222,13 +291,13 @@ export class HostFuncEntry {
 
   // Whether any column of a batch holds a value coerceArg converts.
   private needsCoercion(args: Value[][]): boolean {
-    return args.some((col, i) => {
+    for (let i = 0; i < args.length; i++) {
       const t = this.argTypes[i]!;
-      if (sigIsHost(t)) return col.some((v) => v.kind === "host" && v.entry !== t);
-      if (t === "decimal") return col.some((v) => v.kind === "int");
-      if (t === "f64") return col.some((v) => v.kind === "f32");
-      return false;
-    });
+      for (const v of args[i]!) {
+        if (sigIsHost(t) ? v.kind === "host" && v.entry !== t : coercesValue(t, v)) return true;
+      }
+    }
+    return false;
   }
 
   private shapeError(n: number, got: number): EngineError {
@@ -426,18 +495,29 @@ export function bindTypeHosts(reg: HostFunctions | null, t: Type): void {
 // always valid (a strict function may still return NULL for non-null args).
 // checkHostResult defends jed's own strict type system against a misbehaving host kernel (CLAUDE.md
 // §13): the returned value must be NULL or match the declared result type (22000 otherwise), and a
-// host value is rebound to the declared type's entry (a kernel builds one with hostValue, by name).
+// host value is bound to the declared type's entry. A kernel builds a host value with hostValue, by
+// name and with no entry; it is bound IN PLACE — a comparison of the entry, then the name, with no
+// lookup and no new value (extensibility.md §4.2.1 "The call path's floor", host-types.md §3). Only a
+// value already bound to another entry of the same name (another environment's) is rebuilt.
 export function checkHostResult(result: HostSig, out: Value): Value {
-  if (!valueMatchesResult(out, result)) {
-    throw engineError(
-      "data_exception",
-      `host function returned a value not matching its declared result type ${sigIsHost(result) ? result.name : result}`,
-    );
-  }
-  if (out.kind === "host" && sigIsHost(result) && out.entry !== result) {
+  if (out.kind === "host") {
+    if (out.entry === result) return out;
+    if (!sigIsHost(result) || out.type !== result.name) throw resultTypeError(result);
+    if (out.entry === undefined) {
+      out.entry = result;
+      return out;
+    }
     return hostValueOf(result, out.body);
   }
+  if (!valueMatchesResult(out, result)) throw resultTypeError(result);
   return out;
+}
+
+function resultTypeError(result: HostSig): EngineError {
+  return engineError(
+    "data_exception",
+    `host function returned a value not matching its declared result type ${sigIsHost(result) ? result.name : result}`,
+  );
 }
 
 export function valueMatchesResult(v: Value, sig: HostSig): boolean {

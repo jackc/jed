@@ -235,7 +235,7 @@ import {
   typeHasComposite,
 } from "./domain.ts";
 import { Meter, type QueryAccount, queryMemoryPeak, StateCharge } from "./cost.ts";
-import { HostBatch, ReadAhead, readAheadCap } from "./host_batch.ts";
+import { HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
 import { mergeHashJoinPlan, optimizeSelect } from "./optimize.ts";
 import {
   ctasColumns,
@@ -470,6 +470,7 @@ import {
   applyHostStoreCasts,
   convertMembershipValues,
   type HostStoreCastAt,
+  hostAssignToScalar,
   hostStoreCast,
   missingGistErr,
   opclassIsDefault,
@@ -1032,13 +1033,15 @@ function resolveScalarAssign(
       () => coerceStringLiteral(text, colTy, null, null, null, scope.catalog.inputZone()).node,
     );
   }
-  const { node, type } = resolve(
+  const resolved = resolve(
     scope,
     e,
     colTy,
     { collecting: false, groupKeys: [], specs: [] },
     ptypes,
   );
+  // A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
+  const { node, type } = hostAssignToScalar(scope, resolved.node, resolved.type, colTy, ptypes);
   atPosition(exprLocation(e), () => requireAssignable(type, colTy, col));
   // An assigned value folds like any other expression (planner.md §3.7).
   return foldConstants(node, scope.catalog.foldEnv());
@@ -8427,13 +8430,17 @@ export class Engine {
           );
         } else {
           rejectDefaultStructure(def.default.expr);
-          const { type: rt } = resolve(
-            Scope.empty(this),
+          const ds = Scope.empty(this);
+          const dr = resolve(
+            ds,
             def.default.expr,
             sty,
             { collecting: false, groupKeys: [], specs: [] },
             new ParamTypes(),
           );
+          // A host value stores through a registered assignment or implicit cast (host-types.md
+          // §5.2).
+          const rt = hostAssignToScalar(ds, dr.node, dr.type, sty, null).type;
           if (!assignableTo(rt, sty)) {
             throw assignmentError(
               `column ${def.name} is of type ${canonicalName(sty)} but default expression is of type ${rtName(rt)}`,
@@ -9370,10 +9377,22 @@ export class Engine {
       const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
       // A composite column's default resolves by the container assignment rule it was validated
       // with (a ROW(…) coerces field-by-field).
-      const node =
-        col.type.kind === "scalar"
-          ? resolve(Scope.empty(this), de.expr, col.type.scalar, forbidden, ptypes).node
-          : resolveContainerAssignTy(Scope.empty(this), col.type, col.name, de.expr, forbidden, ptypes);
+      let node: RExpr;
+      if (col.type.kind === "scalar") {
+        const ds = Scope.empty(this);
+        const r = resolve(ds, de.expr, col.type.scalar, forbidden, ptypes);
+        // A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
+        node = hostAssignToScalar(ds, r.node, r.type, col.type.scalar, ptypes).node;
+      } else {
+        node = resolveContainerAssignTy(
+          Scope.empty(this),
+          col.type,
+          col.name,
+          de.expr,
+          forbidden,
+          ptypes,
+        );
+      }
       // A DEFAULT folds like any other expression (planner.md §3.7).
       return foldConstants(node, this.foldEnv());
     });
@@ -9693,8 +9712,11 @@ export class Engine {
     let rty: ResolvedType | null = null;
     if (col.type.kind === "scalar") {
       const r = resolve(scope, ge.expr, col.type.scalar, forbidden, pt);
-      node = r.node;
-      rty = r.type;
+      // A host value would store through a registered assignment or implicit cast (host-types.md
+      // §5.2) — a host function call, which the narrowing below refuses (0A000).
+      const a = hostAssignToScalar(scope, r.node, r.type, col.type.scalar, null);
+      node = a.node;
+      rty = a.type;
     } else {
       node = resolveContainerAssignTy(scope, col.type, col.name, ge.expr, forbidden, pt);
     }
@@ -12232,13 +12254,16 @@ export class Engine {
         );
       }
       rejectDefaultStructure(def.expr);
-      const { type: rt } = resolve(
-        Scope.empty(this),
+      const ds = Scope.empty(this);
+      const dr = resolve(
+        ds,
         def.expr,
         sty,
         { collecting: false, groupKeys: [], specs: [] },
         new ParamTypes(),
       );
+      // A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
+      const rt = hostAssignToScalar(ds, dr.node, dr.type, sty, null).type;
       if (!assignableTo(rt, sty))
         throw assignmentError(
           `column ${name} is of type ${canonicalName(sty)} but default expression is of type ${rtName(rt)}`,
@@ -12298,13 +12323,16 @@ export class Engine {
       };
     }
     rejectDefaultStructure(def.expr);
-    const { type: rt } = resolve(
-      Scope.empty(this),
+    const ds = Scope.empty(this);
+    const dr = resolve(
+      ds,
       def.expr,
       sty,
       { collecting: false, groupKeys: [], specs: [] },
       new ParamTypes(),
     );
+    // A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
+    const rt = hostAssignToScalar(ds, dr.node, dr.type, sty, null).type;
     if (!assignableTo(rt, sty))
       throw assignmentError(
         `column ${col.name} is of type ${canonicalName(sty)} but default expression is of type ${rtName(rt)}`,
@@ -15299,7 +15327,10 @@ export class Engine {
       const col = columns[i]!;
       const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
       if (col.type.kind === "scalar") {
-        const { node, type } = resolve(scope, value.expr, col.type.scalar, forbidden, ptypes);
+        const r = resolve(scope, value.expr, col.type.scalar, forbidden, ptypes);
+        // A host value stores through a registered assignment or implicit cast (host-types.md
+        // §5.2).
+        const { node, type } = hostAssignToScalar(scope, r.node, r.type, col.type.scalar, ptypes);
         if (!assignableTo(type, col.type.scalar)) {
           throw positionedAt(
             assignmentError(
@@ -16011,6 +16042,17 @@ export class Engine {
               `column ${col.name} is of type ${typeCanonicalName(col.type)} but expression is of type ${rtName(src)}`,
             );
           }
+          continue;
+        }
+        // A host source stores through a registered assignment (or implicit) cast (host-types.md
+        // §5.2), applied per row below; the store then coerces it to the column's type modifier.
+        const hc = hostStoreCast(
+          this.session.environment.hostFunctions(),
+          q.columnTypes[p]!,
+          resolvedTypeOf(col.type.scalar),
+        );
+        if (hc !== null) {
+          storeCasts.push({ pos: p, cast: hc });
           continue;
         }
         const literalAdapts =
@@ -18244,14 +18286,23 @@ export class Engine {
       ctes,
       exec: this,
     };
+    const combine = (i: number): Row => {
+      const row = rows[i]!;
+      return row.concat(others !== null ? others[i]! : row.map(() => nullValue()));
+    };
+    // The written rows are in hand, so the items' host calls prefetch over a window of their
+    // [base | other] rows (extensibility.md §4.2.1 "in-hand mutation sites").
+    const batch = HostBatch.forExprs(nodes, this.session.environment.hostFunctions());
+    const window = batch === null ? null : new HostRowWindow(batch);
+    if (batch !== null) env.hostBatch = batch;
     const out: Value[][] = [];
     for (let i = 0; i < rows.length; i++) {
       if (shouldCooperate()) yield COOPERATE;
 
-      const row = rows[i]!;
       meter.guard();
       meter.charge(COSTS.rowProduced);
-      const combined = row.concat(others !== null ? others[i]! : row.map(() => nullValue()));
+      const combined =
+        window === null ? combine(i) : window.setRow(i, rows.length, combine, env, meter);
       const vals: Value[] = [];
       for (const node of nodes) {
         vals.push(yield* evalExprSteps(node, combined, env, meter));
@@ -19297,7 +19348,18 @@ export class Engine {
     scanActual += blockCost;
     let filterActual = scanActual;
     const assignedCol: boolean[] = writtenCols.slice();
-    for (const e of scan.entries) {
+    // The SET expressions' host calls prefetch over the scanned rows, which are in hand
+    // (extensibility.md §4.2.1 "in-hand mutation sites"): a chunk is gathered at the first row that
+    // reaches the assignments, from the stored rows — a column the lazy load left unfetched is not
+    // read, and its row is answered alone at replay.
+    const setBatch = HostBatch.forExprs(
+      plans.map((p) => p.source),
+      this.session.environment.hostFunctions(),
+    );
+    const scanned = setBatch === null ? [] : scan.entries.map((e) => e.row);
+    const setEnv: EvalEnv = setBatch === null ? env : { ...env, hostBatch: setBatch };
+    for (let ei = 0; ei < scan.entries.length; ei++) {
+      const e = scan.entries[ei]!;
       if (shouldCooperate()) yield COOPERATE;
 
       meter.guard(); // enforce the cost ceiling per scanned row (CLAUDE.md §13)
@@ -19327,11 +19389,12 @@ export class Engine {
       const row = store.resolveInlineColumns(filtered);
       const newRow = row.slice();
       let nullCol = -1;
+      setBatch?.setRow(ei, scanned, scanned.length, env, meter);
       for (const p of plans) {
         if (shouldCooperate()) yield COOPERATE;
 
         try {
-          let raw = yield* evalExprSteps(p.source, row, env, meter);
+          let raw = yield* evalExprSteps(p.source, row, setEnv, meter);
           if (mapped !== null)
             raw = fkCascadeValue(mapped[upd.fkTarget!.fk.columns.indexOf(p.idx)]!, p.target);
           // NOT NULL over the complete new row, after every assignment (error-fields.md §9.5).
@@ -19938,7 +20001,16 @@ export class Engine {
             }
             const col = table.columns[i]!;
             if (col.type.kind === "scalar") {
-              const { node, type } = resolve(scope, e, col.type.scalar, forbidden(), ptypes);
+              const r = resolve(scope, e, col.type.scalar, forbidden(), ptypes);
+              // A host value stores through a registered assignment or implicit cast
+              // (host-types.md §5.2).
+              const { node, type } = hostAssignToScalar(
+                scope,
+                r.node,
+                r.type,
+                col.type.scalar,
+                ptypes,
+              );
               if (!assignableTo(type, col.type.scalar)) {
                 throw positionedAt(
                   assignmentError(
@@ -20256,6 +20328,30 @@ export class Engine {
     const affected = new Set<string>();
     const matched = new Set<string>();
 
+    // A WHEN MATCHED … UPDATE SET host call that reads only the source row (and constants or
+    // parameters) prefetches over the source rows, which are in hand (extensibility.md §4.2.1
+    // "in-hand mutation sites"): a chunk is gathered at the first source row whose pair reaches the
+    // clause's assignments, from the source rows placed in the [target | source] evaluation layout.
+    // A call reading the target row stays batch-of-one: a source row's target rows are found by its
+    // probe inside the matching loop, so they are never in hand ahead of it.
+    const hostFns = this.session.environment.hostFunctions();
+    const setWindows: (HostRowWindow | null)[] = plan.clauses.map((c) => {
+      if (c.match !== "matched" || c.action.kind !== "update") return null;
+      const b = HostBatch.forExprs(
+        c.action.assigns.map((a) => a.source),
+        hostFns,
+      )?.keepSlots((call) => !call.args.some((a) => a.kind === "column" && a.index < n));
+      return b === null || b === undefined ? null : new HostRowWindow(b);
+    });
+    const setEnvs: EvalEnv[] = setWindows.map((w) =>
+      w === null ? env : { ...env, hostBatch: w.batch },
+    );
+    const placeSource = (k: number): Row => {
+      const r: Row = new Array<Value>(n);
+      for (let i = 0; i < n; i++) r[i] = nullValue();
+      return r.concat(srcRows[k]!);
+    };
+
     // actOnTarget plans the action a target row's chosen clause takes (§4): the 21000 check, then an
     // UPDATE's new row (assignments, NOT NULL over the whole row, carried large values, CHECK, the
     // re-key) or a DELETE. stored is the row as the scan returned it (its deferred values intact).
@@ -20284,10 +20380,15 @@ export class Engine {
       }
       const newRow = row.slice();
       let nullCol = -1;
+      const setWindow = setWindows[ci]!;
+      if (setWindow !== null && src >= 0) {
+        setWindow.setRow(src, srcRows.length, placeSource, env, meter);
+      }
+      const setEnv = src >= 0 ? setEnvs[ci]! : env;
       for (const a of action.assigns) {
         if (shouldCooperate()) yield COOPERATE;
         try {
-          const raw = yield* evalExprSteps(a.source, evalRow, env, meter);
+          const raw = yield* evalExprSteps(a.source, evalRow, setEnv, meter);
           // NOT NULL over the complete new row, after every assignment (error-fields.md §9.5).
           if (a.notNull && raw.kind === "null") {
             if (nullCol < 0) nullCol = a.idx;
@@ -32673,10 +32774,20 @@ export class Engine {
     // combined row's filter accrues operator_eval. After a pushdown only the residual remains
     // (planner.md §3.2); the pushed conjuncts already ran as each relation was read.
     const filter = postJoinFilter(plan);
+    // The combined rows are in hand: the WHERE's host calls prefetch over them (extensibility.md
+    // §4.2.1).
+    const filterBatch =
+      filter === null
+        ? null
+        : HostBatch.forExprs([filter], this.session.environment.hostFunctions());
+    const filterEnv: EvalEnv = filterBatch === null ? env : { ...env, hostBatch: filterBatch };
     let rows: Row[] = [];
-    for (const row of running) {
+    for (let ri = 0; ri < running.length; ri++) {
+      const row = running[ri]!;
       if (shouldCooperate()) yield COOPERATE;
-      if (filter === null || (yield* evalFilterSteps(filter, row, env, meter))) rows.push(row);
+      filterBatch?.setRow(ri, running, running.length, env, meter);
+      if (filter === null || (yield* evalFilterSteps(filter, row, filterEnv, meter)))
+        rows.push(row);
       else meter.releaseRowMasked(row, memMask);
     }
     if (filter !== null) {
@@ -32797,9 +32908,20 @@ export class Engine {
           rows[ri] = row;
         }
       }
+      // The post-WHERE rows are in hand: the operands of the aggregates without a FILTER (each
+      // evaluated once per row) prefetch their host calls over them, once per grouping set
+      // (extensibility.md §4.2.1).
+      const operandBatch = HostBatch.forExprs(
+        plan.aggSpecs
+          .filter((s) => (s.filter ?? null) === null && (s.hypo ?? null) === null)
+          .flatMap((s) => (s.operand === null ? [] : [s.operand])),
+        this.session.environment.hostFunctions(),
+      );
+      const operandEnv: EvalEnv = operandBatch === null ? env : { ...env, hostBatch: operandBatch };
       let groupRows: Value[][] = [];
       for (const gset of plan.groupSets) {
         if (shouldCooperate()) yield COOPERATE;
+        operandBatch?.reset();
         const index = new KeyMap<number, RowKey>();
         // Per group: key, accumulators, DISTINCT sets, and the group's query-memory charge — its
         // entry plus everything its accumulators retain (memory.md §6.2/§6.3).
@@ -32817,7 +32939,8 @@ export class Engine {
           groups.push({ keys: [], accs: newAccs(), seen: newSeen(), charge: entry });
           index.set("", 0);
         }
-        for (const row of rows) {
+        for (let ri = 0; ri < rows.length; ri++) {
+          const row = rows[ri]!;
           if (shouldCooperate()) yield COOPERATE;
           meter.guard(); // enforce the cost ceiling per folded row (CLAUDE.md §13)
           const keys = gset.keyCols.map((gk) => row[gk]!);
@@ -32860,10 +32983,12 @@ export class Engine {
               accs[i]!.hypoRows!.push(tuple);
               continue;
             }
-            const v =
-              spec.operand === null
-                ? nullValue()
-                : yield* evalExprSteps(spec.operand, row, env, meter);
+            let v: Value;
+            if (spec.operand === null) v = nullValue();
+            else {
+              operandBatch?.setRow(ri, rows, rows.length, env, meter);
+              v = yield* evalExprSteps(spec.operand, row, operandEnv, meter);
+            }
             // An in-aggregate ORDER BY's keys are evaluated per passing row, after the argument and
             // before the DISTINCT check (aggregates.md §22).
             const tuple =

@@ -41,7 +41,7 @@ import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts
 import { emptyRangeValue, parseByteaHex, parseRecordTokens, parseUuid } from "./value.ts";
 import { canonicalName, minOf, rank, typeCanonicalName, typeHostEntry } from "./types.ts";
 import { parseHost } from "./host_type.ts";
-import { hostAssignCast, hostLiteralConst } from "./host_resolve.ts";
+import { hostAssignCast, hostAssignToScalar, hostLiteralConst } from "./host_resolve.ts";
 import { radixDigitValue } from "./lexer.ts";
 import type { ColType, Column, CompositeField, CompositeType } from "./catalog.ts";
 import { hostColType } from "./catalog.ts";
@@ -702,7 +702,10 @@ export function resolveRowToComposite(
     }
     if (f.type.kind === "scalar") {
       const target = f.type.scalar;
-      const { node, type } = resolve(scope, item, target, ag, params);
+      const r = resolve(scope, item, target, ag, params);
+      // A host value stores into a field through a registered assignment or implicit cast
+      // (host-types.md §5.2).
+      const { node, type } = hostAssignToScalar(scope, r.node, r.type, target, params);
       if (!assignableTo(type, target)) {
         throw positionedAt(
           recordCastError(

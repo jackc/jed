@@ -19,7 +19,12 @@ import { evalExpr } from "./eval.ts";
 import { EngineError } from "./errors.ts";
 import { runSync, type Steps } from "./execution.ts";
 import type { EvalEnv, RExpr } from "./executor.ts";
-import type { HostFunctions, HostOutcome } from "./extension.ts";
+import {
+  checkHostResult,
+  type HostBatchFailure,
+  type HostFuncEntry,
+  type HostFunctions,
+} from "./extension.ts";
 import type { Row } from "./storage.ts";
 import type { Value } from "./value.ts";
 
@@ -43,9 +48,18 @@ type Slot = {
   // How many chunk rows the prefetch settled: the whole chunk, or through the row the kernel reported
   // failing. A row at or past base + valid starts a new chunk.
   valid: number;
-  // Per chunk row: the kernel's outcome, or undefined (not prefetched — a NULL / unfetched argument,
-  // or a row past a reported error). Taken (cleared) on replay.
-  outcomes: (HostOutcome | undefined)[];
+  // Per chunk row: its batch row (an index into results, or results.length for the row the kernel
+  // reported failing), or -1 — not prefetched (a NULL / unfetched argument) or already taken.
+  member: number[];
+  // The kernel's results for the leading batch rows it answered — the slot's own result buffer,
+  // reused from chunk to chunk.
+  results: Value[];
+  // The error of batch row results.length, when the kernel did not answer every row.
+  failure: HostBatchFailure | null;
+  // The argument columns handed to the kernel, reused from chunk to chunk (a chunk's results are dead
+  // once the next prefetch refills them), and one row's argument values while gathering.
+  cols: Value[][];
+  rowVals: Value[];
 };
 
 // Whether `e` is free and cannot raise, so a prefetch may evaluate it without a meter: a column or
@@ -103,7 +117,16 @@ function collect(e: RExpr, registry: HostFunctions, out: Slot[]): void {
         registry.functionAt(e.id).batchable() &&
         e.args.every(triviallyEvaluable)
       ) {
-        out.push({ node: e, base: 0, valid: 0, outcomes: [] });
+        out.push({
+          node: e,
+          base: 0,
+          valid: 0,
+          member: [],
+          results: [],
+          failure: null,
+          cols: e.args.map((): Value[] => []),
+          rowVals: new Array<Value>(e.args.length),
+        });
       }
       return;
     case "cast":
@@ -157,22 +180,31 @@ export class HostBatch {
 
   // Forget every chunk — the site's row indexes restart (a new read-ahead window).
   reset(): void {
-    for (const slot of this.slots) {
-      slot.valid = 0;
-      slot.outcomes = [];
-    }
+    for (const slot of this.slots) slot.valid = 0;
   }
 
-  // The prefetched outcome of call node `node` for the current row, or undefined when the batch
-  // cannot answer it (the caller then calls the kernel for this row alone).
-  take(node: RExpr): HostOutcome | undefined {
-    const slot = this.slots.find((s) => s.node === node);
-    if (slot === undefined) return undefined;
-    const i = this.row - slot.base;
-    if (i < 0 || i >= slot.outcomes.length) return undefined;
-    const outcome = slot.outcomes[i];
-    slot.outcomes[i] = undefined;
-    return outcome;
+  // keepSlots drops the slots whose call node keep rejects, returning null when none is left.
+  keepSlots(keep: (call: HostFuncNode) => boolean): HostBatch | null {
+    const kept = this.slots.filter((slot) => keep(slot.node));
+    return kept.length === 0 ? null : new HostBatch(kept, this.registry);
+  }
+
+  // The prefetched result of call node `node` for the current row, or undefined when the batch cannot
+  // answer it (the caller then calls the kernel for this row alone). The row the kernel reported
+  // failing throws its error here. An outcome is taken once.
+  take(node: RExpr): Value | undefined {
+    for (const slot of this.slots) {
+      if (slot.node !== node) continue;
+      const i = this.row - slot.base;
+      if (i < 0 || i >= slot.valid) return undefined;
+      const b = slot.member[i]!;
+      if (b < 0) return undefined;
+      slot.member[i] = -1;
+      if (b < slot.results.length) return slot.results[b];
+      if (b === slot.results.length && slot.failure !== null) throw slot.failure.error;
+      return undefined;
+    }
+    return undefined;
   }
 
   // Prefetch one slot's chunk starting at site row `start`.
@@ -195,17 +227,23 @@ export class HostBatch {
     }
     slot.base = start;
     slot.valid = n;
-    slot.outcomes = new Array<HostOutcome | undefined>(n).fill(undefined);
+    slot.failure = null;
+    slot.results.length = 0;
+    const member = slot.member;
+    member.length = n;
     // Gather the argument columns over the chunk rows whose arguments are all non-NULL and fetched;
-    // `members` maps each batch row back to its chunk row.
-    const cols: Value[][] = call.args.map(() => []);
-    const members: number[] = [];
+    // `member` maps each chunk row to its batch row.
+    const cols = slot.cols;
+    for (const col of cols) col.length = 0;
+    const vals = slot.rowVals;
     const scratch = new Meter();
+    let batchRows = 0;
     for (let k = 0; k < n; k++) {
+      member[k] = -1;
       const row = rows[start + k]!;
-      const vals: Value[] = [];
       let ok = true;
-      for (const a of call.args) {
+      for (let j = 0; j < call.args.length; j++) {
+        const a = call.args[j]!;
         if (unfetchedArg(a, row, env)) {
           ok = false;
           break;
@@ -221,23 +259,23 @@ export class HostBatch {
           ok = false;
           break;
         }
-        vals.push(v);
+        vals[j] = v;
       }
       if (!ok) continue;
       for (let j = 0; j < vals.length; j++) cols[j]!.push(vals[j]!);
-      members.push(k);
+      member[k] = batchRows++;
     }
-    if (members.length === 0) return;
-    const outcomes = hf.callBatch(cols, members.length);
-    for (let m = 0; m < members.length; m++) {
-      const outcome = outcomes[m];
-      // The first member the kernel left unanswered follows a reported error: the chunk settles
-      // through the error row, and a later row starts a new chunk.
-      if (outcome === undefined) {
-        slot.valid = members[m]!;
-        break;
+    if (batchRows === 0) return;
+    slot.failure = hf.callBatch(cols, batchRows, slot.results);
+    if (slot.failure !== null) {
+      // The chunk settles through the failing row: a later row starts a new chunk.
+      const failing = slot.results.length;
+      for (let k = 0; k < n; k++) {
+        if (member[k] === failing) {
+          slot.valid = k + 1;
+          break;
+        }
       }
-      slot.outcomes[members[m]!] = outcome;
     }
   }
 }
@@ -362,4 +400,111 @@ export function readAheadCap(meter: Meter, unit: bigint, remaining: bigint | nul
     if (payable < BigInt(n)) n = Number(payable) + 1;
   }
   return n;
+}
+
+// HostRowWindow is an in-hand site's chunk of evaluation rows built from rows it holds in another
+// shape (extensibility.md §4.2.1): RETURNING's [base | other] rows, MERGE's source rows placed in the
+// [target | source] layout. The batch prefetches from the window, rebuilt (and the batch reset)
+// whenever the site's row leaves it. Owned by one site; never shared.
+export class HostRowWindow {
+  readonly batch: HostBatch;
+  // The site row index of rows[0].
+  private base = 0;
+  private rows: Row[] = [];
+
+  constructor(batch: HostBatch) {
+    this.batch = batch;
+  }
+
+  // Make site row i (of n) current for the window's batch, rebuilding the window from i (at most
+  // HOST_BATCH_ROWS rows, each made by build) when i is outside it, and prefetching as needed. Returns
+  // the window's row i.
+  setRow(i: number, n: number, build: (k: number) => Row, env: EvalEnv, meter: Meter): Row {
+    if (i < this.base || i >= this.base + this.rows.length) {
+      this.base = i;
+      this.rows = [];
+      for (let k = i; k < n && k - i < HOST_BATCH_ROWS; k++) this.rows.push(build(k));
+      this.batch.reset();
+    }
+    this.batch.setRow(i - this.base, this.rows, this.rows.length, env, meter);
+    return this.rows[i - this.base]!;
+  }
+}
+
+// HostValueRun is the prefetch of one registered cast's function over a run of values in hand — a
+// per-value cast loop (extensibility.md §4.2.1): the loop replays its per-value charge, guard and
+// result check unchanged and takes each value's kernel outcome from the run's current chunk. A
+// single-row kernel or a volatile function is never prefetched: each value is then a batch-of-one
+// call. Owned by one loop; never shared.
+export class HostValueRun {
+  private readonly hf: HostFuncEntry;
+  // The chunk's first value and how many values it settled (all of them, or through the value the
+  // kernel reported failing).
+  private base = 0;
+  private valid = 0;
+  // Per chunk value: its batch row, or -1 for a NULL value.
+  private readonly member: number[] = [];
+  private readonly col: Value[][] = [[]];
+  private readonly results: Value[] = [];
+  private failure: HostBatchFailure | null = null;
+
+  constructor(hf: HostFuncEntry) {
+    this.hf = hf;
+  }
+
+  // call returns the cast function's checked result for value k (non-NULL) of a run of n values,
+  // where at(j) reads value j. A metered loop passes its meter, which caps a chunk at the values its
+  // headroom could pay the declared cost for, plus the one that trips it; an unmetered loop passes
+  // null.
+  call(k: number, n: number, at: (j: number) => Value, meter: Meter | null): Value {
+    const hf = this.hf;
+    if (!hf.batchable()) return checkHostResult(hf.result, hf.callOne(at(k)));
+    if (k < this.base || k >= this.base + this.valid) this.prefetch(k, n, at, meter);
+    const b = this.member[k - this.base]!;
+    if (b >= 0 && b < this.results.length) return checkHostResult(hf.result, this.results[b]!);
+    if (b === this.results.length && this.failure !== null) throw this.failure.error;
+    // Unreachable for a non-NULL value inside the settled chunk; answer it alone to be safe.
+    return checkHostResult(hf.result, hf.callOne(at(k)));
+  }
+
+  // Call the kernel once over the non-NULL values of the chunk starting at value start.
+  private prefetch(start: number, n: number, at: (j: number) => Value, meter: Meter | null): void {
+    const hf = this.hf;
+    let size = Math.min(n - start, HOST_BATCH_ROWS);
+    if (meter !== null && hf.cost > 0n) {
+      const headroom = meter.headroom();
+      if (headroom !== undefined) {
+        const payable = (headroom > 0n ? headroom : 0n) / hf.cost;
+        if (payable < BigInt(size)) size = Number(payable) + 1;
+      }
+    }
+    this.base = start;
+    this.valid = size;
+    this.failure = null;
+    this.results.length = 0;
+    const member = this.member;
+    member.length = size;
+    const col = this.col[0]!;
+    col.length = 0;
+    for (let k = 0; k < size; k++) {
+      const v = at(start + k);
+      if (v.kind === "null") {
+        member[k] = -1;
+        continue;
+      }
+      member[k] = col.length;
+      col.push(v);
+    }
+    if (col.length === 0) return;
+    this.failure = hf.callBatch(this.col, col.length, this.results);
+    if (this.failure !== null) {
+      const failing = this.results.length;
+      for (let k = 0; k < size; k++) {
+        if (member[k] === failing) {
+          this.valid = k + 1;
+          break;
+        }
+      }
+    }
+  }
 }

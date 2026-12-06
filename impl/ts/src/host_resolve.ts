@@ -19,7 +19,8 @@ import {
   resolvedToScalar,
   rexprIsConstant,
 } from "./executor.ts";
-import { checkHostResult, type HostFunctions } from "./extension.ts";
+import type { HostFunctions } from "./extension.ts";
+import { HostValueRun } from "./host_batch.ts";
 import {
   type HostCastEntry,
   type HostGistEntry,
@@ -446,6 +447,27 @@ export function hostAssignCast(
   return hostCastNode(reg, c, node);
 }
 
+// hostAssignToScalar converts node, a host-typed value stored into a built-in scalar target — a
+// column, a composite field, or a domain over that type — by a registered assignment or implicit cast
+// (host-types.md §5.2). The store then coerces the cast's result to the target's type modifier, as it
+// does any assigned value of that type. Node and type come back unchanged when type is not a host type
+// or no such cast is registered: the caller's assignment gate then raises its 42804, as it does for an
+// explicit-only cast.
+export function hostAssignToScalar(
+  scope: Scope,
+  node: RExpr,
+  type: ResolvedType,
+  target: ScalarType,
+  params: ParamTypes | null,
+): { node: RExpr; type: ResolvedType } {
+  if (type.kind !== "host") return { node, type };
+  const to = resolvedTypeOf(target);
+  const cast = hostAssignCast(scope, node, type, to);
+  if (cast === null) return { node, type };
+  if (params !== null) params.attemptUnsafe = true;
+  return { node: cast, type: to };
+}
+
 // reconcileHostComparison applies a registered implicit cast between the operands of a comparison
 // whose types differ and include a host type (host-types.md §5.2): S → T when only that direction is
 // implicit, T → S when only the reverse is. With neither or both, the operands are returned
@@ -534,9 +556,10 @@ export function reconcileHostMembership(
 }
 
 // convertMembershipValues converts the values a membership subquery's body produced to the left
-// operand's type by the implicit cast reconciling them (reconcileHostMembership: hostFn), in place.
-// Each non-NULL value costs the cast function's declared cost; the total is returned for the caller
-// to charge. A node with no conversion (hostFn undefined) returns 0.
+// operand's type by the implicit cast reconciling them (reconcileHostMembership: hostFn), in place,
+// prefetching the run in chunks (extensibility.md §4.2.1 "per-value cast loops"). Each non-NULL value
+// costs the cast function's declared cost; the total is returned for the caller to charge. A node with
+// no conversion (hostFn undefined) returns 0.
 export function convertMembershipValues(
   reg: HostFunctions | null,
   hostFn: number | undefined,
@@ -544,12 +567,15 @@ export function convertMembershipValues(
 ): bigint {
   if (hostFn === undefined || reg === null) return 0n;
   const hf = reg.functionAt(hostFn);
+  const run = new HostValueRun(hf);
+  const at = (k: number): Value => vals[k]!;
   let cost = 0n;
   for (let i = 0; i < vals.length; i++) {
-    const v = vals[i]!;
-    if (v.kind === "null") continue;
+    if (vals[i]!.kind === "null") continue;
     cost += hf.cost;
-    vals[i] = checkHostResult(hf.result, hf.callOne([v]));
+    // The summed cost is charged by the caller, so nothing here can abort mid-run: the run is
+    // unmetered.
+    vals[i] = run.call(i, vals.length, at, null);
   }
   return cost;
 }
@@ -574,7 +600,8 @@ export function hostStoreCast(
 }
 
 // applyHostStoreCasts runs each column's cast function over the materialized source rows, charging
-// the function's declared cost per non-NULL value, as a call would.
+// the function's declared cost per non-NULL value, as a call would. The rows are in hand, so each
+// column's run prefetches in chunks (extensibility.md §4.2.1 "per-value cast loops").
 export function applyHostStoreCasts(
   reg: HostFunctions | null,
   casts: HostStoreCastAt[],
@@ -584,12 +611,15 @@ export function applyHostStoreCasts(
   if (reg === null) return;
   for (const c of casts) {
     const hf = reg.functionAt(c.cast.fn);
-    for (const row of rows) {
-      const v = row[c.pos]!;
-      if (v.kind === "null") continue;
+    const run = new HostValueRun(hf);
+    const pos = c.pos;
+    const at = (k: number): Value => rows[k]![pos]!;
+    for (let k = 0; k < rows.length; k++) {
+      const row = rows[k]!;
+      if (row[pos]!.kind === "null") continue;
       m.charge(hf.cost);
       m.guard();
-      row[c.pos] = checkHostResult(hf.result, hf.callOne([v]));
+      row[pos] = run.call(k, rows.length, at, m);
     }
   }
 }
@@ -632,8 +662,13 @@ export function evalHostArrayCast(
   m: Meter,
 ): Value {
   const hf = e.hostElem === "call" ? reg!.functionAt(e.hostFn!) : null;
+  // The elements are in hand: the cast prefetches them in chunks (extensibility.md §4.2.1).
+  const run = hf === null ? null : new HostValueRun(hf);
+  const elements = v.elements;
+  const at = (k: number): Value => elements[k]!;
   const out: Value[] = [];
-  for (const el of v.elements) {
+  for (let i = 0; i < elements.length; i++) {
+    const el = elements[i]!;
     if (el.kind === "null") {
       out.push(el);
       continue;
@@ -641,7 +676,7 @@ export function evalHostArrayCast(
     if (hf !== null) {
       m.charge(hf.cost);
       m.guard();
-      out.push(checkHostResult(hf.result, hf.callOne([el])));
+      out.push(run!.call(i, elements.length, at, m));
     } else if (e.hostElem === "input") {
       const h = colTypeHost(e.toElem!)!;
       out.push(parseHost(h, (el as Value & { kind: "text" }).text));

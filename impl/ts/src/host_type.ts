@@ -284,9 +284,11 @@ export function scalarSigOf(name: string): ScalarType | undefined {
 
 // hostValue builds a value of the host type named typeName with the given canonical body, to return
 // from a host function or bind as a parameter. The body is taken as canonical: it is not run through
-// the type's input.
+// the type's input. Returned from a host function, the value is bound to the declared result type in
+// place, without a lookup or a new value (host-types.md §3 "Building a value"): it is built with its
+// `entry` slot present (and empty) so binding it fills a field the value already has.
 export function hostValue(typeName: string, body: Uint8Array): Value {
-  return { kind: "host", type: typeName, body };
+  return { kind: "host", type: typeName, body, entry: undefined };
 }
 
 // hostValueOf builds a value of a registered (or placeholder) host type from its body.

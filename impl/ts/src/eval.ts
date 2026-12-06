@@ -202,7 +202,7 @@ import {
 import { Decimal, workDiv, workLinear, workLinearInt, workMod, workMul } from "./decimal.ts";
 import type { Interval } from "./interval.ts";
 import { type EngineError, engineError } from "./errors.ts";
-import { checkHostResult } from "./extension.ts";
+import { checkHostResult, type HostCallFrame, type HostFuncEntry } from "./extension.ts";
 import { convertMembershipValues, evalHostArrayCast } from "./host_resolve.ts";
 import { hostOutput, parseHost } from "./host_type.ts";
 import {
@@ -806,7 +806,7 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
     case "nullIf":
       return evalNullIfNode(e, row, env, m);
     case "hostFunc":
-      return evalHostFuncNodeSteps(e, row, env, m);
+      return evalHostFuncNode(e, row, env, m);
     case "scalarFunc":
       return evalScalarFuncNode(e, row, env, m);
     case "arrayFunc":
@@ -2289,10 +2289,13 @@ function applyNullIf(e: Of<"nullIf">, a: Value, b: Value, _env: EvalEnv, m: Mete
   return coerceCaseValue(a, e.coerceDecimal);
 }
 
-function* evalHostFuncNodeSteps(e: Of<"hostFunc">, row: Row, env: EvalEnv, m: Meter): Steps<Value> {
-  // A host-defined scalar function (spec/design/extensibility.md §4.2 / §5.1): the injection
-  // seam. The kernel is reached BY ID through the frozen registry — the path the compiled
-  // scalarFunc dispatch cannot offer a host.
+// evalHostFuncNode evaluates a host-defined scalar function call (spec/design/extensibility.md §4.2 /
+// §5.1): the injection seam. The kernel is reached BY ID through the frozen registry — the path the
+// compiled scalarFunc dispatch cannot offer a host. Like every node it runs as ordinary calls and
+// builds a continuation only when an argument suspends (resumeHostArgs), so a call that needs no
+// asynchronous step makes no generator (§4.2.1 "The call path's floor"); its arguments go to a
+// reusable call frame of the function's, so it allocates no argument storage either.
+function evalHostFuncNode(e: Of<"hostFunc">, row: Row, env: EvalEnv, m: Meter): EvalResult<Value> {
   const hf = env.exec.session.environment.hostFunctions()!.functionAt(e.id);
   // The declared static cost (cost.md §6 design (a)), charged once per call; arguments charge
   // their own. Guard immediately after (the size-scaled-charge discipline) so a large declared
@@ -2300,24 +2303,62 @@ function* evalHostFuncNodeSteps(e: Of<"hostFunc">, row: Row, env: EvalEnv, m: Me
   m.charge(hf.cost);
   m.guard();
   // The kernel's outcome for this row: prefetched by the site's batch (§4.2.1 — speculative
-  // batch, scalar replay), or a batch-of-one call when it has none. A prefetched outcome proves
-  // every argument is trivially evaluable (free, cannot raise) and non-NULL on this row, so
-  // evaluating them again here would charge nothing, raise nothing, and not short-circuit — the
-  // replay skips it.
-  const outcome = env.hostBatch?.take(e);
-  let out: Value;
-  if (outcome === undefined) {
-    // STRICT: every argument is evaluated, then a NULL one yields NULL before the kernel runs
-    // (§4.2), so the kernel never sees a NULL — exactly like the built-in scalar-function arm.
-    const hvals: Value[] = [];
-    for (const a of e.args) hvals.push(yield* evalExprSteps(a, row, env, m));
-    if (hvals.some((v) => v.kind === "null")) return nullValue(); // NULL propagates
-    out = hf.callOne(hvals);
-  } else if ("error" in outcome) throw outcome.error;
-  else out = outcome.value;
+  // batch, scalar replay; a prefetched error is thrown by take), or a batch-of-one call when it has
+  // none. A prefetched outcome proves every argument is trivially evaluable (free, cannot raise) and
+  // non-NULL on this row, so evaluating them again here would charge nothing, raise nothing, and not
+  // short-circuit — the replay skips it.
+  const batch = env.hostBatch;
+  if (batch !== undefined) {
+    const taken = batch.take(e);
+    if (taken !== undefined) return hostCallResult(hf, taken);
+  }
+  // STRICT: every argument is evaluated, then a NULL one yields NULL before the kernel runs
+  // (§4.2), so the kernel never sees a NULL — exactly like the built-in scalar-function arm.
+  const frame = hf.takeFrame();
+  const args = frame.args;
+  for (let i = 0; i < args.length; i++) {
+    const v = evalExprMaybeSteps(e.args[i]!, row, env, m);
+    if (isPendingEval(v)) return resumeHostArgs(e, hf, frame, i, v, row, env, m);
+    args[i] = v;
+  }
+  return finishHostCall(hf, frame);
+}
+
+// resumeHostArgs continues a host call whose argument i suspended: the frame stays out of the free
+// list until the call ends.
+function* resumeHostArgs(
+  e: Of<"hostFunc">,
+  hf: HostFuncEntry,
+  frame: HostCallFrame,
+  i: number,
+  pending: Steps<Value>,
+  row: Row,
+  env: EvalEnv,
+  m: Meter,
+): Steps<Value> {
+  const args = frame.args;
+  args[i] = yield* pending;
+  for (let k = i + 1; k < args.length; k++) args[k] = yield* evalExprSteps(e.args[k]!, row, env, m);
+  return finishHostCall(hf, frame);
+}
+
+// finishHostCall calls the kernel over the frame's evaluated arguments — NULL when one is NULL.
+function finishHostCall(hf: HostFuncEntry, frame: HostCallFrame): Value {
+  for (const v of frame.args) {
+    if (v.kind === "null") {
+      hf.releaseFrame(frame);
+      return nullValue(); // NULL propagates
+    }
+  }
+  return hostCallResult(hf, hf.callFrame(frame));
+}
+
+// hostCallResult checks a kernel's result for this row.
+function hostCallResult(hf: HostFuncEntry, out: Value): Value {
   // Defend jed's own strict type system against a misbehaving host kernel (CLAUDE.md §13 — the
   // host owns its consequences, but a wrong-typed value must never reach jed's codecs /
-  // comparators): the returned value must be NULL or match the declared scalar result type.
+  // comparators): the returned value must be NULL or match the declared scalar result type, and a
+  // host value is bound to the declared type's entry in place.
   out = checkHostResult(hf.result, out);
   // An integer must also fit the declared width: the "int" value is one bigint carrier for
   // i16/i32/i64, so a kernel declared `-> i32` returning 2^40 matches the type above yet would

@@ -15,10 +15,11 @@ import {
   type Rows,
   type Session,
   createDatabase,
+  hostValue,
   openDatabase,
 } from "../../../impl/ts/src/lib.ts";
 import { Environment } from "../../../impl/ts/src/environment.ts";
-import { arrayValue, intValue, textValue, type Value } from "../../../impl/ts/src/value.ts";
+import { arrayValue, intValue, render, textValue, type Value } from "../../../impl/ts/src/value.ts";
 
 import {
   type Arg,
@@ -141,10 +142,44 @@ function benchMix(v: Value): Value {
   return intValue(((v as { kind: "int"; int: bigint }).int * 2654435761n) % 1000003n);
 }
 
+// The bench host type bench_value (benchmarks.md §8.2): its body is a signed 64-bit integer, 8 bytes
+// big-endian, and its text form that integer in decimal.
+function benchValueBody(n: bigint): Uint8Array {
+  const body = new Uint8Array(8);
+  new DataView(body.buffer).setBigInt64(0, n);
+  return body;
+}
+
+function benchValueInput(text: string): Uint8Array {
+  if (!/^[+-]?[0-9]+$/.test(text)) throw new Error(`invalid bench_value: ${text}`);
+  const n = BigInt(text);
+  if (BigInt.asIntN(64, n) !== n) throw new Error(`bench_value out of range: ${text}`);
+  return benchValueBody(n);
+}
+
+function benchValueOutput(body: Uint8Array): string {
+  return new DataView(body.buffer, body.byteOffset, body.byteLength).getBigInt64(0).toString();
+}
+
+// benchValue is benchMix's result as a bench_value. TypeScript builds a host value by name
+// (hostValue); the engine binds it to the declared result type in place (host-types.md §3).
+function benchValue(v: Value): Value {
+  const n = ((v as { kind: "int"; int: bigint }).int * 2654435761n) % 1000003n;
+  return hostValue("bench_value", benchValueBody(n));
+}
+
 // benchEnvironment registers the bench host functions in the environment every handle opens with: the
-// same arithmetic as a single-row kernel (bench_mix_row) and a batch kernel (bench_mix_batch).
+// same arithmetic as a single-row kernel (bench_mix_row) and a batch kernel (bench_mix_batch), and
+// returning the bench host type (bench_value_row, bench_value_batch).
 function benchEnvironment(): Environment {
   return Environment.builder()
+    .registerType({
+      name: "bench_value",
+      componentId: "jed.bench/bench_value",
+      version: 0,
+      input: benchValueInput,
+      output: benchValueOutput,
+    })
     .registerFunction({
       name: "bench_mix_row",
       argTypes: ["i32"],
@@ -159,6 +194,22 @@ function benchEnvironment(): Environment {
       volatility: "immutable",
       batchKernel: (args, out) => {
         for (const v of args[0]) out.push(benchMix(v));
+      },
+    })
+    .registerFunction({
+      name: "bench_value_row",
+      argTypes: ["i32"],
+      result: "bench_value",
+      volatility: "immutable",
+      kernel: (args) => benchValue(args[0]),
+    })
+    .registerFunction({
+      name: "bench_value_batch",
+      argTypes: ["i32"],
+      result: "bench_value",
+      volatility: "immutable",
+      batchKernel: (args, out) => {
+        for (const v of args[0]) out.push(benchValue(v));
       },
     })
     .build();
@@ -193,6 +244,10 @@ function drainRows(rows: Rows, sum: Checksum | null): number {
             break;
           case "text":
             sum.text(v.text);
+            break;
+          case "host":
+            // A host value (the bench_value results) hashes as its type's output text.
+            sum.text(render(v));
             break;
           default:
             throw new Error(`unexpected result kind ${v.kind}`);
