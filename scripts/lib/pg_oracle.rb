@@ -69,6 +69,8 @@ class PgOracle
     "json" => "T", "jsonb" => "T",
     # jsonpath renders as its canonical normalized text (spec/design/jsonpath.md §2, P1a).
     "jsonpath" => "T",
+    # The example host extension's inet/cidr render as text (host-types.md §11).
+    "inet" => "T", "cidr" => "T",
   }.freeze
 
   # The declared oracle profile (see the header). Same path idiom as the overrides ledger.

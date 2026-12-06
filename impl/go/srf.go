@@ -1042,6 +1042,9 @@ func catalogTypeText(ty dataType, dec *decimalTypmod, vlen *uint32, temporal *te
 	if ty.Enum != nil {
 		return ty.Enum.Name
 	}
+	if ty.Host != nil {
+		return ty.Host.Name
+	}
 	// timestamp(3), timestamptz(0), interval day to second(3), interval(2) — the canonical name with
 	// PostgreSQL's format_type modifier spelling.
 	if temporal != nil {

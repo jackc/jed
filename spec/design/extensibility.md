@@ -697,7 +697,7 @@ They feel like one decision; they are not. The seam ships with every built-in ar
 Extensibility introduces what jed has not needed until now beyond composite: a **persisted host-type
 catalog** — the `pg_type` analog. Today the "type catalog" is the compiled-in
 [../types/scalars.toml](../types/scalars.toml), referenced on disk by a stable `u8` type code
-(0–24 are allocated as of `format_version` 66 — [../fileformat/format.md](../fileformat/format.md)
+(0–25 are allocated as of `format_version` 67 — [../fileformat/format.md](../fileformat/format.md)
 *Stable type codes*; **25 is the next free**). Built-in types stay compiled-in and keep their codes.
 The additions:
 

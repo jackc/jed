@@ -17,12 +17,36 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 66)
+## Version scope (`format_version` 67)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **67** — **host types**, scalar types a host registers
+([../design/host-types.md](../design/host-types.md)). The *Stable type codes* gain **`25` = host
+type**, legal wherever a type is persisted: a column, a composite field, an array element descriptor,
+a domain's base, and a host-function dependency's argument or result type. After the code comes the
+type's **descriptor**
+
+```
+u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version
+```
+
+with `name` a lowercase identifier that is no built-in type name and `component_id` non-empty
+(`XX001` otherwise). A host column takes an enum column's layout (`type_code`, the flags byte —
+only bit1 `not_null`, bit3 `default_is_expr` and bit7 `is_generated` — the descriptor in the typmod
+slot, then the expression text); a composite field, an array element and a domain base put the
+descriptor where an enum's name goes. In the v31 host-function dependency list an argument or result
+type is its `u8` type code, followed for code 25 by the descriptor, and the list sorts by `(name, the
+encoded argument types)`. **Type code 25 is a `bytea` (type code 7) for every other byte rule**: the
+value codec, the leaf regions (a dictionary region included), large values, the key encoding (so a
+primary-key member is never elided from the leaf), GIN eligibility (none) and the statistics. A
+GiST component bound over a host column is `u16 bound_len ‖ bound bytes`, the bytes the host's
+opclass produced (host-types.md §7.1). A file with no host type is byte-identical to v66 apart from
+the version byte and the meta CRC. The `host_inet_table` golden pins the shape. Readers accept only
+the exact current version.
 
 `format_version` **66** — **`time`**, the time-of-day type ([../design/time.md](../design/time.md)).
 The *Stable type codes* gain **`24` = `time`**, legal wherever a scalar type code is persisted: a
@@ -1698,6 +1722,7 @@ Independent of any in-memory enum discriminant (which may be reordered):
 | 21 | enum (a user-defined enum type — followed by `u16 name_len` + the type name, **not** a fixed body; v57 — [../design/enum.md](../design/enum.md)) |
 | 23 | `bpchar` (`char(n)` — a `text`-shaped body and typmod slot; every byte rule of `text` applies, only the key strips trailing spaces; v60 — [../design/bpchar.md](../design/bpchar.md)) |
 | 24 | `time` (a time of day — i64 microseconds since midnight, `0 … 86 400 000 000`; every byte rule of `timestamp` applies, including the `u8 ts_precision` typmod slot; v66 — [../design/time.md](../design/time.md)) |
+| 25 | host type (a type a host registers — followed by its descriptor `u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version`; every byte rule of `bytea` applies to its value; v67 — [../design/host-types.md](../design/host-types.md)) |
 | 22 | domain (a user-defined domain — followed by `u16 name_len` + the domain's name; it adds no value body: a value is its base type's; v58 — [../design/domain.md](../design/domain.md)) |
 | 20 | `jsonpath` (**RESERVED, not yet landed** — a compiled-path type stored as normalized source text, a `text`-shaped body; [../design/jsonpath.md §1](../design/jsonpath.md)) |
 

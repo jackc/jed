@@ -781,6 +781,10 @@ var supportedCapabilities = []string{
 	// strict island — no compare/cast to timestamp this slice. spec/design/date.md.
 	"types.date",
 	"types.time",
+	// Host-registered types, host operators and host GiST opclasses (spec/design/host-types.md).
+	"host.types",
+	"host.operators",
+	"host.gist_opclass",
 	"func.local_clock",
 	"grammar.datetime_typmod_zone_literal",
 	// interval ± interval → interval and unary minus (interval.md §5).

@@ -1231,6 +1231,12 @@ func runFile(text string, disk bool) error {
 				i++
 				continue
 			}
+			// `# load-extension: <name>` is declared per file: fileEnvironment registered the extension
+			// before the database opened, so at its own position it does nothing.
+			if _, ok := parseLoadExtensionDirective(line); ok {
+				i++
+				continue
+			}
 			// `# attach: <name>` (file-level) attaches a fresh empty read-write in-memory database to the
 			// running handle (attached-databases.md §6): the records then CREATE / populate / join it by
 			// the `<name>.table` qualifier. An ACTION applied to the Database, so every session over it

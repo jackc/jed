@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	jed "github.com/jackc/jed/impl/go"
+	"github.com/jackc/jed/impl/go/hostext/inet"
 )
 
 // The harness's Environment (spec/design/environment.md §4): one per corpus file, holding the data
@@ -111,9 +112,11 @@ func (c *harnessClock) set(fixed *int64, advance *clockAdvance) {
 // `# load-timezone:` directive. The environment is fixed when the database opens, so the directives
 // are found by a scan before it is created; at their own position they only assert availability
 // (loadCollation / loadTimezone). A `# fixture:` image may reference a collation, so it loads the
-// Unicode bundle too.
+// Unicode bundle too. A `# load-extension: <name>` directive registers that example host extension
+// (host-types.md §11) on the environment the same way.
 func fileEnvironment(lines []string, random *harnessRandom, clock *harnessClock) (*jed.Environment, error) {
 	wantUnicode, wantTz := false, false
+	var extensions []string
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
 		if _, _, ok := parseLoadCollationDirective(line); ok {
@@ -124,6 +127,9 @@ func fileEnvironment(lines []string, random *harnessRandom, clock *harnessClock)
 		}
 		if _, _, ok := parseFixtureDirective(line); ok {
 			wantUnicode = true
+		}
+		if name, ok := parseLoadExtensionDirective(line); ok {
+			extensions = append(extensions, name)
 		}
 	}
 	b := jed.NewEnvironmentBuilder()
@@ -149,5 +155,29 @@ func fileEnvironment(lines []string, random *harnessRandom, clock *harnessClock)
 			return nil, fmt.Errorf("load-timezone: load tzdata.jtz: %w", err)
 		}
 	}
+	for _, name := range extensions {
+		register, ok := hostExtensions[name]
+		if !ok {
+			return nil, fmt.Errorf("load-extension: unknown extension %q", name)
+		}
+		if err := register(b); err != nil {
+			return nil, fmt.Errorf("load-extension: %s: %w", name, err)
+		}
+	}
 	return b.Build(), nil
+}
+
+// hostExtensions are the example host extensions a corpus file can load (host-types.md §11).
+var hostExtensions = map[string]func(*jed.EnvironmentBuilder) error{
+	"inet": inet.Register,
+}
+
+// parseLoadExtensionDirective parses a `# load-extension: <name>` line. Returns the name, or false if
+// not this directive.
+func parseLoadExtensionDirective(line string) (string, bool) {
+	body, ok := strings.CutPrefix(strings.TrimSpace(strings.TrimPrefix(line, "#")), "load-extension:")
+	if !ok {
+		return "", false
+	}
+	return strings.TrimSpace(body), true
 }

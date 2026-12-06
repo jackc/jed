@@ -1,0 +1,137 @@
+# GiST over the HOST types inet and cidr — the jed-only half (spec/design/host-types.md §7): EXPLAIN
+# pins that each of inet_ops' five operators bounds the scan by descending the tree, and that an
+# operator the opclass does not list, a commuted `const OP col`, or a non-constant operand does not;
+# and the opclass-name rules of CREATE INDEX. Cross-core-checked, not oracle-checked (EXPLAIN, and
+# jed accepting the opclass name's omission, are jed's own).
+# requires: host.types, host.operators, host.gist_opclass, ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.secondary_index, query.gist_scan, query.explain, dml.insert, dml.insert_select, query.select, query.where_eq, types.i32
+# load-extension: inet
+
+statement ok
+CREATE TABLE hosts (id i32 PRIMARY KEY, addr inet)
+
+statement ok
+INSERT INTO hosts SELECT g, ('10.' || (g % 256)::text || '.' || (g / 256)::text || '.1')::inet FROM generate_series(1, 600) g
+
+statement ok
+INSERT INTO hosts SELECT g, ('2001:db8:' || to_hex(g) || '::1/64')::inet FROM generate_series(601, 800) g
+
+# An opclass name other than the type's is 42704 (PostgreSQL's message); jed has no built-in names.
+statement error 42704
+CREATE INDEX bad ON hosts USING gist (addr range_ops)
+
+statement error 42704
+CREATE INDEX bad ON hosts (addr inet_ops)
+
+# The name may be omitted: the type's registered opclass is its default (PostgreSQL requires it).
+statement ok
+CREATE INDEX hosts_addr ON hosts USING gist (addr)
+
+query ITTII nosort
+EXPLAIN SELECT id FROM hosts WHERE addr << '10.5.0.0/16'
+----
+0
+Filter
+conjuncts=1
+8
+300
+1
+Scan hosts
+GiST bound: using hosts_addr; touched=2
+8
+284
+
+query ITTII nosort
+EXPLAIN SELECT id FROM hosts WHERE addr <<= '10.5.0.0/16'
+----
+0
+Filter
+conjuncts=1
+8
+300
+1
+Scan hosts
+GiST bound: using hosts_addr; touched=2
+8
+284
+
+query ITTII nosort
+EXPLAIN SELECT id FROM hosts WHERE addr >> '10.5.1.1'
+----
+0
+Filter
+conjuncts=1
+8
+300
+1
+Scan hosts
+GiST bound: using hosts_addr; touched=2
+8
+284
+
+query ITTII nosort
+EXPLAIN SELECT id FROM hosts WHERE addr >>= '2001:db8:20::1'
+----
+0
+Filter
+conjuncts=1
+8
+300
+1
+Scan hosts
+GiST bound: using hosts_addr; touched=2
+8
+284
+
+query ITTII nosort
+EXPLAIN SELECT id FROM hosts WHERE addr && '2001:db8:20::/48'
+----
+0
+Filter
+conjuncts=1
+8
+300
+1
+Scan hosts
+GiST bound: using hosts_addr; touched=2
+8
+284
+
+# = is not one of inet_ops' operators: a full scan.
+query ITTII nosort
+EXPLAIN SELECT id FROM hosts WHERE addr = '10.5.1.1'
+----
+0
+Filter
+conjuncts=1
+4
+1608
+1
+Scan hosts
+Full scan; touched=2
+800
+804
+
+# The commuted form is a follow-on (host-types.md §12): a full scan.
+query ITTII nosort
+EXPLAIN SELECT id FROM hosts WHERE '10.5.0.0/16' >> addr
+----
+0
+Filter
+conjuncts=1
+267
+1871
+1
+Scan hosts
+Full scan; touched=2
+800
+804
+
+query I nosort
+SELECT count(*) FROM hosts WHERE addr << '10.5.0.0/16'
+----
+3
+
+query I nosort
+SELECT count(*) FROM hosts WHERE '10.5.0.0/16' >> addr
+----
+3

@@ -186,6 +186,12 @@ Conventions, fixed here so every implementation renders identically:
   directive only asserts that the name is available. Each file therefore starts from exactly the
   data it declares — nothing loaded by an earlier file leaks into a later one.
 
+- **`# load-extension: <name>` — declared per file.** Registers an example host extension
+  ([host-types.md §11](host-types.md)) on the file's environment, found by the same pre-scan as
+  `# load-collation:`; at its own position it does nothing. The only name is `inet` (each core's
+  inet/cidr extension). A file that loads one requires `host.types`, so a core without host types
+  skips it cleanly. Coverage: `suites/types/host_inet*.test`, `suites/query/host_inet_gist*.test`.
+
 - **`# upgrade-collations:` action** — a file-level `# upgrade-collations:` comment that runs the
   **COLLATION UPGRADE migration** (`db.upgrade_collations()`) on the running database mid-file — the
   privileged host op that clears a version-skew by rebuilding the skewed collated keys against the

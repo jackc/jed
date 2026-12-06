@@ -910,8 +910,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		} else if ut, ok := db.readSnap().userType(def.TypeName); ok {
 			// A composite or enum column (composite.md §3, enum.md §1); no typmod.
 			if def.TypeMod != nil {
-				return outcome{}, newError(FeatureNotSupported,
-					"a type modifier is not supported for type "+def.TypeName)
+				return outcome{}, userTypeTypmodErr(ut, def.TypeName)
 			}
 			colType = ut
 			isComposite = true
@@ -3923,7 +3922,7 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 		ty, decimal, varcharLen, temporal = scalarT(s), tm.Decimal, tm.VarcharLen, tm.Temporal
 	} else if ut, ok := db.readSnap().userType(def.TypeName); ok {
 		if def.TypeMod != nil {
-			return catColumn{}, newError(FeatureNotSupported, "a type modifier is not supported for type "+def.TypeName)
+			return catColumn{}, userTypeTypmodErr(ut, def.TypeName)
 		}
 		ty = ut
 	} else {
@@ -5793,4 +5792,13 @@ func nextvalDefaultText(seqName string) string {
 // (composite.md §12).
 func isBareNullDefault(def *defaultDef) bool {
 	return def.Expr.Kind == exprLiteral && def.Expr.Literal != nil && def.Expr.Literal.Kind == literalNull
+}
+
+// userTypeTypmodErr is the error for a type modifier on a database or host type: 42601 for a host
+// type (host-types.md §2, PostgreSQL's message for a type that takes none), 0A000 otherwise.
+func userTypeTypmodErr(ut dataType, name string) error {
+	if ut.Host != nil {
+		return newError(SyntaxError, "type modifier is not allowed for type \""+name+"\"")
+	}
+	return newError(FeatureNotSupported, "a type modifier is not supported for type "+name)
 }

@@ -1,3 +1,4 @@
+require "ipaddr"
 require "set"
 require "zlib"
 #!/usr/bin/env ruby
@@ -27,7 +28,11 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 66 # v66: time — type code 24, a timestamp's 8-byte body, u8 precision typmod slot, leaf
+VERSION = 67 # v67: host types — type code 25 + the descriptor u16 name_len ‖ name ‖ u16
+# component_len ‖ component_id ‖ u32 version wherever a type is persisted (a column, a composite field, an
+# array element, a domain's base, a host-function dependency type); a host value is a bytea for every
+# byte rule; a host GiST bound is u16 len ‖ bytes (../design/host-types.md §8).
+# v66: time — type code 24, a timestamp's 8-byte body, u8 precision typmod slot, leaf
 # slot and key in every byte rule; a decoded time outside 0..86_400_000_000 is corrupt (../design/time.md §5).
 # v65: GiST follow-ons — the v27 has_predicate bit is legal on any GiST index, not only
 # one that backs a partial exclusion (a partial GiST index serves reads, ../design/gist.md §5.1).
@@ -639,12 +644,12 @@ def erase_domain_decl(type, dtypes = $dtypes)
 end
 
 # A column or field hash with its domain erased: the erased type and typmods, and `domain:` the
-# declared type string. Unchanged when the type is no domain.
+# declared type string; then a host type (v67) erased to bytea. Unchanged when the type is neither.
 def erase_domain_member(m, dtypes = $dtypes)
   erased, tm = erase_domain_decl(m[:type], dtypes)
-  return m unless erased
+  return erase_host_member(m) unless erased
 
-  m.merge(tm).merge(type: erased, domain: m[:type])
+  erase_host_member(m.merge(tm).merge(type: erased, domain: m[:type]))
 end
 
 # The domains of a fixture's type list, keyed by name.
@@ -699,6 +704,138 @@ def enum_key_before(k)
 
   "\x01".b + enum_key_before(k.byteslice(1..))
 end
+
+# --- host types (v67, ../design/host-types.md) ------------------------------------------------
+#
+# A host type is registered by the host, not stored as a catalog entry: the file records its identity
+# (the descriptor) wherever it is used. The goldens are written with the inet example extension
+# (host-types.md §11), so its two types are the host types in scope for every fixture. A member (a
+# column or field hash) of a host type, or an array of one, is ERASED to bytea (or bytea[]) with
+# `host:` its descriptor hash — type code 25 is a bytea for every byte rule but the descriptor.
+def htype(name, component, version = 0) = { name: name, component: component, version: version }
+
+HOST_TYPES = { "inet" => htype("inet", "jed.example/inet"),
+               "cidr" => htype("cidr", "jed.example/inet") }.freeze
+
+HOST_TYPE_CODE = 25
+
+# The descriptor bytes: u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version.
+def host_descriptor(h)
+  u16(h[:name].bytesize) + h[:name].b + u16(h[:component].bytesize) + h[:component].b + u32(h[:version])
+end
+
+# The built-in type names and aliases a host type may not take (host-types.md §2): every scalar and
+# range id and alias of spec/types/, and the parser-only names.
+def builtin_type_names
+  @builtin_type_names ||= begin
+    names = %w[record char character bpchar time varchar]
+    %w[scalars.toml ranges.toml].each do |f|
+      File.read(File.join(__dir__, "../types", f)).each_line do |line|
+        names << Regexp.last_match(1) if line =~ /\Aid\s*=\s*"([^"]+)"/
+        names.concat(Regexp.last_match(1).scan(/"([^"]+)"/).flatten) if line =~ /\Aaliases\s*=\s*\[(.*)\]/
+      end
+    end
+    names.to_set
+  end
+end
+
+# Decode a descriptor (inverse of host_descriptor), validating it as a reader must: the name a
+# lowercase identifier of at most 63 bytes that is no built-in type name, the component non-empty.
+def read_host_descriptor(buf, pos)
+  name, pos = take_str(buf, pos)
+  component, pos = take_str(buf, pos)
+  vb, pos = take(buf, pos, 4)
+  raise "invalid host type name #{name.inspect}" unless name.b.match?(/\A[a-z_][a-z0-9_]*\z/) && name.bytesize <= 63
+  raise "host type name #{name.inspect} is a built-in type name" if builtin_type_names.include?(name)
+  raise "host type #{name} has an empty component id" if component.empty?
+
+  [htype(name, component, vb.unpack1("N")), pos]
+end
+
+# The host types the decoder has met, keyed by name: every use of a name must carry one identity.
+$read_htypes = {}
+
+def register_read_host_type(h)
+  prev = $read_htypes[h[:name]]
+  raise "host type #{h[:name]} is recorded with two identities" if prev && prev != h
+
+  $read_htypes[h[:name]] = h
+end
+
+# A member erased to bytea when its type is a host type or an array of one; else unchanged.
+def erase_host_member(m, htypes = HOST_TYPES)
+  element = m[:type].end_with?("[]")
+  h = htypes[element ? m[:type].delete_suffix("[]") : m[:type]] or return m
+  m.merge(type: element ? "bytea[]" : "bytea", host: h)
+end
+
+# The inet example extension's body (host-types.md §11): family ‖ network ‖ bits ‖ address, from the
+# text `address[/bits]` (bits default to the address width). A cidr's address is its network.
+def inet_body(text, cidr: false)
+  addr, bits = text.split("/", 2)
+  ip = IPAddr.new(addr)
+  raw = ip.hton.b
+  width = raw.bytesize * 8
+  bits = bits ? Integer(bits, 10) : width
+  raise "inet mask length out of range" unless bits.between?(0, width)
+
+  network = inet_mask(raw, bits)
+  raise "cidr #{text} has bits set right of the mask" if cidr && network != raw
+
+  [ip.ipv4? ? 0x04 : 0x06].pack("C") + network + [bits].pack("C") + raw
+end
+
+def cidr_body(text) = inet_body(text, cidr: true)
+
+# `bytes` with every bit after the first `bits` cleared.
+def inet_mask(bytes, bits)
+  bytes.bytes.each_with_index.map do |b, i|
+    keep = (bits - 8 * i).clamp(0, 8)
+    b & (0xFF00 >> keep) & 0xFF
+  end.pack("C*")
+end
+
+# masklen(inet) -> i32: the body's bits byte.
+def inet_masklen(body) = body.getbyte(1 + (body.getbyte(0) == 0x04 ? 4 : 16))
+
+# The host functions the goldens' expressions call, evaluated over erased values: name -> the
+# argument host types, the result type and the function over the argument values.
+HOST_FUNCTIONS = { "masklen" => { args: ["inet"], result: "i32", fn: ->(body) { inet_masklen(body) } } }.freeze
+
+# inet_ops (host-types.md §11): a leaf bound is family ‖ bits ‖ the network's first ceil(bits/8) bytes.
+def inet_leaf_bound(body)
+  len = body.getbyte(0) == 0x04 ? 4 : 16
+  bits = body.getbyte(1 + len)
+  [body.getbyte(0), bits].pack("CC") + body.byteslice(1, (bits + 7) / 8)
+end
+
+# The leading bits (within the first n) on which two prefixes agree (PostgreSQL's bitncommon).
+def inet_bitncommon(l, r, n)
+  common = 0
+  while common < n
+    byte = common / 8
+    bit = 0x80 >> (common % 8)
+    break unless (l.getbyte(byte) & bit) == (r.getbyte(byte) & bit)
+
+    common += 1
+  end
+  common
+end
+
+# inet_ops union: the prefix two bounds share; family 0 (covering both families) when they differ.
+def inet_union(x, y)
+  return "\x00\x00".b if x.getbyte(0).zero? || y.getbyte(0).zero? || x.getbyte(0) != y.getbyte(0)
+
+  n = [x.getbyte(1), y.getbyte(1)].min
+  pad = ->(p) { p + "\x00".b * [((n + 7) / 8) - p.bytesize, 0].max }
+  xp = pad.(x.byteslice(2..))
+  n = inet_bitncommon(xp, pad.(y.byteslice(2..)), n)
+  [x.getbyte(0), n].pack("CC") + inet_mask(xp.byteslice(0, (n + 7) / 8), n)
+end
+
+# The host GiST opclasses, keyed by host type name: leaf key and union over bound bytes.
+HOST_GIST_OPCLASSES = { "inet" => { name: "inet_ops", leaf: ->(v) { inet_leaf_bound(v) }, union: ->(a, b) { inet_union(a, b) } },
+                        "cidr" => { name: "inet_ops", leaf: ->(v) { inet_leaf_bound(v) }, union: ->(a, b) { inet_union(a, b) } } }.freeze
 
 # A sequence definition (`CREATE SEQUENCE name ...`, spec/design/sequences.md §3). The six i64
 # fields + the cycle/is_called flags exactly as the cores persist them; `last_value` defaults to
@@ -1458,6 +1595,45 @@ TIME_TABLE = {
            { name: "v",
              columns: [col("id", "i32", pk: true), col("s", "span")],
              rows: [[1, [32_401_000_000, 37_800_000_000]], [2, nil]] }]
+}.freeze
+
+# Host types (v67, ../design/host-types.md §8/§11), written with the inet example extension: a host
+# column (code 25 + the descriptor in an enum column's layout), a domain over a host type (its base
+# 25 + descriptor), a host array (element 25 + descriptor), a composite with a host field, a host
+# PRIMARY KEY (keyed and stored as bytea, so never elided from the leaf), a GiST index over the host
+# column through the host opclass inet_ops (bound u16 len ‖ family ‖ bits ‖ prefix; six rows split
+# the root, so the interior holds host unions), and an expression index on the host function
+# masklen(inet) -> i32, whose dependency list carries the host argument type as 25 + descriptor.
+# Values are inet/cidr bodies (family ‖ network ‖ bits ‖ address). The cores build this via
+#   CREATE TYPE endpoint AS (addr inet, port i32)
+#   CREATE DOMAIN subnet AS cidr
+#   CREATE TABLE t (id i32 PRIMARY KEY, a inet NOT NULL, n subnet, tags inet[], e endpoint)
+#   INSERT INTO t VALUES (1, '192.168.1.5/24', '192.168.1.0/24', '{10.0.0.1,::1}', ROW('10.1.2.3', 80)),
+#     (2, '10.1.2.3', '10.0.0.0/8', NULL, NULL), (3, '::1', '::/0', '{}', ROW('2001:db8::1', 443)),
+#     (4, '2001:db8::5/64', NULL, '{NULL}', NULL), (5, '10.9.8.7/16', '10.9.0.0/16', NULL, NULL),
+#     (6, '172.16.0.1/12', '172.16.0.0/12', NULL, NULL)
+#   CREATE INDEX t_a ON t USING gist (a inet_ops)
+#   CREATE INDEX t_masklen ON t (masklen(a))
+#   CREATE TABLE k (n cidr PRIMARY KEY)
+#   INSERT INTO k VALUES ('10.0.0.0/8'), ('10.1.0.0/16'), ('::/0')
+HOST_INET_TABLE = {
+  types: [ctype("endpoint", [field("addr", "inet"), field("port", "i32")]), dtype("subnet", "cidr")],
+  tables: [{ name: "t",
+             columns: [col("id", "i32", pk: true), col("a", "inet", not_null: true), col("n", "subnet"),
+                       col("tags", "inet[]"), col("e", "endpoint")],
+             indexes: [{ name: "t_a", cols: [1], kind: "gist" },
+                       { name: "t_masklen", cols: [{ expr: "masklen ( a )" }],
+                         host_deps: [{ name: "masklen", arg_types: [HOST_TYPES["inet"]], result: 2,
+                                       component_id: "jed.example/inet/masklen(inet)", semantic_version: 0 }] }],
+             rows: [[1, inet_body("192.168.1.5/24"), cidr_body("192.168.1.0/24"),
+                     [inet_body("10.0.0.1"), inet_body("::1")], [inet_body("10.1.2.3"), 80]],
+                    [2, inet_body("10.1.2.3"), cidr_body("10.0.0.0/8"), nil, nil],
+                    [3, inet_body("::1"), cidr_body("::/0"), [], [inet_body("2001:db8::1"), 443]],
+                    [4, inet_body("2001:db8::5/64"), nil, [nil], nil],
+                    [5, inet_body("10.9.8.7/16"), cidr_body("10.9.0.0/16"), nil, nil],
+                    [6, inet_body("172.16.0.1/12"), cidr_body("172.16.0.0/12"), nil, nil]] },
+           { name: "k", columns: [col("n", "cidr", pk: true)],
+             rows: [[cidr_body("10.0.0.0/8")], [cidr_body("10.1.0.0/16")], [cidr_body("::/0")]] }]
 }.freeze
 
 # The malformed-time source (v66): row 2's v is 12:34:56, which the forge overwrites with
@@ -2833,6 +3009,8 @@ FIXTURES = ([
     tables: ARRAY_TYPMOD_TABLE[:tables] },
   { file: "bpchar_table.jed", page_size: 256, types: BPCHAR_TABLE[:types], tables: BPCHAR_TABLE[:tables] },
   { file: "time_table.jed", page_size: 256, types: TIME_TABLE[:types], tables: TIME_TABLE[:tables] },
+  { file: "host_inet_table.jed", page_size: 1024, types: HOST_INET_TABLE[:types],
+    tables: HOST_INET_TABLE[:tables] },
   { file: "decimal_wide_table.jed", page_size: 1024, types: DECIMAL_WIDE_TABLE[:types],
     tables: DECIMAL_WIDE_TABLE[:tables] },
   { file: "array_composite_table.jed", page_size: 256,
@@ -3337,7 +3515,9 @@ end
 # `tm` is the declaration's typmod hash (:precision/:scale, :varchar_len, :temporal) — for an array,
 # its element's (v59, ../design/array.md §13), written after a scalar element code that takes one.
 def push_array_element_type(out, elem_type, tm = {})
-  if enum_labels(elem_type)
+  if (h = tm[:host] || HOST_TYPES[elem_type])
+    out << [HOST_TYPE_CODE].pack("C") << host_descriptor(h) # a host element (v67)
+  elsif enum_labels(elem_type)
     out << [21].pack("C") << u16(elem_type.bytesize) << elem_type.b # an enum element (v57)
   elsif composite_fields(elem_type)
     out << [14].pack("C") << u16(elem_type.bytesize) << elem_type.b
@@ -3392,6 +3572,11 @@ def read_array_element_type(buf, pos)
     nl, pos = take(buf, pos, 2)
     name, pos = take(buf, pos, nl.unpack1("n"))
     [name, { precision: nil, scale: nil, varchar_len: nil, temporal: nil }, pos]
+  elsif code == HOST_TYPE_CODE
+    # A host element (v67): the descriptor; the element type is the host type's name, erased later.
+    h, pos = read_host_descriptor(buf, pos)
+    register_read_host_type(h)
+    [h[:name], { precision: nil, scale: nil, varchar_len: nil, temporal: nil }, pos]
   else
     type = CODETYPE.fetch(code)
     tm, pos = decode_scalar_typmod(type, buf, pos)
@@ -3502,6 +3687,17 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
       cflags |= 0b1000_1000 if c[:generated]
       out << [cflags].pack("C")
       out << u16(c[:type].bytesize) << c[:type].b
+      text = c[:default_expr] || c[:generated]
+      out << u16(text.bytesize) << text.b if text
+      next
+    end
+    # A host column (v67) takes the enum column's layout with type_code 25 and the descriptor where
+    # an enum puts its name (host-types.md §8).
+    if c[:host] && !array_elem(c[:type])
+      hflags = c[:not_null] ? 0b10 : 0
+      hflags |= 0b1000 if c[:default_expr]
+      hflags |= 0b1000_1000 if c[:generated]
+      out << [HOST_TYPE_CODE, hflags].pack("CC") << host_descriptor(c[:host])
       text = c[:default_expr] || c[:generated]
       out << u16(text.bytesize) << text.b if text
       next
@@ -3918,6 +4114,8 @@ def composite_type_entry_bytes(ct)
       # descriptor (§3), before the flags byte — mirroring where a nested-composite name sits.
       out << [15].pack("C")
       push_array_element_type(out, elem, f)
+    elsif f[:host]
+      out << [HOST_TYPE_CODE].pack("C") << host_descriptor(f[:host]) # a host field (v67)
     elsif (relem = range_elem(f[:type]))
       # A range-typed field (v41, composite.md §3): type_code 17 + the one-byte range element
       # descriptor (ranges.md §3), before the flags byte. A range takes no typmod.
@@ -4180,7 +4378,7 @@ def index_entry_key(table, ix, storage_key, row)
     present, null = ordered_slot_tags(desc, nulls_first)
     if ci.is_a?(Hash)
       # An expression element (indexes.md §1): its value and type from the stored text.
-      type, v = StoredExpr.value_of(StoredExpr.parse(ci[:expr]), table[:columns], row)
+      type, v = expr_key_value(table, ci[:expr], row)
     else
       type = table[:columns][ci][:type]
       v = row[ci]
@@ -4204,6 +4402,26 @@ def index_entry_key(table, ix, storage_key, row)
   end
   out << storage_key
   out
+end
+
+# An expression key element's [type, value]: a call of a host function the goldens register
+# (HOST_FUNCTIONS) over host-typed columns is evaluated here, strictly (a NULL argument gives NULL);
+# anything else by expr.rb.
+def expr_key_value(table, text, row)
+  ast = StoredExpr.parse(text)
+  hf = ast[0] == :call && HOST_FUNCTIONS[ast[1]]
+  return StoredExpr.value_of(ast, table[:columns], row) unless hf
+
+  args = ast[2]
+  raise StoredExpr::Unsupported, "#{ast[1]} arity" unless args.size == hf[:args].size
+  values = args.each_with_index.map do |a, i|
+    c = a[0] == :col && table[:columns].find { |col| col[:name] == a[1] }
+    raise StoredExpr::Unsupported, "#{ast[1]} argument" unless c && c[:host] && c[:host][:name] == hf[:args][i] &&
+                                                             !array_elem(c[:type])
+
+    row[table[:columns].index(c)]
+  end
+  [hf[:result], values.any?(&:nil?) ? nil : hf[:fn].call(*values)]
 end
 
 # Whether a (partial) index holds `row` (indexes.md §9, gist.md §7.1): a fixture's `where:` lambda
@@ -4414,7 +4632,12 @@ end
 def gist_opclasses_for(table, ix)
   ix[:cols].map do |ci|
     ct = table[:columns][ci][:type]
-    if (elem = range_elem(ct))
+    if (h = table[:columns][ci][:host])
+      # A host type's registered opclass (v67, host-types.md §7): the host's leaf key and union over
+      # opaque bound bytes, ordered by those bytes.
+      op = HOST_GIST_OPCLASSES[h[:name]] or raise "host type #{h[:name]} has no GiST opclass"
+      { kind: :host, opclass: op }
+    elsif (elem = range_elem(ct))
       { kind: :range, elem: elem }
     else
       { kind: :scalar, type: ct }
@@ -4427,6 +4650,7 @@ end
 # bytes `key_body` produces, byte-comparable, gist.md §6).
 def gist_comp_leaf(op, v)
   return v if op[:kind] == :range
+  return op[:opclass][:leaf].call(v).b if op[:kind] == :host
 
   k = key_body(op[:type], v).b
   [k, k]
@@ -4458,6 +4682,7 @@ end
 # (byte-wise, the order-preserving key order) for a scalar.
 def gist_comp_union(op, a, b)
   return gist_range_union(a, b) if op[:kind] == :range
+  return op[:opclass][:union].call(a, b).b if op[:kind] == :host
 
   amin, amax = a
   bmin, bmax = b
@@ -4478,6 +4703,8 @@ def gist_encode_bound(ops, bound)
     op = ops[k]
     if op[:kind] == :range
       out << encode_range_body(op[:elem], bound[k])
+    elsif op[:kind] == :host
+      out << u16(bound[k].bytesize) << bound[k] # a host bound: u16 len ‖ bytes (host-types.md §7.1)
     else
       min, max = bound[k]
       out << u16(min.bytesize) << min << u16(max.bytesize) << max
@@ -4492,7 +4719,11 @@ end
 # tiebreak uniformly.
 def gist_sortkey(ops, bound)
   ops.each_index.flat_map do |k|
-    ops[k][:kind] == :range ? [encode_range_key(ops[k][:elem], bound[k])] : bound[k]
+    case ops[k][:kind]
+    when :range then [encode_range_key(ops[k][:elem], bound[k])]
+    when :host then [bound[k]] # a host bound orders by its bytes
+    else bound[k]
+    end
   end
 end
 
@@ -6163,37 +6394,58 @@ end
 # The v31 host-function dependency list (extensibility.md §8.1), shared by an index (v31) and a CHECK
 # (v35, §7.1.3): u16 dep_count, then per dependency name ‖ u16 arg_count ‖ arg type codes ‖ result
 # type code ‖ component_id ‖ u32 semantic_version, in ascending (name, arg-type codes) order.
+# A host-function dependency's argument or result type: its u8 type code, followed for a host type
+# (code 25, v67) by the descriptor. A fixture writes a scalar type as its code, a host type as its
+# descriptor hash.
+def host_dep_type_bytes(t) = t.is_a?(Hash) ? [HOST_TYPE_CODE].pack("C") + host_descriptor(t) : [t].pack("C")
+
 def write_host_deps(out, deps)
   out << u16(deps.size)
   deps.each do |dep|
     out << u16(dep[:name].bytesize) << dep[:name].b
     out << u16(dep[:arg_types].size)
-    dep[:arg_types].each { |tc| out << [tc].pack("C") }
-    out << [dep[:result]].pack("C")
+    dep[:arg_types].each { |t| out << host_dep_type_bytes(t) }
+    out << host_dep_type_bytes(dep[:result])
     out << u16(dep[:component_id].bytesize) << dep[:component_id].b
     out << u32(dep[:semantic_version])
   end
+end
+
+def read_host_dep_type(buf, pos)
+  tcb, pos = take(buf, pos, 1)
+  return [tcb.getbyte(0), pos] unless tcb.getbyte(0) == HOST_TYPE_CODE
+
+  h, pos = read_host_descriptor(buf, pos)
+  register_read_host_type(h)
+  [h, pos]
 end
 
 def read_host_deps(buf, pos)
   deps = []
   dc, pos = take(buf, pos, 2)
   raise "a host-function dependency flag with an empty dependency list" if dc.unpack1("n").zero?
+  prev = nil
   dc.unpack1("n").times do
     dnl, pos = take(buf, pos, 2)
     dname, pos = take(buf, pos, dnl.unpack1("n"))
     ac, pos = take(buf, pos, 2)
+    args_at = pos
     arg_types = []
     ac.unpack1("n").times do
-      tcb, pos = take(buf, pos, 1)
-      arg_types << tcb.getbyte(0)
+      t, pos = read_host_dep_type(buf, pos)
+      arg_types << t
     end
-    rtcb, pos = take(buf, pos, 1)
+    # The list sorts by (name, the encoded argument types) (v67).
+    order = [dname.b, buf.byteslice(args_at...pos).b]
+    raise "host-function dependencies are not in (name, argument types) order" if prev && (prev <=> order) == 1
+
+    prev = order
+    result, pos = read_host_dep_type(buf, pos)
     cidl, pos = take(buf, pos, 2)
     cid, pos = take(buf, pos, cidl.unpack1("n"))
     svb, pos = take(buf, pos, 4)
     deps << { name: dname.force_encoding("UTF-8"), arg_types: arg_types,
-              result: rtcb.getbyte(0), component_id: cid.force_encoding("UTF-8"),
+              result: result, component_id: cid.force_encoding("UTF-8"),
               semantic_version: svb.unpack1("N") }
   end
   [deps, pos]
@@ -6504,6 +6756,8 @@ def domain_entry_body(d)
     out << [17].pack("C") << [TYPECODE.fetch(relem)].pack("C")
   elsif enum_labels(base)
     out << [21].pack("C") << u16(base.bytesize) << base.b
+  elsif (h = HOST_TYPES[base])
+    out << [HOST_TYPE_CODE].pack("C") << host_descriptor(h) # a host base (v67)
   elsif composite_fields(base)
     out << [14].pack("C") << u16(base.bytesize) << base.b
   else
@@ -6538,6 +6792,11 @@ def decode_domain_entry(name, buf, pos)
   case code
   when 22, 14, 21
     base, pos = str.call(pos)
+  when HOST_TYPE_CODE
+    # A host base (v67): the descriptor; the base is the host type's name.
+    h, pos = read_host_descriptor(buf, pos)
+    register_read_host_type(h)
+    base = h[:name]
   when 15
     if buf.getbyte(pos) == 22
       pos += 1
@@ -6612,6 +6871,11 @@ def decode_composite_type_entry(buf, pos)
       tname, pos = take(buf, pos, tnl.unpack1("n"))
       type = tname
       domain = tname if code == 22
+    elsif code == HOST_TYPE_CODE
+      # A host field (v67): the descriptor; the type is the host type's name, erased below.
+      h, pos = read_host_descriptor(buf, pos)
+      register_read_host_type(h)
+      type = h[:name]
     elsif code == 15 && buf.getbyte(pos) == 22
       tnl, pos = take(buf, pos + 1, 2)
       tname, pos = take(buf, pos, tnl.unpack1("n"))
@@ -6684,6 +6948,25 @@ def decode_table_entry(buf, pos, state: true)
                    precision: nil, scale: nil, varchar_len: nil, default: :none,
                    default_expr: gen ? nil : text, identity: nil, collation: dcoll, temporal: nil,
                    domain: dname }.merge(gen ? { generated: gen } : {})
+      next
+    end
+    if tc.getbyte(0) == HOST_TYPE_CODE
+      # A host column (v67): an enum column's layout — flags (only bit1 not_null, bit3
+      # default_is_expr, bit7 is_generated), the descriptor, then the expression text.
+      hb, pos = take(buf, pos, 1)
+      hf = hb.getbyte(0)
+      raise "invalid host column flags" if (hf & ~0b1000_1010 & 0xff) != 0
+
+      check_container_generated_flags(hf)
+      h, pos = read_host_descriptor(buf, pos)
+      register_read_host_type(h)
+      text = nil
+      text, pos = take_str(buf, pos) if (hf & 0b1000) != 0
+      gen = (hf & 0b1000_0000) != 0 ? text : nil
+      columns << { name: cname, type: h[:name], pk: false, not_null: (hf & 0b10) != 0,
+                   precision: nil, scale: nil, varchar_len: nil, default: :none,
+                   default_expr: gen ? nil : text, identity: nil, collation: nil, temporal: nil }
+                 .merge(gen ? { generated: gen } : {})
       next
     end
     # A composite column (v9, type_code 14): flags, then the type NAME in the typmod slot
@@ -7096,6 +7379,7 @@ def decode_catalog(entries)
   end
   $ctypes ||= {}
   $etypes ||= {}
+  $read_htypes = {}
   domains = {}
   entries.each do |key, body|
     group, name, suffix = split_catalog_key(key)
@@ -7180,14 +7464,20 @@ def decode_catalog(entries)
 
     m.merge(erased[1]).merge(type: erased[0])
   end
+  # Then erase every host type use (v67) to bytea with its descriptor. A host type's name is no
+  # composite, enum or domain name.
+  $read_htypes.each_key do |hn|
+    raise "type #{hn} is both a host type and a catalog type" if $ctypes.key?(hn) || $etypes.key?(hn) || domains.key?(hn)
+  end
+  erase = ->(m) { erase_host_member(m[:domain] ? check_domain.call(m) : m, $read_htypes) }
   types.each do |t|
     next unless t[:fields]
 
-    t[:fields] = t[:fields].map { |f| f[:domain] ? check_domain.call(f) : f }
+    t[:fields] = t[:fields].map(&erase)
     $ctypes[t[:name]] = t[:fields]
   end
   tables.each do |t|
-    t[:columns] = t[:columns].map { |c| c[:domain] ? check_domain.call(c) : c }
+    t[:columns] = t[:columns].map(&erase)
   end
 
   # Every table definition has exactly one state entry, and the reverse.
@@ -8145,6 +8435,7 @@ def expected_types(fx)
         { name: f[:name], type: f[:type], not_null: f[:not_null] || false,
           precision: f[:precision], scale: f[:scale], varchar_len: f[:varchar_len],
           temporal: f[:temporal] }.merge(f[:domain] ? { domain: f[:domain] } : {})
+                                   .merge(f[:host] ? { host: f[:host] } : {})
       end }
   end + enums + domains
 end
@@ -8164,6 +8455,7 @@ def expected_tables(fx)
           .merge(c[:generated] ? { generated: c[:generated] } : {})
           .merge(c[:virtual] ? { virtual: true } : {})
           .merge(c[:domain] ? { domain: c[:domain] } : {})
+          .merge(c[:host] ? { host: c[:host] } : {})
       end,
       pk: pk_order(t),
       checks: (t[:checks] || []).map { |ck| { name: ck[:name], expr: ck[:expr], host_deps: ck[:host_deps] || [] } },

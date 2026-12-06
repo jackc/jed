@@ -977,6 +977,8 @@ func coerceRecordTextToValue(text string, ct colType, iz *inputZone) (Value, err
 			if err == nil {
 				v = enumValue(l)
 			}
+		case f.Type.Host != nil:
+			v, err = parseHost(f.Type.Host, *tokens[i])
 		case f.Type.Composite:
 			v, err = coerceRecordTextToValue(*tokens[i], f.Type, iz)
 		case f.Type.Elem != nil:

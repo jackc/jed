@@ -1,0 +1,113 @@
+# inet and cidr as HOST types — the jed-specific half (spec/design/host-types.md): the rules that
+# have no PostgreSQL counterpart (host-type name collisions, the registration-only surface) and the
+# deliberate divergences of a host type from PostgreSQL's built-in inet/cidr, each ledgered in
+# host-types.md. Not oracle-imported.
+# requires: host.types, host.operators, ddl.create_table, ddl.primary_key, ddl.foreign_key, ddl.check, ddl.generated_column, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, cast.explicit, cast.string_literal, types.i32, types.text, types.boolean, types.domain, types.composite
+# load-extension: inet
+
+# A host type's name cannot be taken by a database type (host types are found first).
+statement error 42710
+CREATE TYPE inet AS (a i32)
+
+statement error 42710
+CREATE TYPE cidr AS ENUM ('a')
+
+statement error 42710
+CREATE DOMAIN inet AS text
+
+statement error 42601
+CREATE TABLE tm (a inet(3))
+
+# The typed-literal form reads the string by the type's input.
+query T nosort
+SELECT inet '10.0.0.1/8'
+----
+10.0.0.1/8
+
+query T nosort
+SELECT INET '::1'
+----
+::1
+
+# PostgreSQL resolves abbrev('…') to abbrev(inet) because inet is its category's preferred type; a
+# host type has no type category, so the unknown literal matches both overloads (42725).
+statement error 42725
+SELECT abbrev('10.0.0.0/8')
+
+query T nosort
+SELECT abbrev('10.0.0.0/8'::cidr)
+----
+10/8
+
+# A host function in a domain check or default is 0A000 (domain.md §7).
+statement error 0A000
+CREATE DOMAIN private_net AS cidr CHECK (VALUE <<= '10.0.0.0/8')
+
+# PostgreSQL's prefix ~ and its & and | over inet are not available: jed has no & or | operator and
+# no prefix ~ (a syntax error), and no prefix operator is overloadable.
+statement error 42601
+SELECT ~ '10.0.0.1'::inet
+
+# A table CHECK, a generated column and a FOREIGN KEY over host types.
+statement ok
+CREATE TABLE nets (n cidr PRIMARY KEY, CHECK (masklen(n) >= 8))
+
+statement ok
+INSERT INTO nets VALUES ('10.0.0.0/8'), ('10.1.0.0/16')
+
+statement error 23514
+INSERT INTO nets VALUES ('0.0.0.0/0')
+
+# A host function in a stored generation expression is a follow-on (generated-columns.md §5).
+statement error 0A000
+CREATE TABLE g (addr inet, len i32 GENERATED ALWAYS AS (masklen(addr)) STORED)
+
+statement ok
+CREATE TABLE hosts (id i32 PRIMARY KEY, addr inet NOT NULL, net cidr REFERENCES nets, net2 cidr GENERATED ALWAYS AS (net) STORED)
+
+statement ok
+INSERT INTO hosts (id, addr, net) VALUES (1, '10.1.2.3/16', '10.1.0.0/16'), (2, '10.9.9.9', '10.0.0.0/8')
+
+statement error 23503
+INSERT INTO hosts (id, addr, net) VALUES (3, '10.1.2.3', '192.168.0.0/16')
+
+query ITTT nosort
+SELECT id, addr, net, net2 FROM hosts ORDER BY id
+----
+1
+10.1.2.3/16
+10.1.0.0/16
+10.1.0.0/16
+2
+10.9.9.9
+10.0.0.0/8
+10.0.0.0/8
+
+# Text in containers and concatenation renders a host value by its output.
+query T nosort
+SELECT addr || ' is up' FROM hosts WHERE id = 2
+----
+10.9.9.9 is up
+
+query T nosort
+SELECT ROW(addr, net)::text FROM hosts WHERE id = 1
+----
+(10.1.2.3/16,10.1.0.0/16)
+
+query T nosort
+SELECT to_json(addr)::text FROM hosts WHERE id = 1
+----
+"10.1.2.3/16"
+
+# jed_columns names a host-typed column's type by its name.
+query TT nosort
+SELECT name, type FROM jed_columns WHERE table_name = 'hosts' ORDER BY ordinal
+----
+id
+i32
+addr
+inet
+net
+cidr
+net2
+cidr

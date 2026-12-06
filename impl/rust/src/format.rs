@@ -201,7 +201,11 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // backs a partial exclusion (a partial GiST index serves reads, spec/design/gist.md §5.1).
 // v66: time — type code 24 with a timestamp's body, typmod slot, leaf slot and key; a decoded
 // time outside 0..=24:00:00 is corrupt (spec/design/time.md §5).
-pub(crate) const FORMAT_VERSION: u16 = 66;
+// v67: host types — type code 25 + the type's descriptor (`u16 name_len ‖ name ‖ u16 component_len ‖
+// component_id ‖ u32 version`) wherever a type is persisted (a column, a composite field, an array
+// element, a domain's base, a host-function dependency type); a host value is a `bytea` for every
+// byte rule, and a host GiST bound is `u16 len ‖ bytes` (spec/design/host-types.md §8).
+pub(crate) const FORMAT_VERSION: u16 = 67;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]

@@ -1603,6 +1603,15 @@ func coerceStringToComposite(text string, ct *compositeType, catalog *engine, iz
 			}
 			nodes[i] = node
 			fields[i] = compositeRField{name: f.Name, ty: ty}
+		case f.Type.Host != nil:
+			// A host-typed field reads its token by the type's input (host-types.md §3).
+			ht := resolveColType(f.Type, snap.types, snap.enums).Host
+			v, err := parseHost(ht, *tokens[i])
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			nodes[i] = &rExpr{kind: reConstHost, cHost: v}
+			fields[i] = compositeRField{name: f.Name, ty: resolvedTypeOfCol(f.Type, snap)}
 		case f.Type.Enum != nil:
 			// An enum field reads its token by enum_in (spec/design/enum.md §2).
 			et := snap.enumType(f.Type.Enum.Name)

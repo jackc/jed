@@ -1720,6 +1720,10 @@ def gist_decode_bound(ops, raw)
     if op[:kind] == :range
       v, pos = decode_range_body(op[:elem], raw, pos)
       v
+    elsif op[:kind] == :host
+      hl, pos = take(raw, pos, 2)
+      hb, pos = take(raw, pos, hl.unpack1("n"))
+      hb.b
     else
       ml, pos = take(raw, pos, 2)
       min, pos = take(raw, pos, ml.unpack1("n"))
@@ -1734,7 +1738,8 @@ def gist_decode_bound(ops, raw)
 end
 
 # Whether a decoded tuple bound contains another, per component: range `@>` (bounds compared through
-# their order-preserving key encodings), scalar `[min, max]` bytewise.
+# their order-preserving key encodings), scalar `[min, max]` bytewise, a host bound (v67) when the
+# host's union leaves it unchanged.
 def gist_bound_contains?(ops, outer, inner)
   ops.each_index.all? do |k|
     a = outer[k]
@@ -1746,6 +1751,9 @@ def gist_bound_contains?(ops, outer, inner)
       elem = ops[k][:elem]
       bound = ->(v, side, lower) { encode_range_key_bound(+"".b, elem, v, side, lower) }
       bound.(a, :lower, true) <= bound.(b, :lower, true) && bound.(b, :upper, false) <= bound.(a, :upper, false)
+    elsif ops[k][:kind] == :host
+      # A host bound covers another when the host's union adds nothing to it.
+      gist_comp_union(ops[k], a, b) == a
     else
       a[0] <= b[0] && b[1] <= a[1]
     end
