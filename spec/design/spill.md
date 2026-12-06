@@ -103,7 +103,9 @@ The heap comparator is the exact ORDER BY comparator plus the row's monotonicall
 position, so a full key tie retains precisely the stable full-sort order.
 
 The all-C, column-key single-table feed can push directly into this heap. On a file-backed database,
-the direct lane is admitted only when every **touched** column is a fixed scalar or a decimal
+the direct lane is admitted only when every **touched** column is a fixed scalar (a type whose
+layout class has a constant key width, `interval` included —
+[layout-classes.md](layout-classes.md) §3) or a decimal
 with a declared precision (`numeric(p,s)`, whose size is bounded); untouched slots
 are replaced by NULL in a private retained-row copy so their variable payloads are released, and the
 cross-core logical estimate `K × (8 + 40 × column_count + Σ 4 × ⌈(p + max(0, −s)) / 4⌉)` — the sum

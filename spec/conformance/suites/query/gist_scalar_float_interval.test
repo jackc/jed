@@ -1,0 +1,185 @@
+# GiST scalar `=` over the float and interval classes (gist.md §6, layout-classes.md §3's GiST-`=`
+# row): every class with a constant key width takes the in-core btree_gist opclass. The bound is
+# [min,max] over the key bytes, and each key is an equality key — -0 and +0 share one, as does every
+# NaN, and '1 month' shares one with '30 days' — so the gather finds every equal row and the residual
+# `=` keeps the result identical to a full scan.
+#
+# NOT oracle-imported: the CREATE INDEX needs btree_gist in PostgreSQL (a jed divergence, gist.md
+# §10); the rows are the plain `=` answers.
+# requires: ddl.create_table, ddl.primary_key, ddl.gist_scalar_index, query.gist_scalar_scan, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.order_by, query.where_eq, types.i32, types.f32, types.f64, types.interval, resource.cost_metering
+
+statement ok
+CREATE TABLE f (id i32 PRIMARY KEY, x f64, y f32)
+
+statement ok
+CREATE INDEX f_x_gist ON f USING gist (x)
+
+statement ok
+CREATE INDEX f_y_gist ON f USING gist (y)
+
+statement ok
+INSERT INTO f VALUES
+  (1, 1.5, 1.5),
+  (2, -0.0, -0.0),
+  (3, 0.0, 0.0),
+  (4, 'NaN', 'NaN'),
+  (5, 'Infinity', 'Infinity'),
+  (6, 1.5, 2.5),
+  (7, '-Infinity', '-Infinity'),
+  (8, NULL, NULL)
+
+statement ok
+INSERT INTO f SELECT g, NULL, NULL FROM generate_series(1001, 1060) g
+
+# The GiST bound, not a full scan, is the access path.
+query ITTII nosort
+EXPLAIN SELECT id FROM f WHERE x = 1.5
+----
+0
+Filter
+conjuncts=1
+1
+38
+1
+Scan f
+GiST bound: using f_x_gist; touched=2
+1
+36
+
+# cost: 75
+query I nosort
+SELECT id FROM f WHERE x = 1.5 ORDER BY id
+----
+1
+6
+
+query I nosort
+SELECT id FROM f WHERE x = 0 ORDER BY id
+----
+2
+3
+
+query I nosort
+SELECT id FROM f WHERE x = -0.0::f64 ORDER BY id
+----
+2
+3
+
+query I nosort
+SELECT id FROM f WHERE x = 'NaN'::f64 ORDER BY id
+----
+4
+
+query I nosort
+SELECT id FROM f WHERE y = 2.5 ORDER BY id
+----
+6
+
+query I nosort
+SELECT id FROM f WHERE y = 'Infinity'::f32 ORDER BY id
+----
+5
+
+query I nosort
+SELECT id FROM f WHERE y = 1.5::f64 ORDER BY id
+----
+1
+
+query I nosort
+SELECT id FROM f WHERE x = 1.5::f32 ORDER BY id
+----
+1
+6
+
+query I nosort
+SELECT id FROM f WHERE x = NULL ORDER BY id
+----
+
+statement ok
+UPDATE f SET x = 2.25 WHERE id = 6
+
+query I nosort
+SELECT id FROM f WHERE x = 2.25 ORDER BY id
+----
+6
+
+statement ok
+DELETE FROM f WHERE x = 1.5
+
+query I nosort
+SELECT id FROM f WHERE x = 1.5 ORDER BY id
+----
+
+statement ok
+CREATE TABLE iv (id i32 PRIMARY KEY, d interval)
+
+statement ok
+CREATE INDEX iv_d_gist ON iv USING gist (d)
+
+statement ok
+INSERT INTO iv VALUES
+  (1, '1 month'),
+  (2, '30 days'),
+  (3, '720 hours'),
+  (4, '1 day'),
+  (5, '-1 month'),
+  (6, '1 year'),
+  (7, NULL)
+
+statement ok
+INSERT INTO iv SELECT g, NULL FROM generate_series(1001, 1060) g
+
+query ITTII nosort
+EXPLAIN SELECT id FROM iv WHERE d = '1 month'
+----
+0
+Filter
+conjuncts=1
+1
+38
+1
+Scan iv
+GiST bound: using iv_d_gist; touched=2
+1
+36
+
+# cost: 112
+query IT nosort
+SELECT id, d FROM iv WHERE d = '1 month' ORDER BY id
+----
+1
+1 mon
+2
+30 days
+3
+720:00:00
+
+query I nosort
+SELECT id FROM iv WHERE d = '360 days' ORDER BY id
+----
+6
+
+query I nosort
+SELECT id FROM iv WHERE d = '24 hours' ORDER BY id
+----
+4
+
+statement ok
+CREATE TABLE booking (id i32 PRIMARY KEY, rate f64, len interval, during i32range,
+  EXCLUDE USING gist (rate WITH =, during WITH &&),
+  EXCLUDE USING gist (len WITH =, during WITH &&))
+
+statement ok
+INSERT INTO booking VALUES (1, 1.0, '1 day', '[1,10)')
+
+statement error 23P01
+INSERT INTO booking VALUES (2, 1.0, '2 days', '[5,15)')
+
+statement error 23P01
+INSERT INTO booking VALUES (3, 2.0, '24 hours', '[5,15)')
+
+statement ok
+INSERT INTO booking VALUES (4, -0.0, '-1 day', '[5,15)')
+
+statement error 23P01
+INSERT INTO booking VALUES (5, 0.0, '3 days', '[6,8)')

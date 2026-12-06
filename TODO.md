@@ -565,9 +565,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       WHERE over rows in hand, aggregate operands, cast loops), and an assignment cast from a host
       type into a built-in column (host-types.md §5.2) (all three cores).
   - [x] Step 1 — the cores' per-type lists become tests on the layout class
-    (behavior-preserving). _(size: L)_ The §3 widening rows (interval in the key peel, merge,
-    estimator and top-k; floats and interval in the GiST `=` opclass; non-integer fixed classes in
-    the packed array region, array containment and the integer lane) remain, each a pin change.
+    (behavior-preserving). _(size: L)_
+  - [x] The §3 widening rows: interval in the key peel, merge, estimator and top-k; floats and
+    interval in the GiST `=` opclass; the temporal types in the packed array region (folded into
+    v68), array containment and the integer `GROUP BY` lane (all three cores). No existing corpus
+    value moved. _Follow-on:_ the stored-bytes equality (beyond `text`/`bytea`) and order predicate
+    rows.
   - [x] Step 2 — host types of class `bytes(n)` and `int*` (format v68: class, width and a flags
     byte whose bit 6 marks a type's own GiST opclass). _(size: L)_ Follow-ons: the `bool` class;
     a host GiST opclass on an integer class; `EXCLUDE` over a host column; GIN over `host[]`.

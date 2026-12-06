@@ -131,18 +131,18 @@ built-in type anything it does not get today.
 |---|---|---|
 | Fixed leaf slot (kind 0 fixed), eager decode, flat logical size | every class with a constant body width | none |
 | `fixed_key`, unframed index key slot | every class with a constant key width | none |
-| Fixed-width table-key peel (index-order walk, foreign-key reverse tail), adjacency merge of key intervals, the estimator's key width | every class with a constant key width | adds `interval`, which today's lists omit |
-| The scalar `=` GiST opclass | every class with a constant key width | adds `float32` and `float64` (no opclass, `42704`, today) and `interval` (deferred, `0A000`, today) — [gist.md §6](gist.md) |
+| Fixed-width table-key peel (index-order walk, foreign-key reverse tail), adjacency merge of key intervals, the estimator's key width | every class with a constant key width | adds `interval` (landed) |
+| The scalar `=` GiST opclass | every class with a constant key width | adds `float32` and `float64` (were `42704`) and `interval` (was `0A000`) (landed) — [gist.md §6](gist.md) |
 | Elided primary-key column | `bool`, `int*`, `bytes(n)` | none |
 | Base-plus-offset regions (kinds 1, 6) | `int*`, `decimal` slots of 2/4/8; `bytes(n)` for `n` ∈ {2, 4, 8} (§14 item 6) | none (no built-in is `bytes(2\|4\|8)`) |
 | Dictionary region (kind 2), large-value compression and overflow | `varbytes` (and the other variable classes for large values) | none |
-| Top-k heap admission | every class with a constant body width | adds `interval`, which today's list omits |
-| Integer `GROUP BY` lane | `int*` | adds `date`, `time`, `timestamp`, `timestamptz`; today only the integer types |
+| Top-k heap admission | every class with a constant body width | adds `interval` (landed) |
+| Integer `GROUP BY` lane | `int*` | adds `date`, `time`, `timestamp`, `timestamptz` (landed) |
 | Histogram interpolation | `int*`, `decimal` | none |
 | Equality predicate on stored bytes | `bool`, `int*`, `bytes(n)`, `varbytes`, when the type uses class equality | adds the fixed-width classes; today only `text` and `bytea` |
 | Order predicate on stored bytes | the same classes, when the type uses class order | new for every type |
-| Packed element region of an array (kind 4) | arrays of `int*` | adds `date[]`, `time[]`, `timestamp[]`, `timestamptz[]`; today only the integer types |
-| Array containment on stored bytes (span atom over an array) | elements of `int*`, `varbytes` with class equality | adds the temporal element types; today `i16`/`i32`/`i64`, `text`, `bytea` |
+| Packed element region of an array (kind 4) | arrays of `int*` | adds `date[]`, `time[]`, `timestamp[]`, `timestamptz[]` (landed, in format v68) |
+| Array containment on stored bytes (span atom over an array) | elements of `int*`, `varbytes` with class equality | adds the temporal element types (landed) |
 
 Where a row changes nothing for built-in types, replacing the list is behavior-preserving and the
 corpus does not move. Where it adds something, the lane a statement takes can change, and with it
@@ -151,7 +151,15 @@ rows are pin changes: they land in all three cores at once with the corpus value
 the class test keeps today's exception explicitly. Step 1 of §13 takes only the rows marked
 "none"; every other row is a class test with its exception named by class (`interval` excluded
 from the table-key peel, the integer lane taking the integer types only), each a separate pin
-change. The table is the result of step 1's line-by-line check of every list (2026-12-06): the
+change. Those rows — the key peel, merge and estimator width, the GiST `=` opclass, top-k, the
+integer lane, the packed element region and array containment — landed together after step 2
+(2026-12-06). No existing corpus value moved, which is what the rows anticipated: the widened paths
+were not exercised for the newly admitted types before. The `array_typmod_table` golden moved (its
+`timestamp[]` and `timestamptz[]` columns now pack), folded into the unreleased v68. New coverage
+pins each widened path against the old one (`query/layout_class_widening.test`,
+`query/gist_scalar_float_interval.test`, `resource/query_memory_lane_temporal.test`, the
+`gist_scalar_wide` NoREC relation). The two stored-bytes predicate rows (equality beyond `text` and
+`bytea`, and order) are not yet built. The table is the result of step 1's line-by-line check of every list (2026-12-06): the
 key-width row, the GiST row and the two array rows were found then, as were two lists that
 duplicate another (a second key-width list in Rust, the string-payload list in Rust and
 TypeScript), which step 1 folds into the class test. Two type lists stay by name after step 1:

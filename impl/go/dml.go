@@ -512,25 +512,25 @@ func ginElementAdmitted(elem colType) bool {
 }
 
 // isGistScalarType reports whether the scalar `=` GiST opclass admits this column type (gist.md §6):
-// a type with an equality whose layout class's key IS its body at a constant width (bool, int*,
-// bytes(n) — layout-classes.md §3), so the bound is [min,max] over the key bytes compared raw (no
-// decode, no collation). The float classes (a canonicalized key) are §3's GiST-`=` widening row.
+// a type with an equality whose layout class has a constant key width (bool, int*, float*, bytes(n),
+// interval — layout-classes.md §3), so the bound is [min,max] over the key bytes compared raw (no
+// decode, no collation). Each such key is an equality key: equal values share it (-0 and +0, every
+// NaN, '1 month' and '30 days'), so a bracket over key bytes finds every equal row.
 func isGistScalarType(ty dataType) bool {
 	if ty.Host != nil {
 		return ty.Host.gistScalar()
 	}
 	s, ok := ty.AsScalar()
-	return ok && s.hasEquality() && s.keyIsBodyFixed()
+	return ok && s.hasEquality() && s.classKeyWidth() > 0
 }
 
 // isGistDeferredScalarType reports a keyable scalar the GiST scalar `=` opclass will eventually admit
-// but defers this slice (gist.md §6/§11): a type with an equality of the varbytes, decimal or
-// interval class (text, bpchar, bytea, decimal, interval). A column of one is 0A000 ("not supported
-// yet"), not 42704.
+// but defers this slice (gist.md §6/§11): a type with an equality of the varbytes or decimal class
+// (text, bpchar, bytea, decimal), whose key is variable-width or collation-sensitive. A column of one
+// is 0A000 ("not supported yet"), not 42704.
 func isGistDeferredScalarType(ty dataType) bool {
 	s, ok := ty.AsScalar()
-	return ok && s.hasEquality() &&
-		(s.isClass(layoutVarbytes) || s.isClass(layoutDecimal) || s.isClass(layoutInterval))
+	return ok && s.hasEquality() && (s.isClass(layoutVarbytes) || s.isClass(layoutDecimal))
 }
 
 // ginEntries builds a GIN index's entry keys for one row (spec/design/gin.md §4): one entry per

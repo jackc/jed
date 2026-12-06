@@ -686,7 +686,8 @@ func TestRegistryCoversCatalog(t *testing.T) {
 // pushdown — it gates on IsFixedWidth. So IsFixedWidth MUST be true exactly when WidthBytes is
 // nonzero; this pins the two partitions together so a newly-added type cannot drift them apart
 // (the latent gap this guards against — a mis-parsed key on a multi-column index with a
-// text/decimal/bytea/interval trailing key column under an equality on the leading column).
+// text/decimal/bytea trailing key column under an equality on the leading column). interval's
+// 16-byte span key is constant-width (layout-classes.md §3), so it skips like the others.
 func TestIsFixedWidthPartitionsWidthBytes(t *testing.T) {
 	t.Parallel()
 	for _, st := range allScalarTypes() {
@@ -695,13 +696,13 @@ func TestIsFixedWidthPartitionsWidthBytes(t *testing.T) {
 		}
 	}
 	// The concrete partition, spelled out so the intent is legible and all 14 types are accounted
-	// for (4 variable-width + 10 fixed-width).
-	for _, st := range []scalarType{scalarText, scalarDecimal, scalarBytea, scalarInterval} {
+	// for (3 variable-width + 11 fixed-width).
+	for _, st := range []scalarType{scalarText, scalarDecimal, scalarBytea} {
 		if st.IsFixedWidth() {
 			t.Errorf("%v should be variable-width", st)
 		}
 	}
-	for _, st := range []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarBool, scalarUuid, scalarTimestamp, scalarTimestamptz, scalarFloat32, scalarFloat64, scalarDate} {
+	for _, st := range []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarBool, scalarUuid, scalarTimestamp, scalarTimestamptz, scalarFloat32, scalarFloat64, scalarDate, scalarInterval} {
 		if !st.IsFixedWidth() {
 			t.Errorf("%v should be fixed-width", st)
 		}

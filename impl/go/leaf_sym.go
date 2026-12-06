@@ -951,15 +951,16 @@ func (r *lazyRegion) arrValue(i int) Value {
 	half := uint64(1) << (8*w - 1)
 	elems := make([]Value, c)
 	var host *hostTypeEntry
-	if r.ty.Elem != nil && r.ty.Elem.Host != nil {
+	if r.ty.Elem.Host != nil {
 		host = r.ty.Elem.Host
 	}
+	es := r.ty.Elem.Scalar
 	for e := range elems {
 		n := int64(base + getBits(data, bit, bw) - half)
 		if host != nil {
 			elems[e] = hostIntValueOf(host, n)
 		} else {
-			elems[e] = IntValue(n)
+			elems[e] = intClassValue(es, n)
 		}
 		bit += bw
 	}
@@ -1187,13 +1188,29 @@ func arrElemWidthOf(ty colType) int {
 }
 
 // packedArrayElemWidth is the element width of an array the packed element region (kind 4) serves, 0
-// for none: an integer class's body width (layout-classes.md §3), for the integer types only — the
-// temporal types of those classes are §3's "Packed element region" widening row, a pin change.
+// for none: an integer class's body width (layout-classes.md §3) — the integers, date, time and the
+// two timestamps, whose bodies are all the int-be-signflip codec.
 func packedArrayElemWidth(s scalarType) int {
-	if !s.IsInteger() {
+	if !s.classInteger() {
 		return 0
 	}
 	return s.classBodyWidth()
+}
+
+// intClassValue is the value of an integer-class scalar s whose body decodes to n: the value kind
+// is the type's, the payload the integer itself.
+func intClassValue(s scalarType, n int64) Value {
+	switch s {
+	case scalarDate:
+		return DateValue(int32(n))
+	case scalarTime:
+		return TimeValue(n)
+	case scalarTimestamp:
+		return TimestampValue(n)
+	case scalarTimestamptz:
+		return TimestamptzValue(n)
+	}
+	return IntValue(n)
 }
 
 // getBits reads bw bits at bit offset at, MSB-first.

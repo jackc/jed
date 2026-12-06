@@ -13,10 +13,6 @@ var (
 	scalarLayoutOf  [scalarTime + 1]scalarLayoutRow
 	scalarBodyWidth [scalarTime + 1]uint8
 	scalarKeyWidth  [scalarTime + 1]uint8
-	// scalarPeelWidth is scalarKeyWidth less the interval CLASS: the width the table-key peel, the
-	// foreign-key reverse tail, the adjacency merge of key intervals and the estimator take
-	// (scalarType.WidthBytes). layout-classes.md §3 lists admitting interval there as a pin change.
-	scalarPeelWidth [scalarTime + 1]uint8
 	// hostClassOfCode maps a host descriptor's class byte to its class, and hostClassCodeOK says
 	// whether a host may claim it (layout_classes.toml `code`, `host`; host-types.md §8).
 	hostClassOfCode [256]layoutClass
@@ -38,9 +34,6 @@ func init() {
 		scalarLayoutOf[st] = row
 		scalarBodyWidth[st] = uint8(layoutWidth(layoutClasses[row.class].bodyWidth, row.param))
 		scalarKeyWidth[st] = uint8(layoutWidth(layoutClasses[row.class].keyWidth, row.param))
-		if row.class != layoutInterval {
-			scalarPeelWidth[st] = scalarKeyWidth[st]
-		}
 	}
 }
 
@@ -171,8 +164,9 @@ func colKeySlot(ct colType, collated bool) (keySlot, bool) {
 
 // peelWidth is a catalog type's constant key width for the planner's fixed-width key paths (the
 // table-key peel, the foreign-key reverse tail, the adjacency merge, the estimator's key width, top-k
-// admission): a scalar's WidthBytes (the interval class excepted), a host type's class key width
-// (host-types.md §8). 0 for every other type.
+// admission): a scalar's WidthBytes, a host type's class key width (host-types.md §8). 0 for every
+// other type. Every consumer only skips, compares or counts key bytes — none decodes a value from
+// them, so interval's lossy span key (1 month and 30 days share it) is admitted.
 func (t dataType) peelWidth() int {
 	if h := t.Host; h != nil && t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil {
 		return h.keyWidth()

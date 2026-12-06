@@ -164,7 +164,7 @@ const (
 // equality of their stored bodies (strict element equality over text/bytea is byte order; integers
 // are a fixed-width bijective codec). width == 0 is a u16-length-prefixed body.
 type elemCodec struct {
-	width int  // > 0: a fixed-width big-endian integer body
+	width int  // > 0: a fixed-width int-be-signflip body (an integer layout class)
 	text  bool // a text element (validated UTF-8)
 }
 
@@ -572,10 +572,10 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		case es.isClass(layoutVarbytes) && es.usesClassEquality():
 			// text and bytea elements (layout-classes.md §3): equal bodies ⇔ equal elements.
 			elem = elemCodec{text: es.IsText()}
-		case es.IsInteger():
-			// The integer types of an integer class; the temporal ones are §3's array-containment
-			// widening row, a pin change of its own.
-			elem = elemCodec{width: es.WidthBytes()}
+		case es.classInteger():
+			// An integer class (the integers, date, time, the two timestamps): equal int-be-signflip
+			// bodies ⇔ equal elements (layout-classes.md §3).
+			elem = elemCodec{width: es.classBodyWidth()}
 		default:
 			return nil
 		}
@@ -594,6 +594,9 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 				fits = len(v.str()) <= 0xFFFF
 			case es.IsInteger() && v.kind == ValInt:
 				fits = es.InRange(v.num)
+			case !es.IsInteger() && t.Elem.Host == nil && v.kind == intClassValue(es, 0).kind:
+				// A temporal element of the column's own type: every value of it has a body.
+				fits = true
 			case es.IsInteger() && t.Elem.Host != nil && v.kind == ValHost && v.hostIsInt():
 				// An integer-class host element: its lane value, encoded as its class's integer.
 				fits = es.InRange(v.num)

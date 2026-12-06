@@ -671,7 +671,8 @@ point-set/range intersection).
     clip holds a non-equality comparison must be steppable too. Otherwise the index has no
     interval-set candidate. Any member before `t` is fine: its probe bytes are known. With only the
     leading member consumed this is the leading-column rule.
-  - **Canonicalization.** When every key column is fixed-width the tuple intervals are sorted and
+  - **Canonicalization.** When every key column is fixed-width (a constant-key-width class,
+    `interval` included) the tuple intervals are sorted and
     merged as the PK's are, byte-adjacent closed intervals included. Otherwise they are not merged
     across prefixes: the prefixes are distinct self-delimiting byte strings, so their interval groups
     are already disjoint and in byte order, and each group's final intervals are already canonical.
@@ -1372,7 +1373,8 @@ stable sort's tie-break. It engages when:
   is never walked — the §12 read-safety rule). *Exactly*, because a strict prefix of a *multi*-column
   index would tie-break by the remaining index columns rather than the PK, diverging from the eager
   sort (the composite-PK reverse trap again);
-- the table's **PK is fixed-width**, so the row's storage key is a known fixed length **peeled off the
+- the table's **PK is fixed-width** (each column's layout class has a constant key width, `interval`
+  included — [layout-classes.md](layout-classes.md) §3), so the row's storage key is a known fixed length **peeled off the
   END of each index entry key** (the "key-suffix skip" — this is what lets the indexed column itself
   be variable-width `text`/collated without parsing the index prefix);
 - there is a **`LIMIT`**. Without one, walking the whole index + one point lookup per row costs *more*

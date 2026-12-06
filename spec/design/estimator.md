@@ -543,7 +543,8 @@ The following rules cover additional units:
   [cost.md](cost.md) §8) are zero without admitted value-size facts; constant operands may compute their exact structural work;
 - constant regex compilation may count its exact compiled-program work; a parameter pattern uses
   no extra until statistics/model data define one;
-- `hash_build`/`hash_probe` use exact encoded bytes for fixed-width keys and
+- `hash_build`/`hash_probe` use exact encoded bytes for fixed-width keys (a constant-key-width layout
+  class, `interval`'s 16 included — [layout-classes.md](layout-classes.md) §3) and
   `default_variable_key_bytes` for a variable-width or unknown key, never less than the runtime
   minimum of one per inspected key; estimated bucket verification uses estimated join candidates
   and includes each composite part's four-byte length frame;

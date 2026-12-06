@@ -342,9 +342,10 @@ bounded-spill lane) but never on the core.
 contract, because it decides what a statement reserves:
 
 - *Shape.* One base table under a full or primary-key-bounded scan; one grouping
-  set that is either `()` (whole-table) or a single integer key, with no
-  `GROUPING()`. The key is a bare integer column, or one grouping expression whose
-  resolved type is an integer and that is on the safe-to-discard allowlist
+  set that is either `()` (whole-table) or a single key of an integer layout class
+  ([layout-classes.md](layout-classes.md) §3: an integer, `date`, `time`, `timestamp` or
+  `timestamptz`), with no `GROUPING()`. The key is a bare column of such a type, or one
+  grouping expression whose resolved type is one and that is on the safe-to-discard allowlist
   ([cost.md](cost.md) §6.1) (`GROUP BY amount / 1000`). The choice is made after the
   uncorrelated pass (cost.md "Subqueries"), so an uncorrelated subquery key such as
   `GROUP BY (SELECT 1)` is a constant integer key and takes the lane. Every aggregate is one of

@@ -5120,7 +5120,8 @@ STRING_TYPES = %w[text bpchar bytea json].freeze
 KEY_DERIVABLE_TYPES = %w[i16 i32 i64 date time timestamp timestamptz boolean uuid].freeze
 FIXED_KEY_TYPES = (KEY_DERIVABLE_TYPES + %w[f32 f64 interval]).freeze
 OFFSET_TYPES = %w[i16 i32 i64 date time timestamp timestamptz].freeze
-PACKED_ARRAY_WIDTH = { "i16[]" => 2, "i32[]" => 4, "i64[]" => 8 }.freeze
+PACKED_ARRAY_WIDTH = { "i16[]" => 2, "i32[]" => 4, "i64[]" => 8, "date[]" => 4, "time[]" => 8,
+                       "timestamp[]" => 8, "timestamptz[]" => 8 }.freeze
 TAG_INLINE_BARE = 0x05
 LEAF_FIXED_KEY = 1
 LEAF_KEY_PREFIX = 2

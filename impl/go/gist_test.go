@@ -57,10 +57,10 @@ func TestGistCreateAndQuery(t *testing.T) {
 func TestGistDivergences(t *testing.T) {
 	t.Parallel()
 	db := mustSession(memDB(), SessionOptions{})
-	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, r i32range, s i32range, f f64, txt text)")
-	// A GiST index on a non-keyable, non-range type (float) → 42704 (no GiST opclass at all, §6).
-	if got := errCode(t, db, "CREATE INDEX ON t USING gist (f)"); got != "42704" {
-		t.Errorf("gist on float: got %s, want 42704", got)
+	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, r i32range, s i32range, j json, txt text)")
+	// A GiST index on a type with no equality (json) → 42704 (no GiST opclass at all, §6).
+	if got := errCode(t, db, "CREATE INDEX ON t USING gist (j)"); got != "42704" {
+		t.Errorf("gist on json: got %s, want 42704", got)
 	}
 	// A keyable-but-deferred scalar (text) → 0A000 (on the roadmap, the GIN element-staging precedent).
 	if got := errCode(t, db, "CREATE INDEX ON t USING gist (txt)"); got != "0A000" {
@@ -300,8 +300,8 @@ func TestExcludeTypeErrors(t *testing.T) {
 	if got := errCode(t, db, "CREATE TABLE b (id i32 PRIMARY KEY, s text, EXCLUDE USING gist (s WITH =))"); got != "0A000" {
 		t.Errorf("= on deferred text: got %s, want 0A000", got)
 	}
-	if got := errCode(t, db, "CREATE TABLE c (id i32 PRIMARY KEY, f f64, EXCLUDE USING gist (f WITH =))"); got != "42704" {
-		t.Errorf("= on no-opclass f64: got %s, want 42704", got)
+	if got := errCode(t, db, "CREATE TABLE c (id i32 PRIMARY KEY, j json, EXCLUDE USING gist (j WITH =))"); got != "42704" {
+		t.Errorf("= on no-opclass json: got %s, want 42704", got)
 	}
 	if got := errCode(t, db, "CREATE TABLE d (id i32 PRIMARY KEY, n i32, EXCLUDE USING gist (n WITH <))"); got != "0A000" {
 		t.Errorf("unsupported operator: got %s, want 0A000", got)

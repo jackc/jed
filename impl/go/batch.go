@@ -141,8 +141,9 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 		}
 	case 1:
 		// Single-key GROUP BY (Stage 2): the sole master grouping column is this key, its synthetic
-		// slot is 0, and the key is a bare scalar-INTEGER column of the base table (so the int64
-		// bucket key is a bijection of the scalar path's distinctRowKey — see file header).
+		// slot is 0, and the key is a bare column of an integer layout class (an integer, date, time
+		// or timestamp — so the int64 bucket key is a bijection of the scalar path's distinctRowKey —
+		// see file header).
 		if len(plan.groupKeys) != 1 || plan.groupKeys[0] != gset.keyCols[0] {
 			return false
 		}
@@ -155,12 +156,12 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 		}
 		if len(plan.groupExprs) == 1 {
 			// An expression key (memory.md §5.4): its synthetic slot follows the table's columns, its
-			// result is an integer (so the int64 bucket is again a bijection), and it is safe to
-			// discard, since a run that evaluates it is always an attempt (cost.md §6.1).
+			// result is of an integer layout class (so the int64 bucket is again a bijection), and it
+			// is safe to discard, since a run that evaluates it is always an attempt (cost.md §6.1).
 			if gset.keyCols[0]-rel.offset != len(store.colTypes) {
 				return false
 			}
-			if _, ok := intType(plan.groupExprTypes[0]); !ok || !discardSafe(plan.groupExprs[0]) {
+			if st, ok := resolvedRangeElementScalar(&plan.groupExprTypes[0]); !ok || !st.classInteger() || !discardSafe(plan.groupExprs[0]) {
 				return false
 			}
 			break
@@ -170,7 +171,7 @@ func (db *engine) vectorizedAggEligible(plan *selectPlan) bool {
 			return false
 		}
 		ct := store.colTypes[ord]
-		if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !ct.Scalar.IsInteger() {
+		if ct.Composite || ct.Elem != nil || ct.RangeElem != nil || !ct.Scalar.classInteger() {
 			return false
 		}
 	default:

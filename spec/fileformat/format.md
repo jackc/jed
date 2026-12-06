@@ -49,8 +49,11 @@ no length prefix in the value codec, a fixed `n`-byte leaf slot, the bytes thems
 (unframed, constant width), primary-key elision, a step-only histogram — and for `n` = 2, 4 or 8
 also kinds 1 and 6 over the `i16`/`i32`/`i64` its body would encode. `bytes(16)` is byte-for-byte
 `uuid` (code 8). An array of an integer-class host type takes the packed element region (kind 4)
-an array of the integer type of that width takes. A file with no host type is byte-identical to
-v67 apart from the version byte and the meta CRC; a `varbytes` host type's descriptor grows by two
+an array of the integer type of that width takes. **Kind 4 also serves `date[]`, `time[]`,
+`timestamp[]` and `timestamptz[]`** (their elements' bodies are the same `int-be-signflip` integers,
+layout-classes.md §3), so a leaf holding such an array column may differ from v67's
+(`array_typmod_table` moves). A file with no host type and no temporal array column is
+byte-identical to v67 apart from the version byte and the meta CRC; a `varbytes` host type's descriptor grows by two
 bytes (class 0, then flags: `0x40` for `inet` and `cidr`, which register `inet_ops`). The `host_inet_table` and `host_layouts_table` goldens pin the shapes.
 Readers accept only the exact current version.
 
@@ -256,7 +259,8 @@ Only the leaf page (`page_type 2`) of a table or index B+tree changes (*Leaf nod
   length;
 - a leaf may store the **prefix its keys share** once;
 - a column region may be **base plus offsets** (integer-like fixed-width columns), a **dictionary**
-  (string columns), or **bit-packed** (integer arrays), each only when that is smaller.
+  (string columns), or **bit-packed** (arrays of an integer layout class), each only when that is
+  smaller.
 
 The last two make a leaf's size depend on its keys and rows, so the split and merge rules measure
 `Σ record_size + leafOverhead − savings` (*Fan-out*). Interior, catalog, overflow, free-list,
@@ -2011,8 +2015,10 @@ larger saving, kind `1` on a tie.
   ```
   saving = N − 2 − 2·D + dup           when D ≤ 256 and this is positive, else 0
   ```
-- **Kind 4, packed integer arrays** — an `i16[]`, `i32[]` or `i64[]` column (element width `w` of
-  2, 4 or 8 bytes), when **every** value is NULL, the empty array, or an inline-plain (`0x00`)
+- **Kind 4, packed integer arrays** — an array column whose element type has an integer layout class
+  ([../design/layout-classes.md](../design/layout-classes.md) §3): `i16[]`, `i32[]`, `i64[]`,
+  `date[]`, `time[]`, `timestamp[]`, `timestamptz[]` (element width `w` of 2, 4 or 8 bytes; the
+  temporal element types since v68), or an integer-class host type's array, when **every** value is NULL, the empty array, or an inline-plain (`0x00`)
   array with one dimension, lower bound 1, no NULL element (`HAS_NULLS` clear) and 1 to 254
   elements. `N` **count** bytes (`255` = NULL, `0` = the empty array, else the element count), the
   **base** — the smallest element body over the whole region as an unsigned big-endian integer at

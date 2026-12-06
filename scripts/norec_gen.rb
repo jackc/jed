@@ -145,6 +145,10 @@
 #              the equivalent sibling <@ spelling over the wrapped COALESCE(col, col) defeats the bound.
 #   gist_inl — GiST range @> and fixed-width scalar = sibling operands bound the inner; equivalent
 #              <@ and paired-inequality spellings defeat the bounds.
+#   gist_scalar_wide — the GiST scalar `=` opclass over f64 and interval (layout-classes.md §3):
+#              `x = c` gathers through the index; `x >= c AND x <= c` full-scans. -0/+0, NaN and
+#              '1 mon'/'30 days' are equal-but-distinct-body values; plus an interval primary key
+#              under an index-order walk (`ORDER BY n LIMIT k`) against the `n + 0` spelling.
 #   gist_partial — a partial GiST index (WHERE live) bounds `live AND r && Q` only when the WHERE
 #              implies its predicate; `live AND Q && COALESCE(r, r)` full-scans. Same rows.
 #   gist_multicol — a multi-column GiST index (room, during) bounds `room = c AND during && Q` (every
@@ -749,6 +753,11 @@ HOST_SPAN_REQ = %w[host.types host.operators host.key_bounds ddl.create_table dd
 GIST_SCALAR_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_scalar_index query.gist_scalar_scan
                      dml.insert dml.insert_multi_row query.select query.order_by
                      query.comparison_order query.logical_connectives types.i32 query.where_eq].freeze
+GIST_SCALAR_WIDE_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_scalar_index ddl.secondary_index
+                          query.gist_scalar_scan query.order_by_index_scan dml.insert
+                          dml.insert_multi_row query.select query.order_by query.limit
+                          query.comparison_order query.logical_connectives query.where_eq
+                          expr.arithmetic types.i32 types.f64 types.interval].freeze
 PREDICATE_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                    query.comparison_order query.order_by query.logical_connectives expr.between
                    expr.in_list expr.comparison_value types.i32 null.three_valued].freeze
@@ -4590,6 +4599,58 @@ def gen_gist_scalar(seed)
   out.join("\n") + "\n"
 end
 
+# --- scenario: GiST scalar `=` over the float and interval classes (gist.md §6) ---------------------
+# Each value carries its equality class: -0/+0 share one, NaN is equal to itself, and an interval's
+# class is its span (months × 30 days + days, then micros) — '1 mon', '30 days' and '720:00:00' are
+# one class. `x = c` through the GiST index and `x >= c AND x <= c` (no GiST strategy) must match.
+GIST_WIDE_FLOATS = [["-0.0", 0], ["0.0", 0], ["1.5", 1], ["2.25", 2], ["'NaN'", 3], ["'Infinity'", 4],
+                    ["'-Infinity'", 5]].freeze
+GIST_WIDE_INTERVALS = [["'1 mon'", 30], ["'30 days'", 30], ["'720:00:00'", 30], ["'1 day'", 1],
+                       ["'24:00:00'", 1], ["'2 days'", 2], ["'-1 mon'", -30], ["'1 year'", 360]].freeze
+
+def gen_gist_scalar_wide(seed)
+  rng = Random.new(seed)
+  ids = (1..40).to_a.sample(14, random: rng).sort
+  null_id = ids.sample(random: rng)
+  rows = ids.map do |id|
+    next [id, nil, nil] if id == null_id
+
+    [id, GIST_WIDE_FLOATS.sample(random: rng), GIST_WIDE_INTERVALS.sample(random: rng)]
+  end
+  out = header(seed, GIST_SCALAR_WIDE_REQ, "GiST scalar `=` over f64 and interval vs the paired-inequality full scan")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, x f64, d interval)")
+  values = rows.map do |id, f, i|
+    "(#{id}, #{f.nil? ? 'NULL' : "#{f[0]}::f64"}, #{i.nil? ? 'NULL' : "#{i[0]}::interval"})"
+  end
+  stmt(out, "INSERT INTO t VALUES #{values.join(', ')}")
+  stmt(out, "CREATE INDEX t_x_gist ON t USING gist (x)")
+  stmt(out, "CREATE INDEX t_d_gist ON t USING gist (d)")
+  pair = lambda do |col, lit, cls, at|
+    exp = rows.select { |r| r[at] && r[at][1] == cls }.map { |r| r[0].to_s }
+    out << "# GiST `=` bound vs the full-scan spelling — MUST match"
+    q(out, "I", "SELECT id FROM t WHERE #{col} = #{lit} ORDER BY id", exp)
+    q(out, "I", "SELECT id FROM t WHERE #{col} >= #{lit} AND #{col} <= #{lit} ORDER BY id", exp)
+  end
+  GIST_WIDE_FLOATS.sample(3, random: rng).each { |lit, cls| pair.call("x", "#{lit}::f64", cls, 1) }
+  GIST_WIDE_INTERVALS.sample(3, random: rng).each { |lit, cls| pair.call("d", "#{lit}::interval", cls, 2) }
+
+  # An interval primary key under the secondary-index order walk: the walk peels the 16-byte PK
+  # suffix off each index entry (cost.md §3); `n + 0` keeps the eager sort. n is distinct, so the
+  # window is a total order.
+  spans = (1..12).to_a.sample(8, random: rng)
+  ns = (1..50).to_a.sample(8, random: rng)
+  wrows = spans.each_with_index.map { |h, i| [i + 1, h, ns[i]] }
+  stmt(out, "CREATE TABLE w (k interval PRIMARY KEY, id i32, n i32)")
+  stmt(out, "INSERT INTO w VALUES #{wrows.map { |id, h, n| "('#{h} hours', #{id}, #{n})" }.join(', ')}")
+  stmt(out, "CREATE INDEX w_n ON w (n)")
+  limit = rng.rand(1..6)
+  exp = wrows.sort_by { |_id, _h, n| n }.first(limit).map { |id, _, _| id.to_s }
+  out << "# index-order walk over an interval PK vs the eager sort — MUST match"
+  q(out, "I", "SELECT id FROM w ORDER BY n LIMIT #{limit}", exp)
+  q(out, "I", "SELECT id FROM w ORDER BY n + 0 LIMIT #{limit}", exp)
+  out.join("\n") + "\n"
+end
+
 # --- scenario: an EXCLUDE USING btree backing index as an access path (gist.md §7.2) --------------
 # `EXCLUDE (code WITH =, tag WITH =)` — btree, PostgreSQL's default method — backs itself with an
 # ordinary non-unique ordered index on (code, tag), which bounds `code = c` like any index; a partial
@@ -7849,6 +7910,7 @@ SCENARIOS = {
   "grouped_fold" => method(:gen_grouped_fold),
   "gist" => method(:gen_gist),
   "gist_scalar" => method(:gen_gist_scalar),
+  "gist_scalar_wide" => method(:gen_gist_scalar_wide),
   "gist_partial" => method(:gen_gist_partial),
   "gist_multicol" => method(:gen_gist_multicol),
   "gist_host" => method(:gen_gist_host),

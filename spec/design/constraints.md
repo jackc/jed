@@ -758,7 +758,8 @@ the engine picks a **reverse access path** on the child table, deterministically
    members in key order) and every **ordered B-tree secondary index**, unique or not, that is
    **not partial** and whose leading `k` keys are **plain columns** (an expression key, GIN, GiST,
    or a partial index never qualifies: a partial index can omit a referencing row). Every key
-   column after the leading `k` must be a **fixed-width scalar**, so an entry's storage-key suffix
+   column after the leading `k` must be a **fixed-width scalar** (a constant-key-width layout class,
+   `interval` included — [layout-classes.md](layout-classes.md) §3), so an entry's storage-key suffix
    can be located by skipping fixed-width slots (the [indexes.md §5.1](indexes.md) rule); a child
    PK always qualifies on this point, since its tail is the rest of the storage key itself. A child
    key is usable whatever the paired types (§6.2 step 5): every admitted equality is exact, so the

@@ -371,20 +371,26 @@ column beside a `&&` range column — the canonical exclusion shape (§7). Stand
 (cost-inferior) alternative to the ordered B-tree and not something a user would reach for; it exists
 for the constraint case.
 
-**GX2 ships the FIXED-WIDTH keyables first** — the integers, `boolean`, `uuid`, `date`, `timestamp`,
-`timestamptz` (exactly GIN's `is_gin_element_type` set) — whose key encoding is collation-free and
-infallible. The **variable-width / collation-sensitive** keyables — `text`, `bpchar`, `bytea`, `decimal`,
-`interval` — are a deferred follow-on (§11): a column of one is `0A000` ("not supported yet", on the
-roadmap), the GIN element-staging precedent. A column with no GiST opclass at all (`float` / `json` /
-`array` / composite / `jsonpath`) is `42704` ("no default operator class", PG's wording).
+**The FIXED-WIDTH keyables are admitted** — the integers, `boolean`, `uuid`, `date`, `time`,
+`timestamp`, `timestamptz`, `f32`, `f64` and `interval` — whose key encoding is collation-free and
+infallible. The **variable-width / collation-sensitive** keyables — `text`, `bpchar`, `bytea`,
+`decimal` — are a deferred follow-on (§11): a column of one is `0A000` ("not supported yet", on the
+roadmap), the GIN element-staging precedent. A column with no GiST opclass at all (`json` / `array` /
+composite / `jsonpath`) is `42704` ("no default operator class", PG's wording).
 
 **By layout class** ([layout-classes.md](layout-classes.md) §3, `spec/types/layout_classes.toml`):
-a scalar type with an equality is admitted when its class's key is its body at a constant width
-(`bool`, `int16`/`int32`/`int64`, `bytes(n)` — today the integers, `boolean`, `uuid`, `date`, `time`,
-`timestamp`, `timestamptz`), deferred (`0A000`) when its class is `varbytes`, `decimal` or `interval`,
-and has no opclass (`42704`) otherwise. The float classes stay `42704` — their key is canonicalized
-rather than the body, and admitting them is layout-classes.md §3's GiST-`=` widening row, a pin change
-of its own. A type with no equality (`json`, `jsonpath`) is `42704` whatever its class. A host type
+a scalar type with an equality is admitted when its class has a constant key width (`bool`,
+`int16`/`int32`/`int64`, `float32`/`float64`, `bytes(n)`, `interval`), deferred (`0A000`) when its
+class is `varbytes` or `decimal`, and has no opclass (`42704`) otherwise. A type with no equality
+(`json`, `jsonpath`) is `42704` whatever its class. Bracketing raw key bytes is exact for `=` because
+each of these keys is an **equality key**: two values are equal iff their keys are. Where the key is
+not the body that holds: the float key canonicalizes `-0` to `+0` and every NaN to one NaN (both
+equal under PG's float `=`, [float.md](float.md)), and the `interval` key is the 128-bit span, which
+`'1 month'` and `'30 days'` share exactly as PG's `interval_eq` equates them
+([encoding.md](encoding.md) §2.10). A query operand of another type never reaches the opclass: a
+mixed-width compare (`f32_col = f64_value`) binds as a compare on the wider type, whose column
+side is a cast, not the bare column the opclass matches. The `gist_scalar_float_interval` suite
+pins the equal-but-distinct-body cases. A host type
 is admitted by the same rule when it registers no GiST opclass of its own: one of class `int*` or
 `bytes(n)` takes the scalar `=` opclass, one of class `varbytes` stays `42704`
 ([host-types.md §4](host-types.md)).
@@ -464,7 +470,7 @@ exclusion (`EXCLUDE USING gist (during WITH &&)`) needs only GX1.
   (`EXCLUDE USING gist ((lower(name)) WITH =)`) is a deferred follow-on (§11).
 - **Supported GiST WITH operators: `&&` (a range column) and `=` (a fixed-width keyable scalar)** — the
   symmetric operators the §5/§6 opclasses serve. A `&&` over a non-range column or a `=` over a
-  no-opclass type is `42704`; a `=` over a deferred keyable (`text`/`bytea`/`decimal`/`interval`) is
+  no-opclass type is `42704`; a `=` over a deferred keyable (`text`/`bytea`/`decimal`) is
   `0A000`; any other operator is `0A000` (the broader operator set is a §11 follow-on). The backing
   GiST index cannot be `DROP INDEX`'d directly (it is owned by the constraint — `2BP01`, the
   UNIQUE-backing precedent). `EXCLUDE` on a TEMP table is supported like any temp-table index (§4.2).
@@ -637,7 +643,7 @@ corpus directives when GX1 lands.
 Each is its own vertical slice with a NoREC/oracle obligation ([conformance.md §8](conformance.md)):
 
 - **The scalar `=` opclass over the VARIABLE-width / collation-sensitive keyables** — `text`,
-  `bytea`, `decimal`, `interval` (GX2 ships the fixed-width keyables; these are `0A000` for now,
+  `bytea`, `decimal` (the fixed-width keyables, `interval` and the floats among them, are admitted; these are `0A000` for now,
   §6). `text` additionally needs the column collation threaded into the key encoding (the ordered
   index's `key_collation_ctx` precedent), so its sort-key bound matches the collated probe. Each is
   its own small slice; the codec already length-prefixes the bound, so no node-format change.
@@ -719,6 +725,6 @@ The whole feature has landed.
 |---|---|
 | **GX0** ✅ | this doc + the §3 determinism decision + the §2 opclass seam + register `23P01` + reserve `index_kind = 2` / the `format_version` bump (no code, no corpus, no format change) |
 | **GX1** ✅ | the GiST index *kind* + `range_ops` (§5) + the consistent-descent planner gather (SELECT + UPDATE/DELETE) + the `gist_descent` cost unit + `format_version` 20 (`index_kind = 2`, pages 5/6) + the `gist_range_table.jed` golden + `CREATE UNIQUE … USING gist` → `0A000` (+ multi-column / temp → `0A000`); capabilities `ddl.gist_index` / `query.gist_scan`; the `query/gist_scan.test` corpus (oracle-clean) + the `gist` NoREC relation |
-| **GX2** ✅ | the scalar `=` opclass (§6) — the in-core `btree_gist` equivalent over the **fixed-width** keyables (integers / boolean / uuid / date / timestamp / timestamptz); the opclass seam (the tree core generalized to `range_ops` + scalar `=`); bounds are `[min,max]` over the order-preserving key encoding (raw-byte compare); the planner `=` gather (the cost-inferior fallback bound — ordered-index pushdown skips a GiST index); persisted within v20's pages 5/6 (no bump — bound flavor keyed off the column type) + the `gist_scalar_table.jed` golden; deferred keyable (text/bytea/decimal/interval) → `0A000`, no-opclass type → `42704`; capabilities `ddl.gist_scalar_index` / `query.gist_scalar_scan`; the `query/gist_scalar_scan.test` corpus + the `gist_scalar` NoREC relation |
+| **GX2** ✅ | the scalar `=` opclass (§6) — the in-core `btree_gist` equivalent over the **fixed-width** keyables (integers / boolean / uuid / date / timestamp / timestamptz; `time`, the floats and `interval` with the layout-classes widening); the opclass seam (the tree core generalized to `range_ops` + scalar `=`); bounds are `[min,max]` over the order-preserving key encoding (raw-byte compare); the planner `=` gather (the cost-inferior fallback bound — ordered-index pushdown skips a GiST index); persisted within v20's pages 5/6 (no bump — bound flavor keyed off the column type) + the `gist_scalar_table.jed` golden; deferred keyable (text/bytea/decimal) → `0A000`, no-opclass type → `42704`; capabilities `ddl.gist_scalar_index` / `query.gist_scalar_scan`; the `query/gist_scalar_scan.test` corpus + the `gist_scalar` NoREC relation |
 | **GX3** ✅ | `EXCLUDE [USING gist] (col WITH op, …)` (§7) — the backing-index constraint, the conjunction probe (INSERT + UPDATE), `23P01`, the NULL rule + empty-range exemption, end-state semantics; the tree core generalized to **multi-column** (a tuple bound); the per-table exclusion-constraint catalog entry (`format_version` 21) + the `gist_exclude_table.jed` golden; `&&`/`=` operators (others `0A000`), backing-index `DROP INDEX` → `2BP01`, exclude-on-temp `0A000`; capability `ddl.exclusion_constraint`; the `ddl/exclusion_constraint.test` corpus (the multi-column form is a jed in-core divergence — PG needs `btree_gist`) |
 | **GX4** ✅ | the §7.1 partial `EXCLUDE … WHERE (predicate)` form (the backing index's partial predicate; validation, rename rewrite, the predicate-column `DROP COLUMN` dependency, unparsable handling, introspection) + the §7.2 `EXCLUDE USING btree` all-`=` form on a non-unique ordered index (btree the default method; `23P01` + the exclusion Detail; `42809` for a non-`=` operator) + `ON CONFLICT` arbitration of exclusion constraints; `format_version` 45 + the `exclude_followon_table.jed` golden; capabilities `ddl.exclusion_partial` / `ddl.exclusion_btree` / `dml.insert_on_conflict_exclusion`; corpus `ddl/exclusion_partial.test`, `ddl/exclusion_btree.test`, `dml/insert_on_conflict_exclusion.test` (oracle-clean) and `ddl/exclusion_jed.test` |

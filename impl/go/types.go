@@ -343,22 +343,18 @@ func (t scalarType) IsInteger() bool { return t == scalarInt16 || t == scalarInt
 // WidthBytes is the fixed KEY-encoding width in bytes — the bare key body, no presence tag — of a
 // type whose layout class has a constant key width (layout-classes.md §3): bool 1, int16 2, int32 4,
 // int64 8 (the integers, date, time and the two timestamps), float32 4, float64 8, bytes(n) n (uuid
-// 16). 0 for a variable-width class — and for the INTERVAL class, whose 16-byte span key is constant-width
-// but which every consumer of this width (the index tail-slot skip, the table-key peel, the
-// foreign-key reverse tail, the adjacency merge of key intervals, the estimator's key width) admits
-// only by §3's pin change "Fixed-width table-key peel … adds interval"; the index key slot and the
-// leaf's fixed key take interval's width from classKeyWidth. A float or bytes(n) body is not an
-// integer: callers branch on the class before the integer decode path, since DecodeInt would
-// sign-flip it. boolean's VALUE codec has its own 1-byte branch; this width is the key path only.
+// 16), interval 16. 0 for a variable-width class. Its consumers (the index tail-slot skip, the
+// table-key peel, the foreign-key reverse tail, the adjacency merge of key intervals, the
+// estimator's key width, top-k admission) only skip, compare or count key bytes. A float, bytes(n)
+// or interval body is not an integer: callers branch on the class before the integer decode path,
+// since DecodeInt would sign-flip it (and interval's key is a lossy span, never decoded). boolean's
+// VALUE codec has its own 1-byte branch; this width is the key path only.
 func (t scalarType) WidthBytes() int {
-	if int(t) >= len(scalarPeelWidth) {
-		return 0
-	}
-	return int(scalarPeelWidth[t])
+	return t.classKeyWidth()
 }
 
 // IsFixedWidth reports whether this scalar has a fixed KEY-encoding width — exactly the types
-// WidthBytes returns a nonzero value for (interval excepted, as there). These two MUST agree: any
+// WidthBytes returns a nonzero value for. These two MUST agree: any
 // caller that skips a key component by WidthBytes (the index tail-slot skip, executor.go) is sound
 // only when this returns true, so the index-bound pushdown gates on it (a variable-width tail column
 // ⇒ no pushdown, full scan instead). Were the skip to run over a variable-width tail it would advance
