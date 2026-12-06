@@ -91,7 +91,10 @@ identifier in SQL (`INET` is `inet`).
 field, a domain's base, an array element (`inet[]`), `CAST(x AS inet)`, `x::inet`, a typed literal
 `inet '…'`, and a column-definition list. Host types are looked up after the built-in types and
 before the database's own types (composite, enum, domain), the way PostgreSQL finds `pg_catalog`
-first. `CREATE TYPE` or `CREATE DOMAIN` of a registered host type's name is `42710`. A type
+first. `CREATE TYPE` or `CREATE DOMAIN` of a registered host type's name is `42710`; `DROP TYPE` of
+it is `2BP01` *cannot drop type inet because it is registered by the host* (with or without
+`IF EXISTS`, PostgreSQL's answer for a system type), and `ALTER TYPE` / `DROP DOMAIN` of it are
+`42809`. A type
 modifier on a host type (`inet(3)`) is `42601` *type modifier is not allowed for type "inet"*. There
 is no range over a host type.
 
@@ -131,7 +134,7 @@ A host value is the pair (type, body). In the host API:
 
 | Use | Allowed |
 |---|---|
-| table column, `NOT NULL`, `DEFAULT`, `CHECK`, generated column (stored or virtual) | yes |
+| table column, `NOT NULL`, `DEFAULT`, `CHECK`, generated column (stored or virtual; a host type is not a user-defined type for the virtual-column rule) | yes |
 | `PRIMARY KEY`, `UNIQUE`, an ordered B-tree index, `FOREIGN KEY` between equal types | yes — keys are the `bytea` key of the body |
 | expression or partial index over a host-typed expression | yes, as for any keyable type |
 | `USING gist` index | yes when the type registers a GiST opclass (§7); otherwise `42704` |

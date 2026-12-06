@@ -18,6 +18,20 @@ CREATE DOMAIN inet AS text
 statement error 42601
 CREATE TABLE tm (a inet(3))
 
+# A host type belongs to the environment: DROP TYPE is 2BP01 (IF EXISTS too, since it exists), and
+# ALTER TYPE treats it as a type of another kind.
+statement error 2BP01
+DROP TYPE inet
+
+statement error 2BP01
+DROP TYPE IF EXISTS cidr
+
+statement error 42809
+ALTER TYPE inet ADD VALUE 'x'
+
+statement error 42809
+DROP DOMAIN cidr
+
 # The typed-literal form reads the string by the type's input.
 query T nosort
 SELECT inet '10.0.0.1/8'
@@ -57,6 +71,19 @@ INSERT INTO nets VALUES ('10.0.0.0/8'), ('10.1.0.0/16')
 
 statement error 23514
 INSERT INTO nets VALUES ('0.0.0.0/0')
+
+# A virtual generated column may have a host type and cast to one: a host type is not a
+# user-defined type for that rule (host-types.md §4).
+statement ok
+CREATE TABLE vg (a text, b inet GENERATED ALWAYS AS (a::inet) VIRTUAL)
+
+statement ok
+INSERT INTO vg (a) VALUES ('10.1.1.1/8')
+
+query T nosort
+SELECT b FROM vg WHERE b << '10.0.0.0/7'
+----
+10.1.1.1/8
 
 # A host function in a stored generation expression is a follow-on (generated-columns.md §5).
 statement error 0A000

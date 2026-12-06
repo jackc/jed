@@ -1723,7 +1723,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		// secondary btree indexes are fully supported.
 		for _, c := range table.Columns {
 			// An enum type lives in the main catalog too (enum.md §1), as does a domain (domain.md §1).
-			if c.Type.IsComposite() || c.Type.EnumRefOf() != nil || c.Domain != nil {
+			if c.Type.IsComposite() || c.Type.EnumRefOf() != nil || c.Domain != nil || dataTypeHasHost(c.Type) {
 				return outcome{}, newError(FeatureNotSupported, "a composite-typed column on an attached-database table is not supported yet")
 			}
 			if c.Collation != "" {
@@ -3953,7 +3953,7 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 	if tempScope && collation != "" {
 		return catColumn{}, newError(FeatureNotSupported, "COLLATE on a temporary-table column is not yet supported")
 	}
-	if attachmentScope && (ty.IsComposite() || ty.EnumRefOf() != nil || erased != nil || collation != "") {
+	if attachmentScope && (ty.IsComposite() || ty.EnumRefOf() != nil || erased != nil || collation != "" || dataTypeHasHost(ty)) {
 		return catColumn{}, newError(FeatureNotSupported, "this column type or collation is not supported on an attached-database table")
 	}
 
@@ -5414,7 +5414,12 @@ func (db *engine) executeDropType(dt *dropType) (outcome, error) {
 	if db.readSnap().domain(dt.Name) != nil {
 		return db.executeDropDomain(&dropDomain{Names: []string{dt.Name}, IfExists: dt.IfExists, Cascade: dt.Cascade})
 	}
-	if _, ok := db.readSnap().userType(dt.Name); !ok {
+	ut, ok := db.readSnap().userType(dt.Name)
+	if ok && ut.Host != nil {
+		// A host type belongs to the environment, not the database (host-types.md §2).
+		return outcome{}, newError(DependentObjectsStillExist, "cannot drop type "+dt.Name+" because it is registered by the host")
+	}
+	if !ok {
 		if dt.IfExists {
 			return outcome{Kind: outcomeStatement, Cost: 0}, nil
 		}
@@ -5491,7 +5496,7 @@ func (db *engine) executeAlterType(at *alterType) (outcome, error) {
 	if !ok {
 		return outcome{}, newError(UndefinedObject, "type \""+at.Name+"\" does not exist")
 	}
-	if ut.Comp != nil {
+	if ut.Comp != nil || ut.Host != nil {
 		return outcome{}, newError(WrongObjectType, "\""+at.Name+"\" is not an enum")
 	}
 	et := db.readSnap().enumType(at.Name)

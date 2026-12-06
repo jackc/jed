@@ -818,6 +818,15 @@ func (s *snapshot) unavailableHostColumn(t *catTable) error {
 	return nil
 }
 
+// dataTypeHasHost reports whether ty is a host type or an array of one — the column types an
+// attached-database table refuses (0A000, host-types.md §4).
+func dataTypeHasHost(ty dataType) bool {
+	if ty.Array != nil {
+		return dataTypeHasHost(*ty.Array)
+	}
+	return ty.Host != nil
+}
+
 // alterHostGate is the XX002 of an ALTER TABLE on a table with a column of an unavailable host type
 // (host-types.md §9), or nil: the one ALTER allowed there drops such columns and nothing else.
 func (s *snapshot) alterHostGate(t *catTable, at *alterTable) error {

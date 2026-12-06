@@ -715,8 +715,10 @@ func (db *engine) checkVirtualColumnType(name string, ty dataType, domain *domai
 func (db *engine) typeNameIsUser(name string) bool {
 	base := strings.TrimRight(name, "[]")
 	snap := db.readSnap()
-	_, ok := snap.userType(base)
-	return ok || snap.domain(base) != nil
+	// A host type is not a user-defined type here: it is the environment's, like a built-in
+	// (host-types.md §4).
+	ut, ok := snap.userType(base)
+	return ok && ut.Host == nil || snap.domain(base) != nil
 }
 
 // exprUsesUserType reports whether a virtual generation expression reaches a user-defined type

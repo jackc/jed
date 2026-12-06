@@ -163,6 +163,19 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 	if got := stateOf(exec("SELECT blob_bad(v) FROM t")); got != "22000" {
 		t.Errorf("blob_bad: got %s", got)
 	}
+	// A table in an attached database cannot use a host type (0A000, as for every user type).
+	if err := db.Attach(ctx, "aux", jed.AttachMemory(), jed.AttachOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{"CREATE TABLE aux.t (v blob)", "CREATE TABLE aux.u (v blob[])", "CREATE TABLE aux.w (id i32)", "ALTER TABLE aux.w ADD COLUMN v blob"} {
+		want := "0A000"
+		if sql == "CREATE TABLE aux.w (id i32)" {
+			want = ""
+		}
+		if got := stateOf(exec(sql)); got != want {
+			t.Errorf("%s: got %s, want %s", sql, got, want)
+		}
+	}
 	// A leaf bound over 1024 bytes is 54000 at the write.
 	if got := stateOf(exec("INSERT INTO t VALUES (99, $1)", strings.Repeat("x", 1025))); got != "54000" {
 		t.Errorf("long bound: got %s", got)
