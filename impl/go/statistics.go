@@ -163,11 +163,8 @@ func statisticsInterpolates(ty dataType) bool {
 	if !ok {
 		return false
 	}
-	switch scalar {
-	case scalarInt16, scalarInt32, scalarInt64, scalarDate, scalarTime, scalarTimestamp, scalarTimestamptz, scalarDecimal:
-		return true
-	}
-	return false
+	// A numeric layout class: the integer classes and decimal (layout-classes.md §3).
+	return scalar.classNumeric()
 }
 
 // statisticsBucketOffset is floor(S × (v - lo) / (hi - lo)) for lo < v < hi (statistics.md §6.2),

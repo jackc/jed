@@ -123,6 +123,14 @@ eval *logic* they dispatch to stays hand-written (§2).
   the suffix bits). The generator checks that keywords sharing a first byte are contiguous, which the
   sequential search relies on. The template parser and the processors stay hand-written
   ([formatting.md](formatting.md) §2).
+- **Layout classes — done** ([../../scripts/gen_layout.rb](../../scripts/gen_layout.rb)). The class
+  set of [../types/layout_classes.toml](../types/layout_classes.toml) and the `class` / `equality` /
+  `order` / `key` fields of [../types/scalars.toml](../types/scalars.toml) are generated per core as
+  `layout_gen.{rs,go,ts}` (`LAYOUT_CLASSES`, `SCALAR_LAYOUTS`). The generator checks every type names
+  a known class, a `bytes(n)` parameter in 1..255, and that a class whose key is its body has equal
+  key and body widths. Each core maps its hand-written scalar enum onto the rows by canonical id and
+  answers every layout question from the class ([layout-classes.md](layout-classes.md) §3); the
+  questions themselves stay hand-written.
 - **Scalar types — remaining.** Extend the generator to the scalar set, replacing its hand-mirror
   (§1 option 2). Harder than errors: `scalars.toml` is ragged (integer-only / decimal-only /
   text-only fields) and `ScalarType`'s variant identity is threaded through the codec/comparator,

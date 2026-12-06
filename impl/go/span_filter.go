@@ -518,9 +518,13 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		t := colTypes[col]
 		a := &spanAtom{expr: e, col: col, kind: atomBytesEq, negated: e.op == opNe, base: operatorCost(e.op.catalogName()) + charge}
 		switch {
-		case isScalar(t) && t.Scalar.IsText() && k.kind == ValText:
+		// A varbytes type using its class's equality — byte identity (layout-classes.md §3): text and
+		// bytea (not bpchar, whose equality is custom; not json, which has none).
+		case isScalar(t) && t.Host == nil && t.Scalar.isClass(layoutVarbytes) && t.Scalar.usesClassEquality() &&
+			k.kind == ValText && t.Scalar.IsText():
 			a.text, a.k, a.kWidth = true, []byte(k.str()), utf8.RuneCountInString(k.str())
-		case isScalar(t) && t.Host == nil && t.Scalar.IsBytea() && k.kind == ValBytea:
+		case isScalar(t) && t.Host == nil && t.Scalar.isClass(layoutVarbytes) && t.Scalar.usesClassEquality() &&
+			k.kind == ValBytea:
 			a.k, a.kWidth = []byte(k.str()), len(k.str())
 		case t.Host != nil && k.kind == ValHost && k.hostType() == t.Host:
 			// A host body is stored as a bytea's and its equality is byte identity (packed-leaf.md
@@ -565,11 +569,12 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		es := t.Elem.Scalar
 		var elem elemCodec
 		switch {
-		case es.IsText():
-			elem = elemCodec{text: true}
-		case es.IsBytea():
-			elem = elemCodec{}
+		case es.isClass(layoutVarbytes) && es.usesClassEquality():
+			// text and bytea elements (layout-classes.md §3): equal bodies ⇔ equal elements.
+			elem = elemCodec{text: es.IsText()}
 		case es.IsInteger():
+			// The integer types of an integer class; the temporal ones are §3's array-containment
+			// widening row, a pin change of its own.
 			elem = elemCodec{width: es.WidthBytes()}
 		default:
 			return nil

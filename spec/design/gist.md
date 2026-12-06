@@ -378,6 +378,14 @@ infallible. The **variable-width / collation-sensitive** keyables — `text`, `b
 roadmap), the GIN element-staging precedent. A column with no GiST opclass at all (`float` / `json` /
 `array` / composite / `jsonpath`) is `42704` ("no default operator class", PG's wording).
 
+**By layout class** ([layout-classes.md](layout-classes.md) §3, `spec/types/layout_classes.toml`):
+a scalar type with an equality is admitted when its class's key is its body at a constant width
+(`bool`, `int16`/`int32`/`int64`, `bytes(n)` — today the integers, `boolean`, `uuid`, `date`, `time`,
+`timestamp`, `timestamptz`), deferred (`0A000`) when its class is `varbytes`, `decimal` or `interval`,
+and has no opclass (`42704`) otherwise. The float classes stay `42704` — their key is canonicalized
+rather than the body, and admitting them is layout-classes.md §3's GiST-`=` widening row, a pin change
+of its own. A type with no equality (`json`, `jsonpath`) is `42704` whatever its class.
+
 **Persistence — no format bump (§8).** A scalar `=` index reuses v20's GiST page types `5`/`6`
 (§4.1); the on-disk bound is the `[min, max]` key-blob pair instead of a range body, **distinguished
 from a range bound only by the indexed column's catalog type** (range → `range_ops`, scalar →

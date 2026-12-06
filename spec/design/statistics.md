@@ -443,8 +443,9 @@ boolean, interval, floats, ranges). It cannot tell where in a bucket a value fal
 `1 / (B - 1)` of the histogram mass, so a range strictly inside one bucket estimates to zero, and a
 one-sided bound is placed at its bucket's upper edge.
 
-The **interpolating types** — `i16`, `i32`, `i64`, `date`, `time`, `timestamp`, `timestamptz` and
-`decimal` — treat each bucket as uniform over its numeric interval, PostgreSQL's
+The **interpolating types** — those whose layout class is `numeric` in
+`spec/types/layout_classes.toml` (the integer classes and decimal: today `i16`, `i32`, `i64`,
+`date`, `time`, `timestamp`, `timestamptz` and `decimal`) — treat each bucket as uniform over its numeric interval, PostgreSQL's
 `ineq_histogram_selectivity` with exact integer arithmetic in place of its `double` conversion:
 
 ```text

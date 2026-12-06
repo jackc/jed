@@ -11,7 +11,8 @@ The reasoning behind these tables lives in
 
 | File | Contents |
 |---|---|
-| [scalars.toml](scalars.toml) | Scalar type definitions: id, aliases, width, range, overflow behavior, key-encoding rule, promotion rank. |
+| [scalars.toml](scalars.toml) | Scalar type definitions: id, aliases, layout class (and the type's own equality / order / key rule where it is not its class's), width, range, overflow behavior, key-encoding rule, promotion rank. |
+| [layout_classes.toml](layout_classes.toml) | The closed set of layout classes and each class's properties (body and key width, whether the key is the body, class equality and order, integer / numeric / string). Every layout question the engine asks of a type is answered from its class. Codegen'd with each type's class to the per-core `layout_gen` tables; see [../design/layout-classes.md](../design/layout-classes.md) §3. |
 | [compare.toml](compare.toml) | Comparison & promotion: comparability classes, the numeric promotion tower, three-valued NULL logic. |
 | [casts.toml](casts.toml) | Coercion matrix: which casts exist and their mode (implicit / assignment / explicit), plus the planner's trap classification (`traps` / `preserves_equality`, codegen'd — ../design/functions.md §15). Anything unlisted is forbidden. |
 | [datetime_units.toml](datetime_units.toml) | PostgreSQL's datetime unit-name tables (`deltatktbl`, `datetktbl`): the unit names and aliases `EXTRACT` / `date_part` / `date_trunc` accept. Codegen'd to the per-core `DELTA_TOKENS` / `DATE_TOKENS` tables; see [../design/timezones.md](../design/timezones.md) §9.6. |

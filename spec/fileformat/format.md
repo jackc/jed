@@ -1825,6 +1825,19 @@ class decides the column's leaf region shape (*Leaf node* below). `decimal` is t
 class depends on its typmod; the typmod is in the column's catalog entry, so the class is known
 before any leaf is read.
 
+The width is the type's **layout class**'s body width
+([../design/layout-classes.md §3](../design/layout-classes.md),
+[../types/layout_classes.toml](../types/layout_classes.toml)): `bool` 1, `int16` 2, `int32` 4,
+`int64` 8, `float32` 4, `float64` 8, `bytes(n)` n, `interval` 16, a `decimal` slot by typmod; the
+classes `varbytes` and `jsonb`, and `decimal` without a slot, are variable-width. Each built-in
+type code below stands for a type of one class: `i16` `int16`; `i32` and `date` `int32`; `i64`,
+`timestamp`, `timestamptz` and `time` `int64`; `boolean` `bool`; `f32` `float32`; `f64`
+`float64`; `uuid` `bytes(16)`; `interval` `interval`; `decimal` `decimal`; `text`, `bpchar`,
+`bytea`, `json` and a host type (code 25) `varbytes`; `jsonb` `jsonb`. Every byte rule that this
+document states for a set of types — the leaf region shapes, kinds 1, 2 and 6, an elided
+primary-key column, `fixed_key` — is a rule over the classes, restated by type for reading; no
+byte depends on which type of a class a column has.
+
 **Index trees (v5).** A secondary index ([../design/indexes.md](../design/indexes.md)) is a
 B+tree of exactly this shape, rooted at the catalog's `index_root_page`, whose records have
 **zero value columns**: a record is its entry key alone (indexes.md §3), `record_size = key_len`.

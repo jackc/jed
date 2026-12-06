@@ -512,20 +512,22 @@ func ginElementAdmitted(elem colType) bool {
 }
 
 // isGistScalarType reports whether the scalar `=` GiST opclass admits this column type (gist.md §6):
-// the FIXED-WIDTH keyables — integers, boolean, uuid, date, timestamp, timestamptz — whose bound is
-// [min,max] over the order-preserving key encoding, compared as raw bytes (no decode, no collation).
-// the scalar GIN element set minus the floats, interval, text, bytea, and decimal, kept a separate predicate so the two
-// surfaces evolve independently.
+// a type with an equality whose layout class's key IS its body at a constant width (bool, int*,
+// bytes(n) — layout-classes.md §3), so the bound is [min,max] over the key bytes compared raw (no
+// decode, no collation). The float classes (a canonicalized key) are §3's GiST-`=` widening row.
 func isGistScalarType(ty dataType) bool {
-	return ty.IsInteger() || ty.IsBool() || ty.IsUuid() ||
-		ty.IsTimestamp() || ty.IsTimestamptz() || ty.IsDate() || ty.IsTime()
+	s, ok := ty.AsScalar()
+	return ok && s.hasEquality() && s.keyIsBodyFixed()
 }
 
 // isGistDeferredScalarType reports a keyable scalar the GiST scalar `=` opclass will eventually admit
-// but defers this slice (gist.md §6/§11): the VARIABLE-width / collation-sensitive keyables — text,
-// bytea, decimal, interval. A column of one of these is 0A000 ("not supported yet"), not 42704.
+// but defers this slice (gist.md §6/§11): a type with an equality of the varbytes, decimal or
+// interval class (text, bpchar, bytea, decimal, interval). A column of one is 0A000 ("not supported
+// yet"), not 42704.
 func isGistDeferredScalarType(ty dataType) bool {
-	return ty.IsTextLike() || ty.IsBytea() || ty.IsDecimal() || ty.IsInterval()
+	s, ok := ty.AsScalar()
+	return ok && s.hasEquality() &&
+		(s.isClass(layoutVarbytes) || s.isClass(layoutDecimal) || s.isClass(layoutInterval))
 }
 
 // ginEntries builds a GIN index's entry keys for one row (spec/design/gin.md §4): one entry per

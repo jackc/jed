@@ -49,22 +49,23 @@ func (k keySlot) withOrder(o keyOrder) keySlot {
 // keySlotForScalar is the slot form of a scalar key component of type ty; collated selects the
 // sort-key form of a non-C text key. ok=false for a type with no key encoding.
 func keySlotForScalar(ty scalarType, collated bool) (keySlot, bool) {
-	switch ty {
-	case scalarText, scalarBpchar:
-		if collated {
+	// By layout class (layout-classes.md §3): a constant key width is an unframed fixed slot (the
+	// interval class's 16-byte span included); decimal has its own self-delimiting form; a varbytes
+	// type with an equality is terminated-escaped (a collatable one under a non-C collation takes its
+	// sort key). jsonb, and the varbytes types without an equality (json, jsonpath), have no B-tree key.
+	if w := ty.classKeyWidth(); w > 0 {
+		return keySlot{kind: keySlotFixed, width: w}, true
+	}
+	switch {
+	case ty.isClass(layoutDecimal):
+		return keySlot{kind: keySlotDecimal}, true
+	case ty.isClass(layoutVarbytes) && ty.hasEquality():
+		if collated && ty.IsTextLike() {
 			return keySlot{kind: keySlotCollated}, true
 		}
 		return keySlot{kind: keySlotTerminated}, true
-	case scalarBytea:
-		return keySlot{kind: keySlotTerminated}, true
-	case scalarDecimal:
-		return keySlot{kind: keySlotDecimal}, true
-	case scalarInterval:
-		return keySlot{kind: keySlotFixed, width: 16}, true
-	case scalarJson, scalarJsonb, scalarJsonPath:
-		return keySlot{}, false
 	default:
-		return keySlot{kind: keySlotFixed, width: ty.WidthBytes()}, true
+		return keySlot{}, false
 	}
 }
 

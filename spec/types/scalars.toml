@@ -23,6 +23,17 @@ schema_version = 1
 #               rule above). The old jed bit-names int16/int32/int64/float32/float64 are NO
 #               LONGER accepted (replaced by the i/f prefix; a clean break, not back-compat).
 # family        types in the same family share comparison/promotion rules.
+# class         the type's layout class (layout_classes.toml; ../design/layout-classes.md §3):
+#               how a value is stored, its key image, its lane, and its class equality and
+#               order. `bytes(n)` names the parameterized class with its width. Every layout
+#               question the engine asks of a type is answered from its class, never from its id.
+# equality      "class" (default when absent) — the type compares by its class's equality;
+#               "custom" — the type has its own (bpchar compares trailing-space-stripped values);
+#               "none" — the type is not equatable (`=`, DISTINCT, GROUP BY and keys are 42883 —
+#               json). layout-classes.md §4.
+# order         as `equality`, for `<`, ORDER BY, MIN/MAX and ordered keys.
+# key           "class" (default when absent) or "custom" — the type's key image is not its
+#               class's (bpchar's key strips trailing spaces).
 # storable      true if a column may be declared of this type (and a value of it
 #               stored on disk). false = the type exists only as an EXPRESSION type
 #               (literals, operator results) but is not a column type this slice;
@@ -99,6 +110,7 @@ id = "i16"
 btree_opclass = "int2_ops"
 aliases = ["smallint", "int2"]
 family = "integer"
+class = "int16"
 storable = true
 signed = true
 bits = 16
@@ -114,6 +126,7 @@ id = "i32"
 btree_opclass = "int4_ops"
 aliases = ["int", "integer", "int4"]
 family = "integer"
+class = "int32"
 storable = true
 signed = true
 bits = 32
@@ -129,6 +142,7 @@ id = "i64"
 btree_opclass = "int8_ops"
 aliases = ["bigint", "int8"]
 family = "integer"
+class = "int64"
 storable = true
 signed = true
 bits = 64
@@ -160,6 +174,7 @@ id = "boolean"
 btree_opclass = "bool_ops"
 aliases = ["bool"]
 family = "boolean"
+class = "bool"
 storable = true
 encoding = { method = "bool-byte", width_bytes = 1 }
 
@@ -180,6 +195,7 @@ id = "text"
 btree_opclass = "text_ops"
 aliases = ["varchar", "character varying", "string"]
 family = "text"
+class = "varbytes"
 storable = true
 encoding = { method = "text-terminated-escape" }
 collation = "C"
@@ -199,6 +215,10 @@ id = "bpchar"
 btree_opclass = "bpchar_ops"
 aliases = []
 family = "bpchar"
+class = "varbytes"
+equality = "custom"
+order = "custom"
+key = "custom"
 storable = true
 encoding = { method = "bpchar-trimmed-terminated-escape" }
 collation = "C"
@@ -227,6 +247,7 @@ id = "decimal"
 btree_opclass = "numeric_ops"
 aliases = ["numeric", "dec"]
 family = "decimal"
+class = "decimal"
 storable = true
 overflow = "trap"
 overflow_error = "22003"
@@ -255,6 +276,7 @@ id = "bytea"
 btree_opclass = "bytea_ops"
 aliases = []
 family = "bytea"
+class = "varbytes"
 storable = true
 encoding = { method = "bytea-terminated-escape" }
 
@@ -279,6 +301,7 @@ id = "uuid"
 btree_opclass = "uuid_ops"
 aliases = []
 family = "uuid"
+class = "bytes(16)"
 storable = true
 encoding = { method = "uuid-raw16", width_bytes = 16 }
 
@@ -312,6 +335,7 @@ id = "timestamp"
 btree_opclass = "timestamp_ops"
 aliases = ["timestamp without time zone"]
 family = "timestamp"
+class = "int64"
 storable = true
 encoding = { method = "int-be-signflip", width_bytes = 8 }
 
@@ -320,6 +344,7 @@ id = "timestamptz"
 btree_opclass = "timestamptz_ops"
 aliases = ["timestamp with time zone"]
 family = "timestamptz"
+class = "int64"
 storable = true
 encoding = { method = "int-be-signflip", width_bytes = 8 }
 
@@ -351,6 +376,7 @@ id = "interval"
 btree_opclass = "interval_ops"
 aliases = []
 family = "interval"
+class = "interval"
 storable = true
 encoding = { method = "interval-span-i128" }
 
@@ -397,6 +423,7 @@ id = "f32"
 btree_opclass = "float4_ops"
 aliases = ["real", "float4"]
 family = "float"
+class = "float32"
 storable = true
 overflow = "trap"
 overflow_error = "22003"
@@ -408,6 +435,7 @@ id = "f64"
 btree_opclass = "float8_ops"
 aliases = ["double precision", "float", "float8"]
 family = "float"
+class = "float64"
 storable = true
 overflow = "trap"
 overflow_error = "22003"
@@ -443,6 +471,7 @@ id = "date"
 btree_opclass = "date_ops"
 aliases = []
 family = "date"
+class = "int32"
 storable = true
 encoding = { method = "int-be-signflip", width_bytes = 4 }
 
@@ -464,6 +493,7 @@ id = "time"
 btree_opclass = "time_ops"
 aliases = ["time without time zone"]
 family = "time"
+class = "int64"
 storable = true
 encoding = { method = "int-be-signflip", width_bytes = 8 }
 
@@ -482,6 +512,9 @@ encoding = { method = "int-be-signflip", width_bytes = 8 }
 id = "json"
 aliases = []
 family = "json"
+class = "varbytes"
+equality = "none"
+order = "none"
 storable = true
 
 # --- jsonb: canonicalized binary JSON (../design/json.md §2) -------------------
@@ -503,6 +536,7 @@ id = "jsonb"
 btree_opclass = "jsonb_ops"
 aliases = []
 family = "jsonb"
+class = "jsonb"
 storable = true
 
 # --- jsonpath: a compiled SQL/JSON path (../design/jsonpath.md, slice P1a) ------
@@ -519,4 +553,7 @@ storable = true
 id = "jsonpath"
 aliases = []
 family = "jsonpath"
+class = "varbytes"
+equality = "none"
+order = "none"
 storable = false

@@ -482,12 +482,16 @@ expanded row vectors.
      - `col IS [NOT] NULL` over any non-composite column (a composite's `IS NULL` is the all-fields
        rule, composite.md §5, so it stays generic): reads only nullness, never the value (an
        out-of-line value is non-NULL by construction).
-     - `col = k` / `col <> k` (either operand order) over `text`, `bytea`, or a host type (a host
-       body is stored as a `bytea`'s and its equality is byte identity, host-types.md §1/§8), `k` a
+     - `col = k` / `col <> k` (either operand order) over a type of layout class `varbytes` that
+       uses its class's equality (layout-classes.md §3: `text`, `bytea`, or a host type — a host
+       body is stored as a `bytea`'s and its equality is byte identity, host-types.md §1/§8; not
+       `bpchar`, whose equality is custom, nor `json`/`jsonpath`, which have none), `k` a
        constant: equality is byte identity under every collation (collation.md §7), so the atom
        compares the body's bytes (after the `u16` length) with `k`'s bytes (a host constant's body).
-     - `col @> k` / `col <@ k` / `col && k` (either operand order) over a `text[]` / `bytea[]` /
-       `i16[]` / `i32[]` / `i64[]` column, `k` a constant array: the array body (array.md §4) is walked
+     - `col @> k` / `col <@ k` / `col && k` (either operand order) over an array whose element
+       type is one of the above or of an integer class's integer types (`text[]` / `bytea[]` /
+       `i16[]` / `i32[]` / `i64[]`; the temporal types of an integer class are layout-classes.md
+       §3's array-containment widening row, a pin change of its own) column, `k` a constant array: the array body (array.md §4) is walked
        and its non-NULL element bodies compared bytewise with `k`'s encoded element bodies — equal
        bodies ⇔ `strict_elem_eq` for these element types; a NULL element matches nothing, any
        dimensionality.

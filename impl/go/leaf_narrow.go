@@ -145,11 +145,8 @@ func keyDerivable(ty colType) bool {
 	if ty.Composite || ty.Elem != nil || ty.RangeElem != nil {
 		return false
 	}
-	switch ty.Scalar {
-	case scalarInt16, scalarInt32, scalarInt64, scalarBool, scalarUuid, scalarTimestamp, scalarTimestamptz, scalarDate, scalarTime:
-		return true
-	}
-	return false
+	// A class whose key IS its body at a constant width: bool, int*, bytes(n) (layout-classes.md §3).
+	return ty.Scalar.keyIsBodyFixed()
 }
 
 // markKeyColumns returns colTypes with keyAt set on the leading run of key-derivable primary-key
@@ -219,8 +216,8 @@ func forEligible(ty colType) bool {
 	if ty.Composite || ty.Elem != nil || ty.RangeElem != nil || ty.keyAt != 0 {
 		return false
 	}
-	switch ty.Scalar {
-	case scalarInt16, scalarInt32, scalarInt64, scalarTimestamp, scalarTimestamptz, scalarDate, scalarTime:
+	// An integer class, or a decimal slot of 2/4/8 bytes (layout-classes.md §3).
+	if ty.Scalar.classInteger() {
 		return true
 	}
 	return ty.DecSlot != 0 && ty.DecSlot != 16

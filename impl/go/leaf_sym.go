@@ -564,15 +564,7 @@ func arrElemWidth(ty colType) int {
 	if e.Composite || e.Elem != nil || e.RangeElem != nil {
 		return 0
 	}
-	switch e.Scalar {
-	case scalarInt16:
-		return 2
-	case scalarInt32:
-		return 4
-	case scalarInt64:
-		return 8
-	}
-	return 0
+	return packedArrayElemWidth(e.Scalar)
 }
 
 // symSaving is the bytes a symbol-table region saves over the plain one: gain is the sum, over the
@@ -1182,15 +1174,17 @@ func arrElemWidthOf(ty colType) int {
 	if ty.Elem == nil {
 		return 0
 	}
-	switch ty.Elem.Scalar {
-	case scalarInt16:
-		return 2
-	case scalarInt32:
-		return 4
-	case scalarInt64:
-		return 8
+	return packedArrayElemWidth(ty.Elem.Scalar)
+}
+
+// packedArrayElemWidth is the element width of an array the packed element region (kind 4) serves, 0
+// for none: an integer class's body width (layout-classes.md §3), for the integer types only — the
+// temporal types of those classes are §3's "Packed element region" widening row, a pin change.
+func packedArrayElemWidth(s scalarType) int {
+	if !s.IsInteger() {
+		return 0
 	}
-	return 0
+	return s.classBodyWidth()
 }
 
 // getBits reads bw bits at bit offset at, MSB-first.

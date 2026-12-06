@@ -340,57 +340,30 @@ func (t scalarType) IsFloat() bool { return t == scalarFloat32 || t == scalarFlo
 // IsInteger reports whether this is one of the fixed-width signed integer types.
 func (t scalarType) IsInteger() bool { return t == scalarInt16 || t == scalarInt32 || t == scalarInt64 }
 
-// WidthBytes is the fixed KEY-encoding width in bytes — the bare key body, no presence tag —
-// for the fixed-width keyable types: the three integers, uuid (16), boolean (1 — the bool-byte
-// key, spec/design/encoding.md §2.9), the two i64-microsecond timestamps, and the two floats.
-// Used by the index tail-slot skip (each self-delimiting component is 0x01 NULL or 0x00 + this
-// many bytes). text/decimal/bytea/interval are variable-width or struct-bodied (return 0) — they
-// are never keys / carry their own length / fixed body (spec/fileformat/format.md) and never use
-// this. uuid (16) and the floats (4/8) are non-integer fixed-width types; callers branch on
-// IsUuid / IsFloat before the integer decode path, since DecodeInt would sign-flip their bytes
-// (floats store raw IEEE big-endian, no sign flip). boolean's VALUE codec has its own 1-byte
-// branch and never reaches the integer decode path either; this width is the key path only.
+// WidthBytes is the fixed KEY-encoding width in bytes — the bare key body, no presence tag — of a
+// type whose layout class has a constant key width (layout-classes.md §3): bool 1, int16 2, int32 4,
+// int64 8 (the integers, date, time and the two timestamps), float32 4, float64 8, bytes(n) n (uuid
+// 16). 0 for a variable-width class — and for the INTERVAL class, whose 16-byte span key is constant-width
+// but which every consumer of this width (the index tail-slot skip, the table-key peel, the
+// foreign-key reverse tail, the adjacency merge of key intervals, the estimator's key width) admits
+// only by §3's pin change "Fixed-width table-key peel … adds interval"; the index key slot and the
+// leaf's fixed key take interval's width from classKeyWidth. A float or bytes(n) body is not an
+// integer: callers branch on the class before the integer decode path, since DecodeInt would
+// sign-flip it. boolean's VALUE codec has its own 1-byte branch; this width is the key path only.
 func (t scalarType) WidthBytes() int {
-	switch t {
-	case scalarBool:
-		return 1
-	case scalarInt16:
-		return 2
-	case scalarInt32:
-		return 4
-	case scalarInt64, scalarTimestamp, scalarTimestamptz, scalarTime:
-		// The two timestamps are i64-microsecond instants — fixed-width 8-byte, reusing the
-		// i64 key/value codec (spec/design/timestamp.md §6).
-		return 8
-	case scalarUuid:
-		return 16
-	case scalarFloat32:
-		return 4
-	case scalarFloat64:
-		return 8
-	case scalarDate:
-		// A date is a fixed-width 4-byte i32 day count (reuses the i32 codec — it is a key
-		// this slice, like timestamp; spec/design/date.md).
-		return 4
-	default:
+	if int(t) >= len(scalarPeelWidth) {
 		return 0
 	}
+	return int(scalarPeelWidth[t])
 }
 
-// IsFixedWidth reports whether this scalar has a fixed KEY-encoding width — i.e. exactly the types
-// WidthBytes returns a nonzero value for, the complement of the variable-width text/decimal/bytea/
-// interval. These two MUST agree: any caller that skips a key component by WidthBytes (the index
-// tail-slot skip, executor.go) is sound only when this returns true, so the index-bound pushdown
-// gates on it (a variable-width tail column ⇒ no pushdown, full scan instead). Were the skip to run
-// over a variable-width tail it would advance by WidthBytes()==0 and mis-parse the row's key.
-func (t scalarType) IsFixedWidth() bool {
-	switch t {
-	case scalarText, scalarBpchar, scalarDecimal, scalarBytea, scalarInterval, scalarJson, scalarJsonb, scalarJsonPath:
-		return false
-	default:
-		return true
-	}
-}
+// IsFixedWidth reports whether this scalar has a fixed KEY-encoding width — exactly the types
+// WidthBytes returns a nonzero value for (interval excepted, as there). These two MUST agree: any
+// caller that skips a key component by WidthBytes (the index tail-slot skip, executor.go) is sound
+// only when this returns true, so the index-bound pushdown gates on it (a variable-width tail column
+// ⇒ no pushdown, full scan instead). Were the skip to run over a variable-width tail it would advance
+// by WidthBytes()==0 and mis-parse the row's key.
+func (t scalarType) IsFixedWidth() bool { return t.WidthBytes() > 0 }
 
 // Min is the inclusive minimum value.
 func (t scalarType) Min() int64 {

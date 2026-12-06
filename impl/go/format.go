@@ -3098,8 +3098,9 @@ func isSpillable(ty colType) bool {
 	// json/jsonb are variable-length document bodies that ride the same overflow + LZ4 path as
 	// text/bytea when a record exceeds RECORD_MAX (spec/design/json.md §2/§4).
 	// A fixed-width decimal slot never leaves its leaf (format.md v51).
-	return ty.Scalar.IsTextLike() || ty.Scalar.IsBytea() || (ty.Scalar.IsDecimal() && ty.DecSlot == 0) ||
-		ty.Scalar.IsJson() || ty.Scalar.IsJsonb()
+	// A variable-width layout class (layout-classes.md §3): varbytes, jsonb, and decimal unless the
+	// column has a fixed slot.
+	return ty.Scalar.classVariable() && ty.DecSlot == 0
 }
 
 // pagePayload is the page payload capacity C = pageSize − pageHeader — the bytes a single page has
@@ -3140,32 +3141,12 @@ func fixedValueWidth(ty colType) (int, bool) {
 	if ty.DecSlot != 0 {
 		return int(ty.DecSlot), true
 	}
-	switch ty.Scalar {
-	case scalarInt16:
-		return 2, true
-	case scalarInt32:
-		return 4, true
-	case scalarInt64:
-		return 8, true
-	case scalarBool:
-		return 1, true
-	case scalarUuid:
-		return 16, true
-	case scalarTimestamp, scalarTimestamptz, scalarTime:
-		return 8, true
-	case scalarDate:
-		return 4, true
-	case scalarInterval:
-		return 16, true
-	case scalarFloat64:
-		return 8, true
-	case scalarFloat32:
-		return 4, true
-	default:
-		// text/decimal/bytea/json/jsonb are variable-width; jsonpath is not storable as a column
-		// (type code 20 is reserved), classed variable defensively.
-		return 0, false
+	// Every type whose layout class has a constant body width (layout-classes.md §3); a varbytes,
+	// decimal (without a slot) or jsonb body is variable. A host column is a bytea's body.
+	if w := ty.Scalar.classBodyWidth(); w > 0 {
+		return w, true
 	}
+	return 0, false
 }
 
 // leafShape is a leaf's column-class shape — the two counts leafOverhead needs beyond N (the fixed
@@ -3353,7 +3334,7 @@ func valueFacts(ty colType, v Value) (inline, payload int) {
 // verbatim — text, bytea and json (valuePayload).
 func stringPayload(ty colType) bool {
 	return !ty.Composite && ty.Elem == nil && ty.RangeElem == nil &&
-		(ty.Scalar.IsTextLike() || ty.Scalar.IsBytea() || ty.Scalar.IsJson())
+		ty.Scalar.classString()
 }
 
 // planningPayload is the content payload P(v) of a value the planner compresses: a resident value's,
@@ -7110,9 +7091,14 @@ func (p *packedLeaf) fixedValue(c, i int) (Value, error) {
 			if w <= 8 {
 				return forValue(ty, w, beUint(head)<<(8*len(tail))|beUint(tail))
 			}
-			var u [16]byte
-			copy(u[copy(u[:], head):], tail)
-			return UUIDValue(u[:]), nil // the one wider key-derivable type
+			// A wider key-derivable body (a bytes(n) class): join it and decode it by its type.
+			var small [16]byte
+			buf := small[:0]
+			if w > len(small) {
+				buf = make([]byte, 0, w)
+			}
+			buf = append(append(buf, head...), tail...)
+			return fixedBody(ty, buf)
 		}
 		slot = l.keySlot(i, at, w, nil)
 	} else {

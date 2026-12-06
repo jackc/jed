@@ -7,6 +7,7 @@ package jed
 // changes and the core doesn't (or vice versa), this fails.
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -703,6 +704,65 @@ func TestIsFixedWidthPartitionsWidthBytes(t *testing.T) {
 	for _, st := range []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarBool, scalarUuid, scalarTimestamp, scalarTimestamptz, scalarFloat32, scalarFloat64, scalarDate} {
 		if !st.IsFixedWidth() {
 			t.Errorf("%v should be fixed-width", st)
+		}
+	}
+}
+
+// TestLayoutClassesMatchSpec checks every built-in scalar's layout row against scalars.toml
+// (spec/design/layout-classes.md §3): each type has exactly one row, its class and rules are the
+// spec's, and a type's encoding.width_bytes is its class's constant body and key width — the widths
+// the value codec, the leaf slot and the key slot read from the class.
+func TestLayoutClassesMatchSpec(t *testing.T) {
+	t.Parallel()
+	seen := map[scalarType]bool{}
+	for _, row := range readTomlTables(t, specPath(t, "types/scalars.toml"), "type") {
+		id := row.str("id")
+		st, ok := scalarTypeFromName(id)
+		if !ok {
+			t.Fatalf("unknown type id %s", id)
+		}
+		seen[st] = true
+		lr, ok := st.layout()
+		if !ok || lr.id != id {
+			t.Fatalf("%s: no layout row", id)
+		}
+		class := layoutClasses[lr.class].name
+		if lr.param != 0 {
+			class = fmt.Sprintf("%s(%d)", class, lr.param)
+		}
+		if got, want := class, row.str("class"); got != want {
+			t.Errorf("%s class: got %s, want %s", id, got, want)
+		}
+		rule := func(key string) uint8 {
+			if !row.has(key) {
+				return ruleClass
+			}
+			switch row.str(key) {
+			case "custom":
+				return ruleCustom
+			case "none":
+				return ruleNone
+			}
+			t.Fatalf("%s %s: unknown rule %q", id, key, row.str(key))
+			return 0
+		}
+		if lr.equality != rule("equality") || lr.order != rule("order") || lr.key != rule("key") {
+			t.Errorf("%s: rules %d/%d/%d disagree with scalars.toml", id, lr.equality, lr.order, lr.key)
+		}
+		if row.has("encoding.width_bytes") {
+			w := int(row.int("encoding.width_bytes"))
+			if st.classBodyWidth() != w || st.classKeyWidth() != w {
+				t.Errorf("%s: class widths %d/%d, width_bytes %d", id, st.classBodyWidth(), st.classKeyWidth(), w)
+			}
+		} else if st.classBodyWidth() != 0 && !st.isClass(layoutInterval) {
+			// interval's body is 16 bytes but scalars.toml gives it no width_bytes (its body is
+			// multi-field; encoding.md §2.10).
+			t.Errorf("%s: class body width %d but no width_bytes", id, st.classBodyWidth())
+		}
+	}
+	for _, st := range allScalarTypes() {
+		if !seen[st] {
+			t.Errorf("%s: in the core but not scalars.toml", st.CanonicalName())
 		}
 	}
 }

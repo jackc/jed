@@ -129,7 +129,9 @@ built-in type anything it does not get today.
 | Capability | Classes | Change for built-in types |
 |---|---|---|
 | Fixed leaf slot (kind 0 fixed), eager decode, flat logical size | every class with a constant body width | none |
-| `fixed_key`, unframed index key slot, fixed-width table-key peel (index-order walk, foreign-key reverse tail), adjacency merge of key intervals, the scalar `=` GiST opclass | every class with a constant key width | none |
+| `fixed_key`, unframed index key slot | every class with a constant key width | none |
+| Fixed-width table-key peel (index-order walk, foreign-key reverse tail), adjacency merge of key intervals, the estimator's key width | every class with a constant key width | adds `interval`, which today's lists omit |
+| The scalar `=` GiST opclass | every class with a constant key width | adds `float32` and `float64` (no opclass, `42704`, today) and `interval` (deferred, `0A000`, today) — [gist.md §6](gist.md) |
 | Elided primary-key column | `bool`, `int*`, `bytes(n)` | none |
 | Base-plus-offset regions (kinds 1, 6) | `int*`, `decimal` slots of 2/4/8; `bytes(n)` for `n` ∈ {2, 4, 8} (§14 item 6) | none (no built-in is `bytes(2\|4\|8)`) |
 | Dictionary region (kind 2), large-value compression and overflow | `varbytes` (and the other variable classes for large values) | none |
@@ -138,13 +140,25 @@ built-in type anything it does not get today.
 | Histogram interpolation | `int*`, `decimal` | none |
 | Equality predicate on stored bytes | `bool`, `int*`, `bytes(n)`, `varbytes`, when the type uses class equality | adds the fixed-width classes; today only `text` and `bytea` |
 | Order predicate on stored bytes | the same classes, when the type uses class order | new for every type |
+| Packed element region of an array (kind 4) | arrays of `int*` | adds `date[]`, `time[]`, `timestamp[]`, `timestamptz[]`; today only the integer types |
+| Array containment on stored bytes (span atom over an array) | elements of `int*`, `varbytes` with class equality | adds the temporal element types; today `i16`/`i32`/`i64`, `text`, `bytea` |
 
 Where a row changes nothing for built-in types, replacing the list is behavior-preserving and the
 corpus does not move. Where it adds something, the lane a statement takes can change, and with it
 the statement's query-memory thresholds ([memory.md §5.4](memory.md)), which are pinned. Those
 rows are pin changes: they land in all three cores at once with the corpus values they move, or
 the class test keeps today's exception explicitly. Step 1 of §13 takes only the rows marked
-"none". The audit did not check every list against its class rule line by line; step 1 does.
+"none"; every other row is a class test with its exception named by class (`interval` excluded
+from the table-key peel, the integer lane taking the integer types only), each a separate pin
+change. The table is the result of step 1's line-by-line check of every list (2026-12-06): the
+key-width row, the GiST row and the two array rows were found then, as were two lists that
+duplicate another (a second key-width list in Rust, the string-payload list in Rust and
+TypeScript), which step 1 folds into the class test.
+
+The class set and each class's properties are shared data,
+[../types/layout_classes.toml](../types/layout_classes.toml), and each built-in type's class is a
+field of [../types/scalars.toml](../types/scalars.toml), generated per core by
+`scripts/gen_layout.rb` ([codegen.md](codegen.md)).
 
 A type that supplies its own equality or order (§5) keeps the storage rows above and loses the
 rows that depend on byte identity or byte order.

@@ -1948,15 +1948,10 @@ func topKPruneUntouched(row storedRow, mask []bool) storedRow {
 	return row
 }
 
-func topKFixedScalar(ty scalarType) bool {
-	switch ty {
-	case scalarInt16, scalarInt32, scalarInt64, scalarBool, scalarUuid, scalarTimestamp,
-		scalarTimestamptz, scalarFloat32, scalarFloat64, scalarDate, scalarTime:
-		return true
-	default:
-		return false
-	}
-}
+// topKFixedScalar reports a sort key the streaming top-k budgets at a constant width: a layout class
+// with a constant key width (layout-classes.md §3), the interval class excepted — admitting it is
+// §3's top-k widening row, a pin change (it moves the statement's query-memory thresholds).
+func topKFixedScalar(ty scalarType) bool { return ty.IsFixedWidth() }
 
 // execStreamingJoin is a streaming two-table INNER/CROSS join whose ORDER BY is satisfied by the
 // OUTER (first) relation's PK scan order (cost.md §3 "JOIN"). The physical join produces

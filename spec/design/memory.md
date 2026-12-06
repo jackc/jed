@@ -133,8 +133,9 @@ a runtime how large its objects are.
 row_bytes(row)   = ROW (32) + Σ value_bytes(v)
 value_bytes(v)   = VALUE (32) + payload(v)
 
-payload(NULL, boolean, integers, floats, uuid, date, timestamp,
-        timestamptz, interval)           = 0
+payload(NULL)                            = 0
+payload(fixed-width class)               = 0   -- bool, int16/32/64, float32/64,
+                                               --   bytes(n), interval
 payload(text | json | jsonpath)          = UTF-8 byte length of the text
 payload(bytea)                           = byte length
 payload(enum)                            = UTF-8 byte length of the label (enum.md)
@@ -151,7 +152,7 @@ jsonb_bytes(node) = VALUE (32) + { string: UTF-8 length; number: DECIMAL_GROUP �
                                    null/boolean: 0 }
 ```
 
-`jsonpath` is measured on its canonical normalized text; `json` on its verbatim
+A *fixed-width class* is a layout class with a constant body width ([layout-classes.md](layout-classes.md) §3, `spec/types/layout_classes.toml`): boolean, the integer and float types, uuid, date, time, timestamp, timestamptz and interval today, and any host type of such a class. A decimal is measured by its digit groups whether or not its column has a fixed slot. `jsonpath` is measured on its canonical normalized text; `json` on its verbatim
 text. An unfetched large-value reference ([large-values.md](large-values.md) §14)
 measures as a bare `VALUE`.
 
