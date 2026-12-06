@@ -595,6 +595,10 @@ func (db *engine) resolveExclusionDefinition(table *catTable, using string, elem
 // (gist.md §7): && needs a range column (range_ops), = a fixed-width keyable scalar (the in-core
 // btree_gist).
 func gistExclusionOp(ty dataType, operator string) (exclusionOp, error) {
+	if ty.Host != nil {
+		// EXCLUDE with a host operator is a follow-on (host-types.md §4).
+		return 0, newError(FeatureNotSupported, "an exclusion constraint over "+ty.CanonicalName()+" is not supported yet")
+	}
 	switch operator {
 	case "&&":
 		if !ty.IsRange() {
