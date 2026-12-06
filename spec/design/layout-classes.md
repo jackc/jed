@@ -1,0 +1,617 @@
+# Layout classes — one scalar type model for built-in and host types
+
+> **Status: draft proposal, not built, not ratified (2026-12-06).** Nothing here changes the
+> contract until a section is ratified; §15 lists the edits ratification makes elsewhere. The open
+> decisions are in §14.
+>
+> The goal, set by the maintainer: a built-in scalar type should be no different from a
+> host-provided one except that it is preloaded. That covers behavior and every performance
+> optimization. Symmetry is reached by host types gaining what built-ins have, never by built-ins
+> losing speed or function. Arrays, ranges and composites are out of scope, except where they
+> consume a capability of their element type.
+>
+> This doc proposes how. It revisits [extensibility.md](extensibility.md) §5 and §13 (Fork A) and
+> generalizes [host-types.md](host-types.md) §1. It is written so that a core may later evaluate
+> columns with SIMD instructions without a format change or a contract change (§7).
+
+## 1. What the audit found
+
+A code audit of the three cores (2026-12-06, against master `fe14f9de5`) compared what a built-in
+scalar type gets with what a host type gets. Four findings shape the design.
+
+**1. A host type today is a named `bytea`.** Its registration is a name, an identity, a text input
+and a text output ([host-types.md §2](host-types.md)). Every byte rule, and every execution path,
+treats its value as a `bytea`. So it has `bytea`'s speed and none of what a fixed-width or integer
+type has. The appendix lists every gap.
+
+**2. The fast paths test type names but ask layout questions.** No core has a per-type expression
+specialization in production; the integer-kernel and expression-program experiments were measured
+and not adopted ([query-compilation-investigation.md](query-compilation-investigation.md)). What
+exists is a short list of storage and scan paths, each guarded by a hard-coded list of types:
+
+| Path | Types listed today | What the path needs |
+|---|---|---|
+| Fixed leaf slot, eager decode, flat memory size | the fixed-width scalars | a constant body width |
+| `fixed_key` trees, unframed index keys, index-order walk over the table key, top-k heap | scalars with a fixed-width key | a constant key width |
+| Elided primary-key column | `i16` `i32` `i64` `date` `time` `timestamp` `timestamptz` `boolean` `uuid` | key bytes equal body bytes |
+| Base-plus-offset regions (kinds 1 and 6) | the integer-bodied types, small `numeric(p,s)` | a body that is an integer of at most 8 bytes |
+| Integer `GROUP BY` lane | the integer types | a value that maps one-to-one to an integer |
+| Histogram interpolation | the integer-bodied types, `decimal` | the same, or a numeric distance |
+| Predicate on stored bytes (`=`, `<>`) | `text`, `bytea` | equality that is byte identity of the body |
+
+A type's name answers none of these. Its layout answers all of them.
+
+**3. The cores already separate layout from type, informally.** Rust's `Value::Int(i64)` carries
+`i16`, `i32` and `i64`. Go's inline word holds every integer, boolean, timestamp, date, time and
+float. `timestamp`, `timestamptz` and `time` differ from `i64` only in text form and in which
+operators exist.
+
+**4. The comparison-dispatch cost that extensibility.md §5 feared is not on this path.** That
+section kept built-in type methods inlined because routing a fixed-width comparison through a
+registry call was estimated at 3–10× on that operation (an estimate, never measured). This proposal
+never makes that call: the engine keeps its inlined arms, and they branch on a small closed set of
+layouts instead of on type names.
+
+## 2. The model
+
+A **scalar type** is a registry entry:
+
+```
+type {
+  name, component_id, version        -- identity (host-types.md §2)
+  class                              -- a layout class (§3), with its parameter if any
+  input, output                      -- text ↔ value
+  properties                         -- declared data (§4)
+  methods                            -- optional code hooks (§5)
+}
+```
+
+A **layout class** is one of a closed set the engine owns. It fixes how a value of the type is
+stored, what a column of such values looks like in memory, and how values of the class compare
+when the type does not say otherwise.
+
+**The rule this doc proposes:**
+
+> No engine code branches on which scalar type a value has. It branches on the type's layout class
+> and on its declared properties. A built-in type is a registry entry that ships with the engine.
+
+The set of types is open. The set of layout classes is closed, as PostgreSQL's
+`typlen`/`typbyval`/`typstorage` are and as DuckDB's physical types are. A host picks a class for
+its type; it cannot add a class (§12).
+
+Built-in types are described by rows of [../types/scalars.toml](../types/scalars.toml), which gain
+a `class` field and the properties of §4. That file is already a type catalog
+([extensibility.md §1](extensibility.md)); this makes it the same catalog a host registers into,
+as shared data (CLAUDE.md §5).
+
+### 2.1 Two levels, and which one this doc commits to
+
+- **Capability parity.** Everything a built-in type can do or get, a host type can do or get
+  through registration. Built-in code paths are unchanged, so built-in speed cannot regress. This
+  is the target of §3–§10.
+- **One mechanism.** A built-in type is implemented only through its registry entry, and the
+  engine's per-type arms are gone. This is reached type by type and is gated on benchmarks (§13,
+  §14 fork 1). It needs capability parity first.
+
+## 3. Layout classes
+
+| Class | Body width | Stored body | Class order | Key image | Built-in types |
+|---|---|---|---|---|---|
+| `bool` | 1 | `0x00` / `0x01` | false < true | the body | `boolean` |
+| `int16` `int32` `int64` | 2 / 4 / 8 | big-endian, sign bit flipped | numeric | the body | `i16`; `i32`, `date`; `i64`, `timestamp`, `timestamptz`, `time` |
+| `float32` `float64` | 4 / 8 | IEEE bits, big-endian | PostgreSQL's total order ([float.md §3](float.md)) | canonicalized, not the body ([encoding.md §2.8](encoding.md)) | `f32`; `f64` |
+| `bytes(n)` | `n` | `n` raw bytes | bytewise | the body | `uuid` = `bytes(16)` |
+| `interval` | 16 | months, days, microseconds | span | 128-bit span, not the body | `interval` |
+| `decimal` | 2 / 4 / 8 / 16 by typmod, else variable | [decimal.md](decimal.md) | by value | [encoding.md §2.5](encoding.md) | `decimal` |
+| `varbytes` | variable | tag and content | bytewise | terminated-escape | `text`, `varchar`, `bpchar`, `bytea`, `json`; every host type today |
+| `jsonb` | variable | node tree | [json.md §5](json.md) | jsonb key | `jsonb` |
+
+Every row restates bytes that [../fileformat/format.md](../fileformat/format.md) and
+[encoding.md](encoding.md) already fix. The table names them; it changes none.
+
+A class fixes, for every type that claims it:
+
+- **the stored body** — the value codec body and the leaf column region shape;
+- **the lane** — the form a run of values takes when a core evaluates them as a column (§7);
+- **class equality, order and hash** — used unless the type supplies its own (§5);
+- **the key image** — the order-preserving key bytes;
+- **the logical size** the memory accounts charge ([memory.md §3](memory.md)).
+
+`varbytes` is the default class, and it is exactly what a host type has today: a host type that
+declares nothing keeps its current bytes and behavior.
+
+**What a class gives, derived, not listed per type.** Each row below replaces one hard-coded type
+list in each core with a test on the class. The last column says whether the class rule gives a
+built-in type anything it does not get today.
+
+| Capability | Classes | Change for built-in types |
+|---|---|---|
+| Fixed leaf slot (kind 0 fixed), eager decode, flat logical size | every class with a constant body width | none |
+| `fixed_key`, unframed index key slot, fixed-width table-key peel (index-order walk, foreign-key reverse tail), adjacency merge of key intervals, the scalar `=` GiST opclass | every class with a constant key width | none |
+| Elided primary-key column | `bool`, `int*`, `bytes(n)` | none |
+| Base-plus-offset regions (kinds 1, 6) | `int*`, `decimal` slots of 2/4/8; `bytes(n)` for `n` ∈ {2, 4, 8} (§14 fork 6) | none (no built-in is `bytes(2\|4\|8)`) |
+| Dictionary region (kind 2), large-value compression and overflow | `varbytes` (and the other variable classes for large values) | none |
+| Top-k heap admission | every class with a constant body width | adds `interval`, which today's list omits |
+| Integer `GROUP BY` lane | `int*` | adds `date`, `time`, `timestamp`, `timestamptz`; today only the integer types |
+| Histogram interpolation | `int*`, `decimal` | none |
+| Equality predicate on stored bytes | `bool`, `int*`, `bytes(n)`, `varbytes`, when the type uses class equality | adds the fixed-width classes; today only `text` and `bytea` |
+| Order predicate on stored bytes | the same classes, when the type uses class order | new for every type |
+
+Where a row changes nothing for built-in types, replacing the list is behavior-preserving and the
+corpus does not move. Where it adds something, the lane a statement takes can change, and with it
+the statement's query-memory thresholds ([memory.md §5.4](memory.md)), which are pinned. Those
+rows are pin changes: they land in all three cores at once with the corpus values they move, or
+the class test keeps today's exception explicitly. Step 1 of §13 takes only the rows marked
+"none". The audit did not check every list against its class rule line by line; step 1 does.
+
+A type that supplies its own equality or order (§5) keeps the storage rows above and loses the
+rows that depend on byte identity or byte order.
+
+## 4. Declared properties
+
+Data on the registry entry. None is code.
+
+| Property | Values | Effect |
+|---|---|---|
+| `equality` | `class` (default) · `custom` · `none` | `none`: `=`, `DISTINCT`, `GROUP BY` and keys are `42883`, as for `json` |
+| `order` | `class` (default) · `custom` · `none` | `none`: `<`, `ORDER BY`, `MIN`/`MAX` and ordered keys are `42883` |
+| `key` | `class` (default) · `custom` | `custom`: the type supplies a key encoder (§5) |
+| `typmod` | absent (default) · present | the type accepts `name(a, b, …)` (§5) |
+| `category`, `preferred` | PostgreSQL's `typcategory` / `typispreferred` | unknown-literal resolution and overload tie-breaks ([arg-coercion.md](arg-coercion.md)); removes the `42725` divergence of [host-types.md §6.2](host-types.md) |
+| `collatable` | false (default) · true | `COLLATE` applies; `varbytes` only |
+| `cost` | a per-method cost rule (§10) | metering of the type's methods |
+
+Three further declarations belong to functions, operators and casts rather than to the type, and
+are part of parity:
+
+- **Volatility is enforced.** An `immutable` host function, cast or operator with constant
+  arguments is folded, and host values join the fold domain
+  ([planner.md §3.7](planner.md)).
+- **Trap class.** A host function or cast may declare that it cannot raise and preserves equality,
+  as catalog rows do (`traps`, `preserves_equality`, [functions.md §15](functions.md)), so the
+  planner may move it.
+- **Safe to discard.** A host function that is not `volatile` joins the lane allowlist of
+  [cost.md §6.1](cost.md). [extensibility.md §4.2.1](extensibility.md) already runs such kernels
+  speculatively.
+
+## 5. Methods
+
+Code the type may supply. Only `input` and `output` are required, as today.
+
+| Method | Signature (informally) | Needed when | Built-in types that need it |
+|---|---|---|---|
+| `input` / `output` | text ↔ value | always | all |
+| `equal`, `hash` | value, value → bool; value → hash | `equality = custom` | `decimal`, `interval`, floats, `bpchar` |
+| `compare` | value, value → ordering | `order = custom` | `decimal`, `interval`, floats, `bpchar`, collated text, `jsonb` |
+| `key_encode` | value → order-preserving bytes | `key = custom` | `decimal`, `interval`, floats, `bpchar`, `jsonb` |
+| `typmod_in` / `typmod_out` / `typmod_apply` | parse, render, coerce a value to a typmod | `typmod` present | `decimal`, `varchar`, `bpchar`, the temporal types |
+| `validate` | stored body → ok or `XX001` | optional | `boolean`, `time`, `text`, `json` |
+| `to_json` | value → JSON | optional; default is a JSON string of `output` | integers, floats, `boolean`, `json`, `jsonb` |
+| `in_range` | value, offset → value | `RANGE` frames with an offset | integers, `decimal`, floats |
+
+**This reverses one decision of host-types.md §1.** That section defines a host value as its
+canonical body, equal iff the bytes are equal. Under that rule `decimal`, `interval`, the floats
+and `bpchar` cannot be host types at all, because each has values that are equal and render
+differently (`1.5` and `1.50`; `'1 mon'` and `'30 days'`; `-0` and `+0`; padded and unpadded).
+The proposal keeps byte equality and byte order as the default and adds the hooks for types that
+need more. The joint invariant of [extensibility.md §3.2](extensibility.md) then applies to a
+type with `custom` order and key:
+
+```
+sign(compare(a, b)) == sign(memcmp(key(a), key(b)))
+equal(a, b)  iff  key(a) == key(b)  iff  hash agrees
+```
+
+jed frames a custom key so it stays self-delimiting; the host writes no key decoder.
+
+A method on a built-in type is engine code compiled into the core, reached by the class arm that
+already reaches it (`decimal` comparison is the `decimal` class arm). A method on a host type is
+an indirect call. That difference is real only for classes whose hooks do no work to speak of,
+and those classes need no hook: `int*`, `bool` and `bytes(n)` compare by class.
+
+## 6. Values and the host API
+
+A value of a type is the **lane value** of its class, not the encoded body:
+
+| Class | Rust | Go | TypeScript |
+|---|---|---|---|
+| `int16` `int32` `int64` | `i64` | `int64` | `bigint` |
+| `bool` | `bool` | `bool` | `boolean` |
+| `float32` `float64` | `f32` / `f64` | `float32` / `float64` | `number` |
+| `bytes(n)` | `[u8; n]` or `&[u8]` | `[]byte` | `Uint8Array` |
+| `varbytes` | `Vec<u8>` | `[]byte` | `Uint8Array` |
+
+The engine owns the encoding between a lane value and the stored body (the sign flip, the byte
+order). A host's `input`, `output`, functions and operators see lane values, so host code never
+handles byte order, and the same code works whether it is called on one value or on a column.
+
+How a core holds a value in memory stays unspecified ([spec-tiers.md §1](spec-tiers.md)). The
+requirement is on capability: a host type of a fixed-width class must be held without a heap
+allocation per value wherever a built-in type of that class is. In Go the inline word and the
+kind word already have room for the lane value and a type reference. Rust needs a variant that
+carries both. In TypeScript every value is a heap object today, built-in or host, so there is
+nothing to match.
+
+A host type may also name a **native binding type** for the language's ergonomic API
+([api.md](api.md)), as `uuid` binds Go's `uuid.UUID`, so that scanning into and binding from that
+type works without the caller writing a conversion.
+
+## 7. Column kernels and SIMD
+
+Leaf pages are column-major ([../fileformat/format.md](../fileformat/format.md) *Leaf node*), and
+the columnar lanes of [packed-leaf.md §11](packed-leaf.md) already gather touched columns from
+them. This section sets down what must hold so that a core can evaluate those columns with SIMD
+instructions later. **No core is asked to use SIMD, and using it must change nothing a statement
+can observe.** The section is a set of constraints on the rest of the design, plus the one API
+addition (§7.4) that lets a host type benefit.
+
+### 7.1 Lanes
+
+A **lane** is a run of values of one layout class with a constant stride and no per-value
+framing, together with a validity bitmap (which positions are NULL) and optionally a selection
+(which positions a filter kept). A lane is at most one leaf's records or one batch; nothing here
+needs a whole column in memory (CLAUDE.md §9).
+
+Classes with a constant body width are **lane classes**. Variable classes have no lane; their
+columns are a directory of end offsets over a blob, and kernels over them work on spans
+(packed-leaf.md §11, Track A4).
+
+How a core holds a lane is unspecified: a slice of the page, a decoded typed array, or individual
+values are all conforming.
+
+### 7.2 What the page format already gives
+
+No format change is needed for SIMD over lane classes. The current bytes are already suitable:
+
+| Stored form | Why it suits a vector kernel |
+|---|---|
+| Kind 0 fixed-width region | a dense slot array, stride = width, NULLs in a separate bitmap, a NULL's slot zero-filled, so every slot is safe to load |
+| Big-endian sign-flipped bodies | unsigned byte order is value order, so a comparison against a constant can run on the stored bytes after a byte swap, without decoding to integers |
+| Kinds 1 and 6 (base plus offsets) | offsets are 0, 1, 2 or 4 whole bytes at a constant stride; `col < k` can be evaluated on the offsets against `k − base`, at up to eight times as many values per vector; kind 6's at most 16 exceptions are patched afterwards |
+| Kind 2 (dictionary) | one code byte per record; a predicate is evaluated once per entry (at most 256) and the codes are then mapped |
+| Variable-width directory | `u16` end offsets at a constant stride; lengths and NULLs (empty spans) come from the directory alone |
+| Elided key column | with `fixed_key`, the column is a constant-stride run inside the key blob |
+
+Three properties are worth knowing and are not blockers:
+
+- **The null bitmap is MSB-first.** Vector mask instructions produce LSB-first masks; the
+  conversion is a per-byte bit reversal.
+- **Regions are not aligned.** They start at arbitrary payload offsets. Unaligned vector loads are
+  the norm on current hardware. A TypeScript typed-array view needs alignment and native byte
+  order, so that core reads through a `DataView` or copies.
+- **A vector load may run past a region's end.** A core that vectorizes handles the tail itself
+  (a scalar tail, a masked load, or slack after the page buffer). This is per-core and
+  unobservable.
+
+**Rule for new formats:** a new leaf region kind for a lane class keeps a constant stride and
+whole-byte offsets, or states why it gives that up. Bit-packed forms (kind 4, for arrays) are the
+example of giving it up for size.
+
+### 7.3 The kernel contract
+
+A **column kernel** is the engine's or a host's implementation of an operation over lanes: a
+comparison against a constant, arithmetic, a fold for an aggregate, a hash. Its meaning is fixed
+by the row-at-a-time definition:
+
+> A column kernel's result for row `i` is the scalar operation's result for row `i`. If the scalar
+> evaluation of the rows in order would raise, the kernel reports an error and the engine obtains
+> the outcome the row-at-a-time evaluation defines. How many values the kernel processes per
+> instruction is unspecified.
+
+Five consequences keep SIMD unobservable.
+
+1. **Errors.** A vector kernel cannot cheaply say which row failed first. It does not need to.
+   The columnar lanes run as an attempt that is discarded on any error and replaced by the row
+   path ([cost.md §6.1](cost.md)), so a kernel there needs only a per-batch "something trapped"
+   flag. At the batched host-call sites the kernel reports the failing row's index
+   ([extensibility.md §4.2.1](extensibility.md), the prefix rule); a vector kernel that sees a
+   trap rescans that batch one row at a time to find it.
+2. **Integer overflow traps, never wraps** ([types.md §3](types.md)). A vector kernel detects
+   overflow (a wider accumulator, or an overflow test per vector) and takes the path of point 1.
+3. **Cost.** A kernel over `n` rows charges exactly `n` times the per-row charge, and size-scaled
+   units (`varlen_compare`, `decimal_work`) are summed over the same per-value sizes. Guards stay
+   at batch boundaries, where cost.md §6.1 already puts them.
+4. **Reductions.** Integer and decimal `SUM`/`AVG`, `COUNT`, `MIN`/`MAX` and the boolean and bit
+   aggregates are order-independent ([float.md §1](float.md),
+   [determinism.md §7](determinism.md)), so a kernel may fold in any lane order. **Float
+   `SUM`/`AVG` is the exception:** it is a running total in scan order (float.md §7). A kernel
+   must reproduce that order unless §14 fork 3 is decided otherwise. Float kernels also keep the
+   existing discipline of float.md §5: no fused multiply-add, round-to-nearest-even.
+5. **NULLs and unselected rows.** A kernel must not raise for, and its result is ignored at, a
+   position that is NULL or not selected. A kernel may compute on such positions (their slots are
+   zero-filled) as long as nothing escapes.
+
+**Which operations come with a class.** For a type that uses class equality and order, the engine
+supplies these kernels over the lane and a host writes nothing: `IS [NOT] NULL`, `=` `<>` `<` `<=`
+`>` `>=` against a constant or another lane, `IN` over constants, `MIN`/`MAX`, `COUNT`, hashing
+for grouping and joins, and the decode of kinds 1, 2 and 6. A host type over `int64` therefore
+gets a vectorized range filter the day a core has one for `i64`, with no host code. This is the
+main way a host type gains a fast path under this proposal.
+
+### 7.4 Host lane kernels
+
+Today's batch kernel receives `args[j][i]` as an array of boxed values
+(extensibility.md §4.2.1), which no core can vectorize. A host function may instead register a
+**lane kernel**, which receives each argument of a lane class as a contiguous typed column:
+
+| | Argument column of class `int64` | of `float64` | of `bytes(n)` |
+|---|---|---|---|
+| Rust | `&[i64]` | `&[f64]` | `&[u8]` with stride `n` |
+| Go | `[]int64` | `[]float64` | `[]byte` with stride `n` |
+| TypeScript | `BigInt64Array` | `Float64Array` | `Uint8Array` with stride `n` |
+
+The kernel writes its results into an output column of the result class and returns success, or
+the index of the first failing row. Everything else is the batch kernel's contract unchanged: no
+NULL reaches the kernel, results never depend on the batch size, and the engine's speculative
+batch with scalar replay keeps rows, cost and errors identical to one-row calls. A function
+registered with only a row kernel or only a boxed batch kernel keeps working; the engine adapts
+in whichever direction is needed.
+
+Arguments of a variable class are passed as a blob and an offsets column. Which sites hand a
+kernel real lanes (rather than a batch of one) is a per-core matter that results never depend on;
+the columnar lanes are the sites where it pays.
+
+### 7.5 Aggregates
+
+A host aggregate ([TODO.md](../../TODO.md), *Host aggregate and table-valued functions*, not yet
+designed) needs a typed accumulator for parity with `sum(i64)`. The shape that leaves room for
+SIMD: `init → state`, `step(state, lanes)`, `merge(state, state)`, `final(state) → value`, where
+`step` takes argument lanes as in §7.4 and may be called with any batch split. An aggregate
+declares whether its result depends on fold order; one that does is ledgered as float `SUM` is.
+`merge` is what a striped vector fold and a future parallel plan both need. The full design
+belongs in extensibility.md; this section records only the constraint.
+
+### 7.6 How a core may vectorize, and what each route costs
+
+Not decided here (§14 fork 4). The routes differ in what they need from the project's standing
+rules:
+
+| Core | Route | Standing rule it meets |
+|---|---|---|
+| Rust | loops written so the compiler vectorizes them | none; safe code, no dependency; results depend on the compiler |
+| Rust | `core::arch` intrinsics | the core has no `unsafe` today; CLAUDE.md §13 requires a justification |
+| Rust | a SIMD crate | a new dependency; CLAUDE.md §14 clause 2, with confirmation |
+| Go | the standard library's SIMD package, if stable at the time | check its status when the work starts |
+| Go | hand-written assembly | not cgo, but outside "pure Go" in spirit; needs a decision |
+| TypeScript | none in JavaScript | typed arrays help the JIT but there are no vector instructions; WebAssembly SIMD is reachable only through the Rust→WASM build ([cores.md §5](cores.md)) |
+
+Because results, cost and errors are fixed by §7.3, cores may differ here freely, and a core with
+no SIMD is fully conforming.
+
+### 7.7 Verification
+
+- Every vector kernel has a scalar twin, and a per-core battery runs each lane-eligible statement
+  with vector evaluation on and off and compares rows and cost, as the `varwidth_lanes` and
+  `masked_scan` batteries do for the lanes today. This is an internal invariant the corpus cannot
+  express (CLAUDE.md §7); the corpus still exercises the statements.
+- Kernel edge cases go in shared data so every core runs the same ones: overflow at each width,
+  NULL in every position of a vector, lengths that are not a multiple of the vector width,
+  regions of every kind, the float special values.
+- A vectorized path is a performance change and reports before and after numbers
+  ([benchmarks.md](benchmarks.md)).
+
+## 8. The type system surface
+
+What registration must be able to say for a host type to behave as a built-in does. Each item is
+a gap today (appendix).
+
+- **Typmods** (§5). The descriptor of a column, field, element or domain base carries the typmod
+  the type's `typmod_in` produced.
+- **Category and preferred type** (§4).
+- **Casts.** A registered cast already has a context. Parity adds: implicit host casts in
+  `CASE`/`COALESCE`/`GREATEST`/`LEAST`/`VALUES`/set-operation unification, and coercion of a host
+  value into a built-in function's slot through a registered implicit cast.
+- **Comparison between two types** by registration, as `i32 = i64` and `bpchar = text` are
+  declared in [../types/compare.toml](../types/compare.toml).
+- **Operators.** Prefix operators. Commutator and negator declarations, so the planner can match
+  `q OP col` and use a host operator in a GiST bound either way round. `=` as a strategy of a
+  host GiST opclass, which `EXCLUDE` needs.
+- **Function signatures.** Polymorphic, variadic and non-strict functions, and container
+  arguments and results.
+- **New kinds of extension.** Aggregates (§7.5), window functions, set-returning functions, GIN
+  opclasses. Each needs its own design in extensibility.md.
+- **Syntax the grammar reserves for one type** stays with that type: `TIMESTAMP '…'`,
+  `INTERVAL '…' DAY`, `EXTRACT`, `AT TIME ZONE`. The generic forms (`name '…'`, `CAST`, a function
+  call) are the host's (§12).
+
+## 9. Format
+
+Built-in type codes 0–24 are unchanged. Each is shorthand for a preloaded registry entry, so no
+existing byte moves for a file that uses only built-in types.
+
+A host type's descriptor (type code 25, [host-types.md §8](host-types.md)) gains its layout, so
+that a file stays structurally readable when the host type is not registered:
+
+```
+u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version
+‖ u8 class ‖ class parameter (u8 n for bytes(n); absent otherwise)
+‖ u8 flags (bit 0 custom equality · bit 1 custom order · bit 2 custom key · bit 3 not equatable
+            · bit 4 not orderable · bit 5 has typmod)
+‖ typmod bytes when bit 5 is set (u16 len ‖ bytes)
+```
+
+- Every byte rule then follows the class: a host type of class `bytes(16)` has `uuid`'s value
+  codec body, leaf slot, key and elision; one of class `int64` has `i64`'s, including kinds 1
+  and 6.
+- A registered type whose class or flags differ from the recorded ones is **unavailable** for
+  that handle (host-types.md §9), as a differing version is.
+- A type with a custom key whose host code is missing keeps the existing rule: its values can be
+  carried and its indexes cannot be maintained, so writes are refused.
+
+This is a format change: it bumps `format_version` and updates format.md, the goldens and every
+core in one change (CLAUDE.md §9). It can land in two steps, the class byte first and typmods
+with their own slice.
+
+## 10. Determinism, cost and memory
+
+- **Ownership is unchanged.** jed owns cross-core identity for the types it ships; a host owns it
+  for the types it registers ([extensibility.md §2](extensibility.md)). A layout class narrows
+  what a host must get right: for `int*`, `bool` and `bytes(n)` with class equality and order,
+  only `input` and `output` are host code, and every stored byte, key, comparison and kernel is
+  jed's.
+- **Cost.** A class operation charges what it charges for the built-in type of that class. A
+  host comparison over `varbytes` charges `varlen_compare` as `bytea` does; today it does not
+  (appendix, defects). A custom method charges by a declared rule: a static weight, or a pure
+  function of value sizes charged before the call ([extensibility.md §9](extensibility.md)).
+  Metering of host code stays cooperative, not a sandbox.
+- **Memory.** The logical size of a value is its class's
+  ([../cost/memory_sizes.toml](../cost/memory_sizes.toml)): a fixed-width class counts as a
+  fixed scalar, `varbytes` by body length.
+
+## 11. Operator and function kernels for built-in types
+
+A built-in operator (`i32 + i32`) is today a compiled arm chosen while evaluating; a host
+operator is an indirect call that costs more per row (measured: about 16–47 ns in Rust, 5–15 in
+Go, 100–155 in TypeScript, [benchmarks.md §8.2](benchmarks.md)). Capability parity does not require
+these to be one mechanism, and this proposal does not make them one:
+
+- A built-in kernel stays an engine intrinsic, selected through its row in
+  [../functions/catalog.toml](../functions/catalog.toml), as resolution already is.
+- The host call path is brought down to its floor: no name lookup or global lock per value, a
+  result already bound to its type, no per-call allocation, and in TypeScript no generator per
+  call ([ts-runtime.md](ts-runtime.md)).
+- Whether built-in kernels should be bound at plan time, the way host kernels are, is the
+  execution-specialization question
+  ([execution-specialization-experiments.md](execution-specialization-experiments.md)). Its
+  results so far are mixed, and it is decided there (§14 fork 2).
+
+## 12. What stays different
+
+Three differences remain by nature. The spec should state them, not hide them.
+
+1. **Types the grammar and the engine refer to.** The parser produces integers, decimals, floats,
+   booleans and strings. `WHERE` needs a boolean, `LIMIT` and subscripts an integer, text casts a
+   string. These types can be registry entries the engine holds by role, and are under this
+   proposal, but a host cannot supply a substitute for one. PostgreSQL fixes the same handful.
+2. **The set of layout classes is closed.** A host type can claim any class and inherits all it
+   gives, so a host `money` over `decimal` would get decimal's fast paths. A host cannot define a
+   new unboxed layout; a 128-bit integer is `bytes(16)` with a custom order, or waits for a new
+   class, which is an engine and format change.
+3. **Who vouches for the code.** jed's types are written once per core and held to byte identity
+   by the corpus, are pure, and are metered. Host code is none of these unless the host makes it
+   so (CLAUDE.md §13). A host type can be unavailable on reopen; a built-in cannot. In a wrapped
+   core a host method is a call back across the language boundary ([cores.md §2.1](cores.md)),
+   which no API design removes; column kernels (§7.4) cut the crossings, not the boundary.
+
+## 13. Delivery order
+
+Each step is independently testable. Steps 0 and 1 are worth doing whatever is decided about the
+rest.
+
+0. **Engine plumbing; no new host capability, no format change.**
+   - Primary-key and B-tree bounds, `IN` lists and index nested-loop joins over a host-typed key.
+   - Stored-bytes equality predicates for host columns.
+   - Folding of immutable host functions.
+   - The call-path floor of §11, and batching at the remaining sites.
+1. **Layout classes in the engine.** Each core's per-type lists become tests on the class, for
+   the rows of §3 that change nothing for built-in types. Behavior-preserving; the corpus and
+   goldens do not move. The rows that widen a path are separate pin changes.
+2. **Host types of class `bytes(n)` and `int*`** (§6, §9: a format bump).
+3. **Proof: `uuid` as a preloaded host type.** Remove `uuid`'s arms from one core at a time and
+   register it through the host API with its existing type code. Pass when the goldens are
+   byte-identical, the corpus and its costs are unchanged, and `mise run bench:diff` shows no
+   regression. `uuid` is the built-in nearest to a host type, and is named on about 160 lines of
+   the Rust core, 360 of Go and 330 of TypeScript. If it cannot be done cleanly, the model is
+   wrong and this doc changes.
+4. **Custom equality, order and key; non-comparable types** (§5).
+5. **Typmods, categories, unification and coercion** (§8).
+6. **Lane kernels and host aggregates** (§7.4, §7.5).
+7. **Further built-in types through the registry**, in order of distance: `bytea`; the integers
+   and temporal types; floats; `text`/`varchar`/`bpchar`; `decimal` and `interval`; `json` and
+   `jsonb`. Each is its own benchmark-gated change.
+
+SIMD kernels are per-core performance work that can start any time after step 1 and block
+nothing.
+
+## 14. Open forks (for the maintainer)
+
+1. **How far to go.** *(recommended)* Commit to capability parity (§2.1) and to step 3's proof;
+   take "one mechanism" type by type, each gated on benchmarks. The alternative is to commit to
+   one mechanism for every scalar type now, which makes the value-representation change of §6 and
+   fork 2 prerequisites instead of options.
+2. **Binding built-in kernels at plan time.** Left to the execution-specialization experiments.
+   This fork, not type comparison, is where built-in speed is actually at stake.
+3. **Float `SUM`/`AVG` under SIMD.**
+   - *(recommended for now)* Keep the scan-order fold; float sums are not vectorized.
+   - Pin a striped fold: `k` running totals by row ordinal, combined in a fixed order, in every
+     core including those without SIMD. Keeps cross-core identity; changes today's values within
+     the `R` tolerance; `k` and the ordinal rule become pins.
+   - Use the latitude the `float-sum-order` ledger entry already withholds, and let cores differ
+     in the low bits. Gives up the cross-core identity that holds in practice today.
+4. **SIMD routes per core** (§7.6): the `unsafe` and dependency questions for Rust, and the
+   assembly question for Go.
+5. **Which classes a host may claim first.** *(recommended)* `varbytes`, `bytes(n)`, `int*`,
+   `bool`. `float*`, `decimal` and `interval` follow when a host type needs one.
+6. **`bytes(n)` details.** The largest `n` *(suggested: 255)*, and whether `bytes(2|4|8)` takes
+   the base-plus-offset regions. No built-in type is affected by either.
+7. **On-disk byte order of lane classes.** *(recommended)* Keep big-endian sign-flipped bodies:
+   they are what makes a key-derivable column elidable and a stored-bytes comparison order
+   correct, and the byte swap a vector kernel pays is one shuffle. A little-endian body would
+   allow zero-copy integer lanes at the price of both.
+8. **The earlier Fork A** (extensibility.md §13) is superseded if this doc is ratified: its
+   choice between registry dispatch and inlining for built-in type methods does not arise when
+   the inlined arms are over classes.
+
+## 15. What ratification changes (downstream edits)
+
+- **[extensibility.md](extensibility.md)** — §3.2 (the ladder becomes class plus hooks), §5 (the
+  type method-set row), §9 (method cost rules), §13 (Fork A), §14 (delivery order).
+- **[host-types.md](host-types.md)** — §1 (byte equality becomes the default, not the rule), §2
+  (registration), §3 (values), §8 (the descriptor), §12 (follow-ons this absorbs).
+- **[../types/scalars.toml](../types/scalars.toml)** and [../types/README.md](../types/README.md)
+  — `class` and the §4 properties; [codegen.md](codegen.md) for the per-core tables.
+- **[../fileformat/format.md](../fileformat/format.md)** — *Column classes*, *Leaf node* and
+  *Stable type codes* restated over classes; the descriptor of §9; a version bump at step 2.
+- **[encoding.md](encoding.md)** — key images per class; framing of a custom key.
+- **[cost.md](cost.md)** — §6.1's allowlist (non-volatile host functions), `varlen_compare` for
+  host values, method cost rules. **[memory.md](memory.md)** — the size schedule by class.
+- **[packed-leaf.md](packed-leaf.md)** — lanes and kernels by class (§7).
+- **[planner.md](planner.md)**, **[statistics.md](statistics.md)**, **[gist.md](gist.md)**,
+  **[gin.md](gin.md)** — bounds, interpolation and opclass admission by class.
+- **[arg-coercion.md](arg-coercion.md)**, **[functions.md](functions.md)**,
+  **[types.md](types.md)** — categories, unification, folding of host functions.
+- **[api.md](api.md)** — registration, lane kernels, native binding types.
+- **[CLAUDE.md](../../CLAUDE.md)** and **[AGENTS.md](../../AGENTS.md)** §4 — a pointer to this
+  doc. **[TODO.md](../../TODO.md)** — the §13 steps.
+
+## Appendix: what a host type lacks today
+
+From the 2026-12-06 audit. "Plumbing" means the gap needs engine work only; "class", "property",
+"method" and "kind" name the section that closes it (§3, §4, §5, §8).
+
+| Area | Gap | Closed by |
+|---|---|---|
+| Value in memory | a heap body and a type reference per value; a built-in of fixed width is unboxed | §6 |
+| Leaf storage | variable region: a 16-byte value costs 19 bytes, `uuid` 16 | class |
+| Primary key | key is escaped and the value stored again: about 39 bytes a record for a 16-byte key, `uuid` 16 | class |
+| Leaf regions | no base-plus-offset regions | class |
+| Index plans | no index-order walk, top-k heap or foreign-key reverse match when the table key is a host type | class |
+| Key bounds | `WHERE k = c`, ranges, `IN`, index nested-loop joins full-scan | plumbing |
+| Scan predicates | `host_col = k` is not evaluated on stored bytes although the bytes are `bytea`'s | plumbing |
+| Grouping | no integer `GROUP BY` lane | class |
+| Statistics | step histogram only, no interpolation | class |
+| Equality and order | bytes only; no custom comparator; cannot be non-comparable | property, method |
+| Typmods | `42601` | property, method |
+| Literal resolution | no category; ambiguous overloads are `42725` | property |
+| Unification | `CASE`/`COALESCE`/`VALUES`/set operations do not apply implicit host casts | §8 |
+| Built-in slots | a host value never coerces into a built-in function's argument | §8 |
+| Operators | no comparison or prefix overloads; no commutator; `=` cannot be a GiST strategy | §8 |
+| Signatures | no polymorphic, variadic or non-strict functions; no container arguments | §8 |
+| Extension kinds | no aggregates, window functions, set-returning functions, GIN opclasses | kind |
+| Folding | host functions and casts are never folded and always treated as able to raise | property |
+| Lanes | a host function in an expression keeps the row path, and disables the streaming scan | property |
+| Call path | per-row overhead above a built-in; a boxed batch kernel only | §11, §7.4 |
+| JSON | always a JSON string; not accepted by `JSON_TABLE` or `json_populate_record` | method, plumbing |
+| Host API | no native binding type | §6 |
+| Domains and generated columns | a host function, operator or registered cast is `0A000` there | plumbing |
+| Lifecycle | unavailable when not registered; not allowed in attached databases | §12 |
+| CLI | the CLI registers no host types, so such columns cannot be read or dumped | plumbing |
+
+**Defects found by the audit**, independent of this proposal:
+
+- Confirmed: a comparison of two host values charges a flat `operator_eval`; host-types.md §10
+  says it is metered as `bytea`, which charges `varlen_compare`.
+- Suspected, read from source and not reproduced: `IS [NOT] DISTINCT FROM` and `= ANY` between
+  two host types skip the implicit-cast reconciliation that `=` applies; a registered host cast
+  to `numeric(p,s)` or `timestamp(p)` does not apply the typmod.
+- host-types.md §3 names merge joins; no core has a merge-join operator.

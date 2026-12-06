@@ -416,6 +416,10 @@ matches) — necessary for all five operators, so it is sound; the recheck makes
 
 ## 12. Follow-ons
 
+A draft proposal, [layout-classes.md](layout-classes.md), would absorb several of these: it makes
+§1's byte equality the default instead of the rule, lets a host type declare a fixed-width layout,
+and sets the goal that a built-in scalar type is a preloaded host type. Not ratified.
+
 - A host **comparator** (and key encoder) for a type whose order cannot be its bytes; a
   non-orderable host type (no `<`, `ORDER BY` `42883`).
 - Implicit host casts in `CASE`/`COALESCE`/`VALUES`/set-operation unification.

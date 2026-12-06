@@ -37,6 +37,11 @@
 > open forks (§13) for the maintainer. Its open steps are tracked in [TODO.md](../../TODO.md) (*Host extensions*).
 > When a section is ratified, make the downstream edits in §15 in the same change.
 >
+> **Draft proposal (2026-12-06): [layout-classes.md](layout-classes.md)** revisits §3.2, §5 and
+> §13 Fork A. It proposes that the engine branch on a closed set of layout classes instead of on
+> type names, so that a host type can claim every fast path a built-in type has and a built-in
+> type becomes a preloaded registry entry. Not ratified; this doc stands until it is.
+>
 > **This revision (2026-07-17) reconciles the doc against current reality and an adversarial design
 > review.** The material changes from the previous draft: the `TypeExpr` type model (§3) replaces
 > the loose "in-memory `Type` gains arms" framing; the capability ladder splits **Equatable from
@@ -1152,6 +1157,10 @@ provides the cases and (for multi-core) runs them everywhere, and may relax what
 ---
 
 ## 13. Open forks (for the maintainer)
+
+> **Draft proposal:** [layout-classes.md](layout-classes.md) §14 fork 8 would supersede Fork A.
+> Under it the inlined arms are over layout classes, so the choice below between registry
+> dispatch and inlining for built-in type methods does not arise.
 
 **Fork A — how far the type-vtable dogfood goes.** The **function** side is no longer a fork —
 registry-izing resolution + named-function evaluation is the recommendation outright (§5). The only

@@ -554,6 +554,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     versions.
 - [ ] **Host aggregate and table-valued functions** — not yet designed; design in
   extensibility.md first. _(size: L each)_
+- [ ] **Built-in scalar types as preloaded host types** — draft proposal, awaiting decisions. →
+  [layout-classes.md](spec/design/layout-classes.md) (the engine branches on layout classes, not
+  type names; SIMD column kernels stay possible; steps in its §13, open forks in its §14).
+  _(size: XL)_
 
 ---
 
