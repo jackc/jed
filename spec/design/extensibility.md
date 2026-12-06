@@ -486,6 +486,94 @@ streaming joins, `WHERE`/`ON` filters inside blocking scans and joins, aggregate
 (§8.1). Which rows a kernel is called with, and how often, is host-observable only; it is not part of
 the cross-core contract.
 
+### 4.2.2 Host operators — new overloads of the built-in symbols (decided 2026-12-05, not built)
+
+> **Decided:** a host may bind an existing binary operator symbol to a registered host function for
+> operand types the built-in operators do not accept. It may not invent a symbol. PostgreSQL's
+> `CREATE OPERATOR` allows both; jed takes only the first. A new symbol would make the lexer and the
+> precedence tower depend on the environment, so the same SQL text would parse differently under two
+> environments. Overloading a symbol the grammar already lexes changes resolution only, and
+> resolution already depends on the environment through host functions.
+
+The motivating use is host types (§4.3): `geo_point && geo_point` reads better than
+`geo_overlaps(a, b)`, and a host opclass (§8.2) maps operators to strategies, so it needs operators
+over the host type to exist. The mechanism does not wait for host types. It also works over built-in
+types the built-in operators reject, such as `bytea && bytea`.
+
+**An operator is a name for a host function.** A host operator is not a separate kind of code. The
+host registers a function (§4.2) and then binds a symbol to it:
+
+```
+register_operator(symbol, function_name, [left_type, right_type])
+```
+
+The named function must already be registered with exactly that two-argument signature. The operator
+takes everything else from the function: its kernel (single-row or batch), result type, strictness,
+`volatility`, `cross_core`, cost, and component identity. A resolved `a && b` is the call node
+`f(a, b)`, so it is evaluated, charged (declared cost, guarded against `max_cost`), batched (§4.2.1),
+type-checked (§4.2 checked result), and recorded as a dependency (§7/§7.1/§8.1) exactly as the
+call is. The function stays callable by its own name too, as PostgreSQL's operator functions are.
+
+**Which symbols.** Every binary punctuation operator the grammar lexes, except the comparisons:
+
+| Overloadable | Symbols |
+|---|---|
+| arithmetic | `+` `-` `*` `/` `%` |
+| concatenation, containment, overlap | `\|\|` `@>` `<@` `&&` |
+| range position | `<<` `>>` `&<` `&>` `-\|-` |
+| JSON | `->` `->>` `#>` `#>>` `?` `?\|` `?&` `#-` `@?` `@@` |
+
+An operator keeps the precedence and associativity its symbol already has ([functions.md
+§6](functions.md), [grammar.ebnf](../grammar/grammar.ebnf)). PostgreSQL also fixes precedence by
+symbol rather than by operator.
+
+Not overloadable:
+
+- **Comparisons**: `=` `<>` `<` `>` `<=` `>=` and `IS [NOT] DISTINCT FROM`. The planner relies on
+  what they mean: index matching, equivalence classes, hash and merge joins, sort elision. A host type
+  gets them from its Equatable and Ordered methods (§3.2), never from an operator registration.
+- **The regex operators** `~` `~*` `!~` `!~*`. `!~` is `~` with a negation flag, and `SIMILAR TO`
+  desugars to `~`, so these are not independent symbols.
+- **Keyword and structural forms**: `AND` `OR` `NOT`, `IS`, `IN`, `BETWEEN`, `LIKE`/`ILIKE`,
+  `AT TIME ZONE`, `::`, `COLLATE`, subscripts, field selection.
+- **Prefix operators**: only binary operators can be registered. A prefix form (unary `-` over a host
+  type) can be added later without changing anything here.
+
+**Resolution: the built-in operators go first.** With both operands resolved:
+
+1. Run the built-in resolution of the symbol unchanged. If it succeeds, that is the answer. No host
+   registration changes how an expression that resolves today resolves.
+2. If it fails, try the host operators registered for the symbol. Match them the way host functions
+   are matched: exact declared types first, then the argument-coercion pass
+   ([arg-coercion.md](arg-coercion.md) §4) over the host candidates, with unknown-typed operands
+   (`NULL`, `$N`, a bare string literal) following the host-function rule of
+   [functions.md §9.1](functions.md). A tie is `42725`.
+3. If no host operator matches either, the built-in error from step 1 is raised. So an expression
+   that fails today fails with the same error.
+
+**Registration errors** (on the environment builder, like `register_function`):
+
+| Case | SQLSTATE |
+|---|---|
+| A symbol the grammar does not lex | `42601` |
+| A lexed symbol outside the overloadable set (a comparison, a regex operator) | `0A000` |
+| No registered function of that name with exactly that two-argument signature | `42883` |
+| A second binding of the same `(symbol, left, right)` | `42723` |
+| A built-in operator already accepts `(left, right)` for that symbol | `42723` |
+
+The last row rejects a registration step 1 would always shadow. It is checked by running the
+built-in resolution over the two declared types, implicit promotions included.
+
+**What the operator does not carry.** PostgreSQL's `COMMUTATOR`, `NEGATOR`, `RESTRICT`, `JOIN`,
+`HASHES` and `MERGES` clauses are not part of a registration. The planner treats a host operator as
+the opaque function call it is: it is never index-matched until §8.2 opclasses reference it, never
+constant-folded (§4.2), and estimated as the same call written with the function name would be.
+Error messages, `EXPLAIN`, and persisted expression text keep the operator spelling. A `CHECK`,
+index expression, or view body is stored as its token sequence, so `a && b` is re-resolved through
+the registry on every statement. The dependency it records is the resolved function's identity, so
+rebinding the symbol to a different function is a dependency mismatch (§7.1, §11), not a silent
+change.
+
 ### 4.3 Host-defined core (scalar) types — reasonable; climb the §3 ladder, the host picks how high
 
 The hard case: the host supplies text/bin/compare/key directly; jed derives nothing. Host scalar
@@ -931,6 +1019,8 @@ OpClass { identity, access_method, input_type_pattern, strategies (operator → 
 The first surface can permit **one default opclass per (type, access method)** while keeping the data
 model open to multiple opclasses later. PostgreSQL's durable idea: an access method defines the
 required *support roles*, and an opclass binds a type's routines + operator→strategy map to them.
+The operators in that map are host operators (§4.2.2): an opclass names a `(symbol, left, right)`
+binding, not a function.
 
 Two firm boundaries:
 
@@ -1144,6 +1234,10 @@ cleanup, not a prerequisite. A suggested sequence:
    - **4b. Host functions in `DEFAULT` / `CHECK`** (§7.1) ✅ **landed (all three cores).** A `CHECK`
      persists a per-check dependency list (`format_version` 35) and refuses writes on mismatch; a
      `DEFAULT` persists nothing and resolves lazily. Generated columns are out of scope: jed has none.
+   - **4c. Host operators** (§4.2.2) — **decided, not built.** `register_operator` binds an existing
+     binary symbol to a registered host function; resolution tries the built-in operators first. No
+     format change: persisted expressions are token text and the dependency is the function's. It
+     needs no host types, so it can land before step 5, and step 7's opclasses depend on it.
 5. **Opaque host scalar *types*** (Storable/Equatable/Ordered) + **derived `array<host-type>`** (§3.1,
    §4.3, `type_code 25`, the next free `format_version` — 67 while v66 is current) + the **graded reopen verdict**
    (§11, extended from the step-4 index-only form to all object kinds).
@@ -1172,6 +1266,9 @@ When a section here is ratified, update **in the same change** (mirrors [determi
   per-check dependency list (`check_flags` bit0) at **`format_version 35`** (✅ done, §7.1 — step 4b);
   the `type_code = 25` host-type catalog + opaque-framed body come later at the next free
   `format_version` (§14 step 5).
+- **[functions.md](functions.md)** — when §4.2.2 lands: the host-operator step after built-in
+  operator resolution, and the overloadable symbol set (shared data beside the catalog's operators,
+  CLAUDE.md §5). **[api.md](api.md)** gains `register_operator` beside `register_function`.
 - **[../functions/catalog.toml](../functions/catalog.toml)** — confirm the runtime function registry
   reuses the entry shape; the `cost` field is already live.
 - **[../errors/registry.toml](../errors/registry.toml)** — `42723` duplicate_function (identical
@@ -1199,6 +1296,7 @@ When a section here is ratified, update **in the same change** (mirrors [determi
 | §3 | The `TypeExpr` model + the capability ladder + the closed container axis | **proposed** (composite arm is **landed**) |
 | §4.1 | Composite types (derived codec, G2 free, self-describing) | **landed as a type**; composite-**as-key** **landed** (§14 step 2, `composite-field-slots` [encoding.md §2.15](encoding.md); array-of-composite element the lone remaining `0A000`) |
 | §4.2 | Host scalar functions (registry, signature overloads, vectorized, cost, volatility) | **landed** (all 3 cores): registry + resolve + eval seam, exact-signature overloading, cost charged/gated, strict, wrong-type-caught, 42723 (§14 step 3); **plus** `component_id`/`semantic_version` + index-backing (§14 step 4); **plus** the batched column-in/column-out kernel ABI (§4.2.1), batched at the buffered projection, the streaming primary-key scan (projection + `WHERE`), and the streaming sort/spool emission. Non-strict, container args, cross-core *taint enforcement*, and batching at the remaining sites still deferred |
+| §4.2.2 | Host operators — overloads of existing binary symbols, bound to host functions | **decided** 2026-12-05 (§14 step 4c), not built |
 | §4.3 | Host scalar types (Storable→Indexed ladder, `type_code 25`, opaque) | **proposed** |
 | §5 | Dispatch — registry the many, inline the few (§5.1 splits the **seam** from the **dogfood**; function seam first) | **built** for built-in scalar functions + aggregates *and* the **host function injection seam** (§14 step 3, all 3 cores): a host kernel is reached by id through the frozen registry alongside the inlined built-in arms. Type-vtable depth (Fork A) + the type-method seam (step 5) **proposed** |
 | §6 | Persisted host-type catalog + on-disk representation (`type_code 25`, next free `format_version`) | **proposed** (the per-index host-dep list of step 4 landed at `format_version 31`) |

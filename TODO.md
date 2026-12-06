@@ -534,6 +534,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     `cross_core` declaration.
 - [x] **Host functions in persisted indexes.** → [extensibility.md §7/§8.1/§11](spec/design/extensibility.md)
   - [ ] _follow-on:_ the full per-object graded reopen manifest ([compatibility.md](spec/design/compatibility.md)).
+- [ ] **Host operators** → [extensibility.md §4.2.2](spec/design/extensibility.md) — `register_operator`
+  binds an existing binary symbol (`&&`, `||`, `->`, …, not the comparisons) to a registered host
+  function; built-in operators resolve first. No format change. Lands before host types; host
+  opclasses need it. _(size: M)_
+  - [ ] _follow-on:_ prefix (unary) host operators.
 - [ ] **Host-defined types and operator classes** — extensibility.md §14 steps 5–8: opaque host
   scalar types with derived arrays, keyable host types, host GIN/GiST opclasses, and SQL to choose a
   non-default opclass. _(size: XL)_
