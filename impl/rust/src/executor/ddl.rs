@@ -81,8 +81,8 @@ fn collect_host_deps(
         {
             out.push(HostFuncDep {
                 name: hf.name.clone(),
-                arg_types: hf.arg_types.clone(),
-                result: hf.result.clone(),
+                arg_types: hf.arg_types.iter().map(|t| reg.persisted_sig(t)).collect(),
+                result: reg.persisted_sig(&hf.result),
                 component_id,
                 semantic_version: hf.semantic_version,
             });
@@ -707,6 +707,9 @@ impl Engine {
                     match &h.entry {
                         Some(e) if e.unavailable.is_some() => return Err(e.unavailable_err()),
                         Some(e) if e.gist.is_some() => return Ok(()),
+                        // Without one, a type whose class has a constant key width takes the
+                        // scalar `=` opclass (host-types.md §4, gist.md §6).
+                        _ if h.gist_scalar() => return Ok(()),
                         _ => {
                             return Err(EngineError::new(
                                 SqlState::UndefinedObject,

@@ -19,7 +19,7 @@ export { TransportError } from "./errors.ts";
 export { EngineError } from "../errors.ts";
 export { Decimal } from "../decimal.ts";
 export * from "../value.ts";
-export { hostValue } from "../host_type.ts";
+export { hostIntValue, hostValue } from "../host_type.ts";
 export { splitStatements } from "../split.ts";
 export { DEFAULT_FLUSH_INTERVAL_MS } from "../idle_flush.ts";
 export { PrivilegeSet } from "../privileges.ts";

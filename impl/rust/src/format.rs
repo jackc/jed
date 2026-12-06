@@ -205,7 +205,10 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // component_id ‖ u32 version`) wherever a type is persisted (a column, a composite field, an array
 // element, a domain's base, a host-function dependency type); a host value is a `bytea` for every
 // byte rule, and a host GiST bound is `u16 len ‖ bytes` (spec/design/host-types.md §8).
-pub(crate) const FORMAT_VERSION: u16 = 67;
+// v68: host layout classes — a host type descriptor gains `u8 class` (layout_classes.toml `code`) ‖
+// `u8 n` (bytes only) ‖ `u8 flags` (bit 6: the type registers its own GiST opclass), and every other
+// byte rule of a host value is the built-in type of its class (spec/design/host-types.md §8).
+pub(crate) const FORMAT_VERSION: u16 = 68;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -714,29 +717,62 @@ fn push_array_element_type(out: &mut Vec<u8>, elem: &Type, tm: TypmodParts) {
     }
 }
 
-/// Append `code 25 ‖ u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version` — a
-/// host type's persisted identity (host-types.md §8).
+/// Append `code 25 ‖ u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version ‖ u8 class
+/// ‖ u8 n (bytes only) ‖ u8 flags` — a host type's persisted identity and layout (host-types.md §8).
 pub(crate) fn push_host_type(out: &mut Vec<u8>, h: &crate::host_type::HostTypeRef) {
     out.push(crate::host_type::TYPE_CODE_HOST);
-    push_host_descriptor(out, &h.name, &h.component_id, h.version);
+    push_host_descriptor(out, &h.name, &h.component_id, h.version, h.layout);
 }
 
-/// The descriptor after a host type's code 25.
-fn push_host_descriptor(out: &mut Vec<u8>, name: &str, component_id: &str, version: u32) {
+/// The descriptor after a host type's code 25 (format v68): the identity, then `u8 class ‖ u8 n
+/// (class bytes only) ‖ u8 flags` (only bit 6 is written this version).
+fn push_host_descriptor(
+    out: &mut Vec<u8>,
+    name: &str,
+    component_id: &str,
+    version: u32,
+    layout: crate::host_type::HostLayout,
+) {
     push_string(out, name);
     push_string(out, component_id);
     out.extend_from_slice(&version.to_be_bytes());
+    out.push(layout.code);
+    if let Some(n) = layout.bytes_width() {
+        out.push(n as u8);
+    }
+    out.push(if layout.gist {
+        crate::host_type::HOST_FLAG_GIST
+    } else {
+        0
+    });
 }
 
-/// Read a host type's descriptor (after its code 25); a malformed name or an empty component is
+/// Read a host type's descriptor (after its code 25); a malformed name, an empty component, a class
+/// a host may not claim, a `bytes` width of 0, any flags bit but 6, or bit 6 on an integer class is
 /// `XX001`.
 fn read_host_descriptor(buf: &[u8], pos: &mut usize) -> Result<crate::host_type::HostIdent> {
     let name = read_string(buf, pos)?;
     let component_id = read_string(buf, pos)?;
     let version = read_u32(buf, pos)?;
+    let code = read_u8(buf, pos)?;
+    let class = crate::layout::host_class_of_code(code);
+    let mut width = 0u8;
+    if class == Some(crate::layout_gen::LayoutClass::Bytes) {
+        width = read_u8(buf, pos)?;
+    }
+    let flags = read_u8(buf, pos)?;
+    let layout = crate::host_type::HostLayout {
+        code,
+        width,
+        gist: flags & crate::host_type::HOST_FLAG_GIST != 0,
+    };
     if !crate::host_type::is_host_type_name(&name)
         || crate::host_type::builtin_type_name(&name)
         || component_id.is_empty()
+        || class.is_none()
+        || (class == Some(crate::layout_gen::LayoutClass::Bytes) && width == 0)
+        || flags & !crate::host_type::HOST_FLAG_GIST != 0
+        || (layout.gist && layout.is_int())
     {
         return Err(corrupt("invalid host type descriptor"));
     }
@@ -744,6 +780,7 @@ fn read_host_descriptor(buf: &[u8], pos: &mut usize) -> Result<crate::host_type:
         name,
         component_id,
         version,
+        layout,
     })
 }
 
@@ -755,6 +792,7 @@ fn read_host_type(buf: &[u8], pos: &mut usize) -> Result<Type> {
         name: id.name,
         component_id: id.component_id,
         version: id.version,
+        layout: id.layout,
         entry: None,
     }))
 }
@@ -766,7 +804,7 @@ fn push_sig_type(out: &mut Vec<u8>, t: &crate::host_type::SigType) {
         crate::host_type::SigType::Scalar(s) => out.push(type_code_for_scalar(*s)),
         crate::host_type::SigType::Host(h) => {
             out.push(crate::host_type::TYPE_CODE_HOST);
-            push_host_descriptor(out, &h.name, &h.component_id, h.version);
+            push_host_descriptor(out, &h.name, &h.component_id, h.version, h.layout);
         }
     }
 }
@@ -1000,11 +1038,53 @@ pub(crate) fn page_crc(page: &[u8]) -> u32 {
 /// A **composite** value (spec/design/composite.md §4) is the shared presence tag then a body of
 /// `null-bitmap ‖ each present field's value-codec body` (no per-field tag — the bitmap carries
 /// presence): see [`encode_composite_body`]. Recurses for nested composites.
+/// A `bytea` value's present encoding: the tag, a `u16` length and the raw bytes (format.md).
+fn encode_bytea_body(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + b.len());
+    out.push(0x00); // present
+    out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+    out.extend_from_slice(b);
+    out
+}
+
+/// A buffer for a fixed-width slot of width `w` ([`PaxDirs::slot`]): the caller's 16 bytes, or `wide`
+/// grown to `w` for a wider column (a `bytes(n)` host column with `n > 16`, host-types.md §8).
+pub(crate) fn slot_buf<'a>(
+    small: &'a mut [u8; 16],
+    wide: &'a mut Vec<u8>,
+    w: usize,
+) -> &'a mut [u8] {
+    if w <= small.len() {
+        small
+    } else {
+        wide.resize(w, 0);
+        wide
+    }
+}
+
+/// A host value's value-codec encoding: the built-in value of its class (host-types.md §8) — an
+/// integer class's as the integer of its width, a `bytes(n)` body as its `n` bytes with no length
+/// prefix (as a `uuid`'s 16 are), a `varbytes` body as a `bytea`.
+fn encode_host(e: &crate::host_type::HostEntry, v: &Value) -> Vec<u8> {
+    match v {
+        Value::Host(h) => match h.as_int() {
+            Some(n) => encode_scalar(e.carrier(), &Value::Int(n)),
+            None if e.bytes_width().is_some() => {
+                let mut out = Vec::with_capacity(1 + h.body().len());
+                out.push(0x00); // present
+                out.extend_from_slice(h.body());
+                out
+            }
+            None => encode_scalar(ScalarType::Bytea, v),
+        },
+        _ => encode_scalar(e.carrier(), v),
+    }
+}
+
 pub(crate) fn encode_value(ty: &ColType, v: &Value) -> Vec<u8> {
     match ty {
         ColType::Scalar(s) => encode_scalar(*s, v),
-        // A host value is a bytea body (host-types.md §8).
-        ColType::Host(_) => encode_scalar(ScalarType::Bytea, v),
+        ColType::Host(e) => encode_host(e, v),
         ColType::FixedDecimal { width, scale } => encode_fixed_decimal(*width, *scale, v),
         ColType::Composite { fields, .. } => match v {
             Value::Null => vec![0x01],
@@ -1454,13 +1534,8 @@ fn encode_scalar(ty: ScalarType, v: &Value) -> Vec<u8> {
         }
         // Bytea: same compact length-prefixed body as text, but the raw bytes verbatim
         // (no UTF-8) — spec/fileformat/format.md.
-        Value::Bytea(b) | Value::Host(crate::host_type::HostValue { body: b, .. }) => {
-            let mut out = Vec::with_capacity(3 + b.len());
-            out.push(0x00); // present
-            out.extend_from_slice(&(b.len() as u16).to_be_bytes());
-            out.extend_from_slice(b);
-            out
-        }
+        Value::Bytea(b) => encode_bytea_body(b),
+        Value::Host(h) => encode_bytea_body(h.body()),
         // Uuid: a fixed 16-byte body, NO length prefix (the first fixed-width non-integer
         // value) — spec/fileformat/format.md.
         Value::Uuid(u) => {
@@ -1577,8 +1652,9 @@ pub(crate) fn is_spillable(ty: &ColType) -> bool {
         ColType::Range(_) => true,
         // An enum body is at most 256 bytes: it always stays inline (enum.md §4).
         ColType::Enum(_) => false,
-        // A host body is a bytea's (host-types.md §8).
-        ColType::Host(_) => true,
+        // A varbytes host body is a bytea's; the fixed-width classes never leave the leaf
+        // (host-types.md §8).
+        ColType::Host(e) => e.class() == crate::layout_gen::LayoutClass::Varbytes,
     }
 }
 
@@ -1623,12 +1699,17 @@ pub(crate) fn fixed_value_width(ty: &ColType) -> Option<usize> {
             w => Some(w),
         },
         ColType::FixedDecimal { width, .. } => Some(*width as usize),
+        // A host column is the built-in type of its class (host-types.md §8): an integer class's
+        // width, a `bytes(n)` class's `n`; a varbytes body is variable.
+        ColType::Host(e) => match e.bytes_width() {
+            Some(n) => Some(n),
+            None if e.is_int() => Some(e.carrier().class_body_width()),
+            None => None,
+        },
         // An enum is a variable-length (kind 0) column (format.md v57).
-        ColType::Composite { .. }
-        | ColType::Array(_)
-        | ColType::Range(_)
-        | ColType::Enum(_)
-        | ColType::Host(_) => None,
+        ColType::Composite { .. } | ColType::Array(_) | ColType::Range(_) | ColType::Enum(_) => {
+            None
+        }
     }
 }
 
@@ -1700,11 +1781,8 @@ fn value_facts(ty: &ColType, v: &Value) -> (usize, usize) {
         Value::Text(s) | Value::Bpchar(s) | Value::Json(s) if string_payload(ty) => {
             (1 + s.len(), s.len())
         }
-        Value::Bytea(b) | Value::Host(crate::host_type::HostValue { body: b, .. })
-            if string_payload(ty) =>
-        {
-            (1 + b.len(), b.len())
-        }
+        Value::Bytea(b) if string_payload(ty) => (1 + b.len(), b.len()),
+        Value::Host(h) if string_payload(ty) => (1 + h.body().len(), h.body().len()),
         v => {
             let inline = encode_value(ty, v).len();
             let payload = if is_spillable(ty) {
@@ -2138,7 +2216,7 @@ fn value_payload(ty: &ColType, v: &Value) -> Vec<u8> {
     match (ty, v) {
         (ColType::Scalar(_), Value::Text(s) | Value::Bpchar(s)) => s.as_bytes().to_vec(),
         (ColType::Scalar(_), Value::Bytea(b)) => b.clone(),
-        (ColType::Host(_), Value::Host(h)) => h.body.clone(),
+        (ColType::Host(_), Value::Host(h)) => h.body().to_vec(),
         // json's payload is the verbatim UTF-8 (no length prefix — the chain tracks its own length,
         // exactly like text); jsonb's payload is the tagged-node tree body (spec/design/json.md §4/§2).
         (ColType::Scalar(_), Value::Json(s)) => s.as_bytes().to_vec(),
@@ -2171,7 +2249,7 @@ fn payload_bytes<'v>(ty: &ColType, v: &'v Value) -> Cow<'v, [u8]> {
             Cow::Borrowed(s.as_bytes())
         }
         (ColType::Scalar(_), Value::Bytea(b)) => Cow::Borrowed(b),
-        (ColType::Host(_), Value::Host(h)) => Cow::Borrowed(&h.body),
+        (ColType::Host(_), Value::Host(h)) => Cow::Borrowed(h.body()),
         _ => Cow::Owned(value_payload(ty, v)),
     }
 }
@@ -5779,9 +5857,13 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
                         out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
                         out.extend_from_slice(tn);
                     }
-                    (None, Type::Host(h)) => {
-                        push_host_descriptor(&mut out, &h.name, &h.component_id, h.version)
-                    }
+                    (None, Type::Host(h)) => push_host_descriptor(
+                        &mut out,
+                        &h.name,
+                        &h.component_id,
+                        h.version,
+                        h.layout,
+                    ),
                     _ => unreachable!(),
                 }
                 if let Some(de) = col.default_expr.as_ref().or(col.generated.as_ref()) {
@@ -7077,7 +7159,8 @@ impl PaxDirs {
     /// The untagged value body of `(record i, column c)` of a fixed-width column: a view of the
     /// page, or built into `buf` from a base and offset or from the key. A NULL's slot is never
     /// read (the bitmap is the sole authority).
-    fn slot<'a>(&self, payload: &'a [u8], c: usize, i: usize, buf: &'a mut [u8; 16]) -> &'a [u8] {
+    /// `buf` holds at least the column's width ([`slot_buf`]).
+    fn slot<'a>(&self, payload: &'a [u8], c: usize, i: usize, buf: &'a mut [u8]) -> &'a [u8] {
         match &self.regions[c] {
             RegionDir::Elided { width, at } => {
                 // The bytes of the key at the column's key offset: of the shared prefix, of the
@@ -7198,7 +7281,9 @@ impl PaxDirs {
 
     /// Present value `(record i, column c)` of a packed-array region, decoded alone straight from
     /// its packed elements: the value its plain span ([`arr_span`](Self::arr_span)) decodes to.
-    fn arr_value(&self, payload: &[u8], c: usize, i: usize) -> Value {
+    /// `ty` is the column's type: an array of an integer-class host type wraps each element in a
+    /// value of that type (host-types.md §8).
+    fn arr_value(&self, payload: &[u8], c: usize, i: usize, ty: &ColType) -> Value {
         let RegionDir::Arr {
             width,
             counts,
@@ -7218,10 +7303,21 @@ impl PaxDirs {
         let data = &payload[*data..];
         let mut bit = self.arr_first_bit(payload, c, i);
         let half = 1u64 << (8 * w - 1);
+        let host = match ty {
+            ColType::Array(e) => match &**e {
+                ColType::Host(h) => Some(h),
+                _ => None,
+            },
+            _ => None,
+        };
         let mut elements = Vec::with_capacity(m);
         for _ in 0..m {
             let u = base.wrapping_add(get_bits(data, bit, bits));
-            elements.push(Value::Int(u.wrapping_sub(half) as i64));
+            let n = u.wrapping_sub(half) as i64;
+            elements.push(match host {
+                Some(h) => crate::host_type::host_int_value_of(h, n),
+                None => Value::Int(n),
+            });
             bit += bits;
         }
         Value::Array(ArrayVal::one_dim(elements))
@@ -7455,9 +7551,10 @@ impl PackedLeaf {
         match fixed_value_width(ty) {
             // A fixed-width slot is the untagged inline body — decoded eagerly (deferring a
             // fixed-width scalar buys nothing, lazy-record.md §6).
-            Some(_) => read_inline_body(
+            Some(w) => read_inline_body(
                 ty,
-                self.dirs.slot(payload, c, i, &mut [0u8; 16]),
+                self.dirs
+                    .slot(payload, c, i, slot_buf(&mut [0u8; 16], &mut Vec::new(), w)),
                 &mut 0,
                 DecodeMode::Construct,
             ),
@@ -7502,16 +7599,17 @@ impl PackedLeaf {
             return Ok(Value::Null);
         }
         let ty = &self.shape.col_types[c];
-        if fixed_value_width(ty).is_some() {
+        if let Some(w) = fixed_value_width(ty) {
             return read_inline_body(
                 ty,
-                self.dirs.slot(payload, c, i, &mut [0u8; 16]),
+                self.dirs
+                    .slot(payload, c, i, slot_buf(&mut [0u8; 16], &mut Vec::new(), w)),
                 &mut 0,
                 DecodeMode::Construct,
             );
         }
         if matches!(self.dirs.regions[c], RegionDir::Arr { .. }) {
-            return Ok(self.dirs.arr_value(payload, c, i));
+            return Ok(self.dirs.arr_value(payload, c, i, ty));
         }
         let span = self.dirs.var_span(payload, c, i);
         let span = span.bytes();
@@ -7571,11 +7669,15 @@ impl PackedLeaf {
             return None;
         }
         Some(match fixed_value_width(&self.shape.col_types[c]) {
-            Some(_) => match &self.dirs.regions[c] {
+            Some(w) => match &self.dirs.regions[c] {
                 RegionDir::Fixed { width, body, .. } => {
                     Cow::Borrowed(&payload[body + i * width..body + (i + 1) * width])
                 }
-                _ => Cow::Owned(self.dirs.slot(payload, c, i, &mut [0; 16]).to_vec()),
+                _ => Cow::Owned(
+                    self.dirs
+                        .slot(payload, c, i, slot_buf(&mut [0; 16], &mut Vec::new(), w))
+                        .to_vec(),
+                ),
             },
             None => match self.dirs.var_span(payload, c, i) {
                 VarSpan::Page(_, b) => Cow::Borrowed(b),
@@ -9854,11 +9956,35 @@ fn read_inline_body(ty: &ColType, buf: &[u8], pos: &mut usize, mode: DecodeMode)
         ColType::Array(elem) => read_array_body(elem, buf, pos, mode),
         ColType::Range(elem) => read_range_body(elem, buf, pos, mode),
         ColType::Enum(t) => read_enum_body(t, buf, pos, mode),
-        // A host value is a bytea body (host-types.md §8) carrying its type.
-        ColType::Host(e) => match read_inline_scalar(ScalarType::Bytea, buf, pos, mode)? {
-            Value::Bytea(b) => Ok(crate::host_type::host_value_of(e, b)),
+        ColType::Host(e) => read_host_inline(e, buf, pos, mode),
+    }
+}
+
+/// A host value's present inline body, by its type's class (host-types.md §8): an integer class's
+/// as the integer of its width, a `bytes(n)` class's as its `n` raw bytes, a `varbytes` class's as a
+/// `bytea` body; each carrying the type.
+fn read_host_inline(
+    e: &crate::host_type::HostEntry,
+    buf: &[u8],
+    pos: &mut usize,
+    mode: DecodeMode,
+) -> Result<Value> {
+    if e.is_int() {
+        return match read_inline_scalar(e.carrier(), buf, pos, mode)? {
+            Value::Int(n) => Ok(crate::host_type::host_int_value_of(e, n)),
             v => Ok(v),
-        },
+        };
+    }
+    if let Some(n) = e.bytes_width() {
+        let b = take(buf, pos, n)?;
+        if !matches!(mode, DecodeMode::Construct) {
+            return Ok(Value::Null);
+        }
+        return Ok(crate::host_type::host_value_of(e, b.to_vec()));
+    }
+    match read_inline_scalar(ScalarType::Bytea, buf, pos, mode)? {
+        Value::Bytea(b) => Ok(crate::host_type::host_value_of(e, b)),
+        v => Ok(v),
     }
 }
 

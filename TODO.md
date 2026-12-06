@@ -568,7 +568,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     (behavior-preserving). _(size: L)_ The §3 widening rows (interval in the key peel, merge,
     estimator and top-k; floats and interval in the GiST `=` opclass; non-integer fixed classes in
     the packed array region, array containment and the integer lane) remain, each a pin change.
-  - [ ] Step 2 — host types of class `bytes(n)` and `int*` (format bump). _(size: L)_
+  - [x] Step 2 — host types of class `bytes(n)` and `int*` (format v68: class, width and a flags
+    byte whose bit 6 marks a type's own GiST opclass). _(size: L)_ Follow-ons: the `bool` class;
+    a host GiST opclass on an integer class; `EXCLUDE` over a host column; GIN over `host[]`.
   - [ ] Step 3 — proof: `uuid` as a preloaded host type, byte-, cost- and speed-identical.
     _(size: L)_
   - [ ] Step 4 — custom equality, order and key; non-comparable types. _(size: L)_

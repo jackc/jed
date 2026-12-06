@@ -1,14 +1,16 @@
 //! Host types, host casts, host operators and host GiST opclasses (spec/design/host-types.md).
 //!
-//! A host type is a name plus a text input and a text output. Its value is a CANONICAL BODY — the byte
-//! string the input produces — and equality and order are the body's bytes (host-types.md §1), so the
-//! engine never calls host code to compare, hash or key a value. On disk the body is a `bytea` for
-//! every byte rule (§8); only the type descriptor (code 25) is new. A host value carries its
-//! registered type, so it renders itself through the type's output.
+//! A host type is a name, a layout class (host-types.md §2.1) and a text input and output. A value of
+//! class `varbytes` or `bytes(n)` is a CANONICAL BODY — the byte string the input produces — and one
+//! of class `int16`/`int32`/`int64` an integer; equality and order are the class's (host-types.md
+//! §1), so the engine never calls host code to compare, hash or key a value. On disk a value takes
+//! every byte rule of the built-in type of its class (§8); only the type descriptor (code 25) is
+//! new. A host value carries its registered type, so it renders itself through the type's output.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{EngineError, Result};
+use crate::layout_gen::LayoutClass;
 use crate::sqlstate::SqlState;
 use crate::types::ScalarType;
 use crate::value::Value;
@@ -20,6 +22,26 @@ pub type HostTypeInput = Arc<dyn Fn(&str) -> Result<Vec<u8>> + Send + Sync>;
 /// A host type's text output (its `typoutput`): canonical body → text. Must be a pure function of
 /// the body; it cannot fail.
 pub type HostTypeOutput = Arc<dyn Fn(&[u8]) -> String + Send + Sync>;
+
+/// An integer-class host type's text input (host-types.md §2.1): text → its value, or an error,
+/// raised as for [`HostTypeInput`]. Must be a pure function of the text. A value outside the class's
+/// range is the engine's check (`22003`).
+pub type HostIntInput = Arc<dyn Fn(&str) -> Result<i64> + Send + Sync>;
+
+/// An integer-class host type's text output: its value → text. Must be a pure function of the value.
+pub type HostIntOutput = Arc<dyn Fn(i64) -> String + Send + Sync>;
+
+/// The layout class of an integer host type: the width its values are stored in
+/// (spec/design/host-types.md §2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostIntClass {
+    /// Values from -32768 to 32767, stored in two bytes.
+    Int16,
+    /// Values from -2147483648 to 2147483647, stored in four bytes.
+    Int32,
+    /// Any `i64`, stored in eight bytes.
+    Int64,
+}
 
 /// A host GiST opclass's leaf key: one stored body → its bound.
 pub type HostGistLeafKey = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
@@ -46,14 +68,24 @@ pub struct HostType {
     pub(crate) name: String,
     pub(crate) component_id: String,
     pub(crate) version: u32,
-    pub(crate) input: HostTypeInput,
-    pub(crate) output: HostTypeOutput,
+    /// The layout class (host-types.md §2.1): `Varbytes` unless built by [`HostType::new_bytes`]
+    /// (`Bytes`, with `width`) or [`HostType::new_int`].
+    pub(crate) class: LayoutClass,
+    /// A `bytes(n)` type's `n`, unchecked until registration (`22023` outside 1 … 255).
+    pub(crate) width: usize,
+    /// The input and output of a bytes class (`varbytes`, `bytes(n)`).
+    pub(crate) input: Option<HostTypeInput>,
+    pub(crate) output: Option<HostTypeOutput>,
+    /// The input and output of an integer class.
+    pub(crate) int_input: Option<HostIntInput>,
+    pub(crate) int_output: Option<HostIntOutput>,
 }
 
 impl HostType {
     /// A host type named `name` (a lowercase SQL identifier) with the given component identity — a
     /// stable string naming the implementation, such as `"com.example/inet"` — and text input and
-    /// output. Its version starts at 0.
+    /// output. Its version starts at 0. Its values are byte strings of any length (layout class
+    /// `varbytes`).
     pub fn new(
         name: impl Into<String>,
         component_id: impl Into<String>,
@@ -64,8 +96,56 @@ impl HostType {
             name: name.into(),
             component_id: component_id.into(),
             version: 0,
-            input: Arc::new(input),
-            output: Arc::new(output),
+            class: LayoutClass::Varbytes,
+            width: 0,
+            input: Some(Arc::new(input)),
+            output: Some(Arc::new(output)),
+            int_input: None,
+            int_output: None,
+        }
+    }
+
+    /// A host type whose values are exactly `n` bytes (layout class `bytes(n)`, `1 ≤ n ≤ 255`;
+    /// spec/design/host-types.md §2.1). Its values are stored, keyed and indexed as a fixed-width
+    /// column, as `uuid`'s 16 bytes are, and compare bytewise. `input` must return `n` bytes.
+    pub fn new_bytes(
+        name: impl Into<String>,
+        component_id: impl Into<String>,
+        n: usize,
+        input: impl Fn(&str) -> Result<Vec<u8>> + Send + Sync + 'static,
+        output: impl Fn(&[u8]) -> String + Send + Sync + 'static,
+    ) -> Self {
+        let mut t = HostType::new(name, component_id, input, output);
+        t.class = LayoutClass::Bytes;
+        t.width = n;
+        t
+    }
+
+    /// A host type whose values are integers of the given class (spec/design/host-types.md §2.1).
+    /// Its values are stored, keyed and indexed as the built-in integer of that width is, and
+    /// compare numerically. Build values with [`HostTypeHandle::int_value`] or [`Value::host_int`]
+    /// and read them with [`Value::as_host_int`].
+    pub fn new_int(
+        name: impl Into<String>,
+        component_id: impl Into<String>,
+        class: HostIntClass,
+        input: impl Fn(&str) -> Result<i64> + Send + Sync + 'static,
+        output: impl Fn(i64) -> String + Send + Sync + 'static,
+    ) -> Self {
+        HostType {
+            name: name.into(),
+            component_id: component_id.into(),
+            version: 0,
+            class: match class {
+                HostIntClass::Int16 => LayoutClass::Int16,
+                HostIntClass::Int32 => LayoutClass::Int32,
+                HostIntClass::Int64 => LayoutClass::Int64,
+            },
+            width: 0,
+            input: None,
+            output: None,
+            int_input: Some(Arc::new(input)),
+            int_output: Some(Arc::new(output)),
         }
     }
 
@@ -102,6 +182,13 @@ impl HostTypeHandle {
         host_value_of(&self.entry, body.into())
     }
 
+    /// A value of this integer-class type, to return from a host function or bind as a parameter
+    /// (spec/design/host-types.md §3). It resolves nothing per call and allocates nothing. A value
+    /// outside the class's range is `22003` where the engine receives it.
+    pub fn int_value(&self, v: i64) -> Value {
+        host_int_value_of(&self.entry, v)
+    }
+
     /// The type's name.
     pub fn name(&self) -> &str {
         &self.entry.name
@@ -120,6 +207,7 @@ impl std::fmt::Debug for HostType {
             .field("name", &self.name)
             .field("component_id", &self.component_id)
             .field("version", &self.version)
+            .field("class", &self.class)
             .finish_non_exhaustive()
     }
 }
@@ -196,8 +284,15 @@ pub struct HostTypeEntry {
     pub(crate) name: String,
     pub(crate) component_id: String,
     pub(crate) version: u32,
+    /// The layout class (host-types.md §2.1, §8): its descriptor byte (layout_classes.toml `code`;
+    /// always one a host may claim — registration and the descriptor reader check it) and, for
+    /// `bytes(n)`, `n`. A placeholder carries the class its descriptor records, so its bytes stay
+    /// readable (§9).
+    pub(crate) layout: HostLayout,
     pub(crate) input: Option<HostTypeInput>,
     pub(crate) output: Option<HostTypeOutput>,
+    pub(crate) int_input: Option<HostIntInput>,
+    pub(crate) int_output: Option<HostIntOutput>,
     pub(crate) gist: Option<Arc<HostGistEntry>>,
     /// The reason the type cannot be used (`None` for a registered type).
     pub(crate) unavailable: Option<String>,
@@ -210,18 +305,87 @@ impl HostTypeEntry {
         name: &str,
         component_id: &str,
         version: u32,
+        layout: HostLayout,
         reason: impl Into<String>,
     ) -> HostEntry {
         HostEntry(Arc::new(HostTypeEntry {
             name: name.to_string(),
             component_id: component_id.to_string(),
             version,
+            layout,
             input: None,
             output: None,
+            int_input: None,
+            int_output: None,
             gist: None,
             unavailable: Some(reason.into()),
             spill_id: OnceLock::new(),
         }))
+    }
+
+    /// The entry's layout class.
+    pub(crate) fn class(&self) -> LayoutClass {
+        self.layout.class()
+    }
+
+    /// Whether the class is an integer class.
+    pub(crate) fn is_int(&self) -> bool {
+        self.layout.is_int()
+    }
+
+    /// A `bytes(n)` type's `n`; `None` for every other class.
+    pub(crate) fn bytes_width(&self) -> Option<usize> {
+        self.layout.bytes_width()
+    }
+
+    /// The built-in scalar whose byte rules a column of this type takes (host-types.md §8):
+    /// `i16`/`i32`/`i64` for the integer classes, `uuid` for `bytes(n)` (its width read from the
+    /// entry wherever a width is taken), `bytea` for `varbytes`.
+    pub(crate) fn carrier(&self) -> ScalarType {
+        self.layout.carrier()
+    }
+
+    /// Whether the type registers its own GiST opclass: the descriptor's flags bit 6.
+    pub(crate) fn own_gist(&self) -> bool {
+        self.gist.is_some() || self.layout.gist
+    }
+
+    /// The layout the descriptor records: the class, its width and the own-GiST flag.
+    pub(crate) fn recorded_layout(&self) -> HostLayout {
+        HostLayout {
+            gist: self.own_gist(),
+            ..self.layout
+        }
+    }
+
+    /// The `22003` of an integer outside an integer class's range (host-types.md §2.1).
+    pub(crate) fn check_int(&self, n: i64) -> Result<()> {
+        let (lo, hi) = match self.class() {
+            LayoutClass::Int16 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+            LayoutClass::Int32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            _ => (i64::MIN, i64::MAX),
+        };
+        if n < lo || n > hi {
+            return Err(EngineError::new(
+                SqlState::NumericValueOutOfRange,
+                format!("value out of range for type {}", self.name),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The `22000` of a `bytes(n)` value that is not `n` bytes long (host-types.md §2.1).
+    pub(crate) fn check_bytes(&self, m: usize) -> Result<()> {
+        match self.bytes_width() {
+            Some(n) if n != m => Err(EngineError::new(
+                SqlState::DataException,
+                format!(
+                    "a value of host type {} must be {n} bytes, not {m}",
+                    self.name
+                ),
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// The `XX002` a statement touching an unavailable host type raises (host-types.md §9).
@@ -242,8 +406,11 @@ impl HostTypeEntry {
             name: self.name.clone(),
             component_id: self.component_id.clone(),
             version: self.version,
+            layout: self.layout,
             input: self.input.clone(),
             output: self.output.clone(),
+            int_input: self.int_input.clone(),
+            int_output: self.int_output.clone(),
             gist: self.gist.clone(),
             unavailable: self.unavailable.clone(),
             spill_id: OnceLock::new(),
@@ -383,12 +550,114 @@ pub(crate) const MAX_HOST_GIST_BOUND: usize = 1024;
 /// The stable type code of a host type (host-types.md §8, format v67).
 pub(crate) const TYPE_CODE_HOST: u8 = 25;
 
+/// The descriptor flags bit 6: the type registers its own GiST opclass, so a GiST index over it uses
+/// the host bound codec, not the scalar `=` opclass's (layout-classes.md §9, host-types.md §8).
+/// Bits 0–5 are layout-classes.md §9's, for later steps, and read as `XX001`.
+pub(crate) const HOST_FLAG_GIST: u8 = 0x40;
+
+/// A host type's layout as its descriptor records it (host-types.md §8, format v68): the class's
+/// descriptor byte (layout_classes.toml `code`), a `bytes(n)` class's `n` (0 otherwise) and the
+/// flags bit 6 (the type registers its own GiST opclass).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct HostLayout {
+    pub(crate) code: u8,
+    pub(crate) width: u8,
+    pub(crate) gist: bool,
+}
+
+impl HostLayout {
+    /// The `varbytes` layout with no GiST opclass.
+    pub(crate) const VARBYTES: HostLayout = HostLayout {
+        code: 0,
+        width: 0,
+        gist: false,
+    };
+
+    /// The layout of class `c` (a class a host may claim) with width `width` (`bytes(n)` only).
+    pub(crate) fn of_class(c: LayoutClass, width: u8) -> HostLayout {
+        HostLayout {
+            code: crate::layout::class_info(c).code,
+            width: if c == LayoutClass::Bytes { width } else { 0 },
+            gist: false,
+        }
+    }
+
+    /// The class. The code is always one a host may claim (registration and the descriptor reader
+    /// check it).
+    pub(crate) fn class(&self) -> LayoutClass {
+        crate::layout::host_class_of_code(self.code).unwrap_or(LayoutClass::Varbytes)
+    }
+
+    /// Whether the class is an integer class.
+    pub(crate) fn is_int(&self) -> bool {
+        crate::layout::class_info(self.class()).integer
+    }
+
+    /// A `bytes(n)` class's `n`; `None` for every other class.
+    pub(crate) fn bytes_width(&self) -> Option<usize> {
+        (self.class() == LayoutClass::Bytes).then_some(self.width as usize)
+    }
+
+    /// The built-in scalar whose byte rules the class takes ([`HostTypeEntry::carrier`]).
+    pub(crate) fn carrier(&self) -> ScalarType {
+        match self.class() {
+            LayoutClass::Int16 => ScalarType::Int16,
+            LayoutClass::Int32 => ScalarType::Int32,
+            LayoutClass::Int64 => ScalarType::Int64,
+            LayoutClass::Bytes => ScalarType::Uuid,
+            _ => ScalarType::Bytea,
+        }
+    }
+
+    /// Whether the scalar `=` GiST opclass serves a column of this layout: the type registers no
+    /// opclass of its own and its class has a constant key width (`int*`, `bytes(n)`;
+    /// host-types.md §4, gist.md §6).
+    pub(crate) fn gist_scalar(&self) -> bool {
+        !self.gist && (self.is_int() || self.class() == LayoutClass::Bytes)
+    }
+
+    /// The class's constant key width: 2/4/8 for an integer class, `n` for `bytes(n)`, 0 for
+    /// `varbytes` — the width the planner's fixed-width key paths take (`peel_width`).
+    pub(crate) fn key_width(&self) -> usize {
+        match self.bytes_width() {
+            Some(n) => n,
+            None if self.is_int() => self.carrier().class_key_width(),
+            None => 0,
+        }
+    }
+
+    /// The built-in scalar a key bound over this layout seeks by: the class's carrier for an
+    /// integer class and `bytes(16)`, `bytea` (the terminated key form, which no fixed-width rule
+    /// reads) otherwise. The bound encoders key a host value by its class whatever this is.
+    pub(crate) fn key_scalar(&self) -> ScalarType {
+        match self.class() {
+            LayoutClass::Int16 | LayoutClass::Int32 | LayoutClass::Int64 => self.carrier(),
+            LayoutClass::Bytes if self.width == 16 => ScalarType::Uuid,
+            _ => ScalarType::Bytea,
+        }
+    }
+
+    /// The layout as a message names it: the class name, `bytes(n)` with its width, and whether
+    /// the type has its own GiST opclass.
+    pub(crate) fn name(&self) -> String {
+        let mut name = match self.bytes_width() {
+            Some(n) => format!("bytes({n})"),
+            None => crate::layout::class_info(self.class()).name.to_string(),
+        };
+        if self.gist {
+            name.push_str(" with a GiST operator class");
+        }
+        name
+    }
+}
+
 /// A persisted host type identity (host-types.md §8).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HostIdent {
     pub(crate) name: String,
     pub(crate) component_id: String,
     pub(crate) version: u32,
+    pub(crate) layout: HostLayout,
 }
 
 /// One declared type of a host function, cast or operator: a built-in scalar, or a host type. Two
@@ -417,6 +686,7 @@ impl SigType {
             name: e.name.clone(),
             component_id: e.component_id.clone(),
             version: e.version,
+            layout: e.recorded_layout(),
         }))
     }
 
@@ -424,11 +694,11 @@ impl SigType {
         matches!(self, SigType::Host(_))
     }
 
-    /// The scalar type (`Bytea` for a host type, whose bytes are a bytea's).
+    /// The scalar type (a host type's class carrier, whose byte rules its values take).
     pub(crate) fn scalar(&self) -> ScalarType {
         match self {
             SigType::Scalar(s) => *s,
-            SigType::Host(_) => ScalarType::Bytea,
+            SigType::Host(h) => h.layout.carrier(),
         }
     }
 
@@ -457,6 +727,9 @@ pub struct HostTypeRef {
     pub(crate) name: String,
     pub(crate) component_id: String,
     pub(crate) version: u32,
+    /// The recorded layout (class, width, own-GiST flag): it fixes the bytes of the type's values
+    /// and of a GiST index over it even when the type is not registered (§8, §9).
+    pub(crate) layout: HostLayout,
     pub(crate) entry: Option<HostEntry>,
 }
 
@@ -466,6 +739,7 @@ impl HostTypeRef {
             name: e.name.clone(),
             component_id: e.component_id.clone(),
             version: e.version,
+            layout: e.recorded_layout(),
             entry: Some(e.clone()),
         }
     }
@@ -478,9 +752,15 @@ impl HostTypeRef {
                 &self.name,
                 &self.component_id,
                 self.version,
+                self.layout,
                 "it is not registered",
             ),
         }
+    }
+
+    /// Whether the scalar `=` GiST opclass serves a column of this type ([`HostLayout::gist_scalar`]).
+    pub(crate) fn gist_scalar(&self) -> bool {
+        self.layout.gist_scalar()
     }
 
     /// The type's name.
@@ -511,11 +791,20 @@ impl std::fmt::Debug for HostTypeRef {
 
 // ---- values -----------------------------------------------------------------------------------
 
-/// The payload of a [`Value::Host`]: the value's type and canonical body.
+/// A host value's representation (host-types.md §3): the canonical body of a bytes class
+/// (`varbytes`, `bytes(n)`), or the integer of an integer class — held inline, as an `i64`'s is, so
+/// building one allocates nothing (layout-classes.md §6). Both forms fit the `Vec`'s three words.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum HostRepr {
+    Body(Vec<u8>),
+    Int(i64),
+}
+
+/// The payload of a [`Value::Host`]: the value's type and its body or integer.
 #[derive(Clone)]
 pub struct HostValue {
     pub(crate) ty: HostEntry,
-    pub(crate) body: Vec<u8>,
+    pub(crate) repr: HostRepr,
 }
 
 impl HostValue {
@@ -524,31 +813,88 @@ impl HostValue {
         &self.ty.name
     }
 
-    /// The canonical body.
+    /// The canonical body of a bytes-class value (empty for an integer-class value; read that with
+    /// [`as_int`](Self::as_int)).
     pub fn body(&self) -> &[u8] {
-        &self.body
+        match &self.repr {
+            HostRepr::Body(b) => b,
+            HostRepr::Int(_) => &[],
+        }
+    }
+
+    /// The value of an integer-class value; `None` for a bytes-class one.
+    pub fn as_int(&self) -> Option<i64> {
+        match self.repr {
+            HostRepr::Int(n) => Some(n),
+            HostRepr::Body(_) => None,
+        }
+    }
+
+    /// The body of a bytes-class value; `None` for an integer-class one.
+    pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        match &self.repr {
+            HostRepr::Body(b) => Some(b),
+            HostRepr::Int(_) => None,
+        }
+    }
+
+    /// Whether this is a value of class `varbytes` (a bytea body): the class whose comparisons
+    /// charge `varlen_compare` and whose body is a string payload (host-types.md §10).
+    pub(crate) fn is_varbytes(&self) -> bool {
+        matches!(self.repr, HostRepr::Body(_)) && self.ty.class() == LayoutClass::Varbytes
+    }
+
+    /// The value's key: the key of the built-in value of its class (host-types.md §8) — an integer
+    /// class's integer key at its width, a `bytes(n)` body's `n` bytes unframed, a `varbytes` body's
+    /// `bytea` key.
+    pub(crate) fn key(&self) -> Vec<u8> {
+        match &self.repr {
+            HostRepr::Int(n) => crate::encoding::encode_int(self.ty.carrier(), *n),
+            HostRepr::Body(b) if self.ty.class() == LayoutClass::Bytes => b.clone(),
+            HostRepr::Body(b) => crate::encoding::encode_terminated(b),
+        }
+    }
+
+    /// The order of two values of one host type (host-types.md §1): an integer class numerically,
+    /// a bytes class by its body's bytes.
+    pub(crate) fn class_cmp(&self, other: &HostValue) -> std::cmp::Ordering {
+        match (&self.repr, &other.repr) {
+            (HostRepr::Int(a), HostRepr::Int(b)) => a.cmp(b),
+            (HostRepr::Body(a), HostRepr::Body(b)) => a.cmp(b),
+            (HostRepr::Int(_), HostRepr::Body(_)) => std::cmp::Ordering::Less,
+            (HostRepr::Body(_), HostRepr::Int(_)) => std::cmp::Ordering::Greater,
+        }
     }
 
     /// The value rendered through its type's output (host-types.md §3).
     pub fn output(&self) -> String {
-        match &self.ty.output {
-            Some(out) => out(&self.body),
-            // An unbound or unavailable value is never rendered by the engine (§9); a host printing
-            // its own unbound value gets a neutral form.
-            None => {
-                let mut s = format!("{}:\\x", self.ty.name);
-                for b in &self.body {
-                    s.push_str(&format!("{b:02x}"));
+        match &self.repr {
+            HostRepr::Int(n) => match &self.ty.int_output {
+                Some(out) => out(*n),
+                None => format!("{}:{n}", self.ty.name),
+            },
+            HostRepr::Body(body) => match &self.ty.output {
+                Some(out) => out(body),
+                // An unbound or unavailable value is never rendered by the engine (§9); a host
+                // printing its own unbound value gets a neutral form.
+                None => {
+                    let mut s = format!("{}:\\x", self.ty.name);
+                    for b in body {
+                        s.push_str(&format!("{b:02x}"));
+                    }
+                    s
                 }
-                s
-            }
+            },
         }
     }
 }
 
 impl std::fmt::Debug for HostValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Host({}, {:?})", self.ty.name, self.body)
+        match &self.repr {
+            HostRepr::Body(b) => write!(f, "Host({}, {:?})", self.ty.name, b),
+            HostRepr::Int(n) => write!(f, "Host({}, {n})", self.ty.name),
+        }
     }
 }
 
@@ -563,8 +909,11 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         name: name.to_string(),
         component_id: String::new(),
         version: 0,
+        layout: HostLayout::VARBYTES,
         input: None,
         output: None,
+        int_input: None,
+        int_output: None,
         gist: None,
         unavailable: Some("a value built by name".to_string()),
         spill_id: OnceLock::new(),
@@ -591,16 +940,37 @@ pub(crate) fn spill_entry(id: u32) -> Option<HostEntry> {
     t.get(id as usize).cloned()
 }
 
-/// A host value of a registered (or placeholder) type.
+/// A host value of a registered (or placeholder) type of a bytes class (`varbytes`, `bytes(n)`).
 pub(crate) fn host_value_of(e: &HostEntry, body: Vec<u8>) -> Value {
     Value::Host(HostValue {
         ty: e.clone(),
-        body,
+        repr: HostRepr::Body(body),
     })
 }
 
-/// Attach a host value to the expected type entry: a value built with [`Value::host`] carries only a
-/// type name. A value of another type is `22000`.
+/// A host value of a registered (or placeholder) integer-class type: the integer held inline, as
+/// an `i64`'s is (layout-classes.md §6: no allocation per value).
+pub(crate) fn host_int_value_of(e: &HostEntry, n: i64) -> Value {
+    Value::Host(HostValue {
+        ty: e.clone(),
+        repr: HostRepr::Int(n),
+    })
+}
+
+/// `h`, a value of a host type named as `e` is, carrying `e`: its form is kept and nothing is
+/// checked.
+pub(crate) fn retag_host(h: HostValue, e: &HostEntry) -> Value {
+    Value::Host(HostValue {
+        ty: e.clone(),
+        repr: h.repr,
+    })
+}
+
+/// Attach a host value to the expected type entry: a value built with [`Value::host`],
+/// [`Value::host_int`] or a [`HostTypeHandle`] carries only a type name. A value of another type, or
+/// built in the other form (bytes for an integer type, an integer for a bytes type), is `22000`; a
+/// value its class cannot hold is [`HostTypeEntry::check_int`]'s or
+/// [`HostTypeEntry::check_bytes`]'s error (host-types.md §2.1).
 pub(crate) fn bind_host(v: Value, e: &HostEntry) -> Result<Value> {
     match v {
         Value::Host(h) => {
@@ -616,22 +986,44 @@ pub(crate) fn bind_host(v: Value, e: &HostEntry) -> Result<Value> {
                     ),
                 ));
             }
-            Ok(host_value_of(e, h.body))
+            match &h.repr {
+                HostRepr::Int(n) if e.is_int() => e.check_int(*n)?,
+                HostRepr::Body(b) if !e.is_int() => e.check_bytes(b.len())?,
+                _ => {
+                    let form = if e.is_int() { "an integer" } else { "bytes" };
+                    return Err(EngineError::new(
+                        SqlState::DataException,
+                        format!("a value of host type {} must be built from {form}", e.name),
+                    ));
+                }
+            }
+            Ok(retag_host(h, e))
         }
         other => Ok(other),
     }
 }
 
-/// Run a host type's input over text (the I/O cast, a literal, a text parameter).
+/// Run a host type's input over text (the I/O cast, a literal, a text parameter). The result is
+/// checked against the class (host-types.md §2.1).
 pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
     if e.unavailable.is_some() {
         return Err(e.unavailable_err());
+    }
+    if e.is_int() {
+        let input = e
+            .int_input
+            .as_ref()
+            .expect("a registered integer host type has an input");
+        let n = input(text)?;
+        e.check_int(n)?;
+        return Ok(host_int_value_of(e, n));
     }
     let input = e
         .input
         .as_ref()
         .expect("a registered host type has an input");
     let body = input(text)?;
+    e.check_bytes(body.len())?;
     Ok(host_value_of(e, body))
 }
 
@@ -722,20 +1114,48 @@ impl HostTypeRegistry {
     }
 
     /// Bind a persisted host type identity to this registry: the registered entry when the name,
-    /// component and version match, else an unavailable placeholder naming the reason (§9).
-    pub(crate) fn bind_type(&self, name: &str, component_id: &str, version: u32) -> HostEntry {
+    /// component, version and layout (class, width, own-GiST flag) match, else an unavailable
+    /// placeholder naming the reason (§9).
+    pub(crate) fn bind_type(&self, h: &HostTypeRef) -> HostEntry {
+        let (name, component_id, version) = (h.name.as_str(), h.component_id.as_str(), h.version);
         match self.host_type(name) {
-            Some(e) if e.component_id == component_id && e.version == version => e.clone(),
+            Some(e)
+                if e.component_id == component_id
+                    && e.version == version
+                    && e.recorded_layout() == h.layout =>
+            {
+                e.clone()
+            }
+            Some(e) if e.component_id == component_id && e.version == version => {
+                HostTypeEntry::placeholder(
+                    name,
+                    component_id,
+                    version,
+                    h.layout,
+                    format!(
+                        "the database was written with layout {}, but layout {} is registered",
+                        h.layout.name(),
+                        e.recorded_layout().name()
+                    ),
+                )
+            }
             Some(e) => HostTypeEntry::placeholder(
                 name,
                 component_id,
                 version,
+                h.layout,
                 format!(
                     "the database was written with component \"{component_id}\" version {version}, but component \"{}\" version {} is registered",
                     e.component_id, e.version
                 ),
             ),
-            None => HostTypeEntry::placeholder(name, component_id, version, "it is not registered"),
+            None => HostTypeEntry::placeholder(
+                name,
+                component_id,
+                version,
+                h.layout,
+                "it is not registered",
+            ),
         }
     }
 
@@ -745,7 +1165,7 @@ impl HostTypeRegistry {
         match t {
             crate::types::Type::Host(h) => {
                 if h.entry.is_none() {
-                    h.entry = Some(self.bind_type(&h.name, &h.component_id, h.version));
+                    h.entry = Some(self.bind_type(h));
                 }
             }
             crate::types::Type::Array(e) => self.bind_data_type(e),
@@ -773,12 +1193,28 @@ impl HostTypeRegistry {
                 format!("host type {}: component identity must not be empty", t.name),
             ));
         }
+        let mut width = 0u8;
+        if t.class == LayoutClass::Bytes {
+            if !(1..=255).contains(&t.width) {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!(
+                        "host type {}: a bytes width must be 1 to 255, not {}",
+                        t.name, t.width
+                    ),
+                ));
+            }
+            width = t.width as u8;
+        }
         self.types.push(HostEntry(Arc::new(HostTypeEntry {
             name: t.name,
             component_id: t.component_id,
             version: t.version,
-            input: Some(t.input),
-            output: Some(t.output),
+            layout: HostLayout::of_class(t.class, width),
+            input: t.input,
+            output: t.output,
+            int_input: t.int_input,
+            int_output: t.int_output,
             gist: None,
             unavailable: None,
             spill_id: OnceLock::new(),
@@ -826,6 +1262,17 @@ impl HostTypeRegistry {
             return Err(EngineError::new(
                 SqlState::DuplicateObject,
                 format!("type \"{type_name}\" already has a GiST operator class"),
+            ));
+        }
+        if e.is_int() {
+            // An integer-class type has the scalar `=` opclass instead (host-types.md §7, a
+            // follow-on).
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!(
+                    "a GiST operator class on host type \"{type_name}\" of class {} is not supported yet",
+                    e.layout.name()
+                ),
             ));
         }
         if op.name.is_empty() {

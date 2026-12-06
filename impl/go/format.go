@@ -6899,12 +6899,16 @@ func (l *paxLeaf) keySlot(i, at, w int, buf *[16]byte) []byte {
 		suf := l.suffix(i)
 		return suf[at-kp : at-kp+w]
 	}
-	if buf == nil {
-		buf = new([16]byte)
+	var out []byte
+	if buf != nil && w <= len(buf) {
+		out = buf[:w]
+	} else {
+		// No buffer, or a bytes(n) host key wider than any built-in slot (host-types.md §8).
+		out = make([]byte, w)
 	}
-	copy(buf[:], l.keyPrefix[at:])
-	copy(buf[kp-at:w], l.suffix(i))
-	return buf[:w]
+	copy(out, l.keyPrefix[at:])
+	copy(out[kp-at:], l.suffix(i))
+	return out
 }
 
 // valueLen is the bytes value (record i, column c) contributes to recordSize — the slot width

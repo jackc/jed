@@ -316,8 +316,13 @@ pub(crate) struct StatisticsProbe {
 
 /// Whether a column type has the numeric distance statistics.md §6.2 interpolates over.
 fn statistics_interpolates(ty: &Type) -> bool {
-    // A numeric layout class: the integer classes and decimal (layout-classes.md §3).
-    matches!(ty, Type::Scalar(s) if s.class_numeric())
+    // A numeric layout class: the integer classes and decimal (layout-classes.md §3), a host
+    // type's included (host-types.md §8).
+    match ty {
+        Type::Scalar(s) => s.class_numeric(),
+        Type::Host(h) => h.layout.is_int(),
+        _ => false,
+    }
 }
 
 /// `floor(S × (v - lo) / (hi - lo))` for `lo < v < hi` (statistics.md §6.2), or `None` when the
@@ -329,6 +334,7 @@ fn statistics_bucket_offset(lo: &Value, v: &Value, hi: &Value) -> Option<i64> {
                 Some(*v)
             }
             Value::Date(v) => Some(i64::from(*v)),
+            Value::Host(h) => h.as_int(),
             _ => None,
         }
     }

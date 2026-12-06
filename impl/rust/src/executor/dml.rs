@@ -228,6 +228,7 @@ impl Engine {
         // A write through an updatable view inserts into its base table (views.md §15); a view that
         // is not updatable is 55000. The rewritten statement takes the general path.
         let vw = self.rewrite_insert_target(&mut ins)?;
+        self.host_literal_slots(&mut ins);
         // Slice 2 caches only a plain VALUES disposition. Writable-CTE children reach this method
         // without a cache slot; SELECT and ON CONFLICT retain the existing general path.
         if vw.is_none()
@@ -903,6 +904,47 @@ impl Engine {
                         rows_affected: Some(affected),
                     },
                 })
+            }
+        }
+    }
+
+    /// Make each literal slot of a `VALUES` row that targets a host-type column, other than a string
+    /// literal (the type's input reads it) or NULL, a general-expression slot: the literal then types
+    /// as it does in any expression and stores through a registered assignment or implicit cast, as
+    /// the same value from `INSERT … SELECT` does (host-types.md §5.2). Idempotent.
+    fn host_literal_slots(&self, ins: &mut Insert) {
+        let Some(table) = self.table_scoped(ins.db.as_deref(), &ins.table) else {
+            return;
+        };
+        let InsertSource::Values(rows) = &mut ins.source else {
+            return;
+        };
+        let host_at: Vec<bool> = match &ins.columns {
+            Some(names) => names
+                .iter()
+                .map(|n| {
+                    table
+                        .columns
+                        .iter()
+                        .find(|c| c.name == *n)
+                        .is_some_and(|c| c.ty.is_host())
+                })
+                .collect(),
+            None => table.columns.iter().map(|c| c.ty.is_host()).collect(),
+        };
+        if !host_at.contains(&true) {
+            return;
+        }
+        for row in rows.iter_mut() {
+            for (p, v) in row.iter_mut().enumerate() {
+                if !host_at.get(p).copied().unwrap_or(false) {
+                    continue;
+                }
+                if let InsertValue::Lit(lit, pos) = v
+                    && !matches!(lit, Literal::Null | Literal::Text(_))
+                {
+                    *v = InsertValue::Expr(Box::new(Expr::Literal(lit.clone(), *pos)));
+                }
             }
         }
     }

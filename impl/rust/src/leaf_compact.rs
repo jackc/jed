@@ -79,7 +79,8 @@ pub(crate) struct LeafShape {
 pub(crate) fn string_payload(ty: &ColType) -> bool {
     match ty {
         ColType::Scalar(s) => s.class_string(),
-        ColType::Host(_) => true,
+        // A varbytes host body is a bytea's (host-types.md §8).
+        ColType::Host(e) => e.class() == crate::layout_gen::LayoutClass::Varbytes,
         _ => false,
     }
 }
@@ -89,8 +90,11 @@ pub(crate) fn string_payload(ty: &ColType) -> bool {
 /// class element is the layout-classes.md §3 row "Packed array region (kind 4)".
 pub(crate) fn arr_elem_width(ty: &ColType) -> usize {
     match ty {
-        ColType::Array(e) => match **e {
+        ColType::Array(e) => match &**e {
             ColType::Scalar(s) if s.is_integer() => s.class_body_width(),
+            // An integer-class host element takes the region of the integer type of its width
+            // (host-types.md §8).
+            ColType::Host(h) if h.is_int() => h.carrier().class_body_width(),
             _ => 0,
         },
         _ => 0,
@@ -101,19 +105,23 @@ pub(crate) fn arr_elem_width(ty: &ColType) -> usize {
 /// encoding: a class whose key is its body at a constant width. Floats and `interval` are not:
 /// their keys canonicalize.
 fn key_derivable(ty: &ColType) -> bool {
-    matches!(ty, ColType::Scalar(s) if s.key_is_body_fixed())
+    match ty {
+        ColType::Scalar(s) => s.key_is_body_fixed(),
+        // An integer or `bytes(n)` host type keys as its body (host-types.md §8).
+        ColType::Host(e) => e.layout.key_width() > 0,
+        _ => false,
+    }
 }
 
 /// The width of a scalar's fixed-width key encoding (its class key width), or `None` when its key
 /// varies in length.
 fn fixed_key_width(ty: &ColType) -> Option<usize> {
-    match ty {
-        ColType::Scalar(s) => match s.class_key_width() {
-            0 => None,
-            w => Some(w),
-        },
-        _ => None,
-    }
+    let w = match ty {
+        ColType::Scalar(s) => s.class_key_width(),
+        ColType::Host(e) => e.layout.key_width(),
+        _ => 0,
+    };
+    (w > 0).then_some(w)
 }
 
 /// Whether a stored fixed-width column takes base plus offsets: its value body is the sign-flipped
@@ -122,6 +130,9 @@ fn fixed_key_width(ty: &ColType) -> Option<usize> {
 pub(super) fn for_eligible(ty: &ColType) -> bool {
     match ty {
         ColType::Scalar(s) => s.class_integer(),
+        // An integer-class host type, or a `bytes(2|4|8)` one read as the integer its body would
+        // encode (host-types.md §8).
+        ColType::Host(e) => e.is_int() || matches!(e.bytes_width(), Some(2 | 4 | 8)),
         ColType::FixedDecimal { width, .. } => matches!(width, 2 | 4 | 8),
         _ => false,
     }
@@ -362,6 +373,11 @@ pub(crate) fn put_be_uint(b: &mut [u8], mut v: u64) {
 pub(super) fn for_slot(ty: &ColType, w: usize, v: &Value) -> u64 {
     let x = match (ty, v) {
         (_, Value::Int(n)) => *n,
+        // A `bytes(2|4|8)` body is the slot's own bytes (host-types.md §8).
+        (_, Value::Host(h)) => match h.as_int() {
+            Some(n) => n,
+            None => return be_uint(h.body()),
+        },
         (_, Value::Timestamp(m) | Value::Timestamptz(m)) => *m,
         (_, Value::Date(d)) => *d as i64,
         (_, Value::Time(t)) => *t,

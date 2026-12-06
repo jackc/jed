@@ -423,10 +423,14 @@ pub(crate) fn key_body_len(ct: &ColType, collated: bool, body: &[u8], m: u8) -> 
                 .kind
                 .body_len(body, m)
         }
-        // A host body keys as a bytea (host-types.md §8).
-        ColType::Host(_) => KeySlot::for_scalar(ScalarType::Bytea, false)?
-            .kind
-            .body_len(body, m),
+        // A host value keys as the built-in value of its class (host-types.md §8): a constant key
+        // width unframed, a varbytes body as a bytea.
+        ColType::Host(e) => match e.layout.key_width() {
+            0 => KeySlot::for_scalar(ScalarType::Bytea, false)?
+                .kind
+                .body_len(body, m),
+            w => KeySlotKind::Fixed(w).body_len(body, m),
+        },
         // `0x00` the empty range; else `0x01`, then each bound: an infinite marker (`0x00` lower,
         // `0x02` upper) or `0x01` ‖ the element key ‖ an inclusivity byte.
         ColType::Range(elem) => {
@@ -3504,8 +3508,7 @@ fn build_index_interval_set_plan_conjuncts(
         if i >= t && slot.is_none() {
             return None;
         }
-        let s = rel.table.columns[c].ty.as_scalar();
-        all_fixed = all_fixed && s.is_some_and(|s| s.is_fixed_width());
+        all_fixed = all_fixed && rel.table.columns[c].ty.peel_width() > 0;
         slots.push(
             slot.unwrap_or(KeySlot::asc(KeySlotKind::Fixed(0)))
                 .with_order(orders[i]),
@@ -3643,12 +3646,9 @@ fn detect_tuple_interval_set_conjuncts(
     if pk.len() < 2 {
         return None;
     }
-    let all_fixed = pk.iter().all(|ci| {
-        rel.table.columns[*ci]
-            .ty
-            .as_scalar()
-            .is_some_and(|ty| ty.is_fixed_width())
-    });
+    let all_fixed = pk
+        .iter()
+        .all(|ci| rel.table.columns[*ci].ty.peel_width() > 0);
     let (tuple, has_set) = walk_tuple_members(conjuncts, rel, &pk, catalog, siblings);
     has_set.then(|| PkKeySet {
         pk_type: tuple[0].col_type,
@@ -4618,11 +4618,12 @@ pub(crate) fn pk_storage_width(table: &Table) -> Option<usize> {
     }
     let mut w = 0usize;
     for &ci in pk {
-        let s = table.columns[ci].ty.as_scalar()?; // a non-scalar (range/composite) PK has no fixed width
-        if !s.is_fixed_width() {
-            return None; // a variable-width (text/decimal/…) PK suffix is not a fixed peel
+        // A non-scalar (range/composite) or variable-width (text/decimal/…) PK suffix is not a
+        // fixed peel; a fixed-width host class is (host-types.md §8).
+        match table.columns[ci].ty.peel_width() {
+            0 => return None,
+            pw => w += pw,
         }
-        w += s.width_bytes();
     }
     Some(w)
 }
@@ -5039,7 +5040,9 @@ pub(crate) fn build_gist_bound_for_index(
         let ci = key.as_column()?;
         let col_global = rel.offset + ci;
         let col_ty = &columns[ci].ty;
-        if let Type::Host(h) = col_ty {
+        if let Type::Host(h) = col_ty
+            && !h.gist_scalar()
+        {
             // A host opclass: a `col SYMBOL Q` conjunct over one of its operators.
             let e = h.entry.as_ref()?;
             if e.unavailable.is_some() {
@@ -5839,7 +5842,9 @@ pub(crate) fn gist_entries(
         if matches!(**v, Value::Null) {
             return Ok(Vec::new()); // any NULL excluded column → row not indexed (NULL rule)
         }
-        if let Type::Host(h) = &col.ty {
+        if let Type::Host(h) = &col.ty
+            && !h.gist_scalar()
+        {
             // A host opclass: the row body's leaf key (host-types.md §7.1).
             let Some(g) = h.entry.as_ref().and_then(|e| e.gist.clone()) else {
                 return Err(crate::host_type::missing_gist_err(h));
@@ -5873,7 +5878,7 @@ pub(crate) fn gist_entries(
     let mut next_scalar = 0usize;
     for (&ci, v) in cols.iter().zip(&vals) {
         let col = &columns[ci];
-        if col.ty.is_host() {
+        if matches!(&col.ty, Type::Host(h) if !h.gist_scalar()) {
             comps.push(crate::gist::GistLeafComp::Host(&scalar_keys[next_scalar]));
             next_scalar += 1;
             continue;
@@ -6030,6 +6035,10 @@ pub(crate) fn gin_element_admitted(elem: &ColType) -> bool {
 /// layout-classes.md §3), so the bound is `[min, max]` over the key bytes compared raw (no decode,
 /// no collation). The float classes (a canonicalized key) are §3's GiST-`=` widening row.
 pub(crate) fn is_gist_scalar_type(ty: &Type) -> bool {
+    if let Type::Host(h) = ty {
+        // A host type of a constant-width class with no opclass of its own (host-types.md §4).
+        return h.gist_scalar();
+    }
     matches!(ty.as_scalar(), Some(s) if s.has_equality() && s.key_is_body_fixed())
 }
 
@@ -6377,10 +6386,9 @@ pub(crate) fn encode_key_value(
                 None => encode_terminated(s.as_bytes()),
             }
         }
-        // A host body keys as a bytea (host-types.md §8).
-        Value::Bytea(b) | Value::Host(crate::host_type::HostValue { body: b, .. }) => {
-            encode_terminated(b)
-        }
+        Value::Bytea(b) => encode_terminated(b),
+        // A host value keys as the built-in value of its class (host-types.md §8).
+        Value::Host(h) => h.key(),
         Value::Decimal(d) => d.encode_key(),
         Value::Interval(iv) => iv.encode_key(),
         Value::Float64(f) => encode_f64_key(*f),
@@ -6848,12 +6856,8 @@ fn fk_reverse_key_usable(
 /// step 1, indexes.md §5.1).
 fn fk_reverse_tail_fixed(child: &Table, tail: &[IndexKey]) -> bool {
     tail.iter().all(|key| {
-        key.as_column().is_some_and(|c| {
-            child.columns[c]
-                .ty
-                .as_scalar()
-                .is_some_and(ScalarType::is_fixed_width)
-        })
+        key.as_column()
+            .is_some_and(|c| child.columns[c].ty.peel_width() > 0)
     })
 }
 
@@ -7336,9 +7340,9 @@ pub(crate) fn const_source(
             Some(BoundSrc::Text(crate::value::bpchar_trim(s).to_string()))
         }
         RExpr::ConstBytea(b) if pk_type.is_bytea() => Some(BoundSrc::Bytea(b.clone())),
-        // A host constant seeks a host key as its body's bytea key (indexes.md §5.1); the
-        // comparison's resolution pairs a host key only with a constant of its own type.
-        RExpr::ConstHost(v) if pk_type.is_bytea() => Some(BoundSrc::Host(v.clone())),
+        // The comparison's resolution pairs a host key only with a constant of its own type, and the
+        // bound encoder keys it by its class (indexes.md §5.1, host-types.md §8).
+        RExpr::ConstHost(v) => Some(BoundSrc::Host(v.clone())),
         RExpr::ConstDecimal(d) if pk_type.is_decimal() => Some(BoundSrc::Decimal(d.clone())),
         RExpr::ConstFloat32(v) if pk_type == ScalarType::Float32 => Some(BoundSrc::Float32(*v)),
         RExpr::ConstFloat64(v) if pk_type == ScalarType::Float64 => Some(BoundSrc::Float64(*v)),
@@ -8237,10 +8241,9 @@ pub(crate) fn encode_value_key(pk_ty: ScalarType, v: &Value, coll: Option<&Colla
         Value::Time(t) => BoundKey::Key(encode_int(pk_ty, *t)),
         Value::Text(s) => encode_text_bound(s, coll),
         Value::Bpchar(s) => encode_text_bound(crate::value::bpchar_trim(s), coll),
-        // A host body keys as a bytea (host-types.md §8).
-        Value::Bytea(b) | Value::Host(crate::host_type::HostValue { body: b, .. }) => {
-            BoundKey::Key(encode_terminated(b))
-        }
+        Value::Bytea(b) => BoundKey::Key(encode_terminated(b)),
+        // A host value keys as the built-in value of its class (host-types.md §8).
+        Value::Host(h) => BoundKey::Key(h.key()),
         Value::Decimal(d) => BoundKey::Key(d.encode_key()),
         Value::Interval(iv) => BoundKey::Key(iv.encode_key()),
         Value::Float32(v) if pk_ty == ScalarType::Float32 => BoundKey::Key(encode_f32_key(*v)),

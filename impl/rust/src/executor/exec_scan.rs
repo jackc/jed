@@ -1742,7 +1742,7 @@ impl Engine {
             // A layout class with a constant key width (layout-classes.md §3), the interval class
             // excepted (`is_fixed_width`): admitting it is §3's top-k widening row, a pin change
             // (it moves the statement's query-memory thresholds).
-            !matches!(col.ty, Type::Scalar(s) if s.is_fixed_width())
+            col.ty.peel_width() == 0
         }) {
             return false;
         }
@@ -3010,8 +3010,9 @@ impl Engine {
     /// expression (memory.md §5.4). Mostly pure plan inspection — it charges nothing, so a bail is
     /// free and the general path runs with identical results + cost; the single-key case additionally
     /// reads the group-key column's static type from the table store (a one-time lookup, not per row)
-    /// to confirm it is a scalar integer (so the int64-keyed bucket is a bijection of the
-    /// value-canonical group key — see [`group_by_int_key`]).
+    /// to confirm it is a scalar integer or an integer-class host type (so the int64-keyed bucket,
+    /// over the key's lane value, is a bijection of the value-canonical group key — see
+    /// [`group_by_int_key`]).
     pub(crate) fn vectorized_agg_eligible(&self, plan: &SelectPlan) -> bool {
         if !plan.is_agg {
             return false;
@@ -3078,6 +3079,9 @@ impl Engine {
                 } else {
                     match store.col_types().get(ord) {
                         Some(ColType::Scalar(s)) if s.is_integer() => {}
+                        // An integer-class host key: its lane value is the same bijection
+                        // (host-types.md §8).
+                        Some(ColType::Host(e)) if e.is_int() => {}
                         _ => return false,
                     }
                 }
@@ -3529,14 +3533,21 @@ impl Engine {
                     }
                     None => node.col_at(i, key_col)?,
                 };
-                let key = match key_value {
-                    Value::Int(k) => Some(k),
+                // The bucket is the key's lane value; the group keeps the key value itself (an
+                // integer-class host key outputs as its host value, host-types.md §8).
+                let key = match &key_value {
+                    Value::Int(k) => Some(*k),
+                    Value::Host(h) => h.as_int(),
                     _ => None,
                 };
                 if let Some(spill) = spilled.as_mut() {
                     // Handed over: the per-row step `blocking_aggregate` runs — load the group's
                     // state, fold each aggregate, store it back. An integer key charges no hash work.
-                    let key = key.map_or(Value::Null, Value::Int);
+                    let key = if key.is_some() {
+                        key_value
+                    } else {
+                        Value::Null
+                    };
                     let mut state = spill.state(&key, &plan.agg_specs, zone)?;
                     for (si, read) in operands.iter().enumerate() {
                         let v = operand(*read, &mut scratch, meter)?;
@@ -3559,7 +3570,11 @@ impl Engine {
                 let gi = match found {
                     Some(g) => g,
                     None => {
-                        let key_value = key.map_or(Value::Null, Value::Int);
+                        let key_value = if key.is_some() {
+                            key_value
+                        } else {
+                            Value::Null
+                        };
                         if bounded {
                             // The bounded table reserves what it measures (memory.md §6.6).
                             rejected |= !charge.try_reserve_direct(group_base);

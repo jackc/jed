@@ -1603,7 +1603,7 @@ pub(crate) fn value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
         // An enum sorts by its label's sort key (spec/design/enum.md §3).
         (Value::Enum(x), Value::Enum(y)) => x.sort_key.cmp(&y.sort_key),
         // A host value orders by its body's bytes (host-types.md §1).
-        (Value::Host(x), Value::Host(y)) => x.body.cmp(&y.body),
+        (Value::Host(x), Value::Host(y)) => x.class_cmp(y),
         (Value::Null, Value::Null) => Ordering::Equal,
         // Cross-family arms exist only for totality — ORDER BY is over a single typed column,
         // so a mixed pair is unreachable. A fixed family order keeps the comparator total.

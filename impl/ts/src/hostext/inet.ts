@@ -191,7 +191,7 @@ function padded(p: Uint8Array, bits: number): Uint8Array {
 // operators: same family, and bound and query agree on their first min(bound bits, query bits) bits.
 function consistent(bound: Uint8Array, _symbol: string, query: Value): boolean {
   if (bound.length < 2 || bound[0] === 0) return true;
-  if (query.kind !== "host") return true;
+  if (query.kind !== "host" || query.body === undefined) return true;
   const q = decode(query.body);
   if (q === null) return true;
   if (bound[0] !== q.family) return false;
@@ -208,7 +208,7 @@ type Fn = { name: string; args: string[]; result: string; kernel: HostKernel };
 
 // arg decodes a host argument (always a well-formed inet or cidr body).
 function arg(v: Value): Addr {
-  return (v.kind === "host" ? decode(v.body) : null) ?? new Addr();
+  return (v.kind === "host" && v.body !== undefined ? decode(v.body) : null) ?? new Addr();
 }
 
 // intArg reads an integer argument.
@@ -400,7 +400,7 @@ function functions(): Fn[] {
   });
   add("inet", ["cidr"], "inet", (args) => {
     const v = args[0]!;
-    return hostValue("inet", v.kind === "host" ? v.body : new Uint8Array(0));
+    return hostValue("inet", (v.kind === "host" ? v.body : undefined) ?? new Uint8Array(0));
   });
   // The operator functions, over every inet/cidr operand pair so a cidr column is indexable without
   // a cast.

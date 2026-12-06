@@ -116,7 +116,9 @@ pub(crate) fn adopt_host_slot(
 }
 
 /// Resolve `lhs SYMBOL rhs` against the host operators registered for the symbol, as host functions
-/// are matched (extensibility.md §4.2.2 step 2). `Ok(None)` when none matches.
+/// are matched (extensibility.md §4.2.2 step 2). `Ok(None)` when none matches. Its own never-inlined
+/// frame: `resolve_binary` is on the recursive path of an operator chain (spec/design/cost.md §7.1).
+#[inline(never)]
 fn resolve_host_operator(
     scope: &Scope,
     op: BinaryOp,

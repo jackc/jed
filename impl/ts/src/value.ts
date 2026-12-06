@@ -22,7 +22,7 @@ import { type ZoneRef, renderTimestamptzIn } from "./timezone.ts";
 import { type JsonNode, jsonNodeCmp, jsonbOut } from "./json.ts";
 import { type EnumLabel, compareSortKeys } from "./enum_type.ts";
 import type { HostTypeEntry } from "./host_type.ts";
-import { hostOutput } from "./host_type.ts";
+import { hostCmp, hostOutput } from "./host_type.ts";
 
 export type Value =
   | { kind: "null" }
@@ -118,11 +118,14 @@ export type Value =
   // type's label table. Equality, hashing and ordering use the sort key alone (unsigned bytes); render
   // is the label. Only values of one enum type ever meet (the resolver's gate).
   | { kind: "enum"; e: EnumLabel }
-  // A HOST-TYPE value (spec/design/host-types.md §3): its type's name and canonical body. Equality,
-  // hashing and ordering use the body's bytes alone (§1); render is the type's output. `entry` is the
-  // registered type the engine bound it to — absent on a value a host built with hostValue until the
-  // engine binds it to a declared type. Only values of one host type ever meet (the resolver's gate).
-  | { kind: "host"; type: string; body: Uint8Array; entry?: HostTypeEntry }
+  // A HOST-TYPE value (spec/design/host-types.md §3): its type's name and, by its layout class
+  // (§2.1), its canonical body (varbytes, bytes(n)) or its integer (int16/int32/int64; `body` is then
+  // absent). Equality, hashing and ordering are the class's (§1: the body's bytes, or the integer);
+  // render is the type's output. `entry` is the registered type the engine bound it to — absent on a
+  // value a host built with hostValue / hostIntValue until the engine binds it to a declared type.
+  // Only values of one host type ever meet (the resolver's gate).
+  | { kind: "host"; type: string; body: Uint8Array; int?: undefined; entry?: HostTypeEntry }
+  | { kind: "host"; type: string; int: bigint; body?: undefined; entry?: HostTypeEntry }
   // An UNFETCHED large-value reference (spec/design/large-values.md §14): a stored
   // external/compressed value loaded as its on-disk pointer instead of being materialized.
   // Internal to the storage/scan layers — the scan layer resolves every column a query
@@ -369,7 +372,7 @@ export function copyHostValue(v: Value): Value {
       return { ...v };
     case "host":
       // The type entry is shared; the body is copied.
-      return { ...v, body: v.body.slice() };
+      return v.body === undefined ? { ...v } : { ...v, body: v.body.slice() };
     case "unfetched":
       throw new Error("BUG: unfetched large value escaped the storage layer");
     default:
@@ -1527,7 +1530,7 @@ export function eq3(a: Value, b: Value): ThreeValued {
     return bool3(stringView(a) === stringView(b));
   if (a.kind === "bytea" && b.kind === "bytea") return bool3(compareBytea(a.bytes, b.bytes) === 0);
   // Host values compare by canonical body (host-types.md §1).
-  if (a.kind === "host" && b.kind === "host") return bool3(compareBytea(a.body, b.body) === 0);
+  if (a.kind === "host" && b.kind === "host") return bool3(hostCmp(a, b) === 0);
   if (a.kind === "uuid" && b.kind === "uuid") return bool3(compareBytea(a.bytes, b.bytes) === 0);
   if (a.kind === "bool" && b.kind === "bool") return bool3(a.value === b.value);
   // Timestamps compare by the i64 instant (infinity is just an extreme value).
@@ -1681,7 +1684,7 @@ export function lt3(a: Value, b: Value): ThreeValued {
   if ((a.kind === "bpchar" || a.kind === "text") && (b.kind === "bpchar" || b.kind === "text"))
     return bool3(compareTextC(stringView(a)!, stringView(b)!) < 0);
   if (a.kind === "bytea" && b.kind === "bytea") return bool3(compareBytea(a.bytes, b.bytes) < 0);
-  if (a.kind === "host" && b.kind === "host") return bool3(compareBytea(a.body, b.body) < 0);
+  if (a.kind === "host" && b.kind === "host") return bool3(hostCmp(a, b) < 0);
   if (a.kind === "uuid" && b.kind === "uuid") return bool3(compareBytea(a.bytes, b.bytes) < 0);
   if (a.kind === "bool" && b.kind === "bool") return bool3(!a.value && b.value);
   if (a.kind === "timestamp" && b.kind === "timestamp") return bool3(a.micros < b.micros);
@@ -1725,7 +1728,7 @@ export function gt3(a: Value, b: Value): ThreeValued {
   if ((a.kind === "bpchar" || a.kind === "text") && (b.kind === "bpchar" || b.kind === "text"))
     return bool3(compareTextC(stringView(a)!, stringView(b)!) > 0);
   if (a.kind === "bytea" && b.kind === "bytea") return bool3(compareBytea(a.bytes, b.bytes) > 0);
-  if (a.kind === "host" && b.kind === "host") return bool3(compareBytea(a.body, b.body) > 0);
+  if (a.kind === "host" && b.kind === "host") return bool3(hostCmp(a, b) > 0);
   if (a.kind === "uuid" && b.kind === "uuid") return bool3(compareBytea(a.bytes, b.bytes) > 0);
   if (a.kind === "bool" && b.kind === "bool") return bool3(a.value && !b.value);
   if (a.kind === "timestamp" && b.kind === "timestamp") return bool3(a.micros > b.micros);

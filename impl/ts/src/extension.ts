@@ -33,9 +33,12 @@ import {
   type HostOperatorEntry,
   type HostSig,
   type HostTypeEntry,
+  type HostLayout,
   type HostTypeRef,
-  hostValueOf,
+  checkHostForm,
+  hostLayoutName,
   placeholderEntry,
+  retagHost,
   sameSig,
   sigIsHost,
   sigType,
@@ -281,7 +284,7 @@ export class HostFuncEntry {
     const t = this.argTypes[i]!;
     if (sigIsHost(t)) {
       // A host argument is bound to the declared type (an implicit cast's result carries its own).
-      if (v.kind === "host" && v.entry !== t) return hostValueOf(t, v.body);
+      if (v.kind === "host" && v.entry !== t) return retagHost(v, t);
       return v;
     }
     if (t === "decimal" && v.kind === "int") return decimalValue(Decimal.fromBigInt(v.int));
@@ -397,17 +400,29 @@ export class HostFunctions {
   // bindType binds a persisted host type identity to this environment: the registered entry when the
   // name, component and version match, else an unavailable placeholder naming the reason
   // (host-types.md §9).
-  bindType(ref: { name: string; componentId: string; version: number }): HostTypeEntry {
+  bindType(ref: {
+    name: string;
+    componentId: string;
+    version: number;
+    layout: HostLayout;
+  }): HostTypeEntry {
     const e = this.hostType(ref.name);
-    if (e !== null && e.componentId === ref.componentId && e.version === ref.version) return e;
-    const key = `${ref.name}\0${ref.componentId}\0${ref.version}`;
+    const l = ref.layout;
+    const same = e !== null && e.componentId === ref.componentId && e.version === ref.version;
+    if (same && e.classCode === l.classCode && e.width === l.width && e.ownGist() === l.gist) {
+      return e;
+    }
+    const key = `${ref.name}\0${ref.componentId}\0${ref.version}\0${l.classCode}\0${l.width}\0${l.gist}`;
     const cached = this.placeholders.get(key);
     if (cached !== undefined) return cached;
-    const reason =
-      e === null
-        ? "it is not registered"
-        : `the database was written with component ${JSON.stringify(ref.componentId)} version ${ref.version}, but component ${JSON.stringify(e.componentId)} version ${e.version} is registered`;
-    const p = placeholderEntry(ref.name, ref.componentId, ref.version, reason);
+    let reason: string;
+    if (e === null) reason = "it is not registered";
+    else if (same) {
+      reason = `the database was written with layout ${hostLayoutName(l)}, but layout ${hostLayoutName(e.layout())} is registered`;
+    } else {
+      reason = `the database was written with component ${JSON.stringify(ref.componentId)} version ${ref.version}, but component ${JSON.stringify(e.componentId)} version ${e.version} is registered`;
+    }
+    const p = placeholderEntry(ref.name, ref.componentId, ref.version, reason, l);
     this.placeholders.set(key, p);
     return p;
   }
@@ -472,7 +487,13 @@ export function bindRefType(reg: HostFunctions | null, ref: HostTypeRef): HostTy
   if (ref.entry === null) {
     ref.entry =
       reg === null
-        ? placeholderEntry(ref.name, ref.componentId, ref.version, "it is not registered")
+        ? placeholderEntry(
+            ref.name,
+            ref.componentId,
+            ref.version,
+            "it is not registered",
+            ref.layout,
+          )
         : reg.bindType(ref);
   }
   return ref.entry;
@@ -503,11 +524,13 @@ export function checkHostResult(result: HostSig, out: Value): Value {
   if (out.kind === "host") {
     if (out.entry === result) return out;
     if (!sigIsHost(result) || out.type !== result.name) throw resultTypeError(result);
+    // Bind it to the declared type, checking what its class can hold (host-types.md §2.1).
+    checkHostForm(out, result);
     if (out.entry === undefined) {
       out.entry = result;
       return out;
     }
-    return hostValueOf(result, out.body);
+    return retagHost(out, result);
   }
   if (!valueMatchesResult(out, result)) throw resultTypeError(result);
   return out;

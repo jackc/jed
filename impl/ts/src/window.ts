@@ -3,6 +3,7 @@ import { evalExprSteps, synchronousEvalEnv } from "./eval.ts";
 // or3 is three-valued OR (Kleene): used to build <= / >= from < / > and =, so a NULL
 // operand yields UNKNOWN rather than a wrong FALSE (CLAUDE.md §4).
 import type { ThreeValued, Value } from "./value.ts";
+import { hostCmp } from "./host_type.ts";
 import { compareSortKeys } from "./enum_type.ts";
 import {
   compareBytea,
@@ -1348,8 +1349,8 @@ export function valueCmp(a: Value, b: Value): number {
   if ((a.kind === "bpchar" || a.kind === "text") && (b.kind === "bpchar" || b.kind === "text"))
     return compareTextC(stringView(a)!, stringView(b)!);
   if (a.kind === "bytea" && b.kind === "bytea") return compareBytea(a.bytes, b.bytes);
-  // A host value orders by its body's bytes (host-types.md §1).
-  if (a.kind === "host" && b.kind === "host") return compareBytea(a.body, b.body);
+  // A host value orders by its class (host-types.md §1).
+  if (a.kind === "host" && b.kind === "host") return hostCmp(a, b);
   if (a.kind === "uuid" && b.kind === "uuid") return compareBytea(a.bytes, b.bytes);
   if (a.kind === "bool" && b.kind === "bool") {
     return a.value === b.value ? 0 : a.value ? 1 : -1;

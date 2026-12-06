@@ -2,13 +2,16 @@
 // corpus cannot reach (CLAUDE.md §7) — registration errors, parameter binding, the checked kernel
 // result, the version-mismatch verdict, the GiST bound size limit, the reopen verdict without the
 // extension — and the host_inet_table.jed golden (format v67, §8), written byte-identically and read
-// back clean under the inet example extension.
+// back clean under the inet example extension — and, for the layout classes (§2.1), the class
+// registration errors, the layout-mismatch verdict and the host_layouts_table.jed golden (format v68)
+// under the layouts example extension.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { registerInet } from "../src/hostext/inet.ts";
+import { registerLayouts } from "../src/hostext/layouts.ts";
 import {
   attachMemory,
   createDatabase,
@@ -18,6 +21,7 @@ import {
   Environment,
   type EnvironmentBuilder,
   type HostGistOpclassSpec,
+  hostIntValue,
   hostValue,
   type IntegritySkip,
   openDatabase,
@@ -403,3 +407,307 @@ test("host_inet_table.jed: reads back through both indexes and checks clean", ()
     db.close();
   }
 });
+
+function layoutsEnv(): Environment {
+  return registerLayouts(Environment.builder()).build();
+}
+
+// host_layouts_table.jed's page size.
+const HOST_LAYOUTS_GOLDEN_PAGE_SIZE = 1024;
+
+// The host_layouts_table.jed statements (format v68, host-types.md §8) under the layouts example
+// extension: integer- and bytes(n)-class host columns, keys, arrays, a composite field, a domain,
+// B-tree and GiST indexes, and a bytes(3) primary key. Must match spec/fileformat/verify.rb's
+// HOST_LAYOUTS_TABLE.
+const HOST_LAYOUTS_GOLDEN_SQL = [
+  "CREATE TYPE pair AS (x ord32, y hex3)",
+  "CREATE DOMAIN pos AS ord32",
+  "CREATE TABLE t (id ord64 PRIMARY KEY, a ord16, b ord32, c hex3, d hex8, e hex16, xs ord64[], ys hex3[], p pair, g pos)",
+  "INSERT INTO t VALUES " +
+    "('#1', '#10', '#100', '000001', '0000000000000001', '00000000000000000000000000000001', '{#1,#2}', '{010203}', ROW('#7', 'aabbcc'), '#3'), " +
+    "('#2', '#20', '#200', '000002', '0000000000000002', '00000000000000000000000000000002', NULL, NULL, NULL, NULL), " +
+    "('#3', '#30', '#300', '000003', '0000000000000003', '00000000000000000000000000000003', '{}', '{}', NULL, '#-1'), " +
+    "('#-4', NULL, NULL, NULL, NULL, NULL, '{NULL}', '{NULL,ffffff}', ROW(NULL, NULL), NULL), " +
+    "('#5', '#-50', '#-500', 'ffffff', 'ffffffffffffffff', 'ffffffffffffffffffffffffffffffff', '{#5,#-6}', '{aabbcc,ddeeff}', ROW('#-1', '000000'), '#50'), " +
+    "('#6', '#32767', '#2147483647', '800000', '8000000000000000', '80000000000000000000000000000000', '{#9223372036854775807}', '{800000}', NULL, '#-2147483648'), " +
+    "('#7', '#-32768', '#-2147483648', '7fffff', '7fffffffffffffff', '7fffffffffffffffffffffffffffffff', '{#-9223372036854775808}', NULL, NULL, '#0'), " +
+    "('#8', '#0', '#0', '000000', '0000000000000000', '00000000000000000000000000000000', '{#0,#0,#0}', '{000000}', ROW('#0', '000001'), '#1')",
+  "CREATE UNIQUE INDEX t_c ON t (c)",
+  "CREATE INDEX t_d ON t (d)",
+  "CREATE INDEX t_e ON t USING gist (e)",
+  "CREATE TABLE k (k hex3 PRIMARY KEY, v ord16)",
+  "INSERT INTO k VALUES ('0a0000', '#1'), ('000a00', '#2'), ('00000a', '#3')",
+];
+
+const HOST_LAYOUTS_FIXTURE = specPath("fileformat/fixtures/host_layouts_table.jed");
+
+test("host_layouts_table.jed: the TS core writes the golden byte-identically", () => {
+  const db = new Engine(layoutsEnv());
+  db.pageSize = HOST_LAYOUTS_GOLDEN_PAGE_SIZE;
+  for (const sql of HOST_LAYOUTS_GOLDEN_SQL) execute(db, sql);
+  const image = toImage(db, HOST_LAYOUTS_GOLDEN_PAGE_SIZE, 1n);
+  const want = new Uint8Array(readFileSync(HOST_LAYOUTS_FIXTURE));
+  assert.ok(
+    bytesEqual(image, want),
+    `host_layouts_table.jed: serialized bytes differ (got ${image.length} B, want ${want.length} B)`,
+  );
+});
+
+// The golden opens with the extension and reads back through its keys and indexes; without the
+// extension the file opens but a column of an unregistered type is XX002.
+test("host_layouts_table.jed: reads back, and is XX002 without the extension", () => {
+  const path = join(scratch, "layouts.jed");
+  writeFileSync(path, readFileSync(HOST_LAYOUTS_FIXTURE));
+  let db = openDatabase(path, { skipFsync: true, environment: layoutsEnv() });
+  try {
+    for (const [sql, want] of [
+      [
+        "SELECT id, a, b, c, d, e FROM t WHERE id = '#5'",
+        "#5|#-50|#-500|ffffff|ffffffffffffffff|ffffffffffffffffffffffffffffffff",
+      ],
+      [
+        "SELECT id, xs, ys, p, g FROM t ORDER BY id",
+        "#-4|{NULL}|{NULL,ffffff}|(,)|NULL; #1|{#1,#2}|{010203}|(#7,aabbcc)|#3; #2|NULL|NULL|NULL|NULL; #3|{}|{}|NULL|#-1; #5|{#5,#-6}|{aabbcc,ddeeff}|(#-1,000000)|#50; #6|{#9223372036854775807}|{800000}|NULL|#-2147483648; #7|{#-9223372036854775808}|NULL|NULL|#0; #8|{#0,#0,#0}|{000000}|(#0,000001)|#1",
+      ],
+      ["SELECT id FROM t WHERE c = '7fffff'", "#7"],
+      ["SELECT id FROM t WHERE d > '7000000000000000' ORDER BY d", "#7; #6; #5"],
+      ["SELECT id FROM t WHERE e = '00000000000000000000000000000002'", "#2"],
+      ["SELECT k, v FROM k ORDER BY k", "00000a|#3; 000a00|#2; 0a0000|#1"],
+    ] as const)
+      assert.equal(run(db, sql), want, sql);
+    for (const level of ["quick", "full"] as const) {
+      const r = db.integrityCheck("main", { level, maxFindings: 0, constraints: level === "full" });
+      assert.deepEqual(r.findings, [], level);
+      assert.deepEqual(r.skipped, [], level);
+    }
+  } finally {
+    db.close();
+  }
+  db = openDatabase(path, { skipFsync: true, environment: new Environment() });
+  try {
+    assert.equal(
+      stateOf(() => db.query("SELECT id FROM t")),
+      "XX002",
+    );
+  } finally {
+    db.close();
+  }
+});
+
+const decimalIn = (s: string): bigint => BigInt(s);
+const decimalOut = (v: bigint): string => v.toString();
+
+// A file reopened with the same type identity but a different layout class is XX002 for the column,
+// naming both layouts (host-types.md §9); the table's other columns stay readable.
+test("host type layout mismatch", () => {
+  const path = join(scratch, "layout-mismatch.jed");
+  const env = (cls: "int32" | "int64") =>
+    Environment.builder()
+      .registerType({
+        name: "num",
+        componentId: "test/num",
+        class: cls,
+        input: decimalIn,
+        output: decimalOut,
+      })
+      .build();
+  let db = createDatabase(path, { skipFsync: true, environment: env("int32") });
+  db.execute("CREATE TABLE t (id i32 PRIMARY KEY, v num)");
+  db.execute("INSERT INTO t VALUES (1, '7')");
+  db.close();
+  db = openDatabase(path, { skipFsync: true, environment: env("int64") });
+  try {
+    assert.throws(
+      () => db.query("SELECT v FROM t"),
+      (e: unknown) =>
+        e instanceof EngineError &&
+        e.code() === "XX002" &&
+        e.message.includes("written with layout int32, but layout int64 is registered"),
+    );
+    assert.equal(run(db, "SELECT id FROM t"), "1");
+  } finally {
+    db.close();
+  }
+});
+
+// The class-specific registration errors and value checks (host-types.md §2.1, §7).
+test("host type class registration", () => {
+  const hexIn = (s: string): Uint8Array => UTF8.encode(s);
+  const hexOut = (b: Uint8Array): string => UTF8_DECODE.decode(b);
+  for (const n of [0, 256]) {
+    const cls = `bytes(${n})` as const;
+    assert.equal(
+      stateOf(() =>
+        Environment.builder().registerType({
+          name: "w",
+          componentId: "test/w",
+          class: cls,
+          input: hexIn,
+          output: hexOut,
+        }),
+      ),
+      "22023",
+      cls,
+    );
+  }
+  // An unknown class name.
+  assert.equal(
+    stateOf(() =>
+      Environment.builder().registerType({
+        name: "w",
+        componentId: "test/w",
+        class: "int128" as "int64",
+        input: decimalIn,
+        output: decimalOut,
+      }),
+    ),
+    "22023",
+  );
+  // A GiST opclass on an integer-class type is a follow-on.
+  const b = Environment.builder().registerType({
+    name: "num",
+    componentId: "test/num",
+    class: "int16",
+    input: decimalIn,
+    output: decimalOut,
+  });
+  const op: HostGistOpclassSpec = {
+    name: "num_ops",
+    leafKey: (x) => x,
+    union: (x) => x,
+    consistent: () => true,
+  };
+  assert.equal(
+    stateOf(() => b.registerGistOpclass("num", op)),
+    "0A000",
+  );
+  // Values the class cannot hold.
+  b.registerType({
+    name: "n16",
+    componentId: "test/n16",
+    class: "int16",
+    input: decimalIn,
+    output: decimalOut,
+  });
+  const db = createMemoryDatabase({ environment: b.build() });
+  try {
+    db.execute("CREATE TABLE t (v n16)");
+    for (const [v, want] of [
+      [hostIntValue("n16", 40000n), "22003"],
+      [hostValue("n16", new Uint8Array([1, 2])), "22000"],
+    ] as const)
+      assert.equal(
+        stateOf(() => db.execute("INSERT INTO t VALUES ($1)", [v])),
+        want,
+      );
+    db.execute("INSERT INTO t VALUES ($1)", [hostIntValue("n16", -32768n)]);
+    const rows = [...db.query("SELECT v FROM t")];
+    assert.equal(rows.length, 1);
+    const v = rows[0]![0]!;
+    assert.ok(v.kind === "host" && v.body === undefined && v.int === -32768n, String(v.kind));
+  } finally {
+    db.close();
+  }
+});
+
+// An integer-class host column takes its built-in's fast paths (layout-classes.md §3): the integer
+// GROUP BY lane (columnar over a reopened file's packed leaves, its keys read in place and re-wrapped
+// as host values, past 2^53 included) and the array-containment span atom. Results and cost match the
+// same query over the built-in column.
+test("integer-class host columns ride the built-in lanes", () => {
+  const path = join(scratch, "lanes.jed");
+  let db = createDatabase(path, { skipFsync: true, environment: layoutsEnv() });
+  db.execute(
+    "CREATE TABLE g (id i32 PRIMARY KEY, a ord16, b i16, c ord64, d i64, xs ord64[], ys i64[])",
+  );
+  db.execute(
+    "INSERT INTO g SELECT i, " +
+      "CASE WHEN i % 11 = 0 THEN NULL ELSE ord16(i % 7 - 3) END, CASE WHEN i % 11 = 0 THEN NULL ELSE (i % 7 - 3)::i16 END, " +
+      "CASE WHEN i % 13 = 0 THEN NULL ELSE ord64((i % 5 - 2) * 4611686018427387903) END, " +
+      "CASE WHEN i % 13 = 0 THEN NULL ELSE (i % 5 - 2) * 4611686018427387903 END, " +
+      "ARRAY[ord64(i % 4), ord64(i % 3)], ARRAY[(i % 4)::i64, (i % 3)::i64] " +
+      "FROM generate_series(1, 3000) AS s(i)",
+  );
+  db.close();
+  db = openDatabase(path, { skipFsync: true, environment: layoutsEnv() });
+  try {
+    const unhash = (s: string): string => s.replace(/(^|\||; )#/g, "$1");
+    for (const [host, base] of [
+      [
+        "SELECT a, count(*), min(id) FROM g GROUP BY a ORDER BY a",
+        "SELECT b, count(*), min(id) FROM g GROUP BY b ORDER BY b",
+      ],
+      [
+        "SELECT c, count(*), min(id) FROM g WHERE id < 2000 GROUP BY c ORDER BY c",
+        "SELECT d, count(*), min(id) FROM g WHERE id < 2000 GROUP BY d ORDER BY d",
+      ],
+      [
+        "SELECT count(*), min(id) FROM g WHERE xs @> '{#2}'",
+        "SELECT count(*), min(id) FROM g WHERE ys @> '{2}'",
+      ],
+      [
+        "SELECT count(*) FROM g WHERE xs && '{#3,#9}'",
+        "SELECT count(*) FROM g WHERE ys && '{3,9}'",
+      ],
+    ] as const) {
+      assert.equal(unhash(run(db, host)), run(db, base), host);
+      assert.equal(run(db, `EXPLAIN ANALYZE ${host}`), run(db, `EXPLAIN ANALYZE ${base}`), host);
+    }
+    assert.equal(
+      run(db, "SELECT a FROM g WHERE a IS NOT NULL GROUP BY a ORDER BY a LIMIT 2"),
+      "#-3; #-2",
+    );
+  } finally {
+    db.close();
+  }
+});
+
+// A bytes(n) host type wider than 16 bytes as an elided primary key: keys sharing all but their
+// last 8 bytes, so a leaf's shared key prefix ends inside the key, and a nullable column of the type
+// (NULL fixed slots). Read back after a reopen, then rewritten in place (the leaf re-encodes records
+// it holds lazily). bytes(20) is impl/go's TestHostBytesWideKey; bytes(255) is the widest slot.
+for (const width of [20, 255]) {
+  test(`a wide bytes(${width}) host primary key`, () => {
+    const name = `w${width}`;
+    const env = () =>
+      Environment.builder()
+        .registerType({
+          name,
+          componentId: `test/${name}`,
+          class: `bytes(${width})`,
+          input: (s: string): Uint8Array => {
+            if (s.length !== width) {
+              throw new EngineError("invalid_text_representation", `need ${width} chars`);
+            }
+            return UTF8.encode(s);
+          },
+          output: (b: Uint8Array): string => UTF8_DECODE.decode(b),
+        })
+        .build();
+    const key = (i: number) => "sharedprefix".padEnd(width - 8, "x") + String(i).padStart(8, "0");
+    const value = (i: number) => "value-".padEnd(width - 14, "-") + String(i).padStart(14, "0");
+    const path = join(scratch, `${name}.jed`);
+    let db = createDatabase(path, { skipFsync: true, environment: env() });
+    db.execute(`CREATE TABLE t (k ${name} PRIMARY KEY, v ${name}, n i32)`);
+    for (let i = 0; i < 300; i++) {
+      const v = i % 3 === 0 ? "NULL" : `'${value(i)}'`;
+      db.execute(`INSERT INTO t VALUES ('${key(i)}', ${v}, ${i})`);
+    }
+    db.close();
+    db = openDatabase(path, { skipFsync: true, environment: env() });
+    try {
+      assert.equal(
+        run(db, `SELECT k, v, n FROM t WHERE k = '${key(7)}'`),
+        `${key(7)}|${value(7)}|7`,
+      );
+      assert.equal(
+        run(db, "SELECT count(*), count(v), min(k), max(v) FROM t"),
+        `300|200|${key(0)}|${value(299)}`,
+      );
+      db.execute("UPDATE t SET n = n + 1 WHERE n % 5 = 0");
+      assert.equal(run(db, "SELECT count(*) FROM t WHERE v IS NULL AND n % 5 = 1"), "40");
+    } finally {
+      db.close();
+    }
+  });
+}

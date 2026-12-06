@@ -194,3 +194,17 @@ impl ScalarType {
         self.layout().class == c
     }
 }
+
+/// The class a host type descriptor's class byte names, when a host may claim it
+/// (layout_classes.toml `code` and `host`; host-types.md §8).
+pub(crate) fn host_class_of_code(code: u8) -> Option<LayoutClass> {
+    LAYOUT_CLASSES
+        .iter()
+        .find(|c| c.host && c.code == code)
+        .map(|c| c.class)
+}
+
+/// A class's properties.
+pub(crate) fn class_info(c: LayoutClass) -> &'static LayoutClassInfo {
+    &LAYOUT_CLASSES[c as usize]
+}

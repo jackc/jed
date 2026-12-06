@@ -485,9 +485,10 @@ fn compile_atom<'a>(
                 }
                 // A host body is stored as a bytea's and its equality is byte identity
                 // (packed-leaf.md Track A4): the atom compares the body with the constant's body.
-                (ColType::Host(t), Value::Host(h)) if *t == h.ty => {
-                    let w = h.body.len();
-                    (false, h.body, w)
+                (ColType::Host(t), Value::Host(h)) if *t == h.ty && h.is_varbytes() => {
+                    let b = h.body().to_vec();
+                    let w = b.len();
+                    (false, b, w)
                 }
                 _ => return None,
             };
@@ -540,6 +541,12 @@ fn compile_atom<'a>(
                 ColType::Scalar(s) if s.is_integer() => {
                     (ElemCodec::Fixed(s.class_body_width()), *s)
                 }
+                // An integer-class host element is stored as the integer of its class
+                // (host-types.md §8), and its equality is the integer's.
+                ColType::Host(h) if h.is_int() => {
+                    let s = h.carrier();
+                    (ElemCodec::Fixed(s.class_body_width()), s)
+                }
                 _ => return None,
             };
             let (k, charge) = constant_operand(other, env)?;
@@ -557,6 +564,12 @@ fn compile_atom<'a>(
                     (ElemCodec::Text, Value::Text(t)) => t.len() <= u16::MAX as usize,
                     (ElemCodec::Bytea, Value::Bytea(b)) => b.len() <= u16::MAX as usize,
                     (ElemCodec::Fixed(_), Value::Int(n)) => scalar.in_range(*n),
+                    // An integer-class host element: its lane value, encoded as its class's integer.
+                    (ElemCodec::Fixed(_), Value::Host(h))
+                        if matches!(&**elem_ty, ColType::Host(_)) =>
+                    {
+                        h.as_int().is_some_and(|n| scalar.in_range(n))
+                    }
                     _ => false,
                 };
                 if !fits {

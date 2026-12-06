@@ -673,6 +673,8 @@ export class TableStore {
   // layout-classes.md §3's "Integer GROUP BY lane" row, a change of its own.
   columnIsInteger(ord: number): boolean {
     const ct = this.colTypes[ord];
+    // A host column of an integer class carries its class's integer scalar and takes this lane, its
+    // keys re-wrapped as values of the type (host-types.md §3).
     return ct !== undefined && ct.kind === "scalar" && isInteger(ct.scalar);
   }
 

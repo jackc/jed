@@ -662,7 +662,8 @@ export function* groupByIntKeySteps(
         kv = isPendingEval(r) ? yield* r : r;
       }
       let gi: number;
-      if (kv.kind === "int") {
+      // An integer-class host key rides the lane as its lane value (host-types.md §3).
+      if (kv.kind === "int" || (kv.kind === "host" && kv.body === undefined)) {
         const g = index.get(kv.int);
         if (g === undefined) {
           if (charge.active()) charge.reserve(meter, entryBytes([kv]));

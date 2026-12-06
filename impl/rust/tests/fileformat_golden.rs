@@ -3563,3 +3563,165 @@ fn host_inet_golden_read() {
     drop(db);
     let _ = std::fs::remove_file(&path);
 }
+
+/// host_layouts_table.jed's page size.
+const HOST_LAYOUTS_GOLDEN_PAGE_SIZE: u32 = 1024;
+
+/// The statements that build host_layouts_table.jed. Must match spec/fileformat/verify.rb's
+/// HOST_LAYOUTS_TABLE.
+const HOST_LAYOUTS_GOLDEN_SQL: &[&str] = &[
+    "CREATE TYPE pair AS (x ord32, y hex3)",
+    "CREATE DOMAIN pos AS ord32",
+    "CREATE TABLE t (id ord64 PRIMARY KEY, a ord16, b ord32, c hex3, d hex8, e hex16, xs ord64[], ys hex3[], p pair, g pos)",
+    "INSERT INTO t VALUES \
+     ('#1', '#10', '#100', '000001', '0000000000000001', '00000000000000000000000000000001', '{#1,#2}', '{010203}', ROW('#7', 'aabbcc'), '#3'), \
+     ('#2', '#20', '#200', '000002', '0000000000000002', '00000000000000000000000000000002', NULL, NULL, NULL, NULL), \
+     ('#3', '#30', '#300', '000003', '0000000000000003', '00000000000000000000000000000003', '{}', '{}', NULL, '#-1'), \
+     ('#-4', NULL, NULL, NULL, NULL, NULL, '{NULL}', '{NULL,ffffff}', ROW(NULL, NULL), NULL), \
+     ('#5', '#-50', '#-500', 'ffffff', 'ffffffffffffffff', 'ffffffffffffffffffffffffffffffff', '{#5,#-6}', '{aabbcc,ddeeff}', ROW('#-1', '000000'), '#50'), \
+     ('#6', '#32767', '#2147483647', '800000', '8000000000000000', '80000000000000000000000000000000', '{#9223372036854775807}', '{800000}', NULL, '#-2147483648'), \
+     ('#7', '#-32768', '#-2147483648', '7fffff', '7fffffffffffffff', '7fffffffffffffffffffffffffffffff', '{#-9223372036854775808}', NULL, NULL, '#0'), \
+     ('#8', '#0', '#0', '000000', '0000000000000000', '00000000000000000000000000000000', '{#0,#0,#0}', '{000000}', ROW('#0', '000001'), '#1')",
+    "CREATE UNIQUE INDEX t_c ON t (c)",
+    "CREATE INDEX t_d ON t (d)",
+    "CREATE INDEX t_e ON t USING gist (e)",
+    "CREATE TABLE k (k hex3 PRIMARY KEY, v ord16)",
+    "INSERT INTO k VALUES ('0a0000', '#1'), ('000a00', '#2'), ('00000a', '#3')",
+];
+
+/// An environment with the layouts example extension registered.
+fn layouts_env() -> jed::Environment {
+    jed::hostext::layouts::register(jed::Environment::builder())
+        .expect("register layouts")
+        .build()
+}
+
+/// host_layouts_table.jed (format v68, spec/design/host-types.md §8), built with the layouts example
+/// extension: integer- and bytes(n)-class host columns, keys, arrays, a composite field, a domain,
+/// B-tree and GiST indexes, and a bytes(3) primary key. Mirrors impl/go/host_layouts_golden_test.go.
+fn host_layouts_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: layouts_env(),
+        page_size: HOST_LAYOUTS_GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    for sql in HOST_LAYOUTS_GOLDEN_SQL {
+        run(&mut db, sql);
+    }
+    db
+}
+
+/// The Rust core writes host_layouts_table.jed byte-identically.
+#[test]
+fn host_layouts_golden_write() {
+    let image = host_layouts_table_db()
+        .to_image(HOST_LAYOUTS_GOLDEN_PAGE_SIZE, 1)
+        .unwrap();
+    let want = fixture("host_layouts_table.jed");
+    assert!(
+        image == want,
+        "host_layouts_table.jed: Rust's image differs from the golden ({} vs {} bytes)",
+        image.len(),
+        want.len()
+    );
+}
+
+/// The golden opens with the extension, reads back its rows through its keys and indexes, and checks
+/// clean at every level; without the extension the file opens but a column of an unregistered type
+/// is XX002.
+#[test]
+fn host_layouts_golden_read() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("host_layouts_golden_{}.jed", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, fixture("host_layouts_table.jed")).unwrap();
+    let db = Database::open_with_options(
+        &path,
+        jed::OpenOptions {
+            environment: layouts_env(),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("open: {}", e.message));
+    let mut s = db.session(SessionOptions::default());
+    for (sql, want) in [
+        (
+            "SELECT id, a, b, c, d, e FROM t WHERE id = '#5'",
+            "#5|#-50|#-500|ffffff|ffffffffffffffff|ffffffffffffffffffffffffffffffff",
+        ),
+        (
+            "SELECT id, xs, ys, p, g FROM t ORDER BY id",
+            "#-4|{NULL}|{NULL,ffffff}|(,)|NULL; #1|{#1,#2}|{010203}|(#7,aabbcc)|#3; #2|NULL|NULL|NULL|NULL; #3|{}|{}|NULL|#-1; #5|{#5,#-6}|{aabbcc,ddeeff}|(#-1,000000)|#50; #6|{#9223372036854775807}|{800000}|NULL|#-2147483648; #7|{#-9223372036854775808}|NULL|NULL|#0; #8|{#0,#0,#0}|{000000}|(#0,000001)|#1",
+        ),
+        ("SELECT id FROM t WHERE c = '7fffff'", "#7"),
+        (
+            "SELECT id FROM t WHERE d > '7000000000000000' ORDER BY d",
+            "#7; #6; #5",
+        ),
+        (
+            "SELECT id FROM t WHERE e = '00000000000000000000000000000002'",
+            "#2",
+        ),
+        (
+            "SELECT k, v FROM k ORDER BY k",
+            "00000a|#3; 000a00|#2; 0a0000|#1",
+        ),
+    ] {
+        let rows = match s
+            .query_outcome(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        {
+            jed::Outcome::Query { rows, .. } => rows,
+            jed::Outcome::Statement { .. } => panic!("{sql}: expected rows"),
+        };
+        let got = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|v| match v {
+                        Value::Null => "NULL".to_string(),
+                        v => v.render(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(got, want, "{sql}");
+    }
+    for level in [jed::IntegrityLevel::Quick, jed::IntegrityLevel::Full] {
+        let report = db
+            .integrity_check(
+                "main",
+                &jed::IntegrityCheckOptions {
+                    level,
+                    max_findings: 0,
+                    constraints: level == jed::IntegrityLevel::Full,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            report.ok() && report.skipped.is_empty(),
+            "{level:?}: {:#?} skipped {:#?}",
+            report.findings,
+            report.skipped
+        );
+    }
+    drop(s);
+    drop(db);
+
+    // Without the extension the database opens; a column of an unregistered type is XX002.
+    let db = Database::open_with_options(&path, jed::OpenOptions::default())
+        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message));
+    let mut s = db.session(SessionOptions::default());
+    match s.query_outcome("SELECT id FROM t", &[]) {
+        Ok(_) => panic!("SELECT over an unregistered host type succeeded, want XX002"),
+        Err(e) => assert_eq!(e.code(), "XX002", "{}", e.message),
+    }
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}

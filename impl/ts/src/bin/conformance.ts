@@ -22,6 +22,7 @@ import type { PageTransform } from "../pager.ts";
 import { OwnerActor } from "./conformance_service.ts";
 import type { EnvironmentBuilder } from "../environment.ts";
 import { registerInet } from "../hostext/inet.ts";
+import { registerLayouts } from "../hostext/layouts.ts";
 import { DEFAULT_WORK_MEM } from "../spill.ts";
 import { resolveZone } from "../timezone.ts";
 import {
@@ -168,6 +169,7 @@ function fileEnvironment(text: string): Environment {
 // The example host extensions a corpus file can load (host-types.md §11).
 const HOST_EXTENSIONS = new Map<string, (b: EnvironmentBuilder) => unknown>([
   ["inet", registerInet],
+  ["layouts", registerLayouts],
 ]);
 
 // parseLoadExtensionDirective parses a `# load-extension: <name>` line. Returns the name, or null if

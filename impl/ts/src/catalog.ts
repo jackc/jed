@@ -619,9 +619,10 @@ export type ColType =
   // offset keyAt − 1, and a leaf stores no region for it. Set only on a table store's column types
   // (format.ts markKeyColumns); it is a fact about where the value is stored, not part of the type.
   //
-  // `host`, when set, says this is a HOST type (spec/design/host-types.md §8): `scalar` is "bytea" —
-  // the codec, leaf regions, keys and statistics treat the body as a bytea — and the decode entry
-  // points wrap each body in a host value of this entry.
+  // `host`, when set, says this is a HOST type (spec/design/host-types.md §8): `scalar` is its class's
+  // carrier (hostColType) — the codec, leaf regions, keys and statistics treat the value as that
+  // built-in type's, a bytes(n) column taking n from the entry — and the decode entry points wrap each
+  // value in a host value of this entry.
   | {
       kind: "scalar";
       scalar: ScalarType;
@@ -646,15 +647,21 @@ export type ColType =
   // `ALTER TYPE … ADD VALUE` changes it.
   | { kind: "enum"; t: EnumType };
 
-// hostColType is a host type's storage type: a bytea for every byte rule (host-types.md §8), with the
-// entry the codec wraps decoded bodies in.
+// hostColType is a host type's storage type: its class's carrier scalar for every byte rule
+// (host-types.md §8) — i16/i32/i64, uuid for bytes(n) (its width read from the entry wherever a width
+// is taken, hostBytesWidth), bytea for varbytes — with the entry the codec wraps decoded values in.
 export function hostColType(e: HostTypeEntry): ColType {
-  return { kind: "scalar", scalar: "bytea", fixedDec: undefined, host: e };
+  return { kind: "scalar", scalar: e.carrier, fixedDec: undefined, host: e };
 }
 
 // colTypeHost is the host entry of a host ColType, else null.
 export function colTypeHost(ct: ColType): HostTypeEntry | null {
   return ct.kind === "scalar" ? (ct.host ?? null) : null;
+}
+
+// hostBytesWidth is a bytes(n) host column's n, 0 for every other column type.
+export function hostBytesWidth(ct: ColType): number {
+  return ct.kind === "scalar" && ct.host !== undefined ? ct.host.bytesWidth() : 0;
 }
 
 // EnumMap is the database's enum types by exact name (spec/design/enum.md).
@@ -782,7 +789,8 @@ export function resolveColType(
   if (ty.kind === "scalar") return { kind: "scalar", scalar: ty.scalar, fixedDec: undefined };
   if (ty.kind === "host") {
     const e =
-      ty.entry ?? placeholderEntry(ty.name, ty.componentId, ty.version, "it is not registered");
+      ty.entry ??
+      placeholderEntry(ty.name, ty.componentId, ty.version, "it is not registered", ty.layout);
     return hostColType(e);
   }
   if (ty.kind === "array") return { kind: "array", elem: resolveColType(ty.elem, types, enums) };

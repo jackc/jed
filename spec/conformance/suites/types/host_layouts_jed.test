@@ -596,3 +596,54 @@ SELECT p FROM ck ORDER BY p
 ----
 (#-1,ffffff)
 (#2,000001)
+
+# ---- histogram interpolation ----------------------------------------------------------------------
+
+# An integer-class host column interpolates within a histogram bucket as its built-in does
+# (statistics.md §6.2): the same estimate for the same distribution (a step-only estimate would be
+# 2040 rows here).
+statement ok
+CREATE TABLE sh (id i32 PRIMARY KEY, v ord32)
+
+statement ok
+INSERT INTO sh SELECT i, ord32(i * 10) FROM generate_series(1, 4000) AS s(i)
+
+statement ok
+CREATE TABLE sb (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO sb SELECT i, i * 10 FROM generate_series(1, 4000) AS s(i)
+
+statement ok
+ANALYZE sh
+
+statement ok
+ANALYZE sb
+
+query ITTII nosort
+EXPLAIN SELECT id FROM sh WHERE v < '#20015'
+----
+0
+Filter
+conjuncts=1
+2002
+10006
+1
+Scan sh
+Full scan; touched=2
+4000
+4004
+
+query ITTII nosort
+EXPLAIN SELECT id FROM sb WHERE v < 20015
+----
+0
+Filter
+conjuncts=1
+2002
+10006
+1
+Scan sb
+Full scan; touched=2
+4000
+4004

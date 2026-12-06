@@ -551,8 +551,9 @@ impl Type {
                  this point (spec/design/enum.md)",
                 r.name
             ),
-            // A host type is a bytea for every byte rule (spec/design/host-types.md §8).
-            Type::Host(_) => ScalarType::Bytea,
+            // A host type takes every byte rule of its class's carrier scalar
+            // (spec/design/host-types.md §8).
+            Type::Host(h) => h.layout.carrier(),
         }
     }
 
@@ -570,13 +571,25 @@ impl Type {
     }
 
     /// The scalar key form a bound detector seeks the type by (indexes.md §5.1): the type's own
-    /// scalar, or bytea for a host type, whose key is its body's bytea key (host-types.md §8).
+    /// scalar, or a host type's class key scalar (host-types.md §8).
     /// `None` for a type no bound seeks (composite, array, range, record, enum). A host key never
     /// meets a bytea operand: a comparison pairs a host type only with itself (host-types.md §3).
     pub(crate) fn key_scalar(&self) -> Option<ScalarType> {
         match self {
-            Type::Host(_) => Some(ScalarType::Bytea),
+            Type::Host(h) => Some(h.layout.key_scalar()),
             _ => self.as_scalar(),
+        }
+    }
+
+    /// The type's constant key width for the planner's fixed-width key paths (the table-key peel,
+    /// the foreign-key reverse tail, the adjacency merge, the estimator's key width, top-k
+    /// admission): a scalar's [`ScalarType::width_bytes`] (the interval class excepted), a host
+    /// type's class key width (host-types.md §8). 0 for every other type.
+    pub(crate) fn peel_width(&self) -> usize {
+        match self {
+            Type::Scalar(s) => s.peel_width(),
+            Type::Host(h) => h.layout.key_width(),
+            _ => 0,
         }
     }
 

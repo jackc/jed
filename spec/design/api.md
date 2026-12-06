@@ -1698,6 +1698,11 @@ class per type (`RegisterGistOpclass`), and the value API gains a host kind (`Va
 `Value::Host` / `{ kind: "host" }`). The contract, per-core names and errors are in
 [host-types.md](host-types.md); each core ships PostgreSQL's `inet`/`cidr` as an example extension
 built only on that surface (Go `hostext/inet`, Rust `jed::hostext::inet`, TS `hostext/inet`).
+A type may claim a layout class other than `varbytes` ([host-types.md §2.1](host-types.md)): Go
+`NewHostIntType` / `NewHostBytesType`, Rust `HostType::new_int` / `HostType::new_bytes`, TS the
+registration's `class` field; an integer-class value is built and read as an integer (Go
+`IntValue` / `HostIntValue` / `HostInt`, Rust `int_value` / `Value::host_int` / `as_host_int`, TS
+`hostIntValue` / `.int`).
 
 ### Scalar allocation setting
 

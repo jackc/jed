@@ -753,9 +753,11 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 		}
 		width = t.width
 	}
-	b.types = append(b.types, &hostTypeEntry{name: t.name, componentID: t.componentID, version: t.version,
+	b.types = append(b.types, &hostTypeEntry{
+		name: t.name, componentID: t.componentID, version: t.version,
 		input: t.input, output: t.output, intInput: t.intInput, intOutput: t.intOutput,
-		classCode: layoutClasses[t.class].code, width: uint8(width)})
+		classCode: layoutClasses[t.class].code, width: uint8(width),
+	})
 	return nil
 }
 

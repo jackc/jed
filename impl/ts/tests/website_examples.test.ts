@@ -70,6 +70,7 @@ const cases: Record<string, Example> = {
   },
   "host-functions": { output: ["host functions verified"] },
   "host-types": { output: ["host types verified"] },
+  "host-type-classes": { output: ["host type classes verified"] },
 };
 
 test("every website TypeScript example has an execution fixture", () => {
@@ -103,7 +104,7 @@ for (const [topic, example] of Object.entries(cases)) {
         }
       }
 
-      // The host-function and host-type tabs export worker-local registration; they must be
+      // The host-function, host-type and host-type-class tabs export worker-local registration; they must be
       // loaded through extensionModule, not called in the application process.
       const launcher =
         topic === "host-types"
@@ -123,8 +124,28 @@ try {
   await db.close();
 }
 `
-          : topic === "host-functions"
+          : topic === "host-type-classes"
             ? `import assert from "node:assert/strict";
+import { createMemoryDatabase, hostIntValue, render } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.execute("CREATE TABLE price (sku text PRIMARY KEY, amount cents NOT NULL)");
+  await db.execute("CREATE INDEX price_amount ON price (amount)");
+  await db.execute("INSERT INTO price VALUES ('tea', '$4.50'), ('cake', '$12.00'), ('jam', $1)", [hostIntValue("cents", 375n)]);
+  const rows = await db.query("SELECT sku, amount FROM price WHERE amount < '$10.00' ORDER BY amount");
+  const got = [];
+  for await (const [sku, amount] of rows) {
+    const n = amount.kind === "host" ? amount.int : undefined;
+    got.push(\`\${render(sku)} \${render(amount)} (\${n})\`);
+  }
+  assert.deepEqual(got, ["jam $3.75 (375)", "tea $4.50 (450)"]);
+  console.log("host type classes verified");
+} finally {
+  await db.close();
+}
+`
+            : topic === "host-functions"
+              ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -135,7 +156,7 @@ try {
   await db.close();
 }
 `
-            : 'await import("./example.ts");\n';
+              : 'await import("./example.ts");\n';
       writeFileSync(join(directory, "run.mjs"), launcher);
       // A leaked execution worker keeps the child alive and fails the timeout.
       const { stdout } = await run(process.execPath, ["run.mjs"], {

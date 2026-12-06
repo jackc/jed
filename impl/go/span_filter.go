@@ -594,6 +594,9 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 				fits = len(v.str()) <= 0xFFFF
 			case es.IsInteger() && v.kind == ValInt:
 				fits = es.InRange(v.num)
+			case es.IsInteger() && t.Elem.Host != nil && v.kind == ValHost && v.hostIsInt():
+				// An integer-class host element: its lane value, encoded as its class's integer.
+				fits = es.InRange(v.num)
 			}
 			if !fits {
 				return nil

@@ -288,8 +288,10 @@ func TestHostTypeClassRegistration(t *testing.T) {
 	if err := b.RegisterType(jed.NewHostIntType("num", "test/num", jed.HostInt16, in, out)); err != nil {
 		t.Fatal(err)
 	}
-	op := &jed.HostGistOpclass{Name: "num_ops", LeafKey: func(b []byte) []byte { return b },
-		Union: func(a, b []byte) []byte { return a }, Consistent: func([]byte, string, jed.Value) bool { return true }}
+	op := &jed.HostGistOpclass{
+		Name: "num_ops", LeafKey: func(b []byte) []byte { return b },
+		Union: func(a, b []byte) []byte { return a }, Consistent: func([]byte, string, jed.Value) bool { return true },
+	}
 	if err := b.RegisterGistOpclass("num", op); state(err) != "0A000" {
 		t.Errorf("RegisterGistOpclass on int16: %v, want 0A000", err)
 	}
@@ -327,5 +329,71 @@ func TestHostTypeClassRegistration(t *testing.T) {
 	}
 	if n, ok := rows.Row()[0].HostInt(); !ok || n != -32768 {
 		t.Fatalf("HostInt = %d, %v", n, ok)
+	}
+}
+
+// TestHostBytesWideKey: a bytes(n) type wider than any built-in fixed slot (n = 20, and the widest,
+// 255) as an elided primary key whose leaves share a key prefix the key straddles, beside a nullable
+// column of the same type, through a file that is reopened (lazy leaves) and rewritten.
+func TestHostBytesWideKey(t *testing.T) {
+	for _, n := range []int{20, 255} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) { testHostBytesWideKey(t, n) })
+	}
+}
+
+func testHostBytesWideKey(t *testing.T, n int) {
+	in := func(s string) ([]byte, error) {
+		if len(s) != n {
+			return nil, &jed.EngineError{State: jed.InvalidTextRepresentation, Message: "wrong width"}
+		}
+		return []byte(s), nil
+	}
+	name := fmt.Sprintf("w%d", n)
+	ty := jed.NewHostBytesType(name, "test/"+name, n, in, func(b []byte) string { return string(b) })
+	env := func() *jed.Environment {
+		b := jed.NewEnvironmentBuilder()
+		if err := b.RegisterType(ty); err != nil {
+			t.Fatal(err)
+		}
+		return b.Build()
+	}
+	// Keys share all but their last 8 bytes, so a leaf's shared prefix ends inside the key.
+	key := func(i int) string { return "sharedprefix" + strings.Repeat("_", n-20) + fmt.Sprintf("%08d", i) }
+	value := func(i int) string { return "value-" + fmt.Sprintf("%0*d", n-6, i) }
+	path := filepath.Join(t.TempDir(), "w.jed")
+	db, err := jed.Create(path, jed.CreateOptions{Open: jed.OpenOptions{Environment: env()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(context.Background(), fmt.Sprintf("CREATE TABLE t (k %s PRIMARY KEY, v %s, n i32)", name, name)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 300 {
+		v := "NULL"
+		if i%3 != 0 {
+			v = "'" + value(i) + "'"
+		}
+		if _, err := db.Exec(context.Background(), fmt.Sprintf("INSERT INTO t VALUES ('%s', %s, %d)", key(i), v, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	db, err = jed.Open(path, jed.OpenOptions{Environment: env()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if got, want := queryJoined(t, db, "SELECT k, v, n FROM t WHERE k = '"+key(7)+"'"), key(7)+"|"+value(7)+"|7"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got, want := queryJoined(t, db, "SELECT count(*), count(v), min(k), max(v) FROM t"), "300|200|"+key(0)+"|"+value(299); got != want {
+		t.Fatalf("aggregate: %q, want %q", got, want)
+	}
+	// Rewrite rows in place (the leaf re-encodes records it holds lazily).
+	if _, err := db.Exec(context.Background(), "UPDATE t SET n = n + 1 WHERE n % 5 = 0"); err != nil {
+		t.Fatal(err)
+	}
+	if got := queryJoined(t, db, "SELECT count(*) FROM t WHERE v IS NULL AND n % 5 = 1"); got != "40" {
+		t.Fatalf("after update: %q", got)
 	}
 }

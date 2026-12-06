@@ -1,6 +1,6 @@
 //! The host-type registration surface and the host-value seams the corpus cannot reach
 //! (spec/design/host-types.md §2–§9, CLAUDE.md §7): registration errors, parameter binding, the
-//! checked kernel result, the version-mismatch verdict, the GiST bound size limit, and the reopen
+//! checked kernel result, the version- and layout-mismatch verdicts, the class-specific checks, the GiST bound size limit, and the reopen
 //! verdict with and without the inet example extension. Mirrors impl/go/host_type_api_test.go and
 //! impl/go/hostext/inet/reopen_test.go.
 
@@ -11,8 +11,8 @@ use jed::integrity_kinds as kinds;
 use jed::value::Value;
 use jed::{
     AttachSource, CastContext, CreateOptions, Database, EngineError, Environment, HostFunction,
-    HostGistOpclass, HostGistOperator, HostType, IntegrityCheckOptions, MemoryOptions, OpenOptions,
-    Outcome, SessionOptions, SqlState,
+    HostGistOpclass, HostGistOperator, HostIntClass, HostType, IntegrityCheckOptions,
+    MemoryOptions, OpenOptions, Outcome, SessionOptions, SqlState,
 };
 
 /// A process-unique path under Cargo's per-test temp dir, cleared of any earlier run.
@@ -500,4 +500,233 @@ fn reopen_virtual_host_column() {
     ] {
         assert_eq!(run(&db, sql), want, "{sql}");
     }
+}
+
+/// `num` is a toy integer-class host type: its text is the decimal integer.
+fn num_type(name: &str, class: HostIntClass) -> HostType {
+    HostType::new_int(
+        name,
+        &format!("test/{name}"),
+        class,
+        |s: &str| {
+            s.parse::<i64>()
+                .map_err(|_| EngineError::new(SqlState::InvalidTextRepresentation, "bad num"))
+        },
+        |v: i64| v.to_string(),
+    )
+}
+
+/// A file reopened with the same identity but another layout class is XX002 for the column, naming
+/// both layouts (host-types.md §9); the file still opens.
+#[test]
+fn host_type_layout_mismatch() {
+    let path = tmp("layout.jed");
+    let env = |class: HostIntClass| -> Environment {
+        Environment::builder()
+            .register_type(num_type("num", class))
+            .unwrap()
+            .build()
+    };
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                environment: env(HostIntClass::Int32),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id i32 PRIMARY KEY, v num)",
+        "INSERT INTO t VALUES (1, '7')",
+    ] {
+        assert_eq!(run(&db, sql), "", "{sql}");
+    }
+    db.close().unwrap();
+    let db = open(&path, env(HostIntClass::Int64));
+    let got = run(&db, "SELECT v FROM t");
+    assert!(
+        got.starts_with("ERROR XX002: ")
+            && got.contains("written with layout int32, but layout int64 is registered"),
+        "got {got}"
+    );
+    // The table's other columns stay readable.
+    assert_eq!(run(&db, "SELECT id FROM t"), "1");
+    db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The class-specific registration errors and value checks (host-types.md §2.1, §7).
+#[test]
+fn host_type_class_registration() {
+    for n in [0, 256] {
+        let ty = HostType::new_bytes(
+            "w",
+            "test/w",
+            n,
+            |s: &str| Ok(s.as_bytes().to_vec()),
+            |b: &[u8]| String::from_utf8_lossy(b).into_owned(),
+        );
+        assert_eq!(
+            state_of(Environment::builder().register_type(ty)),
+            "22023",
+            "bytes({n})"
+        );
+    }
+    // A GiST opclass on an integer-class type is a follow-on.
+    let b = Environment::builder()
+        .register_type(num_type("num", HostIntClass::Int16))
+        .unwrap();
+    let op = HostGistOpclass {
+        name: "num_ops".to_string(),
+        operators: Vec::new(),
+        leaf_key: Some(Arc::new(|b: &[u8]| b.to_vec())),
+        union: Some(Arc::new(|a: &[u8], _: &[u8]| a.to_vec())),
+        consistent: Some(Arc::new(|_: &[u8], _: &str, _: &Value| true)),
+    };
+    assert_eq!(
+        state_of(b.clone().register_gist_opclass("num", op)),
+        "0A000",
+        "register_gist_opclass on int16"
+    );
+    // Values the class cannot hold.
+    let ty = num_type("n16", HostIntClass::Int16);
+    let h = ty.handle();
+    let db = Database::create_memory(MemoryOptions {
+        environment: b.register_type(ty).unwrap().build(),
+        page_size: 256,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(run(&db, "CREATE TABLE t (v n16)"), "");
+    for (v, want) in [
+        (h.int_value(40000), "22003"),
+        (Value::host("n16", vec![1, 2]), "22000"),
+    ] {
+        assert_eq!(
+            exec_state(&db, "INSERT INTO t VALUES ($1)", std::slice::from_ref(&v)),
+            want,
+            "bind {v:?}"
+        );
+    }
+    assert_eq!(
+        exec_state(&db, "INSERT INTO t VALUES ($1)", &[h.int_value(-32768)]),
+        ""
+    );
+    let mut s = db.session(SessionOptions::default());
+    let rows = match s.query_outcome("SELECT v FROM t", &[]).unwrap() {
+        Outcome::Query { rows, .. } => rows,
+        Outcome::Statement { .. } => panic!("expected rows"),
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_host_int(), Some(-32768));
+    assert_eq!(rows[0][0].host_body(), None);
+}
+
+/// The integer host form adds no size (spec/design/host-types.md §2.1): a host value stays the
+/// type handle plus one body slot, which holds either the byte body or the `i64` (the `Vec`'s
+/// capacity niche tags the two), so `Value` keeps its size.
+#[test]
+fn host_int_value_does_not_grow_value() {
+    assert_eq!(
+        std::mem::size_of::<jed::host_type::HostValue>(),
+        std::mem::size_of::<(Arc<()>, Vec<u8>)>()
+    );
+    assert_eq!(std::mem::size_of::<Value>(), VALUE_SIZE);
+}
+
+/// `size_of::<Value>()` before host integer classes landed (64-bit targets).
+#[cfg(target_pointer_width = "64")]
+const VALUE_SIZE: usize = 72;
+#[cfg(not(target_pointer_width = "64"))]
+const VALUE_SIZE: usize = std::mem::size_of::<Value>();
+
+/// A `bytes(n)` type wider than any built-in fixed slot (n = 20, and the widest, 255) as an elided
+/// primary key whose leaves share a key prefix the key straddles, beside a nullable column of the
+/// same type, through a file that is reopened (lazy leaves) and rewritten. Mirrors impl/go
+/// TestHostBytesWideKey.
+#[test]
+fn host_bytes_wide_key() {
+    for n in [20, 255] {
+        host_bytes_wide_key_at(n);
+    }
+}
+
+fn host_bytes_wide_key_at(n: usize) {
+    let name = format!("w{n}");
+    let ty = || {
+        HostType::new_bytes(
+            &name,
+            &format!("test/{name}"),
+            n,
+            move |s: &str| {
+                if s.len() != n {
+                    return Err(EngineError::new(
+                        SqlState::InvalidTextRepresentation,
+                        "wrong width",
+                    ));
+                }
+                Ok(s.as_bytes().to_vec())
+            },
+            |b: &[u8]| String::from_utf8_lossy(b).into_owned(),
+        )
+    };
+    let env = || Environment::builder().register_type(ty()).unwrap().build();
+    // Keys share all but their last 8 bytes, so a leaf's shared prefix ends inside the key.
+    let key = |i: usize| format!("sharedprefix{}{i:08}", "_".repeat(n - 20));
+    let value = |i: usize| format!("value-{i:0w$}", w = n - 6);
+    let path = tmp(&format!("wide_key_{n}.jed"));
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                environment: env(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        run(
+            &db,
+            &format!("CREATE TABLE t (k {name} PRIMARY KEY, v {name}, n i32)")
+        ),
+        ""
+    );
+    for i in 0..300 {
+        let v = if i % 3 == 0 {
+            "NULL".to_string()
+        } else {
+            format!("'{}'", value(i))
+        };
+        let sql = format!("INSERT INTO t VALUES ('{}', {v}, {i})", key(i));
+        assert_eq!(run(&db, &sql), "", "{sql}");
+    }
+    db.close().unwrap();
+    let db = open(&path, env());
+    assert_eq!(
+        run(
+            &db,
+            &format!("SELECT k, v, n FROM t WHERE k = '{}'", key(7))
+        ),
+        format!("{}|{}|7", key(7), value(7)),
+        "bytes({n})"
+    );
+    assert_eq!(
+        run(&db, "SELECT count(*), count(v), min(k), max(v) FROM t"),
+        format!("300|200|{}|{}", key(0), value(299)),
+        "bytes({n})"
+    );
+    // Rewrite rows in place (the leaf re-encodes records it holds lazily).
+    assert_eq!(run(&db, "UPDATE t SET n = n + 1 WHERE n % 5 = 0"), "");
+    assert_eq!(
+        run(&db, "SELECT count(*) FROM t WHERE v IS NULL AND n % 5 = 1"),
+        "40",
+        "bytes({n})"
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
 }

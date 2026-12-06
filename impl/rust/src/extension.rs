@@ -749,7 +749,9 @@ impl ExtensionRegistry {
                 if h.ty.name != e.name {
                     return Err(result_type_error(hf));
                 }
-                Ok(crate::host_type::host_value_of(e, h.body))
+                // Bind it to the declared type, checking what its class can hold (host-types.md
+                // §2.1).
+                crate::host_type::bind_host(Value::Host(h), e)
             }
             (out, _) => {
                 if !value_matches_result(&out, &hf.result) {
@@ -757,6 +759,19 @@ impl ExtensionRegistry {
                 }
                 Ok(out)
             }
+        }
+    }
+
+    /// A signature type as a file records it: a host type's identity and layout as the type is
+    /// registered now — its GiST flag included, which a type gains after the functions over it are
+    /// registered (host-types.md §7, §8).
+    pub(crate) fn persisted_sig(&self, t: &SigType) -> SigType {
+        match t {
+            SigType::Host(h) => match self.hosts.host_type(&h.name) {
+                Some(e) => SigType::of_entry(e),
+                None => t.clone(),
+            },
+            SigType::Scalar(_) => t.clone(),
         }
     }
 
@@ -769,6 +784,7 @@ impl ExtensionRegistry {
                     &h.name,
                     &h.component_id,
                     h.version,
+                    h.layout,
                     "it is not registered",
                 ),
             }),

@@ -732,9 +732,15 @@ function compileSpanAtom(
           base,
         };
       }
-      if (t.host !== undefined && k.value.kind === "host" && k.value.type === t.host.name) {
-        // A host body is stored as a bytea's and its equality is byte identity (packed-leaf.md
-        // Track A4): the atom compares the body with the constant's body.
+      if (
+        t.host !== undefined &&
+        t.host.cls === "varbytes" &&
+        k.value.kind === "host" &&
+        k.value.body !== undefined &&
+        k.value.type === t.host.name
+      ) {
+        // A varbytes host body is stored as a bytea's and its equality is byte identity
+        // (packed-leaf.md Track A4): the atom compares the body with the constant's body.
         const bytes = k.value.body;
         return {
           expr: e,
@@ -786,6 +792,15 @@ function compileSpanAtom(
         if (isText(es) && v.kind === "text") fits = UTF8.encode(v.text).length <= 0xffff;
         else if (isBytea(es) && v.kind === "bytea") fits = v.bytes.length <= 0xffff;
         else if (isInteger(es) && v.kind === "int") fits = inRange(es, v.int);
+        // An integer-class host element is its lane value, encoded as the integer of its class
+        // (host-types.md §3).
+        else if (
+          isInteger(es) &&
+          t.elem.host !== undefined &&
+          v.kind === "host" &&
+          v.body === undefined
+        )
+          fits = inRange(es, v.int);
         else fits = false;
         if (!fits) return null;
         kElems.push(encodeValue(t.elem, v).subarray(1));

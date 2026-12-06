@@ -469,8 +469,8 @@ impl Engine {
     }
 
     fn estimate_hash_width(&self, sp: &SelectPlan, global: usize, ty: &Type) -> i64 {
-        match ty {
-            Type::Scalar(scalar) if scalar.is_fixed_width() => scalar.width_bytes() as i64,
+        match ty.peel_width() {
+            w if w > 0 => w as i64,
             _ => self
                 .estimate_column_statistics(sp, global)
                 .and_then(|(_, statistics)| statistics.average_width)
@@ -1667,8 +1667,8 @@ impl Engine {
             let width: i64 = hash
                 .keys
                 .iter()
-                .map(|key| match &key.ty {
-                    Type::Scalar(scalar) if scalar.is_fixed_width() => scalar.width_bytes() as i64,
+                .map(|key| match key.ty.peel_width() {
+                    w if w > 0 => w as i64,
                     _ => current_column_statistics(&rel, key.right, self)
                         .and_then(|statistics| statistics.average_width)
                         .unwrap_or(DEFAULT_VARIABLE_KEY_BYTES)

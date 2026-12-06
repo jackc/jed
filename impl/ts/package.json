@@ -9,6 +9,7 @@
     "./browser": "./src/browser/async.ts",
     "./browser/worker": "./src/browser/worker-runtime.ts",
     "./hostext/inet": "./src/hostext/inet.ts",
+    "./hostext/layouts": "./src/hostext/layouts.ts",
     "./internal": "./src/lib.ts"
   },
   "scripts": {

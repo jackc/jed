@@ -126,9 +126,13 @@ pub enum GistLeafComp<'a> {
 /// column, the scalar `=` opclass otherwise. The CREATE INDEX / EXCLUDE gate guarantees a supported
 /// column type, so a non-range column here is a fixed-width keyable scalar.
 pub fn opclass_for(ty: &Type) -> GistOpclass {
-    if let Type::Host(h) = ty {
-        // An unavailable host type keeps its bound codec (u16 len ‖ bytes) through a placeholder
-        // opclass with no routines (host-types.md §9).
+    if let Type::Host(h) = ty
+        && !h.gist_scalar()
+    {
+        // A host type with its own opclass, or of class varbytes, keeps the host bound codec
+        // (u16 len ‖ bytes); one of a constant-width class without one takes the scalar `=`
+        // opclass (host-types.md §4, §8). An unavailable host type keeps its bound codec through a
+        // placeholder opclass with no routines (host-types.md §9).
         let g = h.entry.as_ref().and_then(|e| e.gist.clone());
         return GistOpclass::Host(g.unwrap_or_else(crate::host_type::missing_host_gist));
     }

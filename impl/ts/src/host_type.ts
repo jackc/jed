@@ -1,14 +1,17 @@
 // Host types, host casts, host operators and host GiST opclasses (spec/design/host-types.md;
 // mirrors impl/go/host_type.go).
 //
-// A host type is a name plus a text input and a text output. Its value is a CANONICAL BODY — the
-// byte string the input produces — and equality and order are the body's bytes (host-types.md §1),
-// so the engine never calls host code to compare, hash or key a value. On disk the body is a bytea
-// for every byte rule (§8); only the type descriptor (code 25) is new. A host value carries its
-// type's name and, once the engine has bound it, its registered entry, so it renders itself through
-// the type's output.
+// A host type is a name, a layout class (host-types.md §2.1) and a text input and output. A value of
+// a bytes class (varbytes, the default, or bytes(n)) is a CANONICAL BODY — the byte string the input
+// produces; a value of an integer class (int16/int32/int64) is a bigint. Equality and order are the
+// class's (host-types.md §1), so the engine never calls host code to compare, hash or key a value. On
+// disk a host value takes every byte rule of the built-in type of its class (§8); only the type
+// descriptor (code 25) is new. A host value carries its type's name and, once the engine has bound
+// it, its registered entry, so it renders itself through the type's output.
 
+import { encodeInt, encodeTerminated } from "./encoding.ts";
 import { EngineError, engineError } from "./errors.ts";
+import { LAYOUT_CLASSES, type LayoutClass } from "./layout_gen.ts";
 import { ALL_SCALAR_TYPES, type ScalarType, scalarTypeFromName } from "./types.ts";
 import type { Value } from "./value.ts";
 
@@ -21,15 +24,81 @@ export type HostTypeInput = (text: string) => Uint8Array;
 // and cannot fail.
 export type HostTypeOutput = (body: Uint8Array) => string;
 
+// HostIntInput parses an integer-class host type's text form into its value (host-types.md §2.1); it
+// throws to fail, as HostTypeInput does. A value outside the class's range is SQLSTATE 22003. It must
+// be a pure function of text.
+export type HostIntInput = (text: string) => bigint;
+
+// HostIntOutput renders an integer-class host type's value as text. It must be a pure function of v.
+export type HostIntOutput = (v: bigint) => string;
+
 // HostTypeSpec is the registration a host passes to EnvironmentBuilder.registerType
 // (host-types.md §2). `version` defaults to 0; bump it when a change to the body format or its byte
-// order would make stored values or index entries wrong.
-export interface HostTypeSpec {
+// order would make stored values or index entries wrong. `class` is the type's layout class
+// (host-types.md §2.1): "varbytes" (the default) or "bytes(n)", 1 ≤ n ≤ 255, take a byte input and
+// output; "int16", "int32" and "int64" an integer (bigint) input and output.
+export type HostTypeSpec = HostBytesTypeSpec | HostIntTypeSpec;
+
+// HostBytesTypeSpec registers a type of a bytes class: varbytes or bytes(n).
+export interface HostBytesTypeSpec {
   name: string;
   componentId: string;
   version?: number;
+  class?: "varbytes" | `bytes(${number})`;
   input: HostTypeInput;
   output: HostTypeOutput;
+}
+
+// HostIntTypeSpec registers a type of an integer class.
+export interface HostIntTypeSpec {
+  name: string;
+  componentId: string;
+  version?: number;
+  class: "int16" | "int32" | "int64";
+  input: HostIntInput;
+  output: HostIntOutput;
+}
+
+// HOST_CLASS_OF_CODE maps a host descriptor's class byte to its class, for the classes a host may
+// claim (layout_classes.toml `code`, `host`; host-types.md §8). HOST_CLASS_CODE is the inverse.
+export const HOST_CLASS_OF_CODE = new Map<number, LayoutClass>();
+export const HOST_CLASS_CODE = new Map<LayoutClass, number>();
+for (const c of LAYOUT_CLASSES) {
+  if (c.host) {
+    HOST_CLASS_OF_CODE.set(c.code, c.name);
+    HOST_CLASS_CODE.set(c.name, c.code);
+  }
+}
+const VARBYTES_CODE = HOST_CLASS_CODE.get("varbytes")!;
+
+// HOST_FLAG_GIST is the descriptor flags bit 6: the type registers its own GiST opclass, so a GiST
+// index over it uses the host bound codec, not the scalar `=` opclass's (layout-classes.md §9,
+// host-types.md §8). Bits 0–5 are layout-classes.md §9's, for later steps, and read as XX001.
+export const HOST_FLAG_GIST = 0x40;
+
+// HostLayout is a host type's recorded layout: its class byte, its bytes(n) width (0 otherwise) and
+// whether it registers its own GiST opclass (the descriptor's flags bit 6).
+export type HostLayout = { classCode: number; width: number; gist: boolean };
+
+// layoutGistScalar reports whether the scalar `=` GiST opclass serves a column of a host type of this
+// recorded layout: the type registers no opclass of its own and its class has a constant key width
+// (int*, bytes(n); host-types.md §4, gist.md §6).
+export function layoutGistScalar(l: HostLayout): boolean {
+  if (l.gist) return false;
+  const c = HOST_CLASS_OF_CODE.get(l.classCode);
+  return c === "int16" || c === "int32" || c === "int64" || c === "bytes";
+}
+
+// VARBYTES_LAYOUT is the layout of a type registered with no class and no opclass.
+export const VARBYTES_LAYOUT: HostLayout = { classCode: 0, width: 0, gist: false };
+
+// hostLayoutName renders a recorded layout for a message: the class name, bytes(n) with its width,
+// and whether the type has its own GiST opclass.
+export function hostLayoutName(l: HostLayout): string {
+  const c = HOST_CLASS_OF_CODE.get(l.classCode) ?? "varbytes";
+  let name: string = c === "bytes" ? `bytes(${l.width})` : c;
+  if (l.gist) name += " with a GiST operator class";
+  return name;
 }
 
 // HostGistOperatorSpec is one operator a GiST opclass accelerates: a host operator registered with
@@ -75,7 +144,8 @@ export interface HostOperatorSpec {
 }
 
 // HostTypeEntry is a registered host type, or a placeholder for a persisted identity the environment
-// does not provide (`unavailable` non-empty, no input/output).
+// does not provide (`unavailable` non-empty, no input/output). A placeholder carries the layout its
+// descriptor records, so the bytes stay readable (host-types.md §8, §9).
 export class HostTypeEntry {
   readonly name: string;
   readonly componentId: string;
@@ -87,6 +157,20 @@ export class HostTypeEntry {
   gist: HostGistEntry | null;
   // The reason the type cannot be used ("" for a registered type).
   readonly unavailable: string;
+  // The layout class as its descriptor byte (host-types.md §8) and, for bytes(n), its width.
+  readonly classCode: number;
+  readonly width: number;
+  // A placeholder's recorded descriptor bit 6; a registered entry answers from gist (ownGist).
+  readonly gistFlag: boolean;
+  // An integer class's input and output (null for a bytes class or a placeholder).
+  readonly intInput: HostIntInput | null;
+  readonly intOutput: HostIntOutput | null;
+  // The class, whether it is an integer class, and the built-in scalar whose byte rules a column of
+  // this type takes (host-types.md §8): i16/i32/i64 for the integer classes, uuid for bytes(n) (its
+  // width read from the entry wherever a width is taken), bytea for varbytes.
+  readonly cls: LayoutClass;
+  readonly isInt: boolean;
+  readonly carrier: ScalarType;
 
   constructor(
     name: string,
@@ -96,6 +180,9 @@ export class HostTypeEntry {
     output: HostTypeOutput | null,
     gist: HostGistEntry | null,
     unavailable: string,
+    layout: HostLayout = VARBYTES_LAYOUT,
+    intInput: HostIntInput | null = null,
+    intOutput: HostIntOutput | null = null,
   ) {
     this.name = name;
     this.componentId = componentId;
@@ -104,6 +191,14 @@ export class HostTypeEntry {
     this.output = output;
     this.gist = gist;
     this.unavailable = unavailable;
+    this.classCode = layout.classCode;
+    this.width = layout.width;
+    this.gistFlag = layout.gist;
+    this.intInput = intInput;
+    this.intOutput = intOutput;
+    this.cls = HOST_CLASS_OF_CODE.get(layout.classCode) ?? "varbytes";
+    this.isInt = this.cls === "int16" || this.cls === "int32" || this.cls === "int64";
+    this.carrier = CARRIER[this.cls] ?? "bytea";
   }
 
   // clone copies the registration (the GiST opclass is re-pointed by the caller).
@@ -116,7 +211,76 @@ export class HostTypeEntry {
       this.output,
       this.gist,
       this.unavailable,
+      this.layout(),
+      this.intInput,
+      this.intOutput,
     );
+  }
+
+  // ownGist reports whether the type registers its own GiST opclass: the descriptor's flags bit 6.
+  ownGist(): boolean {
+    return this.gist !== null || this.gistFlag;
+  }
+
+  // layout is the entry's recorded layout (its descriptor's class, width and GiST flag).
+  layout(): HostLayout {
+    return { classCode: this.classCode, width: this.width, gist: this.ownGist() };
+  }
+
+  // gistScalar reports whether the scalar `=` GiST opclass serves a column of this type: the type
+  // registers no opclass of its own and its class has a constant key width (int*, bytes(n);
+  // host-types.md §4, gist.md §6).
+  gistScalar(): boolean {
+    return layoutGistScalar(this.layout());
+  }
+
+  // bytesWidth is a bytes(n) type's n, 0 for every other class.
+  bytesWidth(): number {
+    return this.cls === "bytes" ? this.width : 0;
+  }
+
+  // keyWidth is the class's constant key width: 2/4/8 for an integer class, n for bytes(n), 0 for
+  // varbytes.
+  keyWidth(): number {
+    switch (this.cls) {
+      case "int16":
+        return 2;
+      case "int32":
+        return 4;
+      case "int64":
+        return 8;
+      case "bytes":
+        return this.width;
+      default:
+        return 0;
+    }
+  }
+
+  // checkInt is the 22003 of an integer outside an integer class's range (host-types.md §2.1).
+  checkInt(n: bigint): void {
+    let ok: boolean;
+    switch (this.cls) {
+      case "int16":
+        ok = n >= -32768n && n <= 32767n;
+        break;
+      case "int32":
+        ok = n >= -2147483648n && n <= 2147483647n;
+        break;
+      default:
+        ok = n >= -9223372036854775808n && n <= 9223372036854775807n;
+    }
+    if (!ok)
+      throw engineError("numeric_value_out_of_range", `value out of range for type ${this.name}`);
+  }
+
+  // checkBytes is the 22000 of a bytes(n) value that is not n bytes long (host-types.md §2.1).
+  checkBytes(m: number): void {
+    if (this.cls === "bytes" && m !== this.width) {
+      throw engineError(
+        "data_exception",
+        `a value of host type ${this.name} must be ${this.width} bytes, not ${m}`,
+      );
+    }
   }
 
   // unavailableErr is the XX002 a statement touching an unavailable host type raises (§9).
@@ -128,14 +292,23 @@ export class HostTypeEntry {
   }
 }
 
+const CARRIER: Partial<Record<LayoutClass, ScalarType>> = {
+  int16: "i16",
+  int32: "i32",
+  int64: "i64",
+  bytes: "uuid",
+  varbytes: "bytea",
+};
+
 // placeholderEntry is an unavailable entry for a persisted identity.
 export function placeholderEntry(
   name: string,
   componentId: string,
   version: number,
   reason: string,
+  layout: HostLayout = VARBYTES_LAYOUT,
 ): HostTypeEntry {
-  return new HostTypeEntry(name, componentId, version, null, null, null, reason);
+  return new HostTypeEntry(name, componentId, version, null, null, null, reason, layout);
 }
 
 // HostSig is one declared type of a host function, cast or operator: a built-in scalar (its
@@ -291,17 +464,82 @@ export function hostValue(typeName: string, body: Uint8Array): Value {
   return { kind: "host", type: typeName, body, entry: undefined };
 }
 
-// hostValueOf builds a value of a registered (or placeholder) host type from its body.
+// hostIntValue builds a value of the integer-class host type named typeName (host-types.md §2.1, §3),
+// bound in place as hostValue's is. A value outside the class's range is SQLSTATE 22003 where the
+// engine receives it.
+export function hostIntValue(typeName: string, v: bigint): Value {
+  return { kind: "host", type: typeName, int: v, entry: undefined };
+}
+
 export type HostValue = Value & { kind: "host" };
 
+// hostValueOf builds a value of a registered (or placeholder) host type of a bytes class (varbytes or
+// bytes(n)) from its body.
 export function hostValueOf(e: HostTypeEntry, body: Uint8Array): HostValue {
   return { kind: "host", type: e.name, body, entry: e };
 }
 
+// hostIntValueOf builds a value of an integer-class host type: the integer, as an i64's is, and the
+// entry.
+export function hostIntValueOf(e: HostTypeEntry, n: bigint): HostValue {
+  return { kind: "host", type: e.name, int: n, entry: e };
+}
+
+// retagHost is v, a value of a host type named as e is, carrying e: the form is kept and nothing is
+// checked.
+export function retagHost(v: HostValue, e: HostTypeEntry): HostValue {
+  return v.body === undefined ? hostIntValueOf(e, v.int) : hostValueOf(e, v.body);
+}
+
+// hostCmp orders two values of one host type by its class (host-types.md §1): an integer class
+// numerically, a bytes class by its body's bytes (unsigned).
+export function hostCmp(a: HostValue, b: HostValue): number {
+  if (a.body === undefined || b.body === undefined) {
+    if (a.body === undefined && b.body === undefined)
+      return a.int < b.int ? -1 : a.int > b.int ? 1 : 0;
+    // A mixed pair never meets (one host type per comparison); order the integer form first.
+    return a.body === undefined ? -1 : 1;
+  }
+  const x = a.body;
+  const y = b.body;
+  const n = Math.min(x.length, y.length);
+  for (let i = 0; i < n; i++) {
+    if (x[i] !== y[i]) return x[i]! < y[i]! ? -1 : 1;
+  }
+  return x.length - y.length < 0 ? -1 : x.length > y.length ? 1 : 0;
+}
+
+// encodeHostKey is a host value's key body: the key of the built-in value of its class
+// (host-types.md §8) — an integer class's as the integer of its width (int-be-signflip), a bytes(n)
+// class's as its n bytes (unframed), a varbytes class's as a bytea (terminated-escaped).
+export function encodeHostKey(v: HostValue): Uint8Array {
+  if (v.body === undefined) return encodeInt(v.entry?.carrier ?? "i64", v.int);
+  if (v.entry !== undefined && v.entry.cls === "bytes") return v.body.slice();
+  return encodeTerminated(v.body);
+}
+
+// hostCarrier is a host value as the built-in value of its class (host-types.md §8): an integer
+// class's as an int value, a bytes(n) class's as a uuid-kind byte string, a varbytes class's as a
+// bytea. The storage layer encodes it by the column's carrier scalar (hostColType).
+export function hostCarrier(v: HostValue): Value {
+  if (v.body === undefined) return { kind: "int", int: v.int };
+  if (v.entry !== undefined && v.entry.cls === "bytes") return { kind: "uuid", bytes: v.body };
+  return { kind: "bytea", bytes: v.body };
+}
+
 // renderedHostValue rebuilds a host value received from another thread (the async transport): its
-// type name, body and the output text the engine rendered — a value no host routine can reach
-// again, so it carries a private entry whose output is that text.
-export function renderedHostValue(typeName: string, body: Uint8Array, text: string): Value {
+// type name, body (or integer) and the output text the engine rendered — a value no host routine can
+// reach again, so it carries a private entry whose output is that text.
+export function renderedHostValue(
+  typeName: string,
+  body: Uint8Array | bigint,
+  text: string,
+): Value {
+  if (typeof body === "bigint") {
+    const layout: HostLayout = { classCode: HOST_CLASS_CODE.get("int64")!, width: 0, gist: false };
+    const e = new HostTypeEntry(typeName, "", 0, null, null, null, "", layout, null, () => text);
+    return { kind: "host", type: typeName, int: body, entry: e };
+  }
   const e = new HostTypeEntry(typeName, "", 0, null, () => text, null, "");
   return { kind: "host", type: typeName, body, entry: e };
 }
@@ -309,6 +547,11 @@ export function renderedHostValue(typeName: string, body: Uint8Array, text: stri
 // hostOutput renders a host value through its type's output. A value the engine never bound (a
 // host printing its own unchecked value) or of an unavailable type gets a neutral form.
 export function hostOutput(v: Value & { kind: "host" }): string {
+  if (v.body === undefined) {
+    const out = v.entry?.intOutput;
+    if (out === null || out === undefined) return `${v.type}:${v.int}`;
+    return out(v.int);
+  }
   const out = v.entry?.output;
   if (out === null || out === undefined) {
     let hex = "";
@@ -318,8 +561,23 @@ export function hostOutput(v: Value & { kind: "host" }): string {
   return out(v.body);
 }
 
-// bindHost attaches a host value to the expected type entry: a value built with hostValue carries
-// only a type name. A value of another type is 22000.
+// checkHostForm checks a value of e's name against e's class (host-types.md §2.1): 22000 for a value
+// built in the other form (bytes for an integer type, an integer for a bytes type) or a bytes(n)
+// value of another length, 22003 for an integer outside the class's range.
+export function checkHostForm(v: HostValue, e: HostTypeEntry): void {
+  if ((v.body === undefined) !== e.isInt) {
+    throw engineError(
+      "data_exception",
+      `a value of host type ${e.name} must be built from ${e.isInt ? "an integer" : "bytes"}`,
+    );
+  }
+  if (v.body === undefined) e.checkInt(v.int);
+  else e.checkBytes(v.body.length);
+}
+
+// bindHost attaches a host value to the expected type entry: a value built with hostValue or
+// hostIntValue carries only a type name. A value of another type, or one its class cannot hold, is
+// checkHostForm's error.
 export function bindHost(v: HostValue, e: HostTypeEntry): HostValue {
   if (v.entry === e) return v;
   if (v.type !== e.name) {
@@ -328,23 +586,43 @@ export function bindHost(v: HostValue, e: HostTypeEntry): HostValue {
       `a value of host type ${v.type} where ${e.name} was expected`,
     );
   }
-  return hostValueOf(e, v.body);
+  checkHostForm(v, e);
+  return retagHost(v, e);
+}
+
+// hostInputErr is a host input's error as raised: a host EngineError as is, any other 22P02.
+function hostInputErr(e: HostTypeEntry, text: string, err: unknown): unknown {
+  if (err instanceof EngineError) return err;
+  return engineError(
+    "invalid_text_representation",
+    `invalid input syntax for type ${e.name}: "${text}"`,
+  );
 }
 
 // parseHost runs a host type's input over text (the I/O cast, a literal, a text parameter): a host
-// EngineError passes through; any other error is 22P02.
+// EngineError passes through; any other error is 22P02. The result is checked against the class.
 export function parseHost(e: HostTypeEntry, text: string): HostValue {
-  if (e.unavailable !== "" || e.input === null) throw e.unavailableErr();
+  if (e.unavailable !== "") throw e.unavailableErr();
+  if (e.isInt) {
+    if (e.intInput === null) throw e.unavailableErr();
+    let n: bigint;
+    try {
+      n = e.intInput(text);
+    } catch (err) {
+      throw hostInputErr(e, text, err);
+    }
+    if (typeof n !== "bigint") throw hostInputErr(e, text, null);
+    e.checkInt(n);
+    return hostIntValueOf(e, n);
+  }
+  if (e.input === null) throw e.unavailableErr();
   let body: Uint8Array;
   try {
     body = e.input(text);
   } catch (err) {
-    if (err instanceof EngineError) throw err;
-    throw engineError(
-      "invalid_text_representation",
-      `invalid input syntax for type ${e.name}: "${text}"`,
-    );
+    throw hostInputErr(e, text, err);
   }
+  e.checkBytes(body.length);
   return hostValueOf(e, body);
 }
 
@@ -353,30 +631,42 @@ export function parseHost(e: HostTypeEntry, text: string): HostValue {
 // TYPE_CODE_HOST is the stable type code of a host type (host-types.md §8, format v67).
 export const TYPE_CODE_HOST = 25;
 
-// HostTypeRef is a persisted reference to a host type: its identity as the file records it (§8),
-// bound to the environment's entry (or an unavailable placeholder) when the catalog is loaded or the
-// type is named in DDL.
+// HostTypeRef is a persisted reference to a host type: its identity and layout as the file records
+// them (§8), bound to the environment's entry (or an unavailable placeholder) when the catalog is
+// loaded or the type is named in DDL.
 export type HostTypeRef = {
   name: string;
   componentId: string;
   version: number;
+  layout: HostLayout;
   entry: HostTypeEntry | null;
 };
-
-// hostRefOf makes a bound reference from a registered entry.
-export function hostRefOf(e: HostTypeEntry): HostTypeRef {
-  return { name: e.name, componentId: e.componentId, version: e.version, entry: e };
-}
 
 // refEntry is the entry a reference is bound to, or a not-registered placeholder for an unbound one.
 export function refEntry(ref: HostTypeRef): HostTypeEntry {
   return (
-    ref.entry ?? placeholderEntry(ref.name, ref.componentId, ref.version, "it is not registered")
+    ref.entry ??
+    placeholderEntry(ref.name, ref.componentId, ref.version, "it is not registered", ref.layout)
   );
 }
 
-// validHostDescriptor reports whether a decoded descriptor is well-formed (XX001 otherwise).
-export function validHostDescriptor(name: string, componentId: string): boolean {
+// validHostDescriptor reports whether a decoded descriptor is well-formed (XX001 otherwise): a valid
+// name, a non-empty component, a class a host may claim, a bytes width of 1…255, and no flags bit but
+// bit 6, which an integer class may not set.
+export function validHostDescriptor(
+  name: string,
+  componentId: string,
+  classCode: number,
+  width: number,
+  flags: number,
+): boolean {
+  const c = HOST_CLASS_OF_CODE.get(classCode);
+  if (c === undefined) return false;
+  if (c === "bytes" && width === 0) return false;
+  if ((flags & ~HOST_FLAG_GIST) !== 0) return false;
+  if ((flags & HOST_FLAG_GIST) !== 0 && (c === "int16" || c === "int32" || c === "int64")) {
+    return false;
+  }
   return isHostTypeName(name) && !builtinTypeName(name) && componentId !== "";
 }
 
@@ -453,6 +743,7 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
       `host type ${t.name}: component identity must not be empty`,
     );
   }
+  const layout = parseHostClass(t.name, t.class);
   if (typeof t.input !== "function" || typeof t.output !== "function") {
     throw engineError(
       "invalid_parameter_value",
@@ -463,7 +754,57 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
   if (!Number.isInteger(version) || version < 0 || version > 0xffffffff) {
     throw engineError("invalid_parameter_value", `host type ${t.name}: version must be a u32`);
   }
-  reg.types.push(new HostTypeEntry(t.name, t.componentId, version, t.input, t.output, null, ""));
+  const cls = HOST_CLASS_OF_CODE.get(layout.classCode);
+  if (cls === "int16" || cls === "int32" || cls === "int64") {
+    const it = t as HostIntTypeSpec;
+    reg.types.push(
+      new HostTypeEntry(
+        t.name,
+        t.componentId,
+        version,
+        null,
+        null,
+        null,
+        "",
+        layout,
+        it.input,
+        it.output,
+      ),
+    );
+    return;
+  }
+  const bt = t as HostBytesTypeSpec;
+  reg.types.push(
+    new HostTypeEntry(t.name, t.componentId, version, bt.input, bt.output, null, "", layout),
+  );
+}
+
+// parseHostClass reads a registration's `class` (host-types.md §2.1): absent or "varbytes", "int16",
+// "int32", "int64", or "bytes(n)" with 1 ≤ n ≤ 255 written in decimal digits. Anything else is
+// 22023.
+function parseHostClass(name: string, cls: unknown): HostLayout {
+  if (cls === undefined || cls === "varbytes")
+    return { classCode: VARBYTES_CODE, width: 0, gist: false };
+  if (cls === "int16" || cls === "int32" || cls === "int64") {
+    return { classCode: HOST_CLASS_CODE.get(cls)!, width: 0, gist: false };
+  }
+  if (typeof cls === "string") {
+    const m = /^bytes\(([0-9]+)\)$/.exec(cls);
+    if (m !== null) {
+      const n = Number(m[1]);
+      if (n < 1 || n > 255) {
+        throw engineError(
+          "invalid_parameter_value",
+          `host type ${name}: a bytes width must be 1 to 255, not ${m[1]}`,
+        );
+      }
+      return { classCode: HOST_CLASS_CODE.get("bytes")!, width: n, gist: false };
+    }
+  }
+  throw engineError(
+    "invalid_parameter_value",
+    `host type ${name}: unknown layout class ${JSON.stringify(String(cls))}`,
+  );
 }
 
 // registerHostGistOpclass gives a registered host type its GiST operator class (host-types.md §7):
@@ -482,6 +823,13 @@ export function registerHostGistOpclass(
     throw engineError(
       "duplicate_object",
       `type ${JSON.stringify(typeName)} already has a GiST operator class`,
+    );
+  }
+  if (e.isInt) {
+    // An integer-class type has the scalar `=` opclass instead (host-types.md §7, a follow-on).
+    throw engineError(
+      "feature_not_supported",
+      `a GiST operator class on host type ${JSON.stringify(typeName)} of class ${hostLayoutName({ ...e.layout(), gist: false })} is not supported yet`,
     );
   }
   if (typeof op.name !== "string" || op.name === "") {

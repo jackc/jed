@@ -2470,16 +2470,11 @@ impl Engine {
                     .as_column()
                     .expect("a reverse-path tail key is a plain column");
                 let col = &child.columns[c];
-                suffix.push(
-                    KeySlot::for_scalar(
-                        col.ty
-                            .as_scalar()
-                            .expect("a reverse-path tail column is a fixed-width scalar"),
-                        col.collation.is_some(),
-                    )
-                    .expect("a reverse-path tail column has a key slot")
-                    .with_order(ix.key_order(i)),
-                );
+                // A fixed-width column: its key slot is its constant key width (a scalar's, or a
+                // host class's — host-types.md §8).
+                let w = col.ty.peel_width();
+                debug_assert!(w > 0, "a reverse-path tail column is fixed-width");
+                suffix.push(KeySlot::asc(KeySlotKind::Fixed(w)).with_order(ix.key_order(i)));
             }
         }
         let child_colls = self.column_collations(&child.columns);

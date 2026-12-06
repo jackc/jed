@@ -186,6 +186,7 @@ import {
   primaryKeyIndex,
   colTypeKeyable,
   colTypeScalar,
+  hostBytesWidth,
   resolveColType,
   storeColType,
 } from "./catalog.ts";
@@ -236,7 +237,14 @@ import {
 } from "./domain.ts";
 import { Meter, type QueryAccount, queryMemoryPeak, StateCharge } from "./cost.ts";
 import { HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
-import { classKeyWidth, classNumeric, hasEquality, isClass, keyIsBodyFixed } from "./layout.ts";
+import {
+  classInteger,
+  classKeyWidth,
+  classNumeric,
+  hasEquality,
+  isClass,
+  keyIsBodyFixed,
+} from "./layout.ts";
 import { mergeHashJoinPlan, optimizeSelect } from "./optimize.ts";
 import {
   ctasColumns,
@@ -492,6 +500,9 @@ import {
   MAX_HOST_GIST_BOUND,
   MISSING_HOST_GIST,
   type HostTypeEntry,
+  encodeHostKey,
+  hostIntValueOf,
+  layoutGistScalar,
   sameSig,
   sigEqual,
   sigIsHost,
@@ -633,7 +644,9 @@ import {
   typeIsJsonb,
   typeIsUuid,
   typeAsScalar,
+  hostKeyScalar,
   typeKeyScalar,
+  typePeelWidth,
   typeScalar,
   widthBytes,
   isFixedWidth,
@@ -3889,6 +3902,9 @@ export class Engine {
         const e = typeHostEntry(ty);
         if (e.unavailable !== "") throw e.unavailableErr();
         if (e.gist !== null) return;
+        // Without one, a type whose class has a constant key width takes the scalar `=` opclass
+        // (host-types.md §4, gist.md §6).
+        if (isGistScalarType(ty)) return;
         throw engineError(
           "undefined_object",
           "data type " + ty.name + " has no default operator class for access method gist",
@@ -5877,8 +5893,8 @@ export class Engine {
   }
 
   private estimateHashWidth(sp: SelectPlan, global: number, type: Type): bigint {
-    const scalar = typeAsScalar(type);
-    if (scalar !== undefined && isFixedWidth(scalar)) return BigInt(widthBytes(scalar));
+    const pw = typePeelWidth(type);
+    if (pw > 0) return BigInt(pw);
     return (
       this.estimateColumnStatistics(sp, global)?.statistics.averageWidth ??
       DEFAULT_VARIABLE_KEY_BYTES
@@ -6867,9 +6883,9 @@ export class Engine {
     // average width, else the default variable-width key (§8.4).
     let width = 0n;
     for (const key of hash.keys) {
-      const scalar = typeAsScalar(key.type);
+      const pw = typePeelWidth(key.type);
       let w: bigint;
-      if (scalar !== undefined && isFixedWidth(scalar)) w = BigInt(widthBytes(scalar));
+      if (pw > 0) w = BigInt(pw);
       else {
         w =
           currentColumnStatistics(this, rel, key.right)?.averageWidth ?? DEFAULT_VARIABLE_KEY_BYTES;
@@ -15579,6 +15595,7 @@ export class Engine {
           }
         }
       }
+      hostLiteralSlots(values, table.columns, provided);
       valueExprs.push(
         this.resolveInsertRowExprs(values, table.columns, provided, ctx.bindings, ptypes),
       );
@@ -16124,6 +16141,7 @@ export class Engine {
           }
         }
       }
+      hostLiteralSlots(values, table.columns, provided);
       valueExprs.push(
         this.resolveInsertRowExprs(values, table.columns, provided, ctx.bindings, ptypes),
       );
@@ -29461,7 +29479,9 @@ export class Engine {
       // A layout class with a constant key width (layout-classes.md §3), the interval class
       // excepted — admitting it is §3's "Top-k heap admission" row, a pin change (it moves the
       // statement's query-memory thresholds).
-      if (scalar === undefined || !isFixedWidth(scalar)) return false;
+      if ((scalar === undefined || !isFixedWidth(scalar)) && typePeelWidth(col.type) === 0) {
+        return false;
+      }
     }
     const rowBudget = 8 + 40 * table.columns.length + decimalBytes;
     return k <= BigInt(Math.floor(this.session.workMem / rowBudget));
@@ -30554,6 +30574,12 @@ export class Engine {
 
     const grouped = gset.keyCols.length === 1;
     const keyCol = grouped ? gset.keyCols[0]! : 0;
+    // A host key column of an integer class rides the lane as its lane value (host-types.md §3): a
+    // key read as a number is re-wrapped as a value of the type.
+    const keyType = grouped && keyExpr === null ? store.columnTypes()[keyCol] : undefined;
+    const keyHost = keyType !== undefined && keyType.kind === "scalar" ? keyType.host : undefined;
+    const keyValue = (x: bigint): Value =>
+      keyHost === undefined ? intValue(x) : hostIntValueOf(keyHost, x);
 
     // Fold each scanned row's touched columns straight into its accumulator during ONE tree walk — no
     // per-column lane is materialized, so a whole-table / single-int-key aggregate is O(1) memory
@@ -30640,7 +30666,8 @@ export class Engine {
         const decScale = plan.aggSpecs.map((spec, s) => {
           if ((spec.plan !== "sumDecimal" && spec.plan !== "avg") || opKind[s] !== 3) return -1;
           const ty = colTypes[opCol[s]!]!;
-          if (ty.kind !== "scalar") return -1;
+          // A host value is not a number to a decimal fold.
+          if (ty.kind !== "scalar" || ty.host !== undefined) return -1;
           // A 16-byte slot or a negative scale folds through the general path (its unscaled integer
           // is not the fold's safe-integer coefficient).
           if (ty.fixedDec !== undefined) {
@@ -30771,14 +30798,14 @@ export class Engine {
             }
             if (
               kv !== null &&
-              kv.kind === "int" &&
+              (kv.kind === "int" || (kv.kind === "host" && kv.body === undefined)) &&
               kv.int <= MAX_SAFE_BIGINT &&
               kv.int >= -MAX_SAFE_BIGINT
             )
               kn = Number(kv.int);
-            if (spilled !== null && kv === null) kv = intValue(BigInt(kn));
+            if (spilled !== null && kv === null) kv = keyValue(BigInt(kn));
             if (spilled !== null) {
-              const key: Value = kv!.kind === "int" ? kv! : nullValue();
+              const key: Value = laneIntKey(kv!) === null ? nullValue() : kv!;
               // Handed over: the per-row step the bounded-spill aggregate runs — load the group's
               // state, fold each aggregate, store it back. An integer key charges no hash work.
               const k = distinctRowKey([key]);
@@ -30826,11 +30853,14 @@ export class Engine {
               continue;
             }
             let gi: number;
-            let key: Value | null = kv === null ? null : kv.kind === "int" ? kv : nullValue();
+            let key: Value | null = kv === null ? null : laneIntKey(kv) === null ? nullValue() : kv;
             if (!Number.isNaN(kn)) gi = indexN.get(kn) ?? -1;
-            else gi = key!.kind === "int" ? (index.get((key as { int: bigint }).int) ?? -1) : nullGi;
+            else {
+              const ki = laneIntKey(key!);
+              gi = ki === null ? nullGi : (index.get(ki) ?? -1);
+            }
             if (gi < 0) {
-              if (key === null) key = intValue(BigInt(kn));
+              if (key === null) key = keyValue(BigInt(kn));
               if (bounded) {
                 // The bounded table reserves what it measures (memory.md §6.6.1).
                 if (!charge.tryReserveDirect(groupBase)) rejected = true;
@@ -30840,8 +30870,9 @@ export class Engine {
               gi = groups.length;
               // A safe integer key is always read as a number, a larger one always as a Value, so
               // each key lives in exactly one of the two indexes.
+              const ki = Number.isNaN(kn) ? laneIntKey(key) : null;
               if (!Number.isNaN(kn)) indexN.set(kn, gi);
-              else if (key.kind === "int") index.set(key.int, gi);
+              else if (ki !== null) index.set(ki, gi);
               else nullGi = gi;
               groups.push({ key, accs: fresh() });
               resident += groupBase;
@@ -34327,7 +34358,9 @@ export function keyTypeBodyLen(
   const scalarLen = (s: ColType, coll: boolean, pos: number): number | null => {
     if (s.kind === "enum") return enumLen(pos);
     if (s.kind !== "scalar") return null;
-    const slot = keySlotForScalar(s.scalar, coll);
+    // A bytes(n) host column's key is its n bytes, unframed (host-types.md §8).
+    const hw = hostBytesWidth(s);
+    const slot = hw > 0 ? { kind: "fixed" as const, width: hw } : keySlotForScalar(s.scalar, coll);
     return slot === null ? null : keyBodyLen(slot, key, pos, m);
   };
   let pos = at;
@@ -34879,6 +34912,8 @@ type StatisticsProbe = { key: Uint8Array; value: Value };
 // Whether a column type has the numeric distance statistics.md §6.2 interpolates over.
 // A numeric layout class: the integer classes and decimal (layout-classes.md §3).
 function statisticsInterpolates(ty: Type): boolean {
+  // A host type of an integer class interpolates as the built-in of its class (host-types.md §8).
+  if (ty.kind === "host") return classInteger(hostKeyScalar(ty.layout));
   return ty.kind === "scalar" && classNumeric(ty.scalar);
 }
 
@@ -34892,6 +34927,8 @@ function statisticsPosition(value: Value): bigint | null {
     case "timestamptz":
     case "time":
       return value.micros;
+    case "host":
+      return value.body === undefined ? value.int : null; // an integer-class host value
     default:
       return null;
   }
@@ -37920,8 +37957,7 @@ function buildIndexIntervalSetPlanConjuncts(
   for (let i = 0; i < cols.length; i++) {
     const slot = slotOf(cols[i]!);
     if (i >= t && slot === null) return null;
-    const ty = typeAsScalar(rel.table.columns[cols[i]!]!.type);
-    allFixed = allFixed && ty !== undefined && isFixedWidth(ty);
+    allFixed = allFixed && typePeelWidth(rel.table.columns[cols[i]!]!.type) > 0;
     slots.push(keySlotWithOrder(slot ?? { kind: "fixed", width: 0 }, indexKeyOrder(idx, i)));
   }
   const orders = cols.map((_, i) => indexKeyOrder(idx, i));
@@ -37998,10 +38034,7 @@ function detectTupleIntervalSetConjuncts(
 ): PkKeySet | null {
   const pk = pkIndices(rel.table);
   if (pk.length < 2) return null;
-  const allFixed = pk.every((ci) => {
-    const ty = typeAsScalar(rel.table.columns[ci]!.type);
-    return ty !== undefined && isFixedWidth(ty);
-  });
+  const allFixed = pk.every((ci) => typePeelWidth(rel.table.columns[ci]!.type) > 0);
   const { tuple, hasSet } = walkTupleMembers(conjuncts, rel, pk, snap, siblingRange);
   if (!hasSet) return null;
   return {
@@ -38804,9 +38837,9 @@ export function pkStorageWidth(table: Table): number | null {
   if (pk.length === 0) return null; // a no-PK table keys on a synthetic rowid — not handled here
   let w = 0;
   for (const ci of pk) {
-    const ty = table.columns[ci]!.type;
-    if (ty.kind !== "scalar" || !isFixedWidth(ty.scalar)) return null; // non-scalar / variable-width
-    w += widthBytes(ty.scalar);
+    const pw = typePeelWidth(table.columns[ci]!.type);
+    if (pw === 0) return null; // non-scalar / variable-width
+    w += pw;
   }
   return w;
 }
@@ -39257,7 +39290,7 @@ export function buildGistBoundForIndex(
   for (const ci of cols) {
     const colGlobal = rel.offset + ci;
     const colType = rel.table.columns[ci]!.type;
-    if (colType.kind === "host") {
+    if (colType.kind === "host" && !layoutGistScalar(colType.layout)) {
       // A host opclass: a `col SYMBOL Q` conjunct over one of its operators.
       const h = typeHostEntry(colType);
       if (h.gist === null || h.unavailable !== "") return null;
@@ -39806,7 +39839,7 @@ export function* indexEntryKeysColumnsSteps(
 // R-tree bounds, §4.1), the scalar `=` opclass otherwise (a fixed-width keyable scalar, the CREATE
 // INDEX gate). Computed consistently in gistEntries, the resident-tree rebuild, and the serializer.
 export function gistOpclassFor(colType: Type): GistOpclass {
-  if (colType.kind === "host") {
+  if (colType.kind === "host" && !layoutGistScalar(colType.layout)) {
     // An unavailable host type keeps its bound codec (u16 len ‖ bytes) through a placeholder opclass
     // with no routines (host-types.md §9).
     return { scalar: false, host: typeHostEntry(colType).gist ?? MISSING_HOST_GIST };
@@ -39845,12 +39878,13 @@ export function* gistEntriesSteps(
     const colType = columns[ci]!.type;
     const v = yield* residentValueSteps(row[ci]!); // a spilled range (a numrange over huge decimals) may be deferred
     if (v.kind === "null") return []; // any NULL excluded column → row not indexed (NULL rule)
-    if (colType.kind === "host") {
+    if (colType.kind === "host" && !layoutGistScalar(colType.layout)) {
       // A host opclass: the row body's leafKey (host-types.md §7.1).
       const h = typeHostEntry(colType);
       const g = h.gist;
-      if (g === null) throw missingGistErr(h);
-      const hb = g.leafBound((v as Value & { kind: "host" }).body);
+      const body = v.kind === "host" ? v.body : undefined;
+      if (g === null || body === undefined) throw missingGistErr(h);
+      const hb = g.leafBound(body);
       if (hb.length > MAX_HOST_GIST_BOUND) {
         throw engineError(
           "program_limit_exceeded",
@@ -40412,6 +40446,8 @@ function gistExclusionOp(ty: Type, operator: string): ExclusionOp {
 // bytes(n) — layout-classes.md §3), so the bound is [min,max] over the key bytes compared raw (no
 // decode, no collation). The float classes (a canonicalized key) are §3's GiST-`=` widening row.
 export function isGistScalarType(ty: Type): boolean {
+  // A host type of a constant-width class with no GiST opclass of its own (host-types.md §4).
+  if (ty.kind === "host") return layoutGistScalar(ty.layout);
   return ty.kind === "scalar" && hasEquality(ty.scalar) && keyIsBodyFixed(ty.scalar);
 }
 
@@ -41253,8 +41289,7 @@ function fkReverseKeyUsable(
 function fkReverseTailFixed(child: Table, tail: IndexKey[]): boolean {
   for (const key of tail) {
     if (key.kind !== "column") return false;
-    const ty = typeAsScalar(child.columns[key.column]!.type);
-    if (ty === undefined || !isFixedWidth(ty)) return false;
+    if (typePeelWidth(child.columns[key.column]!.type) === 0) return false;
   }
   return true;
 }
@@ -41434,8 +41469,8 @@ export function encodeKeyValue(ty: ScalarType, value: Value, coll: Collation | n
   // A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
   if (value.kind === "bpchar") return collatedTextKey(coll, bpcharTrim(value.text));
   if (value.kind === "bytea") return encodeTerminated(value.bytes);
-  // A host body keys as a bytea (host-types.md §8).
-  if (value.kind === "host") return encodeTerminated(value.body);
+  // A host value keys as the built-in value of its class (host-types.md §8).
+  if (value.kind === "host") return encodeHostKey(value);
   if (value.kind === "decimal") return value.dec.encodeKey();
   if (value.kind === "interval") return intervalEncodeKey(value.iv);
   if (value.kind === "f64") return encodeFloat64Key(value.value);
@@ -41468,7 +41503,7 @@ export function encodeTypedKey(ty: Type, value: Value, coll: Collation | null): 
     return encodeArrayKey(typeScalar(ty.elem), value, coll);
   }
   if (value.kind === "enum" && ty.kind === "enum") return encodeEnumKey(value.e);
-  if (value.kind === "host" && ty.kind === "host") return encodeTerminated(value.body);
+  if (value.kind === "host" && ty.kind === "host") return encodeHostKey(value);
   if (ty.kind !== "scalar")
     throw engineError("data_corrupted", "a key value does not match its column type");
   return encodeKeyValue(ty.scalar, value, coll);
@@ -42307,11 +42342,12 @@ export function isConstSource(e: RExpr, pkType: ScalarType, siblingRange: Column
       return isText(pkType);
     case "constBpchar":
       return isBpchar(pkType);
-    // A host constant seeks a host key as its body's bytea key (indexes.md §5.1); the comparison's
-    // resolution pairs a host key only with a constant of its own type.
     case "constBytea":
-    case "constHost":
       return isBytea(pkType);
+    // The comparison's resolution pairs a host key only with a constant of its own type, and the
+    // bound encoder keys it by its class (indexes.md §5.1, host-types.md §8).
+    case "constHost":
+      return true;
     case "constDecimal":
       return isDecimal(pkType);
     case "constInterval":
@@ -42574,9 +42610,9 @@ export function encodeBoundKey(
       return encodeTextBound(bpcharTrim(src.value), coll);
     case "constBytea":
       return { kind: "key", key: encodeTerminated(src.value) };
-    // A host value's key is its body's bytea key (host-types.md §8).
+    // A host value keys as the built-in value of its class (host-types.md §8).
     case "constHost":
-      return { kind: "key", key: encodeTerminated(src.value.body) };
+      return { kind: "key", key: encodeHostKey(src.value) };
     case "constDecimal":
       return { kind: "key", key: src.value.encodeKey() };
     case "constFloat":
@@ -42643,7 +42679,7 @@ export function encodeValueKey(pkType: ScalarType, v: Value, coll: Collation | n
   if (v.kind === "text") return encodeTextBound(v.text, coll);
   if (v.kind === "bpchar") return encodeTextBound(bpcharTrim(v.text), coll);
   if (v.kind === "bytea") return { kind: "key", key: encodeTerminated(v.bytes) };
-  if (v.kind === "host") return { kind: "key", key: encodeTerminated(v.body) };
+  if (v.kind === "host") return { kind: "key", key: encodeHostKey(v) };
   if (v.kind === "decimal") return { kind: "key", key: v.dec.encodeKey() };
   if (v.kind === "interval") return { kind: "key", key: intervalEncodeKey(v.iv) };
   if (v.kind === "f32" && pkType === "f32") return { kind: "key", key: encodeFloat32Key(v.value) };
@@ -44930,7 +44966,9 @@ export function distinctValueKey(v: Value): string {
       // values of one enum type share a column, so the key is collision-free.
       return "e" + renderByteaHex(v.e.sortKey);
     case "host":
-      // A host body keys like a bytea: only values of one host type share a column.
+      // An integer-class host value keys by its integer, a bytes one like a bytea: only values of one
+      // host type share a column.
+      if (v.body === undefined) return "h" + v.int.toString();
       return "y" + renderByteaHex(v.body);
     case "unfetched":
       // A key is always built from resolved values (large-values.md §16).
@@ -55478,4 +55516,30 @@ function userTypeTypmodErr(ut: Type, name: string): EngineError {
     return engineError("syntax_error", `type modifier is not allowed for type "${name}"`);
   }
   return engineError("feature_not_supported", "a type modifier is not supported for type " + name);
+}
+
+// hostLiteralSlots makes each literal slot that targets a host-type column, other than a string
+// literal (the type's input reads it) or NULL, a general-expression slot: the literal then types as
+// it does in any expression and stores through a registered assignment or implicit cast, as the same
+// value from INSERT … SELECT does (host-types.md §5.2). Idempotent, so a re-planned statement is
+// unchanged by it.
+function hostLiteralSlots(values: InsertValue[], columns: Column[], provided: number[]): void {
+  for (let i = 0; i < columns.length; i++) {
+    const p = provided[i]!;
+    if (p < 0 || p >= values.length || columns[i]!.type.kind !== "host") continue;
+    const iv = values[p]!;
+    if (iv.kind !== "lit" || iv.lit.kind === "null" || iv.lit.kind === "text") continue;
+    values[p] = {
+      kind: "expr",
+      expr: iv.loc === undefined ? { kind: "literal", literal: iv.lit } : { kind: "literal", literal: iv.lit, loc: iv.loc },
+    };
+  }
+}
+
+// laneIntKey is an integer GROUP BY lane key's lane value: an integer's, or an integer-class host
+// value's (host-types.md §3); null for a NULL key.
+export function laneIntKey(v: Value): bigint | null {
+  if (v.kind === "int") return v.int;
+  if (v.kind === "host" && v.body === undefined) return v.int;
+  return null;
 }

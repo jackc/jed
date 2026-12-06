@@ -100,6 +100,9 @@ export function valueBytes(v: Value | undefined): number {
     case "bytea":
       return MEMORY_VALUE + v.bytes.length;
     case "host":
+      // A host value counts as its class (memory.md §3): a fixed-width class as a fixed scalar,
+      // varbytes by body length.
+      if (v.body === undefined || v.entry?.cls === "bytes") return MEMORY_VALUE;
       return MEMORY_VALUE + v.body.length;
     case "enum":
       // An enum counts its label's UTF-8 length, the text it renders (memory.md §3).

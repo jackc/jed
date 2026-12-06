@@ -14,7 +14,7 @@ import { StateCharge } from "./cost.ts";
 import { Decimal } from "./decimal.ts";
 import { jsonbIn, jsonbOut } from "./json.ts";
 import { rowBytes } from "./memsize.ts";
-import { type HostTypeEntry, hostValueOf } from "./host_type.ts";
+import { type HostTypeEntry, hostIntValueOf, hostValueOf } from "./host_type.ts";
 import type { Row } from "./storage.ts";
 import {
   type Value,
@@ -559,6 +559,13 @@ function writeValue(w: ByteWriter, v: Value): void {
       w.bytesField(new TextEncoder().encode(v.text));
       break;
     case "host":
+      if (v.body === undefined) {
+        // An integer-class host value — tag 27: its type's interned id, then the integer.
+        w.u8(27);
+        w.u32(spillHostId(v));
+        w.u64(v.int);
+        break;
+      }
       // A host value — tag 26: its type's interned id (process-local, as a spill file is) then its
       // body (host-types.md §3).
       w.u8(26);
@@ -650,6 +657,13 @@ function readValue(r: SpillByteReader): Value {
       return t.entry !== undefined
         ? hostValueOf(t.entry, body)
         : { kind: "host", type: t.name, body };
+    }
+    case 27: {
+      const t = SPILL_HOST_TYPES[readU32(r)]!;
+      const int = BigInt.asIntN(64, r.u64());
+      return t.entry !== undefined
+        ? hostIntValueOf(t.entry, int)
+        : { kind: "host", type: t.name, int };
     }
     case 23: {
       const label = SPILL_UTF8.decode(r.bytes(readU32(r)));

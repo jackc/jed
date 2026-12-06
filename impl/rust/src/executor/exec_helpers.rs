@@ -116,8 +116,15 @@ pub(crate) fn group_by_int_key(
             }
             None => src.at(j, key_col),
         };
-        let gi = match kv {
-            Value::Int(k) => match index.get(k) {
+        // The bucket is the key's lane value; the group keeps the key value itself (an integer-class
+        // host key outputs as its host value, host-types.md §8).
+        let lane = match kv {
+            Value::Int(k) => Some(*k),
+            Value::Host(h) => h.as_int(),
+            _ => None,
+        };
+        let gi = match lane {
+            Some(k) => match index.get(&k) {
                 Some(&g) => g,
                 None => {
                     if charge.active() {
@@ -127,7 +134,7 @@ pub(crate) fn group_by_int_key(
                         )?;
                     }
                     let g = groups.len();
-                    index.insert(*k, g);
+                    index.insert(k, g);
                     groups.push((
                         kv.clone(),
                         specs.iter().map(|s| Acc::from_spec(s, zone)).collect(),

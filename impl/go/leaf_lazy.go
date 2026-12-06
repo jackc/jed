@@ -903,7 +903,7 @@ func patchLeaf(n *pnode, colTypes []colType, keyLen int, seal sealer, src *chain
 	}
 	regions := make([][]byte, k) // a changed column's new region
 	plan := recordPlan{disp: make([]valueDisp, k), payloadLen: make([]int, k)}
-	var zero [16]byte
+	var zero [255]byte // a NULL fixed slot: up to a bytes(255) host type's width
 	for c, ty := range colTypes {
 		if leafElideKey && ty.keyAt != 0 {
 			// Not stored. A replaced row's value must still be the one its key gives.

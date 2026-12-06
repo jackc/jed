@@ -4681,9 +4681,15 @@ export function varlenCompareWork(a: Value, b: Value): number {
     n = Math.min(codePointCount(bpcharTrim(a.text)), codePointCount(bpcharTrim(b.text)));
   } else if (a.kind === "bytea" && b.kind === "bytea") {
     n = Math.min(a.bytes.length, b.bytes.length);
-  } else if (a.kind === "host" && b.kind === "host") {
-    // A host value is a bytea body (layout class varbytes), metered as bytea is (host-types.md §10,
-    // layout-classes.md §10).
+  } else if (
+    a.kind === "host" &&
+    b.kind === "host" &&
+    a.body !== undefined &&
+    b.body !== undefined &&
+    a.entry?.cls !== "bytes"
+  ) {
+    // A varbytes host value is a bytea body, metered as bytea is (host-types.md §10,
+    // layout-classes.md §10); an integer or bytes(n) value is a fixed-width scalar.
     n = Math.min(a.body.length, b.body.length);
   } else {
     return 1;

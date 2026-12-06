@@ -339,7 +339,9 @@ impl PackedLeaf {
             if for_eligible(ty) {
                 return self.dirs.fixed_u64(payload, c, i) == for_slot(ty, w, v);
             }
-            return encode_value(ty, v)[1..] == *self.dirs.slot(payload, c, i, &mut [0; 16]);
+            let (mut small, mut wide) = ([0; 16], Vec::new());
+            let buf = crate::format::slot_buf(&mut small, &mut wide, w);
+            return encode_value(ty, v)[1..] == *self.dirs.slot(payload, c, i, buf);
         }
         let span = self.stored_span(c, i);
         // The inline form this writer writes: a bare string, or the tag and the body.

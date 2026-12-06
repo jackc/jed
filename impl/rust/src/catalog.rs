@@ -965,8 +965,10 @@ impl ColType {
                 "enum type {} used where a scalar was expected (spec/design/enum.md)",
                 e.name
             ),
-            // A host type is a bytea for every byte rule (spec/design/host-types.md §8).
-            ColType::Host(_) => ScalarType::Bytea,
+            // A host type takes every byte rule of its class's carrier scalar (i16/i32/i64, uuid
+            // for bytes(n) — its width read from the entry —, bytea for varbytes;
+            // spec/design/host-types.md §8).
+            ColType::Host(e) => e.carrier(),
         }
     }
 

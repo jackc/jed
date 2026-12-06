@@ -1001,9 +1001,11 @@ pub(crate) fn varlen_compare_work(a: &Value, b: &Value) -> i64 {
             x.chars().count().min(y.chars().count())
         }
         (Value::Bytea(x), Value::Bytea(y)) => x.len().min(y.len()),
-        // A host value is a bytea body (layout class varbytes), metered as bytea is
-        // (host-types.md §10, layout-classes.md §10).
-        (Value::Host(x), Value::Host(y)) => x.body.len().min(y.body.len()),
+        // A host value of class varbytes is a bytea body, metered as bytea is; a fixed-width class
+        // charges nothing (host-types.md §10, layout-classes.md §10).
+        (Value::Host(x), Value::Host(y)) if x.is_varbytes() && y.is_varbytes() => {
+            x.body().len().min(y.body().len())
+        }
         _ => return 1,
     };
     (n as i64).max(1)

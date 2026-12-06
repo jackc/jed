@@ -599,8 +599,8 @@ impl PartialEq for Value {
             (Value::JsonPath(a), Value::JsonPath(b)) => a == b,
             // Enum equality is by sort key (enum.md §3).
             (Value::Enum(a), Value::Enum(b)) => a.sort_key == b.sort_key,
-            // A host value is its body (host-types.md §1).
-            (Value::Host(a), Value::Host(b)) => a.body == b.body,
+            // A host value is its body or integer (host-types.md §1).
+            (Value::Host(a), Value::Host(b)) => a.repr == b.repr,
             (Value::Unfetched(a), Value::Unfetched(b)) => a == b,
             _ => false,
         }
@@ -649,7 +649,7 @@ impl std::hash::Hash for Value {
             Value::Json(s) => s.hash(state),
             Value::JsonPath(s) => s.hash(state),
             Value::Enum(e) => e.sort_key.hash(state),
-            Value::Host(h) => h.body.hash(state),
+            Value::Host(h) => h.repr.hash(state),
             // A dedup, grouping, or hash key is always built from resolved values: an evaluated
             // value or a key column the scan resolved (spec/design/large-values.md §16).
             Value::Unfetched(_) => {
@@ -768,10 +768,26 @@ impl Value {
         }
     }
 
-    /// The canonical body of a host value (`None` for any other value).
+    /// A value of the integer-class host type named `type_name`, to return from a host function
+    /// or bind as a parameter (spec/design/host-types.md §2.1, §3). A value outside the class's range
+    /// is `22003` where the engine receives it.
+    pub fn host_int(type_name: &str, v: i64) -> Value {
+        crate::host_type::host_int_value_of(&crate::host_type::name_only_entry(type_name), v)
+    }
+
+    /// The canonical body of a host value of a bytes class (`None` for an integer-class host value
+    /// and for any other value).
     pub fn host_body(&self) -> Option<&[u8]> {
         match self {
-            Value::Host(h) => Some(h.body()),
+            Value::Host(h) => h.bytes(),
+            _ => None,
+        }
+    }
+
+    /// The value of an integer-class host value (`None` for any other value).
+    pub fn as_host_int(&self) -> Option<i64> {
+        match self {
+            Value::Host(h) => h.as_int(),
             _ => None,
         }
     }
@@ -950,7 +966,7 @@ impl Value {
             (Value::Interval(a), Value::Interval(b)) => bool3(a == b),
             // Enums compare by sort key (enum.md §3).
             (Value::Enum(a), Value::Enum(b)) => bool3(a.sort_key == b.sort_key),
-            (Value::Host(a), Value::Host(b)) => bool3(a.body == b.body),
+            (Value::Host(a), Value::Host(b)) => bool3(a.class_cmp(b).is_eq()),
             // Composite `=` is element-wise 3VL (PG row comparison, spec/design/composite.md §5):
             // FALSE if any field is FALSE; else UNKNOWN if any field is UNKNOWN; else TRUE. So a
             // FALSE field dominates a NULL field. Arity matches (the resolver only compares two
@@ -1018,7 +1034,7 @@ impl Value {
             (Value::Time(a), Value::Time(b)) => bool3(a < b),
             (Value::Interval(a), Value::Interval(b)) => bool3(a < b),
             (Value::Enum(a), Value::Enum(b)) => bool3(a.sort_key < b.sort_key),
-            (Value::Host(a), Value::Host(b)) => bool3(a.body < b.body),
+            (Value::Host(a), Value::Host(b)) => bool3(a.class_cmp(b).is_lt()),
             // Composite `<` is lexicographic with PG row-comparison NULL propagation
             // (spec/design/composite.md §5): the first field that is not equal decides via its own
             // `<`; a field whose `=` is UNKNOWN (a NULL operand) makes the whole comparison UNKNOWN;
@@ -1072,7 +1088,7 @@ impl Value {
             (Value::Time(a), Value::Time(b)) => bool3(a > b),
             (Value::Interval(a), Value::Interval(b)) => bool3(a > b),
             (Value::Enum(a), Value::Enum(b)) => bool3(a.sort_key > b.sort_key),
-            (Value::Host(a), Value::Host(b)) => bool3(a.body > b.body),
+            (Value::Host(a), Value::Host(b)) => bool3(a.class_cmp(b).is_gt()),
             // Composite `>` — the lexicographic mirror of `<` (spec/design/composite.md §5).
             (Value::Composite(a), Value::Composite(b)) => composite_order3(a, b, true),
             // Array `>` — the total-order mirror of `<` (spec/design/array.md §5).

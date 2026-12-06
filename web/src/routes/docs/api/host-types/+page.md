@@ -4,7 +4,7 @@
 
 <svelte:head>
 	<title>Host types — jed</title>
-	<meta name="description" content="Register your own scalar types, casts, operators and GiST operator classes on the Environment. Values compare and sort by their canonical bytes, store like bytea, and work in keys, arrays, composites and indexes. Each core ships PostgreSQL's inet and cidr as an example." />
+	<meta name="description" content="Register your own scalar types, casts, operators and GiST operator classes on the Environment. A type stores like bytea by default, or claims an integer or fixed-width bytes layout and then stores, indexes and costs exactly like i16/i32/i64 or uuid. Values work in keys, arrays, composites and indexes. Each core ships PostgreSQL's inet and cidr as an example." />
 </svelte:head>
 
 # Host types
@@ -33,7 +33,38 @@ On the same environment builder, a host also registers:
   a lossy `consistent` costs work, never a wrong row.
 
 Like functions, types are part of the immutable `Environment`, never written to the file. The file
-records each type's name, component identity and version where it is used.
+records each type's name, component identity, version and layout class where it is used.
+
+## Layout classes
+
+By default a host type's body is variable-length bytes, stored, keyed and costed as a `bytea`. A
+host may instead register the type with a fixed **layout class**, and the type then takes every
+storage rule, plan and cost of the built-in type of that class:
+
+| Class | Stored, keyed and indexed like | Host code sees (Go / Rust / TS) |
+|---|---|---|
+| `varbytes` (default) | `bytea` | `[]byte` / `Vec<u8>` / `Uint8Array` |
+| `int16`, `int32`, `int64` | `i16`, `i32`, `i64` | `int64` / `i64` / `bigint` |
+| `bytes(n)`, `1 ≤ n ≤ 255` | `n` raw bytes (`bytes(16)` is byte-for-byte a `uuid`) | `[]byte` / `Vec<u8>` / `Uint8Array` |
+
+An integer-class type orders numerically, and a primary-key lookup, range scan or `ORDER BY … LIMIT`
+on it plans and costs as it would on an `i64` key. A type of class `int*` or `bytes(n)` without a
+GiST operator class of its own can still be indexed `USING gist` for `=`, as the built-in integers
+and `uuid` can.
+
+| | Go | Rust | TypeScript |
+|---|---|---|---|
+| integer type | `jed.NewHostIntType(name, component, jed.HostInt64, input, output)` | `HostType::new_int(name, component, HostIntClass::Int64, input, output)` | `{ …, class: "int64" }` |
+| `bytes(n)` type | `jed.NewHostBytesType(name, component, n, input, output)` | `HostType::new_bytes(name, component, n, input, output)` | `{ …, class: "bytes(16)" }` |
+| build an integer value | `t.IntValue(v)`, `jed.HostIntValue(name, v)` | `t.handle().int_value(v)`, `Value::host_int(name, v)` | `hostIntValue(name, v)` |
+| read an integer value | `v.HostInt()` | `v.as_host_int()` | `v.int` |
+
+<CodeTabs topic="host-type-classes" />
+
+The engine checks every value that enters: an integer outside the class's range is `22003`, a
+`bytes(n)` value of another length is `22000`. Changing a type's class is a layout change: a file
+written with the old class opens, and the type is unavailable until the old class is registered
+again (below).
 
 ## The inet example
 
@@ -85,7 +116,7 @@ literal could be either of two host types — `abbrev('10.0.0.0/8')` matches bot
 ## Reopening without the type
 
 A database opens even when its environment lacks a host type it uses (or registers it with another
-component or version). The type is then **unavailable** for that handle:
+component, version or layout class). The type is then **unavailable** for that handle:
 
 - a statement that reads a column of that type, `SELECT *` included, fails `XX002`;
 - writes to the table, `CREATE INDEX`, `REINDEX` and `ALTER TABLE` on it fail `XX002`, except

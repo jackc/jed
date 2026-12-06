@@ -9,7 +9,12 @@
 
 import { classPeelWidth } from "./layout.ts";
 import { RANGES } from "./ranges_gen.ts";
-import { type HostTypeEntry, placeholderEntry } from "./host_type.ts";
+import {
+  HOST_CLASS_OF_CODE,
+  type HostLayout,
+  type HostTypeEntry,
+  placeholderEntry,
+} from "./host_type.ts";
 
 export type ScalarType =
   | "i16"
@@ -540,22 +545,33 @@ export type Type =
   // A HOST type (spec/design/host-types.md): its persisted identity (name, component, version),
   // bound to the environment's entry (or an unavailable placeholder) when the catalog is loaded or the
   // type is named in DDL. `entry` is null until bound.
+  // `layout` is its recorded layout class, bytes width and GiST-opclass flag (host-types.md §8).
   | {
       kind: "host";
       name: string;
       componentId: string;
       version: number;
+      layout: HostLayout;
       entry: HostTypeEntry | null;
     };
 
 // hostT builds a host Type from a registered (or placeholder) entry.
 export function hostT(e: HostTypeEntry): Type {
-  return { kind: "host", name: e.name, componentId: e.componentId, version: e.version, entry: e };
+  return {
+    kind: "host",
+    name: e.name,
+    componentId: e.componentId,
+    version: e.version,
+    layout: e.layout(),
+    entry: e,
+  };
 }
 
 // typeHostEntry is a host Type's bound entry, or a not-registered placeholder for an unbound one.
 export function typeHostEntry(t: Type & { kind: "host" }): HostTypeEntry {
-  return t.entry ?? placeholderEntry(t.name, t.componentId, t.version, "it is not registered");
+  return (
+    t.entry ?? placeholderEntry(t.name, t.componentId, t.version, "it is not registered", t.layout)
+  );
 }
 
 // typeHasHost reports whether t is a host type or an array of one — the column types an
@@ -678,8 +694,49 @@ export function typeAsScalar(t: Type): ScalarType | undefined {
 // undefined for a type no bound seeks (composite, array, range, record, enum). A host key never
 // meets a bytea operand: a comparison pairs a host type only with itself (host-types.md §3).
 export function typeKeyScalar(t: Type): ScalarType | undefined {
-  if (t.kind === "host") return "bytea";
+  if (t.kind === "host") return hostKeyScalar(t.layout);
   return typeAsScalar(t);
+}
+
+// hostKeyScalar is the built-in scalar a recorded host type's key bounds seek by: its class's carrier
+// for an integer class and bytes(16), bytea (the terminated key form, which no fixed-width rule reads)
+// otherwise. The bound encoders key a host value by its class whatever this is (host-types.md §8).
+export function hostKeyScalar(l: HostLayout): ScalarType {
+  switch (HOST_CLASS_OF_CODE.get(l.classCode)) {
+    case "int16":
+      return "i16";
+    case "int32":
+      return "i32";
+    case "int64":
+      return "i64";
+    case "bytes":
+      return l.width === 16 ? "uuid" : "bytea";
+    default:
+      return "bytea";
+  }
+}
+
+// typePeelWidth is a catalog type's constant key width for the planner's fixed-width key paths (the
+// table-key peel, the foreign-key reverse tail, the adjacency merge, the estimator's key width, top-k
+// admission): a scalar's widthBytes (the interval class excepted), a host type's class key width
+// (host-types.md §8). 0 for every other type.
+export function typePeelWidth(t: Type): number {
+  if (t.kind === "scalar") return classPeelWidth(t.scalar);
+  if (t.kind === "host") {
+    switch (HOST_CLASS_OF_CODE.get(t.layout.classCode)) {
+      case "int16":
+        return 2;
+      case "int32":
+        return 4;
+      case "int64":
+        return 8;
+      case "bytes":
+        return t.layout.width;
+      default:
+        return 0;
+    }
+  }
+  return 0;
 }
 
 // isCompositeType reports whether this is a composite (user-defined row) type.

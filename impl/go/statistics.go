@@ -159,6 +159,10 @@ type statisticsProbe struct {
 // statisticsInterpolates reports whether a column type has the numeric distance statistics.md §6.2
 // interpolates over.
 func statisticsInterpolates(ty dataType) bool {
+	if ty.Host != nil {
+		// A host type of an integer class interpolates as the built-in of its class (host-types.md §8).
+		return layoutClasses[hostClassOfCode[ty.Host.ClassCode]].integer
+	}
 	scalar, ok := ty.AsScalar()
 	if !ok {
 		return false
@@ -198,6 +202,8 @@ func statisticsBucketOffset(lo, v, hi Value) (int64, bool) {
 		switch value.kind {
 		case ValInt, ValDate, ValTime, ValTimestamp, ValTimestamptz:
 			return true
+		case ValHost:
+			return value.hostIsInt() // an integer-class host value: num is its lane value
 		}
 		return false
 	}
