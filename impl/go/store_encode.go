@@ -354,6 +354,9 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 	case ValEnum:
 		// An enum never assigns to a scalar column: enum → text is an explicit cast (enum.md §2).
 		return Value{}, typeError("cannot store an enum value in " + colTy.CanonicalName() + " column " + colName)
+	case ValHost:
+		// A host value assigns only through a registered assignment cast, applied at resolve.
+		return Value{}, typeError("cannot store a " + v.hostType().name + " value in " + colTy.CanonicalName() + " column " + colName)
 	default: // ValBool
 		if colTy.IsBool() {
 			return BoolValue(v.boolVal()), nil
@@ -377,7 +380,33 @@ func coerceForStore(v Value, ty colType, tm typmod, notNull bool, colName string
 	if ty.Enum != nil {
 		return storeEnum(v, ty.Enum, notNull, colName)
 	}
+	if ty.Host != nil {
+		return storeHost(v, ty.Host, notNull, colName)
+	}
 	return storeValue(v, ty.Scalar, tm, notNull, colName, iz)
+}
+
+// storeHost coerces a value into a host-type column (spec/design/host-types.md §3): NULL honours
+// NOT NULL (23502); a host value of the column's type is taken (22000 for another host type); a
+// text value — a bound parameter — is read by the type's input (22P02); any other value is 42804.
+// An unavailable type is XX002 (§9).
+func storeHost(v Value, e *hostTypeEntry, notNull bool, colName string) (Value, error) {
+	if e.unavailable != "" {
+		return Value{}, e.unavailableErr()
+	}
+	switch v.kind {
+	case ValNull:
+		if notNull {
+			return Value{}, newNotNullViolation(colName)
+		}
+		return NullValue(), nil
+	case ValHost:
+		return bindHost(v, e)
+	case ValText:
+		return parseHost(e, v.str())
+	default:
+		return Value{}, typeError("cannot store a value of another type in " + e.name + " column " + colName)
+	}
 }
 
 // storeEnum coerces a value into an enum column (spec/design/enum.md §2): NULL honours NOT NULL
@@ -903,6 +932,8 @@ func coerceArrayElementText(tok string, elem colType, iz *inputZone) (Value, err
 			return Value{}, err
 		}
 		return enumValue(l), nil
+	case elem.Host != nil:
+		return parseHost(elem.Host, tok)
 	case elem.Composite:
 		return coerceRecordTextToValue(tok, elem, iz)
 	case elem.Elem != nil:
@@ -1033,6 +1064,8 @@ func rExprConstToValue(e *rExpr) (Value, error) {
 		return JSONPathValue(e.cText), nil
 	case reConstJsonb:
 		return JSONBValue(*e.cJsonb), nil
+	case reConstHost:
+		return e.cHost, nil
 	case reConstEnum:
 		return enumValue(e.cEnum), nil
 	default:
@@ -1203,7 +1236,8 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 	case ValBpchar:
 		// A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
 		return collatedTextKey(coll, bpcharTrim(value.str()))
-	case ValBytea:
+	case ValBytea, ValHost:
+		// A host body keys as a bytea (host-types.md §8).
 		return encodeTerminated([]byte(value.str())), nil
 	case ValDecimal:
 		return value.decimal().encodeKey(), nil
@@ -1263,6 +1297,9 @@ func encodeTypedKey(ty dataType, value Value, coll *compiledCollation) ([]byte, 
 		if ty.Array.Enum != nil {
 			// An enum-element array: each present element keys by its enum-sortkey-terminated body.
 			return encodeArrayKey(scalarNone, value.arrayVal(), coll)
+		}
+		if ty.Array.Host != nil {
+			return encodeArrayKey(scalarBytea, value.arrayVal(), coll)
 		}
 		return encodeArrayKey(ty.Array.ScalarTy(), value.arrayVal(), coll)
 	}
@@ -1377,7 +1414,7 @@ func isKeyableScalarType(s scalarType) bool {
 // keyable — the array key admits only scalar elements, so array-of-composite stays 0A000 even though
 // the bare composite container is now itself keyable (§2.15).
 func isArrayKeyable(ty dataType) bool {
-	return ty.Array != nil && (ty.Array.Enum != nil || (ty.Array.isScalar() && isKeyableScalarType(ty.Array.Scalar)))
+	return ty.Array != nil && (ty.Array.Enum != nil || ty.Array.Host != nil || (ty.Array.isScalar() && isKeyableScalarType(ty.Array.Scalar)))
 }
 
 // fkProbeKind tags which physical tree a built foreign-key probe addresses.

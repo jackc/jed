@@ -741,7 +741,7 @@ func (v Value) String() string {
 		return v.enumLabel().Label
 	case ValHost:
 		// A host value renders through its type's output (host-types.md §3).
-		return v.host().output()
+		return hostOutput(v)
 	case valUnfetched:
 		panic("BUG: unfetched large value escaped the storage layer")
 	default:
@@ -909,7 +909,7 @@ func (v Value) eq3(o Value) threeValued {
 	}
 	// Host values compare by canonical body (host-types.md §1).
 	if v.kind == ValHost && o.kind == ValHost {
-		return bool3(v.host().body == o.host().body)
+		return bool3(v.str() == o.str())
 	}
 	// Composite `=` is element-wise 3VL (PG row comparison, spec/design/composite.md §5): FALSE if
 	// any field is FALSE; else UNKNOWN if any field is UNKNOWN; else TRUE. So a FALSE field
@@ -1047,7 +1047,7 @@ func (v Value) lt3(o Value) threeValued {
 		return bool3(bytes.Compare(v.enumLabel().SortKey, o.enumLabel().SortKey) < 0)
 	}
 	if v.kind == ValHost && o.kind == ValHost {
-		return bool3(v.host().body < o.host().body)
+		return bool3(v.str() < o.str())
 	}
 	// Composite `<` is lexicographic with PG row-comparison NULL propagation
 	// (spec/design/composite.md §5): the first field that is not equal decides via its own `<`; a
@@ -1126,7 +1126,7 @@ func (v Value) gt3(o Value) threeValued {
 		return bool3(bytes.Compare(v.enumLabel().SortKey, o.enumLabel().SortKey) > 0)
 	}
 	if v.kind == ValHost && o.kind == ValHost {
-		return bool3(v.host().body > o.host().body)
+		return bool3(v.str() > o.str())
 	}
 	// Composite `>` — the lexicographic mirror of `<` (spec/design/composite.md §5).
 	if v.kind == ValComposite && o.kind == ValComposite {

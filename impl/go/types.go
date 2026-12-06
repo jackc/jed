@@ -579,7 +579,8 @@ func (t dataType) ScalarTy() scalarType {
 			"path must branch before this point (spec/design/enum.md)")
 	}
 	if t.Host != nil {
-		panic("BUG: host type " + t.Host.Name + " used where a scalar was expected (spec/design/host-types.md)")
+		// A host type is a bytea for every byte rule (spec/design/host-types.md §8).
+		return scalarBytea
 	}
 	return t.Scalar
 }

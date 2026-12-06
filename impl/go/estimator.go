@@ -628,7 +628,7 @@ func estimatorDuplicateEqualities(disjuncts []*rExpr) []bool {
 
 func estimatorLiteral(expr *rExpr) bool {
 	switch expr.kind {
-	case reConstInt, reConstBool, reConstText, reConstBpchar, reConstDecimal, reConstBytea, reConstUuid, reConstEnum,
+	case reConstInt, reConstBool, reConstText, reConstBpchar, reConstDecimal, reConstBytea, reConstUuid, reConstEnum, reConstHost,
 		reConstTimestamp, reConstTimestamptz, reConstDate, reConstTime, reConstInterval, reConstFloat32,
 		reConstFloat64, reConstJson, reConstJsonb, reConstJsonPath, reConstNull, reConstArray,
 		reConstRange, reParam:
@@ -1699,7 +1699,7 @@ func estimatorOperatorNodes(expr *rExpr) int64 {
 	case reColumn, reOuterColumn, reParam, reConstInt, reConstBool, reConstText, reConstDecimal,
 		reConstBytea, reConstUuid, reConstTimestamp, reConstTimestamptz, reConstDate, reConstTime,
 		reConstInterval, reConstFloat32, reConstFloat64, reConstJson, reConstJsonb,
-		reConstJsonPath, reConstNull, reConstArray, reConstRange, reDateClock, reConstEnum, reConstBpchar:
+		reConstJsonPath, reConstNull, reConstArray, reConstRange, reDateClock, reConstEnum, reConstHost, reConstBpchar:
 		return 0
 	}
 	total := int64(1)

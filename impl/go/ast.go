@@ -407,6 +407,9 @@ type indexKeyElem struct {
 	Column string
 	Expr   *exprNode
 	Text   string
+	// Opclass is a CREATE INDEX key's written operator-class name ("" for none) — accepted only
+	// when it names the default opclass the key already gets (host-types.md §7.3), never persisted.
+	Opclass string
 }
 
 // isExpr reports whether this is an expression key (Expr != nil) rather than a bare column.

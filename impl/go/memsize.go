@@ -17,7 +17,7 @@ func memPayloadBytes(v Value) int64 {
 // memValueBytes is value_bytes(v) = VALUE + payload(v).
 func memValueBytes(v Value) int64 {
 	switch v.kind {
-	case ValText, ValBpchar, ValJSON, ValJSONPath, ValBytea:
+	case ValText, ValBpchar, ValJSON, ValJSONPath, ValBytea, ValHost:
 		return memoryValue + int64(len(v.str()))
 	case ValEnum:
 		// An enum counts its label's UTF-8 length, the text it renders (memory.md §3).

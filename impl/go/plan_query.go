@@ -2082,6 +2082,8 @@ func typeFromResolved(rt resolvedType) (dataType, error) {
 		return rangeT(elem), nil
 	case rtEnum:
 		return enumT(rt.enum.Name), nil
+	case rtHost:
+		return hostT(rt.host), nil
 	default:
 		return dataType{}, newError(FeatureNotSupported, "unsupported CTE column type")
 	}

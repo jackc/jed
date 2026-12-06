@@ -1166,7 +1166,7 @@ func requireNumericOperand(t resolvedType) error {
 	if t.kind == rtBool || t.kind == rtText || t.kind == rtBpchar || t.kind == rtBytea || t.kind == rtUuid ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
 		t.kind == rtRange || t.kind == rtComposite || t.kind == rtArray ||
-		t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum ||
+		t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum || t.kind == rtHost ||
 		isFloatKind(t.kind) {
 		// float is handled by the dedicated float branch in resolveBinary BEFORE this is reached;
 		// reject here too so any other caller treats it as a non-(int/decimal) operand. A range/
@@ -1325,6 +1325,17 @@ func classifyComparable(lt, rt resolvedType) error {
 	// An enum compares only with a value of its own enum type (or a bare NULL), by sort key. Another
 	// enum type or any typed non-enum operand is 42883 — PostgreSQL's "operator does not exist: mood
 	// = text" (spec/design/enum.md §6), not jed's cross-family 42804.
+	// A host type compares only with its own type (an implicit cast reconciles two host types
+	// before this check, host-types.md §5.2) or a bare NULL.
+	if lt.kind == rtHost || rt.kind == rtHost {
+		if lt.kind == rtHost && rt.kind == rtHost && lt.host.name == rt.host.name {
+			return nil
+		}
+		if lt.kind == rtNull || rt.kind == rtNull {
+			return nil
+		}
+		return newError(UndefinedFunction, "operator does not exist: "+rtName(lt)+" = "+rtName(rt))
+	}
 	if lt.kind == rtEnum || rt.kind == rtEnum {
 		if lt.kind == rtEnum && rt.kind == rtEnum && lt.enum.Name == rt.enum.Name {
 			return nil
@@ -1790,6 +1801,10 @@ func resolveContainerAssignTy(s *scope, colTy dataType, colName string, e exprNo
 			params.noteInputZone(iz)
 			return node, positionError(err, e.Pos)
 		}
+		if colTy.IsHost() {
+			// A host column reads the literal by the type's input (host-types.md §3).
+			return hostLiteralConst(colRT.host, e)
+		}
 		if colTy.IsEnum() {
 			// An enum column reads the literal by enum_in (spec/design/enum.md §2).
 			l, err := colRT.enum.parse(e.Literal.Str)
@@ -1862,6 +1877,12 @@ func resolveContainerAssignTy(s *scope, colTy dataType, colName string, e exprNo
 	if colTy.IsComposite() && ty.kind == rtComposite && !ty.comp.named {
 		return nil, positionError(recordCastError(colTy.Comp.Name, ""), exprLocation(e))
 	}
+	if colRT.kind == rtHost && !containerAssignable(ty, colRT) {
+		// A registered assignment or implicit cast converts the value (host-types.md §5.2).
+		if node, ok := hostAssignCast(s, node, ty, colRT); ok {
+			return node, nil
+		}
+	}
 	if !containerAssignable(ty, colRT) {
 		return nil, positionError(assignmentError("column "+colName+" is of type "+colTy.CanonicalName()+
 			" but expression is of type "+rtName(ty)), exprLocation(e))
@@ -1883,7 +1904,7 @@ func containerAssignable(rhs, col resolvedType) bool {
 		re, rok := resolvedRangeElementScalar(rhs.elem)
 		ce, cok := resolvedRangeElementScalar(col.elem)
 		return rok && cok && re == ce
-	case rtArray, rtComposite, rtEnum:
+	case rtArray, rtComposite, rtEnum, rtHost:
 		return resolvedTypeEqual(rhs, col)
 	default:
 		return false
@@ -2473,7 +2494,7 @@ func promote(a, b resolvedType) scalarType {
 func requireBool(t resolvedType, msg string) error {
 	if t.kind == rtInt || t.kind == rtText || t.kind == rtBpchar || t.kind == rtDecimal || t.kind == rtBytea || t.kind == rtUuid ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
-		t.kind == rtRange || t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum {
+		t.kind == rtRange || t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum || t.kind == rtHost {
 		return typeError(msg)
 	}
 	return nil

@@ -137,6 +137,10 @@ const (
 	// IntegritySkipMissingHostFunction means an expression names a host function the environment
 	// does not register.
 	IntegritySkipMissingHostFunction IntegritySkipReason = "missing_host_function"
+	// IntegritySkipMissingHostType means a GiST index is over a host type whose operator class the
+	// environment does not provide (unregistered, or registered at another component or version),
+	// so its entries cannot be derived.
+	IntegritySkipMissingHostType IntegritySkipReason = "missing_host_type"
 	// IntegritySkipMissingLoadedData means a collation or time zone the object pins is not loaded,
 	// or is loaded at another version (XX002).
 	IntegritySkipMissingLoadedData IntegritySkipReason = "missing_loaded_data"
@@ -193,6 +197,7 @@ var integrityFindingKinds = []IntegrityKind{
 var integritySkipReasons = []IntegritySkipReason{
 	IntegritySkipUnparsableDefinition,
 	IntegritySkipMissingHostFunction,
+	IntegritySkipMissingHostType,
 	IntegritySkipMissingLoadedData,
 	IntegritySkipTableUnreadable,
 	IntegritySkipIndexUnreadable,

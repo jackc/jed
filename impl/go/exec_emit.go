@@ -3081,6 +3081,8 @@ func valueToRExpr(v Value) *rExpr {
 		return &rExpr{kind: reConstJsonb, cJsonb: v.jsonb()}
 	case ValEnum:
 		return &rExpr{kind: reConstEnum, cEnum: v.enumLabel()}
+	case ValHost:
+		return &rExpr{kind: reConstHost, cHost: v}
 	default: // ValNull
 		return &rExpr{kind: reConstNull}
 	}
@@ -3267,9 +3269,10 @@ func writeRowKey(b *rowKeyBuilder, row []Value) {
 			// (spec/design/decimal.md §5).
 			b.WriteByte('d')
 			b.WriteString(v.decimal().canonicalString())
-		case ValBytea:
+		case ValBytea, ValHost:
 			// Length-prefix the raw bytes (held in Str; a distinct 'y' tag, so a bytea never
-			// collides with a text value of the same bytes).
+			// collides with a text value of the same bytes). A host body keys the same way: only
+			// values of one host type share a column.
 			b.WriteByte('y')
 			b.WriteString(strconv.Itoa(len(v.str())))
 			b.WriteByte(':')

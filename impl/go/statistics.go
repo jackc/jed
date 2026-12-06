@@ -682,6 +682,9 @@ func statisticsKeyValue(value Value, ty dataType) (Value, bool) {
 	if ty.Enum != nil {
 		return value, value.kind == ValEnum
 	}
+	if ty.Host != nil {
+		return value, value.kind == ValHost
+	}
 	if ty.Comp != nil || ty.Array != nil || ty.Record != nil {
 		return Value{}, false
 	}

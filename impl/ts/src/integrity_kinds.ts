@@ -86,6 +86,8 @@ export const IntegritySkipReason = {
   unparsableDefinition: "unparsable_definition",
   /** An expression names a host function the environment does not register. */
   missingHostFunction: "missing_host_function",
+  /** A GiST index is over a host type whose operator class the environment does not provide (unregistered, or registered at another component or version), so its entries cannot be derived. */
+  missingHostType: "missing_host_type",
   /** A collation or time zone the object pins is not loaded, or is loaded at another version (XX002). */
   missingLoadedData: "missing_loaded_data",
   /** The table's tree had a finding that left rows unread, so its indexes' agreement and its constraints are not checked. */

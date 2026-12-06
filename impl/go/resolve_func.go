@@ -697,6 +697,8 @@ func resolvedTypeEqual(a, b resolvedType) bool {
 		return resolvedTypeEqual(*a.elem, *b.elem)
 	case rtEnum:
 		return a.enum.Name == b.enum.Name
+	case rtHost:
+		return a.host.name == b.host.name
 	case rtComposite:
 		if a.comp.named != b.comp.named || a.comp.name != b.comp.name || len(a.comp.fields) != len(b.comp.fields) {
 			return false
@@ -2116,7 +2118,7 @@ func arrayParamElem(s *scope, t resolvedType) (colType, bool) {
 	if h := ctxOf(t); h != nil {
 		return scalarColType(*h), true
 	}
-	if (t.kind == rtComposite && t.comp.named) || t.kind == rtEnum {
+	if (t.kind == rtComposite && t.comp.named) || t.kind == rtEnum || t.kind == rtHost {
 		return containerParamType(s, t)
 	}
 	return colType{}, false
@@ -2184,7 +2186,7 @@ func resolveScalarArrayOperands(s *scope, lhs, array exprNode, ag *aggCtx, param
 	}
 	// A bare string literal or parameter x beside an enum array takes the element's enum type
 	// ('sad' = ANY(moods), enum.md §2).
-	if at.kind == rtArray && at.elem.kind == rtEnum {
+	if at.kind == rtArray && (at.elem.kind == rtEnum || at.elem.kind == rtHost) {
 		node, ty, ok, err := adoptContainerParam(s, lhs, *at.elem, params)
 		if err != nil {
 			return nil, resolvedType{}, nil, resolvedType{}, err

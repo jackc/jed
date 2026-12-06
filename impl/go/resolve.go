@@ -1064,7 +1064,7 @@ func (p *paramTypes) finalize() ([]colType, error) {
 
 // isScalar reports whether t is a scalar column type (not an array, range, or composite).
 func (t colType) isScalar() bool {
-	return !t.Composite && t.Elem == nil && t.RangeElem == nil && t.Enum == nil
+	return !t.Composite && t.Elem == nil && t.RangeElem == nil && t.Enum == nil && t.Host == nil
 }
 
 // unifyParamType unifies two inferred types for the same parameter: equal agrees; two integer
@@ -1225,6 +1225,9 @@ func hostTimeArrayParam(v Value, ty colType) (Value, error) {
 // assigned to the type is; a range value is canonicalized as a range constructor's result is; every
 // other value takes the storage coercion of a column of the type.
 func bindContainerParam(v Value, ty colType, label string, iz *inputZone) (Value, error) {
+	if ty.Host != nil {
+		return storeHost(v, ty.Host, false, label)
+	}
 	if v.kind == ValText && ty.Enum == nil {
 		switch {
 		case ty.Elem != nil:
@@ -1341,6 +1344,9 @@ func resolvedTypeOfCol(ty dataType, snap *snapshot) resolvedType {
 		}
 		return resolvedType{kind: rtEnum, enum: et}
 	}
+	if ty.Host != nil {
+		return resolvedType{kind: rtHost, host: resolveColType(ty, nil, nil).Host}
+	}
 	if ty.Comp == nil {
 		return resolvedTypeOf(ty.Scalar)
 	}
@@ -1435,6 +1441,9 @@ func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTy
 		}
 		for k, idx := range star {
 			c := starCols[k]
+			if err := starColumnAvailable(s, c.Type); err != nil {
+				return nil, nil, nil, nil, nil, err
+			}
 			// Each expanded column obeys the grouping rule exactly as a written reference would
 			// (aggregates.md §4): in a grouped projection it must be a grouping column (else 42803)
 			// and reads its group-row slot, never the flat input index.
@@ -1517,6 +1526,9 @@ func resolveProjections(s *scope, items selectItems, ag *aggCtx, params *paramTy
 				return nil, nil, nil, nil, nil, newError(UndefinedTable, "missing FROM-clause entry for table "+it.Expr.Qualifier)
 			}
 			for i := range slots {
+				if err := starColumnAvailable(s, table.Columns[i].Type); err != nil {
+					return nil, nil, nil, nil, nil, err
+				}
 				// The grouping rule applies per expanded column, as for bare `*` (aggregates.md §4).
 				node, _, err := collectColumn(s, ag, slots[i], table.Columns[i].Name)
 				if err != nil {
@@ -1820,6 +1832,13 @@ func resolveWholeRowRecord(s *scope, ag *aggCtx, e exprNode, w wholeRow) (*rExpr
 // CONSTANT, so it bypasses that rule and resolves to an reOuterColumn reading the enclosing row at
 // eval; its type is the ancestor column's.
 func resolveColumnRef(s *scope, ag *aggCtx, r resolved, name string) (*rExpr, resolvedType, error) {
+	// A column whose type is or contains an unavailable host type cannot be read (host-types.md §9).
+	if !r.layered && s.catalog != nil {
+		snap := s.catalog.readSnap()
+		if e := s.columnOf(r).Type.unavailableHost(snap.compositeType); e != nil {
+			return nil, resolvedType{}, e.unavailableErr()
+		}
+	}
 	if r.layered {
 		return resolveLayerRef(s, ag, r, name)
 	}
@@ -2487,6 +2506,8 @@ func resolvedOfParamType(ct colType) resolvedType {
 	switch {
 	case ct.Enum != nil:
 		return resolvedType{kind: rtEnum, enum: ct.Enum}
+	case ct.Host != nil:
+		return resolvedType{kind: rtHost, host: ct.Host}
 	case ct.Elem != nil:
 		e := resolvedOfParamType(*ct.Elem)
 		return resolvedType{kind: rtArray, elem: &e}
@@ -2598,6 +2619,13 @@ func adaptStringLiteralToContainer(s *scope, str string, pos srcPos, other resol
 			return nil, resolvedType{}, true, positionError(err, pos)
 		}
 		return &rExpr{kind: reConstEnum, cEnum: l}, other, true, nil
+	case rtHost:
+		// A host type reads the literal by its input (host-types.md §3).
+		v, err := parseHost(other.host, str)
+		if err != nil {
+			return nil, resolvedType{}, true, positionError(err, pos)
+		}
+		return &rExpr{kind: reConstHost, cHost: v}, other, true, nil
 	}
 	return nil, resolvedType{}, false, nil
 }
@@ -2608,6 +2636,10 @@ func adaptStringLiteralToContainer(s *scope, str string, pos srcPos, other resol
 func unifiedParamType(unified resolvedType) *colType {
 	if unified.kind == rtEnum {
 		return &colType{Enum: unified.enum, Name: unified.enum.Name, Scalar: scalarNone}
+	}
+	if unified.kind == rtHost {
+		ct := hostColType(unified.host)
+		return &ct
 	}
 	if h := scalarForParamHint(unified); h != nil {
 		ct := scalarColType(*h)
@@ -2629,6 +2661,8 @@ func containerParamType(s *scope, rt resolvedType) (colType, bool) {
 			elem = resolveColType(compositeT(rt.elem.comp.name), s.catalog.readSnap().types, s.catalog.readSnap().enums)
 		} else if rt.elem.kind == rtEnum {
 			elem = colType{Enum: rt.elem.enum, Name: rt.elem.enum.Name, Scalar: scalarNone}
+		} else if rt.elem.kind == rtHost {
+			elem = hostColType(rt.elem.host)
 		} else {
 			return colType{}, false
 		}
@@ -2648,6 +2682,9 @@ func containerParamType(s *scope, rt resolvedType) (colType, bool) {
 	case rtEnum:
 		// An enum parameter takes a text value read by enum_in (spec/design/enum.md §2).
 		return colType{Enum: rt.enum, Name: rt.enum.Name, Scalar: scalarNone}, true
+	case rtHost:
+		// A host parameter takes a host value or a text value read by the input (host-types.md §3).
+		return hostColType(rt.host), true
 	}
 	return colType{}, false
 }
@@ -3043,6 +3080,14 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			params.noteInputZone(iz)
 			return node, rt, positionError(err, e.Pos)
 		}
+		// A host type name (`inet '10.0.0.1'`) reads the string by the type's input (host-types.md §3).
+		if h := hostRegistryOf(s).hostType(e.TypeLitName); h != nil {
+			v, err := parseHost(h, e.TypeLitText)
+			if err != nil {
+				return nil, resolvedType{}, positionError(err, e.Pos)
+			}
+			return &rExpr{kind: reConstHost, cHost: v}, resolvedType{kind: rtHost, host: h}, nil
+		}
 		// An enum type name (`mood 'ok'`) reads the string by enum_in (enum.md §2).
 		if et := s.catalog.readSnap().enumType(e.TypeLitName); et != nil {
 			s.catalog.traceType(et.Name)
@@ -3170,6 +3215,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		params.nonimmutable = params.nonimmutable || (srcT.kind == rtTimestamptz && !strings.EqualFold(e.Extract.Field, "epoch"))
 		return &rExpr{kind: reExtract, cText: e.Extract.Field, operand: srcR}, resolvedType{kind: rtDecimal}, nil
 	case exprCast:
+		if r, t, done, err := resolveHostCast(s, e, ag, params); done {
+			return r, t, err
+		}
 		// An array cast target `…::T[]` (spec/design/array.md §7). v1 supports only the
 		// string-literal form `'{…}'::T[]` and a bare NULL; every other array cast (runtime
 		// text→array, array→text, element-wise array→array) is a documented 0A000 narrowing.
@@ -3253,6 +3301,15 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 						return rinner, resultRT, nil
 					}
 					return arrayCast(rinner), resultRT, nil
+				}
+				// A host element on either side: the I/O casts and registered casts one level down
+				// (host-types.md §5).
+				if ity.elem.kind == rtHost || elemCol.Host != nil {
+					node, err := resolveHostArrayCast(s, *ity.elem, elemCol, elemRT, arrayCast(rinner))
+					if err != nil {
+						return nil, resolvedType{}, err
+					}
+					return node, resultRT, nil
 				}
 				// Element-wise text[] → enum[] (enum_in per element) and enum[] → text[] (the label
 				// per element) — the enum casts one level down (enum.md §2); stable. Any other pair
@@ -5395,6 +5452,7 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
+			rl, lt, rr, rt = reconcileHostComparison(s, rl, lt, rr, rt)
 		}
 		if err := classifyComparable(lt, rt); err != nil {
 			return nil, resolvedType{}, err
@@ -5829,6 +5887,13 @@ func castToText(rinner *rExpr, ity resolvedType, target scalarType, varcharLen *
 			return &rExpr{kind: reCast, operand: node, result: target, varchar: varcharLen}, nil
 		}
 		return node, nil
+	case rtHost:
+		// host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable.
+		node := &rExpr{kind: reCompositeCast, operand: rinner}
+		if varcharLen != nil {
+			return &rExpr{kind: reCast, operand: node, result: target, varchar: varcharLen}, nil
+		}
+		return node, nil
 	default:
 		return nil, newError(FeatureNotSupported, "casting to text is not supported yet")
 	}
@@ -5966,6 +6031,20 @@ func adaptLiteralsToEnum(exprs []exprNode, nodes []**rExpr, types []resolvedType
 		if t.kind == rtEnum {
 			et = t.enum
 			break
+		}
+		if t.kind == rtHost {
+			// A host type reads each bare string literal by its input (host-types.md §3).
+			for i, e := range exprs {
+				if e.Kind == exprLiteral && e.Literal != nil && e.Literal.Kind == literalText {
+					node, err := hostLiteralConst(t.host, e)
+					if err != nil {
+						return err
+					}
+					*nodes[i] = node
+					types[i] = t
+				}
+			}
+			return nil
 		}
 	}
 	if et == nil {

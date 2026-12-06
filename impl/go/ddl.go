@@ -662,6 +662,16 @@ func (db *engine) indexColumnTypeGate(kind indexKind, ty dataType) error {
 			return newError(FeatureNotSupported, "a gin index on "+ty.CanonicalName()+" is not supported yet")
 		}
 	case indexGist:
+		if ty.Host != nil {
+			// A host type is indexable when it registers a GiST opclass (host-types.md §7).
+			if e := ty.Host.entry; e != nil && e.unavailable != "" {
+				return e.unavailableErr()
+			} else if e != nil && e.gist != nil {
+				return nil
+			}
+			return newError(UndefinedObject,
+				"data type "+ty.CanonicalName()+" has no default operator class for access method gist")
+		}
 		if ty.IsRange() || isGistScalarType(ty) {
 			return nil
 		}
@@ -682,7 +692,8 @@ func (db *engine) indexColumnTypeGate(kind indexKind, ty dataType) error {
 // calls.
 func (db *engine) typeIsKeyable(ty dataType) bool {
 	switch {
-	case ty.Enum != nil:
+	case ty.Enum != nil, ty.Host != nil:
+		// A host type keys as its body's bytea key (host-types.md §1).
 		return true
 	case ty.Comp != nil:
 		return resolveColType(ty, db.readSnap().types, db.readSnap().enums).keyable()
@@ -3154,7 +3165,7 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 						return outcome{}, err
 					}
 					prepCost += m.Accrued
-					if target.Type.IsEnum() || target.Domain != nil {
+					if target.Type.IsEnum() || target.Type.IsHost() || target.Domain != nil {
 						// An enum or domain column keeps no constant default: the converted value becomes
 						// the expression default of its literal (enum.md §4, domain.md §7), and NULL no
 						// default.
@@ -3783,7 +3794,7 @@ func (db *engine) buildDomainDefault(ty dataType, name string, def *defaultDef) 
 		return nil, nil
 	}
 	switch {
-	case ty.IsComposite() || ty.IsEnum():
+	case ty.IsComposite() || ty.IsEnum() || ty.IsHost():
 		return db.buildContainerDefault(ty, name, def)
 	case ty.isScalar():
 		sty := ty.Scalar
@@ -3832,7 +3843,7 @@ func (db *engine) buildAlterDefault(col catColumn, def *defaultDef) (*Value, *de
 		if isBareNullDefault(def) {
 			return nil, nil, nil
 		}
-		if col.Type.IsComposite() || col.Type.IsEnum() {
+		if col.Type.IsComposite() || col.Type.IsEnum() || col.Type.IsHost() {
 			de, err := db.buildContainerDefault(col.Type, col.Name, def)
 			return nil, de, err
 		}
@@ -4580,6 +4591,11 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 		// columns, validate it is immutable + indexable-typed, and store its canonical text
 		// (persisted, format_version 26). Expression keys are B-tree only this slice — GIN/GiST take
 		// a single plain column.
+		if elem.Opclass != "" && (elem.isExpr() || !opclassIsDefault(kind, columns, table.ColumnIndex(elem.Column), elem.Opclass)) {
+			if elem.isExpr() || table.ColumnIndex(elem.Column) >= 0 {
+				return outcome{}, newError(UndefinedObject, fmt.Sprintf("operator class %q does not exist for access method %q", elem.Opclass, indexMethodName(kind)))
+			}
+		}
 		if elem.isExpr() {
 			if kind != indexBtree {
 				return outcome{}, newError(FeatureNotSupported,

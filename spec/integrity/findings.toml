@@ -296,6 +296,10 @@ reason = "missing_host_function"
 description = "An expression names a host function the environment does not register."
 
 [[skip]]
+reason = "missing_host_type"
+description = "A GiST index is over a host type whose operator class the environment does not provide (unregistered, or registered at another component or version), so its entries cannot be derived."
+
+[[skip]]
 reason = "missing_loaded_data"
 description = "A collation or time zone the object pins is not loaded, or is loaded at another version (XX002)."
 

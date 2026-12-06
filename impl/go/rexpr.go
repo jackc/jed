@@ -1473,6 +1473,14 @@ type rExpr struct {
 	// reHostFunc: the call is a host OPERATOR (cText its symbol), rendered infix (extensibility.md
 	// §4.2.2).
 	hostOp bool
+	// reHostFunc: the function's declared argument types (shared with the registry entry), so a
+	// GiST match can check an operator's operand types without the registry.
+	hostArgs []hostSigType
+	// reArrayCast with a host element on either side (host-types.md §5): hostElemMode is
+	// hostElemCall (each element through registered cast function hostElemFn), hostElemInput (text
+	// elements through castElem.Host's input) or hostElemOutput (host elements to text by output).
+	hostElemMode uint8
+	hostElemFn   int
 	// reEnumFunc: the support function and the enum type's label table captured at resolve.
 	efunc  enumFunc
 	enumTy *enumType

@@ -17,7 +17,7 @@ func hostRegistryOf(s *scope) *hostRegistry {
 // host operator spelled label.
 func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bool) (*rExpr, resolvedType) {
 	fn := reg.function(id)
-	return &rExpr{kind: reHostFunc, index: id, cText: label, sargs: rargs, result: fn.result.scalar, hostOp: op},
+	return &rExpr{kind: reHostFunc, index: id, cText: label, sargs: rargs, result: fn.result.scalar, hostOp: op, hostArgs: fn.argTypes},
 		fn.result.resolved()
 }
 
@@ -109,7 +109,34 @@ func resolveHostOperator(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes
 	if r, t, ok, err := resolveCoercedHostCall(s, fc, ids, rargs, tys, true, ag, params); err != nil || ok {
 		return r, t, ok, err
 	}
-	if literals := bareStringLiterals(fc.Args); literals != nil {
+	// PostgreSQL's operator rule: an unknown-typed operand (a bare string literal, NULL or $N) is
+	// first assumed to have the other operand's type, and an exact match on that wins
+	// (host-types.md §6.2).
+	literals := bareStringLiterals(fc.Args)
+	for i := 0; i < 2; i++ {
+		lit := literals != nil && literals[i]
+		if !lit && tys[i].kind != rtNull {
+			continue
+		}
+		known, ok := sigOfResolved(tys[1-i])
+		if !ok || (literals != nil && literals[1-i]) || tys[1-i].kind == rtNull {
+			continue
+		}
+		for _, id := range ids {
+			if !sameSig(reg.function(id).argTypes, []hostSigType{known, known}) {
+				continue
+			}
+			t, err := adoptHostSlot(s, *fc.Args[i], lit, known, &rargs[i], ag, params)
+			if err != nil {
+				return nil, resolvedType{}, false, err
+			}
+			tys[i] = t
+			params.attemptUnsafe = true
+			r, rt := hostCallNode(reg, id, sym, rargs, true)
+			return r, rt, true, nil
+		}
+	}
+	if literals != nil {
 		return resolveHostLiteralCall(s, fc, ids, rargs, tys, literals, true, ag, params)
 	}
 	return nil, resolvedType{}, false, nil
@@ -243,3 +270,290 @@ func builtinOperatorAccepts(op binaryOp, left, right hostSigType) (accepted bool
 
 // hostOperatorText renders a host operator call for EXPLAIN.
 func hostOperatorText(sym string, l, r string) string { return fmt.Sprintf("(%s %s %s)", l, sym, r) }
+
+// resolveHostCast resolves a CAST whose target or operand is a host type (host-types.md §5):
+// done=false leaves every other cast to the built-in resolution. A registered cast of the pair
+// wins over the I/O casts.
+func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	reg := hostRegistryOf(s)
+	if reg == nil || len(reg.types) == 0 {
+		return nil, resolvedType{}, false, nil
+	}
+	c := e.Cast
+	in := c.Inner
+	if h := reg.hostType(c.TypeName); h != nil {
+		if c.TypeMod != nil {
+			return nil, resolvedType{}, true, newError(SyntaxError, fmt.Sprintf("type modifier is not allowed for type %q", h.name))
+		}
+		target := resolvedType{kind: rtHost, host: h}
+		switch {
+		case in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalText:
+			node, err := hostLiteralConst(h, in)
+			return node, target, true, err
+		case in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalNull:
+			return &rExpr{kind: reConstNull}, target, true, nil
+		case in.Kind == exprParam:
+			ct := hostColType(h)
+			r, t, err := resolveParamNode(s, in, &ct, target, params)
+			return r, t, true, err
+		}
+		rinner, ity, err := resolve(s, in, nil, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, true, err
+		}
+		if ity.kind == rtNull || (ity.kind == rtHost && ity.host.name == h.name) {
+			return rinner, target, true, nil
+		}
+		if src, ok := sigOfResolved(ity); ok {
+			if hc := reg.cast(src, hostSig(h)); hc != nil {
+				params.attemptUnsafe = true
+				return hostCastNode(reg, hc, rinner), target, true, nil
+			}
+		}
+		if ity.kind == rtText || ity.kind == rtBpchar {
+			to := hostColType(h)
+			return &rExpr{kind: reCompositeCast, operand: rinner, castElem: &to}, target, true, nil
+		}
+		return nil, resolvedType{}, true, newError(CannotCoerce, "cannot cast type "+rtName(ity)+" to "+h.name)
+	}
+	// A host operand to a non-host target: a registered cast, else the I/O cast to text, else 42846.
+	if isAdaptableOperand(in) || in.Kind == exprParam {
+		return nil, resolvedType{}, false, nil
+	}
+	if _, isArr := cutArraySuffix(c.TypeName); isArr {
+		return nil, resolvedType{}, false, nil
+	}
+	rinner, ity, err := resolve(s, in, nil, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, true, err
+	}
+	if ity.kind != rtHost {
+		return nil, resolvedType{}, false, nil
+	}
+	target, tm, err := resolveTypeAndTypmod(c.TypeName, c.TypeMod)
+	if err != nil {
+		return nil, resolvedType{}, true, err
+	}
+	if hc := reg.cast(hostSig(ity.host), scalarSig(target)); hc != nil {
+		params.attemptUnsafe = true
+		node := hostCastNode(reg, hc, rinner)
+		if target.IsTextLike() && tm.VarcharLen != nil {
+			if target.IsBpchar() {
+				node, err = castToBpchar(node, resolvedType{kind: rtText}, tm.VarcharLen, params)
+			} else {
+				node, err = castToText(node, resolvedType{kind: rtText}, target, tm.VarcharLen, params)
+			}
+		}
+		return node, resolvedTypeOf(target), true, err
+	}
+	switch {
+	case target.IsBpchar():
+		node, err := castToBpchar(rinner, ity, tm.VarcharLen, params)
+		return node, resolvedType{kind: rtBpchar}, true, err
+	case target.IsText():
+		node, err := castToText(rinner, ity, target, tm.VarcharLen, params)
+		return node, resolvedType{kind: rtText}, true, err
+	}
+	return nil, resolvedType{}, true, newError(CannotCoerce, "cannot cast type "+ity.host.name+" to "+target.CanonicalName())
+}
+
+// hostAssignCast converts node (of type from) to the assignment target to by a registered
+// assignment or implicit cast (host-types.md §5.2); ok=false when none applies.
+func hostAssignCast(s *scope, node *rExpr, from, to resolvedType) (*rExpr, bool) {
+	reg := hostRegistryOf(s)
+	src, ok1 := sigOfResolved(from)
+	dst, ok2 := sigOfResolved(to)
+	if reg == nil || !ok1 || !ok2 {
+		return nil, false
+	}
+	c := reg.cast(src, dst)
+	if c == nil || c.context == CastExplicit {
+		return nil, false
+	}
+	return hostCastNode(reg, c, node), true
+}
+
+// reconcileHostComparison applies a registered implicit cast between the operands of a comparison
+// whose types differ and include a host type (host-types.md §5.2): S → T when only that direction
+// is implicit, T → S when only the reverse is. With neither or both, the operands are returned
+// unchanged and classifyComparable rejects them (42883).
+func reconcileHostComparison(s *scope, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType) (*rExpr, resolvedType, *rExpr, resolvedType) {
+	if lt.kind != rtHost && rt.kind != rtHost {
+		return rl, lt, rr, rt
+	}
+	reg := hostRegistryOf(s)
+	ls, ok1 := sigOfResolved(lt)
+	rs, ok2 := sigOfResolved(rt)
+	if reg == nil || !ok1 || !ok2 || ls.equal(rs) {
+		return rl, lt, rr, rt
+	}
+	toR, toL := reg.implicitCast(ls, rs), reg.implicitCast(rs, ls)
+	switch {
+	case toR != nil && toL == nil:
+		return hostCastNode(reg, toR, rl), rt, rr, rt
+	case toL != nil && toR == nil:
+		return rl, lt, hostCastNode(reg, toL, rr), lt
+	}
+	return rl, lt, rr, rt
+}
+
+// hostStoreCastAt is a registered assignment cast applied to one source column of INSERT … SELECT.
+type hostStoreCastAt struct {
+	pos  int
+	cast *hostCastEntry
+}
+
+// hostStoreCast returns the registered assignment-or-implicit cast storing a value of type from
+// into a slot of type to, when they differ and at least one is a host type; nil otherwise.
+func hostStoreCast(reg *hostRegistry, from, to resolvedType) *hostCastEntry {
+	if reg == nil || (from.kind != rtHost && to.kind != rtHost) {
+		return nil
+	}
+	src, ok1 := sigOfResolved(from)
+	dst, ok2 := sigOfResolved(to)
+	if !ok1 || !ok2 || src.equal(dst) {
+		return nil
+	}
+	c := reg.cast(src, dst)
+	if c == nil || c.context == CastExplicit {
+		return nil
+	}
+	return c
+}
+
+// applyHostStoreCasts runs each column's cast function over the materialized source rows, charging
+// the function's declared cost per non-NULL value, as a call would.
+func applyHostStoreCasts(reg *hostRegistry, casts []hostStoreCastAt, rows [][]Value, m *costMeter) error {
+	for _, c := range casts {
+		hf := reg.function(c.cast.fn)
+		for _, row := range rows {
+			v := row[c.pos]
+			if v.kind == ValNull {
+				continue
+			}
+			m.Charge(hf.cost)
+			if err := m.Checkpoint(); err != nil {
+				return err
+			}
+			out, err := hf.callOne([]Value{v})
+			if err != nil {
+				return err
+			}
+			if !valueMatchesResult(out, hf.result) {
+				return newError(DataException, "host function returned a value not matching its declared result type "+hf.result.CanonicalName())
+			}
+			if out.kind == ValHost && out.hostType() != hf.result.host {
+				out = hostValueOf(hf.result.host, out.str())
+			}
+			row[c.pos] = out
+		}
+	}
+	return nil
+}
+
+// The element conversions of a host array cast (rExpr.hostElemMode).
+const (
+	hostElemCall uint8 = iota + 1
+	hostElemInput
+	hostElemOutput
+)
+
+// resolveHostArrayCast completes an element-wise array cast with a host element on either side:
+// a registered cast of the element pair (any context — this is an explicit cast), else
+// text[] → H[] by the input or H[] → text[] by the output, else 42846 (host-types.md §5).
+func resolveHostArrayCast(s *scope, from resolvedType, elemCol colType, to resolvedType, node *rExpr) (*rExpr, error) {
+	reg := hostRegistryOf(s)
+	src, ok1 := sigOfResolved(from)
+	dst, ok2 := sigOfResolved(to)
+	if ok1 && ok2 {
+		if c := reg.cast(src, dst); c != nil {
+			node.hostElemMode, node.hostElemFn = hostElemCall, c.fn
+			return node, nil
+		}
+	}
+	switch {
+	case from.kind == rtText && elemCol.Host != nil:
+		node.hostElemMode = hostElemInput
+		return node, nil
+	case from.kind == rtHost && elemCol.Host == nil && elemCol.isScalar() && elemCol.Scalar == scalarText:
+		node.hostElemMode = hostElemOutput
+		return node, nil
+	}
+	return nil, newError(CannotCoerce, fmt.Sprintf("cannot cast type %s[] to %s[]", rtName(from), rtName(to)))
+}
+
+// evalHostArrayCast converts every present element of an array by the node's host element mode.
+func (e *rExpr) evalHostArrayCast(v Value, env *evalEnv, m *costMeter) (Value, error) {
+	src := v.arrayVal()
+	out := make([]Value, len(src.Elements))
+	var hf *hostFuncEntry
+	if e.hostElemMode == hostElemCall {
+		hf = env.exec.session.env.hosts.function(e.hostElemFn)
+	}
+	for i, el := range src.Elements {
+		if el.kind == ValNull {
+			out[i] = el
+			continue
+		}
+		switch e.hostElemMode {
+		case hostElemCall:
+			m.Charge(hf.cost)
+			if err := m.Checkpoint(); err != nil {
+				return Value{}, err
+			}
+			r, err := hf.callOne([]Value{el})
+			if err != nil {
+				return Value{}, err
+			}
+			if !valueMatchesResult(r, hf.result) {
+				return Value{}, newError(DataException, "host function returned a value not matching its declared result type "+hf.result.CanonicalName())
+			}
+			if r.kind == ValHost && r.hostType() != hf.result.host {
+				r = hostValueOf(hf.result.host, r.str())
+			}
+			out[i] = r
+		case hostElemInput:
+			r, err := parseHost(e.castElem.Host, el.str())
+			if err != nil {
+				return Value{}, err
+			}
+			out[i] = r
+		default:
+			out[i] = TextValue(hostOutput(el))
+		}
+	}
+	return arrayValueOf(&ArrayVal{Dims: src.Dims, Lbounds: src.Lbounds, Elements: out}), nil
+}
+
+// gistHostMatch finds the first WHERE AND-chain conjunct a host GiST opclass on colGlobal
+// accelerates (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type)
+// the opclass lists, with the column on the left and Q a constant. Returns Q and the symbol.
+func gistHostMatch(_ *hostRegistry, filter *rExpr, colGlobal int, g *hostGistEntry) (*rExpr, string, bool) {
+	if filter == nil || g == nil {
+		return nil, "", false
+	}
+	if filter.kind == reAnd {
+		if q, sym, ok := gistHostMatch(nil, filter.lhs, colGlobal, g); ok {
+			return q, sym, true
+		}
+		return gistHostMatch(nil, filter.rhs, colGlobal, g)
+	}
+	if filter.kind == reHostFunc && filter.hostOp && len(filter.sargs) == 2 && len(filter.hostArgs) == 2 &&
+		isColumn(filter.sargs[0], colGlobal) && rexprIsConstant(filter.sargs[1]) &&
+		g.accelerates(filter.cText, filter.hostArgs[1]) {
+		return filter.sargs[1], filter.cText, true
+	}
+	return nil, "", false
+}
+
+// starColumnAvailable is the XX002 of expanding (`*`, `t.*`) a column whose type is or contains an
+// unavailable host type (host-types.md §9).
+func starColumnAvailable(s *scope, ty dataType) error {
+	if s.catalog == nil {
+		return nil
+	}
+	if e := ty.unavailableHost(s.catalog.readSnap().compositeType); e != nil {
+		return e.unavailableErr()
+	}
+	return nil
+}

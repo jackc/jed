@@ -215,8 +215,28 @@ func pushArrayElementType(out []byte, elem dataType, tm typmod) []byte {
 		out = appendU16(out, uint16(len(elem.Enum.Name)))
 		return append(out, elem.Enum.Name...)
 	}
+	if elem.Host != nil {
+		// A host-type element (v67): type code 25 + the type's descriptor (host-types.md §8).
+		return pushHostType(out, elem.Host)
+	}
 	out = append(out, typeCodeForScalar(elem.Scalar))
 	return pushScalarTypmod(out, elem.Scalar, tm)
+}
+
+// pushHostType appends code 25 ‖ the host type's descriptor (host-types.md §8).
+func pushHostType(out []byte, h *hostTypeRef) []byte {
+	out = append(out, typeCodeHost)
+	return appendHostTypeDescriptor(out, h.Name, h.ComponentID, h.Version)
+}
+
+// readHostType reads a host type's descriptor after its code 25 as an unbound catalog type; the
+// loader binds it to the environment (host-types.md §9).
+func readHostType(buf []byte, pos *int) (dataType, error) {
+	ref, err := readHostTypeDescriptor(buf, pos)
+	if err != nil {
+		return dataType{}, err
+	}
+	return dataType{Host: ref, Scalar: scalarNone}, nil
 }
 
 // pushNamedType appends code ‖ u16 name_len ‖ name — a by-name type reference (composite 14, enum
@@ -260,6 +280,10 @@ func readArrayElementType(buf []byte, pos *int) (dataType, typmod, error) {
 			return dataType{}, typmod{}, err
 		}
 		return enumT(name), typmod{}, nil
+	}
+	if code == typeCodeHost {
+		t, err := readHostType(buf, pos)
+		return t, typmod{}, err
 	}
 	s, ok := scalarForTypeCode(code)
 	if !ok {
@@ -922,8 +946,8 @@ func encodeScalar(ty scalarType, v Value) []byte {
 		// jsonb: present tag, then the self-delimiting tagged-node tree (spec/design/json.md §2).
 		out := []byte{0x00} // present
 		return encodeJsonbBody(v.jsonb(), out)
-	case ValText, ValBpchar, ValBytea:
-		// text / bpchar (UTF-8) and bytea (raw bytes) share the compact length-prefixed body; all
+	case ValText, ValBpchar, ValBytea, ValHost:
+		// text / bpchar (UTF-8), bytea (raw bytes) and a host body (host-types.md §8) share the compact length-prefixed body; all
 		// hold their bytes in Str, so the on-disk form is identical.
 		out := make([]byte, 0, 3+len(v.str()))
 		out = append(out, 0x00) // present
@@ -1985,6 +2009,7 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 			if err != nil {
 				return nil, err
 			}
+			env.hosts.bindDataType(d.Type)
 			pendingDomains = append(pendingDomains, d)
 			continue
 		}
@@ -2008,6 +2033,9 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 			ct, err := decodeCompositeTypeEntry(payload, &pos)
 			if err != nil {
 				return nil, err
+			}
+			for _, f := range ct.Fields {
+				env.hosts.bindDataType(f.Type)
 			}
 			if snap.domains[ct.Name] != nil {
 				return nil, newError(DataCorrupted, "type "+ct.Name+" is both a composite and a domain")
@@ -2066,6 +2094,9 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 		table, err := decodeTableEntry(payload, &pos, pcap)
 		if err != nil {
 			return nil, err
+		}
+		for _, c := range table.Columns {
+			env.hosts.bindDataType(c.Type)
 		}
 		if err := eraseLoadedColumns(snap, table); err != nil {
 			return nil, err
@@ -3748,6 +3779,10 @@ func valuePayload(ty colType, v Value) []byte {
 // valueFromStringPayload is valueFromPayload for a text / bytea / json payload already held as a
 // string (stringPayload types), so the value takes the string without another copy.
 func valueFromStringPayload(ty colType, payload string) (Value, error) {
+	if ty.Host != nil {
+		// A host value's body is a bytea's (host-types.md §8).
+		return hostValueOf(ty.Host, payload), nil
+	}
 	switch {
 	case ty.Scalar.IsText():
 		if !utf8.ValidString(payload) {
@@ -3772,6 +3807,9 @@ func valueFromStringPayload(ty colType, payload string) (Value, error) {
 // valueFromPayload reconstructs a value from the P(v) content gathered from its overflow chain
 // (inverse of valuePayload) — large-values.md §12.
 func valueFromPayload(ty colType, payload []byte) (Value, error) {
+	if ty.Host != nil {
+		return hostValueOf(ty.Host, string(payload)), nil
+	}
 	if ty.Elem != nil {
 		// An array's payload is its body; decode it with a fresh cursor (spec/design/array.md §4).
 		pos := 0
@@ -4311,6 +4349,9 @@ func compositeTypeEntryBytes(ct *compositeType) []byte {
 			out = append(out, 21)
 			out = appendU16(out, uint16(len(f.Type.Enum.Name)))
 			out = append(out, f.Type.Enum.Name...)
+		} else if f.Type.Host != nil {
+			// A host-typed field (v67): type code 25 + the type's descriptor (host-types.md §8).
+			out = pushHostType(out, f.Type.Host)
 		} else if f.Type.Array != nil {
 			// An array-typed field (spec/design/array.md §12): type_code 15, then the same inline
 			// element-type descriptor an array column uses (§3), before the flags byte — mirroring
@@ -4539,6 +4580,10 @@ func decodeCompositeTypeEntry(buf []byte, pos *int) (*compositeType, error) {
 				return nil, err
 			}
 			fty = enumT(tn)
+		} else if tc == typeCodeHost {
+			if fty, err = readHostType(buf, pos); err != nil {
+				return nil, err
+			}
 		} else if tc == 15 {
 			// An array-typed field (spec/design/array.md §12): the element-type descriptor, then
 			// (below) the flags byte — the inverse of the array arm in compositeTypeEntryBytes.
@@ -5469,7 +5514,9 @@ func validateLoadedReferences(snap *snapshot) error {
 			if idx.Kind == indexGist {
 				for _, key := range idx.Keys {
 					ty := t.Columns[key.Col].Type
-					if _, isRange := ty.RangeElement(); !isRange && !isGistScalarType(ty) {
+					// A host column always decodes its bounds (u16 len ‖ bytes); whether the host
+					// provides its opclass routines is a per-handle verdict (host-types.md §9).
+					if _, isRange := ty.RangeElement(); !isRange && !isGistScalarType(ty) && ty.Host == nil {
 						return newError(DataCorrupted, "GiST index "+idx.Name+" column has no operator class")
 					}
 				}
@@ -5570,6 +5617,28 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 		}
 		if col.Domain != nil {
 			out = pushDomainColumn(out, &col)
+			continue
+		}
+		if col.Type.Host != nil {
+			// A host-type column (v67): type_code 25, flags, the type's descriptor in the typmod
+			// slot, then the expr-text — an enum column's layout (host-types.md §8).
+			out = append(out, typeCodeHost)
+			var flags byte
+			if col.NotNull {
+				flags |= 0b10
+			}
+			if col.DefaultExpr != nil {
+				flags |= 0b1000
+			}
+			if col.Generated != nil {
+				flags |= 0b1000_1000
+			}
+			out = append(out, flags)
+			out = appendHostTypeDescriptor(out, col.Type.Host.Name, col.Type.Host.ComponentID, col.Type.Host.Version)
+			if de := col.exprTextSlot(); de != nil {
+				out = appendU16(out, uint16(len(de.ExprText)))
+				out = append(out, de.ExprText...)
+			}
 			continue
 		}
 		if col.Type.Comp != nil || col.Type.Enum != nil {
@@ -7222,7 +7291,7 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 			columns = append(columns, col)
 			continue
 		}
-		if tc == 14 || tc == 21 {
+		if tc == 14 || tc == 21 || tc == typeCodeHost {
 			// A composite column (v9): flags, then the type name (spec/fileformat/format.md), then
 			// (v44, flags bit3) the expression DEFAULT's text. Only bit1 (not_null) and bit3
 			// (default_is_expr) may be set — a composite never has a constant default, an
@@ -7241,7 +7310,14 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 			if err != nil {
 				return nil, err
 			}
-			tname, err := readString(buf, pos)
+			var tname string
+			var hostTy dataType
+			if tc == typeCodeHost {
+				// A host-type column (v67): its descriptor in the typmod slot (host-types.md §8).
+				hostTy, err = readHostType(buf, pos)
+			} else {
+				tname, err = readString(buf, pos)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -7259,6 +7335,9 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 			cty := compositeT(tname)
 			if tc == 21 {
 				cty = enumT(tname)
+			}
+			if tc == typeCodeHost {
+				cty = hostTy
 			}
 			columns = append(columns, catColumn{
 				Name:        cname,
@@ -8220,6 +8299,14 @@ func readInlineBody(ty colType, buf []byte, pos *int, mode decodeMode) (Value, e
 	}
 	if ty.Enum != nil {
 		return readEnumBody(ty.Enum, buf, pos, mode)
+	}
+	if ty.Host != nil {
+		// A host value is a bytea body (host-types.md §8) carrying its type.
+		v, err := readInlineScalar(scalarBytea, buf, pos, mode)
+		if err != nil || v.kind != ValBytea {
+			return v, err
+		}
+		return hostValueOf(ty.Host, v.str()), nil
 	}
 	if ty.DecSlot != 0 {
 		// A fixed-width decimal slot: the unscaled integer, read at the column's scale (format.md

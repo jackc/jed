@@ -1470,6 +1470,9 @@ func renderRExpr(e *rExpr) string {
 		return quoteExplainText(UUIDValue(e.cBytea).String())
 	case reConstEnum:
 		return quoteExplainText(e.cEnum.Label)
+	case reConstHost:
+		// A host constant renders as 'OUTPUT'::name (host-types.md §3).
+		return quoteExplainText(e.cHost.String()) + "::" + e.cHost.hostType().name
 	case reEnumFunc:
 		return explainExprCall(e.efunc.name(), e.sargs)
 	case reConstTimestamp:
@@ -1543,7 +1546,7 @@ func renderRExpr(e *rExpr) string {
 		return renderRExpr(e.operand)
 	case reCompositeCast:
 		target := "text"
-		if e.castElem != nil && (e.castElem.Composite || e.castElem.Enum != nil) {
+		if e.castElem != nil && (e.castElem.Composite || e.castElem.Enum != nil || e.castElem.Host != nil) {
 			target = e.castElem.Name
 		}
 		return "cast(" + renderRExpr(e.operand) + " as " + target + ")"

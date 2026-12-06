@@ -896,6 +896,13 @@ func (ct colType) keyable() bool {
 // validateCompositeTypes (the two-pass load / CREATE TYPE gate) proved every reference exists and the
 // graph is acyclic before any store is built (spec/design/composite.md §3).
 func resolveColType(ty dataType, types map[string]*compositeType, enums map[string]*enumType) colType {
+	if ty.Host != nil {
+		e := ty.Host.entry
+		if e == nil {
+			e = &hostTypeEntry{name: ty.Host.Name, componentID: ty.Host.ComponentID, version: ty.Host.Version, unavailable: "it is not registered"}
+		}
+		return hostColType(e)
+	}
 	if ty.Enum != nil {
 		et := enums[ty.Enum.Name]
 		if et == nil {

@@ -901,6 +901,11 @@ func (k *integrityChecker) resolveForAgreement(table *catTable, def indexDef) (r
 	if verifyIndexTimezoneDeps(def.TimezoneDeps, env) != nil {
 		return resolvedIndex{}, IntegritySkipMissingLoadedData, nil
 	}
+	// A GiST index over a host type whose opclass this environment does not provide: its entries
+	// cannot be derived (host-types.md §9).
+	if def.Kind == indexGist && !gistOpsUsable(gistOpclassesFor(def.columnOrdinals(), table.Columns)) {
+		return resolvedIndex{}, IntegritySkipMissingHostType, nil
+	}
 	rindex, err := k.engine().resolveIndex(table, def)
 	if err != nil {
 		var ee *EngineError
@@ -1662,6 +1667,14 @@ func parseIntegrityGist(pg page, pcap pageCap, ops []gistOpclass) ([]integrityGi
 func gistBoundContains(outer, inner []gistBound) bool {
 	for i := range outer {
 		a, b := outer[i], inner[i]
+		if a.host != nil {
+			// A host bound covers another when their union is the outer bound itself (an
+			// unavailable opclass, whose routines are unknown, is not checked).
+			if a.host.usable() && len(a.hb) > 0 && !bytes.Equal(a.host.union(a.hb, b.hb), a.hb) {
+				return false
+			}
+			continue
+		}
 		if a.rng != nil || b.rng != nil {
 			if a.rng == nil || b.rng == nil || !rangeContains(a.rng, b.rng) {
 				return false

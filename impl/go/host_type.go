@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // Host types, host casts, host operators and host GiST opclasses (spec/design/host-types.md).
@@ -100,6 +102,16 @@ type hostTypeEntry struct {
 	gist        *hostGistEntry
 	// unavailable is the reason the type cannot be used ("" for a registered type).
 	unavailable string
+	// nameOnly marks the shared entry of a value built by name alone (HostValue), not yet bound.
+	nameOnly bool
+	// id is the interned id a Value carries (0 until first used; internID).
+	id atomic.Int64
+}
+
+// clone copies an entry's registration (not its interned id).
+func (e *hostTypeEntry) clone() *hostTypeEntry {
+	return &hostTypeEntry{name: e.name, componentID: e.componentID, version: e.version, input: e.input,
+		output: e.output, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly}
 }
 
 // hostGistEntry is a resolved host GiST opclass.
@@ -277,35 +289,80 @@ func (e *hostTypeEntry) unavailableErr() error {
 
 // ---- values ----------------------------------------------------------------------------------
 
-// hostDatum is the payload of a ValHost value: its type and its canonical body. t is nil only for a
-// value a host built with HostValue that the engine has not yet checked against a declared type.
-type hostDatum struct {
-	t    *hostTypeEntry
-	name string
-	body string
+// A ValHost value holds its canonical body in ref (a string, as a bytea's bytes are, so every byte
+// path — the codec, keys, comparison, hashing — treats it as a bytea) and its type's interned id
+// in num (hostTypeByID). A value a host built with HostValue carries a name-only entry until the
+// engine binds it to the declared type (bindHost).
+
+// hostTypeTable interns host type entries so a Value can carry its type in its integer word.
+var hostTypeTable struct {
+	mu       sync.Mutex
+	entries  atomic.Pointer[[]*hostTypeEntry]
+	nameOnly map[string]*hostTypeEntry
+}
+
+// internID returns e's interned id, assigning one on first use.
+func (e *hostTypeEntry) internID() int64 {
+	if id := e.id.Load(); id != 0 {
+		return id
+	}
+	hostTypeTable.mu.Lock()
+	defer hostTypeTable.mu.Unlock()
+	if id := e.id.Load(); id != 0 {
+		return id
+	}
+	var cur []*hostTypeEntry
+	if p := hostTypeTable.entries.Load(); p != nil {
+		cur = *p
+	}
+	next := make([]*hostTypeEntry, len(cur), len(cur)+1)
+	copy(next, cur)
+	next = append(next, e)
+	hostTypeTable.entries.Store(&next)
+	id := int64(len(next)) // ids start at 1
+	e.id.Store(id)
+	return id
+}
+
+// hostTypeByID is the entry an interned id names.
+func hostTypeByID(id int64) *hostTypeEntry { return (*hostTypeTable.entries.Load())[id-1] }
+
+// nameOnlyHostType is the shared entry of a host value built by name alone (HostValue).
+func nameOnlyHostType(name string) *hostTypeEntry {
+	hostTypeTable.mu.Lock()
+	e := hostTypeTable.nameOnly[name]
+	if e == nil {
+		if hostTypeTable.nameOnly == nil {
+			hostTypeTable.nameOnly = map[string]*hostTypeEntry{}
+		}
+		e = &hostTypeEntry{name: name, nameOnly: true}
+		hostTypeTable.nameOnly[name] = e
+	}
+	hostTypeTable.mu.Unlock()
+	return e
 }
 
 // HostValue builds a value of the host type named typeName with the given canonical body, to
 // return from a host function or bind as a parameter. The body is taken as canonical: it is not run
 // through the type's input.
 func HostValue(typeName string, body []byte) Value {
-	return Value{kind: ValHost, ref: &hostDatum{name: typeName, body: string(body)}}
+	return hostValueOf(nameOnlyHostType(typeName), string(body))
 }
 
 // hostValueOf builds a value of a registered (or placeholder) host type from its body.
 func hostValueOf(e *hostTypeEntry, body string) Value {
-	return Value{kind: ValHost, ref: &hostDatum{t: e, name: e.name, body: body}}
+	return Value{kind: ValHost, num: e.internID(), ref: body}
 }
 
-// host returns the payload of a ValHost value.
-func (v Value) host() *hostDatum { return v.ref.(*hostDatum) }
+// hostType returns the type entry of a ValHost value.
+func (v Value) hostType() *hostTypeEntry { return hostTypeByID(v.num) }
 
 // HostTypeName returns the type name of a host value ("" for any other kind).
 func (v Value) HostTypeName() string {
 	if v.kind != ValHost {
 		return ""
 	}
-	return v.host().name
+	return v.hostType().name
 }
 
 // HostBody returns the canonical body of a host value (nil for any other kind). The slice is a
@@ -314,30 +371,31 @@ func (v Value) HostBody() []byte {
 	if v.kind != ValHost {
 		return nil
 	}
-	return []byte(v.host().body)
+	return []byte(v.str())
 }
 
 // hostOutput renders a host value through its type's output.
-func (d *hostDatum) output() string {
-	if d.t == nil || d.t.output == nil {
+func hostOutput(v Value) string {
+	e := v.hostType()
+	if e.output == nil {
 		// An unchecked or unavailable value is never rendered by the engine (§9); a host printing
 		// its own unchecked value gets a neutral form.
-		return d.name + ":\\x" + fmt.Sprintf("%x", d.body)
+		return e.name + ":\\x" + fmt.Sprintf("%x", v.str())
 	}
-	return d.t.output([]byte(d.body))
+	return e.output([]byte(v.str()))
 }
 
 // bindHost attaches a host value to the expected type entry: a value built with HostValue carries
 // only a type name. A value of another type is 22000.
 func bindHost(v Value, e *hostTypeEntry) (Value, error) {
-	d := v.host()
-	if d.t == e {
+	t := v.hostType()
+	if t == e {
 		return v, nil
 	}
-	if d.name != e.name {
-		return Value{}, newError(DataException, fmt.Sprintf("a value of host type %s where %s was expected", d.name, e.name))
+	if t.name != e.name {
+		return Value{}, newError(DataException, fmt.Sprintf("a value of host type %s where %s was expected", t.name, e.name))
 	}
-	return hostValueOf(e, d.body), nil
+	return hostValueOf(e, v.str()), nil
 }
 
 // parseHost runs a host type's input over text (the I/O cast, a literal, a text parameter): a host
@@ -352,7 +410,7 @@ func parseHost(e *hostTypeEntry, text string) (Value, error) {
 		if errors.As(err, &ee) {
 			return Value{}, ee
 		}
-		return Value{}, newError(InvalidTextRepresentation, fmt.Sprintf("invalid input syntax for type %s: %q", e.name, text))
+		return Value{}, newError(InvalidTextRepresentation, fmt.Sprintf("invalid input syntax for type %s: \"%s\"", e.name, text))
 	}
 	return hostValueOf(e, string(body)), nil
 }
@@ -599,6 +657,9 @@ func (r *hostRegistry) hostType(name string) *hostTypeEntry {
 // name, component and version match, else an unavailable placeholder naming the reason
 // (host-types.md §9). Placeholders are cached so every reference to one identity shares one entry.
 func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
+	if r == nil {
+		return &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, unavailable: "it is not registered"}
+	}
 	e := r.hostType(ref.Name)
 	if e != nil && e.componentID == ref.ComponentID && e.version == ref.Version {
 		return e
@@ -731,4 +792,76 @@ func readSigType(buf []byte, pos *int) (hostSigType, error) {
 		return hostSigType{}, newError(DataCorrupted, "invalid host-dep type code")
 	}
 	return scalarSig(st), nil
+}
+
+// bindDataType binds every persisted host type reference in t (an array element included) to this
+// environment (host-types.md §9). A reference bound already is left as is.
+func (r *hostRegistry) bindDataType(t dataType) {
+	switch {
+	case t.Host != nil:
+		if t.Host.entry == nil {
+			t.Host.entry = r.bindType(t.Host)
+		}
+	case t.Array != nil:
+		r.bindDataType(*t.Array)
+	}
+}
+
+// unavailableHostColumn is the XX002 of a table with a column whose type is or contains an
+// unavailable host type (host-types.md §9), or nil.
+func (s *snapshot) unavailableHostColumn(t *catTable) error {
+	for _, c := range t.Columns {
+		if e := c.Type.unavailableHost(s.compositeType); e != nil {
+			return e.unavailableErr()
+		}
+	}
+	return nil
+}
+
+// leafBound is a row's GiST bound: LeafKey of its body, or the body itself when LeafKey is nil.
+func (g *hostGistEntry) leafBound(body string) []byte {
+	if g.leafKey == nil {
+		return []byte(body)
+	}
+	return g.leafKey([]byte(body))
+}
+
+// missingHostGist is the opclass of a GiST index over a host type whose opclass this environment
+// does not provide (an unavailable type, or one registered without an opclass): its bounds decode,
+// but it has no routines, so no resident tree is built and the index is never used (§9). A commit
+// still rewrites the R-tree from its unchanged leaf entries (gist.md §4.1), with every interior
+// bound empty — the empty union.
+var missingHostGist = &hostGistEntry{union: func(a, b []byte) []byte { return nil }}
+
+// usable reports whether the opclass has its routines (not missingHostGist).
+func (g *hostGistEntry) usable() bool { return g != nil && g != missingHostGist }
+
+// gistOpsUsable reports whether every host opclass of a GiST index has its routines.
+func gistOpsUsable(ops []gistOpclass) bool {
+	for _, op := range ops {
+		if op.host != nil && !op.host.usable() {
+			return false
+		}
+	}
+	return true
+}
+
+// missingGistErr is the XX002 of maintaining a GiST index over a host type whose opclass this
+// environment does not provide.
+func missingGistErr(h *hostTypeRef) error {
+	if h.entry != nil && h.entry.unavailable != "" {
+		return h.entry.unavailableErr()
+	}
+	return newError(CollationVersionMismatch, fmt.Sprintf("type %q is not available: it registers no GiST operator class", h.Name))
+}
+
+// opclassIsDefault reports whether a CREATE INDEX key's written opclass name is the default opclass
+// the key already gets: only a host type's registered GiST opclass is accepted this slice
+// (host-types.md §7.3). ci < 0 (an unknown column) answers false; the column error is raised later.
+func opclassIsDefault(kind indexKind, columns []catColumn, ci int, name string) bool {
+	if kind != indexGist || ci < 0 {
+		return false
+	}
+	h := columns[ci].Type.Host
+	return h != nil && h.entry != nil && h.entry.gist != nil && h.entry.gist.name == name
 }

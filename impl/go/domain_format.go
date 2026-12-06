@@ -104,6 +104,8 @@ func domainEntryBody(d *domainType) []byte {
 		out = pushNamedType(out, 14, d.Type.Comp.Name)
 	case d.Type.Enum != nil:
 		out = pushNamedType(out, 21, d.Type.Enum.Name)
+	case d.Type.Host != nil:
+		out = pushHostType(out, d.Type.Host)
 	case d.Type.Array != nil:
 		out = append(out, 15)
 		out = pushArrayElementType(out, *d.Type.Array, typmod{Decimal: d.Decimal, VarcharLen: d.VarcharLen, Temporal: d.Temporal})
@@ -189,6 +191,12 @@ func decodeDomainEntry(buf []byte, pos *int) (*domainType, error) {
 			return nil, err
 		}
 		d.Type = enumT(n)
+	case typeCodeHost:
+		t, err := readHostType(buf, pos)
+		if err != nil {
+			return nil, err
+		}
+		d.Type = t
 	case 15:
 		elem, dn, tm, err := readArrayElementDecl(buf, pos)
 		if err != nil {

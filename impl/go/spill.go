@@ -525,6 +525,12 @@ func spillWriteValue(w *bufio.Writer, v Value) {
 	case ValBytea:
 		_ = w.WriteByte(5)
 		spillWriteBytes(w, []byte(v.str()))
+	case ValHost:
+		// A host value — tag 26: its type's interned id (process-local, as a spill file is) then
+		// its body (host-types.md §3).
+		_ = w.WriteByte(26)
+		spillWriteU32(w, uint32(v.num))
+		spillWriteBytes(w, []byte(v.str()))
 	case ValUUID:
 		_ = w.WriteByte(6)
 		_, _ = w.Write([]byte(v.str())) // exactly 16 bytes
@@ -826,6 +832,13 @@ func spillReadValue(r *bufio.Reader) (Value, error) {
 	case 22:
 		body, err := spillReadBytes(r)
 		return JSONPathValue(string(body)), err
+	case 26:
+		id, err := spillReadU32(r)
+		if err != nil {
+			return Value{}, err
+		}
+		b, err := spillReadBytes(r)
+		return hostValueOf(hostTypeByID(int64(id)), string(b)), err
 	case 23:
 		label, err := spillReadBytes(r)
 		if err != nil {

@@ -807,6 +807,11 @@ func assignValue(v Value, dest any) error {
 			*d = v.enumLabel().Label
 			break
 		}
+		if v.kind == ValHost {
+			// A host value reads as its type's output (host-types.md §3).
+			*d = v.String()
+			break
+		}
 		if v.kind != ValText && v.kind != ValBpchar {
 			return typeErr(v, "string")
 		}
@@ -1070,6 +1075,8 @@ func kindName(k ValueKind) string {
 		return "jsonpath"
 	case ValEnum:
 		return "enum"
+	case ValHost:
+		return "host"
 	default:
 		return fmt.Sprintf("kind#%d", int(k))
 	}

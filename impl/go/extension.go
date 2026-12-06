@@ -247,8 +247,8 @@ func (f *hostFuncEntry) callBatch(args [][]Value, n int) ([]Value, error) {
 func (f *hostFuncEntry) coerceArg(i int, v Value) (out Value, needed bool) {
 	switch {
 	case f.argTypes[i].host != nil:
-		if v.kind == ValHost && v.host().t != f.argTypes[i].host {
-			return hostValueOf(f.argTypes[i].host, v.host().body), true
+		if v.kind == ValHost && v.hostType() != f.argTypes[i].host {
+			return hostValueOf(f.argTypes[i].host, v.str()), true
 		}
 		return v, false
 	case f.argTypes[i].scalar == scalarDecimal && v.kind == ValInt:
@@ -343,10 +343,10 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 	r := &hostRegistry{typesByName: make(map[string]*hostTypeEntry, len(b.types))}
 	remap := make(map[*hostTypeEntry]*hostTypeEntry, len(b.types))
 	for _, e := range b.types {
-		c := *e
-		remap[e] = &c
-		r.types = append(r.types, &c)
-		r.typesByName[c.name] = &c
+		c := e.clone()
+		remap[e] = c
+		r.types = append(r.types, c)
+		r.typesByName[c.name] = c
 	}
 	sig := func(t hostSigType) hostSigType {
 		if t.host != nil {
@@ -479,7 +479,7 @@ func (r *hostRegistry) function(id int) *hostFuncEntry { return &r.functions[id]
 // violation). NULL is always valid (a strict function may still return NULL for non-null args).
 func valueMatchesResult(v Value, sig hostSigType) bool {
 	if sig.host != nil || v.kind == ValHost {
-		return v.kind == ValNull || (v.kind == ValHost && sig.host != nil && v.host().name == sig.host.name)
+		return v.kind == ValNull || (v.kind == ValHost && sig.host != nil && v.hostType().name == sig.host.name)
 	}
 	ty := sig.scalar
 	switch v.kind {

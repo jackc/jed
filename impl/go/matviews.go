@@ -51,6 +51,10 @@ func (db *engine) rejectMatviewWrite(name string) error {
 	if !db.matviewFill && db.readSnap().matview(name) != nil {
 		return newError(WrongObjectType, fmt.Sprintf("cannot change materialized view \"%s\"", name))
 	}
+	// A write to a table with a column of an unavailable host type is XX002 (host-types.md §9).
+	if t, ok := db.readSnap().table(name); ok {
+		return db.readSnap().unavailableHostColumn(t)
+	}
 	return nil
 }
 

@@ -1564,6 +1564,8 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		return UUIDValue(e.cBytea), nil
 	case reConstEnum:
 		return enumValue(e.cEnum), nil
+	case reConstHost:
+		return e.cHost, nil
 	case reEnumFunc:
 		// The enum support functions (spec/design/enum.md §6): one operator_eval, over the label table
 		// captured at resolve. Arguments are evaluated (left to right) for their bounds only; the
@@ -1716,6 +1718,14 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		// parses it (enum_in, 22P02 for no such label).
 		if v.kind == ValEnum && e.castElem == nil {
 			return TextValue(v.enumLabel().Label), nil
+		}
+		// The host I/O casts (host-types.md §5.1): host → text runs the output; text → host the
+		// input.
+		if v.kind == ValHost && e.castElem == nil {
+			return TextValue(hostOutput(v)), nil
+		}
+		if e.castElem != nil && e.castElem.Host != nil {
+			return parseHost(e.castElem.Host, v.stringView())
 		}
 		if e.castElem != nil && e.castElem.Enum != nil {
 			l, err := e.castElem.Enum.parse(v.str())
@@ -3056,8 +3066,8 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		if !valueMatchesResult(out, hf.result) {
 			return Value{}, newError(DataException, "host function returned a value not matching its declared result type "+hf.result.CanonicalName())
 		}
-		if out.kind == ValHost && out.host().t != hf.result.host {
-			out = hostValueOf(hf.result.host, out.host().body)
+		if out.kind == ValHost && out.hostType() != hf.result.host {
+			out = hostValueOf(hf.result.host, out.str())
 		}
 		// An integer must also fit the declared width: ValInt is one int64 carrier for i16/i32/i64,
 		// so a kernel declared `-> i32` returning 2^40 matches the type above yet would leak an
@@ -5683,6 +5693,9 @@ func (e *rExpr) evalArrayCastValue(v Value, env *evalEnv, m *costMeter) (Value, 
 	// so only the typmod applies (in the caller).
 	if e.arrayCastTypmod() != (typmod{}) && arrayHasScalarElems(v.arrayVal(), e.castElem) {
 		return v, nil
+	}
+	if e.hostElemMode != 0 {
+		return e.evalHostArrayCast(v, env, m)
 	}
 	if e.castElem.Enum != nil {
 		// element-wise text[] → enum[]: each present element through enum_in

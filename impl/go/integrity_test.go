@@ -268,6 +268,7 @@ func TestIntegrityKindsRegistered(t *testing.T) {
 		string(IntegritySkipTableUnreadable): "IntegritySkipTableUnreadable", string(IntegritySkipIndexUnreadable): "IntegritySkipIndexUnreadable",
 		string(IntegritySkipUnparsableDefinition): "IntegritySkipUnparsableDefinition",
 		string(IntegritySkipMissingHostFunction):  "IntegritySkipMissingHostFunction",
+		string(IntegritySkipMissingHostType):      "IntegritySkipMissingHostType",
 		string(IntegritySkipMissingLoadedData):    "IntegritySkipMissingLoadedData",
 	}
 	for value, ident := range consts {

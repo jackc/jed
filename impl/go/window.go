@@ -1439,7 +1439,8 @@ func valueCmp(a, b Value) int {
 	case a.isStringKind() && b.isStringKind():
 		// bpchar orders by its stripped value, and meets text as text (bpchar.md §4/§5).
 		return strings.Compare(a.stringView(), b.stringView())
-	case a.kind == ValBytea && b.kind == ValBytea:
+	case (a.kind == ValBytea && b.kind == ValBytea) || (a.kind == ValHost && b.kind == ValHost):
+		// A host value orders by its body's bytes (host-types.md §1).
 		// bytea is held in Str (raw bytes); strings.Compare is unsigned byte order.
 		return strings.Compare(a.str(), b.str())
 	case a.kind == ValUUID && b.kind == ValUUID:
@@ -1582,6 +1583,8 @@ func familyRank(v Value) int {
 		return 17
 	case ValEnum:
 		return 18
+	case ValHost:
+		return 21
 	case ValBpchar:
 		return 19
 	case ValTime:

@@ -216,9 +216,11 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 	case rtEnum:
 		// An enum keys by its label's sort key (encoding.md §2.17).
 		return enumT(rt.enum.Name), true
+	case rtHost:
+		return hostT(rt.host), true
 	case rtArray:
 		et, ok := resolvedToKeyType(*rt.elem)
-		if ok && et.Enum != nil {
+		if ok && (et.Enum != nil || et.Host != nil) {
 			return arrayT(et), true
 		}
 		if !ok || !et.isScalar() || !isKeyableScalarType(et.Scalar) {
@@ -373,6 +375,16 @@ func gistEntries(columns []catColumn, cols []int, storageKey []byte, row storedR
 		}
 		if v.kind == ValNull {
 			return nil, nil // any NULL excluded column → row not indexed (the §7 NULL rule)
+		}
+		if col.Type.Host != nil {
+			// A host opclass: the row body's LeafKey (host-types.md §7.1).
+			g := col.Type.Host.entry.gist
+			if g == nil {
+				return nil, missingGistErr(col.Type.Host)
+			}
+			ops[i] = gistOpclass{host: g}
+			bound[i] = gistBound{host: g, hb: g.leafBound(v.str())}
+			continue
 		}
 		if rt, ok := col.Type.RangeElement(); ok {
 			// range_ops: the row range's value-codec bytes.
@@ -906,6 +918,8 @@ func columnBtreeOpclass(t dataType) string {
 		return "record_ops"
 	case t.IsEnum():
 		return "enum_ops"
+	case t.IsHost():
+		return t.Host.Name + "_ops"
 	case t.IsRecord():
 		return ""
 	}
@@ -1705,6 +1719,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 		// must be assignable to its target column. Fires even at zero rows (this is the difference
 		// from per-row checking). The per-row storeValue in insertRows then still range-checks
 		// values (22003) and enforces NOT NULL.
+		var storeCasts []hostStoreCastAt
 		for i, col := range table.Columns {
 			if p := provided[i]; p >= 0 {
 				// A container column takes a source column of exactly its own type, or an untyped
@@ -1714,8 +1729,14 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 				// PostgreSQL's "cannot cast type record to addr" (42846).
 				// An enum column also takes a bare string literal, read by enum_in per row
 				// (spec/design/enum.md §2).
-				if col.Type.IsEnum() {
+				if col.Type.IsEnum() || col.Type.IsHost() {
 					src := q.columnTypes[p]
+					// A host source of another type stores through a registered assignment (or
+					// implicit) cast (host-types.md §5.2), applied per row below.
+					if c := hostStoreCast(db.session.env.hosts, src, resolvedTypeOfCol(col.Type, db.readSnap())); c != nil {
+						storeCasts = append(storeCasts, hostStoreCastAt{pos: p, cast: c})
+						continue
+					}
 					literal := src.kind == rtText && outputColumnIsStringLiteral(*ins.Query, p)
 					if src.kind != rtNull && !literal && !resolvedTypeEqual(src, resolvedTypeOfCol(col.Type, db.readSnap())) {
 						return outcome{}, assignmentError(fmt.Sprintf(
@@ -1754,6 +1775,9 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 		// RETURNING projection; storing the rows themselves stays unmetered. One meter keeps
 		// one ceiling over the whole statement.
 		meter.Charge(q.cost)
+		if err := applyHostStoreCasts(db.session.env.hosts, storeCasts, q.rows, meter); err != nil {
+			return outcome{}, err
+		}
 		affected, returned, err := db.runInsertRows(table, store, ins.DB, pk, checks, viewChecks, defaultExprs, stmtRng, provided, q.rows, cplan, retNodes, bound, ctx, meter)
 		if err != nil {
 			return outcome{}, err
@@ -1987,7 +2011,7 @@ func (db *engine) resolveInsertRowExprs(values []insertValue, columns []catColum
 		col := columns[columnAt[p]]
 		var node *rExpr
 		switch {
-		case col.Type.IsRange() || col.Type.IsArray() || col.Type.IsComposite() || col.Type.IsEnum():
+		case col.Type.IsRange() || col.Type.IsArray() || col.Type.IsComposite() || col.Type.IsEnum() || col.Type.IsHost():
 			n, err := resolveContainerAssign(s, col, *v.Expr, &aggCtx{collecting: false}, ptypes)
 			if err != nil {
 				return nil, err

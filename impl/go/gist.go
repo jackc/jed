@@ -51,6 +51,9 @@ const (
 	gistOverlaps gistStrategy = iota
 	gistContains
 	gistEqual
+	// gistHost is a host opclass's operator (host-types.md §7): the query carries the symbol, and
+	// descent and the leaf both ask the opclass's Consistent; the scan's residual filter rechecks.
+	gistHost
 )
 
 // gistOpclass is one column's operator class — the only type-specific part (gist.md §2).
@@ -59,13 +62,23 @@ const (
 // elem unused). A multi-column index threads one per column.
 type gistOpclass struct {
 	scalar bool
-	elem   colType // range_ops only
+	elem   colType        // range_ops only
+	host   *hostGistEntry // a host type's opclass (host-types.md §7); scalar is false
 }
 
 // gistOpclassFor returns the opclass for a GiST index column of type ty (gist.md §5/§6): range_ops
 // for a range column, the scalar `=` opclass otherwise (the gate guarantees a supported column type,
 // so a non-range column here is a fixed-width keyable scalar).
 func gistOpclassFor(ty dataType) gistOpclass {
+	if ty.Host != nil {
+		// An unavailable host type keeps its bound codec (u16 len ‖ bytes) through a placeholder
+		// opclass with no routines (host-types.md §9).
+		g := ty.Host.entry.gist
+		if g == nil {
+			g = missingHostGist
+		}
+		return gistOpclass{host: g}
+	}
 	if rt, ok := ty.RangeElement(); ok {
 		return gistOpclass{scalar: false, elem: scalarColType(rt.Scalar)}
 	}
@@ -88,6 +101,9 @@ func gistOpclassesFor(cols []int, columns []catColumn) []gistOpclass {
 type gistBound struct {
 	rng        *RangeVal // range_ops
 	smin, smax []byte    // scalar `=`: order-preserving key bytes
+	// A host opclass bound (host-types.md §7.1): the opaque bytes its LeafKey/Union produce.
+	host *hostGistEntry
+	hb   []byte
 }
 
 // gistQuery is one column's search operand: a range constant (rng) for &&/@>, or a scalar equality
@@ -98,11 +114,18 @@ type gistQuery struct {
 	// any marks an unconstrained column: every component is consistent and every leaf matches. A
 	// multi-column read bound uses it for a `col @> 'empty'` component (gist.md §5.2).
 	any bool
+	// A host opclass query (strategy gistHost): `col hostSym hostQ`.
+	hostSym string
+	hostQ   Value
 }
 
 // encodeComp serializes one component bound to its self-delimiting bytes (no outer length prefix —
 // the node codec adds the bound_len framing over the whole tuple).
 func (op gistOpclass) encodeComp(b gistBound) []byte {
+	if op.host != nil {
+		// A host bound: u16 len ‖ bytes (host-types.md §7.1).
+		return append(appendU16(nil, uint16(len(b.hb))), b.hb...)
+	}
 	if !op.scalar {
 		return encodeRangeBody(op.elem, b.rng)
 	}
@@ -116,6 +139,17 @@ func (op gistOpclass) encodeComp(b gistBound) []byte {
 
 // readComp reads one self-delimiting component bound starting at *pos, advancing it past the bound.
 func (op gistOpclass) readComp(buf []byte, pos *int) (gistBound, error) {
+	if op.host != nil {
+		n, err := gistReadU16(buf, pos)
+		if err != nil {
+			return gistBound{}, err
+		}
+		hb, err := gistTakeBytes(buf, pos, n)
+		if err != nil {
+			return gistBound{}, err
+		}
+		return gistBound{host: op.host, hb: hb}, nil
+	}
 	if !op.scalar {
 		v, err := readRangeBody(op.elem, buf, pos, decodeConstruct)
 		if err != nil {
@@ -171,6 +205,9 @@ func readBoundTuple(ops []gistOpclass, buf []byte, pos *int) ([]gistBound, error
 // gistCompTotalCmp is the canonical total order over one component bound (gist.md §3): rangeTotalCmp
 // for ranges; the [min,max] key bytes lexicographically for scalars. Dispatches on rng != nil.
 func gistCompTotalCmp(a, b gistBound) int {
+	if a.host != nil {
+		return bytes.Compare(a.hb, b.hb)
+	}
 	if a.rng != nil {
 		return rangeTotalCmp(a.rng, b.rng)
 	}
@@ -193,6 +230,9 @@ func gistTupleCmp(a, b []gistBound) int {
 // gistCompUnion is the covering union of two component bounds — the convex-hull merge for ranges; the
 // componentwise [min(min), max(max)] (byte-wise, the order-preserving key order) for scalars.
 func gistCompUnion(a, b gistBound) gistBound {
+	if a.host != nil {
+		return gistBound{host: a.host, hb: a.host.union(a.hb, b.hb)}
+	}
 	if a.rng != nil {
 		return gistBound{rng: mustUnion(a.rng, b.rng)}
 	}
@@ -401,6 +441,8 @@ func gistDescendComp(union gistBound, query gistQuery, strat gistStrategy) bool 
 		return rangeOverlaps(union.rng, query.rng)
 	case gistEqual:
 		return bytes.Compare(union.smin, query.skey) <= 0 && bytes.Compare(query.skey, union.smax) <= 0
+	case gistHost:
+		return union.host.consistent(union.hb, query.hostSym, query.hostQ)
 	}
 	return false
 }
@@ -429,6 +471,9 @@ func gistLeafMatchComp(bound gistBound, query gistQuery, strat gistStrategy) boo
 		return rangeContains(bound.rng, query.rng)
 	case gistEqual:
 		return bytes.Equal(bound.smin, query.skey)
+	case gistHost:
+		// A leaf bound may be lossy: Consistent admits, the scan's residual filter rechecks.
+		return bound.host.consistent(bound.hb, query.hostSym, query.hostQ)
 	}
 	return false
 }

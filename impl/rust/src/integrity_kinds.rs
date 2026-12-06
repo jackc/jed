@@ -122,6 +122,8 @@ pub const FINDING_KINDS: &[&str] = &[
 pub const SKIP_UNPARSABLE_DEFINITION: &str = "unparsable_definition";
 /// An expression names a host function the environment does not register.
 pub const SKIP_MISSING_HOST_FUNCTION: &str = "missing_host_function";
+/// A GiST index is over a host type whose operator class the environment does not provide (unregistered, or registered at another component or version), so its entries cannot be derived.
+pub const SKIP_MISSING_HOST_TYPE: &str = "missing_host_type";
 /// A collation or time zone the object pins is not loaded, or is loaded at another version (XX002).
 pub const SKIP_MISSING_LOADED_DATA: &str = "missing_loaded_data";
 /// The table's tree had a finding that left rows unread, so its indexes' agreement and its constraints are not checked.
@@ -133,6 +135,7 @@ pub const SKIP_INDEX_UNREADABLE: &str = "index_unreadable";
 pub const SKIP_REASONS: &[&str] = &[
     SKIP_UNPARSABLE_DEFINITION,
     SKIP_MISSING_HOST_FUNCTION,
+    SKIP_MISSING_HOST_TYPE,
     SKIP_MISSING_LOADED_DATA,
     SKIP_TABLE_UNREADABLE,
     SKIP_INDEX_UNREADABLE,

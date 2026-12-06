@@ -400,6 +400,10 @@ type gistComp struct {
 	// gistEqual, GX2): gistBoundRows encodes the equality constant to its order-preserving key bytes
 	// with it. Unused for range_ops, whose &&/@> query is a range constant the R-tree compares directly.
 	scalarType scalarType
+	// host and hostSym are the opclass and operator symbol of a gistHost component
+	// (host-types.md §7.2).
+	host    *hostGistEntry
+	hostSym string
 }
 
 // structuralSelectivity is the access class (estimator.md §7): the AND of each component's class —
@@ -2138,7 +2142,18 @@ func (db *engine) buildGistBoundForIndex(filter *rExpr, idx indexDef, rel scopeR
 	for _, ci := range cols {
 		colGlobal := rel.offset + ci
 		colTy := rel.table.Columns[ci].Type
-		if colTy.IsRange() {
+		if colTy.Host != nil {
+			// A host opclass: a `col SYMBOL Q` conjunct over one of its operators.
+			g := colTy.Host.entry.gist
+			if g == nil || colTy.Host.entry.unavailable != "" {
+				return nil
+			}
+			_, sym, ok := gistHostMatch(db.session.env.hosts, filter, colGlobal, g)
+			if !ok {
+				return nil
+			}
+			comps = append(comps, gistComp{strategy: gistHost, colGlobal: colGlobal, host: g, hostSym: sym})
+		} else if colTy.IsRange() {
 			// range_ops (GX1): a `col && Q` / `col @> Q` conjunct.
 			s, _, ok := gistMatch(filter, colGlobal)
 			if !ok {
@@ -2203,6 +2218,10 @@ func gistScalarMatchOperand(filter *rExpr, colGlobal int, queryOK func(*rExpr) b
 // gistCompOperand recovers one GiST bound component's constant query operand from the live filter at
 // exec time — gistMatch for range_ops (&&/@>), gistScalarMatch for the scalar `=` opclass.
 func gistCompOperand(filter *rExpr, c gistComp) (*rExpr, bool) {
+	if c.strategy == gistHost {
+		q, _, ok := gistHostMatch(nil, filter, c.colGlobal, c.host)
+		return q, ok
+	}
 	if c.strategy == gistEqual {
 		_, q, ok := gistScalarMatch(filter, c.colGlobal)
 		return q, ok
@@ -3443,6 +3462,8 @@ func ginValueFits(ct colType, v Value) bool {
 		return true
 	case ct.Enum != nil:
 		return v.kind == ValEnum
+	case ct.Host != nil:
+		return v.kind == ValHost && v.hostType().name == ct.Host.name
 	}
 	s := ct.Scalar
 	switch v.kind {
@@ -3682,6 +3703,15 @@ func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, queries []*
 	for i, c := range gb.comps {
 		qv := values[i]
 		strats[i] = c.strategy
+		if c.strategy == gistHost {
+			// A host opclass (host-types.md §7.2): a NULL query is never TRUE.
+			if qv.kind != ValHost {
+				return nil, 0, 0, 0, nil
+			}
+			gq[i] = gistQuery{hostSym: c.hostSym, hostQ: qv}
+			allAny = false
+			continue
+		}
 		if c.strategy == gistEqual {
 			// scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
 			if qv.kind == ValNull {

@@ -2627,6 +2627,15 @@ func (p *parser) parseCreateIndex() (*createIndex, error) {
 		if err != nil {
 			return nil, err
 		}
+		// An optional operator-class name (PostgreSQL's index_elem opt_qualified_name): any word
+		// other than ASC/DESC/NULLS, positional so non-reserved (host-types.md §7.3).
+		if t := p.peek(); (t.Kind == tokWord && t.Word != "asc" && t.Word != "desc" && t.Word != "nulls") || t.Kind == tokQuotedIdent {
+			op, err := p.expectIdentifier()
+			if err != nil {
+				return nil, err
+			}
+			key.Opclass = op
+		}
 		keys = append(keys, key)
 		order, err := p.parseIndexKeyOrder()
 		if err != nil {

@@ -648,6 +648,12 @@ func (s *snapshot) enumType(name string) *enumType {
 // userType is the user-defined type (composite or enum) named name (exact), as a catalog dataType —
 // the shared type namespace (composite.md §1, enum.md §1). ok is false for none.
 func (s *snapshot) userType(name string) (dataType, bool) {
+	// A registered host type is found before the database's own types (host-types.md §2).
+	if s.env != nil {
+		if e := s.env.hosts.hostType(name); e != nil {
+			return hostT(e), true
+		}
+	}
 	if ct := s.types[name]; ct != nil {
 		return compositeT(ct.Name), true
 	}
@@ -1872,7 +1878,11 @@ func (s *snapshot) rebuildGistTrees() error {
 			}
 			// One opclass per indexed column (gist.md §7): single for a GX1/GX2 index, one per
 			// WITH column for an EXCLUDE backing index.
-			specs = append(specs, spec{nameKey: idx.Name, ops: gistOpclassesFor(idx.columnOrdinals(), t.Columns)})
+			ops := gistOpclassesFor(idx.columnOrdinals(), t.Columns)
+			if !gistOpsUsable(ops) {
+				continue // a host opclass whose routines are unknown: no resident tree (host-types.md §9)
+			}
+			specs = append(specs, spec{nameKey: idx.Name, ops: ops})
 		}
 	}
 	live := make(map[string]bool, len(specs))
