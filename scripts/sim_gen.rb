@@ -51,6 +51,7 @@ module SimGen
     "bpchar" => 0,       # bpchar (format v60): `char(12)` / `bpchar` / `char(4)[]` columns, also added by ADD COLUMN and indexed
     "decimal_wide" => 0, # wide and signed-scale numeric (format v61): 16-byte slots, negative and above-precision scales
     "time" => 0,         # time (format v66): `time` / `time(2)` / `time(0)[]` columns holding 24:00:00, also added by ADD COLUMN and indexed
+    "host_inet" => 0,    # host types (format v67): the inet extension's `inet` / `cidr` / `inet[]` columns in main, GiST-indexed (inet_ops), also added by ADD COLUMN
     "gin" => 0,          # GIN (format v64): `i32[]` columns holding `{}`, NULL and element arrays, GIN-indexed
     "generated" => 0,    # generated columns (format v55/v62): stored and virtual columns over id, created and added, never written
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
@@ -294,6 +295,11 @@ module SimGen
     # The `time` knob's column types (time.md): a plain time (the 8-byte slot, base plus offsets, and
     # the 24:00:00 end of day), a time(2) rounded on assignment, and a time(0)[] with its element typmod.
     TIME_TYPES = %w[time time(2) time(0)[]].freeze
+
+    # The `host_inet` knob's column types (host-types.md §11): the inet extension every core's
+    # simulation environment registers. Host-typed columns live in main only (an attached database
+    # refuses them, host-types.md §4).
+    HOST_INET_TYPES = %w[inet cidr inet[]].freeze
 
     # The first transaction creates one table so most draws have something to act on. Under the `enum`
     # knob it first creates the enum type, so every later table may use it.
@@ -1016,6 +1022,7 @@ module SimGen
       types += BPCHAR_TYPES if @p["bpchar"].positive?
       types += DECIMAL_WIDE_TYPES if @p["decimal_wide"].positive?
       types += TIME_TYPES if @p["time"].positive?
+      types += HOST_INET_TYPES if @p["host_inet"].positive? && db == "main"
       types += %w[i32[]] if @p["gin"].positive?
       n.times do |i|
         type = @rng.pick(types)
@@ -1100,11 +1107,11 @@ module SimGen
     # B-tree on an integer one.
     def create_index
       t = pick_table or return
-      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4) time i32[]].include?(type) }
+      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4) time i32[] inet cidr].include?(type) }
       return if cols.empty?
 
       col, type, role = @rng.pick(cols)
-      am = { "i32range" => true, "i32[]" => :gin }[type]
+      am = { "i32range" => true, "inet" => true, "cidr" => true, "i32[]" => :gin }[type]
       unique = role == :key && type == "i64" && @rng.chance(500)
       name = fresh("ix")
       # A partial GiST index (gist.md §5.1) holds only the rows its predicate admits.
@@ -1135,6 +1142,7 @@ module SimGen
                        (@p["bpchar"].positive? ? BPCHAR_TYPES : []) +
                        (@p["decimal_wide"].positive? ? DECIMAL_WIDE_TYPES : []) +
                        (@p["time"].positive? ? TIME_TYPES : []) +
+                       (@p["host_inet"].positive? && db_of(t.name) == "main" ? HOST_INET_TYPES : []) +
                        (@p["gin"].positive? ? %w[i32[]] : []))
       name = "c#{t.cols.length}x#{@next['col'] += 1}"
       if @p["generated"].positive? && @rng.chance(400)
@@ -1346,6 +1354,11 @@ module SimGen
         "CASE WHEN (#{x}) % 97 = 0 THEN time '24:00' ELSE time '00:00' + (#{x}) * interval '#{@rng.range(1, 86_399)} seconds' END"
       when "time(2)" then "time '00:00' + (#{x}) * interval '#{@rng.range(1, 86_399_999)} milliseconds'"
       when "time(0)[]" then "ARRAY[time '00:00' + (#{x}) * interval '1.5 seconds', NULL, time '24:00']"
+      # Host types (host-types.md §11): an IPv4 address with host bits under a mask, every fifth an
+      # IPv6 one; a cidr (the network of one); an inet[] with a NULL element.
+      when "inet" then inet_expr(x)
+      when "cidr" then "network(#{inet_expr(x)})"
+      when "inet[]" then "ARRAY[#{inet_expr(x)}, NULL]"
       # A GIN-indexed array (gin.md §2, §4): an empty array carries the empty item, a NULL array or an
       # all-NULL one no entry, the rest one entry per distinct element.
       when "i32[]"
@@ -1356,6 +1369,11 @@ module SimGen
     end
 
     # An enum value picked from every label the type has when the statement runs, now and then NULL.
+    def inet_expr(x)
+      "CASE WHEN (#{x}) % 5 = 0 THEN ('2001:db8:' || to_hex((#{x}) % 65536) || '::1/' || (48 + (#{x}) % 80)::text)::inet " \
+        "ELSE ('10.' || ((#{x}) % 256)::text || '.' || ((#{x}) / 256 % 256)::text || '.7/' || (8 + (#{x}) % 25)::text)::inet END"
+    end
+
     def enum_expr(x)
       return "NULL::mood" if @rng.chance(100)
 
@@ -1386,6 +1404,11 @@ module SimGen
       when "time" then @rng.chance(500) ? "#{name} + interval '#{@rng.range(1, 600)} minutes'" : "time '24:00'"
       when "time(2)" then "#{name} - interval '#{@rng.range(1, 9999)} milliseconds'"
       when "time(0)[]" then "ARRAY[time '12:00:00.5']::time(0)[]"
+      # set_masklen keeps an inet's address; on a cidr it masks to the new length. Both stay valid for
+      # either family.
+      when "inet" then @rng.chance(500) ? "set_masklen(#{name}, #{@rng.range(8, 32)})" : inet_expr("id")
+      when "cidr" then "set_masklen(#{name}, #{@rng.range(0, 16)})"
+      when "inet[]" then "ARRAY[#{inet_expr('id')}]"
       when "i32[]"
         case @rng.range(0, 3)
         when 0 then "'{}'::i32[]"

@@ -591,6 +591,11 @@ func (r *simRunner) newEnv(pid int) *Environment {
 	b := NewEnvironmentBuilder()
 	b.SetRandomSource(r.random)
 	b.SetClockSource(simClock{now: &r.clock})
+	if simHostTypes != nil {
+		if err := simHostTypes(b); err != nil {
+			panic(err)
+		}
+	}
 	if r.encrypted {
 		// Seeded so the cores' images stay byte-identical (encrypted.md §8).
 		b.setInsecureSeededKeyEntropy(simDecide(r.seed, simLaneKeySeed, r.opens, uint64(pid), 0))
