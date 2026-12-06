@@ -283,6 +283,10 @@ impl Snapshot {
     /// The user-defined type (composite or enum) named `name` (exact), as a catalog [`Type`] — the
     /// shared type namespace (composite.md §1, enum.md §1).
     pub(crate) fn user_type(&self, name: &str) -> Option<Type> {
+        // A registered host type is found before the database's own types (host-types.md §2).
+        if let Some(e) = self.env.functions().hosts.host_type(name) {
+            return Some(Type::Host(crate::host_type::HostTypeRef::of_entry(e)));
+        }
         if let Some(ct) = self.types.get(name) {
             return Some(Type::Composite(crate::types::CompositeRef {
                 name: ct.name.clone(),
@@ -1845,6 +1849,13 @@ impl Snapshot {
                     .iter()
                     .map(|&ci| crate::gist::opclass_for(&table.columns[ci].ty))
                     .collect();
+                // A host opclass whose routines are unknown: no resident tree (host-types.md §9).
+                if ops
+                    .iter()
+                    .any(|op| matches!(op, crate::gist::GistOpclass::Host(g) if !g.usable()))
+                {
+                    continue;
+                }
                 specs.push((idx.name.to_string(), ops));
             }
         }

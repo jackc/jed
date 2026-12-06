@@ -709,7 +709,86 @@ fn push_array_element_type(out: &mut Vec<u8>, elem: &Type, tm: TypmodParts) {
             unreachable!("array-of-range is not storable yet (range columns land in R2)")
         }
         Type::Record(_) => unreachable!("an anonymous record is never stored (composite.md §1)"),
+        // A host-type element (v67): type code 25 + the type's descriptor (host-types.md §8).
+        Type::Host(h) => push_host_type(out, h),
     }
+}
+
+/// Append `code 25 ‖ u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version` — a
+/// host type's persisted identity (host-types.md §8).
+pub(crate) fn push_host_type(out: &mut Vec<u8>, h: &crate::host_type::HostTypeRef) {
+    out.push(crate::host_type::TYPE_CODE_HOST);
+    push_host_descriptor(out, &h.name, &h.component_id, h.version);
+}
+
+/// The descriptor after a host type's code 25.
+fn push_host_descriptor(out: &mut Vec<u8>, name: &str, component_id: &str, version: u32) {
+    push_string(out, name);
+    push_string(out, component_id);
+    out.extend_from_slice(&version.to_be_bytes());
+}
+
+/// Read a host type's descriptor (after its code 25); a malformed name or an empty component is
+/// `XX001`.
+fn read_host_descriptor(buf: &[u8], pos: &mut usize) -> Result<crate::host_type::HostIdent> {
+    let name = read_string(buf, pos)?;
+    let component_id = read_string(buf, pos)?;
+    let version = read_u32(buf, pos)?;
+    if !crate::host_type::is_host_type_name(&name)
+        || crate::host_type::builtin_type_name(&name)
+        || component_id.is_empty()
+    {
+        return Err(corrupt("invalid host type descriptor"));
+    }
+    Ok(crate::host_type::HostIdent {
+        name,
+        component_id,
+        version,
+    })
+}
+
+/// Read a host type's descriptor as an unbound catalog type; the loader binds it to the environment
+/// (host-types.md §9).
+fn read_host_type(buf: &[u8], pos: &mut usize) -> Result<Type> {
+    let id = read_host_descriptor(buf, pos)?;
+    Ok(Type::Host(crate::host_type::HostTypeRef {
+        name: id.name,
+        component_id: id.component_id,
+        version: id.version,
+        entry: None,
+    }))
+}
+
+/// Write one host-function dependency type: a scalar's type code, or code 25 and the host type's
+/// descriptor (v67).
+fn push_sig_type(out: &mut Vec<u8>, t: &crate::host_type::SigType) {
+    match t {
+        crate::host_type::SigType::Scalar(s) => out.push(type_code_for_scalar(*s)),
+        crate::host_type::SigType::Host(h) => {
+            out.push(crate::host_type::TYPE_CODE_HOST);
+            push_host_descriptor(out, &h.name, &h.component_id, h.version);
+        }
+    }
+}
+
+/// The bytes [`push_sig_type`] writes — the dependency sort's tie-break key.
+pub(crate) fn sig_type_bytes(t: &crate::host_type::SigType) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_sig_type(&mut out, t);
+    out
+}
+
+/// Read [`push_sig_type`]'s bytes.
+fn read_sig_type(buf: &[u8], pos: &mut usize, what: &str) -> Result<crate::host_type::SigType> {
+    let tc = read_u8(buf, pos)?;
+    if tc == crate::host_type::TYPE_CODE_HOST {
+        return Ok(crate::host_type::SigType::Host(std::sync::Arc::new(
+            read_host_descriptor(buf, pos)?,
+        )));
+    }
+    scalar_for_type_code(tc)
+        .map(crate::host_type::SigType::Scalar)
+        .ok_or_else(|| corrupt(&format!("invalid host-dep {what} type code")))
 }
 
 /// Append `code ‖ u16 name_len ‖ name` — a by-name type reference (composite 14, enum 21, domain 22).
@@ -755,6 +834,8 @@ fn read_array_element_type(buf: &[u8], pos: &mut usize) -> Result<(Type, TypmodP
             Type::Enum(crate::types::EnumRef { name }),
             (None, None, None),
         ))
+    } else if code == crate::host_type::TYPE_CODE_HOST {
+        Ok((read_host_type(buf, pos)?, (None, None, None)))
     } else {
         let s = scalar_for_type_code(code).ok_or_else(|| corrupt("invalid array element code"))?;
         let tm = read_scalar_typmod(buf, pos, s)?;
@@ -922,6 +1003,8 @@ pub(crate) fn page_crc(page: &[u8]) -> u32 {
 pub(crate) fn encode_value(ty: &ColType, v: &Value) -> Vec<u8> {
     match ty {
         ColType::Scalar(s) => encode_scalar(*s, v),
+        // A host value is a bytea body (host-types.md §8).
+        ColType::Host(_) => encode_scalar(ScalarType::Bytea, v),
         ColType::FixedDecimal { width, scale } => encode_fixed_decimal(*width, *scale, v),
         ColType::Composite { fields, .. } => match v {
             Value::Null => vec![0x01],
@@ -1371,7 +1454,7 @@ fn encode_scalar(ty: ScalarType, v: &Value) -> Vec<u8> {
         }
         // Bytea: same compact length-prefixed body as text, but the raw bytes verbatim
         // (no UTF-8) — spec/fileformat/format.md.
-        Value::Bytea(b) => {
+        Value::Bytea(b) | Value::Host(crate::host_type::HostValue { body: b, .. }) => {
             let mut out = Vec::with_capacity(3 + b.len());
             out.push(0x00); // present
             out.extend_from_slice(&(b.len() as u16).to_be_bytes());
@@ -1495,6 +1578,8 @@ fn is_spillable(ty: &ColType) -> bool {
         ColType::Range(_) => true,
         // An enum body is at most 256 bytes: it always stays inline (enum.md §4).
         ColType::Enum(_) => false,
+        // A host body is a bytea's (host-types.md §8).
+        ColType::Host(_) => true,
     }
 }
 
@@ -1555,9 +1640,11 @@ pub(crate) fn fixed_value_width(ty: &ColType) -> Option<usize> {
         },
         ColType::FixedDecimal { width, .. } => Some(*width as usize),
         // An enum is a variable-length (kind 0) column (format.md v57).
-        ColType::Composite { .. } | ColType::Array(_) | ColType::Range(_) | ColType::Enum(_) => {
-            None
-        }
+        ColType::Composite { .. }
+        | ColType::Array(_)
+        | ColType::Range(_)
+        | ColType::Enum(_)
+        | ColType::Host(_) => None,
     }
 }
 
@@ -1629,7 +1716,11 @@ fn value_facts(ty: &ColType, v: &Value) -> (usize, usize) {
         Value::Text(s) | Value::Bpchar(s) | Value::Json(s) if string_payload(ty) => {
             (1 + s.len(), s.len())
         }
-        Value::Bytea(b) if string_payload(ty) => (1 + b.len(), b.len()),
+        Value::Bytea(b) | Value::Host(crate::host_type::HostValue { body: b, .. })
+            if string_payload(ty) =>
+        {
+            (1 + b.len(), b.len())
+        }
         v => {
             let inline = encode_value(ty, v).len();
             let payload = if is_spillable(ty) {
@@ -2063,6 +2154,7 @@ fn value_payload(ty: &ColType, v: &Value) -> Vec<u8> {
     match (ty, v) {
         (ColType::Scalar(_), Value::Text(s) | Value::Bpchar(s)) => s.as_bytes().to_vec(),
         (ColType::Scalar(_), Value::Bytea(b)) => b.clone(),
+        (ColType::Host(_), Value::Host(h)) => h.body.clone(),
         // json's payload is the verbatim UTF-8 (no length prefix — the chain tracks its own length,
         // exactly like text); jsonb's payload is the tagged-node tree body (spec/design/json.md §4/§2).
         (ColType::Scalar(_), Value::Json(s)) => s.as_bytes().to_vec(),
@@ -2095,6 +2187,7 @@ fn payload_bytes<'v>(ty: &ColType, v: &'v Value) -> Cow<'v, [u8]> {
             Cow::Borrowed(s.as_bytes())
         }
         (ColType::Scalar(_), Value::Bytea(b)) => Cow::Borrowed(b),
+        (ColType::Host(_), Value::Host(h)) => Cow::Borrowed(&h.body),
         _ => Cow::Owned(value_payload(ty, v)),
     }
 }
@@ -2113,6 +2206,8 @@ fn value_from_payload(ty: &ColType, payload: Vec<u8>) -> Result<Value> {
             Ok(Value::Bpchar(str))
         }
         ColType::Scalar(s) if s.is_bytea() => Ok(Value::Bytea(payload)),
+        // A host value's body is a bytea's (host-types.md §8).
+        ColType::Host(e) => Ok(crate::host_type::host_value_of(e, payload)),
         ColType::Scalar(s) if s.is_json() => {
             let str = String::from_utf8(payload).map_err(|_| corrupt("non-UTF-8 json value"))?;
             Ok(Value::Json(str))
@@ -3629,7 +3724,9 @@ impl Engine {
             if kind == 7 {
                 // A domain entry (v58): collected, then erased together once every domain is read
                 // (they lead the stream after the enums, before any type or table names one).
-                pending_domains.push(decode_domain_entry(payload, &mut pos)?);
+                let mut d = decode_domain_entry(payload, &mut pos)?;
+                env.functions().hosts.bind_data_type(&mut d.ty);
+                pending_domains.push(d);
                 continue;
             }
             if kind != 6 && !pending_domains.is_empty() {
@@ -3644,6 +3741,9 @@ impl Engine {
             }
             if kind == 1 {
                 let mut ct = decode_composite_type_entry(payload, &mut pos)?;
+                for f in &mut ct.fields {
+                    env.functions().hosts.bind_data_type(&mut f.ty);
+                }
                 if snap.domain(&ct.name).is_some() {
                     return Err(corrupt(&format!(
                         "type {} is both a composite and a domain",
@@ -3692,6 +3792,9 @@ impl Engine {
                 return Err(corrupt("unknown catalog entry kind"));
             }
             let mut table = decode_table_entry(payload, &mut pos)?;
+            for c in &mut table.columns {
+                env.functions().hosts.bind_data_type(&mut c.ty);
+            }
             erase_loaded_columns(&snap, &mut table)?;
             // The table's roots and row count are its state entry's (format.md *Table state
             // entry*).
@@ -5657,15 +5760,18 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
             continue;
         }
         match &col.ty {
-            Type::Composite(_) | Type::Enum(_) => {
+            Type::Composite(_) | Type::Enum(_) | Type::Host(_) => {
                 // A composite column (v9): type_code 14, then flags, then the type name in the
                 // typmod slot (spec/fileformat/format.md). A composite DEFAULT is always an
                 // EXPRESSION default (v44, flags bit3): its expr-text follows the type name. Bit2
                 // (a constant default) is never set. An enum column (v57) is the same with
                 // type_code 21 (spec/design/enum.md §4).
+                // A host-type column (v67) is the same with type_code 25 and the type's
+                // descriptor in the typmod slot (host-types.md §8).
                 let (code, tname) = match &col.ty {
-                    Type::Composite(r) => (14u8, &r.name),
-                    Type::Enum(r) => (21u8, &r.name),
+                    Type::Composite(r) => (14u8, Some(&r.name)),
+                    Type::Enum(r) => (21u8, Some(&r.name)),
+                    Type::Host(_) => (crate::host_type::TYPE_CODE_HOST, None),
                     _ => unreachable!(),
                 };
                 out.push(code);
@@ -5674,13 +5780,26 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
                     flags |= 0b1000;
                 }
                 // bit7 is_generated (v55): the generation expression takes the expr-text slot.
+                // bit0 generated_virtual (v62): a host type may back a virtual column
+                // (host-types.md §4); a composite or enum column is never virtual.
                 if col.generated.is_some() {
                     flags |= 0b1000_1000;
+                    if col.generated_virtual {
+                        flags |= 0b1;
+                    }
                 }
                 out.push(flags);
-                let tn = tname.as_bytes();
-                out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
-                out.extend_from_slice(tn);
+                match (tname, &col.ty) {
+                    (Some(tname), _) => {
+                        let tn = tname.as_bytes();
+                        out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
+                        out.extend_from_slice(tn);
+                    }
+                    (None, Type::Host(h)) => {
+                        push_host_descriptor(&mut out, &h.name, &h.component_id, h.version)
+                    }
+                    _ => unreachable!(),
+                }
                 if let Some(de) = col.default_expr.as_ref().or(col.generated.as_ref()) {
                     let et = de.expr_text.as_bytes();
                     out.extend_from_slice(&(et.len() as u16).to_be_bytes());
@@ -7810,6 +7929,7 @@ fn same_leaf_codecs(a: &Arc<Vec<ColType>>, b: &Arc<Vec<ColType>>) -> bool {
             // One enum type before and after `ADD VALUE`: a leaf written before holds only labels
             // both tables have, and an enum value's bytes are its sort key either way.
             (ColType::Enum(a), ColType::Enum(b)) => a.name == b.name,
+            (ColType::Host(a), ColType::Host(b)) => a.name == b.name,
             _ => false,
         }
     }
@@ -7906,6 +8026,8 @@ fn composite_type_entry_bytes(ct: &CompositeType) -> Vec<u8> {
                 out.extend_from_slice(tn);
             }
             Type::Scalar(s) => out.push(type_code_for_scalar(*s)),
+            // A host-typed field (v67): type code 25 + the type's descriptor (host-types.md §8).
+            Type::Host(h) => push_host_type(&mut out, h),
             // An array-typed field (spec/design/array.md §12): type_code 15, then the same
             // inline element-type descriptor an array column uses (§3), placed before the flags
             // byte — mirroring where a nested-composite field's name sits.
@@ -7985,6 +8107,8 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
         } else if tc == 21 {
             let tn = read_string(buf, pos)?;
             (Type::Enum(crate::types::EnumRef { name: tn }), None)
+        } else if tc == crate::host_type::TYPE_CODE_HOST {
+            (read_host_type(buf, pos)?, None)
         } else if tc == 15 {
             // An array-typed field (spec/design/array.md §12): the element-type descriptor, then
             // (below) the flags byte — the inverse of the `Type::Array` arm above.
@@ -8592,7 +8716,10 @@ fn validate_loaded_references(snap: &Snapshot) -> Result<()> {
                             return Err(corrupt("a non-btree index cannot have an expression key"));
                         };
                         let ty = &t.columns[*c].ty;
-                        if !ty.is_range() && !crate::executor::is_gist_scalar_type(ty) {
+                        if !ty.is_range()
+                            && !crate::executor::is_gist_scalar_type(ty)
+                            && !ty.is_host()
+                        {
                             return Err(corrupt(&format!(
                                 "GiST index {} column has no operator class",
                                 idx.name
@@ -8799,6 +8926,7 @@ pub(crate) fn domain_entry_body(d: &crate::catalog::DomainType) -> Vec<u8> {
             }
             Type::Composite(r) => push_named_type(&mut out, 14, &r.name),
             Type::Enum(r) => push_named_type(&mut out, 21, &r.name),
+            Type::Host(h) => push_host_type(&mut out, h),
             Type::Array(elem) => {
                 out.push(15);
                 push_array_element_type(&mut out, elem, (d.decimal, d.varchar_len, d.temporal));
@@ -8862,6 +8990,7 @@ fn decode_domain_entry(buf: &[u8], pos: &mut usize) -> Result<crate::catalog::Do
         21 => Type::Enum(crate::types::EnumRef {
             name: read_string(buf, pos)?,
         }),
+        crate::host_type::TYPE_CODE_HOST => read_host_type(buf, pos)?,
         15 => match read_array_element_decl(buf, pos)? {
             (_, Some(n), _) => {
                 base_domain = Some(crate::catalog::DomainUse {
@@ -9120,20 +9249,32 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             columns.push(decode_domain_column(buf, pos, cname)?);
             continue;
         }
-        if tc == 14 || tc == 21 {
+        if tc == 14 || tc == 21 || tc == crate::host_type::TYPE_CODE_HOST {
             // A composite column (v9): flags, then the type name (spec/fileformat/format.md), then
             // (v44, flags bit3) the expression DEFAULT's text. Only bit1 (not_null) and bit3
             // (default_is_expr) may be set — a composite never has a constant default, an
             // identity, or a collation.
             let flags = read_u8(buf, pos)?;
-            if flags & 0b01 != 0 {
+            // bit0 generated_virtual (v62) is legal only on a host column, and only with bit7
+            // is_generated: a composite or enum column is never virtual (generated-columns.md §2).
+            if flags & 0b01 != 0
+                && (tc != crate::host_type::TYPE_CODE_HOST || flags & 0b1000_0000 == 0)
+            {
+                if tc == crate::host_type::TYPE_CODE_HOST {
+                    return Err(corrupt("generated_virtual set without is_generated"));
+                }
                 return Err(corrupt("reserved column flag bit0 set"));
             }
-            if flags & !0b1000_1010 != 0 {
+            if flags & !0b1000_1011 != 0 {
                 return Err(corrupt("invalid composite column flags"));
             }
             let is_generated = container_generated_flag(flags)?;
-            let tname = read_string(buf, pos)?;
+            // A host-type column (v67): its descriptor in the typmod slot (host-types.md §8).
+            let (tname, host_ty) = if tc == crate::host_type::TYPE_CODE_HOST {
+                (String::new(), Some(read_host_type(buf, pos)?))
+            } else {
+                (read_string(buf, pos)?, None)
+            };
             // Text this binary cannot parse is kept, unparsed (unparsable-definitions.md).
             let mut default_expr = if flags & 0b1000 != 0 {
                 Some(read_stored_expr(buf, pos)?)
@@ -9147,7 +9288,9 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             };
             // An enum column (v57, type code 21) takes the composite column's layout and flag
             // rules (spec/design/enum.md §4).
-            let ty = if tc == 21 {
+            let ty = if let Some(h) = host_ty {
+                h
+            } else if tc == 21 {
                 Type::Enum(crate::types::EnumRef { name: tname })
             } else {
                 Type::Composite(crate::types::CompositeRef { name: tname })
@@ -9168,7 +9311,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
                 collation_conflict: false,
                 domain: None,
                 generated,
-                generated_virtual: false,
+                generated_virtual: flags & 0b1 != 0,
             });
             continue;
         }
@@ -9727,6 +9870,11 @@ fn read_inline_body(ty: &ColType, buf: &[u8], pos: &mut usize, mode: DecodeMode)
         ColType::Array(elem) => read_array_body(elem, buf, pos, mode),
         ColType::Range(elem) => read_range_body(elem, buf, pos, mode),
         ColType::Enum(t) => read_enum_body(t, buf, pos, mode),
+        // A host value is a bytea body (host-types.md §8) carrying its type.
+        ColType::Host(e) => match read_inline_scalar(ScalarType::Bytea, buf, pos, mode)? {
+            Value::Bytea(b) => Ok(crate::host_type::host_value_of(e, b)),
+            v => Ok(v),
+        },
     }
 }
 
@@ -10564,10 +10712,10 @@ fn push_host_deps(out: &mut Vec<u8>, deps: &[HostFuncDep]) {
     for dep in deps {
         push_string(out, &dep.name);
         out.extend_from_slice(&(dep.arg_types.len() as u16).to_be_bytes());
-        for &a in &dep.arg_types {
-            out.push(type_code_for_scalar(a));
+        for a in &dep.arg_types {
+            push_sig_type(out, a);
         }
-        out.push(type_code_for_scalar(dep.result));
+        push_sig_type(out, &dep.result);
         push_string(out, &dep.component_id);
         out.extend_from_slice(&dep.semantic_version.to_be_bytes());
     }
@@ -10586,17 +10734,11 @@ fn read_host_deps(buf: &[u8], pos: &mut usize) -> Result<Vec<HostFuncDep>> {
     for _ in 0..dep_count {
         let name = read_string(buf, pos)?;
         let ac = read_u16(buf, pos)? as usize;
-        let mut arg_types = Vec::with_capacity(ac);
+        let mut arg_types = Vec::with_capacity(ac.min(64));
         for _ in 0..ac {
-            let tc = read_u8(buf, pos)?;
-            arg_types.push(
-                scalar_for_type_code(tc)
-                    .ok_or_else(|| corrupt("invalid host-dep argument type code"))?,
-            );
+            arg_types.push(read_sig_type(buf, pos, "argument")?);
         }
-        let rtc = read_u8(buf, pos)?;
-        let result = scalar_for_type_code(rtc)
-            .ok_or_else(|| corrupt("invalid host-dep result type code"))?;
+        let result = read_sig_type(buf, pos, "result")?;
         let component_id = read_string(buf, pos)?;
         let semantic_version = read_u32(buf, pos)?;
         deps.push(HostFuncDep {

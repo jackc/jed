@@ -150,6 +150,15 @@ import {
   serializeGistTreeTo,
 } from "./gist.ts";
 import { lz4CompressScratch, lz4Decompress } from "./lz4.ts";
+import {
+  type HostSig,
+  hostValueOf,
+  MISSING_HOST_GIST,
+  placeholderEntry,
+  TYPE_CODE_HOST,
+  validHostDescriptor,
+} from "./host_type.ts";
+import { bindTypeHosts } from "./extension.ts";
 import { MemoryBlockStore } from "./memoryblockstore.ts";
 import { utf8Length } from "./memsize.ts";
 import { Pager } from "./pager.ts";
@@ -480,8 +489,80 @@ function pushArrayElementType(w: ByteWriter, elem: Type, tm: TypmodParts): void 
   if (elem.kind === "record") {
     throw new Error("an anonymous record is never stored (composite.md §1)");
   }
+  if (elem.kind === "host") {
+    // A host-type element (v67): type code 25 + the type's descriptor (host-types.md §8).
+    pushHostType(w, elem);
+    return;
+  }
   w.u8(typeCodeForScalar(elem.scalar));
   pushScalarTypmod(w, elem.scalar, tm);
+}
+
+// pushHostType writes code 25 ‖ the host type's descriptor (host-types.md §8).
+function pushHostType(
+  w: ByteWriter,
+  h: { name: string; componentId: string; version: number },
+): void {
+  w.u8(TYPE_CODE_HOST);
+  writeHostTypeDescriptor(w, h.name, h.componentId, h.version);
+}
+
+// writeHostTypeDescriptor writes a host type's persisted identity (host-types.md §8):
+// u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version.
+function writeHostTypeDescriptor(
+  w: ByteWriter,
+  name: string,
+  componentId: string,
+  version: number,
+): void {
+  wstr(w, name);
+  wstr(w, componentId);
+  w.u32(version);
+}
+
+// readHostType reads a host type's descriptor after its code 25 as an unbound catalog type; the
+// loader binds it to the environment (host-types.md §9). A malformed name or an empty component is
+// XX001.
+function readHostType(buf: Uint8Array, cur: Cursor): Type {
+  const name = readString(buf, cur);
+  const componentId = readString(buf, cur);
+  const version = readU32(buf, cur);
+  if (!validHostDescriptor(name, componentId)) {
+    throw engineError("data_corrupted", "invalid host type descriptor");
+  }
+  return { kind: "host", name, componentId, version, entry: null };
+}
+
+// writeSigType writes one host-function dependency type: a scalar's type code, or code 25 and the
+// host type's descriptor.
+function writeSigType(w: ByteWriter, t: HostSig): void {
+  if (typeof t === "string") {
+    w.u8(typeCodeForScalar(t));
+    return;
+  }
+  pushHostType(w, t);
+}
+
+// readSigType reads writeSigType's bytes. A host type decodes to a detached entry carrying only its
+// identity: a dependency matches a registration by name (the type's own identity is checked where it
+// is used, §9).
+function readSigType(buf: Uint8Array, cur: Cursor): HostSig {
+  const tc = readU8(buf, cur);
+  if (tc === TYPE_CODE_HOST) {
+    const t = readHostType(buf, cur) as { name: string; componentId: string; version: number };
+    return placeholderEntry(t.name, t.componentId, t.version, "a persisted signature");
+  }
+  const s = scalarForTypeCode(tc);
+  if (s === undefined) throw engineError("data_corrupted", "invalid host-dep type code");
+  return s;
+}
+
+// hostDepArgCodes is the on-disk bytes of a dependency's argument types — the tie-break key for the
+// (name, arg-type codes) sort that fixes the on-disk dependency order (extensibility.md §8.1).
+export function hostDepArgCodes(argTypes: readonly HostSig[]): Uint8Array {
+  const w = new ByteWriter();
+  for (const a of argTypes) writeSigType(w, a);
+  return w.toBytes();
 }
 
 // readDecimalTypmod reads a decimal column or field typmod (u16 precision ‖ i16 scale, v61; precision
@@ -572,6 +653,7 @@ function readArrayElementType(buf: Uint8Array, cur: Cursor): { elem: Type; tm: T
   const code = readU8(buf, cur);
   if (code === 14) return { elem: compositeT(readString(buf, cur)), tm: NO_TYPMOD_PARTS };
   if (code === 21) return { elem: enumT(readString(buf, cur)), tm: NO_TYPMOD_PARTS };
+  if (code === TYPE_CODE_HOST) return { elem: readHostType(buf, cur), tm: NO_TYPMOD_PARTS };
   const s = scalarForTypeCode(code);
   if (s === undefined) throw engineError("data_corrupted", "invalid array element code");
   return { elem: scalarT(s), tm: readScalarTypmod(buf, cur, s) };
@@ -1151,13 +1233,15 @@ function encodeScalar(ty: ScalarType, v: Value): Uint8Array {
     out.set(bytes, 3);
     return out;
   }
-  if (v.kind === "bytea") {
-    // Same compact length-prefixed body as text, but the raw bytes verbatim (no UTF-8).
-    const out = new Uint8Array(3 + v.bytes.length);
+  if (v.kind === "bytea" || v.kind === "host") {
+    // Same compact length-prefixed body as text, but the raw bytes verbatim (no UTF-8). A host body
+    // is a bytea's (host-types.md §8).
+    const bytes = v.kind === "bytea" ? v.bytes : v.body;
+    const out = new Uint8Array(3 + bytes.length);
     out[0] = 0x00; // present
-    out[1] = (v.bytes.length >>> 8) & 0xff;
-    out[2] = v.bytes.length & 0xff;
-    out.set(v.bytes, 3);
+    out[1] = (bytes.length >>> 8) & 0xff;
+    out[2] = bytes.length & 0xff;
+    out.set(bytes, 3);
     return out;
   }
   if (v.kind === "uuid") {
@@ -2262,6 +2346,8 @@ class TableLeafSizer implements LeafSizer {
       if (header + 3 * v.text.length <= floor) return false;
     } else if (v.kind === "bytea") {
       return header + v.bytes.length > floor;
+    } else if (v.kind === "host") {
+      return header + v.body.length > floor;
     } else if (v.kind === "array" && ty.kind === "array") {
       const w = fixedValueWidth(ty.elem);
       const count = v.elements.length;
@@ -2358,6 +2444,9 @@ class TableLeafSizer implements LeafSizer {
       } else if (v.kind === "bytea") {
         it.key = binaryString(v.bytes);
         it.len = v.bytes.length;
+      } else if (v.kind === "host") {
+        it.key = binaryString(v.body);
+        it.len = v.body.length;
       } else if (v.kind === "unfetched") {
         const body = v.ref.comp!;
         it.len = body.length;
@@ -3417,6 +3506,7 @@ function valueFacts(ty: ColType, v: Value): [number, number] {
   let payload: number;
   if (v.kind === "text" || v.kind === "bpchar" || v.kind === "json") payload = utf8Length(v.text);
   else if (v.kind === "bytea") payload = v.bytes.length;
+  else if (v.kind === "host") payload = v.body.length;
   else if (v.kind === "array" && ty.kind === "array") payload = arrayBodyLen(ty.elem, v);
   else payload = valuePayload(ty, v).length;
   return [inlineHeaderLen(ty) + payload, payload];
@@ -3646,7 +3736,13 @@ export class CompressMemo {
 }
 
 function memoizable(v: Value): boolean {
-  return v.kind === "text" || v.kind === "bpchar" || v.kind === "bytea" || v.kind === "json";
+  return (
+    v.kind === "text" ||
+    v.kind === "bpchar" ||
+    v.kind === "bytea" ||
+    v.kind === "host" ||
+    v.kind === "json"
+  );
 }
 
 // deferredInStoredForm reports, per column, whether the value is deferred AND the record's plan
@@ -3832,6 +3928,7 @@ function valuePayload(ty: ColType, v: Value): Uint8Array {
   if (ty.kind === "range" && v.kind === "range") return encodeRangeBody(ty.elem, v);
   if (v.kind === "text" || v.kind === "bpchar") return UTF8.encode(v.text);
   if (v.kind === "bytea") return v.bytes;
+  if (v.kind === "host") return v.body;
   // json's payload is the verbatim UTF-8 (no length prefix — the chain tracks its own length,
   // exactly like text); jsonb's payload is the tagged-node tree body (spec/design/json.md §4/§2).
   if (v.kind === "json") return UTF8.encode(v.text);
@@ -3858,6 +3955,8 @@ function valueFromPayload(ty: ColType, payload: Uint8Array): Value {
   }
   // An enum is never spillable (enum.md §4), so it is never stored external.
   if (ty.kind === "enum") throw engineError("data_corrupted", "an enum value was stored external");
+  // A host value's body is a bytea's (host-types.md §8).
+  if (ty.host !== undefined) return hostValueOf(ty.host, payload.slice());
   const s = ty.scalar;
   if (isTextLike(s)) {
     let str: string;
@@ -4807,6 +4906,8 @@ function statisticsDistributionEligible(type: Type): boolean {
     type.kind === "range" ||
     // An enum keys its facts by sort key (statistics.md §4.1, enum.md §6).
     type.kind === "enum" ||
+    // A host type's facts are its bodies' bytea facts (host-types.md §8).
+    type.kind === "host" ||
     (type.scalar !== "json" && type.scalar !== "jsonb" && type.scalar !== "jsonpath")
   );
 }
@@ -5412,6 +5513,23 @@ export function tableEntryBytes(table: Table): Uint8Array {
       pushDomainColumn(w, col, col.domain);
       continue;
     }
+    if (col.type.kind === "host") {
+      // A host-type column (v67): type_code 25, flags, the type's descriptor in the typmod slot,
+      // then the expr-text — an enum column's layout (host-types.md §8).
+      w.u8(TYPE_CODE_HOST);
+      let hflags = col.notNull ? 0b10 : 0;
+      if (col.defaultExpr !== null) hflags |= 0b1000;
+      if (col.generated) {
+        hflags |= 0b1000_1000;
+        // bit0 generated_virtual (v62): a host type may back a virtual column (host-types.md §4).
+        if (col.generatedVirtual === true) hflags |= 0b1;
+      }
+      w.u8(hflags);
+      writeHostTypeDescriptor(w, col.type.name, col.type.componentId, col.type.version);
+      const hde = col.defaultExpr ?? col.generated ?? null;
+      if (hde !== null) wstr(w, hde.exprText);
+      continue;
+    }
     if (col.type.kind === "composite" || col.type.kind === "enum") {
       // A composite column (v9): type_code 14, then flags, then the type name in the typmod slot
       // (spec/fileformat/format.md). A composite DEFAULT is always an EXPRESSION default (v44,
@@ -5721,6 +5839,9 @@ export function compositeTypeEntryBytes(ct: CompositeType): Uint8Array {
       const tn = UTF8.encode(f.type.name);
       w.u16(tn.length);
       w.bytes(tn);
+    } else if (f.type.kind === "host") {
+      // A host-typed field (v67): type code 25 + the type's descriptor (host-types.md §8).
+      pushHostType(w, f.type);
     } else if (f.type.kind === "array") {
       // An array-typed field (spec/design/array.md §12): type_code 15, then the same inline
       // element-type descriptor an array column uses (§3), before the flags byte — mirroring where
@@ -5788,6 +5909,8 @@ function decodeCompositeTypeEntry(buf: Uint8Array, cur: Cursor): CompositeType {
       fty = compositeT(tn);
     } else if (tc === 21) {
       fty = enumT(readString(buf, cur));
+    } else if (tc === TYPE_CODE_HOST) {
+      fty = readHostType(buf, cur);
     } else if (tc === 15) {
       // An array-typed field (spec/design/array.md §12): the element-type descriptor, then (below)
       // the flags byte — the inverse of the array arm in compositeTypeEntryBytes.
@@ -6211,6 +6334,11 @@ function gistColOpclasses(tableStore: TableStore, cols: number[]): GistOpclass[]
   const types = tableStore.columnTypes();
   return cols.map((ci) => {
     const ct = types[ci]!;
+    // A host column's bounds are u16 len ‖ bytes, under its opclass or the routine-less placeholder
+    // (host-types.md §7.1, §9).
+    if (ct.kind === "scalar" && ct.host !== undefined) {
+      return { scalar: false, host: ct.host.gist ?? MISSING_HOST_GIST };
+    }
     return ct.kind === "range" ? gistRangeOpclass(ct.elem) : GIST_SCALAR_OPCLASS;
   });
 }
@@ -8038,6 +8166,8 @@ function* loadAtMetaSteps(
   const remap = mt.remap;
   if (adopt !== null) paging.setRemap(remap);
   const snap = new Snapshot(environment, mt.txid);
+  // Every persisted host type reference binds to this environment's registration (host-types.md §9).
+  const hostReg = environment.hostFunctions();
   // Bound before any store is registered, so every store takes this file's capacities (Snapshot
   // capFor); stores created in a LATER session bind this same pager at creation.
   snap.storePaging = paging;
@@ -8081,7 +8211,9 @@ function* loadAtMetaSteps(
     if (kind === 7) {
       // A domain entry (v58): collected, then erased together once every domain is read (they lead
       // the stream after the enums, before any type or table names one).
-      pendingDomains.push(decodeDomainEntry(payload, cur));
+      const d = decodeDomainEntry(payload, cur);
+      bindTypeHosts(hostReg, d.type);
+      pendingDomains.push(d);
       continue;
     }
     if (kind !== 6 && pendingDomains.length > 0) {
@@ -8096,6 +8228,7 @@ function* loadAtMetaSteps(
     }
     if (kind === 1) {
       let ct = decodeCompositeTypeEntry(payload, cur);
+      for (const f of ct.fields) bindTypeHosts(hostReg, f.type);
       if (snap.domain(ct.name) !== undefined) {
         throw engineError("data_corrupted", `type ${ct.name} is both a composite and a domain`);
       }
@@ -8131,6 +8264,7 @@ function* loadAtMetaSteps(
     }
     if (kind !== 0) throw engineError("data_corrupted", "unknown catalog entry kind");
     const table = decodeTableEntry(payload, cur);
+    for (const c of table.columns) bindTypeHosts(hostReg, c.type);
     eraseLoadedColumns(snap, table);
     // The table's roots and row count are its state entry's (format.md *Table state entry*).
     const st = treeCat.state.get(table.name);
@@ -8370,7 +8504,9 @@ function validateLoadedReferences(snap: Snapshot): void {
       if (idx.kind === "gist") {
         for (const key of idx.keys) {
           const ty = key.kind === "column" ? t.columns[key.column]!.type : null;
-          if (ty === null || !(ty.kind === "range" || isGistScalarType(ty)))
+          // A host column always decodes its bounds (u16 len ‖ bytes); whether the host provides its
+          // opclass routines is a per-handle verdict (host-types.md §9).
+          if (ty === null || !(ty.kind === "range" || ty.kind === "host" || isGistScalarType(ty)))
             throw engineError(
               "data_corrupted",
               "GiST index " + idx.name + " column has no operator class",
@@ -9992,6 +10128,7 @@ export function domainEntryBody(d: DomainType): Uint8Array {
       pushTemporalTypmod(w, t.scalar, d.temporal);
     } else if (t.kind === "composite") pushNamedType(w, 14, t.name);
     else if (t.kind === "enum") pushNamedType(w, 21, t.name);
+    else if (t.kind === "host") pushHostType(w, t);
     else if (t.kind === "array") {
       w.u8(15);
       pushArrayElementType(w, t.elem, {
@@ -10038,6 +10175,7 @@ function decodeDomainEntry(buf: Uint8Array, cur: Cursor): DomainType {
     type = scalarT("i32");
   } else if (code === 14) type = compositeT(readString(buf, cur));
   else if (code === 21) type = enumT(readString(buf, cur));
+  else if (code === TYPE_CODE_HOST) type = readHostType(buf, cur);
   else if (code === 15) {
     const d = readArrayElementDecl(buf, cur);
     if (d.domain !== null) {
@@ -10241,21 +10379,29 @@ function decodeTableEntry(buf: Uint8Array, cur: Cursor): Table {
       columns.push(decodeDomainColumn(buf, cur, cname));
       continue;
     }
-    if (tc === 14 || tc === 21) {
+    if (tc === 14 || tc === 21 || tc === TYPE_CODE_HOST) {
+      // A host column (v67, type code 25) takes it too, with its descriptor in the typmod slot
+      // (host-types.md §8).
       // An enum column (v57, type code 21) takes the composite column's layout and flag rules
       // (spec/design/enum.md §4).
       // A composite column (v9): flags, then the type name (spec/fileformat/format.md), then (v44,
       // flags bit3) the expression DEFAULT's text. Only bit1 (not_null) and bit3 (default_is_expr)
       // may be set — a composite never has a constant default, an identity, or a collation.
       const cflags = readU8(buf, cur);
-      if ((cflags & 0b01) !== 0) {
+      // bit0 generated_virtual (v62) is legal only on a host column, and only with bit7
+      // is_generated: a composite or enum column is never virtual (generated-columns.md §2).
+      if ((cflags & 0b01) !== 0 && (tc !== TYPE_CODE_HOST || (cflags & 0b1000_0000) === 0)) {
+        if (tc === TYPE_CODE_HOST) {
+          throw engineError("data_corrupted", "generated_virtual set without is_generated");
+        }
         throw engineError("data_corrupted", "reserved column flag bit0 set");
       }
-      if ((cflags & ~0b1000_1010) !== 0) {
+      if ((cflags & ~0b1000_1011) !== 0) {
         throw engineError("data_corrupted", "invalid composite column flags");
       }
       const cGenerated = containerGeneratedFlag(cflags);
-      const tname = readString(buf, cur);
+      const hostTy = tc === TYPE_CODE_HOST ? readHostType(buf, cur) : null;
+      const tname = hostTy === null ? readString(buf, cur) : "";
       let cDefaultExpr: DefaultExpr | null = null;
       if ((cflags & 0b1000) !== 0) {
         // Text this binary cannot parse is kept, unparsed (spec/design/unparsable-definitions.md).
@@ -10268,7 +10414,7 @@ function decodeTableEntry(buf: Uint8Array, cur: Cursor): Table {
       }
       columns.push({
         name: cname,
-        type: tc === 21 ? enumT(tname) : compositeT(tname),
+        type: hostTy ?? (tc === 21 ? enumT(tname) : compositeT(tname)),
         decimal: null,
         varcharLen: null,
         temporal: null,
@@ -10278,6 +10424,7 @@ function decodeTableEntry(buf: Uint8Array, cur: Cursor): Table {
         defaultExpr: cDefaultExpr,
         identity: null,
         ...(cGen !== null ? { generated: cGen } : {}),
+        ...((cflags & 0b1) !== 0 ? { generatedVirtual: true } : {}),
         collation: null,
       });
       continue;
@@ -11015,6 +11162,11 @@ export function readInlineBody(ty: ColType, buf: Uint8Array, cur: Cursor, mode: 
   if (ty.kind === "array") return readArrayBody(ty, buf, cur, mode);
   if (ty.kind === "range") return readRangeBody(ty.elem, buf, cur, mode);
   if (ty.fixedDec !== undefined) return readFixedDecimal(ty.fixedDec, buf, cur, mode);
+  if (ty.host !== undefined) {
+    // A host value is a bytea body (host-types.md §8) carrying its type.
+    const v = readInlineScalar("bytea", buf, cur, mode);
+    return v.kind === "bytea" ? hostValueOf(ty.host, v.bytes) : v;
+  }
   return readInlineScalar(ty.scalar, buf, cur, mode);
 }
 
@@ -11417,8 +11569,8 @@ function writeHostDeps(w: ByteWriter, deps: readonly HostFuncDep[]): void {
   for (const dep of deps) {
     wstr(w, dep.name);
     w.u16(dep.argTypes.length);
-    for (const a of dep.argTypes) w.u8(typeCodeForScalar(a));
-    w.u8(typeCodeForScalar(dep.result));
+    for (const a of dep.argTypes) writeSigType(w, a);
+    writeSigType(w, dep.result);
     wstr(w, dep.componentId);
     w.u32(dep.semanticVersion);
   }
@@ -11438,20 +11590,9 @@ function readHostDeps(buf: Uint8Array, cur: Cursor): HostFuncDep[] {
   for (let d = 0; d < depCount; d++) {
     const name = readString(buf, cur);
     const ac = readU16(buf, cur);
-    const argTypes: ScalarType[] = [];
-    for (let a = 0; a < ac; a++) {
-      const tc = readU8(buf, cur);
-      const s = scalarForTypeCode(tc);
-      if (s === undefined) {
-        throw engineError("data_corrupted", "invalid host-dep argument type code");
-      }
-      argTypes.push(s);
-    }
-    const rtc = readU8(buf, cur);
-    const result = scalarForTypeCode(rtc);
-    if (result === undefined) {
-      throw engineError("data_corrupted", "invalid host-dep result type code");
-    }
+    const argTypes: HostSig[] = [];
+    for (let a = 0; a < ac; a++) argTypes.push(readSigType(buf, cur));
+    const result = readSigType(buf, cur);
     const componentId = readString(buf, cur);
     const semanticVersion = readU32(buf, cur);
     deps.push({ name, argTypes, result, componentId, semanticVersion });

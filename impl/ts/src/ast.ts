@@ -138,7 +138,11 @@ export type BinaryOp =
   | "jsonPathExists"
   // jsonPathMatch is the `@@` jsonpath-match operator (`jsonb @@ jsonpath` = `jsonb_path_match`)
   // — spec/design/jsonpath.md §6. Reuses the path-match kernel.
-  | "jsonPathMatch";
+  | "jsonPathMatch"
+  // strictlyLeftEq / strictlyRightEq are `<<=` / `>>=`: no built-in operator uses them; they resolve
+  // only to a host operator (spec/design/host-types.md §6.1).
+  | "strictlyLeftEq"
+  | "strictlyRightEq";
 
 // Expr is a general expression, shared by the SELECT list, WHERE, and UPDATE ... SET.
 // The parser builds it via a precedence ladder (spec/grammar/grammar.ebnf `expr`). A
@@ -755,9 +759,11 @@ export type DropTable = {
 // grammar.md §30). Either a bare column name, or an expression over the table's columns
 // (`lower(email)`, `(a + b)`) carrying its canonical text (the *Check-expression text* form,
 // for persistence and structural planner matching — indexes.md §6) alongside the parsed AST.
+// `opclass` is the key's written operator-class name (undefined for none) — accepted only when it
+// names the default opclass the key already gets (host-types.md §7.3), never persisted.
 export type IndexKeyElem =
-  | { kind: "column"; name: string }
-  | { kind: "expr"; text: string; expr: Expr };
+  | { kind: "column"; name: string; opclass?: string }
+  | { kind: "expr"; text: string; expr: Expr; opclass?: string };
 
 // CreateIndex is a CREATE [UNIQUE] INDEX [name] ON <table> ( key [, key]* ) statement —
 // a secondary index (spec/design/indexes.md, grammar.md §30). name === null is the

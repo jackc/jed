@@ -2230,7 +2230,17 @@ class Parser {
     const keys: IndexKeyElem[] = [];
     const keyOrders: IndexKeyOrderSpec[] = [];
     for (;;) {
-      keys.push(this.parseIndexElement());
+      const key = this.parseIndexElement();
+      // An optional operator-class name (PostgreSQL's index_elem opt_qualified_name): any word
+      // other than ASC/DESC/NULLS, positional so non-reserved (host-types.md §7.3).
+      const t = this.peek();
+      if (
+        (t.kind === "word" && t.word !== "asc" && t.word !== "desc" && t.word !== "nulls") ||
+        t.kind === "quotedIdent"
+      ) {
+        key.opclass = this.expectIdentifier();
+      }
+      keys.push(key);
       keyOrders.push(this.parseIndexKeyOrder());
       const tok = this.advance();
       if (tok.kind === "comma") continue;
@@ -5897,6 +5907,8 @@ class Parser {
       else if (k === "overlaps") op = "overlaps";
       else if (k === "strictlyLeft") op = "strictlyLeft";
       else if (k === "strictlyRight") op = "strictlyRight";
+      else if (k === "strictlyLeftEq") op = "strictlyLeftEq";
+      else if (k === "strictlyRightEq") op = "strictlyRightEq";
       else if (k === "notExtendRight") op = "notExtendRight";
       else if (k === "notExtendLeft") op = "notExtendLeft";
       else if (k === "adjacent") op = "adjacent";
@@ -7927,6 +7939,10 @@ function renderToken(t: Token): string {
       return "<<";
     case "strictlyRight":
       return ">>";
+    case "strictlyLeftEq":
+      return "<<=";
+    case "strictlyRightEq":
+      return ">>=";
     case "notExtendRight":
       return "&<";
     case "notExtendLeft":

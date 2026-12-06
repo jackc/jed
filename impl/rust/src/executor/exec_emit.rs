@@ -2134,6 +2134,7 @@ impl Engine {
             | RExpr::ConstBytea(_)
             | RExpr::ConstUuid(_)
             | RExpr::ConstEnum(_)
+            | RExpr::ConstHost(_)
             | RExpr::ConstJson(_)
             | RExpr::ConstJsonPath(_)
             | RExpr::ConstJsonb(_)

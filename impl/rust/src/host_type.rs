@@ -1,0 +1,880 @@
+//! Host types, host casts, host operators and host GiST opclasses (spec/design/host-types.md).
+//!
+//! A host type is a name plus a text input and a text output. Its value is a CANONICAL BODY — the byte
+//! string the input produces — and equality and order are the body's bytes (host-types.md §1), so the
+//! engine never calls host code to compare, hash or key a value. On disk the body is a `bytea` for
+//! every byte rule (§8); only the type descriptor (code 25) is new. A host value carries its
+//! registered type, so it renders itself through the type's output.
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::error::{EngineError, Result};
+use crate::sqlstate::SqlState;
+use crate::types::ScalarType;
+use crate::value::Value;
+
+/// A host type's text input (its `typinput`): text → canonical body, or an error, which is raised as
+/// is (an input that rejects text raises `22P02` itself). Must be a pure function of the text.
+pub type HostTypeInput = Arc<dyn Fn(&str) -> Result<Vec<u8>> + Send + Sync>;
+
+/// A host type's text output (its `typoutput`): canonical body → text. Must be a pure function of
+/// the body; it cannot fail.
+pub type HostTypeOutput = Arc<dyn Fn(&[u8]) -> String + Send + Sync>;
+
+/// A host GiST opclass's leaf key: one stored body → its bound.
+pub type HostGistLeafKey = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
+/// A host GiST opclass's union: a bound covering both bounds.
+pub type HostGistUnion = Arc<dyn Fn(&[u8], &[u8]) -> Vec<u8> + Send + Sync>;
+
+/// A host GiST opclass's consistent: could a row whose value lies under `bound` satisfy
+/// `value SYMBOL query`? It may answer true too often (the row is rechecked), never false wrongly.
+pub type HostGistConsistent = Arc<dyn Fn(&[u8], &str, &Value) -> bool + Send + Sync>;
+
+/// A scalar type written by the host that SQL can store, compare, index and cast
+/// (spec/design/host-types.md §2). Create one with [`HostType::new`] and register it with
+/// [`EnvironmentBuilder::register_type`](crate::EnvironmentBuilder::register_type) before the
+/// functions, casts and operators that name it.
+///
+/// A host type's values are byte strings (bodies) its input produces. Two values are equal when their
+/// bodies are equal, and they sort by their bodies' bytes, so design the body to sort the way the type
+/// should. The database records the type's name, component identity and version wherever it stores
+/// the type; a database whose recorded identity no longer matches the registered type treats the type
+/// as unavailable (SQLSTATE `XX002` for statements that touch it).
+#[derive(Clone)]
+pub struct HostType {
+    pub(crate) name: String,
+    pub(crate) component_id: String,
+    pub(crate) version: u32,
+    pub(crate) input: HostTypeInput,
+    pub(crate) output: HostTypeOutput,
+}
+
+impl HostType {
+    /// A host type named `name` (a lowercase SQL identifier) with the given component identity — a
+    /// stable string naming the implementation, such as `"com.example/inet"` — and text input and
+    /// output. Its version starts at 0.
+    pub fn new(
+        name: impl Into<String>,
+        component_id: impl Into<String>,
+        input: impl Fn(&str) -> Result<Vec<u8>> + Send + Sync + 'static,
+        output: impl Fn(&[u8]) -> String + Send + Sync + 'static,
+    ) -> Self {
+        HostType {
+            name: name.into(),
+            component_id: component_id.into(),
+            version: 0,
+            input: Arc::new(input),
+            output: Arc::new(output),
+        }
+    }
+
+    /// Set the type's version (default 0). Increase it whenever a change to the body format or its
+    /// byte order would make stored values or index entries wrong.
+    pub fn with_version(mut self, v: u32) -> Self {
+        self.version = v;
+        self
+    }
+}
+
+impl std::fmt::Debug for HostType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostType")
+            .field("name", &self.name)
+            .field("component_id", &self.component_id)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One operator a [`HostGistOpclass`] accelerates: a host operator registered with this symbol, the
+/// opclass's type on the left, and `right` on the right.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostGistOperator {
+    pub symbol: String,
+    pub right: String,
+}
+
+/// A GiST operator class for a host type (spec/design/host-types.md §7). The index stores a bound
+/// for every row (`leaf_key` of its body) and, for every subtree, a bound covering its rows
+/// (`union`). A query `col SYMBOL q` descends only into subtrees whose bound is `consistent` with
+/// `q`, and every row found is rechecked by evaluating the operator.
+#[derive(Clone, Default)]
+pub struct HostGistOpclass {
+    /// The opclass name, accepted after the column in `CREATE INDEX … USING gist (col name)`.
+    pub name: String,
+    /// The operators the index can accelerate.
+    pub operators: Vec<HostGistOperator>,
+    /// The bound of one value. `None` means the body itself.
+    pub leaf_key: Option<HostGistLeafKey>,
+    /// A bound covering both bounds. Required.
+    pub union: Option<HostGistUnion>,
+    /// Whether a row under a bound could satisfy `value SYMBOL query`. Required.
+    pub consistent: Option<HostGistConsistent>,
+}
+
+/// Where a registered host cast applies (spec/design/host-types.md §5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastContext {
+    /// Only `CAST(x AS T)` and `x::T`.
+    Explicit,
+    /// Also storing into a column, field or domain of the target type.
+    Assignment,
+    /// Also reconciling comparison operands and host function and operator arguments.
+    Implicit,
+}
+
+/// A declared argument or result type of a host function: a built-in scalar, or a type named by
+/// its SQL name — a built-in scalar name (`"i64"`) or a registered host type (`"inet"`), resolved
+/// when the function is registered (spec/design/host-types.md §2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeclaredType {
+    Scalar(ScalarType),
+    Named(String),
+}
+
+impl From<ScalarType> for DeclaredType {
+    fn from(s: ScalarType) -> Self {
+        DeclaredType::Scalar(s)
+    }
+}
+
+impl From<&str> for DeclaredType {
+    fn from(s: &str) -> Self {
+        DeclaredType::Named(s.to_string())
+    }
+}
+
+impl From<String> for DeclaredType {
+    fn from(s: String) -> Self {
+        DeclaredType::Named(s)
+    }
+}
+
+// ---- engine-side entries ----------------------------------------------------------------------
+
+/// A registered host type, or a placeholder for a persisted identity the environment does not
+/// provide (`unavailable` set).
+pub struct HostTypeEntry {
+    pub(crate) name: String,
+    pub(crate) component_id: String,
+    pub(crate) version: u32,
+    pub(crate) input: Option<HostTypeInput>,
+    pub(crate) output: Option<HostTypeOutput>,
+    pub(crate) gist: Option<Arc<HostGistEntry>>,
+    /// The reason the type cannot be used (`None` for a registered type).
+    pub(crate) unavailable: Option<String>,
+    /// The process-local id a spilled value carries (assigned on first spill).
+    spill_id: OnceLock<u32>,
+}
+
+impl HostTypeEntry {
+    pub(crate) fn placeholder(
+        name: &str,
+        component_id: &str,
+        version: u32,
+        reason: impl Into<String>,
+    ) -> HostEntry {
+        HostEntry(Arc::new(HostTypeEntry {
+            name: name.to_string(),
+            component_id: component_id.to_string(),
+            version,
+            input: None,
+            output: None,
+            gist: None,
+            unavailable: Some(reason.into()),
+            spill_id: OnceLock::new(),
+        }))
+    }
+
+    /// The `XX002` a statement touching an unavailable host type raises (host-types.md §9).
+    pub(crate) fn unavailable_err(&self) -> EngineError {
+        EngineError::new(
+            SqlState::CollationVersionMismatch,
+            format!(
+                "type \"{}\" is not available: {}",
+                self.name,
+                self.unavailable.as_deref().unwrap_or("")
+            ),
+        )
+    }
+
+    /// A copy of this entry's registration (not its spill id).
+    fn copy(&self) -> HostTypeEntry {
+        HostTypeEntry {
+            name: self.name.clone(),
+            component_id: self.component_id.clone(),
+            version: self.version,
+            input: self.input.clone(),
+            output: self.output.clone(),
+            gist: self.gist.clone(),
+            unavailable: self.unavailable.clone(),
+            spill_id: OnceLock::new(),
+        }
+    }
+}
+
+/// A shared handle to a [`HostTypeEntry`]. Two handles are the same type when their names are equal
+/// (one registry never holds two types of one name).
+#[derive(Clone)]
+pub struct HostEntry(pub(crate) Arc<HostTypeEntry>);
+
+impl std::ops::Deref for HostEntry {
+    type Target = HostTypeEntry;
+    fn deref(&self) -> &HostTypeEntry {
+        &self.0
+    }
+}
+
+impl PartialEq for HostEntry {
+    fn eq(&self, other: &HostEntry) -> bool {
+        self.0.name == other.0.name
+    }
+}
+
+impl Eq for HostEntry {}
+
+impl std::hash::Hash for HostEntry {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.name.hash(state);
+    }
+}
+
+impl std::fmt::Debug for HostEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HostEntry({})", self.0.name)
+    }
+}
+
+/// A resolved host GiST opclass.
+pub struct HostGistEntry {
+    pub(crate) name: String,
+    pub(crate) ops: Vec<(String, SigType)>,
+    pub(crate) leaf_key: Option<HostGistLeafKey>,
+    pub(crate) union: HostGistUnion,
+    pub(crate) consistent: Option<HostGistConsistent>,
+}
+
+impl HostGistEntry {
+    /// Whether the opclass serves `col symbol right`.
+    pub(crate) fn accelerates(&self, symbol: &str, right: &SigType) -> bool {
+        self.ops.iter().any(|(s, r)| s == symbol && r == right)
+    }
+
+    /// A row's bound: `leaf_key` of its body, or the body itself.
+    pub(crate) fn leaf_bound(&self, body: &[u8]) -> Vec<u8> {
+        match &self.leaf_key {
+            Some(k) => k(body),
+            None => body.to_vec(),
+        }
+    }
+
+    /// Whether this opclass has its routines (not the missing placeholder).
+    pub(crate) fn usable(&self) -> bool {
+        self.consistent.is_some()
+    }
+
+    /// A bound covering both bounds.
+    pub(crate) fn union_bounds(&self, a: &[u8], b: &[u8]) -> Vec<u8> {
+        (self.union)(a, b)
+    }
+
+    /// Whether a row under `bound` could satisfy `value symbol query` (false for the missing
+    /// placeholder, which is never searched).
+    pub(crate) fn consistent(&self, bound: &[u8], symbol: &str, query: &Value) -> bool {
+        match &self.consistent {
+            Some(c) => c(bound, symbol, query),
+            None => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for HostGistEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HostGistEntry({})", self.name)
+    }
+}
+
+/// Two opclass entries are the same opclass only when they are the same registration.
+impl PartialEq for HostGistEntry {
+    fn eq(&self, other: &HostGistEntry) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for HostGistEntry {}
+
+/// The opclass of a GiST index over a host type whose opclass this environment does not provide (an
+/// unavailable type, or one registered without an opclass): its bounds decode, but it has no
+/// routines, so no resident tree is built and the index is never used (§9). A commit still rewrites
+/// the R-tree from its unchanged leaf entries, with every interior bound empty — the empty union.
+pub(crate) fn missing_host_gist() -> Arc<HostGistEntry> {
+    static MISSING: OnceLock<Arc<HostGistEntry>> = OnceLock::new();
+    MISSING
+        .get_or_init(|| {
+            Arc::new(HostGistEntry {
+                name: String::new(),
+                ops: Vec::new(),
+                leaf_key: None,
+                union: Arc::new(|_: &[u8], _: &[u8]| Vec::new()),
+                consistent: None,
+            })
+        })
+        .clone()
+}
+
+/// The `XX002` of maintaining a GiST index over a host type whose opclass this environment does not
+/// provide.
+pub(crate) fn missing_gist_err(h: &HostTypeRef) -> EngineError {
+    if let Some(e) = &h.entry
+        && e.unavailable.is_some()
+    {
+        return e.unavailable_err();
+    }
+    EngineError::new(
+        SqlState::CollationVersionMismatch,
+        format!(
+            "type \"{}\" is not available: it registers no GiST operator class",
+            h.name
+        ),
+    )
+}
+
+/// The longest host GiST bound a row may produce (host-types.md §7.1).
+pub(crate) const MAX_HOST_GIST_BOUND: usize = 1024;
+
+/// The stable type code of a host type (host-types.md §8, format v67).
+pub(crate) const TYPE_CODE_HOST: u8 = 25;
+
+/// A persisted host type identity (host-types.md §8).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HostIdent {
+    pub(crate) name: String,
+    pub(crate) component_id: String,
+    pub(crate) version: u32,
+}
+
+/// One declared type of a host function, cast or operator: a built-in scalar, or a host type. Two
+/// host signature types are equal when their names are.
+#[derive(Clone, Debug)]
+pub enum SigType {
+    Scalar(ScalarType),
+    Host(Arc<HostIdent>),
+}
+
+impl PartialEq for SigType {
+    fn eq(&self, other: &SigType) -> bool {
+        match (self, other) {
+            (SigType::Scalar(a), SigType::Scalar(b)) => a == b,
+            (SigType::Host(a), SigType::Host(b)) => a.name == b.name,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SigType {}
+
+impl SigType {
+    pub(crate) fn of_entry(e: &HostTypeEntry) -> SigType {
+        SigType::Host(Arc::new(HostIdent {
+            name: e.name.clone(),
+            component_id: e.component_id.clone(),
+            version: e.version,
+        }))
+    }
+
+    pub(crate) fn is_host(&self) -> bool {
+        matches!(self, SigType::Host(_))
+    }
+
+    /// The scalar type (`Bytea` for a host type, whose bytes are a bytea's).
+    pub(crate) fn scalar(&self) -> ScalarType {
+        match self {
+            SigType::Scalar(s) => *s,
+            SigType::Host(_) => ScalarType::Bytea,
+        }
+    }
+
+    /// The host type name, if a host type.
+    pub(crate) fn host_name(&self) -> Option<&str> {
+        match self {
+            SigType::Host(h) => Some(&h.name),
+            SigType::Scalar(_) => None,
+        }
+    }
+
+    /// The type's name for messages and EXPLAIN.
+    pub(crate) fn canonical_name(&self) -> String {
+        match self {
+            SigType::Scalar(s) => s.canonical_name().to_string(),
+            SigType::Host(h) => h.name.clone(),
+        }
+    }
+}
+
+/// A persisted reference to a host type: its identity as the file records it (host-types.md §8),
+/// bound to the environment's entry (or an unavailable placeholder) when the catalog is loaded or the
+/// type is named in DDL. Equality is the identity.
+#[derive(Clone)]
+pub struct HostTypeRef {
+    pub(crate) name: String,
+    pub(crate) component_id: String,
+    pub(crate) version: u32,
+    pub(crate) entry: Option<HostEntry>,
+}
+
+impl HostTypeRef {
+    pub(crate) fn of_entry(e: &HostEntry) -> HostTypeRef {
+        HostTypeRef {
+            name: e.name.clone(),
+            component_id: e.component_id.clone(),
+            version: e.version,
+            entry: Some(e.clone()),
+        }
+    }
+
+    /// The bound entry, or an unavailable placeholder when unbound.
+    pub(crate) fn entry_or_placeholder(&self) -> HostEntry {
+        match &self.entry {
+            Some(e) => e.clone(),
+            None => HostTypeEntry::placeholder(
+                &self.name,
+                &self.component_id,
+                self.version,
+                "it is not registered",
+            ),
+        }
+    }
+
+    /// The type's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl PartialEq for HostTypeRef {
+    fn eq(&self, other: &HostTypeRef) -> bool {
+        self.name == other.name
+            && self.component_id == other.component_id
+            && self.version == other.version
+    }
+}
+
+impl Eq for HostTypeRef {}
+
+impl std::fmt::Debug for HostTypeRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "HostTypeRef({} {} v{})",
+            self.name, self.component_id, self.version
+        )
+    }
+}
+
+// ---- values -----------------------------------------------------------------------------------
+
+/// The payload of a [`Value::Host`]: the value's type and canonical body.
+#[derive(Clone)]
+pub struct HostValue {
+    pub(crate) ty: HostEntry,
+    pub(crate) body: Vec<u8>,
+}
+
+impl HostValue {
+    /// The host type's name.
+    pub fn type_name(&self) -> &str {
+        &self.ty.name
+    }
+
+    /// The canonical body.
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// The value rendered through its type's output (host-types.md §3).
+    pub fn output(&self) -> String {
+        match &self.ty.output {
+            Some(out) => out(&self.body),
+            // An unbound or unavailable value is never rendered by the engine (§9); a host printing
+            // its own unbound value gets a neutral form.
+            None => {
+                let mut s = format!("{}:\\x", self.ty.name);
+                for b in &self.body {
+                    s.push_str(&format!("{b:02x}"));
+                }
+                s
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for HostValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Host({}, {:?})", self.ty.name, self.body)
+    }
+}
+
+/// The shared entry of a host value built by name alone ([`Value::host`]), not yet bound.
+pub(crate) fn name_only_entry(name: &str) -> HostEntry {
+    static NAME_ONLY: Mutex<Vec<HostEntry>> = Mutex::new(Vec::new());
+    let mut all = NAME_ONLY.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(e) = all.iter().find(|e| e.name == name) {
+        return e.clone();
+    }
+    let e = HostEntry(Arc::new(HostTypeEntry {
+        name: name.to_string(),
+        component_id: String::new(),
+        version: 0,
+        input: None,
+        output: None,
+        gist: None,
+        unavailable: Some("a value built by name".to_string()),
+        spill_id: OnceLock::new(),
+    }));
+    all.push(e.clone());
+    e
+}
+
+/// The process-local spill table: a spilled host value records its entry's id here.
+static SPILL_TABLE: Mutex<Vec<HostEntry>> = Mutex::new(Vec::new());
+
+/// The id a spilled value of entry `e` carries (assigned on first use).
+pub(crate) fn spill_id(e: &HostEntry) -> u32 {
+    *e.spill_id.get_or_init(|| {
+        let mut t = SPILL_TABLE.lock().unwrap_or_else(|p| p.into_inner());
+        t.push(e.clone());
+        t.len() as u32 - 1
+    })
+}
+
+/// The entry a spill id names.
+pub(crate) fn spill_entry(id: u32) -> Option<HostEntry> {
+    let t = SPILL_TABLE.lock().unwrap_or_else(|p| p.into_inner());
+    t.get(id as usize).cloned()
+}
+
+/// A host value of a registered (or placeholder) type.
+pub(crate) fn host_value_of(e: &HostEntry, body: Vec<u8>) -> Value {
+    Value::Host(HostValue {
+        ty: e.clone(),
+        body,
+    })
+}
+
+/// Attach a host value to the expected type entry: a value built with [`Value::host`] carries only a
+/// type name. A value of another type is `22000`.
+pub(crate) fn bind_host(v: Value, e: &HostEntry) -> Result<Value> {
+    match v {
+        Value::Host(h) => {
+            if Arc::ptr_eq(&h.ty.0, &e.0) {
+                return Ok(Value::Host(h));
+            }
+            if h.ty.name != e.name {
+                return Err(EngineError::new(
+                    SqlState::DataException,
+                    format!(
+                        "a value of host type {} where {} was expected",
+                        h.ty.name, e.name
+                    ),
+                ));
+            }
+            Ok(host_value_of(e, h.body))
+        }
+        other => Ok(other),
+    }
+}
+
+/// Run a host type's input over text (the I/O cast, a literal, a text parameter).
+pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
+    if e.unavailable.is_some() {
+        return Err(e.unavailable_err());
+    }
+    let input = e
+        .input
+        .as_ref()
+        .expect("a registered host type has an input");
+    let body = input(text)?;
+    Ok(host_value_of(e, body))
+}
+
+// ---- registration helpers ----------------------------------------------------------------------
+
+/// Whether `name` is a valid host type name: a lowercase identifier of at most 63 bytes.
+pub(crate) fn is_host_type_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 63 {
+        return false;
+    }
+    name.bytes()
+        .enumerate()
+        .all(|(i, c)| c.is_ascii_lowercase() || c == b'_' || (c.is_ascii_digit() && i > 0))
+}
+
+/// Whether `name` is a built-in type name or alias.
+pub(crate) fn builtin_type_name(name: &str) -> bool {
+    if ScalarType::from_name(name).is_some() {
+        return true;
+    }
+    matches!(
+        name,
+        "record"
+            | "char"
+            | "character"
+            | "bpchar"
+            | "time"
+            | "varchar"
+            | "int4range"
+            | "int8range"
+            | "numrange"
+            | "tsrange"
+            | "tstzrange"
+            | "daterange"
+            | "i32range"
+            | "i64range"
+    )
+}
+
+/// A registered cast (host-types.md §5.2).
+#[derive(Clone, Debug)]
+pub(crate) struct HostCastEntry {
+    pub(crate) source: SigType,
+    pub(crate) target: SigType,
+    /// The host function id.
+    pub(crate) func: usize,
+    pub(crate) context: CastContext,
+}
+
+/// A registered host operator (extensibility.md §4.2.2).
+#[derive(Clone, Debug)]
+pub(crate) struct HostOperatorEntry {
+    pub(crate) symbol: String,
+    pub(crate) left: SigType,
+    pub(crate) right: SigType,
+    pub(crate) func: usize,
+}
+
+/// The binary symbols jed lexes that are not overloadable (comparisons, regex operators).
+pub(crate) const LEXED_NON_OVERLOADABLE: &[&str] = &[
+    "=", "<>", "!=", "<", ">", "<=", ">=", "~", "~*", "!~", "!~*",
+];
+
+/// Whether `symbol` is a binary operator jed lexes.
+pub(crate) fn lexed_binary_symbol(symbol: &str) -> bool {
+    LEXED_NON_OVERLOADABLE.contains(&symbol)
+        || crate::operators::OVERLOADABLE_OPERATORS.contains(&symbol)
+}
+
+/// Whether a host may bind `symbol`.
+pub(crate) fn overloadable_symbol(symbol: &str) -> bool {
+    crate::operators::OVERLOADABLE_OPERATORS.contains(&symbol)
+}
+
+/// The registry-side state of the host types, casts and operators (the functions live beside them
+/// in [`ExtensionRegistry`](crate::extension::ExtensionRegistry)).
+#[derive(Clone, Default)]
+pub(crate) struct HostTypeRegistry {
+    pub(crate) types: Vec<HostEntry>,
+    pub(crate) casts: Vec<HostCastEntry>,
+    pub(crate) operators: Vec<HostOperatorEntry>,
+}
+
+impl HostTypeRegistry {
+    /// The registered host type named `name`, if any.
+    pub(crate) fn host_type(&self, name: &str) -> Option<&HostEntry> {
+        self.types.iter().find(|e| e.name == name)
+    }
+
+    /// Bind a persisted host type identity to this registry: the registered entry when the name,
+    /// component and version match, else an unavailable placeholder naming the reason (§9).
+    pub(crate) fn bind_type(&self, name: &str, component_id: &str, version: u32) -> HostEntry {
+        match self.host_type(name) {
+            Some(e) if e.component_id == component_id && e.version == version => e.clone(),
+            Some(e) => HostTypeEntry::placeholder(
+                name,
+                component_id,
+                version,
+                format!(
+                    "the database was written with component \"{component_id}\" version {version}, but component \"{}\" version {} is registered",
+                    e.component_id, e.version
+                ),
+            ),
+            None => HostTypeEntry::placeholder(name, component_id, version, "it is not registered"),
+        }
+    }
+
+    /// Bind every persisted host type reference in `t` (an array element included) to this
+    /// registry (§9).
+    pub(crate) fn bind_data_type(&self, t: &mut crate::types::Type) {
+        match t {
+            crate::types::Type::Host(h) => {
+                if h.entry.is_none() {
+                    h.entry = Some(self.bind_type(&h.name, &h.component_id, h.version));
+                }
+            }
+            crate::types::Type::Array(e) => self.bind_data_type(e),
+            _ => {}
+        }
+    }
+
+    /// Register a host type (the checks of `register_type`).
+    pub(crate) fn register_type(&mut self, t: HostType) -> Result<()> {
+        if !is_host_type_name(&t.name) {
+            return Err(EngineError::new(
+                SqlState::InvalidName,
+                format!("invalid host type name \"{}\"", t.name),
+            ));
+        }
+        if builtin_type_name(&t.name) || self.host_type(&t.name).is_some() {
+            return Err(EngineError::new(
+                SqlState::DuplicateObject,
+                format!("type \"{}\" already exists", t.name),
+            ));
+        }
+        if t.component_id.is_empty() {
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!("host type {}: component identity must not be empty", t.name),
+            ));
+        }
+        self.types.push(HostEntry(Arc::new(HostTypeEntry {
+            name: t.name,
+            component_id: t.component_id,
+            version: t.version,
+            input: Some(t.input),
+            output: Some(t.output),
+            gist: None,
+            unavailable: None,
+            spill_id: OnceLock::new(),
+        })));
+        Ok(())
+    }
+
+    /// Resolve a declared type name of a host function, cast or operator: a built-in scalar name or
+    /// a registered host type (`42704` otherwise).
+    pub(crate) fn sig_type(&self, name: &str) -> Result<SigType> {
+        if let Some(s) = ScalarType::from_name(name) {
+            return Ok(SigType::Scalar(s));
+        }
+        if let Some(e) = self.host_type(&name.to_lowercase()) {
+            return Ok(SigType::of_entry(e));
+        }
+        Err(EngineError::new(
+            SqlState::UndefinedObject,
+            format!("type \"{name}\" does not exist"),
+        ))
+    }
+
+    /// Resolve a declared type.
+    pub(crate) fn declared(&self, d: &DeclaredType) -> Result<SigType> {
+        match d {
+            DeclaredType::Scalar(s) => Ok(SigType::Scalar(*s)),
+            DeclaredType::Named(n) => self.sig_type(n),
+        }
+    }
+
+    /// Give a registered host type its GiST opclass (the checks of `register_gist_opclass`).
+    pub(crate) fn register_gist_opclass(
+        &mut self,
+        type_name: &str,
+        op: HostGistOpclass,
+    ) -> Result<()> {
+        let Some(pos) = self.types.iter().position(|e| e.name == type_name) else {
+            return Err(EngineError::new(
+                SqlState::UndefinedObject,
+                format!("type \"{type_name}\" does not exist"),
+            ));
+        };
+        let e = self.types[pos].clone();
+        if e.gist.is_some() {
+            return Err(EngineError::new(
+                SqlState::DuplicateObject,
+                format!("type \"{type_name}\" already has a GiST operator class"),
+            ));
+        }
+        if op.name.is_empty() {
+            return Err(EngineError::new(
+                SqlState::InvalidName,
+                format!("host type {}: GiST opclass name must not be empty", e.name),
+            ));
+        }
+        let (Some(union), Some(consistent)) = (op.union, op.consistent) else {
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!(
+                    "host type {}: GiST opclass needs union and consistent",
+                    e.name
+                ),
+            ));
+        };
+        let mut ops = Vec::with_capacity(op.operators.len());
+        for o in &op.operators {
+            let right = self.sig_type(&o.right)?;
+            let found = self.operators.iter().any(|ho| {
+                ho.symbol == o.symbol && ho.left.host_name() == Some(&e.name) && ho.right == right
+            });
+            if !found {
+                return Err(EngineError::new(
+                    SqlState::UndefinedFunction,
+                    format!(
+                        "operator does not exist: {} {} {}",
+                        e.name,
+                        o.symbol,
+                        right.canonical_name()
+                    ),
+                ));
+            }
+            ops.push((o.symbol.clone(), right));
+        }
+        let mut copy = e.copy();
+        copy.gist = Some(Arc::new(HostGistEntry {
+            name: op.name,
+            ops,
+            leaf_key: op.leaf_key,
+            union,
+            consistent: Some(consistent),
+        }));
+        self.types[pos] = HostEntry(Arc::new(copy));
+        Ok(())
+    }
+
+    /// The registered cast from `source` to `target`, if any.
+    pub(crate) fn cast(&self, source: &SigType, target: &SigType) -> Option<&HostCastEntry> {
+        self.casts
+            .iter()
+            .find(|c| &c.source == source && &c.target == target)
+    }
+
+    /// The registered implicit cast from `source` to `target`, if any.
+    pub(crate) fn implicit_cast(
+        &self,
+        source: &SigType,
+        target: &SigType,
+    ) -> Option<&HostCastEntry> {
+        self.cast(source, target)
+            .filter(|c| c.context == CastContext::Implicit)
+    }
+
+    /// The host operators registered for `symbol`, in registration order.
+    pub(crate) fn operators_for<'a>(
+        &'a self,
+        symbol: &'a str,
+    ) -> impl Iterator<Item = &'a HostOperatorEntry> + 'a {
+        self.operators.iter().filter(move |o| o.symbol == symbol)
+    }
+}
+
+/// Whether a CREATE INDEX key's written opclass name is the default opclass the key already gets:
+/// only a host type's registered GiST opclass is accepted this slice (host-types.md §7.3).
+pub(crate) fn opclass_is_default(gist: bool, ty: Option<&crate::types::Type>, name: &str) -> bool {
+    if !gist {
+        return false;
+    }
+    match ty {
+        Some(crate::types::Type::Host(h)) => h
+            .entry
+            .as_ref()
+            .and_then(|e| e.gist.as_ref())
+            .is_some_and(|g| g.name == name),
+        _ => false,
+    }
+}

@@ -1348,6 +1348,8 @@ export function valueCmp(a: Value, b: Value): number {
   if ((a.kind === "bpchar" || a.kind === "text") && (b.kind === "bpchar" || b.kind === "text"))
     return compareTextC(stringView(a)!, stringView(b)!);
   if (a.kind === "bytea" && b.kind === "bytea") return compareBytea(a.bytes, b.bytes);
+  // A host value orders by its body's bytes (host-types.md §1).
+  if (a.kind === "host" && b.kind === "host") return compareBytea(a.body, b.body);
   if (a.kind === "uuid" && b.kind === "uuid") return compareBytea(a.bytes, b.bytes);
   if (a.kind === "bool" && b.kind === "bool") {
     return a.value === b.value ? 0 : a.value ? 1 : -1;
@@ -1458,6 +1460,8 @@ export function familyRank(v: Value): number {
       return 17;
     case "enum":
       return 18;
+    case "host":
+      return 21;
     case "bpchar":
       return 19;
     case "time":

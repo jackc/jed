@@ -205,6 +205,7 @@ fn fold_children(engine: &Engine, e: &mut RExpr) {
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
+        | RExpr::ConstHost(_)
         | RExpr::ConstJson(_)
         | RExpr::ConstJsonPath(_)
         | RExpr::ConstJsonb(_)

@@ -36,7 +36,8 @@ u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version
 
 with `name` a lowercase identifier that is no built-in type name and `component_id` non-empty
 (`XX001` otherwise). A host column takes an enum column's layout (`type_code`, the flags byte —
-only bit1 `not_null`, bit3 `default_is_expr` and bit7 `is_generated` — the descriptor in the typmod
+only bit0 `generated_virtual` (with bit7), bit1 `not_null`, bit3 `default_is_expr` and bit7
+`is_generated` — the descriptor in the typmod
 slot, then the expression text); a composite field, an array element and a domain base put the
 descriptor where an enum's name goes. In the v31 host-function dependency list an argument or result
 type is its `u8` type code, followed for code 25 by the descriptor, and the list sorts by `(name, the

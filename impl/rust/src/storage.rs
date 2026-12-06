@@ -138,7 +138,7 @@ fn string_payload(ty: &ColType) -> bool {
                 | crate::types::ScalarType::Bpchar
                 | crate::types::ScalarType::Bytea
                 | crate::types::ScalarType::Json
-        )
+        ) | ColType::Host(_)
     )
 }
 

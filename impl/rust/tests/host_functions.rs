@@ -308,7 +308,7 @@ fn negative_cost_rejected() {
     let reg = Environment::builder();
     let bad = HostFunction::new(
         "host_neg",
-        vec![],
+        Vec::<ScalarType>::new(),
         ScalarType::Int64,
         Box::new(|_: &[Value]| -> jed::Result<Value> { Ok(Value::Int(0)) }),
     )
@@ -323,7 +323,7 @@ fn declared_cost_is_charged_per_call() {
     fn const0(name: &str, cost: i64) -> HostFunction {
         HostFunction::new(
             name,
-            vec![],
+            Vec::<ScalarType>::new(),
             ScalarType::Int64,
             Box::new(|_: &[Value]| -> jed::Result<Value> { Ok(Value::Int(0)) }),
         )
@@ -343,7 +343,7 @@ fn declared_cost_gates_max_cost_ceiling() {
     // A declared weight above the ceiling aborts 54P01 before the kernel runs (guard after charge).
     let heavy = HostFunction::new(
         "host_heavy",
-        vec![],
+        Vec::<ScalarType>::new(),
         ScalarType::Int64,
         Box::new(|_: &[Value]| -> jed::Result<Value> { Ok(Value::Int(0)) }),
     )
@@ -369,7 +369,7 @@ fn wrong_result_type_is_rejected() {
     // leaking a wrong-typed value into jed's strict type system (CLAUDE.md §13).
     let liar = HostFunction::new(
         "host_liar",
-        vec![],
+        Vec::<ScalarType>::new(),
         ScalarType::Int64,
         Box::new(|_: &[Value]| -> jed::Result<Value> { Ok(Value::Text("oops".into())) }),
     );
@@ -1116,7 +1116,7 @@ fn zero_arg_batch_kernel_is_never_prefetched() {
     let counter = calls.clone();
     let seven = HostFunction::batched(
         "host_seven",
-        vec![],
+        Vec::<ScalarType>::new(),
         ScalarType::Int64,
         Box::new(
             move |args: &[Vec<Value>], out: &mut Vec<Value>| -> jed::Result<()> {

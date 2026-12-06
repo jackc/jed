@@ -102,8 +102,10 @@ import {
   type GistOpclass,
   gistBoundContains,
   gistDecodeBound,
+  gistOpsUsable,
   gistSplitLeafKey,
 } from "./gist.ts";
+import { sameSig } from "./host_type.ts";
 import { verifyIndexTimezoneDeps } from "./index_dependencies.ts";
 import type { IntegrityKindName, IntegritySkipReasonName } from "./integrity_kinds.ts";
 import type { SharedPaging } from "./paging.ts";
@@ -795,6 +797,10 @@ class Checker {
   private resolveForCheck(table: Table, def: IndexDef): ResolvedIndex | IntegritySkipReasonName {
     const reason = this.definitionSkip(def);
     if (reason !== null) return reason;
+    // A GiST index over a host type whose opclass this environment does not provide: its entries
+    // cannot be derived (host-types.md §9).
+    if (def.kind === "gist" && !gistOpsUsable(gistOpclasses(table, def)))
+      return "missing_host_type";
     let rindex: ResolvedIndex;
     try {
       rindex = this.target.storage.resolveIndex(table, def);
@@ -831,8 +837,7 @@ class Checker {
         !registered.some(
           (hf) =>
             hf.name === dep.name &&
-            hf.argTypes.length === dep.argTypes.length &&
-            hf.argTypes.every((t, i) => t === dep.argTypes[i]) &&
+            sameSig(hf.argTypes, dep.argTypes) &&
             hf.componentId === dep.componentId &&
             hf.semanticVersion === dep.semanticVersion,
         ),

@@ -890,11 +890,25 @@ pub(crate) fn adapt_literals_to_enum(
     nodes: &mut [&mut RExpr],
     types: &mut [ResolvedType],
 ) -> Result<()> {
-    let Some(t) = types.iter().find_map(|t| match t {
-        ResolvedType::Enum(e) => Some(e.clone()),
+    let Some(found) = types.iter().find_map(|t| match t {
+        ResolvedType::Enum(_) | ResolvedType::Host(_) => Some(t.clone()),
         _ => None,
     }) else {
         return Ok(());
+    };
+    let t = match found {
+        ResolvedType::Enum(e) => e,
+        ResolvedType::Host(h) => {
+            // A host type reads each bare string literal by its input (host-types.md §3).
+            for (i, e) in exprs.iter().enumerate() {
+                if let Expr::Literal(Literal::Text(_), _) = e {
+                    *nodes[i] = host_literal_const(&h, e)?;
+                    types[i] = ResolvedType::Host(h.clone());
+                }
+            }
+            return Ok(());
+        }
+        _ => unreachable!("only an enum or host type is found"),
     };
     for (i, e) in exprs.iter().enumerate() {
         if let Expr::Literal(Literal::Text(s), pos) = e {
@@ -1038,7 +1052,8 @@ pub(crate) fn scalar_for_param_hint(rt: &ResolvedType) -> Option<ScalarType> {
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
-        | ResolvedType::Enum(_) => None,
+        | ResolvedType::Enum(_)
+        | ResolvedType::Host(_) => None,
     }
 }
 
@@ -1332,7 +1347,8 @@ pub(crate) fn require_bool(ty: &ResolvedType, msg: &str) -> Result<()> {
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
-        | ResolvedType::Enum(_) => Err(type_error(msg)),
+        | ResolvedType::Enum(_)
+        | ResolvedType::Host(_) => Err(type_error(msg)),
     }
 }
 
@@ -1723,6 +1739,12 @@ pub(crate) fn coerce_string_to_composite(
                             ResolvedType::Enum(et.clone()),
                         )
                     }
+                    // A host-typed field reads its token by the type's input (host-types.md §3).
+                    Type::Host(h) => {
+                        let e = h.entry_or_placeholder();
+                        let v = crate::host_type::parse_host(&e, &s)?;
+                        (RExpr::ConstHost(v), resolved_type_of_col(&f.ty, catalog))
+                    }
                     // A record is never a catalog composite's field type (composite.md §1).
                     Type::Record(_) => {
                         unreachable!("a composite field is never an anonymous record")
@@ -1955,6 +1977,8 @@ pub(crate) fn resolve_container_assign_ty(
                 let e = et.parse(s).map_err(|e| e.with_position(pos.0))?;
                 return Ok(RExpr::ConstEnum(e));
             }
+            // A host column reads the literal by the type's input (host-types.md §3).
+            Type::Host(h) => return host_literal_const(&h.entry_or_placeholder(), e),
             Type::Scalar(_) => {
                 unreachable!("resolve_container_assign is only called for containers")
             }
@@ -1982,7 +2006,7 @@ pub(crate) fn resolve_container_assign_ty(
     // narrower i32[]/i16[] column). A range gets no scalar hint (its bare-literal form was handled
     // above; other forms self-describe their element).
     let hint = col_ty.array_element().and_then(|t| t.as_scalar());
-    let (node, ty) = resolve(scope, e, hint, agg, params)?;
+    let (mut node, ty) = resolve(scope, e, hint, agg, params)?;
     if matches!(ty, ResolvedType::Null) {
         return Ok(node); // a NULL-typed expression (e.g. a CASE that may be NULL)
     }
@@ -1993,6 +2017,13 @@ pub(crate) fn resolve_container_assign_ty(
         && c.name.is_none()
     {
         return Err(record_cast_error(&r.name, "").with_position(e.location().0));
+    }
+    if matches!(col_rt, ResolvedType::Host(_)) && ty != col_rt {
+        // A registered assignment or implicit cast converts the value (host-types.md §5.2).
+        match host_assign_cast(scope, node, &ty, &col_rt) {
+            Ok(n) => return Ok(n),
+            Err(n) => node = n,
+        }
     }
     // Ranges/arrays compare equal only over equal element types (ResolvedType's derived Eq compares
     // the boxed element), matching the comparison rule (ranges.md §6 / array.md §5).
@@ -2616,13 +2647,14 @@ pub(crate) fn canonical_btree_opclass(name: &str) -> Option<&'static str> {
 }
 
 /// The B-tree operator class a column's keys use: its type's default class (upsert.md §2).
-fn column_btree_opclass(ty: &Type) -> Option<&'static str> {
+fn column_btree_opclass(ty: &Type) -> Option<Cow<'static, str>> {
     match ty {
-        Type::Scalar(s) => s.btree_opclass(),
-        Type::Array(_) => Some("array_ops"),
-        Type::Range(_) => Some("range_ops"),
-        Type::Composite(_) => Some("record_ops"),
-        Type::Enum(_) => Some("enum_ops"),
+        Type::Scalar(s) => s.btree_opclass().map(Cow::Borrowed),
+        Type::Array(_) => Some(Cow::Borrowed("array_ops")),
+        Type::Range(_) => Some(Cow::Borrowed("range_ops")),
+        Type::Composite(_) => Some(Cow::Borrowed("record_ops")),
+        Type::Enum(_) => Some(Cow::Borrowed("enum_ops")),
+        Type::Host(h) => Some(Cow::Owned(format!("{}_ops", h.name))),
         Type::Record(_) => None,
     }
 }
@@ -2644,7 +2676,7 @@ fn key_decorations_hold(ty: &Type, key_collation: Option<&str>, c: &ConflictColu
         }
     }
     if let Some(op) = &c.opclass
-        && canonical_btree_opclass(op) != column_btree_opclass(ty)
+        && canonical_btree_opclass(op).map(Cow::Borrowed) != column_btree_opclass(ty)
     {
         return false;
     }

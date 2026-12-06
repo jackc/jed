@@ -396,6 +396,10 @@ fn lex_raw(sql: &str, starts: &mut Vec<usize>, tok_start: &mut usize) -> Result<
                     // `<@` is the array contained-by operator (grammar.md §40), scanned greedily.
                     tokens.push(Token::ContainedBy);
                     i += 2;
+                } else if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'=') {
+                    // `<<=` has no built-in meaning: a host may overload it (host-types.md §6.1).
+                    tokens.push(Token::StrictlyLeftEq);
+                    i += 3;
                 } else if bytes.get(i + 1) == Some(&b'<') {
                     // `<<` is the range strictly-left operator (range-functions.md §3), scanned greedily.
                     tokens.push(Token::StrictlyLeft);
@@ -472,6 +476,10 @@ fn lex_raw(sql: &str, starts: &mut Vec<usize>, tok_start: &mut usize) -> Result<
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     tokens.push(Token::Ge);
                     i += 2;
+                } else if bytes.get(i + 1) == Some(&b'>') && bytes.get(i + 2) == Some(&b'=') {
+                    // `>>=` has no built-in meaning: a host may overload it (host-types.md §6.1).
+                    tokens.push(Token::StrictlyRightEq);
+                    i += 3;
                 } else if bytes.get(i + 1) == Some(&b'>') {
                     // `>>` is the range strictly-right operator (range-functions.md §3), scanned greedily.
                     tokens.push(Token::StrictlyRight);

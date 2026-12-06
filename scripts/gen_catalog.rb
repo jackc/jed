@@ -358,6 +358,7 @@ def rust_file(ops, aggs, srfs, wins)
     ];
 
     /// The binary operator symbols a host may overload (catalog.toml `overloadable_operators`).
+    #[rustfmt::skip]
     pub const OVERLOADABLE_OPERATORS: &[&str] = #{rust_slice(overloadable_operators)};
   RS
 end

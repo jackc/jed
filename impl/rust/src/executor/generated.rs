@@ -874,7 +874,9 @@ impl Engine {
     fn type_name_is_user(&self, name: &str) -> bool {
         let base = name.trim_end_matches("[]");
         let snap = self.read_snap();
-        snap.user_type(base).is_some() || snap.domain(base).is_some()
+        // A host type is not a user-defined type here: it is the environment's, like a built-in
+        // (host-types.md §4).
+        snap.user_type(base).is_some_and(|ut| !ut.is_host()) || snap.domain(base).is_some()
     }
 
     /// Whether a virtual generation expression reaches a user-defined type (§2.3 step 5): a

@@ -30,7 +30,15 @@ const add = (lhs: RExpr, rhs: RExpr): RExpr => ({
   lhs,
   rhs,
 });
-const host: RExpr = { kind: "hostFunc", id: 0, name: "visit", args: [], result: "i64" };
+const host: RExpr = {
+  kind: "hostFunc",
+  id: 0,
+  name: "visit",
+  args: [],
+  result: "i64",
+  op: false,
+  argTypes: [],
+};
 
 function fixture() {
   const events: string[] = [];

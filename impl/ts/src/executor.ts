@@ -374,6 +374,7 @@ import {
   resolveUnfetchedSelfSteps,
   typeCodeForScalar,
   compareViewDeps,
+  hostDepArgCodes,
 } from "./format.ts";
 import {
   commitDurableAttachmentSteps,
@@ -463,6 +464,36 @@ import {
 import { QUOTED_KEYWORDS } from "./pg_keywords_gen.ts";
 import { type PrivilegeSet, Privileges } from "./privileges.ts";
 import type { HostFunctions, HostFuncEntry } from "./extension.ts";
+import {
+  adoptHostSlot,
+  alterHostGate,
+  applyHostStoreCasts,
+  type HostStoreCastAt,
+  hostStoreCast,
+  missingGistErr,
+  opclassIsDefault,
+  unavailableHostColumn,
+  hostCallNode,
+  hostCastNode,
+  gistHostMatch,
+  hostExactMatch,
+  hostRegistryOf,
+  sigColType,
+  sigOfResolved,
+  sigResolved,
+} from "./host_resolve.ts";
+import {
+  type HostCastEntry,
+  type HostGistEntry,
+  type HostSig,
+  MAX_HOST_GIST_BOUND,
+  MISSING_HOST_GIST,
+  type HostTypeEntry,
+  sameSig,
+  sigEqual,
+  sigIsHost,
+  sigName,
+} from "./host_type.ts";
 import { type ScriptSummary, splitStatements } from "./split.ts";
 import type { FileHost } from "./filehost.ts";
 import type { StorageRewriter } from "./shared.ts";
@@ -579,6 +610,9 @@ import {
   scalarT,
   scalarTypeFromName,
   typeCanonicalName,
+  typeHasHost,
+  hostT,
+  typeHostEntry,
   typeIsBoolean,
   typeIsBytea,
   typeIsDecimal,
@@ -645,6 +679,7 @@ import {
   boolValue,
   canonFloat,
   compositeValue,
+  compareBytea,
   compareTextC,
   dateValue,
   timeValue,
@@ -3799,8 +3834,9 @@ export class Engine {
     if (ty.kind === "composite") return colTypeKeyable(this.colTypeOf(ty));
     if (ty.kind === "array") return typeIsArrayKeyable(ty);
     if (ty.kind === "range") return true;
-    // An enum keys by its label's sort key (enum-sortkey-terminated, encoding.md §2.17).
-    if (ty.kind === "enum") return true;
+    // An enum keys by its label's sort key (enum-sortkey-terminated, encoding.md §2.17); a host type
+    // keys as its body's bytea key (host-types.md §1).
+    if (ty.kind === "enum" || ty.kind === "host") return true;
     return typeIsKeyableScalar(ty);
   }
 
@@ -3841,6 +3877,16 @@ export class Engine {
       return;
     }
     if (kind === "gist") {
+      if (ty.kind === "host") {
+        // A host type is indexable when it registers a GiST opclass (host-types.md §7).
+        const e = typeHostEntry(ty);
+        if (e.unavailable !== "") throw e.unavailableErr();
+        if (e.gist !== null) return;
+        throw engineError(
+          "undefined_object",
+          "data type " + ty.name + " has no default operator class for access method gist",
+        );
+      }
       if (typeIsRange(ty) || isGistScalarType(ty)) return;
       if (isGistDeferredScalarType(ty)) {
         throw engineError(
@@ -8200,12 +8246,7 @@ export class Engine {
         temporal = tm;
       } else if (ctype !== null) {
         // A composite or enum column (composite.md §3, enum.md §1); no typmod.
-        if (def.typeMod !== null) {
-          throw engineError(
-            "feature_not_supported",
-            "a type modifier is not supported for type " + def.typeName,
-          );
-        }
+        if (def.typeMod !== null) throw userTypeTypmodErr(ctype, def.typeName);
         colType = ctype;
         decimal = null;
       } else {
@@ -8344,7 +8385,7 @@ export class Engine {
         if (def.default !== null) {
           def_defaultExpr = this.buildDomainDefault(colType, def.name, def.default);
         }
-      } else if (colType.kind === "composite" || colType.kind === "enum") {
+      } else if (colType.kind === "composite" || colType.kind === "enum" || colType.kind === "host") {
         // A composite column's DEFAULT is always an EXPRESSION default (composite.md §12) — a
         // ROW(…), a record_in string, a same-typed expression — validated against the column's
         // type now and evaluated per applied row. A bare DEFAULT NULL is the same as no default
@@ -8906,7 +8947,12 @@ export class Engine {
       // secondary btree indexes are fully supported.
       for (const c of table.columns) {
         // An enum type lives in the main catalog too (enum.md §1), as does a domain (domain.md §1).
-        if (c.type.kind === "composite" || enumRefName(c.type) !== null || c.domain != null) {
+        if (
+          c.type.kind === "composite" ||
+          enumRefName(c.type) !== null ||
+          c.domain != null ||
+          typeHasHost(c.type)
+        ) {
           throw engineError(
             "feature_not_supported",
             "a composite-typed column on an attached-database table is not supported yet",
@@ -9457,7 +9503,7 @@ export class Engine {
       this.domainPlans.entries.clear();
       this.domainPlans.catGen = gen;
     }
-    const key = JSON.stringify(ty) + "|" + (du == null ? "" : domainUseText(du));
+    const key = JSON.stringify(ty, (k, v) => (k === "entry" ? undefined : v)) + "|" + (du == null ? "" : domainUseText(du));
     const hit = this.domainPlans.entries.get(key);
     if (hit !== undefined) return hit;
     const plan = this.domainPlan(ty, du, new ParamTypes());
@@ -9725,7 +9771,10 @@ export class Engine {
     } else if (e.kind === "cast" || e.kind === "typedLiteral") {
       const base = e.typeName.replace(/(\[\])+$/, "");
       const snap = this.readSnap();
-      hit = snap.userType(base) !== null || snap.domain(base) !== undefined;
+      // A host type is not a user-defined type here: it is the environment's, like a built-in
+      // (host-types.md §4).
+      const ut = snap.userType(base);
+      hit = (ut !== null && ut.kind !== "host") || snap.domain(base) !== undefined;
     }
     return hit || generatedExprChildren(e).some((c) => this.exprUsesUserType(c, columns));
   }
@@ -10185,6 +10234,8 @@ export class Engine {
       if (at.ifExists) return { kind: "statement", cost: 0n, rowsAffected: null };
       throw engineError("undefined_table", `table does not exist: ${at.name}`);
     }
+    const hostGate = alterHostGate(original, at, this);
+    if (hostGate !== null) throw hostGate;
     const oldKey = original.name;
     let table: Table = {
       ...original,
@@ -11501,7 +11552,11 @@ export class Engine {
                   m,
                 );
                 prepCost += m.accrued;
-                if (target.type.kind === "enum" || target.domain != null) {
+                if (
+                  target.type.kind === "enum" ||
+                  target.type.kind === "host" ||
+                  target.domain != null
+                ) {
                   // An enum or domain column keeps no constant default: the converted value becomes
                   // the expression default of its literal (enum.md §4, domain.md §7), and NULL no
                   // default.
@@ -12140,7 +12195,7 @@ export class Engine {
   // a DEFAULT on an array or range base is 0A000, as on an array or range column.
   buildDomainDefault(ty: Type, name: string, def: DefaultDef): DefaultExpr | null {
     if (isBareNullDefault(def)) return null;
-    if (ty.kind === "composite" || ty.kind === "enum") {
+    if (ty.kind === "composite" || ty.kind === "enum" || ty.kind === "host") {
       return this.buildContainerDefault(ty, name, def);
     }
     if (ty.kind === "scalar") {
@@ -12190,7 +12245,7 @@ export class Engine {
     // container DEFAULT is not supported yet.
     if (sty === undefined && isBareNullDefault(def))
       return { ...col, default: null, defaultExpr: null };
-    if (col.type.kind === "composite" || col.type.kind === "enum") {
+    if (col.type.kind === "composite" || col.type.kind === "enum" || col.type.kind === "host") {
       return {
         ...col,
         default: null,
@@ -12302,11 +12357,7 @@ export class Engine {
         throw engineError("undefined_object", `type does not exist: ${def.typeName}`).withPosition(
           def.typeLoc,
         );
-      if (def.typeMod !== null)
-        throw engineError(
-          "feature_not_supported",
-          `a type modifier is not supported for type ${def.typeName}`,
-        );
+      if (def.typeMod !== null) throw userTypeTypmodErr(user, def.typeName);
       type = user;
     }
 
@@ -12329,7 +12380,8 @@ export class Engine {
       (type.kind === "composite" ||
         enumRefName(type) !== null ||
         erased !== null ||
-        collation !== null)
+        collation !== null ||
+        typeHasHost(type))
     )
       throw engineError(
         "feature_not_supported",
@@ -12791,6 +12843,9 @@ export class Engine {
     // Refuse building a collated index on a version-skewed table (slice 2d, collation.md §12, XX002):
     // the new B-tree would be pinned inconsistently with the file's other structures.
     this.ensureCollationsWritable(columns);
+    // An index on a table with a column of an unavailable host type is XX002 (host-types.md §9).
+    const unavailable = unavailableHostColumn(table, this);
+    if (unavailable !== null) throw unavailable;
     // Resolve the access method (spec/design/gin.md §3): undefined / "btree" is the ordered
     // B-tree, "gin" a GIN inverted index; an unknown method is 42704. Resolved here (not in the
     // parser) so the error is the resolve-time undefined_object, after the table-exists check.
@@ -12809,6 +12864,18 @@ export class Engine {
     const timezoneDeps: TimeZoneDeps = { dynamic: false, zones: [] };
     for (let elemI = 0; elemI < ci.keys.length; elemI++) {
       const elem = ci.keys[elemI]!;
+      // A written operator class must be the default one the key already gets (host-types.md §7.3).
+      if (elem.opclass !== undefined) {
+        const oci = elem.kind === "column" ? columnIndex(table, elem.name) : -1;
+        if (elem.kind === "expr" || !opclassIsDefault(kind, columns, oci, elem.opclass)) {
+          if (elem.kind === "expr" || oci >= 0) {
+            throw engineError(
+              "undefined_object",
+              `operator class ${JSON.stringify(elem.opclass)} does not exist for access method ${JSON.stringify(kind)}`,
+            );
+          }
+        }
+      }
       // An EXPRESSION key element (spec/design/indexes.md §1/§2): resolve it against the table's
       // columns, validate it is immutable + indexable-typed, and store its canonical text (persisted,
       // format_version 26). Expression keys are B-tree only this slice — GIN/GiST take a single plain
@@ -13012,6 +13079,8 @@ export class Engine {
       if (target.names.length === 0) continue;
       this.checkAttachmentWritable(target.scope);
       const table = this.snapForScope(target.scope)!.table(target.tableKey)!;
+      const unavailable = unavailableHostColumn(table, this);
+      if (unavailable !== null) throw unavailable;
       this.ensureCollationsWritable(table.columns);
       for (const name of target.names) {
         const old = table.indexes.find((i) => i.name === name)!;
@@ -13527,7 +13596,15 @@ export class Engine {
         cascade: dt.cascade,
       });
     }
-    if (this.readSnap().userType(dt.name) === null) {
+    const dropped = this.readSnap().userType(dt.name);
+    if (dropped !== null && dropped.kind === "host") {
+      // A host type belongs to the environment, not the database (host-types.md §2).
+      throw engineError(
+        "dependent_objects_still_exist",
+        `cannot drop type ${dt.name} because it is registered by the host`,
+      );
+    }
+    if (dropped === null) {
       if (dt.ifExists) return { kind: "statement", cost: 0n, rowsAffected: null };
       throw engineError("undefined_object", "type does not exist: " + dt.name);
     }
@@ -14153,7 +14230,7 @@ export class Engine {
     if (ut === null) {
       throw engineError("undefined_object", `type "${at.name}" does not exist`);
     }
-    if (ut.kind === "composite") {
+    if (ut.kind === "composite" || ut.kind === "host") {
       throw engineError("wrong_object_type", `"${at.name}" is not an enum`);
     }
     const et = this.readSnap().enumType(at.name)!;
@@ -15002,6 +15079,13 @@ export class Engine {
       const c = gb.comps[i]!;
       const qv = values[i]!;
       strats.push(c.strategy);
+      if (c.strategy === "host") {
+        // A host opclass (host-types.md §7.2): a NULL query is never TRUE.
+        if (qv.kind !== "host") return none;
+        gq.push({ hostSym: c.hostSym!, hostQ: qv });
+        allAny = false;
+        continue;
+      }
       if (c.strategy === "equal") {
         // scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
         if (qv.kind === "null") return none;
@@ -15857,6 +15941,7 @@ export class Engine {
       // be assignable to its target column. Fires even at zero rows (the difference from per-row
       // checking). The per-row storeValue in insertRows then still range-checks values (22003)
       // and enforces NOT NULL.
+      const storeCasts: HostStoreCastAt[] = [];
       for (let i = 0; i < n; i++) {
         if (shouldCooperate()) yield COOPERATE;
 
@@ -15870,8 +15955,19 @@ export class Engine {
         // type record to addr" (42846).
         // An enum column also takes a bare string literal, read by enum_in per row
         // (spec/design/enum.md §2).
-        if (col.type.kind === "enum") {
+        if (col.type.kind === "enum" || col.type.kind === "host") {
           const src = q.columnTypes[p]!;
+          // A host source of another type stores through a registered assignment (or implicit)
+          // cast (host-types.md §5.2), applied per row below.
+          const hc = hostStoreCast(
+            this.session.environment.hostFunctions(),
+            src,
+            resolvedTypeOfCol(col.type, this),
+          );
+          if (hc !== null) {
+            storeCasts.push({ pos: p, cast: hc });
+            continue;
+          }
           const literal =
             src.kind === "text" && outputColumnIsStringLiteral(ins.source.query, p);
           if (
@@ -15918,6 +16014,7 @@ export class Engine {
       // RETURNING projection; storing the rows themselves stays unmetered. One meter keeps
       // one ceiling over the whole statement.
       meter.charge(q.cost);
+      applyHostStoreCasts(this.session.environment.hostFunctions(), storeCasts, q.rows, meter);
       const { affected, returned } = yield* this.runInsertRowsSteps(
         table,
         store,
@@ -23079,6 +23176,12 @@ export class Engine {
   private rejectMatviewWrite(name: string): void {
     if (!this.matviewFill && this.readSnap().matview(name) !== undefined) {
       throw engineError("wrong_object_type", `cannot change materialized view "${name}"`);
+    }
+    // A write to a table with a column of an unavailable host type is XX002 (host-types.md §9).
+    const t = this.readSnap().table(name);
+    if (t !== undefined) {
+      const err = unavailableHostColumn(t, this);
+      if (err !== null) throw err;
     }
   }
 
@@ -33797,6 +33900,9 @@ export type GistComp = {
   // GX2): gistBoundRows encodes the equality constant to its order-preserving key bytes with it.
   // Undefined for range_ops, whose &&/@> query is a range constant the R-tree compares directly.
   scalarType?: ScalarType;
+  // host and hostSym are the opclass and operator symbol of a "host" component (host-types.md §7.2).
+  host?: HostGistEntry;
+  hostSym?: string;
 };
 
 // gistStructuralSelectivity is a GiST bound's access class (estimator.md §7): the AND of each
@@ -34859,6 +34965,8 @@ function statisticsConstantValue(expr: RExpr): Value | null {
       return expr.value;
     case "constEnum":
       return { kind: "enum", e: expr.value };
+    case "constHost":
+      return expr.value;
     default:
       return null;
   }
@@ -34993,6 +35101,7 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
   if (ty.kind === "range") return value.kind === "range" ? value : null;
   // An enum literal probe is the literal's enum value (statistics.md §4.1).
   if (ty.kind === "enum") return value.kind === "enum" ? value : null;
+  if (ty.kind === "host") return value.kind === "host" ? value : null;
   if (ty.kind !== "scalar") return null;
   if (ty.scalar === "decimal" && value.kind === "int") {
     return decimalValue(Decimal.fromBigInt(value.int));
@@ -37149,6 +37258,7 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "constBytea":
     case "constUuid":
     case "constEnum":
+    case "constHost":
     case "constTimestamp":
     case "constTimestamptz":
     case "constDate":
@@ -39021,7 +39131,14 @@ export function buildGistBoundForIndex(
   for (const ci of cols) {
     const colGlobal = rel.offset + ci;
     const colType = rel.table.columns[ci]!.type;
-    if (colType.kind === "range") {
+    if (colType.kind === "host") {
+      // A host opclass: a `col SYMBOL Q` conjunct over one of its operators.
+      const h = typeHostEntry(colType);
+      if (h.gist === null || h.unavailable !== "") return null;
+      const m = gistHostMatch(filter, colGlobal, h.gist);
+      if (m === null) return null;
+      comps.push({ strategy: "host", colGlobal, host: h.gist, hostSym: m.symbol });
+    } else if (colType.kind === "range") {
       const m = gistMatch(filter, colGlobal);
       if (m === null) return null;
       comps.push({ strategy: m.strategy, colGlobal });
@@ -39090,6 +39207,7 @@ function gistScalarMatchOperand(
 // gistCompOperand recovers one GiST bound component's constant query operand from the live filter
 // at exec time — gistMatch for range_ops (&&/@>), gistScalarMatch for the scalar `=` opclass.
 function gistCompOperand(filter: RExpr, c: GistComp): RExpr | null {
+  if (c.strategy === "host") return gistHostMatch(filter, c.colGlobal, c.host!)?.query ?? null;
   if (c.strategy === "equal") return gistScalarMatch(filter, c.colGlobal)?.query ?? null;
   return gistMatch(filter, c.colGlobal)?.query ?? null;
 }
@@ -39367,12 +39485,15 @@ export function resolvedToKeyType(rt: ResolvedType): Type | null {
       return scalarT("time");
     case "array": {
       const et = resolvedToKeyType(rt.elem);
-      if (et === null || (!typeIsKeyableScalar(et) && et.kind !== "enum")) return null; // a composite-element array is not keyable
+      if (et === null || (!typeIsKeyableScalar(et) && et.kind !== "enum" && et.kind !== "host"))
+        return null; // a composite-element array is not keyable
       return { kind: "array", elem: et };
     }
     // An enum keys by its label's sort key (encoding.md §2.17).
     case "enum":
       return enumT(rt.t.name);
+    case "host":
+      return hostT(rt.t);
     case "range": {
       const et = resolvedToKeyType(rt.elem);
       if (et === null) return null;
@@ -39559,6 +39680,11 @@ export function* indexEntryKeysColumnsSteps(
 // R-tree bounds, §4.1), the scalar `=` opclass otherwise (a fixed-width keyable scalar, the CREATE
 // INDEX gate). Computed consistently in gistEntries, the resident-tree rebuild, and the serializer.
 export function gistOpclassFor(colType: Type): GistOpclass {
+  if (colType.kind === "host") {
+    // An unavailable host type keeps its bound codec (u16 len ‖ bytes) through a placeholder opclass
+    // with no routines (host-types.md §9).
+    return { scalar: false, host: typeHostEntry(colType).gist ?? MISSING_HOST_GIST };
+  }
   if (colType.kind === "range") {
     return gistRangeOpclass({ kind: "scalar", scalar: typeScalar(colType.elem) });
   }
@@ -39593,6 +39719,21 @@ export function* gistEntriesSteps(
     const colType = columns[ci]!.type;
     const v = yield* residentValueSteps(row[ci]!); // a spilled range (a numrange over huge decimals) may be deferred
     if (v.kind === "null") return []; // any NULL excluded column → row not indexed (NULL rule)
+    if (colType.kind === "host") {
+      // A host opclass: the row body's leafKey (host-types.md §7.1).
+      const h = typeHostEntry(colType);
+      const g = h.gist;
+      if (g === null) throw missingGistErr(h);
+      const hb = g.leafBound((v as Value & { kind: "host" }).body);
+      if (hb.length > MAX_HOST_GIST_BOUND) {
+        throw engineError(
+          "program_limit_exceeded",
+          `index row size ${hb.length} exceeds maximum ${MAX_HOST_GIST_BOUND} for index`,
+        );
+      }
+      inputs.push({ host: g, hb });
+      continue;
+    }
     if (colType.kind === "range" && v.kind === "range") {
       inputs.push({ range: { kind: "scalar", scalar: typeScalar(colType.elem) }, value: v });
     } else if (colType.kind === "range") {
@@ -39764,6 +39905,8 @@ export function* exclusionPairConflictsSteps(
 export function ginElementAdmitted(elem: ColType): boolean {
   switch (elem.kind) {
     case "scalar":
+      // A host element is not admitted: GIN over a host-type array is 0A000 (host-types.md §7).
+      if (elem.host) return false;
       return elem.scalar === "jsonb" || scalarIsKeyable(elem.scalar);
     case "enum":
       return true;
@@ -39970,6 +40113,9 @@ function ginQueryTerm(elemType: ColType, v: Value): Uint8Array | null {
 // §4.6). NULL fits anywhere (a NULL field keys as the NULL slot).
 function ginValueFits(ct: ColType, v: Value): boolean {
   if (v.kind === "null") return true;
+  if (ct.kind === "scalar" && ct.host !== undefined) {
+    return v.kind === "host" && v.type === ct.host.name;
+  }
   switch (ct.kind) {
     case "composite":
       return (
@@ -40102,6 +40248,13 @@ function exclusionMethod(using: string | null): "btree" | "gist" {
 // (gist.md §7): && needs a range column (range_ops), = a fixed-width keyable scalar (the in-core
 // btree_gist).
 function gistExclusionOp(ty: Type, operator: string): ExclusionOp {
+  if (ty.kind === "host") {
+    // EXCLUDE with a host operator is a follow-on (host-types.md §4).
+    throw engineError(
+      "feature_not_supported",
+      `an exclusion constraint over ${ty.name} is not supported yet`,
+    );
+  }
   if (operator === "&&") {
     if (ty.kind !== "range")
       throw engineError(
@@ -40689,6 +40842,8 @@ function columnBtreeOpclass(t: Type): string | null {
       return "record_ops";
     case "enum":
       return "enum_ops";
+    case "host":
+      return `${t.name}_ops`;
     case "record":
       return null;
   }
@@ -41159,6 +41314,8 @@ export function encodeKeyValue(ty: ScalarType, value: Value, coll: Collation | n
   // A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
   if (value.kind === "bpchar") return collatedTextKey(coll, bpcharTrim(value.text));
   if (value.kind === "bytea") return encodeTerminated(value.bytes);
+  // A host body keys as a bytea (host-types.md §8).
+  if (value.kind === "host") return encodeTerminated(value.body);
   if (value.kind === "decimal") return value.dec.encodeKey();
   if (value.kind === "interval") return intervalEncodeKey(value.iv);
   if (value.kind === "f64") return encodeFloat64Key(value.value);
@@ -41191,6 +41348,7 @@ export function encodeTypedKey(ty: Type, value: Value, coll: Collation | null): 
     return encodeArrayKey(typeScalar(ty.elem), value, coll);
   }
   if (value.kind === "enum" && ty.kind === "enum") return encodeEnumKey(value.e);
+  if (value.kind === "host" && ty.kind === "host") return encodeTerminated(value.body);
   if (ty.kind !== "scalar")
     throw engineError("data_corrupted", "a key value does not match its column type");
   return encodeKeyValue(ty.scalar, value, coll);
@@ -41477,7 +41635,10 @@ export function typeIsKeyableScalar(t: Type): boolean {
 // NOT keyable — the array key admits only scalar elements, so array-of-composite stays 0A000 even
 // though the bare composite container is now itself keyable (§2.15).
 export function typeIsArrayKeyable(t: Type): boolean {
-  return t.kind === "array" && (typeIsKeyableScalar(t.elem) || t.elem.kind === "enum");
+  return (
+    t.kind === "array" &&
+    (typeIsKeyableScalar(t.elem) || t.elem.kind === "enum" || t.elem.kind === "host")
+  );
 }
 
 // FkProbe is a built foreign-key probe (spec/design/constraints.md §6.4/§6.8): the bytes to look
@@ -41673,6 +41834,7 @@ export function fkTypesEqual(a: Type, b: Type): boolean {
   if (a.kind === "scalar" && b.kind === "scalar") return a.scalar === b.scalar;
   if (a.kind === "composite" && b.kind === "composite") return a.name === b.name;
   if (a.kind === "enum" && b.kind === "enum") return a.name === b.name;
+  if (a.kind === "host" && b.kind === "host") return a.name === b.name;
   if (a.kind === "array" && b.kind === "array") return fkTypesEqual(a.elem, b.elem);
   if (a.kind === "range" && b.kind === "range") return fkTypesEqual(a.elem, b.elem);
   return false;
@@ -42355,6 +42517,7 @@ export function encodeValueKey(pkType: ScalarType, v: Value, coll: Collation | n
   if (v.kind === "text") return encodeTextBound(v.text, coll);
   if (v.kind === "bpchar") return encodeTextBound(bpcharTrim(v.text), coll);
   if (v.kind === "bytea") return { kind: "key", key: encodeTerminated(v.bytes) };
+  if (v.kind === "host") return { kind: "key", key: encodeTerminated(v.body) };
   if (v.kind === "decimal") return { kind: "key", key: v.dec.encodeKey() };
   if (v.kind === "interval") return { kind: "key", key: intervalEncodeKey(v.iv) };
   if (v.kind === "f32" && pkType === "f32") return { kind: "key", key: encodeFloat32Key(v.value) };
@@ -43733,7 +43896,7 @@ function collectHostDeps(
         `host function ${hn.name} used in ${site} must declare a component identity`,
       );
     }
-    if (!out.some((d) => d.name === hf.name && sameScalarSig(d.argTypes, hf.argTypes))) {
+    if (!out.some((d) => d.name === hf.name && sameSig(d.argTypes, hf.argTypes))) {
       out.push({
         name: hf.name,
         argTypes: [...hf.argTypes],
@@ -43798,16 +43961,10 @@ function hostDepMatches(hf: HostFuncEntry, deps: readonly HostFuncDep[]): boolea
   return deps.some(
     (d) =>
       d.name === hf.name &&
-      sameScalarSig(d.argTypes, hf.argTypes) &&
+      sameSig(d.argTypes, hf.argTypes) &&
       hf.componentId === d.componentId &&
       hf.semanticVersion === d.semanticVersion,
   );
-}
-
-// sameScalarSig reports whether two scalar argument signatures are identical (arity + per-position
-// type) — the (name, argTypes) correlation key host-function dependencies dedup / match on.
-function sameScalarSig(a: readonly ScalarType[], b: readonly ScalarType[]): boolean {
-  return a.length === b.length && a.every((t, i) => t === b[i]);
 }
 
 // hostDepSortKey renders a dependency's on-disk sort key — its name UTF-8 bytes then its arg-type
@@ -43822,15 +43979,9 @@ function compareHostDeps(a: HostFuncDep, b: HostFuncDep): number {
     if (an[i]! !== bn[i]!) return an[i]! - bn[i]!;
   }
   if (an.length !== bn.length) return an.length - bn.length;
-  const al = a.argTypes.length;
-  const bl = b.argTypes.length;
-  const cl = Math.min(al, bl);
-  for (let i = 0; i < cl; i++) {
-    const ac = typeCodeForScalar(a.argTypes[i]!);
-    const bc = typeCodeForScalar(b.argTypes[i]!);
-    if (ac !== bc) return ac - bc;
-  }
-  return al - bl;
+  // The on-disk argument type bytes (a host type's code 25 and descriptor included), compared
+  // bytewise.
+  return compareBytea(hostDepArgCodes(a.argTypes), hostDepArgCodes(b.argTypes));
 }
 
 export function collectTouched(e: RExpr, depth: number, touched: boolean[]): void {
@@ -44487,6 +44638,8 @@ export function valueToRExpr(v: Value): RExpr {
       return { kind: "constRange", value: v };
     case "enum":
       return { kind: "constEnum", value: v.e };
+    case "host":
+      return { kind: "constHost", value: v };
     default:
       return { kind: "constNull" };
   }
@@ -44650,6 +44803,9 @@ export function distinctValueKey(v: Value): string {
       // An enum keys by its sort key (hex) under a distinct 'e' tag (spec/design/enum.md §3): only
       // values of one enum type share a column, so the key is collision-free.
       return "e" + renderByteaHex(v.e.sortKey);
+    case "host":
+      // A host body keys like a bytea: only values of one host type share a column.
+      return "y" + renderByteaHex(v.body);
     case "unfetched":
       // A key is always built from resolved values (large-values.md §16).
       throw new Error("BUG: an unfetched value reached a dedup or grouping key");
@@ -44741,6 +44897,9 @@ export type ResolvedType =
   // A user-defined enum type (spec/design/enum.md), carrying its label table as of the statement's
   // catalog. Comparable only with the same enum type (42883 otherwise, §6).
   | { kind: "enum"; t: EnumType }
+  // A host type (spec/design/host-types.md), carrying its registered (or placeholder) entry.
+  // Comparable only with the same host type, by canonical body (§3).
+  | { kind: "host"; t: HostTypeEntry }
   | { kind: "null" };
 
 // EnumFunc names the enum support functions (spec/design/enum.md §6): enum_first, enum_last,
@@ -44831,6 +44990,9 @@ export type RExpr =
   | { kind: "constNull" }
   // An enum constant (spec/design/enum.md): the shared label entry of its type.
   | { kind: "constEnum"; value: EnumLabel }
+  // A host-type constant (spec/design/host-types.md §3): a literal read by the type's input at
+  // resolve.
+  | { kind: "constHost"; value: Value & { kind: "host" } }
   // An enum support function — enum_first / enum_last / enum_range (spec/design/enum.md §6) — over
   // the label table `ty` captured at resolve. Its arguments supply only their type (and, for the
   // two-argument enum_range, the bounds). Stable, non-strict, never folded.
@@ -44887,7 +45049,18 @@ export type RExpr =
   // `typmod` is the target's element typmod (`…::numeric(5,2)[]`, spec/design/array.md §13), applied
   // to every element of the converted array under the explicit-cast rule; null for an unconstrained
   // target and for array → text.
-  | { kind: "arrayCast"; toElem: ColType | null; operand: RExpr; typmod: Typmod | null }
+  //
+  // `hostElem` is set for a cast with a host element on either side (host-types.md §5): "call" runs
+  // each present element through registered cast function `hostFn`, "input" reads text elements by
+  // toElem's host input, "output" renders host elements as text.
+  | {
+      kind: "arrayCast";
+      toElem: ColType | null;
+      operand: RExpr;
+      typmod: Typmod | null;
+      hostElem?: "call" | "input" | "output";
+      hostFn?: number;
+    }
   // A runtime cast that INVOLVES a composite type (spec/design/composite.md §8): text → composite
   // (record_in per row, `to` = the composite's ColType) and composite → text (record_out per row,
   // `to` = null). The eval branches on the runtime value (text vs composite). A `ROW(…)::type` cast
@@ -45048,7 +45221,19 @@ export type RExpr =
   // without the registry; `result` is the declared scalar result type. STRICT (a NULL arg → NULL,
   // short-circuited in eval like "scalarFunc"). A distinct kind so the built-in path stays
   // monomorphized (§5) and no built-in id-reasoning applies to host code.
-  | { kind: "hostFunc"; id: number; name: string; args: RExpr[]; result: ScalarType }
+  //
+  // `op` marks a host OPERATOR call (`name` its symbol, extensibility.md §4.2.2); `argTypes` are the
+  // function's declared argument types, so a GiST match can check an operator's operand types
+  // without the registry.
+  | {
+      kind: "hostFunc";
+      id: number;
+      name: string;
+      args: RExpr[];
+      result: HostSig;
+      op: boolean;
+      argTypes: readonly HostSig[];
+    }
   // A polymorphic array-function call (spec/design/array-functions.md §3), evaluated per row.
   // Distinct from "scalarFunc": it resolves over anyarray/anyelement (§2) and its builders return an
   // array; the result type lives in the surrounding ResolvedType (carried out of resolve), not on the
@@ -51438,6 +51623,9 @@ export function argFamily(t: ResolvedType): string | null {
     case "enum":
       // The polymorphic `anyenum` family is matched by the enum resolver (enum.md §6).
       return null;
+    // A host type is no built-in family: host calls match it exactly (host-types.md §6.2).
+    case "host":
+      return null;
     case "null":
       return null;
   }
@@ -52629,7 +52817,18 @@ export function resolveScalarFunc(
       if (literals) {
         desc = selectUnknownOverload(name, tys, literals);
         if (!desc) {
-          const host = resolveHostLiteralCall(scope, name, e.args, rargs, tys, literals, ag, params);
+          const host = resolveHostLiteralCall(
+            scope,
+            name,
+            null,
+            false,
+            e.args,
+            rargs,
+            tys,
+            literals,
+            ag,
+            params,
+          );
           if (host !== null) return host;
         }
       }
@@ -52728,7 +52927,7 @@ export function resolveScalarFunc(
 // for a container), a bare numeric constant — which may also take the literal rows of the cost table
 // — or an unknown-typed bare NULL / $N (functions.md §9.1).
 type ArgSource =
-  | { kind: "typed"; ty: ScalarType | null }
+  | { kind: "typed"; ty: ScalarType | null; host?: HostTypeEntry }
   | { kind: "intLiteral"; value: bigint }
   | { kind: "decimalLiteral" }
   | { kind: "unknown" };
@@ -52738,7 +52937,17 @@ function argSource(e: Expr, t: ResolvedType): ArgSource {
   if (e.kind === "literal" && e.literal.kind === "int")
     return { kind: "intLiteral", value: e.literal.int };
   if (e.kind === "literal" && e.literal.kind === "decimal") return { kind: "decimalLiteral" };
+  if (t.kind === "host") return { kind: "typed", ty: null, host: t.t };
   return { kind: "typed", ty: resolvedToScalar(t) };
+}
+
+// argSourceSig is a typed source's host signature type; null for an unknown or container argument. A
+// literal is its default type.
+function argSourceSig(src: ArgSource): HostSig | null {
+  if (src.kind === "typed") return src.host ?? src.ty;
+  if (src.kind === "intLiteral") return "i64";
+  if (src.kind === "decimalLiteral") return "decimal";
+  return null;
 }
 
 // cheapestCoercion is the cheapest coercion of src into a type accept admits, from the
@@ -52786,6 +52995,8 @@ interface CoercedCandidate {
   host: number | null;
   score: number;
   targets: (ScalarType | null)[];
+  // Per position, the registered implicit host cast that converts it (host-types.md §6.2), or null.
+  casts?: (HostCastEntry | null)[];
 }
 
 // scoreBuiltin scores a built-in row against the call (arg-coercion.md §4): a family slot costs 0
@@ -52812,25 +53023,40 @@ function scoreBuiltin(
   return { builtin: desc, host: null, score, targets };
 }
 
+// HOST_CAST_COST is the cost of one registered implicit host cast in matching (host-types.md §6.2):
+// above every built-in band, so a built-in conversion is always preferred.
+const HOST_CAST_COST = 10;
+
 // scoreHost scores a host function against the call: a host slot names one type, which only that
-// type, or an unknown-typed argument (functions.md §9.1), matches at 0.
+// type, or an unknown-typed argument (functions.md §9.1), matches at 0; a registered implicit cast
+// into it costs HOST_CAST_COST.
 function scoreHost(
+  registry: HostFunctions,
   id: number,
-  argTypes: readonly ScalarType[],
+  argTypes: readonly HostSig[],
   srcs: ArgSource[],
 ): CoercedCandidate | null {
   let score = 0;
   const targets: (ScalarType | null)[] = [];
+  const casts: (HostCastEntry | null)[] = [];
   for (let i = 0; i < srcs.length; i++) {
     const src = srcs[i]!;
     const slot = argTypes[i]!;
+    casts.push(null);
     if (src.kind === "unknown") {
       targets.push(null);
       continue;
     }
-    const own: ScalarType | null =
-      src.kind === "typed" ? src.ty : src.kind === "intLiteral" ? "i64" : "decimal";
-    if (own === slot) {
+    const own = argSourceSig(src);
+    if (own !== null && sigEqual(own, slot)) {
+      targets.push(null);
+      continue;
+    }
+    if (sigIsHost(slot) || (src.kind === "typed" && src.host !== undefined)) {
+      const hc = own === null ? null : registry.implicitCast(own, slot);
+      if (hc === null) return null;
+      score += HOST_CAST_COST;
+      casts[i] = hc;
       targets.push(null);
       continue;
     }
@@ -52839,7 +53065,7 @@ function scoreHost(
     score += c.cost;
     targets.push(c.to);
   }
-  return { builtin: null, host: id, score, targets };
+  return { builtin: null, host: id, score, targets, casts };
 }
 
 // resolveCoercedCall is the argument-coercion pass (arg-coercion.md §4), reached when no built-in
@@ -52859,17 +53085,55 @@ function resolveCoercedCall(
   ag: AggCtx,
   params: ParamTypes,
 ): { desc: OperatorDesc } | { node: RExpr; type: ResolvedType } | null {
+  const registry = hostRegistryOf(scope);
+  const ids = registry === null ? [] : registry.overloads(name, args.length).map((o) => o.id);
+  return resolveCoercedCallWith(scope, name, ids, true, false, args, rargs, tys, ag, params);
+}
+
+// resolveCoercedHostCall is the argument-coercion pass over host candidates alone (a host
+// operator's, extensibility.md §4.2.2).
+export function resolveCoercedHostCall(
+  scope: Scope,
+  name: string,
+  ids: number[],
+  op: boolean,
+  args: Expr[],
+  rargs: RExpr[],
+  tys: ResolvedType[],
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } | null {
+  const r = resolveCoercedCallWith(scope, name, ids, false, op, args, rargs, tys, ag, params);
+  return r !== null && "node" in r ? r : null;
+}
+
+function resolveCoercedCallWith(
+  scope: Scope,
+  name: string,
+  hostIds: number[],
+  builtins: boolean,
+  op: boolean,
+  args: Expr[],
+  rargs: RExpr[],
+  tys: ResolvedType[],
+  ag: AggCtx,
+  params: ParamTypes,
+): { desc: OperatorDesc } | { node: RExpr; type: ResolvedType } | null {
   const srcs = args.map((a, i) => argSource(a, tys[i]!));
   let cands: CoercedCandidate[] = [];
-  for (const o of OPERATORS) {
-    if (o.kind !== "function" || o.name !== name || o.argFamilies.length !== args.length) continue;
-    const c = scoreBuiltin(o, srcs, tys);
-    if (c !== null) cands.push(c);
+  if (builtins) {
+    for (const o of OPERATORS) {
+      if (o.kind !== "function" || o.name !== name || o.argFamilies.length !== args.length) {
+        continue;
+      }
+      const c = scoreBuiltin(o, srcs, tys);
+      if (c !== null) cands.push(c);
+    }
   }
-  const registry = scope.catalog.session.environment.hostFunctions();
-  if (registry) {
-    for (const { id, fn } of registry.overloads(name, args.length)) {
-      const c = scoreHost(id, fn.argTypes, srcs);
+  const registry = hostRegistryOf(scope);
+  if (registry !== null) {
+    for (const id of hostIds) {
+      const c = scoreHost(registry, id, registry.functionAt(id).argTypes, srcs);
       if (c !== null) cands.push(c);
     }
   }
@@ -52890,7 +53154,7 @@ function resolveCoercedCall(
     chosen = cands.find((c) => c.builtin === pick)!;
   } else {
     const k = pickUnknownCandidate(
-      cands.map((c) => registry!.functionAt(c.host!).argTypes),
+      cands.map((c) => registry!.functionAt(c.host!).argTypes.map(sigName)),
       unknown,
     );
     if (k < 0) throw ambiguousFuncOverload(name);
@@ -52900,6 +53164,12 @@ function resolveCoercedCall(
   // or f32 float slot, a narrower host integer), as literal adaptation; an integer bound for a
   // decimal slot, and a value, stay as resolved and convert inside the call (nothing charged).
   for (let i = 0; i < chosen.targets.length; i++) {
+    const hc = chosen.casts?.[i] ?? null;
+    if (hc !== null) {
+      rargs[i] = hostCastNode(registry!, hc, rargs[i]!);
+      tys[i] = sigResolved(hc.target);
+      continue;
+    }
     const to = chosen.targets[i];
     if (to === null || to === undefined) continue;
     const src = srcs[i]!;
@@ -52923,17 +53193,12 @@ function resolveCoercedCall(
   const argTypes = registry!.functionAt(id).argTypes;
   for (let i = 0; i < argTypes.length; i++) {
     if (!unknown[i]) continue;
-    const ct: ColType = { kind: "scalar", scalar: argTypes[i]! };
-    const r = adoptUnknownArg(scope, args[i]!, ct, rargs[i]!, params);
+    const r = adoptUnknownArg(scope, args[i]!, sigColType(argTypes[i]!), rargs[i]!, params);
     rargs[i] = r.node;
     tys[i] = r.type;
   }
   params.attemptUnsafe = true;
-  const result = registry!.functionAt(id).result;
-  return {
-    node: { kind: "hostFunc", id, name, args: rargs, result },
-    type: resolvedTypeOf(result),
-  };
+  return hostCallNode(registry!, id, name, rargs, op);
 }
 
 // resolveHostLiteralCall is the host half of the bare-string-literal retry (functions.md §9.1): the
@@ -52941,9 +53206,11 @@ function resolveCoercedCall(
 // exactly, an untyped NULL / $N matching any slot and a bare string literal any slot whose family it
 // can be read as. Among several, the unknown-position rule picks one (42725 otherwise). The selected
 // function's unknown arguments then adopt their slots' types. null when no host function matches.
-function resolveHostLiteralCall(
+export function resolveHostLiteralCall(
   scope: Scope,
   name: string,
+  cands: number[] | null,
+  op: boolean,
   args: Expr[],
   rargs: RExpr[],
   tys: ResolvedType[],
@@ -52951,22 +53218,28 @@ function resolveHostLiteralCall(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } | null {
-  const registry = scope.catalog.session.environment.hostFunctions();
-  if (!registry) return null;
+  const registry = hostRegistryOf(scope);
+  if (registry === null) return null;
   const unknown = args.map((_, i) => literals[i]! || tys[i]!.kind === "null");
   const ids: number[] = [];
-  const slots: (readonly ScalarType[])[] = [];
-  for (const { id, fn } of registry.overloads(name, args.length)) {
+  const slots: string[][] = [];
+  const candIds = cands ?? registry.overloads(name, args.length).map((o) => o.id);
+  for (const id of candIds) {
+    const fn = registry.functionAt(id);
     const match = fn.argTypes.every((slot, i) => {
       if (literals[i]) {
+        // A literal is read by a host type's input, or a scalar family's.
+        if (sigIsHost(slot)) return true;
         const family = argFamily(resolvedTypeOf(slot));
         return family !== null && LITERAL_FAMILIES.has(family);
       }
-      return unknown[i] || resolvedToScalar(tys[i]!) === slot;
+      if (unknown[i]) return true;
+      const sig = sigOfResolved(tys[i]!);
+      return sig !== null && sigEqual(sig, slot);
     });
     if (match) {
       ids.push(id);
-      slots.push(fn.argTypes);
+      slots.push(fn.argTypes.map(sigName));
     }
   }
   if (ids.length === 0) return null;
@@ -52976,24 +53249,18 @@ function resolveHostLiteralCall(
   const fn = registry.functionAt(id);
   for (let i = 0; i < fn.argTypes.length; i++) {
     if (!unknown[i]) continue;
-    const slot = fn.argTypes[i]!;
-    if (literals[i]) {
-      // The literal becomes the input of its slot's type (22P02 on malformed input).
-      rargs[i] = resolve(scope, args[i]!, slot, ag, params).node;
-    } else {
-      rargs[i] = adoptUnknownArg(scope, args[i]!, { kind: "scalar", scalar: slot }, rargs[i]!, params).node;
-    }
+    // The literal becomes the input of its slot's type (22P02 on malformed input).
+    const r = adoptHostSlot(scope, args[i]!, literals[i]!, fn.argTypes[i]!, rargs[i]!, ag, params);
+    rargs[i] = r.node;
+    tys[i] = r.type;
   }
   params.attemptUnsafe = true;
-  return {
-    node: { kind: "hostFunc", id, name, args: rargs, result: fn.result },
-    type: resolvedTypeOf(fn.result),
-  };
+  return hostCallNode(registry, id, name, rargs, op);
 }
 
 // bareStringLiterals marks the arguments that are bare string literals ('…', not a typed literal or
 // a cast), or returns null when there are none.
-function bareStringLiterals(args: Expr[]): boolean[] | null {
+export function bareStringLiterals(args: Expr[]): boolean[] | null {
   const marks = args.map((a) => a.kind === "literal" && a.literal.kind === "text");
   return marks.includes(true) ? marks : null;
 }
@@ -53012,31 +53279,21 @@ export function scalarFuncNode(
 }
 
 // resolveHostScalar resolves (name, arg types) against the session's frozen host-function registry
-// (spec/design/extensibility.md §4.2): every argument must be a scalar type (a container/NULL
-// argument matches no host signature this slice), and the whole signature must match a registered
-// function exactly. Returns a "hostFunc" node + its public type, or null (the caller falls through to
-// 42883).
+// (spec/design/extensibility.md §4.2): the whole signature must match a registered function exactly
+// (a container/NULL argument matches none). Returns a "hostFunc" node + its public type, or null (the
+// caller falls through to the coercion pass and 42883).
 function resolveHostScalar(
   scope: Scope,
   name: string,
   rargs: RExpr[],
   tys: ResolvedType[],
 ): { node: RExpr; type: ResolvedType } | null {
-  const registry = scope.catalog.session.environment.hostFunctions();
-  if (!registry) return null;
-  const argScalars: ScalarType[] = [];
-  for (const t of tys) {
-    const st = resolvedToScalar(t);
-    if (st === null) return null;
-    argScalars.push(st);
-  }
-  const id = registry.resolveHost(name, argScalars);
+  const registry = hostRegistryOf(scope);
+  if (registry === null) return null;
+  const ids = registry.overloads(name, tys.length).map((o) => o.id);
+  const id = hostExactMatch(registry, ids, tys);
   if (id === null) return null;
-  const result = registry.functionAt(id).result;
-  return {
-    node: { kind: "hostFunc", id, name, args: rargs, result },
-    type: resolvedTypeOf(result),
-  };
+  return hostCallNode(registry, id, name, rargs, false);
 }
 
 // fixedSlotMatches reports whether a VARIADIC function's FIXED parameter (concat_ws's separator,
@@ -53335,6 +53592,7 @@ export function resolvedTypeEqual(a: ResolvedType, b: ResolvedType): boolean {
     return a.fields.every((f, i) => resolvedTypeEqual(f.type, bc.fields[i]!.type));
   }
   if (a.kind === "enum") return a.t.name === (b as { t: EnumType }).t.name;
+  if (a.kind === "host") return a.t.name === (b as { t: HostTypeEntry }).t.name;
   return true;
 }
 
@@ -54273,6 +54531,7 @@ export function discardSafe(e: RExpr): boolean {
     case "constBytea":
     case "constUuid":
     case "constEnum":
+    case "constHost":
     case "constTimestamp":
     case "constTimestamptz":
     case "constDate":
@@ -55052,4 +55311,13 @@ function renameSequenceInDefault(
   } catch {
     return { exprText, expr: { kind: "literal", literal: { kind: "null" } }, unparsed: true };
   }
+}
+
+// userTypeTypmodErr is the error for a type modifier on a database or host type: 42601 for a host
+// type (host-types.md §2, PostgreSQL's message for a type that takes none), 0A000 otherwise.
+function userTypeTypmodErr(ut: Type, name: string): EngineError {
+  if (ut.kind === "host") {
+    return engineError("syntax_error", `type modifier is not allowed for type "${name}"`);
+  }
+  return engineError("feature_not_supported", "a type modifier is not supported for type " + name);
 }

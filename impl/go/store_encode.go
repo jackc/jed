@@ -1110,10 +1110,12 @@ func sortedUnique(v []int) []int {
 func typesEqual(a, b dataType) bool {
 	if (a.Comp != nil) != (b.Comp != nil) || (a.Array != nil) != (b.Array != nil) ||
 		(a.Range != nil) != (b.Range != nil) || (a.Record != nil) != (b.Record != nil) ||
-		(a.Enum != nil) != (b.Enum != nil) {
+		(a.Enum != nil) != (b.Enum != nil) || (a.Host != nil) != (b.Host != nil) {
 		return false
 	}
 	switch {
+	case a.Host != nil:
+		return a.Host.Name == b.Host.Name
 	case a.Comp != nil:
 		return a.Comp.Name == b.Comp.Name
 	case a.Enum != nil:

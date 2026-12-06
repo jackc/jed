@@ -533,6 +533,9 @@ pub enum Type {
     /// A reference to a user-defined **enum** type in the database's type catalog
     /// (spec/design/enum.md) — by name, like `Composite`; the label table lives once in the catalog.
     Enum(EnumRef),
+    /// A **host type** registered on the environment (spec/design/host-types.md): its persisted
+    /// identity, bound to the environment's entry. A `bytea` for every byte rule (§8).
+    Host(crate::host_type::HostTypeRef),
 }
 
 /// A by-name reference to an enum type in the database's type catalog (spec/design/enum.md).
@@ -577,6 +580,8 @@ impl Type {
                  this point (spec/design/enum.md)",
                 r.name
             ),
+            // A host type is a bytea for every byte rule (spec/design/host-types.md §8).
+            Type::Host(_) => ScalarType::Bytea,
         }
     }
 
@@ -588,7 +593,23 @@ impl Type {
             | Type::Array(_)
             | Type::Range(_)
             | Type::Record(_)
-            | Type::Enum(_) => None,
+            | Type::Enum(_)
+            | Type::Host(_) => None,
+        }
+    }
+
+    /// Whether this is a host type (spec/design/host-types.md).
+    pub fn is_host(&self) -> bool {
+        matches!(self, Type::Host(_))
+    }
+
+    /// Whether this is a host type or an array of one — the column types an attached-database table
+    /// refuses (0A000, host-types.md §4).
+    pub(crate) fn has_host(&self) -> bool {
+        match self {
+            Type::Array(e) => e.has_host(),
+            Type::Host(_) => true,
+            _ => false,
         }
     }
 
@@ -645,7 +666,7 @@ impl Type {
             Type::Array(elem) => elem.composite_ref(),
             // A range's element is always a scalar subtype (never a composite), so a range never
             // carries a composite reference (spec/design/ranges.md §2).
-            Type::Scalar(_) | Type::Range(_) | Type::Enum(_) => None,
+            Type::Scalar(_) | Type::Range(_) | Type::Enum(_) | Type::Host(_) => None,
             // A record's fields come from a query, never from the catalog's dependency graph, so
             // a record never pins a composite against `DROP TYPE` (it is never stored).
             Type::Record(_) => None,
@@ -673,6 +694,7 @@ impl Type {
             Type::Scalar(s) => s.canonical_name().to_string(),
             Type::Composite(r) => r.name.clone(),
             Type::Enum(r) => r.name.clone(),
+            Type::Host(h) => h.name.clone(),
             Type::Record(_) => "record".to_string(),
             Type::Array(elem) => format!("{}[]", elem.canonical_name()),
             // A range's canonical name comes from ranges.toml keyed by the element (i32 → i32range).

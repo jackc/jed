@@ -1098,6 +1098,10 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // (db.upgradeCollations) on the running DB — clears a version-skew so a corpus test can drive
   // skew→migrate→writable end to end (spec/design/collation.md §12).
   "harness.upgrade_collations",
+  // Host-registered types, host operators and host GiST opclasses (spec/design/host-types.md).
+  "host.types",
+  "host.operators",
+  "host.gist_opclass",
   // The `# attach: <name>` directive attaches a fresh empty read-write in-memory database to the
   // running handle before the records run, so the corpus can populate + join across attachments
   // (spec/design/attached-databases.md §6). In-memory attachments cannot survive the disk reopen, so
@@ -1220,6 +1224,20 @@ export type {
 // by an EnvironmentBuilder and handed to createDatabase/createMemoryDatabase/openDatabase via their options.
 export { Environment, EnvironmentBuilder } from "./environment.ts";
 export type { HostBatchKernel, HostFunctionSpec, HostKernel, Volatility } from "./extension.ts";
+// Host types (spec/design/host-types.md): a host-registered scalar type, its casts, operators and GiST
+// operator class (EnvironmentBuilder.registerType / registerCast / registerOperator /
+// registerGistOpclass), and hostValue to bind one by its body.
+export { hostValue } from "./host_type.ts";
+export type {
+  CastContext,
+  HostCastSpec,
+  HostGistOpclassSpec,
+  HostGistOperatorSpec,
+  HostOperatorSpec,
+  HostTypeInput,
+  HostTypeOutput,
+  HostTypeSpec,
+} from "./host_type.ts";
 export {
   AdvancingClock,
   advancingClock,

@@ -110,8 +110,10 @@ type hostTypeEntry struct {
 
 // clone copies an entry's registration (not its interned id).
 func (e *hostTypeEntry) clone() *hostTypeEntry {
-	return &hostTypeEntry{name: e.name, componentID: e.componentID, version: e.version, input: e.input,
-		output: e.output, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly}
+	return &hostTypeEntry{
+		name: e.name, componentID: e.componentID, version: e.version, input: e.input,
+		output: e.output, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly,
+	}
 }
 
 // hostGistEntry is a resolved host GiST opclass.

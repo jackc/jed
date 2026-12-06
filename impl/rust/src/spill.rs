@@ -556,6 +556,13 @@ fn write_value<W: Write>(w: &mut W, v: &Value) -> io::Result<()> {
             w.write_all(&[5])?;
             write_bytes(w, b)
         }
+        // A host value — tag 26: its type's interned id (process-local, as a spill file is) then
+        // its body (host-types.md §3).
+        Value::Host(h) => {
+            w.write_all(&[26])?;
+            write_u32(w, crate::host_type::spill_id(&h.ty))?;
+            write_bytes(w, &h.body)
+        }
         Value::Uuid(u) => {
             w.write_all(&[6])?;
             w.write_all(u)
@@ -774,6 +781,14 @@ fn read_value<R: Read>(r: &mut R) -> io::Result<Value> {
             String::from_utf8(read_bytes(r)?)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad utf-8 in spill"))?,
         ),
+        26 => {
+            let id = read_u32(r)?;
+            let body = read_bytes(r)?;
+            let e = crate::host_type::spill_entry(id).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "unknown host type id in spill")
+            })?;
+            crate::host_type::host_value_of(&e, body)
+        }
         22 => Value::JsonPath(String::from_utf8(read_bytes(r)?).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "bad jsonpath utf-8 in spill")
         })?),

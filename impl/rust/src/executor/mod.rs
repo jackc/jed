@@ -35,6 +35,7 @@ pub(crate) use crate::date::parse_date;
 pub(crate) use crate::decimal::{self, Decimal, MAX_PRECISION};
 pub(crate) use crate::encoding::{KeyOrder, encode_bool, encode_int, encode_terminated};
 pub(crate) use crate::error::{EngineError, Result, SqlState};
+pub(crate) use crate::host_type::{HostEntry, SigType};
 pub(crate) use crate::interval::{self, Interval, parse_interval};
 pub(crate) use crate::json::{self, JsonNode};
 pub(crate) use crate::operators::{
@@ -124,6 +125,8 @@ mod resolve_func;
 pub(crate) use resolve_func::*;
 mod resolve_agg;
 pub(crate) use resolve_agg::*;
+mod host_resolve;
+pub(crate) use host_resolve::*;
 mod exec_helpers;
 pub(crate) use exec_helpers::*;
 mod access_encode;

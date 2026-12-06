@@ -102,6 +102,17 @@ import {
   castLocationDecided,
   castNoopVerdicts,
 } from "./eval_ops.ts";
+import {
+  hostBinaryCandidate,
+  hostRegistryOf,
+  reconcileHostComparison,
+  resolveBinaryWithHosts,
+  resolveHostArrayCast,
+  resolveHostCast,
+  starColumnAvailable,
+  unavailableHost,
+} from "./host_resolve.ts";
+import { parseHost } from "./host_type.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import { castTrapClass } from "./trap_class.ts";
 import { castArrayTypmod, coerceStringToArray, overflow, typeError } from "./store.ts";
@@ -110,7 +121,7 @@ import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts
 import { foldConstants } from "./fold.ts";
 import { followLayer } from "./view_write.ts";
 import { type DomainPlan, eraseDecl, isDomainCastTarget } from "./domain.ts";
-import { domainUseText } from "./catalog.ts";
+import { colTypeHost, domainUseText, hostColType } from "./catalog.ts";
 import {
   classifyComparable,
   coerceStringLiteral,
@@ -246,6 +257,7 @@ export function resolveProjections(
         // Each expanded column obeys the grouping rule exactly as a written reference would
         // (aggregates.md §4): in a grouped projection it must be a grouping column (else 42803) and
         // reads its group-row slot, never the flat input index.
+        starColumnAvailable(scope, c.type);
         nodes.push(collectColumn(scope, ag, idx, c.name).node);
         names.push(c.name);
         types.push(resolvedTypeOfCol(c.type, scope.catalog));
@@ -283,6 +295,7 @@ export function resolveProjections(
         const idx = r.offset + i;
         if (i >= shown || scope.hidden.includes(idx)) return;
         // The grouping rule applies per expanded column (aggregates.md §4).
+        starColumnAvailable(scope, c.type);
         nodes.push(collectColumn(scope, ag, idx, c.name).node);
         names.push(c.name);
         types.push(resolvedTypeOfCol(c.type, scope.catalog));
@@ -342,6 +355,7 @@ export function resolveProjections(
       }
       table.columns.slice(0, slots.length).forEach((c, i) => {
         // The grouping rule applies per expanded column, as for bare `*` (aggregates.md §4).
+        starColumnAvailable(scope, c.type);
         nodes.push(collectColumn(scope, ag, slots[i]!, c.name).node);
         names.push(c.name);
         types.push(resolvedTypeOfCol(c.type, scope.catalog));
@@ -530,6 +544,11 @@ export function resolveColumnRef(
   r: Resolved,
   name: string,
 ): { node: RExpr; type: ResolvedType } {
+  // A column whose type is or contains an unavailable host type cannot be read (host-types.md §9).
+  if (r.layer === undefined) {
+    const e = unavailableHost(scope.columnOf(r).type, scope.catalog);
+    if (e !== null) throw e.unavailableErr();
+  }
   if (r.layer !== undefined) return resolveLayerRef(scope, ag, r, name);
   if (r.level === 0) return collectColumn(scope, ag, r.index, name);
   return outerColumnRef(
@@ -1243,6 +1262,12 @@ function resolveNode(
     case "funcCall":
       return resolveFuncCallExpr(scope, e, ag, params);
     case "typedLiteral": {
+      // A host type name (`inet '10.0.0.1'`) reads the string by the type's input (host-types.md §3).
+      const h = hostRegistryOf(scope)?.hostType(e.typeName) ?? null;
+      if (h !== null) {
+        const v = atPosition(e.loc, () => parseHost(h, e.text));
+        return { node: { kind: "constHost", value: v }, type: { kind: "host", t: h } };
+      }
       // A domain-typed literal (`posint '5'`), or a composite one whose type has domain-typed fields,
       // is the equal CAST('…' AS type) (domain.md §4).
       const ct = scope.catalog.compositeType(e.typeName);
@@ -1313,7 +1338,11 @@ function resolveNode(
     case "isDistinct":
       return resolveIsDistinctExpr(scope, e, ag, params);
     case "binary":
-      return resolveBinary(scope, e.op, e.lhs, e.rhs, ag, params);
+      // The built-in resolution directly unless a host operator could bind the symbol, so a deep
+      // operator chain spends no extra frame per level (cost.md §7.1).
+      return hostBinaryCandidate(scope, e.op)
+        ? resolveBinaryWithHosts(scope, e.op, e.lhs, e.rhs, ag, params)
+        : resolveBuiltinBinary(scope, e.op, e.lhs, e.rhs, ag, params);
     case "quantified":
       return resolveQuantified(scope, e.op, e.all, e.lhs, e.array, ag, params);
     case "in":
@@ -1507,6 +1536,7 @@ function resolveParamExpr(
 export function resolvedOfParamType(ct: ColType): ResolvedType {
   switch (ct.kind) {
     case "scalar":
+      if (ct.host !== undefined) return { kind: "host", t: ct.host };
       return resolvedTypeOf(ct.scalar);
     case "enum":
       return { kind: "enum", t: ct.t };
@@ -2134,6 +2164,8 @@ function resolveCastExpr(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
+  const host = resolveHostCast(scope, e, ag, params);
+  if (host !== null) return host;
   // An array cast target `…::T[]` (spec/design/array.md §7). v1 supports only the string-literal
   // form `'{…}'::T[]` and a bare NULL; every other array cast (runtime text→array, array→text,
   // element-wise array→array) is a documented 0A000 narrowing.
@@ -2220,6 +2252,17 @@ function resolveCastExpr(
           node: { kind: "arrayCast", toElem: elemCol, operand: inner.node, typmod },
           type: resultType,
         };
+      }
+      // A host element on either side: the I/O casts and registered casts one level down
+      // (host-types.md §5).
+      if (inner.type.elem.kind === "host" || colTypeHost(elemCol) !== null) {
+        const node = resolveHostArrayCast(scope, inner.type.elem, elemCol, elemRt, {
+          kind: "arrayCast",
+          toElem: elemCol,
+          operand: inner.node,
+          typmod,
+        });
+        return { node, type: resultType };
       }
       // Element-wise text[] → enum[] (enum_in per element) and enum[] → text[] (the label per
       // element) — the enum casts one level down (enum.md §2); stable. Any other pair with an enum
@@ -3979,7 +4022,20 @@ export function collatedOrValueCmp(coll: Collation | null, a: Value, b: Value): 
   return valueCmp(a, b);
 }
 
+// resolveBinary resolves a binary operator, host operators included (host_resolve.ts).
 export function resolveBinary(
+  scope: Scope,
+  op: BinaryOp,
+  lhs: Expr,
+  rhs: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  return resolveBinaryWithHosts(scope, op, lhs, rhs, ag, params);
+}
+
+// resolveBuiltinBinary is the built-in resolution of a binary operator.
+export function resolveBuiltinBinary(
   scope: Scope,
   op: BinaryOp,
   lhs: Expr,
@@ -4170,7 +4226,7 @@ export function resolveBinary(
         };
         p = { rl: l.node, lt: l.type, rr, rt: r.type };
       } else {
-        p = resolveOperandPair(scope, lhs, rhs, ag, params);
+        p = reconcileHostComparison(scope, resolveOperandPair(scope, lhs, rhs, ag, params));
       }
       classifyComparable(p.lt, p.rt);
       // A mixed-width float comparison promotes the narrower operand to f64 (float.md §3), so
@@ -4215,6 +4271,16 @@ export function resolveBinary(
     case "notExtendLeft":
     case "adjacent":
       return resolveSetOp(scope, op, lhs, rhs, ag, params);
+    case "strictlyLeftEq":
+    case "strictlyRightEq": {
+      // No built-in operator uses `<<=` / `>>=` (host-types.md §6.1).
+      const lt = resolve(scope, lhs, null, ag, params).type;
+      const rt = resolve(scope, rhs, null, ag, params).type;
+      throw engineError(
+        "undefined_function",
+        `operator does not exist: ${rtName(lt)} ${binaryOpSymbol(op)} ${rtName(rt)}`,
+      );
+    }
     // The jsonb accessor operators (spec/design/json-sql-functions.md §1, J4).
     case "jsonGet":
     case "jsonGetText":
@@ -5886,6 +5952,10 @@ export function binaryOpSymbol(op: BinaryOp): string {
       return "@?";
     case "jsonPathMatch":
       return "@@";
+    case "strictlyLeftEq":
+      return "<<=";
+    case "strictlyRightEq":
+      return ">>=";
   }
 }
 
@@ -6055,6 +6125,11 @@ export function castToText(
       const cc: RExpr = { kind: "compositeCast", to: null, operand: node };
       return varcharLen === null ? cc : { ...cast, operand: cc };
     }
+    // host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable.
+    case "host": {
+      const cc: RExpr = { kind: "compositeCast", to: null, operand: node };
+      return varcharLen === null ? cc : { ...cast, operand: cc };
+    }
     default:
       throw engineError("feature_not_supported", "casting to text is not supported yet");
   }
@@ -6197,6 +6272,7 @@ export function adaptBpcharArms(
 // null (no context).
 function unifiedParamType(unified: ResolvedType): ColType | null {
   if (unified.kind === "enum") return { kind: "enum", t: unified.t };
+  if (unified.kind === "host") return hostColType(unified.t);
   const hint = scalarForParamHint(unified);
   return hint === null ? null : { kind: "scalar", scalar: hint };
 }

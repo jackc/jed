@@ -20,6 +20,7 @@ import { renderDate } from "./date.ts";
 import { renderTimestampXsd } from "./timestamp.ts";
 import { type ZoneRef, renderTimestamptzXsdIn } from "./timezone.ts";
 import { type Value, floatShortest, renderFloatPg, renderIn } from "./value.ts";
+import { hostOutput } from "./host_type.ts";
 
 type CompositeType = Extract<ResolvedType, { kind: "composite" }>;
 type ArrayValue = Extract<Value, { kind: "array" }>;
@@ -71,6 +72,10 @@ export function datumToJson(v: Value, ty: ResolvedType, zone: ZoneRef, out: stri
     // An enum is a JSON string of its label (spec/design/enum.md §2).
     case "enum":
       writeJsonString(v.e.label, out);
+      return;
+    // A host value is a JSON string of its output (host-types.md §3).
+    case "host":
+      writeJsonString(hostOutput(v), out);
       return;
     // json embeds its text verbatim; jsonb its canonical (spaced) output.
     case "json":
@@ -183,6 +188,8 @@ export function datumToJsonb(v: Value, ty: ResolvedType, zone: ZoneRef): JsonNod
       return { kind: "string", value: v.text };
     case "enum":
       return { kind: "string", value: v.e.label };
+    case "host":
+      return { kind: "string", value: hostOutput(v) };
     case "json":
       return jsonbIn(v.text);
     case "jsonb":
@@ -272,6 +279,8 @@ export function jsonKeyText(v: Value, zone: ZoneRef): string {
       return v.text;
     case "enum":
       return v.e.label;
+    case "host":
+      return hostOutput(v);
     case "date":
       return renderDate(v.days);
     case "time":

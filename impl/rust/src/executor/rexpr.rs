@@ -76,6 +76,20 @@ pub(crate) enum ResolvedType {
     /// stripped; meets `Text` by the implicit bpchar → text cast (§5). The `char(n)` length is a
     /// typmod carried beside the type, as `varchar(n)`'s is.
     Bpchar,
+    /// A host type (spec/design/host-types.md), carrying its registered entry. Comparable only with
+    /// the same host type, by canonical body (§3).
+    Host(crate::host_type::HostEntry),
+}
+
+/// The element conversion of an array cast with a host element on either side (host-types.md §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostElemCast {
+    /// Each element through the registered cast function (its host function id).
+    Call(usize),
+    /// Text elements through the target element type's input.
+    Input,
+    /// Host elements to text by their output.
+    Output,
 }
 
 /// The resolved shape of a composite type — its (optional) name and resolved field list. The
@@ -132,6 +146,7 @@ impl ResolvedType {
             ResolvedType::JsonPath => "jsonpath".to_string(),
             ResolvedType::Jsonb => "jsonb".to_string(),
             ResolvedType::Enum(e) => e.name.clone(),
+            ResolvedType::Host(h) => h.name.clone(),
             // A range names itself by its element subtype (i32 → i32range — spec/design/ranges.md).
             ResolvedType::Range(elem) => resolved_range_element_scalar(elem)
                 .and_then(crate::range::range_name_for_element)
@@ -167,6 +182,8 @@ impl ResolvedType {
             ResolvedType::Range(_) => false,
             // An enum assigns only to a column of its own type (handled at the enum-target site).
             ResolvedType::Enum(_) => false,
+            // A host value assigns only to its own type's column (or through a registered cast).
+            ResolvedType::Host(_) => false,
             ResolvedType::Int(_) => col_ty.is_integer() || col_ty.is_decimal(),
             ResolvedType::Decimal => col_ty.is_decimal(),
             ResolvedType::Bool => col_ty.is_bool(),
@@ -905,6 +922,9 @@ pub(crate) enum RExpr {
     ConstNull,
     /// An enum constant (spec/design/enum.md): the shared label entry of its type.
     ConstEnum(std::sync::Arc<crate::enum_type::EnumLabel>),
+    /// A host-type constant (spec/design/host-types.md §3): a literal read by the type's input at
+    /// resolve. Holds a `Value::Host`.
+    ConstHost(Value),
     /// An enum support function — `enum_first` / `enum_last` / `enum_range` (spec/design/enum.md §6)
     /// — over the label table `ty` captured at resolve. Its arguments supply only their type (and,
     /// for the two-argument `enum_range`, the bounds). Stable, non-strict, never folded.
@@ -998,6 +1018,8 @@ pub(crate) enum RExpr {
         /// unconstrained target and for `array → text`. Boxed: it is rare, and this variant
         /// must not widen every `RExpr` frame.
         typmod: Option<Box<Typmod>>,
+        /// With a host element on either side (host-types.md §5): how each element converts.
+        host: Option<HostElemCast>,
     },
     /// A runtime cast that *involves* a composite type (spec/design/composite.md §8): `text →
     /// composite` (`record_in` per row, `to = Some(the composite's ColType)`) and `composite → text`
@@ -1320,7 +1342,11 @@ pub(crate) enum RExpr {
         /// entry at `id`; a few bytes per node.
         name: String,
         args: Vec<RExpr>,
-        result: ScalarType,
+        result: crate::host_type::SigType,
+        /// For a host OPERATOR (extensibility.md §4.2.2, rendered infix with `name` its symbol): the
+        /// declared type of its right operand, so a GiST match can check the operator's operand
+        /// types without the registry. `None` for a function call.
+        op_right: Option<Box<crate::host_type::SigType>>,
     },
     /// A polymorphic array-function call (spec/design/array-functions.md §3). Resolved over the
     /// `anyarray`/`anyelement` pseudo-families (§2); the resolved element/array type lives in the

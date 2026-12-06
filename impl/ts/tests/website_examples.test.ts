@@ -69,6 +69,7 @@ const cases: Record<string, Example> = {
     output: ["tenant: acme", "missing: null", "2024-01-15 07:00:00-05"],
   },
   "host-functions": { output: ["host functions verified"] },
+  "host-types": { output: ["host types verified"] },
 };
 
 test("every website TypeScript example has an execution fixture", () => {
@@ -102,11 +103,28 @@ for (const [topic, example] of Object.entries(cases)) {
         }
       }
 
-      // The host-function tab exports worker-local registration; it must be loaded
-      // through extensionModule, not called in the application process.
+      // The host-function and host-type tabs export worker-local registration; they must be
+      // loaded through extensionModule, not called in the application process.
       const launcher =
-        topic === "host-functions"
+        topic === "host-types"
           ? `import assert from "node:assert/strict";
+import { createMemoryDatabase } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.run("CREATE TABLE route (id i32 PRIMARY KEY, net cidr NOT NULL, gateway inet)");
+  await db.run("INSERT INTO route VALUES (1, '10.0.0.0/8', '10.0.0.1'), (2, '10.1.0.0/16', '10.1.0.1'), (3, '10.1.2.0/24', '10.1.2.1'), (4, '0.0.0.0/0', '192.168.0.1')");
+  await db.run("CREATE INDEX route_net ON route USING gist (net inet_ops)");
+  const routes = await db.all("SELECT net, gateway FROM route WHERE net >>= $1 ORDER BY masklen(net) DESC", "10.1.2.77");
+  assert.deepEqual(routes.map((r) => \`\${r.net} via \${r.gateway}\`), [
+    "10.1.2.0/24 via 10.1.2.1", "10.1.0.0/16 via 10.1.0.1", "10.0.0.0/8 via 10.0.0.1", "0.0.0.0/0 via 192.168.0.1",
+  ]);
+  console.log("host types verified");
+} finally {
+  await db.close();
+}
+`
+          : topic === "host-functions"
+            ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -117,7 +135,7 @@ try {
   await db.close();
 }
 `
-          : 'await import("./example.ts");\n';
+            : 'await import("./example.ts");\n';
       writeFileSync(join(directory, "run.mjs"), launcher);
       // A leaked execution worker keeps the child alive and fails the timeout.
       const { stdout } = await run(process.execPath, ["run.mjs"], {

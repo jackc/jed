@@ -8,6 +8,7 @@
 // exact at all widths).
 
 import { RANGES } from "./ranges_gen.ts";
+import { type HostTypeEntry, placeholderEntry } from "./host_type.ts";
 
 export type ScalarType =
   | "i16"
@@ -586,7 +587,34 @@ export type Type =
   | { kind: "record"; fields: RecordField[] }
   // A by-name reference to a user-defined ENUM type in the database's type catalog
   // (spec/design/enum.md) — like a composite; the label table lives once in the catalog.
-  | { kind: "enum"; name: string };
+  | { kind: "enum"; name: string }
+  // A HOST type (spec/design/host-types.md): its persisted identity (name, component, version),
+  // bound to the environment's entry (or an unavailable placeholder) when the catalog is loaded or the
+  // type is named in DDL. `entry` is null until bound.
+  | {
+      kind: "host";
+      name: string;
+      componentId: string;
+      version: number;
+      entry: HostTypeEntry | null;
+    };
+
+// hostT builds a host Type from a registered (or placeholder) entry.
+export function hostT(e: HostTypeEntry): Type {
+  return { kind: "host", name: e.name, componentId: e.componentId, version: e.version, entry: e };
+}
+
+// typeHostEntry is a host Type's bound entry, or a not-registered placeholder for an unbound one.
+export function typeHostEntry(t: Type & { kind: "host" }): HostTypeEntry {
+  return t.entry ?? placeholderEntry(t.name, t.componentId, t.version, "it is not registered");
+}
+
+// typeHasHost reports whether t is a host type or an array of one — the column types an
+// attached-database table refuses (0A000, host-types.md §4).
+export function typeHasHost(t: Type): boolean {
+  if (t.kind === "array") return typeHasHost(t.elem);
+  return t.kind === "host";
+}
 
 // enumT makes a by-name reference to an enum type (spec/design/enum.md).
 export function enumT(name: string): Type {
@@ -684,6 +712,8 @@ export function typeScalar(t: Type): ScalarType {
       `enum type ${t.name} used where a scalar was expected; the enum path must branch before this point (spec/design/enum.md)`,
     );
   }
+  // A host type is a bytea for every byte rule (spec/design/host-types.md §8).
+  if (t.kind === "host") return "bytea";
   throw new Error(
     `composite type ${t.name} used where a scalar was expected; the composite path must branch before this point (spec/design/composite.md)`,
   );

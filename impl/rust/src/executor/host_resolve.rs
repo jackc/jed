@@ -1,0 +1,662 @@
+//! Host-call matching over host types (spec/design/host-types.md §6.2) and host-operator resolution
+//! (spec/design/extensibility.md §4.2.2).
+
+use super::*;
+use crate::extension::ExtensionRegistry;
+use crate::host_type::{HostCastEntry, HostGistEntry};
+
+/// The statement's frozen host registry.
+pub(crate) fn host_registry<'a>(scope: &Scope<'a>) -> &'a ExtensionRegistry {
+    scope.catalog.session.env.functions()
+}
+
+/// A resolved type as a host signature type; `None` for a container, NULL or any type no host
+/// signature can name.
+pub(crate) fn sig_of_resolved(t: &ResolvedType) -> Option<SigType> {
+    match t {
+        ResolvedType::Host(h) => Some(SigType::of_entry(h)),
+        _ => resolved_to_scalar(t).map(SigType::Scalar),
+    }
+}
+
+/// A signature type as a resolved expression type.
+pub(crate) fn sig_resolved(registry: &ExtensionRegistry, t: &SigType) -> ResolvedType {
+    match t {
+        SigType::Scalar(s) => resolved_type_of(*s),
+        SigType::Host(_) => ResolvedType::Host(registry.sig_entry(t).expect("a host type")),
+    }
+}
+
+/// A signature type as a storage type.
+pub(crate) fn sig_col_type(registry: &ExtensionRegistry, t: &SigType) -> ColType {
+    match t {
+        SigType::Scalar(s) => ColType::Scalar(*s),
+        SigType::Host(_) => ColType::Host(registry.sig_entry(t).expect("a host type")),
+    }
+}
+
+/// The call node of host function `id`: a function call named `label`, or (`op`) a host operator
+/// spelled `label`.
+pub(crate) fn host_call_node(
+    registry: &ExtensionRegistry,
+    id: usize,
+    label: &str,
+    args: Vec<RExpr>,
+    op: bool,
+) -> (RExpr, ResolvedType) {
+    let f = registry.function(id);
+    let op_right = if op && f.arg_types.len() == 2 {
+        Some(Box::new(f.arg_types[1].clone()))
+    } else {
+        None
+    };
+    (
+        RExpr::HostFunc {
+            id,
+            name: label.to_string(),
+            args,
+            result: f.result.clone(),
+            op_right,
+        },
+        sig_resolved(registry, &f.result),
+    )
+}
+
+/// `arg` wrapped in the registered cast's function call.
+pub(crate) fn host_cast_node(registry: &ExtensionRegistry, c: &HostCastEntry, arg: RExpr) -> RExpr {
+    let name = registry.function(c.func).name.clone();
+    host_call_node(registry, c.func, &name, vec![arg], false).0
+}
+
+/// The first host candidate whose declared types equal the argument types exactly.
+pub(crate) fn host_exact_match(
+    registry: &ExtensionRegistry,
+    ids: &[usize],
+    tys: &[ResolvedType],
+) -> Option<usize> {
+    let sigs: Vec<SigType> = tys.iter().map(sig_of_resolved).collect::<Option<_>>()?;
+    ids.iter()
+        .copied()
+        .find(|&id| registry.function(id).arg_types == sigs)
+}
+
+/// A bare string literal read as a host type's input (a host-type constant).
+pub(crate) fn host_literal_const(e: &HostEntry, arg: &Expr) -> Result<RExpr> {
+    let Expr::Literal(Literal::Text(s), _) = arg else {
+        unreachable!("a host literal constant reads a bare string literal")
+    };
+    let v =
+        crate::host_type::parse_host(e, s).map_err(|err| err.with_position(arg.location().0))?;
+    Ok(RExpr::ConstHost(v))
+}
+
+/// Type an unknown-typed argument (a bare string literal when `literal`, else a bare `$N` or NULL)
+/// as `slot`.
+pub(crate) fn adopt_host_slot(
+    scope: &Scope,
+    arg: &Expr,
+    literal: bool,
+    slot: &SigType,
+    r: &mut RExpr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<ResolvedType> {
+    let registry = host_registry(scope);
+    if literal {
+        if slot.is_host() {
+            let e = registry.sig_entry(slot).expect("a host type");
+            *r = host_literal_const(&e, arg)?;
+            return Ok(ResolvedType::Host(e));
+        }
+        let (node, t) = resolve(scope, arg, Some(slot.scalar()), agg, params)?;
+        *r = node;
+        return Ok(t);
+    }
+    adopt_unknown_arg(scope, arg, sig_col_type(registry, slot), r, params)
+}
+
+/// Resolve `lhs SYMBOL rhs` against the host operators registered for the symbol, as host functions
+/// are matched (extensibility.md §4.2.2 step 2). `Ok(None)` when none matches.
+fn resolve_host_operator(
+    scope: &Scope,
+    op: BinaryOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(RExpr, ResolvedType)>> {
+    let registry = host_registry(scope);
+    let sym = binary_op_symbol(op);
+    let ids: Vec<usize> = registry.hosts.operators_for(sym).map(|o| o.func).collect();
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let args = [lhs.clone(), rhs.clone()];
+    let mut rargs = Vec::with_capacity(2);
+    let mut tys = Vec::with_capacity(2);
+    for a in &args {
+        let (r, t) = resolve_arg(scope, a, None, agg, params)?;
+        rargs.push(r);
+        tys.push(t);
+    }
+    if let Some(id) = host_exact_match(registry, &ids, &tys) {
+        params.attempt_unsafe = true;
+        return Ok(Some(host_call_node(registry, id, sym, rargs, true)));
+    }
+    // PostgreSQL's operator rule: an unknown-typed operand (a bare string literal, NULL or $N) is
+    // first assumed to have the other operand's type, and an exact match on that wins before any
+    // implicit coercion is considered — PostgreSQL's exact-match step (host-types.md §6.2).
+    let literals = bare_string_literals(&args);
+    let is_lit = |i: usize| literals.as_ref().is_some_and(|l| l[i]);
+    for i in 0..2 {
+        let lit = is_lit(i);
+        if !lit && !matches!(tys[i], ResolvedType::Null) {
+            continue;
+        }
+        let Some(known) = sig_of_resolved(&tys[1 - i]) else {
+            continue;
+        };
+        if is_lit(1 - i) || matches!(tys[1 - i], ResolvedType::Null) {
+            continue;
+        }
+        let pair = [known.clone(), known.clone()];
+        for &id in &ids {
+            if registry.function(id).arg_types != pair {
+                continue;
+            }
+            let t = adopt_host_slot(scope, &args[i], lit, &known, &mut rargs[i], agg, params)?;
+            tys[i] = t;
+            params.attempt_unsafe = true;
+            return Ok(Some(host_call_node(registry, id, sym, rargs, true)));
+        }
+    }
+    if let Some(r) =
+        resolve_coerced_host_call(scope, sym, &args, &ids, &mut rargs, &tys, true, agg, params)?
+    {
+        return Ok(Some(r));
+    }
+    if let Some(literals) = literals {
+        return resolve_host_literal_call(
+            scope, sym, &args, &ids, rargs, &tys, &literals, true, agg, params,
+        );
+    }
+    Ok(None)
+}
+
+/// Whether a host may bind `op`.
+fn overloadable_operator(op: BinaryOp) -> bool {
+    !matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Gt
+            | BinaryOp::Le
+            | BinaryOp::Ge
+            | BinaryOp::And
+            | BinaryOp::Or
+    )
+}
+
+/// Resolve a binary operator: the built-in resolution first, then, for an overloadable symbol with
+/// host operators registered, the host operators (extensibility.md §4.2.2). An operand of a host
+/// type skips straight to the host operators, since the built-ins accept none (except `||` beside
+/// text, which they keep when no host operator matches).
+pub(crate) fn resolve_binary(
+    scope: &Scope,
+    op: BinaryOp,
+    lhs: &Expr,
+    rhs: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let registry = host_registry(scope);
+    if !overloadable_operator(op)
+        || registry
+            .hosts
+            .operators_for(binary_op_symbol(op))
+            .next()
+            .is_none()
+    {
+        return resolve_builtin_binary(scope, op, lhs, rhs, agg, params);
+    }
+    let mut host_operand = false;
+    for e in [lhs, rhs] {
+        if is_adaptable_operand(e) {
+            continue;
+        }
+        let (_, t) = resolve(scope, e, None, agg, params)?;
+        if matches!(t, ResolvedType::Host(_)) {
+            host_operand = true;
+        }
+    }
+    let mut builtin_err = None;
+    if !host_operand {
+        match resolve_builtin_binary(scope, op, lhs, rhs, agg, params) {
+            Err(err) if is_operator_mismatch(&err) => builtin_err = Some(err),
+            r => return r,
+        }
+    }
+    if let Some(r) = resolve_host_operator(scope, op, lhs, rhs, agg, params)? {
+        return Ok(r);
+    }
+    match builtin_err {
+        Some(err) => Err(err),
+        None => resolve_builtin_binary(scope, op, lhs, rhs, agg, params),
+    }
+}
+
+/// Whether a built-in resolution error says the operand types do not fit the operator (so a host
+/// operator may still match), not that an operand itself is wrong.
+fn is_operator_mismatch(err: &EngineError) -> bool {
+    matches!(
+        err.state,
+        SqlState::UndefinedFunction | SqlState::DatatypeMismatch | SqlState::AmbiguousFunction
+    )
+}
+
+/// Every binary operator, for mapping a symbol back to its operator.
+const BINARY_OPS: &[BinaryOp] = &[
+    BinaryOp::Add,
+    BinaryOp::Sub,
+    BinaryOp::Mul,
+    BinaryOp::Div,
+    BinaryOp::Mod,
+    BinaryOp::Concat,
+    BinaryOp::Contains,
+    BinaryOp::ContainedBy,
+    BinaryOp::Overlaps,
+    BinaryOp::StrictlyLeft,
+    BinaryOp::StrictlyRight,
+    BinaryOp::NotExtendRight,
+    BinaryOp::NotExtendLeft,
+    BinaryOp::Adjacent,
+    BinaryOp::JsonGet,
+    BinaryOp::JsonGetText,
+    BinaryOp::JsonGetPath,
+    BinaryOp::JsonGetPathText,
+    BinaryOp::JsonHasKey,
+    BinaryOp::JsonHasAnyKey,
+    BinaryOp::JsonHasAllKeys,
+    BinaryOp::JsonDeletePath,
+    BinaryOp::JsonPathExists,
+    BinaryOp::JsonPathMatch,
+    BinaryOp::StrictlyLeftEq,
+    BinaryOp::StrictlyRightEq,
+];
+
+/// Whether the built-in resolution of the binary operator spelled `symbol` accepts operands of
+/// types `left` and `right` (extensibility.md §4.2.2: a registration it would always shadow is
+/// 42723). It runs the built-in resolution over two typed NULLs.
+pub(crate) fn builtin_operator_accepts(symbol: &str, left: &SigType, right: &SigType) -> bool {
+    let Some(op) = BINARY_OPS
+        .iter()
+        .copied()
+        .find(|op| binary_op_symbol(*op) == symbol)
+    else {
+        return false;
+    };
+    if left.is_host() || right.is_host() {
+        // The built-ins accept a host operand only in `||` beside text (host-types.md §3).
+        if op != BinaryOp::Concat {
+            return false;
+        }
+        let other = if left.is_host() { right } else { left };
+        return !other.is_host() && other.scalar().is_text_like();
+    }
+    let typed = |t: &SigType| Expr::Cast {
+        inner: Box::new(Expr::Literal(Literal::Null, SrcPos::NONE)),
+        type_name: t.canonical_name(),
+        type_mod: None,
+        pos: SrcPos::NONE,
+        cast_pos: SrcPos::NONE,
+        type_pos: SrcPos::NONE,
+        noop: Default::default(),
+    };
+    let engine = Engine::new();
+    let scope = Scope::empty(&engine);
+    resolve_builtin_binary(
+        &scope,
+        op,
+        &typed(left),
+        &typed(right),
+        &mut AggCtx::Forbidden,
+        &mut ParamTypes::default(),
+    )
+    .is_ok()
+}
+
+/// Resolve a CAST whose target or operand is a host type (host-types.md §5): `Ok(None)` leaves
+/// every other cast to the built-in resolution. A registered cast of the pair wins over the I/O
+/// casts.
+pub(crate) fn resolve_host_cast(
+    scope: &Scope,
+    inner: &Expr,
+    type_name: &str,
+    type_mod: &Option<TypeMod>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(RExpr, ResolvedType)>> {
+    let registry = host_registry(scope);
+    if registry.hosts.types.is_empty() {
+        return Ok(None);
+    }
+    if let Some(h) = registry.hosts.host_type(type_name) {
+        if type_mod.is_some() {
+            return Err(EngineError::new(
+                SqlState::SyntaxError,
+                format!("type modifier is not allowed for type \"{}\"", h.name),
+            ));
+        }
+        let target = ResolvedType::Host(h.clone());
+        match inner {
+            Expr::Literal(Literal::Text(_), _) => {
+                return Ok(Some((host_literal_const(h, inner)?, target)));
+            }
+            Expr::Literal(Literal::Null, _) => return Ok(Some((RExpr::ConstNull, target))),
+            Expr::Param(n1, _) => {
+                let ct = ColType::Host(h.clone());
+                return resolve_param_node(scope, *n1, Some(ct), target, params).map(Some);
+            }
+            _ => {}
+        }
+        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+        match &ity {
+            ResolvedType::Null => return Ok(Some((rinner, target))),
+            ResolvedType::Host(src) if src.name == h.name => return Ok(Some((rinner, target))),
+            _ => {}
+        }
+        if let Some(src) = sig_of_resolved(&ity)
+            && let Some(hc) = registry.hosts.cast(&src, &SigType::of_entry(h))
+        {
+            params.attempt_unsafe = true;
+            return Ok(Some((host_cast_node(registry, hc, rinner), target)));
+        }
+        if matches!(ity, ResolvedType::Text | ResolvedType::Bpchar) {
+            return Ok(Some((
+                RExpr::CompositeCast {
+                    inner: Box::new(rinner),
+                    to: Some(ColType::Host(h.clone())),
+                },
+                target,
+            )));
+        }
+        return Err(EngineError::new(
+            SqlState::CannotCoerce,
+            format!("cannot cast type {} to {}", ity.type_name(), h.name),
+        ));
+    }
+    // A host operand to a non-host target: a registered cast, else the I/O cast to text, else 42846.
+    if is_adaptable_operand(inner) || matches!(inner, Expr::Param(..)) {
+        return Ok(None);
+    }
+    if type_name.ends_with("[]") {
+        return Ok(None);
+    }
+    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+    let ResolvedType::Host(src) = &ity else {
+        return Ok(None);
+    };
+    let (target, tm) = resolve_type_and_typmod(type_name, type_mod)?;
+    if let Some(hc) = registry
+        .hosts
+        .cast(&SigType::of_entry(src), &SigType::Scalar(target))
+    {
+        params.attempt_unsafe = true;
+        let mut node = host_cast_node(registry, hc, rinner);
+        if target.is_text_like() && tm.varchar_len.is_some() {
+            node = if target.is_bpchar() {
+                cast_to_bpchar(node, ResolvedType::Text, tm.varchar_len, params)?
+            } else {
+                cast_to_text(node, ResolvedType::Text, target, tm.varchar_len, params)?
+            };
+        }
+        return Ok(Some((node, resolved_type_of(target))));
+    }
+    if target.is_bpchar() {
+        let node = cast_to_bpchar(rinner, ity.clone(), tm.varchar_len, params)?;
+        return Ok(Some((node, ResolvedType::Bpchar)));
+    }
+    if target.is_text() {
+        let node = cast_to_text(rinner, ity.clone(), target, tm.varchar_len, params)?;
+        return Ok(Some((node, ResolvedType::Text)));
+    }
+    Err(EngineError::new(
+        SqlState::CannotCoerce,
+        format!(
+            "cannot cast type {} to {}",
+            src.name,
+            target.canonical_name()
+        ),
+    ))
+}
+
+/// `node` (of type `from`) converted to the assignment target `to` by a registered assignment or
+/// implicit cast (host-types.md §5.2); `None` when none applies.
+pub(crate) fn host_assign_cast(
+    scope: &Scope,
+    node: RExpr,
+    from: &ResolvedType,
+    to: &ResolvedType,
+) -> std::result::Result<RExpr, RExpr> {
+    let registry = host_registry(scope);
+    let (Some(src), Some(dst)) = (sig_of_resolved(from), sig_of_resolved(to)) else {
+        return Err(node);
+    };
+    match registry.hosts.cast(&src, &dst) {
+        Some(c) if c.context != crate::host_type::CastContext::Explicit => {
+            Ok(host_cast_node(registry, c, node))
+        }
+        _ => Err(node),
+    }
+}
+
+/// Apply a registered implicit cast between the operands of a comparison whose types differ and
+/// include a host type (host-types.md §5.2): S → T when only that direction is implicit, T → S when
+/// only the reverse is. With neither or both, the operands are returned unchanged and
+/// `classify_comparable` rejects them (42883).
+pub(crate) fn reconcile_host_comparison(
+    scope: &Scope,
+    rl: RExpr,
+    lt: ResolvedType,
+    rr: RExpr,
+    rt: ResolvedType,
+) -> (RExpr, ResolvedType, RExpr, ResolvedType) {
+    if !matches!(lt, ResolvedType::Host(_)) && !matches!(rt, ResolvedType::Host(_)) {
+        return (rl, lt, rr, rt);
+    }
+    let registry = host_registry(scope);
+    let (Some(ls), Some(rs)) = (sig_of_resolved(&lt), sig_of_resolved(&rt)) else {
+        return (rl, lt, rr, rt);
+    };
+    if ls == rs {
+        return (rl, lt, rr, rt);
+    }
+    let to_r = registry.hosts.implicit_cast(&ls, &rs);
+    let to_l = registry.hosts.implicit_cast(&rs, &ls);
+    match (to_r, to_l) {
+        (Some(c), None) => (host_cast_node(registry, c, rl), rt.clone(), rr, rt),
+        (None, Some(c)) => (rl, lt.clone(), host_cast_node(registry, c, rr), lt),
+        _ => (rl, lt, rr, rt),
+    }
+}
+
+/// The registered assignment-or-implicit cast storing a value of type `from` into a slot of type
+/// `to`, when they differ and at least one is a host type.
+pub(crate) fn host_store_cast(
+    registry: &ExtensionRegistry,
+    from: &ResolvedType,
+    to: &ResolvedType,
+) -> Option<HostCastEntry> {
+    if !matches!(from, ResolvedType::Host(_)) && !matches!(to, ResolvedType::Host(_)) {
+        return None;
+    }
+    let src = sig_of_resolved(from)?;
+    let dst = sig_of_resolved(to)?;
+    if src == dst {
+        return None;
+    }
+    registry
+        .hosts
+        .cast(&src, &dst)
+        .filter(|c| c.context != crate::host_type::CastContext::Explicit)
+        .cloned()
+}
+
+/// Run each column's cast function over the materialized source rows, charging the function's
+/// declared cost per non-NULL value, as a call would.
+pub(crate) fn apply_host_store_casts(
+    registry: &ExtensionRegistry,
+    casts: &[(usize, HostCastEntry)],
+    rows: &mut [Vec<Value>],
+    m: &mut Meter,
+) -> Result<()> {
+    for (pos, c) in casts {
+        let hf = registry.function(c.func);
+        for row in rows.iter_mut() {
+            if matches!(row[*pos], Value::Null) {
+                continue;
+            }
+            m.charge(hf.cost);
+            m.checkpoint()?;
+            let v = std::mem::replace(&mut row[*pos], Value::Null);
+            let out = hf.call_one(vec![v])?;
+            row[*pos] = registry.checked_result(hf, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Complete an element-wise array cast with a host element on either side: a registered cast of
+/// the element pair (any context — this is an explicit cast), else `text[] → H[]` by the input or
+/// `H[] → text[]` by the output, else 42846 (host-types.md §5).
+pub(crate) fn resolve_host_array_cast(
+    scope: &Scope,
+    from: &ResolvedType,
+    elem_col: &ColType,
+    to: &ResolvedType,
+    inner: RExpr,
+    typmod: Option<Box<Typmod>>,
+) -> Result<RExpr> {
+    let registry = host_registry(scope);
+    let node = |mode| RExpr::ArrayCast {
+        inner: Box::new(inner),
+        to_elem: Some(elem_col.clone()),
+        typmod,
+        host: Some(mode),
+    };
+    if let (Some(src), Some(dst)) = (sig_of_resolved(from), sig_of_resolved(to))
+        && let Some(c) = registry.hosts.cast(&src, &dst)
+    {
+        return Ok(node(HostElemCast::Call(c.func)));
+    }
+    match (from, elem_col) {
+        (ResolvedType::Text, ColType::Host(_)) => Ok(node(HostElemCast::Input)),
+        (ResolvedType::Host(_), ColType::Scalar(ScalarType::Text)) => {
+            Ok(node(HostElemCast::Output))
+        }
+        _ => Err(EngineError::new(
+            SqlState::CannotCoerce,
+            format!(
+                "cannot cast type {}[] to {}[]",
+                from.type_name(),
+                to.type_name()
+            ),
+        )),
+    }
+}
+
+/// The first WHERE AND-chain conjunct a host GiST opclass on `col_global` accelerates
+/// (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type) the opclass
+/// lists, with the column on the left and `Q` a constant. Returns `Q` and the symbol.
+pub(crate) fn gist_host_match<'e>(
+    filter: Option<&'e RExpr>,
+    col_global: usize,
+    g: &HostGistEntry,
+) -> Option<(&'e RExpr, &'e str)> {
+    match filter? {
+        RExpr::And(l, r) => gist_host_match(Some(l), col_global, g)
+            .or_else(|| gist_host_match(Some(r), col_global, g)),
+        RExpr::HostFunc {
+            name,
+            args,
+            op_right: Some(right),
+            ..
+        } if args.len() == 2
+            && is_column(&args[0], col_global)
+            && rexpr_is_constant(&args[1])
+            && g.accelerates(name, right) =>
+        {
+            Some((&args[1], name.as_str()))
+        }
+        _ => None,
+    }
+}
+
+/// The XX002 of expanding (`*`, `t.*`) a column whose type is or contains an unavailable host type
+/// (host-types.md §9).
+pub(crate) fn star_column_available(scope: &Scope, ty: &Type) -> Result<()> {
+    match unavailable_host(ty, &scope.catalog.read_snap()) {
+        Some(e) => Err(e.unavailable_err()),
+        None => Ok(()),
+    }
+}
+
+/// The first unavailable host type `ty` is or contains (an array element, a composite field,
+/// transitively).
+pub(crate) fn unavailable_host(ty: &Type, snap: &Snapshot) -> Option<HostEntry> {
+    match ty {
+        Type::Host(h) => match &h.entry {
+            Some(e) if e.unavailable.is_none() => None,
+            Some(e) => Some(e.clone()),
+            None => Some(h.entry_or_placeholder()),
+        },
+        Type::Array(e) => unavailable_host(e, snap),
+        Type::Composite(r) => snap
+            .composite_type(&r.name)
+            .and_then(|ct| ct.fields.iter().find_map(|f| unavailable_host(&f.ty, snap))),
+        _ => None,
+    }
+}
+
+/// The XX002 of a statement on a table with a column whose type is or contains an unavailable host
+/// type (host-types.md §9).
+pub(crate) fn unavailable_host_column(snap: &Snapshot, t: &crate::catalog::Table) -> Result<()> {
+    for c in &t.columns {
+        if let Some(e) = unavailable_host(&c.ty, snap) {
+            return Err(e.unavailable_err());
+        }
+    }
+    Ok(())
+}
+
+/// The XX002 of an ALTER TABLE on a table with a column of an unavailable host type
+/// (host-types.md §9), or `Ok`: the one ALTER allowed there drops such columns and nothing else.
+pub(crate) fn alter_host_gate(
+    snap: &Snapshot,
+    t: &crate::catalog::Table,
+    at: &crate::ast::AlterTable,
+) -> Result<()> {
+    let Err(err) = unavailable_host_column(snap, t) else {
+        return Ok(());
+    };
+    let crate::ast::AlterTableAction::Actions(edits) = &at.action else {
+        return Err(err);
+    };
+    if edits.is_empty() {
+        return Err(err);
+    }
+    for edit in edits {
+        let crate::ast::AlterTableEdit::DropColumn { name, .. } = edit else {
+            return Err(err);
+        };
+        let drops_unavailable = t
+            .columns
+            .iter()
+            .any(|c| &c.name == name && unavailable_host(&c.ty, snap).is_some());
+        if !drops_unavailable {
+            return Err(err);
+        }
+    }
+    Ok(())
+}

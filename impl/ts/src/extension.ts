@@ -25,9 +25,21 @@
 // (cost.md §6 design (a)) is charged per call.
 
 import { type EngineError, engineError } from "./errors.ts";
-import { ALL_SCALAR_TYPES, type ScalarType } from "./types.ts";
+import type { ScalarType, Type } from "./types.ts";
 import { Decimal } from "./decimal.ts";
 import { decimalValue, float64Value, type Value } from "./value.ts";
+import {
+  type HostCastEntry,
+  type HostOperatorEntry,
+  type HostSig,
+  type HostTypeEntry,
+  type HostTypeRef,
+  hostValueOf,
+  placeholderEntry,
+  sameSig,
+  sigIsHost,
+  sigType,
+} from "./host_type.ts";
 
 // A host function's planning volatility (PostgreSQL's notion). Recorded on registration; only
 // "immutable" will later admit constant-folding / an index-backing expression. This slice folds no
@@ -53,13 +65,13 @@ export type HostBatchKernel = (args: Value[][], out: Value[]) => void;
 export type HostOutcome = { value: Value } | { error: unknown };
 
 // The spec a host passes to EnvironmentBuilder.registerFunction. `argTypes`/`result` are canonical
-// ScalarType names ("i64", "text", …). Optional fields default to safe values (Volatile, not
+// ScalarType names ("i64", "text", …) or the names of registered host types (host-types.md §2). Optional fields default to safe values (Volatile, not
 // cross-core, unit cost) — matching Rust/Go so a function registered identically on every core
 // accrues the same cost.
 export interface HostFunctionSpec {
   name: string;
-  argTypes: ScalarType[];
-  result: ScalarType;
+  argTypes: string[];
+  result: string;
   // Exactly ONE of `kernel` (a single-row kernel) or `batchKernel` (a column-in → column-out batch
   // kernel, §4.2.1) must be given; either shape serves every evaluation.
   kernel?: HostKernel;
@@ -85,8 +97,8 @@ export interface HostFunctionSpec {
 // A registered host function (the internal, defaults-resolved form).
 export class HostFuncEntry {
   readonly name: string;
-  readonly argTypes: ScalarType[];
-  readonly result: ScalarType;
+  readonly argTypes: HostSig[];
+  readonly result: HostSig;
   readonly volatility: Volatility;
   readonly crossCore: boolean;
   readonly cost: bigint;
@@ -99,17 +111,35 @@ export class HostFuncEntry {
   // a batch, and a batch kernel is handed a one-row batch for a lone call.
   private readonly kernel: HostKernel | null;
   private readonly batchKernel: HostBatchKernel | null;
+  private readonly spec: HostFunctionSpec;
+
+  // withSigs is this entry with its signature types re-pointed (freezing / thawing a registry's host
+  // type entries).
+  withSigs(argTypes: HostSig[], result: HostSig): HostFuncEntry {
+    return new HostFuncEntry(
+      this.name,
+      this.spec,
+      argTypes,
+      result,
+      this.cost,
+      this.kernel,
+      this.batchKernel,
+    );
+  }
 
   constructor(
     name: string,
     spec: HostFunctionSpec,
+    argTypes: HostSig[],
+    result: HostSig,
     cost: bigint,
     kernel: HostKernel | null,
     batchKernel: HostBatchKernel | null,
   ) {
     this.name = name;
-    this.argTypes = [...spec.argTypes];
-    this.result = spec.result;
+    this.spec = spec;
+    this.argTypes = argTypes;
+    this.result = result;
     this.volatility = spec.volatility ?? "volatile";
     this.crossCore = spec.crossCore ?? false;
     this.cost = cost;
@@ -180,7 +210,12 @@ export class HostFuncEntry {
   // f64 one. Integer widths share one value form, so integer widening needs nothing. The kernel
   // only ever sees values of its declared types.
   private coerceArg(i: number, v: Value): Value {
-    const t = this.argTypes[i];
+    const t = this.argTypes[i]!;
+    if (sigIsHost(t)) {
+      // A host argument is bound to the declared type (an implicit cast's result carries its own).
+      if (v.kind === "host" && v.entry !== t) return hostValueOf(t, v.body);
+      return v;
+    }
     if (t === "decimal" && v.kind === "int") return decimalValue(Decimal.fromBigInt(v.int));
     if (t === "f64" && v.kind === "f32") return float64Value(v.value);
     return v;
@@ -189,7 +224,8 @@ export class HostFuncEntry {
   // Whether any column of a batch holds a value coerceArg converts.
   private needsCoercion(args: Value[][]): boolean {
     return args.some((col, i) => {
-      const t = this.argTypes[i];
+      const t = this.argTypes[i]!;
+      if (sigIsHost(t)) return col.some((v) => v.kind === "host" && v.entry !== t);
       if (t === "decimal") return col.some((v) => v.kind === "int");
       if (t === "f64") return col.some((v) => v.kind === "f32");
       return false;
@@ -213,6 +249,7 @@ export class HostFuncEntry {
 // accepted but never reached (built-ins win).
 export function newHostFunction(
   existing: readonly HostFuncEntry[],
+  types: readonly HostTypeEntry[],
   spec: HostFunctionSpec,
 ): HostFuncEntry {
   const name = spec.name; // exact — host-API names are verbatim (grammar.md §3)
@@ -229,21 +266,30 @@ export function newHostFunction(
       "invalid_parameter_value",
       `host function ${name}: exactly one of kernel or batchKernel must be given`,
     );
-  for (const t of spec.argTypes)
-    if (!isScalarType(t))
+  const argTypes: HostSig[] = [];
+  for (const t of spec.argTypes) {
+    try {
+      argTypes.push(sigType(types, t));
+    } catch {
       throw engineError("undefined_object", `host function ${name}: unknown argument type ${t}`);
-  if (!isScalarType(spec.result))
+    }
+  }
+  let result: HostSig;
+  try {
+    result = sigType(types, spec.result);
+  } catch {
     throw engineError(
       "undefined_object",
       `host function ${name}: unknown result type ${spec.result}`,
     );
+  }
   for (const g of existing)
-    if (g.name === name && sameHostSig(g.argTypes, spec.argTypes))
+    if (g.name === name && sameSig(g.argTypes, argTypes))
       throw engineError(
         "duplicate_function",
         `host function ${name} already registered with this signature`,
       );
-  return new HostFuncEntry(name, spec, cost, kernel, batchKernel);
+  return new HostFuncEntry(name, spec, argTypes, result, cost, kernel, batchKernel);
 }
 
 // HostFunctions is the immutable set of host scalar functions an Environment carries
@@ -252,9 +298,69 @@ export function newHostFunction(
 // EnvironmentBuilder.registerFunction.
 export class HostFunctions {
   private readonly functions: readonly HostFuncEntry[];
+  // Every registered host type (host-types.md §2), by name in typesByName; the registered casts and
+  // host operators. All frozen with the environment.
+  readonly types: readonly HostTypeEntry[];
+  private readonly typesByName: Map<string, HostTypeEntry>;
+  readonly casts: readonly HostCastEntry[];
+  readonly operators: readonly HostOperatorEntry[];
+  // The unavailable placeholders bindType makes for persisted identities the environment does not
+  // provide, keyed by name, component and version, so every reference to one identity shares one.
+  private readonly placeholders = new Map<string, HostTypeEntry>();
 
-  constructor(functions: readonly HostFuncEntry[]) {
+  constructor(
+    functions: readonly HostFuncEntry[],
+    types: readonly HostTypeEntry[] = [],
+    casts: readonly HostCastEntry[] = [],
+    operators: readonly HostOperatorEntry[] = [],
+  ) {
     this.functions = functions;
+    this.types = types;
+    this.typesByName = new Map(types.map((t) => [t.name, t]));
+    this.casts = casts;
+    this.operators = operators;
+  }
+
+  // hostType looks up a registered host type by name; null if none.
+  hostType(name: string): HostTypeEntry | null {
+    return this.typesByName.get(name) ?? null;
+  }
+
+  // bindType binds a persisted host type identity to this environment: the registered entry when the
+  // name, component and version match, else an unavailable placeholder naming the reason
+  // (host-types.md §9).
+  bindType(ref: { name: string; componentId: string; version: number }): HostTypeEntry {
+    const e = this.hostType(ref.name);
+    if (e !== null && e.componentId === ref.componentId && e.version === ref.version) return e;
+    const key = `${ref.name}\0${ref.componentId}\0${ref.version}`;
+    const cached = this.placeholders.get(key);
+    if (cached !== undefined) return cached;
+    const reason =
+      e === null
+        ? "it is not registered"
+        : `the database was written with component ${JSON.stringify(ref.componentId)} version ${ref.version}, but component ${JSON.stringify(e.componentId)} version ${e.version} is registered`;
+    const p = placeholderEntry(ref.name, ref.componentId, ref.version, reason);
+    this.placeholders.set(key, p);
+    return p;
+  }
+
+  // cast returns the registered cast from source to target, or null.
+  cast(source: HostSig, target: HostSig): HostCastEntry | null {
+    for (const c of this.casts) {
+      if (sameSig([c.source, c.target], [source, target])) return c;
+    }
+    return null;
+  }
+
+  // implicitCast returns the registered implicit cast from source to target, or null.
+  implicitCast(source: HostSig, target: HostSig): HostCastEntry | null {
+    const c = this.cast(source, target);
+    return c !== null && c.context === "implicit" ? c : null;
+  }
+
+  // operatorsFor lists the host operators registered for symbol, in registration order.
+  operatorsFor(symbol: string): HostOperatorEntry[] {
+    return this.operators.filter((o) => o.symbol === symbol);
   }
 
   // The registered entries in registration order (an id is an index into it).
@@ -267,10 +373,10 @@ export class HostFunctions {
     return this.functions.some((f) => f.name === name);
   }
 
-  // Resolve (name, arg types) to a host-function id (a stable index) by exact scalar signature.
+  // Resolve (name, arg types) to a host-function id (a stable index) by exact signature.
   // null ⇒ no host overload (the caller falls through to 42883).
-  resolveHost(name: string, argTypes: ScalarType[]): number | null {
-    const i = this.functions.findIndex((f) => f.name === name && sameHostSig(f.argTypes, argTypes));
+  resolveHost(name: string, argTypes: HostSig[]): number | null {
+    const i = this.functions.findIndex((f) => f.name === name && sameSig(f.argTypes, argTypes));
     return i < 0 ? null : i;
   }
 
@@ -292,12 +398,26 @@ export class HostFunctions {
   }
 }
 
-function isScalarType(t: string): t is ScalarType {
-  return (ALL_SCALAR_TYPES as readonly string[]).includes(t);
+// bindRefType binds a persisted host type reference to a registry (an unbound reference in an
+// environment with none is a not-registered placeholder).
+export function bindRefType(reg: HostFunctions | null, ref: HostTypeRef): HostTypeEntry {
+  if (ref.entry === null) {
+    ref.entry =
+      reg === null
+        ? placeholderEntry(ref.name, ref.componentId, ref.version, "it is not registered")
+        : reg.bindType(ref);
+  }
+  return ref.entry;
 }
 
-function sameHostSig(a: readonly ScalarType[], b: readonly ScalarType[]): boolean {
-  return a.length === b.length && a.every((t, i) => t === b[i]);
+// bindTypeHosts binds every persisted host type reference in t (an array element included) to reg
+// (host-types.md §9). A reference bound already is left as is.
+export function bindTypeHosts(reg: HostFunctions | null, t: Type): void {
+  if (t.kind === "host") {
+    if (t.entry === null) t.entry = bindRefType(reg, t);
+  } else if (t.kind === "array") {
+    bindTypeHosts(reg, t.elem);
+  }
 }
 
 // Whether `v` is a valid value for declared scalar result type `ty` — used to check a host kernel's
@@ -305,7 +425,27 @@ function sameHostSig(a: readonly ScalarType[], b: readonly ScalarType[]): boolea
 // value into jed's strict type system (defense of jed's own invariants — the host owns its
 // consequences, CLAUDE.md §13, but jed's codecs/comparators must never see a type violation). NULL is
 // always valid (a strict function may still return NULL for non-null args).
-export function valueMatchesResult(v: Value, ty: ScalarType): boolean {
+// checkHostResult defends jed's own strict type system against a misbehaving host kernel (CLAUDE.md
+// §13): the returned value must be NULL or match the declared result type (22000 otherwise), and a
+// host value is rebound to the declared type's entry (a kernel builds one with hostValue, by name).
+export function checkHostResult(result: HostSig, out: Value): Value {
+  if (!valueMatchesResult(out, result)) {
+    throw engineError(
+      "data_exception",
+      `host function returned a value not matching its declared result type ${sigIsHost(result) ? result.name : result}`,
+    );
+  }
+  if (out.kind === "host" && sigIsHost(result) && out.entry !== result) {
+    return hostValueOf(result, out.body);
+  }
+  return out;
+}
+
+export function valueMatchesResult(v: Value, sig: HostSig): boolean {
+  if (sigIsHost(sig) || v.kind === "host") {
+    return v.kind === "null" || (v.kind === "host" && sigIsHost(sig) && v.type === sig.name);
+  }
+  const ty: ScalarType = sig;
   switch (v.kind) {
     case "null":
       return true;

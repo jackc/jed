@@ -98,6 +98,24 @@ INSERT INTO hosts (id, addr, net) VALUES (1, '10.1.2.3/16', '10.1.0.0/16'), (2, 
 statement error 23503
 INSERT INTO hosts (id, addr, net) VALUES (3, '10.1.2.3', '192.168.0.0/16')
 
+# A foreign key pairs only equal host types: inet referencing cidr (or cidr referencing inet, or
+# either referencing bytea) is 42804. PostgreSQL accepts inet → cidr through cidr's binary coercion
+# to inet; host types have no such relation (host-types.md §4).
+statement error 42804
+CREATE TABLE fk1 (r inet REFERENCES nets)
+
+statement ok
+CREATE TABLE inets (a inet PRIMARY KEY)
+
+statement error 42804
+CREATE TABLE fk2 (r cidr REFERENCES inets)
+
+statement ok
+CREATE TABLE blobs (b bytea PRIMARY KEY)
+
+statement error 42804
+CREATE TABLE fk3 (r inet REFERENCES blobs)
+
 query ITTT nosort
 SELECT id, addr, net, net2 FROM hosts ORDER BY id
 ----

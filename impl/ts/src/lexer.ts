@@ -431,6 +431,10 @@ function lexRaw(sql: string, st: LexState): Token[] {
         // `<@` is the array contained-by operator (grammar.md §40), scanned greedily.
         tokens.push({ kind: "containedBy" });
         i += 2;
+      } else if (i + 2 < n && sql[i + 1] === "<" && sql[i + 2] === "=") {
+        // `<<=` has no built-in meaning: a host may overload it (host-types.md §6.1).
+        tokens.push({ kind: "strictlyLeftEq" });
+        i += 3;
       } else if (i + 1 < n && sql[i + 1] === "<") {
         // `<<` is the range strictly-left operator (range-functions.md §3), scanned greedily.
         tokens.push({ kind: "strictlyLeft" });
@@ -530,6 +534,10 @@ function lexRaw(sql: string, st: LexState): Token[] {
       if (i + 1 < n && sql[i + 1] === "=") {
         tokens.push({ kind: "ge" });
         i += 2;
+      } else if (i + 2 < n && sql[i + 1] === ">" && sql[i + 2] === "=") {
+        // `>>=` has no built-in meaning: a host may overload it (host-types.md §6.1).
+        tokens.push({ kind: "strictlyRightEq" });
+        i += 3;
       } else if (i + 1 < n && sql[i + 1] === ">") {
         // `>>` is the range strictly-right operator (range-functions.md §3), scanned greedily.
         tokens.push({ kind: "strictlyRight" });

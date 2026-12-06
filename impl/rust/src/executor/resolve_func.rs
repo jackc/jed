@@ -404,7 +404,7 @@ pub(crate) fn resolve_func_call(
                     continue;
                 }
                 let Some((_, target)) =
-                    cheapest_coercion(arg_source(&args[i], &tys[i]), |to| to.is_float())
+                    cheapest_coercion(&arg_source(&args[i], &tys[i]), |to| to.is_float())
                 else {
                     continue;
                 };
@@ -1071,19 +1071,16 @@ pub(crate) fn resolve_scalar_func(
     if let Some(desc) = select_scalar_overload(name, &tys)? {
         return adopt_scalar_overload(scope, name, args, desc, rargs, tys, None, agg, params);
     }
-    // Host-registered scalar function (extensibility.md §4.2): exact scalar signature, no implicit
+    // Host-registered scalar function (extensibility.md §4.2): exact signature, no implicit
     // promotion. `id` indexes the frozen registry; the kernel is reached by id at eval.
-    if let Some((id, result)) = resolve_host_scalar(scope, name, &tys) {
+    let registry = scope.catalog.session.env.functions();
+    let host_ids: Vec<usize> = registry
+        .overloads(name, tys.len())
+        .map(|(id, _)| id)
+        .collect();
+    if let Some(id) = host_exact_match(registry, &host_ids, &tys) {
         params.attempt_unsafe = true;
-        return Ok((
-            RExpr::HostFunc {
-                id,
-                name: name.to_string(),
-                args: rargs,
-                result,
-            },
-            resolved_type_of(result),
-        ));
+        return Ok(host_call_node(registry, id, name, rargs, false));
     }
     // No signature matches as written: the cheapest implicit argument coercions select among the
     // built-in and host overloads (arg-coercion.md §4) — sqrt(2) takes sqrt(decimal), sin(1)
@@ -1108,9 +1105,9 @@ pub(crate) fn resolve_scalar_func(
                 params,
             );
         }
-        if let Some(r) =
-            resolve_host_literal_call(scope, name, args, rargs, &tys, &literals, agg, params)?
-        {
+        if let Some(r) = resolve_host_literal_call(
+            scope, name, args, &host_ids, rargs, &tys, &literals, false, agg, params,
+        )? {
             return Ok(r);
         }
     }
@@ -1123,13 +1120,15 @@ pub(crate) fn resolve_scalar_func(
 /// Among several, the unknown-position rule picks one (42725 otherwise). The selected function's
 /// unknown arguments then adopt their slots' types. `Ok(None)` when no host function matches.
 #[allow(clippy::too_many_arguments)]
-fn resolve_host_literal_call(
+pub(crate) fn resolve_host_literal_call(
     scope: &Scope,
     name: &str,
     args: &[Expr],
+    cands: &[usize],
     mut rargs: Vec<RExpr>,
     tys: &[ResolvedType],
     literals: &[bool],
+    op: bool,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<Option<(RExpr, ResolvedType)>> {
@@ -1137,64 +1136,63 @@ fn resolve_host_literal_call(
     let unknown: Vec<bool> = (0..args.len())
         .map(|i| literals[i] || matches!(tys[i], ResolvedType::Null))
         .collect();
-    let cands: Vec<(usize, &[ScalarType])> = registry
-        .overloads(name, args.len())
-        .filter(|(_, f)| {
-            f.arg_types.iter().enumerate().all(|(i, slot)| {
-                if literals[i] {
-                    arg_family(&resolved_type_of(*slot)).is_some_and(literal_adapts)
-                } else {
-                    unknown[i] || resolved_to_scalar(&tys[i]) == Some(*slot)
-                }
-            })
-        })
-        .map(|(id, f)| (id, f.arg_types.as_slice()))
-        .collect();
-    if cands.is_empty() {
+    let mut ids: Vec<usize> = Vec::new();
+    let mut slot_names: Vec<Vec<String>> = Vec::new();
+    for &id in cands {
+        let f = registry.function(id);
+        let matched = f.arg_types.iter().enumerate().all(|(i, slot)| {
+            if literals[i] {
+                // A literal is read by a host type's input, or a scalar family's.
+                slot.is_host()
+                    || arg_family(&resolved_type_of(slot.scalar())).is_some_and(literal_adapts)
+            } else {
+                unknown[i] || sig_of_resolved(&tys[i]).is_some_and(|t| &t == slot)
+            }
+        });
+        if matched {
+            ids.push(id);
+            slot_names.push(f.arg_types.iter().map(SigType::canonical_name).collect());
+        }
+    }
+    if ids.is_empty() {
         return Ok(None);
     }
-    let slots: Vec<&[ScalarType]> = cands.iter().map(|(_, s)| *s).collect();
-    let Some(k) = pick_unknown_candidate(&slots, &unknown, ScalarType::Text) else {
+    let name_refs: Vec<Vec<&str>> = slot_names
+        .iter()
+        .map(|v| v.iter().map(String::as_str).collect())
+        .collect();
+    let slots: Vec<&[&str]> = name_refs.iter().map(Vec::as_slice).collect();
+    let Some(k) = pick_unknown_candidate(&slots, &unknown, "text") else {
         return Err(ambiguous_func_overload(name));
     };
-    let (id, arg_types) = cands[k];
-    for (i, slot) in arg_types.iter().enumerate() {
+    let id = ids[k];
+    for (i, slot) in registry.function(id).arg_types.iter().enumerate() {
         if !unknown[i] {
             continue;
         }
-        if literals[i] {
-            // The literal becomes the input of its slot's type (22P02 on malformed input).
-            let (r, _) = resolve(scope, &args[i], Some(*slot), agg, params)?;
-            rargs[i] = r;
-        } else {
-            adopt_unknown_arg(
-                scope,
-                &args[i],
-                ColType::Scalar(*slot),
-                &mut rargs[i],
-                params,
-            )?;
-        }
+        // The literal becomes the input of its slot's type (22P02 on malformed input).
+        adopt_host_slot(
+            scope,
+            &args[i],
+            literals[i],
+            slot,
+            &mut rargs[i],
+            agg,
+            params,
+        )?;
     }
     params.attempt_unsafe = true;
-    let result = registry.function(id).result;
-    Ok(Some((
-        RExpr::HostFunc {
-            id,
-            name: name.to_string(),
-            args: rargs,
-            result,
-        },
-        resolved_type_of(result),
-    )))
+    Ok(Some(host_call_node(registry, id, name, rargs, op)))
 }
 
 /// Where one argument of a call comes from, for the argument-coercion pass (arg-coercion.md §4): a
 /// typed value (`None` for a container), a bare numeric constant — which may also take the literal
 /// rows of the cost table — or an unknown-typed bare `NULL` / `$N` (functions.md §9.1).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ArgSource {
     Typed(Option<ScalarType>),
+    /// A typed value of a host type.
+    Host(SigType),
     IntLiteral(i64),
     DecimalLiteral,
     Unknown,
@@ -1205,6 +1203,7 @@ fn arg_source(e: &Expr, t: &ResolvedType) -> ArgSource {
         (_, ResolvedType::Null) => ArgSource::Unknown,
         (Expr::Literal(Literal::Int(v), _), _) => ArgSource::IntLiteral(*v),
         (Expr::Literal(Literal::Decimal(_), _), _) => ArgSource::DecimalLiteral,
+        (_, ResolvedType::Host(h)) => ArgSource::Host(SigType::of_entry(h)),
         _ => ArgSource::Typed(resolved_to_scalar(t)),
     }
 }
@@ -1214,14 +1213,14 @@ fn arg_source(e: &Expr, t: &ResolvedType) -> ArgSource {
 /// A literal also takes the rows of its default type (i64, decimal); an integer constant takes a
 /// narrower integer type only when its value fits. Its own type is not considered here.
 fn cheapest_coercion(
-    src: ArgSource,
+    src: &ArgSource,
     accept: impl Fn(ScalarType) -> bool,
 ) -> Option<(u32, ScalarType)> {
     let (own, literal) = match src {
-        ArgSource::Typed(Some(t)) => (t, None),
+        ArgSource::Typed(Some(t)) => (*t, None),
         ArgSource::IntLiteral(_) => (ScalarType::Int64, Some("integer_literal")),
         ArgSource::DecimalLiteral => (ScalarType::Decimal, Some("decimal_literal")),
-        ArgSource::Typed(None) | ArgSource::Unknown => return None,
+        ArgSource::Typed(None) | ArgSource::Host(_) | ArgSource::Unknown => return None,
     };
     let mut best: Option<(u32, ScalarType)> = None;
     for row in ARG_COERCIONS {
@@ -1236,7 +1235,7 @@ fn cheapest_coercion(
         }
         if let ArgSource::IntLiteral(v) = src
             && matches!(to, ScalarType::Int16 | ScalarType::Int32)
-            && !to.in_range(v)
+            && !to.in_range(*v)
         {
             continue;
         }
@@ -1252,7 +1251,7 @@ fn cheapest_coercion(
 /// stays inside the kernel, without an extra cast node or evaluation charge.
 pub(crate) fn decimal_argument(t: &ResolvedType) -> bool {
     matches!(t, ResolvedType::Decimal | ResolvedType::Null)
-        || cheapest_coercion(ArgSource::Typed(resolved_to_scalar(t)), |to| {
+        || cheapest_coercion(&ArgSource::Typed(resolved_to_scalar(t)), |to| {
             to.is_decimal()
         })
         .is_some()
@@ -1265,6 +1264,8 @@ struct CoercedCandidate {
     host: Option<usize>,
     score: u32,
     targets: Vec<Option<ScalarType>>,
+    /// Per position, the registered implicit host cast that converts it (host-types.md §6.2).
+    casts: Vec<Option<crate::host_type::HostCastEntry>>,
 }
 
 /// Score a built-in row against the call (arg-coercion.md §4): a family slot costs 0 for any member
@@ -1282,7 +1283,7 @@ fn score_builtin(
             targets.push(None);
             continue;
         }
-        let (cost, to) = cheapest_coercion(srcs[i], |to| {
+        let (cost, to) = cheapest_coercion(&srcs[i], |to| {
             arg_family(&resolved_type_of(to)) == Some(*slot)
         })?;
         score += cost;
@@ -1293,26 +1294,61 @@ fn score_builtin(
         host: None,
         score,
         targets,
+        casts: Vec::new(),
     })
 }
 
+/// The cost of one registered implicit host cast in matching (host-types.md §6.2): above every
+/// built-in band, so a built-in conversion is always preferred.
+const HOST_CAST_COST: u32 = 10;
+
+impl ArgSource {
+    /// A typed source's signature type; `None` for an unknown or container argument. A literal is
+    /// its default type.
+    fn sig(&self) -> Option<SigType> {
+        match self {
+            ArgSource::Host(h) => Some(h.clone()),
+            ArgSource::Typed(t) => t.map(SigType::Scalar),
+            ArgSource::IntLiteral(_) => Some(SigType::Scalar(ScalarType::Int64)),
+            ArgSource::DecimalLiteral => Some(SigType::Scalar(ScalarType::Decimal)),
+            ArgSource::Unknown => None,
+        }
+    }
+}
+
 /// Score a host function against the call: a host slot names one type, which only that type, or
-/// an unknown-typed argument (functions.md §9.1), matches at 0.
-fn score_host(id: usize, arg_types: &[ScalarType], srcs: &[ArgSource]) -> Option<CoercedCandidate> {
+/// an unknown-typed argument (functions.md §9.1), matches at 0; a registered implicit cast into it
+/// costs [`HOST_CAST_COST`].
+fn score_host(
+    registry: &crate::extension::ExtensionRegistry,
+    id: usize,
+    arg_types: &[SigType],
+    srcs: &[ArgSource],
+) -> Option<CoercedCandidate> {
     let mut score = 0;
     let mut targets = Vec::with_capacity(srcs.len());
+    let mut casts = Vec::with_capacity(srcs.len());
     for (src, slot) in srcs.iter().zip(arg_types) {
-        let own = match src {
-            ArgSource::Typed(t) => *t,
-            ArgSource::IntLiteral(_) => Some(ScalarType::Int64),
-            ArgSource::DecimalLiteral => Some(ScalarType::Decimal),
-            ArgSource::Unknown => None,
-        };
-        if matches!(src, ArgSource::Unknown) || own == Some(*slot) {
+        casts.push(None);
+        if matches!(src, ArgSource::Unknown) {
             targets.push(None);
             continue;
         }
-        let (cost, to) = cheapest_coercion(*src, |to| to == *slot)?;
+        let own = src.sig();
+        if own.as_ref() == Some(slot) {
+            targets.push(None);
+            continue;
+        }
+        if slot.is_host() || matches!(src, ArgSource::Host(_)) {
+            let hc = own
+                .as_ref()
+                .and_then(|o| registry.hosts.implicit_cast(o, slot))?;
+            score += HOST_CAST_COST;
+            *casts.last_mut().expect("pushed") = Some(hc.clone());
+            targets.push(None);
+            continue;
+        }
+        let (cost, to) = cheapest_coercion(src, |to| to == slot.scalar())?;
         score += cost;
         targets.push(Some(to));
     }
@@ -1321,6 +1357,7 @@ fn score_host(id: usize, arg_types: &[ScalarType], srcs: &[ArgSource]) -> Option
         host: Some(id),
         score,
         targets,
+        casts,
     })
 }
 
@@ -1340,17 +1377,66 @@ fn resolve_coerced_call(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<Option<(RExpr, ResolvedType)>> {
+    let host_ids: Vec<usize> = scope
+        .catalog
+        .session
+        .env
+        .functions()
+        .overloads(name, args.len())
+        .map(|(id, _)| id)
+        .collect();
+    resolve_coerced_call_with(
+        scope, name, args, &host_ids, true, false, rargs, tys, agg, params,
+    )
+}
+
+/// The argument-coercion pass over host candidates alone (a host operator's,
+/// extensibility.md §4.2.2).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_coerced_host_call(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    ids: &[usize],
+    rargs: &mut Vec<RExpr>,
+    tys: &[ResolvedType],
+    op: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(RExpr, ResolvedType)>> {
+    resolve_coerced_call_with(scope, name, args, ids, false, op, rargs, tys, agg, params)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_coerced_call_with(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    host_ids: &[usize],
+    builtins: bool,
+    op: bool,
+    rargs: &mut Vec<RExpr>,
+    tys: &[ResolvedType],
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(RExpr, ResolvedType)>> {
     let srcs: Vec<ArgSource> = std::iter::zip(args, tys)
         .map(|(e, t)| arg_source(e, t))
         .collect();
-    let mut cands: Vec<CoercedCandidate> = OPERATORS
-        .iter()
-        .filter(|o| o.kind == "function" && o.name == name && o.arg_families.len() == args.len())
-        .filter_map(|o| score_builtin(o, &srcs, tys))
-        .collect();
+    let mut cands: Vec<CoercedCandidate> = if builtins {
+        OPERATORS
+            .iter()
+            .filter(|o| {
+                o.kind == "function" && o.name == name && o.arg_families.len() == args.len()
+            })
+            .filter_map(|o| score_builtin(o, &srcs, tys))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let registry = scope.catalog.session.env.functions();
-    for (id, f) in registry.overloads(name, args.len()) {
-        if let Some(c) = score_host(id, &f.arg_types, &srcs) {
+    for &id in host_ids {
+        if let Some(c) = score_host(registry, id, &registry.function(id).arg_types, &srcs) {
             cands.push(c);
         }
     }
@@ -1376,16 +1462,23 @@ fn resolve_coerced_call(
             .find(|c| std::ptr::eq(c.builtin.expect("built-in"), pick))
             .expect("the picked candidate")
     } else {
-        let slots: Vec<&[ScalarType]> = cands
+        let slot_names: Vec<Vec<String>> = cands
             .iter()
             .map(|c| {
                 registry
                     .function(c.host.expect("a host candidate"))
                     .arg_types
-                    .as_slice()
+                    .iter()
+                    .map(SigType::canonical_name)
+                    .collect()
             })
             .collect();
-        let Some(k) = pick_unknown_candidate(&slots, &unknown, ScalarType::Text) else {
+        let name_refs: Vec<Vec<&str>> = slot_names
+            .iter()
+            .map(|v| v.iter().map(String::as_str).collect())
+            .collect();
+        let slots: Vec<&[&str]> = name_refs.iter().map(Vec::as_slice).collect();
+        let Some(k) = pick_unknown_candidate(&slots, &unknown, "text") else {
             return Err(ambiguous_func_overload(name));
         };
         cands.swap_remove(k)
@@ -1396,6 +1489,12 @@ fn resolve_coerced_call(
     // f64 or f32 float slot, a narrower host integer), as literal adaptation; an integer bound for
     // a decimal slot, and a value, stay as resolved and convert inside the call (nothing charged).
     for (i, target) in chosen.targets.iter().enumerate() {
+        if let Some(Some(hc)) = chosen.casts.get(i) {
+            let arg = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
+            rargs[i] = host_cast_node(registry, hc, arg);
+            tys[i] = sig_resolved(registry, &hc.target);
+            continue;
+        }
         let Some(to) = *target else { continue };
         let literal = matches!(
             srcs[i],
@@ -1426,23 +1525,14 @@ fn resolve_coerced_call(
             tys[i] = adopt_unknown_arg(
                 scope,
                 &args[i],
-                ColType::Scalar(*slot),
+                sig_col_type(registry, slot),
                 &mut rargs[i],
                 params,
             )?;
         }
     }
     params.attempt_unsafe = true;
-    let result = registry.function(id).result;
-    Ok(Some((
-        RExpr::HostFunc {
-            id,
-            name: name.to_string(),
-            args: rargs,
-            result,
-        },
-        resolved_type_of(result),
-    )))
+    Ok(Some(host_call_node(registry, id, name, rargs, op)))
 }
 
 /// Which arguments are bare string literals (`'…'`, not a typed literal or a cast), or `None` when
@@ -1527,25 +1617,6 @@ fn adopt_scalar_overload(
         },
         resolved_type_of(result),
     ))
-}
-
-/// Resolve `(name, arg types)` against the session's frozen host-function registry
-/// (spec/design/extensibility.md §4.2): every argument must be a *scalar* type (a container/NULL
-/// argument matches no host signature this slice), and the whole signature must match a registered
-/// function exactly. Returns the host-function `id` (a stable registry index) + its declared scalar
-/// result type, or `None` (the caller falls through to `42883`).
-fn resolve_host_scalar(
-    scope: &Scope,
-    name: &str,
-    tys: &[ResolvedType],
-) -> Option<(usize, ScalarType)> {
-    let registry = scope.catalog.session.env.functions();
-    let mut arg_scalars = Vec::with_capacity(tys.len());
-    for t in tys {
-        arg_scalars.push(resolved_to_scalar(t)?);
-    }
-    let id = registry.resolve(name, &arg_scalars)?;
-    Some((id, registry.function(id).result))
 }
 
 /// Whether a VARIADIC function's FIXED parameter (concat_ws's separator, format's format string)
@@ -1766,6 +1837,7 @@ pub(crate) fn resolve_projections(
             if let Some(star) = &scope.star {
                 for &idx in star {
                     let c = scope.column_at(idx);
+                    star_column_available(scope, &c.ty)?;
                     // Each expanded column obeys the grouping rule exactly as a written reference
                     // would (aggregates.md §4): in a grouped projection it must be a grouping column
                     // (else 42803) and reads its group-row slot, never the flat input index.
@@ -1816,6 +1888,7 @@ pub(crate) fn resolve_projections(
                     if scope.hidden.contains(&idx) {
                         continue;
                     }
+                    star_column_available(scope, &c.ty)?;
                     // The grouping rule applies per expanded column (aggregates.md §4).
                     nodes.push(collect_column(scope, agg, idx, &c.name)?.0);
                     names.push(c.name.clone());
@@ -1887,6 +1960,7 @@ pub(crate) fn resolve_projections(
                             }
                         };
                     for (i, c) in table.columns.iter().enumerate().take(slots.len()) {
+                        star_column_available(scope, &c.ty)?;
                         // The grouping rule applies per expanded column, as for bare `*`
                         // (aggregates.md §4).
                         nodes.push(collect_column(scope, agg, slots[i], &c.name)?.0);
@@ -2115,7 +2189,8 @@ pub(crate) fn resolve_boolean_filter(
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
-        | ResolvedType::Enum(_) => {
+        | ResolvedType::Enum(_)
+        | ResolvedType::Host(_) => {
             Err(type_error("argument of WHERE must be boolean").with_position(e.location().0))
         }
     }
@@ -2369,6 +2444,7 @@ fn resolved_of_param_type(ct: &ColType) -> ResolvedType {
         ColType::Scalar(s) => resolved_type_of(*s),
         ColType::FixedDecimal { .. } => ResolvedType::Decimal,
         ColType::Enum(t) => ResolvedType::Enum(t.clone()),
+        ColType::Host(h) => ResolvedType::Host(h.clone()),
         ColType::Array(e) => ResolvedType::Array(Box::new(resolved_of_param_type(e))),
         ColType::Range(e) => ResolvedType::Range(Box::new(resolved_of_param_type(e))),
         ColType::Composite { name, fields } => ResolvedType::Composite(Box::new(CompositeRType {
@@ -2481,6 +2557,11 @@ fn adapt_string_literal_to_container(
             let e = t.parse(s).map_err(|e| e.with_position(pos.0))?;
             Ok(Some((RExpr::ConstEnum(e), other.clone())))
         }
+        // A host type reads the literal by its input (host-types.md §3).
+        ResolvedType::Host(h) => {
+            let v = crate::host_type::parse_host(h, s).map_err(|e| e.with_position(pos.0))?;
+            Ok(Some((RExpr::ConstHost(v), other.clone())))
+        }
         _ => Ok(None),
     }
 }
@@ -2491,6 +2572,7 @@ fn adapt_string_literal_to_container(
 fn unified_param_type(unified: &ResolvedType) -> Option<ColType> {
     match unified {
         ResolvedType::Enum(t) => Some(ColType::Enum(t.clone())),
+        ResolvedType::Host(h) => Some(ColType::Host(h.clone())),
         other => scalar_for_param_hint(other).map(ColType::Scalar),
     }
 }
@@ -2515,6 +2597,8 @@ pub(crate) fn container_param_type(scope: &Scope, rt: &ResolvedType) -> Option<C
         }
         // An enum parameter takes a text value read by `enum_in` (spec/design/enum.md §2).
         ResolvedType::Enum(t) => Some(ColType::Enum(t.clone())),
+        // A host parameter takes a host value or a text value read by the input (host-types.md §3).
+        ResolvedType::Host(h) => Some(ColType::Host(h.clone())),
         _ => None,
     }
 }
@@ -2526,7 +2610,9 @@ pub(crate) fn array_param_elem(scope: &Scope, t: &ResolvedType) -> Option<ColTyp
         return Some(ColType::Scalar(s));
     }
     match t {
-        ResolvedType::Composite(_) | ResolvedType::Enum(_) => container_param_type(scope, t),
+        ResolvedType::Composite(_) | ResolvedType::Enum(_) | ResolvedType::Host(_) => {
+            container_param_type(scope, t)
+        }
         _ => None,
     }
 }
@@ -3333,6 +3419,12 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::ConstBytea(b) => quote_explain_text(&Value::Bytea(b.clone()).render()),
         RExpr::ConstUuid(u) => quote_explain_text(&Value::Uuid(*u).render()),
         RExpr::ConstEnum(e) => quote_explain_text(&e.label),
+        // A host constant renders as 'OUTPUT'::name (host-types.md §3).
+        RExpr::ConstHost(v) => format!(
+            "{}::{}",
+            quote_explain_text(&v.render()),
+            v.host_type_name().unwrap_or_default()
+        ),
         RExpr::EnumFunc { func, args, .. } => explain_call(func.name(), args),
         RExpr::ConstTimestamp(v) => quote_explain_text(&Value::Timestamp(*v).render()),
         RExpr::ConstTimestamptz(v) => quote_explain_text(&Value::Timestamptz(*v).render()),
@@ -3382,6 +3474,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             let target = match to {
                 Some(ColType::Composite { name, .. }) => name.as_str(),
                 Some(ColType::Enum(t)) => t.name.as_str(),
+                Some(ColType::Host(h)) => h.name.as_str(),
                 _ => "text",
             };
             format!("cast({} as {target})", render_rexpr(inner))
@@ -4938,6 +5031,7 @@ pub(crate) fn resolved_type_of_col(ty: &Type, db: &Engine) -> ResolvedType {
                 .expect("enum type reference resolved at load / CREATE TABLE")
                 .clone(),
         ),
+        Type::Host(h) => ResolvedType::Host(h.entry_or_placeholder()),
         // An anonymous record round-trips to the nameless composite a `ROW(…)` resolves to.
         Type::Record(fields) => ResolvedType::Composite(Box::new(CompositeRType {
             name: None,
@@ -5048,6 +5142,12 @@ pub(crate) fn resolve_column_ref(
     r: Resolved,
     name: &str,
 ) -> Result<(RExpr, ResolvedType)> {
+    // A column whose type is or contains an unavailable host type cannot be read (host-types.md §9).
+    if !matches!(r, Resolved::Layer { .. })
+        && let Some(e) = unavailable_host(&scope.column_of(r).ty, &scope.catalog.read_snap())
+    {
+        return Err(e.unavailable_err());
+    }
     match r {
         Resolved::Local(idx) => collect_column(scope, agg, idx, name),
         Resolved::Outer { level, index } => {
@@ -5637,7 +5737,8 @@ fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
-        | ResolvedType::Enum(_) => {
+        | ResolvedType::Enum(_)
+        | ResolvedType::Host(_) => {
             return Err(type_error("unary minus requires a numeric operand"));
         }
     };
@@ -6237,6 +6338,13 @@ fn resolve_node(
                 })
                 .map_err(|e| e.with_position(pos.0));
             }
+            // A host type name (`inet '10.0.0.1'`) reads the string by the type's input
+            // (host-types.md §3).
+            if let Some(h) = host_registry(scope).hosts.host_type(type_name) {
+                let v =
+                    crate::host_type::parse_host(h, text).map_err(|e| e.with_position(pos.0))?;
+                return Ok((RExpr::ConstHost(v), ResolvedType::Host(h.clone())));
+            }
             // An enum type name (`mood 'ok'`) reads the string by `enum_in` (enum.md §2).
             if let Some(et) = scope.catalog.enum_type(type_name) {
                 scope.catalog.trace_type(&et.name);
@@ -6447,6 +6555,12 @@ fn resolve_node(
                 // fields' domain plan on the converted value (spec/design/domain.md §4).
                 let field_plan = composite_cast_domain_plan(scope, type_name, params)?;
                 let r = (|| -> Result<(RExpr, ResolvedType)> {
+                    // A host type on either side (host-types.md §5).
+                    if let Some(r) =
+                        resolve_host_cast(scope, inner, type_name, type_mod, agg, params)?
+                    {
+                        return Ok(r);
+                    }
                     // An array cast target `…::T[]` (spec/design/array.md §7). v1 supports only the
                     // string-literal form `'{…}'::T[]` and a bare NULL; every other array cast (runtime
                     // text→array, array→text, element-wise array→array) is a documented 0A000 narrowing.
@@ -6507,6 +6621,7 @@ fn resolve_node(
                                     inner: Box::new(node),
                                     to_elem: Some(elem_col),
                                     typmod,
+                                    host: None,
                                 },
                                 rt,
                             ));
@@ -6526,6 +6641,7 @@ fn resolve_node(
                                     inner: Box::new(rinner),
                                     to_elem: Some(elem_col),
                                     typmod,
+                                    host: None,
                                 },
                                 result_rt,
                             )),
@@ -6540,9 +6656,21 @@ fn resolve_node(
                                         inner: Box::new(rinner),
                                         to_elem: Some(elem_col),
                                         typmod,
+                                        host: None,
                                     },
                                     result_rt,
                                 ))
+                            }
+                            // A host element on either side: the I/O casts and registered casts one
+                            // level down (host-types.md §5).
+                            ResolvedType::Array(ref src_elem)
+                                if matches!(**src_elem, ResolvedType::Host(_))
+                                    || matches!(elem_col, ColType::Host(_)) =>
+                            {
+                                let node = resolve_host_array_cast(
+                                    scope, src_elem, &elem_col, &elem_rt, rinner, typmod,
+                                )?;
+                                Ok((node, result_rt))
                             }
                             // Element-wise text[] → enum[] (`enum_in` per element) and enum[] → text[]
                             // (the label per element) — the enum casts one level down (enum.md §2); stable.
@@ -6568,6 +6696,7 @@ fn resolve_node(
                                         inner: Box::new(rinner),
                                         to_elem: Some(elem_col),
                                         typmod,
+                                        host: None,
                                     },
                                     result_rt,
                                 ))
@@ -6584,6 +6713,7 @@ fn resolve_node(
                                             inner: Box::new(rinner),
                                             to_elem: Some(elem_col),
                                             typmod,
+                                            host: None,
                                         },
                                         result_rt,
                                     ))
@@ -7299,6 +7429,18 @@ fn resolve_node(
                         // An enum casts only to text / varchar / itself (enum.md §2): 42846.
                         ResolvedType::Enum(_) => {
                             return Err(enum_cast_error(&ity, target.canonical_name()));
+                        }
+                        // A host source without a registered cast (resolve_host_cast took every
+                        // other host cast) is 42846 (host-types.md §5).
+                        ResolvedType::Host(ref h) => {
+                            return Err(EngineError::new(
+                                SqlState::CannotCoerce,
+                                format!(
+                                    "cannot cast type {} to {}",
+                                    h.name,
+                                    target.canonical_name()
+                                ),
+                            ));
                         }
                         // A composite casts only to text or a composite (composite.md §8): a numeric
                         // target is a forbidden pair (42846 cannot_coerce, as PostgreSQL).
@@ -8918,6 +9060,7 @@ pub(crate) fn cast_to_text(
                 inner: Box::new(rinner),
                 to_elem: None,
                 typmod: None,
+                host: None,
             })
         }
         // composite → text (spec/design/composite.md §8): `record_out` renders `(…)` per row.
@@ -8945,6 +9088,17 @@ pub(crate) fn cast_to_text(
         // as PostgreSQL's enum_out, so it is not admitted in an index expression (42P17).
         ResolvedType::Enum(_) => {
             params.nonimmutable = true;
+            let node = RExpr::CompositeCast {
+                inner: Box::new(rinner),
+                to: None,
+            };
+            Ok(match varchar_len {
+                Some(_) => cast(node),
+                None => node,
+            })
+        }
+        // host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable.
+        ResolvedType::Host(_) => {
             let node = RExpr::CompositeCast {
                 inner: Box::new(rinner),
                 to: None,

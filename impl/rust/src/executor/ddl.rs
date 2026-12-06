@@ -44,7 +44,7 @@ fn sort_host_deps(deps: &mut [HostFuncDep]) {
             d.name.clone(),
             d.arg_types
                 .iter()
-                .map(|t| crate::format::type_code_for_scalar(*t))
+                .flat_map(crate::format::sig_type_bytes)
                 .collect::<Vec<u8>>(),
         )
     };
@@ -82,7 +82,7 @@ fn collect_host_deps(
             out.push(HostFuncDep {
                 name: hf.name.clone(),
                 arg_types: hf.arg_types.clone(),
-                result: hf.result,
+                result: hf.result.clone(),
                 component_id,
                 semantic_version: hf.semantic_version,
             });
@@ -157,6 +157,8 @@ pub(crate) enum IndexDeriveSkip {
     HostFunction,
     /// A time zone or collation is not loaded at the version the index pinned (`XX002`).
     LoadedData,
+    /// A GiST index is over a host type whose operator class this environment does not provide.
+    HostType,
 }
 
 /// [`verify_index_host_deps`] for a `CHECK` (spec/design/extensibility.md §7.1.2): every host call
@@ -400,7 +402,32 @@ impl Engine {
 
 /// The GiST `WITH` operator of one EXCLUDE element over a column of type `ty` (gist.md §7): `&&`
 /// needs a range column (`range_ops`), `=` a fixed-width keyable scalar (the in-core `btree_gist`).
+/// The error for a type modifier on a database or host type: 42601 for a host type (host-types.md §2,
+/// PostgreSQL's message for a type that takes none), 0A000 otherwise.
+fn user_type_typmod_err(ut: &Type, name: &str) -> EngineError {
+    if ut.is_host() {
+        return EngineError::new(
+            SqlState::SyntaxError,
+            format!("type modifier is not allowed for type \"{name}\""),
+        );
+    }
+    EngineError::new(
+        SqlState::FeatureNotSupported,
+        format!("a type modifier is not supported for type {name}"),
+    )
+}
+
 fn gist_exclusion_op(ty: &Type, operator: &str) -> Result<ExclusionOp> {
+    if ty.is_host() {
+        // EXCLUDE with a host operator is a follow-on (host-types.md §4).
+        return Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            format!(
+                "an exclusion constraint over {} is not supported yet",
+                ty.canonical_name()
+            ),
+        ));
+    }
     match operator {
         "&&" => {
             if ty.range_element().is_none() {
@@ -579,6 +606,8 @@ impl Engine {
         is_keyable_scalar(ty)
             || ty.is_range()
             || ty.is_enum()
+            // A host type keys as its body's bytea key (host-types.md §1).
+            || ty.is_host()
             || is_array_keyable(ty)
             || (ty.is_composite() && self.read_snap().resolve_col_type(ty).keyable())
     }
@@ -673,6 +702,22 @@ impl Engine {
                 // interval) is 0A000 — we will support it (the GIN element-staging precedent,
                 // §11); any other type (float / json / array / composite / jsonpath) has no GiST
                 // opclass at all — 42704 (PG's wording, the GIN-no-opclass precedent).
+                if let Type::Host(h) = ty {
+                    // A host type is indexable when it registers a GiST opclass (host-types.md §7).
+                    match &h.entry {
+                        Some(e) if e.unavailable.is_some() => return Err(e.unavailable_err()),
+                        Some(e) if e.gist.is_some() => return Ok(()),
+                        _ => {
+                            return Err(EngineError::new(
+                                SqlState::UndefinedObject,
+                                format!(
+                                    "data type {} has no default operator class for access method gist",
+                                    ty.canonical_name()
+                                ),
+                            ));
+                        }
+                    }
+                }
                 if !ty.is_range() {
                     if is_gist_scalar_type(ty) {
                         // supported scalar `=` opclass — ok
@@ -1158,13 +1203,7 @@ impl Engine {
                 } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {
                     // A composite or enum column (composite.md §3, enum.md §1); no typmod.
                     if def.type_mod.is_some() {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            format!(
-                                "a type modifier is not supported for type {}",
-                                def.type_name
-                            ),
-                        ));
+                        return Err(user_type_typmod_err(&ut, &def.type_name));
                     }
                     (ut, None, None)
                 } else {
@@ -1358,7 +1397,7 @@ impl Engine {
                     Some(d) => (None, self.build_domain_default(&ty, &def.name, d)?, None),
                     None => (None, None, None),
                 }
-            } else if ty.is_composite() || ty.is_enum() {
+            } else if ty.is_composite() || ty.is_enum() || ty.is_host() {
                 // An enum column's DEFAULT is likewise always an expression default (enum.md §4).
                 // A composite column's DEFAULT is always an EXPRESSION default (composite.md §12) —
                 // a `ROW(…)`, a record_in string, a same-typed expression — validated against the
@@ -1656,6 +1695,7 @@ impl Engine {
                 | ResolvedType::Composite(_)
                 | ResolvedType::Array(_)
                 | ResolvedType::Enum(_)
+                | ResolvedType::Host(_)
                 | ResolvedType::Range(_) => {
                     return Err(type_error("argument of CHECK must be boolean")
                         .with_position(def.expr.location().0));
@@ -2106,7 +2146,11 @@ impl Engine {
             for c in &table.columns {
                 // An enum type lives in the main catalog too (enum.md §1), as does a domain
                 // (domain.md §1).
-                if c.ty.is_composite() || c.ty.enum_ref().is_some() || c.domain.is_some() {
+                if c.ty.is_composite()
+                    || c.ty.enum_ref().is_some()
+                    || c.domain.is_some()
+                    || c.ty.has_host()
+                {
                     return Err(EngineError::new(
                         SqlState::FeatureNotSupported,
                         "a composite-typed column on an attached-database table is not supported yet",
@@ -2361,6 +2405,7 @@ impl Engine {
                 format!("table does not exist: {}", at.name),
             ));
         };
+        alter_host_gate(&self.read_snap(), original_ref, &at)?;
         let original = original_ref.clone();
         let old_key = original.name.to_string();
         let mut table = original.clone();
@@ -4156,7 +4201,10 @@ impl Engine {
                                 let mut default_meter = self.session.new_meter();
                                 let converted = node.eval(&[default], &env, &mut default_meter)?;
                                 prep_cost += default_meter.accrued;
-                                if target.ty.is_enum() || target.domain.is_some() {
+                                if target.ty.is_enum()
+                                    || target.ty.is_host()
+                                    || target.domain.is_some()
+                                {
                                     // An enum or domain column keeps no constant default: the
                                     // converted value becomes the expression default of its literal
                                     // (enum.md §4, domain.md §7), and NULL no default at all.
@@ -5082,7 +5130,7 @@ impl Engine {
             return Ok(None);
         }
         match ty {
-            Type::Composite(_) | Type::Enum(_) => {
+            Type::Composite(_) | Type::Enum(_) | Type::Host(_) => {
                 Ok(Some(self.build_container_default(ty, name, def)?))
             }
             Type::Scalar(sty) => {
@@ -5146,7 +5194,7 @@ impl Engine {
             if is_bare_null_default(def) {
                 return Ok((None, None));
             }
-            if col.ty.is_composite() || col.ty.is_enum() {
+            if col.ty.is_composite() || col.ty.is_enum() || col.ty.is_host() {
                 return Ok((
                     None,
                     Some(self.build_container_default(&col.ty, &col.name, def)?),
@@ -5284,13 +5332,7 @@ impl Engine {
                 (Type::Scalar(s), tm.decimal, tm.varchar_len)
             } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {
                 if def.type_mod.is_some() {
-                    return Err(EngineError::new(
-                        SqlState::FeatureNotSupported,
-                        format!(
-                            "a type modifier is not supported for type {}",
-                            def.type_name
-                        ),
-                    ));
+                    return Err(user_type_typmod_err(&ut, &def.type_name));
                 }
                 (ut, None, None)
             } else {
@@ -5331,7 +5373,8 @@ impl Engine {
             && (ty.is_composite()
                 || ty.enum_ref().is_some()
                 || erased.is_some()
-                || collation.is_some())
+                || collation.is_some()
+                || ty.has_host())
         {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
@@ -5697,6 +5740,18 @@ impl Engine {
         }
         if loaded {
             return Ok(Err(IndexDeriveSkip::LoadedData));
+        }
+        // A GiST index over a host type whose opclass this environment does not provide: its
+        // entries cannot be derived (host-types.md §9).
+        if def.kind == IndexKind::Gist
+            && def.column_ordinals().unwrap_or_default().iter().any(|&ci| {
+                matches!(
+                    crate::gist::opclass_for(&table.columns[ci].ty),
+                    crate::gist::GistOpclass::Host(g) if !g.usable()
+                )
+            })
+        {
+            return Ok(Err(IndexDeriveSkip::HostType));
         }
         if let Some(e) = other {
             return Err(e);
@@ -6258,6 +6313,8 @@ impl Engine {
         // Refuse building a collated index on a version-skewed table (slice 2d, collation.md §12,
         // XX002): the new B-tree would be pinned inconsistently with the file's other structures.
         self.ensure_collations_writable(&columns)?;
+        // An index on a table with a column of an unavailable host type is XX002 (host-types.md §9).
+        unavailable_host_column(&self.read_snap(), table)?;
         // Resolve the access method (spec/design/gin.md §3): the default / `btree` is the ordered
         // B-tree, `gin` a GIN inverted index; an unknown method is 42704. Resolved here (not in the
         // parser) so the error is the resolve-time undefined_object, after the table-exists check
@@ -6281,6 +6338,33 @@ impl Engine {
         let mut host_deps: Vec<HostFuncDep> = Vec::new();
         let mut timezone_deps = TimeZoneDeps::default();
         for (elem_i, elem) in ci.keys.iter().enumerate() {
+            // A written operator class must name the key's default opclass (host-types.md §7.3);
+            // jed has no other opclass names. An unknown column keeps its 42703 below.
+            if let Some(Some(opclass)) = ci.key_opclasses.get(elem_i) {
+                let ci_col = match elem {
+                    IndexKeyElem::Column(c) => table.column_index(c),
+                    IndexKeyElem::Expr { .. } => None,
+                };
+                let is_expr = matches!(elem, IndexKeyElem::Expr { .. });
+                let default = crate::host_type::opclass_is_default(
+                    kind == IndexKind::Gist,
+                    ci_col.map(|i| &columns[i].ty),
+                    opclass,
+                );
+                if (is_expr || !default) && (is_expr || ci_col.is_some()) {
+                    return Err(EngineError::new(
+                        SqlState::UndefinedObject,
+                        format!(
+                            "operator class \"{opclass}\" does not exist for access method \"{}\"",
+                            match kind {
+                                IndexKind::Gin => "gin",
+                                IndexKind::Gist => "gist",
+                                _ => "btree",
+                            }
+                        ),
+                    ));
+                }
+            }
             // An EXPRESSION key element (spec/design/indexes.md §1/§2): resolve it against the
             // table's columns, validate it is immutable + indexable-typed, and store its canonical
             // text (persisted, format_version 26). Expression keys are B-tree only this slice —
@@ -6552,6 +6636,7 @@ impl Engine {
                 .snap_for_scope(scope)
                 .and_then(|s| s.table(table_key))
                 .expect("a REINDEX target table resolved above");
+            unavailable_host_column(&self.read_snap(), table)?;
             self.ensure_collations_writable(&table.columns)?;
             for name in names {
                 let old = table
@@ -7223,7 +7308,7 @@ impl Engine {
                     format!("type \"{}\" does not exist", at.name),
                 ));
             }
-            Some(Type::Composite(_)) => {
+            Some(Type::Composite(_) | Type::Host(_)) => {
                 return Err(EngineError::new(
                     SqlState::WrongObjectType,
                     format!("\"{}\" is not an enum", at.name),
@@ -7291,7 +7376,18 @@ impl Engine {
                 cascade: dt.cascade,
             });
         }
-        if self.read_snap().user_type(&dt.name).is_none() {
+        let ut = self.read_snap().user_type(&dt.name);
+        if ut.as_ref().is_some_and(Type::is_host) {
+            // A host type belongs to the environment, not the database (host-types.md §2).
+            return Err(EngineError::new(
+                SqlState::DependentObjectsStillExist,
+                format!(
+                    "cannot drop type {} because it is registered by the host",
+                    dt.name
+                ),
+            ));
+        }
+        if ut.is_none() {
             if dt.if_exists {
                 return Ok(Outcome::Statement {
                     cost: 0,

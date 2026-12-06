@@ -348,6 +348,7 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
+        | RExpr::ConstHost(_)
         | RExpr::ConstJson(_)
         | RExpr::ConstJsonb(_)
         | RExpr::ConstJsonPath(_)
@@ -563,7 +564,8 @@ pub(crate) fn arg_family(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
-        | ResolvedType::Enum(_) => None,
+        | ResolvedType::Enum(_)
+        | ResolvedType::Host(_) => None,
     }
 }
 
@@ -950,6 +952,7 @@ pub(crate) fn resolved_to_scalar(t: &ResolvedType) -> Option<ScalarType> {
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
         | ResolvedType::Enum(_)
+        | ResolvedType::Host(_)
         | ResolvedType::Json
         | ResolvedType::Jsonb
         | ResolvedType::JsonPath
@@ -1167,6 +1170,7 @@ pub(crate) fn coerce_compatible_arg(
             inner: Box::new(r),
             to_elem: Some(ColType::Scalar(target)),
             typmod: None,
+            host: None,
         }
     }
 }
@@ -1205,7 +1209,8 @@ pub(crate) fn elem_scalar_hint(t: &ResolvedType) -> Option<ScalarType> {
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
-        | ResolvedType::Enum(_) => None,
+        | ResolvedType::Enum(_)
+        | ResolvedType::Host(_) => None,
     }
 }
 

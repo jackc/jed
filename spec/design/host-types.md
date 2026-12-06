@@ -136,7 +136,7 @@ A host value is the pair (type, body). In the host API:
 | Use | Allowed |
 |---|---|
 | table column, `NOT NULL`, `DEFAULT`, `CHECK`, generated column (stored or virtual; a host type is not a user-defined type for the virtual-column rule) | yes |
-| `PRIMARY KEY`, `UNIQUE`, an ordered B-tree index, `FOREIGN KEY` between equal types | yes — keys are the `bytea` key of the body |
+| `PRIMARY KEY`, `UNIQUE`, an ordered B-tree index, `FOREIGN KEY` between equal types | yes — keys are the `bytea` key of the body. A foreign key between two different host types, or a host type and `bytea`, is `42804` (PostgreSQL accepts `inet` referencing `cidr` through `cidr`'s binary coercion; host types have none) |
 | expression or partial index over a host-typed expression | yes, as for any keyable type |
 | `USING gist` index | yes when the type registers a GiST opclass (§7); otherwise `42704` |
 | `USING gin` (over `host[]`) | `0A000` (follow-on) |
@@ -422,6 +422,8 @@ matches) — necessary for all five operators, so it is sound; the recheck makes
 - `GIN` over a host-type array; a host GIN opclass.
 - `EXCLUDE` with a host operator; the commuted `q SYMBOL col` and join-sibling GiST bounds.
 - Built-in opclass names in `CREATE INDEX`.
+- PK and B-tree key bounds over a host-typed key (as over an enum or composite key, the bound
+  detectors take only scalar keys today, so `k = c` full-scans; the body already is the key).
 - A declared per-type cost for input/output; the §9 cost-admission gate for host types.
 - Separate storage and semantic versions, so a semantic bump invalidates indexes but not values.
 - Prefix host operators (PostgreSQL's `~inet`).

@@ -99,6 +99,8 @@ export function valueBytes(v: Value | undefined): number {
       return MEMORY_VALUE + utf8Length(v.text);
     case "bytea":
       return MEMORY_VALUE + v.bytes.length;
+    case "host":
+      return MEMORY_VALUE + v.body.length;
     case "enum":
       // An enum counts its label's UTF-8 length, the text it renders (memory.md §3).
       return MEMORY_VALUE + utf8Length(v.e.label);

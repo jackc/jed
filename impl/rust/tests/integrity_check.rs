@@ -382,6 +382,11 @@ fn clean_goldens_check_clean() {
         if name.starts_with("malformed_") {
             continue;
         }
+        // host_inet_table needs the inet extension; fileformat_golden's host_inet_golden_read
+        // checks it clean under that environment.
+        if name == "host_inet_table.jed" {
+            continue;
+        }
         let image = std::fs::read(dir.join(name)).unwrap();
         let credential = name
             .starts_with("encrypted_")

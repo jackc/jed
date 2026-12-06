@@ -322,6 +322,12 @@ pub(crate) fn store_value(
             "cannot store an enum value in {} column {col_name}",
             col_ty.canonical_name()
         ))),
+        // A host value assigns only through a registered assignment cast, applied at resolve.
+        Value::Host(h) => Err(type_error(format!(
+            "cannot store a {} value in {} column {col_name}",
+            h.type_name(),
+            col_ty.canonical_name()
+        ))),
         // A json value stores into a json column verbatim. json → jsonb remains explicit-only.
         Value::Json(s) => {
             if col_ty.is_json() {
@@ -377,6 +383,31 @@ pub(crate) fn coerce_for_store(
         ColType::Array(elem) => store_array(v, elem, tm, not_null, col_name, iz),
         ColType::Range(elem) => store_range(v, elem, not_null, col_name, iz),
         ColType::Enum(t) => store_enum(v, t, not_null, col_name),
+        ColType::Host(e) => store_host(v, e, not_null, col_name),
+    }
+}
+
+/// Coerce a value into a host-type column (spec/design/host-types.md §3): NULL honours NOT NULL
+/// (23502); a host value of the column's type is taken (22000 for another host type); a text value
+/// — a bound parameter — is read by the type's input (22P02); any other value is 42804. An
+/// unavailable type is XX002 (§9).
+pub(crate) fn store_host(v: Value, e: &HostEntry, not_null: bool, col_name: &str) -> Result<Value> {
+    if e.unavailable.is_some() {
+        return Err(e.unavailable_err());
+    }
+    match v {
+        Value::Null => {
+            if not_null {
+                return Err(EngineError::not_null_violation(col_name));
+            }
+            Ok(Value::Null)
+        }
+        Value::Host(_) => crate::host_type::bind_host(v, e),
+        Value::Text(s) => crate::host_type::parse_host(e, &s),
+        _ => Err(type_error(format!(
+            "cannot store a value of another type in {} column {col_name}",
+            e.name
+        ))),
     }
 }
 
@@ -751,26 +782,28 @@ pub(crate) fn materialize_insert_value(
     iz: &InputZone,
 ) -> Result<Value> {
     match ty {
-        ColType::Scalar(_) | ColType::FixedDecimal { .. } => match (ty.scalar(), iv) {
-            (s, InsertValue::Lit(lit, _)) => literal_to_value_for(lit, s),
-            (_, InsertValue::Param(nn)) => Ok(bound[(*nn as usize) - 1].clone()),
-            (s, InsertValue::Row(_)) => Err(type_error(format!(
-                "cannot assign a record value to a {} field",
-                s.canonical_name()
-            ))),
-            (s, InsertValue::Array(_)) => Err(type_error(format!(
-                "cannot assign an array value to a {} field",
-                s.canonical_name()
-            ))),
-            (_, InsertValue::Default) => Err(EngineError::new(
-                SqlState::SyntaxError,
-                "DEFAULT is not allowed inside ROW(...)",
-            )),
-            // Only a top-level slot is a general expression; the caller evaluates it.
-            (_, InsertValue::Expr(_)) => {
-                unreachable!("a VALUES expression slot is evaluated by the caller")
+        ColType::Scalar(_) | ColType::FixedDecimal { .. } | ColType::Host(_) => {
+            match (ty.scalar(), iv) {
+                (s, InsertValue::Lit(lit, _)) => literal_to_value_for(lit, s),
+                (_, InsertValue::Param(nn)) => Ok(bound[(*nn as usize) - 1].clone()),
+                (s, InsertValue::Row(_)) => Err(type_error(format!(
+                    "cannot assign a record value to a {} field",
+                    s.canonical_name()
+                ))),
+                (s, InsertValue::Array(_)) => Err(type_error(format!(
+                    "cannot assign an array value to a {} field",
+                    s.canonical_name()
+                ))),
+                (_, InsertValue::Default) => Err(EngineError::new(
+                    SqlState::SyntaxError,
+                    "DEFAULT is not allowed inside ROW(...)",
+                )),
+                // Only a top-level slot is a general expression; the caller evaluates it.
+                (_, InsertValue::Expr(_)) => {
+                    unreachable!("a VALUES expression slot is evaluated by the caller")
+                }
             }
-        },
+        }
         ColType::Composite { name, fields } => match iv {
             InsertValue::Row(field_ivs) => {
                 if field_ivs.len() != fields.len() {
@@ -1088,6 +1121,7 @@ pub(crate) fn coerce_array_element_text(
         }
         ColType::Composite { name, fields } => coerce_record_text(tok, name, fields, iz),
         ColType::Enum(t) => Ok(Value::Enum(t.parse(tok)?)),
+        ColType::Host(e) => crate::host_type::parse_host(e, tok),
         ColType::Array(inner) => coerce_string_to_array(tok, inner, iz),
         // A range element token is unreachable: array-of-range is not a storable jed type (R2),
         // so an array element ColType is never a range.
@@ -1134,6 +1168,7 @@ pub(crate) fn coerce_record_text(
                     fields: f2,
                 } => coerce_record_text(&s, n2, f2, iz)?,
                 ColType::Enum(t) => Value::Enum(t.parse(&s)?),
+                ColType::Host(e) => crate::host_type::parse_host(e, &s)?,
                 ColType::Array(inner) => cast_array_typmod(
                     coerce_string_to_array(&s, inner, iz)?,
                     Typmod::of_col_field(f),
@@ -1172,6 +1207,7 @@ pub(crate) fn rexpr_const_to_value(node: &RExpr) -> Result<Value> {
         RExpr::ConstBytea(b) => Value::Bytea(b.clone()),
         RExpr::ConstUuid(u) => Value::Uuid(*u),
         RExpr::ConstEnum(e) => Value::Enum(std::sync::Arc::clone(e)),
+        RExpr::ConstHost(v) => v.clone(),
         RExpr::ConstTimestamp(m) => Value::Timestamp(*m),
         RExpr::ConstTimestamptz(m) => Value::Timestamptz(*m),
         RExpr::ConstDate(d) => Value::Date(*d),

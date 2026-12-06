@@ -8,6 +8,7 @@
     ".": "./src/async/node.ts",
     "./browser": "./src/browser/async.ts",
     "./browser/worker": "./src/browser/worker-runtime.ts",
+    "./hostext/inet": "./src/hostext/inet.ts",
     "./internal": "./src/lib.ts"
   },
   "scripts": {

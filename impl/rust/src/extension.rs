@@ -31,6 +31,7 @@
 // IS enforced: a host function's declared static weight is charged per call (cost.md §6 design (a)).
 
 use crate::error::{EngineError, Result, SqlState};
+use crate::host_type::{DeclaredType, HostTypeRegistry, SigType};
 use crate::types::ScalarType;
 use crate::value::Value;
 
@@ -69,11 +70,15 @@ pub type HostBatchKernel = Box<dyn Fn(&[Vec<Value>], &mut Vec<Value>) -> Result<
 pub struct HostFunction {
     /// The exact function name (host-API names are verbatim — grammar.md §3).
     pub(crate) name: String,
-    /// The exact scalar argument signature; overload resolution matches resolved arg types by
-    /// equality against this (§4.2).
-    pub(crate) arg_types: Vec<ScalarType>,
-    /// The declared scalar result type. The engine checks the kernel's returned value against it.
-    pub(crate) result: ScalarType,
+    /// The declared argument types as the host wrote them (a scalar, or a type name — a host type's
+    /// included, host-types.md §2), resolved into `arg_types` at registration.
+    declared_args: Vec<DeclaredType>,
+    declared_result: DeclaredType,
+    /// The exact argument signature; overload resolution matches resolved arg types by equality
+    /// against this (§4.2). Filled at registration.
+    pub(crate) arg_types: Vec<SigType>,
+    /// The declared result type. The engine checks the kernel's returned value against it.
+    pub(crate) result: SigType,
     pub(crate) volatility: Volatility,
     pub(crate) cross_core: bool,
     /// The declared static cost weight (cost.md §6 design (a)), charged once per call. Non-negative.
@@ -107,37 +112,47 @@ impl HostFunction {
     /// cross-core-deterministic, unit cost. Refine with [`volatility`](Self::volatility) /
     /// [`cross_core`](Self::cross_core) / [`cost`](Self::cost). A batch evaluation calls it once per
     /// row (§4.2.1); use [`batched`](Self::batched) to take a whole column per call instead.
-    pub fn new(
+    ///
+    /// An argument or result type is a [`ScalarType`] or a type name ([`DeclaredType`]) — a host
+    /// type's name once that type is registered (spec/design/host-types.md §2).
+    pub fn new<A: Into<DeclaredType>>(
         name: impl Into<String>,
-        arg_types: Vec<ScalarType>,
-        result: ScalarType,
+        arg_types: Vec<A>,
+        result: impl Into<DeclaredType>,
         kernel: HostKernel,
     ) -> Self {
-        HostFunction::with_kernel(name, arg_types, result, Kernel::Row(kernel))
+        HostFunction::with_kernel(name, arg_types, result.into(), Kernel::Row(kernel))
     }
 
     /// A host scalar function with a **batch** kernel (extensibility.md §4.2.1) — one call per
     /// column of rows rather than per row, which amortizes a per-call boundary (an FFI upcall in a
     /// wrapped core). Same safe defaults as [`new`](Self::new).
-    pub fn batched(
+    pub fn batched<A: Into<DeclaredType>>(
         name: impl Into<String>,
-        arg_types: Vec<ScalarType>,
-        result: ScalarType,
+        arg_types: Vec<A>,
+        result: impl Into<DeclaredType>,
         kernel: HostBatchKernel,
     ) -> Self {
-        HostFunction::with_kernel(name, arg_types, result, Kernel::Batch(kernel))
+        HostFunction::with_kernel(name, arg_types, result.into(), Kernel::Batch(kernel))
     }
 
-    fn with_kernel(
+    fn with_kernel<A: Into<DeclaredType>>(
         name: impl Into<String>,
-        arg_types: Vec<ScalarType>,
-        result: ScalarType,
+        arg_types: Vec<A>,
+        result: DeclaredType,
         kernel: Kernel,
     ) -> Self {
+        let declared_args: Vec<DeclaredType> = arg_types.into_iter().map(Into::into).collect();
+        let scalar = |d: &DeclaredType| match d {
+            DeclaredType::Scalar(s) => SigType::Scalar(*s),
+            DeclaredType::Named(_) => SigType::Scalar(ScalarType::Text),
+        };
         HostFunction {
             name: name.into().to_string(),
-            arg_types,
-            result,
+            arg_types: declared_args.iter().map(scalar).collect(),
+            result: scalar(&result),
+            declared_args,
+            declared_result: result,
             volatility: Volatility::Volatile,
             cross_core: false,
             cost: 1,
@@ -296,11 +311,13 @@ impl HostFunction {
     /// for an `f64` one. Integer widths share one value form, so integer widening needs nothing.
     /// The kernel only ever sees values of its declared types.
     fn coerce_arg(&self, i: usize, v: Value) -> Value {
-        match (self.arg_types[i], v) {
-            (ScalarType::Decimal, Value::Int(n)) => {
+        match (&self.arg_types[i], v) {
+            (SigType::Scalar(ScalarType::Decimal), Value::Int(n)) => {
                 Value::Decimal(crate::decimal::Decimal::from_i64(n))
             }
-            (ScalarType::Float64, Value::Float32(f)) => Value::Float64(f64::from(f)),
+            (SigType::Scalar(ScalarType::Float64), Value::Float32(f)) => {
+                Value::Float64(f64::from(f))
+            }
             (_, v) => v,
         }
     }
@@ -310,14 +327,18 @@ impl HostFunction {
         args.iter()
             .enumerate()
             .any(|(i, col)| match self.arg_types[i] {
-                ScalarType::Decimal => col.iter().any(|v| matches!(v, Value::Int(_))),
-                ScalarType::Float64 => col.iter().any(|v| matches!(v, Value::Float32(_))),
+                SigType::Scalar(ScalarType::Decimal) => {
+                    col.iter().any(|v| matches!(v, Value::Int(_)))
+                }
+                SigType::Scalar(ScalarType::Float64) => {
+                    col.iter().any(|v| matches!(v, Value::Float32(_)))
+                }
                 _ => false,
             })
     }
 
-    /// Whether this function's signature matches `arg_tys` exactly (arity + per-position scalar type).
-    fn signature_matches(&self, arg_tys: &[ScalarType]) -> bool {
+    /// Whether this function's signature matches `arg_tys` exactly (arity + per-position type).
+    pub(crate) fn signature_matches(&self, arg_tys: &[SigType]) -> bool {
         self.arg_types.len() == arg_tys.len()
             && std::iter::zip(&self.arg_types, arg_tys).all(|(a, b)| a == b)
     }
@@ -331,6 +352,8 @@ impl HostFunction {
 #[derive(Clone, Default)]
 pub(crate) struct ExtensionRegistry {
     functions: Vec<std::sync::Arc<HostFunction>>,
+    /// The host types, casts and operators (spec/design/host-types.md).
+    pub(crate) hosts: HostTypeRegistry,
 }
 
 impl ExtensionRegistry {
@@ -338,13 +361,39 @@ impl ExtensionRegistry {
     /// with an **identical `(name, arg_types)` signature** (`42723` — signature-level, not
     /// name-level: a host may overload a name across argument types, §4.2). A signature that shadows a
     /// built-in is accepted but never reached at resolve (built-ins win, §4.2).
-    pub(crate) fn register_function(&mut self, f: HostFunction) -> Result<()> {
+    pub(crate) fn register_function(&mut self, mut f: HostFunction) -> Result<()> {
         if f.cost < 0 {
             return Err(EngineError::new(
                 SqlState::InvalidParameterValue,
                 format!("host function {}: cost must be non-negative", f.name),
             ));
         }
+        // Resolve the declared type names (a host type must be registered first, host-types.md §2).
+        let mut arg_types = Vec::with_capacity(f.declared_args.len());
+        for d in &f.declared_args {
+            arg_types.push(self.hosts.declared(d).map_err(|_| {
+                EngineError::new(
+                    SqlState::UndefinedObject,
+                    format!(
+                        "host function {}: unknown argument type {}",
+                        f.name,
+                        declared_name(d)
+                    ),
+                )
+            })?);
+        }
+        let result = self.hosts.declared(&f.declared_result).map_err(|_| {
+            EngineError::new(
+                SqlState::UndefinedObject,
+                format!(
+                    "host function {}: unknown result type {}",
+                    f.name,
+                    declared_name(&f.declared_result)
+                ),
+            )
+        })?;
+        f.arg_types = arg_types;
+        f.result = result;
         if self
             .functions
             .iter()
@@ -371,7 +420,7 @@ impl ExtensionRegistry {
     /// Resolve `(name, arg_types)` to a host-function **id** (a stable index into this frozen
     /// set) by exact scalar signature. `None` ⇒ no host overload (the caller falls through to
     /// `42883`).
-    pub(crate) fn resolve(&self, name: &str, arg_tys: &[ScalarType]) -> Option<usize> {
+    pub(crate) fn resolve(&self, name: &str, arg_tys: &[SigType]) -> Option<usize> {
         self.functions
             .iter()
             .position(|f| f.name == name && f.signature_matches(arg_tys))
@@ -416,7 +465,17 @@ impl std::fmt::Debug for ExtensionRegistry {
 /// wrong-typed value into jed's strict type system (defense of jed's own invariants — the host owns
 /// its consequences, CLAUDE.md §13, but jed's codecs/comparators must never see a type violation).
 /// `NULL` is always valid (a strict function may still return NULL for non-null args).
-pub(crate) fn value_matches_result(v: &Value, ty: ScalarType) -> bool {
+pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
+    let ty = match sig {
+        SigType::Host(h) => {
+            return match v {
+                Value::Null => true,
+                Value::Host(hv) => hv.type_name() == h.name,
+                _ => false,
+            };
+        }
+        SigType::Scalar(s) => *s,
+    };
     match v {
         Value::Null => true,
         Value::Int(_) => matches!(
@@ -444,6 +503,184 @@ pub(crate) fn value_matches_result(v: &Value, ty: ScalarType) -> bool {
         | Value::Array(_)
         | Value::Range(_)
         | Value::Enum(_)
+        | Value::Host(_)
         | Value::Unfetched(_) => false,
+    }
+}
+
+/// A declared type's name, for a registration message.
+fn declared_name(d: &DeclaredType) -> String {
+    match d {
+        DeclaredType::Scalar(s) => s.canonical_name().to_string(),
+        DeclaredType::Named(n) => n.clone(),
+    }
+}
+
+impl ExtensionRegistry {
+    /// Register a cast (spec/design/host-types.md §5.2): `42704` for an unknown type, `0A000` when
+    /// neither type is a host type, `42P17` when they are the same, `42883` when no function of
+    /// exactly that signature is registered, and `42710` when the cast is already registered.
+    pub(crate) fn register_cast(
+        &mut self,
+        source: &str,
+        target: &str,
+        function: &str,
+        context: crate::host_type::CastContext,
+    ) -> Result<()> {
+        let src = self.hosts.sig_type(source)?;
+        let dst = self.hosts.sig_type(target)?;
+        if !src.is_host() && !dst.is_host() {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "a cast between two built-in types cannot be registered",
+            ));
+        }
+        if src == dst {
+            return Err(EngineError::new(
+                SqlState::InvalidObjectDefinition,
+                "source data type and target data type are the same",
+            ));
+        }
+        let Some(func) = self.functions.iter().position(|f| {
+            f.name == function && f.signature_matches(std::slice::from_ref(&src)) && f.result == dst
+        }) else {
+            return Err(EngineError::new(
+                SqlState::UndefinedFunction,
+                format!(
+                    "function {function}({}) returning {} does not exist",
+                    src.canonical_name(),
+                    dst.canonical_name()
+                ),
+            ));
+        };
+        if self.hosts.cast(&src, &dst).is_some() {
+            return Err(EngineError::new(
+                SqlState::DuplicateObject,
+                format!(
+                    "cast from type {} to type {} already exists",
+                    src.canonical_name(),
+                    dst.canonical_name()
+                ),
+            ));
+        }
+        self.hosts.casts.push(crate::host_type::HostCastEntry {
+            source: src,
+            target: dst,
+            func,
+            context,
+        });
+        Ok(())
+    }
+
+    /// Register a host operator (spec/design/extensibility.md §4.2.2): `42601` for a symbol jed does
+    /// not lex, `0A000` for one that cannot be overloaded, `42704` for an unknown type, `42883` when
+    /// no function of exactly that signature is registered, and `42723` when the operator is already
+    /// registered or a built-in operator already accepts the operand types.
+    pub(crate) fn register_operator(
+        &mut self,
+        symbol: &str,
+        function: &str,
+        left: &str,
+        right: &str,
+    ) -> Result<()> {
+        if !crate::host_type::lexed_binary_symbol(symbol) {
+            return Err(EngineError::new(
+                SqlState::SyntaxError,
+                format!("\"{symbol}\" is not an operator"),
+            ));
+        }
+        if !crate::host_type::overloadable_symbol(symbol) {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!("operator {symbol} cannot be overloaded"),
+            ));
+        }
+        let l = self.hosts.sig_type(left)?;
+        let r = self.hosts.sig_type(right)?;
+        let sig = [l.clone(), r.clone()];
+        let Some(func) = self
+            .functions
+            .iter()
+            .position(|f| f.name == function && f.signature_matches(&sig))
+        else {
+            return Err(EngineError::new(
+                SqlState::UndefinedFunction,
+                format!(
+                    "function {function}({}, {}) does not exist",
+                    l.canonical_name(),
+                    r.canonical_name()
+                ),
+            ));
+        };
+        let exists = || {
+            EngineError::new(
+                SqlState::DuplicateFunction,
+                format!(
+                    "operator {symbol}({}, {}) already exists",
+                    l.canonical_name(),
+                    r.canonical_name()
+                ),
+            )
+        };
+        if self
+            .hosts
+            .operators
+            .iter()
+            .any(|o| o.symbol == symbol && o.left == l && o.right == r)
+        {
+            return Err(exists());
+        }
+        if crate::executor::builtin_operator_accepts(symbol, &l, &r) {
+            return Err(exists());
+        }
+        self.hosts
+            .operators
+            .push(crate::host_type::HostOperatorEntry {
+                symbol: symbol.to_string(),
+                left: l,
+                right: r,
+                func,
+            });
+        Ok(())
+    }
+
+    /// Check a host kernel's returned value against the declared result (the checked-result rule,
+    /// extensibility.md §4.2; a host value of another type, or any non-host value for a host result,
+    /// is `22000`), and bind a host result to the registered type (host-types.md §3).
+    pub(crate) fn checked_result(&self, hf: &HostFunction, out: Value) -> Result<Value> {
+        if !value_matches_result(&out, &hf.result) {
+            return Err(EngineError::new(
+                SqlState::DataException,
+                format!(
+                    "host function returned a value not matching its declared result type {}",
+                    match &hf.result {
+                        SigType::Scalar(s) => format!("{s:?}"),
+                        SigType::Host(h) => h.name.clone(),
+                    }
+                ),
+            ));
+        }
+        if let (Value::Host(_), SigType::Host(h)) = (&out, &hf.result)
+            && let Some(e) = self.hosts.host_type(&h.name)
+        {
+            return crate::host_type::bind_host(out, e);
+        }
+        Ok(out)
+    }
+
+    /// The registered entry of a host signature type (a placeholder when not registered).
+    pub(crate) fn sig_entry(&self, t: &SigType) -> Option<crate::host_type::HostEntry> {
+        match t {
+            SigType::Host(h) => Some(match self.hosts.host_type(&h.name) {
+                Some(e) => e.clone(),
+                None => crate::host_type::HostTypeEntry::placeholder(
+                    &h.name,
+                    &h.component_id,
+                    h.version,
+                    "it is not registered",
+                ),
+            }),
+            SigType::Scalar(_) => None,
+        }
     }
 }

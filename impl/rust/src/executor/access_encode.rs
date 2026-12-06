@@ -52,6 +52,8 @@ pub(crate) struct GistComp {
     /// can encode the equality constant to its order-preserving key bytes. `None` for `range_ops`,
     /// whose `&&`/`@>` query is a range constant the resident R-tree compares directly.
     pub(crate) scalar_type: Option<ScalarType>,
+    /// The opclass and operator symbol of a host component (strategy `Host`, host-types.md §7.2).
+    pub(crate) host: Option<(std::sync::Arc<crate::host_type::HostGistEntry>, String)>,
 }
 
 impl GistBound {
@@ -408,6 +410,10 @@ pub(crate) fn key_body_len(ct: &ColType, collated: bool, body: &[u8], m: u8) -> 
                 .kind
                 .body_len(body, m)
         }
+        // A host body keys as a bytea (host-types.md §8).
+        ColType::Host(_) => KeySlot::for_scalar(ScalarType::Bytea, false)?
+            .kind
+            .body_len(body, m),
         // `0x00` the empty range; else `0x01`, then each bound: an infinite marker (`0x00` lower,
         // `0x02` upper) or `0x01` ‖ the element key ‖ an inclusivity byte.
         ColType::Range(elem) => {
@@ -1241,6 +1247,7 @@ pub(crate) fn estimator_literal(expr: &RExpr) -> bool {
             | RExpr::ConstBytea(_)
             | RExpr::ConstUuid(_)
             | RExpr::ConstEnum(_)
+            | RExpr::ConstHost(_)
             | RExpr::ConstJsonPath(_)
             | RExpr::ConstJson(_)
             | RExpr::ConstJsonb(_)
@@ -2520,6 +2527,7 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
+        | RExpr::ConstHost(_)
         | RExpr::ConstJsonPath(_)
         | RExpr::ConstJson(_)
         | RExpr::ConstJsonb(_)
@@ -2828,6 +2836,7 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
+        | RExpr::ConstHost(_)
         | RExpr::ConstJsonPath(_)
         | RExpr::ConstJson(_)
         | RExpr::ConstJsonb(_)
@@ -4387,6 +4396,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
                                 strategy,
                                 col_global,
                                 scalar_type: None,
+                                host: None,
                             }],
                         })),
                         where_filter,
@@ -4406,6 +4416,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
                             strategy: crate::gist::GistStrategy::Equal,
                             col_global,
                             scalar_type: Some(col_ty.scalar()),
+                            host: None,
                         }],
                     })),
                     where_filter,
@@ -5015,12 +5026,28 @@ pub(crate) fn build_gist_bound_for_index(
         let ci = key.as_column()?;
         let col_global = rel.offset + ci;
         let col_ty = &columns[ci].ty;
-        if col_ty.range_element().is_some() {
+        if let Type::Host(h) = col_ty {
+            // A host opclass: a `col SYMBOL Q` conjunct over one of its operators.
+            let e = h.entry.as_ref()?;
+            if e.unavailable.is_some() {
+                return None;
+            }
+            let g = e.gist.clone()?;
+            let (_, sym) = gist_host_match(Some(filter), col_global, &g)?;
+            let sym = sym.to_string();
+            comps.push(GistComp {
+                strategy: crate::gist::GistStrategy::Host,
+                col_global,
+                scalar_type: None,
+                host: Some((g, sym)),
+            });
+        } else if col_ty.range_element().is_some() {
             let (strategy, _) = gist_match(filter, col_global)?;
             comps.push(GistComp {
                 strategy,
                 col_global,
                 scalar_type: None,
+                host: None,
             });
         } else if is_gist_scalar_type(col_ty) {
             gist_scalar_match(filter, col_global)?;
@@ -5028,6 +5055,7 @@ pub(crate) fn build_gist_bound_for_index(
                 strategy: crate::gist::GistStrategy::Equal,
                 col_global,
                 scalar_type: Some(col_ty.scalar()),
+                host: None,
             });
         } else {
             return None;
@@ -5171,6 +5199,10 @@ where
 /// operands uniformly.
 pub(crate) fn gist_comp_operand<'a>(filter: &'a RExpr, comp: &GistComp) -> Option<&'a RExpr> {
     match comp.strategy {
+        crate::gist::GistStrategy::Host => {
+            let (g, _) = comp.host.as_ref()?;
+            gist_host_match(Some(filter), comp.col_global, g).map(|(q, _)| q)
+        }
         crate::gist::GistStrategy::Equal => {
             gist_scalar_match(filter, comp.col_global).map(|(_, q)| q)
         }
@@ -5412,6 +5444,7 @@ pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: 
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
+        | RExpr::ConstHost(_)
         | RExpr::ConstJsonPath(_)
         | RExpr::ConstJson(_)
         | RExpr::ConstJsonb(_)
@@ -5587,11 +5620,13 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
         ResolvedType::Time => Type::Scalar(ScalarType::Time),
         ResolvedType::Array(elem) => {
             let et = resolved_to_key_type(elem)?;
-            if !is_keyable_scalar(&et) && !et.is_enum() {
+            if !is_keyable_scalar(&et) && !et.is_enum() && !et.is_host() {
                 return None; // a composite-element array is not keyable
             }
             Type::Array(Box::new(et))
         }
+        // A host value keys by its body as a bytea (host-types.md §8).
+        ResolvedType::Host(h) => Type::Host(crate::host_type::HostTypeRef::of_entry(h)),
         // An enum keys by its label's sort key (encoding.md §2.17).
         ResolvedType::Enum(e) => Type::Enum(crate::types::EnumRef {
             name: e.name.clone(),
@@ -5783,12 +5818,35 @@ pub(crate) fn gist_entries(
         .iter()
         .map(|&ci| resident(&row[ci]))
         .collect::<Result<_>>()?;
-    // Pre-encode scalar key bytes so the borrowed `GistLeafComp::Scalar(&[u8])` outlives the build.
+    // Pre-encode scalar key bytes (and host leaf bounds) so the borrowed `GistLeafComp::Scalar(&[u8])`
+    // outlives the build.
     let mut scalar_keys: Vec<Vec<u8>> = Vec::new();
     for (&ci, v) in cols.iter().zip(&vals) {
         let col = &columns[ci];
         if matches!(**v, Value::Null) {
             return Ok(Vec::new()); // any NULL excluded column → row not indexed (NULL rule)
+        }
+        if let Type::Host(h) = &col.ty {
+            // A host opclass: the row body's leaf key (host-types.md §7.1).
+            let Some(g) = h.entry.as_ref().and_then(|e| e.gist.clone()) else {
+                return Err(crate::host_type::missing_gist_err(h));
+            };
+            let body = v
+                .host_body()
+                .expect("a host GiST column holds a host value or NULL");
+            let hb = g.leaf_bound(body);
+            if hb.len() > crate::host_type::MAX_HOST_GIST_BOUND {
+                return Err(EngineError::new(
+                    SqlState::ProgramLimitExceeded,
+                    format!(
+                        "index row size {} exceeds maximum {} for index",
+                        hb.len(),
+                        crate::host_type::MAX_HOST_GIST_BOUND
+                    ),
+                ));
+            }
+            scalar_keys.push(hb);
+            continue;
         }
         if col.ty.range_element().is_none() {
             // scalar `=` opclass: the value's order-preserving KEY bytes (gist.md §6). The column
@@ -5802,6 +5860,11 @@ pub(crate) fn gist_entries(
     let mut next_scalar = 0usize;
     for (&ci, v) in cols.iter().zip(&vals) {
         let col = &columns[ci];
+        if col.ty.is_host() {
+            comps.push(crate::gist::GistLeafComp::Host(&scalar_keys[next_scalar]));
+            next_scalar += 1;
+            continue;
+        }
         match col.ty.range_element() {
             Some(elem) => match &**v {
                 Value::Range(rv) => comps.push(crate::gist::GistLeafComp::Range(elem.scalar(), rv)),
@@ -6304,7 +6367,10 @@ pub(crate) fn encode_key_value(
                 None => encode_terminated(s.as_bytes()),
             }
         }
-        Value::Bytea(b) => encode_terminated(b),
+        // A host body keys as a bytea (host-types.md §8).
+        Value::Bytea(b) | Value::Host(crate::host_type::HostValue { body: b, .. }) => {
+            encode_terminated(b)
+        }
         Value::Decimal(d) => d.encode_key(),
         Value::Interval(iv) => iv.encode_key(),
         Value::Float64(f) => encode_f64_key(*f),
@@ -6391,11 +6457,13 @@ pub(crate) fn encode_typed_key(
         Value::Array(a) => match ty.array_element() {
             Some(Type::Scalar(elem)) => encode_array_key(*elem, a, coll),
             Some(Type::Enum(_)) => encode_enum_array_key(a),
+            Some(Type::Host(_)) => encode_array_key(ScalarType::Bytea, a, coll),
             _ => Err(key_kind_mismatch()),
         },
         Value::Enum(e) if ty.is_enum() => Ok(encode_enum_key(e)),
         _ => match ty {
             Type::Scalar(s) => encode_key_value(*s, value, coll),
+            Type::Host(_) => encode_key_value(ScalarType::Bytea, value, coll),
             _ => Err(key_kind_mismatch()),
         },
     }
@@ -6433,9 +6501,11 @@ pub(crate) fn encode_key_ct(
         (ColType::Array(elem), Value::Array(a)) => match &**elem {
             ColType::Scalar(s) => encode_array_key(*s, a, coll),
             ColType::Enum(_) => encode_enum_array_key(a),
+            ColType::Host(_) => encode_array_key(ScalarType::Bytea, a, coll),
             _ => Err(key_kind_mismatch()),
         },
         (ColType::Enum(_), Value::Enum(e)) => Ok(encode_enum_key(e)),
+        (ColType::Host(_), _) => encode_key_value(ScalarType::Bytea, value, coll),
         (ColType::Scalar(_) | ColType::FixedDecimal { .. }, _) => {
             encode_key_value(ct.scalar(), value, coll)
         }
@@ -6475,7 +6545,7 @@ pub(crate) fn encode_composite_key(fields: &[ColField], vals: &[Value]) -> Resul
 /// itself keyable (§2.15).
 pub(crate) fn is_array_keyable(ty: &Type) -> bool {
     ty.array_element()
-        .is_some_and(|e| is_keyable_scalar(e) || e.is_enum())
+        .is_some_and(|e| is_keyable_scalar(e) || e.is_enum() || e.is_host())
 }
 
 /// Whether `ty` is a key-encodable **scalar** — the element-type gate for [`is_array_keyable`].
@@ -8508,6 +8578,7 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
+        | RExpr::ConstHost(_)
         | RExpr::ConstTimestamp(_)
         | RExpr::ConstTimestamptz(_)
         | RExpr::ConstTime(_)

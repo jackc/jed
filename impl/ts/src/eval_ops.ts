@@ -44,6 +44,7 @@ import {
   rtName,
 } from "./executor.ts";
 import { classifyComparable } from "./kernels.ts";
+import { hostLiteralConst } from "./host_resolve.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { typeCanonicalName } from "./types.ts";
 import { MAX_TIMESTAMP_PRECISION } from "./timestamp.ts";
@@ -824,8 +825,20 @@ export function adaptLiteralsToEnum(
   nodes: RExpr[],
   types: ResolvedType[],
 ): void {
-  const found = types.find((t) => t.kind === "enum");
-  if (found === undefined || found.kind !== "enum") return;
+  const found = types.find((t) => t.kind === "enum" || t.kind === "host");
+  if (found === undefined) return;
+  if (found.kind === "host") {
+    // A host type reads each bare string literal by its input (host-types.md §3).
+    for (let i = 0; i < exprs.length; i++) {
+      const e = exprs[i]!;
+      if (e.kind === "literal" && e.literal.kind === "text") {
+        nodes[i] = hostLiteralConst(found.t, e);
+        types[i] = found;
+      }
+    }
+    return;
+  }
+  if (found.kind !== "enum") return;
   const t = found.t;
   for (let i = 0; i < exprs.length; i++) {
     const e = exprs[i]!;
@@ -1393,6 +1406,8 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
     case "jsonpath":
     // An enum assigns only to a column of its own type (handled at the enum-target site).
     case "enum":
+    // A host value assigns only through a registered assignment cast (host-types.md §5.2).
+    case "host":
       return false;
     case "int":
       return isInteger(colTy) || isDecimal(colTy);

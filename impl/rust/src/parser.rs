@@ -2352,8 +2352,19 @@ impl Parser {
         self.expect(&Token::LParen)?;
         let mut keys = Vec::new();
         let mut key_orders = Vec::new();
+        let mut key_opclasses = Vec::new();
         loop {
             keys.push(self.parse_index_element()?);
+            // An optional operator-class name (PostgreSQL's index_elem opt_qualified_name): any word
+            // other than ASC/DESC/NULLS, positional so non-reserved (host-types.md §7.3).
+            let opclass = match self.peek() {
+                Token::Word(w) if !matches!(w.as_str(), "asc" | "desc" | "nulls") => {
+                    Some(self.expect_identifier()?)
+                }
+                Token::QuotedIdent(_) => Some(self.expect_identifier()?),
+                _ => None,
+            };
+            key_opclasses.push(opclass);
             key_orders.push(self.parse_index_key_order()?);
             match self.advance() {
                 Token::Comma => continue,
@@ -2383,6 +2394,7 @@ impl Parser {
             db,
             predicate,
             key_orders,
+            key_opclasses,
         })
     }
 
@@ -7034,6 +7046,8 @@ impl Parser {
             Token::Overlaps => BinaryOp::Overlaps,
             Token::StrictlyLeft => BinaryOp::StrictlyLeft,
             Token::StrictlyRight => BinaryOp::StrictlyRight,
+            Token::StrictlyLeftEq => BinaryOp::StrictlyLeftEq,
+            Token::StrictlyRightEq => BinaryOp::StrictlyRightEq,
             Token::NotExtendRight => BinaryOp::NotExtendRight,
             Token::NotExtendLeft => BinaryOp::NotExtendLeft,
             Token::Adjacent => BinaryOp::Adjacent,
@@ -8967,6 +8981,8 @@ fn render_token(t: &Token) -> String {
         Token::Overlaps => "&&".into(),
         Token::StrictlyLeft => "<<".into(),
         Token::StrictlyRight => ">>".into(),
+        Token::StrictlyLeftEq => "<<=".into(),
+        Token::StrictlyRightEq => ">>=".into(),
         Token::NotExtendRight => "&<".into(),
         Token::NotExtendLeft => "&>".into(),
         Token::Adjacent => "-|-".into(),

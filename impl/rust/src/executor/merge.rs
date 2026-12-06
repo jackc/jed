@@ -568,7 +568,8 @@ impl Engine {
                             | Type::Array(_)
                             | Type::Composite(_)
                             | Type::Record(_)
-                            | Type::Enum(_) => resolve_container_assign(
+                            | Type::Enum(_)
+                            | Type::Host(_) => resolve_container_assign(
                                 scope,
                                 col,
                                 e,
@@ -767,7 +768,8 @@ impl Engine {
                 | Type::Range(_)
                 | Type::Array(_)
                 | Type::Record(_)
-                | Type::Enum(_) => (
+                | Type::Enum(_)
+                | Type::Host(_) => (
                     ScalarType::Int32, // unused (col_type drives the check)
                     Some(self.read_snap().resolve_col_type(&col.ty)),
                 ),

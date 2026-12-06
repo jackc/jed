@@ -1602,6 +1602,8 @@ pub(crate) fn value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Jsonb(x), Value::Jsonb(y)) => x.cmp(y),
         // An enum sorts by its label's sort key (spec/design/enum.md §3).
         (Value::Enum(x), Value::Enum(y)) => x.sort_key.cmp(&y.sort_key),
+        // A host value orders by its body's bytes (host-types.md §1).
+        (Value::Host(x), Value::Host(y)) => x.body.cmp(&y.body),
         (Value::Null, Value::Null) => Ordering::Equal,
         // Cross-family arms exist only for totality — ORDER BY is over a single typed column,
         // so a mixed pair is unreachable. A fixed family order keeps the comparator total.
@@ -1641,6 +1643,7 @@ pub(crate) fn family_rank(v: &Value) -> u8 {
         Value::Jsonb(_) => 16,
         Value::JsonPath(_) => 17,
         Value::Enum(_) => 18,
+        Value::Host(_) => 21,
         Value::Bpchar(_) => 19,
         Value::Time(_) => 20,
         // Poisoned (large-values.md §14): ORDER BY slots are in the touched set, so a sort

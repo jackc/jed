@@ -84,6 +84,8 @@ function distributionEligible(type: Type): boolean {
     type.kind === "range" ||
     // An enum keys its facts by sort key (statistics.md §4.1, enum.md §6).
     type.kind === "enum" ||
+    // A host type's facts are its bodies' bytea facts (host-types.md §8).
+    type.kind === "host" ||
     (type.scalar !== "json" && type.scalar !== "jsonb" && type.scalar !== "jsonpath")
   );
 }

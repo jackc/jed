@@ -128,6 +128,7 @@ pub(crate) fn value_const(v: &Value) -> Option<RExpr> {
         Value::Jsonb(n) => RExpr::ConstJsonb(Box::new(n.clone())),
         Value::JsonPath(s) => RExpr::ConstJsonPath(s.clone()),
         Value::Enum(e) => RExpr::ConstEnum(std::sync::Arc::clone(e)),
+        Value::Host(_) => RExpr::ConstHost(v.clone()),
         _ => return None,
     })
 }

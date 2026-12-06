@@ -114,6 +114,11 @@ pub enum Value {
     /// from the type's label table. Equality, hashing and ordering use the sort key alone; render
     /// is the label. Only values of one enum type ever meet (the resolver's gate).
     Enum(Arc<crate::enum_type::EnumLabel>),
+    /// A value of a **host type** (spec/design/host-types.md §3): its type and canonical body.
+    /// Equality, hashing and ordering are the body's bytes (§1); it renders through the type's
+    /// output. Build one with [`Value::host`]; read it with [`Value::host_type_name`] and
+    /// [`Value::host_body`].
+    Host(crate::host_type::HostValue),
     /// An **unfetched** large-value reference (spec/design/large-values.md §14): a stored
     /// external/compressed value loaded as its on-disk pointer instead of being materialized.
     /// Internal to the storage/scan layers — the scan layer resolves every column a query
@@ -594,6 +599,8 @@ impl PartialEq for Value {
             (Value::JsonPath(a), Value::JsonPath(b)) => a == b,
             // Enum equality is by sort key (enum.md §3).
             (Value::Enum(a), Value::Enum(b)) => a.sort_key == b.sort_key,
+            // A host value is its body (host-types.md §1).
+            (Value::Host(a), Value::Host(b)) => a.body == b.body,
             (Value::Unfetched(a), Value::Unfetched(b)) => a == b,
             _ => false,
         }
@@ -642,6 +649,7 @@ impl std::hash::Hash for Value {
             Value::Json(s) => s.hash(state),
             Value::JsonPath(s) => s.hash(state),
             Value::Enum(e) => e.sort_key.hash(state),
+            Value::Host(h) => h.body.hash(state),
             // A dedup, grouping, or hash key is always built from resolved values: an evaluated
             // value or a key column the scan resolved (spec/design/large-values.md §16).
             Value::Unfetched(_) => {
@@ -736,7 +744,38 @@ impl ThreeValued {
     }
 }
 
+impl std::fmt::Display for Value {
+    /// The value's text form — [`Value::render`]; a host value's is its type's output
+    /// (spec/design/host-types.md §3).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.render())
+    }
+}
+
 impl Value {
+    /// A value of the host type named `type_name` with the given canonical body, to return from a
+    /// host function or bind as a parameter (spec/design/host-types.md §3). The body is taken as
+    /// canonical: it is not run through the type's input.
+    pub fn host(type_name: &str, body: impl Into<Vec<u8>>) -> Value {
+        crate::host_type::host_value_of(&crate::host_type::name_only_entry(type_name), body.into())
+    }
+
+    /// The type name of a host value (`None` for any other value).
+    pub fn host_type_name(&self) -> Option<&str> {
+        match self {
+            Value::Host(h) => Some(h.type_name()),
+            _ => None,
+        }
+    }
+
+    /// The canonical body of a host value (`None` for any other value).
+    pub fn host_body(&self) -> Option<&[u8]> {
+        match self {
+            Value::Host(h) => Some(h.body()),
+            _ => None,
+        }
+    }
+
     /// Render for conformance output: integers as shortest decimal, booleans as the
     /// canonical `true`/`false`, text verbatim (the `T` tag — no quoting), NULL
     /// (including a NULL/unknown boolean) as the literal `NULL` (spec/design/conformance.md
@@ -794,6 +833,8 @@ impl Value {
             Value::Jsonb(n) => json::jsonb_out(n),
             // An enum renders its label (`enum_out`, enum.md §2).
             Value::Enum(e) => e.label.clone(),
+            // A host value renders through its type's output (host-types.md §3).
+            Value::Host(h) => h.output(),
             Value::Unfetched(_) => panic!("BUG: unfetched large value escaped the storage layer"),
         }
     }
@@ -909,6 +950,7 @@ impl Value {
             (Value::Interval(a), Value::Interval(b)) => bool3(a == b),
             // Enums compare by sort key (enum.md §3).
             (Value::Enum(a), Value::Enum(b)) => bool3(a.sort_key == b.sort_key),
+            (Value::Host(a), Value::Host(b)) => bool3(a.body == b.body),
             // Composite `=` is element-wise 3VL (PG row comparison, spec/design/composite.md §5):
             // FALSE if any field is FALSE; else UNKNOWN if any field is UNKNOWN; else TRUE. So a
             // FALSE field dominates a NULL field. Arity matches (the resolver only compares two
@@ -976,6 +1018,7 @@ impl Value {
             (Value::Time(a), Value::Time(b)) => bool3(a < b),
             (Value::Interval(a), Value::Interval(b)) => bool3(a < b),
             (Value::Enum(a), Value::Enum(b)) => bool3(a.sort_key < b.sort_key),
+            (Value::Host(a), Value::Host(b)) => bool3(a.body < b.body),
             // Composite `<` is lexicographic with PG row-comparison NULL propagation
             // (spec/design/composite.md §5): the first field that is not equal decides via its own
             // `<`; a field whose `=` is UNKNOWN (a NULL operand) makes the whole comparison UNKNOWN;
@@ -1029,6 +1072,7 @@ impl Value {
             (Value::Time(a), Value::Time(b)) => bool3(a > b),
             (Value::Interval(a), Value::Interval(b)) => bool3(a > b),
             (Value::Enum(a), Value::Enum(b)) => bool3(a.sort_key > b.sort_key),
+            (Value::Host(a), Value::Host(b)) => bool3(a.body > b.body),
             // Composite `>` — the lexicographic mirror of `<` (spec/design/composite.md §5).
             (Value::Composite(a), Value::Composite(b)) => composite_order3(a, b, true),
             // Array `>` — the total-order mirror of `<` (spec/design/array.md §5).

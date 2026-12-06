@@ -1,5 +1,6 @@
 // Platform-neutral async embedding API. Only the adapters import platform worker APIs.
 import type { Value } from "../value.ts";
+import { hostOutput } from "../host_type.ts";
 import type { JsonNode } from "../json.ts";
 import { toValue, valueToJs, type JsParam, type Row, type RunResult } from "../ergonomic.ts";
 import type { SessionOptions, TxStatus } from "../snapshot.ts";
@@ -652,6 +653,8 @@ function renderedChars(value: Value, limit: number): number {
       return checked(value.text.length);
     case "enum":
       return checked(value.e.label.length);
+    case "host":
+      return checked(hostOutput(value).length);
     case "bytea":
       return checked(2 + value.bytes.length * 2);
     case "uuid":

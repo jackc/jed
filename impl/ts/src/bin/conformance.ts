@@ -20,6 +20,8 @@ import { Decimal } from "../decimal.ts";
 import { runAsync, type Steps } from "../execution.ts";
 import type { PageTransform } from "../pager.ts";
 import { OwnerActor } from "./conformance_service.ts";
+import type { EnvironmentBuilder } from "../environment.ts";
+import { registerInet } from "../hostext/inet.ts";
 import { DEFAULT_WORK_MEM } from "../spill.ts";
 import { resolveZone } from "../timezone.ts";
 import {
@@ -136,21 +138,44 @@ function tzBundlePath(): string {
 // sources, plus jed's pinned production Unicode bundle when the file loads a collation or opens a
 // fixture, and the pinned JTZ bundle when it loads time-zone data. The harness acts as the HOST
 // (environment.md §3): the data goes into the environment passed at create/open, and the
-// `# load-collation:` / `# load-timezone:` directives then assert the named entry resolves.
+// `# load-collation:` / `# load-timezone:` directives then assert the named entry resolves. A
+// `# load-extension: <name>` directive registers that example host extension (host-types.md §11) on
+// the environment the same way.
 function fileEnvironment(text: string): Environment {
   const b = Environment.builder().randomSource(harnessRandom).clockSource(harnessClock);
   let unicode = false;
   let tz = false;
+  const extensions: string[] = [];
   for (const raw of text.split("\n")) {
     const t = raw.trim();
     if (!t.startsWith("#")) continue;
     if (parseLoadCollationDirective(t) !== null) unicode = true;
     if (parseFixtureDirective(t) !== null && existsSync(unicodeBundlePath())) unicode = true;
     if (parseLoadTimezoneDirective(t) !== null) tz = true;
+    const ext = parseLoadExtensionDirective(t);
+    if (ext !== null) extensions.push(ext);
   }
   if (unicode) b.loadUnicodeData(readFileSync(unicodeBundlePath()));
   if (tz) b.loadTimeZoneData(readFileSync(tzBundlePath()));
+  for (const name of extensions) {
+    const register = HOST_EXTENSIONS.get(name);
+    if (register === undefined) throw new Error(`load-extension: unknown extension "${name}"`);
+    register(b);
+  }
   return b.build();
+}
+
+// The example host extensions a corpus file can load (host-types.md §11).
+const HOST_EXTENSIONS = new Map<string, (b: EnvironmentBuilder) => unknown>([
+  ["inet", registerInet],
+]);
+
+// parseLoadExtensionDirective parses a `# load-extension: <name>` line. Returns the name, or null if
+// not this directive.
+function parseLoadExtensionDirective(line: string): string | null {
+  const rest = line.replace(/^#/, "").trim();
+  if (!rest.startsWith("load-extension:")) return null;
+  return rest.slice("load-extension:".length).trim();
 }
 
 function repoRoot(): string {
@@ -1038,6 +1063,12 @@ async function runFile(text: string, disk: boolean): Promise<void> {
         // `# load-timezone: [<zone>]` is an ACTION: the file's environment carries jed's pinned JTZ
         // bundle (fileEnvironment); optionally assert a zone resolves before the records that use AT
         // TIME ZONE (timezones.md §11).
+        // `# load-extension: <name>` is declared per file: fileEnvironment registered the extension
+        // before the database opened, so at its own position it is a no-op.
+        if (parseLoadExtensionDirective(line) !== null) {
+          c.i++;
+          continue;
+        }
         const ltz = parseLoadTimezoneDirective(line);
         if (ltz !== null) {
           loadTimezone(env, ltz);

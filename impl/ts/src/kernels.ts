@@ -39,9 +39,12 @@ import { assignableTo, exprLocation } from "./eval_ops.ts";
 import { foldConstants } from "./fold.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { emptyRangeValue, parseByteaHex, parseRecordTokens, parseUuid } from "./value.ts";
-import { canonicalName, minOf, rank, typeCanonicalName } from "./types.ts";
+import { canonicalName, minOf, rank, typeCanonicalName, typeHostEntry } from "./types.ts";
+import { parseHost } from "./host_type.ts";
+import { hostAssignCast, hostLiteralConst } from "./host_resolve.ts";
 import { radixDigitValue } from "./lexer.ts";
 import type { ColType, Column, CompositeField, CompositeType } from "./catalog.ts";
+import { hostColType } from "./catalog.ts";
 import { resolvedRangeElementScalar } from "./scope.ts";
 import { elementScalar, finalizeRange, parseRangeText, rangeForElement } from "./range.ts";
 import type { RangeDesc } from "./ranges_gen.ts";
@@ -222,6 +225,14 @@ function adaptStringLiteralToContainer(
     const e = atPosition(loc, () => t.parse(text));
     return { node: { kind: "constEnum", value: e }, type: other };
   }
+  // A host type reads the literal by its input (host-types.md §3).
+  if (other.kind === "host") {
+    const h = other.t;
+    return {
+      node: { kind: "constHost", value: atPosition(loc, () => parseHost(h, text)) },
+      type: other,
+    };
+  }
   return null;
 }
 
@@ -245,6 +256,9 @@ export function containerParamType(scope: Scope, rt: ResolvedType): ColType | nu
     // An enum parameter takes a text value read by enum_in (spec/design/enum.md §2).
     case "enum":
       return { kind: "enum", t: rt.t };
+    // A host parameter takes a host value or a text value read by the input (host-types.md §3).
+    case "host":
+      return hostColType(rt.t);
     default:
       return null;
   }
@@ -255,7 +269,9 @@ export function containerParamType(scope: Scope, rt: ResolvedType): ColType | nu
 export function arrayParamElem(scope: Scope, t: ResolvedType): ColType | null {
   const s = ctxOf(t);
   if (s !== null) return { kind: "scalar", scalar: s };
-  return t.kind === "composite" || t.kind === "enum" ? containerParamType(scope, t) : null;
+  return t.kind === "composite" || t.kind === "enum" || t.kind === "host"
+    ? containerParamType(scope, t)
+    : null;
 }
 
 export function resolveOperandPair(
@@ -319,6 +335,16 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   // is 42883.
   if (lt.kind === "jsonpath" || rt.kind === "jsonpath") {
     throw engineError("undefined_function", "operator does not exist: jsonpath is not comparable");
+  }
+  // A host type compares only with its own type (an implicit cast reconciles two host types before
+  // this check, host-types.md §5.2) or a bare NULL.
+  if (lt.kind === "host" || rt.kind === "host") {
+    if (lt.kind === "host" && rt.kind === "host" && lt.t.name === rt.t.name) return;
+    if (lt.kind === "null" || rt.kind === "null") return;
+    throw engineError(
+      "undefined_function",
+      `operator does not exist: ${rtName(lt)} = ${rtName(rt)}`,
+    );
   }
   // An enum compares only with a value of its own enum type (or a bare NULL), by sort key. Another
   // enum type or any typed non-enum operand is 42883 — PostgreSQL's "operator does not exist: mood =
@@ -762,6 +788,8 @@ export function resolveContainerAssignTy(
       params.noteInputZone(iz);
       return node;
     }
+    // A host column reads the literal by the type's input (host-types.md §3).
+    if (colType.kind === "host" && colRT.kind === "host") return hostLiteralConst(colRT.t, e);
     // An enum column reads the literal by enum_in (spec/design/enum.md §2).
     if (colType.kind === "enum") {
       const et = scope.catalog.enumType(colType.name);
@@ -804,6 +832,11 @@ export function resolveContainerAssignTy(
   // addr" (composite.md §12).
   if (colType.kind === "composite" && type.kind === "composite" && type.name === null) {
     throw positionedAt(recordCastError(colType.name, ""), exprLocation(e));
+  }
+  if (colRT.kind === "host" && !resolvedTypeEqual(type, colRT)) {
+    // A registered assignment or implicit cast converts the value (host-types.md §5.2).
+    const cast = hostAssignCast(scope, node, type, colRT);
+    if (cast !== null) return cast;
   }
   // Ranges/arrays are assignable only over equal element types (resolvedTypeEqual compares the
   // element recursively), matching the comparison rule (ranges.md §6 / array.md §5).
@@ -1035,6 +1068,11 @@ export function coerceStringToComposite(
       if (et === undefined) throw new Error("an enum field's type resolved at CREATE TYPE / load");
       nodes.push({ kind: "constEnum", value: et.parse(tok) });
       fieldTypes.push({ name: f.name, type: { kind: "enum", t: et } });
+    } else if (f.type.kind === "host") {
+      // A host-typed field reads its token by the type's input (host-types.md §3).
+      const he = typeHostEntry(f.type);
+      nodes.push({ kind: "constHost", value: parseHost(he, tok) });
+      fieldTypes.push({ name: f.name, type: { kind: "host", t: he } });
     } else {
       const { node, type } = coerceStringLiteral(
         tok,
@@ -1372,6 +1410,7 @@ export function requireNumericOperand(t: ResolvedType): void {
     t.kind === "range" ||
     t.kind === "composite" ||
     t.kind === "array" ||
+    t.kind === "host" ||
     // float is a strict island — it never mixes with int/decimal arithmetic (the both-float case
     // is handled before this; reaching here with a float means a cross-family int/decimal ⊕ float
     // pair → 42804, float.md §6).
@@ -1510,7 +1549,8 @@ export function requireBool(t: ResolvedType, msg: string): void {
     t.kind === "json" ||
     t.kind === "jsonb" ||
     t.kind === "jsonpath" ||
-    t.kind === "range"
+    t.kind === "range" ||
+    t.kind === "host"
   ) {
     throw typeError(msg);
   }

@@ -31,11 +31,13 @@
 use crate::catalog::ColType;
 use crate::error::{EngineError, Result};
 use crate::format::{DecodeMode, encode_range_body, read_range_body};
+use crate::host_type::HostGistEntry;
 use crate::range::{range_contains, range_overlaps, range_total_cmp, range_union};
 use crate::sqlstate::SqlState;
 use crate::types::{ScalarType, Type};
 use crate::value::{RangeVal, Value};
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 /// Maximum entries per GiST node (gist.md §4.1). A pinned cross-core constant: inserting an
 /// (N+1)-th entry triggers a median `picksplit`. Small enough that a few rows exercise a
@@ -59,6 +61,9 @@ pub enum GistStrategy {
     Contains,
     /// `col = q` — scalar equality (the scalar `=` opclass, gist.md §6).
     Equal,
+    /// A host opclass's operator (host-types.md §7): the query carries the symbol, and descent and
+    /// the leaf both ask the opclass's `consistent`; the scan's residual filter rechecks.
+    Host,
 }
 
 /// The operator class of one indexed column — the only type-specific part of a GiST index
@@ -66,12 +71,15 @@ pub enum GistStrategy {
 /// `Scalar` is the `=` opclass over a fixed-width keyable scalar column (whose bound is opaque key
 /// bytes the executor produces, so the variant carries no type — the tree never encodes a value,
 /// only compares bytes). A multi-column index threads one opclass per column.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum GistOpclass {
     /// `range_ops` — the component bound is the range value codec over this element subtype.
     Range(ScalarType),
     /// scalar `=` — the component bound is `[min, max]` over the order-preserving key encoding.
     Scalar,
+    /// A host type's opclass (host-types.md §7): the component bound is `u16 len ‖ bytes`, the
+    /// opaque bytes its leaf key / union produce.
+    Host(Arc<HostGistEntry>),
 }
 
 /// One column's bounding key. `range_ops` carries the exact range (leaf) / covering union
@@ -83,6 +91,7 @@ pub enum GistOpclass {
 enum GistBoundKey {
     Range(RangeVal),
     Scalar { min: Vec<u8>, max: Vec<u8> },
+    Host(Arc<HostGistEntry>, Vec<u8>),
 }
 
 /// One column's search operand: a range constant for `&&`/`@>`, or a scalar equality constant's
@@ -95,6 +104,11 @@ pub enum GistQuery {
     /// multi-column read bound uses it for a `col @> 'empty'` component (TRUE for every non-NULL
     /// range, gist.md §5.2), whose overlap descent would wrongly prune.
     Any,
+    /// A host opclass query `col symbol q` (strategy `Host`).
+    Host {
+        symbol: String,
+        query: Value,
+    },
 }
 
 /// One column's leaf-bound input, the executor → tree hand-off when building a row's leaf key
@@ -104,12 +118,20 @@ pub enum GistQuery {
 pub enum GistLeafComp<'a> {
     Range(ScalarType, &'a RangeVal),
     Scalar(&'a [u8]),
+    /// A host opclass's leaf bound (its `leaf_key` of the row body).
+    Host(&'a [u8]),
 }
 
 /// The opclass for a GiST index column of type `ty` (gist.md §5/§6): `range_ops` for a range
 /// column, the scalar `=` opclass otherwise. The CREATE INDEX / EXCLUDE gate guarantees a supported
 /// column type, so a non-range column here is a fixed-width keyable scalar.
 pub fn opclass_for(ty: &Type) -> GistOpclass {
+    if let Type::Host(h) = ty {
+        // An unavailable host type keeps its bound codec (u16 len ‖ bytes) through a placeholder
+        // opclass with no routines (host-types.md §9).
+        let g = h.entry.as_ref().and_then(|e| e.gist.clone());
+        return GistOpclass::Host(g.unwrap_or_else(crate::host_type::missing_host_gist));
+    }
     match ty.range_element() {
         Some(elem) => GistOpclass::Range(elem.scalar()),
         None => GistOpclass::Scalar,
@@ -134,6 +156,7 @@ impl GistOpclass {
                 out.extend_from_slice(max);
                 out
             }
+            (GistOpclass::Host(_), GistBoundKey::Host(_, hb)) => host_comp_bytes(hb),
             _ => panic!("BUG: gist opclass / bound-key kind mismatch"),
         }
     }
@@ -155,8 +178,21 @@ impl GistOpclass {
                 let max = rd_bytes(buf, pos, xlen)?;
                 Ok(GistBoundKey::Scalar { min, max })
             }
+            GistOpclass::Host(g) => {
+                let n = rd_u16(buf, pos)? as usize;
+                let hb = rd_bytes(buf, pos, n)?;
+                Ok(GistBoundKey::Host(g.clone(), hb))
+            }
         }
     }
+}
+
+/// A host component bound's bytes: `u16 len ‖ bytes` (host-types.md §7.1).
+fn host_comp_bytes(hb: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + hb.len());
+    out.extend_from_slice(&(hb.len() as u16).to_be_bytes());
+    out.extend_from_slice(hb);
+    out
 }
 
 /// Serialize a whole tuple bound (one component per opclass) — the components concatenated in
@@ -289,6 +325,7 @@ fn comp_total_cmp(a: &GistBoundKey, b: &GistBoundKey) -> Ordering {
         (GistBoundKey::Scalar { min: a0, max: a1 }, GistBoundKey::Scalar { min: b0, max: b1 }) => {
             a0.cmp(b0).then_with(|| a1.cmp(b1))
         }
+        (GistBoundKey::Host(_, x), GistBoundKey::Host(_, y)) => x.cmp(y),
         _ => panic!("BUG: gist bound-key kind mismatch"),
     }
 }
@@ -316,6 +353,9 @@ fn comp_union(a: &GistBoundKey, b: &GistBoundKey) -> GistBoundKey {
                 min: a0.min(b0).clone(),
                 max: a1.max(b1).clone(),
             }
+        }
+        (GistBoundKey::Host(g, x), GistBoundKey::Host(_, y)) => {
+            GistBoundKey::Host(g.clone(), g.union_bounds(x, y))
         }
         _ => panic!("BUG: gist bound-key kind mismatch"),
     }
@@ -459,6 +499,9 @@ fn descend_comp(union: &GistBoundKey, query: &GistQuery, strat: GistStrategy) ->
         (GistBoundKey::Scalar { min, max }, GistQuery::Scalar(q), GistStrategy::Equal) => {
             min.as_slice() <= q.as_slice() && q.as_slice() <= max.as_slice()
         }
+        (GistBoundKey::Host(g, u), GistQuery::Host { symbol, query }, GistStrategy::Host) => {
+            g.consistent(u, symbol, query)
+        }
         _ => panic!("BUG: gist strategy / bound-key / query kind mismatch"),
     }
 }
@@ -486,6 +529,10 @@ fn leaf_match_comp(bound: &GistBoundKey, query: &GistQuery, strat: GistStrategy)
         // A leaf's scalar component is the degenerate `[v, v]`, so equality is `min == query key`.
         (GistBoundKey::Scalar { min, .. }, GistQuery::Scalar(q), GistStrategy::Equal) => {
             min.as_slice() == q.as_slice()
+        }
+        // A leaf bound may be lossy: `consistent` admits, the scan's residual filter rechecks.
+        (GistBoundKey::Host(g, b), GistQuery::Host { symbol, query }, GistStrategy::Host) => {
+            g.consistent(b, symbol, query)
         }
         _ => panic!("BUG: gist strategy / bound-key / query kind mismatch"),
     }
@@ -557,6 +604,11 @@ impl DecodedBound {
                 GistBoundKey::Scalar { min: a0, max: a1 },
                 GistBoundKey::Scalar { min: b0, max: b1 },
             ) => a0 <= b0 && b1 <= a1,
+            // A host bound covers another when their union is the outer bound itself (an
+            // unavailable opclass, whose routines are unknown, is not checked).
+            (GistBoundKey::Host(g, a), GistBoundKey::Host(_, b)) => {
+                !g.usable() || a.is_empty() || g.union_bounds(a, b) == *a
+            }
             _ => false,
         })
     }
@@ -747,6 +799,7 @@ pub fn leaf_key_multi(comps: &[GistLeafComp], skey: &[u8]) -> Vec<u8> {
                     max: key.to_vec(),
                 }));
             }
+            GistLeafComp::Host(hb) => k.extend_from_slice(&host_comp_bytes(hb)),
         }
     }
     k.extend_from_slice(skey);
@@ -916,7 +969,7 @@ mod tests {
             .filter(|&&(lo, hi, _)| match strat {
                 GistStrategy::Overlaps => range_overlaps(&r(lo, hi), q),
                 GistStrategy::Contains => range_contains(&r(lo, hi), q),
-                GistStrategy::Equal => unreachable!(),
+                GistStrategy::Equal | GistStrategy::Host => unreachable!(),
             })
             .map(|&(_, _, id)| skey(id))
             .collect();

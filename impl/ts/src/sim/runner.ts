@@ -46,6 +46,7 @@ import { ServiceHandoff } from "../pageservice/handoff.ts";
 import { cacheBudget, DEFAULT_CACHE_BYTES, SharedPaging } from "../paging.ts";
 import { persistImpl, setClientCommitPlannedHook, setDurability } from "../persist.ts";
 import { Environment, insecureSeededKeyEntropy } from "../environment.ts";
+import { registerInet } from "../hostext/inet.ts";
 import { type ClockSource, osRandomSource, type RandomSource, SeededRandom } from "../seam.ts";
 import { attachFile, Database, type Session } from "../shared.ts";
 import type { CommitEvent } from "../notify.ts";
@@ -708,6 +709,9 @@ export class SimRunner {
   // and nonces, which the CSPRNG it models never does (encryption.md §3).
   private newEnv(pid: number): Environment {
     const env = Environment.builder().randomSource(this.random).clockSource(this.clockSource);
+    // Every simulated opening registers the inet extension, so a trace generated with the `host_inet`
+    // knob can use inet / cidr columns (simulation-testing.md, host-types.md §11).
+    registerInet(env);
     if (this.encrypted) {
       // Seeded so the cores' images stay byte-identical (encrypted.md §8).
       insecureSeededKeyEntropy(env, decide(this.seed, LANE_KEY_SEED, this.opens, BigInt(pid), 0n));

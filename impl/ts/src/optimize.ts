@@ -271,6 +271,8 @@ function hashJoinColumnType(rels: ScopeRel[], index: number): Type | null {
 function hashJoinKeyableType(type: Type): boolean {
   // An enum join key stays on the nested loop, like a composite (spec/design/enum.md §5).
   if (type.kind === "composite" || type.kind === "record" || type.kind === "enum") return false;
+  // A host join key hashes its body like a bytea (host-types.md §1).
+  if (type.kind === "host") return true;
   if (type.kind === "array" || type.kind === "range") {
     return type.elem.kind === "scalar" && hashJoinKeyableScalar(type.elem.scalar);
   }

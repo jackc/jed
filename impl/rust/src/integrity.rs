@@ -1730,6 +1730,7 @@ fn skip_reason(skip: IndexDeriveSkip) -> &'static str {
         IndexDeriveSkip::Unparsable => kinds::SKIP_UNPARSABLE_DEFINITION,
         IndexDeriveSkip::HostFunction => kinds::SKIP_MISSING_HOST_FUNCTION,
         IndexDeriveSkip::LoadedData => kinds::SKIP_MISSING_LOADED_DATA,
+        IndexDeriveSkip::HostType => kinds::SKIP_MISSING_HOST_TYPE,
     }
 }
 
@@ -1897,6 +1898,7 @@ mod tests {
         for reason in [
             kinds::SKIP_UNPARSABLE_DEFINITION,
             kinds::SKIP_MISSING_HOST_FUNCTION,
+            kinds::SKIP_MISSING_HOST_TYPE,
             kinds::SKIP_MISSING_LOADED_DATA,
             kinds::SKIP_TABLE_UNREADABLE,
             kinds::SKIP_INDEX_UNREADABLE,

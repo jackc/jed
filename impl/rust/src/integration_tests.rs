@@ -135,6 +135,8 @@ mod generate_series;
 mod gist_index;
 #[path = "../tests/host_functions.rs"]
 mod host_functions;
+#[path = "../tests/host_types.rs"]
+mod host_types;
 #[path = "../tests/identity.rs"]
 mod identity;
 #[path = "../tests/incremental.rs"]

@@ -964,6 +964,7 @@ pub(crate) fn type_from_resolved(rt: &ResolvedType) -> Result<Type> {
         ResolvedType::Enum(e) => Type::Enum(crate::types::EnumRef {
             name: e.name.clone(),
         }),
+        ResolvedType::Host(h) => Type::Host(crate::host_type::HostTypeRef::of_entry(h)),
     })
 }
 

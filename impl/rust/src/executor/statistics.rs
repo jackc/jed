@@ -162,7 +162,7 @@ pub(crate) fn distribution_eligible(ty: &Type) -> bool {
     match ty {
         Type::Scalar(ScalarType::Json | ScalarType::Jsonb | ScalarType::JsonPath) => false,
         // An enum keys its facts by sort key (statistics.md §4.1, enum.md §6).
-        Type::Scalar(_) | Type::Range(_) | Type::Enum(_) => true,
+        Type::Scalar(_) | Type::Range(_) | Type::Enum(_) | Type::Host(_) => true,
         Type::Composite(_) | Type::Array(_) | Type::Record(_) => false,
     }
 }
@@ -827,6 +827,7 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
         (Type::Range(_), value @ Value::Range(_)) => Some(value),
         // An enum literal probe is the literal's enum value (statistics.md §4.1).
         (Type::Enum(_), value @ Value::Enum(_)) => Some(value),
+        (Type::Host(_), value @ Value::Host(_)) => Some(value),
         _ => None,
     }
 }

@@ -29,14 +29,14 @@ import {
   gistOpclassFor,
   indexEntryKeysColumns,
 } from "./executor.ts";
-import { buildGistFromLeafKeys } from "./gist.ts";
+import { buildGistFromLeafKeys, gistOpsUsable } from "./gist.ts";
 import { versionSkew } from "./collation.ts";
 import type { Environment } from "./environment.ts";
 import { engineError } from "./errors.ts";
 import type { Entry, Row } from "./storage.ts";
 import { compareTextC } from "./value.ts";
 import { type Cap, plainCap } from "./cap.ts";
-import { compositeRefName, compositeT, enumRefName, enumT, userTypeName } from "./types.ts";
+import { compositeRefName, compositeT, enumRefName, enumT, hostT, userTypeName } from "./types.ts";
 import type { EnumType } from "./enum_type.ts";
 import type { FkDependent } from "./executor.ts";
 import type { DecimalTypmod, Type } from "./types.ts";
@@ -356,10 +356,10 @@ export class Snapshot {
         if (idx.kind !== "gist") continue;
         // One opclass per indexed column (gist.md §7): single for a GX1/GX2 index, one per WITH
         // column for an EXCLUDE backing index.
-        specs.push({
-          nameKey: idx.name,
-          ops: indexColumnOrdinals(idx)!.map((ci) => gistOpclassFor(t.columns[ci]!.type)),
-        });
+        const ops = indexColumnOrdinals(idx)!.map((ci) => gistOpclassFor(t.columns[ci]!.type));
+        // A host opclass whose routines are unknown: no resident tree (host-types.md §9).
+        if (!gistOpsUsable(ops)) continue;
+        specs.push({ nameKey: idx.name, ops });
       }
     }
     const live = new Set(specs.map((s) => s.nameKey));
@@ -541,6 +541,9 @@ export class Snapshot {
   // userType is the user-defined type (composite or enum) named `name` (exact), as a catalog Type —
   // the shared type namespace (composite.md §1, enum.md §1) — or null.
   userType(name: string): Type | null {
+    // A registered host type is found before the database's own types (host-types.md §2).
+    const he = this.environment.hostFunctions()?.hostType(name) ?? null;
+    if (he !== null) return hostT(he);
     const ct = this.types.get(name);
     if (ct !== undefined) return compositeT(ct.name);
     const et = this.enums.get(name);

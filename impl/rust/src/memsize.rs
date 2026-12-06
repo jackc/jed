@@ -19,6 +19,7 @@ pub(crate) fn value_bytes(v: &Value) -> i64 {
             MEMORY_VALUE + s.len() as i64
         }
         Value::Bytea(b) => MEMORY_VALUE + b.len() as i64,
+        Value::Host(h) => MEMORY_VALUE + h.body.len() as i64,
         // An enum counts its label's UTF-8 length, the text it renders (memory.md §3).
         Value::Enum(e) => MEMORY_VALUE + e.label.len() as i64,
         Value::Decimal(d) => MEMORY_VALUE + MEMORY_DECIMAL_GROUP * d.codec_group_count() as i64,

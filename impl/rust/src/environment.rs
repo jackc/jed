@@ -143,6 +143,71 @@ impl EnvironmentBuilder {
         Ok(self)
     }
 
+    /// Register a host type (spec/design/host-types.md §2), usable from SQL by its name. Fails with
+    /// `42602` for a name that is not a lowercase identifier, `42710` for a built-in type name or a
+    /// host type already registered, and `22023` for an empty component identity. Register a type
+    /// before the functions, casts and operators that name it.
+    pub fn register_type(mut self, t: crate::host_type::HostType) -> Result<Self> {
+        Arc::make_mut(&mut self.contents.functions)
+            .hosts
+            .register_type(t)?;
+        Ok(self)
+    }
+
+    /// Register a cast from `source` to `target` computed by the registered host function `function`
+    /// (taking exactly `source` and returning `target`), applying in `context`
+    /// (spec/design/host-types.md §5.2). At least one of the types must be a host type; a registered
+    /// cast replaces the text input/output cast of the same pair. Fails with `42704` for an unknown
+    /// type, `0A000` when neither type is a host type, `42P17` when they are the same, `42883` when no
+    /// such function is registered, and `42710` when the cast is already registered.
+    pub fn register_cast(
+        mut self,
+        source: &str,
+        target: &str,
+        function: &str,
+        context: crate::host_type::CastContext,
+    ) -> Result<Self> {
+        Arc::make_mut(&mut self.contents.functions)
+            .register_cast(source, target, function, context)?;
+        Ok(self)
+    }
+
+    /// Bind the binary operator `symbol`, for operands of types `left` and `right`, to the registered
+    /// host function `function` taking exactly `(left, right)` (spec/design/extensibility.md §4.2.2).
+    /// Built-in operators always resolve first: a host operator serves only operand types no built-in
+    /// operator accepts. Fails with `42601` for a symbol jed does not lex, `0A000` for a symbol that
+    /// cannot be overloaded (a comparison or regular-expression operator), `42704` for an unknown
+    /// type, `42883` when no such function is registered, and `42723` when the operator is already
+    /// registered or a built-in operator already accepts the operand types.
+    pub fn register_operator(
+        mut self,
+        symbol: &str,
+        function: &str,
+        left: &str,
+        right: &str,
+    ) -> Result<Self> {
+        Arc::make_mut(&mut self.contents.functions)
+            .register_operator(symbol, function, left, right)?;
+        Ok(self)
+    }
+
+    /// Give the registered host type `type_name` a GiST operator class — its default one for
+    /// `USING gist` (spec/design/host-types.md §7). Each listed operator must already be registered
+    /// with [`register_operator`](Self::register_operator), with `type_name` on the left. Fails with
+    /// `42704` for an unknown type, `42710` when the type already has an opclass, `42602` for an empty
+    /// name, `22023` for a missing `union` or `consistent`, and `42883` for an operator that is not
+    /// registered.
+    pub fn register_gist_opclass(
+        mut self,
+        type_name: &str,
+        op: crate::host_type::HostGistOpclass,
+    ) -> Result<Self> {
+        Arc::make_mut(&mut self.contents.functions)
+            .hosts
+            .register_gist_opclass(type_name, op)?;
+        Ok(self)
+    }
+
     /// Use `source` for the uuid generators' randomness (spec/design/entropy.md §6). Replaces the
     /// current one; the default is [`os_random_source`](crate::os_random_source).
     pub fn random_source(mut self, source: Arc<dyn RandomSource>) -> Self {

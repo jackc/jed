@@ -140,6 +140,7 @@ impl RExpr {
             RExpr::ConstBytea(b) => Ok(Value::Bytea(b.clone())),
             RExpr::ConstUuid(u) => Ok(Value::Uuid(*u)),
             RExpr::ConstEnum(e) => Ok(Value::Enum(std::sync::Arc::clone(e))),
+            RExpr::ConstHost(v) => Ok(v.clone()),
             // The enum support functions (spec/design/enum.md §6): one `operator_eval`, over the
             // label table captured at resolve. Arguments are evaluated (left to right) for their
             // bounds only; the first argument's value is otherwise ignored.
@@ -356,6 +357,9 @@ impl RExpr {
                     Value::JsonPath(_) => {
                         unreachable!("resolver rejects a jsonpath cast operand this slice")
                     }
+                    Value::Host(_) => {
+                        unreachable!("a host cast is resolved to a host call or an I/O cast")
+                    }
                     Value::Enum(_) => {
                         unreachable!("an enum cast to a non-text scalar is 42846 at resolve")
                     }
@@ -410,6 +414,7 @@ impl RExpr {
                 inner,
                 to_elem,
                 typmod,
+                host,
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 // A typmod'd target (`…::numeric(5,2)[]`) coerces each converted element under the
@@ -448,6 +453,10 @@ impl RExpr {
                     // target element type, so only the typmod applies (below).
                     Value::Array(a) if typmod.is_some() && array_has_scalar_elems(&a, to_elem) => {
                         Ok(Value::Array(a))
+                    }
+                    // An array cast with a host element on either side (host-types.md §5).
+                    Value::Array(a) if host.is_some() => {
+                        eval_host_array_cast(a, host.as_ref().unwrap(), to_elem, env, m)
                     }
                     // element-wise array → other-element-array: every non-null element through the
                     // scalar element cast to the target element (22003 per element on overflow); the
@@ -535,6 +544,12 @@ impl RExpr {
                     // runtime text → enum parses it (`enum_in`, 22P02 for no such label).
                     (Value::Enum(e), None) => Ok(Value::Text(e.label.clone())),
                     (Value::Text(s), Some(ColType::Enum(t))) => Ok(Value::Enum(t.parse(&s)?)),
+                    // The host I/O casts (host-types.md §5.1): host → text runs the output;
+                    // text → host the input.
+                    (Value::Host(h), None) => Ok(Value::Text(h.output())),
+                    (v, Some(ColType::Host(e))) => {
+                        crate::host_type::parse_host(e, crate::value::string_view(&v))
+                    }
                     _ => unreachable!(
                         "a CompositeCast operand is text or composite (resolver-gated)"
                     ),
@@ -617,6 +632,7 @@ impl RExpr {
                         unreachable!("resolver rejects a json unary minus")
                     }
                     Value::Enum(_) => unreachable!("resolver rejects an enum unary minus"),
+                    Value::Host(_) => unreachable!("resolver rejects a host unary minus"),
                     Value::Unfetched(_) => {
                         panic!("BUG: unfetched large value escaped the storage layer")
                     }
@@ -2155,9 +2171,7 @@ impl RExpr {
                 }
                 Ok(coerce_case(a, *coerce_decimal))
             }),
-            RExpr::HostFunc {
-                id, args, result, ..
-            } => outline(|| {
+            RExpr::HostFunc { id, args, .. } => outline(|| {
                 // A host-defined scalar function (spec/design/extensibility.md §4.2 / §5.1): the
                 // injection seam. The kernel is reached BY ID through the frozen registry — the path
                 // a compiled `match` on the closed `ScalarFunc` enum cannot offer a host.
@@ -2193,20 +2207,13 @@ impl RExpr {
                 // §13 — the host owns its consequences, but a wrong-typed value must never reach
                 // jed's codecs / comparators): the returned value must be NULL or match the declared
                 // scalar result type.
-                if !crate::extension::value_matches_result(&out, *result) {
-                    return Err(EngineError::new(
-                        SqlState::DataException,
-                        format!(
-                            "host function returned a value not matching its declared result type {result:?}"
-                        ),
-                    ));
-                }
+                let out = env.exec.session.env.functions().checked_result(hf, out)?;
                 // An integer must also fit the declared width: `Value::Int` is one i64 carrier for
                 // i16/i32/i64, so a kernel declared `-> i32` returning 2^40 matches the type above
                 // yet would leak an out-of-range i32 into comparisons / casts / key encodings. Trap
                 // 22003 here, on this row, exactly as a built-in's result-boundary check does.
-                if let Value::Int(x) = out
-                    && !result.in_range(x)
+                if let (Value::Int(x), SigType::Scalar(result)) = (&out, &hf.result)
+                    && !result.in_range(*x)
                 {
                     return Err(overflow(*result));
                 }
@@ -4059,4 +4066,53 @@ fn array_has_scalar_elems(a: &ArrayVal, to_elem: &Option<ColType>) -> bool {
         Value::Interval(_) => s.is_interval(),
         _ => false,
     })
+}
+
+/// An element-wise array cast with a host element on either side (host-types.md §5): each present
+/// element through the registered cast function, the target type's input (text elements), or the
+/// source type's output (to text). A NULL element stays NULL; the shape is kept.
+fn eval_host_array_cast(
+    a: ArrayVal,
+    mode: &crate::executor::rexpr::HostElemCast,
+    to_elem: &Option<ColType>,
+    env: &EvalEnv,
+    m: &mut Meter,
+) -> Result<Value> {
+    use crate::executor::rexpr::HostElemCast;
+    let reg = env.exec.session.env.functions();
+    let mut elements = Vec::with_capacity(a.elements.len());
+    for el in a.elements {
+        if matches!(el, Value::Null) {
+            elements.push(el);
+            continue;
+        }
+        elements.push(match mode {
+            HostElemCast::Call(id) => {
+                let hf = reg.function(*id);
+                m.charge(hf.cost);
+                m.checkpoint()?;
+                let r = hf.call_one(vec![el])?;
+                reg.checked_result(hf, r)?
+            }
+            HostElemCast::Input => {
+                let Some(ColType::Host(e)) = to_elem else {
+                    unreachable!("a host input element cast has a host target element")
+                };
+                let text = match &el {
+                    Value::Text(s) | Value::Bpchar(s) => s.as_str(),
+                    _ => "",
+                };
+                crate::host_type::parse_host(e, text)?
+            }
+            HostElemCast::Output => match &el {
+                Value::Host(h) => Value::Text(h.output()),
+                _ => el,
+            },
+        });
+    }
+    Ok(Value::Array(ArrayVal {
+        dims: a.dims,
+        lbounds: a.lbounds,
+        elements,
+    }))
 }

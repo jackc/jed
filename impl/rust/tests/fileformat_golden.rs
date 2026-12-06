@@ -3423,3 +3423,143 @@ fn array_element_typmod_corruption_is_rejected() {
     // The unpatched fixture loads, so each rejection is the patch's doing.
     assert!(Database::from_image(&patched_array_typmod_image(n, n), golden_env()).is_ok());
 }
+
+/// host_inet_table.jed's page size: its IPv6 values make rows wider than a 256-byte page admits.
+const HOST_INET_GOLDEN_PAGE_SIZE: u32 = 1024;
+
+/// The statements that build host_inet_table.jed. Must match spec/fileformat/verify.rb's
+/// HOST_INET_TABLE.
+const HOST_INET_GOLDEN_SQL: &[&str] = &[
+    "CREATE TYPE endpoint AS (addr inet, port i32)",
+    "CREATE DOMAIN subnet AS cidr",
+    "CREATE TABLE t (id i32 PRIMARY KEY, a inet NOT NULL, n subnet, tags inet[], e endpoint)",
+    "INSERT INTO t VALUES (1, '192.168.1.5/24', '192.168.1.0/24', '{10.0.0.1,::1}', ROW('10.1.2.3', 80)), \
+     (2, '10.1.2.3', '10.0.0.0/8', NULL, NULL), \
+     (3, '::1', '::/0', '{}', ROW('2001:db8::1', 443)), \
+     (4, '2001:db8::5/64', NULL, '{NULL}', NULL), \
+     (5, '10.9.8.7/16', '10.9.0.0/16', NULL, NULL), \
+     (6, '172.16.0.1/12', '172.16.0.0/12', NULL, NULL)",
+    "CREATE INDEX t_a ON t USING gist (a inet_ops)",
+    "CREATE INDEX t_masklen ON t (masklen(a))",
+    "CREATE TABLE k (n cidr PRIMARY KEY)",
+    "INSERT INTO k VALUES ('10.0.0.0/8'), ('10.1.0.0/16'), ('::/0')",
+];
+
+/// An environment with the inet example extension registered.
+fn inet_env() -> jed::Environment {
+    jed::hostext::inet::register(jed::Environment::builder())
+        .expect("register inet")
+        .build()
+}
+
+/// host_inet_table.jed (format v67, spec/design/host-types.md §8), built with the inet example
+/// extension: inet/cidr columns, a domain over cidr, an inet[] column, a composite with an inet
+/// field, a GiST index over inet (six rows, so a split and an interior union), an expression index
+/// whose host function takes inet (a host-typed dependency), and a cidr PRIMARY KEY. Mirrors
+/// impl/go/host_inet_golden_test.go.
+fn host_inet_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: inet_env(),
+        page_size: HOST_INET_GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    for sql in HOST_INET_GOLDEN_SQL {
+        run(&mut db, sql);
+    }
+    db
+}
+
+/// The Rust core writes host_inet_table.jed byte-identically.
+#[test]
+fn host_inet_golden_write() {
+    let image = host_inet_table_db()
+        .to_image(HOST_INET_GOLDEN_PAGE_SIZE, 1)
+        .unwrap();
+    let want = fixture("host_inet_table.jed");
+    assert!(
+        image == want,
+        "host_inet_table.jed: Rust's image differs from the golden ({} vs {} bytes)",
+        image.len(),
+        want.len()
+    );
+}
+
+/// The golden opens with the extension, reads back its rows through both indexes, and checks clean
+/// at every level (its GiST and expression indexes included, nothing skipped).
+#[test]
+fn host_inet_golden_read() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("host_inet_golden_{}.jed", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, fixture("host_inet_table.jed")).unwrap();
+    let db = Database::open_with_options(
+        &path,
+        jed::OpenOptions {
+            environment: inet_env(),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("open: {}", e.message));
+    let mut s = db.session(SessionOptions::default());
+    for (sql, want) in [
+        (
+            "SELECT id, a, n, tags, e FROM t ORDER BY id",
+            "1|192.168.1.5/24|192.168.1.0/24|{10.0.0.1,::1}|(10.1.2.3,80); 2|10.1.2.3|10.0.0.0/8|NULL|NULL; 3|::1|::/0|{}|(2001:db8::1,443); 4|2001:db8::5/64|NULL|{NULL}|NULL; 5|10.9.8.7/16|10.9.0.0/16|NULL|NULL; 6|172.16.0.1/12|172.16.0.0/12|NULL|NULL",
+        ),
+        (
+            "SELECT id FROM t WHERE a << '10.0.0.0/8' ORDER BY id",
+            "2; 5",
+        ),
+        ("SELECT id FROM t WHERE masklen(a) = 128 ORDER BY id", "3"),
+        (
+            "SELECT n FROM k ORDER BY n",
+            "10.0.0.0/8; 10.1.0.0/16; ::/0",
+        ),
+    ] {
+        let rows = match s
+            .query_outcome(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        {
+            jed::Outcome::Query { rows, .. } => rows,
+            jed::Outcome::Statement { .. } => panic!("{sql}: expected rows"),
+        };
+        let got = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|v| match v {
+                        Value::Null => "NULL".to_string(),
+                        v => v.render(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(got, want, "{sql}");
+    }
+    for level in [jed::IntegrityLevel::Quick, jed::IntegrityLevel::Full] {
+        let report = db
+            .integrity_check(
+                "main",
+                &jed::IntegrityCheckOptions {
+                    level,
+                    max_findings: 0,
+                    constraints: level == jed::IntegrityLevel::Full,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            report.ok() && report.skipped.is_empty(),
+            "{level:?}: {:#?} skipped {:#?}",
+            report.findings,
+            report.skipped
+        );
+    }
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}

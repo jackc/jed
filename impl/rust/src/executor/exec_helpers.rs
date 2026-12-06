@@ -992,6 +992,7 @@ pub(crate) fn value_to_rexpr(v: &Value) -> RExpr {
         Value::JsonPath(s) => RExpr::ConstJsonPath(s.clone()),
         Value::Jsonb(n) => RExpr::ConstJsonb(Box::new(n.clone())),
         Value::Enum(e) => RExpr::ConstEnum(std::sync::Arc::clone(e)),
+        Value::Host(_) => RExpr::ConstHost(v.clone()),
         // Poisoned (large-values.md §14): a folded subquery's projections are resolved values.
         Value::Unfetched(_) => panic!("BUG: unfetched large value escaped the storage layer"),
     }
@@ -1234,6 +1235,7 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
+        | RExpr::ConstHost(_)
         | RExpr::ConstJsonPath(_)
         | RExpr::ConstJson(_)
         | RExpr::ConstJsonb(_)
@@ -1445,6 +1447,7 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
+        | RExpr::ConstHost(_)
         | RExpr::ConstJsonPath(_)
         | RExpr::ConstJson(_)
         | RExpr::ConstJsonb(_)

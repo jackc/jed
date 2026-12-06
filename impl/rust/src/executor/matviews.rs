@@ -64,6 +64,10 @@ impl Engine {
                 format!("cannot change materialized view \"{name}\""),
             ));
         }
+        // A write to a table with a column of an unavailable host type is XX002 (host-types.md §9).
+        if let Some(t) = self.read_snap().table(name) {
+            return unavailable_host_column(&self.read_snap(), t);
+        }
         Ok(())
     }
 

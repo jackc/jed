@@ -14,6 +14,7 @@ import { StateCharge } from "./cost.ts";
 import { Decimal } from "./decimal.ts";
 import { jsonbIn, jsonbOut } from "./json.ts";
 import { rowBytes } from "./memsize.ts";
+import { type HostTypeEntry, hostValueOf } from "./host_type.ts";
 import type { Row } from "./storage.ts";
 import {
   type Value,
@@ -557,6 +558,13 @@ function writeValue(w: ByteWriter, v: Value): void {
       w.u8(22);
       w.bytesField(new TextEncoder().encode(v.text));
       break;
+    case "host":
+      // A host value — tag 26: its type's interned id (process-local, as a spill file is) then its
+      // body (host-types.md §3).
+      w.u8(26);
+      w.u32(spillHostId(v));
+      w.bytesField(v.body);
+      break;
     case "enum":
       // An enum — tag 23: the label then its sort key. Read back as a fresh entry, which compares
       // and renders as the shared one does (spec/design/enum.md §3).
@@ -636,6 +644,13 @@ function readValue(r: SpillByteReader): Value {
       return { kind: "bpchar", text: SPILL_UTF8.decode(r.bytes(readU32(r))) };
     case 22:
       return { kind: "jsonpath", text: SPILL_UTF8.decode(r.bytes(readU32(r))) };
+    case 26: {
+      const t = SPILL_HOST_TYPES[readU32(r)]!;
+      const body = r.bytes(readU32(r)).slice();
+      return t.entry !== undefined
+        ? hostValueOf(t.entry, body)
+        : { kind: "host", type: t.name, body };
+    }
     case 23: {
       const label = SPILL_UTF8.decode(r.bytes(readU32(r)));
       const sortKey = r.bytes(readU32(r)).slice();
@@ -799,4 +814,20 @@ export function decodeSpillRow(bytes: Uint8Array): Row {
     close: () => {},
   };
   return readRow(reader);
+}
+
+// The host types a spill has written, interned process-locally (a spill file never outlives the
+// process): a value's tag-26 id indexes SPILL_HOST_TYPES.
+const SPILL_HOST_TYPES: { name: string; entry: HostTypeEntry | undefined }[] = [];
+const SPILL_HOST_IDS = new Map<HostTypeEntry | string, number>();
+
+function spillHostId(v: Value & { kind: "host" }): number {
+  const k = v.entry ?? v.type;
+  let id = SPILL_HOST_IDS.get(k);
+  if (id === undefined) {
+    id = SPILL_HOST_TYPES.length;
+    SPILL_HOST_TYPES.push({ name: v.type, entry: v.entry });
+    SPILL_HOST_IDS.set(k, id);
+  }
+  return id;
 }

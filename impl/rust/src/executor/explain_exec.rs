@@ -741,7 +741,8 @@ impl Engine {
                 | Type::Range(_)
                 | Type::Array(_)
                 | Type::Record(_)
-                | Type::Enum(_) => resolve_container_assign(
+                | Type::Enum(_)
+                | Type::Host(_) => resolve_container_assign(
                     &scope,
                     col,
                     &assignment.value,

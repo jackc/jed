@@ -479,6 +479,18 @@ impl Engine {
             strats.push(comp.strategy);
             match (comp.strategy, qv) {
                 (_, Value::Null) => matches_nothing = true,
+                // A host opclass (host-types.md §7.2): the operator symbol and the query value.
+                (GistStrategy::Host, v @ Value::Host(_)) => {
+                    let (_, symbol) = comp
+                        .host
+                        .as_ref()
+                        .expect("a host GiST bound carries its opclass");
+                    gquery.push(GistQuery::Host {
+                        symbol: symbol.clone(),
+                        query: v,
+                    });
+                }
+                (GistStrategy::Host, _) => matches_nothing = true,
                 // scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
                 (GistStrategy::Equal, v) => {
                     let s = comp
@@ -964,6 +976,8 @@ fn gin_value_fits(ct: &ColType, v: &Value) -> bool {
             .flatten()
             .all(|b| gin_value_fits(e, b)),
         (ColType::Enum(_), Value::Enum(_)) => true,
+        (ColType::Host(h), Value::Host(v)) => v.type_name() == h.name,
+        (ColType::Host(_), _) => false,
         // A composite field is never the top-level fixed-width decimal slot.
         (ColType::FixedDecimal { .. }, v) => matches!(v, Value::Decimal(_)),
         (ColType::Scalar(s), v) => match v {

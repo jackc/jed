@@ -13,6 +13,7 @@ import { withCancellation } from "../src/cancel.ts";
 import { metaChecksum } from "../src/commit_manifest.ts";
 import { crc32Ieee } from "../src/crc32.ts";
 import { pageCrc } from "../src/format.ts";
+import { registerInet } from "../src/hostext/inet.ts";
 import {
   attachMemory,
   createDatabase,
@@ -33,9 +34,10 @@ after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const ENC_KEY = { key: new Uint8Array(32).fill(0x4a) };
 
-// The goldens' environment (fileformat_golden.test.ts): the pinned Unicode and time-zone bundles and
-// the geo_hash host function the host-function goldens call.
-const GOLDEN_ENV = Environment.builder()
+// The goldens' environment (fileformat_golden.test.ts): the pinned Unicode and time-zone bundles,
+// the geo_hash host function the host-function goldens call, and the inet example extension
+// host_inet_table.jed's host types need (host-types.md §11).
+const GOLDEN_ENV = registerInet(Environment.builder())
   .loadUnicodeData(new Uint8Array(readFileSync(specPath("collation/fixtures/unicode.jucd"))))
   .loadTimeZoneData(new Uint8Array(readFileSync(specPath("tz/fixtures/tzdata.jtz"))))
   .registerFunction({

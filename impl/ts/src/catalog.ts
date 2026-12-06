@@ -13,6 +13,7 @@ import {
 } from "./types.ts";
 import { type Value, sqlLiteral } from "./value.ts";
 import type { EnumType } from "./enum_type.ts";
+import { type HostSig, type HostTypeEntry, placeholderEntry } from "./host_type.ts";
 
 // Column is a column definition: name, declared type, nullability, primary-key flag, default.
 // notNull is implied true for a PRIMARY KEY column.
@@ -253,10 +254,11 @@ export type ForeignKey = {
 export type HostFuncDep = {
   // The exact SQL function name — the correlation key to a re-resolved hostFunc node.
   name: string;
-  // The exact scalar argument signature — with `name`, identifies which overload this dependency pins.
-  argTypes: ScalarType[];
-  // The declared scalar result type at CREATE INDEX (recorded for completeness / introspection).
-  result: ScalarType;
+  // The exact argument signature — with `name`, identifies which overload this dependency pins. A
+  // host-type argument is persisted with its type's identity (host-types.md §8).
+  argTypes: HostSig[];
+  // The declared result type at CREATE INDEX (recorded for completeness / introspection).
+  result: HostSig;
   // The host's stable component identity (HostFunction.componentId) at CREATE INDEX. Required for an
   // index-backing function; a reopen whose registry supplies a different componentId for this
   // signature makes the index unusable.
@@ -616,7 +618,17 @@ export type ColType =
   // storage key reproduces (format.md v52 "Elided key columns"): the column's key bytes start at
   // offset keyAt − 1, and a leaf stores no region for it. Set only on a table store's column types
   // (format.ts markKeyColumns); it is a fact about where the value is stored, not part of the type.
-  | { kind: "scalar"; scalar: ScalarType; fixedDec?: FixedDec; keyAt?: number }
+  //
+  // `host`, when set, says this is a HOST type (spec/design/host-types.md §8): `scalar` is "bytea" —
+  // the codec, leaf regions, keys and statistics treat the body as a bytea — and the decode entry
+  // points wrap each body in a host value of this entry.
+  | {
+      kind: "scalar";
+      scalar: ScalarType;
+      fixedDec?: FixedDec;
+      keyAt?: number;
+      host?: HostTypeEntry;
+    }
   // A composite type's resolved fields, in declaration order. `name` is the (original-case) type
   // name, used in store-coercion error messages.
   | { kind: "composite"; name: string; fields: ColField[] }
@@ -633,6 +645,17 @@ export type ColType =
   // its shared label entry through it. Rebuilt for every table that uses the type when
   // `ALTER TYPE … ADD VALUE` changes it.
   | { kind: "enum"; t: EnumType };
+
+// hostColType is a host type's storage type: a bytea for every byte rule (host-types.md §8), with the
+// entry the codec wraps decoded bodies in.
+export function hostColType(e: HostTypeEntry): ColType {
+  return { kind: "scalar", scalar: "bytea", fixedDec: undefined, host: e };
+}
+
+// colTypeHost is the host entry of a host ColType, else null.
+export function colTypeHost(ct: ColType): HostTypeEntry | null {
+  return ct.kind === "scalar" ? (ct.host ?? null) : null;
+}
 
 // EnumMap is the database's enum types by exact name (spec/design/enum.md).
 export type EnumMap = Map<string, EnumType>;
@@ -757,6 +780,11 @@ export function resolveColType(
   // fixedDec is always present on a resolved scalar (undefined here) so that every scalar ColType a
   // store holds has one object shape — the leaf codec reads these on its hot path.
   if (ty.kind === "scalar") return { kind: "scalar", scalar: ty.scalar, fixedDec: undefined };
+  if (ty.kind === "host") {
+    const e =
+      ty.entry ?? placeholderEntry(ty.name, ty.componentId, ty.version, "it is not registered");
+    return hostColType(e);
+  }
   if (ty.kind === "array") return { kind: "array", elem: resolveColType(ty.elem, types, enums) };
   if (ty.kind === "enum") {
     const t = enums.get(ty.name);

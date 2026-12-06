@@ -1,6 +1,7 @@
 // Version 1 typed worker transport. No engine object, pager reference, or prototype crosses
 // the port. Preflight the entire payload before constructing its independent wire copy.
 import { Decimal, MAX_INT_DIGITS, MAX_SCALE } from "../decimal.ts";
+import { hostOutput, renderedHostValue } from "../host_type.ts";
 import type { Value } from "../value.ts";
 import { TransportError } from "./errors.ts";
 
@@ -32,9 +33,13 @@ type WireDatum =
           | "range"
           | "f32"
           | "f64"
-          | "enum";
+          | "enum"
+          | "host";
       }
     >
+  // A host value crosses as its type name, body and output text (host-types.md §3): the receiver
+  // renders it without the host's routines.
+  | { kind: "host"; type: string; body: Uint8Array; text: string }
   // An enum value crosses as its label and sort key (spec/design/enum.md §3); the receiver's value
   // compares and renders as the engine's shared entry does.
   | { kind: "enum"; e: { label: string; sortKey: Uint8Array } }
@@ -251,6 +256,15 @@ function measureDatum(value: WireDatum, budget: WireBudget, depth: number, decod
       if (!(value.e.sortKey instanceof Uint8Array)) invalid();
       budget.reserve(32 + value.e.sortKey.byteLength);
       return;
+    case "host":
+      string(value.type, budget);
+      string(
+        decode ? value.text : hostOutput(value as unknown as Value & { kind: "host" }),
+        budget,
+      );
+      if (!(value.body instanceof Uint8Array)) invalid();
+      budget.reserve(32 + value.body.byteLength);
+      return;
     default:
       invalid(); // Includes poisoned lazy engine values; never clone their pager handles.
   }
@@ -351,6 +365,20 @@ function copyDatum(value: WireDatum, decode: boolean): WireDatum {
       return { kind: "jsonb", node: copyJson(value.node, decode) };
     case "enum":
       return { kind: "enum", e: { label: value.e.label, sortKey: value.e.sortKey.slice() } };
+    case "host":
+      if (decode) {
+        return renderedHostValue(
+          value.type,
+          value.body.slice(),
+          value.text,
+        ) as unknown as WireDatum;
+      }
+      return {
+        kind: "host",
+        type: value.type,
+        body: value.body.slice(),
+        text: hostOutput(value as unknown as Value & { kind: "host" }),
+      };
   }
 }
 

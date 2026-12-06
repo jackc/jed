@@ -1,0 +1,666 @@
+// Host-call matching over host types (spec/design/host-types.md §6.2), host-operator resolution
+// (spec/design/extensibility.md §4.2.2), the host casts (host-types.md §5) and the unavailable-type
+// gates (§9) — mirrors impl/go/host_resolve.go.
+
+import type { AlterTable, BinaryOp, Expr } from "./ast.ts";
+import { type ColType, type Column, colTypeHost, hostColType, type Table } from "./catalog.ts";
+import type { Meter } from "./cost.ts";
+import { Environment } from "./environment.ts";
+import { EngineError, atPosition, engineError } from "./errors.ts";
+import { exprLocation, resolveTypeAndTypmod } from "./eval_ops.ts";
+import {
+  bareStringLiterals,
+  Engine,
+  type AggCtx,
+  type RExpr,
+  type ResolvedType,
+  resolveCoercedHostCall,
+  resolveHostLiteralCall,
+  resolvedToScalar,
+  rexprIsConstant,
+} from "./executor.ts";
+import { checkHostResult, type HostFunctions } from "./extension.ts";
+import {
+  type HostCastEntry,
+  type HostGistEntry,
+  type HostSig,
+  type HostTypeEntry,
+  type HostValue,
+  hostOutput,
+  parseHost,
+  sameSig,
+  setBuiltinOperatorAcceptsHook,
+  sigEqual,
+  sigIsHost,
+} from "./host_type.ts";
+import { isAdaptableOperand, resolveParamNode } from "./kernels.ts";
+import {
+  adoptUnknownArg,
+  binaryOpSymbol,
+  castToBpchar,
+  castToText,
+  resolve,
+  resolveArg,
+  resolveBuiltinBinary,
+} from "./resolve.ts";
+import { ParamTypes, resolvedTypeOf, rtName, Scope } from "./scope.ts";
+import {
+  type ScalarType,
+  type Type,
+  isBpchar,
+  isText,
+  isTextLike,
+  typeHostEntry,
+} from "./types.ts";
+import { textValue, type Value } from "./value.ts";
+
+// ---- signature helpers -----------------------------------------------------------------------
+
+// hostRegistryOf is the statement's frozen host registry (null when the environment registers no
+// host function or type).
+export function hostRegistryOf(scope: Scope): HostFunctions | null {
+  return scope.catalog.session.environment.hostFunctions();
+}
+
+// sigOfResolved maps a resolved type to a host signature type; null for a container, NULL or any
+// type no host signature can name.
+export function sigOfResolved(t: ResolvedType): HostSig | null {
+  if (t.kind === "host") return t.t;
+  return resolvedToScalar(t);
+}
+
+// sigResolved is a signature type as a resolved expression type.
+export function sigResolved(t: HostSig): ResolvedType {
+  return typeof t === "string" ? resolvedTypeOf(t) : { kind: "host", t };
+}
+
+// sigColType is a signature type as a storage type.
+export function sigColType(t: HostSig): ColType {
+  return typeof t === "string" ? { kind: "scalar", scalar: t } : hostColType(t);
+}
+
+// hostCallNode builds the call node of host function id: a function call named label, or (op) a
+// host operator spelled label.
+export function hostCallNode(
+  reg: HostFunctions,
+  id: number,
+  label: string,
+  args: RExpr[],
+  op: boolean,
+): { node: RExpr; type: ResolvedType } {
+  const fn = reg.functionAt(id);
+  return {
+    node: { kind: "hostFunc", id, name: label, args, result: fn.result, op, argTypes: fn.argTypes },
+    type: sigResolved(fn.result),
+  };
+}
+
+// hostCastNode wraps arg in the registered cast's function call.
+export function hostCastNode(reg: HostFunctions, c: HostCastEntry, arg: RExpr): RExpr {
+  return hostCallNode(reg, c.fn, reg.functionAt(c.fn).name, [arg], false).node;
+}
+
+// hostExactMatch is the first host candidate whose declared types equal the argument types exactly.
+export function hostExactMatch(
+  reg: HostFunctions,
+  ids: number[],
+  tys: ResolvedType[],
+): number | null {
+  const sigs: HostSig[] = [];
+  for (const t of tys) {
+    const sig = sigOfResolved(t);
+    if (sig === null) return null;
+    sigs.push(sig);
+  }
+  for (const id of ids) {
+    if (sameSig(reg.functionAt(id).argTypes, sigs)) return id;
+  }
+  return null;
+}
+
+// hostLiteralConst reads a bare string literal as a host type's input (a host-type constant).
+export function hostLiteralConst(e: HostTypeEntry, arg: Expr): RExpr {
+  if (arg.kind !== "literal" || arg.literal.kind !== "text") {
+    throw new Error("hostLiteralConst over a non-literal");
+  }
+  const text = arg.literal.text;
+  return { kind: "constHost", value: atPosition(exprLocation(arg), () => parseHost(e, text)) };
+}
+
+// adoptHostSlot types an unknown-typed argument (a bare string literal when literal, else a bare $N
+// or NULL) as slot.
+export function adoptHostSlot(
+  scope: Scope,
+  arg: Expr,
+  literal: boolean,
+  slot: HostSig,
+  node: RExpr,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  if (literal) {
+    if (sigIsHost(slot)) return { node: hostLiteralConst(slot, arg), type: sigResolved(slot) };
+    return resolve(scope, arg, slot, ag, params);
+  }
+  return adoptUnknownArg(scope, arg, sigColType(slot), node, params);
+}
+
+// ---- operators -------------------------------------------------------------------------------
+
+// resolveHostOperator resolves `lhs SYMBOL rhs` against the host operators registered for the
+// symbol, as host functions are matched (extensibility.md §4.2.2 step 2). null when none matches.
+function resolveHostOperator(
+  scope: Scope,
+  op: BinaryOp,
+  lhs: Expr,
+  rhs: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } | null {
+  const reg = hostRegistryOf(scope);
+  if (reg === null) return null;
+  const sym = binaryOpSymbol(op);
+  const ids = reg.operatorsFor(sym).map((o) => o.fn);
+  if (ids.length === 0) return null;
+  const args = [lhs, rhs];
+  const rargs: RExpr[] = [];
+  const tys: ResolvedType[] = [];
+  for (const a of args) {
+    const r = resolveArg(scope, a, null, ag, params);
+    rargs.push(r.node);
+    tys.push(r.type);
+  }
+  const exact = hostExactMatch(reg, ids, tys);
+  if (exact !== null) {
+    params.attemptUnsafe = true;
+    return hostCallNode(reg, exact, sym, rargs, true);
+  }
+  // PostgreSQL's operator rule: an unknown-typed operand (a bare string literal, NULL or $N) is
+  // first assumed to have the other operand's type, and an exact match on that wins before any
+  // implicit coercion is considered — PostgreSQL's exact-match step (host-types.md §6.2).
+  const literals = bareStringLiterals(args);
+  for (let i = 0; i < 2; i++) {
+    const lit = literals !== null && literals[i]!;
+    if (!lit && tys[i]!.kind !== "null") continue;
+    const known = sigOfResolved(tys[1 - i]!);
+    if (known === null || literals?.[1 - i] || tys[1 - i]!.kind === "null") {
+      continue;
+    }
+    for (const id of ids) {
+      if (!sameSig(reg.functionAt(id).argTypes, [known, known])) continue;
+      const r = adoptHostSlot(scope, args[i]!, lit, known, rargs[i]!, ag, params);
+      rargs[i] = r.node;
+      tys[i] = r.type;
+      params.attemptUnsafe = true;
+      return hostCallNode(reg, id, sym, rargs, true);
+    }
+  }
+  const coerced = resolveCoercedHostCall(scope, sym, ids, true, args, rargs, tys, ag, params);
+  if (coerced !== null) return coerced;
+  if (literals !== null) {
+    return resolveHostLiteralCall(scope, sym, ids, true, args, rargs, tys, literals, ag, params);
+  }
+  return null;
+}
+
+// overloadableOperator reports whether a host may bind op.
+function overloadableOperator(op: BinaryOp): boolean {
+  switch (op) {
+    case "eq":
+    case "ne":
+    case "lt":
+    case "gt":
+    case "le":
+    case "ge":
+    case "and":
+    case "or":
+      return false;
+    default:
+      return true;
+  }
+}
+
+// resolveBinaryWithHosts resolves a binary operator: the built-in resolution first, then, for an
+// overloadable symbol with host operators registered, the host operators (extensibility.md §4.2.2).
+// An operand of a host type skips straight to the host operators, since the built-ins accept none
+// (except `||` beside text, which they keep when no host operator matches).
+// hostBinaryCandidate reports whether a host operator could bind op in this scope: the environment
+// registers one under its symbol. Otherwise the built-in resolution is the whole answer, and the
+// resolver calls it directly (no extra frame per nesting level — cost.md §7.1's stack budget).
+export function hostBinaryCandidate(scope: Scope, op: BinaryOp): boolean {
+  const reg = hostRegistryOf(scope);
+  return (
+    reg !== null && overloadableOperator(op) && reg.operatorsFor(binaryOpSymbol(op)).length > 0
+  );
+}
+
+export function resolveBinaryWithHosts(
+  scope: Scope,
+  op: BinaryOp,
+  lhs: Expr,
+  rhs: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const reg = hostRegistryOf(scope);
+  if (reg === null || !hostBinaryCandidate(scope, op)) {
+    return resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
+  }
+  let hostOperand = false;
+  for (const e of [lhs, rhs]) {
+    if (isAdaptableOperand(e)) continue;
+    if (resolve(scope, e, null, ag, params).type.kind === "host") hostOperand = true;
+  }
+  let builtinErr: unknown = null;
+  if (!hostOperand) {
+    try {
+      return resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
+    } catch (err) {
+      if (!isOperatorMismatch(err)) throw err;
+      builtinErr = err;
+    }
+  }
+  const r = resolveHostOperator(scope, op, lhs, rhs, ag, params);
+  if (r !== null) return r;
+  if (hostOperand) return resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
+  throw builtinErr;
+}
+
+// isOperatorMismatch reports whether a built-in resolution error says the operand types do not fit
+// the operator (so a host operator may still match), not that an operand itself is wrong.
+function isOperatorMismatch(err: unknown): boolean {
+  if (!(err instanceof EngineError)) return false;
+  return (
+    err.state === "undefined_function" ||
+    err.state === "datatype_mismatch" ||
+    err.state === "ambiguous_function"
+  );
+}
+
+// The binary operators a host may bind, for mapping a registered symbol to its operator.
+const OVERLOADABLE_BINARY_OPS: readonly BinaryOp[] = [
+  "add",
+  "sub",
+  "mul",
+  "div",
+  "mod",
+  "concat",
+  "contains",
+  "containedBy",
+  "overlaps",
+  "strictlyLeft",
+  "strictlyRight",
+  "notExtendRight",
+  "notExtendLeft",
+  "adjacent",
+  "strictlyLeftEq",
+  "strictlyRightEq",
+  "jsonGet",
+  "jsonGetText",
+  "jsonGetPath",
+  "jsonGetPathText",
+  "jsonHasKey",
+  "jsonHasAnyKey",
+  "jsonHasAllKeys",
+  "jsonDeletePath",
+  "jsonPathExists",
+  "jsonPathMatch",
+];
+
+// The engine the built-in-acceptance probe resolves against: an empty database in the default
+// environment, made on first use.
+let probeEngine: Engine | null = null;
+
+// builtinOperatorAccepts (registered with host_type.ts) runs the built-in resolution of a symbol
+// over two typed NULLs of built-in types (extensibility.md §4.2.2: a registration it would always
+// shadow is 42723).
+setBuiltinOperatorAcceptsHook((symbol: string, left: ScalarType, right: ScalarType): boolean => {
+  const op = OVERLOADABLE_BINARY_OPS.find((o) => binaryOpSymbol(o) === symbol);
+  if (op === undefined) return false;
+  probeEngine ??= new Engine(new Environment());
+  const scope = new Scope([], probeEngine, null, true);
+  const typed = (st: ScalarType): Expr => ({
+    kind: "cast",
+    inner: { kind: "literal", literal: { kind: "null" } },
+    typeName: st,
+    typeMod: null,
+  });
+  const ag: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+  try {
+    resolveBuiltinBinary(scope, op, typed(left), typed(right), ag, new ParamTypes());
+    return true;
+  } catch {
+    return false;
+  }
+});
+
+// ---- casts -----------------------------------------------------------------------------------
+
+// resolveHostCast resolves a CAST whose target or operand is a host type (host-types.md §5): null
+// leaves every other cast to the built-in resolution. A registered cast of the pair wins over the
+// I/O casts.
+export function resolveHostCast(
+  scope: Scope,
+  e: Expr & { kind: "cast" },
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } | null {
+  const reg = hostRegistryOf(scope);
+  if (reg === null || reg.types.length === 0) return null;
+  const inner = e.inner;
+  const h = reg.hostType(e.typeName);
+  if (h !== null) {
+    if (e.typeMod !== null) {
+      throw engineError("syntax_error", `type modifier is not allowed for type "${h.name}"`);
+    }
+    const target: ResolvedType = { kind: "host", t: h };
+    if (inner.kind === "literal" && inner.literal.kind === "text") {
+      return { node: hostLiteralConst(h, inner), type: target };
+    }
+    if (inner.kind === "literal" && inner.literal.kind === "null") {
+      return { node: { kind: "constNull" }, type: target };
+    }
+    if (inner.kind === "param") {
+      return resolveParamNode(scope, inner, hostColType(h), target, params);
+    }
+    const r = resolve(scope, inner, null, ag, params);
+    const ity = r.type;
+    if (ity.kind === "null" || (ity.kind === "host" && ity.t.name === h.name)) {
+      return { node: r.node, type: target };
+    }
+    const src = sigOfResolved(ity);
+    if (src !== null) {
+      const hc = reg.cast(src, h);
+      if (hc !== null) {
+        params.attemptUnsafe = true;
+        return { node: hostCastNode(reg, hc, r.node), type: target };
+      }
+    }
+    if (ity.kind === "text" || ity.kind === "bpchar") {
+      return { node: { kind: "compositeCast", to: hostColType(h), operand: r.node }, type: target };
+    }
+    throw engineError("cannot_coerce", `cannot cast type ${rtName(ity)} to ${h.name}`);
+  }
+  // A host operand to a non-host target: a registered cast, else the I/O cast to text, else 42846.
+  if (isAdaptableOperand(inner)) return null;
+  if (e.typeName.endsWith("[]")) return null;
+  // Only an operand that resolves to a host type takes this path; resolving any other operand here
+  // would resolve it twice, so peek only at a column-shaped or call-shaped one.
+  const r = resolve(scope, inner, null, ag, params);
+  const ity = r.type;
+  if (ity.kind !== "host") return null;
+  const [target, , varcharLen] = resolveTypeAndTypmod(e.typeName, e.typeMod);
+  const hc = reg.cast(ity.t, target);
+  if (hc !== null) {
+    params.attemptUnsafe = true;
+    let node = hostCastNode(reg, hc, r.node);
+    if (isTextLike(target) && varcharLen !== null) {
+      node = isBpchar(target)
+        ? castToBpchar(node, { kind: "text" }, varcharLen, params)
+        : castToText(node, { kind: "text" }, target, varcharLen, params);
+    }
+    return { node, type: resolvedTypeOf(target) };
+  }
+  if (isBpchar(target)) {
+    return { node: castToBpchar(r.node, ity, varcharLen, params), type: { kind: "bpchar" } };
+  }
+  if (isText(target)) {
+    return { node: castToText(r.node, ity, target, varcharLen, params), type: { kind: "text" } };
+  }
+  throw engineError("cannot_coerce", `cannot cast type ${ity.t.name} to ${target}`);
+}
+
+// hostAssignCast converts node (of type from) to the assignment target `to` by a registered
+// assignment or implicit cast (host-types.md §5.2); null when none applies.
+export function hostAssignCast(
+  scope: Scope,
+  node: RExpr,
+  from: ResolvedType,
+  to: ResolvedType,
+): RExpr | null {
+  const reg = hostRegistryOf(scope);
+  const src = sigOfResolved(from);
+  const dst = sigOfResolved(to);
+  if (reg === null || src === null || dst === null) return null;
+  const c = reg.cast(src, dst);
+  if (c === null || c.context === "explicit") return null;
+  return hostCastNode(reg, c, node);
+}
+
+// reconcileHostComparison applies a registered implicit cast between the operands of a comparison
+// whose types differ and include a host type (host-types.md §5.2): S → T when only that direction is
+// implicit, T → S when only the reverse is. With neither or both, the operands are returned
+// unchanged and classifyComparable rejects them (42883).
+export function reconcileHostComparison(
+  scope: Scope,
+  p: { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: ResolvedType },
+): { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: ResolvedType } {
+  if (p.lt.kind !== "host" && p.rt.kind !== "host") return p;
+  const reg = hostRegistryOf(scope);
+  const ls = sigOfResolved(p.lt);
+  const rs = sigOfResolved(p.rt);
+  if (reg === null || ls === null || rs === null || sigEqual(ls, rs)) return p;
+  const toR = reg.implicitCast(ls, rs);
+  const toL = reg.implicitCast(rs, ls);
+  if (toR !== null && toL === null) {
+    return { rl: hostCastNode(reg, toR, p.rl), lt: p.rt, rr: p.rr, rt: p.rt };
+  }
+  if (toL !== null && toR === null) {
+    return { rl: p.rl, lt: p.lt, rr: hostCastNode(reg, toL, p.rr), rt: p.lt };
+  }
+  return p;
+}
+
+// HostStoreCastAt is a registered assignment cast applied to one source column of INSERT … SELECT.
+export type HostStoreCastAt = { pos: number; cast: HostCastEntry };
+
+// hostStoreCast returns the registered assignment-or-implicit cast storing a value of type from into
+// a slot of type to, when they differ and at least one is a host type; null otherwise.
+export function hostStoreCast(
+  reg: HostFunctions | null,
+  from: ResolvedType,
+  to: ResolvedType,
+): HostCastEntry | null {
+  if (reg === null || (from.kind !== "host" && to.kind !== "host")) return null;
+  const src = sigOfResolved(from);
+  const dst = sigOfResolved(to);
+  if (src === null || dst === null || sigEqual(src, dst)) return null;
+  const c = reg.cast(src, dst);
+  if (c === null || c.context === "explicit") return null;
+  return c;
+}
+
+// applyHostStoreCasts runs each column's cast function over the materialized source rows, charging
+// the function's declared cost per non-NULL value, as a call would.
+export function applyHostStoreCasts(
+  reg: HostFunctions | null,
+  casts: HostStoreCastAt[],
+  rows: Value[][],
+  m: Meter,
+): void {
+  if (reg === null) return;
+  for (const c of casts) {
+    const hf = reg.functionAt(c.cast.fn);
+    for (const row of rows) {
+      const v = row[c.pos]!;
+      if (v.kind === "null") continue;
+      m.charge(hf.cost);
+      m.guard();
+      row[c.pos] = checkHostResult(hf.result, hf.callOne([v]));
+    }
+  }
+}
+
+// resolveHostArrayCast completes an element-wise array cast with a host element on either side: a
+// registered cast of the element pair (any context — this is an explicit cast), else text[] → H[] by
+// the input or H[] → text[] by the output, else 42846 (host-types.md §5).
+export function resolveHostArrayCast(
+  scope: Scope,
+  from: ResolvedType,
+  elemCol: ColType,
+  to: ResolvedType,
+  node: RExpr & { kind: "arrayCast" },
+): RExpr {
+  const reg = hostRegistryOf(scope);
+  const src = sigOfResolved(from);
+  const dst = sigOfResolved(to);
+  if (reg !== null && src !== null && dst !== null) {
+    const c = reg.cast(src, dst);
+    if (c !== null) return { ...node, hostElem: "call", hostFn: c.fn };
+  }
+  const elemHost = colTypeHost(elemCol);
+  if (from.kind === "text" && elemHost !== null) return { ...node, hostElem: "input" };
+  if (
+    from.kind === "host" &&
+    elemHost === null &&
+    elemCol.kind === "scalar" &&
+    elemCol.scalar === "text"
+  ) {
+    return { ...node, hostElem: "output" };
+  }
+  throw engineError("cannot_coerce", `cannot cast type ${rtName(from)}[] to ${rtName(to)}[]`);
+}
+
+// evalHostArrayCast converts every present element of an array by the node's host element mode.
+export function evalHostArrayCast(
+  e: RExpr & { kind: "arrayCast" },
+  v: Value & { kind: "array" },
+  reg: HostFunctions | null,
+  m: Meter,
+): Value {
+  const hf = e.hostElem === "call" ? reg!.functionAt(e.hostFn!) : null;
+  const out: Value[] = [];
+  for (const el of v.elements) {
+    if (el.kind === "null") {
+      out.push(el);
+      continue;
+    }
+    if (hf !== null) {
+      m.charge(hf.cost);
+      m.guard();
+      out.push(checkHostResult(hf.result, hf.callOne([el])));
+    } else if (e.hostElem === "input") {
+      const h = colTypeHost(e.toElem!)!;
+      out.push(parseHost(h, (el as Value & { kind: "text" }).text));
+    } else {
+      out.push(textValue(hostOutput(el as HostValue)));
+    }
+  }
+  return { kind: "array", dims: v.dims.slice(), lbounds: v.lbounds.slice(), elements: out };
+}
+
+// ---- GiST --------------------------------------------------------------------------------------
+
+// gistHostMatch finds the first WHERE AND-chain conjunct a host GiST opclass on colGlobal
+// accelerates (host-types.md §7.2): a host operator call `col SYMBOL Q` whose (symbol, right type)
+// the opclass lists, with the column on the left and Q a constant. Returns Q and the symbol.
+export function gistHostMatch(
+  filter: RExpr | null,
+  colGlobal: number,
+  g: HostGistEntry | null,
+): { query: RExpr; symbol: string } | null {
+  if (filter === null || g === null) return null;
+  if (filter.kind === "and") {
+    return gistHostMatch(filter.lhs, colGlobal, g) ?? gistHostMatch(filter.rhs, colGlobal, g);
+  }
+  if (
+    filter.kind === "hostFunc" &&
+    filter.op &&
+    filter.args.length === 2 &&
+    filter.argTypes.length === 2
+  ) {
+    const a = filter.args[0]!;
+    const b = filter.args[1]!;
+    if (
+      a.kind === "column" &&
+      a.index === colGlobal &&
+      rexprIsConstant(b) &&
+      g.accelerates(filter.name, filter.argTypes[1]!)
+    ) {
+      return { query: b, symbol: filter.name };
+    }
+  }
+  return null;
+}
+
+// ---- availability (§9) -----------------------------------------------------------------------
+
+// unavailableHost returns the first unavailable host type t is or contains (an array element, a
+// composite field, transitively), or null.
+export function unavailableHost(t: Type, db: Engine): HostTypeEntry | null {
+  switch (t.kind) {
+    case "host": {
+      const e = typeHostEntry(t);
+      return e.unavailable !== "" ? e : null;
+    }
+    case "array":
+      return unavailableHost(t.elem, db);
+    case "composite": {
+      const ct = db.compositeType(t.name);
+      if (ct === undefined) return null;
+      for (const f of ct.fields) {
+        const e = unavailableHost(f.type, db);
+        if (e !== null) return e;
+      }
+      return null;
+    }
+    default:
+      return null;
+  }
+}
+
+// unavailableHostColumn is the XX002 of a table with a column whose type is or contains an
+// unavailable host type (host-types.md §9), or null.
+export function unavailableHostColumn(t: Table, db: Engine): EngineError | null {
+  for (const c of t.columns) {
+    const e = unavailableHost(c.type, db);
+    if (e !== null) return e.unavailableErr();
+  }
+  return null;
+}
+
+// starColumnAvailable throws the XX002 of expanding (`*`, `t.*`) a column whose type is or contains
+// an unavailable host type (host-types.md §9).
+export function starColumnAvailable(scope: Scope, ty: Type): void {
+  const e = unavailableHost(ty, scope.catalog);
+  if (e !== null) throw e.unavailableErr();
+}
+
+// missingGistErr is the error of indexing a host type with no GiST opclass in this environment: the
+// type's XX002 when it is unavailable, else XX002 naming the missing opclass (host-types.md §9).
+export function missingGistErr(h: HostTypeEntry): EngineError {
+  if (h.unavailable !== "") return h.unavailableErr();
+  return engineError(
+    "collation_version_mismatch",
+    `type ${JSON.stringify(h.name)} is not available: it registers no GiST operator class`,
+  );
+}
+
+// opclassIsDefault reports whether a CREATE INDEX key's written opclass name is the default opclass
+// the key already gets: only a host type's registered GiST opclass is accepted this slice
+// (host-types.md §7.3). ci < 0 (an unknown column) answers false; the column error is raised later.
+export function opclassIsDefault(
+  kind: "btree" | "gin" | "gist",
+  columns: readonly Column[],
+  ci: number,
+  name: string,
+): boolean {
+  if (kind !== "gist" || ci < 0) return false;
+  const t = columns[ci]!.type;
+  if (t.kind !== "host" || t.entry === null) return false;
+  return t.entry.gist !== null && t.entry.gist.name === name;
+}
+
+// alterHostGate is the XX002 of an ALTER TABLE on a table with a column of an unavailable host type
+// (host-types.md §9), or null: the one ALTER allowed there drops such columns and nothing else.
+export function alterHostGate(t: Table, at: AlterTable, db: Engine): EngineError | null {
+  const err = unavailableHostColumn(t, db);
+  if (err === null) return null;
+  if (at.action.kind !== "actions" || at.action.actions.length === 0) return err;
+  for (const a of at.action.actions) {
+    if (a.kind !== "dropColumn") return err;
+    const drops = t.columns.some((c) => c.name === a.name && unavailableHost(c.type, db) !== null);
+    if (!drops) return err;
+  }
+  return null;
+}

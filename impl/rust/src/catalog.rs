@@ -303,9 +303,10 @@ pub struct HostFuncDep {
     pub name: String,
     /// The exact scalar argument signature — with `name`, identifies which overload this dependency
     /// pins.
-    pub arg_types: Vec<ScalarType>,
-    /// The declared scalar result type at CREATE INDEX (recorded for completeness / introspection).
-    pub result: ScalarType,
+    /// A host-type argument is persisted with its type's identity (host-types.md §8).
+    pub arg_types: Vec<crate::host_type::SigType>,
+    /// The declared result type at CREATE INDEX (recorded for completeness / introspection).
+    pub result: crate::host_type::SigType,
     /// The host's stable component identity (`HostFunction::component_id`) at CREATE INDEX. Required
     /// for an index-backing function; a reopen whose registry supplies a different `component_id` for
     /// this signature makes the index unusable.
@@ -809,6 +810,10 @@ pub enum ColType {
     /// key to its shared label entry through it. Rebuilt for every table that uses the type when
     /// `ALTER TYPE … ADD VALUE` changes it.
     Enum(Arc<EnumType>),
+    /// A host type's entry (spec/design/host-types.md §8): a `bytea` for every byte rule — the codec,
+    /// leaf regions, keys and statistics treat the body as a bytea, and the decode entry points wrap
+    /// each body in a host value of this type.
+    Host(crate::host_type::HostEntry),
 }
 
 /// The database's enum types by exact name (spec/design/enum.md).
@@ -874,6 +879,7 @@ pub fn resolve_col_type(
 ) -> ColType {
     match ty {
         Type::Scalar(s) => ColType::Scalar(*s),
+        Type::Host(h) => ColType::Host(h.entry_or_placeholder()),
         Type::Enum(r) => ColType::Enum(Arc::clone(
             enums
                 .get(&r.name)
@@ -959,6 +965,8 @@ impl ColType {
                 "enum type {} used where a scalar was expected (spec/design/enum.md)",
                 e.name
             ),
+            // A host type is a bytea for every byte rule (spec/design/host-types.md §8).
+            ColType::Host(_) => ScalarType::Bytea,
         }
     }
 
@@ -969,7 +977,7 @@ impl ColType {
             ColType::Enum(e) => e.name == name,
             ColType::Array(e) | ColType::Range(e) => e.mentions_enum(name),
             ColType::Composite { fields, .. } => fields.iter().any(|f| f.ty.mentions_enum(name)),
-            ColType::Scalar(_) | ColType::FixedDecimal { .. } => false,
+            ColType::Scalar(_) | ColType::FixedDecimal { .. } | ColType::Host(_) => false,
         }
     }
 
@@ -988,13 +996,15 @@ impl ColType {
             ColType::FixedDecimal { .. } => true,
             // An enum keys by its label's sort key (`enum-sortkey-terminated`, encoding.md §2.17).
             ColType::Enum(_) => true,
+            // A host type keys as its body's bytea key (host-types.md §1).
+            ColType::Host(_) => true,
             // A range's element is always a keyable scalar subtype (spec/design/ranges.md §2).
             ColType::Range(_) => true,
             // A scalar-element array is keyable (`float` included); an array-of-composite is not
             // (the array key admits only scalar elements, §2.14).
             ColType::Array(elem) => match &**elem {
                 ColType::Scalar(s) => s.is_keyable(),
-                ColType::Enum(_) => true,
+                ColType::Enum(_) | ColType::Host(_) => true,
                 _ => false,
             },
             ColType::Composite { fields, .. } => fields.iter().all(|f| f.ty.keyable()),

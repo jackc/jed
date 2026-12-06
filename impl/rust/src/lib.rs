@@ -53,6 +53,8 @@ mod formatting_num;
 mod gin_jsonpath;
 mod gin_runs;
 mod gist;
+mod host_type;
+pub mod hostext;
 mod idle_flush;
 mod incr_reclaim;
 mod integrity;
@@ -132,6 +134,11 @@ pub use environment::{Environment, EnvironmentBuilder};
 // Host extensibility (spec/design/extensibility.md §4.2) — the host registers scalar functions on an
 // `EnvironmentBuilder`.
 pub use extension::{HostBatchKernel, HostFunction, HostKernel, Volatility};
+// Host types, casts, operators and GiST opclasses (spec/design/host-types.md).
+pub use host_type::{
+    CastContext, DeclaredType, HostGistConsistent, HostGistLeafKey, HostGistOpclass,
+    HostGistOperator, HostGistUnion, HostType, HostTypeInput, HostTypeOutput, HostValue,
+};
 // The integrity check (spec/design/integrity-check.md): `Database::integrity_check`'s options and report.
 pub use integrity::{
     IntegrityCheckOptions, IntegrityFinding, IntegrityLevel, IntegrityReport, IntegritySkip,
@@ -1038,6 +1045,10 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // strict island — no compare/cast to timestamp this slice. spec/design/date.md.
     "types.date",
     "types.time",
+    // Host-registered types, host operators and host GiST opclasses (spec/design/host-types.md).
+    "host.types",
+    "host.operators",
+    "host.gist_opclass",
     "func.local_clock",
     "grammar.datetime_typmod_zone_literal",
     // interval ± interval → interval and unary minus (interval.md §5).

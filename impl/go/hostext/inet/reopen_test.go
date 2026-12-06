@@ -121,3 +121,38 @@ func checkIntegrity(t *testing.T, db *jed.Database, skips ...jed.IntegritySkip) 
 		t.Fatalf("integrity skips: %+v, want %+v", rep.Skipped, skips)
 	}
 }
+
+// A VIRTUAL generated host column stays virtual across a reopen: the flags byte carries bit0
+// generated_virtual (format.md v62/v67), so the value is computed, not read from the NULL slot.
+func TestReopenVirtualHostColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "virtual.jed")
+	db, err := jed.Create(path, jed.CreateOptions{Open: jed.OpenOptions{Environment: env(t)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{
+		"CREATE TABLE vg (a text, b inet GENERATED ALWAYS AS (a::inet) VIRTUAL, c cidr GENERATED ALWAYS AS (a::cidr) STORED)",
+		"INSERT INTO vg (a) VALUES ('10.1.0.0/16')",
+	} {
+		if got := run(db, sql); strings.HasPrefix(got, "ERR") {
+			t.Fatalf("%s: %s", sql, got)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = jed.Open(path, jed.OpenOptions{Environment: env(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, c := range []struct{ sql, want string }{
+		{"SELECT b, c FROM vg", "10.1.0.0/16|10.1.0.0/16"},
+		{"UPDATE vg SET a = '10.2.0.0/16'", ""},
+		{"SELECT b, c FROM vg", "10.2.0.0/16|10.2.0.0/16"},
+	} {
+		if got := run(db, c.sql); got != c.want {
+			t.Errorf("%s\n got: %s\nwant: %s", c.sql, got, c.want)
+		}
+	}
+}

@@ -5,6 +5,7 @@
 import { Decimal, MAX_INT_DIGITS, MAX_SCALE } from "../decimal.ts";
 import type { JsonNode } from "../json.ts";
 import type { Value } from "../value.ts";
+import { hostOutput, renderedHostValue } from "../host_type.ts";
 import { TransportError } from "./errors.ts";
 import { measureValues, WireBudget } from "./wire.ts";
 
@@ -38,6 +39,7 @@ const TAG = {
   enum: 19,
   bpchar: 20,
   time: 21,
+  host: 22,
 } as const;
 const JSON_TAG = { null: 0, bool: 1, number: 2, string: 3, array: 4, object: 5 } as const;
 
@@ -257,6 +259,14 @@ export class PackedRowsWriter {
         this.u32(value.e.sortKey.length);
         this.bytes.set(value.e.sortKey, this.offset);
         this.offset += value.e.sortKey.length;
+        return;
+      case "host":
+        // A host value crosses as its type name, output text and body (host-types.md §3).
+        this.text(value.type);
+        this.text(hostOutput(value));
+        this.u32(value.body.length);
+        this.bytes.set(value.body, this.offset);
+        this.offset += value.body.length;
         return;
     }
   }
@@ -551,6 +561,16 @@ class PackedReader {
         const at = this.take(length);
         return this.build
           ? { kind: "enum", e: { label, sortKey: new Uint8Array(this.data, at, length).slice() } }
+          : undefined;
+      }
+      case TAG.host: {
+        const type = this.text();
+        const text = this.text();
+        const length = this.u32();
+        this.reserve(32 + length);
+        const at = this.take(length);
+        return this.build
+          ? renderedHostValue(type!, new Uint8Array(this.data, at, length).slice(), text!)
           : undefined;
       }
       default:

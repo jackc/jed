@@ -81,7 +81,9 @@ import {
   isTimestamp,
   isTimestamptz,
   isUuid,
+  hostT,
   rank,
+  typeHostEntry,
   scalarT,
 } from "./types.ts";
 import { rangeNameForElement } from "./range.ts";
@@ -116,6 +118,7 @@ import type { Value } from "./value.ts";
 import { bpcharTrim, copyHostValue, render, renderFloatPg } from "./value.ts";
 import {
   coerceForStore,
+  storeHost,
   coerceRecordTextToValue,
   coerceStringToArray,
   storeValue,
@@ -124,6 +127,7 @@ import { coerceStringToRange } from "./kernels.ts";
 import { finalizeRange, rangeForElement } from "./range.ts";
 import type { RangeDesc } from "./ranges_gen.ts";
 import { type ColType, colTypeScalar } from "./catalog.ts";
+import { hostOutput } from "./host_type.ts";
 import { parseViewDefinition, quoteIdentifier } from "./parser.ts";
 import { checkTextEncoding } from "./lexer.ts";
 import type { Privilege } from "./privileges.ts";
@@ -1084,6 +1088,7 @@ export function resolvedTypeOfCol(ty: Type, db: Engine): ResolvedType {
     if (et === undefined) throw new Error("enum type reference resolved at load / CREATE TABLE");
     return { kind: "enum", t: et };
   }
+  if (ty.kind === "host") return { kind: "host", t: typeHostEntry(ty) };
   if (ty.kind === "record") {
     // An anonymous record round-trips to the nameless composite a ROW(…) resolves to.
     return {
@@ -1172,6 +1177,8 @@ export function rtName(t: ResolvedType): string {
       return `range<${rtName(t.elem)}>`;
     }
     case "enum":
+      return t.t.name;
+    case "host":
       return t.t.name;
     case "null":
       return "unknown";
@@ -2057,6 +2064,8 @@ export function typeFromResolved(rt: ResolvedType): Type {
       return rangeT(typeFromResolved(rt.elem));
     case "enum":
       return enumT(rt.t.name);
+    case "host":
+      return hostT(rt.t);
   }
 }
 
@@ -2146,7 +2155,7 @@ export class ParamTypes {
 // unifyParamType unifies two inferred types for the same parameter: equal agrees; two integer
 // widths widen to the wider; any other mismatch is 42804 (spec/design/api.md §5).
 export function unifyParamType(a: ColType, b: ColType, idx0: number): ColType {
-  if (a.kind === "scalar" && b.kind === "scalar") {
+  if (a.kind === "scalar" && b.kind === "scalar" && a.host === undefined && b.host === undefined) {
     if (a.scalar === b.scalar) return a;
     if (isInteger(a.scalar) && isInteger(b.scalar)) return rank(a.scalar) >= rank(b.scalar) ? a : b;
   } else if (colTypeEqual(a, b)) {
@@ -2159,7 +2168,7 @@ export function unifyParamType(a: ColType, b: ColType, idx0: number): ColType {
 function colTypeEqual(a: ColType, b: ColType): boolean {
   switch (a.kind) {
     case "scalar":
-      return b.kind === "scalar" && a.scalar === b.scalar;
+      return b.kind === "scalar" && a.scalar === b.scalar && a.host?.name === b.host?.name;
     case "array":
     case "range":
       return b.kind === a.kind && colTypeEqual(a.elem, b.elem);
@@ -2213,7 +2222,7 @@ export function bindParams(
   // as PostgreSQL's text-format parameter input does (timezones.md §9.3).
   return types.map((ty, i) =>
     copyHostValue(
-      ty.kind === "scalar"
+      ty.kind === "scalar" && ty.host === undefined
         ? storeValue(supplied[i]!, ty.scalar, null, null, null, false, labels[i]!, iz)
         : bindContainerParam(supplied[i]!, ty, labels[i]!, iz),
     ),
@@ -2244,6 +2253,7 @@ function checkHostParamText(v: Value): void {
 // assigned to the type is; a range value is canonicalized as a range constructor's result is; every
 // other value takes the storage coercion of a column of the type.
 function bindContainerParam(v: Value, ty: ColType, label: string, iz: InputZone): Value {
+  if (ty.kind === "scalar" && ty.host !== undefined) return storeHost(v, ty.host, false, label);
   if (v.kind === "text") {
     if (ty.kind === "array") return coerceStringToArray(v.text, ty.elem, iz);
     if (ty.kind === "range") return coerceStringToRange(v.text, rangeParamDesc(ty), iz);
@@ -3515,6 +3525,16 @@ function quoteExplainText(value: string): string {
   );
 }
 
+// compositeCastTargetName is the target a "compositeCast" renders: a composite's, enum's or host
+// type's name, else text.
+function compositeCastTargetName(to: ColType | null): string {
+  if (to === null) return "text";
+  if (to.kind === "composite") return to.name;
+  if (to.kind === "enum") return to.t.name;
+  if (to.kind === "scalar" && to.host !== undefined) return to.host.name;
+  return "text";
+}
+
 function explainOp(op: BinaryOp): string {
   switch (op) {
     case "add":
@@ -3555,6 +3575,10 @@ function explainOp(op: BinaryOp): string {
       return "<<";
     case "strictlyRight":
       return ">>";
+    case "strictlyLeftEq":
+      return "<<=";
+    case "strictlyRightEq":
+      return ">>=";
     case "notExtendRight":
       return "&<";
     case "notExtendLeft":
@@ -3644,6 +3668,9 @@ export function renderRExpr(e: RExpr): string {
       return "NULL";
     case "constEnum":
       return quoteExplainText(e.value.label);
+    case "constHost":
+      // A host constant renders as 'OUTPUT'::name (host-types.md §3).
+      return `${quoteExplainText(hostOutput(e.value))}::${e.value.type}`;
     case "enumFunc":
       return explainCall(enumFuncName(e.func), e.args);
     case "constArray":
@@ -3674,7 +3701,7 @@ export function renderRExpr(e: RExpr): string {
         ? `cast(${renderRExpr(e.operand)} as ${e.label})`
         : renderRExpr(e.operand);
     case "compositeCast":
-      return `cast(${renderRExpr(e.operand)} as ${e.to !== null && e.to.kind === "composite" ? e.to.name : e.to !== null && e.to.kind === "enum" ? e.to.t.name : "text"})`;
+      return `cast(${renderRExpr(e.operand)} as ${compositeCastTargetName(e.to)})`;
     case "neg":
       return `(-${renderRExpr(e.operand)})`;
     case "not":

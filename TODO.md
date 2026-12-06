@@ -546,6 +546,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ `EXCLUDE` with a host operator; the commuted `q OP col` and join-sibling GiST
     bounds for a host opclass.
   - [ ] _follow-on:_ built-in opclass names in `CREATE INDEX`.
+  - [ ] _follow-on:_ PK and B-tree bounds (`=`, `<`, `IN`, …) over a host-typed key. Today a
+    comparison on a host (or enum, or composite) key column full-scans: the bound detectors take
+    only scalar key types (`AsScalar`). Host bodies already are their key bytes, so this is planner
+    work in all three cores, not a format change.
   - [ ] _follow-on:_ a declared per-type cost for host input/output; separate storage and semantic
     versions.
 - [ ] **Host aggregate and table-valued functions** — not yet designed; design in

@@ -202,7 +202,9 @@ import {
 import { Decimal, workDiv, workLinear, workLinearInt, workMod, workMul } from "./decimal.ts";
 import type { Interval } from "./interval.ts";
 import { type EngineError, engineError } from "./errors.ts";
-import { valueMatchesResult } from "./extension.ts";
+import { checkHostResult } from "./extension.ts";
+import { evalHostArrayCast } from "./host_resolve.ts";
+import { hostOutput, parseHost } from "./host_type.ts";
 import {
   NO_VARS,
   type PassingVar,
@@ -708,6 +710,8 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
       return nullValue();
     case "constEnum":
       return { kind: "enum", e: e.value };
+    case "constHost":
+      return e.value;
     case "enumFunc":
       return evalEnumFuncNode(e, row, env, m);
     case "row":
@@ -1052,6 +1056,9 @@ function convertArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter):
   // the identity cast to a typmod'd target: the elements already have the target element type, so
   // only the typmod applies (in applyArrayCast).
   if (e.typmod !== null && arrayHasScalarElems(v.elements, e.toElem)) return v;
+  if (e.hostElem !== undefined) {
+    return evalHostArrayCast(e, v, env.exec.session.environment.hostFunctions(), m);
+  }
   // element-wise text[] → enum[]: each present element through enum_in (spec/design/enum.md §2).
   if (e.toElem.kind === "enum") {
     const t = e.toElem.t;
@@ -1144,6 +1151,11 @@ function applyCompositeCast(e: Of<"compositeCast">, v: Value, env: EvalEnv, m: M
   // The enum casts (spec/design/enum.md §2): enum → text renders the label; runtime text → enum
   // parses it (enum_in, 22P02 for no such label).
   if (v.kind === "enum" && e.to === null) return textValue(v.e.label);
+  // The host I/O casts (host-types.md §5.1): host → text runs the output; text → host the input.
+  if (v.kind === "host" && e.to === null) return textValue(hostOutput(v));
+  if (e.to !== null && e.to.kind === "scalar" && e.to.host !== undefined) {
+    if (v.kind === "text" || v.kind === "bpchar") return parseHost(e.to.host, v.text);
+  }
   if (v.kind === "text" && e.to !== null && e.to.kind === "enum") {
     return { kind: "enum", e: e.to.t.parse(v.text) };
   }
@@ -2306,17 +2318,14 @@ function* evalHostFuncNodeSteps(e: Of<"hostFunc">, row: Row, env: EvalEnv, m: Me
   // Defend jed's own strict type system against a misbehaving host kernel (CLAUDE.md §13 — the
   // host owns its consequences, but a wrong-typed value must never reach jed's codecs /
   // comparators): the returned value must be NULL or match the declared scalar result type.
-  if (!valueMatchesResult(out, e.result)) {
-    throw engineError(
-      "data_exception",
-      `host function returned a value not matching its declared result type ${e.result}`,
-    );
-  }
+  out = checkHostResult(hf.result, out);
   // An integer must also fit the declared width: the "int" value is one bigint carrier for
   // i16/i32/i64, so a kernel declared `-> i32` returning 2^40 matches the type above yet would
   // leak an out-of-range i32 into comparisons / casts / key encodings. Trap 22003 here, on this
   // row, exactly as a built-in's result-boundary check does.
-  if (out.kind === "int" && !inRange(e.result, out.int)) throw overflow(e.result);
+  if (out.kind === "int" && typeof hf.result === "string" && !inRange(hf.result, out.int)) {
+    throw overflow(hf.result);
+  }
   return out;
 }
 

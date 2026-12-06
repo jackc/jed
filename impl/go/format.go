@@ -5632,6 +5632,10 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 			}
 			if col.Generated != nil {
 				flags |= 0b1000_1000
+				// bit0 generated_virtual (v62): a host type may back a virtual column (host-types.md §4).
+				if col.GeneratedVirtual {
+					flags |= 0b1
+				}
 			}
 			out = append(out, flags)
 			out = appendHostTypeDescriptor(out, col.Type.Host.Name, col.Type.Host.ComponentID, col.Type.Host.Version)
@@ -7300,10 +7304,15 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 			if err != nil {
 				return nil, err
 			}
-			if flags&0b01 != 0 {
+			// bit0 generated_virtual (v62) is legal only on a host column, and only with bit7 is_generated:
+			// a composite or enum column is never virtual (generated-columns.md §2).
+			if flags&0b01 != 0 && (tc != typeCodeHost || flags&0b1000_0000 == 0) {
+				if tc == typeCodeHost {
+					return nil, newError(DataCorrupted, "generated_virtual set without is_generated")
+				}
 				return nil, newError(DataCorrupted, "reserved column flag bit0 set")
 			}
-			if flags&^0b1000_1010 != 0 {
+			if flags&^0b1000_1011 != 0 {
 				return nil, newError(DataCorrupted, "invalid composite column flags")
 			}
 			isGenerated, err := containerGeneratedFlag(flags)
@@ -7345,6 +7354,8 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 				NotNull:     flags&0b10 != 0,
 				DefaultExpr: defaultExpr,
 				Generated:   generated,
+
+				GeneratedVirtual: flags&0b1 != 0,
 			})
 			continue
 		}

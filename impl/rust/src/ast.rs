@@ -437,6 +437,10 @@ pub struct CreateIndex {
     /// §10), parallel to `keys`. GIN/GiST reject any written option (`0A000`), so the parser keeps
     /// what was *written*, not just the effective order.
     pub key_orders: Vec<IndexKeyOrderSpec>,
+    /// Each key element's written operator-class name (`None` for none), parallel to `keys` —
+    /// accepted only when it names the default opclass the key already gets (host-types.md §7.3),
+    /// never persisted.
+    pub key_opclasses: Vec<Option<String>>,
 }
 
 /// The ordering options written after one `CREATE INDEX` key element (indexes.md §11): `desc` is
@@ -2339,6 +2343,10 @@ pub enum BinaryOp {
     JsonPathExists,
     /// The `@@` jsonpath-match operator (`jsonb @@ jsonpath` = `jsonb_path_match`) — jsonpath.md §6.
     JsonPathMatch,
+    /// `<<=` / `>>=`: no built-in operator uses them; they resolve only to a host operator
+    /// (spec/design/host-types.md §6.1).
+    StrictlyLeftEq,
+    StrictlyRightEq,
 }
 
 /// One ORDER BY sort key, in one of three modes resolved at parse time (spec/design/grammar.md §10):

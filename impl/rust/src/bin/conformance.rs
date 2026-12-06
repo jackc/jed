@@ -301,6 +301,25 @@ fn parse_load_timezone_directive(rest: &str) -> Option<String> {
     Some(body.to_string())
 }
 
+/// Parse a `# load-extension: <name>` directive body: the file's environment registers that example
+/// host extension (host-types.md §11). Returns the name, or None if not this directive.
+fn parse_load_extension_directive(rest: &str) -> Option<String> {
+    let body = rest.trim_start().strip_prefix("load-extension:")?.trim();
+    Some(body.to_string())
+}
+
+/// Register the example host extension `name` (host-types.md §11) on `builder`.
+fn register_extension(
+    builder: jed::EnvironmentBuilder,
+    name: &str,
+) -> std::result::Result<jed::EnvironmentBuilder, String> {
+    match name {
+        "inet" => jed::hostext::inet::register(builder)
+            .map_err(|e| format!("load-extension: {name}: {}", e.message)),
+        _ => Err(format!("load-extension: unknown extension {name:?}")),
+    }
+}
+
 /// Assert the IANA time zones are available to the records that follow (timezones.md §3.3/§11). The
 /// harness acts as the *host*: a file carrying `# load-timezone:` runs in an environment that loaded
 /// jed's pinned production `JTZ` bundle (spec/tz/fixtures/tzdata.jtz) ([`file_environment`]); if a
@@ -529,10 +548,14 @@ impl HarnessSources {
     fn file_environment(&self, text: &str) -> std::result::Result<Environment, String> {
         let mut unicode = false;
         let mut tz = false;
+        let mut extensions = Vec::new();
         for line in text.lines() {
             let Some(rest) = line.trim().strip_prefix('#') else {
                 continue;
             };
+            if let Some(name) = parse_load_extension_directive(rest) {
+                extensions.push(name);
+            }
             if parse_load_collation_directive(rest).is_some()
                 || parse_fixture_directive(rest).is_some()
             {
@@ -563,6 +586,9 @@ impl HarnessSources {
             builder = builder
                 .load_time_zone_data(&bytes)
                 .map_err(|e| format!("load-timezone: load tzdata.jtz: {}", e.message))?;
+        }
+        for name in &extensions {
+            builder = register_extension(builder, name)?;
         }
         Ok(builder.build())
     }
@@ -1168,6 +1194,11 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
             // `AT TIME ZONE` (timezones.md §11).
             if let Some(name) = parse_load_timezone_directive(rest) {
                 load_timezone(&env, &name)?;
+                continue;
+            }
+            // `# load-extension: <name>` is declared per file: `file_environment` registered the
+            // extension before the database opened, so at its own position it does nothing.
+            if parse_load_extension_directive(rest).is_some() {
                 continue;
             }
             // `# attach: <name>` (file-level) attaches a fresh empty read-write in-memory database to

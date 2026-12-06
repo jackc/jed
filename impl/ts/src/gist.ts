@@ -27,6 +27,7 @@ import { ioSteps, runSync, type Steps } from "./execution.ts";
 import { encodeRangeBody, MAX_TREE_DEPTH, readRangeBody } from "./format.ts";
 import { rangeContains, rangeOverlaps, rangeTotalCmp, rangeUnion } from "./range.ts";
 import type { Value } from "./value.ts";
+import type { HostGistEntry } from "./host_type.ts";
 
 // GIST_FANOUT is the maximum entries per GiST node (gist.md §4.1); the (N+1)-th triggers a median
 // picksplit. A pinned cross-core constant.
@@ -38,17 +39,28 @@ export const PAGE_GIST_INTERIOR = 6;
 
 // The query operator a GiST opclass serves. range_ops accelerates "overlaps" (&&) and "contains"
 // (@>); the scalar `=` opclass accelerates "equal" (=). A multi-column probe supplies one per column.
-export type GistStrategy = "overlaps" | "contains" | "equal";
+// "host" is a host opclass's operator (host-types.md §7): the query carries the symbol, and descent
+// and the leaf both ask the opclass's consistent; the scan's residual filter rechecks.
+export type GistStrategy = "overlaps" | "contains" | "equal" | "host";
 
 // The operator class of one column — the only type-specific part (gist.md §2). Range is range_ops
 // over a range column whose element ColType is elem; Scalar is the `=` opclass over a fixed-width
 // keyable scalar (whose bound is opaque key bytes the executor produces — no element type). A
 // multi-column index threads one per column.
-export type GistOpclass = { scalar: false; elem: ColType } | { scalar: true };
+// A host type's opclass (host-types.md §7) carries its registered (or placeholder) GiST entry.
+export type GistOpclass =
+  | { scalar: false; elem: ColType; host?: undefined }
+  | { scalar: true; host?: undefined }
+  | { scalar: false; host: HostGistEntry };
 
 export const GIST_SCALAR_OPCLASS: GistOpclass = { scalar: true };
 export function gistRangeOpclass(elem: ColType): GistOpclass {
   return { scalar: false, elem };
+}
+
+// gistOpsUsable reports whether every host opclass of a GiST index has its routines.
+export function gistOpsUsable(ops: readonly GistOpclass[]): boolean {
+  return ops.every((op) => op.host === undefined || op.host.usable());
 }
 
 type RangeVal = Value & { kind: "range" };
@@ -56,13 +68,22 @@ type RangeVal = Value & { kind: "range" };
 // One column's bounding key: a range value (range_ops) or a [min,max] pair over the order-preserving
 // key encoding (scalar `=`). A leaf's scalar component is the degenerate [v,v]. Narrowed by `"rng" in
 // b`. A tree bound is a GistBound[] — one component per indexed column (length 1 for GX1/GX2).
-export type GistBound = { rng: RangeVal } | { smin: Uint8Array; smax: Uint8Array };
+// A host opclass bound (host-types.md §7.1) is the opaque bytes its leafKey/union produce.
+export type GistBound =
+  | { rng: RangeVal }
+  | { smin: Uint8Array; smax: Uint8Array }
+  | { host: HostGistEntry; hb: Uint8Array };
 
 // One column's search operand: a range constant (rng) for &&/@>, or a scalar equality constant's
 // order-preserving KEY bytes (skey) for =. A multi-column probe supplies one per column.
 // `any` marks an unconstrained column: every component is consistent and every leaf matches. A
 // multi-column read bound uses it for a `col @> 'empty'` component (gist.md §5.2).
-export type GistQuery = { rng: RangeVal } | { skey: Uint8Array } | { any: true };
+// A host opclass query (strategy "host") is `col hostSym hostQ`.
+export type GistQuery =
+  | { rng: RangeVal }
+  | { skey: Uint8Array }
+  | { any: true }
+  | { hostSym: string; hostQ: Value };
 
 type GistLeafEntry = { bound: GistBound[]; skey: Uint8Array };
 type GistChildEntry = { bound: GistBound[]; node: GistNode };
@@ -106,6 +127,11 @@ function cmpBytes(a: Uint8Array, b: Uint8Array): number {
 // encodeComp serializes one component bound to its self-delimiting bytes (no outer length prefix —
 // the node codec adds the bound_len framing over the whole tuple).
 function encodeComp(op: GistOpclass, b: GistBound): Uint8Array {
+  if (op.host !== undefined) {
+    // A host bound: u16 len ‖ bytes (host-types.md §7.1).
+    const hb = (b as { hb: Uint8Array }).hb;
+    return joinBytes([be16(hb.length), hb]);
+  }
   if (!op.scalar) return encodeRangeBody(op.elem, (b as { rng: RangeVal }).rng);
   const s = b as { smin: Uint8Array; smax: Uint8Array };
   return joinBytes([be16(s.smin.length), s.smin, be16(s.smax.length), s.smax]);
@@ -113,6 +139,10 @@ function encodeComp(op: GistOpclass, b: GistBound): Uint8Array {
 
 // readComp reads one self-delimiting component bound starting at cur.pos, advancing it past the bound.
 function readComp(op: GistOpclass, buf: Uint8Array, cur: { pos: number }): GistBound {
+  if (op.host !== undefined) {
+    const n = readU16(buf, cur);
+    return { host: op.host, hb: takeBytes(buf, cur, n) };
+  }
   if (!op.scalar) {
     const v = readRangeBody(op.elem, buf, cur, "construct");
     if (v.kind !== "range") throw engineError("data_corrupted", "gist: bound is not a range");
@@ -143,6 +173,7 @@ function readBoundTuple(ops: GistOpclass[], buf: Uint8Array, cur: { pos: number 
 // compTotalCmp is the canonical total order over one component bound (gist.md §3): rangeTotalCmp for
 // ranges; the [min,max] key bytes lexicographically for scalars. Dispatched on the bound kind.
 function compTotalCmp(a: GistBound, b: GistBound): number {
+  if ("host" in a) return cmpBytes(a.hb, (b as { hb: Uint8Array }).hb);
   if ("rng" in a) return rangeTotalCmp(a.rng, (b as { rng: RangeVal }).rng);
   const bs = b as { smin: Uint8Array; smax: Uint8Array };
   const c = cmpBytes(a.smin, bs.smin);
@@ -161,6 +192,7 @@ function tupleTotalCmp(a: GistBound[], b: GistBound[]): number {
 // compUnion is the covering union of two component bounds — the convex-hull merge for ranges; the
 // componentwise [min(min), max(max)] (byte-wise, the order-preserving key order) for scalars.
 function compUnion(a: GistBound, b: GistBound): GistBound {
+  if ("host" in a) return { host: a.host, hb: a.host.union(a.hb, (b as { hb: Uint8Array }).hb) };
   if ("rng" in a) return { rng: mustUnion(a.rng, (b as { rng: RangeVal }).rng) };
   const bs = b as { smin: Uint8Array; smax: Uint8Array };
   return {
@@ -314,6 +346,11 @@ function sortChildren(children: GistChildEntry[]): void {
 // within the subtree's [min,max] key interval, so a query key outside it prunes safely.
 function descendComp(union: GistBound, query: GistQuery, strat: GistStrategy): boolean {
   if ("any" in query) return true;
+  if (strat === "host") {
+    const u = union as { host: HostGistEntry; hb: Uint8Array };
+    const q = query as { hostSym: string; hostQ: Value };
+    return u.host.consistent(u.hb, q.hostSym, q.hostQ);
+  }
   if (strat === "equal") {
     const u = union as { smin: Uint8Array; smax: Uint8Array };
     const q = (query as { skey: Uint8Array }).skey;
@@ -335,6 +372,12 @@ function tupleDescend(union: GistBound[], query: GistQuery[], strats: GistStrate
 // is the degenerate [v,v], so equality is min == query key.
 function leafMatchComp(bound: GistBound, query: GistQuery, strat: GistStrategy): boolean {
   if ("any" in query) return true;
+  if (strat === "host") {
+    // A leaf bound may be lossy: consistent admits, the scan's residual filter rechecks.
+    const b = bound as { host: HostGistEntry; hb: Uint8Array };
+    const q = query as { hostSym: string; hostQ: Value };
+    return b.host.consistent(b.hb, q.hostSym, q.hostQ);
+  }
   if (strat === "equal") {
     return (
       cmpBytes((bound as { smin: Uint8Array }).smin, (query as { skey: Uint8Array }).skey) === 0
@@ -481,7 +524,10 @@ export function gistLeafKey(ops: GistOpclass[], bound: GistBound[], skey: Uint8A
 // key (gist.md §4.1/§7). The executor knows the value; the tree owns the byte layout. A range carries
 // its element ColType (for encodeRangeBody); a scalar carries the value's already-encoded
 // order-preserving KEY bytes (gist.ts never encodes a value).
-export type GistLeafInput = { range: ColType; value: RangeVal } | { scalarKey: Uint8Array };
+export type GistLeafInput =
+  | { range: ColType; value: RangeVal }
+  | { scalarKey: Uint8Array }
+  | { host: HostGistEntry; hb: Uint8Array };
 
 // gistLeafKeyMulti builds a row's leaf-store key from one input per indexed column (the GIN term ‖
 // skey pattern) — each component's self-delimiting bytes in column order, then the storage key. For a
@@ -490,7 +536,10 @@ export function gistLeafKeyMulti(inputs: GistLeafInput[], skey: Uint8Array): Uin
   const ops: GistOpclass[] = [];
   const bound: GistBound[] = [];
   for (const inp of inputs) {
-    if ("range" in inp) {
+    if ("host" in inp) {
+      ops.push({ scalar: false, host: inp.host });
+      bound.push({ host: inp.host, hb: inp.hb });
+    } else if ("range" in inp) {
       ops.push(gistRangeOpclass(inp.range));
       bound.push({ rng: inp.value });
     } else {
@@ -549,6 +598,15 @@ export function gistBoundContains(outer: GistBound[], inner: GistBound[]): boole
   for (let i = 0; i < outer.length; i++) {
     const a = outer[i]!;
     const b = inner[i]!;
+    if ("host" in a) {
+      // A host bound covers another when their union is the outer bound itself (an unavailable
+      // opclass, whose routines are unknown, is not checked).
+      const bh = (b as { hb: Uint8Array }).hb;
+      if (a.host.usable() && a.hb.length > 0 && cmpBytes(a.host.union(a.hb, bh), a.hb) !== 0) {
+        return false;
+      }
+      continue;
+    }
     if ("rng" in a) {
       if (!rangeContains(a.rng, (b as { rng: RangeVal }).rng)) return false;
     } else {

@@ -30,6 +30,21 @@ import {
   newHostFunction,
 } from "./extension.ts";
 import { osKeyEntropy } from "./crypto.ts";
+import {
+  copyRegistration,
+  type HostCastSpec,
+  type HostGistOpclassSpec,
+  type HostOperatorSpec,
+  type HostRegistration,
+  type HostTypeEntry,
+  type HostTypeSpec,
+  registerHostCast,
+  registerHostGistOpclass,
+  registerHostOperator,
+  registerHostType,
+  remapSig,
+} from "./host_type.ts";
+import { OVERLOADABLE_OPERATORS } from "./operators.ts";
 import { crc32Ieee } from "./format.ts";
 import {
   type ClockSource,
@@ -46,10 +61,34 @@ type Contents = {
   property: PropertyTable | undefined;
   zones: Map<string, Zone>;
   functions: readonly HostFuncEntry[];
+  // The host types, casts and operators (host-types.md). The builder owns its entries; build() and
+  // toBuilder() copy them (freezeHosts), so an environment never sees a later registration.
+  hosts: HostRegistration;
   random: RandomSource;
   clock: ClockSource;
   keyEntropy: KeyEntropy;
 };
+
+// freezeHosts copies a builder's host registrations: the host type entries are copied and every
+// signature type in the functions, casts, operators and opclasses re-pointed to the copies.
+function freezeHosts(
+  functions: readonly HostFuncEntry[],
+  hosts: HostRegistration,
+): { functions: HostFuncEntry[]; hosts: HostRegistration } {
+  const remap = new Map<HostTypeEntry, HostTypeEntry>();
+  const copied = copyRegistration(hosts, remap);
+  return {
+    functions: functions.map((f) =>
+      remap.size === 0
+        ? f
+        : f.withSigs(
+            f.argTypes.map((t) => remapSig(t, remap)),
+            remapSig(f.result, remap),
+          ),
+    ),
+    hosts: copied,
+  };
+}
 
 // KeyEntropy is where an encrypted database draws its key material and nonces
 // (spec/fileformat/encrypted.md §8): the OS CSPRNG, or — for tests and the goldens only — an
@@ -85,6 +124,7 @@ function emptyContents(): Contents {
     property: undefined,
     zones: new Map(),
     functions: [],
+    hosts: { types: [], casts: [], operators: [] },
     random: osRandomSource(),
     clock: wallClock(),
     keyEntropy: { kind: "os" },
@@ -122,7 +162,10 @@ export class Environment {
       if (!folded.has(key)) folded.set(key, c.zones.get(name)!);
     }
     this.zoneSetFolded = folded;
-    this.hostFunctionSet = c.functions.length > 0 ? new HostFunctions(c.functions) : null;
+    this.hostFunctionSet =
+      c.functions.length > 0 || c.hosts.types.length > 0
+        ? new HostFunctions(c.functions, c.hosts.types, c.hosts.casts, c.hosts.operators)
+        : null;
     this.random = c.random;
     this.clock = c.clock;
     this.keyEntropy = c.keyEntropy;
@@ -141,11 +184,18 @@ export class Environment {
   // toBuilder returns a builder pre-filled with this environment's contents (shared by reference, not
   // copied). Building it unchanged yields an equivalent environment; this one is never affected.
   toBuilder(): EnvironmentBuilder {
+    const hs = this.hostFunctionSet;
+    const thawed = freezeHosts(hs?.entries() ?? [], {
+      types: [...(hs?.types ?? [])],
+      casts: [...(hs?.casts ?? [])],
+      operators: [...(hs?.operators ?? [])],
+    });
     return new EnvironmentBuilder({
       collations: new Map(this.collationSet),
       property: this.propertyTable,
       zones: new Map(this.zoneSet),
-      functions: this.hostFunctionSet?.entries() ?? [],
+      functions: thawed.functions,
+      hosts: thawed.hosts,
       random: this.random,
       clock: this.clock,
       keyEntropy: this.keyEntropy,
@@ -277,8 +327,51 @@ export class EnvironmentBuilder {
   // signatures, strict, a single-row or batch kernel. 22023 on a negative cost or not exactly one
   // kernel, 42704 on an unknown type, 42723 on a duplicate (name, argTypes) signature.
   registerFunction(spec: HostFunctionSpec): this {
-    const entry = newHostFunction(this.contents.functions, spec);
+    const entry = newHostFunction(this.contents.functions, this.contents.hosts.types, spec);
     this.contents.functions = [...this.contents.functions, entry];
+    return this;
+  }
+
+  // registerType registers a host type (spec/design/host-types.md §2), usable from SQL by its name.
+  // Register it before the functions, casts and operators that name it. 42602 for a name that is not
+  // a lowercase identifier, 42710 for a built-in type name or a host type already registered, 22023
+  // for an empty component identity or a missing input or output.
+  registerType(spec: HostTypeSpec): this {
+    registerHostType(this.contents.hosts, spec);
+    return this;
+  }
+
+  // registerCast registers a cast between a host type and another type, computed by a registered
+  // host function taking exactly the source and returning the target (host-types.md §5.2). A
+  // registered cast replaces the text input/output cast of the same pair. 42704 for an unknown type,
+  // 0A000 when neither type is a host type, 42P17 when they are the same, 42883 when no such function
+  // is registered, 42710 when the cast is already registered.
+  registerCast(spec: HostCastSpec): this {
+    registerHostCast(this.contents.hosts, this.contents.functions, spec);
+    return this;
+  }
+
+  // registerOperator binds a binary operator symbol, for operands of the given types, to a registered
+  // host function taking exactly (left, right) (extensibility.md §4.2.2). Built-in operators always
+  // resolve first. 42601 for a symbol jed does not lex, 0A000 for one that cannot be overloaded,
+  // 42704 for an unknown type, 42883 when no such function is registered, 42723 when the operator is
+  // already registered or a built-in operator already accepts the operand types.
+  registerOperator(spec: HostOperatorSpec): this {
+    registerHostOperator(
+      this.contents.hosts,
+      this.contents.functions,
+      OVERLOADABLE_OPERATORS,
+      spec,
+    );
+    return this;
+  }
+
+  // registerGistOpclass gives a registered host type its default GiST operator class
+  // (host-types.md §7). Each listed operator must already be registered with the type on the left.
+  // 42704 for an unknown type, 42710 when the type already has one, 42602 for an empty name, 22023
+  // for a missing union or consistent, 42883 for an operator that is not registered.
+  registerGistOpclass(typeName: string, spec: HostGistOpclassSpec): this {
+    registerHostGistOpclass(this.contents.hosts, typeName, spec);
     return this;
   }
 
@@ -297,11 +390,13 @@ export class EnvironmentBuilder {
   // build returns an immutable Environment holding a snapshot of the builder's contents.
   build(): Environment {
     const c = this.contents;
+    const frozen = freezeHosts(c.functions, c.hosts);
     return new Environment({
       collations: new Map(c.collations),
       property: c.property,
       zones: new Map(c.zones),
-      functions: c.functions,
+      functions: frozen.functions,
+      hosts: frozen.hosts,
       random: c.random,
       clock: c.clock,
       keyEntropy: c.keyEntropy,

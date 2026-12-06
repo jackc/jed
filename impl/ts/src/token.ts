@@ -58,6 +58,10 @@ export type TokenKind =
   | "overlaps" // && — the array overlap operator (a && b — do a and b share an element); two "&"
   //              scanned greedily, a lone "&" is a 42601 syntax error (spec/design/grammar.md §40)
   | "strictlyLeft" // << — the range strictly-left operator (a << b). Two "<". See range-functions.md §3 (RF3).
+  // <<= / >>= — lexed operators with no built-in meaning, for a host to overload
+  // (spec/design/host-types.md §6.1).
+  | "strictlyLeftEq"
+  | "strictlyRightEq"
   | "strictlyRight" // >> — the range strictly-right operator (a >> b). Two ">". See range-functions.md §3 (RF3).
   | "notExtendRight" // &< — the range not-extend-right operator (a &< b). "&" then "<". See range-functions.md §3.
   | "notExtendLeft" // &> — the range not-extend-left operator (a &> b). "&" then ">". See range-functions.md §3.

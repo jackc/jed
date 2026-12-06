@@ -49,6 +49,8 @@ pub(crate) fn datum_to_json(
         Value::Text(s) | Value::Bpchar(s) => json::write_json_string(s, out),
         // An enum is a JSON string of its label (spec/design/enum.md §2).
         Value::Enum(e) => json::write_json_string(&e.label, out),
+        // A host value is a JSON string of its output (host-types.md §3).
+        Value::Host(h) => json::write_json_string(&h.output(), out),
         // json embeds its text verbatim; jsonb its canonical (spaced) output.
         Value::Json(s) => out.push_str(s),
         Value::Jsonb(n) => out.push_str(&json::jsonb_out(n)),
@@ -156,6 +158,7 @@ pub(crate) fn datum_to_jsonb(
         Value::Decimal(d) => JsonNode::Number(d.clone()),
         Value::Text(s) | Value::Bpchar(s) => JsonNode::String(s.clone()),
         Value::Enum(e) => JsonNode::String(e.label.clone()),
+        Value::Host(h) => JsonNode::String(h.output()),
         Value::Json(s) => json::jsonb_in(s)?,
         Value::Jsonb(n) => n.clone(),
         Value::Composite(fields) => {
@@ -237,6 +240,7 @@ pub(crate) fn json_key_text(v: &Value, zone: &crate::timezone::ZoneRef) -> Resul
         }
         Value::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
         Value::Enum(e) => e.label.clone(),
+        Value::Host(h) => h.output(),
         Value::Int(n) => n.to_string(),
         Value::Decimal(d) => d.render(),
         Value::Text(s) | Value::Bpchar(s) => s.clone(),

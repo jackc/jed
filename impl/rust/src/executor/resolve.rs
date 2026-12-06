@@ -4,7 +4,8 @@
 
 use super::*;
 
-pub(crate) fn resolve_binary(
+/// The built-in resolution of a binary operator ([`resolve_binary`] adds the host operators).
+pub(crate) fn resolve_builtin_binary(
     scope: &Scope,
     op: BinaryOp,
     lhs: &Expr,
@@ -63,6 +64,20 @@ pub(crate) fn resolve_binary(
                 }
             }
             resolve_jsonb_delete(scope, true, lhs, rhs, rbase, agg, params)
+        }),
+        // No built-in operator uses `<<=` / `>>=` (host-types.md §6.1).
+        BinaryOp::StrictlyLeftEq | BinaryOp::StrictlyRightEq => outline(|| {
+            let (_, lt) = resolve(scope, lhs, None, agg, params)?;
+            let (_, rt) = resolve(scope, rhs, None, agg, params)?;
+            Err(EngineError::new(
+                SqlState::UndefinedFunction,
+                format!(
+                    "operator does not exist: {} {} {}",
+                    lt.type_name(),
+                    binary_op_symbol(op),
+                    rt.type_name()
+                ),
+            ))
         }),
         // `jsonb @? jsonpath` = jsonb_path_exists, `jsonb @@ jsonpath` = jsonb_path_match
         // (jsonpath.md §6). Both reuse the jsonpath kernels.
@@ -364,7 +379,10 @@ fn resolve_comparison(
             };
             Ok((rl, lt, rr, rt))
         })?,
-        _ => resolve_operand_pair(scope, lhs, rhs, agg, params)?,
+        _ => {
+            let (rl, lt, rr, rt) = resolve_operand_pair(scope, lhs, rhs, agg, params)?;
+            reconcile_host_comparison(scope, rl, lt, rr, rt)
+        }
     };
     // The rest of the arm runs in its own frame, off the recursive path (cost.md §7.1).
     outline(|| {
@@ -1596,7 +1614,7 @@ pub(crate) fn resolve_scalar_array_operands(
     // A bare string literal or parameter `x` beside an enum array takes the element's enum type
     // (`'sad' = ANY(moods)`, enum.md §2).
     if let ResolvedType::Array(e) = &at
-        && matches!(**e, ResolvedType::Enum(_))
+        && matches!(**e, ResolvedType::Enum(_) | ResolvedType::Host(_))
         && let Some((r, t)) = adopt_container_param(scope, lhs, e, params)?
     {
         (rl, lt) = (r, t);
@@ -1781,6 +1799,8 @@ pub(crate) fn binary_op_symbol(op: BinaryOp) -> &'static str {
         BinaryOp::JsonDeletePath => "#-",
         BinaryOp::JsonPathExists => "@?",
         BinaryOp::JsonPathMatch => "@@",
+        BinaryOp::StrictlyLeftEq => "<<=",
+        BinaryOp::StrictlyRightEq => ">>=",
     }
 }
 
@@ -2260,7 +2280,8 @@ pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
-        | ResolvedType::Enum(_) => None,
+        | ResolvedType::Enum(_)
+        | ResolvedType::Host(_) => None,
         // A datetime sibling offers its type so a string literal parses as that datetime.
         ResolvedType::Timestamp => Some(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
@@ -2437,7 +2458,8 @@ pub(crate) fn require_numeric_operand(ty: &ResolvedType) -> Result<()> {
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
-        | ResolvedType::Enum(_) => Err(type_error("arithmetic operators require numeric operands")),
+        | ResolvedType::Enum(_)
+        | ResolvedType::Host(_) => Err(type_error("arithmetic operators require numeric operands")),
     }
 }
 
@@ -2465,6 +2487,18 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         (JsonPath, _) | (_, JsonPath) => Err(EngineError::new(
             SqlState::UndefinedFunction,
             "operator does not exist: jsonpath is not comparable",
+        )),
+        // A host type compares only with its own type (an implicit cast reconciles two host types
+        // before this check, host-types.md §5.2) or a bare NULL.
+        (ResolvedType::Host(a), ResolvedType::Host(b)) if a.name == b.name => Ok(()),
+        (ResolvedType::Host(_), Null) | (Null, ResolvedType::Host(_)) => Ok(()),
+        (ResolvedType::Host(_), _) | (_, ResolvedType::Host(_)) => Err(EngineError::new(
+            SqlState::UndefinedFunction,
+            format!(
+                "operator does not exist: {} = {}",
+                lt.type_name(),
+                rt.type_name()
+            ),
         )),
         // An enum compares only with a value of its own enum type (or a bare NULL), by sort key.
         // Another enum type or any typed non-enum operand is `42883` — PostgreSQL's "operator does

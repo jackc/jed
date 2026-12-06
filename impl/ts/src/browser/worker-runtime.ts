@@ -13,6 +13,17 @@ import type { BrowserCreateOptions } from "./async.ts";
 
 export type { EnvironmentBuilder } from "../environment.ts";
 export type { HostFunctionSpec, HostKernel, HostBatchKernel, Volatility } from "../extension.ts";
+export { hostValue } from "../host_type.ts";
+export type {
+  CastContext,
+  HostCastSpec,
+  HostGistOpclassSpec,
+  HostGistOperatorSpec,
+  HostOperatorSpec,
+  HostTypeInput,
+  HostTypeOutput,
+  HostTypeSpec,
+} from "../host_type.ts";
 export { EngineError } from "../errors.ts";
 export { Decimal } from "../decimal.ts";
 export * from "../value.ts";

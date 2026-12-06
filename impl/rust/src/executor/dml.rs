@@ -742,7 +742,7 @@ impl Engine {
                 for (_, check) in &mut view_checks {
                     self.fold_uncorrelated_in_rexpr(check, &bound, ctx, &mut meter.accrued)?;
                 }
-                let q = self.exec_query_plan(&plan, &[], &bound, ctx)?;
+                let mut q = self.exec_query_plan(&plan, &[], &bound, ctx)?;
 
                 // Arity: the SELECT's output column count must match the target — checked before
                 // any row is produced, so it fires even when the source returns zero rows.
@@ -763,6 +763,7 @@ impl Engine {
                 // column's TYPE must be assignable to its target column. Fires even at zero rows
                 // (this is the difference from per-row checking). The per-row `store_value` in
                 // `insert_rows` then still range-checks values (22003) and enforces NOT NULL.
+                let mut store_casts = Vec::new();
                 for (i, col) in columns.iter().enumerate() {
                     if let Some(p) = provided[i] {
                         match &col.ty {
@@ -793,8 +794,19 @@ impl Engine {
                             // type record to addr" (42846).
                             // An enum column also takes a bare string literal, read by `enum_in`
                             // per row (spec/design/enum.md §2).
-                            Type::Enum(_) => {
+                            Type::Enum(_) | Type::Host(_) => {
                                 let src = &q.column_types[p];
+                                // A host source of another type stores through a registered
+                                // assignment (or implicit) cast (host-types.md §5.2), applied per
+                                // row below.
+                                if let Some(c) = host_store_cast(
+                                    self.session.env.functions(),
+                                    src,
+                                    &resolved_type_of_col(&col.ty, self),
+                                ) {
+                                    store_casts.push((p, c));
+                                    continue;
+                                }
                                 let literal = matches!(src, ResolvedType::Text)
                                     && super::plan_query::output_column_is_string_literal(
                                         &source, p,
@@ -842,6 +854,12 @@ impl Engine {
                 // plus the RETURNING projection; storing the rows themselves stays unmetered.
                 // One meter keeps one ceiling over the whole statement.
                 meter.charge(q.cost);
+                apply_host_store_casts(
+                    self.session.env.functions(),
+                    &store_casts,
+                    &mut q.rows,
+                    &mut meter,
+                )?;
                 let (affected, returned) = self.run_insert_rows(
                     &table,
                     db.as_deref(),
@@ -934,7 +952,8 @@ impl Engine {
                 | Type::Array(_)
                 | Type::Composite(_)
                 | Type::Record(_)
-                | Type::Enum(_) => {
+                | Type::Enum(_)
+                | Type::Host(_) => {
                     resolve_container_assign(&scope, col, e, &mut AggCtx::Forbidden, ptypes)?
                 }
             };
@@ -1993,7 +2012,8 @@ impl Engine {
                         | Type::Range(_)
                         | Type::Array(_)
                         | Type::Record(_)
-                        | Type::Enum(_) => (
+                        | Type::Enum(_)
+                        | Type::Host(_) => (
                             ScalarType::Int32, // unused (col_type drives the check)
                             Some(self.read_snap().resolve_col_type(&col.ty)),
                         ),
@@ -4340,7 +4360,8 @@ impl Engine {
                     | Type::Range(_)
                     | Type::Array(_)
                     | Type::Record(_)
-                    | Type::Enum(_) => (
+                    | Type::Enum(_)
+                    | Type::Host(_) => (
                         ScalarType::Int32,
                         Some(scope.catalog.read_snap().resolve_col_type(&col.ty)),
                     ),
@@ -4386,7 +4407,8 @@ impl Engine {
                 | Type::Range(_)
                 | Type::Array(_)
                 | Type::Record(_)
-                | Type::Enum(_) => {
+                | Type::Enum(_)
+                | Type::Host(_) => {
                     // A composite, range, array, or enum column: the RHS adapts (a bare string literal
                     // via record_in/range_in/array_in, a bare NULL to the typed NULL) or must
                     // resolve to the SAME container type; an anonymous ROW(…) expression is 0A000
