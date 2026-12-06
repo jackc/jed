@@ -78,7 +78,7 @@ pub enum ScalarType {
 
 impl ScalarType {
     /// The single canonical name used in all output (determinism — CLAUDE.md §10).
-    pub fn canonical_name(self) -> &'static str {
+    pub const fn canonical_name(self) -> &'static str {
         match self {
             ScalarType::Int16 => "i16",
             ScalarType::Int32 => "i32",
@@ -297,64 +297,35 @@ impl ScalarType {
         )
     }
 
-    /// Fixed storage width in bytes (the KEY-encoding width — the bare key body, no presence tag —
-    /// for the fixed-width keyable types): the three integers, the two `i64`-microsecond
-    /// timestamps (which reuse the i64 codec — spec/design/timestamp.md), `uuid` (16 bytes), and
-    /// `boolean` (1 byte — the `bool-byte` key, spec/design/encoding.md §2.9). Used by the index
-    /// tail-slot skip (each self-delimiting component is `0x01` NULL or `0x00` + this many bytes).
-    /// The variable-width `text`/`bytea` and the self-describing `decimal`/`interval` are never
-    /// keys / never serialized through this path (spec/fileformat/format.md), so calling it on
-    /// them is a bug. (boolean's VALUE codec has its own 1-byte branch and likewise never reaches
-    /// here; this width is the key path only.)
+    /// Fixed storage width in bytes — the KEY-encoding width, the bare key body, no presence tag —
+    /// of a type whose layout class has a constant key width (layout-classes.md §3): bool 1, int16
+    /// 2, int32 4, int64 8 (the integers, date, time and the two timestamps), float32 4, float64 8,
+    /// bytes(n) n (uuid 16). Used by the index tail-slot skip (each self-delimiting component is
+    /// `0x01` NULL or `0x00` + this many bytes) and the fixed-width value codecs. The INTERVAL class
+    /// is excepted: its 16-byte span key is constant-width, but every consumer of this width (the
+    /// tail-slot skip, the table-key peel, the foreign-key reverse tail, the adjacency merge of key
+    /// intervals, the estimator's key width, the streaming top-k) admits it only by §3's pin change
+    /// "Fixed-width table-key peel … adds interval"; the index key slot and the leaf's fixed key take
+    /// interval's width from `class_key_width`. A float or bytes(n) body is not an integer: callers
+    /// branch on the type before the integer decode path. Calling it on a type without such a width
+    /// (a variable-width class, or interval) is a bug.
     pub fn width_bytes(self) -> usize {
-        match self {
-            ScalarType::Bool => 1,
-            ScalarType::Int16 => 2,
-            ScalarType::Int32 => 4,
-            ScalarType::Int64
-            | ScalarType::Timestamp
-            | ScalarType::Timestamptz
-            | ScalarType::Time => 8,
-            ScalarType::Uuid => 16,
-            // `date` is a fixed-width 4-byte i32 day count (reuses the i32 codec — it is a
-            // key this slice, like timestamp; spec/design/date.md).
-            ScalarType::Date => 4,
-            // The float types are fixed-width (binary32 = 4 bytes, binary64 = 8) — the value
-            // codec writes the IEEE bytes big-endian, no length prefix (spec/fileformat/format.md).
-            ScalarType::Float32 => 4,
-            ScalarType::Float64 => 8,
-            ScalarType::Text
-            | ScalarType::Bpchar
-            | ScalarType::Decimal
-            | ScalarType::Bytea
-            | ScalarType::Interval
-            | ScalarType::Json
-            | ScalarType::Jsonb
-            | ScalarType::JsonPath => {
-                unreachable!(
-                    "text/decimal/bytea/interval/json/jsonb are not serialized through the fixed-width codec; width_bytes covers integers + uuid + boolean + timestamps + floats"
-                )
-            }
+        match self.peel_width() {
+            0 => unreachable!(
+                "{} has no fixed key width (variable-width class or interval)",
+                self.canonical_name()
+            ),
+            w => w,
         }
     }
 
-    /// Whether this scalar has a fixed KEY-encoding width — i.e. exactly the types `width_bytes`
-    /// returns a value for, the complement of the variable-width `text`/`decimal`/`bytea`/`interval`.
-    /// These two MUST agree: any caller that skips a key component by `width_bytes` (the index
-    /// tail-slot skip, executor.rs) is sound only when this returns true, so the index-bound
-    /// pushdown gates on it (a variable-width tail column ⇒ no pushdown, full scan instead).
+    /// Whether this scalar has a fixed KEY-encoding width — exactly the types `width_bytes` returns
+    /// a value for (interval excepted, as there). These two MUST agree: any caller that skips a key
+    /// component by `width_bytes` (the index tail-slot skip, executor.rs) is sound only when this
+    /// returns true, so the index-bound pushdown gates on it (a variable-width tail column ⇒ no
+    /// pushdown, full scan instead).
     pub fn is_fixed_width(self) -> bool {
-        !matches!(
-            self,
-            ScalarType::Text
-                | ScalarType::Bpchar
-                | ScalarType::Decimal
-                | ScalarType::Bytea
-                | ScalarType::Interval
-                | ScalarType::Json
-                | ScalarType::Jsonb
-                | ScalarType::JsonPath
-        )
+        self.peel_width() > 0
     }
 
     /// Inclusive minimum value (integer-only).
@@ -455,7 +426,7 @@ impl ScalarType {
     }
 
     /// All types, for exhaustive iteration in tests.
-    pub fn all() -> [ScalarType; 19] {
+    pub const fn all() -> [ScalarType; 19] {
         [
             ScalarType::Int16,
             ScalarType::Int32,

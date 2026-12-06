@@ -127,21 +127,6 @@ impl PointStoreScan {
     }
 }
 
-/// Whether a column's resolved size is its stored payload length — a scalar `text`, `bytea`, or
-/// `json` (never a composite, array, or range): the types an eager-lane buffer may hold by
-/// reference (spec/design/large-values.md §16).
-fn string_payload(ty: &ColType) -> bool {
-    matches!(
-        ty,
-        ColType::Scalar(
-            crate::types::ScalarType::Text
-                | crate::types::ScalarType::Bpchar
-                | crate::types::ScalarType::Bytea
-                | crate::types::ScalarType::Json
-        ) | ColType::Host(_)
-    )
-}
-
 /// Build the leaf source from a store's paging context + column types (disjoint from `rows`). Free
 /// function (not a `&self` method) so the borrow is of `paging`/`col_types` only — `rows` stays free
 /// to be mutated alongside it.
@@ -812,7 +797,10 @@ impl TableStore {
                 continue;
             }
             if let Value::Unfetched(u) = v {
-                if buffer[i] && u.is_large_form() && string_payload(&self.col_types[i]) {
+                if buffer[i]
+                    && u.is_large_form()
+                    && crate::format::string_payload(&self.col_types[i])
+                {
                     u.mark_buffered();
                     continue;
                 }

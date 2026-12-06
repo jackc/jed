@@ -5,6 +5,7 @@
 //! key encoders (encode_key_value/encode_typed_key/encode_array_key, encode_bound_key).
 
 use super::*;
+use crate::layout_gen::LayoutClass;
 
 impl ScanBound {
     /// Whether this bound needs the general eager materialize path (`materialize_rel` / the DML
@@ -310,14 +311,26 @@ impl KeySlot {
 
     /// The slot form of a scalar key component of type `ty`; `collated` selects the sort-key form
     /// of a non-`C` text key. `None` for a type with no key encoding.
+    ///
+    /// By layout class (layout-classes.md §3): a constant key width is an unframed fixed slot (the
+    /// interval class's 16-byte span included); decimal has its own self-delimiting form; a
+    /// varbytes type with an equality is terminated-escaped (a collatable one under a non-`C`
+    /// collation takes its sort key). jsonb, and the varbytes types without an equality (json,
+    /// jsonpath), have no B-tree key.
     pub(crate) fn for_scalar(ty: ScalarType, collated: bool) -> Option<KeySlot> {
-        Some(KeySlot::asc(match ty {
-            ScalarType::Text | ScalarType::Bpchar if collated => KeySlotKind::Collated,
-            ScalarType::Text | ScalarType::Bpchar | ScalarType::Bytea => KeySlotKind::Terminated,
-            ScalarType::Decimal => KeySlotKind::Decimal,
-            ScalarType::Interval => KeySlotKind::Fixed(16),
-            ScalarType::Json | ScalarType::Jsonb | ScalarType::JsonPath => return None,
-            _ => KeySlotKind::Fixed(ty.width_bytes()),
+        let w = ty.class_key_width();
+        Some(KeySlot::asc(if w > 0 {
+            KeySlotKind::Fixed(w)
+        } else if ty.is_class(LayoutClass::Decimal) {
+            KeySlotKind::Decimal
+        } else if ty.is_class(LayoutClass::Varbytes) && ty.has_equality() {
+            if collated && ty.is_text_like() {
+                KeySlotKind::Collated
+            } else {
+                KeySlotKind::Terminated
+            }
+        } else {
+            return None;
         }))
     }
 
@@ -6012,26 +6025,23 @@ pub(crate) fn gin_element_admitted(elem: &ColType) -> bool {
     }
 }
 
-/// Does the scalar `=` GiST opclass admit this column type (spec/design/gist.md §6)? The FIXED-WIDTH
-/// keyables — integers, boolean, uuid, date, timestamp, timestamptz — whose bound is `[min, max]`
-/// over the order-preserving key encoding, compared as raw bytes (no decode, no collation).
-/// `is_gin_element_type`'s set minus the floats, interval, and text, kept a separate predicate so the two surfaces evolve independently.
+/// Does the scalar `=` GiST opclass admit this column type (spec/design/gist.md §6)? A type with an
+/// equality whose layout class's key IS its body at a constant width (bool, int*, bytes(n) —
+/// layout-classes.md §3), so the bound is `[min, max]` over the key bytes compared raw (no decode,
+/// no collation). The float classes (a canonicalized key) are §3's GiST-`=` widening row.
 pub(crate) fn is_gist_scalar_type(ty: &Type) -> bool {
-    ty.is_integer()
-        || ty.is_bool()
-        || ty.is_uuid()
-        || ty.is_timestamp()
-        || ty.is_timestamptz()
-        || ty.is_date()
-        || ty.is_time()
+    matches!(ty.as_scalar(), Some(s) if s.has_equality() && s.key_is_body_fixed())
 }
 
 /// A keyable scalar the GiST scalar `=` opclass will eventually admit but defers this slice
-/// (spec/design/gist.md §6/§11): the VARIABLE-width / collation-sensitive keyables — `text`,
-/// `bytea`, `decimal`, `interval`. A column of one of these is `0A000` ("not supported yet"), not
-/// `42704` (it is on the roadmap, like each GIN element type before it).
+/// (spec/design/gist.md §6/§11): a type with an equality of the varbytes, decimal or interval
+/// class (`text`, `bpchar`, `bytea`, `decimal`, `interval`). A column of one is `0A000` ("not
+/// supported yet"), not `42704` (it is on the roadmap, like each GIN element type before it).
 pub(crate) fn is_gist_deferred_scalar_type(ty: &Type) -> bool {
-    ty.is_text_like() || ty.is_bytea() || ty.is_decimal() || ty.is_interval()
+    matches!(ty.as_scalar(), Some(s) if s.has_equality()
+        && (s.is_class(LayoutClass::Varbytes)
+            || s.is_class(LayoutClass::Decimal)
+            || s.is_class(LayoutClass::Interval)))
 }
 
 /// A GIN index's entry keys for one row (spec/design/gin.md §4): one entry per DISTINCT non-NULL

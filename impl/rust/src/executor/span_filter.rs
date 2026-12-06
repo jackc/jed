@@ -11,6 +11,7 @@
 //! evaluator instead — so results, charges, and errors are the evaluator's by construction.
 
 use super::*;
+use crate::layout_gen::LayoutClass;
 use crate::pmap::Node;
 
 /// The scratch row a lane feeds the ordinary evaluator: column `c` holds record `i`'s resolved value
@@ -469,12 +470,16 @@ fn compile_atom<'a>(
                 _ => return None,
             };
             let (k, charge) = constant_operand(other, env)?;
+            // A varbytes type using its class's equality — byte identity (layout-classes.md §3):
+            // text and bytea (not bpchar, whose equality is custom; not json, which has none).
+            let class_eq =
+                |s: &ScalarType| s.is_class(LayoutClass::Varbytes) && s.uses_class_equality();
             let (text, k, k_width) = match (&col_types[col], k) {
-                (ColType::Scalar(s), Value::Text(t)) if s.is_text() => {
+                (ColType::Scalar(s), Value::Text(t)) if class_eq(s) && s.is_text() => {
                     let w = t.chars().count();
                     (true, t.into_bytes(), w)
                 }
-                (ColType::Scalar(s), Value::Bytea(b)) if s.is_bytea() => {
+                (ColType::Scalar(s), Value::Bytea(b)) if class_eq(s) => {
                     let w = b.len();
                     (false, b, w)
                 }
@@ -518,9 +523,23 @@ fn compile_atom<'a>(
                 return None;
             };
             let (elem, scalar) = match elem_ty.as_ref() {
-                ColType::Scalar(s) if s.is_text() => (ElemCodec::Text, *s),
-                ColType::Scalar(s) if s.is_bytea() => (ElemCodec::Bytea, *s),
-                ColType::Scalar(s) if s.is_integer() => (ElemCodec::Fixed(s.width_bytes()), *s),
+                // text and bytea elements, a varbytes type using its class's equality
+                // (layout-classes.md §3): equal bodies ⇔ equal elements.
+                ColType::Scalar(s)
+                    if s.is_class(LayoutClass::Varbytes) && s.uses_class_equality() =>
+                {
+                    let codec = if s.is_text() {
+                        ElemCodec::Text
+                    } else {
+                        ElemCodec::Bytea
+                    };
+                    (codec, *s)
+                }
+                // The integer TYPES of an integer class; the temporal ones are §3's
+                // array-containment widening row, a pin change of its own.
+                ColType::Scalar(s) if s.is_integer() => {
+                    (ElemCodec::Fixed(s.class_body_width()), *s)
+                }
                 _ => return None,
             };
             let (k, charge) = constant_operand(other, env)?;

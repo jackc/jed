@@ -65,6 +65,8 @@ pub mod integrity_kinds;
 mod interval;
 mod json;
 mod jsonpath;
+mod layout;
+mod layout_gen;
 mod leaf_vec;
 mod lexer;
 mod lz4;

@@ -528,3 +528,128 @@ fn cost_schedule_matches_spec() {
         assert_eq!(weight(id), u["weight"].as_integer().unwrap(), "{id} weight");
     }
 }
+
+/// Every built-in scalar's layout row against scalars.toml (spec/design/layout-classes.md §3): each
+/// type has exactly one row, its class and rules are the spec's, and a type's
+/// `encoding.width_bytes` is its class's constant body and key width — the widths the value codec,
+/// the leaf slot and the key slot read from the class. Mirrors Go's TestLayoutClassesMatchSpec.
+#[test]
+fn layout_classes_match_spec() {
+    use crate::layout_gen::{LAYOUT_CLASSES, LayoutClass, RULE_CLASS, RULE_CUSTOM, RULE_NONE};
+    let v: toml::Value = toml::from_str(&spec("types/scalars.toml")).unwrap();
+    let types = v["type"].as_array().expect("[[type]] array");
+    let mut seen = Vec::new();
+    for t in types {
+        let id = t["id"].as_str().unwrap();
+        let st = ScalarType::from_name(id).unwrap_or_else(|| panic!("unknown type id {id}"));
+        seen.push(st);
+        let row = st.layout();
+        assert_eq!(row.id, id, "{id}: layout row");
+        let mut class = LAYOUT_CLASSES[row.class as usize].name.to_string();
+        if row.param != 0 {
+            class = format!("{class}({})", row.param);
+        }
+        assert_eq!(Some(class.as_str()), t["class"].as_str(), "{id} class");
+        let rule = |key: &str| match t.get(key).map(|r| r.as_str()) {
+            None => RULE_CLASS,
+            Some(Some("custom")) => RULE_CUSTOM,
+            Some(Some("none")) => RULE_NONE,
+            Some(other) => panic!("{id} {key}: unknown rule {other:?}"),
+        };
+        assert_eq!(
+            (row.equality, row.order, row.key),
+            (rule("equality"), rule("order"), rule("key")),
+            "{id}: rules disagree with scalars.toml"
+        );
+        match t
+            .get("encoding")
+            .and_then(|e| e.get("width_bytes"))
+            .and_then(|w| w.as_integer())
+        {
+            Some(w) => assert_eq!(
+                (st.class_body_width() as i64, st.class_key_width() as i64),
+                (w, w),
+                "{id}: class widths vs width_bytes"
+            ),
+            // interval's body is 16 bytes but scalars.toml gives it no width_bytes (its body is
+            // multi-field; encoding.md §2.10).
+            None => assert!(
+                st.class_body_width() == 0 || st.is_class(LayoutClass::Interval),
+                "{id}: class body width {} but no width_bytes",
+                st.class_body_width()
+            ),
+        }
+    }
+    for st in ScalarType::all() {
+        assert!(
+            seen.contains(&st),
+            "{}: in the core but not scalars.toml",
+            st.canonical_name()
+        );
+    }
+}
+
+/// The generated class table (layout_gen.rs) against spec/types/layout_classes.toml, in order: each
+/// class's index, name, widths and properties.
+#[test]
+fn layout_class_table_matches_spec() {
+    use crate::layout_gen::{LAYOUT_CLASSES, WIDTH_PARAM, WIDTH_TYPMOD, WIDTH_VARIABLE};
+    let v: toml::Value = toml::from_str(&spec("types/layout_classes.toml")).unwrap();
+    let classes = v["class"].as_array().expect("[[class]] array");
+    assert_eq!(classes.len(), LAYOUT_CLASSES.len(), "class count");
+    let width = |w: &toml::Value| match (w.as_integer(), w.as_str()) {
+        (Some(n), _) => n as i32,
+        (None, Some("param")) => WIDTH_PARAM,
+        (None, Some("typmod")) => WIDTH_TYPMOD,
+        (None, Some("variable")) => WIDTH_VARIABLE,
+        other => panic!("unknown width {other:?}"),
+    };
+    for (i, (c, info)) in classes.iter().zip(LAYOUT_CLASSES).enumerate() {
+        let id = c["id"].as_str().unwrap();
+        assert_eq!(info.class as usize, i, "{id}: index");
+        assert_eq!(info.name, id, "class {i} name");
+        assert_eq!(info.body_width, width(&c["body_width"]), "{id} body_width");
+        assert_eq!(info.key_width, width(&c["key_width"]), "{id} key_width");
+        assert_eq!(
+            info.key_is_body,
+            c["key"].as_str() == Some("body"),
+            "{id} key"
+        );
+        assert_eq!(
+            info.equality_bytes,
+            c["equality"].as_str() == Some("bytes"),
+            "{id} equality"
+        );
+        assert_eq!(
+            info.order_bytes,
+            c["order"].as_str() == Some("bytes"),
+            "{id} order"
+        );
+        assert_eq!(Some(info.integer), c["integer"].as_bool(), "{id} integer");
+        assert_eq!(Some(info.numeric), c["numeric"].as_bool(), "{id} numeric");
+        assert_eq!(Some(info.string), c["string"].as_bool(), "{id} string");
+    }
+}
+
+/// `is_spillable` is the exact complement of `fixed_value_width` for every storable scalar column
+/// (format.rs): a bytes(n) class (uuid) is fixed, never spillable. Mirrors Go's
+/// TestLayoutVariableIsComplementOfFixed.
+#[test]
+fn layout_variable_is_complement_of_fixed() {
+    use crate::catalog::ColType;
+    use crate::format::{fixed_value_width, is_spillable};
+    for st in ScalarType::all() {
+        if st == ScalarType::JsonPath {
+            continue; // not storable as a column
+        }
+        let ct = ColType::Scalar(st);
+        let fixed = fixed_value_width(&ct).is_some();
+        assert_ne!(
+            fixed,
+            is_spillable(&ct),
+            "{}: fixed={fixed} spillable={}",
+            st.canonical_name(),
+            is_spillable(&ct)
+        );
+    }
+}

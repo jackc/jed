@@ -153,7 +153,14 @@ from the table-key peel, the integer lane taking the integer types only), each a
 change. The table is the result of step 1's line-by-line check of every list (2026-12-06): the
 key-width row, the GiST row and the two array rows were found then, as were two lists that
 duplicate another (a second key-width list in Rust, the string-payload list in Rust and
-TypeScript), which step 1 folds into the class test.
+TypeScript), which step 1 folds into the class test. Two type lists stay by name after step 1:
+the keyable-scalar list that admits an array's element as a key (it follows a type's key and
+equality rules, so it becomes a rule test in step 4, where a missing key rule is decided — today it
+refuses `json[]`, `jsonpath[]` and `jsonb[]` keys), and the list of types a string literal adapts
+to (a property of input parsing, not of layout; it becomes the category rule of step 5). The
+hash-join key and statistics-distribution gates exclude the json types by name (`json`, `jsonpath`
+have no equality; `jsonb` has one but no hash or distribution form yet); they become rule tests
+with step 4.
 
 The class set and each class's properties are shared data,
 [../types/layout_classes.toml](../types/layout_classes.toml), and each built-in type's class is a

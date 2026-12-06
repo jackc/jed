@@ -233,11 +233,11 @@ use leaf_compact::{
     ArrAcc, DictAcc, ForFacts, Item, LEAF_FLAG_FIXED_KEY, LEAF_FLAG_PREFIX, REGION_ARR,
     REGION_DICT, REGION_FOR, TAG_INLINE_BARE, arr_bits, arr_elem_width, arr_elems, arr_saving,
     be_uint, dict_saving, for_kind1_saving, for_width, get_bits, leaf_prefix_len, put_be_uint,
-    put_bits, span_item, string_payload,
+    put_bits, span_item,
 };
 pub(crate) use leaf_compact::{
     DistinctGroup, LeafScan, LeafShape, LeafSizes, SplitFacts, index_shape, leaf_overhead,
-    leaf_prefix_saving,
+    leaf_prefix_saving, string_payload,
 };
 #[cfg(test)]
 pub(crate) use leaf_lazy::leaf_patch_check;
@@ -1559,13 +1559,12 @@ fn encode_scalar(ty: ScalarType, v: &Value) -> Vec<u8> {
 /// (spec/design/large-values.md §12). A **composite** is treated as spillable — its opaque inline
 /// body spills via the same overflow + LZ4 path when a record exceeds `RECORD_MAX`
 /// (spec/design/composite.md §4); a small composite is never actually chosen by the plan.
-fn is_spillable(ty: &ColType) -> bool {
+pub(crate) fn is_spillable(ty: &ColType) -> bool {
     match ty {
-        // json/jsonb are variable-length document bodies that ride the same overflow + LZ4 path
+        // A variable-width layout class (layout-classes.md §3): varbytes (text, bpchar, bytea,
+        // json), jsonb, and decimal — json/jsonb document bodies ride the same overflow + LZ4 path
         // as text/bytea when a record exceeds RECORD_MAX (spec/design/json.md §2/§4).
-        ColType::Scalar(s) => {
-            s.is_text_like() || s.is_bytea() || s.is_decimal() || s.is_json() || s.is_jsonb()
-        }
+        ColType::Scalar(s) => s.class_variable(),
         // A fixed-width decimal slot never leaves its leaf (format.md v51).
         ColType::FixedDecimal { .. } => false,
         ColType::Composite { .. } => true,
@@ -1617,26 +1616,11 @@ fn record_max(cap: usize, k: usize) -> usize {
 /// slots; variable regions are a value directory + tagged codec bytes (NULL = a zero-length span).
 pub(crate) fn fixed_value_width(ty: &ColType) -> Option<usize> {
     match ty {
-        ColType::Scalar(s) => match s {
-            ScalarType::Int16 => Some(2),
-            ScalarType::Int32 => Some(4),
-            ScalarType::Int64 => Some(8),
-            ScalarType::Bool => Some(1),
-            ScalarType::Uuid => Some(16),
-            ScalarType::Timestamp | ScalarType::Timestamptz | ScalarType::Time => Some(8),
-            ScalarType::Date => Some(4),
-            ScalarType::Interval => Some(16),
-            ScalarType::Float64 => Some(8),
-            ScalarType::Float32 => Some(4),
-            // jsonpath is not storable as a column (type code 20 is reserved — a value reaching
-            // the codec panics there); classed variable defensively.
-            ScalarType::Text
-            | ScalarType::Bpchar
-            | ScalarType::Decimal
-            | ScalarType::Bytea
-            | ScalarType::Json
-            | ScalarType::Jsonb
-            | ScalarType::JsonPath => None,
+        // Every type whose layout class has a constant body width (layout-classes.md §3); a
+        // varbytes, decimal (without a slot) or jsonb body is variable.
+        ColType::Scalar(s) => match s.class_body_width() {
+            0 => None,
+            w => Some(w),
         },
         ColType::FixedDecimal { width, .. } => Some(*width as usize),
         // An enum is a variable-length (kind 0) column (format.md v57).

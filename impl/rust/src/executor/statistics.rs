@@ -316,19 +316,8 @@ pub(crate) struct StatisticsProbe {
 
 /// Whether a column type has the numeric distance statistics.md §6.2 interpolates over.
 fn statistics_interpolates(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Scalar(
-            ScalarType::Int16
-                | ScalarType::Int32
-                | ScalarType::Int64
-                | ScalarType::Date
-                | ScalarType::Time
-                | ScalarType::Timestamp
-                | ScalarType::Timestamptz
-                | ScalarType::Decimal
-        )
-    )
+    // A numeric layout class: the integer classes and decimal (layout-classes.md §3).
+    matches!(ty, Type::Scalar(s) if s.class_numeric())
 }
 
 /// `floor(S × (v - lo) / (hi - lo))` for `lo < v < hi` (statistics.md §6.2), or `None` when the

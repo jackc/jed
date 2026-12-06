@@ -1739,22 +1739,10 @@ impl Engine {
                         .div_ceil(4);
                 return false;
             }
-            !matches!(
-                col.ty,
-                Type::Scalar(
-                    ScalarType::Int16
-                        | ScalarType::Int32
-                        | ScalarType::Int64
-                        | ScalarType::Bool
-                        | ScalarType::Uuid
-                        | ScalarType::Timestamp
-                        | ScalarType::Timestamptz
-                        | ScalarType::Float32
-                        | ScalarType::Float64
-                        | ScalarType::Date
-                        | ScalarType::Time
-                )
-            )
+            // A layout class with a constant key width (layout-classes.md §3), the interval class
+            // excepted (`is_fixed_width`): admitting it is §3's top-k widening row, a pin change
+            // (it moves the statement's query-memory thresholds).
+            !matches!(col.ty, Type::Scalar(s) if s.is_fixed_width())
         }) {
             return false;
         }

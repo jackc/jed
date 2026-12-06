@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::leaf_pfor::PforAcc;
 use super::{
-    Cap, ColType, Disp, ScalarType, Unfetched, Value, all_inline_size, fixed_value_width,
-    never_inline, plan_dispositions, planning_payload,
+    Cap, ColType, Disp, Unfetched, Value, all_inline_size, fixed_value_width, never_inline,
+    plan_dispositions, planning_payload,
 };
 
 /// Leaf flags bit 0: every key of the tree has one length, stored once; no key directory.
@@ -72,19 +72,25 @@ pub(crate) struct LeafShape {
     pub(crate) fixed_bytes: usize,
 }
 
-/// Whether a column's content payload is a resident value's string body verbatim.
+/// Whether a column's content payload is a resident value's string body verbatim: a scalar of a
+/// string class (varbytes — text, bpchar, bytea, json), or a host type (never a composite, array,
+/// or range). These are also the types an eager-lane buffer may hold by reference, their resolved
+/// size being the stored payload length (spec/design/large-values.md §16).
 pub(crate) fn string_payload(ty: &ColType) -> bool {
-    matches!(ty, ColType::Scalar(s) if s.is_text_like() || s.is_bytea() || s.is_json())
-        || matches!(ty, ColType::Host(_))
+    match ty {
+        ColType::Scalar(s) => s.class_string(),
+        ColType::Host(_) => true,
+        _ => false,
+    }
 }
 
-/// The element width of an `i16[]` / `i32[]` / `i64[]` column, or 0.
+/// The element width of an `i16[]` / `i32[]` / `i64[]` column (the packed array region, kind 4),
+/// or 0. Integer TYPES only, not the integer class: lifting the packed region to every fixed-width
+/// class element is the layout-classes.md §3 row "Packed array region (kind 4)".
 pub(crate) fn arr_elem_width(ty: &ColType) -> usize {
     match ty {
         ColType::Array(e) => match **e {
-            ColType::Scalar(ScalarType::Int16) => 2,
-            ColType::Scalar(ScalarType::Int32) => 4,
-            ColType::Scalar(ScalarType::Int64) => 8,
+            ColType::Scalar(s) if s.is_integer() => s.class_body_width(),
             _ => 0,
         },
         _ => 0,
@@ -92,62 +98,33 @@ pub(crate) fn arr_elem_width(ty: &ColType) -> usize {
 }
 
 /// Whether a primary-key member of this type has a value body that is, byte for byte, its key
-/// encoding. Floats and `interval` are not: their keys canonicalize.
+/// encoding: a class whose key is its body at a constant width. Floats and `interval` are not:
+/// their keys canonicalize.
 fn key_derivable(ty: &ColType) -> bool {
-    matches!(
-        ty,
-        ColType::Scalar(
-            ScalarType::Int16
-                | ScalarType::Int32
-                | ScalarType::Int64
-                | ScalarType::Bool
-                | ScalarType::Uuid
-                | ScalarType::Timestamp
-                | ScalarType::Timestamptz
-                | ScalarType::Date
-                | ScalarType::Time
-        )
-    )
+    matches!(ty, ColType::Scalar(s) if s.key_is_body_fixed())
 }
 
-/// The width of a scalar's fixed-width key encoding, or `None` when its key varies in length.
+/// The width of a scalar's fixed-width key encoding (its class key width), or `None` when its key
+/// varies in length.
 fn fixed_key_width(ty: &ColType) -> Option<usize> {
     match ty {
-        ColType::Scalar(s) => match s {
-            ScalarType::Int16 => Some(2),
-            ScalarType::Int32 | ScalarType::Date | ScalarType::Float32 => Some(4),
-            ScalarType::Int64
-            | ScalarType::Time
-            | ScalarType::Timestamp
-            | ScalarType::Timestamptz
-            | ScalarType::Float64 => Some(8),
-            ScalarType::Bool => Some(1),
-            ScalarType::Uuid | ScalarType::Interval => Some(16),
-            _ => None,
+        ColType::Scalar(s) => match s.class_key_width() {
+            0 => None,
+            w => Some(w),
         },
         _ => None,
     }
 }
 
 /// Whether a stored fixed-width column takes base plus offsets: its value body is the sign-flipped
-/// big-endian integer body of at most 8 bytes. The 16-byte decimal slot (format v61) is always a
-/// plain region.
+/// big-endian integer body of at most 8 bytes — an integer class, or a 2/4/8-byte decimal slot. The
+/// 16-byte decimal slot (format v61) is always a plain region.
 pub(super) fn for_eligible(ty: &ColType) -> bool {
-    matches!(
-        ty,
-        ColType::Scalar(
-            ScalarType::Int16
-                | ScalarType::Int32
-                | ScalarType::Int64
-                | ScalarType::Timestamp
-                | ScalarType::Timestamptz
-                | ScalarType::Date
-                | ScalarType::Time
-        ) | ColType::FixedDecimal {
-            width: 2 | 4 | 8,
-            ..
-        }
-    )
+    match ty {
+        ColType::Scalar(s) => s.class_integer(),
+        ColType::FixedDecimal { width, .. } => matches!(width, 2 | 4 | 8),
+        _ => false,
+    }
 }
 
 impl LeafShape {
