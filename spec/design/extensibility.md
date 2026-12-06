@@ -40,7 +40,7 @@
 > review.** The material changes from the previous draft: the `TypeExpr` type model (§3) replaces
 > the loose "in-memory `Type` gains arms" framing; the capability ladder splits **Equatable from
 > Ordered** and drops the host key *decoder* (§3/§4.3); the extension `type_code` is corrected from
-> the stale `14` (which collides with the landed composite type) to the **next free `21`** (§6);
+> the stale `14` (which collides with the landed composite type) to the **next free code** (`21` then; `25` now, §6);
 > **component identity** becomes a five-field version tuple, not one "version" (§6/§7); host function
 > collision is **signature-level, not name-level** (§4.2); the index connection gains
 > **resolved-dependency persistence** (§8, a soundness fix) and the **opclass registry** (§8.2);
@@ -497,7 +497,7 @@ storable-first and rejected key use with `0A000` until the order-preserving enco
 
 | Ladder reached | On-disk | Keys/index | Difficulty |
 |---|---|---|---|
-| **Storable / Equatable / Ordered** | `type_code = 21` (extension) + a **length-framed opaque body** jed round-trips without understanding | `0A000` | easy–medium — "store my domain value, get it back, sort it" is single-core G1 |
+| **Storable / Equatable / Ordered** | `type_code = 25` (extension) + a **length-framed opaque body** jed round-trips without understanding | `0A000` | easy–medium — "store my domain value, get it back, sort it" is single-core G1 |
 | **Keyable** | (as above) | PK/index allowed; the order-preserving key bytes are the cross-core obligation | hard — the full G2/G3 byte contract lands here (multi-core only) |
 | **Indexed** | (as above) + opclass routines (§8.2) | GIN/GiST | hardest — deepest determinism surface (GiST tree bytes) |
 
@@ -609,13 +609,15 @@ They feel like one decision; they are not. The seam ships with every built-in ar
 Extensibility introduces what jed has not needed until now beyond composite: a **persisted host-type
 catalog** — the `pg_type` analog. Today the "type catalog" is the compiled-in
 [../types/scalars.toml](../types/scalars.toml), referenced on disk by a stable `u8` type code
-(0–20 are allocated — [../fileformat/format.md](../fileformat/format.md) *Stable type codes*; **21
-is the next free**). Built-in types stay compiled-in and keep their codes. The additions:
+(0–24 are allocated as of `format_version` 66 — [../fileformat/format.md](../fileformat/format.md)
+*Stable type codes*; **25 is the next free**). Built-in types stay compiled-in and keep their codes.
+The additions:
 
-- **The extension `type_code` is `21`, not `14`.** (`14` is the *landed* composite type — the
-  previous draft's `type_code = 14` for "extension" was a stale collision. `15` array, `16` date,
-  `17` range, `18`/`19` json/jsonb, `20` jsonpath are also taken.) A column of a host scalar type
-  stores `type_code = 21` + a reference (a per-database `DatabaseTypeId`) into the persisted host-type
+- **The extension `type_code` is the next free code — `25` today.** Earlier drafts named `14` and
+  then `21`; both have since been taken (`14` composite, `15` array, `16` date, `17` range,
+  `18`/`19` json/jsonb, `20` jsonpath (reserved), `21` enum, `22` domain, `23` bpchar, `24` time).
+  Take whichever code is free when host scalar types land. A column of a host scalar type
+  stores `type_code = 25` + a reference (a per-database `DatabaseTypeId`) into the persisted host-type
   catalog. Composite columns keep `type_code = 14`; the persisted-catalog machinery composite already
   established (`entry_kind`-tagged catalog entries; from v56 a group of the catalog tree's keys,
   [../fileformat/format.md](../fileformat/format.md))
@@ -624,7 +626,8 @@ is the next free**). Built-in types stay compiled-in and keep their codes. The a
   (`composite` | `host-scalar`), the **component identity** (§7), and — for composites — the **ordered
   field list** (`(field-name, type-ref)` pairs). This mirrors PG exactly (built-in and user types
   coexist in one `pg_type`) and, when a host scalar type first lands, is the deepest structural
-  change — bump `format_version` **30** (the next free; currently 29) and record it in
+  change — bump `format_version` to the next free version (currently 66, so **67** if nothing lands
+  first) and record it in
   [../fileformat/format.md](../fileformat/format.md).
 - **Composite on-disk body** = NULL-bitmap ‖ field bodies (value-codec, declaration order). Fully
   described by the persisted field list ⇒ **self-describing / portable** (§4.1) — *already true*.
@@ -1142,7 +1145,7 @@ cleanup, not a prerequisite. A suggested sequence:
      persists a per-check dependency list (`format_version` 35) and refuses writes on mismatch; a
      `DEFAULT` persists nothing and resolves lazily. Generated columns are out of scope: jed has none.
 5. **Opaque host scalar *types*** (Storable/Equatable/Ordered) + **derived `array<host-type>`** (§3.1,
-   §4.3, `type_code 21`, the next free `format_version`; 31–35 are taken) + the **graded reopen verdict**
+   §4.3, `type_code 25`, the next free `format_version` — 67 while v66 is current) + the **graded reopen verdict**
    (§11, extended from the step-4 index-only form to all object kinds).
 6. **Keyable** host scalar types (order-preserving encoder + the invariant harness, §3.2/§12).
 7. **Host GIN/GiST opclasses** (§8.2) behind the unified seam.
@@ -1167,7 +1170,7 @@ When a section here is ratified, update **in the same change** (mirrors [determi
 - **[../fileformat/format.md](../fileformat/format.md)** — the per-index **host-function dependency
   list** (`index_flags` bit2 + the dep tuple) at **`format_version 31`** (✅ done, §14 step 4); the
   per-check dependency list (`check_flags` bit0) at **`format_version 35`** (✅ done, §7.1 — step 4b);
-  the `type_code = 21` host-type catalog + opaque-framed body come later at the next free
+  the `type_code = 25` host-type catalog + opaque-framed body come later at the next free
   `format_version` (§14 step 5).
 - **[../functions/catalog.toml](../functions/catalog.toml)** — confirm the runtime function registry
   reuses the entry shape; the `cost` field is already live.
@@ -1196,9 +1199,9 @@ When a section here is ratified, update **in the same change** (mirrors [determi
 | §3 | The `TypeExpr` model + the capability ladder + the closed container axis | **proposed** (composite arm is **landed**) |
 | §4.1 | Composite types (derived codec, G2 free, self-describing) | **landed as a type**; composite-**as-key** **landed** (§14 step 2, `composite-field-slots` [encoding.md §2.15](encoding.md); array-of-composite element the lone remaining `0A000`) |
 | §4.2 | Host scalar functions (registry, signature overloads, vectorized, cost, volatility) | **landed** (all 3 cores): registry + resolve + eval seam, exact-signature overloading, cost charged/gated, strict, wrong-type-caught, 42723 (§14 step 3); **plus** `component_id`/`semantic_version` + index-backing (§14 step 4); **plus** the batched column-in/column-out kernel ABI (§4.2.1), batched at the buffered projection, the streaming primary-key scan (projection + `WHERE`), and the streaming sort/spool emission. Non-strict, container args, cross-core *taint enforcement*, and batching at the remaining sites still deferred |
-| §4.3 | Host scalar types (Storable→Indexed ladder, `type_code 21`, opaque) | **proposed** |
+| §4.3 | Host scalar types (Storable→Indexed ladder, `type_code 25`, opaque) | **proposed** |
 | §5 | Dispatch — registry the many, inline the few (§5.1 splits the **seam** from the **dogfood**; function seam first) | **built** for built-in scalar functions + aggregates *and* the **host function injection seam** (§14 step 3, all 3 cores): a host kernel is reached by id through the frozen registry alongside the inlined built-in arms. Type-vtable depth (Fork A) + the type-method seam (step 5) **proposed** |
-| §6 | Persisted host-type catalog + on-disk representation (`type_code 21`, next free `format_version`) | **proposed** (the per-index host-dep list of step 4 landed at `format_version 31`) |
+| §6 | Persisted host-type catalog + on-disk representation (`type_code 25`, next free `format_version`) | **proposed** (the per-index host-dep list of step 4 landed at `format_version 31`) |
 | §7 | Registration — **Model B (registry-only, no SQL DDL)**; lean `component_id` + `semantic_version` | **landed for functions** (§14 step 4, all 3 cores); §7.1 host functions in `DEFAULT`/`CHECK` **landed** (step 4b, all 3 cores, `format_version 35`); the full 5-field tuple + host-type catalog **proposed** |
 | §8 | The index connection — expression indexes (resolved-dependency persistence) + opclass registry | **§8.1 landed** (all 3 cores, `format_version 31`, §14 step 4); §8.2 opclass registry **proposed** |
 | §9 | Cost — cooperative accounting + admission, **not** a sandbox | **proposed** (adopts [cost.md](cost.md) §6) |
