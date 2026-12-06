@@ -58,11 +58,20 @@ def bool_field(c, f)
   v
 end
 
+# A class's descriptor byte (format.md type code 25): 0..255, unique.
+def code_field(c, id)
+  v = c.fetch("code") { fail!("#{CLASSES}: class #{id}: missing code") }
+  fail!("#{CLASSES}: class #{id}: code must be 0..255") unless v.is_a?(Integer) && v.between?(0, 255)
+  v
+end
+
 def classes
   @classes ||= begin
     cs = TomlRB.load_file(CLASSES).fetch("class")
     ids = cs.map { |c| c.fetch("id") }
     fail!("#{CLASSES}: duplicate class id") unless ids.uniq.size == ids.size
+    codes = cs.map { |c| c["code"] }
+    fail!("#{CLASSES}: duplicate class code") unless codes.uniq.size == codes.size
     cs.map do |c|
       id = c["id"]
       fail!("#{CLASSES}: class id #{id.inspect} must be lowercase") unless id.match?(/\A[a-z][a-z0-9]*\z/)
@@ -81,6 +90,7 @@ def classes
         id: id, body: body, key_body: key == "body", key_width: keyw,
         eq_bytes: c["equality"] == "bytes", ord_bytes: c["order"] == "bytes",
         integer: bool_field(c, "integer"), numeric: bool_field(c, "numeric"), string: bool_field(c, "string"),
+        code: code_field(c, id), host: bool_field(c, "host"),
       }
     end
   end
@@ -140,6 +150,8 @@ def rust_file
               integer: #{c[:integer]},
               numeric: #{c[:numeric]},
               string: #{c[:string]},
+              code: #{c[:code]},
+              host: #{c[:host]},
           },
     RS
   end.map { |t| indent(t, 4) }.join("\n")
@@ -190,6 +202,10 @@ def rust_file
         pub integer: bool,
         pub numeric: bool,
         pub string: bool,
+        /// The class's byte in a host type's descriptor (format.md, type code 25).
+        pub code: u8,
+        /// A host type may claim the class.
+        pub host: bool,
     }
 
     /// Every class, in declaration order (index = the enum's discriminant).
@@ -221,7 +237,7 @@ def go_file
   infos = classes.map do |c|
     "\t{class: layout#{pascal(c[:id])}, name: \"#{c[:id]}\", bodyWidth: #{c[:body]}, keyIsBody: #{c[:key_body]}, " \
       "keyWidth: #{c[:key_width]}, equalityBytes: #{c[:eq_bytes]}, orderBytes: #{c[:ord_bytes]}, " \
-      "integer: #{c[:integer]}, numeric: #{c[:numeric]}, stringClass: #{c[:string]}},"
+      "integer: #{c[:integer]}, numeric: #{c[:numeric]}, stringClass: #{c[:string]}, code: #{c[:code]}, host: #{c[:host]}},"
   end.join("\n")
   rows = scalars.map do |s|
     "\t{id: \"#{s[:id]}\", class: layout#{pascal(s[:cls])}, param: #{s[:param]}, equality: #{s[:eq]}, " \
@@ -267,6 +283,10 @@ def go_file
     	integer       bool
     	numeric       bool
     	stringClass   bool
+    	// code is the class's byte in a host type's descriptor (format.md, type code 25).
+    	code uint8
+    	// host reports a class a host type may claim.
+    	host bool
     }
 
     // layoutClasses is every class, indexed by layoutClass.
@@ -305,6 +325,8 @@ def ts_file
           integer: #{c[:integer]},
           numeric: #{c[:numeric]},
           string: #{c[:string]},
+          code: #{c[:code]},
+          host: #{c[:host]},
         },
     TS
   end.map { |t| indent(t, 2) }.join("\n")
@@ -341,6 +363,10 @@ def ts_file
       integer: boolean;
       numeric: boolean;
       string: boolean;
+      // The class's byte in a host type's descriptor (format.md, type code 25).
+      code: number;
+      // A host type may claim the class.
+      host: boolean;
     }
 
     // Every class, in declaration order.

@@ -572,7 +572,7 @@ func (t dataType) AsScalar() (scalarType, bool) {
 // meets a bytea operand: a comparison pairs a host type only with itself (host-types.md §3).
 func (t dataType) keyScalar() (scalarType, bool) {
 	if t.Host != nil && t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil {
-		return scalarBytea, true
+		return t.Host.keyScalar(), true
 	}
 	return t.AsScalar()
 }

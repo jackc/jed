@@ -376,7 +376,7 @@ func gistEntries(columns []catColumn, cols []int, storageKey []byte, row storedR
 		if v.kind == ValNull {
 			return nil, nil // any NULL excluded column → row not indexed (the §7 NULL rule)
 		}
-		if col.Type.Host != nil {
+		if col.Type.Host != nil && !col.Type.Host.gistScalar() {
 			// A host opclass: the row body's LeafKey (host-types.md §7.1).
 			g := col.Type.Host.entry.gist
 			if g == nil {
@@ -516,6 +516,9 @@ func ginElementAdmitted(elem colType) bool {
 // bytes(n) — layout-classes.md §3), so the bound is [min,max] over the key bytes compared raw (no
 // decode, no collation). The float classes (a canonicalized key) are §3's GiST-`=` widening row.
 func isGistScalarType(ty dataType) bool {
+	if ty.Host != nil {
+		return ty.Host.gistScalar()
+	}
 	s, ok := ty.AsScalar()
 	return ok && s.hasEquality() && s.keyIsBodyFixed()
 }
@@ -1828,6 +1831,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 				}
 			}
 		}
+		hostLiteralSlots(values, table.Columns, provided)
 		rowExprs, err := db.resolveInsertRowExprs(values, table.Columns, provided, ctx.bindings, ptypes)
 		if err != nil {
 			return outcome{}, err
@@ -1986,6 +1990,28 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 		db.markEstimatorMutation(ins.DB, ins.Table)
 	}
 	return dmlOutcome(retNames, retTypes, returned, affected, meter.Accrued), nil
+}
+
+// hostLiteralSlots makes each literal slot that targets a host-type column, other than a string
+// literal (the type's input reads it) or NULL, a general-expression slot: the literal then types as
+// it does in any expression and stores through a registered assignment or implicit cast, as the same
+// value from INSERT … SELECT does (host-types.md §5.2). Idempotent, so a re-planned statement is
+// unchanged by it.
+func hostLiteralSlots(values []insertValue, columns []catColumn, provided []int) {
+	for i, col := range columns {
+		p := provided[i]
+		if p < 0 || p >= len(values) || !col.Type.IsHost() {
+			continue
+		}
+		iv := &values[p]
+		if iv.IsDefault || iv.IsParam || iv.IsRow || iv.IsArray || iv.IsExpr ||
+			iv.Lit.Kind == literalNull || iv.Lit.Kind == literalText {
+			continue
+		}
+		lit := iv.Lit
+		iv.IsExpr = true
+		iv.Expr = &exprNode{Kind: exprLiteral, Literal: &lit, Pos: iv.LitPos}
+	}
 }
 
 // valueExprs is the resolved general-expression slots of an INSERT VALUES list
@@ -2249,6 +2275,7 @@ func (db *engine) resolveInsertValuesPlan(ins *insert, ctx cteCtx, vw *viewWrite
 				}
 			}
 		}
+		hostLiteralSlots(values, table.Columns, provided)
 		rowExprs, err := db.resolveInsertRowExprs(values, table.Columns, provided, ctx.bindings, ptypes)
 		if err != nil {
 			return nil, err

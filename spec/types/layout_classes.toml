@@ -39,6 +39,11 @@ schema_version = 1
 #               (statistics.md): the integer classes and decimal.
 # string        true when a column's values are byte strings: the dictionary region (kind 2)
 #               and the variable-width span directory serve it.
+# code          the class's byte in a host type's descriptor (../fileformat/format.md, type code
+#               25; layout-classes.md §9). Stable: never renumbered.
+# host          true when a host type may claim the class in this format version
+#               (layout-classes.md §14 item 5; host-types.md §2.1). A descriptor naming any other
+#               class is XX001.
 #
 # --- what a class gives (derived, layout-classes.md §3) -------------------------
 # fixed leaf slot, eager decode, flat logical size   body_width is not "variable" (decimal: when
@@ -59,6 +64,8 @@ schema_version = 1
 
 [[class]]
 id = "bool"
+code = 1
+host = false
 body_width = 1
 key = "body"
 key_width = 1
@@ -70,6 +77,8 @@ string = false
 
 [[class]]
 id = "int16"
+code = 2
+host = true
 body_width = 2
 key = "body"
 key_width = 2
@@ -81,6 +90,8 @@ string = false
 
 [[class]]
 id = "int32"
+code = 3
+host = true
 body_width = 4
 key = "body"
 key_width = 4
@@ -92,6 +103,8 @@ string = false
 
 [[class]]
 id = "int64"
+code = 4
+host = true
 body_width = 8
 key = "body"
 key_width = 8
@@ -103,6 +116,8 @@ string = false
 
 [[class]]
 id = "float32"
+code = 5
+host = false
 body_width = 4
 key = "canonical"
 key_width = 4
@@ -114,6 +129,8 @@ string = false
 
 [[class]]
 id = "float64"
+code = 6
+host = false
 body_width = 8
 key = "canonical"
 key_width = 8
@@ -125,6 +142,8 @@ string = false
 
 [[class]]
 id = "bytes"
+code = 7
+host = true
 body_width = "param"
 key = "body"
 key_width = "param"
@@ -136,6 +155,8 @@ string = false
 
 [[class]]
 id = "interval"
+code = 8
+host = false
 body_width = 16
 key = "span"
 key_width = 16
@@ -147,6 +168,8 @@ string = false
 
 [[class]]
 id = "decimal"
+code = 9
+host = false
 body_width = "typmod"
 key = "decimal"
 key_width = "variable"
@@ -158,6 +181,8 @@ string = false
 
 [[class]]
 id = "varbytes"
+code = 0
+host = true
 body_width = "variable"
 key = "terminated"
 key_width = "variable"
@@ -169,6 +194,8 @@ string = true
 
 [[class]]
 id = "jsonb"
+code = 10
+host = false
 body_width = "variable"
 key = "jsonb"
 key_width = "variable"

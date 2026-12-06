@@ -17,12 +17,42 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 67)
+## Version scope (`format_version` 68)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **68** — **host layout classes**
+([../design/layout-classes.md](../design/layout-classes.md) §9, step 2 of its §13;
+[../design/host-types.md](../design/host-types.md) §2.1, §8). A host type's descriptor (type code
+25) gains its layout class:
+
+```
+u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version
+‖ u8 class ‖ u8 n (class bytes only) ‖ u8 flags
+```
+
+`class` is the class's `code` in [../types/layout_classes.toml](../types/layout_classes.toml), one
+a host may claim (`host = true`: `varbytes` 0, `int16` 2, `int32` 3, `int64` 4, `bytes` 7); `n`,
+present only for `bytes`, is `1 … 255`; `flags` bit 6 (`0x40`) marks a type that registers its own
+GiST opclass, so a GiST component bound over it is the host's `u16 bound_len ‖ bound bytes` (v67's
+form); without it, a GiST index over an `int*` or `bytes(n)` host column takes the scalar `=`
+opclass's `[min, max]` key-blob bound, as over the built-in type of its class. Every other bit is
+`0`, and bit 6 on an integer class is invalid. Anything else is `XX001`. **The class
+decides every other byte rule of a code-25 value**, exactly as for the built-in type of that
+class: `varbytes` is a `bytea` (code 7) as in v67; `int16`/`int32`/`int64` are `i16`/`i32`/`i64`
+(codes 1/2/3) — the `int-be-signflip` body and key, the fixed leaf slot, base plus offsets (kinds 1
+and 6), primary-key elision from the leaf, interpolating statistics; `bytes(n)` is `n` raw bytes —
+no length prefix in the value codec, a fixed `n`-byte leaf slot, the bytes themselves as the key
+(unframed, constant width), primary-key elision, a step-only histogram — and for `n` = 2, 4 or 8
+also kinds 1 and 6 over the `i16`/`i32`/`i64` its body would encode. `bytes(16)` is byte-for-byte
+`uuid` (code 8). An array of an integer-class host type takes the packed element region (kind 4)
+an array of the integer type of that width takes. A file with no host type is byte-identical to
+v67 apart from the version byte and the meta CRC; a `varbytes` host type's descriptor grows by two
+bytes (class 0, then flags: `0x40` for `inet` and `cidr`, which register `inet_ops`). The `host_inet_table` and `host_layouts_table` goldens pin the shapes.
+Readers accept only the exact current version.
 
 `format_version` **67** — **host types**, scalar types a host registers
 ([../design/host-types.md](../design/host-types.md)). The *Stable type codes* gain **`25` = host
@@ -1723,7 +1753,7 @@ Independent of any in-memory enum discriminant (which may be reordered):
 | 21 | enum (a user-defined enum type — followed by `u16 name_len` + the type name, **not** a fixed body; v57 — [../design/enum.md](../design/enum.md)) |
 | 23 | `bpchar` (`char(n)` — a `text`-shaped body and typmod slot; every byte rule of `text` applies, only the key strips trailing spaces; v60 — [../design/bpchar.md](../design/bpchar.md)) |
 | 24 | `time` (a time of day — i64 microseconds since midnight, `0 … 86 400 000 000`; every byte rule of `timestamp` applies, including the `u8 ts_precision` typmod slot; v66 — [../design/time.md](../design/time.md)) |
-| 25 | host type (a type a host registers — followed by its descriptor `u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version`; every byte rule of `bytea` applies to its value; v67 — [../design/host-types.md](../design/host-types.md)) |
+| 25 | host type (a type a host registers — followed by its descriptor `u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version ‖ u8 class ‖ u8 n (bytes only) ‖ u8 flags`; every byte rule of the built-in type of its layout class applies to its value; v67, class v68 — [../design/host-types.md](../design/host-types.md) §8) |
 | 22 | domain (a user-defined domain — followed by `u16 name_len` + the domain's name; it adds no value body: a value is its base type's; v58 — [../design/domain.md](../design/domain.md)) |
 | 20 | `jsonpath` (**RESERVED, not yet landed** — a compiled-path type stored as normalized source text, a `text`-shaped body; [../design/jsonpath.md §1](../design/jsonpath.md)) |
 

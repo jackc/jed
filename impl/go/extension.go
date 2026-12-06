@@ -246,13 +246,14 @@ func (f *hostFuncEntry) checkResult(out Value) (Value, error) {
 		if res == nil {
 			return Value{}, f.resultTypeError()
 		}
-		if id := res.internID(); out.num != id {
-			if out.hostType().name != res.name {
-				return Value{}, f.resultTypeError()
-			}
-			out.num = id
+		if out.hostType() == res {
+			return out, nil
 		}
-		return out, nil
+		if out.hostType().name != res.name {
+			return Value{}, f.resultTypeError()
+		}
+		// Bind it to the declared type, checking what its class can hold (host-types.md §2.1).
+		return bindHost(out, res)
 	}
 	if !valueMatchesResult(out, f.result) {
 		return Value{}, f.resultTypeError()
@@ -307,7 +308,7 @@ func (f *hostFuncEntry) coerceArg(i int, v Value) (out Value, needed bool) {
 	switch {
 	case f.argTypes[i].host != nil:
 		if v.kind == ValHost && v.hostType() != f.argTypes[i].host {
-			return hostValueOf(f.argTypes[i].host, v.str()), true
+			return retagHost(v, f.argTypes[i].host), true
 		}
 		return v, false
 	case f.argTypes[i].scalar == scalarDecimal && v.kind == ValInt:

@@ -28,7 +28,11 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 67 # v67: host types — type code 25 + the descriptor u16 name_len ‖ name ‖ u16
+VERSION = 68 # v68: a host type's descriptor gains its layout class — ‖ u8 class ‖ u8 n (class bytes only)
+# ‖ u8 flags (bit 6: the type registers its own GiST opclass) — and the class decides every other byte
+# rule of a code-25 value, as for the built-in type of that class (../design/host-types.md §8,
+# ../design/layout-classes.md §9): varbytes a bytea, int16/32/64 an i16/i32/i64, bytes(n) n raw bytes.
+# v67: host types — type code 25 + the descriptor u16 name_len ‖ name ‖ u16
 # component_len ‖ component_id ‖ u32 version wherever a type is persisted (a column, a composite field, an
 # array element, a domain's base, a host-function dependency type); a host value is a bytea for every
 # byte rule; a host GiST bound is u16 len ‖ bytes (../design/host-types.md §8).
@@ -708,20 +712,57 @@ end
 # --- host types (v67, ../design/host-types.md) ------------------------------------------------
 #
 # A host type is registered by the host, not stored as a catalog entry: the file records its identity
-# (the descriptor) wherever it is used. The goldens are written with the inet example extension
-# (host-types.md §11), so its two types are the host types in scope for every fixture. A member (a
-# column or field hash) of a host type, or an array of one, is ERASED to bytea (or bytea[]) with
-# `host:` its descriptor hash — type code 25 is a bytea for every byte rule but the descriptor.
-def htype(name, component, version = 0) = { name: name, component: component, version: version }
+# (the descriptor) wherever it is used. The goldens are written with the inet and layouts example
+# extensions (host-types.md §11), so their types are the host types in scope for every fixture. A
+# member (a column or field hash) of a host type, or an array of one, is ERASED to the built-in type
+# of its layout class (v68, host_class_type) with `host:` its descriptor hash — type code 25 is that
+# type for every byte rule but the descriptor.
+#
+# `cls` is the class's `code` in ../types/layout_classes.toml (varbytes 0, int16 2, int32 3, int64 4,
+# bytes 7), `width` the n of bytes(n), `gist` whether the type registers its own GiST opclass.
+def htype(name, component, version = 0, cls: 0, width: nil, gist: false)
+  { name: name, component: component, version: version, cls: cls, width: width, gist: gist }
+end
 
-HOST_TYPES = { "inet" => htype("inet", "jed.example/inet"),
-               "cidr" => htype("cidr", "jed.example/inet") }.freeze
+HOST_CLASS_VARBYTES = 0
+HOST_CLASS_BYTES = 7
+HOST_INT_CLASSES = { 2 => "i16", 3 => "i32", 4 => "i64" }.freeze
+
+HOST_TYPES = { "inet" => htype("inet", "jed.example/inet", gist: true),
+               "cidr" => htype("cidr", "jed.example/inet", gist: true),
+               "ord16" => htype("ord16", "jed.example/layouts", cls: 2),
+               "ord32" => htype("ord32", "jed.example/layouts", cls: 3),
+               "ord64" => htype("ord64", "jed.example/layouts", cls: 4),
+               "hex3" => htype("hex3", "jed.example/layouts", cls: HOST_CLASS_BYTES, width: 3),
+               "hex8" => htype("hex8", "jed.example/layouts", cls: HOST_CLASS_BYTES, width: 8),
+               "hex16" => htype("hex16", "jed.example/layouts", cls: HOST_CLASS_BYTES, width: 16) }.freeze
 
 HOST_TYPE_CODE = 25
+HOST_FLAG_GIST = 0x40
 
-# The descriptor bytes: u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version.
+# The built-in type a host type's bytes are, by its class (host-types.md §8): bytea for varbytes, the
+# integer of an integer class; for bytes(n), uuid at n = 16, the integer of that width at n = 2, 4 or 8
+# (its n bytes are the int-be-signflip body of that integer in every byte rule, base plus offsets
+# included — a fixture writes such a value as that integer), else the generic `bytes(n)` below.
+def host_class_type(h)
+  return "bytea" if h[:cls] == HOST_CLASS_VARBYTES
+  return HOST_INT_CLASSES.fetch(h[:cls]) if HOST_INT_CLASSES.key?(h[:cls])
+  raise "host type #{h[:name]}: class #{h[:cls]} is not one a host may claim" unless h[:cls] == HOST_CLASS_BYTES
+
+  { 16 => "uuid", 2 => "i16", 4 => "i32", 8 => "i64" }.fetch(h[:width], "bytes(#{h[:width]})")
+end
+
+# The generic bytes(n) type's width, or nil: n raw bytes with no length prefix in the value codec, a
+# fixed n-byte leaf slot, the bytes themselves as an unframed key (so a primary-key member is elided).
+def bytes_n_width(type) = type.is_a?(String) && type =~ /\Abytes\((\d+)\)\z/ ? Regexp.last_match(1).to_i : nil
+
+# The descriptor bytes: u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version ‖ u8 class
+# ‖ u8 n (class bytes only) ‖ u8 flags.
 def host_descriptor(h)
-  u16(h[:name].bytesize) + h[:name].b + u16(h[:component].bytesize) + h[:component].b + u32(h[:version])
+  out = u16(h[:name].bytesize) + h[:name].b + u16(h[:component].bytesize) + h[:component].b + u32(h[:version])
+  out << [h[:cls]].pack("C")
+  out << [h[:width]].pack("C") if h[:cls] == HOST_CLASS_BYTES
+  out << [h[:gist] ? HOST_FLAG_GIST : 0].pack("C")
 end
 
 # The built-in type names and aliases a host type may not take (host-types.md §2): every scalar and
@@ -745,11 +786,26 @@ def read_host_descriptor(buf, pos)
   name, pos = take_str(buf, pos)
   component, pos = take_str(buf, pos)
   vb, pos = take(buf, pos, 4)
+  cb, pos = take(buf, pos, 1)
+  cls = cb.getbyte(0)
+  raise "host type #{name}: class #{cls} is not one a host may claim" unless
+    [HOST_CLASS_VARBYTES, HOST_CLASS_BYTES, *HOST_INT_CLASSES.keys].include?(cls)
+
+  width = nil
+  if cls == HOST_CLASS_BYTES
+    wb, pos = take(buf, pos, 1)
+    width = wb.getbyte(0)
+    raise "host type #{name}: bytes width 0" if width.zero?
+  end
+  fb, pos = take(buf, pos, 1)
+  flags = fb.getbyte(0)
+  raise "host type #{name}: flags #{flags}" unless (flags & ~HOST_FLAG_GIST).zero?
+  raise "host type #{name}: a GiST opclass on an integer class" if flags != 0 && HOST_INT_CLASSES.key?(cls)
   raise "invalid host type name #{name.inspect}" unless name.b.match?(/\A[a-z_][a-z0-9_]*\z/) && name.bytesize <= 63
   raise "host type name #{name.inspect} is a built-in type name" if builtin_type_names.include?(name)
   raise "host type #{name} has an empty component id" if component.empty?
 
-  [htype(name, component, vb.unpack1("N")), pos]
+  [htype(name, component, vb.unpack1("N"), cls: cls, width: width, gist: flags != 0), pos]
 end
 
 # The host types the decoder has met, keyed by name: every use of a name must carry one identity.
@@ -762,11 +818,13 @@ def register_read_host_type(h)
   $read_htypes[h[:name]] = h
 end
 
-# A member erased to bytea when its type is a host type or an array of one; else unchanged.
+# A member erased to its class's built-in type (host_class_type) when its type is a host type or an
+# array of one; else unchanged.
 def erase_host_member(m, htypes = HOST_TYPES)
   element = m[:type].end_with?("[]")
   h = htypes[element ? m[:type].delete_suffix("[]") : m[:type]] or return m
-  m.merge(type: element ? "bytea[]" : "bytea", host: h)
+  t = host_class_type(h)
+  m.merge(type: element ? "#{t}[]" : t, host: h)
 end
 
 # The inet example extension's body (host-types.md §11): family ‖ network ‖ bits ‖ address, from the
@@ -1634,6 +1692,69 @@ HOST_INET_TABLE = {
                     [6, inet_body("172.16.0.1/12"), cidr_body("172.16.0.0/12"), nil, nil]] },
            { name: "k", columns: [col("n", "cidr", pk: true)],
              rows: [[cidr_body("10.0.0.0/8")], [cidr_body("10.1.0.0/16")], [cidr_body("::/0")]] }]
+}.freeze
+
+# Host types of the fixed-width layout classes (v68, ../design/host-types.md §2.1/§8), written with
+# the layouts example extension: ord16/ord32/ord64 (int16/int32/int64) and hex3/hex8/hex16 (bytes(3),
+# bytes(8), bytes(16)). Each takes every byte rule of the built-in type of its class: an ord64 PRIMARY
+# KEY is an i64 key, elided from the leaf; hex16 is byte-for-byte a uuid; hex8 is the i64 whose body its
+# eight bytes are (so base plus offsets applies); hex3 is three raw bytes with a 3-byte slot and an
+# unframed key (k's elided key). An ord64[] takes the packed element region; a GiST index over hex16
+# takes the scalar `=` opclass (hex16 registers no opclass of its own, descriptor flags 0). The cores
+# build this via
+#   CREATE TYPE pair AS (x ord32, y hex3)
+#   CREATE DOMAIN pos AS ord32
+#   CREATE TABLE t (id ord64 PRIMARY KEY, a ord16, b ord32, c hex3, d hex8, e hex16, xs ord64[],
+#     ys hex3[], p pair, g pos)
+#   INSERT INTO t VALUES (1, '#10', '#100', '000001', '0000000000000001',
+#       '00000000000000000000000000000001', '{#1,#2}', '{010203}', ROW('#7', 'aabbcc'), '#3'),
+#     (2, '#20', '#200', '000002', '0000000000000002', '00000000000000000000000000000002', NULL, NULL,
+#       NULL, NULL), ... (8 rows; HOST_LAYOUTS_SQL in each core's golden test)
+#   CREATE UNIQUE INDEX t_c ON t (c)
+#   CREATE INDEX t_d ON t (d)
+#   CREATE INDEX t_e ON t USING gist (e)
+#   CREATE TABLE k (k hex3 PRIMARY KEY, v ord16)
+#   INSERT INTO k VALUES ('0a0000', '#1'), ('000a00', '#2'), ('00000a', '#3')
+def hex_b(hex) = [hex].pack("H*").b
+
+# The i64 whose int-be-signflip body is the eight bytes `hex` (a bytes(8) value, erased to i64).
+def hex8_i64(hex)
+  u = hex_b(hex).unpack1("Q>") ^ (1 << 63)
+  u >= (1 << 63) ? u - (1 << 64) : u
+end
+
+def hex16_uuid(hex) = uuid_from_bytes(hex_b(hex))
+
+HOST_LAYOUTS_TABLE = {
+  types: [ctype("pair", [field("x", "ord32"), field("y", "hex3")]), dtype("pos", "ord32")],
+  tables: [{ name: "t",
+             columns: [col("id", "ord64", pk: true), col("a", "ord16"), col("b", "ord32"), col("c", "hex3"),
+                       col("d", "hex8"), col("e", "hex16"), col("xs", "ord64[]"), col("ys", "hex3[]"),
+                       col("p", "pair"), col("g", "pos")],
+             indexes: [{ name: "t_c", cols: [3], unique: true },
+                       { name: "t_d", cols: [4] },
+                       { name: "t_e", cols: [5], kind: "gist" }],
+             rows: [[1, 10, 100, hex_b("000001"), hex8_i64("0000000000000001"),
+                     hex16_uuid("00000000000000000000000000000001"), [1, 2], [hex_b("010203")],
+                     [7, hex_b("aabbcc")], 3],
+                    [2, 20, 200, hex_b("000002"), hex8_i64("0000000000000002"),
+                     hex16_uuid("00000000000000000000000000000002"), nil, nil, nil, nil],
+                    [3, 30, 300, hex_b("000003"), hex8_i64("0000000000000003"),
+                     hex16_uuid("00000000000000000000000000000003"), [], [], nil, -1],
+                    [-4, nil, nil, nil, nil, nil, [nil], [nil, hex_b("ffffff")], [nil, nil], nil],
+                    [5, -50, -500, hex_b("ffffff"), hex8_i64("ffffffffffffffff"),
+                     hex16_uuid("ffffffffffffffffffffffffffffffff"), [5, -6], [hex_b("aabbcc"), hex_b("ddeeff")],
+                     [-1, hex_b("000000")], 50],
+                    [6, 32_767, 2_147_483_647, hex_b("800000"), hex8_i64("8000000000000000"),
+                     hex16_uuid("80000000000000000000000000000000"), [9_223_372_036_854_775_807],
+                     [hex_b("800000")], nil, -2_147_483_648],
+                    [7, -32_768, -2_147_483_648, hex_b("7fffff"), hex8_i64("7fffffffffffffff"),
+                     hex16_uuid("7fffffffffffffffffffffffffffffff"), [-9_223_372_036_854_775_808], nil, nil, 0],
+                    [8, 0, 0, hex_b("000000"), hex8_i64("0000000000000000"),
+                     hex16_uuid("00000000000000000000000000000000"), [0, 0, 0], [hex_b("000000")],
+                     [0, hex_b("000001")], 1]] },
+           { name: "k", columns: [col("k", "hex3", pk: true), col("v", "ord16")],
+             rows: [[hex_b("0a0000"), 1], [hex_b("000a00"), 2], [hex_b("00000a"), 3]] }]
 }.freeze
 
 # The malformed-time source (v66): row 2's v is 12:34:56, which the forge overwrites with
@@ -3011,6 +3132,8 @@ FIXTURES = ([
   { file: "time_table.jed", page_size: 256, types: TIME_TABLE[:types], tables: TIME_TABLE[:tables] },
   { file: "host_inet_table.jed", page_size: 1024, types: HOST_INET_TABLE[:types],
     tables: HOST_INET_TABLE[:tables] },
+  { file: "host_layouts_table.jed", page_size: 1024, types: HOST_LAYOUTS_TABLE[:types],
+    tables: HOST_LAYOUTS_TABLE[:tables] },
   { file: "decimal_wide_table.jed", page_size: 1024, types: DECIMAL_WIDE_TABLE[:types],
     tables: DECIMAL_WIDE_TABLE[:tables] },
   { file: "array_composite_table.jed", page_size: 256,
@@ -3242,6 +3365,8 @@ def key_body(type, v, collation = nil)
   v = v.sub(/ +\z/, "") if type == "bpchar"
   return collated_sort_key(collation, v) if collation && TEXT_LIKE.include?(type)
 
+  return v.b if bytes_n_width(type) # a host bytes(n): the n bytes, unframed (host-types.md §8)
+
   case type
   when "uuid" then uuid_to_bytes(v)
   when "boolean" then (v ? "\x01".b : "\x00".b)
@@ -3338,6 +3463,10 @@ def encode_value(type, v)
     "\x00".b + encode_decimal(v)
   when "uuid"
     "\x00".b + uuid_to_bytes(v) # fixed 16 bytes, NO length prefix
+  when ->(t) { bytes_n_width(t) }
+    raise "a bytes(n) value of the wrong width" unless v.bytesize == bytes_n_width(type)
+
+    "\x00".b + v.b # a host bytes(n): n raw bytes, NO length prefix (host-types.md §8)
   when "interval"
     # fixed 16 bytes: i32 months, i32 days, i64 micros — big-endian two's-complement, no
     # sign-flip (a value codec, not a key). v is [months, days, micros].
@@ -4632,7 +4761,7 @@ end
 def gist_opclasses_for(table, ix)
   ix[:cols].map do |ci|
     ct = table[:columns][ci][:type]
-    if (h = table[:columns][ci][:host])
+    if (h = table[:columns][ci][:host]) && h[:gist]
       # A host type's registered opclass (v67, host-types.md §7): the host's leaf key and union over
       # opaque bound bytes, ordered by those bytes.
       op = HOST_GIST_OPCLASSES[h[:name]] or raise "host type #{h[:name]} has no GiST opclass"
@@ -4924,7 +5053,11 @@ def record_max(cap, k) = [(cap - [12, 12 + 16 * k].max) / 2, 0].max
 STORAGE_WIDTH = { "i16" => 2, "i32" => 4, "i64" => 8, "boolean" => 1, "uuid" => 16,
                   "timestamp" => 8, "timestamptz" => 8, "time" => 8, "date" => 4, "interval" => 16,
                   "f64" => 8, "f32" => 4 }.freeze
-def fixed_width(col) = col[:type].is_a?(String) ? (STORAGE_WIDTH[col[:type]] || fixed_decimal_width(col)) : nil
+def fixed_width(col)
+  return nil unless col[:type].is_a?(String)
+
+  STORAGE_WIDTH[col[:type]] || bytes_n_width(col[:type]) || fixed_decimal_width(col)
+end
 
 # The slot width of a `numeric(p,s)` column with p <= 38 (format.md v51/v61 "Fixed-width column
 # slot"): 2 bytes for p <= 4, 4 for p <= 9, 8 for p <= 18, 16 for p <= 38. nil for every other
@@ -5005,10 +5138,10 @@ def leaf_columns(columns, pk)
   at = 0
   pk.each do |ci|
     c = out[ci]
-    break unless c && KEY_DERIVABLE_TYPES.include?(c[:type])
+    break unless c && (KEY_DERIVABLE_TYPES.include?(c[:type]) || bytes_n_width(c[:type]))
 
     c[:key_at] = at
-    at += STORAGE_WIDTH.fetch(c[:type])
+    at += STORAGE_WIDTH[c[:type]] || bytes_n_width(c[:type])
   end
   out
 end
@@ -5027,7 +5160,7 @@ def tree_fixed_key?(table)
   return false unless table[:name]
   return false if table[:catalog] # the catalog tree's keys are entry keys of many lengths
 
-  pk_order(table).all? { |i| FIXED_KEY_TYPES.include?(table[:columns][i][:type]) }
+  pk_order(table).all? { |i| FIXED_KEY_TYPES.include?(table[:columns][i][:type]) || bytes_n_width(table[:columns][i][:type]) }
 end
 
 def string_col?(c) = STRING_TYPES.include?(c[:type])
@@ -7679,6 +7812,9 @@ def decode_value(type, buf, pos, fetch = nil)
   when "uuid"
     ub, pos = take(buf, pos, 16) # fixed 16 bytes, no length prefix
     [uuid_from_bytes(ub), pos]
+  when ->(t) { bytes_n_width(t) }
+    bb, pos = take(buf, pos, bytes_n_width(type)) # a host bytes(n): n raw bytes
+    [bb.dup.force_encoding("ASCII-8BIT"), pos]
   when "json"
     len, pos = take(buf, pos, 2) # verbatim text, length-prefixed like text (spec/design/json.md §4)
     sb, pos = take(buf, pos, len.unpack1("n"))

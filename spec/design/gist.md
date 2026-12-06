@@ -384,7 +384,10 @@ a scalar type with an equality is admitted when its class's key is its body at a
 `timestamp`, `timestamptz`), deferred (`0A000`) when its class is `varbytes`, `decimal` or `interval`,
 and has no opclass (`42704`) otherwise. The float classes stay `42704` — their key is canonicalized
 rather than the body, and admitting them is layout-classes.md §3's GiST-`=` widening row, a pin change
-of its own. A type with no equality (`json`, `jsonpath`) is `42704` whatever its class.
+of its own. A type with no equality (`json`, `jsonpath`) is `42704` whatever its class. A host type
+is admitted by the same rule when it registers no GiST opclass of its own: one of class `int*` or
+`bytes(n)` takes the scalar `=` opclass, one of class `varbytes` stays `42704`
+([host-types.md §4](host-types.md)).
 
 **Persistence — no format bump (§8).** A scalar `=` index reuses v20's GiST page types `5`/`6`
 (§4.1); the on-disk bound is the `[min, max]` key-blob pair instead of a range body, **distinguished

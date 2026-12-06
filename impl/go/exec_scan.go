@@ -1921,7 +1921,7 @@ func (db *engine) streamingTopKFits(plan *selectPlan, k int64) bool {
 			decimalBytes += memoryDecimalGroup * int64((int(col.Decimal.Precision)+max(0, -int(col.Decimal.Scale))+3)/4)
 			continue
 		}
-		if !scalar || !topKFixedScalar(ty) {
+		if (!scalar || !topKFixedScalar(ty)) && col.Type.peelWidth() == 0 {
 			return false
 		}
 	}

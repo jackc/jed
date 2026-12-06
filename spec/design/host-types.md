@@ -8,11 +8,12 @@
 > The worked example, built only on this surface, is PostgreSQL's `inet` and `cidr` (§11) — shipped
 > with each core as an example extension and exercised by the corpus. This doc is the contract all
 > three cores implement in lockstep (CLAUDE.md §2); the bytes are in
-> [../fileformat/format.md](../fileformat/format.md) (`format_version` 67).
+> [../fileformat/format.md](../fileformat/format.md) (`format_version` 68).
 >
 > Status: **built** in all three cores. Capabilities `host.types`, `host.operators`,
 > `host.gist_opclass`; corpus `suites/types/host_inet.test`, `suites/types/host_inet_jed.test`,
-> `suites/query/host_inet_gist.test`, `suites/query/host_inet_gist_jed.test`; NoREC relation
+> `suites/query/host_inet_gist.test`, `suites/query/host_inet_gist_jed.test`, the `layouts`
+> extension's `suites/types/host_layouts_jed.test`; NoREC relation
 > `gist_host` (`addr OP Q` through `inet_ops` against the commuted full-scan spelling).
 
 ## 1. The decisions this slice takes
@@ -22,13 +23,19 @@
 methods. This slice collapses the middle rungs into one rule, which removes every host comparator
 from the engine:
 
-> **A host type's value is its canonical body — a byte string the host's text input produces. Two
-> values are equal iff their bodies are equal, and one sorts before another iff its body is
-> bytewise smaller.**
+> **A host type claims a layout class ([layout-classes.md §3](layout-classes.md)), and its values
+> compare by the class: two values are equal iff their bodies are equal, and one sorts before
+> another iff its body is bytewise smaller.**
+
+The class is `varbytes` unless the type declares another (§2.1): a value is then its canonical
+body, a byte string of any length the host's text input produces. A type of class `int16`,
+`int32` or `int64` holds an integer of that width, ordered numerically, and a type of class
+`bytes(n)` exactly `n` bytes, ordered bytewise. Each of those orders is the order of the class's
+stored body, so the rule above holds for every class a host may claim.
 
 So every host type is Storable, Equatable, Ordered and Keyable at once, with no host `compare` or
 key encoder, and the compare/key invariant of extensibility.md §3.2 holds by construction (the key
-is the body under the `bytea` key encoding, whose `memcmp` order is the body order). A host whose
+is the class's key image of the body, whose `memcmp` order is the body order). A host whose
 type has a natural order designs its body so that bytes sort that way (an order-preserving prefix
 followed by whatever else the value needs — §11 does this for `inet`). A host type with no
 meaningful order still gets the byte order; its `ORDER BY` is then deterministic but arbitrary,
@@ -37,8 +44,9 @@ bytes, is a follow-on (§12).
 
 The other decisions:
 
-- **Bytes are `bytea`'s.** On disk a host value is a `bytea` for every byte rule (value codec,
-  leaf regions, large values, key encoding, statistics). Only its type descriptor is new (§8).
+- **Bytes are the class's.** On disk a host value follows its class for every byte rule (value
+  codec, leaf regions, large values, key encoding, statistics): a `varbytes` value is a `bytea`, an
+  `int64` value an `i64`, a `bytes(16)` value a `uuid`. Only its type descriptor is new (§8).
 - **Identity is persisted inline.** Every persisted reference to a host type carries its name,
   component id and version. There is no host-type catalog entry and so no lifecycle to manage.
 - **One version.** A host type carries `component_id` and one `version`. A file whose recorded
@@ -99,6 +107,45 @@ it is `2BP01` *cannot drop type inet because it is registered by the host* (with
 modifier on a host type (`inet(3)`) is `42601` *type modifier is not allowed for type "inet"*. There
 is no range over a host type.
 
+### 2.1 The layout class
+
+A type registered as above has class `varbytes`. A host may instead register a type of class
+`int16`, `int32`, `int64` or `bytes(n)` with `1 ≤ n ≤ 255`
+([layout-classes.md §14](layout-classes.md) items 5 and 6; the classes a host may claim are the
+`host = true` rows of [../types/layout_classes.toml](../types/layout_classes.toml)). The class
+fixes the type's bytes (§8) and what its input, output and kernels see: a **lane value**
+([layout-classes.md §6](layout-classes.md)), so host code never handles a byte order.
+
+| Class | Lane value: Go | Rust | TS |
+|---|---|---|---|
+| `varbytes`, `bytes(n)` | `[]byte` | `Vec<u8>` / `&[u8]` | `Uint8Array` |
+| `int16`, `int32`, `int64` | `int64` | `i64` | `bigint` |
+
+| | Go | Rust | TS |
+|---|---|---|---|
+| `bytes(n)` type | `NewHostBytesType(name, componentID, n, input, output)` | `HostType::new_bytes(name, component_id, n, input, output)` | `{ …, class: "bytes(n)" }` |
+| integer type | `NewHostIntType(name, componentID, class, input, output)`, `class` one of `HostInt16`, `HostInt32`, `HostInt64` | `HostType::new_int(name, component_id, class, input, output)`, `class` one of `HostIntClass::{Int16, Int32, Int64}` | `{ …, class: "int16" \| "int32" \| "int64" }` |
+| integer input | `func(text string) (int64, error)` | `Fn(&str) -> Result<i64>` | `(text: string) => bigint` |
+| integer output | `func(v int64) string` | `Fn(i64) -> String` | `(v: bigint) => string` |
+
+A `bytes(n)` type's input and output are those of a `varbytes` type. The TS `class` field is
+optional and `"varbytes"` by default.
+
+**Values the class cannot hold** are checked wherever a value enters the engine: the input's
+result, a kernel's result, a cast function's result, and a bound parameter.
+
+| Case | SQLSTATE |
+|---|---|
+| An integer outside the class's range (`int16`: −32768 … 32767; `int32`: −2³¹ … 2³¹−1) | `22003` *value out of range for type NAME* |
+| A `bytes(n)` value that is not exactly `n` bytes | `22000` *a value of host type NAME must be N bytes, not M* |
+| A value built as bytes for an integer type, or as an integer for a bytes type | `22000` *a value of host type NAME must be built from an integer* / *… from bytes* |
+
+**Registration errors**, beside §2's: a `bytes(n)` width outside 1 … 255 is `22023`; in TS, a
+`class` that is not one of the forms above is `22023`.
+
+A `bool` class follows (§12); the other classes need the custom equality, order and key of
+[layout-classes.md §5](layout-classes.md) first.
+
 ## 3. Values
 
 A host value is the pair (type, body). In the host API:
@@ -108,7 +155,9 @@ A host value is the pair (type, body). In the host API:
 | kind | `ValHost` | `Value::Host` | `{ kind: "host", type, body }` |
 | build | `HostValue(typeName, body)` | `Value::host(type_name, body)` | `hostValue(typeName, body)` |
 | build from the type | `t.Value(body)` on the `*HostType` | `t.handle()` → `HostTypeHandle` (cheap to clone, `Send + Sync`); `h.value(body)` | — (`hostValue` takes no lock and the engine binds its result in place) |
+| build an integer-class value | `HostIntValue(typeName, v)`; `t.IntValue(v)` | `Value::host_int(type_name, v)`; `h.int_value(v)` | `hostIntValue(typeName, v)` |
 | read | `v.HostTypeName()`, `v.HostBody()`; `v.String()` is the output text | `host_type_name()`, `host_body()`; `Display` is the output text | `.type`, `.body`; `renderValue` is the output text |
+| read an integer-class value | `v.HostInt()` → `(int64, bool)`; `HostBody()` is `nil` | `as_host_int()` → `Option<i64>`; `host_body()` is `None` | `.int` (a `bigint`); `.body` is absent |
 
 - **Building a value.** The by-name constructors resolve the name at each call (Go and Rust
   through a process-wide table under a lock). A kernel that returns many values builds them from
@@ -130,7 +179,8 @@ A host value is the pair (type, body). In the host API:
   `ORDER BY`, `MIN`/`MAX`, `DISTINCT`, `GROUP BY`, the set operations, joins and hash joins. Both
   sides must be the same host type, unless an implicit cast reconciles them (§5.2) — in every one of
   those comparison forms, not only the binary operators. A comparison of two host values charges as
-  a `bytea` comparison does (§10). PostgreSQL's built-in `inet` order agrees with the bytes because §11
+  a comparison of the built-in type of its class does (§10): a `varbytes` one as `bytea`, an
+  `int64` one as `i64`, a `bytes(16)` one as `uuid`. PostgreSQL's built-in `inet` order agrees with the bytes because §11
   designs the body that way.
 - **Text in containers.** In an array (`array_out`) or composite (`record_out`) a host value is
   rendered by its output and quoted by the text rules, as an enum label is. `to_json`/`to_jsonb`
@@ -144,11 +194,11 @@ A host value is the pair (type, body). In the host API:
 | Use | Allowed |
 |---|---|
 | table column, `NOT NULL`, `DEFAULT`, `CHECK`, generated column (stored or virtual; a host type is not a user-defined type for the virtual-column rule) | yes |
-| `PRIMARY KEY`, `UNIQUE`, an ordered B-tree index, `FOREIGN KEY` between equal types | yes — keys are the `bytea` key of the body, and a comparison, `IN` list or join on the key seeks it as it seeks a `bytea` key ([indexes.md §5.1](indexes.md)), a primary key included. A foreign key between two different host types, or a host type and `bytea`, is `42804` (PostgreSQL accepts `inet` referencing `cidr` through `cidr`'s binary coercion; host types have none) |
+| `PRIMARY KEY`, `UNIQUE`, an ordered B-tree index, `FOREIGN KEY` between equal types | yes — keys are the class's key image of the body (a `varbytes` type's the `bytea` key, an `int64` type's the `i64` key, a `bytes(n)` type's the `n` bytes, unframed), and a comparison, `IN` list or join on the key seeks it as it seeks a key of the built-in type of its class ([indexes.md §5.1](indexes.md)), a primary key included. A foreign key between two different host types, or a host type and `bytea`, is `42804` (PostgreSQL accepts `inet` referencing `cidr` through `cidr`'s binary coercion; host types have none) |
 | expression or partial index over a host-typed expression | yes, as for any keyable type |
-| `USING gist` index | yes when the type registers a GiST opclass (§7); otherwise `42704` |
+| `USING gist` index | yes when the type registers a GiST opclass (§7); otherwise, for a type whose class has a constant key width (`int*`, `bytes(n)`), the scalar `=` opclass as for the built-in type of its class ([gist.md §6](gist.md)); otherwise `42704` |
 | `USING gin` (over `host[]`) | `0A000` (follow-on) |
-| `EXCLUDE` with a host operator | `0A000` (follow-on) |
+| `EXCLUDE` over a host-type column (any operator, `=` of a constant-width class included) | `0A000` (follow-on) |
 | array element (`inet[]`), composite field, domain base | yes |
 | range subtype | no such type (`42704`) |
 | attached database table | `0A000`, as for every user-defined type |
@@ -195,6 +245,11 @@ a persisted expression containing it records the function as a dependency
 | explicit | `CAST(x AS T)`, `x::T` |
 | assignment | the above, and storing into a column, a composite field, or a domain of type `T` (`INSERT`, `UPDATE`, `MERGE`, `ON CONFLICT`, a `DEFAULT`), whether `T` is a host or a built-in type; a generated column's expression may call no host function, the cast's included (`0A000`, [generated-columns.md §2.3](generated-columns.md)) |
 | implicit | the above, and reconciling operands: a comparison between `S` and `T` (§3), and the argument matching of host functions and host operators (§6.2) |
+
+A non-string literal in an `INSERT … VALUES` slot of a host-type column is typed as in any
+expression (an integer literal is `i64`), so it stores through a registered assignment cast exactly as
+the same value from `INSERT … SELECT` does, and is `42804` without one; a string literal is read by the
+type's input instead (§3).
 
 Implicit casts are used in exactly those two places. "A comparison" is every form §3 lists:
 `= <> < <= > >=`, `IS [NOT] DISTINCT FROM`, `NULLIF`, `IN` over a list or a subquery, and
@@ -303,6 +358,9 @@ gist_opclass {
   ([gist.md §3/§4.1](gist.md)), both computed through the host `union`. So the tree's shape — and
   its pages — is a pure function of the leaf set and the host routines, and is cross-core identical
   when they are.
+- **The routines see bodies.** `leaf_key`'s argument is the value's lane bytes (§2.1), so an
+  opclass may be registered on a `varbytes` or `bytes(n)` type. On an integer-class type it is
+  `0A000` (a follow-on, §12); such a type has the scalar `=` opclass instead (§4).
 - **Registration errors:** an unknown type is `42704`; a type that already has an opclass `42710`;
   an empty name `42602`; a missing `union` or `consistent` `22023`; an operator `(symbol, type,
   right)` that is not a registered host operator `42883`.
@@ -346,34 +404,51 @@ whose acceptance is a follow-on — is `42704` *operator class "x" does not exis
 it. (PostgreSQL's `inet` has no *default* GiST opclass, so a PostgreSQL index needs the name; jed
 accepts it with or without.)
 
-## 8. Format (`format_version` 67)
+## 8. Format (`format_version` 68)
 
-The *Stable type codes* gain **`25` = host type**, legal wherever a type is persisted: a column, a
+The *Stable type codes* have **`25` = host type**, legal wherever a type is persisted: a column, a
 composite field, an array element descriptor, and a domain's base. After the code (in a column, in
-its typmod slot) come
+its typmod slot) comes the type's descriptor
+([layout-classes.md §9](layout-classes.md)):
 
 ```
 u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version
+‖ u8 class ‖ u8 n (class bytes only) ‖ u8 flags
 ```
 
-with `name` a valid host type name (§2) and `component_id` non-empty (`XX001` otherwise). **Type
-code 25 is a `bytea` for every other byte rule**: the value codec, the leaf regions, large values,
-the key encoding (and so a primary-key member is never elided from the leaf), GIN eligibility
-(none), and the statistics. A GiST component bound over a host column is §7.1's. A file with no
-host type is byte-identical to v66 apart from the version byte and the meta CRC. The
-`host_inet_table` golden pins the shape (written with the inet example extension, §11). Readers
-accept only the exact current version.
+`name` is a valid host type name (§2) and `component_id` non-empty. `class` is the class's `code`
+in [../types/layout_classes.toml](../types/layout_classes.toml) (`varbytes` 0, `int16` 2,
+`int32` 3, `int64` 4, `bytes` 7); `n` follows only for `bytes`, `1 … 255`. `flags` bit 6 (`0x40`)
+is set when the type registers its own GiST opclass (§7), which fixes the bound bytes of a GiST
+index over it (the host's `u16 len ‖ bytes`, or the scalar `=` opclass's `[min, max]` key pair,
+[gist.md §6](gist.md)); the other bits are layout-classes.md §9's, for later steps, and are `0`. A
+class a host may not claim, a width outside `1 … 255`, any other `flags` bit, bit 6 on an integer
+class, or a bad name or component is `XX001`.
+
+**The class decides every other byte rule**, the same as for the built-in type of that class: the
+value codec, the leaf regions, large values, the key encoding (and whether a primary-key member is
+elided from the leaf), GIN eligibility (none) and the statistics. A `varbytes` host type is a
+`bytea` (type code 7); `int16`, `int32` and `int64` are `i16`, `i32` and `i64` (codes 1, 2, 3),
+base-plus-offset regions included; `bytes(n)` is `n` raw bytes with no length prefix in the value
+codec, a fixed `n`-byte leaf slot, and the `n` bytes as its key with no framing, so it is elided
+from the leaf as a `uuid` key is (`bytes(16)` is exactly `uuid`, code 8). `bytes(2)`, `bytes(4)`
+and `bytes(8)` also take the base-plus-offset regions (kinds 1 and 6), reading the body as the
+`i16`, `i32` or `i64` it would encode. A GiST component bound over a host column is §7.1's when
+the type registers an opclass, and the scalar `=` opclass's bound of its class otherwise. The
+`host_inet_table` and `host_layouts_table` goldens pin the shapes. Readers accept only the exact
+current version.
 
 ## 9. A host type that is missing or changed on reopen
 
 A file records each host type's identity where it is used (§8). When a database is opened, a
-persisted host type whose name is not registered, or whose registered `component_id` or `version`
-differs, is **unavailable** for that handle. The database opens; the verdict is per object
+persisted host type whose name is not registered, or whose registered `component_id`, `version`,
+layout class (with its width) or GiST-opclass flag (§8) differs, is **unavailable** for that handle. The database opens; the verdict is per object
 ([extensibility.md §11](extensibility.md)):
 
 - A statement that **references a column** whose type is or contains an unavailable host type
   (`SELECT *` included) is `XX002` *type "inet" is not available: …* naming the reason (not
-  registered / registered with a different component or version).
+  registered / registered with a different component or version / registered with a different
+  layout).
 - A **write** to a table with such a column (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) is `XX002`, as
   are `CREATE INDEX` on the table, `REINDEX` of it, and every `ALTER TABLE` of it except one whose
   every action is `DROP COLUMN` of an unavailable column.
@@ -397,9 +472,12 @@ merely *read* would be sound, but no read reaches one without referencing the co
 - **Cost.** An I/O cast charges what any cast charges (`operator_eval`). A registered cast, a host
   function and a host operator charge the function's declared cost. GiST routines charge nothing of
   their own; the scan charges `page_read`/`gist_descent` as for any GiST index. Comparison,
-  hashing and key encoding of a host value are jed's byte operations, metered as for `bytea`
-  (a comparison charges `varlen_compare` wherever a `bytea` comparison does,
-  [cost.md](cost.md) §3). A
+  hashing and key encoding of a host value are jed's operations on its class, metered as for the
+  built-in type of that class ([layout-classes.md §10](layout-classes.md)): a `varbytes` value as
+  `bytea` (a comparison charges `varlen_compare` wherever a `bytea` comparison does,
+  [cost.md](cost.md) §3), an integer or `bytes(n)` value as a fixed-width scalar (no
+  `varlen_compare`). The query-memory size of a value is its class's
+  ([memory.md](memory.md) §3). A
   host input or output is host code ([extensibility.md §9](extensibility.md)): it is not a sandbox.
 - **Determinism.** The host owns cross-core identity of its input, output and opclass routines
   ([extensibility.md §2](extensibility.md)). Given identical host code, every jed operation over a
@@ -448,13 +526,42 @@ not available: jed lexes no `&`/`|` operator and no prefix operator is overloada
 prefix and the query's network agree on their first `min(bits, query bits)` bits (and the family
 matches) — necessary for all five operators, so it is sound; the recheck makes it exact.
 
+### 11.1 The test extension: `layouts`
+
+A second extension, `layouts` (Go `impl/go/hostext/layouts`, Rust `jed::hostext::layouts`, TS
+`impl/ts/src/hostext/layouts.ts`, component `jed.example/layouts`), registers one type of each
+class §2.1 adds, so the corpus can exercise every class's bytes, keys and plans. It has no
+PostgreSQL counterpart; its corpus files are jed-only and cross-core-checked.
+
+| Type | Class | Text form |
+|---|---|---|
+| `ord16`, `ord32`, `ord64` | `int16`, `int32`, `int64` | `#` then an optional `-` and one or more ASCII digits, read as an `i64` (`#-42`); output the same, without leading zeros |
+| `hex3`, `hex8`, `hex16` | `bytes(3)`, `bytes(8)`, `bytes(16)` | exactly `2n` hex digits, either case; output in lowercase |
+
+Any other text, or an `ord` text beyond the `i64` range, is the input's error (`22P02`). The
+input does not check an `ord16` or `ord32` value's range: that is the engine's check (`22003`).
+
+**Functions** (all immutable, cross-core):
+
+| Function | Result |
+|---|---|
+| `ord16(i64)`, `ord32(i64)`, `ord64(i64)` | the argument as the type's value, unchecked, so the engine's range check applies |
+| `ord_value(ord16)`, `ord_value(ord32)`, `ord_value(ord64)` → `i64` | the value |
+| `ord_add(ord64, i64)` → `ord64` | the sum; on overflow the kernel raises `22003` *ord64 out of range* |
+| `hex3(bytea)`, `hex8(bytea)`, `hex16(bytea)` | the bytes as the type's value, unchecked, so the engine's length check applies |
+| `hex_bytes(hex3)`, `hex_bytes(hex8)`, `hex_bytes(hex16)` → `bytea` | the value's bytes |
+
+**Casts:** `i64 → ord64` assignment (via `ord64`), `ord64 → i64` explicit (via `ord_value`).
+**Operator:** `+ (ord64, i64)` via `ord_add`.
+
 ## 12. Follow-ons
 
-[layout-classes.md](layout-classes.md) (decided 2026-12-06, not built) absorbs several of these:
-it makes §1's byte equality the default instead of the rule, lets a host type declare a
-fixed-width layout, and sets the goal that a built-in scalar type is a preloaded host type. This
-doc describes what is built and is edited as each step of that design lands.
+[layout-classes.md](layout-classes.md) (decided 2026-12-06) absorbs several of these. Its step 2
+is built (§2.1: host types of class `int*` and `bytes(n)`); it makes §1's byte equality the
+default instead of the rule and sets the goal that a built-in scalar type is a preloaded host
+type. This doc describes what is built and is edited as each step of that design lands.
 
+- A host type of class `bool`, and an integer-class type with a GiST opclass of its own (§7).
 - A host **comparator** (and key encoder) for a type whose order cannot be its bytes; a
   non-orderable host type (no `<`, `ORDER BY` `42883`).
 - Implicit host casts in `CASE`/`COALESCE`/`VALUES`/set-operation unification.

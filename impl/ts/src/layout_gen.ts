@@ -40,6 +40,10 @@ export interface LayoutClassInfo {
   integer: boolean;
   numeric: boolean;
   string: boolean;
+  // The class's byte in a host type's descriptor (format.md, type code 25).
+  code: number;
+  // A host type may claim the class.
+  host: boolean;
 }
 
 // Every class, in declaration order.
@@ -54,6 +58,8 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     integer: false,
     numeric: false,
     string: false,
+    code: 1,
+    host: false,
   },
   {
     name: "int16",
@@ -65,6 +71,8 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     integer: true,
     numeric: true,
     string: false,
+    code: 2,
+    host: true,
   },
   {
     name: "int32",
@@ -76,6 +84,8 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     integer: true,
     numeric: true,
     string: false,
+    code: 3,
+    host: true,
   },
   {
     name: "int64",
@@ -87,6 +97,8 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     integer: true,
     numeric: true,
     string: false,
+    code: 4,
+    host: true,
   },
   {
     name: "float32",
@@ -98,6 +110,8 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     integer: false,
     numeric: false,
     string: false,
+    code: 5,
+    host: false,
   },
   {
     name: "float64",
@@ -109,6 +123,8 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     integer: false,
     numeric: false,
     string: false,
+    code: 6,
+    host: false,
   },
   {
     name: "bytes",
@@ -120,6 +136,8 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     integer: false,
     numeric: false,
     string: false,
+    code: 7,
+    host: true,
   },
   {
     name: "interval",
@@ -131,6 +149,8 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     integer: false,
     numeric: false,
     string: false,
+    code: 8,
+    host: false,
   },
   {
     name: "decimal",
@@ -142,6 +162,8 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     integer: false,
     numeric: true,
     string: false,
+    code: 9,
+    host: false,
   },
   {
     name: "varbytes",
@@ -153,6 +175,8 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     integer: false,
     numeric: false,
     string: true,
+    code: 0,
+    host: true,
   },
   {
     name: "jsonb",
@@ -164,6 +188,8 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     integer: false,
     numeric: false,
     string: false,
+    code: 10,
+    host: false,
   },
 ];
 

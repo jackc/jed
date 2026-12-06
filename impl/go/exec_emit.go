@@ -3314,7 +3314,18 @@ func writeRowKey(b *rowKeyBuilder, row []Value) {
 			// (spec/design/decimal.md §5).
 			b.WriteByte('d')
 			b.WriteString(v.decimal().canonicalString())
-		case ValBytea, ValHost:
+		case ValHost:
+			if v.hostIsInt() {
+				// An integer-class host value keys by its integer (one host type per column).
+				b.WriteByte('h')
+				b.WriteString(strconv.FormatInt(v.num, 10))
+				break
+			}
+			b.WriteByte('y')
+			b.WriteString(strconv.Itoa(len(v.str())))
+			b.WriteByte(':')
+			b.writeBody(v.str())
+		case ValBytea:
 			// Length-prefix the raw bytes (held in Str; a distinct 'y' tag, so a bytea never
 			// collides with a text value of the same bytes). A host body keys the same way: only
 			// values of one host type share a column.

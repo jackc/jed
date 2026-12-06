@@ -70,7 +70,7 @@ type gistOpclass struct {
 // for a range column, the scalar `=` opclass otherwise (the gate guarantees a supported column type,
 // so a non-range column here is a fixed-width keyable scalar).
 func gistOpclassFor(ty dataType) gistOpclass {
-	if ty.Host != nil {
+	if ty.Host != nil && !ty.Host.gistScalar() {
 		// An unavailable host type keeps its bound codec (u16 len ‖ bytes) through a placeholder
 		// opclass with no routines (host-types.md §9).
 		g := ty.Host.entry.gist

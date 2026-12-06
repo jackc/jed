@@ -125,7 +125,7 @@ func tableKeyLen(colTypes []colType, pk []int) int {
 		if ty.Composite || ty.Elem != nil || ty.RangeElem != nil {
 			return 0
 		}
-		slot, ok := keySlotForScalar(ty.Scalar, false)
+		slot, ok := colKeySlot(ty, false)
 		if !ok || slot.kind != keySlotFixed || slot.width <= 0 {
 			return 0
 		}
@@ -203,6 +203,8 @@ const regionFOR byte = 1
 // forCol is one column a leaf may write as base plus offsets.
 type forCol struct {
 	col, w int
+	// raw marks a bytes(2|4|8) host column: its slot is the body's own bytes.
+	raw bool
 	// dec marks a fixed-width numeric(p,s) column: its slot is the value's unscaled integer at scale.
 	dec   bool
 	scale int16
@@ -216,9 +218,13 @@ func forEligible(ty colType) bool {
 	if ty.Composite || ty.Elem != nil || ty.RangeElem != nil || ty.keyAt != 0 {
 		return false
 	}
-	// An integer class, or a decimal slot of 2/4/8 bytes (layout-classes.md §3).
+	// An integer class, a bytes(2|4|8) host type (read as the integer its body would encode, host-types.md
+	// §8), or a decimal slot of 2/4/8 bytes (layout-classes.md §3, §14 item 6).
 	if ty.Scalar.classInteger() {
 		return true
+	}
+	if w, ok := ty.hostBytesWidth(); ok {
+		return w == 2 || w == 4 || w == 8
 	}
 	return ty.DecSlot != 0 && ty.DecSlot != 16
 }
@@ -226,6 +232,9 @@ func forEligible(ty colType) bool {
 // forSlot is the unsigned image of an eligible column's present value: its value body read as a
 // big-endian integer (format.md "Value codec": the sign bit flipped at the column's width).
 func forSlot(fc forCol, v Value) uint64 {
+	if fc.raw {
+		return beUint([]byte(v.str()))
+	}
 	x := v.num
 	if fc.dec {
 		u, ok := v.decimal().unscaledInt64(int32(fc.scale))

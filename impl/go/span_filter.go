@@ -526,7 +526,7 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		case isScalar(t) && t.Host == nil && t.Scalar.isClass(layoutVarbytes) && t.Scalar.usesClassEquality() &&
 			k.kind == ValBytea:
 			a.k, a.kWidth = []byte(k.str()), len(k.str())
-		case t.Host != nil && k.kind == ValHost && k.hostType() == t.Host:
+		case t.Host != nil && t.Host.class() == layoutVarbytes && k.kind == ValHost && k.hostType() == t.Host:
 			// A host body is stored as a bytea's and its equality is byte identity (packed-leaf.md
 			// Track A4): the atom compares the body with the constant's body.
 			a.k, a.kWidth = []byte(k.str()), len(k.str())

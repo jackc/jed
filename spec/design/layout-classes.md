@@ -1,6 +1,7 @@
 # Layout classes — one scalar type model for built-in and host types
 
-> **Status: approved by the maintainer 2026-12-06; not built.** This is the decided direction.
+> **Status: approved by the maintainer 2026-12-06; §13 steps 0–2 built.** This is the decided
+> direction.
 > The contract docs (the format, cost, memory, the type data) still describe what the cores do
 > today; each step of §13 changes them in the same change as its code, as §15 lists. §14 records
 > the decisions taken with the approval and the two questions still open.
@@ -449,9 +450,16 @@ that a file stays structurally readable when the host type is not registered:
 u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version
 ‖ u8 class ‖ class parameter (u8 n for bytes(n); absent otherwise)
 ‖ u8 flags (bit 0 custom equality · bit 1 custom order · bit 2 custom key · bit 3 not equatable
-            · bit 4 not orderable · bit 5 has typmod)
+            · bit 4 not orderable · bit 5 has typmod · bit 6 own GiST opclass)
 ‖ typmod bytes when bit 5 is set (u16 len ‖ bytes)
 ```
+
+The class byte is the class's `code` in [../types/layout_classes.toml](../types/layout_classes.toml).
+Step 2 landed the class byte (`format_version` 68, [host-types.md §8](host-types.md)) and bit 6,
+which says the type registers its own GiST opclass: a `bytes(n)` type without one takes the scalar
+`=` opclass, whose bounds differ from a host opclass's, so a file must say which one its GiST
+indexes use even when the type is not registered. Bits 0–5 are written `0` and must read `0`; the
+typmod bytes wait for step 5.
 
 - Every byte rule then follows the class: a host type of class `bytes(16)` has `uuid`'s value
   codec body, leaf slot, key and elision; one of class `int64` has `i64`'s, including kinds 1

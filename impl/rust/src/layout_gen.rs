@@ -45,6 +45,10 @@ pub struct LayoutClassInfo {
     pub integer: bool,
     pub numeric: bool,
     pub string: bool,
+    /// The class's byte in a host type's descriptor (format.md, type code 25).
+    pub code: u8,
+    /// A host type may claim the class.
+    pub host: bool,
 }
 
 /// Every class, in declaration order (index = the enum's discriminant).
@@ -60,6 +64,8 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         integer: false,
         numeric: false,
         string: false,
+        code: 1,
+        host: false,
     },
     LayoutClassInfo {
         class: LayoutClass::Int16,
@@ -72,6 +78,8 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         integer: true,
         numeric: true,
         string: false,
+        code: 2,
+        host: true,
     },
     LayoutClassInfo {
         class: LayoutClass::Int32,
@@ -84,6 +92,8 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         integer: true,
         numeric: true,
         string: false,
+        code: 3,
+        host: true,
     },
     LayoutClassInfo {
         class: LayoutClass::Int64,
@@ -96,6 +106,8 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         integer: true,
         numeric: true,
         string: false,
+        code: 4,
+        host: true,
     },
     LayoutClassInfo {
         class: LayoutClass::Float32,
@@ -108,6 +120,8 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         integer: false,
         numeric: false,
         string: false,
+        code: 5,
+        host: false,
     },
     LayoutClassInfo {
         class: LayoutClass::Float64,
@@ -120,6 +134,8 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         integer: false,
         numeric: false,
         string: false,
+        code: 6,
+        host: false,
     },
     LayoutClassInfo {
         class: LayoutClass::Bytes,
@@ -132,6 +148,8 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         integer: false,
         numeric: false,
         string: false,
+        code: 7,
+        host: true,
     },
     LayoutClassInfo {
         class: LayoutClass::Interval,
@@ -144,6 +162,8 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         integer: false,
         numeric: false,
         string: false,
+        code: 8,
+        host: false,
     },
     LayoutClassInfo {
         class: LayoutClass::Decimal,
@@ -156,6 +176,8 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         integer: false,
         numeric: true,
         string: false,
+        code: 9,
+        host: false,
     },
     LayoutClassInfo {
         class: LayoutClass::Varbytes,
@@ -168,6 +190,8 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         integer: false,
         numeric: false,
         string: true,
+        code: 0,
+        host: true,
     },
     LayoutClassInfo {
         class: LayoutClass::Jsonb,
@@ -180,6 +204,8 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         integer: false,
         numeric: false,
         string: false,
+        code: 10,
+        host: false,
     },
 ];
 

@@ -526,6 +526,13 @@ func spillWriteValue(w *bufio.Writer, v Value) {
 		_ = w.WriteByte(5)
 		spillWriteBytes(w, []byte(v.str()))
 	case ValHost:
+		if v.hostIsInt() {
+			// An integer-class host value — tag 27: its type's interned id, then the integer.
+			_ = w.WriteByte(27)
+			spillWriteU32(w, uint32(v.hostType().internID()))
+			spillWriteU64(w, uint64(v.num))
+			break
+		}
 		// A host value — tag 26: its type's interned id (process-local, as a spill file is) then
 		// its body (host-types.md §3).
 		_ = w.WriteByte(26)
@@ -839,6 +846,13 @@ func spillReadValue(r *bufio.Reader) (Value, error) {
 		}
 		b, err := spillReadBytes(r)
 		return hostValueOf(hostTypeByID(int64(id)), string(b)), err
+	case 27:
+		id, err := spillReadU32(r)
+		if err != nil {
+			return Value{}, err
+		}
+		n, err := spillReadU64(r)
+		return hostIntValueOf(hostTypeByID(int64(id)), int64(n)), err
 	case 23:
 		label, err := spillReadBytes(r)
 		if err != nil {

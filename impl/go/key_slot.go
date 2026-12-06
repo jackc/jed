@@ -280,7 +280,7 @@ func colTypeKeyBodyLen(ct colType, collated bool, body []byte, m byte) (int, boo
 		}
 		return pos, true
 	default:
-		slot, ok := keySlotForScalar(ct.Scalar, collated)
+		slot, ok := colKeySlot(ct, collated)
 		if !ok {
 			return 0, false
 		}

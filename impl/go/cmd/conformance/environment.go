@@ -11,6 +11,7 @@ import (
 
 	jed "github.com/jackc/jed/impl/go"
 	"github.com/jackc/jed/impl/go/hostext/inet"
+	"github.com/jackc/jed/impl/go/hostext/layouts"
 )
 
 // The harness's Environment (spec/design/environment.md §4): one per corpus file, holding the data
@@ -169,7 +170,8 @@ func fileEnvironment(lines []string, random *harnessRandom, clock *harnessClock)
 
 // hostExtensions are the example host extensions a corpus file can load (host-types.md §11).
 var hostExtensions = map[string]func(*jed.EnvironmentBuilder) error{
-	"inet": inet.Register,
+	"inet":    inet.Register,
+	"layouts": layouts.Register,
 }
 
 // parseLoadExtensionDirective parses a `# load-extension: <name>` line. Returns the name, or false if

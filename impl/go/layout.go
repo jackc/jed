@@ -17,9 +17,19 @@ var (
 	// foreign-key reverse tail, the adjacency merge of key intervals and the estimator take
 	// (scalarType.WidthBytes). layout-classes.md §3 lists admitting interval there as a pin change.
 	scalarPeelWidth [scalarTime + 1]uint8
+	// hostClassOfCode maps a host descriptor's class byte to its class, and hostClassCodeOK says
+	// whether a host may claim it (layout_classes.toml `code`, `host`; host-types.md §8).
+	hostClassOfCode [256]layoutClass
+	hostClassCodeOK [256]bool
 )
 
 func init() {
+	for _, c := range layoutClasses {
+		if c.host {
+			hostClassOfCode[c.code] = c.class
+			hostClassCodeOK[c.code] = true
+		}
+	}
 	for _, row := range scalarLayouts {
 		st, ok := scalarTypeFromName(row.id)
 		if !ok || st.CanonicalName() != row.id {
@@ -135,4 +145,66 @@ func (t scalarType) usesClassEquality() bool {
 func (t scalarType) isClass(c layoutClass) bool {
 	row, ok := t.layout()
 	return ok && row.class == c
+}
+
+// A column type's layout. A host column's colType carries its class's carrier scalar
+// (hostTypeEntry.carrier), which answers every layout question of an integer class exactly and of
+// bytes(16) exactly; a bytes(n) column of another width takes n from its entry. These are the
+// questions a stored column's bytes depend on, asked of a colType.
+
+// hostBytesWidth is a bytes(n) host column's n; ok is false for every other column type.
+func (ct *colType) hostBytesWidth() (int, bool) {
+	if ct.Host != nil && ct.Host.class() == layoutBytes {
+		return int(ct.Host.width), true
+	}
+	return 0, false
+}
+
+// colKeySlot is a scalar or host column's key slot form (keySlotForScalar, with a bytes(n) host
+// column's width).
+func colKeySlot(ct colType, collated bool) (keySlot, bool) {
+	if w, ok := ct.hostBytesWidth(); ok {
+		return keySlot{kind: keySlotFixed, width: w}, true
+	}
+	return keySlotForScalar(ct.Scalar, collated)
+}
+
+// peelWidth is a catalog type's constant key width for the planner's fixed-width key paths (the
+// table-key peel, the foreign-key reverse tail, the adjacency merge, the estimator's key width, top-k
+// admission): a scalar's WidthBytes (the interval class excepted), a host type's class key width
+// (host-types.md §8). 0 for every other type.
+func (t dataType) peelWidth() int {
+	if h := t.Host; h != nil && t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil {
+		return h.keyWidth()
+	}
+	if s, ok := t.AsScalar(); ok {
+		return s.WidthBytes()
+	}
+	return 0
+}
+
+// keyWidth is a recorded host type's class key width: 2/4/8 for an integer class, n for bytes(n), 0
+// for varbytes.
+func (h *hostTypeRef) keyWidth() int {
+	if hostClassOfCode[h.ClassCode] == layoutBytes {
+		return int(h.Width)
+	}
+	return layoutWidth(layoutClasses[hostClassOfCode[h.ClassCode]].keyWidth, 0)
+}
+
+// keyScalar is the built-in scalar a recorded host type's key bounds seek by: its class's carrier
+// for an integer class and bytes(16), bytea (the terminated key form, which no fixed-width rule
+// reads) otherwise. The bound encoders key a host value by its class whatever this is.
+func (h *hostTypeRef) keyScalar() scalarType {
+	switch c := hostClassOfCode[h.ClassCode]; {
+	case c == layoutInt16:
+		return scalarInt16
+	case c == layoutInt32:
+		return scalarInt32
+	case c == layoutInt64:
+		return scalarInt64
+	case c == layoutBytes && h.Width == 16:
+		return scalarUuid
+	}
+	return scalarBytea
 }

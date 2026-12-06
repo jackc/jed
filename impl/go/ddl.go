@@ -673,6 +673,11 @@ func (db *engine) indexColumnTypeGate(kind indexKind, ty dataType) error {
 			} else if e != nil && e.gist != nil {
 				return nil
 			}
+			// Without one, a type whose class has a constant key width takes the scalar `=` opclass
+			// (host-types.md §4, gist.md §6).
+			if isGistScalarType(ty) {
+				return nil
+			}
 			return newError(UndefinedObject,
 				"data type "+ty.CanonicalName()+" has no default operator class for access method gist")
 		}

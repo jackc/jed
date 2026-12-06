@@ -1240,8 +1240,11 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 	case ValBpchar:
 		// A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
 		return collatedTextKey(coll, bpcharTrim(value.str()))
-	case ValBytea, ValHost:
-		// A host body keys as a bytea (host-types.md §8).
+	case ValHost:
+		// A host value keys as the built-in value of its class (host-types.md §8): an integer as the
+		// integer of its width, bytes(n) as its n bytes, varbytes as a bytea.
+		return encodeKeyValue(value.hostType().carrier(), value.hostCarrier(), coll)
+	case ValBytea:
 		return encodeTerminated([]byte(value.str())), nil
 	case ValDecimal:
 		return value.decimal().encodeKey(), nil
@@ -1303,7 +1306,8 @@ func encodeTypedKey(ty dataType, value Value, coll *compiledCollation) ([]byte, 
 			return encodeArrayKey(scalarNone, value.arrayVal(), coll)
 		}
 		if ty.Array.Host != nil {
-			return encodeArrayKey(scalarBytea, value.arrayVal(), coll)
+			// Each host element keys by its class (encodeKeyValue's host arm).
+			return encodeArrayKey(scalarNone, value.arrayVal(), coll)
 		}
 		return encodeArrayKey(ty.Array.ScalarTy(), value.arrayVal(), coll)
 	}
@@ -1626,7 +1630,7 @@ func fkReverseTailFixed(child *catTable, tail []indexKey) bool {
 		if !ok {
 			return false
 		}
-		if ty, ok := child.Columns[c].Type.AsScalar(); !ok || !ty.IsFixedWidth() {
+		if child.Columns[c].Type.peelWidth() == 0 {
 			return false
 		}
 	}

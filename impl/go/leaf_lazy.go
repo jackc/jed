@@ -272,7 +272,8 @@ func storedSame(ty colType, v Value, p *packedLeaf, c, i int) bool {
 			return false
 		}
 		if forEligible(ty) {
-			return l.fixedU64(r, i) == forSlot(forCol{col: c, w: r.width, dec: ty.DecSlot != 0, scale: ty.DecScale}, v)
+			_, raw := ty.hostBytesWidth()
+			return l.fixedU64(r, i) == forSlot(forCol{col: c, w: r.width, dec: ty.DecSlot != 0, scale: ty.DecScale, raw: raw}, v)
 		}
 		var buf [16]byte
 		return bytes.Equal(encodeValue(ty, v)[1:], l.fixedSlot(r, i, &buf))

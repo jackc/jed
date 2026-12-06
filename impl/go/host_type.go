@@ -3,7 +3,9 @@ package jed
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +27,26 @@ type HostTypeInput func(text string) ([]byte, error)
 // HostTypeOutput renders a host type's canonical body as text. It must be a pure function of body.
 type HostTypeOutput func(body []byte) string
 
+// HostIntInput parses an integer-class host type's text form into its value (spec/design/host-types.md
+// §2.1). It must be a pure function of text. Errors are raised as for [HostTypeInput]; a value
+// outside the class's range is SQLSTATE 22003.
+type HostIntInput func(text string) (int64, error)
+
+// HostIntOutput renders an integer-class host type's value as text. It must be a pure function of v.
+type HostIntOutput func(v int64) string
+
+// HostIntClass is the layout class of an integer host type: the width its values are stored in.
+type HostIntClass uint8
+
+const (
+	// HostInt16 stores values from -32768 to 32767 in two bytes.
+	HostInt16 HostIntClass = iota
+	// HostInt32 stores values from -2147483648 to 2147483647 in four bytes.
+	HostInt32
+	// HostInt64 stores any int64 in eight bytes.
+	HostInt64
+)
+
 // HostType describes a scalar type written in Go that SQL can store, compare, index and cast.
 // Create one with [NewHostType] and register it with [EnvironmentBuilder.RegisterType] before the
 // functions, casts and operators that name it.
@@ -40,6 +62,15 @@ type HostType struct {
 	version     uint32
 	input       HostTypeInput
 	output      HostTypeOutput
+	// class and width are the type's layout class (spec/design/host-types.md §2.1): varbytes unless
+	// built by NewHostBytesType (bytes, width n) or NewHostIntType. width is an int so RegisterType
+	// can reject one outside 1…255.
+	class     layoutClass
+	width     int
+	intInput  HostIntInput
+	intOutput HostIntOutput
+	// nameEntry is the name-only entry an integer value built by IntValue carries.
+	nameEntry *hostTypeEntry
 	// valueID is the interned id of the name-only entry a value built by Value carries, resolved
 	// once here so building a value takes no lock and looks nothing up (host-types.md §3 "Building a
 	// value").
@@ -50,7 +81,38 @@ type HostType struct {
 // identity — a stable string naming the implementation, such as "com.example/inet" — and text
 // input and output. Its version starts at 0.
 func NewHostType(name, componentID string, input HostTypeInput, output HostTypeOutput) *HostType {
-	return &HostType{name: name, componentID: componentID, input: input, output: output, valueID: nameOnlyHostType(name).internID()}
+	return &HostType{name: name, componentID: componentID, class: layoutVarbytes, input: input, output: output, valueID: nameOnlyHostType(name).internID()}
+}
+
+// NewHostBytesType returns a host type whose values are exactly n bytes (layout class bytes(n),
+// 1 ≤ n ≤ 255; spec/design/host-types.md §2.1). Its values are stored, keyed and indexed as a
+// fixed-width column, as uuid's 16 bytes are; they compare bytewise. input must return n bytes.
+func NewHostBytesType(name, componentID string, n int, input HostTypeInput, output HostTypeOutput) *HostType {
+	t := NewHostType(name, componentID, input, output)
+	t.class, t.width = layoutBytes, n
+	return t
+}
+
+// NewHostIntType returns a host type whose values are integers of the given class
+// (spec/design/host-types.md §2.1). Its values are stored, keyed and indexed as the built-in
+// integer of that width is, and compare numerically. Build values with [HostType.IntValue] or
+// [HostIntValue] and read them with [Value.HostInt].
+func NewHostIntType(name, componentID string, class HostIntClass, input HostIntInput, output HostIntOutput) *HostType {
+	lc := layoutInt64
+	switch class {
+	case HostInt16:
+		lc = layoutInt16
+	case HostInt32:
+		lc = layoutInt32
+	}
+	return &HostType{name: name, componentID: componentID, class: lc, intInput: input, intOutput: output, nameEntry: nameOnlyHostType(name)}
+}
+
+// IntValue builds a value of this integer-class type, to return from a host function or bind as a
+// parameter. It resolves nothing per call. A value outside the class's range is SQLSTATE 22003
+// where the engine receives it.
+func (t *HostType) IntValue(v int64) Value {
+	return Value{kind: ValHost, num: v, ref: t.nameEntry}
 }
 
 // Value builds a value of this type with the given canonical body, to return from a host function
@@ -111,7 +173,17 @@ type hostTypeEntry struct {
 	version     uint32
 	input       HostTypeInput
 	output      HostTypeOutput
-	gist        *hostGistEntry
+	// classCode and width are the layout class as its descriptor byte (host-types.md §8; 0 is
+	// varbytes, so an entry built without one is varbytes) and, for bytes, its width. A placeholder
+	// carries the class its descriptor records, so the bytes stay readable (§8).
+	classCode uint8
+	width     uint8
+	// gistFlag is a placeholder's recorded descriptor bit 6 (the type registers its own GiST
+	// opclass); a registered entry answers from gist (ownGist).
+	gistFlag  bool
+	intInput  HostIntInput
+	intOutput HostIntOutput
+	gist      *hostGistEntry
 	// unavailable is the reason the type cannot be used ("" for a registered type).
 	unavailable string
 	// nameOnly marks the shared entry of a value built by name alone (HostValue), not yet bound.
@@ -124,7 +196,8 @@ type hostTypeEntry struct {
 func (e *hostTypeEntry) clone() *hostTypeEntry {
 	return &hostTypeEntry{
 		name: e.name, componentID: e.componentID, version: e.version, input: e.input,
-		output: e.output, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly,
+		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, intInput: e.intInput, intOutput: e.intOutput,
+		gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly,
 	}
 }
 
@@ -245,18 +318,35 @@ type hostTypeRef struct {
 	Name        string
 	ComponentID string
 	Version     uint32
-	entry       *hostTypeEntry
+	// ClassCode and Width are the recorded layout class (its descriptor byte) and bytes width.
+	ClassCode uint8
+	Width     uint8
+	// Gist is the descriptor's flags bit 6 (hostFlagGist): the type registers its own GiST opclass, so a GiST index
+	// over it keeps the host bound codec rather than the scalar `=` opclass's (§7, §8).
+	Gist  bool
+	entry *hostTypeEntry
+}
+
+// gistScalar reports whether the scalar `=` GiST opclass serves a column of this host type: the type
+// registers no opclass of its own and its recorded class has a constant key width (int*, bytes(n);
+// host-types.md §4, gist.md §6).
+func (h *hostTypeRef) gistScalar() bool {
+	if h.Gist {
+		return false
+	}
+	c := hostClassOfCode[h.ClassCode]
+	return layoutClasses[c].integer || c == layoutBytes
 }
 
 // hostT builds a host Type from a registered entry.
 func hostT(e *hostTypeEntry) dataType {
-	return dataType{Host: &hostTypeRef{Name: e.name, ComponentID: e.componentID, Version: e.version, entry: e}, Scalar: scalarNone}
+	return dataType{Host: &hostTypeRef{Name: e.name, ComponentID: e.componentID, Version: e.version, ClassCode: e.classCode, Width: e.width, Gist: e.ownGist(), entry: e}, Scalar: scalarNone}
 }
 
-// hostColType is a host type's storage type: a bytea for every byte rule (host-types.md §8), with
-// the entry the codec wraps decoded bodies in.
+// hostColType is a host type's storage type: its class's carrier scalar for every byte rule
+// (host-types.md §8), with the entry the codec wraps decoded values in.
 func hostColType(e *hostTypeEntry) colType {
-	return colType{Scalar: scalarBytea, Host: e, Name: e.name}
+	return colType{Scalar: e.carrier(), Host: e, Name: e.name}
 }
 
 // IsHost reports whether this is a host type.
@@ -277,7 +367,7 @@ func (t dataType) unavailableHost(comp func(string) *compositeType) *hostTypeEnt
 	case t.Host != nil:
 		if t.Host.entry == nil || t.Host.entry.unavailable != "" {
 			if t.Host.entry == nil {
-				return &hostTypeEntry{name: t.Host.Name, unavailable: "it is not registered"}
+				return &hostTypeEntry{name: t.Host.Name, classCode: t.Host.ClassCode, width: t.Host.Width, gistFlag: t.Host.Gist, unavailable: "it is not registered"}
 			}
 			return t.Host.entry
 		}
@@ -363,13 +453,70 @@ func HostValue(typeName string, body []byte) Value {
 	return hostValueOf(nameOnlyHostType(typeName), string(body))
 }
 
-// hostValueOf builds a value of a registered (or placeholder) host type from its body.
+// HostIntValue builds a value of the integer-class host type named typeName, to return from a host
+// function or bind as a parameter.
+func HostIntValue(typeName string, v int64) Value {
+	return Value{kind: ValHost, num: v, ref: nameOnlyHostType(typeName)}
+}
+
+// hostValueOf builds a value of a registered (or placeholder) host type of a bytes class (varbytes
+// or bytes(n)) from its body: the type's interned id in num and the body in ref.
 func hostValueOf(e *hostTypeEntry, body string) Value {
 	return Value{kind: ValHost, num: e.internID(), ref: body}
 }
 
+// hostIntValueOf builds a value of an integer-class host type: the integer in num, as an i64's is
+// (layout-classes.md §6: no allocation per value), and the entry in ref.
+func hostIntValueOf(e *hostTypeEntry, n int64) Value {
+	return Value{kind: ValHost, num: n, ref: e}
+}
+
+// hostIsInt reports a ValHost value in the integer form (hostIntValueOf).
+func (v Value) hostIsInt() bool {
+	_, ok := v.ref.(*hostTypeEntry)
+	return ok
+}
+
 // hostType returns the type entry of a ValHost value.
-func (v Value) hostType() *hostTypeEntry { return hostTypeByID(v.num) }
+func (v Value) hostType() *hostTypeEntry {
+	if e, ok := v.ref.(*hostTypeEntry); ok {
+		return e
+	}
+	return hostTypeByID(v.num)
+}
+
+// hostCarrier is a host value as the built-in value of its class (host-types.md §8): an integer
+// class's as an i64 value, a bytes(n) class's as a uuid-kind byte string, a varbytes class's as a
+// bytea. The storage layer encodes it by the column's carrier scalar (hostColType).
+func (v Value) hostCarrier() Value {
+	if v.hostIsInt() {
+		return Value{kind: ValInt, num: v.num}
+	}
+	if v.hostType().class() == layoutBytes {
+		return Value{kind: ValUUID, ref: v.ref}
+	}
+	return Value{kind: ValBytea, ref: v.ref}
+}
+
+// hostCmp orders two values of one host type by its class (host-types.md §1): an integer class
+// numerically, a bytes class by its body's bytes.
+func hostCmp(a, b Value) int {
+	if a.hostIsInt() && b.hostIsInt() {
+		return cmpInt64(a.num, b.num)
+	}
+	return strings.Compare(a.str(), b.str())
+}
+
+// retagHost is v, a value of a host type named as e is, carrying e: the form is kept and nothing is
+// checked or allocated.
+func retagHost(v Value, e *hostTypeEntry) Value {
+	if v.hostIsInt() {
+		v.ref = e
+	} else {
+		v.num = e.internID()
+	}
+	return v
+}
 
 // HostTypeName returns the type name of a host value ("" for any other kind).
 func (v Value) HostTypeName() string {
@@ -379,18 +526,32 @@ func (v Value) HostTypeName() string {
 	return v.hostType().name
 }
 
-// HostBody returns the canonical body of a host value (nil for any other kind). The slice is a
-// copy.
+// HostBody returns the canonical body of a host value of a bytes class (nil for an integer-class
+// host value and for any other kind). The slice is a copy.
 func (v Value) HostBody() []byte {
-	if v.kind != ValHost {
+	if v.kind != ValHost || v.hostIsInt() {
 		return nil
 	}
 	return []byte(v.str())
 }
 
+// HostInt returns the value of an integer-class host value; ok is false for any other value.
+func (v Value) HostInt() (n int64, ok bool) {
+	if v.kind != ValHost || !v.hostIsInt() {
+		return 0, false
+	}
+	return v.num, true
+}
+
 // hostOutput renders a host value through its type's output.
 func hostOutput(v Value) string {
 	e := v.hostType()
+	if v.hostIsInt() {
+		if e.intOutput == nil {
+			return e.name + ":" + strconv.FormatInt(v.num, 10)
+		}
+		return e.intOutput(v.num)
+	}
 	if e.output == nil {
 		// An unchecked or unavailable value is never rendered by the engine (§9); a host printing
 		// its own unchecked value gets a neutral form.
@@ -399,8 +560,10 @@ func hostOutput(v Value) string {
 	return e.output([]byte(v.str()))
 }
 
-// bindHost attaches a host value to the expected type entry: a value built with HostValue carries
-// only a type name. A value of another type is 22000.
+// bindHost attaches a host value to the expected type entry: a value built with HostValue,
+// HostIntValue or a HostType carries only a type name. A value of another type, or built in the
+// other form (bytes for an integer type, an integer for a bytes type), is 22000; a value its class
+// cannot hold is checkHostValue's error (host-types.md §2.1).
 func bindHost(v Value, e *hostTypeEntry) (Value, error) {
 	t := v.hostType()
 	if t == e {
@@ -409,25 +572,112 @@ func bindHost(v Value, e *hostTypeEntry) (Value, error) {
 	if t.name != e.name {
 		return Value{}, newError(DataException, fmt.Sprintf("a value of host type %s where %s was expected", t.name, e.name))
 	}
-	return hostValueOf(e, v.str()), nil
+	if v.hostIsInt() != e.isIntClass() {
+		form := "bytes"
+		if e.isIntClass() {
+			form = "an integer"
+		}
+		return Value{}, newError(DataException, fmt.Sprintf("a value of host type %s must be built from %s", e.name, form))
+	}
+	if v.hostIsInt() {
+		if err := e.checkInt(v.num); err != nil {
+			return Value{}, err
+		}
+	} else if err := e.checkBytes(len(v.str())); err != nil {
+		return Value{}, err
+	}
+	return retagHost(v, e), nil
+}
+
+// checkInt is the 22003 of an integer outside an integer class's range (host-types.md §2.1).
+func (e *hostTypeEntry) checkInt(n int64) error {
+	lo, hi := int64(math.MinInt64), int64(math.MaxInt64)
+	switch e.class() {
+	case layoutInt16:
+		lo, hi = math.MinInt16, math.MaxInt16
+	case layoutInt32:
+		lo, hi = math.MinInt32, math.MaxInt32
+	}
+	if n < lo || n > hi {
+		return newError(NumericValueOutOfRange, "value out of range for type "+e.name)
+	}
+	return nil
+}
+
+// checkBytes is the 22000 of a bytes(n) value that is not n bytes long (host-types.md §2.1).
+func (e *hostTypeEntry) checkBytes(m int) error {
+	if e.class() == layoutBytes && m != int(e.width) {
+		return newError(DataException, fmt.Sprintf("a value of host type %s must be %d bytes, not %d", e.name, e.width, m))
+	}
+	return nil
 }
 
 // parseHost runs a host type's input over text (the I/O cast, a literal, a text parameter): a host
-// *EngineError passes through; any other error is 22P02.
+// *EngineError passes through; any other error is 22P02. The result is checked against the class.
 func parseHost(e *hostTypeEntry, text string) (Value, error) {
 	if e.unavailable != "" {
 		return Value{}, e.unavailableErr()
 	}
+	if e.isIntClass() {
+		n, err := e.intInput(text)
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		if err := e.checkInt(n); err != nil {
+			return Value{}, err
+		}
+		return hostIntValueOf(e, n), nil
+	}
 	body, err := e.input(text)
 	if err != nil {
-		var ee *EngineError
-		if errors.As(err, &ee) {
-			return Value{}, ee
-		}
-		return Value{}, newError(InvalidTextRepresentation, fmt.Sprintf("invalid input syntax for type %s: \"%s\"", e.name, text))
+		return Value{}, hostInputErr(e, text, err)
+	}
+	if err := e.checkBytes(len(body)); err != nil {
+		return Value{}, err
 	}
 	return hostValueOf(e, string(body)), nil
 }
+
+// hostInputErr is a host input's error as raised: a host *EngineError as is, any other 22P02.
+func hostInputErr(e *hostTypeEntry, text string, err error) error {
+	var ee *EngineError
+	if errors.As(err, &ee) {
+		return ee
+	}
+	return newError(InvalidTextRepresentation, fmt.Sprintf("invalid input syntax for type %s: \"%s\"", e.name, text))
+}
+
+// class is the entry's layout class. Its code is always one a host may claim: RegisterType and the
+// descriptor reader check it.
+func (e *hostTypeEntry) class() layoutClass { return hostClassOfCode[e.classCode] }
+
+// isIntClass reports an integer layout class.
+func (e *hostTypeEntry) isIntClass() bool { return layoutClasses[e.class()].integer }
+
+// carrier is the built-in scalar whose byte rules a column of this type takes (host-types.md §8):
+// i16/i32/i64 for the integer classes, uuid for bytes(n) (its width read from the entry wherever a
+// width is taken), bytea for varbytes.
+func (e *hostTypeEntry) carrier() scalarType {
+	switch e.class() {
+	case layoutInt16:
+		return scalarInt16
+	case layoutInt32:
+		return scalarInt32
+	case layoutInt64:
+		return scalarInt64
+	case layoutBytes:
+		return scalarUuid
+	}
+	return scalarBytea
+}
+
+// sameLayout reports whether two entries record the same class, width and GiST flag (§9).
+func (e *hostTypeEntry) sameLayout(o *hostTypeEntry) bool {
+	return e.classCode == o.classCode && e.width == o.width && e.ownGist() == o.ownGist()
+}
+
+// ownGist reports whether the type registers its own GiST opclass: the descriptor's flags bit 6.
+func (e *hostTypeEntry) ownGist() bool { return e.gist != nil || e.gistFlag }
 
 // ---- registration ----------------------------------------------------------------------------
 
@@ -489,10 +739,23 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	if t.componentID == "" {
 		return newError(InvalidParameterValue, "host type "+t.name+": component identity must not be empty")
 	}
-	if t.input == nil || t.output == nil {
+	if layoutClasses[t.class].integer {
+		if t.intInput == nil || t.intOutput == nil {
+			return newError(InvalidParameterValue, "host type "+t.name+": input and output are required")
+		}
+	} else if t.input == nil || t.output == nil {
 		return newError(InvalidParameterValue, "host type "+t.name+": input and output are required")
 	}
-	b.types = append(b.types, &hostTypeEntry{name: t.name, componentID: t.componentID, version: t.version, input: t.input, output: t.output})
+	width := 0
+	if t.class == layoutBytes {
+		if t.width < 1 || t.width > 255 {
+			return newError(InvalidParameterValue, fmt.Sprintf("host type %s: a bytes width must be 1 to 255, not %d", t.name, t.width))
+		}
+		width = t.width
+	}
+	b.types = append(b.types, &hostTypeEntry{name: t.name, componentID: t.componentID, version: t.version,
+		input: t.input, output: t.output, intInput: t.intInput, intOutput: t.intOutput,
+		classCode: layoutClasses[t.class].code, width: uint8(width)})
 	return nil
 }
 
@@ -508,6 +771,10 @@ func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOp
 	}
 	if e.gist != nil {
 		return newError(DuplicateObject, fmt.Sprintf("type %q already has a GiST operator class", typeName))
+	}
+	if e.isIntClass() {
+		// An integer-class type has the scalar `=` opclass instead (host-types.md §7, a follow-on).
+		return newError(FeatureNotSupported, fmt.Sprintf("a GiST operator class on host type %q of class %s is not supported yet", typeName, hostLayoutName(e.classCode, e.width, false)))
 	}
 	g, err := b.resolveGist(e, op)
 	if err != nil {
@@ -672,24 +939,27 @@ func (r *hostRegistry) hostType(name string) *hostTypeEntry {
 // (host-types.md §9). Placeholders are cached so every reference to one identity shares one entry.
 func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
 	if r == nil {
-		return &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, unavailable: "it is not registered"}
+		return &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, unavailable: "it is not registered"}
 	}
 	e := r.hostType(ref.Name)
-	if e != nil && e.componentID == ref.ComponentID && e.version == ref.Version {
+	if e != nil && e.componentID == ref.ComponentID && e.version == ref.Version && e.classCode == ref.ClassCode && e.width == ref.Width && e.ownGist() == ref.Gist {
 		return e
 	}
-	key := fmt.Sprintf("%s\x00%s\x00%d", ref.Name, ref.ComponentID, ref.Version)
+	key := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%t", ref.Name, ref.ComponentID, ref.Version, ref.ClassCode, ref.Width, ref.Gist)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if p := r.placeholders[key]; p != nil {
 		return p
 	}
 	reason := "it is not registered"
-	if e != nil {
+	if e != nil && e.componentID == ref.ComponentID && e.version == ref.Version {
+		reason = fmt.Sprintf("the database was written with layout %s, but layout %s is registered",
+			hostLayoutName(ref.ClassCode, ref.Width, ref.Gist), hostLayoutName(e.classCode, e.width, e.ownGist()))
+	} else if e != nil {
 		reason = fmt.Sprintf("the database was written with component %q version %d, but component %q version %d is registered",
 			ref.ComponentID, ref.Version, e.componentID, e.version)
 	}
-	p := &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, unavailable: reason}
+	p := &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, unavailable: reason}
 	if r.placeholders == nil {
 		r.placeholders = map[string]*hostTypeEntry{}
 	}
@@ -747,12 +1017,40 @@ func (r *hostRegistry) typeNames() []string {
 // typeCodeHost is the stable type code of a host type (host-types.md §8, format v67).
 const typeCodeHost byte = 25
 
-// appendHostTypeDescriptor writes a host type's persisted identity (host-types.md §8):
-// u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version.
-func appendHostTypeDescriptor(out []byte, name, componentID string, version uint32) []byte {
+// appendHostTypeDescriptor writes a host type's persisted identity and layout (host-types.md §8,
+// format v68): u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version ‖ u8 class ‖
+// u8 n (class bytes only) ‖ u8 flags (only hostFlagGist is written this version).
+func appendHostTypeDescriptor(out []byte, name, componentID string, version uint32, classCode, width uint8, gist bool) []byte {
 	out = appendString(out, name)
 	out = appendString(out, componentID)
-	return appendU32(out, version)
+	out = appendU32(out, version)
+	out = append(out, classCode)
+	if hostClassOfCode[classCode] == layoutBytes {
+		out = append(out, width)
+	}
+	if gist {
+		return append(out, hostFlagGist)
+	}
+	return append(out, 0)
+}
+
+// hostFlagGist is the descriptor flags bit 6: the type registers its own GiST opclass, so a GiST
+// index over it uses the host bound codec, not the scalar `=` opclass's (layout-classes.md §9,
+// host-types.md §8). Bits 0–5 are layout-classes.md §9's, for later steps, and read as XX001.
+const hostFlagGist = 0x40
+
+// hostLayoutName renders a recorded layout for a message: the class name, bytes(n) with its width,
+// and whether the type has its own GiST opclass.
+func hostLayoutName(classCode, width uint8, gist bool) string {
+	c := hostClassOfCode[classCode]
+	name := layoutClasses[c].name
+	if c == layoutBytes {
+		name = fmt.Sprintf("bytes(%d)", width)
+	}
+	if gist {
+		name += " with a GiST operator class"
+	}
+	return name
 }
 
 // readHostTypeDescriptor reads appendHostTypeDescriptor's bytes; a malformed name or an empty
@@ -770,10 +1068,26 @@ func readHostTypeDescriptor(buf []byte, pos *int) (*hostTypeRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !isHostTypeName(name) || builtinTypeName(name) || comp == "" {
+	code, err := readU8(buf, pos)
+	if err != nil {
+		return nil, err
+	}
+	var width uint8
+	if hostClassCodeOK[code] && hostClassOfCode[code] == layoutBytes {
+		if width, err = readU8(buf, pos); err != nil {
+			return nil, err
+		}
+	}
+	flags, err := readU8(buf, pos)
+	if err != nil {
+		return nil, err
+	}
+	if !isHostTypeName(name) || builtinTypeName(name) || comp == "" || !hostClassCodeOK[code] ||
+		(hostClassOfCode[code] == layoutBytes && width == 0) || flags&^hostFlagGist != 0 ||
+		(flags&hostFlagGist != 0 && layoutClasses[hostClassOfCode[code]].integer) {
 		return nil, newError(DataCorrupted, "invalid host type descriptor")
 	}
-	return &hostTypeRef{Name: name, ComponentID: comp, Version: v}, nil
+	return &hostTypeRef{Name: name, ComponentID: comp, Version: v, ClassCode: code, Width: width, Gist: flags&hostFlagGist != 0}, nil
 }
 
 // appendSigType writes one host-function dependency type: a scalar's type code, or code 25 and
@@ -781,7 +1095,7 @@ func readHostTypeDescriptor(buf []byte, pos *int) (*hostTypeRef, error) {
 func appendSigType(out []byte, t hostSigType) []byte {
 	if t.host != nil {
 		out = append(out, typeCodeHost)
-		return appendHostTypeDescriptor(out, t.host.name, t.host.componentID, t.host.version)
+		return appendHostTypeDescriptor(out, t.host.name, t.host.componentID, t.host.version, t.host.classCode, t.host.width, t.host.ownGist())
 	}
 	return append(out, typeCodeForScalar(t.scalar))
 }
@@ -799,7 +1113,7 @@ func readSigType(buf []byte, pos *int) (hostSigType, error) {
 		if err != nil {
 			return hostSigType{}, err
 		}
-		return hostSig(&hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, unavailable: "a persisted signature"}), nil
+		return hostSig(&hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, unavailable: "a persisted signature"}), nil
 	}
 	st, ok := scalarForTypeCode(tc)
 	if !ok {

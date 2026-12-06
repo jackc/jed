@@ -42,6 +42,9 @@ const FeatureNotSupported SQLState
 const ForeignKeyViolation SQLState
 const GeneratedAlways SQLState
 const GroupingError SQLState
+const HostInt16 HostIntClass
+const HostInt32 HostIntClass
+const HostInt64 HostIntClass
 const IOError SQLState
 const IdleInTransactionSessionTimeout SQLState
 const InFailedSQLTransaction SQLState
@@ -357,6 +360,7 @@ func DefaultArgon2Params() Argon2Params
 func Deserialize([]byte, DeserializeOptions) (*Database, error)
 func Float32Value(float32) Value
 func Float64Value(float64) Value
+func HostIntValue(string, int64) Value
 func HostValue(string, []byte) Value
 func IntValue(int64) Value
 func IntervalValue(Interval) Value
@@ -369,7 +373,9 @@ func NewAdvancingClock(int64, int64) *AdvancingClock
 func NewEnvironment() *Environment
 func NewEnvironmentBuilder() *EnvironmentBuilder
 func NewHostBatchFunction(string, []string, string, HostBatchKernel) *HostFunction
+func NewHostBytesType(string, string, int, HostTypeInput, HostTypeOutput) *HostType
 func NewHostFunction(string, []string, string, HostKernel) *HostFunction
+func NewHostIntType(string, string, HostIntClass, HostIntInput, HostIntOutput) *HostType
 func NewHostType(string, string, HostTypeInput, HostTypeOutput) *HostType
 func NewManualClock(int64) *ManualClock
 func NewSeededRandom(uint64) *SeededRandom
@@ -456,6 +462,7 @@ method (*HostFunction) WithCost(int64) *HostFunction
 method (*HostFunction) WithCrossCore(bool) *HostFunction
 method (*HostFunction) WithSemanticVersion(uint32) *HostFunction
 method (*HostFunction) WithVolatility(Volatility) *HostFunction
+method (*HostType) IntValue(int64) Value
 method (*HostType) Value([]byte) Value
 method (*HostType) WithVersion(uint32) *HostType
 method (*ManualClock) Advance(int64)
@@ -573,6 +580,7 @@ method (SQLState) Code() string
 method (SQLState) String() string
 method (TxStatus) String() string
 method (Value) HostBody() []byte
+method (Value) HostInt() (int64, bool)
 method (Value) HostTypeName() string
 method (Value) IsNull() bool
 method (Value) Kind() ValueKind
@@ -602,6 +610,9 @@ type HostBatchKernel func([][]Value, []Value) ([]Value, error)
 type HostFunction struct
 type HostGistOpclass struct
 type HostGistOperator struct
+type HostIntClass uint8
+type HostIntInput func(string) (int64, error)
+type HostIntOutput func(int64) string
 type HostKernel func([]Value) (Value, error)
 type HostType struct
 type HostTypeInput func(string) ([]byte, error)

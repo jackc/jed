@@ -5402,7 +5402,8 @@ func varlenCompareWork(a, b Value) int64 {
 		if m := utf8.RuneCountInString(bpcharTrim(b.str())); m < n {
 			n = m
 		}
-	case a.kind == ValBytea && b.kind == ValBytea, a.kind == ValHost && b.kind == ValHost:
+	case a.kind == ValBytea && b.kind == ValBytea,
+		a.kind == ValHost && b.kind == ValHost && !a.hostIsInt() && a.hostType().class() == layoutVarbytes:
 		// A host value is a bytea body (layout class varbytes): it is metered as bytea is
 		// (spec/design/host-types.md §10, layout-classes.md §10).
 		n = len(a.str())

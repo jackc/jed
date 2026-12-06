@@ -7,7 +7,9 @@ package jed_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -217,5 +219,113 @@ func TestHostTypeVersionMismatch(t *testing.T) {
 	var ee *jed.EngineError
 	if !errors.As(err, &ee) || ee.State.Code() != "XX002" || !strings.Contains(ee.Message, `component "test/blob" version 1, but component "test/blob" version 2 is registered`) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// TestHostTypeLayoutMismatch: a file reopened with the same identity but another layout class is
+// XX002 for the column, naming both layouts (host-types.md §9); the file still opens.
+func TestHostTypeLayoutMismatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "l.jed")
+	in := func(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
+	out := func(v int64) string { return strconv.FormatInt(v, 10) }
+	env := func(ty *jed.HostType) *jed.Environment {
+		b := jed.NewEnvironmentBuilder()
+		if err := b.RegisterType(ty); err != nil {
+			t.Fatal(err)
+		}
+		return b.Build()
+	}
+	db, err := jed.Create(path, jed.CreateOptions{Open: jed.OpenOptions{Environment: env(jed.NewHostIntType("num", "test/num", jed.HostInt32, in, out))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{"CREATE TABLE t (id i32 PRIMARY KEY, v num)", "INSERT INTO t VALUES (1, '7')"} {
+		if _, err := db.Exec(context.Background(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	db, err = jed.Open(path, jed.OpenOptions{Environment: env(jed.NewHostIntType("num", "test/num", jed.HostInt64, in, out))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Query(context.Background(), "SELECT v FROM t")
+	var ee *jed.EngineError
+	if !errors.As(err, &ee) || ee.State.Code() != "XX002" || !strings.Contains(ee.Message, "written with layout int32, but layout int64 is registered") {
+		t.Fatalf("got %v", err)
+	}
+	// The table's other columns stay readable.
+	rows, err := db.Query(context.Background(), "SELECT id FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows.Close()
+}
+
+// TestHostTypeClassRegistration: the class-specific registration errors and value checks
+// (host-types.md §2.1, §7).
+func TestHostTypeClassRegistration(t *testing.T) {
+	hexIn := func(s string) ([]byte, error) { return []byte(s), nil }
+	hexOut := func(b []byte) string { return string(b) }
+	in := func(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
+	out := func(v int64) string { return strconv.FormatInt(v, 10) }
+	state := func(err error) string {
+		var ee *jed.EngineError
+		if errors.As(err, &ee) {
+			return ee.State.Code()
+		}
+		return fmt.Sprint(err)
+	}
+	for _, n := range []int{0, 256} {
+		b := jed.NewEnvironmentBuilder()
+		if err := b.RegisterType(jed.NewHostBytesType("w", "test/w", n, hexIn, hexOut)); state(err) != "22023" {
+			t.Errorf("bytes(%d): %v, want 22023", n, err)
+		}
+	}
+	// A GiST opclass on an integer-class type is a follow-on.
+	b := jed.NewEnvironmentBuilder()
+	if err := b.RegisterType(jed.NewHostIntType("num", "test/num", jed.HostInt16, in, out)); err != nil {
+		t.Fatal(err)
+	}
+	op := &jed.HostGistOpclass{Name: "num_ops", LeafKey: func(b []byte) []byte { return b },
+		Union: func(a, b []byte) []byte { return a }, Consistent: func([]byte, string, jed.Value) bool { return true }}
+	if err := b.RegisterGistOpclass("num", op); state(err) != "0A000" {
+		t.Errorf("RegisterGistOpclass on int16: %v, want 0A000", err)
+	}
+	// Values the class cannot hold.
+	ty := jed.NewHostIntType("n16", "test/n16", jed.HostInt16, in, out)
+	if err := b.RegisterType(ty); err != nil {
+		t.Fatal(err)
+	}
+	db := jed.NewInMemoryWithPageSizeForTest(256, b.Build())
+	defer db.Close()
+	if _, err := db.Exec(context.Background(), "CREATE TABLE t (v n16)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		v    jed.Value
+		want string
+	}{
+		{ty.IntValue(40000), "22003"},
+		{jed.HostValue("n16", []byte{1, 2}), "22000"},
+	} {
+		if _, err := db.Exec(context.Background(), "INSERT INTO t VALUES ($1)", c.v); state(err) != c.want {
+			t.Errorf("bind %v: %v, want %s", c.v, err, c.want)
+		}
+	}
+	if _, err := db.Exec(context.Background(), "INSERT INTO t VALUES ($1)", ty.IntValue(-32768)); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.Query(context.Background(), "SELECT v FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("no row")
+	}
+	if n, ok := rows.Row()[0].HostInt(); !ok || n != -32768 {
+		t.Fatalf("HostInt = %d, %v", n, ok)
 	}
 }

@@ -990,8 +990,7 @@ func (db *engine) buildIndexIntervalSetPlanConjuncts(conjuncts []*rExpr, rel sco
 		if i >= t && !skip {
 			return nil
 		}
-		s, ok := rel.table.Columns[c].Type.AsScalar()
-		allFixed = allFixed && ok && s.IsFixedWidth()
+		allFixed = allFixed && rel.table.Columns[c].Type.peelWidth() > 0
 		slots[i] = slot.withOrder(idx.keyOrder(i))
 		orders[i] = idx.keyOrder(i)
 	}
@@ -1075,7 +1074,7 @@ func (db *engine) detectTupleIntervalSetConjuncts(conjuncts []*rExpr, rel scopeR
 	}
 	plan := &pkKeySetPlan{memberCount: len(pk), allFixed: true}
 	for _, ci := range pk {
-		if ty, ok := rel.table.Columns[ci].Type.AsScalar(); !ok || !ty.IsFixedWidth() {
+		if rel.table.Columns[ci].Type.peelWidth() == 0 {
 			plan.allFixed = false
 		}
 	}
@@ -2142,7 +2141,7 @@ func (db *engine) buildGistBoundForIndex(filter *rExpr, idx indexDef, rel scopeR
 	for _, ci := range cols {
 		colGlobal := rel.offset + ci
 		colTy := rel.table.Columns[ci].Type
-		if colTy.Host != nil {
+		if colTy.Host != nil && !colTy.Host.gistScalar() {
 			// A host opclass: a `col SYMBOL Q` conjunct over one of its operators.
 			g := colTy.Host.entry.gist
 			if g == nil || colTy.Host.entry.unavailable != "" {
@@ -4153,10 +4152,12 @@ func isConstSource(e *rExpr, pkType scalarType, siblingColumns columnRanges) boo
 		return pkType.IsText()
 	case reConstBpchar:
 		return pkType.IsBpchar()
-	case reConstBytea, reConstHost:
-		// A host constant seeks a host key as its body's bytea key (indexes.md §5.1); the
-		// comparison's resolution pairs a host key only with a constant of its own type.
+	case reConstBytea:
 		return pkType.IsBytea()
+	case reConstHost:
+		// The comparison's resolution pairs a host key only with a constant of its own type, and the
+		// bound encoder keys it by its class (indexes.md §5.1, host-types.md §8).
+		return true
 	case reConstDecimal:
 		return pkType.IsDecimal()
 	case reConstInterval:
@@ -4340,8 +4341,9 @@ func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []store
 	case reConstBytea:
 		return encodeTerminated(src.cBytea), false, true
 	case reConstHost:
-		// A host value's key is its body's bytea key (host-types.md §8).
-		return encodeTerminated([]byte(src.cHost.str())), false, true
+		// A host value keys as the built-in value of its class (host-types.md §8).
+		k, err := encodeKeyValue(scalarNone, src.cHost, coll)
+		return k, false, err == nil
 	case reConstDecimal:
 		return src.cDec.encodeKey(), false, true
 	case reConstFloat32:
@@ -4395,6 +4397,11 @@ func encodeTextBound(s string, coll *compiledCollation) (key []byte, isNull bool
 func encodeValueKey(pkType scalarType, v Value, coll *compiledCollation) (key []byte, isNull bool, ok bool) {
 	if v.IsNull() {
 		return nil, true, false
+	}
+	if v.kind == ValHost {
+		// A host value keys as the built-in value of its class (host-types.md §8).
+		k, err := encodeKeyValue(scalarNone, v, coll)
+		return k, false, err == nil
 	}
 	// A promoted source (an integer sibling/outer column against a decimal key, or a decimal one
 	// against an integer key — the comparison widened int → decimal) is first converted to the key's
@@ -4733,11 +4740,11 @@ func pkStorageWidth(table *catTable) (int, bool) {
 	}
 	w := 0
 	for _, ci := range pk {
-		s, ok := table.Columns[ci].Type.AsScalar()
-		if !ok || !s.IsFixedWidth() {
+		pw := table.Columns[ci].Type.peelWidth()
+		if pw == 0 {
 			return 0, false // a non-scalar / variable-width PK suffix is not a fixed peel
 		}
-		w += s.WidthBytes()
+		w += pw
 	}
 	return w, true
 }

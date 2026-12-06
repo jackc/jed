@@ -950,8 +950,17 @@ func (r *lazyRegion) arrValue(i int) Value {
 	w, base, bw, data, bit := r.arrElems(i)
 	half := uint64(1) << (8*w - 1)
 	elems := make([]Value, c)
+	var host *hostTypeEntry
+	if r.ty.Elem != nil && r.ty.Elem.Host != nil {
+		host = r.ty.Elem.Host
+	}
 	for e := range elems {
-		elems[e] = IntValue(int64(base + getBits(data, bit, bw) - half))
+		n := int64(base + getBits(data, bit, bw) - half)
+		if host != nil {
+			elems[e] = hostIntValueOf(host, n)
+		} else {
+			elems[e] = IntValue(n)
+		}
 		bit += bw
 	}
 	return arrayValueOf(&ArrayVal{Dims: []int{c}, Lbounds: []int32{1}, Elements: elems})

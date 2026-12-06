@@ -2485,8 +2485,8 @@ func (db *engine) estimateSimpleDistinctRows(sp *selectPlan, globals []int, inpu
 }
 
 func (db *engine) estimateHashWidth(sp *selectPlan, global int, ty dataType) int64 {
-	if scalar, ok := ty.AsScalar(); ok && scalar.IsFixedWidth() {
-		return int64(scalar.WidthBytes())
+	if w := ty.peelWidth(); w > 0 {
+		return int64(w)
 	}
 	if _, statistics, ok := db.estimateColumnStatistics(sp, global); ok && statistics.averageWidth != nil {
 		return max64(1, *statistics.averageWidth)
@@ -3401,8 +3401,8 @@ func (db *engine) estimateMergeLoop(table *catTable, dbScope *string, source est
 	var width int64
 	for _, key := range hash.keys {
 		var w int64
-		if scalar, ok := key.ty.AsScalar(); ok && scalar.IsFixedWidth() {
-			w = int64(scalar.WidthBytes())
+		if pw := key.ty.peelWidth(); pw > 0 {
+			w = int64(pw)
 		} else if statistics := db.currentColumnStatistics(rel, key.right); statistics != nil && statistics.averageWidth != nil {
 			w = max64(1, *statistics.averageWidth)
 		} else {
