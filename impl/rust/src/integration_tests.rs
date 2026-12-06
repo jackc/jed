@@ -133,6 +133,8 @@ mod foreign_key;
 mod generate_series;
 #[path = "../tests/gist_index.rs"]
 mod gist_index;
+#[path = "../tests/host_batch_sites.rs"]
+mod host_batch_sites;
 #[path = "../tests/host_functions.rs"]
 mod host_functions;
 #[path = "../tests/host_step0.rs"]

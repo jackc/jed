@@ -128,7 +128,10 @@ of rows, then replays the row-by-row evaluation against those results. It does t
 - in a **streaming primary-key scan** — `SELECT f(x) FROM t ORDER BY id`, a key range, or a key
   `IN` list — for both the projection and the `WHERE` clause (jed reads up to 64 rows ahead of the
   scan to form the chunk);
-- in the output of a **streaming sort** (`ORDER BY` a non-key column), also up to 64 rows at a time.
+- in the output of a **streaming sort** (`ORDER BY` a non-key column), also up to 64 rows at a time;
+- over rows already in hand: `UPDATE … SET` and `MERGE … UPDATE SET` (a call that reads only the
+  source row), `RETURNING`, a `WHERE` over rows already read (a join's included), an aggregate's
+  argument (without `FILTER`), and a registered cast applied to many values.
 
 A call is batched when it is a projection item or `WHERE` predicate itself, or sits beneath only
 casts, arithmetic, comparisons, unary minus, `NOT`, or `IS [NOT] NULL` — `f(x) + 1` and
@@ -148,6 +151,9 @@ row `i`'s arguments; an error it raises for a row the query never evaluates is d
 `LIMIT`, the read-ahead never goes past the rows the limit can still return. On a session with a
 cost ceiling, the chunk is capped at what the remaining budget could pay for at the declared `cost`,
 so the speculation stays bounded.
+
+jed reuses the argument and result storage it hands a kernel from one call to the next. Read the
+arguments and fill the results during the call; do not keep a reference to either afterwards.
 
 ## Resolution: built-ins win
 
@@ -256,5 +262,6 @@ owns that decision. The engine's one mechanical defense is the **cost gate** abo
 only a function that declared its cost. That is the whole trade: jed gives you a clean, first-class
 extension seam and a legible line where your code takes over.
 
-The surface is still deliberately narrow — **strict**, with **scalar signatures** only. Host *types* and non-strict functions come later, as does batching at more sites (filters inside joins and blocking scans, aggregate
-arguments, writes, index builds — today they call a batch kernel with one row).
+The surface is still deliberately narrow — **strict**, with **scalar signatures** only. [Host types](../host-types/) are registered beside functions; non-strict functions come later, as
+does batching at the remaining sites (a join's `ON` condition, streaming joins, scans driven by a
+secondary index, index builds — today they call a batch kernel with one row).

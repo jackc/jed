@@ -561,8 +561,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     defects. _(size: L)_
     - [x] Key bounds, span atoms, folding, comparison-form reconciliation, typmod after a host
       cast, `varlen_compare` for host pairs (all three cores).
-    - [ ] The call-path floor (§11), batching at the remaining sites, and an assignment cast from a
-      host type into a built-in column (host-types.md §5.2; today `42804`).
+    - [x] The call-path floor (§11), batching at the in-hand sites (UPDATE/MERGE SET, RETURNING,
+      WHERE over rows in hand, aggregate operands, cast loops), and an assignment cast from a host
+      type into a built-in column (host-types.md §5.2) (all three cores).
   - [ ] Step 1 — the cores' per-type lists become tests on the layout class
     (behavior-preserving). _(size: L)_
   - [ ] Step 2 — host types of class `bytes(n)` and `int*` (format bump). _(size: L)_

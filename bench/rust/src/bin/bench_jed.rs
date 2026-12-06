@@ -3,8 +3,9 @@
 use std::time::Instant;
 
 use jed::{
-    CreateOptions, Database, Environment, HostFunction, Locking, OpenOptions, PreparedStatement,
-    ScalarType, Session, SessionOptions, Synchronous, Value, Volatility,
+    CreateOptions, Database, Environment, HostFunction, HostType, HostTypeHandle, Locking,
+    OpenOptions, PreparedStatement, ScalarType, Session, SessionOptions, Synchronous, Value,
+    Volatility,
 };
 
 use jed_bench::{
@@ -100,16 +101,47 @@ fn open_with(data_dir: &str, dataset: &str, cache_bytes: usize) -> BoxResult<Box
 }
 
 /// The bench host functions (benchmarks.md §8.2): the same cheap arithmetic as a single-row
-/// kernel (`bench_mix_row`) and a batch kernel (`bench_mix_batch`), registered in every handle's
-/// environment.
+/// kernel (`bench_mix_row`) and a batch kernel (`bench_mix_batch`), and returning the bench host
+/// type (`bench_value_row`, `bench_value_batch`), registered in every handle's environment.
 fn bench_environment() -> BoxResult<Environment> {
-    fn mix(v: &Value) -> Value {
+    fn mixed(v: &Value) -> i64 {
         let Value::Int(x) = v else {
             unreachable!("strict + resolved i32 arg")
         };
-        Value::Int(x * 2654435761 % 1000003)
+        x * 2654435761 % 1000003
+    }
+    fn mix(v: &Value) -> Value {
+        Value::Int(mixed(v))
+    }
+    // The bench host type `bench_value`: its body is a signed 64-bit integer, 8 bytes big-endian,
+    // and its text form that integer in decimal. The bench_value_* kernels build their results from
+    // its handle, so binding a host-typed result is on the measured path.
+    let bench_value_type = HostType::new(
+        "bench_value",
+        "jed.bench/bench_value",
+        |text: &str| -> jed::Result<Vec<u8>> {
+            let n: i64 = text.parse().map_err(|_| {
+                jed::EngineError::new(
+                    jed::SqlState::InvalidTextRepresentation,
+                    format!("invalid input syntax for type bench_value: \"{text}\""),
+                )
+            })?;
+            Ok(n.to_be_bytes().to_vec())
+        },
+        |body: &[u8]| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&body[..8]);
+            i64::from_be_bytes(b).to_string()
+        },
+    );
+    let value_row = bench_value_type.handle();
+    let value_batch = value_row.clone();
+    fn bench_value(t: &HostTypeHandle, v: &Value) -> Value {
+        t.value(mixed(v).to_be_bytes().to_vec())
     }
     let env = Environment::builder()
+        .register_type(bench_value_type)
+        .map_err(|e| e.to_string())?
         .register_function(
             HostFunction::new(
                 "bench_mix_row",
@@ -127,6 +159,29 @@ fn bench_environment() -> BoxResult<Environment> {
                 ScalarType::Int64,
                 Box::new(|args: &[Vec<Value>], out: &mut Vec<Value>| {
                     out.extend(args[0].iter().map(mix));
+                    Ok(())
+                }),
+            )
+            .volatility(Volatility::Immutable),
+        )
+        .map_err(|e| e.to_string())?
+        .register_function(
+            HostFunction::new(
+                "bench_value_row",
+                vec![ScalarType::Int32],
+                "bench_value",
+                Box::new(move |args: &[Value]| Ok(bench_value(&value_row, &args[0]))),
+            )
+            .volatility(Volatility::Immutable),
+        )
+        .map_err(|e| e.to_string())?
+        .register_function(
+            HostFunction::batched(
+                "bench_value_batch",
+                vec![ScalarType::Int32],
+                "bench_value",
+                Box::new(move |args: &[Vec<Value>], out: &mut Vec<Value>| {
+                    out.extend(args[0].iter().map(|v| bench_value(&value_batch, v)));
                     Ok(())
                 }),
             )
@@ -219,6 +274,9 @@ impl Engine for JedEngine {
                             Value::Null => sum.null(),
                             Value::Int(x) => sum.int(x),
                             Value::Text(s) => sum.text(&s),
+                            // A host value (the bench_value results) hashes as its type's output
+                            // text.
+                            Value::Host(h) => sum.text(&h.output()),
                             other => {
                                 return Err(format!("unexpected result value {other:?}").into());
                             }
@@ -365,6 +423,8 @@ fn reader_query(
                         Value::Null => sum.null(),
                         Value::Int(x) => sum.int(x),
                         Value::Text(s) => sum.text(&s),
+                        // A host value (the bench_value results) hashes as its type's output text.
+                        Value::Host(h) => sum.text(&h.output()),
                         other => return Err(format!("unexpected result value {other:?}")),
                     }
                 }

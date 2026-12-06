@@ -57,6 +57,20 @@ SELECT net, gateway FROM route WHERE net >>= '10.1.2.77' ORDER BY masklen(net) D
 The operator class name after the key is optional: a host type's registered GiST opclass is its
 default. jed accepts the name so PostgreSQL's spelling works; any other name is `42704`.
 
+## Host values in host code
+
+A host function receives and returns a host value as the pair (type, body):
+
+| | Go | Rust | TypeScript |
+|---|---|---|---|
+| build by name | `jed.HostValue("inet", body)` | `Value::host("inet", body)` | `hostValue("inet", body)` |
+| build from the type | `t.Value(body)` on the registered `*HostType` | `t.handle().value(body)` | — |
+| read | `v.HostTypeName()`, `v.HostBody()` | `v.host_type_name()`, `v.host_body()` | `v.type`, `v.body` |
+
+The by-name form looks the type up at every call. A kernel that returns many values should build
+them from the type, which looks nothing up per value; the `inet` example does. In TypeScript the
+by-name form is already free.
+
 ## Literals and resolution
 
 A string literal, `NULL` or an untyped parameter next to a host-typed operand takes that operand's

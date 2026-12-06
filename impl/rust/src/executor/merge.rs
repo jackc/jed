@@ -553,6 +553,15 @@ impl Engine {
                                     &mut AggCtx::Forbidden,
                                     ptypes,
                                 )?;
+                                // A host value stores through a registered assignment or
+                                // implicit cast (host-types.md §5.2).
+                                let (node, ty) = host_assign_to_scalar(
+                                    scope,
+                                    node,
+                                    ty,
+                                    *target,
+                                    Some(&mut *ptypes),
+                                );
                                 if !ty.assignable_to(*target) {
                                     return Err(assignment_error(format!(
                                         "column {} is of type {} but expression is of type {}",
@@ -957,6 +966,38 @@ impl Engine {
         let mut matched: HashSet<Vec<u8>> = HashSet::new();
         let store = self.store_scoped(db.as_deref(), &table_name);
 
+        // A WHEN MATCHED … UPDATE SET host call that reads only the source row (and constants or
+        // parameters) prefetches over the source rows, which are in hand (extensibility.md §4.2.1
+        // "in-hand mutation sites"): a chunk is gathered at the first source row whose pair reaches
+        // the clause's assignments, from the source rows placed in the `[target | source]`
+        // evaluation layout. A call reading the target row stays batch-of-one: a source row's target
+        // rows are found by its probe inside the matching loop, so they are never in hand ahead of
+        // it.
+        let set_windows: Vec<Option<(HostBatch, std::cell::RefCell<RowWindow>)>> = plan
+            .clauses
+            .iter()
+            .map(|c| match &c.action {
+                MergeActionPlan::Update(assigns, _) if c.kind == MergeMatch::Matched => {
+                    HostBatch::for_expr_iter(
+                        assigns.iter().map(|a| &a.source),
+                        self.session.env.functions(),
+                    )
+                    .and_then(|b| {
+                        b.keep_slots(|args| {
+                            !args.iter().any(|a| matches!(a, RExpr::Column(i) if *i < n))
+                        })
+                    })
+                    .map(|b| (b, std::cell::RefCell::new(RowWindow::new())))
+                }
+                _ => None,
+            })
+            .collect();
+        let place_source = |k: usize| -> Row {
+            let mut r = vec![Value::Null; n];
+            r.extend_from_slice(&src_rows[k]);
+            r
+        };
+
         // Plan the action a target row's chosen clause takes (§4): the 21000 check, then an UPDATE's
         // new row (assignments, NOT NULL over the whole row, carried large values, CHECK, the
         // re-key) or a DELETE.
@@ -1020,8 +1061,27 @@ impl Engine {
                         })
                         .collect();
                     let mut null_col: Option<usize> = None;
+                    let set_env;
+                    let assign_env = match (&set_windows[ci], src) {
+                        (Some((b, w)), Some(si)) => {
+                            w.borrow_mut().set_row(
+                                b,
+                                si,
+                                src_rows.len(),
+                                place_source,
+                                &env,
+                                meter,
+                            );
+                            set_env = EvalEnv {
+                                host_batch: Some(b),
+                                ..env
+                            };
+                            &set_env
+                        }
+                        _ => &env,
+                    };
                     for a in assigns {
-                        let raw = a.source.eval(eval_row, &env, meter)?;
+                        let raw = a.source.eval(eval_row, assign_env, meter)?;
                         if a.not_null && matches!(raw, Value::Null) {
                             if let Some(p) = &a.domain {
                                 self.apply_domain_plan(p, &Value::Null, &env, meter)?;

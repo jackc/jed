@@ -143,7 +143,7 @@ mod trap_class;
 pub(crate) use trap_class::*;
 mod engine;
 mod host_batch;
-pub(crate) use host_batch::{HostBatch, ReadAhead, read_ahead_cap};
+pub(crate) use host_batch::{HostBatch, HostValueRun, ReadAhead, RowWindow, read_ahead_cap};
 mod snapshot;
 mod statistics;
 pub(crate) use statistics::*;

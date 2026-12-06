@@ -75,6 +75,43 @@ impl HostType {
         self.version = v;
         self
     }
+
+    /// A handle that builds values of this type ([`HostTypeHandle::value`]). It resolves the type
+    /// once, here, so building a value through it takes no lock and looks nothing up — a kernel that
+    /// returns many values should build them this way (spec/design/host-types.md §3 "Building a
+    /// value"). Take it before registering the type; it stays valid after.
+    pub fn handle(&self) -> HostTypeHandle {
+        HostTypeHandle {
+            entry: name_only_entry(&self.name),
+        }
+    }
+}
+
+/// Builds values of one host type (spec/design/host-types.md §3 "Building a value"), from
+/// [`HostType::handle`]. Cheap to clone and `Send + Sync`, so a kernel can capture one.
+#[derive(Clone)]
+pub struct HostTypeHandle {
+    entry: HostEntry,
+}
+
+impl HostTypeHandle {
+    /// A value of this type with the given canonical body, to return from a host function or bind as
+    /// a parameter. It is the same value as [`Value::host`] with the type's name, but resolves
+    /// nothing per call. The body is taken as canonical: it is not run through the type's input.
+    pub fn value(&self, body: impl Into<Vec<u8>>) -> Value {
+        host_value_of(&self.entry, body.into())
+    }
+
+    /// The type's name.
+    pub fn name(&self) -> &str {
+        &self.entry.name
+    }
+}
+
+impl std::fmt::Debug for HostTypeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HostTypeHandle({})", self.entry.name)
+    }
 }
 
 impl std::fmt::Debug for HostType {

@@ -37,19 +37,27 @@ const NETWORK_OPS: [(&str, &str); 5] = [
 /// Add the `inet` and `cidr` types, their functions, casts, operators and the `inet_ops` GiST
 /// operator class to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
-    b = b.register_type(HostType::new(
+    let inet = HostType::new(
         "inet",
         COMPONENT_ID,
         |text: &str| input(text, false),
         |body: &[u8]| output(body, false),
-    ))?;
-    b = b.register_type(HostType::new(
+    );
+    let cidr = HostType::new(
         "cidr",
         COMPONENT_ID,
         |text: &str| input(text, true),
         |body: &[u8]| output(body, true),
-    ))?;
-    for f in functions::functions() {
+    );
+    // The kernels build their results from the types' handles, which resolve no type name per
+    // value (spec/design/host-types.md §3 "Building a value").
+    let types = functions::Types {
+        inet: inet.handle(),
+        cidr: cidr.handle(),
+    };
+    b = b.register_type(inet)?;
+    b = b.register_type(cidr)?;
+    for f in functions::functions(&types) {
         let id = format!("{COMPONENT_ID}/{}({})", f.name, f.args.join(","));
         let hf = HostFunction::new(f.name, f.args, f.result, f.kernel)
             .volatility(Volatility::Immutable)

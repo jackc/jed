@@ -1463,13 +1463,16 @@ impl Engine {
                         _ => {
                             reject_default_structure(&d.expr)?;
                             let scope = Scope::empty(self);
-                            let (_, rty) = resolve(
+                            let (dn, rty) = resolve(
                                 &scope,
                                 &d.expr,
                                 Some(sty),
                                 &mut AggCtx::Forbidden,
                                 &mut ParamTypes::default(),
                             )?;
+                            // A host value stores through a registered assignment or implicit
+                            // cast (host-types.md §5.2).
+                            let (_, rty) = host_assign_to_scalar(&scope, dn, rty, sty, None);
                             if !rty.assignable_to(sty) {
                                 return Err(assignment_error(format!(
                                     "column {} is of type {} but default expression is of type {}",
@@ -5152,13 +5155,16 @@ impl Engine {
                 }
                 reject_default_structure(&def.expr)?;
                 let scope = Scope::empty(self);
-                let (_, rt) = resolve(
+                let (dn, rt) = resolve(
                     &scope,
                     &def.expr,
                     Some(*sty),
                     &mut AggCtx::Forbidden,
                     &mut ParamTypes::default(),
                 )?;
+                // A host value stores through a registered assignment or implicit cast
+                // (host-types.md §5.2).
+                let (_, rt) = host_assign_to_scalar(&scope, dn, rt, *sty, None);
                 if !rt.assignable_to(*sty) {
                     return Err(assignment_error(format!(
                         "column {name} is of type {} but default expression is of type {}",
@@ -5228,13 +5234,15 @@ impl Engine {
         }
         reject_default_structure(&def.expr)?;
         let scope = Scope::empty(self);
-        let (_, rt) = resolve(
+        let (dn, rt) = resolve(
             &scope,
             &def.expr,
             Some(sty),
             &mut AggCtx::Forbidden,
             &mut ParamTypes::default(),
         )?;
+        // A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
+        let (_, rt) = host_assign_to_scalar(&scope, dn, rt, sty, None);
         if !rt.assignable_to(sty) {
             return Err(assignment_error(format!(
                 "column {} is of type {} but default expression is of type {}",
@@ -6064,7 +6072,16 @@ impl Engine {
                     let scope = Scope::empty(self);
                     let mut node = match &col.ty {
                         Type::Scalar(s) => {
-                            resolve(&scope, &de.expr, Some(*s), &mut AggCtx::Forbidden, params)?.0
+                            let (node, rt) = resolve(
+                                &scope,
+                                &de.expr,
+                                Some(*s),
+                                &mut AggCtx::Forbidden,
+                                params,
+                            )?;
+                            // A host value stores through a registered assignment or implicit cast
+                            // (host-types.md §5.2).
+                            host_assign_to_scalar(&scope, node, rt, *s, Some(&mut *params)).0
                         }
                         // A composite column's default resolves by the container assignment rule
                         // it was validated with (a `ROW(…)` coerces field-by-field).

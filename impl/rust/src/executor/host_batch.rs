@@ -43,6 +43,10 @@ struct Slot {
     values: RefCell<Vec<Option<Value>>>,
     /// The chunk row the kernel reported failing, with its error. Taken on replay.
     error: RefCell<Option<(usize, EngineError)>>,
+    /// The argument columns and result storage handed to the kernel, reused from chunk to chunk
+    /// (emptied after each call, so they keep only their capacity).
+    cols: RefCell<Vec<Vec<Value>>>,
+    out: RefCell<Vec<Value>>,
 }
 
 /// The prefetched host-function outcomes of one evaluation site (extensibility.md §4.2.1).
@@ -114,7 +118,7 @@ fn clone_trivial(e: &RExpr) -> RExpr {
 /// Whether a column argument's stored value is still unfetched (a deferred large value,
 /// large-values.md §14): resolving it is engine I/O that can raise, so the prefetch leaves that row
 /// to replay (extensibility.md §4.2.1 rule 2).
-fn unfetched(a: &RExpr, row: &Row, env: &EvalEnv) -> bool {
+fn unfetched(a: &RExpr, row: &[Value], env: &EvalEnv) -> bool {
     match a {
         RExpr::Column(i) => matches!(row[*i], Value::Unfetched(_)),
         RExpr::OuterColumn { level, index } => {
@@ -147,6 +151,8 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
                     valid: Cell::new(0),
                     values: RefCell::new(Vec::new()),
                     error: RefCell::new(None),
+                    cols: RefCell::new(args.iter().map(|_| Vec::new()).collect()),
+                    out: RefCell::new(Vec::new()),
                 });
             }
         }
@@ -168,6 +174,15 @@ impl HostBatch {
         exprs: &[RExpr],
         ext: &crate::extension::ExtensionRegistry,
     ) -> Option<Self> {
+        HostBatch::for_expr_iter(exprs.iter(), ext)
+    }
+
+    /// [`for_exprs`](Self::for_exprs) over expressions held apart (assignment sources, aggregate
+    /// operands).
+    pub(crate) fn for_expr_iter<'e>(
+        exprs: impl Iterator<Item = &'e RExpr>,
+        ext: &crate::extension::ExtensionRegistry,
+    ) -> Option<Self> {
         let mut slots = Vec::new();
         for e in exprs {
             collect(e, ext, &mut slots);
@@ -182,17 +197,38 @@ impl HostBatch {
     /// starting at `i` over `rows[i..end]` (at most [`HOST_BATCH_ROWS`] rows, further capped by the
     /// meter's headroom).
     pub(crate) fn set_row(&self, i: usize, rows: &[Row], end: usize, env: &EvalEnv, meter: &Meter) {
+        self.set_row_with(i, end, &|k| &rows[k], env, meter);
+    }
+
+    /// [`set_row`](Self::set_row) over rows the site holds in another shape: `row_at(k)` is site row
+    /// `k`, read only for `k` in `i..end` and only during this call.
+    pub(crate) fn set_row_with<'r>(
+        &self,
+        i: usize,
+        end: usize,
+        row_at: &dyn Fn(usize) -> &'r [Value],
+        env: &EvalEnv,
+        meter: &Meter,
+    ) {
         self.row.set(i);
         for slot in &self.slots {
             let base = slot.base.get();
             if i < base || i >= base + slot.valid.get() {
-                prefetch(slot, i, rows, end, env, meter.headroom());
+                prefetch(slot, i, row_at, end, env, meter.headroom());
             }
         }
     }
 
-    /// Forget every chunk — the site's row indexes restart (a new read-ahead window).
-    fn reset(&self) {
+    /// The batch keeping only the slots whose call `keep` accepts, judged by the call's (trivially
+    /// evaluable) arguments; `None` when no slot is left.
+    pub(crate) fn keep_slots(mut self, keep: impl Fn(&[RExpr]) -> bool) -> Option<Self> {
+        self.slots.retain(|slot| keep(&slot.args));
+        (!self.slots.is_empty()).then_some(self)
+    }
+
+    /// Forget every chunk — the site's row indexes restart (a new read-ahead window, grouping set,
+    /// or row window).
+    pub(crate) fn reset(&self) {
         for slot in &self.slots {
             slot.valid.set(0);
             slot.values.borrow_mut().clear();
@@ -217,11 +253,11 @@ impl HostBatch {
     }
 }
 
-/// Prefetch one slot's chunk starting at site row `start`.
-fn prefetch(
+/// Prefetch one slot's chunk starting at site row `start` (`row_at(k)` is site row `k`).
+fn prefetch<'r>(
     slot: &Slot,
     start: usize,
-    rows: &[Row],
+    row_at: &dyn Fn(usize) -> &'r [Value],
     end: usize,
     env: &EvalEnv,
     headroom: Option<i64>,
@@ -244,12 +280,11 @@ fn prefetch(
     // Gather the argument columns over the chunk rows whose arguments are all non-NULL and fetched,
     // evaluating straight into the columns (a rejected row's partial values are truncated away);
     // `members` maps each batch row back to its chunk row.
-    let mut cols: Vec<Vec<Value>> = (0..slot.args.len())
-        .map(|_| Vec::with_capacity(n))
-        .collect();
+    let mut cols = slot.cols.borrow_mut();
     let mut members = Vec::with_capacity(n);
     let mut scratch = Meter::with_limit(0);
-    'rows: for (k, row) in rows[start..start + n].iter().enumerate() {
+    'rows: for k in 0..n {
+        let row = row_at(start + k);
         let len = members.len();
         for (j, a) in slot.args.iter().enumerate() {
             let v = if unfetched(a, row, env) {
@@ -275,9 +310,13 @@ fn prefetch(
     if members.is_empty() {
         return;
     }
-    let (results, error) = hf.call_batch_prefix(&cols, members.len());
-    let answered = results.len();
-    for (k, v) in members.iter().zip(results) {
+    let mut out = slot.out.borrow_mut();
+    let error = hf.call_batch_into(&cols, members.len(), &mut out);
+    for col in cols.iter_mut() {
+        col.clear();
+    }
+    let answered = out.len();
+    for (k, v) in members.iter().zip(out.drain(..)) {
         values[*k] = Some(v);
     }
     if let Some(e) = error {
@@ -285,6 +324,172 @@ fn prefetch(
         let failed = members[answered];
         slot.error.replace(Some((failed, e)));
         slot.valid.set(failed + 1);
+    }
+}
+
+/// An in-hand site's window of evaluation rows built from rows it holds in another shape
+/// (extensibility.md §4.2.1): RETURNING's `[base | other]` rows, MERGE's source rows placed in the
+/// `[target | source]` layout. Its batch prefetches from the window, which is rebuilt (and the batch
+/// reset) whenever the site's row leaves it. Owned by one site; never shared.
+pub(crate) struct RowWindow {
+    /// The site row index of `rows[0]`.
+    base: usize,
+    rows: Vec<Row>,
+}
+
+impl RowWindow {
+    pub(crate) fn new() -> Self {
+        RowWindow {
+            base: 0,
+            rows: Vec::new(),
+        }
+    }
+
+    /// Make site row `i` (of `n`) current for `batch`, rebuilding the window from `i` (at most
+    /// [`HOST_BATCH_ROWS`] rows, each made by `build`) when `i` is outside it, and prefetching as
+    /// needed. Returns the window's row `i`.
+    pub(crate) fn set_row(
+        &mut self,
+        batch: &HostBatch,
+        i: usize,
+        n: usize,
+        build: impl Fn(usize) -> Row,
+        env: &EvalEnv,
+        meter: &Meter,
+    ) -> &Row {
+        if i < self.base || i >= self.base + self.rows.len() {
+            self.base = i;
+            self.rows.clear();
+            self.rows.extend((i..n.min(i + HOST_BATCH_ROWS)).map(build));
+            batch.reset();
+        }
+        batch.set_row(i - self.base, &self.rows, self.rows.len(), env, meter);
+        &self.rows[i - self.base]
+    }
+}
+
+/// The prefetch of one registered cast's function over a run of values in hand — a per-value cast
+/// loop (extensibility.md §4.2.1): the loop replays its per-value charge, guard and result check
+/// unchanged and takes each value's kernel outcome from the run's current chunk. A single-row kernel
+/// or a volatile function is never prefetched: each value is then a batch-of-one call. Owned by one
+/// loop; never shared.
+pub(crate) struct HostValueRun<'r> {
+    registry: &'r crate::extension::ExtensionRegistry,
+    id: usize,
+    batchable: bool,
+    /// The chunk's first value, and how many values it settled (all of them, or through the value
+    /// the kernel reported failing).
+    base: usize,
+    valid: usize,
+    /// Each chunk value's batch row, `None` for a NULL value.
+    member: Vec<Option<usize>>,
+    /// The argument column and the kernel's results (taken on replay), reused from chunk to chunk.
+    col: Vec<Vec<Value>>,
+    out: Vec<Value>,
+    /// The error of batch row `out.len()`, when the kernel reported one.
+    error: Option<EngineError>,
+}
+
+impl<'r> HostValueRun<'r> {
+    /// A run of host function `id` (a registered cast's).
+    pub(crate) fn new(registry: &'r crate::extension::ExtensionRegistry, id: usize) -> Self {
+        HostValueRun {
+            registry,
+            id,
+            batchable: registry.function(id).batchable(),
+            base: 0,
+            valid: 0,
+            member: Vec::new(),
+            col: vec![Vec::new()],
+            out: Vec::new(),
+            error: None,
+        }
+    }
+
+    /// The function's checked result for value `k` (`v`, non-NULL, moved out of the run by the
+    /// loop) of a run of `n` values, where `at(j)` reads value `j` (`j > k`; a NULL is skipped). A
+    /// metered loop passes its meter, which caps a chunk at the values its headroom could pay the
+    /// declared cost for, plus the one that trips it; an unmetered loop passes `None`.
+    pub(crate) fn call(
+        &mut self,
+        k: usize,
+        n: usize,
+        v: Value,
+        at: impl Fn(usize) -> Value,
+        meter: Option<&Meter>,
+    ) -> Result<Value> {
+        let hf = self.registry.function(self.id);
+        if !self.batchable {
+            let mut one = [v];
+            let out = hf.call_one(&mut one)?;
+            return self.registry.checked_result(self.id, out);
+        }
+        let mut v = Some(v);
+        if k < self.base || k >= self.base + self.valid {
+            let first = v.take().expect("not yet moved");
+            self.prefetch(k, n, first, &at, meter);
+        }
+        match self.member[k - self.base] {
+            Some(m) if m < self.out.len() => {
+                let out = std::mem::replace(&mut self.out[m], Value::Null);
+                self.registry.checked_result(self.id, out)
+            }
+            Some(m) if m == self.out.len() && self.error.is_some() => {
+                Err(self.error.take().expect("checked above"))
+            }
+            // Unreachable for a non-NULL value inside the settled chunk (a chunk prefetched at `k`
+            // always answers it); answer it alone to be safe.
+            _ => {
+                let mut one = [v.unwrap_or_else(|| at(k))];
+                let out = hf.call_one(&mut one)?;
+                self.registry.checked_result(self.id, out)
+            }
+        }
+    }
+
+    /// Call the kernel once over the non-NULL values of the chunk starting at value `start` (`v`).
+    fn prefetch(
+        &mut self,
+        start: usize,
+        n: usize,
+        v: Value,
+        at: &impl Fn(usize) -> Value,
+        meter: Option<&Meter>,
+    ) {
+        let hf = self.registry.function(self.id);
+        let mut size = (n - start).min(HOST_BATCH_ROWS);
+        if let Some(h) = meter.and_then(Meter::headroom)
+            && hf.cost > 0
+        {
+            size = size.min((h.max(0) / hf.cost) as usize + 1);
+        }
+        self.base = start;
+        self.valid = size;
+        self.error = None;
+        self.out.clear();
+        self.member.clear();
+        let col = &mut self.col[0];
+        col.clear();
+        self.member.push(Some(0));
+        col.push(v);
+        for j in start + 1..start + size {
+            let x = at(j);
+            if matches!(x, Value::Null) {
+                self.member.push(None);
+                continue;
+            }
+            self.member.push(Some(col.len()));
+            col.push(x);
+        }
+        let rows = col.len();
+        self.error = hf.call_batch_into(&self.col, rows, &mut self.out);
+        self.col[0].clear();
+        if self.error.is_some() {
+            let failed = self.out.len();
+            if let Some(k) = self.member.iter().position(|m| *m == Some(failed)) {
+                self.valid = k + 1;
+            }
+        }
     }
 }
 

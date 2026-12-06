@@ -474,6 +474,34 @@ pub(crate) fn host_assign_cast(
     }
 }
 
+/// Convert `node`, a host-typed value stored into a built-in scalar target — a column, a composite
+/// field, or a domain over that type — by a registered assignment or implicit cast (host-types.md
+/// §5.2). The store then coerces the cast's result to the target's type modifier, as it does any
+/// assigned value of that type. Returns `node` and `ty` unchanged when `ty` is not a host type or no
+/// such cast is registered: the caller's assignment gate then raises its 42804, as it does for an
+/// explicit-only cast. The cast runs host code, so the statement is not attempt-safe (cost.md §6.1).
+pub(crate) fn host_assign_to_scalar(
+    scope: &Scope,
+    node: RExpr,
+    ty: ResolvedType,
+    target: ScalarType,
+    params: Option<&mut ParamTypes>,
+) -> (RExpr, ResolvedType) {
+    if !matches!(ty, ResolvedType::Host(_)) {
+        return (node, ty);
+    }
+    let to = resolved_type_of(target);
+    match host_assign_cast(scope, node, &ty, &to) {
+        Ok(cast) => {
+            if let Some(p) = params {
+                p.attempt_unsafe = true;
+            }
+            (cast, to)
+        }
+        Err(node) => (node, ty),
+    }
+}
+
 /// Apply a registered implicit cast between the operands of a comparison whose types differ and
 /// include a host type (host-types.md §5.2): S → T when only that direction is implicit, T → S when
 /// only the reverse is. With neither or both, the operands are returned unchanged and
@@ -596,22 +624,11 @@ pub(crate) fn reconcile_host_membership(
     }
 }
 
-/// Run the registered cast function `hf` on one non-NULL value `v` and check its result against
-/// the declared result type, retagging a host body to that type.
-pub(crate) fn host_cast_value(
-    registry: &ExtensionRegistry,
-    hf: &crate::extension::HostFunction,
-    v: Value,
-) -> Result<Value> {
-    let out = hf.call_one(vec![v])?;
-    registry.checked_result(hf, out)
-}
-
 /// Convert the values a membership subquery's body produced to the left operand's type by the
-/// implicit cast reconciling them ([`reconcile_host_membership`]: `elem_cast`), in place, returning
-/// the cost to charge: the cast function's declared cost per non-NULL value, charged by the caller
-/// once every value converted. A conversion that raises returns the error, charging nothing
-/// (host-types.md §5.2). No conversion costs nothing.
+/// implicit cast reconciling them ([`reconcile_host_membership`]: `elem_cast`), in place, prefetching
+/// the run in chunks (extensibility.md §4.2.1), returning the cost to charge: the cast function's
+/// declared cost per non-NULL value, charged by the caller once every value converted. A conversion
+/// that raises returns the error, charging nothing (host-types.md §5.2). No conversion costs nothing.
 pub(crate) fn convert_membership_values(
     registry: &ExtensionRegistry,
     elem_cast: Option<usize>,
@@ -621,14 +638,18 @@ pub(crate) fn convert_membership_values(
         return Ok(0);
     };
     let hf = registry.function(id);
+    let mut run = HostValueRun::new(registry, id);
     let mut cost = 0;
-    for v in vals.iter_mut() {
-        if matches!(v, Value::Null) {
+    for k in 0..vals.len() {
+        if matches!(vals[k], Value::Null) {
             continue;
         }
         cost += hf.cost;
-        let taken = std::mem::replace(v, Value::Null);
-        *v = host_cast_value(registry, hf, taken)?;
+        let v = std::mem::replace(&mut vals[k], Value::Null);
+        // The summed cost is charged by the caller, so nothing here can abort mid-run: the run is
+        // unmetered.
+        let out = run.call(k, vals.len(), v, |j| vals[j].clone(), None)?;
+        vals[k] = out;
     }
     Ok(cost)
 }
@@ -656,7 +677,8 @@ pub(crate) fn host_store_cast(
 }
 
 /// Run each column's cast function over the materialized source rows, charging the function's
-/// declared cost per non-NULL value, as a call would.
+/// declared cost per non-NULL value, as a call would. The rows are in hand, so each column's run
+/// prefetches in chunks (extensibility.md §4.2.1 "per-value cast loops").
 pub(crate) fn apply_host_store_casts(
     registry: &ExtensionRegistry,
     casts: &[(usize, HostCastEntry)],
@@ -664,15 +686,18 @@ pub(crate) fn apply_host_store_casts(
     m: &mut Meter,
 ) -> Result<()> {
     for (pos, c) in casts {
+        let pos = *pos;
         let hf = registry.function(c.func);
-        for row in rows.iter_mut() {
-            if matches!(row[*pos], Value::Null) {
+        let mut run = HostValueRun::new(registry, c.func);
+        for k in 0..rows.len() {
+            if matches!(rows[k][pos], Value::Null) {
                 continue;
             }
             m.charge(hf.cost);
             m.checkpoint()?;
-            let v = std::mem::replace(&mut row[*pos], Value::Null);
-            row[*pos] = host_cast_value(registry, hf, v)?;
+            let v = std::mem::replace(&mut rows[k][pos], Value::Null);
+            let out = run.call(k, rows.len(), v, |j| rows[j][pos].clone(), Some(m))?;
+            rows[k][pos] = out;
         }
     }
     Ok(())

@@ -768,6 +768,17 @@ impl Engine {
                     if let Some(p) = provided[i] {
                         match &col.ty {
                             Type::Scalar(s) => {
+                                // A host source stores through a registered assignment (or
+                                // implicit) cast (host-types.md §5.2), applied per row below; the
+                                // store then coerces it to the column's type modifier.
+                                if let Some(c) = host_store_cast(
+                                    self.session.env.functions(),
+                                    &q.column_types[p],
+                                    &resolved_type_of(*s),
+                                ) {
+                                    store_casts.push((p, c));
+                                    continue;
+                                }
                                 let literal_adapts =
                                     matches!(q.column_types[p], ResolvedType::Text)
                                         && super::string_literal_adapts_to(*s)
@@ -934,6 +945,10 @@ impl Engine {
                 Type::Scalar(target) => {
                     let (node, ty) =
                         resolve(&scope, e, Some(*target), &mut AggCtx::Forbidden, ptypes)?;
+                    // A host value stores through a registered assignment or implicit cast
+                    // (host-types.md §5.2).
+                    let (node, ty) =
+                        host_assign_to_scalar(&scope, node, ty, *target, Some(&mut *ptypes));
                     if !ty.assignable_to(*target) {
                         return Err(assignment_error(format!(
                             "column {} is of type {} but expression is of type {}",
@@ -3381,26 +3396,43 @@ impl Engine {
         meter: &mut Meter,
     ) -> Result<Vec<Vec<Value>>> {
         let stmt_rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        // The written rows are in hand, so the items' host calls prefetch over a window of their
+        // `[base | other]` rows (extensibility.md §4.2.1 "in-hand mutation sites").
+        let batch = HostBatch::for_exprs(nodes, self.session.env.functions());
+        let mut window = RowWindow::new();
         let env = EvalEnv {
             exec: self,
             params,
             outer: &[],
             rng: &stmt_rng,
             ctes,
-            host_batch: None,
+            host_batch: batch.as_ref(),
         };
-        let mut out = Vec::with_capacity(rows.len());
-        for (i, &row) in rows.iter().enumerate() {
-            meter.checkpoint()?;
-            meter.charge(COSTS.row_produced);
-            let mut combined = row.clone();
+        let combine = |i: usize| -> Row {
+            let row = rows[i];
+            let mut combined = Vec::with_capacity(2 * row.len());
+            combined.extend_from_slice(row);
             match others {
                 Some(olds) => combined.extend_from_slice(olds[i]),
                 None => combined.resize(2 * row.len(), Value::Null),
             }
+            combined
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for i in 0..rows.len() {
+            meter.checkpoint()?;
+            meter.charge(COSTS.row_produced);
+            let owned;
+            let combined: &Row = match &batch {
+                Some(b) => window.set_row(b, i, rows.len(), combine, &env, meter),
+                None => {
+                    owned = combine(i);
+                    &owned
+                }
+            };
             let mut vals = Vec::with_capacity(nodes.len());
             for node in nodes {
-                vals.push(node.eval(&combined, &env, meter)?);
+                vals.push(node.eval(combined, &env, meter)?);
             }
             meter.admit_row(&vals)?; // a RETURNING result row (memory.md §5.1)
             out.push(vals);
@@ -4609,7 +4641,21 @@ impl Engine {
         let mut filter_actual = scan_actual;
         let store = self.store_scoped(upd.db.as_deref(), &upd.table);
         let assigned: Vec<bool> = written.clone();
-        for (key, mut row) in batch.entries {
+        // The SET expressions' host calls prefetch over the scanned rows, which are in hand
+        // (extensibility.md §4.2.1 "in-hand mutation sites"): a chunk is gathered at the first row
+        // that reaches the assignments, from the stored rows — a column the lazy load left unfetched
+        // is not read, and its row is answered alone at replay.
+        let set_batch = HostBatch::for_expr_iter(
+            plans.iter().map(|p| &p.source),
+            self.session.env.functions(),
+        );
+        let set_env = EvalEnv {
+            host_batch: set_batch.as_ref(),
+            ..env
+        };
+        let mut entries = batch.entries;
+        for ei in 0..entries.len() {
+            let (key, mut row) = std::mem::take(&mut entries[ei]);
             meter.checkpoint()?; // enforce the cost ceiling per scanned row (CLAUDE.md §13)
             meter.charge(COSTS.storage_row_read);
             scan_actual += COSTS.storage_row_read;
@@ -4667,8 +4713,17 @@ impl Engine {
                 })
                 .collect();
             let mut null_col: Option<usize> = None;
+            if let Some(b) = &set_batch {
+                b.set_row_with(
+                    ei,
+                    entries.len(),
+                    &|k| if k == ei { &row } else { &entries[k].1 },
+                    &set_env,
+                    &meter,
+                );
+            }
             for plan in &plans {
-                let mut raw = plan.source.eval(&row, &env, &mut meter)?;
+                let mut raw = plan.source.eval(&row, &set_env, &mut meter)?;
                 if let (Some(mapped), Some(target)) = (mapped, &upd.fk_target) {
                     let slot = target
                         .0

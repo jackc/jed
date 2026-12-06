@@ -202,9 +202,7 @@ impl EnvironmentBuilder {
         type_name: &str,
         op: crate::host_type::HostGistOpclass,
     ) -> Result<Self> {
-        Arc::make_mut(&mut self.contents.functions)
-            .hosts
-            .register_gist_opclass(type_name, op)?;
+        Arc::make_mut(&mut self.contents.functions).register_gist_opclass(type_name, op)?;
         Ok(self)
     }
 

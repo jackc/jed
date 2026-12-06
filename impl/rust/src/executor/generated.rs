@@ -232,6 +232,10 @@ impl Engine {
             Type::Scalar(s) => {
                 let (node, rty) =
                     resolve(&scope, &ge.expr, Some(*s), &mut AggCtx::Forbidden, &mut pt)?;
+                // A host value would store through a registered assignment or implicit cast
+                // (host-types.md §5.2) — a host function call, which the check below refuses
+                // (0A000).
+                let (node, rty) = host_assign_to_scalar(&scope, node, rty, *s, None);
                 (node, Some((rty, *s)))
             }
             ty => (

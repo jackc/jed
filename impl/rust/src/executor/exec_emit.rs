@@ -1027,12 +1027,34 @@ impl Engine {
             // After a pushdown only the residual remains (planner.md §3.2); the pushed conjuncts
             // already ran as each relation was read.
             let filter = plan.post_join_filter();
+            // The combined rows are in hand: the WHERE's host calls prefetch over them
+            // (extensibility.md §4.2.1). Only a lone conjunct's calls are evaluated on every row; a
+            // later conjunct's run only when the earlier ones pass (an AND), so they stay
+            // batch-of-one.
+            let filter_batch = filter
+                .as_ref()
+                .filter(|f| f.conjuncts.len() == 1)
+                .and_then(|f| {
+                    HostBatch::for_expr_iter(
+                        f.conjuncts.iter().copied(),
+                        self.session.env.functions(),
+                    )
+                });
+            let filter_env = EvalEnv {
+                host_batch: filter_batch.as_ref(),
+                ..env
+            };
             let mut rows: Vec<Row> = Vec::new();
-            for row in running {
+            for ri in 0..running.len() {
                 meter.poll()?;
+                if let Some(b) = &filter_batch {
+                    b.set_row(ri, &running, running.len(), &filter_env, meter);
+                }
+                // Consume `running` row by row: the prefetch above has read the rows it needs.
+                let row = std::mem::take(&mut running[ri]);
                 let keep = match &filter {
                     None => true,
-                    Some(f) => f.eval_filter(&row, &env, meter)?,
+                    Some(f) => f.eval_filter(&row, &filter_env, meter)?,
                 };
                 if keep {
                     rows.push(row);
@@ -1184,8 +1206,25 @@ impl Engine {
                 } else {
                     0
                 };
+                // The post-WHERE rows are in hand: the operands of the aggregates without a FILTER
+                // (each evaluated once per row) prefetch their host calls over them, once per
+                // grouping set (extensibility.md §4.2.1).
+                let operand_batch = HostBatch::for_expr_iter(
+                    plan.agg_specs
+                        .iter()
+                        .filter(|s| s.filter.is_none() && s.hypo.is_none())
+                        .filter_map(|s| s.operand.as_ref()),
+                    self.session.env.functions(),
+                );
+                let operand_env = EvalEnv {
+                    host_batch: operand_batch.as_ref(),
+                    ..env
+                };
                 for (set_index, gset) in plan.group_sets.iter().enumerate() {
                     let last_set = set_index + 1 == plan.group_sets.len();
+                    if let Some(b) = &operand_batch {
+                        b.reset();
+                    }
                     // The bucket index holds group positions; a probe reads the row's key slots in place.
                     let mut index = RowIndex::default();
                     // Per group: key, accumulators, DISTINCT sets, and the group's query-memory charge —
@@ -1279,7 +1318,18 @@ impl Engine {
                                 continue;
                             }
                             let v = match &spec.operand {
-                                Some(op) => op.eval(row, &env, meter)?,
+                                Some(op) => {
+                                    if let Some(b) = &operand_batch {
+                                        b.set_row_with(
+                                            ri,
+                                            rows.len(),
+                                            &|k| if k == ri { row } else { &rows[k] },
+                                            &operand_env,
+                                            meter,
+                                        );
+                                    }
+                                    op.eval(row, &operand_env, meter)?
+                                }
                                 None => Value::Null, // COUNT(*) ignores the value
                             };
                             // An in-aggregate ORDER BY's keys are evaluated per passing row, after the

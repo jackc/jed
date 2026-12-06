@@ -52,7 +52,9 @@ pub enum Volatility {
 /// A host scalar-function kernel: maps the evaluated argument values to a result value (or a raised
 /// [`EngineError`]). **Strict** — never invoked with a NULL argument (the engine short-circuits
 /// NULL→NULL, §4.2). `Send + Sync` so the environment rides the `Send + Sync` [`Database`](crate::Database)
-/// handle across threads exactly like the rest of the shared core.
+/// handle across threads exactly like the rest of the shared core. The argument slice is the
+/// engine's reusable storage, valid only during the call. A kernel returning a host type builds its
+/// result from a [`HostTypeHandle`](crate::HostTypeHandle), which resolves nothing per value.
 pub type HostKernel = Box<dyn Fn(&[Value]) -> Result<Value> + Send + Sync>;
 
 /// A host **batch** kernel (extensibility.md §4.2.1) — the column-in → column-out ABI every host
@@ -62,7 +64,8 @@ pub type HostKernel = Box<dyn Fn(&[Value]) -> Result<Value> + Send + Sync>;
 /// the number of results it appended is the index of the failing row — the rows before it succeeded —
 /// so a batch raises for the same row a single-row call would. Must be the row-wise map of a scalar
 /// function: result `i` depends only on row `i`'s arguments. A zero-argument kernel (no columns) is
-/// always handed exactly one row.
+/// always handed exactly one row. The columns and `out` are the engine's reusable storage, valid
+/// only during the call.
 pub type HostBatchKernel = Box<dyn Fn(&[Vec<Value>], &mut Vec<Value>) -> Result<()> + Send + Sync>;
 
 /// One registered host scalar function (extensibility.md §4.2). Built with [`HostFunction::new`]
@@ -105,6 +108,41 @@ pub struct HostFunction {
 pub(crate) enum Kernel {
     Row(HostKernel),
     Batch(HostBatchKernel),
+}
+
+/// The reusable column and result storage of a batch-of-one call to a batch kernel
+/// ([`HostFunction::call_one`]; extensibility.md §4.2.1 "The call path's floor"). One per thread,
+/// taken out of [`CALL_SCRATCH`] for the length of one kernel call and put back after, emptied: the
+/// arguments are evaluated (any host call nested in them runs to completion) before it is taken, a
+/// kernel that re-enters the engine on the same thread finds the slot empty and works in fresh
+/// storage, and another thread has its own — so no two live calls ever share it, and it is never
+/// on a plan node that concurrent statements share.
+#[derive(Default)]
+struct CallScratch {
+    cols: Vec<Vec<Value>>,
+    out: Vec<Value>,
+}
+
+thread_local! {
+    static CALL_SCRATCH: std::cell::Cell<CallScratch> = const {
+        std::cell::Cell::new(CallScratch {
+            cols: Vec::new(),
+            out: Vec::new(),
+        })
+    };
+}
+
+/// The addresses of this thread's [`CallScratch`] buffers (its argument columns, its result), so a
+/// test can see that batch-of-one calls reuse them.
+#[cfg(test)]
+pub(crate) fn call_scratch_addresses() -> (Vec<usize>, usize) {
+    CALL_SCRATCH.with(|c| {
+        let sc = c.take();
+        let cols = sc.cols.iter().map(|col| col.as_ptr() as usize).collect();
+        let out = sc.out.as_ptr() as usize;
+        c.set(sc);
+        (cols, out)
+    })
 }
 
 impl HostFunction {
@@ -207,57 +245,65 @@ impl HostFunction {
     }
 
     /// Call the kernel for ONE row (`args` non-NULL, one per parameter) — the batch-of-one path of
-    /// every site that does not prefetch. A batch kernel is handed a one-row batch and held to the
-    /// same shape rules as [`call_batch`](Self::call_batch).
-    pub(crate) fn call_one(&self, args: Vec<Value>) -> Result<Value> {
-        let args: Vec<Value> = args
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| self.coerce_arg(i, v))
-            .collect();
+    /// every site that does not prefetch. The arguments are converted in place and, for a batch
+    /// kernel, moved into a one-row batch built in this thread's reusable call storage
+    /// ([`CallScratch`]), so a call allocates nothing for its arguments, columns or result
+    /// (extensibility.md §4.2.1 "The call path's floor"). A batch kernel is held to the same shape
+    /// rules as [`call_batch_into`](Self::call_batch_into). `args` is left holding NULLs or the
+    /// converted values.
+    pub(crate) fn call_one(&self, args: &mut [Value]) -> Result<Value> {
+        for (i, v) in args.iter_mut().enumerate() {
+            *v = self.coerce_arg(i, std::mem::replace(v, Value::Null));
+        }
         match &self.kernel {
-            Kernel::Row(k) => k(&args),
+            Kernel::Row(k) => k(args),
             Kernel::Batch(_) => {
-                let cols: Vec<Vec<Value>> = args.into_iter().map(|v| vec![v]).collect();
-                self.call_batch(&cols, 1)
-                    .pop()
-                    .flatten()
-                    .expect("a one-row batch yields one outcome")
+                // Taken (not borrowed) for the call: a kernel that re-enters the engine on this
+                // thread finds the slot empty and uses fresh storage, so no two live calls ever
+                // share it.
+                let mut sc = CALL_SCRATCH.with(std::cell::Cell::take);
+                if sc.cols.len() < args.len() {
+                    sc.cols.resize_with(args.len(), Vec::new);
+                }
+                for (col, v) in sc.cols.iter_mut().zip(args.iter_mut()) {
+                    col.push(std::mem::replace(v, Value::Null));
+                }
+                let error = self.call_batch_into(&sc.cols[..args.len()], 1, &mut sc.out);
+                let out = match error {
+                    Some(e) => Err(e),
+                    None => Ok(sc.out.pop().expect("a one-row batch yields one result")),
+                };
+                // Nothing a call stored outlives it: the buffers keep only their capacity.
+                for col in &mut sc.cols {
+                    col.clear();
+                }
+                sc.out.clear();
+                CALL_SCRATCH.with(|c| c.set(sc));
+                out
             }
         }
     }
 
-    /// Run the kernel over `args` (column-major, `n ≥ 1` rows, no NULLs) and return one outcome per
-    /// row: `Some(Ok(v))` for a returned result, `Some(Err(e))` for the row the kernel reported
-    /// failing, and `None` for every row after it (never computed). Enforces the ABI shape (§4.2.1,
-    /// all `22000`): a successful return with too few results fails at the first unanswered row; too
-    /// many results, or an error after answering every row, fails at the first row. Results are NOT
+    /// Run the kernel over `args` (column-major, `n ≥ 1` rows, no NULLs), appending the results of
+    /// the rows it answered, in order, to `out` (the caller's reusable result storage, handed in
+    /// empty): all `n`, returning `None`, or the leading rows `0..k` and the error of row `k`, every
+    /// later row never computed. Enforces the ABI shape (§4.2.1, all `22000`): a successful return
+    /// with too few results fails at the first unanswered row; too many results, or an error after
+    /// answering every row, fails at the first row (`out` is then emptied). Results are NOT
     /// type-checked here — the replay does that per row, so a type error surfaces at its own row.
-    pub(crate) fn call_batch(&self, args: &[Vec<Value>], n: usize) -> Vec<Option<Result<Value>>> {
-        let (values, error) = self.call_batch_prefix(args, n);
-        let mut outcomes: Vec<Option<Result<Value>>> = Vec::with_capacity(n);
-        outcomes.extend(values.into_iter().map(|v| Some(Ok(v))));
-        if let Some(e) = error {
-            outcomes.push(Some(Err(e)));
-        }
-        outcomes.resize_with(n, || None);
-        outcomes
-    }
-
-    /// [`call_batch`](Self::call_batch) in prefix form: the results of the answered rows `0..k`, in
-    /// order, and the error of row `k` (every later row never computed), or `None` when all `n` rows
-    /// were answered. The same ABI-shape enforcement.
-    pub(crate) fn call_batch_prefix(
+    pub(crate) fn call_batch_into(
         &self,
         args: &[Vec<Value>],
         n: usize,
-    ) -> (Vec<Value>, Option<EngineError>) {
+        out: &mut Vec<Value>,
+    ) -> Option<EngineError> {
         // A kernel learns the row count only from its columns, so a zero-argument call is always a
         // one-row batch (§4.2.1).
         debug_assert!(
             !args.is_empty() || n == 1,
             "a zero-argument batch has one row"
         );
+        debug_assert!(out.is_empty(), "the result storage is handed in empty");
         let coerced;
         let args = if self.needs_coercion(args) {
             coerced = args
@@ -269,9 +315,8 @@ impl HostFunction {
         } else {
             args
         };
-        let mut out = Vec::with_capacity(n);
         let res = match &self.kernel {
-            Kernel::Batch(k) => k(args, &mut out),
+            Kernel::Batch(k) => k(args, out),
             Kernel::Row(k) => (|| {
                 let mut row = Vec::with_capacity(args.len());
                 for i in 0..n {
@@ -284,16 +329,16 @@ impl HostFunction {
         };
         let got = out.len();
         if got > n || (got == n && res.is_err()) {
-            return (Vec::new(), Some(self.shape_error(n, got)));
+            out.clear();
+            return Some(self.shape_error(n, got));
         }
         if got < n {
-            let e = match res {
+            return Some(match res {
                 Err(e) => e,
                 Ok(()) => self.shape_error(n, got),
-            };
-            return (out, Some(e));
+            });
         }
-        (out, None)
+        None
     }
 
     fn shape_error(&self, n: usize, got: usize) -> EngineError {
@@ -352,6 +397,10 @@ impl HostFunction {
 #[derive(Clone, Default)]
 pub(crate) struct ExtensionRegistry {
     functions: Vec<std::sync::Arc<HostFunction>>,
+    /// The registered entry of each function's host result type, by function id (`None` for a
+    /// built-in result), so binding a kernel's host result looks nothing up (extensibility.md
+    /// §4.2.1 "The call path's floor"). Rebound whenever an entry is replaced.
+    result_entries: Vec<Option<crate::host_type::HostEntry>>,
     /// The host types, casts and operators (spec/design/host-types.md).
     pub(crate) hosts: HostTypeRegistry,
 }
@@ -407,7 +456,33 @@ impl ExtensionRegistry {
                 ),
             ));
         }
+        self.result_entries.push(self.result_entry(&f.result));
         self.functions.push(std::sync::Arc::new(f));
+        Ok(())
+    }
+
+    /// The registered entry of a host result type (`None` for a built-in one).
+    fn result_entry(&self, result: &SigType) -> Option<crate::host_type::HostEntry> {
+        match result {
+            SigType::Host(h) => self.hosts.host_type(&h.name).cloned(),
+            SigType::Scalar(_) => None,
+        }
+    }
+
+    /// Give a registered host type its GiST opclass (host-types.md §7). The type's entry is
+    /// replaced, so the result entries naming it are rebound.
+    pub(crate) fn register_gist_opclass(
+        &mut self,
+        type_name: &str,
+        op: crate::host_type::HostGistOpclass,
+    ) -> Result<()> {
+        self.hosts.register_gist_opclass(type_name, op)?;
+        let entries: Vec<_> = self
+            .functions
+            .iter()
+            .map(|f| self.result_entry(&f.result))
+            .collect();
+        self.result_entries = entries;
         Ok(())
     }
 
@@ -506,6 +581,20 @@ pub(crate) fn value_matches_result(v: &Value, sig: &SigType) -> bool {
         | Value::Host(_)
         | Value::Unfetched(_) => false,
     }
+}
+
+/// The `22000` of a kernel result not matching the function's declared result type.
+fn result_type_error(hf: &HostFunction) -> EngineError {
+    EngineError::new(
+        SqlState::DataException,
+        format!(
+            "host function returned a value not matching its declared result type {}",
+            match &hf.result {
+                SigType::Scalar(s) => format!("{s:?}"),
+                SigType::Host(h) => h.name.clone(),
+            }
+        ),
+    )
 }
 
 /// A declared type's name, for a registration message.
@@ -644,28 +733,31 @@ impl ExtensionRegistry {
         Ok(())
     }
 
-    /// Check a host kernel's returned value against the declared result (the checked-result rule,
-    /// extensibility.md §4.2; a host value of another type, or any non-host value for a host result,
-    /// is `22000`), and bind a host result to the registered type (host-types.md §3).
-    pub(crate) fn checked_result(&self, hf: &HostFunction, out: Value) -> Result<Value> {
-        if !value_matches_result(&out, &hf.result) {
-            return Err(EngineError::new(
-                SqlState::DataException,
-                format!(
-                    "host function returned a value not matching its declared result type {}",
-                    match &hf.result {
-                        SigType::Scalar(s) => format!("{s:?}"),
-                        SigType::Host(h) => h.name.clone(),
-                    }
-                ),
-            ));
+    /// Check host function `id`'s returned value against its declared result (the checked-result
+    /// rule, extensibility.md §4.2; a host value of another type, or any non-host value for a host
+    /// result, is `22000`), and bind a host result to the registered type (host-types.md §3). A
+    /// value a kernel built by name or from a [`HostTypeHandle`](crate::HostTypeHandle) carries a
+    /// name-only entry; re-tagging it compares the entry and the name — it looks nothing up
+    /// (§4.2.1 "The call path's floor").
+    pub(crate) fn checked_result(&self, id: usize, out: Value) -> Result<Value> {
+        let hf = &self.functions[id];
+        match (out, &self.result_entries[id]) {
+            (Value::Host(h), Some(e)) => {
+                if std::sync::Arc::ptr_eq(&h.ty.0, &e.0) {
+                    return Ok(Value::Host(h));
+                }
+                if h.ty.name != e.name {
+                    return Err(result_type_error(hf));
+                }
+                Ok(crate::host_type::host_value_of(e, h.body))
+            }
+            (out, _) => {
+                if !value_matches_result(&out, &hf.result) {
+                    return Err(result_type_error(hf));
+                }
+                Ok(out)
+            }
         }
-        if let (Value::Host(_), SigType::Host(h)) = (&out, &hf.result)
-            && let Some(e) = self.hosts.host_type(&h.name)
-        {
-            return crate::host_type::bind_host(out, e);
-        }
-        Ok(out)
     }
 
     /// The registered entry of a host signature type (a placeholder when not registered).

@@ -2171,54 +2171,9 @@ impl RExpr {
                 }
                 Ok(coerce_case(a, *coerce_decimal))
             }),
-            RExpr::HostFunc { id, args, .. } => outline(|| {
-                // A host-defined scalar function (spec/design/extensibility.md §4.2 / §5.1): the
-                // injection seam. The kernel is reached BY ID through the frozen registry — the path
-                // a compiled `match` on the closed `ScalarFunc` enum cannot offer a host.
-                let hf = env.exec.session.env.functions().function(*id);
-                // The declared static cost (cost.md §6 design (a)), charged once per call; arguments
-                // charge their own. Guard immediately after (the size-scaled-charge discipline,
-                // cost.md §3) so a large declared weight aborts BEFORE the kernel runs.
-                m.charge(hf.cost);
-                m.checkpoint()?;
-                // The kernel's outcome for this row: prefetched by the site's batch (§4.2.1 —
-                // speculative batch, scalar replay), or a batch-of-one call when it has none. A
-                // prefetched outcome proves every argument is trivially evaluable (free, cannot raise)
-                // and non-NULL on this row, so evaluating them again here would charge nothing, raise
-                // nothing, and not short-circuit — the replay skips it.
-                let out = match env.host_batch.and_then(|b| b.take(self)) {
-                    Some(outcome) => outcome?,
-                    None => {
-                        // STRICT: every argument is evaluated, then a NULL one yields NULL before
-                        // the kernel runs (§4.2), so the kernel never sees a NULL — exactly like the
-                        // built-in scalar-function arm.
-                        let mut vals = Vec::with_capacity(args.len());
-                        for a in args {
-                            vals.push(a.eval(row, env, m)?);
-                        }
-                        if vals.iter().any(|v| matches!(v, Value::Null)) {
-                            return Ok(Value::Null); // NULL propagates
-                        }
-                        hf.call_one(vals)?
-                    }
-                };
-                m.poll()?;
-                // Defend jed's own strict type system against a misbehaving host kernel (CLAUDE.md
-                // §13 — the host owns its consequences, but a wrong-typed value must never reach
-                // jed's codecs / comparators): the returned value must be NULL or match the declared
-                // scalar result type.
-                let out = env.exec.session.env.functions().checked_result(hf, out)?;
-                // An integer must also fit the declared width: `Value::Int` is one i64 carrier for
-                // i16/i32/i64, so a kernel declared `-> i32` returning 2^40 matches the type above
-                // yet would leak an out-of-range i32 into comparisons / casts / key encodings. Trap
-                // 22003 here, on this row, exactly as a built-in's result-boundary check does.
-                if let (Value::Int(x), SigType::Scalar(result)) = (&out, &hf.result)
-                    && !result.in_range(*x)
-                {
-                    return Err(overflow(*result));
-                }
-                Ok(out)
-            }),
+            RExpr::HostFunc { id, args, .. } => {
+                outline(|| eval_host_func(self, *id, args, row, env, m))
+            }
             RExpr::ScalarFunc { func, args, result } => outline(|| {
                 // One operator_eval per call (the uniform weight); arguments charge their own.
                 m.charge(COSTS.operator_eval);
@@ -4075,6 +4030,81 @@ fn eval_in_list(operands: &[RExpr], row: &[Value], env: &EvalEnv, m: &mut Meter)
     Ok(acc)
 }
 
+/// The arity whose arguments a batch-of-one host call evaluates into stack storage; a wider call
+/// allocates its argument vector.
+const HOST_INLINE_ARGS: usize = 4;
+
+/// Evaluate host function call `node` (function `id` over `args`; spec/design/extensibility.md
+/// §4.2 / §5.1): the injection seam. The kernel is reached BY ID through the frozen registry — the
+/// path a compiled `match` on the closed `ScalarFunc` enum cannot offer a host.
+fn eval_host_func(
+    node: &RExpr,
+    id: usize,
+    args: &[RExpr],
+    row: &[Value],
+    env: &EvalEnv,
+    m: &mut Meter,
+) -> Result<Value> {
+    let reg = env.exec.session.env.functions();
+    let hf = reg.function(id);
+    // The declared static cost (cost.md §6 design (a)), charged once per call; arguments charge their
+    // own. Guard immediately after (the size-scaled-charge discipline, cost.md §3) so a large
+    // declared weight aborts BEFORE the kernel runs.
+    m.charge(hf.cost);
+    m.checkpoint()?;
+    // The kernel's outcome for this row: prefetched by the site's batch (§4.2.1 — speculative batch,
+    // scalar replay), or a batch-of-one call when it has none. A prefetched outcome proves every
+    // argument is trivially evaluable (free, cannot raise) and non-NULL on this row, so evaluating
+    // them again here would charge nothing, raise nothing, and not short-circuit — the replay skips
+    // it.
+    let out = match env.host_batch.and_then(|b| b.take(node)) {
+        Some(outcome) => outcome?,
+        // STRICT: every argument is evaluated, then a NULL one yields NULL before the kernel runs
+        // (§4.2), so the kernel never sees a NULL — exactly like the built-in scalar-function arm.
+        // The arguments go to this call's own storage (on the stack up to HOST_INLINE_ARGS): a host
+        // call nested in an argument runs to completion while this call is still gathering.
+        None if args.len() <= HOST_INLINE_ARGS => {
+            let mut inline = [Value::Null, Value::Null, Value::Null, Value::Null];
+            let vals = &mut inline[..args.len()];
+            let mut any_null = false;
+            for (slot, a) in vals.iter_mut().zip(args) {
+                *slot = a.eval(row, env, m)?;
+                any_null |= matches!(slot, Value::Null);
+            }
+            if any_null {
+                return Ok(Value::Null); // NULL propagates
+            }
+            hf.call_one(vals)?
+        }
+        None => {
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(a.eval(row, env, m)?);
+            }
+            if vals.iter().any(|v| matches!(v, Value::Null)) {
+                return Ok(Value::Null); // NULL propagates
+            }
+            hf.call_one(&mut vals)?
+        }
+    };
+    m.poll()?;
+    // Defend jed's own strict type system against a misbehaving host kernel (CLAUDE.md §13 — the
+    // host owns its consequences, but a wrong-typed value must never reach jed's codecs /
+    // comparators): the returned value must be NULL or match the declared result type, and a host
+    // value is bound to the declared type's entry.
+    let out = reg.checked_result(id, out)?;
+    // An integer must also fit the declared width: `Value::Int` is one i64 carrier for i16/i32/i64,
+    // so a kernel declared `-> i32` returning 2^40 matches the type above yet would leak an
+    // out-of-range i32 into comparisons / casts / key encodings. Trap 22003 here, on this row,
+    // exactly as a built-in's result-boundary check does.
+    if let (Value::Int(x), SigType::Scalar(result)) = (&out, &hf.result)
+        && !result.in_range(*x)
+    {
+        return Err(overflow(*result));
+    }
+    Ok(out)
+}
+
 /// Whether every present element of `a` already holds the scalar target element type of an array
 /// cast — the identity cast to a typmod'd target (`decimal[]` → `decimal(5,2)[]`, array.md §13),
 /// whose elements need only the typmod. Only the typmod-bearing element types qualify.
@@ -4107,8 +4137,18 @@ fn eval_host_array_cast(
 ) -> Result<Value> {
     use crate::executor::rexpr::HostElemCast;
     let reg = env.exec.session.env.functions();
-    let mut elements = Vec::with_capacity(a.elements.len());
-    for el in a.elements {
+    // The elements are in hand: a cast function prefetches them in chunks (extensibility.md
+    // §4.2.1 "per-value cast loops").
+    let mut run = match mode {
+        HostElemCast::Call(id) => Some(super::HostValueRun::new(reg, *id)),
+        _ => None,
+    };
+    // Each element is moved out as it is converted; the run reads only the elements after it.
+    let mut src = a.elements;
+    let n = src.len();
+    let mut elements = Vec::with_capacity(n);
+    for k in 0..n {
+        let el = std::mem::replace(&mut src[k], Value::Null);
         if matches!(el, Value::Null) {
             elements.push(el);
             continue;
@@ -4118,7 +4158,10 @@ fn eval_host_array_cast(
                 let hf = reg.function(*id);
                 m.charge(hf.cost);
                 m.checkpoint()?;
-                super::host_resolve::host_cast_value(reg, hf, el)?
+                let run = run
+                    .as_mut()
+                    .expect("a cast-function element cast has a run");
+                run.call(k, n, el, |j| src[j].clone(), Some(m))?
             }
             HostElemCast::Input => {
                 let Some(ColType::Host(e)) = to_elem else {

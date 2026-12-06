@@ -1383,7 +1383,9 @@ pub(crate) fn resolve_scalar_assign(
             .map_err(|err| err.with_position(pos.0))?;
         return Ok(node);
     }
-    let (mut source, ty) = resolve(scope, e, Some(target), &mut AggCtx::Forbidden, params)?;
+    let (source, ty) = resolve(scope, e, Some(target), &mut AggCtx::Forbidden, params)?;
+    // A host value stores through a registered assignment or implicit cast (host-types.md §5.2).
+    let (mut source, ty) = host_assign_to_scalar(scope, source, ty, target, Some(params));
     require_assignable(&ty, target, col).map_err(|err| err.with_position(e.location().0))?;
     // An assigned value folds like any other expression (planner.md §3.7).
     fold::fold_constants(scope.catalog, &mut source);
@@ -1856,6 +1858,9 @@ pub(crate) fn resolve_row_to_composite(
             RowCoercion::Assign => match &f.ty {
                 Type::Scalar(target) => {
                     let (node, ty) = resolve(scope, item, Some(*target), agg, params)?;
+                    // A host value stores into a field through a registered assignment or implicit
+                    // cast (host-types.md §5.2).
+                    let (node, ty) = host_assign_to_scalar(scope, node, ty, *target, Some(params));
                     if !ty.assignable_to(*target) {
                         return Err(record_cast_error(
                             &ct.name,
