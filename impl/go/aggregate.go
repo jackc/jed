@@ -2548,3 +2548,29 @@ func (a *acc) addDecimal(in Decimal, m *costMeter) error {
 	}
 	return nil
 }
+
+// aggMark is how far an aggCtx's collections had grown — the aggregates, window functions, window
+// keys and GROUPING calls a resolution registers as it meets them.
+type aggMark struct{ specs, windowSpecs, windowKeys, groupingSpecs int }
+
+// mark records the collections' lengths before a speculative resolution (one whose result may be
+// discarded and the expression resolved again — a host-type probe, host-types.md §5).
+func (a *aggCtx) mark() aggMark {
+	if a == nil {
+		return aggMark{}
+	}
+	return aggMark{len(a.specs), len(a.windowSpecs), len(a.windowKeys), len(a.groupingSpecs)}
+}
+
+// rewind drops what a discarded speculative resolution registered, so the expression's second
+// resolution registers each aggregate once: a statement's aggregates, and so its plan and cost,
+// never depend on which host types the environment registers.
+func (a *aggCtx) rewind(m aggMark) {
+	if a == nil {
+		return
+	}
+	a.specs = a.specs[:m.specs]
+	a.windowSpecs = a.windowSpecs[:m.windowSpecs]
+	a.windowKeys = a.windowKeys[:m.windowKeys]
+	a.groupingSpecs = a.groupingSpecs[:m.groupingSpecs]
+}

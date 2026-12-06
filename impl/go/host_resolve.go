@@ -156,7 +156,11 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 		if isAdaptableOperand(e) {
 			continue
 		}
+		// A probe of the operand's type: whichever path resolves the operator resolves the operand
+		// again, so what the probe collected is dropped.
+		m := ag.mark()
 		_, t, err := resolve(s, e, nil, ag, params)
+		ag.rewind(m)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -164,18 +168,23 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 			hostOperand = true
 		}
 	}
+	// Each attempt that falls through is discarded and the next resolves the operands again, so
+	// what it collected is dropped first.
 	var builtinErr error
+	m := ag.mark()
 	if !hostOperand {
 		r, t, err := resolveBuiltinBinary(s, b, ag, params)
 		if err == nil || !isOperatorMismatch(err) {
 			return r, t, err
 		}
 		builtinErr = err
+		ag.rewind(m)
 	}
 	r, t, ok, err := resolveHostOperator(s, b, ag, params)
 	if err != nil || ok {
 		return r, t, err
 	}
+	ag.rewind(m)
 	if hostOperand {
 		return resolveBuiltinBinary(s, b, ag, params)
 	}
@@ -318,11 +327,14 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 	if _, isArr := cutArraySuffix(c.TypeName); isArr {
 		return nil, resolvedType{}, false, nil
 	}
+	m := ag.mark()
 	rinner, ity, err := resolve(s, in, nil, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, true, err
 	}
 	if ity.kind != rtHost {
+		// Not a host operand: the built-in cast resolves it again, so drop what this probe collected.
+		ag.rewind(m)
 		return nil, resolvedType{}, false, nil
 	}
 	target, tm, err := resolveTypeAndTypmod(c.TypeName, c.TypeMod)

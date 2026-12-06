@@ -83,6 +83,73 @@ pub(crate) enum AggCtx {
     },
 }
 
+/// How far an `AggCtx`'s collections had grown — the aggregates, GROUPING calls, window functions and
+/// window keys a resolution registers as it meets them (lengths in that order; unused ones are 0).
+#[derive(Clone, Copy)]
+pub(crate) struct AggMark([usize; 4]);
+
+impl AggCtx {
+    /// The collections' lengths before a speculative resolution — one whose result may be discarded
+    /// and the expression resolved again (a host-type probe, host-types.md §5).
+    pub(crate) fn mark(&self) -> AggMark {
+        AggMark(match self {
+            AggCtx::Forbidden => [0; 4],
+            AggCtx::Collect {
+                specs,
+                grouping_specs,
+                ..
+            } => [specs.len(), grouping_specs.len(), 0, 0],
+            AggCtx::Window { specs, window_keys } => [0, 0, specs.len(), window_keys.len()],
+            AggCtx::GroupedWindow {
+                agg_specs,
+                grouping_specs,
+                window_specs,
+                window_keys,
+                ..
+            } => [
+                agg_specs.len(),
+                grouping_specs.len(),
+                window_specs.len(),
+                window_keys.len(),
+            ],
+        })
+    }
+
+    /// Drops what a discarded speculative resolution registered, so the expression's second
+    /// resolution registers each aggregate once: a statement's aggregates, and so its plan and cost,
+    /// never depend on which host types the environment registers.
+    pub(crate) fn rewind(&mut self, m: AggMark) {
+        let [a, g, w, k] = m.0;
+        match self {
+            AggCtx::Forbidden => {}
+            AggCtx::Collect {
+                specs,
+                grouping_specs,
+                ..
+            } => {
+                specs.truncate(a);
+                grouping_specs.truncate(g);
+            }
+            AggCtx::Window { specs, window_keys } => {
+                specs.truncate(w);
+                window_keys.truncate(k);
+            }
+            AggCtx::GroupedWindow {
+                agg_specs,
+                grouping_specs,
+                window_specs,
+                window_keys,
+                ..
+            } => {
+                agg_specs.truncate(a);
+                grouping_specs.truncate(g);
+                window_specs.truncate(w);
+                window_keys.truncate(k);
+            }
+        }
+    }
+}
+
 /// The placeholder base a window query's window results carry until `rebase_placeholder_cols` rewrites
 /// them to `input_width + window_keys.len() + w` (spec/design/window.md §5.1). Far above any real
 /// column/synthetic-slot count, and below 2³¹ so it is valid on a 32-bit `usize` (the wasm32 build)

@@ -329,6 +329,11 @@ All notable changes to jed are documented here. The format follows
 
 ### Fixed
 
+- **An environment with host types no longer changes a built-in statement's plan or cost.** When
+  a host type was registered, an aggregate under a cast to a built-in type (`sum(x)::text`) or
+  under an operator symbol a host overloads (`sum(x) + 1` with `inet` loaded) was collected twice,
+  so the statement folded each such aggregate twice and charged for it
+  ([host-types.md §5](spec/design/host-types.md)).
 - **A table whose composite column nests the full 32 levels accepts rows again.** Inserting into it,
   or checking its integrity, failed with `54001` "domain check plans nest more than 32 levels deep",
   because the domain-check depth guard counted every composite level as a domain plan. The guard now

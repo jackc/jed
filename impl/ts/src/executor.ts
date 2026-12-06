@@ -47999,6 +47999,33 @@ export type AggCtx = {
   groupingSpecs?: number[][];
 };
 
+// AggMark is how far an AggCtx's collections had grown — the aggregates, window functions, window
+// keys and GROUPING calls a resolution registers as it meets them.
+export type AggMark = { specs: number; windowSpecs: number; windowKeys: number; groupingSpecs: number };
+
+// aggMark records the collections' lengths before a speculative resolution (one whose result may be
+// discarded and the expression resolved again — a host-type probe, host-types.md §5).
+export function aggMark(ag: AggCtx): AggMark {
+  return {
+    specs: ag.specs.length,
+    windowSpecs: ag.window?.windowSpecs.length ?? 0,
+    windowKeys: ag.window?.windowKeys.length ?? 0,
+    groupingSpecs: ag.groupingSpecs?.length ?? 0,
+  };
+}
+
+// aggRewind drops what a discarded speculative resolution registered, so the expression's second
+// resolution registers each aggregate once: a statement's aggregates, and so its plan and cost, never
+// depend on which host types the environment registers.
+export function aggRewind(ag: AggCtx, m: AggMark): void {
+  ag.specs.length = m.specs;
+  if (ag.window !== undefined) {
+    ag.window.windowSpecs.length = m.windowSpecs;
+    ag.window.windowKeys.length = m.windowKeys;
+  }
+  if (ag.groupingSpecs !== undefined) ag.groupingSpecs.length = m.groupingSpecs;
+}
+
 // WindowSpec is one resolved window function (spec/design/window.md §5.1): its plan, the resolved
 // PARTITION BY key column slots (flat input-row indices), and the resolved within-partition ORDER
 // BY (sort keys over the input row, PK tie-break applied by the stable sort over the PK-ordered

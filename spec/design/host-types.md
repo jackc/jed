@@ -155,6 +155,12 @@ A host value is the pair (type, body). In the host API:
 
 ## 5. Casts
 
+A cast's operand, and an operand of an operator symbol a host overloads, is first checked for a
+host type. When it has none, the built-in resolution runs as if no host type were registered:
+whatever the check collected (an aggregate, a window function, a `GROUPING` call) is dropped, so
+a built-in statement's plan, `EXPLAIN` and cost never depend on which host types the environment
+registers ([layout-classes.md §2](layout-classes.md); `types/host_env_aggregates_jed.test`).
+
 ### 5.1 The I/O casts every host type has
 
 | Cast | Context | Runs |

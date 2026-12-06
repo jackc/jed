@@ -225,21 +225,31 @@ pub(crate) fn resolve_binary(
         if is_adaptable_operand(e) {
             continue;
         }
-        let (_, t) = resolve(scope, e, None, agg, params)?;
+        // A probe of the operand's type: whichever path resolves the operator resolves the operand
+        // again, so what the probe collected is dropped.
+        let m = agg.mark();
+        let probed = resolve(scope, e, None, agg, params);
+        agg.rewind(m);
+        let (_, t) = probed?;
         if matches!(t, ResolvedType::Host(_)) {
             host_operand = true;
         }
     }
+    // Each attempt that falls through is discarded and the next resolves the operands again, so
+    // what it collected is dropped first.
+    let m = agg.mark();
     let mut builtin_err = None;
     if !host_operand {
         match resolve_builtin_binary(scope, op, lhs, rhs, agg, params) {
             Err(err) if is_operator_mismatch(&err) => builtin_err = Some(err),
             r => return r,
         }
+        agg.rewind(m);
     }
     if let Some(r) = resolve_host_operator(scope, op, lhs, rhs, agg, params)? {
         return Ok(r);
     }
+    agg.rewind(m);
     match builtin_err {
         Some(err) => Err(err),
         None => resolve_builtin_binary(scope, op, lhs, rhs, agg, params),
@@ -393,8 +403,11 @@ pub(crate) fn resolve_host_cast(
     if type_name.ends_with("[]") {
         return Ok(None);
     }
+    let m = agg.mark();
     let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
     let ResolvedType::Host(src) = &ity else {
+        // Not a host operand: the built-in cast resolves it again, so drop what this probe collected.
+        agg.rewind(m);
         return Ok(None);
     };
     let (target, tm) = resolve_type_and_typmod(type_name, type_mod)?;

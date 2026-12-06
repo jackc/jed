@@ -12,6 +12,8 @@ import {
   bareStringLiterals,
   Engine,
   type AggCtx,
+  aggMark,
+  aggRewind,
   type RExpr,
   type ResolvedType,
   resolveCoercedHostCall,
@@ -252,8 +254,18 @@ export function resolveBinaryWithHosts(
   let hostOperand = false;
   for (const e of [lhs, rhs]) {
     if (isAdaptableOperand(e)) continue;
-    if (resolve(scope, e, null, ag, params).type.kind === "host") hostOperand = true;
+    // A probe of the operand's type: whichever path resolves the operator resolves the operand
+    // again, so what the probe collected is dropped.
+    const m = aggMark(ag);
+    try {
+      if (resolve(scope, e, null, ag, params).type.kind === "host") hostOperand = true;
+    } finally {
+      aggRewind(ag, m);
+    }
   }
+  // Each attempt that falls through is discarded and the next resolves the operands again, so what
+  // it collected is dropped first.
+  const m = aggMark(ag);
   let builtinErr: unknown = null;
   if (!hostOperand) {
     try {
@@ -262,9 +274,11 @@ export function resolveBinaryWithHosts(
       if (!isOperatorMismatch(err)) throw err;
       builtinErr = err;
     }
+    aggRewind(ag, m);
   }
   const r = resolveHostOperator(scope, op, lhs, rhs, ag, params);
   if (r !== null) return r;
+  aggRewind(ag, m);
   if (hostOperand) return resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
   throw builtinErr;
 }
@@ -389,9 +403,14 @@ export function resolveHostCast(
   if (e.typeName.endsWith("[]")) return null;
   // Only an operand that resolves to a host type takes this path; resolving any other operand here
   // would resolve it twice, so peek only at a column-shaped or call-shaped one.
+  const m = aggMark(ag);
   const r = resolve(scope, inner, null, ag, params);
   const ity = r.type;
-  if (ity.kind !== "host") return null;
+  if (ity.kind !== "host") {
+    // Not a host operand: the built-in cast resolves it again, so drop what this probe collected.
+    aggRewind(ag, m);
+    return null;
+  }
   const [target, typmod, varcharLen, temporal] = resolveTypeAndTypmod(e.typeName, e.typeMod);
   const hc = reg.cast(ity.t, target);
   if (hc !== null) {
