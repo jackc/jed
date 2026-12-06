@@ -12,7 +12,8 @@
 >
 > Status: **built** in all three cores. Capabilities `host.types`, `host.operators`,
 > `host.gist_opclass`; corpus `suites/types/host_inet.test`, `suites/types/host_inet_jed.test`,
-> `suites/query/host_inet_gist.test`, `suites/query/host_inet_gist_jed.test`.
+> `suites/query/host_inet_gist.test`, `suites/query/host_inet_gist_jed.test`; NoREC relation
+> `gist_host` (`addr OP Q` through `inet_ops` against the commuted full-scan spelling).
 
 ## 1. The decisions this slice takes
 

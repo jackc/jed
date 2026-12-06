@@ -150,6 +150,9 @@
 #   gist_multicol — a multi-column GiST index (room, during) bounds `room = c AND during && Q` (every
 #              key column constrained); `room + 0 = c AND during && Q` full-scans, and a lone
 #              `during && Q` must still find NULL-room rows. Same rows.
+#   gist_host — a GiST index over the HOST type inet (inet_ops, host-types.md §7) bounds `addr OP Q`
+#              for << <<= >> >>= &&; the commuted `Q OP' addr` spelling full-scans. Mixed IPv4/IPv6
+#              rows with varied masks and a NULL; expected ids are computed by construction.
 #   exclude_btree — an EXCLUDE USING btree constraint's ordered backing index (and a partial one's,
 #              under its predicate conjunct) bounds `code = c`; `code + 0 = c` full-scans. Same rows.
 #   where_pushdown — single-relation WHERE conjuncts over a join run as their (preserved) base
@@ -718,6 +721,9 @@ GIST_MULTICOL_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_index ddl.gist_
                        dml.insert_multi_row dml.update dml.delete query.select query.order_by
                        query.where_eq query.logical_connectives expr.arithmetic types.i32 types.range
                        func.range_constructors func.range_operators].freeze
+GIST_HOST_REQ = %w[host.types host.operators host.gist_opclass ddl.create_table ddl.primary_key
+                   ddl.gist_index query.gist_scan dml.insert dml.insert_multi_row query.select
+                   query.order_by types.i32].freeze
 GIST_SCALAR_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_scalar_index query.gist_scalar_scan
                      dml.insert dml.insert_multi_row query.select query.order_by
                      query.comparison_order query.logical_connectives types.i32 query.where_eq].freeze
@@ -4167,6 +4173,71 @@ def gen_gist(seed)
   out.join("\n") + "\n"
 end
 
+# --- scenario: GiST over a host type (host-types.md §7) --------------------------------------------
+# inet_ops lists << <<= >> >>= && with the indexed column on the left; the host's consistent routine
+# descends by the bound `family ‖ bits ‖ prefix`. The commuted spelling (`Q >> addr` for `addr << Q`)
+# is the same predicate and is not GiST-matched, so it full-scans. Expected ids come from the inet
+# rules: a <<= b iff same family, masklen(a) >= masklen(b) and a's first masklen(b) bits equal b's;
+# && iff either contains the other. A NULL addr matches nothing.
+def gen_gist_host(seed)
+  rng = Random.new(seed)
+  ids = (1..60).to_a.sample(24, random: rng).sort
+  null_id = ids.sample(random: rng)
+  # An inet value is [family_bits (32|128), int address, masklen]; IPv6 every fourth row.
+  v4 = lambda do
+    [32, (10 << 24) | (rng.rand(0..3) << 16) | (rng.rand(0..3) << 8) | rng.rand(0..3), [8, 16, 24, 32, 32].sample(random: rng)]
+  end
+  v6 = lambda do
+    [128, (0x20010db8 << 96) | (rng.rand(0..3) << 80) | rng.rand(0..3), [32, 48, 64, 128, 128].sample(random: rng)]
+  end
+  rows = ids.each_with_index.map do |id, i|
+    next [id, nil] if id == null_id
+
+    [id, (i % 4).zero? ? v6.call : v4.call]
+  end
+  text = lambda do |(fam, a, m)|
+    if fam == 32
+      "#{[24, 16, 8, 0].map { |s| (a >> s) & 255 }.join('.')}/#{m}"
+    else
+      groups = [112, 96, 80, 64, 48, 32, 16, 0].map { |s| ((a >> s) & 0xffff).to_s(16) }
+      "#{groups.join(':')}/#{m}"
+    end
+  end
+  prefix = ->(a, fam, bits) { bits.zero? ? 0 : a >> (fam - bits) }
+  # x <<= y (x within or equal y)
+  within = lambda do |x, y|
+    x[0] == y[0] && x[2] >= y[2] && prefix.call(x[1], x[0], y[2]) == prefix.call(y[1], y[0], y[2])
+  end
+  rels = {
+    "<<" => ->(x, y) { within.call(x, y) && x[2] > y[2] },
+    "<<=" => within,
+    ">>" => ->(x, y) { within.call(y, x) && y[2] > x[2] },
+    ">>=" => ->(x, y) { within.call(y, x) },
+    "&&" => ->(x, y) { within.call(x, y) || within.call(y, x) },
+  }
+  commute = { "<<" => ">>", "<<=" => ">>=", ">>" => "<<", ">>=" => "<<=", "&&" => "&&" }
+
+  out = header(seed, GIST_HOST_REQ, "GiST over a host type (addr OP Q via inet_ops vs commuted full scan)")
+  out.insert(-2, "# load-extension: inet")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, addr inet)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |id, v| "(#{id}, #{v ? "'#{text.call(v)}'" : 'NULL'})" }.join(', ')}")
+  stmt(out, "CREATE INDEX t_addr_gist ON t USING gist (addr inet_ops)")
+
+  queries = Array.new(4) { v4.call } + Array.new(2) { v6.call } + [rows.compact.reject { |_, v| v.nil? }.sample(random: rng)[1]]
+  queries.each do |qv|
+    lit = "'#{text.call(qv)}'::inet"
+    rels.each do |op, rel|
+      exp = rows.select { |_id, v| v && rel.call(v, qv) }.map { |id, _| id.to_s }
+      out << "# #{op} #{text.call(qv)}: GiST bound (addr #{op} const)"
+      q(out, "I", "SELECT id FROM t WHERE addr #{op} #{lit} ORDER BY id", exp)
+      out << "# full scan (const #{commute[op]} addr is the same predicate) — MUST match"
+      q(out, "I", "SELECT id FROM t WHERE #{lit} #{commute[op]} addr ORDER BY id", exp)
+    end
+  end
+
+  out.join("\n") + "\n"
+end
+
 # --- scenario: partial GiST index (gist.md §5.1) ----------------------------------------------------
 # A partial GiST index `USING gist (r) WHERE live` holds only the live rows. `live AND r && Q` implies
 # its predicate, so the planner descends it; `live AND Q && COALESCE(r, r)` is the same predicate with no
@@ -7581,6 +7652,7 @@ SCENARIOS = {
   "gist_scalar" => method(:gen_gist_scalar),
   "gist_partial" => method(:gen_gist_partial),
   "gist_multicol" => method(:gen_gist_multicol),
+  "gist_host" => method(:gen_gist_host),
   "exclude_btree" => method(:gen_exclude_btree),
   "tlp" => method(:gen_tlp),
   "pqs" => method(:gen_pqs),
