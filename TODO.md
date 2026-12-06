@@ -556,7 +556,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   [layout-classes.md](spec/design/layout-classes.md) (the engine branches on layout classes, not
   type names; SIMD column kernels stay possible). Its §13 steps, in order; they absorb the
   matching host-type follow-ons above. _(size: XL)_
-  - [ ] Step 0 — engine plumbing: key bounds over a host-typed key, stored-bytes equality for host
+  - [x] Step 0 — engine plumbing: key bounds over a host-typed key, stored-bytes equality for host
     columns, folding of immutable host functions, the host call-path floor, and the audit's
     defects. _(size: L)_
     - [x] Key bounds, span atoms, folding, comparison-form reconciliation, typmod after a host
@@ -564,8 +564,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     - [x] The call-path floor (§11), batching at the in-hand sites (UPDATE/MERGE SET, RETURNING,
       WHERE over rows in hand, aggregate operands, cast loops), and an assignment cast from a host
       type into a built-in column (host-types.md §5.2) (all three cores).
-  - [ ] Step 1 — the cores' per-type lists become tests on the layout class
-    (behavior-preserving). _(size: L)_
+  - [x] Step 1 — the cores' per-type lists become tests on the layout class
+    (behavior-preserving). _(size: L)_ The §3 widening rows (interval in the key peel, merge,
+    estimator and top-k; floats and interval in the GiST `=` opclass; non-integer fixed classes in
+    the packed array region, array containment and the integer lane) remain, each a pin change.
   - [ ] Step 2 — host types of class `bytes(n)` and `int*` (format bump). _(size: L)_
   - [ ] Step 3 — proof: `uuid` as a preloaded host type, byte-, cost- and speed-identical.
     _(size: L)_
