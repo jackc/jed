@@ -554,10 +554,24 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     versions.
 - [ ] **Host aggregate and table-valued functions** — not yet designed; design in
   extensibility.md first. _(size: L each)_
-- [ ] **Built-in scalar types as preloaded host types** — draft proposal, awaiting decisions. →
+- [ ] **Built-in scalar types as preloaded host types** — decided 2026-12-06, not built. →
   [layout-classes.md](spec/design/layout-classes.md) (the engine branches on layout classes, not
-  type names; SIMD column kernels stay possible; steps in its §13, open forks in its §14).
-  _(size: XL)_
+  type names; SIMD column kernels stay possible). Its §13 steps, in order; they absorb the
+  matching host-type follow-ons above. _(size: XL)_
+  - [ ] Step 0 — engine plumbing: key bounds over a host-typed key, stored-bytes equality for host
+    columns, folding of immutable host functions, the host call-path floor, and the audit's
+    defects. _(size: L)_
+  - [ ] Step 1 — the cores' per-type lists become tests on the layout class
+    (behavior-preserving). _(size: L)_
+  - [ ] Step 2 — host types of class `bytes(n)` and `int*` (format bump). _(size: L)_
+  - [ ] Step 3 — proof: `uuid` as a preloaded host type, byte-, cost- and speed-identical.
+    _(size: L)_
+  - [ ] Step 4 — custom equality, order and key; non-comparable types. _(size: L)_
+  - [ ] Step 5 — typmods, categories, unification and coercion (format bump). _(size: XL)_
+  - [ ] Step 6 — lane kernels and host aggregates. _(size: XL)_
+  - [ ] Step 7 — further built-in types through the registry, each benchmark-gated. _(size: XL)_
+  - [ ] SIMD column kernels — per-core, any time after step 1; the route per core is an open
+    decision (its §14 item 4).
 
 ---
 

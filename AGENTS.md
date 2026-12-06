@@ -51,7 +51,10 @@ the spec, then the cores.
 
 Types are specified as data before code ([types.md](spec/design/types.md), `spec/types/`). Column
 types are strict and static; values are never silently reinterpreted. New types and container
-rules follow the existing docs (composite, array, ranges, json, decimal, float).
+rules follow the existing docs (composite, array, ranges, json, decimal, float). A built-in scalar
+type is to be no different from a host type except that it is preloaded
+([layout-classes.md](spec/design/layout-classes.md), decided, being built): state type-dependent
+behavior as a property of a type's layout class, and do not add a new list of type names.
 
 ## 5. Data over code
 

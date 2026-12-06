@@ -37,10 +37,12 @@
 > open forks (§13) for the maintainer. Its open steps are tracked in [TODO.md](../../TODO.md) (*Host extensions*).
 > When a section is ratified, make the downstream edits in §15 in the same change.
 >
-> **Draft proposal (2026-12-06): [layout-classes.md](layout-classes.md)** revisits §3.2, §5 and
-> §13 Fork A. It proposes that the engine branch on a closed set of layout classes instead of on
-> type names, so that a host type can claim every fast path a built-in type has and a built-in
-> type becomes a preloaded registry entry. Not ratified; this doc stands until it is.
+> **Decided 2026-12-06, not built: [layout-classes.md](layout-classes.md)** supersedes §5's
+> verdict on the built-in type method-set and §13 Fork A, and replaces §3.2's ladder with a layout
+> class plus optional hooks. The engine is to branch on a closed set of layout classes instead of
+> on type names, so that a host type can claim every fast path a built-in type has and a built-in
+> type becomes a preloaded registry entry. The sections below are edited as each of its steps
+> lands; until then they describe what is built.
 >
 > **This revision (2026-07-17) reconciles the doc against current reality and an adversarial design
 > review.** The material changes from the previous draft: the `TypeExpr` type model (§3) replaces
@@ -1158,9 +1160,9 @@ provides the cases and (for multi-core) runs them everywhere, and may relax what
 
 ## 13. Open forks (for the maintainer)
 
-> **Draft proposal:** [layout-classes.md](layout-classes.md) §14 fork 8 would supersede Fork A.
-> Under it the inlined arms are over layout classes, so the choice below between registry
-> dispatch and inlining for built-in type methods does not arise.
+> **Fork A is superseded** by [layout-classes.md](layout-classes.md) (decided 2026-12-06, §14
+> item 8). The inlined arms are to be over layout classes, so the choice below between registry
+> dispatch and inlining for built-in type methods does not arise. Kept as history.
 
 **Fork A — how far the type-vtable dogfood goes.** The **function** side is no longer a fork —
 registry-izing resolution + named-function evaluation is the recommendation outright (§5). The only
@@ -1310,5 +1312,5 @@ When a section here is ratified, update **in the same change** (mirrors [determi
 | §10 | Determinism ledger + containment for host code | **proposed** (extends [determinism.md](determinism.md)) |
 | §11 | Graded per-object missing-on-reopen verdict | **landed for host types** ([host-types.md §9](host-types.md): per column/table `XX002`, index unused, integrity skip `missing_host_type`); **index-only form landed** (§14 step 4: a host-dep index is skipped for reads / refused for writes on a mismatch, `XX002`/`42883`); the *general* per-object manifest **proposed** (collation instance also **landed**) |
 | §12 | Conformance — host-authored corpus + byte fixtures + the compare/key invariant | **proposed** |
-| §13 | Open forks (type-vtable depth; cross-core stance; host container kinds; host opclasses) | **unresolved** — maintainer's call (F1/F5 recommendations given) |
+| §13 | Open forks (type-vtable depth; cross-core stance; host container kinds; host opclasses) | Fork A **superseded** by [layout-classes.md](layout-classes.md) (decided 2026-12-06); the rest **unresolved** — maintainer's call (F1/F5 recommendations given) |
 | §14 | Delivery order | **proposed** (steps 1–7 **landed**, 6 subsumed by 5; step 8 next) |

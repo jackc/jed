@@ -131,8 +131,8 @@ Historical records: [durable-commit-experiments.md](durable-commit-experiments.m
 - [extensibility.md](extensibility.md) — host functions, composite types and the host-extension
   framework.
 - [host-types.md](host-types.md) — host types, casts, operators and GiST opclasses.
-- [layout-classes.md](layout-classes.md) — **draft proposal**: one scalar type model for built-in
-  and host types, keyed on layout classes, with room for SIMD column kernels.
+- [layout-classes.md](layout-classes.md) — **decided, not built**: one scalar type model for
+  built-in and host types, keyed on layout classes, with room for SIMD column kernels.
 - [ts-runtime.md](ts-runtime.md) — the async TypeScript runtime for browsers and Node.
 - [cli.md](cli.md) — the `jed` CLI.
 - [ruby.md](ruby.md) — the Ruby gem.
