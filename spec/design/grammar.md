@@ -2593,7 +2593,7 @@ Two new top-level statements ([indexes.md](indexes.md)):
 create_index  ::= "CREATE" "UNIQUE"? "INDEX" ( "IF" "NOT" "EXISTS" identifier | identifier? )
                   "ON" identifier using_clause?
                   "(" index_element ("," index_element)* ")" ( "WHERE" expr )?
-index_element ::= ( column_ref | function_call | "(" expr ")" )
+index_element ::= ( column_ref | function_call | "(" expr ")" ) identifier?
                   ( "ASC" | "DESC" )? ( "NULLS" ( "FIRST" | "LAST" ) )?
 drop_index    ::= "DROP" "INDEX" ( identifier "." )? identifier
 ```

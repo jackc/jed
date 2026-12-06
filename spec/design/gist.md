@@ -77,7 +77,7 @@ constraints make it a *seam* and not just an interface:
 2. **Every opclass function is pure + deterministic** (no wall-clock, no allocation- or
    iteration-order dependence, no binary float — §3). This is what the determinism decision rests on.
 
-The opclasses this feature ships: **`range_ops`** (§5, GX1) and a **scalar `=`** family (§6, GX2).
+The opclasses this feature ships: **`range_ops`** (§5, GX1) and a **scalar `=`** family (§6, GX2). A host type may register a third kind, a **host opclass** whose `union` and `consistent` are host routines over opaque bound bytes ([host-types.md §7](host-types.md)); the tree, penalty and split stay jed's.
 
 ## 3. The determinism decision (the load-bearing call)
 

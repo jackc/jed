@@ -5,7 +5,7 @@
 # name: inet has no default GiST opclass there), so every row is oracle-checked; the `# cost:` lines
 # pin that the bound, not a full scan, is taken. EXPLAIN and the jed-only rules live in
 # host_inet_gist_jed.test.
-# requires: host.types, host.operators, host.gist_opclass, ddl.create_table, ddl.primary_key, ddl.gist_index, query.gist_scan, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.order_by, query.where_eq, query.logical_connectives, query.aggregates, types.i32, types.text, resource.cost_metering
+# requires: host.types, host.operators, host.gist_opclass, ddl.create_table, ddl.primary_key, ddl.gist_index, query.gist_scan, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.order_by, query.where_eq, query.logical_connectives, query.aggregates, types.i32, types.text, resource.cost_metering, harness.params
 # load-extension: inet
 
 statement ok
@@ -431,6 +431,24 @@ SELECT id FROM hosts WHERE addr && 'fe80::abcd' ORDER BY id
 ----
 11
 
+# ---- a parameter operand: an untyped $1 takes the column's type (host-types.md §6.2) ---------
+
+# params: '10.1.2.4'
+query I nosort
+SELECT id FROM hosts WHERE addr >>= $1 ORDER BY id
+----
+2
+3
+4
+12
+
+# params: '2001:db8::/32'
+query I nosort
+SELECT id FROM hosts WHERE addr << $1 ORDER BY id
+----
+9
+10
+
 # ---- a cidr operand, a conjunction, an aggregate ---------------------------------------------
 
 query I nosort
@@ -540,3 +558,12 @@ query I nosort
 SELECT id FROM routes WHERE net && '2001:db8:5::/48' ORDER BY id
 ----
 5
+
+# params: '10.1.2.77'
+query T nosort
+SELECT net FROM routes WHERE net >>= $1 ORDER BY masklen(net) DESC
+----
+10.1.2.0/24
+10.1.0.0/16
+10.0.0.0/8
+0.0.0.0/0

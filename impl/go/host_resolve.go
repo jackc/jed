@@ -106,12 +106,9 @@ func resolveHostOperator(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes
 		r, t := hostCallNode(reg, id, sym, rargs, true)
 		return r, t, true, nil
 	}
-	if r, t, ok, err := resolveCoercedHostCall(s, fc, ids, rargs, tys, true, ag, params); err != nil || ok {
-		return r, t, ok, err
-	}
 	// PostgreSQL's operator rule: an unknown-typed operand (a bare string literal, NULL or $N) is
-	// first assumed to have the other operand's type, and an exact match on that wins
-	// (host-types.md §6.2).
+	// first assumed to have the other operand's type, and an exact match on that wins before any
+	// implicit coercion is considered — PostgreSQL's exact-match step (host-types.md §6.2).
 	literals := bareStringLiterals(fc.Args)
 	for i := 0; i < 2; i++ {
 		lit := literals != nil && literals[i]
@@ -135,6 +132,9 @@ func resolveHostOperator(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes
 			r, rt := hostCallNode(reg, id, sym, rargs, true)
 			return r, rt, true, nil
 		}
+	}
+	if r, t, ok, err := resolveCoercedHostCall(s, fc, ids, rargs, tys, true, ag, params); err != nil || ok {
+		return r, t, ok, err
 	}
 	if literals != nil {
 		return resolveHostLiteralCall(s, fc, ids, rargs, tys, literals, true, ag, params)

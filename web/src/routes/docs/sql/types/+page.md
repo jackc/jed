@@ -889,6 +889,13 @@ with `2BP01` while a column, field, or view uses the type, or while a stored exp
 cast such as `'ok'::mood`. `ALTER TYPE … RENAME VALUE` is not
 supported yet.
 
+## Host types
+
+An embedding application can register its own scalar types — with their casts, operators and a
+GiST operator class — on the environment it opens the database with. They are used in SQL like
+built-in types. See [Host types](../../api/host-types/); each core ships PostgreSQL's `inet` and
+`cidr` as an example.
+
 ## Domains
 
 `CREATE DOMAIN name AS base` makes a named type that is its base type plus constraints, as in

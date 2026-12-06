@@ -1690,6 +1690,15 @@ engine, host functions are **outside** the built-in untrusted-query safety guara
 a host that exposes them to untrusted SQL owns that decision; the cost gate is the one mechanical
 defense, and it binds only a function that declared its cost.
 
+### Host types, casts, operators and GiST opclasses
+
+The same builder registers host **types** (`RegisterType` / `register_type` / `registerType`), casts
+(`RegisterCast`), operators over existing binary symbols (`RegisterOperator`) and a GiST operator
+class per type (`RegisterGistOpclass`), and the value API gains a host kind (`ValHost` /
+`Value::Host` / `{ kind: "host" }`). The contract, per-core names and errors are in
+[host-types.md](host-types.md); each core ships PostgreSQL's `inet`/`cidr` as an example extension
+built only on that surface (Go `hostext/inet`, Rust `jed::hostext::inet`, TS `hostext/inet`).
+
 ### Scalar allocation setting
 
 Session options accept `max_scalar_bytes` (Rust i64), `MaxScalarBytes` (Go int64),

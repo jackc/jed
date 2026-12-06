@@ -534,14 +534,20 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     `cross_core` declaration.
 - [x] **Host functions in persisted indexes.** → [extensibility.md §7/§8.1/§11](spec/design/extensibility.md)
   - [ ] _follow-on:_ the full per-object graded reopen manifest ([compatibility.md](spec/design/compatibility.md)).
-- [ ] **Host operators** → [extensibility.md §4.2.2](spec/design/extensibility.md) — `register_operator`
-  binds an existing binary symbol (`&&`, `||`, `->`, …, not the comparisons) to a registered host
-  function; built-in operators resolve first. No format change. Lands before host types; host
-  opclasses need it. _(size: M)_
-  - [ ] _follow-on:_ prefix (unary) host operators.
-- [ ] **Host-defined types and operator classes** — extensibility.md §14 steps 5–8: opaque host
-  scalar types with derived arrays, keyable host types, host GIN/GiST opclasses, and SQL to choose a
-  non-default opclass. _(size: XL)_
+- [x] **Host types, casts, operators and GiST opclasses.** → [host-types.md](spec/design/host-types.md)
+  (extensibility.md §14 steps 4c–7, `format_version` 67). Worked example: PostgreSQL's `inet`/`cidr`
+  with `inet_ops`, shipped with each core and exercised by the corpus (`# load-extension: inet`).
+  - [ ] _follow-on:_ prefix (unary) host operators (PostgreSQL's `~inet`).
+  - [ ] _follow-on:_ a host comparator and key encoder for a type whose order cannot be its bytes;
+    a non-orderable host type.
+  - [ ] _follow-on:_ implicit host casts in `CASE` / `COALESCE` / `VALUES` / set-operation
+    unification.
+  - [ ] _follow-on:_ host GIN opclasses and GIN over a host-type array.
+  - [ ] _follow-on:_ `EXCLUDE` with a host operator; the commuted `q OP col` and join-sibling GiST
+    bounds for a host opclass.
+  - [ ] _follow-on:_ built-in opclass names in `CREATE INDEX`.
+  - [ ] _follow-on:_ a declared per-type cost for host input/output; separate storage and semantic
+    versions.
 - [ ] **Host aggregate and table-valued functions** — not yet designed; design in
   extensibility.md first. _(size: L each)_
 

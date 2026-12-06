@@ -1,0 +1,85 @@
+<script>
+	import CodeTabs from '$lib/components/CodeTabs.svelte';
+</script>
+
+<svelte:head>
+	<title>Host types — jed</title>
+	<meta name="description" content="Register your own scalar types, casts, operators and GiST operator classes on the Environment. Values compare and sort by their canonical bytes, store like bytea, and work in keys, arrays, composites and indexes. Each core ships PostgreSQL's inet and cidr as an example." />
+</svelte:head>
+
+# Host types
+
+A host can add its own **scalar types** to jed, alongside [host functions](../host-functions/). A
+host type is a name, a text **input** that turns a string into a canonical byte string (the
+*body*), and a text **output** that turns a body back into text. jed stores the body, and two
+values are equal, and sort, by their bodies' bytes. So a host type works everywhere a built-in type
+does: columns, `NOT NULL`, `DEFAULT`, `CHECK`, `PRIMARY KEY`, `UNIQUE`, B-tree indexes, foreign
+keys, arrays (`inet[]`), composite fields and domains.
+
+On the same environment builder, a host also registers:
+
+- **Casts** between its types and other types, as implicit, assignment or explicit casts, each
+  computed by a registered host function. Every host type also casts to and from `text` through
+  its output and input.
+- **Operators**: overloads of jed's existing binary operator symbols (`&&`, `<<`, `+`, `||`, …, and
+  the `<<=` / `>>=` tokens that exist for this purpose) over the host's types, each bound to a
+  registered host function. The comparisons `=`, `<`, … are not overloadable; they always compare
+  bodies.
+- **A GiST operator class** that lets `CREATE INDEX … USING gist` accelerate some of those
+  operators. The host supplies a leaf key, a `union` of two bounds and a `consistent` test; the
+  tree, its splits and its pages are jed's. Every candidate row is rechecked with the operator, so
+  a lossy `consistent` costs work, never a wrong row.
+
+Like functions, types are part of the immutable `Environment`, never written to the file. The file
+records each type's name, component identity and version where it is used.
+
+## The inet example
+
+Each core ships PostgreSQL's `inet` and `cidr` network address types as an example extension, built
+only on the public API: Go `hostext/inet`, Rust `jed::hostext::inet`, TypeScript `hostext/inet`.
+It registers the two types with PostgreSQL's input and output rules, the network functions
+(`masklen`, `network`, `broadcast`, `host`, `netmask`, `set_masklen`, `inet_merge`, `abbrev`, …),
+the casts, the operators `<<` `<<=` `>>` `>>=` `&&` and inet arithmetic, and the `inet_ops` GiST
+operator class.
+
+<CodeTabs topic="host-types" />
+
+```sql
+CREATE TABLE route (id i32 PRIMARY KEY, net cidr NOT NULL, gateway inet);
+CREATE INDEX route_net ON route USING gist (net inet_ops);
+
+-- The routes containing an address, most specific first (the GiST index bounds the scan).
+SELECT net, gateway FROM route WHERE net >>= '10.1.2.77' ORDER BY masklen(net) DESC;
+```
+
+The operator class name after the key is optional: a host type's registered GiST opclass is its
+default. jed accepts the name so PostgreSQL's spelling works; any other name is `42704`.
+
+## Literals and resolution
+
+A string literal, `NULL` or an untyped parameter next to a host-typed operand takes that operand's
+type, as in PostgreSQL: `addr <<= '10.0.0.0/8'` reads the literal as an `inet`. A typed literal
+`inet '10.0.0.1'` and the casts `'…'::inet` and `CAST('…' AS inet)` run the type's input, and an
+input error is reported as the host raised it (`22P02` for `inet`).
+
+Host types have no type category, so PostgreSQL's preferred-type rule does not apply: when a
+literal could be either of two host types — `abbrev('10.0.0.0/8')` matches both `abbrev(inet)` and
+`abbrev(cidr)` — the call is ambiguous (`42725`). Write the cast: `abbrev('10.0.0.0/8'::cidr)`.
+
+## Reopening without the type
+
+A database opens even when its environment lacks a host type it uses (or registers it with another
+component or version). The type is then **unavailable** for that handle:
+
+- a statement that reads a column of that type, `SELECT *` included, fails `XX002`;
+- writes to the table, `CREATE INDEX`, `REINDEX` and `ALTER TABLE` on it fail `XX002`, except
+  `ALTER TABLE … DROP COLUMN` of the unavailable columns and `DROP TABLE`;
+- everything else works: other tables, `count(*)`, the table's other columns by name;
+- a GiST index over the type is not used, and the integrity check skips it with reason
+  `missing_host_type`.
+
+Reopen with the type registered and everything works again.
+
+The full contract — registration errors, cast contexts, operator matching, the GiST routines'
+obligations and the file format — is in the
+[host types design](https://github.com/jackc/jed/blob/master/spec/design/host-types.md).

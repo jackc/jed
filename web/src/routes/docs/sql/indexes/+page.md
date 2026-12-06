@@ -573,6 +573,10 @@ above all **range overlap and containment**. It is also what backs an
 - **Partial** — `CREATE INDEX … USING gist (during) WHERE live` indexes only the live rows and is
   considered when the query's `WHERE` implies the predicate, as for a [partial index](#partial-indexes).
 - **Temporary tables** take GiST indexes and `EXCLUDE` constraints too.
+- **Host types** — a [host type](../../api/host-types/) with a registered GiST operator class takes a
+  GiST index, considered for `col OP Q` with one of the operators the class lists (for the example
+  `inet` extension: `<<`, `<<=`, `>>`, `>>=`, `&&`). The class name may follow the key —
+  `USING gist (addr inet_ops)`, as PostgreSQL requires — or be omitted.
 - **No `UNIQUE`** — `CREATE UNIQUE INDEX … USING gist` is `0A000`; express uniqueness as
   `EXCLUDE (col WITH =)`.
 

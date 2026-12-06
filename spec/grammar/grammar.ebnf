@@ -359,8 +359,12 @@ identity_alter_option ::= "SET" "GENERATED" ("ALWAYS" | "BY" "DEFAULT")
  * direction's default (DESC => NULLS FIRST). B-tree only: any WRITTEN option on a gin / gist index —
  * explicit ASC included — is 0A000 (the direction checked first). A UNIQUE / PRIMARY KEY constraint's
  * column list takes no ordering (42601, as in PostgreSQL).
- * Narrowings this slice (each 0A000-free — simply not in the grammar): no per-key COLLATE or
- * operator class, no NULLS NOT DISTINCT.
+ *   A key element may name an operator class after the key (PostgreSQL's opt_qualified_name), an
+ * identifier other than ASC / DESC / NULLS. It is accepted only when it names the opclass the key
+ * already gets — a host type's registered GiST opclass (host-types.md §7.3); any other name is
+ * 42704 ("operator class ... does not exist for access method ..."). It is not persisted.
+ * Narrowings this slice (each 0A000-free — simply not in the grammar): no per-key COLLATE, no
+ * NULLS NOT DISTINCT.
  *   "IF NOT EXISTS" (which REQUIRES a name, as in PG — "IF NOT EXISTS ON t (a)" is 42601) makes a name
  * already taken in the target database's relation namespace a no-op success instead of 42P07. Unlike
  * CREATE TABLE IF NOT EXISTS, the skip is decided where PostgreSQL's index_create decides it: AFTER
@@ -377,7 +381,8 @@ identity_alter_option ::= "SET" "GENERATED" ("ALWAYS" | "BY" "DEFAULT")
 create_index   ::= "CREATE" "UNIQUE"? "INDEX" ( "IF" "NOT" "EXISTS" identifier | identifier? ) "ON" qualified_table
                    using_clause? "(" index_element ("," index_element)* ")"
                    ( "WHERE" expr )?               /* an optional partial-index predicate (indexes.md §9) */
-index_element  ::= index_key index_order?
+index_element  ::= index_key opclass_name? index_order?
+opclass_name   ::= identifier                    /* not ASC / DESC / NULLS (host-types.md §7.3) */
 index_key      ::= column_ref                    /* a bare column name */
                  | function_call                 /* a bare function call, e.g. lower(email) */
                  | "(" expr ")"                  /* any parenthesized expression; "(col)" normalizes to a column key */

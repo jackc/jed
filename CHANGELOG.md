@@ -12,7 +12,7 @@ All notable changes to jed are documented here. The format follows
 
 ### Upgrading
 
-- **The on-disk format moves from 54 to 66.** There is no automatic migration; see the v0.3.0
+- **The on-disk format moves from 54 to 67.** There is no automatic migration; see the v0.3.0
   upgrade notes. Format 55 adds stored generated columns. Format 56 stores the catalog as a
   copy-on-write tree, so a commit rewrites only the catalog entries it changes: a single-row commit
   in a database with 40 analyzed tables went from about 4 ms and 1.1 MiB written to about 0.13 ms
@@ -22,6 +22,7 @@ All notable changes to jed are documented here. The format follows
   marks virtual generated columns. Format 63 adds materialized views. Format 64 makes GIN array
   indexes record rows holding an empty array, so `<@` and `= '{}'` can use them. Format 65 lets a
   GiST index be partial without backing an `EXCLUDE` constraint. Format 66 adds the `time` type.
+  Format 67 adds host types (type code 25).
 - **`GENERATED ALWAYS AS (expr)` without `STORED` or `VIRTUAL` now creates a virtual generated
   column**, PostgreSQL 18's default. Until this release jed rejected that form (`0A000`), so no
   statement that used to succeed changes meaning; write `STORED` to keep a computed value on disk.
@@ -33,6 +34,14 @@ All notable changes to jed are documented here. The format follows
 
 ### Added
 
+- **Host types, casts, operators and GiST operator classes**
+  ([host-types.md](spec/design/host-types.md)): a host registers its own scalar types on the
+  `Environment` (a text input and output; values compare and sort by their canonical bytes), casts
+  between them and other types, overloads of existing binary operators over them (with the new
+  `<<=` and `>>=` tokens), and a GiST operator class that lets `CREATE INDEX … USING gist` accelerate
+  those operators. `CREATE INDEX` accepts an operator-class name after a key. A file reopened
+  without a type it uses opens; statements that need the type fail `XX002`. Each core ships an
+  example extension implementing PostgreSQL's `inet` and `cidr` with `inet_ops`.
 - **The `time` type** ([time.md](spec/design/time.md)): a time of day in microseconds,
   `00:00:00` to `24:00:00`, with `time(p)`, the `TIME '…'` literal, `time − time`,
   `time ± interval`, `date + time`, casts to and from `text`, `timestamp`, `timestamptz` and

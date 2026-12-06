@@ -15,8 +15,8 @@
 > must stay). §2 is that argument; everything else follows from it.
 >
 > **Status: a framework + proposal — with the §5 dispatch foundation built, composite types (and
-> composite-as-key, §14 step 2) landed, the host-function injection seam (§14 step 3) shipped, and
-> host functions in persisted indexes (§14 step 4) landed.** Four pieces are real: (a) resolution
+> composite-as-key, §14 step 2) landed, the host-function injection seam (§14 step 3) shipped,
+> host functions in persisted indexes (§14 step 4) landed, and host types (steps 4c–7) landed.** Five pieces are real: (a) resolution
 > for the **built-in** named scalar functions and aggregates is data-driven over the generated catalog
 > tables (§5, all three cores, behaviour-preserving); (b) **composite (row) types have shipped** as a
 > landed feature ([composite.md](composite.md), `format_version` 9 — the *open type* pivot §3 rests
@@ -27,11 +27,12 @@
 > §14 step 4, `format_version` 31, all three cores): the registry entry carries a `component_id` +
 > `semantic_version`, the index catalog persists the resolved dependency, and reopen re-checks it
 > (read → skip / heap scan; write → refused). Registration is **registry-only, no SQL DDL** (Model B,
-> §7). **Everything else here remains a proposal**: the full `TypeExpr`
-> model (§3), host scalar types (§4.3),
-> the persisted host-type catalog (§6), host-code cost metering (§9), the host determinism ledger
-> (§10), the *general* graded missing-on-reopen verdict (§11, its index-only form landed with step 4),
-> and the host-extension conformance harness (§12). The doc defines
+> §7); (e) **host scalar types, casts, operators and GiST opclasses** (§4.2.2, §4.3, §6, §14
+> steps 4c–7, `format_version` 67, all three cores) as specified in [host-types.md](host-types.md),
+> with PostgreSQL's `inet`/`cidr` as the corpus-tested worked example. **Everything else here remains
+> a proposal**: the full `TypeExpr` model (§3), host comparators and GIN opclasses, host-code cost
+> metering (§9), the host determinism ledger (§10), and the *general* graded missing-on-reopen
+> verdict (§11) beyond indexes and host types. The doc defines
 > the target shape, ties it to the existing determinism/cost/conformance contracts, and records the
 > open forks (§13) for the maintainer. Its open steps are tracked in [TODO.md](../../TODO.md) (*Host extensions*).
 > When a section is ratified, make the downstream edits in §15 in the same change.
@@ -694,33 +695,22 @@ They feel like one decision; they are not. The seam ships with every built-in ar
 
 ## 6. On-disk + catalog representation
 
-Extensibility introduces what jed has not needed until now beyond composite: a **persisted host-type
-catalog** — the `pg_type` analog. Today the "type catalog" is the compiled-in
-[../types/scalars.toml](../types/scalars.toml), referenced on disk by a stable `u8` type code
-(0–25 are allocated as of `format_version` 67 — [../fileformat/format.md](../fileformat/format.md)
-*Stable type codes*; **25 is the next free**). Built-in types stay compiled-in and keep their codes.
-The additions:
+**Landed at `format_version` 67 ([host-types.md §8](host-types.md)).** A host scalar type takes
+the stable type code **25** ([../fileformat/format.md](../fileformat/format.md) *Stable type codes*;
+0–25 are allocated). This revision replaces the earlier plan of a persisted host-type catalog with a
+per-database `DatabaseTypeId`: each persisted *use* of a host type — a column, a composite field, an
+array element, a domain base — carries the type's identity inline after the code,
+`u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version`. There is no separate catalog
+entry, because there is nothing else to record: the body is opaque and decoding needs the
+registered input/output regardless. Type code 25 is a `bytea` for every other byte rule (value
+codec, leaf regions, large values, the key encoding).
 
-- **The extension `type_code` is the next free code — `25` today.** Earlier drafts named `14` and
-  then `21`; both have since been taken (`14` composite, `15` array, `16` date, `17` range,
-  `18`/`19` json/jsonb, `20` jsonpath (reserved), `21` enum, `22` domain, `23` bpchar, `24` time).
-  Take whichever code is free when host scalar types land. A column of a host scalar type
-  stores `type_code = 25` + a reference (a per-database `DatabaseTypeId`) into the persisted host-type
-  catalog. Composite columns keep `type_code = 14`; the persisted-catalog machinery composite already
-  established (`entry_kind`-tagged catalog entries; from v56 a group of the catalog tree's keys,
-  [../fileformat/format.md](../fileformat/format.md))
-  is the template.
-- **The persisted host-type catalog** records, per host/composite type: its **name**, a **kind**
-  (`composite` | `host-scalar`), the **component identity** (§7), and — for composites — the **ordered
-  field list** (`(field-name, type-ref)` pairs). This mirrors PG exactly (built-in and user types
-  coexist in one `pg_type`) and, when a host scalar type first lands, is the deepest structural
-  change — bump `format_version` to the next free version (currently 66, so **67** if nothing lands
-  first) and record it in
-  [../fileformat/format.md](../fileformat/format.md).
+- **Host-scalar on-disk body** = the canonical body the host's input produced, stored as a `bytea`.
+  Equality and order are the body bytes, so no host comparator is needed (host-types.md §1).
+  Decoding to text requires the registered output ⇒ **not self-describing**, gated by §11 (the
+  per-object reopen verdict, host-types.md §9).
 - **Composite on-disk body** = NULL-bitmap ‖ field bodies (value-codec, declaration order). Fully
   described by the persisted field list ⇒ **self-describing / portable** (§4.1) — *already true*.
-- **Host-scalar on-disk body** = a length-framed opaque blob (§4.3). The persisted entry records name
-  + component identity; decoding requires the registered codec ⇒ **not self-describing**, gated by §11.
 
 ---
 
@@ -1234,15 +1224,20 @@ cleanup, not a prerequisite. A suggested sequence:
    - **4b. Host functions in `DEFAULT` / `CHECK`** (§7.1) ✅ **landed (all three cores).** A `CHECK`
      persists a per-check dependency list (`format_version` 35) and refuses writes on mismatch; a
      `DEFAULT` persists nothing and resolves lazily. Generated columns are out of scope: jed has none.
-   - **4c. Host operators** (§4.2.2) — **decided, not built.** `register_operator` binds an existing
-     binary symbol to a registered host function; resolution tries the built-in operators first. No
-     format change: persisted expressions are token text and the dependency is the function's. It
-     needs no host types, so it can land before step 5, and step 7's opclasses depend on it.
-5. **Opaque host scalar *types*** (Storable/Equatable/Ordered) + **derived `array<host-type>`** (§3.1,
-   §4.3, `type_code 25`, the next free `format_version` — 67 while v66 is current) + the **graded reopen verdict**
-   (§11, extended from the step-4 index-only form to all object kinds).
-6. **Keyable** host scalar types (order-preserving encoder + the invariant harness, §3.2/§12).
-7. **Host GIN/GiST opclasses** (§8.2) behind the unified seam.
+   - **4c. Host operators** (§4.2.2) ✅ **landed (all three cores)** with step 5, as specified in
+     [host-types.md §6](host-types.md): `register_operator` binds an existing binary symbol to a
+     registered host function; resolution tries the built-in operators first. No format change.
+5. **Host scalar *types*** ✅ **landed (all three cores, `format_version` 67)** —
+   [host-types.md](host-types.md) is the contract. It collapses steps 5 and 6: a host value is its
+   canonical body, equal and ordered by its bytes, so every host type is Storable, Equatable,
+   Ordered and Keyable at once (type code 25, a `bytea` for every byte rule), with arrays,
+   composites and domains over it, registered casts, and the per-object reopen verdict (§11).
+6. **Keyable** host scalar types — subsumed by step 5 (bytes order). A host *comparator* for a type
+   whose order cannot be its bytes is a follow-on ([host-types.md §12](host-types.md)).
+7. **Host GiST opclasses** ✅ **landed (all three cores)** — [host-types.md §7](host-types.md):
+   leaf key, union and consistent over jed's own tree, with the opclass name accepted in
+   `CREATE INDEX`. The worked example is PostgreSQL's `inet`/`cidr` with `inet_ops`, shipped with each
+   core and exercised by the corpus (`# load-extension: inet`). Host GIN opclasses are a follow-on.
 8. **Non-default opclass SQL syntax** + richer migration/rebuild tooling.
 
 ---
@@ -1296,15 +1291,15 @@ When a section here is ratified, update **in the same change** (mirrors [determi
 | §3 | The `TypeExpr` model + the capability ladder + the closed container axis | **proposed** (composite arm is **landed**) |
 | §4.1 | Composite types (derived codec, G2 free, self-describing) | **landed as a type**; composite-**as-key** **landed** (§14 step 2, `composite-field-slots` [encoding.md §2.15](encoding.md); array-of-composite element the lone remaining `0A000`) |
 | §4.2 | Host scalar functions (registry, signature overloads, vectorized, cost, volatility) | **landed** (all 3 cores): registry + resolve + eval seam, exact-signature overloading, cost charged/gated, strict, wrong-type-caught, 42723 (§14 step 3); **plus** `component_id`/`semantic_version` + index-backing (§14 step 4); **plus** the batched column-in/column-out kernel ABI (§4.2.1), batched at the buffered projection, the streaming primary-key scan (projection + `WHERE`), and the streaming sort/spool emission. Non-strict, container args, cross-core *taint enforcement*, and batching at the remaining sites still deferred |
-| §4.2.2 | Host operators — overloads of existing binary symbols, bound to host functions | **decided** 2026-12-05 (§14 step 4c), not built |
-| §4.3 | Host scalar types (Storable→Indexed ladder, `type_code 25`, opaque) | **proposed** |
+| §4.2.2 | Host operators — overloads of existing binary symbols, bound to host functions | **landed** (all 3 cores, §14 step 4c; [host-types.md §6](host-types.md)) |
+| §4.3 | Host scalar types (Storable→Indexed ladder, `type_code 25`, opaque) | **landed** in the byte-order form of [host-types.md](host-types.md) (all 3 cores, `format_version` 67); a host comparator is a follow-on |
 | §5 | Dispatch — registry the many, inline the few (§5.1 splits the **seam** from the **dogfood**; function seam first) | **built** for built-in scalar functions + aggregates *and* the **host function injection seam** (§14 step 3, all 3 cores): a host kernel is reached by id through the frozen registry alongside the inlined built-in arms. Type-vtable depth (Fork A) + the type-method seam (step 5) **proposed** |
-| §6 | Persisted host-type catalog + on-disk representation (`type_code 25`, next free `format_version`) | **proposed** (the per-index host-dep list of step 4 landed at `format_version 31`) |
+| §6 | Persisted host-type catalog + on-disk representation (`type_code 25`) | **landed** at `format_version` 67 as an inline per-use identity (name, component, version — [host-types.md §8](host-types.md)), not a separate catalog |
 | §7 | Registration — **Model B (registry-only, no SQL DDL)**; lean `component_id` + `semantic_version` | **landed for functions** (§14 step 4, all 3 cores); §7.1 host functions in `DEFAULT`/`CHECK` **landed** (step 4b, all 3 cores, `format_version 35`); the full 5-field tuple + host-type catalog **proposed** |
-| §8 | The index connection — expression indexes (resolved-dependency persistence) + opclass registry | **§8.1 landed** (all 3 cores, `format_version 31`, §14 step 4); §8.2 opclass registry **proposed** |
+| §8 | The index connection — expression indexes (resolved-dependency persistence) + opclass registry | **§8.1 landed** (all 3 cores, `format_version 31`, §14 step 4); §8.2 **host GiST opclasses landed** (all 3 cores, [host-types.md §7](host-types.md)); host GIN opclasses **proposed** |
 | §9 | Cost — cooperative accounting + admission, **not** a sandbox | **proposed** (adopts [cost.md](cost.md) §6) |
 | §10 | Determinism ledger + containment for host code | **proposed** (extends [determinism.md](determinism.md)) |
-| §11 | Graded per-object missing-on-reopen verdict | **index-only form landed** (§14 step 4: a host-dep index is skipped for reads / refused for writes on a mismatch, `XX002`/`42883`); the *general* per-object manifest **proposed** (collation instance also **landed**) |
+| §11 | Graded per-object missing-on-reopen verdict | **landed for host types** ([host-types.md §9](host-types.md): per column/table `XX002`, index unused, integrity skip `missing_host_type`); **index-only form landed** (§14 step 4: a host-dep index is skipped for reads / refused for writes on a mismatch, `XX002`/`42883`); the *general* per-object manifest **proposed** (collation instance also **landed**) |
 | §12 | Conformance — host-authored corpus + byte fixtures + the compare/key invariant | **proposed** |
 | §13 | Open forks (type-vtable depth; cross-core stance; host container kinds; host opclasses) | **unresolved** — maintainer's call (F1/F5 recommendations given) |
-| §14 | Delivery order | **proposed** (steps 1–4 **landed**; step 5 next) |
+| §14 | Delivery order | **proposed** (steps 1–7 **landed**, 6 subsumed by 5; step 8 next) |

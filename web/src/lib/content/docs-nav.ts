@@ -27,7 +27,8 @@ export const DOCS_NAV: readonly DocSection[] = [
       { title: 'Authorization', href: '/docs/api/authorization/' },
       { title: 'Resource limits', href: '/docs/api/resource-limits/' },
       { title: 'Session variables', href: '/docs/api/session-variables/' },
-      { title: 'Host functions', href: '/docs/api/host-functions/' }
+      { title: 'Host functions', href: '/docs/api/host-functions/' },
+      { title: 'Host types', href: '/docs/api/host-types/' }
     ]
   },
   {
