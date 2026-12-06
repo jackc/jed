@@ -499,6 +499,34 @@ the wire (owner-only now); a cached-DEK SSH resume; budget-charged scratch count
 in the key block and meta slot with an optional pin at `open` (substitution is excluded like
 rollback, and a stale client learns its DEK is stale from the meta tag alone).
 
+### The 2026-12 public-key advisories
+
+Evaluated 2026-12-06: **no change to the suite or the format.** In early December 2026 the NSA
+advised an immediate transition to post-quantum cryptography, and secondhand reports tied it to an
+unpublished, apparently classical, cryptanalysis result against 256-bit elliptic curves (P-256, and
+by inference Curve25519). The advisory was read through commentary that quotes it, not directly,
+and no paper is public, so the details are unconfirmed.
+
+Those reports concern key establishment and signatures. jed has neither: suite `1` is AES-256
+(XAES-256-GCM pages, AES-256-GCM key wrap), HKDF-SHA-256 and Argon2id (§3, §5), and no core, the
+CLI, `web/` or `migrate/` uses an elliptic curve, RSA, TLS or a signature. None of the reports
+gives evidence against symmetric ciphers or hash functions, and 256-bit keys were already the
+quantum-conservative size, so a file captured today is not exposed to a later break of this kind.
+The `md5` / `sha*` SQL functions track PostgreSQL and protect nothing.
+
+What the reports do reach is outside the engine:
+
+- **`ssh://` databases** (§8, cli.md). Key exchange and host and user keys are the user's SSH
+  configuration; jed adds no options. The credential crosses that stream, so its confidentiality
+  is only as good as the SSH key exchange: a recorded session whose key exchange is later broken
+  yields the credential. Hosts that care use an OpenSSH with a hybrid post-quantum key exchange,
+  and the advice above — a credential of its own for a database reached over SSH — matters more.
+- **Anything that adds public-key cryptography later** (replication transport, signed backups or
+  releases) starts from the then-current guidance rather than a 256-bit curve alone, and is a new
+  dependency decision under CLAUDE.md §14.
+
+Reopen this if a published result implicates AES, SHA-2, HKDF or Argon2id.
+
 ## References
 
 - [XAES-256-GCM (C2SP)](https://github.com/C2SP/C2SP/blob/main/XAES-256-GCM.md), its
