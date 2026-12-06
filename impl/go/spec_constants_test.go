@@ -766,3 +766,19 @@ func TestLayoutClassesMatchSpec(t *testing.T) {
 		}
 	}
 }
+
+// TestLayoutVariableIsComplementOfFixed pins isSpillable as the exact complement of fixedValueWidth
+// for every scalar column (format.go): a bytes(n) class (uuid) is fixed, never spillable.
+func TestLayoutVariableIsComplementOfFixed(t *testing.T) {
+	t.Parallel()
+	for _, st := range allScalarTypes() {
+		ct := colType{Scalar: st}
+		_, fixed := fixedValueWidth(ct)
+		if st == scalarJsonPath {
+			continue // not storable as a column
+		}
+		if fixed == isSpillable(ct) {
+			t.Errorf("%s: fixed=%v spillable=%v", st.CanonicalName(), fixed, isSpillable(ct))
+		}
+	}
+}

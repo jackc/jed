@@ -233,6 +233,14 @@ import {
 } from "./types.ts";
 import { typeIsCollatable } from "./types.ts";
 import {
+  classBodyWidth,
+  classInteger,
+  classKeyWidth,
+  classString,
+  classVariable,
+  keyIsBodyFixed,
+} from "./layout.ts";
+import {
   type TypeRef,
   type Unfetched,
   type Value,
@@ -1424,10 +1432,11 @@ function isSpillable(ty: ColType): boolean {
   if (ty.kind === "range") return true;
   // A fixed-width decimal slot never leaves its leaf (format.md v51).
   if (ty.fixedDec !== undefined) return false;
-  const s = ty.scalar;
-  // json/jsonb are variable-length document bodies that ride the same overflow + LZ4 path as
-  // text/bytea when a record exceeds RECORD_MAX (spec/design/json.md §2/§4).
-  return isTextLike(s) || isBytea(s) || s === "decimal" || isJson(s) || isJsonb(s);
+  // A variable-width layout class (layout-classes.md §3): varbytes (text, bpchar, bytea, json — a
+  // host body is a bytea's), jsonb, and decimal unless the column has a fixed slot. json/jsonb are
+  // variable-length document bodies that ride the same overflow + LZ4 path as text/bytea when a
+  // record exceeds RECORD_MAX (spec/design/json.md §2/§4).
+  return classVariable(ty.scalar);
 }
 
 // pagePayload is the page payload capacity C = pageSize − PAGE_HEADER — the bytes a single page has
@@ -1601,41 +1610,19 @@ function recordMaxFor(capacity: number, k: number): number {
 export function fixedValueWidth(ty: ColType): number | null {
   if (ty.kind !== "scalar") return null; // composite / array / range are variable-width
   if (ty.fixedDec !== undefined) return ty.fixedDec.width;
-  switch (ty.scalar) {
-    case "i16":
-      return 2;
-    case "i32":
-      return 4;
-    case "i64":
-      return 8;
-    case "boolean":
-      return 1;
-    case "uuid":
-      return 16;
-    case "timestamp":
-    case "timestamptz":
-    case "time":
-      return 8;
-    case "date":
-      return 4;
-    case "interval":
-      return 16;
-    case "f64":
-      return 8;
-    case "f32":
-      return 4;
-    // jsonpath is not storable as a column (type code 20 is reserved — a value reaching the codec
-    // throws there); classed variable defensively.
-    default:
-      return null;
-  }
+  // Every type whose layout class has a constant body width (layout-classes.md §3); a varbytes,
+  // decimal (without a slot) or jsonb body is variable. A host column is a bytea's body.
+  const w = classBodyWidth(ty.scalar);
+  return w > 0 ? w : null;
 }
 
 // stringPayload reports whether a column's content payload P(v) is a resident value's string body
-// verbatim — text, bytea and json. A leaf stores such a column's inline values bare (tag 0x05 and the
-// bytes, format.md "Leaf node") and may store the column as a dictionary.
+// verbatim — a string layout class (varbytes: text, bpchar, bytea, json; a host body is a bytea's —
+// layout-classes.md §3). A leaf stores such a column's inline values bare (tag 0x05 and the bytes,
+// format.md "Leaf node") and may store the column as a dictionary; its resolved value size is its
+// stored payload length (large-values.md §16).
 export function stringPayload(ty: ColType): boolean {
-  return ty.kind === "scalar" && (isTextLike(ty.scalar) || isBytea(ty.scalar) || isJson(ty.scalar));
+  return ty.kind === "scalar" && classString(ty.scalar);
 }
 
 // isElided reports whether a table column has no leaf region: a leading primary-key member whose value
@@ -1645,24 +1632,12 @@ function isElided(ty: ColType): boolean {
 }
 
 // keyDerivable reports whether a column of type ty, as a primary-key member, has a fixed-width key
-// encoding that is byte for byte its value body: the integers, the date/time types, boolean and uuid.
-// Floats and interval are excluded: their keys canonicalize (−0, NaN payloads, interval normalization).
+// encoding that is byte for byte its value body: a class whose key IS its body at a constant width —
+// bool, int*, bytes(n) (layout-classes.md §3). Floats and interval are excluded: their keys
+// canonicalize (−0, NaN payloads, interval normalization).
 function keyDerivable(ty: ColType): boolean {
   if (ty.kind !== "scalar" || ty.fixedDec !== undefined) return false;
-  switch (ty.scalar) {
-    case "i16":
-    case "i32":
-    case "i64":
-    case "boolean":
-    case "uuid":
-    case "timestamp":
-    case "timestamptz":
-    case "date":
-    case "time":
-      return true;
-    default:
-      return false;
-  }
+  return keyIsBodyFixed(ty.scalar);
 }
 
 // markKeyColumns returns colTypes with keyAt set on the leading run of key-derivable primary-key
@@ -1693,10 +1668,11 @@ export function tableKeyLen(colTypes: ColType[], pk: number[]): number {
   let total = 0;
   for (const c of pk) {
     const ty = colTypes[c];
-    // A numeric(p,s) column's KEY is the variable-width decimal key, whatever its leaf slot.
-    if (ty === undefined || ty.kind !== "scalar" || ty.scalar === "decimal") return 0;
-    const w = fixedValueWidth(ty);
-    if (w === null) return 0;
+    // The class's constant KEY width (layout-classes.md §3) — interval's 16-byte span included; a
+    // numeric(p,s) column's key is the variable-width decimal key, whatever its leaf slot.
+    if (ty === undefined || ty.kind !== "scalar") return 0;
+    const w = classKeyWidth(ty.scalar);
+    if (w === 0) return 0;
     total += w;
   }
   return total > 0xffff ? 0 : total;
@@ -1709,34 +1685,22 @@ function forEligible(ty: ColType): boolean {
   if (ty.kind !== "scalar" || isElided(ty)) return false;
   // The 16-byte slot (format v61) is always a plain region.
   if (ty.fixedDec !== undefined) return ty.fixedDec.width !== 16;
-  switch (ty.scalar) {
-    case "i16":
-    case "i32":
-    case "i64":
-    case "timestamp":
-    case "timestamptz":
-    case "date":
-    case "time":
-      return true;
-    default:
-      return false;
-  }
+  // An integer class (layout-classes.md §3).
+  return classInteger(ty.scalar);
 }
 
 // arrElemWidth is the element width of a column a leaf may write as packed integer arrays (format.md
 // "Leaf node", kind 4) — i16[] / i32[] / i64[] — or 0.
 function arrElemWidth(ty: ColType): number {
   if (ty.kind !== "array" || ty.elem.kind !== "scalar" || ty.elem.fixedDec !== undefined) return 0;
-  switch (ty.elem.scalar) {
-    case "i16":
-      return 2;
-    case "i32":
-      return 4;
-    case "i64":
-      return 8;
-    default:
-      return 0;
-  }
+  return packedArrayElemWidth(ty.elem.scalar);
+}
+
+// packedArrayElemWidth is the element width of an array the packed element region (kind 4) serves, 0
+// for none: an integer class's body width (layout-classes.md §3), for the integer TYPES only — the
+// temporal types of those classes are §3's "Packed element region" widening row, a pin change.
+function packedArrayElemWidth(s: ScalarType): number {
+  return isInteger(s) ? classBodyWidth(s) : 0;
 }
 
 // forSlotValue is a base-plus-offsets column's present value as the signed integer its slot holds.

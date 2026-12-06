@@ -114,8 +114,8 @@ func (t scalarType) classString() bool {
 // classVariable reports a variable-width body (large values may overflow and compress). A decimal is
 // variable here; its column's fixed slot, when it has one, is the caller's to check.
 func (t scalarType) classVariable() bool {
-	row, ok := t.layout()
-	return ok && layoutClasses[row.class].bodyWidth <= 0
+	_, ok := t.layout()
+	return ok && t.classBodyWidth() == 0
 }
 
 // hasEquality reports a type with an equality at all (json and jsonpath have none).

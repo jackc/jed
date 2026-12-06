@@ -236,6 +236,7 @@ import {
 } from "./domain.ts";
 import { Meter, type QueryAccount, queryMemoryPeak, StateCharge } from "./cost.ts";
 import { HostBatch, HostRowWindow, ReadAhead, readAheadCap } from "./host_batch.ts";
+import { classKeyWidth, classNumeric, hasEquality, isClass, keyIsBodyFixed } from "./layout.ts";
 import { mergeHashJoinPlan, optimizeSelect } from "./optimize.ts";
 import {
   ctasColumns,
@@ -29445,19 +29446,6 @@ export class Engine {
     if (k === 0n || this.spillSink === null || this.session.workMem === 0) return true;
     const table = this.lkpTableScoped(plan.rels[0]!.db, plan.rels[0]!.tableName);
     if (table === undefined) return false;
-    const fixed = new Set<ScalarType>([
-      "i16",
-      "i32",
-      "i64",
-      "boolean",
-      "uuid",
-      "timestamp",
-      "timestamptz",
-      "f32",
-      "f64",
-      "date",
-      "time",
-    ]);
     let decimalBytes = 0;
     for (let i = 0; i < table.columns.length; i++) {
       if (!plan.relMasks[0]![i]) continue;
@@ -29470,7 +29458,10 @@ export class Engine {
           MEMORY_DECIMAL_GROUP * Math.ceil((col.decimal.precision + Math.max(0, -col.decimal.scale)) / 4);
         continue;
       }
-      if (!fixed.has(scalar!)) return false;
+      // A layout class with a constant key width (layout-classes.md §3), the interval class
+      // excepted — admitting it is §3's "Top-k heap admission" row, a pin change (it moves the
+      // statement's query-memory thresholds).
+      if (scalar === undefined || !isFixedWidth(scalar)) return false;
     }
     const rowBudget = 8 + 40 * table.columns.length + decimalBytes;
     return k <= BigInt(Math.floor(this.session.workMem / rowBudget));
@@ -34275,23 +34266,17 @@ const KEY_SLOT_COLLATED: KeySlot = { kind: "collated" };
 // keySlotForScalar is the slot form of a scalar key component of type ty; collated selects the
 // sort-key form of a non-C text key. null for a type with no key encoding.
 export function keySlotForScalar(ty: ScalarType, collated: boolean): KeySlot | null {
-  switch (ty) {
-    case "text":
-    case "bpchar":
-      return collated ? KEY_SLOT_COLLATED : KEY_SLOT_TERMINATED;
-    case "bytea":
-      return KEY_SLOT_TERMINATED;
-    case "decimal":
-      return KEY_SLOT_DECIMAL;
-    case "interval":
-      return { kind: "fixed", width: 16 };
-    case "json":
-    case "jsonb":
-    case "jsonpath":
-      return null;
-    default:
-      return { kind: "fixed", width: widthBytes(ty) };
+  // By layout class (layout-classes.md §3): a constant key width is an unframed fixed slot (the
+  // interval class's 16-byte span included); decimal has its own self-delimiting form; a varbytes
+  // type with an equality is terminated-escaped (a collatable one under a non-C collation takes its
+  // sort key). jsonb, and the varbytes types without an equality (json, jsonpath), have no B-tree key.
+  const w = classKeyWidth(ty);
+  if (w > 0) return { kind: "fixed", width: w };
+  if (isClass(ty, "decimal")) return KEY_SLOT_DECIMAL;
+  if (isClass(ty, "varbytes") && hasEquality(ty)) {
+    return collated && isTextLike(ty) ? KEY_SLOT_COLLATED : KEY_SLOT_TERMINATED;
   }
+  return null;
 }
 
 // keySlotForType is the slot form of a key element of catalog type ty (a column's type, or an
@@ -34892,18 +34877,9 @@ type CurrentColumnStatistics = {
 type StatisticsProbe = { key: Uint8Array; value: Value };
 
 // Whether a column type has the numeric distance statistics.md §6.2 interpolates over.
+// A numeric layout class: the integer classes and decimal (layout-classes.md §3).
 function statisticsInterpolates(ty: Type): boolean {
-  return (
-    ty.kind === "scalar" &&
-    (ty.scalar === "i16" ||
-      ty.scalar === "i32" ||
-      ty.scalar === "i64" ||
-      ty.scalar === "date" ||
-      ty.scalar === "time" ||
-      ty.scalar === "timestamp" ||
-      ty.scalar === "timestamptz" ||
-      ty.scalar === "decimal")
-  );
+  return ty.kind === "scalar" && classNumeric(ty.scalar);
 }
 
 function statisticsPosition(value: Value): bigint | null {
@@ -40432,27 +40408,21 @@ function gistExclusionOp(ty: Type, operator: string): ExclusionOp {
 }
 
 // isGistScalarType reports whether the scalar `=` GiST opclass admits this column type (gist.md §6):
-// the FIXED-WIDTH keyables — integers, boolean, uuid, date, timestamp, timestamptz — whose bound is
-// [min,max] over the order-preserving key encoding, compared as raw bytes (no decode, no collation).
-// ginElementAdmitted's scalars minus the floats, interval, and text, kept a separate predicate so the two
-// surfaces evolve independently.
+// a type with an equality whose layout class's key IS its body at a constant width (bool, int*,
+// bytes(n) — layout-classes.md §3), so the bound is [min,max] over the key bytes compared raw (no
+// decode, no collation). The float classes (a canonicalized key) are §3's GiST-`=` widening row.
 export function isGistScalarType(ty: Type): boolean {
-  return (
-    typeIsInteger(ty) ||
-    typeIsBoolean(ty) ||
-    typeIsUuid(ty) ||
-    typeIsTimestamp(ty) ||
-    typeIsTimestamptz(ty) ||
-    typeIsDate(ty) ||
-    typeIsTime(ty)
-  );
+  return ty.kind === "scalar" && hasEquality(ty.scalar) && keyIsBodyFixed(ty.scalar);
 }
 
 // isGistDeferredScalarType reports a keyable scalar the GiST scalar `=` opclass will eventually admit
-// but defers this slice (gist.md §6/§11): the VARIABLE-width / collation-sensitive keyables — text,
-// bytea, decimal, interval. A column of one of these is 0A000 ("not supported yet"), not 42704.
+// but defers this slice (gist.md §6/§11): a type with an equality of the varbytes, decimal or
+// interval class (text, bpchar, bytea, decimal, interval). A column of one is 0A000 ("not supported
+// yet"), not 42704.
 export function isGistDeferredScalarType(ty: Type): boolean {
-  return typeIsTextLike(ty) || typeIsBytea(ty) || typeIsDecimal(ty) || typeIsInterval(ty);
+  if (ty.kind !== "scalar" || !hasEquality(ty.scalar)) return false;
+  const s = ty.scalar;
+  return isClass(s, "varbytes") || isClass(s, "decimal") || isClass(s, "interval");
 }
 
 // ginEntries builds a GIN index's entry keys for one row (spec/design/gin.md §4): one entry per

@@ -29,7 +29,8 @@ import { collectTouched, type EvalEnv, hasCorrelatedSubquery, type RExpr } from 
 import { encodeValue, fixedValueWidth, resolveUnfetchedSelfSteps } from "./format.ts";
 import { colAt, colAtNow, type PNode, type Span, storedIndex, storedLeaf } from "./pmap.ts";
 import type { Row } from "./storage.ts";
-import { inRange, isBytea, isInteger, isText, widthBytes } from "./types.ts";
+import { classBodyWidth, isClass, usesClassEquality } from "./layout.ts";
+import { inRange, isBytea, isInteger, isText } from "./types.ts";
 import { isTrue, nullValue, type Value } from "./value.ts";
 import { Decimal, safeDigitCount } from "./decimal.ts";
 
@@ -701,7 +702,11 @@ function compileSpanAtom(
       if (t.kind !== "scalar") return null;
       const base = operatorCost(e.op) + k.charge;
       const negated = e.op === "ne";
-      if (isText(t.scalar) && k.value.kind === "text") {
+      // A varbytes type using its class's equality — byte identity (layout-classes.md §3): text and
+      // bytea (not bpchar, whose equality is custom; not json, which has none).
+      const bytesEq =
+        t.host === undefined && isClass(t.scalar, "varbytes") && usesClassEquality(t.scalar);
+      if (bytesEq && isText(t.scalar) && k.value.kind === "text") {
         const bytes = UTF8.encode(k.value.text);
         return {
           expr: e,
@@ -714,7 +719,7 @@ function compileSpanAtom(
           base,
         };
       }
-      if (t.host === undefined && isBytea(t.scalar) && k.value.kind === "bytea") {
+      if (bytesEq && k.value.kind === "bytea") {
         const bytes = k.value.bytes;
         return {
           expr: e,
@@ -762,9 +767,11 @@ function compileSpanAtom(
       if (t.kind !== "array" || t.elem.kind !== "scalar") return null;
       const es = t.elem.scalar;
       let elem: ElemCodec;
-      if (isText(es)) elem = { width: 0, text: true };
-      else if (isBytea(es)) elem = { width: 0, text: false };
-      else if (isInteger(es)) elem = { width: widthBytes(es), text: false };
+      // text and bytea elements (layout-classes.md §3): equal bodies ⇔ equal elements.
+      if (isClass(es, "varbytes") && usesClassEquality(es)) elem = { width: 0, text: isText(es) };
+      // The integer TYPES of an integer class; the temporal ones are §3's array-containment widening
+      // row, a pin change of its own.
+      else if (isInteger(es)) elem = { width: classBodyWidth(es), text: false };
       else return null;
       const k = constantOperand(colFirst ? e.args[1]! : e.args[0]!, env);
       if (k === null || k.value.kind !== "array") return null;

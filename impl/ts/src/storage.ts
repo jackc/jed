@@ -41,14 +41,9 @@ import {
   recordFootprint,
   recordScanUnits,
   spanScanUnits,
+  stringPayload,
 } from "./format.ts";
-import { isBytea, isInteger, isJson, isTextLike } from "./types.ts";
-
-// stringPayload reports whether a column's resolved value size is its stored payload length — a scalar
-// text, bytea, or json column (large-values.md §16; mirrors Go stringPayload).
-function stringPayload(ty: ColType): boolean {
-  return ty.kind === "scalar" && (isTextLike(ty.scalar) || isBytea(ty.scalar) || isJson(ty.scalar));
-}
+import { isInteger } from "./types.ts";
 
 // The reusable span scratch for laneScanUnits (single-threaded).
 const LANE_SPAN: Span = { buf: new Uint8Array(0), start: 0, end: 0 };
@@ -674,6 +669,8 @@ export class TableStore {
   // vectorized aggregate GROUP-BY-key gate (packed-leaf.md §11): a non-NULL integer's int64 bucket key
   // is a bijection of the value-canonical group key, so an int64 map yields the same buckets as the
   // scalar distinctRowKey map. A composite/array/range or non-integer scalar column returns false.
+  // The integer TYPES only, not every integer class: admitting date, time and the timestamps is
+  // layout-classes.md §3's "Integer GROUP BY lane" row, a change of its own.
   columnIsInteger(ord: number): boolean {
     const ct = this.colTypes[ord];
     return ct !== undefined && ct.kind === "scalar" && isInteger(ct.scalar);

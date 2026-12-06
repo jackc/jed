@@ -22,6 +22,8 @@ import { MAX_INT_DIGITS, MAX_PRECISION, MAX_SCALE } from "../src/decimal.ts";
 import { AGGREGATES, OPERATORS, SET_RETURNING } from "../src/operators.ts";
 import { rangeByName } from "../src/range.ts";
 import { COSTS } from "../src/costs.ts";
+import { classBodyWidth, classKeyWidth, isClass, scalarLayout } from "../src/layout.ts";
+import { RULE_CLASS, RULE_CUSTOM, RULE_NONE } from "../src/layout_gen.ts";
 import { readTomlTables, specPath } from "./tomlmini.ts";
 
 // Every scalar's default B-tree operator class (btree_opclass, spec/design/upsert.md §2) matches
@@ -408,5 +410,46 @@ test("isFixedWidth partitions the widthBytes domain", () => {
     "date",
   ] as const) {
     assert.equal(isFixedWidth(t), true, `${t} is fixed-width`);
+  }
+});
+
+// Every built-in scalar's layout row matches scalars.toml (spec/design/layout-classes.md §3): each
+// type has exactly one row, its class and rules are the spec's, and a type's encoding.width_bytes is
+// its class's constant body and key width — the widths the value codec, the leaf slot and the key
+// slot read from the class. Mirrors Go TestLayoutClassesMatchSpec.
+test("layout classes match spec/types/scalars.toml", () => {
+  const seen = new Set<ScalarType>();
+  for (const row of readTomlTables(specPath("types/scalars.toml"), "type")) {
+    const id = row.str("id");
+    const st = scalarTypeFromName(id);
+    assert.notEqual(st, undefined, `unknown type id ${id}`);
+    const t = st as ScalarType;
+    seen.add(t);
+    const lr = scalarLayout(t);
+    assert.ok(lr !== undefined && lr.id === id, `${id}: no layout row`);
+    const cls = lr.param !== 0 ? `${lr.class}(${lr.param})` : lr.class;
+    assert.equal(cls, row.str("class"), `${id}: class`);
+    const rule = (key: string): number => {
+      if (!row.has(key)) return RULE_CLASS;
+      const v = row.str(key);
+      if (v === "custom") return RULE_CUSTOM;
+      if (v === "none") return RULE_NONE;
+      throw new Error(`${id} ${key}: unknown rule ${v}`);
+    };
+    assert.equal(lr.equality, rule("equality"), `${id}: equality rule`);
+    assert.equal(lr.order, rule("order"), `${id}: order rule`);
+    assert.equal(lr.key, rule("key"), `${id}: key rule`);
+    if (row.has("encoding.width_bytes")) {
+      const w = row.num("encoding.width_bytes");
+      assert.equal(classBodyWidth(t), w, `${id}: class body width vs width_bytes`);
+      assert.equal(classKeyWidth(t), w, `${id}: class key width vs width_bytes`);
+    } else if (!isClass(t, "interval")) {
+      // interval's body is 16 bytes but scalars.toml gives it no width_bytes (its body is
+      // multi-field; encoding.md §2.10).
+      assert.equal(classBodyWidth(t), 0, `${id}: class body width but no width_bytes`);
+    }
+  }
+  for (const t of ALL_SCALAR_TYPES) {
+    assert.ok(seen.has(t), `${t}: in the core but not scalars.toml`);
   }
 });

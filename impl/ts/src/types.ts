@@ -7,6 +7,7 @@
 // exceeds JS's safe-integer range, so every integer flows through bigint — uniform,
 // exact at all widths).
 
+import { classPeelWidth } from "./layout.ts";
 import { RANGES } from "./ranges_gen.ts";
 import { type HostTypeEntry, placeholderEntry } from "./host_type.ts";
 
@@ -334,82 +335,30 @@ export function scalarTypeFromName(name: string): ScalarType | undefined {
   }
 }
 
-// widthBytes is the fixed storage width in bytes (the KEY-encoding width — the bare key body,
-// no presence tag — for the fixed-width keyable types: the three integers, the two i64
-// timestamps, uuid (16), and boolean (1 — the bool-byte key, spec/design/encoding.md §2.9)).
-// Used by the index tail-slot skip (each self-delimiting component is 0x01 NULL or 0x00 + this
-// many bytes). text/decimal/bytea/interval are variable-width / non-key and throw — they carry
-// their own length (spec/fileformat/format.md). uuid is the first non-integer fixed-width key
-// type; callers branch on isUuid before the integer decode path, since decodeInt would sign-flip
-// its bytes. (boolean's VALUE codec has its own 1-byte branch and never reaches here; this width
-// is the key path only.)
+// widthBytes is the fixed KEY-encoding width in bytes — the bare key body, no presence tag — of a
+// type whose layout class has a constant key width (layout-classes.md §3): bool 1, int16 2, int32 4,
+// int64 8 (the integers, date, time and the two timestamps), float32 4, float64 8, bytes(n) n (uuid
+// 16). It throws for a variable-width class — and for the INTERVAL class, whose 16-byte span key is
+// constant-width but which every consumer of this width (the index tail-slot skip, the table-key
+// peel, the foreign-key reverse tail, the adjacency merge of key intervals, the estimator's key
+// width, the streaming top-k) admits only by §3's pin change "Fixed-width table-key peel … adds
+// interval"; the index key slot and the leaf's fixed key take interval's width from classKeyWidth.
+// A float or bytes(n) body is not an integer: callers branch on the class before the integer decode
+// path, since decodeInt would sign-flip it. boolean's VALUE codec has its own 1-byte branch; this
+// width is the key path only.
 export function widthBytes(t: ScalarType): number {
-  switch (t) {
-    case "boolean":
-      return 1;
-    case "i16":
-      return 2;
-    case "i32":
-      return 4;
-    case "i64":
-    // The two timestamps are i64-microsecond instants — fixed-width 8-byte, reusing the
-    // i64 key/value codec (spec/design/timestamp.md §6).
-    case "timestamp":
-    case "timestamptz":
-    case "time":
-      return 8;
-    case "uuid":
-      return 16;
-    // The two IEEE binary floats are fixed-width like the integers: 4 bytes (binary32) and
-    // 8 bytes (binary64). They use the float value codec (DataView, big-endian) on disk and
-    // the float-order-preserving key encoding — both keyed on this width (spec/design/float.md
-    // §10). They are NOT routed through the integer key/value codec.
-    case "f32":
-      return 4;
-    case "f64":
-      return 8;
-    case "text":
-    case "bpchar":
-      throw new Error("text is variable-width; widthBytes is integer-only");
-    case "decimal":
-      throw new Error("decimal is variable-width; widthBytes is integer-only");
-    case "bytea":
-      throw new Error("bytea is variable-width; widthBytes is integer-only");
-    case "interval":
-      throw new Error(
-        "interval is not serialized through the integer codec; widthBytes is integer-only",
-      );
-    // A date is a fixed-width 4-byte i32 day count (reuses the i32 codec — it is a key this
-    // slice, like timestamp; spec/design/date.md).
-    case "date":
-      return 4;
-    // json/jsonb are variable-width / non-key (spec/design/json.md): they carry their own length
-    // (verbatim text / tagged-node body), like text/bytea, and throw here.
-    case "json":
-      throw new Error("json is variable-width; widthBytes is integer-only");
-    case "jsonb":
-      throw new Error("jsonb is variable-width; widthBytes is integer-only");
-    case "jsonpath":
-      throw new Error("jsonpath is non-storable; widthBytes is integer-only");
-  }
+  const w = classPeelWidth(t);
+  if (w === 0) throw new Error(`${t} has no fixed key width; widthBytes is fixed-width only`);
+  return w;
 }
 
-// isFixedWidth reports whether this scalar has a fixed KEY-encoding width — i.e. exactly the types
-// widthBytes returns a value for (rather than throwing), the complement of the variable-width
-// text/decimal/bytea/interval. These two MUST agree: any caller that skips a key component by
-// widthBytes (the index tail-slot skip, executor.ts) is sound only when this returns true, so the
-// index-bound pushdown gates on it (a variable-width tail column ⇒ no pushdown, full scan instead).
+// isFixedWidth reports whether this scalar has a fixed KEY-encoding width — exactly the types
+// widthBytes returns a value for (rather than throwing; interval excepted, as there). These two MUST
+// agree: any caller that skips a key component by widthBytes (the index tail-slot skip,
+// executor.ts) is sound only when this returns true, so the index-bound pushdown gates on it (a
+// variable-width tail column ⇒ no pushdown, full scan instead).
 export function isFixedWidth(t: ScalarType): boolean {
-  return (
-    t !== "text" &&
-    t !== "bpchar" &&
-    t !== "decimal" &&
-    t !== "bytea" &&
-    t !== "interval" &&
-    t !== "json" &&
-    t !== "jsonb" &&
-    t !== "jsonpath"
-  );
+  return classPeelWidth(t) > 0;
 }
 
 // minOf is the inclusive minimum value (integer-only).
