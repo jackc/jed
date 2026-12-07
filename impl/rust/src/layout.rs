@@ -6,7 +6,7 @@
 
 use crate::layout_gen::{
     LAYOUT_CLASSES, LayoutClass, LayoutClassInfo, RULE_CLASS, RULE_NONE, SCALAR_LAYOUTS,
-    ScalarLayoutRow, WIDTH_PARAM,
+    ScalarLayoutRow, WIDTH_PARAM, WIDTH_VARIABLE,
 };
 use crate::types::ScalarType;
 
@@ -179,11 +179,55 @@ impl ScalarType {
 /// The class a host type descriptor's class byte names, when a host may claim it
 /// (layout_classes.toml `code` and `host`; host-types.md §8).
 pub(crate) fn host_class_of_code(code: u8) -> Option<LayoutClass> {
-    LAYOUT_CLASSES
-        .iter()
-        .find(|c| c.host && c.code == code)
-        .map(|c| c.class)
+    HOST_CLASS_BY_CODE[code as usize]
 }
+
+/// [`host_class_of_code`] as a table indexed by the code, built once from [`LAYOUT_CLASSES`]: a host
+/// value's class is asked per value on hot paths, so the lookup is a load, not a search. The first
+/// class claiming a code wins, as a search in declaration order would find.
+const HOST_CLASS_BY_CODE: [Option<LayoutClass>; 256] = {
+    let mut table = [None; 256];
+    let mut i = 0;
+    while i < LAYOUT_CLASSES.len() {
+        let c = &LAYOUT_CLASSES[i];
+        if c.host && table[c.code as usize].is_none() {
+            table[c.code as usize] = Some(c.class);
+        }
+        i += 1;
+    }
+    table
+};
+
+/// The stored body width of a host column whose descriptor names class `code` with parameter
+/// `width` (host-types.md §8): a `bytes(n)` class's `n`, an integer class's constant width, `None`
+/// (variable) for every other class. A column's width is asked per stored value (a leaf's slot or
+/// span), so it is one load from a table built from [`LAYOUT_CLASSES`].
+pub(crate) fn host_fixed_width(code: u8, width: u8) -> Option<usize> {
+    match HOST_FIXED_WIDTH_BY_CODE[code as usize] {
+        WIDTH_PARAM => Some(width as usize),
+        WIDTH_VARIABLE => None,
+        w => Some(w as usize),
+    }
+}
+
+/// [`host_fixed_width`]'s table: per code, its class's (the [`HOST_CLASS_BY_CODE`] one)
+/// [`WIDTH_PARAM`] for `bytes(n)`, its body width for an integer class, else [`WIDTH_VARIABLE`].
+const HOST_FIXED_WIDTH_BY_CODE: [i32; 256] = {
+    let mut table = [WIDTH_VARIABLE; 256];
+    let mut code = 0;
+    while code < 256 {
+        if let Some(class) = HOST_CLASS_BY_CODE[code] {
+            let info = &LAYOUT_CLASSES[class as usize];
+            if matches!(class, LayoutClass::Bytes) {
+                table[code] = WIDTH_PARAM;
+            } else if info.integer {
+                table[code] = info.body_width;
+            }
+        }
+        code += 1;
+    }
+    table
+};
 
 /// A class's properties.
 pub(crate) fn class_info(c: LayoutClass) -> &'static LayoutClassInfo {

@@ -1786,11 +1786,7 @@ pub(crate) fn fixed_value_width(ty: &ColType) -> Option<usize> {
         ColType::FixedDecimal { width, .. } => Some(*width as usize),
         // A host column is the built-in type of its class (host-types.md §8): an integer class's
         // width, a `bytes(n)` class's `n`; a varbytes body is variable.
-        ColType::Host(e) => match e.bytes_width() {
-            Some(n) => Some(n),
-            None if e.is_int() => Some(e.carrier().class_body_width()),
-            None => None,
-        },
+        ColType::Host(e) => e.layout.fixed_width(),
         // An enum is a variable-length (kind 0) column (format.md v57).
         ColType::Composite { .. } | ColType::Array(_) | ColType::Range(_) | ColType::Enum(_) => {
             None

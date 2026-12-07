@@ -933,6 +933,12 @@ impl HostLayout {
         (self.class() == LayoutClass::Bytes).then_some(self.width as usize)
     }
 
+    /// The stored body's constant width: a `bytes(n)` class's `n`, an integer class's width; `None`
+    /// for a variable-width class (varbytes). A table load: it is asked per stored value.
+    pub(crate) fn fixed_width(&self) -> Option<usize> {
+        crate::layout::host_fixed_width(self.code, self.width)
+    }
+
     /// The built-in scalar whose byte rules the class takes ([`HostTypeEntry::carrier`]).
     pub(crate) fn carrier(&self) -> ScalarType {
         match self.class() {

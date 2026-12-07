@@ -2508,6 +2508,31 @@ were the six Go lanes from +11% to +46% (`decimal_group_by`, `distinct_on_pk_lim
 `decimal_group_by_ordered` (−2.7%) and `uuid_pk_lookup` (−6.8%, a sub-microsecond lane). Step 6b
 adds no lanes, because the host aggregates are not on a built-in path.
 
+### `bytea` as a preloaded type (layout-classes.md §13.7)
+
+Seven lanes cover `bytea` on the preloaded-type path, over 100k-row `scratch` tables with 16-byte
+md5-spread keys: `bytea_pk_lookup`, `bytea_range_scan`, `bytea_order_by_limit`, `bytea_group_by`
+and `bytea_hash_join` mirror the `uuid_*` lanes; `bytea_functions` runs `||`, `length`, `substr`
+and `get_byte`; and `bytea_text_roundtrip` runs the hex output and input (`b::text::bytea = b`).
+`varscan_bytea_eq` and `gin_bytea_contains` cover the stored-bytes predicate and GIN.
+
+The 51 lanes and the seven new ones ran twice, alternating base (`5c1ab7a68`, step 6b) and after
+(`be485e865`), over the same v70 datasets; every checksum agrees. Geomean of the per-lane minimum:
+Go −1.64%, Rust −0.38%, TS −0.11%. The lanes over 5% were re-run three times alternating, pinned to
+one core. Three gaps were real and are fixed in the same step:
+
+- Rust `varscan_bytea_eq`, +9.2% (2.03 → 2.22 ms). The width of a host column's stored value was
+  computed per value by searching the class table twice; it is now a table load. After: +0.1%.
+- Rust `bytea_text_roundtrip`, +4.2%, the same cause. After: −0.8%.
+- Go `bytea_text_roundtrip`, +3.1%: the new `byteaout` wrote the hex one byte at a time. After:
+  +0.7%, within Go's noise.
+
+Go `bytea_order_by_limit` was +5–10% in the Go-only check before the ports, because the sort
+comparator called a non-inlined host compare; the comparator now compares a preloaded body inline
+(about +1%). The other re-runs (Go `grouped_pushdown_pk_residual`, `text_union`,
+`setop_pushdown_pk`, `point_lookup_pk`) were within ±2%, and `uuid_pk_lookup` is a sub-microsecond
+lane whose spread is larger than its gap.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)

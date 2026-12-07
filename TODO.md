@@ -613,7 +613,15 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     sites, host aggregates in the columnar aggregate lane, ordered-set and hypothetical-set host
     aggregates; the many hand-written built-in name classifiers per core (`isSetReturningName`,
     `jsonImageClassify`, …) could read `hand_resolved_functions` too.
-  - [ ] Step 7 — further built-in types through the registry, each benchmark-gated. _(size: XL)_
+  - [ ] Step 7 — further built-in types through the registry, each benchmark-gated (§13.7).
+    _(size: XL)_
+    - [x] 7a `bytea` (no format change; all three cores). Follow-ons: a `CASE` with its `uuid` arm
+      before a `bytea` arm reads the literal as `uuid` first (`22P02`; PG `42846`), as for enums;
+      a standalone `ARRAY['\x01'::bytea, '\xff']` (and the `uuid` form) is `42804` where PG
+      adapts the literal; Go's "a built-in operator already accepts" registration check never
+      fires (`42723`), Rust and TS refuse.
+    - [ ] the integers and temporal types; floats; `text`/`varchar`/`bpchar`; `decimal` and
+      `interval`; `json` and `jsonb`.
   - [ ] SIMD column kernels — per-core, any time after step 1; the route per core is an open
     decision (its §14 item 4).
 

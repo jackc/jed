@@ -603,15 +603,21 @@ func renderUUID(b []byte) string {
 }
 
 // renderByteaString is byteaout (types.md §13): `\x` and the body's lowercase hex, rendered from the
-// body as held.
+// body as held. The hex is built a stack chunk at a time and written whole: one allocation (the
+// result), and no per-byte Builder call on this per-row path.
 func renderByteaString(b string) string {
 	const hexd = "0123456789abcdef"
 	var sb strings.Builder
 	sb.Grow(2 + 2*len(b))
 	sb.WriteString(`\x`)
-	for i := 0; i < len(b); i++ {
-		sb.WriteByte(hexd[b[i]>>4])
-		sb.WriteByte(hexd[b[i]&0x0f])
+	var chunk [128]byte
+	for len(b) > 0 {
+		n := min(len(b), len(chunk)/2)
+		for i := 0; i < n; i++ {
+			chunk[2*i], chunk[2*i+1] = hexd[b[i]>>4], hexd[b[i]&0x0f]
+		}
+		sb.Write(chunk[:2*n])
+		b = b[n:]
 	}
 	return sb.String()
 }
