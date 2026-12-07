@@ -2442,6 +2442,18 @@ were run-to-run noise (Go `decimal_sum_scan`, +79% in both full rounds, was +0.0
 One small gap is real: Rust `uuid_range_scan` is +3.8% (320 → 333 µs, every run), recorded as a
 follow-up in TODO.md; it is within the step's performance bar.
 
+### Custom keys and non-comparable host types (layout-classes.md §13.3)
+
+Step 4 adds one branch to a host value's compare, equality, hash, row key and B-tree key: the
+entry's kind, behind uuid's own fast path. A reduced run of 51 lanes (every `uuid`, host-function,
+`GROUP BY`, `DISTINCT`, `ORDER BY`, aggregate, window, set-operation, hash-join, text and bytea lane)
+ran twice, alternating base (`fb58a3fa0`, step 3) and after (`7836acf06`), each over datasets of
+its own format version. Geomean of the per-lane minimum: Go −0.65%, Rust +0.68%, TS −0.25%. The
+text grouping lanes, +8% to +14% in Go and TS across the two rounds, were re-run three times
+alternating: TS `text_group_by` −3.6%, `text_distinct` −1.8%, Go within ±2%. The other Go
+outliers move in both directions by 20–50% from one run to the next, so they are noise. No lane
+showed a regression that held across runs.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
