@@ -2131,6 +2131,11 @@ pub(crate) fn resolve_aggregate(
         let desc = lookup_aggregate_overload(name, &t).ok_or_else(|| no_agg_overload(name))?;
         check_polymorphic_agg_operand(desc, &t)?;
         let (plan, result) = aggregate_plan(name, desc.result, &t);
+        // MIN/MAX need an order: a non-comparable type has none (json, jsonpath, a host type
+        // registered not comparable — layout-classes.md §13.3), PostgreSQL's missing overload.
+        if matches!(plan, AggPlan::Min | AggPlan::Max) && !t.equatable() {
+            return Err(no_agg_overload(name));
+        }
         if distinct {
             reject_json_distinct(&t)?;
         }
@@ -2210,10 +2215,13 @@ pub(crate) fn resolve_aggregate(
 /// equality opclass — json.md §5): a DISTINCT aggregate over a json argument is 42883, the same
 /// rule `SELECT DISTINCT` applies to a json output column.
 pub(crate) fn reject_json_distinct(t: &ResolvedType) -> Result<()> {
-    if matches!(t, ResolvedType::Json) {
+    if !t.equatable() {
         return Err(EngineError::new(
             SqlState::UndefinedFunction,
-            "could not identify an equality operator for type json",
+            format!(
+                "could not identify an equality operator for type {}",
+                t.type_name()
+            ),
         )
         .no_hint());
     }
@@ -2316,10 +2324,13 @@ pub(crate) fn resolve_agg_order(
             ));
         }
         let (knode, ktype, sort) = resolve_agg_sort_key(scope, key, params)?;
-        if matches!(ktype, ResolvedType::Json) {
+        if !ktype.equatable() {
             return Err(EngineError::new(
                 SqlState::UndefinedFunction,
-                "could not identify an ordering operator for type json",
+                format!(
+                    "could not identify an ordering operator for type {}",
+                    ktype.type_name()
+                ),
             )
             .hinted(error_hint::NO_ORDERING_OPERATOR));
         }
@@ -3123,6 +3134,10 @@ pub(crate) fn resolve_window_call(
                 lookup_aggregate_overload(&lname, &t).ok_or_else(|| no_agg_overload(&lname))?;
             check_polymorphic_agg_operand(desc, &t)?;
             let (plan, result) = aggregate_plan(&lname, desc.result, &t);
+            // MIN/MAX over a non-comparable type, as in the plain aggregate (layout-classes.md §13.3).
+            if matches!(plan, AggPlan::Min | AggPlan::Max) && !t.equatable() {
+                return Err(no_agg_overload(&lname));
+            }
             wargs.push(r); // the aggregate operand → args[0]
             if matches!(plan, AggPlan::JsonAgg { .. }) {
                 agg_json_tys = vec![t];
@@ -3273,6 +3288,19 @@ pub(crate) fn resolve_window_def(
     let mut partition = Vec::with_capacity(wd.partition.len());
     for key in &wd.partition {
         let (rexpr, ty) = resolve(scope, key, None, key_ctx, params)?;
+        // A non-comparable key (json, a host type registered not comparable) has no equality to
+        // partition by (layout-classes.md §13.3; PostgreSQL's 42883).
+        if !ty.equatable() {
+            return Err(EngineError::new(
+                SqlState::UndefinedFunction,
+                format!(
+                    "could not identify an equality operator for type {}",
+                    ty.type_name()
+                ),
+            )
+            .no_hint()
+            .with_position(key.location().0));
+        }
         // Partitioning groups by byte equality, but an indeterminate key is still 42P21
         // (spec/design/collation.md §1 "A sort or grouping target").
         if ty.collatable() {
@@ -3286,6 +3314,17 @@ pub(crate) fn resolve_window_def(
     let mut order_types: Vec<Type> = Vec::with_capacity(wd.order.len());
     for key in &wd.order {
         let (rexpr, ty) = resolve(scope, &key.expr, None, key_ctx, params)?;
+        if !ty.equatable() {
+            return Err(EngineError::new(
+                SqlState::UndefinedFunction,
+                format!(
+                    "could not identify an ordering operator for type {}",
+                    ty.type_name()
+                ),
+            )
+            .hinted(error_hint::NO_ORDERING_OPERATOR)
+            .with_position(key.expr.location().0));
+        }
         // The sort-key collation. An explicit trailing `COLLATE` (rare — `parse_expr` usually absorbs
         // a `COLLATE` into the key expression) must be on a text key (42804); otherwise the collation
         // is DERIVED from the key expression (collation.md §1) — a `COLLATE` inside it is explicit, a

@@ -478,7 +478,8 @@ fn compile_atom<'a>(
             // execution).
             match &col_types[col] {
                 ColType::Scalar(s) if class_eq(s) => {}
-                ColType::Host(t) if t.class() == LayoutClass::Varbytes => {}
+                // A custom-key type's bytes are not its equality (host-types.md §2.3).
+                ColType::Host(t) if t.class() == LayoutClass::Varbytes && !t.custom_key() => {}
                 _ => return None,
             }
             let (k, charge) = constant_operand(other, env)?;
@@ -493,7 +494,9 @@ fn compile_atom<'a>(
                 }
                 // A host body is stored as a bytea's and its equality is byte identity
                 // (packed-leaf.md Track A4): the atom compares the body with the constant's body.
-                (ColType::Host(t), Value::Host(h)) if *t == h.ty && h.is_varbytes() => {
+                (ColType::Host(t), Value::Host(h))
+                    if *t == h.ty && h.is_varbytes() && !t.custom_key() =>
+                {
                     let b = h.body().to_vec();
                     let w = b.len();
                     (false, b, w)

@@ -1144,10 +1144,14 @@ impl Engine {
                             GroupKeyResolved::Column(idx) => {
                                 // `json` has no equality operator (PG ships no hash/btree opclass —
                                 // spec/design/json.md §5), so GROUP BY a json column is 42883. jsonb groups.
-                                if scope.column_at(idx).ty.is_json() {
+                                let ct = &scope.column_at(idx).ty;
+                                if !ct.equatable() {
                                     return Err(EngineError::new(
                                         SqlState::UndefinedFunction,
-                                        "could not identify an equality operator for type json",
+                                        format!(
+                                            "could not identify an equality operator for type {}",
+                                            ct.canonical_name()
+                                        ),
                                     )
                                     .no_hint()
                                     .with_position(key.location().0));
@@ -1166,10 +1170,13 @@ impl Engine {
                                         &scope, &canon,
                                     )?)?;
                                 }
-                                if matches!(ty, ResolvedType::Json) {
+                                if !ty.equatable() {
                                     return Err(EngineError::new(
                                         SqlState::UndefinedFunction,
-                                        "could not identify an equality operator for type json",
+                                        format!(
+                                            "could not identify an equality operator for type {}",
+                                            ty.type_name()
+                                        ),
                                     )
                                     .no_hint()
                                     .with_position(key.location().0));
@@ -1429,11 +1436,13 @@ impl Engine {
             // DISTINCT is 42883. jsonb IS distinguishable (its btree equality, §5).
             if sel.distinct
                 && sel.distinct_on.is_empty()
-                && let Some(i) = column_types
-                    .iter()
-                    .position(|t| matches!(t, ResolvedType::Json))
+                && let Some(i) = column_types.iter().position(|t| !t.equatable())
             {
-                return Err(distinct_json_error(&sel.items, i));
+                return Err(distinct_json_error(
+                    &sel.items,
+                    i,
+                    &column_types[i].type_name(),
+                ));
             }
             // Each DISTINCT output column is a grouping target: an indeterminate one is 42P21
             // (spec/design/collation.md §1 "A sort or grouping target").
@@ -1636,12 +1645,10 @@ impl Engine {
                             // general-expression key. PostgreSQL accepts it (a degenerate constant leading key).
                             // A column of a view being written through is its column or select item (views.md
                             // §15.2), also an outer value here.
-                            if scope.column_of(r).ty.is_json() {
-                                return Err(EngineError::new(
-                                    SqlState::UndefinedFunction,
-                                    "could not identify an ordering operator for type json",
-                                )
-                                .hinted(error_hint::NO_ORDERING_OPERATOR));
+                            if !scope.column_of(r).ty.equatable() {
+                                return Err(order_operator_error(
+                                    &scope.column_of(r).ty.canonical_name(),
+                                ));
                             }
                             let coll = match &key.collation {
                                 Some(name) => {
@@ -1690,12 +1697,10 @@ impl Engine {
                             };
                             // `json` has no ordering operator (PG ships no btree opclass — json.md §5): ORDER BY
                             // a json column is 42883. jsonb IS orderable (its btree total order, §5).
-                            if scope.column_of(r).ty.is_json() {
-                                return Err(EngineError::new(
-                                    SqlState::UndefinedFunction,
-                                    "could not identify an ordering operator for type json",
-                                )
-                                .hinted(error_hint::NO_ORDERING_OPERATOR));
+                            if !scope.column_of(r).ty.equatable() {
+                                return Err(order_operator_error(
+                                    &scope.column_of(r).ty.canonical_name(),
+                                ));
                             }
                             // The sort key's collation (collation.md §1/§7). An explicit `COLLATE` must be on a
                             // text / text[] column (42804) and name a loaded collation ("C" → byte order, else 42704);
@@ -1829,12 +1834,8 @@ impl Engine {
                             // when `materialize_order_exprs` runs (the same env that binds the rest of this
                             // subquery). PostgreSQL accepts it; it is a degenerate (constant) leading key.
                             // A non-orderable result type — `json` (no btree opclass) — is 42883; `jsonb` orders.
-                            if matches!(ty, ResolvedType::Json) {
-                                return Err(EngineError::new(
-                                    SqlState::UndefinedFunction,
-                                    "could not identify an ordering operator for type json",
-                                )
-                                .hinted(error_hint::NO_ORDERING_OPERATOR));
+                            if !ty.equatable() {
+                                return Err(order_operator_error(&ty.type_name()));
                             }
                             // The collation of an expression key (collation.md §1): an explicit trailing
                             // `COLLATE` (rare — `parse_expr` usually absorbs one into the key) must be on a text
@@ -1871,13 +1872,14 @@ impl Engine {
                 .map_err(|e| {
                     // An appended DISTINCT ON key has no ORDER BY spelling: PostgreSQL reports its
                     // missing operator as the grouping's equality operator (grammar.md §11.1).
+                    const ORDERING: &str = "could not identify an ordering operator for type ";
                     if key_index >= written_order_len
                         && e.state == SqlState::UndefinedFunction
-                        && e.message == "could not identify an ordering operator for type json"
+                        && let Some(name) = e.message.strip_prefix(ORDERING)
                     {
                         EngineError::new(
                             SqlState::UndefinedFunction,
-                            "could not identify an equality operator for type json",
+                            format!("could not identify an equality operator for type {name}"),
                         )
                         .no_hint()
                         .with_position(key.location().0)
@@ -2803,12 +2805,12 @@ fn locate_srf_error(e: EngineError, tref: &TableRef) -> EngineError {
     }
 }
 
-/// SELECT DISTINCT over a `json` output column `i` (42883), reported at that select item when the
+/// SELECT DISTINCT over a non-equatable (`json`, …) output column `i` (42883), reported at that select item when the
 /// list has no `*` expansion to shift the columns (spec/design/error-fields.md §10.2). Cold and out of
 /// line, so the planner's frame stays within the stack budget (cost.md §7.1).
 #[cold]
 #[inline(never)]
-fn distinct_json_error(items: &SelectItems, i: usize) -> EngineError {
+fn distinct_json_error(items: &SelectItems, i: usize, type_name: &str) -> EngineError {
     let at = match items {
         SelectItems::Items(items)
             if !items.iter().any(|it| {
@@ -2821,10 +2823,22 @@ fn distinct_json_error(items: &SelectItems, i: usize) -> EngineError {
     };
     EngineError::new(
         SqlState::UndefinedFunction,
-        "could not identify an equality operator for type json",
+        format!("could not identify an equality operator for type {type_name}"),
     )
     .no_hint()
     .with_position(at.0)
+}
+
+/// A sort key of a type with no ordering operator (json, jsonpath, a host type registered not
+/// comparable — layout-classes.md §13.3): 42883, positioned by [`at_order_key`].
+#[cold]
+#[inline(never)]
+fn order_operator_error(type_name: &str) -> EngineError {
+    EngineError::new(
+        SqlState::UndefinedFunction,
+        format!("could not identify an ordering operator for type {type_name}"),
+    )
+    .hinted(error_hint::NO_ORDERING_OPERATOR)
 }
 
 /// An ORDER BY key's missing ordering operator (42883), reported where the key was written

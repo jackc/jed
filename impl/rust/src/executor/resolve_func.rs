@@ -5666,6 +5666,37 @@ fn re_resolve_node(
     }
 }
 
+/// Resolve a bare `ARRAY[…]` constructor beside an operand of host type `e`, given its
+/// [`resolve_first`] result: each bare string literal element is read by the type's input, every
+/// other element keeps its resolution alone, and the elements unify as in any constructor
+/// (array-functions.md §11.5 item 15).
+pub(crate) fn host_array_ctor(
+    array: &Expr,
+    e: &crate::host_type::HostEntry,
+    first: FirstPass,
+) -> Result<(RExpr, ResolvedType)> {
+    let FirstPass { node, ty, shape } = first;
+    match (array, shape, node) {
+        (Expr::Array(items, _), Shape::Array(shapes), RExpr::Array { elems, .. })
+            if !items.is_empty() =>
+        {
+            let mut nodes = Vec::with_capacity(items.len());
+            let mut elem_types = Vec::with_capacity(items.len());
+            for ((it, node), (ty, _)) in items.iter().zip(elems).zip(shapes) {
+                if matches!(it, Expr::Literal(Literal::Text(_), _)) {
+                    nodes.push(super::host_resolve::host_literal_const(e, it)?);
+                    elem_types.push(ResolvedType::Host(e.clone()));
+                } else {
+                    nodes.push(node);
+                    elem_types.push(ty);
+                }
+            }
+            array_ctor_node(items, nodes, &elem_types)
+        }
+        (_, _, node) => Ok((node, ty)),
+    }
+}
+
 /// Build an `ARRAY[…]` constructor from its resolved items (spec/design/array.md §1). The item types
 /// unify; items that are themselves arrays make a **nested** (multidim-stacking) constructor whose
 /// result is the SAME array type (dimension-agnostic, spec/design/array.md §2/§4), otherwise it is a

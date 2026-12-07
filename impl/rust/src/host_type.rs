@@ -3,7 +3,9 @@
 //! A host type is a name, a layout class (host-types.md §2.1) and a text input and output. A value of
 //! class `varbytes` or `bytes(n)` is a CANONICAL BODY — the byte string the input produces — and one
 //! of class `int16`/`int32`/`int64` an integer; equality and order are the class's (host-types.md
-//! §1), so the engine never calls host code to compare, hash or key a value. On disk a value takes
+//! §1), so the engine never calls host code to compare, hash or key a value — unless a `varbytes`
+//! type registers a custom key (§2.3), whose bytes then order, equate and key it, or registers as
+//! not comparable, so it has no equality or order at all. On disk a value takes
 //! every byte rule of the built-in type of its class (§8); only the type descriptor (code 25) is
 //! new. A host value carries its registered type, so it renders itself through the type's output.
 
@@ -30,6 +32,10 @@ pub type HostIntInput = Arc<dyn Fn(&str) -> Result<i64> + Send + Sync>;
 
 /// An integer-class host type's text output: its value → text. Must be a pure function of the value.
 pub type HostIntOutput = Arc<dyn Fn(i64) -> String + Send + Sync>;
+
+/// A host type's custom key (spec/design/host-types.md §2.3): a total function of a value's body
+/// whose bytes order and equate the type's values. It cannot fail.
+pub type HostTypeKey = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
 
 /// The layout class of an integer host type: the width its values are stored in
 /// (spec/design/host-types.md §2.1).
@@ -60,7 +66,8 @@ pub type HostGistConsistent = Arc<dyn Fn(&[u8], &str, &Value) -> bool + Send + S
 ///
 /// A host type's values are byte strings (bodies) its input produces. Two values are equal when their
 /// bodies are equal, and they sort by their bodies' bytes, so design the body to sort the way the type
-/// should. The database records the type's name, component identity and version wherever it stores
+/// should — or give a `varbytes` type a custom key ([`HostType::with_key`]) to compare by, or make it
+/// [`not_comparable`](HostType::not_comparable). The database records the type's name, component identity and version wherever it stores
 /// the type; a database whose recorded identity no longer matches the registered type treats the type
 /// as unavailable (SQLSTATE `XX002` for statements that touch it).
 #[derive(Clone)]
@@ -79,6 +86,11 @@ pub struct HostType {
     /// The input and output of an integer class.
     pub(crate) int_input: Option<HostIntInput>,
     pub(crate) int_output: Option<HostIntOutput>,
+    /// A custom key ([`HostType::with_key`]) and a non-comparable type
+    /// ([`HostType::not_comparable`]), host-types.md §2.3; registration rejects both together or
+    /// either off `varbytes`.
+    pub(crate) key: Option<HostTypeKey>,
+    pub(crate) not_comparable: bool,
 }
 
 impl HostType {
@@ -102,6 +114,8 @@ impl HostType {
             output: Some(Arc::new(output)),
             int_input: None,
             int_output: None,
+            key: None,
+            not_comparable: false,
         }
     }
 
@@ -146,6 +160,8 @@ impl HostType {
             output: None,
             int_input: Some(Arc::new(input)),
             int_output: Some(Arc::new(output)),
+            key: None,
+            not_comparable: false,
         }
     }
 
@@ -153,6 +169,23 @@ impl HostType {
     /// byte order would make stored values or index entries wrong.
     pub fn with_version(mut self, v: u32) -> Self {
         self.version = v;
+        self
+    }
+
+    /// Make the type compare by a custom key instead of its body (spec/design/host-types.md §2.3):
+    /// two values are equal iff their keys are equal, and one sorts before another iff its key is
+    /// bytewise smaller. The key must be a total, pure function of the body. A `varbytes` type
+    /// only.
+    pub fn with_key(mut self, key: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static) -> Self {
+        self.key = Some(Arc::new(key));
+        self
+    }
+
+    /// Make the type have no equality or order, as `json` has none (spec/design/host-types.md
+    /// §2.3): comparisons, `DISTINCT`, `GROUP BY`, `ORDER BY` and keys over it are errors. A
+    /// `varbytes` type only.
+    pub fn not_comparable(mut self) -> Self {
+        self.not_comparable = true;
         self
     }
 
@@ -208,6 +241,8 @@ impl std::fmt::Debug for HostType {
             .field("component_id", &self.component_id)
             .field("version", &self.version)
             .field("class", &self.class)
+            .field("custom_key", &self.key.is_some())
+            .field("not_comparable", &self.not_comparable)
             .finish_non_exhaustive()
     }
 }
@@ -294,6 +329,9 @@ pub struct HostTypeEntry {
     pub(crate) int_input: Option<HostIntInput>,
     pub(crate) int_output: Option<HostIntOutput>,
     pub(crate) gist: Option<Arc<HostGistEntry>>,
+    /// A registered custom-key type's key (host-types.md §2.3); `None` for every other type and for
+    /// a placeholder, which never compares (its kind is in `layout`).
+    pub(crate) key: Option<HostTypeKey>,
     /// The reason the type cannot be used (`None` for a registered type).
     pub(crate) unavailable: Option<String>,
     /// A preloaded type's stable type code (host-types.md §2.2: `uuid` = 8); 0 for a
@@ -321,6 +359,7 @@ impl HostTypeEntry {
             int_input: None,
             int_output: None,
             gist: None,
+            key: None,
             unavailable: Some(reason.into()),
             type_code: 0,
             spill_id: OnceLock::new(),
@@ -369,6 +408,16 @@ impl HostTypeEntry {
     /// entry wherever a width is taken), `bytea` for `varbytes`.
     pub(crate) fn carrier(&self) -> ScalarType {
         self.layout.carrier()
+    }
+
+    /// Whether the type compares by a custom key (host-types.md §2.3).
+    pub(crate) fn custom_key(&self) -> bool {
+        self.layout.custom_key()
+    }
+
+    /// Whether the type has an equality and an order (host-types.md §2.3).
+    pub(crate) fn comparable(&self) -> bool {
+        self.layout.comparable()
     }
 
     /// Whether the type registers its own GiST opclass: the descriptor's flags bit 6.
@@ -438,6 +487,7 @@ impl HostTypeEntry {
             int_input: self.int_input.clone(),
             int_output: self.int_output.clone(),
             gist: self.gist.clone(),
+            key: self.key.clone(),
             unavailable: self.unavailable.clone(),
             type_code: self.type_code,
             spill_id: OnceLock::new(),
@@ -600,6 +650,7 @@ pub(crate) fn uuid_entry() -> &'static HostEntry {
             int_input: None,
             int_output: None,
             gist: None,
+            key: None,
             unavailable: None,
             type_code: UUID_TYPE_CODE,
             spill_id: OnceLock::new(),
@@ -630,17 +681,29 @@ pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
 
 /// The descriptor flags bit 6: the type registers its own GiST opclass, so a GiST index over it uses
 /// the host bound codec, not the scalar `=` opclass's (layout-classes.md §9, host-types.md §8).
-/// Bits 0–5 are layout-classes.md §9's, for later steps, and read as `XX001`.
+/// Bits 0–4 are the kind ([`HOST_KIND_MASK`], §2.3); bits 5 and 7 read as `XX001`.
 pub(crate) const HOST_FLAG_GIST: u8 = 0x40;
 
-/// A host type's layout as its descriptor records it (host-types.md §8, format v68): the class's
-/// descriptor byte (layout_classes.toml `code`), a `bytes(n)` class's `n` (0 otherwise) and the
-/// flags bit 6 (the type registers its own GiST opclass).
+/// A host type's kind (host-types.md §2.3) as its descriptor flags bits 0–4 record it (§8,
+/// format v69): compares by its class.
+pub(crate) const HOST_KIND_CLASS: u8 = 0;
+/// A custom key: custom equality, order and key.
+pub(crate) const HOST_KIND_CUSTOM_KEY: u8 = 0x07;
+/// Not comparable: not equatable, not orderable.
+pub(crate) const HOST_KIND_NOT_COMPARABLE: u8 = 0x18;
+/// The descriptor flags bits that record the kind.
+pub(crate) const HOST_KIND_MASK: u8 = 0x1F;
+
+/// A host type's layout as its descriptor records it (host-types.md §8, format v69): the class's
+/// descriptor byte (layout_classes.toml `code`), a `bytes(n)` class's `n` (0 otherwise), the
+/// flags bit 6 (the type registers its own GiST opclass) and bits 0–4 (the kind, §2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct HostLayout {
     pub(crate) code: u8,
     pub(crate) width: u8,
     pub(crate) gist: bool,
+    /// [`HOST_KIND_CLASS`], [`HOST_KIND_CUSTOM_KEY`] or [`HOST_KIND_NOT_COMPARABLE`].
+    pub(crate) kind: u8,
 }
 
 impl HostLayout {
@@ -649,6 +712,7 @@ impl HostLayout {
         code: 0,
         width: 0,
         gist: false,
+        kind: HOST_KIND_CLASS,
     };
 
     /// The layout of class `c` (a class a host may claim) with width `width` (`bytes(n)` only).
@@ -657,7 +721,18 @@ impl HostLayout {
             code: crate::layout::class_info(c).code,
             width: if c == LayoutClass::Bytes { width } else { 0 },
             gist: false,
+            kind: HOST_KIND_CLASS,
         }
+    }
+
+    /// Whether the type compares by a custom key (host-types.md §2.3).
+    pub(crate) fn custom_key(&self) -> bool {
+        self.kind == HOST_KIND_CUSTOM_KEY
+    }
+
+    /// Whether the type has an equality and an order (host-types.md §2.3).
+    pub(crate) fn comparable(&self) -> bool {
+        self.kind != HOST_KIND_NOT_COMPARABLE
     }
 
     /// The class. The code is always one a host may claim (registration and the descriptor reader
@@ -715,13 +790,18 @@ impl HostLayout {
         }
     }
 
-    /// The layout as a message names it: the class name, `bytes(n)` with its width, and whether
-    /// the type has its own GiST opclass.
+    /// The layout as a message names it: the class name, `bytes(n)` with its width, its kind
+    /// (host-types.md §2.3), and whether the type has its own GiST opclass.
     pub(crate) fn name(&self) -> String {
         let mut name = match self.bytes_width() {
             Some(n) => format!("bytes({n})"),
             None => crate::layout::class_info(self.class()).name.to_string(),
         };
+        match self.kind {
+            HOST_KIND_CUSTOM_KEY => name.push_str(" with a custom key"),
+            HOST_KIND_NOT_COMPARABLE => name.push_str(", not comparable"),
+            _ => {}
+        }
         if self.gist {
             name.push_str(" with a GiST operator class");
         }
@@ -935,21 +1015,58 @@ impl HostValue {
 
     /// The value's key: the key of the built-in value of its class (host-types.md §8) — an integer
     /// class's integer key at its width, a `bytes(n)` body's `n` bytes unframed, a `varbytes` body's
-    /// `bytea` key.
-    pub(crate) fn key(&self) -> Vec<u8> {
-        match &self.repr {
+    /// `bytea` key — or a custom-key type's key under the `bytea` framing (§2.3). A custom-key type
+    /// without its host code (an unavailable type, §9) has no key: its `XX002`.
+    pub(crate) fn key(&self) -> Result<Vec<u8>> {
+        Ok(match &self.repr {
             HostRepr::Int(n) => crate::encoding::encode_int(self.ty.carrier(), *n),
             HostRepr::Body(b) if self.ty.class() == LayoutClass::Bytes => b.clone(),
-            HostRepr::Body(b) => crate::encoding::encode_terminated(b),
+            HostRepr::Body(b) => match &self.ty.key {
+                Some(k) => crate::encoding::encode_terminated(&k(b)),
+                None if self.ty.custom_key() => return Err(self.ty.unavailable_err()),
+                None => crate::encoding::encode_terminated(b),
+            },
+        })
+    }
+
+    /// A custom-key value's key bytes (host-types.md §2.3), unframed; `None` for any other value.
+    pub(crate) fn custom_key_bytes(&self) -> Option<Vec<u8>> {
+        match (&self.repr, &self.ty.key) {
+            (HostRepr::Body(b), Some(k)) => Some(k(b)),
+            _ => None,
+        }
+    }
+
+    /// Whether two values of one host type are equal (host-types.md §1, §2.3): by their bodies or
+    /// integers, or a custom-key type's by its keys.
+    pub(crate) fn same(&self, other: &HostValue) -> bool {
+        match (&self.repr, &other.repr) {
+            (HostRepr::Body(a), HostRepr::Body(b)) => match &self.ty.key {
+                Some(k) => k(a) == k(b),
+                None => a == b,
+            },
+            (a, b) => a == b,
+        }
+    }
+
+    /// Hash the value consistently with [`HostValue::same`]: a custom-key value by its key.
+    pub(crate) fn hash_into<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+        match (&self.repr, &self.ty.key) {
+            (HostRepr::Body(b), Some(k)) => k(b).hash(state),
+            (repr, _) => repr.hash(state),
         }
     }
 
     /// The order of two values of one host type (host-types.md §1): an integer class numerically,
-    /// a bytes class by its body's bytes.
+    /// a bytes class by its body's bytes, a custom-key type by its keys' bytes (§2.3).
     pub(crate) fn class_cmp(&self, other: &HostValue) -> std::cmp::Ordering {
         match (&self.repr, &other.repr) {
             (HostRepr::Int(a), HostRepr::Int(b)) => a.cmp(b),
-            (HostRepr::Body(a), HostRepr::Body(b)) => a.cmp(b),
+            (HostRepr::Body(a), HostRepr::Body(b)) => match &self.ty.key {
+                Some(k) => k(a).cmp(&k(b)),
+                None => a.cmp(b),
+            },
             (HostRepr::Int(_), HostRepr::Body(_)) => std::cmp::Ordering::Less,
             (HostRepr::Body(_), HostRepr::Int(_)) => std::cmp::Ordering::Greater,
         }
@@ -1004,6 +1121,7 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         int_input: None,
         int_output: None,
         gist: None,
+        key: None,
         unavailable: Some("a value built by name".to_string()),
         type_code: 0,
         spill_id: OnceLock::new(),
@@ -1332,16 +1450,43 @@ impl HostTypeRegistry {
             }
             width = t.width as u8;
         }
+        let kind = match (t.key.is_some(), t.not_comparable) {
+            (true, true) => {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!(
+                        "host type {}: a custom key and not comparable cannot be combined",
+                        t.name
+                    ),
+                ));
+            }
+            (false, false) => HOST_KIND_CLASS,
+            _ if t.class != LayoutClass::Varbytes => {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!(
+                        "host type {}: a custom key or not comparable needs layout class varbytes",
+                        t.name
+                    ),
+                ));
+            }
+            (true, false) => HOST_KIND_CUSTOM_KEY,
+            (false, true) => HOST_KIND_NOT_COMPARABLE,
+        };
         self.types.push(HostEntry(Arc::new(HostTypeEntry {
             name: t.name,
             component_id: t.component_id,
             version: t.version,
-            layout: HostLayout::of_class(t.class, width),
+            layout: HostLayout {
+                kind,
+                ..HostLayout::of_class(t.class, width)
+            },
             input: t.input,
             output: t.output,
             int_input: t.int_input,
             int_output: t.int_output,
             gist: None,
+            key: t.key,
             unavailable: None,
             type_code: 0,
             spill_id: OnceLock::new(),

@@ -114,6 +114,9 @@ impl<'a> ProverConst<'a> {
             Value::Uuid(u) => ProverConst::HostBytes(Cow::Borrowed("uuid"), Cow::Borrowed(u)),
             Value::Host(h) => match h.as_int() {
                 Some(n) => ProverConst::HostInt(Cow::Borrowed(h.type_name()), n),
+                // A custom-key value's bytes are not its order, and a non-comparable value has
+                // none (host-types.md §2.3): no prover constant.
+                None if h.ty.custom_key() || !h.ty.comparable() => return None,
                 None => {
                     ProverConst::HostBytes(Cow::Borrowed(h.type_name()), Cow::Borrowed(h.body()))
                 }

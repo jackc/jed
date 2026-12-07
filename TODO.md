@@ -580,10 +580,17 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] Step 3 — proof: `uuid` as a preloaded host type, byte-, cost- and speed-identical
     (all three cores; corpus geomeans within ±0.9%, benchmarks.md). _(size: L)_ Follow-on: Rust
     `uuid_range_scan` +3.8%.
-  - [ ] Step 4 — custom equality, order and key; non-comparable types (§13.3: a custom key or not
-    comparable, `varbytes` only; format v69). _(size: L)_ Follow-ons: equality without order, a
-    custom order over class equality, the fixed-width classes, host `equal`/`hash`/`compare` fast
-    paths, per-method cost rules.
+  - [x] Step 4 — custom equality, order and key; non-comparable types (§13.3: a custom key or not
+    comparable, `varbytes` only; format v69; all three cores). _(size: L)_ Follow-ons: equality
+    without order, a custom order over class equality, the fixed-width classes, host
+    `equal`/`hash`/`compare` fast paths, per-method cost rules; an array or composite holding a
+    non-comparable type (`json` included) still orders, groups and de-duplicates by bytes where PG
+    is `42883` (comparison and key gates already reject it); `= ANY`/`ALL (subquery)` and
+    `GREATEST` over one word their `42883` differently from `=`; the integrity skip of an index
+    whose custom key is missing does not look inside a composite field.
+  - [ ] Parser: `CASE 'x' WHEN …` reads `case 'x'` as a typed literal (`42601`); a reserved
+    keyword must not head one (pg_keywords.toml categories). `ARRAY['…'::uuid, '…']` does not adapt
+    a bare literal to its typed sibling (`42804`; PG does).
   - [ ] Step 5 — typmods, categories, unification and coercion (format bump). _(size: XL)_
   - [ ] Step 6 — lane kernels and host aggregates. _(size: XL)_
   - [ ] Step 7 — further built-in types through the registry, each benchmark-gated. _(size: XL)_

@@ -1007,15 +1007,17 @@ impl ColType {
             ColType::FixedDecimal { .. } => true,
             // An enum keys by its label's sort key (`enum-sortkey-terminated`, encoding.md §2.17).
             ColType::Enum(_) => true,
-            // A host type keys as its body's bytea key (host-types.md §1).
-            ColType::Host(_) => true,
+            // A host type keys by its class or its custom key; a non-comparable one has no key
+            // (host-types.md §2.3).
+            ColType::Host(h) => h.comparable(),
             // A range's element is always a keyable scalar subtype (spec/design/ranges.md §2).
             ColType::Range(_) => true,
             // A scalar-element array is keyable (`float` included); an array-of-composite is not
             // (the array key admits only scalar elements, §2.14).
             ColType::Array(elem) => match &**elem {
                 ColType::Scalar(s) => s.is_keyable(),
-                ColType::Enum(_) | ColType::Host(_) => true,
+                ColType::Enum(_) => true,
+                ColType::Host(h) => h.comparable(),
                 _ => false,
             },
             ColType::Composite { fields, .. } => fields.iter().all(|f| f.ty.keyable()),

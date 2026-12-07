@@ -889,6 +889,10 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 				return nil, resolvedType{}, err
 			}
 			wagg, result = aggregatePlan(name, desc.Result, t)
+			// MIN/MAX over a non-comparable type, as in the plain aggregate (layout-classes.md §13.3).
+			if (wagg == planMin || wagg == planMax) && !t.equatable() {
+				return nil, resolvedType{}, noAggOverload(name)
+			}
 			wargs = append(wargs, r) // the aggregate operand → args[0]
 			if isJSONAggPlan(wagg) {
 				aggJSONTypes = []resolvedType{t}

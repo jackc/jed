@@ -123,7 +123,7 @@ function constFromRExpr(e: RExpr): ProverConst | null {
     case "constBool":
       return { kind: "bool", v: e.value };
     case "constHost":
-      return { kind: "host", v: e.value };
+      return hostConst(e.value);
     default:
       return null;
   }
@@ -148,10 +148,18 @@ function constFromValue(v: Value): ProverConst | null {
     case "bool":
       return { kind: "bool", v: v.value };
     case "host":
-      return { kind: "host", v };
+      return hostConst(v);
     default:
       return null;
   }
+}
+
+// hostConst is a host value's prover constant. A custom-key value's bytes are not its order, and a
+// non-comparable one has none (host-types.md §2.3): no prover constant.
+function hostConst(v: HostValue): ProverConst | null {
+  if (v.body !== undefined && v.entry !== undefined && (v.entry.customKey || !v.entry.comparable))
+    return null;
+  return { kind: "host", v };
 }
 
 function sign(n: number): number {

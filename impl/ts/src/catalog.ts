@@ -769,6 +769,9 @@ export function colTypeScalar(ct: ColType): ScalarType {
 export function colTypeKeyable(ct: ColType): boolean {
   switch (ct.kind) {
     case "scalar":
+      // A host type keys by its class or its custom key; a non-comparable one has no key
+      // (host-types.md §2.3).
+      if (ct.host !== undefined) return ct.host.comparable;
       return scalarIsKeyable(ct.scalar);
     case "range":
       // A range's element is always a keyable scalar subtype (spec/design/ranges.md §2).
@@ -776,6 +779,7 @@ export function colTypeKeyable(ct: ColType): boolean {
     case "array":
       // A scalar-element array is keyable (float included); an array-of-composite is not. An
       // enum-element array keys its elements by sort key (encoding.md §2.14 + §2.17).
+      if (ct.elem.kind === "scalar" && ct.elem.host !== undefined) return ct.elem.host.comparable;
       return (
         (ct.elem.kind === "scalar" && scalarIsKeyable(ct.elem.scalar)) || ct.elem.kind === "enum"
       );

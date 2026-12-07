@@ -140,7 +140,7 @@ pub use extension::{HostBatchKernel, HostFunction, HostKernel, Volatility};
 pub use host_type::{
     CastContext, DeclaredType, HostGistConsistent, HostGistLeafKey, HostGistOpclass,
     HostGistOperator, HostGistUnion, HostIntClass, HostIntInput, HostIntOutput, HostType,
-    HostTypeHandle, HostTypeInput, HostTypeOutput, HostValue,
+    HostTypeHandle, HostTypeInput, HostTypeKey, HostTypeOutput, HostValue,
 };
 // The integrity check (spec/design/integrity-check.md): `Database::integrity_check`'s options and report.
 pub use integrity::{

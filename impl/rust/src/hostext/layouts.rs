@@ -1,8 +1,9 @@
 //! jed's test extension for host layout classes (spec/design/host-types.md §11.1): one host type of
 //! each class a host may claim besides `varbytes` — `ord16`, `ord32` and `ord64` (the integer
-//! classes) and `hex3`, `hex8` and `hex16` (`bytes(n)`) — with a few functions, a cast pair and an
-//! operator, so the corpus can exercise every class's bytes, keys and plans. It has no PostgreSQL
-//! counterpart.
+//! classes) and `hex3`, `hex8` and `hex16` (`bytes(n)`) — and two `varbytes` types of the other
+//! kinds (`icase`, a custom key; `opaque`, not comparable — §2.3), with a few functions, a cast pair
+//! and an operator, so the corpus can exercise every class's bytes, keys and plans. It has no
+//! PostgreSQL counterpart.
 //!
 //! ```
 //! let env = jed::hostext::layouts::register(jed::Environment::builder())?.build();
@@ -64,6 +65,20 @@ fn hex_output(body: &[u8]) -> String {
     body.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Any text, kept as written: the body is its UTF-8.
+fn text_input(text: &str) -> Result<Vec<u8>> {
+    Ok(text.as_bytes().to_vec())
+}
+
+fn text_output(body: &[u8]) -> String {
+    String::from_utf8_lossy(body).into_owned()
+}
+
+/// `icase`'s custom key: the body with ASCII `A`–`Z` lowered.
+fn icase_key(body: &[u8]) -> Vec<u8> {
+    body.to_ascii_lowercase()
+}
+
 /// An integer argument.
 fn int_arg(v: &Value) -> i64 {
     match v {
@@ -79,7 +94,7 @@ struct Function {
     kernel: HostKernel,
 }
 
-/// Add the six types, their functions, the `i64`/`ord64` casts and `ord64 + i64` to `b`.
+/// Add the eight types, their functions, the `i64`/`ord64` casts and `ord64 + i64` to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -160,6 +175,10 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             }),
         });
     }
+    // icase and opaque are varbytes types of the two kinds of host-types.md §2.3: icase compares by
+    // a custom key (its text with ASCII letters lowered), opaque is not comparable.
+    types.push(HostType::new("icase", COMPONENT_ID, text_input, text_output).with_key(icase_key));
+    types.push(HostType::new("opaque", COMPONENT_ID, text_input, text_output).not_comparable());
     for t in types {
         b = b.register_type(t)?;
     }

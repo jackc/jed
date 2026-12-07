@@ -116,6 +116,17 @@ impl ResolvedType {
         }
     }
 
+    /// Whether this type has an equality, and so an order (layout-classes.md §13.3): a scalar unless
+    /// its scalars.toml row says `equality = "none"` (json, jsonpath), a host type unless registered
+    /// not comparable (host-types.md §2.3). A container answers by `classify_comparable`'s recursion
+    /// over its elements or fields.
+    pub(crate) fn equatable(&self) -> bool {
+        match self {
+            ResolvedType::Host(h) => h.comparable(),
+            _ => crate::executor::resolve::ctx_of(self).is_none_or(|s| s.has_equality()),
+        }
+    }
+
     /// Whether this type carries a collation (spec/design/collation.md §1): text or text[].
     pub(crate) fn collatable(&self) -> bool {
         match self {

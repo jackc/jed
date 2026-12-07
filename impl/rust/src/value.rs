@@ -599,8 +599,9 @@ impl PartialEq for Value {
             (Value::JsonPath(a), Value::JsonPath(b)) => a == b,
             // Enum equality is by sort key (enum.md §3).
             (Value::Enum(a), Value::Enum(b)) => a.sort_key == b.sort_key,
-            // A host value is its body or integer (host-types.md §1).
-            (Value::Host(a), Value::Host(b)) => a.repr == b.repr,
+            // A host value is its body or integer (host-types.md §1), a custom-key value its key
+            // (§2.3).
+            (Value::Host(a), Value::Host(b)) => a.same(b),
             (Value::Unfetched(a), Value::Unfetched(b)) => a == b,
             _ => false,
         }
@@ -649,7 +650,7 @@ impl std::hash::Hash for Value {
             Value::Json(s) => s.hash(state),
             Value::JsonPath(s) => s.hash(state),
             Value::Enum(e) => e.sort_key.hash(state),
-            Value::Host(h) => h.repr.hash(state),
+            Value::Host(h) => h.hash_into(state),
             // A dedup, grouping, or hash key is always built from resolved values: an evaluated
             // value or a key column the scan resolved (spec/design/large-values.md §16).
             Value::Unfetched(_) => {

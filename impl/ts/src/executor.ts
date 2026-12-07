@@ -505,6 +505,7 @@ import {
   encodeHostKey,
   hostCarrier,
   hostCmp,
+  hostKeyBytes,
   hostIntValueOf,
   layoutGistScalar,
   sameSig,
@@ -635,6 +636,7 @@ import {
   typeIsDecimal,
   typeIsFloat,
   typeIsInteger,
+  typeEquatable,
   typeIsJson,
   typeIsCollatable,
   typeIsTextLike,
@@ -862,6 +864,7 @@ import {
   resolveContainerUpdate,
   resolveOperandPair,
   resolveParamNode,
+  rtEquatable,
   widenFloatTo,
 } from "./kernels.ts";
 import {
@@ -3861,8 +3864,10 @@ export class Engine {
     if (ty.kind === "array") return typeIsArrayKeyable(ty);
     if (ty.kind === "range") return true;
     // An enum keys by its label's sort key (enum-sortkey-terminated, encoding.md §2.17); a host type
-    // keys as its body's bytea key (host-types.md §1).
-    if (ty.kind === "enum" || ty.kind === "host") return true;
+    // keys as its body's bytea key (host-types.md §1) or its custom key, and a non-comparable one has
+    // none (§2.3).
+    if (ty.kind === "enum") return true;
+    if (ty.kind === "host") return typeEquatable(ty);
     return typeIsKeyableScalar(ty);
   }
 
@@ -3888,7 +3893,7 @@ export class Engine {
             " has no default operator class for access method gin",
         );
       }
-      if (typeIsJson(ty.elem)) {
+      if (!typeEquatable(ty.elem)) {
         throw engineError(
           "undefined_function",
           "could not identify a comparison function for type " + typeCanonicalName(ty.elem),
@@ -25339,7 +25344,7 @@ export class Engine {
     // 42883. jsonb IS distinguishable (its btree equality, §5).
     const jsonCol =
       sel.distinct && sel.distinctOn.length === 0
-        ? columnTypes.findIndex((t) => t.kind === "json")
+        ? columnTypes.findIndex((t) => !rtEquatable(t))
         : -1;
     if (jsonCol >= 0) {
       // Reported at that select item (error-fields.md §10.2), when the list has no `*` expansion to
@@ -25356,7 +25361,7 @@ export class Engine {
       }
       throw engineError(
         "undefined_function",
-        "could not identify an equality operator for type json",
+        "could not identify an equality operator for type " + rtName(columnTypes[jsonCol]!),
       )
         .noHint()
         .withPosition(at);
@@ -25645,10 +25650,10 @@ export class Engine {
             // against the outer-row environment (query.order_by_correlated), exactly like a general-
             // expression key. PostgreSQL accepts it (a degenerate constant leading key).
             const col = scope.columnOf(r);
-            if (typeIsJson(col.type)) {
+            if (!typeEquatable(col.type)) {
               throw engineError(
                 "undefined_function",
-                "could not identify an ordering operator for type json",
+                "could not identify an ordering operator for type " + typeCanonicalName(col.type),
               ).hinted(NO_ORDERING_OPERATOR);
             }
             let oCollation: Collation | null = null;
@@ -25684,10 +25689,11 @@ export class Engine {
           }
           // `json` has no ordering operator (PG ships no btree opclass — spec/design/json.md §5):
           // ORDER BY a json column is 42883. jsonb IS orderable (its btree total order, §5).
-          if (typeIsJson(scope.columnAt(r.index).type)) {
+          const oct = scope.columnAt(r.index).type;
+          if (!typeEquatable(oct)) {
             throw engineError(
               "undefined_function",
-              "could not identify an ordering operator for type json",
+              "could not identify an ordering operator for type " + typeCanonicalName(oct),
             ).hinted(NO_ORDERING_OPERATOR);
           }
           const idx = r.index;
@@ -25767,10 +25773,10 @@ export class Engine {
         // row, evaluated against the outer-row environment still in scope when materializeOrderExprs
         // runs. PostgreSQL accepts it; it is a degenerate (constant) leading key.
         // A non-orderable result type — json (no btree opclass) — is 42883; jsonb orders.
-        if (type.kind === "json") {
+        if (!rtEquatable(type)) {
           throw engineError(
             "undefined_function",
-            "could not identify an ordering operator for type json",
+            "could not identify an ordering operator for type " + rtName(type),
           ).hinted(NO_ORDERING_OPERATOR);
         }
         // The collation of an expression key (collation.md §1): an explicit trailing COLLATE (rare —
@@ -25801,13 +25807,12 @@ export class Engine {
         ) {
           // An appended DISTINCT ON key has no ORDER BY spelling: PostgreSQL reports its missing
           // operator as the grouping's equality operator (grammar.md §11.1).
-          if (
-            keyIndex >= ctx.writtenOrderLen &&
-            e.message === "42883: could not identify an ordering operator for type json"
-          ) {
+          const orderingPrefix = "42883: could not identify an ordering operator for type ";
+          if (keyIndex >= ctx.writtenOrderLen && e.message.startsWith(orderingPrefix)) {
             throw engineError(
               "undefined_function",
-              "could not identify an equality operator for type json",
+              "could not identify an equality operator for type " +
+                e.message.slice(orderingPrefix.length),
             )
               .noHint()
               .withPosition(orderKeyLocation(key));
@@ -25858,10 +25863,11 @@ export class Engine {
         if (gr.kind === "column") {
           // `json` has no equality operator (PG ships no hash/btree opclass — spec/design/json.md §5),
           // so GROUP BY a json column is 42883. jsonb IS groupable.
-          if (typeIsJson(scope.columnAt(gr.index).type)) {
+          const gct = scope.columnAt(gr.index).type;
+          if (!typeEquatable(gct)) {
             throw engineError(
               "undefined_function",
-              "could not identify an equality operator for type json",
+              "could not identify an equality operator for type " + typeCanonicalName(gct),
             )
               .noHint()
               .withPosition(exprLocation(key));
@@ -25876,10 +25882,10 @@ export class Engine {
         // A general EXPRESSION key. Grouping is byte equality, but an indeterminate key is still
         // 42P21 (spec/design/collation.md §1 "A sort or grouping target").
         if (rtCollatable(gr.ty)) rejectIndeterminateTarget(deriveCollation(scope, gr.canon));
-        if (gr.ty.kind === "json") {
+        if (!rtEquatable(gr.ty)) {
           throw engineError(
             "undefined_function",
-            "could not identify an equality operator for type json",
+            "could not identify an equality operator for type " + rtName(gr.ty),
           )
             .noHint()
             .withPosition(exprLocation(key));
@@ -40396,8 +40402,11 @@ export function ginElementTerm(elem: ColType, v: Value): Uint8Array {
   const cut = (b: Uint8Array): Uint8Array =>
     b.length > GIN_MAX_TERM_BYTES ? b.subarray(0, GIN_MAX_TERM_BYTES) : b;
   // A host element's term is its class's built-in term (layout-classes.md §13.1): elem's scalar is
-  // the class's carrier.
-  if (v.kind === "host") v = hostCarrier(v);
+  // the class's carrier. A custom-key element's term is its key, as a bytea's (host-types.md §2.3).
+  if (v.kind === "host") {
+    const k = hostKeyBytes(v);
+    v = k !== null ? { kind: "bytea", bytes: k } : hostCarrier(v);
+  }
   // A bpchar element keys its value with the trailing spaces stripped (gin.md §4.2), and so does a
   // text query value against one: equal under either comparison, equal stripped.
   if (
@@ -41846,7 +41855,9 @@ export function typeIsKeyableScalar(t: Type): boolean {
 export function typeIsArrayKeyable(t: Type): boolean {
   return (
     t.kind === "array" &&
-    (typeIsKeyableScalar(t.elem) || t.elem.kind === "enum" || t.elem.kind === "host")
+    (typeIsKeyableScalar(t.elem) ||
+      t.elem.kind === "enum" ||
+      (t.elem.kind === "host" && typeEquatable(t.elem)))
   );
 }
 
@@ -45012,6 +45023,9 @@ export function distinctValueKey(v: Value): string {
       // An integer-class host value keys by its integer, a bytes one (uuid's among them — the
       // preloaded type, host-types.md §2.2) like a bytea: only values of one host type share a column.
       if (v.body === undefined) return "h" + v.int.toString();
+      // A custom-key value groups by its key, under a distinct 'k' tag (host-types.md §2.3).
+      if (v.entry !== undefined && v.entry.customKey)
+        return "k" + renderByteaHex(v.entry.keyOf(v.body));
       return "y" + renderByteaHex(v.body);
     case "unfetched":
       // A key is always built from resolved values (large-values.md §16).
@@ -50694,6 +50708,9 @@ export function resolveAggregate(
     if (!desc) throw noAggOverload(name);
     checkPolymorphicAggOperand(desc, r.type);
     [plan, result, floatWidth, jsonFlags] = aggregatePlan(name, desc.result, r.type);
+    // MIN/MAX need an order: a non-comparable type has none (json, jsonpath, a host type registered
+    // not comparable — layout-classes.md §13.3), PostgreSQL's missing overload.
+    if ((plan === "min" || plan === "max") && !rtEquatable(r.type)) throw noAggOverload(name);
     // A JSON aggregate converts each input by its static type (json-sql-functions.md §4).
     if (plan === "jsonAgg") jsonTypes = [r.type];
     if (e.distinct) rejectJsonDistinct(r.type);
@@ -50733,10 +50750,10 @@ export function resolveAggregate(
 // (PG ships no equality opclass — json.md §5), so a DISTINCT aggregate over a json argument is 42883,
 // the same rule SELECT DISTINCT applies to a json output column.
 function rejectJsonDistinct(t: ResolvedType): void {
-  if (t.kind === "json") {
+  if (!rtEquatable(t)) {
     throw engineError(
       "undefined_function",
-      "could not identify an equality operator for type json",
+      "could not identify an equality operator for type " + rtName(t),
     ).noHint();
   }
 }
@@ -50816,10 +50833,10 @@ function resolveAggOrder(
       );
     }
     const r = resolveAggSortKey(scope, key, params);
-    if (r.type.kind === "json") {
+    if (!rtEquatable(r.type)) {
       throw engineError(
         "undefined_function",
-        "could not identify an ordering operator for type json",
+        "could not identify an ordering operator for type " + rtName(r.type),
       ).hinted(NO_ORDERING_OPERATOR);
     }
     if (distinct) {
@@ -51425,6 +51442,9 @@ export function resolveWindowCall(
       if (!desc) throw noAggOverload(lname);
       checkPolymorphicAggOperand(desc, r.type);
       [aggPlan, result, aggFloatWidth, aggJsonFlags] = aggregatePlan(lname, desc.result, r.type);
+      // MIN/MAX over a non-comparable type, as in the plain aggregate (layout-classes.md §13.3).
+      if ((aggPlan === "min" || aggPlan === "max") && !rtEquatable(r.type))
+        throw noAggOverload(lname);
       wargs.push(r.node); // the aggregate operand → args[0]
       if (aggPlan === "jsonAgg") aggJsonTypes = [r.type];
       aggCollation = minmaxCollation(scope, aggPlan, e.args, result);
@@ -51595,6 +51615,16 @@ export function resolveWindowDef(
   const partition: number[] = [];
   for (const key of wd.partition) {
     const { node, type } = resolve(scope, key, null, keyCtx, params);
+    // A non-comparable key (json, a host type registered not comparable) has no equality to
+    // partition by (layout-classes.md §13.3; PostgreSQL's 42883).
+    if (!rtEquatable(type)) {
+      throw engineError(
+        "undefined_function",
+        "could not identify an equality operator for type " + rtName(type),
+      )
+        .noHint()
+        .withPosition(exprLocation(key));
+    }
     // Partitioning groups by byte equality, but an indeterminate key is still 42P21
     // (spec/design/collation.md §1 "A sort or grouping target").
     if (rtCollatable(type)) rejectIndeterminateTarget(deriveCollation(scope, key));
@@ -51606,6 +51636,14 @@ export function resolveWindowDef(
   const orderTypes: Type[] = [];
   for (const key of wd.order) {
     const { node, type } = resolve(scope, key.expr, null, keyCtx, params);
+    if (!rtEquatable(type)) {
+      throw engineError(
+        "undefined_function",
+        "could not identify an ordering operator for type " + rtName(type),
+      )
+        .hinted(NO_ORDERING_OPERATOR)
+        .withPosition(exprLocation(key.expr));
+    }
     // The sort-key collation. An explicit trailing COLLATE (rare — parseExpr usually absorbs a
     // COLLATE into the key expression) must be on a text key (42804); otherwise the collation is
     // DERIVED from the key expression (collation.md §1) — a COLLATE inside it is explicit, a bare

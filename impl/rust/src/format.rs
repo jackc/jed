@@ -208,7 +208,11 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // v68: host layout classes — a host type descriptor gains `u8 class` (layout_classes.toml `code`) ‖
 // `u8 n` (bytes only) ‖ `u8 flags` (bit 6: the type registers its own GiST opclass), and every other
 // byte rule of a host value is the built-in type of its class (spec/design/host-types.md §8).
-pub(crate) const FORMAT_VERSION: u16 = 68;
+// v69: custom keys and non-comparable host types — a host type descriptor's flags take bits 0–4,
+// `0x07` (custom equality, order and key) or `0x18` (not equatable, not orderable), on class
+// `varbytes` only; a custom-key column's key image is the host's key bytes under
+// `bytea-terminated-escape` (spec/design/host-types.md §2.3, §8).
+pub(crate) const FORMAT_VERSION: u16 = 69;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -739,7 +743,7 @@ fn preloaded_scalar(h: &crate::host_type::HostTypeRef) -> Option<ScalarType> {
 }
 
 /// The descriptor after a host type's code 25 (format v68): the identity, then `u8 class ‖ u8 n
-/// (class bytes only) ‖ u8 flags` (only bit 6 is written this version).
+/// (class bytes only) ‖ u8 flags` (bits 0–4 the kind, format v69; bit 6 the own-GiST flag).
 fn push_host_descriptor(
     out: &mut Vec<u8>,
     name: &str,
@@ -755,15 +759,16 @@ fn push_host_descriptor(
         out.push(n as u8);
     }
     out.push(if layout.gist {
-        crate::host_type::HOST_FLAG_GIST
+        layout.kind | crate::host_type::HOST_FLAG_GIST
     } else {
-        0
+        layout.kind
     });
 }
 
 /// Read a host type's descriptor (after its code 25); a malformed name, an empty component, a class
-/// a host may not claim, a `bytes` width of 0, any flags bit but 6, or bit 6 on an integer class is
-/// `XX001`.
+/// a host may not claim, a `bytes` width of 0, a flags bit other than 0–4 and 6, bit 6 on an integer
+/// class, or a kind (bits 0–4) other than class, custom key or not comparable — the latter two on
+/// class `varbytes` only (host-types.md §8) — is `XX001`.
 fn read_host_descriptor(buf: &[u8], pos: &mut usize) -> Result<crate::host_type::HostIdent> {
     let name = read_string(buf, pos)?;
     let component_id = read_string(buf, pos)?;
@@ -779,14 +784,23 @@ fn read_host_descriptor(buf: &[u8], pos: &mut usize) -> Result<crate::host_type:
         code,
         width,
         gist: flags & crate::host_type::HOST_FLAG_GIST != 0,
+        kind: flags & crate::host_type::HOST_KIND_MASK,
+    };
+    let kind_ok = match layout.kind {
+        crate::host_type::HOST_KIND_CLASS => true,
+        crate::host_type::HOST_KIND_CUSTOM_KEY | crate::host_type::HOST_KIND_NOT_COMPARABLE => {
+            class == Some(crate::layout_gen::LayoutClass::Varbytes)
+        }
+        _ => false,
     };
     if !crate::host_type::is_host_type_name(&name)
         || crate::host_type::builtin_type_name(&name)
         || component_id.is_empty()
         || class.is_none()
         || (class == Some(crate::layout_gen::LayoutClass::Bytes) && width == 0)
-        || flags & !crate::host_type::HOST_FLAG_GIST != 0
+        || flags & !(crate::host_type::HOST_FLAG_GIST | crate::host_type::HOST_KIND_MASK) != 0
         || (layout.gist && layout.is_int())
+        || !kind_ok
     {
         return Err(corrupt("invalid host type descriptor"));
     }
@@ -11276,6 +11290,62 @@ mod tests {
     #[test]
     fn crc32_known_vector() {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+    }
+
+    /// The descriptor flags byte (host-types.md §8, format v69): bits 0–4 the kind, bit 6 the
+    /// own-GiST flag. Each legal kind round-trips; a kind on a class other than varbytes, a set of
+    /// bits 0–4 other than the three kinds, and bit 5 or 7 are `XX001`.
+    #[test]
+    fn host_descriptor_kind_bits() {
+        use crate::host_type::{
+            HOST_FLAG_GIST, HOST_KIND_CLASS, HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE,
+            HostLayout,
+        };
+        use crate::layout_gen::LayoutClass;
+        let bytes = |layout: HostLayout| {
+            let mut out = Vec::new();
+            push_host_descriptor(&mut out, "k", "test/k", 3, layout);
+            out
+        };
+        let read = |buf: &[u8]| {
+            let mut pos = 0;
+            read_host_descriptor(buf, &mut pos).map(|id| (id.layout, pos == buf.len()))
+        };
+        for (class, width, gist, kind) in [
+            (LayoutClass::Varbytes, 0, false, HOST_KIND_CLASS),
+            (LayoutClass::Varbytes, 0, false, HOST_KIND_CUSTOM_KEY),
+            (LayoutClass::Varbytes, 0, true, HOST_KIND_CUSTOM_KEY),
+            (LayoutClass::Varbytes, 0, false, HOST_KIND_NOT_COMPARABLE),
+            (LayoutClass::Bytes, 4, true, HOST_KIND_CLASS),
+            (LayoutClass::Int32, 0, false, HOST_KIND_CLASS),
+        ] {
+            let layout = HostLayout {
+                gist,
+                kind,
+                ..HostLayout::of_class(class, width)
+            };
+            let buf = bytes(layout);
+            let flags = *buf.last().unwrap();
+            assert_eq!(flags, kind | if gist { HOST_FLAG_GIST } else { 0 });
+            assert_eq!(read(&buf).unwrap(), (layout, true), "{layout:?}");
+        }
+        let varbytes = bytes(HostLayout::VARBYTES);
+        let with_flags = |base: &[u8], flags: u8| {
+            let mut b = base.to_vec();
+            *b.last_mut().unwrap() = flags;
+            b
+        };
+        for flags in [0x01, 0x03, 0x08, 0x10, 0x1F, 0x0F, 0x20, 0x80, 0x07 | 0x20] {
+            let err = read(&with_flags(&varbytes, flags)).unwrap_err();
+            assert_eq!(err.code(), "XX001", "flags {flags:#04x}");
+        }
+        for class in [LayoutClass::Int64, LayoutClass::Bytes] {
+            let base = bytes(HostLayout::of_class(class, 8));
+            for kind in [HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE] {
+                let err = read(&with_flags(&base, kind)).unwrap_err();
+                assert_eq!(err.code(), "XX001", "{class:?} kind {kind:#04x}");
+            }
+        }
     }
 
     fn crc32_slow_update(mut crc: u32, data: &[u8]) -> u32 {

@@ -7,10 +7,12 @@
 // exceeds JS's safe-integer range, so every integer flows through bigint — uniform,
 // exact at all widths).
 
-import { classKeyWidth } from "./layout.ts";
+import { classKeyWidth, hasEquality } from "./layout.ts";
 import { RANGES } from "./ranges_gen.ts";
 import {
   HOST_CLASS_OF_CODE,
+  HOST_KIND_CUSTOM_KEY,
+  HOST_KIND_NOT_COMPARABLE,
   type HostLayout,
   type HostTypeEntry,
   placeholderEntry,
@@ -704,9 +706,10 @@ export function typeScalar(t: Type): ScalarType {
       `enum type ${t.name} used where a scalar was expected; the enum path must branch before this point (spec/design/enum.md)`,
     );
   }
-  // A host type is a bytea for every byte rule (spec/design/host-types.md §8); a preloaded type's
-  // is the scalar its stable type code names (uuid: bytes(16), code 8 — §2.2).
-  if (t.kind === "host") return t.entry?.preloaded() ? t.entry.scalar! : "bytea";
+  // A host type takes every byte rule of its class's carrier scalar (host-types.md §8): bytea for
+  // varbytes, the integer of an integer class, uuid for bytes(n) — the preloaded uuid's own scalar
+  // (§2.2).
+  if (t.kind === "host") return hostLayoutCarrier(t.layout);
   throw new Error(
     `composite type ${t.name} used where a scalar was expected; the composite path must branch before this point (spec/design/composite.md)`,
   );
@@ -863,6 +866,25 @@ export function typeIsInterval(t: Type): boolean {
 export function typeIsRange(t: Type): boolean {
   return t.kind === "range";
 }
+// typeEquatable reports a type with an equality, and so an order (layout-classes.md §13.3): false
+// for a scalar whose scalars.toml row says `equality = "none"` (json, jsonpath) and a host type
+// registered not comparable (host-types.md §2.3). A container is not looked into.
+export function typeEquatable(t: Type): boolean {
+  if (t.kind === "host") return t.layout.kind !== HOST_KIND_NOT_COMPARABLE;
+  return t.kind !== "scalar" || hasEquality(t.scalar);
+}
+
+// typeCustomKeyUnavailable reports a host type, or an array of one, recorded with a custom key whose
+// host code this environment lacks (host-types.md §2.3, §9): its keys cannot be derived.
+export function typeCustomKeyUnavailable(t: Type): boolean {
+  const h = t.kind === "array" ? t.elem : t;
+  return (
+    h.kind === "host" &&
+    h.layout.kind === HOST_KIND_CUSTOM_KEY &&
+    (h.entry === null || h.entry.key === null)
+  );
+}
+
 export function typeIsJson(t: Type): boolean {
   return t.kind === "scalar" && isJson(t.scalar);
 }

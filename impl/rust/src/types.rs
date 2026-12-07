@@ -766,6 +766,29 @@ impl Type {
     pub fn is_json(&self) -> bool {
         matches!(self, Type::Scalar(s) if s.is_json())
     }
+    /// Whether this type has an equality, and so an order (layout-classes.md §13.3): false for a
+    /// scalar whose scalars.toml row says `equality = "none"` (json, jsonpath) and a host type
+    /// registered not comparable (host-types.md §2.3). A container is not looked into.
+    pub(crate) fn equatable(&self) -> bool {
+        match self {
+            Type::Host(h) => h.layout.comparable(),
+            Type::Scalar(s) => s.has_equality(),
+            _ => true,
+        }
+    }
+    /// Whether this is a host type, or an array of one, recorded with a custom key whose host code
+    /// this environment lacks (host-types.md §2.3, §9): its keys cannot be derived.
+    pub(crate) fn custom_key_unavailable(&self) -> bool {
+        let h = match self {
+            Type::Host(h) => h,
+            Type::Array(e) => match &**e {
+                Type::Host(h) => h,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        h.layout.custom_key() && h.entry.as_ref().is_none_or(|e| e.key.is_none())
+    }
     pub fn is_jsonb(&self) -> bool {
         matches!(self, Type::Scalar(s) if s.is_jsonb())
     }

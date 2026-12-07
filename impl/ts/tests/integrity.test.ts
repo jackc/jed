@@ -146,6 +146,12 @@ const NOT_CLEAN = (f: string): boolean =>
   f === "cow_invalid_free_list.jed" ||
   f === "collation_skew_corrupt.jed";
 
+// The full-level skips of a golden opened without the extension it was written with: icase's custom
+// key is unknown, so the index over it cannot be derived (host-types.md §2.3, §9).
+const GOLDEN_FULL_SKIPS: Record<string, { object: string; reason: string }[]> = {
+  "host_layouts_table.jed": [{ object: "s_v", reason: "missing_host_type" }],
+};
+
 test("every clean golden checks with no findings at both levels and with constraints", () => {
   const goldens = readdirSync(GOLDEN_DIR).filter((f) => f.endsWith(".jed"));
   let checked = 0;
@@ -162,7 +168,11 @@ test("every clean golden checks with no findings at both levels and with constra
         assert.deepEqual(r.findings, [], `${name} ${level}`);
         // unparsable_definitions skips its unparsed indexes (the test below).
         if (name !== "unparsable_definitions.jed" || level === "quick")
-          assert.deepEqual(r.skipped, [], `${name} ${level}`);
+          assert.deepEqual(
+            r.skipped,
+            level === "full" ? (GOLDEN_FULL_SKIPS[name] ?? []) : [],
+            `${name} ${level}`,
+          );
         assert.ok(r.ok);
       }
       // full with constraints: no findings; the definition-level skips are the I3 ones plus the
@@ -179,7 +189,7 @@ test("every clean golden checks with no findings at both levels and with constra
               { object: "c_v_check", reason: "unparsable_definition" },
               { object: "e_r_excl", reason: "unparsable_definition" },
             ]
-          : [],
+          : (GOLDEN_FULL_SKIPS[name] ?? []),
         `${name} constraints`,
       );
     } finally {

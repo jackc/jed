@@ -3587,6 +3587,9 @@ const HOST_LAYOUTS_GOLDEN_SQL: &[&str] = &[
     "CREATE INDEX t_e ON t USING gist (e)",
     "CREATE TABLE k (k hex3 PRIMARY KEY, v ord16 DEFAULT '#9', w hex8 DEFAULT NULL, x hex3 DEFAULT 'abcdef')",
     "INSERT INTO k (k, v) VALUES ('0a0000', '#1'), ('000a00', '#2'), ('00000a', '#3')",
+    "CREATE TABLE s (id i32 PRIMARY KEY, v icase, w opaque)",
+    "INSERT INTO s VALUES (1, 'Bb', 'x'), (2, 'a', NULL), (3, 'C', 'Y'), (4, NULL, 'z')",
+    "CREATE UNIQUE INDEX s_v ON s (v)",
 ];
 
 /// An environment with the layouts example extension registered.
@@ -3596,9 +3599,10 @@ fn layouts_env() -> jed::Environment {
         .build()
 }
 
-/// host_layouts_table.jed (format v68, spec/design/host-types.md §8), built with the layouts example
+/// host_layouts_table.jed (format v69, spec/design/host-types.md §8), built with the layouts example
 /// extension: integer- and bytes(n)-class host columns, keys, arrays, a composite field, a domain,
-/// B-tree and GiST indexes, and a bytes(3) primary key. Mirrors impl/go/host_layouts_golden_test.go.
+/// B-tree and GiST indexes, a bytes(3) primary key, and a custom-key (icase) index beside a
+/// non-comparable (opaque) column. Mirrors impl/go/host_layouts_golden_test.go.
 fn host_layouts_table_db() -> Session {
     let mut db = Database::create_memory(MemoryOptions {
         environment: layouts_env(),

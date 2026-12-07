@@ -213,7 +213,9 @@ comparison) is `42883`; `DISTINCT`, `GROUP BY`, a set operation other than `UNIO
 `MIN` and `MAX` are `42883` (*could not identify an equality operator for type NAME* or *… an
 ordering operator …*); a `PRIMARY KEY`, `UNIQUE` or ordered index over it is `0A000`; a GIN index
 over an array of it is `42883`. A composite or array that holds it is not comparable either, as
-one holding `json` is not. `IS [NOT] NULL`, casts, functions and storage work as for any host
+one holding `json` is not: comparing two is `42883` and none is a key. (As built, `ORDER BY`,
+`GROUP BY` and `DISTINCT` over such a container still read its bytes, a gap shared with `json[]`
+and listed in TODO.md.) `IS [NOT] NULL`, casts, functions and storage work as for any host
 type.
 
 **Registration errors** (beside §2's and §2.1's): a custom key or `not comparable` on a class

@@ -43,6 +43,7 @@ import { canonicalName, minOf, rank, typeCanonicalName, typeHostEntry } from "./
 import { parseHost, UUID_HOST, UUID_RT } from "./host_type.ts";
 import { hostAssignCast, hostAssignToScalar, hostLiteralConst } from "./host_resolve.ts";
 import { radixDigitValue } from "./lexer.ts";
+import { hasEquality } from "./layout.ts";
 import type { ColType, Column, CompositeField, CompositeType } from "./catalog.ts";
 import { hostColType } from "./catalog.ts";
 import { resolvedRangeElementScalar } from "./scope.ts";
@@ -328,13 +329,15 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   // it (spec/design/json.md §5). ANY json comparison — even json × json, json × jsonb, or json × a
   // bare NULL — is 42883 (operator does not exist), distinct from the cross-family 42804 other types
   // use. Must precede the jsonb arms so json × jsonb is 42883.
-  if (lt.kind === "json" || rt.kind === "json") {
-    throw engineError("undefined_function", "operator does not exist: json is not comparable");
-  }
-  // jsonpath is likewise NOT comparable (PG ships no opclass — jsonpath.md §1): every comparison
-  // is 42883.
-  if (lt.kind === "jsonpath" || rt.kind === "jsonpath") {
-    throw engineError("undefined_function", "operator does not exist: jsonpath is not comparable");
+  // jsonpath (jsonpath.md §1) and a host type registered not comparable (host-types.md §2.3) answer
+  // the same way: the rule is the type's `equality = "none"` (layout-classes.md §13.3).
+  for (const t of [lt, rt]) {
+    if (!rtEquatable(t)) {
+      throw engineError(
+        "undefined_function",
+        `operator does not exist: ${rtName(t)} is not comparable`,
+      );
+    }
   }
   // An enum compares only with a value of its own enum type (or a bare NULL), by sort key. Another
   // enum type or any typed non-enum operand is 42883 — PostgreSQL's "operator does not exist: mood =
@@ -558,6 +561,16 @@ export function ctxOf(t: ResolvedType): ScalarType | null {
   // adapts to it as to a built-in type (host-types.md §2.2); a registered host type offers none.
   if (t.kind === "host") return t.t.preloaded() ? t.t.scalar : null;
   return null;
+}
+
+// rtEquatable reports a type that has an equality, and so an order (layout-classes.md §13.3): a
+// scalar unless its scalars.toml row says `equality = "none"` (json, jsonpath), a host type unless
+// registered not comparable (host-types.md §2.3). A container answers by classifyComparable's
+// recursion over its elements or fields.
+export function rtEquatable(t: ResolvedType): boolean {
+  if (t.kind === "host") return t.t.comparable;
+  const c = ctxOf(t);
+  return c === null || hasEquality(c);
 }
 
 // intTypeOf returns the integer type of t (for promotion), or null.

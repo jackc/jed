@@ -704,7 +704,9 @@ function compileSpanAtom(
       // is evaluated or an atom built (this compiles per execution).
       const bytesEq =
         t.host === undefined && isClass(t.scalar, "varbytes") && usesClassEquality(t.scalar);
-      if (!bytesEq && (t.host === undefined || t.host.cls !== "varbytes")) return null;
+      // A custom-key host type's equality is its key's, not byte identity (host-types.md §2.3).
+      if (!bytesEq && (t.host === undefined || t.host.cls !== "varbytes" || t.host.customKey))
+        return null;
       const k = constantOperand(lc !== null ? e.rhs : e.lhs, env);
       if (k === null) return null;
       const base = operatorCost(e.op) + k.charge;
@@ -738,6 +740,7 @@ function compileSpanAtom(
       if (
         t.host !== undefined &&
         t.host.cls === "varbytes" &&
+        !t.host.customKey &&
         k.value.kind === "host" &&
         k.value.body !== undefined &&
         k.value.type === t.host.name

@@ -1,6 +1,7 @@
 // jed's test extension for host layout classes (spec/design/host-types.md §11.1): one host type of
 // each class a host may claim besides varbytes — ord16, ord32 and ord64 (the integer classes) and
-// hex3, hex8 and hex16 (bytes(n)) — with a few functions, a cast pair and an operator, so the corpus
+// hex3, hex8 and hex16 (bytes(n)) — and two varbytes types of the other kinds (icase, a custom key;
+// opaque, not comparable, §2.3), with a few functions, a cast pair and an operator, so the corpus
 // can exercise every class's bytes, keys and plans. It has no PostgreSQL counterpart. A port of
 // impl/go/hostext/layouts: identical inputs, outputs and errors.
 //
@@ -73,6 +74,28 @@ function hexOutput(body: Uint8Array): string {
   return s;
 }
 
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder();
+
+// textInput keeps any text as written: the body is its UTF-8.
+function textInput(text: string): Uint8Array {
+  return UTF8_ENCODER.encode(text);
+}
+
+function textOutput(body: Uint8Array): string {
+  return UTF8_DECODER.decode(body);
+}
+
+// icaseKey is the body with ASCII A–Z lowered.
+function icaseKey(body: Uint8Array): Uint8Array {
+  const k = new Uint8Array(body.length);
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i]!;
+    k[i] = c >= 0x41 && c <= 0x5a ? c + 0x20 : c;
+  }
+  return k;
+}
+
 // intArg reads an integer argument.
 function intArg(v: Value): bigint {
   return v.kind === "int" ? v.int : 0n;
@@ -116,7 +139,7 @@ function functions(): Fn[] {
   return fs;
 }
 
-// registerLayouts adds the six types, their functions, the i64/ord64 casts and `ord64 + i64` to b.
+// registerLayouts adds the eight types, their functions, the i64/ord64 casts and `ord64 + i64` to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -145,6 +168,22 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
       output: hexOutput,
     });
   }
+  // icase and opaque are varbytes types of the two kinds of host-types.md §2.3: icase compares by a
+  // custom key (its text with ASCII letters lowered), opaque is not comparable.
+  b.registerType({
+    name: "icase",
+    componentId: LAYOUTS_COMPONENT_ID,
+    input: textInput,
+    output: textOutput,
+    key: icaseKey,
+  });
+  b.registerType({
+    name: "opaque",
+    componentId: LAYOUTS_COMPONENT_ID,
+    input: textInput,
+    output: textOutput,
+    comparable: false,
+  });
   for (const f of functions()) {
     b.registerFunction({
       name: f.name,

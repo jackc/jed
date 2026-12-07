@@ -136,6 +136,9 @@ statement error 42883
 SELECT max(doc) FROM j
 
 statement error 42883
+SELECT min(doc) OVER () FROM j
+
+statement error 42883
 SELECT row_number() OVER (PARTITION BY doc) FROM j
 
 statement error 42883

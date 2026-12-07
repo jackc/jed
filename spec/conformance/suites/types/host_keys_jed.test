@@ -332,6 +332,9 @@ statement error 42883
 SELECT min(v) FROM op
 
 statement error 42883
+SELECT max(v) OVER () FROM op
+
+statement error 42883
 SELECT v FROM op UNION SELECT v FROM op
 
 query I nosort

@@ -1598,9 +1598,16 @@ pub(crate) fn resolve_scalar_array_operands(
     // bare `ARRAY[…]` constructor, re-resolve the array with `x`'s type as the element hint so the
     // constructor adapts (`c = ANY(ARRAY[1,2])` over an i32 column → i32[]). Harmless for a
     // column / cast operand (it ignores the hint).
-    let (ra, at) = match ctx_of(&lt) {
-        Some(s) if !is_adaptable_operand(lhs) => {
+    let (ra, at) = match (ctx_of(&lt), &lt) {
+        (Some(s), _) if !is_adaptable_operand(lhs) => {
             re_resolve(scope, array, Some(s), fa, agg, params)?
+        }
+        // A host type has no scalar context, so its string literals are read by the type's input
+        // here, as a scalar context adapts them for a built-in (array-functions.md §11.5 item 15).
+        (None, ResolvedType::Host(h))
+            if !is_adaptable_operand(lhs) && matches!(array, Expr::Array(..)) =>
+        {
+            host_array_ctor(array, h, fa)?
         }
         _ => fa.into_pair(),
     };
@@ -2477,24 +2484,26 @@ pub(crate) fn require_numeric_operand(ty: &ResolvedType) -> Result<()> {
 /// across these families but never compares across them.
 pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Result<()> {
     use ResolvedType::{
-        Array, Bool, Bytea, Composite, Date, Decimal, Float, Int, Interval, Json, JsonPath, Jsonb,
-        Null, Range, Text, Timestamp, Timestamptz,
+        Array, Bool, Bytea, Composite, Date, Decimal, Float, Int, Interval, Jsonb, Null, Range,
+        Text, Timestamp, Timestamptz,
     };
     match (lt, rt) {
         // json is NOT comparable: PostgreSQL ships no btree/hash operator class for `json`, so jed
         // matches it (spec/design/json.md §5). ANY json comparison — even json × json, json × jsonb,
         // or json × a bare NULL — is `42883` (operator does not exist), distinct from the
         // cross-family `42804` other types use. Must precede the jsonb arms so json × jsonb is 42883.
-        (Json, _) | (_, Json) => Err(EngineError::new(
-            SqlState::UndefinedFunction,
-            "operator does not exist: json is not comparable",
-        )),
-        // jsonpath is likewise NOT comparable (PG ships no opclass — jsonpath.md §1): every
-        // comparison is `42883`.
-        (JsonPath, _) | (_, JsonPath) => Err(EngineError::new(
-            SqlState::UndefinedFunction,
-            "operator does not exist: jsonpath is not comparable",
-        )),
+        // jsonpath (jsonpath.md §1) and a host type registered not comparable (host-types.md §2.3)
+        // answer the same way: the rule is the type's `equality = "none"` (layout-classes.md §13.3).
+        _ if !lt.equatable() || !rt.equatable() => {
+            let t = if lt.equatable() { rt } else { lt };
+            Err(EngineError::new(
+                SqlState::UndefinedFunction,
+                format!(
+                    "operator does not exist: {} is not comparable",
+                    t.type_name()
+                ),
+            ))
+        }
         // An enum compares only with a value of its own enum type (or a bare NULL), by sort key.
         // Another enum type or any typed non-enum operand is `42883` — PostgreSQL's "operator does
         // not exist: mood = text" (spec/design/enum.md §6), not jed's cross-family 42804.

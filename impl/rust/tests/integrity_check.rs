@@ -341,6 +341,11 @@ const GOLDEN_SKIPS: &[(&str, &[(&str, &str)])] = &[
         "collation_skew_corrupt.jed",
         &[("t_name_idx", kinds::SKIP_MISSING_LOADED_DATA)],
     ),
+    // Opened without the layouts extension: icase's custom key is unknown (host-types.md §2.3).
+    (
+        "host_layouts_table.jed",
+        &[("s_v", kinds::SKIP_MISSING_HOST_TYPE)],
+    ),
     (
         "unparsable_definitions.jed",
         &[

@@ -731,3 +731,87 @@ fn host_bytes_wide_key_at(n: usize) {
     db.close().unwrap();
     let _ = std::fs::remove_file(&path);
 }
+
+/// The custom-key and not-comparable registration errors, and a reopen under a registration of a
+/// different kind (host-types.md §2.3, §9): the recorded kind is part of the layout, so a mismatch
+/// makes the type unavailable while the table's other columns stay readable. Mirrors Go's
+/// TestHostTypeKeyKinds.
+#[test]
+fn host_type_key_kinds() {
+    let input = |s: &str| -> jed::Result<Vec<u8>> { Ok(s.as_bytes().to_vec()) };
+    let output = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let lower = |b: &[u8]| b.to_ascii_lowercase();
+    for (ty, want) in [
+        (
+            HostType::new("k", "test/k", input, output)
+                .with_key(lower)
+                .not_comparable(),
+            "a custom key and not comparable cannot be combined",
+        ),
+        (
+            HostType::new_bytes("k", "test/k", 4, input, output).with_key(lower),
+            "needs layout class varbytes",
+        ),
+        (
+            num_type("k", HostIntClass::Int32).not_comparable(),
+            "needs layout class varbytes",
+        ),
+    ] {
+        match Environment::builder().register_type(ty) {
+            Err(e) => assert!(
+                e.code() == "22023" && e.message.contains(want),
+                "got {} {}, want 22023 {want}",
+                e.code(),
+                e.message
+            ),
+            Ok(_) => panic!("registered; want 22023 {want}"),
+        }
+    }
+
+    let path = tmp("key_kinds.jed");
+    let env =
+        |ty: HostType| -> Environment { Environment::builder().register_type(ty).unwrap().build() };
+    let keyed = || HostType::new("ci", "test/ci", input, output).with_key(lower);
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                environment: env(keyed()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id i32 PRIMARY KEY, v ci)",
+        "INSERT INTO t VALUES (1, 'A'), (2, 'b')",
+    ] {
+        assert_eq!(run(&db, sql), "", "{sql}");
+    }
+    db.close().unwrap();
+    for (ty, want) in [
+        (
+            HostType::new("ci", "test/ci", input, output),
+            "written with layout varbytes with a custom key, but layout varbytes is registered",
+        ),
+        (
+            HostType::new("ci", "test/ci", input, output).not_comparable(),
+            "written with layout varbytes with a custom key, but layout varbytes, not comparable is registered",
+        ),
+    ] {
+        let db = open(&path, env(ty));
+        let got = run(&db, "SELECT v FROM t");
+        assert!(
+            got.starts_with("ERROR XX002: ") && got.contains(want),
+            "got {got}, want XX002 {want}"
+        );
+        assert_eq!(run(&db, "SELECT id FROM t ORDER BY id"), "1; 2");
+        db.close().unwrap();
+    }
+    // The matching registration reads the key's order back.
+    let db = open(&path, env(keyed()));
+    assert_eq!(run(&db, "SELECT id FROM t WHERE v = 'a'"), "1");
+    db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
+}

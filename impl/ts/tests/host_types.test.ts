@@ -3,8 +3,9 @@
 // result, the version-mismatch verdict, the GiST bound size limit, the reopen verdict without the
 // extension — and the host_inet_table.jed golden (format v67, §8), written byte-identically and read
 // back clean under the inet example extension — and, for the layout classes (§2.1), the class
-// registration errors, the layout-mismatch verdict and the host_layouts_table.jed golden (format v68)
-// under the layouts example extension.
+// registration errors, the layout-mismatch verdict and the host_layouts_table.jed golden (format v69)
+// under the layouts example extension; and, for the kinds of §2.3, the custom-key and not-comparable
+// registration errors and the kind-mismatch verdict.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,6 +30,7 @@ import {
 } from "../src/lib.ts";
 import { Engine, execute } from "../src/tooling.ts";
 import { toImage } from "../src/format.ts";
+import { validHostDescriptor } from "../src/host_type.ts";
 import { boolValue, render, textValue } from "../src/value.ts";
 import { specPath } from "./tomlmini.ts";
 import { bytesEqual } from "./util.ts";
@@ -416,10 +418,10 @@ function layoutsEnv(): Environment {
 // host_layouts_table.jed's page size.
 const HOST_LAYOUTS_GOLDEN_PAGE_SIZE = 1024;
 
-// The host_layouts_table.jed statements (format v68, host-types.md §8) under the layouts example
+// The host_layouts_table.jed statements (format v69, host-types.md §8) under the layouts example
 // extension: integer- and bytes(n)-class host columns, keys, arrays, a composite field, a domain,
-// B-tree and GiST indexes, and a bytes(3) primary key. Must match spec/fileformat/verify.rb's
-// HOST_LAYOUTS_TABLE.
+// B-tree and GiST indexes, a bytes(3) primary key, and a custom-key (icase) index beside a
+// non-comparable (opaque) column. Must match spec/fileformat/verify.rb's HOST_LAYOUTS_TABLE.
 const HOST_LAYOUTS_GOLDEN_SQL = [
   "CREATE TYPE pair AS (x ord32, y hex3)",
   "CREATE DOMAIN pos AS ord32",
@@ -438,6 +440,9 @@ const HOST_LAYOUTS_GOLDEN_SQL = [
   "CREATE INDEX t_e ON t USING gist (e)",
   "CREATE TABLE k (k hex3 PRIMARY KEY, v ord16 DEFAULT '#9', w hex8 DEFAULT NULL, x hex3 DEFAULT 'abcdef')",
   "INSERT INTO k (k, v) VALUES ('0a0000', '#1'), ('000a00', '#2'), ('00000a', '#3')",
+  "CREATE TABLE s (id i32 PRIMARY KEY, v icase, w opaque)",
+  "INSERT INTO s VALUES (1, 'Bb', 'x'), (2, 'a', NULL), (3, 'C', 'Y'), (4, NULL, 'z')",
+  "CREATE UNIQUE INDEX s_v ON s (v)",
 ];
 
 const HOST_LAYOUTS_FIXTURE = specPath("fileformat/fixtures/host_layouts_table.jed");
@@ -534,6 +539,121 @@ test("host type layout mismatch", () => {
     assert.equal(run(db, "SELECT id FROM t"), "1");
   } finally {
     db.close();
+  }
+});
+
+// The custom-key and not-comparable registration errors, and a reopen under a registration of a
+// different kind (host-types.md §2.3, §9): the recorded kind is part of the layout, so a mismatch
+// makes the type unavailable while the table's other columns stay readable.
+test("host type key kinds", () => {
+  const textIn = (s: string): Uint8Array => UTF8.encode(s);
+  const textOut = (b: Uint8Array): string => UTF8_DECODE.decode(b);
+  const lower = (b: Uint8Array): Uint8Array => UTF8.encode(UTF8_DECODE.decode(b).toLowerCase());
+  for (const [spec, want] of [
+    [
+      {
+        name: "k",
+        componentId: "test/k",
+        input: textIn,
+        output: textOut,
+        key: lower,
+        comparable: false,
+      },
+      "a custom key and not comparable cannot be combined",
+    ],
+    [
+      {
+        name: "k",
+        componentId: "test/k",
+        class: "bytes(4)",
+        input: textIn,
+        output: textOut,
+        key: lower,
+      },
+      "needs layout class varbytes",
+    ],
+    [
+      {
+        name: "k",
+        componentId: "test/k",
+        class: "int32",
+        input: decimalIn,
+        output: decimalOut,
+        comparable: false,
+      },
+      "needs layout class varbytes",
+    ],
+  ] as const) {
+    assert.throws(
+      () => Environment.builder().registerType(spec),
+      (e: unknown) => e instanceof EngineError && e.code() === "22023" && e.message.includes(want),
+      want,
+    );
+  }
+
+  const path = join(scratch, "key-kinds.jed");
+  const env = (spec: { key?: typeof lower; comparable?: boolean }): Environment =>
+    Environment.builder()
+      .registerType({ name: "ci", componentId: "test/ci", input: textIn, output: textOut, ...spec })
+      .build();
+  let db = createDatabase(path, { skipFsync: true, environment: env({ key: lower }) });
+  db.execute("CREATE TABLE t (id i32 PRIMARY KEY, v ci)");
+  db.execute("INSERT INTO t VALUES (1, 'A'), (2, 'b')");
+  db.close();
+  for (const [spec, want] of [
+    [{}, "written with layout varbytes with a custom key, but layout varbytes is registered"],
+    [
+      { comparable: false },
+      "written with layout varbytes with a custom key, but layout varbytes, not comparable is registered",
+    ],
+  ] as const) {
+    db = openDatabase(path, { skipFsync: true, environment: env(spec) });
+    try {
+      assert.throws(
+        () => db.query("SELECT v FROM t"),
+        (e: unknown) =>
+          e instanceof EngineError && e.code() === "XX002" && e.message.includes(want),
+        want,
+      );
+      assert.equal(run(db, "SELECT id FROM t ORDER BY id"), "1; 2");
+    } finally {
+      db.close();
+    }
+  }
+  // The matching registration reads the key's order back.
+  db = openDatabase(path, { skipFsync: true, environment: env({ key: lower }) });
+  try {
+    assert.equal(run(db, "SELECT id FROM t WHERE v = 'a'"), "1");
+  } finally {
+    db.close();
+  }
+});
+
+// The descriptor's flags bits (host-types.md §8, format v69): bits 0–4 are a kind — 0, 0x07 (custom
+// key) or 0x18 (not comparable), the last two on varbytes only — beside bit 6; anything else is XX001.
+test("host type descriptor kind bits", () => {
+  const varbytes = 0;
+  const bytes = 7;
+  const int32 = 3;
+  for (const [classCode, width, flags, ok] of [
+    [varbytes, 0, 0x00, true],
+    [varbytes, 0, 0x07, true],
+    [varbytes, 0, 0x18, true],
+    [varbytes, 0, 0x47, true],
+    [varbytes, 0, 0x58, true],
+    [varbytes, 0, 0x01, false],
+    [varbytes, 0, 0x1f, false],
+    [varbytes, 0, 0x20, false],
+    [varbytes, 0, 0x80, false],
+    [bytes, 16, 0x07, false],
+    [bytes, 16, 0x18, false],
+    [int32, 0, 0x18, false],
+  ] as const) {
+    assert.equal(
+      validHostDescriptor("k", "test/k", classCode, width, flags),
+      ok,
+      `class ${classCode} flags 0x${flags.toString(16)}`,
+    );
   }
 });
 

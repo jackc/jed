@@ -104,6 +104,7 @@ import {
 } from "./eval_ops.ts";
 import {
   hostBinaryCandidate,
+  hostLiteralConst,
   hostRegistryOf,
   reconcileHostArrayComparison,
   reconcileHostComparison,
@@ -115,7 +116,7 @@ import {
   starColumnAvailable,
   unavailableHost,
 } from "./host_resolve.ts";
-import { parseHost, preloadedOfScalar, UUID_HOST } from "./host_type.ts";
+import { type HostTypeEntry, parseHost, preloadedOfScalar, UUID_HOST } from "./host_type.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import { castTrapClass } from "./trap_class.ts";
 import { castArrayTypmod, coerceStringToArray, overflow, typeError } from "./store.ts";
@@ -1438,6 +1439,32 @@ function resolveRowExpr(
     node: { kind: "row", fields: nodes },
     type: { kind: "composite", name: null, fields },
   };
+}
+
+// hostArrayCtor resolves a bare ARRAY[…] constructor beside an operand of host type t: each bare
+// string literal element is read by the type's input, every other element resolves as it would
+// alone, and the elements unify as in any constructor (array-functions.md §11.5 item 15).
+function hostArrayCtor(
+  scope: Scope,
+  e: Of<"array">,
+  t: HostTypeEntry,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  if (e.elements.length === 0) return resolve(scope, e, null, ag, params);
+  const nodes: RExpr[] = [];
+  const elemTypes: ResolvedType[] = [];
+  for (const el of e.elements) {
+    if (el.kind === "literal" && el.literal.kind === "text") {
+      nodes.push(hostLiteralConst(t, el));
+      elemTypes.push({ kind: "host", t });
+      continue;
+    }
+    const { node, type } = resolve(scope, el, null, ag, params);
+    nodes.push(node);
+    elemTypes.push(type);
+  }
+  return arrayCtorNode(e.elements, nodes, elemTypes);
 }
 
 function resolveArrayExpr(
@@ -5783,7 +5810,12 @@ export function resolveScalarArrayOperands(
   // constructor adapts (`c = ANY(ARRAY[1,2])` over an i32 column → i32[]). Harmless for a
   // column / cast operand (it ignores the hint).
   const h = isAdaptableOperand(lhs) ? null : ctxOf(rl.type);
-  const ra = h !== null ? reResolve(scope, array, h, fa, ag, params) : fa;
+  let ra = h !== null ? reResolve(scope, array, h, fa, ag, params) : fa;
+  // A host type has no scalar context, so its string literals are read by the type's input here, as
+  // a scalar context adapts them for a built-in (array-functions.md §11.5 item 15).
+  if (h === null && !isAdaptableOperand(lhs) && rl.type.kind === "host" && array.kind === "array") {
+    ra = hostArrayCtor(scope, array, rl.type.t, ag, params);
+  }
   // If the array resolved to E[] and `x` is an adaptable bare literal, adapt `x` to E (with a range
   // check) — exactly the operand pairing `=` uses (`5 = ANY(i32[]_col)` lands `x` on i32).
   if (ra.type.kind === "array" && isAdaptableOperand(lhs)) {

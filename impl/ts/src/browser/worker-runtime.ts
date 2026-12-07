@@ -25,6 +25,7 @@ export type {
   HostIntTypeSpec,
   HostOperatorSpec,
   HostTypeInput,
+  HostTypeKey,
   HostTypeOutput,
   HostTypeSpec,
 } from "../host_type.ts";

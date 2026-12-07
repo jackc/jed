@@ -6163,12 +6163,19 @@ pub(crate) fn gin_element_term(elem: &ColType, v: &Value) -> Result<Vec<u8>> {
         }
         // A host element's term is its class's built-in term (layout-classes.md §13.1): an
         // integer class's integer term, a bytes(n) body as uuid's fixed term, a varbytes body as
-        // bytea's (cut at MAX before framing).
+        // bytea's (cut at MAX before framing). A custom-key element's term is its key as a bytea
+        // term (host-types.md §2.3).
         (_, Value::Host(h)) if h.as_int().is_none() && h.ty.class() != LayoutClass::Bytes => {
+            if h.ty.custom_key() && h.ty.key.is_none() {
+                return Err(h.ty.unavailable_err());
+            }
+            if let Some(k) = h.custom_key_bytes() {
+                return Ok(crate::encoding::encode_terminated(&k[..k.len().min(MAX)]));
+            }
             let b = h.body();
             return Ok(crate::encoding::encode_terminated(&b[..b.len().min(MAX)]));
         }
-        (_, Value::Host(h)) => h.key(),
+        (_, Value::Host(h)) => h.key()?,
         (_, Value::Decimal(d)) => d.encode_key(),
         (_, Value::Jsonb(doc)) => crate::json::jsonb_key(doc),
         (ColType::Composite { .. } | ColType::Enum(_), _) => encode_key_ct(elem, v, None)?,
@@ -6404,8 +6411,9 @@ pub(crate) fn encode_key_value(
             }
         }
         Value::Bytea(b) => encode_terminated(b),
-        // A host value keys as the built-in value of its class (host-types.md §8).
-        Value::Host(h) => h.key(),
+        // A host value keys as the built-in value of its class (host-types.md §8), a custom-key
+        // value as its key (§2.3).
+        Value::Host(h) => h.key()?,
         Value::Decimal(d) => d.encode_key(),
         Value::Interval(iv) => iv.encode_key(),
         Value::Float64(f) => encode_f64_key(*f),
@@ -6580,7 +6588,7 @@ pub(crate) fn encode_composite_key(fields: &[ColField], vals: &[Value]) -> Resul
 /// itself keyable (§2.15).
 pub(crate) fn is_array_keyable(ty: &Type) -> bool {
     ty.array_element()
-        .is_some_and(|e| is_keyable_scalar(e) || e.is_enum() || e.is_host())
+        .is_some_and(|e| is_keyable_scalar(e) || e.is_enum() || (e.is_host() && e.equatable()))
 }
 
 /// Whether `ty` is a key-encodable **scalar** — the element-type gate for [`is_array_keyable`].
@@ -8257,8 +8265,12 @@ pub(crate) fn encode_value_key(pk_ty: ScalarType, v: &Value, coll: Option<&Colla
         Value::Text(s) => encode_text_bound(s, coll),
         Value::Bpchar(s) => encode_text_bound(crate::value::bpchar_trim(s), coll),
         Value::Bytea(b) => BoundKey::Key(encode_terminated(b)),
-        // A host value keys as the built-in value of its class (host-types.md §8).
-        Value::Host(h) => BoundKey::Key(h.key()),
+        // A host value keys as the built-in value of its class (host-types.md §8), a custom-key
+        // value as its key (§2.3); one with no key (an unavailable type) drops its half-bound.
+        Value::Host(h) => match h.key() {
+            Ok(k) => BoundKey::Key(k),
+            Err(_) => BoundKey::OutOfRange,
+        },
         Value::Decimal(d) => BoundKey::Key(d.encode_key()),
         Value::Interval(iv) => BoundKey::Key(iv.encode_key()),
         Value::Float32(v) if pk_ty == ScalarType::Float32 => BoundKey::Key(encode_f32_key(*v)),

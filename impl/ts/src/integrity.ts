@@ -18,6 +18,7 @@
 // It is unmetered, like compaction: no session cost or memory account is charged.
 
 import type { DecimalTypmod, TemporalTypmod } from "./types.ts";
+import { typeCustomKeyUnavailable } from "./types.ts";
 import { NO_TAG, capFirstBody, type Cap } from "./cap.ts";
 import type {
   CheckConstraint,
@@ -801,6 +802,12 @@ class Checker {
     // cannot be derived (host-types.md §9).
     if (def.kind === "gist" && !gistOpsUsable(gistOpclasses(table, def)))
       return "missing_host_type";
+    // Nor can a key over a custom-key host type whose key code is not registered (host-types.md
+    // §2.3, §9).
+    for (const ci of indexColumnOrdinals(def) ?? []) {
+      const col = table.columns[ci];
+      if (col !== undefined && typeCustomKeyUnavailable(col.type)) return "missing_host_type";
+    }
     let rindex: ResolvedIndex;
     try {
       rindex = this.target.storage.resolveIndex(table, def);

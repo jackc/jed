@@ -71,6 +71,7 @@ const cases: Record<string, Example> = {
   "host-functions": { output: ["host functions verified"] },
   "host-types": { output: ["host types verified"] },
   "host-type-classes": { output: ["host type classes verified"] },
+  "host-type-keys": { output: ["host type keys verified"] },
 };
 
 test("every website TypeScript example has an execution fixture", () => {
@@ -104,8 +105,9 @@ for (const [topic, example] of Object.entries(cases)) {
         }
       }
 
-      // The host-function, host-type and host-type-class tabs export worker-local registration; they must be
-      // loaded through extensionModule, not called in the application process.
+      // The host-function, host-type, host-type-class and host-type-key tabs export worker-local
+      // registration; they must be loaded through extensionModule, not called in the application
+      // process.
       const launcher =
         topic === "host-types"
           ? `import assert from "node:assert/strict";
@@ -144,8 +146,26 @@ try {
   await db.close();
 }
 `
-            : topic === "host-functions"
+            : topic === "host-type-keys"
               ? `import assert from "node:assert/strict";
+import { createMemoryDatabase, EngineError } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.execute("CREATE TABLE account (id i32 PRIMARY KEY, address email UNIQUE)");
+  await db.execute("INSERT INTO account VALUES (1, 'Ada@Example.com'), (2, 'grace@example.com')");
+  await assert.rejects(db.execute("INSERT INTO account VALUES (3, 'ada@example.COM')"),
+    (e) => e instanceof EngineError && e.code() === "23505");
+  await assert.rejects(db.execute("INSERT INTO account VALUES (4, 'nobody')"),
+    (e) => e instanceof EngineError && e.code() === "22P02");
+  const rows = await db.all("SELECT id, address FROM account WHERE address = 'ADA@EXAMPLE.COM'");
+  assert.deepEqual(rows.map((r) => \`\${r.id} \${r.address}\`), ["1 Ada@Example.com"]);
+  console.log("host type keys verified");
+} finally {
+  await db.close();
+}
+`
+              : topic === "host-functions"
+                ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -156,7 +176,7 @@ try {
   await db.close();
 }
 `
-              : 'await import("./example.ts");\n';
+                : 'await import("./example.ts");\n';
       writeFileSync(join(directory, "run.mjs"), launcher);
       // A leaked execution worker keeps the child alive and fails the timeout.
       const { stdout } = await run(process.execPath, ["run.mjs"], {

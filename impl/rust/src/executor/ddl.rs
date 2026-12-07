@@ -604,8 +604,9 @@ impl Engine {
         is_keyable_scalar(ty)
             || ty.is_range()
             || ty.is_enum()
-            // A host type keys as its body's bytea key (host-types.md §1).
-            || ty.is_host()
+            // A host type keys as its body's bytea key (host-types.md §1) or its custom key; a
+            // non-comparable one has none (§2.3).
+            || (ty.is_host() && ty.equatable())
             || is_array_keyable(ty)
             || (ty.is_composite() && self.read_snap().resolve_col_type(ty).keyable())
     }
@@ -668,7 +669,7 @@ impl Engine {
                             ),
                         ));
                     }
-                    Some(elem) if elem.is_json() => {
+                    Some(elem) if !elem.equatable() => {
                         return Err(EngineError::new(
                             SqlState::UndefinedFunction,
                             format!(
@@ -5803,6 +5804,16 @@ impl Engine {
         }
         if loaded {
             return Ok(Err(IndexDeriveSkip::LoadedData));
+        }
+        // Nor can a key over a custom-key host type whose key code is not registered
+        // (host-types.md §2.3, §9).
+        if def.column_ordinals().unwrap_or_default().iter().any(|&ci| {
+            table
+                .columns
+                .get(ci)
+                .is_some_and(|c| c.ty.custom_key_unavailable())
+        }) {
+            return Ok(Err(IndexDeriveSkip::HostType));
         }
         // A GiST index over a host type whose opclass this environment does not provide: its
         // entries cannot be derived (host-types.md §9).

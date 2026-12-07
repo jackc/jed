@@ -408,8 +408,8 @@ export class HostFunctions {
   }
 
   // bindType binds a persisted host type identity to this environment: the registered entry when the
-  // name, component and version match, else an unavailable placeholder naming the reason
-  // (host-types.md §9).
+  // name, component, version and layout (class, width, GiST flag and kind) match, else an unavailable
+  // placeholder naming the reason (host-types.md §9).
   bindType(ref: {
     name: string;
     componentId: string;
@@ -419,10 +419,16 @@ export class HostFunctions {
     const e = this.hostType(ref.name);
     const l = ref.layout;
     const same = e !== null && e.componentId === ref.componentId && e.version === ref.version;
-    if (same && e.classCode === l.classCode && e.width === l.width && e.ownGist() === l.gist) {
+    if (
+      same &&
+      e.classCode === l.classCode &&
+      e.width === l.width &&
+      e.ownGist() === l.gist &&
+      e.kind === l.kind
+    ) {
       return e;
     }
-    const key = `${ref.name}\0${ref.componentId}\0${ref.version}\0${l.classCode}\0${l.width}\0${l.gist}`;
+    const key = `${ref.name}\0${ref.componentId}\0${ref.version}\0${l.classCode}\0${l.width}\0${l.gist}\0${l.kind}`;
     const cached = this.placeholders.get(key);
     if (cached !== undefined) return cached;
     let reason: string;
