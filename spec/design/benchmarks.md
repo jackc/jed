@@ -2593,6 +2593,15 @@ lanes swung ±40% both ways; the seven over 15% re-run three times alternating, 
 were within ±2% except `decimal_group_by_high_card` +4.7% (tight), the lane that was +3% in 7b;
 recorded as small and incidental.
 
+### The floats as preloaded types (layout-classes.md §13.7, 7f)
+
+No format change. The reduced suite gains `json_float_render` and the two `any_array_f32_on_f64_pk`
+lanes (67 lanes). Two alternating runs, base `2008cefaf` (7e) and after `3db9e4f2a`, over the v72
+datasets; every checksum agrees. Geomean of the per-lane minimum: Go +1.70%, Rust −0.01%, TS +0.83%.
+The lanes over 10% (Go) and 5% (TS, including `uuid_order_by_limit` at +62.5% unpinned) were re-run
+three times alternating, pinned to one core: all within ±3% (TS `any_array_f32_on_f64_pk_fallback`
++2.7%, Go `regex_group_predicate` +1.8%, TS `uuid_order_by_limit` +0.1%).
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
