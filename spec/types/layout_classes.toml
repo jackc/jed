@@ -65,7 +65,7 @@ schema_version = 1
 [[class]]
 id = "bool"
 code = 1
-host = false
+host = true
 body_width = 1
 key = "body"
 key_width = 1

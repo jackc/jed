@@ -529,8 +529,9 @@ func spillWriteValue(w *bufio.Writer, v Value) {
 			spillWriteBytes(w, []byte(v.str()))
 			break
 		}
-		if v.hostIsInt() {
-			// An integer-class host value — tag 27: its type's interned id, then the integer.
+		if v.hostInline() {
+			// An integer- or bool-class host value — tag 27: its type's interned id, then the
+			// integer (a boolean's 0 or 1); the type's class tells the form back.
 			_ = w.WriteByte(27)
 			spillWriteU32(w, uint32(v.hostType().internID()))
 			spillWriteU64(w, uint64(v.num))

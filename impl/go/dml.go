@@ -709,7 +709,7 @@ func ginElementTerm(elem colType, v Value) ([]byte, error) {
 		if k, ok := hostKeyBytes(v); ok {
 			return encodeTerminated(cut(k)), nil
 		}
-		if !v.hostIsInt() && v.hostType().class() == layoutVarbytes {
+		if !v.hostInline() && v.hostType().class() == layoutVarbytes {
 			return encodeTerminated(cut([]byte(v.str()))), nil
 		}
 		v = v.hostCarrier()

@@ -601,7 +601,7 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 			case !es.IsInteger() && t.Elem.Host == nil && v.kind == intClassValue(es, 0).kind:
 				// A temporal element of the column's own type: every value of it has a body.
 				fits = true
-			case es.IsInteger() && t.Elem.Host != nil && v.kind == ValHost && v.hostIsInt():
+			case es.IsInteger() && t.Elem.Host != nil && v.kind == ValHost && v.hostInline():
 				// An integer-class host element: its lane value, encoded as its class's integer.
 				fits = es.InRange(v.num)
 			}

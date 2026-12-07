@@ -1,0 +1,535 @@
+# A host type of the bool layout class (spec/design/host-types.md §2.1, §8; layout-classes.md
+# §13.7 7d), through the `layouts` test extension's `flag` (host-types.md §11.1): `yes` or `no`,
+# stored, keyed and indexed as boolean is — the one-byte body, false before true, the body as its key,
+# the fixed leaf slot, the elided primary-key column, the scalar `=` GiST opclass — but not boolean:
+# every place that needs a boolean refuses it, and it compares with, stores into and references
+# boolean only through a registered cast. The paired tables (fk/bk, fh/bh, gf/gb) check that a flag
+# table takes a boolean table's plans and costs. jed-only (the extension has no PostgreSQL
+# counterpart); cross-core-checked.
+# requires: host.types, host.lane_kernels, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.check, ddl.foreign_key, ddl.gist_index, ddl.gist_scalar_index, ddl.exclusion_constraint, query.gist_scan, query.gist_scalar_scan, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.select_no_from, query.where_eq, query.order_by, query.limit, query.group_by, query.having, query.aggregates, query.distinct, query.explain, cast.explicit, cast.string_literal, types.boolean, types.i32, types.i64, types.array, func.array_containment, resource.cost_metering
+# load-extension: layouts
+
+# ---- input, output, and the class checks ---------------------------------------------------------
+
+query TT nosort
+SELECT 'yes'::flag, 'no'::flag
+----
+yes
+no
+
+# The input's own error.
+statement error 22P02
+SELECT 'true'::flag
+
+statement error 22P02
+SELECT 'YES'::flag
+
+# The functions over it, and the registered casts: boolean → flag (assignment), flag → boolean
+# (explicit).
+query TB nosort
+SELECT flag(true), flag_value('no'::flag)
+----
+yes
+false
+
+query TB nosort
+SELECT CAST(false AS flag), CAST('yes'::flag AS boolean)
+----
+no
+true
+
+# A value built in another class's form is the engine's 22000 (host-types.md §2.1): an integer for
+# a bool type, a boolean for an integer type.
+statement error 22000
+SELECT flag_from_int(1)
+
+statement error 22000
+SELECT ord_from_bool(true)
+
+# A bool-class value goes through a lane kernel as a bool lane.
+query TT nosort
+SELECT lane_flag_not('yes'::flag), lane_flag_not('no'::flag)
+----
+no
+yes
+
+# ---- order and equality by class ------------------------------------------------------------------
+
+# false before true, as boolean orders.
+query T nosort
+SELECT x FROM (VALUES ('yes'::flag), ('no'::flag), (NULL), ('yes'::flag)) v(x) ORDER BY x
+----
+no
+yes
+yes
+NULL
+
+query BBBB nosort
+SELECT 'no'::flag < 'yes'::flag, 'yes'::flag = 'yes'::flag, 'yes'::flag <> 'no'::flag, 'no'::flag IS DISTINCT FROM NULL
+----
+true
+true
+true
+true
+
+query TT nosort
+SELECT min(x), max(x) FROM (VALUES ('yes'::flag), ('no'::flag)) v(x)
+----
+no
+yes
+
+# ---- it is not boolean ----------------------------------------------------------------------------
+
+# Every place that needs a boolean refuses it (42804), as any non-boolean operand.
+statement error 42804
+SELECT 1 WHERE 'yes'::flag
+
+statement error 42804
+SELECT NOT 'yes'::flag
+
+statement error 42804
+SELECT 'yes'::flag AND true
+
+statement error 42804
+SELECT true OR 'no'::flag
+
+statement error 42804
+SELECT CASE WHEN 'yes'::flag THEN 1 ELSE 0 END
+
+statement error 42804
+SELECT count(*) FILTER (WHERE 'yes'::flag)
+
+statement error 42804
+SELECT count(*) HAVING 'yes'::flag
+
+statement error 42804
+CREATE TABLE nope (f flag CHECK (f))
+
+# Compared with boolean: 42804, no implicit cast reconciling them.
+statement error 42804
+SELECT 'yes'::flag = true
+
+statement error 42804
+SELECT true IN ('yes'::flag)
+
+# The explicit cast, and the function, make it a boolean where one is needed.
+query I nosort
+SELECT 1 WHERE CAST('yes'::flag AS boolean) AND flag_value('yes'::flag)
+----
+1
+
+# ---- tables, keys and plans -----------------------------------------------------------------------
+
+statement ok
+CREATE TABLE bools (id i32 PRIMARY KEY, b boolean)
+
+statement ok
+INSERT INTO bools VALUES (1, true), (2, false)
+
+# A flag primary key: the key is the one byte, elided from the leaf as a boolean key is.
+statement ok
+CREATE TABLE fk (k flag PRIMARY KEY, n i32)
+
+statement ok
+CREATE TABLE bk (k boolean PRIMARY KEY, n i32)
+
+statement ok
+INSERT INTO fk VALUES ('yes', 1), ('no', 2)
+
+statement ok
+INSERT INTO bk VALUES (true, 1), (false, 2)
+
+statement error 23505
+INSERT INTO fk VALUES ('yes', 3)
+
+# A boolean stores into a flag column through the assignment cast.
+statement ok
+INSERT INTO fk (k, n) SELECT b, 9 FROM bools WHERE id = 99
+
+query TI nosort
+SELECT k, n FROM fk ORDER BY k
+----
+no
+2
+yes
+1
+
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT n FROM fk WHERE k = 'yes'
+----
+0
+Filter
+conjuncts=1
+1
+Scan fk
+PK bound: k = <value>; touched=2
+
+# cost: 4
+query I nosort
+SELECT n FROM fk WHERE k = 'yes'
+----
+1
+
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT n FROM bk WHERE k = true
+----
+0
+Filter
+conjuncts=1
+1
+Scan bk
+PK bound: k = true; touched=2
+
+# cost: 4
+query I nosort
+SELECT n FROM bk WHERE k = true
+----
+1
+
+# A flag stored into a boolean column, or a boolean column referencing a flag key, is 42804.
+statement error 42804
+INSERT INTO bools (id, b) SELECT 3, k FROM fk
+
+statement error 42804
+UPDATE bools SET b = 'yes'::flag
+
+statement error 42804
+CREATE TABLE ref (id i32 PRIMARY KEY, k boolean REFERENCES fk (k))
+
+# A foreign key between flags.
+statement ok
+CREATE TABLE ref (id i32 PRIMARY KEY, k flag REFERENCES fk (k))
+
+statement ok
+INSERT INTO ref VALUES (1, 'yes'), (2, NULL)
+
+statement ok
+DELETE FROM fk WHERE k = 'no'
+
+statement error 23503
+DELETE FROM fk WHERE k = 'yes'
+
+# A composite key with a flag member, paired with the boolean table of the same shape.
+statement ok
+CREATE TABLE fh (k flag, id i32, v flag, PRIMARY KEY (k, id))
+
+statement ok
+CREATE TABLE bh (k boolean, id i32, v boolean, PRIMARY KEY (k, id))
+
+statement ok
+INSERT INTO fh SELECT flag(i % 3 = 0), i, flag(i % 2 = 0) FROM generate_series(1, 40) AS s(i)
+
+statement ok
+INSERT INTO bh SELECT i % 3 = 0, i, i % 2 = 0 FROM generate_series(1, 40) AS s(i)
+
+statement ok
+CREATE INDEX fh_v ON fh (v)
+
+statement ok
+CREATE INDEX bh_v ON bh (v)
+
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM fh WHERE k = 'yes' AND id < 10
+----
+0
+Filter
+conjuncts=2
+1
+Scan fh
+PK bound: k = <value> and id < 10; touched=2
+
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM bh WHERE k = true AND id < 10
+----
+0
+Filter
+conjuncts=2
+1
+Scan bh
+PK bound: k = true and id < 10; touched=2
+
+# cost: 16
+query I nosort
+SELECT id FROM fh WHERE k = 'yes' AND id < 10 ORDER BY id
+----
+3
+6
+9
+
+# cost: 16
+query I nosort
+SELECT id FROM bh WHERE k = true AND id < 10 ORDER BY id
+----
+3
+6
+9
+
+# An index seek on the secondary index.
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM fh WHERE v = 'no' AND id > 35
+----
+0
+Filter
+conjuncts=2
+1
+Scan fh
+Index bound: using fh_v; touched=2
+
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT id FROM bh WHERE v = false AND id > 35
+----
+0
+Filter
+conjuncts=2
+1
+Scan bh
+Index bound: using bh_v; touched=2
+
+# cost: 743
+query I nosort
+SELECT id FROM fh WHERE v = 'no' AND id > 35 ORDER BY id
+----
+37
+39
+
+# cost: 743
+query I nosort
+SELECT id FROM bh WHERE v = false AND id > 35 ORDER BY id
+----
+37
+39
+
+# ORDER BY, GROUP BY and DISTINCT by class.
+query TTI nosort
+SELECT k, v, count(*) FROM fh GROUP BY k, v ORDER BY k DESC, v
+----
+yes
+no
+7
+yes
+yes
+6
+no
+no
+13
+no
+yes
+14
+
+query T nosort
+SELECT DISTINCT v FROM fh ORDER BY v
+----
+no
+yes
+
+query I nosort
+SELECT count(DISTINCT (k, v)) FROM fh
+----
+4
+
+# UPDATE and DELETE through the key.
+statement ok
+UPDATE fh SET v = 'yes' WHERE k = 'no' AND id = 1
+
+statement ok
+DELETE FROM fh WHERE k = 'yes' AND id > 30
+
+query TTI nosort
+SELECT k, v, id FROM fh WHERE id IN (1, 33, 36, 2) ORDER BY id
+----
+no
+yes
+1
+no
+yes
+2
+
+# ---- arrays ---------------------------------------------------------------------------------------
+
+query T nosort
+SELECT ARRAY['yes'::flag, NULL, 'no'::flag]
+----
+{yes,NULL,no}
+
+statement ok
+CREATE TABLE fa (id i32 PRIMARY KEY, xs flag[])
+
+statement ok
+INSERT INTO fa VALUES (1, '{yes,no}'), (2, '{no,NULL}'), (3, '{}'), (4, NULL)
+
+query IT nosort
+SELECT id, xs FROM fa ORDER BY id
+----
+1
+{yes,no}
+2
+{no,NULL}
+3
+{}
+4
+NULL
+
+query I nosort
+SELECT id FROM fa WHERE xs @> '{yes}' ORDER BY id
+----
+1
+
+query T nosort
+SELECT xs FROM fa WHERE xs IS NOT NULL ORDER BY xs
+----
+{}
+{no,NULL}
+{yes,no}
+
+# ---- GiST and EXCLUDE -----------------------------------------------------------------------------
+
+# A bool-class type takes the scalar `=` GiST opclass (gist.md §6): the same index, plan and cost
+# as over boolean.
+statement ok
+CREATE TABLE gf (id i32 PRIMARY KEY, v flag)
+
+statement ok
+CREATE TABLE gb (id i32 PRIMARY KEY, v boolean)
+
+statement ok
+INSERT INTO gf SELECT i, flag(i % 10 = 0) FROM generate_series(1, 200) AS s(i)
+
+statement ok
+INSERT INTO gb SELECT i, i % 10 = 0 FROM generate_series(1, 200) AS s(i)
+
+statement ok
+CREATE INDEX gf_v ON gf USING gist (v)
+
+statement ok
+CREATE INDEX gb_v ON gb USING gist (v)
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM gf WHERE v = 'yes'
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+39
+1
+Filter
+conjuncts=1
+1
+37
+2
+Scan gf
+GiST bound: using gf_v; touched=1
+1
+36
+
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM gb WHERE v = true
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+39
+1
+Filter
+conjuncts=1
+1
+37
+2
+Scan gb
+GiST bound: using gb_v; touched=1
+1
+36
+
+# cost: 810
+query I nosort
+SELECT count(*) FROM gf WHERE v = 'yes'
+----
+20
+
+# cost: 810
+query I nosort
+SELECT count(*) FROM gb WHERE v = true
+----
+20
+
+# Statistics read the class: the same estimates as over boolean.
+# cost: 1402
+statement ok
+ANALYZE gf
+
+# cost: 1402
+statement ok
+ANALYZE gb
+
+query ITTII nosort
+EXPLAIN SELECT id FROM gf WHERE v = 'no'
+----
+0
+Filter
+conjuncts=1
+1
+38
+1
+Scan gf
+GiST bound: using gf_v; touched=2
+1
+36
+
+query ITTII nosort
+EXPLAIN SELECT id FROM gb WHERE v = false
+----
+0
+Filter
+conjuncts=1
+1
+38
+1
+Scan gb
+GiST bound: using gb_v; touched=2
+1
+36
+
+query ITTII nosort
+EXPLAIN SELECT id FROM gf WHERE v <> 'no'
+----
+0
+Filter
+conjuncts=1
+20
+421
+1
+Scan gf
+Full scan; touched=2
+200
+201
+
+query ITTII nosort
+EXPLAIN SELECT id FROM gb WHERE v <> false
+----
+0
+Filter
+conjuncts=1
+20
+421
+1
+Scan gb
+Full scan; touched=2
+200
+201
+
+# EXCLUDE … WITH = takes the scalar `=` opclass; a duplicate is 23P01, NULLs never conflict.
+statement ok
+CREATE TABLE gx (a flag, EXCLUDE USING gist (a WITH =))
+
+statement ok
+INSERT INTO gx VALUES ('yes'), ('no'), (NULL), (NULL)
+
+statement error 23P01
+INSERT INTO gx VALUES ('no')
+
+# ---- registration-level answers -------------------------------------------------------------------
+
+# A flag takes no type modifier.
+statement error 0A000
+CREATE TABLE tm (f flag(1))

@@ -25,7 +25,7 @@ func memValueBytes(v Value) int64 {
 				return memoryValue + int64(len(body))
 			}
 		}
-		if v.hostIsInt() || v.hostType().class() == layoutBytes {
+		if v.hostInline() || v.hostType().class() == layoutBytes {
 			return memoryValue
 		}
 		return memoryValue + int64(len(v.str()))

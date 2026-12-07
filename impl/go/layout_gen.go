@@ -58,7 +58,7 @@ type layoutClassInfo struct {
 
 // layoutClasses is every class, indexed by layoutClass.
 var layoutClasses = [...]layoutClassInfo{
-	{class: layoutBool, name: "bool", bodyWidth: 1, keyIsBody: true, keyWidth: 1, equalityBytes: true, orderBytes: true, integer: false, numeric: false, stringClass: false, code: 1, host: false},
+	{class: layoutBool, name: "bool", bodyWidth: 1, keyIsBody: true, keyWidth: 1, equalityBytes: true, orderBytes: true, integer: false, numeric: false, stringClass: false, code: 1, host: true},
 	{class: layoutInt16, name: "int16", bodyWidth: 2, keyIsBody: true, keyWidth: 2, equalityBytes: true, orderBytes: true, integer: true, numeric: true, stringClass: false, code: 2, host: true},
 	{class: layoutInt32, name: "int32", bodyWidth: 4, keyIsBody: true, keyWidth: 4, equalityBytes: true, orderBytes: true, integer: true, numeric: true, stringClass: false, code: 3, host: true},
 	{class: layoutInt64, name: "int64", bodyWidth: 8, keyIsBody: true, keyWidth: 8, equalityBytes: true, orderBytes: true, integer: true, numeric: true, stringClass: false, code: 4, host: true},

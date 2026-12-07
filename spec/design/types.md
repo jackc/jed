@@ -133,6 +133,13 @@ type codes (`16`, `24`, `9`, `10`), precision typmods (§16), calendar arithmeti
 literals, time-zone rules ([timezones.md](timezones.md)), casts and range types are their own and
 do not change; their values keep their inline forms.
 
+**`boolean` is a preloaded type** too ([layout-classes.md §13.7](layout-classes.md) 7d): of layout
+class `bool`, with the literal forms of §9 (`boolin`) and `t`/`f` (`boolout`) as its input and
+output. Its names (`bool` included), stable type code `5`, three-valued logic and connectives
+(§9), casts and catalog rows are its own and do not change, and it stays the type every place that
+needs a boolean holds; its values keep their inline form. A host type of class `bool`
+([host-types.md §2.1](host-types.md)) has its bytes but is not `boolean`.
+
 ## 3. Integer overflow: trap, never wrap
 
 When an operation would produce a value outside a type's range, the engine **traps** —

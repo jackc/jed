@@ -113,9 +113,9 @@ is no range over a host type.
 ### 2.1 The layout class
 
 A type registered as above has class `varbytes`. A host may instead register a type of class
-`int16`, `int32`, `int64` or `bytes(n)` with `1 ≤ n ≤ 255`
-([layout-classes.md §14](layout-classes.md) items 5 and 6; the classes a host may claim are the
-`host = true` rows of [../types/layout_classes.toml](../types/layout_classes.toml)). The class
+`int16`, `int32`, `int64`, `bool` or `bytes(n)` with `1 ≤ n ≤ 255`
+([layout-classes.md §14](layout-classes.md) items 5 and 6, §13.7 7d; the classes a host may claim
+are the `host = true` rows of [../types/layout_classes.toml](../types/layout_classes.toml)). The class
 fixes the type's bytes (§8) and what its input, output and kernels see: a **lane value**
 ([layout-classes.md §6](layout-classes.md)), so host code never handles a byte order.
 
@@ -123,6 +123,7 @@ fixes the type's bytes (§8) and what its input, output and kernels see: a **lan
 |---|---|---|---|
 | `varbytes`, `bytes(n)` | `[]byte` | `Vec<u8>` / `&[u8]` | `Uint8Array` |
 | `int16`, `int32`, `int64` | `int64` | `i64` | `bigint` |
+| `bool` | `bool` | `bool` | `boolean` |
 
 | | Go | Rust | TS |
 |---|---|---|---|
@@ -130,6 +131,9 @@ fixes the type's bytes (§8) and what its input, output and kernels see: a **lan
 | integer type | `NewHostIntType(name, componentID, class, input, output)`, `class` one of `HostInt16`, `HostInt32`, `HostInt64` | `HostType::new_int(name, component_id, class, input, output)`, `class` one of `HostIntClass::{Int16, Int32, Int64}` | `{ …, class: "int16" \| "int32" \| "int64" }` |
 | integer input | `func(text string) (int64, error)` | `Fn(&str) -> Result<i64>` | `(text: string) => bigint` |
 | integer output | `func(v int64) string` | `Fn(i64) -> String` | `(v: bigint) => string` |
+| bool type | `NewHostBoolType(name, componentID, input, output)` | `HostType::new_bool(name, component_id, input, output)` | `{ …, class: "bool" }` |
+| bool input | `func(text string) (bool, error)` | `Fn(&str) -> Result<bool>` | `(text: string) => boolean` |
+| bool output | `func(v bool) string` | `Fn(bool) -> String` | `(v: boolean) => string` |
 
 A `bytes(n)` type's input and output are those of a `varbytes` type. The TS `class` field is
 optional and `"varbytes"` by default.
@@ -141,19 +145,28 @@ result, a kernel's result, a cast function's result, and a bound parameter.
 |---|---|
 | An integer outside the class's range (`int16`: −32768 … 32767; `int32`: −2³¹ … 2³¹−1) | `22003` *value out of range for type NAME* |
 | A `bytes(n)` value that is not exactly `n` bytes | `22000` *a value of host type NAME must be N bytes, not M* |
-| A value built as bytes for an integer type, or as an integer for a bytes type | `22000` *a value of host type NAME must be built from an integer* / *… from bytes* |
+| A value built in another class's form: bytes or a boolean for an integer type, an integer or a boolean for a bytes type, bytes or an integer for a `bool` type | `22000` *a value of host type NAME must be built from an integer* / *… from bytes* / *… from a boolean*, naming the type's own form |
 
-**Registration errors**, beside §2's: a `bytes(n)` width outside 1 … 255 is `22023`; in TS, a
-`class` that is not one of the forms above is `22023`.
+**Registration errors**, beside §2's: a `bytes(n)` width outside 1 … 255 is `22023`; a `bool`
+type with a type modifier (§2.5) is `22023` *host type NAME: a bool class takes no type modifier*;
+in TS, a `class` that is not one of the forms above is `22023`.
 
-A `bool` class follows (§12); the other classes need the custom equality, order and key of
+**A `bool` type is not `boolean`** ([layout-classes.md §13.7](layout-classes.md) 7d item 3). Its
+class gives it what `boolean`'s bytes have — the one-byte body, false before true, the body as its
+key, the fixed leaf slot, the elided primary-key column, the scalar `=` GiST opclass and
+`EXCLUDE … WITH =` (§4), equality on stored bytes, the `bool` lane — but `WHERE`, `HAVING`, `ON`,
+`CHECK`, `CASE WHEN`, `FILTER`, `AND`/`OR`/`NOT` and every other place that needs a boolean refuse
+it with their existing `42804`; no registered cast applies there (§5.2, §12). Against `boolean` it
+is any other host type (§2.2's last item).
+
+The other classes need the custom equality, order and key of
 [layout-classes.md §5](layout-classes.md) first.
 
 ### 2.2 Preloaded types
 
 Every environment starts with jed's **preloaded types**, entered by the engine through this
 section's path before any host registration ([layout-classes.md §13.2](layout-classes.md)). Today
-there are nine, entered in this order: **`uuid`**, class `bytes(16)`, whose input and output are
+there are ten, entered in this order: **`uuid`**, class `bytes(16)`, whose input and output are
 `uuid_in` and `uuid_out` ([types.md §14](types.md)); **`bytea`**, class `varbytes`, whose input
 and output are `byteain` and `byteaout` ([types.md §13](types.md),
 [layout-classes.md §13.7](layout-classes.md)); the integers **`i16`**, **`i32`** and **`i64`**,
@@ -162,17 +175,20 @@ classes `int16`, `int32` and `int64`, whose input and output are `int2in`/`int4i
 the temporal types **`date`**, class `int32`, and **`time`**, **`timestamp`** and
 **`timestamptz`**, class `int64`, whose input and output are the existing literal parsing and
 canonical rendering ([date.md](date.md) §2–§3, [time.md](time.md) §2–§3,
-[timestamp.md](timestamp.md) §3–§4; 7c of layout-classes.md §13.7). A preloaded type is a jed
+[timestamp.md](timestamp.md) §3–§4; 7c of layout-classes.md §13.7); and **`boolean`**, class
+`bool`, whose input and output are `boolin` (the literal forms, [grammar.md §36](grammar.md)) and
+`boolout` (`t`, `f`; 7d of layout-classes.md §13.7). A preloaded type is a jed
 type, not host code: it is held to the corpus, pure and metered, and it differs from a
 host-registered type in exactly these ways:
 
 - **Its name is a built-in name**, its aliases included (`int`, `integer`, `bigint`, `smallint`,
   `int2`, `int4`, `int8`, `time without time zone`, `timestamp without time zone`, `timestamp with
-  time zone`). Registering a host type of that name is `42710`, a host cast between it and another
+  time zone`, `bool`). Registering a host type of that name is `42710`, a host cast between it and another
   built-in type is `0A000`, and `CREATE TYPE`, `DROP TYPE` and `ALTER TYPE` of it answer as for any
   built-in type (§2's host-type answers do not apply).
 - **It is persisted by its stable type code** (`uuid` = `8`, `bytea` = `7`, `i16` = `1`, `i32` =
-  `2`, `i64` = `3`, `date` = `16`, `time` = `24`, `timestamp` = `9`, `timestamptz` = `10`), with its
+  `2`, `i64` = `3`, `date` = `16`, `time` = `24`, `timestamp` = `9`, `timestamptz` = `10`,
+  `boolean` = `5`), with its
   typmod slot where it has one (`time(p)`, `timestamp(p)`, `timestamptz(p)`, [format.md](../fileformat/format.md)) and no code-25
   descriptor (§8); the code implies the class and width, so no file changes.
 - **It is always available**: it is admitted on an attached database's table, and §9 never applies.
@@ -183,13 +199,16 @@ host-registered type in exactly these ways:
   promotion, literal typing and every cast they take ([types.md §3–§6](types.md)); and the
   temporal types keep their calendar arithmetic, precision typmods ([types.md §16](types.md)),
   clock-relative literals and functions, time-zone rules ([timezones.md](timezones.md), including
-  `timestamptz`'s session-zone rendering), casts and range types.
+  `timestamptz`'s session-zone rendering), casts and range types; and `boolean` keeps three-valued
+  logic, the connectives, every cast it takes and every catalog row over it, and is the type every
+  place that needs a boolean holds by role.
 - **The host API keeps its native forms** (Go `ValUUID`, `UUIDValue` and `uuid.UUID`, `ValBytea`,
-  `ByteaValue` and `[]byte`, `ValInt` and `IntValue`, and `ValDate`, `ValTime`, `ValTimestamp`,
-  `ValTimestamptz` and their constructors; Rust's and TypeScript's `uuid`, `bytea`, integer and
-  temporal value forms): the API layer maps them to and from the type, and a preloaded value is
-  never reported as a host value (`HostTypeName` is empty for it). An integer's or a temporal
-  type's value is never a host value inside the engine either: it keeps its inline form, and only
+  `ByteaValue` and `[]byte`, `ValInt` and `IntValue`, `ValDate`, `ValTime`, `ValTimestamp`,
+  `ValTimestamptz` and their constructors, and `ValBool` and `BoolValue`; Rust's and TypeScript's
+  `uuid`, `bytea`, integer, temporal and boolean value forms): the API layer maps them to and from
+  the type, and a preloaded value is never reported as a host value (`HostTypeName` is empty for
+  it). An integer's, a temporal type's or a boolean's value is never a host value inside the engine
+  either: it keeps its inline form, and only
   the type-level machinery (the catalog binding, the registry's names) is the host path. Such a
   type's identity is its own, never its class's: `date` is not `i32`, and `time`, `timestamp`,
   `timestamptz` and `i64` are four types of class `int64`.
@@ -305,7 +324,8 @@ registering three functions together ([layout-classes.md §13.5](layout-classes.
 | integer classes | `.WithIntTypmod(in, out, apply)`, apply `func(v int64, typmod int32, explicit bool) (int64, error)` | `.with_int_typmod(in, out, apply)`, apply `Fn(i64, i32, bool) -> Result<i64>` | the same `typmod` field, apply `(v: bigint, typmod: number, explicit: boolean) => bigint` |
 | `typmod_in` / `typmod_out` | `func(mods []int64) (int32, error)` / `func(typmod int32) string` | `Fn(&[i64]) -> Result<i32>` / `Fn(i32) -> String` | `(mods: bigint[]) => number` (throw to fail) / `(typmod: number) => string` |
 
-The apply form must match the type's class: the other one, or a typmod on a preloaded type, is
+A `bool`-class type takes no typmod (`22023` at registration, §2.1). The apply form must match the
+type's class: the other one, or a typmod on a preloaded type, is
 `22023` at registration in Go and Rust, whose two registration calls name the form. TS has one
 `typmod.apply` and reads it by the class, so a function of the wrong form fails when called, with
 the class's own error (`22000` *must be built from bytes* / *from an integer*). Go and TS also
@@ -361,6 +381,8 @@ A host value is the pair (type, body). In the host API:
 | build an integer-class value | `HostIntValue(typeName, v)`; `t.IntValue(v)` | `Value::host_int(type_name, v)`; `h.int_value(v)` | `hostIntValue(typeName, v)` |
 | read | `v.HostTypeName()`, `v.HostBody()`; `v.String()` is the output text | `host_type_name()`, `host_body()`; `Display` is the output text | `.type`, `.body`; `renderValue` is the output text |
 | read an integer-class value | `v.HostInt()` → `(int64, bool)`; `HostBody()` is `nil` | `as_host_int()` → `Option<i64>`; `host_body()` is `None` | `.int` (a `bigint`); `.body` is absent |
+| build a `bool`-class value | `HostBoolValue(typeName, v)`; `t.BoolValue(v)` | `Value::host_bool(type_name, v)`; `h.bool_value(v)` | `hostBoolValue(typeName, v)` |
+| read a `bool`-class value | `v.HostBool()` → `(bool, bool)`; `HostInt()` answers false and `HostBody()` is `nil` | `as_host_bool()` → `Option<bool>`; `as_host_int()` and `host_body()` are `None` | `.bool` (a `boolean`); `.int` and `.body` are absent |
 
 - **Building a value.** The by-name constructors resolve the name at each call (Go and Rust
   through a process-wide table under a lock). A kernel that returns many values builds them from
@@ -402,7 +424,7 @@ A host value is the pair (type, body). In the host API:
 | table column, `NOT NULL`, `DEFAULT`, `CHECK`, generated column (stored or virtual; a host type is not a user-defined type for the virtual-column rule) | yes |
 | `PRIMARY KEY`, `UNIQUE`, an ordered B-tree index, `FOREIGN KEY` between equal types | yes — keys are the class's key image of the body (a `varbytes` type's the `bytea` key, an `int64` type's the `i64` key, a `bytes(n)` type's the `n` bytes, unframed), and a comparison, `IN` list or join on the key seeks it as it seeks a key of the built-in type of its class ([indexes.md §5.1](indexes.md)), a primary key included. A foreign key between two different host types, or a host type and `bytea`, is `42804` (PostgreSQL accepts `inet` referencing `cidr` through `cidr`'s binary coercion; host types have none) |
 | expression or partial index over a host-typed expression | yes, as for any keyable type |
-| `USING gist` index | yes when the type registers a GiST opclass (§7); otherwise, for a type whose class has a constant key width (`int*`, `bytes(n)`), the scalar `=` opclass as for the built-in type of its class ([gist.md §6](gist.md)); otherwise `42704` |
+| `USING gist` index | yes when the type registers a GiST opclass (§7); otherwise, for a type whose class has a constant key width (`int*`, `bool`, `bytes(n)`), the scalar `=` opclass as for the built-in type of its class ([gist.md §6](gist.md)); otherwise `42704` |
 | `USING gin` (over `host[]`) | yes — `array_ops`, its element terms the class's keys, as for the built-in type of its class ([gin.md](gin.md)); a host GIN opclass is a follow-on |
 | `EXCLUDE … WITH =` over a host-type column | yes for a type without a GiST opclass of its own and a class with a constant key width: the scalar `=` opclass, as for the built-in type of its class ([gist.md §7](gist.md)); otherwise, and with any host operator, `0A000` (follow-on) |
 | array element (`inet[]`), composite field, domain base | yes |
@@ -639,8 +661,8 @@ gist_opclass {
   its pages — is a pure function of the leaf set and the host routines, and is cross-core identical
   when they are.
 - **The routines see bodies.** `leaf_key`'s argument is the value's lane bytes (§2.1), so an
-  opclass may be registered on a `varbytes` or `bytes(n)` type. On an integer-class type it is
-  `0A000` (a follow-on, §12); such a type has the scalar `=` opclass instead (§4).
+  opclass may be registered on a `varbytes` or `bytes(n)` type. On an integer- or `bool`-class type
+  it is `0A000` (a follow-on, §12); such a type has the scalar `=` opclass instead (§4).
 - **Registration errors:** an unknown type is `42704`; a type that already has an opclass `42710`;
   an empty name `42602`; a missing `union` or `consistent` `22023`; an operator `(symbol, type,
   right)` that is not a registered host operator `42883`.
@@ -684,7 +706,7 @@ whose acceptance is a follow-on — is `42704` *operator class "x" does not exis
 it. (PostgreSQL's `inet` has no *default* GiST opclass, so a PostgreSQL index needs the name; jed
 accepts it with or without.)
 
-## 8. Format (`format_version` 70)
+## 8. Format (`format_version` 71)
 
 The *Stable type codes* have **`25` = host type**, legal wherever a type is persisted: a column, a
 composite field, an array element descriptor, and a domain's base. After the code (in a column, in
@@ -697,8 +719,8 @@ u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version
 ```
 
 `name` is a valid host type name (§2) and `component_id` non-empty. `class` is the class's `code`
-in [../types/layout_classes.toml](../types/layout_classes.toml) (`varbytes` 0, `int16` 2,
-`int32` 3, `int64` 4, `bytes` 7); `n` follows only for `bytes`, `1 … 255`. `flags` bit 6 (`0x40`)
+in [../types/layout_classes.toml](../types/layout_classes.toml) (`varbytes` 0, `bool` 1
+(`format_version` 71), `int16` 2, `int32` 3, `int64` 4, `bytes` 7); `n` follows only for `bytes`, `1 … 255`. `flags` bit 6 (`0x40`)
 is set when the type registers its own GiST opclass (§7), which fixes the bound bytes of a GiST
 index over it (the host's `u16 len ‖ bytes`, or the scalar `=` opclass's `[min, max]` key pair,
 [gist.md §6](gist.md)). Bits 0–4 record §2.3's kind (`format_version` 69): a custom key is
@@ -707,20 +729,21 @@ bits 0, 1 and 2 (`0x07`: custom equality, order and key), a non-comparable type 
 70) is set when this use of the type carries a typmod (§2.5: a column, field, element or domain base
 declared `H(3)`), and the typmod follows as a big-endian `i32`. Bit 7 is `0`. A class a host may not
 claim, a width outside `1 … 255`, a set of bits 0–4 other than those three, either kind on a class
-other than `varbytes`, bit 7, bit 6 on an integer class, a negative typmod, or a bad name or
+other than `varbytes`, bit 7, bit 6 on an integer or `bool` class, a negative typmod, or a bad name or
 component is `XX001`.
 
 **The class decides every other byte rule**, the same as for the built-in type of that class: the
 value codec, the leaf regions, large values, the key encoding (and whether a primary-key member is
 elided from the leaf), the GIN element terms and the statistics. A `varbytes` host type is a
 `bytea` (type code 7); `int16`, `int32` and `int64` are `i16`, `i32` and `i64` (codes 1, 2, 3),
-base-plus-offset regions included; `bytes(n)` is `n` raw bytes with no length prefix in the value
+base-plus-offset regions included; `bool` is `boolean` (code 5): the one-byte body `0x00`/`0x01`,
+a fixed one-byte leaf slot, the byte as its unframed key (so a primary-key member is elided); `bytes(n)` is `n` raw bytes with no length prefix in the value
 codec, a fixed `n`-byte leaf slot, and the `n` bytes as its key with no framing, so it is elided
 from the leaf as a `uuid` key is (`bytes(16)` is exactly `uuid`, code 8). `bytes(2)`, `bytes(4)`
 and `bytes(8)` also take the base-plus-offset regions (kinds 1 and 6), reading the body as the
 `i16`, `i32` or `i64` it would encode. A GiST component bound over a host column is §7.1's when
 the type registers an opclass, and the scalar `=` opclass's bound of its class otherwise. The
-`host_inet_table` and `host_layouts_table` goldens pin the shapes. Readers accept only the exact
+`host_inet_table`, `host_layouts_table` and `host_bool_table` goldens pin the shapes. Readers accept only the exact
 current version.
 
 **A host column's constant default** ([layout-classes.md §13.1](layout-classes.md) item 5): a
@@ -840,6 +863,7 @@ PostgreSQL counterpart; its corpus files are jed-only and cross-core-checked.
 |---|---|---|
 | `ord16`, `ord32`, `ord64` | `int16`, `int32`, `int64` | `#` then an optional `-` and one or more ASCII digits, read as an `i64` (`#-42`); output the same, without leading zeros |
 | `hex3`, `hex8`, `hex16` | `bytes(3)`, `bytes(8)`, `bytes(16)` | exactly `2n` hex digits, either case; output in lowercase |
+| `flag` | `bool` | exactly `yes` (true) or `no` (false); output the same |
 
 Any other text, or an `ord` text beyond the `i64` range, is the input's error (`22P02`). The
 input does not check an `ord16` or `ord32` value's range: that is the engine's check (`22003`).
@@ -853,8 +877,14 @@ input does not check an `ord16` or `ord32` value's range: that is the engine's c
 | `ord_add(ord64, i64)` → `ord64` | the sum; on overflow the kernel raises `22003` *ord64 out of range* |
 | `hex3(bytea)`, `hex8(bytea)`, `hex16(bytea)` | the bytes as the type's value, unchecked, so the engine's length check applies |
 | `hex_bytes(hex3)`, `hex_bytes(hex8)`, `hex_bytes(hex16)` → `bytea` | the value's bytes |
+| `flag(bool)` | the boolean as a `flag` |
+| `flag_value(flag)` → `bool` | the value |
+| `flag_from_int(i64)` → `flag` | the integer built as an integer-class value of `flag` (Go `HostIntValue("flag", n)`), so the engine's `22000` applies |
+| `ord_from_bool(bool)` → `ord64` | the boolean built as a `bool`-class value of `ord64` (Go `HostBoolValue("ord64", b)`), so the engine's `22000` applies |
 
-**Casts:** `i64 → ord64` assignment (via `ord64`), `ord64 → i64` explicit (via `ord_value`).
+**Casts:** `i64 → ord64` assignment (via `ord64`), `ord64 → i64` explicit (via `ord_value`);
+`bool → flag` assignment (via `flag`), `flag → bool` explicit (via `flag_value`), so no implicit
+cast reconciles a `flag` with a `boolean` and `flag` stays refused where a boolean is needed.
 **Operator:** `+ (ord64, i64)` via `ord_add`.
 
 Two `varbytes` types exercise §2.3's kinds:
@@ -884,7 +914,7 @@ with the function `label_text(label)` → `text` (the text as written) and the *
 `label → text` via `label_text`, so a `label` unifies with `text` as `varchar` does in PostgreSQL
 (`COALESCE(label_col, text_col)` is `text`) and fills a built-in `text` slot (`length(label_col)`).
 
-Five functions are registered with **lane kernels** ([extensibility.md §4.2.1](extensibility.md)
+Six functions are registered with **lane kernels** ([extensibility.md §4.2.1](extensibility.md)
 *Lane kernels*) and no other kernel, one or more per lane form, so the corpus drives every form
 through the prefetch sites:
 
@@ -894,9 +924,10 @@ through the prefetch sites:
 | `lane_ord(ord16)` → `i16` | `int16` | the value negated (`-32768` is `22003` *lane_ord out of range*) |
 | `lane_flip(hex8)` → `hex8` | `bytes(8)` | the bytes in reverse order |
 | `lane_tag(label, bool)` → `label` | `varbytes`, `bool` | the text with ASCII letters raised when the flag is true, lowered when false |
+| `lane_flag_not(flag)` → `flag` | `bool` (a `bool`-class host type) | the value negated |
 | `lane_ratio(f32, f64)` → `f64` | `float32`, `float64` | the first divided by the second, in `f64`; a zero divisor fails at that row with `22012` *division by zero* |
 
-All five are immutable and cross-core, as the extension's other functions are, so they prefetch.
+All six are immutable and cross-core, as the extension's other functions are, so they prefetch.
 
 Six **aggregates** ([extensibility.md §4.2.3](extensibility.md)) cover the folding rules, each
 with the default cost of 1:
@@ -916,11 +947,15 @@ functions (`jed.example/layouts/<name>(<argument types>)`, e.g. `jed.example/lay
 ## 12. Follow-ons
 
 [layout-classes.md](layout-classes.md) (decided 2026-12-06) absorbs several of these. Its step 2
-is built (§2.1: host types of class `int*` and `bytes(n)`); it makes §1's byte equality the
+is built (§2.1: host types of class `int*` and `bytes(n)`), and its step 7d (class `bool`); it makes §1's byte equality the
 default instead of the rule and sets the goal that a built-in scalar type is a preloaded host
 type. This doc describes what is built and is edited as each step of that design lands.
 
-- A host type of class `bool`, and an integer-class type with a GiST opclass of its own (§7).
+- An integer- or `bool`-class type with a GiST opclass of its own (§7).
+- A registered cast to `boolean` where a boolean is needed (`WHERE`, `HAVING`, `ON`, `CHECK`,
+  `CASE WHEN`, `FILTER`, the connectives): PostgreSQL's `coerce_to_boolean` applies an assignment
+  or implicit cast there, jed applies none (§2.1, [layout-classes.md §13.7](layout-classes.md) 7d
+  item 3), so such a host value is `42804` until converted explicitly.
 - The other equality/order combinations of layout-classes.md §4 (equality without order; custom
   order over class equality), custom keys and non-comparable types on the fixed-width classes, and
   host `equal`/`hash`/`compare` methods as fast paths beside a custom key (§2.3), each when a type

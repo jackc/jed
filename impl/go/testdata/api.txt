@@ -380,6 +380,7 @@ func DefaultArgon2Params() Argon2Params
 func Deserialize([]byte, DeserializeOptions) (*Database, error)
 func Float32Value(float32) Value
 func Float64Value(float64) Value
+func HostBoolValue(string, bool) Value
 func HostIntValue(string, int64) Value
 func HostValue(string, []byte) Value
 func IntValue(int64) Value
@@ -394,6 +395,7 @@ func NewEnvironment() *Environment
 func NewEnvironmentBuilder() *EnvironmentBuilder
 func NewHostAggregate(string, []string, string, string, HostAggregateStep) *HostAggregate
 func NewHostBatchFunction(string, []string, string, HostBatchKernel) *HostFunction
+func NewHostBoolType(string, string, HostBoolInput, HostBoolOutput) *HostType
 func NewHostBytesType(string, string, int, HostTypeInput, HostTypeOutput) *HostType
 func NewHostFunction(string, []string, string, HostKernel) *HostFunction
 func NewHostIntType(string, string, HostIntClass, HostIntInput, HostIntOutput) *HostType
@@ -491,6 +493,7 @@ method (*HostFunction) WithCost(int64) *HostFunction
 method (*HostFunction) WithCrossCore(bool) *HostFunction
 method (*HostFunction) WithSemanticVersion(uint32) *HostFunction
 method (*HostFunction) WithVolatility(Volatility) *HostFunction
+method (*HostType) BoolValue(bool) Value
 method (*HostType) IntValue(int64) Value
 method (*HostType) NotComparable() *HostType
 method (*HostType) Preferred() *HostType
@@ -617,6 +620,7 @@ method (SQLState) Code() string
 method (SQLState) String() string
 method (TxStatus) String() string
 method (Value) HostBody() []byte
+method (Value) HostBool() (bool, bool)
 method (Value) HostInt() (int64, bool)
 method (Value) HostTypeName() string
 method (Value) IsNull() bool
@@ -648,6 +652,8 @@ type HostAggregateFinal func(Value) (Value, error)
 type HostAggregateLaneStep func(Value, []Lane) (Value, error)
 type HostAggregateStep func(Value, []Value) (Value, error)
 type HostBatchKernel func([][]Value, []Value) ([]Value, error)
+type HostBoolInput func(string) (bool, error)
+type HostBoolOutput func(bool) string
 type HostFunction struct
 type HostGistOpclass struct
 type HostGistOperator struct

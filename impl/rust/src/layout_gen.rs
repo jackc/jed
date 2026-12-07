@@ -65,7 +65,7 @@ pub const LAYOUT_CLASSES: &[LayoutClassInfo] = &[
         numeric: false,
         string: false,
         code: 1,
-        host: false,
+        host: true,
     },
     LayoutClassInfo {
         class: LayoutClass::Int16,

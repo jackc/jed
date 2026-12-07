@@ -3,11 +3,11 @@
 // integer classes) and hex3, hex8 and hex16 (bytes(n)) — two varbytes types of the other kinds
 // (icase, a custom key; opaque, not comparable), label, a varbytes type of the string category with
 // an implicit cast to text (§2.4, §5.2, §5.3), and two types with a type modifier (§2.5) — bounded
-// (varbytes, a length) and step64 (int64, a step) — with a few functions, casts and an operator, so
-// the corpus can exercise every class's bytes, keys and plans, a host type's unification with a
-// built-in one, and typmods — and five functions with lane kernels (extensibility.md §4.2.1 "Lane
-// kernels"), one or more per lane form — and six aggregates (extensibility.md §4.2.3) covering the
-// folding rules. It has no PostgreSQL counterpart.
+// (varbytes, a length) and step64 (int64, a step), and flag (the bool class) — with a few functions,
+// casts and an operator, so the corpus can exercise every class's bytes, keys and plans, a host
+// type's unification with a built-in one, and typmods — and six functions with lane kernels
+// (extensibility.md §4.2.1 "Lane kernels"), one or more per lane form — and six aggregates
+// (extensibility.md §4.2.3) covering the folding rules. It has no PostgreSQL counterpart.
 package layouts
 
 import (
@@ -47,7 +47,28 @@ var (
 	// in every context.
 	step64 = jed.NewHostIntType("step64", ComponentID, jed.HostInt64, ordInput, ordOutput).
 		WithIntTypmod(step64TypmodIn, parenTypmodOut, step64Apply)
+	// flag is a host type of the bool class (layout-classes.md §13.7 7d): `yes` or `no`, stored,
+	// keyed and indexed as a boolean is, but not boolean.
+	flag = jed.NewHostBoolType("flag", ComponentID, flagInput, flagOutput)
 )
+
+// flagInput reads exactly `yes` or `no`.
+func flagInput(text string) (bool, error) {
+	switch text {
+	case "yes":
+		return true, nil
+	case "no":
+		return false, nil
+	}
+	return false, errInput
+}
+
+func flagOutput(v bool) string {
+	if v {
+		return "yes"
+	}
+	return "no"
+}
 
 // oneModifier reads a typmod of exactly one modifier in lo … hi, else 22023 with msg.
 func oneModifier(mods []int64, lo, hi int64, msg string) (int32, error) {
@@ -213,6 +234,25 @@ func functions() []function {
 		n, _ := args[0].HostInt()
 		return jed.IntValue(n), nil
 	})
+	add("flag", []string{"bool"}, "flag", func(args []jed.Value) (jed.Value, error) {
+		var b bool
+		_ = args[0].Scan(&b)
+		return flag.BoolValue(b), nil
+	})
+	add("flag_value", []string{"flag"}, "bool", func(args []jed.Value) (jed.Value, error) {
+		b, _ := args[0].HostBool()
+		return jed.BoolValue(b), nil
+	})
+	// flag_from_int and ord_from_bool build their result in another class's form, so the engine's
+	// 22000 applies (host-types.md §2.1).
+	add("flag_from_int", []string{"i64"}, "flag", func(args []jed.Value) (jed.Value, error) {
+		return jed.HostIntValue("flag", intArg(args[0])), nil
+	})
+	add("ord_from_bool", []string{"bool"}, "ord64", func(args []jed.Value) (jed.Value, error) {
+		var b bool
+		_ = args[0].Scan(&b)
+		return jed.HostBoolValue("ord64", b), nil
+	})
 	return fs
 }
 
@@ -282,6 +322,13 @@ func laneFunctions() []laneFunction {
 				}
 				out.Var[i] = t
 				start = end
+			}
+			return nil
+		}},
+		// lane_flag_not(flag) → flag: the flag negated, over a bool lane.
+		{"lane_flag_not", []string{"flag"}, "flag", func(args []jed.Lane, out *jed.LaneOut) error {
+			for i, v := range args[0].Bool {
+				out.Bool[i] = !v
 			}
 			return nil
 		}},
@@ -392,10 +439,11 @@ func componentOf(name string, args []string) string {
 	return ComponentID + "/" + name + "(" + strings.Join(args, ",") + ")"
 }
 
-// Register adds the eleven types, their functions, the i64/ord64 and i64/step64 casts, the implicit
-// label → text cast, `ord64 + i64`, the five lane-kernel functions and the six aggregates to b.
+// Register adds the twelve types, their functions, the i64/ord64, i64/step64 and boolean/flag casts,
+// the implicit label → text cast, `ord64 + i64`, the six lane-kernel functions and the six
+// aggregates to b.
 func Register(b *jed.EnvironmentBuilder) error {
-	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64} {
+	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag} {
 		if err := b.RegisterType(t); err != nil {
 			return err
 		}
@@ -425,6 +473,12 @@ func Register(b *jed.EnvironmentBuilder) error {
 		return err
 	}
 	if err := b.RegisterCast("step64", "i64", "step_value", jed.CastExplicit); err != nil {
+		return err
+	}
+	if err := b.RegisterCast("bool", "flag", "flag", jed.CastAssignment); err != nil {
+		return err
+	}
+	if err := b.RegisterCast("flag", "bool", "flag_value", jed.CastExplicit); err != nil {
 		return err
 	}
 	for _, f := range laneFunctions() {

@@ -574,7 +574,8 @@ func (l *Lane) reset() {
 
 // fill sets lane l to column col (n ≥ 1 non-NULL values of a type of form): each value as its class
 // carries it. Every integer-class value — an integer, a date, a timestamp, a time, an integer host
-// value — holds its integer in num; a float its IEEE bits; every bytes(n) and varbytes value its
+// value — holds its integer in num, and every bool-class value (a boolean, a bool host value) its 0
+// or 1; a float its IEEE bits; every bytes(n) and varbytes value its
 // content as a string in ref.
 func (l *Lane) fill(form laneForm, col []Value) {
 	l.reset()
@@ -688,6 +689,9 @@ func (f *hostFuncEntry) laneResultValue(o *LaneOut, i int) Value {
 	var n int64
 	switch f.laneResult.class {
 	case layoutBool:
+		if r.host != nil {
+			return hostIntValueOf(r.host, boolNum(o.Bool[i]))
+		}
 		return BoolValue(o.Bool[i])
 	case layoutInt16:
 		n = int64(o.Int16[i])

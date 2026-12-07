@@ -1278,11 +1278,14 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 		return collatedTextKey(coll, bpcharTrim(value.str()))
 	case ValHost:
 		// A host value keys by its class (host-types.md §8): an integer as the integer of its width,
-		// bytes(n) as its n raw bytes (uuid-raw16 for bytes(16)), varbytes as a bytea.
+		// a boolean as a boolean, bytes(n) as its n raw bytes (uuid-raw16 for bytes(16)), varbytes as a bytea.
 		if value.isBytea() {
 			return encodeTerminated([]byte(value.str())), nil
 		}
-		if value.hostIsInt() {
+		if value.hostIsBool() {
+			return encodeBool(value.num != 0), nil
+		}
+		if value.hostInline() {
 			return encodeInt(value.hostType().carrier(), value.num), nil
 		}
 		if value.hostType().class() == layoutBytes {

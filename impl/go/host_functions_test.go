@@ -2032,6 +2032,109 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 	}
 }
 
+func TestBooleanIsAPreloadedType(t *testing.T) {
+	t.Parallel()
+	// boolean is the tenth preloaded type, of class bool (layout-classes.md §13.7 7d): its names are
+	// built-in names, its values stay inline and are never host values, a host function over it
+	// receives the inline value, and a host type of the bool class is not boolean.
+	e := boolHostType
+	if !e.preloaded() || !e.inline || e.scalar != scalarBool || e.typeCode != 5 || e.typeCode != typeCodeForScalar(scalarBool) ||
+		e.class() != layoutBool || preloadedOfScalar(scalarBool) != e || bodyPreloadedOfScalar(scalarBool) != nil || e.internID() != boolHostID {
+		t.Fatalf("entry %+v", e)
+	}
+	if c, pref := e.categoryPair(); c != 'B' || !pref {
+		t.Fatalf("category %c %v, want B preferred", c, pref)
+	}
+	dt := scalarT(scalarBool)
+	if dt.Host != boolHostRef || dt.hostPath() || dt.IsHost() || !dt.isScalar() || !dt.IsBool() || dt.ScalarTy() != scalarBool ||
+		dt.CanonicalName() != "boolean" {
+		t.Fatalf("dataType %+v", dt)
+	}
+	if s, ok := dt.keyScalar(); !ok || s != scalarBool {
+		t.Fatalf("keyScalar = %v, %v", s, ok)
+	}
+	if ct := hostColType(e); hostT(e) != dt || ct.Host != nil || ct.Scalar != scalarBool || !reflect.DeepEqual(ct, scalarColType(scalarBool)) {
+		t.Fatal("hostT / hostColType are not the scalar's")
+	}
+	if sig := scalarSig(scalarBool); sig.host != nil || sig.scalar != scalarBool || hostSig(e) != sig {
+		t.Fatalf("signature %+v", sig)
+	}
+	// The input is boolin (the literal forms, 22P02), the output boolout (t/f); the value is a
+	// boolean, never a host value.
+	for text, want := range map[string]bool{" TRUE ": true, "yes": true, "on": true, "1": true, "f": false, "off": false} {
+		v, err := parseHost(e, text)
+		if err != nil || v.kind != ValBool || v.boolVal() != want {
+			t.Fatalf("input %q: %v, %v", text, v, err)
+		}
+	}
+	if _, err := parseHost(e, "o"); err == nil || err.(*EngineError).Code() != "22P02" {
+		t.Fatalf("input o: %v, want 22P02", err)
+	}
+	if e.boolOutput(true) != "t" || e.boolOutput(false) != "f" {
+		t.Fatal("output is not t/f")
+	}
+	b := NewEnvironmentBuilder()
+	in := func(s string) (bool, error) { return s == "y", nil }
+	out := func(v bool) string { return map[bool]string{true: "y", false: "n"}[v] }
+	if err := b.RegisterType(NewHostBoolType("yn", "test/yn", in, out)); err != nil {
+		t.Fatal(err)
+	}
+	var saw ValueKind
+	for _, f := range []*HostFunction{
+		NewHostFunction("negate", []string{"boolean"}, "bool", func(args []Value) (Value, error) {
+			saw = args[0].Kind()
+			return BoolValue(!args[0].boolVal()), nil
+		}),
+		NewHostFunction("yn", []string{"bool"}, "yn", func(args []Value) (Value, error) {
+			return HostBoolValue("yn", args[0].boolVal()), nil
+		}),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := b.Build()
+	path := filepath.Join(t.TempDir(), "bool_preloaded.jed")
+	createGeoFile(t, path, env,
+		"CREATE TABLE t (id i32 PRIMARY KEY, b boolean, f yn, bs bool[])",
+		"INSERT INTO t VALUES (1, true, 'y', '{t,f}')")
+	db := openGeoFile(t, path, env)
+	defer db.Close()
+	s := mustSession(db, SessionOptions{})
+	for _, q := range []string{"SELECT negate(true)", "SELECT negate(b) FROM t"} {
+		if v := oneVal(t, s, q); v.Kind() != ValBool || v.HostTypeName() != "" || v.boolVal() || saw != ValBool {
+			t.Fatalf("%s = %v (%v, %q), want the boolean false", q, v, v.Kind(), v.HostTypeName())
+		}
+	}
+	if v := oneVal(t, s, "SELECT f FROM t"); v.Kind() != ValHost || v.HostTypeName() != "yn" || v.String() != "y" {
+		t.Fatalf("SELECT f = %v (%v, %q)", v, v.Kind(), v.HostTypeName())
+	}
+	if _, ok := oneVal(t, s, "SELECT b FROM t").HostBool(); ok {
+		t.Fatal("a boolean value answers HostBool")
+	}
+	// A bool-class host type is not boolean (layout-classes.md §13.7 7d item 3).
+	for _, q := range []string{
+		"SELECT f = b FROM t", "SELECT b = f FROM t", "UPDATE t SET b = f", "UPDATE t SET f = b", "SELECT 1 FROM t WHERE f",
+		"SELECT NOT f FROM t", "SELECT f AND b FROM t",
+	} {
+		wantErr(t, s, q, "42804")
+	}
+	// Nor does a flag-like value fill a host function's boolean argument, nor a boolean a bool-class one: 42883.
+	for _, q := range []string{"SELECT negate(f) FROM t", "SELECT yn(f) FROM t"} {
+		wantErr(t, s, q, "42883")
+	}
+	tab, _ := db.table("t")
+	if ty := tab.Columns[1].Type; ty != scalarT(scalarBool) || ty.Host.entry != boolHostType {
+		t.Fatalf("column b type %+v, want boolean", ty)
+	}
+	if ty := tab.Columns[3].Type; ty.Array == nil || *ty.Array != scalarT(scalarBool) {
+		t.Fatalf("column bs type %+v, want boolean[]", ty)
+	}
+	if ty := tab.Columns[2].Type; !ty.hostPath() || ty.Host.Name != "yn" || ty.ScalarTy() != scalarBool {
+		t.Fatalf("column f type %+v, want the host type yn", ty)
+	}
+}
+
 func TestByteaIsAPreloadedType(t *testing.T) {
 	t.Parallel()
 	// bytea is the preloaded type of class varbytes (layout-classes.md §13.7): its name is a

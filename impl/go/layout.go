@@ -14,18 +14,24 @@ var (
 	scalarBodyWidth [scalarTime + 1]uint8
 	scalarKeyWidth  [scalarTime + 1]uint8
 	// hostClassOfCode maps a host descriptor's class byte to its class, and hostClassCodeOK says
-	// whether a host may claim it (layout_classes.toml `code`, `host`; host-types.md §8).
-	hostClassOfCode [256]layoutClass
-	hostClassCodeOK [256]bool
+	// whether a host may claim it (layout_classes.toml `code`, `host`; host-types.md §8). Built by
+	// initializer, not in init, so the preloaded types' package-level entries (and the column types
+	// built from them) read it filled: the zero class is bool, which is not varbytes's carrier.
+	hostClassOfCode, hostClassCodeOK = hostClassCodes()
 )
 
-func init() {
+// hostClassCodes builds hostClassOfCode and hostClassCodeOK from layoutClasses.
+func hostClassCodes() (classOf [256]layoutClass, ok [256]bool) {
 	for _, c := range layoutClasses {
 		if c.host {
-			hostClassOfCode[c.code] = c.class
-			hostClassCodeOK[c.code] = true
+			classOf[c.code] = c.class
+			ok[c.code] = true
 		}
 	}
+	return classOf, ok
+}
+
+func init() {
 	for _, row := range scalarLayouts {
 		st, ok := scalarTypeFromName(row.id)
 		if !ok || st.CanonicalName() != row.id {
@@ -177,8 +183,8 @@ func (t dataType) peelWidth() int {
 	return 0
 }
 
-// keyWidth is a recorded host type's class key width: 2/4/8 for an integer class, n for bytes(n), 0
-// for varbytes.
+// keyWidth is a recorded host type's class key width: 2/4/8 for an integer class, 1 for bool, n for
+// bytes(n), 0 for varbytes.
 func (h *hostTypeRef) keyWidth() int {
 	if hostClassOfCode[h.ClassCode] == layoutBytes {
 		return int(h.Width)
@@ -187,7 +193,7 @@ func (h *hostTypeRef) keyWidth() int {
 }
 
 // keyScalar is the built-in scalar a recorded host type's key bounds seek by: its class's carrier
-// for an integer class and bytes(16), bytea (the terminated key form, which no fixed-width rule
+// for an integer class, bool and bytes(16), bytea (the terminated key form, which no fixed-width rule
 // reads) otherwise. The bound encoders key a host value by its class whatever this is.
 func (h *hostTypeRef) keyScalar() scalarType {
 	switch c := hostClassOfCode[h.ClassCode]; {
@@ -197,6 +203,8 @@ func (h *hostTypeRef) keyScalar() scalarType {
 		return scalarInt32
 	case c == layoutInt64:
 		return scalarInt64
+	case c == layoutBool:
+		return scalarBool
 	case c == layoutBytes && h.Width == 16:
 		return scalarUuid
 	}

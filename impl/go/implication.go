@@ -112,7 +112,7 @@ func proverHostConst(v Value) (proverConst, bool) {
 		// cores share; layout-classes.md §13.7).
 		return proverConst{}, false
 	}
-	if v.hostIsInt() {
+	if v.hostInline() {
 		return proverConst{kind: pcHostInt, i: v.num, host: v.hostType().name}, true
 	}
 	// A custom-key value's bytes are not its order (host-types.md §2.3): no prover constant.

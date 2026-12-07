@@ -249,7 +249,7 @@ func appendMemoValue(b []byte, v Value) []byte {
 		return appendMemoString(b, v.str())
 	case ValHost:
 		// A host value (uuid and bytea among them) by its lane value: its integer, or its body.
-		if v.hostIsInt() {
+		if v.hostInline() {
 			u := uint64(v.num)
 			for i := 0; i < 8; i++ {
 				b = append(b, byte(u>>(8*i)))

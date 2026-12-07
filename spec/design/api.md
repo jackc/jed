@@ -1722,7 +1722,10 @@ A type may claim a layout class other than `varbytes` ([host-types.md §2.1](hos
 `NewHostIntType` / `NewHostBytesType`, Rust `HostType::new_int` / `HostType::new_bytes`, TS the
 registration's `class` field; an integer-class value is built and read as an integer (Go
 `IntValue` / `HostIntValue` / `HostInt`, Rust `int_value` / `Value::host_int` / `as_host_int`, TS
-`hostIntValue` / `.int`). A `varbytes` type may instead compare by a custom key or be not comparable
+`hostIntValue` / `.int`). A bool-class type is Go `NewHostBoolType`, Rust `HostType::new_bool`,
+TS `class: "bool"`, and its value is built and read as a boolean (Go `BoolValue` / `HostBoolValue` /
+`HostBool`, Rust `bool_value` / `Value::host_bool` / `as_host_bool`, TS `hostBoolValue` / `.bool`).
+A `varbytes` type may instead compare by a custom key or be not comparable
 ([host-types.md §2.3](host-types.md)): Go `.WithKey(key)` / `.NotComparable()`, Rust
 `.with_key(key)` / `.not_comparable()`, TS the registration's `key` and `comparable: false`. Any
 type may declare PostgreSQL's category and preferred flag ([host-types.md §2.4](host-types.md)):

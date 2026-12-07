@@ -17,12 +17,25 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 70)
+## Version scope (`format_version` 71)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **71** — **the `bool` class for host types**
+([../design/layout-classes.md](../design/layout-classes.md) §13.7 7d;
+[../design/host-types.md](../design/host-types.md) §2.1, §8). A host type's descriptor may name
+class `1` (`bool`, now `host = true` in [../types/layout_classes.toml](../types/layout_classes.toml)),
+which was `XX001` before. The class decides every other byte rule of such a code-25 value exactly as
+for `boolean` (code 5): the one-byte body `0x00`/`0x01` after the presence tag in the value codec,
+a fixed one-byte leaf slot, the byte as its unframed key (so a primary-key member is elided from the
+leaf), the scalar `=` GiST opclass's `[min, max]` key-blob bound, a `boolean[]` array element, and a
+constant default as a boolean's value-codec bytes. Flags bit 6 on class `bool` is `XX001`, as on an
+integer class. A file with no `bool`-class host type is byte-identical to v70 apart from the
+version byte and the meta CRC; the new `host_bool_table` golden pins the shape. Readers accept only
+the exact current version.
 
 `format_version` **70** — **host type modifiers**
 ([../design/layout-classes.md](../design/layout-classes.md) §9, §13.5;
@@ -1889,7 +1902,8 @@ classes `varbytes` and `jsonb`, and `decimal` without a slot, are variable-width
 type code below stands for a type of one class: `i16` `int16`; `i32` and `date` `int32`; `i64`,
 `timestamp`, `timestamptz` and `time` `int64`; `boolean` `bool`; `f32` `float32`; `f64`
 `float64`; `uuid` `bytes(16)`; `interval` `interval`; `decimal` `decimal`; `text`, `bpchar`,
-`bytea`, `json` and a host type (code 25) `varbytes`; `jsonb` `jsonb`. Every byte rule that this
+`bytea` and `json` `varbytes`; `jsonb` `jsonb`; and a host type (code 25) the class its
+descriptor records (`varbytes`, `bool`, `int16`, `int32`, `int64` or `bytes(n)`). Every byte rule that this
 document states for a set of types — the leaf region shapes, kinds 1, 2 and 6, an elided
 primary-key column, `fixed_key` — is a rule over the classes, restated by type for reading; no
 byte depends on which type of a class a column has.

@@ -59,7 +59,7 @@ export const LAYOUT_CLASSES: readonly LayoutClassInfo[] = [
     numeric: false,
     string: false,
     code: 1,
-    host: false,
+    host: true,
   },
   {
     name: "int16",

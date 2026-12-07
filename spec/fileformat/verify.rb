@@ -28,7 +28,10 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 70 # v70: a host type descriptor's flags take bit 5 when that use of the type (a column, composite
+VERSION = 71 # v71: a host type descriptor may name class 1 (bool): its values are a boolean's for every
+# byte rule — the one-byte body, the fixed leaf slot, the unframed one-byte key (a primary-key member
+# elided), the scalar `=` GiST bound; flags bit 6 on it is invalid (../design/host-types.md §2.1, §8).
+# v70: a host type descriptor's flags take bit 5 when that use of the type (a column, composite
 # field, array element or domain base) carries a typmod, and the typmod follows the flags byte as a
 # big-endian i32, never negative (../design/host-types.md §2.5, §8).
 # v69: a host type descriptor's flags take bits 0–4, 0x07 (a custom key) or 0x18 (not comparable), on class varbytes; a custom-key index entry keys by the host's key (host-types.md §2.3). v68: a host type's descriptor gains its layout class — ‖ u8 class ‖ u8 n (class bytes only)
@@ -721,8 +724,8 @@ end
 # of its layout class (v68, host_class_type) with `host:` its descriptor hash — type code 25 is that
 # type for every byte rule but the descriptor.
 #
-# `cls` is the class's `code` in ../types/layout_classes.toml (varbytes 0, int16 2, int32 3, int64 4,
-# bytes 7), `width` the n of bytes(n), `gist` whether the type registers its own GiST opclass, `kind`
+# `cls` is the class's `code` in ../types/layout_classes.toml (varbytes 0, bool 1 (v71), int16 2, int32 3,
+# int64 4, bytes 7), `width` the n of bytes(n), `gist` whether the type registers its own GiST opclass, `kind`
 # the descriptor's flags bits 0–4 (v69, host-types.md §2.3: 0x07 a custom key, 0x18 not comparable),
 # `typmod` a use's type modifier (v70, host-types.md §2.5: flags bit 5 and an i32), nil for none — a
 # property of the use, not of the type's identity.
@@ -735,6 +738,7 @@ HOST_KIND_CUSTOM_KEY = 0x07
 HOST_KIND_NOT_COMPARABLE = 0x18
 
 HOST_CLASS_VARBYTES = 0
+HOST_CLASS_BOOL = 1
 HOST_CLASS_BYTES = 7
 HOST_INT_CLASSES = { 2 => "i16", 3 => "i32", 4 => "i64" }.freeze
 
@@ -749,7 +753,8 @@ HOST_TYPES = { "inet" => htype("inet", "jed.example/inet", gist: true),
                "icase" => htype("icase", "jed.example/layouts", kind: HOST_KIND_CUSTOM_KEY),
                "opaque" => htype("opaque", "jed.example/layouts", kind: HOST_KIND_NOT_COMPARABLE),
                "bounded" => htype("bounded", "jed.example/layouts"),
-               "step64" => htype("step64", "jed.example/layouts", cls: 4) }.freeze
+               "step64" => htype("step64", "jed.example/layouts", cls: 4),
+               "flag" => htype("flag", "jed.example/layouts", cls: HOST_CLASS_BOOL) }.freeze
 
 # The host type a declared type string names, with its use's typmod (v70): `name` or `name(n)` for
 # a type of htypes whose typmod_in reads one modifier n as n (the layouts extension's bounded and
@@ -774,11 +779,12 @@ HOST_FLAG_GIST = 0x40
 HOST_FLAG_TYPMOD = 0x20
 
 # The built-in type a host type's bytes are, by its class (host-types.md §8): bytea for varbytes, the
-# integer of an integer class; for bytes(n), uuid at n = 16, the integer of that width at n = 2, 4 or 8
+# integer of an integer class, boolean for bool (v71); for bytes(n), uuid at n = 16, the integer of that width at n = 2, 4 or 8
 # (its n bytes are the int-be-signflip body of that integer in every byte rule, base plus offsets
 # included — a fixture writes such a value as that integer), else the generic `bytes(n)` below.
 def host_class_type(h)
   return "bytea" if h[:cls] == HOST_CLASS_VARBYTES
+  return "boolean" if h[:cls] == HOST_CLASS_BOOL
   return HOST_INT_CLASSES.fetch(h[:cls]) if HOST_INT_CLASSES.key?(h[:cls])
   raise "host type #{h[:name]}: class #{h[:cls]} is not one a host may claim" unless h[:cls] == HOST_CLASS_BYTES
 
@@ -824,7 +830,7 @@ def read_host_descriptor(buf, pos)
   cb, pos = take(buf, pos, 1)
   cls = cb.getbyte(0)
   raise "host type #{name}: class #{cls} is not one a host may claim" unless
-    [HOST_CLASS_VARBYTES, HOST_CLASS_BYTES, *HOST_INT_CLASSES.keys].include?(cls)
+    [HOST_CLASS_VARBYTES, HOST_CLASS_BOOL, HOST_CLASS_BYTES, *HOST_INT_CLASSES.keys].include?(cls)
 
   width = nil
   if cls == HOST_CLASS_BYTES
@@ -845,7 +851,8 @@ def read_host_descriptor(buf, pos)
   end
   raise "host type #{name}: kind #{kind}" unless kind.zero? ||
     ([HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE].include?(kind) && cls == HOST_CLASS_VARBYTES)
-  raise "host type #{name}: a GiST opclass on an integer class" if flags.anybits?(HOST_FLAG_GIST) && HOST_INT_CLASSES.key?(cls)
+  raise "host type #{name}: a GiST opclass on an integer or bool class" if flags.anybits?(HOST_FLAG_GIST) &&
+                                                                           (HOST_INT_CLASSES.key?(cls) || cls == HOST_CLASS_BOOL)
   raise "invalid host type name #{name.inspect}" unless name.b.match?(/\A[a-z_][a-z0-9_]*\z/) && name.bytesize <= 63
   raise "host type name #{name.inspect} is a built-in type name" if builtin_type_names.include?(name)
   raise "host type #{name} has an empty component id" if component.empty?
@@ -1816,6 +1823,37 @@ HOST_LAYOUTS_TABLE = {
            { name: "m", columns: [col("id", "i32", pk: true), col("b", "bounded(3)"), col("s", "step64(10)"),
                                   col("bs", "bounded(2)[]")],
              rows: [[1, "abc", 10, %w[ab c]], [2, nil, -20, nil], [3, "x", nil, [nil, "xy"]]] }]
+}.freeze
+
+# A host type of the bool class (v71, ../design/host-types.md §2.1/§8), written with the layouts example
+# extension's flag (yes/no): each use erases to boolean, so a flag column is a boolean's bytes for every
+# byte rule — the one-byte body in a fixed slot, the bare one-byte key (t's leading flag key member is
+# elided from the leaf), a flag[] element, a composite field, a constant default (0x00 present, then the
+# byte), and a GiST index taking the scalar `=` opclass's [min, max] key-blob bound (flag registers no
+# opclass, descriptor flags 0). The cores build this via
+#   CREATE TYPE fpair AS (a flag, b i32)
+#   CREATE TABLE t (k flag, id i32, v flag, xs flag[], p fpair, PRIMARY KEY (k, id))
+#   INSERT INTO t VALUES ('no', 1, 'yes', '{yes,no}', ROW('yes', 7)), ('no', 2, NULL, NULL, NULL),
+#     ('yes', 1, 'no', '{NULL}', ROW(NULL, NULL)), ('yes', 3, 'yes', '{}', ROW('no', -1))
+#   CREATE INDEX t_v ON t (v)
+#   CREATE INDEX t_vg ON t USING gist (v)
+#   CREATE TABLE d (id i32 PRIMARY KEY, f flag DEFAULT 'yes', g flag DEFAULT NULL)
+#   INSERT INTO d (id) VALUES (1), (2)
+# (HOST_BOOL_SQL in each core's golden test).
+HOST_BOOL_TABLE = {
+  types: [ctype("fpair", [field("a", "flag"), field("b", "i32")])],
+  tables: [{ name: "t",
+             columns: [col("k", "flag", pk: true), col("id", "i32", pk: true), col("v", "flag"),
+                       col("xs", "flag[]"), col("p", "fpair")],
+             indexes: [{ name: "t_v", cols: [2] },
+                       { name: "t_vg", cols: [2], kind: "gist" }],
+             rows: [[false, 1, true, [true, false], [true, 7]],
+                    [false, 2, nil, nil, nil],
+                    [true, 1, false, [nil], [nil, nil]],
+                    [true, 3, true, [], [false, -1]]] },
+           { name: "d", columns: [col("id", "i32", pk: true), col("f", "flag", default: true),
+                                  col("g", "flag", default: nil)],
+             rows: [[1, true, nil], [2, true, nil]] }]
 }.freeze
 
 # The malformed-time source (v66): row 2's v is 12:34:56, which the forge overwrites with
@@ -3195,6 +3233,8 @@ FIXTURES = ([
     tables: HOST_INET_TABLE[:tables] },
   { file: "host_layouts_table.jed", page_size: 1024, types: HOST_LAYOUTS_TABLE[:types],
     tables: HOST_LAYOUTS_TABLE[:tables] },
+  { file: "host_bool_table.jed", page_size: 1024, types: HOST_BOOL_TABLE[:types],
+    tables: HOST_BOOL_TABLE[:tables] },
   { file: "decimal_wide_table.jed", page_size: 1024, types: DECIMAL_WIDE_TABLE[:types],
     tables: DECIMAL_WIDE_TABLE[:tables] },
   { file: "array_composite_table.jed", page_size: 256,

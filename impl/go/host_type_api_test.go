@@ -725,3 +725,100 @@ func TestHostTypeTypmod(t *testing.T) {
 		t.Errorf("w: %s", got)
 	}
 }
+
+// TestHostTypeBoolClass: a bool-class type's registration errors, value forms and parameter binding
+// (host-types.md §2.1, §3; layout-classes.md §13.7 7d), which the corpus cannot reach.
+func TestHostTypeBoolClass(t *testing.T) {
+	in := func(s string) (bool, error) { return strconv.ParseBool(s) }
+	out := func(v bool) string { return strconv.FormatBool(v) }
+	intIn := func(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
+	intOut := func(v int64) string { return strconv.FormatInt(v, 10) }
+	tmIn := func([]int64) (int32, error) { return 0, nil }
+	tmOut := func(int32) string { return "" }
+	// A bool type takes no typmod, by either form.
+	for _, ty := range []*jed.HostType{
+		jed.NewHostBoolType("tb", "test/tb", in, out).WithTypmod(tmIn, tmOut, func(b []byte, _ int32, _ bool) ([]byte, error) { return b, nil }),
+		jed.NewHostBoolType("tb", "test/tb", in, out).WithIntTypmod(tmIn, tmOut, func(v int64, _ int32, _ bool) (int64, error) { return v, nil }),
+	} {
+		if err := jed.NewEnvironmentBuilder().RegisterType(ty); stateOf(err) != "22023" {
+			t.Errorf("a bool type with a typmod: %v, want 22023", err)
+		}
+	}
+	if err := jed.NewEnvironmentBuilder().RegisterType(jed.NewHostBoolType("tb", "test/tb", nil, out)); stateOf(err) != "22023" {
+		t.Errorf("a bool type without an input: %v, want 22023", err)
+	}
+	for _, name := range []string{"bool", "boolean"} {
+		if err := jed.NewEnvironmentBuilder().RegisterType(jed.NewHostBoolType(name, "test/b", in, out)); stateOf(err) != "42710" {
+			t.Errorf("RegisterType(%s): %v, want 42710", name, err)
+		}
+	}
+	b := jed.NewEnvironmentBuilder()
+	ty := jed.NewHostBoolType("tb", "test/tb", in, out)
+	if err := b.RegisterType(ty); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RegisterType(jed.NewHostIntType("ti", "test/ti", jed.HostInt64, intIn, intOut)); err != nil {
+		t.Fatal(err)
+	}
+	// A GiST opclass on a bool-class type is a follow-on, as on an integer class: it takes the scalar
+	// `=` opclass.
+	op := &jed.HostGistOpclass{
+		Name: "tb_ops", LeafKey: func(b []byte) []byte { return b },
+		Union: func(a, b []byte) []byte { return a }, Consistent: func([]byte, string, jed.Value) bool { return true },
+	}
+	if err := b.RegisterGistOpclass("tb", op); stateOf(err) != "0A000" {
+		t.Errorf("RegisterGistOpclass on bool: %v, want 0A000", err)
+	}
+	db := jed.NewInMemoryWithPageSizeForTest(256, b.Build())
+	defer db.Close()
+	if _, err := db.Exec(context.Background(), "CREATE TABLE t (id i32 PRIMARY KEY, v tb, w ti)"); err != nil {
+		t.Fatal(err)
+	}
+	// A bound parameter: a value of the type in its form, by the type or by name, or a text value the
+	// input reads; a value in another class's form is 22000; any other value is 42804.
+	for i, c := range []struct {
+		v    jed.Value
+		want string
+	}{
+		{ty.BoolValue(true), ""},
+		{jed.HostBoolValue("tb", false), ""},
+		{jed.TextValue("true"), ""},
+		{jed.TextValue("maybe"), "22P02"},
+		{jed.HostIntValue("tb", 1), "22000"},
+		{jed.HostValue("tb", []byte{1}), "22000"},
+		{jed.BoolValue(true), "42804"},
+		{jed.HostBoolValue("ti", true), "42804"},
+	} {
+		_, err := db.Exec(context.Background(), "INSERT INTO t (id, v) VALUES ($1, $2)", jed.IntValue(int64(i)), c.v)
+		if stateOf(err) != c.want {
+			t.Errorf("bind %d (%v): %v, want %q", i, c.v, err, c.want)
+		}
+	}
+	// A boolean bound for an integer-class type is 22000 (built in another class's form).
+	if _, err := db.Exec(context.Background(), "INSERT INTO t (id, w) VALUES (9, $1)", jed.HostBoolValue("ti", true)); stateOf(err) != "22000" {
+		t.Errorf("a boolean for ti: %v, want 22000", err)
+	}
+	rows, err := db.Query(context.Background(), "SELECT v FROM t WHERE v IS NOT NULL ORDER BY id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		v := rows.Row()[0]
+		bv, ok := v.HostBool()
+		if _, isInt := v.HostInt(); !ok || isInt || v.HostBody() != nil || v.HostTypeName() != "tb" || v.String() != strconv.FormatBool(bv) {
+			t.Fatalf("value %v: HostBool %v %v, HostInt %v, body %v, type %q", v, bv, ok, isInt, v.HostBody(), v.HostTypeName())
+		}
+		got = append(got, v.String())
+	}
+	if strings.Join(got, " ") != "true false true" {
+		t.Fatalf("rows = %v", got)
+	}
+	if _, ok := jed.BoolValue(true).HostBool(); ok {
+		t.Fatal("a boolean answers HostBool")
+	}
+	if _, ok := ty.BoolValue(true).HostInt(); ok {
+		t.Fatal("a bool-class value answers HostInt")
+	}
+}

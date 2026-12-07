@@ -520,8 +520,9 @@ type compositeRef struct {
 }
 
 // ScalarT wraps a ScalarType as a (scalar) Type. The scalar a preloaded type's catalog family names
-// (scalarUuid, scalarBytea) is that type (host-types.md §2.2). An integer or a temporal type is
-// bound to its preloaded entry and keeps its own scalar beside it (layout-classes.md §13.7 7b, 7c):
+// (scalarUuid, scalarBytea) is that type (host-types.md §2.2). An integer, a temporal type or
+// boolean is bound to its preloaded entry and keeps its own scalar beside it (layout-classes.md
+// §13.7 7b, 7c, 7d):
 // its values stay inline, so it answers every scalar accessor as the scalar it is (isScalar).
 func scalarT(s scalarType) dataType {
 	switch s {
@@ -543,6 +544,8 @@ func scalarT(s scalarType) dataType {
 		return dataType{Host: timestampHostRef, Scalar: s}
 	case scalarTimestamptz:
 		return dataType{Host: timestamptzHostRef, Scalar: s}
+	case scalarBool:
+		return dataType{Host: boolHostRef, Scalar: s}
 	}
 	return dataType{Scalar: s}
 }

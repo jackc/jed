@@ -36,6 +36,13 @@ type HostIntInput func(text string) (int64, error)
 // HostIntOutput renders an integer-class host type's value as text. It must be a pure function of v.
 type HostIntOutput func(v int64) string
 
+// HostBoolInput parses a bool-class host type's text form into its value (spec/design/host-types.md
+// §2.1). It must be a pure function of text. Errors are raised as for [HostTypeInput].
+type HostBoolInput func(text string) (bool, error)
+
+// HostBoolOutput renders a bool-class host type's value as text. It must be a pure function of v.
+type HostBoolOutput func(v bool) string
+
 // HostIntClass is the layout class of an integer host type: the width its values are stored in.
 type HostIntClass uint8
 
@@ -64,13 +71,16 @@ type HostType struct {
 	input       HostTypeInput
 	output      HostTypeOutput
 	// class and width are the type's layout class (spec/design/host-types.md §2.1): varbytes unless
-	// built by NewHostBytesType (bytes, width n) or NewHostIntType. width is an int so RegisterType
-	// can reject one outside 1…255.
-	class     layoutClass
-	width     int
-	intInput  HostIntInput
-	intOutput HostIntOutput
-	// nameEntry is the name-only entry an integer value built by IntValue carries.
+	// built by NewHostBytesType (bytes, width n), NewHostIntType or NewHostBoolType. width is an int
+	// so RegisterType can reject one outside 1…255.
+	class      layoutClass
+	width      int
+	intInput   HostIntInput
+	intOutput  HostIntOutput
+	boolInput  HostBoolInput
+	boolOutput HostBoolOutput
+	// nameEntry is the name-only entry an integer value built by IntValue, or a boolean value built
+	// by BoolValue, carries.
 	nameEntry *hostTypeEntry
 	// valueID is the interned id of the name-only entry a value built by Value carries, resolved
 	// once here so building a value takes no lock and looks nothing up (host-types.md §3 "Building a
@@ -181,6 +191,29 @@ func NewHostIntType(name, componentID string, class HostIntClass, input HostIntI
 	return &HostType{name: name, componentID: componentID, class: lc, intInput: input, intOutput: output, nameEntry: nameOnlyHostType(name), category: 'U'}
 }
 
+// NewHostBoolType returns a host type whose values are booleans (layout class bool,
+// spec/design/host-types.md §2.1). Its values are stored, keyed and indexed as the built-in boolean
+// is, false before true, but it is not boolean: WHERE and the other places that need a boolean do
+// not take it. Build values with [HostType.BoolValue] or [HostBoolValue] and read them with
+// [Value.HostBool].
+func NewHostBoolType(name, componentID string, input HostBoolInput, output HostBoolOutput) *HostType {
+	return &HostType{name: name, componentID: componentID, class: layoutBool, boolInput: input, boolOutput: output, nameEntry: nameOnlyBoolHostType(name), category: 'U'}
+}
+
+// BoolValue builds a value of this bool-class type, to return from a host function or bind as a
+// parameter. It resolves nothing per call.
+func (t *HostType) BoolValue(v bool) Value {
+	return Value{kind: ValHost, num: boolNum(v), ref: t.nameEntry}
+}
+
+// boolNum is a boolean's lane integer: 1 for true, 0 for false.
+func boolNum(v bool) int64 {
+	if v {
+		return 1
+	}
+	return 0
+}
+
 // IntValue builds a value of this integer-class type, to return from a host function or bind as a
 // parameter. It resolves nothing per call. A value outside the class's range is SQLSTATE 22003
 // where the engine receives it.
@@ -253,10 +286,12 @@ type hostTypeEntry struct {
 	width     uint8
 	// gistFlag is a placeholder's recorded descriptor bit 6 (the type registers its own GiST
 	// opclass); a registered entry answers from gist (ownGist).
-	gistFlag  bool
-	intInput  HostIntInput
-	intOutput HostIntOutput
-	gist      *hostGistEntry
+	gistFlag   bool
+	intInput   HostIntInput
+	intOutput  HostIntOutput
+	boolInput  HostBoolInput
+	boolOutput HostBoolOutput
+	gist       *hostGistEntry
 	// unavailable is the reason the type cannot be used ("" for a registered type).
 	unavailable string
 	// nameOnly marks the shared entry of a value built by name alone (HostValue), not yet bound.
@@ -271,10 +306,10 @@ type hostTypeEntry struct {
 	// scalar is a preloaded type's family scalar (scalarUuid: the scalar the catalog's uuid family
 	// and its stable type code name); scalarNone otherwise.
 	scalar scalarType
-	// inline marks a preloaded type whose values keep their built-in inline form (the integers and
-	// the temporal types, layout-classes.md §13.7 7b item 6, 7c item 4): a value is never a host
-	// value, and the type's catalog binding carries its own scalar, which every scalar accessor
-	// reads (dataType.isScalar).
+	// inline marks a preloaded type whose values keep their built-in inline form (the integers, the
+	// temporal types and boolean, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4): a value
+	// is never a host value, and the type's catalog binding carries its own scalar, which every
+	// scalar accessor reads (dataType.isScalar).
 	inline bool
 	// outputString is a preloaded bytes-class type's output over the body as held, so rendering
 	// copies no body (uuid_out); nil otherwise.
@@ -384,11 +419,35 @@ var (
 		renderTimestamptz)
 )
 
+// boolHostType is the preloaded `boolean` (layout-classes.md §13.7 7d): class bool from its
+// scalars.toml row, boolin (parseBoolLiteral: PostgreSQL's literal forms, 22P02) and boolout (`t`
+// and `f`) as its input and output. Interned tenth. Like the integers' its values stay inline
+// (ValBool), so the entry is type-level only: no engine path calls this input or output, and
+// three-valued logic, the connectives and every cast stay intrinsic.
+var boolHostType = newPreloadedBoolType()
+
+// newPreloadedBoolType builds and interns the preloaded boolean (layout-classes.md §13.7 7d).
+func newPreloadedBoolType() *hostTypeEntry {
+	e := preloadedEntry(scalarBool, 5, "boolean")
+	e.boolInput = parseBoolLiteral
+	e.boolOutput = func(v bool) string {
+		if v {
+			return "t"
+		}
+		return "f"
+	}
+	e.inline = true
+	e.internID()
+	return e
+}
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar st names (uuidHostType for
-// scalarUuid, byteaHostType for scalarBytea, the integers' and the temporal types' for theirs), or
-// nil.
+// scalarUuid, byteaHostType for scalarBytea, the integers', the temporal types' and boolean's for
+// theirs), or nil.
 func preloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
+	case scalarBool:
+		return boolHostType
 	case scalarUuid:
 		return uuidHostType
 	case scalarBytea:
@@ -413,7 +472,7 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 
 // bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
 // (uuid, bytea), or nil: the scalar its family names runs on the host path. An inline preloaded
-// type (an integer, a temporal type) keeps its scalar on every value path.
+// type (an integer, a temporal type, boolean) keeps its scalar on every value path.
 func bodyPreloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
 	case scalarUuid:
@@ -425,8 +484,8 @@ func bodyPreloadedOfScalar(st scalarType) *hostTypeEntry {
 }
 
 // preloadedNamed is the body-held preloaded type named name (the canonical name; neither has an
-// alias), or nil. The integers and the temporal types are named through scalarTypeFromName (their
-// aliases included) and answer as the built-in scalar there.
+// alias), or nil. The integers, the temporal types and boolean are named through
+// scalarTypeFromName (their aliases included) and answer as the built-in scalar there.
 func preloadedNamed(name string) *hostTypeEntry {
 	switch name {
 	case "uuid":
@@ -456,9 +515,9 @@ var uuidHostRef = &hostTypeRef{Name: "uuid", ClassCode: uuidHostType.classCode, 
 var uuidRT = resolvedType{kind: rtHost, host: uuidHostType}
 
 // The preloaded types' interned ids, in their order of entry (host-types.md §2.2); a
-// host-registered (or placeholder) type's id is above timestamptzHostID. A ValHost value carries an
-// id up to lastBodyPreloadedID only for a preloaded type held as a body (uuid, bytea): an integer's
-// or a temporal type's value is inline, so no value carries i16HostID…timestamptzHostID.
+// host-registered (or placeholder) type's id is above boolHostID. A ValHost value carries an id up
+// to lastBodyPreloadedID only for a preloaded type held as a body (uuid, bytea): an integer's, a
+// temporal type's or a boolean's value is inline, so no value carries i16HostID…boolHostID.
 const (
 	byteaHostID         = 2
 	lastBodyPreloadedID = byteaHostID
@@ -469,6 +528,7 @@ const (
 	timeHostID          = 7
 	timestampHostID     = 8
 	timestamptzHostID   = 9
+	boolHostID          = 10
 )
 
 // byteaHostRef is the one persisted reference of a bytea column, field or element type.
@@ -535,6 +595,7 @@ func init() {
 		{timeHostType, timeHostID},
 		{timestampHostType, timestampHostID},
 		{timestamptzHostType, timestamptzHostID},
+		{boolHostType, boolHostID},
 	} {
 		if p.e.internID() != p.id {
 			panic("BUG: the preloaded type " + p.e.name + " is not interned in its place")
@@ -542,8 +603,8 @@ func init() {
 	}
 }
 
-// The inline preloaded types' persisted references: an integer or temporal column, field or
-// element type is bound to its entry, its scalar carried beside it (dataType.Scalar), so every
+// The inline preloaded types' persisted references: an integer, temporal or boolean column, field
+// or element type is bound to its entry, its scalar carried beside it (dataType.Scalar), so every
 // scalar accessor reads the entry's own type, never its class's carrier (date is never i32; time,
 // timestamp and timestamptz are never i64).
 var (
@@ -554,6 +615,7 @@ var (
 	timeHostRef        = &hostTypeRef{Name: "time", ClassCode: timeHostType.classCode, entry: timeHostType}
 	timestampHostRef   = &hostTypeRef{Name: "timestamp", ClassCode: timestampHostType.classCode, entry: timestampHostType}
 	timestamptzHostRef = &hostTypeRef{Name: "timestamptz", ClassCode: timestamptzHostType.classCode, entry: timestamptzHostType}
+	boolHostRef        = &hostTypeRef{Name: "boolean", ClassCode: boolHostType.classCode, entry: boolHostType}
 )
 
 // clone copies an entry's registration (not its interned id).
@@ -561,6 +623,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 	return &hostTypeEntry{
 		name: e.name, componentID: e.componentID, version: e.version, input: e.input,
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
+		boolInput: e.boolInput, boolOutput: e.boolOutput,
 		gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, typeCode: e.typeCode, family: e.family, scalar: e.scalar, inline: e.inline,
 		outputString: e.outputString, category: e.category, preferred: e.preferred,
 		typmodIn: e.typmodIn, typmodOut: e.typmodOut, typmodApply: e.typmodApply, intTypmodApply: e.intTypmodApply,
@@ -732,14 +795,14 @@ type hostTypeRef struct {
 func (h *hostTypeRef) preloaded() bool { return h != nil && h.entry != nil && h.entry.preloaded() }
 
 // gistScalar reports whether the scalar `=` GiST opclass serves a column of this host type: the type
-// registers no opclass of its own and its recorded class has a constant key width (int*, bytes(n);
-// host-types.md §4, gist.md §6).
+// registers no opclass of its own and its recorded class has a constant key width (int*, bool,
+// bytes(n); host-types.md §4, gist.md §6).
 func (h *hostTypeRef) gistScalar() bool {
 	if h.Gist {
 		return false
 	}
 	c := hostClassOfCode[h.ClassCode]
-	return layoutClasses[c].integer || c == layoutBytes
+	return layoutClasses[c].integer || c == layoutBool || c == layoutBytes
 }
 
 // hostT builds a host Type from a registered entry.
@@ -823,6 +886,9 @@ var hostTypeTable struct {
 	mu       sync.Mutex
 	entries  atomic.Pointer[[]*hostTypeEntry]
 	nameOnly map[string]*hostTypeEntry
+	// nameOnlyBool holds the name-only entries of boolean values built by name (HostBoolValue,
+	// HostType.BoolValue): of class bool, so the value's form is told from its entry (hostIsBool).
+	nameOnlyBool map[string]*hostTypeEntry
 }
 
 // internID returns e's interned id, assigning one on first use.
@@ -866,6 +932,22 @@ func nameOnlyHostType(name string) *hostTypeEntry {
 	return e
 }
 
+// nameOnlyBoolHostType is the shared entry of a boolean host value built by name alone
+// (HostBoolValue): a name-only entry of class bool.
+func nameOnlyBoolHostType(name string) *hostTypeEntry {
+	hostTypeTable.mu.Lock()
+	e := hostTypeTable.nameOnlyBool[name]
+	if e == nil {
+		if hostTypeTable.nameOnlyBool == nil {
+			hostTypeTable.nameOnlyBool = map[string]*hostTypeEntry{}
+		}
+		e = &hostTypeEntry{name: name, nameOnly: true, classCode: layoutClasses[layoutBool].code}
+		hostTypeTable.nameOnlyBool[name] = e
+	}
+	hostTypeTable.mu.Unlock()
+	return e
+}
+
 // HostValue builds a value of the host type named typeName with the given canonical body, to
 // return from a host function or bind as a parameter. The body is taken as canonical: it is not run
 // through the type's input.
@@ -879,14 +961,21 @@ func HostIntValue(typeName string, v int64) Value {
 	return Value{kind: ValHost, num: v, ref: nameOnlyHostType(typeName)}
 }
 
+// HostBoolValue builds a value of the bool-class host type named typeName, to return from a host
+// function or bind as a parameter.
+func HostBoolValue(typeName string, v bool) Value {
+	return Value{kind: ValHost, num: boolNum(v), ref: nameOnlyBoolHostType(typeName)}
+}
+
 // hostValueOf builds a value of a registered (or placeholder) host type of a bytes class (varbytes
 // or bytes(n)) from its body: the type's interned id in num and the body in ref.
 func hostValueOf(e *hostTypeEntry, body string) Value {
 	return Value{kind: ValHost, num: e.internID(), ref: body}
 }
 
-// hostIntValueOf builds a value of an integer-class host type: the integer in num, as an i64's is
-// (layout-classes.md §6: no allocation per value), and the entry in ref.
+// hostIntValueOf builds a value of an integer- or bool-class host type: the integer (a boolean's 0
+// or 1) in num, as an i64's or a boolean's is (layout-classes.md §6: no allocation per value), and
+// the entry in ref.
 func hostIntValueOf(e *hostTypeEntry, n int64) Value {
 	return Value{kind: ValHost, num: n, ref: e}
 }
@@ -936,10 +1025,25 @@ func (v Value) isPreloadedBody() bool {
 	return ok
 }
 
-// hostIsInt reports a ValHost value in the integer form (hostIntValueOf).
-func (v Value) hostIsInt() bool {
+// hostInline reports a ValHost value in the inline form (hostIntValueOf): an integer-class or a
+// bool-class value, its lane value in num.
+func (v Value) hostInline() bool {
 	_, ok := v.ref.(*hostTypeEntry)
 	return ok
+}
+
+// hostIsBool reports a ValHost value of a bool-class type (or built as a boolean, HostBoolValue):
+// the inline form whose entry is of class bool.
+func (v Value) hostIsBool() bool {
+	e, ok := v.ref.(*hostTypeEntry)
+	return ok && e.class() == layoutBool
+}
+
+// hostIsInt reports a ValHost value of an integer-class type (or built as an integer): the inline
+// form whose entry is not of class bool.
+func (v Value) hostIsInt() bool {
+	e, ok := v.ref.(*hostTypeEntry)
+	return ok && e.class() != layoutBool
 }
 
 // hostType returns the type entry of a ValHost value.
@@ -951,12 +1055,15 @@ func (v Value) hostType() *hostTypeEntry {
 }
 
 // hostCarrier is a host value as the built-in value of its class (host-types.md §8): an integer
-// class's as an i64 value. A bytes(n) or varbytes value is its own carrier: no built-in scalar
-// value has those classes (uuid and bytea are themselves host types, §2.2), so every codec reads a
-// ValHost of bytes(n) as its n raw bytes and one of varbytes as a bytea body. The storage layer
-// encodes by the column's carrier scalar (hostColType).
+// class's as an i64 value, a bool class's as a boolean. A bytes(n) or varbytes value is its own
+// carrier: no built-in scalar value has those classes (uuid and bytea are themselves host types,
+// §2.2), so every codec reads a ValHost of bytes(n) as its n raw bytes and one of varbytes as a
+// bytea body. The storage layer encodes by the column's carrier scalar (hostColType).
 func (v Value) hostCarrier() Value {
-	if v.hostIsInt() {
+	if e, ok := v.ref.(*hostTypeEntry); ok {
+		if e.class() == layoutBool {
+			return Value{kind: ValBool, num: v.num}
+		}
 		return Value{kind: ValInt, num: v.num}
 	}
 	return v
@@ -991,7 +1098,7 @@ func hostEq(a, b Value) bool {
 
 // hostKeyBytes is a custom-key value's key (host-types.md §2.3); ok is false for any other value.
 func hostKeyBytes(v Value) ([]byte, bool) {
-	if v.kind != ValHost || v.isPreloadedBody() || v.hostIsInt() {
+	if v.kind != ValHost || v.isPreloadedBody() || v.hostInline() {
 		return nil, false
 	}
 	e := hostTypeByID(v.num)
@@ -1004,7 +1111,7 @@ func hostKeyBytes(v Value) ([]byte, bool) {
 // retagHost is v, a value of a host type named as e is, carrying e: the form is kept and nothing is
 // checked or allocated.
 func retagHost(v Value, e *hostTypeEntry) Value {
-	if v.hostIsInt() {
+	if v.hostInline() {
 		v.ref = e
 	} else {
 		v.num = e.internID()
@@ -1020,10 +1127,10 @@ func (v Value) HostTypeName() string {
 	return v.hostType().name
 }
 
-// HostBody returns the canonical body of a host value of a bytes class (nil for an integer-class
-// host value and for any other kind). The slice is a copy.
+// HostBody returns the canonical body of a host value of a bytes class (nil for an integer- or
+// bool-class host value and for any other kind). The slice is a copy.
 func (v Value) HostBody() []byte {
-	if v.kind != ValHost || v.hostIsInt() || v.isPreloadedBody() {
+	if v.kind != ValHost || v.hostInline() || v.isPreloadedBody() {
 		return nil
 	}
 	return []byte(v.str())
@@ -1037,6 +1144,14 @@ func (v Value) HostInt() (n int64, ok bool) {
 	return v.num, true
 }
 
+// HostBool returns the value of a bool-class host value; ok is false for any other value.
+func (v Value) HostBool() (b, ok bool) {
+	if v.kind != ValHost || !v.hostIsBool() {
+		return false, false
+	}
+	return v.num != 0, true
+}
+
 // hostOutput renders a host value through its type's output.
 func hostOutput(v Value) string {
 	if v.isBytea() {
@@ -1046,7 +1161,13 @@ func hostOutput(v Value) string {
 		return renderUUIDString(v.str())
 	}
 	e := v.hostType()
-	if v.hostIsInt() {
+	if v.hostIsBool() {
+		if e.boolOutput == nil {
+			return e.name + ":" + strconv.FormatBool(v.num != 0)
+		}
+		return e.boolOutput(v.num != 0)
+	}
+	if v.hostInline() {
 		if e.intOutput == nil {
 			return e.name + ":" + strconv.FormatInt(v.num, 10)
 		}
@@ -1064,9 +1185,9 @@ func hostOutput(v Value) string {
 }
 
 // bindHost attaches a host value to the expected type entry: a value built with HostValue,
-// HostIntValue or a HostType carries only a type name. A value of another type, or built in the
-// other form (bytes for an integer type, an integer for a bytes type), is 22000; a value its class
-// cannot hold is checkHostValue's error (host-types.md §2.1).
+// HostIntValue, HostBoolValue or a HostType carries only a type name. A value of another type, or
+// built in another form than its class's (bytes, an integer or a boolean), is 22000; a value its
+// class cannot hold is checkHostValue's error (host-types.md §2.1).
 func bindHost(v Value, e *hostTypeEntry) (Value, error) {
 	t := v.hostType()
 	if t == e {
@@ -1075,21 +1196,46 @@ func bindHost(v Value, e *hostTypeEntry) (Value, error) {
 	if t.name != e.name {
 		return Value{}, newError(DataException, fmt.Sprintf("a value of host type %s where %s was expected", t.name, e.name))
 	}
-	if v.hostIsInt() != e.isIntClass() {
-		form := "bytes"
-		if e.isIntClass() {
-			form = "an integer"
-		}
-		return Value{}, newError(DataException, fmt.Sprintf("a value of host type %s must be built from %s", e.name, form))
+	if vf, ef := v.hostForm(), e.valueForm(); vf != ef {
+		return Value{}, newError(DataException, fmt.Sprintf("a value of host type %s must be built from %s", e.name, ef))
 	}
-	if v.hostIsInt() {
+	switch {
+	case v.hostIsBool():
+		// Every boolean is a value of the class.
+	case v.hostIsInt():
 		if err := e.checkInt(v.num); err != nil {
 			return Value{}, err
 		}
-	} else if err := e.checkBytes(len(v.str())); err != nil {
-		return Value{}, err
+	default:
+		if err := e.checkBytes(len(v.str())); err != nil {
+			return Value{}, err
+		}
 	}
 	return retagHost(v, e), nil
+}
+
+// hostForm names the form a host value was built in (host-types.md §2.1): "bytes", "an integer"
+// or "a boolean", as valueForm names a class's.
+func (v Value) hostForm() string {
+	switch {
+	case v.hostIsBool():
+		return "a boolean"
+	case v.hostInline():
+		return "an integer"
+	}
+	return "bytes"
+}
+
+// valueForm names the form a value of the entry's class is built in: "an integer" for an integer
+// class, "a boolean" for bool, "bytes" for bytes(n) and varbytes.
+func (e *hostTypeEntry) valueForm() string {
+	switch {
+	case e.class() == layoutBool:
+		return "a boolean"
+	case e.isIntClass():
+		return "an integer"
+	}
+	return "bytes"
 }
 
 // checkInt is the 22003 of an integer outside an integer class's range (host-types.md §2.1).
@@ -1120,6 +1266,18 @@ func (e *hostTypeEntry) checkBytes(m int) error {
 func parseHost(e *hostTypeEntry, text string) (Value, error) {
 	if e.unavailable != "" {
 		return Value{}, e.unavailableErr()
+	}
+	if e.class() == layoutBool {
+		b, err := e.boolInput(text)
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		if e.inline {
+			// The preloaded boolean's value is a boolean, never a host value (layout-classes.md
+			// §13.7 7d).
+			return BoolValue(b), nil
+		}
+		return hostIntValueOf(e, boolNum(b)), nil
 	}
 	if e.isIntClass() {
 		n, err := e.intInput(text)
@@ -1163,8 +1321,8 @@ func (e *hostTypeEntry) class() layoutClass { return hostClassOfCode[e.classCode
 func (e *hostTypeEntry) isIntClass() bool { return layoutClasses[e.class()].integer }
 
 // carrier is the built-in scalar whose byte rules a column of this type takes (host-types.md §8):
-// i16/i32/i64 for the integer classes, uuid for bytes(n) (its width read from the entry wherever a
-// width is taken), bytea for varbytes.
+// i16/i32/i64 for the integer classes, boolean for bool, uuid for bytes(n) (its width read from the
+// entry wherever a width is taken), bytea for varbytes.
 func (e *hostTypeEntry) carrier() scalarType { return hostClassCarrier(e.class()) }
 
 // hostClassCarrier is the carrier scalar of a host layout class (hostTypeEntry.carrier).
@@ -1176,6 +1334,8 @@ func hostClassCarrier(c layoutClass) scalarType {
 		return scalarInt32
 	case layoutInt64:
 		return scalarInt64
+	case layoutBool:
+		return scalarBool
 	case layoutBytes:
 		return scalarUuid
 	}
@@ -1251,11 +1411,16 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	if t.componentID == "" {
 		return newError(InvalidParameterValue, "host type "+t.name+": component identity must not be empty")
 	}
-	if layoutClasses[t.class].integer {
+	switch {
+	case t.class == layoutBool:
+		if t.boolInput == nil || t.boolOutput == nil {
+			return newError(InvalidParameterValue, "host type "+t.name+": input and output are required")
+		}
+	case layoutClasses[t.class].integer:
 		if t.intInput == nil || t.intOutput == nil {
 			return newError(InvalidParameterValue, "host type "+t.name+": input and output are required")
 		}
-	} else if t.input == nil || t.output == nil {
+	case t.input == nil || t.output == nil:
 		return newError(InvalidParameterValue, "host type "+t.name+": input and output are required")
 	}
 	width := 0
@@ -1271,6 +1436,9 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	if t.typmodIn != nil || t.typmodOut != nil || t.typmodApply != nil || t.intTypmodApply != nil {
 		integer := layoutClasses[t.class].integer
 		switch {
+		case t.class == layoutBool:
+			// A bool type takes no typmod (layout-classes.md §13.7 7d item 2).
+			return newError(InvalidParameterValue, "host type "+t.name+": a bool class takes no type modifier")
 		case t.typmodIn == nil || t.typmodOut == nil || (t.typmodApply == nil && t.intTypmodApply == nil):
 			return newError(InvalidParameterValue, "host type "+t.name+": typmod_in, typmod_out and typmod_apply are required together")
 		case integer && t.typmodApply != nil:
@@ -1293,6 +1461,7 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	b.types = append(b.types, &hostTypeEntry{
 		name: t.name, componentID: t.componentID, version: t.version,
 		input: t.input, output: t.output, intInput: t.intInput, intOutput: t.intOutput,
+		boolInput: t.boolInput, boolOutput: t.boolOutput,
 		classCode: layoutClasses[t.class].code, width: uint8(width), kind: kind, key: t.key,
 		category: t.category, preferred: t.preferred,
 		typmodIn: t.typmodIn, typmodOut: t.typmodOut, typmodApply: t.typmodApply, intTypmodApply: t.intTypmodApply,
@@ -1313,8 +1482,9 @@ func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOp
 	if e.gist != nil {
 		return newError(DuplicateObject, fmt.Sprintf("type %q already has a GiST operator class", typeName))
 	}
-	if e.isIntClass() {
-		// An integer-class type has the scalar `=` opclass instead (host-types.md §7, a follow-on).
+	if e.isIntClass() || e.class() == layoutBool {
+		// An integer- or bool-class type has the scalar `=` opclass instead (host-types.md §7, a
+		// follow-on).
 		return newError(FeatureNotSupported, fmt.Sprintf("a GiST operator class on host type %q of class %s is not supported yet", typeName, hostLayoutName(e.classCode, e.width, false, e.kind)))
 	}
 	g, err := b.resolveGist(e, op)
@@ -1678,7 +1848,8 @@ func readHostTypeDescriptor(buf []byte, pos *int) (*hostTypeRef, error) {
 	}
 	if !isHostTypeName(name) || builtinTypeName(name) || comp == "" || !hostClassCodeOK[code] ||
 		(hostClassOfCode[code] == layoutBytes && width == 0) || flags&^(hostFlagGist|hostFlagTypmod|hostKindMask) != 0 ||
-		(flags&hostFlagGist != 0 && layoutClasses[hostClassOfCode[code]].integer) || !hostKindOK(flags&hostKindMask, code) {
+		(flags&hostFlagGist != 0 && (layoutClasses[hostClassOfCode[code]].integer || hostClassOfCode[code] == layoutBool)) ||
+		!hostKindOK(flags&hostKindMask, code) {
 		return nil, newError(DataCorrupted, "invalid host type descriptor")
 	}
 	return &hostTypeRef{Name: name, ComponentID: comp, Version: v, ClassCode: code, Width: width, Gist: flags&hostFlagGist != 0, Kind: flags & hostKindMask, Typmod: typmod}, nil

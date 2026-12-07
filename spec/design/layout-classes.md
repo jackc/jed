@@ -891,6 +891,63 @@ same kind of change as 7b, and every rule of 7b applies with these particulars:
    into a `date` column or referencing one stays `42804`, as against `i64`.
 6. **Benchmarks.** The `time_*`, `date_*` and `timestamp*` lanes and the whole reduced suite.
 
+**7d. `boolean`, and the `bool` class for host types** (decided 2026-12-07; format v71).
+
+1. **A host may claim `bool`.** `layout_classes.toml`'s `bool` row becomes `host = true`, so a
+   descriptor naming class `1` is admitted from v71 (it is `XX001` before). The class gives what it
+   gives `boolean` (§3): the one-byte body `0x00`/`0x01` with no presence-tag change, false <
+   true, the body as its key, the fixed leaf slot, the elided primary-key column, the scalar `=`
+   GiST opclass and `EXCLUDE … WITH =` (a constant key width), equality on stored bytes, and the
+   `bool` lane (§7.1).
+2. **Registration and values**, as for an integer class (host-types.md §2.1, §3): the input takes
+   text to a boolean and the output a boolean to text; the lane value is Go `bool`, Rust `bool`,
+   TypeScript `boolean`; a value is built from a boolean (Go `HostBoolValue(name, v)` and
+   `t.BoolValue(v)`, read with `v.HostBool()`; Rust `Value::host_bool`, `h.bool_value(v)`,
+   `as_host_bool()`; TS `hostBoolValue(name, v)`, `.bool`). A value built as bytes or as an integer
+   for a `bool` type, or as a boolean for any other class, is `22000` *a value of host type NAME
+   must be built from a boolean* (and the existing texts the other way). A `bool` type takes no
+   typmod: registering one with a typmod hook is `22023`. It takes no custom equality, order or
+   key (§13.3: `varbytes` only).
+3. **It is not `boolean`.** `WHERE`, `HAVING`, `ON`, `CHECK`, `CASE WHEN`, `FILTER`,
+   `AND`/`OR`/`NOT` and the other places that need a boolean hold the built-in type by role (§12
+   item 1): a `bool`-class host value there answers as any non-boolean operand does there today
+   (`42804`, the existing text). No registered cast applies there, for this class or any other:
+   host-types.md §5.2's implicit casts reconcile comparisons and function and operator arguments
+   only, so a type with a cast to `boolean` is converted explicitly (`f::boolean`) or by a
+   function. PostgreSQL's `coerce_to_boolean` would apply an assignment or implicit cast there; that
+   is a follow-on for every host type (host-types.md §12). Compared with `boolean` it is `42804`
+   unless a registered implicit cast reconciles them (§5.2), as an integer-class type is against
+   `i64`; stored into a `boolean` column or referencing one it is `42804` unless an assignment cast
+   stores it (§5.2), and a foreign key between them is `42804`.
+4. **`boolean` is the tenth preloaded type**, after `timestamptz`: class `bool`, code `5`, category
+   `B` preferred (scalars.toml), input `boolin` and output `boolout` (the existing literal forms
+   and `t`/`f` rendering, [types.md §9](types.md)); type-level only, like the integers (7b item 6).
+   Three-valued logic, the connectives and every cast and catalog row stay intrinsic.
+5. **The test extension** (host-types.md §11.1) gains a `bool`-class type and a function over it,
+   so the corpus drives the class end to end on every core.
+
+**7e. One bit per `bool` value: the bit region** (decided 2026-12-07, §14 item 9; format v72).
+
+1. **Region kind 7** for a column of class `bool` (`boolean` and every `bool`-class host type): the
+   null bitmap of kind 0, then a **value bitmap** of `ceil(N/8)` bytes, **MSB-first** as the null
+   bitmap is (record `i`'s bit is `0x80 >> (i mod 8)` of byte `i / 8`; a set bit is `true`); a
+   NULL's value bit is zero, and the padding bits of the last byte are zero. Any other bit pattern
+   is `XX001`.
+2. **When it is taken.** Kind 0 for a `bool` column is `ceil(N/8) + N` bytes after the kind byte;
+   kind 7 is `2·ceil(N/8)`. As for every kind, a region takes kind 7 exactly when it is smaller:
+   ```
+   saving = N − ceil(N/8)          when positive, else 0
+   ```
+   so every `bool` region of two or more records is kind 7. The region's size is nondecreasing as
+   records are added (*Fan-out*). An elided `bool` key column stays an empty region.
+3. **The leaf's size gains the saving**, so split points move: every file with a `bool` column of
+   two or more rows per leaf changes bytes. Goldens are regenerated in all cores at once, and the
+   integrity check re-derives the choice (`leaf_not_canonical`).
+4. **Readers decode a bit** where they read a byte today (`row_at`, the column scan, the
+   stored-bytes equality predicate, rewriting a leaf from its page). A `bool` lane may be built
+   from the bitmap; a bitmap form of the lane in the host API stays a later change (§14 item 9).
+   `bool[]` keeps its plain array region (a packed bool array is a follow-on).
+
 ## 14. Decisions and open questions
 
 Taken with the approval of 2026-12-06. Items 2 and 4 are still open.
