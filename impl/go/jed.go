@@ -789,6 +789,8 @@ var supportedCapabilities = []string{
 	"host.constant_folding",
 	"host.comparison_casts",
 	"host.typmods",
+	// Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
+	"host.lane_kernels",
 	"func.local_clock",
 	"grammar.datetime_typmod_zone_literal",
 	// interval ± interval → interval and unary minus (interval.md §5).

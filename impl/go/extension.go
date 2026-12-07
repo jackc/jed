@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 )
@@ -20,8 +21,9 @@ import (
 //   - Exact scalar signatures — (name, []scalarType) → scalarType, matched by equality (no implicit
 //     promotion). A built-in overload always wins over a host one (§4.2).
 //   - Batched kernels (§4.2.1) — every host function runs through ONE column-in → column-out batch
-//     kernel ABI. A host registers either a batch kernel (NewHostBatchFunction) or a single-row kernel
-//     (NewHostFunction), which a batch evaluation loops over. The executor prefetches a batch at the
+//     kernel ABI. A host registers a batch kernel (NewHostBatchFunction), a lane kernel over typed
+//     columns (NewHostLaneFunction, §4.2.1 "Lane kernels"), or a single-row kernel (NewHostFunction),
+//     which a batch evaluation loops over. The executor prefetches a batch at the
 //     sites that hold a chunk of rows and replays the row-at-a-time evaluation against it, so cost,
 //     error order, and results are identical to batch-of-one by construction.
 //
@@ -69,8 +71,90 @@ type HostKernel func(args []Value) (Value, error)
 // them.
 type HostBatchKernel func(args [][]Value, out []Value) ([]Value, error)
 
+// Lane is one argument of a [HostLaneKernel]: the argument's values for every row of the call, as
+// a typed column with no per-value boxing. Which field is set follows the layout class of the
+// argument's declared type, built-in or host alike; the other fields are empty:
+//
+//   - bool (boolean): Bool.
+//   - int16, int32, int64: Int16, Int32 or Int64, holding each value as its class carries it — an
+//     integer, a date's days since 1970-01-01, a timestamp's or timestamptz's microseconds since
+//     1970-01-01 00:00:00, a time's microseconds since midnight, an integer host type's value.
+//   - float32 (real), float64 (double precision): Float32 or Float64.
+//   - bytes(n): Bytes, every row's n bytes back to back, and Stride = n, so row i is
+//     Bytes[i*n : (i+1)*n] — a uuid's 16 bytes, a bytes host type's body.
+//   - varbytes: Bytes, every row's content back to back, and Ends, where row i is
+//     Bytes[Ends[i-1]:Ends[i]] with Ends[-1] read as 0 — text and bpchar as UTF-8, a bytea's
+//     bytes, json and jsonpath as text, a varbytes host type's body.
+//
+// The interval, decimal and jsonb classes have no lane form. A Lane and its slices are valid only
+// during the call: the engine reuses their storage, so the kernel must neither keep nor modify them.
+type Lane struct {
+	Bool    []bool
+	Int16   []int16
+	Int32   []int32
+	Int64   []int64
+	Float32 []float32
+	Float64 []float64
+	Bytes   []byte
+	Stride  int
+	Ends    []uint32
+}
+
+// LaneOut is the output of a [HostLaneKernel]: room for one result per row, in the layout class of
+// the declared result type (the forms of [Lane]). For a fixed-width class the class's field has
+// length n, one zeroed element per row (Bytes holds n*Stride zeroed bytes for bytes(n)), and the
+// kernel fills it by index. For varbytes, Var has length n with every element nil, and the kernel
+// sets Var[i] to row i's content; the engine copies it after the call, so it may share storage. The
+// other fields are empty. A LaneOut is valid only during the call.
+type LaneOut struct {
+	Bool    []bool
+	Int16   []int16
+	Int32   []int32
+	Int64   []int64
+	Float32 []float32
+	Float64 []float64
+	Bytes   []byte
+	Stride  int
+	Var     [][]byte
+}
+
+// LaneError is how a [HostLaneKernel] fails at a row: the rows before Row stand, and the statement
+// fails at row Row with Err, exactly as if a one-row call had failed there. Return it as a pointer.
+type LaneError struct {
+	// Row is the index of the failing row, in [0, n).
+	Row int
+	// Err is the row's error. An [*EngineError] is raised as is.
+	Err error
+}
+
+// Error reports the failing row and its error.
+func (e *LaneError) Error() string {
+	if e.Err == nil {
+		return fmt.Sprintf("host lane kernel failed at row %d", e.Row)
+	}
+	return fmt.Sprintf("row %d: %v", e.Row, e.Err)
+}
+
+// Unwrap returns Err.
+func (e *LaneError) Unwrap() error { return e.Err }
+
+// HostLaneKernel computes a host function's results for a batch of rows in one call, as
+// [HostBatchKernel] does, over typed columns instead of Values, so it can be written as a loop a
+// compiler can optimize. args holds one [Lane] per declared argument, each with the same row count
+// n, at least 1, and no NULL: as with [HostKernel], a row with a NULL argument gets a NULL result
+// without being sent. A function with no arguments is always given exactly one row.
+//
+// The kernel writes row i's result into element i of out's field for the result type's class and
+// returns nil. To fail at row i it returns &LaneError{Row: i, Err: err}: the results of the rows
+// before i stand and the statement fails at the same row a one-row-at-a-time call would. Any other
+// error, or a LaneError whose Row is outside [0, n), fails at the first row of the batch (the latter
+// with SQLSTATE 22000). Result i must depend only on row i's arguments. args and out are valid only
+// during the call: the engine reuses their storage, so the kernel must not keep them.
+type HostLaneKernel func(args []Lane, out *LaneOut) error
+
 // HostFunction describes a scalar function written in Go that SQL can call. Create one with
-// [NewHostFunction] or [NewHostBatchFunction], adjust it with the With methods, and register it
+// [NewHostFunction], [NewHostBatchFunction] or [NewHostLaneFunction], adjust it with the With
+// methods, and register it
 // with [EnvironmentBuilder.RegisterFunction]. Host functions take and return existing SQL types;
 // they live in the [Environment], not in the database file, so every process that opens a
 // database must register the functions its queries, indexes and CHECK constraints use.
@@ -101,11 +185,12 @@ type HostFunction struct {
 	// the version it was built against; a mismatch on reopen forces a rebuild, never a silent stale-key
 	// read. Default 0.
 	semanticVersion uint32
-	// Exactly one of kernel / batchKernel is set — either shape serves every evaluation (§4.2.1): a
-	// single-row kernel is looped over a batch, and a batch kernel is handed a one-row batch for a lone
-	// call.
+	// Exactly one of kernel / batchKernel / laneKernel is set — any shape serves every evaluation
+	// (§4.2.1): a single-row kernel is looped over a batch, and a batch or lane kernel is handed a
+	// one-row batch for a lone call.
 	kernel      HostKernel
 	batchKernel HostBatchKernel
+	laneKernel  HostLaneKernel
 }
 
 // NewHostFunction returns a host function named name that takes arguments of argTypes, returns
@@ -134,6 +219,22 @@ func NewHostBatchFunction(name string, argTypes []string, resultType string, ker
 		crossCore:    false,
 		cost:         1,
 		batchKernel:  kernel,
+	}
+}
+
+// NewHostLaneFunction is like [NewHostBatchFunction] but takes a lane kernel, which reads its
+// arguments and writes its results as typed columns. It has the same defaults. Every argument and
+// the result must be of a type with a lane form (see [Lane]); registering one over an interval,
+// numeric or jsonb fails with SQLSTATE 22023.
+func NewHostLaneFunction(name string, argTypes []string, resultType string, kernel HostLaneKernel) *HostFunction {
+	return &HostFunction{
+		name:         name,
+		argTypeNames: argTypes,
+		resultName:   resultType,
+		volatility:   VolatilityVolatile,
+		crossCore:    false,
+		cost:         1,
+		laneKernel:   kernel,
 	}
 }
 
@@ -177,16 +278,21 @@ type hostFuncEntry struct {
 	// componentID ⇒ the function may NOT back a persisted index expression (42P17 at CREATE INDEX).
 	componentID     *string
 	semanticVersion uint32
-	kernel          HostKernel      // the single-row kernel, or nil when batchKernel is set
-	batchKernel     HostBatchKernel // the batch kernel, or nil when kernel is set
+	kernel          HostKernel      // the single-row kernel, or nil
+	batchKernel     HostBatchKernel // the batch kernel, or nil
+	laneKernel      HostLaneKernel  // the lane kernel, or nil
+	// laneArgs and laneResult are a lane kernel's lane forms, one per argument and the result,
+	// fixed at registration (extensibility.md §4.2.1 "Lane kernels"); nil/zero otherwise.
+	laneArgs   []laneForm
+	laneResult laneForm
 }
 
 // batchable reports whether the executor may prefetch this function's results in a batch ahead of the
-// row-at-a-time replay (§4.2.1): a batch kernel (a single-row kernel is looped per row anyway, so
-// prefetching it would only add work and speculative calls) of any rung but Volatile, whose call set
-// must stay exactly the scalar one.
+// row-at-a-time replay (§4.2.1): a batch or lane kernel (a single-row kernel is looped per row anyway,
+// so prefetching it would only add work and speculative calls) of any rung but Volatile, whose call
+// set must stay exactly the scalar one.
 func (f *hostFuncEntry) batchable() bool {
-	return f.batchKernel != nil && f.volatility != VolatilityVolatile
+	return (f.batchKernel != nil || f.laneKernel != nil) && f.volatility != VolatilityVolatile
 }
 
 // hostCallScratch is the reusable argument and result storage of the batch-of-one host calls made
@@ -196,9 +302,10 @@ func (f *hostFuncEntry) batchable() bool {
 // (each argument is evaluated, into the caller's own local storage, before the copy). It lives on an
 // evalEnv, never on a plan node, so concurrent statements over one shared plan never share it.
 type hostCallScratch struct {
-	args []Value
-	cols [][]Value
-	out  []Value
+	args  []Value
+	cols  [][]Value
+	out   []Value
+	lanes hostLaneScratch
 }
 
 // callScratch returns the evaluation's batch-of-one call storage, made on first use.
@@ -212,11 +319,11 @@ func (env *evalEnv) callScratch() *hostCallScratch {
 // callOneIn calls the kernel for ONE row (vals non-NULL, one per parameter) — the batch-of-one path
 // of every site that does not prefetch — through sc's reusable storage: vals is copied in, so the
 // caller's slice (often on its stack) never reaches the kernel. A batch kernel is handed a one-row
-// batch and held to the same shape rules as callBatch.
+// batch and a lane kernel one-row lanes, held to the same shape rules as callBatch.
 func (f *hostFuncEntry) callOneIn(sc *hostCallScratch, vals []Value) (Value, error) {
 	sc.args = append(sc.args[:0], vals...)
 	args := f.coerceRow(sc.args)
-	if f.batchKernel == nil {
+	if f.kernel != nil {
 		return f.kernel(args)
 	}
 	if cap(sc.cols) < len(args) {
@@ -229,7 +336,7 @@ func (f *hostFuncEntry) callOneIn(sc *hostCallScratch, vals []Value) (Value, err
 	if sc.out == nil {
 		sc.out = make([]Value, 0, 1)
 	}
-	results, err := f.callBatch(cols, 1, sc.out[:0])
+	results, err := f.callBatch(cols, 1, sc.out[:0], &sc.lanes)
 	if err != nil {
 		return Value{}, err
 	}
@@ -271,13 +378,17 @@ func (f *hostFuncEntry) resultTypeError() error {
 // was never computed); so err == nil ⇒ len(results) == n. Enforces the ABI shape (§4.2.1, all 22000):
 // a successful return with too few results fails at the first unanswered row; too many results, or an
 // error after answering every row, fails at the first row. Results are NOT type-checked here — the
-// replay does that per row, so a type error surfaces at its own row.
-func (f *hostFuncEntry) callBatch(args [][]Value, n int, out []Value) ([]Value, error) {
+// replay does that per row, so a type error surfaces at its own row. A lane kernel runs through ls,
+// the caller's reusable lane storage (callLanes).
+func (f *hostFuncEntry) callBatch(args [][]Value, n int, out []Value, ls *hostLaneScratch) ([]Value, error) {
 	args = f.coerceBatch(args)
 	var err error
-	if f.batchKernel != nil {
+	switch {
+	case f.laneKernel != nil:
+		out, err = f.callLanes(args, n, out, ls)
+	case f.batchKernel != nil:
 		out, err = f.batchKernel(args, out)
-	} else {
+	default:
 		row := make([]Value, len(args))
 		for i := 0; i < n; i++ {
 			for j, col := range args {
@@ -379,6 +490,274 @@ func (f *hostFuncEntry) shapeError(n, got int) error {
 	return newError(DataException, fmt.Sprintf("host function %s returned %d results for a batch of %d rows", f.name, got, n))
 }
 
+// ---- lane kernels (extensibility.md §4.2.1 "Lane kernels", layout-classes.md §13.6) -------------
+
+// laneForm is the lane form of one declared type of a lane kernel: its layout class and, for
+// bytes(n), the stride n.
+type laneForm struct {
+	class  layoutClass
+	stride int
+}
+
+// laneFormOf is the lane form of a declared type; ok is false for a class with none (interval,
+// decimal, jsonb).
+func laneFormOf(t hostSigType) (laneForm, bool) {
+	var class layoutClass
+	stride := 0
+	if t.host != nil {
+		class, stride = t.host.class(), int(t.host.width)
+	} else {
+		row, ok := t.scalar.layout()
+		if !ok {
+			return laneForm{}, false
+		}
+		class, stride = row.class, int(row.param)
+	}
+	switch class {
+	case layoutInterval, layoutDecimal, layoutJsonb:
+		return laneForm{}, false
+	case layoutBytes:
+		return laneForm{class: class, stride: stride}, true
+	}
+	return laneForm{class: class}, true
+}
+
+// resolveLaneForms fixes a lane kernel's argument and result forms at registration: a type with no
+// lane form is 22023.
+func resolveLaneForms(name string, argTypes []hostSigType, result hostSigType) ([]laneForm, laneForm, error) {
+	refuse := func(t hostSigType) error {
+		return newError(InvalidParameterValue, fmt.Sprintf("host function %s: a lane kernel cannot take type %s", name, t.CanonicalName()))
+	}
+	args := make([]laneForm, len(argTypes))
+	for i, t := range argTypes {
+		form, ok := laneFormOf(t)
+		if !ok {
+			return nil, laneForm{}, refuse(t)
+		}
+		args[i] = form
+	}
+	res, ok := laneFormOf(result)
+	if !ok {
+		return nil, laneForm{}, refuse(result)
+	}
+	return args, res, nil
+}
+
+// hostLaneScratch is a lane kernel's reusable argument and output lanes, kept beside the Value
+// frames a batch reuses (the prefetch slot, the value run, the batch-of-one call storage), so a call
+// allocates only what a larger batch or a varbytes result needs (§4.2.1 "The call path's floor").
+type hostLaneScratch struct {
+	args []Lane
+	out  LaneOut
+}
+
+// reset empties every field of a lane, keeping its storage.
+func (l *Lane) reset() {
+	l.Bool, l.Int16, l.Int32, l.Int64 = l.Bool[:0], l.Int16[:0], l.Int32[:0], l.Int64[:0]
+	l.Float32, l.Float64, l.Bytes, l.Ends = l.Float32[:0], l.Float64[:0], l.Bytes[:0], l.Ends[:0]
+	l.Stride = 0
+}
+
+// fill sets lane l to column col (n ≥ 1 non-NULL values of a type of form): each value as its class
+// carries it. Every integer-class value — an integer, a date, a timestamp, a time, an integer host
+// value — holds its integer in num; a float its IEEE bits; every bytes(n) and varbytes value its
+// content as a string in ref.
+func (l *Lane) fill(form laneForm, col []Value) {
+	l.reset()
+	switch form.class {
+	case layoutBool:
+		for _, v := range col {
+			l.Bool = append(l.Bool, v.num != 0)
+		}
+	case layoutInt16:
+		for _, v := range col {
+			l.Int16 = append(l.Int16, int16(v.num))
+		}
+	case layoutInt32:
+		for _, v := range col {
+			l.Int32 = append(l.Int32, int32(v.num))
+		}
+	case layoutInt64:
+		for _, v := range col {
+			l.Int64 = append(l.Int64, v.num)
+		}
+	case layoutFloat32:
+		for _, v := range col {
+			l.Float32 = append(l.Float32, v.f32())
+		}
+	case layoutFloat64:
+		for _, v := range col {
+			l.Float64 = append(l.Float64, v.f64())
+		}
+	case layoutBytes:
+		l.Stride = form.stride
+		for _, v := range col {
+			l.Bytes = append(l.Bytes, v.str()...)
+		}
+	default: // layoutVarbytes
+		for _, v := range col {
+			l.Bytes = append(l.Bytes, v.str()...)
+			l.Ends = append(l.Ends, uint32(len(l.Bytes)))
+		}
+	}
+}
+
+// zeroed is s resized to n zeroed elements, reusing its storage when it is large enough.
+func zeroed[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	s = s[:n]
+	clear(s)
+	return s
+}
+
+// prepare makes o the output lanes of n rows of form: the class's field n zeroed elements (n
+// strides for bytes(n), n nil strings for varbytes), every other field empty.
+func (o *LaneOut) prepare(form laneForm, n int) {
+	o.Bool, o.Int16, o.Int32, o.Int64 = o.Bool[:0], o.Int16[:0], o.Int32[:0], o.Int64[:0]
+	o.Float32, o.Float64, o.Bytes, o.Var = o.Float32[:0], o.Float64[:0], o.Bytes[:0], o.Var[:0]
+	o.Stride = 0
+	switch form.class {
+	case layoutBool:
+		o.Bool = zeroed(o.Bool, n)
+	case layoutInt16:
+		o.Int16 = zeroed(o.Int16, n)
+	case layoutInt32:
+		o.Int32 = zeroed(o.Int32, n)
+	case layoutInt64:
+		o.Int64 = zeroed(o.Int64, n)
+	case layoutFloat32:
+		o.Float32 = zeroed(o.Float32, n)
+	case layoutFloat64:
+		o.Float64 = zeroed(o.Float64, n)
+	case layoutBytes:
+		o.Stride = form.stride
+		o.Bytes = zeroed(o.Bytes, n*form.stride)
+	default: // layoutVarbytes
+		o.Var = zeroed(o.Var, n)
+	}
+}
+
+// holds reports whether o still holds rows rows of form — false only when a kernel replaced the
+// field it was handed with a shorter one.
+func (o *LaneOut) holds(form laneForm, rows int) bool {
+	var have int
+	switch form.class {
+	case layoutBool:
+		have = len(o.Bool)
+	case layoutInt16:
+		have = len(o.Int16)
+	case layoutInt32:
+		have = len(o.Int32)
+	case layoutInt64:
+		have = len(o.Int64)
+	case layoutFloat32:
+		have = len(o.Float32)
+	case layoutFloat64:
+		have = len(o.Float64)
+	case layoutBytes:
+		have = len(o.Bytes) / form.stride
+	default:
+		have = len(o.Var)
+	}
+	return have >= rows
+}
+
+// laneResultValue is output row i as a Value of the declared result type: the lane's typing fixes
+// the class (an int32 lane cannot hold an i64), so the value is built straight in the result type's
+// form — a host value bound to the declared entry, which the replay's checkResult then accepts as a
+// batch kernel's bound value (its class check holds by construction: an integer lane is in its
+// class's range, and a bytes(n) row is n bytes).
+func (f *hostFuncEntry) laneResultValue(o *LaneOut, i int) Value {
+	r := f.result
+	var n int64
+	switch f.laneResult.class {
+	case layoutBool:
+		return BoolValue(o.Bool[i])
+	case layoutInt16:
+		n = int64(o.Int16[i])
+	case layoutInt32:
+		n = int64(o.Int32[i])
+	case layoutInt64:
+		n = o.Int64[i]
+	case layoutFloat32:
+		return Float32Value(o.Float32[i])
+	case layoutFloat64:
+		return Float64Value(o.Float64[i])
+	case layoutBytes:
+		s := f.laneResult.stride
+		return hostValueOf(r.host, string(o.Bytes[i*s:(i+1)*s]))
+	default: // layoutVarbytes
+		body := string(o.Var[i])
+		if r.host != nil {
+			return hostValueOf(r.host, body)
+		}
+		switch r.scalar {
+		case scalarBpchar:
+			return bpcharValue(body)
+		case scalarBytea:
+			return Value{kind: ValBytea, ref: body}
+		case scalarJson:
+			return JSONValue(body)
+		case scalarJsonPath:
+			return JSONPathValue(body)
+		}
+		return TextValue(body)
+	}
+	// An integer class.
+	if r.host != nil {
+		return hostIntValueOf(r.host, n)
+	}
+	switch r.scalar {
+	case scalarDate:
+		return DateValue(int32(n))
+	case scalarTimestamp:
+		return TimestampValue(n)
+	case scalarTimestamptz:
+		return TimestamptzValue(n)
+	case scalarTime:
+		return TimeValue(n)
+	}
+	return IntValue(n)
+}
+
+// callLanes runs a lane kernel over args (column-major, n ≥ 1 rows, no NULLs, already coerced),
+// through ls's reusable lanes, and appends the results to out with callBatch's prefix meaning: every
+// row on success; the rows before a *LaneError's Row with its Err; none with any other error, which
+// raises at the batch's first row. A Row outside [0, n), a LaneError with no Err, or an output lane
+// the kernel replaced with a shorter one breaks the shape: 22000 at the first row, as callBatch's
+// shape error.
+func (f *hostFuncEntry) callLanes(args [][]Value, n int, out []Value, ls *hostLaneScratch) ([]Value, error) {
+	if cap(ls.args) < len(args) {
+		ls.args = append(ls.args[:cap(ls.args)], make([]Lane, len(args)-cap(ls.args))...)
+	}
+	lanes := ls.args[:len(args)]
+	for j, col := range args {
+		lanes[j].fill(f.laneArgs[j], col)
+	}
+	ls.out.prepare(f.laneResult, n)
+	err := f.laneKernel(lanes, &ls.out)
+	answered := n
+	if err != nil {
+		answered = 0
+		var le *LaneError
+		if errors.As(err, &le) {
+			if le.Row < 0 || le.Row >= n || le.Err == nil {
+				return out, newError(DataException, fmt.Sprintf("host function %s reported a failure at row %d of a batch of %d rows", f.name, le.Row, n))
+			}
+			answered, err = le.Row, le.Err
+		}
+	}
+	if !ls.out.holds(f.laneResult, answered) {
+		return out, newError(DataException, fmt.Sprintf("host function %s replaced its output lane with a shorter one", f.name))
+	}
+	for i := range answered {
+		out = append(out, f.laneResultValue(&ls.out, i))
+	}
+	return out, err
+}
+
 // hostRegistry is the frozen set of host functions an Environment holds (extensibility.md §7,
 // environment.md §5) — built once by EnvironmentBuilder.Build and never mutated, so it is shared (by
 // pointer) across every session of every handle using that environment; a function's index is its
@@ -409,8 +788,9 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 		r.typesByName[c.name] = c
 	}
 	sig := func(t hostSigType) hostSigType {
-		if t.host != nil {
-			t.host = remap[t.host]
+		// A preloaded type (uuid) is not a builder entry and stays as it is.
+		if c, ok := remap[t.host]; ok {
+			t.host = c
 		}
 		return t
 	}
@@ -454,7 +834,7 @@ func (b *EnvironmentBuilder) thawHosts(r *hostRegistry) {
 
 // resolveHostFunction validates a host function and resolves its type names (the registration half
 // of EnvironmentBuilder.RegisterFunction): a negative cost is 22023, an unknown argument/result type
-// name 42704.
+// name 42704, and a lane kernel over a type with no lane form 22023.
 func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry, error) {
 	if f.cost < 0 {
 		return hostFuncEntry{}, newError(InvalidParameterValue, "host function "+f.name+": cost must be non-negative")
@@ -471,6 +851,13 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 	if err != nil {
 		return hostFuncEntry{}, newError(UndefinedObject, "host function "+f.name+": unknown result type "+f.resultName)
 	}
+	var laneArgs []laneForm
+	var laneResult laneForm
+	if f.laneKernel != nil {
+		if laneArgs, laneResult, err = resolveLaneForms(f.name, argTypes, result); err != nil {
+			return hostFuncEntry{}, err
+		}
+	}
 	return hostFuncEntry{
 		name:            f.name,
 		argTypes:        argTypes,
@@ -482,6 +869,9 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 		semanticVersion: f.semanticVersion,
 		kernel:          f.kernel,
 		batchKernel:     f.batchKernel,
+		laneKernel:      f.laneKernel,
+		laneArgs:        laneArgs,
+		laneResult:      laneResult,
 	}, nil
 }
 

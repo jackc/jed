@@ -1765,6 +1765,7 @@ immutable with the default unit cost:
 |---|---|---|
 | `bench_mix_row` | `(i32) → i64` | single-row: `x * 2654435761 % 1000003` |
 | `bench_mix_batch` | `(i32) → i64` | batch: the same arithmetic over the column |
+| `bench_mix_lane` | `(i32) → i64` | lane (extensibility.md §4.2.1 *Lane kernels*): the same arithmetic over an `int32` lane into an `int64` one |
 | `bench_value_row` | `(i32) → bench_value` | single-row: the same arithmetic, as a `bench_value` |
 | `bench_value_batch` | `(i32) → bench_value` | batch: the same, over the column |
 
@@ -1790,6 +1791,10 @@ design and differ in the evaluation site:
   `bench_value_batch`, so building a host value and binding it to the declared result type are
   on the measured path ([extensibility.md](extensibility.md) §4.2.1 "The call path's floor").
   `(value_row − row) / rows` is what a host-typed result costs over an `i64` one.
+
+- `host_function_lane` and `host_function_stream_lane` — the in-hand and pulled shapes of the
+  first two triples projecting `bench_mix_lane`, so `(lane − batch) / rows` is what typed lanes
+  save (or cost) over boxed columns at each site.
 
 Within a triple only the projected expression differs, so `(row − none) / rows` is the per-call
 cost of a single-row kernel and `(batch − none) / rows` the cost of the batch kernel as prefetched.

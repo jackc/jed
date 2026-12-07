@@ -1620,7 +1620,7 @@ This is the *function seam* of extensibility.md §5.1: **strict** (a NULL argume
 NULL before the kernel runs), **exact scalar signatures** — a call that matches none takes the
 cheapest implicit argument coercions, as built-ins do ([arg-coercion.md](arg-coercion.md) §4.2), and
 the kernel always receives its declared types — and a
-**single-row or batch kernel** (the column-in → column-out ABI, extensibility.md §4.2.1). Since step 4 an `immutable` host function
+**single-row, batch or lane kernel** (the column-in → column-out ABI, extensibility.md §4.2.1). Since step 4 an `immutable` host function
 that also declares a **component identity** may back a **persisted index** (below).
 
 The TypeScript application API performs this registration inside its execution worker, before
@@ -1651,6 +1651,16 @@ synchronous core that the worker configures.
   the single-row form; elsewhere — and always for a single-row kernel — it is called per row. A
   malformed batch (too many results, too few on success, an error after answering every row) is
   `22000`. TypeScript rejects a spec with both or neither of `kernel`/`batchKernel` (`22023`).
+- **Lane kernels.** A function may instead carry a **lane kernel** (extensibility.md §4.2.1 *Lane
+  kernels*, layout-classes.md §13.6): each argument arrives as a typed column of its type's layout
+  class (`bool`, `int16`/`int32`/`int64` — a date, timestamp, time or integer host type as its
+  integer — `float32`/`float64`, `bytes(n)` as bytes with a stride, `varbytes` as a blob and end
+  offsets), and the kernel writes each row's result into a preallocated output lane of the result
+  class. To fail it names the row (Go `*LaneError{Row, Err}`, Rust `LaneError { row, error }`, TS
+  `HostLaneError`): the rows before it stand, as the batch kernel's prefix rule. Any other error
+  raises at the batch's first row, and a row outside the batch is `22000`. Otherwise it is a batch
+  kernel to every rule above. A slot or result of an `interval`, `decimal` or `jsonb` type has no
+  lane form and is refused at registration (`22023`).
 - **Resolve + evaluate.** A host name (or a host overload of a built-in name over a new signature)
   resolves after the built-in catalog — **a built-in overload always wins an exact collision.** At
   eval the kernel is reached **by id** through the environment's frozen function set; the declared `cost` is charged
@@ -1680,6 +1690,7 @@ cost** — the defaults match):
 | build | `let b = Environment::builder();` | `b := NewEnvironmentBuilder()` | `const b = Environment.builder()` |
 | register | `let b = b.register_function(HostFunction::new("f", vec![ScalarType::Int64, ScalarType::Int64], ScalarType::Int64, Box::new(\|a\| Ok(...))).cost(3))?` | `b.RegisterFunction(NewHostFunction("f", []string{"i64","i64"}, "i64", func(a []Value) (Value, error) { ... }).WithCost(3))` | `b.registerFunction({ name: "f", argTypes: ["i64","i64"], result: "i64", kernel: (a) => ..., cost: 3n })` |
 | batch kernel | `HostFunction::batched("f", vec![ScalarType::Int64], ScalarType::Int64, Box::new(\|args, out\| { out.extend(…); Ok(()) }))` | `NewHostBatchFunction("f", []string{"i64"}, "i64", func(args [][]Value, out []Value) ([]Value, error) { …; return out, nil })` | `b.registerFunction({ name: "f", argTypes: ["i64"], result: "i64", batchKernel: (args, out) => { out.push(…) } })` |
+| lane kernel | `HostFunction::lanes("f", vec![ScalarType::Int64], ScalarType::Int64, Box::new(\|args, out\| { …; Ok(()) }))` | `NewHostLaneFunction("f", []string{"i64"}, "i64", func(args []Lane, out *LaneOut) error { for i, x := range args[0].Int64 { out.Int64[i] = … }; return nil })` | `b.registerFunction({ name: "f", argTypes: ["i64"], result: "i64", laneKernel: (args, out) => { … } })` |
 | index-backing | `HostFunction::new(…).volatility(Volatility::Immutable).component_id("com.example/f").semantic_version(1)` | `NewHostFunction(…).WithVolatility(VolatilityImmutable).WithComponentID("com.example/f").WithSemanticVersion(1)` | `{ …, volatility: "immutable", componentId: "com.example/f", semanticVersion: 1 }` |
 | install | `Database::create_memory(MemoryOptions { environment: b.build(), ..Default::default() })` | `CreateMemory(MemoryOptions{Environment: b.Build()})` | `createMemoryDatabase({ environment: b.build() })` |
 

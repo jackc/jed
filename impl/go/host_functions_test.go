@@ -1697,3 +1697,16 @@ func TestCoercionLeavesAnExactHostMatchAlone(t *testing.T) {
 	s := coercionDB(t, coercionProbe("sqrt", []string{"i64"}, "host"))
 	wantText(t, s, "SELECT sqrt(b) FROM c WHERE id = 1", "host:int")
 }
+
+func TestHostFunctionOverThePreloadedUUID(t *testing.T) {
+	t.Parallel()
+	// uuid is a preloaded type, not a builder entry: building the Environment keeps it in a host
+	// function's signature, so a uuid argument and result resolve.
+	f := NewHostFunction("uuid_echo", []string{"uuid"}, "uuid",
+		func(args []Value) (Value, error) { return args[0], nil })
+	s := dbExt(t, envWith(t, f))
+	const u = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+	if v := oneVal(t, s, "SELECT uuid_echo('"+u+"'::uuid)"); v.Kind() != ValUUID || v.String() != u {
+		t.Fatalf("uuid_echo = %v (%v), want %s", v, v.Kind(), u)
+	}
+}

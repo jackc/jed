@@ -536,6 +536,61 @@ search). In TypeScript a call that needs no asynchronous step runs without a gen
 per-core properties, invisible to rows, cost and errors; [benchmarks.md §8.2](benchmarks.md)
 measures them.
 
+#### Lane kernels ([layout-classes.md §7.4](layout-classes.md), step 6a)
+
+A third kernel shape beside the single-row and the batch kernel. A **lane kernel** receives each
+argument as a **lane**: a run of `n ≥ 1` values of the argument's layout class, in a typed column
+with no per-value boxing, and writes each row's result into an output lane of the result class. It
+exists so that a host function can be written as a loop a compiler (or later a SIMD kernel) can
+vectorize; everything else is the batch kernel's contract above, unchanged.
+
+**Lane forms.** A slot's lane form follows its declared type's layout class
+([layout-classes.md §3](layout-classes.md)), built-in or host alike:
+
+| Class | Go | Rust | TypeScript |
+|---|---|---|---|
+| `bool` | `Bool []bool` | `Lane::Bool(&[bool])` | `Uint8Array` of `0`/`1` |
+| `int16` / `int32` / `int64` | `Int16 []int16` / `Int32 []int32` / `Int64 []int64` | `Lane::I16(&[i16])` / `I32` / `I64` | `Int16Array` / `Int32Array` / `BigInt64Array` |
+| `float32` / `float64` | `Float32 []float32` / `Float64 []float64` | `Lane::F32(&[f32])` / `F64` | `Float32Array` / `Float64Array` |
+| `bytes(n)` | `Bytes []byte`, `Stride` = `n` | `Lane::Fixed { bytes, stride }` | `{ bytes: Uint8Array, stride }` |
+| `varbytes` | `Bytes []byte` (the blob), `Ends []uint32` | `Lane::Var { blob, ends: &[u32] }` | `{ blob: Uint8Array, ends: Uint32Array }` |
+
+A lane holds each value as its class carries it, not the stored body: an integer class the integer
+the class stores (`date` its day count, `timestamp` its microseconds, as
+[encoding.md](encoding.md) fixes them; a host integer type its `i64` form), a float its IEEE
+value, `bytes(n)` its `n` bytes (`uuid` its 16), and `varbytes` its content (`text` and `bpchar`
+UTF-8, `bytea` its bytes, `json` and `jsonpath` their text, a host type its body). Row `i` of a `varbytes` lane is `blob[ends[i-1] : ends[i]]`, with `ends[-1]` read as `0`.
+The `interval`, `decimal` and `jsonb` classes have no lane form yet: registering a lane kernel with
+a slot or result of one is `22023` *host function F: a lane kernel cannot take type T*.
+
+**The output.** The engine hands the kernel an output lane of the result class with room for `n`
+rows: a fixed-width class as a typed column of length `n` (Go a slice, Rust `&mut [T]`, TS a typed
+array) the kernel fills by index; `varbytes` as `n` byte strings (Go `[][]byte`, Rust
+`Vec<Vec<u8>>`, TS `Uint8Array[]`). The lane's typing replaces the batch kernel's kind check: an
+`int32` result lane cannot hold an `i64`. A host type's results are then checked as a batch
+kernel's are (its class check, host-types.md §2).
+
+**Failure.** A kernel answers every row, or fails at one: Go returns `*jed.LaneError{Row, Err}`,
+Rust `Err(LaneError { row, error })`, TypeScript throws `new HostLaneError(row, cause)`. Rows
+before `Row` stand and the statement fails at row `Row` with `Err`, exactly as the batch kernel's
+prefix rule; rows from `Row` on are discarded. Any other error names no failing row and is raised
+as it is at the batch's first row (the prefix rule with no rows answered). A `Row` outside `[0, n)`
+(or, in Go, a `LaneError` with no `Err`) is the kernel breaking the shape: `22000` at the batch's
+first row, as a batch kernel's shape error is.
+
+| | Rust | Go | TS |
+|---|---|---|---|
+| lane kernel | `Box<dyn Fn(&[Lane], &mut LaneOut) -> Result<(), LaneError> + Send + Sync>` | `func(args []Lane, out *LaneOut) error` | `(args: Lane[], out: LaneOut) => void` |
+| register | `HostFunction::lanes(name, args, result, kernel)` | `NewHostLaneFunction(name, args, result, kernel)` | `{ …, laneKernel }` in place of `kernel` |
+
+**How the engine calls it.** A lane kernel is a batch kernel to every rule of this section: it is
+eligible for the prefetch on the same terms (rule 1 counts it as a batch kernel), it is replayed row
+by row with the same charges, guards and errors, and a site that calls batch-of-one hands it lanes
+of one row. The engine builds the lanes from the argument values the prefetch gathered and reads
+results back from the output lane; whether a core does so by copying or by viewing stored regions
+directly is per-core and unobservable. Results, cost and errors are identical to a single-row kernel
+over the same rows, by construction.
+
 ### 4.2.2 Host operators — new overloads of the built-in symbols (decided 2026-12-05, not built)
 
 > **Decided:** a host may bind an existing binary operator symbol to a registered host function for

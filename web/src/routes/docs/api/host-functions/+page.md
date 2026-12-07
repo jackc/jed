@@ -4,7 +4,7 @@
 
 <svelte:head>
 	<title>Host functions — jed</title>
-	<meta name="description" content="Register your own scalar functions over jed's built-in types: registered on the immutable Environment supplied at open/create, resolved and evaluated beside the built-in catalog. Strict, exact-typed, cost-metered, with single-row or batch kernels." />
+	<meta name="description" content="Register your own scalar functions over jed's built-in types: registered on the immutable Environment supplied at open/create, resolved and evaluated beside the built-in catalog. Strict, exact-typed, cost-metered, with single-row, batch or lane kernels." />
 </svelte:head>
 
 # Host functions
@@ -154,6 +154,29 @@ so the speculation stays bounded.
 
 jed reuses the argument and result storage it hands a kernel from one call to the next. Read the
 arguments and fill the results during the call; do not keep a reference to either afterwards.
+
+<span id="lane-kernels"></span>
+
+## Lane kernels
+
+A batch kernel still receives one boxed value per row. A **lane kernel** receives each argument as
+a **typed column** instead — in Go, a `[]int64` for an `i64` argument, a `[]float64` for an `f64`,
+one byte slice holding every row's bytes for a `text` or `bytea` — and writes each row's result
+into a typed output column jed has already sized for the batch. The loop over plain slices is what a
+compiler can optimize, with no value built per row.
+
+The column's form follows the type's [layout class](../host-types/): `boolean` as booleans; the
+integers, `date`, `timestamp`, `timestamptz`, `time` and integer host types as integers (a date is
+its days since 1970-01-01, a timestamp its microseconds); `real` and `double precision` as floats;
+`uuid` and fixed-width host types as bytes with a stride; `text`, `bytea` and other
+variable-width types as one byte slice with the offset where each row ends. `interval`, `numeric`
+and `jsonb` have no lane form: registering a lane kernel over one is `22023`.
+
+To fail, a lane kernel names the row (`&jed.LaneError{Row: i, Err: err}` in Go): the rows before it
+stand, and the statement fails at that row, exactly as with a batch kernel. Everything else — when jed
+calls it once per chunk, strictness, cost, error order — is the batch kernel's behavior above.
+
+<CodeTabs topic="host-function-lanes" />
 
 ## Resolution: built-ins win
 

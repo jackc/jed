@@ -297,6 +297,26 @@ field JSONNode.Kind JSONNodeKind
 field JSONNode.Num Decimal
 field JSONNode.Obj []JSONMember
 field JSONNode.S string
+field Lane.Bool []bool
+field Lane.Bytes []byte
+field Lane.Ends []uint32
+field Lane.Float32 []float32
+field Lane.Float64 []float64
+field Lane.Int16 []int16
+field Lane.Int32 []int32
+field Lane.Int64 []int64
+field Lane.Stride int
+field LaneError.Err error
+field LaneError.Row int
+field LaneOut.Bool []bool
+field LaneOut.Bytes []byte
+field LaneOut.Float32 []float32
+field LaneOut.Float64 []float64
+field LaneOut.Int16 []int16
+field LaneOut.Int32 []int32
+field LaneOut.Int64 []int64
+field LaneOut.Stride int
+field LaneOut.Var [][]byte
 field MemoryOptions.Environment *Environment
 field MemoryOptions.MaxStorageBytes int64
 field MemoryOptions.PageSize uint32
@@ -376,6 +396,7 @@ func NewHostBatchFunction(string, []string, string, HostBatchKernel) *HostFuncti
 func NewHostBytesType(string, string, int, HostTypeInput, HostTypeOutput) *HostType
 func NewHostFunction(string, []string, string, HostKernel) *HostFunction
 func NewHostIntType(string, string, HostIntClass, HostIntInput, HostIntOutput) *HostType
+func NewHostLaneFunction(string, []string, string, HostLaneKernel) *HostFunction
 func NewHostType(string, string, HostTypeInput, HostTypeOutput) *HostType
 func NewManualClock(int64) *ManualClock
 func NewSeededRandom(uint64) *SeededRandom
@@ -471,6 +492,8 @@ method (*HostType) WithIntTypmod(HostTypmodIn, HostTypmodOut, HostIntTypmodApply
 method (*HostType) WithKey(HostTypeKey) *HostType
 method (*HostType) WithTypmod(HostTypmodIn, HostTypmodOut, HostTypmodApply) *HostType
 method (*HostType) WithVersion(uint32) *HostType
+method (*LaneError) Error() string
+method (*LaneError) Unwrap() error
 method (*ManualClock) Advance(int64)
 method (*ManualClock) NowMicros() int64
 method (*ManualClock) Set(int64)
@@ -621,6 +644,7 @@ type HostIntInput func(string) (int64, error)
 type HostIntOutput func(int64) string
 type HostIntTypmodApply func(int64, int32, bool) (int64, error)
 type HostKernel func([]Value) (Value, error)
+type HostLaneKernel func([]Lane, *LaneOut) error
 type HostType struct
 type HostTypeInput func(string) ([]byte, error)
 type HostTypeKey func([]byte) []byte
@@ -639,6 +663,9 @@ type Interval struct
 type JSONMember struct
 type JSONNode struct
 type JSONNodeKind int
+type Lane struct
+type LaneError struct
+type LaneOut struct
 type Locking uint8
 type ManualClock struct
 type MemoryOptions struct

@@ -711,6 +711,27 @@ Step 5b gives a host type PostgreSQL's type modifier ([host-types.md §2.5](host
 5. **Every class may take a typmod.** `typmod_apply` takes and returns the value in its class's host
    form (the body, or an `i64` for an integer class), as `input` does.
 
+### 13.6 Step 6: lane kernels and host aggregates
+
+Step 6 is in two parts, as step 5 was: 6a lane kernels (§7.4), 6b host aggregates (§7.5).
+
+Step 6a takes these decisions ([extensibility.md §4.2.1](extensibility.md) *Lane kernels*):
+
+1. **A lane kernel is a batch kernel with typed columns.** It takes no new eligibility, prefetch or
+   replay rule, so rows, cost and errors are identical to the other shapes by the argument §4.2.1
+   already makes. Which sites hand it more than one row is §4.2.1's list.
+2. **Lanes carry the class's value, not the stored body.** An `int64` lane is the integers, not the
+   sign-flipped big-endian bodies; a core that later views stored regions directly does the byte
+   swap itself (§7.2).
+3. **Every class with a constant width, and `varbytes`.** `bool`, the integer and float classes,
+   `bytes(n)` and `varbytes` have lane forms. `interval`, `decimal` and `jsonb` have none yet:
+   registration refuses a lane kernel over one (`22023`), and a host keeps the batch kernel for it.
+4. **Failure names its row.** The batch kernel's prefix is the count of results it appended; a lane
+   kernel fills a preallocated output, so its error carries the row instead. The meaning is the
+   same.
+5. **The output lane types the result.** The kind check a boxed result needs is moot for a typed
+   lane; a host type's results still take its class check.
+
 ## 14. Decisions and open questions
 
 Taken with the approval of 2026-12-06. Items 2 and 4 are still open.

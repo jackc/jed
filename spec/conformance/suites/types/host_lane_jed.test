@@ -1,0 +1,375 @@
+# Host functions with lane kernels (spec/design/extensibility.md §4.2.1 "Lane kernels",
+# layout-classes.md §13.6), through the `layouts` test extension's five lane_* functions
+# (host-types.md §11.1): lane_scale over int64 and int32 lanes, lane_ord over an int16 lane (an
+# ord16), lane_flip over bytes(8) (a hex8), lane_tag over varbytes (a label) and bool, lane_ratio over
+# float32 and float64. A lane kernel is a batch kernel to every rule of §4.2.1, so each function runs at
+# an in-hand site (the buffered projection under ORDER BY a non-key column, an aggregate operand, an
+# UPDATE's assignments) and a pulled site (the streaming primary-key scan under ORDER BY id, its
+# projection and its WHERE), with the rows, cost and errors of a one-row call. jed-only (the extension
+# has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, host.lane_kernels, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, query.group_by, query.aggregates, query.explain, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.boolean, types.f32, types.f64, resource.cost_metering
+# load-extension: layouts
+
+# v descends as id ascends, so ORDER BY v is the reverse of ORDER BY id.
+statement ok
+CREATE TABLE ln (id i32 PRIMARY KEY, v i32, a i64, b i32, o ord16, h hex8, t label, u bool, x f32, y f64)
+
+statement ok
+INSERT INTO ln VALUES
+  (1, 70, 3, 7, '#5', '0102030405060708', 'Abc', true, 1.5, 0.5),
+  (2, 60, -4, 6, '#-12', 'a0b0c0d0e0f00010', 'xYz', false, 3, -1.5),
+  (3, 50, NULL, 2, '#32767', NULL, 'Hello, World', true, NULL, 2),
+  (4, 40, 1000000000000, -3, NULL, 'ffeeddccbbaa9988', NULL, false, -2.25, 4),
+  (5, 30, 9, NULL, '#0', '0000000000000001', 'n0', false, 7, 0.25),
+  (6, 20, 2, 2, '#-1', '1111111111111111', 'MiXeD 9', NULL, 0.75, NULL),
+  (7, 10, -5, -2, '#-32767', '0f0e0d0c0b0a0908', 'é-Ok', true, -1, 8)
+
+# ---- every lane form, at the pulled site (ORDER BY the key streams) -------------------------------
+
+# int64 × int32 → int64. A NULL argument is a NULL result, without a call.
+query II nosort
+SELECT id, lane_scale(a, b) FROM ln ORDER BY id
+----
+1
+21
+2
+-24
+3
+NULL
+4
+-3000000000000
+5
+NULL
+6
+4
+7
+10
+
+# int16 (an ord16's value) → i16, negated.
+query II nosort
+SELECT id, lane_ord(o) FROM ln ORDER BY id
+----
+1
+-5
+2
+12
+3
+-32767
+4
+NULL
+5
+0
+6
+1
+7
+32767
+
+# bytes(8) → bytes(8), reversed.
+query IT nosort
+SELECT id, lane_flip(h) FROM ln ORDER BY id
+----
+1
+0807060504030201
+2
+1000f0e0d0c0b0a0
+3
+NULL
+4
+8899aabbccddeeff
+5
+0100000000000000
+6
+1111111111111111
+7
+08090a0b0c0d0e0f
+
+# varbytes × bool → varbytes: ASCII letters raised or lowered; é is not ASCII and stays.
+query IT nosort
+SELECT id, lane_tag(t, u) FROM ln ORDER BY id
+----
+1
+ABC
+2
+xyz
+3
+HELLO, WORLD
+4
+NULL
+5
+n0
+6
+NULL
+7
+é-OK
+
+# float32 × float64 → float64.
+query IR nosort
+SELECT id, lane_ratio(x, y) FROM ln ORDER BY id
+----
+1
+3
+2
+-2
+3
+NULL
+4
+-0.5625
+5
+28
+6
+NULL
+7
+-0.125
+
+# ---- the same calls at the in-hand site (ORDER BY a non-key column buffers) -----------------------
+
+query IIITTR nosort
+SELECT id, lane_scale(a, b), lane_ord(o), lane_flip(h), lane_tag(t, u), lane_ratio(x, y) FROM ln ORDER BY v
+----
+7
+10
+32767
+08090a0b0c0d0e0f
+é-OK
+-0.125
+6
+4
+1
+1111111111111111
+NULL
+NULL
+5
+NULL
+0
+0100000000000000
+n0
+28
+4
+-3000000000000
+NULL
+8899aabbccddeeff
+NULL
+-0.5625
+3
+NULL
+-32767
+NULL
+HELLO, WORLD
+NULL
+2
+-24
+12
+1000f0e0d0c0b0a0
+xyz
+-2
+1
+21
+-5
+0807060504030201
+ABC
+3
+
+# A call beneath arithmetic and a comparison is still prefetched; the WHERE of the pulled site too.
+query II nosort
+SELECT id, lane_scale(a, b) + 1 FROM ln WHERE lane_scale(a, b) > 0 ORDER BY id
+----
+1
+22
+6
+5
+7
+11
+
+# ---- aggregate operands (in hand, over the post-WHERE rows) -----------------------------------------
+
+query IIRI nosort
+SELECT count(lane_flip(h)), max(lane_ord(o)), min(lane_ratio(x, y)), count(lane_tag(t, u)) FROM ln
+----
+6
+32767
+-2
+5
+
+# Grouped: u false holds -24 and -3000000000000 (and a NULL), u true 21 and 10, u NULL 4.
+query BI nosort
+SELECT u, sum(lane_scale(a, b)) FROM ln GROUP BY u ORDER BY u
+----
+false
+-3000000000024
+true
+31
+NULL
+4
+
+# ---- coercion, constants, NULL -----------------------------------------------------------------------
+
+# An i32 argument widens into the int64 lane; an f32 into the float64 lane.
+query IIR nosort
+SELECT id, lane_scale(b, b), lane_ratio(x, x) FROM ln WHERE id = 2
+----
+2
+36
+1
+
+# A constant call folds (a one-row lane); a string literal is the label's input.
+query IRTT nosort
+SELECT lane_scale(6, 7), lane_ratio(1.5::f32, 0.5), lane_tag('Mixed Case', false), lane_flip('00000000000000ff')
+----
+42
+3
+mixed case
+ff00000000000000
+
+query IIT nosort
+SELECT lane_scale(NULL, 2), lane_ord(NULL), lane_tag('x', NULL)
+----
+NULL
+NULL
+NULL
+
+# ---- cost: the declared cost (1) per call, a NULL argument's call included ---------------------------
+
+# cost: 4
+query I nosort
+SELECT a FROM ln WHERE id = 3
+----
+NULL
+
+# cost: 5
+query I nosort
+SELECT lane_scale(a, b) FROM ln WHERE id = 3
+----
+NULL
+
+# cost: 6
+query IR nosort
+SELECT lane_scale(a, b), lane_ratio(x, y) FROM ln WHERE id = 1
+----
+21
+3
+
+# ---- EXPLAIN ----------------------------------------------------------------------------------------
+
+# The plan of the same projection of a and b with no call: the key lookup touches id, a and b.
+query TTT nosort
+EXPLAIN (COSTS FALSE) SELECT lane_scale(a, b) FROM ln WHERE id = 1
+----
+0
+Filter
+conjuncts=1
+1
+Scan ln
+PK bound: id = 1; touched=3
+
+# ---- errors: a failure names its row ------------------------------------------------------------------
+
+# w ascends with id, so ORDER BY w and ORDER BY id agree. Row 3 overflows lane_scale; row 2 is
+# -32768, which lane_ord cannot negate; row 4 divides by zero.
+statement ok
+CREATE TABLE le (id i32 PRIMARY KEY, w i32, a i64, b i32, o ord16, x f32, y f64)
+
+statement ok
+INSERT INTO le VALUES
+  (1, 10, 2, 3, '#1', 1, 1),
+  (2, 20, 4, 5, '#-32768', 2, 2),
+  (3, 30, 9223372036854775807, 2, '#3', 3, 3),
+  (4, 40, 6, 7, '#4', 4, 0),
+  (5, 50, 8, 9, '#5', 5, 5)
+
+# A middle row fails, at the pulled and the in-hand site alike.
+statement error 22003 lane_scale out of range
+SELECT id, lane_scale(a, b) FROM le ORDER BY id
+
+statement error 22003 lane_scale out of range
+SELECT id, lane_scale(a, b) FROM le ORDER BY w
+
+statement error 22012 division by zero
+SELECT id, lane_ratio(x, y) FROM le ORDER BY id
+
+statement error 22012 division by zero
+SELECT id, lane_ratio(x, y) FROM le ORDER BY w
+
+statement error 22003 lane_ord out of range
+SELECT lane_ord(o) FROM le WHERE id = 2
+
+# Rows before the failing one: the rows it would have answered are returned when it is excluded.
+query II nosort
+SELECT id, lane_scale(a, b) FROM le WHERE id <> 3 ORDER BY id
+----
+1
+6
+2
+20
+4
+42
+5
+72
+
+# Two failing expressions: row 2's lane_ord error comes before row 3's lane_scale error and row 4's
+# division, whichever expression comes first in the list.
+statement error 22003 lane_ord out of range
+SELECT lane_scale(a, b), lane_ord(o) FROM le ORDER BY id
+
+statement error 22003 lane_ord out of range
+SELECT lane_ratio(x, y), lane_scale(a, b), lane_ord(o) FROM le ORDER BY w
+
+# Without row 2, row 3's lane_scale error comes before row 4's division.
+statement error 22003 lane_scale out of range
+SELECT lane_ratio(x, y), lane_scale(a, b) FROM le WHERE id <> 2 ORDER BY id
+
+# A failing UPDATE changes nothing.
+statement error 22003 lane_scale out of range
+UPDATE le SET a = lane_scale(a, b)
+
+query I nosort
+SELECT a FROM le WHERE id = 1
+----
+2
+
+# ---- UPDATE … SET col = lane_fn(col) -----------------------------------------------------------------
+
+statement ok
+UPDATE ln SET h = lane_flip(h), t = lane_tag(t, true), a = lane_scale(a, 2)
+
+query ITTI nosort
+SELECT id, h, t, a FROM ln ORDER BY id
+----
+1
+0807060504030201
+ABC
+6
+2
+1000f0e0d0c0b0a0
+XYZ
+-8
+3
+NULL
+HELLO, WORLD
+NULL
+4
+8899aabbccddeeff
+NULL
+2000000000000
+5
+0100000000000000
+N0
+18
+6
+1111111111111111
+MIXED 9
+4
+7
+08090a0b0c0d0e0f
+é-OK
+-10
+
+statement ok
+UPDATE ln SET h = lane_flip(h) WHERE id > 5
+
+query IT nosort
+SELECT id, h FROM ln WHERE id > 5 ORDER BY id
+----
+6
+1111111111111111
+7
+0f0e0d0c0b0a0908

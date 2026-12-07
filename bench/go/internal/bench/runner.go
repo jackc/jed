@@ -60,8 +60,8 @@ type Reader interface {
 }
 
 // HostFunctionEngine is the OPTIONAL capability of a driver that registered the bench host
-// functions (bench_mix_row / bench_mix_batch, spec/design/benchmarks.md §8.2). A driver without
-// it makes the runner SKIP a host_functions bench.
+// functions (bench_mix_row / bench_mix_batch / bench_mix_lane, spec/design/benchmarks.md §8.2). A
+// driver without it makes the runner SKIP a host_functions bench.
 type HostFunctionEngine interface {
 	HostFunctions() bool
 }

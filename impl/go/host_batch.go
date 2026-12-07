@@ -49,6 +49,8 @@ type hostBatchSlot struct {
 	// out is the result storage handed to the kernel, reused from chunk to chunk (its capacity is the
 	// largest chunk so far, so a well-shaped kernel never grows it).
 	out []Value
+	// lanes is a lane kernel's argument and output lanes, reused from chunk to chunk as cols is.
+	lanes hostLaneScratch
 }
 
 // hostBatch holds the prefetched host-function outcomes of one evaluation site (extensibility.md
@@ -243,7 +245,7 @@ rows:
 		if cap(slot.out) < batchRows {
 			slot.out = make([]Value, 0, n)
 		}
-		slot.results, slot.err = hf.callBatch(cols, batchRows, slot.out[:0])
+		slot.results, slot.err = hf.callBatch(cols, batchRows, slot.out[:0], &slot.lanes)
 	}
 	if slot.err != nil {
 		// The chunk settles through the failing row; a later row starts a new chunk.
@@ -498,7 +500,7 @@ func (r *hostValueRun) prefetch(start, n int, at func(int) Value, meter *costMet
 	if cap(r.out) < len(col) {
 		r.out = make([]Value, 0, size)
 	}
-	r.results, r.err = r.hf.callBatch(r.col, len(col), r.out[:0])
+	r.results, r.err = r.hf.callBatch(r.col, len(col), r.out[:0], &r.sc.lanes)
 	if r.err != nil {
 		for k, m := range r.member {
 			if int(m) == len(r.results) {

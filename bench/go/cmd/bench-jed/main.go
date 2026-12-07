@@ -122,8 +122,8 @@ func benchValue(v jed.Value) jed.Value {
 }
 
 // benchEnvironment builds the Environment every handle opens under, carrying the bench host functions:
-// the same arithmetic as a single-row kernel (bench_mix_row) and a batch kernel (bench_mix_batch), and
-// returning the bench host type (bench_value_row, bench_value_batch).
+// the same arithmetic as a single-row kernel (bench_mix_row), a batch kernel (bench_mix_batch) and a
+// lane kernel (bench_mix_lane), and returning the bench host type (bench_value_row, bench_value_batch).
 func benchEnvironment() (*jed.Environment, error) {
 	b := jed.NewEnvironmentBuilder()
 	if err := b.RegisterType(benchValueType); err != nil {
@@ -142,6 +142,16 @@ func benchEnvironment() (*jed.Environment, error) {
 				out = append(out, benchMix(v))
 			}
 			return out, nil
+		}).WithVolatility(jed.VolatilityImmutable))
+	if err != nil {
+		return nil, err
+	}
+	err = b.RegisterFunction(jed.NewHostLaneFunction("bench_mix_lane", []string{"i32"}, "i64",
+		func(args []jed.Lane, out *jed.LaneOut) error {
+			for i, x := range args[0].Int32 {
+				out.Int64[i] = int64(x) * 2654435761 % 1000003
+			}
+			return nil
 		}).WithVolatility(jed.VolatilityImmutable))
 	if err != nil {
 		return nil, err

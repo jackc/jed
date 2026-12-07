@@ -5,7 +5,8 @@
 // an implicit cast to text (§2.4, §5.2, §5.3), and two types with a type modifier (§2.5) — bounded
 // (varbytes, a length) and step64 (int64, a step) — with a few functions, casts and an operator, so
 // the corpus can exercise every class's bytes, keys and plans, a host type's unification with a
-// built-in one, and typmods. It has no PostgreSQL counterpart.
+// built-in one, and typmods — and five functions with lane kernels (extensibility.md §4.2.1 "Lane
+// kernels"), one or more per lane form. It has no PostgreSQL counterpart.
 package layouts
 
 import (
@@ -214,8 +215,96 @@ func functions() []function {
 	return fs
 }
 
+type laneFunction struct {
+	name   string
+	args   []string
+	result string
+	kernel jed.HostLaneKernel
+}
+
+// laneFail is a lane kernel's failure at row i with SQLSTATE state.
+func laneFail(i int, state jed.SQLState, msg string) error {
+	return &jed.LaneError{Row: i, Err: &jed.EngineError{State: state, Message: msg}}
+}
+
+// laneFunctions are the functions registered with lane kernels only (host-types.md §11.1), one or
+// more per lane form, so the corpus drives every form through the prefetch sites.
+func laneFunctions() []laneFunction {
+	return []laneFunction{
+		// lane_scale(i64, i32) → i64: the product; overflow fails at its row.
+		{"lane_scale", []string{"i64", "i32"}, "i64", func(args []jed.Lane, out *jed.LaneOut) error {
+			for i, a := range args[0].Int64 {
+				b := int64(args[1].Int32[i])
+				p := a * b
+				if a != 0 && p/a != b {
+					return laneFail(i, jed.NumericValueOutOfRange, "lane_scale out of range")
+				}
+				out.Int64[i] = p
+			}
+			return nil
+		}},
+		// lane_ord(ord16) → i16: the value negated; -32768 has no negation in an i16.
+		{"lane_ord", []string{"ord16"}, "i16", func(args []jed.Lane, out *jed.LaneOut) error {
+			for i, v := range args[0].Int16 {
+				if v == math.MinInt16 {
+					return laneFail(i, jed.NumericValueOutOfRange, "lane_ord out of range")
+				}
+				out.Int16[i] = -v
+			}
+			return nil
+		}},
+		// lane_flip(hex8) → hex8: the eight bytes in reverse order.
+		{"lane_flip", []string{"hex8"}, "hex8", func(args []jed.Lane, out *jed.LaneOut) error {
+			in, s := args[0].Bytes, args[0].Stride
+			for i := 0; i < len(in); i += s {
+				for k := range s {
+					out.Bytes[i+k] = in[i+s-1-k]
+				}
+			}
+			return nil
+		}},
+		// lane_tag(label, bool) → label: ASCII letters raised when the flag is true, lowered when false.
+		{"lane_tag", []string{"label", "bool"}, "label", func(args []jed.Lane, out *jed.LaneOut) error {
+			blob, ends := args[0].Bytes, args[0].Ends
+			start := uint32(0)
+			for i, end := range ends {
+				upper := args[1].Bool[i]
+				t := make([]byte, end-start)
+				for k, c := range blob[start:end] {
+					switch {
+					case upper && c >= 'a' && c <= 'z':
+						c -= 'a' - 'A'
+					case !upper && c >= 'A' && c <= 'Z':
+						c += 'a' - 'A'
+					}
+					t[k] = c
+				}
+				out.Var[i] = t
+				start = end
+			}
+			return nil
+		}},
+		// lane_ratio(f32, f64) → f64: the first divided by the second, in f64; a zero divisor fails.
+		{"lane_ratio", []string{"f32", "f64"}, "f64", func(args []jed.Lane, out *jed.LaneOut) error {
+			for i, a := range args[0].Float32 {
+				b := args[1].Float64[i]
+				if b == 0 {
+					return laneFail(i, jed.DivisionByZero, "division by zero")
+				}
+				out.Float64[i] = float64(a) / b
+			}
+			return nil
+		}},
+	}
+}
+
+// componentOf is a function's component identity: the extension's, its name and its argument types.
+func componentOf(name string, args []string) string {
+	return ComponentID + "/" + name + "(" + strings.Join(args, ",") + ")"
+}
+
 // Register adds the eleven types, their functions, the i64/ord64 and i64/step64 casts, the implicit
-// label → text cast and `ord64 + i64` to b.
+// label → text cast, `ord64 + i64` and the five lane-kernel functions to b.
 func Register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64} {
 		if err := b.RegisterType(t); err != nil {
@@ -226,7 +315,7 @@ func Register(b *jed.EnvironmentBuilder) error {
 		hf := jed.NewHostFunction(f.name, f.args, f.result, f.kernel).
 			WithVolatility(jed.VolatilityImmutable).
 			WithCrossCore(true).
-			WithComponentID(ComponentID + "/" + f.name + "(" + strings.Join(f.args, ",") + ")")
+			WithComponentID(componentOf(f.name, f.args))
 		if err := b.RegisterFunction(hf); err != nil {
 			return err
 		}
@@ -246,5 +335,17 @@ func Register(b *jed.EnvironmentBuilder) error {
 	if err := b.RegisterCast("i64", "step64", "step64", jed.CastAssignment); err != nil {
 		return err
 	}
-	return b.RegisterCast("step64", "i64", "step_value", jed.CastExplicit)
+	if err := b.RegisterCast("step64", "i64", "step_value", jed.CastExplicit); err != nil {
+		return err
+	}
+	for _, f := range laneFunctions() {
+		hf := jed.NewHostLaneFunction(f.name, f.args, f.result, f.kernel).
+			WithVolatility(jed.VolatilityImmutable).
+			WithCrossCore(true).
+			WithComponentID(componentOf(f.name, f.args))
+		if err := b.RegisterFunction(hf); err != nil {
+			return err
+		}
+	}
+	return nil
 }

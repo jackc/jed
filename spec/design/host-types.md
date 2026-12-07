@@ -855,6 +855,20 @@ with the function `label_text(label)` → `text` (the text as written) and the *
 `label → text` via `label_text`, so a `label` unifies with `text` as `varchar` does in PostgreSQL
 (`COALESCE(label_col, text_col)` is `text`) and fills a built-in `text` slot (`length(label_col)`).
 
+Five functions are registered with **lane kernels** ([extensibility.md §4.2.1](extensibility.md)
+*Lane kernels*) and no other kernel, one or more per lane form, so the corpus drives every form
+through the prefetch sites:
+
+| Function | Lanes | Result |
+|---|---|---|
+| `lane_scale(i64, i32)` → `i64` | `int64`, `int32` | the product; on overflow the kernel fails at that row with `22003` *lane_scale out of range* |
+| `lane_ord(ord16)` → `i16` | `int16` | the value negated (`-32768` is `22003` *lane_ord out of range*) |
+| `lane_flip(hex8)` → `hex8` | `bytes(8)` | the bytes in reverse order |
+| `lane_tag(label, bool)` → `label` | `varbytes`, `bool` | the text with ASCII letters raised when the flag is true, lowered when false |
+| `lane_ratio(f32, f64)` → `f64` | `float32`, `float64` | the first divided by the second, in `f64`; a zero divisor fails at that row with `22012` *division by zero* |
+
+All five are immutable and cross-core, as the extension's other functions are, so they prefetch.
+
 ## 12. Follow-ons
 
 [layout-classes.md](layout-classes.md) (decided 2026-12-06) absorbs several of these. Its step 2

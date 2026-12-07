@@ -4132,6 +4132,31 @@ base = 0
 off_min = 99
 off_max = 99
 
+# The lane form of host_function_batch (benchmarks.md §8.2): the same arithmetic as a LANE kernel over an
+# i32 lane into an i64 one, so `(lane - batch) / rows` is what typed lanes save (or cost) over boxed columns.
+[[bench]]
+name = "host_function_lane"
+description = "Project a lane-kernel host function over ~1,000 index-selected rows of the resident 10k table — one kernel call per prefetched chunk, over typed lanes"
+dataset = "small"
+kind = "query"
+engines = ["jed"]
+host_functions = true
+sql = "SELECT id, bench_mix_lane(amount) FROM orders WHERE customer_id BETWEEN $1 AND $2 ORDER BY id"
+warmup = 64
+iterations = 640
+seed = 4801
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 901
+
+[[bench.param]]
+gen = "int_window"
+base = 0
+off_min = 99
+off_max = 99
+
 # The host-typed-result pair (benchmarks.md §8.2): the same in-hand site and parameter stream as the
 # triple above, but the function returns a value of the bench host type `bench_value`, so building and
 # binding a host value is on the measured path. `(value_row - row) / rows` is what a host-typed result
@@ -4240,6 +4265,30 @@ kind = "query"
 engines = ["jed"]
 host_functions = true
 sql = "SELECT id, bench_mix_batch(amount) FROM orders WHERE id BETWEEN $1 AND $2 ORDER BY id"
+warmup = 130
+iterations = 1300
+seed = 4802
+
+[[bench.param]]
+gen = "int_uniform"
+min = 1
+max = 9001
+
+[[bench.param]]
+gen = "int_window"
+base = 0
+off_min = 999
+off_max = 999
+
+# The lane form of host_function_stream_batch, on the pulled site.
+[[bench]]
+name = "host_function_stream_lane"
+description = "Project a lane-kernel host function over a streamed ~1,000-row primary-key range of the resident 10k table — one kernel call per read-ahead window, over typed lanes"
+dataset = "small"
+kind = "query"
+engines = ["jed"]
+host_functions = true
+sql = "SELECT id, bench_mix_lane(amount) FROM orders WHERE id BETWEEN $1 AND $2 ORDER BY id"
 warmup = 130
 iterations = 1300
 seed = 4802
