@@ -2944,7 +2944,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			// frame rows for which the filter is TRUE; a pure (non-aggregate) window function with
 			// FILTER is PG's own 0A000 ("FILTER is not implemented for non-aggregate window
 			// functions"). The filter is threaded into the windowSpec and applied in the window stage.
-			if e.FuncCall.Filter != nil && !isAggregateName(e.FuncCall.Name) {
+			if e.FuncCall.Filter != nil && !isAggregateCall(e.FuncCall.Name, hostRegistryOf(s)) {
 				return nil, resolvedType{}, newError(FeatureNotSupported,
 					"FILTER is not implemented for non-aggregate window functions")
 			}

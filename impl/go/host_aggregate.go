@@ -1,0 +1,406 @@
+package jed
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+)
+
+// Host aggregates (spec/design/extensibility.md §4.2.3, layout-classes.md §7.5 / §13.6 step 6b): a
+// host registers PostgreSQL's CREATE AGGREGATE with a strict transition function — a state type, an
+// optional initial state, a step and an optional final — and SQL calls it wherever a built-in
+// aggregate may be called. The state is a SQL value, so a host aggregate is one more accumulator plan
+// (planHostAgg) to every aggregation lane; it is never persisted.
+
+// HostAggregateStep folds one row into a host aggregate's state and returns the new state. state is
+// never NULL; args holds one value per declared argument, already converted to the declared types
+// and never NULL (a row with a NULL argument is skipped without a call, as PostgreSQL skips it for a
+// strict transition function). Returning NULL makes the state NULL for the rest of the group: no
+// later row is stepped. A returned error fails the statement. state and args are valid only during
+// the call: the engine reuses their storage, so the step must not keep the slice.
+type HostAggregateStep func(state Value, args []Value) (Value, error)
+
+// HostAggregateLaneStep folds a run of rows into a host aggregate's state, in row order, and returns
+// the state after the last. args holds one [Lane] per declared argument, each with the same row
+// count n, at least 1, and no NULL. Folding a run in one call or in several must give the same
+// state; the engine currently passes runs of one row. Returning NULL ends the fold, as
+// [HostAggregateStep] returning NULL does. To fail at row i, return &LaneError{Row: i, Err: err}:
+// the statement fails at that row. Any other error fails at the run's first row. args are valid only
+// during the call.
+type HostAggregateLaneStep func(state Value, args []Lane) (Value, error)
+
+// HostAggregateFinal computes a host aggregate's result from its final state, which is never NULL
+// (a NULL state gives a NULL result without a call). A returned error fails the statement.
+type HostAggregateFinal func(state Value) (Value, error)
+
+// HostAggregate describes an aggregate function written in Go that SQL can call, as PostgreSQL's
+// CREATE AGGREGATE with a strict transition function declares one. Create one with
+// [NewHostAggregate] or [NewHostLaneAggregate], adjust it with the With methods, and register it
+// with [EnvironmentBuilder.RegisterAggregate]. Like a host function, a host aggregate lives in the
+// [Environment], not in the database file.
+//
+// A group folds as PostgreSQL folds a strict transition function: a row with any NULL argument is
+// skipped; without an initial state, the first row that passes becomes the state without a step;
+// every later row's step replaces the state, until a step returns NULL, which keeps the state NULL
+// for the rest of the group. The result is NULL for a NULL state, otherwise the final function of
+// the state, or the state itself when there is no final function. A group with no passing row ends
+// in the initial state.
+//
+// Argument, state and result types are named as a [HostFunction]'s. A host aggregate may share a
+// built-in aggregate's name (sum over a host type); when both have the same argument types, the
+// built-in is called. It may not share a scalar function's name.
+type HostAggregate struct {
+	name           string
+	argTypeNames   []string
+	stateName      string
+	resultName     string
+	step           HostAggregateStep
+	laneStep       HostAggregateLaneStep
+	final          HostAggregateFinal
+	initial        Value
+	hasInitial     bool
+	orderDependent bool
+	cost           int64
+	componentID    *string
+}
+
+// NewHostAggregate returns a host aggregate named name that takes arguments of argTypes, keeps a
+// state of stateType, returns resultType, and folds each row with step. It starts with no initial
+// state, no final function, cost 1, not order-dependent and no component identity.
+func NewHostAggregate(name string, argTypes []string, stateType, resultType string, step HostAggregateStep) *HostAggregate {
+	return &HostAggregate{name: name, argTypeNames: argTypes, stateName: stateType, resultName: resultType, step: step, cost: 1}
+}
+
+// NewHostLaneAggregate is like [NewHostAggregate] but takes a lane step, which reads its arguments
+// as typed columns. It has the same defaults. Every argument must be of a type with a lane form (see
+// [Lane]); registering one over an interval, numeric or jsonb argument fails with SQLSTATE 22023.
+func NewHostLaneAggregate(name string, argTypes []string, stateType, resultType string, step HostAggregateLaneStep) *HostAggregate {
+	return &HostAggregate{name: name, argTypeNames: argTypes, stateName: stateType, resultName: resultType, laneStep: step, cost: 1}
+}
+
+// WithInitial sets the initial state, a non-NULL value of the state type, and returns a. Without
+// one, a group's first row that passes becomes its state, so the first argument must then be of the
+// state type.
+func (a *HostAggregate) WithInitial(v Value) *HostAggregate {
+	a.initial, a.hasInitial = v, true
+	return a
+}
+
+// WithFinal sets the final function, which turns the final state into the result, and returns a.
+// Without one, the result is the state, and the state type must be the result type.
+func (a *HostAggregate) WithFinal(f HostAggregateFinal) *HostAggregate { a.final = f; return a }
+
+// OrderDependent declares that the aggregate's result depends on the order rows reach its step and
+// returns a. It is recorded, so no later engine change may reorder such an aggregate's rows; use an
+// ORDER BY inside the call to fix the order.
+func (a *HostAggregate) OrderDependent() *HostAggregate { a.orderDependent = true; return a }
+
+// WithCost sets the cost charged to the statement's execution-cost meter for each row passed to the
+// step (default 1) and returns a. A negative cost fails at registration with SQLSTATE 22023.
+func (a *HostAggregate) WithCost(c int64) *HostAggregate { a.cost = c; return a }
+
+// WithComponentID sets the aggregate's component identity, a stable string naming its
+// implementation independently of its SQL name, and returns a. It is recorded only: an aggregate is
+// never part of a persisted expression.
+func (a *HostAggregate) WithComponentID(id string) *HostAggregate { a.componentID = &id; return a }
+
+// hostAggEntry is a registered host aggregate with its types resolved.
+type hostAggEntry struct {
+	name     string
+	argTypes []hostSigType
+	state    hostSigType
+	result   hostSigType
+	step     HostAggregateStep
+	laneStep HostAggregateLaneStep
+	// laneArgs are a lane step's argument lane forms, fixed at registration; nil otherwise.
+	laneArgs       []laneForm
+	final          HostAggregateFinal
+	initial        Value
+	hasInitial     bool
+	orderDependent bool
+	cost           int64
+	componentID    *string
+}
+
+// RegisterAggregate adds the host aggregate a, callable from SQL by its name wherever a built-in
+// aggregate may be called. A name may be overloaded across argument types. It fails with SQLSTATE
+// 42704 for an unknown argument, state or result type name; 22023 for a negative cost, no argument
+// types, a lane step over a type with no lane form, no final function when the state type is not the
+// result type, no initial state when the first argument type is not the state type, or an initial
+// state that is NULL or not of the state type; and 42723 when an aggregate with the same name and
+// argument types is already registered or the name is a built-in or host scalar function's.
+func (b *EnvironmentBuilder) RegisterAggregate(a *HostAggregate) error {
+	entry, err := b.resolveHostAggregate(a)
+	if err != nil {
+		return err
+	}
+	if builtinFunctionName(entry.name) {
+		return newError(DuplicateFunction, "host aggregate "+a.name+": a built-in function has this name")
+	}
+	for i := range b.functions {
+		if b.functions[i].name == entry.name {
+			return newError(DuplicateFunction, "host aggregate "+a.name+": a host function has this name")
+		}
+	}
+	for i := range b.aggregates {
+		if b.aggregates[i].name == entry.name && sameSig(b.aggregates[i].argTypes, entry.argTypes) {
+			return newError(DuplicateFunction, "host aggregate "+a.name+" already registered with this signature")
+		}
+	}
+	b.aggregates = append(b.aggregates, entry)
+	return nil
+}
+
+// resolveHostAggregate validates a host aggregate and resolves its type names (the registration half
+// of RegisterAggregate, before the name checks).
+func (b *EnvironmentBuilder) resolveHostAggregate(a *HostAggregate) (hostAggEntry, error) {
+	refuse := func(msg string) (hostAggEntry, error) {
+		return hostAggEntry{}, newError(InvalidParameterValue, "host aggregate "+a.name+": "+msg)
+	}
+	if a.cost < 0 {
+		return refuse("cost must be non-negative")
+	}
+	if len(a.argTypeNames) == 0 {
+		return refuse("an aggregate takes at least one argument")
+	}
+	argTypes := make([]hostSigType, len(a.argTypeNames))
+	for i, n := range a.argTypeNames {
+		st, err := b.sigType(n)
+		if err != nil {
+			return hostAggEntry{}, newError(UndefinedObject, "host aggregate "+a.name+": unknown argument type "+n)
+		}
+		argTypes[i] = st
+	}
+	state, err := b.sigType(a.stateName)
+	if err != nil {
+		return hostAggEntry{}, newError(UndefinedObject, "host aggregate "+a.name+": unknown state type "+a.stateName)
+	}
+	result, err := b.sigType(a.resultName)
+	if err != nil {
+		return hostAggEntry{}, newError(UndefinedObject, "host aggregate "+a.name+": unknown result type "+a.resultName)
+	}
+	var laneArgs []laneForm
+	if a.laneStep != nil {
+		laneArgs = make([]laneForm, len(argTypes))
+		for i, t := range argTypes {
+			form, ok := laneFormOf(t)
+			if !ok {
+				return refuse("a lane step cannot take type " + t.CanonicalName())
+			}
+			laneArgs[i] = form
+		}
+	}
+	if a.final == nil && !state.equal(result) {
+		return refuse("without a final function the state type must be the result type")
+	}
+	if !a.hasInitial && !argTypes[0].equal(state) {
+		return refuse("without an initial state the first argument type must be the state type")
+	}
+	entry := hostAggEntry{
+		name:           a.name,
+		argTypes:       argTypes,
+		state:          state,
+		result:         result,
+		step:           a.step,
+		laneStep:       a.laneStep,
+		laneArgs:       laneArgs,
+		final:          a.final,
+		hasInitial:     a.hasInitial,
+		orderDependent: a.orderDependent,
+		cost:           a.cost,
+		componentID:    a.componentID,
+	}
+	if a.hasInitial {
+		if a.initial.IsNull() {
+			return refuse("the initial state must not be NULL")
+		}
+		v, err := checkSigValue(a.initial, state, nil)
+		if err != nil {
+			return refuse("the initial state is not a value of type " + state.CanonicalName())
+		}
+		entry.initial = v
+	}
+	return entry, nil
+}
+
+// builtinFunctionName reports whether name is a built-in function's other than a plain aggregate's: a
+// catalog scalar, set-returning or window function, a range constructor, or a name catalog.toml lists
+// in hand_resolved_functions (extensibility.md §4.2.3). Whether a call is an
+// aggregate is decided from its name before resolution, so a host aggregate may not take one.
+func builtinFunctionName(name string) bool {
+	if isScalarFuncName(name) || isVariadicFuncName(name) || isWindowOnlyName(name) || isRangeCtorName(name) {
+		return true
+	}
+	for i := range setReturning {
+		if setReturning[i].Name == name {
+			return true
+		}
+	}
+	_, ok := slices.BinarySearch(handResolvedFunctions, name)
+	return ok
+}
+
+// checkSigValue checks a value a host kernel returned against declared type t, as a host function's
+// result is checked (extensibility.md §4.2): NULL passes; a value of another kind is 22000 (mismatch's
+// error, or a generic one when mismatch is nil); an integer outside t's width is 22003; a host value is
+// bound to t's entry, which applies its class check.
+func checkSigValue(v Value, t hostSigType, mismatch func() error) (Value, error) {
+	wrong := func() (Value, error) {
+		if mismatch != nil {
+			return Value{}, mismatch()
+		}
+		return Value{}, newError(DataException, "a value not of type "+t.CanonicalName())
+	}
+	if v.kind == ValHost {
+		if t.host == nil {
+			return wrong()
+		}
+		if v.hostType() == t.host {
+			return v, nil
+		}
+		if v.hostType().name != t.host.name {
+			return wrong()
+		}
+		return bindHost(v, t.host)
+	}
+	if !valueMatchesResult(v, t) {
+		return wrong()
+	}
+	if v.kind == ValInt && !t.scalar.InRange(v.num) {
+		return Value{}, overflowErr(t.scalar)
+	}
+	return v, nil
+}
+
+// fold folds one row's arguments (v: the argument, or a Row of them for several) into the running
+// state (cur, started), returning the new pair (extensibility.md §4.2.3 "Folding"): a row with a NULL
+// argument is skipped; without a state yet, the first argument becomes it, uncharged; a NULL state
+// stays NULL; otherwise the declared cost is charged and guarded, the step is called, and its result
+// is checked against the state type.
+func (h *hostAggEntry) fold(cur Value, started bool, v Value, m *costMeter) (Value, bool, error) {
+	var one [1]Value
+	var args []Value
+	if len(h.argTypes) == 1 {
+		one[0] = v
+		args = one[:]
+	} else {
+		args = *v.composite()
+	}
+	for _, a := range args {
+		if a.IsNull() {
+			return cur, started, nil
+		}
+	}
+	args = coerceSigRow(h.argTypes, args)
+	if !started {
+		return args[0], true, nil
+	}
+	if cur.IsNull() {
+		return cur, started, nil
+	}
+	m.Charge(h.cost)
+	if err := m.Checkpoint(); err != nil {
+		return cur, started, err
+	}
+	next, err := h.callStep(cur, args)
+	if err != nil {
+		return cur, started, err
+	}
+	if err := m.Poll(); err != nil {
+		return cur, started, err
+	}
+	next, err = checkSigValue(next, h.state, func() error {
+		return newError(DataException, "host aggregate "+h.name+" returned a state not of its declared state type "+h.state.CanonicalName())
+	})
+	if err != nil {
+		return cur, started, err
+	}
+	return next, true, nil
+}
+
+// callStep runs the step over one row: the row step, or the lane step over one-row lanes. A lane
+// step's *LaneError at row 0 raises its Err; any other row, or one with no Err, breaks the run's
+// shape (22000).
+func (h *hostAggEntry) callStep(state Value, args []Value) (Value, error) {
+	if h.step != nil {
+		return h.step(state, args)
+	}
+	lanes := make([]Lane, len(args))
+	for j := range args {
+		lanes[j].fill(h.laneArgs[j], args[j:j+1])
+	}
+	out, err := h.laneStep(state, lanes)
+	if err != nil {
+		var le *LaneError
+		if errors.As(err, &le) {
+			if le.Row != 0 || le.Err == nil {
+				return Value{}, newError(DataException, fmt.Sprintf("host aggregate %s reported a failure at row %d of a run of 1 row", h.name, le.Row))
+			}
+			return Value{}, le.Err
+		}
+		return Value{}, err
+	}
+	return out, nil
+}
+
+// finalize is the aggregate's result from its final state: NULL for a NULL state (no call), else
+// final(state) checked against the result type, or the state.
+func (h *hostAggEntry) finalize(state Value) (Value, error) {
+	if state.IsNull() || h.final == nil {
+		return state, nil
+	}
+	out, err := h.final(state)
+	if err != nil {
+		return Value{}, err
+	}
+	return checkSigValue(out, h.result, func() error {
+		return newError(DataException, "host aggregate "+h.name+" returned a value not matching its declared result type "+h.result.CanonicalName())
+	})
+}
+
+// fresh is a new group's state: the initial state (started), or none.
+func (h *hostAggEntry) fresh() (Value, bool) {
+	if h.hasInitial {
+		return h.initial, true
+	}
+	return NullValue(), false
+}
+
+// isAggregate reports whether a host aggregate of this name is registered — the classification gate
+// beside the built-in aggregate names (isAggregateCall). nil-safe, and free when none is registered.
+func (r *hostRegistry) isAggregate(name string) bool {
+	if r == nil {
+		return false
+	}
+	for i := range r.aggregates {
+		if r.aggregates[i].name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// aggregateOverloads lists the ids of every host aggregate with this name and arity, in registration
+// order. nil-safe.
+func (r *hostRegistry) aggregateOverloads(name string, arity int) []int {
+	if r == nil {
+		return nil
+	}
+	var ids []int
+	for i := range r.aggregates {
+		if r.aggregates[i].name == name && len(r.aggregates[i].argTypes) == arity {
+			ids = append(ids, i)
+		}
+	}
+	return ids
+}
+
+// aggregate returns the registered aggregate at id.
+func (r *hostRegistry) aggregate(id int) *hostAggEntry { return &r.aggregates[id] }
+
+// isAggregateCall reports whether a call of name is an aggregate call in an environment with host
+// registry hosts: a built-in aggregate's name or a host aggregate's (extensibility.md §4.2.3). Every
+// syntactic aggregate check goes through it.
+func isAggregateCall(name string, hosts *hostRegistry) bool {
+	return isAggregateName(name) || hosts.isAggregate(name)
+}

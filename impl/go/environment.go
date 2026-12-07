@@ -62,6 +62,7 @@ type EnvironmentBuilder struct {
 	types      []*hostTypeEntry
 	casts      []hostCastEntry
 	operators  []hostOperatorEntry
+	aggregates []hostAggEntry
 	random     RandomSource
 	clock      ClockSource
 	keySeed    *uint64
@@ -143,12 +144,17 @@ func (b *EnvironmentBuilder) LoadTimeZoneData(data []byte) error {
 // RegisterFunction adds the host scalar function f, callable from SQL by its name. A name may be
 // overloaded across argument types. It fails with SQLSTATE 22023 for a negative cost, 42704 for
 // an unknown argument or result type name, and 42723 when a function with the same name and
-// argument types is already registered. A function with the same signature as a built-in is
-// accepted but never called: the built-in wins.
+// argument types is already registered or a host aggregate has its name. A function with the same
+// signature as a built-in is accepted but never called: the built-in wins.
 func (b *EnvironmentBuilder) RegisterFunction(f *HostFunction) error {
 	entry, err := b.resolveHostFunction(f)
 	if err != nil {
 		return err
+	}
+	for i := range b.aggregates {
+		if b.aggregates[i].name == entry.name {
+			return newError(DuplicateFunction, "host function "+f.name+": a host aggregate has this name")
+		}
 	}
 	for i := range b.functions {
 		if b.functions[i].name == entry.name && sameSig(b.functions[i].argTypes, entry.argTypes) {

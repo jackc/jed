@@ -896,8 +896,8 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	// or in a WINDOW-clause entry (`WINDOW w AS (ORDER BY sum(x))`, scanned here before the desugar).
 	// Note len(sel.GroupBy) (not groupKeys): GROUP BY GROUPING SETS (()) has an empty master list yet
 	// is still an aggregate query (the whole-table grand total).
-	isAgg := len(sel.GroupBy) > 0 || itemsHaveAggregate(sel.Items) || sel.Having != nil ||
-		windowsHaveAggregate(sel.Windows)
+	isAgg := len(sel.GroupBy) > 0 || itemsHaveAggregate(sel.Items, db.hostRegistry()) || sel.Having != nil ||
+		windowsHaveAggregate(sel.Windows, db.hostRegistry())
 	// A window query (a select-list OVER call) resolves its projection in window mode, where bare
 	// columns read the input/grouped row and window calls collect into synthetic slots
 	// (spec/design/window.md §5.1). A grouped query that ALSO windows is both collecting and

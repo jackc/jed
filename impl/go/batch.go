@@ -216,6 +216,8 @@ func vectorizedSpecEligible(spec *aggSpec) bool {
 		// to discard so a run that raises can be replaced by the row path (cost.md §6.1).
 		return spec.operand != nil && (spec.operand.kind == reColumn || discardSafe(spec.operand))
 	default:
+		// Every other plan keeps the row path — a host aggregate among them (extensibility.md §4.2.3:
+		// a statement with one does not take the columnar aggregate lane).
 		return false
 	}
 }

@@ -3054,7 +3054,7 @@ func resolveJSONBehavior(s *scope, clause *jsonBehavior, fallback jsonOnBehavior
 	if !jsonDefaultShapeOK(expr) {
 		return 0, nil, newError(DatatypeMismatch, "can only specify a constant, non-aggregate function, or operator expression for DEFAULT")
 	}
-	if err := rejectDefaultStructure(expr); err != nil {
+	if err := rejectDefaultStructure(expr, hostRegistryOf(s)); err != nil {
 		var ee *EngineError
 		if errors.As(err, &ee) && ee.Code() == "0A000" && strings.Contains(ee.Message, "column reference") {
 			return 0, nil, newError(DatatypeMismatch, "DEFAULT expression must not contain column references")
@@ -3762,24 +3762,26 @@ func aggregatePlan(surface, result string, t resolvedType) (aggPlan, resolvedTyp
 // that declares parameter names (make_interval); on every other function it is 42883.
 func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	name := fc.Name
+	// A host aggregate's name is an aggregate's here too (extensibility.md §4.2.3).
+	isAgg := isAggregateCall(name, hostRegistryOf(s))
 	// DISTINCT is an aggregate-only modifier: `abs(DISTINCT x)` is 42809 (PG's wrong_object_type,
 	// "DISTINCT specified, but <fn> is not an aggregate function" — aggregates.md §5). Checked
 	// before the per-kind dispatch so it covers every non-aggregate path (scalar, array, …).
-	if fc.Distinct && !isAggregateName(name) {
+	if fc.Distinct && !isAgg {
 		return nil, resolvedType{}, newError(WrongObjectType,
 			fmt.Sprintf("DISTINCT specified, but %s is not an aggregate function", name))
 	}
 	// An in-aggregate ORDER BY is aggregate-only too: `abs(x ORDER BY x)` is 42809 (PG's
 	// wrong_object_type, "ORDER BY specified, but <fn> is not an aggregate function" — aggregates.md
 	// §22). PG checks it between DISTINCT and FILTER.
-	if fc.AggOrder != nil && !isAggregateName(name) {
+	if fc.AggOrder != nil && !isAgg {
 		return nil, resolvedType{}, newError(WrongObjectType,
 			fmt.Sprintf("ORDER BY specified, but %s is not an aggregate function", name))
 	}
 	// FILTER is likewise aggregate-only: `abs(x) FILTER (WHERE …)` is 42809 (PG's wrong_object_type,
 	// "FILTER specified, but <fn> is not an aggregate function" — aggregates.md §11). Same placement
 	// as DISTINCT, so it covers every non-aggregate path before the per-kind dispatch.
-	if fc.Filter != nil && !isAggregateName(name) {
+	if fc.Filter != nil && !isAgg {
 		return nil, resolvedType{}, newError(WrongObjectType,
 			fmt.Sprintf("FILTER specified, but %s is not an aggregate function", name))
 	}
@@ -3790,7 +3792,7 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 	}
 	// A host-registered argument reaches a built-in function's slot through a registered implicit
 	// cast (host-types.md §5.2).
-	if !isAggregateName(name) {
+	if !isAgg {
 		fc = hostSlotArgs(s, fc, ag, params)
 	}
 	// merge_action() reads the action slot of a MERGE's RETURNING scope — here, or an enclosing level
@@ -3943,7 +3945,7 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 	}
 	// Otherwise the registry (the catalog descriptor tables) decides whether the name is an
 	// aggregate, a scalar function, or undefined — no hand-written name lists (extensibility.md §5).
-	if isAggregateName(name) {
+	if isAgg {
 		if err := rejectNamed(name, fc.ArgNames); err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -4557,8 +4559,24 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 // host-types.md §6.2) picks one (42725 otherwise). The selected
 // function's unknown arguments then adopt their slots' types. ok=false when no host function matches.
 func resolveHostLiteralCall(s *scope, fc *funcCallExpr, cands []int, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
-	name := fc.Name
 	reg := hostRegistryOf(s)
+	id, ok, err := matchHostLiteral(s, fc, cands, func(id int) []hostSigType { return reg.function(id).argTypes }, rargs, tys, literals, op, ag, params)
+	if err != nil || !ok {
+		return nil, resolvedType{}, false, err
+	}
+	params.attemptUnsafe = true
+	r, t := hostCallNode(reg, id, fc.Name, rargs, op)
+	return r, t, true, nil
+}
+
+// hostSigsOf reads the declared argument types of host candidate id — a host function's or a host
+// aggregate's (extensibility.md §4.2.3), so one matcher serves both.
+type hostSigsOf func(id int) []hostSigType
+
+// matchHostLiteral is resolveHostLiteralCall's matching over candidates whose argument types sigOf
+// reads: the chosen candidate, its unknown arguments adopted into rargs. ok=false when none matches.
+func matchHostLiteral(s *scope, fc *funcCallExpr, cands []int, sigOf hostSigsOf, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes) (int, bool, error) {
+	name := fc.Name
 	unknown := make([]bool, len(fc.Args))
 	for i := range fc.Args {
 		unknown[i] = literals[i] || tys[i].kind == rtNull
@@ -4566,7 +4584,7 @@ func resolveHostLiteralCall(s *scope, fc *funcCallExpr, cands []int, rargs []*rE
 	var ids []int
 	var slots [][]hostSigType
 	for _, id := range cands {
-		argTypes := reg.function(id).argTypes
+		argTypes := sigOf(id)
 		match := true
 		for i, slot := range argTypes {
 			switch {
@@ -4588,7 +4606,7 @@ func resolveHostLiteralCall(s *scope, fc *funcCallExpr, cands []int, rargs []*rE
 		}
 	}
 	if len(ids) == 0 {
-		return nil, resolvedType{}, false, nil
+		return 0, false, nil
 	}
 	// A host operator with every operand unknown-typed weighs the symbol's built-in operators too,
 	// as PostgreSQL's candidate set holds them.
@@ -4598,21 +4616,19 @@ func resolveHostLiteralCall(s *scope, fc *funcCallExpr, cands []int, rargs []*rE
 	}
 	k := pickHostUnknownCandidate(slots, unknown, extra)
 	if k < 0 {
-		return nil, resolvedType{}, false, ambiguousFuncOverload(name)
+		return 0, false, ambiguousFuncOverload(name)
 	}
 	id := ids[k]
-	for i, slot := range reg.function(id).argTypes {
+	for i, slot := range sigOf(id) {
 		if !unknown[i] {
 			continue
 		}
 		// The literal becomes the input of its slot's type (22P02 on malformed input).
 		if _, err := adoptHostSlot(s, *fc.Args[i], literals[i], slot, &rargs[i], ag, params); err != nil {
-			return nil, resolvedType{}, false, err
+			return 0, false, err
 		}
 	}
-	params.attemptUnsafe = true
-	r, t := hostCallNode(reg, id, name, rargs, op)
-	return r, t, true, nil
+	return id, true, nil
 }
 
 // argSourceKind is where one argument of a call comes from, for the argument-coercion pass
@@ -4855,6 +4871,25 @@ func resolveCoercedHostCall(s *scope, fc *funcCallExpr, ids []int, rargs []*rExp
 }
 
 func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	reg := hostRegistryOf(s)
+	chosen, ctys, ok, err := matchCoerced(s, fc, hostIDs, func(id int) []hostSigType { return reg.function(id).argTypes }, builtins, op, rargs, tys, ag, params)
+	if err != nil || !ok {
+		return nil, resolvedType{}, false, err
+	}
+	if chosen.builtin != nil {
+		r, t, err := adoptScalarOverload(s, fc, chosen.builtin, rargs, ctys, nil, ag, params)
+		return r, t, true, err
+	}
+	params.attemptUnsafe = true
+	r, t := hostCallNode(reg, chosen.host, fc.Name, rargs, op)
+	return r, t, true, nil
+}
+
+// matchCoerced is the coercion pass of resolveCoercedCallWith over the built-in rows (when builtins)
+// and the host candidates hostIDs, whose argument types sigOf reads: the chosen candidate and the
+// argument types after its coercions, rargs rewritten for them (a re-resolved literal, a cast node, an
+// unknown argument adopting its host slot). ok=false when no candidate admits the call.
+func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, builtins, op bool, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (coercedCandidate, []resolvedType, bool, error) {
 	name := fc.Name
 	srcs := make([]argSource, len(fc.Args))
 	for i, a := range fc.Args {
@@ -4875,12 +4910,12 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins,
 	}
 	reg := hostRegistryOf(s)
 	for _, id := range hostIDs {
-		if c, ok := scoreHost(reg, id, reg.function(id).argTypes, srcs); ok {
+		if c, ok := scoreHost(reg, id, sigOf(id), srcs); ok {
 			cands = append(cands, c)
 		}
 	}
 	if len(cands) == 0 {
-		return nil, resolvedType{}, false, nil
+		return coercedCandidate{}, nil, false, nil
 	}
 	minScore := cands[0].score
 	for _, c := range cands[1:] {
@@ -4920,7 +4955,7 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins,
 		}
 		pick, err := pickByUnknownPositions(name, descs, unknown)
 		if err != nil {
-			return nil, resolvedType{}, false, err
+			return coercedCandidate{}, nil, false, err
 		}
 		for _, c := range kept {
 			if c.builtin == pick {
@@ -4931,7 +4966,7 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins,
 	default:
 		slots := make([][]hostSigType, len(kept))
 		for k, c := range kept {
-			slots[k] = reg.function(c.host).argTypes
+			slots[k] = sigOf(c.host)
 		}
 		var extra [][]catPair
 		if op && !slices.Contains(unknown, false) {
@@ -4939,7 +4974,7 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins,
 		}
 		k := pickHostUnknownCandidate(slots, unknown, extra)
 		if k < 0 {
-			return nil, resolvedType{}, false, ambiguousFuncOverload(name)
+			return coercedCandidate{}, nil, false, ambiguousFuncOverload(name)
 		}
 		chosen = kept[k]
 	}
@@ -4962,7 +4997,7 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins,
 		if literal && to != scalarDecimal {
 			r, t, err := resolve(s, *fc.Args[i], &to, ag, params)
 			if err != nil {
-				return nil, resolvedType{}, false, err
+				return coercedCandidate{}, nil, false, err
 			}
 			rargs[i], ctys[i] = r, t
 		} else if tys[i].kind == rtBpchar && to.IsText() {
@@ -4970,7 +5005,7 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins,
 			// coercions it is a real cast node ahead of the call (charged as a cast).
 			r, err := castToText(rargs[i], tys[i], scalarText, nil, params)
 			if err != nil {
-				return nil, resolvedType{}, false, err
+				return coercedCandidate{}, nil, false, err
 			}
 			rargs[i], ctys[i] = r, resolvedType{kind: rtText}
 		} else {
@@ -4978,23 +5013,20 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins,
 		}
 	}
 	if chosen.builtin != nil {
-		r, t, err := adoptScalarOverload(s, fc, chosen.builtin, rargs, ctys, nil, ag, params)
-		return r, t, true, err
+		return chosen, ctys, true, nil
 	}
 	// An unknown-typed argument adopts its slot's declared type (functions.md §9.1).
-	for i, slot := range reg.function(chosen.host).argTypes {
+	for i, slot := range sigOf(chosen.host) {
 		if !unknown[i] {
 			continue
 		}
 		t, err := adoptUnknownArg(s, *fc.Args[i], slot.colType(), &rargs[i], params)
 		if err != nil {
-			return nil, resolvedType{}, false, err
+			return coercedCandidate{}, nil, false, err
 		}
 		ctys[i] = t
 	}
-	params.attemptUnsafe = true
-	r, t := hostCallNode(reg, chosen.host, name, rargs, op)
-	return r, t, true, nil
+	return chosen, ctys, true, nil
 }
 
 // bareStringLiterals marks the arguments that are bare string literals ('…', not a typed literal or

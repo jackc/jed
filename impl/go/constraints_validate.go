@@ -16,7 +16,7 @@ import (
 // resolution: a subquery is 0A000, an aggregate call 42803, a bind parameter 42P02 — PG's
 // codes and messages (oracle-probed; PG interleaves these with resolution in parse order,
 // a documented micro-order divergence).
-func rejectCheckStructure(e exprNode) error {
+func rejectCheckStructure(e exprNode, hosts *hostRegistry) error {
 	switch e.Kind {
 	case exprScalarSubquery, exprExists, exprInSubquery, exprQuantifiedSubquery:
 		return newError(FeatureNotSupported, "cannot use subquery in check constraint")
@@ -24,142 +24,142 @@ func rejectCheckStructure(e exprNode) error {
 		return newError(UndefinedParameter,
 			"there is no parameter $"+strconv.FormatUint(e.Param, 10))
 	case exprFuncCall:
-		if isAggregateName(e.FuncCall.Name) {
+		if isAggregateCall(e.FuncCall.Name, hosts) {
 			return newError(GroupingError,
 				"aggregate functions are not allowed in check constraints")
 		}
 		for _, a := range e.FuncCall.Args {
-			if err := rejectCheckStructure(*a); err != nil {
+			if err := rejectCheckStructure(*a, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprCast:
-		return rejectCheckStructure(e.Cast.Inner)
+		return rejectCheckStructure(e.Cast.Inner, hosts)
 	case exprExtract:
-		return rejectCheckStructure(e.Extract.Source)
+		return rejectCheckStructure(e.Extract.Source, hosts)
 	case exprCollate:
-		return rejectCheckStructure(e.Collate.Inner)
+		return rejectCheckStructure(e.Collate.Inner, hosts)
 	case exprUnary:
-		return rejectCheckStructure(e.Unary.Operand)
+		return rejectCheckStructure(e.Unary.Operand, hosts)
 	case exprIsNull:
-		return rejectCheckStructure(e.IsNullOf.Operand)
+		return rejectCheckStructure(e.IsNullOf.Operand, hosts)
 	case exprIsJson:
-		return rejectCheckStructure(e.IsJsonOf.Operand)
+		return rejectCheckStructure(e.IsJsonOf.Operand, hosts)
 	case exprJsonCtor:
-		return rejectCheckStructure(e.JsonCtorOf.Operand)
+		return rejectCheckStructure(e.JsonCtorOf.Operand, hosts)
 	case exprJsonExists:
-		if err := rejectCheckStructure(e.JsonExists.Ctx); err != nil {
+		if err := rejectCheckStructure(e.JsonExists.Ctx, hosts); err != nil {
 			return err
 		}
-		if err := rejectCheckStructure(e.JsonExists.Path); err != nil {
+		if err := rejectCheckStructure(e.JsonExists.Path, hosts); err != nil {
 			return err
 		}
 		for _, p := range e.JsonExists.Passing {
-			if err := rejectCheckStructure(p.Expr); err != nil {
+			if err := rejectCheckStructure(p.Expr, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprJsonValue:
-		if err := rejectCheckStructure(e.JSONValue.Ctx); err != nil {
+		if err := rejectCheckStructure(e.JSONValue.Ctx, hosts); err != nil {
 			return err
 		}
-		if err := rejectCheckStructure(e.JSONValue.Path); err != nil {
+		if err := rejectCheckStructure(e.JSONValue.Path, hosts); err != nil {
 			return err
 		}
 		for _, p := range e.JSONValue.Passing {
-			if err := rejectCheckStructure(p.Expr); err != nil {
+			if err := rejectCheckStructure(p.Expr, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprJsonQuery:
-		if err := rejectCheckStructure(e.JsonQuery.Ctx); err != nil {
+		if err := rejectCheckStructure(e.JsonQuery.Ctx, hosts); err != nil {
 			return err
 		}
-		if err := rejectCheckStructure(e.JsonQuery.Path); err != nil {
+		if err := rejectCheckStructure(e.JsonQuery.Path, hosts); err != nil {
 			return err
 		}
 		for _, p := range e.JsonQuery.Passing {
-			if err := rejectCheckStructure(p.Expr); err != nil {
+			if err := rejectCheckStructure(p.Expr, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprBinary:
-		if err := rejectCheckStructure(e.Binary.Lhs); err != nil {
+		if err := rejectCheckStructure(e.Binary.Lhs, hosts); err != nil {
 			return err
 		}
-		return rejectCheckStructure(e.Binary.Rhs)
+		return rejectCheckStructure(e.Binary.Rhs, hosts)
 	case exprIsDistinct:
-		if err := rejectCheckStructure(e.IsDistinct.Lhs); err != nil {
+		if err := rejectCheckStructure(e.IsDistinct.Lhs, hosts); err != nil {
 			return err
 		}
-		return rejectCheckStructure(e.IsDistinct.Rhs)
+		return rejectCheckStructure(e.IsDistinct.Rhs, hosts)
 	case exprLike:
-		if err := rejectCheckStructure(e.Like.Lhs); err != nil {
+		if err := rejectCheckStructure(e.Like.Lhs, hosts); err != nil {
 			return err
 		}
-		return rejectCheckStructure(e.Like.Rhs)
+		return rejectCheckStructure(e.Like.Rhs, hosts)
 	case exprRegex:
-		if err := rejectCheckStructure(e.Regex.Lhs); err != nil {
+		if err := rejectCheckStructure(e.Regex.Lhs, hosts); err != nil {
 			return err
 		}
-		return rejectCheckStructure(e.Regex.Rhs)
+		return rejectCheckStructure(e.Regex.Rhs, hosts)
 	case exprIn:
-		if err := rejectCheckStructure(e.In.Lhs); err != nil {
+		if err := rejectCheckStructure(e.In.Lhs, hosts); err != nil {
 			return err
 		}
 		for _, elem := range e.In.List {
-			if err := rejectCheckStructure(elem); err != nil {
+			if err := rejectCheckStructure(elem, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprBetween:
-		if err := rejectCheckStructure(e.Between.Lhs); err != nil {
+		if err := rejectCheckStructure(e.Between.Lhs, hosts); err != nil {
 			return err
 		}
-		if err := rejectCheckStructure(e.Between.Lo); err != nil {
+		if err := rejectCheckStructure(e.Between.Lo, hosts); err != nil {
 			return err
 		}
-		return rejectCheckStructure(e.Between.Hi)
+		return rejectCheckStructure(e.Between.Hi, hosts)
 	case exprCase:
 		if e.Case.Operand != nil {
-			if err := rejectCheckStructure(*e.Case.Operand); err != nil {
+			if err := rejectCheckStructure(*e.Case.Operand, hosts); err != nil {
 				return err
 			}
 		}
 		for _, w := range e.Case.Whens {
-			if err := rejectCheckStructure(w.Cond); err != nil {
+			if err := rejectCheckStructure(w.Cond, hosts); err != nil {
 				return err
 			}
-			if err := rejectCheckStructure(w.Result); err != nil {
+			if err := rejectCheckStructure(w.Result, hosts); err != nil {
 				return err
 			}
 		}
 		if e.Case.Els != nil {
-			return rejectCheckStructure(*e.Case.Els)
+			return rejectCheckStructure(*e.Case.Els, hosts)
 		}
 		return nil
 	case exprCoalesce:
 		for _, a := range e.Coalesce {
-			if err := rejectCheckStructure(a); err != nil {
+			if err := rejectCheckStructure(a, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprGreatestLeast:
 		for _, a := range e.GreatestLeast {
-			if err := rejectCheckStructure(a); err != nil {
+			if err := rejectCheckStructure(a, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprNullIf:
 		for _, a := range e.NullIf {
-			if err := rejectCheckStructure(a); err != nil {
+			if err := rejectCheckStructure(a, hosts); err != nil {
 				return err
 			}
 		}
@@ -167,27 +167,27 @@ func rejectCheckStructure(e exprNode) error {
 	case exprFieldAccess, exprFieldStar:
 		// Recurse into the composite base (spec/design/composite.md §S4) so a forbidden
 		// subquery/aggregate/parameter hidden there is still rejected.
-		return rejectCheckStructure(*e.Base)
+		return rejectCheckStructure(*e.Base, hosts)
 	case exprQualifiedStar:
 		return nil // cannot syntactically reach a CHECK (select-item-only); accept structurally
 	case exprSubscript:
 		// Recurse into the array base and every subscript bound.
-		if err := rejectCheckStructure(*e.Base); err != nil {
+		if err := rejectCheckStructure(*e.Base, hosts); err != nil {
 			return err
 		}
 		for _, s := range e.Subscripts {
 			for _, x := range subscriptSpecExprs(s) {
-				if err := rejectCheckStructure(*x); err != nil {
+				if err := rejectCheckStructure(*x, hosts); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
 	case exprQuantified:
-		if err := rejectCheckStructure(e.Quantified.Lhs); err != nil {
+		if err := rejectCheckStructure(e.Quantified.Lhs, hosts); err != nil {
 			return err
 		}
-		return rejectCheckStructure(e.Quantified.Array)
+		return rejectCheckStructure(e.Quantified.Array, hosts)
 	default: // ExprColumn, ExprQualifiedColumn, ExprLiteral
 		return nil
 	}
@@ -198,7 +198,7 @@ func rejectCheckStructure(e exprNode) error {
 // rejectCheckStructure carries). A default extends the CHECK rejections with one more: it may
 // NOT reference a column (it is computed before the row exists). Codes match PostgreSQL
 // (oracle-probed): a column reference / subquery is 0A000, an aggregate 42803, a parameter 42P02.
-func rejectDefaultStructure(e exprNode) error {
+func rejectDefaultStructure(e exprNode, hosts *hostRegistry) error {
 	switch e.Kind {
 	case exprColumn, exprQualifiedColumn:
 		return newError(FeatureNotSupported, "cannot use column reference in DEFAULT expression")
@@ -208,142 +208,142 @@ func rejectDefaultStructure(e exprNode) error {
 		return newError(UndefinedParameter,
 			"there is no parameter $"+strconv.FormatUint(e.Param, 10))
 	case exprFuncCall:
-		if isAggregateName(e.FuncCall.Name) {
+		if isAggregateCall(e.FuncCall.Name, hosts) {
 			return newError(GroupingError,
 				"aggregate functions are not allowed in DEFAULT expressions")
 		}
 		for _, a := range e.FuncCall.Args {
-			if err := rejectDefaultStructure(*a); err != nil {
+			if err := rejectDefaultStructure(*a, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprCast:
-		return rejectDefaultStructure(e.Cast.Inner)
+		return rejectDefaultStructure(e.Cast.Inner, hosts)
 	case exprExtract:
-		return rejectDefaultStructure(e.Extract.Source)
+		return rejectDefaultStructure(e.Extract.Source, hosts)
 	case exprCollate:
-		return rejectDefaultStructure(e.Collate.Inner)
+		return rejectDefaultStructure(e.Collate.Inner, hosts)
 	case exprUnary:
-		return rejectDefaultStructure(e.Unary.Operand)
+		return rejectDefaultStructure(e.Unary.Operand, hosts)
 	case exprIsNull:
-		return rejectDefaultStructure(e.IsNullOf.Operand)
+		return rejectDefaultStructure(e.IsNullOf.Operand, hosts)
 	case exprIsJson:
-		return rejectDefaultStructure(e.IsJsonOf.Operand)
+		return rejectDefaultStructure(e.IsJsonOf.Operand, hosts)
 	case exprJsonCtor:
-		return rejectDefaultStructure(e.JsonCtorOf.Operand)
+		return rejectDefaultStructure(e.JsonCtorOf.Operand, hosts)
 	case exprJsonExists:
-		if err := rejectDefaultStructure(e.JsonExists.Ctx); err != nil {
+		if err := rejectDefaultStructure(e.JsonExists.Ctx, hosts); err != nil {
 			return err
 		}
-		if err := rejectDefaultStructure(e.JsonExists.Path); err != nil {
+		if err := rejectDefaultStructure(e.JsonExists.Path, hosts); err != nil {
 			return err
 		}
 		for _, p := range e.JsonExists.Passing {
-			if err := rejectDefaultStructure(p.Expr); err != nil {
+			if err := rejectDefaultStructure(p.Expr, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprJsonValue:
-		if err := rejectDefaultStructure(e.JSONValue.Ctx); err != nil {
+		if err := rejectDefaultStructure(e.JSONValue.Ctx, hosts); err != nil {
 			return err
 		}
-		if err := rejectDefaultStructure(e.JSONValue.Path); err != nil {
+		if err := rejectDefaultStructure(e.JSONValue.Path, hosts); err != nil {
 			return err
 		}
 		for _, p := range e.JSONValue.Passing {
-			if err := rejectDefaultStructure(p.Expr); err != nil {
+			if err := rejectDefaultStructure(p.Expr, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprJsonQuery:
-		if err := rejectDefaultStructure(e.JsonQuery.Ctx); err != nil {
+		if err := rejectDefaultStructure(e.JsonQuery.Ctx, hosts); err != nil {
 			return err
 		}
-		if err := rejectDefaultStructure(e.JsonQuery.Path); err != nil {
+		if err := rejectDefaultStructure(e.JsonQuery.Path, hosts); err != nil {
 			return err
 		}
 		for _, p := range e.JsonQuery.Passing {
-			if err := rejectDefaultStructure(p.Expr); err != nil {
+			if err := rejectDefaultStructure(p.Expr, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprBinary:
-		if err := rejectDefaultStructure(e.Binary.Lhs); err != nil {
+		if err := rejectDefaultStructure(e.Binary.Lhs, hosts); err != nil {
 			return err
 		}
-		return rejectDefaultStructure(e.Binary.Rhs)
+		return rejectDefaultStructure(e.Binary.Rhs, hosts)
 	case exprIsDistinct:
-		if err := rejectDefaultStructure(e.IsDistinct.Lhs); err != nil {
+		if err := rejectDefaultStructure(e.IsDistinct.Lhs, hosts); err != nil {
 			return err
 		}
-		return rejectDefaultStructure(e.IsDistinct.Rhs)
+		return rejectDefaultStructure(e.IsDistinct.Rhs, hosts)
 	case exprLike:
-		if err := rejectDefaultStructure(e.Like.Lhs); err != nil {
+		if err := rejectDefaultStructure(e.Like.Lhs, hosts); err != nil {
 			return err
 		}
-		return rejectDefaultStructure(e.Like.Rhs)
+		return rejectDefaultStructure(e.Like.Rhs, hosts)
 	case exprRegex:
-		if err := rejectDefaultStructure(e.Regex.Lhs); err != nil {
+		if err := rejectDefaultStructure(e.Regex.Lhs, hosts); err != nil {
 			return err
 		}
-		return rejectDefaultStructure(e.Regex.Rhs)
+		return rejectDefaultStructure(e.Regex.Rhs, hosts)
 	case exprIn:
-		if err := rejectDefaultStructure(e.In.Lhs); err != nil {
+		if err := rejectDefaultStructure(e.In.Lhs, hosts); err != nil {
 			return err
 		}
 		for _, elem := range e.In.List {
-			if err := rejectDefaultStructure(elem); err != nil {
+			if err := rejectDefaultStructure(elem, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprBetween:
-		if err := rejectDefaultStructure(e.Between.Lhs); err != nil {
+		if err := rejectDefaultStructure(e.Between.Lhs, hosts); err != nil {
 			return err
 		}
-		if err := rejectDefaultStructure(e.Between.Lo); err != nil {
+		if err := rejectDefaultStructure(e.Between.Lo, hosts); err != nil {
 			return err
 		}
-		return rejectDefaultStructure(e.Between.Hi)
+		return rejectDefaultStructure(e.Between.Hi, hosts)
 	case exprCase:
 		if e.Case.Operand != nil {
-			if err := rejectDefaultStructure(*e.Case.Operand); err != nil {
+			if err := rejectDefaultStructure(*e.Case.Operand, hosts); err != nil {
 				return err
 			}
 		}
 		for _, w := range e.Case.Whens {
-			if err := rejectDefaultStructure(w.Cond); err != nil {
+			if err := rejectDefaultStructure(w.Cond, hosts); err != nil {
 				return err
 			}
-			if err := rejectDefaultStructure(w.Result); err != nil {
+			if err := rejectDefaultStructure(w.Result, hosts); err != nil {
 				return err
 			}
 		}
 		if e.Case.Els != nil {
-			return rejectDefaultStructure(*e.Case.Els)
+			return rejectDefaultStructure(*e.Case.Els, hosts)
 		}
 		return nil
 	case exprCoalesce:
 		for _, a := range e.Coalesce {
-			if err := rejectDefaultStructure(a); err != nil {
+			if err := rejectDefaultStructure(a, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprGreatestLeast:
 		for _, a := range e.GreatestLeast {
-			if err := rejectDefaultStructure(a); err != nil {
+			if err := rejectDefaultStructure(a, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprNullIf:
 		for _, a := range e.NullIf {
-			if err := rejectDefaultStructure(a); err != nil {
+			if err := rejectDefaultStructure(a, hosts); err != nil {
 				return err
 			}
 		}
@@ -352,34 +352,34 @@ func rejectDefaultStructure(e exprNode) error {
 		// Recurse into every ROW(…) field / ARRAY[…] element (a composite column's DEFAULT is a
 		// ROW(…) — composite.md §12).
 		for _, a := range e.RowItems {
-			if err := rejectDefaultStructure(a); err != nil {
+			if err := rejectDefaultStructure(a, hosts); err != nil {
 				return err
 			}
 		}
 		return nil
 	case exprFieldAccess, exprFieldStar:
 		// Recurse into the composite base (spec/design/composite.md §S4).
-		return rejectDefaultStructure(*e.Base)
+		return rejectDefaultStructure(*e.Base, hosts)
 	case exprQualifiedStar:
 		return nil // cannot syntactically reach a DEFAULT (select-item-only); accept structurally
 	case exprSubscript:
 		// Recurse into the array base and every subscript bound.
-		if err := rejectDefaultStructure(*e.Base); err != nil {
+		if err := rejectDefaultStructure(*e.Base, hosts); err != nil {
 			return err
 		}
 		for _, s := range e.Subscripts {
 			for _, x := range subscriptSpecExprs(s) {
-				if err := rejectDefaultStructure(*x); err != nil {
+				if err := rejectDefaultStructure(*x, hosts); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
 	case exprQuantified:
-		if err := rejectDefaultStructure(e.Quantified.Lhs); err != nil {
+		if err := rejectDefaultStructure(e.Quantified.Lhs, hosts); err != nil {
 			return err
 		}
-		return rejectDefaultStructure(e.Quantified.Array)
+		return rejectDefaultStructure(e.Quantified.Array, hosts)
 	default: // ExprLiteral, ExprTypedLiteral
 		return nil
 	}

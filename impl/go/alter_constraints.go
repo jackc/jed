@@ -287,7 +287,7 @@ func constraintNameTaken(t *catTable, name string) bool {
 func (db *engine) addAlterConstraint(t *catTable, def *alterConstraintDef, snap *snapshot, relationTaken func(string) bool, st *alterConstraintState) error {
 	if def.Check != nil {
 		d := def.Check
-		if err := rejectCheckStructure(d.Expr); err != nil {
+		if err := rejectCheckStructure(d.Expr, db.hostRegistry()); err != nil {
 			return err
 		}
 		node, ty, err := resolve(singleScope(db, t), d.Expr, nil, &aggCtx{collecting: false}, &paramTypes{})

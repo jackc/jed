@@ -13,6 +13,15 @@ func hostRegistryOf(s *scope) *hostRegistry {
 	return s.catalog.session.env.hosts
 }
 
+// hostRegistry is the handle's frozen host registry (nil without an environment) — what the
+// syntactic aggregate checks consult for host aggregates (isAggregateCall).
+func (db *engine) hostRegistry() *hostRegistry {
+	if db == nil || db.session.env == nil {
+		return nil
+	}
+	return db.session.env.hosts
+}
+
 // hostCallNode builds the call node of host function id: a function call named label, or (op) a
 // host operator spelled label.
 func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bool) (*rExpr, resolvedType) {
@@ -29,6 +38,12 @@ func hostCastNode(reg *hostRegistry, c *hostCastEntry, arg *rExpr) *rExpr {
 
 // hostExactMatch is the first host candidate whose declared types equal the argument types exactly.
 func hostExactMatch(reg *hostRegistry, ids []int, tys []resolvedType) (int, bool) {
+	return hostExactSigMatch(func(id int) []hostSigType { return reg.function(id).argTypes }, ids, tys)
+}
+
+// hostExactSigMatch is hostExactMatch over candidates whose argument types sigOf reads (a host
+// function's or a host aggregate's).
+func hostExactSigMatch(sigOf hostSigsOf, ids []int, tys []resolvedType) (int, bool) {
 	sigs := make([]hostSigType, len(tys))
 	for i, t := range tys {
 		sig, ok := sigOfResolved(t)
@@ -38,7 +53,7 @@ func hostExactMatch(reg *hostRegistry, ids []int, tys []resolvedType) (int, bool
 		sigs[i] = sig
 	}
 	for _, id := range ids {
-		if sameSig(reg.function(id).argTypes, sigs) {
+		if sameSig(sigOf(id), sigs) {
 			return id, true
 		}
 	}

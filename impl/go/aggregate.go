@@ -97,6 +97,8 @@ type windowSpec struct {
 	aggCollation *compiledCollation
 	// aggJSONTypes is a JSON window aggregate's operand type (see aggSpec.jsonTypes).
 	aggJSONTypes []resolvedType
+	// aggHost is a host window aggregate's entry (aggPlan == planHostAgg — see aggSpec.host).
+	aggHost *hostAggEntry
 }
 
 // resolvedFrame is a resolved window frame (spec/design/window.md §6). ROWS physical offsets,
@@ -248,6 +250,9 @@ const (
 	planHypoDenseRank   // dense_rank(args) — 1 + the number of DISTINCT values strictly before; result i64
 	planHypoPercentRank // percent_rank(args) — (rank − 1) / N; result f64
 	planHypoCumeDist    // cume_dist(args) — (#rows ≤ hyp + 1) / (N + 1); result f64
+	// planHostAgg is a host aggregate (extensibility.md §4.2.3): acc.host folds its state in acc.cur,
+	// acc.seen marking that the state has begun (an initial state, or the first passing row's value).
+	planHostAgg
 )
 
 // aggSpec is one resolved aggregate: its plan and its resolved argument (evaluated per input
@@ -291,6 +296,9 @@ type aggSpec struct {
 	// jsonTypes is a JSON aggregate's operand type(s) — [value] for json[b]_agg, [key, value] for
 	// json[b]_object_agg (json-sql-functions.md §4); nil for every other aggregate.
 	jsonTypes []resolvedType
+	// host is a host aggregate's registered entry (planHostAgg — extensibility.md §4.2.3), in the
+	// environment's frozen registry; nil for every built-in aggregate.
+	host *hostAggEntry
 }
 
 // keySort is a single WITHIN GROUP ordering-key sort spec (aggregates.md §13/§19): direction, NULL
@@ -403,6 +411,8 @@ type acc struct {
 	// aggOrder and folds the arguments into a fresh unordered acc — key order, ties in input order.
 	ordered bool
 	ordRows [][]Value
+	// host is a host aggregate's entry (planHostAgg); its state is cur, begun when seen.
+	host *hostAggEntry
 }
 
 // objAggPair is one (key, value) pair accumulated by json[b]_object_agg: the key's text and the
@@ -470,16 +480,21 @@ func newAccFromSpecUnordered(s aggSpec, zone zoneRef) *acc {
 		// it is finalized inline in the group-emission loop (it needs the spec's sort specs).
 		return &acc{plan: s.plan}
 	default:
-		return newAccWithContext(s.plan, s.collation, s.jsonTypes, zone)
+		return newAccWithContext(s.plan, s.collation, s.jsonTypes, s.host, zone)
 	}
 }
 
 // newAccWithContext is newAcc with a text MIN/MAX's comparison collation (spec/design/collation.md
-// §1) and a JSON aggregate's operand type(s) + session zone; every other plan ignores them.
-func newAccWithContext(plan aggPlan, coll *compiledCollation, jsonTypes []resolvedType, zone zoneRef) *acc {
+// §1), a JSON aggregate's operand type(s) + session zone, and a host aggregate's entry (whose fresh
+// state it takes); every other plan ignores them.
+func newAccWithContext(plan aggPlan, coll *compiledCollation, jsonTypes []resolvedType, host *hostAggEntry, zone zoneRef) *acc {
 	a := newAcc(plan)
 	if plan == planMin || plan == planMax {
 		a.collation = coll
+	}
+	if plan == planHostAgg {
+		a.host = host
+		a.cur, a.seen = host.fresh()
 	}
 	a.jsonTypes = jsonTypes
 	a.jsonZone = zone
@@ -732,6 +747,14 @@ func (a *acc) fold(v Value, m *costMeter) error {
 		// A hypothetical-set aggregate buffers its key tuple in the fold LOOP (which has the row),
 		// not through acc.fold (aggregates.md §19), so this is never reached.
 		panic("a hypothetical-set accumulator buffers tuples in the fold loop")
+	case planHostAgg:
+		// PostgreSQL's strict transition (extensibility.md §4.2.3): skip a NULL argument, adopt the
+		// first value, keep a NULL state, else charge the declared cost and step.
+		cur, started, err := a.host.fold(a.cur, a.seen, v, m)
+		if err != nil {
+			return err
+		}
+		a.cur, a.seen = cur, started
 	}
 	return nil
 }
@@ -983,6 +1006,10 @@ func (a *acc) finalize() (Value, error) {
 		// A hypothetical-set aggregate is finalized in the group-emission loop (it needs the spec's
 		// per-key sort specs), never through acc.finalize (aggregates.md §19).
 		panic("a hypothetical-set accumulator is finalized in the group-emission loop")
+	case planHostAgg:
+		// NULL for a NULL state (no row passed and no initial state, or a step returned NULL);
+		// otherwise final(state), or the state (extensibility.md §4.2.3).
+		return a.host.finalize(a.cur)
 	default: // planMin, planMax, planBoolAnd, planBoolOr, and the bit plans
 		if a.hasCur {
 			return a.cur, nil
@@ -1552,12 +1579,12 @@ func percentileInputF64(v Value) (float64, error) {
 }
 
 // itemsHaveAggregate reports whether any select item contains an aggregate call.
-func itemsHaveAggregate(items selectItems) bool {
+func itemsHaveAggregate(items selectItems, hosts *hostRegistry) bool {
 	if items.All {
 		return false
 	}
 	for _, it := range items.Items {
-		if exprHasAggregate(it.Expr) {
+		if exprHasAggregate(it.Expr, hosts) {
 			return true
 		}
 	}
@@ -1569,14 +1596,14 @@ func itemsHaveAggregate(items selectItems) bool {
 // query an aggregate query (a whole-table aggregate if there is no GROUP BY), exactly as a top-level
 // aggregate would, so the window keys resolve against the grouped row. Used by both the inline-over
 // walk in exprHasAggregate and the WINDOW-clause scan that computes isAgg.
-func windowDefHasAggregate(wd *windowDef) bool {
+func windowDefHasAggregate(wd *windowDef, hosts *hostRegistry) bool {
 	for _, p := range wd.Partition {
-		if exprHasAggregate(p) {
+		if exprHasAggregate(p, hosts) {
 			return true
 		}
 	}
 	for _, k := range wd.Order {
-		if exprHasAggregate(k.Expr) {
+		if exprHasAggregate(k.Expr, hosts) {
 			return true
 		}
 	}
@@ -1587,9 +1614,9 @@ func windowDefHasAggregate(wd *windowDef) bool {
 // AS (ORDER BY sum(x))`), which — like a top-level aggregate — makes the query an aggregate query
 // (spec/design/window.md §5.1). The entries are still named references at this point (the OVER-name
 // desugar runs later), so the WINDOW clause is scanned directly.
-func windowsHaveAggregate(windows []namedWindow) bool {
+func windowsHaveAggregate(windows []namedWindow, hosts *hostRegistry) bool {
 	for i := range windows {
-		if windowDefHasAggregate(&windows[i].Def) {
+		if windowDefHasAggregate(&windows[i].Def, hosts) {
 			return true
 		}
 	}
@@ -1689,7 +1716,7 @@ func subscriptSpecExprs(s subscriptSpec) []*exprNode {
 // exprHasAggregate reports whether an expression tree contains an AGGREGATE call anywhere. A
 // scalar-function call is not itself an aggregate but may CONTAIN one (abs(sum(x))), so its
 // arguments are walked.
-func exprHasAggregate(e exprNode) bool {
+func exprHasAggregate(e exprNode, hosts *hostRegistry) bool {
 	switch e.Kind {
 	case exprFuncCall:
 		// An aggregate name carrying OVER (inline or a named-window reference) is a WINDOW
@@ -1697,7 +1724,7 @@ func exprHasAggregate(e exprNode) bool {
 		// query, not an aggregate query). Mirrors Rust: (over.is_none() && over_name.is_none() &&
 		// is_aggregate_name(name)) || any arg has an aggregate. (Detection runs before the
 		// OVER-name desugar.)
-		if e.FuncCall.Over == nil && e.FuncCall.OverName == "" && isAggregateName(e.FuncCall.Name) {
+		if e.FuncCall.Over == nil && e.FuncCall.OverName == "" && isAggregateCall(e.FuncCall.Name, hosts) {
 			return true
 		}
 		// A hypothetical-set name with a WITHIN GROUP clause (`rank(x) WITHIN GROUP (…)`) is an
@@ -1707,86 +1734,86 @@ func exprHasAggregate(e exprNode) bool {
 			return true
 		}
 		for _, a := range e.FuncCall.Args {
-			if exprHasAggregate(*a) {
+			if exprHasAggregate(*a, hosts) {
 				return true
 			}
 		}
 		// An aggregate INSIDE the inline window definition's keys (`rank() OVER (ORDER BY sum(x))`)
 		// also makes the query an aggregate query — those keys resolve against the grouped row (§5.1).
-		if e.FuncCall.Over != nil && windowDefHasAggregate(e.FuncCall.Over) {
+		if e.FuncCall.Over != nil && windowDefHasAggregate(e.FuncCall.Over, hosts) {
 			return true
 		}
 		return false
 	case exprCast:
-		return exprHasAggregate(e.Cast.Inner)
+		return exprHasAggregate(e.Cast.Inner, hosts)
 	case exprExtract:
-		return exprHasAggregate(e.Extract.Source)
+		return exprHasAggregate(e.Extract.Source, hosts)
 	case exprCollate:
-		return exprHasAggregate(e.Collate.Inner)
+		return exprHasAggregate(e.Collate.Inner, hosts)
 	case exprUnary:
-		return exprHasAggregate(e.Unary.Operand)
+		return exprHasAggregate(e.Unary.Operand, hosts)
 	case exprIsNull:
-		return exprHasAggregate(e.IsNullOf.Operand)
+		return exprHasAggregate(e.IsNullOf.Operand, hosts)
 	case exprIsJson:
-		return exprHasAggregate(e.IsJsonOf.Operand)
+		return exprHasAggregate(e.IsJsonOf.Operand, hosts)
 	case exprJsonCtor:
-		return exprHasAggregate(e.JsonCtorOf.Operand)
+		return exprHasAggregate(e.JsonCtorOf.Operand, hosts)
 	case exprJsonExists:
-		return exprHasAggregate(e.JsonExists.Ctx) || exprHasAggregate(e.JsonExists.Path) ||
-			passingAny(e.JsonExists.Passing, func(p *exprNode) bool { return exprHasAggregate(*p) })
+		return exprHasAggregate(e.JsonExists.Ctx, hosts) || exprHasAggregate(e.JsonExists.Path, hosts) ||
+			passingAny(e.JsonExists.Passing, func(p *exprNode) bool { return exprHasAggregate(*p, hosts) })
 	case exprJsonValue:
-		return exprHasAggregate(e.JSONValue.Ctx) || exprHasAggregate(e.JSONValue.Path) ||
-			passingAny(e.JSONValue.Passing, func(p *exprNode) bool { return exprHasAggregate(*p) })
+		return exprHasAggregate(e.JSONValue.Ctx, hosts) || exprHasAggregate(e.JSONValue.Path, hosts) ||
+			passingAny(e.JSONValue.Passing, func(p *exprNode) bool { return exprHasAggregate(*p, hosts) })
 	case exprJsonQuery:
-		return exprHasAggregate(e.JsonQuery.Ctx) || exprHasAggregate(e.JsonQuery.Path) ||
-			passingAny(e.JsonQuery.Passing, func(p *exprNode) bool { return exprHasAggregate(*p) })
+		return exprHasAggregate(e.JsonQuery.Ctx, hosts) || exprHasAggregate(e.JsonQuery.Path, hosts) ||
+			passingAny(e.JsonQuery.Passing, func(p *exprNode) bool { return exprHasAggregate(*p, hosts) })
 	case exprBinary:
-		return exprHasAggregate(e.Binary.Lhs) || exprHasAggregate(e.Binary.Rhs)
+		return exprHasAggregate(e.Binary.Lhs, hosts) || exprHasAggregate(e.Binary.Rhs, hosts)
 	case exprIsDistinct:
-		return exprHasAggregate(e.IsDistinct.Lhs) || exprHasAggregate(e.IsDistinct.Rhs)
+		return exprHasAggregate(e.IsDistinct.Lhs, hosts) || exprHasAggregate(e.IsDistinct.Rhs, hosts)
 	case exprIn:
-		if exprHasAggregate(e.In.Lhs) {
+		if exprHasAggregate(e.In.Lhs, hosts) {
 			return true
 		}
 		for _, elem := range e.In.List {
-			if exprHasAggregate(elem) {
+			if exprHasAggregate(elem, hosts) {
 				return true
 			}
 		}
 		return false
 	case exprBetween:
-		return exprHasAggregate(e.Between.Lhs) || exprHasAggregate(e.Between.Lo) || exprHasAggregate(e.Between.Hi)
+		return exprHasAggregate(e.Between.Lhs, hosts) || exprHasAggregate(e.Between.Lo, hosts) || exprHasAggregate(e.Between.Hi, hosts)
 	case exprLike:
-		return exprHasAggregate(e.Like.Lhs) || exprHasAggregate(e.Like.Rhs)
+		return exprHasAggregate(e.Like.Lhs, hosts) || exprHasAggregate(e.Like.Rhs, hosts)
 	case exprRegex:
-		return exprHasAggregate(e.Regex.Lhs) || exprHasAggregate(e.Regex.Rhs)
+		return exprHasAggregate(e.Regex.Lhs, hosts) || exprHasAggregate(e.Regex.Rhs, hosts)
 	case exprCase:
-		if e.Case.Operand != nil && exprHasAggregate(*e.Case.Operand) {
+		if e.Case.Operand != nil && exprHasAggregate(*e.Case.Operand, hosts) {
 			return true
 		}
 		for _, w := range e.Case.Whens {
-			if exprHasAggregate(w.Cond) || exprHasAggregate(w.Result) {
+			if exprHasAggregate(w.Cond, hosts) || exprHasAggregate(w.Result, hosts) {
 				return true
 			}
 		}
-		return e.Case.Els != nil && exprHasAggregate(*e.Case.Els)
+		return e.Case.Els != nil && exprHasAggregate(*e.Case.Els, hosts)
 	case exprCoalesce:
 		for _, a := range e.Coalesce {
-			if exprHasAggregate(a) {
+			if exprHasAggregate(a, hosts) {
 				return true
 			}
 		}
 		return false
 	case exprGreatestLeast:
 		for _, a := range e.GreatestLeast {
-			if exprHasAggregate(a) {
+			if exprHasAggregate(a, hosts) {
 				return true
 			}
 		}
 		return false
 	case exprNullIf:
 		for _, a := range e.NullIf {
-			if exprHasAggregate(a) {
+			if exprHasAggregate(a, hosts) {
 				return true
 			}
 		}
@@ -1794,17 +1821,17 @@ func exprHasAggregate(e exprNode) bool {
 	case exprFieldAccess, exprFieldStar:
 		// Field selection `(expr).field` / `(expr).*` recurses into the composite base
 		// (spec/design/composite.md §S4) — an aggregate hidden in the base must surface.
-		return exprHasAggregate(*e.Base)
+		return exprHasAggregate(*e.Base, hosts)
 	case exprQualifiedStar:
 		return false // `t.*` is a leaf relation reference — no aggregate
 	case exprSubscript:
 		// `base[..]` — an aggregate hidden in the base array or any subscript bound must surface.
-		if exprHasAggregate(*e.Base) {
+		if exprHasAggregate(*e.Base, hosts) {
 			return true
 		}
 		for _, s := range e.Subscripts {
 			for _, x := range subscriptSpecExprs(s) {
-				if exprHasAggregate(*x) {
+				if exprHasAggregate(*x, hosts) {
 					return true
 				}
 			}
@@ -1813,13 +1840,13 @@ func exprHasAggregate(e exprNode) bool {
 	case exprRow, exprArray:
 		// A ROW(...) / ARRAY[...] constructor recurses into its element expressions.
 		for _, it := range e.RowItems {
-			if exprHasAggregate(it) {
+			if exprHasAggregate(it, hosts) {
 				return true
 			}
 		}
 		return false
 	case exprQuantified:
-		return exprHasAggregate(e.Quantified.Lhs) || exprHasAggregate(e.Quantified.Array)
+		return exprHasAggregate(e.Quantified.Lhs, hosts) || exprHasAggregate(e.Quantified.Array, hosts)
 	default:
 		return false
 	}

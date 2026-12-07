@@ -24,7 +24,7 @@ func generatedExprOf(def *generatedDef) *defaultExprDef {
 // (generated-columns.md §2 step 1) in one depth-first pre-walk before resolution, as for a CHECK: a
 // subquery or set-returning function is 0A000, an aggregate 42803, a window call 42P20, a bind
 // parameter 42P02.
-func rejectGeneratedStructure(e exprNode) error {
+func rejectGeneratedStructure(e exprNode, hosts *hostRegistry) error {
 	switch e.Kind {
 	case exprScalarSubquery, exprExists, exprInSubquery, exprQuantifiedSubquery:
 		return newError(FeatureNotSupported, "cannot use subquery in column generation expression")
@@ -35,7 +35,7 @@ func rejectGeneratedStructure(e exprNode) error {
 		if fc.Over != nil || fc.OverName != "" {
 			return newError(WindowingError, "window functions are not allowed in column generation expressions")
 		}
-		if isAggregateName(fc.Name) {
+		if isAggregateCall(fc.Name, hosts) {
 			return newError(GroupingError, "aggregate functions are not allowed in column generation expressions")
 		}
 		if isSetReturningName(fc.Name) {
@@ -43,7 +43,7 @@ func rejectGeneratedStructure(e exprNode) error {
 		}
 	}
 	for _, c := range generatedExprChildren(&e) {
-		if err := rejectGeneratedStructure(*c); err != nil {
+		if err := rejectGeneratedStructure(*c, hosts); err != nil {
 			return err
 		}
 	}
@@ -205,7 +205,7 @@ func rexprCallsHost(node *rExpr) bool {
 func (db *engine) admitGeneratedExpr(table *catTable, ci int) error {
 	col := &table.Columns[ci]
 	ge := col.Generated
-	if err := rejectGeneratedStructure(ge.Expr); err != nil {
+	if err := rejectGeneratedStructure(ge.Expr, db.hostRegistry()); err != nil {
 		return err
 	}
 	s := singleScope(db, rawGeneratedTable(table))

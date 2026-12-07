@@ -1021,7 +1021,8 @@ test('the host-functions API page wires up the idiomatic example for each langua
   page
 }) => {
   await page.goto('./docs/api/host-functions/');
-  // The page has two examples: registering a function (first) and a lane kernel (second).
+  // The page has three examples: registering a function (first), a lane kernel (second) and an
+  // aggregate (third, Go only until the other cores have host aggregates).
   const code = (lang: string, n: number) => page.getByTestId(`code-${lang}`).nth(n);
   // Default (Rust): build an Environment and register a HostFunction.
   await expect(code('rust', 0)).toBeVisible();
@@ -1034,6 +1035,8 @@ test('the host-functions API page wires up the idiomatic example for each langua
   await expect(code('go', 0)).toContainText('NewHostFunction');
   await expect(code('go', 0)).toContainText('RegisterFunction');
   await expect(code('go', 1)).toContainText('NewHostLaneFunction');
+  await expect(code('go', 2)).toContainText('NewHostAggregate');
+  await expect(code('go', 2)).toContainText('RegisterAggregate');
 
   // TypeScript: registerFunction runs inside the database worker's configure callback.
   await page.getByTestId('lang-ts').first().click();

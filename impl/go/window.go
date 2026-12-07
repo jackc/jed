@@ -813,7 +813,7 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 					if np > 0 {
 						groups = append(groups, span{s, np})
 					}
-					a := newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, env.exec.session.timeZone)
+					a := newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, spec.aggHost, env.exec.session.timeZone)
 					// What the running accumulator retains (memory.md §6.3), returned at the end of
 					// the partition's pass.
 					var accCharge int64
@@ -901,7 +901,7 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 							if err != nil {
 								return err
 							}
-							a := newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, env.exec.session.timeZone)
+							a := newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, spec.aggHost, env.exec.session.timeZone)
 							var accCharge int64
 							for k := lo; k < hi; k++ {
 								if ctx.isExcluded(pos, k, exclude) {
@@ -938,7 +938,7 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 						// SLIDING (monotone carry). removable aggregates un-fold the left edge; the rest
 						// rebuild when lo advances (an expanding frame never advances lo, so it only adds).
 						removable := spec.aggPlan == planCountStar || spec.aggPlan == planCount
-						a := newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, env.exec.session.timeZone)
+						a := newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, spec.aggHost, env.exec.session.timeZone)
 						var accCharge int64
 						curLo, curHi := 0, 0
 						for pos := 0; pos < np; pos++ {
@@ -951,7 +951,7 @@ func applyWindowStage(rows []storedRow, specs []windowSpec, windowKeys []*rExpr,
 								// The carry assumes monotone bounds (window.md §6); a frame that moved
 								// backwards on either edge is rebuilt rather than carried, so a stale
 								// accumulator can never leak into a result.
-								a = newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, env.exec.session.timeZone)
+								a = newAccWithContext(spec.aggPlan, spec.aggCollation, spec.aggJSONTypes, spec.aggHost, env.exec.session.timeZone)
 								meter.releaseQuery(accCharge)
 								accCharge = 0
 								for k := lo; k < hi; k++ {

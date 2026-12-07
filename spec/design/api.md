@@ -1691,6 +1691,7 @@ cost** — the defaults match):
 | register | `let b = b.register_function(HostFunction::new("f", vec![ScalarType::Int64, ScalarType::Int64], ScalarType::Int64, Box::new(\|a\| Ok(...))).cost(3))?` | `b.RegisterFunction(NewHostFunction("f", []string{"i64","i64"}, "i64", func(a []Value) (Value, error) { ... }).WithCost(3))` | `b.registerFunction({ name: "f", argTypes: ["i64","i64"], result: "i64", kernel: (a) => ..., cost: 3n })` |
 | batch kernel | `HostFunction::batched("f", vec![ScalarType::Int64], ScalarType::Int64, Box::new(\|args, out\| { out.extend(…); Ok(()) }))` | `NewHostBatchFunction("f", []string{"i64"}, "i64", func(args [][]Value, out []Value) ([]Value, error) { …; return out, nil })` | `b.registerFunction({ name: "f", argTypes: ["i64"], result: "i64", batchKernel: (args, out) => { out.push(…) } })` |
 | lane kernel | `HostFunction::lanes("f", vec![ScalarType::Int64], ScalarType::Int64, Box::new(\|args, out\| { …; Ok(()) }))` | `NewHostLaneFunction("f", []string{"i64"}, "i64", func(args []Lane, out *LaneOut) error { for i, x := range args[0].Int64 { out.Int64[i] = … }; return nil })` | `b.registerFunction({ name: "f", argTypes: ["i64"], result: "i64", laneKernel: (args, out) => { … } })` |
+| aggregate | `b.register_aggregate(HostAggregate::new("agg", vec!["i64"], "i64", "i64", Box::new(\|st, a\| …)).initial(Value::Int(0)))?` | `b.RegisterAggregate(NewHostAggregate("agg", []string{"i64"}, "i64", "i64", func(state Value, args []Value) (Value, error) { … }).WithInitial(IntValue(0)))` | `b.registerAggregate({ name: "agg", args: ["i64"], state: "i64", result: "i64", step: (st, a) => …, initial: 0n })` |
 | index-backing | `HostFunction::new(…).volatility(Volatility::Immutable).component_id("com.example/f").semantic_version(1)` | `NewHostFunction(…).WithVolatility(VolatilityImmutable).WithComponentID("com.example/f").WithSemanticVersion(1)` | `{ …, volatility: "immutable", componentId: "com.example/f", semanticVersion: 1 }` |
 | install | `Database::create_memory(MemoryOptions { environment: b.build(), ..Default::default() })` | `CreateMemory(MemoryOptions{Environment: b.Build()})` | `createMemoryDatabase({ environment: b.build() })` |
 
@@ -1700,6 +1701,14 @@ Go `error`, a TS `throw`), exactly the surrounding idiom. Because a host kernel 
 engine, host functions are **outside** the built-in untrusted-query safety guarantee (CLAUDE.md §13):
 a host that exposes them to untrusted SQL owns that decision; the cost gate is the one mechanical
 defense, and it binds only a function that declared its cost.
+
+A host **aggregate** (`RegisterAggregate` / `register_aggregate` / `registerAggregate`) is
+PostgreSQL's `CREATE AGGREGATE` with a strict step: argument, state and result types, an optional
+initial state, a row or lane step `(state, args) → state` and an optional final `state → result`,
+each step charged the declared cost. It is called wherever a built-in aggregate may be (grouped,
+`FILTER`, `DISTINCT`, an in-aggregate `ORDER BY`, `OVER`); its name is fresh or a built-in plain
+aggregate's. The folding rules, options and registration errors are in
+[extensibility.md §4.2.3](extensibility.md).
 
 ### Host types, casts, operators and GiST opclasses
 

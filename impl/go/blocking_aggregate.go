@@ -52,6 +52,10 @@ func blockingAccRow(a *acc) storedRow {
 			row = append(row, IntValue(int64(a.arrDims[i])), IntValue(int64(a.arrLbounds[i])))
 		}
 		return row
+	case planHostAgg:
+		// The state (NULL before a first value or after a step returned NULL) and whether it has
+		// begun, which tells those two NULLs apart (extensibility.md §4.2.3).
+		return storedRow{a.cur, BoolValue(a.seen)}
 	default: // ordered-set and hypothetical-set: everything lives in the collection rows
 		return storedRow{}
 	}
@@ -170,6 +174,8 @@ func blockingAccFromRow(spec aggSpec, r storedRow, zone zoneRef) *acc {
 		a.float = momentsFloat{n: r[0].f64(), sx: r[1].f64(), sxx: r[2].f64()}
 	case planCovarPop, planCovarSamp, planCorr, planRegrAvgx, planRegrAvgy, planRegrSxx, planRegrSyy, planRegrSxy, planRegrSlope, planRegrIntercept, planRegrR2:
 		a.pairs = pairsFloat{n: r[0].f64(), sx: r[1].f64(), sxx: r[2].f64(), sy: r[3].f64(), syy: r[4].f64(), sxy: r[5].f64()}
+	case planHostAgg:
+		a.cur, a.seen = r[0], r[1].boolVal()
 	case planArrayAggArray:
 		a.seen = r[0].boolVal()
 		if n := int(r[1].num); n > 0 {

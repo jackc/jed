@@ -76,7 +76,7 @@ func (db *engine) resolvePlainType(name string, tm *typeMod, pos srcPos) (dataTy
 
 // validateDomainCheck validates one domain CHECK (domain.md §1) against the domain being defined.
 func (db *engine) validateDomainCheck(d *domainType, def *checkDef) error {
-	if err := rejectCheckStructure(def.Expr); err != nil {
+	if err := rejectCheckStructure(def.Expr, db.hostRegistry()); err != nil {
 		return err
 	}
 	table := domainValueTable(d, db.readSnap().defaultCollation)

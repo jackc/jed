@@ -869,6 +869,21 @@ through the prefetch sites:
 
 All five are immutable and cross-core, as the extension's other functions are, so they prefetch.
 
+Six **aggregates** ([extensibility.md §4.2.3](extensibility.md)) cover the folding rules, each
+with the default cost of 1:
+
+| Aggregate | Step | State, initial | Result |
+|---|---|---|---|
+| `ord_sum(ord64)` → `ord64` | row: the sum; on overflow `22003` *ord64 out of range* | `ord64`, none (the first value) | the state |
+| `sum(ord32)` → `ord64` | row: the sum, as `ord_sum` | `ord64`, `#0` | the state (a built-in name, overloaded) |
+| `lane_sumsq(i64)` → `i64` | lane: the sum of squares; on overflow `22003` *lane_sumsq out of range* at that row | `i64`, `0` | the state |
+| `hex_xor(hex8)` → `hex8` | lane: the bytewise XOR | `hex8`, none | the state |
+| `label_join(label)` → `text` | row: the state, then `,` when the state is not empty, then the value | `label`, `''` | `[` the state `]`, as `text`; order-dependent |
+| `sum_until_neg(i64)` → `i64` | row: NULL for a negative value, else the sum; on overflow `22003` *sum_until_neg out of range* | `i64`, `0` | the state |
+
+They are registered after everything else, each with the component id of the extension's
+functions (`jed.example/layouts/<name>(<argument types>)`, e.g. `jed.example/layouts/sum(ord32)`).
+
 ## 12. Follow-ons
 
 [layout-classes.md](layout-classes.md) (decided 2026-12-06) absorbs several of these. Its step 2

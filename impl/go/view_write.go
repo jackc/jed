@@ -277,7 +277,7 @@ func (db *engine) updatableShape(body *queryExpr, checkCols bool) (*selectStmt, 
 		len(sel.Joins) > 0 || sel.JoinGroup {
 		return nil, nil
 	}
-	levelHas := func(e exprNode) bool { return exprHasAggregate(e) || exprHasWindow(e) }
+	levelHas := func(e exprNode) bool { return exprHasAggregate(e, db.hostRegistry()) || exprHasWindow(e) }
 	for _, it := range sel.Items.Items {
 		if levelHas(it.Expr) {
 			return nil, nil

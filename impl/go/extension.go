@@ -418,15 +418,21 @@ func (f *hostFuncEntry) callBatch(args [][]Value, n int, out []Value, ls *hostLa
 // for an f64 one. Integer widths share one value form, so integer widening needs nothing. The kernel
 // only ever sees values of its declared types. needed is false when v is already of that type.
 func (f *hostFuncEntry) coerceArg(i int, v Value) (out Value, needed bool) {
+	return coerceSigArg(f.argTypes[i], v)
+}
+
+// coerceSigArg converts v to declared type slot as coerceArg does — shared by host functions and
+// host aggregates (extensibility.md §4.2.3).
+func coerceSigArg(slot hostSigType, v Value) (out Value, needed bool) {
 	switch {
-	case f.argTypes[i].host != nil:
-		if v.kind == ValHost && v.hostType() != f.argTypes[i].host {
-			return retagHost(v, f.argTypes[i].host), true
+	case slot.host != nil:
+		if v.kind == ValHost && v.hostType() != slot.host {
+			return retagHost(v, slot.host), true
 		}
 		return v, false
-	case f.argTypes[i].scalar == scalarDecimal && v.kind == ValInt:
+	case slot.scalar == scalarDecimal && v.kind == ValInt:
 		return DecimalValue(decimalFromInt64(v.num)), true
-	case f.argTypes[i].scalar == scalarFloat64 && v.kind == ValFloat32:
+	case slot.scalar == scalarFloat64 && v.kind == ValFloat32:
 		return Float64Value(float64(v.f32())), true
 	}
 	return v, false
@@ -435,9 +441,15 @@ func (f *hostFuncEntry) coerceArg(i int, v Value) (out Value, needed bool) {
 // coerceRow applies coerceArg to one row's arguments, copying the row only when a value converts
 // (the caller's slice is never mutated).
 func (f *hostFuncEntry) coerceRow(args []Value) []Value {
+	return coerceSigRow(f.argTypes, args)
+}
+
+// coerceSigRow applies coerceSigArg to one row's arguments against slots, copying the row only when a
+// value converts (the caller's slice is never mutated).
+func coerceSigRow(slots []hostSigType, args []Value) []Value {
 	var out []Value
 	for i, v := range args {
-		c, needed := f.coerceArg(i, v)
+		c, needed := coerceSigArg(slots[i], v)
 		if !needed {
 			continue
 		}
@@ -780,6 +792,8 @@ type hostRegistry struct {
 	typesByName map[string]*hostTypeEntry
 	casts       []hostCastEntry
 	operators   []hostOperatorEntry
+	// aggregates is every registered host aggregate (extensibility.md §4.2.3); an index is its id.
+	aggregates []hostAggEntry
 	// placeholders caches the unavailable entries bindType makes for persisted identities the
 	// environment does not provide (keyed by name, component and version), under mu.
 	mu           sync.Mutex
@@ -832,15 +846,29 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 		o.left, o.right = sig(o.left), sig(o.right)
 		r.operators = append(r.operators, o)
 	}
+	r.aggregates = make([]hostAggEntry, len(b.aggregates))
+	for i, a := range b.aggregates {
+		a.argTypes = append([]hostSigType(nil), a.argTypes...)
+		for j := range a.argTypes {
+			a.argTypes[j] = sig(a.argTypes[j])
+		}
+		a.state, a.result = sig(a.state), sig(a.result)
+		// A host-typed initial state carries the builder's entry; it is rebound to the copy.
+		if a.hasInitial && a.initial.kind == ValHost && a.state.host != nil {
+			a.initial = retagHost(a.initial, a.state.host)
+		}
+		r.aggregates[i] = a
+	}
 	return r
 }
 
 // thawHosts fills a builder from a frozen registry (Environment.ToBuilder): the entries are copied
 // back the same way, so the builder never mutates the Environment's.
 func (b *EnvironmentBuilder) thawHosts(r *hostRegistry) {
-	frozen := &EnvironmentBuilder{types: r.types, functions: r.functions, casts: r.casts, operators: r.operators}
+	frozen := &EnvironmentBuilder{types: r.types, functions: r.functions, casts: r.casts, operators: r.operators, aggregates: r.aggregates}
 	copied := frozen.freezeHosts()
 	b.types, b.functions, b.casts, b.operators = copied.types, copied.functions, copied.casts, copied.operators
+	b.aggregates = copied.aggregates
 }
 
 // resolveHostFunction validates a host function and resolves its type names (the registration half

@@ -4,7 +4,7 @@
 
 <svelte:head>
 	<title>Host functions — jed</title>
-	<meta name="description" content="Register your own scalar functions over jed's built-in types: registered on the immutable Environment supplied at open/create, resolved and evaluated beside the built-in catalog. Strict, exact-typed, cost-metered, with single-row, batch or lane kernels." />
+	<meta name="description" content="Register your own scalar functions over jed's built-in types: registered on the immutable Environment supplied at open/create, resolved and evaluated beside the built-in catalog. Strict, exact-typed, cost-metered, with single-row, batch or lane kernels, and host aggregates." />
 </svelte:head>
 
 # Host functions
@@ -178,6 +178,46 @@ calls it once per chunk, strictness, cost, error order — is the batch kernel's
 
 <CodeTabs topic="host-function-lanes" />
 
+<span id="aggregates"></span>
+
+## Aggregates
+
+A host can also register an **aggregate**, the counterpart of PostgreSQL's `CREATE AGGREGATE`
+(in Go, `NewHostAggregate` and `RegisterAggregate`). It declares its argument types, a **state
+type**, a result type, and a **step** function `(state, row) → state`. Two parts are optional: an
+**initial state**, and a **final** function `state → result`. The state is an ordinary SQL value
+of its declared type. jed folds each group's rows into it, which is how it can store, measure and
+spill a group's state like a built-in aggregate's.
+
+The step is **strict**, with PostgreSQL's rules:
+
+- A row with a NULL argument is skipped: the step is not called and nothing is charged.
+- With no initial state, the group's first row becomes the state without a step. The first
+  argument must then have the state type; registration rejects the aggregate otherwise (`22023`).
+- A step may return NULL. The group's result is then NULL, and the step is not called again for
+  that group.
+- At the end, the result is final(state), or the state when there is no final function. A NULL
+  state gives NULL without calling final. A group with no rows ends in the initial state, so
+  `agg(x)` over no rows is final(initial), the initial state, or NULL.
+
+A host aggregate is called anywhere a built-in aggregate is: a plain or grouped query, grouping
+sets, `HAVING`, `FILTER`, `DISTINCT`, `ORDER BY` inside the call, and `OVER` as a window aggregate.
+It resolves after the built-in aggregates, by the same rules as a host function, so a host `sum`
+over a [host type](../host-types/) of your own overloads the built-in `sum` without hiding it. Each
+step charges the declared **cost**. An aggregate whose result depends on the order rows reach the
+step declares that it is **order-dependent**. Give such an aggregate an `ORDER BY` inside the call,
+or a window's `ORDER BY`, to fix the order. The step may also take lanes, as a lane kernel does (in
+Go, `NewHostLaneAggregate`).
+
+An aggregate's name must be new or a built-in plain aggregate's. Registering one under any other
+built-in function's name or a host function's name is `42723`, and so is registering a host
+function under a host aggregate's name. A state or result value of the wrong type is caught as a host function's result
+is (`22000`, `22003`). Like built-in aggregates, a host aggregate cannot appear in `WHERE`, a
+`CHECK`, a `DEFAULT`, an index expression or a generated column, so it never becomes part of a
+stored dependency.
+
+<CodeTabs topic="host-aggregates" />
+
 ## Resolution: built-ins win
 
 A host name — or a host **overload** of a built-in name over a *new* argument signature — resolves
@@ -285,6 +325,6 @@ owns that decision. The engine's one mechanical defense is the **cost gate** abo
 only a function that declared its cost. That is the whole trade: jed gives you a clean, first-class
 extension seam and a legible line where your code takes over.
 
-The surface is still deliberately narrow — **strict**, with **scalar signatures** only. [Host types](../host-types/) are registered beside functions; non-strict functions come later, as
+The surface is still deliberately narrow — **strict** functions and aggregates over **scalar signatures** only. [Host types](../host-types/) are registered beside functions; non-strict functions come later, as
 does batching at the remaining sites (a join's `ON` condition, streaming joins, scans driven by a
 secondary index, index builds — today they call a batch kernel with one row).

@@ -385,13 +385,13 @@ the columnar lanes are the sites where it pays.
 
 ### 7.5 Aggregates
 
-A host aggregate ([TODO.md](../../TODO.md), *Host aggregate and table-valued functions*, not yet
-designed) needs a typed accumulator for parity with `sum(i64)`. The shape that leaves room for
+A host aggregate ([extensibility.md §4.2.3](extensibility.md), step 6b) needs a typed accumulator
+for parity with `sum(i64)`. The shape that leaves room for
 SIMD: `init → state`, `step(state, lanes)`, `merge(state, state)`, `final(state) → value`, where
 `step` takes argument lanes as in §7.4 and may be called with any batch split. An aggregate
 declares whether its result depends on fold order; one that does is ledgered as float `SUM` is.
-`merge` is what a striped vector fold and a future parallel plan both need. The full design
-belongs in extensibility.md; this section records only the constraint.
+`merge` is what a striped vector fold and a future parallel plan both need. The full design is in
+extensibility.md §4.2.3; this section records only the constraint (step 6b defers `merge`, §13.6).
 
 ### 7.6 How a core may vectorize, and what each route costs
 
@@ -731,6 +731,25 @@ Step 6a takes these decisions ([extensibility.md §4.2.1](extensibility.md) *Lan
    same.
 5. **The output lane types the result.** The kind check a boxed result needs is moot for a typed
    lane; a host type's results still take its class check.
+
+Step 6b takes these ([extensibility.md §4.2.3](extensibility.md)):
+
+1. **PostgreSQL's `CREATE AGGREGATE` with a strict transition function.** A state type, an optional
+   initial state, a step and an optional final, folded by PostgreSQL's NULL rules. Non-strict steps
+   and polymorphic arguments wait for a host that needs them.
+2. **The state is a SQL value.** A host-language object would be faster to fold but cannot be
+   measured or spilled: grouped aggregation packs every accumulator into a state tuple
+   ([memory.md §6.6](memory.md)), and a SQL value takes that path unchanged.
+3. **`merge` is deferred.** §7.5's shape needs it for a striped fold or a parallel plan; neither
+   exists, so a registered `merge` would be untested. The step's split-invariance promise is what
+   keeps room for both.
+4. **One row per step call in this step.** The lane step is the API §7.5 asks for; the engine
+   passes runs of one row everywhere, as the batch kernel did when it landed. Multi-row runs at
+   the aggregate-operand sites are a follow-on and change nothing observable.
+5. **Aggregate names do not overlap other functions'.** Every core decides whether a call is an
+   aggregate from its name before resolving it; keeping that syntactic costs the host API the
+   overlap PostgreSQL allows, and costs SQL nothing. A host aggregate may take only a fresh name or
+   a built-in plain aggregate's.
 
 ## 14. Decisions and open questions
 

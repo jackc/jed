@@ -6,7 +6,8 @@
 // (varbytes, a length) and step64 (int64, a step) — with a few functions, casts and an operator, so
 // the corpus can exercise every class's bytes, keys and plans, a host type's unification with a
 // built-in one, and typmods — and five functions with lane kernels (extensibility.md §4.2.1 "Lane
-// kernels"), one or more per lane form. It has no PostgreSQL counterpart.
+// kernels"), one or more per lane form — and six aggregates (extensibility.md §4.2.3) covering the
+// folding rules. It has no PostgreSQL counterpart.
 package layouts
 
 import (
@@ -298,13 +299,101 @@ func laneFunctions() []laneFunction {
 	}
 }
 
+// ordSum is the sum of two ord64 values, 22003 on overflow.
+func ordSum(a, b int64) (int64, error) {
+	s := a + b
+	if (b > 0 && s < a) || (b < 0 && s > a) {
+		return 0, &jed.EngineError{State: jed.NumericValueOutOfRange, Message: "ord64 out of range"}
+	}
+	return s, nil
+}
+
+// aggregates are the extension's six aggregates (host-types.md §11.1), each with the default cost and
+// a component identity in the functions' style.
+func aggregates() []*jed.HostAggregate {
+	row := func(name string, args []string, state, result string, step jed.HostAggregateStep) *jed.HostAggregate {
+		return jed.NewHostAggregate(name, args, state, result, step).WithComponentID(componentOf(name, args))
+	}
+	lane := func(name string, args []string, state, result string, step jed.HostAggregateLaneStep) *jed.HostAggregate {
+		return jed.NewHostLaneAggregate(name, args, state, result, step).WithComponentID(componentOf(name, args))
+	}
+	ordStep := func(state jed.Value, args []jed.Value) (jed.Value, error) {
+		a, _ := state.HostInt()
+		b, _ := args[0].HostInt()
+		s, err := ordSum(a, b)
+		if err != nil {
+			return jed.Value{}, err
+		}
+		return ord64.IntValue(s), nil
+	}
+	return []*jed.HostAggregate{
+		// ord_sum(ord64) → ord64: no initial state, so the first value is the state.
+		row("ord_sum", []string{"ord64"}, "ord64", "ord64", ordStep),
+		// sum(ord32) → ord64: overloads the built-in sum; the state starts at #0.
+		row("sum", []string{"ord32"}, "ord64", "ord64", ordStep).
+			WithInitial(ord64.IntValue(0)),
+		// lane_sumsq(i64) → i64: the sum of squares over an int64 lane.
+		lane("lane_sumsq", []string{"i64"}, "i64", "i64", func(state jed.Value, args []jed.Lane) (jed.Value, error) {
+			acc := intArg(state)
+			for i, v := range args[0].Int64 {
+				sq := v * v
+				if v != 0 && (sq/v != v || sq < 0) {
+					return jed.Value{}, laneFail(i, jed.NumericValueOutOfRange, "lane_sumsq out of range")
+				}
+				s := acc + sq
+				if s < acc {
+					return jed.Value{}, laneFail(i, jed.NumericValueOutOfRange, "lane_sumsq out of range")
+				}
+				acc = s
+			}
+			return jed.IntValue(acc), nil
+		}).WithInitial(jed.IntValue(0)),
+		// hex_xor(hex8) → hex8: the bytewise XOR over a bytes(8) lane; the first value is the state.
+		lane("hex_xor", []string{"hex8"}, "hex8", "hex8", func(state jed.Value, args []jed.Lane) (jed.Value, error) {
+			acc := state.HostBody()
+			in, n := args[0].Bytes, args[0].Stride
+			for i := 0; i < len(in); i += n {
+				for k := range n {
+					acc[k] ^= in[i+k]
+				}
+			}
+			return hex8.Value(acc), nil
+		}),
+		// label_join(label) → text: the labels joined with ',' in fold order, bracketed by the final.
+		row("label_join", []string{"label"}, "label", "text", func(state jed.Value, args []jed.Value) (jed.Value, error) {
+			acc := state.HostBody()
+			if len(acc) > 0 {
+				acc = append(acc, ',')
+			}
+			return label.Value(append(acc, args[0].HostBody()...)), nil
+		}).WithInitial(label.Value(nil)).
+			WithFinal(func(state jed.Value) (jed.Value, error) {
+				return jed.TextValue("[" + string(state.HostBody()) + "]"), nil
+			}).
+			OrderDependent(),
+		// sum_until_neg(i64) → i64: the sum, until a negative value makes the state NULL for good.
+		row("sum_until_neg", []string{"i64"}, "i64", "i64", func(state jed.Value, args []jed.Value) (jed.Value, error) {
+			v := intArg(args[0])
+			if v < 0 {
+				return jed.NullValue(), nil
+			}
+			acc := intArg(state)
+			s := acc + v
+			if s < acc {
+				return jed.Value{}, &jed.EngineError{State: jed.NumericValueOutOfRange, Message: "sum_until_neg out of range"}
+			}
+			return jed.IntValue(s), nil
+		}).WithInitial(jed.IntValue(0)),
+	}
+}
+
 // componentOf is a function's component identity: the extension's, its name and its argument types.
 func componentOf(name string, args []string) string {
 	return ComponentID + "/" + name + "(" + strings.Join(args, ",") + ")"
 }
 
 // Register adds the eleven types, their functions, the i64/ord64 and i64/step64 casts, the implicit
-// label → text cast, `ord64 + i64` and the five lane-kernel functions to b.
+// label → text cast, `ord64 + i64`, the five lane-kernel functions and the six aggregates to b.
 func Register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64} {
 		if err := b.RegisterType(t); err != nil {
@@ -344,6 +433,11 @@ func Register(b *jed.EnvironmentBuilder) error {
 			WithCrossCore(true).
 			WithComponentID(componentOf(f.name, f.args))
 		if err := b.RegisterFunction(hf); err != nil {
+			return err
+		}
+	}
+	for _, a := range aggregates() {
+		if err := b.RegisterAggregate(a); err != nil {
 			return err
 		}
 	}

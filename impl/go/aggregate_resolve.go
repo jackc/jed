@@ -125,12 +125,26 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		return &rExpr{kind: reColumn, index: slot}, result, nil
 	}
 	var argNodes []*rExpr
+	var host *hostAggEntry
 	if fc.Star {
 		// Only COUNT has a star overload (aggregates.md §3); SUM(*) etc. is a syntax error.
 		if !aggregateHasStar(name) {
 			return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
 		}
 		plan, operand, result = planCountStar, nil, resolvedType{kind: rtInt, intTy: scalarInt64}
+	} else if !isAggregateName(name) {
+		// A host aggregate's name alone (extensibility.md §4.2.3). As for a built-in, an argument may
+		// not contain a window function (window.md §7).
+		for _, a := range fc.Args {
+			if exprHasWindow(*a) {
+				return nil, resolvedType{}, newError(GroupingError, "aggregate function calls cannot contain window function calls")
+			}
+		}
+		var err error
+		if operand, argNodes, result, host, err = resolveHostAggregate(s, fc, sub, params, nil, nil); err != nil {
+			return nil, resolvedType{}, err
+		}
+		plan = planHostAgg
 	} else if len(fc.Args) >= 2 {
 		// A multi-argument aggregate (string_agg — aggregates.md §23): its arguments travel as one Row
 		// operand, which the fold splits back out.
@@ -138,9 +152,18 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		plan, result = aggregatePlan(name, desc.Result, tys[0])
-		operand, argNodes = &rExpr{kind: reRow, sargs: args}, args
-		if fc.Distinct {
+		if desc == nil {
+			// No built-in overload: the host aggregates of the name (resolveAggArgs returns none
+			// otherwise).
+			if operand, argNodes, result, host, err = resolveHostAggregate(s, fc, sub, params, args, tys); err != nil {
+				return nil, resolvedType{}, err
+			}
+			plan = planHostAgg
+		} else {
+			plan, result = aggregatePlan(name, desc.Result, tys[0])
+			operand, argNodes = &rExpr{kind: reRow, sargs: args}, args
+		}
+		if fc.Distinct && host == nil {
 			for _, t := range tys {
 				if err := rejectJSONDistinct(t); err != nil {
 					return nil, resolvedType{}, err
@@ -165,6 +188,13 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 			return nil, resolvedType{}, err
 		}
 		desc := lookupAggregateOverload(name, t)
+		if desc == nil && hostRegistryOf(s).isAggregate(name) {
+			// No built-in overload: a host aggregate of the built-in name (sum over a host type).
+			if operand, argNodes, result, host, err = resolveHostAggregate(s, fc, sub, params, []*rExpr{r}, []resolvedType{t}); err != nil {
+				return nil, resolvedType{}, err
+			}
+			return collectAggSpec(s, fc, ag, params, aggSpec{plan: planHostAgg, operand: operand, distinct: fc.Distinct, host: host}, argNodes, result)
+		}
 		if desc == nil {
 			return nil, resolvedType{}, noAggOverload(name)
 		}
@@ -188,29 +218,93 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 			}
 		}
 	}
-	// The in-aggregate ORDER BY (aggregates.md §22) — resolved after the overload, like PG.
-	var order *aggOrder
-	if fc.AggOrder != nil {
-		if argNodes == nil && operand != nil {
-			argNodes = []*rExpr{operand}
-		}
-		var err error
-		if order, err = resolveAggOrder(s, fc.AggOrder, fc.Distinct, fc.Args, argNodes, params); err != nil {
-			return nil, resolvedType{}, err
-		}
-	}
 	collation, err := minmaxCollation(s, plan, fc.Args, result)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	filter, err := resolveAggFilter(s, fc.Filter, params)
-	if err != nil {
+	return collectAggSpec(s, fc, ag, params, aggSpec{plan: plan, operand: operand, distinct: fc.Distinct, collation: collation, jsonTypes: jsonTypes, host: host}, argNodes, result)
+}
+
+// collectAggSpec finishes an aggregate call whose plan and operand are resolved: its in-aggregate
+// ORDER BY (aggregates.md §22 — resolved after the overload, like PG) and FILTER, then the spec is
+// collected and the call resolves to its synthetic-row slot.
+func collectAggSpec(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes, spec aggSpec, argNodes []*rExpr, result resolvedType) (*rExpr, resolvedType, error) {
+	if fc.AggOrder != nil {
+		if argNodes == nil && spec.operand != nil {
+			argNodes = []*rExpr{spec.operand}
+		}
+		var err error
+		if spec.order, err = resolveAggOrder(s, fc.AggOrder, fc.Distinct, fc.Args, argNodes, params); err != nil {
+			return nil, resolvedType{}, err
+		}
+	}
+	var err error
+	if spec.filter, err = resolveAggFilter(s, fc.Filter, params); err != nil {
 		return nil, resolvedType{}, err
 	}
 	// Aggregate results follow the group-key values in the synthetic row.
 	slot := len(ag.groupKeys) + len(ag.specs)
-	ag.specs = append(ag.specs, aggSpec{plan: plan, operand: operand, distinct: fc.Distinct, filter: filter, order: order, collation: collation, jsonTypes: jsonTypes})
+	ag.specs = append(ag.specs, spec)
 	return &rExpr{kind: reColumn, index: slot}, result, nil
+}
+
+// resolveHostAggregate resolves an aggregate call against the host aggregates of its name and arity
+// (extensibility.md §4.2.3 "Resolution"), by a host function's rules: an exact match, the coercion
+// pass (an unknown argument adopting its slot), then the bare string literals read as unknown. rargs
+// and tys are the arguments as the built-in attempt resolved them, or nil to resolve them here, in
+// sub. It returns the operand
+// (the argument, or a Row of them), the argument nodes, the result type and the entry. DISTINCT needs
+// equatable argument types (42883, as for a built-in); no match is 42883.
+func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *paramTypes, rargs []*rExpr, tys []resolvedType) (*rExpr, []*rExpr, resolvedType, *hostAggEntry, error) {
+	name := fc.Name
+	if rargs == nil {
+		rargs = make([]*rExpr, len(fc.Args))
+		tys = make([]resolvedType, len(fc.Args))
+		for i, a := range fc.Args {
+			r, t, err := resolveArg(s, *a, nil, sub, params)
+			if err != nil {
+				return nil, nil, resolvedType{}, nil, err
+			}
+			rargs[i], tys[i] = r, t
+		}
+	}
+	reg := hostRegistryOf(s)
+	ids := reg.aggregateOverloads(name, len(rargs))
+	sigOf := func(id int) []hostSigType { return reg.aggregate(id).argTypes }
+	id, ok := hostExactSigMatch(sigOf, ids, tys)
+	if !ok {
+		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, false, false, rargs, tys, sub, params)
+		if err != nil {
+			return nil, nil, resolvedType{}, nil, err
+		}
+		id, ok = chosen.host, matched
+	}
+	if !ok {
+		if literals := bareStringLiterals(fc.Args); literals != nil {
+			var err error
+			if id, ok, err = matchHostLiteral(s, fc, ids, sigOf, rargs, tys, literals, false, sub, params); err != nil {
+				return nil, nil, resolvedType{}, nil, err
+			}
+		}
+	}
+	if !ok {
+		return nil, nil, resolvedType{}, nil, noAggOverload(name)
+	}
+	h := reg.aggregate(id)
+	if fc.Distinct {
+		for _, t := range h.argTypes {
+			if err := rejectJSONDistinct(t.resolved()); err != nil {
+				return nil, nil, resolvedType{}, nil, err
+			}
+		}
+	}
+	// The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1).
+	params.attemptUnsafe = true
+	operand := rargs[0]
+	if len(rargs) > 1 {
+		operand = &rExpr{kind: reRow, sargs: rargs}
+	}
+	return operand, rargs, h.result.resolved(), h, nil
 }
 
 // rejectJSONDistinct: DISTINCT de-duplicates an aggregate's argument by equality, and json has none
@@ -606,7 +700,7 @@ func resolveOsaFraction(s *scope, name string, args []*exprNode, ag *aggCtx, par
 	}
 	// The fraction is evaluated before the fold (it is a direct argument, not an aggregate operand),
 	// so a nested aggregate is illegal — 42803, matching PG.
-	if exprHasAggregate(*args[0]) {
+	if exprHasAggregate(*args[0], hostRegistryOf(s)) {
 		return nil, false, newError(GroupingError, "aggregate function calls cannot be nested")
 	}
 	fl := scalarFloat64
@@ -735,6 +829,8 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 		aggColl *compiledCollation
 		// aggJSONTypes is a JSON window aggregate's operand type (aggSpec.jsonTypes).
 		aggJSONTypes []resolvedType
+		// aggHost is a host window aggregate's entry (aggSpec.host).
+		aggHost *hostAggEntry
 	)
 	// The sub-context window ARGUMENTS resolve in (spec/design/window.md §5.1). In a grouped query
 	// (ag.collecting) they resolve against the grouped row — a nested aggregate collects into the
@@ -850,7 +946,7 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 			plan = planLead
 		}
 		result = vty
-	case isAggregateName(name):
+	case isAggregateCall(name, hostRegistryOf(s)):
 		// An aggregate used as a window function (S3): reuse the aggregate overload resolution to
 		// get the plan + result type; applyWindowStage folds it over the default frame (running
 		// with a window ORDER BY, whole-partition without — spec/design/window.md §6).
@@ -861,14 +957,32 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 			}
 			wagg = planCountStar
 			result = resolvedType{kind: rtInt, intTy: scalarInt64}
+		} else if !isAggregateName(name) {
+			// A host aggregate's name alone (extensibility.md §4.2.3): recomputed from the frame's
+			// start whenever it moves, as min/max are.
+			operand, _, rt, h, err := resolveHostAggregate(s, fc, sub, params, nil, nil)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			wagg, result, aggHost = planHostAgg, rt, h
+			wargs = append(wargs, operand)
 		} else if len(fc.Args) >= 2 {
 			// A multi-argument aggregate's arguments travel as one Row operand (aggregates.md §23).
 			args, tys, desc, err := resolveAggArgs(s, fc, sub, params)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
-			wagg, result = aggregatePlan(name, desc.Result, tys[0])
-			wargs = append(wargs, &rExpr{kind: reRow, sargs: args})
+			if desc == nil {
+				operand, _, rt, h, err := resolveHostAggregate(s, fc, sub, params, args, tys)
+				if err != nil {
+					return nil, resolvedType{}, err
+				}
+				wagg, result, aggHost = planHostAgg, rt, h
+				wargs = append(wargs, operand)
+			} else {
+				wagg, result = aggregatePlan(name, desc.Result, tys[0])
+				wargs = append(wargs, &rExpr{kind: reRow, sargs: args})
+			}
 		} else {
 			// One operand, resolved in a fresh Forbidden sub-context (no aggregate/window nesting
 			// in a window aggregate's argument). The registry validates the (surface, operand-family)
@@ -882,20 +996,30 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 				return nil, resolvedType{}, err
 			}
 			desc := lookupAggregateOverload(name, t)
-			if desc == nil {
+			switch {
+			case desc == nil && hostRegistryOf(s).isAggregate(name):
+				// A host aggregate of the built-in name (extensibility.md §4.2.3).
+				operand, _, rt, h, err := resolveHostAggregate(s, fc, sub, params, []*rExpr{r}, []resolvedType{t})
+				if err != nil {
+					return nil, resolvedType{}, err
+				}
+				wagg, result, aggHost = planHostAgg, rt, h
+				wargs = append(wargs, operand)
+			case desc == nil:
 				return nil, resolvedType{}, noAggOverload(name)
-			}
-			if err := checkPolymorphicAggOperand(desc, t); err != nil {
-				return nil, resolvedType{}, err
-			}
-			wagg, result = aggregatePlan(name, desc.Result, t)
-			// MIN/MAX over a non-comparable type, as in the plain aggregate (layout-classes.md §13.3).
-			if (wagg == planMin || wagg == planMax) && !t.equatable() {
-				return nil, resolvedType{}, noAggOverload(name)
-			}
-			wargs = append(wargs, r) // the aggregate operand → args[0]
-			if isJSONAggPlan(wagg) {
-				aggJSONTypes = []resolvedType{t}
+			default:
+				if err := checkPolymorphicAggOperand(desc, t); err != nil {
+					return nil, resolvedType{}, err
+				}
+				wagg, result = aggregatePlan(name, desc.Result, t)
+				// MIN/MAX over a non-comparable type, as in the plain aggregate (layout-classes.md §13.3).
+				if (wagg == planMin || wagg == planMax) && !t.equatable() {
+					return nil, resolvedType{}, noAggOverload(name)
+				}
+				wargs = append(wargs, r) // the aggregate operand → args[0]
+				if isJSONAggPlan(wagg) {
+					aggJSONTypes = []resolvedType{t}
+				}
 			}
 		}
 		var err error
@@ -986,7 +1110,7 @@ func resolveWindowCall(s *scope, fc *funcCallExpr, filter *exprNode, ag *aggCtx,
 		ag.groupingSpecs = sub.groupingSpecs
 	}
 	slot := ag.windowBase + len(ag.windowSpecs)
-	ag.windowSpecs = append(ag.windowSpecs, windowSpec{plan: plan, partition: partition, order: order, args: wargs, aggPlan: wagg, frame: frame, filter: rfilter, aggCollation: aggColl, aggJSONTypes: aggJSONTypes})
+	ag.windowSpecs = append(ag.windowSpecs, windowSpec{plan: plan, partition: partition, order: order, args: wargs, aggPlan: wagg, frame: frame, filter: rfilter, aggCollation: aggColl, aggJSONTypes: aggJSONTypes, aggHost: aggHost})
 	return &rExpr{kind: reColumn, index: slot}, result, nil
 }
 
@@ -1346,7 +1470,9 @@ func aggArg(fc *funcCallExpr) (exprNode, error) {
 // forbidden in them) and selects its catalog overload (aggregates.md §23). The overload must match
 // every argument's family; failing that, an untyped NULL or a bare string literal is unknown-typed and
 // adopts its slot's family (the scalar functions' rule, functions.md §9.1): string_agg(b, ',') reads
-// ',' as bytea when b is. An unknown argument is then re-resolved with that family's type.
+// ',' as bytea when b is. An unknown argument is then re-resolved with that family's type. When no
+// built-in overload matches and the name has host aggregates (extensibility.md §4.2.3), it returns the
+// arguments as first resolved with a nil overload, for the caller to match against those.
 func resolveAggArgs(s *scope, fc *funcCallExpr, sub *aggCtx, params *paramTypes) ([]*rExpr, []resolvedType, *aggregateDesc, error) {
 	name := fc.Name
 	args := make([]*rExpr, len(fc.Args))
@@ -1362,6 +1488,7 @@ func resolveAggArgs(s *scope, fc *funcCallExpr, sub *aggCtx, params *paramTypes)
 		args[i], tys[i] = r, t
 	}
 	literals := bareStringLiterals(fc.Args)
+	asResolved, asResolvedTys := slices.Clone(args), slices.Clone(tys)
 	desc, err := selectAggregateOverload(name, tys, nil)
 	// No overload takes a bpchar argument as written: read each through the implicit bpchar → text
 	// cast (string_agg(bpchar, text) — bpchar.md §7) and try again.
@@ -1380,6 +1507,9 @@ func resolveAggArgs(s *scope, fc *funcCallExpr, sub *aggCtx, params *paramTypes)
 		return nil, nil, nil, err
 	}
 	if desc == nil {
+		if hostRegistryOf(s).isAggregate(name) {
+			return asResolved, asResolvedTys, nil, nil
+		}
 		return nil, nil, nil, noAggOverload(name)
 	}
 	for i := range tys {

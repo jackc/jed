@@ -111,7 +111,7 @@ func (db *engine) planCteBindings(ctes []cte, recursive bool, inherited []*cteBi
 		isRecursive, unionAll := false, false
 		if recursive {
 			if q := cte.Body.AsQuery(); q != nil {
-				rec, ua, err := analyzeRecursiveCte(lname, *q, searchCycle)
+				rec, ua, err := analyzeRecursiveCte(lname, *q, searchCycle, db.hostRegistry())
 				if err != nil {
 					return nil, err
 				}
@@ -1013,7 +1013,7 @@ func (db *engine) execDmCte(i int, bindings []*cteBinding, params []Value, ctx c
 // (false, _, nil) when the body does not reference name (an ordinary CTE, even under RECURSIVE);
 // otherwise it validates the recursive shape and returns (true, unionAll, nil), or an error (42P19
 // for a malformed recursion, 0A000 for a deferred shape).
-func analyzeRecursiveCte(name string, body queryExpr, searchCycle bool) (bool, bool, error) {
+func analyzeRecursiveCte(name string, body queryExpr, searchCycle bool, hosts *hostRegistry) (bool, bool, error) {
 	if countSelfRefsQuery(body, name) == 0 {
 		return false, false, nil
 	}
@@ -1032,7 +1032,7 @@ func analyzeRecursiveCte(name string, body queryExpr, searchCycle bool) (bool, b
 	// The non-recursive (anchor) term — the UNION's left — must not reference the CTE; the
 	// recursive term must reference it exactly once, in a valid position (PostgreSQL's
 	// checkWellFormedRecursion, one context-carrying walk per term — recursive-cte.md §6).
-	anchorWalk := &recursionWalk{name: name}
+	anchorWalk := &recursionWalk{name: name, hosts: hosts}
 	if err := anchorWalk.query(so.Lhs, recursionNonRecursiveTerm, nil); err != nil {
 		return false, false, err
 	}
@@ -1047,7 +1047,7 @@ func analyzeRecursiveCte(name string, body queryExpr, searchCycle bool) (bool, b
 				"with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT")
 		}
 	}
-	walk := &recursionWalk{name: name}
+	walk := &recursionWalk{name: name, hosts: hosts}
 	if err := walk.query(so.Rhs, recursionOk, nil); err != nil {
 		return false, false, err
 	}
@@ -1109,7 +1109,9 @@ const (
 // reference is the one PostgreSQL reports.
 type recursionWalk struct {
 	name string
-	refs int
+	// hosts is the environment's host registry, so a host aggregate counts as an aggregate.
+	hosts *hostRegistry
+	refs  int
 	// aggregateLevel is whether the SELECT that reads the self-reference directly has an aggregate.
 	aggregateLevel bool
 }
@@ -1271,7 +1273,7 @@ func (w *recursionWalk) tableRef(tref *tableRef, ctx recursionContext, shadowed 
 		if w.refs > 1 {
 			return w.referenceError(recursionOk)
 		}
-		w.aggregateLevel = itemsHaveAggregate(owner.Items) || (owner.Having != nil && exprHasAggregate(*owner.Having))
+		w.aggregateLevel = itemsHaveAggregate(owner.Items, w.hosts) || (owner.Having != nil && exprHasAggregate(*owner.Having, w.hosts))
 		return nil
 	}
 	// A derived table is walked in the item's own context; a table function's or VALUES list's

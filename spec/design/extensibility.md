@@ -683,6 +683,99 @@ the registry on every statement. The dependency it records is the resolved funct
 rebinding the symbol to a different function is a dependency mismatch (§7.1, §11), not a silent
 change.
 
+### 4.2.3 Host aggregates ([layout-classes.md §7.5](layout-classes.md), step 6b)
+
+A host may register an **aggregate**: PostgreSQL's `CREATE AGGREGATE` with a strict transition
+function, registered in code. It is called wherever a built-in aggregate may be: a plain or grouped
+query, grouping sets, `HAVING`, `FILTER`, `DISTINCT`, an in-aggregate `ORDER BY`, and `OVER` (a
+window aggregate). `WITHIN GROUP` belongs to the ordered-set aggregates: on a host aggregate it is
+`42883`, as on a built-in plain aggregate (PostgreSQL reports a missing overload with the ordering
+column as an extra argument).
+
+**What it declares.**
+
+| Part | PostgreSQL | Meaning |
+|---|---|---|
+| name and argument types | `name(arg, …)` | one or more argument types, as a host function's |
+| state type | `STYPE` | any type a host function may take or return; the state is a SQL value of it |
+| initial state | `INITCOND` | a non-NULL value of the state type, or none (a NULL state) |
+| step | `SFUNC`, strict | `(state, row) → state`; a row's arguments are never NULL |
+| final | `FINALFUNC`, strict | `state → result`; without one the result is the state, and the state type must be the result type (`22023` at registration) |
+| cost | — | charged per row passed to step, as a host function's declared cost (§9) |
+| order-dependent | — | the result depends on the order rows reach step (float `SUM`'s kind, float.md §7); recorded, so no later engine change may reorder such an aggregate's rows |
+
+**Folding** follows PostgreSQL's strict transition (`nodeAgg.c` `advance_transition_function`):
+
+- A row with any NULL argument is skipped: no step, no charge.
+- With no initial state, the group's first passing row's first argument becomes the state,
+  without a step and without a charge. This needs a first argument of the state type: an aggregate
+  with no initial state and any other first argument type is `22023` at registration, as
+  PostgreSQL refuses it at `CREATE AGGREGATE`. Every later row's step replaces the state.
+- A step may return NULL. The state then stays NULL for the rest of the group: no further step is
+  called or charged (PostgreSQL does not call a strict transition function with a NULL state).
+- Each new state is checked against the state type as a host function's result is (§4.2: `22000`
+  wrong kind, `22003` out of width, a host type's class check).
+- At the end, a NULL state gives NULL without calling final; otherwise the result is final(state),
+  checked against the result type, or the state. A group with no rows, or with none passing, ends
+  in the initial state: `agg(x)` over no rows is final(initial), or the initial state, or NULL.
+
+**Step kernels**, two shapes, and final:
+
+| | Rust | Go | TS |
+|---|---|---|---|
+| row step | `Fn(&Value, &[Value]) -> Result<Value>` | `func(state Value, args []Value) (Value, error)` | `(state: Value, args: Value[]) => Value` |
+| lane step | `Fn(&Value, &[Lane]) -> Result<Value, LaneError>` | `func(state Value, args []Lane) (Value, error)` | `(state: Value, args: Lane[]) => Value` |
+| final | `Fn(&Value) -> Result<Value>` | `func(state Value) (Value, error)` | `(state: Value) => Value` |
+| create | `HostAggregate::new(name, args, state, result, step)`, `HostAggregate::lanes(…)` | `NewHostAggregate(…)`, `NewHostLaneAggregate(…)` | `{ name, args, state, result, step \| laneStep, … }` |
+| options | `.initial(v)`, `.final_fn(f)`, `.order_dependent()`, `.cost(c)`, `.component_id(id)` | `.WithInitial(v)`, `.WithFinal(f)`, `.OrderDependent()`, `.WithCost(c)`, `.WithComponentID(id)` | `initial`, `final`, `orderDependent`, `cost`, `componentId` |
+| register | `EnvironmentBuilder::register_aggregate` | `EnvironmentBuilder.RegisterAggregate` | `registerAggregate` |
+
+A lane step folds `n ≥ 1` rows (lanes as in §4.2.1 *Lane kernels*) into the state in row order and
+returns the state after the last. Failing at row `i` (Go `*LaneError`, Rust `LaneError`, TS
+`HostLaneError`), the statement fails at that row, the rows before it charged; any other error is
+raised at the run's first row. The host promises that folding a run in one call or in several gives
+the same state ([layout-classes.md §7.5](layout-classes.md)). Which runs the engine passes is
+per-core and host-observable only; in step 6b every site passes one row. (A lane step returning
+NULL ends the fold as the row step's NULL does.)
+
+**Registration** errors, at `RegisterAggregate`: an unknown type name `42704`; a negative cost,
+no argument types, or a lane step over a type without a lane form `22023` (as for a host function
+and a lane kernel); the two `22023` rules above; an initial value that is NULL or not of the state
+type `22023` (no initial state is how a NULL one is declared); `42723` for a name and argument
+types already a host aggregate's, or a name that is any built-in function's other than a plain
+aggregate's or a host function's (and a later host function named as a host aggregate is `42723`
+too). The built-in names are shared data: the catalog's scalar, set-returning and window functions,
+the range constructors, and the names [catalog.toml](../functions/catalog.toml) lists in
+`hand_resolved_functions` (dedicated resolvers such as `timezone` and `jsonb_set`, the ordered-set
+and hypothetical-set aggregates, `grouping`). Whether a call is an aggregate is decided from its
+name before its arguments are resolved (every core's aggregate detection is syntactic), so the
+names of aggregates and other functions do not overlap. PostgreSQL lets them overlap with different
+argument types; jed restricts the host API, not SQL. A host aggregate may overload a built-in aggregate's name
+(`sum(ord64)`), and the built-in wins an exact signature, as for functions.
+
+**Resolution** is a host function's (§4.2): an exact match, unknown arguments, the coercion pass,
+after the built-in aggregates are tried.
+
+**Execution.** A host aggregate is one more accumulator: its packed state (memory.md §6.6) is
+`[state or NULL, started]` — the bool tells a group that has taken no row yet (the next row's value
+is adopted) from one whose step returned NULL (it stays NULL) — measured as a state map's value
+is, so grouped aggregation charges and spills it as it does a built-in's. Like `min`/`max`'s
+running value, the state of a resident (non-spilling) accumulator is not charged. `DISTINCT` needs equatable argument types (`42883`, as for a built-in). As a
+window aggregate it is recomputed from the frame's start whenever the start moves, as `min`/`max`
+are (it has no inverse transition), each folded row charging `window_frame_step` as well as its
+declared cost. A statement with a host aggregate does not take the columnar aggregate lane
+(packed-leaf.md §11). The declared cost is charged before each step, with a guard; final charges
+nothing more. `EXPLAIN` renders the call as a built-in aggregate's.
+
+**Not persisted.** No index, `CHECK`, `DEFAULT` or generated column may contain an aggregate, so a
+host aggregate is never a persisted dependency; a view that calls one fails when used if the
+reopening environment lacks it (`42883`), as with a host function (views.md §6.2).
+
+**Deferred:** `merge` (PostgreSQL's `COMBINEFUNC`) until a site combines partial states (a striped
+fold, a parallel plan); a moving-aggregate inverse (`MSFUNC`/`MINVFUNC`); non-strict transition
+functions; polymorphic argument types; multi-row runs at the aggregate-operand sites; host
+aggregates in the columnar aggregate lane; ordered-set and hypothetical-set host aggregates.
+
 ### 4.3 Host-defined core (scalar) types — reasonable; climb the §3 ladder, the host picks how high
 
 The hard case: the host supplies text/bin/compare/key directly; jed derives nothing. Host scalar

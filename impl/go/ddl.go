@@ -1132,7 +1132,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 				}
 				defaultVal = &dv
 			} else {
-				if err := rejectDefaultStructure(def.Default.Expr); err != nil {
+				if err := rejectDefaultStructure(def.Default.Expr, db.hostRegistry()); err != nil {
 					return outcome{}, err
 				}
 				ds := emptyScope(db)
@@ -1311,7 +1311,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		// Structural rejections first (a single pre-walk — a documented micro-order
 		// divergence from PG, which interleaves them with name/type resolution): subquery
 		// 0A000, aggregate 42803, bind parameter 42P02 (constraints.md §4.1).
-		if err := rejectCheckStructure(def.Expr); err != nil {
+		if err := rejectCheckStructure(def.Expr, db.hostRegistry()); err != nil {
 			return outcome{}, err
 		}
 		s := singleScope(db, table)
@@ -3855,7 +3855,7 @@ func (db *engine) buildDomainDefault(ty dataType, name string, def *defaultDef) 
 				return nil, assignmentHint(err)
 			}
 		}
-		if err := rejectDefaultStructure(def.Expr); err != nil {
+		if err := rejectDefaultStructure(def.Expr, db.hostRegistry()); err != nil {
 			return nil, err
 		}
 		ds := emptyScope(db)
@@ -3890,7 +3890,7 @@ func (db *engine) hostConstDefault(ty dataType, name string, def *defaultDef) (*
 }
 
 func (db *engine) buildContainerDefault(ty dataType, colName string, def *defaultDef) (*defaultExprDef, error) {
-	if err := rejectDefaultStructure(def.Expr); err != nil {
+	if err := rejectDefaultStructure(def.Expr, db.hostRegistry()); err != nil {
 		return nil, err
 	}
 	if _, err := resolveContainerDefault(emptyScope(db), ty, colName, def.Expr, &aggCtx{collecting: false}, &paramTypes{}); err != nil {
@@ -3929,7 +3929,7 @@ func (db *engine) buildAlterDefault(col catColumn, def *defaultDef) (*Value, *de
 		}
 		return &v, nil, nil
 	}
-	if err := rejectDefaultStructure(def.Expr); err != nil {
+	if err := rejectDefaultStructure(def.Expr, db.hostRegistry()); err != nil {
 		return nil, nil, err
 	}
 	ds := emptyScope(db)

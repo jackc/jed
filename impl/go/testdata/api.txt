@@ -392,10 +392,12 @@ func MapRows[T any](*Rows, func(*Rows) (T, error)) iter.Seq2[T, error]
 func NewAdvancingClock(int64, int64) *AdvancingClock
 func NewEnvironment() *Environment
 func NewEnvironmentBuilder() *EnvironmentBuilder
+func NewHostAggregate(string, []string, string, string, HostAggregateStep) *HostAggregate
 func NewHostBatchFunction(string, []string, string, HostBatchKernel) *HostFunction
 func NewHostBytesType(string, string, int, HostTypeInput, HostTypeOutput) *HostType
 func NewHostFunction(string, []string, string, HostKernel) *HostFunction
 func NewHostIntType(string, string, HostIntClass, HostIntInput, HostIntOutput) *HostType
+func NewHostLaneAggregate(string, []string, string, string, HostAggregateLaneStep) *HostAggregate
 func NewHostLaneFunction(string, []string, string, HostLaneKernel) *HostFunction
 func NewHostType(string, string, HostTypeInput, HostTypeOutput) *HostType
 func NewManualClock(int64) *ManualClock
@@ -471,6 +473,7 @@ method (*Environment) ToBuilder() *EnvironmentBuilder
 method (*EnvironmentBuilder) Build() *Environment
 method (*EnvironmentBuilder) LoadTimeZoneData([]byte) error
 method (*EnvironmentBuilder) LoadUnicodeData([]byte) error
+method (*EnvironmentBuilder) RegisterAggregate(*HostAggregate) error
 method (*EnvironmentBuilder) RegisterCast(string, string, string, CastContext) error
 method (*EnvironmentBuilder) RegisterFunction(*HostFunction) error
 method (*EnvironmentBuilder) RegisterGistOpclass(string, *HostGistOpclass) error
@@ -478,6 +481,11 @@ method (*EnvironmentBuilder) RegisterOperator(string, string, string, string) er
 method (*EnvironmentBuilder) RegisterType(*HostType) error
 method (*EnvironmentBuilder) SetClockSource(ClockSource)
 method (*EnvironmentBuilder) SetRandomSource(RandomSource)
+method (*HostAggregate) OrderDependent() *HostAggregate
+method (*HostAggregate) WithComponentID(string) *HostAggregate
+method (*HostAggregate) WithCost(int64) *HostAggregate
+method (*HostAggregate) WithFinal(HostAggregateFinal) *HostAggregate
+method (*HostAggregate) WithInitial(Value) *HostAggregate
 method (*HostFunction) WithComponentID(string) *HostFunction
 method (*HostFunction) WithCost(int64) *HostFunction
 method (*HostFunction) WithCrossCore(bool) *HostFunction
@@ -635,6 +643,10 @@ type DeserializeOptions struct
 type EngineError struct
 type Environment struct
 type EnvironmentBuilder struct
+type HostAggregate struct
+type HostAggregateFinal func(Value) (Value, error)
+type HostAggregateLaneStep func(Value, []Lane) (Value, error)
+type HostAggregateStep func(Value, []Value) (Value, error)
 type HostBatchKernel func([][]Value, []Value) ([]Value, error)
 type HostFunction struct
 type HostGistOpclass struct
