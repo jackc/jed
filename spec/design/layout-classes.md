@@ -849,7 +849,11 @@ classes follow as 7c, a separate change, so each is measured alone.
    `number` and `bigint`. The type-level machinery (resolved type, catalog binding, class tests) is
    the host path; a value never becomes a host value and is never boxed per row. A test that reads
    a preloaded type's identity reads the entry's own type, never its class's carrier (`date` and
-   `i32` share `int32`; `i64`, `time`, `timestamp` and `timestamptz` share `int64`).
+   `i32` share `int32`; `i64`, `time`, `timestamp` and `timestamptz` share `int64`). The integers'
+   entries are therefore type-level only, the one exception to item 1 of §13.2: they answer the
+   registry's name, class, category and persistence questions, and no engine path calls their input
+   or output, which stay the intrinsic integer casts. No observable changes; what the step buys is that
+   every built-in name is a registry entry, ready for the type directory of step 8.
 7. **Benchmarks.** Integers are on nearly every lane, so the gate is the whole built-in suite,
    not a set of new lanes.
 

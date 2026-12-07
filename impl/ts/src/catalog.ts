@@ -18,7 +18,7 @@ import {
   type HostSig,
   type HostTypeEntry,
   placeholderEntry,
-  preloadedOfScalar,
+  bodyPreloadedOfScalar,
 } from "./host_type.ts";
 
 // Column is a column definition: name, declared type, nullability, primary-key flag, default.
@@ -657,13 +657,15 @@ export type ColType =
 // (host-types.md §8) — i16/i32/i64, uuid for bytes(n) (its width read from the entry wherever a width
 // is taken, hostBytesWidth), bytea for varbytes — with the entry the codec wraps decoded values in.
 export function hostColType(e: HostTypeEntry): ColType {
+  // An inline preloaded type (an integer) stores as its own scalar (layout-classes.md §13.7).
+  if (e.inline) return { kind: "scalar", scalar: e.scalar!, fixedDec: undefined };
   return { kind: "scalar", scalar: e.carrier, fixedDec: undefined, host: e };
 }
 
-// scalarColType is a built-in scalar's storage type; the scalar a preloaded type's catalog family
-// names ("uuid") is that type's host storage type (host-types.md §2.2).
+// scalarColType is a built-in scalar's storage type; the scalar a body-held preloaded type's catalog
+// family names ("uuid", "bytea") is that type's host storage type (host-types.md §2.2).
 export function scalarColType(s: ScalarType): ColType {
-  const p = preloadedOfScalar(s);
+  const p = bodyPreloadedOfScalar(s);
   if (p !== null) return hostColType(p);
   return { kind: "scalar", scalar: s, fixedDec: undefined };
 }

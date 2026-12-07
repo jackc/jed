@@ -1220,3 +1220,117 @@ fn bytea_is_a_preloaded_type() {
         );
     }
 }
+
+/// i16, i32 and i64 are the preloaded types of classes int16, int32 and int64 (layout-classes.md
+/// §13.7 7b): their names (aliases included) are built-in names, their values stay inline and are
+/// never host values, a host function over one resolves, and a host integer-class type stays an
+/// island beside them. The entries themselves are src/host_type.rs `integers_are_preloaded_entries`.
+/// Mirrors impl/go TestIntegersArePreloadedTypes.
+#[test]
+fn integers_are_preloaded_types() {
+    let b = Environment::builder();
+    for name in [
+        "i16", "i32", "i64", "int", "integer", "bigint", "smallint", "int2", "int4", "int8",
+    ] {
+        assert_eq!(
+            state_of(b.clone().register_type(num_type(name, HostIntClass::Int64))),
+            "42710",
+            "register_type({name})"
+        );
+    }
+    let mut b = b
+        .register_type(num_type("n64", HostIntClass::Int64))
+        .unwrap();
+    for f in [
+        HostFunction::new(
+            "i64_twice",
+            vec!["bigint"],
+            "i64",
+            Box::new(|a: &[Value]| match a[0] {
+                Value::Int(n) => Ok(Value::Int(2 * n)),
+                ref v => panic!("i64_twice({v:?})"),
+            }),
+        ),
+        HostFunction::new(
+            "i32_to_i64",
+            vec!["i32"],
+            "i64",
+            Box::new(|a: &[Value]| Ok(a[0].clone())),
+        ),
+    ] {
+        b = b.register_function(f).unwrap();
+    }
+    // A cast between two integers is between two built-in types.
+    assert_eq!(
+        state_of(
+            b.clone()
+                .register_cast("i32", "i64", "i32_to_i64", CastContext::Explicit)
+        ),
+        "0A000",
+        "register_cast(i32, i64)"
+    );
+    let db = Database::create_memory(MemoryOptions {
+        environment: b.build(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        run(
+            &db,
+            "CREATE TABLE t (id i32 PRIMARY KEY, i i64, n n64, d date)"
+        ),
+        ""
+    );
+    assert_eq!(
+        run(&db, "INSERT INTO t VALUES (1, 41, '7', '2026-12-07')"),
+        ""
+    );
+    let one = |sql: &str| -> Value {
+        let mut s = db.session(SessionOptions::default());
+        match s.query_outcome(sql, &[]) {
+            Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    for sql in [
+        "SELECT i64_twice(21)",
+        "SELECT i64_twice(i - 20) FROM t",
+        "SELECT i64_twice(id + 20) FROM t",
+    ] {
+        let v = one(sql);
+        assert_eq!(v, Value::Int(42), "{sql}");
+        assert_eq!(v.host_type_name(), None, "{sql}");
+        assert_eq!(v.host_body(), None, "{sql}");
+    }
+    let v = one("SELECT i FROM t");
+    assert_eq!(v, Value::Int(41));
+    assert_eq!(v.host_type_name(), None);
+    // An int64-class host type is not i64 (layout-classes.md §13.7 item 5).
+    for sql in [
+        "SELECT n = i FROM t",
+        "SELECT i = n FROM t",
+        "UPDATE t SET i = n",
+        "UPDATE t SET n = i",
+    ] {
+        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+    }
+    // date, which shares int32 with i32, is still date (never its class's carrier).
+    assert!(matches!(one("SELECT d FROM t"), Value::Date(_)));
+    assert_eq!(one("SELECT n FROM t").host_type_name(), Some("n64"));
+    // DDL over the names answers as over any built-in type name (here bool).
+    for ddl in [
+        "DROP TYPE {}",
+        "ALTER TYPE {} ADD VALUE 'x'",
+        "ALTER TYPE {} RENAME TO z",
+        "CREATE TYPE {} AS ENUM ('a')",
+    ] {
+        let want = exec_state(&db, &ddl.replace("{}", "bool"), &[]);
+        for name in ["i16", "i64", "bigint"] {
+            let got = exec_state(&db, &ddl.replace("{}", name), &[]);
+            assert_eq!(
+                got, want,
+                "{ddl}: {name} answers {got:?}, bool answers {want:?}"
+            );
+        }
+    }
+}

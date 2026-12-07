@@ -18,6 +18,9 @@ import {
   placeholderEntry,
   UUID_HOST,
   BYTEA_HOST,
+  I16_HOST,
+  I32_HOST,
+  I64_HOST,
 } from "./host_type.ts";
 
 export type ScalarType =
@@ -531,7 +534,12 @@ export function roundToWidth(ty: ScalarType, v: number): number {
 // boring/explicit style (CLAUDE.md §10) — never methods on the union. As of slice S1 no composite
 // can yet be created; scalar-only paths call typeScalar(t).
 export type Type =
-  | { kind: "scalar"; scalar: ScalarType }
+  // A built-in scalar. `entry` is the preloaded registry entry an integer is bound to (i16, i32,
+  // i64 — layout-classes.md §13.7 7b): the type-level binding (the registry's names, the class,
+  // persistence by stable code), read only where a type's identity is asked. Every scalar reader
+  // reads `scalar`, the type's own scalar, so a preloaded type's identity is never its class's
+  // carrier. Its values stay inline; the type is never on the host-type path (kind "host").
+  | { kind: "scalar"; scalar: ScalarType; entry?: HostTypeEntry }
   | { kind: "composite"; name: string }
   | { kind: "array"; elem: Type }
   | { kind: "range"; elem: Type }
@@ -596,8 +604,24 @@ function byteaT(): Type {
   return byteaType;
 }
 
-// hostT builds a host Type from a registered (or placeholder) entry.
+// The catalog types of the preloaded integers (layout-classes.md §13.7 7b): a scalar Type bound to
+// its entry. Built on first use (the import cycle, as uuidT), then shared; never mutated.
+let intTypes: { i16: Type; i32: Type; i64: Type } | null = null;
+function intT(s: "i16" | "i32" | "i64"): Type {
+  if (intTypes === null) {
+    intTypes = {
+      i16: { kind: "scalar", scalar: "i16", entry: I16_HOST },
+      i32: { kind: "scalar", scalar: "i32", entry: I32_HOST },
+      i64: { kind: "scalar", scalar: "i64", entry: I64_HOST },
+    };
+  }
+  return intTypes[s];
+}
+
+// hostT builds a Type from a registered (or placeholder) entry: a host Type, or an inline preloaded
+// type's (an integer's) own scalar Type.
 export function hostT(e: HostTypeEntry): Type {
+  if (e.inline) return scalarT(e.scalar!);
   if (e === UUID_HOST) return uuidT();
   if (e === BYTEA_HOST) return byteaT();
   return {
@@ -642,8 +666,9 @@ export function typeHasHost(t: Type): boolean {
   return t.kind === "host" && !typePreloaded(t);
 }
 
-// typePreloaded reports a preloaded host type (uuid — host-types.md §2.2): a built-in type that runs
-// on the host-type path, persisted by its stable type code.
+// typePreloaded reports a preloaded type on the host-type path (uuid, bytea — host-types.md §2.2): a
+// built-in type whose values are host values, persisted by its stable type code. The preloaded
+// integers are scalar Types bound to their entries, never counted here.
 export function typePreloaded(t: Type): boolean {
   return t.kind === "host" && t.entry !== null && t.entry.preloaded();
 }
@@ -682,11 +707,21 @@ export function recordT(fields: RecordField[]): Type {
 
 // scalarT wraps a ScalarType as a Type.
 // The scalar a preloaded type's catalog family names ("uuid", "bytea") is that type (host-types.md
-// §2.2).
+// §2.2). An integer is bound to its preloaded entry and keeps its own scalar beside it
+// (layout-classes.md §13.7 7b): its values stay inline, so it is a scalar Type to every reader.
 export function scalarT(s: ScalarType): Type {
-  if (s === "uuid") return uuidT();
-  if (s === "bytea") return byteaT();
-  return { kind: "scalar", scalar: s };
+  switch (s) {
+    case "uuid":
+      return uuidT();
+    case "bytea":
+      return byteaT();
+    case "i16":
+    case "i32":
+    case "i64":
+      return intT(s);
+    default:
+      return { kind: "scalar", scalar: s };
+  }
 }
 
 // compositeT makes a by-name reference to a composite type in the database's type catalog. The

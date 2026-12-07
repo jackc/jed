@@ -211,9 +211,11 @@ export interface HostOperatorSpec {
 }
 
 // Preload is what makes an entry one of jed's preloaded types (host-types.md §2.2): its stable type
-// code (uuid = 8), the catalog family its intrinsic functions, operators and casts name, and the
-// family's scalar (the ScalarType the catalog and the type code name).
-export type Preload = { typeCode: number; family: string; scalar: ScalarType };
+// code (uuid = 8), the catalog family its intrinsic functions, operators and casts name, the
+// family's scalar (the ScalarType the catalog and the type code name), and whether its values keep
+// their built-in inline form (the integers, layout-classes.md §13.7 item 6) rather than being host
+// values (uuid, bytea).
+export type Preload = { typeCode: number; family: string; scalar: ScalarType; inline?: boolean };
 
 // HostTypeEntry is a registered host type, or a placeholder for a persisted identity the environment
 // does not provide (`unavailable` non-empty, no input/output). A placeholder carries the layout its
@@ -250,6 +252,11 @@ export class HostTypeEntry {
   readonly typeCode: number;
   readonly family: string;
   readonly scalar: ScalarType | null;
+  // inline marks a preloaded type whose values keep their built-in inline form (the integers,
+  // layout-classes.md §13.7 item 6): a value is never a host value, and the type's catalog binding
+  // is a scalar Type carrying this entry (types.ts scalarT), which every scalar reader reads as the
+  // scalar it is. The type is never on the host-type path (kind "host").
+  readonly inline: boolean;
   // How the type compares (host-types.md §2.3), as its descriptor's flags bits 0–4 record it, and a
   // registered custom-key type's key (null otherwise, and on a placeholder, which never compares).
   // customKey and comparable are the kind's two questions, answered once here.
@@ -303,6 +310,7 @@ export class HostTypeEntry {
     this.typeCode = preload?.typeCode ?? 0;
     this.family = preload?.family ?? "";
     this.scalar = preload?.scalar ?? null;
+    this.inline = preload?.inline === true;
     this.kind = layout.kind;
     this.key = key;
     this.customKey = layout.kind === HOST_KIND_CUSTOM_KEY;
@@ -352,7 +360,12 @@ export class HostTypeEntry {
       this.intInput,
       this.intOutput,
       this.preloaded()
-        ? { typeCode: this.typeCode, family: this.family, scalar: this.scalar! }
+        ? {
+            typeCode: this.typeCode,
+            family: this.family,
+            scalar: this.scalar!,
+            inline: this.inline,
+          }
         : null,
       this.key,
       this.category,
@@ -524,14 +537,76 @@ export const BYTEA_HOST: HostTypeEntry = new HostTypeEntry(
 // BYTEA_RT is bytea's resolved type: the preloaded host type.
 export const BYTEA_RT: ResolvedType = { kind: "host", t: BYTEA_HOST };
 
+// intInputHook is the integers' text input, parseIntLiteral (set by kernels.ts, which owns it and
+// imports this module).
+let intInputHook: ((text: string, ty: ScalarType) => bigint) | null = null;
+
+export function setIntInputHook(f: (text: string, ty: ScalarType) => bigint): void {
+  intInputHook = f;
+}
+
+// preloadedIntType builds a preloaded integer (layout-classes.md §13.7 7b): its class, category and
+// preferred flag from its scalars.toml row, int2in/int4in/int8in (parseIntLiteral: types.md §5's
+// 22P02 and 22003) and int2out/int4out/int8out (the decimal digits) as its input and output, its
+// values inline. Its entry is type-level only: the catalog binding, the registry's names,
+// persistence by stable code.
+function preloadedIntType(s: "i16" | "i32" | "i64", typeCode: number): HostTypeEntry {
+  const row = SCALAR_LAYOUTS.find((r) => r.id === s)!;
+  return new HostTypeEntry(
+    s,
+    "jed",
+    0,
+    null,
+    null,
+    null,
+    "",
+    { classCode: HOST_CLASS_CODE.get(row.class)!, width: row.param, gist: false, kind: 0 },
+    (text: string): bigint => intInputHook!(text, s),
+    (v: bigint): string => v.toString(),
+    { typeCode, family: "integer", scalar: s, inline: true },
+    null,
+    row.category,
+    row.preferred,
+  );
+}
+
+// I16_HOST, I32_HOST and I64_HOST are the preloaded integers (layout-classes.md §13.7 7b,
+// host-types.md §2.2), entered third to fifth after uuid and bytea, of classes int16, int32 and
+// int64, persisted as stable type codes 1, 2 and 3. Their values stay inline ({kind: "int"}), so no
+// value carries one, and their resolved type stays the intrinsic integer type.
+export const I16_HOST: HostTypeEntry = preloadedIntType("i16", 1);
+export const I32_HOST: HostTypeEntry = preloadedIntType("i32", 2);
+export const I64_HOST: HostTypeEntry = preloadedIntType("i64", 3);
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (UUID_HOST for
-// "uuid", BYTEA_HOST for "bytea"), or null.
+// "uuid", BYTEA_HOST for "bytea", the integers' for "i16"/"i32"/"i64"), or null.
 export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
+  switch (s) {
+    case "uuid":
+      return UUID_HOST;
+    case "bytea":
+      return BYTEA_HOST;
+    case "i16":
+      return I16_HOST;
+    case "i32":
+      return I32_HOST;
+    case "i64":
+      return I64_HOST;
+    default:
+      return null;
+  }
+}
+
+// bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
+// (uuid, bytea), or null: the scalar its family names runs on the host-type path. An inline preloaded
+// type (an integer) keeps its scalar on every value path.
+export function bodyPreloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   return s === "uuid" ? UUID_HOST : s === "bytea" ? BYTEA_HOST : null;
 }
 
-// preloadedNamed is the preloaded type named name (its canonical name; neither has an alias), or
-// null.
+// preloadedNamed is the body-held preloaded type named name (its canonical name; neither has an
+// alias), or null. The integers are named through scalarTypeFromName (their aliases included) and
+// answer as the built-in scalar there.
 export function preloadedNamed(name: string): HostTypeEntry | null {
   return name === "uuid" ? UUID_HOST : name === "bytea" ? BYTEA_HOST : null;
 }
@@ -898,6 +973,11 @@ function hostInputErr(e: HostTypeEntry, text: string, err: unknown): unknown {
 // EngineError passes through; any other error is 22P02. The result is checked against the class.
 export function parseHost(e: HostTypeEntry, text: string): HostValue {
   if (e.unavailable !== "") throw e.unavailableErr();
+  if (e.inline) {
+    throw new Error(
+      `BUG: the preloaded ${e.name} type's value is inline, never a host value (layout-classes.md §13.7)`,
+    );
+  }
   if (e.isInt) {
     if (e.intInput === null) throw e.unavailableErr();
     let n: bigint;
@@ -919,6 +999,16 @@ export function parseHost(e: HostTypeEntry, text: string): HostValue {
   }
   e.checkBytes(body.length);
   return hostValueOf(e, body);
+}
+
+// parseTypeInput runs a type entry's input over text: a host-path type's (parseHost), or an inline
+// preloaded integer's int2in/int4in/int8in, whose value is the inline integer (layout-classes.md
+// §13.7 item 6), with its 22P02 and 22003 texts.
+export function parseTypeInput(e: HostTypeEntry, text: string): Value {
+  if (!e.inline) return parseHost(e, text);
+  const n = e.intInput!(text);
+  e.checkInt(n);
+  return { kind: "int", int: n };
 }
 
 // ---- persisted descriptors -------------------------------------------------------------------

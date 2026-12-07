@@ -30,9 +30,18 @@ import {
   openDatabase,
   type Value,
 } from "../src/lib.ts";
-import { Engine, execute } from "../src/tooling.ts";
-import { toImage } from "../src/format.ts";
-import { validHostDescriptor } from "../src/host_type.ts";
+import { Engine, execute, loadEngine } from "../src/tooling.ts";
+import { toImage, typeCodeForScalar } from "../src/format.ts";
+import {
+  I16_HOST,
+  I32_HOST,
+  I64_HOST,
+  parseTypeInput,
+  preloadedOfScalar,
+  validHostDescriptor,
+} from "../src/host_type.ts";
+import { colTypeHost, hostColType, scalarColType } from "../src/catalog.ts";
+import { hostT, scalarT, scalarTypeFromName, typeScalar } from "../src/types.ts";
 import { boolValue, intValue, render, textValue } from "../src/value.ts";
 import { specPath } from "./tomlmini.ts";
 import { bytesEqual } from "./util.ts";
@@ -343,6 +352,167 @@ test("bytea is a preloaded type", () => {
     assert.equal(run(db, "SELECT b FROM aux.t"), "\\xab");
   } finally {
     db.close();
+  }
+});
+
+// i16, i32 and i64 are the preloaded types of classes int16, int32 and int64 (layout-classes.md
+// §13.7 7b): their names (aliases included) are built-in names, their values stay inline and are
+// never host values, a host function over one resolves, and a host integer-class type stays an
+// island beside them. Mirrors Go's TestIntegersArePreloadedTypes.
+test("the integers are preloaded types", () => {
+  for (const [e, st, code, cls, lookup] of [
+    [I16_HOST, "i16", 1, "int16", "smallint"],
+    [I32_HOST, "i32", 2, "int32", "integer"],
+    [I64_HOST, "i64", 3, "int64", "bigint"],
+  ] as const) {
+    assert.ok(
+      e.preloaded() && e.inline && e.scalar === st && e.typeCode === code && e.cls === cls,
+      `${st}: entry`,
+    );
+    assert.equal(e.typeCode, typeCodeForScalar(st), `${st}: stable code`);
+    assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
+    assert.equal(e.category, "N", `${st}: category`);
+    assert.equal(e.preferred, false, `${st}: preferred`);
+    // The catalog binding names the entry; every scalar reader reads the entry's own scalar.
+    const dt = scalarT(st);
+    assert.ok(dt.kind === "scalar" && dt.scalar === st && dt.entry === e, `${st}: Type`);
+    assert.equal(typeScalar(dt), st);
+    assert.equal(hostT(e), dt, `${st}: hostT`);
+    assert.deepStrictEqual(hostColType(e), scalarColType(st), `${st}: hostColType`);
+    assert.equal(colTypeHost(hostColType(e)), null, `${st}: stored inline`);
+    // The input is int2in/int4in/int8in, with its 22P02 and 22003; the value is inline.
+    assert.deepStrictEqual(parseTypeInput(e, " -12 "), intValue(-12n), `${st}: input`);
+    assert.equal(
+      stateOf(() => parseTypeInput(e, "x")),
+      "22P02",
+      `${st}: input x`,
+    );
+    assert.equal(
+      stateOf(() => parseTypeInput(e, "99999999999999999999")),
+      "22003",
+      `${st}: input overflow`,
+    );
+    assert.equal(e.intOutput!(-12n), "-12", `${st}: output`);
+    // The SQL names, aliases included, find the built-in scalar the entry is bound to.
+    assert.equal(scalarTypeFromName(lookup), st, `${st}: ${lookup}`);
+  }
+  const decimalIn = (s: string): bigint => BigInt(s);
+  const decimalOut = (v: bigint): string => v.toString();
+  const b: EnvironmentBuilder = Environment.builder();
+  for (const name of [
+    "i16",
+    "i32",
+    "i64",
+    "int",
+    "integer",
+    "bigint",
+    "smallint",
+    "int2",
+    "int4",
+    "int8",
+  ]) {
+    assert.equal(
+      stateOf(() =>
+        b.registerType({
+          name,
+          componentId: `test/${name}`,
+          class: "int64",
+          input: decimalIn,
+          output: decimalOut,
+        }),
+      ),
+      "42710",
+      `registerType(${name})`,
+    );
+  }
+  b.registerType({
+    name: "n64",
+    componentId: "test/n64",
+    class: "int64",
+    input: decimalIn,
+    output: decimalOut,
+  });
+  b.registerFunction({
+    name: "i64_twice",
+    argTypes: ["bigint"],
+    result: "i64",
+    kernel: (a) => {
+      // The kernel sees the inline integer.
+      const v = a[0]!;
+      if (v.kind !== "int") throw new Error("an inline integer argument");
+      return intValue(2n * v.int);
+    },
+  });
+  b.registerFunction({
+    name: "i32_to_i64",
+    argTypes: ["i32"],
+    result: "i64",
+    kernel: (a) => a[0]!,
+  });
+  // A cast between two integers is between two built-in types.
+  assert.equal(
+    stateOf(() =>
+      b.registerCast({ source: "i32", target: "i64", function: "i32_to_i64", context: "explicit" }),
+    ),
+    "0A000",
+    "registerCast(i32, i64)",
+  );
+  const env = b.build();
+  const db = createMemoryDatabase({ environment: env });
+  try {
+    db.execute("CREATE TABLE t (id i32 PRIMARY KEY, i i64, n n64, d date)");
+    db.execute("INSERT INTO t VALUES (1, 41, '7', '2026-12-07')");
+    const one = (sql: string): Value => [...db.query(sql)][0]![0]!;
+    for (const q of [
+      "SELECT i64_twice(21)",
+      "SELECT i64_twice(i - 20) FROM t",
+      "SELECT i64_twice(id + 20) FROM t",
+    ]) {
+      assert.deepStrictEqual(one(q), intValue(42n), q);
+    }
+    assert.deepStrictEqual(one("SELECT i FROM t"), intValue(41n), "SELECT i");
+    // An int64-class host type is not i64 (layout-classes.md §13.7 item 5).
+    for (const sql of [
+      "SELECT n = i FROM t",
+      "SELECT i = n FROM t",
+      "UPDATE t SET i = n",
+      "UPDATE t SET n = i",
+    ]) {
+      assert.match(run(db, sql), /^ERROR 42804:/, sql);
+    }
+    // DDL over the names answers as over any built-in type name (here bool).
+    for (const ddl of [
+      "DROP TYPE %s",
+      "ALTER TYPE %s ADD VALUE 'x'",
+      "ALTER TYPE %s RENAME TO z",
+      "CREATE TYPE %s AS ENUM ('a')",
+    ]) {
+      const want = stateOf(() => db.execute(ddl.replace("%s", "bool")));
+      for (const name of ["i16", "i64", "bigint"]) {
+        assert.equal(
+          stateOf(() => db.execute(ddl.replace("%s", name))),
+          want,
+          `${ddl} ${name}`,
+        );
+      }
+    }
+  } finally {
+    db.close();
+  }
+  // The column types: an integer column is bound to its preloaded entry, and date, which shares
+  // int32 with i32, still reports date (never its class's carrier) — after DDL and after a reopen.
+  const eng = new Engine(env);
+  execute(eng, "CREATE TABLE t (id i32 PRIMARY KEY, i i64, n n64, d date, s smallint[])");
+  const reloaded = loadEngine(toImage(eng, 4096, 1n), env);
+  for (const table of [eng.table("t")!, reloaded.table("t")!]) {
+    const [id, i, n, d, s] = table.columns.map((c) => c.type);
+    assert.equal(id, scalarT("i32"));
+    assert.equal(i, scalarT("i64"));
+    assert.ok(id!.kind === "scalar" && id!.entry === I32_HOST);
+    assert.ok(i!.kind === "scalar" && i!.entry === I64_HOST);
+    assert.ok(n!.kind === "host" && n!.name === "n64", "column n is the host type n64");
+    assert.ok(d!.kind === "scalar" && d!.scalar === "date" && d!.entry === undefined, "date");
+    assert.ok(s!.kind === "array" && s!.elem === scalarT("i16"), "smallint[]");
   }
 });
 

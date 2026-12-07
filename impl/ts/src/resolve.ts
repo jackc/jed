@@ -124,7 +124,7 @@ import {
   type HostTypeEntry,
   parseHost,
   rtIsBytea,
-  preloadedOfScalar,
+  bodyPreloadedOfScalar,
   UUID_HOST,
 } from "./host_type.ts";
 import { starHiddenCount } from "./search_cycle.ts";
@@ -1838,7 +1838,7 @@ function resolveLiteralExpr(
       // uuid families) reads it by the type's input (host-types.md §2.2) — byteain's hex or escape
       // form, uuid_in's PG-flexible form, 22P02 on malformed; a TIMESTAMP/TIMESTAMPTZ context parses
       // the datetime (22007/22008 — spec/design/timestamp.md). Any other context keeps it text.
-      const preloaded = ctx === null ? null : preloadedOfScalar(ctx);
+      const preloaded = ctx === null ? null : bodyPreloadedOfScalar(ctx);
       if (preloaded !== null) {
         return {
           node: {

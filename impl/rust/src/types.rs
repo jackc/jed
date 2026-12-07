@@ -628,12 +628,23 @@ impl Type {
 
     /// The `Type` of scalar `s`: the scalar, except that the scalars the `uuid` and `bytea` catalog
     /// families name are the preloaded `uuid` and `bytea` types (host-types.md §2.2,
-    /// layout-classes.md §13.7).
+    /// layout-classes.md §13.7). A preloaded integer's catalog type is its scalar, which names its
+    /// entry ([`crate::host_type::preloaded_of_scalar`]): its values stay inline, so it never runs on
+    /// the host path (§13.7 7b).
     pub(crate) fn of_scalar(s: ScalarType) -> Type {
         match s {
             ScalarType::Uuid => Type::uuid(),
             ScalarType::Bytea => Type::bytea(),
             s => Type::Scalar(s),
+        }
+    }
+
+    /// The catalog type of host type entry `e`: the host path, except that a preloaded integer's
+    /// catalog type is its own scalar, bound to the entry (layout-classes.md §13.7 7b).
+    pub(crate) fn of_entry(e: &crate::host_type::HostEntry) -> Type {
+        match e.inline_scalar() {
+            Some(s) => Type::Scalar(s),
+            None => Type::Host(crate::host_type::HostTypeRef::of_entry(e)),
         }
     }
 

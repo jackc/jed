@@ -49,7 +49,15 @@ import {
   typeCanonicalName,
   typeHostEntry,
 } from "./types.ts";
-import { BYTEA_HOST, BYTEA_RT, parseHost, rtIsBytea, UUID_HOST, UUID_RT } from "./host_type.ts";
+import {
+  BYTEA_HOST,
+  BYTEA_RT,
+  parseHost,
+  rtIsBytea,
+  setIntInputHook,
+  UUID_HOST,
+  UUID_RT,
+} from "./host_type.ts";
 import { hostAssignCast, hostAssignToScalar, hostLiteralConst } from "./host_resolve.ts";
 import { radixDigitValue } from "./lexer.ts";
 import { hasEquality } from "./layout.ts";
@@ -1211,6 +1219,9 @@ export function parseIntLiteral(s: string, ty: ScalarType): bigint {
   if (mag > limit - 1n) throw overflow(ty);
   return mag;
 }
+
+// The preloaded integers' input is parseIntLiteral (layout-classes.md §13.7 7b).
+setIntInputHook(parseIntLiteral);
 
 // parseDecimalLiteral parses a string's content as a decimal — the text→decimal coercion for
 // NUMERIC '1.5' / CAST('1.5' AS numeric) and every other decimal input (grammar.md §36).

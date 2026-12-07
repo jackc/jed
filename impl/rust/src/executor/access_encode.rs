@@ -5647,7 +5647,7 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
             Type::Array(Box::new(et))
         }
         // A host value keys by its body as a bytea (host-types.md §8).
-        ResolvedType::Host(h) => Type::Host(crate::host_type::HostTypeRef::of_entry(h)),
+        ResolvedType::Host(h) => Type::of_entry(h),
         // An enum keys by its label's sort key (encoding.md §2.17).
         ResolvedType::Enum(e) => Type::Enum(crate::types::EnumRef {
             name: e.name.clone(),

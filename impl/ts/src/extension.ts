@@ -50,7 +50,7 @@ import {
   checkHostForm,
   hostLayoutName,
   placeholderEntry,
-  preloadedOfScalar,
+  bodyPreloadedOfScalar,
   retagHost,
   sameSig,
   sigIsHost,
@@ -630,8 +630,8 @@ export class HostFunctions {
   storesNonHostInto(e: HostTypeEntry): boolean {
     for (const c of this.casts) {
       if (c.context === "explicit") continue;
-      const nonHostSource = !sigIsHost(c.source) && preloadedOfScalar(c.source) === null;
-      const target = sigIsHost(c.target) ? c.target : preloadedOfScalar(c.target);
+      const nonHostSource = !sigIsHost(c.source) && bodyPreloadedOfScalar(c.source) === null;
+      const target = sigIsHost(c.target) ? c.target : bodyPreloadedOfScalar(c.target);
       if (nonHostSource && target !== null && target.name === e.name) return true;
     }
     return false;

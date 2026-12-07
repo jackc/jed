@@ -502,12 +502,29 @@ impl HostTypeEntry {
     }
 
     /// The scalar a preloaded type's catalog family names (uuid: `ScalarType::Uuid`, bytea:
-    /// `ScalarType::Bytea`), the context a sibling literal adapts to as to a built-in type
-    /// (host-types.md §2.2); `None` for a host-registered type.
+    /// `ScalarType::Bytea`, the integers their own), the context a sibling literal adapts to as to a
+    /// built-in type (host-types.md §2.2); `None` for a host-registered type.
     pub(crate) fn family_scalar(&self) -> Option<ScalarType> {
         match self.type_code {
             UUID_TYPE_CODE => Some(ScalarType::Uuid),
             BYTEA_TYPE_CODE => Some(ScalarType::Bytea),
+            code => self.inline_scalar_of(code),
+        }
+    }
+
+    /// The scalar of a preloaded type whose values keep their built-in inline form and whose catalog
+    /// type is that scalar (the integers, layout-classes.md §13.7 7b): its values are never host
+    /// values and it never runs on the host path. `None` for every other entry, `uuid` and `bytea`
+    /// included (their catalog type is the host path, their inline value forms notwithstanding).
+    pub(crate) fn inline_scalar(&self) -> Option<ScalarType> {
+        self.inline_scalar_of(self.type_code)
+    }
+
+    fn inline_scalar_of(&self, code: u8) -> Option<ScalarType> {
+        match code {
+            I16_TYPE_CODE => Some(ScalarType::Int16),
+            I32_TYPE_CODE => Some(ScalarType::Int32),
+            I64_TYPE_CODE => Some(ScalarType::Int64),
             _ => None,
         }
     }
@@ -846,8 +863,83 @@ pub(crate) fn byteain(text: &str) -> Result<Vec<u8>> {
     crate::executor::decode_bytea_literal(text)
 }
 
-/// The preloaded type named `name` (the canonical name; neither `uuid` nor `bytea` has an alias),
-/// if any.
+/// The stable type codes of `i16`, `i32` and `i64` (format.md), the codes their preloaded entries
+/// persist by (layout-classes.md §13.7 7b): never a code-25 descriptor.
+pub(crate) const I16_TYPE_CODE: u8 = 1;
+pub(crate) const I32_TYPE_CODE: u8 = 2;
+pub(crate) const I64_TYPE_CODE: u8 = 3;
+
+/// The preloaded integers (layout-classes.md §13.7 7b, host-types.md §2.2): classes `int16`,
+/// `int32` and `int64` from their scalars.toml rows, `int2in`/`int4in`/`int8in` (the integer text
+/// input, types.md §5's `22P02` and `22003`) and `int2out`/`int4out`/`int8out` (the decimal digits)
+/// as their input and output, entered third to fifth after `bytea`. Their values stay inline
+/// (`Value::Int`) and their catalog type stays `Type::Scalar` of their width, which names its entry
+/// through [`preloaded_of_scalar`]: the entries are type-level only (the registry's names, the
+/// signature type, persistence by stable code, availability).
+pub(crate) fn i16_entry() -> &'static HostEntry {
+    static I16: OnceLock<HostEntry> = OnceLock::new();
+    I16.get_or_init(|| preloaded_int_entry(ScalarType::Int16, I16_TYPE_CODE))
+}
+
+/// The preloaded `i32` ([`i16_entry`]).
+pub(crate) fn i32_entry() -> &'static HostEntry {
+    static I32: OnceLock<HostEntry> = OnceLock::new();
+    I32.get_or_init(|| preloaded_int_entry(ScalarType::Int32, I32_TYPE_CODE))
+}
+
+/// The preloaded `i64` ([`i16_entry`]).
+pub(crate) fn i64_entry() -> &'static HostEntry {
+    static I64: OnceLock<HostEntry> = OnceLock::new();
+    I64.get_or_init(|| preloaded_int_entry(ScalarType::Int64, I64_TYPE_CODE))
+}
+
+/// A preloaded integer's entry from its scalar's layout row.
+fn preloaded_int_entry(s: ScalarType, type_code: u8) -> HostEntry {
+    let class = match s {
+        ScalarType::Int16 => LayoutClass::Int16,
+        ScalarType::Int32 => LayoutClass::Int32,
+        _ => LayoutClass::Int64,
+    };
+    HostEntry(Arc::new(HostTypeEntry {
+        name: s.canonical_name().to_string(),
+        component_id: "jed".to_string(),
+        version: 0,
+        layout: HostLayout::of_class(class, 0),
+        input: None,
+        output: None,
+        int_input: Some(Arc::new(move |text: &str| {
+            crate::executor::parse_int_literal(text, s)
+        })),
+        int_output: Some(Arc::new(|v: i64| v.to_string())),
+        gist: None,
+        key: None,
+        unavailable: None,
+        type_code,
+        category: s.layout().category,
+        preferred: s.layout().preferred,
+        typmod: None,
+        spill_id: OnceLock::new(),
+    }))
+}
+
+/// The preloaded type the catalog family of scalar `s` names (`uuid`, `bytea`, `i16`, `i32`,
+/// `i64` — host-types.md §2.2), or `None`. A body-held one (`uuid`, `bytea`) is the catalog type
+/// itself ([`crate::types::Type::of_scalar`]); an integer's catalog type is its scalar, bound to this
+/// entry.
+pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
+    match s {
+        ScalarType::Uuid => Some(uuid_entry()),
+        ScalarType::Bytea => Some(bytea_entry()),
+        ScalarType::Int16 => Some(i16_entry()),
+        ScalarType::Int32 => Some(i32_entry()),
+        ScalarType::Int64 => Some(i64_entry()),
+        _ => None,
+    }
+}
+
+/// The body-held preloaded type named `name` (the canonical name; neither `uuid` nor `bytea` has an
+/// alias), if any. The integers are named through [`ScalarType::from_name`] (their aliases
+/// included) and answer there as the built-in scalar each is bound to.
 pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
     match name {
         "uuid" => Some(uuid_entry()),
@@ -1028,7 +1120,8 @@ impl Eq for SigType {}
 
 impl SigType {
     /// The signature type of a type entry. A preloaded type is the built-in scalar its catalog
-    /// family names (`uuid`, `bytea`), as a host function declares it by name (host-types.md §2.2).
+    /// family names (`uuid`, `bytea`, the integers), as a host function declares it by name
+    /// (host-types.md §2.2), so a persisted signature writes the same bytes.
     pub(crate) fn of_entry(e: &HostTypeEntry) -> SigType {
         if let Some(s) = e.family_scalar() {
             return SigType::Scalar(s);
@@ -1470,6 +1563,11 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
         // The preloaded bytea: byteain straight to the inline value (layout-classes.md §13.7).
         return Ok(Value::Bytea(byteain(text)?));
     }
+    if let Some(s) = e.inline_scalar() {
+        // A preloaded integer: int2in/int4in/int8in straight to the inline value, never a host
+        // value (layout-classes.md §13.7 7b).
+        return Ok(Value::Int(crate::executor::parse_int_literal(text, s)?));
+    }
     if e.unavailable.is_some() {
         return Err(e.unavailable_err());
     }
@@ -1783,7 +1881,8 @@ impl HostTypeRegistry {
     /// a registered host type (`42704` otherwise).
     pub(crate) fn sig_type(&self, name: &str) -> Result<SigType> {
         if let Some(s) = ScalarType::from_name(name) {
-            return Ok(SigType::Scalar(s));
+            // A built-in name, or a preloaded type's (its aliases included): the type's signature.
+            return Ok(preloaded_of_scalar(s).map_or(SigType::Scalar(s), |e| SigType::of_entry(e)));
         }
         if let Some(e) = self.host_type(&name.to_lowercase()) {
             return Ok(SigType::of_entry(e));
@@ -1917,5 +2016,92 @@ pub(crate) fn opclass_is_default(gist: bool, ty: Option<&crate::types::Type>, na
             .and_then(|e| e.gist.as_ref())
             .is_some_and(|g| g.name == name),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Type;
+
+    /// i16, i32 and i64 are the preloaded types of classes int16, int32 and int64
+    /// (layout-classes.md §13.7 7b): their entries are type-level only, their catalog type is their
+    /// own scalar bound to the entry, their input is the integer text input with its 22P02 and 22003,
+    /// and their values stay inline. The SQL and host-API side is tests/host_types.rs
+    /// `integers_are_preloaded_types`. Mirrors impl/go TestIntegersArePreloadedTypes.
+    #[test]
+    fn integers_are_preloaded_entries() {
+        let registry = HostTypeRegistry::default();
+        for (e, s, code, class, alias) in [
+            (
+                i16_entry(),
+                ScalarType::Int16,
+                1,
+                LayoutClass::Int16,
+                "smallint",
+            ),
+            (
+                i32_entry(),
+                ScalarType::Int32,
+                2,
+                LayoutClass::Int32,
+                "integer",
+            ),
+            (
+                i64_entry(),
+                ScalarType::Int64,
+                3,
+                LayoutClass::Int64,
+                "bigint",
+            ),
+        ] {
+            let name = s.canonical_name();
+            assert!(e.preloaded() && e.unavailable.is_none(), "{name}");
+            assert_eq!(e.name, name);
+            assert_eq!(e.inline_scalar(), Some(s), "{name}");
+            assert_eq!(e.family_scalar(), Some(s), "{name}");
+            assert_eq!(e.type_code, code, "{name}");
+            assert_eq!(
+                e.type_code,
+                crate::format::type_code_for_scalar(s),
+                "{name}"
+            );
+            assert_eq!(e.class(), class, "{name}");
+            assert!(e.is_int() && !e.is_uuid() && !e.is_bytea(), "{name}");
+            assert!(
+                Arc::ptr_eq(&preloaded_of_scalar(s).unwrap().0, &e.0),
+                "{name}"
+            );
+            assert_eq!((e.category, e.preferred), (b'N', false), "{name}");
+            // The catalog type is the scalar, never the host path; the signature type is the scalar.
+            assert_eq!(Type::of_entry(e), Type::Scalar(s), "{name}");
+            assert_eq!(Type::of_scalar(s), Type::Scalar(s), "{name}");
+            assert!(!Type::of_scalar(s).is_host() && Type::of_scalar(s).is_integer());
+            assert_eq!(SigType::of_entry(e), SigType::Scalar(s), "{name}");
+            for n in [name, alias] {
+                assert_eq!(registry.sig_type(n).unwrap(), SigType::Scalar(s), "{n}");
+                assert!(builtin_type_name(n), "{n}");
+                assert!(registry.named(n).is_none(), "{n} is not on the host path");
+            }
+            // The input is int2in/int4in/int8in, with its 22P02 and 22003; the value is inline.
+            assert_eq!(parse_host(e, " -12 ").unwrap(), Value::Int(-12), "{name}");
+            assert_eq!(
+                parse_host(e, "x").unwrap_err().code(),
+                "22P02",
+                "{name} input x"
+            );
+            assert_eq!(
+                parse_host(e, "99999999999999999999").unwrap_err().code(),
+                "22003",
+                "{name} input overflow"
+            );
+            assert_eq!((e.int_output.as_ref().unwrap())(-12), "-12", "{name}");
+        }
+        // The width's range is the input's (int2in's 22003 at 32768).
+        assert_eq!(
+            parse_host(i16_entry(), "32768").unwrap_err().code(),
+            "22003"
+        );
+        assert_eq!(parse_host(i32_entry(), "32768").unwrap(), Value::Int(32768));
     }
 }
