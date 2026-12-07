@@ -516,7 +516,11 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		// execution).
 		t := colTypes[col]
 		builtinVarbytes := isScalar(t) && t.Host == nil && t.Scalar.isClass(layoutVarbytes) && t.Scalar.usesClassEquality()
-		if !builtinVarbytes && (t.Host == nil || t.Host.class() != layoutVarbytes || t.Host.customKey()) {
+		// A host column's stored bytes are a varbytes body only when its use stores in varbytes, and
+		// its comparison is metered as varbytes only when its type is of that class (layout-classes.md
+		// §13.7 7i items 3, 4): a class rule may make the two differ, and then there is no atom.
+		hostVarbytes := t.Host != nil && t.Scalar == scalarBytea && t.Host.class() == layoutVarbytes && !t.Host.customKey()
+		if !builtinVarbytes && !hostVarbytes {
 			return nil
 		}
 		k, charge, ok := constantOperand(other, env)
@@ -529,7 +533,7 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		// bpchar, whose equality is custom; not json, which has none).
 		case builtinVarbytes && k.kind == ValText && t.Scalar.IsText():
 			a.text, a.k, a.kWidth = true, []byte(k.str()), utf8.RuneCountInString(k.str())
-		case t.Host != nil && t.Host.class() == layoutVarbytes && !t.Host.customKey() && k.kind == ValHost && k.hostType() == t.Host:
+		case hostVarbytes && k.kind == ValHost && k.hostType() == t.Host:
 			// A host body (bytea's among them, the preloaded type) is stored as a bytea's and its
 			// equality is byte identity (packed-leaf.md Track A4): the atom compares the body with
 			// the constant's body.

@@ -381,6 +381,10 @@ func Deserialize([]byte, DeserializeOptions) (*Database, error)
 func Float32Value(float32) Value
 func Float64Value(float64) Value
 func HostBoolValue(string, bool) Value
+func HostClassBool() HostClass
+func HostClassOfBytes(int) HostClass
+func HostClassOfInt(HostIntClass) HostClass
+func HostClassVarbytes() HostClass
 func HostIntValue(string, int64) Value
 func HostValue(string, []byte) Value
 func IntValue(int64) Value
@@ -499,6 +503,7 @@ method (*HostType) NotComparable() *HostType
 method (*HostType) Preferred() *HostType
 method (*HostType) Value([]byte) Value
 method (*HostType) WithCategory(byte) *HostType
+method (*HostType) WithClassRule(HostClassRule) *HostType
 method (*HostType) WithIntTypmod(HostTypmodIn, HostTypmodOut, HostIntTypmodApply) *HostType
 method (*HostType) WithKey(HostTypeKey) *HostType
 method (*HostType) WithTypmod(HostTypmodIn, HostTypmodOut, HostTypmodApply) *HostType
@@ -607,6 +612,7 @@ method (Credential) String() string
 method (Decimal) Cmp(Decimal) int
 method (Decimal) IsZero() bool
 method (Decimal) String() string
+method (HostClass) String() string
 method (IntegrityReport) OK() bool
 method (Null[T]) JedValue() (Value, error)
 method (PrivilegeSet) Contains(Privilege) bool
@@ -654,6 +660,8 @@ type HostAggregateStep func(Value, []Value) (Value, error)
 type HostBatchKernel func([][]Value, []Value) ([]Value, error)
 type HostBoolInput func(string) (bool, error)
 type HostBoolOutput func(bool) string
+type HostClass struct
+type HostClassRule func(int32) HostClass
 type HostFunction struct
 type HostGistOpclass struct
 type HostGistOperator struct

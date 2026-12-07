@@ -39,6 +39,13 @@ func withHostTypmod(ty dataType, tm *int32) dataType {
 	ref := *ty.Host
 	v := *tm
 	ref.Typmod = &v
+	if ref.entry != nil && ref.entry.classRule != nil {
+		// The use stores in its typmod's class (layout-classes.md §13.7 7i item 3): the descriptor
+		// records it, and every byte rule reads it from the reference. hostTypmodIn checked the rule.
+		if code, width, ok := ref.entry.useClass(&v); ok {
+			ref.ClassCode, ref.Width = code, width
+		}
+	}
 	ty.Host = &ref
 	return ty
 }
@@ -74,6 +81,13 @@ func hostTypmodIn(e *hostTypeEntry, tm *typeMod) (*int32, error) {
 	}
 	if v < 0 {
 		return nil, newError(InvalidParameterValue, fmt.Sprintf("typmod_in for type %s returned a negative typmod", e.name))
+	}
+	if e.classRule != nil {
+		// The class rule runs where typmod_in does, and its result is checked there (layout-classes.md
+		// §13.7 7i item 2).
+		if err := e.checkClassRule(v); err != nil {
+			return nil, err
+		}
 	}
 	return &v, nil
 }
@@ -216,4 +230,89 @@ func storeHostTypmod(v Value, e *hostTypeEntry, tm *int32, iz *inputZone) (Value
 		iz.meter.Charge(costs.OperatorEval)
 	}
 	return e.applyTypmod(v, *tm, false)
+}
+
+// hostKeyUse is a key column's host use when a class rule makes the class it stores in differ from
+// its type's registered class (layout-classes.md §13.7 7i item 6). A probe value of the type — a
+// constant, a parameter, an outer or sibling row's column — is keyed into the use's class, and one
+// the class cannot hold matches nothing or moves its bound (probe). nil for every other key column,
+// whose probes key by the value's own class as before.
+type hostKeyUse struct {
+	// carrier is the use's class carrier: an integer, scalarUuid for bytes(width), or scalarBytea
+	// for varbytes.
+	carrier scalarType
+	width   int
+}
+
+// hostKeyUse is the key use of a bare host column of type t (nil unless its use's recorded class
+// differs from its bound type's registered class).
+func (t dataType) hostKeyUse() *hostKeyUse {
+	if !t.hostPath() || t.Comp != nil || t.Array != nil || t.Range != nil || t.Record != nil || t.Enum != nil {
+		return nil
+	}
+	h := t.Host
+	e := h.entry
+	if e == nil || e.unavailable != "" || (h.ClassCode == e.classCode && h.Width == e.width) {
+		return nil
+	}
+	return &hostKeyUse{carrier: hostClassCarrier(hostClassOfCode[h.ClassCode]), width: int(h.Width)}
+}
+
+// probe keys v, a non-NULL value of the column's type, as the source of a bound term `col op v`
+// (layout-classes.md §13.7 7i item 6). key is v's key in the use's class and inc the term's
+// inclusivity there; empty reports a term no value of the class satisfies, drop one every value of
+// the class satisfies (so it bounds nothing). A value the class holds keeps op's own inclusivity. For
+// an integer class, an equality outside the range, a lower bound above it and an upper bound below it
+// are empty; a lower bound below it and an upper bound above it drop. For bytes(n), an equality of
+// another length is empty, and a bound b of another length moves whatever its inclusivity: a lower
+// bound shorter than n to b ‖ 0x00… inclusive, a longer one to b[:n] exclusive; an upper bound
+// shorter than n to b ‖ 0x00… exclusive, a longer one to b[:n] inclusive. Each keeps exactly the rows
+// the value comparison keeps.
+func (h *hostKeyUse) probe(v Value, op binaryOp) (key []byte, inc, empty, drop bool) {
+	inc = op == opEq || op == opGe || op == opLe
+	lower := op == opGt || op == opGe
+	switch {
+	case h.carrier.IsInteger():
+		n := v.num
+		if h.carrier.InRange(n) {
+			return encodeInt(h.carrier, n), inc, false, false
+		}
+		above := n > 0
+		switch {
+		case op == opEq:
+			return nil, inc, true, false
+		case lower:
+			return nil, inc, above, !above
+		default:
+			return nil, inc, !above, above
+		}
+	case h.carrier == scalarUuid:
+		b := v.str()
+		switch m := len(b); {
+		case m == h.width:
+			return []byte(b), inc, false, false
+		case op == opEq:
+			return nil, inc, true, false
+		case m < h.width:
+			key = make([]byte, h.width)
+			copy(key, b)
+			return key, lower, false, false
+		default:
+			return []byte(b[:h.width]), !lower, false, false
+		}
+	}
+	// varbytes: every value fits, keyed as a varbytes body.
+	return encodeTerminated([]byte(v.str())), inc, false, false
+}
+
+// fits reports whether the use's class holds v, a non-NULL value of the column's type: the only
+// probe values an equality-only key (a GIN element, the scalar `=` GiST opclass) can match.
+func (h *hostKeyUse) fits(v Value) bool {
+	switch {
+	case h.carrier.IsInteger():
+		return h.carrier.InRange(v.num)
+	case h.carrier == scalarUuid:
+		return len(v.str()) == h.width
+	}
+	return true
 }

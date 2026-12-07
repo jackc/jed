@@ -3889,6 +3889,12 @@ func (db *engine) hostConstDefault(ty dataType, name string, def *defaultDef) (*
 	if err != nil {
 		return nil, true, assignmentHint(err)
 	}
+	if v.kind != ValNull && ty.Host.Typmod != nil && ty.Host.entry.classRule != nil {
+		// A use whose class follows its typmod (layout-classes.md §13.7 7i) need not hold the
+		// unapplied value its default converts to, so the default persists as expression text: it is
+		// still converted now, and applied, checked and stored per row.
+		return nil, false, nil
+	}
 	return &v, true, nil
 }
 

@@ -222,6 +222,32 @@ its inputs share, so `CREATE TABLE … AS` and a view keep it too. Each call cos
 The typmod is stored with each column that uses it. Reopening the database with the type registered
 without a typmod makes those columns unavailable (`XX002`).
 
+### Storage that follows the typmod
+
+A type with a typmod may also register a **class rule**: a function from the typmod to the layout
+class that a column, composite field, array element or domain declared with it stores in. A `tag` registered as `varbytes` with the rule
+`n → bytes(n)` stores `tag(3)` in a fixed 3-byte slot with a 3-byte key, and a `scaled` registered as
+`int64` with the rule `p → int16` for `p ≤ 4` stores `scaled(4)` in two bytes. A use without a
+typmod keeps the registered class.
+
+| | Go | Rust | TypeScript |
+|---|---|---|---|
+| class rule | `t.WithClassRule(func(typmod int32) jed.HostClass)` | `.with_class_rule(rule)` returning a `HostClass` | `typmod: { …, classOf: (typmod) => "bytes(3)" }` |
+| the class | `jed.HostClassOfInt(jed.HostInt16)`, `jed.HostClassOfBytes(3)`, `jed.HostClassVarbytes()` | `HostClass::Int16`, `HostClass::Bytes(3)`, `HostClass::Varbytes` | `"int16"`, `"bytes(3)"`, `"varbytes"` |
+
+The rule may name only classes with the registered class's value form: `int16`, `int32` or `int64`
+for an integer type, `bytes(n)` or `varbytes` for a bytes type. So a value is the same in every use,
+and comparing, joining, grouping and sorting values of two typmods works as for one. A rule that names
+another class is `22023` where the typmod is written. A rule needs a typmod, and the type cannot also
+have a custom key, be not comparable, or have its own GiST operator class (`22023` at registration).
+
+`typmod_apply`'s result must fit the use's class: `22003` for an integer out of its range, `22000`
+for bytes of another length. A query on an index of such a column with a value the column cannot
+hold, such as `tag(3)` compared with `'ab'::tag`, finds no equal rows and moves a range bound to the
+nearest value the column can hold, so the result is the same as without the index. A constant
+`DEFAULT` of such a column is stored as its expression. Reopening the database with a rule that names
+another class for a stored typmod makes those columns unavailable (`XX002`).
+
 <CodeTabs topic="host-type-typmods" />
 
 ## Reopening without the type

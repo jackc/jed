@@ -28,7 +28,12 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 72 # v72: a stored column of class bool (boolean, a bool-class host type) of two or more records is
+VERSION = 73 # v73: a host type descriptor at a use with a typmod (flags bit 5) records the class that use stores
+# in, which a type's class rule may make differ from the class of its uses without one — within one lane
+# value: an integer class for an integer type, varbytes or bytes(n) for a bytes type. Every byte rule of that
+# use follows the recorded class; no byte layout changes (../design/host-types.md §2.5, §8;
+# ../design/layout-classes.md §13.7 7i).
+# v72: a stored column of class bool (boolean, a bool-class host type) of two or more records is
 # region kind 7 — the null bitmap, then a value bitmap of ceil(N/8) bytes, MSB-first, set = true, a NULL's
 # bit and the padding bits zero — saving N − ceil(N/8) (format.md "Leaf node"; layout-classes.md §13.7 7e).
 # v71: a host type descriptor may name class 1 (bool): its values are a boolean's for every
@@ -731,11 +736,17 @@ end
 # int64 4, bytes 7), `width` the n of bytes(n), `gist` whether the type registers its own GiST opclass, `kind`
 # the descriptor's flags bits 0–4 (v69, host-types.md §2.3: 0x07 a custom key, 0x18 not comparable),
 # `typmod` a use's type modifier (v70, host-types.md §2.5: flags bit 5 and an i32), nil for none — a
-# property of the use, not of the type's identity.
-def htype(name, component, version = 0, cls: 0, width: nil, gist: false, kind: 0, typmod: nil)
+# property of the use, not of the type's identity. `rule` is a type's class rule (v73, host-types.md
+# §2.5): typmod → [cls, width], the class a use with that typmod records and stores in; `cls`/`width`
+# are then the class of a use without one. A use's hash (host_type_of) carries the use's class and no
+# rule.
+def htype(name, component, version = 0, cls: 0, width: nil, gist: false, kind: 0, typmod: nil, rule: nil)
   { name: name, component: component, version: version, cls: cls, width: width, gist: gist, kind: kind,
-    typmod: typmod }
+    typmod: typmod }.merge(rule ? { rule: rule } : {})
 end
+
+# The fields of a use's descriptor (htype's, without a rule).
+HTYPE_FIELDS = %i[name component version cls width gist kind typmod].freeze
 
 HOST_KIND_CUSTOM_KEY = 0x07
 HOST_KIND_NOT_COMPARABLE = 0x18
@@ -757,17 +768,34 @@ HOST_TYPES = { "inet" => htype("inet", "jed.example/inet", gist: true),
                "opaque" => htype("opaque", "jed.example/layouts", kind: HOST_KIND_NOT_COMPARABLE),
                "bounded" => htype("bounded", "jed.example/layouts"),
                "step64" => htype("step64", "jed.example/layouts", cls: 4),
-               "flag" => htype("flag", "jed.example/layouts", cls: HOST_CLASS_BOOL) }.freeze
+               "flag" => htype("flag", "jed.example/layouts", cls: HOST_CLASS_BOOL),
+               # v73 class rules (host-types.md §11.1): tag(n) stores as bytes(n), scaled(p) as int16 for
+               # p ≤ 4, int32 for p ≤ 9, int64 otherwise.
+               "tag" => htype("tag", "jed.example/layouts", rule: ->(n) { [HOST_CLASS_BYTES, n] }),
+               "scaled" => htype("scaled", "jed.example/layouts", cls: 4,
+                                                                  rule: lambda { |p|
+                                                                    [p <= 4 ? 2 : (p <= 9 ? 3 : 4), nil]
+                                                                  }) }.freeze
 
-# The host type a declared type string names, with its use's typmod (v70): `name` or `name(n)` for
-# a type of htypes whose typmod_in reads one modifier n as n (the layouts extension's bounded and
-# step64, host-types.md §11.1); nil for any other string.
+# The host type use a declared type string names, with its typmod (v70) and its class (v73): `name` or
+# `name(n)` for a type of htypes whose typmod_in reads one modifier n as n (the layouts extension's
+# bounded, step64, tag and scaled, host-types.md §11.1); nil for any other string. A use with a typmod
+# takes its type's class rule's class (a decoded type's: the class its uses with that typmod record).
 def host_type_of(type, htypes = HOST_TYPES)
   if type =~ /\A([a-z_][a-z0-9_]*)\((\d+)\)\z/
     h = htypes[Regexp.last_match(1)] or return nil
-    return h.merge(typmod: Regexp.last_match(2).to_i)
+    n = Regexp.last_match(2).to_i
+    use = h.slice(*HTYPE_FIELDS).merge(typmod: n)
+    if h[:rule]
+      cls, width = h[:rule].call(n)
+      use = use.merge(cls: cls, width: width)
+    elsif h[:uses]&.key?(n)
+      cls, width = h[:uses][n]
+      use = use.merge(cls: cls, width: width)
+    end
+    return use
   end
-  htypes[type]
+  htypes[type]&.slice(*HTYPE_FIELDS)
 end
 
 # A decoded host use's type string: the name, with `(typmod)` when the use carries one (v70).
@@ -865,15 +893,38 @@ def read_host_descriptor(buf, pos)
 end
 
 # The host types the decoder has met, keyed by name: every use of a name must carry one identity (a
-# use's typmod is not part of it).
+# use's typmod is not part of it, v70). From v73 a use with a typmod records the class its type's class
+# rule names for it, which may differ from the class of a use without one (host-types.md §2.5, §8): the
+# identity's class is then that of the uses without a typmod, `uses` maps each typmod to its recorded
+# class — one per typmod — and every class recorded for a name is of one lane value (the integer classes,
+# or varbytes and bytes(n)). The reader cannot know the rule itself (it is the host's), but a type the
+# goldens register with one (HOST_TYPES) must record its rule's class.
 $read_htypes = {}
 
-def register_read_host_type(h)
-  h = h.merge(typmod: nil)
-  prev = $read_htypes[h[:name]]
-  raise "host type #{h[:name]} is recorded with two identities" if prev && prev != h
+def host_lane_value(cls) = HOST_INT_CLASSES.key?(cls) ? :int : (cls == HOST_CLASS_BOOL ? :bool : :bytes)
 
-  $read_htypes[h[:name]] = h
+def register_read_host_type(h)
+  name = h[:name]
+  ident = h.slice(:name, :component, :version, :gist, :kind)
+  prev = $read_htypes[name]
+  raise "host type #{name} is recorded with two identities" if prev && prev.slice(*ident.keys) != ident
+  raise "host type #{name} is recorded with classes of two lane values" if prev && host_lane_value(prev[:cls]) != host_lane_value(h[:cls])
+
+  entry = prev || h.merge(typmod: nil, uses: {}, cls_known: false)
+  if h[:typmod]
+    use = [h[:cls], h[:width]]
+    raise "host type #{name}(#{h[:typmod]}) is recorded with two classes" if entry[:uses].key?(h[:typmod]) && entry[:uses][h[:typmod]] != use
+    if (rule = HOST_TYPES.dig(name, :rule)) && rule.call(h[:typmod]) != use
+      raise "host type #{name}(#{h[:typmod]}) records class #{use.inspect}, its class rule names #{rule.call(h[:typmod]).inspect}"
+    end
+
+    entry = entry.merge(uses: entry[:uses].merge(h[:typmod] => use))
+  elsif entry[:cls_known]
+    raise "host type #{name} is recorded with two identities" if [entry[:cls], entry[:width]] != [h[:cls], h[:width]]
+  else
+    entry = entry.merge(cls: h[:cls], width: h[:width], cls_known: true)
+  end
+  $read_htypes[name] = entry
 end
 
 # A member erased to its class's built-in type (host_class_type) when its type is a host type or an
@@ -1884,6 +1935,50 @@ MALFORMED_BOOL_BITS_TABLE = {
   name: "t",
   columns: [col("id", "i32", pk: true), col("v", "boolean")],
   rows: (1..300).map { |i| [i, (i % 10).zero? ? nil : i.odd?] }
+}.freeze
+
+# Host type uses whose class follows their typmod (v73, ../design/host-types.md §2.5/§8;
+# ../design/layout-classes.md §13.7 7i), written with the layouts example extension's tag(n) (a varbytes
+# type whose class rule gives bytes(n); typmod_apply pads with spaces to n) and scaled(p) (an int64 type
+# whose rule gives int16 for p ≤ 4, int32 for p ≤ 9, int64 otherwise). Each use's descriptor records its
+# own class, and every byte rule of that use follows it: t's key members tag(3) and scaled(4) are bytes(3)
+# and i16 keys (both elided from the leaf), w an i32 column with an i32 B-tree, v (scaled(12)) the
+# registered int64, u (tag, no typmod) the registered varbytes with its B-tree, d a domain over scaled(9)
+# (an i32 base), xs a bytes(2) element, ys an i16 element, p a composite of a bytes(2) field and an i16
+# field. A non-NULL constant default of a class-rule use (d.t) persists as expression text; a NULL one
+# (d.s) and one of a use without a typmod (d.n, the int64 #5) as value bytes. The cores build this via
+#   CREATE TYPE tpair AS (a tag(2), b scaled(4))
+#   CREATE DOMAIN tdom AS scaled(9)
+#   CREATE TABLE t (k tag(3), s scaled(4), w scaled(9), v scaled(12), u tag, d tdom, xs tag(2)[],
+#     ys scaled(4)[], p tpair, PRIMARY KEY (k, s))
+#   INSERT INTO t VALUES ('ab', '#1', '#100000', '#123456789012', 'free', '#-7', '{a,bc}', '{#1,#-9999}',
+#     ROW('x', '#12')), ('ab', '#-2', NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+#     ('zzz', '#9999', '#-999999999', '#-1', '', '#0', '{NULL}', '{}', ROW(NULL, NULL))
+#   CREATE INDEX t_u ON t (u)
+#   CREATE INDEX t_w ON t (w)
+#   CREATE TABLE d (id i32 PRIMARY KEY, t tag(3) DEFAULT 'x', s scaled(4) DEFAULT NULL, n scaled DEFAULT '#5')
+#   INSERT INTO d (id) VALUES (1), (2)
+# (hostClassRuleGoldenSQL in each core's golden test).
+# The i16 whose int-be-signflip body is the two bytes of `str` (a bytes(2) value, erased to i16).
+def bytes2_i16(str)
+  u = str.b.unpack1("n") ^ 0x8000
+  u >= 0x8000 ? u - 0x10000 : u
+end
+
+HOST_CLASS_RULE_TABLE = {
+  types: [ctype("tpair", [field("a", "tag(2)"), field("b", "scaled(4)")]), dtype("tdom", "scaled(9)")],
+  tables: [{ name: "t",
+             columns: [col("k", "tag(3)", pk: true), col("s", "scaled(4)", pk: true), col("w", "scaled(9)"),
+                       col("v", "scaled(12)"), col("u", "tag"), col("d", "tdom"), col("xs", "tag(2)[]"),
+                       col("ys", "scaled(4)[]"), col("p", "tpair")],
+             indexes: [{ name: "t_u", cols: [4] }, { name: "t_w", cols: [2] }],
+             rows: [["ab ", 1, 100_000, 123_456_789_012, "free", -7, [bytes2_i16("a "), bytes2_i16("bc")], [1, -9999],
+                     [bytes2_i16("x "), 12]],
+                    ["ab ", -2, nil, nil, nil, nil, nil, nil, nil],
+                    ["zzz", 9999, -999_999_999, -1, "", 0, [nil], [], [nil, nil]]] },
+           { name: "d", columns: [col("id", "i32", pk: true), col("t", "tag(3)", default_expr: "'x'"),
+                                  col("s", "scaled(4)", default: nil), col("n", "scaled", default: 5)],
+             rows: [[1, "x  ", nil, 5], [2, "x  ", nil, 5]] }]
 }.freeze
 
 # The malformed-time source (v66): row 2's v is 12:34:56, which the forge overwrites with
@@ -3268,6 +3363,8 @@ FIXTURES = ([
   { file: "bool_bits_table.jed", page_size: 256, tables: [BOOL_BITS_TABLE] },
   { file: "host_bool_table.jed", page_size: 1024, types: HOST_BOOL_TABLE[:types],
     tables: HOST_BOOL_TABLE[:tables] },
+  { file: "host_class_rule_table.jed", page_size: 1024, types: HOST_CLASS_RULE_TABLE[:types],
+    tables: HOST_CLASS_RULE_TABLE[:tables] },
   { file: "decimal_wide_table.jed", page_size: 1024, types: DECIMAL_WIDE_TABLE[:types],
     tables: DECIMAL_WIDE_TABLE[:tables] },
   { file: "array_composite_table.jed", page_size: 256,

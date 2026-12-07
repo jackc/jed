@@ -53,6 +53,7 @@ module SimGen
     "time" => 0,         # time (format v66): `time` / `time(2)` / `time(0)[]` columns holding 24:00:00, also added by ADD COLUMN and indexed
     "host_inet" => 0,    # host types (format v67): the inet extension's `inet` / `cidr` / `inet[]` columns in main, GiST-indexed (inet_ops), also added by ADD COLUMN
     "host_layouts" => 0, # host layout classes (format v69/v70): the layouts extension's `icase` (custom key, uniquely indexed) / `bounded(8)` / `step64(10)` / `bounded(4)[]` (typmods) columns in main, B-tree-indexed, also added by ADD COLUMN
+    "host_class_rule" => 0, # a host type's class follows its typmod (format v73): the layouts extension's `tag(3)` (bytes(3)) / `scaled(4)` (int16) / `scaled(12)` / `tag(2)[]` columns in main, B-tree-indexed, also added by ADD COLUMN
     "bool" => 0,         # one bit per bool value (format v72): `boolean` / `flag` (main only) columns, also added by ADD COLUMN and indexed; the permille chance a new table is bool-heavy (every column a bool)
     "gin" => 0,          # GIN (format v64): `i32[]` columns holding `{}`, NULL and element arrays, GIN-indexed
     "generated" => 0,    # generated columns (format v55/v62): stored and virtual columns over id, created and added, never written
@@ -308,6 +309,13 @@ module SimGen
     # at CREATE TABLE is the immutable key column, safe under a UNIQUE index; a `bounded(8)` and a
     # `bounded(4)[]` carry a varbytes typmod, a `step64(10)` an int64 one. Main only, as inet.
     HOST_LAYOUTS_TYPES = %w[icase bounded(8) step64(10) bounded(4)[]].freeze
+
+    # The `host_class_rule` knob's column types (host-types.md §2.5, §8, §11.1; layout-classes.md §13.7
+    # 7i): uses of the layouts extension's class-rule types, each stored in its typmod's class — a
+    # tag(3) as bytes(3), a scaled(4) as int16, a scaled(12) as the registered int64, a tag(2)[]
+    # element as bytes(2) — so a per-use class rides the descriptor, the leaves and the keys. Main
+    # only, as inet.
+    HOST_CLASS_RULE_TYPES = %w[tag(3) scaled(4) scaled(12) tag(2)[]].freeze
 
     # The `bool` knob's column types (format.md "Leaf node" kind 7, layout-classes.md §13.7 7e): a
     # boolean, and the layouts extension's flag (a bool-class host type, main only, as inet), stored
@@ -1040,6 +1048,7 @@ module SimGen
       types += HOST_INET_TYPES if @p["host_inet"].positive? && db == "main"
       types += %w[i32[]] if @p["gin"].positive?
       types += HOST_LAYOUTS_TYPES if @p["host_layouts"].positive? && db == "main"
+      types += HOST_CLASS_RULE_TYPES if @p["host_class_rule"].positive? && db == "main"
       types += bool_types(db)
       # A bool-heavy table (the `bool` knob): every column a bool, so a leaf holds many rows of bits.
       types = bool_types(db) if !bool_types(db).empty? && @rng.chance(@p["bool"])
@@ -1124,10 +1133,10 @@ module SimGen
 
     # A GiST index on a range column (S13), a GIN index on an `i32[]` one (the `gin` knob), otherwise a
     # B-tree on an integer one or a host type's (`icase` by its custom key, `step64(10)` and
-    # `bounded(8)` by their bodies). A key column (i64 or icase) may be uniquely indexed.
+    # `bounded(8)` by their bodies, `tag(3)` and `scaled(4)` by their uses' class keys). A key column (i64 or icase) may be uniquely indexed.
     def create_index
       t = pick_table or return
-      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4) time i32[] inet cidr icase step64(10) bounded(8) boolean flag].include?(type) }
+      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4) time i32[] inet cidr icase step64(10) bounded(8) tag(3) scaled(4) boolean flag].include?(type) }
       return if cols.empty?
 
       col, type, role = @rng.pick(cols)
@@ -1165,6 +1174,7 @@ module SimGen
                        (@p["host_inet"].positive? && db_of(t.name) == "main" ? HOST_INET_TYPES : []) +
                        (@p["gin"].positive? ? %w[i32[]] : []) +
                        (@p["host_layouts"].positive? && db_of(t.name) == "main" ? HOST_LAYOUTS_TYPES : []) +
+                       (@p["host_class_rule"].positive? && db_of(t.name) == "main" ? HOST_CLASS_RULE_TYPES : []) +
                        bool_types(db_of(t.name)))
       name = "c#{t.cols.length}x#{@next['col'] += 1}"
       if @p["generated"].positive? && @rng.chance(400)
@@ -1398,6 +1408,13 @@ module SimGen
         k = @rng.range(1, 997)
         @rng.chance(500) ? "(#{x})::i64 * #{k} - #{@rng.range(0, 5000)}" : "((#{x})::i64 * #{k})::step64(10)"
       when "bounded(4)[]" then "ARRAY[md5((#{x})::text), NULL, 'ab']::bounded(4)[]"
+      # The class-rule types (host-types.md §11.1), each always valid for a store: a tag(3) of one to
+      # three digits, padded to three bytes on assignment; a scaled(4) within ±9999 and a scaled(12)
+      # past the 32-bit range; a tag(2)[] whose elements are padded or cut by the explicit cast.
+      when "tag(3)" then "substr(md5((#{x})::text), 1, 1 + (#{x}) % 3)::tag"
+      when "scaled(4)" then "('#' || ((#{x}) * #{@rng.range(1, 997)} % 19999 - 9999))::scaled"
+      when "scaled(12)" then "('#' || ((#{x})::i64 * #{@rng.range(1, 99_999)} - 4000000000))::scaled"
+      when "tag(2)[]" then "ARRAY[md5((#{x})::text), NULL, 'a']::tag(2)[]"
       # A bool (the `bool` knob): NULL every few rows, otherwise a run-length or a scattered pattern.
       # A flag takes the boolean by its assignment cast.
       when "boolean", "flag" then bool_expr(x)
@@ -1468,6 +1485,13 @@ module SimGen
         @rng.chance(500) ? "(#{name}::text || '#{'z' * @rng.range(1, 9)}')::bounded(8)" : "substr(md5(id::text), 1, 1 + id % 8)::bounded"
       when "step64(10)" then "step_value(#{name}) + #{@rng.range(-500, 500)}"
       when "bounded(4)[]" then "ARRAY[substr(md5(id::text), 1, 1 + id % 6)]::bounded(4)[]"
+      # A tag(3) grown through text and cut back by the explicit cast, or rewritten shorter (padded); a
+      # scaled moved within its use's range; a tag(2)[] replaced.
+      when "tag(3)"
+        @rng.chance(500) ? "(#{name}::text || 'z')::tag(3)" : "substr(md5(id::text), 1, 1 + id % 3)::tag"
+      when "scaled(4)" then "('#' || (id * #{@rng.range(1, 997)} % 19999 - 9999))::scaled"
+      when "scaled(12)" then "('#' || (id::i64 * #{@rng.range(1, 99_999)} - 4000000000))::scaled"
+      when "tag(2)[]" then "ARRAY[substr(md5(id::text), 1, 1 + id % 4)]::tag(2)[]"
       # Flip the bits (NULL stays NULL), turn NULLs true and trues false, clear, or rewrite them.
       when "boolean", "flag"
         cur = type == "flag" ? "#{name}::boolean" : name

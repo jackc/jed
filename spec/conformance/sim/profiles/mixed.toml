@@ -21,6 +21,7 @@ decimal_wide = 0                 # 1: `numeric(30,4)` / `numeric(38,-3)` / `nume
 time = 0                         # 1: `time` / `time(2)` / `time(0)[]` columns (the 8-byte slot, 24:00:00, typmod rounding), also via ADD COLUMN and indexed
 host_inet = 0                    # 1: the inet extension's `inet` / `cidr` / `inet[]` columns in main (type code 25), GiST-indexed with inet_ops, also via ADD COLUMN
 host_layouts = 0                 # 1: the layouts extension's `icase` (custom key, the unique key column) / `bounded(8)` / `step64(10)` / `bounded(4)[]` (typmods) columns in main, B-tree-indexed, also via ADD COLUMN
+host_class_rule = 0              # 1: the layouts extension's class-rule `tag(3)` / `scaled(4)` / `scaled(12)` / `tag(2)[]` columns in main (format v73), B-tree-indexed, also via ADD COLUMN
 bool = 0                         # >0: `boolean` / `flag` columns (one bit per value, format v72), also via ADD COLUMN and indexed; the permille chance a new table is all bools
 gin = 0                          # 1: `i32[]` columns holding `{}` / NULL / element arrays, GIN-indexed (the empty item), also via ADD COLUMN
 generated = 0                    # 1: stored and virtual generated columns over id (`i64` / `text`), created and added by ADD COLUMN, never written

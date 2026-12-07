@@ -1735,7 +1735,13 @@ modifier, `bounded(3)` ([host-types.md §2.5](host-types.md)), by registering `t
 `typmod_out` and `typmod_apply` together: Go `.WithTypmod(in, out, apply)` for a bytes class and
 `.WithIntTypmod(in, out, apply)` for an integer class (the function types `HostTypmodIn`,
 `HostTypmodOut`, `HostTypmodApply`, `HostIntTypmodApply`), Rust `.with_typmod` / `.with_int_typmod`,
-TS the registration's `typmod`. A result column's type names no typmod, as for a built-in type.
+TS the registration's `typmod`. A result column's type names no typmod, as for a built-in type. Such
+a type may also register a **class rule** ([host-types.md §2.5](host-types.md), format v73): the
+layout class a use declared with a typmod stores in, within the registered class's lane value. Go
+`.WithClassRule(rule)` with `HostClassRule func(typmod int32) HostClass` and the class built by
+`HostClassOfInt`, `HostClassOfBytes`, `HostClassVarbytes` or `HostClassBool` (`HostClass.String`
+names it), Rust `.with_class_rule(rule)` returning a `HostClass`, TS the registration's
+`typmod.classOf` returning a `class` string.
 
 ### Scalar allocation setting
 

@@ -89,8 +89,11 @@ type pkEqCol struct {
 	name    string
 	colType scalarType
 	coll    *compiledCollation
-	srcs    []*rExpr
-	ranges  []boundTerm
+	// host is the column's host key use when a class rule makes its class differ from its type's
+	// (layout-classes.md §13.7 7i item 6), else nil; likewise every host field below.
+	host   *hostKeyUse
+	srcs   []*rExpr
+	ranges []boundTerm
 }
 
 // pkBoundPlan is the plan-time result of PK tuple analysis: a maximal equality prefix plus an
@@ -100,6 +103,7 @@ type pkBoundPlan struct {
 	rangeName   string
 	rangeType   scalarType
 	rangeColl   *compiledCollation
+	rangeHost   *hostKeyUse
 	rangeTerms  []boundTerm
 	memberCount int
 }
@@ -268,6 +272,7 @@ type intervalSpec struct {
 type pkKeySetPlan struct {
 	pkType scalarType
 	coll   *compiledCollation
+	host   *hostKeyUse
 	specs  []intervalSpec
 	clip   []boundTerm
 
@@ -285,6 +290,7 @@ type tupleMember struct {
 	column  int
 	colType scalarType
 	coll    *compiledCollation
+	host    *hostKeyUse
 	specs   []intervalSpec
 	clip    []boundTerm
 	point   bool
@@ -300,7 +306,7 @@ func (ks *pkKeySetPlan) intervals(params []Value, outer []storedRow, left stored
 	if ks.tuple != nil {
 		return tupleIntervalSet(ks, params, outer, left)
 	}
-	return canonicalIntervalSet(ks.pkType, ks.specs, ks.clip, params, outer, ks.coll, left)
+	return canonicalIntervalSet(ks.pkType, ks.host, ks.specs, ks.clip, params, outer, ks.coll, left)
 }
 
 // indexKeySetPlan is the pkKeySetPlan analog over a B-tree secondary index whose keys are plain
@@ -400,6 +406,9 @@ type gistComp struct {
 	// gistEqual, GX2): gistBoundRows encodes the equality constant to its order-preserving key bytes
 	// with it. Unused for range_ops, whose &&/@> query is a range constant the R-tree compares directly.
 	scalarType scalarType
+	// hostKey is the column's host key use when its class follows its typmod (layout-classes.md
+	// §13.7 7i item 6): an equality constant its class cannot hold matches nothing.
+	hostKey *hostKeyUse
 	// host and hostSym are the opclass and operator symbol of a gistHost component
 	// (host-types.md §7.2).
 	host    *hostGistEntry
@@ -532,6 +541,7 @@ func (gb *ginBoundPlan) singleArm() ginArm {
 type indexEqCol struct {
 	colType scalarType
 	coll    *compiledCollation
+	host    *hostKeyUse
 	srcs    []*rExpr
 	// order is the key element's sort order (indexes.md §11): the probe slot is its §2.16 present
 	// slot.
@@ -554,6 +564,7 @@ type indexBoundPlan struct {
 	// rangeColl is the range column's key collation: a collated text column encodes its endpoints
 	// as the column collation's UCA sort key, the stored key form (encoding.md §2.12).
 	rangeColl  *compiledCollation
+	rangeHost  *hostKeyUse
 	rangeTerms []boundTerm // range conjuncts on the column after the equality prefix (nil ⇒ none)
 	// rangeOrder is the range element's sort order (indexes.md §11): a DESC element swaps the byte
 	// endpoints.
@@ -594,6 +605,7 @@ func (db *engine) buildIndexAccessPredicate(filter *rExpr, rel scopeRel, idx ind
 	// comparison on this relation's key, so its WHERE conjunct rejects a NULL-extended row.)
 	var rangeType scalarType
 	var rangeColl *compiledCollation
+	var rangeHost *hostKeyUse
 	var rangeTerms []boundTerm
 	var rangeOrder keyOrder
 	for i := range rindex.Keys {
@@ -602,6 +614,7 @@ func (db *engine) buildIndexAccessPredicate(filter *rExpr, rel scopeRel, idx ind
 		// WHERE conjunct operand). A non-scalar / skewed element stops the prefix.
 		var ty scalarType
 		var coll *compiledCollation
+		var hu *hostKeyUse
 		var matcher keyMatch
 		if key.Expr == nil {
 			ci := key.Col
@@ -609,6 +622,7 @@ func (db *engine) buildIndexAccessPredicate(filter *rExpr, rel scopeRel, idx ind
 			if !ok {
 				break // a range/array/composite column cannot be seeked
 			}
+			hu = rel.table.Columns[ci].Type.hostKeyUse()
 			// Collation.md §8/§12: a Skewed collated column refuses the bound (its stored keys are
 			// wrong for the loaded bundle) — stop the prefix. C/Full admissible.
 			c, push := db.keyCollationCtx(rel.table.Columns[ci])
@@ -655,12 +669,13 @@ func (db *engine) buildIndexAccessPredicate(filter *rExpr, rel scopeRel, idx ind
 		}
 		walk(filter)
 		if len(eqs) > 0 {
-			eqCols = append(eqCols, indexEqCol{colType: ty, coll: coll, srcs: eqs, order: rindex.keyOrder(i)})
+			eqCols = append(eqCols, indexEqCol{colType: ty, coll: coll, host: hu, srcs: eqs, order: rindex.keyOrder(i)})
 			continue // extend the equality prefix
 		}
 		if len(ranges) > 0 {
 			rangeType = ty
 			rangeColl = coll
+			rangeHost = hu
 			rangeTerms = ranges
 			rangeOrder = rindex.keyOrder(i)
 		}
@@ -675,7 +690,7 @@ func (db *engine) buildIndexAccessPredicate(filter *rExpr, rel scopeRel, idx ind
 	}
 	return &indexBoundPlan{
 		nameKey: idx.Name, eqCols: eqCols,
-		rangeType: rangeType, rangeColl: rangeColl, rangeTerms: rangeTerms, rangeOrder: rangeOrder, suffix: suffix,
+		rangeType: rangeType, rangeColl: rangeColl, rangeHost: rangeHost, rangeTerms: rangeTerms, rangeOrder: rangeOrder, suffix: suffix,
 	}
 }
 
@@ -829,7 +844,7 @@ func inventoryScanCandidates(filter *rExpr, rel scopeRel, db *engine) []scanCand
 		if sty, ok := rel.table.Columns[pkLocal].Type.keyScalar(); ok {
 			if coll, push := db.keyCollationCtx(rel.table.Columns[pkLocal]); push {
 				if specs, clip := detectIntervalSet(filter, rel.offset+pkLocal, sty, coll); specs != nil {
-					pkIntervals = &pkKeySetPlan{pkType: sty, coll: coll, specs: specs, clip: clip}
+					pkIntervals = &pkKeySetPlan{pkType: sty, coll: coll, host: rel.table.Columns[pkLocal].Type.hostKeyUse(), specs: specs, clip: clip}
 				}
 			}
 		}
@@ -1146,7 +1161,7 @@ func (db *engine) walkTupleMembers(conjuncts []*rExpr, rel scopeRel, cols []int,
 				hasEq = hasEq || t.op == opEq
 			}
 		}
-		m := tupleMember{name: rel.table.Columns[ci].Name, column: ci, colType: ty, coll: coll, specs: specs, clip: clip}
+		m := tupleMember{name: rel.table.Columns[ci].Name, column: ci, colType: ty, coll: coll, host: rel.table.Columns[ci].Type.hostKeyUse(), specs: specs, clip: clip}
 		if hasEq || (specs != nil && pointSpecs(specs)) {
 			m.point = true
 			members = append(members, m)
@@ -1378,7 +1393,7 @@ func pointValue(keyType scalarType, v Value) (Value, bool) {
 // a NULL element, and an element no key can equal (an out-of-range integer, a non-integral decimal
 // against an integer key, an unmapped collated text) contribute no point, exactly as the equivalent
 // IN-list's disjuncts would.
-func arrayPointKeys(keyType scalarType, src *rExpr, params []Value, outer []storedRow, coll *compiledCollation, left storedRow) ([][]byte, bool) {
+func arrayPointKeys(keyType scalarType, hu *hostKeyUse, src *rExpr, params []Value, outer []storedRow, coll *compiledCollation, left storedRow) ([][]byte, bool) {
 	var keys [][]byte
 	switch src.kind {
 	case reSubquery:
@@ -1386,20 +1401,20 @@ func arrayPointKeys(keyType scalarType, src *rExpr, params []Value, outer []stor
 		return nil, false
 	case reQuantified:
 		// A folded `= ANY(SELECT …)`: the constant array the fold produced.
-		return arrayPointKeys(keyType, src.rhs, params, outer, coll, left)
+		return arrayPointKeys(keyType, hu, src.rhs, params, outer, coll, left)
 	case reInValues:
-		return valuePointKeys(keyType, src.list, coll), true
+		return valuePointKeys(keyType, hu, src.list, coll), true
 	case reInitPlan:
 		// A bound-capable subquery ran when its block was set up (runBoundCapableInits); one not yet
 		// run has no value list, and the caller widens to every key.
 		if !src.init.ran {
 			return nil, false
 		}
-		return valuePointKeys(keyType, src.init.values, coll), true
+		return valuePointKeys(keyType, hu, src.init.values, coll), true
 	}
 	if src.kind == reArray {
 		for _, elem := range src.sargs {
-			if key, isNull, ok := encodeBoundKey(keyType, elem, params, outer, coll, left); ok && !isNull {
+			if key, isNull, ok := encodeProbeKey(keyType, hu, elem, params, outer, coll, left); ok && !isNull {
 				keys = append(keys, key)
 			}
 		}
@@ -1422,14 +1437,25 @@ func arrayPointKeys(keyType scalarType, src *rExpr, params []Value, outer []stor
 	if v.kind != ValArray {
 		return nil, true
 	}
-	return valuePointKeys(keyType, v.arrayVal().Elements, coll), true
+	return valuePointKeys(keyType, hu, v.arrayVal().Elements, coll), true
 }
 
 // valuePointKeys encodes element values as key points, in order: a NULL element and one no key can
 // equal contribute none.
-func valuePointKeys(keyType scalarType, elems []Value, coll *compiledCollation) [][]byte {
+func valuePointKeys(keyType scalarType, hu *hostKeyUse, elems []Value, coll *compiledCollation) [][]byte {
 	var keys [][]byte
 	for _, elem := range elems {
+		if hu != nil {
+			// A host key use (layout-classes.md §13.7 7i item 6): an element its class cannot hold is
+			// no point.
+			if elem.IsNull() {
+				continue
+			}
+			if key, _, empty, _ := hu.probe(elem, opEq); !empty {
+				keys = append(keys, key)
+			}
+			continue
+		}
 		point, ok := pointValue(keyType, elem)
 		if !ok {
 			continue
@@ -1618,7 +1644,7 @@ func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, sibling
 			// skipped past the single equality slot.
 			bound := &scanBound{index: &indexBoundPlan{
 				nameKey: idx.Name,
-				eqCols:  []indexEqCol{{colType: ty, coll: coll, srcs: eqs, order: idx.keyOrder(0)}},
+				eqCols:  []indexEqCol{{colType: ty, coll: coll, host: rel.table.Columns[ci].Type.hostKeyUse(), srcs: eqs, order: idx.keyOrder(0)}},
 				suffix:  suffix,
 			}}
 			candidates = append(candidates, indexOrderCandidate(scanCandidateBtree, bound.index.nameKey, bound, whereFilter))
@@ -1633,7 +1659,7 @@ func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, sibling
 		if sty, ok := rel.table.Columns[pkLocal].Type.keyScalar(); ok {
 			if coll, push := db.keyCollationCtx(rel.table.Columns[pkLocal]); push {
 				if specs, clip := detectIntervalSetConjuncts(conjuncts, rel.offset+pkLocal, sty, coll, siblingColumns); specs != nil {
-					pkSet = &pkKeySetPlan{pkType: sty, coll: coll, specs: specs, clip: clip}
+					pkSet = &pkKeySetPlan{pkType: sty, coll: coll, host: rel.table.Columns[pkLocal].Type.hostKeyUse(), specs: specs, clip: clip}
 				}
 			}
 		}
@@ -1667,7 +1693,7 @@ func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, sibling
 				}
 			} else if isGistScalarType(colTy) {
 				if _, _, ok := gistScalarSiblingMatch(filter, colGlobal, siblingColumns); ok {
-					bound := &scanBound{gist: &gistBoundPlan{nameKey: idx.Name, comps: []gistComp{{strategy: gistEqual, colGlobal: colGlobal, scalarType: colTy.ScalarTy()}}}}
+					bound := &scanBound{gist: &gistBoundPlan{nameKey: idx.Name, comps: []gistComp{{strategy: gistEqual, colGlobal: colGlobal, scalarType: colTy.ScalarTy(), hostKey: colTy.hostKeyUse()}}}}
 					candidates = append(candidates, storageOrderCandidate(scanCandidateGist, bound.gist.nameKey, bound, whereFilter))
 					break
 				}
@@ -2164,7 +2190,7 @@ func (db *engine) buildGistBoundForIndex(filter *rExpr, idx indexDef, rel scopeR
 			if _, _, ok := gistScalarMatch(filter, colGlobal); !ok {
 				return nil
 			}
-			comps = append(comps, gistComp{strategy: gistEqual, colGlobal: colGlobal, scalarType: colTy.ScalarTy()})
+			comps = append(comps, gistComp{strategy: gistEqual, colGlobal: colGlobal, scalarType: colTy.ScalarTy(), hostKey: colTy.hostKeyUse()})
 		} else {
 			return nil
 		}
@@ -2439,7 +2465,7 @@ func (db *engine) buildIndexBound(ib *indexBoundPlan, params []Value, outer []st
 		// integer can equal no stored value — all provably empty.
 		var agreed []byte
 		for _, src := range ec.srcs {
-			key, isNull, ok := encodeBoundKey(ec.colType, src, params, outer, ec.coll, left)
+			key, isNull, ok := encodeProbeKey(ec.colType, ec.host, src, params, outer, ec.coll, left)
 			if isNull || !ok {
 				return keyBound{}, 0, true
 			}
@@ -2463,7 +2489,7 @@ func (db *engine) buildIndexBound(ib *indexBoundPlan, params []Value, outer []st
 	logical := unboundedBound()
 	for _, t := range ib.rangeTerms {
 		// A collated range column's probe is the collation's sort key (the stored key form).
-		key, isNull, ok := encodeBoundKey(ib.rangeType, t.src, params, outer, ib.rangeColl, left)
+		key, inc, isNull, ok := termProbeKey(ib.rangeType, ib.rangeHost, t.op, t.src, params, outer, ib.rangeColl, left)
 		if isNull {
 			return keyBound{}, 0, true
 		}
@@ -2471,14 +2497,10 @@ func (db *engine) buildIndexBound(ib *indexBoundPlan, params []Value, outer []st
 			continue // out-of-range endpoint: drop this half-bound (a wider, still-sound scan)
 		}
 		switch t.op {
-		case opGe:
-			logical = intersectLo(logical, key, true)
-		case opGt:
-			logical = intersectLo(logical, key, false)
-		case opLt:
-			logical = intersectHi(logical, key, false)
-		case opLe:
-			logical = intersectHi(logical, key, true)
+		case opGe, opGt:
+			logical = intersectLo(logical, key, inc)
+		case opLt, opLe:
+			logical = intersectHi(logical, key, inc)
 		case opEq: // defensive — an equality never reaches rangeTerms, but treat it as [v, v]
 			logical = intersectLo(logical, key, true)
 			logical = intersectHi(logical, key, true)
@@ -2546,10 +2568,10 @@ func indexStoreBoundEntries(istore, store *tableStore, suffix []keySlot, b keyBo
 	return out, pages, slabs, fetches, nil
 }
 
-func buildLogicalInterval(keyType scalarType, terms []boundTerm, params []Value, outer []storedRow, coll *compiledCollation, left storedRow) (keyBound, bool) {
+func buildLogicalInterval(keyType scalarType, hu *hostKeyUse, terms []boundTerm, params []Value, outer []storedRow, coll *compiledCollation, left storedRow) (keyBound, bool) {
 	b := unboundedBound()
 	for _, t := range terms {
-		key, isNull, ok := encodeBoundKey(keyType, t.src, params, outer, coll, left)
+		key, inc, isNull, ok := termProbeKey(keyType, hu, t.op, t.src, params, outer, coll, left)
 		if isNull {
 			return keyBound{}, true
 		}
@@ -2563,14 +2585,10 @@ func buildLogicalInterval(keyType scalarType, terms []boundTerm, params []Value,
 		case opEq:
 			b = intersectLo(b, key, true)
 			b = intersectHi(b, key, true)
-		case opGt:
-			b = intersectLo(b, key, false)
-		case opGe:
-			b = intersectLo(b, key, true)
-		case opLt:
-			b = intersectHi(b, key, false)
-		case opLe:
-			b = intersectHi(b, key, true)
+		case opGt, opGe:
+			b = intersectLo(b, key, inc)
+		case opLt, opLe:
+			b = intersectHi(b, key, inc)
 		}
 	}
 	return b, boundEmpty(b)
@@ -2587,11 +2605,11 @@ func intersectBounds(a, b keyBound) keyBound {
 	return out
 }
 
-func canonicalIntervalSet(keyType scalarType, specs []intervalSpec, clipTerms []boundTerm, params []Value, outer []storedRow, coll *compiledCollation, left storedRow) []keyBound {
+func canonicalIntervalSet(keyType scalarType, hu *hostKeyUse, specs []intervalSpec, clipTerms []boundTerm, params []Value, outer []storedRow, coll *compiledCollation, left storedRow) []keyBound {
 	clip := unboundedBound()
 	if len(clipTerms) > 0 {
 		var empty bool
-		clip, empty = buildLogicalInterval(keyType, clipTerms, params, outer, coll, left)
+		clip, empty = buildLogicalInterval(keyType, hu, clipTerms, params, outer, coll, left)
 		if empty {
 			return nil
 		}
@@ -2602,13 +2620,13 @@ func canonicalIntervalSet(keyType scalarType, specs []intervalSpec, clipTerms []
 			// An array disjunct's points are clipped by its own leaf's comparisons, then the clip.
 			pointClip := clip
 			if len(spec.terms) > 0 {
-				b, empty := buildLogicalInterval(keyType, spec.terms, params, outer, coll, left)
+				b, empty := buildLogicalInterval(keyType, hu, spec.terms, params, outer, coll, left)
 				if empty {
 					continue
 				}
 				pointClip = intersectBounds(b, clip)
 			}
-			keys, known := arrayPointKeys(keyType, spec.array, params, outer, coll, left)
+			keys, known := arrayPointKeys(keyType, hu, spec.array, params, outer, coll, left)
 			if !known {
 				if !boundEmpty(pointClip) {
 					intervals = append(intervals, pointClip)
@@ -2623,7 +2641,7 @@ func canonicalIntervalSet(keyType scalarType, specs []intervalSpec, clipTerms []
 			}
 			continue
 		}
-		b, empty := buildLogicalInterval(keyType, spec.terms, params, outer, coll, left)
+		b, empty := buildLogicalInterval(keyType, hu, spec.terms, params, outer, coll, left)
 		if empty {
 			continue
 		}
@@ -2684,7 +2702,7 @@ func mergeKeyIntervals(intervals []keyBound, fixedWidth bool) []keyBound {
 // memberPoints is a point member's sorted, de-duplicated encoded points (never merged), each inside
 // the member's clip. A member with no set has the single point its equalities agree on.
 func memberPoints(m tupleMember, params []Value, outer []storedRow, left storedRow) ([][]byte, bool) {
-	clip, empty := buildLogicalInterval(m.colType, m.clip, params, outer, m.coll, left)
+	clip, empty := buildLogicalInterval(m.colType, m.host, m.clip, params, outer, m.coll, left)
 	if empty {
 		return nil, true
 	}
@@ -2702,13 +2720,13 @@ func memberPoints(m tupleMember, params []Value, outer []storedRow, left storedR
 			// The array's points are clipped by their own leaf's comparisons as well as the clip.
 			within := clip
 			if len(spec.terms) > 0 {
-				b, empty := buildLogicalInterval(m.colType, spec.terms, params, outer, m.coll, left)
+				b, empty := buildLogicalInterval(m.colType, m.host, spec.terms, params, outer, m.coll, left)
 				if empty {
 					continue
 				}
 				within = intersectBounds(b, clip)
 			}
-			keys, known := arrayPointKeys(m.colType, spec.array, params, outer, m.coll, left)
+			keys, known := arrayPointKeys(m.colType, m.host, spec.array, params, outer, m.coll, left)
 			if !known {
 				return nil, false
 			}
@@ -2717,7 +2735,7 @@ func memberPoints(m tupleMember, params []Value, outer []storedRow, left storedR
 			}
 			continue
 		}
-		if b, empty := buildLogicalInterval(m.colType, spec.terms, params, outer, m.coll, left); !empty {
+		if b, empty := buildLogicalInterval(m.colType, m.host, spec.terms, params, outer, m.coll, left); !empty {
 			keep(b.lo, clip)
 		}
 	}
@@ -2735,9 +2753,9 @@ func memberPoints(m tupleMember, params []Value, outer []storedRow, left storedR
 // clip, or with no set the one interval its clip describes.
 func finalMemberIntervals(m tupleMember, params []Value, outer []storedRow, left storedRow) []keyBound {
 	if m.specs != nil {
-		return canonicalIntervalSet(m.colType, m.specs, m.clip, params, outer, m.coll, left)
+		return canonicalIntervalSet(m.colType, m.host, m.specs, m.clip, params, outer, m.coll, left)
 	}
-	b, empty := buildLogicalInterval(m.colType, m.clip, params, outer, m.coll, left)
+	b, empty := buildLogicalInterval(m.colType, m.host, m.clip, params, outer, m.coll, left)
 	if empty {
 		return nil
 	}
@@ -3623,6 +3641,11 @@ func jsonbQueryTerms(strategy ginStrategy, qv Value) ginQuery {
 // equal it. An integer outside a narrower element's range equals no element either. Every other value
 // takes the shared element term (ginElementTerm), which never collates or fails.
 func ginQueryTerm(elem colType, v Value) ([]byte, bool, error) {
+	if v.kind == ValHost && elem.Host != nil && elem.Host.classRule != nil && elem.checkHostUse(v) != nil {
+		// A value the element use's class cannot hold equals no element (layout-classes.md §13.7 7i
+		// item 6).
+		return nil, false, nil
+	}
 	if !elem.isScalar() {
 		// An enum, composite, or jsonb query element has the column's element type (gin.md §4.6).
 		t, err := ginElementTerm(elem, v)
@@ -3711,6 +3734,14 @@ func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, queries []*
 			// scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
 			if qv.kind == ValNull {
 				return nil, 0, 0, 0, nil
+			}
+			if c.hostKey != nil {
+				if qv, err = residentValue(qv); err != nil {
+					return nil, 0, 0, 0, err
+				}
+				if qv.kind == ValHost && !c.hostKey.fits(qv) {
+					return nil, 0, 0, 0, nil
+				}
 			}
 			k, e := encodeKeyValue(c.scalarType, qv, nil)
 			if e != nil {
@@ -3854,11 +3885,12 @@ func (db *engine) detectPKBound(filters []*rExpr, rel scopeRel, siblingColumns c
 			walk(filter)
 		}
 		if len(eqs) > 0 {
-			bp.eqCols = append(bp.eqCols, pkEqCol{name: rel.table.Columns[ci].Name, colType: ty, coll: coll, srcs: eqs, ranges: ranges})
+			bp.eqCols = append(bp.eqCols, pkEqCol{name: rel.table.Columns[ci].Name, colType: ty, coll: coll, host: rel.table.Columns[ci].Type.hostKeyUse(), srcs: eqs, ranges: ranges})
 			continue
 		}
 		if len(ranges) > 0 {
 			bp.rangeName, bp.rangeType, bp.rangeColl, bp.rangeTerms = rel.table.Columns[ci].Name, ty, coll, ranges
+			bp.rangeHost = rel.table.Columns[ci].Type.hostKeyUse()
 		}
 		break
 	}
@@ -4195,7 +4227,7 @@ func (db *engine) buildPKEqualityPrefix(bp *pkBoundPlan, params []Value, outer [
 	for _, ec := range bp.eqCols {
 		var agreed []byte
 		for _, src := range ec.srcs {
-			key, isNull, ok := encodeBoundKey(ec.colType, src, params, outer, ec.coll, left)
+			key, isNull, ok := encodeProbeKey(ec.colType, ec.host, src, params, outer, ec.coll, left)
 			if isNull {
 				return nil, keyBound{}, false, true
 			}
@@ -4218,7 +4250,7 @@ func (db *engine) buildPKEqualityPrefix(bp *pkBoundPlan, params []Value, outer [
 			}
 		}
 		for _, term := range ec.ranges {
-			key, isNull, ok := encodeBoundKey(ec.colType, term.src, params, outer, ec.coll, left)
+			key, inc, isNull, ok := termProbeKey(ec.colType, ec.host, term.op, term.src, params, outer, ec.coll, left)
 			if isNull {
 				return nil, keyBound{}, false, true
 			}
@@ -4226,8 +4258,9 @@ func (db *engine) buildPKEqualityPrefix(bp *pkBoundPlan, params []Value, outer [
 				continue
 			}
 			cmp := bytes.Compare(agreed, key)
-			if (term.op == opGt && cmp <= 0) || (term.op == opGe && cmp < 0) ||
-				(term.op == opLt && cmp >= 0) || (term.op == opLe && cmp > 0) {
+			lower := term.op == opGt || term.op == opGe
+			if (lower && !inc && cmp <= 0) || (lower && inc && cmp < 0) ||
+				(!lower && !inc && cmp >= 0) || (!lower && inc && cmp > 0) {
 				return nil, keyBound{}, false, true
 			}
 		}
@@ -4257,7 +4290,7 @@ func (db *engine) buildKeyBound(bp *pkBoundPlan, params []Value, outer []storedR
 		b.lo = nil
 	}
 	for _, t := range bp.rangeTerms {
-		key, isNull, ok := encodeBoundKey(bp.rangeType, t.src, params, outer, bp.rangeColl, left)
+		key, inc, isNull, ok := termProbeKey(bp.rangeType, bp.rangeHost, t.op, t.src, params, outer, bp.rangeColl, left)
 		if isNull {
 			return keyBound{}, true
 		}
@@ -4265,18 +4298,19 @@ func (db *engine) buildKeyBound(bp *pkBoundPlan, params []Value, outer []storedR
 			continue
 		}
 		endpoint := append(append([]byte(nil), p...), key...)
-		switch t.op {
-		case opGt:
+		lower := t.op == opGt || t.op == opGe
+		switch {
+		case lower && !inc:
 			next := prefixSuccessor(endpoint)
 			if next == nil {
 				return keyBound{}, true
 			}
 			b = intersectLo(b, next, true)
-		case opGe:
+		case lower:
 			b = intersectLo(b, endpoint, true)
-		case opLt:
+		case !inc:
 			b = intersectHi(b, endpoint, false)
-		case opLe:
+		default:
 			if next := prefixSuccessor(endpoint); next != nil {
 				b = intersectHi(b, next, false)
 			}
@@ -4357,6 +4391,61 @@ func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []store
 		return encodeValueKey(pkType, left[src.index], coll)
 	}
 	return nil, false, false
+}
+
+// encodeProbeKey is encodeBoundKey for an equality source of a key column whose host key use is hu
+// (nil for every other column, which takes encodeBoundKey unchanged): isNull also reports a value
+// the use's class cannot hold, which equals no key (layout-classes.md §13.7 7i item 6).
+func encodeProbeKey(pkType scalarType, hu *hostKeyUse, src *rExpr, params []Value, outer []storedRow, coll *compiledCollation, left storedRow) (key []byte, isNull bool, ok bool) {
+	if hu == nil {
+		return encodeBoundKey(pkType, src, params, outer, coll, left)
+	}
+	key, _, isNull, ok = termProbeKey(pkType, hu, opEq, src, params, outer, coll, left)
+	return key, isNull, ok
+}
+
+// termProbeKey encodes a bound term `key op src` as encodeBoundKey does, with the term's inclusivity
+// in the key space (op's own: inclusive for =, >= and <=). For a column whose host key use is hu it
+// keys src's value by hu.probe, which may move the bound (another inclusivity), report it empty
+// (isNull: no row satisfies the term) or drop it (ok=false), as layout-classes.md §13.7 7i item 6
+// says.
+func termProbeKey(pkType scalarType, hu *hostKeyUse, op binaryOp, src *rExpr, params []Value, outer []storedRow, coll *compiledCollation, left storedRow) (key []byte, inc, isNull, ok bool) {
+	inc = op == opEq || op == opGe || op == opLe
+	if hu == nil {
+		key, isNull, ok = encodeBoundKey(pkType, src, params, outer, coll, left)
+		return key, inc, isNull, ok
+	}
+	var v Value
+	switch src.kind {
+	case reConstNull:
+		return nil, inc, true, false
+	case reConstHost:
+		v = src.cHost
+	case reParam:
+		v = params[src.index]
+	case reOuterColumn:
+		v = outer[len(outer)-src.level][src.index]
+	case reColumn:
+		if src.index >= len(left) {
+			return nil, inc, false, false
+		}
+		v = left[src.index]
+	default:
+		return nil, inc, false, false
+	}
+	v, err := residentValue(v)
+	if err != nil || v.kind != ValHost {
+		// NULL is 3VL-never-true; any other kind keys nothing here (a sound, wider scan).
+		return nil, inc, v.kind == ValNull, false
+	}
+	key, inc, empty, drop := hu.probe(v, op)
+	switch {
+	case empty:
+		return nil, inc, true, false
+	case drop:
+		return nil, inc, false, false
+	}
+	return key, inc, false, true
 }
 
 // encodeTextBound encodes a text probe into a key bound: the raw text-terminated-escape bytes for a

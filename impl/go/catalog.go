@@ -752,6 +752,12 @@ type colType struct {
 	keyAt uint16
 	// Scalar is the inner scalar type when Composite == false && Elem == nil.
 	Scalar scalarType
+	// hostWidth is a host column's bytes(n) n when Scalar is its class's carrier scalarUuid (uuid's
+	// 16 included), 0 otherwise. With Scalar it names the class this use of the type stores in, which
+	// a class rule may make differ from the type's registered class (layout-classes.md §13.7 7i):
+	// every byte rule reads the use's class here (hostClass), never the entry's. It fills the byte
+	// after Scalar, so the struct does not grow.
+	hostWidth uint8
 	// Name is the (original-case) composite type name when Composite == true, used in
 	// store-coercion error messages.
 	Name string
@@ -775,8 +781,9 @@ type colType struct {
 	// through it. Rebuilt for every table that uses the type when ALTER TYPE … ADD VALUE changes it.
 	Enum *enumType
 	// Host is the host type's entry when this is a host ColType (spec/design/host-types.md §8),
-	// else nil. Scalar is scalarBytea: the codec, leaf regions, keys and statistics treat the body
-	// as a bytea, and the decode entry points wrap each body in a host value of this type.
+	// else nil. Scalar is the carrier of the class this use stores in (with hostWidth): the codec,
+	// leaf regions, keys and statistics treat the value as that class's built-in type, and the decode
+	// entry points wrap each value in a host value of this type (its registered form).
 	Host *hostTypeEntry
 }
 
@@ -902,7 +909,9 @@ func resolveColType(ty dataType, types map[string]*compositeType, enums map[stri
 		if e == nil {
 			e = &hostTypeEntry{name: ty.Host.Name, componentID: ty.Host.ComponentID, version: ty.Host.Version, unavailable: "it is not registered"}
 		}
-		return hostColType(e)
+		// A persisted use stores in the class its reference records: its typmod's under a class rule
+		// (layout-classes.md §13.7 7i item 3), the registered class otherwise.
+		return hostUseColType(e, ty.Host.ClassCode, ty.Host.Width)
 	}
 	if ty.Enum != nil {
 		et := enums[ty.Enum.Name]

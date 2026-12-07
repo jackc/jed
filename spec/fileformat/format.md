@@ -17,12 +17,25 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 72)
+## Version scope (`format_version` 73)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **73** — **a host type's class follows its typmod**
+([../design/layout-classes.md](../design/layout-classes.md) §13.7 7i;
+[../design/host-types.md](../design/host-types.md) §2.5, §8). A host type descriptor at a use with
+a typmod (flags bit 5) records the class that use stores in: the class its type's class rule names
+for the typmod, which may differ from the class recorded at a use without one. The recorded classes
+of one type are of one lane value — integer classes for an integer type, `varbytes` and `bytes(n)`
+for a bytes type — and every byte rule of a use (value codec, leaf slot and regions, key image and
+elision, large values, GIN terms, statistics) follows its own recorded class, at a column, composite
+field, array element and domain base alike. A non-`NULL` constant default of such a use is
+expression text (flags bit 3), never value bytes. No byte layout changes: every file is
+byte-identical to v72 apart from the version byte and the meta CRC; the new `host_class_rule_table`
+golden pins the shape. Readers accept only the exact current version.
 
 `format_version` **72** — **one bit per `bool` value** ([../design/layout-classes.md](../design/layout-classes.md)
 §13.7 7e). A leaf column of layout class `bool` — `boolean`, a `bool`-class host type, a domain over

@@ -151,6 +151,10 @@ result, a kernel's result, a cast function's result, and a bound parameter.
 type with a type modifier (§2.5) is `22023` *host type NAME: a bool class takes no type modifier*;
 in TS, a `class` that is not one of the forms above is `22023`.
 
+The class registered here is the class of every use of the type, except a use declared with a typmod
+of a type that registers a **class rule** (§2.5): that use stores in the class its typmod names, of
+the same lane value as the registered class.
+
 **A `bool` type is not `boolean`** ([layout-classes.md §13.7](layout-classes.md) 7d item 3). Its
 class gives it what `boolean`'s bytes have — the one-byte body, false before true, the body as its
 key, the fixed leaf slot, the elided primary-key column, the scalar `=` GiST opclass and
@@ -374,6 +378,30 @@ registering three functions together ([layout-classes.md §13.5](layout-classes.
 | integer classes | `.WithIntTypmod(in, out, apply)`, apply `func(v int64, typmod int32, explicit bool) (int64, error)` | `.with_int_typmod(in, out, apply)`, apply `Fn(i64, i32, bool) -> Result<i64>` | the same `typmod` field, apply `(v: bigint, typmod: number, explicit: boolean) => bigint` |
 | `typmod_in` / `typmod_out` | `func(mods []int64) (int32, error)` / `func(typmod int32) string` | `Fn(&[i64]) -> Result<i32>` / `Fn(i32) -> String` | `(mods: bigint[]) => number` (throw to fail) / `(typmod: number) => string` |
 
+**Class rule** ([layout-classes.md §13.7](layout-classes.md) 7i, `format_version` 73). A type with
+a typmod may also register a pure function from a typmod to a layout class. A use declared with a
+typmod — a column, composite field, array element or domain base written `H(3)` — then stores,
+keys and indexes its values in `rule(3)`'s class (§8), and a use without one in the registered
+class. Values keep the registered class's lane value, equality, order, hash, memory and compare
+charges everywhere else, so nothing converts a value between uses.
+
+| | Go | Rust | TS |
+|---|---|---|---|
+| registration | `.WithClassRule(rule)`, rule `func(typmod int32) HostClass` | `.with_class_rule(rule)`, rule `Fn(i32) -> HostClass` | `typmod.classOf?: (typmod: number) => string`, a `class` string of §2.1 |
+| the class | `HostClassOfInt(HostInt16)`, `HostClassOfBytes(n)`, `HostClassVarbytes()`, `HostClassBool()` | `HostClass::{Int16, Int32, Int64, Bytes(n), Varbytes, Bool}` | `"int16"`, `"bytes(3)"`, `"varbytes"`, … |
+
+A class rule on a type with no typmod, with a custom key or not comparable (§2.3), or with its own
+GiST opclass (§7, whose registration comes after the type's) is `22023` at
+registration: *host type NAME: a class rule needs a type modifier* / *… needs the class's own
+equality, order and key* / *… a type with a class rule takes no GiST operator class*. The rule may
+name only a class of the registered class's lane value: `int16`, `int32` or `int64` for an integer
+type, `bytes(n)` (`1 ≤ n ≤ 255`) or `varbytes` for a bytes type. Any other result (`bool`, a float,
+`bytes(0)`, no class) is `22023` *class rule for type NAME returned class C* where `typmod_in`'s
+errors are raised, when the typmod is resolved. `typmod_apply`'s result is then checked against the
+use's class, not the registered one: `22003` *value out of range for type NAME* outside an integer
+class's range, `22000` *a value of host type NAME must be N bytes, not M* for a `bytes(n)` body of
+another width.
+
 A `bool`-class type takes no typmod (`22023` at registration, §2.1). The apply form must match the
 type's class: the other one, or a typmod on a preloaded type, is
 `22023` at registration in Go and Rust, whose two registration calls name the form. TS has one
@@ -474,9 +502,9 @@ A host value is the pair (type, body). In the host API:
 | table column, `NOT NULL`, `DEFAULT`, `CHECK`, generated column (stored or virtual; a host type is not a user-defined type for the virtual-column rule) | yes |
 | `PRIMARY KEY`, `UNIQUE`, an ordered B-tree index, `FOREIGN KEY` between equal types | yes — keys are the class's key image of the body (a `varbytes` type's the `bytea` key, an `int64` type's the `i64` key, a `bytes(n)` type's the `n` bytes, unframed), and a comparison, `IN` list or join on the key seeks it as it seeks a key of the built-in type of its class ([indexes.md §5.1](indexes.md)), a primary key included. A foreign key between two different host types, or a host type and `bytea`, is `42804` (PostgreSQL accepts `inet` referencing `cidr` through `cidr`'s binary coercion; host types have none) |
 | expression or partial index over a host-typed expression | yes, as for any keyable type |
-| `USING gist` index | yes when the type registers a GiST opclass (§7); otherwise, for a type whose class has a constant key width (`int*`, `bool`, `bytes(n)`), the scalar `=` opclass as for the built-in type of its class ([gist.md §6](gist.md)); otherwise `42704` |
+| `USING gist` index | yes when the type registers a GiST opclass (§7); otherwise, for a column whose use's class (§8) has a constant key width (`int*`, `bool`, `bytes(n)`), the scalar `=` opclass as for the built-in type of its class ([gist.md §6](gist.md)); otherwise `42704` |
 | `USING gin` (over `host[]`) | yes — `array_ops`, its element terms the class's keys, as for the built-in type of its class ([gin.md](gin.md)); a host GIN opclass is a follow-on |
-| `EXCLUDE … WITH =` over a host-type column | yes for a type without a GiST opclass of its own and a class with a constant key width: the scalar `=` opclass, as for the built-in type of its class ([gist.md §7](gist.md)); otherwise, and with any host operator, `0A000` (follow-on) |
+| `EXCLUDE … WITH =` over a host-type column | yes for a type without a GiST opclass of its own and a use's class (§8) with a constant key width: the scalar `=` opclass, as for the built-in type of its class ([gist.md §7](gist.md)); otherwise, and with any host operator, `0A000` (follow-on) |
 | array element (`inet[]`), composite field, domain base | yes |
 | range subtype | no such type (`42704`) |
 | attached database table | `0A000`, as for every user-defined type (decided to change at [layout-classes.md](layout-classes.md) step 8, §14 item 14) |
@@ -756,7 +784,7 @@ whose acceptance is a follow-on — is `42704` *operator class "x" does not exis
 it. (PostgreSQL's `inet` has no *default* GiST opclass, so a PostgreSQL index needs the name; jed
 accepts it with or without.)
 
-## 8. Format (`format_version` 72)
+## 8. Format (`format_version` 73)
 
 The *Stable type codes* have **`25` = host type**, legal wherever a type is persisted: a column, a
 composite field, an array element descriptor, and a domain's base. After the code (in a column, in
@@ -797,13 +825,30 @@ the type registers an opclass, and the scalar `=` opclass's bound of its class o
 `host_inet_table`, `host_layouts_table`, `host_bool_table` and `bool_bits_table` goldens pin the shapes. Readers accept only the exact
 current version.
 
+**A use's class** (`format_version` 73, [layout-classes.md §13.7](layout-classes.md) 7i). The
+descriptor's `class` and `n` are the class of *this use*: `rule(typmod)` at a use with bit 5 set
+of a type with a class rule (§2.5), the registered class otherwise. Every byte rule above follows
+it, at a column, a composite field, an array element and a domain base alike; a value read back
+from any use is a value of the type in its registered lane form. A probe of an index over such a
+use by a value the use's class cannot hold (a constant, parameter or outer row of another use or of
+none) matches nothing when it is an equality — a B-tree or primary-key point, an `IN` element, a GIN
+element, the scalar `=` GiST opclass, a foreign-key check — and moves to the nearest key the class
+holds when it is a range bound, keeping exactly the rows the comparison keeps (layout-classes.md
+§13.7 7i item 6). An emptied probe reads nothing, as a `NULL` probe does; the plan and its estimate
+are the column's as for a value that fits. Whether a use takes the scalar `=` GiST opclass is its
+class's question: `tag(3)` (`bytes(3)`) takes it, `tag` (`varbytes`) does not.
+
 **A host column's constant default** ([layout-classes.md §13.1](layout-classes.md) item 5): a
 host-type column entry's `flags` take bit2 `has_default`, as a built-in scalar column's do, and
 the default's value-codec bytes (its class's codec) follow the descriptor. Bit2 and bit3
 (`default_is_expr`) stay mutually exclusive. A `DEFAULT` that is a bare literal (`NULL` included)
 converts when the DDL runs, by the column's store rule (its input's error is the DDL's), and is
 stored this way, exactly when a built-in scalar column's would be; any other default is expression
-text, as before. A `bytes(n)` default is `0x00` and its `n` bytes, and `NULL` is `0x01`.
+text, as before. A `bytes(n)` default is `0x00` and its `n` bytes, and `NULL` is `0x01`. A
+non-`NULL` constant default of a use whose class follows its typmod (§2.5) is stored as expression
+text instead: the value is converted when the DDL runs but applied to the typmod per row (§2.5),
+so it need not fit the use's class, and the reader of an unavailable type could not decode it in the
+registered class, which the file does not record.
 
 ## 9. A host type that is missing or changed on reopen
 
@@ -811,7 +856,11 @@ A file records each host type's identity where it is used (§8). When a database
 persisted host type whose name is not registered, or whose registered `component_id`, `version`,
 layout class (with its width), kind (§2.3) or GiST-opclass flag (§8) differs, or a use recorded
 with a typmod (§2.5) of a type now registered without one, is **unavailable**
-for that handle. The database opens; the verdict is per object
+for that handle. The class compared is the use's (§8, `format_version` 73): `rule(typmod)` of the
+registered class rule at a use recorded with a typmod, the registered class at any other use. So a
+rule that now names another class for a recorded typmod (or none of the type's lane value), or a
+rule added or removed where a use records a class other than the one it now gets, makes the type
+unavailable, as a changed class does. The database opens; the verdict is per object
 ([extensibility.md §11](extensibility.md)):
 
 - A statement that **references a column** whose type is or contains an unavailable host type
@@ -944,6 +993,16 @@ Two `varbytes` types exercise §2.3's kinds:
 |---|---|---|
 | `icase` | custom key: the body with ASCII `A`–`Z` lowered, so `'Abc' = 'aBC'` and `'a' < 'B'` | any text, kept as written (the body is its UTF-8) |
 | `opaque` | not comparable | any text, kept as written |
+
+Two types exercise §2.5's class rules, one per lane value (layout-classes.md §13.7 7i item 8):
+
+| Type | Class | Typmod and class rule | Text form |
+|---|---|---|---|
+| `tag` | `varbytes` | one modifier `n`, `1 … 255` (else `22023` *length for type tag must be between 1 and 255*); output `(n)`; class `bytes(n)`; apply: a shorter value is padded with spaces to `n` bytes, a longer one cut to `n` when explicit or when every byte past `n` is a space, else `22001` *value too long for type tag(n)*, as `char(n)` | printable ASCII (`0x20` … `0x7E`), kept as written (`22P02` otherwise) |
+| `scaled` | `int64` | one modifier `p`, `1 … 18` (else `22023` *precision for type scaled must be between 1 and 18*); output `(p)`; class `int16` for `p ≤ 4`, `int32` for `p ≤ 9`, `int64` otherwise; apply: `22003` *value out of range for type scaled(p)* when the absolute value is `10^p` or more, the value unchanged otherwise, in every context | as `ord64` |
+
+A `tag` or `scaled` without a typmod is the registered class's. Neither has functions or casts of
+its own: the I/O casts reach them.
 
 Two types exercise §2.5's typmods, one per apply form:
 

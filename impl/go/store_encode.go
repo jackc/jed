@@ -371,7 +371,12 @@ func coerceForStore(v Value, ty colType, tm typmod, notNull bool, colName string
 			return v, err
 		}
 		// A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false.
-		return storeHostTypmod(v, ty.Host, tm.Host, iz)
+		v, err = storeHostTypmod(v, ty.Host, tm.Host, iz)
+		if err != nil || ty.Host.classRule == nil {
+			return v, err
+		}
+		// Its result must fit the class the use stores in (layout-classes.md §13.7 7i item 5).
+		return v, ty.checkHostUse(v)
 	}
 	return storeValue(v, ty.Scalar, tm, notNull, colName, iz)
 }
@@ -1216,6 +1221,17 @@ func fkCascadeValue(v Value, target scalarType) (Value, error) {
 // converted value encodes to exactly the key bytes of every equal stored value. Same-type values
 // pass unchanged.
 func fkValueAs(target dataType, v Value) (Value, bool, error) {
+	if target.Host != nil && (v.kind == ValHost || v.kind == valUnfetched) {
+		// A host column whose class follows its typmod holds only the values its use's class holds
+		// (layout-classes.md §13.7 7i item 6): one it cannot hold has no equal there.
+		if hu := target.hostKeyUse(); hu != nil {
+			v, err := residentValue(v)
+			if err != nil {
+				return Value{}, false, err
+			}
+			return v, v.kind != ValHost || hu.fits(v), nil
+		}
+	}
 	t, ok := target.AsScalar()
 	if !ok {
 		return v, true, nil
@@ -1277,8 +1293,11 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 		// A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
 		return collatedTextKey(coll, bpcharTrim(value.str()))
 	case ValHost:
-		// A host value keys by its class (host-types.md §8): an integer as the integer of its width,
-		// a boolean as a boolean, bytes(n) as its n raw bytes (uuid-raw16 for bytes(16)), varbytes as a bytea.
+		// A host value keys by the class of the slot it keys into (host-types.md §8): an integer as
+		// the integer of its width, a boolean as a boolean, bytes(n) as its n raw bytes (uuid-raw16
+		// for bytes(16)), varbytes as a bytea. ty is that slot's carrier scalar (a column's use, whose
+		// class a class rule may make differ from the value's type's, layout-classes.md §13.7 7i, and
+		// the caller has checked the value fits it), or scalarNone to key by the value's own class.
 		if value.isBytea() {
 			return encodeTerminated([]byte(value.str())), nil
 		}
@@ -1286,9 +1305,12 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 			return encodeBool(value.num != 0), nil
 		}
 		if value.hostInline() {
+			if ty.IsInteger() {
+				return encodeInt(ty, value.num), nil
+			}
 			return encodeInt(value.hostType().carrier(), value.num), nil
 		}
-		if value.hostType().class() == layoutBytes {
+		if ty == scalarUuid || (ty != scalarBytea && value.hostType().class() == layoutBytes) {
 			return []byte(value.str()), nil
 		}
 		// A custom-key type keys by its key, under the same framing (host-types.md §2.3); without
@@ -1360,8 +1382,9 @@ func encodeTypedKey(ty dataType, value Value, coll *compiledCollation) ([]byte, 
 			return encodeArrayKey(scalarNone, value.arrayVal(), coll)
 		}
 		if ty.Array.hostPath() {
-			// Each host element keys by its class (encodeKeyValue's host arm).
-			return encodeArrayKey(scalarNone, value.arrayVal(), coll)
+			// Each host element keys by the class its use stores in (encodeKeyValue's host arm; the
+			// element reference records it, layout-classes.md §13.7 7i).
+			return encodeArrayKey(ty.Array.ScalarTy(), value.arrayVal(), coll)
 		}
 		return encodeArrayKey(ty.Array.ScalarTy(), value.arrayVal(), coll)
 	}

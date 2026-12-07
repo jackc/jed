@@ -1045,6 +1045,69 @@ change). The same kind of change as 7b; every rule of 7b applies, with these par
    `decimal_filter_scan`, `decimal_wide_sum_scan` and `interval_set_pk` join it. The whole suite is
    the gate.
 
+**7i. A host type's class follows its typmod** (decided 2026-12-07, §14 item 11; format v73). 7h put
+`decimal`'s rule on its entry; 7i opens the rule to host types, within one value form.
+
+1. **Registration.** A type that registers a typmod (host-types.md §2.5) may also register a
+   **class rule**: a pure function from a typmod to a class (Go `.WithClassRule(rule)`, Rust
+   `.with_class_rule(rule)`, TS `typmod.classOf`). The registered class is the class of every use
+   without a typmod. A class rule without a typmod, on a type with a custom key or that is not
+   comparable (host-types.md §2.3), or on a type with its own GiST opclass (§7) is `22023` at
+   registration.
+2. **One value form.** The rule may name only classes whose host form is the registered class's
+   (host-types.md §2.1): `int16`, `int32` or `int64` for an integer type (an `i64`), and
+   `bytes(n)` or `varbytes` for a bytes type (the body). A rule that returns another class (`bool`,
+   a class no host may claim, `bytes(n)` outside `1 … 255`) is `22023` *class rule for type NAME
+   returned class C* when the typmod is resolved, as `typmod_in`'s errors are. Every use of the type
+   therefore holds one form in memory, and nothing converts a value between uses.
+3. **Each persisted use takes its typmod's class.** A column, composite field, array element and
+   domain base declared `H(3)` take `rule(3)` for every byte rule of host-types.md §8: the value codec
+   body, the leaf slot and regions, the key image (and so the elided primary-key column), large
+   values, the GIN element terms and the statistics. The descriptor's existing class byte records it,
+   so there is no new field. Unlike `decimal`'s rule (7h item 2), the rule applies to every persisted
+   use, not only to table columns: a host type has no self-describing codec to fall back on. A
+   column's non-`NULL` constant default is the one exception to §13.1 item 5: it persists as
+   expression text, because the converted value is applied to the typmod only per row (host-types.md
+   §2.5) and so need not fit the use's class.
+4. **Values stay the type's.** Equality, order and hash in memory, every comparison, join, sort,
+   `GROUP BY`, `DISTINCT` and set operation, the lane form, the memory charge and the comparison
+   charges are the **registered** class's, so a value means the same in every use. This holds
+   because one form family has one order: the integers' numeric order at every width, and bytewise
+   order for `bytes(n)` and `varbytes`.
+5. **A value must fit its use's class.** `typmod_apply`'s result is checked against the use's class
+   with host-types.md §2.1's errors (`22003` outside an integer class's range, `22000` for a
+   `bytes(n)` body of another width), as for any class. A store into a use with a typmod always
+   calls `typmod_apply` first (§2.5), so a value of another typmod reaches the class check only
+   after the host has coerced it.
+6. **An index probe from another use.** A probe value (a constant, a parameter, an outer row) is
+   encoded into the indexed use's key class. If that class cannot hold it, an equality probe matches
+   nothing and a range bound moves to the nearest bound the class can hold. For an integer class, a
+   lower bound below the class's range or an upper bound above it is dropped, and a lower bound above
+   it or an upper bound below it matches nothing. For `bytes(n)`, a bound `b` of another length moves
+   whether it was inclusive or not: a lower bound shorter than `n` becomes `b ‖ 0x00…` inclusive and a
+   longer one `b[:n]` exclusive; an upper bound shorter than `n` becomes `b ‖ 0x00…` exclusive and a
+   longer one `b[:n]` inclusive. Each moved bound keeps exactly the rows the value comparison keeps.
+   The rule covers every probe that keys a value into the use's class: a primary-key or B-tree
+   bound, an `IN` list's points, a GIN element, the scalar `=` GiST opclass and a foreign-key check.
+   The plan, its estimate and its planned cost are those of an index probe of that column, as for a
+   value that fits; at run time a probe that matches nothing reads nothing, as a `NULL` probe does.
+7. **Format v73.** A host type's descriptor may record, at a use with a typmod, the class its rule
+   names, which may differ from the registered class. On reopen the type is available when, for every
+   use, the recorded class is `rule(typmod)` (or the registered class at a use without one);
+   otherwise it is unavailable (host-types.md §9), as a changed class is today. No byte layout
+   changes: v73 changes only what a valid descriptor may say, so every golden changes by its version
+   byte and the meta CRC, and one new golden pins a class-rule column.
+8. **The test extension.** `layouts` gains two types with class rules:
+   - `tag(n)`, a bytes type of class `varbytes` whose rule gives `bytes(n)`. Its `typmod_apply`
+     pads with spaces to `n`, and cuts when explicit or else raises `22001`, as `char(n)`.
+   - `scaled(p)`, an integer type of class `int64` whose rule gives `int16` for `p ≤ 4`, `int32`
+     for `p ≤ 9` and `int64` otherwise. Its `typmod_apply` raises `22003` when `|v| ≥ 10^p`.
+
+   The corpus file `types/host_class_rule.test` pins their storage (`jed_columns`, a primary key of
+   each, indexes probed with values that do not fit), errors and costs.
+9. **Benchmarks.** None of the built-in types moves: the reduced suite is the gate, as for every
+   step 7 change.
+
 ## 14. Decisions and open questions
 
 Taken with the approval of 2026-12-06. Items 2 and 4 are still open.
@@ -1097,7 +1160,8 @@ format v72); §13 says when each of the others lands.
     `int64` when small, a 16-byte slot when medium and variable width when large. Each persisted
     use already records its own class beside its own typmod (§9; host-types.md §8), so this needs
     no new descriptor field. `decimal`, whose slot already follows its typmod (v51, v61), is the
-    first user, at its step 7 change; the hook is open to host types in the same change.
+    first user (§13.7 7h); the hook opens to host types right after it (7i), within one value form
+    (decided 2026-12-07): a rule names only classes of the registered class's host form.
 12. **Casts are not special — decided.** Built-in casts (`spec/types/casts.toml`) become preloaded
     entries of the registry of host-types.md §5.2, of the same shape (function, context, cost) and
     resolved by one path, as built-in types become preloaded types. The rule that a registered

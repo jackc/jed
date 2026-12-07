@@ -709,8 +709,13 @@ func ginElementTerm(elem colType, v Value) ([]byte, error) {
 		if k, ok := hostKeyBytes(v); ok {
 			return encodeTerminated(cut(k)), nil
 		}
-		if !v.hostInline() && v.hostType().class() == layoutVarbytes {
+		if !v.hostInline() && elem.Scalar == scalarBytea {
+			// A varbytes element: its use's class (layout-classes.md §13.7 7i), whatever its type's.
 			return encodeTerminated(cut([]byte(v.str()))), nil
+		}
+		if !v.hostInline() {
+			// A bytes(n) element: its n raw bytes, the key of the use's class.
+			return cut([]byte(v.str())), nil
 		}
 		v = v.hostCarrier()
 	}

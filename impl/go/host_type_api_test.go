@@ -822,3 +822,159 @@ func TestHostTypeBoolClass(t *testing.T) {
 		t.Fatal("a bool-class value answers HostInt")
 	}
 }
+
+// crType is a varbytes test type whose typmod is its one modifier and whose class rule (when rule is
+// non-nil) names a class per typmod; its typmod_apply leaves the body unchanged, so a stored body of
+// another width reaches the use's class check (host-types.md §2.5; layout-classes.md §13.7 7i).
+func crType(rule jed.HostClassRule) *jed.HostType {
+	ty := jed.NewHostType("cr", "test/cr", func(s string) ([]byte, error) { return []byte(s), nil },
+		func(b []byte) string { return string(b) }).
+		WithTypmod(func(mods []int64) (int32, error) { return int32(mods[0]), nil },
+			func(tm int32) string { return "(" + strconv.Itoa(int(tm)) + ")" },
+			func(body []byte, _ int32, _ bool) ([]byte, error) { return body, nil })
+	if rule != nil {
+		ty = ty.WithClassRule(rule)
+	}
+	return ty
+}
+
+// crRule names bytes(n) for typmods 1 … 99 and, past that, the classes a rule may not name for a
+// bytes type: bool (100), bytes(0) (101), no class (102), int16 (103); varbytes otherwise.
+func crRule(tm int32) jed.HostClass {
+	switch {
+	case tm >= 1 && tm <= 99:
+		return jed.HostClassOfBytes(int(tm))
+	case tm == 100:
+		return jed.HostClassBool()
+	case tm == 101:
+		return jed.HostClassOfBytes(0)
+	case tm == 102:
+		return jed.HostClass{}
+	case tm == 103:
+		return jed.HostClassOfInt(jed.HostInt16)
+	}
+	return jed.HostClassVarbytes()
+}
+
+// TestHostTypeClassRule: a class rule's registration errors, the result-class errors where a typmod
+// is resolved, the use's class check (22000, which the layouts extension's tag cannot reach), and the
+// reopen verdict when the rule changes (host-types.md §2.5, §9; layout-classes.md §13.7 7i).
+func TestHostTypeClassRule(t *testing.T) {
+	in := func(s string) ([]byte, error) { return []byte(s), nil }
+	out := func(b []byte) string { return string(b) }
+	tmIn := func([]int64) (int32, error) { return 1, nil }
+	tmOut := func(int32) string { return "(1)" }
+	apply := func(b []byte, _ int32, _ bool) ([]byte, error) { return b, nil }
+	rule := func(int32) jed.HostClass { return jed.HostClassOfBytes(1) }
+	for _, c := range []struct {
+		ty   *jed.HostType
+		want string
+	}{
+		{jed.NewHostType("m", "test/m", in, out).WithClassRule(rule), "a class rule needs a type modifier"},
+		{
+			jed.NewHostType("m", "test/m", in, out).WithTypmod(tmIn, tmOut, apply).WithKey(func(b []byte) []byte { return b }).WithClassRule(rule),
+			"a class rule needs the class's own equality, order and key",
+		},
+		{
+			jed.NewHostType("m", "test/m", in, out).WithTypmod(tmIn, tmOut, apply).NotComparable().WithClassRule(rule),
+			"a class rule needs the class's own equality, order and key",
+		},
+	} {
+		err := jed.NewEnvironmentBuilder().RegisterType(c.ty)
+		var ee *jed.EngineError
+		if !errors.As(err, &ee) || ee.State.Code() != "22023" || !strings.Contains(ee.Message, c.want) {
+			t.Errorf("got %v, want 22023 %q", err, c.want)
+		}
+	}
+	// A type with a class rule takes no GiST opclass of its own.
+	b := jed.NewEnvironmentBuilder()
+	if err := b.RegisterType(crType(crRule)); err != nil {
+		t.Fatal(err)
+	}
+	op := &jed.HostGistOpclass{Name: "cr_ops", Union: func(a, _ []byte) []byte { return a }, Consistent: func([]byte, string, jed.Value) bool { return true }}
+	if err := b.RegisterGistOpclass("cr", op); stateOf(err) != "22023" || !strings.Contains(err.Error(), "a type with a class rule takes no GiST operator class") {
+		t.Errorf("RegisterGistOpclass: %v, want 22023", err)
+	}
+
+	path := filepath.Join(t.TempDir(), "cr.jed")
+	env := func(ty *jed.HostType) *jed.Environment {
+		b := jed.NewEnvironmentBuilder()
+		if err := b.RegisterType(ty); err != nil {
+			t.Fatal(err)
+		}
+		return b.Build()
+	}
+	db, err := jed.Create(path, jed.CreateOptions{Open: jed.OpenOptions{Environment: env(crType(crRule))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	// A rule naming a class outside the type's lane value is 22023 where the typmod is resolved.
+	for _, c := range []struct{ sql, msg string }{
+		{"SELECT 'x'::cr(100)", "class rule for type cr returned class bool"},
+		{"SELECT 'x'::cr(101)", "class rule for type cr returned class bytes(0)"},
+		{"CREATE TABLE z (v cr(102))", "class rule for type cr returned class none"},
+		{"CREATE TABLE z (v cr(103)[])", "class rule for type cr returned class int16"},
+	} {
+		_, err := db.Exec(ctx, c.sql)
+		var ee *jed.EngineError
+		if !errors.As(err, &ee) || ee.State.Code() != "22023" || !strings.Contains(ee.Message, c.msg) {
+			t.Errorf("%s: got %v, want 22023 %q", c.sql, err, c.msg)
+		}
+	}
+	for _, sql := range []string{
+		"CREATE TABLE t (id i32 PRIMARY KEY, v cr(3), w cr(200), u cr)",
+		"INSERT INTO t VALUES (1, 'abc', 'any length', 'free')",
+	} {
+		if _, err := db.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	// typmod_apply's result must fit the use's class: 22000 for a bytes(3) body of another width.
+	for _, sql := range []string{
+		"INSERT INTO t (id, v) VALUES (2, 'ab')",
+		"UPDATE t SET v = 'abcd'",
+	} {
+		_, err := db.Exec(ctx, sql)
+		var ee *jed.EngineError
+		if !errors.As(err, &ee) || ee.State.Code() != "22000" || !strings.Contains(ee.Message, "a value of host type cr must be 3 bytes") {
+			t.Errorf("%s: got %v, want 22000", sql, err)
+		}
+	}
+	db.Close()
+
+	// The same rule reads every use back.
+	db, err = jed.Open(path, jed.OpenOptions{Environment: env(crType(crRule))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := queryJoined(t, db, "SELECT v, w, u FROM t"); got != "abc|any length|free" {
+		t.Errorf("rows: %s", got)
+	}
+	db.Close()
+
+	// A rule that names another class for a recorded typmod, or no rule at all, makes the type
+	// unavailable for that handle (XX002 naming both layouts).
+	for _, c := range []struct {
+		rule jed.HostClassRule
+		msg  string
+	}{
+		{func(int32) jed.HostClass { return jed.HostClassVarbytes() }, "written with layout bytes(3), but layout varbytes is registered"},
+		{nil, "written with layout bytes(3), but layout varbytes is registered"},
+		{func(int32) jed.HostClass { return jed.HostClassOfBytes(4) }, "written with layout bytes(3), but layout bytes(4) is registered"},
+	} {
+		db, err = jed.Open(path, jed.OpenOptions{Environment: env(crType(c.rule))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Query(ctx, "SELECT v FROM t")
+		var ee *jed.EngineError
+		if !errors.As(err, &ee) || ee.State.Code() != "XX002" || !strings.Contains(ee.Message, c.msg) {
+			t.Errorf("got %v, want XX002 %q", err, c.msg)
+		}
+		if got := queryJoined(t, db, "SELECT id FROM t"); got != "1" {
+			t.Errorf("id: %s", got)
+		}
+		db.Close()
+	}
+}

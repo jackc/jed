@@ -100,7 +100,65 @@ type HostType struct {
 	typmodOut      HostTypmodOut
 	typmodApply    HostTypmodApply
 	intTypmodApply HostIntTypmodApply
+	// classRule is the type's class rule (WithClassRule, layout-classes.md §13.7 7i): the class a
+	// use with a typmod takes; nil when every use takes the registered class.
+	classRule HostClassRule
 }
+
+// HostClass is a layout class a class rule names (spec/design/host-types.md §2.1, §2.5): build
+// one with [HostClassOfInt], [HostClassOfBytes], [HostClassVarbytes] or [HostClassBool]. The zero
+// value names no class.
+type HostClass struct {
+	class layoutClass
+	width int
+	set   bool
+}
+
+// HostClassOfInt is the integer class c.
+func HostClassOfInt(c HostIntClass) HostClass {
+	switch c {
+	case HostInt16:
+		return HostClass{class: layoutInt16, set: true}
+	case HostInt32:
+		return HostClass{class: layoutInt32, set: true}
+	}
+	return HostClass{class: layoutInt64, set: true}
+}
+
+// HostClassOfBytes is the class bytes(n), whose values are exactly n bytes (1 ≤ n ≤ 255).
+func HostClassOfBytes(n int) HostClass { return HostClass{class: layoutBytes, width: n, set: true} }
+
+// HostClassVarbytes is the class varbytes, whose values are bytes of any length.
+func HostClassVarbytes() HostClass { return HostClass{class: layoutVarbytes, set: true} }
+
+// HostClassBool is the class bool. No class rule may name it (a bool-class type takes no type
+// modifier, and a rule names only its registered class's value form).
+func HostClassBool() HostClass { return HostClass{class: layoutBool, set: true} }
+
+// String names the class as jed's messages do: int16, bytes(3), varbytes, ….
+func (c HostClass) String() string {
+	switch {
+	case !c.set:
+		return "none"
+	case c.class == layoutBytes:
+		return fmt.Sprintf("bytes(%d)", c.width)
+	}
+	return layoutClasses[c.class].name
+}
+
+// HostClassRule is a type's class rule (spec/design/host-types.md §2.5; layout-classes.md §13.7
+// 7i): the layout class a use declared with typmod stores in. It must be a pure function of typmod
+// and may name only a class of the registered class's value form — int16, int32 or int64 for an
+// integer type, bytes(n) or varbytes for a bytes type.
+type HostClassRule func(typmod int32) HostClass
+
+// WithClassRule gives a type that takes a type modifier a class rule (spec/design/host-types.md
+// §2.5): a use declared with a typmod — a column, composite field, array element or domain base
+// written `t(3)` — stores, keys and indexes its values in rule(3)'s class, while its values keep the
+// registered class's form, equality and order everywhere else. RegisterType rejects it on a type
+// with no type modifier, a custom key or not comparable (SQLSTATE 22023), and RegisterGistOpclass on
+// a type that has one.
+func (t *HostType) WithClassRule(rule HostClassRule) *HostType { t.classRule = rule; return t }
 
 // HostTypmodIn turns the integer modifiers written after a type's name (`bounded(3)`: [3]) into its
 // typmod, a non-negative int32, or fails (spec/design/host-types.md §2.5). A returned *EngineError
@@ -349,6 +407,10 @@ type hostTypeEntry struct {
 	typmodOut      HostTypmodOut
 	typmodApply    HostTypmodApply
 	intTypmodApply HostIntTypmodApply
+	// classRule is a registered type's class rule (host-types.md §2.5; layout-classes.md §13.7 7i):
+	// the class a use with a typmod stores in. nil when every use takes the registered class (and on
+	// a placeholder, which carries the class its descriptor records).
+	classRule HostClassRule
 }
 
 // hasTypmod reports a type that registers a type modifier (host-types.md §2.5).
@@ -798,6 +860,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		family: e.family, scalar: e.scalar, inline: e.inline,
 		outputString: e.outputString, category: e.category, preferred: e.preferred,
 		typmodIn: e.typmodIn, typmodOut: e.typmodOut, typmodApply: e.typmodApply, intTypmodApply: e.intTypmodApply,
+		classRule: e.classRule,
 	}
 }
 
@@ -998,7 +1061,44 @@ func hostColType(e *hostTypeEntry) colType {
 		// decimal, interval) stores as its own scalar (layout-classes.md §13.7).
 		return colType{Scalar: e.scalar}
 	}
-	return colType{Scalar: e.carrier(), Host: e, Name: e.name}
+	return colType{Scalar: e.carrier(), hostWidth: e.width, Host: e, Name: e.name}
+}
+
+// hostUseColType is the storage type of a use of host type e that stores in class code (with bytes
+// width): the class's carrier scalar and width, with e (its registered form) for the values it
+// decodes (layout-classes.md §13.7 7i item 3). The class is e's own except at a use whose typmod a
+// class rule maps to another.
+func hostUseColType(e *hostTypeEntry, code, width uint8) colType {
+	if e.inline || !hostClassCodeOK[code] {
+		return hostColType(e)
+	}
+	ct := colType{Scalar: hostClassCarrier(hostClassOfCode[code]), Host: e, Name: e.name}
+	if hostClassOfCode[code] == layoutBytes {
+		ct.hostWidth = width
+	}
+	return ct
+}
+
+// hostClass is the class a host column's use stores in (layout-classes.md §13.7 7i): the class its
+// carrier scalar names, bytes(hostWidth) for scalarUuid. Meaningful only when ct.Host is set.
+func (ct *colType) hostClass() layoutClass { return carrierClass(ct.Scalar) }
+
+// carrierClass is the host class whose carrier is s (hostClassCarrier's inverse): varbytes for
+// bytea and any other scalar.
+func carrierClass(s scalarType) layoutClass {
+	switch s {
+	case scalarInt16:
+		return layoutInt16
+	case scalarInt32:
+		return layoutInt32
+	case scalarInt64:
+		return layoutInt64
+	case scalarBool:
+		return layoutBool
+	case scalarUuid:
+		return layoutBytes
+	}
+	return layoutVarbytes
 }
 
 // IsHost reports whether this is a type on the host path (hostPath): a host-registered type, uuid or
@@ -1425,6 +1525,27 @@ func (e *hostTypeEntry) checkInt(n int64) error {
 	return nil
 }
 
+// checkHostUse is the class error of a value of ct's host type that the class its use stores in
+// cannot hold (layout-classes.md §13.7 7i item 5), as host-types.md §2.1 raises one for the type's
+// own class: 22003 outside an integer class's range, 22000 for a bytes(n) body of another width. A
+// use's class is of its type's value form, so no other mismatch can arise.
+func (ct *colType) checkHostUse(v Value) error {
+	if v.kind != ValHost {
+		return nil
+	}
+	switch {
+	case ct.Scalar.IsInteger():
+		if !ct.Scalar.InRange(v.num) {
+			return newError(NumericValueOutOfRange, "value out of range for type "+ct.Host.name)
+		}
+	case ct.Scalar == scalarUuid:
+		if m := len(v.str()); m != int(ct.hostWidth) {
+			return newError(DataException, fmt.Sprintf("a value of host type %s must be %d bytes, not %d", ct.Host.name, ct.hostWidth, m))
+		}
+	}
+	return nil
+}
+
 // checkBytes is the 22000 of a bytes(n) value that is not n bytes long (host-types.md §2.1).
 func (e *hostTypeEntry) checkBytes(m int) error {
 	if e.class() == layoutBytes && m != int(e.width) {
@@ -1532,6 +1653,43 @@ func (e *hostTypeEntry) class() layoutClass { return hostClassOfCode[e.classCode
 
 // isIntClass reports an integer layout class.
 func (e *hostTypeEntry) isIntClass() bool { return layoutClasses[e.class()].integer }
+
+// useClass is the class (its descriptor code and bytes width) a use of the type declared with typmod
+// tm stores in (layout-classes.md §13.7 7i): its class rule's for a use with a typmod, the
+// registered class otherwise. ok is false when the rule names a class of another value form than the
+// registered class's (item 2) — int16, int32 or int64 for an integer type, bytes(n) with
+// 1 ≤ n ≤ 255 or varbytes for a bytes type — or no class at all.
+func (e *hostTypeEntry) useClass(tm *int32) (code, width uint8, ok bool) {
+	if tm == nil || e.classRule == nil {
+		return e.classCode, e.width, true
+	}
+	c := e.classRule(*tm)
+	if !c.set {
+		return 0, 0, false
+	}
+	switch rc := e.class(); {
+	case layoutClasses[rc].integer:
+		ok = layoutClasses[c.class].integer
+	case rc == layoutBytes || rc == layoutVarbytes:
+		ok = c.class == layoutVarbytes || (c.class == layoutBytes && c.width >= 1 && c.width <= 255)
+	}
+	if !ok {
+		return 0, 0, false
+	}
+	if c.class == layoutBytes {
+		width = uint8(c.width)
+	}
+	return layoutClasses[c.class].code, width, true
+}
+
+// checkClassRule is the 22023 of a class rule naming a class outside the registered class's value
+// form for typmod tm (layout-classes.md §13.7 7i item 2), raised where the typmod is resolved.
+func (e *hostTypeEntry) checkClassRule(tm int32) error {
+	if _, _, ok := e.useClass(&tm); ok {
+		return nil
+	}
+	return newError(InvalidParameterValue, fmt.Sprintf("class rule for type %s returned class %s", e.name, e.classRule(tm)))
+}
 
 // carrier is the built-in scalar whose byte rules a column of this type takes (host-types.md §8):
 // i16/i32/i64 for the integer classes, boolean for bool, uuid for bytes(n) (its width read from the
@@ -1660,6 +1818,16 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 			return newError(InvalidParameterValue, "host type "+t.name+": a bytes class takes its typmod with WithTypmod")
 		}
 	}
+	if t.classRule != nil {
+		// A class rule maps a typmod to a class, over the class's own equality, order and key
+		// (layout-classes.md §13.7 7i item 1).
+		switch {
+		case t.typmodIn == nil:
+			return newError(InvalidParameterValue, "host type "+t.name+": a class rule needs a type modifier")
+		case t.key != nil || t.notComparable:
+			return newError(InvalidParameterValue, "host type "+t.name+": a class rule needs the class's own equality, order and key")
+		}
+	}
 	kind := hostKindClass
 	switch {
 	case t.key != nil && t.notComparable:
@@ -1678,6 +1846,7 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 		classCode: layoutClasses[t.class].code, width: uint8(width), kind: kind, key: t.key,
 		category: t.category, preferred: t.preferred,
 		typmodIn: t.typmodIn, typmodOut: t.typmodOut, typmodApply: t.typmodApply, intTypmodApply: t.intTypmodApply,
+		classRule: t.classRule,
 	})
 	return nil
 }
@@ -1694,6 +1863,11 @@ func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOp
 	}
 	if e.gist != nil {
 		return newError(DuplicateObject, fmt.Sprintf("type %q already has a GiST operator class", typeName))
+	}
+	if e.classRule != nil {
+		// A type whose class follows its typmod has the scalar `=` opclass of each use's class, if
+		// any (layout-classes.md §13.7 7i item 1).
+		return newError(InvalidParameterValue, "host type "+typeName+": a type with a class rule takes no GiST operator class")
 	}
 	if e.isIntClass() || e.class() == layoutBool {
 		// An integer- or bool-class type has the scalar `=` opclass instead (host-types.md §7, a
@@ -1866,7 +2040,19 @@ func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
 		return &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, kind: ref.Kind, unavailable: "it is not registered"}
 	}
 	e := r.hostType(ref.Name)
-	identical := e != nil && e.componentID == ref.ComponentID && e.version == ref.Version && e.classCode == ref.ClassCode && e.width == ref.Width && e.ownGist() == ref.Gist && e.kind == ref.Kind
+	// The class a use records is its typmod's under the type's class rule, else the registered class
+	// (layout-classes.md §13.7 7i item 7); a use recorded with a typmod of a type now registered
+	// without one is unavailable below, whatever its class.
+	var useCode, useWidth uint8
+	useOK := false
+	if e != nil {
+		tm := ref.Typmod
+		if !e.hasTypmod() {
+			tm = nil
+		}
+		useCode, useWidth, useOK = e.useClass(tm)
+	}
+	identical := e != nil && e.componentID == ref.ComponentID && e.version == ref.Version && useOK && useCode == ref.ClassCode && useWidth == ref.Width && e.ownGist() == ref.Gist && e.kind == ref.Kind
 	if identical && (ref.Typmod == nil || e.hasTypmod()) {
 		return e
 	}
@@ -1881,8 +2067,12 @@ func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
 		// A use recorded with a typmod of a type now registered without one (host-types.md §9).
 		reason = "the database was written with a type modifier, but the registered type takes none"
 	} else if e != nil && e.componentID == ref.ComponentID && e.version == ref.Version {
+		if !useOK {
+			// The rule names no class of the registered value form for the recorded typmod.
+			useCode, useWidth = e.classCode, e.width
+		}
 		reason = fmt.Sprintf("the database was written with layout %s, but layout %s is registered",
-			hostLayoutName(ref.ClassCode, ref.Width, ref.Gist, ref.Kind), hostLayoutName(e.classCode, e.width, e.ownGist(), e.kind))
+			hostLayoutName(ref.ClassCode, ref.Width, ref.Gist, ref.Kind), hostLayoutName(useCode, useWidth, e.ownGist(), e.kind))
 	} else if e != nil {
 		reason = fmt.Sprintf("the database was written with component %q version %d, but component %q version %d is registered",
 			ref.ComponentID, ref.Version, e.componentID, e.version)

@@ -146,15 +146,16 @@ func (t scalarType) isClass(c layoutClass) bool {
 	return ok && row.class == c
 }
 
-// A column type's layout. A host column's colType carries its class's carrier scalar
-// (hostTypeEntry.carrier), which answers every layout question of an integer class exactly and of
-// bytes(16) exactly; a bytes(n) column of another width takes n from its entry. These are the
-// questions a stored column's bytes depend on, asked of a colType.
+// A column type's layout. A host column's colType carries the carrier scalar of the class its use
+// stores in (hostUseColType), which answers every layout question of an integer class exactly and
+// of bytes(16) exactly; a bytes(n) column of another width takes n from the colType (hostWidth).
+// These are the questions a stored column's bytes depend on, asked of a colType: they read the use's
+// class, never the entry's, which a class rule may make differ (layout-classes.md §13.7 7i).
 
 // hostBytesWidth is a bytes(n) host column's n; ok is false for every other column type.
 func (ct *colType) hostBytesWidth() (int, bool) {
-	if ct.Host != nil && ct.Host.class() == layoutBytes {
-		return int(ct.Host.width), true
+	if ct.Host != nil && ct.Scalar == scalarUuid {
+		return int(ct.hostWidth), true
 	}
 	return 0, false
 }

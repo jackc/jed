@@ -12,7 +12,9 @@
 # or after an integer key column (a multi-column GiST index, gist.md §5.2). The inet extension's host
 # types store type code 25 columns, inet[] arrays and inet_ops GiST bounds (host-types.md §7.1, §8);
 # the layouts extension's store a custom-key icase (B-tree and unique keys) and bounded(n) / step64(n)
-# typmods in the host type descriptor (host-types.md §2.3, §2.5, §8). Boolean and flag columns, and
+# typmods in the host type descriptor (host-types.md §2.3, §2.5, §8), and tag(n) / scaled(p) columns
+# whose class follows their typmod (format v73) store bytes(3), int16 and bytes(2) element keys and
+# values beside the registered int64. Boolean and flag columns, and
 # now and then a table of nothing else, store one bit per value (format v72, kind 7).
 
 description = "CREATE/DROP/ALTER of tables, indexes, columns, and sequences; REINDEX; enum ADD VALUE; ALTER DOMAIN; materialized views"
@@ -26,6 +28,7 @@ decimal_wide = 1
 time = 1
 host_inet = 1
 host_layouts = 1
+host_class_rule = 1
 bool = 250
 generated = 1
 gin = 1

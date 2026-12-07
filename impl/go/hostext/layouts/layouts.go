@@ -3,7 +3,8 @@
 // integer classes) and hex3, hex8 and hex16 (bytes(n)) — two varbytes types of the other kinds
 // (icase, a custom key; opaque, not comparable), label, a varbytes type of the string category with
 // an implicit cast to text (§2.4, §5.2, §5.3), and two types with a type modifier (§2.5) — bounded
-// (varbytes, a length) and step64 (int64, a step), and flag (the bool class) — with a few functions,
+// (varbytes, a length) and step64 (int64, a step), flag (the bool class), and tag and scaled, whose
+// class follows their typmod (layout-classes.md §13.7 7i) — with a few functions,
 // casts and an operator, so the corpus can exercise every class's bytes, keys and plans, a host
 // type's unification with a built-in one, and typmods — and six functions with lane kernels
 // (extensibility.md §4.2.1 "Lane kernels"), one or more per lane form — and six aggregates
@@ -50,7 +51,79 @@ var (
 	// flag is a host type of the bool class (layout-classes.md §13.7 7d): `yes` or `no`, stored,
 	// keyed and indexed as a boolean is, but not boolean.
 	flag = jed.NewHostBoolType("flag", ComponentID, flagInput, flagOutput)
+	// tag and scaled are types whose class follows their typmod (layout-classes.md §13.7 7i): tag is
+	// char(n) as a varbytes type whose use tag(n) stores in bytes(n), scaled an int64 whose use
+	// scaled(p) stores in the narrowest integer class that holds p decimal digits.
+	tag = jed.NewHostType("tag", ComponentID, tagInput, textOutput).
+		WithTypmod(tagTypmodIn, parenTypmodOut, tagApply).
+		WithClassRule(func(n int32) jed.HostClass { return jed.HostClassOfBytes(int(n)) })
+	scaled = jed.NewHostIntType("scaled", ComponentID, jed.HostInt64, ordInput, ordOutput).
+		WithIntTypmod(scaledTypmodIn, parenTypmodOut, scaledApply).
+		WithClassRule(scaledClass)
 )
+
+// tagInput keeps printable ASCII text (0x20–0x7E) as written, so a byte is a character.
+func tagInput(text string) ([]byte, error) {
+	for i := 0; i < len(text); i++ {
+		if text[i] < 0x20 || text[i] > 0x7E {
+			return nil, errInput
+		}
+	}
+	return []byte(text), nil
+}
+
+func tagTypmodIn(mods []int64) (int32, error) {
+	return oneModifier(mods, 1, 255, "length for type tag must be between 1 and 255")
+}
+
+// tagApply makes a value exactly n bytes, as char(n) does: a shorter one is padded with spaces; a
+// longer one is cut to n when explicit or when every byte past n is a space, else it raises 22001.
+func tagApply(body []byte, n int32, explicit bool) ([]byte, error) {
+	if len(body) <= int(n) {
+		out := make([]byte, n)
+		copy(out, body)
+		for i := len(body); i < int(n); i++ {
+			out[i] = ' '
+		}
+		return out, nil
+	}
+	if !explicit {
+		for _, c := range body[n:] {
+			if c != ' ' {
+				return nil, &jed.EngineError{State: jed.StringDataRightTruncation, Message: fmt.Sprintf("value too long for type tag(%d)", n)}
+			}
+		}
+	}
+	return body[:n], nil
+}
+
+func scaledTypmodIn(mods []int64) (int32, error) {
+	return oneModifier(mods, 1, 18, "precision for type scaled must be between 1 and 18")
+}
+
+// scaledApply raises 22003 for a value of more than p decimal digits (|v| ≥ 10^p) in every
+// context, and leaves any other value as it is.
+func scaledApply(v int64, p int32, _ bool) (int64, error) {
+	lim := int64(1)
+	for i := int32(0); i < p; i++ {
+		lim *= 10
+	}
+	if v <= -lim || v >= lim {
+		return 0, &jed.EngineError{State: jed.NumericValueOutOfRange, Message: fmt.Sprintf("value out of range for type scaled(%d)", p)}
+	}
+	return v, nil
+}
+
+// scaledClass is scaled's class rule: int16 for p ≤ 4, int32 for p ≤ 9, int64 otherwise.
+func scaledClass(p int32) jed.HostClass {
+	switch {
+	case p <= 4:
+		return jed.HostClassOfInt(jed.HostInt16)
+	case p <= 9:
+		return jed.HostClassOfInt(jed.HostInt32)
+	}
+	return jed.HostClassOfInt(jed.HostInt64)
+}
 
 // flagInput reads exactly `yes` or `no`.
 func flagInput(text string) (bool, error) {
@@ -439,11 +512,11 @@ func componentOf(name string, args []string) string {
 	return ComponentID + "/" + name + "(" + strings.Join(args, ",") + ")"
 }
 
-// Register adds the twelve types, their functions, the i64/ord64, i64/step64 and boolean/flag casts,
+// Register adds the fourteen types, their functions, the i64/ord64, i64/step64 and boolean/flag casts,
 // the implicit label → text cast, `ord64 + i64`, the six lane-kernel functions and the six
 // aggregates to b.
 func Register(b *jed.EnvironmentBuilder) error {
-	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag} {
+	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled} {
 		if err := b.RegisterType(t); err != nil {
 			return err
 		}
