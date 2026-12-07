@@ -502,8 +502,9 @@ impl HostTypeEntry {
     }
 
     /// The scalar a preloaded type's catalog family names (uuid: `ScalarType::Uuid`, bytea:
-    /// `ScalarType::Bytea`, the integers their own), the context a sibling literal adapts to as to a
-    /// built-in type (host-types.md §2.2); `None` for a host-registered type.
+    /// `ScalarType::Bytea`, the integers and the temporal types their own), the context a sibling
+    /// literal adapts to as to a built-in type (host-types.md §2.2); `None` for a host-registered
+    /// type.
     pub(crate) fn family_scalar(&self) -> Option<ScalarType> {
         match self.type_code {
             UUID_TYPE_CODE => Some(ScalarType::Uuid),
@@ -513,9 +514,11 @@ impl HostTypeEntry {
     }
 
     /// The scalar of a preloaded type whose values keep their built-in inline form and whose catalog
-    /// type is that scalar (the integers, layout-classes.md §13.7 7b): its values are never host
-    /// values and it never runs on the host path. `None` for every other entry, `uuid` and `bytea`
-    /// included (their catalog type is the host path, their inline value forms notwithstanding).
+    /// type is that scalar (the integers and the temporal types, layout-classes.md §13.7 7b, 7c):
+    /// its values are never host values and it never runs on the host path. It is the type's own
+    /// scalar, never its class's carrier (`date` is not `i32`; `time`, `timestamp` and
+    /// `timestamptz` are not `i64`). `None` for every other entry, `uuid` and `bytea` included
+    /// (their catalog type is the host path, their inline value forms notwithstanding).
     pub(crate) fn inline_scalar(&self) -> Option<ScalarType> {
         self.inline_scalar_of(self.type_code)
     }
@@ -525,6 +528,10 @@ impl HostTypeEntry {
             I16_TYPE_CODE => Some(ScalarType::Int16),
             I32_TYPE_CODE => Some(ScalarType::Int32),
             I64_TYPE_CODE => Some(ScalarType::Int64),
+            DATE_TYPE_CODE => Some(ScalarType::Date),
+            TIME_TYPE_CODE => Some(ScalarType::Time),
+            TIMESTAMP_TYPE_CODE => Some(ScalarType::Timestamp),
+            TIMESTAMPTZ_TYPE_CODE => Some(ScalarType::Timestamptz),
             _ => None,
         }
     }
@@ -895,9 +902,99 @@ pub(crate) fn i64_entry() -> &'static HostEntry {
 
 /// A preloaded integer's entry from its scalar's layout row.
 fn preloaded_int_entry(s: ScalarType, type_code: u8) -> HostEntry {
+    preloaded_inline_entry(
+        s,
+        type_code,
+        Arc::new(move |text: &str| crate::executor::parse_int_literal(text, s)),
+        Arc::new(|v: i64| v.to_string()),
+    )
+}
+
+/// The stable type codes of `date`, `time`, `timestamp` and `timestamptz` (format.md), the codes
+/// their preloaded entries persist by (layout-classes.md §13.7 7c): never a code-25 descriptor.
+pub(crate) const DATE_TYPE_CODE: u8 = 16;
+pub(crate) const TIME_TYPE_CODE: u8 = 24;
+pub(crate) const TIMESTAMP_TYPE_CODE: u8 = 9;
+pub(crate) const TIMESTAMPTZ_TYPE_CODE: u8 = 10;
+
+/// The preloaded temporal types (layout-classes.md §13.7 7c, host-types.md §2.2): `date` of class
+/// `int32`, `time`, `timestamp` and `timestamptz` of class `int64`, from their scalars.toml rows
+/// (category `D`, `timestamptz` the preferred one), entered sixth to ninth after `i64`. Their input
+/// and output are the existing literal parsing and canonical rendering (`date_in`/`date_out`,
+/// `time_in`/`time_out`, `timestamp_in`/`timestamp_out`, `timestamptz_in`/`timestamptz_out`:
+/// date.md §2–§3, time.md §2–§3, timestamp.md §3–§4), with their `22007`/`22008` texts; the
+/// zone-free, clock-free form: `timestamptz`'s reads an offset-less input as UTC and renders the
+/// canonical `+00`, and none reads `now`, `today` or the other clock-relative specials. Like the
+/// integers' their values stay inline (`Value::Date`, `Value::Time`, `Value::Timestamp`,
+/// `Value::Timestamptz`) and their catalog type stays `Type::Scalar` of their own scalar, never
+/// their class's carrier: the entries are type-level only. The session-zone input and rendering,
+/// the specials and every cast stay the intrinsic ones (7c item 3).
+pub(crate) fn date_entry() -> &'static HostEntry {
+    static DATE: OnceLock<HostEntry> = OnceLock::new();
+    DATE.get_or_init(|| {
+        preloaded_inline_entry(
+            ScalarType::Date,
+            DATE_TYPE_CODE,
+            Arc::new(|text: &str| crate::date::parse_date(text).map(i64::from)),
+            // A date value is an i32 day count (Value::Date); the entry's output takes it widened.
+            Arc::new(|v: i64| crate::date::render_date(v as i32)),
+        )
+    })
+}
+
+/// The preloaded `time` ([`date_entry`]).
+pub(crate) fn time_entry() -> &'static HostEntry {
+    static TIME: OnceLock<HostEntry> = OnceLock::new();
+    TIME.get_or_init(|| {
+        preloaded_inline_entry(
+            ScalarType::Time,
+            TIME_TYPE_CODE,
+            Arc::new(crate::time::parse_time),
+            Arc::new(crate::time::render_time),
+        )
+    })
+}
+
+/// The preloaded `timestamp` ([`date_entry`]).
+pub(crate) fn timestamp_entry() -> &'static HostEntry {
+    static TIMESTAMP: OnceLock<HostEntry> = OnceLock::new();
+    TIMESTAMP.get_or_init(|| {
+        preloaded_inline_entry(
+            ScalarType::Timestamp,
+            TIMESTAMP_TYPE_CODE,
+            Arc::new(crate::timestamp::parse_timestamp),
+            Arc::new(crate::timestamp::render_timestamp),
+        )
+    })
+}
+
+/// The preloaded `timestamptz` ([`date_entry`]): its input and output taken in UTC.
+pub(crate) fn timestamptz_entry() -> &'static HostEntry {
+    static TIMESTAMPTZ: OnceLock<HostEntry> = OnceLock::new();
+    TIMESTAMPTZ.get_or_init(|| {
+        preloaded_inline_entry(
+            ScalarType::Timestamptz,
+            TIMESTAMPTZ_TYPE_CODE,
+            Arc::new(|text: &str| {
+                crate::timestamp::parse_timestamptz(text, &crate::timezone::ZoneRef::Fixed(0))
+            }),
+            Arc::new(crate::timestamp::render_timestamptz),
+        )
+    })
+}
+
+/// A preloaded entry of an integer class whose values stay inline (an integer, a temporal type:
+/// layout-classes.md §13.7 7b, 7c): its class, category and preferred flag from its scalar's layout
+/// row, `input` and `output` as its I/O.
+fn preloaded_inline_entry(
+    s: ScalarType,
+    type_code: u8,
+    input: HostIntInput,
+    output: HostIntOutput,
+) -> HostEntry {
     let class = match s {
         ScalarType::Int16 => LayoutClass::Int16,
-        ScalarType::Int32 => LayoutClass::Int32,
+        ScalarType::Int32 | ScalarType::Date => LayoutClass::Int32,
         _ => LayoutClass::Int64,
     };
     HostEntry(Arc::new(HostTypeEntry {
@@ -907,10 +1004,8 @@ fn preloaded_int_entry(s: ScalarType, type_code: u8) -> HostEntry {
         layout: HostLayout::of_class(class, 0),
         input: None,
         output: None,
-        int_input: Some(Arc::new(move |text: &str| {
-            crate::executor::parse_int_literal(text, s)
-        })),
-        int_output: Some(Arc::new(|v: i64| v.to_string())),
+        int_input: Some(input),
+        int_output: Some(output),
         gist: None,
         key: None,
         unavailable: None,
@@ -923,9 +1018,10 @@ fn preloaded_int_entry(s: ScalarType, type_code: u8) -> HostEntry {
 }
 
 /// The preloaded type the catalog family of scalar `s` names (`uuid`, `bytea`, `i16`, `i32`,
-/// `i64` — host-types.md §2.2), or `None`. A body-held one (`uuid`, `bytea`) is the catalog type
-/// itself ([`crate::types::Type::of_scalar`]); an integer's catalog type is its scalar, bound to this
-/// entry.
+/// `i64`, `date`, `time`, `timestamp`, `timestamptz` — host-types.md §2.2), or `None`. A
+/// body-held one (`uuid`, `bytea`) is the catalog type itself
+/// ([`crate::types::Type::of_scalar`]); an integer's or a temporal type's catalog type is its own
+/// scalar, bound to this entry.
 pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
     match s {
         ScalarType::Uuid => Some(uuid_entry()),
@@ -933,13 +1029,17 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
         ScalarType::Int16 => Some(i16_entry()),
         ScalarType::Int32 => Some(i32_entry()),
         ScalarType::Int64 => Some(i64_entry()),
+        ScalarType::Date => Some(date_entry()),
+        ScalarType::Time => Some(time_entry()),
+        ScalarType::Timestamp => Some(timestamp_entry()),
+        ScalarType::Timestamptz => Some(timestamptz_entry()),
         _ => None,
     }
 }
 
 /// The body-held preloaded type named `name` (the canonical name; neither `uuid` nor `bytea` has an
-/// alias), if any. The integers are named through [`ScalarType::from_name`] (their aliases
-/// included) and answer there as the built-in scalar each is bound to.
+/// alias), if any. The integers and the temporal types are named through [`ScalarType::from_name`]
+/// (their aliases included) and answer there as the built-in scalar each is bound to.
 pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
     match name {
         "uuid" => Some(uuid_entry()),
@@ -1120,8 +1220,8 @@ impl Eq for SigType {}
 
 impl SigType {
     /// The signature type of a type entry. A preloaded type is the built-in scalar its catalog
-    /// family names (`uuid`, `bytea`, the integers), as a host function declares it by name
-    /// (host-types.md §2.2), so a persisted signature writes the same bytes.
+    /// family names (`uuid`, `bytea`, the integers, the temporal types), as a host function
+    /// declares it by name (host-types.md §2.2), so a persisted signature writes the same bytes.
     pub(crate) fn of_entry(e: &HostTypeEntry) -> SigType {
         if let Some(s) = e.family_scalar() {
             return SigType::Scalar(s);
@@ -1564,9 +1664,13 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
         return Ok(Value::Bytea(byteain(text)?));
     }
     if let Some(s) = e.inline_scalar() {
-        // A preloaded integer: int2in/int4in/int8in straight to the inline value, never a host
-        // value (layout-classes.md §13.7 7b).
-        return Ok(Value::Int(crate::executor::parse_int_literal(text, s)?));
+        // An inline preloaded type (an integer, a temporal type): its input straight to its own
+        // scalar's inline value, never a host value (layout-classes.md §13.7 7b, 7c).
+        let input = e
+            .int_input
+            .as_ref()
+            .expect("an inline preloaded type has an input");
+        return Ok(inline_value(s, input(text)?));
     }
     if e.unavailable.is_some() {
         return Err(e.unavailable_err());
@@ -1587,6 +1691,20 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
     let body = input(text)?;
     e.check_bytes(body.len())?;
     Ok(host_value_of(e, body))
+}
+
+/// The inline value of scalar `s` (an inline preloaded type's, [`HostTypeEntry::inline_scalar`])
+/// holding `n`, built with the scalar's own value form: an integer's [`Value::Int`], a temporal
+/// type's [`Value::Date`] (a day count `n` the date input produced, so within `i32`),
+/// [`Value::Time`], [`Value::Timestamp`] or [`Value::Timestamptz`].
+fn inline_value(s: ScalarType, n: i64) -> Value {
+    match s {
+        ScalarType::Date => Value::Date(n as i32),
+        ScalarType::Time => Value::Time(n),
+        ScalarType::Timestamp => Value::Timestamp(n),
+        ScalarType::Timestamptz => Value::Timestamptz(n),
+        _ => Value::Int(n),
+    }
 }
 
 // ---- registration helpers ----------------------------------------------------------------------
@@ -2103,5 +2221,130 @@ mod tests {
             "22003"
         );
         assert_eq!(parse_host(i32_entry(), "32768").unwrap(), Value::Int(32768));
+    }
+
+    /// date, time, timestamp and timestamptz are the preloaded types of classes int32 and int64
+    /// (layout-classes.md §13.7 7c): their entries are type-level only, their catalog type is their
+    /// own scalar bound to the entry (never their class's carrier: date is not i32, the others are
+    /// not i64), their input is the zone-free, clock-free literal parsing with its 22007/22008 and
+    /// their output the canonical rendering, and their values stay inline in the scalar's own form.
+    /// The SQL and host-API side is tests/host_types.rs `temporal_types_are_preloaded_types`.
+    /// Mirrors impl/go TestTemporalTypesArePreloadedTypes.
+    #[test]
+    fn temporal_types_are_preloaded_entries() {
+        let registry = HostTypeRegistry::default();
+        for (e, s, code, class, preferred, alias, input, value, output) in [
+            (
+                date_entry(),
+                ScalarType::Date,
+                16,
+                LayoutClass::Int32,
+                false,
+                "date",
+                " 2026-12-07 ",
+                Value::Date(crate::date::parse_date("2026-12-07").unwrap()),
+                "2026-12-07",
+            ),
+            (
+                time_entry(),
+                ScalarType::Time,
+                24,
+                LayoutClass::Int64,
+                false,
+                "time without time zone",
+                "04:05:06.5",
+                Value::Time(crate::time::parse_time("04:05:06.5").unwrap()),
+                "04:05:06.5",
+            ),
+            (
+                timestamp_entry(),
+                ScalarType::Timestamp,
+                9,
+                LayoutClass::Int64,
+                false,
+                "timestamp without time zone",
+                "2026-12-07 04:05:06",
+                Value::Timestamp(crate::timestamp::parse_timestamp("2026-12-07 04:05:06").unwrap()),
+                "2026-12-07 04:05:06",
+            ),
+            (
+                timestamptz_entry(),
+                ScalarType::Timestamptz,
+                10,
+                LayoutClass::Int64,
+                true,
+                "timestamp with time zone",
+                "2026-12-07 04:05:06-02",
+                Value::Timestamptz(
+                    crate::timestamp::parse_timestamp("2026-12-07 06:05:06").unwrap(),
+                ),
+                "2026-12-07 06:05:06+00",
+            ),
+        ] {
+            let name = s.canonical_name();
+            assert!(e.preloaded() && e.unavailable.is_none(), "{name}");
+            assert_eq!(e.name, name);
+            assert_eq!(e.inline_scalar(), Some(s), "{name}");
+            assert_eq!(e.family_scalar(), Some(s), "{name}");
+            assert_eq!(e.type_code, code, "{name}");
+            assert_eq!(
+                e.type_code,
+                crate::format::type_code_for_scalar(s),
+                "{name}"
+            );
+            assert_eq!(e.class(), class, "{name}");
+            assert!(e.is_int() && !e.is_uuid() && !e.is_bytea(), "{name}");
+            assert!(
+                Arc::ptr_eq(&preloaded_of_scalar(s).unwrap().0, &e.0),
+                "{name}"
+            );
+            assert_eq!((e.category, e.preferred), (b'D', preferred), "{name}");
+            // The catalog type is the type's own scalar, never its class's carrier nor the host
+            // path; the signature type is the scalar.
+            assert_eq!(Type::of_entry(e), Type::Scalar(s), "{name}");
+            assert_eq!(Type::of_scalar(s), Type::Scalar(s), "{name}");
+            assert_ne!(e.carrier(), s, "{name}");
+            assert_ne!(Type::of_entry(e), Type::of_scalar(e.carrier()), "{name}");
+            let t = Type::of_scalar(s);
+            assert!(!t.is_host() && !t.is_integer(), "{name}");
+            assert_eq!(SigType::of_entry(e), SigType::Scalar(s), "{name}");
+            for n in [name, alias] {
+                assert_eq!(ScalarType::from_name(n), Some(s), "{n}");
+                assert_eq!(registry.sig_type(n).unwrap(), SigType::Scalar(s), "{n}");
+                assert!(builtin_type_name(n), "{n}");
+                assert!(registry.named(n).is_none(), "{n} is not on the host path");
+            }
+            // The input is the existing literal parsing; the value is the scalar's own inline
+            // form; the output is the canonical rendering.
+            let v = parse_host(e, input).unwrap();
+            assert_eq!(v, value, "{name} input {input:?}");
+            let n = match v {
+                Value::Date(d) => i64::from(d),
+                Value::Time(n) | Value::Timestamp(n) | Value::Timestamptz(n) => n,
+                ref v => panic!("{name} input: {v:?}"),
+            };
+            assert_eq!((e.int_output.as_ref().unwrap())(n), output, "{name}");
+            assert_eq!(v.render(), output, "{name}");
+            // Malformed input is 22007 (never 22P02); the clock-relative specials are not the
+            // entry's (it reads no clock).
+            for bad in ["x", "now", "today"] {
+                assert_eq!(
+                    parse_host(e, bad).unwrap_err().code(),
+                    "22007",
+                    "{name} input {bad:?}"
+                );
+            }
+        }
+        assert_eq!(
+            parse_host(date_entry(), "2026-13-01").unwrap_err().code(),
+            "22008"
+        );
+        // timestamptz's entry reads an offset-less input in UTC, never the session zone.
+        assert_eq!(
+            parse_host(timestamptz_entry(), "2026-12-07 04:05:06")
+                .unwrap()
+                .render(),
+            "2026-12-07 04:05:06+00"
+        );
     }
 }

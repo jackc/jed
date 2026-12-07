@@ -33,16 +33,29 @@ import {
 import { Engine, execute, loadEngine } from "../src/tooling.ts";
 import { toImage, typeCodeForScalar } from "../src/format.ts";
 import {
+  bodyPreloadedOfScalar,
+  DATE_HOST,
   I16_HOST,
   I32_HOST,
   I64_HOST,
   parseTypeInput,
   preloadedOfScalar,
+  TIME_HOST,
+  TIMESTAMP_HOST,
+  TIMESTAMPTZ_HOST,
   validHostDescriptor,
 } from "../src/host_type.ts";
 import { colTypeHost, hostColType, scalarColType } from "../src/catalog.ts";
 import { hostT, scalarT, scalarTypeFromName, typeScalar } from "../src/types.ts";
-import { boolValue, intValue, render, textValue } from "../src/value.ts";
+import {
+  boolValue,
+  dateValue,
+  intValue,
+  render,
+  textValue,
+  timestamptzValue,
+  timestampValue,
+} from "../src/value.ts";
 import { specPath } from "./tomlmini.ts";
 import { bytesEqual } from "./util.ts";
 
@@ -511,8 +524,271 @@ test("the integers are preloaded types", () => {
     assert.ok(id!.kind === "scalar" && id!.entry === I32_HOST);
     assert.ok(i!.kind === "scalar" && i!.entry === I64_HOST);
     assert.ok(n!.kind === "host" && n!.name === "n64", "column n is the host type n64");
-    assert.ok(d!.kind === "scalar" && d!.scalar === "date" && d!.entry === undefined, "date");
+    assert.ok(d!.kind === "scalar" && d!.scalar === "date" && d!.entry === DATE_HOST, "date");
+    assert.ok(d!.kind === "scalar" && d!.entry !== I32_HOST, "date is never i32");
     assert.ok(s!.kind === "array" && s!.elem === scalarT("i16"), "smallint[]");
+  }
+});
+
+// date, time, timestamp and timestamptz are preloaded types of classes int32 and int64
+// (layout-classes.md §13.7 7c): their names (aliases included) are built-in names, their values stay
+// inline and are never host values, a host function over one resolves and receives the inline value,
+// and a type's identity is its own, never its class's carrier (date is not i32; time, timestamp and
+// timestamptz are not i64) nor a host type of its class. Mirrors Go's
+// TestTemporalTypesArePreloadedTypes.
+test("the temporal types are preloaded types", () => {
+  for (const [e, st, code, cls, preferred, lookup, input, kind, output] of [
+    [DATE_HOST, "date", 16, "int32", false, "date", " 2026-12-07 ", "date", "2026-12-07"],
+    [
+      TIME_HOST,
+      "time",
+      24,
+      "int64",
+      false,
+      "time without time zone",
+      "04:05:06.5",
+      "time",
+      "04:05:06.5",
+    ],
+    [
+      TIMESTAMP_HOST,
+      "timestamp",
+      9,
+      "int64",
+      false,
+      "timestamp without time zone",
+      "2026-12-07 04:05:06",
+      "timestamp",
+      "2026-12-07 04:05:06",
+    ],
+    [
+      TIMESTAMPTZ_HOST,
+      "timestamptz",
+      10,
+      "int64",
+      true,
+      "timestamp with time zone",
+      "2026-12-07 04:05:06-02",
+      "timestamptz",
+      "2026-12-07 06:05:06+00",
+    ],
+  ] as const) {
+    assert.ok(
+      e.preloaded() && e.inline && e.scalar === st && e.typeCode === code && e.cls === cls,
+      `${st}: entry`,
+    );
+    assert.equal(e.typeCode, typeCodeForScalar(st), `${st}: stable code`);
+    assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
+    assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
+    assert.equal(e.category, "D", `${st}: category`);
+    assert.equal(e.preferred, preferred, `${st}: preferred`);
+    assert.equal(scalarTypeFromName(lookup), st, `${st}: ${lookup}`);
+    // The catalog binding names the entry; every scalar reader reads the entry's own scalar, never
+    // its class's carrier.
+    const dt = scalarT(st);
+    assert.ok(dt.kind === "scalar" && dt.scalar === st && dt.entry === e, `${st}: Type`);
+    assert.equal(typeScalar(dt), st);
+    assert.notEqual(dt, scalarT(cls === "int32" ? "i32" : "i64"), `${st}: not its carrier`);
+    assert.equal(hostT(e), dt, `${st}: hostT`);
+    assert.deepStrictEqual(hostColType(e), scalarColType(st), `${st}: hostColType`);
+    assert.equal(colTypeHost(hostColType(e)), null, `${st}: stored inline`);
+    // The input is the existing literal parsing (22007/22008), the output the canonical render; the
+    // value is the type's own inline form.
+    const v = parseTypeInput(e, input);
+    assert.equal(v.kind, kind, `${st}: input`);
+    const n = v.kind === "date" ? v.days : "micros" in v ? v.micros : null;
+    assert.equal(e.intOutput!(n!), output, `${st}: output`);
+    assert.equal(
+      stateOf(() => parseTypeInput(e, "x")),
+      "22007",
+      `${st}: input x`,
+    );
+    // The entry's I/O never reads the clock-relative specials.
+    assert.notEqual(
+      stateOf(() => parseTypeInput(e, "now")),
+      "",
+      `${st}: input now`,
+    );
+  }
+  assert.equal(
+    stateOf(() => parseTypeInput(DATE_HOST, "2026-13-01")),
+    "22008",
+    "date input 2026-13-01",
+  );
+  // timestamptz_in reads an offset-less input as UTC, never the session zone.
+  assert.deepStrictEqual(
+    parseTypeInput(TIMESTAMPTZ_HOST, "2026-12-07 04:05:06"),
+    parseTypeInput(TIMESTAMPTZ_HOST, "2026-12-07 04:05:06+00"),
+    "timestamptz input without an offset",
+  );
+  const decimalIn = (s: string): bigint => BigInt(s);
+  const decimalOut = (v: bigint): string => v.toString();
+  const b: EnvironmentBuilder = Environment.builder();
+  for (const name of [
+    "date",
+    "time",
+    "timestamp",
+    "timestamptz",
+    "time without time zone",
+    "timestamp without time zone",
+    "timestamp with time zone",
+  ]) {
+    const got = stateOf(() =>
+      b.registerType({
+        name,
+        componentId: "test/t",
+        class: "int64",
+        input: decimalIn,
+        output: decimalOut,
+      }),
+    );
+    if (!name.includes(" ")) assert.equal(got, "42710", `registerType(${name})`);
+    // An alias is not a host type name at all (42602 before the built-in check).
+    else assert.notEqual(got, "", `registerType(${name})`);
+  }
+  b.registerType({
+    name: "n64",
+    componentId: "test/n64",
+    class: "int64",
+    input: decimalIn,
+    output: decimalOut,
+  });
+  b.registerType({
+    name: "n32",
+    componentId: "test/n32",
+    class: "int32",
+    input: decimalIn,
+    output: decimalOut,
+  });
+  let sawTz = "";
+  let sawDate = "";
+  b.registerFunction({
+    name: "tz_next",
+    argTypes: ["timestamp with time zone"],
+    result: "timestamptz",
+    kernel: (a) => {
+      const v = a[0]!;
+      sawTz = v.kind;
+      if (v.kind !== "timestamptz") throw new Error("an inline timestamptz argument");
+      return timestamptzValue(v.micros + 1_000_000n);
+    },
+  });
+  b.registerFunction({
+    name: "date_next",
+    argTypes: ["date"],
+    result: "date",
+    kernel: (a) => {
+      const v = a[0]!;
+      sawDate = v.kind;
+      if (v.kind !== "date") throw new Error("an inline date argument");
+      return dateValue(v.days + 1n);
+    },
+  });
+  b.registerFunction({
+    name: "date_ts",
+    argTypes: ["date"],
+    result: "timestamp",
+    kernel: (a) => {
+      const v = a[0]!;
+      if (v.kind !== "date") throw new Error("an inline date argument");
+      return timestampValue(v.days * 86_400_000_000n);
+    },
+  });
+  // A cast between two temporal types is between two built-in types.
+  assert.equal(
+    stateOf(() =>
+      b.registerCast({
+        source: "date",
+        target: "timestamp",
+        function: "date_ts",
+        context: "explicit",
+      }),
+    ),
+    "0A000",
+    "registerCast(date, timestamp)",
+  );
+  const env = b.build();
+  const create =
+    "CREATE TABLE t (id i32 PRIMARY KEY, d date, ts timestamp(3), tz timestamptz, n64 n64, n32 n32, tsa timestamp(2)[])";
+  const insert =
+    "INSERT INTO t VALUES (1, '2026-12-07', '2026-12-07 04:05:06.12345', '2026-12-07 04:05:06+00', '7', '8', ARRAY['2026-12-07 04:05:06.129'::timestamp])";
+  const path = join(scratch, "temporal_preloaded.jed");
+  let db = createDatabase(path, { skipFsync: true, environment: env });
+  db.execute(create);
+  db.execute(insert);
+  db.close();
+  db = openDatabase(path, { environment: env });
+  try {
+    const one = (sql: string): Value => [...db.query(sql)][0]![0]!;
+    for (const q of ["SELECT date_next('2026-12-07')", "SELECT date_next(d) FROM t"]) {
+      sawDate = "";
+      const v = one(q);
+      assert.ok(v.kind === "date" && render(v) === "2026-12-08" && sawDate === "date", q);
+    }
+    for (const q of ["SELECT tz_next('2026-12-07 04:05:06+00')", "SELECT tz_next(tz) FROM t"]) {
+      sawTz = "";
+      assert.ok(one(q).kind === "timestamptz" && sawTz === "timestamptz", q);
+    }
+    const ts = one("SELECT ts FROM t");
+    assert.ok(ts.kind === "timestamp" && render(ts) === "2026-12-07 04:05:06.123", "SELECT ts");
+    assert.equal(one("SELECT d FROM t").kind, "date", "SELECT d");
+    // An integer-class host type is not a temporal type of its class (layout-classes.md §13.7 7c
+    // item 5).
+    for (const sql of [
+      "SELECT n64 = ts FROM t",
+      "SELECT ts = n64 FROM t",
+      "SELECT n64 = tz FROM t",
+      "UPDATE t SET ts = n64",
+      "UPDATE t SET n64 = ts",
+      "SELECT n32 = d FROM t",
+      "SELECT d = n32 FROM t",
+      "UPDATE t SET d = n32",
+      "UPDATE t SET n32 = d",
+    ]) {
+      assert.match(run(db, sql), /^ERROR 42804:/, sql);
+    }
+    assert.equal(
+      run(db, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"),
+      "i32; date; timestamp(3); timestamptz; n64; n32; timestamp(2)[]",
+      "jed_columns types",
+    );
+    // DDL over the names answers as over any built-in type name (here bool).
+    for (const ddl of [
+      "DROP TYPE %s",
+      "ALTER TYPE %s ADD VALUE 'x'",
+      "ALTER TYPE %s RENAME TO z",
+      "CREATE TYPE %s AS ENUM ('a')",
+    ]) {
+      const want = stateOf(() => db.execute(ddl.replace("%s", "bool")));
+      for (const name of ["date", "time", "timestamp", "timestamptz"]) {
+        assert.equal(
+          stateOf(() => db.execute(ddl.replace("%s", name))),
+          want,
+          `${ddl} ${name}`,
+        );
+      }
+    }
+  } finally {
+    db.close();
+  }
+  // The column types after DDL and after a reopen: each is bound to its own preloaded entry (date
+  // is never i32), and timestamp(3) and timestamp(2)[] keep their typmods.
+  const eng = new Engine(env);
+  execute(eng, create);
+  const reloaded = loadEngine(toImage(eng, 4096, 1n), env);
+  for (const table of [eng.table("t")!, reloaded.table("t")!]) {
+    const cols = table.columns;
+    const [d, ts, tz] = [cols[1]!.type, cols[2]!.type, cols[3]!.type];
+    assert.equal(d, scalarT("date"));
+    assert.equal(ts, scalarT("timestamp"));
+    assert.equal(tz, scalarT("timestamptz"));
+    assert.ok(d.kind === "scalar" && d.entry === DATE_HOST && d.entry !== I32_HOST, "date");
+    assert.ok(ts.kind === "scalar" && ts.entry === TIMESTAMP_HOST && ts.entry !== I64_HOST, "ts");
+    assert.ok(tz.kind === "scalar" && tz.entry === TIMESTAMPTZ_HOST, "tz");
+    assert.equal(cols[2]!.temporal?.precision, 3, "timestamp(3)");
+    const tsa = cols[6]!;
+    assert.ok(tsa.type.kind === "array" && tsa.type.elem === scalarT("timestamp"), "tsa");
+    assert.equal(tsa.temporal?.precision, 2, "timestamp(2)[]");
   }
 });
 

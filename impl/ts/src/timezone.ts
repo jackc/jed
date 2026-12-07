@@ -13,6 +13,7 @@ import { compareTextC } from "./value.ts";
 import { engineError } from "./errors.ts";
 import { crc32Ieee } from "./format.ts";
 import { lz4Compress, lz4Decompress } from "./lz4.ts";
+import { setTimestamptzInputHook } from "./host_type.ts";
 import {
   NEG_INFINITY,
   POS_INFINITY,
@@ -763,6 +764,10 @@ export function localToInstantMicros(zr: ZoneRef, wallMicros: bigint): bigint {
 export function parseTimestamptz(s: string, zr: ZoneRef): bigint {
   return new InputZone(zr).parseTimestamptz(s);
 }
+
+// The preloaded timestamptz's input is parseTimestamptz in UTC: an offset-less input read at +00,
+// never the session zone (layout-classes.md §13.7 7c item 1).
+setTimestamptzInputHook((s: string): bigint => parseTimestamptz(s, { fixed: true, off: 0 }));
 
 // InputZone is the zone a text input reads an offset-less timestamptz in — always the session zone
 // (timezones.md §9.3) — plus a record of whether any parse actually consulted it. Threaded through

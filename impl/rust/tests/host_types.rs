@@ -1334,3 +1334,240 @@ fn integers_are_preloaded_types() {
         }
     }
 }
+
+/// date, time, timestamp and timestamptz are the preloaded types of classes int32 and int64
+/// (layout-classes.md §13.7 7c): their names (aliases included) are built-in names, their values
+/// stay inline and are never host values, a host function over one resolves and receives the
+/// inline value, and a type's identity is its own, never its class's carrier (date is not i32;
+/// time, timestamp and timestamptz are not i64) nor a host type of its class. A reopen keeps the
+/// typmods of timestamp(3) and timestamp(2)[]. The entries themselves are src/host_type.rs
+/// `temporal_types_are_preloaded_entries`. Mirrors impl/go TestTemporalTypesArePreloadedTypes.
+#[test]
+fn temporal_types_are_preloaded_types() {
+    let b = Environment::builder();
+    for name in ["date", "time", "timestamp", "timestamptz"] {
+        assert_eq!(
+            state_of(b.clone().register_type(num_type(name, HostIntClass::Int64))),
+            "42710",
+            "register_type({name})"
+        );
+    }
+    // An alias is not a host type name at all (42602 before the built-in check).
+    for name in [
+        "time without time zone",
+        "timestamp without time zone",
+        "timestamp with time zone",
+    ] {
+        assert_ne!(
+            state_of(b.clone().register_type(num_type(name, HostIntClass::Int64))),
+            "",
+            "register_type({name:?})"
+        );
+    }
+    let mut b = b
+        .register_type(num_type("n64", HostIntClass::Int64))
+        .unwrap()
+        .register_type(num_type("n32", HostIntClass::Int32))
+        .unwrap();
+    let saw_tz = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let saw_date = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let (tz_seen, date_seen) = (saw_tz.clone(), saw_date.clone());
+    for f in [
+        HostFunction::new(
+            "tz_next",
+            vec!["timestamp with time zone"],
+            "timestamptz",
+            Box::new(move |a: &[Value]| {
+                *tz_seen.lock().unwrap() = Some(a[0].clone());
+                match a[0] {
+                    Value::Timestamptz(n) => Ok(Value::Timestamptz(n + 1_000_000)),
+                    ref v => panic!("tz_next({v:?})"),
+                }
+            }),
+        ),
+        HostFunction::new(
+            "date_next",
+            vec!["date"],
+            "date",
+            Box::new(move |a: &[Value]| {
+                *date_seen.lock().unwrap() = Some(a[0].clone());
+                match a[0] {
+                    Value::Date(d) => Ok(Value::Date(d + 1)),
+                    ref v => panic!("date_next({v:?})"),
+                }
+            }),
+        ),
+        HostFunction::new(
+            "date_ts",
+            vec!["date"],
+            "timestamp",
+            Box::new(|a: &[Value]| match a[0] {
+                Value::Date(d) => Ok(Value::Timestamp(i64::from(d) * 86_400_000_000)),
+                ref v => panic!("date_ts({v:?})"),
+            }),
+        ),
+    ] {
+        b = b.register_function(f).unwrap();
+    }
+    // A cast between two temporal types is between two built-in types.
+    assert_eq!(
+        state_of(
+            b.clone()
+                .register_cast("date", "timestamp", "date_ts", CastContext::Explicit)
+        ),
+        "0A000",
+        "register_cast(date, timestamp)"
+    );
+    let env = b.build();
+    let path = tmp("temporal_preloaded.jed");
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                environment: env.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id i32 PRIMARY KEY, d date, ts timestamp(3), tz timestamptz, n64 n64, \
+         n32 n32, tsa timestamp(2)[])",
+        "INSERT INTO t VALUES (1, '2026-12-07', '2026-12-07 04:05:06.12345', \
+         '2026-12-07 04:05:06+00', '7', '8', ARRAY['2026-12-07 04:05:06.129'::timestamp])",
+    ] {
+        assert_eq!(run(&db, sql), "", "{sql}");
+    }
+    db.close().unwrap();
+
+    let db = open(&path, env);
+    let one = |sql: &str| -> Value {
+        let mut s = db.session(SessionOptions::default());
+        match s.query_outcome(sql, &[]) {
+            Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    for sql in [
+        "SELECT date_next('2026-12-07')",
+        "SELECT date_next(d) FROM t",
+    ] {
+        *saw_date.lock().unwrap() = None;
+        let v = one(sql);
+        assert!(matches!(v, Value::Date(_)), "{sql}: {v:?}");
+        assert_eq!(v.render(), "2026-12-08", "{sql}");
+        assert_eq!(v.host_type_name(), None, "{sql}");
+        assert_eq!(v.host_body(), None, "{sql}");
+        assert!(
+            matches!(*saw_date.lock().unwrap(), Some(Value::Date(_))),
+            "{sql}: the argument is an inline date"
+        );
+    }
+    for sql in [
+        "SELECT tz_next('2026-12-07 04:05:06+00')",
+        "SELECT tz_next(tz) FROM t",
+    ] {
+        *saw_tz.lock().unwrap() = None;
+        let v = one(sql);
+        assert!(matches!(v, Value::Timestamptz(_)), "{sql}: {v:?}");
+        assert_eq!(v.render(), "2026-12-07 04:05:07+00", "{sql}");
+        assert_eq!(v.host_type_name(), None, "{sql}");
+        assert!(
+            matches!(*saw_tz.lock().unwrap(), Some(Value::Timestamptz(_))),
+            "{sql}: the argument is an inline timestamptz"
+        );
+    }
+    let v = one("SELECT ts FROM t");
+    assert!(matches!(v, Value::Timestamp(_)), "{v:?}");
+    assert_eq!(v.render(), "2026-12-07 04:05:06.123");
+    assert_eq!(v.host_type_name(), None);
+    let v = one("SELECT d FROM t");
+    assert!(matches!(v, Value::Date(_)), "{v:?}");
+    assert_eq!(v.as_host_int(), None, "a date value is not a host integer");
+    assert!(matches!(one("SELECT tz FROM t"), Value::Timestamptz(_)));
+    assert_eq!(
+        run(&db, "SELECT tsa FROM t"),
+        "{\"2026-12-07 04:05:06.13\"}"
+    );
+    assert_eq!(one("SELECT n64 FROM t").host_type_name(), Some("n64"));
+    // An integer-class host type is not a temporal type of its class (layout-classes.md §13.7 7c
+    // item 5).
+    for sql in [
+        "SELECT n64 = ts FROM t",
+        "SELECT ts = n64 FROM t",
+        "SELECT n64 = tz FROM t",
+        "UPDATE t SET ts = n64",
+        "UPDATE t SET n64 = ts",
+        "SELECT n32 = d FROM t",
+        "SELECT d = n32 FROM t",
+        "UPDATE t SET d = n32",
+        "UPDATE t SET n32 = d",
+    ] {
+        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+    }
+    // The column types after the reopen: each is its own type (date is never i32), and
+    // timestamp(3) and timestamp(2)[] keep their typmods, which still apply.
+    assert_eq!(
+        run(
+            &db,
+            "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"
+        ),
+        "i32; date; timestamp(3); timestamptz; n64; n32; timestamp(2)[]"
+    );
+    {
+        use jed::types::{ScalarType, Type};
+        let t = db.table("t").expect("table t");
+        for (i, s, carrier) in [
+            (1, ScalarType::Date, ScalarType::Int32),
+            (2, ScalarType::Timestamp, ScalarType::Int64),
+            (3, ScalarType::Timestamptz, ScalarType::Int64),
+        ] {
+            let ty = &t.columns[i].ty;
+            assert_eq!(*ty, Type::Scalar(s), "column {i}");
+            assert_ne!(*ty, Type::Scalar(carrier), "column {i}");
+            assert!(!ty.is_host() && !ty.is_integer(), "column {i}");
+        }
+        assert_eq!(
+            t.columns[2].temporal.map(|m| m.precision),
+            Some(Some(3)),
+            "column ts typmod"
+        );
+        assert_eq!(
+            t.columns[6].ty,
+            Type::Array(Box::new(Type::Scalar(ScalarType::Timestamp))),
+            "column tsa type"
+        );
+        assert_eq!(
+            t.columns[6].temporal.map(|m| m.precision),
+            Some(Some(2)),
+            "column tsa typmod"
+        );
+    }
+    assert_eq!(
+        run(
+            &db,
+            "INSERT INTO t (id, ts, tsa) VALUES (2, '2026-12-07 04:05:06.98765', \
+             ARRAY['2026-12-07 04:05:06.98765'::timestamp]) RETURNING ts, tsa"
+        ),
+        "2026-12-07 04:05:06.988|{\"2026-12-07 04:05:06.99\"}"
+    );
+    // DDL over the names answers as over any built-in type name (here bool).
+    for ddl in [
+        "DROP TYPE {}",
+        "ALTER TYPE {} ADD VALUE 'x'",
+        "ALTER TYPE {} RENAME TO z",
+        "CREATE TYPE {} AS ENUM ('a')",
+    ] {
+        let want = exec_state(&db, &ddl.replace("{}", "bool"), &[]);
+        for name in ["date", "time", "timestamp", "timestamptz"] {
+            let got = exec_state(&db, &ddl.replace("{}", name), &[]);
+            assert_eq!(
+                got, want,
+                "{ddl}: {name} answers {got:?}, bool answers {want:?}"
+            );
+        }
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
+}

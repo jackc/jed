@@ -16,6 +16,9 @@ import { LAYOUT_CLASSES, type LayoutClass, SCALAR_LAYOUTS } from "./layout_gen.t
 import { ALL_SCALAR_TYPES, type ScalarType, scalarTypeFromName } from "./types.ts";
 import { parseUuid, renderUuid } from "./uuid.ts";
 import { decodeByteaLiteral, renderByteaHex } from "./bytea.ts";
+import { parseDate, renderDate } from "./date.ts";
+import { parseTime, renderTime } from "./time.ts";
+import { parseTimestamp, renderTimestamp, renderTimestamptz } from "./timestamp.ts";
 import type { Value } from "./value.ts";
 import type { ResolvedType } from "./executor.ts";
 
@@ -213,8 +216,8 @@ export interface HostOperatorSpec {
 // Preload is what makes an entry one of jed's preloaded types (host-types.md §2.2): its stable type
 // code (uuid = 8), the catalog family its intrinsic functions, operators and casts name, the
 // family's scalar (the ScalarType the catalog and the type code name), and whether its values keep
-// their built-in inline form (the integers, layout-classes.md §13.7 item 6) rather than being host
-// values (uuid, bytea).
+// their built-in inline form (the integers and the temporal types, layout-classes.md §13.7 7b item 6,
+// 7c item 4) rather than being host values (uuid, bytea).
 export type Preload = { typeCode: number; family: string; scalar: ScalarType; inline?: boolean };
 
 // HostTypeEntry is a registered host type, or a placeholder for a persisted identity the environment
@@ -252,10 +255,10 @@ export class HostTypeEntry {
   readonly typeCode: number;
   readonly family: string;
   readonly scalar: ScalarType | null;
-  // inline marks a preloaded type whose values keep their built-in inline form (the integers,
-  // layout-classes.md §13.7 item 6): a value is never a host value, and the type's catalog binding
-  // is a scalar Type carrying this entry (types.ts scalarT), which every scalar reader reads as the
-  // scalar it is. The type is never on the host-type path (kind "host").
+  // inline marks a preloaded type whose values keep their built-in inline form (the integers and the
+  // temporal types, layout-classes.md §13.7 7b item 6, 7c item 4): a value is never a host value, and
+  // the type's catalog binding is a scalar Type carrying this entry (types.ts scalarT), which every
+  // scalar reader reads as the scalar it is. The type is never on the host-type path (kind "host").
   readonly inline: boolean;
   // How the type compares (host-types.md §2.3), as its descriptor's flags bits 0–4 record it, and a
   // registered custom-key type's key (null otherwise, and on a placeholder, which never compares).
@@ -545,12 +548,25 @@ export function setIntInputHook(f: (text: string, ty: ScalarType) => bigint): vo
   intInputHook = f;
 }
 
-// preloadedIntType builds a preloaded integer (layout-classes.md §13.7 7b): its class, category and
-// preferred flag from its scalars.toml row, int2in/int4in/int8in (parseIntLiteral: types.md §5's
-// 22P02 and 22003) and int2out/int4out/int8out (the decimal digits) as its input and output, its
-// values inline. Its entry is type-level only: the catalog binding, the registry's names,
-// persistence by stable code.
-function preloadedIntType(s: "i16" | "i32" | "i64", typeCode: number): HostTypeEntry {
+// timestamptzInputHook is timestamptz_in in UTC, parseTimestamptz with an offset-less input read at
+// +00 (set by timezone.ts, which owns it and imports, through format.ts, this module).
+let timestamptzInputHook: ((text: string) => bigint) | null = null;
+
+export function setTimestamptzInputHook(f: (text: string) => bigint): void {
+  timestamptzInputHook = f;
+}
+
+// preloadedInlineType builds a preloaded type of an integer class whose values stay inline (an
+// integer, a temporal type: layout-classes.md §13.7 7b, 7c): its class, category and preferred flag
+// from its scalars.toml row, input and output as its I/O. Its entry is type-level only: the catalog
+// binding, the registry's names, persistence by stable code.
+function preloadedInlineType(
+  s: ScalarType,
+  typeCode: number,
+  family: string,
+  input: HostIntInput,
+  output: HostIntOutput,
+): HostTypeEntry {
   const row = SCALAR_LAYOUTS.find((r) => r.id === s)!;
   return new HostTypeEntry(
     s,
@@ -561,12 +577,25 @@ function preloadedIntType(s: "i16" | "i32" | "i64", typeCode: number): HostTypeE
     null,
     "",
     { classCode: HOST_CLASS_CODE.get(row.class)!, width: row.param, gist: false, kind: 0 },
-    (text: string): bigint => intInputHook!(text, s),
-    (v: bigint): string => v.toString(),
-    { typeCode, family: "integer", scalar: s, inline: true },
+    input,
+    output,
+    { typeCode, family, scalar: s, inline: true },
     null,
     row.category,
     row.preferred,
+  );
+}
+
+// preloadedIntType builds a preloaded integer (layout-classes.md §13.7 7b): int2in/int4in/int8in
+// (parseIntLiteral: types.md §5's 22P02 and 22003) and int2out/int4out/int8out (the decimal digits)
+// as its input and output.
+function preloadedIntType(s: "i16" | "i32" | "i64", typeCode: number): HostTypeEntry {
+  return preloadedInlineType(
+    s,
+    typeCode,
+    "integer",
+    (text: string): bigint => intInputHook!(text, s),
+    (v: bigint): string => v.toString(),
   );
 }
 
@@ -578,8 +607,48 @@ export const I16_HOST: HostTypeEntry = preloadedIntType("i16", 1);
 export const I32_HOST: HostTypeEntry = preloadedIntType("i32", 2);
 export const I64_HOST: HostTypeEntry = preloadedIntType("i64", 3);
 
+// DATE_HOST, TIME_HOST, TIMESTAMP_HOST and TIMESTAMPTZ_HOST are the preloaded temporal types
+// (layout-classes.md §13.7 7c, host-types.md §2.2), entered sixth to ninth: date of class int32,
+// time, timestamp and timestamptz of class int64, persisted as stable type codes 16, 24, 9 and 10.
+// Their input and output are the existing literal parsing and canonical rendering (date_in/date_out,
+// time_in/time_out, timestamp_in/timestamp_out, timestamptz_in/timestamptz_out: date.md §2–§3,
+// time.md §2–§3, timestamp.md §3–§4), with their 22007/22008 texts; timestamptz's, which read and
+// render an instant relative to a zone, are taken in UTC (renderTimestamptz's canonical +00). None
+// reads the clock-relative specials. Like the integers' their values stay inline ({kind: "date"},
+// {kind: "time"}, {kind: "timestamp"}, {kind: "timestamptz"}), so the entries are type-level only:
+// the session-zone input and rendering, the specials and every cast stay the intrinsic ones (7c
+// item 3).
+export const DATE_HOST: HostTypeEntry = preloadedInlineType(
+  "date",
+  16,
+  "date",
+  parseDate,
+  renderDate,
+);
+export const TIME_HOST: HostTypeEntry = preloadedInlineType(
+  "time",
+  24,
+  "time",
+  parseTime,
+  renderTime,
+);
+export const TIMESTAMP_HOST: HostTypeEntry = preloadedInlineType(
+  "timestamp",
+  9,
+  "timestamp",
+  parseTimestamp,
+  renderTimestamp,
+);
+export const TIMESTAMPTZ_HOST: HostTypeEntry = preloadedInlineType(
+  "timestamptz",
+  10,
+  "timestamptz",
+  (text: string): bigint => timestamptzInputHook!(text),
+  renderTimestamptz,
+);
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (UUID_HOST for
-// "uuid", BYTEA_HOST for "bytea", the integers' for "i16"/"i32"/"i64"), or null.
+// "uuid", BYTEA_HOST for "bytea", the integers' and the temporal types' for theirs), or null.
 export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   switch (s) {
     case "uuid":
@@ -592,6 +661,14 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
       return I32_HOST;
     case "i64":
       return I64_HOST;
+    case "date":
+      return DATE_HOST;
+    case "time":
+      return TIME_HOST;
+    case "timestamp":
+      return TIMESTAMP_HOST;
+    case "timestamptz":
+      return TIMESTAMPTZ_HOST;
     default:
       return null;
   }
@@ -599,14 +676,14 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
 
 // bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
 // (uuid, bytea), or null: the scalar its family names runs on the host-type path. An inline preloaded
-// type (an integer) keeps its scalar on every value path.
+// type (an integer, a temporal type) keeps its scalar on every value path.
 export function bodyPreloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   return s === "uuid" ? UUID_HOST : s === "bytea" ? BYTEA_HOST : null;
 }
 
 // preloadedNamed is the body-held preloaded type named name (its canonical name; neither has an
-// alias), or null. The integers are named through scalarTypeFromName (their aliases included) and
-// answer as the built-in scalar there.
+// alias), or null. The integers and the temporal types are named through scalarTypeFromName (their
+// aliases included) and answer as the built-in scalar there.
 export function preloadedNamed(name: string): HostTypeEntry | null {
   return name === "uuid" ? UUID_HOST : name === "bytea" ? BYTEA_HOST : null;
 }
@@ -1002,13 +1079,25 @@ export function parseHost(e: HostTypeEntry, text: string): HostValue {
 }
 
 // parseTypeInput runs a type entry's input over text: a host-path type's (parseHost), or an inline
-// preloaded integer's int2in/int4in/int8in, whose value is the inline integer (layout-classes.md
-// §13.7 item 6), with its 22P02 and 22003 texts.
+// preloaded type's, whose value is its own scalar's inline form (layout-classes.md §13.7 7b, 7c): an
+// integer's int2in/int4in/int8in with its 22P02 and 22003 texts, a temporal type's date_in/time_in/
+// timestamp_in/timestamptz_in with its 22007 and 22008 texts.
 export function parseTypeInput(e: HostTypeEntry, text: string): Value {
   if (!e.inline) return parseHost(e, text);
   const n = e.intInput!(text);
   e.checkInt(n);
-  return { kind: "int", int: n };
+  switch (e.scalar) {
+    case "date":
+      return { kind: "date", days: n };
+    case "time":
+      return { kind: "time", micros: n };
+    case "timestamp":
+      return { kind: "timestamp", micros: n };
+    case "timestamptz":
+      return { kind: "timestamptz", micros: n };
+    default:
+      return { kind: "int", int: n };
+  }
 }
 
 // ---- persisted descriptors -------------------------------------------------------------------

@@ -173,7 +173,7 @@ host-registered type in exactly these ways:
   built-in type (§2's host-type answers do not apply).
 - **It is persisted by its stable type code** (`uuid` = `8`, `bytea` = `7`, `i16` = `1`, `i32` =
   `2`, `i64` = `3`, `date` = `16`, `time` = `24`, `timestamp` = `9`, `timestamptz` = `10`), with its
-  typmod slot where it has one (`timestamp(p)`, [format.md](../fileformat/format.md)) and no code-25
+  typmod slot where it has one (`time(p)`, `timestamp(p)`, `timestamptz(p)`, [format.md](../fileformat/format.md)) and no code-25
   descriptor (§8); the code implies the class and width, so no file changes.
 - **It is always available**: it is admitted on an attached database's table, and §9 never applies.
 - **Its functions, operators and casts are catalog rows**, engine intrinsics bound to the type: the
