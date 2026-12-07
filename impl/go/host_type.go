@@ -190,6 +190,96 @@ type hostTypeEntry struct {
 	nameOnly bool
 	// id is the interned id a Value carries (0 until first used; internID).
 	id atomic.Int64
+	// typeCode is a preloaded type's stable type code (host-types.md §2.2: `uuid` = 8), 0 for a
+	// host-registered type or a placeholder. family is the catalog family its intrinsic functions,
+	// operators and casts name ("" for a host-registered type, which the catalog never names).
+	typeCode byte
+	family   string
+	// scalar is a preloaded type's family scalar (scalarUuid: the scalar the catalog's uuid family
+	// and its stable type code name); scalarNone otherwise.
+	scalar scalarType
+	// outputString is a preloaded bytes-class type's output over the body as held, so rendering
+	// copies no body (uuid_out); nil otherwise.
+	outputString func(body string) string
+}
+
+// preloaded reports one of jed's own types entered through the host-type path (host-types.md §2.2):
+// a built-in name, persisted by its stable type code, always available, never a host value at the
+// API.
+func (e *hostTypeEntry) preloaded() bool { return e.typeCode != 0 }
+
+// uuidHostType is the preloaded `uuid` (layout-classes.md §13.2): class bytes(16) from its
+// scalars.toml row, uuid_in and uuid_out as its input and output. It is interned first, so its
+// values carry the constant id uuidHostID.
+var uuidHostType = newPreloadedType(scalarUuid, 8, "uuid",
+	func(text string) ([]byte, error) {
+		b, reason := parseUUID(text)
+		if reason != "" {
+			return nil, newError(InvalidTextRepresentation, "invalid input syntax for type uuid: "+reason)
+		}
+		return b, nil
+	},
+	renderUUID)
+
+func init() { uuidHostType.outputString = renderUUIDString }
+
+// preloadedOfScalar is the preloaded type the catalog family of scalar st names (uuidHostType for
+// scalarUuid), or nil.
+func preloadedOfScalar(st scalarType) *hostTypeEntry {
+	if st == scalarUuid {
+		return uuidHostType
+	}
+	return nil
+}
+
+// preloadedNamed is the preloaded type named name (the canonical name; uuid has no alias), or nil.
+func preloadedNamed(name string) *hostTypeEntry {
+	if name == "uuid" {
+		return uuidHostType
+	}
+	return nil
+}
+
+// hostTypeNamed is the type entry SQL finds by name on the host-type path: a preloaded type, else a
+// registered host type (host-types.md §2.2). nil-safe in reg.
+func hostTypeNamed(reg *hostRegistry, name string) *hostTypeEntry {
+	if e := preloadedNamed(name); e != nil {
+		return e
+	}
+	return reg.hostType(name)
+}
+
+// uuidHostID is uuidHostType's interned id.
+const uuidHostID = 1
+
+// uuidHostRef is the one persisted reference of a uuid column, field or element type.
+var uuidHostRef = &hostTypeRef{Name: "uuid", ClassCode: uuidHostType.classCode, Width: uuidHostType.width, entry: uuidHostType}
+
+// uuidRT is uuid's resolved type.
+var uuidRT = resolvedType{kind: rtHost, host: uuidHostType}
+
+// newPreloadedType builds and interns a preloaded type whose class is its built-in scalar's layout
+// row (scalars.toml).
+func newPreloadedType(st scalarType, typeCode byte, family string, input HostTypeInput, output HostTypeOutput) *hostTypeEntry {
+	var row scalarLayoutRow
+	for _, r := range scalarLayouts { // package initialization runs before layout.go's init
+		if r.id == st.CanonicalName() {
+			row = r
+		}
+	}
+	e := &hostTypeEntry{
+		name: st.CanonicalName(), componentID: "jed", input: input, output: output,
+		classCode: layoutClasses[row.class].code, width: uint8(row.param), typeCode: typeCode, family: family,
+		scalar: st,
+	}
+	e.internID()
+	return e
+}
+
+func init() {
+	if uuidHostType.internID() != uuidHostID {
+		panic("BUG: the preloaded uuid type is not interned first")
+	}
 }
 
 // clone copies an entry's registration (not its interned id).
@@ -197,7 +287,8 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 	return &hostTypeEntry{
 		name: e.name, componentID: e.componentID, version: e.version, input: e.input,
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, intInput: e.intInput, intOutput: e.intOutput,
-		gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly,
+		gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, typeCode: e.typeCode, family: e.family, scalar: e.scalar,
+		outputString: e.outputString,
 	}
 }
 
@@ -244,9 +335,19 @@ type hostSigType struct {
 	host   *hostTypeEntry
 }
 
-func scalarSig(s scalarType) hostSigType   { return hostSigType{scalar: s} }
+// scalarSig is a built-in scalar's signature type; the scalar a preloaded type's family names
+// (scalarUuid) is that type.
+func scalarSig(s scalarType) hostSigType {
+	if s == scalarUuid {
+		return hostSig(uuidHostType)
+	}
+	return hostSigType{scalar: s}
+}
 func hostSig(e *hostTypeEntry) hostSigType { return hostSigType{scalar: scalarNone, host: e} }
-func (t hostSigType) isHost() bool         { return t.host != nil }
+
+// isHost reports a host-registered type: a preloaded type answers as the built-in type it is
+// (host-types.md §2.2).
+func (t hostSigType) isHost() bool { return t.host != nil && !t.host.preloaded() }
 func (t hostSigType) equal(o hostSigType) bool {
 	if t.host != nil || o.host != nil {
 		return t.host != nil && o.host != nil && t.host.name == o.host.name
@@ -327,6 +428,10 @@ type hostTypeRef struct {
 	entry *hostTypeEntry
 }
 
+// preloaded reports a reference to a preloaded type (host-types.md §2.2), persisted by its stable
+// type code.
+func (h *hostTypeRef) preloaded() bool { return h.entry != nil && h.entry.preloaded() }
+
 // gistScalar reports whether the scalar `=` GiST opclass serves a column of this host type: the type
 // registers no opclass of its own and its recorded class has a constant key width (int*, bytes(n);
 // host-types.md §4, gist.md §6).
@@ -340,6 +445,9 @@ func (h *hostTypeRef) gistScalar() bool {
 
 // hostT builds a host Type from a registered entry.
 func hostT(e *hostTypeEntry) dataType {
+	if e == uuidHostType {
+		return dataType{Host: uuidHostRef, Scalar: scalarNone}
+	}
 	return dataType{Host: &hostTypeRef{Name: e.name, ComponentID: e.componentID, Version: e.version, ClassCode: e.classCode, Width: e.width, Gist: e.ownGist(), entry: e}, Scalar: scalarNone}
 }
 
@@ -471,6 +579,16 @@ func hostIntValueOf(e *hostTypeEntry, n int64) Value {
 	return Value{kind: ValHost, num: n, ref: e}
 }
 
+// isUUID reports a value of the preloaded uuid type, which the API reports as ValUUID
+// (host-types.md §2.2).
+func (v Value) isUUID() bool {
+	if v.kind != ValHost || v.num != uuidHostID {
+		return false
+	}
+	_, ok := v.ref.(string)
+	return ok
+}
+
 // hostIsInt reports a ValHost value in the integer form (hostIntValueOf).
 func (v Value) hostIsInt() bool {
 	_, ok := v.ref.(*hostTypeEntry)
@@ -486,14 +604,16 @@ func (v Value) hostType() *hostTypeEntry {
 }
 
 // hostCarrier is a host value as the built-in value of its class (host-types.md §8): an integer
-// class's as an i64 value, a bytes(n) class's as a uuid-kind byte string, a varbytes class's as a
-// bytea. The storage layer encodes it by the column's carrier scalar (hostColType).
+// class's as an i64 value, a varbytes class's as a bytea. A bytes(n) value is its own carrier: no
+// built-in scalar value has that class (uuid is itself a host type, §2.2), so every codec reads a
+// ValHost of bytes(n) as its n raw bytes. The storage layer encodes by the column's carrier scalar
+// (hostColType).
 func (v Value) hostCarrier() Value {
 	if v.hostIsInt() {
 		return Value{kind: ValInt, num: v.num}
 	}
 	if v.hostType().class() == layoutBytes {
-		return Value{kind: ValUUID, ref: v.ref}
+		return v
 	}
 	return Value{kind: ValBytea, ref: v.ref}
 }
@@ -501,10 +621,18 @@ func (v Value) hostCarrier() Value {
 // hostCmp orders two values of one host type by its class (host-types.md §1): an integer class
 // numerically, a bytes class by its body's bytes.
 func hostCmp(a, b Value) int {
-	if a.hostIsInt() && b.hostIsInt() {
-		return cmpInt64(a.num, b.num)
+	if as, ok := a.ref.(string); ok {
+		return strings.Compare(as, b.str())
 	}
-	return strings.Compare(a.str(), b.str())
+	return cmpInt64(a.num, b.num)
+}
+
+// hostEq is hostCmp(a, b) == 0.
+func hostEq(a, b Value) bool {
+	if as, ok := a.ref.(string); ok {
+		return as == b.str()
+	}
+	return a.num == b.num
 }
 
 // retagHost is v, a value of a host type named as e is, carrying e: the form is kept and nothing is
@@ -520,7 +648,7 @@ func retagHost(v Value, e *hostTypeEntry) Value {
 
 // HostTypeName returns the type name of a host value ("" for any other kind).
 func (v Value) HostTypeName() string {
-	if v.kind != ValHost {
+	if v.kind != ValHost || v.isUUID() {
 		return ""
 	}
 	return v.hostType().name
@@ -529,7 +657,7 @@ func (v Value) HostTypeName() string {
 // HostBody returns the canonical body of a host value of a bytes class (nil for an integer-class
 // host value and for any other kind). The slice is a copy.
 func (v Value) HostBody() []byte {
-	if v.kind != ValHost || v.hostIsInt() {
+	if v.kind != ValHost || v.hostIsInt() || v.isUUID() {
 		return nil
 	}
 	return []byte(v.str())
@@ -545,6 +673,9 @@ func (v Value) HostInt() (n int64, ok bool) {
 
 // hostOutput renders a host value through its type's output.
 func hostOutput(v Value) string {
+	if v.isUUID() {
+		return renderUUIDString(v.str())
+	}
 	e := v.hostType()
 	if v.hostIsInt() {
 		if e.intOutput == nil {
@@ -556,6 +687,9 @@ func hostOutput(v Value) string {
 		// An unchecked or unavailable value is never rendered by the engine (§9); a host printing
 		// its own unchecked value gets a neutral form.
 		return e.name + ":\\x" + fmt.Sprintf("%x", v.str())
+	}
+	if e.outputString != nil {
+		return e.outputString(v.str())
 	}
 	return e.output([]byte(v.str()))
 }
@@ -985,6 +1119,21 @@ func (r *hostRegistry) cast(source, target hostSigType) *hostCastEntry {
 	return nil
 }
 
+// storesNonHostInto reports whether a registered assignment or implicit cast stores a non-host value
+// into host type e (host-types.md §5.2).
+func (r *hostRegistry) storesNonHostInto(e *hostTypeEntry) bool {
+	if r == nil {
+		return false
+	}
+	for i := range r.casts {
+		c := &r.casts[i]
+		if c.context != CastExplicit && c.source.host == nil && c.target.host != nil && c.target.host.name == e.name {
+			return true
+		}
+	}
+	return false
+}
+
 // implicitCast returns the registered implicit cast from source to target, or nil.
 func (r *hostRegistry) implicitCast(source, target hostSigType) *hostCastEntry {
 	if c := r.cast(source, target); c != nil && c.context == CastImplicit {
@@ -1098,6 +1247,9 @@ func readHostTypeDescriptor(buf []byte, pos *int) (*hostTypeRef, error) {
 // appendSigType writes one host-function dependency type: a scalar's type code, or code 25 and
 // the host type's descriptor.
 func appendSigType(out []byte, t hostSigType) []byte {
+	if t.host != nil && t.host.preloaded() {
+		return append(out, t.host.typeCode)
+	}
 	if t.host != nil {
 		out = append(out, typeCodeHost)
 		return appendHostTypeDescriptor(out, t.host.name, t.host.componentID, t.host.version, t.host.classCode, t.host.width, t.host.ownGist())
@@ -1157,7 +1309,7 @@ func dataTypeHasHost(ty dataType) bool {
 	if ty.Array != nil {
 		return dataTypeHasHost(*ty.Array)
 	}
-	return ty.Host != nil
+	return ty.Host != nil && (ty.Host.entry == nil || !ty.Host.entry.preloaded())
 }
 
 // alterHostGate is the XX002 of an ALTER TABLE on a table with a column of an unavailable host type

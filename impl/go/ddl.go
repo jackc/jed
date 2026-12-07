@@ -918,6 +918,9 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			decimal = tm.Decimal
 			varcharLen = tm.VarcharLen
 			temporal = tm.Temporal
+			// A preloaded type (uuid) is a host type: its DEFAULT takes the host column's rules
+			// (host-types.md §2.2).
+			isComposite = colType.IsHost()
 		} else if ut, ok := db.readSnap().userType(def.TypeName); ok {
 			// A composite or enum column (composite.md §3, enum.md §1); no typmod.
 			if def.TypeMod != nil {
@@ -3881,7 +3884,7 @@ func (db *engine) buildContainerDefault(ty dataType, colName string, def *defaul
 	if err := rejectDefaultStructure(def.Expr); err != nil {
 		return nil, err
 	}
-	if _, err := resolveContainerAssignTy(emptyScope(db), ty, colName, def.Expr, &aggCtx{collecting: false}, &paramTypes{}); err != nil {
+	if _, err := resolveContainerDefault(emptyScope(db), ty, colName, def.Expr, &aggCtx{collecting: false}, &paramTypes{}); err != nil {
 		return nil, err
 	}
 	return &defaultExprDef{ExprText: def.Text, Expr: def.Expr}, nil

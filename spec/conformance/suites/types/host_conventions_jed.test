@@ -180,6 +180,14 @@ INSERT INTO hu (id, h) SELECT 9, u FROM hu WHERE id = 1
 statement error 42804
 INSERT INTO hu (id, u) SELECT 9, h FROM hu WHERE id = 1
 
+# A bare string literal in an INSERT … SELECT list reads by the column type's input when the
+# statement is analyzed, so a malformed one is 22P02 even over no rows.
+statement error 22P02
+INSERT INTO hu (id, h) SELECT 9, 'zz' WHERE false
+
+statement error 22P02
+INSERT INTO hu (id, u) SELECT 9, 'zz' WHERE false
+
 # ---- 8. partial-index implication over host constants -------------------------------------------
 
 statement ok

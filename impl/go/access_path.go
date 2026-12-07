@@ -3478,8 +3478,6 @@ func ginValueFits(ct colType, v Value) bool {
 		return s == scalarDecimal
 	case ValBytea:
 		return s == scalarBytea
-	case ValUUID:
-		return s == scalarUuid
 	case ValTimestamp:
 		return s == scalarTimestamp
 	case ValTimestamptz:
@@ -4138,8 +4136,6 @@ func isConstSource(e *rExpr, pkType scalarType, siblingColumns columnRanges) boo
 		return pkType.IsInteger()
 	case reConstBool:
 		return pkType.IsBool()
-	case reConstUuid:
-		return pkType.IsUuid()
 	case reConstTimestamp:
 		return pkType.IsTimestamp()
 	case reConstTimestamptz:
@@ -4313,7 +4309,7 @@ func (db *engine) buildCompletePKPoint(bp *pkBoundPlan, params []Value, outer []
 }
 
 // encodeBoundKey encodes a const-source's value into the PK's storage key (the same codec INSERT
-// uses — EncodeInt for integer/timestamp widths, the raw 16 bytes for uuid, the 1-byte bool-byte
+// uses — EncodeInt for integer/timestamp widths, a host value's class key (uuid's raw 16 bytes), the 1-byte bool-byte
 // for boolean). isNull ⇒ the value is NULL; ok=false (not null) ⇒ an integer value outside the PK
 // type's range (no key can equal it), so the caller drops this bound. reParam/reOuterColumn resolve
 // to a runtime Value first (the param table / the enclosing outer row) and then encode through the
@@ -4329,8 +4325,6 @@ func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []store
 		return encodeInt(pkType, src.cInt), false, true
 	case reConstBool:
 		return encodeBool(src.cBool), false, true
-	case reConstUuid:
-		return src.cBytea, false, true
 	case reConstTimestamp, reConstTimestamptz, reConstDate, reConstTime:
 		return encodeInt(pkType, src.cInt), false, true
 	case reConstText:
@@ -4418,8 +4412,6 @@ func encodeValueKey(pkType scalarType, v Value, coll *compiledCollation) (key []
 	switch {
 	case pkType.IsBool():
 		return encodeBool(v.boolVal()), false, true
-	case pkType.IsUuid():
-		return []byte(v.str()), false, true
 	case pkType.IsText():
 		return encodeTextBound(v.str(), coll)
 	case pkType.IsBpchar():

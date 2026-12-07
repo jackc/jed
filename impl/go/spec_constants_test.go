@@ -502,7 +502,7 @@ func TestRegistryCoversCatalog(t *testing.T) {
 		case "float":
 			return resolvedType{kind: rtFloat64}
 		case "uuid":
-			return resolvedType{kind: rtUuid}
+			return uuidRT
 		case "interval":
 			return resolvedType{kind: rtInterval}
 		case "date":

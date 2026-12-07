@@ -511,20 +511,25 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		} else {
 			return nil
 		}
+		// Only a varbytes column using its class's equality has a byte-identity atom; any other
+		// column returns before the constant is evaluated or an atom allocated (this compiles per
+		// execution).
+		t := colTypes[col]
+		builtinVarbytes := isScalar(t) && t.Host == nil && t.Scalar.isClass(layoutVarbytes) && t.Scalar.usesClassEquality()
+		if !builtinVarbytes && (t.Host == nil || t.Host.class() != layoutVarbytes) {
+			return nil
+		}
 		k, charge, ok := constantOperand(other, env)
 		if !ok {
 			return nil
 		}
-		t := colTypes[col]
 		a := &spanAtom{expr: e, col: col, kind: atomBytesEq, negated: e.op == opNe, base: operatorCost(e.op.catalogName()) + charge}
 		switch {
 		// A varbytes type using its class's equality — byte identity (layout-classes.md §3): text and
 		// bytea (not bpchar, whose equality is custom; not json, which has none).
-		case isScalar(t) && t.Host == nil && t.Scalar.isClass(layoutVarbytes) && t.Scalar.usesClassEquality() &&
-			k.kind == ValText && t.Scalar.IsText():
+		case builtinVarbytes && k.kind == ValText && t.Scalar.IsText():
 			a.text, a.k, a.kWidth = true, []byte(k.str()), utf8.RuneCountInString(k.str())
-		case isScalar(t) && t.Host == nil && t.Scalar.isClass(layoutVarbytes) && t.Scalar.usesClassEquality() &&
-			k.kind == ValBytea:
+		case builtinVarbytes && k.kind == ValBytea:
 			a.k, a.kWidth = []byte(k.str()), len(k.str())
 		case t.Host != nil && t.Host.class() == layoutVarbytes && k.kind == ValHost && k.hostType() == t.Host:
 			// A host body is stored as a bytea's and its equality is byte identity (packed-leaf.md

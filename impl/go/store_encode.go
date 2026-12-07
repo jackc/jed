@@ -171,15 +171,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			}
 			return ByteaValue(b), nil
 		}
-		if colTy.IsUuid() {
-			// A string literal adapts to a uuid column via the PG-flexible input
-			// (types.md §6/§14); malformed input traps 22P02.
-			b, err := decodeUUIDLiteral(v.str())
-			if err != nil {
-				return Value{}, err
-			}
-			return UUIDValue(b), nil
-		}
 		if colTy.IsTimestamp() {
 			// A string literal adapts to a timestamp column (spec/design/timestamp.md);
 			// malformed input traps 22007, an out-of-range field 22008. A timestamp(p) column
@@ -268,11 +259,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			return v, nil
 		}
 		return Value{}, typeError("cannot store a bytea value in " + colTy.CanonicalName() + " column " + colName)
-	case ValUUID:
-		if colTy.IsUuid() {
-			return v, nil
-		}
-		return Value{}, typeError("cannot store a uuid value in " + colTy.CanonicalName() + " column " + colName)
 	case ValTimestamp:
 		if colTy.IsTimestamp() {
 			if tm.Temporal == nil {
@@ -402,7 +388,11 @@ func storeHost(v Value, e *hostTypeEntry, notNull bool, colName string) (Value, 
 		}
 		return NullValue(), nil
 	case ValHost:
-		if v.hostType().name != e.name {
+		t := v.hostType()
+		if t == e {
+			return v, nil
+		}
+		if t.name != e.name {
 			return Value{}, typeError("cannot store " + storedValueNoun(v) + " value in " + e.name + " column " + colName)
 		}
 		return bindHost(v, e)
@@ -428,8 +418,6 @@ func storedValueNoun(v Value) string {
 		return "a text"
 	case ValBytea:
 		return "a bytea"
-	case ValUUID:
-		return "a uuid"
 	case ValTimestamp:
 		return "a timestamp"
 	case ValTimestamptz:
@@ -1091,8 +1079,6 @@ func rExprConstToValue(e *rExpr) (Value, error) {
 		return DecimalValue(e.cDec), nil
 	case reConstBytea:
 		return ByteaValue(e.cBytea), nil
-	case reConstUuid:
-		return UUIDValue(e.cBytea), nil
 	case reConstTimestamp:
 		return TimestampValue(e.cInt), nil
 	case reConstTimestamptz:
@@ -1280,8 +1266,6 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 		return encodeInt(ty, value.num), nil
 	case ValBool:
 		return encodeBool(value.boolVal()), nil
-	case ValUUID:
-		return []byte(value.str()), nil
 	case ValTimestamp, ValTimestamptz, ValDate, ValTime:
 		return encodeInt(ty, value.num), nil
 	case ValText:
@@ -1290,9 +1274,15 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 		// A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
 		return collatedTextKey(coll, bpcharTrim(value.str()))
 	case ValHost:
-		// A host value keys as the built-in value of its class (host-types.md §8): an integer as the
-		// integer of its width, bytes(n) as its n bytes, varbytes as a bytea.
-		return encodeKeyValue(value.hostType().carrier(), value.hostCarrier(), coll)
+		// A host value keys by its class (host-types.md §8): an integer as the integer of its width,
+		// bytes(n) as its n raw bytes (uuid-raw16 for bytes(16)), varbytes as a bytea.
+		if value.hostIsInt() {
+			return encodeInt(value.hostType().carrier(), value.num), nil
+		}
+		if value.hostType().class() == layoutBytes {
+			return []byte(value.str()), nil
+		}
+		return encodeTerminated([]byte(value.str())), nil
 	case ValBytea:
 		return encodeTerminated([]byte(value.str())), nil
 	case ValDecimal:
@@ -1461,7 +1451,7 @@ func encodeCompositeKey(fields []colField, vals []Value) ([]byte, error) {
 // composite container is excluded (it is not a ScalarType).
 func isKeyableScalarType(s scalarType) bool {
 	return s.IsInteger() || s.IsBool() || s.IsTextLike() || s.IsBytea() || s.IsDecimal() ||
-		s.IsUuid() || s.IsTimestamp() || s.IsTimestamptz() || s.IsDate() || s.IsTime() || s.IsInterval() ||
+		s == scalarUuid || s.IsTimestamp() || s.IsTimestamptz() || s.IsDate() || s.IsTime() || s.IsInterval() ||
 		s.IsFloat()
 }
 

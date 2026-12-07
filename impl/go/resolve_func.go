@@ -46,8 +46,9 @@ func argFamily(t resolvedType) string {
 		return "bpchar"
 	case rtBytea:
 		return "bytea"
-	case rtUuid:
-		return "uuid"
+	case rtHost:
+		// A preloaded type's catalog family (uuid); "" for a host-registered type (host-types.md §2.2).
+		return t.host.family
 	case rtTimestamp:
 		return "timestamp"
 	case rtTimestamptz:
@@ -732,8 +733,9 @@ func resolvedToScalar(t resolvedType) (scalarType, bool) {
 		return scalarDecimal, true
 	case rtBytea:
 		return scalarBytea, true
-	case rtUuid:
-		return scalarUuid, true
+	case rtHost:
+		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
+		return t.host.scalar, t.host.preloaded()
 	case rtTimestamp:
 		return scalarTimestamp, true
 	case rtTimestamptz:
@@ -756,15 +758,16 @@ func resolvedToScalar(t resolvedType) (scalarType, bool) {
 // scalarPairCastable reports whether jed admits an element-wise array→array cast from source element
 // scalar `from` to target element scalar `to` (spec/design/array.md §7). Mirrors the scalar cast
 // matrix (spec/types/casts.toml) for the pairs an array element can take: numeric↔numeric,
-// text→numeric/boolean/uuid, boolean⇄i32, any scalar→text, uuid⇄bytea. The identity (from == to) is
+// text→numeric/boolean, boolean⇄i32, any scalar→text (a host element, uuid's included, is
+// resolveHostArrayCast's). The identity (from == to) is
 // handled by the caller. A pair outside this set is rejected (42804) at resolve.
 func scalarPairCastable(from, to scalarType) bool {
 	numeric := func(t scalarType) bool { return t.IsInteger() || t.IsDecimal() || t.IsFloat() }
 	switch {
 	case numeric(from) && numeric(to):
 		return true
-	case from.IsTextLike() && (numeric(to) || to.IsBool() || to.IsUuid()):
-		// text / bpchar → numeric / boolean / uuid (the runtime text + uuid cast slices)
+	case from.IsTextLike() && (numeric(to) || to.IsBool()):
+		// text / bpchar → numeric / boolean (the runtime text cast slices)
 		return true
 	case from.IsBool() && to == scalarInt32:
 		return true
@@ -772,10 +775,6 @@ func scalarPairCastable(from, to scalarType) bool {
 		return true
 	case to.IsTextLike():
 		return true // any scalar → text / bpchar (each type's output form — bpchar.md §6)
-	case from.IsUuid() && to.IsBytea():
-		return true
-	case from.IsBytea() && to.IsUuid():
-		return true
 	default:
 		return false
 	}
@@ -963,8 +962,9 @@ func elemScalarHint(t resolvedType) (scalarType, bool) {
 		return scalarBool, true
 	case rtBytea:
 		return scalarBytea, true
-	case rtUuid:
-		return scalarUuid, true
+	case rtHost:
+		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
+		return t.host.scalar, t.host.preloaded()
 	case rtTimestamp:
 		return scalarTimestamp, true
 	case rtTimestamptz:

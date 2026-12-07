@@ -1745,7 +1745,7 @@ Independent of any in-memory enum discriminant (which may be reordered):
 | 5 | `boolean` |
 | 6 | `decimal` |
 | 7 | `bytea` |
-| 8 | `uuid` |
+| 8 | `uuid` (the preloaded type of class `bytes(16)`: its code, never a code-25 descriptor — [../design/host-types.md §2.2](../design/host-types.md)) |
 | 9 | `timestamp` |
 | 10 | `timestamptz` |
 | 11 | `interval` |

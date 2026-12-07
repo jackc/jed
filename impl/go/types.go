@@ -27,8 +27,10 @@ const (
 	// Bytea is a variable-width binary string (raw bytes), compared by unsigned byte
 	// order — spec/design/types.md §13.
 	scalarBytea
-	// Uuid is a fixed 16-byte value (RFC 4122), compared by unsigned byte order —
-	// spec/design/types.md §14. The first non-integer type usable as a key (WidthBytes 16).
+	// Uuid is the storage carrier of the bytes(n) layout class (host-types.md §8: n raw bytes, compared
+	// by unsigned byte order) and the scalar the catalog's `uuid` family names. No value or column is
+	// of this scalar: `uuid` itself is the preloaded host type uuidHostType (host-types.md §2.2), and
+	// scalarT(scalarUuid) is that type.
 	scalarUuid
 	// Timestamp is the zoneless wall clock, i64 microseconds since the Unix epoch
 	// (spec/design/timestamp.md).
@@ -291,9 +293,6 @@ func (t scalarType) IsDecimal() bool { return t == scalarDecimal }
 // IsBytea reports whether this is the variable-width bytea type (raw bytes).
 func (t scalarType) IsBytea() bool { return t == scalarBytea }
 
-// IsUuid reports whether this is the fixed 16-byte uuid type.
-func (t scalarType) IsUuid() bool { return t == scalarUuid }
-
 // IsTimestamp reports whether this is the zoneless timestamp type.
 func (t scalarType) IsTimestamp() bool { return t == scalarTimestamp }
 
@@ -324,7 +323,7 @@ func (t scalarType) IsJsonPath() bool { return t == scalarJsonPath }
 // element gates. Mirrors isKeyableScalarType.
 func (t scalarType) IsKeyable() bool {
 	return t.IsInteger() || t.IsBool() || t.IsTextLike() || t.IsBytea() || t.IsDecimal() ||
-		t.IsUuid() || t.IsTimestamp() || t.IsTimestamptz() || t.IsDate() || t.IsTime() || t.IsInterval() ||
+		t == scalarUuid || t.IsTimestamp() || t.IsTimestamptz() || t.IsDate() || t.IsTime() || t.IsInterval() ||
 		t.IsFloat()
 }
 
@@ -509,8 +508,14 @@ type compositeRef struct {
 	Name string
 }
 
-// ScalarT wraps a ScalarType as a (scalar) Type.
-func scalarT(s scalarType) dataType { return dataType{Scalar: s} }
+// ScalarT wraps a ScalarType as a (scalar) Type. The scalar a preloaded type's catalog family names
+// (scalarUuid) is that type (host-types.md §2.2).
+func scalarT(s scalarType) dataType {
+	if s == scalarUuid {
+		return dataType{Host: uuidHostRef, Scalar: scalarNone}
+	}
+	return dataType{Scalar: s}
+}
 
 // CompositeT builds a composite Type referencing the named catalog type. Unused in S1 (no
 // composite is constructed yet); present so the wrapper is complete for later slices.
@@ -548,8 +553,9 @@ func (t dataType) ScalarTy() scalarType {
 			"path must branch before this point (spec/design/enum.md)")
 	}
 	if t.Host != nil {
-		// A host type is a bytea for every byte rule (spec/design/host-types.md §8).
-		return scalarBytea
+		// A host type takes its class's carrier for every byte rule (spec/design/host-types.md §8):
+		// a preloaded type's is the scalar its stable type code names (uuid: bytes(16), code 8).
+		return hostClassCarrier(hostClassOfCode[t.Host.ClassCode])
 	}
 	return t.Scalar
 }
@@ -674,9 +680,6 @@ func (t dataType) IsCollatable() bool {
 
 // IsBytea reports whether this is the scalar bytea type (false for a composite/array).
 func (t dataType) IsBytea() bool { return t.isScalar() && t.Scalar.IsBytea() }
-
-// IsUuid reports whether this is the scalar uuid type (false for a composite/array).
-func (t dataType) IsUuid() bool { return t.isScalar() && t.Scalar.IsUuid() }
 
 // IsTimestamp reports whether this is the scalar timestamp type (false for a composite/array).
 func (t dataType) IsTimestamp() bool { return t.isScalar() && t.Scalar.IsTimestamp() }

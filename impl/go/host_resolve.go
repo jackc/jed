@@ -280,12 +280,9 @@ func hostOperatorText(sym string, l, r string) string { return fmt.Sprintf("(%s 
 // wins over the I/O casts.
 func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	reg := hostRegistryOf(s)
-	if reg == nil || len(reg.types) == 0 {
-		return nil, resolvedType{}, false, nil
-	}
 	c := e.Cast
 	in := c.Inner
-	if h := reg.hostType(c.TypeName); h != nil {
+	if h := hostTypeNamed(reg, c.TypeName); h != nil {
 		if c.TypeMod != nil {
 			return nil, resolvedType{}, true, newError(FeatureNotSupported, "a type modifier is not supported for type "+h.name)
 		}
@@ -318,6 +315,11 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 			to := hostColType(h)
 			return &rExpr{kind: reCompositeCast, operand: rinner, castElem: &to}, target, true, nil
 		}
+		if ity.kind == rtBytea && h == uuidHostType {
+			// bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
+			// types.md §14): the 16 raw bytes, 22P02 on another length.
+			return &rExpr{kind: reCast, operand: rinner, result: scalarUuid}, target, true, nil
+		}
 		if ity.kind == rtEnum {
 			return nil, resolvedType{}, true, enumCastError(ity, h.name)
 		}
@@ -328,7 +330,7 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 	// A host operand to a non-host target: a registered cast, else the I/O cast to text, else the
 	// built-in cast resolution reports it exactly as for a built-in island source (layout-classes.md
 	// §13.1): a target that names its accepted sources is 42804, any other 0A000.
-	if isAdaptableOperand(in) || in.Kind == exprParam {
+	if reg == nil || len(reg.types) == 0 || isAdaptableOperand(in) || in.Kind == exprParam {
 		return nil, resolvedType{}, false, nil
 	}
 	if _, isArr := cutArraySuffix(c.TypeName); isArr {
@@ -604,12 +606,21 @@ func resolveHostArrayCast(s *scope, from resolvedType, elemCol colType, to resol
 			return node, nil
 		}
 	}
+	toTextLike := elemCol.Host == nil && elemCol.isScalar() && elemCol.Scalar.IsTextLike()
 	switch {
-	case from.kind == rtText && elemCol.Host != nil:
+	case (from.kind == rtText || from.kind == rtBpchar) && elemCol.Host != nil:
+		// text / bpchar → host: the type's input per element (a bpchar element read padded, as by
+		// every built-in input cast — bpchar.md §6).
 		node.hostElemMode = hostElemInput
 		return node, nil
-	case from.kind == rtHost && elemCol.Host == nil && elemCol.isScalar() && elemCol.Scalar == scalarText:
+	case from.kind == rtHost && toTextLike:
+		// host → text / bpchar: the type's output per element, as the scalar element cast renders.
 		node.hostElemMode = hostElemOutput
+		return node, nil
+	case from.kind == rtBytea && elemCol.Host == uuidHostType,
+		from.kind == rtHost && from.host == uuidHostType && elemCol.Host == nil && elemCol.isScalar() && elemCol.Scalar == scalarBytea:
+		// bytea ⇄ uuid, jed's intrinsic casts bound to the preloaded type (host-types.md §2.2): the
+		// scalar element cast.
 		return node, nil
 	}
 	return nil, typeError(fmt.Sprintf("cannot cast %s[] to %s[]", rtName(from), rtName(to)))
@@ -650,7 +661,11 @@ func (e *rExpr) evalHostArrayCast(v Value, env *evalEnv, m *costMeter) (Value, e
 			}
 			out[i] = r
 		default:
-			out[i] = TextValue(hostOutput(el))
+			if e.castElem.Scalar == scalarBpchar {
+				out[i] = bpcharValue(hostOutput(el))
+			} else {
+				out[i] = TextValue(hostOutput(el))
+			}
 		}
 	}
 	return arrayValueOf(&ArrayVal{Dims: src.Dims, Lbounds: src.Lbounds, Elements: out}), nil

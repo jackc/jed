@@ -224,7 +224,7 @@ func (db *engine) admitGeneratedExpr(table *catTable, ci int) error {
 		n, r, _ = hostAssignToScalar(s, n, r, sty, nil)
 		node, rt = n, r
 	} else {
-		n, err := resolveContainerAssignTy(s, col.Type, col.Name, ge.Expr, &aggCtx{collecting: false}, pt)
+		n, err := resolveContainerDefault(s, col.Type, col.Name, ge.Expr, &aggCtx{collecting: false}, pt)
 		if err != nil {
 			return err
 		}

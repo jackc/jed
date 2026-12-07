@@ -88,7 +88,6 @@ const (
 	pcTimestamp
 	pcTimestamptz
 	pcBool
-	pcUuid
 	// pcHostInt / pcHostBytes: a host type's constant (proverConst.host names the type), ordered
 	// by its class: an integer class numerically, a bytes class by its body (layout-classes.md
 	// §13.1).
@@ -101,7 +100,7 @@ const (
 type proverConst struct {
 	kind proverConstKind
 	i    int64  // pcInt / pcDate / pcTime / pcTimestamp / pcTimestamptz / pcBool (0/1)
-	s    string // pcText / pcUuid / pcHostBytes
+	s    string // pcText / pcHostBytes
 	dec  Decimal
 	host string // pcHostInt / pcHostBytes: the host type's name
 }
@@ -132,8 +131,6 @@ func proverConstFromRExpr(e *rExpr) (proverConst, bool) {
 		return proverConst{kind: pcTimestamptz, i: e.cInt}, true
 	case reConstBool:
 		return proverBool(e.cBool), true
-	case reConstUuid:
-		return proverConst{kind: pcUuid, s: string(e.cBytea)}, true
 	case reConstHost:
 		return proverHostConst(e.cHost), true
 	}
@@ -158,8 +155,6 @@ func proverConstFromValue(v Value) (proverConst, bool) {
 		return proverConst{kind: pcTimestamptz, i: v.num}, true
 	case ValBool:
 		return proverBool(v.num != 0), true
-	case ValUUID:
-		return proverConst{kind: pcUuid, s: v.str()}, true
 	case ValHost:
 		return proverHostConst(v), true
 	}
@@ -186,7 +181,7 @@ func (a proverConst) cmp(b proverConst) (int, bool) {
 		return 0, false
 	}
 	switch a.kind {
-	case pcText, pcUuid, pcHostBytes:
+	case pcText, pcHostBytes:
 		return strings.Compare(a.s, b.s), true
 	case pcDecimal:
 		return a.dec.Cmp(b.dec), true

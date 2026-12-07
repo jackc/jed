@@ -561,8 +561,6 @@ func valueMatchesResult(v Value, sig hostSigType) bool {
 		return ty == scalarDecimal
 	case ValBytea:
 		return ty == scalarBytea
-	case ValUUID:
-		return ty == scalarUuid
 	case ValTimestamp:
 		return ty == scalarTimestamp
 	case ValTimestamptz:

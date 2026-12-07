@@ -538,9 +538,6 @@ func spillWriteValue(w *bufio.Writer, v Value) {
 		_ = w.WriteByte(26)
 		spillWriteU32(w, uint32(v.num))
 		spillWriteBytes(w, []byte(v.str()))
-	case ValUUID:
-		_ = w.WriteByte(6)
-		_, _ = w.Write([]byte(v.str())) // exactly 16 bytes
 	case ValFloat32:
 		_ = w.WriteByte(13)
 		spillWriteU64(w, uint64(v.num))
@@ -774,12 +771,6 @@ func spillReadValue(r *bufio.Reader) (Value, error) {
 	case 5:
 		b, err := spillReadBytes(r)
 		return ByteaValue(b), err
-	case 6:
-		var u [16]byte
-		if _, err := io.ReadFull(r, u[:]); err != nil {
-			return Value{}, err
-		}
-		return UUIDValue(u[:]), nil
 	case 13, 14, 17:
 		n, err := spillReadU64(r)
 		kind := ValFloat32

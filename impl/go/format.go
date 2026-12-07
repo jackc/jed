@@ -223,8 +223,12 @@ func pushArrayElementType(out []byte, elem dataType, tm typmod) []byte {
 	return pushScalarTypmod(out, elem.Scalar, tm)
 }
 
-// pushHostType appends code 25 ‖ the host type's descriptor (host-types.md §8).
+// pushHostType appends code 25 ‖ the host type's descriptor (host-types.md §8), or a preloaded
+// type's own stable type code alone (§2.2).
 func pushHostType(out []byte, h *hostTypeRef) []byte {
+	if h.preloaded() {
+		return append(out, h.entry.typeCode)
+	}
 	out = append(out, typeCodeHost)
 	return appendHostTypeDescriptor(out, h.Name, h.ComponentID, h.Version, h.ClassCode, h.Width, h.Gist)
 }
@@ -916,8 +920,13 @@ func decodeJsonbString(buf []byte, pos *int, mode decodeMode) (string, error) {
 
 func encodeScalar(ty scalarType, v Value) []byte {
 	if v.kind == ValHost {
-		// A host value is encoded as the built-in value of its class (host-types.md §8); ty is the
-		// column's carrier scalar.
+		// A host value is encoded as the value of its class (host-types.md §8); ty is the column's
+		// carrier scalar. bytes(n): a fixed n-byte body, NO length prefix (format.md; uuid's).
+		if ty == scalarUuid {
+			out := make([]byte, 0, 1+len(v.str()))
+			out = append(out, 0x00) // present
+			return append(out, v.str()...)
+		}
 		v = v.hostCarrier()
 	}
 	switch v.kind {
@@ -958,12 +967,6 @@ func encodeScalar(ty scalarType, v Value) []byte {
 		out := make([]byte, 0, 3+len(v.str()))
 		out = append(out, 0x00) // present
 		out = appendU16(out, uint16(len(v.str())))
-		return append(out, v.str()...)
-	case ValUUID:
-		// Fixed 16-byte body, NO length prefix (the first fixed-width non-integer value) —
-		// spec/fileformat/format.md. The 16 raw bytes live in Str.
-		out := make([]byte, 0, 1+16)
-		out = append(out, 0x00) // present
 		return append(out, v.str()...)
 	case ValBool:
 		b := byte(0x00)
@@ -5615,7 +5618,7 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 			out = pushDomainColumn(out, &col)
 			continue
 		}
-		if col.Type.Host != nil {
+		if col.Type.Host != nil && !col.Type.Host.preloaded() {
 			// A host-type column (v67): type_code 25, flags, the type's descriptor in the typmod
 			// slot, then a constant default's value bytes (flags bit2, v68) or the expr-text
 			// (host-types.md §8).
@@ -8411,19 +8414,28 @@ func bindHostDefault(e *hostTypeEntry, v Value) Value {
 // an integer class's as the integer of its width, a bytes(n) class's as its n raw bytes, a varbytes
 // class's as a bytea body; each carrying the type.
 func readHostInline(e *hostTypeEntry, buf []byte, pos *int, mode decodeMode) (Value, error) {
-	switch c := e.class(); {
-	case layoutClasses[c].integer:
-		v, err := readInlineScalar(e.carrier(), buf, pos, mode)
-		if err != nil || v.kind != ValInt {
-			return v, err
+	if e == uuidHostType {
+		// The preloaded uuid, the most-read host value: its 16 bytes under its constant id.
+		b, err := take(buf, pos, 16)
+		if err != nil || !mode.constructs() {
+			return NullValue(), err
 		}
-		return hostIntValueOf(e, v.num), nil
-	case c == layoutBytes:
+		return Value{kind: ValHost, num: uuidHostID, ref: string(b)}, nil
+	}
+	c := e.class()
+	if c == layoutBytes {
 		b, err := take(buf, pos, int(e.width))
 		if err != nil || !mode.constructs() {
 			return NullValue(), err
 		}
 		return hostValueOf(e, string(b)), nil
+	}
+	if layoutClasses[c].integer {
+		v, err := readInlineScalar(e.carrier(), buf, pos, mode)
+		if err != nil || v.kind != ValInt {
+			return v, err
+		}
+		return hostIntValueOf(e, v.num), nil
 	}
 	v, err := readInlineScalar(scalarBytea, buf, pos, mode)
 	if err != nil || v.kind != ValBytea {
@@ -8746,9 +8758,10 @@ func readInlineScalar(ty scalarType, buf []byte, pos *int, mode decodeMode) (Val
 			return NullValue(), nil // skip: tree walked, not built
 		}
 		return JSONBValue(node), nil
-	case ty.IsUuid():
-		// Fixed 16 raw bytes, no length prefix. Must branch before the integer path —
-		// DecodeInt would sign-flip and WidthBytes is 16 there too.
+	case ty == scalarUuid:
+		// The uuid family's scalar: a uuid value (the preloaded type, host-types.md §2.2), fixed 16
+		// raw bytes, no length prefix. Must branch before the integer path — DecodeInt would
+		// sign-flip and WidthBytes is 16 there too.
 		ub, err := take(buf, pos, 16)
 		if err != nil {
 			return Value{}, err

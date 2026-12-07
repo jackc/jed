@@ -1292,8 +1292,9 @@ func resolvedTypeOf(ty scalarType) resolvedType {
 		return resolvedType{kind: rtDecimal}
 	case ty.IsBytea():
 		return resolvedType{kind: rtBytea}
-	case ty.IsUuid():
-		return resolvedType{kind: rtUuid}
+	case ty == scalarUuid:
+		// The scalar the uuid family names is the preloaded uuid type (host-types.md §2.2).
+		return uuidRT
 	case ty.IsTimestamp():
 		return resolvedType{kind: rtTimestamp}
 	case ty.IsTimestamptz():
@@ -2960,12 +2961,14 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 					return nil, resolvedType{}, err
 				}
 				return &rExpr{kind: reConstBytea, cBytea: b}, resolvedType{kind: rtBytea}, nil
-			case ctx != nil && ctx.IsUuid():
-				b, err := decodeUUIDLiteral(e.Literal.Str)
+			case ctx != nil && preloadedOfScalar(*ctx) != nil:
+				// A preloaded type's context (the uuid family): its input (host-types.md §2.2).
+				pt := preloadedOfScalar(*ctx)
+				v, err := parseHost(pt, e.Literal.Str)
 				if err != nil {
 					return nil, resolvedType{}, err
 				}
-				return &rExpr{kind: reConstUuid, cBytea: b}, resolvedType{kind: rtUuid}, nil
+				return &rExpr{kind: reConstHost, cHost: v}, resolvedType{kind: rtHost, host: pt}, nil
 			case ctx != nil && ctx.IsTimestamp():
 				m, err := parseTimestamp(e.Literal.Str)
 				if err != nil {
@@ -3092,7 +3095,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return node, rt, positionError(err, e.Pos)
 		}
 		// A host type name (`inet '10.0.0.1'`) reads the string by the type's input (host-types.md §3).
-		if h := hostRegistryOf(s).hostType(e.TypeLitName); h != nil {
+		if h := hostTypeNamed(hostRegistryOf(s), e.TypeLitName); h != nil {
 			v, err := parseHost(h, e.TypeLitText)
 			if err != nil {
 				return nil, resolvedType{}, positionError(err, e.Pos)
@@ -3630,44 +3633,16 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
-			switch ity.kind {
-			case rtNull, rtBytea:
+			switch {
+			case ity.kind == rtNull, ity.kind == rtBytea:
 				return rinner, resolvedType{kind: rtBytea}, nil
-			case rtText, rtBpchar, rtUuid:
+			case ity.kind == rtText, ity.kind == rtBpchar, ity.kind == rtHost && ity.host == uuidHostType:
+				// uuid → bytea is jed's intrinsic cast bound to the preloaded type (host-types.md §2.2).
 				return &rExpr{kind: reCast, operand: rinner, result: target}, resolvedType{kind: rtBytea}, nil
-			case rtEnum:
+			case ity.kind == rtEnum:
 				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
 			default:
 				return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to bytea")
-			}
-		}
-		// The uuid cast slice (spec/types/casts.toml, types.md §14): a uuid TARGET from a runtime text
-		// or bytea expression. text → uuid runs uuid_in at eval (22P02 on malformed); bytea → uuid takes
-		// the 16 raw bytes (22P02 on a length ≠ 16) — a jed cast PG lacks. A string LITERAL operand was
-		// coerced above (the §6 adaptation); $1::uuid declares the param as uuid; a NULL adapts; a uuid
-		// operand is the identity.
-		if target.IsUuid() {
-			if e.Cast.Inner.Kind == exprParam {
-				t := scalarUuid
-				pinner, _, err := resolve(s, e.Cast.Inner, &t, ag, params)
-				if err != nil {
-					return nil, resolvedType{}, err
-				}
-				return pinner, resolvedType{kind: rtUuid}, nil
-			}
-			rinner, ity, err := resolve(s, e.Cast.Inner, nil, ag, params)
-			if err != nil {
-				return nil, resolvedType{}, err
-			}
-			switch ity.kind {
-			case rtNull, rtUuid:
-				return rinner, resolvedType{kind: rtUuid}, nil
-			case rtText, rtBpchar, rtBytea:
-				return &rExpr{kind: reCast, operand: rinner, result: target}, resolvedType{kind: rtUuid}, nil
-			case rtEnum:
-				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
-			default:
-				return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to uuid")
 			}
 		}
 		// A jsonpath TARGET (casts.toml, jsonpath.md §1): a runtime text expression compiles per row
@@ -3877,12 +3852,8 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if ity.kind == rtBytea {
 			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from bytea is not supported yet")
 		}
-		// Casting FROM uuid is likewise deferred (0A000).
-		if ity.kind == rtUuid {
-			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from uuid is not supported yet")
-		}
-		// So is casting FROM a host type with no registered cast to the target (layout-classes.md
-		// §13.1; resolveHostCast resolved every cast that exists).
+		// So is casting FROM a host type (uuid among them) with no registered cast to the target
+		// (layout-classes.md §13.1; resolveHostCast resolved every cast that exists).
 		if ity.kind == rtHost {
 			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from "+ity.host.name+" is not supported yet")
 		}
@@ -5879,7 +5850,7 @@ func castToText(rinner *rExpr, ity resolvedType, target scalarType, varcharLen *
 		// expression), as PG's timestamptz_out is.
 		params.nonimmutable = true
 		return cast, nil
-	case rtInt, rtDecimal, rtFloat32, rtFloat64, rtBool, rtBytea, rtUuid, rtTimestamp, rtDate,
+	case rtInt, rtDecimal, rtFloat32, rtFloat64, rtBool, rtBytea, rtHost, rtTimestamp, rtDate,
 		rtTime, rtInterval, rtJson, rtJsonb, rtJsonPath:
 		// The planner's trap classification (casts.toml, planner.md §3.5).
 		cast.trap = castTrapClass(ity, scalarText, nil)
@@ -5909,14 +5880,6 @@ func castToText(rinner *rExpr, ity resolvedType, target scalarType, varcharLen *
 		node := &rExpr{kind: reCompositeCast, operand: rinner}
 		if varcharLen != nil {
 			return &rExpr{kind: reCast, operand: node, result: target, varchar: varcharLen}, nil
-		}
-		return node, nil
-	case rtHost:
-		// host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable, and
-		// trap-free with equal results for equal values, as uuid → text (layout-classes.md §13.1).
-		node := &rExpr{kind: reCompositeCast, operand: rinner, trap: trapNone}
-		if varcharLen != nil {
-			return &rExpr{kind: reCast, operand: node, result: target, varchar: varcharLen, trap: trapNone}, nil
 		}
 		return node, nil
 	default:

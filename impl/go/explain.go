@@ -712,7 +712,7 @@ func (db *engine) explainUpdateTouched(table *catTable, upd *update, filter *rEx
 		if scalar, ok := col.Type.AsScalar(); ok {
 			node, _, err = resolve(s, a.Value, &scalar, &aggCtx{collecting: false}, ptypes)
 		} else {
-			node, err = resolveContainerAssign(s, col, a.Value, &aggCtx{collecting: false}, ptypes)
+			node, err = resolveContainerUpdate(s, col, a.Value, &aggCtx{collecting: false}, ptypes)
 		}
 		if err != nil {
 			return nil, err
@@ -1466,8 +1466,6 @@ func renderRExpr(e *rExpr) string {
 		return e.cDec.String()
 	case reConstBytea:
 		return quoteExplainText(ByteaValue(e.cBytea).String())
-	case reConstUuid:
-		return quoteExplainText(UUIDValue(e.cBytea).String())
 	case reConstEnum:
 		return quoteExplainText(e.cEnum.Label)
 	case reConstHost:

@@ -201,8 +201,6 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 		return scalarT(scalarDecimal), true
 	case rtBytea:
 		return scalarT(scalarBytea), true
-	case rtUuid:
-		return scalarT(scalarUuid), true
 	case rtTimestamp:
 		return scalarT(scalarTimestamp), true
 	case rtTimestamptz:
@@ -1347,7 +1345,7 @@ func (db *engine) resolveOnConflict(table *catTable, oc *onConflict, alias *stri
 				plan.source = valueToRExpr(defaultOrNull(col))
 			}
 		case !isScalar:
-			resolved, err := resolveContainerAssign(s, col, a.Value, &aggCtx{collecting: false}, ptypes)
+			resolved, err := resolveContainerUpdate(s, col, a.Value, &aggCtx{collecting: false}, ptypes)
 			if err != nil {
 				return nil, err
 			}
@@ -1665,6 +1663,17 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 			if p < 0 {
 				continue
 			}
+			if e := col.Type.hostEntry(); e != nil && e.unavailable == "" {
+				// A host column reads the literal by its type's input now, as a built-in
+				// string-native column does (layout-classes.md §13.1).
+				if outputColumnIsStringLiteral(*ins.Query, p) {
+					lit := outputColumnUnknownItem(*ins.Query, p).Expr.Literal.Str
+					if _, err := storeHost(TextValue(lit), e, false, col.Name); err != nil {
+						return outcome{}, positionError(err, outputColumnLocation(*ins.Query, p))
+					}
+				}
+				continue
+			}
 			if _, ok := col.Type.AsScalar(); !ok || !stringLiteralAdaptsTo(col.Type.ScalarTy()) {
 				continue
 			}
@@ -1756,10 +1765,16 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 					}
 					literal := src.kind == rtText && outputColumnIsStringLiteral(*ins.Query, p)
 					if src.kind != rtNull && !literal && !resolvedTypeEqual(src, resolvedTypeOfCol(col.Type, db.readSnap())) {
-						return outcome{}, assignmentError(fmt.Sprintf(
+						err := assignmentError(fmt.Sprintf(
 							"column %s is of type %s but expression is of type %s",
 							col.Name, col.Type.CanonicalName(), rtName(src),
 						))
+						if col.Type.IsHost() {
+							// Located at the source column, as a built-in column's mismatch is
+							// (layout-classes.md §13.1).
+							return outcome{}, positionError(err, outputColumnLocation(*ins.Query, p))
+						}
+						return outcome{}, err
 					}
 					continue
 				}
@@ -1839,7 +1854,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 				}
 			}
 		}
-		hostLiteralSlots(values, table.Columns, provided)
+		hostLiteralSlots(db.session.env.hosts, values, table.Columns, provided)
 		rowExprs, err := db.resolveInsertRowExprs(values, table.Columns, provided, ctx.bindings, ptypes)
 		if err != nil {
 			return outcome{}, err
@@ -2001,14 +2016,18 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 }
 
 // hostLiteralSlots makes each literal slot that targets a host-type column, other than a string
-// literal (the type's input reads it) or NULL, a general-expression slot: the literal then types as
-// it does in any expression and stores through a registered assignment or implicit cast, as the same
-// value from INSERT … SELECT does (host-types.md §5.2). Idempotent, so a re-planned statement is
-// unchanged by it.
-func hostLiteralSlots(values []insertValue, columns []catColumn, provided []int) {
+// literal (the type's input reads it) or NULL, a general-expression slot when the registry stores a
+// non-host value into that type: the literal then types as it does in any expression and stores
+// through a registered assignment or implicit cast, as the same value from INSERT … SELECT does
+// (host-types.md §5.2). Without such a cast the slot stays a literal, stored as a built-in column
+// stores one (layout-classes.md §13.1). Idempotent, so a re-planned statement is unchanged by it.
+func hostLiteralSlots(reg *hostRegistry, values []insertValue, columns []catColumn, provided []int) {
 	for i, col := range columns {
 		p := provided[i]
 		if p < 0 || p >= len(values) || !col.Type.IsHost() {
+			continue
+		}
+		if e := col.Type.hostEntry(); e == nil || !reg.storesNonHostInto(e) {
 			continue
 		}
 		iv := &values[p]
@@ -2283,7 +2302,7 @@ func (db *engine) resolveInsertValuesPlan(ins *insert, ctx cteCtx, vw *viewWrite
 				}
 			}
 		}
-		hostLiteralSlots(values, table.Columns, provided)
+		hostLiteralSlots(db.session.env.hosts, values, table.Columns, provided)
 		rowExprs, err := db.resolveInsertRowExprs(values, table.Columns, provided, ctx.bindings, ptypes)
 		if err != nil {
 			return nil, err
@@ -4951,7 +4970,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			// record_in/range_in/array_in, a bare NULL to the typed NULL) or must resolve to the SAME
 			// container type; a ROW(…) coerces field-by-field to a composite (composite.md §12). Stored
 			// through coerceForStore (carried on the plan as colType).
-			src, err := resolveContainerAssign(s, col, a.Value, &aggCtx{collecting: false}, ptypes)
+			src, err := resolveContainerUpdate(s, col, a.Value, &aggCtx{collecting: false}, ptypes)
 			if err != nil {
 				return outcome{}, err
 			}

@@ -1562,8 +1562,6 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		return DecimalValue(e.cDec), nil
 	case reConstBytea:
 		return ByteaValue(e.cBytea), nil
-	case reConstUuid:
-		return UUIDValue(e.cBytea), nil
 	case reConstEnum:
 		return enumValue(e.cEnum), nil
 	case reConstHost:
@@ -1727,7 +1725,9 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return TextValue(hostOutput(v)), nil
 		}
 		if e.castElem != nil && e.castElem.Host != nil {
-			return parseHost(e.castElem.Host, v.stringView())
+			// A bpchar source is read as its PADDED string, PostgreSQL's I/O cast (bpchar.md §6),
+			// as by every built-in input cast.
+			return parseHost(e.castElem.Host, v.str())
 		}
 		if e.castElem != nil && e.castElem.Enum != nil {
 			l, err := e.castElem.Enum.parse(v.str())
@@ -5101,15 +5101,6 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 			}
 			return JSONBValue(n), nil
 		}
-		// text → uuid (the uuid cast slice, casts.toml/types.md §14): the PG-flexible uuid_in parser;
-		// a malformed string traps 22P02.
-		if target.IsUuid() {
-			b, err := decodeUUIDLiteral(v.str())
-			if err != nil {
-				return Value{}, err
-			}
-			return UUIDValue(b), nil
-		}
 		// text → interval / bytea (types.md §5): the literal's own input per row — parseInterval
 		// (22007/22008) and the bytea input — `\x` hex or escape format (22P02). A runtime text is
 		// read WITHOUT the qualifier and then cut to it, as PostgreSQL's CoerceViaIO + interval_scale
@@ -5202,18 +5193,18 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 	if v.kind == ValTime && target.IsTime() {
 		return TimeValue(adjustTimeTypmod(v.num, temporal)), nil
 	}
-	// uuid → bytea (the 16 raw bytes) — the uuid cast slice (casts.toml/types.md §14). uuid → text
-	// is scalarToText.
-	if v.kind == ValUUID {
+	// uuid → bytea (the 16 raw bytes) — jed's intrinsic cast bound to the preloaded uuid type
+	// (host-types.md §2.2, types.md §14). uuid → text is scalarToText.
+	if v.isUUID() {
 		if target.IsBytea() {
 			return ByteaValue([]byte(v.str())), nil
 		}
 		panic("BUG: resolver rejects this uuid cast target")
 	}
-	// bytea → uuid (the uuid cast slice — a jed cast PG lacks): exactly 16 raw bytes; any other
-	// length traps 22P02 (the wrong-width body — no PG code to match).
+	// bytea → uuid (the intrinsic cast — a jed cast PG lacks; target is the uuid family's scalar):
+	// exactly 16 raw bytes; any other length traps 22P02 (the wrong-width body — no PG code to match).
 	if v.kind == ValBytea {
-		if target.IsUuid() {
+		if target == scalarUuid {
 			if len(v.str()) != 16 {
 				return Value{}, newError(InvalidTextRepresentation,
 					fmt.Sprintf("invalid length for type uuid: %d bytes (expected 16)", len(v.str())))

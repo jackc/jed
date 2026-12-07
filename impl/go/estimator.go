@@ -628,7 +628,7 @@ func estimatorDuplicateEqualities(disjuncts []*rExpr) []bool {
 
 func estimatorLiteral(expr *rExpr) bool {
 	switch expr.kind {
-	case reConstInt, reConstBool, reConstText, reConstBpchar, reConstDecimal, reConstBytea, reConstUuid, reConstEnum, reConstHost,
+	case reConstInt, reConstBool, reConstText, reConstBpchar, reConstDecimal, reConstBytea, reConstEnum, reConstHost,
 		reConstTimestamp, reConstTimestamptz, reConstDate, reConstTime, reConstInterval, reConstFloat32,
 		reConstFloat64, reConstJson, reConstJsonb, reConstJsonPath, reConstNull, reConstArray,
 		reConstRange, reParam:
@@ -733,8 +733,7 @@ func estimatorLiteralCmp(a, b *rExpr) (int, bool) {
 		return 1, true
 	case reConstText:
 		return strings.Compare(a.cText, b.cText), true
-	case reConstBytea, reConstUuid:
-		// A uuid constant holds its 16 bytes in cBytea, as a bytea's (uuid order is byte order).
+	case reConstBytea:
 		return bytes.Compare(a.cBytea, b.cBytea), true
 	case reConstHost:
 		// A host constant orders by its class within its own type (layout-classes.md §13.1).
@@ -1704,7 +1703,7 @@ func estimatorOperatorNodes(expr *rExpr) int64 {
 	}
 	switch expr.kind {
 	case reColumn, reOuterColumn, reParam, reConstInt, reConstBool, reConstText, reConstDecimal,
-		reConstBytea, reConstUuid, reConstTimestamp, reConstTimestamptz, reConstDate, reConstTime,
+		reConstBytea, reConstTimestamp, reConstTimestamptz, reConstDate, reConstTime,
 		reConstInterval, reConstFloat32, reConstFloat64, reConstJson, reConstJsonb,
 		reConstJsonPath, reConstNull, reConstArray, reConstRange, reDateClock, reConstEnum, reConstHost, reConstBpchar:
 		return 0

@@ -453,7 +453,7 @@ func (r *Rows) Bytes(col int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if v.kind != ValBytea && v.kind != ValUUID {
+	if v.kind != ValBytea && !v.isUUID() {
 		return nil, typeErr(v, "bytea")
 	}
 	return []byte(v.str()), nil
@@ -807,8 +807,9 @@ func assignValue(v Value, dest any) error {
 			*d = v.enumLabel().Label
 			break
 		}
-		if v.kind == ValHost {
-			// A host value reads as its type's output (host-types.md §3).
+		if v.kind == ValHost && !v.isUUID() {
+			// A host value reads as its type's output (host-types.md §3); a uuid stays the API's
+			// ValUUID (§2.2).
 			*d = v.String()
 			break
 		}
@@ -817,12 +818,12 @@ func assignValue(v Value, dest any) error {
 		}
 		*d = v.str()
 	case *[]byte:
-		if v.kind != ValBytea && v.kind != ValUUID {
+		if v.kind != ValBytea && !v.isUUID() {
 			return typeErr(v, "[]byte")
 		}
 		*d = []byte(v.str())
 	case *uuid.UUID:
-		if v.kind != ValUUID {
+		if !v.isUUID() {
 			return typeErr(v, "uuid.UUID")
 		}
 		copy(d[:], v.str())
@@ -888,7 +889,7 @@ func assignValue(v Value, dest any) error {
 }
 
 func valueToAny(v Value) any {
-	switch v.kind {
+	switch v.Kind() {
 	case ValNull:
 		return nil
 	case ValInt:
@@ -1025,7 +1026,7 @@ func checkedHostTimeMicros(t time.Time) (int64, error) {
 }
 
 func typeErr(v Value, want string) error {
-	return fmt.Errorf("cannot scan %s into %s", kindName(v.kind), want)
+	return fmt.Errorf("cannot scan %s into %s", kindName(v.Kind()), want)
 }
 
 // kindName is a short label for a ValueKind, for Scan/typed-accessor error messages.

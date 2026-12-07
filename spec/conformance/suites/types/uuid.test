@@ -6,7 +6,7 @@
 # nil UUID (all-zero) is a distinct, non-NULL value. A single-quoted literal adapts to a uuid
 # context (§6); malformed input traps 22P02. A literal in a NON-uuid context stays text. uuid
 # renders under the `T` tag. Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.is_null, query.is_distinct_from, query.order_by, types.i32, types.text, types.uuid, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.is_null, query.is_distinct_from, query.order_by, expr.case, expr.coalesce, expr.greatest_least, types.i32, types.text, types.uuid, resource.cost_metering
 
 # uuid is a valid PRIMARY KEY (the first non-integer key type) — this CREATE succeeds.
 statement ok
@@ -260,3 +260,20 @@ SELECT id FROM w WHERE ref >= '550e8400-e29b-41d4-a716-446655440000' AND ref < '
 query T nosort
 SELECT id FROM w WHERE ref = '00000000-0000-0000-0000-000000000000' AND ref = 'ffffffff-ffff-ffff-ffff-ffffffffffff'
 ----
+
+# A bare literal beside a uuid in COALESCE / GREATEST / LEAST / CASE takes the uuid type, as in any
+# uuid context (types.md §14): it reads by uuid's input, and a malformed one is 22P02.
+query TTT nosort
+SELECT COALESCE(ref, '00000000-0000-0000-0000-000000000009'), GREATEST(ref, '00000000-0000-0000-0000-000000000009'), LEAST(ref, NULL) FROM w WHERE id = '00000000-0000-0000-0000-000000000001'
+----
+550e8400-e29b-41d4-a716-446655440000
+550e8400-e29b-41d4-a716-446655440000
+550e8400-e29b-41d4-a716-446655440000
+
+query T nosort
+SELECT CASE WHEN ref IS NULL THEN '00000000-0000-0000-0000-000000000009' ELSE ref END FROM w WHERE id = '00000000-0000-0000-0000-000000000001'
+----
+550e8400-e29b-41d4-a716-446655440000
+
+statement error 22P02
+SELECT CASE WHEN ref IS NULL THEN ref ELSE 'x' END FROM w

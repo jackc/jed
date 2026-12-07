@@ -378,7 +378,9 @@ func ByteaValue(b []byte) Value { return Value{kind: ValBytea, ref: string(b)} }
 
 // UUIDValue returns a uuid Value from its 16 raw bytes, copying them. b must be exactly 16 bytes
 // long.
-func UUIDValue(b []byte) Value { return Value{kind: ValUUID, ref: string(b)} }
+// The engine holds it as a value of the preloaded uuid type (host-types.md §2.2): ValUUID is the
+// API's name for that kind, never a kind the engine stores.
+func UUIDValue(b []byte) Value { return Value{kind: ValHost, num: uuidHostID, ref: string(b)} }
 
 // TimestampValue returns a timestamp (without time zone) Value. m is the wall-clock reading in
 // microseconds since 1970-01-01 00:00:00; [math.MinInt64] and [math.MaxInt64] are -infinity and
@@ -593,11 +595,32 @@ func renderUUID(b []byte) string {
 	return string(out)
 }
 
+// renderUUIDString is renderUUID over the 16 bytes held as a string.
+func renderUUIDString(b string) string {
+	const hexd = "0123456789abcdef"
+	var out [36]byte
+	n := 0
+	for i := 0; i < len(b); i++ {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			out[n] = '-'
+			n++
+		}
+		out[n], out[n+1] = hexd[b[i]>>4], hexd[b[i]&0x0f]
+		n += 2
+	}
+	return string(out[:n])
+}
+
 // IsNull reports whether the value is SQL NULL.
 func (v Value) IsNull() bool { return v.kind == ValNull }
 
 // Kind reports the value's type. A NULL of any type is ValNull.
-func (v Value) Kind() ValueKind { return v.kind }
+func (v Value) Kind() ValueKind {
+	if v.isUUID() {
+		return ValUUID
+	}
+	return v.kind
+}
 
 // isNullTest evaluates `IS NULL` (negated=false) / `IS NOT NULL` (negated=true) for this value.
 // For a composite the rule is PG's all-fields rule and is **NON-recursive** (the empirically-probed
@@ -693,9 +716,6 @@ func (v Value) String() string {
 		return v.decimal().String()
 	case ValBytea:
 		return "\\x" + hex.EncodeToString([]byte(v.str()))
-	case ValUUID:
-		// Canonical 8-4-4-4-12 lowercase-hex form (PG uuid_out).
-		return renderUUID([]byte(v.str()))
 	case ValTimestamp:
 		return renderTimestamp(v.num)
 	case ValTimestamptz:
@@ -882,8 +902,9 @@ func (v Value) eq3(o Value) threeValued {
 	if v.kind == ValBytea || o.kind == ValBytea {
 		return bool3(v.str() == o.str())
 	}
-	if v.kind == ValUUID || o.kind == ValUUID {
-		return bool3(v.str() == o.str())
+	// Host values (uuid among them, host-types.md §2.2) compare by their class's order (§1).
+	if v.kind == ValHost && o.kind == ValHost {
+		return bool3(hostEq(v, o))
 	}
 	// Timestamps compare by the i64 instant (infinity is just an extreme value).
 	if v.kind == ValTimestamp && o.kind == ValTimestamp {
@@ -906,10 +927,6 @@ func (v Value) eq3(o Value) threeValued {
 	// Enums compare by sort key (spec/design/enum.md §3).
 	if v.kind == ValEnum && o.kind == ValEnum {
 		return bool3(bytes.Equal(v.enumLabel().SortKey, o.enumLabel().SortKey))
-	}
-	// Host values compare by canonical body (host-types.md §1).
-	if v.kind == ValHost && o.kind == ValHost {
-		return bool3(hostCmp(v, o) == 0)
 	}
 	// Composite `=` is element-wise 3VL (PG row comparison, spec/design/composite.md §5): FALSE if
 	// any field is FALSE; else UNKNOWN if any field is UNKNOWN; else TRUE. So a FALSE field
@@ -1025,8 +1042,9 @@ func (v Value) lt3(o Value) threeValued {
 	if v.kind == ValBytea || o.kind == ValBytea {
 		return bool3(v.str() < o.str())
 	}
-	if v.kind == ValUUID || o.kind == ValUUID {
-		return bool3(v.str() < o.str())
+	// Host values (uuid among them, host-types.md §2.2) compare by their class's order (§1).
+	if v.kind == ValHost && o.kind == ValHost {
+		return bool3(hostCmp(v, o) < 0)
 	}
 	if v.kind == ValTimestamp && o.kind == ValTimestamp {
 		return bool3(v.num < o.num)
@@ -1045,9 +1063,6 @@ func (v Value) lt3(o Value) threeValued {
 	}
 	if v.kind == ValEnum && o.kind == ValEnum {
 		return bool3(bytes.Compare(v.enumLabel().SortKey, o.enumLabel().SortKey) < 0)
-	}
-	if v.kind == ValHost && o.kind == ValHost {
-		return bool3(hostCmp(v, o) < 0)
 	}
 	// Composite `<` is lexicographic with PG row-comparison NULL propagation
 	// (spec/design/composite.md §5): the first field that is not equal decides via its own `<`; a
@@ -1104,8 +1119,9 @@ func (v Value) gt3(o Value) threeValued {
 	if v.kind == ValBytea || o.kind == ValBytea {
 		return bool3(v.str() > o.str())
 	}
-	if v.kind == ValUUID || o.kind == ValUUID {
-		return bool3(v.str() > o.str())
+	// Host values (uuid among them, host-types.md §2.2) compare by their class's order (§1).
+	if v.kind == ValHost && o.kind == ValHost {
+		return bool3(hostCmp(v, o) > 0)
 	}
 	if v.kind == ValTimestamp && o.kind == ValTimestamp {
 		return bool3(v.num > o.num)
@@ -1124,9 +1140,6 @@ func (v Value) gt3(o Value) threeValued {
 	}
 	if v.kind == ValEnum && o.kind == ValEnum {
 		return bool3(bytes.Compare(v.enumLabel().SortKey, o.enumLabel().SortKey) > 0)
-	}
-	if v.kind == ValHost && o.kind == ValHost {
-		return bool3(hostCmp(v, o) > 0)
 	}
 	// Composite `>` — the lexicographic mirror of `<` (spec/design/composite.md §5).
 	if v.kind == ValComposite && o.kind == ValComposite {

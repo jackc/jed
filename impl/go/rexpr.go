@@ -26,7 +26,6 @@ const (
 	rtText        // text (one family, collation C); does not promote
 	rtDecimal     // decimal (one family; the per-column typmod is carried separately)
 	rtBytea       // bytea (one family, raw bytes); does not promote
-	rtUuid        // uuid (one family, fixed 16 bytes); does not promote. First non-integer key.
 	rtTimestamp   // timestamp (zoneless instant); does not compare/cast to timestamptz
 	rtTimestamptz // timestamptz (UTC instant); does not compare/cast to timestamp
 	rtDate        // date (calendar date, i32 days); strict island, no compare/cast to timestamp
@@ -172,8 +171,9 @@ func resolvedOfColumn(ty scalarType) resolvedType {
 		return resolvedType{kind: rtFloat32}
 	case ty.IsFloat64():
 		return resolvedType{kind: rtFloat64}
-	default: // uuid
-		return resolvedType{kind: rtUuid}
+	default:
+		// The scalar the uuid family names is the preloaded uuid type (host-types.md §2.2).
+		return uuidRT
 	}
 }
 
@@ -204,8 +204,6 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 		return colTy.IsTextLike()
 	case rtBytea:
 		return colTy.IsBytea()
-	case rtUuid:
-		return colTy.IsUuid()
 	case rtJson:
 		return colTy.IsJson()
 	case rtJsonb:
@@ -239,7 +237,7 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 // is analyzed (22P02/22007/22008 on malformed input, before the source runs). PostgreSQL leaves such a literal `unknown` until it meets
 // the target column (spec/design/grammar.md §24); a numeric or boolean target still rejects it (42804).
 func stringLiteralAdaptsTo(colTy scalarType) bool {
-	return colTy.IsUuid() || colTy.IsBytea() || colTy.IsTimestamp() || colTy.IsTimestamptz() ||
+	return colTy.IsBytea() || colTy.IsTimestamp() || colTy.IsTimestamptz() ||
 		colTy.IsInterval() || colTy.IsDate() || colTy.IsTime()
 }
 
@@ -270,8 +268,6 @@ func rtName(t resolvedType) string {
 		return "decimal"
 	case rtBytea:
 		return "bytea"
-	case rtUuid:
-		return "uuid"
 	case rtTimestamp:
 		return "timestamp"
 	case rtTimestamptz:
@@ -358,9 +354,6 @@ func ctxOf(t resolvedType) *scalarType {
 	case rtBytea:
 		ty := scalarBytea
 		return &ty
-	case rtUuid:
-		ty := scalarUuid
-		return &ty
 	case rtText:
 		ty := scalarText
 		return &ty
@@ -425,7 +418,6 @@ const (
 	reConstText
 	reConstDecimal
 	reConstBytea
-	reConstUuid
 	reConstTimestamp
 	reConstTimestamptz
 	reConstDate

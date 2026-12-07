@@ -148,6 +148,27 @@ result, a kernel's result, a cast function's result, and a bound parameter.
 A `bool` class follows (§12); the other classes need the custom equality, order and key of
 [layout-classes.md §5](layout-classes.md) first.
 
+### 2.2 Preloaded types
+
+Every environment starts with jed's **preloaded types**, entered by the engine through this
+section's path before any host registration ([layout-classes.md §13.2](layout-classes.md)). Today
+there is one: **`uuid`**, class `bytes(16)`, whose input and output are `uuid_in` and `uuid_out`
+([types.md §14](types.md)). A preloaded type is a jed type, not host code: it is held to the corpus,
+pure and metered, and it differs from a host-registered type in exactly these ways:
+
+- **Its name is a built-in name.** Registering a host type of that name is `42710`, a host cast
+  between it and another built-in type is `0A000`, and `CREATE TYPE`, `DROP TYPE` and `ALTER TYPE`
+  of it answer as for any built-in type (§2's host-type answers do not apply).
+- **It is persisted by its stable type code** (`uuid` = `8`), with no code-25 descriptor (§8); the
+  code implies the class and width, so no file changes.
+- **It is always available**: it is admitted on an attached database's table, and §9 never applies.
+- **Its functions, operators and casts are catalog rows**, engine intrinsics bound to the type: the
+  comparison operators are its class's, and `bytea ⇄ uuid` stay jed's intrinsic casts beside the
+  `text ⇄ uuid` I/O casts (§5.1).
+- **The host API keeps its native forms** (Go `ValUUID`, `UUIDValue` and `uuid.UUID`; Rust's and
+  TypeScript's `uuid` value forms): the API layer maps them to and from the type, and a preloaded
+  value is never reported as a host value (`HostTypeName` is empty for it).
+
 ## 3. Values
 
 A host value is the pair (type, body). In the host API:
@@ -253,10 +274,17 @@ a persisted expression containing it records the function as a dependency
 | assignment | the above, and storing into a column, a composite field, or a domain of type `T` (`INSERT`, `UPDATE`, `MERGE`, `ON CONFLICT`, a `DEFAULT`), whether `T` is a host or a built-in type; a generated column's expression may call no host function, the cast's included (`0A000`, [generated-columns.md §2.3](generated-columns.md)) |
 | implicit | the above, and reconciling operands: a comparison between `S` and `T` (§3), and the argument matching of host functions and host operators (§6.2) |
 
-A non-string literal in an `INSERT … VALUES` slot of a host-type column is typed as in any
-expression (an integer literal is `i64`), so it stores through a registered assignment cast exactly as
-the same value from `INSERT … SELECT` does, and is `42804` without one; a string literal is read by the
-type's input instead (§3).
+A non-string literal in an `INSERT … VALUES` slot of a host-type column that some registered
+assignment or implicit cast stores into is typed as in any expression (an integer literal is `i64`),
+so it stores through that cast exactly as the same value from `INSERT … SELECT` does, and is `42804`
+without one. Into a type no such cast reaches, the literal stays a literal and fails as a built-in
+column's does (`42804` *cannot store an integer value in NAME column c*). A string literal is read by
+the type's input instead (§3), in an `INSERT … SELECT` list too, when the statement is analyzed, so a
+malformed one is `22P02` even over no rows, as for a built-in string-native column
+([grammar.md §24](grammar.md)). A type mismatch reports a built-in column's message in the same
+place: *cannot assign a value to column c of type NAME* in `UPDATE`, `ON CONFLICT DO UPDATE` and
+`MERGE … UPDATE`; *column c is of type NAME but default expression is of type T*, unlocated, for a
+`DEFAULT` or generation expression ([layout-classes.md §13.1](layout-classes.md)).
 
 Implicit casts are used in exactly those two places. "A comparison" is every form §3 lists:
 `= <> < <= > >=`, `IS [NOT] DISTINCT FROM`, `NULLIF`, `IN` over a list or a subquery, and

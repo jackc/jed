@@ -75,8 +75,10 @@ func valueEqual(a, b Value) bool {
 		return a.num == b.num
 	case ValBool:
 		return a.boolVal() == b.boolVal()
-	case ValText, ValBytea, ValUUID:
+	case ValText, ValBytea:
 		return a.str() == b.str()
+	case ValHost:
+		return a.num == b.num && hostEq(a, b)
 	case ValDecimal:
 		return a.decimal().Cmp(*b.decimal()) == 0
 	default:

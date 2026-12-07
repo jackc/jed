@@ -286,8 +286,7 @@ func foldOperandsConstant(e *rExpr) bool {
 func foldConstant(e *rExpr) bool {
 	switch e.kind {
 	case reConstNull, reConstInt, reConstBool, reConstText, reConstBpchar, reConstDecimal, reConstBytea,
-		reConstUuid, reConstFloat32, reConstFloat64, reConstDate, reConstTimestamp, reConstInterval,
-		reConstHost:
+		reConstFloat32, reConstFloat64, reConstDate, reConstTimestamp, reConstInterval, reConstHost:
 		return true
 	case reConstArray:
 		return foldArrayInDomain(e.cArray)
@@ -300,7 +299,7 @@ func foldConstant(e *rExpr) bool {
 // timestamptz is out: nearly every operation over it reads the session time zone.
 func foldValueInDomain(v Value) bool {
 	switch v.kind {
-	case ValNull, ValInt, ValBool, ValText, ValDecimal, ValBytea, ValUUID, ValFloat32, ValFloat64,
+	case ValNull, ValInt, ValBool, ValText, ValDecimal, ValBytea, ValFloat32, ValFloat64,
 		ValDate, ValTimestamp, ValInterval, ValHost:
 		return true
 	case ValArray:

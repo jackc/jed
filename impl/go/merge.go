@@ -603,7 +603,7 @@ func (db *engine) mergeAssignments(s *scope, table *catTable, assigns []assignme
 			}
 			plan.source = src
 		default:
-			src, err := resolveContainerAssign(s, col, a.Value, &aggCtx{collecting: false}, ptypes)
+			src, err := resolveContainerUpdate(s, col, a.Value, &aggCtx{collecting: false}, ptypes)
 			if err != nil {
 				return nil, err
 			}

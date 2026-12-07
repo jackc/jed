@@ -3092,8 +3092,6 @@ func valueToRExpr(v Value) *rExpr {
 		return &rExpr{kind: reConstDecimal, cDec: *v.decimal()}
 	case ValBytea:
 		return &rExpr{kind: reConstBytea, cBytea: []byte(v.str())}
-	case ValUUID:
-		return &rExpr{kind: reConstUuid, cBytea: []byte(v.str())}
 	case ValTimestamp:
 		return &rExpr{kind: reConstTimestamp, cInt: v.num}
 	case ValTimestamptz:
@@ -3330,13 +3328,6 @@ func writeRowKey(b *rowKeyBuilder, row []Value) {
 			// collides with a text value of the same bytes). A host body keys the same way: only
 			// values of one host type share a column.
 			b.WriteByte('y')
-			b.WriteString(strconv.Itoa(len(v.str())))
-			b.WriteByte(':')
-			b.writeBody(v.str())
-		case ValUUID:
-			// The 16 raw bytes (held in Str), under a distinct 'u' tag so a uuid never collides
-			// with a bytea/text of the same bytes. Fixed-width, but length-prefixed for symmetry.
-			b.WriteByte('u')
 			b.WriteString(strconv.Itoa(len(v.str())))
 			b.WriteByte(':')
 			b.writeBody(v.str())

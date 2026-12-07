@@ -2037,8 +2037,6 @@ func typeFromResolved(rt resolvedType) (dataType, error) {
 		return scalarT(scalarDecimal), nil
 	case rtBytea:
 		return scalarT(scalarBytea), nil
-	case rtUuid:
-		return scalarT(scalarUuid), nil
 	case rtTimestamp:
 		return scalarT(scalarTimestamp), nil
 	case rtTimestamptz:
@@ -2786,8 +2784,12 @@ func scalarForParamHint(rt resolvedType) *scalarType {
 	case rtBytea:
 		t := scalarBytea
 		return &t
-	case rtUuid:
-		t := scalarUuid
+	case rtHost:
+		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
+		if !rt.host.preloaded() {
+			return nil
+		}
+		t := rt.host.scalar
 		return &t
 	case rtTimestamp:
 		t := scalarTimestamp

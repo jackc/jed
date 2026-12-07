@@ -1163,7 +1163,7 @@ func widthBucketFloat(op, low, high float64, count int64) (int64, error) {
 // requireNumericOperand requires that an arithmetic operand is numeric (integer or decimal,
 // or NULL); a boolean or text operand is a 42804 type error.
 func requireNumericOperand(t resolvedType) error {
-	if t.kind == rtBool || t.kind == rtText || t.kind == rtBpchar || t.kind == rtBytea || t.kind == rtUuid ||
+	if t.kind == rtBool || t.kind == rtText || t.kind == rtBpchar || t.kind == rtBytea ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
 		t.kind == rtRange || t.kind == rtComposite || t.kind == rtArray ||
 		t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum || t.kind == rtHost ||
@@ -1418,7 +1418,7 @@ func classifyComparable(lt, rt resolvedType) error {
 		switch other.kind {
 		case rtBpchar, rtText, rtNull:
 			return nil
-		case rtBool, rtInt, rtDecimal, rtBytea, rtUuid, rtHost:
+		case rtBool, rtInt, rtDecimal, rtBytea, rtHost:
 			return typeError("cannot compare a bpchar value with a value of a different type")
 		}
 	}
@@ -1437,14 +1437,10 @@ func classifyComparable(lt, rt resolvedType) error {
 	if byteaL != byteaR && lt.kind != rtNull && rt.kind != rtNull {
 		return typeError("cannot compare a bytea value with a non-bytea value")
 	}
-	// uuid compares only with uuid (or NULL); uuid with anything else is a mismatch.
-	uuidL, uuidR := lt.kind == rtUuid, rt.kind == rtUuid
-	if uuidL != uuidR && lt.kind != rtNull && rt.kind != rtNull {
-		return typeError("cannot compare a uuid value with a non-uuid value")
-	}
-	// A host type is an island like uuid, checked at the same position (layout-classes.md §13.1): it
-	// compares only with its own type (an implicit cast reconciles two host types before this check,
-	// host-types.md §5.2) or a bare NULL; anything else is jed's cross-family 42804.
+	// A host type (uuid among them, the preloaded one — host-types.md §2.2) is an island like bytea
+	// (layout-classes.md §13.1): it compares only with its own type (an implicit cast reconciles two
+	// host types before this check, host-types.md §5.2) or a bare NULL; anything else is jed's
+	// cross-family 42804, naming the preloaded operand of a pair if there is one, else the left.
 	if lt.kind == rtHost || rt.kind == rtHost {
 		if lt.kind == rtHost && rt.kind == rtHost && lt.host.name == rt.host.name {
 			return nil
@@ -1453,7 +1449,7 @@ func classifyComparable(lt, rt resolvedType) error {
 			return nil
 		}
 		h := lt.host
-		if lt.kind != rtHost {
+		if lt.kind != rtHost || (rt.kind == rtHost && rt.host.preloaded() && !lt.host.preloaded()) {
 			h = rt.host
 		}
 		return typeError("cannot compare a " + h.name + " value with a non-" + h.name + " value")
@@ -1533,17 +1529,6 @@ func decodeByteaLiteral(s string) ([]byte, error) {
 	b, reason := parseByteaHex(s)
 	if reason != "" {
 		return nil, newError(InvalidTextRepresentation, reason)
-	}
-	return b, nil
-}
-
-// decodeUUIDLiteral decodes a single-quoted literal's content as a uuid value via the
-// PG-flexible input (ParseUUID), mapping malformed input to a 22P02. Used when a string literal
-// adapts to a uuid context (types.md §6/§14); deterministic, fires at resolve time before any scan.
-func decodeUUIDLiteral(s string) ([]byte, error) {
-	b, reason := parseUUID(s)
-	if reason != "" {
-		return nil, newError(InvalidTextRepresentation, "invalid input syntax for type uuid: "+reason)
 	}
 	return b, nil
 }
@@ -1687,7 +1672,28 @@ func coerceStringToComposite(text string, ct *compositeType, catalog *engine, iz
 // record that is not a ROW(…) constructor (a CASE, a subquery, a derived column), which is
 // PostgreSQL's 42846 "cannot cast type record to addr".
 func resolveContainerAssign(s *scope, col catColumn, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, error) {
-	node, err := resolveContainerAssignTy(s, col.Type, col.Name, e, ag, params)
+	return resolveContainerAssignAs(s, col, e, ag, params, assignInsert)
+}
+
+// resolveContainerUpdate is resolveContainerAssign for an UPDATE-style assignment (UPDATE SET, ON
+// CONFLICT DO UPDATE, MERGE UPDATE): a host column's type mismatch is the built-in scalar
+// assignment's "cannot assign a value to column …" (layout-classes.md §13.1).
+func resolveContainerUpdate(s *scope, col catColumn, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, error) {
+	return resolveContainerAssignAs(s, col, e, ag, params, assignUpdate)
+}
+
+// assignKind is the statement a container assignment serves: it picks the type-mismatch message a
+// host column reports, the one a built-in column reports in the same place (layout-classes.md §13.1).
+type assignKind int
+
+const (
+	assignInsert  assignKind = iota // INSERT VALUES / SELECT: "column … but expression is of type …"
+	assignUpdate                    // UPDATE SET and its kin: "cannot assign a value to column …"
+	assignDefault                   // DEFAULT / GENERATED: "… but default expression is of type …", unlocated
+)
+
+func resolveContainerAssignAs(s *scope, col catColumn, e exprNode, ag *aggCtx, params *paramTypes, kind assignKind) (*rExpr, error) {
+	node, err := resolveContainerAssignWith(s, col.Type, col.Name, e, ag, params, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -1802,6 +1808,15 @@ func fieldCastTarget(f compositeField) (string, *typeMod) {
 // errors cite — shared by a column (UPDATE / DO UPDATE / an INSERT expression slot) and a composite
 // field one ROW(…) level down (resolveRowToComposite).
 func resolveContainerAssignTy(s *scope, colTy dataType, colName string, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, error) {
+	return resolveContainerAssignWith(s, colTy, colName, e, ag, params, assignInsert)
+}
+
+// resolveContainerDefault is resolveContainerAssignTy for a DEFAULT or a generation expression.
+func resolveContainerDefault(s *scope, colTy dataType, colName string, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, error) {
+	return resolveContainerAssignWith(s, colTy, colName, e, ag, params, assignDefault)
+}
+
+func resolveContainerAssignWith(s *scope, colTy dataType, colName string, e exprNode, ag *aggCtx, params *paramTypes, kind assignKind) (*rExpr, error) {
 	snap := s.catalog.readSnap()
 	colRT := resolvedTypeOfCol(colTy, snap)
 	// A bare string literal adapts to the container context (the same string-adapts-to-context rule
@@ -1900,6 +1915,14 @@ func resolveContainerAssignTy(s *scope, colTy dataType, colName string, e exprNo
 			return node, nil
 		}
 	}
+	if colRT.kind == rtHost && !containerAssignable(ty, colRT) {
+		switch kind {
+		case assignUpdate:
+			return nil, positionError(assignmentError("cannot assign a value to column "+colName+" of type "+colTy.CanonicalName()), exprLocation(e))
+		case assignDefault:
+			return nil, assignmentError("column " + colName + " is of type " + colTy.CanonicalName() + " but default expression is of type " + rtName(ty))
+		}
+	}
 	if !containerAssignable(ty, colRT) {
 		return nil, positionError(assignmentError("column "+colName+" is of type "+colTy.CanonicalName()+
 			" but expression is of type "+rtName(ty)), exprLocation(e))
@@ -1980,11 +2003,12 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 		}
 		return &rExpr{kind: reConstBytea, cBytea: b}, resolvedType{kind: rtBytea}, nil
 	case scalarUuid:
-		b, err := decodeUUIDLiteral(s)
+		// The preloaded type the uuid family names: its input (host-types.md §2.2).
+		v, err := parseHost(uuidHostType, s)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		return &rExpr{kind: reConstUuid, cBytea: b}, resolvedType{kind: rtUuid}, nil
+		return &rExpr{kind: reConstHost, cHost: v}, uuidRT, nil
 	// A timestamp(p) target rounds the parsed value (timestamp.md §8); a qualified interval target
 	// reads the text under its qualifier and cuts it (interval.md §6.1).
 	case scalarTimestamp:
@@ -2509,7 +2533,7 @@ func promote(a, b resolvedType) scalarType {
 }
 
 func requireBool(t resolvedType, msg string) error {
-	if t.kind == rtInt || t.kind == rtText || t.kind == rtBpchar || t.kind == rtDecimal || t.kind == rtBytea || t.kind == rtUuid ||
+	if t.kind == rtInt || t.kind == rtText || t.kind == rtBpchar || t.kind == rtDecimal || t.kind == rtBytea ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
 		t.kind == rtRange || t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum || t.kind == rtHost {
 		return typeError(msg)

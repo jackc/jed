@@ -854,7 +854,13 @@ type colField struct {
 }
 
 // ScalarColType wraps a scalar type as a (scalar) ColType.
-func scalarColType(s scalarType) colType { return colType{Scalar: s} }
+func scalarColType(s scalarType) colType {
+	if e := preloadedOfScalar(s); e != nil {
+		// The scalar a preloaded type's family names is that type (host-types.md §2.2).
+		return hostColType(e)
+	}
+	return colType{Scalar: s}
+}
 
 // keyable reports whether this resolved type is key-encodable (encoding.md §2.15, composite.md §6):
 // every scalar (except json/jsonb/jsonpath), every range, and every scalar-element array is keyable;

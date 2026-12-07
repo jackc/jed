@@ -764,6 +764,12 @@ canonical textual spelling. Like bytea it carries no collation; unlike bytea it 
 and a UUID is an extremely common key/identifier the strict type system should model explicitly
 (a fixed 16-byte value) rather than smuggle through `text` or `bytea`.
 
+**`uuid` is a preloaded type** ([host-types.md §2.2](host-types.md),
+[layout-classes.md §13.2](layout-classes.md)): the engine holds it as a type of layout class
+`bytes(16)` with `uuid_in`/`uuid_out` as its input and output, through the same path as a host type
+of that class. Everything below is what that class and those functions give; what is `uuid`'s own
+is its name, its stable type code `8`, its catalog functions and its `bytea` casts.
+
 **Comparison and ordering: unsigned byte order (`memcmp`) over the 16 bytes** — exactly
 PostgreSQL's `uuid` comparison. Because every value is the same width there is no prefix/length
 case. `uuid` is its own comparison family: `uuid` vs `text`, `bytea`, or an integer are **not**

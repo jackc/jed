@@ -4964,3 +4964,92 @@ setup_sql = [
   "CREATE TABLE time_slots (k time PRIMARY KEY, v bigint, t time)",
   "INSERT INTO time_slots SELECT TIME '00:00' + g * INTERVAL '800 milliseconds', g * 3, TIME '00:00' + ((g * 7919) % 86400) * INTERVAL '1 second' FROM generate_series(0, 99999) AS g"
 ]
+
+
+[[bench]]
+name = "uuid_pk_lookup"
+description = "k = '…' point lookup on a 100k-row uuid PK (md5-spread keys); the literal bounds the key"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT v FROM uuid_keys WHERE k = 'fe7ecc4d-e28b-2c83-c016-b5c6c2acd826'"
+warmup = 100
+iterations = 2000
+seed = 4520
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS uuid_keys",
+  "CREATE TABLE uuid_keys (k uuid PRIMARY KEY, v bigint, u uuid, grp uuid)",
+  "INSERT INTO uuid_keys SELECT md5(g::text)::uuid, g * 3, md5((g * 7919 % 100000)::text || 'u')::uuid, md5((g % 1000)::text)::uuid FROM generate_series(0, 99999) AS g"
+]
+
+[[bench]]
+name = "uuid_range_scan"
+description = "k BETWEEN two uuids on a 100k-row uuid PK: a 3193-row key range"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(v) FROM uuid_keys WHERE k BETWEEN '10000000-0000-0000-0000-000000000000' AND '18000000-0000-0000-0000-000000000000'"
+warmup = 20
+iterations = 400
+seed = 4521
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS uuid_keys",
+  "CREATE TABLE uuid_keys (k uuid PRIMARY KEY, v bigint, u uuid, grp uuid)",
+  "INSERT INTO uuid_keys SELECT md5(g::text)::uuid, g * 3, md5((g * 7919 % 100000)::text || 'u')::uuid, md5((g % 1000)::text)::uuid FROM generate_series(0, 99999) AS g"
+]
+
+[[bench]]
+name = "uuid_order_by_limit"
+description = "Top-100 by an unindexed uuid column over 100k rows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k::text AS k_text, u::text AS u_text FROM uuid_keys ORDER BY u DESC, k LIMIT 100"
+warmup = 4
+iterations = 39
+seed = 4522
+expect_rows_per_iter = 100
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS uuid_keys",
+  "CREATE TABLE uuid_keys (k uuid PRIMARY KEY, v bigint, u uuid, grp uuid)",
+  "INSERT INTO uuid_keys SELECT md5(g::text)::uuid, g * 3, md5((g * 7919 % 100000)::text || 'u')::uuid, md5((g % 1000)::text)::uuid FROM generate_series(0, 99999) AS g"
+]
+
+[[bench]]
+name = "uuid_group_by"
+description = "GROUP BY a uuid with 1000 distinct values over 100k rows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(n) FROM (SELECT grp, count(*) AS n FROM uuid_keys GROUP BY grp) AS s"
+warmup = 4
+iterations = 39
+seed = 4523
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS uuid_keys",
+  "CREATE TABLE uuid_keys (k uuid PRIMARY KEY, v bigint, u uuid, grp uuid)",
+  "INSERT INTO uuid_keys SELECT md5(g::text)::uuid, g * 3, md5((g * 7919 % 100000)::text || 'u')::uuid, md5((g % 1000)::text)::uuid FROM generate_series(0, 99999) AS g"
+]
+
+[[bench]]
+name = "uuid_hash_join"
+description = "100k rows equijoined to a 1000-row table on a uuid"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(g.w) FROM uuid_keys AS a JOIN uuid_groups AS g ON a.grp = g.grp"
+warmup = 4
+iterations = 39
+seed = 4524
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS uuid_keys",
+  "CREATE TABLE uuid_keys (k uuid PRIMARY KEY, v bigint, u uuid, grp uuid)",
+  "INSERT INTO uuid_keys SELECT md5(g::text)::uuid, g * 3, md5((g * 7919 % 100000)::text || 'u')::uuid, md5((g % 1000)::text)::uuid FROM generate_series(0, 99999) AS g",
+  "DROP TABLE IF EXISTS uuid_groups",
+  "CREATE TABLE uuid_groups (grp uuid PRIMARY KEY, w bigint)",
+  "INSERT INTO uuid_groups SELECT md5(g::text)::uuid, g FROM generate_series(0, 999) AS g"
+]
