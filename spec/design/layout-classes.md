@@ -537,8 +537,8 @@ Three differences remain by nature. The spec should state them, not hide them.
 
 Each step is independently testable and makes the §15 edits for what it builds in the same
 change. A step that changes behavior, cost or bytes lands in all three cores at once
-(CLAUDE.md §2); a behavior-preserving one (steps 1, 3 and 7) may land one core at a time. Steps 2
-and 5 change the format.
+(CLAUDE.md §2); a behavior-preserving one (steps 1, 3 and 7) may land one core at a time. Steps 2,
+5 and 8, and `bool`'s bit region in step 7, change the format.
 
 0. **Engine plumbing; no new host capability, no format change.**
    - Primary-key and B-tree bounds, `IN` lists and index nested-loop joins over a host-typed key.
@@ -561,8 +561,14 @@ and 5 change the format.
    unification and coercion (no format change, §13.4); 5b typmods (a format bump).
 6. **Lane kernels and host aggregates** (§7.4, §7.5).
 7. **Further built-in types through the registry**, in order of distance: `bytea`; the integers
-   and temporal types; floats; `text`/`varchar`/`bpchar`; `decimal` and `interval`; `json` and
-   `jsonb`. Each is its own benchmark-gated change.
+   and temporal types; `bool` (the class claimable by a host first, §14 item 5, then its bit
+   region, §14 item 9); floats; `text`/`varchar`/`bpchar`; `decimal` (with the class chosen by
+   typmod, §14 item 11) and `interval`; `json` and `jsonb`. Each is its own benchmark-gated change.
+8. **Names are type identity: a per-file type directory** (§14 item 13; a format bump). After
+   step 7, so every built-in scalar type is preloaded and the directory holds one kind of entry.
+   Host types become admitted on an attached database's table in the same change (§14 item 14).
+9. **Casts through the registry** (§14 item 12; no format change). May land any time after step
+   7a; it does not depend on step 8.
 
 SIMD kernels are per-core performance work that can start any time after step 1 and block
 nothing.
@@ -843,6 +849,65 @@ Taken with the approval of 2026-12-06. Items 2 and 4 are still open.
 8. **The earlier Fork A** (extensibility.md §13) is superseded: its choice between registry
    dispatch and inlining for built-in type methods does not arise when the inlined arms are over
    classes.
+
+Items 9–14 were decided on 2026-12-07, while step 7a landed. None is built yet; §13 says when each
+lands.
+
+9. **One bit per `bool` value — decided.** Not a new class: a class fixes a type's logical body,
+   key image and lane, and how a column of bodies is packed in a leaf is already a choice of region
+   (base-plus-offset integers, the `text` dictionary). The `bool` class gains a **bit region**: the
+   null bitmap plus a value bitmap, `ceil(N/8)` bytes each, in place of one byte per value. The value
+   codec and the key image stay one byte (keys need whole bytes). A format bump in every core; a host
+   type of class `bool` takes the region with no work of its own. A bitmap form of the `bool` lane in
+   the host API (§7.1) is a later, separate API change.
+10. **No 128-bit class — decided.** `uuid` stays `bytes(16)`: its order is bytewise, which is
+    already unsigned 128-bit big-endian order, and comparing it as two 64-bit words is a kernel
+    choice `bytes(16)` permits. `decimal`'s 16-byte slot (format v61) stays inside the `decimal`
+    class. A signed `int128` class waits until a host type needs one.
+11. **The class may follow the typmod — decided.** A type may register a rule from typmod to
+    class (and width), with a default class for a use without a typmod, so one type can store as
+    `int64` when small, a 16-byte slot when medium and variable width when large. Each persisted
+    use already records its own class beside its own typmod (§9; host-types.md §8), so this needs
+    no new descriptor field. `decimal`, whose slot already follows its typmod (v51, v61), is the
+    first user, at its step 7 change; the hook is open to host types in the same change.
+12. **Casts are not special — decided.** Built-in casts (`spec/types/casts.toml`) become preloaded
+    entries of the registry of host-types.md §5.2, of the same shape (function, context, cost) and
+    resolved by one path, as built-in types become preloaded types. The rule that a registered
+    cast needs at least one host type becomes:
+    - a cast between two built-in types for a pair that has **no** cast is accepted in the
+      `explicit` and `assignment` contexts. It is purely additive: statements that worked keep
+      their meaning, and only statements that failed gain one;
+    - in the `implicit` context it is `0A000`: it could change which overload an existing
+      statement resolves to;
+    - over a pair that already has a cast (built-in or registered) it is `42710` *cast from type
+      S to type T already exists*, as in PostgreSQL. A registered cast still replaces the I/O cast
+      of a pair with a host type (host-types.md §5.1), which is not a registry entry.
+
+    PostgreSQL lets a superuser do all three. The last two are where jed's guarantee that a
+    statement means the same thing in every environment would break (§2).
+13. **A type's identity is its name — decided.** Built-in scalar types do not keep global type
+    codes once they are preloaded types. Each file holds a **type directory**: one entry per
+    scalar type it uses, preloaded or registered, carrying the name, component id (a reserved one
+    for jed's preloaded types), version, class and flags — what the code-25 descriptor repeats at
+    every use today (§9). A column, composite field, array element, domain base and persisted
+    function signature store a file-local directory index and their own typmod. On open the
+    directory resolves against the registry by name, once, so two files may number one type
+    differently (PostgreSQL's `hstore` with a different OID per database, made harmless); a core's
+    in-memory ids are interned as today, and no value carries a type tag. What this buys:
+    - a type moves between preloaded and registered (a host type preloaded later, a built-in moved
+      to a package) without changing how any file spells it;
+    - a built-in type's encoding change becomes a version of that type under host-types.md §9's
+      rules instead of a whole-file format bump;
+    - one persistence path and one set of missing-type rules for every scalar type.
+
+    The names of preloaded types stay reserved (`42710` to register one). Arrays, ranges,
+    composites, enums and domains are type constructors, not registry entries, and keep their
+    structural codes; enums, composites and domains are already referenced by name.
+14. **Host types on an attached database — decided.** The `0A000` for a host type on an attached
+    database's table (host-types.md §4) goes. That rule exists for enums and composites because
+    they live in one database's catalog; a host type has no catalog entry and comes from the one
+    registry the handle shares. Each attached file's types resolve by name as item 13 says, and
+    host-types.md §9's missing or changed type rules apply per file.
 
 ## 15. Downstream edits
 

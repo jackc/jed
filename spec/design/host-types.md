@@ -385,7 +385,7 @@ A host value is the pair (type, body). In the host API:
 | `EXCLUDE … WITH =` over a host-type column | yes for a type without a GiST opclass of its own and a class with a constant key width: the scalar `=` opclass, as for the built-in type of its class ([gist.md §7](gist.md)); otherwise, and with any host operator, `0A000` (follow-on) |
 | array element (`inet[]`), composite field, domain base | yes |
 | range subtype | no such type (`42704`) |
-| attached database table | `0A000`, as for every user-defined type |
+| attached database table | `0A000`, as for every user-defined type (decided to change at [layout-classes.md](layout-classes.md) step 8, §14 item 14) |
 
 ## 5. Casts
 
@@ -420,7 +420,9 @@ exactly that one-argument signature:
 register_cast(source, target, function_name, context)   -- context: explicit | assignment | implicit
 ```
 
-At least one of `source` and `target` must be a host type. A registered cast **replaces** the I/O
+At least one of `source` and `target` must be a host type (decided to change at
+[layout-classes.md](layout-classes.md) step 9, §14 item 12: an additive explicit or assignment cast
+between two built-in types). A registered cast **replaces** the I/O
 cast of the same pair (so a host can make `inet::text` render differently from the output, as
 PostgreSQL's `text(inet)` cast does). The cast takes the function's volatility, cost and identity;
 a persisted expression containing it records the function as a dependency

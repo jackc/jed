@@ -619,8 +619,15 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       before a `bytea` arm reads the literal as `uuid` first (`22P02`; PG `42846`), as for enums;
       a standalone `ARRAY['\x01'::bytea, '\xff']` (and the `uuid` form) is `42804` where PG
       adapts the literal.
-    - [ ] the integers and temporal types; floats; `text`/`varchar`/`bpchar`; `decimal` and
-      `interval`; `json` and `jsonb`.
+    - [ ] the integers and temporal types; `bool` (then its bit region, §14 item 9, a format bump);
+      floats; `text`/`varchar`/`bpchar`; `decimal` (with the class chosen by typmod, §14 item 11)
+      and `interval`; `json` and `jsonb`.
+  - [ ] Step 8 — names are type identity: a per-file type directory replaces the stable scalar
+    type codes and the per-use code-25 descriptor (§14 item 13; a format bump), and host types are
+    admitted on an attached database's table (§14 item 14). After step 7. _(size: L)_
+  - [ ] Step 9 — casts through the registry: built-in casts become preloaded cast entries; an
+    additive explicit or assignment host cast between two built-in types (§14 item 12; no format
+    change). _(size: M)_
   - [ ] SIMD column kernels — per-core, any time after step 1; the route per core is an open
     decision (its §14 item 4).
 
