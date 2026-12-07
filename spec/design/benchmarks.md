@@ -2480,6 +2480,21 @@ datasets); every checksum agrees. Geomean of the per-lane minimum: Go +0.89%, Ru
 `text_union`, `setop_pushdown_pk_residual`, `group_by_agg_multi_key`, `decimal_order_by_limit`, +8%
 to +27% by minimum) were re-run three times alternating, pinned to one core: each was within ±2%.
 
+### Lane kernels for host functions (layout-classes.md §13.6)
+
+Step 6a adds a third kernel shape to the host call path; built-in statements do not reach it. The same
+51 lanes ran twice, alternating base (`854bb24b0`, step 5b) and after (`0ae80e260`), over the same
+v70 datasets; every checksum agrees. Geomean of the per-lane minimum: Go −0.53%, Rust −0.17%, TS
+−0.53%. The three Go lanes slower in both rounds (`window_moving_count`, `window_shared_named`,
+`uuid_order_by_limit`, +5% to +7%) were re-run three times alternating, pinned to one core: each
+was within ±2%.
+
+The new `host_function_lane` and `host_function_stream_lane` (three runs of the §8.2 host-function
+lanes, minimum p50 over ≈1,000 rows) cost what the boxed batch kernel does, because the lanes are
+still built from the gathered values: in-hand lane − batch is Go −3 µs, Rust +3 µs, TS −25 µs;
+pulled, Go −2 µs, Rust +6 µs, TS +2 µs. Viewing stored regions directly is the follow-on where
+lanes would pay.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
