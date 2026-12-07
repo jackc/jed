@@ -79,6 +79,7 @@ import type { BinaryOp, InsertValue, Literal } from "./ast.ts";
 import type { ColField, ColType } from "./catalog.ts";
 import type { EnumType } from "./enum_type.ts";
 import { bindHost, type HostTypeEntry, parseHost } from "./host_type.ts";
+import { storeHostTypmod } from "./host_typmod.ts";
 import { rangeForElement } from "./range.ts";
 import type { Engine, EvalEnv, RExpr } from "./executor.ts";
 import type { Environment } from "./environment.ts";
@@ -411,16 +412,21 @@ export function coerceForStore(
   typmod: DecimalTypmod | null,
   varcharLen: number | null,
   temporal: TemporalTypmod | null,
+  hostTypmod: number | null,
   notNull: boolean,
   colName: string,
   iz: InputZone,
 ): Value {
   if (ty.kind === "scalar") {
-    if (ty.host !== undefined) return storeHost(v, ty.host, notNull, colName);
+    if (ty.host !== undefined) {
+      const hv = storeHost(v, ty.host, notNull, colName);
+      // A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false.
+      return hostTypmod === null ? hv : storeHostTypmod(hv, ty.host, hostTypmod, iz);
+    }
     return storeValue(v, ty.scalar, typmod, varcharLen, temporal, notNull, colName, iz);
   }
   if (ty.kind === "array") {
-    return storeArray(v, ty.elem, typmod, varcharLen, temporal, notNull, colName, iz);
+    return storeArray(v, ty.elem, typmod, varcharLen, temporal, hostTypmod, notNull, colName, iz);
   }
   if (ty.kind === "range") return storeRange(v, ty.elem, notNull, colName, iz);
   if (ty.kind === "enum") return storeEnum(v, ty.t, notNull, colName);
@@ -538,7 +544,7 @@ export function storeRange(
   }
   if (v.empty) return v;
   const coerce = (b: Value | null): Value | null =>
-    b === null ? null : coerceForStore(b, elem, null, null, null, false, colName, iz);
+    b === null ? null : coerceForStore(b, elem, null, null, null, null, false, colName, iz);
   return rangeValue(coerce(v.lower), coerce(v.upper), v.lowerInc, v.upperInc);
 }
 
@@ -552,6 +558,7 @@ export function storeArray(
   typmod: DecimalTypmod | null,
   varcharLen: number | null,
   temporal: TemporalTypmod | null,
+  hostTypmod: number | null,
   notNull: boolean,
   colName: string,
   iz: InputZone,
@@ -568,7 +575,7 @@ export function storeArray(
   // Elements are nullable and take the array's element typmod. The shape (dims/lbounds) is
   // preserved.
   const out = v.elements.map((el) =>
-    coerceForStore(el, elem, typmod, varcharLen, temporal, false, colName, iz),
+    coerceForStore(el, elem, typmod, varcharLen, temporal, hostTypmod, false, colName, iz),
   );
   return { kind: "array", dims: v.dims, lbounds: v.lbounds, elements: out };
 }
@@ -615,6 +622,7 @@ export function storeComposite(
       f.typmod,
       f.varcharLen,
       f.temporal,
+      f.hostTypmod,
       f.notNull,
       f.name,
       iz,

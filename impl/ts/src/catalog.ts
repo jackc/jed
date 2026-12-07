@@ -8,6 +8,7 @@ import {
   type ScalarType,
   type TemporalTypmod,
   type Type,
+  hostTypmodOf,
   scalarIsKeyable,
   scalarTypeFromName,
 } from "./types.ts";
@@ -748,6 +749,8 @@ export type ColField = {
   varcharLen: number | null;
   // The timestamp precision / interval qualifier typmod (mirrors Column).
   temporal: TemporalTypmod | null;
+  // A host field's typmod (host-types.md §2.5), its catalog type's `typmod`.
+  hostTypmod: number | null;
   notNull: boolean;
 };
 
@@ -837,6 +840,7 @@ export function resolveColType(
         typmod: null,
         varcharLen: null,
         temporal: null,
+        hostTypmod: null,
         notNull: false,
       })),
     };
@@ -854,6 +858,7 @@ export function resolveColType(
       typmod: f.decimal,
       varcharLen: f.varcharLen,
       temporal: f.temporal,
+      hostTypmod: hostTypmodOf(f.type),
       notNull: f.notNull,
     })),
   };

@@ -35,6 +35,34 @@ export type HostIntInput = (text: string) => bigint;
 // HostIntOutput renders an integer-class host type's value as text. It must be a pure function of v.
 export type HostIntOutput = (v: bigint) => string;
 
+// HostTypmodIn turns the integer modifiers written after a type's name (`bounded(3)`: [3n]) into its
+// typmod, a non-negative int32 (spec/design/host-types.md §2.5); it throws to fail. A thrown
+// EngineError is raised as is; anything else is SQLSTATE 22023. It must be a pure function of mods.
+export type HostTypmodIn = (mods: bigint[]) => number;
+
+// HostTypmodOut renders a typmod as the text that follows the type's name (`(3)`). It must be a pure
+// function of typmod.
+export type HostTypmodOut = (typmod: number) => string;
+
+// HostTypmodApply coerces a bytes-class value's body to a typmod: explicit is true for a cast or typed
+// literal, false for a store into a column, field, domain or array element declared with it
+// (spec/design/host-types.md §2.5). It throws to fail, as a host function does. It must be a pure
+// function of its arguments.
+export type HostTypmodApply = (body: Uint8Array, typmod: number, explicit: boolean) => Uint8Array;
+
+// HostIntTypmodApply is HostTypmodApply for an integer-class type: it takes and returns the value.
+export type HostIntTypmodApply = (v: bigint, typmod: number, explicit: boolean) => bigint;
+
+// HostTypmodSpec is a type's type modifier (host-types.md §2.5): `in` reads the modifiers written
+// after the name, `out` renders a typmod after the name, and `apply` coerces a value to a typmod
+// wherever one is declared or cast to — over the body for a bytes class, over the bigint for an
+// integer class. All three are required together.
+export interface HostTypmodSpec<A> {
+  in: HostTypmodIn;
+  out: HostTypmodOut;
+  apply: A;
+}
+
 // HostTypeSpec is the registration a host passes to EnvironmentBuilder.registerType
 // (host-types.md §2). `version` defaults to 0; bump it when a change to the body format or its byte
 // order would make stored values or index entries wrong. `class` is the type's layout class
@@ -66,6 +94,7 @@ export interface HostBytesTypeSpec {
   comparable?: boolean;
   category?: string;
   preferred?: boolean;
+  typmod?: HostTypmodSpec<HostTypmodApply>;
 }
 
 // HostIntTypeSpec registers a type of an integer class. `key` and `comparable: false` are varbytes
@@ -81,6 +110,7 @@ export interface HostIntTypeSpec {
   comparable?: boolean;
   category?: string;
   preferred?: boolean;
+  typmod?: HostTypmodSpec<HostIntTypmodApply>;
 }
 
 // HOST_CLASS_OF_CODE maps a host descriptor's class byte to its class, for the classes a host may
@@ -97,8 +127,12 @@ const VARBYTES_CODE = HOST_CLASS_CODE.get("varbytes")!;
 
 // HOST_FLAG_GIST is the descriptor flags bit 6: the type registers its own GiST opclass, so a GiST
 // index over it uses the host bound codec, not the scalar `=` opclass's (layout-classes.md §9,
-// host-types.md §8). Bits 0–4 are the kind (HOST_KIND_MASK, §2.3); bits 5 and 7 read as XX001.
+// host-types.md §8). Bits 0–4 are the kind (HOST_KIND_MASK, §2.3); bit 7 reads as XX001.
 export const HOST_FLAG_GIST = 0x40;
+
+// HOST_FLAG_TYPMOD is the descriptor flags bit 5 (format v70): this use of the type carries a typmod,
+// the big-endian i32 after the flags byte (host-types.md §2.5, §8).
+export const HOST_FLAG_TYPMOD = 0x20;
 
 // A host type's kind (host-types.md §2.3) and its descriptor flags bits 0–4 (§8, format v69).
 export const HOST_KIND_CLASS = 0;
@@ -226,6 +260,12 @@ export class HostTypeEntry {
   // registration sets them; a preloaded type takes its scalars.toml pair.
   readonly category: string;
   readonly preferred: boolean;
+  // The type's type modifier (host-types.md §2.5): typmodIn, typmodOut and, by class, typmodApply or
+  // intTypmodApply; null when it takes none (and on a placeholder).
+  readonly typmodIn: HostTypmodIn | null;
+  readonly typmodOut: HostTypmodOut | null;
+  readonly typmodApply: HostTypmodApply | null;
+  readonly intTypmodApply: HostIntTypmodApply | null;
 
   constructor(
     name: string,
@@ -242,6 +282,7 @@ export class HostTypeEntry {
     key: HostTypeKey | null = null,
     category = "U",
     preferred = false,
+    typmod: HostEntryTypmod | null = null,
   ) {
     this.name = name;
     this.componentId = componentId;
@@ -267,6 +308,26 @@ export class HostTypeEntry {
     this.comparable = layout.kind !== HOST_KIND_NOT_COMPARABLE;
     this.category = category;
     this.preferred = preferred;
+    this.typmodIn = typmod?.in ?? null;
+    this.typmodOut = typmod?.out ?? null;
+    this.typmodApply = typmod?.apply ?? null;
+    this.intTypmodApply = typmod?.intApply ?? null;
+  }
+
+  // hasTypmod reports a type that registers a type modifier (host-types.md §2.5).
+  hasTypmod(): boolean {
+    return this.typmodIn !== null;
+  }
+
+  // entryTypmod is the registration's type modifier as the constructor takes it, or null.
+  entryTypmod(): HostEntryTypmod | null {
+    if (this.typmodIn === null || this.typmodOut === null) return null;
+    return {
+      in: this.typmodIn,
+      out: this.typmodOut,
+      apply: this.typmodApply,
+      intApply: this.intTypmodApply,
+    };
   }
 
   // preloaded reports one of jed's own types entered through the host-type path (host-types.md
@@ -295,6 +356,7 @@ export class HostTypeEntry {
       this.key,
       this.category,
       this.preferred,
+      this.entryTypmod(),
     );
   }
 
@@ -379,6 +441,15 @@ export class HostTypeEntry {
     );
   }
 }
+
+// HostEntryTypmod is a registered type's type modifier as an entry holds it: one of apply (a bytes
+// class) and intApply (an integer class).
+export type HostEntryTypmod = {
+  in: HostTypmodIn;
+  out: HostTypmodOut;
+  apply: HostTypmodApply | null;
+  intApply: HostIntTypmodApply | null;
+};
 
 const CARRIER: Partial<Record<LayoutClass, ScalarType>> = {
   int16: "i16",
@@ -813,6 +884,7 @@ export type HostTypeRef = {
   version: number;
   layout: HostLayout;
   entry: HostTypeEntry | null;
+  typmod?: number | null;
 };
 
 // refEntry is the entry a reference is bound to, or a not-registered placeholder for an unbound one.
@@ -825,7 +897,7 @@ export function refEntry(ref: HostTypeRef): HostTypeEntry {
 
 // validHostDescriptor reports whether a decoded descriptor is well-formed (XX001 otherwise): a valid
 // name, a non-empty component, a class a host may claim, a bytes width of 1…255, no flags bit but
-// bits 0–4 and bit 6, bit 6 not on an integer class, and bits 0–4 a kind (0, 0x07 or 0x18) with a
+// bits 0–4, bit 5 (a typmod, format v70) and bit 6, bit 6 not on an integer class, and bits 0–4 a kind (0, 0x07 or 0x18) with a
 // nonzero kind on varbytes only (host-types.md §8).
 export function validHostDescriptor(
   name: string,
@@ -837,7 +909,7 @@ export function validHostDescriptor(
   const c = HOST_CLASS_OF_CODE.get(classCode);
   if (c === undefined) return false;
   if (c === "bytes" && width === 0) return false;
-  if ((flags & ~(HOST_FLAG_GIST | HOST_KIND_MASK)) !== 0) return false;
+  if ((flags & ~(HOST_FLAG_GIST | HOST_FLAG_TYPMOD | HOST_KIND_MASK)) !== 0) return false;
   if ((flags & HOST_FLAG_GIST) !== 0 && (c === "int16" || c === "int32" || c === "int64")) {
     return false;
   }
@@ -944,6 +1016,8 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
   }
   const preferred = t.preferred === true;
   const cls = HOST_CLASS_OF_CODE.get(layout.classCode);
+  const isInt = cls === "int16" || cls === "int32" || cls === "int64";
+  const typmod = registrationTypmod(t.name, t.typmod, isInt);
   const key = t.key ?? null;
   if (key !== null && typeof key !== "function") {
     throw engineError("invalid_parameter_value", `host type ${t.name}: key must be a function`);
@@ -963,7 +1037,7 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
   }
   if (key !== null) layout.kind = HOST_KIND_CUSTOM_KEY;
   else if (notComparable) layout.kind = HOST_KIND_NOT_COMPARABLE;
-  if (cls === "int16" || cls === "int32" || cls === "int64") {
+  if (isInt) {
     const it = t as HostIntTypeSpec;
     reg.types.push(
       new HostTypeEntry(
@@ -981,6 +1055,7 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
         null,
         category,
         preferred,
+        typmod,
       ),
     );
     return;
@@ -1002,8 +1077,33 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
       key,
       category,
       preferred,
+      typmod,
     ),
   );
+}
+
+// registrationTypmod reads a registration's `typmod` (host-types.md §2.5): absent, or `in`, `out` and
+// `apply` all functions (22023 otherwise) — apply over the body for a bytes class, over the bigint for
+// an integer class.
+function registrationTypmod(
+  name: string,
+  tm: HostTypmodSpec<HostTypmodApply> | HostTypmodSpec<HostIntTypmodApply> | undefined,
+  isInt: boolean,
+): HostEntryTypmod | null {
+  if (tm === undefined || tm === null) return null;
+  if (
+    typeof tm.in !== "function" ||
+    typeof tm.out !== "function" ||
+    typeof tm.apply !== "function"
+  ) {
+    throw engineError(
+      "invalid_parameter_value",
+      `host type ${name}: typmod_in, typmod_out and typmod_apply are required together`,
+    );
+  }
+  return isInt
+    ? { in: tm.in, out: tm.out, apply: null, intApply: tm.apply as HostIntTypmodApply }
+    : { in: tm.in, out: tm.out, apply: tm.apply as HostTypmodApply, intApply: null };
 }
 
 // validCategory reports a registration's category is one printable ASCII character, 0x20–0x7E

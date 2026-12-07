@@ -2139,6 +2139,7 @@ impl Parser {
             precision: Some(precision),
             scale,
             interval_fields: 0,
+            host_typmod: None,
         }))
     }
 
@@ -2233,6 +2234,7 @@ impl Parser {
             precision,
             scale: None,
             interval_fields: q.code,
+            host_typmod: None,
         }))
     }
 
@@ -9437,6 +9439,7 @@ const CHAR_DEFAULT_MOD: TypeMod = TypeMod {
     precision: Some(1),
     scale: None,
     interval_fields: 0,
+    host_typmod: None,
 };
 
 /// A type name from `expect_type_name` at a position that takes no type modifier: the character

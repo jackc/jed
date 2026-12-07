@@ -1991,7 +1991,7 @@ impl Engine {
             return Ok(());
         }
         match e {
-            RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } | RExpr::DomainCoerce { inner, .. } | RExpr::AssignCoerce { inner, .. } => {
+            RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } | RExpr::DomainCoerce { inner, .. } | RExpr::AssignCoerce { inner, .. } | RExpr::HostTypmod { inner, .. } => {
                 self.fold_uncorrelated_in_rexpr(inner, bound, ctes, cost)
             }
             RExpr::Neg { operand, .. } => {

@@ -402,6 +402,11 @@ pub(crate) struct InputZone<'a> {
     zone: &'a crate::timezone::ZoneRef,
     casing: Option<&'a crate::collation::PropertyTable>,
     consulted: std::cell::Cell<bool>,
+    /// The host `typmod_apply` calls a store made through this context (host-types.md §2.5): a
+    /// metered store drains them into its meter, one `operator_eval` each
+    /// ([`InputZone::take_host_applies`]); an unmetered one (a DDL default's plan-time check)
+    /// drops them.
+    host_applies: std::cell::Cell<u32>,
 }
 
 impl<'a> InputZone<'a> {
@@ -419,7 +424,18 @@ impl<'a> InputZone<'a> {
             zone,
             casing,
             consulted: std::cell::Cell::new(false),
+            host_applies: std::cell::Cell::new(0),
         }
+    }
+
+    /// Record one host `typmod_apply` call a store made (host-types.md §2.5).
+    pub(crate) fn note_host_apply(&self) {
+        self.host_applies.set(self.host_applies.get() + 1);
+    }
+
+    /// The host `typmod_apply` calls recorded since the last take, reset to none.
+    pub(crate) fn take_host_applies(&self) -> u32 {
+        self.host_applies.replace(0)
     }
 
     /// The environment's casing table (`None` ⇒ ASCII casing).

@@ -45,6 +45,7 @@ const field = (name: string, type: ColType): ColField => ({
   typmod: null,
   varcharLen: null,
   temporal: null,
+  hostTypmod: null,
   notNull: false,
 });
 

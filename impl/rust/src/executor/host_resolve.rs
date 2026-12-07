@@ -352,70 +352,22 @@ pub(crate) fn resolve_host_cast(
     let registry = host_registry(scope);
     // The preloaded types first, then the registered ones (host-types.md §2.2).
     if let Some(h) = registry.hosts.named(type_name) {
-        if type_mod.is_some() {
+        if type_mod.is_none() {
+            return resolve_cast_to_host(scope, registry, h, inner, agg, params).map(Some);
+        }
+        if h.preloaded() || !h.has_typmod() {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
                 format!("a type modifier is not supported for type {}", h.name),
             ));
         }
-        let target = ResolvedType::Host(h.clone());
-        match inner {
-            Expr::Literal(Literal::Text(_), _) => {
-                return Ok(Some((host_literal_const(h, inner)?, target)));
-            }
-            Expr::Literal(Literal::Null, _) => return Ok(Some((RExpr::ConstNull, target))),
-            Expr::Param(n1, _) => {
-                let ct = ColType::Host(h.clone());
-                return resolve_param_node(scope, *n1, Some(ct), target, params).map(Some);
-            }
-            _ => {}
-        }
-        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-        match &ity {
-            ResolvedType::Null => return Ok(Some((rinner, target))),
-            ResolvedType::Host(src) if src.name == h.name => return Ok(Some((rinner, target))),
-            _ => {}
-        }
-        if let Some(src) = sig_of_resolved(&ity)
-            && let Some(hc) = registry.hosts.cast(&src, &SigType::of_entry(h))
-        {
-            params.attempt_unsafe = true;
-            return Ok(Some((host_cast_node(registry, hc, rinner), target)));
-        }
-        if matches!(ity, ResolvedType::Text | ResolvedType::Bpchar) {
-            return Ok(Some((
-                RExpr::CompositeCast {
-                    inner: Box::new(rinner),
-                    to: Some(ColType::Host(h.clone())),
-                    trap: TrapClass::May,
-                },
-                target,
-            )));
-        }
-        if matches!(ity, ResolvedType::Bytea) && h.is_uuid() {
-            // bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
-            // types.md §14): the 16 raw bytes, 22P02 on another length.
-            return Ok(Some((
-                RExpr::Cast {
-                    inner: Box::new(rinner),
-                    target: ScalarType::Uuid,
-                    typmod: None,
-                    varchar_len: None,
-                    trap: TrapClass::May,
-                    temporal: None,
-                },
-                target,
-            )));
-        }
-        if matches!(ity, ResolvedType::Enum(_)) {
-            return Err(enum_cast_error(&ity, &h.name));
-        }
-        // No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
-        // (layout-classes.md §13.1).
-        return Err(type_error(format!(
-            "cannot cast {} to {}",
-            ity.type_name(),
-            h.name
+        // A target written with a typmod (host-types.md §2.5): the cast, then typmod_apply under
+        // the explicit rule — unless the operand already has that typmod.
+        let htm = host_typmod_in(h, type_mod)?;
+        let (node, t) = resolve_cast_to_host(scope, registry, h, inner, agg, params)?;
+        return Ok(Some((
+            host_typmod_node(node, h, htm, derive_typmod(scope, inner), false),
+            t,
         )));
     }
     // A host operand to a non-host target: a registered cast, else the I/O cast to text, else the
@@ -486,6 +438,77 @@ pub(crate) fn resolve_host_cast(
     }
     agg.rewind(m);
     Ok(None)
+}
+
+/// Resolve a cast of `inner` to host type `h` (host-types.md §5): a registered cast of the pair
+/// wins over the I/O casts.
+fn resolve_cast_to_host(
+    scope: &Scope,
+    registry: &ExtensionRegistry,
+    h: &HostEntry,
+    inner: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let target = ResolvedType::Host(h.clone());
+    match inner {
+        Expr::Literal(Literal::Text(_), _) => {
+            return Ok((host_literal_const(h, inner)?, target));
+        }
+        Expr::Literal(Literal::Null, _) => return Ok((RExpr::ConstNull, target)),
+        Expr::Param(n1, _) => {
+            let ct = ColType::Host(h.clone());
+            return resolve_param_node(scope, *n1, Some(ct), target, params);
+        }
+        _ => {}
+    }
+    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+    match &ity {
+        ResolvedType::Null => return Ok((rinner, target)),
+        ResolvedType::Host(src) if src.name == h.name => return Ok((rinner, target)),
+        _ => {}
+    }
+    if let Some(src) = sig_of_resolved(&ity)
+        && let Some(hc) = registry.hosts.cast(&src, &SigType::of_entry(h))
+    {
+        params.attempt_unsafe = true;
+        return Ok((host_cast_node(registry, hc, rinner), target));
+    }
+    if matches!(ity, ResolvedType::Text | ResolvedType::Bpchar) {
+        return Ok((
+            RExpr::CompositeCast {
+                inner: Box::new(rinner),
+                to: Some(ColType::Host(h.clone())),
+                trap: TrapClass::May,
+            },
+            target,
+        ));
+    }
+    if matches!(ity, ResolvedType::Bytea) && h.is_uuid() {
+        // bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
+        // types.md §14): the 16 raw bytes, 22P02 on another length.
+        return Ok((
+            RExpr::Cast {
+                inner: Box::new(rinner),
+                target: ScalarType::Uuid,
+                typmod: None,
+                varchar_len: None,
+                trap: TrapClass::May,
+                temporal: None,
+            },
+            target,
+        ));
+    }
+    if matches!(ity, ResolvedType::Enum(_)) {
+        return Err(enum_cast_error(&ity, &h.name));
+    }
+    // No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
+    // (layout-classes.md §13.1).
+    Err(type_error(format!(
+        "cannot cast {} to {}",
+        ity.type_name(),
+        h.name
+    )))
 }
 
 /// `node` (of type `from`) converted to the assignment target `to` by a registered assignment or

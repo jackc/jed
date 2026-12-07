@@ -64,7 +64,8 @@ fn fold_children(engine: &Engine, e: &mut RExpr) {
         | RExpr::ArrayCast { inner, .. }
         | RExpr::CompositeCast { inner, .. }
         | RExpr::DomainCoerce { inner, .. }
-        | RExpr::AssignCoerce { inner, .. } => fold_constants(engine, inner),
+        | RExpr::AssignCoerce { inner, .. }
+        | RExpr::HostTypmod { inner, .. } => fold_constants(engine, inner),
         RExpr::Neg { operand, .. } => fold_constants(engine, operand),
         RExpr::Not(x) => fold_constants(engine, x),
         RExpr::Casing { arg, .. } => fold_constants(engine, arg),
@@ -348,6 +349,10 @@ fn fold_admitted(engine: &Engine, e: &RExpr) -> bool {
     if matches!(e, RExpr::CompositeCast { .. }) {
         return host_io_cast(e);
     }
+    // A host type's typmod coercion: typmod_apply is pure (host-types.md §2.5).
+    if matches!(e, RExpr::HostTypmod { .. }) {
+        return true;
+    }
     matches!(
         e,
         RExpr::Cast { .. }
@@ -403,6 +408,7 @@ fn fold_size_ok(e: &RExpr, v: &Value) -> bool {
             | RExpr::Casing { .. }
             | RExpr::HostFunc { .. }
             | RExpr::CompositeCast { .. }
+            | RExpr::HostTypmod { .. }
     ) || crate::memsize::payload_bytes(v) <= FOLD_MAX_CALL_BYTES
 }
 
@@ -438,7 +444,9 @@ fn fold_operands_constant(e: &RExpr) -> bool {
             args.iter().all(fold_constant)
         }
         RExpr::Casing { arg, .. } => fold_constant(arg),
-        RExpr::CompositeCast { inner, .. } => fold_constant(inner),
+        RExpr::CompositeCast { inner, .. } | RExpr::HostTypmod { inner, .. } => {
+            fold_constant(inner)
+        }
         _ => false,
     }
 }

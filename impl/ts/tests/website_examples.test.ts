@@ -73,6 +73,7 @@ const cases: Record<string, Example> = {
   "host-type-classes": { output: ["host type classes verified"] },
   "host-type-keys": { output: ["host type keys verified"] },
   "host-type-categories": { output: ["host type categories verified"] },
+  "host-type-typmods": { output: ["host type typmods verified"] },
 };
 
 test("every website TypeScript example has an execution fixture", () => {
@@ -181,8 +182,24 @@ try {
   await db.close();
 }
 `
-                : topic === "host-functions"
+                : topic === "host-type-typmods"
                   ? `import assert from "node:assert/strict";
+import { createMemoryDatabase, EngineError } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.execute("CREATE TABLE post (id i32 PRIMARY KEY, tags tag(12)[])");
+  await db.execute("INSERT INTO post VALUES (1, '{sql,embedded}')");
+  await assert.rejects(db.execute("INSERT INTO post VALUES (2, '{a-much-too-long-tag}')"),
+    (e) => e instanceof EngineError && e.code() === "22001");
+  const r = await db.get("SELECT 'a-much-too-long-tag'::tag(6) AS cut, (SELECT type FROM jed_columns WHERE table_name = 'post' AND name = 'tags') AS type");
+  assert.equal(\`\${r.cut} \${r.type}\`, "a-much tag(12)[]");
+  console.log("host type typmods verified");
+} finally {
+  await db.close();
+}
+`
+                  : topic === "host-functions"
+                    ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -193,7 +210,7 @@ try {
   await db.close();
 }
 `
-                  : 'await import("./example.ts");\n';
+                    : 'await import("./example.ts");\n';
       writeFileSync(join(directory, "run.mjs"), launcher);
       // A leaked execution worker keeps the child alive and fails the timeout.
       const { stdout } = await run(process.execPath, ["run.mjs"], {

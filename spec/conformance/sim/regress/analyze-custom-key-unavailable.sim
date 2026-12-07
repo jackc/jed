@@ -1,0 +1,16 @@
+# ANALYZE facts on a custom-key host column (icase) made the database fail to open (XX001 invalid
+# statistics comparison value) in an environment without the layouts extension, which the integrity
+# check uses: decoding the facts derived each value's key. An unavailable type's facts now stay unkeyed
+# and unused (host-types.md §9). Found by the first host_layouts sweep.
+# format: simulation
+# profile: ddl-churn
+# seed: 1
+# page_size: 1024
+# cache_bytes: 8192
+# clock: 1700000000000000
+open w1 write
+on w1 CREATE TABLE t1 (id i64 PRIMARY KEY, c1 icase)
+on w1 INSERT INTO t1 (id, c1) SELECT g, ('k' || g::text)::icase FROM generate_series(1, 16) g
+on w1 ANALYZE t1
+commit w1
+check

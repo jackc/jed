@@ -1294,6 +1294,7 @@ pub(crate) fn view_column_type_text(t: &ResolvedType, tm: Typmod) -> String {
         (ResolvedType::Text, Some(n), _) => format!("varchar({n})"),
         (ResolvedType::Bpchar, Some(n), _) => format!("bpchar({n})"),
         (ResolvedType::Decimal, _, Some(d)) => format!("decimal({},{})", d.precision, d.scale),
+        (ResolvedType::Host(h), _, _) if tm.host.is_some() => host_typmod_name(h, tm.host),
         (t, _, _) => t.type_name(),
     }
 }

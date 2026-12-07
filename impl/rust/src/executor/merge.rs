@@ -1091,8 +1091,8 @@ impl Engine {
                             new_row[a.idx] = Value::Null;
                             continue;
                         }
-                        new_row[a.idx] = a
-                            .check(raw, &self.input_zone())
+                        new_row[a.idx] = self
+                            .metered_store(meter, |iz| a.check(raw, iz))
                             .map_err(|e| e.with_table(&relation))?;
                         if let Some(p) = &a.domain {
                             self.apply_domain_plan(p, &new_row[a.idx], &env, meter)?;

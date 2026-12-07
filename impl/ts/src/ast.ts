@@ -30,8 +30,15 @@ export type Literal =
 // carry a field qualifier (`interval DAY TO SECOND(3)` — spec/design/interval.md §6.1):
 // intervalFields is its datetime_units.toml code (0 for none) and precision the optional
 // `SECOND(p)`. Only an interval has no precision, so precision is non-null for every other type
-// modifier.
-export type TypeMod = { precision: bigint | null; scale: bigint | null; intervalFields: number };
+// modifier. hostTypmod is a host type's typmod already read (host-types.md §2.5): the modifier a
+// resolved type spells back as (typeTarget, a composite field, a domain's base) when typmod_in cannot
+// be run backwards. Never set by the parser.
+export type TypeMod = {
+  precision: bigint | null;
+  scale: bigint | null;
+  intervalFields: number;
+  hostTypmod?: number;
+};
 
 // renderTypeMod renders a type modifier as SQL text after its type name, in persisted-token
 // spacing: `(p)`, `(p, s)`, ` day to second (3)`.

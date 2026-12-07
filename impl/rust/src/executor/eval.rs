@@ -574,15 +574,23 @@ impl RExpr {
                 m.charge(COSTS.operator_eval);
                 match inner.eval(row, env, m)? {
                     Value::Null => Ok(Value::Null),
-                    v => coerce_for_store(
-                        v,
-                        col_type,
-                        *typmod,
-                        false,
-                        column,
-                        &env.exec.input_zone(),
-                    ),
+                    v => {
+                        let iz = env.exec.input_zone();
+                        let out = coerce_for_store(v, col_type, *typmod, false, column, &iz);
+                        charge_host_applies(&iz, m);
+                        out
+                    }
                 }
+            }),
+            RExpr::HostTypmod {
+                inner,
+                entry,
+                typmod,
+                explicit,
+                ..
+            } => outline(|| {
+                let v = inner.eval(row, env, m)?;
+                eval_host_typmod(entry, *typmod, *explicit, v, m)
             }),
             RExpr::DomainCoerce { inner, plan, label } => outline(|| {
                 let v = inner.eval(row, env, m)?;

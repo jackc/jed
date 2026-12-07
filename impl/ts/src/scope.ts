@@ -82,10 +82,12 @@ import {
   isTimestamptz,
   isUuid,
   hostT,
+  withHostTypmod,
   rank,
   typeHostEntry,
   scalarT,
 } from "./types.ts";
+import { hostTypmodName } from "./host_typmod.ts";
 import { rangeNameForElement } from "./range.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import type {
@@ -1921,6 +1923,7 @@ function typmodTypeName(ty: ResolvedType, typmod: Typmod): string {
   }
   if (ty.kind === "text" && typmod.varcharLen !== null) return `varchar(${typmod.varcharLen})`;
   if (ty.kind === "bpchar" && typmod.varcharLen !== null) return `bpchar(${typmod.varcharLen})`;
+  if (ty.kind === "host" && typmod.host !== null) return hostTypmodName(ty.t, typmod.host);
   return rtName(ty);
 }
 
@@ -1998,6 +2001,7 @@ export function cteSyntheticTableCols(
     col.decimal = t.decimal;
     col.varcharLen = t.varcharLen;
     col.temporal = t.temporal;
+    col.type = withHostTypmod(col.type, t.host);
   });
   return { name, columns, pk: [], checks: [], indexes: [], fks: [], exclusions: [] };
 }
@@ -2272,7 +2276,7 @@ function bindContainerParam(v: Value, ty: ColType, label: string, iz: InputZone)
       v.upperInc,
     );
   }
-  return coerceForStore(v, ty, null, null, null, false, label, iz);
+  return coerceForStore(v, ty, null, null, null, null, false, label, iz);
 }
 
 // rangeParamDesc is the range descriptor of a range parameter type.
@@ -3695,6 +3699,8 @@ export function renderRExpr(e: RExpr): string {
       return `array_cast(${renderRExpr(e.operand)})`;
     case "assignCoerce":
       return `assign(${renderRExpr(e.operand)} as ${e.column})`;
+    case "hostTypmod":
+      return `cast(${renderRExpr(e.operand)} as ${hostTypmodName(e.entry, e.typmod)}${e.array ? "[]" : ""})`;
     case "domainCoerce":
       return e.label !== null
         ? `cast(${renderRExpr(e.operand)} as ${e.label})`

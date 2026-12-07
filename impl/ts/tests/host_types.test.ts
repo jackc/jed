@@ -3,9 +3,11 @@
 // result, the version-mismatch verdict, the GiST bound size limit, the reopen verdict without the
 // extension — and the host_inet_table.jed golden (format v67, §8), written byte-identically and read
 // back clean under the inet example extension — and, for the layout classes (§2.1), the class
-// registration errors, the layout-mismatch verdict and the host_layouts_table.jed golden (format v69)
-// under the layouts example extension; and, for the kinds of §2.3, the custom-key and not-comparable
-// registration errors and the kind-mismatch verdict.
+// registration errors, the layout-mismatch verdict and the host_layouts_table.jed golden (format v70)
+// under the layouts example extension; for the kinds of §2.3, the custom-key and not-comparable
+// registration errors and the kind-mismatch verdict; and, for the typmods of §2.5, the registration
+// errors, typmod_in's error mapping, the descriptor's typmod surviving a reopen, and a use recorded
+// with a typmod reopened under a registration without one.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -418,10 +420,11 @@ function layoutsEnv(): Environment {
 // host_layouts_table.jed's page size.
 const HOST_LAYOUTS_GOLDEN_PAGE_SIZE = 1024;
 
-// The host_layouts_table.jed statements (format v69, host-types.md §8) under the layouts example
+// The host_layouts_table.jed statements (format v70, host-types.md §8) under the layouts example
 // extension: integer- and bytes(n)-class host columns, keys, arrays, a composite field, a domain,
-// B-tree and GiST indexes, a bytes(3) primary key, and a custom-key (icase) index beside a
-// non-comparable (opaque) column. Must match spec/fileformat/verify.rb's HOST_LAYOUTS_TABLE.
+// B-tree and GiST indexes, a bytes(3) primary key, a custom-key (icase) index beside a
+// non-comparable (opaque) column, and columns with typmods (bounded(3), step64(10), bounded(2)[]).
+// Must match spec/fileformat/verify.rb's HOST_LAYOUTS_TABLE.
 const HOST_LAYOUTS_GOLDEN_SQL = [
   "CREATE TYPE pair AS (x ord32, y hex3)",
   "CREATE DOMAIN pos AS ord32",
@@ -443,6 +446,8 @@ const HOST_LAYOUTS_GOLDEN_SQL = [
   "CREATE TABLE s (id i32 PRIMARY KEY, v icase, w opaque)",
   "INSERT INTO s VALUES (1, 'Bb', 'x'), (2, 'a', NULL), (3, 'C', 'Y'), (4, NULL, 'z')",
   "CREATE UNIQUE INDEX s_v ON s (v)",
+  "CREATE TABLE m (id i32 PRIMARY KEY, b bounded(3), s step64(10), bs bounded(2)[])",
+  "INSERT INTO m VALUES (1, 'abc', '#17', '{ab,c}'), (2, NULL, '#-25', NULL), (3, 'x', NULL, '{NULL,xy}')",
 ];
 
 const HOST_LAYOUTS_FIXTURE = specPath("fileformat/fixtures/host_layouts_table.jed");
@@ -485,6 +490,10 @@ test("host_layouts_table.jed: reads back, and is XX002 without the extension", (
       // The persisted constant defaults (host-types.md §8, flags bit2) read back bound to the type.
       ["INSERT INTO k (k) VALUES ('000001')", ""],
       ["SELECT v, w, x, x = 'abcdef' FROM k WHERE k = '000001'", "#9|NULL|abcdef|true"],
+      [
+        "SELECT id, b, s, bs FROM m ORDER BY id",
+        "1|abc|#10|{ab,c}; 2|NULL|#-20|NULL; 3|x|NULL|{NULL,xy}",
+      ],
     ] as const)
       assert.equal(run(db, sql), want, sql);
     for (const level of ["quick", "full"] as const) {
@@ -629,8 +638,9 @@ test("host type key kinds", () => {
   }
 });
 
-// The descriptor's flags bits (host-types.md §8, format v69): bits 0–4 are a kind — 0, 0x07 (custom
-// key) or 0x18 (not comparable), the last two on varbytes only — beside bit 6; anything else is XX001.
+// The descriptor's flags bits (host-types.md §8, format v70): bits 0–4 are a kind — 0, 0x07 (custom
+// key) or 0x18 (not comparable), the last two on varbytes only — beside bit 5 (a typmod follows) and
+// bit 6; anything else is XX001.
 test("host type descriptor kind bits", () => {
   const varbytes = 0;
   const bytes = 7;
@@ -643,7 +653,9 @@ test("host type descriptor kind bits", () => {
     [varbytes, 0, 0x58, true],
     [varbytes, 0, 0x01, false],
     [varbytes, 0, 0x1f, false],
-    [varbytes, 0, 0x20, false],
+    [varbytes, 0, 0x20, true],
+    [int32, 0, 0x20, true],
+    [varbytes, 0, 0x67, true],
     [varbytes, 0, 0x80, false],
     [bytes, 16, 0x07, false],
     [bytes, 16, 0x18, false],
@@ -915,6 +927,159 @@ test("host type category and a built-in function's slot", () => {
       stateOf(() => [...db.query("SELECT abs(b) FROM t")]),
       "42883",
     );
+  } finally {
+    db.close();
+  }
+});
+
+// limType is a toy varbytes type taking varchar(n)'s typmod (host-types.md §2.5): one modifier n in
+// 1 … 100, a value of more than n bytes cut to n by an explicit cast and refused (22001) by a store.
+// typmod_in fails with a plain error for 0 and returns -1 for 99, to reach the engine's own errors.
+function limType(withTypmod: boolean) {
+  const base = {
+    name: "lim",
+    componentId: "test/lim",
+    input: (s: string): Uint8Array => UTF8.encode(s),
+    output: (b: Uint8Array): string => UTF8_DECODE.decode(b),
+  };
+  if (!withTypmod) return base;
+  return {
+    ...base,
+    typmod: {
+      in: (mods: bigint[]): number => {
+        if (mods.length === 1 && mods[0] === 0n) throw new Error("zero");
+        if (mods.length === 1 && mods[0] === 99n) return -1;
+        if (mods.length !== 1 || mods[0]! < 1n || mods[0]! > 100n) {
+          throw new EngineError("invalid_parameter_value", "bad lim");
+        }
+        return Number(mods[0]!);
+      },
+      out: (tm: number): string => `(${tm})`,
+      apply: (body: Uint8Array, tm: number, explicit: boolean): Uint8Array => {
+        if (body.length <= tm) return body;
+        if (!explicit) throw new EngineError("string_data_right_truncation", "too long for lim");
+        return body.slice(0, tm);
+      },
+    },
+  };
+}
+
+// The typmod registration errors, typmod_in's error mapping, the descriptor's typmod surviving a
+// reopen, and a use recorded with a typmod reopened under a registration without one (host-types.md
+// §2.5, §8, §9) — what the corpus cannot reach.
+test("host type typmod", () => {
+  const textIn = (s: string): Uint8Array => UTF8.encode(s);
+  const textOut = (b: Uint8Array): string => UTF8_DECODE.decode(b);
+  const tmIn = (): number => 1;
+  const tmOut = (): string => "(1)";
+  const apply = (b: Uint8Array): Uint8Array => b;
+  // in, out and apply are required together.
+  for (const typmod of [
+    { out: tmOut, apply },
+    { in: tmIn, apply },
+    { in: tmIn, out: tmOut },
+  ]) {
+    assert.throws(
+      () =>
+        Environment.builder().registerType({
+          name: "m",
+          componentId: "test/m",
+          input: textIn,
+          output: textOut,
+          typmod: typmod as never,
+        }),
+      (e: unknown) =>
+        e instanceof EngineError &&
+        e.code() === "22023" &&
+        e.message.includes("typmod_in, typmod_out and typmod_apply are required together"),
+    );
+  }
+  // Both apply forms register on their own class.
+  Environment.builder().registerType({
+    name: "m",
+    componentId: "test/m",
+    class: "int16",
+    input: decimalIn,
+    output: decimalOut,
+    typmod: { in: tmIn, out: tmOut, apply: (v: bigint): bigint => v },
+  });
+  Environment.builder().registerType({
+    name: "m",
+    componentId: "test/m",
+    class: "bytes(4)",
+    input: textIn,
+    output: textOut,
+    typmod: { in: tmIn, out: tmOut, apply },
+  });
+
+  const path = join(scratch, "typmod.jed");
+  const env = (withTypmod: boolean) =>
+    Environment.builder().registerType(limType(withTypmod)).build();
+  let db = createDatabase(path, { skipFsync: true, environment: env(true) });
+  try {
+    // typmod_in's errors: its own as is, a plain one 22023, a negative typmod 22023.
+    for (const [sql, msg] of [
+      ["SELECT 'x'::lim(101)", "bad lim"],
+      ["SELECT 'x'::lim(0)", "invalid type modifier for type lim"],
+      ["CREATE TABLE z (v lim(99))", "typmod_in for type lim returned a negative typmod"],
+    ] as const) {
+      assert.throws(
+        () => db.query(sql),
+        (e: unknown) => e instanceof EngineError && e.code() === "22023" && e.message.includes(msg),
+        sql,
+      );
+    }
+    for (const sql of [
+      "CREATE TYPE pr AS (x lim(2))",
+      "CREATE DOMAIN dl AS lim(2)",
+      "CREATE TABLE t (id i32 PRIMARY KEY, v lim(3), vs lim(2)[], p pr, d dl, w lim)",
+      "INSERT INTO t VALUES (1, 'abc', '{ab}', ROW('xy'), 'de', 'unbounded')",
+    ])
+      db.execute(sql);
+  } finally {
+    db.close();
+  }
+
+  // The same registration reads every typmod back from the descriptors and still applies it.
+  db = openDatabase(path, { skipFsync: true, environment: env(true) });
+  try {
+    assert.equal(
+      run(db, "SELECT name, type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"),
+      "id|i32; v|lim(3); vs|lim(2)[]; p|pr; d|dl; w|lim",
+    );
+    assert.equal(run(db, "SELECT name, type FROM jed_type_fields"), "x|lim(2)");
+    for (const sql of [
+      "INSERT INTO t (id, v) VALUES (2, 'abcd')",
+      "INSERT INTO t (id, vs) VALUES (2, '{abc}')",
+      "INSERT INTO t (id, p) VALUES (2, ROW('abc'))",
+      "INSERT INTO t (id, d) VALUES (2, 'abc')",
+    ])
+      assert.equal(
+        stateOf(() => db.execute(sql)),
+        "22001",
+        sql,
+      );
+  } finally {
+    db.close();
+  }
+
+  // A registration without the typmod: the uses recorded with one are unavailable (XX002); the column
+  // of the same type without one stays readable.
+  db = openDatabase(path, { skipFsync: true, environment: env(false) });
+  try {
+    for (const sql of ["SELECT v FROM t", "SELECT vs FROM t", "SELECT * FROM t"]) {
+      assert.throws(
+        () => db.query(sql),
+        (e: unknown) =>
+          e instanceof EngineError &&
+          e.code() === "XX002" &&
+          e.message.includes(
+            'type "lim" is not available: the database was written with a type modifier, but the registered type takes none',
+          ),
+        sql,
+      );
+    }
+    assert.equal(run(db, "SELECT id, w FROM t"), "1|unbounded");
   } finally {
     db.close();
   }

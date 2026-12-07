@@ -1,5 +1,6 @@
 import type { TimeZoneDep } from "./catalog.ts";
 import type { Environment } from "./environment.ts";
+import type { Meter } from "./cost.ts";
 import { compareTextC } from "./value.ts";
 // Time zones: the JTZ bundle codec + an RFC 8536 TZif reader + zone resolution against an
 // Environment's loaded zones (spec/design/environment.md).
@@ -773,6 +774,9 @@ export function parseTimestamptz(s: string, zr: ZoneRef): bigint {
 export class InputZone {
   readonly zone: ZoneRef;
   consulted = false;
+  // meter is the statement's cost meter a store charges a host typmod_apply call to (host-types.md
+  // §2.5); null where the store is not metered (a DDL default's plan-time check).
+  meter: Meter | null = null;
 
   constructor(zone: ZoneRef) {
     this.zone = zone;

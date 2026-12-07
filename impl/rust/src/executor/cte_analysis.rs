@@ -464,6 +464,7 @@ pub(crate) fn typmod_type_name(ty: &ResolvedType, typmod: Typmod) -> String {
         (ResolvedType::Decimal, Some(d), _) => format!("decimal({},{})", d.precision, d.scale),
         (ResolvedType::Text, _, Some(n)) => format!("varchar({n})"),
         (ResolvedType::Bpchar, _, Some(n)) => format!("bpchar({n})"),
+        (ResolvedType::Host(h), _, _) if typmod.host.is_some() => host_typmod_name(h, typmod.host),
         _ => ty.type_name(),
     }
 }
@@ -893,6 +894,7 @@ pub(crate) fn cte_synthetic_table_cols(
             col.decimal = t.decimal;
             col.varchar_len = t.varchar_len;
             col.temporal = t.temporal;
+            col.ty = with_host_typmod(col.ty, t.host);
             Ok(col)
         })
         .collect::<Result<Vec<_>>>()?;

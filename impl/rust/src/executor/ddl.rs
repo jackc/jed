@@ -1175,7 +1175,7 @@ impl Engine {
                             }
                         }
                     };
-                    let tm = array_element_typmod(&elem, &def.type_mod)?;
+                    let (elem, tm) = decl_array_elem(elem, &def.type_mod)?;
                     temporal = tm.temporal;
                     (Type::Array(Box::new(elem)), tm.decimal, tm.varchar_len)
                 } else if let Some(rdesc) = crate::range::range_by_name(&def.type_name) {
@@ -1203,11 +1203,16 @@ impl Engine {
                     temporal = tm.temporal;
                     (Type::of_scalar(s), tm.decimal, tm.varchar_len)
                 } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {
-                    // A composite or enum column (composite.md §3, enum.md §1); no typmod.
-                    if def.type_mod.is_some() {
-                        return Err(user_type_typmod_err(&def.type_name));
+                    // A composite or enum column (composite.md §3, enum.md §1); no typmod. A host
+                    // type's typmod is its typmod_in's (host-types.md §2.5).
+                    if let Some(ht) = host_decl_type(&ut, &def.type_mod)? {
+                        (ht, None, None)
+                    } else {
+                        if def.type_mod.is_some() {
+                            return Err(user_type_typmod_err(&def.type_name));
+                        }
+                        (ut, None, None)
                     }
-                    (ut, None, None)
                 } else {
                     return Err(EngineError::new(
                         SqlState::UndefinedObject,
@@ -1458,6 +1463,7 @@ impl Engine {
                                         decimal,
                                         varchar_len,
                                         temporal,
+                                        host: None,
                                     },
                                     false,
                                     &def.name,
@@ -4535,14 +4541,16 @@ impl Engine {
                                     self.eval_default(column, default.as_ref(), &rng, &mut meter)?
                                 }
                             };
-                            let value = coerce_for_store(
-                                value,
-                                col_type,
-                                Typmod::of_column(column),
-                                column.not_null,
-                                &column.name,
-                                &self.input_zone(),
-                            )?;
+                            let value = self.metered_store(&mut meter, |iz| {
+                                coerce_for_store(
+                                    value,
+                                    col_type,
+                                    Typmod::of_column(column),
+                                    column.not_null,
+                                    &column.name,
+                                    iz,
+                                )
+                            })?;
                             // Each existing row's new value is checked (domain.md §4).
                             self.enforce_column_domain(column, &value, &rng, &mut meter)?;
                             row.push(value);
@@ -4563,14 +4571,16 @@ impl Engine {
                             let v = if matches!(v, Value::Null) {
                                 Value::Null
                             } else {
-                                coerce_for_store(
-                                    v,
-                                    col_type,
-                                    Typmod::of_column(col),
-                                    false,
-                                    &col.name,
-                                    &self.input_zone(),
-                                )
+                                self.metered_store(&mut meter, |iz| {
+                                    coerce_for_store(
+                                        v,
+                                        col_type,
+                                        Typmod::of_column(col),
+                                        false,
+                                        &col.name,
+                                        iz,
+                                    )
+                                })
                                 .map_err(|e| assignment_hint(e.with_table(&table.name)))?
                             };
                             self.enforce_column_domain(col, &v, &rng, &mut meter)?;
@@ -5345,7 +5355,7 @@ impl Engine {
                     },
                 };
                 // The declaration's typmod is the element's (array.md §13).
-                let tm = array_element_typmod(&elem, &def.type_mod)?;
+                let (elem, tm) = decl_array_elem(elem, &def.type_mod)?;
                 temporal = tm.temporal;
                 (Type::Array(Box::new(elem)), tm.decimal, tm.varchar_len)
             } else if let Some(rdesc) = crate::range::range_by_name(&def.type_name) {
@@ -5371,10 +5381,14 @@ impl Engine {
                 temporal = tm.temporal;
                 (Type::of_scalar(s), tm.decimal, tm.varchar_len)
             } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {
-                if def.type_mod.is_some() {
-                    return Err(user_type_typmod_err(&def.type_name));
+                if let Some(ht) = host_decl_type(&ut, &def.type_mod)? {
+                    (ht, None, None)
+                } else {
+                    if def.type_mod.is_some() {
+                        return Err(user_type_typmod_err(&def.type_name));
+                    }
+                    (ut, None, None)
                 }
-                (ut, None, None)
             } else {
                 return Err(EngineError::new(
                     SqlState::UndefinedObject,
@@ -7272,7 +7286,7 @@ impl Engine {
                             format!("type does not exist: {base}"),
                         ));
                     };
-                    let tm = array_element_typmod(&elem, &f.type_mod)?;
+                    let (elem, tm) = decl_array_elem(elem, &f.type_mod)?;
                     ftemporal = tm.temporal;
                     (Type::Array(Box::new(elem)), tm.decimal, tm.varchar_len)
                 } else if ScalarType::from_name(&f.type_name).is_some() {
@@ -7291,14 +7305,22 @@ impl Engine {
                     let elem = crate::range::element_scalar(rdesc);
                     (Type::Range(Box::new(Type::Scalar(elem))), None, None)
                 } else if let Some(ut) = self.read_snap().user_type(&f.type_name) {
-                    // A composite or enum field (composite.md §3, enum.md §1).
-                    if f.type_mod.is_some() {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            format!("a type modifier is not supported for type {}", f.type_name),
-                        ));
+                    // A composite or enum field (composite.md §3, enum.md §1); a host field's
+                    // typmod is its typmod_in's (host-types.md §2.5).
+                    if let Some(ht) = host_decl_type(&ut, &f.type_mod)? {
+                        (ht, None, None)
+                    } else {
+                        if f.type_mod.is_some() {
+                            return Err(EngineError::new(
+                                SqlState::FeatureNotSupported,
+                                format!(
+                                    "a type modifier is not supported for type {}",
+                                    f.type_name
+                                ),
+                            ));
+                        }
+                        (ut, None, None)
                     }
-                    (ut, None, None)
                 } else {
                     return Err(EngineError::new(
                         SqlState::UndefinedObject,

@@ -714,6 +714,9 @@ func (db *engine) columnStatisticsScoped(scope *string, table string, column int
 			return nil
 		}
 	}
+	if definition.Columns[column].Type.customKeyUnavailable() {
+		return nil // its persisted values carry no keys (host-types.md §9)
+	}
 	return snap.columnStatistics(table, column)
 }
 

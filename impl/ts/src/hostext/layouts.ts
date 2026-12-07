@@ -1,9 +1,10 @@
 // jed's test extension for host layout classes (spec/design/host-types.md §11.1): one host type of
 // each class a host may claim besides varbytes — ord16, ord32 and ord64 (the integer classes) and
 // hex3, hex8 and hex16 (bytes(n)) — two varbytes types of the other kinds (icase, a custom key;
-// opaque, not comparable, §2.3), and label, a varbytes type of the string category with an implicit
-// cast to text (§2.4, §5.2, §5.3), with a few functions, casts and an operator, so the corpus can
-// exercise every class's bytes, keys and plans and a host type's unification with a built-in one. It
+// opaque, not comparable, §2.3), label, a varbytes type of the string category with an implicit cast
+// to text (§2.4, §5.2, §5.3), and two types with a type modifier (§2.5) — bounded (varbytes, a length)
+// and step64 (int64, a step) — with a few functions, casts and an operator, so the corpus can exercise
+// every class's bytes, keys and plans, a host type's unification with a built-in one, and typmods. It
 // has no PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
 // errors.
 //
@@ -98,6 +99,53 @@ function icaseKey(body: Uint8Array): Uint8Array {
   return k;
 }
 
+// oneModifier reads a typmod of exactly one modifier in lo … hi, else 22023 with msg.
+function oneModifier(mods: bigint[], lo: bigint, hi: bigint, msg: string): number {
+  if (mods.length !== 1 || mods[0]! < lo || mods[0]! > hi) {
+    throw new EngineError("invalid_parameter_value", msg);
+  }
+  return Number(mods[0]!);
+}
+
+function boundedTypmodIn(mods: bigint[]): number {
+  return oneModifier(mods, 1n, 1000n, "length for type bounded must be between 1 and 1000");
+}
+
+function step64TypmodIn(mods: bigint[]): number {
+  return oneModifier(mods, 1n, 1000000n, "step for type step64 must be between 1 and 1000000");
+}
+
+// parenTypmodOut renders a one-modifier typmod, `(n)`.
+function parenTypmodOut(typmod: number): string {
+  return `(${typmod})`;
+}
+
+// boundedApply cuts a value longer than n characters to n when explicit, else raises 22001. The body
+// is UTF-8: a character starts at every byte that is not a continuation byte.
+function boundedApply(body: Uint8Array, n: number, explicit: boolean): Uint8Array {
+  let chars = 0;
+  let cut = body.length;
+  for (let i = 0; i < body.length; i++) {
+    if ((body[i]! & 0xc0) === 0x80) continue;
+    if (chars === n) {
+      cut = i;
+      break;
+    }
+    chars++;
+  }
+  if (cut === body.length) return body;
+  if (!explicit) {
+    throw new EngineError("string_data_right_truncation", `value too long for type bounded(${n})`);
+  }
+  return body.slice(0, cut);
+}
+
+// step64Apply rounds v toward zero to a multiple of n (the remainder takes v's sign), which cannot
+// overflow.
+function step64Apply(v: bigint, n: number, _explicit: boolean): bigint {
+  return v - (v % BigInt(n));
+}
+
 // intArg reads an integer argument.
 function intArg(v: Value): bigint {
   return v.kind === "int" ? v.int : 0n;
@@ -144,11 +192,13 @@ function functions(): Fn[] {
       textOutput(v.kind === "host" && v.body !== undefined ? v.body : new Uint8Array(0)),
     );
   });
+  add("step64", ["i64"], "step64", (args) => hostIntValue("step64", intArg(args[0]!)));
+  add("step_value", ["step64"], "i64", (args) => intValue(hostIntArg(args[0]!)));
   return fs;
 }
 
-// registerLayouts adds the nine types, their functions, the i64/ord64 casts, the implicit label → text
-// cast and `ord64 + i64` to b.
+// registerLayouts adds the eleven types, their functions, the i64/ord64 and i64/step64 casts, the
+// implicit label → text cast and `ord64 + i64` to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -202,6 +252,25 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
     output: textOutput,
     category: "S",
   });
+  // bounded is varchar(n) as a host type (host-types.md §2.5): any text, whose typmod n (1 … 1000)
+  // bounds its length in characters — an explicit cast truncates, a store raises 22001.
+  b.registerType({
+    name: "bounded",
+    componentId: LAYOUTS_COMPONENT_ID,
+    input: textInput,
+    output: textOutput,
+    typmod: { in: boundedTypmodIn, out: parenTypmodOut, apply: boundedApply },
+  });
+  // step64 is an int64 whose typmod n (1 … 1000000) rounds a value toward zero to a multiple of n in
+  // every context.
+  b.registerType({
+    name: "step64",
+    componentId: LAYOUTS_COMPONENT_ID,
+    class: "int64",
+    input: ordInput,
+    output: ordOutput,
+    typmod: { in: step64TypmodIn, out: parenTypmodOut, apply: step64Apply },
+  });
   for (const f of functions()) {
     b.registerFunction({
       name: f.name,
@@ -217,5 +286,7 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   b.registerCast({ source: "ord64", target: "i64", function: "ord_value", context: "explicit" });
   b.registerCast({ source: "label", target: "text", function: "label_text", context: "implicit" });
   b.registerOperator({ symbol: "+", function: "ord_add", left: "ord64", right: "i64" });
+  b.registerCast({ source: "i64", target: "step64", function: "step64", context: "assignment" });
+  b.registerCast({ source: "step64", target: "i64", function: "step_value", context: "explicit" });
   return b;
 }

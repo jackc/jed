@@ -18,7 +18,7 @@
 // It is unmetered, like compaction: no session cost or memory account is charged.
 
 import type { DecimalTypmod, TemporalTypmod } from "./types.ts";
-import { typeCustomKeyUnavailable } from "./types.ts";
+import { hostTypmodOf, typeCustomKeyUnavailable } from "./types.ts";
 import { NO_TAG, capFirstBody, type Cap } from "./cap.ts";
 import type {
   CheckConstraint,
@@ -107,6 +107,7 @@ import {
   gistSplitLeafKey,
 } from "./gist.ts";
 import { sameSig } from "./host_type.ts";
+import { applyTypmod } from "./host_typmod.ts";
 import { verifyIndexTimezoneDeps } from "./index_dependencies.ts";
 import type { IntegrityKindName, IntegritySkipReasonName } from "./integrity_kinds.ts";
 import type { SharedPaging } from "./paging.ts";
@@ -1452,7 +1453,7 @@ class Checker {
             table.name,
             null,
             key,
-            `column ${col.name} exceeds its typmod`,
+            `column ${col.name} does not fit its typmod`,
           );
         } else if (plans[c] !== null) {
           // Each value's checks have a write's scalar allowance, as one INSERT would.
@@ -1994,10 +1995,19 @@ function valueNotNullHolds(ct: ColType, v: Value): boolean {
 
 // typmodViolated reports whether a stored non-NULL value of a column would raise, or change its
 // stored bytes, under the column's write-time typmod coercion (§3.4): varchar(n), decimal(p, s),
-// timestamp(p) / timestamptz(p), and an interval qualifier or precision — on a scalar, on each element
-// of an array (its element typmod), and on each field of a composite (the field's).
+// timestamp(p) / timestamptz(p), an interval qualifier or precision, and a host type's typmod — on a
+// scalar, on each element of an array (its element typmod), and on each field of a composite (the
+// field's).
 function typmodViolated(col: Column, ct: ColType, v: Value): boolean {
-  return !valueTypmodHolds(ct, col.decimal, col.varcharLen, col.temporal, v, col.name);
+  return !valueTypmodHolds(
+    ct,
+    col.decimal,
+    col.varcharLen,
+    col.temporal,
+    hostTypmodOf(col.type),
+    v,
+    col.name,
+  );
 }
 
 // valueTypmodHolds is typmodViolated's negation over one value of type ct with the given typmod,
@@ -2008,24 +2018,39 @@ function valueTypmodHolds(
   decimal: DecimalTypmod | null,
   varcharLen: number | null,
   temporal: TemporalTypmod | null,
+  hostTypmod: number | null,
   v: Value,
   name: string,
 ): boolean {
   if (v.kind === "null") return true;
   if (ct.kind === "array" && v.kind === "array") {
     return v.elements.every((e) =>
-      valueTypmodHolds(ct.elem, decimal, varcharLen, temporal, e, name),
+      valueTypmodHolds(ct.elem, decimal, varcharLen, temporal, hostTypmod, e, name),
     );
   }
   if (ct.kind === "composite" && v.kind === "composite") {
     return ct.fields.every((f, i) => {
       const fv = v.fields[i];
       return (
-        fv === undefined || valueTypmodHolds(f.type, f.typmod, f.varcharLen, f.temporal, fv, f.name)
+        fv === undefined ||
+        valueTypmodHolds(f.type, f.typmod, f.varcharLen, f.temporal, f.hostTypmod, fv, f.name)
       );
     });
   }
   if (ct.kind !== "scalar") return true;
+  if (ct.host !== undefined) {
+    // A host typmod (host-types.md §2.5): the store's typmod_apply (explicit false) must succeed
+    // and leave the value as it is. An unavailable type is the column's skip, not this check's.
+    if (hostTypmod === null || ct.host.unavailable !== "" || v.kind !== "host") return true;
+    let stored: Value;
+    try {
+      stored = applyTypmod(ct.host, v, hostTypmod, false);
+    } catch (e) {
+      if (evalFatal(e)) throw e;
+      return false;
+    }
+    return compareBytes(encodeValue(ct, v), encodeValue(ct, stored)) === 0;
+  }
   let out: Value;
   try {
     switch (v.kind) {

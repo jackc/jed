@@ -236,6 +236,9 @@ impl Engine {
         {
             return None;
         }
+        if definition.ty.custom_key_unavailable() {
+            return None; // its persisted values carry no keys (host-types.md §9)
+        }
         snap.column_statistics(table, column)
     }
 

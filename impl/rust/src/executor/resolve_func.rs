@@ -3597,6 +3597,19 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::AssignCoerce { inner, column, .. } => {
             format!("assign({} as {column})", render_rexpr(inner))
         }
+        RExpr::HostTypmod {
+            inner,
+            entry,
+            array,
+            typmod,
+            ..
+        } => {
+            let mut target = host_typmod_name(entry, Some(*typmod));
+            if *array {
+                target.push_str("[]");
+            }
+            format!("cast({} as {target})", render_rexpr(inner))
+        }
         RExpr::DomainCoerce { inner, label, .. } => match label {
             Some(l) => format!("cast({} as {l})", render_rexpr(inner)),
             None => render_rexpr(inner),
@@ -6741,6 +6754,22 @@ fn resolve_node(
                 // A cast to a composite type with domain-typed fields (or an array of one) runs the
                 // fields' domain plan on the converted value (spec/design/domain.md §4).
                 let field_plan = composite_cast_domain_plan(scope, type_name, params)?;
+                // A host element written with a typmod (`…::bounded(2)[]`, host-types.md §2.5): the
+                // cast to the unmodified array, then typmod_apply on every element under the
+                // explicit rule — unless the operand already has that element typmod.
+                let host_elem = match type_name.strip_suffix("[]") {
+                    Some(base) if type_mod.is_some() => host_registry(scope)
+                        .hosts
+                        .named(base)
+                        .filter(|h| !h.preloaded() && h.has_typmod())
+                        .cloned(),
+                    _ => None,
+                };
+                let host_elem_typmod = match &host_elem {
+                    Some(h) => host_typmod_in(h, type_mod)?,
+                    None => None,
+                };
+                let type_mod: &Option<TypeMod> = if host_elem.is_some() { &None } else { type_mod };
                 let r = (|| -> Result<(RExpr, ResolvedType)> {
                     // A host type on either side (host-types.md §5).
                     if let Some(r) =
@@ -7654,6 +7683,19 @@ fn resolve_node(
                         result_ty,
                     ))
                 })()?;
+                let r = match &host_elem {
+                    Some(h) => (
+                        host_typmod_node(
+                            r.0,
+                            h,
+                            host_elem_typmod,
+                            derive_typmod(scope, inner),
+                            true,
+                        ),
+                        r.1,
+                    ),
+                    None => r,
+                };
                 Ok(match field_plan {
                     Some(plan) => (
                         RExpr::DomainCoerce {
@@ -8677,6 +8719,12 @@ pub(crate) struct Typmod {
     pub(crate) decimal: Option<DecimalTypmod>,
     pub(crate) varchar_len: Option<u32>,
     pub(crate) temporal: Option<TemporalTypmod>,
+    /// A host type's typmod (host-types.md §2.5) — of a host scalar, or of an array's host element.
+    /// A catalog column, field or domain carries it in its type ([`HostTypeRef::typmod`]), so
+    /// [`Typmod::of_column`] and [`Typmod::of_field`] read it from there.
+    ///
+    /// [`HostTypeRef::typmod`]: crate::host_type::HostTypeRef
+    pub(crate) host: Option<i32>,
 }
 
 impl Typmod {
@@ -8684,6 +8732,7 @@ impl Typmod {
         decimal: None,
         varchar_len: None,
         temporal: None,
+        host: None,
     };
 
     /// A column's declared typmod (a catalog column, or a synthetic one that recorded its body's).
@@ -8692,6 +8741,7 @@ impl Typmod {
             decimal: col.decimal,
             varchar_len: col.varchar_len,
             temporal: col.temporal,
+            host: host_typmod_of(&col.ty),
         }
     }
 
@@ -8701,6 +8751,7 @@ impl Typmod {
             decimal: field.decimal,
             varchar_len: field.varchar_len,
             temporal: field.temporal,
+            host: host_typmod_of(&field.ty),
         }
     }
 
@@ -8710,6 +8761,7 @@ impl Typmod {
             decimal: field.typmod,
             varchar_len: field.varchar_len,
             temporal: field.temporal,
+            host: field.host_typmod,
         }
     }
 }
@@ -8755,6 +8807,19 @@ pub(crate) fn derive_typmod(scope: &Scope, e: &Expr) -> Typmod {
             ..
         } if type_mod.is_some() => {
             let base = type_name.strip_suffix("[]").unwrap_or(type_name);
+            if let Some(h) = host_registry(scope).hosts.named(base) {
+                // A host type's typmod is its typmod_in's (host-types.md §2.5).
+                if h.preloaded() || !h.has_typmod() {
+                    return Typmod::NONE;
+                }
+                return match host_typmod_in(h, type_mod) {
+                    Ok(host) => Typmod {
+                        host,
+                        ..Typmod::NONE
+                    },
+                    Err(_) => Typmod::NONE,
+                };
+            }
             match resolve_type_and_typmod(base, type_mod) {
                 Ok((_, tm)) => tm,
                 Err(_) => Typmod::NONE,

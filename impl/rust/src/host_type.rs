@@ -37,6 +37,39 @@ pub type HostIntOutput = Arc<dyn Fn(i64) -> String + Send + Sync>;
 /// whose bytes order and equate the type's values. It cannot fail.
 pub type HostTypeKey = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
 
+/// A host type's `typmod_in` (spec/design/host-types.md §2.5): the integer modifiers written after
+/// the type's name (`bounded(3)`: `[3]`) → its typmod, a non-negative `i32`, or an error, raised as
+/// is. Must be a pure function of the modifiers.
+pub type HostTypmodIn = Arc<dyn Fn(&[i64]) -> Result<i32> + Send + Sync>;
+
+/// A host type's `typmod_out`: a typmod → the text that follows the type's name (`(3)`). Must be a
+/// pure function of the typmod; it cannot fail.
+pub type HostTypmodOut = Arc<dyn Fn(i32) -> String + Send + Sync>;
+
+/// A bytes-class host type's `typmod_apply` (spec/design/host-types.md §2.5): a value's body, a
+/// typmod and whether the context is explicit (a cast or typed literal; false for a store into a
+/// column, field, domain or array element declared with it) → the body coerced to the typmod, or an
+/// error. Must be a pure function of its arguments.
+pub type HostTypmodApply = Arc<dyn Fn(&[u8], i32, bool) -> Result<Vec<u8>> + Send + Sync>;
+
+/// [`HostTypmodApply`] for an integer-class host type: it takes and returns the value.
+pub type HostIntTypmodApply = Arc<dyn Fn(i64, i32, bool) -> Result<i64> + Send + Sync>;
+
+/// A registered type modifier's three functions (host-types.md §2.5).
+#[derive(Clone)]
+pub(crate) struct HostTypmod {
+    pub(crate) input: HostTypmodIn,
+    pub(crate) output: HostTypmodOut,
+    pub(crate) apply: HostTypmodApplyFn,
+}
+
+/// A `typmod_apply` in its class's form.
+#[derive(Clone)]
+pub(crate) enum HostTypmodApplyFn {
+    Bytes(HostTypmodApply),
+    Int(HostIntTypmodApply),
+}
+
 /// The layout class of an integer host type: the width its values are stored in
 /// (spec/design/host-types.md §2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +128,9 @@ pub struct HostType {
     /// [`HostType::with_category`] / [`HostType::preferred`] set them.
     pub(crate) category: char,
     pub(crate) preferred: bool,
+    /// The type modifier ([`HostType::with_typmod`] / [`HostType::with_int_typmod`],
+    /// host-types.md §2.5); `None` when the type takes none.
+    pub(crate) typmod: Option<HostTypmod>,
 }
 
 impl HostType {
@@ -122,6 +158,7 @@ impl HostType {
             not_comparable: false,
             category: 'U',
             preferred: false,
+            typmod: None,
         }
     }
 
@@ -170,6 +207,7 @@ impl HostType {
             not_comparable: false,
             category: 'U',
             preferred: false,
+            typmod: None,
         }
     }
 
@@ -212,6 +250,41 @@ impl HostType {
     /// `varbytes` type only.
     pub fn not_comparable(mut self) -> Self {
         self.not_comparable = true;
+        self
+    }
+
+    /// Give a bytes-class type (`varbytes` or `bytes(n)`) a type modifier, as `varchar(n)` has one
+    /// (spec/design/host-types.md §2.5): `input` reads the modifiers written after the name,
+    /// `output` renders a typmod after the name, and `apply` coerces a value to a typmod wherever one
+    /// is declared or cast to. Registration rejects it on an integer class (SQLSTATE `22023`; use
+    /// [`HostType::with_int_typmod`]).
+    pub fn with_typmod(
+        mut self,
+        input: impl Fn(&[i64]) -> Result<i32> + Send + Sync + 'static,
+        output: impl Fn(i32) -> String + Send + Sync + 'static,
+        apply: impl Fn(&[u8], i32, bool) -> Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        self.typmod = Some(HostTypmod {
+            input: Arc::new(input),
+            output: Arc::new(output),
+            apply: HostTypmodApplyFn::Bytes(Arc::new(apply)),
+        });
+        self
+    }
+
+    /// [`HostType::with_typmod`] for an integer-class type, whose `apply` takes and returns the
+    /// value. Registration rejects it on a bytes class (SQLSTATE `22023`).
+    pub fn with_int_typmod(
+        mut self,
+        input: impl Fn(&[i64]) -> Result<i32> + Send + Sync + 'static,
+        output: impl Fn(i32) -> String + Send + Sync + 'static,
+        apply: impl Fn(i64, i32, bool) -> Result<i64> + Send + Sync + 'static,
+    ) -> Self {
+        self.typmod = Some(HostTypmod {
+            input: Arc::new(input),
+            output: Arc::new(output),
+            apply: HostTypmodApplyFn::Int(Arc::new(apply)),
+        });
         self
     }
 
@@ -271,6 +344,7 @@ impl std::fmt::Debug for HostType {
             .field("not_comparable", &self.not_comparable)
             .field("category", &self.category)
             .field("preferred", &self.preferred)
+            .field("typmod", &self.typmod.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -369,6 +443,9 @@ pub struct HostTypeEntry {
     /// placeholder or a name-only entry.
     pub(crate) category: u8,
     pub(crate) preferred: bool,
+    /// A registered type's type modifier (host-types.md §2.5); `None` when it takes none (and on a
+    /// placeholder).
+    pub(crate) typmod: Option<HostTypmod>,
     /// The process-local id a spilled value carries (assigned on first spill).
     spill_id: OnceLock<u32>,
 }
@@ -396,8 +473,14 @@ impl HostTypeEntry {
             type_code: 0,
             category: b'U',
             preferred: false,
+            typmod: None,
             spill_id: OnceLock::new(),
         }))
+    }
+
+    /// Whether the type registers a type modifier (host-types.md §2.5).
+    pub(crate) fn has_typmod(&self) -> bool {
+        self.typmod.is_some()
     }
 
     /// Whether this is one of jed's preloaded types (host-types.md §2.2): a built-in name,
@@ -526,6 +609,7 @@ impl HostTypeEntry {
             type_code: self.type_code,
             category: self.category,
             preferred: self.preferred,
+            typmod: self.typmod.clone(),
             spill_id: OnceLock::new(),
         }
     }
@@ -691,6 +775,7 @@ pub(crate) fn uuid_entry() -> &'static HostEntry {
             type_code: UUID_TYPE_CODE,
             category: ScalarType::Uuid.layout().category,
             preferred: ScalarType::Uuid.layout().preferred,
+            typmod: None,
             spill_id: OnceLock::new(),
         }))
     })
@@ -719,8 +804,13 @@ pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
 
 /// The descriptor flags bit 6: the type registers its own GiST opclass, so a GiST index over it uses
 /// the host bound codec, not the scalar `=` opclass's (layout-classes.md §9, host-types.md §8).
-/// Bits 0–4 are the kind ([`HOST_KIND_MASK`], §2.3); bits 5 and 7 read as `XX001`.
+/// Bits 0–4 are the kind ([`HOST_KIND_MASK`], §2.3), bit 5 [`HOST_FLAG_TYPMOD`]; bit 7 reads as
+/// `XX001`.
 pub(crate) const HOST_FLAG_GIST: u8 = 0x40;
+
+/// The descriptor flags bit 5 (format v70): this use of the type carries a typmod, the big-endian
+/// `i32` after the flags byte (host-types.md §2.5, §8).
+pub(crate) const HOST_FLAG_TYPMOD: u8 = 0x20;
 
 /// A host type's kind (host-types.md §2.3) as its descriptor flags bits 0–4 record it (§8,
 /// format v69): compares by its class.
@@ -920,6 +1010,33 @@ impl SigType {
     }
 }
 
+/// The host typmod a catalog type carries (host-types.md §2.5): a host type's, or an array's host
+/// element's; `None` for none.
+pub(crate) fn host_typmod_of(ty: &crate::types::Type) -> Option<i32> {
+    match ty {
+        crate::types::Type::Array(elem) => host_typmod_of(elem),
+        crate::types::Type::Host(h) => h.typmod,
+        _ => None,
+    }
+}
+
+/// Host type `e` named with typmod `tm`: its name followed by `typmod_out` (`bounded(3)`), as jed
+/// names a built-in type with its modifier.
+pub(crate) fn host_typmod_name(e: &HostTypeEntry, tm: Option<i32>) -> String {
+    match (tm, &e.typmod) {
+        (Some(tm), Some(fns)) => format!("{}{}", e.name, (fns.output)(tm)),
+        _ => e.name.clone(),
+    }
+}
+
+/// A persisted host reference's name with its use's typmod.
+pub(crate) fn host_ref_name(h: &HostTypeRef) -> String {
+    match (&h.entry, h.typmod) {
+        (Some(e), Some(_)) => host_typmod_name(e, h.typmod),
+        _ => h.name.clone(),
+    }
+}
+
 /// A persisted reference to a host type: its identity as the file records it (host-types.md §8),
 /// bound to the environment's entry (or an unavailable placeholder) when the catalog is loaded or the
 /// type is named in DDL. Equality is the identity.
@@ -931,6 +1048,11 @@ pub struct HostTypeRef {
     /// The recorded layout (class, width, own-GiST flag): it fixes the bytes of the type's values
     /// and of a GiST index over it even when the type is not registered (§8, §9).
     pub(crate) layout: HostLayout,
+    /// This use's type modifier (host-types.md §2.5: a column, field, element or domain base
+    /// declared `bounded(3)`), `None` for none — the descriptor's flags bit 5 and its `i32` (§8,
+    /// format v70). It is part of the use, not of the type's identity: two references of one type
+    /// compare equal whatever their typmods.
+    pub(crate) typmod: Option<i32>,
     pub(crate) entry: Option<HostEntry>,
 }
 
@@ -941,6 +1063,7 @@ impl HostTypeRef {
             component_id: e.component_id.clone(),
             version: e.version,
             layout: e.recorded_layout(),
+            typmod: None,
             entry: Some(e.clone()),
         }
     }
@@ -1164,6 +1287,7 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         type_code: 0,
         category: b'U',
         preferred: false,
+        typmod: None,
         spill_id: OnceLock::new(),
     }));
     all.push(e.clone());
@@ -1408,6 +1532,16 @@ impl HostTypeRegistry {
                     && e.version == version
                     && e.recorded_layout() == h.layout =>
             {
+                if h.typmod.is_some() && !e.has_typmod() {
+                    // A use recorded with a typmod of a type now registered without one (§9).
+                    return HostTypeEntry::placeholder(
+                        name,
+                        component_id,
+                        version,
+                        h.layout,
+                        "the database was written with a type modifier, but the registered type takes none",
+                    );
+                }
                 e.clone()
             }
             Some(e) if e.component_id == component_id && e.version == version => {
@@ -1499,6 +1633,30 @@ impl HostTypeRegistry {
                 ),
             ));
         }
+        if let Some(tm) = &t.typmod {
+            let integer = crate::layout::class_info(t.class).integer;
+            match tm.apply {
+                HostTypmodApplyFn::Bytes(_) if integer => {
+                    return Err(EngineError::new(
+                        SqlState::InvalidParameterValue,
+                        format!(
+                            "host type {}: an integer class takes its typmod with with_int_typmod",
+                            t.name
+                        ),
+                    ));
+                }
+                HostTypmodApplyFn::Int(_) if !integer => {
+                    return Err(EngineError::new(
+                        SqlState::InvalidParameterValue,
+                        format!(
+                            "host type {}: a bytes class takes its typmod with with_typmod",
+                            t.name
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
         let kind = match (t.key.is_some(), t.not_comparable) {
             (true, true) => {
                 return Err(EngineError::new(
@@ -1540,6 +1698,7 @@ impl HostTypeRegistry {
             type_code: 0,
             category: t.category as u8,
             preferred: t.preferred,
+            typmod: t.typmod,
             spill_id: OnceLock::new(),
         })));
         Ok(())

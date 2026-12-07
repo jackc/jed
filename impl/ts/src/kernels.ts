@@ -39,7 +39,14 @@ import { assignableTo, exprLocation } from "./eval_ops.ts";
 import { foldConstants } from "./fold.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { emptyRangeValue, parseByteaHex, parseRecordTokens } from "./value.ts";
-import { canonicalName, minOf, rank, typeCanonicalName, typeHostEntry } from "./types.ts";
+import {
+  canonicalName,
+  hostTypmodOf,
+  minOf,
+  rank,
+  typeCanonicalName,
+  typeHostEntry,
+} from "./types.ts";
 import { parseHost, UUID_HOST, UUID_RT } from "./host_type.ts";
 import { hostAssignCast, hostAssignToScalar, hostLiteralConst } from "./host_resolve.ts";
 import { radixDigitValue } from "./lexer.ts";
@@ -769,6 +776,14 @@ function fieldCastTarget(f: CompositeField): [string, TypeMod | null] {
       precision: f.temporal.precision === null ? null : BigInt(f.temporal.precision),
       scale: null,
       intervalFields: f.temporal.fields,
+    };
+  } else if (hostTypmodOf(f.type) !== null) {
+    // A host typmod is spelled back as read: typmod_in cannot be run backwards (host-types.md §2.5).
+    typeMod = {
+      precision: null,
+      scale: null,
+      intervalFields: 0,
+      hostTypmod: hostTypmodOf(f.type)!,
     };
   }
   return [typeCanonicalName(f.type), typeMod];

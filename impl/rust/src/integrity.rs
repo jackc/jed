@@ -1924,6 +1924,7 @@ mod tests {
             typmod: None,
             varchar_len: None,
             temporal: None,
+            host_typmod: None,
             not_null: false,
         };
         let int = |n: i64| Value::Int(n);
@@ -2073,6 +2074,22 @@ fn value_typmod_holds(
             .iter()
             .zip(vals.iter())
             .all(|(f, fv)| value_typmod_holds(&f.ty, Typmod::of_col_field(f), fv, &f.name, iz)),
+        // A host typmod (host-types.md §2.5): the store's typmod_apply (explicit false) must succeed
+        // and leave the value as it is. An unavailable type is the column's skip, not this check's.
+        (ColType::Host(e), Value::Host(_)) => {
+            let Some(htm) = tm.host else {
+                return true;
+            };
+            if e.unavailable.is_some() {
+                return true;
+            }
+            match crate::executor::apply_host_typmod(e, v.clone(), htm, false) {
+                Ok(stored) => {
+                    crate::format::encode_value(ct, v) == crate::format::encode_value(ct, &stored)
+                }
+                Err(_) => false,
+            }
+        }
         _ => true,
     }
 }

@@ -45,12 +45,14 @@ import {
   sigIsHost,
   UUID_HOST,
 } from "./host_type.ts";
+import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
 import { isAdaptableOperand, resolveParamNode } from "./kernels.ts";
 import {
   adoptUnknownArg,
   binaryOpSymbol,
   castToBpchar,
   castToText,
+  deriveTypmod,
   enumCastError,
   resolve,
   resolveArg,
@@ -371,6 +373,63 @@ setBuiltinOperatorAcceptsHook((symbol: string, left: ScalarType, right: ScalarTy
 
 // ---- casts -----------------------------------------------------------------------------------
 
+// resolveCastToHost resolves a cast of inner to host type h (host-types.md §5): a registered cast of
+// the pair wins over the I/O casts.
+function resolveCastToHost(
+  scope: Scope,
+  reg: HostFunctions | null,
+  h: HostTypeEntry,
+  inner: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const target: ResolvedType = { kind: "host", t: h };
+  if (inner.kind === "literal" && inner.literal.kind === "text") {
+    return { node: hostLiteralConst(h, inner), type: target };
+  }
+  if (inner.kind === "literal" && inner.literal.kind === "null") {
+    return { node: { kind: "constNull" }, type: target };
+  }
+  if (inner.kind === "param") {
+    return resolveParamNode(scope, inner, hostColType(h), target, params);
+  }
+  const r = resolve(scope, inner, null, ag, params);
+  const ity = r.type;
+  if (ity.kind === "null" || (ity.kind === "host" && ity.t.name === h.name)) {
+    return { node: r.node, type: target };
+  }
+  const src = sigOfResolved(ity);
+  if (reg !== null && src !== null) {
+    const hc = reg.cast(src, h.scalar ?? h);
+    if (hc !== null) {
+      params.attemptUnsafe = true;
+      return { node: hostCastNode(reg, hc, r.node), type: target };
+    }
+  }
+  if (ity.kind === "text" || ity.kind === "bpchar") {
+    return { node: { kind: "compositeCast", to: hostColType(h), operand: r.node }, type: target };
+  }
+  if (ity.kind === "bytea" && h === UUID_HOST) {
+    // bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
+    // types.md §14): the 16 raw bytes, 22P02 on another length.
+    return {
+      node: {
+        kind: "cast",
+        target: "uuid",
+        typmod: null,
+        varcharLen: null,
+        temporal: null,
+        operand: r.node,
+      },
+      type: target,
+    };
+  }
+  if (ity.kind === "enum") throw enumCastError(ity, h.name);
+  // No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
+  // (layout-classes.md §13.1).
+  throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
+}
+
 // resolveHostCast resolves a CAST whose target or operand is a host type (host-types.md §5): null
 // leaves every other cast to the built-in resolution. A registered cast of the pair wins over the
 // I/O casts.
@@ -384,57 +443,21 @@ export function resolveHostCast(
   const inner = e.inner;
   const h = hostTypeNamed(reg, e.typeName);
   if (h !== null) {
-    if (e.typeMod !== null) {
+    if (e.typeMod === null) return resolveCastToHost(scope, reg, h, inner, ag, params);
+    if (h.preloaded() || !h.hasTypmod()) {
       throw engineError(
         "feature_not_supported",
         `a type modifier is not supported for type ${h.name}`,
       );
     }
-    const target: ResolvedType = { kind: "host", t: h };
-    if (inner.kind === "literal" && inner.literal.kind === "text") {
-      return { node: hostLiteralConst(h, inner), type: target };
-    }
-    if (inner.kind === "literal" && inner.literal.kind === "null") {
-      return { node: { kind: "constNull" }, type: target };
-    }
-    if (inner.kind === "param") {
-      return resolveParamNode(scope, inner, hostColType(h), target, params);
-    }
-    const r = resolve(scope, inner, null, ag, params);
-    const ity = r.type;
-    if (ity.kind === "null" || (ity.kind === "host" && ity.t.name === h.name)) {
-      return { node: r.node, type: target };
-    }
-    const src = sigOfResolved(ity);
-    if (reg !== null && src !== null) {
-      const hc = reg.cast(src, h.scalar ?? h);
-      if (hc !== null) {
-        params.attemptUnsafe = true;
-        return { node: hostCastNode(reg, hc, r.node), type: target };
-      }
-    }
-    if (ity.kind === "text" || ity.kind === "bpchar") {
-      return { node: { kind: "compositeCast", to: hostColType(h), operand: r.node }, type: target };
-    }
-    if (ity.kind === "bytea" && h === UUID_HOST) {
-      // bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
-      // types.md §14): the 16 raw bytes, 22P02 on another length.
-      return {
-        node: {
-          kind: "cast",
-          target: "uuid",
-          typmod: null,
-          varcharLen: null,
-          temporal: null,
-          operand: r.node,
-        },
-        type: target,
-      };
-    }
-    if (ity.kind === "enum") throw enumCastError(ity, h.name);
-    // No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
-    // (layout-classes.md §13.1).
-    throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
+    // A target written with a typmod (host-types.md §2.5): the cast, then typmod_apply under the
+    // explicit rule — unless the operand already has that typmod.
+    const htm = hostTypmodIn(h, e.typeMod);
+    const r = resolveCastToHost(scope, reg, h, inner, ag, params);
+    return {
+      node: hostTypmodNode(r.node, h, htm, deriveTypmod(scope, inner), false),
+      type: r.type,
+    };
   }
   // A host operand to a non-host target: a registered cast, else the I/O cast to text, else the
   // built-in cast resolution reports it exactly as for a built-in island source (layout-classes.md

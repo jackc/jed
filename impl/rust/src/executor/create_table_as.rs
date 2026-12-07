@@ -190,6 +190,8 @@ impl Engine {
                 Type::Array(elem) if matches!(**elem, Type::Scalar(_)) => typmods[i],
                 _ => Typmod::NONE,
             };
+            // A host column keeps its typmod in its type (host-types.md §2.5).
+            let ty = with_host_typmod(ty, typmods[i].host);
             let collation = if !ty.is_collatable() {
                 None
             } else {
@@ -249,7 +251,10 @@ fn ctas_column_type(name: &str, rt: &ResolvedType) -> Result<Type> {
     let ty = type_from_resolved(rt)?;
     let supported = match &ty {
         Type::Scalar(s) => *s != ScalarType::JsonPath,
-        Type::Array(e) => matches!(**e, Type::Scalar(_) | Type::Composite(_) | Type::Enum(_)),
+        Type::Array(e) => matches!(
+            **e,
+            Type::Scalar(_) | Type::Composite(_) | Type::Enum(_) | Type::Host(_)
+        ),
         Type::Range(_) | Type::Composite(_) | Type::Enum(_) | Type::Host(_) => true,
         // Unreachable: the pseudo-type check above rejects a record (and a record[]) first.
         Type::Record(_) => false,

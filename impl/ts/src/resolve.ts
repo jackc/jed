@@ -182,7 +182,9 @@ import {
   scalarT,
   scalarTypeFromName,
   typeIsCollatable,
+  hostTypmodOf,
 } from "./types.ts";
+import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
 import { parseTimestamp } from "./timestamp.ts";
 import type { InputZone } from "./timezone.ts";
 import { dateClockSpecial, parseDate } from "./date.ts";
@@ -2273,6 +2275,18 @@ function resolveCastExpr(
   // element-wise array→array) is a documented 0A000 narrowing.
   if (e.typeName.endsWith("[]")) {
     const base = e.typeName.slice(0, -2);
+    // A host element written with a typmod (`…::bounded(2)[]`, host-types.md §2.5): the cast to the
+    // unmodified array, then typmod_apply on every element under the explicit rule — unless the
+    // operand already has that element typmod.
+    const hostElem = hostTypeNamed(hostRegistryOf(scope), base);
+    if (e.typeMod !== null && hostElem !== null && !hostElem.preloaded() && hostElem.hasTypmod()) {
+      const htm = hostTypmodIn(hostElem, e.typeMod);
+      const r = resolveCastExpr(scope, { ...e, typeMod: null }, ag, params);
+      return {
+        node: hostTypmodNode(r.node, hostElem, htm, deriveTypmod(scope, e.inner), true),
+        type: r.type,
+      };
+    }
     const elemScalar = scalarTypeFromName(base);
     const baseUser = scope.catalog.userType(base);
     let elemCol: ColType;
@@ -2292,7 +2306,7 @@ function resolveCastExpr(
     }
     // The target's element typmod (`…::numeric(5,2)[]`, array.md §13), applied to every element of
     // the converted value under the explicit-cast rule.
-    const etm = arrayElementTypmod(elemTy, e.typeMod);
+    const etm: Typmod = { ...arrayElementTypmod(elemTy, e.typeMod), host: null };
     const typmod = typmodEqual(etm, TYPMOD_NONE) ? null : etm;
     if (e.inner.kind === "literal" && e.inner.literal.kind === "text") {
       const text = e.inner.literal.text;
@@ -3732,24 +3746,33 @@ export function combineDerivs(scope: Scope, args: Expr[]): Deriv {
 // numeric(p,s) precision and scale, the varchar(n) length, or the timestamp precision / interval
 // qualifier and precision, that a `CREATE TABLE … AS` column keeps. All null is no typmod. Only a
 // decimal, text, timestamp, timestamptz, or interval scalar carries one; for an array of one it is
-// the element's typmod (array.md §13).
+// the element's typmod (array.md §13). `host` is a host type's typmod (host-types.md §2.5) — of a
+// host scalar, or of an array's host element; a catalog column, field or domain carries it in its type
+// (the host Type's `typmod`), so typmodOfColumn reads it from there.
 export type Typmod = {
   decimal: DecimalTypmod | null;
   varcharLen: number | null;
   temporal: TemporalTypmod | null;
+  host: number | null;
 };
 
 // TYPMOD_NONE is no typmod. Typmods are never mutated, so it is shared.
-export const TYPMOD_NONE: Typmod = { decimal: null, varcharLen: null, temporal: null };
+export const TYPMOD_NONE: Typmod = { decimal: null, varcharLen: null, temporal: null, host: null };
 
 // typmodOfColumn is a column's declared typmod (a catalog column, or a synthetic one that recorded
 // its body's). A composite field (PostgreSQL's FieldSelect keeps its typmod) has the same shape.
 export function typmodOfColumn(col: {
+  type: Type;
   decimal: DecimalTypmod | null;
   varcharLen: number | null;
   temporal: TemporalTypmod | null;
 }): Typmod {
-  return { decimal: col.decimal, varcharLen: col.varcharLen, temporal: col.temporal };
+  return {
+    decimal: col.decimal,
+    varcharLen: col.varcharLen,
+    temporal: col.temporal,
+    host: hostTypmodOf(col.type),
+  };
 }
 
 // typmodEqual reports whether two typmods are the same.
@@ -3762,7 +3785,7 @@ export function typmodEqual(a: Typmod, b: Typmod): boolean {
     a.temporal === null || b.temporal === null
       ? a.temporal === b.temporal
       : a.temporal.fields === b.temporal.fields && a.temporal.precision === b.temporal.precision;
-  return decEq && tempEq && a.varcharLen === b.varcharLen;
+  return decEq && tempEq && a.varcharLen === b.varcharLen && a.host === b.host;
 }
 
 // commonTypmod is the common typmod of several inputs (PostgreSQL's select_common_typmod, and
@@ -3792,9 +3815,19 @@ export function deriveTypmod(scope: Scope, e: Expr): Typmod {
     case "cast": {
       if (e.typeMod === null) return TYPMOD_NONE;
       const base = e.typeName.endsWith("[]") ? e.typeName.slice(0, -2) : e.typeName;
+      const h = hostTypeNamed(hostRegistryOf(scope), base);
+      if (h !== null) {
+        // A host type's typmod is its typmod_in's (host-types.md §2.5).
+        if (h.preloaded() || !h.hasTypmod()) return TYPMOD_NONE;
+        try {
+          return { ...TYPMOD_NONE, host: hostTypmodIn(h, e.typeMod) };
+        } catch {
+          return TYPMOD_NONE;
+        }
+      }
       try {
         const [, decimal, varcharLen, temporal] = resolveTypeAndTypmod(base, e.typeMod);
-        return { decimal, varcharLen, temporal };
+        return { decimal, varcharLen, temporal, host: null };
       } catch {
         return TYPMOD_NONE;
       }

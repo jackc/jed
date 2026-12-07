@@ -62,6 +62,7 @@ function foldChildren(e: RExpr, env: EvalEnv): void {
     case "compositeCast":
     case "domainCoerce":
     case "assignCoerce":
+    case "hostTypmod":
     case "neg":
     case "not":
     case "isNull":
@@ -272,6 +273,9 @@ function foldAdmitted(e: RExpr, env: EvalEnv): boolean {
     }
     case "compositeCast":
       return hostIOCast(e);
+    case "hostTypmod":
+      // A host type's typmod coercion: typmod_apply is pure (host-types.md §2.5).
+      return true;
     default:
       return false;
   }
@@ -307,6 +311,7 @@ function foldSizeOk(e: RExpr, v: Value): boolean {
     case "casing":
     case "hostFunc":
     case "compositeCast":
+    case "hostTypmod":
       return payloadBytes(v) <= FOLD_MAX_CALL_BYTES;
     default:
       return true;
@@ -352,6 +357,7 @@ function foldOperandsConstant(e: RExpr): boolean {
     case "hostFunc":
       return e.args.every(foldConstant);
     case "compositeCast":
+    case "hostTypmod":
       return foldConstant(e.operand);
     case "casing":
       return foldConstant(e.arg);

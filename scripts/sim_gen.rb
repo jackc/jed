@@ -52,6 +52,7 @@ module SimGen
     "decimal_wide" => 0, # wide and signed-scale numeric (format v61): 16-byte slots, negative and above-precision scales
     "time" => 0,         # time (format v66): `time` / `time(2)` / `time(0)[]` columns holding 24:00:00, also added by ADD COLUMN and indexed
     "host_inet" => 0,    # host types (format v67): the inet extension's `inet` / `cidr` / `inet[]` columns in main, GiST-indexed (inet_ops), also added by ADD COLUMN
+    "host_layouts" => 0, # host layout classes (format v69/v70): the layouts extension's `icase` (custom key, uniquely indexed) / `bounded(8)` / `step64(10)` / `bounded(4)[]` (typmods) columns in main, B-tree-indexed, also added by ADD COLUMN
     "gin" => 0,          # GIN (format v64): `i32[]` columns holding `{}`, NULL and element arrays, GIN-indexed
     "generated" => 0,    # generated columns (format v55/v62): stored and virtual columns over id, created and added, never written
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
@@ -300,6 +301,12 @@ module SimGen
     # simulation environment registers. Host-typed columns live in main only (an attached database
     # refuses them, host-types.md §4).
     HOST_INET_TYPES = %w[inet cidr inet[]].freeze
+
+    # The `host_layouts` knob's column types (host-types.md §2.3, §2.5, §11.1): the layouts extension
+    # every core's simulation environment also registers. An `icase` (custom key: ASCII-lowered) made
+    # at CREATE TABLE is the immutable key column, safe under a UNIQUE index; a `bounded(8)` and a
+    # `bounded(4)[]` carry a varbytes typmod, a `step64(10)` an int64 one. Main only, as inet.
+    HOST_LAYOUTS_TYPES = %w[icase bounded(8) step64(10) bounded(4)[]].freeze
 
     # The first transaction creates one table so most draws have something to act on. Under the `enum`
     # knob it first creates the enum type, so every later table may use it.
@@ -1024,9 +1031,10 @@ module SimGen
       types += TIME_TYPES if @p["time"].positive?
       types += HOST_INET_TYPES if @p["host_inet"].positive? && db == "main"
       types += %w[i32[]] if @p["gin"].positive?
+      types += HOST_LAYOUTS_TYPES if @p["host_layouts"].positive? && db == "main"
       n.times do |i|
         type = @rng.pick(types)
-        cols << ["c#{i + 1}", type, type == "i64" ? :key : :plain]
+        cols << ["c#{i + 1}", type, %w[i64 icase].include?(type) ? :key : :plain]
       end
       # A generated column (generated-columns.md): its slot is computed (stored) or NULL (virtual).
       cols << ["g#{n + 1}", generated_decl, :generated] if @p["generated"].positive? && @rng.chance(600)
@@ -1104,15 +1112,16 @@ module SimGen
     end
 
     # A GiST index on a range column (S13), a GIN index on an `i32[]` one (the `gin` knob), otherwise a
-    # B-tree on an integer one.
+    # B-tree on an integer one or a host type's (`icase` by its custom key, `step64(10)` and
+    # `bounded(8)` by their bodies). A key column (i64 or icase) may be uniquely indexed.
     def create_index
       t = pick_table or return
-      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4) time i32[] inet cidr].include?(type) }
+      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4) time i32[] inet cidr icase step64(10) bounded(8)].include?(type) }
       return if cols.empty?
 
       col, type, role = @rng.pick(cols)
       am = { "i32range" => true, "inet" => true, "cidr" => true, "i32[]" => :gin }[type]
-      unique = role == :key && type == "i64" && @rng.chance(500)
+      unique = role == :key && @rng.chance(500)
       name = fresh("ix")
       # A partial GiST index (gist.md §5.1) holds only the rows its predicate admits.
       where = am == true && @p["gist_partial"].positive? && @rng.chance(@p["gist_partial"]) ? "id % 3 <> 0" : nil
@@ -1143,7 +1152,8 @@ module SimGen
                        (@p["decimal_wide"].positive? ? DECIMAL_WIDE_TYPES : []) +
                        (@p["time"].positive? ? TIME_TYPES : []) +
                        (@p["host_inet"].positive? && db_of(t.name) == "main" ? HOST_INET_TYPES : []) +
-                       (@p["gin"].positive? ? %w[i32[]] : []))
+                       (@p["gin"].positive? ? %w[i32[]] : []) +
+                       (@p["host_layouts"].positive? && db_of(t.name) == "main" ? HOST_LAYOUTS_TYPES : []))
       name = "c#{t.cols.length}x#{@next['col'] += 1}"
       if @p["generated"].positive? && @rng.chance(400)
         t.cols << [name, generated_decl, :generated]
@@ -1359,6 +1369,23 @@ module SimGen
       when "inet" then inet_expr(x)
       when "cidr" then "network(#{inet_expr(x)})"
       when "inet[]" then "ARRAY[#{inet_expr(x)}, NULL]"
+      # The layouts extension's types (host-types.md §11.1), each always valid for a store. An icase
+      # key mixes the case of a prefix before the unique id, so two rows never fold to one key; a plain
+      # icase repeats every 23 rows in either case. A bounded(8) is cut by its explicit cast, or fits
+      # on assignment; a step64(10) takes the assignment cast from i64, rounded toward zero (negative
+      # values too), or the explicit one; a bounded(4)[] cuts each element by the explicit cast.
+      when "icase"
+        if role == :key
+          "(CASE WHEN (#{x}) % 2 = 0 THEN 'Key' ELSE 'kEY' END || (#{x})::text)::icase"
+        else
+          "(CASE WHEN (#{x}) % 3 = 0 THEN 'ROW' ELSE 'row' END || ((#{x}) % 23)::text)::icase"
+        end
+      when "bounded(8)"
+        @rng.chance(500) ? "md5((#{x})::text)::bounded(8)" : "substr(md5((#{x})::text), 1, 1 + (#{x}) % 8)::bounded"
+      when "step64(10)"
+        k = @rng.range(1, 997)
+        @rng.chance(500) ? "(#{x})::i64 * #{k} - #{@rng.range(0, 5000)}" : "((#{x})::i64 * #{k})::step64(10)"
+      when "bounded(4)[]" then "ARRAY[md5((#{x})::text), NULL, 'ab']::bounded(4)[]"
       # A GIN-indexed array (gin.md §2, §4): an empty array carries the empty item, a NULL array or an
       # all-NULL one no entry, the rest one entry per distinct element.
       when "i32[]"
@@ -1409,6 +1436,13 @@ module SimGen
       when "inet" then @rng.chance(500) ? "set_masklen(#{name}, #{@rng.range(8, 32)})" : inet_expr("id")
       when "cidr" then "set_masklen(#{name}, #{@rng.range(0, 16)})"
       when "inet[]" then "ARRAY[#{inet_expr('id')}]"
+      # An icase rewritten through text (its I/O casts), a bounded(8) grown and cut back by the explicit
+      # cast, a step64(10) moved through its i64 value, a bounded(4)[] replaced.
+      when "icase" then @rng.chance(500) ? "(upper(#{name}::text) || 'x')::icase" : "('Upd' || (id % 17)::text)::icase"
+      when "bounded(8)"
+        @rng.chance(500) ? "(#{name}::text || '#{'z' * @rng.range(1, 9)}')::bounded(8)" : "substr(md5(id::text), 1, 1 + id % 8)::bounded"
+      when "step64(10)" then "step_value(#{name}) + #{@rng.range(-500, 500)}"
+      when "bounded(4)[]" then "ARRAY[substr(md5(id::text), 1, 1 + id % 6)]::bounded(4)[]"
       when "i32[]"
         case @rng.range(0, 3)
         when 0 then "'{}'::i32[]"

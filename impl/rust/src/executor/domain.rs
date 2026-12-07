@@ -36,18 +36,28 @@ pub(crate) fn type_target(
             precision: Some(i64::from(t.precision)),
             scale: Some(i64::from(t.scale)),
             interval_fields: 0,
+            host_typmod: None,
         }),
         (_, Some(n), _) => Some(TypeMod {
             precision: Some(i64::from(n)),
             scale: None,
             interval_fields: 0,
+            host_typmod: None,
         }),
         (_, _, Some(t)) => Some(TypeMod {
             precision: t.precision.map(i64::from),
             scale: None,
             interval_fields: t.fields,
+            host_typmod: None,
         }),
-        _ => None,
+        // A host typmod is spelled back as read: typmod_in cannot be run backwards
+        // (host-types.md §2.5).
+        _ => host_typmod_of(ty).map(|h| TypeMod {
+            precision: None,
+            scale: None,
+            interval_fields: 0,
+            host_typmod: Some(h),
+        }),
     };
     (ty.canonical_name(), type_mod)
 }

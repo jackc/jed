@@ -203,6 +203,7 @@ import { type EngineError, engineError } from "./errors.ts";
 import { checkHostResult, type HostCallFrame, type HostFuncEntry } from "./extension.ts";
 import { convertMembershipValues, evalHostArrayCast } from "./host_resolve.ts";
 import { hostOutput, isUuidValue, parseHost, uuidHostValue } from "./host_type.ts";
+import { evalHostTypmod } from "./host_typmod.ts";
 import {
   NO_VARS,
   type PassingVar,
@@ -739,6 +740,9 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
     case "assignCoerce":
       m.charge(COSTS.operatorEval);
       return evalUnaryOperand(e, e.operand, row, env, m, applyAssignCoerce);
+    // A host type's typmod coercion (host-types.md §2.5): one operator_eval per typmod_apply call.
+    case "hostTypmod":
+      return evalUnaryOperand(e, e.operand, row, env, m, applyHostTypmod);
     case "neg":
       return evalNegNode(e, row, env, m);
     case "not": {
@@ -1093,7 +1097,7 @@ function convertArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter):
   return out;
 }
 
-function applyAssignCoerce(e: Of<"assignCoerce">, v: Value, env: EvalEnv, _m: Meter): Value {
+function applyAssignCoerce(e: Of<"assignCoerce">, v: Value, env: EvalEnv, m: Meter): Value {
   if (v.kind === "null") return v;
   return coerceForStore(
     v,
@@ -1101,10 +1105,15 @@ function applyAssignCoerce(e: Of<"assignCoerce">, v: Value, env: EvalEnv, _m: Me
     e.typmod.decimal,
     e.typmod.varcharLen,
     e.typmod.temporal,
+    e.typmod.host,
     false,
     e.column,
-    env.exec.inputZone(),
+    env.exec.meteredInputZone(m),
   );
+}
+
+function applyHostTypmod(e: Of<"hostTypmod">, v: Value, _env: EvalEnv, m: Meter): Value {
+  return evalHostTypmod(e, v, m);
 }
 
 function applyDomainCoerce(e: Of<"domainCoerce">, v: Value, env: EvalEnv, m: Meter): Value {

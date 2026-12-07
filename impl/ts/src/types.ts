@@ -547,6 +547,9 @@ export type Type =
   // bound to the environment's entry (or an unavailable placeholder) when the catalog is loaded or the
   // type is named in DDL. `entry` is null until bound.
   // `layout` is its recorded layout class, bytes width and GiST-opclass flag (host-types.md §8).
+  // `typmod` is this use's type modifier (host-types.md §2.5: a column, field, element or domain base
+  // declared `bounded(3)`), absent or null for none — the descriptor's flags bit 5 and its i32 (§8,
+  // format v70). It is part of the use, not of the type's identity.
   | {
       kind: "host";
       name: string;
@@ -554,6 +557,7 @@ export type Type =
       version: number;
       layout: HostLayout;
       entry: HostTypeEntry | null;
+      typmod?: number | null;
     };
 
 // UUID_TYPE is the catalog type of a uuid column, field or element: the preloaded uuid host type
@@ -585,6 +589,23 @@ export function hostT(e: HostTypeEntry): Type {
     layout: e.layout(),
     entry: e,
   };
+}
+
+// hostTypmodOf is the host typmod a catalog type carries (host-types.md §2.5): a host type's, or an
+// array's host element's; null for none.
+export function hostTypmodOf(ty: Type): number | null {
+  const t = ty.kind === "array" ? ty.elem : ty;
+  return t.kind === "host" ? (t.typmod ?? null) : null;
+}
+
+// withHostTypmod is ty with its host type (or an array's host element) carrying typmod tm. The type is
+// copied, never changed in place: types are shared. A null tm, or a type with no host leaf, returns ty
+// unchanged.
+export function withHostTypmod(ty: Type, tm: number | null): Type {
+  if (tm === null) return ty;
+  if (ty.kind === "array") return { kind: "array", elem: withHostTypmod(ty.elem, tm) };
+  if (ty.kind !== "host" || ty.entry?.preloaded()) return ty;
+  return { ...ty, typmod: tm };
 }
 
 // typeHostEntry is a host Type's bound entry, or a not-registered placeholder for an unbound one.

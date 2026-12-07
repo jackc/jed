@@ -370,7 +370,11 @@ pub(crate) fn coerce_for_store(
         ColType::Array(elem) => store_array(v, elem, tm, not_null, col_name, iz),
         ColType::Range(elem) => store_range(v, elem, not_null, col_name, iz),
         ColType::Enum(t) => store_enum(v, t, not_null, col_name),
-        ColType::Host(e) => store_host(v, e, not_null, col_name),
+        ColType::Host(e) => {
+            let v = store_host(v, e, not_null, col_name)?;
+            // A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false.
+            store_host_typmod(v, e, tm.host, iz)
+        }
     }
 }
 

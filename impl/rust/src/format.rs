@@ -212,7 +212,10 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // `0x07` (custom equality, order and key) or `0x18` (not equatable, not orderable), on class
 // `varbytes` only; a custom-key column's key image is the host's key bytes under
 // `bytea-terminated-escape` (spec/design/host-types.md §2.3, §8).
-pub(crate) const FORMAT_VERSION: u16 = 69;
+// v70: host type modifiers — a host type descriptor's flags take bit 5 when that use of the type (a
+// column, composite field, array element or domain base) carries a typmod, and the typmod follows
+// the flags byte as a big-endian i32, never negative (spec/design/host-types.md §2.5, §8).
+pub(crate) const FORMAT_VERSION: u16 = 70;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -730,7 +733,7 @@ pub(crate) fn push_host_type(out: &mut Vec<u8>, h: &crate::host_type::HostTypeRe
         return;
     }
     out.push(crate::host_type::TYPE_CODE_HOST);
-    push_host_descriptor(out, &h.name, &h.component_id, h.version, h.layout);
+    push_host_descriptor(out, &h.name, &h.component_id, h.version, h.layout, h.typmod);
 }
 
 /// The family scalar a preloaded host type persists as (its stable type code — host-types.md §2.2),
@@ -743,13 +746,15 @@ fn preloaded_scalar(h: &crate::host_type::HostTypeRef) -> Option<ScalarType> {
 }
 
 /// The descriptor after a host type's code 25 (format v68): the identity, then `u8 class ‖ u8 n
-/// (class bytes only) ‖ u8 flags` (bits 0–4 the kind, format v69; bit 6 the own-GiST flag).
+/// (class bytes only) ‖ u8 flags` (bits 0–4 the kind, format v69; bit 5 a typmod, format v70; bit 6
+/// the own-GiST flag) ‖ `i32 typmod` (bit 5 only, big-endian).
 fn push_host_descriptor(
     out: &mut Vec<u8>,
     name: &str,
     component_id: &str,
     version: u32,
     layout: crate::host_type::HostLayout,
+    typmod: Option<i32>,
 ) {
     push_string(out, name);
     push_string(out, component_id);
@@ -758,18 +763,27 @@ fn push_host_descriptor(
     if let Some(n) = layout.bytes_width() {
         out.push(n as u8);
     }
-    out.push(if layout.gist {
-        layout.kind | crate::host_type::HOST_FLAG_GIST
-    } else {
-        layout.kind
-    });
+    let mut flags = layout.kind;
+    if layout.gist {
+        flags |= crate::host_type::HOST_FLAG_GIST;
+    }
+    match typmod {
+        None => out.push(flags),
+        Some(tm) => {
+            out.push(flags | crate::host_type::HOST_FLAG_TYPMOD);
+            out.extend_from_slice(&tm.to_be_bytes());
+        }
+    }
 }
 
-/// Read a host type's descriptor (after its code 25); a malformed name, an empty component, a class
-/// a host may not claim, a `bytes` width of 0, a flags bit other than 0–4 and 6, bit 6 on an integer
-/// class, or a kind (bits 0–4) other than class, custom key or not comparable — the latter two on
-/// class `varbytes` only (host-types.md §8) — is `XX001`.
-fn read_host_descriptor(buf: &[u8], pos: &mut usize) -> Result<crate::host_type::HostIdent> {
+/// Read a host type's descriptor (after its code 25) and the typmod of its use; a malformed name, an
+/// empty component, a class a host may not claim, a `bytes` width of 0, a flags bit other than 0–6,
+/// bit 6 on an integer class, a kind (bits 0–4) other than class, custom key or not comparable — the
+/// latter two on class `varbytes` only — or a negative typmod (host-types.md §8) is `XX001`.
+fn read_host_descriptor(
+    buf: &[u8],
+    pos: &mut usize,
+) -> Result<(crate::host_type::HostIdent, Option<i32>)> {
     let name = read_string(buf, pos)?;
     let component_id = read_string(buf, pos)?;
     let version = read_u32(buf, pos)?;
@@ -780,6 +794,14 @@ fn read_host_descriptor(buf: &[u8], pos: &mut usize) -> Result<crate::host_type:
         width = read_u8(buf, pos)?;
     }
     let flags = read_u8(buf, pos)?;
+    let mut typmod = None;
+    if flags & crate::host_type::HOST_FLAG_TYPMOD != 0 {
+        let tm = read_u32(buf, pos)? as i32;
+        if tm < 0 {
+            return Err(corrupt("invalid host type descriptor"));
+        }
+        typmod = Some(tm);
+    }
     let layout = crate::host_type::HostLayout {
         code,
         width,
@@ -798,29 +820,37 @@ fn read_host_descriptor(buf: &[u8], pos: &mut usize) -> Result<crate::host_type:
         || component_id.is_empty()
         || class.is_none()
         || (class == Some(crate::layout_gen::LayoutClass::Bytes) && width == 0)
-        || flags & !(crate::host_type::HOST_FLAG_GIST | crate::host_type::HOST_KIND_MASK) != 0
+        || flags
+            & !(crate::host_type::HOST_FLAG_GIST
+                | crate::host_type::HOST_FLAG_TYPMOD
+                | crate::host_type::HOST_KIND_MASK)
+            != 0
         || (layout.gist && layout.is_int())
         || !kind_ok
     {
         return Err(corrupt("invalid host type descriptor"));
     }
-    Ok(crate::host_type::HostIdent {
-        name,
-        component_id,
-        version,
-        layout,
-    })
+    Ok((
+        crate::host_type::HostIdent {
+            name,
+            component_id,
+            version,
+            layout,
+        },
+        typmod,
+    ))
 }
 
 /// Read a host type's descriptor as an unbound catalog type; the loader binds it to the environment
 /// (host-types.md §9).
 fn read_host_type(buf: &[u8], pos: &mut usize) -> Result<Type> {
-    let id = read_host_descriptor(buf, pos)?;
+    let (id, typmod) = read_host_descriptor(buf, pos)?;
     Ok(Type::Host(crate::host_type::HostTypeRef {
         name: id.name,
         component_id: id.component_id,
         version: id.version,
         layout: id.layout,
+        typmod,
         entry: None,
     }))
 }
@@ -832,7 +862,7 @@ fn push_sig_type(out: &mut Vec<u8>, t: &crate::host_type::SigType) {
         crate::host_type::SigType::Scalar(s) => out.push(type_code_for_scalar(*s)),
         crate::host_type::SigType::Host(h) => {
             out.push(crate::host_type::TYPE_CODE_HOST);
-            push_host_descriptor(out, &h.name, &h.component_id, h.version, h.layout);
+            push_host_descriptor(out, &h.name, &h.component_id, h.version, h.layout, None);
         }
     }
 }
@@ -849,7 +879,7 @@ fn read_sig_type(buf: &[u8], pos: &mut usize, what: &str) -> Result<crate::host_
     let tc = read_u8(buf, pos)?;
     if tc == crate::host_type::TYPE_CODE_HOST {
         return Ok(crate::host_type::SigType::Host(std::sync::Arc::new(
-            read_host_descriptor(buf, pos)?,
+            read_host_descriptor(buf, pos)?.0,
         )));
     }
     scalar_for_type_code(tc)
@@ -5606,10 +5636,13 @@ fn decode_statistics_value(
         .columns
         .get(column)
         .ok_or_else(|| corrupt("statistics reference an unknown column"))?;
+    // A custom-key type without its host code (host-types.md §9) has no key at all: its values are
+    // kept unkeyed and unchecked for order, as a skewed collation's are, so the database still opens.
     let collation_skewed = declared
         .collation
         .as_deref()
-        .is_some_and(|name| snapshot.collation_skew(name).is_some());
+        .is_some_and(|name| snapshot.collation_skew(name).is_some())
+        || declared.ty.custom_key_unavailable();
     let ty = snapshot
         .store(table_key)
         .column_type(column)
@@ -5672,10 +5705,13 @@ fn decode_statistics_entry(
     if column >= table.columns.len() {
         return Err(corrupt("statistics reference an unknown column"));
     }
+    // An unavailable custom-key column's values carry no key (decode_statistics_value): skip the
+    // key-order checks as for a skewed collation.
     let collation_skewed = table.columns[column]
         .collation
         .as_deref()
-        .is_some_and(|name| snapshot.collation_skew(name).is_some());
+        .is_some_and(|name| snapshot.collation_skew(name).is_some())
+        || table.columns[column].ty.custom_key_unavailable();
     let group_key = (table_key.clone(), column);
     match subkind {
         0 => {
@@ -6018,6 +6054,7 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
                         &h.component_id,
                         h.version,
                         h.layout,
+                        h.typmod,
                     ),
                     _ => unreachable!(),
                 }
@@ -11292,9 +11329,10 @@ mod tests {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
     }
 
-    /// The descriptor flags byte (host-types.md §8, format v69): bits 0–4 the kind, bit 6 the
-    /// own-GiST flag. Each legal kind round-trips; a kind on a class other than varbytes, a set of
-    /// bits 0–4 other than the three kinds, and bit 5 or 7 are `XX001`.
+    /// The descriptor flags byte (host-types.md §8, format v70): bits 0–4 the kind, bit 5 a typmod,
+    /// bit 6 the own-GiST flag. Each legal kind and a typmod round-trip; a kind on a class other than
+    /// varbytes, a set of bits 0–4 other than the three kinds, bit 7, bit 5 without its i32 and a
+    /// negative typmod are `XX001`.
     #[test]
     fn host_descriptor_kind_bits() {
         use crate::host_type::{
@@ -11304,12 +11342,12 @@ mod tests {
         use crate::layout_gen::LayoutClass;
         let bytes = |layout: HostLayout| {
             let mut out = Vec::new();
-            push_host_descriptor(&mut out, "k", "test/k", 3, layout);
+            push_host_descriptor(&mut out, "k", "test/k", 3, layout, None);
             out
         };
         let read = |buf: &[u8]| {
             let mut pos = 0;
-            read_host_descriptor(buf, &mut pos).map(|id| (id.layout, pos == buf.len()))
+            read_host_descriptor(buf, &mut pos).map(|(id, _)| (id.layout, pos == buf.len()))
         };
         for (class, width, gist, kind) in [
             (LayoutClass::Varbytes, 0, false, HOST_KIND_CLASS),
@@ -11335,7 +11373,19 @@ mod tests {
             *b.last_mut().unwrap() = flags;
             b
         };
-        for flags in [0x01, 0x03, 0x08, 0x10, 0x1F, 0x0F, 0x20, 0x80, 0x07 | 0x20] {
+        // Bit 5 (a typmod, format v70) without its i32 is truncated.
+        for flags in [
+            0x01,
+            0x03,
+            0x08,
+            0x10,
+            0x1F,
+            0x0F,
+            0x20,
+            0x80,
+            0x07 | 0x20,
+            0x80 | 0x20,
+        ] {
             let err = read(&with_flags(&varbytes, flags)).unwrap_err();
             assert_eq!(err.code(), "XX001", "flags {flags:#04x}");
         }
@@ -11346,6 +11396,26 @@ mod tests {
                 assert_eq!(err.code(), "XX001", "{class:?} kind {kind:#04x}");
             }
         }
+        // A typmod (format v70): bit 5 and a big-endian i32 after the flags byte, round-tripped
+        // beside the GiST flag and a kind; a negative typmod is XX001.
+        let layout = HostLayout {
+            gist: true,
+            kind: HOST_KIND_CUSTOM_KEY,
+            ..HostLayout::VARBYTES
+        };
+        let mut buf = Vec::new();
+        push_host_descriptor(&mut buf, "k", "test/k", 3, layout, Some(300));
+        assert_eq!(
+            buf[buf.len() - 5..],
+            [HOST_KIND_CUSTOM_KEY | HOST_FLAG_GIST | 0x20, 0, 0, 1, 44]
+        );
+        let mut pos = 0;
+        let (id, typmod) = read_host_descriptor(&buf, &mut pos).unwrap();
+        assert_eq!((id.layout, typmod, pos), (layout, Some(300), buf.len()));
+        let mut buf = Vec::new();
+        push_host_descriptor(&mut buf, "k", "test/k", 3, HostLayout::VARBYTES, Some(-1));
+        let err = read(&buf).unwrap_err();
+        assert_eq!(err.code(), "XX001", "negative typmod");
     }
 
     fn crc32_slow_update(mut crc: u32, data: &[u8]) -> u32 {
@@ -12007,6 +12077,7 @@ mod tests {
             typmod: None,
             varchar_len: None,
             temporal: None,
+            host_typmod: None,
             not_null: false,
         };
 

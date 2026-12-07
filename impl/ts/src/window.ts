@@ -1489,6 +1489,9 @@ export type AssignPlan = {
   // coerceForStore; absent for a scalar column, which stays on the storeValue fast path. Composite
   // columns reach this only through SET col = DEFAULT; ordinary composite assignment is deferred.
   colType?: ColType;
+  // The column's host typmod (host-types.md §2.5) — of a host column or an array's host element —
+  // applied with colType; absent or null for none.
+  hostTypmod?: number | null;
 };
 
 // checkAssign type-checks + coerces a candidate value against a column — the same store path
@@ -1497,7 +1500,17 @@ export type AssignPlan = {
 // elements). The resolver proved the value's family is assignable.
 export function checkAssign(p: AssignPlan, v: Value, iz: InputZone): Value {
   if (p.colType !== undefined)
-    return coerceForStore(v, p.colType, p.decimal, p.varcharLen, p.temporal, p.notNull, p.name, iz);
+    return coerceForStore(
+      v,
+      p.colType,
+      p.decimal,
+      p.varcharLen,
+      p.temporal,
+      p.hostTypmod ?? null,
+      p.notNull,
+      p.name,
+      iz,
+    );
   return storeValue(v, p.target, p.decimal, p.varcharLen, p.temporal, p.notNull, p.name, iz);
 }
 

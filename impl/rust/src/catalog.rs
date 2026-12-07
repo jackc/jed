@@ -213,6 +213,8 @@ pub(crate) fn catalog_type_text(
             let d = dec.unwrap();
             format!("decimal({},{})", d.precision, d.scale)
         }
+        // A host use's typmod renders by typmod_out (`bounded(3)`, host-types.md §2.5).
+        Type::Host(h) => crate::host_type::host_ref_name(h),
         // The scalar / composite / range canonical rendering is shared with error messages
         // (types.rs): composite → its name as created, range → the ranges.toml id.
         _ => ty.canonical_name(),
@@ -864,6 +866,9 @@ pub struct ColField {
     pub varchar_len: Option<u32>,
     /// The timestamp precision / interval qualifier typmod (mirrors `Column`).
     pub temporal: Option<TemporalTypmod>,
+    /// A host field's typmod (spec/design/host-types.md §2.5): its catalog type's
+    /// `HostTypeRef::typmod`.
+    pub host_typmod: Option<i32>,
     pub not_null: bool,
 }
 
@@ -900,6 +905,7 @@ pub fn resolve_col_type(
                         typmod: f.decimal,
                         varchar_len: f.varchar_len,
                         temporal: f.temporal,
+                        host_typmod: crate::host_type::host_typmod_of(&f.ty),
                         not_null: f.not_null,
                     })
                     .collect(),
@@ -923,6 +929,7 @@ pub fn resolve_col_type(
                     typmod: None,
                     varchar_len: None,
                     temporal: None,
+                    host_typmod: None,
                     not_null: false,
                 })
                 .collect(),

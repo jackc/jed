@@ -259,8 +259,9 @@ registering three functions together ([layout-classes.md §13.5](layout-classes.
   the integer constants written in parentheses after the name — one or two, as the grammar's
   `type_name` takes for every type (a third is `42601`) — passed as `i64`s, a sign included. It is
   the host's to reject a count or value it does not take (as PostgreSQL's `varchar(-1)` is the
-  type's own `22023`); its jed error is raised as is, any other error as `22023` *invalid type
-  modifier for type NAME*, and a negative result is `22023` *typmod_in for type NAME returned a
+  type's own `22023`); its jed error is raised as is, any other error (a Go `error` that is not a
+  jed error, a TS throw of a non-jed value; Rust's signature returns only jed errors) as `22023`
+  *invalid type modifier for type NAME*, and a negative result is `22023` *typmod_in for type NAME returned a
   negative typmod*. It runs when the statement is resolved, so a constant's cast reports it even
   where no row is read.
 - **`typmod_out`** — a typmod → the text that follows the name wherever jed names the type with
@@ -278,7 +279,10 @@ registering three functions together ([layout-classes.md §13.5](layout-classes.
 | `typmod_in` / `typmod_out` | `func(mods []int64) (int32, error)` / `func(typmod int32) string` | `Fn(&[i64]) -> Result<i32>` / `Fn(i32) -> String` | `(mods: bigint[]) => number` (throw to fail) / `(typmod: number) => string` |
 
 The apply form must match the type's class: the other one, or a typmod on a preloaded type, is
-`22023` at registration. All three must be pure (§10).
+`22023` at registration in Go and Rust, whose two registration calls name the form. TS has one
+`typmod.apply` and reads it by the class, so a function of the wrong form fails when called, with
+the class's own error (`22000` *must be built from bytes* / *from an integer*). Go and TS also
+reject a typmod missing one of its three functions; Rust's signatures make that impossible. All three must be pure (§10).
 
 **Where it applies**, as PostgreSQL applies a length coercion:
 
@@ -286,7 +290,8 @@ The apply form must match the type's class: the other one, or a typmod on a prel
 |---|---|
 | a value stored into a column, composite field, domain base or array element declared with a typmod (`INSERT`, `UPDATE`, `MERGE`, `ON CONFLICT`, a `DEFAULT`, a generated column) | false |
 | `CAST(x AS H(3))`, `x::H(3)`, a typed literal `H(3) '…'` | true |
-| a registered cast whose target is written with a typmod (§5.2) | as the cast's context |
+| a registered cast whose target is written with a typmod (§5.2; only an explicit cast names one) | true |
+| `ALTER TABLE … ALTER COLUMN … TYPE H(3)` without `USING` | true: it truncates or rounds instead of raising, jed's existing divergence for built-in typmods ([bpchar.md](bpchar.md), [array.md §10.12](array.md); PostgreSQL applies its assignment coercion, so `varchar(2)` raises `22001`) |
 
 An array value applies it to each non-NULL element; NULL is never passed. A cast that names the
 typmod its operand already has (`x::H(3)` of a column declared `H(3)`, or of an `H(3)` cast) is not
@@ -724,6 +729,9 @@ for that handle. The database opens; the verdict is per object
 - A GiST index over the column is not loaded into a resident tree (its routines are unknown) and is
   never used.
 - A view, composite or domain over the type fails the same way when used.
+- Persisted `ANALYZE` facts over a custom-key column are read without their keys: the open does
+  not derive or order-check them, and the estimator ignores them, as it does a skewed collation's
+  ([collation.md §12](collation.md)). A later handle with the type registered derives them again.
 
 The rule is conservative on purpose: jed cannot interpret the bytes without the host, so it neither
 renders, compares, nor rewrites them. For a class type, whose order is its bytes, an index that is

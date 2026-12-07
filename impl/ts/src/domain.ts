@@ -14,6 +14,7 @@ import {
   type Type,
   scalarTypeFromName,
   typeCanonicalName,
+  hostTypmodOf,
   typeIsCollatable,
 } from "./types.ts";
 
@@ -65,6 +66,9 @@ export function typeTarget(
       scale: null,
       intervalFields: temporal.fields,
     };
+  } else if (hostTypmodOf(ty) !== null) {
+    // A host typmod is spelled back as read: typmod_in cannot be run backwards (host-types.md §2.5).
+    typeMod = { precision: null, scale: null, intervalFields: 0, hostTypmod: hostTypmodOf(ty)! };
   }
   return { typeName: typeCanonicalName(ty), typeMod };
 }

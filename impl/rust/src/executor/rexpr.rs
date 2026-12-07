@@ -991,6 +991,17 @@ pub(crate) enum RExpr {
         typmod: Typmod,
         column: String,
     },
+    /// An explicit cast or typed literal naming a host type with a type modifier (`x::bounded(3)`,
+    /// spec/design/host-types.md §2.5): `inner`'s value coerced to `typmod` by the type's
+    /// `typmod_apply` — each element of an array when `array`. `explicit` is always true here. One
+    /// `operator_eval` per `typmod_apply` call; a NULL passes through.
+    HostTypmod {
+        inner: Box<RExpr>,
+        entry: HostEntry,
+        array: bool,
+        typmod: i32,
+        explicit: bool,
+    },
     /// A bind parameter, by 0-based index into the bound-values slice passed to `eval`. Its
     /// static type was inferred from context at resolve (spec/design/api.md §5); the value
     /// is supplied (and coerced to that type) before evaluation.

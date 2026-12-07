@@ -2498,8 +2498,8 @@ impl Engine {
                                         new_row[ap.idx] = Value::Null;
                                         continue;
                                     }
-                                    new_row[ap.idx] = ap
-                                        .check(raw, &self.input_zone())
+                                    new_row[ap.idx] = self
+                                        .metered_store(meter, |iz| ap.check(raw, iz))
                                         .map_err(|e| e.with_table(&relation))?;
                                     if let Some(p) = &ap.domain {
                                         self.apply_domain_plan(p, &new_row[ap.idx], &env, meter)?;
@@ -3228,21 +3228,24 @@ impl Engine {
                 row.push(Value::Null);
                 continue;
             }
-            let v = coerce_for_store(
-                candidate,
-                &col_types[i],
-                Typmod::of_column(col),
-                col.not_null,
-                &col.name,
-                &self.input_zone(),
-            )
-            .map_err(|e| {
-                let e = assignment_hint(e.with_table(relation));
-                match provided[i] {
-                    Some(p) => e.at_slot(p),
-                    None => e,
-                }
-            })?;
+            let v = self
+                .metered_store(meter, |iz| {
+                    coerce_for_store(
+                        candidate,
+                        &col_types[i],
+                        Typmod::of_column(col),
+                        col.not_null,
+                        &col.name,
+                        iz,
+                    )
+                })
+                .map_err(|e| {
+                    let e = assignment_hint(e.with_table(relation));
+                    match provided[i] {
+                        Some(p) => e.at_slot(p),
+                        None => e,
+                    }
+                })?;
             self.enforce_column_domain(col, &v, rng, meter)?;
             row.push(v);
         }
@@ -4819,8 +4822,8 @@ impl Engine {
                     new_row[plan.idx] = Value::Null;
                     continue;
                 }
-                new_row[plan.idx] = plan
-                    .check(raw, &self.input_zone())
+                new_row[plan.idx] = self
+                    .metered_store(&mut meter, |iz| plan.check(raw, iz))
                     .map_err(|e| e.with_table(&relation))?;
                 if let Some(p) = &plan.domain {
                     self.apply_domain_plan(p, &new_row[plan.idx], &env, &mut meter)?;

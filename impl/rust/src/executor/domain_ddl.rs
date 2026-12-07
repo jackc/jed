@@ -64,7 +64,7 @@ impl Engine {
                     .ok_or_else(|| missing(name))?,
             };
             // The declaration's typmod is the element's (array.md §13).
-            let tm = array_element_typmod(&elem, type_mod)?;
+            let (elem, tm) = decl_array_elem(elem, type_mod)?;
             return Ok((Type::Array(Box::new(elem)), tm));
         }
         if let Some(rdesc) = crate::range::range_by_name(name) {
@@ -83,6 +83,15 @@ impl Engine {
         }
         match self.read_snap().user_type(name) {
             Some(ut) => {
+                if type_mod.is_some()
+                    && let Type::Host(h) = &ut
+                    && h.entry.as_ref().is_some_and(|e| e.has_typmod())
+                {
+                    // A host type that registers a typmod takes it as a domain base
+                    // (host-types.md §2.5).
+                    let ht = host_decl_type(&ut, type_mod)?.unwrap_or(ut);
+                    return Ok((ht, Typmod::NONE));
+                }
                 if type_mod.is_some() {
                     return Err(EngineError::new(
                         SqlState::SyntaxError,

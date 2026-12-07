@@ -11,9 +11,9 @@ func ToImageForTest(db *Database, pageSize uint32, txid uint64) ([]byte, error) 
 	return db.toImage(pageSize, txid)
 }
 
-// simHostTypes registers the simulation's host types (the inet extension, the `host_inet` knob —
-// simulation-testing.md) on every simulated opening's environment. Set by sim_hosttypes_test.go in
-// jed_test, since package jed cannot import the extension.
+// simHostTypes registers the simulation's host types (the inet and layouts extensions, the
+// `host_inet` and `host_layouts` knobs — simulation-testing.md) on every simulated opening's
+// environment. Set by sim_hosttypes_test.go in jed_test, since package jed cannot import them.
 var simHostTypes func(*EnvironmentBuilder) error
 
 // SetSimHostTypesForTest installs simHostTypes.

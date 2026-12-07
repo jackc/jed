@@ -139,8 +139,9 @@ pub use extension::{HostBatchKernel, HostFunction, HostKernel, Volatility};
 // Host types, casts, operators and GiST opclasses (spec/design/host-types.md).
 pub use host_type::{
     CastContext, DeclaredType, HostGistConsistent, HostGistLeafKey, HostGistOpclass,
-    HostGistOperator, HostGistUnion, HostIntClass, HostIntInput, HostIntOutput, HostType,
-    HostTypeHandle, HostTypeInput, HostTypeKey, HostTypeOutput, HostValue,
+    HostGistOperator, HostGistUnion, HostIntClass, HostIntInput, HostIntOutput, HostIntTypmodApply,
+    HostType, HostTypeHandle, HostTypeInput, HostTypeKey, HostTypeOutput, HostTypmodApply,
+    HostTypmodIn, HostTypmodOut, HostValue,
 };
 // The integrity check (spec/design/integrity-check.md): `Database::integrity_check`'s options and report.
 pub use integrity::{
@@ -1055,6 +1056,7 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "host.key_bounds",
     "host.constant_folding",
     "host.comparison_casts",
+    "host.typmods",
     "func.local_clock",
     "grammar.datetime_typmod_zone_literal",
     // interval ± interval → interval and unary minus (interval.md §5).

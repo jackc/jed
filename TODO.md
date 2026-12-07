@@ -597,7 +597,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     the dedicated-resolver built-ins (`gcd`, `lcm`, `div`, `width_bucket`); a mixed unknown-and-typed
     host call (`set_masklen('10.0.0.0/8', 16)`); `l = ANY(ARRAY['Lab', t])` (a `label` beside a text
     element is `42804`: decision 3's literal adaptation runs before the unification).
-  - [ ] Step 5b — typmods (format bump). _(size: L)_
+  - [x] Step 5b — typmods (§13.5; format v70: descriptor flags bit 5 + an i32; all three cores;
+    the simulation's `host_layouts` knob). _(size: L)_ Follow-ons: a store re-applies a typmod the
+    value already has (a pin, one `operator_eval`); a third modifier is `42601` where PG passes it
+    to `typmod_in`; TS checks the apply form only when called (`22000`), Go and Rust at
+    registration.
   - [ ] Step 6 — lane kernels and host aggregates. _(size: XL)_
   - [ ] Step 7 — further built-in types through the registry, each benchmark-gated. _(size: XL)_
   - [ ] SIMD column kernels — per-core, any time after step 1; the route per core is an open

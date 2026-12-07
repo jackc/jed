@@ -407,14 +407,16 @@ impl Engine {
             row[i] = if matches!(v, Value::Null) {
                 Value::Null
             } else {
-                coerce_for_store(
-                    v,
-                    &col_types[i],
-                    Typmod::of_column(col),
-                    false,
-                    &col.name,
-                    &self.input_zone(),
-                )
+                self.metered_store(meter, |iz| {
+                    coerce_for_store(
+                        v,
+                        &col_types[i],
+                        Typmod::of_column(col),
+                        false,
+                        &col.name,
+                        iz,
+                    )
+                })
                 .map_err(|e| assignment_hint(e.with_table(relation)))?
             };
             // A generated column of a domain type checks its computed value (domain.md §4).
@@ -435,14 +437,16 @@ impl Engine {
                 match rx.eval(row, &env, meter)? {
                     Value::Null => true,
                     v => {
-                        coerce_for_store(
-                            v,
-                            &col_types[i],
-                            Typmod::of_column(col),
-                            false,
-                            &col.name,
-                            &self.input_zone(),
-                        )
+                        self.metered_store(meter, |iz| {
+                            coerce_for_store(
+                                v,
+                                &col_types[i],
+                                Typmod::of_column(col),
+                                false,
+                                &col.name,
+                                iz,
+                            )
+                        })
                         .map_err(|e| assignment_hint(e.with_table(relation)))?;
                         false
                     }

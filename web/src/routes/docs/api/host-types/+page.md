@@ -170,6 +170,8 @@ such as `+` or `~`, do not apply these casts.
 
 <CodeTabs topic="host-type-categories" />
 
+<span id="type-modifiers"></span>
+
 ## Type modifiers
 
 A type may take a **type modifier**, as `varchar(12)` does: `tag(12)`. It registers three functions

@@ -869,6 +869,10 @@ pub struct TypeMod {
     pub scale: Option<i64>,
     /// The interval field qualifier's code (1..=13), or 0 for none.
     pub interval_fields: u8,
+    /// A host type's typmod already read (spec/design/host-types.md §2.5): the modifier a resolved
+    /// type spells back as (a domain's base, a composite field's cast target) when `typmod_in`
+    /// cannot be run backwards. Never set by the parser.
+    pub host_typmod: Option<i32>,
 }
 
 impl TypeMod {

@@ -512,6 +512,7 @@ import {
   sigEqual,
   sigIsHost,
 } from "./host_type.ts";
+import { declArrayElem, hostDeclType, hostRefName } from "./host_typmod.ts";
 import {
   applySetopConverts,
   builtinOperatorSlots,
@@ -639,6 +640,8 @@ import {
   typeCanonicalName,
   typeHasHost,
   hostT,
+  hostTypmodOf,
+  withHostTypmod,
   typeHostEntry,
   typeIsBoolean,
   typeIsBytea,
@@ -667,6 +670,7 @@ import {
   ALL_SCALAR_TYPES,
   btreeOpclass,
   scalarIsKeyable,
+  typeCustomKeyUnavailable,
 } from "./types.ts";
 import { StmtRng } from "./seam.ts";
 import { ginJsonbIndexTerms, ginJsonbKeyTerm } from "./gin_jsonb.ts";
@@ -2752,6 +2756,14 @@ export class Engine {
     return new InputZone(this.session.timeZone);
   }
 
+  // meteredInputZone is inputZone for a store under meter m: a host typmod_apply call it makes
+  // charges m (host-types.md §2.5).
+  meteredInputZone(m: Meter): InputZone {
+    const iz = this.inputZone();
+    iz.meter = m;
+    return iz;
+  }
+
   // setMaxCost sets the execution-cost ceiling for statements run on this handle (CLAUDE.md §13;
   // spec/design/api.md §8). A positive limit bounds every subsequent statement: it aborts with 54P01
   // the instant accrued cost reaches limit (spec/design/cost.md §6). limit <= 0n (the default) is
@@ -3512,6 +3524,8 @@ export class Engine {
       snap.collationSkew(definition.collation) !== undefined
     )
       return undefined;
+    // An unavailable custom-key column's persisted values carry no keys (host-types.md §9).
+    if (definition !== undefined && typeCustomKeyUnavailable(definition.type)) return undefined;
     return snap.columnStatistics(tableName, column);
   }
 
@@ -5466,6 +5480,7 @@ export class Engine {
       case "compositeCast":
       case "domainCoerce":
       case "assignCoerce":
+      case "hostTypmod":
       case "neg":
       case "not":
       case "isNull":
@@ -8259,8 +8274,8 @@ export class Engine {
             def.typeLoc,
           );
         }
-        const etm = arrayElementTypmod(elem, def.typeMod);
-        colType = arrayT(elem);
+        const etm = declArrayElem(elem, def.typeMod);
+        colType = arrayT(etm.elem);
         decimal = etm.decimal;
         varcharLen = etm.varcharLen;
         temporal = etm.temporal;
@@ -8289,9 +8304,12 @@ export class Engine {
         varcharLen = vl;
         temporal = tm;
       } else if (ctype !== null) {
-        // A composite or enum column (composite.md §3, enum.md §1); no typmod.
-        if (def.typeMod !== null) throw userTypeTypmodErr(ctype, def.typeName);
-        colType = ctype;
+        // A composite or enum column (composite.md §3, enum.md §1); no typmod. A host type's typmod
+        // is its typmod_in's (host-types.md §2.5).
+        const ht = hostDeclType(ctype, def.typeMod);
+        if (ht !== null) colType = ht;
+        else if (def.typeMod !== null) throw userTypeTypmodErr(ctype, def.typeName);
+        else colType = ctype;
         decimal = null;
       } else {
         throw engineError("undefined_object", "type does not exist: " + def.typeName).withPosition(
@@ -9707,9 +9725,10 @@ export class Engine {
           col.decimal,
           col.varcharLen,
           col.temporal,
+          hostTypmodOf(col.type),
           col.notNull,
           col.name,
-          this.inputZone(),
+          this.meteredInputZone(meter),
         );
       } catch (e) {
         const err = assignmentHint(stampTable(e, table.name));
@@ -9957,9 +9976,10 @@ export class Engine {
             col.decimal,
             col.varcharLen,
             col.temporal,
+            hostTypmodOf(col.type),
             false,
             col.name,
-            this.inputZone(),
+            this.meteredInputZone(meter),
           );
         } catch (e) {
           throw assignmentHint(stampTable(e, relation));
@@ -9986,9 +10006,10 @@ export class Engine {
               col.decimal,
               col.varcharLen,
               col.temporal,
+              hostTypmodOf(col.type),
               false,
               col.name,
-              this.inputZone(),
+              this.meteredInputZone(meter),
             );
           } catch (e) {
             throw assignmentHint(stampTable(e, relation));
@@ -11838,9 +11859,10 @@ export class Engine {
               step.column.decimal,
               step.column.varcharLen,
               step.column.temporal,
+              hostTypmodOf(step.column.type),
               step.column.notNull,
               step.column.name,
-              this.inputZone(),
+              this.meteredInputZone(meter),
             );
             // Each existing row's new value is checked (domain.md §4).
             this.enforceColumnDomain(step.column, stored, rng, meter);
@@ -11856,9 +11878,10 @@ export class Engine {
                   step.col.decimal,
                   step.col.varcharLen,
                   step.col.temporal,
+                  hostTypmodOf(step.col.type),
                   false,
                   step.col.name,
-                  this.inputZone(),
+                  this.meteredInputZone(meter),
                 );
               } catch (e) {
                 throw assignmentHint(stampTable(e, table.name));
@@ -12255,7 +12278,7 @@ export class Engine {
     const lit = literalToValue(def.expr.literal);
     const entry = typeHostEntry(ty);
     return withAssignmentHint(() =>
-      coerceForStore(lit, hostColType(entry), null, null, null, false, name, this.inputZone()),
+      coerceForStore(lit, hostColType(entry), null, null, null, null, false, name, this.inputZone()),
     );
   }
 
@@ -12428,8 +12451,8 @@ export class Engine {
           def.typeLoc,
         );
       // The declaration's typmod is the element's (array.md §13).
-      const etm = arrayElementTypmod(elem, def.typeMod);
-      type = arrayT(elem);
+      const etm = declArrayElem(elem, def.typeMod);
+      type = arrayT(etm.elem);
       decimal = etm.decimal;
       varcharLen = etm.varcharLen;
       temporal = etm.temporal;
@@ -12454,8 +12477,10 @@ export class Engine {
         throw engineError("undefined_object", `type does not exist: ${def.typeName}`).withPosition(
           def.typeLoc,
         );
-      if (def.typeMod !== null) throw userTypeTypmodErr(user, def.typeName);
-      type = user;
+      const ht = hostDeclType(user, def.typeMod);
+      if (ht !== null) type = ht;
+      else if (def.typeMod !== null) throw userTypeTypmodErr(user, def.typeName);
+      else type = user;
     }
 
     let collation: string | null = null;
@@ -13616,8 +13641,8 @@ export class Engine {
         } else {
           throw engineError("undefined_object", "type does not exist: " + base);
         }
-        const etm = arrayElementTypmod(elem, f.typeMod);
-        fty = arrayT(elem);
+        const etm = declArrayElem(elem, f.typeMod);
+        fty = arrayT(etm.elem);
         fdecimal = etm.decimal;
         fvarchar = etm.varcharLen;
         ftemporal = etm.temporal;
@@ -13638,14 +13663,17 @@ export class Engine {
         }
         fty = rangeT(scalarT(elementScalar(rangeByName(f.typeName)!)));
       } else if (this.readSnap().userType(f.typeName) !== null) {
-        // A composite or enum field (composite.md §3, enum.md §1).
-        if (f.typeMod !== null) {
+        // A composite or enum field (composite.md §3, enum.md §1); a host field's typmod is its
+        // typmod_in's (host-types.md §2.5).
+        const ut = this.readSnap().userType(f.typeName)!;
+        const ht = hostDeclType(ut, f.typeMod);
+        if (ht !== null) fty = ht;
+        else if (f.typeMod !== null) {
           throw engineError(
             "feature_not_supported",
             "a type modifier is not supported for type " + f.typeName,
           );
-        }
-        fty = this.readSnap().userType(f.typeName)!;
+        } else fty = ut;
       } else {
         throw engineError("undefined_object", "type does not exist: " + f.typeName);
       }
@@ -13782,7 +13810,13 @@ export class Engine {
         elem = u;
       }
       // The declaration's typmod is the element's (array.md §13).
-      return { type: arrayT(elem), ...arrayElementTypmod(elem, typeMod) };
+      const etm = declArrayElem(elem, typeMod);
+      return {
+        type: arrayT(etm.elem),
+        decimal: etm.decimal,
+        varcharLen: etm.varcharLen,
+        temporal: etm.temporal,
+      };
     }
     const rd = rangeByName(name);
     if (rd !== undefined) {
@@ -13797,6 +13831,10 @@ export class Engine {
     }
     const u = this.readSnap().userType(name);
     if (u === null) throw missing(name);
+    if (typeMod !== null && u.kind === "host" && u.entry !== null && u.entry.hasTypmod()) {
+      // A host type that registers a typmod takes it as a domain base (host-types.md §2.5).
+      return { type: hostDeclType(u, typeMod)!, ...none };
+    }
     if (typeMod !== null) {
       throw engineError("syntax_error", `type modifier is not allowed for type "${name}"`);
     }
@@ -17320,6 +17358,7 @@ export class Engine {
           notNull: col.notNull,
           source,
           colType: scope.catalog.colTypeOf(col.type),
+          hostTypmod: hostTypmodOf(col.type),
         });
         continue;
       }
@@ -17910,7 +17949,7 @@ export class Engine {
             if (nullCol < 0) nullCol = ap.idx;
             newRow[ap.idx] = raw;
           } else {
-            newRow[ap.idx] = checkAssign(ap, raw, this.inputZone());
+            newRow[ap.idx] = checkAssign(ap, raw, this.meteredInputZone(meter));
           }
         } catch (e) {
           throw stampTable(e, table.name);
@@ -19227,6 +19266,7 @@ export class Engine {
             notNull: col.notNull,
             source,
             colType: scope.catalog.colTypeOf(col.type),
+            hostTypmod: hostTypmodOf(col.type),
           });
         }
         continue;
@@ -19269,6 +19309,7 @@ export class Engine {
           notNull: col.notNull,
           source: node,
           colType: scope.catalog.colTypeOf(col.type),
+          hostTypmod: hostTypmodOf(col.type),
         });
       }
     }
@@ -19491,7 +19532,7 @@ export class Engine {
             if (nullCol < 0) nullCol = p.idx;
             newRow[p.idx] = raw;
           } else {
-            newRow[p.idx] = checkAssign(p, raw, this.inputZone());
+            newRow[p.idx] = checkAssign(p, raw, this.meteredInputZone(meter));
           }
         } catch (e) {
           throw stampTable(e, table.name);
@@ -20269,6 +20310,7 @@ export class Engine {
           target: "i32", // unused (colType drives checkAssign)
           source,
           colType: scope.catalog.colTypeOf(col.type),
+          hostTypmod: hostTypmodOf(col.type),
         });
       }
     }
@@ -20483,7 +20525,7 @@ export class Engine {
             if (nullCol < 0) nullCol = a.idx;
             newRow[a.idx] = raw;
           } else {
-            newRow[a.idx] = checkAssign(a, raw, self.inputZone());
+            newRow[a.idx] = checkAssign(a, raw, self.meteredInputZone(meter));
           }
         } catch (e) {
           throw stampTable(e, relation);
@@ -33799,6 +33841,7 @@ export class Engine {
       case "compositeCast":
       case "domainCoerce":
       case "assignCoerce":
+      case "hostTypmod":
       case "neg":
       case "not":
       case "isNull":
@@ -37599,6 +37642,7 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "compositeCast":
     case "domainCoerce":
     case "assignCoerce":
+    case "hostTypmod":
     case "neg":
     case "not":
     case "isNull":
@@ -37730,6 +37774,7 @@ function estimatorExpressionChildren(expr: RExpr): RExpr[] {
     case "compositeCast":
     case "domainCoerce":
     case "assignCoerce":
+    case "hostTypmod":
     case "neg":
     case "not":
     case "isNull":
@@ -39635,6 +39680,7 @@ export function rexprAvailable(
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "hostTypmod":
     case "neg":
     case "not":
     case "isNull":
@@ -43400,6 +43446,7 @@ export function rexprReferencesOuter(e: RExpr, depth: number): boolean {
     case "compositeCast":
     case "domainCoerce":
     case "assignCoerce":
+    case "hostTypmod":
     case "neg":
     case "not":
     case "isNull":
@@ -44043,6 +44090,7 @@ function collectHostFuncNodes(e: RExpr, out: HostFuncNode[]): void {
     case "compositeCast":
     case "domainCoerce":
     case "assignCoerce":
+    case "hostTypmod":
     case "neg":
     case "not":
     case "isNull":
@@ -44321,6 +44369,7 @@ export function collectTouched(e: RExpr, depth: number, touched: boolean[]): voi
     case "compositeCast":
     case "domainCoerce":
     case "assignCoerce":
+    case "hostTypmod":
     case "neg":
     case "not":
     case "isNull":
@@ -44792,6 +44841,7 @@ export function rebasePlaceholderCols(e: RExpr, from: number, target: number): v
     case "compositeCast":
     case "domainCoerce":
     case "assignCoerce":
+    case "hostTypmod":
     case "neg":
     case "not":
     case "isNull":
@@ -45379,6 +45429,18 @@ export type RExpr =
   // is (coerceForStore — numeric(4,1) rounds, varchar(2) raises 22001). A NULL passes through. One
   // operator_eval per node.
   | { kind: "assignCoerce"; operand: RExpr; colType: ColType; typmod: Typmod; column: string }
+  // An explicit cast or typed literal naming a host type with a type modifier (`x::bounded(3)`,
+  // spec/design/host-types.md §2.5): operand's value coerced to `typmod` by `entry`'s typmod_apply —
+  // each element of an array when `array`. `explicit` is the apply's explicit flag (always true here).
+  // One operator_eval per typmod_apply call; a NULL passes through.
+  | {
+      kind: "hostTypmod";
+      operand: RExpr;
+      entry: HostTypeEntry;
+      typmod: number;
+      array: boolean;
+      explicit: boolean;
+    }
   | { kind: "neg"; result: ScalarType; operand: RExpr }
   | { kind: "not"; operand: RExpr }
   | { kind: "arith"; op: BinaryOp; result: ScalarType; lhs: RExpr; rhs: RExpr }
@@ -46536,6 +46598,8 @@ export function catalogTypeText(
   temporal: TemporalTypmod | null,
 ): string {
   if (ty.kind === "array") return catalogTypeText(ty.elem, dec, vlen, temporal) + "[]";
+  // A host use's typmod renders by typmod_out (`bounded(3)`, host-types.md §2.5).
+  if (ty.kind === "host") return hostRefName(ty);
   // `timestamp(3)`, `timestamptz(0)`, `interval day to second(3)`, `interval(2)` — the canonical
   // name with PostgreSQL's format_type modifier spelling.
   if (ty.kind === "scalar" && temporal !== null) {

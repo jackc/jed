@@ -10,7 +10,9 @@
 # i32[] columns hold empty arrays (the empty item), NULL arrays and element arrays (gin.md §2, §4).
 # GiST-indexed i32range columns are indexed whole or partially (WHERE id % 3 <> 0, gist.md §5.1), alone
 # or after an integer key column (a multi-column GiST index, gist.md §5.2). The inet extension's host
-# types store type code 25 columns, inet[] arrays and inet_ops GiST bounds (host-types.md §7.1, §8).
+# types store type code 25 columns, inet[] arrays and inet_ops GiST bounds (host-types.md §7.1, §8);
+# the layouts extension's store a custom-key icase (B-tree and unique keys) and bounded(n) / step64(n)
+# typmods in the host type descriptor (host-types.md §2.3, §2.5, §8).
 
 description = "CREATE/DROP/ALTER of tables, indexes, columns, and sequences; REINDEX; enum ADD VALUE; ALTER DOMAIN; materialized views"
 
@@ -22,6 +24,7 @@ bpchar = 1
 decimal_wide = 1
 time = 1
 host_inet = 1
+host_layouts = 1
 generated = 1
 gin = 1
 gist = 1

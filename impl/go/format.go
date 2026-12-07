@@ -5261,7 +5261,7 @@ func decodeStatisticsValue(buf []byte, pos *int, s *snapshot, tableKey string, c
 		coll = s.resolveCollation(table.Columns[column].Collation)
 	}
 	var key []byte
-	if !collationSkewed {
+	if !collationSkewed && !table.Columns[column].Type.customKeyUnavailable() {
 		key, err = encodeTypedKey(table.Columns[column].Type, value, coll)
 		if err != nil {
 			return statisticsValue{}, newError(DataCorrupted, "invalid statistics comparison value")
@@ -5269,7 +5269,9 @@ func decodeStatisticsValue(buf []byte, pos *int, s *snapshot, tableKey string, c
 	}
 	// A skewed collation's values were ordered with the file-pinned bundle. They remain
 	// byte-canonical, but current comparison keys are not valid evidence about their old order.
-	// The estimator ignores these facts and upgradeCollations clears them.
+	// The estimator ignores these facts and upgradeCollations clears them. A custom-key type without
+	// its host code (host-types.md §9) has no key at all: its values are kept unkeyed and unchecked
+	// for order, so the database still opens.
 	if len(encodeValue(colType, value))-1 > statisticsMaxValueBytes || len(key) > statisticsMaxValueBytes {
 		return statisticsValue{}, newError(DataCorrupted, "oversized persisted statistics value")
 	}
@@ -5299,6 +5301,9 @@ func decodeStatisticsEntry(buf []byte, pos *int, s *snapshot, expected map[strin
 		return newError(DataCorrupted, "statistics reference an unknown column")
 	}
 	_, _, _, _, collationSkewed := s.collationSkew(table.Columns[column].Collation)
+	// An unavailable custom-key column's values carry no key (decodeStatisticsValue): skip the
+	// key-order checks as for a skewed collation.
+	collationSkewed = collationSkewed || table.Columns[column].Type.customKeyUnavailable()
 	groupKey := fmt.Sprintf("%s\x00%d", tableKey, column)
 	switch subkind {
 	case 0:

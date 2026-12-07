@@ -1057,9 +1057,12 @@ impl<'a> Runner<'a> {
         let mut b = Environment::builder()
             .random_source(self.random.clone())
             .clock_source(Arc::new(SimClock(self.clock.clone())));
-        // Every simulated opening registers the inet extension, so a trace generated with the
-        // `host_inet` knob can use inet / cidr columns (simulation-testing.md, host-types.md §11).
+        // Every simulated opening registers the inet and layouts extensions, so a trace generated
+        // with the `host_inet` knob can use inet / cidr columns and one generated with the
+        // `host_layouts` knob icase / bounded(n) / step64(n) columns (simulation-testing.md,
+        // host-types.md §11, §11.1).
         b = crate::hostext::inet::register(b).expect("register the inet extension");
+        b = crate::hostext::layouts::register(b).expect("register the layouts extension");
         if self.encrypted {
             // Seeded so the cores' images stay byte-identical (encrypted.md §8).
             b = b.insecure_seeded_key_entropy(decide(

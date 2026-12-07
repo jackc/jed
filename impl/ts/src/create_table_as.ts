@@ -20,7 +20,7 @@ import {
 } from "./executor.ts";
 import { TYPMOD_NONE } from "./resolve.ts";
 import { rtCollatable, rtName, typeFromResolved } from "./scope.ts";
-import { type Type, typeCanonicalName, typeIsCollatable } from "./types.ts";
+import { type Type, typeCanonicalName, typeIsCollatable, withHostTypmod } from "./types.ts";
 
 // ctasColumns derives the new table's columns from the planned query (create-table-as.md §2): the
 // column list's names over the query's output names, the output types (an untyped NULL is text), the
@@ -65,7 +65,8 @@ export function ctasColumns(
     }
   });
   return types.map((rt, i) => {
-    const ty = ctasColumnType(names[i]!, rt);
+    // A host column keeps its typmod in its type (host-types.md §2.5).
+    const ty = withHostTypmod(ctasColumnType(names[i]!, rt), typmods[i]!.host);
     // A scalar's typmod, or an array's element typmod (array.md §13).
     const typmod =
       ty.kind === "scalar" || (ty.kind === "array" && ty.elem.kind === "scalar")
@@ -125,8 +126,9 @@ function ctasColumnType(name: string, rt: ResolvedType): Type {
       supported = ty.scalar !== "jsonpath";
       break;
     case "array":
-      supported =
-        ty.elem.kind === "scalar" || ty.elem.kind === "composite" || ty.elem.kind === "enum";
+      // A scalar, composite, enum or host element (as Go's ctasColumnType): never a nested array,
+      // range or record.
+      supported = ty.elem.kind !== "array" && ty.elem.kind !== "range" && ty.elem.kind !== "record";
       break;
     case "record":
       // Unreachable: rejectPseudoType rejects a record (and a record[]) first.

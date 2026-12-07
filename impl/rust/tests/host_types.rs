@@ -906,3 +906,173 @@ fn host_type_category() {
         assert_eq!(got, want, "{sql}");
     }
 }
+
+/// `lim` is a toy varbytes type taking varchar(n)'s typmod (host-types.md §2.5): one modifier n in
+/// 1 … 100, a value of more than n bytes cut to n by an explicit cast and refused (22001) by a store.
+/// typmod_in returns -1 for 99, to reach the engine's negative-typmod error.
+fn lim_type(with_typmod: bool) -> HostType {
+    let ty = HostType::new(
+        "lim",
+        "test/lim",
+        |s: &str| Ok(s.as_bytes().to_vec()),
+        |b: &[u8]| String::from_utf8_lossy(b).into_owned(),
+    );
+    if !with_typmod {
+        return ty;
+    }
+    ty.with_typmod(
+        |mods: &[i64]| match mods {
+            [99] => Ok(-1),
+            [m] if (1..=100).contains(m) => Ok(*m as i32),
+            _ => Err(EngineError::new(SqlState::InvalidParameterValue, "bad lim")),
+        },
+        |tm: i32| format!("({tm})"),
+        |body: &[u8], tm: i32, explicit: bool| {
+            let n = tm as usize;
+            if body.len() <= n {
+                return Ok(body.to_vec());
+            }
+            if !explicit {
+                return Err(EngineError::new(
+                    SqlState::StringDataRightTruncation,
+                    "too long for lim",
+                ));
+            }
+            Ok(body[..n].to_vec())
+        },
+    )
+}
+
+/// What the corpus cannot reach of a host typmod (host-types.md §2.5, §8, §9): the registration
+/// errors, typmod_in's error mapping, the descriptor's typmod surviving a reopen, and a use recorded
+/// with a typmod reopened under a registration without one. Mirrors Go's TestHostTypeTypmod (Rust's
+/// typmod_in errors are always jed errors, so Go's plain-error case has no counterpart).
+#[test]
+fn host_type_typmod() {
+    let input = |s: &str| -> jed::Result<Vec<u8>> { Ok(s.as_bytes().to_vec()) };
+    let output = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let int_input = |s: &str| -> jed::Result<i64> {
+        s.parse::<i64>()
+            .map_err(|_| EngineError::new(SqlState::InvalidTextRepresentation, "bad"))
+    };
+    let int_output = |v: i64| v.to_string();
+    let tm_in = |_: &[i64]| -> jed::Result<i32> { Ok(1) };
+    let tm_out = |_: i32| "(1)".to_string();
+    let apply = |b: &[u8], _: i32, _: bool| -> jed::Result<Vec<u8>> { Ok(b.to_vec()) };
+    let int_apply = |v: i64, _: i32, _: bool| -> jed::Result<i64> { Ok(v) };
+    for (ty, want) in [
+        (
+            HostType::new_int("m", "test/m", HostIntClass::Int32, int_input, int_output)
+                .with_typmod(tm_in, tm_out, apply),
+            "with_int_typmod",
+        ),
+        (
+            HostType::new("m", "test/m", input, output).with_int_typmod(tm_in, tm_out, int_apply),
+            "with_typmod",
+        ),
+        (
+            HostType::new_bytes("m", "test/m", 4, input, output)
+                .with_int_typmod(tm_in, tm_out, int_apply),
+            "with_typmod",
+        ),
+    ] {
+        match Environment::builder().register_type(ty) {
+            Err(e) => assert!(
+                e.code() == "22023" && e.message.contains(want),
+                "got {} {}, want 22023 {want:?}",
+                e.code(),
+                e.message
+            ),
+            Ok(_) => panic!("registered, want 22023 {want:?}"),
+        }
+    }
+    // Both apply forms register on their own class.
+    for ty in [
+        HostType::new_int("m", "test/m", HostIntClass::Int16, int_input, int_output)
+            .with_int_typmod(tm_in, tm_out, int_apply),
+        HostType::new_bytes("m", "test/m", 4, input, output).with_typmod(tm_in, tm_out, apply),
+    ] {
+        if let Err(e) = Environment::builder().register_type(ty) {
+            panic!("register: {}", e.message);
+        }
+    }
+
+    let path = tmp("typmod.jed");
+    let env = |with: bool| -> Environment {
+        Environment::builder()
+            .register_type(lim_type(with))
+            .unwrap()
+            .build()
+    };
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                environment: env(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // typmod_in's errors: its own as is, a negative typmod 22023.
+    for (sql, want) in [
+        ("SELECT 'x'::lim(101)", "ERROR 22023: bad lim"),
+        ("SELECT 'x'::lim(0)", "ERROR 22023: bad lim"),
+        (
+            "CREATE TABLE z (v lim(99))",
+            "ERROR 22023: typmod_in for type lim returned a negative typmod",
+        ),
+    ] {
+        assert_eq!(run(&db, sql), want, "{sql}");
+    }
+    for sql in [
+        "CREATE TYPE pr AS (x lim(2))",
+        "CREATE DOMAIN dl AS lim(2)",
+        "CREATE TABLE t (id i32 PRIMARY KEY, v lim(3), vs lim(2)[], p pr, d dl, w lim)",
+        "INSERT INTO t VALUES (1, 'abc', '{ab}', ROW('xy'), 'de', 'unbounded')",
+    ] {
+        assert_eq!(run(&db, sql), "", "{sql}");
+    }
+    db.close().unwrap();
+
+    // The same registration reads every typmod back from the descriptors and still applies it.
+    let db = open(&path, env(true));
+    assert_eq!(
+        run(
+            &db,
+            "SELECT name, type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"
+        ),
+        "id|i32; v|lim(3); vs|lim(2)[]; p|pr; d|dl; w|lim"
+    );
+    assert_eq!(
+        run(&db, "SELECT name, type FROM jed_type_fields"),
+        "x|lim(2)"
+    );
+    for sql in [
+        "INSERT INTO t (id, v) VALUES (2, 'abcd')",
+        "INSERT INTO t (id, vs) VALUES (2, '{abc}')",
+        "INSERT INTO t (id, p) VALUES (2, ROW('abc'))",
+        "INSERT INTO t (id, d) VALUES (2, 'abc')",
+    ] {
+        assert_eq!(exec_state(&db, sql, &[]), "22001", "{sql}");
+    }
+    db.close().unwrap();
+
+    // A registration without the typmod: the uses recorded with one are unavailable (XX002); the
+    // column of the same type without one stays readable.
+    let db = open(&path, env(false));
+    for sql in ["SELECT v FROM t", "SELECT vs FROM t", "SELECT * FROM t"] {
+        let got = run(&db, sql);
+        assert!(
+            got.starts_with("ERROR XX002: ")
+                && got.contains(
+                    r#"type "lim" is not available: the database was written with a type modifier, but the registered type takes none"#
+                ),
+            "{sql}: got {got}"
+        );
+    }
+    assert_eq!(run(&db, "SELECT id, w FROM t"), "1|unbounded");
+    db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
+}
