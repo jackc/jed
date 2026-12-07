@@ -2556,6 +2556,17 @@ whose 2000-iteration runs were bimodal (+39% pinned). At 300 000 iterations, alt
 it is +2% (843–855 ns → 860–869 ns), and a `perf` profile before and after shows the same functions
 and no 7c code; recorded as small and incidental.
 
+### `boolean` preloaded and the `bool` class for host types (layout-classes.md §13.7, 7d)
+
+7d bumps the format to v71, so base (`dfe8a339f`, 7c) ran on the v70 datasets and after
+(`3cfea3672`) on the same corpus regenerated at v71 by `bench-setup`. 61 lanes, two alternating
+runs; every checksum agrees. Geomean of the per-lane minimum: Go +1.99%, Rust −0.18%, TS −0.25%.
+Go's unpinned lanes swung ±50% both ways. The eight Go lanes over 10% (two of them ~1 µs lanes that
+were bimodal in 7c too) were re-run three times alternating, pinned to one core: all within ±2.5%
+(`bytea_order_by_limit` +2.1%, `regex_group_predicate` +1.8%, the rest within ±0.5%,
+`host_function_value_batch` −2.5%). `boolean` is type-level only; the per-value changes are on the
+host path.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)

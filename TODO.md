@@ -625,8 +625,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       the profile.
     - [x] 7c the temporal types (`date`, `time`, `timestamp`, `timestamptz`; §13.7; type-level only,
       no observable change; all three cores).
-    - [ ] `bool` (then its bit region, §14 item 9, a format bump);
-      floats; `text`/`varchar`/`bpchar`; `decimal` (with the class chosen by typmod, §14 item 11)
+    - [x] 7d `boolean` preloaded and the `bool` class for host types (format v71; all three cores).
+      Follow-on: a `bool`-class host value in `WHERE`/`CHECK`/… is `42804` even with a registered
+      assignment or implicit cast to `boolean` (PostgreSQL's `coerce_to_boolean` takes one); a host
+      GiST opclass on an integer or `bool` class is `0A000`.
+    - [ ] 7e one bit per `bool` value: region kind 7 (§14 item 9; format v72).
+    - [ ] floats; `text`/`varchar`/`bpchar`; `decimal` (with the class chosen by typmod, §14 item 11)
       and `interval`; `json` and `jsonb`.
   - [ ] Step 8 — names are type identity: a per-file type directory replaces the stable scalar
     type codes and the per-use code-25 descriptor (§14 item 13; a format bump), and host types are
