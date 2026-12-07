@@ -2454,6 +2454,17 @@ alternating: TS `text_group_by` −3.6%, `text_distinct` −1.8%, Go within ±2%
 outliers move in both directions by 20–50% from one run to the next, so they are noise. No lane
 showed a regression that held across runs.
 
+### Categories, unification and coercion (layout-classes.md §13.4)
+
+Step 5a adds a set-operation conversion check at execution, a two-pass `VALUES`, and a probe of a
+built-in call's arguments that runs only when the environment registers an implicit cast from a
+host type to a built-in type. The same 51 lanes ran twice, alternating base (`cb14bf128`, step 4)
+and after (`0685e764a`), over the same v69 datasets; every checksum agrees. Geomean of the per-lane
+minimum: Go +1.02%, Rust −0.04%, TS +0.00%. The four lanes slower in both rounds (TS
+`setop_pushdown_pk` +16%, `order_by_pk_limit` +8%; Go `decimal_group_by_high_card` +32%,
+`window_pushdown_pk_residual` +6%) were re-run three times alternating, Go pinned to one core: each
+was within ±0.5%.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
