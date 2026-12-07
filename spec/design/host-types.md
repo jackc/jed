@@ -166,7 +166,7 @@ The other classes need the custom equality, order and key of
 
 Every environment starts with jed's **preloaded types**, entered by the engine through this
 section's path before any host registration ([layout-classes.md §13.2](layout-classes.md)). Today
-there are ten, entered in this order: **`uuid`**, class `bytes(16)`, whose input and output are
+there are twelve, entered in this order: **`uuid`**, class `bytes(16)`, whose input and output are
 `uuid_in` and `uuid_out` ([types.md §14](types.md)); **`bytea`**, class `varbytes`, whose input
 and output are `byteain` and `byteaout` ([types.md §13](types.md),
 [layout-classes.md §13.7](layout-classes.md)); the integers **`i16`**, **`i32`** and **`i64`**,
@@ -175,20 +175,24 @@ classes `int16`, `int32` and `int64`, whose input and output are `int2in`/`int4i
 the temporal types **`date`**, class `int32`, and **`time`**, **`timestamp`** and
 **`timestamptz`**, class `int64`, whose input and output are the existing literal parsing and
 canonical rendering ([date.md](date.md) §2–§3, [time.md](time.md) §2–§3,
-[timestamp.md](timestamp.md) §3–§4; 7c of layout-classes.md §13.7); and **`boolean`**, class
+[timestamp.md](timestamp.md) §3–§4; 7c of layout-classes.md §13.7); **`boolean`**, class
 `bool`, whose input and output are `boolin` (the literal forms, [grammar.md §36](grammar.md)) and
-`boolout` (`t`, `f`; 7d of layout-classes.md §13.7). A preloaded type is a jed
+`boolout` (`t`, `f`; 7d of layout-classes.md §13.7); and the floats **`f32`**, class `float32`,
+and **`f64`**, class `float64`, whose input and output are `float4in`/`float8in` (the literal
+spellings, [float.md](float.md) §4) and `float4out`/`float8out` (the shortest round trip,
+[float.md](float.md) §9; 7f of layout-classes.md §13.7). A preloaded type is a jed
 type, not host code: it is held to the corpus, pure and metered, and it differs from a
 host-registered type in exactly these ways:
 
 - **Its name is a built-in name**, its aliases included (`int`, `integer`, `bigint`, `smallint`,
   `int2`, `int4`, `int8`, `time without time zone`, `timestamp without time zone`, `timestamp with
-  time zone`, `bool`). Registering a host type of that name is `42710`, a host cast between it and another
-  built-in type is `0A000`, and `CREATE TYPE`, `DROP TYPE` and `ALTER TYPE` of it answer as for any
-  built-in type (§2's host-type answers do not apply).
+  time zone`, `bool`, `real`, `float4`, `double precision`, `float`, `float8`). Registering a host
+  type of that name is `42710`, a host cast between it and another built-in type is `0A000`, and
+  `CREATE TYPE`, `DROP TYPE` and `ALTER TYPE` of it answer as for any built-in type (§2's host-type
+  answers do not apply).
 - **It is persisted by its stable type code** (`uuid` = `8`, `bytea` = `7`, `i16` = `1`, `i32` =
   `2`, `i64` = `3`, `date` = `16`, `time` = `24`, `timestamp` = `9`, `timestamptz` = `10`,
-  `boolean` = `5`), with its
+  `boolean` = `5`, `f32` = `13`, `f64` = `12`), with its
   typmod slot where it has one (`time(p)`, `timestamp(p)`, `timestamptz(p)`, [format.md](../fileformat/format.md)) and no code-25
   descriptor (§8); the code implies the class and width, so no file changes.
 - **It is always available**: it is admitted on an attached database's table, and §9 never applies.
@@ -201,20 +205,26 @@ host-registered type in exactly these ways:
   clock-relative literals and functions, time-zone rules ([timezones.md](timezones.md), including
   `timestamptz`'s session-zone rendering), casts and range types; and `boolean` keeps three-valued
   logic, the connectives, every cast it takes and every catalog row over it, and is the type every
-  place that needs a boolean holds by role.
+  place that needs a boolean holds by role; and the floats keep their correctly-rounded arithmetic,
+  strict casts, promotion tower with the integers and `decimal`, scan-order `SUM`/`AVG` fold,
+  function sets and renderings ([float.md](float.md)), and their classes give what they gave:
+  PostgreSQL's total order, `-0 = +0`, one NaN and the canonicalized key.
 - **The host API keeps its native forms** (Go `ValUUID`, `UUIDValue` and `uuid.UUID`, `ValBytea`,
   `ByteaValue` and `[]byte`, `ValInt` and `IntValue`, `ValDate`, `ValTime`, `ValTimestamp`,
-  `ValTimestamptz` and their constructors, and `ValBool` and `BoolValue`; Rust's and TypeScript's
-  `uuid`, `bytea`, integer, temporal and boolean value forms): the API layer maps them to and from
-  the type, and a preloaded value is never reported as a host value (`HostTypeName` is empty for
-  it). An integer's, a temporal type's or a boolean's value is never a host value inside the engine
-  either: it keeps its inline form, and only
-  the type-level machinery (the catalog binding, the registry's names) is the host path. Such a
-  type's identity is its own, never its class's: `date` is not `i32`, and `time`, `timestamp`,
-  `timestamptz` and `i64` are four types of class `int64`.
+  `ValTimestamptz` and their constructors, `ValBool` and `BoolValue`, and `ValFloat32`,
+  `ValFloat64`, `Float32Value` and `Float64Value`; Rust's and TypeScript's `uuid`, `bytea`,
+  integer, temporal, boolean and float value forms): the API layer maps them to and from the type,
+  and a preloaded value is never reported as a host value (`HostTypeName` is empty for it). An
+  integer's, a temporal type's, a boolean's or a float's value is never a host value inside the
+  engine either: it keeps its inline form, and only the type-level machinery (the catalog binding,
+  the registry's names) is the host path. Such a type's identity is its own, never its class's:
+  `date` is not `i32`, `time`, `timestamp`, `timestamptz` and `i64` are four types of class
+  `int64`, and `f32` is not `f64`.
 - **It is not a host type of its class.** A host type of the same class compared with it, stored
   into its column or referencing it is `42804` unless a registered cast reconciles them (§3, §5.2);
-  a host integer-class type takes no part in the integers' promotion or literal rules.
+  a host integer-class type takes no part in the integers' promotion or literal rules. The float
+  classes are not yet open to host types (§2.1), so a host type compared with or stored into a
+  float is `42804`.
 
 ### 2.3 Equality, order and key
 

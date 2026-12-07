@@ -140,6 +140,14 @@ output. Its names (`bool` included), stable type code `5`, three-valued logic an
 needs a boolean holds; its values keep their inline form. A host type of class `bool`
 ([host-types.md §2.1](host-types.md)) has its bytes but is not `boolean`.
 
+**The floats are preloaded types** too ([layout-classes.md §13.7](layout-classes.md) 7f): `f32` of
+layout class `float32` and `f64` of class `float64`, with the literal spellings of
+[float.md](float.md) §4 (`float4in`/`float8in`) and the shortest round trip of §9
+(`float4out`/`float8out`) as their input and output. `f32` is never `f64`. Their names (`real`,
+`float4`, `double precision`, `float` and `float8` included), stable type codes (`13`, `12`),
+arithmetic, casts and promotion ([float.md](float.md)) and catalog rows are their own and do not
+change; their values keep their inline forms. No host type claims a float class yet.
+
 ## 3. Integer overflow: trap, never wrap
 
 When an operation would produce a value outside a type's range, the engine **traps** —

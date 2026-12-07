@@ -2135,6 +2135,200 @@ func TestBooleanIsAPreloadedType(t *testing.T) {
 	}
 }
 
+func TestFloatsArePreloadedTypes(t *testing.T) {
+	t.Parallel()
+	// f32 and f64 are the preloaded types of classes float32 and float64 (layout-classes.md §13.7
+	// 7f): their names (aliases included) are built-in names, their values stay inline and are never
+	// host values, a host function over one resolves and receives the inline value, and each type's
+	// identity is its own (f32 is never f64, and neither is an integer).
+	for _, p := range []struct {
+		e         *hostTypeEntry
+		st        scalarType
+		code      byte
+		class     layoutClass
+		ref       *hostTypeRef
+		id        int64
+		preferred bool
+		aliases   []string
+		kind      ValueKind
+		bits      int
+	}{
+		{f32HostType, scalarFloat32, 13, layoutFloat32, f32HostRef, f32HostID, false, []string{"real", "float4"}, ValFloat32, 32},
+		{f64HostType, scalarFloat64, 12, layoutFloat64, f64HostRef, f64HostID, true, []string{"double precision", "float", "float8"}, ValFloat64, 64},
+	} {
+		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.typeCode != p.code || p.e.class() != p.class ||
+			p.e.typeCode != typeCodeForScalar(p.st) || preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
+			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() {
+			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
+		}
+		// The float classes stay closed to host types (7f item 4).
+		if layoutClasses[p.class].host || hostClassCodeOK[p.e.classCode] {
+			t.Fatalf("%s: class %v is open to host types", p.e.name, p.class)
+		}
+		for _, alias := range p.aliases {
+			if st, ok := scalarTypeFromName(alias); !ok || st != p.st {
+				t.Fatalf("%s: alias %q names %v", p.e.name, alias, st)
+			}
+		}
+		if c, pref := p.e.categoryPair(); c != 'N' || pref != p.preferred {
+			t.Fatalf("%s: category %c %v, want N %v", p.e.name, c, pref, p.preferred)
+		}
+		// The catalog binding names the entry; the scalar accessors read the entry's own scalar.
+		dt := scalarT(p.st)
+		if dt.Host != p.ref || dt.hostPath() || dt.IsHost() || !dt.isScalar() || !dt.IsFloat() || dt.IsInteger() ||
+			dt.ScalarTy() != p.st || dt.CanonicalName() != p.st.CanonicalName() {
+			t.Fatalf("%s: dataType %+v", p.e.name, dt)
+		}
+		if s, ok := dt.AsScalar(); !ok || s != p.st {
+			t.Fatalf("%s: AsScalar = %v, %v", p.e.name, s, ok)
+		}
+		if s, ok := dt.keyScalar(); !ok || s != p.st {
+			t.Fatalf("%s: keyScalar = %v, %v", p.e.name, s, ok)
+		}
+		if ct := hostColType(p.e); hostT(p.e) != dt || ct.Host != nil || ct.Scalar != p.st || !reflect.DeepEqual(ct, scalarColType(p.st)) {
+			t.Fatalf("%s: hostT / hostColType are not the scalar's", p.e.name)
+		}
+		if sig := scalarSig(p.st); sig.host != nil || sig.scalar != p.st || hostSig(p.e) != sig {
+			t.Fatalf("%s: signature %+v", p.e.name, sig)
+		}
+		// The input is float4in/float8in (22P02, 22003), the output the shortest round trip; the
+		// value is the type's own inline form.
+		for text, want := range map[string]string{" 1.5 ": "1.5", "0.1": "0.1", "-Infinity": "-Infinity", "nan": "NaN", "-0": "-0"} {
+			v, err := parseHost(p.e, text)
+			if err != nil || v.kind != p.kind || v.String() != want || p.e.floatOutput(v.asF64()) != want {
+				t.Fatalf("%s input %q: %v, %v", p.e.name, text, v, err)
+			}
+		}
+		if _, err := parseHost(p.e, "x"); err == nil || err.(*EngineError).Code() != "22P02" ||
+			err.(*EngineError).Message != `invalid input syntax for type `+p.e.name+`: "x"` {
+			t.Fatalf("%s input x: %v, want 22P02", p.e.name, err)
+		}
+		if _, err := parseHost(p.e, "1e400"); err == nil || err.(*EngineError).Code() != "22003" {
+			t.Fatalf("%s input 1e400: %v, want 22003", p.e.name, err)
+		}
+		if got, want := p.e.floatOutput(float64(float32(0.1))), map[int]string{32: "0.1", 64: "0.10000000149011612"}[p.bits]; got != want {
+			t.Fatalf("%s output = %q, want %q", p.e.name, got, want)
+		}
+	}
+	if _, err := parseHost(f32HostType, "1e40"); err == nil || err.(*EngineError).Code() != "22003" {
+		t.Fatalf("f32 input 1e40: %v, want 22003", err)
+	}
+	// f32 is never f64, nor either an integer of its width.
+	if scalarT(scalarFloat32) == scalarT(scalarFloat64) || scalarSig(scalarFloat32) == scalarSig(scalarFloat64) ||
+		f32HostType.class() == i32HostType.class() || f64HostType.class() == i64HostType.class() {
+		t.Fatal("f32 and f64 share an identity")
+	}
+	in := func(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
+	out := func(v int64) string { return strconv.FormatInt(v, 10) }
+	b := NewEnvironmentBuilder()
+	for _, name := range []string{"f32", "f64", "real", "float4", "float", "float8", "double precision"} {
+		err := b.RegisterType(NewHostIntType(name, "test/t", HostInt64, in, out))
+		if name == strings.Fields(name)[0] {
+			if err == nil || err.(*EngineError).Code() != "42710" {
+				t.Fatalf("RegisterType(%s) = %v, want 42710", name, err)
+			}
+		} else if err == nil {
+			// A multi-word alias is not a host type name at all (42602 before the built-in check).
+			t.Fatalf("RegisterType(%q) succeeded", name)
+		}
+		if _, ok := scalarTypeFromName(name); !ok || !builtinTypeName(name) {
+			t.Fatalf("%q is not a built-in name", name)
+		}
+	}
+	if err := b.RegisterType(NewHostIntType("n64", "test/n64", HostInt64, in, out)); err != nil {
+		t.Fatal(err)
+	}
+	var saw64, saw32 ValueKind
+	for _, f := range []*HostFunction{
+		NewHostFunction("f64_twice", []string{"double precision"}, "f64", func(args []Value) (Value, error) {
+			saw64 = args[0].Kind()
+			return Float64Value(2 * args[0].f64()), nil
+		}),
+		NewHostFunction("f32_half", []string{"real"}, "f32", func(args []Value) (Value, error) {
+			saw32 = args[0].Kind()
+			return Float32Value(args[0].f32() / 2), nil
+		}),
+		NewHostFunction("f32_to_f64", []string{"f32"}, "f64", func(args []Value) (Value, error) {
+			return Float64Value(float64(args[0].f32())), nil
+		}),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A cast between two floats is between two built-in types.
+	if err := b.RegisterCast("f32", "f64", "f32_to_f64", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
+		t.Fatalf("RegisterCast(f32, f64) = %v, want 0A000", err)
+	}
+	env := b.Build()
+	path := filepath.Join(t.TempDir(), "float_preloaded.jed")
+	createGeoFile(t, path, env,
+		"CREATE TABLE t (id i32 PRIMARY KEY, r real, d double precision, fa f32[], n n64)",
+		"INSERT INTO t VALUES (1, 1.5, 21, '{0.1,NaN}', '7')")
+	db := openGeoFile(t, path, env)
+	defer db.Close()
+	s := mustSession(db, SessionOptions{})
+	for _, q := range []string{"SELECT f64_twice(21)", "SELECT f64_twice(d) FROM t", "SELECT f64_twice(21::f64)"} {
+		if v := oneVal(t, s, q); v.Kind() != ValFloat64 || v.HostTypeName() != "" || v.HostBody() != nil || v.String() != "42" || saw64 != ValFloat64 {
+			t.Fatalf("%s = %v (%v, %q), want the f64 42", q, v, v.Kind(), v.HostTypeName())
+		}
+	}
+	if v := oneVal(t, s, "SELECT f32_half(r) FROM t"); v.Kind() != ValFloat32 || v.HostTypeName() != "" || v.String() != "0.75" || saw32 != ValFloat32 {
+		t.Fatalf("f32_half(r) = %v (%v, %q), want the f32 0.75", v, v.Kind(), v.HostTypeName())
+	}
+	if v := oneVal(t, s, "SELECT r FROM t"); v.Kind() != ValFloat32 || v.HostTypeName() != "" {
+		t.Fatalf("SELECT r = %v (%v, %q), want an inline f32", v, v.Kind(), v.HostTypeName())
+	}
+	if _, ok := oneVal(t, s, "SELECT d FROM t").HostInt(); ok {
+		t.Fatal("an f64 value answers HostInt")
+	}
+	// A host type compared with or stored into a float is 42804 (layout-classes.md §13.7 7f item 4).
+	for _, q := range []string{"SELECT n = d FROM t", "SELECT d = n FROM t", "SELECT n = r FROM t", "UPDATE t SET d = n", "UPDATE t SET n = d"} {
+		wantErr(t, s, q, "42804")
+	}
+	// The float(p) precision typmod stays unaccepted (float.md §2).
+	wantErr(t, s, "SELECT 1::float(53)", "0A000")
+	// The column types after the reopen: each is bound to its own preloaded entry (f32 is never
+	// f64, nor i32).
+	tab, _ := db.table("t")
+	for i, want := range []dataType{scalarT(scalarFloat32), scalarT(scalarFloat64)} {
+		if ty := tab.Columns[i+1].Type; ty != want || ty.Host.entry != preloadedOfScalar(want.Scalar) || ty.hostPath() || !ty.IsFloat() {
+			t.Fatalf("column %d type %+v, want %+v", i+1, ty, want)
+		}
+	}
+	if ty := tab.Columns[1].Type; ty.Host.entry == f64HostType || ty.Host.entry == i32HostType || ty.ScalarTy() != scalarFloat32 {
+		t.Fatalf("column r type %+v, want f32", ty)
+	}
+	if c := tab.Columns[3]; c.Type.Array == nil || *c.Type.Array != scalarT(scalarFloat32) {
+		t.Fatalf("column fa type %+v, want f32[]", c.Type)
+	}
+	rows := hostRows(t, s, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal")
+	var types []string
+	for _, r := range rows {
+		types = append(types, r[0].String())
+	}
+	if got := strings.Join(types, " "); got != "i32 f32 f64 f32[] n64" {
+		t.Fatalf("jed_columns types = %q", got)
+	}
+	// DDL over the names answers as over any built-in type name (here bool).
+	for _, ddl := range []string{"DROP TYPE %s", "ALTER TYPE %s ADD VALUE 'x'", "ALTER TYPE %s RENAME TO z", "CREATE TYPE %s AS ENUM ('a')"} {
+		_, errB := queryOutcome(s, fmt.Sprintf(ddl, "bool"), nil)
+		for _, name := range []string{"f32", "f64", "real", "float8"} {
+			_, errI := queryOutcome(s, fmt.Sprintf(ddl, name), nil)
+			cb, ci := "", ""
+			if errB != nil {
+				cb = errB.(*EngineError).Code()
+			}
+			if errI != nil {
+				ci = errI.(*EngineError).Code()
+			}
+			if cb != ci {
+				t.Fatalf("%q: %s answers %q, bool answers %q", ddl, name, ci, cb)
+			}
+		}
+	}
+}
+
 func TestByteaIsAPreloadedType(t *testing.T) {
 	t.Parallel()
 	// bytea is the preloaded type of class varbytes (layout-classes.md §13.7): its name is a

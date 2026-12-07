@@ -291,7 +291,12 @@ type hostTypeEntry struct {
 	intOutput  HostIntOutput
 	boolInput  HostBoolInput
 	boolOutput HostBoolOutput
-	gist       *hostGistEntry
+	// floatInput and floatOutput are a preloaded float's input and output (layout-classes.md
+	// §13.7 7f): no host type claims a float class, so they have no API type. An f32's value is
+	// carried as the f64 of its binary32 value.
+	floatInput  func(text string) (float64, error)
+	floatOutput func(v float64) string
+	gist        *hostGistEntry
 	// unavailable is the reason the type cannot be used ("" for a registered type).
 	unavailable string
 	// nameOnly marks the shared entry of a value built by name alone (HostValue), not yet bound.
@@ -307,8 +312,8 @@ type hostTypeEntry struct {
 	// and its stable type code name); scalarNone otherwise.
 	scalar scalarType
 	// inline marks a preloaded type whose values keep their built-in inline form (the integers, the
-	// temporal types and boolean, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4): a value
-	// is never a host value, and the type's catalog binding carries its own scalar, which every
+	// temporal types, boolean and the floats, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4,
+	// 7f item 3): a value is never a host value, and the type's catalog binding carries its own scalar, which every
 	// scalar accessor reads (dataType.isScalar).
 	inline bool
 	// outputString is a preloaded bytes-class type's output over the body as held, so rendering
@@ -441,9 +446,31 @@ func newPreloadedBoolType() *hostTypeEntry {
 	return e
 }
 
+// f32HostType and f64HostType are the preloaded floats (layout-classes.md §13.7 7f): classes
+// float32 and float64 from their scalars.toml rows (category N, f64 preferred), float4in/float8in
+// (parseFloatLiteral: float.md §4's spellings, with its 22P02 and 22003 texts) and
+// float4out/float8out (renderFloatPG: the shortest round trip, float.md §9) as their input and
+// output. Interned eleventh and twelfth. Like the integers' their values stay inline (ValFloat32,
+// ValFloat64), so the entries are type-level only: no engine path calls this input or output, and
+// the arithmetic, casts, promotion, aggregates, functions and renderings stay intrinsic (7f item 2).
+var (
+	f32HostType = newPreloadedFloatType(scalarFloat32, 13, 32)
+	f64HostType = newPreloadedFloatType(scalarFloat64, 12, 64)
+)
+
+// newPreloadedFloatType builds and interns a preloaded float (layout-classes.md §13.7 7f).
+func newPreloadedFloatType(st scalarType, typeCode byte, bits int) *hostTypeEntry {
+	e := preloadedEntry(st, typeCode, "float")
+	e.floatInput = func(text string) (float64, error) { return parseFloatLiteral(text, st) }
+	e.floatOutput = func(v float64) string { return renderFloatPG(v, bits) }
+	e.inline = true
+	e.internID()
+	return e
+}
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar st names (uuidHostType for
-// scalarUuid, byteaHostType for scalarBytea, the integers', the temporal types' and boolean's for
-// theirs), or nil.
+// scalarUuid, byteaHostType for scalarBytea, the integers', the temporal types', boolean's and the
+// floats' for theirs), or nil.
 func preloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
 	case scalarBool:
@@ -466,13 +493,17 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 		return timestampHostType
 	case scalarTimestamptz:
 		return timestamptzHostType
+	case scalarFloat32:
+		return f32HostType
+	case scalarFloat64:
+		return f64HostType
 	}
 	return nil
 }
 
 // bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
 // (uuid, bytea), or nil: the scalar its family names runs on the host path. An inline preloaded
-// type (an integer, a temporal type, boolean) keeps its scalar on every value path.
+// type (an integer, a temporal type, boolean, a float) keeps its scalar on every value path.
 func bodyPreloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
 	case scalarUuid:
@@ -484,7 +515,7 @@ func bodyPreloadedOfScalar(st scalarType) *hostTypeEntry {
 }
 
 // preloadedNamed is the body-held preloaded type named name (the canonical name; neither has an
-// alias), or nil. The integers, the temporal types and boolean are named through
+// alias), or nil. The integers, the temporal types, boolean and the floats are named through
 // scalarTypeFromName (their aliases included) and answer as the built-in scalar there.
 func preloadedNamed(name string) *hostTypeEntry {
 	switch name {
@@ -515,9 +546,9 @@ var uuidHostRef = &hostTypeRef{Name: "uuid", ClassCode: uuidHostType.classCode, 
 var uuidRT = resolvedType{kind: rtHost, host: uuidHostType}
 
 // The preloaded types' interned ids, in their order of entry (host-types.md §2.2); a
-// host-registered (or placeholder) type's id is above boolHostID. A ValHost value carries an id up
+// host-registered (or placeholder) type's id is above f64HostID. A ValHost value carries an id up
 // to lastBodyPreloadedID only for a preloaded type held as a body (uuid, bytea): an integer's, a
-// temporal type's or a boolean's value is inline, so no value carries i16HostID…boolHostID.
+// temporal type's, a boolean's or a float's value is inline, so no value carries i16HostID…f64HostID.
 const (
 	byteaHostID         = 2
 	lastBodyPreloadedID = byteaHostID
@@ -529,6 +560,8 @@ const (
 	timestampHostID     = 8
 	timestamptzHostID   = 9
 	boolHostID          = 10
+	f32HostID           = 11
+	f64HostID           = 12
 )
 
 // byteaHostRef is the one persisted reference of a bytea column, field or element type.
@@ -596,6 +629,8 @@ func init() {
 		{timestampHostType, timestampHostID},
 		{timestamptzHostType, timestamptzHostID},
 		{boolHostType, boolHostID},
+		{f32HostType, f32HostID},
+		{f64HostType, f64HostID},
 	} {
 		if p.e.internID() != p.id {
 			panic("BUG: the preloaded type " + p.e.name + " is not interned in its place")
@@ -603,10 +638,10 @@ func init() {
 	}
 }
 
-// The inline preloaded types' persisted references: an integer, temporal or boolean column, field
-// or element type is bound to its entry, its scalar carried beside it (dataType.Scalar), so every
-// scalar accessor reads the entry's own type, never its class's carrier (date is never i32; time,
-// timestamp and timestamptz are never i64).
+// The inline preloaded types' persisted references: an integer, temporal, boolean or float column,
+// field or element type is bound to its entry, its scalar carried beside it (dataType.Scalar), so
+// every scalar accessor reads the entry's own type, never its class's carrier (date is never i32;
+// time, timestamp and timestamptz are never i64; f32 is never f64).
 var (
 	i16HostRef         = &hostTypeRef{Name: "i16", ClassCode: i16HostType.classCode, entry: i16HostType}
 	i32HostRef         = &hostTypeRef{Name: "i32", ClassCode: i32HostType.classCode, entry: i32HostType}
@@ -616,6 +651,8 @@ var (
 	timestampHostRef   = &hostTypeRef{Name: "timestamp", ClassCode: timestampHostType.classCode, entry: timestampHostType}
 	timestamptzHostRef = &hostTypeRef{Name: "timestamptz", ClassCode: timestamptzHostType.classCode, entry: timestamptzHostType}
 	boolHostRef        = &hostTypeRef{Name: "boolean", ClassCode: boolHostType.classCode, entry: boolHostType}
+	f32HostRef         = &hostTypeRef{Name: "f32", ClassCode: f32HostType.classCode, entry: f32HostType}
+	f64HostRef         = &hostTypeRef{Name: "f64", ClassCode: f64HostType.classCode, entry: f64HostType}
 )
 
 // clone copies an entry's registration (not its interned id).
@@ -623,7 +660,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 	return &hostTypeEntry{
 		name: e.name, componentID: e.componentID, version: e.version, input: e.input,
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
-		boolInput: e.boolInput, boolOutput: e.boolOutput,
+		boolInput: e.boolInput, boolOutput: e.boolOutput, floatInput: e.floatInput, floatOutput: e.floatOutput,
 		gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, typeCode: e.typeCode, family: e.family, scalar: e.scalar, inline: e.inline,
 		outputString: e.outputString, category: e.category, preferred: e.preferred,
 		typmodIn: e.typmodIn, typmodOut: e.typmodOut, typmodApply: e.typmodApply, intTypmodApply: e.intTypmodApply,
@@ -674,8 +711,8 @@ type hostSigType struct {
 }
 
 // scalarSig is a built-in scalar's signature type; the scalar a body-held preloaded type's family
-// names (scalarUuid, scalarBytea) is that type. An integer's or a temporal type's signature is its
-// scalar, which names its preloaded entry (preloadedOfScalar): its values reach a host function
+// names (scalarUuid, scalarBytea) is that type. An inline preloaded type's signature (an integer's,
+// a temporal type's, boolean's, a float's) is its scalar, which names its preloaded entry (preloadedOfScalar): its values reach a host function
 // inline.
 func scalarSig(s scalarType) hostSigType {
 	if e := bodyPreloadedOfScalar(s); e != nil {
@@ -689,7 +726,7 @@ func scalarSig(s scalarType) hostSigType {
 // preloaded (host-types.md §2.2); equality and naming go by the type.
 func hostSig(e *hostTypeEntry) hostSigType {
 	if e.inline {
-		// An integer's or a temporal type's signature is its scalar (scalarSig).
+		// An inline preloaded type's signature is its scalar (scalarSig).
 		return hostSigType{scalar: e.scalar}
 	}
 	if e.preloaded() {
@@ -823,19 +860,19 @@ func hostT(e *hostTypeEntry) dataType {
 // (host-types.md §8), with the entry the codec wraps decoded values in.
 func hostColType(e *hostTypeEntry) colType {
 	if e.inline {
-		// An inline preloaded type (an integer, a temporal type) stores as its own scalar
-		// (layout-classes.md §13.7).
+		// An inline preloaded type (an integer, a temporal type, boolean, a float) stores as its
+		// own scalar (layout-classes.md §13.7).
 		return colType{Scalar: e.scalar}
 	}
 	return colType{Scalar: e.carrier(), Host: e, Name: e.name}
 }
 
 // IsHost reports whether this is a type on the host path (hostPath): a host-registered type, uuid or
-// bytea, not an inline preloaded integer or temporal type.
+// bytea, not an inline preloaded type (an integer, a temporal type, boolean, a float).
 func (t dataType) IsHost() bool { return t.hostPath() }
 
 // hostEntry returns the bound entry of a type on the host path (nil for any other type, an inline
-// preloaded integer or temporal type included).
+// preloaded type included).
 func (t dataType) hostEntry() *hostTypeEntry {
 	if !t.hostPath() {
 		return nil
@@ -1294,6 +1331,18 @@ func parseHost(e *hostTypeEntry, text string) (Value, error) {
 		}
 		return hostIntValueOf(e, n), nil
 	}
+	if e.floatInput != nil {
+		// A preloaded float's value is its own scalar's, never a host value (layout-classes.md
+		// §13.7 7f); no host type claims a float class.
+		f, err := e.floatInput(text)
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		if e.scalar == scalarFloat32 {
+			return Float32Value(float32(f)), nil
+		}
+		return Float64Value(f), nil
+	}
 	body, err := e.input(text)
 	if err != nil {
 		return Value{}, hostInputErr(e, text, err)
@@ -1313,8 +1362,8 @@ func hostInputErr(e *hostTypeEntry, text string, err error) error {
 	return newError(InvalidTextRepresentation, fmt.Sprintf("invalid input syntax for type %s: \"%s\"", e.name, text))
 }
 
-// class is the entry's layout class. Its code is always one a host may claim: RegisterType and the
-// descriptor reader check it.
+// class is the entry's layout class. Its code is one a host may claim (RegisterType and the
+// descriptor reader check it), or a preloaded type's own class (the floats').
 func (e *hostTypeEntry) class() layoutClass { return hostClassOfCode[e.classCode] }
 
 // isIntClass reports an integer layout class.

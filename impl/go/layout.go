@@ -13,8 +13,10 @@ var (
 	scalarLayoutOf  [scalarTime + 1]scalarLayoutRow
 	scalarBodyWidth [scalarTime + 1]uint8
 	scalarKeyWidth  [scalarTime + 1]uint8
-	// hostClassOfCode maps a host descriptor's class byte to its class, and hostClassCodeOK says
-	// whether a host may claim it (layout_classes.toml `code`, `host`; host-types.md §8). Built by
+	// hostClassOfCode maps a class byte to its class (every class: a preloaded type's entry records
+	// its class's code even where no host may claim it, the floats', layout-classes.md §13.7 7f), and
+	// hostClassCodeOK says whether a host may claim it (layout_classes.toml `code`, `host`;
+	// host-types.md §8): a descriptor is read only after hostClassCodeOK admits its byte. Built by
 	// initializer, not in init, so the preloaded types' package-level entries (and the column types
 	// built from them) read it filled: the zero class is bool, which is not varbytes's carrier.
 	hostClassOfCode, hostClassCodeOK = hostClassCodes()
@@ -23,10 +25,8 @@ var (
 // hostClassCodes builds hostClassOfCode and hostClassCodeOK from layoutClasses.
 func hostClassCodes() (classOf [256]layoutClass, ok [256]bool) {
 	for _, c := range layoutClasses {
-		if c.host {
-			classOf[c.code] = c.class
-			ok[c.code] = true
-		}
+		classOf[c.code] = c.class
+		ok[c.code] = c.host
 	}
 	return classOf, ok
 }

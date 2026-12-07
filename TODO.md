@@ -633,7 +633,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       `bool` knob, `bool_*` bench lanes). Follow-ons: Rust's bool filter scan does not gain yet
       (Go −13%, TS −26%, Rust flat; not profiled); a packed `bool[]` region; a bitmap form of the `bool` lane
       in the host API.
-    - [ ] floats; `text`/`varchar`/`bpchar`; `decimal` (with the class chosen by typmod, §14 item 11)
+    - [ ] 7f floats (`f32`, `f64`; §13.7).
+    - [ ] `text`/`varchar`/`bpchar`; `decimal` (with the class chosen by typmod, §14 item 11)
       and `interval`; `json` and `jsonb`.
   - [ ] Step 8 — names are type identity: a per-file type directory replaces the stable scalar
     type codes and the per-use code-25 descriptor (§14 item 13; a format bump), and host types are

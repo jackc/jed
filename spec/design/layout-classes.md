@@ -949,6 +949,28 @@ same kind of change as 7b, and every rule of 7b applies with these particulars:
    from the bitmap; a bitmap form of the lane in the host API stays a later change (§14 item 9).
    `bool[]` keeps its plain array region (a packed bool array is a follow-on).
 
+**7f. The floats: `f32`, `f64`** (decided 2026-12-07; no format change). The same kind of change
+as 7b, and every rule of 7b applies with these particulars:
+
+1. **Registration.** The eleventh and twelfth preloaded types, after `boolean`: `f32` (class
+   `float32`, code `13`, aliases `real`, `float4`) and `f64` (class `float64`, code `12`, aliases
+   `double precision`, `float`, `float8`), category `N`, `f64` the preferred one (scalars.toml).
+   Their input and output are `float4in`/`float4out` and `float8in`/`float8out`: the existing
+   literal parsing and shortest round-trip rendering ([float.md](float.md) §4, §9), with their
+   existing error texts.
+2. **What stays intrinsic.** The correctly-rounded arithmetic (§5), the strict casts and the
+   promotion tower with the integers and `decimal` (§2, §6), the scan-order `SUM`/`AVG` fold (§7,
+   §14 item 3 here), the exact and transcendental function sets (§8), the `R` rendering tag and the
+   JSON and `to_char` renderings (§9), and every catalog row over the family. The class gives what
+   it gives today: PostgreSQL's total order, `-0 = +0`, one NaN, and the canonicalized key
+   (encoding.md §2.8).
+3. **Values keep their inline forms** and the host API its native bindings; the entries are
+   type-level only (7b item 6). `f32` is never `f64`'s carrier, nor the other way.
+4. **Not yet a host class.** `float32` and `float64` stay `host = false` (§14 item 5: they open
+   when a host type needs one). A host type compared with or stored into a float stays `42804`.
+5. **Benchmarks.** `json_float_render` and the two `any_array_f32_on_f64_pk` lanes join the reduced
+   suite, with the whole suite as the gate.
+
 ## 14. Decisions and open questions
 
 Taken with the approval of 2026-12-06. Items 2 and 4 are still open.
