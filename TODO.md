@@ -623,7 +623,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       three cores). The entries are type-level only; values, the resolved type and every intrinsic
       stay. Follow-on: Go `decimal_group_by`/`decimal_order_by_limit` +3–4% pinned, no 7b code in
       the profile.
-    - [ ] 7c the temporal types (`date`, `time`, `timestamp`, `timestamptz`); `bool` (then its bit region, §14 item 9, a format bump);
+    - [x] 7c the temporal types (`date`, `time`, `timestamp`, `timestamptz`; §13.7; type-level only,
+      no observable change; all three cores).
+    - [ ] `bool` (then its bit region, §14 item 9, a format bump);
       floats; `text`/`varchar`/`bpchar`; `decimal` (with the class chosen by typmod, §14 item 11)
       and `interval`; `json` and `jsonb`.
   - [ ] Step 8 — names are type identity: a per-file type directory replaces the stable scalar

@@ -2545,6 +2545,17 @@ alternating, pinned to one core: all within ±1% (TS `text_distinct` −4.8%, wi
 lead, then the decimal kernels) and no 7b code, so the gap is attributed to code layout and GC
 timing; it is recorded as a small incidental cost (the 2026-12-06 bar), not fixed.
 
+### The temporal types as preloaded types (layout-classes.md §13.7, 7c)
+
+The reduced suite gains the existing `date_fold_pk`, `time_pk_lookup` and `time_range_scan` lanes
+(61 lanes). Two alternating runs, base `800fb8791` (7b) and after `e1d99188c`, over the v70
+datasets; every checksum agrees. Geomean of the per-lane minimum: Go −1.26%, Rust +0.26%, TS −0.38%.
+Go's unpinned lanes swung ±30% both ways again. The lanes over 10% (Go) and 5% (TS) were re-run
+three times alternating, pinned to one core: all within ±2.5% except Go `date_fold_pk`, a ~1 µs lane
+whose 2000-iteration runs were bimodal (+39% pinned). At 300 000 iterations, alternating three times,
+it is +2% (843–855 ns → 860–869 ns), and a `perf` profile before and after shows the same functions
+and no 7c code; recorded as small and incidental.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
