@@ -2588,7 +2588,7 @@ TS −1.01%. The `bool` lanes:
 | `bool_group_by` | 19.6 → 19.8 ms (+1.4%) | 18.8 → 18.7 ms (−0.5%) | 45.6 → 42.9 ms (−5.8%) |
 | `bool_point_lookup` | 875 → 796 ns (−9.0%) | 1993 → 1948 ns (−2.3%) | 8.5 → 8.1 µs (−4.7%) |
 
-Rust's filter scan does not yet read the value bitmap a byte at a time (a follow-on). Go's unpinned
+Rust's filter scan does not gain yet (not profiled; a follow-on). Go's unpinned
 lanes swung ±40% both ways; the seven over 15% re-run three times alternating, pinned to one core,
 were within ±2% except `decimal_group_by_high_card` +4.7% (tight), the lane that was +3% in 7b;
 recorded as small and incidental.
