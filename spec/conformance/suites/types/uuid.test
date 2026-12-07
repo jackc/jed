@@ -233,3 +233,30 @@ query T nosort
 SELECT id FROM w WHERE ref = 'f47ac10b-58cc-4372-a567-0e02b2c3d479'
 ----
 00000000-0000-0000-0000-000000000004
+
+# Two uuid constants order by their bytes in every plan-time proof (estimator.md §6, planner.md
+# §3.1): a comparison of two literals folds to its true value, and an equality inside a range on
+# one column is not a contradiction.
+query I nosort
+SELECT 1 WHERE '00000000-0000-0000-0000-000000000001'::uuid < '00000000-0000-0000-0000-000000000002'::uuid
+----
+1
+
+query I nosort
+SELECT 1 WHERE '00000000-0000-0000-0000-000000000002'::uuid = '00000000-0000-0000-0000-000000000001'::uuid
+----
+
+query T nosort
+SELECT id FROM w WHERE ref = 'f47ac10b-58cc-4372-a567-0e02b2c3d479' AND ref > '550e8400-e29b-41d4-a716-446655440000'
+----
+00000000-0000-0000-0000-000000000004
+
+query T nosort
+SELECT id FROM w WHERE ref >= '550e8400-e29b-41d4-a716-446655440000' AND ref < 'f47ac10b-58cc-4372-a567-0e02b2c3d479' ORDER BY id
+----
+00000000-0000-0000-0000-000000000001
+00000000-0000-0000-0000-000000000003
+
+query T nosort
+SELECT id FROM w WHERE ref = '00000000-0000-0000-0000-000000000000' AND ref = 'ffffffff-ffff-ffff-ffff-ffffffffffff'
+----

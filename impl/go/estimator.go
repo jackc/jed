@@ -731,9 +731,10 @@ func estimatorLiteralCmp(a, b *rExpr) (int, bool) {
 			return -1, true
 		}
 		return 1, true
-	case reConstText, reConstUuid:
+	case reConstText:
 		return strings.Compare(a.cText, b.cText), true
-	case reConstBytea:
+	case reConstBytea, reConstUuid:
+		// A uuid constant holds its 16 bytes in cBytea, as a bytea's (uuid order is byte order).
 		return bytes.Compare(a.cBytea, b.cBytea), true
 	case reConstDecimal:
 		return a.cDec.Cmp(b.cDec), true
