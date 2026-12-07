@@ -2234,6 +2234,10 @@ type setOpPlan struct {
 	order         []orderSlot
 	limit         *int64
 	offset        *int64
+	// lhsConvert and rhsConvert are each arm's per-column conversion to a host common type
+	// (host-types.md §5.3), applied as the arm's rows arrive; nil when no column converts.
+	lhsConvert []setopConvert
+	rhsConvert []setopConvert
 }
 
 // evalEnv is the environment threaded into the per-row evaluator (spec/design/grammar.md §26):

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -232,8 +233,8 @@ func pickByUnknownPositions(name string, candidates []*operatorDesc, unknown []b
 	return candidates[k], nil
 }
 
-// pickUnknownCandidate is the rule of pickByUnknownPositions over each candidate's slots — catalog
-// families, or a host function's declared type names, where "text" is the string slot. It returns
+// pickUnknownCandidate is the rule of pickByUnknownPositions over each candidate's catalog families,
+// where "text" is the string slot (host candidates take pickHostUnknownCandidate). It returns
 // the index of the one candidate it selects, or -1 when the call is ambiguous (42725).
 func pickUnknownCandidate(candidates [][]string, unknown []bool) int {
 	picked := make([]string, len(unknown))
@@ -277,6 +278,117 @@ func pickUnknownCandidate(candidates [][]string, unknown []bool) int {
 		}
 	}
 	return kept
+}
+
+// pickHostUnknownCandidate is PostgreSQL's func_select_candidate unknown-position rule over host
+// candidates' declared types (host-types.md §6.2), with extra the slots of built-in candidates that
+// take part too (a host operator's symbol's built-in rows, when every operand is unknown): at each
+// unknown position the category is S when any candidate's slot there is a string type, else the
+// one category every slot there shares (a conflict is ambiguous); candidates whose slot there is of
+// another category are dropped, and when some slot there is a preferred type, so are those whose
+// slot is not. It returns the index of the one host candidate left, or -1 when the call is
+// ambiguous (42725) — a built-in candidate left included, which jed's built-in resolution has
+// already declined.
+func pickHostUnknownCandidate(candidates [][]hostSigType, unknown []bool, extra [][]catPair) int {
+	if len(candidates) == 1 && len(extra) == 0 {
+		return 0
+	}
+	pairs := make([][]catPair, 0, len(candidates)+len(extra))
+	for _, c := range candidates {
+		row := make([]catPair, len(c))
+		for i, t := range c {
+			row[i].cat, row[i].pref = sigCategory(t)
+		}
+		pairs = append(pairs, row)
+	}
+	pairs = append(pairs, extra...)
+	k := pickCategoryCandidate(pairs, unknown)
+	if k >= len(candidates) {
+		return -1
+	}
+	return k
+}
+
+// catPair is one slot's (category, preferred) pair (host-types.md §2.4).
+type catPair struct {
+	cat  byte
+	pref bool
+}
+
+// pickCategoryCandidate is func_select_candidate's unknown-position narrowing over each candidate's
+// slot categories (pickHostUnknownCandidate): the index of the one candidate left, or -1.
+func pickCategoryCandidate(candidates [][]catPair, unknown []bool) int {
+	category := make([]byte, len(unknown))
+	preferred := make([]bool, len(unknown))
+	for i := range unknown {
+		if !unknown[i] {
+			continue
+		}
+		conflict := false
+		for k, c := range candidates {
+			switch {
+			case k == 0:
+				category[i], preferred[i] = c[i].cat, c[i].pref
+			case c[i].cat == category[i]:
+				preferred[i] = preferred[i] || c[i].pref
+			case c[i].cat == 'S':
+				// The string category always wins when a candidate offers it.
+				category[i], preferred[i] = c[i].cat, c[i].pref
+			default:
+				conflict = true
+			}
+		}
+		if conflict && category[i] != 'S' {
+			return -1
+		}
+	}
+	kept := -1
+	for k, c := range candidates {
+		keep := true
+		for i := range unknown {
+			if unknown[i] && (c[i].cat != category[i] || (preferred[i] && !c[i].pref)) {
+				keep = false
+				break
+			}
+		}
+		if keep {
+			if kept >= 0 {
+				return -1
+			}
+			kept = k
+		}
+	}
+	return kept
+}
+
+// builtinOperatorSlots is the slot categories of the built-in binary operators spelled symbol, the
+// candidates PostgreSQL weighs beside a host operator's when every operand is unknown-typed.
+func builtinOperatorSlots(symbol string) [][]catPair {
+	var out [][]catPair
+	for i := range operators {
+		o := &operators[i]
+		if o.Symbol != symbol || len(o.ArgFamilies) != 2 {
+			continue
+		}
+		row := make([]catPair, 2)
+		for j, fam := range o.ArgFamilies {
+			row[j].cat, row[j].pref = familyCategory(fam)
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+// familyCategory is a catalog family's (category, preferred) pair: a polymorphic family is a
+// pseudo-type (PostgreSQL's category P), any other family its default member type's pair.
+func familyCategory(fam string) (byte, bool) {
+	if strings.HasPrefix(fam, "any") {
+		return 'P', false
+	}
+	if st, ok := familyParamType(fam); ok {
+		return scalarCategory(st)
+	}
+	return 'U', false
 }
 
 // familyParamType is the concrete type an unknown-typed bind parameter adopts in a function slot
@@ -3676,6 +3788,11 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 	if fc.Variadic && !isVariadicFuncName(name) {
 		return nil, resolvedType{}, noFuncOverload(name)
 	}
+	// A host-registered argument reaches a built-in function's slot through a registered implicit
+	// cast (host-types.md §5.2).
+	if !isAggregateName(name) {
+		fc = hostSlotArgs(s, fc, ag, params)
+	}
 	// merge_action() reads the action slot of a MERGE's RETURNING scope — here, or an enclosing level
 	// for a sublink in the list (spec/design/merge.md §7); anywhere else it is 42601.
 	if name == "merge_action" && len(fc.Args) == 0 && !fc.Star {
@@ -4436,7 +4553,8 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 // resolveHostLiteralCall is the host half of the bare-string-literal retry (functions.md §9.1): the
 // host functions of the call's name and arity whose declared type matches every typed argument
 // exactly, an untyped NULL / $N matching any slot and a bare string literal any slot whose family it
-// can be read as. Among several, the unknown-position rule picks one (42725 otherwise). The selected
+// can be read as. Among several, the host unknown-position rule (categories and preferred types,
+// host-types.md §6.2) picks one (42725 otherwise). The selected
 // function's unknown arguments then adopt their slots' types. ok=false when no host function matches.
 func resolveHostLiteralCall(s *scope, fc *funcCallExpr, cands []int, rargs []*rExpr, tys []resolvedType, literals []bool, op bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	name := fc.Name
@@ -4446,7 +4564,7 @@ func resolveHostLiteralCall(s *scope, fc *funcCallExpr, cands []int, rargs []*rE
 		unknown[i] = literals[i] || tys[i].kind == rtNull
 	}
 	var ids []int
-	var slots [][]string
+	var slots [][]hostSigType
 	for _, id := range cands {
 		argTypes := reg.function(id).argTypes
 		match := true
@@ -4465,18 +4583,20 @@ func resolveHostLiteralCall(s *scope, fc *funcCallExpr, cands []int, rargs []*rE
 			}
 		}
 		if match {
-			names := make([]string, len(argTypes))
-			for i, t := range argTypes {
-				names[i] = t.CanonicalName()
-			}
 			ids = append(ids, id)
-			slots = append(slots, names)
+			slots = append(slots, argTypes)
 		}
 	}
 	if len(ids) == 0 {
 		return nil, resolvedType{}, false, nil
 	}
-	k := pickUnknownCandidate(slots, unknown)
+	// A host operator with every operand unknown-typed weighs the symbol's built-in operators too,
+	// as PostgreSQL's candidate set holds them.
+	var extra [][]catPair
+	if op && !slices.Contains(unknown, false) {
+		extra = builtinOperatorSlots(name)
+	}
+	k := pickHostUnknownCandidate(slots, unknown, extra)
 	if k < 0 {
 		return nil, resolvedType{}, false, ambiguousFuncOverload(name)
 	}
@@ -4623,11 +4743,25 @@ type coercedCandidate struct {
 
 // scoreBuiltin scores a built-in row against the call (arg-coercion.md §4): a family slot costs 0
 // for any member type, any, or an unknown-typed argument, else the cheapest row into one of its
-// member types. ok=false when some position is not admitted.
-func scoreBuiltin(desc *operatorDesc, srcs []argSource, tys []resolvedType) (coercedCandidate, bool) {
+// member types. A host-registered argument fits a slot through the one registered implicit cast
+// into a member type, at hostCastCost (host-types.md §5.2). ok=false when some position is not
+// admitted.
+func scoreBuiltin(reg *hostRegistry, desc *operatorDesc, srcs []argSource, tys []resolvedType) (coercedCandidate, bool) {
 	c := coercedCandidate{builtin: desc, targets: make([]scalarType, len(srcs)), hasTarget: make([]bool, len(srcs))}
 	for i, slot := range desc.ArgFamilies {
 		if srcs[i].kind == argUnknown || familyMatches(slot, tys[i]) {
+			continue
+		}
+		if h := srcs[i].host; h != nil && !h.preloaded() {
+			hc := hostSlotCast(reg, h, slot)
+			if hc == nil {
+				return coercedCandidate{}, false
+			}
+			if c.casts == nil {
+				c.casts = make([]*hostCastEntry, len(srcs))
+			}
+			c.score += hostCastCost
+			c.casts[i] = hc
 			continue
 		}
 		cost, to, ok := cheapestCoercion(srcs[i], func(to scalarType) bool {
@@ -4640,6 +4774,28 @@ func scoreBuiltin(desc *operatorDesc, srcs []argSource, tys []resolvedType) (coe
 		c.targets[i], c.hasTarget[i] = to, true
 	}
 	return c, true
+}
+
+// hostSlotCast is the registered implicit cast bringing host type h into a built-in function slot
+// of family slot (host-types.md §5.2): the one implicit cast from h whose target is a member type
+// of the family. nil when none does, or when casts reach two member types (neither is chosen).
+func hostSlotCast(reg *hostRegistry, h *hostTypeEntry, slot string) *hostCastEntry {
+	if reg == nil {
+		return nil
+	}
+	src := hostSig(h)
+	var found *hostCastEntry
+	for i := range reg.casts {
+		c := &reg.casts[i]
+		if c.context != CastImplicit || !c.source.equal(src) || c.target.isHost() || !familyMatches(slot, c.target.resolved()) {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = c
+	}
+	return found
 }
 
 // hostCastCost is the cost of one registered implicit host cast in matching (host-types.md §6.2):
@@ -4685,7 +4841,8 @@ func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSour
 // row and no host signature matches the call as written. Every built-in row and host function of
 // the call's name and arity is scored by the summed cost of its coercions; the minimum wins. Among
 // tied candidates a built-in beats a host function, the §9.1 unknown-position rule picks among the
-// tied built-ins (or, with none, the tied host functions), and anything still tied is 42725.
+// tied built-ins (or, with none, the host rule of host-types.md §6.2 among the tied host
+// functions), and anything still tied is 42725.
 // ok=false when no candidate admits the call.
 func resolveCoercedCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	return resolveCoercedCallWith(s, fc, hostRegistryOf(s).overloads(fc.Name, len(fc.Args)), true, false, rargs, tys, ag, params)
@@ -4712,7 +4869,7 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins,
 		if o.Kind != "function" || o.Name != name || len(o.ArgFamilies) != len(fc.Args) {
 			continue
 		}
-		if c, ok := scoreBuiltin(o, srcs, tys); ok {
+		if c, ok := scoreBuiltin(hostRegistryOf(s), o, srcs, tys); ok {
 			cands = append(cands, c)
 		}
 	}
@@ -4772,15 +4929,15 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins,
 			}
 		}
 	default:
-		slots := make([][]string, len(kept))
+		slots := make([][]hostSigType, len(kept))
 		for k, c := range kept {
-			argTypes := reg.function(c.host).argTypes
-			slots[k] = make([]string, len(argTypes))
-			for i, t := range argTypes {
-				slots[k][i] = t.CanonicalName()
-			}
+			slots[k] = reg.function(c.host).argTypes
 		}
-		k := pickUnknownCandidate(slots, unknown)
+		var extra [][]catPair
+		if op && !slices.Contains(unknown, false) {
+			extra = builtinOperatorSlots(name)
+		}
+		k := pickHostUnknownCandidate(slots, unknown, extra)
 		if k < 0 {
 			return nil, resolvedType{}, false, ambiguousFuncOverload(name)
 		}
@@ -4794,6 +4951,7 @@ func resolveCoercedCallWith(s *scope, fc *funcCallExpr, hostIDs []int, builtins,
 		if chosen.casts != nil && chosen.casts[i] != nil {
 			rargs[i] = hostCastNode(reg, chosen.casts[i], rargs[i])
 			ctys[i] = chosen.casts[i].target.resolved()
+			params.attemptUnsafe = true
 			continue
 		}
 		if !chosen.hasTarget[i] {

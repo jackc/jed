@@ -557,7 +557,8 @@ and 5 change the format.
    the Rust core, 360 of Go and 330 of TypeScript. If it cannot be done cleanly, the model is
    wrong and this doc changes.
 4. **Custom equality, order and key; non-comparable types** (§5).
-5. **Typmods, categories, unification and coercion** (§8).
+5. **Typmods, categories, unification and coercion** (§8), in two parts: 5a categories,
+   unification and coercion (no format change, §13.4); 5b typmods (a format bump).
 6. **Lane kernels and host aggregates** (§7.4, §7.5).
 7. **Further built-in types through the registry**, in order of distance: `bytea`; the integers
    and temporal types; floats; `text`/`varchar`/`bpchar`; `decimal` and `interval`; `json` and
@@ -656,6 +657,37 @@ already has ([host-types.md §2.3](host-types.md)):
 5. **Cost and format.** A custom comparison charges the class's comparison over the bodies; the
    key call is host code (§10's declared per-method rule is a follow-on). The descriptor's bits 0–4
    record the kind (§9, `format_version` 69), and a differing kind makes the type unavailable.
+
+### 13.4 Step 5a: categories, unification and coercion
+
+Step 5 takes the §8 items its title names. The other §8 items are separate designs and stay in
+[host-types.md §12](host-types.md): comparison between two types by registration, operators
+(prefix symbols, commutators, `=` as a GiST strategy), function signatures and new kinds of
+extension. Typmods change the format, so they land on their own as 5b. 5a decides:
+
+1. **Category and preferred are registration data, not stored.** A host type declares PostgreSQL's
+   `typcategory` (one printable ASCII character, default `U`) and `typispreferred` (default false)
+   ([host-types.md §2.4](host-types.md)). Each built-in type carries PostgreSQL's pair in
+   [../types/scalars.toml](../types/scalars.toml). Neither is in the file: they steer resolution,
+   and a persisted expression's resolved host signature is checked on reopen as before
+   ([extensibility.md §8.1](extensibility.md)).
+2. **Built-in resolution does not read them.** [functions.md §9.1](functions.md) declined
+   PostgreSQL's preferred-type heuristic for built-in overloads, and that stands, so no built-in
+   plan, result or error moves. Categories decide only where a host type takes part: matching
+   among host candidates, and unification with a host type among the inputs.
+3. **Unknown arguments among host candidates** follow PostgreSQL's `func_select_candidate`: the
+   string category wins a position, else the category every candidate shares there, then a
+   preferred type ([host-types.md §6.2](host-types.md)). `abbrev('10.0.0.0/8')` selects
+   `abbrev(inet)`, as in PostgreSQL. The `42725` divergence step 2 pinned is gone.
+4. **Unification is PostgreSQL's `select_common_type`** over the implicit casts, when a host type
+   is among the inputs of `CASE`, `COALESCE`, `GREATEST`/`LEAST`, an `ARRAY[…]` constructor, a
+   `VALUES` column or a set-operation column ([host-types.md §5.3](host-types.md)). Inputs of
+   different categories do not unify. With no host type among them, jed's built-in rule
+   ([types.md](types.md)) is unchanged.
+5. **A host value reaches a built-in function's slot** through a registered implicit cast, at
+   cost 10, the cost §6.2 gives the same conversion into a host slot
+   ([arg-coercion.md §4.2](arg-coercion.md)). Built-in operators do not take it: operators are
+   their own design (above).
 
 ## 14. Decisions and open questions
 

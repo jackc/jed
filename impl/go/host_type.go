@@ -80,7 +80,23 @@ type HostType struct {
 	// host-types.md §2.3; RegisterType rejects both together or either off varbytes.
 	key           HostTypeKey
 	notComparable bool
+	// category and preferred are PostgreSQL's typcategory and typispreferred (host-types.md §2.4):
+	// 'U' and false unless WithCategory / Preferred set them.
+	category  byte
+	preferred bool
 }
+
+// WithCategory sets the type's category (spec/design/host-types.md §2.4), PostgreSQL's
+// typcategory: one printable ASCII character, 'U' (user-defined) by default. The upper-case
+// letters are PostgreSQL's own categories (N numeric, S string, I network, …), and a type may claim
+// one to join it. The category steers which host candidate an unknown argument selects and how
+// the type unifies with others in CASE, COALESCE, VALUES and set operations. RegisterType rejects
+// a character outside 0x20–0x7E (SQLSTATE 22023).
+func (t *HostType) WithCategory(c byte) *HostType { t.category = c; return t }
+
+// Preferred marks the type as a preferred type of its category (spec/design/host-types.md §2.4),
+// PostgreSQL's typispreferred, as text is among the string types.
+func (t *HostType) Preferred() *HostType { t.preferred = true; return t }
 
 // HostTypeKey is a host type's custom key (spec/design/host-types.md §2.3): a total function of a
 // value's body whose bytes order and equate the type's values. It cannot fail.
@@ -99,7 +115,7 @@ func (t *HostType) NotComparable() *HostType { t.notComparable = true; return t 
 // identity — a stable string naming the implementation, such as "com.example/inet" — and text
 // input and output. Its version starts at 0.
 func NewHostType(name, componentID string, input HostTypeInput, output HostTypeOutput) *HostType {
-	return &HostType{name: name, componentID: componentID, class: layoutVarbytes, input: input, output: output, valueID: nameOnlyHostType(name).internID()}
+	return &HostType{name: name, componentID: componentID, class: layoutVarbytes, input: input, output: output, valueID: nameOnlyHostType(name).internID(), category: 'U'}
 }
 
 // NewHostBytesType returns a host type whose values are exactly n bytes (layout class bytes(n),
@@ -123,7 +139,7 @@ func NewHostIntType(name, componentID string, class HostIntClass, input HostIntI
 	case HostInt32:
 		lc = layoutInt32
 	}
-	return &HostType{name: name, componentID: componentID, class: lc, intInput: input, intOutput: output, nameEntry: nameOnlyHostType(name)}
+	return &HostType{name: name, componentID: componentID, class: lc, intInput: input, intOutput: output, nameEntry: nameOnlyHostType(name), category: 'U'}
 }
 
 // IntValue builds a value of this integer-class type, to return from a host function or bind as a
@@ -223,6 +239,18 @@ type hostTypeEntry struct {
 	// a registered custom-key type's key (nil on a placeholder, which never compares).
 	kind uint8
 	key  HostTypeKey
+	// category and preferred are the type's typcategory and typispreferred (host-types.md §2.4);
+	// category 0 (a placeholder or name-only entry) reads as 'U'.
+	category  byte
+	preferred bool
+}
+
+// categoryPair is the type's (category, preferred) pair (host-types.md §2.4).
+func (e *hostTypeEntry) categoryPair() (byte, bool) {
+	if e.category == 0 {
+		return 'U', false
+	}
+	return e.category, e.preferred
 }
 
 // A host type's kind (host-types.md §2.3) and its descriptor flags bits 0–4 (§8).
@@ -306,7 +334,7 @@ func newPreloadedType(st scalarType, typeCode byte, family string, input HostTyp
 	e := &hostTypeEntry{
 		name: st.CanonicalName(), componentID: "jed", input: input, output: output,
 		classCode: layoutClasses[row.class].code, width: uint8(row.param), typeCode: typeCode, family: family,
-		scalar: st,
+		scalar: st, category: row.category, preferred: row.preferred,
 	}
 	e.internID()
 	return e
@@ -324,7 +352,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		name: e.name, componentID: e.componentID, version: e.version, input: e.input,
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
 		gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, typeCode: e.typeCode, family: e.family, scalar: e.scalar,
-		outputString: e.outputString,
+		outputString: e.outputString, category: e.category, preferred: e.preferred,
 	}
 }
 
@@ -927,7 +955,8 @@ func builtinTypeName(name string) bool {
 
 // RegisterType adds the host type t, usable from SQL by its name. It fails with SQLSTATE 42602
 // for a name that is not a lowercase identifier, 42710 for a built-in type name or a host type
-// already registered, and 22023 for an empty component identity or a missing input or output.
+// already registered, and 22023 for an empty component identity, a missing input or output, or a
+// category outside printable ASCII.
 func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	if !isHostTypeName(t.name) {
 		return newError(InvalidName, fmt.Sprintf("invalid host type name %q", t.name))
@@ -952,6 +981,9 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 		}
 		width = t.width
 	}
+	if t.category < 0x20 || t.category > 0x7E {
+		return newError(InvalidParameterValue, fmt.Sprintf("host type %s: a category must be one printable ASCII character, not %d", t.name, t.category))
+	}
 	kind := hostKindClass
 	switch {
 	case t.key != nil && t.notComparable:
@@ -967,6 +999,7 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 		name: t.name, componentID: t.componentID, version: t.version,
 		input: t.input, output: t.output, intInput: t.intInput, intOutput: t.intOutput,
 		classCode: layoutClasses[t.class].code, width: uint8(width), kind: kind, key: t.key,
+		category: t.category, preferred: t.preferred,
 	})
 	return nil
 }

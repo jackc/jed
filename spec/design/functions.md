@@ -368,7 +368,12 @@ PostgreSQL. The same rule chooses between `substring(text, integer)` and the reg
 `SUBSTRING(s FROM '2')` (a bare string literal resolves as `text`) all take the regex form, as
 PostgreSQL does; only an integer argument selects the position form.
 
-**Two PostgreSQL heuristics are deliberately left out.** PostgreSQL then prefers a category's
+When every remaining candidate is a **host** function, step 3 is PostgreSQL's category rule
+instead, with the preferred-type tie-break ([host-types.md §6.2](host-types.md)): host types
+declare a category, and a host overload set is the host's own, so the objection below does not
+apply to it.
+
+**Two PostgreSQL heuristics are deliberately left out** of the built-in rows. PostgreSQL then prefers a category's
 *preferred* type (`float8` among the numeric types) and, failing that, assumes an unknown argument
 has the type shared by the known ones. Neither carries over to jed's catalog, which is
 family-based and holds jed-only overloads (`round(float, integer)`). Applied here

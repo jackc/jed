@@ -464,7 +464,9 @@ method (*HostFunction) WithSemanticVersion(uint32) *HostFunction
 method (*HostFunction) WithVolatility(Volatility) *HostFunction
 method (*HostType) IntValue(int64) Value
 method (*HostType) NotComparable() *HostType
+method (*HostType) Preferred() *HostType
 method (*HostType) Value([]byte) Value
+method (*HostType) WithCategory(byte) *HostType
 method (*HostType) WithKey(HostTypeKey) *HostType
 method (*HostType) WithVersion(uint32) *HostType
 method (*ManualClock) Advance(int64)

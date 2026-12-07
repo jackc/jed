@@ -255,6 +255,14 @@ column was `42883`; the pass gives them the same implicit conversions built-ins 
   declared type, and the bare-string-literal fallback tries the host functions after the built-in
   rows ([functions.md §9.1](functions.md)). Step 1 still runs first: when a built-in row is a
   candidate for a call with unknown arguments, the built-in rows decide it.
+- **A host argument in a built-in slot.** An argument of a host type fits a built-in slot through
+  a registered implicit cast into one type of the slot's family, at cost 10 (above every band of
+  §3, so any built-in conversion is cheaper), and converts through the cast before the kernel runs
+  ([host-types.md §5.2](host-types.md)). Casts reaching two types of the family admit neither. The
+  scored set and the built-in-first tie rule then apply as for any candidate.
+- **Unknown arguments among host candidates** are narrowed by category and preferred type
+  ([host-types.md §6.2](host-types.md)), PostgreSQL's `func_select_candidate` rule, in place of
+  §9.1 step 3's family rule; built-in candidates keep §9.1's rule.
 - **Persisted dependencies.** An expression index, CHECK or view over a host call records the
   resolved host signature ([extensibility.md](extensibility.md) §8.1). A call resolved through
   coercion records the selected signature, and reopen verifies it the same way.

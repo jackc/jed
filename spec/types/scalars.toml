@@ -34,6 +34,11 @@ schema_version = 1
 # order         as `equality`, for `<`, ORDER BY, MIN/MAX and ordered keys.
 # key           "class" (default when absent) or "custom" — the type's key image is not its
 #               class's (bpchar's key strips trailing spaces).
+# category      PostgreSQL's typcategory, one character (N numeric, S string, B boolean, D
+#               date/time, T timespan, U user-defined, …), and
+# preferred     its typispreferred. Read only where a host type takes part in resolution or
+#               unification (../design/host-types.md §2.4, layout-classes.md §13.4); built-in
+#               overload resolution never reads them (../design/functions.md §9.1).
 # storable      true if a column may be declared of this type (and a value of it
 #               stored on disk). false = the type exists only as an EXPRESSION type
 #               (literals, operator results) but is not a column type this slice;
@@ -111,6 +116,8 @@ btree_opclass = "int2_ops"
 aliases = ["smallint", "int2"]
 family = "integer"
 class = "int16"
+category = "N"
+preferred = false
 storable = true
 signed = true
 bits = 16
@@ -127,6 +134,8 @@ btree_opclass = "int4_ops"
 aliases = ["int", "integer", "int4"]
 family = "integer"
 class = "int32"
+category = "N"
+preferred = false
 storable = true
 signed = true
 bits = 32
@@ -143,6 +152,8 @@ btree_opclass = "int8_ops"
 aliases = ["bigint", "int8"]
 family = "integer"
 class = "int64"
+category = "N"
+preferred = false
 storable = true
 signed = true
 bits = 64
@@ -175,6 +186,8 @@ btree_opclass = "bool_ops"
 aliases = ["bool"]
 family = "boolean"
 class = "bool"
+category = "B"
+preferred = true
 storable = true
 encoding = { method = "bool-byte", width_bytes = 1 }
 
@@ -196,6 +209,8 @@ btree_opclass = "text_ops"
 aliases = ["varchar", "character varying", "string"]
 family = "text"
 class = "varbytes"
+category = "S"
+preferred = true
 storable = true
 encoding = { method = "text-terminated-escape" }
 collation = "C"
@@ -216,6 +231,8 @@ btree_opclass = "bpchar_ops"
 aliases = []
 family = "bpchar"
 class = "varbytes"
+category = "S"
+preferred = false
 equality = "custom"
 order = "custom"
 key = "custom"
@@ -248,6 +265,8 @@ btree_opclass = "numeric_ops"
 aliases = ["numeric", "dec"]
 family = "decimal"
 class = "decimal"
+category = "N"
+preferred = false
 storable = true
 overflow = "trap"
 overflow_error = "22003"
@@ -277,6 +296,8 @@ btree_opclass = "bytea_ops"
 aliases = []
 family = "bytea"
 class = "varbytes"
+category = "U"
+preferred = false
 storable = true
 encoding = { method = "bytea-terminated-escape" }
 
@@ -302,6 +323,8 @@ btree_opclass = "uuid_ops"
 aliases = []
 family = "uuid"
 class = "bytes(16)"
+category = "U"
+preferred = false
 storable = true
 encoding = { method = "uuid-raw16", width_bytes = 16 }
 
@@ -336,6 +359,8 @@ btree_opclass = "timestamp_ops"
 aliases = ["timestamp without time zone"]
 family = "timestamp"
 class = "int64"
+category = "D"
+preferred = false
 storable = true
 encoding = { method = "int-be-signflip", width_bytes = 8 }
 
@@ -345,6 +370,8 @@ btree_opclass = "timestamptz_ops"
 aliases = ["timestamp with time zone"]
 family = "timestamptz"
 class = "int64"
+category = "D"
+preferred = true
 storable = true
 encoding = { method = "int-be-signflip", width_bytes = 8 }
 
@@ -377,6 +404,8 @@ btree_opclass = "interval_ops"
 aliases = []
 family = "interval"
 class = "interval"
+category = "T"
+preferred = true
 storable = true
 encoding = { method = "interval-span-i128" }
 
@@ -424,6 +453,8 @@ btree_opclass = "float4_ops"
 aliases = ["real", "float4"]
 family = "float"
 class = "float32"
+category = "N"
+preferred = false
 storable = true
 overflow = "trap"
 overflow_error = "22003"
@@ -436,6 +467,8 @@ btree_opclass = "float8_ops"
 aliases = ["double precision", "float", "float8"]
 family = "float"
 class = "float64"
+category = "N"
+preferred = true
 storable = true
 overflow = "trap"
 overflow_error = "22003"
@@ -472,6 +505,8 @@ btree_opclass = "date_ops"
 aliases = []
 family = "date"
 class = "int32"
+category = "D"
+preferred = false
 storable = true
 encoding = { method = "int-be-signflip", width_bytes = 4 }
 
@@ -494,6 +529,8 @@ btree_opclass = "time_ops"
 aliases = ["time without time zone"]
 family = "time"
 class = "int64"
+category = "D"
+preferred = false
 storable = true
 encoding = { method = "int-be-signflip", width_bytes = 8 }
 
@@ -513,6 +550,8 @@ id = "json"
 aliases = []
 family = "json"
 class = "varbytes"
+category = "U"
+preferred = false
 equality = "none"
 order = "none"
 storable = true
@@ -537,6 +576,8 @@ btree_opclass = "jsonb_ops"
 aliases = []
 family = "jsonb"
 class = "jsonb"
+category = "U"
+preferred = false
 storable = true
 
 # --- jsonpath: a compiled SQL/JSON path (../design/jsonpath.md, slice P1a) ------
@@ -554,6 +595,8 @@ id = "jsonpath"
 aliases = []
 family = "jsonpath"
 class = "varbytes"
+category = "U"
+preferred = false
 equality = "none"
 order = "none"
 storable = false

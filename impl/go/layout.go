@@ -202,3 +202,51 @@ func (h *hostTypeRef) keyScalar() scalarType {
 	}
 	return scalarBytea
 }
+
+// typeCategory is a type's PostgreSQL category and preferred flag (spec/design/host-types.md §2.4):
+// a host type's registration, a built-in scalar's scalars.toml pair, 'A' for an array, 'C' for a
+// composite or record, 'E' for an enum, 'R' for a range, and 'X' (unknown) for a bare NULL. A
+// domain is erased to its base by resolution, so it answers as its base, as PostgreSQL's
+// select_common_type reads a domain. Read only where a host type takes part (§5.3, §6.2).
+func typeCategory(t resolvedType) (byte, bool) {
+	switch t.kind {
+	case rtNull:
+		return 'X', false
+	case rtHost:
+		return t.host.categoryPair()
+	case rtArray:
+		return 'A', false
+	case rtComposite:
+		return 'C', false
+	case rtEnum:
+		return 'E', false
+	case rtRange:
+		return 'R', false
+	case rtJson:
+		return scalarCategory(scalarJson)
+	case rtJsonb:
+		return scalarCategory(scalarJsonb)
+	case rtJsonPath:
+		return scalarCategory(scalarJsonPath)
+	}
+	if st, ok := resolvedToScalar(t); ok {
+		return scalarCategory(st)
+	}
+	return 'U', false
+}
+
+// scalarCategory is a built-in scalar's (category, preferred) pair from its layout row.
+func scalarCategory(st scalarType) (byte, bool) {
+	if row, ok := st.layout(); ok {
+		return row.category, row.preferred
+	}
+	return 'U', false
+}
+
+// sigCategory is a host signature type's (category, preferred) pair.
+func sigCategory(t hostSigType) (byte, bool) {
+	if t.host != nil {
+		return t.host.categoryPair()
+	}
+	return scalarCategory(t.scalar)
+}

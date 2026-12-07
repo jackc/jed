@@ -228,6 +228,28 @@ same bodies (`varlen_compare` by body length, as for `bytea`, §10); the key cal
 code, not metered separately. A declared per-method cost rule ([extensibility.md §9](extensibility.md))
 is a follow-on.
 
+### 2.4 Category and preferred type
+
+A type may declare PostgreSQL's **category** (`typcategory`) and whether it is the **preferred**
+type of that category (`typispreferred`) ([layout-classes.md §13.4](layout-classes.md)):
+
+| | Go | Rust | TS |
+|---|---|---|---|
+| category | `.WithCategory(c byte)` | `.with_category(c: char)` | `category?: string` (one character) |
+| preferred | `.Preferred()` | `.preferred()` | `preferred?: boolean` |
+
+The category is one printable ASCII character (`0x20`–`0x7E`), `U` (user-defined) by default; any
+other value is `22023`. PostgreSQL reserves the upper-case letters for its own categories, and a
+host may claim one to join it (`inet` and `cidr` are `I`, §11). A type is not preferred by default.
+Several types of one category may be preferred, as in PostgreSQL. Each built-in type carries
+PostgreSQL's pair ([../types/scalars.toml](../types/scalars.toml): `text` is `S` and preferred,
+`i16`–`i64` and `decimal` are `N`, `f64` is `N` and preferred, `uuid`, `bytea` and the JSON types
+are `U`, …); a preloaded type takes its built-in's pair.
+
+The pair is not recorded in the file (§8). It steers two things only, both where a host type takes
+part: choosing among host candidates for an unknown argument (§6.2) and unifying types (§5.3).
+Built-in overload resolution never reads it ([functions.md §9.1](functions.md)).
+
 ## 3. Values
 
 A host value is the pair (type, body). In the host API:
@@ -363,10 +385,17 @@ modifier (`CAST(x AS numeric(6,2))`, `x::timestamp(0)`, `x::varchar(3)`) runs th
 then coerces its result to the modifier, exactly as the built-in cast to that modifier would
 (`numeric(p,s)` rounds and checks precision, `22003`; a temporal precision rounds; `varchar(n)`
 truncates on an explicit cast), PostgreSQL's length-coercion step after a cast function. The same
-holds in an assignment to a column declared with a modifier. `CASE`/`COALESCE`/`GREATEST`/`LEAST`, `VALUES`
-columns and set-operation columns do not unify a host type with another type (`42804`, follow-on).
+holds in an assignment to a column declared with a modifier. Unifying a host type with another type
+(`CASE`, `COALESCE`, `VALUES`, …) is §5.3.
 A comparison between `S` and `T` applies the implicit cast `S → T` when one is registered and
 `T → S` is not, and the reverse when only `T → S` is; with neither or both, it is §3's `42804`.
+
+**A built-in function's slot.** An argument of a host type `S` fits a slot of a built-in function
+when an implicit cast `S → B` is registered for a type `B` of the slot's family, at a cost of 10
+(as §6.2's conversion into a host slot), and converts through that cast before the kernel runs
+([arg-coercion.md §4.2](arg-coercion.md)). When the registered implicit casts from `S` reach more
+than one type of the family, the slot does not admit `S`. A built-in operator's operand takes no
+such conversion (§12).
 
 **Registration errors:**
 
@@ -377,6 +406,47 @@ A comparison between `S` and `T` applies the implicit cast `S → T` when one is
 | `source` equals `target` | `42P17` |
 | No registered function of that name taking exactly (`source`) and returning `target` | `42883` |
 | A second cast for the same (`source`, `target`) | `42710` |
+
+### 5.3 Unifying a host type with other types
+
+`CASE` results, `COALESCE`, `GREATEST`/`LEAST`, the elements of an `ARRAY[…]` constructor, a
+`VALUES` column and a set-operation column unify their input types into one. When a host type is
+among the inputs and they are not all one type, the common type is PostgreSQL's
+`select_common_type`, read over the implicit casts:
+
+1. Inputs typed only by a bare `NULL` take no part, nor does a bare string literal, which is then
+   read as the type chosen (its input, `22P02` at the literal when malformed): in a set operation
+   a literal output column of a plain `SELECT` arm, read when the arm's rows arrive and checked
+   when the statement is resolved.
+2. The candidate is the first remaining input's type. For each later input of another type `T`:
+   if `T`'s category (§2.4) differs from the candidate's, the inputs do not unify; otherwise, when
+   the candidate is not preferred, an implicit cast reaches `T` from it, and none reaches it from
+   `T`, `T` becomes the candidate.
+3. Every input must then be of the candidate type or reach it by an implicit cast. The first that
+   does not, in scan order, cannot be converted.
+
+"An implicit cast reaches `Y` from `X`" means a registered implicit cast `X → Y` (§5.2) or, for two
+built-in types, jed's built-in unification of `X` and `Y` (in either order) giving `Y`
+([types.md](types.md)); the `ARRAY[…]` constructor's built-in rule is its element rule. Inputs of
+different categories (step 2) are each form's existing `42804` and message; an input that cannot be
+converted (step 3) is PostgreSQL's `42846` *FORM could not convert type X to Y*
+(`coerce_to_common_type`, FORM being `CASE/WHEN`, `COALESCE`, `GREATEST`, `LEAST`, `ARRAY`,
+`VALUES`, `UNION`, `INTERSECT` or `EXCEPT`): `COALESCE(label_col, bpchar_col)` (§11.1), both of
+category `S` with no implicit cast either way. Each is located at the input PostgreSQL names. A set
+operation unifies its two arms pairwise, the left arm's column first. With no host-registered type
+among the inputs (a preloaded type is a built-in one, §2.2), the built-in rule is unchanged.
+
+So `COALESCE(cidr_col, inet_col)`, `CASE … THEN cidr … ELSE inet … END`, `GREATEST`, `ARRAY[…]`,
+`VALUES` and `UNION` over `cidr` and `inet` are `inet`, and `COALESCE(inet_col, text_col)` is
+`42804`, as in PostgreSQL.
+
+**Conversion.** An input not of the common type converts through its implicit cast: a `CASE` arm,
+`COALESCE`/`GREATEST`/`LEAST` argument, array element or `VALUES` value is wrapped in the cast,
+charged as a cast call where it is evaluated. A set-operation column converts each value a branch
+produces, left branch first, in the order each branch produces its rows; each non-NULL value is
+charged the cast's declared cost before its call, as an element of an array cast is (§5.2). A
+conversion that raises ends the statement with its error. A unifying cast makes the statement
+ineligible for the columnar lanes' attempt, as a reconciling cast does.
 
 ## 6. Host operators
 
@@ -413,10 +483,25 @@ An **unknown** operand — a bare string literal, `NULL` or an untyped `$N` — 
 assumes the other operand's type, PostgreSQL's rule: when `(T, T)` is registered for the other
 operand's type `T`, it is chosen outright (so `addr <<= '10.0.0.0/8'` is `inet <<= inet` although
 `(inet, cidr)` is registered too). Otherwise every registration whose slot the literal can fill is a
-candidate, and more than one is `42725`. Host types have no type category, so PostgreSQL's
-preferred-type tie-break does not exist: `abbrev('10.0.0.0/8')` (both `abbrev(inet)` and
-`abbrev(cidr)` match) is `42725` where PostgreSQL picks `inet` — a deliberate divergence, pinned in
-`suites/types/host_inet_jed.test`.
+candidate.
+
+**Several host candidates with unknown arguments** (a host operator's, and a host function's when
+every remaining candidate is a host function, [functions.md §9.1](functions.md)) are narrowed by
+PostgreSQL's `func_select_candidate` rule over the categories of §2.4. At each unknown position:
+
+1. the category is `S` (string) if any candidate's slot there is of category `S`; otherwise the one
+   category every candidate's slot there shares; otherwise the call is `42725`;
+2. the candidates whose slot there is not of that category are dropped;
+3. if any remaining candidate's slot there is a preferred type, those whose slot is not are dropped.
+
+Exactly one remaining candidate is selected; anything else is `42725`. So `abbrev('10.0.0.0/8')`
+selects `abbrev(inet)` (both slots are `I`, and `inet` is preferred), as PostgreSQL does. When every
+operand of a host operator is unknown, the built-in operators of its symbol are candidates too, as
+in PostgreSQL's candidate set: a slot of a built-in family has the category of the family's
+default type, and a polymorphic slot (`anyrange`, `anyarray`, …) PostgreSQL's pseudo-type category
+`P`. A built-in candidate left is `42725`, since the built-in resolution has already declined the
+call. So `'10.0.0.0/8' >>= '10.1.0.0/16'` is `inet >>= inet`, while `'10.0.0.0/8' >> '10.1.0.0/16'`
+is `42725` (`>>` is also the range operator), both as in PostgreSQL.
 
 ## 7. Host GiST operator classes
 
@@ -612,6 +697,9 @@ value*, detail *Value has bits set to right of mask.*). Output follows PostgreSQ
 `/32` (`/128`) on a host, `cidr` always shows the mask, IPv6 is compressed by
 `inet_cidr_ntop`'s rules.
 
+**Category.** Both types are of category `I` (network), and `inet` is preferred, as in
+PostgreSQL (§2.4).
+
 **Casts.** `cidr → inet` implicit, `inet → cidr` assignment (both via functions, as PostgreSQL's
 `inet(cidr)`/`cidr(inet)`), and `inet → text`/`cidr → text` explicit via `text(inet)` (always with
 the mask, as PostgreSQL's cast does).
@@ -668,6 +756,16 @@ Two `varbytes` types exercise §2.3's kinds:
 | `icase` | custom key: the body with ASCII `A`–`Z` lowered, so `'Abc' = 'aBC'` and `'a' < 'B'` | any text, kept as written (the body is its UTF-8) |
 | `opaque` | not comparable | any text, kept as written |
 
+A third `varbytes` type exercises §2.4, §5.2 and §5.3 beside a built-in type:
+
+| Type | Category | Text form |
+|---|---|---|
+| `label` | `S` (string), not preferred | any text, kept as written |
+
+with the function `label_text(label)` → `text` (the text as written) and the **implicit** cast
+`label → text` via `label_text`, so a `label` unifies with `text` as `varchar` does in PostgreSQL
+(`COALESCE(label_col, text_col)` is `text`) and fills a built-in `text` slot (`length(label_col)`).
+
 ## 12. Follow-ons
 
 [layout-classes.md](layout-classes.md) (decided 2026-12-06) absorbs several of these. Its step 2
@@ -680,7 +778,16 @@ type. This doc describes what is built and is edited as each step of that design
   order over class equality), custom keys and non-comparable types on the fixed-width classes, and
   host `equal`/`hash`/`compare` methods as fast paths beside a custom key (§2.3), each when a type
   needs one.
-- Implicit host casts in `CASE`/`COALESCE`/`VALUES`/set-operation unification.
+- A built-in operator's operand converted through a registered implicit host cast (§5.2), with
+  [layout-classes.md §8](layout-classes.md)'s operator items.
+- §5.3's unification beyond a top-level host type: containers of host types (`cidr[]` with
+  `inet[]`, which PostgreSQL unifies through the element cast) and a recursive CTE's terms keep the
+  built-in rule (`42804`).
+- A host argument in the slot of a built-in function that is not a catalog row (resolver-routed:
+  `gcd`, `lcm`, `div`, `width_bucket`, …) takes no conversion (§5.2).
+- An unknown argument beside a typed argument that needs a coercion into a host function's slot:
+  `set_masklen('10.0.0.0/8', 16)` (an `i64` constant for the `i32` slot) is `42883`, where
+  PostgreSQL selects `set_masklen(inet, integer)`.
 - A host GIN opclass.
 - `EXCLUDE` with a host operator; the commuted `q SYMBOL col` and join-sibling GiST bounds.
 - Built-in opclass names in `CREATE INDEX`.

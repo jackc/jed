@@ -1704,7 +1704,10 @@ registration's `class` field; an integer-class value is built and read as an int
 `IntValue` / `HostIntValue` / `HostInt`, Rust `int_value` / `Value::host_int` / `as_host_int`, TS
 `hostIntValue` / `.int`). A `varbytes` type may instead compare by a custom key or be not comparable
 ([host-types.md §2.3](host-types.md)): Go `.WithKey(key)` / `.NotComparable()`, Rust
-`.with_key(key)` / `.not_comparable()`, TS the registration's `key` and `comparable: false`.
+`.with_key(key)` / `.not_comparable()`, TS the registration's `key` and `comparable: false`. Any
+type may declare PostgreSQL's category and preferred flag ([host-types.md §2.4](host-types.md)):
+Go `.WithCategory(c)` / `.Preferred()`, Rust `.with_category(c)` / `.preferred()`, TS the
+registration's `category` and `preferred`.
 
 ### Scalar allocation setting
 

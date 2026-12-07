@@ -2258,7 +2258,22 @@ func (db *engine) planSetOp(so *setOp, parent *scope, ctes []*cteBinding, ptypes
 		))
 	}
 	columnTypes := make([]resolvedType, len(lhs.columnTypes()))
+	var lhsConvert, rhsConvert []setopConvert
 	for i := range columnTypes {
+		// A host-registered type among the two columns unifies by select_common_type, each arm's
+		// values converted to it at execution (host-types.md §5.3).
+		if t, lc, rc, done, err := db.unifyHostSetopColumn(so, i, lhs.columnTypes()[i], rhs.columnTypes()[i], ptypes); err != nil {
+			return nil, err
+		} else if done {
+			columnTypes[i] = t
+			if lc != (setopConvert{}) || rc != (setopConvert{}) {
+				if lhsConvert == nil {
+					lhsConvert, rhsConvert = make([]setopConvert, len(columnTypes)), make([]setopConvert, len(columnTypes))
+				}
+				lhsConvert[i], rhsConvert[i] = lc, rc
+			}
+			continue
+		}
 		// A string-literal column facing an enum column takes the enum (PostgreSQL's unknown
 		// literal, spec/design/enum.md §2); its text is read at execution.
 		l, r := lhs.columnTypes()[i], rhs.columnTypes()[i]
@@ -2349,8 +2364,105 @@ func (db *engine) planSetOp(so *setOp, parent *scope, ctes []*cteBinding, ptypes
 	return &setOpPlan{
 		op: so.Op, all: so.All, lhs: lhs, rhs: rhs,
 		columnNames: columnNames, columnTypes: columnTypes, columnDerivs: columnDerivs, columnTypmods: columnTypmods,
-		order: order, limit: limit, offset: offset,
+		order: order, limit: limit, offset: offset, lhsConvert: lhsConvert, rhsConvert: rhsConvert,
 	}, nil
+}
+
+// unifyHostSetopColumn is host-types.md §5.3 for output column i of a set operation whose arms'
+// column types are l and r: done=false when it does not apply (no host-registered type among them).
+// Otherwise it returns the common type and each arm's conversion to it. A bare string literal column
+// is unknown-typed and read by the common type's input; a failure is located at the arm's column.
+func (db *engine) unifyHostSetopColumn(so *setOp, i int, l, r resolvedType, ptypes *paramTypes) (resolvedType, setopConvert, setopConvert, bool, error) {
+	types := []resolvedType{l, r}
+	literal := []bool{
+		l.kind == rtText && outputColumnIsStringLiteral(so.Lhs, i),
+		r.kind == rtText && outputColumnIsStringLiteral(so.Rhs, i),
+	}
+	if !hostUnifyApplies(types, literal) {
+		return resolvedType{}, setopConvert{}, setopConvert{}, false, nil
+	}
+	var reg *hostRegistry
+	if db.session.env != nil {
+		reg = db.session.env.hosts
+	}
+	arms := []queryExpr{so.Lhs, so.Rhs}
+	common, fail := selectHostCommonType(reg, types, literal, commonType)
+	if fail != nil {
+		mismatch := func(a, b resolvedType) error {
+			return newError(DatatypeMismatch, fmt.Sprintf("%s types %s and %s cannot be matched", setopName(so.Op), rtName(a), rtName(b)))
+		}
+		return resolvedType{}, setopConvert{}, setopConvert{}, true, positionError(fail.err(setopName(so.Op), mismatch), outputColumnLocation(arms[fail.at], i))
+	}
+	var conv [2]setopConvert
+	for k, t := range types {
+		switch {
+		case literal[k] && common.kind == rtHost:
+			// The literal is read at execution; a malformed one is reported here, at the literal.
+			if item := outputColumnUnknownItem(arms[k], i); item != nil {
+				if _, err := hostLiteralConst(common.host, item.Expr); err != nil {
+					return resolvedType{}, setopConvert{}, setopConvert{}, true, err
+				}
+			}
+			conv[k] = setopConvert{input: common.host}
+		case literal[k] || resolvedTypeEqual(t, common) || t.kind == rtNull:
+		case isHostRegistered(t) || isHostRegistered(common):
+			if c := hostImplicitCast(reg, t, common); c != nil {
+				conv[k] = setopConvert{cast: true, fn: c.fn}
+				ptypes.attemptUnsafe = true
+			}
+		}
+	}
+	return common, conv[0], conv[1], true, nil
+}
+
+// setopConvert is one arm column's conversion to a set operation's host common type (host-types.md
+// §5.3): a registered implicit cast's function (cast), or a bare string literal column read by the
+// type's input (input). The zero value converts nothing.
+type setopConvert struct {
+	cast  bool
+	fn    int
+	input *hostTypeEntry
+}
+
+// applySetopConverts converts an arm's rows in place by its columns' host conversions, in row order:
+// each non-NULL value of a cast column is charged the cast function's declared cost before its call,
+// as an element of an array cast is (host-types.md §5.3); a literal column's text is read by the
+// type's input. Every cast column's run prefetches in chunks (extensibility.md §4.2.1).
+func applySetopConverts(reg *hostRegistry, conv []setopConvert, rows [][]Value, m *costMeter) error {
+	for pos, c := range conv {
+		switch {
+		case c.cast:
+			hf := reg.function(c.fn)
+			run := newHostValueRun(hf)
+			at := func(k int) Value { return rows[k][pos] }
+			for k, row := range rows {
+				if row[pos].kind == ValNull {
+					continue
+				}
+				m.Charge(hf.cost)
+				if err := m.Checkpoint(); err != nil {
+					return err
+				}
+				out, err := run.call(k, len(rows), at, m)
+				if err != nil {
+					return err
+				}
+				row[pos] = out
+			}
+		case c.input != nil:
+			for _, row := range rows {
+				if row[pos].kind != ValText {
+					continue
+				}
+				v, err := parseHost(c.input, row[pos].str())
+				if err != nil {
+					return err
+				}
+				row[pos] = v
+			}
+		}
+	}
+	return nil
 }
 
 // execSetOpPlan executes a resolved set operation: run both operands against the outer
@@ -2371,6 +2483,20 @@ func (db *engine) execSetOpPlan(plan *setOpPlan, outer []storedRow, params []Val
 	// LIMIT/OFFSET window drops are released (§5.3).
 	acct := db.session.queryAccount()
 	before := measureRows(acct, left.rows) + measureRows(acct, right.rows)
+	// The combine and the sort charge their per-row keys on a meter that starts from both arms' cost,
+	// so its guard sees the whole statement: every left row, then every right row, unless UNION ALL.
+	// A host conversion to the common type charges its casts first, left arm then right.
+	meter := db.session.newMeter()
+	meter.Accrued = left.cost + right.cost
+	if plan.lhsConvert != nil {
+		reg := db.session.env.hosts
+		if err := applySetopConverts(reg, plan.lhsConvert, left.rows, meter); err != nil {
+			return selectResult{}, err
+		}
+		if err := applySetopConverts(reg, plan.rhsConvert, right.rows, meter); err != nil {
+			return selectResult{}, err
+		}
+	}
 	if err := coerceSetopRows(left.rows, left.columnTypes, plan.columnTypes); err != nil {
 		return selectResult{}, err
 	}
@@ -2382,10 +2508,6 @@ func (db *engine) execSetOpPlan(plan *setOpPlan, outer []storedRow, params []Val
 		return selectResult{}, err
 	}
 
-	// The combine and the sort charge their per-row keys on a meter that starts from both arms' cost,
-	// so its guard sees the whole statement: every left row, then every right row, unless UNION ALL.
-	meter := db.session.newMeter()
-	meter.Accrued = left.cost + right.cost
 	if !(plan.op == setOpUnion && plan.all) {
 		for _, arm := range [][][]Value{left.rows, right.rows} {
 			for _, row := range arm {
@@ -2463,11 +2585,15 @@ func (db *engine) planValues(rows [][]*exprNode, parent *scope, ctes []*cteBindi
 	colDerivs := make([][]deriv, arity)
 	// Per column: each row's typmod, combined after the loop (create-table-as.md §2).
 	colTypmods := make([][]typmod, arity)
+	// Every value resolves first, then each column's types unify in row order (PostgreSQL's
+	// transformValuesClause).
+	cellTypes := make([][]resolvedType, len(rows))
 	for ri, row := range rows {
 		if len(row) != arity {
 			return nil, newError(SyntaxError, "VALUES lists must all be the same length")
 		}
 		resolvedRow := make([]*rExpr, arity)
+		cellTypes[ri] = make([]resolvedType, arity)
 		for ci, val := range row {
 			node, ty, err := resolve(s, *val, nil, &aggCtx{}, ptypes) // forbidden: an aggregate is 42803
 			if err != nil {
@@ -2476,6 +2602,39 @@ func (db *engine) planValues(rows [][]*exprNode, parent *scope, ctes []*cteBindi
 			if node.kind == reParam {
 				colParams[ci] = append(colParams[ci], node.index)
 			}
+			d, err := deriveCollation(s, *val)
+			if err != nil {
+				return nil, err
+			}
+			colDerivs[ci] = append(colDerivs[ci], d)
+			colTypmods[ci] = append(colTypmods[ci], deriveTypmod(s, *val))
+			resolvedRow[ci] = node
+			cellTypes[ri][ci] = ty
+		}
+		resolvedRows[ri] = resolvedRow
+	}
+	for ci := 0; ci < arity; ci++ {
+		// A host-registered type among the column's values unifies by select_common_type, each other
+		// value converted to it (host-types.md §5.3).
+		exprs := make([]exprNode, len(rows))
+		nodes := make([]**rExpr, len(rows))
+		types := make([]resolvedType, len(rows))
+		for ri := range rows {
+			exprs[ri], nodes[ri], types[ri] = *rows[ri][ci], &resolvedRows[ri][ci], cellTypes[ri][ci]
+		}
+		valuesMismatch := func(a, b resolvedType) error {
+			return newError(DatatypeMismatch, fmt.Sprintf("VALUES types %s and %s cannot be matched", rtName(a), rtName(b)))
+		}
+		u, done, err := unifyHostInputs(s, exprs, nodes, types, commonType, "VALUES", valuesMismatch, &aggCtx{}, ptypes)
+		if err != nil {
+			return nil, err
+		}
+		if done {
+			colTypes[ci] = u
+			continue
+		}
+		for ri, row := range rows {
+			val, node, ty := row[ci], resolvedRows[ri][ci], cellTypes[ri][ci]
 			// An enum column reads a bare string literal by enum_in (spec/design/enum.md §2), in
 			// either order: a literal after the column became an enum adapts at once, and an enum
 			// after literal-only rows adapts those rows.
@@ -2513,12 +2672,6 @@ func (db *engine) planValues(rows [][]*exprNode, parent *scope, ctes []*cteBindi
 					}
 				}
 			}
-			d, err := deriveCollation(s, *val)
-			if err != nil {
-				return nil, err
-			}
-			colDerivs[ci] = append(colDerivs[ci], d)
-			colTypmods[ci] = append(colTypmods[ci], deriveTypmod(s, *val))
 			if ri == 0 {
 				colTypes[ci] = ty
 			} else if ty.kind == rtBpchar && colTypes[ci].kind == rtText && allStringLiterals(rows[:ri], ci) {
@@ -2532,9 +2685,8 @@ func (db *engine) planValues(rows [][]*exprNode, parent *scope, ctes []*cteBindi
 				}
 				colTypes[ci] = u
 			}
-			resolvedRow[ci] = node
+			resolvedRows[ri][ci] = node
 		}
-		resolvedRows[ri] = resolvedRow
 	}
 	// Second pass: note each column's bind parameters at the unified column type. A column with no
 	// scalar type (all NULL/param) passes nil — the parameter stays untyped (42P18).

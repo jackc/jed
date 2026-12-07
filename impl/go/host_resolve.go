@@ -728,5 +728,5 @@ func hostArrayCtor(s *scope, array exprNode, t resolvedType, ag *aggCtx, params 
 		}
 		nodes[i], elemTypes[i] = node, ty
 	}
-	return arrayCtorNode(array.RowItems, nodes, elemTypes)
+	return arrayCtorNode(s, array.RowItems, nodes, elemTypes, ag, params)
 }

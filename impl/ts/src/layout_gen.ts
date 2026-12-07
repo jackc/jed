@@ -201,27 +201,31 @@ export interface ScalarLayoutRow {
   equality: number;
   order: number;
   key: number;
+  // PostgreSQL's typcategory (host-types.md §2.4).
+  category: string;
+  // PostgreSQL's typispreferred.
+  preferred: boolean;
 }
 
 // Every built-in scalar, in scalars.toml order.
 export const SCALAR_LAYOUTS: readonly ScalarLayoutRow[] = [
-  { id: "i16", class: "int16", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "i32", class: "int32", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "i64", class: "int64", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "boolean", class: "bool", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "text", class: "varbytes", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "bpchar", class: "varbytes", param: 0, equality: 1, order: 1, key: 1 },
-  { id: "decimal", class: "decimal", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "bytea", class: "varbytes", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "uuid", class: "bytes", param: 16, equality: 0, order: 0, key: 0 },
-  { id: "timestamp", class: "int64", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "timestamptz", class: "int64", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "interval", class: "interval", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "f32", class: "float32", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "f64", class: "float64", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "date", class: "int32", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "time", class: "int64", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "json", class: "varbytes", param: 0, equality: 2, order: 2, key: 0 },
-  { id: "jsonb", class: "jsonb", param: 0, equality: 0, order: 0, key: 0 },
-  { id: "jsonpath", class: "varbytes", param: 0, equality: 2, order: 2, key: 0 },
+  { id: "i16", class: "int16", param: 0, equality: 0, order: 0, key: 0, category: "N", preferred: false },
+  { id: "i32", class: "int32", param: 0, equality: 0, order: 0, key: 0, category: "N", preferred: false },
+  { id: "i64", class: "int64", param: 0, equality: 0, order: 0, key: 0, category: "N", preferred: false },
+  { id: "boolean", class: "bool", param: 0, equality: 0, order: 0, key: 0, category: "B", preferred: true },
+  { id: "text", class: "varbytes", param: 0, equality: 0, order: 0, key: 0, category: "S", preferred: true },
+  { id: "bpchar", class: "varbytes", param: 0, equality: 1, order: 1, key: 1, category: "S", preferred: false },
+  { id: "decimal", class: "decimal", param: 0, equality: 0, order: 0, key: 0, category: "N", preferred: false },
+  { id: "bytea", class: "varbytes", param: 0, equality: 0, order: 0, key: 0, category: "U", preferred: false },
+  { id: "uuid", class: "bytes", param: 16, equality: 0, order: 0, key: 0, category: "U", preferred: false },
+  { id: "timestamp", class: "int64", param: 0, equality: 0, order: 0, key: 0, category: "D", preferred: false },
+  { id: "timestamptz", class: "int64", param: 0, equality: 0, order: 0, key: 0, category: "D", preferred: true },
+  { id: "interval", class: "interval", param: 0, equality: 0, order: 0, key: 0, category: "T", preferred: true },
+  { id: "f32", class: "float32", param: 0, equality: 0, order: 0, key: 0, category: "N", preferred: false },
+  { id: "f64", class: "float64", param: 0, equality: 0, order: 0, key: 0, category: "N", preferred: true },
+  { id: "date", class: "int32", param: 0, equality: 0, order: 0, key: 0, category: "D", preferred: false },
+  { id: "time", class: "int64", param: 0, equality: 0, order: 0, key: 0, category: "D", preferred: false },
+  { id: "json", class: "varbytes", param: 0, equality: 2, order: 2, key: 0, category: "U", preferred: false },
+  { id: "jsonb", class: "jsonb", param: 0, equality: 0, order: 0, key: 0, category: "U", preferred: false },
+  { id: "jsonpath", class: "varbytes", param: 0, equality: 2, order: 2, key: 0, category: "U", preferred: false },
 ];

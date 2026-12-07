@@ -1,8 +1,10 @@
 // Package layouts is jed's test extension for host layout classes (spec/design/host-types.md §11.1):
 // one host type of each class a host may claim besides varbytes — ord16, ord32 and ord64 (the
-// integer classes) and hex3, hex8 and hex16 (bytes(n)) — and two varbytes types of the other kinds
-// (icase, a custom key; opaque, not comparable), with a few functions, a cast pair and an operator, so the corpus can exercise every class's bytes, keys and plans. It has no PostgreSQL
-// counterpart.
+// integer classes) and hex3, hex8 and hex16 (bytes(n)) — two varbytes types of the other kinds
+// (icase, a custom key; opaque, not comparable), and label, a varbytes type of the string category
+// with an implicit cast to text (§2.4, §5.2, §5.3), with a few functions, casts and an operator, so
+// the corpus can exercise every class's bytes, keys and plans and a host type's unification with a
+// built-in one. It has no PostgreSQL counterpart.
 package layouts
 
 import (
@@ -29,6 +31,9 @@ var (
 	// a custom key (its text with ASCII letters lowered), opaque is not comparable.
 	icase  = jed.NewHostType("icase", ComponentID, textInput, textOutput).WithKey(icaseKey)
 	opaque = jed.NewHostType("opaque", ComponentID, textInput, textOutput).NotComparable()
+	// label is a varbytes type of PostgreSQL's string category S, not preferred, with an implicit
+	// cast to text: it unifies with text and fills a built-in text slot as varchar does.
+	label = jed.NewHostType("label", ComponentID, textInput, textOutput).WithCategory('S')
 )
 
 // textInput keeps any text as written: the body is its UTF-8.
@@ -145,12 +150,16 @@ func functions() []function {
 			return jed.ByteaValue(args[0].HostBody()), nil
 		})
 	}
+	add("label_text", []string{"label"}, "text", func(args []jed.Value) (jed.Value, error) {
+		return jed.TextValue(string(args[0].HostBody())), nil
+	})
 	return fs
 }
 
-// Register adds the eight types, their functions, the i64/ord64 casts and `ord64 + i64` to b.
+// Register adds the nine types, their functions, the i64/ord64 casts, the implicit label → text
+// cast and `ord64 + i64` to b.
 func Register(b *jed.EnvironmentBuilder) error {
-	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque} {
+	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label} {
 		if err := b.RegisterType(t); err != nil {
 			return err
 		}
@@ -168,6 +177,9 @@ func Register(b *jed.EnvironmentBuilder) error {
 		return err
 	}
 	if err := b.RegisterCast("ord64", "i64", "ord_value", jed.CastExplicit); err != nil {
+		return err
+	}
+	if err := b.RegisterCast("label", "text", "label_text", jed.CastImplicit); err != nil {
 		return err
 	}
 	return b.RegisterOperator("+", "ord_add", "ord64", "i64")

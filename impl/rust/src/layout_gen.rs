@@ -217,6 +217,10 @@ pub struct ScalarLayoutRow {
     pub equality: u8,
     pub order: u8,
     pub key: u8,
+    /// PostgreSQL's typcategory (host-types.md §2.4).
+    pub category: u8,
+    /// PostgreSQL's typispreferred.
+    pub preferred: bool,
 }
 
 /// Every built-in scalar, in scalars.toml order.
@@ -228,6 +232,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'N',
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "i32",
@@ -236,6 +242,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'N',
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "i64",
@@ -244,6 +252,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'N',
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "boolean",
@@ -252,6 +262,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'B',
+        preferred: true,
     },
     ScalarLayoutRow {
         id: "text",
@@ -260,6 +272,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'S',
+        preferred: true,
     },
     ScalarLayoutRow {
         id: "bpchar",
@@ -268,6 +282,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 1,
         order: 1,
         key: 1,
+        category: b'S',
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "decimal",
@@ -276,6 +292,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'N',
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "bytea",
@@ -284,6 +302,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'U',
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "uuid",
@@ -292,6 +312,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'U',
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "timestamp",
@@ -300,6 +322,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'D',
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "timestamptz",
@@ -308,6 +332,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'D',
+        preferred: true,
     },
     ScalarLayoutRow {
         id: "interval",
@@ -316,6 +342,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'T',
+        preferred: true,
     },
     ScalarLayoutRow {
         id: "f32",
@@ -324,6 +352,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'N',
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "f64",
@@ -332,6 +362,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'N',
+        preferred: true,
     },
     ScalarLayoutRow {
         id: "date",
@@ -340,6 +372,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'D',
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "time",
@@ -348,6 +382,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'D',
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "json",
@@ -356,6 +392,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 2,
         order: 2,
         key: 0,
+        category: b'U',
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "jsonb",
@@ -364,6 +402,8 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 0,
         order: 0,
         key: 0,
+        category: b'U',
+        preferred: false,
     },
     ScalarLayoutRow {
         id: "jsonpath",
@@ -372,5 +412,7 @@ pub const SCALAR_LAYOUTS: &[ScalarLayoutRow] = &[
         equality: 2,
         order: 2,
         key: 0,
+        category: b'U',
+        preferred: false,
     },
 ];

@@ -142,9 +142,33 @@ or text cast is `42804`, and a cast from it to such a type is `0A000`. A type mo
 fails the `CREATE TABLE`. Storing a value of another type is `42804`, a parameter included.
 `EXPLAIN` shows a constant as its quoted text output.
 
-Host types have no type category, so PostgreSQL's preferred-type rule does not apply: when a
-literal could be either of two host types — `abbrev('10.0.0.0/8')` matches both `abbrev(inet)` and
-`abbrev(cidr)` — the call is ambiguous (`42725`). Write the cast: `abbrev('10.0.0.0/8'::cidr)`.
+## Categories and unification
+
+A type may declare PostgreSQL's **category** — one character: `S` string, `N` numeric, `I` network,
+and so on; `U` (user-defined) by default — and whether it is its category's **preferred** type.
+The category matters in two places, both as in PostgreSQL:
+
+- **Choosing between host functions for a literal.** `abbrev('10.0.0.0/8')` matches both
+  `abbrev(inet)` and `abbrev(cidr)`. Both types are of category `I` and `inet` is preferred, so the
+  call takes `abbrev(inet)`. Calls that only built-in functions can take do not use categories.
+- **Combining types.** `CASE`, `COALESCE`, `GREATEST`/`LEAST`, `ARRAY[…]`, a `VALUES` column and
+  `UNION`/`INTERSECT`/`EXCEPT` pick one type for their inputs when a host type is among them. Inputs
+  of different categories do not combine (`42804`). Within a category the result is the type the
+  others reach by an implicit cast, and each input is converted to it: `COALESCE(cidr_col,
+  inet_col)` is `inet`.
+
+| | Go | Rust | TypeScript |
+|---|---|---|---|
+| category | `t.WithCategory('S')` | `.with_category('S')` | `{ …, category: "S" }` |
+| preferred | `t.Preferred()` | `.preferred()` | `{ …, preferred: true }` |
+
+A registered **implicit** cast from a host type to a built-in type also lets a value of the host
+type fill a built-in function's argument of that type. A type of category `S` with an implicit cast
+to `text` then behaves like PostgreSQL's `varchar`: `COALESCE(slug_col, text_col)` is `text`, and
+`length(slug_col)` works, as does the comparison `slug_col = text_col`. Other built-in operators,
+such as `+` or `~`, do not apply these casts.
+
+<CodeTabs topic="host-type-categories" />
 
 ## Reopening without the type
 

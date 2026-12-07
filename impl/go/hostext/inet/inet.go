@@ -20,10 +20,13 @@ import (
 const ComponentID = "jed.example/inet"
 
 // The two types. The kernels build their results from these (HostType.Value), which resolves no
-// type name per value (spec/design/host-types.md §3 "Building a value").
+// type name per value (spec/design/host-types.md §3 "Building a value"). Both are of PostgreSQL's
+// network category I, and inet is its preferred type (§2.4, §11).
 var (
-	inetType = jed.NewHostType("inet", ComponentID, func(text string) ([]byte, error) { return input(text, false) }, func(body []byte) string { return output(body, false) })
-	cidrType = jed.NewHostType("cidr", ComponentID, func(text string) ([]byte, error) { return input(text, true) }, func(body []byte) string { return output(body, true) })
+	inetType = jed.NewHostType("inet", ComponentID, func(text string) ([]byte, error) { return input(text, false) }, func(body []byte) string { return output(body, false) }).
+			WithCategory('I').Preferred()
+	cidrType = jed.NewHostType("cidr", ComponentID, func(text string) ([]byte, error) { return input(text, true) }, func(body []byte) string { return output(body, true) }).
+			WithCategory('I')
 )
 
 // Register adds the inet and cidr types, their functions, casts, operators and the inet_ops GiST

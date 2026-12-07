@@ -480,3 +480,87 @@ func TestHostTypeKeyKinds(t *testing.T) {
 		t.Fatalf("lookup by key: %v", rows.Err())
 	}
 }
+
+// TestHostTypeCategory covers a type's category registration (host-types.md §2.4) and a host
+// argument in a built-in function's slot (§5.2): it fits through the one registered implicit cast
+// into a member type of the slot's family, and casts reaching two member types admit neither.
+func TestHostTypeCategory(t *testing.T) {
+	in := func(s string) ([]byte, error) { return []byte(s), nil }
+	out := func(b []byte) string { return string(b) }
+	for _, c := range []byte{0, 0x1F, 0x7F, 0x80} {
+		err := jed.NewEnvironmentBuilder().RegisterType(jed.NewHostType("k", "test/k", in, out).WithCategory(c))
+		var ee *jed.EngineError
+		if !errors.As(err, &ee) || ee.State.Code() != "22023" || !strings.Contains(ee.Message, "category") {
+			t.Errorf("category %#x: got %v, want 22023", c, err)
+		}
+	}
+	for _, c := range []byte{' ', 'N', '~'} {
+		if err := jed.NewEnvironmentBuilder().RegisterType(jed.NewHostType("k", "test/k", in, out).WithCategory(c).Preferred()); err != nil {
+			t.Errorf("category %q: %v", c, err)
+		}
+	}
+
+	// one casts implicitly to i64 only; two to i32 and i64, two members of abs's integer family.
+	b := jed.NewEnvironmentBuilder()
+	for _, name := range []string{"one", "two", "other"} {
+		if err := b.RegisterType(jed.NewHostType(name, "test/"+name, in, out)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	toInt := func(args []jed.Value) (jed.Value, error) {
+		n, err := strconv.ParseInt(string(args[0].HostBody()), 10, 64)
+		return jed.IntValue(n), err
+	}
+	for _, f := range []struct{ name, arg, result string }{
+		{"one_i64", "one", "i64"}, {"two_i32", "two", "i32"}, {"two_i64", "two", "i64"}, {"abs", "other", "i64"},
+	} {
+		if err := b.RegisterFunction(jed.NewHostFunction(f.name, []string{f.arg}, f.result, toInt)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct{ source, target, fn string }{{"one", "i64", "one_i64"}, {"two", "i32", "two_i32"}, {"two", "i64", "two_i64"}} {
+		if err := b.RegisterCast(c.source, c.target, c.fn, jed.CastImplicit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := jed.CreateMemory(jed.MemoryOptions{Environment: b.Build()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, sql := range []string{
+		"CREATE TABLE t (a one, b two)",
+		"INSERT INTO t VALUES ('3', '3')",
+	} {
+		if _, err := db.Exec(context.Background(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct{ sql, want string }{
+		// repeat's resolution, and abs's argument-coercion pass beside the host abs(other).
+		{"SELECT repeat('x', a), abs(a) FROM t", "xxx|3"},
+		{"SELECT repeat('x', b) FROM t", "42883"},
+		{"SELECT abs(b) FROM t", "42883"},
+	} {
+		got := ""
+		rows, err := db.Query(context.Background(), c.sql)
+		if err != nil {
+			got = stateOf(err)
+		} else {
+			for rows.Next() {
+				var cells []string
+				for _, v := range rows.Row() {
+					cells = append(cells, v.String())
+				}
+				got = strings.Join(cells, "|")
+			}
+			if err := rows.Err(); err != nil {
+				got = stateOf(err)
+			}
+			rows.Close()
+		}
+		if got != c.want {
+			t.Errorf("%s: got %q, want %q", c.sql, got, c.want)
+		}
+	}
+}

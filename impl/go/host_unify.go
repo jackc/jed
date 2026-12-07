@@ -1,0 +1,331 @@
+package jed
+
+import "fmt"
+
+// Unifying a host type with other types (spec/design/host-types.md §5.3): where a host-registered
+// type is among the inputs of CASE, COALESCE, GREATEST/LEAST, ARRAY[…], a VALUES column or a
+// set-operation column, PostgreSQL's select_common_type over categories (§2.4) and implicit casts
+// replaces jed's built-in rule. With no host-registered type among the inputs the built-in rule
+// runs unchanged.
+
+// builtinUnify is a form's built-in pairwise rule (commonType, or the array-element rule), which
+// answers "an implicit cast reaches Y from X" for two built-in types.
+type builtinUnify func(a, b resolvedType) (resolvedType, bool)
+
+// arrayElementPair is the ARRAY[…] constructor's built-in rule over one pair.
+func arrayElementPair(a, b resolvedType) (resolvedType, bool) {
+	t, err := unifyArrayElementTypes([]resolvedType{a, b})
+	return t, err == nil
+}
+
+// isHostRegistered reports a host-registered type (not a preloaded one, which is a built-in type).
+func isHostRegistered(t resolvedType) bool {
+	return t.kind == rtHost && t.host != nil && !t.host.preloaded()
+}
+
+// hostUnifyApplies reports whether §5.3 decides the common type of the inputs types: a
+// host-registered type is among the inputs that are neither a bare NULL nor a bare string literal
+// (literal marks those, nil for none), and they are not all one type or a literal is to adapt.
+func hostUnifyApplies(types []resolvedType, literal []bool) bool {
+	host, mixed, lit := false, false, false
+	var first *resolvedType
+	for i := range types {
+		if literal != nil && literal[i] {
+			lit = true
+			continue
+		}
+		if types[i].kind == rtNull {
+			continue
+		}
+		host = host || isHostRegistered(types[i])
+		if first == nil {
+			first = &types[i]
+		} else if !resolvedTypeEqual(*first, types[i]) {
+			mixed = true
+		}
+	}
+	return host && (mixed || lit)
+}
+
+// hostReaches reports whether an implicit cast reaches y from x (§5.3): x is y, a registered
+// implicit cast x → y, or, for two built-in types, the form's built-in rule unifying them as y.
+func hostReaches(reg *hostRegistry, x, y resolvedType, builtin builtinUnify) bool {
+	if resolvedTypeEqual(x, y) {
+		return true
+	}
+	if !isHostRegistered(x) && !isHostRegistered(y) {
+		if u, ok := builtin(x, y); ok && resolvedTypeEqual(u, y) {
+			return true
+		}
+		u, ok := builtin(y, x)
+		return ok && resolvedTypeEqual(u, y)
+	}
+	return hostImplicitCast(reg, x, y) != nil
+}
+
+// hostImplicitCast is the registered implicit cast from x to y, or nil.
+func hostImplicitCast(reg *hostRegistry, x, y resolvedType) *hostCastEntry {
+	xs, ok1 := sigOfResolved(x)
+	ys, ok2 := sigOfResolved(y)
+	if !ok1 || !ok2 {
+		return nil
+	}
+	return reg.implicitCast(xs, ys)
+}
+
+// hostUnifyFailure is where §5.3 failed: the input at index at, either of another category than
+// the candidate's (category, 42804) or with no implicit cast to the common type (42846). from and
+// to name the two types for the message.
+type hostUnifyFailure struct {
+	at       int
+	category bool
+	from, to resolvedType
+}
+
+// selectHostCommonType is §5.3's select_common_type over types in PostgreSQL's scan order, a bare
+// NULL and (literal) a bare string literal taking no part. fail is nil on success.
+func selectHostCommonType(reg *hostRegistry, types []resolvedType, literal []bool, builtin builtinUnify) (resolvedType, *hostUnifyFailure) {
+	skip := func(i int) bool { return types[i].kind == rtNull || (literal != nil && literal[i]) }
+	cand := -1
+	var cat byte
+	var pref bool
+	for i, t := range types {
+		if skip(i) {
+			continue
+		}
+		if cand < 0 {
+			cand = i
+			cat, pref = typeCategory(t)
+			continue
+		}
+		if resolvedTypeEqual(t, types[cand]) {
+			continue
+		}
+		ncat, npref := typeCategory(t)
+		if ncat != cat {
+			return resolvedType{}, &hostUnifyFailure{at: i, category: true, from: types[cand], to: t}
+		}
+		if !pref && hostReaches(reg, types[cand], t, builtin) && !hostReaches(reg, t, types[cand], builtin) {
+			cand, cat, pref = i, ncat, npref
+		}
+	}
+	common := types[cand]
+	for i, t := range types {
+		if !skip(i) && !hostReaches(reg, t, common, builtin) {
+			return resolvedType{}, &hostUnifyFailure{at: i, from: t, to: common}
+		}
+	}
+	return common, nil
+}
+
+// err is the failure's error: a category mismatch is the form's own 42804 (mismatch, given the
+// candidate type and the input's), an input with no implicit cast to the common type PostgreSQL's
+// 42846 "<form> could not convert type X to Y" (coerce_to_common_type).
+func (f *hostUnifyFailure) err(form string, mismatch func(a, b resolvedType) error) error {
+	if f.category {
+		return mismatch(f.from, f.to)
+	}
+	return newError(CannotCoerce, fmt.Sprintf("%s could not convert type %s to %s", form, rtName(f.from), rtName(f.to)))
+}
+
+// fixedMismatch is a form's category-mismatch 42804 whose message names no type.
+func fixedMismatch(msg string) func(a, b resolvedType) error {
+	return func(resolvedType, resolvedType) error { return typeError(msg) }
+}
+
+// convertToCommon converts node, an input of type from, to the common type to (§5.3 "Conversion"):
+// wrapped in the registered implicit cast when either is host-registered; a bpchar to text is
+// stripped. Any other built-in pair is converted by the form itself (an integer to decimal, an f32
+// to f64), so node is returned unchanged. cast reports a host cast was applied.
+func convertToCommon(reg *hostRegistry, node *rExpr, from, to resolvedType) (out *rExpr, cast bool) {
+	if resolvedTypeEqual(from, to) || from.kind == rtNull {
+		return node, false
+	}
+	if isHostRegistered(from) || isHostRegistered(to) {
+		if c := hostImplicitCast(reg, from, to); c != nil {
+			return hostCastNode(reg, c, node), true
+		}
+		return node, false
+	}
+	if from.kind == rtBpchar && to.kind == rtText {
+		return bpcharToText(node), false
+	}
+	return node, false
+}
+
+// adaptLiteralToCommon reads a bare string literal as the common type: a host type's input, or the
+// literal resolved in that type's context.
+func adaptLiteralToCommon(s *scope, e exprNode, to resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	if to.kind == rtHost {
+		node, err := hostLiteralConst(to.host, e)
+		return node, to, err
+	}
+	if to.kind == rtText {
+		return &rExpr{kind: reConstText, cText: e.Literal.Str}, to, nil
+	}
+	ctx := ctxOf(to)
+	node, t, err := resolve(s, e, ctx, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	if !resolvedTypeEqual(t, to) {
+		return nil, resolvedType{}, newError(CannotCoerce, fmt.Sprintf("could not convert type %s to %s", rtName(t), rtName(to)))
+	}
+	return node, t, nil
+}
+
+// literalMask marks the bare string literals among exprs, or returns nil when there are none.
+func literalMask(exprs []exprNode) []bool {
+	var out []bool
+	for i, e := range exprs {
+		if e.Kind == exprLiteral && e.Literal != nil && e.Literal.Kind == literalText {
+			if out == nil {
+				out = make([]bool, len(exprs))
+			}
+			out[i] = true
+		}
+	}
+	return out
+}
+
+// unifyHostInputs is §5.3 for a form whose inputs are resolved nodes (CASE, COALESCE,
+// GREATEST/LEAST, ARRAY[…], a VALUES column): exprs, nodes and types are parallel and in
+// PostgreSQL's scan order. done=false (nothing changed) when §5.3 does not apply. Otherwise each
+// input not of the common type is converted in place (a literal read as the common type, a host
+// value wrapped in its implicit cast) and types updated; a failure is located at its input.
+func unifyHostInputs(s *scope, exprs []exprNode, nodes []**rExpr, types []resolvedType, builtin builtinUnify, form string, mismatch func(a, b resolvedType) error, ag *aggCtx, params *paramTypes) (resolvedType, bool, error) {
+	literal := literalMask(exprs)
+	if !hostUnifyApplies(types, literal) {
+		return resolvedType{}, false, nil
+	}
+	reg := hostRegistryOf(s)
+	common, fail := selectHostCommonType(reg, types, literal, builtin)
+	if fail != nil {
+		return resolvedType{}, true, positionError(fail.err(form, mismatch), exprLocation(exprs[fail.at]))
+	}
+	for i := range types {
+		if literal != nil && literal[i] {
+			if resolvedTypeEqual(types[i], common) {
+				continue
+			}
+			node, t, err := adaptLiteralToCommon(s, exprs[i], common, ag, params)
+			if err != nil {
+				return resolvedType{}, true, positionError(err, exprLocation(exprs[i]))
+			}
+			*nodes[i], types[i] = node, t
+			continue
+		}
+		out, cast := convertToCommon(reg, *nodes[i], types[i], common)
+		if out != *nodes[i] {
+			*nodes[i], types[i] = out, common
+		}
+		if cast && params != nil {
+			params.attemptUnsafe = true
+		}
+	}
+	return common, true, nil
+}
+
+// hostSlotArgs brings each host-registered argument of a built-in function call into its slot
+// through a registered implicit cast (host-types.md §5.2) ahead of the function's own resolver,
+// many of which take the argument's type as given (upper, the string and array functions): an
+// argument no catalog row of the call's name and arity accepts as it is, and whose implicit casts
+// reach the slot's family in those rows by exactly one cast, is read through that cast. A call with
+// host functions of its name and arity is left to the argument-coercion pass, which scores the
+// same conversion against them (arg-coercion.md §4.2). fc is returned unchanged when nothing
+// converts; otherwise a copy with the converted arguments.
+func hostSlotArgs(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) *funcCallExpr {
+	reg := hostRegistryOf(s)
+	if reg == nil || !reg.castsHostToBuiltin() || len(fc.Args) == 0 || fc.Star || len(reg.overloads(fc.Name, len(fc.Args))) > 0 {
+		return fc
+	}
+	var rows []*operatorDesc
+	for i := range operators {
+		o := &operators[i]
+		if o.Kind == "function" && o.Name == fc.Name && !o.Variadic && len(o.ArgFamilies) == len(fc.Args) {
+			rows = append(rows, o)
+		}
+	}
+	if len(rows) == 0 {
+		return fc
+	}
+	var out *funcCallExpr
+	for i, a := range fc.Args {
+		if isAdaptableOperand(*a) || (a.Kind == exprLiteral && a.Literal != nil && a.Literal.Kind == literalNull) {
+			continue
+		}
+		// A call of a built-in scalar function returns a built-in type: no probe (which would
+		// resolve nested calls once per level).
+		if a.Kind == exprFuncCall && a.FuncCall != nil && isScalarFuncName(a.FuncCall.Name) && !isAggregateName(a.FuncCall.Name) &&
+			len(reg.overloads(a.FuncCall.Name, len(a.FuncCall.Args))) == 0 {
+			continue
+		}
+		// A probe of the argument's type: the function's resolver resolves it again (and reports any
+		// error, perhaps with a type hint the probe lacks), so what the probe collected is dropped.
+		pr, seen := s.hostProbes[a]
+		if !seen {
+			m := ag.mark()
+			_, t, err := resolve(s, *a, nil, ag, params)
+			ag.rewind(m)
+			pr = hostProbe{t: t, ok: err == nil}
+			if s.hostProbes == nil {
+				s.hostProbes = map[*exprNode]hostProbe{}
+			}
+			s.hostProbes[a] = pr
+		}
+		t := pr.t
+		if !pr.ok || !isHostRegistered(t) {
+			continue
+		}
+		var cast *hostCastEntry
+		usable := true
+		for _, o := range rows {
+			fam := o.ArgFamilies[i]
+			if familyMatches(fam, t) {
+				usable = false // a row takes the host value as it is
+				break
+			}
+			if c := hostSlotCast(reg, t.host, fam); c != nil {
+				if cast != nil && cast != c {
+					usable = false
+					break
+				}
+				cast = c
+			}
+		}
+		if !usable || cast == nil {
+			continue
+		}
+		if out == nil {
+			cp := *fc
+			cp.Args = append([]*exprNode(nil), fc.Args...)
+			out = &cp
+		}
+		out.Args[i] = &exprNode{Kind: exprCast, Pos: a.Pos, Cast: &castExpr{Inner: *a, TypeName: cast.target.CanonicalName(), CastPos: a.Pos}}
+	}
+	if out == nil {
+		return fc
+	}
+	return out
+}
+
+// hostProbe is one memoized probe: the argument's type, and whether it resolved.
+type hostProbe struct {
+	t  resolvedType
+	ok bool
+}
+
+// castsHostToBuiltin reports a registered implicit cast from a host-registered type to a built-in
+// one, the only conversion hostSlotArgs applies.
+func (r *hostRegistry) castsHostToBuiltin() bool {
+	if r == nil {
+		return false
+	}
+	for i := range r.casts {
+		c := &r.casts[i]
+		if c.context == CastImplicit && c.source.isHost() && !c.target.isHost() {
+			return true
+		}
+	}
+	return false
+}

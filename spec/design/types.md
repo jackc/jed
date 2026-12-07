@@ -207,7 +207,10 @@ PostgreSQL unknown-literal rule); a same-family non-integer pair (`text`/`boolea
 unifiable pairs is exactly the `comparable` matrix in [../types/compare.toml](../types/compare.toml)
 (plus the all-NULL→`text` rule), so unification never admits a pairing the engine could not also
 compare. The full contract — value conversion, per-value display scale, NULL-safe row identity —
-is in grammar.md §25 and [cost.md](cost.md) §3.
+is in grammar.md §25 and [cost.md](cost.md) §3. When a host type is among the inputs (of a set operation, `CASE`,
+`COALESCE`, `GREATEST`/`LEAST`, `VALUES` or `ARRAY[…]`), PostgreSQL's `select_common_type` over
+categories and implicit casts decides instead ([host-types.md §5.3](host-types.md)); this rule is
+its built-in step.
 
 ## 5. Coercion / casts
 

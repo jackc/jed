@@ -136,6 +136,10 @@ type scope struct {
 	// stored key bytes and partial-index membership never change meaning under the query-side
 	// function propagation.
 	storageCollation bool
+	// hostProbes memoizes hostSlotArgs's probe of a function argument resolved against this scope,
+	// keyed by its AST node (host-types.md §5.2): each argument is probed at most once per scope, so
+	// nested calls resolve in quadratic, not exponential, time.
+	hostProbes map[*exprNode]hostProbe
 	// subqueryDerivs records each scalar subquery resolved against this scope, keyed by its AST
 	// node, with its output column's collation derivation (spec/design/collation.md §1 "Scalar
 	// subqueries") and typmod (spec/design/create-table-as.md §2). resolve records them when it plans
@@ -2215,9 +2219,13 @@ func resolveFirstNode(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (fir
 			elemTypes[i] = f.ty
 			shapes[i] = typedShape{ty: f.ty, shape: f.shape}
 		}
-		node, ty, err := arrayCtorNode(e.RowItems, nodes, elemTypes)
+		node, ty, err := arrayCtorNode(s, e.RowItems, nodes, elemTypes, ag, params)
 		if err != nil {
 			return firstPass{}, err
+		}
+		// An item converted to a host common type (host-types.md §5.3) is kept as converted.
+		for i := range shapes {
+			shapes[i].ty = elemTypes[i]
 		}
 		return firstPass{node: node, ty: ty, shape: firstShape{kind: shapeArray, items: shapes}}, nil
 	case e.Kind == exprCollate:
@@ -2280,7 +2288,7 @@ func reResolveNode(s *scope, e exprNode, ctx *scalarType, first firstPass, ag *a
 			nodes[i] = node
 			elemTypes[i] = ty
 		}
-		return arrayCtorNode(e.RowItems, nodes, elemTypes)
+		return arrayCtorNode(s, e.RowItems, nodes, elemTypes, ag, params)
 	case e.Kind == exprCollate && first.shape.kind == shapeWrap:
 		f := firstPass{node: first.node, ty: first.shape.inner.ty, shape: first.shape.inner.shape}
 		inner, ty, err := reResolve(s, e.Collate.Inner, ctx, f, ag, params)
@@ -2304,10 +2312,19 @@ func reResolveNode(s *scope, e exprNode, ctx *scalarType, first firstPass, ag *a
 // item types unify; items that are themselves arrays make a nested (multidim-stacking) constructor
 // whose result is the SAME array type (dimension-agnostic, §2/§4), otherwise a flat 1-D array of the
 // unified element.
-func arrayCtorNode(items []exprNode, nodes []*rExpr, elemTypes []resolvedType) (*rExpr, resolvedType, error) {
-	common, err := unifyArrayElementTypes(elemTypes)
+//
+// A host-registered element type among others unifies by select_common_type, each other element
+// converted to it (host-types.md §5.3).
+func arrayCtorNode(s *scope, items []exprNode, nodes []*rExpr, elemTypes []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	common, hostUnified, err := unifyHostInputs(s, items, argNodePtrs(nodes), elemTypes, arrayElementPair, "ARRAY", fixedMismatch("array elements must all be of the same type"), ag, params)
 	if err != nil {
-		return nil, resolvedType{}, positionError(err, mismatchLocation(elemTypes, items, arrayElementTypesUnify))
+		return nil, resolvedType{}, err
+	}
+	if !hostUnified {
+		common, err = unifyArrayElementTypes(elemTypes)
+		if err != nil {
+			return nil, resolvedType{}, positionError(err, mismatchLocation(elemTypes, items, arrayElementTypesUnify))
+		}
 	}
 	if common.kind == rtArray {
 		return &rExpr{kind: reArray, sargs: nodes, nested: true}, common, nil
@@ -2864,7 +2881,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			nodes[i] = node
 			elemTypes[i] = ty
 		}
-		return arrayCtorNode(e.RowItems, nodes, elemTypes)
+		return arrayCtorNode(s, e.RowItems, nodes, elemTypes, ag, params)
 	case exprFuncCall:
 		// A hypothetical-set aggregate (rank/dense_rank/percent_rank/cume_dist — aggregates.md §19) is
 		// one of these window-function names used WITH a WITHIN GROUP clause; that clause routes it
@@ -4181,8 +4198,39 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			rels = &rExpr{kind: reConstNull}
 			resultTypes = append(resultTypes, resolvedType{kind: rtNull})
 		}
-		// A bare string literal result beside an enum one reads as that enum (enum.md §2).
+		// A host-registered result type among others unifies by PostgreSQL's select_common_type,
+		// which scans the ELSE first (host-types.md §5.3).
+		last := len(resultTypes) - 1
+		var unified resolvedType
+		hostUnified := false
 		{
+			exprs := make([]exprNode, 0, len(arms)+1)
+			nodes := make([]**rExpr, 0, len(arms)+1)
+			types := make([]resolvedType, 0, len(arms)+1)
+			if e.Case.Els != nil {
+				exprs = append(exprs, *e.Case.Els)
+			} else {
+				exprs = append(exprs, exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalNull}})
+			}
+			nodes = append(nodes, &rels)
+			types = append(types, resultTypes[last])
+			for i, w := range e.Case.Whens {
+				exprs = append(exprs, w.Result)
+				nodes = append(nodes, &arms[i].result)
+				types = append(types, resultTypes[i])
+			}
+			u, done, err := unifyHostInputs(s, exprs, nodes, types, commonType, "CASE/WHEN", fixedMismatch("CASE result types must be compatible"), ag, params)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			if done {
+				unified, hostUnified = u, true
+				resultTypes[last] = types[0]
+				copy(resultTypes[:last], types[1:])
+			}
+		}
+		// A bare string literal result beside an enum one reads as that enum (enum.md §2).
+		if !hostUnified {
 			exprs := make([]exprNode, 0, len(arms)+1)
 			nodes := make([]**rExpr, 0, len(arms)+1)
 			for i, w := range e.Case.Whens {
@@ -4200,7 +4248,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			}
 			// bpchar / text results unify by PostgreSQL's rule, which scans the ELSE first
 			// (transformCaseExpr — bpchar.md §5).
-			last := len(resultTypes) - 1
 			order := make([]int, 0, len(resultTypes))
 			order = append(order, last)
 			for i := 0; i < last; i++ {
@@ -4208,7 +4255,10 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			}
 			adaptBpcharArms(exprs, nodes, resultTypes, order)
 		}
-		unified, err := unifyCaseTypes(resultTypes, "CASE result types must be compatible")
+		var err error
+		if !hostUnified {
+			unified, err = unifyCaseTypes(resultTypes, "CASE result types must be compatible")
+		}
 		if err != nil {
 			// PostgreSQL scans the ELSE result first, then the THEN results in order.
 			types := append([]resolvedType{resultTypes[len(resultTypes)-1]}, resultTypes[:len(resultTypes)-1]...)
@@ -4260,13 +4310,21 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			args = append(args, ra)
 			argTypes = append(argTypes, aty)
 		}
-		if err := adaptLiteralsToEnum(e.Coalesce, argNodePtrs(args), argTypes); err != nil {
+		// A host-registered argument type among others unifies by select_common_type (host-types.md
+		// §5.3).
+		unified, hostUnified, err := unifyHostInputs(s, e.Coalesce, argNodePtrs(args), argTypes, commonType, "COALESCE", fixedMismatch("COALESCE types must be compatible"), ag, params)
+		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		adaptBpcharArms(e.Coalesce, argNodePtrs(args), argTypes, identityOrder(len(args)))
-		unified, err := unifyCaseTypes(argTypes, "COALESCE types must be compatible")
-		if err != nil {
-			return nil, resolvedType{}, positionError(err, mismatchLocation(argTypes, e.Coalesce, caseTypesUnify))
+		if !hostUnified {
+			if err := adaptLiteralsToEnum(e.Coalesce, argNodePtrs(args), argTypes); err != nil {
+				return nil, resolvedType{}, err
+			}
+			adaptBpcharArms(e.Coalesce, argNodePtrs(args), argTypes, identityOrder(len(args)))
+			unified, err = unifyCaseTypes(argTypes, "COALESCE types must be compatible")
+			if err != nil {
+				return nil, resolvedType{}, positionError(err, mismatchLocation(argTypes, e.Coalesce, caseTypesUnify))
+			}
 		}
 		// A mixed-width float COALESCE is f64: widen the f32 arguments (as CASE).
 		if unified.kind == rtFloat64 {
@@ -4305,13 +4363,21 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			args = append(args, ra)
 			argTypes = append(argTypes, aty)
 		}
-		if err := adaptLiteralsToEnum(e.GreatestLeast, argNodePtrs(args), argTypes); err != nil {
+		// A host-registered argument type among others unifies by select_common_type (host-types.md
+		// §5.3).
+		unified, hostUnified, err := unifyHostInputs(s, e.GreatestLeast, argNodePtrs(args), argTypes, commonType, strings.ToUpper(name), fixedMismatch(strings.ToUpper(name)+" types must be compatible"), ag, params)
+		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		adaptBpcharArms(e.GreatestLeast, argNodePtrs(args), argTypes, identityOrder(len(args)))
-		unified, err := unifyCaseTypes(argTypes, strings.ToUpper(name)+" types must be compatible")
-		if err != nil {
-			return nil, resolvedType{}, positionError(err, mismatchLocation(argTypes, e.GreatestLeast, caseTypesUnify))
+		if !hostUnified {
+			if err := adaptLiteralsToEnum(e.GreatestLeast, argNodePtrs(args), argTypes); err != nil {
+				return nil, resolvedType{}, err
+			}
+			adaptBpcharArms(e.GreatestLeast, argNodePtrs(args), argTypes, identityOrder(len(args)))
+			unified, err = unifyCaseTypes(argTypes, strings.ToUpper(name)+" types must be compatible")
+			if err != nil {
+				return nil, resolvedType{}, positionError(err, mismatchLocation(argTypes, e.GreatestLeast, caseTypesUnify))
+			}
 		}
 		// The winner is chosen by the unified type's total order, so a non-orderable type
 		// (json/jsonpath) or an incomparable pair is 42883/42804 HERE — never silently mis-ordered
