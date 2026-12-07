@@ -2495,6 +2495,19 @@ still built from the gathered values: in-hand lane − batch is Go −3 µs, Rus
 pulled, Go −2 µs, Rust +6 µs, TS +2 µs. Viewing stored regions directly is the follow-on where
 lanes would pay.
 
+### Host aggregates (layout-classes.md §13.6)
+
+Step 6b threads the host registry into every syntactic aggregate check and adds a host plan to the
+accumulator. A built-in statement pays one empty-registry test per check. The same 51 lanes ran
+twice, alternating base (`64896aed7`, step 6a) and after (`a16551354`), over the same v70 datasets;
+every checksum agrees. Geomean of the per-lane minimum: Go +1.73%, Rust +0.27%, TS −0.35%. The
+lanes over 5% in either direction were re-run three times alternating, pinned to one core. These
+were the six Go lanes from +11% to +46% (`decimal_group_by`, `distinct_on_pk_limit`,
+`grouped_pushdown_pk_residual`, `hash_join_nested_fallback`, `gin_bytea_contains`,
+`uuid_pk_lookup`) and TS `setop_pushdown_pk` (+22%). Every one was within ±1% except
+`decimal_group_by_ordered` (−2.7%) and `uuid_pk_lookup` (−6.8%, a sub-microsecond lane). Step 6b
+adds no lanes, because the host aggregates are not on a built-in path.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
