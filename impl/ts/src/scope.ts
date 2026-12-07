@@ -299,6 +299,10 @@ export class Scope {
   // again. Keyed by identity: a lookup always follows the resolve of the same node, which overwrites
   // any stale entry.
   subqueryDerivs: Map<QueryExpr, { deriv: Deriv; typmod: Typmod }> = new Map();
+  // hostSlotArgs's probe of a function argument resolved against this scope, keyed by its AST node
+  // (host-types.md §5.2): each argument is probed at most once per scope, so nested calls resolve in
+  // quadratic, not exponential, time. Null until the first probe.
+  hostProbes: Map<Expr, { t: ResolvedType; ok: boolean }> | null = null;
   // Set on a LATERAL FENCE only (spec/design/grammar.md §15): the empty scope a parenthesized join's
   // body is planned against when the join is not the first item of its FROM. The fence hides the
   // relations to the join's left from the body's ON clauses and non-LATERAL items (PostgreSQL's

@@ -8340,6 +8340,28 @@ pub(crate) struct SetOpPlan {
     pub(crate) order: Vec<SortKey>,
     pub(crate) limit: Option<i64>,
     pub(crate) offset: Option<i64>,
+    /// Each arm's per-column conversion to a host common type (host-types.md §5.3), applied as the
+    /// arm's rows arrive; `None` when no column converts.
+    pub(crate) convert: Option<SetopConverts>,
+}
+
+/// A set operation's per-column conversions to a host common type, one per arm (host-types.md
+/// §5.3).
+pub(crate) struct SetopConverts {
+    pub(crate) lhs: Vec<SetopConvert>,
+    pub(crate) rhs: Vec<SetopConvert>,
+}
+
+/// One arm column's conversion to a set operation's host common type (host-types.md §5.3).
+#[derive(Clone, Default, PartialEq)]
+pub(crate) enum SetopConvert {
+    /// Nothing converts.
+    #[default]
+    None,
+    /// A registered implicit cast's function (its host function id).
+    Cast(usize),
+    /// A bare string literal column read by the type's input.
+    Input(HostEntry),
 }
 
 /// A pull-based row cursor (Volcano-style): `next` yields one row, `None` at end of stream. The

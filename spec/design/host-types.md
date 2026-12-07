@@ -778,8 +778,10 @@ type. This doc describes what is built and is edited as each step of that design
   order over class equality), custom keys and non-comparable types on the fixed-width classes, and
   host `equal`/`hash`/`compare` methods as fast paths beside a custom key (§2.3), each when a type
   needs one.
-- A built-in operator's operand converted through a registered implicit host cast (§5.2), with
-  [layout-classes.md §8](layout-classes.md)'s operator items.
+- A built-in operator's operand (`LIKE`, `~` and the other operators included) and a built-in
+  aggregate's argument (`string_agg(label_col, ',')`) converted through a registered implicit host
+  cast (§5.2), with [layout-classes.md §8](layout-classes.md)'s operator items; PostgreSQL converts
+  both.
 - §5.3's unification beyond a top-level host type: containers of host types (`cidr[]` with
   `inet[]`, which PostgreSQL unifies through the element cast) and a recursive CTE's terms keep the
   built-in rule (`42804`).

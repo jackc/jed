@@ -12,7 +12,7 @@
 
 import { encodeInt, encodeTerminated } from "./encoding.ts";
 import { EngineError, engineError } from "./errors.ts";
-import { LAYOUT_CLASSES, type LayoutClass } from "./layout_gen.ts";
+import { LAYOUT_CLASSES, type LayoutClass, SCALAR_LAYOUTS } from "./layout_gen.ts";
 import { ALL_SCALAR_TYPES, type ScalarType, scalarTypeFromName } from "./types.ts";
 import { parseUuid, renderUuid } from "./uuid.ts";
 import type { Value } from "./value.ts";
@@ -39,7 +39,13 @@ export type HostIntOutput = (v: bigint) => string;
 // (host-types.md §2). `version` defaults to 0; bump it when a change to the body format or its byte
 // order would make stored values or index entries wrong. `class` is the type's layout class
 // (host-types.md §2.1): "varbytes" (the default) or "bytes(n)", 1 ≤ n ≤ 255, take a byte input and
-// output; "int16", "int32" and "int64" an integer (bigint) input and output.
+// output; "int16", "int32" and "int64" an integer (bigint) input and output. `category` and
+// `preferred` are PostgreSQL's typcategory and typispreferred (host-types.md §2.4): one printable
+// ASCII character, "U" (user-defined) by default, and false by default. The upper-case letters are
+// PostgreSQL's own categories (N numeric, S string, I network, …), and a type may claim one to join
+// it. The category steers which host candidate an unknown argument selects and how the type unifies
+// with others in CASE, COALESCE, VALUES and set operations; a preferred type is its category's
+// preferred one, as text is among the string types.
 export type HostTypeSpec = HostBytesTypeSpec | HostIntTypeSpec;
 
 // HostTypeKey is a host type's custom key (spec/design/host-types.md §2.3): a total function of a
@@ -58,6 +64,8 @@ export interface HostBytesTypeSpec {
   output: HostTypeOutput;
   key?: HostTypeKey;
   comparable?: boolean;
+  category?: string;
+  preferred?: boolean;
 }
 
 // HostIntTypeSpec registers a type of an integer class. `key` and `comparable: false` are varbytes
@@ -71,6 +79,8 @@ export interface HostIntTypeSpec {
   output: HostIntOutput;
   key?: HostTypeKey;
   comparable?: boolean;
+  category?: string;
+  preferred?: boolean;
 }
 
 // HOST_CLASS_OF_CODE maps a host descriptor's class byte to its class, for the classes a host may
@@ -212,6 +222,10 @@ export class HostTypeEntry {
   readonly key: HostTypeKey | null;
   readonly customKey: boolean;
   readonly comparable: boolean;
+  // PostgreSQL's typcategory and typispreferred (host-types.md §2.4): "U" and false unless the
+  // registration sets them; a preloaded type takes its scalars.toml pair.
+  readonly category: string;
+  readonly preferred: boolean;
 
   constructor(
     name: string,
@@ -226,6 +240,8 @@ export class HostTypeEntry {
     intOutput: HostIntOutput | null = null,
     preload: Preload | null = null,
     key: HostTypeKey | null = null,
+    category = "U",
+    preferred = false,
   ) {
     this.name = name;
     this.componentId = componentId;
@@ -249,6 +265,8 @@ export class HostTypeEntry {
     this.key = key;
     this.customKey = layout.kind === HOST_KIND_CUSTOM_KEY;
     this.comparable = layout.kind !== HOST_KIND_NOT_COMPARABLE;
+    this.category = category;
+    this.preferred = preferred;
   }
 
   // preloaded reports one of jed's own types entered through the host-type path (host-types.md
@@ -275,6 +293,8 @@ export class HostTypeEntry {
         ? { typeCode: this.typeCode, family: this.family, scalar: this.scalar! }
         : null,
       this.key,
+      this.category,
+      this.preferred,
     );
   }
 
@@ -368,6 +388,10 @@ const CARRIER: Partial<Record<LayoutClass, ScalarType>> = {
   varbytes: "bytea",
 };
 
+// UUID_LAYOUT_ROW is uuid's scalars.toml row, whose category and preferred flag the preloaded type
+// takes (host-types.md §2.4).
+const UUID_LAYOUT_ROW = SCALAR_LAYOUTS.find((r) => r.id === "uuid")!;
+
 // UUID_HOST is the preloaded `uuid` (layout-classes.md §13.2, host-types.md §2.2): class bytes(16)
 // from its scalars.toml row, uuid_in and uuid_out as its input and output (its input raises its own
 // 22P02 text). It is never in a registry: SQL finds it by name before the registered types
@@ -393,6 +417,9 @@ export const UUID_HOST: HostTypeEntry = new HostTypeEntry(
   null,
   null,
   { typeCode: 8, family: "uuid", scalar: "uuid" },
+  null,
+  UUID_LAYOUT_ROW.category,
+  UUID_LAYOUT_ROW.preferred,
 );
 
 // UUID_RT is uuid's resolved type: the preloaded host type.
@@ -881,8 +908,9 @@ export function sigType(types: readonly HostTypeEntry[], name: string): HostSig 
 
 // registerHostType validates and adds a host type (host-types.md §2): 42602 for a name that is not a
 // lowercase identifier, 42710 for a built-in type name or a host type already registered, and 22023
-// for an empty component identity, a missing input or output, or a custom key or `comparable: false`
-// that is combined or not on varbytes (§2.3).
+// for an empty component identity, a missing input or output, a category that is not one printable
+// ASCII character (§2.4), or a custom key or `comparable: false` that is combined or not on varbytes
+// (§2.3).
 export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
   if (typeof t.name !== "string" || !isHostTypeName(t.name)) {
     throw engineError("invalid_name", `invalid host type name ${JSON.stringify(t.name)}`);
@@ -907,6 +935,14 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
   if (!Number.isInteger(version) || version < 0 || version > 0xffffffff) {
     throw engineError("invalid_parameter_value", `host type ${t.name}: version must be a u32`);
   }
+  const category = t.category ?? "U";
+  if (!validCategory(category)) {
+    throw engineError(
+      "invalid_parameter_value",
+      `host type ${t.name}: a category must be one printable ASCII character, not ${categoryText(category)}`,
+    );
+  }
+  const preferred = t.preferred === true;
   const cls = HOST_CLASS_OF_CODE.get(layout.classCode);
   const key = t.key ?? null;
   if (key !== null && typeof key !== "function") {
@@ -941,6 +977,10 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
         layout,
         it.input,
         it.output,
+        null,
+        null,
+        category,
+        preferred,
       ),
     );
     return;
@@ -960,8 +1000,25 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
       null,
       null,
       key,
+      category,
+      preferred,
     ),
   );
+}
+
+// validCategory reports a registration's category is one printable ASCII character, 0x20–0x7E
+// (host-types.md §2.4).
+function validCategory(c: unknown): c is string {
+  if (typeof c !== "string" || c.length !== 1) return false;
+  const code = c.charCodeAt(0);
+  return code >= 0x20 && code <= 0x7e;
+}
+
+// categoryText names a rejected category in the 22023 message: a single character by its code, as
+// Go's byte and Rust's char are named, anything else as written.
+function categoryText(c: unknown): string {
+  if (typeof c === "string" && [...c].length === 1) return String(c.codePointAt(0));
+  return typeof c === "string" ? JSON.stringify(c) : String(c);
 }
 
 // parseHostClass reads a registration's `class` (host-types.md §2.1): absent or "varbytes", "int16",

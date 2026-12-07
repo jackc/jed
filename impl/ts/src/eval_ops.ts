@@ -1306,7 +1306,7 @@ export function outputColumnParam(q: QueryExpr, i: number): number | undefined {
 // target column to type: an item of a plain SELECT's list (also under a nested WITH) that no ORDER BY
 // or GROUP BY key names by ordinal or alias. A set operation, a VALUES query, SELECT DISTINCT, or a
 // sort/grouping key on the item resolves it to text first (spec/design/grammar.md §24).
-function outputColumnUnknownItem(q: QueryExpr, i: number): SelectItem | undefined {
+export function outputColumnUnknownItem(q: QueryExpr, i: number): SelectItem | undefined {
   if (q.kind === "withExpr") return outputColumnUnknownItem(q.body, i);
   if (q.kind !== "select" || q.distinct || q.items.kind !== "list") return undefined;
   const item = q.items.items[i];

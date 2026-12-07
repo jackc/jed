@@ -31,7 +31,7 @@ import {
 import { Engine, execute } from "../src/tooling.ts";
 import { toImage } from "../src/format.ts";
 import { validHostDescriptor } from "../src/host_type.ts";
-import { boolValue, render, textValue } from "../src/value.ts";
+import { boolValue, intValue, render, textValue } from "../src/value.ts";
 import { specPath } from "./tomlmini.ts";
 import { bytesEqual } from "./util.ts";
 
@@ -838,3 +838,84 @@ for (const width of [20, 255]) {
     }
   });
 }
+
+// A type's category registration (host-types.md §2.4) and a host argument in a built-in function's
+// slot (§5.2): it fits through the one registered implicit cast into a member type of the slot's
+// family, and casts reaching two member types admit neither. Mirrors Go's TestHostTypeCategory.
+test("host type category and a built-in function's slot", () => {
+  const input = (s: string): Uint8Array => UTF8.encode(s);
+  const output = (b: Uint8Array): string => UTF8_DECODE.decode(b);
+  for (const category of ["\u0000", "\u001f", "\u007f", "\u0080", "", "NN", "é", 78]) {
+    const err = (() => {
+      try {
+        Environment.builder().registerType({
+          name: "k",
+          componentId: "test/k",
+          input,
+          output,
+          category: category as string,
+        });
+      } catch (e) {
+        return e;
+      }
+      return null;
+    })();
+    assert.ok(
+      err instanceof EngineError && err.code() === "22023" && err.message.includes("category"),
+      `category ${JSON.stringify(category)}: got ${String(err)}, want 22023`,
+    );
+  }
+  for (const category of [" ", "N", "~"]) {
+    Environment.builder().registerType({
+      name: "k",
+      componentId: "test/k",
+      input,
+      output,
+      category,
+      preferred: true,
+    });
+  }
+
+  // one casts implicitly to i64 only; two to i32 and i64, two members of abs's integer family.
+  const b = Environment.builder();
+  for (const name of ["one", "two", "other"]) {
+    b.registerType({ name, componentId: `test/${name}`, input, output });
+  }
+  const toInt = (args: Value[]): Value => {
+    const v = args[0]!;
+    if (v.kind !== "host" || v.body === undefined) throw new Error("a host argument");
+    return intValue(BigInt(UTF8_DECODE.decode(v.body)));
+  };
+  for (const [name, arg, result] of [
+    ["one_i64", "one", "i64"],
+    ["two_i32", "two", "i32"],
+    ["two_i64", "two", "i64"],
+    ["abs", "other", "i64"],
+  ] as const) {
+    b.registerFunction({ name, argTypes: [arg], result, kernel: toInt });
+  }
+  for (const [source, target, fn] of [
+    ["one", "i64", "one_i64"],
+    ["two", "i32", "two_i32"],
+    ["two", "i64", "two_i64"],
+  ] as const) {
+    b.registerCast({ source, target, function: fn, context: "implicit" });
+  }
+  const db = createMemoryDatabase({ environment: b.build() });
+  try {
+    db.execute("CREATE TABLE t (a one, b two)");
+    db.execute("INSERT INTO t VALUES ('3', '3')");
+    // repeat's resolution, and abs's argument-coercion pass beside the host abs(other).
+    assert.equal(run(db, "SELECT repeat('x', a), abs(a) FROM t"), "xxx|3");
+    assert.equal(
+      stateOf(() => [...db.query("SELECT repeat('x', b) FROM t")]),
+      "42883",
+    );
+    assert.equal(
+      stateOf(() => [...db.query("SELECT abs(b) FROM t")]),
+      "42883",
+    );
+  } finally {
+    db.close();
+  }
+});

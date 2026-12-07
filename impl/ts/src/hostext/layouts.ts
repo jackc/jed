@@ -1,9 +1,11 @@
 // jed's test extension for host layout classes (spec/design/host-types.md §11.1): one host type of
 // each class a host may claim besides varbytes — ord16, ord32 and ord64 (the integer classes) and
-// hex3, hex8 and hex16 (bytes(n)) — and two varbytes types of the other kinds (icase, a custom key;
-// opaque, not comparable, §2.3), with a few functions, a cast pair and an operator, so the corpus
-// can exercise every class's bytes, keys and plans. It has no PostgreSQL counterpart. A port of
-// impl/go/hostext/layouts: identical inputs, outputs and errors.
+// hex3, hex8 and hex16 (bytes(n)) — two varbytes types of the other kinds (icase, a custom key;
+// opaque, not comparable, §2.3), and label, a varbytes type of the string category with an implicit
+// cast to text (§2.4, §5.2, §5.3), with a few functions, casts and an operator, so the corpus can
+// exercise every class's bytes, keys and plans and a host type's unification with a built-in one. It
+// has no PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
+// errors.
 //
 //   const b = new EnvironmentBuilder();
 //   registerLayouts(b);
@@ -13,7 +15,7 @@ import type { EnvironmentBuilder } from "../environment.ts";
 import { EngineError } from "../errors.ts";
 import type { HostKernel } from "../extension.ts";
 import { hostIntValue, hostValue } from "../host_type.ts";
-import { byteaValue, intValue, type Value } from "../value.ts";
+import { byteaValue, intValue, textValue, type Value } from "../value.ts";
 
 // LAYOUTS_COMPONENT_ID is the component identity recorded for every type and function.
 export const LAYOUTS_COMPONENT_ID = "jed.example/layouts";
@@ -136,10 +138,17 @@ function functions(): Fn[] {
       );
     });
   }
+  add("label_text", ["label"], "text", (args) => {
+    const v = args[0]!;
+    return textValue(
+      textOutput(v.kind === "host" && v.body !== undefined ? v.body : new Uint8Array(0)),
+    );
+  });
   return fs;
 }
 
-// registerLayouts adds the eight types, their functions, the i64/ord64 casts and `ord64 + i64` to b.
+// registerLayouts adds the nine types, their functions, the i64/ord64 casts, the implicit label → text
+// cast and `ord64 + i64` to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -184,6 +193,15 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
     output: textOutput,
     comparable: false,
   });
+  // label is a varbytes type of PostgreSQL's string category S, not preferred, with an implicit cast
+  // to text: it unifies with text and fills a built-in text slot as varchar does.
+  b.registerType({
+    name: "label",
+    componentId: LAYOUTS_COMPONENT_ID,
+    input: textInput,
+    output: textOutput,
+    category: "S",
+  });
   for (const f of functions()) {
     b.registerFunction({
       name: f.name,
@@ -197,6 +215,7 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   }
   b.registerCast({ source: "i64", target: "ord64", function: "ord64", context: "assignment" });
   b.registerCast({ source: "ord64", target: "i64", function: "ord_value", context: "explicit" });
+  b.registerCast({ source: "label", target: "text", function: "label_text", context: "implicit" });
   b.registerOperator({ symbol: "+", function: "ord_add", left: "ord64", right: "i64" });
   return b;
 }

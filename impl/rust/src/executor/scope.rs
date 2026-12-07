@@ -230,6 +230,7 @@ pub(crate) fn build_prefix_scope<'s>(
         star: None,
         storage_collation: false,
         subquery_derivs: Default::default(),
+        host_probes: Default::default(),
         lateral_view: None,
         lateral_hit: Default::default(),
         grouped_keys: Default::default(),
@@ -280,6 +281,7 @@ impl<'a> Scope<'a> {
             star: None,
             storage_collation: false,
             subquery_derivs: Default::default(),
+            host_probes: Default::default(),
             lateral_view: None,
             lateral_hit: Default::default(),
             grouped_keys: Default::default(),
@@ -580,6 +582,12 @@ pub(crate) struct Scope<'a> {
     /// overwrites any stale entry.
     pub(crate) subquery_derivs:
         std::cell::RefCell<Vec<(*const crate::ast::QueryExpr, Deriv, Typmod)>>,
+    /// Memoizes `host_slot_args`'s probe of a function argument resolved against this scope
+    /// (host-types.md §5.2): each argument is probed at most once per scope, so nested calls resolve
+    /// in quadratic, not exponential, time. Keyed by the argument's location and checked against the
+    /// argument itself (an AST node may be cloned, and a temporary's address reused); the value is
+    /// the argument's type, `None` when it did not resolve.
+    pub(crate) host_probes: std::cell::RefCell<HostProbes>,
     /// Set on a LATERAL FENCE only (spec/design/grammar.md §15): the empty scope a parenthesized
     /// join's body is planned against when the join is not the first item of its FROM. The fence
     /// hides the relations to the join's left from the body's ON clauses and non-LATERAL items
@@ -750,6 +758,7 @@ impl<'a> Scope<'a> {
             star: None,
             storage_collation: false,
             subquery_derivs: Default::default(),
+            host_probes: Default::default(),
             lateral_view: None,
             lateral_hit: Default::default(),
             grouped_keys: Default::default(),
@@ -840,6 +849,7 @@ impl<'a> Scope<'a> {
             star: None,
             storage_collation: false,
             subquery_derivs: Default::default(),
+            host_probes: Default::default(),
             lateral_view: None,
             lateral_hit: Default::default(),
             grouped_keys: Default::default(),
@@ -936,6 +946,7 @@ impl<'a> Scope<'a> {
             star: None,
             storage_collation: false,
             subquery_derivs: Default::default(),
+            host_probes: Default::default(),
             lateral_view: None,
             lateral_hit: Default::default(),
             grouped_keys: Default::default(),
@@ -1020,6 +1031,7 @@ impl<'a> Scope<'a> {
             star: None,
             storage_collation: false,
             subquery_derivs: Default::default(),
+            host_probes: Default::default(),
             lateral_view: None,
             lateral_hit: Default::default(),
             grouped_keys: Default::default(),

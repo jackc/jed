@@ -870,6 +870,7 @@ impl Engine {
                             star: None,
                             storage_collation: false,
                             subquery_derivs: Default::default(),
+                            host_probes: Default::default(),
                             lateral_view: None,
                             lateral_hit: Default::default(),
                             grouped_keys: Default::default(),
@@ -914,6 +915,7 @@ impl Engine {
                             star: None,
                             storage_collation: false,
                             subquery_derivs: Default::default(),
+                            host_probes: Default::default(),
                             lateral_view: None,
                             lateral_hit: Default::default(),
                             grouped_keys: Default::default(),
@@ -1040,6 +1042,7 @@ impl Engine {
                             star: None,
                             storage_collation: false,
                             subquery_derivs: Default::default(),
+                            host_probes: Default::default(),
                             lateral_view: None,
                             lateral_hit: Default::default(),
                             grouped_keys: Default::default(),
@@ -1073,6 +1076,7 @@ impl Engine {
                             star: None,
                             storage_collation: false,
                             subquery_derivs: Default::default(),
+                            host_probes: Default::default(),
                             lateral_view: None,
                             lateral_hit: Default::default(),
                             grouped_keys: Default::default(),
@@ -1105,6 +1109,7 @@ impl Engine {
                 star: Some(star),
                 storage_collation: false,
                 subquery_derivs: Default::default(),
+                host_probes: Default::default(),
                 lateral_view: None,
                 lateral_hit: Default::default(),
                 grouped_keys: Default::default(),
@@ -2340,6 +2345,7 @@ impl Engine {
                     order,
                     limit,
                     offset,
+                    convert,
                 } = *first;
                 let lhs =
                     self.replan_pushed_query(&so.lhs, lhs, pushed, want, parent, ctes, ptypes)?;
@@ -2357,6 +2363,7 @@ impl Engine {
                     order,
                     limit,
                     offset,
+                    convert,
                 })))
             }
             _ => unreachable!("a body-pushed query is a SELECT or a set operation of them"),

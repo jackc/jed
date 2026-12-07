@@ -37,18 +37,23 @@ const NETWORK_OPS: [(&str, &str); 5] = [
 /// Add the `inet` and `cidr` types, their functions, casts, operators and the `inet_ops` GiST
 /// operator class to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
+    // Both types are of PostgreSQL's network category I, and inet is its preferred type
+    // (spec/design/host-types.md §2.4, §11).
     let inet = HostType::new(
         "inet",
         COMPONENT_ID,
         |text: &str| input(text, false),
         |body: &[u8]| output(body, false),
-    );
+    )
+    .with_category('I')
+    .preferred();
     let cidr = HostType::new(
         "cidr",
         COMPONENT_ID,
         |text: &str| input(text, true),
         |body: &[u8]| output(body, true),
-    );
+    )
+    .with_category('I');
     // The kernels build their results from the types' handles, which resolve no type name per
     // value (spec/design/host-types.md §3 "Building a value").
     let types = functions::Types {

@@ -127,6 +127,8 @@ mod resolve_agg;
 pub(crate) use resolve_agg::*;
 mod host_resolve;
 pub(crate) use host_resolve::*;
+mod host_unify;
+pub(crate) use host_unify::*;
 mod exec_helpers;
 pub(crate) use exec_helpers::*;
 mod access_encode;

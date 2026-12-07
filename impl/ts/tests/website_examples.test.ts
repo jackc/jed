@@ -72,6 +72,7 @@ const cases: Record<string, Example> = {
   "host-types": { output: ["host types verified"] },
   "host-type-classes": { output: ["host type classes verified"] },
   "host-type-keys": { output: ["host type keys verified"] },
+  "host-type-categories": { output: ["host type categories verified"] },
 };
 
 test("every website TypeScript example has an execution fixture", () => {
@@ -105,8 +106,8 @@ for (const [topic, example] of Object.entries(cases)) {
         }
       }
 
-      // The host-function, host-type, host-type-class and host-type-key tabs export worker-local
-      // registration; they must be loaded through extensionModule, not called in the application
+      // The host-function, host-type, host-type-class, host-type-key and host-type-category tabs
+      // export worker-local registration; they must be loaded through extensionModule, not called in the application
       // process.
       const launcher =
         topic === "host-types"
@@ -164,8 +165,24 @@ try {
   await db.close();
 }
 `
-              : topic === "host-functions"
+              : topic === "host-type-categories"
                 ? `import assert from "node:assert/strict";
+import { createMemoryDatabase, EngineError } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.execute("CREATE TABLE page (id i32 PRIMARY KEY, slug slug, title text NOT NULL)");
+  await db.execute("INSERT INTO page VALUES (1, 'getting-started', 'Getting Started'), (2, NULL, 'Drafts')");
+  await assert.rejects(db.execute("INSERT INTO page VALUES (3, 'Not A Slug', 'x')"),
+    (e) => e instanceof EngineError && e.code() === "22P02");
+  const rows = await db.all("SELECT COALESCE(slug, title) AS name, length(slug) AS n FROM page ORDER BY id");
+  assert.deepEqual(rows.map((r) => \`\${r.name} \${r.n}\`), ["getting-started 15", "Drafts null"]);
+  console.log("host type categories verified");
+} finally {
+  await db.close();
+}
+`
+                : topic === "host-functions"
+                  ? `import assert from "node:assert/strict";
 import { createMemoryDatabase } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
@@ -176,7 +193,7 @@ try {
   await db.close();
 }
 `
-                : 'await import("./example.ts");\n';
+                  : 'await import("./example.ts");\n';
       writeFileSync(join(directory, "run.mjs"), launcher);
       // A leaked execution worker keeps the child alive and fails the timeout.
       const { stdout } = await run(process.execPath, ["run.mjs"], {

@@ -91,6 +91,10 @@ pub struct HostType {
     /// either off `varbytes`.
     pub(crate) key: Option<HostTypeKey>,
     pub(crate) not_comparable: bool,
+    /// PostgreSQL's `typcategory` and `typispreferred` (host-types.md §2.4): `'U'` and false unless
+    /// [`HostType::with_category`] / [`HostType::preferred`] set them.
+    pub(crate) category: char,
+    pub(crate) preferred: bool,
 }
 
 impl HostType {
@@ -116,6 +120,8 @@ impl HostType {
             int_output: None,
             key: None,
             not_comparable: false,
+            category: 'U',
+            preferred: false,
         }
     }
 
@@ -162,6 +168,8 @@ impl HostType {
             int_output: Some(Arc::new(output)),
             key: None,
             not_comparable: false,
+            category: 'U',
+            preferred: false,
         }
     }
 
@@ -178,6 +186,24 @@ impl HostType {
     /// only.
     pub fn with_key(mut self, key: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static) -> Self {
         self.key = Some(Arc::new(key));
+        self
+    }
+
+    /// Set the type's category (spec/design/host-types.md §2.4), PostgreSQL's `typcategory`: one
+    /// printable ASCII character, `'U'` (user-defined) by default. The upper-case letters are
+    /// PostgreSQL's own categories (`N` numeric, `S` string, `I` network, …), and a type may claim one
+    /// to join it. The category steers which host candidate an unknown argument selects and how the
+    /// type unifies with others in `CASE`, `COALESCE`, `VALUES` and set operations. Registration
+    /// rejects a character outside `0x20`–`0x7E` (SQLSTATE `22023`).
+    pub fn with_category(mut self, c: char) -> Self {
+        self.category = c;
+        self
+    }
+
+    /// Mark the type as a preferred type of its category (spec/design/host-types.md §2.4),
+    /// PostgreSQL's `typispreferred`, as `text` is among the string types.
+    pub fn preferred(mut self) -> Self {
+        self.preferred = true;
         self
     }
 
@@ -243,6 +269,8 @@ impl std::fmt::Debug for HostType {
             .field("class", &self.class)
             .field("custom_key", &self.key.is_some())
             .field("not_comparable", &self.not_comparable)
+            .field("category", &self.category)
+            .field("preferred", &self.preferred)
             .finish_non_exhaustive()
     }
 }
@@ -337,6 +365,10 @@ pub struct HostTypeEntry {
     /// A preloaded type's stable type code (host-types.md §2.2: `uuid` = 8); 0 for a
     /// host-registered type or a placeholder.
     pub(crate) type_code: u8,
+    /// The type's `typcategory` and `typispreferred` (host-types.md §2.4); `'U'` and false on a
+    /// placeholder or a name-only entry.
+    pub(crate) category: u8,
+    pub(crate) preferred: bool,
     /// The process-local id a spilled value carries (assigned on first spill).
     spill_id: OnceLock<u32>,
 }
@@ -362,6 +394,8 @@ impl HostTypeEntry {
             key: None,
             unavailable: Some(reason.into()),
             type_code: 0,
+            category: b'U',
+            preferred: false,
             spill_id: OnceLock::new(),
         }))
     }
@@ -490,6 +524,8 @@ impl HostTypeEntry {
             key: self.key.clone(),
             unavailable: self.unavailable.clone(),
             type_code: self.type_code,
+            category: self.category,
+            preferred: self.preferred,
             spill_id: OnceLock::new(),
         }
     }
@@ -653,6 +689,8 @@ pub(crate) fn uuid_entry() -> &'static HostEntry {
             key: None,
             unavailable: None,
             type_code: UUID_TYPE_CODE,
+            category: ScalarType::Uuid.layout().category,
+            preferred: ScalarType::Uuid.layout().preferred,
             spill_id: OnceLock::new(),
         }))
     })
@@ -1124,6 +1162,8 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         key: None,
         unavailable: Some("a value built by name".to_string()),
         type_code: 0,
+        category: b'U',
+        preferred: false,
         spill_id: OnceLock::new(),
     }));
     all.push(e.clone());
@@ -1450,6 +1490,15 @@ impl HostTypeRegistry {
             }
             width = t.width as u8;
         }
+        if !(' '..='~').contains(&t.category) {
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!(
+                    "host type {}: a category must be one printable ASCII character, not {}",
+                    t.name, t.category as u32
+                ),
+            ));
+        }
         let kind = match (t.key.is_some(), t.not_comparable) {
             (true, true) => {
                 return Err(EngineError::new(
@@ -1489,6 +1538,8 @@ impl HostTypeRegistry {
             key: t.key,
             unavailable: None,
             type_code: 0,
+            category: t.category as u8,
+            preferred: t.preferred,
             spill_id: OnceLock::new(),
         })));
         Ok(())

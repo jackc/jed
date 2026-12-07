@@ -101,7 +101,9 @@ import {
   adaptLiteralsToEnum,
   castLocationDecided,
   castNoopVerdicts,
+  commonType,
 } from "./eval_ops.ts";
+import { arrayElementPair, fixedMismatch, unifyHostInputs } from "./host_unify.ts";
 import {
   hostBinaryCandidate,
   hostLiteralConst,
@@ -974,11 +976,13 @@ function resolveFirstNode(scope: Scope, e: Expr, ag: AggCtx, params: ParamTypes)
     case "array": {
       const items: FirstPass[] = [];
       for (const el of e.elements) items.push(resolveFirst(scope, el, ag, params));
-      const r = arrayCtorNode(
-        e.elements,
-        items.map((f) => f.node),
-        items.map((f) => f.type),
-      );
+      const nodes = items.map((f) => f.node);
+      const elemTypes = items.map((f) => f.type);
+      const r = arrayCtorNode(scope, e.elements, nodes, elemTypes, ag, params);
+      // An item converted to a host common type (host-types.md §5.3) is kept as converted.
+      for (let i = 0; i < items.length; i++) {
+        items[i] = { ...items[i]!, node: nodes[i]!, type: elemTypes[i]! };
+      }
       return { node: r.node, type: r.type, shape: { kind: "array", items } };
     }
     case "collate": {
@@ -1035,7 +1039,7 @@ function reResolveNode(
       nodes.push(r.node);
       elemTypes.push(r.type);
     }
-    return arrayCtorNode(e.elements, nodes, elemTypes);
+    return arrayCtorNode(scope, e.elements, nodes, elemTypes, ag, params);
   }
   if (e.kind === "collate" && shape.kind === "wrap") {
     const inner = reResolve(scope, e.inner, ctx, shape.inner, ag, params);
@@ -1053,16 +1057,34 @@ function reResolveNode(
 // item types unify; items that are themselves arrays make a nested (multidim-stacking) constructor
 // whose result is the SAME array type (dimension-agnostic, §2/§4), otherwise it is a flat 1-D array of
 // the unified element.
+//
+// A host-registered element type among others unifies by select_common_type, each other element
+// converted to it in place in nodes and elemTypes (host-types.md §5.3).
 function arrayCtorNode(
+  scope: Scope,
   items: Expr[],
   nodes: RExpr[],
   elemTypes: ResolvedType[],
+  ag: AggCtx,
+  params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
-  let common: ResolvedType;
-  try {
-    common = unifyArrayElementTypes(elemTypes);
-  } catch (err) {
-    throw positionedAt(err, mismatchLocation(elemTypes, items, unifyArrayElementTypes));
+  let common = unifyHostInputs(
+    scope,
+    items,
+    nodes,
+    elemTypes,
+    arrayElementPair,
+    "ARRAY",
+    fixedMismatch("array elements must all be of the same type"),
+    ag,
+    params,
+  );
+  if (common === null) {
+    try {
+      common = unifyArrayElementTypes(elemTypes);
+    } catch (err) {
+      throw positionedAt(err, mismatchLocation(elemTypes, items, unifyArrayElementTypes));
+    }
   }
   if (common.kind === "array") {
     return {
@@ -1464,7 +1486,7 @@ function hostArrayCtor(
     nodes.push(node);
     elemTypes.push(type);
   }
-  return arrayCtorNode(e.elements, nodes, elemTypes);
+  return arrayCtorNode(scope, e.elements, nodes, elemTypes, ag, params);
 }
 
 function resolveArrayExpr(
@@ -1492,7 +1514,7 @@ function resolveArrayExpr(
     nodes.push(node);
     elemTypes.push(type);
   }
-  return arrayCtorNode(e.elements, nodes, elemTypes);
+  return arrayCtorNode(scope, e.elements, nodes, elemTypes, ag, params);
 }
 
 function resolveQualifiedColumnExpr(
@@ -3322,9 +3344,40 @@ function resolveCaseExpr(
     els = { kind: "constNull" };
     resultTypes.push({ kind: "null" });
   }
+  // A host-registered result type among others unifies by PostgreSQL's select_common_type, which
+  // scans the ELSE first (host-types.md §5.3).
+  const last = resultTypes.length - 1;
+  let hostUnified: ResolvedType | null;
+  {
+    const exprs: Expr[] = [
+      e.els ?? { kind: "literal", literal: { kind: "null" } },
+      ...e.whens.map((w) => w.result),
+    ];
+    const nodes: RExpr[] = [els, ...arms.map((a) => a.result)];
+    const types: ResolvedType[] = [resultTypes[last]!, ...resultTypes.slice(0, last)];
+    hostUnified = unifyHostInputs(
+      scope,
+      exprs,
+      nodes,
+      types,
+      commonType,
+      "CASE/WHEN",
+      fixedMismatch("CASE result types must be compatible"),
+      ag,
+      params,
+    );
+    if (hostUnified !== null) {
+      els = nodes[0]!;
+      resultTypes[last] = types[0]!;
+      arms.forEach((arm, i) => {
+        arm.result = nodes[i + 1]!;
+        resultTypes[i] = types[i + 1]!;
+      });
+    }
+  }
   // A bare string literal result beside an enum one reads as that enum (enum.md §2), and beside a
   // host one (uuid's included) by that type's input (host-types.md §3).
-  if (resultTypes.some((t) => t.kind === "enum" || t.kind === "host")) {
+  if (hostUnified === null && resultTypes.some((t) => t.kind === "enum" || t.kind === "host")) {
     const exprs: Expr[] = [
       ...e.whens.map((w) => w.result),
       e.els ?? { kind: "literal", literal: { kind: "null" } },
@@ -3338,13 +3391,12 @@ function resolveCaseExpr(
   }
   // bpchar / text results unify by PostgreSQL's rule, which scans the ELSE first (transformCaseExpr
   // — bpchar.md §5).
-  if (resultTypes.some((t) => t.kind === "bpchar")) {
+  if (hostUnified === null && resultTypes.some((t) => t.kind === "bpchar")) {
     const exprs: Expr[] = [
       ...e.whens.map((w) => w.result),
       e.els ?? { kind: "literal", literal: { kind: "null" } },
     ];
     const nodes: RExpr[] = [...arms.map((a) => a.result), els];
-    const last = resultTypes.length - 1;
     const order = [last, ...Array.from({ length: last }, (_, i) => i)];
     adaptBpcharArms(exprs, nodes, resultTypes, order);
     arms.forEach((arm, i) => {
@@ -3354,7 +3406,7 @@ function resolveCaseExpr(
   }
   let unified: ResolvedType;
   try {
-    unified = unifyCaseTypes(resultTypes, "CASE result types must be compatible");
+    unified = hostUnified ?? unifyCaseTypes(resultTypes, "CASE result types must be compatible");
   } catch (err) {
     // PostgreSQL scans the ELSE result first, then the THEN results in order.
     const types = [resultTypes[resultTypes.length - 1]!, ...resultTypes.slice(0, -1)];
@@ -3409,21 +3461,35 @@ function resolveCoalesceExpr(
     args.push(ra.node);
     argTypes.push(ra.type);
   }
-  adaptLiteralsToEnum(e.args, args, argTypes);
-  adaptBpcharArms(
+  // A host-registered argument type among others unifies by select_common_type (host-types.md
+  // §5.3).
+  let unified: ResolvedType | null = unifyHostInputs(
+    scope,
     e.args,
     args,
     argTypes,
-    e.args.map((_, i) => i),
+    commonType,
+    "COALESCE",
+    fixedMismatch("COALESCE types must be compatible"),
+    ag,
+    params,
   );
-  let unified: ResolvedType;
-  try {
-    unified = unifyCaseTypes(argTypes, "COALESCE types must be compatible");
-  } catch (err) {
-    throw positionedAt(
-      err,
-      mismatchLocation(argTypes, e.args, (ts) => unifyCaseTypes(ts, "")),
+  if (unified === null) {
+    adaptLiteralsToEnum(e.args, args, argTypes);
+    adaptBpcharArms(
+      e.args,
+      args,
+      argTypes,
+      e.args.map((_, i) => i),
     );
+    try {
+      unified = unifyCaseTypes(argTypes, "COALESCE types must be compatible");
+    } catch (err) {
+      throw positionedAt(
+        err,
+        mismatchLocation(argTypes, e.args, (ts) => unifyCaseTypes(ts, "")),
+      );
+    }
   }
   // A mixed-width float COALESCE is f64: widen the f32 arguments (as CASE).
   if (unified.kind === "float") {
@@ -3463,27 +3529,44 @@ function resolveGreatestLeastExpr(
   const name = e.greatest ? "greatest" : "least";
   const resolved = e.args.map((a) => resolve(scope, a, null, ag, params));
   const types = resolved.map((r) => r.type);
+  let unified: ResolvedType | null;
   {
     const nodes = resolved.map((r) => r.node);
-    adaptLiteralsToEnum(e.args, nodes, types);
-    adaptBpcharArms(
+    // A host-registered argument type among others unifies by select_common_type (host-types.md
+    // §5.3).
+    unified = unifyHostInputs(
+      scope,
       e.args,
       nodes,
       types,
-      e.args.map((_, i) => i),
+      commonType,
+      name.toUpperCase(),
+      fixedMismatch(`${name.toUpperCase()} types must be compatible`),
+      ag,
+      params,
     );
+    if (unified === null) {
+      adaptLiteralsToEnum(e.args, nodes, types);
+      adaptBpcharArms(
+        e.args,
+        nodes,
+        types,
+        e.args.map((_, i) => i),
+      );
+    }
     for (let i = 0; i < resolved.length; i++) {
       resolved[i] = { node: nodes[i]!, type: types[i]! };
     }
   }
-  let unified: ResolvedType;
-  try {
-    unified = unifyCaseTypes(types, `${name.toUpperCase()} types must be compatible`);
-  } catch (err) {
-    throw positionedAt(
-      err,
-      mismatchLocation(types, e.args, (ts) => unifyCaseTypes(ts, "")),
-    );
+  if (unified === null) {
+    try {
+      unified = unifyCaseTypes(types, `${name.toUpperCase()} types must be compatible`);
+    } catch (err) {
+      throw positionedAt(
+        err,
+        mismatchLocation(types, e.args, (ts) => unifyCaseTypes(ts, "")),
+      );
+    }
   }
   classifyComparable(unified, unified);
   // A bare parameter takes the unified scalar type (like CASE/COALESCE — grammar.md §42).

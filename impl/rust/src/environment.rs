@@ -145,7 +145,8 @@ impl EnvironmentBuilder {
 
     /// Register a host type (spec/design/host-types.md §2), usable from SQL by its name. Fails with
     /// `42602` for a name that is not a lowercase identifier, `42710` for a built-in type name or a
-    /// host type already registered, and `22023` for an empty component identity. Register a type
+    /// host type already registered, and `22023` for an empty component identity or a category
+    /// outside printable ASCII (spec/design/host-types.md §2.4). Register a type
     /// before the functions, casts and operators that name it.
     pub fn register_type(mut self, t: crate::host_type::HostType) -> Result<Self> {
         Arc::make_mut(&mut self.contents.functions)

@@ -815,3 +815,94 @@ fn host_type_key_kinds() {
     db.close().unwrap();
     let _ = std::fs::remove_file(&path);
 }
+
+/// A type's category registration (host-types.md §2.4) and a host argument in a built-in function's
+/// slot (§5.2): it fits through the one registered implicit cast into a member type of the slot's
+/// family, and casts reaching two member types admit neither. Mirrors Go's TestHostTypeCategory.
+#[test]
+fn host_type_category() {
+    let input = |s: &str| -> jed::Result<Vec<u8>> { Ok(s.as_bytes().to_vec()) };
+    let output = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    for c in ['\0', '\u{1F}', '\u{7F}', '\u{80}', 'é'] {
+        match Environment::builder()
+            .register_type(HostType::new("k", "test/k", input, output).with_category(c))
+        {
+            Err(e) => assert!(
+                e.code() == "22023" && e.message.contains("category"),
+                "category {c:?}: got {} {}, want 22023",
+                e.code(),
+                e.message
+            ),
+            Ok(_) => panic!("category {c:?}: registered, want 22023"),
+        }
+    }
+    for c in [' ', 'N', '~'] {
+        if let Err(e) = Environment::builder().register_type(
+            HostType::new("k", "test/k", input, output)
+                .with_category(c)
+                .preferred(),
+        ) {
+            panic!("category {c:?}: {}", e.message);
+        }
+    }
+
+    // one casts implicitly to i64 only; two to i32 and i64, two members of abs's integer family.
+    let mut b = Environment::builder();
+    for name in ["one", "two", "other"] {
+        b = b
+            .register_type(HostType::new(name, format!("test/{name}"), input, output))
+            .unwrap();
+    }
+    for (name, arg, result) in [
+        ("one_i64", "one", "i64"),
+        ("two_i32", "two", "i32"),
+        ("two_i64", "two", "i64"),
+        ("abs", "other", "i64"),
+    ] {
+        let f = HostFunction::new(
+            name,
+            vec![arg],
+            result,
+            Box::new(|a: &[Value]| {
+                let s = String::from_utf8_lossy(a[0].host_body().unwrap_or_default()).into_owned();
+                s.parse::<i64>().map(Value::Int).map_err(|_| {
+                    EngineError::new(SqlState::InvalidTextRepresentation, "not an integer")
+                })
+            }),
+        );
+        b = b.register_function(f).unwrap();
+    }
+    for (source, target, func) in [
+        ("one", "i64", "one_i64"),
+        ("two", "i32", "two_i32"),
+        ("two", "i64", "two_i64"),
+    ] {
+        b = b
+            .register_cast(source, target, func, CastContext::Implicit)
+            .unwrap();
+    }
+    let db = Database::create_memory(MemoryOptions {
+        environment: b.build(),
+        ..Default::default()
+    })
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (a one, b two)",
+        "INSERT INTO t VALUES ('3', '3')",
+    ] {
+        assert_eq!(run(&db, sql), "", "{sql}");
+    }
+    for (sql, want) in [
+        // repeat's resolution, and abs's argument-coercion pass beside the host abs(other).
+        ("SELECT repeat('x', a), abs(a) FROM t", "xxx|3"),
+        ("SELECT repeat('x', b) FROM t", "42883"),
+        ("SELECT abs(b) FROM t", "42883"),
+    ] {
+        let got = run(&db, sql);
+        let got = match got.strip_prefix("ERROR ") {
+            Some(rest) => rest[..5].to_string(),
+            None => got,
+        };
+        assert_eq!(got, want, "{sql}");
+    }
+}

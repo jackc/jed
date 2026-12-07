@@ -59,6 +59,14 @@ pub(crate) fn resolve_func_call(
     if variadic && !is_variadic_func_name(&lname) {
         return Err(no_func_overload(&lname));
     }
+    // A host-registered argument reaches a built-in function's slot through a registered implicit
+    // cast (host-types.md §5.2).
+    let slot_args = if is_aggregate_name(&lname) {
+        None
+    } else {
+        host_slot_args(scope, &lname, args, star, agg, params)
+    };
+    let args = slot_args.as_deref().unwrap_or(args);
     // `merge_action()` reads the action slot of a MERGE's RETURNING scope — here, or an enclosing
     // level for a sublink in the list (spec/design/merge.md §7); anywhere else it is 42601.
     if lname == "merge_action" && args.is_empty() && !star {
@@ -1117,7 +1125,8 @@ pub(crate) fn resolve_scalar_func(
 /// The host half of the bare-string-literal retry (functions.md §9.1): the host functions of the
 /// call's name and arity whose declared type matches every typed argument exactly, an untyped
 /// `NULL` / `$N` matching any slot and a bare string literal any slot whose family it can be read as.
-/// Among several, the unknown-position rule picks one (42725 otherwise). The selected function's
+/// Among several, the host unknown-position rule (categories and preferred types, host-types.md §6.2)
+/// picks one (42725 otherwise). The selected function's
 /// unknown arguments then adopt their slots' types. `Ok(None)` when no host function matches.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_host_literal_call(
@@ -1137,7 +1146,7 @@ pub(crate) fn resolve_host_literal_call(
         .map(|i| literals[i] || matches!(tys[i], ResolvedType::Null))
         .collect();
     let mut ids: Vec<usize> = Vec::new();
-    let mut slot_names: Vec<Vec<String>> = Vec::new();
+    let mut slot_types: Vec<&[SigType]> = Vec::new();
     for &id in cands {
         let f = registry.function(id);
         let matched = f.arg_types.iter().enumerate().all(|(i, slot)| {
@@ -1151,18 +1160,20 @@ pub(crate) fn resolve_host_literal_call(
         });
         if matched {
             ids.push(id);
-            slot_names.push(f.arg_types.iter().map(SigType::canonical_name).collect());
+            slot_types.push(&f.arg_types);
         }
     }
     if ids.is_empty() {
         return Ok(None);
     }
-    let name_refs: Vec<Vec<&str>> = slot_names
-        .iter()
-        .map(|v| v.iter().map(String::as_str).collect())
-        .collect();
-    let slots: Vec<&[&str]> = name_refs.iter().map(Vec::as_slice).collect();
-    let Some(k) = pick_unknown_candidate(&slots, &unknown, "text") else {
+    // A host operator with every operand unknown-typed weighs the symbol's built-in operators too,
+    // as PostgreSQL's candidate set holds them.
+    let extra = if op && !unknown.contains(&false) {
+        builtin_operator_slots(name)
+    } else {
+        Vec::new()
+    };
+    let Some(k) = pick_host_unknown_candidate(registry, &slot_types, &unknown, &extra) else {
         return Err(ambiguous_func_overload(name));
     };
     let id = ids[k];
@@ -1183,6 +1194,91 @@ pub(crate) fn resolve_host_literal_call(
     }
     params.attempt_unsafe = true;
     Ok(Some(host_call_node(registry, id, name, rargs, op)))
+}
+
+/// PostgreSQL's `func_select_candidate` unknown-position rule over host candidates' declared types
+/// (host-types.md §6.2), with `extra` the slots of built-in candidates that take part too (a host
+/// operator's symbol's built-in rows, when every operand is unknown): at each unknown position the
+/// category is `S` when any candidate's slot there is a string type, else the one category every
+/// slot there shares (a conflict is ambiguous); candidates whose slot there is of another category
+/// are dropped, and when some slot there is a preferred type, so are those whose slot is not. The
+/// index of the one host candidate left, or `None` when the call is ambiguous (42725) — a built-in
+/// candidate left included, which jed's built-in resolution has already declined.
+pub(crate) fn pick_host_unknown_candidate(
+    registry: &crate::extension::ExtensionRegistry,
+    candidates: &[&[SigType]],
+    unknown: &[bool],
+    extra: &[Vec<(u8, bool)>],
+) -> Option<usize> {
+    if candidates.len() == 1 && extra.is_empty() {
+        return Some(0);
+    }
+    let mut pairs: Vec<Vec<(u8, bool)>> = candidates
+        .iter()
+        .map(|c| c.iter().map(|t| sig_category(registry, t)).collect())
+        .collect();
+    pairs.extend(extra.iter().cloned());
+    pick_category_candidate(&pairs, unknown).filter(|&k| k < candidates.len())
+}
+
+/// `func_select_candidate`'s unknown-position narrowing over each candidate's slot (category,
+/// preferred) pairs ([`pick_host_unknown_candidate`]): the index of the one candidate left.
+fn pick_category_candidate(candidates: &[Vec<(u8, bool)>], unknown: &[bool]) -> Option<usize> {
+    let mut category = vec![0u8; unknown.len()];
+    let mut preferred = vec![false; unknown.len()];
+    for i in 0..unknown.len() {
+        if !unknown[i] {
+            continue;
+        }
+        let mut conflict = false;
+        for (k, c) in candidates.iter().enumerate() {
+            let (cat, pref) = c[i];
+            if k == 0 {
+                (category[i], preferred[i]) = (cat, pref);
+            } else if cat == category[i] {
+                preferred[i] = preferred[i] || pref;
+            } else if cat == b'S' {
+                // The string category always wins when a candidate offers it.
+                (category[i], preferred[i]) = (cat, pref);
+            } else {
+                conflict = true;
+            }
+        }
+        if conflict && category[i] != b'S' {
+            return None;
+        }
+    }
+    let mut kept = None;
+    for (k, c) in candidates.iter().enumerate() {
+        let keep = (0..unknown.len())
+            .all(|i| !unknown[i] || (c[i].0 == category[i] && (!preferred[i] || c[i].1)));
+        if keep {
+            if kept.is_some() {
+                return None;
+            }
+            kept = Some(k);
+        }
+    }
+    kept
+}
+
+/// The slot (category, preferred) pairs of the built-in binary operators spelled `symbol`, the
+/// candidates PostgreSQL weighs beside a host operator's when every operand is unknown-typed.
+pub(crate) fn builtin_operator_slots(symbol: &str) -> Vec<Vec<(u8, bool)>> {
+    OPERATORS
+        .iter()
+        .filter(|o| o.symbol == Some(symbol) && o.arg_families.len() == 2)
+        .map(|o| o.arg_families.iter().map(|f| family_category(f)).collect())
+        .collect()
+}
+
+/// A catalog family's (category, preferred) pair: a polymorphic family is a pseudo-type
+/// (PostgreSQL's category `P`), any other family its default member type's pair.
+fn family_category(fam: &str) -> (u8, bool) {
+    if fam.starts_with("any") {
+        return (b'P', false);
+    }
+    family_param_type(fam).map_or((b'U', false), scalar_category)
 }
 
 /// Where one argument of a call comes from, for the argument-coercion pass (arg-coercion.md §4): a
@@ -1269,17 +1365,32 @@ struct CoercedCandidate {
 }
 
 /// Score a built-in row against the call (arg-coercion.md §4): a family slot costs 0 for any member
-/// type, `any`, or an unknown-typed argument, else the cheapest row into one of its member types.
-/// `None` when some position is not admitted.
+/// type, `any`, or an unknown-typed argument, else the cheapest row into one of its member types. A
+/// host-registered argument fits a slot through the one registered implicit cast into a member type,
+/// at [`HOST_CAST_COST`] (host-types.md §5.2). `None` when some position is not admitted.
 fn score_builtin(
+    registry: &crate::extension::ExtensionRegistry,
     desc: &'static OperatorDesc,
     srcs: &[ArgSource],
     tys: &[ResolvedType],
 ) -> Option<CoercedCandidate> {
     let mut score = 0;
     let mut targets = Vec::with_capacity(srcs.len());
+    let mut casts = Vec::new();
     for (i, slot) in desc.arg_families.iter().enumerate() {
         if matches!(srcs[i], ArgSource::Unknown) || family_matches(slot, &tys[i]) {
+            targets.push(None);
+            continue;
+        }
+        if let (ArgSource::Host(sig), ResolvedType::Host(h)) = (&srcs[i], &tys[i])
+            && sig.is_host()
+        {
+            let hc = host_slot_cast(registry, h, slot)?;
+            if casts.is_empty() {
+                casts = vec![None; srcs.len()];
+            }
+            score += HOST_CAST_COST;
+            casts[i] = Some(hc.clone());
             targets.push(None);
             continue;
         }
@@ -1294,7 +1405,7 @@ fn score_builtin(
         host: None,
         score,
         targets,
-        casts: Vec::new(),
+        casts,
     })
 }
 
@@ -1365,7 +1476,8 @@ fn score_host(
 /// signature matches the call as written. Every built-in row and host function of the call's name
 /// and arity is scored by the summed cost of its coercions; the minimum wins. Among tied
 /// candidates a built-in beats a host function, the §9.1 unknown-position rule picks among the tied
-/// built-ins (or, with none, the tied host functions), and anything still tied is 42725. `Ok(None)`
+/// built-ins (or, with none, the host rule of host-types.md §6.2 among the tied host functions), and
+/// anything still tied is 42725. `Ok(None)`
 /// when no candidate admits the call.
 #[allow(clippy::too_many_arguments)]
 fn resolve_coerced_call(
@@ -1429,7 +1541,7 @@ fn resolve_coerced_call_with(
             .filter(|o| {
                 o.kind == "function" && o.name == name && o.arg_families.len() == args.len()
             })
-            .filter_map(|o| score_builtin(o, &srcs, tys))
+            .filter_map(|o| score_builtin(scope.catalog.session.env.functions(), o, &srcs, tys))
             .collect()
     } else {
         Vec::new()
@@ -1462,23 +1574,21 @@ fn resolve_coerced_call_with(
             .find(|c| std::ptr::eq(c.builtin.expect("built-in"), pick))
             .expect("the picked candidate")
     } else {
-        let slot_names: Vec<Vec<String>> = cands
+        let slots: Vec<&[SigType]> = cands
             .iter()
             .map(|c| {
                 registry
                     .function(c.host.expect("a host candidate"))
                     .arg_types
-                    .iter()
-                    .map(SigType::canonical_name)
-                    .collect()
+                    .as_slice()
             })
             .collect();
-        let name_refs: Vec<Vec<&str>> = slot_names
-            .iter()
-            .map(|v| v.iter().map(String::as_str).collect())
-            .collect();
-        let slots: Vec<&[&str]> = name_refs.iter().map(Vec::as_slice).collect();
-        let Some(k) = pick_unknown_candidate(&slots, &unknown, "text") else {
+        let extra = if op && !unknown.contains(&false) {
+            builtin_operator_slots(name)
+        } else {
+            Vec::new()
+        };
+        let Some(k) = pick_host_unknown_candidate(registry, &slots, &unknown, &extra) else {
             return Err(ambiguous_func_overload(name));
         };
         cands.swap_remove(k)
@@ -1493,6 +1603,7 @@ fn resolve_coerced_call_with(
             let arg = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
             rargs[i] = host_cast_node(registry, hc, arg);
             tys[i] = sig_resolved(registry, &hc.target);
+            params.attempt_unsafe = true;
             continue;
         }
         let Some(to) = *target else { continue };
@@ -5549,7 +5660,11 @@ fn resolve_first_node(
                 elem_types.push(first.ty.clone());
                 shapes.push((first.ty, first.shape));
             }
-            let (node, ty) = array_ctor_node(items, nodes, &elem_types)?;
+            let (node, ty) = array_ctor_node(scope, items, nodes, &mut elem_types, agg, params)?;
+            // An item converted to a host common type (host-types.md §5.3) is kept as converted.
+            for (shape, t) in shapes.iter_mut().zip(elem_types) {
+                shape.0 = t;
+            }
             Ok(FirstPass {
                 node,
                 ty,
@@ -5627,7 +5742,7 @@ fn re_resolve_node(
                 nodes.push(node);
                 elem_types.push(ty);
             }
-            array_ctor_node(items, nodes, &elem_types)
+            array_ctor_node(scope, items, nodes, &mut elem_types, agg, params)
         }
         (
             Expr::Collate {
@@ -5671,9 +5786,12 @@ fn re_resolve_node(
 /// other element keeps its resolution alone, and the elements unify as in any constructor
 /// (array-functions.md §11.5 item 15).
 pub(crate) fn host_array_ctor(
+    scope: &Scope,
     array: &Expr,
     e: &crate::host_type::HostEntry,
     first: FirstPass,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
     let FirstPass { node, ty, shape } = first;
     match (array, shape, node) {
@@ -5691,7 +5809,7 @@ pub(crate) fn host_array_ctor(
                     elem_types.push(ty);
                 }
             }
-            array_ctor_node(items, nodes, &elem_types)
+            array_ctor_node(scope, items, nodes, &mut elem_types, agg, params)
         }
         (_, _, node) => Ok((node, ty)),
     }
@@ -5701,18 +5819,39 @@ pub(crate) fn host_array_ctor(
 /// unify; items that are themselves arrays make a **nested** (multidim-stacking) constructor whose
 /// result is the SAME array type (dimension-agnostic, spec/design/array.md §2/§4), otherwise it is a
 /// flat 1-D array of the unified element.
+///
+/// A host-registered element type among others unifies by select_common_type, each other element
+/// converted to it (host-types.md §5.3); `elem_types` is updated to the converted types.
 fn array_ctor_node(
+    scope: &Scope,
     items: &[Expr],
-    nodes: Vec<RExpr>,
-    elem_types: &[ResolvedType],
+    mut nodes: Vec<RExpr>,
+    elem_types: &mut [ResolvedType],
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
-    let common = unify_array_element_types(elem_types).map_err(|e| {
-        let exprs: Vec<&Expr> = items.iter().collect();
-        let pos = mismatch_location(elem_types, &exprs, |ts| {
-            unify_array_element_types(ts).is_ok()
-        });
-        e.with_position(pos.0)
-    })?;
+    let exprs: Vec<&Expr> = items.iter().collect();
+    let mismatch = fixed_mismatch("array elements must all be of the same type");
+    let host_unified = unify_host_inputs(
+        scope,
+        &exprs,
+        &mut nodes.iter_mut().collect::<Vec<_>>(),
+        elem_types,
+        array_element_pair,
+        "ARRAY",
+        &mismatch,
+        agg,
+        params,
+    )?;
+    let common = match host_unified {
+        Some(u) => u,
+        None => unify_array_element_types(elem_types).map_err(|e| {
+            let pos = mismatch_location(elem_types, &exprs, |ts| {
+                unify_array_element_types(ts).is_ok()
+            });
+            e.with_position(pos.0)
+        })?,
+    };
     let (nested, result_ty) = match common {
         t @ ResolvedType::Array(_) => (true, t),
         other => (false, ResolvedType::Array(Box::new(other))),
@@ -5941,7 +6080,7 @@ fn resolve_node(
                 nodes.push(node);
                 elem_types.push(ty);
             }
-            array_ctor_node(items, nodes, &elem_types)
+            array_ctor_node(scope, items, nodes, &mut elem_types, agg, params)
         }),
         Expr::Column(name, pos) => outline(|| {
             // Resolve against the scope CHAIN (§26). Existence first (42703/42702 take priority,
@@ -8038,11 +8177,41 @@ fn resolve_node(
                 None => (RExpr::ConstNull, ResolvedType::Null),
             };
             result_types.push(ety);
+            // A host-registered result type among others unifies by PostgreSQL's
+            // select_common_type, which scans the ELSE first (host-types.md §5.3).
+            let last = result_types.len() - 1;
+            let host_unified = {
+                let null = Expr::Literal(Literal::Null, SrcPos::NONE);
+                let mut exprs: Vec<&Expr> = vec![els.as_deref().unwrap_or(&null)];
+                exprs.extend(whens.iter().map(|(_, res)| res));
+                let mut nodes: Vec<&mut RExpr> = vec![&mut rels];
+                nodes.extend(arms.iter_mut().map(|(_, r)| r));
+                let mut types: Vec<ResolvedType> = vec![result_types[last].clone()];
+                types.extend_from_slice(&result_types[..last]);
+                let mismatch = fixed_mismatch("CASE result types must be compatible");
+                let u = unify_host_inputs(
+                    scope,
+                    &exprs,
+                    &mut nodes,
+                    &mut types,
+                    common_type,
+                    "CASE/WHEN",
+                    &mismatch,
+                    agg,
+                    params,
+                )?;
+                if u.is_some() {
+                    result_types[last] = types[0].clone();
+                    result_types[..last].clone_from_slice(&types[1..]);
+                }
+                u
+            };
             // A bare string literal result beside an enum one reads as that enum (enum.md §2), and
             // beside a host one (uuid included) by that type's input (host-types.md §3).
-            if result_types
-                .iter()
-                .any(|t| matches!(t, ResolvedType::Enum(_) | ResolvedType::Host(_)))
+            if host_unified.is_none()
+                && result_types
+                    .iter()
+                    .any(|t| matches!(t, ResolvedType::Enum(_) | ResolvedType::Host(_)))
             {
                 let null = Expr::Literal(Literal::Null, SrcPos::NONE);
                 let mut exprs: Vec<&Expr> = whens.iter().map(|(_, res)| res).collect();
@@ -8053,28 +8222,32 @@ fn resolve_node(
             }
             // bpchar / text results unify by PostgreSQL's rule, which scans the ELSE first
             // (transformCaseExpr — bpchar.md §5).
-            if result_types.contains(&ResolvedType::Bpchar) {
+            if host_unified.is_none() && result_types.contains(&ResolvedType::Bpchar) {
                 let null = Expr::Literal(Literal::Null, SrcPos::NONE);
                 let mut exprs: Vec<&Expr> = whens.iter().map(|(_, res)| res).collect();
                 exprs.push(els.as_deref().unwrap_or(&null));
                 let mut nodes: Vec<&mut RExpr> = arms.iter_mut().map(|(_, r)| r).collect();
                 nodes.push(&mut rels);
-                let last = result_types.len() - 1;
                 let order: Vec<usize> = std::iter::once(last).chain(0..last).collect();
                 adapt_bpchar_arms(&exprs, &mut nodes, &mut result_types, &order)?;
             }
             // Unify the THEN/ELSE result types into the CASE's common type (the render type).
-            let unified = unify_case_types(&result_types, "CASE result types must be compatible")
-                .map_err(|e| {
-                // PostgreSQL scans the ELSE result first, then the THEN results in order.
-                let mut types = vec![result_types[result_types.len() - 1].clone()];
-                types.extend_from_slice(&result_types[..result_types.len() - 1]);
-                let null = Expr::Literal(Literal::Null, SrcPos::NONE);
-                let mut exprs: Vec<&Expr> = vec![els.as_deref().unwrap_or(&null)];
-                exprs.extend(whens.iter().map(|(_, res)| res));
-                let pos = mismatch_location(&types, &exprs, |ts| unify_case_types(ts, "").is_ok());
-                e.with_position(pos.0)
-            })?;
+            let unified = match host_unified {
+                Some(u) => u,
+                None => unify_case_types(&result_types, "CASE result types must be compatible")
+                    .map_err(|e| {
+                        // PostgreSQL scans the ELSE result first, then the THEN results in order.
+                        let mut types = vec![result_types[result_types.len() - 1].clone()];
+                        types.extend_from_slice(&result_types[..result_types.len() - 1]);
+                        let null = Expr::Literal(Literal::Null, SrcPos::NONE);
+                        let mut exprs: Vec<&Expr> = vec![els.as_deref().unwrap_or(&null)];
+                        exprs.extend(whens.iter().map(|(_, res)| res));
+                        let pos = mismatch_location(&types, &exprs, |ts| {
+                            unify_case_types(ts, "").is_ok()
+                        });
+                        e.with_position(pos.0)
+                    })?,
+            };
             // A mixed-width float CASE is f64: widen the f32 arms (an ordinary cast, like GREATEST).
             if unified == ResolvedType::Float(ScalarType::Float64) {
                 arms = arms
@@ -8119,26 +8292,45 @@ fn resolve_node(
                 arg_types.push(aty);
             }
             let exprs: Vec<&Expr> = args.iter().collect();
-            adapt_literals_to_enum(
+            // A host-registered argument type among others unifies by select_common_type
+            // (host-types.md §5.3).
+            let mismatch = fixed_mismatch("COALESCE types must be compatible");
+            let host_unified = unify_host_inputs(
+                scope,
                 &exprs,
                 &mut rargs.iter_mut().collect::<Vec<_>>(),
                 &mut arg_types,
+                common_type,
+                "COALESCE",
+                &mismatch,
+                agg,
+                params,
             )?;
-            let order: Vec<usize> = (0..args.len()).collect();
-            adapt_bpchar_arms(
-                &exprs,
-                &mut rargs.iter_mut().collect::<Vec<_>>(),
-                &mut arg_types,
-                &order,
-            )?;
-            let unified = unify_case_types(&arg_types, "COALESCE types must be compatible")
-                .map_err(|e| {
-                    let exprs: Vec<&Expr> = args.iter().collect();
-                    let pos = mismatch_location(&arg_types, &exprs, |ts| {
-                        unify_case_types(ts, "").is_ok()
-                    });
-                    e.with_position(pos.0)
-                })?;
+            let unified = match host_unified {
+                Some(u) => u,
+                None => {
+                    adapt_literals_to_enum(
+                        &exprs,
+                        &mut rargs.iter_mut().collect::<Vec<_>>(),
+                        &mut arg_types,
+                    )?;
+                    let order: Vec<usize> = (0..args.len()).collect();
+                    adapt_bpchar_arms(
+                        &exprs,
+                        &mut rargs.iter_mut().collect::<Vec<_>>(),
+                        &mut arg_types,
+                        &order,
+                    )?;
+                    unify_case_types(&arg_types, "COALESCE types must be compatible").map_err(
+                        |e| {
+                            let pos = mismatch_location(&arg_types, &exprs, |ts| {
+                                unify_case_types(ts, "").is_ok()
+                            });
+                            e.with_position(pos.0)
+                        },
+                    )?
+                }
+            };
             // A mixed-width float COALESCE is f64: widen the f32 arguments (as CASE).
             if unified == ResolvedType::Float(ScalarType::Float64) {
                 rargs = rargs
@@ -8178,28 +8370,45 @@ fn resolve_node(
                 arg_types.push(aty);
             }
             let exprs: Vec<&Expr> = args.iter().collect();
-            adapt_literals_to_enum(
+            // A host-registered argument type among others unifies by select_common_type
+            // (host-types.md §5.3).
+            let form = name.to_ascii_uppercase();
+            let msg = format!("{form} types must be compatible");
+            let mismatch = fixed_mismatch(&msg);
+            let host_unified = unify_host_inputs(
+                scope,
                 &exprs,
                 &mut rargs.iter_mut().collect::<Vec<_>>(),
                 &mut arg_types,
+                common_type,
+                &form,
+                &mismatch,
+                agg,
+                params,
             )?;
-            let order: Vec<usize> = (0..args.len()).collect();
-            adapt_bpchar_arms(
-                &exprs,
-                &mut rargs.iter_mut().collect::<Vec<_>>(),
-                &mut arg_types,
-                &order,
-            )?;
-            let unified = unify_case_types(
-                &arg_types,
-                &format!("{} types must be compatible", name.to_ascii_uppercase()),
-            )
-            .map_err(|e| {
-                let exprs: Vec<&Expr> = args.iter().collect();
-                let pos =
-                    mismatch_location(&arg_types, &exprs, |ts| unify_case_types(ts, "").is_ok());
-                e.with_position(pos.0)
-            })?;
+            let unified = match host_unified {
+                Some(u) => u,
+                None => {
+                    adapt_literals_to_enum(
+                        &exprs,
+                        &mut rargs.iter_mut().collect::<Vec<_>>(),
+                        &mut arg_types,
+                    )?;
+                    let order: Vec<usize> = (0..args.len()).collect();
+                    adapt_bpchar_arms(
+                        &exprs,
+                        &mut rargs.iter_mut().collect::<Vec<_>>(),
+                        &mut arg_types,
+                        &order,
+                    )?;
+                    unify_case_types(&arg_types, &msg).map_err(|e| {
+                        let pos = mismatch_location(&arg_types, &exprs, |ts| {
+                            unify_case_types(ts, "").is_ok()
+                        });
+                        e.with_position(pos.0)
+                    })?
+                }
+            };
             // The winner is chosen by the unified type's total order, so a non-orderable type
             // (json/jsonpath) or an incomparable pair is `42883`/`42804` HERE — never silently
             // mis-ordered by `value_cmp`'s cross-family totality fallback.

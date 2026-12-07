@@ -511,8 +511,17 @@ import {
   sameSig,
   sigEqual,
   sigIsHost,
-  sigName,
 } from "./host_type.ts";
+import {
+  applySetopConverts,
+  builtinOperatorSlots,
+  hostSlotArgs,
+  hostSlotCast,
+  pickHostUnknownCandidate,
+  type SetopConvert,
+  unifyHostInputs,
+  unifyHostSetopColumn,
+} from "./host_unify.ts";
 import { type ScriptSummary, splitStatements } from "./split.ts";
 import type { FileHost } from "./filehost.ts";
 import type { StorageRewriter } from "./shared.ts";
@@ -24354,10 +24363,27 @@ export class Engine {
       );
     }
     // A mismatch is located at the right operand's column (PostgreSQL's select_common_type).
+    let lhsConvert: (SetopConvert | null)[] | null = null;
+    let rhsConvert: (SetopConvert | null)[] | null = null;
+    const hostReg = this.session.environment.hostFunctions();
     const columnTypes = lhs.columnTypes.map((l, i) => {
+      const r = rhs.columnTypes[i]!;
+      // A host-registered type among the two columns unifies by select_common_type, each arm's
+      // values converted to it at execution (host-types.md §5.3).
+      const host = unifyHostSetopColumn(hostReg, so, i, l, r, ptypes);
+      if (host !== null) {
+        if (host.lhs !== null || host.rhs !== null) {
+          if (lhsConvert === null || rhsConvert === null) {
+            lhsConvert = lhs.columnTypes.map(() => null);
+            rhsConvert = lhs.columnTypes.map(() => null);
+          }
+          lhsConvert[i] = host.lhs;
+          rhsConvert[i] = host.rhs;
+        }
+        return host.type;
+      }
       // A string-literal column facing an enum column takes the enum (PostgreSQL's unknown
       // literal, spec/design/enum.md §2); its text is read at execution.
-      const r = rhs.columnTypes[i]!;
       if (l.kind === "enum" && r.kind === "text" && outputColumnIsStringLiteral(so.rhs, i)) return l;
       if (l.kind === "text" && r.kind === "enum" && outputColumnIsStringLiteral(so.lhs, i)) return r;
       // A string-literal column facing a bpchar one adapts to bpchar (an unknown literal is skipped
@@ -24432,6 +24458,8 @@ export class Engine {
       order,
       limit: this.resolveRowCount(so.limit, true, ptypes),
       offset: this.resolveRowCount(so.offset, false, ptypes),
+      lhsConvert,
+      rhsConvert,
     };
   }
 
@@ -24461,15 +24489,21 @@ export class Engine {
     // LIMIT/OFFSET window drops are released (§5.3).
     const acct = this.session.queryAccount;
     const beforeCoerce = acct.measureRows(left.rows) + acct.measureRows(right.rows);
+    // The combine and the sort charge their per-row keys on a meter that starts from both arms' cost,
+    // so its guard sees the whole statement: every left row, then every right row, unless UNION ALL.
+    // A host conversion to the common type charges its casts first, left arm then right.
+    const meter = this.session.newMeter();
+    meter.accrued = left.cost + right.cost;
+    if (plan.lhsConvert !== null && plan.rhsConvert !== null) {
+      const reg = this.session.environment.hostFunctions();
+      applySetopConverts(reg, plan.lhsConvert, left.rows, meter);
+      applySetopConverts(reg, plan.rhsConvert, right.rows, meter);
+    }
     coerceSetopRows(left.rows, left.columnTypes, plan.columnTypes);
     coerceSetopRows(right.rows, right.columnTypes, plan.columnTypes);
     const coerced = acct.measureRows(left.rows) + acct.measureRows(right.rows);
     acct.reserve(coerced - beforeCoerce);
 
-    // The combine and the sort charge their per-row keys on a meter that starts from both arms' cost,
-    // so its guard sees the whole statement: every left row, then every right row, unless UNION ALL.
-    const meter = this.session.newMeter();
-    meter.accrued = left.cost + right.cost;
     if (!(plan.op === "union" && plan.all)) {
       for (const arm of [left.rows, right.rows]) {
         for (const row of arm) chargeHashKeys(meter, row);
@@ -24542,14 +24576,18 @@ export class Engine {
     const colDerivs: Deriv[][] = Array.from({ length: arity }, () => []);
     // Per column: each row's typmod, combined after the loop (create-table-as.md §2).
     const colTypmods: Typmod[][] = Array.from({ length: arity }, () => []);
-    rows.forEach((row, ri) => {
+    // Every value resolves first, then each column's types unify in row order (PostgreSQL's
+    // transformValuesClause).
+    const cellTypes: ResolvedType[][] = [];
+    rows.forEach((row) => {
       if (row.length !== arity) {
         throw engineError("syntax_error", "VALUES lists must all be the same length");
       }
       const resolvedRow: RExpr[] = [];
+      const rowTypes: ResolvedType[] = [];
       row.forEach((val, ci) => {
         // Forbidden aggregate context: an aggregate inside a value is 42803.
-        let { node, type } = resolve(
+        const { node, type } = resolve(
           scope,
           val,
           null,
@@ -24557,6 +24595,47 @@ export class Engine {
           ptypes,
         );
         if (node.kind === "param") colParams[ci]!.push(node.index);
+        colDerivs[ci]!.push(deriveCollation(scope, val));
+        colTypmods[ci]!.push(deriveTypmod(scope, val));
+        resolvedRow.push(node);
+        rowTypes.push(type);
+      });
+      resolvedRows.push(resolvedRow);
+      cellTypes.push(rowTypes);
+    });
+    const valuesMismatch = (a: ResolvedType, b: ResolvedType): EngineError =>
+      engineError(
+        "datatype_mismatch",
+        `VALUES types ${rtName(a)} and ${rtName(b)} cannot be matched`,
+      );
+    for (let ci = 0; ci < arity; ci++) {
+      // A host-registered type among the column's values unifies by select_common_type, each other
+      // value converted to it (host-types.md §5.3).
+      const exprs = rows.map((r) => r[ci]!);
+      const nodes = resolvedRows.map((r) => r[ci]!);
+      const types = cellTypes.map((r) => r[ci]!);
+      const u = unifyHostInputs(
+        scope,
+        exprs,
+        nodes,
+        types,
+        commonType,
+        "VALUES",
+        valuesMismatch,
+        { collecting: false, groupKeys: [], specs: [] },
+        ptypes,
+      );
+      if (u !== null) {
+        colTypes[ci] = u;
+        resolvedRows.forEach((r, ri) => {
+          r[ci] = nodes[ri]!;
+        });
+        continue;
+      }
+      rows.forEach((row, ri) => {
+        const val = row[ci]!;
+        let node = resolvedRows[ri]![ci]!;
+        let type = cellTypes[ri]![ci]!;
         // An enum column reads a bare string literal by enum_in (spec/design/enum.md §2), in either
         // order: a literal after the column became an enum adapts at once, and an enum after
         // literal-only rows adapts those rows.
@@ -24592,9 +24671,7 @@ export class Engine {
             colTypes[ci] = type;
           }
         }
-        colDerivs[ci]!.push(deriveCollation(scope, val));
-        colTypmods[ci]!.push(deriveTypmod(scope, val));
-        if (ri === 0) colTypes.push(type);
+        if (ri === 0) colTypes[ci] = type;
         else if (
           type.kind === "bpchar" &&
           colTypes[ci]!.kind === "text" &&
@@ -24614,10 +24691,9 @@ export class Engine {
           colTypes[ci] = atPosition(exprLocation(val), () =>
             unifyValuesColumn(colTypes[ci]!, type),
           );
-        resolvedRow.push(node);
+        resolvedRows[ri]![ci] = node;
       });
-      resolvedRows.push(resolvedRow);
-    });
+    }
     // Second pass: note each column's bind parameters at the unified column type. A column with no
     // scalar type (all NULL/param) passes null — the parameter stays untyped (42P18).
     for (let ci = 0; ci < arity; ci++) {
@@ -47570,6 +47646,10 @@ export type SetOpPlan = {
   order: OrderSlot[];
   limit: bigint | null;
   offset: bigint | null;
+  // Each arm's per-column conversion to a host common type (host-types.md §5.3), applied as the
+  // arm's rows arrive; null when no column converts.
+  lhsConvert: (SetopConvert | null)[] | null;
+  rhsConvert: (SetopConvert | null)[] | null;
 };
 
 // ValuesPlan is a resolved VALUES-body relation (spec/design/grammar.md §42), executable to its
@@ -52027,9 +52107,9 @@ export function pickByUnknownPositions(
   return candidates[k]!;
 }
 
-// pickUnknownCandidate is the rule of pickByUnknownPositions over each candidate's slots — catalog
-// families, or a host function's declared type names, where "text" is the string slot. It returns
-// the index of the one candidate it selects, or -1 when the call is ambiguous (42725).
+// pickUnknownCandidate is the rule of pickByUnknownPositions over each candidate's catalog
+// families, where "text" is the string slot (host candidates take pickHostUnknownCandidate). It
+// returns the index of the one candidate it selects, or -1 when the call is ambiguous (42725).
 export function pickUnknownCandidate(
   candidates: readonly (readonly string[])[],
   unknown: boolean[],
@@ -52345,6 +52425,12 @@ export function resolveFuncCall(
   // The VARIADIC keyword is valid only on a VARIADIC function (array-functions.md §12); on any
   // other (non-variadic) name it is 42883 (no such overload). Caught before the per-kind dispatch.
   if (e.variadic && !isVariadicFuncName(lname)) throw noFuncOverload(lname);
+  // A host-registered argument reaches a built-in function's slot through a registered implicit
+  // cast (host-types.md §5.2).
+  if (!isAggregateName(lname)) {
+    const args = hostSlotArgs(scope, lname, e.args, e.star, ag, params);
+    if (args !== e.args) e = { ...e, args };
+  }
   // merge_action() reads the action slot of a MERGE's RETURNING scope — here, or an enclosing level
   // for a sublink in the list (spec/design/merge.md §7); anywhere else it is 42601.
   if (lname === "merge_action" && e.args.length === 0 && !e.star) {
@@ -53292,17 +53378,31 @@ interface CoercedCandidate {
 
 // scoreBuiltin scores a built-in row against the call (arg-coercion.md §4): a family slot costs 0
 // for any member type, any, or an unknown-typed argument, else the cheapest row into one of its
-// member types. null when some position is not admitted.
+// member types. A host-registered argument fits a slot through the one registered implicit cast
+// into a member type, at HOST_CAST_COST (host-types.md §5.2). null when some position is not
+// admitted.
 function scoreBuiltin(
+  registry: HostFunctions | null,
   desc: OperatorDesc,
   srcs: ArgSource[],
   tys: ResolvedType[],
 ): CoercedCandidate | null {
   let score = 0;
   const targets: (ScalarType | null)[] = [];
+  let casts: (HostCastEntry | null)[] | undefined;
   for (let i = 0; i < desc.argFamilies.length; i++) {
     const slot = desc.argFamilies[i]!;
-    if (srcs[i]!.kind === "unknown" || familyMatches(slot, tys[i]!)) {
+    const src = srcs[i]!;
+    if (src.kind === "unknown" || familyMatches(slot, tys[i]!)) {
+      targets.push(null);
+      continue;
+    }
+    if (src.kind === "typed" && src.host !== undefined && !src.host.preloaded()) {
+      const hc = hostSlotCast(registry, src.host, slot);
+      if (hc === null) return null;
+      if (casts === undefined) casts = srcs.map(() => null);
+      score += HOST_CAST_COST;
+      casts[i] = hc;
       targets.push(null);
       continue;
     }
@@ -53311,7 +53411,7 @@ function scoreBuiltin(
     score += c.cost;
     targets.push(c.to);
   }
-  return { builtin: desc, host: null, score, targets };
+  return { builtin: desc, host: null, score, targets, casts };
 }
 
 // HOST_CAST_COST is the cost of one registered implicit host cast in matching (host-types.md §6.2):
@@ -53363,7 +53463,8 @@ function scoreHost(
 // row and no host signature matches the call as written. Every built-in row and host function of
 // the call's name and arity is scored by the summed cost of its coercions; the minimum wins. Among
 // tied candidates a built-in beats a host function, the §9.1 unknown-position rule picks among the
-// tied built-ins (or, with none, the tied host functions), and anything still tied is 42725. null
+// tied built-ins (or, with none, the host rule of host-types.md §6.2 among the tied host
+// functions), and anything still tied is 42725. null
 // when no candidate admits the call. A selected built-in row comes back as {desc}, with rargs and
 // tys updated in place for the caller's adoption; a selected host function comes back as its
 // resolved node.
@@ -53417,7 +53518,7 @@ function resolveCoercedCallWith(
       if (o.kind !== "function" || o.name !== name || o.argFamilies.length !== args.length) {
         continue;
       }
-      const c = scoreBuiltin(o, srcs, tys);
+      const c = scoreBuiltin(hostRegistryOf(scope), o, srcs, tys);
       if (c !== null) cands.push(c);
     }
   }
@@ -53444,9 +53545,12 @@ function resolveCoercedCallWith(
     );
     chosen = cands.find((c) => c.builtin === pick)!;
   } else {
-    const k = pickUnknownCandidate(
-      cands.map((c) => registry!.functionAt(c.host!).argTypes.map(sigName)),
+    // A host operator with every operand unknown-typed weighs the symbol's built-in operators too,
+    // as PostgreSQL's candidate set holds them (host-types.md §6.2).
+    const k = pickHostUnknownCandidate(
+      cands.map((c) => registry!.functionAt(c.host!).argTypes),
       unknown,
+      op && !unknown.includes(false) ? builtinOperatorSlots(name) : [],
     );
     if (k < 0) throw ambiguousFuncOverload(name);
     chosen = cands[k]!;
@@ -53459,6 +53563,7 @@ function resolveCoercedCallWith(
     if (hc !== null) {
       rargs[i] = hostCastNode(registry!, hc, rargs[i]!);
       tys[i] = sigResolved(hc.target);
+      params.attemptUnsafe = true;
       continue;
     }
     const to = chosen.targets[i];
@@ -53495,8 +53600,9 @@ function resolveCoercedCallWith(
 // resolveHostLiteralCall is the host half of the bare-string-literal retry (functions.md §9.1): the
 // host functions of the call's name and arity whose declared type matches every typed argument
 // exactly, an untyped NULL / $N matching any slot and a bare string literal any slot whose family it
-// can be read as. Among several, the unknown-position rule picks one (42725 otherwise). The selected
-// function's unknown arguments then adopt their slots' types. null when no host function matches.
+// can be read as. Among several, the host unknown-position rule (categories and preferred types,
+// host-types.md §6.2) picks one (42725 otherwise). The selected function's unknown arguments then
+// adopt their slots' types. null when no host function matches.
 export function resolveHostLiteralCall(
   scope: Scope,
   name: string,
@@ -53513,7 +53619,7 @@ export function resolveHostLiteralCall(
   if (registry === null) return null;
   const unknown = args.map((_, i) => literals[i]! || tys[i]!.kind === "null");
   const ids: number[] = [];
-  const slots: string[][] = [];
+  const slots: (readonly HostSig[])[] = [];
   const candIds = cands ?? registry.overloads(name, args.length).map((o) => o.id);
   for (const id of candIds) {
     const fn = registry.functionAt(id);
@@ -53530,11 +53636,17 @@ export function resolveHostLiteralCall(
     });
     if (match) {
       ids.push(id);
-      slots.push(fn.argTypes.map(sigName));
+      slots.push(fn.argTypes);
     }
   }
   if (ids.length === 0) return null;
-  const k = pickUnknownCandidate(slots, unknown);
+  // A host operator with every operand unknown-typed weighs the symbol's built-in operators too, as
+  // PostgreSQL's candidate set holds them.
+  const k = pickHostUnknownCandidate(
+    slots,
+    unknown,
+    op && !unknown.includes(false) ? builtinOperatorSlots(name) : [],
+  );
   if (k < 0) throw ambiguousFuncOverload(name);
   const id = ids[k]!;
   const fn = registry.functionAt(id);

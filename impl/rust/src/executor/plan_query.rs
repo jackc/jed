@@ -1252,12 +1252,30 @@ impl Engine {
         // Per-column type unification (42804 on an incompatible pair). Output column NAMES are
         // the LEFT operand's (PostgreSQL).
         // A mismatch is located at the right operand's column (PostgreSQL's select_common_type).
-        let column_types: Vec<ResolvedType> = lhs
+        let width = lhs.column_types().len();
+        let mut convert: Option<SetopConverts> = None;
+        let mut column_types: Vec<ResolvedType> = Vec::with_capacity(width);
+        for (i, (l, r)) in lhs
             .column_types()
             .iter()
             .zip(rhs.column_types().iter())
             .enumerate()
-            .map(|(i, (l, r))| {
+        {
+            // A host-registered type among the two columns unifies by select_common_type, each
+            // arm's values converted to it at execution (host-types.md §5.3).
+            if let Some((t, lc, rc)) = self.unify_host_setop_column(so, i, l, r, ptypes)? {
+                if lc != SetopConvert::None || rc != SetopConvert::None {
+                    let c = convert.get_or_insert_with(|| SetopConverts {
+                        lhs: vec![SetopConvert::None; width],
+                        rhs: vec![SetopConvert::None; width],
+                    });
+                    c.lhs[i] = lc;
+                    c.rhs[i] = rc;
+                }
+                column_types.push(t);
+                continue;
+            }
+            let t = (|| {
                 // A string-literal column facing an enum column takes the enum (PostgreSQL's
                 // unknown literal, spec/design/enum.md §2); its text is read at execution.
                 match (l, r) {
@@ -1282,8 +1300,9 @@ impl Engine {
                 }
                 unify_setop_column(l, r, so.op)
                     .map_err(|e| e.with_position(output_column_location(&so.rhs, i).0))
-            })
-            .collect::<Result<_>>()?;
+            })()?;
+            column_types.push(t);
+        }
         // Every form but UNION ALL matches rows, so each column needs an equality operator (42883
         // for json / jsonpath, as PostgreSQL).
         if !(so.op == SetOpKind::Union && so.all) {
@@ -1360,7 +1379,73 @@ impl Engine {
             order,
             limit: resolve_row_count(self, so.limit, true, ptypes)?,
             offset: resolve_row_count(self, so.offset, false, ptypes)?,
+            convert,
         })
+    }
+
+    /// host-types.md §5.3 for output column `i` of a set operation whose arms' column types are `l`
+    /// and `r`: `None` when it does not apply (no host-registered type among them). Otherwise the
+    /// common type and each arm's conversion to it. A bare string literal column is unknown-typed and
+    /// read by the common type's input; a failure is located at the arm's column.
+    fn unify_host_setop_column(
+        &self,
+        so: &SetOp,
+        i: usize,
+        l: &ResolvedType,
+        r: &ResolvedType,
+        ptypes: &mut ParamTypes,
+    ) -> Result<Option<(ResolvedType, SetopConvert, SetopConvert)>> {
+        let types = [l.clone(), r.clone()];
+        let literal = [
+            *l == ResolvedType::Text && output_column_is_string_literal(&so.lhs, i),
+            *r == ResolvedType::Text && output_column_is_string_literal(&so.rhs, i),
+        ];
+        if !host_unify_applies(&types, Some(&literal)) {
+            return Ok(None);
+        }
+        let registry = self.session.env.functions();
+        let arms = [&so.lhs, &so.rhs];
+        let common = select_host_common_type(registry, &types, Some(&literal), common_type)
+            .map_err(|f| {
+                let mismatch = |a: &ResolvedType, b: &ResolvedType| {
+                    EngineError::new(
+                        SqlState::DatatypeMismatch,
+                        format!(
+                            "{} types {} and {} cannot be matched",
+                            setop_name(so.op),
+                            a.type_name(),
+                            b.type_name()
+                        ),
+                    )
+                };
+                f.err(setop_name(so.op), &mismatch)
+                    .with_position(output_column_location(arms[f.at], i).0)
+            })?;
+        let mut conv = [SetopConvert::None, SetopConvert::None];
+        for (k, t) in types.iter().enumerate() {
+            if literal[k] {
+                if let ResolvedType::Host(h) = &common {
+                    // The literal is read at execution; a malformed one is reported here, at the
+                    // literal.
+                    if let Some(item) = output_column_unknown_item(arms[k], i) {
+                        host_literal_const(h, &item.expr)?;
+                    }
+                    conv[k] = SetopConvert::Input(h.clone());
+                }
+                continue;
+            }
+            if *t == common || *t == ResolvedType::Null {
+                continue;
+            }
+            if (is_host_registered(t) || is_host_registered(&common))
+                && let Some(c) = host_implicit_cast(registry, t, &common)
+            {
+                conv[k] = SetopConvert::Cast(c.func);
+                ptypes.attempt_unsafe = true;
+            }
+        }
+        let [lc, rc] = conv;
+        Ok(Some((common, lc, rc)))
     }
 
     /// Resolve a VALUES-body relation into a `ValuesPlan` (spec/design/grammar.md §42) — the body
@@ -1397,6 +1482,7 @@ impl Engine {
             star: None,
             storage_collation: false,
             subquery_derivs: Default::default(),
+            host_probes: Default::default(),
             lateral_view: None,
             lateral_hit: Default::default(),
             grouped_keys: Default::default(),
@@ -1414,7 +1500,10 @@ impl Engine {
         let mut col_derivs: Vec<Vec<Deriv>> = vec![Vec::with_capacity(rows.len()); arity];
         // Per column: each row's typmod, combined after the loop (create-table-as.md §2).
         let mut col_typmods: Vec<Vec<Typmod>> = vec![Vec::with_capacity(rows.len()); arity];
-        for (ri, row) in rows.iter().enumerate() {
+        // Every value resolves first, then each column's types unify in row order (PostgreSQL's
+        // transformValuesClause).
+        let mut cell_types: Vec<Vec<ResolvedType>> = Vec::with_capacity(rows.len());
+        for row in rows {
             if row.len() != arity {
                 return Err(EngineError::new(
                     SqlState::SyntaxError,
@@ -1422,13 +1511,59 @@ impl Engine {
                 ));
             }
             let mut resolved_row = Vec::with_capacity(arity);
+            let mut row_types = Vec::with_capacity(arity);
             for (ci, val) in row.iter().enumerate() {
                 // Aggregates are not allowed in a VALUES list (a stray one is 42803).
                 let mut agg = AggCtx::Forbidden;
-                let (mut node, mut ty) = resolve(&scope, val, None, &mut agg, ptypes)?;
+                let (node, ty) = resolve(&scope, val, None, &mut agg, ptypes)?;
                 if let RExpr::Param(idx0) = &node {
                     col_params[ci].push(*idx0);
                 }
+                col_derivs[ci].push(derive_collation(&scope, val)?);
+                col_typmods[ci].push(derive_typmod(&scope, val));
+                resolved_row.push(node);
+                row_types.push(ty);
+            }
+            resolved_rows.push(resolved_row);
+            cell_types.push(row_types);
+        }
+        for ci in 0..arity {
+            // A host-registered type among the column's values unifies by select_common_type, each
+            // other value converted to it (host-types.md §5.3).
+            let exprs: Vec<&Expr> = rows.iter().map(|r| &r[ci]).collect();
+            let mut types: Vec<ResolvedType> = cell_types.iter().map(|r| r[ci].clone()).collect();
+            let mismatch = |a: &ResolvedType, b: &ResolvedType| {
+                EngineError::new(
+                    SqlState::DatatypeMismatch,
+                    format!(
+                        "VALUES types {} and {} cannot be matched",
+                        a.type_name(),
+                        b.type_name()
+                    ),
+                )
+            };
+            let mut agg = AggCtx::Forbidden;
+            let host_unified = unify_host_inputs(
+                &scope,
+                &exprs,
+                &mut resolved_rows
+                    .iter_mut()
+                    .map(|r| &mut r[ci])
+                    .collect::<Vec<_>>(),
+                &mut types,
+                common_type,
+                "VALUES",
+                &mismatch,
+                &mut agg,
+                ptypes,
+            )?;
+            if let Some(u) = host_unified {
+                col_types.push(u);
+                continue;
+            }
+            for (ri, row) in rows.iter().enumerate() {
+                let val = &row[ci];
+                let mut ty = cell_types[ri][ci].clone();
                 // An enum column reads a bare string literal by `enum_in` (spec/design/enum.md §2),
                 // in either order: a literal after the column became an enum adapts at once, and an
                 // enum after literal-only rows adapts those rows.
@@ -1436,7 +1571,8 @@ impl Engine {
                     if let ResolvedType::Enum(t) = &col_types[ci]
                         && let Expr::Literal(Literal::Text(s), pos) = val
                     {
-                        node = RExpr::ConstEnum(t.parse(s).map_err(|e| e.with_position(pos.0))?);
+                        resolved_rows[ri][ci] =
+                            RExpr::ConstEnum(t.parse(s).map_err(|e| e.with_position(pos.0))?);
                         ty = col_types[ci].clone();
                     } else if let ResolvedType::Enum(t) = &ty
                         && matches!(col_types[ci], ResolvedType::Text)
@@ -1454,8 +1590,6 @@ impl Engine {
                         col_types[ci] = ty.clone();
                     }
                 }
-                col_derivs[ci].push(derive_collation(&scope, val)?);
-                col_typmods[ci].push(derive_typmod(&scope, val));
                 if ri == 0 {
                     col_types.push(ty);
                 } else if ty == ResolvedType::Bpchar
@@ -1471,9 +1605,7 @@ impl Engine {
                     col_types[ci] = unify_values_column(&col_types[ci], &ty)
                         .map_err(|e| e.with_position(val.location().0))?;
                 }
-                resolved_row.push(node);
             }
-            resolved_rows.push(resolved_row);
         }
         // Second pass: note each column's bind parameters at the unified column type. A column with
         // no scalar type (all NULL/param) passes `None` — the parameter stays untyped (42P18).
@@ -1582,16 +1714,22 @@ impl Engine {
         // or the LIMIT/OFFSET window drops are released (§5.3).
         let acct = self.session.query_account();
         let before = acct.measure_rows(&left_rows) + acct.measure_rows(&right_rows);
+        // The combine and the sort charge their per-row keys on a meter that starts from both arms'
+        // cost, so its guard sees the whole statement: every left row, then every right row, unless
+        // UNION ALL. A host conversion to the common type charges its casts first, left arm then
+        // right.
+        let mut meter = self.session.new_meter();
+        meter.accrued = left.cost + right.cost;
+        if let Some(convert) = &plan.convert {
+            let registry = self.session.env.functions();
+            apply_setop_converts(registry, &convert.lhs, &mut left_rows, &mut meter)?;
+            apply_setop_converts(registry, &convert.rhs, &mut right_rows, &mut meter)?;
+        }
         coerce_setop_rows(&mut left_rows, &left.column_types, &plan.column_types)?;
         coerce_setop_rows(&mut right_rows, &right.column_types, &plan.column_types)?;
         let coerced = acct.measure_rows(&left_rows) + acct.measure_rows(&right_rows);
         acct.reserve(coerced - before)?;
 
-        // The combine and the sort charge their per-row keys on a meter that starts from both arms'
-        // cost, so its guard sees the whole statement: every left row, then every right row, unless
-        // UNION ALL.
-        let mut meter = self.session.new_meter();
-        meter.accrued = left.cost + right.cost;
         if !(matches!(plan.op, SetOpKind::Union) && plan.all) {
             for row in left_rows.iter().chain(right_rows.iter()) {
                 charge_hash_keys(&mut meter, row)?;
@@ -1647,6 +1785,45 @@ impl Engine {
             cost,
         })
     }
+}
+
+/// Convert an arm's rows in place by its columns' host conversions (host-types.md §5.3), in row
+/// order: each non-NULL value of a cast column is charged the cast function's declared cost before
+/// its call, as an element of an array cast is; a literal column's text is read by the type's input.
+/// Every cast column's run prefetches in chunks (extensibility.md §4.2.1).
+fn apply_setop_converts(
+    registry: &crate::extension::ExtensionRegistry,
+    conv: &[SetopConvert],
+    rows: &mut [Vec<Value>],
+    m: &mut Meter,
+) -> Result<()> {
+    for (pos, c) in conv.iter().enumerate() {
+        match c {
+            SetopConvert::None => {}
+            SetopConvert::Cast(id) => {
+                let hf = registry.function(*id);
+                let mut run = HostValueRun::new(registry, *id);
+                for k in 0..rows.len() {
+                    if matches!(rows[k][pos], Value::Null) {
+                        continue;
+                    }
+                    m.charge(hf.cost);
+                    m.checkpoint()?;
+                    let v = std::mem::replace(&mut rows[k][pos], Value::Null);
+                    let out = run.call(k, rows.len(), v, |j| rows[j][pos].clone(), Some(m))?;
+                    rows[k][pos] = out;
+                }
+            }
+            SetopConvert::Input(e) => {
+                for row in rows.iter_mut() {
+                    if let Value::Text(s) = &row[pos] {
+                        row[pos] = crate::host_type::parse_host(e, s)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether output column `i` of an `INSERT ... SELECT` source is a bare string literal that

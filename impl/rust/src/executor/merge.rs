@@ -154,6 +154,7 @@ fn merge_scope<'a>(
         star: None,
         storage_collation: false,
         subquery_derivs: Default::default(),
+        host_probes: Default::default(),
         lateral_view: None,
         lateral_hit: Default::default(),
         grouped_keys: Default::default(),

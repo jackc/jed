@@ -1,0 +1,667 @@
+// A host type among other types (spec/design/host-types.md §2.4, §5.2, §5.3, §6.2) — mirrors
+// impl/go/host_unify.go and the category helpers of impl/go/layout.go and resolve_func.go.
+//
+// Unifying a host type with other types (§5.3): where a host-registered type is among the inputs of
+// CASE, COALESCE, GREATEST/LEAST, ARRAY[…], a VALUES column or a set-operation column, PostgreSQL's
+// select_common_type over categories (§2.4) and implicit casts replaces jed's built-in rule. With no
+// host-registered type among the inputs the built-in rule runs unchanged.
+
+import type { Expr, SetOp } from "./ast.ts";
+import type { Meter } from "./cost.ts";
+import { EngineError, engineError, positionedAt } from "./errors.ts";
+import {
+  commonType,
+  exprLocation,
+  outputColumnIsStringLiteral,
+  outputColumnLocation,
+  outputColumnUnknownItem,
+  setopName,
+} from "./eval_ops.ts";
+import { HostValueRun } from "./host_batch.ts";
+import {
+  type AggCtx,
+  aggMark,
+  aggRewind,
+  familyMatches,
+  familyParamType,
+  isAggregateName,
+  isScalarFuncName,
+  type RExpr,
+  type ResolvedType,
+  resolvedToScalar,
+  resolvedTypeEqual,
+} from "./executor.ts";
+import type { HostFunctions } from "./extension.ts";
+import {
+  type HostCastEntry,
+  type HostSig,
+  type HostTypeEntry,
+  parseHost,
+  sigEqual,
+  sigIsHost,
+} from "./host_type.ts";
+import {
+  hostCastNode,
+  hostLiteralConst,
+  hostRegistryOf,
+  sigOfResolved,
+  sigResolved,
+} from "./host_resolve.ts";
+import { ctxOf, isAdaptableOperand, unifyArrayElementTypes } from "./kernels.ts";
+import { scalarLayout } from "./layout.ts";
+import { OPERATORS } from "./operators.ts";
+import { bpcharToText, resolve } from "./resolve.ts";
+import { type ParamTypes, rtName, type Scope } from "./scope.ts";
+import { typeError } from "./store.ts";
+import type { ScalarType } from "./types.ts";
+import type { Value } from "./value.ts";
+
+// ---- categories (host-types.md §2.4) ---------------------------------------------------------
+
+// CatPair is one type's or slot's (category, preferred) pair (host-types.md §2.4).
+export type CatPair = { cat: string; pref: boolean };
+
+// typeCategory is a type's PostgreSQL category and preferred flag (host-types.md §2.4): a host
+// type's registration, a built-in scalar's scalars.toml pair, "A" for an array, "C" for a composite
+// or record, "E" for an enum, "R" for a range, and "X" (unknown) for a bare NULL. A domain is erased
+// to its base by resolution, so it answers as its base, as PostgreSQL's select_common_type reads a
+// domain. Read only where a host type takes part (§5.3, §6.2).
+export function typeCategory(t: ResolvedType): CatPair {
+  switch (t.kind) {
+    case "null":
+      return { cat: "X", pref: false };
+    case "host":
+      return { cat: t.t.category, pref: t.t.preferred };
+    case "array":
+      return { cat: "A", pref: false };
+    case "composite":
+      return { cat: "C", pref: false };
+    case "enum":
+      return { cat: "E", pref: false };
+    case "range":
+      return { cat: "R", pref: false };
+    case "json":
+    case "jsonb":
+    case "jsonpath":
+      return scalarCategory(t.kind);
+  }
+  const st = resolvedToScalar(t);
+  return st === null ? { cat: "U", pref: false } : scalarCategory(st);
+}
+
+// scalarCategory is a built-in scalar's (category, preferred) pair from its layout row.
+export function scalarCategory(st: ScalarType): CatPair {
+  const row = scalarLayout(st);
+  return row === undefined ? { cat: "U", pref: false } : { cat: row.category, pref: row.preferred };
+}
+
+// sigCategory is a host signature type's (category, preferred) pair.
+export function sigCategory(t: HostSig): CatPair {
+  return sigIsHost(t) ? { cat: t.category, pref: t.preferred } : scalarCategory(t);
+}
+
+// familyCategory is a catalog family's (category, preferred) pair: a polymorphic family is a
+// pseudo-type (PostgreSQL's category P), any other family its default member type's pair.
+function familyCategory(fam: string): CatPair {
+  if (fam.startsWith("any")) return { cat: "P", pref: false };
+  const st = familyParamType(fam);
+  return st === null ? { cat: "U", pref: false } : scalarCategory(st);
+}
+
+// ---- unknown arguments among host candidates (host-types.md §6.2) ----------------------------
+
+// pickHostUnknownCandidate is PostgreSQL's func_select_candidate unknown-position rule over host
+// candidates' declared types (host-types.md §6.2), with extra the slots of built-in candidates that
+// take part too (a host operator's symbol's built-in rows, when every operand is unknown): at each
+// unknown position the category is S when any candidate's slot there is a string type, else the one
+// category every slot there shares (a conflict is ambiguous); candidates whose slot there is of
+// another category are dropped, and when some slot there is a preferred type, so are those whose slot
+// is not. It returns the index of the one host candidate left, or -1 when the call is ambiguous
+// (42725) — a built-in candidate left included, which jed's built-in resolution has already
+// declined.
+export function pickHostUnknownCandidate(
+  candidates: readonly (readonly HostSig[])[],
+  unknown: readonly boolean[],
+  extra: readonly CatPair[][],
+): number {
+  if (candidates.length === 1 && extra.length === 0) return 0;
+  const pairs: CatPair[][] = candidates.map((c) => c.map(sigCategory));
+  pairs.push(...extra);
+  const k = pickCategoryCandidate(pairs, unknown);
+  return k >= candidates.length ? -1 : k;
+}
+
+// pickCategoryCandidate is func_select_candidate's unknown-position narrowing over each candidate's
+// slot categories (pickHostUnknownCandidate): the index of the one candidate left, or -1.
+function pickCategoryCandidate(candidates: CatPair[][], unknown: readonly boolean[]): number {
+  const category: string[] = unknown.map(() => "");
+  const preferred: boolean[] = unknown.map(() => false);
+  for (let i = 0; i < unknown.length; i++) {
+    if (!unknown[i]) continue;
+    let conflict = false;
+    for (let k = 0; k < candidates.length; k++) {
+      const c = candidates[k]![i]!;
+      if (k === 0) {
+        category[i] = c.cat;
+        preferred[i] = c.pref;
+      } else if (c.cat === category[i]) {
+        preferred[i] = preferred[i]! || c.pref;
+      } else if (c.cat === "S") {
+        // The string category always wins when a candidate offers it.
+        category[i] = c.cat;
+        preferred[i] = c.pref;
+      } else {
+        conflict = true;
+      }
+    }
+    if (conflict && category[i] !== "S") return -1;
+  }
+  let kept = -1;
+  for (let k = 0; k < candidates.length; k++) {
+    const c = candidates[k]!;
+    let keep = true;
+    for (let i = 0; i < unknown.length; i++) {
+      if (unknown[i] && (c[i]!.cat !== category[i] || (preferred[i] && !c[i]!.pref))) {
+        keep = false;
+        break;
+      }
+    }
+    if (keep) {
+      if (kept >= 0) return -1;
+      kept = k;
+    }
+  }
+  return kept;
+}
+
+// builtinOperatorSlots is the slot categories of the built-in binary operators spelled symbol, the
+// candidates PostgreSQL weighs beside a host operator's when every operand is unknown-typed.
+export function builtinOperatorSlots(symbol: string): CatPair[][] {
+  const out: CatPair[][] = [];
+  for (const o of OPERATORS) {
+    if (o.symbol !== symbol || o.argFamilies.length !== 2) continue;
+    out.push(o.argFamilies.map(familyCategory));
+  }
+  return out;
+}
+
+// ---- unification (host-types.md §5.3) --------------------------------------------------------
+
+// BuiltinUnify is a form's built-in pairwise rule (commonType, or the array-element rule), which
+// answers "an implicit cast reaches Y from X" for two built-in types; null when they do not unify.
+export type BuiltinUnify = (a: ResolvedType, b: ResolvedType) => ResolvedType | null;
+
+// arrayElementPair is the ARRAY[…] constructor's built-in rule over one pair.
+export function arrayElementPair(a: ResolvedType, b: ResolvedType): ResolvedType | null {
+  try {
+    return unifyArrayElementTypes([a, b]);
+  } catch (err) {
+    if (err instanceof EngineError) return null;
+    throw err;
+  }
+}
+
+// isHostRegistered reports a host-registered type (not a preloaded one, which is a built-in type).
+export function isHostRegistered(t: ResolvedType): t is { kind: "host"; t: HostTypeEntry } {
+  return t.kind === "host" && !t.t.preloaded();
+}
+
+// hostUnifyApplies reports whether §5.3 decides the common type of the inputs types: a
+// host-registered type is among the inputs that are neither a bare NULL nor a bare string literal
+// (literal marks those, null for none), and they are not all one type or a literal is to adapt.
+export function hostUnifyApplies(
+  types: readonly ResolvedType[],
+  literal: readonly boolean[] | null,
+): boolean {
+  let host = false;
+  let mixed = false;
+  let lit = false;
+  let first: ResolvedType | null = null;
+  for (let i = 0; i < types.length; i++) {
+    if (literal?.[i]) {
+      lit = true;
+      continue;
+    }
+    const t = types[i]!;
+    if (t.kind === "null") continue;
+    host = host || isHostRegistered(t);
+    if (first === null) first = t;
+    else if (!resolvedTypeEqual(first, t)) mixed = true;
+  }
+  return host && (mixed || lit);
+}
+
+// hostReaches reports whether an implicit cast reaches y from x (§5.3): x is y, a registered
+// implicit cast x → y, or, for two built-in types, the form's built-in rule unifying them as y.
+function hostReaches(
+  reg: HostFunctions | null,
+  x: ResolvedType,
+  y: ResolvedType,
+  builtin: BuiltinUnify,
+): boolean {
+  if (resolvedTypeEqual(x, y)) return true;
+  if (!isHostRegistered(x) && !isHostRegistered(y)) {
+    const u = builtin(x, y);
+    if (u !== null && resolvedTypeEqual(u, y)) return true;
+    const v = builtin(y, x);
+    return v !== null && resolvedTypeEqual(v, y);
+  }
+  return hostImplicitCast(reg, x, y) !== null;
+}
+
+// hostImplicitCast is the registered implicit cast from x to y, or null.
+export function hostImplicitCast(
+  reg: HostFunctions | null,
+  x: ResolvedType,
+  y: ResolvedType,
+): HostCastEntry | null {
+  if (reg === null) return null;
+  const xs = sigOfResolved(x);
+  const ys = sigOfResolved(y);
+  if (xs === null || ys === null) return null;
+  return reg.implicitCast(xs, ys);
+}
+
+// HostUnifyFailure is where §5.3 failed: the input at index at, either of another category than the
+// candidate's (category, 42804) or with no implicit cast to the common type (42846). from and to name
+// the two types for the message.
+export type HostUnifyFailure = {
+  at: number;
+  category: boolean;
+  from: ResolvedType;
+  to: ResolvedType;
+};
+
+// selectHostCommonType is §5.3's select_common_type over types in PostgreSQL's scan order, a bare
+// NULL and (literal) a bare string literal taking no part.
+export function selectHostCommonType(
+  reg: HostFunctions | null,
+  types: readonly ResolvedType[],
+  literal: readonly boolean[] | null,
+  builtin: BuiltinUnify,
+): { common: ResolvedType } | { fail: HostUnifyFailure } {
+  const skip = (i: number): boolean =>
+    types[i]!.kind === "null" || (literal !== null && literal[i] === true);
+  let cand = -1;
+  let cat = "";
+  let pref = false;
+  for (let i = 0; i < types.length; i++) {
+    if (skip(i)) continue;
+    const t = types[i]!;
+    if (cand < 0) {
+      cand = i;
+      ({ cat, pref } = typeCategory(t));
+      continue;
+    }
+    if (resolvedTypeEqual(t, types[cand]!)) continue;
+    const n = typeCategory(t);
+    if (n.cat !== cat) {
+      return { fail: { at: i, category: true, from: types[cand]!, to: t } };
+    }
+    if (
+      !pref &&
+      hostReaches(reg, types[cand]!, t, builtin) &&
+      !hostReaches(reg, t, types[cand]!, builtin)
+    ) {
+      cand = i;
+      cat = n.cat;
+      pref = n.pref;
+    }
+  }
+  const common = types[cand]!;
+  for (let i = 0; i < types.length; i++) {
+    if (!skip(i) && !hostReaches(reg, types[i]!, common, builtin)) {
+      return { fail: { at: i, category: false, from: types[i]!, to: common } };
+    }
+  }
+  return { common };
+}
+
+// hostUnifyError is the failure's error: a category mismatch is the form's own 42804 (mismatch,
+// given the candidate type and the input's), an input with no implicit cast to the common type
+// PostgreSQL's 42846 "<form> could not convert type X to Y" (coerce_to_common_type).
+export function hostUnifyError(
+  f: HostUnifyFailure,
+  form: string,
+  mismatch: (a: ResolvedType, b: ResolvedType) => EngineError,
+): EngineError {
+  if (f.category) return mismatch(f.from, f.to);
+  return engineError(
+    "cannot_coerce",
+    `${form} could not convert type ${rtName(f.from)} to ${rtName(f.to)}`,
+  );
+}
+
+// fixedMismatch is a form's category-mismatch 42804 whose message names no type.
+export function fixedMismatch(msg: string): (a: ResolvedType, b: ResolvedType) => EngineError {
+  return () => typeError(msg);
+}
+
+// convertToCommon converts node, an input of type from, to the common type to (§5.3 "Conversion"):
+// wrapped in the registered implicit cast when either is host-registered; a bpchar to text is
+// stripped. Any other built-in pair is converted by the form itself (an integer to decimal, an f32
+// to f64), so node is returned unchanged. cast reports a host cast was applied.
+function convertToCommon(
+  reg: HostFunctions | null,
+  node: RExpr,
+  from: ResolvedType,
+  to: ResolvedType,
+): { out: RExpr; cast: boolean } {
+  if (resolvedTypeEqual(from, to) || from.kind === "null") return { out: node, cast: false };
+  if (isHostRegistered(from) || isHostRegistered(to)) {
+    const c = hostImplicitCast(reg, from, to);
+    if (c !== null && reg !== null) return { out: hostCastNode(reg, c, node), cast: true };
+    return { out: node, cast: false };
+  }
+  if (from.kind === "bpchar" && to.kind === "text") return { out: bpcharToText(node), cast: false };
+  return { out: node, cast: false };
+}
+
+// adaptLiteralToCommon reads a bare string literal as the common type: a host type's input, or the
+// literal resolved in that type's context.
+function adaptLiteralToCommon(
+  scope: Scope,
+  e: Expr,
+  to: ResolvedType,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  if (to.kind === "host") return { node: hostLiteralConst(to.t, e), type: to };
+  if (to.kind === "text" && e.kind === "literal" && e.literal.kind === "text") {
+    return { node: { kind: "constText", value: e.literal.text }, type: to };
+  }
+  const r = resolve(scope, e, ctxOf(to), ag, params);
+  if (!resolvedTypeEqual(r.type, to)) {
+    throw engineError("cannot_coerce", `could not convert type ${rtName(r.type)} to ${rtName(to)}`);
+  }
+  return r;
+}
+
+// literalMask marks the bare string literals among exprs, or returns null when there are none.
+export function literalMask(exprs: readonly Expr[]): boolean[] | null {
+  let out: boolean[] | null = null;
+  for (let i = 0; i < exprs.length; i++) {
+    const e = exprs[i]!;
+    if (e.kind === "literal" && e.literal.kind === "text") {
+      if (out === null) out = exprs.map(() => false);
+      out[i] = true;
+    }
+  }
+  return out;
+}
+
+// unifyHostInputs is §5.3 for a form whose inputs are resolved nodes (CASE, COALESCE,
+// GREATEST/LEAST, ARRAY[…], a VALUES column): exprs, nodes and types are parallel and in PostgreSQL's
+// scan order. null (nothing changed) when §5.3 does not apply. Otherwise each input not of the common
+// type is converted in place (a literal read as the common type, a host value wrapped in its implicit
+// cast) and types updated, and the common type is returned; a failure is located at its input.
+export function unifyHostInputs(
+  scope: Scope,
+  exprs: readonly Expr[],
+  nodes: RExpr[],
+  types: ResolvedType[],
+  builtin: BuiltinUnify,
+  form: string,
+  mismatch: (a: ResolvedType, b: ResolvedType) => EngineError,
+  ag: AggCtx,
+  params: ParamTypes,
+): ResolvedType | null {
+  const literal = literalMask(exprs);
+  if (!hostUnifyApplies(types, literal)) return null;
+  const reg = hostRegistryOf(scope);
+  const sel = selectHostCommonType(reg, types, literal, builtin);
+  if ("fail" in sel) {
+    throw positionedAt(hostUnifyError(sel.fail, form, mismatch), exprLocation(exprs[sel.fail.at]!));
+  }
+  const common = sel.common;
+  for (let i = 0; i < types.length; i++) {
+    if (literal?.[i]) {
+      if (resolvedTypeEqual(types[i]!, common)) continue;
+      const e = exprs[i]!;
+      let r: { node: RExpr; type: ResolvedType };
+      try {
+        r = adaptLiteralToCommon(scope, e, common, ag, params);
+      } catch (err) {
+        throw positionedAt(err, exprLocation(e));
+      }
+      nodes[i] = r.node;
+      types[i] = r.type;
+      continue;
+    }
+    const { out, cast } = convertToCommon(reg, nodes[i]!, types[i]!, common);
+    if (out !== nodes[i]) {
+      nodes[i] = out;
+      types[i] = common;
+    }
+    if (cast) params.attemptUnsafe = true;
+  }
+  return common;
+}
+
+// ---- a built-in function's slot (host-types.md §5.2) -----------------------------------------
+
+// hostSlotCast is the registered implicit cast bringing host type h into a built-in function slot of
+// family slot (host-types.md §5.2): the one implicit cast from h whose target is a member type of
+// the family. null when none does, or when casts reach two member types (neither is chosen).
+export function hostSlotCast(
+  reg: HostFunctions | null,
+  h: HostTypeEntry,
+  slot: string,
+): HostCastEntry | null {
+  if (reg === null) return null;
+  const src: HostSig = h.scalar ?? h;
+  let found: HostCastEntry | null = null;
+  for (const c of reg.casts) {
+    if (
+      c.context !== "implicit" ||
+      !sigEqual(c.source, src) ||
+      sigIsHost(c.target) ||
+      !familyMatches(slot, sigResolved(c.target))
+    ) {
+      continue;
+    }
+    if (found !== null) return null;
+    found = c;
+  }
+  return found;
+}
+
+// castsHostToBuiltin reports a registered implicit cast from a host-registered type to a built-in
+// one, the only conversion hostSlotArgs applies.
+function castsHostToBuiltin(reg: HostFunctions | null): boolean {
+  if (reg === null) return false;
+  return reg.casts.some(
+    (c) => c.context === "implicit" && sigIsHost(c.source) && !sigIsHost(c.target),
+  );
+}
+
+// hostSlotArgs brings each host-registered argument of a built-in function call into its slot
+// through a registered implicit cast (host-types.md §5.2) ahead of the function's own resolver, many
+// of which take the argument's type as given (upper, the string and array functions): an argument no
+// catalog row of the call's name and arity accepts as it is, and whose implicit casts reach the
+// slot's family in those rows by exactly one cast, is read through that cast. A call with host
+// functions of its name and arity is left to the argument-coercion pass, which scores the same
+// conversion against them (arg-coercion.md §4.2). args is returned unchanged when nothing converts;
+// otherwise a copy with the converted arguments.
+export function hostSlotArgs(
+  scope: Scope,
+  name: string,
+  args: Expr[],
+  star: boolean,
+  ag: AggCtx,
+  params: ParamTypes,
+): Expr[] {
+  const reg = hostRegistryOf(scope);
+  if (
+    reg === null ||
+    !castsHostToBuiltin(reg) ||
+    args.length === 0 ||
+    star ||
+    reg.overloads(name, args.length).length > 0
+  ) {
+    return args;
+  }
+  const rows = OPERATORS.filter(
+    (o) =>
+      o.kind === "function" &&
+      o.name === name &&
+      !o.variadic &&
+      o.argFamilies.length === args.length,
+  );
+  if (rows.length === 0) return args;
+  let out: Expr[] | null = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (isAdaptableOperand(a) || (a.kind === "literal" && a.literal.kind === "null")) continue;
+    // A call of a built-in scalar function returns a built-in type: no probe (which would resolve
+    // nested calls once per level).
+    if (
+      a.kind === "funcCall" &&
+      isScalarFuncName(a.name) &&
+      !isAggregateName(a.name) &&
+      reg.overloads(a.name, a.args.length).length === 0
+    ) {
+      continue;
+    }
+    // A probe of the argument's type: the function's resolver resolves it again (and reports any
+    // error, perhaps with a type hint the probe lacks), so what the probe collected is dropped.
+    if (scope.hostProbes === null) scope.hostProbes = new Map();
+    let pr = scope.hostProbes.get(a);
+    if (pr === undefined) {
+      const m = aggMark(ag);
+      try {
+        pr = { t: resolve(scope, a, null, ag, params).type, ok: true };
+      } catch (err) {
+        if (!(err instanceof EngineError)) throw err;
+        pr = { t: { kind: "null" }, ok: false };
+      }
+      aggRewind(ag, m);
+      scope.hostProbes.set(a, pr);
+    }
+    const t = pr.t;
+    if (!pr.ok || !isHostRegistered(t)) continue;
+    let cast: HostCastEntry | null = null;
+    let usable = true;
+    for (const o of rows) {
+      const fam = o.argFamilies[i]!;
+      if (familyMatches(fam, t)) {
+        usable = false; // a row takes the host value as it is
+        break;
+      }
+      const c = hostSlotCast(reg, t.t, fam);
+      if (c !== null) {
+        if (cast !== null && cast !== c) {
+          usable = false;
+          break;
+        }
+        cast = c;
+      }
+    }
+    if (!usable || cast === null) continue;
+    if (out === null) out = args.slice();
+    const loc = (a as { loc?: number }).loc;
+    out[i] = {
+      kind: "cast",
+      inner: a,
+      typeName: sigIsHost(cast.target) ? cast.target.name : cast.target,
+      typeMod: null,
+      loc,
+      castLoc: loc,
+    };
+  }
+  return out ?? args;
+}
+
+// ---- set operations (host-types.md §5.3) -----------------------------------------------------
+
+// SetopConvert is one arm column's conversion to a set operation's host common type (host-types.md
+// §5.3): a registered implicit cast's function (fn), or a bare string literal column read by the
+// type's input (input). null converts nothing.
+export type SetopConvert = { kind: "cast"; fn: number } | { kind: "input"; input: HostTypeEntry };
+
+// unifyHostSetopColumn is host-types.md §5.3 for output column i of a set operation whose arms'
+// column types are l and r: null when it does not apply (no host-registered type among them).
+// Otherwise it returns the common type and each arm's conversion to it. A bare string literal column
+// is unknown-typed and read by the common type's input; a failure is located at the arm's column.
+export function unifyHostSetopColumn(
+  reg: HostFunctions | null,
+  so: SetOp,
+  i: number,
+  l: ResolvedType,
+  r: ResolvedType,
+  ptypes: ParamTypes,
+): { type: ResolvedType; lhs: SetopConvert | null; rhs: SetopConvert | null } | null {
+  const types = [l, r];
+  const literal = [
+    l.kind === "text" && outputColumnIsStringLiteral(so.lhs, i),
+    r.kind === "text" && outputColumnIsStringLiteral(so.rhs, i),
+  ];
+  if (!hostUnifyApplies(types, literal)) return null;
+  const arms = [so.lhs, so.rhs];
+  const sel = selectHostCommonType(reg, types, literal, commonType);
+  if ("fail" in sel) {
+    const mismatch = (a: ResolvedType, b: ResolvedType): EngineError =>
+      engineError(
+        "datatype_mismatch",
+        `${setopName(so.op)} types ${rtName(a)} and ${rtName(b)} cannot be matched`,
+      );
+    throw positionedAt(
+      hostUnifyError(sel.fail, setopName(so.op), mismatch),
+      outputColumnLocation(arms[sel.fail.at]!, i),
+    );
+  }
+  const common = sel.common;
+  const conv: (SetopConvert | null)[] = [null, null];
+  for (let k = 0; k < 2; k++) {
+    const t = types[k]!;
+    if (literal[k] && common.kind === "host") {
+      // The literal is read at execution; a malformed one is reported here, at the literal.
+      const item = outputColumnUnknownItem(arms[k]!, i);
+      if (item !== undefined) hostLiteralConst(common.t, item.expr);
+      conv[k] = { kind: "input", input: common.t };
+    } else if (literal[k] || resolvedTypeEqual(t, common) || t.kind === "null") {
+      // nothing to convert
+    } else if (isHostRegistered(t) || isHostRegistered(common)) {
+      const c = hostImplicitCast(reg, t, common);
+      if (c !== null) {
+        conv[k] = { kind: "cast", fn: c.fn };
+        ptypes.attemptUnsafe = true;
+      }
+    }
+  }
+  return { type: common, lhs: conv[0]!, rhs: conv[1]! };
+}
+
+// applySetopConverts converts an arm's rows in place by its columns' host conversions, in row order:
+// each non-NULL value of a cast column is charged the cast function's declared cost before its call,
+// as an element of an array cast is (host-types.md §5.3); a literal column's text is read by the
+// type's input. Every cast column's run prefetches in chunks (extensibility.md §4.2.1).
+export function applySetopConverts(
+  reg: HostFunctions | null,
+  conv: readonly (SetopConvert | null)[],
+  rows: Value[][],
+  m: Meter,
+): void {
+  for (let pos = 0; pos < conv.length; pos++) {
+    const c = conv[pos];
+    if (c === null || c === undefined) continue;
+    if (c.kind === "cast") {
+      const hf = reg!.functionAt(c.fn);
+      const run = new HostValueRun(hf);
+      const at = (k: number): Value => rows[k]![pos]!;
+      for (let k = 0; k < rows.length; k++) {
+        const row = rows[k]!;
+        if (row[pos]!.kind === "null") continue;
+        m.charge(hf.cost);
+        m.guard();
+        row[pos] = run.call(k, rows.length, at, m);
+      }
+    } else {
+      for (const row of rows) {
+        const v = row[pos]!;
+        if (v.kind !== "text") continue;
+        row[pos] = parseHost(c.input, v.text);
+      }
+    }
+  }
+}

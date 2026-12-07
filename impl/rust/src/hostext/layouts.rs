@@ -1,9 +1,10 @@
 //! jed's test extension for host layout classes (spec/design/host-types.md §11.1): one host type of
 //! each class a host may claim besides `varbytes` — `ord16`, `ord32` and `ord64` (the integer
-//! classes) and `hex3`, `hex8` and `hex16` (`bytes(n)`) — and two `varbytes` types of the other
-//! kinds (`icase`, a custom key; `opaque`, not comparable — §2.3), with a few functions, a cast pair
-//! and an operator, so the corpus can exercise every class's bytes, keys and plans. It has no
-//! PostgreSQL counterpart.
+//! classes) and `hex3`, `hex8` and `hex16` (`bytes(n)`) — two `varbytes` types of the other kinds
+//! (`icase`, a custom key; `opaque`, not comparable — §2.3), and `label`, a `varbytes` type of the
+//! string category with an implicit cast to `text` (§2.4, §5.2, §5.3), with a few functions, casts
+//! and an operator, so the corpus can exercise every class's bytes, keys and plans and a host type's
+//! unification with a built-in one. It has no PostgreSQL counterpart.
 //!
 //! ```
 //! let env = jed::hostext::layouts::register(jed::Environment::builder())?.build();
@@ -94,7 +95,8 @@ struct Function {
     kernel: HostKernel,
 }
 
-/// Add the eight types, their functions, the `i64`/`ord64` casts and `ord64 + i64` to `b`.
+/// Add the nine types, their functions, the `i64`/`ord64` casts, the implicit `label → text` cast and
+/// `ord64 + i64` to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -179,6 +181,19 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     // a custom key (its text with ASCII letters lowered), opaque is not comparable.
     types.push(HostType::new("icase", COMPONENT_ID, text_input, text_output).with_key(icase_key));
     types.push(HostType::new("opaque", COMPONENT_ID, text_input, text_output).not_comparable());
+    // label is a varbytes type of PostgreSQL's string category S, not preferred, with an implicit
+    // cast to text: it unifies with text and fills a built-in text slot as varchar does.
+    types.push(HostType::new("label", COMPONENT_ID, text_input, text_output).with_category('S'));
+    fs.push(Function {
+        name: "label_text",
+        args: vec!["label"],
+        result: "text",
+        kernel: Box::new(|args| {
+            Ok(Value::Text(
+                String::from_utf8_lossy(args[0].host_body().unwrap_or_default()).into_owned(),
+            ))
+        }),
+    });
     for t in types {
         b = b.register_type(t)?;
     }
@@ -192,5 +207,6 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     }
     b = b.register_cast("i64", "ord64", "ord64", CastContext::Assignment)?;
     b = b.register_cast("ord64", "i64", "ord_value", CastContext::Explicit)?;
+    b = b.register_cast("label", "text", "label_text", CastContext::Implicit)?;
     b.register_operator("+", "ord_add", "ord64", "i64")
 }

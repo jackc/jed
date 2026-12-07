@@ -1607,7 +1607,7 @@ pub(crate) fn resolve_scalar_array_operands(
         (None, ResolvedType::Host(h))
             if !is_adaptable_operand(lhs) && matches!(array, Expr::Array(..)) =>
         {
-            host_array_ctor(array, h, fa)?
+            host_array_ctor(scope, array, h, fa, agg, params)?
         }
         _ => fa.into_pair(),
     };

@@ -1,0 +1,499 @@
+//! Unifying a host type with other types (spec/design/host-types.md §5.3) and a host argument in a
+//! built-in function's slot (§5.2). Where a host-registered type is among the inputs of `CASE`,
+//! `COALESCE`, `GREATEST`/`LEAST`, `ARRAY[…]`, a `VALUES` column or a set-operation column,
+//! PostgreSQL's `select_common_type` over categories (§2.4) and implicit casts replaces jed's built-in
+//! rule. With no host-registered type among the inputs the built-in rule runs unchanged. Mirrors
+//! impl/go host_unify.go.
+
+use super::*;
+use crate::extension::ExtensionRegistry;
+use crate::host_type::{CastContext, HostCastEntry};
+
+/// A scope's memo of `host_slot_args` probes (`Scope::host_probes`): by the argument's location,
+/// each argument probed there and its type (`None` when it did not resolve).
+pub(crate) type HostProbes = std::collections::BTreeMap<u32, Vec<(Expr, Option<ResolvedType>)>>;
+
+/// A form's built-in pairwise rule (`common_type`, or the array-element rule), which answers "an
+/// implicit cast reaches Y from X" for two built-in types.
+pub(crate) type BuiltinUnify = fn(&ResolvedType, &ResolvedType) -> Option<ResolvedType>;
+
+/// The `ARRAY[…]` constructor's built-in rule over one pair.
+pub(crate) fn array_element_pair(a: &ResolvedType, b: &ResolvedType) -> Option<ResolvedType> {
+    unify_array_element_types(&[a.clone(), b.clone()]).ok()
+}
+
+/// Whether `t` is a host-registered type (not a preloaded one, which is a built-in type).
+pub(crate) fn is_host_registered(t: &ResolvedType) -> bool {
+    matches!(t, ResolvedType::Host(h) if !h.preloaded())
+}
+
+/// A type's PostgreSQL category and preferred flag (host-types.md §2.4): a host type's registration,
+/// a built-in scalar's scalars.toml pair, `A` for an array, `C` for a composite or record, `E` for an
+/// enum, `R` for a range, and `X` (unknown) for a bare NULL. A domain is erased to its base by
+/// resolution, so it answers as its base, as PostgreSQL's `select_common_type` reads a domain. Read
+/// only where a host type takes part (§5.3, §6.2).
+pub(crate) fn type_category(t: &ResolvedType) -> (u8, bool) {
+    match t {
+        ResolvedType::Null => (b'X', false),
+        ResolvedType::Host(h) => (h.category, h.preferred),
+        ResolvedType::Array(_) => (b'A', false),
+        ResolvedType::Composite(_) => (b'C', false),
+        ResolvedType::Enum(_) => (b'E', false),
+        ResolvedType::Range(_) => (b'R', false),
+        ResolvedType::Json => scalar_category(ScalarType::Json),
+        ResolvedType::Jsonb => scalar_category(ScalarType::Jsonb),
+        ResolvedType::JsonPath => scalar_category(ScalarType::JsonPath),
+        _ => resolved_to_scalar(t).map_or((b'U', false), scalar_category),
+    }
+}
+
+/// A built-in scalar's (category, preferred) pair from its layout row.
+pub(crate) fn scalar_category(st: ScalarType) -> (u8, bool) {
+    let row = st.layout();
+    (row.category, row.preferred)
+}
+
+/// A host signature type's (category, preferred) pair: a host type's registration (`U` when the
+/// registry does not hold it), a built-in scalar's layout row.
+pub(crate) fn sig_category(registry: &ExtensionRegistry, t: &SigType) -> (u8, bool) {
+    match t {
+        SigType::Scalar(s) => scalar_category(*s),
+        SigType::Host(h) => registry
+            .hosts
+            .host_type(&h.name)
+            .map_or((b'U', false), |e| (e.category, e.preferred)),
+    }
+}
+
+/// Whether §5.3 decides the common type of the inputs `types`: a host-registered type is among the
+/// inputs that are neither a bare NULL nor a bare string literal (`literal` marks those, `None` for
+/// none), and they are not all one type or a literal is to adapt.
+pub(crate) fn host_unify_applies(types: &[ResolvedType], literal: Option<&[bool]>) -> bool {
+    let (mut host, mut mixed, mut lit) = (false, false, false);
+    let mut first: Option<&ResolvedType> = None;
+    for (i, t) in types.iter().enumerate() {
+        if literal.is_some_and(|l| l[i]) {
+            lit = true;
+            continue;
+        }
+        if matches!(t, ResolvedType::Null) {
+            continue;
+        }
+        host = host || is_host_registered(t);
+        match first {
+            None => first = Some(t),
+            Some(f) if f != t => mixed = true,
+            Some(_) => {}
+        }
+    }
+    host && (mixed || lit)
+}
+
+/// Whether an implicit cast reaches `y` from `x` (§5.3): `x` is `y`, a registered implicit cast
+/// `x → y`, or, for two built-in types, the form's built-in rule unifying them as `y`.
+fn host_reaches(
+    registry: &ExtensionRegistry,
+    x: &ResolvedType,
+    y: &ResolvedType,
+    builtin: BuiltinUnify,
+) -> bool {
+    if x == y {
+        return true;
+    }
+    if !is_host_registered(x) && !is_host_registered(y) {
+        if builtin(x, y).is_some_and(|u| &u == y) {
+            return true;
+        }
+        return builtin(y, x).is_some_and(|u| &u == y);
+    }
+    host_implicit_cast(registry, x, y).is_some()
+}
+
+/// The registered implicit cast from `x` to `y`, if any.
+pub(crate) fn host_implicit_cast<'r>(
+    registry: &'r ExtensionRegistry,
+    x: &ResolvedType,
+    y: &ResolvedType,
+) -> Option<&'r HostCastEntry> {
+    let xs = sig_of_resolved(x)?;
+    let ys = sig_of_resolved(y)?;
+    registry.hosts.implicit_cast(&xs, &ys)
+}
+
+/// Where §5.3 failed: the input at index `at`, either of another category than the candidate's
+/// (`category`, 42804) or with no implicit cast to the common type (42846). `from` and `to` name the
+/// two types for the message.
+pub(crate) struct HostUnifyFailure {
+    pub(crate) at: usize,
+    category: bool,
+    from: ResolvedType,
+    to: ResolvedType,
+}
+
+impl HostUnifyFailure {
+    /// The failure's error: a category mismatch is the form's own 42804 (`mismatch`, given the
+    /// candidate type and the input's), an input with no implicit cast to the common type
+    /// PostgreSQL's 42846 "FORM could not convert type X to Y" (`coerce_to_common_type`).
+    pub(crate) fn err(
+        &self,
+        form: &str,
+        mismatch: &dyn Fn(&ResolvedType, &ResolvedType) -> EngineError,
+    ) -> EngineError {
+        if self.category {
+            return mismatch(&self.from, &self.to);
+        }
+        EngineError::new(
+            SqlState::CannotCoerce,
+            format!(
+                "{form} could not convert type {} to {}",
+                self.from.type_name(),
+                self.to.type_name()
+            ),
+        )
+    }
+}
+
+/// §5.3's `select_common_type` over `types` in PostgreSQL's scan order, a bare NULL and (`literal`)
+/// a bare string literal taking no part.
+pub(crate) fn select_host_common_type(
+    registry: &ExtensionRegistry,
+    types: &[ResolvedType],
+    literal: Option<&[bool]>,
+    builtin: BuiltinUnify,
+) -> std::result::Result<ResolvedType, HostUnifyFailure> {
+    let skip = |i: usize| matches!(types[i], ResolvedType::Null) || literal.is_some_and(|l| l[i]);
+    let mut cand: Option<usize> = None;
+    let (mut cat, mut pref) = (0u8, false);
+    for (i, t) in types.iter().enumerate() {
+        if skip(i) {
+            continue;
+        }
+        let Some(c) = cand else {
+            cand = Some(i);
+            (cat, pref) = type_category(t);
+            continue;
+        };
+        if *t == types[c] {
+            continue;
+        }
+        let (ncat, npref) = type_category(t);
+        if ncat != cat {
+            return Err(HostUnifyFailure {
+                at: i,
+                category: true,
+                from: types[c].clone(),
+                to: t.clone(),
+            });
+        }
+        if !pref
+            && host_reaches(registry, &types[c], t, builtin)
+            && !host_reaches(registry, t, &types[c], builtin)
+        {
+            cand = Some(i);
+            (cat, pref) = (ncat, npref);
+        }
+    }
+    let common = types[cand.expect("a host-registered input")].clone();
+    for (i, t) in types.iter().enumerate() {
+        if !skip(i) && !host_reaches(registry, t, &common, builtin) {
+            return Err(HostUnifyFailure {
+                at: i,
+                category: false,
+                from: t.clone(),
+                to: common,
+            });
+        }
+    }
+    Ok(common)
+}
+
+/// A form's category-mismatch 42804 whose message names no type.
+pub(crate) fn fixed_mismatch(
+    msg: &str,
+) -> impl Fn(&ResolvedType, &ResolvedType) -> EngineError + '_ {
+    move |_, _| type_error(msg.to_string())
+}
+
+/// Convert `node`, an input of type `from`, to the common type `to` (§5.3 "Conversion"): wrapped in
+/// the registered implicit cast when either is host-registered; a bpchar to text is stripped. Any
+/// other built-in pair is converted by the form itself (an integer to decimal, an f32 to f64), so
+/// `node` is left unchanged. Returns (changed, a host cast was applied).
+fn convert_to_common(
+    registry: &ExtensionRegistry,
+    node: &mut RExpr,
+    from: &ResolvedType,
+    to: &ResolvedType,
+) -> (bool, bool) {
+    if from == to || matches!(from, ResolvedType::Null) {
+        return (false, false);
+    }
+    if is_host_registered(from) || is_host_registered(to) {
+        if let Some(c) = host_implicit_cast(registry, from, to) {
+            let arg = std::mem::replace(node, RExpr::ConstNull);
+            *node = host_cast_node(registry, c, arg);
+            return (true, true);
+        }
+        return (false, false);
+    }
+    if *from == ResolvedType::Bpchar && *to == ResolvedType::Text {
+        let arg = std::mem::replace(node, RExpr::ConstNull);
+        *node = bpchar_to_text(arg);
+        return (true, false);
+    }
+    (false, false)
+}
+
+/// Read a bare string literal as the common type: a host type's input, or the literal resolved in
+/// that type's context.
+fn adapt_literal_to_common(
+    scope: &Scope,
+    e: &Expr,
+    to: &ResolvedType,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    match to {
+        ResolvedType::Host(h) => Ok((host_literal_const(h, e)?, to.clone())),
+        ResolvedType::Text => {
+            let Expr::Literal(Literal::Text(s), _) = e else {
+                unreachable!("a literal input is a bare string literal")
+            };
+            Ok((RExpr::ConstText(s.clone()), ResolvedType::Text))
+        }
+        _ => {
+            let (node, t) = resolve(scope, e, ctx_of(to), agg, params)?;
+            if t != *to {
+                return Err(EngineError::new(
+                    SqlState::CannotCoerce,
+                    format!(
+                        "could not convert type {} to {}",
+                        t.type_name(),
+                        to.type_name()
+                    ),
+                ));
+            }
+            Ok((node, t))
+        }
+    }
+}
+
+/// The bare string literals among `exprs`, or `None` when there are none.
+pub(crate) fn literal_mask(exprs: &[&Expr]) -> Option<Vec<bool>> {
+    let marks: Vec<bool> = exprs
+        .iter()
+        .map(|e| matches!(e, Expr::Literal(Literal::Text(_), _)))
+        .collect();
+    marks.contains(&true).then_some(marks)
+}
+
+/// §5.3 for a form whose inputs are resolved nodes (`CASE`, `COALESCE`, `GREATEST`/`LEAST`,
+/// `ARRAY[…]`, a `VALUES` column): `exprs`, `nodes` and `types` are parallel and in PostgreSQL's scan
+/// order. `Ok(None)` (nothing changed) when §5.3 does not apply. Otherwise each input not of the
+/// common type is converted in place (a literal read as the common type, a host value wrapped in its
+/// implicit cast) and `types` updated; a failure is located at its input.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unify_host_inputs(
+    scope: &Scope,
+    exprs: &[&Expr],
+    nodes: &mut [&mut RExpr],
+    types: &mut [ResolvedType],
+    builtin: BuiltinUnify,
+    form: &str,
+    mismatch: &dyn Fn(&ResolvedType, &ResolvedType) -> EngineError,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<ResolvedType>> {
+    let literal = literal_mask(exprs);
+    if !host_unify_applies(types, literal.as_deref()) {
+        return Ok(None);
+    }
+    let registry = host_registry(scope);
+    let common =
+        select_host_common_type(registry, types, literal.as_deref(), builtin).map_err(|f| {
+            f.err(form, mismatch)
+                .with_position(exprs[f.at].location().0)
+        })?;
+    for i in 0..types.len() {
+        if literal.as_ref().is_some_and(|l| l[i]) {
+            if types[i] == common {
+                continue;
+            }
+            let (node, t) = adapt_literal_to_common(scope, exprs[i], &common, agg, params)
+                .map_err(|e| e.with_position(exprs[i].location().0))?;
+            *nodes[i] = node;
+            types[i] = t;
+            continue;
+        }
+        let (changed, cast) = convert_to_common(registry, nodes[i], &types[i], &common);
+        if changed {
+            types[i] = common.clone();
+        }
+        if cast {
+            params.attempt_unsafe = true;
+        }
+    }
+    Ok(Some(common))
+}
+
+/// Bring each host-registered argument of a built-in function call into its slot through a
+/// registered implicit cast (host-types.md §5.2) ahead of the function's own resolver, many of which
+/// take the argument's type as given (upper, the string and array functions): an argument no catalog
+/// row of the call's name and arity accepts as it is, and whose implicit casts reach the slot's
+/// family in those rows by exactly one cast, is read through that cast. A call with host functions
+/// of its name and arity is left to the argument-coercion pass, which scores the same conversion
+/// against them (arg-coercion.md §4.2). `None` when nothing converts; otherwise the arguments with
+/// the converted ones wrapped in a cast.
+pub(crate) fn host_slot_args(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    star: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Option<Vec<Expr>> {
+    let registry = host_registry(scope);
+    if !casts_host_to_builtin(registry)
+        || args.is_empty()
+        || star
+        || registry.overloads(name, args.len()).next().is_some()
+    {
+        return None;
+    }
+    let rows: Vec<&'static OperatorDesc> = OPERATORS
+        .iter()
+        .filter(|o| {
+            o.kind == "function"
+                && o.name == name
+                && !o.variadic
+                && o.arg_families.len() == args.len()
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let mut out: Option<Vec<Expr>> = None;
+    for (i, a) in args.iter().enumerate() {
+        if is_adaptable_operand(a) || matches!(a, Expr::Literal(Literal::Null, _)) {
+            continue;
+        }
+        // A call of a built-in scalar function returns a built-in type: no probe (which would
+        // resolve nested calls once per level).
+        if let Expr::FuncCall {
+            name: fname,
+            args: fargs,
+            ..
+        } = a
+            && is_scalar_func_name(fname)
+            && !is_aggregate_name(fname)
+            && registry.overloads(fname, fargs.len()).next().is_none()
+        {
+            continue;
+        }
+        // A probe of the argument's type: the function's resolver resolves it again (and reports
+        // any error, perhaps with a type hint the probe lacks), so what the probe collected is
+        // dropped.
+        let Some(t) = probe_arg(scope, a, agg, params) else {
+            continue;
+        };
+        let ResolvedType::Host(h) = &t else {
+            continue;
+        };
+        if h.preloaded() {
+            continue;
+        }
+        let mut cast: Option<&HostCastEntry> = None;
+        let mut usable = true;
+        for o in &rows {
+            let fam = o.arg_families[i];
+            if family_matches(fam, &t) {
+                usable = false; // a row takes the host value as it is
+                break;
+            }
+            if let Some(c) = host_slot_cast(registry, h, fam) {
+                if cast.is_some_and(|prev| !std::ptr::eq(prev, c)) {
+                    usable = false;
+                    break;
+                }
+                cast = Some(c);
+            }
+        }
+        let (true, Some(cast)) = (usable, cast) else {
+            continue;
+        };
+        let out = out.get_or_insert_with(|| args.to_vec());
+        let at = a.location();
+        out[i] = Expr::Cast {
+            inner: Box::new(a.clone()),
+            type_name: cast.target.canonical_name(),
+            type_mod: None,
+            pos: at,
+            cast_pos: at,
+            type_pos: at,
+            noop: Default::default(),
+        };
+    }
+    out
+}
+
+/// The memoized probe of `a`'s type against `scope` (`Scope::host_probes`), `None` when it does not
+/// resolve.
+fn probe_arg(
+    scope: &Scope,
+    a: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Option<ResolvedType> {
+    let key = a.location().0;
+    if let Some(bucket) = scope.host_probes.borrow().get(&key)
+        && let Some((_, t)) = bucket.iter().find(|(e, _)| e == a)
+    {
+        return t.clone();
+    }
+    let m = agg.mark();
+    let r = resolve(scope, a, None, agg, params);
+    agg.rewind(m);
+    let t = r.ok().map(|(_, t)| t);
+    scope
+        .host_probes
+        .borrow_mut()
+        .entry(key)
+        .or_default()
+        .push((a.clone(), t.clone()));
+    t
+}
+
+/// Whether a registered implicit cast goes from a host-registered type to a built-in one, the only
+/// conversion `host_slot_args` applies.
+fn casts_host_to_builtin(registry: &ExtensionRegistry) -> bool {
+    registry
+        .hosts
+        .casts
+        .iter()
+        .any(|c| c.context == CastContext::Implicit && c.source.is_host() && !c.target.is_host())
+}
+
+/// The registered implicit cast bringing host type `h` into a built-in function slot of family
+/// `slot` (host-types.md §5.2): the one implicit cast from `h` whose target is a member type of the
+/// family. `None` when none does, or when casts reach two member types (neither is chosen).
+pub(crate) fn host_slot_cast<'r>(
+    registry: &'r ExtensionRegistry,
+    h: &HostEntry,
+    slot: &str,
+) -> Option<&'r HostCastEntry> {
+    let src = SigType::of_entry(h);
+    let mut found: Option<&HostCastEntry> = None;
+    for c in &registry.hosts.casts {
+        if c.context != CastContext::Implicit
+            || c.source != src
+            || c.target.is_host()
+            || !family_matches(slot, &resolved_type_of(c.target.scalar()))
+        {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(c);
+    }
+    found
+}
