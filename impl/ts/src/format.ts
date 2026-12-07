@@ -236,6 +236,8 @@ import {
   typeScalar,
   widthBytes,
   isInteger,
+  hostLayoutCarrier,
+  typeHostEntry,
 } from "./types.ts";
 import { typeIsCollatable } from "./types.ts";
 import {
@@ -5534,9 +5536,10 @@ export function tableEntryBytes(table: Table): Uint8Array {
     }
     if (col.type.kind === "host") {
       // A host-type column (v67): type_code 25, flags, the type's descriptor in the typmod slot,
-      // then the expr-text — an enum column's layout (host-types.md §8).
+      // then a constant default's value bytes (flags bit2, v68) or the expr-text (host-types.md §8).
       w.u8(TYPE_CODE_HOST);
       let hflags = col.notNull ? 0b10 : 0;
+      if (col.default !== null) hflags |= 0b100;
       if (col.defaultExpr !== null) hflags |= 0b1000;
       if (col.generated) {
         hflags |= 0b1000_1000;
@@ -5552,7 +5555,10 @@ export function tableEntryBytes(table: Table): Uint8Array {
         col.type.layout,
       );
       const hde = col.defaultExpr ?? col.generated ?? null;
-      if (hde !== null) wstr(w, hde.exprText);
+      if (col.default !== null) {
+        // The class's value codec, as a row stores the value (a NULL is one 0x01).
+        w.bytes(encodeScalar(hostLayoutCarrier(col.type.layout), col.default));
+      } else if (hde !== null) wstr(w, hde.exprText);
       continue;
     }
     if (col.type.kind === "composite" || col.type.kind === "enum") {
@@ -8289,7 +8295,12 @@ function* loadAtMetaSteps(
     }
     if (kind !== 0) throw engineError("data_corrupted", "unknown catalog entry kind");
     const table = decodeTableEntry(payload, cur);
-    for (const c of table.columns) bindTypeHosts(hostReg, c.type);
+    for (const c of table.columns) {
+      bindTypeHosts(hostReg, c.type);
+      if (c.type.kind === "host" && c.default !== null) {
+        c.default = bindHostDefault(typeHostEntry(c.type), c.default);
+      }
+    }
     eraseLoadedColumns(snap, table);
     // The table's roots and row count are its state entry's (format.md *Table state entry*).
     const st = treeCat.state.get(table.name);
@@ -10405,6 +10416,27 @@ function readStoredExpr(buf: Uint8Array, cur: Cursor): DefaultExpr {
   return { exprText, ...parseStoredExpression(exprText) };
 }
 
+// readHostDefault reads a host column's constant default (host-types.md §8): its class's value
+// codec, decoded to the class's built-in carrier value (an integer, or the body as a bytea) until
+// bindHostDefault tags it with the bound type. A bytes(n) body is n bytes, never compressed.
+function readHostDefault(layout: HostLayout, buf: Uint8Array, cur: Cursor): Value {
+  if (HOST_CLASS_OF_CODE.get(layout.classCode) !== "bytes") {
+    const st = hostLayoutCarrier(layout);
+    return readValue({ kind: "scalar", scalar: st }, buf, cur, null, []);
+  }
+  const tag = readU8(buf, cur);
+  if (tag === 0x01) return nullValue();
+  if (tag === 0x00) return { kind: "bytea", bytes: take(buf, cur, layout.width).slice() };
+  throw engineError("data_corrupted", "invalid host column default tag");
+}
+
+// bindHostDefault tags readHostDefault's carrier value with the column's bound host type.
+function bindHostDefault(e: HostTypeEntry, v: Value): Value {
+  if (v.kind === "int") return hostIntValueOf(e, v.int);
+  if (v.kind === "bytea") return hostValueOf(e, v.bytes);
+  return v;
+}
+
 // containerGeneratedFlag applies the v55 is_generated flag rules for a container column
 // (generated-columns.md §9): bit7 requires bit3, and bits 2, 4 and 5 are never set on such a
 // column; returns whether it is set.
@@ -10450,12 +10482,24 @@ function decodeTableEntry(buf: Uint8Array, cur: Cursor): Table {
         }
         throw engineError("data_corrupted", "reserved column flag bit0 set");
       }
-      if ((cflags & ~0b1000_1011) !== 0) {
+      // bit2 has_default (v68) is legal only on a host column (host-types.md §8).
+      if (
+        (cflags & ~0b1000_1011) !== 0 &&
+        (tc !== TYPE_CODE_HOST || (cflags & ~0b1000_1111) !== 0)
+      ) {
         throw engineError("data_corrupted", "invalid composite column flags");
       }
-      const cGenerated = containerGeneratedFlag(cflags);
+      if ((cflags & 0b1100) === 0b1100) {
+        throw engineError("data_corrupted", "column has both a constant and an expression default");
+      }
+      // A host column's has_default (v68) is checked above against bit3.
+      const cGenerated = containerGeneratedFlag(tc === TYPE_CODE_HOST ? cflags & ~0b100 : cflags);
       const hostTy = tc === TYPE_CODE_HOST ? readHostType(buf, cur) : null;
       const tname = hostTy === null ? readString(buf, cur) : "";
+      let cDefault: Value | null = null;
+      if (hostTy !== null && (cflags & 0b100) !== 0) {
+        cDefault = readHostDefault(hostTy.layout, buf, cur);
+      }
       let cDefaultExpr: DefaultExpr | null = null;
       if ((cflags & 0b1000) !== 0) {
         // Text this binary cannot parse is kept, unparsed (spec/design/unparsable-definitions.md).
@@ -10474,7 +10518,7 @@ function decodeTableEntry(buf: Uint8Array, cur: Cursor): Table {
         temporal: null,
         primaryKey: false,
         notNull: (cflags & 0b10) !== 0,
-        default: null,
+        default: cDefault,
         defaultExpr: cDefaultExpr,
         identity: null,
         ...(cGen !== null ? { generated: cGen } : {}),

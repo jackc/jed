@@ -323,7 +323,7 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 		}
 		// No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
 		// (layout-classes.md §13.1).
-		return nil, resolvedType{}, true, typeError("cannot cast "+rtName(ity)+" to "+h.name)
+		return nil, resolvedType{}, true, typeError("cannot cast " + rtName(ity) + " to " + h.name)
 	}
 	// A host operand to a non-host target: a registered cast, else the I/O cast to text, else the
 	// built-in cast resolution reports it exactly as for a built-in island source (layout-classes.md

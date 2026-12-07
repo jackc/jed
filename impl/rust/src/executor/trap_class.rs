@@ -111,7 +111,9 @@ fn function_trap_class(e: &RExpr) -> TrapClass {
 fn node_trap_class(e: &RExpr) -> TrapClass {
     match e {
         RExpr::Column(_) | RExpr::Param(_) => TrapClass::None,
-        RExpr::Cast { trap, .. } => *trap,
+        // A composite cast records `None` only for host → text (resolve_func.rs `cast_to_text`);
+        // every other one is `May`.
+        RExpr::Cast { trap, .. } | RExpr::CompositeCast { trap, .. } => *trap,
         RExpr::ScalarFunc { .. } | RExpr::Casing { .. } => function_trap_class(e),
         // Integer `/` and `%` trap only on a zero divisor (22012) and on `MIN / -1` (22003): a
         // plan-time divisor outside {0, −1} (or NULL, which yields NULL) proves neither can happen.

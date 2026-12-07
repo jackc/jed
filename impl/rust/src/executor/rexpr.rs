@@ -1028,6 +1028,10 @@ pub(crate) enum RExpr {
     CompositeCast {
         inner: Box<RExpr>,
         to: Option<ColType>,
+        /// The planner's trap class (planner.md §3.5): `None` only for host → text, which is
+        /// trap-free with equal results for equal values, as uuid → text (layout-classes.md
+        /// §13.1); every other one is `May`.
+        trap: TrapClass,
     },
     /// A value assigned to a domain-typed target by a cast (spec/design/domain.md §4): `inner` is the
     /// conversion to the domain's erased base, then the check `plan` runs on its value. `label` is

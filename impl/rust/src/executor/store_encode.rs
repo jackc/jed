@@ -388,9 +388,9 @@ pub(crate) fn coerce_for_store(
 }
 
 /// Coerce a value into a host-type column (spec/design/host-types.md §3): NULL honours NOT NULL
-/// (23502); a host value of the column's type is taken (22000 for another host type); a text value
-/// — a bound parameter — is read by the type's input (22P02); any other value is 42804. An
-/// unavailable type is XX002 (§9).
+/// (23502); a host value of the column's type is taken; a text value — a bound parameter — is read
+/// by the type's input (22P02); any other value, another host type's included, is the built-in
+/// store mismatch 42804 (layout-classes.md §13.1). An unavailable type is XX002 (§9).
 pub(crate) fn store_host(v: Value, e: &HostEntry, not_null: bool, col_name: &str) -> Result<Value> {
     if e.unavailable.is_some() {
         return Err(e.unavailable_err());
@@ -402,13 +402,42 @@ pub(crate) fn store_host(v: Value, e: &HostEntry, not_null: bool, col_name: &str
             }
             Ok(Value::Null)
         }
-        Value::Host(_) => crate::host_type::bind_host(v, e),
+        Value::Host(ref h) if h.type_name() == e.name => crate::host_type::bind_host(v, e),
         Value::Text(s) => crate::host_type::parse_host(e, &s),
         _ => Err(type_error(format!(
-            "cannot store a value of another type in {} column {col_name}",
+            "cannot store {} value in {} column {col_name}",
+            stored_value_noun(&v),
             e.name
         ))),
     }
+}
+
+/// A scalar value's type named in a store mismatch, as `store_value`'s arms name it ("an integer",
+/// "a uuid"), so a host column reports a mismatch as a built-in column does (layout-classes.md
+/// §13.1).
+fn stored_value_noun(v: &Value) -> String {
+    let noun = match v {
+        Value::Int(_) => "an integer",
+        Value::Decimal(_) => "a decimal",
+        Value::Bpchar(_) => "a bpchar",
+        Value::Text(_) => "a text",
+        Value::Bytea(_) => "a bytea",
+        Value::Uuid(_) => "a uuid",
+        Value::Timestamp(_) => "a timestamp",
+        Value::Timestamptz(_) => "a timestamptz",
+        Value::Date(_) => "a date",
+        Value::Time(_) => "a time",
+        Value::Interval(_) => "an interval",
+        Value::Float32(_) => "a f32",
+        Value::Float64(_) => "a f64",
+        Value::Json(_) => "a json",
+        Value::Jsonb(_) => "a jsonb",
+        Value::Enum(_) => "an enum",
+        Value::Host(h) => return format!("a {}", h.type_name()),
+        Value::Bool(_) => "a boolean",
+        _ => "a non-scalar",
+    };
+    noun.to_string()
 }
 
 /// Coerce a value into an **enum** column (spec/design/enum.md §2): NULL honours NOT NULL (23502);

@@ -2879,6 +2879,14 @@ function resolveCastExpr(
   if (inner.type.kind === "uuid") {
     throw engineError("feature_not_supported", "casting from uuid is not supported yet");
   }
+  // So is casting FROM a host type with no registered cast to the target (layout-classes.md §13.1;
+  // resolveHostCast resolved every cast that exists).
+  if (inner.type.kind === "host") {
+    throw engineError(
+      "feature_not_supported",
+      `casting from ${inner.type.t.name} is not supported yet`,
+    );
+  }
   // Casting FROM a timestamp is likewise deferred (0A000).
   if (inner.type.kind === "timestamp" || inner.type.kind === "timestamptz") {
     throw engineError(
@@ -6197,10 +6205,11 @@ export function castToText(
       const cc: RExpr = { kind: "compositeCast", to: null, operand: node };
       return varcharLen === null ? cc : { ...cast, operand: cc };
     }
-    // host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable.
+    // host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable, and
+    // trap-free with equal results for equal values, as uuid → text (layout-classes.md §13.1).
     case "host": {
-      const cc: RExpr = { kind: "compositeCast", to: null, operand: node };
-      return varcharLen === null ? cc : { ...cast, operand: cc };
+      const cc: RExpr = { kind: "compositeCast", to: null, operand: node, trap: "none" };
+      return varcharLen === null ? cc : { ...cast, operand: cc, trap: "none" };
     }
     default:
       throw engineError("feature_not_supported", "casting to text is not supported yet");

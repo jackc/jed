@@ -438,9 +438,9 @@ export function coerceForStore(
 }
 
 // storeHost coerces a value into a host-type column (spec/design/host-types.md §3): NULL honours
-// NOT NULL (23502); a host value of the column's type is taken (22000 for another host type); a text
-// value — a bound parameter — is read by the type's input (22P02); any other value is 42804. An
-// unavailable type is XX002 (§9).
+// NOT NULL (23502); a host value of the column's type is taken; a text value — a bound parameter —
+// is read by the type's input (22P02); any other value, another host type's included, is the
+// built-in store mismatch 42804 (layout-classes.md §13.1). An unavailable type is XX002 (§9).
 export function storeHost(v: Value, e: HostTypeEntry, notNull: boolean, colName: string): Value {
   if (e.unavailable !== "") throw e.unavailableErr();
   switch (v.kind) {
@@ -448,12 +448,60 @@ export function storeHost(v: Value, e: HostTypeEntry, notNull: boolean, colName:
       if (notNull) throw notNullViolation(colName);
       return v;
     case "host":
+      if (v.type !== e.name) {
+        throw typeError(`cannot store ${storedValueNoun(v)} value in ${e.name} column ${colName}`);
+      }
       return bindHost(v, e);
     case "text":
       return parseHost(e, v.text);
     default:
-      throw typeError(`cannot store a value of another type in ${e.name} column ${colName}`);
+      throw typeError(`cannot store ${storedValueNoun(v)} value in ${e.name} column ${colName}`);
   }
+}
+
+// storedValueNoun names a scalar value's type in a store mismatch, as storeValue's arms do ("an
+// integer", "a uuid"), so a host column reports a mismatch as a built-in column does
+// (layout-classes.md §13.1).
+function storedValueNoun(v: Value): string {
+  switch (v.kind) {
+    case "int":
+      return "an integer";
+    case "decimal":
+      return "a decimal";
+    case "bpchar":
+      return "a bpchar";
+    case "text":
+      return "a text";
+    case "bytea":
+      return "a bytea";
+    case "uuid":
+      return "a uuid";
+    case "timestamp":
+      return "a timestamp";
+    case "timestamptz":
+      return "a timestamptz";
+    case "date":
+      return "a date";
+    case "time":
+      return "a time";
+    case "interval":
+      return "an interval";
+    case "f32":
+      return "a f32";
+    case "f64":
+      return "a f64";
+    case "json":
+      return "a json";
+    case "jsonb":
+      return "a jsonb";
+    case "enum":
+      return "an enum";
+    case "host":
+      return "a " + v.type;
+    case "bool":
+      return "a boolean";
+  }
+  return "a non-scalar";
 }
 
 // storeEnum coerces a value into an ENUM column (spec/design/enum.md §2): NULL honours NOT NULL

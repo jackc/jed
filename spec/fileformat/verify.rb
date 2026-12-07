@@ -7093,20 +7093,24 @@ def decode_table_entry(buf, pos, state: true)
       next
     end
     if tc.getbyte(0) == HOST_TYPE_CODE
-      # A host column (v67): an enum column's layout — flags (only bit1 not_null, bit3
-      # default_is_expr, bit7 is_generated), the descriptor, then the expression text.
+      # A host column (v67): an enum column's layout — flags (only bit1 not_null, bit2 has_default
+      # (v68), bit3 default_is_expr, bit7 is_generated), the descriptor, then a constant default's
+      # value bytes in its class's codec or the expression text.
       hb, pos = take(buf, pos, 1)
       hf = hb.getbyte(0)
-      raise "invalid host column flags" if (hf & ~0b1000_1010 & 0xff) != 0
+      raise "invalid host column flags" if (hf & ~0b1000_1110 & 0xff) != 0
+      raise "column has both a constant and an expression default" if (hf & 0b1100) == 0b1100
 
-      check_container_generated_flags(hf)
+      check_container_generated_flags(hf & ~0b100 & 0xff)
       h, pos = read_host_descriptor(buf, pos)
       register_read_host_type(h)
+      default = :none
+      default, pos = decode_value(host_class_type(h), buf, pos) if (hf & 0b100) != 0
       text = nil
       text, pos = take_str(buf, pos) if (hf & 0b1000) != 0
       gen = (hf & 0b1000_0000) != 0 ? text : nil
       columns << { name: cname, type: h[:name], pk: false, not_null: (hf & 0b10) != 0,
-                   precision: nil, scale: nil, varchar_len: nil, default: :none,
+                   precision: nil, scale: nil, varchar_len: nil, default: default,
                    default_expr: gen ? nil : text, identity: nil, collation: nil, temporal: nil }
                  .merge(gen ? { generated: gen } : {})
       next

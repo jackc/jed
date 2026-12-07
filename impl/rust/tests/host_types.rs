@@ -229,13 +229,14 @@ fn host_type_registration_errors() {
     .unwrap();
     assert_eq!(run(&db, "CREATE TABLE t (id i32 PRIMARY KEY, v blob)"), "");
     assert_eq!(run(&db, "CREATE INDEX t_v ON t USING gist (v)"), "");
-    // Parameters: a host value of the type, or text through the input; another type is 22000.
+    // Parameters: a host value of the type, or text through the input; another type is the store
+    // mismatch 42804 (layout-classes.md §13.1).
     let insert = "INSERT INTO t VALUES ((SELECT count(*) FROM t)::i32 + 1, $1)";
     for (arg, want) in [
         (Value::host("blob", b"a".to_vec()), ""),
         (Value::Text("b".to_string()), ""),
         (Value::Text("!b".to_string()), "22P02"),
-        (Value::host("other", b"c".to_vec()), "22000"),
+        (Value::host("other", b"c".to_vec()), "42804"),
     ] {
         assert_eq!(
             exec_state(&db, insert, std::slice::from_ref(&arg)),

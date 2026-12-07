@@ -1470,6 +1470,12 @@ fn estimator_const_cmp(a: &RExpr, b: &RExpr) -> Option<std::cmp::Ordering> {
         (RExpr::ConstDate(x), RExpr::ConstDate(y)) => Some(x.cmp(y)),
         (RExpr::ConstTime(x), RExpr::ConstTime(y)) => Some(x.cmp(y)),
         (RExpr::ConstInterval(x), RExpr::ConstInterval(y)) => Some(x.span().cmp(&y.span())),
+        // A host constant orders by its class within its own type (layout-classes.md §13.1).
+        (RExpr::ConstHost(Value::Host(x)), RExpr::ConstHost(Value::Host(y)))
+            if x.type_name() == y.type_name() =>
+        {
+            Some(x.class_cmp(y))
+        }
         _ => None,
     }
 }
@@ -6025,6 +6031,8 @@ pub(crate) fn gin_element_admitted(elem: &ColType) -> bool {
         ColType::Scalar(ScalarType::Jsonb) => true,
         ColType::Scalar(s) => s.is_keyable(),
         ColType::Enum(_) => true,
+        // A host element of any class: its terms are its class's (layout-classes.md §13.1).
+        ColType::Host(_) => true,
         ColType::Composite { .. } => elem.keyable(),
         _ => false,
     }
@@ -6152,6 +6160,14 @@ pub(crate) fn gin_element_term(elem: &ColType, v: &Value) -> Result<Vec<u8>> {
         (_, Value::Bytea(b)) => {
             return Ok(crate::encoding::encode_terminated(&b[..b.len().min(MAX)]));
         }
+        // A host element's term is its class's built-in term (layout-classes.md §13.1): an
+        // integer class's integer term, a bytes(n) body as uuid's fixed term, a varbytes body as
+        // bytea's (cut at MAX before framing).
+        (_, Value::Host(h)) if h.as_int().is_none() && h.ty.class() != LayoutClass::Bytes => {
+            let b = h.body();
+            return Ok(crate::encoding::encode_terminated(&b[..b.len().min(MAX)]));
+        }
+        (_, Value::Host(h)) => h.key(),
         (_, Value::Decimal(d)) => d.encode_key(),
         (_, Value::Jsonb(doc)) => crate::json::jsonb_key(doc),
         (ColType::Composite { .. } | ColType::Enum(_), _) => encode_key_ct(elem, v, None)?,

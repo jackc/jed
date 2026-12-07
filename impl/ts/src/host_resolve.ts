@@ -42,6 +42,7 @@ import {
   binaryOpSymbol,
   castToBpchar,
   castToText,
+  enumCastError,
   resolve,
   resolveArg,
   resolveBuiltinBinary,
@@ -56,6 +57,7 @@ import {
   isTextLike,
   typeHostEntry,
 } from "./types.ts";
+import { typeError } from "./store.ts";
 import { castTrapClass } from "./trap_class.ts";
 import { textValue, type Value } from "./value.ts";
 
@@ -368,7 +370,10 @@ export function resolveHostCast(
   const h = reg.hostType(e.typeName);
   if (h !== null) {
     if (e.typeMod !== null) {
-      throw engineError("syntax_error", `type modifier is not allowed for type "${h.name}"`);
+      throw engineError(
+        "feature_not_supported",
+        `a type modifier is not supported for type ${h.name}`,
+      );
     }
     const target: ResolvedType = { kind: "host", t: h };
     if (inner.kind === "literal" && inner.literal.kind === "text") {
@@ -396,9 +401,14 @@ export function resolveHostCast(
     if (ity.kind === "text" || ity.kind === "bpchar") {
       return { node: { kind: "compositeCast", to: hostColType(h), operand: r.node }, type: target };
     }
-    throw engineError("cannot_coerce", `cannot cast type ${rtName(ity)} to ${h.name}`);
+    if (ity.kind === "enum") throw enumCastError(ity, h.name);
+    // No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
+    // (layout-classes.md §13.1).
+    throw typeError(`cannot cast ${rtName(ity)} to ${h.name}`);
   }
-  // A host operand to a non-host target: a registered cast, else the I/O cast to text, else 42846.
+  // A host operand to a non-host target: a registered cast, else the I/O cast to text, else the
+  // built-in cast resolution reports it exactly as for a built-in island source (layout-classes.md
+  // §13.1): a target that names its accepted sources is 42804, any other 0A000.
   if (isAdaptableOperand(inner)) return null;
   if (e.typeName.endsWith("[]")) return null;
   // Only an operand that resolves to a host type takes this path; resolving any other operand here
@@ -446,7 +456,9 @@ export function resolveHostCast(
   if (isText(target)) {
     return { node: castToText(r.node, ity, target, varcharLen, params), type: { kind: "text" } };
   }
-  throw engineError("cannot_coerce", `cannot cast type ${ity.t.name} to ${target}`);
+  // No cast: the built-in resolution reports it, so drop what this probe collected.
+  aggRewind(ag, m);
+  return null;
 }
 
 // hostAssignCast converts node (of type from) to the assignment target `to` by a registered
@@ -645,7 +657,7 @@ export function applyHostStoreCasts(
 
 // resolveHostArrayCast completes an element-wise array cast with a host element on either side: a
 // registered cast of the element pair (any context — this is an explicit cast), else text[] → H[] by
-// the input or H[] → text[] by the output, else 42846 (host-types.md §5).
+// the input or H[] → text[] by the output, else 42804 (host-types.md §5).
 export function resolveHostArrayCast(
   scope: Scope,
   from: ResolvedType,
@@ -670,7 +682,7 @@ export function resolveHostArrayCast(
   ) {
     return { ...node, hostElem: "output" };
   }
-  throw engineError("cannot_coerce", `cannot cast type ${rtName(from)}[] to ${rtName(to)}[]`);
+  throw typeError(`cannot cast ${rtName(from)}[] to ${rtName(to)}[]`);
 }
 
 // evalHostArrayCast converts every present element of an array by the node's host element mode.

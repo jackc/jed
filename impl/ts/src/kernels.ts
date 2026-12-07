@@ -336,16 +336,6 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   if (lt.kind === "jsonpath" || rt.kind === "jsonpath") {
     throw engineError("undefined_function", "operator does not exist: jsonpath is not comparable");
   }
-  // A host type compares only with its own type (an implicit cast reconciles two host types before
-  // this check, host-types.md §5.2) or a bare NULL.
-  if (lt.kind === "host" || rt.kind === "host") {
-    if (lt.kind === "host" && rt.kind === "host" && lt.t.name === rt.t.name) return;
-    if (lt.kind === "null" || rt.kind === "null") return;
-    throw engineError(
-      "undefined_function",
-      `operator does not exist: ${rtName(lt)} = ${rtName(rt)}`,
-    );
-  }
   // An enum compares only with a value of its own enum type (or a bare NULL), by sort key. Another
   // enum type or any typed non-enum operand is 42883 — PostgreSQL's "operator does not exist: mood =
   // text" (spec/design/enum.md §6), not jed's cross-family 42804.
@@ -488,6 +478,15 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   const uuidR = rt.kind === "uuid";
   if (uuidL !== uuidR && lt.kind !== "null" && rt.kind !== "null") {
     throw typeError("cannot compare a uuid value with a non-uuid value");
+  }
+  // A host type is an island like uuid, checked at the same position (layout-classes.md §13.1): it
+  // compares only with its own type (an implicit cast reconciles two host types before this check,
+  // host-types.md §5.2) or a bare NULL; anything else is jed's cross-family 42804.
+  if (lt.kind === "host" || rt.kind === "host") {
+    if (lt.kind === "host" && rt.kind === "host" && lt.t.name === rt.t.name) return;
+    if (lt.kind === "null" || rt.kind === "null") return;
+    const name = lt.kind === "host" ? lt.t.name : rt.kind === "host" ? rt.t.name : "";
+    throw typeError(`cannot compare a ${name} value with a non-${name} value`);
   }
   // timestamp / timestamptz compare only within their own family (or with NULL). A mixed
   // timestamp × timestamptz pair, or a datetime vs any other family, would need a zone, so it

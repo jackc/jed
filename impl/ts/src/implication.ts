@@ -12,6 +12,7 @@ import { Decimal } from "./decimal.ts";
 import { flipCmp, type RExpr, rexprEqShifted } from "./executor.ts";
 import { paramValue } from "./plan_params.ts";
 import { compareBytes } from "./pmap.ts";
+import { type HostValue, hostCmp } from "./host_type.ts";
 import { compareTextC, type Value } from "./value.ts";
 
 // The prover's step budget (indexes.md §9.1): every invocation of one of its six procedures consumes
@@ -100,7 +101,10 @@ type ProverConst =
   | { kind: "timestamp"; v: bigint }
   | { kind: "timestamptz"; v: bigint }
   | { kind: "bool"; v: boolean }
-  | { kind: "uuid"; v: Uint8Array };
+  | { kind: "uuid"; v: Uint8Array }
+  // A host type's constant, ordered by its class within its own type (layout-classes.md §13.1): an
+  // integer class numerically, a bytes class by its body.
+  | { kind: "host"; v: HostValue };
 
 function constFromRExpr(e: RExpr): ProverConst | null {
   switch (e.kind) {
@@ -122,6 +126,8 @@ function constFromRExpr(e: RExpr): ProverConst | null {
       return { kind: "bool", v: e.value };
     case "constUuid":
       return { kind: "uuid", v: e.value };
+    case "constHost":
+      return { kind: "host", v: e.value };
     default:
       return null;
   }
@@ -147,6 +153,8 @@ function constFromValue(v: Value): ProverConst | null {
       return { kind: "bool", v: v.value };
     case "uuid":
       return { kind: "uuid", v: v.bytes };
+    case "host":
+      return { kind: "host", v };
     default:
       return null;
   }
@@ -184,6 +192,10 @@ function constCmp(a: ProverConst, b: ProverConst): number | null {
     }
     case "uuid":
       return sign(compareBytes(a.v, b.v as Uint8Array));
+    case "host": {
+      const y = b.v as HostValue;
+      return a.v.type === y.type ? sign(hostCmp(a.v, y)) : null;
+    }
   }
 }
 

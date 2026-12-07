@@ -400,26 +400,24 @@ impl Engine {
     }
 }
 
-/// The GiST `WITH` operator of one EXCLUDE element over a column of type `ty` (gist.md §7): `&&`
-/// needs a range column (`range_ops`), `=` a fixed-width keyable scalar (the in-core `btree_gist`).
-/// The error for a type modifier on a database or host type: 42601 for a host type (host-types.md §2,
-/// PostgreSQL's message for a type that takes none), 0A000 otherwise.
-fn user_type_typmod_err(ut: &Type, name: &str) -> EngineError {
-    if ut.is_host() {
-        return EngineError::new(
-            SqlState::SyntaxError,
-            format!("type modifier is not allowed for type \"{name}\""),
-        );
-    }
+/// The error for a type modifier on a database or host type: 0A000, as for a built-in type that
+/// takes none (layout-classes.md §13.1).
+fn user_type_typmod_err(name: &str) -> EngineError {
     EngineError::new(
         SqlState::FeatureNotSupported,
         format!("a type modifier is not supported for type {name}"),
     )
 }
 
+/// The GiST `WITH` operator of one EXCLUDE element over a column of type `ty` (gist.md §7): `&&`
+/// needs a range column (`range_ops`), `=` a fixed-width keyable scalar (the in-core `btree_gist`).
 fn gist_exclusion_op(ty: &Type, operator: &str) -> Result<ExclusionOp> {
-    if ty.is_host() {
-        // EXCLUDE with a host operator is a follow-on (host-types.md §4).
+    if let Type::Host(h) = ty
+        && (h.layout.gist || (operator != "&&" && operator != "="))
+    {
+        // EXCLUDE with a host operator (a type with its own GiST opclass) is a follow-on
+        // (host-types.md §4). Without one, = takes the scalar = opclass of the class and && is a
+        // non-range's 42704, as over the built-in type of the class (layout-classes.md §13.1).
         return Err(EngineError::new(
             SqlState::FeatureNotSupported,
             format!(
@@ -1206,7 +1204,7 @@ impl Engine {
                 } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {
                     // A composite or enum column (composite.md §3, enum.md §1); no typmod.
                     if def.type_mod.is_some() {
-                        return Err(user_type_typmod_err(&ut, &def.type_name));
+                        return Err(user_type_typmod_err(&def.type_name));
                     }
                     (ut, None, None)
                 } else {
@@ -1405,8 +1403,14 @@ impl Engine {
                 // A composite column's DEFAULT is always an EXPRESSION default (composite.md §12) —
                 // a `ROW(…)`, a record_in string, a same-typed expression — validated against the
                 // column's type now and evaluated per applied row. A bare `DEFAULT NULL` is the same
-                // as no default (PostgreSQL stores none for it), so it records nothing.
+                // as no default (PostgreSQL stores none for it), so it records nothing. A host
+                // column's bare literal DEFAULT is a constant default (host_const_default).
+                let host_const = match &def.default {
+                    Some(d) => self.host_const_default(&ty, &def.name, d)?,
+                    None => None,
+                };
                 match &def.default {
+                    _ if host_const.is_some() => (host_const, None, None),
                     Some(d) if !is_bare_null_default(d) => (
                         None,
                         Some(self.build_container_default(&ty, &def.name, d)?),
@@ -4207,13 +4211,12 @@ impl Engine {
                                 let mut default_meter = self.session.new_meter();
                                 let converted = node.eval(&[default], &env, &mut default_meter)?;
                                 prep_cost += default_meter.accrued;
-                                if target.ty.is_enum()
-                                    || target.ty.is_host()
-                                    || target.domain.is_some()
-                                {
+                                if target.ty.is_enum() || target.domain.is_some() {
                                     // An enum or domain column keeps no constant default: the
                                     // converted value becomes the expression default of its literal
-                                    // (enum.md §4, domain.md §7), and NULL no default at all.
+                                    // (enum.md §4, domain.md §7), and NULL no default at all. A host
+                                    // column keeps it, as a built-in scalar column does
+                                    // (layout-classes.md §13.1).
                                     if !matches!(converted, Value::Null) {
                                         let expr_text = converted.sql_literal();
                                         let expr = crate::parser::parse_expression(&expr_text)?;
@@ -5188,6 +5191,29 @@ impl Engine {
         }
     }
 
+    /// A host column's constant default (layout-classes.md §13.1, host-types.md §8): a bare
+    /// literal DEFAULT (NULL included) converts now by the column's store rule and persists as a
+    /// value, as a built-in scalar column's does. `None` leaves any other default, and any other
+    /// column, to its own path.
+    fn host_const_default(&self, ty: &Type, name: &str, def: &DefaultDef) -> Result<Option<Value>> {
+        let Type::Host(h) = ty else {
+            return Ok(None);
+        };
+        let Expr::Literal(lit, _) = &def.expr else {
+            return Ok(None);
+        };
+        let v = coerce_for_store(
+            literal_to_value(lit),
+            &ColType::Host(h.entry_or_placeholder()),
+            Typmod::NONE,
+            false,
+            name,
+            &self.input_zone(),
+        )
+        .map_err(assignment_hint)?;
+        Ok(Some(v))
+    }
+
     pub(crate) fn build_alter_default(
         &self,
         col: &Column,
@@ -5200,6 +5226,9 @@ impl Engine {
             // A bare `DEFAULT NULL` on a container column is the same as no default (PostgreSQL
             // stores none for it); a composite column takes an expression default (composite.md
             // §12); any other container DEFAULT is not supported yet.
+            if let Some(v) = self.host_const_default(&col.ty, &col.name, def)? {
+                return Ok((Some(v), None));
+            }
             if is_bare_null_default(def) {
                 return Ok((None, None));
             }
@@ -5343,7 +5372,7 @@ impl Engine {
                 (Type::Scalar(s), tm.decimal, tm.varchar_len)
             } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {
                 if def.type_mod.is_some() {
-                    return Err(user_type_typmod_err(&ut, &def.type_name));
+                    return Err(user_type_typmod_err(&def.type_name));
                 }
                 (ut, None, None)
             } else {

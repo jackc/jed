@@ -573,7 +573,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     rows.
   - [x] Step 2 — host types of class `bytes(n)` and `int*` (format v68: class, width and a flags
     byte whose bit 6 marks a type's own GiST opclass). _(size: L)_ Follow-ons: the `bool` class;
-    a host GiST opclass on an integer class; `EXCLUDE` over a host column; GIN over `host[]`.
+    a host GiST opclass on an integer class; `EXCLUDE` with a host operator.
+  - [x] Step 3a — host types follow the built-in conventions (§13.1): compare/cast/typmod errors,
+    EXPLAIN constants, constant defaults (folded into v68), store errors, trap class, implication,
+    hypothetical-set, `EXCLUDE … WITH =`, GIN over `host[]` (all three cores).
   - [ ] Step 3 — proof: `uuid` as a preloaded host type, byte-, cost- and speed-identical.
     _(size: L)_
   - [ ] Step 4 — custom equality, order and key; non-comparable types. _(size: L)_

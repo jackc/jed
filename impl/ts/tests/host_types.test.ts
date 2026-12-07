@@ -181,12 +181,13 @@ test("host type registration errors", () => {
     assert.equal(run(db, "CREATE TABLE t (id i32 PRIMARY KEY, v blob)"), "");
     assert.equal(run(db, "CREATE INDEX t_v ON t USING gist (v)"), "");
     const insert = "INSERT INTO t VALUES ((SELECT count(*) FROM t)::i32 + 1, $1)";
-    // Parameters: a host value of the type, or text through the input; another type is 22000.
+    // Parameters: a host value of the type, or text through the input; another type is the store
+    // mismatch 42804 (layout-classes.md §13.1).
     for (const [arg, want] of [
       [hostValue("blob", UTF8.encode("a")), ""],
       [textValue("b"), ""],
       [textValue("!b"), "22P02"],
-      [hostValue("other", UTF8.encode("c")), "22000"],
+      [hostValue("other", UTF8.encode("c")), "42804"],
     ] as const) {
       assert.equal(
         stateOf(() => db.execute(insert, [arg])),
@@ -435,8 +436,8 @@ const HOST_LAYOUTS_GOLDEN_SQL = [
   "CREATE UNIQUE INDEX t_c ON t (c)",
   "CREATE INDEX t_d ON t (d)",
   "CREATE INDEX t_e ON t USING gist (e)",
-  "CREATE TABLE k (k hex3 PRIMARY KEY, v ord16)",
-  "INSERT INTO k VALUES ('0a0000', '#1'), ('000a00', '#2'), ('00000a', '#3')",
+  "CREATE TABLE k (k hex3 PRIMARY KEY, v ord16 DEFAULT '#9', w hex8 DEFAULT NULL, x hex3 DEFAULT 'abcdef')",
+  "INSERT INTO k (k, v) VALUES ('0a0000', '#1'), ('000a00', '#2'), ('00000a', '#3')",
 ];
 
 const HOST_LAYOUTS_FIXTURE = specPath("fileformat/fixtures/host_layouts_table.jed");
@@ -472,7 +473,13 @@ test("host_layouts_table.jed: reads back, and is XX002 without the extension", (
       ["SELECT id FROM t WHERE c = '7fffff'", "#7"],
       ["SELECT id FROM t WHERE d > '7000000000000000' ORDER BY d", "#7; #6; #5"],
       ["SELECT id FROM t WHERE e = '00000000000000000000000000000002'", "#2"],
-      ["SELECT k, v FROM k ORDER BY k", "00000a|#3; 000a00|#2; 0a0000|#1"],
+      [
+        "SELECT k, v, w, x FROM k ORDER BY k",
+        "00000a|#3|NULL|abcdef; 000a00|#2|NULL|abcdef; 0a0000|#1|NULL|abcdef",
+      ],
+      // The persisted constant defaults (host-types.md §8, flags bit2) read back bound to the type.
+      ["INSERT INTO k (k) VALUES ('000001')", ""],
+      ["SELECT v, w, x, x = 'abcdef' FROM k WHERE k = '000001'", "#9|NULL|abcdef|true"],
     ] as const)
       assert.equal(run(db, sql), want, sql);
     for (const level of ["quick", "full"] as const) {

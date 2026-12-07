@@ -2673,6 +2673,10 @@ pub(crate) fn hypo_arg_compatible(arg: &ResolvedType, key: &ResolvedType) -> boo
     if matches!(arg, Null) {
         return true;
     }
+    if let (Host(a), Host(k)) = (arg, key) {
+        // A host argument of the key's own type (layout-classes.md §13.1).
+        return a.name == k.name;
+    }
     matches!(
         (arg, key),
         (Int(_), Int(_))

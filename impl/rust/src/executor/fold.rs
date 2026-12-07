@@ -374,7 +374,9 @@ fn fold_admitted(engine: &Engine, e: &RExpr) -> bool {
 fn host_io_cast(e: &RExpr) -> bool {
     match e {
         RExpr::CompositeCast { to: Some(to), .. } => matches!(to, ColType::Host(_)),
-        RExpr::CompositeCast { inner, to: None } => matches!(**inner, RExpr::ConstHost(_)),
+        RExpr::CompositeCast {
+            inner, to: None, ..
+        } => matches!(**inner, RExpr::ConstHost(_)),
         _ => false,
     }
 }

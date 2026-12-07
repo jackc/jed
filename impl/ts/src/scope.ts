@@ -3669,8 +3669,8 @@ export function renderRExpr(e: RExpr): string {
     case "constEnum":
       return quoteExplainText(e.value.label);
     case "constHost":
-      // A host constant renders as 'OUTPUT'::name (host-types.md §3).
-      return `${quoteExplainText(hostOutput(e.value))}::${e.value.type}`;
+      // A host constant renders as its quoted output, as a built-in constant does (host-types.md §3).
+      return quoteExplainText(hostOutput(e.value));
     case "enumFunc":
       return explainCall(enumFuncName(e.func), e.args);
     case "constArray":

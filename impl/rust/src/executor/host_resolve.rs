@@ -356,8 +356,8 @@ pub(crate) fn resolve_host_cast(
     if let Some(h) = registry.hosts.host_type(type_name) {
         if type_mod.is_some() {
             return Err(EngineError::new(
-                SqlState::SyntaxError,
-                format!("type modifier is not allowed for type \"{}\"", h.name),
+                SqlState::FeatureNotSupported,
+                format!("a type modifier is not supported for type {}", h.name),
             ));
         }
         let target = ResolvedType::Host(h.clone());
@@ -389,16 +389,25 @@ pub(crate) fn resolve_host_cast(
                 RExpr::CompositeCast {
                     inner: Box::new(rinner),
                     to: Some(ColType::Host(h.clone())),
+                    trap: TrapClass::May,
                 },
                 target,
             )));
         }
-        return Err(EngineError::new(
-            SqlState::CannotCoerce,
-            format!("cannot cast type {} to {}", ity.type_name(), h.name),
-        ));
+        if matches!(ity, ResolvedType::Enum(_)) {
+            return Err(enum_cast_error(&ity, &h.name));
+        }
+        // No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
+        // (layout-classes.md §13.1).
+        return Err(type_error(format!(
+            "cannot cast {} to {}",
+            ity.type_name(),
+            h.name
+        )));
     }
-    // A host operand to a non-host target: a registered cast, else the I/O cast to text, else 42846.
+    // A host operand to a non-host target: a registered cast, else the I/O cast to text, else the
+    // built-in cast resolution reports it exactly as for a built-in island source (layout-classes.md
+    // §13.1): a target that names its accepted sources is 42804, any other 0A000.
     if is_adaptable_operand(inner) || matches!(inner, Expr::Param(..)) {
         return Ok(None);
     }
@@ -459,14 +468,8 @@ pub(crate) fn resolve_host_cast(
         let node = cast_to_text(rinner, ity.clone(), target, tm.varchar_len, params)?;
         return Ok(Some((node, ResolvedType::Text)));
     }
-    Err(EngineError::new(
-        SqlState::CannotCoerce,
-        format!(
-            "cannot cast type {} to {}",
-            src.name,
-            target.canonical_name()
-        ),
-    ))
+    agg.rewind(m);
+    Ok(None)
 }
 
 /// `node` (of type `from`) converted to the assignment target `to` by a registered assignment or
@@ -720,7 +723,7 @@ pub(crate) fn apply_host_store_casts(
 
 /// Complete an element-wise array cast with a host element on either side: a registered cast of
 /// the element pair (any context — this is an explicit cast), else `text[] → H[]` by the input or
-/// `H[] → text[]` by the output, else 42846 (host-types.md §5).
+/// `H[] → text[]` by the output, else 42804 (host-types.md §5).
 pub(crate) fn resolve_host_array_cast(
     scope: &Scope,
     from: &ResolvedType,
@@ -746,14 +749,11 @@ pub(crate) fn resolve_host_array_cast(
         (ResolvedType::Host(_), ColType::Scalar(ScalarType::Text)) => {
             Ok(node(HostElemCast::Output))
         }
-        _ => Err(EngineError::new(
-            SqlState::CannotCoerce,
-            format!(
-                "cannot cast type {}[] to {}[]",
-                from.type_name(),
-                to.type_name()
-            ),
-        )),
+        _ => Err(type_error(format!(
+            "cannot cast {}[] to {}[]",
+            from.type_name(),
+            to.type_name()
+        ))),
     }
 }
 

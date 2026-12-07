@@ -515,7 +515,7 @@ impl RExpr {
             // renders `record_out`, and runtime text → composite parses `record_in` against the
             // target composite's field types (22P02 malformed / a field's own input error — the same
             // errors the `'(…)'::addr` literal path raises). One `operator_eval`, like ArrayCast.
-            RExpr::CompositeCast { inner, to } => outline(|| {
+            RExpr::CompositeCast { inner, to, .. } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 match (inner.eval(row, env, m)?, to) {
                     (Value::Null, _) => Ok(Value::Null),

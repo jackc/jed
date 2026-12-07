@@ -88,6 +88,10 @@ function nodeTrapClass(e: RExpr): TrapClass {
       return "none";
     case "cast":
       return e.trap ?? "may";
+    case "compositeCast":
+      // A composite cast records "none" only for host → text (resolve.ts castToText); every other
+      // one may trap.
+      return e.trap ?? "may";
     case "scalarFunc":
       return FUNCTION_TRAPS.get(e.func) ?? "may";
     case "casing":
@@ -146,6 +150,7 @@ export function regexPatternProven(
 function valueChildren(e: RExpr): RExpr[] {
   switch (e.kind) {
     case "cast":
+    case "compositeCast":
       return [e.operand];
     case "arith":
       return [e.lhs, e.rhs];
@@ -183,6 +188,7 @@ export function conjunctLossy(e: RExpr): boolean {
     case "isNull":
       return conjunctLossy(e.operand);
     case "cast":
+    case "compositeCast":
     case "scalarFunc":
     case "casing":
       return nodeTrapClass(e) === "lossy" || valueChildren(e).some(conjunctLossy);

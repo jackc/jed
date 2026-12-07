@@ -3430,12 +3430,8 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::ConstBytea(b) => quote_explain_text(&Value::Bytea(b.clone()).render()),
         RExpr::ConstUuid(u) => quote_explain_text(&Value::Uuid(*u).render()),
         RExpr::ConstEnum(e) => quote_explain_text(&e.label),
-        // A host constant renders as 'OUTPUT'::name (host-types.md §3).
-        RExpr::ConstHost(v) => format!(
-            "{}::{}",
-            quote_explain_text(&v.render()),
-            v.host_type_name().unwrap_or_default()
-        ),
+        // A host constant renders as its quoted output, as a built-in constant does (host-types.md §3).
+        RExpr::ConstHost(v) => quote_explain_text(&v.render()),
         RExpr::EnumFunc { func, args, .. } => explain_call(func.name(), args),
         RExpr::ConstTimestamp(v) => quote_explain_text(&Value::Timestamp(*v).render()),
         RExpr::ConstTimestamptz(v) => quote_explain_text(&Value::Timestamptz(*v).render()),
@@ -3481,7 +3477,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             )
         }
         RExpr::ArrayCast { inner, .. } => format!("array_cast({})", render_rexpr(inner)),
-        RExpr::CompositeCast { inner, to } => {
+        RExpr::CompositeCast { inner, to, .. } => {
             let target = match to {
                 Some(ColType::Composite { name, .. }) => name.as_str(),
                 Some(ColType::Enum(t)) => t.name.as_str(),
@@ -6854,6 +6850,7 @@ fn resolve_node(
                                     RExpr::CompositeCast {
                                         inner: Box::new(rinner),
                                         to: Some(ColType::Enum(et.clone())),
+                                        trap: TrapClass::May,
                                     },
                                     target_rt,
                                 ))
@@ -6923,6 +6920,7 @@ fn resolve_node(
                                     RExpr::CompositeCast {
                                         inner: Box::new(rinner),
                                         to: Some(scope.catalog.read_snap().resolve_col_type(&cty)),
+                                        trap: TrapClass::May,
                                     },
                                     target_rt,
                                 ))
@@ -7453,16 +7451,12 @@ fn resolve_node(
                         ResolvedType::Enum(_) => {
                             return Err(enum_cast_error(&ity, target.canonical_name()));
                         }
-                        // A host source without a registered cast (resolve_host_cast took every
-                        // other host cast) is 42846 (host-types.md §5).
+                        // So is casting FROM a host type with no registered cast to the target
+                        // (layout-classes.md §13.1; resolve_host_cast resolved every cast that exists).
                         ResolvedType::Host(ref h) => {
                             return Err(EngineError::new(
-                                SqlState::CannotCoerce,
-                                format!(
-                                    "cannot cast type {} to {}",
-                                    h.name,
-                                    target.canonical_name()
-                                ),
+                                SqlState::FeatureNotSupported,
+                                format!("casting from {} is not supported yet", h.name),
                             ));
                         }
                         // A composite casts only to text or a composite (composite.md §8): a numeric
@@ -9110,6 +9104,7 @@ pub(crate) fn cast_to_text(
             Ok(RExpr::CompositeCast {
                 inner: Box::new(rinner),
                 to: None,
+                trap: TrapClass::May,
             })
         }
         ResolvedType::Composite(_) => {
@@ -9117,6 +9112,7 @@ pub(crate) fn cast_to_text(
             Ok(cast(RExpr::CompositeCast {
                 inner: Box::new(rinner),
                 to: None,
+                trap: TrapClass::May,
             }))
         }
         ResolvedType::Range(_) => Err(EngineError::new(
@@ -9130,20 +9126,30 @@ pub(crate) fn cast_to_text(
             let node = RExpr::CompositeCast {
                 inner: Box::new(rinner),
                 to: None,
+                trap: TrapClass::May,
             };
             Ok(match varchar_len {
                 Some(_) => cast(node),
                 None => node,
             })
         }
-        // host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable.
+        // host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable, and
+        // trap-free with equal results for equal values, as uuid → text (layout-classes.md §13.1).
         ResolvedType::Host(_) => {
             let node = RExpr::CompositeCast {
                 inner: Box::new(rinner),
                 to: None,
+                trap: TrapClass::None,
             };
             Ok(match varchar_len {
-                Some(_) => cast(node),
+                Some(_) => RExpr::Cast {
+                    inner: Box::new(node),
+                    target,
+                    typmod: None,
+                    varchar_len,
+                    trap: TrapClass::None,
+                    temporal: None,
+                },
                 None => node,
             })
         }

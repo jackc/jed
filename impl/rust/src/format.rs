@@ -1081,6 +1081,33 @@ fn encode_host(e: &crate::host_type::HostEntry, v: &Value) -> Vec<u8> {
     }
 }
 
+/// A host column's constant default as the table entry stores it (host-types.md §8, v68): the
+/// value codec of the column's class, as [`encode_host`] writes a row's value — read from the
+/// recorded layout, so an unbound type encodes the same bytes.
+fn encode_host_default(layout: crate::host_type::HostLayout, v: &Value) -> Vec<u8> {
+    match v {
+        Value::Host(h) => match h.as_int() {
+            Some(n) => encode_scalar(layout.carrier(), &Value::Int(n)),
+            None if layout.bytes_width().is_some() => {
+                let mut out = Vec::with_capacity(1 + h.body().len());
+                out.push(0x00); // present
+                out.extend_from_slice(h.body());
+                out
+            }
+            None => encode_scalar(ScalarType::Bytea, &Value::Bytea(h.body().to_vec())),
+        },
+        Value::Bytea(b) if layout.bytes_width().is_some() => {
+            // A default read back while its type was unbound keeps the class's carrier value.
+            let mut out = Vec::with_capacity(1 + b.len());
+            out.push(0x00); // present
+            out.extend_from_slice(b);
+            out
+        }
+        Value::Bytea(_) => encode_scalar(ScalarType::Bytea, v),
+        _ => encode_scalar(layout.carrier(), v),
+    }
+}
+
 pub(crate) fn encode_value(ty: &ColType, v: &Value) -> Vec<u8> {
     match ty {
         ColType::Scalar(s) => encode_scalar(*s, v),
@@ -3856,6 +3883,11 @@ impl Engine {
             let mut table = decode_table_entry(payload, &mut pos)?;
             for c in &mut table.columns {
                 env.functions().hosts.bind_data_type(&mut c.ty);
+                if let (Type::Host(h), Some(d)) = (&c.ty, &mut c.default)
+                    && let Some(e) = &h.entry
+                {
+                    *d = bind_host_default(e, std::mem::replace(d, Value::Null));
+                }
             }
             erase_loaded_columns(&snap, &mut table)?;
             // The table's roots and row count are its state entry's (format.md *Table state
@@ -5838,6 +5870,10 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
                 };
                 out.push(code);
                 let mut flags = if col.not_null { 0b10u8 } else { 0 };
+                // bit2 has_default (v68): a host column's constant default (host-types.md §8).
+                if col.default.is_some() {
+                    flags |= 0b100;
+                }
                 if col.default_expr.is_some() {
                     flags |= 0b1000;
                 }
@@ -5866,7 +5902,10 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
                     ),
                     _ => unreachable!(),
                 }
-                if let Some(de) = col.default_expr.as_ref().or(col.generated.as_ref()) {
+                if let (Some(d), Type::Host(h)) = (&col.default, &col.ty) {
+                    // The class's value codec, as a row stores the value (a NULL is one 0x01).
+                    out.extend_from_slice(&encode_host_default(h.layout, d));
+                } else if let Some(de) = col.default_expr.as_ref().or(col.generated.as_ref()) {
                     let et = de.expr_text.as_bytes();
                     out.extend_from_slice(&(et.len() as u16).to_be_bytes());
                     out.extend_from_slice(et);
@@ -9309,6 +9348,41 @@ fn read_stored_expr(buf: &[u8], pos: &mut usize) -> Result<DefaultExpr> {
 
 /// The v55 `is_generated` flag rules for a container column (generated-columns.md §9): bit7
 /// requires bit3, and bits 2, 4 and 5 are never set on such a column; returns whether it is set.
+/// A host column's constant default (host-types.md §8, v68): its class's value codec, decoded to
+/// the class's built-in carrier value (an integer, or the body as a `bytea`) until
+/// [`bind_host_default`] tags it with the bound type. A `bytes(n)` body is `n` bytes, never
+/// compressed.
+fn read_host_default(
+    layout: crate::host_type::HostLayout,
+    buf: &[u8],
+    pos: &mut usize,
+) -> Result<Value> {
+    let Some(width) = layout.bytes_width() else {
+        let mut sink = Vec::new();
+        return read_value(
+            &ColType::Scalar(layout.carrier()),
+            buf,
+            pos,
+            None,
+            &mut sink,
+        );
+    };
+    match read_u8(buf, pos)? {
+        0x01 => Ok(Value::Null),
+        0x00 => Ok(Value::Bytea(take(buf, pos, width)?.to_vec())),
+        _ => Err(corrupt("invalid host column default tag")),
+    }
+}
+
+/// [`read_host_default`]'s carrier value tagged with the column's bound host type.
+fn bind_host_default(e: &crate::host_type::HostEntry, v: Value) -> Value {
+    match v {
+        Value::Int(n) => crate::host_type::host_int_value_of(e, n),
+        Value::Bytea(b) => crate::host_type::host_value_of(e, b),
+        v => v,
+    }
+}
+
 fn container_generated_flag(flags: u8) -> Result<bool> {
     if flags & 0b11_0100 != 0 {
         return Err(corrupt("invalid container column flags"));
@@ -9349,15 +9423,33 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
                 }
                 return Err(corrupt("reserved column flag bit0 set"));
             }
-            if flags & !0b1000_1011 != 0 {
+            // bit2 has_default (v68) is legal only on a host column (host-types.md §8).
+            if flags & !0b1000_1011 != 0
+                && (tc != crate::host_type::TYPE_CODE_HOST || flags & !0b1000_1111 != 0)
+            {
                 return Err(corrupt("invalid composite column flags"));
             }
-            let is_generated = container_generated_flag(flags)?;
+            if flags & 0b1100 == 0b1100 {
+                return Err(corrupt(
+                    "column has both a constant and an expression default",
+                ));
+            }
+            let mut gflags = flags;
+            if tc == crate::host_type::TYPE_CODE_HOST {
+                gflags &= !0b100; // a host column's has_default (v68), checked above against bit3
+            }
+            let is_generated = container_generated_flag(gflags)?;
             // A host-type column (v67): its descriptor in the typmod slot (host-types.md §8).
             let (tname, host_ty) = if tc == crate::host_type::TYPE_CODE_HOST {
                 (String::new(), Some(read_host_type(buf, pos)?))
             } else {
                 (read_string(buf, pos)?, None)
+            };
+            let default = match &host_ty {
+                Some(Type::Host(h)) if flags & 0b100 != 0 => {
+                    Some(read_host_default(h.layout, buf, pos)?)
+                }
+                _ => None,
             };
             // Text this binary cannot parse is kept, unparsed (unparsable-definitions.md).
             let mut default_expr = if flags & 0b1000 != 0 {
@@ -9387,7 +9479,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
                 temporal: None,
                 primary_key: false,
                 not_null: flags & 0b10 != 0,
-                default: None,
+                default,
                 default_expr,
                 identity: None,
                 collation: None,

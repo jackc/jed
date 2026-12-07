@@ -696,6 +696,24 @@ export function typeKeyScalar(t: Type): ScalarType | undefined {
   return typeAsScalar(t);
 }
 
+// hostLayoutCarrier is the carrier scalar of a recorded host type's class (HostTypeEntry.carrier):
+// i16/i32/i64 for the integer classes, uuid for bytes(n) (its width read from the layout wherever a
+// width is taken), bytea for varbytes.
+export function hostLayoutCarrier(l: HostLayout): ScalarType {
+  switch (HOST_CLASS_OF_CODE.get(l.classCode)) {
+    case "int16":
+      return "i16";
+    case "int32":
+      return "i32";
+    case "int64":
+      return "i64";
+    case "bytes":
+      return "uuid";
+    default:
+      return "bytea";
+  }
+}
+
 // hostKeyScalar is the built-in scalar a recorded host type's key bounds seek by: its class's carrier
 // for an integer class and bytes(16), bytea (the terminated key form, which no fixed-width rule reads)
 // otherwise. The bound encoders key a host value by its class whatever this is (host-types.md §8).

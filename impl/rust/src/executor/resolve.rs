@@ -2493,18 +2493,6 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
             SqlState::UndefinedFunction,
             "operator does not exist: jsonpath is not comparable",
         )),
-        // A host type compares only with its own type (an implicit cast reconciles two host types
-        // before this check, host-types.md §5.2) or a bare NULL.
-        (ResolvedType::Host(a), ResolvedType::Host(b)) if a.name == b.name => Ok(()),
-        (ResolvedType::Host(_), Null) | (Null, ResolvedType::Host(_)) => Ok(()),
-        (ResolvedType::Host(_), _) | (_, ResolvedType::Host(_)) => Err(EngineError::new(
-            SqlState::UndefinedFunction,
-            format!(
-                "operator does not exist: {} = {}",
-                lt.type_name(),
-                rt.type_name()
-            ),
-        )),
         // An enum compares only with a value of its own enum type (or a bare NULL), by sort key.
         // Another enum type or any typed non-enum operand is `42883` — PostgreSQL's "operator does
         // not exist: mood = text" (spec/design/enum.md §6), not jed's cross-family 42804.
@@ -2632,7 +2620,9 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         | (Bool, Bytea)
         | (Bytea, Bool)
         | (Bool, Uuid)
-        | (Uuid, Bool) => Err(type_error(
+        | (Uuid, Bool)
+        | (Bool, ResolvedType::Host(_))
+        | (ResolvedType::Host(_), Bool) => Err(type_error(
             "cannot compare a boolean value with a non-boolean value",
         )),
         (Int(_), Text) | (Text, Int(_)) | (Decimal, Text) | (Text, Decimal) => Err(type_error(
@@ -2646,7 +2636,9 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         | (Bytea, Text)
         | (Text, Bytea)
         | (Bytea, Uuid)
-        | (Uuid, Bytea) => Err(type_error(
+        | (Uuid, Bytea)
+        | (Bytea, ResolvedType::Host(_))
+        | (ResolvedType::Host(_), Bytea) => Err(type_error(
             "cannot compare a bytea value with a non-bytea value",
         )),
         // uuid compares only with uuid (or NULL); uuid with a number or text is a mismatch
@@ -2656,9 +2648,21 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         | (Uuid, Decimal)
         | (Decimal, Uuid)
         | (Uuid, Text)
-        | (Text, Uuid) => Err(type_error(
+        | (Text, Uuid)
+        | (Uuid, ResolvedType::Host(_))
+        | (ResolvedType::Host(_), Uuid) => Err(type_error(
             "cannot compare a uuid value with a non-uuid value",
         )),
+        // A host type is an island like uuid, checked at the same position (layout-classes.md
+        // §13.1): it compares only with its own type (an implicit cast reconciles two host types
+        // before this check, host-types.md §5.2) or a bare NULL; anything else is jed's
+        // cross-family 42804 (the families above report their own message, as against uuid).
+        (ResolvedType::Host(a), ResolvedType::Host(b)) if a.name == b.name => Ok(()),
+        (ResolvedType::Host(_), Null) | (Null, ResolvedType::Host(_)) => Ok(()),
+        (ResolvedType::Host(h), _) | (_, ResolvedType::Host(h)) => Err(type_error(format!(
+            "cannot compare a {} value with a non-{} value",
+            h.name, h.name
+        ))),
         // Same-family pairs (numeric/numeric incl. int↔decimal, text/text, bool/bool,
         // bytea/bytea, uuid/uuid) and any pairing with a bare NULL literal are comparable.
         _ => Ok(()),

@@ -49,8 +49,9 @@ storage rule, plan and cost of the built-in type of that class:
 
 An integer-class type orders numerically, and a primary-key lookup, range scan or `ORDER BY … LIMIT`
 on it plans and costs as it would on an `i64` key. A type of class `int*` or `bytes(n)` without a
-GiST operator class of its own can still be indexed `USING gist` for `=`, as the built-in integers
-and `uuid` can.
+GiST operator class of its own can still be indexed `USING gist` for `=` and used in
+`EXCLUDE (col WITH =)`, as the built-in integers and `uuid` can. An array of any host type takes a
+GIN index (`array_ops`), as an array of the built-in type of its class does.
 
 | | Go | Rust | TypeScript |
 |---|---|---|---|
@@ -108,6 +109,13 @@ A string literal, `NULL` or an untyped parameter next to a host-typed operand ta
 type, as in PostgreSQL: `addr <<= '10.0.0.0/8'` reads the literal as an `inet`. A typed literal
 `inet '10.0.0.1'` and the casts `'…'::inet` and `CAST('…' AS inet)` run the type's input, and an
 input error is reported as the host raised it (`22P02` for `inet`).
+
+A host type follows the rules a built-in type follows. Comparing it with a value of another type
+is `42804`, as comparing a `uuid` with an integer is. A cast to it from a type with no registered
+or text cast is `42804`, and a cast from it to such a type is `0A000`. A type modifier
+(`inet(3)`) is `0A000`. A literal `DEFAULT` is converted when the table is created, so a bad one
+fails the `CREATE TABLE`. Storing a value of another type is `42804`, a parameter included.
+`EXPLAIN` shows a constant as its quoted text output.
 
 Host types have no type category, so PostgreSQL's preferred-type rule does not apply: when a
 literal could be either of two host types — `abbrev('10.0.0.0/8')` matches both `abbrev(inet)` and

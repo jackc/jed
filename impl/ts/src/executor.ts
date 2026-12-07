@@ -187,6 +187,7 @@ import {
   colTypeKeyable,
   colTypeScalar,
   hostBytesWidth,
+  hostColType,
   resolveColType,
   storeColType,
 } from "./catalog.ts";
@@ -500,6 +501,8 @@ import {
   MISSING_HOST_GIST,
   type HostTypeEntry,
   encodeHostKey,
+  hostCarrier,
+  hostCmp,
   hostIntValueOf,
   layoutGistScalar,
   sameSig,
@@ -8414,8 +8417,12 @@ export class Engine {
         // ROW(…), a record_in string, a same-typed expression — validated against the column's
         // type now and evaluated per applied row. A bare DEFAULT NULL is the same as no default
         // (PostgreSQL stores none for it), so it records nothing. An enum column's DEFAULT is
-        // likewise always an expression default (enum.md §4).
-        if (def.default !== null && !isBareNullDefault(def.default)) {
+        // likewise always an expression default (enum.md §4). A host column's bare literal DEFAULT
+        // is a constant default (hostConstDefault).
+        const hostDefault = this.hostConstDefault(colType, def.name, def.default);
+        if (hostDefault !== undefined) {
+          def_default = hostDefault;
+        } else if (def.default !== null && !isBareNullDefault(def.default)) {
           def_defaultExpr = this.buildContainerDefault(colType, def.name, def.default);
         }
       } else if (colType.kind === "array" || colType.kind === "range") {
@@ -11607,14 +11614,11 @@ export class Engine {
                   m,
                 );
                 prepCost += m.accrued;
-                if (
-                  target.type.kind === "enum" ||
-                  target.type.kind === "host" ||
-                  target.domain != null
-                ) {
+                if (target.type.kind === "enum" || target.domain != null) {
                   // An enum or domain column keeps no constant default: the converted value becomes
                   // the expression default of its literal (enum.md §4, domain.md §7), and NULL no
-                  // default.
+                  // default. A host column keeps it, as a built-in scalar column does
+                  // (layout-classes.md §13.1).
                   if (converted.kind !== "null") {
                     const exprText = sqlLiteral(converted);
                     target = {
@@ -12225,6 +12229,19 @@ export class Engine {
     return { kind: "statement", cost: meter.accrued, rowsAffected: null };
   }
 
+  // hostConstDefault is a host column's constant default (layout-classes.md §13.1, host-types.md
+  // §8): a bare literal DEFAULT (NULL included) converts now by the column's store rule and persists
+  // as a value, as a built-in scalar column's does. undefined leaves any other default, and any other
+  // column, to its own path.
+  private hostConstDefault(ty: Type, name: string, def: DefaultDef | null): Value | undefined {
+    if (ty.kind !== "host" || def === null || def.expr.kind !== "literal") return undefined;
+    const lit = literalToValue(def.expr.literal);
+    const entry = typeHostEntry(ty);
+    return withAssignmentHint(() =>
+      coerceForStore(lit, hostColType(entry), null, null, null, false, name, this.inputZone()),
+    );
+  }
+
   // buildContainerDefault validates a composite column's DEFAULT (composite.md §12) and keeps it as
   // an EXPRESSION default: the structural pre-walk (no column reference, subquery, …), then
   // resolution against an empty scope by the column assignment rule — a ROW(…) coerces
@@ -12301,6 +12318,8 @@ export class Engine {
     // A bare DEFAULT NULL on a container column is the same as no default (PostgreSQL stores none
     // for it); a composite column takes an expression default (composite.md §12); any other
     // container DEFAULT is not supported yet.
+    const hostDefault = this.hostConstDefault(col.type, col.name, def);
+    if (hostDefault !== undefined) return { ...col, default: hostDefault, defaultExpr: null };
     if (sty === undefined && isBareNullDefault(def))
       return { ...col, default: null, defaultExpr: null };
     if (col.type.kind === "composite" || col.type.kind === "enum" || col.type.kind === "host") {
@@ -36585,6 +36604,11 @@ export function estimatorLiteralCmp(lhs: RExpr, rhs: RExpr): number | null {
       if (b.kind !== "constUuid") return null;
       return compareBytes(a.value, b.value);
     }
+    case "constHost": {
+      // A host constant orders by its class within its own type (layout-classes.md §13.1).
+      if (b.kind !== "constHost" || a.value.type !== b.value.type) return null;
+      return hostCmp(a.value, b.value);
+    }
     case "constInterval": {
       if (b.kind !== "constInterval") return null;
       const x = intervalSpan(a.value);
@@ -40065,8 +40089,8 @@ export function* exclusionPairConflictsSteps(
 export function ginElementAdmitted(elem: ColType): boolean {
   switch (elem.kind) {
     case "scalar":
-      // A host element is not admitted: GIN over a host-type array is 0A000 (host-types.md §7).
-      if (elem.host) return false;
+      // A host element of any class: its terms are its class's (layout-classes.md §13.1).
+      if (elem.host) return true;
       return elem.scalar === "jsonb" || scalarIsKeyable(elem.scalar);
     case "enum":
       return true;
@@ -40346,6 +40370,9 @@ function ginValueFits(ct: ColType, v: Value): boolean {
 export function ginElementTerm(elem: ColType, v: Value): Uint8Array {
   const cut = (b: Uint8Array): Uint8Array =>
     b.length > GIN_MAX_TERM_BYTES ? b.subarray(0, GIN_MAX_TERM_BYTES) : b;
+  // A host element's term is its class's built-in term (layout-classes.md §13.1): elem's scalar is
+  // the class's carrier.
+  if (v.kind === "host") v = hostCarrier(v);
   // A bpchar element keys its value with the trailing spaces stripped (gin.md §4.2), and so does a
   // text query value against one: equal under either comparison, equal stripped.
   if (
@@ -40408,8 +40435,10 @@ function exclusionMethod(using: string | null): "btree" | "gist" {
 // (gist.md §7): && needs a range column (range_ops), = a fixed-width keyable scalar (the in-core
 // btree_gist).
 function gistExclusionOp(ty: Type, operator: string): ExclusionOp {
-  if (ty.kind === "host") {
-    // EXCLUDE with a host operator is a follow-on (host-types.md §4).
+  if (ty.kind === "host" && (ty.layout.gist || (operator !== "&&" && operator !== "="))) {
+    // EXCLUDE with a host operator (a type with its own GiST opclass) is a follow-on
+    // (host-types.md §4). Without one, = takes the scalar = opclass of the class and && is a
+    // non-range's 42704, as over the built-in type of the class (layout-classes.md §13.1).
     throw engineError(
       "feature_not_supported",
       `an exclusion constraint over ${ty.name} is not supported yet`,
@@ -45232,7 +45261,8 @@ export type RExpr =
   // (record_in per row, `to` = the composite's ColType) and composite → text (record_out per row,
   // `to` = null). The eval branches on the runtime value (text vs composite). A `ROW(…)::type` cast
   // needs no node — its fields are cast individually.
-  | { kind: "compositeCast"; to: ColType | null; operand: RExpr }
+  // `trap` is set ("none") only for host → text (resolve.ts castToText); every other one may trap.
+  | { kind: "compositeCast"; to: ColType | null; operand: RExpr; trap?: TrapClass }
   // A value assigned to a domain-typed target by a cast (spec/design/domain.md §4): `operand` is the
   // conversion to the domain's erased base, then the check `plan` runs on its value. `label` is the
   // domain's declared type text (`posint`, `posint[]`) for a domain cast — one operator_eval,
@@ -51104,7 +51134,8 @@ export function hypoArgCompatible(arg: ResolvedType, key: ResolvedType): boolean
     (arg.kind === "timestamp" && key.kind === "timestamp") ||
     (arg.kind === "timestamptz" && key.kind === "timestamptz") ||
     (arg.kind === "date" && key.kind === "date") ||
-    (arg.kind === "interval" && key.kind === "interval")
+    (arg.kind === "interval" && key.kind === "interval") ||
+    (arg.kind === "host" && key.kind === "host" && arg.t.name === key.t.name)
   );
 }
 
@@ -55510,12 +55541,9 @@ function renameSequenceInDefault(
   }
 }
 
-// userTypeTypmodErr is the error for a type modifier on a database or host type: 42601 for a host
-// type (host-types.md §2, PostgreSQL's message for a type that takes none), 0A000 otherwise.
-function userTypeTypmodErr(ut: Type, name: string): EngineError {
-  if (ut.kind === "host") {
-    return engineError("syntax_error", `type modifier is not allowed for type "${name}"`);
-  }
+// userTypeTypmodErr is the error for a type modifier on a database or host type: 0A000, as for a
+// built-in type that takes none (layout-classes.md §13.1).
+function userTypeTypmodErr(_ut: Type, name: string): EngineError {
   return engineError("feature_not_supported", "a type modifier is not supported for type " + name);
 }
 
