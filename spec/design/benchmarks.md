@@ -2567,6 +2567,13 @@ were bimodal in 7c too) were re-run three times alternating, pinned to one core:
 `host_function_value_batch` −2.5%). `boolean` is type-level only; the per-value changes are on the
 host path.
 
+### One bit per `bool` value (layout-classes.md §13.7, 7e)
+
+Three lanes read bit-stored `boolean` columns (format v72, region kind 7) from a 100k-row `scratch`
+table `bool_rows (id bigint PRIMARY KEY, a boolean, b boolean, c boolean, v bigint)`, `b` NULL every
+tenth row: `bool_filter_scan` (`count(*), sum(v) WHERE a AND NOT b`), `bool_group_by` (`GROUP BY a, b`,
+six groups) and `bool_point_lookup` (three booleans by primary key).
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)

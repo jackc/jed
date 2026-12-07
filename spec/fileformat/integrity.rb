@@ -1218,6 +1218,14 @@ INTEGRITY_TEXT_PK_TABLE = {
   rows: (1..60).map { |i| [format("key %03d", i), (i * 37) % 101] }
 }.freeze
 
+# The bit-region table (format v72): two bool columns over several 256-byte leaves, f mixed, g NULL
+# every fifth row.
+INTEGRITY_BOOL_TABLE = {
+  name: "b",
+  columns: [col("id", "i32", pk: true), col("f", "boolean"), col("g", "boolean")],
+  rows: (1..300).map { |i| [i, i.even?, (i % 5).zero? ? nil : (i % 3).zero?] }
+}.freeze
+
 INTEGRITY_FIXTURES = [
   { name: "clean", damage: nil },
   { name: "leaf_checksum", damage: :leaf_checksum },
@@ -1270,6 +1278,7 @@ INTEGRITY_FIXTURES = [
   { name: "text_pk_rekeyed", damage: :text_pk_rekeyed, table: INTEGRITY_TEXT_PK_TABLE },
   { name: "leaf_prefix_short", damage: :leaf_prefix_short, table: INTEGRITY_TEXT_PK_TABLE },
   { name: "leaf_region_kind_wrong", damage: :leaf_region_kind_wrong },
+  { name: "bool_region_plain", damage: :bool_region_plain, table: INTEGRITY_BOOL_TABLE },
   { name: "matview_clean", damage: nil, tables: INTEGRITY_MATVIEW_TABLES, views: INTEGRITY_MATVIEW_VIEWS },
   { name: "matview_index_entry_dropped", damage: :matview_index_entry_dropped,
     tables: INTEGRITY_MATVIEW_TABLES, views: INTEGRITY_MATVIEW_VIEWS }
@@ -1287,6 +1296,18 @@ def integrity_matview_damage(image, ps, roots, damage)
   pg = read_page(image, ps, index_leaves[1])
   keys, = parse_pax_leaf(pg[:payload], pg[:item_count], [])
   integrity_write_index_leaf(image, ps, index_leaves[1], keys.dup.tap { |k| k.delete_at(1) })
+  image
+end
+
+# The bit-region fixture's damage: b's last leaf (with room) writes its f column as the plain kind 0
+# region, although kind 7 is smaller. The rows read as before, so only leaf_not_canonical reports it.
+def integrity_bool_damage(image, ps, roots, damage)
+  raise "unknown bool integrity damage #{damage}" unless damage == :bool_region_plain
+
+  leaves = integrity_leaves(image, ps, roots["b"])
+  raise "the bool table needs several leaves" unless leaves.size >= 2
+
+  rewrite_leaf(image, ps, leaves.last, leaf_table_cols(INTEGRITY_BOOL_TABLE), forge: { plain: [1] })
   image
 end
 
@@ -1332,6 +1353,7 @@ def integrity_fixture_image(fx)
   return integrity_u_damage(image, ps, roots, fx[:damage]) if roots.key?("u")
   return integrity_constraint_damage(image, ps, roots, fx[:damage]) if roots.key?("p")
   return integrity_text_pk_damage(image, ps, roots, fx[:damage]) if roots.key?("s")
+  return integrity_bool_damage(image, ps, roots, fx[:damage]) if roots.key?("b")
 
   table_cols = leaf_table_cols(fx[:table] || INTEGRITY_TABLE)
   table_leaves = integrity_leaves(image, ps, roots["t"])

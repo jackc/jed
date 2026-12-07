@@ -1010,11 +1010,14 @@ func patchLeaf(n *pnode, colTypes []colType, keyLen int, seal sealer, src *chain
 
 // encodeRegion is one column region of n values: vb[i] is value i's slot (fixed-width; zeros for
 // NULL) or tagged span (variable-width; empty for NULL). It is the one place a region's form and
-// bytes are decided — plain, base plus offsets, dictionary or packed array — for the full encoder
+// bytes are decided — plain, bits, base plus offsets, dictionary or packed array — for the full encoder
 // (encodeLeafPAXMemo, which alone may then prefer a symbol-table region) and the patch encoder alike.
 func encodeRegion(ty colType, n int, vb [][]byte, nulls []bool) []byte {
 	const dw = 2
 	appendDir := func(b []byte, v int) []byte { return append(b, byte(v>>8), byte(v)) }
+	if bitEligible(ty) && bitsSaving(n) > 0 {
+		return encodeBits(n, vb, nulls) // a bool column as bits (leaf_bits.go, format v72)
+	}
 	if w, fixed := fixedValueWidth(ty); fixed {
 		out := make([]byte, 1, 1+(n+7)/8+n*w)
 		useFOR, base, bw := false, uint64(0), 0

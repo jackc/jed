@@ -28,7 +28,10 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 71 # v71: a host type descriptor may name class 1 (bool): its values are a boolean's for every
+VERSION = 72 # v72: a stored column of class bool (boolean, a bool-class host type) of two or more records is
+# region kind 7 — the null bitmap, then a value bitmap of ceil(N/8) bytes, MSB-first, set = true, a NULL's
+# bit and the padding bits zero — saving N − ceil(N/8) (format.md "Leaf node"; layout-classes.md §13.7 7e).
+# v71: a host type descriptor may name class 1 (bool): its values are a boolean's for every
 # byte rule — the one-byte body, the fixed leaf slot, the unframed one-byte key (a primary-key member
 # elided), the scalar `=` GiST bound; flags bit 6 on it is invalid (../design/host-types.md §2.1, §8).
 # v70: a host type descriptor's flags take bit 5 when that use of the type (a column, composite
@@ -1856,6 +1859,33 @@ HOST_BOOL_TABLE = {
              rows: [[1, true, nil], [2, true, nil]] }]
 }.freeze
 
+# One bit per bool value (v72, format.md "Leaf node" kind 7, ../design/layout-classes.md §13.7 7e): 300
+# rows over several 256-byte leaves, so the bit regions' saving moves the split points. a is mixed; b is
+# true through id 150 (NULL every ninth) and false after it, so leaves come all true and all false;
+# f, the layouts extension's flag (a bool-class host type, which erases to boolean), is NULL every
+# fourth and true on odd ids. The elided id key is no region. The cores build this via
+#   CREATE TABLE t (id i32 PRIMARY KEY, a boolean, b boolean, f flag)
+#   INSERT INTO t SELECT g, g % 3 = 0, CASE WHEN g <= 150 AND g % 9 = 0 THEN NULL ELSE g <= 150 END,
+#     CASE WHEN g % 4 = 0 THEN NULL ELSE g % 2 = 1 END FROM generate_series(1, 300) AS s(g)
+# (BOOL_BITS_SQL in each core's golden test).
+BOOL_BITS_TABLE = {
+  name: "t",
+  columns: [col("id", "i32", pk: true), col("a", "boolean"), col("b", "boolean"), col("f", "flag")],
+  rows: (1..300).map do |g|
+    [g, (g % 3).zero?, g <= 150 && (g % 9).zero? ? nil : g <= 150, (g % 4).zero? ? nil : g.odd?]
+  end
+}.freeze
+
+# The malformed bit-region source (v72): 300 rows of a bool column over several 256-byte leaves under
+# an interior root, v NULL every tenth row and true on odd ids. The forge sets, in the second leaf, the
+# first padding bit of the value bitmap, and in the third, the value bit of its first NULL row,
+# resealing each page; reading either leaf is XX001 while the first still serves.
+MALFORMED_BOOL_BITS_TABLE = {
+  name: "t",
+  columns: [col("id", "i32", pk: true), col("v", "boolean")],
+  rows: (1..300).map { |i| [i, (i % 10).zero? ? nil : i.odd?] }
+}.freeze
+
 # The malformed-time source (v66): row 2's v is 12:34:56, which the forge overwrites with
 # 24:00:00.000001 — one microsecond past the largest time.
 MALFORMED_TIME_TABLE = {
@@ -3039,6 +3069,8 @@ MALFORMED_FIXTURES = [
     malformed: :decimal_group, reject: true },
   { file: "malformed_time_value.jed", page_size: 256, tables: [MALFORMED_TIME_TABLE],
     malformed: :time_value, reject: true },
+  { file: "malformed_bool_bits.jed", page_size: 256, tables: [MALFORMED_BOOL_BITS_TABLE],
+    malformed: :bool_bits, reject: true },
   { file: "malformed_overflow_cycle.jed", page_size: 256, tables: [OVERFLOW_TABLE],
     malformed: :overflow_cycle, reject: true },
   # The catalog claims 25 rows over a 20-row tree: invisible until a write's count disagrees with it.
@@ -3233,6 +3265,7 @@ FIXTURES = ([
     tables: HOST_INET_TABLE[:tables] },
   { file: "host_layouts_table.jed", page_size: 1024, types: HOST_LAYOUTS_TABLE[:types],
     tables: HOST_LAYOUTS_TABLE[:tables] },
+  { file: "bool_bits_table.jed", page_size: 256, tables: [BOOL_BITS_TABLE] },
   { file: "host_bool_table.jed", page_size: 1024, types: HOST_BOOL_TABLE[:types],
     tables: HOST_BOOL_TABLE[:tables] },
   { file: "decimal_wide_table.jed", page_size: 1024, types: DECIMAL_WIDE_TABLE[:types],
@@ -5238,6 +5271,7 @@ REGION_OFFSETS = 1
 REGION_OFFSETS_EXC = 6 # base plus offsets with up to 16 values stored whole (format v54)
 REGION_DICT = 2
 REGION_PACKED = 4
+REGION_BITS = 7 # a bool column, one bit per value (format v72)
 
 # A table's columns as its leaves see them: copies, with `key_at` (the column's byte offset in the
 # key) on every ELIDED column — the leading run of key-derivable members of the primary key, in key
@@ -5280,6 +5314,9 @@ def string_col?(c) = STRING_TYPES.include?(c[:type])
 def offset_col?(c) = !c[:key_at] && (OFFSET_TYPES.include?(c[:type]) || [2, 4, 8].include?(fixed_decimal_width(c)) ||
                                       (c[:forge_offsets] && fixed_decimal_width(c) == 16))
 def packed_width(c) = c[:type].is_a?(String) ? PACKED_ARRAY_WIDTH[c[:type]] : nil
+# A stored column of class bool (a host type of the class reads as `boolean`, erase_host_member; a domain
+# over boolean as its base): its region is kind 7 from two records on (format.md "Leaf node").
+def bits_col?(c) = !c[:key_at] && c[:type] == "boolean"
 
 def be_uint(bytes) = bytes.each_byte.inject(0) { |a, b| (a << 8) | b }
 def be_bytes(v, w) = (0...w).map { |i| (v >> (8 * (w - 1 - i))) & 0xFF }.pack("C*")
@@ -5426,7 +5463,7 @@ def packed_plan(n, w, spans)
 end
 
 # One stored column region's bytes: the kind byte, then the kind's body. `vals[i]` is record i's
-# slot (fixed-width) or leaf span (variable), nil for NULL. A region takes kind 1, 2 or 4 exactly
+# slot (fixed-width) or leaf span (variable), nil for NULL. A region takes kind 1, 2, 4, 6 or 7 exactly
 # when that kind applies to the column and its saving is positive.
 def encode_leaf_region(c, n, vals, force: nil)
   plain = force == :plain
@@ -5435,6 +5472,14 @@ def encode_leaf_region(c, n, vals, force: nil)
     vals.each_with_index { |v, i| bitmap[i / 8] |= (0x80 >> (i % 8)) if v.nil? }
     bitmap = bitmap.pack("C*")
     plain_bytes = [REGION_PLAIN].pack("C") + bitmap + vals.map { |v| v || ("\x00".b * w) }.join.b
+    # Kind 7: the null bitmap, then a value bitmap (MSB-first, set = true; a NULL's bit and the padding
+    # zero). saving = N − ceil(N/8), so every bool region of two or more records takes it.
+    if bits_col?(c) && !plain && (saving = n - (n + 7) / 8).positive?
+      bits = Array.new((n + 7) / 8, 0)
+      vals.each_with_index { |v, i| bits[i / 8] |= (0x80 >> (i % 8)) if v && v.getbyte(0) != 0 }
+      return [[REGION_BITS].pack("C") + bitmap + bits.pack("C*"), saving]
+    end
+
     saving, base, bw, exc = offset_col?(c) && !plain ? offsets_plan(n, w, vals) : [0]
     if force == :offsets # forged: kind 1 whatever its saving
       present = vals.compact.map { |v| be_uint(v) }
@@ -6607,6 +6652,47 @@ def malformed_fixture_image(fx)
 
     image[leaf * ps + at + 6, 2] = u16(0xFFFF)
     refresh_body_crc(image, ps, leaf)
+  when :bool_bits
+    # t's leaves are fixed-key leaves: flags, the key length, the prefix, the key blob, then the column
+    # directory, whose second entry is v's region (the elided id's is empty): kind 7, the null bitmap,
+    # the value bitmap. The second leaf sets its first padding bit, the third its first NULL's value bit.
+    root = read_page(image, ps, roots["t"])
+    raise "t's root must be an interior node" unless root[:type] == PAGE_INTERIOR
+
+    leaves = (0..root[:item_count]).map { |i| root[:payload].byteslice(i * 4, 4).unpack1("N") }
+    raise "t needs at least three leaves" unless leaves.size >= 3
+
+    [[leaves[1], :padding], [leaves[2], :null]].each do |leaf, damage|
+      pg = read_page(image, ps, leaf)
+      n = pg[:item_count]
+      base = leaf * ps + PAGE_HEADER
+      flags = image.getbyte(base)
+      raise "t's leaves have a fixed key" unless (flags & LEAF_FIXED_KEY) != 0
+
+      key_len = image.byteslice(base + 1, 2).unpack1("n")
+      pos = 3
+      prefix = 0
+      if (flags & LEAF_KEY_PREFIX) != 0
+        prefix = image.byteslice(base + pos, 2).unpack1("n")
+        pos += 2 + prefix
+      end
+      pos += n * (key_len - prefix)
+      start = image.byteslice(base + pos + 2, 2).unpack1("n")
+      raise "the v region is not kind 7" unless image.getbyte(base + start) == REGION_BITS
+
+      nb = (n + 7) / 8
+      bit = if damage == :padding
+              raise "the second leaf has no padding bit" if (n % 8).zero?
+
+              n
+            else
+              (0...n).find { |i| (image.getbyte(base + start + 1 + i / 8) & (0x80 >> (i % 8))) != 0 } or
+                raise "the third leaf has no NULL"
+            end
+      at = base + start + 1 + nb + bit / 8
+      image.setbyte(at, image.getbyte(at) | (0x80 >> (bit % 8)))
+      refresh_body_crc(image, ps, leaf)
+    end
   when :time_value
     # Row 2's v (12:34:56) is now 24:00:00.000001, a valid int body but no time (v66).
     leaf = roots["t"]
@@ -8215,6 +8301,19 @@ def parse_pax_leaf(payload, n, cols)
         raise "fixed region extent mismatch" unless rest.bytesize == n * w
 
         { width: w, bitmap: bitmap, body: rest }
+      when REGION_BITS
+        raise "bit region on a column it does not apply to" unless bits_col?(c)
+        raise "bit region extent mismatch" unless rest.bytesize == bm
+
+        body = (0...n).map do |i|
+          bit = (rest.getbyte(i / 8) >> (7 - i % 8)) & 1
+          raise "bit region sets a NULL's value bit" if bit == 1 && null.call(i)
+
+          [bit].pack("C")
+        end.join.b
+        raise "bit region sets a padding bit" if (n % 8).positive? && (rest.getbyte(bm - 1) & (0xFF >> (n % 8))) != 0
+
+        { width: w, bitmap: bitmap, body: body }
       when REGION_OFFSETS
         raise "base-plus-offsets region on a column it does not apply to" unless offset_col?(c)
         raise "base-plus-offsets region extent mismatch" if rest.bytesize < w + 1

@@ -5222,3 +5222,56 @@ setup_sql = [
   "CREATE TABLE bytea_keys (k bytea PRIMARY KEY, v bigint, b bytea, grp bytea)",
   "INSERT INTO bytea_keys SELECT decode(md5(g::text), 'hex'), g * 3, decode(md5((g * 7919 % 100000)::text || 'b'), 'hex'), ('grp' || (g % 1000)::text)::bytea FROM generate_series(0, 99999) AS g"
 ]
+
+# One bit per bool value (spec/design/layout-classes.md §13.7 7e, format v72 region kind 7): a
+# 100k-row scratch table of three boolean columns (one with NULLs) beside a bigint; the lanes read the
+# bits through a filter scan, a two-column GROUP BY and a primary-key point lookup.
+
+[[bench]]
+name = "bool_filter_scan"
+description = "count(*) WHERE a AND NOT b over a 100k-row table of bit-stored boolean columns"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), sum(v) FROM bool_rows WHERE a AND NOT b"
+warmup = 4
+iterations = 39
+seed = 4826
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS bool_rows",
+  "CREATE TABLE bool_rows (id bigint PRIMARY KEY, a boolean, b boolean, c boolean, v bigint)",
+  "INSERT INTO bool_rows SELECT g, g % 3 = 0, CASE WHEN g % 10 = 0 THEN NULL ELSE g % 7 < 3 END, g / 50 % 2 = 0, g * 3 FROM generate_series(0, 99999) AS g"
+]
+[[bench]]
+name = "bool_group_by"
+description = "GROUP BY two boolean columns (one with NULLs) over 100k rows: six groups"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a, b, count(*) FROM bool_rows GROUP BY a, b ORDER BY a, b"
+warmup = 4
+iterations = 39
+seed = 4827
+expect_rows_per_iter = 6
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS bool_rows",
+  "CREATE TABLE bool_rows (id bigint PRIMARY KEY, a boolean, b boolean, c boolean, v bigint)",
+  "INSERT INTO bool_rows SELECT g, g % 3 = 0, CASE WHEN g % 10 = 0 THEN NULL ELSE g % 7 < 3 END, g / 50 % 2 = 0, g * 3 FROM generate_series(0, 99999) AS g"
+]
+[[bench]]
+name = "bool_point_lookup"
+description = "id = const point lookup returning three bit-stored booleans from a 100k-row table"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT a, b, c FROM bool_rows WHERE id = 54321"
+warmup = 100
+iterations = 2000
+seed = 4828
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS bool_rows",
+  "CREATE TABLE bool_rows (id bigint PRIMARY KEY, a boolean, b boolean, c boolean, v bigint)",
+  "INSERT INTO bool_rows SELECT g, g % 3 = 0, CASE WHEN g % 10 = 0 THEN NULL ELSE g % 7 < 3 END, g / 50 % 2 = 0, g * 3 FROM generate_series(0, 99999) AS g"
+]

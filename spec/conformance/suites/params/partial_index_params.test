@@ -84,12 +84,12 @@ EXPLAIN SELECT id FROM pp WHERE amt > $1 AND n = 7
 Filter
 conjuncts=2
 2
-9606
+9605
 1
 Scan pp
 Full scan; touched=3
 2400
-2404
+2403
 
 query ITTII nosort
 EXPLAIN SELECT id FROM pp WHERE amt > -5 AND n = 7
@@ -98,15 +98,15 @@ EXPLAIN SELECT id FROM pp WHERE amt > -5 AND n = 7
 Filter
 conjuncts=2
 2
-9606
+9605
 1
 Scan pp
 Full scan; touched=3
 2400
-2404
+2403
 
 # params: -5
-# cost: 7565
+# cost: 7564
 query I rowsort
 SELECT id FROM pp WHERE amt > $1 AND n = 7
 ----
@@ -120,7 +120,7 @@ SELECT id FROM pp WHERE amt > $1 AND n = 7
 7
 81
 
-# cost: 7565
+# cost: 7564
 query I rowsort
 SELECT id FROM pp WHERE amt > -5 AND n = 7
 ----
@@ -184,12 +184,12 @@ EXPLAIN SELECT id FROM pp WHERE amt = ANY($1) AND n = 7
 Filter
 conjuncts=2
 1
-14405
+14404
 1
 Scan pp
 Full scan; touched=3
 2400
-2404
+2403
 
 query ITTII nosort
 EXPLAIN SELECT id FROM pp WHERE amt = ANY(ARRAY[-1, 4]) AND n = 7
@@ -198,20 +198,20 @@ EXPLAIN SELECT id FROM pp WHERE amt = ANY(ARRAY[-1, 4]) AND n = 7
 Filter
 conjuncts=2
 1
-14405
+14404
 1
 Scan pp
 Full scan; touched=3
 2400
-2404
+2403
 
 # params: ARRAY[-1, 4]
-# cost: 7237
+# cost: 7236
 query I rowsort
 SELECT id FROM pp WHERE amt = ANY($1) AND n = 7
 ----
 
-# cost: 7237
+# cost: 7236
 query I rowsort
 SELECT id FROM pp WHERE amt = ANY(ARRAY[-1, 4]) AND n = 7
 ----
@@ -371,12 +371,12 @@ EXPLAIN SELECT id FROM pp WHERE deleted = $1 AND n = 7
 Filter
 conjuncts=2
 1
-9605
+9604
 1
 Scan pp
 Full scan; touched=3
 2400
-2404
+2403
 
 query ITTII nosort
 EXPLAIN SELECT id FROM pp WHERE deleted = true AND n = 7
@@ -385,22 +385,22 @@ EXPLAIN SELECT id FROM pp WHERE deleted = true AND n = 7
 Filter
 conjuncts=2
 1
-9605
+9604
 1
 Scan pp
 Full scan; touched=3
 2400
-2404
+2403
 
 # params: true
-# cost: 7286
+# cost: 7285
 query I rowsort
 SELECT id FROM pp WHERE deleted = $1 AND n = 7
 ----
 155
 340
 
-# cost: 7286
+# cost: 7285
 query I rowsort
 SELECT id FROM pp WHERE deleted = true AND n = 7
 ----

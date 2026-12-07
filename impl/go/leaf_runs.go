@@ -2,7 +2,7 @@ package jed
 
 // PROTOTYPE (spec/design/leaf-write-cost.md §4, option d): a base-plus-offsets column split into
 // runs, each with its own base and offset width. With JED_LEAF_RUNS=search or rank, a fixed column
-// eligible for base plus offsets may also take region kind 7:
+// eligible for base plus offsets may also take region kind 9 (kind 7 is the bit region of format v72, leaf_bits.go):
 //
 //	null bitmap | run count R (u16) | [rank: run-start bitmap ⌈N/8⌉, then ⌈N/64⌉ u16 counts]
 //	| R × (start row u16, data offset u16, base w, width u8) | the runs' offsets, in row order
@@ -19,7 +19,7 @@ package jed
 //
 //	F + Σ_runs (w + 5 + len·width)        F = 2, plus ⌈N/8⌉ + 2⌈N/64⌉ with the rank index
 //
-// and the region takes kind 7 only when that is smaller than every other kind's. Off by default.
+// and the region takes kind 9 only when that is smaller than every other kind's. Off by default.
 
 import (
 	"math/bits"
@@ -27,7 +27,7 @@ import (
 	"sync/atomic"
 )
 
-// runsWritten counts kind 7 regions written (tests).
+// runsWritten counts kind 9 regions written (tests).
 var runsWritten atomic.Int64
 
 const (
@@ -47,9 +47,9 @@ var leafRuns = func() int {
 }()
 
 // regionRuns is the region kind byte of a base-plus-offsets region in runs.
-const regionRuns byte = 7
+const regionRuns byte = 9
 
-// runsFixed is F, the bytes a kind 7 region of n rows spends before its run headers.
+// runsFixed is F, the bytes a kind 9 region of n rows spends before its run headers.
 func runsFixed(n int) int {
 	f := 2
 	if leafRuns == leafRunsRank {
@@ -186,13 +186,13 @@ func (a *runsAcc) push(v uint64, present bool) {
 	a.choiceB = append(a.choiceB, uint8(bestB))
 }
 
-// size is the kind 7 region's bytes after the kind byte and the null bitmap.
+// size is the kind 9 region's bytes after the kind byte and the null bitmap.
 func (a *runsAcc) size() int {
 	n := len(a.vals)
 	return runsFixed(n) + a.dp[n]
 }
 
-// saving is the bytes kind 7 saves over the plain region (0 when it does not, or is off).
+// saving is the bytes kind 9 saves over the plain region (0 when it does not, or is off).
 func (a *runsAcc) saving() int {
 	if a == nil || leafRuns == leafRunsOff {
 		return 0
@@ -233,7 +233,7 @@ func newRunsRange(w int) forRange {
 	return r
 }
 
-// encodeRuns writes a kind 7 region of n values (encodeRegion's vb and nulls) from their runs.
+// encodeRuns writes a kind 9 region of n values (encodeRegion's vb and nulls) from their runs.
 func encodeRuns(w, n int, vb [][]byte, nulls []bool, a *runsAcc) []byte {
 	runsWritten.Add(1)
 	starts, widths := a.runs()
@@ -296,7 +296,7 @@ func encodeRuns(w, n int, vb [][]byte, nulls []bool, a *runsAcc) []byte {
 	return out
 }
 
-// runsRegion is a kind 7 region's parts, as a reader that reads values in place uses them.
+// runsRegion is a kind 9 region's parts, as a reader that reads values in place uses them.
 type runsRegion struct {
 	n, w, r  int
 	bitmap   []byte
@@ -307,7 +307,7 @@ type runsRegion struct {
 	rankMode bool
 }
 
-// parseRunsRegion validates a kind 7 region (payload[p:end] follows the kind byte).
+// parseRunsRegion validates a kind 9 region (payload[p:end] follows the kind byte).
 func parseRunsRegion(payload []byte, p, end, n, w int) (runsRegion, error) {
 	bad := newError(DataCorrupted, "PAX leaf region in runs is malformed")
 	rr := runsRegion{n: n, w: w, rankMode: leafRuns == leafRunsRank}
@@ -397,7 +397,7 @@ func (rr *runsRegion) value(i int) (v uint64, null bool) {
 	return base + beUintN(rr.data[at:], b), false
 }
 
-// parseRuns rebuilds a kind 7 region's dense slots, as the reader does for kind 1.
+// parseRuns rebuilds a kind 9 region's dense slots, as the reader does for kind 1.
 func parseRuns(payload []byte, p, end, n, w int) (paxRegion, error) {
 	rr, err := parseRunsRegion(payload, p, end, n, w)
 	if err != nil {

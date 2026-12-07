@@ -928,10 +928,11 @@ same kind of change as 7b, and every rule of 7b applies with these particulars:
 
 **7e. One bit per `bool` value: the bit region** (decided 2026-12-07, §14 item 9; format v72).
 
-1. **Region kind 7** for a column of class `bool` (`boolean` and every `bool`-class host type): the
-   null bitmap of kind 0, then a **value bitmap** of `ceil(N/8)` bytes, **MSB-first** as the null
-   bitmap is (record `i`'s bit is `0x80 >> (i mod 8)` of byte `i / 8`; a set bit is `true`); a
-   NULL's value bit is zero, and the padding bits of the last byte are zero. Any other bit pattern
+1. **Region kind 7** for a column of class `bool` (`boolean`, every `bool`-class host type, and a
+   domain over either; never an array): the null bitmap of kind 0, then a **value bitmap** of
+   `ceil(N/8)` bytes, **MSB-first** as the null bitmap is (record `i`'s bit is `0x80 >> (i mod 8)`
+   of byte `i / 8`; a set bit is `true`); a NULL's value bit is zero, and the padding bits of the
+   last byte are zero. Any other bit pattern
    is `XX001`.
 2. **When it is taken.** Kind 0 for a `bool` column is `ceil(N/8) + N` bytes after the kind byte;
    kind 7 is `2·ceil(N/8)`. As for every kind, a region takes kind 7 exactly when it is smaller:
@@ -981,8 +982,8 @@ Taken with the approval of 2026-12-06. Items 2 and 4 are still open.
    dispatch and inlining for built-in type methods does not arise when the inlined arms are over
    classes.
 
-Items 9–14 were decided on 2026-12-07, while step 7a landed. None is built yet; §13 says when each
-lands.
+Items 9–14 were decided on 2026-12-07, while step 7a landed. Item 9 is being built (step 7e,
+format v72); §13 says when each of the others lands.
 
 9. **One bit per `bool` value — decided.** Not a new class: a class fixes a type's logical body,
    key image and lane, and how a column of bodies is packed in a leaf is already a choice of region

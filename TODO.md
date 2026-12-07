@@ -629,7 +629,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       Follow-on: a `bool`-class host value in `WHERE`/`CHECK`/… is `42804` even with a registered
       assignment or implicit cast to `boolean` (PostgreSQL's `coerce_to_boolean` takes one); a host
       GiST opclass on an integer or `bool` class is `0A000`.
-    - [ ] 7e one bit per `bool` value: region kind 7 (§14 item 9; format v72).
+    - [ ] 7e one bit per `bool` value: region kind 7 (§14 item 9; format v72). Go built (spec,
+      goldens, corpus `storage/bool_bits.test` and `malformed_bool_bits.test`, sim `bool` knob,
+      `bool_*` bench lanes); the Rust and TypeScript ports follow before it merges.
     - [ ] floats; `text`/`varchar`/`bpchar`; `decimal` (with the class chosen by typmod, §14 item 11)
       and `interval`; `json` and `jsonb`.
   - [ ] Step 8 — names are type identity: a per-file type directory replaces the stable scalar

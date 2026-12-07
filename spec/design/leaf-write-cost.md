@@ -453,7 +453,7 @@ widens a second value in about every leaf. Live pages:
 
 Proposed by the maintainer after §4: let a base-plus-offsets column change its base and offset width
 partway through the leaf, so an outlier, or a column that drifts with the key, costs only the rows
-near it. Prototyped as region kind 7 (`JED_LEAF_RUNS`, `impl/go/leaf_runs.go`):
+near it. Prototyped as region kind 9 (`JED_LEAF_RUNS`; kind 7 until format v72 took it for the bool bit region, `impl/go/leaf_runs.go`):
 
 ```
 null bitmap | run count R (u16) | [rank index] | R × (start row u16, data offset u16, base w, width u8) | offsets
@@ -716,7 +716,7 @@ opt-out `tail`); the corpus, goldens and `mise run test` pass with them off.
 | `JED_LEAF_SLACK=d` | `leaf_slack.go` | yes (split points) | slack C/d on right-edge splits |
 | ~~`JED_LEAF_FORX=on`~~ | `leaf_forx.go` | — | one exception per base-plus-offsets region: format v54 since 2026-11-14 (§8), no longer a switch |
 | `JED_LEAF_EVEN=off` | `leaf_even.go` | yes (split points) | no evening, to measure its cost |
-| `JED_LEAF_RUNS=search\|rank` | `leaf_runs.go` | yes (region kind 7) | base-plus-offsets in runs, with a lookup index |
+| `JED_LEAF_RUNS=search\|rank` | `leaf_runs.go` | yes (region kind 9) | base-plus-offsets in runs, with a lookup index |
 | `JED_LEAF_BLOCKS=B` | `leaf_blocks.go` | yes (region kind 8) | base-plus-offsets in fixed blocks of `B` rows |
 | `JED_LEAF_BLOCKS_EXC=on` | `leaf_blocks.go` | yes | one exception on top of the blocks |
 

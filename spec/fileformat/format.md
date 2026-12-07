@@ -17,12 +17,27 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 71)
+## Version scope (`format_version` 72)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **72** — **one bit per `bool` value** ([../design/layout-classes.md](../design/layout-classes.md)
+§13.7 7e). A leaf column of layout class `bool` — `boolean`, a `bool`-class host type, a domain over
+either — that is not an elided key column takes the new **region kind `7`** (*Leaf node*) whenever it
+holds two or more records: the kind byte, the null bitmap, then a value bitmap of `ceil(N/8)` bytes,
+one bit per record, in place of the `N`-byte slot array. Kind 7 on any other column is `XX001`, as is
+a set value bit under a NULL or in the padding. A leaf's size gains the saving `N − ceil(N/8)` per
+such column, so split points move: the bytes of a file with a `bool`-class column in a leaf of two or
+more records change. The goldens whose leaves moved are `bool_table`, `bool_pk_table`,
+`host_bool_table`, `compact_leaf_table` (its `u` table's `flag` column; split points moved),
+`gist_followon_table` and `malformed_wrong_tree_leaf`; the new `bool_bits_table` (a multi-leaf table
+of `boolean` and `bool`-class host columns, with NULLs) and `malformed_bool_bits` pin the shape, and
+the integrity fixture `bool_region_plain` a plain region where kind 7 is canonical. Every other file
+is byte-identical to v71 apart from the version byte and the meta CRC. Kinds 3 and 5 stay reserved.
+Readers accept only the exact current version.
 
 `format_version` **71** — **the `bool` class for host types**
 ([../design/layout-classes.md](../design/layout-classes.md) §13.7 7d;
@@ -1904,7 +1919,7 @@ type code below stands for a type of one class: `i16` `int16`; `i32` and `date` 
 `float64`; `uuid` `bytes(16)`; `interval` `interval`; `decimal` `decimal`; `text`, `bpchar`,
 `bytea` and `json` `varbytes`; `jsonb` `jsonb`; and a host type (code 25) the class its
 descriptor records (`varbytes`, `bool`, `int16`, `int32`, `int64` or `bytes(n)`). Every byte rule that this
-document states for a set of types — the leaf region shapes, kinds 1, 2 and 6, an elided
+document states for a set of types — the leaf region shapes, kinds 1, 2, 4, 6 and 7, an elided
 primary-key column, `fixed_key` — is a rule over the classes, restated by type for reading; no
 byte depends on which type of a class a column has.
 
@@ -2066,12 +2081,27 @@ larger saving, kind `1` on a tie.
   ```
   saving = (2·N + 3·e + 11·a + M·w) − (N + w + 1 + ceil(M·b / 8))     when positive, else 0
   ```
+- **Kind 7, bits** (**new in v72**) — a stored column of layout class `bool`
+  ([../design/layout-classes.md](../design/layout-classes.md) §3): `boolean`, a `bool`-class host
+  type, or a domain over either (never an elided key column, never an array). After the null bitmap
+  (as kind 0's: `ceil(N/8)` bytes, MSB-first, a set bit = NULL) comes a **value bitmap** of
+  `ceil(N/8)` bytes in the same bit order: record `i`'s bit is `0x80 >> (i mod 8)` of byte `i / 8`,
+  set = `true` (the value body `0x01`), clear = `false` (`0x00`). A NULL's value bit is `0`, and so is
+  every padding bit past record `N − 1` of both bitmaps' last byte; any other pattern, or a region whose
+  extent is not `1 + 2·ceil(N/8)`, is `XX001`.
+
+  ```
+  saving = N − ceil(N/8)        when positive (every N ≥ 2), else 0
+  ```
+
+  The saving depends on `N` alone, so a writer takes kind 7 for every such column of a leaf of two or
+  more records without looking at its values.
 
 A leaf's payload size is `Σ record_size + leafOverhead(N, cols) − saving(leaf)` (*Fan-out* below).
 A single-column scan reads one contiguous run (`colStart[c] … colStart[c+1]`). To parse: read `N`
 from the header and the table's column classes and primary key from the catalog, then the flags
 and directories in order. A reader may retain the raw directory byte ranges and read individual
-entries on demand, and may rebuild a kind 1 or kind 4 region, an elided column, or the full keys
+entries on demand, and may rebuild a kind 1, 4 or 7 region, an elided column, or the full keys
 lazily, but it must still scan and validate every end offset for ascending order and bounds, every
 dictionary code for range, and every region's extent against its kind during the page parse/fault;
 zero-copy retention does not defer corruption detection. The **choices** above are part of the byte
@@ -2136,7 +2166,7 @@ for the two node kinds; [../design/bplus-reshape.md §4.2](../design/bplus-resha
 payload(leaf) = Σ record_size + leafOverhead(N, cols) − saving(leaf)
 saving(leaf)  = prefix saving + Σ_columns region saving
 prefix saving = N·p − p − 2          when the key prefix is stored (*Leaf node*), else 0
-region saving = the kind 1, 2 or 4 saving of *Leaf node* for a column of that kind's types, else 0
+region saving = the kind 1, 2, 4, 6 or 7 saving of *Leaf node* for a column of that kind's types, else 0
 ```
 
 `saving(leaf)` is a function of the leaf's keys and rows alone, and is never negative. Every rule
@@ -2828,8 +2858,9 @@ the interior-node format and the split contract.
 | `temporal_typmod_table.jed` | the v43 temporal typmod slot: `timestamp(3)` / `timestamptz(0)` / `interval day to second(2)` columns (table `t`), `interval year` / `interval(4)` columns (table `u`), and a composite type with `timestamp(1)` / `interval minute` fields used by a column (table `v`); stored values already rounded/cut, beside an all-NULL row |
 | `array_typmod_table.jed` | **v59** array element typmods: table `t` with `decimal(5,2)[]` (a multidimensional value and a NULL element), `varchar(3)[]`, `timestamp(2)[]`, `timestamptz(0)[]`, `interval day to second(1)[]` and unconstrained `decimal[]` / `text[]` columns — each element descriptor followed by its typmod bytes, the unconstrained ones by their "none" values; a composite type `c` whose `xs decimal(4,1)[]` field carries the typmod in its field element descriptor, used by table `u`; a domain `dn` over `decimal(3,1)` used as a `dn[]` column (no typmod stored on the column) and a domain `da` over `varchar(2)[]` (the typmod in the domain's base descriptor), used by table `w`; stored values already coerced, beside an all-NULL row |
 | `varchar_table.jed` | a `varchar(n)` column — the v22 text-column `u32 varchar_max_len` typmod slot (a bounded `varchar(5)` beside an unbounded `text` column, in one catalog); stored values are within-limit text |
-| `bool_table.jed` | a boolean column — the `bool-byte` value branch (single leaf) |
+| `bool_table.jed` | a boolean column — the `bool-byte` value branch (single leaf; its region is kind 7 since v72) |
 | `bool_pk_table.jed` | a **boolean PRIMARY KEY** (the second non-integer stored key — the `bool-byte` key, `00`/`01`, no presence tag) + a nullable boolean column; rows in key order (false then true) |
+| `bool_bits_table.jed` | **v72** region kind 7 (bits) over several leaves under an interior root: 300 rows of `t (id i32 PRIMARY KEY, a boolean, b boolean, f flag)` — `flag` a `bool`-class host type — with NULLs in `b` (every ninth of the first 150 rows) and `f` (every fourth); the leaf split points reflect the `N − ceil(N/8)` saving per column |
 | `decimal_table.jed` | an unconstrained `decimal` column — the variable-width decimal branch — beside a `numeric(10,2)` column, whose values are 8-byte fixed-width slots (v51); positive/negative/zero/multi-group/NULL |
 | `statistics_decimal_table.jed` | **statistics over a fixed-width `numeric(p,s)` column** (v51) — a `numeric(6,2)` column analyzed: its leaf values are 4-byte slots, while its MCV values in the statistics entries use the self-describing decimal codec |
 | `decimal_fixed_table.jed` | **fixed-width stored `numeric(p,s)`** (v51) — a `numeric(4,2)` (2-byte slot), `numeric(9,0)` (4-byte), `numeric(18,6)` (8-byte) and — since v61 — `numeric(19,2)` (16-byte) column; each column's largest and smallest value, zero, a NULL (bitmap bit + zero-filled slot), and enough rows for a two-leaf tree |

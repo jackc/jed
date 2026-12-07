@@ -706,7 +706,7 @@ whose acceptance is a follow-on — is `42704` *operator class "x" does not exis
 it. (PostgreSQL's `inet` has no *default* GiST opclass, so a PostgreSQL index needs the name; jed
 accepts it with or without.)
 
-## 8. Format (`format_version` 71)
+## 8. Format (`format_version` 72)
 
 The *Stable type codes* have **`25` = host type**, legal wherever a type is persisted: a column, a
 composite field, an array element descriptor, and a domain's base. After the code (in a column, in
@@ -737,13 +737,14 @@ value codec, the leaf regions, large values, the key encoding (and whether a pri
 elided from the leaf), the GIN element terms and the statistics. A `varbytes` host type is a
 `bytea` (type code 7); `int16`, `int32` and `int64` are `i16`, `i32` and `i64` (codes 1, 2, 3),
 base-plus-offset regions included; `bool` is `boolean` (code 5): the one-byte body `0x00`/`0x01`,
-a fixed one-byte leaf slot, the byte as its unframed key (so a primary-key member is elided); `bytes(n)` is `n` raw bytes with no length prefix in the value
+a fixed one-byte leaf slot, the byte as its unframed key (so a primary-key member is elided), and
+from `format_version` 72 the bit region (kind 7) in a leaf of two or more records; `bytes(n)` is `n` raw bytes with no length prefix in the value
 codec, a fixed `n`-byte leaf slot, and the `n` bytes as its key with no framing, so it is elided
 from the leaf as a `uuid` key is (`bytes(16)` is exactly `uuid`, code 8). `bytes(2)`, `bytes(4)`
 and `bytes(8)` also take the base-plus-offset regions (kinds 1 and 6), reading the body as the
 `i16`, `i32` or `i64` it would encode. A GiST component bound over a host column is §7.1's when
 the type registers an opclass, and the scalar `=` opclass's bound of its class otherwise. The
-`host_inet_table`, `host_layouts_table` and `host_bool_table` goldens pin the shapes. Readers accept only the exact
+`host_inet_table`, `host_layouts_table`, `host_bool_table` and `bool_bits_table` goldens pin the shapes. Readers accept only the exact
 current version.
 
 **A host column's constant default** ([layout-classes.md §13.1](layout-classes.md) item 5): a

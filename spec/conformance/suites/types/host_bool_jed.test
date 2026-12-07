@@ -533,3 +533,56 @@ INSERT INTO gx VALUES ('no')
 # A flag takes no type modifier.
 statement error 0A000
 CREATE TABLE tm (f flag(1))
+
+# ---- one bit per value (format v72, format.md "Leaf node" kind 7) ---------------------------------
+
+# A flag column is stored as a boolean's is: a bit region from two records on, over many leaves,
+# through inserts, bit-flipping updates (the assignment cast from boolean), NULLs and deletes.
+statement ok
+CREATE TABLE fm (id i32 PRIMARY KEY, f flag, g flag)
+
+statement ok
+INSERT INTO fm SELECT g, g % 2 = 0, CASE WHEN g % 9 = 0 THEN NULL ELSE g <= 4000 END FROM generate_series(1, 8000) AS s(g)
+
+statement ok
+UPDATE fm SET f = NOT f::boolean WHERE id % 7 = 0
+
+statement ok
+UPDATE fm SET g = NULL WHERE id BETWEEN 3990 AND 4010
+
+statement ok
+DELETE FROM fm WHERE id % 5 = 0
+
+query TTI nosort
+SELECT f, g, count(*) FROM fm GROUP BY f, g ORDER BY f, g
+----
+no
+no
+1417
+no
+yes
+1419
+no
+NULL
+364
+yes
+no
+1420
+yes
+yes
+1418
+yes
+NULL
+362
+
+query TT nosort
+SELECT f, g FROM fm WHERE id IN (7, 14, 3989, 4011) ORDER BY id
+----
+yes
+yes
+no
+yes
+no
+yes
+yes
+no
