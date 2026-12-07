@@ -657,8 +657,11 @@ func (e *hostTypeEntry) isIntClass() bool { return layoutClasses[e.class()].inte
 // carrier is the built-in scalar whose byte rules a column of this type takes (host-types.md §8):
 // i16/i32/i64 for the integer classes, uuid for bytes(n) (its width read from the entry wherever a
 // width is taken), bytea for varbytes.
-func (e *hostTypeEntry) carrier() scalarType {
-	switch e.class() {
+func (e *hostTypeEntry) carrier() scalarType { return hostClassCarrier(e.class()) }
+
+// hostClassCarrier is the carrier scalar of a host layout class (hostTypeEntry.carrier).
+func hostClassCarrier(c layoutClass) scalarType {
+	switch c {
 	case layoutInt16:
 		return scalarInt16
 	case layoutInt32:

@@ -560,7 +560,8 @@ func hypoArgCompatible(arg, key resolvedType) bool {
 		arg.kind == rtTimestamp && key.kind == rtTimestamp,
 		arg.kind == rtTimestamptz && key.kind == rtTimestamptz,
 		arg.kind == rtDate && key.kind == rtDate,
-		arg.kind == rtInterval && key.kind == rtInterval:
+		arg.kind == rtInterval && key.kind == rtInterval,
+		arg.kind == rtHost && key.kind == rtHost && arg.host.name == key.host.name:
 		return true
 	}
 	return false

@@ -1471,8 +1471,8 @@ func renderRExpr(e *rExpr) string {
 	case reConstEnum:
 		return quoteExplainText(e.cEnum.Label)
 	case reConstHost:
-		// A host constant renders as 'OUTPUT'::name (host-types.md §3).
-		return quoteExplainText(e.cHost.String()) + "::" + e.cHost.hostType().name
+		// A host constant renders as its quoted output, as a built-in constant does (host-types.md §3).
+		return quoteExplainText(e.cHost.String())
 	case reEnumFunc:
 		return explainExprCall(e.efunc.name(), e.sargs)
 	case reConstTimestamp:

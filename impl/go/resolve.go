@@ -3881,6 +3881,11 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if ity.kind == rtUuid {
 			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from uuid is not supported yet")
 		}
+		// So is casting FROM a host type with no registered cast to the target (layout-classes.md
+		// §13.1; resolveHostCast resolved every cast that exists).
+		if ity.kind == rtHost {
+			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from "+ity.host.name+" is not supported yet")
+		}
 		// Casting FROM a timestamp is likewise deferred (0A000).
 		if ity.kind == rtTimestamp || ity.kind == rtTimestamptz {
 			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from a timestamp type is not supported yet")
@@ -5907,10 +5912,11 @@ func castToText(rinner *rExpr, ity resolvedType, target scalarType, varcharLen *
 		}
 		return node, nil
 	case rtHost:
-		// host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable.
-		node := &rExpr{kind: reCompositeCast, operand: rinner}
+		// host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable, and
+		// trap-free with equal results for equal values, as uuid → text (layout-classes.md §13.1).
+		node := &rExpr{kind: reCompositeCast, operand: rinner, trap: trapNone}
 		if varcharLen != nil {
-			return &rExpr{kind: reCast, operand: node, result: target, varchar: varcharLen}, nil
+			return &rExpr{kind: reCast, operand: node, result: target, varchar: varcharLen, trap: trapNone}, nil
 		}
 		return node, nil
 	default:

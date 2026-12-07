@@ -545,9 +545,16 @@ Full scan; touched=2
 400
 401
 
-# EXCLUDE over a host-type column is a follow-on (host-types.md §4).
-statement error 0A000
+# EXCLUDE … WITH = over a type without its own GiST opclass takes the scalar = opclass, as over i16
+# (layout-classes.md §13.1); a duplicate is 23P01.
+statement ok
 CREATE TABLE gx (a ord16, EXCLUDE USING gist (a WITH =))
+
+statement ok
+INSERT INTO gx VALUES ('#1'), ('#2'), (NULL), (NULL)
+
+statement error 23P01
+INSERT INTO gx VALUES ('#2')
 
 # ---- composite fields, domains and array containment ---------------------------------------------
 

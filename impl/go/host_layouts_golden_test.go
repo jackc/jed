@@ -49,8 +49,8 @@ var hostLayoutsGoldenSQL = []string{
 	"CREATE UNIQUE INDEX t_c ON t (c)",
 	"CREATE INDEX t_d ON t (d)",
 	"CREATE INDEX t_e ON t USING gist (e)",
-	"CREATE TABLE k (k hex3 PRIMARY KEY, v ord16)",
-	"INSERT INTO k VALUES ('0a0000', '#1'), ('000a00', '#2'), ('00000a', '#3')",
+	"CREATE TABLE k (k hex3 PRIMARY KEY, v ord16 DEFAULT '#9', w hex8 DEFAULT NULL, x hex3 DEFAULT 'abcdef')",
+	"INSERT INTO k (k, v) VALUES ('0a0000', '#1'), ('000a00', '#2'), ('00000a', '#3')",
 }
 
 func hostLayoutsFixturePath(t *testing.T) string {

@@ -38,7 +38,8 @@ CREATE [UNIQUE] INDEX [name] ON table USING gin (col [, col …])
   whose order-preserving key encoding has landed ([encoding.md §2.1](encoding.md), [§2.4](encoding.md)
   for text, [§2.5](encoding.md) for decimal, [§2.6](encoding.md) for bytea, [§2.8](encoding.md) for
   floats, [§2.10](encoding.md) for interval), the keys an ordered-index / `PRIMARY KEY` column
-  accepts — and, since their element terms landed (§4.6), an **enum** element, a **composite** element
+  accepts — a **host type** element of any class, its terms the class's keys as for the built-in type
+of its class ([host-types.md §4](host-types.md)), and, since their element terms landed (§4.6), an **enum** element, a **composite** element
   whose type is keyable (every field a key type — [composite.md §6](composite.md)), and a **`jsonb`**
   element. An array of a composite with a `jsonb`, `json`, or array-of-composite field is `0A000` this
   slice (§3, §10). A `json` column has no GIN operator class (`42704`), and a `json[]` column has no

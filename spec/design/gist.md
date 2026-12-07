@@ -468,7 +468,8 @@ exclusion (`EXCLUDE USING gist (during WITH &&)`) needs only GX1.
   [constraints.md §6.5](constraints.md)).
 - **Columns-only WITH exprs first** (a bare column reference); a general expression
   (`EXCLUDE USING gist ((lower(name)) WITH =)`) is a deferred follow-on (§11).
-- **Supported GiST WITH operators: `&&` (a range column) and `=` (a fixed-width keyable scalar)** — the
+- **Supported GiST WITH operators: `&&` (a range column) and `=` (a fixed-width keyable scalar, or a
+  host type of a constant-key-width class with no GiST opclass of its own, [host-types.md §4](host-types.md))** — the
   symmetric operators the §5/§6 opclasses serve. A `&&` over a non-range column or a `=` over a
   no-opclass type is `42704`; a `=` over a deferred keyable (`text`/`bytea`/`decimal`) is
   `0A000`; any other operator is `0A000` (the broader operator set is a §11 follow-on). The backing

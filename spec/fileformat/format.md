@@ -54,7 +54,10 @@ an array of the integer type of that width takes. **Kind 4 also serves `date[]`,
 layout-classes.md §3), so a leaf holding such an array column may differ from v67's
 (`array_typmod_table` moves). A file with no host type and no temporal array column is
 byte-identical to v67 apart from the version byte and the meta CRC; a `varbytes` host type's descriptor grows by two
-bytes (class 0, then flags: `0x40` for `inet` and `cidr`, which register `inet_ops`). The `host_inet_table` and `host_layouts_table` goldens pin the shapes.
+bytes (class 0, then flags: `0x40` for `inet` and `cidr`, which register `inet_ops`). A host-type
+column entry's `flags` gain bit2 `has_default`: a constant default's value-codec bytes (its class's
+codec) follow the descriptor, as a built-in scalar column's follow its typmod; bit2 with bit3 is
+`XX001` ([../design/host-types.md §8](../design/host-types.md)). The `host_inet_table` and `host_layouts_table` goldens pin the shapes.
 Readers accept only the exact current version.
 
 `format_version` **67** — **host types**, scalar types a host registers

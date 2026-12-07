@@ -387,8 +387,9 @@ func coerceForStore(v Value, ty colType, tm typmod, notNull bool, colName string
 }
 
 // storeHost coerces a value into a host-type column (spec/design/host-types.md §3): NULL honours
-// NOT NULL (23502); a host value of the column's type is taken (22000 for another host type); a
-// text value — a bound parameter — is read by the type's input (22P02); any other value is 42804.
+// NOT NULL (23502); a host value of the column's type is taken; a text value — a bound parameter —
+// is read by the type's input (22P02); any other value, another host type's included, is the
+// built-in store mismatch 42804 (layout-classes.md §13.1).
 // An unavailable type is XX002 (§9).
 func storeHost(v Value, e *hostTypeEntry, notNull bool, colName string) (Value, error) {
 	if e.unavailable != "" {
@@ -401,12 +402,60 @@ func storeHost(v Value, e *hostTypeEntry, notNull bool, colName string) (Value, 
 		}
 		return NullValue(), nil
 	case ValHost:
+		if v.hostType().name != e.name {
+			return Value{}, typeError("cannot store " + storedValueNoun(v) + " value in " + e.name + " column " + colName)
+		}
 		return bindHost(v, e)
 	case ValText:
 		return parseHost(e, v.str())
 	default:
-		return Value{}, typeError("cannot store a value of another type in " + e.name + " column " + colName)
+		return Value{}, typeError("cannot store " + storedValueNoun(v) + " value in " + e.name + " column " + colName)
 	}
+}
+
+// storedValueNoun names a scalar value's type in a store mismatch, as storeValue's arms do ("an
+// integer", "a uuid"), so a host column reports a mismatch as a built-in column does
+// (layout-classes.md §13.1).
+func storedValueNoun(v Value) string {
+	switch v.kind {
+	case ValInt:
+		return "an integer"
+	case ValDecimal:
+		return "a decimal"
+	case ValBpchar:
+		return "a bpchar"
+	case ValText:
+		return "a text"
+	case ValBytea:
+		return "a bytea"
+	case ValUUID:
+		return "a uuid"
+	case ValTimestamp:
+		return "a timestamp"
+	case ValTimestamptz:
+		return "a timestamptz"
+	case ValDate:
+		return "a date"
+	case ValTime:
+		return "a time"
+	case ValInterval:
+		return "an interval"
+	case ValFloat32:
+		return "a f32"
+	case ValFloat64:
+		return "a f64"
+	case ValJSON:
+		return "a json"
+	case ValJSONB:
+		return "a jsonb"
+	case ValEnum:
+		return "an enum"
+	case ValHost:
+		return "a " + v.hostType().name
+	case ValBool:
+		return "a boolean"
+	}
+	return "a non-scalar"
 }
 
 // storeEnum coerces a value into an enum column (spec/design/enum.md §2): NULL honours NOT NULL

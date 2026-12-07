@@ -501,6 +501,9 @@ func exclusionPairConflicts(columns []catColumn, exc exclusionConstraint, a, b s
 // is its key cut at 128 bytes (§4.6).
 func ginElementAdmitted(elem colType) bool {
 	switch {
+	case elem.Host != nil:
+		// A host element of any class: its terms are its class's (layout-classes.md §13.1).
+		return true
 	case elem.Enum != nil:
 		return true
 	case elem.Composite:
@@ -694,6 +697,11 @@ func ginElementTerm(elem colType, v Value) ([]byte, error) {
 			b = b[:ginMaxTermBytes]
 		}
 		return b
+	}
+	if v.kind == ValHost {
+		// A host element's term is its class's built-in term (layout-classes.md §13.1): elem's
+		// Scalar is the class's carrier.
+		v = v.hostCarrier()
 	}
 	var key []byte
 	switch {

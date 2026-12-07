@@ -287,7 +287,7 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 	in := c.Inner
 	if h := reg.hostType(c.TypeName); h != nil {
 		if c.TypeMod != nil {
-			return nil, resolvedType{}, true, newError(SyntaxError, fmt.Sprintf("type modifier is not allowed for type %q", h.name))
+			return nil, resolvedType{}, true, newError(FeatureNotSupported, "a type modifier is not supported for type "+h.name)
 		}
 		target := resolvedType{kind: rtHost, host: h}
 		switch {
@@ -318,9 +318,16 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 			to := hostColType(h)
 			return &rExpr{kind: reCompositeCast, operand: rinner, castElem: &to}, target, true, nil
 		}
-		return nil, resolvedType{}, true, newError(CannotCoerce, "cannot cast type "+rtName(ity)+" to "+h.name)
+		if ity.kind == rtEnum {
+			return nil, resolvedType{}, true, enumCastError(ity, h.name)
+		}
+		// No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
+		// (layout-classes.md §13.1).
+		return nil, resolvedType{}, true, typeError("cannot cast "+rtName(ity)+" to "+h.name)
 	}
-	// A host operand to a non-host target: a registered cast, else the I/O cast to text, else 42846.
+	// A host operand to a non-host target: a registered cast, else the I/O cast to text, else the
+	// built-in cast resolution reports it exactly as for a built-in island source (layout-classes.md
+	// §13.1): a target that names its accepted sources is 42804, any other 0A000.
 	if isAdaptableOperand(in) || in.Kind == exprParam {
 		return nil, resolvedType{}, false, nil
 	}
@@ -371,7 +378,8 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 		node, err := castToText(rinner, ity, target, tm.VarcharLen, params)
 		return node, resolvedType{kind: rtText}, true, err
 	}
-	return nil, resolvedType{}, true, newError(CannotCoerce, "cannot cast type "+ity.host.name+" to "+target.CanonicalName())
+	ag.rewind(m)
+	return nil, resolvedType{}, false, nil
 }
 
 // hostAssignCast converts node (of type from) to the assignment target to by a registered
@@ -414,7 +422,7 @@ func hostAssignToScalar(s *scope, node *rExpr, ty resolvedType, target scalarTyp
 // reconcileHostComparison applies a registered implicit cast between the operands of a comparison
 // whose types differ and include a host type (host-types.md §5.2): S → T when only that direction
 // is implicit, T → S when only the reverse is. With neither or both, the operands are returned
-// unchanged and classifyComparable rejects them (42883).
+// unchanged and classifyComparable rejects them (42804).
 func reconcileHostComparison(s *scope, rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType, params *paramTypes) (*rExpr, resolvedType, *rExpr, resolvedType) {
 	toR, toL := hostComparisonCasts(s, lt, rt)
 	reg := hostRegistryOf(s)
@@ -585,7 +593,7 @@ const (
 
 // resolveHostArrayCast completes an element-wise array cast with a host element on either side:
 // a registered cast of the element pair (any context — this is an explicit cast), else
-// text[] → H[] by the input or H[] → text[] by the output, else 42846 (host-types.md §5).
+// text[] → H[] by the input or H[] → text[] by the output, else 42804 (host-types.md §5).
 func resolveHostArrayCast(s *scope, from resolvedType, elemCol colType, to resolvedType, node *rExpr) (*rExpr, error) {
 	reg := hostRegistryOf(s)
 	src, ok1 := sigOfResolved(from)
@@ -604,7 +612,7 @@ func resolveHostArrayCast(s *scope, from resolvedType, elemCol colType, to resol
 		node.hostElemMode = hostElemOutput
 		return node, nil
 	}
-	return nil, newError(CannotCoerce, fmt.Sprintf("cannot cast type %s[] to %s[]", rtName(from), rtName(to)))
+	return nil, typeError(fmt.Sprintf("cannot cast %s[] to %s[]", rtName(from), rtName(to)))
 }
 
 // evalHostArrayCast converts every present element of an array by the node's host element mode.

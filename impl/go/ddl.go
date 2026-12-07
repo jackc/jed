@@ -595,8 +595,10 @@ func (db *engine) resolveExclusionDefinition(table *catTable, using string, elem
 // (gist.md §7): && needs a range column (range_ops), = a fixed-width keyable scalar (the in-core
 // btree_gist).
 func gistExclusionOp(ty dataType, operator string) (exclusionOp, error) {
-	if ty.Host != nil {
-		// EXCLUDE with a host operator is a follow-on (host-types.md §4).
+	if ty.Host != nil && (ty.Host.Gist || operator != "&&" && operator != "=") {
+		// EXCLUDE with a host operator (a type with its own GiST opclass) is a follow-on
+		// (host-types.md §4). Without one, = takes the scalar = opclass of the class and && is a
+		// non-range's 42704, as over the built-in type of the class (layout-classes.md §13.1).
 		return 0, newError(FeatureNotSupported, "an exclusion constraint over "+ty.CanonicalName()+" is not supported yet")
 	}
 	switch operator {
@@ -1081,7 +1083,12 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			// ROW(…), a record_in string, a same-typed expression — validated against the column's
 			// type now and evaluated per applied row. A bare DEFAULT NULL is the same as no default
 			// (PostgreSQL stores none for it), so it records nothing.
-			if def.Default != nil && !isBareNullDefault(def.Default) {
+			if dv, ok, err := db.hostConstDefault(colType, def.Name, def.Default); ok || err != nil {
+				if err != nil {
+					return outcome{}, err
+				}
+				defaultVal = dv
+			} else if def.Default != nil && !isBareNullDefault(def.Default) {
 				de, err := db.buildContainerDefault(colType, def.Name, def.Default)
 				if err != nil {
 					return outcome{}, err
@@ -3195,10 +3202,11 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 						return outcome{}, err
 					}
 					prepCost += m.Accrued
-					if target.Type.IsEnum() || target.Type.IsHost() || target.Domain != nil {
+					if target.Type.IsEnum() || target.Domain != nil {
 						// An enum or domain column keeps no constant default: the converted value becomes
 						// the expression default of its literal (enum.md §4, domain.md §7), and NULL no
-						// default.
+						// default. A host column keeps it, as a built-in scalar column does
+						// (layout-classes.md §13.1).
 						if v.kind != ValNull {
 							exprText := v.sqlLiteral()
 							expr, err := parseExpression(exprText)
@@ -3854,6 +3862,21 @@ func (db *engine) buildDomainDefault(ty dataType, name string, def *defaultDef) 
 	return nil, newError(FeatureNotSupported, "a DEFAULT on an array- or range-typed column is not supported yet")
 }
 
+// hostConstDefault is a host column's constant default (layout-classes.md §13.1, host-types.md
+// §8): a bare literal DEFAULT (NULL included) converts now by the column's store rule and persists
+// as a value, as a built-in scalar column's does. ok=false (no error) leaves any other default, and
+// any other column, to its own path.
+func (db *engine) hostConstDefault(ty dataType, name string, def *defaultDef) (*Value, bool, error) {
+	if ty.Host == nil || def == nil || def.Expr.Kind != exprLiteral {
+		return nil, false, nil
+	}
+	v, err := coerceForStore(literalToValue(*def.Expr.Literal), hostColType(ty.Host.entry), typmod{}, false, name, db.inputZone())
+	if err != nil {
+		return nil, true, assignmentHint(err)
+	}
+	return &v, true, nil
+}
+
 func (db *engine) buildContainerDefault(ty dataType, colName string, def *defaultDef) (*defaultExprDef, error) {
 	if err := rejectDefaultStructure(def.Expr); err != nil {
 		return nil, err
@@ -3873,6 +3896,9 @@ func (db *engine) buildAlterDefault(col catColumn, def *defaultDef) (*Value, *de
 		// A bare DEFAULT NULL on a container column is the same as no default (PostgreSQL stores
 		// none for it); a composite column takes an expression default (composite.md §12); any other
 		// container DEFAULT is not supported yet.
+		if dv, ok, err := db.hostConstDefault(col.Type, col.Name, def); ok || err != nil {
+			return dv, nil, err
+		}
 		if isBareNullDefault(def) {
 			return nil, nil, nil
 		}
@@ -5844,11 +5870,8 @@ func isBareNullDefault(def *defaultDef) bool {
 	return def.Expr.Kind == exprLiteral && def.Expr.Literal != nil && def.Expr.Literal.Kind == literalNull
 }
 
-// userTypeTypmodErr is the error for a type modifier on a database or host type: 42601 for a host
-// type (host-types.md §2, PostgreSQL's message for a type that takes none), 0A000 otherwise.
+// userTypeTypmodErr is the error for a type modifier on a database or host type: 0A000, as for a
+// built-in type that takes none (layout-classes.md §13.1).
 func userTypeTypmodErr(ut dataType, name string) error {
-	if ut.Host != nil {
-		return newError(SyntaxError, "type modifier is not allowed for type \""+name+"\"")
-	}
 	return newError(FeatureNotSupported, "a type modifier is not supported for type "+name)
 }

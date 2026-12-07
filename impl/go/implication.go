@@ -89,6 +89,11 @@ const (
 	pcTimestamptz
 	pcBool
 	pcUuid
+	// pcHostInt / pcHostBytes: a host type's constant (proverConst.host names the type), ordered
+	// by its class: an integer class numerically, a bytes class by its body (layout-classes.md
+	// §13.1).
+	pcHostInt
+	pcHostBytes
 )
 
 // proverConst is a comparison constant the prover can order: one scalar family, compared within its
@@ -96,8 +101,17 @@ const (
 type proverConst struct {
 	kind proverConstKind
 	i    int64  // pcInt / pcDate / pcTime / pcTimestamp / pcTimestamptz / pcBool (0/1)
-	s    string // pcText / pcUuid
+	s    string // pcText / pcUuid / pcHostBytes
 	dec  Decimal
+	host string // pcHostInt / pcHostBytes: the host type's name
+}
+
+// proverHostConst is a host value's prover constant.
+func proverHostConst(v Value) proverConst {
+	if v.hostIsInt() {
+		return proverConst{kind: pcHostInt, i: v.num, host: v.hostType().name}
+	}
+	return proverConst{kind: pcHostBytes, s: v.str(), host: v.hostType().name}
 }
 
 func proverConstFromRExpr(e *rExpr) (proverConst, bool) {
@@ -120,6 +134,8 @@ func proverConstFromRExpr(e *rExpr) (proverConst, bool) {
 		return proverBool(e.cBool), true
 	case reConstUuid:
 		return proverConst{kind: pcUuid, s: string(e.cBytea)}, true
+	case reConstHost:
+		return proverHostConst(e.cHost), true
 	}
 	return proverConst{}, false
 }
@@ -144,6 +160,8 @@ func proverConstFromValue(v Value) (proverConst, bool) {
 		return proverBool(v.num != 0), true
 	case ValUUID:
 		return proverConst{kind: pcUuid, s: v.str()}, true
+	case ValHost:
+		return proverHostConst(v), true
 	}
 	return proverConst{}, false
 }
@@ -164,11 +182,11 @@ func (a proverConst) cmp(b proverConst) (int, bool) {
 	case a.kind == pcDecimal && b.kind == pcInt:
 		return a.dec.Cmp(decimalFromInt64(b.i)), true
 	}
-	if a.kind != b.kind {
+	if a.kind != b.kind || a.host != b.host {
 		return 0, false
 	}
 	switch a.kind {
-	case pcText, pcUuid:
+	case pcText, pcUuid, pcHostBytes:
 		return strings.Compare(a.s, b.s), true
 	case pcDecimal:
 		return a.dec.Cmp(b.dec), true

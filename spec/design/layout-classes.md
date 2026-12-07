@@ -565,6 +565,75 @@ and 5 change the format.
 SIMD kernels are per-core performance work that can start any time after step 1 and block
 nothing.
 
+### 13.1 Step 3a: host types follow the built-in conventions
+
+An inventory for step 3 (2026-12-06) found that a host type of class `bytes(16)` and `uuid`
+differed observably in about a dozen places. Step 3 would have had to keep `uuid` on its own arms
+there, so the host path is unified with the built-in conventions first, in all three cores (a
+decision change for host types; the built-in corpus does not move, the host-type corpus does).
+Each rule is the one jed's built-in types already follow, most of them recorded divergences from
+PostgreSQL in the corpus ledger:
+
+1. **A comparison with another type** (every comparison form host-types.md §3 lists, after any
+   implicit cast) is `42804` *cannot compare a NAME value with a non-NAME value*, jed's
+   cross-family comparison rule ([types.md](types.md) §4), at the place in the check order where
+   the island families (`bytea`, `uuid`) report theirs. It was PostgreSQL's `42883`.
+2. **Casts.** A cast to a host type from a type with neither an I/O cast nor a registered one is
+   `42804` *cannot cast X to NAME*, and a cast from a host type to such a type is `0A000`
+   *casting from NAME is not supported yet*, as for `bytea` and `uuid`. Both were `42846`.
+3. **A type modifier** on a host type is `0A000` *a type modifier is not supported for type
+   NAME*, as on every built-in type without one. It was `42601`.
+4. **A constant** renders in `EXPLAIN` as its quoted output, as an enum, `bytea` or `uuid`
+   constant does. It rendered as `'OUTPUT'::name`.
+5. **A constant `DEFAULT`** on a host column is a constant default, stored as the value's bytes in
+   the column entry as a built-in scalar's is, and costs what a built-in constant default costs. It
+   was stored and evaluated as expression text. A format change, folded into the unreleased v68.
+6. **Storing a value of another type** into a host column is `42804` *cannot store a T value in
+   NAME column c*, the built-in wording.
+7. **A host-to-text cast cannot raise** (the output cannot fail, host-types.md §2), so it is
+   trap-free for the planner's safe-conjunct rules, as `uuid → text` is.
+8. **Partial-index implication** proves over host constants as over built-in ones: equality, and
+   order by the class's order.
+9. **Hypothetical-set aggregates** (`rank(…) WITHIN GROUP`) take host-typed arguments.
+10. **`EXCLUDE … WITH =`** over a host column without its own GiST opclass takes the scalar `=`
+    opclass of its class, as over the built-in type of that class. `EXCLUDE` with a host operator
+    stays `0A000`.
+11. **GIN over a host-typed array** (`array_ops`): the element terms are the class's keys, as for
+    the built-in type of the class.
+
+What stays host-only: a host-registered type is still refused on an attached database's table,
+because it can be missing on reopen (§12 item 3), and its input error, when the input returns no
+jed error, is `22P02` *invalid input syntax for type NAME: "TEXT"*.
+
+### 13.2 Step 3: preloaded host types
+
+Step 3 decides what "preloaded" means; step 7 reuses it for every further type.
+
+1. **Registration.** Every environment starts with jed's preloaded types, registered by the
+   engine through the same host-type path a host uses, before any host registration: today
+   `uuid`, class `bytes(16)`. Its input and output are the existing `uuid_in`/`uuid_out` rules;
+   its input returns its own jed errors (`22P02`, the existing text). A preloaded type is not host
+   code: it is held to the corpus like any jed type and is pure and metered (§12 item 3).
+2. **It is still a built-in name.** Registering a host type or a host cast over `uuid` answers as
+   for any built-in type (`42710`; a cast between two built-in types, `0A000`), and `CREATE TYPE`,
+   `DROP TYPE` and `ALTER TYPE` of it answer as for a built-in type, not as for a
+   host-registered one (host-types.md §2).
+3. **Persistence.** A preloaded type keeps its stable type code (`uuid` = 8) wherever a type is
+   persisted, with no code-25 descriptor; the code implies the class and width. No format change:
+   the goldens stay byte-identical.
+4. **Availability.** A preloaded type cannot be missing on reopen, so it is admitted on an
+   attached database's table, as a built-in type is.
+5. **Functions, operators and casts.** The catalog rows over the `uuid` family (the comparisons,
+   `uuid_extract_version`, `uuid_extract_timestamp`, `uuidv4`/`gen_random_uuid`, `uuidv7`) stay
+   engine intrinsics, bound to the preloaded type (§11). Comparisons, hashing and keys are the
+   `bytes(16)` class's. `text ⇄ uuid` are the type's I/O casts; `bytea ⇄ uuid` (jed's documented
+   divergence) stay intrinsic casts.
+6. **The host API keeps its `uuid` forms** as the type's native binding (§6): Go's `ValUUID`
+   kind, `UUIDValue` and `uuid.UUID` scan and bind; Rust's and TypeScript's existing `uuid`
+   value forms. They are the API layer's mapping to and from the preloaded type, not engine arms.
+7. **Pass bar** (§13 step 3): goldens byte-identical, the corpus and its costs unchanged, no
+   `bench:diff` regression. Each core may land on its own, Go first.
+
 ## 14. Decisions and open questions
 
 Taken with the approval of 2026-12-06. Items 2 and 4 are still open.

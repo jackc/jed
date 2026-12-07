@@ -1753,8 +1753,10 @@ HOST_LAYOUTS_TABLE = {
                     [8, 0, 0, hex_b("000000"), hex8_i64("0000000000000000"),
                      hex16_uuid("00000000000000000000000000000000"), [0, 0, 0], [hex_b("000000")],
                      [0, hex_b("000001")], 1]] },
-           { name: "k", columns: [col("k", "hex3", pk: true), col("v", "ord16")],
-             rows: [[hex_b("0a0000"), 1], [hex_b("000a00"), 2], [hex_b("00000a"), 3]] }]
+           { name: "k", columns: [col("k", "hex3", pk: true), col("v", "ord16", default: 9),
+                                  col("w", "hex8", default: nil), col("x", "hex3", default: hex_b("abcdef"))],
+             rows: [[hex_b("0a0000"), 1, nil, hex_b("abcdef")], [hex_b("000a00"), 2, nil, hex_b("abcdef")],
+                    [hex_b("00000a"), 3, nil, hex_b("abcdef")]] }]
 }.freeze
 
 # The malformed-time source (v66): row 2's v is 12:34:56, which the forge overwrites with
@@ -3821,14 +3823,20 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
       next
     end
     # A host column (v67) takes the enum column's layout with type_code 25 and the descriptor where
-    # an enum puts its name (host-types.md §8).
+    # an enum puts its name (host-types.md §8). A constant default (v68, flags bit2) follows the
+    # descriptor in its class's value codec, as a built-in scalar column's follows its typmod.
     if c[:host] && !array_elem(c[:type])
       hflags = c[:not_null] ? 0b10 : 0
+      hflags |= 0b100 if c[:default] != :none
       hflags |= 0b1000 if c[:default_expr]
       hflags |= 0b1000_1000 if c[:generated]
       out << [HOST_TYPE_CODE, hflags].pack("CC") << host_descriptor(c[:host])
       text = c[:default_expr] || c[:generated]
-      out << u16(text.bytesize) << text.b if text
+      if c[:default] != :none
+        out << encode_value(c[:type], c[:default])
+      elsif text
+        out << u16(text.bytesize) << text.b
+      end
       next
     end
     # An array column (v10): type_code 15, flags, then the element-type descriptor

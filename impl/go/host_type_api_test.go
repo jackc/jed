@@ -147,7 +147,8 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 	if err := exec("CREATE INDEX t_v ON t USING gist (v)"); err != nil {
 		t.Fatal(err)
 	}
-	// Parameters: a host value of the type, or text through the input; another type is 22000.
+	// Parameters: a host value of the type, or text through the input; another type is the store
+	// mismatch 42804 (layout-classes.md §13.1).
 	for _, c := range []struct {
 		arg  any
 		want string
@@ -155,7 +156,7 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 		{jed.HostValue("blob", []byte("a")), ""},
 		{"b", ""},
 		{"!b", "22P02"},
-		{jed.HostValue("other", []byte("c")), "22000"},
+		{jed.HostValue("other", []byte("c")), "42804"},
 	} {
 		if got := stateOf(exec("INSERT INTO t VALUES ((SELECT count(*) FROM t)::i32 + 1, $1)", c.arg)); got != c.want {
 			t.Errorf("bind %v: got %s, want %s", c.arg, got, c.want)

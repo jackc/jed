@@ -122,7 +122,9 @@ func nodeTrapClass(e *rExpr) trapClass {
 	switch e.kind {
 	case reColumn, reParam:
 		return trapNone
-	case reCast:
+	case reCast, reCompositeCast:
+		// A composite cast records trapNone only for host → text (resolve.go castToText); every
+		// other one keeps the zero trapMay.
 		return e.trap
 	case reScalarFunc, reCasing:
 		return functionTrapClass(e)

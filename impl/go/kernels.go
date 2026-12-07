@@ -1325,17 +1325,6 @@ func classifyComparable(lt, rt resolvedType) error {
 	// An enum compares only with a value of its own enum type (or a bare NULL), by sort key. Another
 	// enum type or any typed non-enum operand is 42883 — PostgreSQL's "operator does not exist: mood
 	// = text" (spec/design/enum.md §6), not jed's cross-family 42804.
-	// A host type compares only with its own type (an implicit cast reconciles two host types
-	// before this check, host-types.md §5.2) or a bare NULL.
-	if lt.kind == rtHost || rt.kind == rtHost {
-		if lt.kind == rtHost && rt.kind == rtHost && lt.host.name == rt.host.name {
-			return nil
-		}
-		if lt.kind == rtNull || rt.kind == rtNull {
-			return nil
-		}
-		return newError(UndefinedFunction, "operator does not exist: "+rtName(lt)+" = "+rtName(rt))
-	}
 	if lt.kind == rtEnum || rt.kind == rtEnum {
 		if lt.kind == rtEnum && rt.kind == rtEnum && lt.enum.Name == rt.enum.Name {
 			return nil
@@ -1429,7 +1418,7 @@ func classifyComparable(lt, rt resolvedType) error {
 		switch other.kind {
 		case rtBpchar, rtText, rtNull:
 			return nil
-		case rtBool, rtInt, rtDecimal, rtBytea, rtUuid:
+		case rtBool, rtInt, rtDecimal, rtBytea, rtUuid, rtHost:
 			return typeError("cannot compare a bpchar value with a value of a different type")
 		}
 	}
@@ -1452,6 +1441,22 @@ func classifyComparable(lt, rt resolvedType) error {
 	uuidL, uuidR := lt.kind == rtUuid, rt.kind == rtUuid
 	if uuidL != uuidR && lt.kind != rtNull && rt.kind != rtNull {
 		return typeError("cannot compare a uuid value with a non-uuid value")
+	}
+	// A host type is an island like uuid, checked at the same position (layout-classes.md §13.1): it
+	// compares only with its own type (an implicit cast reconciles two host types before this check,
+	// host-types.md §5.2) or a bare NULL; anything else is jed's cross-family 42804.
+	if lt.kind == rtHost || rt.kind == rtHost {
+		if lt.kind == rtHost && rt.kind == rtHost && lt.host.name == rt.host.name {
+			return nil
+		}
+		if lt.kind == rtNull || rt.kind == rtNull {
+			return nil
+		}
+		h := lt.host
+		if lt.kind != rtHost {
+			h = rt.host
+		}
+		return typeError("cannot compare a " + h.name + " value with a non-" + h.name + " value")
 	}
 	// timestamp / timestamptz compare only within their own family (or with NULL). A mixed
 	// timestamp × timestamptz pair, or a datetime vs any other family, would need a zone, so

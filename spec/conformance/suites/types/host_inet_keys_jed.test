@@ -126,8 +126,8 @@ SELECT v FROM hk WHERE k IN (SELECT k FROM hk WHERE v IN (3, 650)) ORDER BY v
 3
 650
 
-# A bytea key is not an inet key: the comparison does not resolve.
-statement error 42883
+# A bytea key is not an inet key: the cross-family comparison is 42804 (layout-classes.md §13.1).
+statement error 42804
 SELECT v FROM hk WHERE k = '\x0a'::bytea
 
 # ---- a secondary B-tree index --------------------------------------------------------------------

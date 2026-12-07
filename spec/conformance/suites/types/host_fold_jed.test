@@ -48,7 +48,7 @@ EXPLAIN (VERBOSE, COSTS FALSE) SELECT id, masklen('10.0.0.0/8'::cidr) FROM t WHE
 ----
 0
 Filter
-filter=<<(#1, '10.0.0.0/8'::cidr); output=[#0, 8]
+filter=<<(#1, '10.0.0.0/8'); output=[#0, 8]
 1
 Scan t
 Full scan; touched=2
@@ -141,7 +141,7 @@ EXPLAIN (VERBOSE, COSTS FALSE) SELECT id FROM t WHERE addr = set_masklen('10.0.0
 ----
 0
 Filter
-filter=(#1 = set_masklen('10.0.0.1'::inet, 33)); output=[#0]
+filter=(#1 = set_masklen('10.0.0.1', 33)); output=[#0]
 1
 Scan t
 Full scan; touched=2

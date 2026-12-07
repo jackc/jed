@@ -736,6 +736,12 @@ func estimatorLiteralCmp(a, b *rExpr) (int, bool) {
 	case reConstBytea, reConstUuid:
 		// A uuid constant holds its 16 bytes in cBytea, as a bytea's (uuid order is byte order).
 		return bytes.Compare(a.cBytea, b.cBytea), true
+	case reConstHost:
+		// A host constant orders by its class within its own type (layout-classes.md §13.1).
+		if a.cHost.hostType().name != b.cHost.hostType().name {
+			return 0, false
+		}
+		return hostCmp(a.cHost, b.cHost), true
 	case reConstDecimal:
 		return a.cDec.Cmp(b.cDec), true
 	case reConstInterval:

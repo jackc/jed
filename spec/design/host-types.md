@@ -104,7 +104,9 @@ first. `CREATE TYPE` or `CREATE DOMAIN` of a registered host type's name is `427
 it is `2BP01` *cannot drop type inet because it is registered by the host* (with or without
 `IF EXISTS`, PostgreSQL's answer for a system type), and `ALTER TYPE` / `DROP DOMAIN` of it are
 `42809`. A type
-modifier on a host type (`inet(3)`) is `42601` *type modifier is not allowed for type "inet"*. There
+modifier on a host type (`inet(3)`) is `0A000` *a type modifier is not supported for type inet*, as on
+every built-in type that takes none (a recorded divergence from PostgreSQL's `42601`,
+[layout-classes.md §13.1](layout-classes.md)). There
 is no range over a host type.
 
 ### 2.1 The layout class
@@ -167,8 +169,9 @@ A host value is the pair (type, body). In the host API:
 - **Output to the client.** A result value of a host type is a host value. Its text form (the CLI,
   `Value.String()`, `Scan` into a string) is the type's output.
 - **Parameters.** A bind parameter in a host-type context accepts a host value of that type, or a
-  text value, which the type's input parses (`22P02` on failure, as for any input). A host value of
-  another type is `22000`. An untyped `$N` whose only context is a host-type slot takes that type.
+  text value, which the type's input parses (`22P02` on failure, as for any input). A value of any
+  other type, another host type's included, is `42804` *cannot store a T value in NAME column c*,
+  as a built-in column's mismatch is ([layout-classes.md §13.1](layout-classes.md)). An untyped `$N` whose only context is a host-type slot takes that type.
 - **Kernel arguments and results.** A host function whose argument is a host type receives host
   values; a host function whose declared result is a host type returns one, built with the type's
   name. The checked-result rule ([extensibility.md §4.2](extensibility.md)) extends: a host value
@@ -178,7 +181,9 @@ A host value is the pair (type, body). In the host API:
   `IN` (a list or a subquery), `BETWEEN`, `NULLIF`, `op ANY`/`op ALL` (an array or a subquery),
   `ORDER BY`, `MIN`/`MAX`, `DISTINCT`, `GROUP BY`, the set operations, joins and hash joins. Both
   sides must be the same host type, unless an implicit cast reconciles them (§5.2) — in every one of
-  those comparison forms, not only the binary operators. A comparison of two host values charges as
+  those comparison forms, not only the binary operators. Otherwise the comparison is `42804`
+  *cannot compare a NAME value with a non-NAME value*, jed's cross-family rule for the built-in
+  types ([types.md](types.md) §4; PostgreSQL says `42883`). A comparison of two host values charges as
   a comparison of the built-in type of its class does (§10): a `varbytes` one as `bytea`, an
   `int64` one as `i64`, a `bytes(16)` one as `uuid`. PostgreSQL's built-in `inet` order agrees with the bytes because §11
   designs the body that way.
@@ -187,7 +192,7 @@ A host value is the pair (type, body). In the host API:
   render it as a JSON string of its output. `||` with text renders it by its output (PostgreSQL's
   `anynonarray || text`), as do `concat` and `format`.
 - **`pg_typeof`**, `jed_columns.data_type`, `EXPLAIN` and error messages name the type by its name.
-  A constant renders in `EXPLAIN` and persisted expression text as `'OUTPUT'::name`.
+  A constant renders in `EXPLAIN` as its quoted output, as a built-in `uuid` or enum constant does.
 
 ## 4. Where a host type may be used
 
@@ -197,8 +202,8 @@ A host value is the pair (type, body). In the host API:
 | `PRIMARY KEY`, `UNIQUE`, an ordered B-tree index, `FOREIGN KEY` between equal types | yes — keys are the class's key image of the body (a `varbytes` type's the `bytea` key, an `int64` type's the `i64` key, a `bytes(n)` type's the `n` bytes, unframed), and a comparison, `IN` list or join on the key seeks it as it seeks a key of the built-in type of its class ([indexes.md §5.1](indexes.md)), a primary key included. A foreign key between two different host types, or a host type and `bytea`, is `42804` (PostgreSQL accepts `inet` referencing `cidr` through `cidr`'s binary coercion; host types have none) |
 | expression or partial index over a host-typed expression | yes, as for any keyable type |
 | `USING gist` index | yes when the type registers a GiST opclass (§7); otherwise, for a type whose class has a constant key width (`int*`, `bytes(n)`), the scalar `=` opclass as for the built-in type of its class ([gist.md §6](gist.md)); otherwise `42704` |
-| `USING gin` (over `host[]`) | `0A000` (follow-on) |
-| `EXCLUDE` over a host-type column (any operator, `=` of a constant-width class included) | `0A000` (follow-on) |
+| `USING gin` (over `host[]`) | yes — `array_ops`, its element terms the class's keys, as for the built-in type of its class ([gin.md](gin.md)); a host GIN opclass is a follow-on |
+| `EXCLUDE … WITH =` over a host-type column | yes for a type without a GiST opclass of its own and a class with a constant key width: the scalar `=` opclass, as for the built-in type of its class ([gist.md §7](gist.md)); otherwise, and with any host operator, `0A000` (follow-on) |
 | array element (`inet[]`), composite field, domain base | yes |
 | range subtype | no such type (`42704`) |
 | attached database table | `0A000`, as for every user-defined type |
@@ -223,7 +228,9 @@ registers ([layout-classes.md §2](layout-classes.md); `types/host_env_aggregate
 The I/O casts are **immutable** (the host's input and output must be pure, §10). As for every
 cast to text in jed, `H → text` is explicit only ([types.md §5](types.md)). One level down,
 `text[] → H[]` and `H[] → text[]` cast element-wise. Any other cast to or from `H` is `42846`
-unless one is registered (§5.2).
+unless one is registered (§5.2): a cast to `H` from a type with neither is `42804` *cannot cast X
+to H*, and a cast from `H` to one is `0A000` *casting from H is not supported yet*, the built-in
+`bytea` and `uuid` answers (PostgreSQL says `42846`).
 
 ### 5.2 Registered casts
 
@@ -272,7 +279,7 @@ truncates on an explicit cast), PostgreSQL's length-coercion step after a cast f
 holds in an assignment to a column declared with a modifier. `CASE`/`COALESCE`/`GREATEST`/`LEAST`, `VALUES`
 columns and set-operation columns do not unify a host type with another type (`42804`, follow-on).
 A comparison between `S` and `T` applies the implicit cast `S → T` when one is registered and
-`T → S` is not, and the reverse when only `T → S` is; with neither or both, it is `42883`.
+`T → S` is not, and the reverse when only `T → S` is; with neither or both, it is §3's `42804`.
 
 **Registration errors:**
 
@@ -427,7 +434,7 @@ class, or a bad name or component is `XX001`.
 
 **The class decides every other byte rule**, the same as for the built-in type of that class: the
 value codec, the leaf regions, large values, the key encoding (and whether a primary-key member is
-elided from the leaf), GIN eligibility (none) and the statistics. A `varbytes` host type is a
+elided from the leaf), the GIN element terms and the statistics. A `varbytes` host type is a
 `bytea` (type code 7); `int16`, `int32` and `int64` are `i16`, `i32` and `i64` (codes 1, 2, 3),
 base-plus-offset regions included; `bytes(n)` is `n` raw bytes with no length prefix in the value
 codec, a fixed `n`-byte leaf slot, and the `n` bytes as its key with no framing, so it is elided
@@ -437,6 +444,14 @@ and `bytes(8)` also take the base-plus-offset regions (kinds 1 and 6), reading t
 the type registers an opclass, and the scalar `=` opclass's bound of its class otherwise. The
 `host_inet_table` and `host_layouts_table` goldens pin the shapes. Readers accept only the exact
 current version.
+
+**A host column's constant default** ([layout-classes.md §13.1](layout-classes.md) item 5): a
+host-type column entry's `flags` take bit2 `has_default`, as a built-in scalar column's do, and
+the default's value-codec bytes (its class's codec) follow the descriptor. Bit2 and bit3
+(`default_is_expr`) stay mutually exclusive. A `DEFAULT` that is a bare literal (`NULL` included)
+converts when the DDL runs, by the column's store rule (its input's error is the DDL's), and is
+stored this way, exactly when a built-in scalar column's would be; any other default is expression
+text, as before. A `bytes(n)` default is `0x00` and its `n` bytes, and `NULL` is `0x01`.
 
 ## 9. A host type that is missing or changed on reopen
 
@@ -565,7 +580,7 @@ type. This doc describes what is built and is edited as each step of that design
 - A host **comparator** (and key encoder) for a type whose order cannot be its bytes; a
   non-orderable host type (no `<`, `ORDER BY` `42883`).
 - Implicit host casts in `CASE`/`COALESCE`/`VALUES`/set-operation unification.
-- `GIN` over a host-type array; a host GIN opclass.
+- A host GIN opclass.
 - `EXCLUDE` with a host operator; the commuted `q SYMBOL col` and join-sibling GiST bounds.
 - Built-in opclass names in `CREATE INDEX`.
 - A declared per-type cost for input/output; the §9 cost-admission gate for host types.

@@ -2101,8 +2101,13 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 		if err != nil {
 			return nil, err
 		}
-		for _, c := range table.Columns {
+		for i := range table.Columns {
+			c := &table.Columns[i]
 			env.hosts.bindDataType(c.Type)
+			if c.Type.Host != nil && c.Default != nil {
+				d := bindHostDefault(c.Type.Host.entry, *c.Default)
+				c.Default = &d
+			}
 		}
 		if err := eraseLoadedColumns(snap, table); err != nil {
 			return nil, err
@@ -5612,11 +5617,15 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 		}
 		if col.Type.Host != nil {
 			// A host-type column (v67): type_code 25, flags, the type's descriptor in the typmod
-			// slot, then the expr-text — an enum column's layout (host-types.md §8).
+			// slot, then a constant default's value bytes (flags bit2, v68) or the expr-text
+			// (host-types.md §8).
 			out = append(out, typeCodeHost)
 			var flags byte
 			if col.NotNull {
 				flags |= 0b10
+			}
+			if col.Default != nil {
+				flags |= 0b100
 			}
 			if col.DefaultExpr != nil {
 				flags |= 0b1000
@@ -5630,7 +5639,10 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 			}
 			out = append(out, flags)
 			out = appendHostTypeDescriptor(out, col.Type.Host.Name, col.Type.Host.ComponentID, col.Type.Host.Version, col.Type.Host.ClassCode, col.Type.Host.Width, col.Type.Host.Gist)
-			if de := col.exprTextSlot(); de != nil {
+			if col.Default != nil {
+				// The class's value codec, as a row stores the value (a NULL is one 0x01).
+				out = append(out, encodeScalar(hostClassCarrier(hostClassOfCode[col.Type.Host.ClassCode]), *col.Default)...)
+			} else if de := col.exprTextSlot(); de != nil {
 				out = appendU16(out, uint16(len(de.ExprText)))
 				out = append(out, de.ExprText...)
 			}
@@ -7326,10 +7338,18 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 				}
 				return nil, newError(DataCorrupted, "reserved column flag bit0 set")
 			}
-			if flags&^0b1000_1011 != 0 {
+			// bit2 has_default (v68) is legal only on a host column (host-types.md §8).
+			if flags&^0b1000_1011 != 0 && (tc != typeCodeHost || flags&^0b1000_1111 != 0) {
 				return nil, newError(DataCorrupted, "invalid composite column flags")
 			}
-			isGenerated, err := containerGeneratedFlag(flags)
+			if flags&0b1100 == 0b1100 {
+				return nil, newError(DataCorrupted, "column has both a constant and an expression default")
+			}
+			gflags := flags
+			if tc == typeCodeHost {
+				gflags &^= 0b100 // a host column's has_default (v68), checked above against bit3
+			}
+			isGenerated, err := containerGeneratedFlag(gflags)
 			if err != nil {
 				return nil, err
 			}
@@ -7343,6 +7363,14 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 			}
 			if err != nil {
 				return nil, err
+			}
+			var defaultVal *Value
+			if flags&0b100 != 0 {
+				dv, err := readHostDefault(hostTy.Host, buf, pos)
+				if err != nil {
+					return nil, err
+				}
+				defaultVal = &dv
 			}
 			var defaultExpr, generated *defaultExprDef
 			if flags&0b1000 != 0 {
@@ -7366,6 +7394,7 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 				Name:        cname,
 				Type:        cty,
 				NotNull:     flags&0b10 != 0,
+				Default:     defaultVal,
 				DefaultExpr: defaultExpr,
 				Generated:   generated,
 
@@ -8338,6 +8367,44 @@ func readInlineBody(ty colType, buf []byte, pos *int, mode decodeMode) (Value, e
 		return fixedDecimalValue(vb, ty.DecScale), nil
 	}
 	return readInlineScalar(ty.Scalar, buf, pos, mode)
+}
+
+// readHostDefault reads a host column's constant default (host-types.md §8): its class's value
+// codec, decoded to the class's built-in carrier value (an integer, or the body as a bytea) until
+// bindHostDefault tags it with the bound type. A bytes(n) body is n bytes, never compressed.
+func readHostDefault(ref *hostTypeRef, buf []byte, pos *int) (Value, error) {
+	c := hostClassOfCode[ref.ClassCode]
+	if c != layoutBytes {
+		st := hostClassCarrier(c)
+		var sink []uint32
+		return readValue(scalarColType(st), buf, pos, nil, &sink)
+	}
+	tag, err := readU8(buf, pos)
+	if err != nil {
+		return Value{}, err
+	}
+	switch tag {
+	case 0x01:
+		return NullValue(), nil
+	case 0x00:
+		b, err := take(buf, pos, int(ref.Width))
+		if err != nil {
+			return Value{}, err
+		}
+		return ByteaValue(b), nil
+	}
+	return Value{}, newError(DataCorrupted, "invalid host column default tag")
+}
+
+// bindHostDefault tags readHostDefault's carrier value with the column's bound host type.
+func bindHostDefault(e *hostTypeEntry, v Value) Value {
+	switch v.kind {
+	case ValInt:
+		return hostIntValueOf(e, v.num)
+	case ValBytea:
+		return hostValueOf(e, v.str())
+	}
+	return v
 }
 
 // readHostInline decodes a host value's present inline body by its type's class (host-types.md §8):
