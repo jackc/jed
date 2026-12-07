@@ -551,8 +551,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ a declared per-type cost for host input/output; separate storage and semantic
     versions.
 - [ ] **Host table-valued functions** — not yet designed; design in extensibility.md first.
-  _(size: L)_ Host aggregates are designed (extensibility.md §4.2.3) and being built as layout-classes
-  step 6b.
+  _(size: L)_ Host aggregates landed as layout-classes step 6b (extensibility.md §4.2.3).
 - [ ] **Built-in scalar types as preloaded host types** — decided 2026-12-06, not built. →
   [layout-classes.md](spec/design/layout-classes.md) (the engine branches on layout classes, not
   type names; SIMD column kernels stay possible). Its §13 steps, in order; they absorb the
@@ -608,7 +607,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     stored leaf regions (today built from the gathered values); a batch or row kernel's text result
     is not UTF-8 checked as a lane result is (`22021`); a Go host function with a `json` or
     `jsonpath` argument does not resolve (`42883`, `resolvedToScalar` has no case for them).
-  - [ ] Step 6b — host aggregates (§7.5; extensibility.md §4.2.3). _(size: L)_
+  - [x] Step 6b — host aggregates (§7.5; extensibility.md §4.2.3; no format change; all three
+    cores). _(size: L)_ Follow-ons: `merge` (a striped fold or parallel plan), a moving-aggregate
+    inverse, non-strict steps, polymorphic arguments, multi-row step runs at the aggregate-operand
+    sites, host aggregates in the columnar aggregate lane, ordered-set and hypothetical-set host
+    aggregates; the many hand-written built-in name classifiers per core (`isSetReturningName`,
+    `jsonImageClassify`, …) could read `hand_resolved_functions` too.
   - [ ] Step 7 — further built-in types through the registry, each benchmark-gated. _(size: XL)_
   - [ ] SIMD column kernels — per-core, any time after step 1; the route per core is an open
     decision (its §14 item 4).

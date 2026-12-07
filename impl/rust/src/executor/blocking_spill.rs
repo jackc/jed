@@ -1559,6 +1559,9 @@ impl Engine {
 
 fn pack_acc(acc: Acc) -> Row {
     match acc {
+        // The state (NULL before a first value or after a step returned NULL) and whether it has
+        // begun, which tells those two NULLs apart (extensibility.md §4.2.3).
+        Acc::Host { cur, started, .. } => vec![cur, Value::Bool(started)],
         Acc::CountStar(n) | Acc::Count(n) | Acc::RegrCount(n) => vec![Value::Int(n)],
         Acc::SumInt { sum, seen } => vec![Value::Int(sum), Value::Bool(seen)],
         Acc::SumDecimal { sum, seen } => vec![Value::Decimal(sum), Value::Bool(seen)],
@@ -1705,6 +1708,10 @@ fn unpack_acc(spec: &AggSpec, state: &[Value], zone: &crate::timezone::ZoneRef) 
     }
     let mut acc = Acc::from_spec(spec, zone);
     match &mut acc {
+        Acc::Host { cur, started, .. } => {
+            *cur = state[0].clone();
+            *started = flag(1);
+        }
         Acc::CountStar(n) | Acc::Count(n) | Acc::RegrCount(n) => *n = int(0),
         Acc::SumInt { sum, seen } => {
             *sum = int(0);

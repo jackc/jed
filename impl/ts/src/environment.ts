@@ -30,6 +30,7 @@ import {
   newHostFunction,
 } from "./extension.ts";
 import { osKeyEntropy } from "./crypto.ts";
+import { type HostAggEntry, type HostAggregateSpec, newHostAggregate } from "./host_aggregate.ts";
 import {
   copyRegistration,
   type HostCastSpec,
@@ -61,6 +62,8 @@ type Contents = {
   property: PropertyTable | undefined;
   zones: Map<string, Zone>;
   functions: readonly HostFuncEntry[];
+  // The host aggregates (extensibility.md §4.2.3), in registration order.
+  aggregates: readonly HostAggEntry[];
   // The host types, casts and operators (host-types.md). The builder owns its entries; build() and
   // toBuilder() copy them (freezeHosts), so an environment never sees a later registration.
   hosts: HostRegistration;
@@ -70,11 +73,12 @@ type Contents = {
 };
 
 // freezeHosts copies a builder's host registrations: the host type entries are copied and every
-// signature type in the functions, casts, operators and opclasses re-pointed to the copies.
+// signature type in the functions, aggregates, casts, operators and opclasses re-pointed to the copies.
 function freezeHosts(
   functions: readonly HostFuncEntry[],
+  aggregates: readonly HostAggEntry[],
   hosts: HostRegistration,
-): { functions: HostFuncEntry[]; hosts: HostRegistration } {
+): { functions: HostFuncEntry[]; aggregates: HostAggEntry[]; hosts: HostRegistration } {
   const remap = new Map<HostTypeEntry, HostTypeEntry>();
   const copied = copyRegistration(hosts, remap);
   return {
@@ -86,6 +90,7 @@ function freezeHosts(
             remapSig(f.result, remap),
           ),
     ),
+    aggregates: aggregates.map((a) => a.remapped(remap)),
     hosts: copied,
   };
 }
@@ -124,6 +129,7 @@ function emptyContents(): Contents {
     property: undefined,
     zones: new Map(),
     functions: [],
+    aggregates: [],
     hosts: { types: [], casts: [], operators: [] },
     random: osRandomSource(),
     clock: wallClock(),
@@ -163,8 +169,14 @@ export class Environment {
     }
     this.zoneSetFolded = folded;
     this.hostFunctionSet =
-      c.functions.length > 0 || c.hosts.types.length > 0
-        ? new HostFunctions(c.functions, c.hosts.types, c.hosts.casts, c.hosts.operators)
+      c.functions.length > 0 || c.hosts.types.length > 0 || c.aggregates.length > 0
+        ? new HostFunctions(
+            c.functions,
+            c.hosts.types,
+            c.hosts.casts,
+            c.hosts.operators,
+            c.aggregates,
+          )
         : null;
     this.random = c.random;
     this.clock = c.clock;
@@ -185,7 +197,7 @@ export class Environment {
   // copied). Building it unchanged yields an equivalent environment; this one is never affected.
   toBuilder(): EnvironmentBuilder {
     const hs = this.hostFunctionSet;
-    const thawed = freezeHosts(hs?.entries() ?? [], {
+    const thawed = freezeHosts(hs?.entries() ?? [], hs?.aggregates ?? [], {
       types: [...(hs?.types ?? [])],
       casts: [...(hs?.casts ?? [])],
       operators: [...(hs?.operators ?? [])],
@@ -195,6 +207,7 @@ export class Environment {
       property: this.propertyTable,
       zones: new Map(this.zoneSet),
       functions: thawed.functions,
+      aggregates: thawed.aggregates,
       hosts: thawed.hosts,
       random: this.random,
       clock: this.clock,
@@ -327,8 +340,32 @@ export class EnvironmentBuilder {
   // signatures, strict, a single-row or batch kernel. 22023 on a negative cost or not exactly one
   // kernel, 42704 on an unknown type, 42723 on a duplicate (name, argTypes) signature.
   registerFunction(spec: HostFunctionSpec): this {
-    const entry = newHostFunction(this.contents.functions, this.contents.hosts.types, spec);
+    const entry = newHostFunction(
+      this.contents.functions,
+      this.contents.hosts.types,
+      spec,
+      this.contents.aggregates.map((a) => a.name),
+    );
     this.contents.functions = [...this.contents.functions, entry];
+    return this;
+  }
+
+  // registerAggregate registers a host aggregate (spec/design/extensibility.md §4.2.3), callable from
+  // SQL by its name wherever a built-in aggregate may be called; a name may be overloaded across
+  // argument types. 42704 for an unknown argument, state or result type name; 22023 for a negative
+  // cost, no argument types, not exactly one of step / laneStep, a lane step over a type with no lane
+  // form, no final when the state type is not the result type, no initial state when the first
+  // argument type is not the state type, or an initial state that is NULL or not of the state type;
+  // 42723 when an aggregate with the same name and argument types is already registered or the name is
+  // a built-in function's (other than a plain aggregate's) or a host function's.
+  registerAggregate(spec: HostAggregateSpec): this {
+    const entry = newHostAggregate(
+      this.contents.aggregates,
+      this.contents.functions.map((f) => f.name),
+      this.contents.hosts.types,
+      spec,
+    );
+    this.contents.aggregates = [...this.contents.aggregates, entry];
     return this;
   }
 
@@ -390,12 +427,13 @@ export class EnvironmentBuilder {
   // build returns an immutable Environment holding a snapshot of the builder's contents.
   build(): Environment {
     const c = this.contents;
-    const frozen = freezeHosts(c.functions, c.hosts);
+    const frozen = freezeHosts(c.functions, c.aggregates, c.hosts);
     return new Environment({
       collations: new Map(c.collations),
       property: c.property,
       zones: new Map(c.zones),
       functions: frozen.functions,
+      aggregates: frozen.aggregates,
       hosts: frozen.hosts,
       random: c.random,
       clock: c.clock,

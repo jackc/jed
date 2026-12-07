@@ -16,7 +16,10 @@ pub(crate) fn generated_expr_of(def: &crate::ast::GeneratedDef) -> DefaultExpr {
 /// The structural rejections for a generation expression (generated-columns.md §2 step 1), one
 /// depth-first pre-walk before resolution, as for a `CHECK`: a subquery or set-returning function
 /// is `0A000`, an aggregate `42803`, a window call `42P20`, a bind parameter `42P02`.
-pub(crate) fn reject_generated_structure(e: &Expr) -> Result<()> {
+pub(crate) fn reject_generated_structure(
+    e: &Expr,
+    hosts: &crate::extension::ExtensionRegistry,
+) -> Result<()> {
     if index_expr_has_subquery_shallow(e) {
         return Err(EngineError::new(
             SqlState::FeatureNotSupported,
@@ -42,7 +45,7 @@ pub(crate) fn reject_generated_structure(e: &Expr) -> Result<()> {
                 "window functions are not allowed in column generation expressions",
             ));
         }
-        if is_aggregate_name(name) {
+        if is_aggregate_call(name, hosts) {
             return Err(EngineError::new(
                 SqlState::GroupingError,
                 "aggregate functions are not allowed in column generation expressions",
@@ -57,7 +60,7 @@ pub(crate) fn reject_generated_structure(e: &Expr) -> Result<()> {
     }
     expr_children(e)
         .into_iter()
-        .try_for_each(reject_generated_structure)
+        .try_for_each(|c| reject_generated_structure(c, hosts))
 }
 
 /// The direct sub-expressions of `e` a row-level walk descends into (a subquery's body is not
@@ -224,7 +227,7 @@ impl Engine {
             .generated
             .as_ref()
             .expect("admit_generated_expr on a generated column");
-        reject_generated_structure(&ge.expr)?;
+        reject_generated_structure(&ge.expr, self.session.env.functions())?;
         let raw = raw_generated_table(table);
         let scope = Scope::single(self, &raw);
         let mut pt = ParamTypes::for_index();

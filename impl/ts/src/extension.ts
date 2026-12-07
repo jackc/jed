@@ -26,6 +26,7 @@
 // (cost.md §6 design (a)) is charged per call.
 
 import { type EngineError, engineError } from "./errors.ts";
+import type { HostAggEntry } from "./host_aggregate.ts";
 import type { ScalarType, Type } from "./types.ts";
 import { Decimal } from "./decimal.ts";
 import { decimalValue, float64Value, type Value } from "./value.ts";
@@ -392,17 +393,7 @@ export class HostFuncEntry {
   // f64 one. Integer widths share one value form, so integer widening needs nothing. The kernel
   // only ever sees values of its declared types.
   private coerceArg(i: number, v: Value): Value {
-    const t = this.argTypes[i]!;
-    if (sigIsHost(t)) {
-      // A host argument is bound to the declared type (an implicit cast's result carries its own).
-      if (v.kind === "host" && v.entry !== t) return retagHost(v, t);
-      return v;
-    }
-    if (t === "decimal" && v.kind === "int") return decimalValue(Decimal.fromBigInt(v.int));
-    if (t === "f64" && v.kind === "f32") return float64Value(v.value);
-    // A uuid argument reaches the kernel in the API's uuid form (host-types.md §2.2).
-    if (t === "uuid" && v.kind === "host") return { kind: "uuid", bytes: v.body! };
-    return v;
+    return coerceSigArg(this.argTypes[i]!, v);
   }
 
   // Whether any column of a batch holds a value coerceArg converts.
@@ -424,18 +415,34 @@ export class HostFuncEntry {
   }
 }
 
+// coerceSigArg converts v to declared type t as a host function's argument is converted — shared by
+// host functions and host aggregates (extensibility.md §4.2.3).
+export function coerceSigArg(t: HostSig, v: Value): Value {
+  if (sigIsHost(t)) {
+    // A host argument is bound to the declared type (an implicit cast's result carries its own).
+    if (v.kind === "host" && v.entry !== t) return retagHost(v, t);
+    return v;
+  }
+  if (t === "decimal" && v.kind === "int") return decimalValue(Decimal.fromBigInt(v.int));
+  if (t === "f64" && v.kind === "f32") return float64Value(v.value);
+  // A uuid argument reaches the kernel in the API's uuid form (host-types.md §2.2).
+  if (t === "uuid" && v.kind === "host") return { kind: "uuid", bytes: v.body! };
+  return v;
+}
+
 // newHostFunction validates a host scalar-function registration against the functions already
 // registered (`existing`) and returns its defaults-resolved entry — the check behind
 // EnvironmentBuilder.registerFunction (spec/design/environment.md §5). Throws on a negative cost or not
 // exactly one of kernel / batchKernel / laneKernel (22023), an unknown argument/result type (42704), a
 // lane kernel over a type with no lane form (22023), or a second
-// function with an identical (name, argTypes) signature (42723 — signature-level, not name-level: a
-// host may overload a name across argument types, §4.2). A signature that shadows a built-in is
+// function with an identical (name, argTypes) signature or a host aggregate's name (42723 —
+// signature-level, not name-level: a host may overload a name across argument types, §4.2). A signature that shadows a built-in is
 // accepted but never reached (built-ins win).
 export function newHostFunction(
   existing: readonly HostFuncEntry[],
   types: readonly HostTypeEntry[],
   spec: HostFunctionSpec,
+  aggregateNames: readonly string[] = [],
 ): HostFuncEntry {
   const name = spec.name; // exact — host-API names are verbatim (grammar.md §3)
   const cost = spec.cost ?? 1n;
@@ -473,6 +480,12 @@ export function newHostFunction(
     );
   }
   const laneForms = laneKernel === null ? null : resolveLaneForms(name, argTypes, result);
+  // A host aggregate's name is an aggregate's (extensibility.md §4.2.3): no function may take it.
+  if (aggregateNames.includes(name))
+    throw engineError(
+      "duplicate_function",
+      `host function ${name}: a host aggregate has this name`,
+    );
   for (const g of existing)
     if (g.name === name && sameSig(g.argTypes, argTypes))
       throw engineError(
@@ -504,6 +517,8 @@ export class HostFunctions {
   private readonly typesByName: Map<string, HostTypeEntry>;
   readonly casts: readonly HostCastEntry[];
   readonly operators: readonly HostOperatorEntry[];
+  // Every registered host aggregate (extensibility.md §4.2.3); an index is its id.
+  readonly aggregates: readonly HostAggEntry[];
   // The unavailable placeholders bindType makes for persisted identities the environment does not
   // provide, keyed by name, component and version, so every reference to one identity shares one.
   private readonly placeholders = new Map<string, HostTypeEntry>();
@@ -513,12 +528,37 @@ export class HostFunctions {
     types: readonly HostTypeEntry[] = [],
     casts: readonly HostCastEntry[] = [],
     operators: readonly HostOperatorEntry[] = [],
+    aggregates: readonly HostAggEntry[] = [],
   ) {
     this.functions = functions;
     this.types = types;
     this.typesByName = new Map(types.map((t) => [t.name, t]));
     this.casts = casts;
     this.operators = operators;
+    this.aggregates = aggregates;
+  }
+
+  // isAggregate reports whether a host aggregate of this name is registered — the classification
+  // gate beside the built-in aggregate names (isAggregateCall).
+  isAggregate(name: string): boolean {
+    return this.aggregates.some((a) => a.name === name);
+  }
+
+  // aggregateOverloads lists the ids of every host aggregate with this name and arity, in
+  // registration order.
+  aggregateOverloads(name: string, arity: number): number[] {
+    const ids: number[] = [];
+    this.aggregates.forEach((a, id) => {
+      if (a.name === name && a.argTypes.length === arity) ids.push(id);
+    });
+    return ids;
+  }
+
+  // aggregateAt is the registered aggregate at id.
+  aggregateAt(id: number): HostAggEntry {
+    const a = this.aggregates[id];
+    if (!a) throw new Error(`host aggregate id ${id} out of range`);
+    return a;
   }
 
   // hostType looks up a registered host type by name; null if none.

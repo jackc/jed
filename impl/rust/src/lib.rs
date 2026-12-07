@@ -53,6 +53,7 @@ mod formatting_num;
 mod gin_jsonpath;
 mod gin_runs;
 mod gist;
+mod host_aggregate;
 mod host_type;
 pub mod hostext;
 mod idle_flush;
@@ -137,6 +138,10 @@ pub use environment::{Environment, EnvironmentBuilder};
 // `EnvironmentBuilder`.
 pub use extension::{
     HostBatchKernel, HostFunction, HostKernel, HostLaneKernel, Lane, LaneError, LaneOut, Volatility,
+};
+// Host aggregates (spec/design/extensibility.md §4.2.3).
+pub use host_aggregate::{
+    HostAggregate, HostAggregateFinal, HostAggregateLaneStep, HostAggregateStep,
 };
 // Host types, casts, operators and GiST opclasses (spec/design/host-types.md).
 pub use host_type::{
@@ -1061,6 +1066,8 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "host.typmods",
     // Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
     "host.lane_kernels",
+    // Host aggregates (extensibility.md §4.2.3).
+    "host.aggregates",
     "func.local_clock",
     "grammar.datetime_typmod_zone_literal",
     // interval ± interval → interval and unary minus (interval.md §5).

@@ -3,12 +3,13 @@
 //! `OVER w`) into inline definitions (window.md §3).
 
 use super::*;
+use crate::extension::ExtensionRegistry;
 
 /// Whether any select item contains an aggregate call — i.e. this is an aggregate query.
-pub(crate) fn items_have_aggregate(items: &SelectItems) -> bool {
+pub(crate) fn items_have_aggregate(items: &SelectItems, hosts: &ExtensionRegistry) -> bool {
     match items {
         SelectItems::All(_) => false,
-        SelectItems::Items(items) => items.iter().any(|it| expr_has_aggregate(&it.expr)),
+        SelectItems::Items(items) => items.iter().any(|it| expr_has_aggregate(&it.expr, hosts)),
     }
 }
 
@@ -17,17 +18,22 @@ pub(crate) fn items_have_aggregate(items: &SelectItems) -> bool {
 /// whole-table aggregate if there is no GROUP BY), exactly as a top-level aggregate would, so the
 /// window keys resolve against the grouped row. Used by both the inline-`over` walk in
 /// `expr_has_aggregate` and the WINDOW-clause scan that computes `is_agg`.
-pub(crate) fn window_def_has_aggregate(wd: &WindowDef) -> bool {
-    wd.partition.iter().any(expr_has_aggregate)
-        || wd.order.iter().any(|k| expr_has_aggregate(&k.expr))
+pub(crate) fn window_def_has_aggregate(wd: &WindowDef, hosts: &ExtensionRegistry) -> bool {
+    wd.partition.iter().any(|x| expr_has_aggregate(x, hosts))
+        || wd.order.iter().any(|k| expr_has_aggregate(&k.expr, hosts))
 }
 
 /// Whether any WINDOW-clause entry's keys contain an aggregate (`WINDOW w AS (ORDER BY sum(x))`),
 /// which — like a top-level aggregate — makes the query an aggregate query (spec/design/window.md
 /// §5.1). The entries are still named references at this point (the OVER-name desugar runs later), so
 /// the WINDOW clause is scanned directly.
-pub(crate) fn windows_have_aggregate(windows: &[(String, WindowDef)]) -> bool {
-    windows.iter().any(|(_, wd)| window_def_has_aggregate(wd))
+pub(crate) fn windows_have_aggregate(
+    windows: &[(String, WindowDef)],
+    hosts: &ExtensionRegistry,
+) -> bool {
+    windows
+        .iter()
+        .any(|(_, wd)| window_def_has_aggregate(wd, hosts))
 }
 
 /// The sub-expressions of one AST subscript spec (an index, or a slice's present bounds) — for the
@@ -41,7 +47,7 @@ pub(crate) fn subscript_spec_exprs(s: &SubscriptSpec) -> Vec<&Expr> {
 
 /// Whether an expression tree contains an AGGREGATE call anywhere. A scalar-function call is
 /// not itself an aggregate, but may CONTAIN one (`abs(sum(x))`), so its arguments are walked.
-pub(crate) fn expr_has_aggregate(e: &Expr) -> bool {
+pub(crate) fn expr_has_aggregate(e: &Expr, hosts: &ExtensionRegistry) -> bool {
     match e {
         Expr::FuncCall {
             name,
@@ -57,22 +63,26 @@ pub(crate) fn expr_has_aggregate(e: &Expr) -> bool {
             // aggregate INSIDE its inline window definition's keys (`rank() OVER (ORDER BY sum(x))`)
             // does — those keys resolve against the grouped row (§5.1). A hypothetical-set name with a
             // WITHIN GROUP clause (`rank(x) WITHIN GROUP (…)`) is an aggregate (aggregates.md §19).
-            (over.is_none() && over_name.is_none() && is_aggregate_name(name))
+            (over.is_none() && over_name.is_none() && is_aggregate_call(name, hosts))
                 || (within_group.is_some() && is_hypothetical_set_name(name))
-                || args.iter().any(expr_has_aggregate)
-                || over.as_deref().is_some_and(window_def_has_aggregate)
+                || args.iter().any(|x| expr_has_aggregate(x, hosts))
+                || over
+                    .as_deref()
+                    .is_some_and(|w| window_def_has_aggregate(w, hosts))
         }
         Expr::Column(_, _)
         | Expr::QualifiedColumn { .. }
         | Expr::Literal(_, _)
         | Expr::TypedLiteral { .. }
         | Expr::Param(_, _) => false,
-        Expr::Cast { inner, .. } | Expr::Extract { source: inner, .. } => expr_has_aggregate(inner),
-        Expr::Collate { inner, .. } => expr_has_aggregate(inner),
-        Expr::Unary { operand, .. } => expr_has_aggregate(operand),
+        Expr::Cast { inner, .. } | Expr::Extract { source: inner, .. } => {
+            expr_has_aggregate(inner, hosts)
+        }
+        Expr::Collate { inner, .. } => expr_has_aggregate(inner, hosts),
+        Expr::Unary { operand, .. } => expr_has_aggregate(operand, hosts),
         Expr::IsNull { operand, .. }
         | Expr::IsJson { operand, .. }
-        | Expr::JsonCtor { operand, .. } => expr_has_aggregate(operand),
+        | Expr::JsonCtor { operand, .. } => expr_has_aggregate(operand, hosts),
         Expr::JsonExists {
             ctx, path, passing, ..
         }
@@ -82,32 +92,40 @@ pub(crate) fn expr_has_aggregate(e: &Expr) -> bool {
         | Expr::JsonQuery {
             ctx, path, passing, ..
         } => {
-            expr_has_aggregate(ctx)
-                || expr_has_aggregate(path)
-                || passing.iter().any(|p| expr_has_aggregate(&p.expr))
+            expr_has_aggregate(ctx, hosts)
+                || expr_has_aggregate(path, hosts)
+                || passing.iter().any(|p| expr_has_aggregate(&p.expr, hosts))
         }
         Expr::Binary { lhs, rhs, .. } | Expr::IsDistinctFrom { lhs, rhs, .. } => {
-            expr_has_aggregate(lhs) || expr_has_aggregate(rhs)
+            expr_has_aggregate(lhs, hosts) || expr_has_aggregate(rhs, hosts)
         }
         Expr::In { lhs, list, .. } => {
-            expr_has_aggregate(lhs) || list.iter().any(expr_has_aggregate)
+            expr_has_aggregate(lhs, hosts) || list.iter().any(|x| expr_has_aggregate(x, hosts))
         }
-        Expr::Quantified { lhs, array, .. } => expr_has_aggregate(lhs) || expr_has_aggregate(array),
+        Expr::Quantified { lhs, array, .. } => {
+            expr_has_aggregate(lhs, hosts) || expr_has_aggregate(array, hosts)
+        }
         Expr::Between { lhs, lo, hi, .. } => {
-            expr_has_aggregate(lhs) || expr_has_aggregate(lo) || expr_has_aggregate(hi)
+            expr_has_aggregate(lhs, hosts)
+                || expr_has_aggregate(lo, hosts)
+                || expr_has_aggregate(hi, hosts)
         }
         Expr::Like { lhs, rhs, .. } | Expr::Regex { lhs, rhs, .. } => {
-            expr_has_aggregate(lhs) || expr_has_aggregate(rhs)
+            expr_has_aggregate(lhs, hosts) || expr_has_aggregate(rhs, hosts)
         }
-        Expr::Row(items, _) | Expr::Array(items, _) => items.iter().any(expr_has_aggregate),
-        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => expr_has_aggregate(base),
+        Expr::Row(items, _) | Expr::Array(items, _) => {
+            items.iter().any(|x| expr_has_aggregate(x, hosts))
+        }
+        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => {
+            expr_has_aggregate(base, hosts)
+        }
         Expr::QualifiedStar { .. } => false,
         Expr::Subscript { base, subscripts } => {
-            expr_has_aggregate(base)
+            expr_has_aggregate(base, hosts)
                 || subscripts
                     .iter()
                     .flat_map(subscript_spec_exprs)
-                    .any(expr_has_aggregate)
+                    .any(|x| expr_has_aggregate(x, hosts))
         }
         Expr::Case {
             operand,
@@ -115,15 +133,17 @@ pub(crate) fn expr_has_aggregate(e: &Expr) -> bool {
             els,
             ..
         } => {
-            operand.as_deref().is_some_and(expr_has_aggregate)
+            operand
+                .as_deref()
+                .is_some_and(|x| expr_has_aggregate(x, hosts))
                 || whens
                     .iter()
-                    .any(|(c, r)| expr_has_aggregate(c) || expr_has_aggregate(r))
-                || els.as_deref().is_some_and(expr_has_aggregate)
+                    .any(|(c, r)| expr_has_aggregate(c, hosts) || expr_has_aggregate(r, hosts))
+                || els.as_deref().is_some_and(|x| expr_has_aggregate(x, hosts))
         }
-        Expr::Coalesce(args, _) => args.iter().any(expr_has_aggregate),
+        Expr::Coalesce(args, _) => args.iter().any(|x| expr_has_aggregate(x, hosts)),
         Expr::GreatestLeast { args, .. } | Expr::NullIf { args, .. } => {
-            args.iter().any(expr_has_aggregate)
+            args.iter().any(|x| expr_has_aggregate(x, hosts))
         }
         // A subquery is an independent query: an aggregate INSIDE it does not make the OUTER query
         // an aggregate query (the outer reference, if any, is just a constant to the subquery).

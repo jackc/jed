@@ -29,6 +29,7 @@ pub(crate) fn analyze_recursive_cte(
     name: &str,
     body: &QueryExpr,
     search_cycle: bool,
+    hosts: &crate::extension::ExtensionRegistry,
 ) -> Result<CteShape> {
     if count_self_refs_query(body, name) == 0 {
         return Ok(CteShape::NonRecursive);
@@ -63,6 +64,7 @@ pub(crate) fn analyze_recursive_cte(
     // checkWellFormedRecursion, one context-carrying walk per term — recursive-cte.md §6).
     RecursionWalk {
         name,
+        hosts,
         refs: 0,
         aggregate_level: false,
     }
@@ -84,6 +86,7 @@ pub(crate) fn analyze_recursive_cte(
     }
     let mut walk = RecursionWalk {
         name,
+        hosts,
         refs: 0,
         aggregate_level: false,
     };
@@ -144,6 +147,8 @@ enum RecursionContext {
 /// first offending reference is the one PostgreSQL reports.
 struct RecursionWalk<'a> {
     name: &'a str,
+    /// The environment's host registry, so a host aggregate counts as an aggregate.
+    hosts: &'a crate::extension::ExtensionRegistry,
     refs: usize,
     /// Whether the SELECT that reads the self-reference directly has an aggregate.
     aggregate_level: bool,
@@ -295,8 +300,11 @@ impl RecursionWalk<'_> {
             if self.refs > 1 {
                 return Err(self.reference_error(RecursionContext::Ok));
             }
-            self.aggregate_level = items_have_aggregate(&owner.items)
-                || owner.having.as_ref().is_some_and(expr_has_aggregate);
+            self.aggregate_level = items_have_aggregate(&owner.items, self.hosts)
+                || owner
+                    .having
+                    .as_ref()
+                    .is_some_and(|h| expr_has_aggregate(h, self.hosts));
             return Ok(());
         }
         // A derived table is walked in the item's own context; a table function's or VALUES list's

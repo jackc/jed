@@ -6,8 +6,8 @@
 //! modifier (§2.5) — `bounded` (`varbytes`, a length) and `step64` (`int64`, a step) — with a few
 //! functions, casts and an operator, so the corpus can exercise every class's bytes, keys and plans,
 //! a host type's unification with a built-in one, and typmods — and five functions with lane kernels
-//! (extensibility.md §4.2.1 "Lane kernels"), one or more per lane form. It has no PostgreSQL
-//! counterpart.
+//! (extensibility.md §4.2.1 "Lane kernels"), one or more per lane form — and six aggregates
+//! (extensibility.md §4.2.3) covering the folding rules. It has no PostgreSQL counterpart.
 //!
 //! ```
 //! let env = jed::hostext::layouts::register(jed::Environment::builder())?.build();
@@ -15,8 +15,9 @@
 //! ```
 
 use crate::{
-    CastContext, EngineError, EnvironmentBuilder, HostFunction, HostIntClass, HostKernel,
-    HostLaneKernel, HostType, Lane, LaneError, LaneOut, Result, SqlState, Value, Volatility,
+    CastContext, EngineError, EnvironmentBuilder, HostAggregate, HostFunction, HostIntClass,
+    HostKernel, HostLaneKernel, HostType, HostTypeHandle, Lane, LaneError, LaneOut, Result,
+    SqlState, Value, Volatility,
 };
 
 /// The component identity recorded for every type and function.
@@ -272,13 +273,146 @@ fn lane_functions() -> Vec<LaneFunction> {
     ]
 }
 
+/// The sum of two `ord64` values, `22003` on overflow.
+fn ord_sum(a: i64, b: i64) -> Result<i64> {
+    a.checked_add(b)
+        .ok_or_else(|| EngineError::new(SqlState::NumericValueOutOfRange, "ord64 out of range"))
+}
+
+/// The extension's six aggregates (host-types.md §11.1), each with the default cost and a component
+/// identity in the functions' style.
+fn aggregates(
+    ord64: HostTypeHandle,
+    hex8: HostTypeHandle,
+    label: HostTypeHandle,
+) -> Vec<HostAggregate> {
+    let ord_step = |ord64: HostTypeHandle| -> crate::HostAggregateStep {
+        Box::new(move |state: &Value, args: &[Value]| {
+            let a = state.as_host_int().unwrap_or_default();
+            let b = args[0].as_host_int().unwrap_or_default();
+            Ok(ord64.int_value(ord_sum(a, b)?))
+        })
+    };
+    let label_out = label.clone();
+    vec![
+        // ord_sum(ord64) → ord64: no initial state, so the first value is the state.
+        HostAggregate::new(
+            "ord_sum",
+            vec!["ord64"],
+            "ord64",
+            "ord64",
+            ord_step(ord64.clone()),
+        )
+        .component_id(component_of("ord_sum", &["ord64"])),
+        // sum(ord32) → ord64: overloads the built-in sum; the state starts at #0.
+        HostAggregate::new(
+            "sum",
+            vec!["ord32"],
+            "ord64",
+            "ord64",
+            ord_step(ord64.clone()),
+        )
+        .initial(ord64.int_value(0))
+        .component_id(component_of("sum", &["ord32"])),
+        // lane_sumsq(i64) → i64: the sum of squares over an int64 lane.
+        HostAggregate::lanes(
+            "lane_sumsq",
+            vec!["i64"],
+            "i64",
+            "i64",
+            Box::new(|state: &Value, args: &[Lane<'_>]| {
+                let mut acc = int_arg(state);
+                for (i, &v) in args[0].as_i64().iter().enumerate() {
+                    let fail = || {
+                        lane_fail(
+                            i,
+                            SqlState::NumericValueOutOfRange,
+                            "lane_sumsq out of range",
+                        )
+                    };
+                    let sq = v.checked_mul(v).ok_or_else(fail)?;
+                    acc = acc.checked_add(sq).ok_or_else(fail)?;
+                }
+                Ok(Value::Int(acc))
+            }),
+        )
+        .initial(Value::Int(0))
+        .component_id(component_of("lane_sumsq", &["i64"])),
+        // hex_xor(hex8) → hex8: the bytewise XOR over a bytes(8) lane; the first value is the state.
+        HostAggregate::lanes(
+            "hex_xor",
+            vec!["hex8"],
+            "hex8",
+            "hex8",
+            Box::new(move |state: &Value, args: &[Lane<'_>]| {
+                let mut acc = state.host_body().unwrap_or_default().to_vec();
+                if let Lane::Fixed { bytes, stride } = args[0] {
+                    for row in bytes.chunks(stride) {
+                        for (a, b) in acc.iter_mut().zip(row) {
+                            *a ^= *b;
+                        }
+                    }
+                }
+                Ok(hex8.value(acc))
+            }),
+        )
+        .component_id(component_of("hex_xor", &["hex8"])),
+        // label_join(label) → text: the labels joined with ',' in fold order, bracketed by the final.
+        HostAggregate::new(
+            "label_join",
+            vec!["label"],
+            "label",
+            "text",
+            Box::new(move |state: &Value, args: &[Value]| {
+                let mut acc = state.host_body().unwrap_or_default().to_vec();
+                if !acc.is_empty() {
+                    acc.push(b',');
+                }
+                acc.extend_from_slice(args[0].host_body().unwrap_or_default());
+                Ok(label.value(acc))
+            }),
+        )
+        .initial(label_out.value(Vec::new()))
+        .final_fn(Box::new(|state: &Value| {
+            let body = String::from_utf8_lossy(state.host_body().unwrap_or_default());
+            Ok(Value::Text(format!("[{body}]")))
+        }))
+        .order_dependent()
+        .component_id(component_of("label_join", &["label"])),
+        // sum_until_neg(i64) → i64: the sum, until a negative value makes the state NULL for good.
+        HostAggregate::new(
+            "sum_until_neg",
+            vec!["i64"],
+            "i64",
+            "i64",
+            Box::new(|state: &Value, args: &[Value]| {
+                let v = int_arg(&args[0]);
+                if v < 0 {
+                    return Ok(Value::Null);
+                }
+                int_arg(state)
+                    .checked_add(v)
+                    .map(Value::Int)
+                    .ok_or_else(|| {
+                        EngineError::new(
+                            SqlState::NumericValueOutOfRange,
+                            "sum_until_neg out of range",
+                        )
+                    })
+            }),
+        )
+        .initial(Value::Int(0))
+        .component_id(component_of("sum_until_neg", &["i64"])),
+    ]
+}
+
 /// A function's component identity: the extension's, its name and its argument types.
 fn component_of(name: &str, args: &[&str]) -> String {
     format!("{COMPONENT_ID}/{name}({})", args.join(","))
 }
 
 /// Add the eleven types, their functions, the `i64`/`ord64` and `i64`/`step64` casts, the implicit
-/// `label → text` cast, `ord64 + i64` and the five lane-kernel functions to `b`.
+/// `label → text` cast, `ord64 + i64`, the five lane-kernel functions and the six aggregates to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -312,6 +446,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         });
     }
     let ord64 = types[2].handle();
+    let agg_ord64 = ord64.clone();
     fs.push(Function {
         name: "ord_add",
         args: vec!["ord64", "i64"],
@@ -409,6 +544,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         result: "i64",
         kernel: Box::new(|args| Ok(Value::Int(args[0].as_host_int().unwrap_or_default()))),
     });
+    let (agg_hex8, agg_label) = (types[4].handle(), types[8].handle());
     for t in types {
         b = b.register_type(t)?;
     }
@@ -433,6 +569,9 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
             .cross_core(true)
             .component_id(id);
         b = b.register_function(hf)?;
+    }
+    for a in aggregates(agg_ord64, agg_hex8, agg_label) {
+        b = b.register_aggregate(a)?;
     }
     Ok(b)
 }

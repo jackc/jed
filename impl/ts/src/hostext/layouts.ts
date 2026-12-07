@@ -6,7 +6,8 @@
 // and step64 (int64, a step) — with a few functions, casts and an operator, so the corpus can exercise
 // every class's bytes, keys and plans, a host type's unification with a built-in one, and typmods —
 // and five functions with lane kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane
-// form. It has no PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
+// form — and six aggregates (extensibility.md §4.2.3) covering the folding rules. It has no PostgreSQL
+// counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
 // errors.
 //
 //   const b = new EnvironmentBuilder();
@@ -16,9 +17,10 @@
 import type { EnvironmentBuilder } from "../environment.ts";
 import { EngineError } from "../errors.ts";
 import type { HostKernel } from "../extension.ts";
+import type { HostAggregateSpec } from "../host_aggregate.ts";
 import { type FixedLane, type HostLaneKernel, HostLaneError, type VarLane } from "../host_lane.ts";
 import { hostIntValue, hostValue } from "../host_type.ts";
-import { byteaValue, intValue, textValue, type Value } from "../value.ts";
+import { byteaValue, intValue, nullValue, textValue, type Value } from "../value.ts";
 
 // LAYOUTS_COMPONENT_ID is the component identity recorded for every type and function.
 export const LAYOUTS_COMPONENT_ID = "jed.example/layouts";
@@ -302,13 +304,124 @@ function laneFunctions(): LaneFn[] {
   ];
 }
 
+// ordSum is the sum of two ord64 values, 22003 on overflow.
+function ordSum(a: bigint, b: bigint): bigint {
+  const s = a + b;
+  if (s < I64_MIN || s > I64_MAX) {
+    throw new EngineError("numeric_value_out_of_range", "ord64 out of range");
+  }
+  return s;
+}
+
+// hostBody is a bytes-class host value's body, copied (a step must not change the engine's value).
+function hostBody(v: Value): Uint8Array {
+  return v.kind === "host" && v.body !== undefined ? v.body.slice() : new Uint8Array(0);
+}
+
+// aggregates are the extension's six aggregates (host-types.md §11.1), each with the default cost and
+// a component identity in the functions' style.
+function aggregates(): HostAggregateSpec[] {
+  const ordStep = (state: Value, args: Value[]): Value =>
+    hostIntValue("ord64", ordSum(hostIntArg(state), hostIntArg(args[0]!)));
+  const specs: HostAggregateSpec[] = [
+    // ord_sum(ord64) → ord64: no initial state, so the first value is the state.
+    { name: "ord_sum", args: ["ord64"], state: "ord64", result: "ord64", step: ordStep },
+    // sum(ord32) → ord64: overloads the built-in sum; the state starts at #0.
+    {
+      name: "sum",
+      args: ["ord32"],
+      state: "ord64",
+      result: "ord64",
+      step: ordStep,
+      initial: hostIntValue("ord64", 0n),
+    },
+    // lane_sumsq(i64) → i64: the sum of squares over an int64 lane.
+    {
+      name: "lane_sumsq",
+      args: ["i64"],
+      state: "i64",
+      result: "i64",
+      laneStep: (state, args) => {
+        let acc = intArg(state);
+        const a = args[0] as BigInt64Array;
+        for (let i = 0; i < a.length; i++) {
+          const v = a[i]!;
+          const sq = v * v;
+          if (sq > I64_MAX)
+            throw laneFail(i, "numeric_value_out_of_range", "lane_sumsq out of range");
+          const s = acc + sq;
+          if (s > I64_MAX)
+            throw laneFail(i, "numeric_value_out_of_range", "lane_sumsq out of range");
+          acc = s;
+        }
+        return intValue(acc);
+      },
+      initial: intValue(0n),
+    },
+    // hex_xor(hex8) → hex8: the bytewise XOR over a bytes(8) lane; the first value is the state.
+    {
+      name: "hex_xor",
+      args: ["hex8"],
+      state: "hex8",
+      result: "hex8",
+      laneStep: (state, args) => {
+        const acc = hostBody(state);
+        const { bytes: inp, stride: n } = args[0] as FixedLane;
+        for (let i = 0; i < inp.length; i += n) {
+          for (let k = 0; k < n; k++) acc[k] = acc[k]! ^ inp[i + k]!;
+        }
+        return hostValue("hex8", acc);
+      },
+    },
+    // label_join(label) → text: the labels joined with ',' in fold order, bracketed by the final.
+    {
+      name: "label_join",
+      args: ["label"],
+      state: "label",
+      result: "text",
+      step: (state, args) => {
+        const acc = hostBody(state);
+        const add = hostBody(args[0]!);
+        const sep = acc.length > 0 ? 1 : 0;
+        const out = new Uint8Array(acc.length + sep + add.length);
+        out.set(acc, 0);
+        if (sep === 1) out[acc.length] = 0x2c; // ','
+        out.set(add, acc.length + sep);
+        return hostValue("label", out);
+      },
+      initial: hostValue("label", new Uint8Array(0)),
+      final: (state) => textValue(`[${textOutput(hostBody(state))}]`),
+      orderDependent: true,
+    },
+    // sum_until_neg(i64) → i64: the sum, until a negative value makes the state NULL for good.
+    {
+      name: "sum_until_neg",
+      args: ["i64"],
+      state: "i64",
+      result: "i64",
+      step: (state, args) => {
+        const v = intArg(args[0]!);
+        if (v < 0n) return nullValue();
+        const s = intArg(state) + v;
+        if (s > I64_MAX) {
+          throw new EngineError("numeric_value_out_of_range", "sum_until_neg out of range");
+        }
+        return intValue(s);
+      },
+      initial: intValue(0n),
+    },
+  ];
+  return specs.map((a) => ({ ...a, componentId: componentOf(a.name, a.args) }));
+}
+
 // componentOf is a function's component identity: the extension's, its name and its argument types.
 function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
 }
 
 // registerLayouts adds the eleven types, their functions, the i64/ord64 and i64/step64 casts, the
-// implicit label → text cast, `ord64 + i64` and the five lane-kernel functions to b.
+// implicit label → text cast, `ord64 + i64`, the five lane-kernel functions and the six aggregates
+// to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -409,5 +522,6 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
       componentId: componentOf(f.name, f.args),
     });
   }
+  for (const a of aggregates()) b.registerAggregate(a);
   return b;
 }

@@ -1,5 +1,6 @@
 import { scalarColType, type TimeZoneDeps } from "./catalog.ts";
 import type { Environment } from "./environment.ts";
+import type { HostFunctions } from "./extension.ts";
 import type { InputZone } from "./timezone.ts";
 import { noteIndexZone } from "./index_dependencies.ts";
 import { noteParamType } from "./plan_params.ts";
@@ -1228,6 +1229,7 @@ export function analyzeRecursiveCte(
   name: string,
   body: QueryExpr,
   searchCycle = false,
+  hosts: HostFunctions | null = null,
 ): { recursive: boolean; unionAll: boolean } {
   if (countSelfRefsQuery(body, name) === 0) {
     return { recursive: false, unionAll: false };
@@ -1247,7 +1249,7 @@ export function analyzeRecursiveCte(
   // The non-recursive (anchor) term — the UNION's left — must not reference the CTE; the
   // recursive term must reference it exactly once, in a valid position (PostgreSQL's
   // checkWellFormedRecursion, one context-carrying walk per term — recursive-cte.md §6).
-  new RecursionWalk(name).query(body.lhs, "nonRecursiveTerm", []);
+  new RecursionWalk(name, hosts).query(body.lhs, "nonRecursiveTerm", []);
   // SEARCH / CYCLE need each side of the UNION to be one SELECT (PostgreSQL's messages and codes).
   if (searchCycle) {
     if (body.lhs.kind === "setOp") {
@@ -1263,7 +1265,7 @@ export function analyzeRecursiveCte(
       );
     }
   }
-  const walk = new RecursionWalk(name);
+  const walk = new RecursionWalk(name, hosts);
   walk.query(body.rhs, "ok", []);
   // An aggregate in the query level that reads the self-reference directly is rejected after the
   // structural walk (PostgreSQL's parse-analysis check, which follows it).
@@ -1317,12 +1319,15 @@ type RecursionContext =
 // reference is the one PostgreSQL reports.
 class RecursionWalk {
   private readonly name: string;
+  // The environment's host registry, so a host aggregate counts as an aggregate.
+  private readonly hosts: HostFunctions | null;
   private refs = 0;
   // Whether the SELECT that reads the self-reference directly has an aggregate.
   aggregateLevel = false;
 
-  constructor(name: string) {
+  constructor(name: string, hosts: HostFunctions | null) {
     this.name = name;
+    this.hosts = hosts;
   }
 
   private referenceError(ctx: RecursionContext): EngineError {
@@ -1446,8 +1451,8 @@ class RecursionWalk {
       this.refs++;
       if (this.refs > 1) throw this.referenceError("ok");
       this.aggregateLevel =
-        itemsHaveAggregate(owner.items) ||
-        (owner.having !== null && exprHasAggregate(owner.having));
+        itemsHaveAggregate(owner.items, this.hosts) ||
+        (owner.having !== null && exprHasAggregate(owner.having, this.hosts));
       return;
     }
     // A derived table is walked in the item's own context; a table function's or VALUES list's

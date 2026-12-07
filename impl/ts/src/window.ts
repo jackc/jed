@@ -35,6 +35,7 @@ import {
   rowKey,
   finalizeAcc,
   foldAccCharged,
+  newHostAcc,
   newAcc,
   storeValue,
   unfoldAcc,
@@ -459,6 +460,9 @@ export function* materializeOrderExprsSteps(
 // aggregate plan, float width, json[b]_agg flags + operand type + session zone, and a text MIN/MAX's
 // comparison collation (spec/design/collation.md §1).
 function windowAcc(spec: WindowSpec, zone: ZoneRef): Acc {
+  // A host window aggregate (extensibility.md §4.2.3): recomputed from the frame's start whenever it
+  // moves, as min/max are (it has no inverse).
+  if (spec.aggPlan === "hostAgg") return newHostAcc(spec.aggHost!);
   const acc = newAcc(
     spec.aggPlan!,
     spec.aggFloatWidth ?? "f64",

@@ -70,6 +70,7 @@ const cases: Record<string, Example> = {
   },
   "host-functions": { output: ["host functions verified"] },
   "host-function-lanes": { output: ["host function lanes verified"] },
+  "host-aggregates": { output: ["north 25 [gift]", "south 4 [bulk]", "host aggregates verified"] },
   "host-types": { output: ["host types verified"] },
   "host-type-classes": { output: ["host type classes verified"] },
   "host-type-keys": { output: ["host type keys verified"] },
@@ -108,8 +109,8 @@ for (const [topic, example] of Object.entries(cases)) {
         }
       }
 
-      // The host-function, host-function-lanes, host-type, host-type-class, host-type-key and
-      // host-type-category tabs
+      // The host-function, host-function-lanes, host-aggregate, host-type, host-type-class,
+      // host-type-key and host-type-category tabs
       // export worker-local registration; they must be loaded through extensionModule, not called in the application
       // process.
       const launcher =
@@ -229,7 +230,25 @@ try {
   await db.close();
 }
 `
-                      : 'await import("./example.ts");\n';
+                      : topic === "host-aggregates"
+                        ? `import assert from "node:assert/strict";
+import { createMemoryDatabase } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.execute("CREATE TABLE sale (id i32 PRIMARY KEY, region text, qty i64, tag text)");
+  await db.execute("INSERT INTO sale VALUES (1, 'north', 3, 'gift'), (2, 'north', 4, NULL), (3, 'south', 2, 'bulk'), (4, 'south', NULL, 'gift')");
+  const rows = await db.all("SELECT region, sum_sq(qty) AS sq, tags(tag ORDER BY tag) FILTER (WHERE qty IS NOT NULL) AS tags FROM sale GROUP BY region ORDER BY region");
+  for (const r of rows) console.log(\`\${r.region} \${r.sq} \${r.tags}\`);
+  assert.deepEqual(rows, [
+    { region: "north", sq: 25n, tags: "[gift]" }, { region: "south", sq: 4n, tags: "[bulk]" },
+  ]);
+  assert.equal((await db.get("SELECT sum_sq(qty) AS sq FROM sale WHERE id > 100")).sq, 0n);
+  console.log("host aggregates verified");
+} finally {
+  await db.close();
+}
+`
+                        : 'await import("./example.ts");\n';
       writeFileSync(join(directory, "run.mjs"), launcher);
       // A leaked execution worker keeps the child alive and fails the timeout.
       const { stdout } = await run(process.execPath, ["run.mjs"], {

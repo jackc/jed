@@ -131,6 +131,16 @@ export function hostExactMatch(
   ids: number[],
   tys: ResolvedType[],
 ): number | null {
+  return hostExactSigMatch((id) => reg.functionAt(id).argTypes, ids, tys);
+}
+
+// hostExactSigMatch is hostExactMatch over candidates whose argument types sigOf reads (a host
+// function's or a host aggregate's — extensibility.md §4.2.3).
+export function hostExactSigMatch(
+  sigOf: (id: number) => readonly HostSig[],
+  ids: number[],
+  tys: ResolvedType[],
+): number | null {
   const sigs: HostSig[] = [];
   for (const t of tys) {
     const sig = sigOfResolved(t);
@@ -138,7 +148,7 @@ export function hostExactMatch(
     sigs.push(sig);
   }
   for (const id of ids) {
-    if (sameSig(reg.functionAt(id).argTypes, sigs)) return id;
+    if (sameSig(sigOf(id), sigs)) return id;
   }
   return null;
 }

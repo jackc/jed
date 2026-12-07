@@ -25,10 +25,12 @@ pub(crate) fn resolve_func_call(
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
     let lname = name.to_string();
+    // A host aggregate's name is an aggregate's here too (extensibility.md §4.2.3).
+    let is_agg = is_aggregate_call(&lname, host_registry(scope));
     // DISTINCT is an aggregate-only modifier: `abs(DISTINCT x)` is 42809 (PG's wrong_object_type,
     // "DISTINCT specified, but <fn> is not an aggregate function" — aggregates.md §5). Checked
     // before the per-kind dispatch so it covers every non-aggregate path (scalar, array, …).
-    if distinct && !is_aggregate_name(&lname) {
+    if distinct && !is_agg {
         return Err(EngineError::new(
             SqlState::WrongObjectType,
             format!("DISTINCT specified, but {lname} is not an aggregate function"),
@@ -37,7 +39,7 @@ pub(crate) fn resolve_func_call(
     // An in-aggregate ORDER BY is aggregate-only too: `abs(x ORDER BY x)` is 42809 (PG's
     // wrong_object_type, "ORDER BY specified, but <fn> is not an aggregate function" — aggregates.md
     // §22). PG checks it between DISTINCT and FILTER.
-    if agg_order.is_some() && !is_aggregate_name(&lname) {
+    if agg_order.is_some() && !is_agg {
         return Err(EngineError::new(
             SqlState::WrongObjectType,
             format!("ORDER BY specified, but {lname} is not an aggregate function"),
@@ -46,7 +48,7 @@ pub(crate) fn resolve_func_call(
     // FILTER is likewise aggregate-only: `abs(x) FILTER (WHERE …)` is 42809 (PG's wrong_object_type,
     // "FILTER specified, but <fn> is not an aggregate function" — aggregates.md §11). Same placement
     // as DISTINCT, so it covers every non-aggregate path before the per-kind dispatch.
-    if filter.is_some() && !is_aggregate_name(&lname) {
+    if filter.is_some() && !is_agg {
         return Err(EngineError::new(
             SqlState::WrongObjectType,
             format!("FILTER specified, but {lname} is not an aggregate function"),
@@ -61,7 +63,7 @@ pub(crate) fn resolve_func_call(
     }
     // A host-registered argument reaches a built-in function's slot through a registered implicit
     // cast (host-types.md §5.2).
-    let slot_args = if is_aggregate_name(&lname) {
+    let slot_args = if is_agg {
         None
     } else {
         host_slot_args(scope, &lname, args, star, agg, params)
@@ -245,7 +247,7 @@ pub(crate) fn resolve_func_call(
     }
     // Otherwise the registry (the catalog descriptor tables) decides whether the name is an
     // aggregate, a scalar function, or undefined — no hand-written name lists (extensibility.md §5).
-    if is_aggregate_name(&lname) {
+    if is_agg {
         reject_named(&lname, arg_names)?;
         let before = collected_agg_count(agg);
         let out = resolve_aggregate(
@@ -1142,14 +1144,43 @@ pub(crate) fn resolve_host_literal_call(
     params: &mut ParamTypes,
 ) -> Result<Option<(RExpr, ResolvedType)>> {
     let registry = scope.catalog.session.env.functions();
+    let sig_of = |id: usize| registry.function(id).arg_types.as_slice();
+    let Some(id) = match_host_literal(
+        scope, name, args, cands, &sig_of, &mut rargs, tys, literals, op, agg, params,
+    )?
+    else {
+        return Ok(None);
+    };
+    params.attempt_unsafe = true;
+    Ok(Some(host_call_node(registry, id, name, rargs, op)))
+}
+
+/// [`resolve_host_literal_call`]'s matching over candidates whose argument types `sig_of` reads (a
+/// host function's or a host aggregate's — extensibility.md §4.2.3): the chosen candidate, its
+/// unknown arguments adopted into `rargs`. `Ok(None)` when none matches.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn match_host_literal<'r>(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    cands: &[usize],
+    sig_of: &dyn Fn(usize) -> &'r [SigType],
+    rargs: &mut [RExpr],
+    tys: &[ResolvedType],
+    literals: &[bool],
+    op: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<usize>> {
+    let registry = scope.catalog.session.env.functions();
     let unknown: Vec<bool> = (0..args.len())
         .map(|i| literals[i] || matches!(tys[i], ResolvedType::Null))
         .collect();
     let mut ids: Vec<usize> = Vec::new();
     let mut slot_types: Vec<&[SigType]> = Vec::new();
     for &id in cands {
-        let f = registry.function(id);
-        let matched = f.arg_types.iter().enumerate().all(|(i, slot)| {
+        let arg_types = sig_of(id);
+        let matched = arg_types.iter().enumerate().all(|(i, slot)| {
             if literals[i] {
                 // A literal is read by a host type's input, or a scalar family's.
                 slot.is_host()
@@ -1160,7 +1191,7 @@ pub(crate) fn resolve_host_literal_call(
         });
         if matched {
             ids.push(id);
-            slot_types.push(&f.arg_types);
+            slot_types.push(arg_types);
         }
     }
     if ids.is_empty() {
@@ -1177,7 +1208,7 @@ pub(crate) fn resolve_host_literal_call(
         return Err(ambiguous_func_overload(name));
     };
     let id = ids[k];
-    for (i, slot) in registry.function(id).arg_types.iter().enumerate() {
+    for (i, slot) in sig_of(id).iter().enumerate() {
         if !unknown[i] {
             continue;
         }
@@ -1192,8 +1223,7 @@ pub(crate) fn resolve_host_literal_call(
             params,
         )?;
     }
-    params.attempt_unsafe = true;
-    Ok(Some(host_call_node(registry, id, name, rargs, op)))
+    Ok(Some(id))
 }
 
 /// PostgreSQL's `func_select_candidate` unknown-position rule over host candidates' declared types
@@ -1355,9 +1385,9 @@ pub(crate) fn decimal_argument(t: &ResolvedType) -> bool {
 
 /// One overload considered by the coercion pass: a built-in catalog row or a host function (by
 /// registry id), its total score, and the type each coerced position converts to.
-struct CoercedCandidate {
-    builtin: Option<&'static OperatorDesc>,
-    host: Option<usize>,
+pub(crate) struct CoercedCandidate {
+    pub(crate) builtin: Option<&'static OperatorDesc>,
+    pub(crate) host: Option<usize>,
     score: u32,
     targets: Vec<Option<ScalarType>>,
     /// Per position, the registered implicit host cast that converts it (host-types.md §6.2).
@@ -1532,6 +1562,43 @@ fn resolve_coerced_call_with(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<Option<(RExpr, ResolvedType)>> {
+    let registry = scope.catalog.session.env.functions();
+    let sig_of = |id: usize| registry.function(id).arg_types.as_slice();
+    let Some((chosen, tys)) = match_coerced(
+        scope, name, args, host_ids, &sig_of, builtins, op, rargs, tys, agg, params,
+    )?
+    else {
+        return Ok(None);
+    };
+    let rargs = std::mem::take(rargs);
+    if let Some(desc) = chosen.builtin {
+        return adopt_scalar_overload(scope, name, args, desc, rargs, tys, None, agg, params)
+            .map(Some);
+    }
+    let id = chosen.host.expect("a host candidate");
+    params.attempt_unsafe = true;
+    Ok(Some(host_call_node(registry, id, name, rargs, op)))
+}
+
+/// The coercion pass of [`resolve_coerced_call_with`] over the built-in rows (when `builtins`) and
+/// the host candidates `host_ids`, whose argument types `sig_of` reads (a host function's or a host
+/// aggregate's — extensibility.md §4.2.3): the chosen candidate and the argument types after its
+/// coercions, `rargs` rewritten for them (a re-resolved literal, a cast node, an unknown argument
+/// adopting its host slot). `Ok(None)` when no candidate admits the call.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn match_coerced<'r>(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    host_ids: &[usize],
+    sig_of: &dyn Fn(usize) -> &'r [SigType],
+    builtins: bool,
+    op: bool,
+    rargs: &mut [RExpr],
+    tys: &[ResolvedType],
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(CoercedCandidate, Vec<ResolvedType>)>> {
     let srcs: Vec<ArgSource> = std::iter::zip(args, tys)
         .map(|(e, t)| arg_source(e, t))
         .collect();
@@ -1548,7 +1615,7 @@ fn resolve_coerced_call_with(
     };
     let registry = scope.catalog.session.env.functions();
     for &id in host_ids {
-        if let Some(c) = score_host(registry, id, &registry.function(id).arg_types, &srcs) {
+        if let Some(c) = score_host(registry, id, sig_of(id), &srcs) {
             cands.push(c);
         }
     }
@@ -1576,12 +1643,7 @@ fn resolve_coerced_call_with(
     } else {
         let slots: Vec<&[SigType]> = cands
             .iter()
-            .map(|c| {
-                registry
-                    .function(c.host.expect("a host candidate"))
-                    .arg_types
-                    .as_slice()
-            })
+            .map(|c| sig_of(c.host.expect("a host candidate")))
             .collect();
         let extra = if op && !unknown.contains(&false) {
             builtin_operator_slots(name)
@@ -1593,7 +1655,6 @@ fn resolve_coerced_call_with(
         };
         cands.swap_remove(k)
     };
-    let mut rargs = std::mem::take(rargs);
     let mut tys = tys.to_vec();
     // Adopt the coerced types. A bare numeric constant is resolved again in its slot's type (an
     // f64 or f32 float slot, a narrower host integer), as literal adaptation; an integer bound for
@@ -1625,13 +1686,12 @@ fn resolve_coerced_call_with(
             tys[i] = resolved_type_of(to);
         }
     }
-    if let Some(desc) = chosen.builtin {
-        return adopt_scalar_overload(scope, name, args, desc, rargs, tys, None, agg, params)
-            .map(Some);
+    if chosen.builtin.is_some() {
+        return Ok(Some((chosen, tys)));
     }
     let id = chosen.host.expect("a host candidate");
     // An unknown-typed argument adopts its slot's declared type (functions.md §9.1).
-    for (i, slot) in registry.function(id).arg_types.iter().enumerate() {
+    for (i, slot) in sig_of(id).iter().enumerate() {
         if unknown[i] {
             tys[i] = adopt_unknown_arg(
                 scope,
@@ -1642,8 +1702,7 @@ fn resolve_coerced_call_with(
             )?;
         }
     }
-    params.attempt_unsafe = true;
-    Ok(Some(host_call_node(registry, id, name, rargs, op)))
+    Ok(Some((chosen, tys)))
 }
 
 /// Which arguments are bare string literals (`'…'`, not a typed literal or a cast), or `None` when
@@ -6327,7 +6386,7 @@ fn resolve_node(
                 // frame rows for which the filter is TRUE; a pure (non-aggregate) window function with
                 // FILTER is PG's own 0A000 ("FILTER is not implemented for non-aggregate window
                 // functions"). The filter is threaded into the WindowSpec and applied in the window stage.
-                if filter.is_some() && !is_aggregate_name(name) {
+                if filter.is_some() && !is_aggregate_call(name, host_registry(scope)) {
                     return Err(EngineError::new(
                         SqlState::FeatureNotSupported,
                         "FILTER is not implemented for non-aggregate window functions",

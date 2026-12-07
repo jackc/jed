@@ -1108,6 +1108,8 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "host.typmods",
   // Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
   "host.lane_kernels",
+  // Host aggregates (extensibility.md §4.2.3).
+  "host.aggregates",
   // The `# attach: <name>` directive attaches a fresh empty read-write in-memory database to the
   // running handle before the records run, so the corpus can populate + join across attachments
   // (spec/design/attached-databases.md §6). In-memory attachments cannot survive the disk reopen, so
@@ -1233,6 +1235,14 @@ export type { HostBatchKernel, HostFunctionSpec, HostKernel, Volatility } from "
 // Lane kernels (extensibility.md §4.2.1 "Lane kernels"): a host function over typed columns.
 export { HostLaneError } from "./host_lane.ts";
 export type { FixedLane, HostLaneKernel, Lane, LaneOut, VarLane } from "./host_lane.ts";
+// Host aggregates (extensibility.md §4.2.3): PostgreSQL's CREATE AGGREGATE with a strict transition
+// function, registered with EnvironmentBuilder.registerAggregate.
+export type {
+  HostAggregateFinal,
+  HostAggregateLaneStep,
+  HostAggregateSpec,
+  HostAggregateStep,
+} from "./host_aggregate.ts";
 // Host types (spec/design/host-types.md): a host-registered scalar type, its casts, operators and GiST
 // operator class (EnvironmentBuilder.registerType / registerCast / registerOperator /
 // registerGistOpclass), and hostValue / hostIntValue to bind one by its body or, for an integer-class

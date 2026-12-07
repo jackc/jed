@@ -474,6 +474,7 @@ import {
 import { QUOTED_KEYWORDS } from "./pg_keywords_gen.ts";
 import { type PrivilegeSet, Privileges } from "./privileges.ts";
 import type { HostFunctions, HostFuncEntry } from "./extension.ts";
+import type { HostAggEntry } from "./host_aggregate.ts";
 import {
   adoptHostSlot,
   alterHostGate,
@@ -489,6 +490,7 @@ import {
   hostCastNode,
   gistHostMatch,
   hostExactMatch,
+  hostExactSigMatch,
   hostLiteralConst,
   hostRegistryOf,
   sigColType,
@@ -8488,7 +8490,7 @@ export class Engine {
             storeValue(lit, sty, decimal, varcharLen, temporal, false, def.name, this.inputZone()),
           );
         } else {
-          rejectDefaultStructure(def.default.expr);
+          rejectDefaultStructure(def.default.expr, this.session.environment.hostFunctions());
           const ds = Scope.empty(this);
           const dr = resolve(
             ds,
@@ -8652,7 +8654,7 @@ export class Engine {
       // Structural rejections first (a single pre-walk — a documented micro-order
       // divergence from PG, which interleaves them with name/type resolution): subquery
       // 0A000, aggregate 42803, bind parameter 42P02 (constraints.md §4.1).
-      rejectCheckStructure(def.expr);
+      rejectCheckStructure(def.expr, this.session.environment.hostFunctions());
       const scope = Scope.single(this, table);
       const { node, type } = resolve(
         scope,
@@ -9763,7 +9765,7 @@ export class Engine {
   private admitGeneratedExpr(table: Table, ci: number): void {
     const col = table.columns[ci]!;
     const ge = col.generated!;
-    rejectGeneratedStructure(ge.expr);
+    rejectGeneratedStructure(ge.expr, this.session.environment.hostFunctions());
     const scope = Scope.single(this, rawGeneratedTable(table));
     const pt = new ParamTypes();
     pt.indexContext = true;
@@ -10978,7 +10980,7 @@ export class Engine {
             }
             if (c.kind === "check") {
               const d = c.def;
-              rejectCheckStructure(d.expr);
+              rejectCheckStructure(d.expr, this.session.environment.hostFunctions());
               const { node: rn, type: rt } = resolve(
                 Scope.single(this, table),
                 d.expr,
@@ -12289,7 +12291,7 @@ export class Engine {
   // PostgreSQL), a bare NULL field adapts — so a bad default fails at DDL time. Every application
   // re-evaluates it per row.
   private buildContainerDefault(ty: Type, colName: string, def: DefaultDef): DefaultExpr {
-    rejectDefaultStructure(def.expr);
+    rejectDefaultStructure(def.expr, this.session.environment.hostFunctions());
     resolveContainerDefault(
       Scope.empty(this),
       ty,
@@ -12327,7 +12329,7 @@ export class Engine {
           storeValue(lit, sty, null, null, null, false, name, this.inputZone()),
         );
       }
-      rejectDefaultStructure(def.expr);
+      rejectDefaultStructure(def.expr, this.session.environment.hostFunctions());
       const ds = Scope.empty(this);
       const dr = resolve(
         ds,
@@ -12398,7 +12400,7 @@ export class Engine {
         defaultExpr: null,
       };
     }
-    rejectDefaultStructure(def.expr);
+    rejectDefaultStructure(def.expr, this.session.environment.hostFunctions());
     const ds = Scope.empty(this);
     const dr = resolve(
       ds,
@@ -13845,7 +13847,7 @@ export class Engine {
   // the structural rejections a table check has, resolution in the `value` scope, a boolean result,
   // and no host function.
   private validateDomainCheck(d: DomainType, def: CheckDef): void {
-    rejectCheckStructure(def.expr);
+    rejectCheckStructure(def.expr, this.session.environment.hostFunctions());
     const table = domainValueTable(d, this.readSnap().defaultCollation);
     const { node, type } = resolve(
       Scope.single(this, table),
@@ -21214,7 +21216,12 @@ export class Engine {
       const searchCycle = cte.search !== null || cte.cycle !== null;
       const shape =
         recursive && bodyQuery !== null
-          ? analyzeRecursiveCte(lname, bodyQuery, searchCycle)
+          ? analyzeRecursiveCte(
+              lname,
+              bodyQuery,
+              searchCycle,
+              this.session.environment.hostFunctions(),
+            )
           : { recursive: false as const, unionAll: false };
       if (shape.recursive) {
         // The body is `anchor UNION[ALL] recursive_term` (analyzeRecursiveCte verified).
@@ -22388,7 +22395,8 @@ export class Engine {
       return null;
     }
     const items = sel.items.kind === "list" ? sel.items.items : [];
-    const levelHas = (e: Expr) => exprHasAggregate(e) || exprHasWindow(e);
+    const hosts = this.session.environment.hostFunctions();
+    const levelHas = (e: Expr) => exprHasAggregate(e, hosts) || exprHasWindow(e);
     if (items.some((it) => levelHas(it.expr))) return null;
     if (sel.orderBy.some((k) => k.expr !== null && levelHas(k.expr))) return null;
     const tref = sel.from;
@@ -25358,9 +25366,9 @@ export class Engine {
     // yet is still an aggregate query (the whole-table grand total).
     const isAgg =
       sel.groupBy.length > 0 ||
-      itemsHaveAggregate(sel.items) ||
+      itemsHaveAggregate(sel.items, this.session.environment.hostFunctions()) ||
       sel.having !== null ||
-      windowsHaveAggregate(sel.windows);
+      windowsHaveAggregate(sel.windows, this.session.environment.hostFunctions());
     // A window query (a select-list OVER call) resolves its projection in a window-aware mode, where
     // bare columns read the input/grouped row and window calls collect into synthetic slots
     // (spec/design/window.md §5.1). A grouped query that ALSO windows is both collecting AND windowing
@@ -48105,7 +48113,11 @@ export type AggPlan =
   | "hypoRank" // rank(args) — 1 + the number of group rows that sort strictly before; result i64
   | "hypoDenseRank" // dense_rank(args) — 1 + the number of DISTINCT values strictly before; result i64
   | "hypoPercentRank" // percent_rank(args) — (rank − 1) / N; result f64
-  | "hypoCumeDist"; // cume_dist(args) — (#rows ≤ hyp + 1) / (N + 1); result f64
+  | "hypoCumeDist" // cume_dist(args) — (#rows ≤ hyp + 1) / (N + 1); result f64
+  // A host aggregate (extensibility.md §4.2.3): Acc.host folds its state in Acc.cur (null for a
+  // NULL state), Acc.seen marking that the state has begun (an initial state, or the first passing
+  // row's value).
+  | "hostAgg";
 
 // AggSpec is one resolved aggregate: its plan and its resolved argument (evaluated per input
 // row against the real row). operand is null for COUNT(*). distinct (COUNT(DISTINCT x),
@@ -48157,6 +48169,9 @@ export type AggSpec = {
   // functions"): the operand's derivation; null/undefined for C, a non-text operand, or any other
   // aggregate.
   collation?: Collation | null;
+  // A host aggregate's registered entry (plan "hostAgg" — extensibility.md §4.2.3), in the
+  // environment's frozen registry; undefined for every built-in aggregate.
+  host?: HostAggEntry;
 };
 
 // AggOrder is an in-aggregate ORDER BY (aggregates.md §22): keys are the sort-key expressions
@@ -48301,6 +48316,8 @@ export type WindowSpec = {
   filter?: RExpr | null;
   // A text MIN/MAX window aggregate's comparison collation (see AggSpec.collation).
   aggCollation?: Collation | null;
+  // A host window aggregate's entry (aggPlan "hostAgg" — see AggSpec.host).
+  aggHost?: HostAggEntry;
 };
 
 // ResolvedFrame is a resolved window frame (spec/design/window.md §6): ROWS physical offsets,
@@ -48437,6 +48454,8 @@ export type Acc = {
   // A text MIN/MAX's comparison collation (spec/design/collation.md §1); null/undefined is C.
   // Ignored by every other plan.
   collation?: Collation | null;
+  // A host aggregate's entry (plan "hostAgg"); its state is cur (null for NULL), begun when seen.
+  host?: HostAggEntry;
 };
 
 export function newAcc(
@@ -48528,6 +48547,8 @@ export function newAccFromSpecUnordered(s: AggSpec, zone: ZoneRef): Acc {
     a.hypoRows = [];
     return a;
   }
+  // A host aggregate takes its entry's fresh state (extensibility.md §4.2.3).
+  if (s.plan === "hostAgg") return newHostAcc(s.host!);
   // Pass the json[b]_agg / object_agg flags through (the json plans ride them on the Acc, B4), and
   // a text MIN/MAX's comparison collation.
   const a = newAcc(
@@ -48540,6 +48561,15 @@ export function newAccFromSpecUnordered(s: AggSpec, zone: ZoneRef): Acc {
     zone,
   );
   a.collation = s.collation ?? null;
+  return a;
+}
+
+// newHostAcc is a host aggregate's accumulator: its entry and fresh state (extensibility.md
+// §4.2.3).
+export function newHostAcc(h: HostAggEntry): Acc {
+  const a = newAcc("hostAgg");
+  a.host = h;
+  h.fresh(a);
   return a;
 }
 
@@ -48953,6 +48983,11 @@ function minMaxCompareCharge(coll: Collation | null, cur: Value, v: Value, m: Me
 // compares sort keys like a collated sort (spec/design/collation.md §11).
 export function foldAcc(a: Acc, v: Value, m: Meter): void {
   switch (a.plan) {
+    case "hostAgg":
+      // PostgreSQL's strict transition (extensibility.md §4.2.3): skip a NULL argument, adopt the
+      // first value, keep a NULL state, else charge the declared cost and step.
+      a.host!.fold(a, v, m);
+      break;
     case "regrCount":
       if (pairArgs(v) !== null) a.count += 1n;
       break;
@@ -49232,6 +49267,10 @@ export function finalizeAccMetered(a: Acc, meter: Meter): Value {
 
 export function finalizeAcc(a: Acc): Value {
   switch (a.plan) {
+    case "hostAgg":
+      // NULL for a NULL state (no row passed and no initial state, or a step returned NULL);
+      // otherwise final(state), or the state (extensibility.md §4.2.3).
+      return a.host!.finalize(a.cur);
     case "covarPop":
     case "regrR2":
     case "regrIntercept":
@@ -49739,9 +49778,9 @@ export function resolveFloatFold(a: Acc): number {
 }
 
 // itemsHaveAggregate reports whether any select item contains an aggregate call.
-export function itemsHaveAggregate(items: SelectItems): boolean {
+export function itemsHaveAggregate(items: SelectItems, hosts: HostFunctions | null): boolean {
   if (items.kind === "all") return false;
-  return items.items.some((it) => exprHasAggregate(it.expr));
+  return items.items.some((it) => exprHasAggregate(it.expr, hosts));
 }
 
 // windowDefHasAggregate reports whether a window definition's PARTITION BY / ORDER BY keys contain an
@@ -49749,16 +49788,29 @@ export function itemsHaveAggregate(items: SelectItems): boolean {
 // an aggregate query (a whole-table aggregate if there is no GROUP BY), exactly as a top-level
 // aggregate would, so the window keys resolve against the grouped row. Used by both the inline-over
 // walk in exprHasAggregate and the WINDOW-clause scan that computes isAgg.
-export function windowDefHasAggregate(wd: WindowDef): boolean {
-  return wd.partition.some(exprHasAggregate) || wd.order.some((k) => exprHasAggregate(k.expr));
+export function windowDefHasAggregate(wd: WindowDef, hosts: HostFunctions | null): boolean {
+  return (
+    wd.partition.some((p) => exprHasAggregate(p, hosts)) ||
+    wd.order.some((k) => exprHasAggregate(k.expr, hosts))
+  );
 }
 
 // windowsHaveAggregate reports whether any WINDOW-clause entry's keys contain an aggregate (`WINDOW w
 // AS (ORDER BY sum(x))`), which — like a top-level aggregate — makes the query an aggregate query
 // (spec/design/window.md §5.1). The entries are still named references at this point (the OVER-name
 // desugar runs later), so the WINDOW clause is scanned directly.
-export function windowsHaveAggregate(windows: [string, WindowDef][]): boolean {
-  return windows.some(([, wd]) => windowDefHasAggregate(wd));
+export function windowsHaveAggregate(
+  windows: [string, WindowDef][],
+  hosts: HostFunctions | null,
+): boolean {
+  return windows.some(([, wd]) => windowDefHasAggregate(wd, hosts));
+}
+
+// isAggregateCall reports whether a call of name is an aggregate call in an environment with host
+// registry hosts: a built-in aggregate's name or a host aggregate's (extensibility.md §4.2.3).
+// Every syntactic aggregate check goes through it.
+export function isAggregateCall(name: string, hosts: HostFunctions | null): boolean {
+  return isAggregateName(name) || (hosts !== null && hosts.isAggregate(name));
 }
 
 // isAggregateName reports whether name (exact) is a catalog aggregate, one of the
@@ -49817,7 +49869,7 @@ export function astSubscriptExprs(subs: SubscriptSpec[]): Expr[] {
 // exprHasAggregate reports whether an expression tree contains an AGGREGATE call anywhere. A
 // scalar-function call is not itself an aggregate but may CONTAIN one (abs(sum(x))), so its
 // arguments are walked.
-export function exprHasAggregate(e: Expr): boolean {
+export function exprHasAggregate(e: Expr, hosts: HostFunctions | null): boolean {
   switch (e.kind) {
     case "funcCall":
       // An aggregate name carrying OVER (inline or a named-window reference) is a WINDOW function,
@@ -49828,64 +49880,71 @@ export function exprHasAggregate(e: Expr): boolean {
       // A hypothetical-set name with a WITHIN GROUP clause (`rank(x) WITHIN GROUP (…)`) is an
       // aggregate (aggregates.md §19).
       return (
-        (e.over == null && e.overName == null && isAggregateName(e.name)) ||
+        (e.over == null && e.overName == null && isAggregateCall(e.name, hosts)) ||
         (e.withinGroup != null && isHypotheticalSetName(e.name)) ||
-        e.args.some(exprHasAggregate) ||
-        (e.over != null && windowDefHasAggregate(e.over))
+        e.args.some((x) => exprHasAggregate(x, hosts)) ||
+        (e.over != null && windowDefHasAggregate(e.over, hosts))
       );
     case "cast":
-      return exprHasAggregate(e.inner);
+      return exprHasAggregate(e.inner, hosts);
     case "extract":
-      return exprHasAggregate(e.source);
+      return exprHasAggregate(e.source, hosts);
     case "collate":
-      return exprHasAggregate(e.inner);
+      return exprHasAggregate(e.inner, hosts);
     case "unary":
-      return exprHasAggregate(e.operand);
+      return exprHasAggregate(e.operand, hosts);
     case "isNull":
     case "isJson":
     case "jsonCtor":
-      return exprHasAggregate(e.operand);
+      return exprHasAggregate(e.operand, hosts);
     case "jsonExists":
     case "jsonValue":
     case "jsonQuery":
       return (
-        exprHasAggregate(e.ctx) ||
-        exprHasAggregate(e.path) ||
-        e.passing.some((p) => exprHasAggregate(p.expr))
+        exprHasAggregate(e.ctx, hosts) ||
+        exprHasAggregate(e.path, hosts) ||
+        e.passing.some((p) => exprHasAggregate(p.expr, hosts))
       );
     case "binary":
     case "isDistinct":
-      return exprHasAggregate(e.lhs) || exprHasAggregate(e.rhs);
+      return exprHasAggregate(e.lhs, hosts) || exprHasAggregate(e.rhs, hosts);
     case "in":
-      return exprHasAggregate(e.lhs) || e.list.some(exprHasAggregate);
+      return exprHasAggregate(e.lhs, hosts) || e.list.some((x) => exprHasAggregate(x, hosts));
     case "between":
-      return exprHasAggregate(e.lhs) || exprHasAggregate(e.lo) || exprHasAggregate(e.hi);
+      return (
+        exprHasAggregate(e.lhs, hosts) ||
+        exprHasAggregate(e.lo, hosts) ||
+        exprHasAggregate(e.hi, hosts)
+      );
     case "like":
     case "regex":
-      return exprHasAggregate(e.lhs) || exprHasAggregate(e.rhs);
+      return exprHasAggregate(e.lhs, hosts) || exprHasAggregate(e.rhs, hosts);
     case "case":
       return (
-        (e.operand !== null && exprHasAggregate(e.operand)) ||
-        e.whens.some((w) => exprHasAggregate(w.cond) || exprHasAggregate(w.result)) ||
-        (e.els !== null && exprHasAggregate(e.els))
+        (e.operand !== null && exprHasAggregate(e.operand, hosts)) ||
+        e.whens.some((w) => exprHasAggregate(w.cond, hosts) || exprHasAggregate(w.result, hosts)) ||
+        (e.els !== null && exprHasAggregate(e.els, hosts))
       );
     case "coalesce":
     case "greatestLeast":
     case "nullIf":
-      return e.args.some(exprHasAggregate);
+      return e.args.some((x) => exprHasAggregate(x, hosts));
     case "row":
-      return e.fields.some(exprHasAggregate);
+      return e.fields.some((x) => exprHasAggregate(x, hosts));
     case "array":
-      return e.elements.some(exprHasAggregate);
+      return e.elements.some((x) => exprHasAggregate(x, hosts));
     case "fieldAccess":
     case "fieldStar":
-      return exprHasAggregate(e.base);
+      return exprHasAggregate(e.base, hosts);
     case "qualifiedStar":
       return false; // `t.*` is a leaf relation reference — no aggregate
     case "subscript":
-      return exprHasAggregate(e.base) || astSubscriptExprs(e.subscripts).some(exprHasAggregate);
+      return (
+        exprHasAggregate(e.base, hosts) ||
+        astSubscriptExprs(e.subscripts).some((x) => exprHasAggregate(x, hosts))
+      );
     case "quantified":
-      return exprHasAggregate(e.lhs) || exprHasAggregate(e.array);
+      return exprHasAggregate(e.lhs, hosts) || exprHasAggregate(e.array, hosts);
     default:
       return false;
   }
@@ -50237,7 +50296,7 @@ function typeHasUserType(ty: Type): boolean {
 // resolution: a subquery is 0A000, an aggregate call 42803, a bind parameter 42P02 — PG's
 // codes and messages (oracle-probed; PG interleaves these with resolution in parse order,
 // a documented micro-order divergence).
-export function rejectCheckStructure(e: Expr): void {
+export function rejectCheckStructure(e: Expr, hosts: HostFunctions | null): void {
   switch (e.kind) {
     case "scalarSubquery":
     case "exists":
@@ -50247,77 +50306,77 @@ export function rejectCheckStructure(e: Expr): void {
     case "param":
       throw engineError("undefined_parameter", "there is no parameter $" + e.index.toString());
     case "funcCall":
-      if (isAggregateName(e.name)) {
+      if (isAggregateCall(e.name, hosts)) {
         throw engineError(
           "grouping_error",
           "aggregate functions are not allowed in check constraints",
         );
       }
-      for (const a of e.args) rejectCheckStructure(a);
+      for (const a of e.args) rejectCheckStructure(a, hosts);
       return;
     case "cast":
-      return rejectCheckStructure(e.inner);
+      return rejectCheckStructure(e.inner, hosts);
     case "extract":
-      return rejectCheckStructure(e.source);
+      return rejectCheckStructure(e.source, hosts);
     case "collate":
-      return rejectCheckStructure(e.inner);
+      return rejectCheckStructure(e.inner, hosts);
     case "unary":
     case "isNull":
     case "isJson":
     case "jsonCtor":
-      return rejectCheckStructure(e.operand);
+      return rejectCheckStructure(e.operand, hosts);
     case "jsonExists":
     case "jsonValue":
     case "jsonQuery":
-      rejectCheckStructure(e.ctx);
-      rejectCheckStructure(e.path);
-      for (const p of e.passing) rejectCheckStructure(p.expr);
+      rejectCheckStructure(e.ctx, hosts);
+      rejectCheckStructure(e.path, hosts);
+      for (const p of e.passing) rejectCheckStructure(p.expr, hosts);
       return;
     case "binary":
     case "isDistinct":
     case "like":
     case "regex":
-      rejectCheckStructure(e.lhs);
-      return rejectCheckStructure(e.rhs);
+      rejectCheckStructure(e.lhs, hosts);
+      return rejectCheckStructure(e.rhs, hosts);
     case "in":
-      rejectCheckStructure(e.lhs);
-      for (const elem of e.list) rejectCheckStructure(elem);
+      rejectCheckStructure(e.lhs, hosts);
+      for (const elem of e.list) rejectCheckStructure(elem, hosts);
       return;
     case "between":
-      rejectCheckStructure(e.lhs);
-      rejectCheckStructure(e.lo);
-      return rejectCheckStructure(e.hi);
+      rejectCheckStructure(e.lhs, hosts);
+      rejectCheckStructure(e.lo, hosts);
+      return rejectCheckStructure(e.hi, hosts);
     case "case":
-      if (e.operand !== null) rejectCheckStructure(e.operand);
+      if (e.operand !== null) rejectCheckStructure(e.operand, hosts);
       for (const w of e.whens) {
-        rejectCheckStructure(w.cond);
-        rejectCheckStructure(w.result);
+        rejectCheckStructure(w.cond, hosts);
+        rejectCheckStructure(w.result, hosts);
       }
-      if (e.els !== null) rejectCheckStructure(e.els);
+      if (e.els !== null) rejectCheckStructure(e.els, hosts);
       return;
     case "coalesce":
     case "greatestLeast":
     case "nullIf":
-      for (const a of e.args) rejectCheckStructure(a);
+      for (const a of e.args) rejectCheckStructure(a, hosts);
       return;
     case "row":
-      for (const f of e.fields) rejectCheckStructure(f);
+      for (const f of e.fields) rejectCheckStructure(f, hosts);
       return;
     case "array":
-      for (const el of e.elements) rejectCheckStructure(el);
+      for (const el of e.elements) rejectCheckStructure(el, hosts);
       return;
     case "fieldAccess":
     case "fieldStar":
-      return rejectCheckStructure(e.base);
+      return rejectCheckStructure(e.base, hosts);
     case "qualifiedStar":
       return; // cannot syntactically reach a CHECK (select-item-only); accept structurally
     case "subscript":
-      rejectCheckStructure(e.base);
-      for (const x of astSubscriptExprs(e.subscripts)) rejectCheckStructure(x);
+      rejectCheckStructure(e.base, hosts);
+      for (const x of astSubscriptExprs(e.subscripts)) rejectCheckStructure(x, hosts);
       return;
     case "quantified":
-      rejectCheckStructure(e.lhs);
-      return rejectCheckStructure(e.array);
+      rejectCheckStructure(e.lhs, hosts);
+      return rejectCheckStructure(e.array, hosts);
     default: // column, qualifiedColumn, literal
       return;
   }
@@ -50329,7 +50388,7 @@ export function rejectCheckStructure(e: Expr): void {
 // with one more: it may NOT reference a column (it is computed before the row exists). Codes
 // match PostgreSQL (oracle-probed): a column reference / subquery is 0A000, an aggregate 42803,
 // a parameter 42P02.
-export function rejectDefaultStructure(e: Expr): void {
+export function rejectDefaultStructure(e: Expr, hosts: HostFunctions | null): void {
   switch (e.kind) {
     case "column":
     case "qualifiedColumn":
@@ -50345,77 +50404,77 @@ export function rejectDefaultStructure(e: Expr): void {
     case "param":
       throw engineError("undefined_parameter", "there is no parameter $" + e.index.toString());
     case "funcCall":
-      if (isAggregateName(e.name)) {
+      if (isAggregateCall(e.name, hosts)) {
         throw engineError(
           "grouping_error",
           "aggregate functions are not allowed in DEFAULT expressions",
         );
       }
-      for (const a of e.args) rejectDefaultStructure(a);
+      for (const a of e.args) rejectDefaultStructure(a, hosts);
       return;
     case "cast":
-      return rejectDefaultStructure(e.inner);
+      return rejectDefaultStructure(e.inner, hosts);
     case "extract":
-      return rejectDefaultStructure(e.source);
+      return rejectDefaultStructure(e.source, hosts);
     case "collate":
-      return rejectDefaultStructure(e.inner);
+      return rejectDefaultStructure(e.inner, hosts);
     case "unary":
     case "isNull":
     case "isJson":
     case "jsonCtor":
-      return rejectDefaultStructure(e.operand);
+      return rejectDefaultStructure(e.operand, hosts);
     case "jsonExists":
     case "jsonValue":
     case "jsonQuery":
-      rejectDefaultStructure(e.ctx);
-      rejectDefaultStructure(e.path);
-      for (const p of e.passing) rejectDefaultStructure(p.expr);
+      rejectDefaultStructure(e.ctx, hosts);
+      rejectDefaultStructure(e.path, hosts);
+      for (const p of e.passing) rejectDefaultStructure(p.expr, hosts);
       return;
     case "binary":
     case "isDistinct":
     case "like":
     case "regex":
-      rejectDefaultStructure(e.lhs);
-      return rejectDefaultStructure(e.rhs);
+      rejectDefaultStructure(e.lhs, hosts);
+      return rejectDefaultStructure(e.rhs, hosts);
     case "in":
-      rejectDefaultStructure(e.lhs);
-      for (const elem of e.list) rejectDefaultStructure(elem);
+      rejectDefaultStructure(e.lhs, hosts);
+      for (const elem of e.list) rejectDefaultStructure(elem, hosts);
       return;
     case "between":
-      rejectDefaultStructure(e.lhs);
-      rejectDefaultStructure(e.lo);
-      return rejectDefaultStructure(e.hi);
+      rejectDefaultStructure(e.lhs, hosts);
+      rejectDefaultStructure(e.lo, hosts);
+      return rejectDefaultStructure(e.hi, hosts);
     case "case":
-      if (e.operand !== null) rejectDefaultStructure(e.operand);
+      if (e.operand !== null) rejectDefaultStructure(e.operand, hosts);
       for (const w of e.whens) {
-        rejectDefaultStructure(w.cond);
-        rejectDefaultStructure(w.result);
+        rejectDefaultStructure(w.cond, hosts);
+        rejectDefaultStructure(w.result, hosts);
       }
-      if (e.els !== null) rejectDefaultStructure(e.els);
+      if (e.els !== null) rejectDefaultStructure(e.els, hosts);
       return;
     case "coalesce":
     case "greatestLeast":
     case "nullIf":
-      for (const a of e.args) rejectDefaultStructure(a);
+      for (const a of e.args) rejectDefaultStructure(a, hosts);
       return;
     case "row":
-      for (const f of e.fields) rejectDefaultStructure(f);
+      for (const f of e.fields) rejectDefaultStructure(f, hosts);
       return;
     case "array":
-      for (const el of e.elements) rejectDefaultStructure(el);
+      for (const el of e.elements) rejectDefaultStructure(el, hosts);
       return;
     case "fieldAccess":
     case "fieldStar":
-      return rejectDefaultStructure(e.base);
+      return rejectDefaultStructure(e.base, hosts);
     case "qualifiedStar":
       return; // cannot syntactically reach a DEFAULT (select-item-only); accept structurally
     case "subscript":
-      rejectDefaultStructure(e.base);
-      for (const x of astSubscriptExprs(e.subscripts)) rejectDefaultStructure(x);
+      rejectDefaultStructure(e.base, hosts);
+      for (const x of astSubscriptExprs(e.subscripts)) rejectDefaultStructure(x, hosts);
       return;
     case "quantified":
-      rejectDefaultStructure(e.lhs);
-      return rejectDefaultStructure(e.array);
+      rejectDefaultStructure(e.lhs, hosts);
+      return rejectDefaultStructure(e.array, hosts);
     default: // literal, typedLiteral
       return;
   }
@@ -50813,6 +50872,8 @@ export function resolveAggregate(
   let jsonTypes: ResolvedType[] | undefined;
   // A multi-argument aggregate's argument nodes (its Row operand's fields), for the ORDER BY check.
   let argNodes: RExpr[] | null = null;
+  // A host aggregate's entry (plan "hostAgg" — extensibility.md §4.2.3).
+  let host: HostAggEntry | undefined;
   if (e.star) {
     // Only COUNT has a star overload (aggregates.md §3); SUM(*) etc. is a syntax error.
     if (!aggregateHasStar(name))
@@ -50820,14 +50881,41 @@ export function resolveAggregate(
     plan = "countStar";
     operand = null;
     result = { kind: "int", ty: "i64" };
+  } else if (!isAggregateName(name)) {
+    // A host aggregate's name alone (extensibility.md §4.2.3). As for a built-in, an argument may
+    // not contain a window function (window.md §7).
+    for (const a of e.args) {
+      if (exprHasWindow(a))
+        throw engineError(
+          "grouping_error",
+          "aggregate function calls cannot contain window function calls",
+        );
+    }
+    const h = resolveHostAggregateCall(scope, e, sub, params, null, null);
+    plan = "hostAgg";
+    operand = h.operand;
+    argNodes = h.args;
+    result = h.type;
+    host = h.entry;
   } else if (e.args.length >= 2) {
     // A multi-argument aggregate (string_agg — aggregates.md §23): its arguments travel as one Row
     // operand, which the fold splits back out.
     const r = resolveAggArgs(scope, name, e.args, sub, params);
-    [plan, result, floatWidth, jsonFlags] = aggregatePlan(name, r.desc.result, r.tys[0]!);
-    operand = { kind: "row", fields: r.nodes };
-    argNodes = r.nodes;
-    if (e.distinct) for (const ty of r.tys) rejectJsonDistinct(ty);
+    if (r.desc === null) {
+      // No built-in overload: the host aggregates of the name (resolveAggArgs returns none
+      // otherwise).
+      const h = resolveHostAggregateCall(scope, e, sub, params, r.nodes, r.tys);
+      plan = "hostAgg";
+      operand = h.operand;
+      argNodes = h.args;
+      result = h.type;
+      host = h.entry;
+    } else {
+      [plan, result, floatWidth, jsonFlags] = aggregatePlan(name, r.desc.result, r.tys[0]!);
+      operand = { kind: "row", fields: r.nodes };
+      argNodes = r.nodes;
+    }
+    if (e.distinct && host === undefined) for (const ty of r.tys) rejectJsonDistinct(ty);
   } else {
     // One operand, resolved in a fresh Forbidden sub-context. The registry validates the (surface,
     // operand-family) overload exists (else 42883) and yields its result code; the plan + result
@@ -50849,15 +50937,25 @@ export function resolveAggregate(
     const r = resolve(scope, e.args[0], null, sub, params);
     operand = r.node;
     const desc = lookupAggregateOverload(name, r.type);
-    if (!desc) throw noAggOverload(name);
-    checkPolymorphicAggOperand(desc, r.type);
-    [plan, result, floatWidth, jsonFlags] = aggregatePlan(name, desc.result, r.type);
-    // MIN/MAX need an order: a non-comparable type has none (json, jsonpath, a host type registered
-    // not comparable — layout-classes.md §13.3), PostgreSQL's missing overload.
-    if ((plan === "min" || plan === "max") && !rtEquatable(r.type)) throw noAggOverload(name);
-    // A JSON aggregate converts each input by its static type (json-sql-functions.md §4).
-    if (plan === "jsonAgg") jsonTypes = [r.type];
-    if (e.distinct) rejectJsonDistinct(r.type);
+    if (!desc && hostRegistryOf(scope)?.isAggregate(name) === true) {
+      // No built-in overload: a host aggregate of the built-in name (sum over a host type).
+      const h = resolveHostAggregateCall(scope, e, sub, params, [r.node], [r.type]);
+      plan = "hostAgg";
+      operand = h.operand;
+      argNodes = h.args;
+      result = h.type;
+      host = h.entry;
+    } else {
+      if (!desc) throw noAggOverload(name);
+      checkPolymorphicAggOperand(desc, r.type);
+      [plan, result, floatWidth, jsonFlags] = aggregatePlan(name, desc.result, r.type);
+      // MIN/MAX need an order: a non-comparable type has none (json, jsonpath, a host type
+      // registered not comparable — layout-classes.md §13.3), PostgreSQL's missing overload.
+      if ((plan === "min" || plan === "max") && !rtEquatable(r.type)) throw noAggOverload(name);
+      // A JSON aggregate converts each input by its static type (json-sql-functions.md §4).
+      if (plan === "jsonAgg") jsonTypes = [r.type];
+      if (e.distinct) rejectJsonDistinct(r.type);
+    }
   }
   // The in-aggregate ORDER BY (aggregates.md §22) — resolved after the overload, like PG.
   const order =
@@ -50886,8 +50984,87 @@ export function resolveAggregate(
     jsonStrict: jsonFlags?.strict,
     jsonTypes,
     collation,
+    host,
   });
   return { node: { kind: "column", index: slot }, type: result };
+}
+
+// resolveHostAggregateCall resolves an aggregate call against the host aggregates of its name and
+// arity (extensibility.md §4.2.3 "Resolution"), by a host function's rules: an exact match, the
+// coercion pass (an unknown argument adopting its slot), then the bare string literals read as
+// unknown. rargs and tys are the arguments as the built-in attempt resolved them, or null to
+// resolve them here, in sub. It returns the operand (the argument, or a Row of them), the argument
+// nodes, the result type and the entry. DISTINCT needs equatable argument types (42883, as for a
+// built-in); no match is 42883.
+function resolveHostAggregateCall(
+  scope: Scope,
+  e: { name: string; args: Expr[]; distinct: boolean },
+  sub: AggCtx,
+  params: ParamTypes,
+  rargsIn: RExpr[] | null,
+  tysIn: ResolvedType[] | null,
+): { operand: RExpr; args: RExpr[]; type: ResolvedType; entry: HostAggEntry } {
+  const name = e.name;
+  let rargs: RExpr[];
+  let tys: ResolvedType[];
+  if (rargsIn === null || tysIn === null) {
+    rargs = [];
+    tys = [];
+    for (const a of e.args) {
+      const r = resolveArg(scope, a, null, sub, params);
+      rargs.push(r.node);
+      tys.push(r.type);
+    }
+  } else {
+    rargs = rargsIn;
+    tys = tysIn;
+  }
+  const reg = hostRegistryOf(scope);
+  if (reg === null) throw noAggOverload(name);
+  const ids = reg.aggregateOverloads(name, rargs.length);
+  const sigOf = (id: number): readonly HostSig[] => reg.aggregateAt(id).argTypes;
+  let id = hostExactSigMatch(sigOf, ids, tys);
+  if (id === null) {
+    const chosen = matchCoerced(
+      scope,
+      name,
+      ids,
+      sigOf,
+      false,
+      false,
+      e.args,
+      rargs,
+      tys,
+      sub,
+      params,
+    );
+    if (chosen !== null) id = chosen.host;
+  }
+  if (id === null) {
+    const literals = bareStringLiterals(e.args);
+    if (literals !== null) {
+      id = matchHostLiteral(
+        scope,
+        name,
+        ids,
+        sigOf,
+        false,
+        e.args,
+        rargs,
+        tys,
+        literals,
+        sub,
+        params,
+      );
+    }
+  }
+  if (id === null) throw noAggOverload(name);
+  const h = reg.aggregateAt(id);
+  if (e.distinct) for (const t of h.argTypes) rejectJsonDistinct(sigResolved(t));
+  // The host code runs per row: a discarded lane attempt cannot take it back (cost.md §6.1).
+  params.attemptUnsafe = true;
+  const operand: RExpr = rargs.length > 1 ? { kind: "row", fields: rargs } : rargs[0]!;
+  return { operand, args: rargs, type: sigResolved(h.result), entry: h };
 }
 
 // rejectJsonDistinct: DISTINCT de-duplicates an aggregate's argument by equality, and json has none
@@ -51162,7 +51339,7 @@ export function resolveOsaFraction(
   if (args.length !== 1) throw noAggOverload(name); // wrong argument count
   // The fraction is evaluated before the fold (it is a direct argument, not an aggregate operand),
   // so a nested aggregate is illegal — 42803, matching PG.
-  if (exprHasAggregate(args[0]!)) {
+  if (exprHasAggregate(args[0]!, hostRegistryOf(scope))) {
     throw engineError("grouping_error", "aggregate function calls cannot be nested");
   }
   const r = resolve(scope, args[0]!, "f64", ag, params);
@@ -51548,7 +51725,7 @@ export function resolveWindowCall(
     }
     plan = lname === "lag" ? "lag" : "lead";
     result = vty;
-  } else if (isAggregateName(lname)) {
+  } else if (isAggregateCall(lname, hostRegistryOf(scope))) {
     // An aggregate used as a window function (S3): reuse the aggregate overload resolution to get the
     // plan + result type; applyWindowStage folds it over the default frame (running with a window
     // ORDER BY, whole-partition without — spec/design/window.md §6). The operand → args[0].
@@ -51557,21 +51734,53 @@ export function resolveWindowCall(
     let aggJsonFlags: JsonAggFlags | undefined;
     let aggJsonTypes: ResolvedType[] | undefined;
     let aggCollation: Collation | null = null;
+    // A host window aggregate's entry (extensibility.md §4.2.3).
+    let aggHost: HostAggEntry | undefined;
     if (e.star) {
       // Only COUNT has a star overload (aggregates.md §3); SUM(*) etc. is a syntax error.
       if (!aggregateHasStar(lname))
         throw engineError("syntax_error", "* is only valid as the argument of COUNT");
       aggPlan = "countStar";
       result = { kind: "int", ty: "i64" };
+    } else if (!isAggregateName(lname)) {
+      // A host aggregate's name alone (extensibility.md §4.2.3): recomputed from the frame's start
+      // whenever it moves, as min/max are.
+      const h = resolveHostAggregateCall(
+        scope,
+        { name: lname, args: e.args, distinct: false },
+        sub,
+        params,
+        null,
+        null,
+      );
+      aggPlan = "hostAgg";
+      result = h.type;
+      aggHost = h.entry;
+      wargs.push(h.operand);
     } else if (e.args.length >= 2) {
       // A multi-argument aggregate's arguments travel as one Row operand (aggregates.md §23).
       const r = resolveAggArgs(scope, lname, e.args, sub, params);
-      [aggPlan, result, aggFloatWidth, aggJsonFlags] = aggregatePlan(
-        lname,
-        r.desc.result,
-        r.tys[0]!,
-      );
-      wargs.push({ kind: "row", fields: r.nodes });
+      if (r.desc === null) {
+        const h = resolveHostAggregateCall(
+          scope,
+          { name: lname, args: e.args, distinct: false },
+          sub,
+          params,
+          r.nodes,
+          r.tys,
+        );
+        aggPlan = "hostAgg";
+        result = h.type;
+        aggHost = h.entry;
+        wargs.push(h.operand);
+      } else {
+        [aggPlan, result, aggFloatWidth, aggJsonFlags] = aggregatePlan(
+          lname,
+          r.desc.result,
+          r.tys[0]!,
+        );
+        wargs.push({ kind: "row", fields: r.nodes });
+      }
     } else {
       // One operand, resolved in a fresh Forbidden sub-context (no aggregate/window nesting in a
       // window argument). The registry validates the (surface, operand-family) overload (else 42883).
@@ -51583,15 +51792,31 @@ export function resolveWindowCall(
       }
       const r = resolve(scope, e.args[0]!, null, sub, params);
       const desc = lookupAggregateOverload(lname, r.type);
-      if (!desc) throw noAggOverload(lname);
-      checkPolymorphicAggOperand(desc, r.type);
-      [aggPlan, result, aggFloatWidth, aggJsonFlags] = aggregatePlan(lname, desc.result, r.type);
-      // MIN/MAX over a non-comparable type, as in the plain aggregate (layout-classes.md §13.3).
-      if ((aggPlan === "min" || aggPlan === "max") && !rtEquatable(r.type))
-        throw noAggOverload(lname);
-      wargs.push(r.node); // the aggregate operand → args[0]
-      if (aggPlan === "jsonAgg") aggJsonTypes = [r.type];
-      aggCollation = minmaxCollation(scope, aggPlan, e.args, result);
+      if (!desc && hostRegistryOf(scope)?.isAggregate(lname) === true) {
+        // A host aggregate of the built-in name (extensibility.md §4.2.3).
+        const h = resolveHostAggregateCall(
+          scope,
+          { name: lname, args: e.args, distinct: false },
+          sub,
+          params,
+          [r.node],
+          [r.type],
+        );
+        aggPlan = "hostAgg";
+        result = h.type;
+        aggHost = h.entry;
+        wargs.push(h.operand);
+      } else {
+        if (!desc) throw noAggOverload(lname);
+        checkPolymorphicAggOperand(desc, r.type);
+        [aggPlan, result, aggFloatWidth, aggJsonFlags] = aggregatePlan(lname, desc.result, r.type);
+        // MIN/MAX over a non-comparable type, as in the plain aggregate (layout-classes.md §13.3).
+        if ((aggPlan === "min" || aggPlan === "max") && !rtEquatable(r.type))
+          throw noAggOverload(lname);
+        wargs.push(r.node); // the aggregate operand → args[0]
+        if (aggPlan === "jsonAgg") aggJsonTypes = [r.type];
+        aggCollation = minmaxCollation(scope, aggPlan, e.args, result);
+      }
     }
     plan = "agg";
     // Resolve the window definition + collect the spec here (it carries the extra aggPlan fields),
@@ -51635,6 +51860,7 @@ export function resolveWindowCall(
       frame,
       filter: rfilter,
       aggCollation,
+      aggHost,
     });
     return { node: { kind: "column", index: slot }, type: result };
   } else if (lname === "first_value" || lname === "last_value" || lname === "nth_value") {
@@ -52281,14 +52507,16 @@ export function lookupAggregateOverload(
 // forbidden in them) and selects its catalog overload (aggregates.md §23). The overload must match
 // every argument's family; failing that, an untyped NULL or a bare string literal is unknown-typed and
 // adopts its slot's family (the scalar functions' rule, functions.md §9.1): string_agg(b, ',') reads
-// ',' as bytea when b is. An unknown argument is then re-resolved with that family's type.
+// ',' as bytea when b is. An unknown argument is then re-resolved with that family's type. When no
+// built-in overload matches and the name has host aggregates (extensibility.md §4.2.3), it returns
+// the arguments as first resolved with a null overload, for the caller to match against those.
 function resolveAggArgs(
   scope: Scope,
   name: string,
   args: Expr[],
   sub: AggCtx,
   params: ParamTypes,
-): { nodes: RExpr[]; tys: ResolvedType[]; desc: AggregateDesc } {
+): { nodes: RExpr[]; tys: ResolvedType[]; desc: AggregateDesc | null } {
   const nodes: RExpr[] = [];
   const tys: ResolvedType[] = [];
   for (const a of args) {
@@ -52302,6 +52530,7 @@ function resolveAggArgs(
     tys.push(r.type);
   }
   const literals = bareStringLiterals(args);
+  const asResolved = { nodes: nodes.slice(), tys: tys.slice() };
   let desc = selectAggregateOverload(name, tys, null);
   // No overload takes a bpchar argument as written: read each through the implicit bpchar → text
   // cast (string_agg(bpchar, text) — bpchar.md §7) and try again.
@@ -52315,7 +52544,10 @@ function resolveAggArgs(
     desc = selectAggregateOverload(name, tys, null);
   }
   if (desc === undefined && literals !== null) desc = selectAggregateOverload(name, tys, literals);
-  if (desc === undefined) throw noAggOverload(name);
+  if (desc === undefined) {
+    if (hostRegistryOf(scope)?.isAggregate(name) === true) return { ...asResolved, desc: null };
+    throw noAggOverload(name);
+  }
   for (let i = 0; i < tys.length; i++) {
     const literal = literals !== null && literals[i]!;
     if (tys[i]!.kind !== "null" && !literal) continue;
@@ -52459,10 +52691,12 @@ export function resolveFuncCall(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
   const lname = e.name;
+  // A host aggregate's name is an aggregate's here too (extensibility.md §4.2.3).
+  const isAgg = isAggregateCall(lname, hostRegistryOf(scope));
   // DISTINCT is an aggregate-only modifier: `abs(DISTINCT x)` is 42809 (PG's wrong_object_type,
   // "DISTINCT specified, but <fn> is not an aggregate function" — aggregates.md §5). Checked before
   // the per-kind dispatch so it covers every non-aggregate path (scalar, array, …).
-  if (e.distinct && !isAggregateName(lname)) {
+  if (e.distinct && !isAgg) {
     throw engineError(
       "wrong_object_type",
       `DISTINCT specified, but ${lname} is not an aggregate function`,
@@ -52471,7 +52705,7 @@ export function resolveFuncCall(
   // An in-aggregate ORDER BY is aggregate-only too: `abs(x ORDER BY x)` is 42809 (PG's
   // wrong_object_type, "ORDER BY specified, but <fn> is not an aggregate function" — aggregates.md
   // §22). PG checks it between DISTINCT and FILTER.
-  if (e.aggOrder !== undefined && e.aggOrder !== null && !isAggregateName(lname)) {
+  if (e.aggOrder !== undefined && e.aggOrder !== null && !isAgg) {
     throw engineError(
       "wrong_object_type",
       `ORDER BY specified, but ${lname} is not an aggregate function`,
@@ -52480,7 +52714,7 @@ export function resolveFuncCall(
   // FILTER is likewise aggregate-only: `abs(x) FILTER (WHERE …)` is 42809 (PG's wrong_object_type,
   // "FILTER specified, but <fn> is not an aggregate function" — aggregates.md §11). Same placement
   // as DISTINCT, so it covers every non-aggregate path before the per-kind dispatch.
-  if (e.filter !== undefined && e.filter !== null && !isAggregateName(lname)) {
+  if (e.filter !== undefined && e.filter !== null && !isAgg) {
     throw engineError(
       "wrong_object_type",
       `FILTER specified, but ${lname} is not an aggregate function`,
@@ -52491,7 +52725,7 @@ export function resolveFuncCall(
   if (e.variadic && !isVariadicFuncName(lname)) throw noFuncOverload(lname);
   // A host-registered argument reaches a built-in function's slot through a registered implicit
   // cast (host-types.md §5.2).
-  if (!isAggregateName(lname)) {
+  if (!isAgg) {
     const args = hostSlotArgs(scope, lname, e.args, e.star, ag, params);
     if (args !== e.args) e = { ...e, args };
   }
@@ -52635,7 +52869,7 @@ export function resolveFuncCall(
   }
   // Otherwise the registry (the catalog descriptor tables) decides whether the name is an
   // aggregate, a scalar function, or undefined — no hand-written name lists (extensibility.md §5).
-  if (isAggregateName(lname)) {
+  if (isAgg) {
     rejectNamed(lname, e.argNames);
     const before = ag.specs.length;
     const out = resolveAggregate(scope, e, ag, params);
@@ -53575,6 +53809,45 @@ function resolveCoercedCallWith(
   ag: AggCtx,
   params: ParamTypes,
 ): { desc: OperatorDesc } | { node: RExpr; type: ResolvedType } | null {
+  const registry = hostRegistryOf(scope);
+  const sigOf = (id: number): readonly HostSig[] => registry!.functionAt(id).argTypes;
+  const chosen = matchCoerced(
+    scope,
+    name,
+    hostIds,
+    sigOf,
+    builtins,
+    op,
+    args,
+    rargs,
+    tys,
+    ag,
+    params,
+  );
+  if (chosen === null) return null;
+  if (chosen.builtin !== null) return { desc: chosen.builtin };
+  params.attemptUnsafe = true;
+  return hostCallNode(registry!, chosen.host!, name, rargs, op);
+}
+
+// matchCoerced is the coercion pass of resolveCoercedCallWith over the built-in rows (when
+// builtins) and the host candidates hostIds, whose argument types sigOf reads (a host function's or
+// a host aggregate's — extensibility.md §4.2.3): the chosen candidate, with rargs and tys rewritten
+// for its coercions (a re-resolved literal, a cast node, an unknown argument adopting its host
+// slot). null when no candidate admits the call.
+function matchCoerced(
+  scope: Scope,
+  name: string,
+  hostIds: number[],
+  sigOf: (id: number) => readonly HostSig[],
+  builtins: boolean,
+  op: boolean,
+  args: Expr[],
+  rargs: RExpr[],
+  tys: ResolvedType[],
+  ag: AggCtx,
+  params: ParamTypes,
+): { builtin: OperatorDesc; host: null } | { builtin: null; host: number } | null {
   const srcs = args.map((a, i) => argSource(a, tys[i]!));
   let cands: CoercedCandidate[] = [];
   if (builtins) {
@@ -53589,7 +53862,7 @@ function resolveCoercedCallWith(
   const registry = hostRegistryOf(scope);
   if (registry !== null) {
     for (const id of hostIds) {
-      const c = scoreHost(registry, id, registry.functionAt(id).argTypes, srcs);
+      const c = scoreHost(registry, id, sigOf(id), srcs);
       if (c !== null) cands.push(c);
     }
   }
@@ -53612,7 +53885,7 @@ function resolveCoercedCallWith(
     // A host operator with every operand unknown-typed weighs the symbol's built-in operators too,
     // as PostgreSQL's candidate set holds them (host-types.md §6.2).
     const k = pickHostUnknownCandidate(
-      cands.map((c) => registry!.functionAt(c.host!).argTypes),
+      cands.map((c) => sigOf(c.host!)),
       unknown,
       op && !unknown.includes(false) ? builtinOperatorSlots(name) : [],
     );
@@ -53647,18 +53920,17 @@ function resolveCoercedCallWith(
       tys[i] = resolvedTypeOf(to);
     }
   }
-  if (chosen.builtin !== null) return { desc: chosen.builtin };
+  if (chosen.builtin !== null) return { builtin: chosen.builtin, host: null };
   const id = chosen.host!;
   // An unknown-typed argument adopts its slot's declared type (functions.md §9.1).
-  const argTypes = registry!.functionAt(id).argTypes;
+  const argTypes = sigOf(id);
   for (let i = 0; i < argTypes.length; i++) {
     if (!unknown[i]) continue;
     const r = adoptUnknownArg(scope, args[i]!, sigColType(argTypes[i]!), rargs[i]!, params);
     rargs[i] = r.node;
     tys[i] = r.type;
   }
-  params.attemptUnsafe = true;
-  return hostCallNode(registry!, id, name, rargs, op);
+  return { builtin: null, host: id };
 }
 
 // resolveHostLiteralCall is the host half of the bare-string-literal retry (functions.md §9.1): the
@@ -53681,13 +53953,48 @@ export function resolveHostLiteralCall(
 ): { node: RExpr; type: ResolvedType } | null {
   const registry = hostRegistryOf(scope);
   if (registry === null) return null;
+  const candIds = cands ?? registry.overloads(name, args.length).map((o) => o.id);
+  const sigOf = (id: number): readonly HostSig[] => registry.functionAt(id).argTypes;
+  const id = matchHostLiteral(
+    scope,
+    name,
+    candIds,
+    sigOf,
+    op,
+    args,
+    rargs,
+    tys,
+    literals,
+    ag,
+    params,
+  );
+  if (id === null) return null;
+  params.attemptUnsafe = true;
+  return hostCallNode(registry, id, name, rargs, op);
+}
+
+// matchHostLiteral is resolveHostLiteralCall's matching over the candidates cands, whose argument
+// types sigOf reads (a host function's or a host aggregate's — extensibility.md §4.2.3): the chosen
+// candidate, its unknown arguments adopted into rargs and tys. null when none matches.
+function matchHostLiteral(
+  scope: Scope,
+  name: string,
+  cands: number[],
+  sigOf: (id: number) => readonly HostSig[],
+  op: boolean,
+  args: Expr[],
+  rargs: RExpr[],
+  tys: ResolvedType[],
+  literals: boolean[],
+  ag: AggCtx,
+  params: ParamTypes,
+): number | null {
   const unknown = args.map((_, i) => literals[i]! || tys[i]!.kind === "null");
   const ids: number[] = [];
   const slots: (readonly HostSig[])[] = [];
-  const candIds = cands ?? registry.overloads(name, args.length).map((o) => o.id);
-  for (const id of candIds) {
-    const fn = registry.functionAt(id);
-    const match = fn.argTypes.every((slot, i) => {
+  for (const id of cands) {
+    const argTypes = sigOf(id);
+    const match = argTypes.every((slot, i) => {
       if (literals[i]) {
         // A literal is read by a host type's input, or a scalar family's.
         if (sigIsHost(slot)) return true;
@@ -53700,7 +54007,7 @@ export function resolveHostLiteralCall(
     });
     if (match) {
       ids.push(id);
-      slots.push(fn.argTypes);
+      slots.push(argTypes);
     }
   }
   if (ids.length === 0) return null;
@@ -53713,16 +54020,15 @@ export function resolveHostLiteralCall(
   );
   if (k < 0) throw ambiguousFuncOverload(name);
   const id = ids[k]!;
-  const fn = registry.functionAt(id);
-  for (let i = 0; i < fn.argTypes.length; i++) {
+  const argTypes = sigOf(id);
+  for (let i = 0; i < argTypes.length; i++) {
     if (!unknown[i]) continue;
     // The literal becomes the input of its slot's type (22P02 on malformed input).
-    const r = adoptHostSlot(scope, args[i]!, literals[i]!, fn.argTypes[i]!, rargs[i]!, ag, params);
+    const r = adoptHostSlot(scope, args[i]!, literals[i]!, argTypes[i]!, rargs[i]!, ag, params);
     rargs[i] = r.node;
     tys[i] = r.type;
   }
-  params.attemptUnsafe = true;
-  return hostCallNode(registry, id, name, rargs, op);
+  return id;
 }
 
 // bareStringLiterals marks the arguments that are bare string literals ('…', not a typed literal or
@@ -54862,6 +55168,10 @@ function packedStateBytes(accs: Acc[]): number {
       case "arrayAgg":
       case "stringAgg":
         n += MEMORY_VALUE;
+        break;
+      case "hostAgg":
+        // [state or NULL, bool started] (extensibility.md §4.2.3).
+        n += valueBytes(a.cur ?? nullValue()) + MEMORY_VALUE;
         break;
       case "arrayAggArray":
         // [bool seen, int ndim, (int length, int lower bound) per dimension of the first input].

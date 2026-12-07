@@ -1022,13 +1022,15 @@ test('the host-functions API page wires up the idiomatic example for each langua
 }) => {
   await page.goto('./docs/api/host-functions/');
   // The page has three examples: registering a function (first), a lane kernel (second) and an
-  // aggregate (third, Go only until the other cores have host aggregates).
+  // aggregate (third).
   const code = (lang: string, n: number) => page.getByTestId(`code-${lang}`).nth(n);
   // Default (Rust): build an Environment and register a HostFunction.
   await expect(code('rust', 0)).toBeVisible();
   await expect(code('rust', 0)).toContainText('Environment::builder');
   await expect(code('rust', 0)).toContainText('register_function');
   await expect(code('rust', 1)).toContainText('HostFunction::lanes');
+  await expect(code('rust', 2)).toContainText('HostAggregate::new');
+  await expect(code('rust', 2)).toContainText('register_aggregate');
 
   // Go: NewHostFunction + RegisterFunction on the environment builder.
   await page.getByTestId('lang-go').first().click();
@@ -1043,6 +1045,7 @@ test('the host-functions API page wires up the idiomatic example for each langua
   await expect(code('ts', 0)).toContainText('registerFunction');
   await expect(code('ts', 0)).toContainText('jed-ts');
   await expect(code('ts', 1)).toContainText('laneKernel');
+  await expect(code('ts', 2)).toContainText('registerAggregate');
 });
 
 test('the reference pages are generated from the spec', async ({ page }) => {

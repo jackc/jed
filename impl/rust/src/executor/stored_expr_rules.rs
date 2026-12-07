@@ -4,12 +4,13 @@
 //! resolves or evaluates.
 
 use super::*;
+use crate::extension::ExtensionRegistry;
 
 /// The structural CHECK-expression rejections (spec/design/constraints.md §4.1), applied in
 /// a single depth-first pre-order walk before resolution: a subquery is 0A000, an aggregate
 /// call 42803, a bind parameter 42P02 — PG's codes and messages (oracle-probed; PG
 /// interleaves these with resolution in parse order, a documented micro-order divergence).
-pub(crate) fn reject_check_structure(e: &Expr) -> Result<()> {
+pub(crate) fn reject_check_structure(e: &Expr, hosts: &ExtensionRegistry) -> Result<()> {
     match e {
         Expr::ScalarSubquery(_, _)
         | Expr::Exists(_, _)
@@ -23,26 +24,27 @@ pub(crate) fn reject_check_structure(e: &Expr) -> Result<()> {
             format!("there is no parameter ${n}"),
         )),
         Expr::FuncCall { name, args, .. } => {
-            if is_aggregate_name(name) {
+            if is_aggregate_call(name, hosts) {
                 return Err(EngineError::new(
                     SqlState::GroupingError,
                     "aggregate functions are not allowed in check constraints",
                 ));
             }
-            args.iter().try_for_each(reject_check_structure)
+            args.iter()
+                .try_for_each(|x| reject_check_structure(x, hosts))
         }
         Expr::Column(_, _)
         | Expr::QualifiedColumn { .. }
         | Expr::Literal(_, _)
         | Expr::TypedLiteral { .. } => Ok(()),
         Expr::Cast { inner, .. } | Expr::Extract { source: inner, .. } => {
-            reject_check_structure(inner)
+            reject_check_structure(inner, hosts)
         }
-        Expr::Collate { inner, .. } => reject_check_structure(inner),
+        Expr::Collate { inner, .. } => reject_check_structure(inner, hosts),
         Expr::Unary { operand, .. }
         | Expr::IsNull { operand, .. }
         | Expr::IsJson { operand, .. }
-        | Expr::JsonCtor { operand, .. } => reject_check_structure(operand),
+        | Expr::JsonCtor { operand, .. } => reject_check_structure(operand, hosts),
         Expr::JsonExists {
             ctx, path, passing, ..
         }
@@ -52,10 +54,10 @@ pub(crate) fn reject_check_structure(e: &Expr) -> Result<()> {
         | Expr::JsonQuery {
             ctx, path, passing, ..
         } => {
-            reject_check_structure(ctx)?;
-            reject_check_structure(path)?;
+            reject_check_structure(ctx, hosts)?;
+            reject_check_structure(path, hosts)?;
             for p in passing {
-                reject_check_structure(&p.expr)?;
+                reject_check_structure(&p.expr, hosts)?;
             }
             Ok(())
         }
@@ -63,35 +65,38 @@ pub(crate) fn reject_check_structure(e: &Expr) -> Result<()> {
         | Expr::IsDistinctFrom { lhs, rhs, .. }
         | Expr::Like { lhs, rhs, .. }
         | Expr::Regex { lhs, rhs, .. } => {
-            reject_check_structure(lhs)?;
-            reject_check_structure(rhs)
+            reject_check_structure(lhs, hosts)?;
+            reject_check_structure(rhs, hosts)
         }
         Expr::In { lhs, list, .. } => {
-            reject_check_structure(lhs)?;
-            list.iter().try_for_each(reject_check_structure)
+            reject_check_structure(lhs, hosts)?;
+            list.iter()
+                .try_for_each(|x| reject_check_structure(x, hosts))
         }
         Expr::Quantified { lhs, array, .. } => {
-            reject_check_structure(lhs)?;
-            reject_check_structure(array)
+            reject_check_structure(lhs, hosts)?;
+            reject_check_structure(array, hosts)
         }
-        Expr::Row(items, _) | Expr::Array(items, _) => {
-            items.iter().try_for_each(reject_check_structure)
+        Expr::Row(items, _) | Expr::Array(items, _) => items
+            .iter()
+            .try_for_each(|x| reject_check_structure(x, hosts)),
+        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => {
+            reject_check_structure(base, hosts)
         }
-        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => reject_check_structure(base),
         // `t.*` cannot syntactically reach a CHECK expression (it is a select-item-only shape —
         // `CHECK (t.*)` is a 42601 in the parser); accept it structurally for exhaustiveness.
         Expr::QualifiedStar { .. } => Ok(()),
         Expr::Subscript { base, subscripts } => {
-            reject_check_structure(base)?;
+            reject_check_structure(base, hosts)?;
             subscripts
                 .iter()
                 .flat_map(subscript_spec_exprs)
-                .try_for_each(reject_check_structure)
+                .try_for_each(|x| reject_check_structure(x, hosts))
         }
         Expr::Between { lhs, lo, hi, .. } => {
-            reject_check_structure(lhs)?;
-            reject_check_structure(lo)?;
-            reject_check_structure(hi)
+            reject_check_structure(lhs, hosts)?;
+            reject_check_structure(lo, hosts)?;
+            reject_check_structure(hi, hosts)
         }
         Expr::Case {
             operand,
@@ -100,26 +105,26 @@ pub(crate) fn reject_check_structure(e: &Expr) -> Result<()> {
             ..
         } => {
             if let Some(op) = operand {
-                reject_check_structure(op)?;
+                reject_check_structure(op, hosts)?;
             }
             for (c, r) in whens {
-                reject_check_structure(c)?;
-                reject_check_structure(r)?;
+                reject_check_structure(c, hosts)?;
+                reject_check_structure(r, hosts)?;
             }
             match els {
-                Some(e) => reject_check_structure(e),
+                Some(e) => reject_check_structure(e, hosts),
                 None => Ok(()),
             }
         }
         Expr::Coalesce(args, _) => {
             for a in args {
-                reject_check_structure(a)?;
+                reject_check_structure(a, hosts)?;
             }
             Ok(())
         }
         Expr::GreatestLeast { args, .. } | Expr::NullIf { args, .. } => {
             for a in args {
-                reject_check_structure(a)?;
+                reject_check_structure(a, hosts)?;
             }
             Ok(())
         }
@@ -132,7 +137,7 @@ pub(crate) fn reject_check_structure(e: &Expr) -> Result<()> {
 /// more: it may **not reference a column** (it is computed before the row exists). Codes match
 /// PostgreSQL (oracle-probed): a column reference / subquery is `0A000`, an aggregate `42803`,
 /// a bind parameter `42P02`.
-pub(crate) fn reject_default_structure(e: &Expr) -> Result<()> {
+pub(crate) fn reject_default_structure(e: &Expr, hosts: &ExtensionRegistry) -> Result<()> {
     match e {
         Expr::Column(_, _) | Expr::QualifiedColumn { .. } => Err(EngineError::new(
             SqlState::FeatureNotSupported,
@@ -150,23 +155,24 @@ pub(crate) fn reject_default_structure(e: &Expr) -> Result<()> {
             format!("there is no parameter ${n}"),
         )),
         Expr::FuncCall { name, args, .. } => {
-            if is_aggregate_name(name) {
+            if is_aggregate_call(name, hosts) {
                 return Err(EngineError::new(
                     SqlState::GroupingError,
                     "aggregate functions are not allowed in DEFAULT expressions",
                 ));
             }
-            args.iter().try_for_each(reject_default_structure)
+            args.iter()
+                .try_for_each(|x| reject_default_structure(x, hosts))
         }
         Expr::Literal(_, _) | Expr::TypedLiteral { .. } => Ok(()),
         Expr::Cast { inner, .. } | Expr::Extract { source: inner, .. } => {
-            reject_default_structure(inner)
+            reject_default_structure(inner, hosts)
         }
-        Expr::Collate { inner, .. } => reject_default_structure(inner),
+        Expr::Collate { inner, .. } => reject_default_structure(inner, hosts),
         Expr::Unary { operand, .. }
         | Expr::IsNull { operand, .. }
         | Expr::IsJson { operand, .. }
-        | Expr::JsonCtor { operand, .. } => reject_default_structure(operand),
+        | Expr::JsonCtor { operand, .. } => reject_default_structure(operand, hosts),
         Expr::JsonExists {
             ctx, path, passing, ..
         }
@@ -176,10 +182,10 @@ pub(crate) fn reject_default_structure(e: &Expr) -> Result<()> {
         | Expr::JsonQuery {
             ctx, path, passing, ..
         } => {
-            reject_default_structure(ctx)?;
-            reject_default_structure(path)?;
+            reject_default_structure(ctx, hosts)?;
+            reject_default_structure(path, hosts)?;
             for p in passing {
-                reject_default_structure(&p.expr)?;
+                reject_default_structure(&p.expr, hosts)?;
             }
             Ok(())
         }
@@ -187,35 +193,38 @@ pub(crate) fn reject_default_structure(e: &Expr) -> Result<()> {
         | Expr::IsDistinctFrom { lhs, rhs, .. }
         | Expr::Like { lhs, rhs, .. }
         | Expr::Regex { lhs, rhs, .. } => {
-            reject_default_structure(lhs)?;
-            reject_default_structure(rhs)
+            reject_default_structure(lhs, hosts)?;
+            reject_default_structure(rhs, hosts)
         }
         Expr::In { lhs, list, .. } => {
-            reject_default_structure(lhs)?;
-            list.iter().try_for_each(reject_default_structure)
+            reject_default_structure(lhs, hosts)?;
+            list.iter()
+                .try_for_each(|x| reject_default_structure(x, hosts))
         }
         Expr::Quantified { lhs, array, .. } => {
-            reject_default_structure(lhs)?;
-            reject_default_structure(array)
+            reject_default_structure(lhs, hosts)?;
+            reject_default_structure(array, hosts)
         }
-        Expr::Row(items, _) | Expr::Array(items, _) => {
-            items.iter().try_for_each(reject_default_structure)
+        Expr::Row(items, _) | Expr::Array(items, _) => items
+            .iter()
+            .try_for_each(|x| reject_default_structure(x, hosts)),
+        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => {
+            reject_default_structure(base, hosts)
         }
-        Expr::FieldAccess { base, .. } | Expr::FieldStar { base } => reject_default_structure(base),
         // `t.*` cannot syntactically reach a DEFAULT expression (select-item-only); accept
         // structurally for exhaustiveness.
         Expr::QualifiedStar { .. } => Ok(()),
         Expr::Subscript { base, subscripts } => {
-            reject_default_structure(base)?;
+            reject_default_structure(base, hosts)?;
             subscripts
                 .iter()
                 .flat_map(subscript_spec_exprs)
-                .try_for_each(reject_default_structure)
+                .try_for_each(|x| reject_default_structure(x, hosts))
         }
         Expr::Between { lhs, lo, hi, .. } => {
-            reject_default_structure(lhs)?;
-            reject_default_structure(lo)?;
-            reject_default_structure(hi)
+            reject_default_structure(lhs, hosts)?;
+            reject_default_structure(lo, hosts)?;
+            reject_default_structure(hi, hosts)
         }
         Expr::Case {
             operand,
@@ -224,26 +233,26 @@ pub(crate) fn reject_default_structure(e: &Expr) -> Result<()> {
             ..
         } => {
             if let Some(op) = operand {
-                reject_default_structure(op)?;
+                reject_default_structure(op, hosts)?;
             }
             for (c, r) in whens {
-                reject_default_structure(c)?;
-                reject_default_structure(r)?;
+                reject_default_structure(c, hosts)?;
+                reject_default_structure(r, hosts)?;
             }
             match els {
-                Some(e) => reject_default_structure(e),
+                Some(e) => reject_default_structure(e, hosts),
                 None => Ok(()),
             }
         }
         Expr::Coalesce(args, _) => {
             for a in args {
-                reject_default_structure(a)?;
+                reject_default_structure(a, hosts)?;
             }
             Ok(())
         }
         Expr::GreatestLeast { args, .. } | Expr::NullIf { args, .. } => {
             for a in args {
-                reject_default_structure(a)?;
+                reject_default_structure(a, hosts)?;
             }
             Ok(())
         }

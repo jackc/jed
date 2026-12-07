@@ -137,7 +137,7 @@ impl Engine {
     /// rejections a table check has, resolution in the `value` scope, a boolean result, and no host
     /// function.
     fn validate_domain_check(&self, d: &DomainType, def: &CheckDef) -> Result<()> {
-        reject_check_structure(&def.expr)?;
+        reject_check_structure(&def.expr, self.session.env.functions())?;
         let table = domain_value_table(d, self.read_snap().default_collation());
         let scope = Scope::single(self, &table);
         let (node, ty) = resolve(

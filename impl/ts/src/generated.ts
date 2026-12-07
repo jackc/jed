@@ -7,6 +7,7 @@
 import type { Expr, GeneratedDef } from "./ast.ts";
 import type { Column, DefaultExpr, FkAction, Table } from "./catalog.ts";
 import { type EngineError, engineError, generatedAlwaysInsert } from "./errors.ts";
+import type { HostFunctions } from "./extension.ts";
 import {
   type AggCtx,
   ParamTypes,
@@ -18,7 +19,7 @@ import {
   astSubscriptExprs,
   checkReferencedColumns,
   groupingErrorColumn,
-  isAggregateName,
+  isAggregateCall,
   resolvedTypeEqual,
   resolvedTypeOfCol,
 } from "./executor.ts";
@@ -35,7 +36,7 @@ export function generatedExprOf(def: GeneratedDef): DefaultExpr {
 // rejectGeneratedStructure applies the structural rejections for a generation expression (§2 step
 // 1), one depth-first pre-walk before resolution, as for a CHECK: a subquery or set-returning
 // function is 0A000, an aggregate 42803, a window call 42P20, a bind parameter 42P02.
-export function rejectGeneratedStructure(e: Expr): void {
+export function rejectGeneratedStructure(e: Expr, hosts: HostFunctions | null): void {
   switch (e.kind) {
     case "scalarSubquery":
     case "exists":
@@ -57,7 +58,7 @@ export function rejectGeneratedStructure(e: Expr): void {
           "window functions are not allowed in column generation expressions",
         );
       }
-      if (isAggregateName(e.name)) {
+      if (isAggregateCall(e.name, hosts)) {
         throw engineError(
           "grouping_error",
           "aggregate functions are not allowed in column generation expressions",
@@ -73,7 +74,7 @@ export function rejectGeneratedStructure(e: Expr): void {
     default:
       break;
   }
-  for (const c of exprChildren(e)) rejectGeneratedStructure(c);
+  for (const c of exprChildren(e)) rejectGeneratedStructure(c, hosts);
 }
 
 // exprNamesType reports whether expression e names the user-defined type `name` as a type: a cast

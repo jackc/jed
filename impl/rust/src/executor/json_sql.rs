@@ -203,7 +203,7 @@ pub(crate) fn resolve_json_behavior(
             "can only specify a constant, non-aggregate function, or operator expression for DEFAULT",
         ));
     }
-    reject_default_structure(expr).map_err(|e| {
+    reject_default_structure(expr, host_registry(scope)).map_err(|e| {
         if e.code() == "0A000" && e.message.contains("column reference") {
             EngineError::new(
                 SqlState::DatatypeMismatch,

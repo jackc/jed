@@ -1475,7 +1475,7 @@ impl Engine {
                             None,
                         ),
                         _ => {
-                            reject_default_structure(&d.expr)?;
+                            reject_default_structure(&d.expr, self.session.env.functions())?;
                             let scope = Scope::empty(self);
                             let (dn, rty) = resolve(
                                 &scope,
@@ -1683,7 +1683,7 @@ impl Engine {
             // Structural rejections first (a single pre-walk — a documented micro-order
             // divergence from PG, which interleaves them with name/type resolution):
             // subquery 0A000, aggregate 42803, bind parameter 42P02 (constraints.md §4.1).
-            reject_check_structure(&def.expr)?;
+            reject_check_structure(&def.expr, self.session.env.functions())?;
             let scope = Scope::single(self, &table);
             let (node, ty) = resolve(
                 &scope,
@@ -3198,7 +3198,7 @@ impl Engine {
                         }
                         match def {
                             AlterConstraintDef::Check(d) => {
-                                reject_check_structure(&d.expr)?;
+                                reject_check_structure(&d.expr, self.session.env.functions())?;
                                 let (node, ty) = resolve(
                                     &Scope::single(self, &table),
                                     &d.expr,
@@ -5118,7 +5118,7 @@ impl Engine {
         col_name: &str,
         def: &DefaultDef,
     ) -> Result<DefaultExpr> {
-        reject_default_structure(&def.expr)?;
+        reject_default_structure(&def.expr, self.session.env.functions())?;
         let scope = Scope::empty(self);
         resolve_container_default(
             &scope,
@@ -5169,7 +5169,7 @@ impl Engine {
                     )
                     .map_err(assignment_hint)?;
                 }
-                reject_default_structure(&def.expr)?;
+                reject_default_structure(&def.expr, self.session.env.functions())?;
                 let scope = Scope::empty(self);
                 let (dn, rt) = resolve(
                     &scope,
@@ -5274,7 +5274,7 @@ impl Engine {
                 None,
             ));
         }
-        reject_default_structure(&def.expr)?;
+        reject_default_structure(&def.expr, self.session.env.functions())?;
         let scope = Scope::empty(self);
         let (dn, rt) = resolve(
             &scope,

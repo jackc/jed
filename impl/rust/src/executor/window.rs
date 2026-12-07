@@ -795,6 +795,7 @@ pub(crate) fn apply_window_stage(
                             aggplan,
                             spec.agg_collation.clone(),
                             &spec.agg_json_tys,
+                            spec.agg_host.as_ref(),
                             &env.exec.session.time_zone,
                         );
                         // What the running accumulator retains (memory.md §6.3), returned at the end
@@ -871,6 +872,7 @@ pub(crate) fn apply_window_stage(
                                     aggplan,
                                     spec.agg_collation.clone(),
                                     &spec.agg_json_tys,
+                                    spec.agg_host.as_ref(),
                                     &env.exec.session.time_zone,
                                 );
                                 let mut acc_charge = 0i64;
@@ -899,6 +901,7 @@ pub(crate) fn apply_window_stage(
                                 aggplan,
                                 spec.agg_collation.clone(),
                                 &spec.agg_json_tys,
+                                spec.agg_host.as_ref(),
                                 &env.exec.session.time_zone,
                             );
                             let mut acc_charge = 0i64;
@@ -915,6 +918,7 @@ pub(crate) fn apply_window_stage(
                                         aggplan,
                                         spec.agg_collation.clone(),
                                         &spec.agg_json_tys,
+                                        spec.agg_host.as_ref(),
                                         &env.exec.session.time_zone,
                                     );
                                     meter.release_query(acc_charge);

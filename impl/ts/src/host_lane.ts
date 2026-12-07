@@ -123,7 +123,7 @@ export type LaneForm = { cls: LayoutClass; stride: number };
 
 // laneFormOf is the lane form of a declared type; null for a class with none (interval, decimal,
 // jsonb).
-function laneFormOf(t: HostSig): LaneForm | null {
+export function laneFormOf(t: HostSig): LaneForm | null {
   let cls: LayoutClass;
   let stride: number;
   if (sigIsHost(t)) {

@@ -74,10 +74,20 @@ pub(crate) fn host_exact_match(
     ids: &[usize],
     tys: &[ResolvedType],
 ) -> Option<usize> {
+    host_exact_sig_match(&|id| registry.function(id).arg_types.as_slice(), ids, tys)
+}
+
+/// [`host_exact_match`] over candidates whose argument types `sig_of` reads (a host function's or a
+/// host aggregate's — extensibility.md §4.2.3).
+pub(crate) fn host_exact_sig_match<'r>(
+    sig_of: &dyn Fn(usize) -> &'r [SigType],
+    ids: &[usize],
+    tys: &[ResolvedType],
+) -> Option<usize> {
     let sigs: Vec<SigType> = tys.iter().map(sig_of_resolved).collect::<Option<_>>()?;
     ids.iter()
         .copied()
-        .find(|&id| registry.function(id).arg_types == sigs)
+        .find(|&id| sig_of(id) == sigs.as_slice())
 }
 
 /// A bare string literal read as a host type's input (a host-type constant).

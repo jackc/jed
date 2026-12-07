@@ -1263,9 +1263,9 @@ impl Engine {
             // Note `!sel.group_by.is_empty()` (not `group_keys`): `GROUP BY GROUPING SETS (())` has an
             // empty master list yet is still an aggregate query (the whole-table grand total).
             let is_agg = !sel.group_by.is_empty()
-                || items_have_aggregate(&sel.items)
+                || items_have_aggregate(&sel.items, self.session.env.functions())
                 || sel.having.is_some()
-                || windows_have_aggregate(&sel.windows);
+                || windows_have_aggregate(&sel.windows, self.session.env.functions());
             // A window query (a select-list `OVER` call) resolves its projection in a window-aware mode,
             // where bare columns read the input/grouped row and window calls collect into synthetic slots
             // (spec/design/window.md §5.1). A grouped query that ALSO windows uses `GroupedWindow` (the

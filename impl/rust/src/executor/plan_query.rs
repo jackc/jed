@@ -134,7 +134,9 @@ impl Engine {
             let lname = cte.name.to_string();
             let search_cycle = cte.search.is_some() || cte.cycle.is_some();
             let shape = match (recursive, cte.body.as_query()) {
-                (true, Some(q)) => analyze_recursive_cte(&lname, q, search_cycle)?,
+                (true, Some(q)) => {
+                    analyze_recursive_cte(&lname, q, search_cycle, self.session.env.functions())?
+                }
                 _ => CteShape::NonRecursive,
             };
             match shape {

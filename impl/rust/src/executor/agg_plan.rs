@@ -206,6 +206,8 @@ pub(crate) struct WindowSpec {
     pub(crate) agg_collation: Option<std::sync::Arc<Collation>>,
     /// A JSON window aggregate's operand type (see [`AggSpec::json_tys`]).
     pub(crate) agg_json_tys: Vec<ResolvedType>,
+    /// A host window aggregate's resolved call (see [`AggSpec::host`]).
+    pub(crate) agg_host: Option<std::sync::Arc<crate::host_aggregate::HostAggCall>>,
 }
 
 /// A resolved window frame (spec/design/window.md §6). `ROWS` physical offsets, `GROUPS` peer-group
@@ -428,6 +430,9 @@ pub(crate) enum AggPlan {
     HypoPercentRank,
     /// `cume_dist(args) WITHIN GROUP (ORDER BY keys)` — `(#rows ≤ hyp + 1) / (N + 1)` (`f64`, §19).
     HypoCumeDist,
+    /// A host aggregate (extensibility.md §4.2.3): the spec's `host` call folds its state, PostgreSQL's
+    /// strict transition. The aggregate itself lives on the spec (kept off the `Copy` plan).
+    Host,
 }
 
 impl AggPlan {
@@ -486,6 +491,9 @@ pub(crate) struct AggSpec {
     pub(crate) collation: Option<std::sync::Arc<Collation>>,
     /// A JSON aggregate's operand type(s) (see [`JsonAggConv`]); empty for every other aggregate.
     pub(crate) json_tys: Vec<ResolvedType>,
+    /// A host aggregate's resolved call ([`AggPlan::Host`] — extensibility.md §4.2.3); `None` for
+    /// every built-in aggregate.
+    pub(crate) host: Option<std::sync::Arc<crate::host_aggregate::HostAggCall>>,
 }
 
 /// A single `WITHIN GROUP` ordering-key sort spec (aggregates.md §13/§19): direction, NULL
@@ -664,6 +672,14 @@ pub(crate) enum Acc {
     Hypothetical {
         kind: AggPlan,
         rows: Vec<Vec<Value>>,
+    },
+    /// A host aggregate (extensibility.md §4.2.3): its state `cur` (NULL before a first value or after
+    /// a step returned NULL) and whether it has begun (an initial state, or the first passing row's
+    /// value), which tells those two NULLs apart.
+    Host {
+        call: std::sync::Arc<crate::host_aggregate::HostAggCall>,
+        cur: Value,
+        started: bool,
     },
     /// An aggregate with an in-aggregate `ORDER BY` (aggregates.md §22): every passing input row's
     /// `[sort key…, argument]` tuple (collated text keys already replaced by their UCA sort key), in

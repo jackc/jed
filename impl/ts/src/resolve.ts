@@ -14,7 +14,7 @@ import {
   collectColumn,
   elemScalarHint,
   encodeArrayKey,
-  isAggregateName,
+  isAggregateCall,
   isHypotheticalSetName,
   isOrderedSetAggregateName,
   isWindowOnlyName,
@@ -1738,7 +1738,11 @@ function resolveFuncCallExpr(
     // rows for which the filter is TRUE; a pure (non-aggregate) window function with FILTER is
     // PG's own 0A000 ("FILTER is not implemented for non-aggregate window functions"). The filter
     // is threaded into the WindowSpec and applied in the window stage.
-    if (e.filter !== undefined && e.filter !== null && !isAggregateName(e.name)) {
+    if (
+      e.filter !== undefined &&
+      e.filter !== null &&
+      !isAggregateCall(e.name, hostRegistryOf(scope))
+    ) {
       throw engineError(
         "feature_not_supported",
         "FILTER is not implemented for non-aggregate window functions",
@@ -5563,7 +5567,7 @@ export function resolveJsonBehavior(
     );
   }
   try {
-    rejectDefaultStructure(expr);
+    rejectDefaultStructure(expr, hostRegistryOf(scope));
   } catch (e) {
     if (
       e instanceof EngineError &&

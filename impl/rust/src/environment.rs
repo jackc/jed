@@ -135,11 +135,25 @@ impl EnvironmentBuilder {
     }
 
     /// Register a host scalar function (spec/design/extensibility.md §4.2). Errors on a **negative
-    /// cost** (`22023`) or a second function with an **identical `(name, arg_types)` signature**
-    /// (`42723` — a host may overload a name across argument types). A signature that shadows a
+    /// cost** (`22023`), a second function with an **identical `(name, arg_types)` signature**
+    /// (`42723` — a host may overload a name across argument types), or a name a host aggregate has
+    /// (`42723`). A signature that shadows a
     /// built-in is accepted but never reached (built-ins win).
     pub fn register_function(mut self, f: HostFunction) -> Result<Self> {
         Arc::make_mut(&mut self.contents.functions).register_function(f)?;
+        Ok(self)
+    }
+
+    /// Register a host aggregate (spec/design/extensibility.md §4.2.3), callable from SQL by its name
+    /// wherever a built-in aggregate may be called. A name may be overloaded across argument types.
+    /// Fails with `42704` for an unknown argument, state or result type; `22023` for a negative cost,
+    /// no argument types, a lane step over a type with no lane form, no final function when the
+    /// state type is not the result type, no initial state when the first argument type is not the
+    /// state type, or an initial state that is NULL or not of the state type; and `42723` when an
+    /// aggregate with the same name and argument types is already registered or the name is a
+    /// built-in function's (other than a plain aggregate's) or a host function's.
+    pub fn register_aggregate(mut self, a: crate::host_aggregate::HostAggregate) -> Result<Self> {
+        Arc::make_mut(&mut self.contents.functions).register_aggregate(a)?;
         Ok(self)
     }
 

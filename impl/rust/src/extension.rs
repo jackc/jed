@@ -848,7 +848,7 @@ struct LaneSig {
 
 /// The lane form of a declared type; `None` for a class with none (`interval`, `decimal`,
 /// `jsonb`).
-fn lane_form_of(t: &SigType, hosts: &HostTypeRegistry) -> Option<LaneForm> {
+pub(crate) fn lane_form_of(t: &SigType, hosts: &HostTypeRegistry) -> Option<LaneForm> {
     use crate::layout_gen::LayoutClass as C;
     let (class, stride) = match t {
         SigType::Host(h) => match hosts.host_type(&h.name) {
@@ -1043,6 +1043,39 @@ fn lane_body(v: &Value) -> &[u8] {
     }
 }
 
+/// Call `f` with `args` (one non-NULL value per argument, of the types `forms` were fixed for) as
+/// one-row lanes, built in this thread's reusable call storage ([`CallScratch`]) — a host aggregate's
+/// lane step over a run of one row (extensibility.md §4.2.3). The storage is taken for the call, so
+/// a step that re-enters the engine works in fresh storage.
+pub(crate) fn with_one_row_lanes<R>(
+    forms: &[LaneForm],
+    args: &[Value],
+    f: impl FnOnce(&[Lane<'_>]) -> R,
+) -> R {
+    let mut sc = CALL_SCRATCH.with(std::cell::Cell::take);
+    let ls = &mut sc.lanes;
+    if ls.args.len() < args.len() {
+        ls.args.resize_with(args.len(), LaneCols::default);
+    }
+    for ((cols, form), v) in ls.args.iter_mut().zip(forms).zip(args) {
+        cols.fill(*form, std::slice::from_ref(v));
+    }
+    let out = if args.len() <= LANE_INLINE_ARGS {
+        let mut inline = [Lane::Bool(&[]); LANE_INLINE_ARGS];
+        for (j, form) in forms.iter().enumerate() {
+            inline[j] = ls.args[j].lane(*form);
+        }
+        f(&inline[..args.len()])
+    } else {
+        let lanes: Vec<Lane<'_>> = std::iter::zip(ls.args.iter(), forms)
+            .map(|(c, form)| c.lane(*form))
+            .collect();
+        f(&lanes)
+    };
+    CALL_SCRATCH.with(|c| c.set(sc));
+    out
+}
+
 /// A lane kernel's reusable argument and output lanes (extensibility.md §4.2.1 "The call path's
 /// floor"), kept beside the value frames a batch reuses — a prefetch slot's, a value run's, the
 /// batch-of-one call storage — so a call allocates only what a larger batch or a `varbytes` result
@@ -1079,6 +1112,8 @@ pub(crate) struct ExtensionRegistry {
     result_entries: Vec<Option<crate::host_type::HostEntry>>,
     /// The host types, casts and operators (spec/design/host-types.md).
     pub(crate) hosts: HostTypeRegistry,
+    /// Every registered host aggregate (extensibility.md §4.2.3); an index is its id.
+    pub(crate) aggregates: Vec<std::sync::Arc<crate::host_aggregate::HostAggregate>>,
 }
 
 impl ExtensionRegistry {
@@ -1123,6 +1158,13 @@ impl ExtensionRegistry {
         }
         f.arg_types = arg_types;
         f.result = result;
+        // Whether a call is an aggregate is decided from its name alone (extensibility.md §4.2.3).
+        if self.is_aggregate(&f.name) {
+            return Err(EngineError::new(
+                SqlState::DuplicateFunction,
+                format!("host function {}: a host aggregate has this name", f.name),
+            ));
+        }
         if self
             .functions
             .iter()

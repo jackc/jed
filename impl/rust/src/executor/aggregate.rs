@@ -50,19 +50,33 @@ impl Acc {
                 kind: s.plan,
                 rows: Vec::new(),
             },
-            _ => Acc::with_context(s.plan, s.collation.clone(), &s.json_tys, zone),
+            _ => Acc::with_context(
+                s.plan,
+                s.collation.clone(),
+                &s.json_tys,
+                s.host.as_ref(),
+                zone,
+            ),
         }
     }
 
-    /// [`Acc::new`] with a text MIN/MAX's comparison collation (spec/design/collation.md §1) and a
-    /// JSON aggregate's operand type(s) + session zone ([`JsonAggConv`]); every other plan ignores
-    /// them.
+    /// [`Acc::new`] with a text MIN/MAX's comparison collation (spec/design/collation.md §1), a
+    /// JSON aggregate's operand type(s) + session zone ([`JsonAggConv`]), and a host aggregate's
+    /// call (whose fresh state it takes — extensibility.md §4.2.3); every other plan ignores them.
     pub(crate) fn with_context(
         plan: AggPlan,
         coll: Option<std::sync::Arc<Collation>>,
         json_tys: &[ResolvedType],
+        host: Option<&std::sync::Arc<crate::host_aggregate::HostAggCall>>,
         zone: &crate::timezone::ZoneRef,
     ) -> Acc {
+        if plan == AggPlan::Host {
+            let call = host
+                .expect("a host aggregate plan carries its call")
+                .clone();
+            let (cur, started) = call.fresh();
+            return Acc::Host { call, cur, started };
+        }
         let mut acc = Acc::new(
             plan,
             JsonAggConv {
@@ -178,6 +192,9 @@ impl Acc {
                 unreachable!(
                     "ordered-set / hypothetical-set accumulators are built via Acc::from_spec, never the window stage"
                 )
+            }
+            AggPlan::Host => {
+                unreachable!("a host aggregate's accumulator is built via Acc::with_context")
             }
         }
     }
@@ -457,6 +474,9 @@ impl Acc {
             Acc::Ordered { .. } => {
                 unreachable!("an ordered aggregate buffers tuples in the fold loop")
             }
+            // PostgreSQL's strict transition (extensibility.md §4.2.3): skip a NULL argument, adopt
+            // the first value, keep a NULL state, else charge the declared cost and step.
+            Acc::Host { call, cur, started } => call.fold(cur, started, value, m)?,
         }
         Ok(())
     }
@@ -561,6 +581,7 @@ impl Acc {
 
     pub(crate) fn finalize(self) -> Result<Value> {
         Ok(match self {
+            Acc::Host { call, cur, .. } => call.finalize(cur)?,
             Acc::CountStar(n) | Acc::Count(n) | Acc::RegrCount(n) => Value::Int(n),
             Acc::SumInt { sum, seen } => {
                 if seen {
