@@ -112,6 +112,9 @@ impl<'a> ProverConst<'a> {
             Value::Bool(b) => ProverConst::Bool(*b),
             // The preloaded uuid's inline value, a bytes-class host constant (host-types.md §2.2).
             Value::Uuid(u) => ProverConst::HostBytes(Cow::Borrowed("uuid"), Cow::Borrowed(u)),
+            // A bytea constant is no prover constant, as before bytea was a preloaded type
+            // (indexes.md §9.1 has no bytea family; layout-classes.md §13.7 item 4).
+            Value::Bytea(_) => return None,
             Value::Host(h) => match h.as_int() {
                 Some(n) => ProverConst::HostInt(Cow::Borrowed(h.type_name()), n),
                 // A custom-key value's bytes are not its order, and a non-comparable value has

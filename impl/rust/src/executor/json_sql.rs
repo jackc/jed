@@ -324,7 +324,7 @@ pub(crate) fn resolve_json_passing(
             temporal: None,
         };
         if let Some(enc) = &p.encoding {
-            if !matches!(ty, ResolvedType::Bytea) {
+            if !ty.is_bytea() {
                 return Err(EngineError::new(
                     SqlState::DatatypeMismatch,
                     "JSON ENCODING clause is only allowed for bytea input type",
@@ -338,7 +338,7 @@ pub(crate) fn resolve_json_passing(
             }
         }
         let value = match (&ty, p.format_json) {
-            (ResolvedType::Bytea, true) => r,
+            (ResolvedType::Host(h), true) if h.is_bytea() => r,
             (ResolvedType::Null | ResolvedType::Jsonb, _) => r,
             (ResolvedType::Json, _) | (ResolvedType::Text, true) => cast_jsonb(r),
             (_, true) => to_jsonb(r, ty, params),

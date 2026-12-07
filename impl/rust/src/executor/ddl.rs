@@ -701,7 +701,10 @@ impl Engine {
                 // interval) is 0A000 — we will support it (the GIN element-staging precedent,
                 // §11); any other type (float / json / array / composite / jsonpath) has no GiST
                 // opclass at all — 42704 (PG's wording, the GIN-no-opclass precedent).
-                if let Type::Host(h) = ty {
+                // bytea (preloaded) is a deferred scalar like text: 0A000 below, not the host 42704.
+                if let Type::Host(h) = ty
+                    && !ty.is_bytea()
+                {
                     // A host type is indexable when it registers a GiST opclass (host-types.md §7).
                     match &h.entry {
                         Some(e) if e.unavailable.is_some() => return Err(e.unavailable_err()),
@@ -1698,7 +1701,6 @@ impl Engine {
                 | ResolvedType::Text
                 | ResolvedType::Bpchar
                 | ResolvedType::Decimal
-                | ResolvedType::Bytea
                 | ResolvedType::Timestamp
                 | ResolvedType::Timestamptz
                 | ResolvedType::Date

@@ -118,7 +118,15 @@ import {
   starColumnAvailable,
   unavailableHost,
 } from "./host_resolve.ts";
-import { type HostTypeEntry, parseHost, preloadedOfScalar, UUID_HOST } from "./host_type.ts";
+import {
+  BYTEA_HOST,
+  BYTEA_RT,
+  type HostTypeEntry,
+  parseHost,
+  rtIsBytea,
+  preloadedOfScalar,
+  UUID_HOST,
+} from "./host_type.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import { castTrapClass } from "./trap_class.ts";
 import { castArrayTypmod, coerceStringToArray, overflow, typeError } from "./store.ts";
@@ -136,7 +144,6 @@ import {
   ctxOf,
   dateArithResult,
   timeArithResult,
-  decodeByteaLiteral,
   floatFromDecimalLiteral,
   intervalScaleResult,
   isAdaptableOperand,
@@ -1827,22 +1834,10 @@ function resolveLiteralExpr(
         type: { kind: "bool" },
       };
     case "text": {
-      // A string literal is text by default (collation C). It adapts to a BYTEA context
-      // (types.md §6/§13): decode the bytea input (hex or escape) — 22P02 on malformed; a preloaded
-      // type's context (the uuid family) reads it by the type's input (host-types.md §2.2); any
-      // other context — including none — keeps it text.
-      // A string literal is text by default (collation C). It adapts to a BYTEA context
-      // (decode the bytea input, 22P02 on bad input) or a TIMESTAMP/TIMESTAMPTZ context (parse
-      // the datetime, 22007/22008 — spec/design/timestamp.md). Any other context keeps it text.
-      if (ctx !== null && isBytea(ctx)) {
-        return {
-          node: {
-            kind: "constBytea",
-            value: decodeByteaLiteral(e.literal.text),
-          },
-          type: { kind: "bytea" },
-        };
-      }
+      // A string literal is text by default (collation C). A preloaded type's context (the bytea and
+      // uuid families) reads it by the type's input (host-types.md §2.2) — byteain's hex or escape
+      // form, uuid_in's PG-flexible form, 22P02 on malformed; a TIMESTAMP/TIMESTAMPTZ context parses
+      // the datetime (22007/22008 — spec/design/timestamp.md). Any other context keeps it text.
       const preloaded = ctx === null ? null : preloadedOfScalar(ctx);
       if (preloaded !== null) {
         return {
@@ -2374,8 +2369,12 @@ function resolveCastExpr(
         };
       }
       // A host element on either side: the I/O casts and registered casts one level down
-      // (host-types.md §5).
-      if (inner.type.elem.kind === "host" || colTypeHost(elemCol) !== null) {
+      // (host-types.md §5). A bytea element keeps the scalar element casts (layout-classes.md §13.7).
+      const toHost = colTypeHost(elemCol);
+      if (
+        (inner.type.elem.kind === "host" && inner.type.elem.t !== BYTEA_HOST) ||
+        (toHost !== null && toHost !== BYTEA_HOST)
+      ) {
         const node = resolveHostArrayCast(scope, inner.type.elem, elemCol, elemRt, {
           kind: "arrayCast",
           toElem: elemCol,
@@ -2643,12 +2642,12 @@ function resolveCastExpr(
   if (isBytea(target)) {
     if (e.inner.kind === "param") {
       const pinner = resolve(scope, e.inner, "bytea", ag, params);
-      return { node: pinner.node, type: { kind: "bytea" } };
+      return { node: pinner.node, type: BYTEA_RT };
     }
     const inner = resolve(scope, e.inner, null, ag, params);
     const ik = inner.type.kind;
-    if (ik === "null" || ik === "bytea") {
-      return { node: inner.node, type: { kind: "bytea" } };
+    if (ik === "null" || (inner.type.kind === "host" && inner.type.t === BYTEA_HOST)) {
+      return { node: inner.node, type: BYTEA_RT };
     }
     if (
       ik === "text" ||
@@ -2664,7 +2663,7 @@ function resolveCastExpr(
           temporal: null,
           operand: inner.node,
         },
-        type: { kind: "bytea" },
+        type: BYTEA_RT,
       };
     }
     if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
@@ -2906,11 +2905,7 @@ function resolveCastExpr(
   // a text source here casts to a number. The eval coerces the per-row string via the same
   // parse functions the literal form uses (22P02 / 22003 per row). A string LITERAL operand was
   // already folded above, so this text is non-literal — fall through to the numeric cast node.
-  // Casting FROM bytea is likewise deferred (0A000).
-  if (inner.type.kind === "bytea") {
-    throw engineError("feature_not_supported", "casting from bytea is not supported yet");
-  }
-  // So is casting FROM a host type (uuid among them) with no registered cast to the target
+  // Casting FROM a host type (bytea and uuid among them) with no registered cast to the target
   // (layout-classes.md §13.1; resolveHostCast resolved every cast that exists).
   if (inner.type.kind === "host") {
     throw engineError(
@@ -4580,7 +4575,7 @@ export function resolveConcat(
   // BYTEA axis: a bytea operand with no array operand routes `||` to bytea concatenation
   // (string-functions.md §4). A bytea[] operand stays on the array overloads below.
   if (
-    (lt0.kind === "bytea" || rt0.kind === "bytea") &&
+    (rtIsBytea(lt0) || rtIsBytea(rt0)) &&
     lt0.kind !== "array" &&
     rt0.kind !== "array" &&
     !anyTypedText
@@ -5080,7 +5075,7 @@ export function resolveByteaConcat(
 ): { node: RExpr; type: ResolvedType } {
   const a = reResolve(scope, lhs, "bytea", fl, ag, params);
   const b = reResolve(scope, rhs, "bytea", fr, ag, params);
-  const ok = (t: ResolvedType): boolean => t.kind === "bytea" || t.kind === "null";
+  const ok = (t: ResolvedType): boolean => rtIsBytea(t) || t.kind === "null";
   if (!ok(a.type) || !ok(b.type)) {
     throw engineError(
       "undefined_function",
@@ -5089,7 +5084,7 @@ export function resolveByteaConcat(
   }
   return {
     node: { kind: "scalarFunc", func: "bytea_concat", args: [a.node, b.node], result: "bytea" },
-    type: { kind: "bytea" },
+    type: BYTEA_RT,
   };
 }
 
@@ -5685,7 +5680,7 @@ export function resolveJsonPassing(
       operand: r.node,
     });
     if (p.encoding !== null) {
-      if (ty.kind !== "bytea") {
+      if (!rtIsBytea(ty)) {
         throw engineError(
           "datatype_mismatch",
           "JSON ENCODING clause is only allowed for bytea input type",
@@ -5699,7 +5694,7 @@ export function resolveJsonPassing(
       }
     }
     let value: RExpr;
-    if (ty.kind === "bytea" && p.formatJson) {
+    if (rtIsBytea(ty) && p.formatJson) {
       value = r.node;
     } else if (ty.kind === "null" || ty.kind === "jsonb") {
       value = r.node;
@@ -6290,7 +6285,6 @@ export function castToText(
     case "decimal":
     case "float":
     case "bool":
-    case "bytea":
     // host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable, and
     // trap-free with equal results for equal values (castTrapClass, layout-classes.md §13.1).
     case "host":

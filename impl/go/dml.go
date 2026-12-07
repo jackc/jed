@@ -529,6 +529,10 @@ func isGistScalarType(ty dataType) bool {
 // is 0A000 ("not supported yet"), not 42704.
 func isGistDeferredScalarType(ty dataType) bool {
 	s, ok := ty.AsScalar()
+	if !ok && ty.Host.preloaded() && ty.Array == nil {
+		// A preloaded type (bytea) answers as the built-in type it was (layout-classes.md §13.7).
+		s, ok = ty.Host.entry.scalar, true
+	}
 	return ok && s.hasEquality() && (s.isClass(layoutVarbytes) || s.isClass(layoutDecimal))
 }
 

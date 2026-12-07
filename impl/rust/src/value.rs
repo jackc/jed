@@ -2090,7 +2090,7 @@ pub(crate) fn float_json_number(f: f64, is32: bool) -> Decimal {
 /// lowercase hex of each byte (two digits per byte). The empty byte string renders as the
 /// bare prefix `\x`. The spelling must be byte-identical across cores (CLAUDE.md §8), so
 /// the case (lowercase) and prefix are fixed here.
-fn render_bytea_hex(bytes: &[u8]) -> String {
+pub(crate) fn render_bytea_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(2 + bytes.len() * 2);
     s.push_str("\\x");
     push_hex(&mut s, bytes);

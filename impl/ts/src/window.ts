@@ -3,7 +3,7 @@ import { evalExprSteps, synchronousEvalEnv } from "./eval.ts";
 // or3 is three-valued OR (Kleene): used to build <= / >= from < / > and =, so a NULL
 // operand yields UNKNOWN rather than a wrong FALSE (CLAUDE.md §4).
 import type { ThreeValued, Value } from "./value.ts";
-import { hostCmp } from "./host_type.ts";
+import { BYTEA_HOST, hostCmp } from "./host_type.ts";
 import { compareSortKeys } from "./enum_type.ts";
 import {
   compareBytea,
@@ -1352,9 +1352,12 @@ export function valueCmp(a: Value, b: Value): number {
   // bpchar orders by its stripped value, and meets text as text (bpchar.md §4/§5).
   if ((a.kind === "bpchar" || a.kind === "text") && (b.kind === "bpchar" || b.kind === "text"))
     return compareTextC(stringView(a)!, stringView(b)!);
-  if (a.kind === "bytea" && b.kind === "bytea") return compareBytea(a.bytes, b.bytes);
-  // A host value orders by its class (host-types.md §1).
-  if (a.kind === "host" && b.kind === "host") return hostCmp(a, b);
+  // A host value orders by its class (host-types.md §1). A bytea body (the preloaded type, unsigned
+  // byte order) is compared here, inline: the sort comparator is hot.
+  if (a.kind === "host" && b.kind === "host") {
+    if (a.entry === BYTEA_HOST) return compareBytea(a.body!, b.body!);
+    return hostCmp(a, b);
+  }
   if (a.kind === "bool" && b.kind === "bool") {
     return a.value === b.value ? 0 : a.value ? 1 : -1;
   }
@@ -1438,8 +1441,6 @@ export function familyRank(v: Value): number {
       return 5;
     case "text":
       return 6;
-    case "bytea":
-      return 7;
     case "timestamp":
       return 9;
     case "timestamptz":

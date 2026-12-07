@@ -78,7 +78,7 @@ import { jsonbIn, jsonbOut, validateJson } from "./json.ts";
 import type { BinaryOp, InsertValue, Literal } from "./ast.ts";
 import type { ColField, ColType } from "./catalog.ts";
 import type { EnumType } from "./enum_type.ts";
-import { bindHost, type HostTypeEntry, parseHost } from "./host_type.ts";
+import { BYTEA_HOST, bindHost, type HostTypeEntry, parseHost } from "./host_type.ts";
 import { storeHostTypmod } from "./host_typmod.ts";
 import { rangeForElement } from "./range.ts";
 import type { Engine, EvalEnv, RExpr } from "./executor.ts";
@@ -199,11 +199,6 @@ export function storeValue(
       throw typeError(
         "cannot store a text value in " + canonicalName(colTy) + " column " + colName,
       );
-    case "bytea":
-      if (isBytea(colTy)) return v;
-      throw typeError(
-        "cannot store a bytea value in " + canonicalName(colTy) + " column " + colName,
-      );
     case "timestamp":
       if (isTimestamp(colTy)) return timestampValue(adjustTimestampTypmod(v.micros, temporal));
       throw typeError(
@@ -253,6 +248,8 @@ export function storeValue(
         "cannot store an enum value in " + canonicalName(colTy) + " column " + colName,
       );
     case "host":
+      // A bytea value (the preloaded type) stores into its own family's carrier as is.
+      if (v.entry === BYTEA_HOST && isBytea(colTy)) return v;
       // A host value assigns only through a registered assignment cast, applied at resolve.
       throw typeError(
         "cannot store a " + v.type + " value in " + canonicalName(colTy) + " column " + colName,
@@ -469,8 +466,6 @@ function storedValueNoun(v: Value): string {
       return "a bpchar";
     case "text":
       return "a text";
-    case "bytea":
-      return "a bytea";
     case "timestamp":
       return "a timestamp";
     case "timestamptz":
@@ -881,8 +876,6 @@ export function rexprConstToValue(e: RExpr): Value {
       return bpcharValue(e.value);
     case "constDecimal":
       return decimalValue(e.value);
-    case "constBytea":
-      return byteaValue(e.value);
     case "constTimestamp":
       return timestampValue(e.value);
     case "constTimestamptz":

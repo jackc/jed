@@ -2193,7 +2193,6 @@ impl Engine {
             | RExpr::ConstDecimal(_)
             | RExpr::ConstFloat32(_)
             | RExpr::ConstFloat64(_)
-            | RExpr::ConstBytea(_)
             | RExpr::ConstEnum(_)
             | RExpr::ConstHost(_)
             | RExpr::ConstJson(_)

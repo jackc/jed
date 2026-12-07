@@ -803,7 +803,6 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
                     | (ScalarType::Text, Value::Text(_))
                     | (ScalarType::Bpchar, Value::Bpchar(_))
                     | (ScalarType::Decimal, Value::Decimal(_))
-                    | (ScalarType::Bytea, Value::Bytea(_))
                     | (ScalarType::Timestamp, Value::Timestamp(_))
                     | (ScalarType::Timestamptz, Value::Timestamptz(_))
                     | (ScalarType::Date, Value::Date(_))
@@ -821,9 +820,9 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
         (Type::Range(_), value @ Value::Range(_)) => Some(value),
         // An enum literal probe is the literal's enum value (statistics.md §4.1).
         (Type::Enum(_), value @ Value::Enum(_)) => Some(value),
-        // A host column's probe is the host value (the preloaded uuid's inline form among them,
-        // host-types.md §2.2).
-        (Type::Host(_), value @ (Value::Host(_) | Value::Uuid(_))) => Some(value),
+        // A host column's probe is the host value (the preloaded uuid's and bytea's inline forms
+        // among them, host-types.md §2.2).
+        (Type::Host(_), value @ (Value::Host(_) | Value::Uuid(_) | Value::Bytea(_))) => Some(value),
         _ => None,
     }
 }
@@ -929,7 +928,6 @@ fn statistics_bound_value(src: &BoundSrc, ty: ScalarType) -> Option<Value> {
         BoundSrc::Date(value) => Value::Date(*value),
         BoundSrc::Time(value) => Value::Time(*value),
         BoundSrc::Text(value) => Value::Text(value.clone()),
-        BoundSrc::Bytea(value) => Value::Bytea(value.clone()),
         BoundSrc::Host(value) => value.clone(),
         BoundSrc::Decimal(value) => Value::Decimal(value.clone()),
         BoundSrc::Float32(value) => Value::Float32(*value),
@@ -1172,7 +1170,7 @@ fn statistics_array_equality_rows<'a>(
     let mut seen = HashSet::new();
     let mut rows = 0i64;
     let mut has_null = false;
-    let key_type = rel.table.columns[column].ty.as_scalar();
+    let key_type = rel.table.columns[column].ty.builtin_scalar();
     for elem in estimator_array_elements(array) {
         let elem = match key_type {
             Some(key_type) if promoted => estimator_point_element(key_type, elem),

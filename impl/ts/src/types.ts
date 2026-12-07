@@ -17,6 +17,7 @@ import {
   type HostTypeEntry,
   placeholderEntry,
   UUID_HOST,
+  BYTEA_HOST,
 } from "./host_type.ts";
 
 export type ScalarType =
@@ -578,9 +579,27 @@ function uuidT(): Type {
   return uuidType;
 }
 
+// BYTEA_TYPE is the catalog type of a bytea column, field or element: the preloaded bytea host type
+// (layout-classes.md §13.7), persisted by its stable type code 7. Built on first use, as uuidT.
+let byteaType: Type | null = null;
+function byteaT(): Type {
+  if (byteaType === null) {
+    byteaType = {
+      kind: "host",
+      name: BYTEA_HOST.name,
+      componentId: BYTEA_HOST.componentId,
+      version: BYTEA_HOST.version,
+      layout: BYTEA_HOST.layout(),
+      entry: BYTEA_HOST,
+    };
+  }
+  return byteaType;
+}
+
 // hostT builds a host Type from a registered (or placeholder) entry.
 export function hostT(e: HostTypeEntry): Type {
   if (e === UUID_HOST) return uuidT();
+  if (e === BYTEA_HOST) return byteaT();
   return {
     kind: "host",
     name: e.name,
@@ -616,7 +635,7 @@ export function typeHostEntry(t: Type & { kind: "host" }): HostTypeEntry {
 }
 
 // typeHasHost reports whether t is a host-registered type or an array of one — the column types an
-// attached-database table refuses (0A000, host-types.md §4). A preloaded type (uuid) is always
+// attached-database table refuses (0A000, host-types.md §4). A preloaded type (uuid, bytea) is always
 // available, so it never counts (host-types.md §2.2).
 export function typeHasHost(t: Type): boolean {
   if (t.kind === "array") return typeHasHost(t.elem);
@@ -662,9 +681,11 @@ export function recordT(fields: RecordField[]): Type {
 }
 
 // scalarT wraps a ScalarType as a Type.
-// The scalar a preloaded type's catalog family names ("uuid") is that type (host-types.md §2.2).
+// The scalar a preloaded type's catalog family names ("uuid", "bytea") is that type (host-types.md
+// §2.2).
 export function scalarT(s: ScalarType): Type {
   if (s === "uuid") return uuidT();
+  if (s === "bytea") return byteaT();
   return { kind: "scalar", scalar: s };
 }
 
@@ -866,8 +887,9 @@ export function typeIsTextLike(t: Type): boolean {
 export function typeIsCollatable(t: Type): boolean {
   return typeIsTextLike(t) || (t.kind === "array" && typeIsTextLike(t.elem));
 }
+// typeIsBytea reports the bytea type: the preloaded bytea host type (layout-classes.md §13.7).
 export function typeIsBytea(t: Type): boolean {
-  return t.kind === "scalar" && isBytea(t.scalar);
+  return t.kind === "host" && t.entry === BYTEA_HOST;
 }
 export function typeIsTimestamp(t: Type): boolean {
   return t.kind === "scalar" && isTimestamp(t.scalar);

@@ -54,6 +54,7 @@ import type { RemapState } from "./remap.ts";
 import type { Snapshot } from "./snapshot.ts";
 import type { ColumnStatistics } from "./statistics.ts";
 import { type Row, TableStore } from "./storage.ts";
+import { isByteaValue } from "./host_type.ts";
 import { byteaValue, compareTextC } from "./value.ts";
 
 // catTreeVerify, when enabled, makes every incremental sync of the catalog tree check itself against a
@@ -326,9 +327,9 @@ export function* catScanSteps(store: TableStore, prefix: Uint8Array | null): Ste
   yield* store.scanRangeSteps(b, function* (key, row) {
     const full = yield* store.resolveAllSteps(row);
     const v = full[0];
-    if (full.length !== 1 || v === undefined || v.kind !== "bytea")
+    if (full.length !== 1 || v === undefined || !isByteaValue(v))
       throw engineError("data_corrupted", "malformed catalog tree entry");
-    out.push({ key: key.slice(), body: v.bytes });
+    out.push({ key: key.slice(), body: v.body });
     return true;
   });
   return out;

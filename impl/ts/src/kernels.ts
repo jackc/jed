@@ -9,8 +9,6 @@ import {
   type Engine,
   type ParamTypes,
   type Scope,
-  SQL_BYTE_ENCODER,
-  decodeEscape,
   resolve,
   resolvedTypeEqual,
   resolvedTypeOf,
@@ -38,7 +36,11 @@ import { EngineError, atPosition, engineError, positionedAt } from "./errors.ts"
 import { assignableTo, exprLocation } from "./eval_ops.ts";
 import { foldConstants } from "./fold.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
-import { emptyRangeValue, parseByteaHex, parseRecordTokens } from "./value.ts";
+import { emptyRangeValue, parseRecordTokens } from "./value.ts";
+import { decodeByteaLiteral } from "./bytea.ts";
+
+// byteain lives in bytea.ts (the preloaded bytea type's input, layout-classes.md §13.7).
+export { decodeByteaLiteral };
 import {
   canonicalName,
   hostTypmodOf,
@@ -47,7 +49,7 @@ import {
   typeCanonicalName,
   typeHostEntry,
 } from "./types.ts";
-import { parseHost, UUID_HOST, UUID_RT } from "./host_type.ts";
+import { BYTEA_HOST, BYTEA_RT, parseHost, rtIsBytea, UUID_HOST, UUID_RT } from "./host_type.ts";
 import { hostAssignCast, hostAssignToScalar, hostLiteralConst } from "./host_resolve.ts";
 import { radixDigitValue } from "./lexer.ts";
 import { hasEquality } from "./layout.ts";
@@ -477,13 +479,14 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   if (floatL !== floatR && lt.kind !== "null" && rt.kind !== "null") {
     throw typeError("cannot compare a float value with a value of a different type");
   }
-  // bytea compares only with bytea (or NULL); bytea with a number or text is a mismatch.
-  const byteaL = lt.kind === "bytea";
-  const byteaR = rt.kind === "bytea";
+  // bytea compares only with bytea (or NULL); bytea with a number, text or another host type is a
+  // mismatch, reported before the host-type check below (layout-classes.md §13.7 item 4).
+  const byteaL = rtIsBytea(lt);
+  const byteaR = rtIsBytea(rt);
   if (byteaL !== byteaR && lt.kind !== "null" && rt.kind !== "null") {
     throw typeError("cannot compare a bytea value with a non-bytea value");
   }
-  // A host type (uuid among them, the preloaded one — host-types.md §2.2) is an island like bytea
+  // A host type (uuid among them, a preloaded one — host-types.md §2.2) is an island like bytea
   // (layout-classes.md §13.1): it compares only with its own type (an implicit cast reconciles two
   // host types before this check, host-types.md §5.2) or a bare NULL; anything else is jed's
   // cross-family 42804, naming the preloaded operand of a pair if there is one, else the left.
@@ -548,7 +551,6 @@ export function ctxOf(t: ResolvedType): ScalarType | null {
   // A float sibling offers its width so an integer/decimal literal adapts to a float context
   // (float.md §4): `f + 1.5` types `1.5` as the float width, `f = 2` types `2` as the float width.
   if (t.kind === "float") return t.ty;
-  if (t.kind === "bytea") return "bytea";
   if (t.kind === "text") return "text";
   // A bpchar sibling adapts a string literal (and a parameter) to bpchar (bpchar.md §5).
   if (t.kind === "bpchar") return "bpchar";
@@ -564,7 +566,7 @@ export function ctxOf(t: ResolvedType): ScalarType | null {
   if (t.kind === "json") return "json";
   if (t.kind === "jsonb") return "jsonb";
   if (t.kind === "jsonpath") return "jsonpath";
-  // A preloaded type offers the scalar its family names (uuid), so a sibling literal or ARRAY[…]
+  // A preloaded type offers the scalar its family names (uuid, bytea), so a sibling literal or ARRAY[…]
   // adapts to it as to a built-in type (host-types.md §2.2); a registered host type offers none.
   if (t.kind === "host") return t.t.preloaded() ? t.t.scalar : null;
   return null;
@@ -583,23 +585,6 @@ export function rtEquatable(t: ResolvedType): boolean {
 // intTypeOf returns the integer type of t (for promotion), or null.
 export function intTypeOf(t: ResolvedType): ScalarType | null {
   return t.kind === "int" ? t.ty : null;
-}
-
-// decodeByteaLiteral decodes a text value as a bytea value — PostgreSQL's byteain (types.md §13).
-// A string that begins with `\x` is the hex input form (parseByteaHex, PostgreSQL's hex_decode_safe:
-// whitespace between digit pairs is skipped; malformed hex is a 22P02 with PostgreSQL's message —
-// PostgreSQL's code is 22023); any other string is the traditional escape form, decoded exactly as
-// decode(s, 'escape') over its UTF-8 bytes (decodeEscape: `\\` is one backslash, `\nnn` with three
-// octal digits ≤ `\377` is one byte, every other byte is itself, and any other backslash is 22P02).
-// Used by a string literal adapting to a bytea context (types.md §6), where the trap is
-// deterministic and fires at resolve time before any scan, and by the per-row text → bytea cast.
-export function decodeByteaLiteral(str: string): Uint8Array {
-  if (!str.startsWith("\\x")) return decodeEscape(SQL_BYTE_ENCODER.encode(str));
-  const r = parseByteaHex(str);
-  if ("error" in r) {
-    throw engineError("invalid_text_representation", r.error);
-  }
-  return r.bytes;
 }
 
 // LIT_WS is the ASCII whitespace set trimmed by the int/decimal/bool string coercions — EXACTLY
@@ -872,8 +857,13 @@ export function resolveContainerAssignTy(
   // adaptation `col = ARRAY[…]` uses — without it, bare int literals would type as i64 and miss a
   // narrower i32[]/i16[] column). A range gets no scalar hint (its bare-literal form was handled
   // above; other forms self-describe their element).
+  // A bytea element (the preloaded type, layout-classes.md §13.7) hints its family scalar, as it did
+  // before it was preloaded.
   let hint: ScalarType | null = null;
-  if (colType.kind === "array" && colType.elem.kind === "scalar") hint = colType.elem.scalar;
+  if (colType.kind === "array") {
+    if (colType.elem.kind === "scalar") hint = colType.elem.scalar;
+    else if (colType.elem.kind === "host" && colType.elem.entry === BYTEA_HOST) hint = "bytea";
+  }
   const { node, type } = resolve(scope, e, hint, ag, params);
   if (type.kind === "null") return node; // a NULL-typed expression (e.g. a CASE that may be NULL)
   // An anonymous record that is not a ROW(…) constructor (a CASE over rows, a scalar subquery, a
@@ -958,9 +948,10 @@ export function coerceStringLiteral(
 ): { node: RExpr; type: ResolvedType } {
   switch (target) {
     case "bytea":
+      // The preloaded type the bytea family names: its input, byteain (layout-classes.md §13.7).
       return {
-        node: { kind: "constBytea", value: decodeByteaLiteral(s) },
-        type: { kind: "bytea" },
+        node: { kind: "constHost", value: parseHost(BYTEA_HOST, s) },
+        type: BYTEA_RT,
       };
     case "uuid":
       // The preloaded type the uuid family names: its input (host-types.md §2.2).
@@ -1459,7 +1450,6 @@ export function requireNumericOperand(t: ResolvedType): void {
     t.kind === "bool" ||
     t.kind === "text" ||
     t.kind === "bpchar" ||
-    t.kind === "bytea" ||
     t.kind === "timestamp" ||
     t.kind === "timestamptz" ||
     t.kind === "interval" ||
@@ -1601,7 +1591,6 @@ export function requireBool(t: ResolvedType, msg: string): void {
     t.kind === "text" ||
     t.kind === "bpchar" ||
     t.kind === "decimal" ||
-    t.kind === "bytea" ||
     t.kind === "timestamp" ||
     t.kind === "timestamptz" ||
     t.kind === "interval" ||
@@ -1639,7 +1628,10 @@ export function unifyArrayElementTypes(types: ResolvedType[]): ResolvedType {
   }
   const first = nonNull[0]!;
   for (const t of nonNull.slice(1)) {
-    if (t.kind !== first.kind) throw typeError("array elements must all be of the same type");
+    // Two host types (bytea and uuid, the preloaded ones, among them) are one family only when
+    // they are one type.
+    if (t.kind !== first.kind || (t.kind === "host" && first.kind === "host" && t.t !== first.t))
+      throw typeError("array elements must all be of the same type");
   }
   return first;
 }

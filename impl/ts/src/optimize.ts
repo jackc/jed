@@ -43,6 +43,7 @@ import {
   selectLegacyScanCandidate,
 } from "./executor.ts";
 import { JOIN_DP_LIMIT } from "./estimator_constants.ts";
+import { BYTEA_HOST } from "./host_type.ts";
 import { accessPredicate, pushdownSafe } from "./rewrite.ts";
 import type { Snapshot } from "./snapshot.ts";
 import { isAttachmentScope } from "./session.ts";
@@ -274,6 +275,9 @@ function hashJoinKeyableType(type: Type): boolean {
   // A host join key hashes its body like a bytea (host-types.md §1).
   if (type.kind === "host") return true;
   if (type.kind === "array" || type.kind === "range") {
+    // A bytea element (the preloaded type, layout-classes.md §13.7) keys as it did before it was
+    // preloaded.
+    if (type.elem.kind === "host") return type.elem.entry === BYTEA_HOST;
     return type.elem.kind === "scalar" && hashJoinKeyableScalar(type.elem.scalar);
   }
   return hashJoinKeyableScalar(type.scalar);

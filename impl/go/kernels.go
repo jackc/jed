@@ -1897,6 +1897,12 @@ func resolveContainerAssignWith(s *scope, colTy dataType, colName string, e expr
 	if colTy.IsArray() {
 		if es, ok := colTy.Array.AsScalar(); ok {
 			hint = &es
+		} else if colTy.Array.IsBytea() {
+			// A bytea element keeps the hint it had as a scalar element before bytea was a
+			// preloaded type (layout-classes.md §13.7 item 7): a bare literal element reads by
+			// byteain. A uuid[] column passes none, as before.
+			es := scalarBytea
+			hint = &es
 		}
 	}
 	node, ty, err := resolve(s, e, hint, ag, params)

@@ -289,7 +289,6 @@ function laneInt(v: Value): bigint {
 // value's body. null for a string value (text, bpchar, json, jsonpath).
 function laneBytes(v: Value): Uint8Array | null {
   switch (v.kind) {
-    case "bytea":
     case "uuid":
       return v.bytes;
     case "host":

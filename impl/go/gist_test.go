@@ -57,7 +57,7 @@ func TestGistCreateAndQuery(t *testing.T) {
 func TestGistDivergences(t *testing.T) {
 	t.Parallel()
 	db := mustSession(memDB(), SessionOptions{})
-	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, r i32range, s i32range, j json, txt text)")
+	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, r i32range, s i32range, j json, txt text, b bytea)")
 	// A GiST index on a type with no equality (json) → 42704 (no GiST opclass at all, §6).
 	if got := errCode(t, db, "CREATE INDEX ON t USING gist (j)"); got != "42704" {
 		t.Errorf("gist on json: got %s, want 42704", got)
@@ -65,6 +65,10 @@ func TestGistDivergences(t *testing.T) {
 	// A keyable-but-deferred scalar (text) → 0A000 (on the roadmap, the GIN element-staging precedent).
 	if got := errCode(t, db, "CREATE INDEX ON t USING gist (txt)"); got != "0A000" {
 		t.Errorf("gist on text: got %s, want 0A000", got)
+	}
+	// bytea answers as the built-in it was, preloaded or not (layout-classes.md §13.7).
+	if got := errCode(t, db, "CREATE INDEX ON t USING gist (b)"); got != "0A000" {
+		t.Errorf("gist on bytea: got %s, want 0A000", got)
 	}
 	// An unknown access method → 42704.
 	if got := errCode(t, db, "CREATE INDEX ON t USING brin (r)"); got != "42704" {
@@ -299,6 +303,9 @@ func TestExcludeTypeErrors(t *testing.T) {
 	}
 	if got := errCode(t, db, "CREATE TABLE b (id i32 PRIMARY KEY, s text, EXCLUDE USING gist (s WITH =))"); got != "0A000" {
 		t.Errorf("= on deferred text: got %s, want 0A000", got)
+	}
+	if got := errCode(t, db, "CREATE TABLE b2 (id i32 PRIMARY KEY, y bytea, EXCLUDE USING gist (y WITH =))"); got != "0A000" {
+		t.Errorf("= on deferred bytea: got %s, want 0A000", got)
 	}
 	if got := errCode(t, db, "CREATE TABLE c (id i32 PRIMARY KEY, j json, EXCLUDE USING gist (j WITH =))"); got != "42704" {
 		t.Errorf("= on no-opclass json: got %s, want 42704", got)

@@ -159,6 +159,7 @@ import {
   HOST_KIND_MASK,
   type HostLayout,
   type HostTypeEntry,
+  BYTEA_HOST,
   hostCarrier,
   hostIntValueOf,
   hostValueOf,
@@ -1281,13 +1282,23 @@ function readFixedDecimal(fd: FixedDec, buf: Uint8Array, cur: Cursor, mode: Deco
 function encodeScalar(ty: ScalarType, v: Value): Uint8Array {
   if (v.kind === "null") return encodeNullable(ty, null);
   // A host value is encoded as the value of its class (host-types.md §8); ty is the column's
-  // carrier scalar. bytes(n): a fixed n-byte body, NO length prefix (format.md; uuid's).
+  // carrier scalar. bytes(n): a fixed n-byte body, NO length prefix (format.md; uuid's). varbytes
+  // (bytea's, the preloaded type, among them): the compact length-prefixed body text shares, the raw
+  // bytes verbatim (no UTF-8).
   if (v.kind === "host") {
-    if (ty === "uuid") {
-      const body = v.body!;
-      const out = new Uint8Array(1 + body.length);
+    const body = v.body;
+    if (body !== undefined) {
+      if (ty === "uuid") {
+        const out = new Uint8Array(1 + body.length);
+        out[0] = 0x00; // present
+        out.set(body, 1);
+        return out;
+      }
+      const out = new Uint8Array(3 + body.length);
       out[0] = 0x00; // present
-      out.set(body, 1);
+      out[1] = (body.length >>> 8) & 0xff;
+      out[2] = body.length & 0xff;
+      out.set(body, 3);
       return out;
     }
     v = hostCarrier(v);
@@ -1299,17 +1310,6 @@ function encodeScalar(ty: ScalarType, v: Value): Uint8Array {
   }
   if (v.kind === "text" || v.kind === "bpchar") {
     const bytes = UTF8.encode(v.text);
-    const out = new Uint8Array(3 + bytes.length);
-    out[0] = 0x00; // present
-    out[1] = (bytes.length >>> 8) & 0xff;
-    out[2] = bytes.length & 0xff;
-    out.set(bytes, 3);
-    return out;
-  }
-  if (v.kind === "bytea") {
-    // Same compact length-prefixed body as text, but the raw bytes verbatim (no UTF-8). A varbytes
-    // host body is a bytea's (host-types.md §8, through hostCarrier).
-    const bytes = v.bytes;
     const out = new Uint8Array(3 + bytes.length);
     out[0] = 0x00; // present
     out[1] = (bytes.length >>> 8) & 0xff;
@@ -2399,10 +2399,8 @@ class TableLeafSizer implements LeafSizer {
     const header = inlineHeaderLen(ty);
     if (v.kind === "text" || v.kind === "bpchar" || v.kind === "json") {
       if (header + 3 * v.text.length <= floor) return false;
-    } else if (v.kind === "bytea") {
-      return header + v.bytes.length > floor;
     } else if (v.kind === "host" && v.body !== undefined) {
-      // A spillable host column is a varbytes one (host-types.md §8).
+      // A spillable host column is a varbytes one (bytea's among them, host-types.md §8).
       return header + v.body.length > floor;
     } else if (v.kind === "array" && ty.kind === "array") {
       const w = fixedValueWidth(ty.elem);
@@ -2497,9 +2495,6 @@ class TableLeafSizer implements LeafSizer {
           it.key = binaryString(bytes);
           it.len = bytes.length;
         }
-      } else if (v.kind === "bytea") {
-        it.key = binaryString(v.bytes);
-        it.len = v.bytes.length;
       } else if (v.kind === "host" && v.body !== undefined) {
         it.key = binaryString(v.body);
         it.len = v.body.length;
@@ -3561,7 +3556,6 @@ function valueFacts(ty: ColType, v: Value): [number, number] {
   // its UTF-16 length), a bytea body's its byte length.
   let payload: number;
   if (v.kind === "text" || v.kind === "bpchar" || v.kind === "json") payload = utf8Length(v.text);
-  else if (v.kind === "bytea") payload = v.bytes.length;
   else if (v.kind === "host" && v.body !== undefined) payload = v.body.length;
   else if (v.kind === "array" && ty.kind === "array") payload = arrayBodyLen(ty.elem, v);
   else payload = valuePayload(ty, v).length;
@@ -3795,7 +3789,6 @@ function memoizable(v: Value): boolean {
   return (
     v.kind === "text" ||
     v.kind === "bpchar" ||
-    v.kind === "bytea" ||
     (v.kind === "host" && v.body !== undefined) ||
     v.kind === "json"
   );
@@ -3983,7 +3976,6 @@ function valuePayload(ty: ColType, v: Value): Uint8Array {
   // A range's payload is its body (the flags byte + present bound bodies, spec/design/ranges.md §4).
   if (ty.kind === "range" && v.kind === "range") return encodeRangeBody(ty.elem, v);
   if (v.kind === "text" || v.kind === "bpchar") return UTF8.encode(v.text);
-  if (v.kind === "bytea") return v.bytes;
   if (v.kind === "host" && v.body !== undefined) return v.body;
   // json's payload is the verbatim UTF-8 (no length prefix — the chain tracks its own length,
   // exactly like text); jsonb's payload is the tagged-node tree body (spec/design/json.md §4/§2).
@@ -10470,14 +10462,15 @@ function readHostDefault(layout: HostLayout, buf: Uint8Array, cur: Cursor): Valu
   }
   const tag = readU8(buf, cur);
   if (tag === 0x01) return nullValue();
-  if (tag === 0x00) return { kind: "bytea", bytes: take(buf, cur, layout.width).slice() };
+  if (tag === 0x00) return byteaValue(take(buf, cur, layout.width).slice());
   throw engineError("data_corrupted", "invalid host column default tag");
 }
 
 // bindHostDefault tags readHostDefault's carrier value with the column's bound host type.
 function bindHostDefault(e: HostTypeEntry, v: Value): Value {
   if (v.kind === "int") return hostIntValueOf(e, v.int);
-  if (v.kind === "bytea") return hostValueOf(e, v.bytes);
+  // The body as read (a bytea value), under the bound type.
+  if (v.kind === "host" && v.body !== undefined) return hostValueOf(e, v.body);
   return v;
 }
 
@@ -11312,14 +11305,27 @@ export function readInlineBody(ty: ColType, buf: Uint8Array, cur: Cursor, mode: 
 // an integer class's as the integer of its width, a bytes(n) class's as its n raw bytes, a varbytes
 // class's as a bytea body; each carrying the type.
 function readHostInline(e: HostTypeEntry, buf: Uint8Array, cur: Cursor, mode: DecodeMode): Value {
+  // The preloaded bytea (layout-classes.md §13.7): its length-prefixed body under its entry.
+  if (e === BYTEA_HOST) return readByteaBody(buf, cur, mode);
   if (e.isInt) return hostIntValueOf(e, readIntBody(e.carrier, buf, cur));
   if (e.cls === "bytes") {
     const b = take(buf, cur, e.width);
     if (mode === "skip") return nullValue();
     return hostValueOf(e, b.slice());
   }
-  const v = readInlineScalar("bytea", buf, cur, mode);
-  return v.kind === "bytea" ? hostValueOf(e, v.bytes) : v;
+  // varbytes: a bytea body, under e.
+  const v = readByteaBody(buf, cur, mode);
+  return v.kind === "host" ? hostValueOf(e, v.body!) : v;
+}
+
+// readByteaBody decodes a present bytea body (u16 length, then the bytes) as a value of the
+// preloaded bytea type; NULL when mode only skips.
+function readByteaBody(buf: Uint8Array, cur: Cursor, mode: DecodeMode): Value {
+  const n = readU16(buf, cur);
+  const bytes = take(buf, cur, n);
+  if (mode === "skip") return nullValue(); // skip: no copy
+  // .slice() copies out of the page buffer so the value owns its bytes (no UTF-8 check).
+  return byteaValue(bytes.slice());
 }
 
 // inlineBodySpan walks a present inline value body in "skip" mode and returns its byte span (a
@@ -11477,13 +11483,7 @@ function readInlineScalar(ty: ScalarType, buf: Uint8Array, cur: Cursor, mode: De
     throw engineError("data_corrupted", "invalid boolean value byte");
   }
   if (ty === "decimal") return decodeDecimalBody(buf, cur, mode);
-  if (isBytea(ty)) {
-    const n = readU16(buf, cur);
-    const bytes = take(buf, cur, n);
-    if (mode === "skip") return nullValue(); // skip: no copy
-    // .slice() copies out of the page buffer so the value owns its bytes (no UTF-8 check).
-    return byteaValue(bytes.slice());
-  }
+  if (isBytea(ty)) return readByteaBody(buf, cur, mode);
   if (isJson(ty)) {
     // json: verbatim text, length-prefixed exactly like text (spec/design/json.md §4).
     const n = readU16(buf, cur);

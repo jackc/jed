@@ -25,8 +25,6 @@ pub(crate) enum ResolvedType {
     Text,
     /// The decimal family (one type; the per-column typmod is carried separately, not here).
     Decimal,
-    /// The bytea family (raw bytes); does not promote.
-    Bytea,
     /// The `timestamp` family (zoneless instant). Does not compare/cast to `Timestamptz`.
     Timestamp,
     /// The `timestamptz` family (UTC instant). Does not compare/cast to `Timestamp`.
@@ -104,6 +102,17 @@ impl ResolvedType {
         ResolvedType::Host(crate::host_type::uuid_entry().clone())
     }
 
+    /// The preloaded `bytea` type (layout-classes.md §13.7): a host type, the entry the bytea family
+    /// names.
+    pub(crate) fn bytea() -> ResolvedType {
+        ResolvedType::Host(crate::host_type::bytea_entry().clone())
+    }
+
+    /// Whether this is the preloaded `bytea` type (layout-classes.md §13.7).
+    pub(crate) fn is_bytea(&self) -> bool {
+        matches!(self, ResolvedType::Host(h) if h.is_bytea())
+    }
+
     /// Whether a `timestamptz` occurs anywhere in this type — itself, an array element, a composite
     /// field, or a range subtype, at any depth. Rendering such a value to text reads the session zone
     /// (timezones.md §9.5).
@@ -145,7 +154,6 @@ impl ResolvedType {
             ResolvedType::Text => "text".to_string(),
             ResolvedType::Bpchar => "bpchar".to_string(),
             ResolvedType::Decimal => "decimal".to_string(),
-            ResolvedType::Bytea => "bytea".to_string(),
             ResolvedType::Timestamp => "timestamp".to_string(),
             ResolvedType::Timestamptz => "timestamptz".to_string(),
             ResolvedType::Interval => "interval".to_string(),
@@ -202,7 +210,6 @@ impl ResolvedType {
             ResolvedType::Bool => col_ty.is_bool(),
             // text and bpchar assign to each other (the implicit casts, bpchar.md §6).
             ResolvedType::Text | ResolvedType::Bpchar => col_ty.is_text_like(),
-            ResolvedType::Bytea => col_ty.is_bytea(),
             ResolvedType::Json => col_ty.is_json(),
             ResolvedType::Jsonb => col_ty.is_jsonb() || col_ty.is_json(),
             // jsonpath columns remain unsupported (literal-only), so it is not storage-assignable.
@@ -910,7 +917,6 @@ pub(crate) enum RExpr {
     /// in a float context, or a folded subquery value — spec/design/float.md §4).
     ConstFloat32(f32),
     ConstFloat64(f64),
-    ConstBytea(Vec<u8>),
     /// A `json` constant — JSON text stored VERBATIM (spec/design/json.md §4), validated
     /// well-formed at resolve.
     ConstJson(String),
@@ -933,7 +939,8 @@ pub(crate) enum RExpr {
     /// An enum constant (spec/design/enum.md): the shared label entry of its type.
     ConstEnum(std::sync::Arc<crate::enum_type::EnumLabel>),
     /// A host-type constant (spec/design/host-types.md §3): a literal read by the type's input at
-    /// resolve. Holds a `Value::Host`, or a `Value::Uuid` for the preloaded `uuid` (§2.2).
+    /// resolve. Holds a `Value::Host`, or a `Value::Uuid` / `Value::Bytea` for the preloaded `uuid` /
+    /// `bytea` (§2.2, layout-classes.md §13.7).
     ConstHost(Value),
     /// An enum support function — `enum_first` / `enum_last` / `enum_range` (spec/design/enum.md §6)
     /// — over the label table `ty` captured at resolve. Its arguments supply only their type (and,

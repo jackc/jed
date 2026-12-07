@@ -345,7 +345,6 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
         | RExpr::ConstDecimal(_)
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)
-        | RExpr::ConstBytea(_)
         | RExpr::ConstEnum(_)
         | RExpr::ConstHost(_)
         | RExpr::ConstJson(_)
@@ -547,9 +546,9 @@ pub(crate) fn arg_family(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Bool => Some("boolean"),
         ResolvedType::Text => Some("text"),
         ResolvedType::Bpchar => Some("bpchar"),
-        ResolvedType::Bytea => Some("bytea"),
-        // A preloaded type's catalog family (uuid); none for a host-registered type
+        // A preloaded type's catalog family (bytea, uuid); none for a host-registered type
         // (host-types.md §2.2).
+        ResolvedType::Host(h) if h.is_bytea() => Some("bytea"),
         ResolvedType::Host(h) if h.is_uuid() => Some("uuid"),
         ResolvedType::Timestamp => Some("timestamp"),
         ResolvedType::Timestamptz => Some("timestamptz"),
@@ -942,9 +941,8 @@ pub(crate) fn resolved_to_scalar(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Bool => ScalarType::Bool,
         ResolvedType::Text => ScalarType::Text,
         ResolvedType::Bpchar => ScalarType::Bpchar,
-        ResolvedType::Bytea => ScalarType::Bytea,
         // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
-        ResolvedType::Host(h) if h.is_uuid() => ScalarType::Uuid,
+        ResolvedType::Host(h) if h.preloaded() => h.family_scalar()?,
         ResolvedType::Timestamp => ScalarType::Timestamp,
         ResolvedType::Timestamptz => ScalarType::Timestamptz,
         ResolvedType::Date => ScalarType::Date,
@@ -1197,9 +1195,8 @@ pub(crate) fn elem_scalar_hint(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Text => Some(ScalarType::Text),
         ResolvedType::Bpchar => Some(ScalarType::Bpchar),
         ResolvedType::Bool => Some(ScalarType::Bool),
-        ResolvedType::Bytea => Some(ScalarType::Bytea),
         // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
-        ResolvedType::Host(h) if h.is_uuid() => Some(ScalarType::Uuid),
+        ResolvedType::Host(h) if h.preloaded() => h.family_scalar(),
         ResolvedType::Timestamp => Some(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
         ResolvedType::Date => Some(ScalarType::Date),
@@ -1916,7 +1913,7 @@ pub(crate) fn aggregate_plan(
             }
         }
         ("string_agg", "text") => (AggPlan::StringAgg, ResolvedType::Text),
-        ("string_agg", "bytea") => (AggPlan::StringAgg, ResolvedType::Bytea),
+        ("string_agg", "bytea") => (AggPlan::StringAgg, ResolvedType::bytea()),
         // An array input stacks into one more dimension of the same (dimension-agnostic) array type.
         ("array_agg", "array_of_input") => match t {
             ResolvedType::Array(_) => (AggPlan::ArrayAgg { nested: true }, t.clone()),
@@ -2915,7 +2912,6 @@ pub(crate) fn hypo_arg_compatible(arg: &ResolvedType, key: &ResolvedType) -> boo
             | (Float(_), Float(_))
             | (Text, Text)
             | (Bool, Bool)
-            | (Bytea, Bytea)
             | (Timestamp, Timestamp)
             | (Timestamptz, Timestamptz)
             | (Date, Date)

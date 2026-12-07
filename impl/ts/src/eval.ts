@@ -203,7 +203,14 @@ import type { Interval } from "./interval.ts";
 import { type EngineError, engineError } from "./errors.ts";
 import { checkHostResult, type HostCallFrame, type HostFuncEntry } from "./extension.ts";
 import { convertMembershipValues, evalHostArrayCast } from "./host_resolve.ts";
-import { hostOutput, isUuidValue, parseHost, uuidHostValue } from "./host_type.ts";
+import {
+  BYTEA_HOST,
+  UUID_HOST,
+  hostOutput,
+  isByteaValue,
+  parseHost,
+  uuidHostValue,
+} from "./host_type.ts";
 import { evalHostTypmod } from "./host_typmod.ts";
 import {
   NO_VARS,
@@ -357,10 +364,11 @@ export function* passingBindingsSteps(
       case "jsonb":
         node = v.node;
         break;
-      case "bytea":
-        // FORMAT JSON on a bytea value: UTF-8 encoded JSON text, parsed as the text cast does.
+      case "host":
+        // FORMAT JSON on a bytea value (the only host value kept here: every other converts to jsonb
+        // at resolve): UTF-8 encoded JSON text, parsed as the text cast does.
         m.charge(COSTS.operatorEval);
-        node = jsonbIn(decodeUtf8Text(v.bytes));
+        node = jsonbIn(decodeUtf8Text(v.body!));
         break;
       default:
         throw new Error("resolveJsonPassing converts every other type to jsonb");
@@ -646,8 +654,6 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
       return { kind: "bpchar", text: e.value };
     case "constDecimal":
       return decimalValue(e.value);
-    case "constBytea":
-      return byteaValue(e.value);
     case "constTimestamp":
       return timestampValue(e.value);
     case "constTimestamptz":
@@ -881,7 +887,7 @@ function applyCast(e: Of<"cast">, v0: Value, env: EvalEnv, m: Meter): Value {
     else if (v.kind === "text") out = bpcharValue(v.text);
     else {
       out = bpcharValue(scalarToText(v, env, m));
-      if ((v.kind === "bytea" || v.kind === "jsonb") && !rexprIsConstant(e.operand))
+      if ((isByteaValue(v) || v.kind === "jsonb") && !rexprIsConstant(e.operand))
         chargeOutput(m, out);
     }
     if (e.varcharLen !== null && out.kind === "bpchar")
@@ -906,7 +912,7 @@ function applyCast(e: Of<"cast">, v0: Value, env: EvalEnv, m: Meter): Value {
   // Rendering bytea (hex) or jsonb (escapes) to text, and jsonb to json, is a growth kernel
   // (cost.md §8.1). The full render is charged, before any varchar(n) truncation below.
   if (
-    (v.kind === "jsonb" || v.kind === "bytea") &&
+    (v.kind === "jsonb" || isByteaValue(v)) &&
     (out.kind === "text" || out.kind === "json") &&
     !rexprIsConstant(e.operand)
   )
@@ -1052,7 +1058,7 @@ function convertArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter):
   const out: Value = { kind: "array", dims: v.dims, lbounds: v.lbounds, elements };
   // bytea → text renders hex, so a bytea[] → text[] cast is a growth kernel (cost.md §8.1),
   // charged for the whole result array.
-  if (isText(scalar) && v.elements.some((el) => el.kind === "bytea")) {
+  if (isText(scalar) && v.elements.some(isByteaValue)) {
     return growthResult(m, [e.operand], out);
   }
   return out;
@@ -2642,7 +2648,7 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     // astral characters as surrogate pairs (string-functions.md §2/§3).
     // Over bytea, length is the byte count (string-functions.md §4).
     const v0 = vals[0]!;
-    if (v0.kind === "bytea") return intValue(BigInt(v0.bytes.length));
+    if (isByteaValue(v0)) return intValue(BigInt(v0.body.length));
     // length(bpchar) ignores the trailing spaces (bpchar.md §7).
     if (v0.kind === "bpchar") return intValue(BigInt(codePointCount(bpcharTrim(v0.text))));
     const s = (v0 as { text: string }).text;
@@ -2653,13 +2659,13 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     // count (string-functions.md §3). utf8ByteLength measures without encoding. Over bytea, the
     // byte count (§4).
     const v0 = vals[0]!;
-    if (v0.kind === "bytea") return intValue(BigInt(v0.bytes.length));
+    if (isByteaValue(v0)) return intValue(BigInt(v0.body.length));
     return intValue(BigInt(utf8ByteLength((v0 as { text: string }).text)));
   }
   if (e.func === "bit_length") {
     // bit_length(text) → i32 — the UTF-8 bit count = byte count × 8. Over bytea, bytes × 8.
     const v0 = vals[0]!;
-    if (v0.kind === "bytea") return intValue(BigInt(v0.bytes.length * 8));
+    if (isByteaValue(v0)) return intValue(BigInt(v0.body.length * 8));
     return intValue(BigInt(utf8ByteLength((v0 as { text: string }).text) * 8));
   }
   if (e.func === "substr") {
@@ -2668,7 +2674,7 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     const start = (vals[1] as { int: bigint }).int;
     const count = vals.length > 2 ? (vals[2] as { int: bigint }).int : null;
     const v0 = vals[0]!;
-    if (v0.kind === "bytea") return byteaValue(substrBytes(v0.bytes, start, count));
+    if (isByteaValue(v0)) return byteaValue(substrBytes(v0.body, start, count));
     return textValue(substrChars((v0 as { text: string }).text, start, count));
   }
   if (e.func === "left") {
@@ -2697,10 +2703,10 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
   }
   if (e.func === "btrim") {
     // btrim(text[, chars]) → text — trim `chars`-set characters from both ends.
-    if (vals[0]!.kind === "bytea") {
+    if (isByteaValue(vals[0]!)) {
       // btrim(bytea, bytes) → bytea — the same trim over a byte set (§4).
-      const set = (vals[1] as { bytes: Uint8Array }).bytes;
-      return byteaValue(trimBytes(vals[0]!.bytes, set, true, true));
+      const set = (vals[1] as { body: Uint8Array }).body;
+      return byteaValue(trimBytes(vals[0]!.body, set, true, true));
     }
     const s = (vals[0] as { text: string }).text;
     const set = vals.length > 1 ? (vals[1] as { text: string }).text : " ";
@@ -2708,10 +2714,10 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
   }
   if (e.func === "ltrim") {
     // ltrim(text[, chars]) → text — trim `chars`-set characters from the LEFT end.
-    if (vals[0]!.kind === "bytea") {
+    if (isByteaValue(vals[0]!)) {
       // ltrim(bytea, bytes) → bytea — the same trim over a byte set (§4).
-      const set = (vals[1] as { bytes: Uint8Array }).bytes;
-      return byteaValue(trimBytes(vals[0]!.bytes, set, true, false));
+      const set = (vals[1] as { body: Uint8Array }).body;
+      return byteaValue(trimBytes(vals[0]!.body, set, true, false));
     }
     const s = (vals[0] as { text: string }).text;
     const set = vals.length > 1 ? (vals[1] as { text: string }).text : " ";
@@ -2719,10 +2725,10 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
   }
   if (e.func === "rtrim") {
     // rtrim(text[, chars]) → text — trim `chars`-set characters from the RIGHT end.
-    if (vals[0]!.kind === "bytea") {
+    if (isByteaValue(vals[0]!)) {
       // rtrim(bytea, bytes) → bytea — the same trim over a byte set (§4).
-      const set = (vals[1] as { bytes: Uint8Array }).bytes;
-      return byteaValue(trimBytes(vals[0]!.bytes, set, false, true));
+      const set = (vals[1] as { body: Uint8Array }).body;
+      return byteaValue(trimBytes(vals[0]!.body, set, false, true));
     }
     const s = (vals[0] as { text: string }).text;
     const set = vals.length > 1 ? (vals[1] as { text: string }).text : " ";
@@ -2757,9 +2763,9 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     // strpos(text, substring) → i32 — 1-based code-point position, else 0. indexOf gives a
     // UTF-16-unit offset; the match begins at a code-point boundary, so the code-point
     // position is the code-point count of the prefix + 1 (empty sub → 1, string-functions.md §3).
-    if (vals[0]!.kind === "bytea") {
+    if (isByteaValue(vals[0]!)) {
       // position(bytea, sub) → i32 — the 1-based byte position (§4).
-      return intValue(positionBytes(vals[0]!.bytes, (vals[1] as { bytes: Uint8Array }).bytes));
+      return intValue(positionBytes(vals[0]!.body, (vals[1] as { body: Uint8Array }).body));
     }
     const s = (vals[0] as { text: string }).text;
     const sub = (vals[1] as { text: string }).text;
@@ -2800,7 +2806,7 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
   }
   if (e.func === "encode") {
     // encode(bytea, format) → text — hex / base64 / escape.
-    const bytes = (vals[0] as { bytes: Uint8Array }).bytes;
+    const bytes = (vals[0] as { body: Uint8Array }).body;
     const fmt = (vals[1] as { text: string }).text;
     // A growth kernel: hex doubles its input (cost.md §8.1).
     return growthResult(m, e.args, textValue(encodeBytea(bytes, fmt)));
@@ -2813,23 +2819,23 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
   }
   if (e.func === "get_byte") {
     // get_byte(bytea, n) → i32 — the n-th byte (0-based), unsigned.
-    const bytes = (vals[0] as { bytes: Uint8Array }).bytes;
+    const bytes = (vals[0] as { body: Uint8Array }).body;
     return intValue(getByte(bytes, (vals[1] as { int: bigint }).int));
   }
   if (e.func === "set_byte") {
     // set_byte(bytea, n, v) → bytea — the n-th byte replaced by v's low 8 bits.
-    const bytes = (vals[0] as { bytes: Uint8Array }).bytes;
+    const bytes = (vals[0] as { body: Uint8Array }).body;
     const n = (vals[1] as { int: bigint }).int;
     return byteaValue(setByte(bytes, n, (vals[2] as { int: bigint }).int));
   }
   if (e.func === "get_bit") {
     // get_bit(bytea, n) → i32 — the n-th bit (0-based), 0 or 1.
-    const bytes = (vals[0] as { bytes: Uint8Array }).bytes;
+    const bytes = (vals[0] as { body: Uint8Array }).body;
     return intValue(getBit(bytes, (vals[1] as { int: bigint }).int));
   }
   if (e.func === "set_bit") {
     // set_bit(bytea, n, v) → bytea — the n-th bit set to v (0 or 1).
-    const bytes = (vals[0] as { bytes: Uint8Array }).bytes;
+    const bytes = (vals[0] as { body: Uint8Array }).body;
     const n = (vals[1] as { int: bigint }).int;
     return byteaValue(setBit(bytes, n, (vals[2] as { int: bigint }).int));
   }
@@ -2872,11 +2878,11 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
   if (e.func === "md5") {
     // md5(text | bytea) → text — 32 lowercase hex digits; text hashes its UTF-8 bytes.
     const v = vals[0]!;
-    return textValue(md5Hex(v.kind === "bytea" ? v.bytes : (v as { text: string }).text));
+    return textValue(md5Hex(isByteaValue(v) ? v.body : (v as { text: string }).text));
   }
   if (e.func === "sha224" || e.func === "sha256" || e.func === "sha384" || e.func === "sha512") {
     // sha224/sha256/sha384/sha512(bytea) → bytea — the raw SHA-2 digest.
-    return byteaValue(sha2Digest(e.func, (vals[0] as { bytes: Uint8Array }).bytes));
+    return byteaValue(sha2Digest(e.func, (vals[0] as { body: Uint8Array }).body));
   }
   if (e.func === "overlay") {
     // overlay(string, new, start[, count]) → text / bytea — the SQL OVERLAY splice; count
@@ -2885,9 +2891,9 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     const start = (vals[2] as { int: bigint }).int;
     const v0 = vals[0]!;
     const v1 = vals[1]!;
-    if (v0.kind === "bytea" && v1.kind === "bytea") {
-      const count = vals.length > 3 ? (vals[3] as { int: bigint }).int : BigInt(v1.bytes.length);
-      return growthResult(m, e.args, byteaValue(overlayBytes(v0.bytes, v1.bytes, start, count)));
+    if (isByteaValue(v0) && isByteaValue(v1)) {
+      const count = vals.length > 3 ? (vals[3] as { int: bigint }).int : BigInt(v1.body.length);
+      return growthResult(m, e.args, byteaValue(overlayBytes(v0.body, v1.body, start, count)));
     }
     const s = (v0 as { text: string }).text;
     const r = (v1 as { text: string }).text;
@@ -2896,8 +2902,8 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
   }
   if (e.func === "bytea_concat") {
     // bytea || bytea → bytea. A growth kernel (cost.md §8.1), free over constant operands.
-    const a = (vals[0] as { bytes: Uint8Array }).bytes;
-    const b = (vals[1] as { bytes: Uint8Array }).bytes;
+    const a = (vals[0] as { body: Uint8Array }).body;
+    const b = (vals[1] as { body: Uint8Array }).body;
     const out = new Uint8Array(a.length + b.length);
     out.set(a, 0);
     out.set(b, a.length);
@@ -4460,21 +4466,22 @@ export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | n
   }
   // uuid → bytea (the 16 raw bytes) — jed's intrinsic cast bound to the preloaded uuid type
   // (host-types.md §2.2, types.md §14). uuid → text is scalarToText.
-  if (isUuidValue(v)) {
-    if (isBytea(target)) return byteaValue((v as { body: Uint8Array }).body);
+  if (v.kind === "host" && v.body !== undefined && v.entry === UUID_HOST) {
+    if (isBytea(target)) return byteaValue(v.body);
     throw new Error("BUG: resolver rejects this uuid cast target");
   }
   // bytea → uuid (the uuid cast slice — a jed cast PG lacks): exactly 16 raw bytes; any other length
   // traps 22P02 (the wrong-width body — no PG code to match).
-  if (v.kind === "bytea") {
+  if (v.kind === "host" && v.body !== undefined && v.entry === BYTEA_HOST) {
     if (isUuid(target)) {
-      if (v.bytes.length !== 16) {
+      const body = v.body;
+      if (body.length !== 16) {
         throw engineError(
           "invalid_text_representation",
-          `invalid length for type uuid: ${v.bytes.length} bytes (expected 16)`,
+          `invalid length for type uuid: ${body.length} bytes (expected 16)`,
         );
       }
-      return uuidHostValue(v.bytes);
+      return uuidHostValue(body);
     }
     throw new Error("BUG: resolver rejects this bytea cast target");
   }
@@ -4642,8 +4649,6 @@ export function varlenCompareWork(a: Value, b: Value): number {
   } else if (a.kind === "bpchar" && b.kind === "bpchar") {
     // A bpchar pair compares its stripped values (bpchar.md §11).
     n = Math.min(codePointCount(bpcharTrim(a.text)), codePointCount(bpcharTrim(b.text)));
-  } else if (a.kind === "bytea" && b.kind === "bytea") {
-    n = Math.min(a.bytes.length, b.bytes.length);
   } else if (
     a.kind === "host" &&
     b.kind === "host" &&

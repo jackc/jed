@@ -2355,7 +2355,6 @@ pub(crate) fn resolve_boolean_filter_unfolded(
         | ResolvedType::Text
         | ResolvedType::Bpchar
         | ResolvedType::Decimal
-        | ResolvedType::Bytea
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
@@ -3172,7 +3171,6 @@ pub(crate) fn render_bound_src(src: &BoundSrc) -> String {
         BoundSrc::Timestamp(_)
         | BoundSrc::Date(_)
         | BoundSrc::Time(_)
-        | BoundSrc::Bytea(_)
         | BoundSrc::Host(_)
         | BoundSrc::Interval(_)
         | BoundSrc::Null => "<value>".to_string(),
@@ -3595,7 +3593,6 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::ConstDecimal(d) => d.render(),
         RExpr::ConstFloat32(f) => Value::Float32(*f).render(),
         RExpr::ConstFloat64(f) => Value::Float64(*f).render(),
-        RExpr::ConstBytea(b) => quote_explain_text(&Value::Bytea(b.clone()).render()),
         RExpr::ConstEnum(e) => quote_explain_text(&e.label),
         // A host constant renders as its quoted output, as a built-in constant does (host-types.md §3).
         RExpr::ConstHost(v) => quote_explain_text(&v.render()),
@@ -5241,7 +5238,8 @@ pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
     } else if ty.is_decimal() {
         ResolvedType::Decimal
     } else if ty.is_bytea() {
-        ResolvedType::Bytea
+        // The scalar the bytea family names is the preloaded bytea type (layout-classes.md §13.7).
+        ResolvedType::bytea()
     } else if ty == ScalarType::Uuid {
         // The scalar the uuid family names is the preloaded uuid type (host-types.md §2.2).
         ResolvedType::uuid()
@@ -5972,7 +5970,6 @@ fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
         ResolvedType::Bool
         | ResolvedType::Text
         | ResolvedType::Bpchar
-        | ResolvedType::Bytea
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
@@ -6453,11 +6450,12 @@ fn resolve_node(
             // 22P02 — types.md §6/§13/§14), or a TIMESTAMP/TIMESTAMPTZ context (parse the datetime,
             // 22007/22008 — spec/design/timestamp.md). Any other context keeps it text.
             match ctx {
-                Some(t) if t.is_bytea() => Ok((
-                    RExpr::ConstBytea(decode_bytea_literal(s)?),
-                    ResolvedType::Bytea,
+                // A preloaded type's context (the bytea and uuid families): its input (host-types.md
+                // §2.2) — byteain's hex or escape form, uuid_in's PG-flexible form.
+                Some(ScalarType::Bytea) => Ok((
+                    RExpr::ConstHost(Value::Bytea(crate::host_type::byteain(s)?)),
+                    ResolvedType::bytea(),
                 )),
-                // A preloaded type's context (the uuid family): its input (host-types.md §2.2).
                 Some(ScalarType::Uuid) => Ok((
                     RExpr::ConstHost(Value::Uuid(crate::host_type::uuid_in(s)?)),
                     ResolvedType::uuid(),
@@ -6939,10 +6937,12 @@ fn resolve_node(
                                 ))
                             }
                             // A host element on either side: the I/O casts and registered casts one
-                            // level down (host-types.md §5).
+                            // level down (host-types.md §5). A bytea element keeps the scalar
+                            // element casts (layout-classes.md §13.7).
                             ResolvedType::Array(ref src_elem)
-                                if matches!(**src_elem, ResolvedType::Host(_))
-                                    || matches!(elem_col, ColType::Host(_)) =>
+                                if (matches!(**src_elem, ResolvedType::Host(_))
+                                    && !src_elem.is_bytea())
+                                    || matches!(elem_col, ColType::Host(ref h) if !h.is_bytea()) =>
                             {
                                 let node = resolve_host_array_cast(
                                     scope, src_elem, &elem_col, &elem_rt, rinner, typmod,
@@ -7375,12 +7375,13 @@ fn resolve_node(
                         if matches!(inner.as_ref(), Expr::Param(_, _)) {
                             let (rinner, _) =
                                 resolve(scope, inner, Some(ScalarType::Bytea), agg, params)?;
-                            return Ok((rinner, ResolvedType::Bytea));
+                            return Ok((rinner, ResolvedType::bytea()));
                         }
                         let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
                         return match ity {
-                            ResolvedType::Null | ResolvedType::Bytea => {
-                                Ok((rinner, ResolvedType::Bytea))
+                            ResolvedType::Null => Ok((rinner, ResolvedType::bytea())),
+                            ResolvedType::Host(ref h) if h.is_bytea() => {
+                                Ok((rinner, ResolvedType::bytea()))
                             }
                             ResolvedType::Text | ResolvedType::Bpchar => Ok((
                                 RExpr::Cast {
@@ -7391,7 +7392,7 @@ fn resolve_node(
                                     trap: TrapClass::May,
                                     temporal: None,
                                 },
-                                ResolvedType::Bytea,
+                                ResolvedType::bytea(),
                             )),
                             // uuid → bytea is jed's intrinsic cast bound to the preloaded type
                             // (host-types.md §2.2).
@@ -7404,7 +7405,7 @@ fn resolve_node(
                                     trap: TrapClass::May,
                                     temporal: None,
                                 },
-                                ResolvedType::Bytea,
+                                ResolvedType::bytea(),
                             )),
                             ResolvedType::Enum(_) => {
                                 Err(enum_cast_error(&ity, target.canonical_name()))
@@ -7636,14 +7637,6 @@ fn resolve_node(
                         // is non-literal (a column / expression). Fall through to the numeric `Cast` node.
                         // A bpchar source reads its padded string the same way (bpchar.md §6).
                         ResolvedType::Text | ResolvedType::Bpchar => {}
-                        // Casting FROM bytea is likewise deferred (0A000).
-                        // Casting FROM bytea is likewise deferred (0A000).
-                        ResolvedType::Bytea => {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                "casting from bytea is not supported yet",
-                            ));
-                        }
                         // Casting FROM a timestamp is likewise deferred (0A000).
                         ResolvedType::Timestamp | ResolvedType::Timestamptz => {
                             return Err(EngineError::new(
@@ -7677,7 +7670,7 @@ fn resolve_node(
                         ResolvedType::Enum(_) => {
                             return Err(enum_cast_error(&ity, target.canonical_name()));
                         }
-                        // So is casting FROM a host type (uuid among them, the preloaded one —
+                        // So is casting FROM a host type (bytea and uuid among them, the preloaded ones —
                         // host-types.md §2.2) with no registered cast to the target
                         // (layout-classes.md §13.1; resolve_host_cast resolved every cast that exists).
                         ResolvedType::Host(ref h) => {
@@ -9408,7 +9401,6 @@ pub(crate) fn cast_to_text(
         | ResolvedType::Decimal
         | ResolvedType::Float(_)
         | ResolvedType::Bool
-        | ResolvedType::Bytea
         | ResolvedType::Timestamp
         | ResolvedType::Date
         | ResolvedType::Time

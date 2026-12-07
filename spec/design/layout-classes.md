@@ -794,7 +794,20 @@ A smaller incidental cost is recorded with the step's numbers and fixed later.
    `ValBytea` kind, `ByteaValue` and `[]byte`, Rust's `Value::Bytea`, and TypeScript's
    `Uint8Array`. A core may keep an inline value form for the type, as Rust keeps `uuid`'s, as long
    as the type-level machinery is the host path.
-7. **Benchmarks.** The `bytea_*` lanes of [benchmarks.md](benchmarks.md) (point lookup and range
+7. **A bare string literal beside a `bytea` takes the `bytea` type** in `COALESCE`, `GREATEST`,
+   `LEAST` and `CASE`, as step 3 decided for `uuid` and as PostgreSQL does (it was `42804` *types
+   must be compatible*). A `CASE` whose first typed arm is `bytea` and that also has a `uuid` arm and a
+   literal is then `42804` at type resolution, as in PostgreSQL, before the literal is read (it was
+   the literal's `22P02`). With the `uuid` arm first, the literal is still read as a `uuid` first
+   (`22P02`), as before; PostgreSQL resolves the types first in either order (`42846`), a gap shared
+   with `uuid` and enums, not this step's. A GiST index or `EXCLUDE … WITH =` over `bytea` stays
+   `0A000` *not supported yet* (gist.md §6), as for the built-in type it was. An
+   `ARRAY[…]` mixing `uuid` and `bytea` stays `42804`; `ARRAY['\x01'::bytea, '\xff']` assigned to a
+   `bytea[]` column stays a `bytea[]`; and an equijoin on `bytea[]` keys stays a hash join.
+   `types/bytea_preloaded.test` pins these, oracle-checked. (A standalone `ARRAY['\x01'::bytea,
+   '\xff']` with no column to type it is `42804`, as before and as for `uuid`: a known gap from
+   PostgreSQL, not this step's.)
+8. **Benchmarks.** The `bytea_*` lanes of [benchmarks.md](benchmarks.md) (point lookup and range
    on a `bytea` primary key, top-k, `GROUP BY`, hash join, the binary-string functions and hex
    output) join `varscan_bytea_eq` and `gin_bytea_contains`.
 

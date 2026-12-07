@@ -78,7 +78,6 @@ function triviallyEvaluable(e: RExpr): boolean {
     case "constText":
     case "constBpchar":
     case "constDecimal":
-    case "constBytea":
     case "constEnum":
     case "constHost":
     case "constTimestamp":

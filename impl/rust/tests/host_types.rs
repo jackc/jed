@@ -1076,3 +1076,117 @@ fn host_type_typmod() {
     db.close().unwrap();
     let _ = std::fs::remove_file(&path);
 }
+
+/// bytea is the preloaded type of class varbytes (layout-classes.md §13.7): its name is a built-in
+/// name, a value is never a host value at the API (`Value::Bytea`, no host type name), a host
+/// function over it resolves (a bare literal read by byteain), and a host varbytes type stays an
+/// island beside it. Mirrors impl/go TestByteaIsAPreloadedType.
+#[test]
+fn bytea_is_a_preloaded_type() {
+    let input = |s: &str| -> jed::Result<Vec<u8>> { Ok(s.as_bytes().to_vec()) };
+    let output = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let b = Environment::builder();
+    assert_eq!(
+        state_of(
+            b.clone()
+                .register_type(HostType::new("bytea", "test/bytea", input, output))
+        ),
+        "42710",
+        "register_type(bytea)"
+    );
+    let mut b = b.register_type(blob_type(0)).unwrap();
+    for f in [
+        HostFunction::new(
+            "bytea_echo",
+            vec!["bytea"],
+            "bytea",
+            Box::new(|a: &[Value]| Ok(a[0].clone())),
+        ),
+        HostFunction::new(
+            "bytea_uuid",
+            vec!["bytea"],
+            "uuid",
+            Box::new(|_: &[Value]| Ok(Value::Uuid([0; 16]))),
+        ),
+    ] {
+        b = b.register_function(f).unwrap();
+    }
+    // A host operator over a preloaded type registers and resolves where no built-in one does.
+    for ty in ["bytea", "uuid"] {
+        let f = HostFunction::new(
+            &format!("{ty}_op"),
+            vec![ty, ty],
+            "bool",
+            Box::new(|_: &[Value]| Ok(Value::Bool(true))),
+        );
+        b = b.register_function(f).unwrap();
+        b = b
+            .register_operator("+", &format!("{ty}_op"), ty, ty)
+            .unwrap_or_else(|e| panic!("register_operator(+, {ty}, {ty}) = {e:?}"));
+    }
+    // A cast between bytea and uuid is between two built-in types.
+    assert_eq!(
+        state_of(
+            b.clone()
+                .register_cast("bytea", "uuid", "bytea_uuid", CastContext::Explicit)
+        ),
+        "0A000",
+        "register_cast(bytea, uuid)"
+    );
+    let db = Database::create_memory(MemoryOptions {
+        environment: b.build(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        run(&db, "CREATE TABLE t (id i32 PRIMARY KEY, b bytea, x blob)"),
+        ""
+    );
+    assert_eq!(run(&db, r"INSERT INTO t VALUES (1, '\x00ff', 'a')"), "");
+    let one = |sql: &str, params: &[Value]| -> Value {
+        let mut s = db.session(SessionOptions::default());
+        match s.query_outcome(sql, params) {
+            Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    let v = one(r"SELECT bytea_echo('\x0102')", &[]);
+    assert_eq!(v, Value::Bytea(vec![1, 2]), "bytea_echo literal");
+    assert_eq!(v.render(), r"\x0102");
+    assert_eq!(v.host_type_name(), None);
+    assert_eq!(v.host_body(), None);
+    assert_eq!(
+        one("SELECT bytea_echo(b) FROM t", &[]),
+        Value::Bytea(vec![0, 0xff])
+    );
+    assert_eq!(
+        one("SELECT bytea_echo($1)", &[Value::Bytea(vec![7])]),
+        Value::Bytea(vec![7])
+    );
+    assert_eq!(one("SELECT b FROM t", &[]), Value::Bytea(vec![0, 0xff]));
+    assert_eq!(
+        one("SELECT b + b FROM t", &[]),
+        Value::Bool(true),
+        "the host operator"
+    );
+    assert_eq!(
+        one(r"SELECT b < '\x01'::bytea FROM t", &[]),
+        Value::Bool(true),
+        "the built-in <"
+    );
+    assert_eq!(exec_state(&db, "SELECT b = x FROM t", &[]), "42804");
+    assert_eq!(exec_state(&db, "SELECT x = b FROM t", &[]), "42804");
+    // DDL over the name answers as over any built-in type name (here i32).
+    for ddl in [
+        "DROP TYPE {}",
+        "ALTER TYPE {} ADD VALUE 'x'",
+        "ALTER TYPE {} RENAME TO z",
+    ] {
+        let got = exec_state(&db, &ddl.replace("{}", "bytea"), &[]);
+        let want = exec_state(&db, &ddl.replace("{}", "i32"), &[]);
+        assert_eq!(
+            got, want,
+            "{ddl}: bytea answers {got:?}, i32 answers {want:?}"
+        );
+    }
+}

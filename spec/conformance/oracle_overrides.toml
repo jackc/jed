@@ -2386,3 +2386,29 @@ reason = "jed: a forbidden cast pair is 42804 (types.md §5). PostgreSQL has no 
 file = "types/uuid.test"
 sql = "SELECT id FROM w WHERE ref = ANY(ARRAY['f47ac10b-58cc-4372-a567-0e02b2c3d479', 'ffffffff-ffff-ffff-ffff-ffffffffffff']) ORDER BY id"
 reason = "jed re-resolves an ARRAY[…] constructor beside a concrete scalar with that scalar as the element hint, so its string-literal elements adapt (array-functions.md §11.3), as they do beside date, bytea or any built-in type. uuid keeps this as a preloaded type (host-types.md §2.2). PostgreSQL types the constructor text[] and reports 42883 operator does not exist: uuid = text."
+
+# --- bytea as a preloaded type (types/bytea_preloaded.test, layout-classes.md §13.7 item 7) -------
+[[override]]
+file = "types/bytea_preloaded.test"
+sql = "SELECT CASE WHEN id = 1 THEN b WHEN id = 2 THEN u ELSE '\\x00' END FROM t"
+reason = "jed reports an unconvertible pair at a type-unification position as 42804 datatype_mismatch (grammar.md §25 — jed's standing convention for an unconvertible pair, types.md §9); PostgreSQL rejects the same pair as 42846 cannot_coerce (\"could not convert type\"). Both reject; only the SQLSTATE differs."
+
+[[override]]
+file = "types/bytea_preloaded.test"
+sql = "SELECT COALESCE(b, u) FROM t"
+reason = "jed reports an unconvertible pair at a type-unification position as 42804 datatype_mismatch (grammar.md §25 — jed's standing convention for an unconvertible pair, types.md §9); PostgreSQL rejects the same pair as 42846 cannot_coerce (\"could not convert type\"). Both reject; only the SQLSTATE differs."
+
+[[override]]
+file = "types/bytea_preloaded.test"
+sql = "SELECT ARRAY[u, b] FROM t"
+reason = "jed reports an unconvertible pair at a type-unification position as 42804 datatype_mismatch (grammar.md §25 — jed's standing convention for an unconvertible pair, types.md §9); PostgreSQL rejects the same pair as 42846 cannot_coerce (\"could not convert type\"). Both reject; only the SQLSTATE differs."
+
+[[override]]
+file = "types/bytea_preloaded.test"
+sql = "SELECT ARRAY[b, u] FROM t"
+reason = "jed reports an unconvertible pair at a type-unification position as 42804 datatype_mismatch (grammar.md §25 — jed's standing convention for an unconvertible pair, types.md §9); PostgreSQL rejects the same pair as 42846 cannot_coerce (\"could not convert type\"). Both reject; only the SQLSTATE differs."
+
+[[override]]
+file = "types/bytea_preloaded.test"
+sql = "EXPLAIN SELECT l.id, r.id FROM l JOIN r ON l.a = r.a"
+reason = "jed's EXPLAIN is its own plan, estimate and cost output (cost.md, planner.md), not PostgreSQL's: the record pins that an equijoin on bytea[] keys stays a Hash Join now that bytea is a preloaded type (layout-classes.md §13.7 item 7). The join's rows are oracle-checked by the next record."

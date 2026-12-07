@@ -47,7 +47,8 @@ func unifyArrayElementTypes(types []resolvedType) (resolvedType, error) {
 	}
 	first := nonNull[0]
 	for _, t := range nonNull[1:] {
-		if t.kind != first.kind {
+		// Two preloaded types (uuid, bytea) share the host kind: the type is the host entry.
+		if t.kind != first.kind || t.host != first.host {
 			return resolvedType{}, typeError("array elements must all be of the same type")
 		}
 	}

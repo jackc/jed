@@ -30,7 +30,7 @@ import {
 import { HAND_RESOLVED_FUNCTIONS, OPERATORS, SET_RETURNING, WINDOWS } from "./operators.ts";
 import { rangeByName } from "./range.ts";
 import { canonicalName, inRange } from "./types.ts";
-import type { Value } from "./value.ts";
+import { byteaValue, type Value } from "./value.ts";
 
 // HostAggregateStep folds one row into a host aggregate's state and returns the new state. `state` is
 // never NULL; `args` holds one value per declared argument, already converted to the declared types
@@ -184,7 +184,12 @@ export class HostAggEntry {
     if (!st.seen) {
       // The first argument's type is the state type (registration): adopt it in the engine's form.
       const first = args[0]!;
-      st.cur = first.kind === "uuid" ? uuidHostValue(first.bytes) : first;
+      st.cur =
+        first.kind === "uuid"
+          ? uuidHostValue(first.bytes)
+          : first.kind === "bytea"
+            ? byteaValue(first.bytes)
+            : first;
       st.seen = true;
       return;
     }
@@ -262,6 +267,7 @@ export function checkSigValue(v: Value, t: HostSig, mismatch: (() => EngineError
   }
   if (!valueMatchesResult(v, t)) throw wrong();
   if (v.kind === "uuid") return uuidHostValue(v.bytes);
+  if (v.kind === "bytea") return byteaValue(v.bytes);
   if (v.kind === "int" && typeof t === "string" && !inRange(t, v.int)) {
     throw engineError(
       "numeric_value_out_of_range",

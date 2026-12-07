@@ -891,7 +891,7 @@ pub(crate) fn resolve_bytea_concat(
 ) -> Result<(RExpr, ResolvedType)> {
     let (a, at) = re_resolve(scope, lhs, Some(ScalarType::Bytea), fl, agg, params)?;
     let (b, bt) = re_resolve(scope, rhs, Some(ScalarType::Bytea), fr, agg, params)?;
-    let ok = |t: &ResolvedType| matches!(t, ResolvedType::Bytea | ResolvedType::Null);
+    let ok = |t: &ResolvedType| t.is_bytea() || matches!(t, ResolvedType::Null);
     if !ok(&at) || !ok(&bt) {
         return Err(EngineError::new(
             SqlState::UndefinedFunction,
@@ -908,7 +908,7 @@ pub(crate) fn resolve_bytea_concat(
             args: vec![a, b],
             result: ScalarType::Bytea,
         },
-        ResolvedType::Bytea,
+        ResolvedType::bytea(),
     ))
 }
 
@@ -1870,7 +1870,7 @@ pub(crate) fn resolve_concat(
     }
     // BYTEA axis: a bytea operand with no array operand routes `||` to bytea concatenation
     // (string-functions.md §4). A bytea[] operand stays on the array overloads below.
-    let is_bytea = |t: &ResolvedType| matches!(t, ResolvedType::Bytea);
+    let is_bytea = |t: &ResolvedType| t.is_bytea();
     let is_array = |t: &ResolvedType| matches!(t, ResolvedType::Array(_));
     if (is_bytea(&lt) || is_bytea(&rt)) && !is_array(&lt) && !is_array(&rt) && !any_typed_text {
         return resolve_bytea_concat(scope, lhs, rhs, fl, fr, agg, params);
@@ -2276,7 +2276,6 @@ pub(crate) fn is_adaptable_operand(e: &Expr) -> bool {
 pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
     match ty {
         ResolvedType::Int(t) => Some(*t),
-        ResolvedType::Bytea => Some(ScalarType::Bytea),
         ResolvedType::Text => Some(ScalarType::Text),
         // A bpchar sibling adapts a string literal (and a parameter) to bpchar (bpchar.md §5).
         ResolvedType::Bpchar => Some(ScalarType::Bpchar),
@@ -2293,7 +2292,7 @@ pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
         | ResolvedType::Enum(_) => None,
-        // A preloaded type offers the scalar its family names (uuid), so a sibling literal or
+        // A preloaded type offers the scalar its family names (uuid, bytea), so a sibling literal or
         // ARRAY[…] adapts to it as to a built-in type (host-types.md §2.2); a registered host type
         // offers none.
         ResolvedType::Host(h) => h.family_scalar(),
@@ -2459,7 +2458,6 @@ pub(crate) fn require_numeric_operand(ty: &ResolvedType) -> Result<()> {
         ResolvedType::Bool
         | ResolvedType::Text
         | ResolvedType::Bpchar
-        | ResolvedType::Bytea
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
@@ -2484,8 +2482,8 @@ pub(crate) fn require_numeric_operand(ty: &ResolvedType) -> Result<()> {
 /// across these families but never compares across them.
 pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Result<()> {
     use ResolvedType::{
-        Array, Bool, Bytea, Composite, Date, Decimal, Float, Int, Interval, Jsonb, Null, Range,
-        Text, Timestamp, Timestamptz,
+        Array, Bool, Composite, Date, Decimal, Float, Int, Interval, Jsonb, Null, Range, Text,
+        Timestamp, Timestamptz,
     };
     match (lt, rt) {
         // json is NOT comparable: PostgreSQL ships no btree/hash operator class for `json`, so jed
@@ -2628,8 +2626,6 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         | (Text, Bool)
         | (Bool, Decimal)
         | (Decimal, Bool)
-        | (Bool, Bytea)
-        | (Bytea, Bool)
         | (Bool, ResolvedType::Host(_))
         | (ResolvedType::Host(_), Bool) => Err(type_error(
             "cannot compare a boolean value with a non-boolean value",
@@ -2637,20 +2633,14 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         (Int(_), Text) | (Text, Int(_)) | (Decimal, Text) | (Text, Decimal) => Err(type_error(
             "cannot compare a text value with a numeric value",
         )),
-        // bytea compares only with bytea (or NULL); bytea with a number, text, or a host type (uuid
-        // among them) is a mismatch.
-        (Bytea, Int(_))
-        | (Int(_), Bytea)
-        | (Bytea, Decimal)
-        | (Decimal, Bytea)
-        | (Bytea, Text)
-        | (Text, Bytea)
-        | (Bytea, ResolvedType::Host(_))
-        | (ResolvedType::Host(_), Bytea) => Err(type_error(
+        // bytea (the preloaded type, layout-classes.md §13.7) compares only with bytea (or NULL);
+        // bytea with a number, text, or another host type (uuid among them) is a mismatch, reported
+        // before the host-type check below. Every other family is caught above.
+        (l, r) if l.is_bytea() != r.is_bytea() && *l != Null && *r != Null => Err(type_error(
             "cannot compare a bytea value with a non-bytea value",
         )),
-        // A host type (uuid among them, the preloaded one — host-types.md §2.2) is an island like
-        // bytea (layout-classes.md §13.1): it compares only with its own type (an implicit cast
+        // A host type (bytea and uuid among them, the preloaded ones — host-types.md §2.2) is an
+        // island (layout-classes.md §13.1): it compares only with its own type (an implicit cast
         // reconciles two host types before this check, host-types.md §5.2) or a bare NULL;
         // anything else is jed's cross-family 42804 (the families above report their own message),
         // naming the preloaded operand of a pair if there is one, else the left.
@@ -2847,7 +2837,11 @@ pub(crate) fn unify_array_element_types(types: &[ResolvedType]) -> Result<Resolv
         return Ok(acc);
     }
     for t in &non_null[1..] {
-        if std::mem::discriminant(*t) != std::mem::discriminant(first) {
+        // Two preloaded types (uuid, bytea) share the host variant, so a host element must be
+        // the same host type.
+        if std::mem::discriminant(*t) != std::mem::discriminant(first)
+            || (matches!(first, ResolvedType::Host(_)) && *t != first)
+        {
             return Err(type_error(
                 "array elements must all be of the same type".to_string(),
             ));

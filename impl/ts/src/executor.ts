@@ -1,6 +1,7 @@
 import { cancellationCheckpoint } from "./cancel.ts";
 import { type EnumLabel, EnumType, MAX_LABEL_BYTES, labelByteLength } from "./enum_type.ts";
 import { foldConstants } from "./fold.ts";
+import { decodeEscape } from "./bytea.ts";
 import {
   callSteps,
   uncancelableSteps,
@@ -504,6 +505,10 @@ import {
   MAX_HOST_GIST_BOUND,
   MISSING_HOST_GIST,
   type HostTypeEntry,
+  BYTEA_HOST,
+  BYTEA_RT,
+  byteaHostValue,
+  isByteaValue,
   encodeHostKey,
   hostCarrier,
   hostCmp,
@@ -2150,40 +2155,6 @@ export function decodeBase64(s: string): Uint8Array {
     throw engineError("invalid_parameter_value", "invalid base64 end sequence").withHint(
       "Input data is missing padding, is truncated, or is otherwise corrupted.",
     );
-  return filledPrefix(out, j);
-}
-
-// decodeEscape: \\ → backslash, \nnn (exactly 3 octal digits ≤ 255) → that byte, any other byte →
-// itself. A lone/short backslash or an octal > 255 traps 22P02.
-export function decodeEscape(bytes: Uint8Array): Uint8Array {
-  const bad = () =>
-    engineError("invalid_text_representation", "invalid input syntax for type bytea");
-  const oct = (c: number): number | null => (c >= 48 && c <= 55 ? c - 48 : null);
-  const out = new Uint8Array(bytes.length);
-  let j = 0;
-  let i = 0;
-  while (i < bytes.length) {
-    if (bytes[i] !== 0x5c) {
-      out[j++] = bytes[i]!;
-      i++;
-      continue;
-    }
-    if (i + 1 < bytes.length && bytes[i + 1] === 0x5c) {
-      out[j++] = 0x5c;
-      i += 2;
-    } else if (i + 3 < bytes.length) {
-      const a = oct(bytes[i + 1]!);
-      const b = oct(bytes[i + 2]!);
-      const c = oct(bytes[i + 3]!);
-      if (a === null || b === null || c === null) throw bad();
-      const v = a * 64 + b * 8 + c;
-      if (v > 255) throw bad();
-      out[j++] = v;
-      i += 4;
-    } else {
-      throw bad();
-    }
-  }
   return filledPrefix(out, j);
 }
 
@@ -3933,6 +3904,12 @@ export class Engine {
       return;
     }
     if (kind === "gist") {
+      if (isGistDeferredScalarType(ty)) {
+        throw engineError(
+          "feature_not_supported",
+          "a gist index on " + typeCanonicalName(ty) + " is not supported yet",
+        );
+      }
       if (ty.kind === "host") {
         // A host type is indexable when it registers a GiST opclass (host-types.md §7).
         const e = typeHostEntry(ty);
@@ -31867,7 +31844,7 @@ export class Engine {
         if (key === null) return matches;
         for (const entry of table.get(hashJoinFnv1a(key).toString())) {
           if (shouldCooperate()) yield COOPERATE;
-          const stored = (entry[0]! as { bytes: Uint8Array }).bytes;
+          const stored = (entry[0]! as { body: Uint8Array }).body;
           meter.guard();
           meter.charge(COSTS.hashProbe * BigInt(Math.max(1, Math.min(stored.length, key.length))));
           if (bytesEq(stored, key)) matches.push(entry.slice(1));
@@ -35293,8 +35270,6 @@ function statisticsConstantValue(expr: RExpr): Value | null {
       return decimalValue(expr.value);
     case "constFloat":
       return expr.ty === "f32" ? float32Value(expr.value) : float64Value(expr.value);
-    case "constBytea":
-      return byteaValue(expr.value);
     case "constTimestamp":
       return timestampValue(expr.value);
     case "constTimestamptz":
@@ -35462,7 +35437,6 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
     (ty.scalar === "text" && value.kind === "text") ||
     (ty.scalar === "bpchar" && value.kind === "bpchar") ||
     (ty.scalar === "decimal" && value.kind === "decimal") ||
-    (ty.scalar === "bytea" && value.kind === "bytea") ||
     (ty.scalar === "timestamp" && value.kind === "timestamp") ||
     (ty.scalar === "timestamptz" && value.kind === "timestamptz") ||
     (ty.scalar === "date" && value.kind === "date") ||
@@ -36763,10 +36737,6 @@ export function estimatorLiteralCmp(lhs: RExpr, rhs: RExpr): number | null {
       if (b.kind !== "constFloat") return null;
       return a.ty === b.ty ? floatTotalCmp(a.value, b.value) : null;
     }
-    case "constBytea": {
-      if (b.kind !== "constBytea") return null;
-      return compareBytes(a.value, b.value);
-    }
     case "constHost": {
       // A host constant orders by its class within its own type (layout-classes.md §13.1).
       if (b.kind !== "constHost" || a.value.type !== b.value.type) return null;
@@ -37605,7 +37575,6 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "constText":
     case "constBpchar":
     case "constDecimal":
-    case "constBytea":
     case "constEnum":
     case "constHost":
     case "constTimestamp":
@@ -39817,8 +39786,6 @@ export function resolvedToKeyType(rt: ResolvedType): Type | null {
       return scalarT("bpchar");
     case "decimal":
       return scalarT("decimal");
-    case "bytea":
-      return scalarT("bytea");
     case "timestamp":
       return scalarT("timestamp");
     case "timestamptz":
@@ -40495,8 +40462,9 @@ function ginValueFits(ct: ColType, v: Value): boolean {
           return s === "boolean";
         case "decimal":
           return s === "decimal";
-        case "bytea":
-          return s === "bytea";
+        case "host":
+          // A bytea in a ColType that names its scalar only (no host entry).
+          return s === "bytea" && v.entry === BYTEA_HOST;
         case "timestamp":
           return s === "timestamp";
         case "timestamptz":
@@ -40531,11 +40499,19 @@ function ginValueFits(ct: ColType, v: Value): boolean {
 export function ginElementTerm(elem: ColType, v: Value): Uint8Array {
   const cut = (b: Uint8Array): Uint8Array =>
     b.length > GIN_MAX_TERM_BYTES ? b.subarray(0, GIN_MAX_TERM_BYTES) : b;
-  // A host element's term is its class's built-in term (layout-classes.md §13.1): elem's scalar is
-  // the class's carrier. A custom-key element's term is its key, as a bytea's (host-types.md §2.3).
+  // A host element's term is its class's term (layout-classes.md §13.1): a varbytes body's (bytea's,
+  // the preloaded type, among them) is its first GIN_MAX_TERM_BYTES bytes, terminated; elem's scalar
+  // is any other class's carrier. A custom-key element's term is its key, framed as a varbytes body
+  // (host-types.md §2.3).
   if (v.kind === "host") {
-    const k = hostKeyBytes(v);
-    v = k !== null ? { kind: "bytea", bytes: k } : hostCarrier(v);
+    if (v.body !== undefined) {
+      const e = v.entry;
+      if (e === BYTEA_HOST) return encodeTerminated(cut(v.body));
+      const k = hostKeyBytes(v);
+      if (k !== null) return encodeTerminated(cut(k));
+      if (e === undefined || e.cls === "varbytes") return encodeTerminated(cut(v.body));
+    }
+    v = hostCarrier(v);
   }
   // A bpchar element keys its value with the trailing spaces stripped (gin.md §4.2), and so does a
   // text query value against one: equal under either comparison, equal stripped.
@@ -40546,7 +40522,6 @@ export function ginElementTerm(elem: ColType, v: Value): Uint8Array {
   )
     return encodeTerminated(cut(SQL_BYTE_ENCODER.encode(bpcharTrim(v.text))));
   if (v.kind === "text") return encodeTerminated(cut(SQL_BYTE_ENCODER.encode(v.text)));
-  if (v.kind === "bytea") return encodeTerminated(cut(v.bytes));
   let key: Uint8Array;
   if (v.kind === "decimal") key = v.dec.encodeKey();
   else if (v.kind === "jsonb") key = jsonbKey(v.node);
@@ -40650,8 +40625,9 @@ export function isGistScalarType(ty: Type): boolean {
 // (text, bpchar, bytea, decimal), whose key is variable-width or collation-sensitive. A column of one
 // is 0A000 ("not supported yet"), not 42704.
 export function isGistDeferredScalarType(ty: Type): boolean {
-  if (ty.kind !== "scalar" || !hasEquality(ty.scalar)) return false;
-  const s = ty.scalar;
+  // A preloaded type (bytea) answers as the built-in type it was (layout-classes.md §13.7).
+  const s = ty.kind === "scalar" ? ty.scalar : ty.kind === "host" ? typeHostEntry(ty).scalar : null;
+  if (s === null || !hasEquality(s)) return false;
   return isClass(s, "varbytes") || isClass(s, "decimal");
 }
 
@@ -41664,7 +41640,6 @@ export function encodeKeyValue(ty: ScalarType, value: Value, coll: Collation | n
   if (value.kind === "text") return collatedTextKey(coll, value.text);
   // A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
   if (value.kind === "bpchar") return collatedTextKey(coll, bpcharTrim(value.text));
-  if (value.kind === "bytea") return encodeTerminated(value.bytes);
   if (value.kind === "decimal") return value.dec.encodeKey();
   if (value.kind === "interval") return intervalEncodeKey(value.iv);
   if (value.kind === "f64") return encodeFloat64Key(value.value);
@@ -42535,8 +42510,6 @@ export function isConstSource(e: RExpr, pkType: ScalarType, siblingRange: Column
       return isText(pkType);
     case "constBpchar":
       return isBpchar(pkType);
-    case "constBytea":
-      return isBytea(pkType);
     // The comparison's resolution pairs a host key only with a constant of its own type, and the
     // bound encoder keys it by its class (indexes.md §5.1, host-types.md §8).
     case "constHost":
@@ -42799,8 +42772,6 @@ export function encodeBoundKey(
     // A bpchar key holds the stripped value, so the probe is the stripped string (§2.18).
     case "constBpchar":
       return encodeTextBound(bpcharTrim(src.value), coll);
-    case "constBytea":
-      return { kind: "key", key: encodeTerminated(src.value) };
     // A host value keys as the built-in value of its class (host-types.md §8).
     case "constHost":
       return { kind: "key", key: encodeHostKey(src.value) };
@@ -42869,7 +42840,6 @@ export function encodeValueKey(pkType: ScalarType, v: Value, coll: Collation | n
   if (v.kind === "host") return { kind: "key", key: encodeHostKey(v) };
   if (v.kind === "text") return encodeTextBound(v.text, coll);
   if (v.kind === "bpchar") return encodeTextBound(bpcharTrim(v.text), coll);
-  if (v.kind === "bytea") return { kind: "key", key: encodeTerminated(v.bytes) };
   if (v.kind === "decimal") return { kind: "key", key: v.dec.encodeKey() };
   if (v.kind === "interval") return { kind: "key", key: intervalEncodeKey(v.iv) };
   if (v.kind === "f32" && pkType === "f32") return { kind: "key", key: encodeFloat32Key(v.value) };
@@ -44962,8 +44932,6 @@ export function valueToRExpr(v: Value): RExpr {
       return { kind: "constBpchar", value: v.text };
     case "decimal":
       return { kind: "constDecimal", value: v.dec };
-    case "bytea":
-      return { kind: "constBytea", value: v.bytes };
     case "timestamp":
       return { kind: "constTimestamp", value: v.micros };
     case "timestamptz":
@@ -45113,10 +45081,6 @@ export function distinctValueKey(v: Value): string {
     case "decimal":
       // Value-canonical key so 1.5 and 1.50 collapse to one DISTINCT bucket (decimal.md §5).
       return "d" + v.dec.canonicalString();
-    case "bytea":
-      // A distinct 'y' tag over the hex form (collision-free), so a bytea never collides
-      // with a text value of the same bytes.
-      return "y" + renderByteaHex(v.bytes);
     case "timestamp":
       // The i64 microsecond instant under a distinct 's' tag: two literals for the same
       // instant (12:00:00 and 12:00:00.0) share micros and bucket together; the infinity
@@ -45154,8 +45118,10 @@ export function distinctValueKey(v: Value): string {
       // values of one enum type share a column, so the key is collision-free.
       return "e" + renderByteaHex(v.e.sortKey);
     case "host":
-      // An integer-class host value keys by its integer, a bytes one (uuid's among them — the
-      // preloaded type, host-types.md §2.2) like a bytea: only values of one host type share a column.
+      // An integer-class host value keys by its integer, a bytes one (bytea's and uuid's among them —
+      // the preloaded types, host-types.md §2.2) by the hex form of its body under a distinct 'y' tag
+      // (collision-free, so a body never collides with a text value of the same bytes): only values
+      // of one host type share a column.
       if (v.body === undefined) return "h" + v.int.toString();
       // A custom-key value groups by its key, under a distinct 'k' tag (host-types.md §2.3).
       if (v.entry !== undefined && v.entry.customKey)
@@ -45165,8 +45131,9 @@ export function distinctValueKey(v: Value): string {
       // A key is always built from resolved values (large-values.md §16).
       throw new Error("BUG: an unfetched value reached a dedup or grouping key");
     case "uuid":
-      // The API's uuid form never enters the engine (host-types.md §2.2).
-      throw new Error("BUG: an API uuid value reached a dedup or grouping key");
+    case "bytea":
+      // The API's uuid and bytea forms never enter the engine (host-types.md §2.2).
+      throw new Error("BUG: an API uuid or bytea value reached a dedup or grouping key");
   }
 }
 
@@ -45221,7 +45188,6 @@ export type ResolvedType =
   // beside the type, as varchar(n)'s is.
   | { kind: "bpchar" }
   | { kind: "decimal" } // the decimal family (one type; the per-column typmod is separate)
-  | { kind: "bytea" } // the bytea family (raw bytes); does not promote
   | { kind: "timestamp" } // zoneless instant; does not compare/cast to timestamptz
   | { kind: "timestamptz" } // UTC instant; does not compare/cast to timestamp
   | { kind: "date" } // calendar date (i32 days); strict island, no compare/cast to timestamp
@@ -45255,8 +45221,8 @@ export type ResolvedType =
   // catalog. Comparable only with the same enum type (42883 otherwise, §6).
   | { kind: "enum"; t: EnumType }
   // A host type (spec/design/host-types.md), carrying its registered (or placeholder) entry.
-  // Comparable only with the same host type, by canonical body (§3). uuid is the preloaded host type
-  // UUID_HOST (host-types.md §2.2; UUID_RT).
+  // Comparable only with the same host type, by canonical body (§3). uuid and bytea are the preloaded
+  // host types UUID_HOST and BYTEA_HOST (host-types.md §2.2; UUID_RT, BYTEA_RT).
   | { kind: "host"; t: HostTypeEntry }
   | { kind: "null" };
 
@@ -45330,7 +45296,6 @@ export type RExpr =
   // adapted to bpchar, or a folded 'x'::char(n).
   | { kind: "constBpchar"; value: string }
   | { kind: "constDecimal"; value: Decimal }
-  | { kind: "constBytea"; value: Uint8Array }
   | { kind: "constTimestamp"; value: bigint }
   | { kind: "constTimestamptz"; value: bigint }
   | { kind: "constDate"; value: bigint }
@@ -48845,11 +48810,11 @@ function floatMomentVariance(a: Acc, sample: boolean, stddev: boolean): Value {
 // value alone, each later one preceded by its own row's delimiter (none when the delimiter is NULL).
 // The result is bytea over bytea values, else text.
 export function finalizeStringAgg(rows: Value[][]): Value {
-  if (rows[0]![0]!.kind === "bytea") {
+  if (isByteaValue(rows[0]![0]!)) {
     const parts: Uint8Array[] = [];
     rows.forEach((r, i) => {
-      if (i > 0 && r[1]!.kind === "bytea") parts.push(r[1]!.bytes);
-      parts.push((r[0]! as { bytes: Uint8Array }).bytes);
+      if (i > 0 && r[1]!.kind === "host") parts.push(r[1]!.body!);
+      parts.push((r[0]! as { body: Uint8Array }).body);
     });
     const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
     let at = 0;
@@ -51494,7 +51459,6 @@ export function hypoArgCompatible(arg: ResolvedType, key: ResolvedType): boolean
     (arg.kind === "float" && key.kind === "float") ||
     (arg.kind === "text" && key.kind === "text") ||
     (arg.kind === "bool" && key.kind === "bool") ||
-    (arg.kind === "bytea" && key.kind === "bytea") ||
     (arg.kind === "timestamp" && key.kind === "timestamp") ||
     (arg.kind === "timestamptz" && key.kind === "timestamptz") ||
     (arg.kind === "date" && key.kind === "date") ||
@@ -52251,8 +52215,6 @@ export function argFamily(t: ResolvedType): string | null {
       return "text";
     case "bpchar":
       return "bpchar";
-    case "bytea":
-      return "bytea";
     case "timestamp":
       return "timestamp";
     case "timestamptz":
@@ -52647,7 +52609,7 @@ export function aggregatePlan(
   if (surface === "string_agg" && code === "text")
     return ["stringAgg", { kind: "text" }, undefined];
   if (surface === "string_agg" && code === "bytea")
-    return ["stringAgg", { kind: "bytea" }, undefined];
+    return ["stringAgg", BYTEA_RT, undefined];
   if (surface === "array_agg" && code === "array_of_input")
     return t.kind === "array"
       ? ["arrayAggArray", t, undefined]
@@ -54273,8 +54235,6 @@ export function resolvedToScalar(t: ResolvedType): ScalarType | null {
       return "bpchar";
     case "decimal":
       return "decimal";
-    case "bytea":
-      return "bytea";
     // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
     case "host":
       return t.t.scalar;
@@ -54490,8 +54450,6 @@ export function elemScalarHint(t: ResolvedType): ScalarType | null {
       return "bpchar";
     case "bool":
       return "boolean";
-    case "bytea":
-      return "bytea";
     // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
     case "host":
       return t.t.scalar;
@@ -55305,7 +55263,6 @@ export function discardSafe(e: RExpr): boolean {
     case "constBpchar":
     case "constDecimal":
     case "constFloat":
-    case "constBytea":
     case "constEnum":
     case "constHost":
     case "constTimestamp":
@@ -55711,8 +55668,8 @@ function* finalizeBlockingCollectionSteps(
         a.osaCollation == null
           ? valueCmp(x[0]!, y[0]!)
           : cmpBytes(
-              (x[1]! as { bytes: Uint8Array }).bytes,
-              (y[1]! as { bytes: Uint8Array }).bytes,
+              (x[1]! as { body: Uint8Array }).body,
+              (y[1]! as { body: Uint8Array }).body,
             ),
         a.osaDesc === true,
       ),

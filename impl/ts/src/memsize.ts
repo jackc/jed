@@ -98,10 +98,11 @@ export function valueBytes(v: Value | undefined): number {
     case "jsonpath":
       return MEMORY_VALUE + utf8Length(v.text);
     case "bytea":
+      // The API's bytea form (a result row a host measures) counts as the engine's value does.
       return MEMORY_VALUE + v.bytes.length;
     case "host":
       // A host value counts as its class (memory.md §3): a fixed-width class as a fixed scalar,
-      // varbytes by body length.
+      // varbytes (bytea's, the preloaded type, among them) by body length.
       if (v.body === undefined || v.entry?.cls === "bytes") return MEMORY_VALUE;
       return MEMORY_VALUE + v.body.length;
     case "enum":

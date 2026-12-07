@@ -130,7 +130,7 @@ import { coerceStringToRange } from "./kernels.ts";
 import { finalizeRange, rangeForElement } from "./range.ts";
 import type { RangeDesc } from "./ranges_gen.ts";
 import { type ColType, colTypeScalar } from "./catalog.ts";
-import { hostOutput, UUID_RT } from "./host_type.ts";
+import { BYTEA_RT, hostOutput, UUID_RT } from "./host_type.ts";
 import { parseViewDefinition, quoteIdentifier } from "./parser.ts";
 import { checkTextEncoding } from "./lexer.ts";
 import type { Privilege } from "./privileges.ts";
@@ -1069,7 +1069,8 @@ export function resolvedTypeOf(ty: ScalarType): ResolvedType {
   if (isBool(ty)) return { kind: "bool" };
   if (isDecimal(ty)) return { kind: "decimal" };
   if (isFloat(ty)) return { kind: "float", ty };
-  if (isBytea(ty)) return { kind: "bytea" };
+  // The scalar the bytea and uuid families name is the preloaded type (host-types.md §2.2).
+  if (isBytea(ty)) return BYTEA_RT;
   if (isUuid(ty)) return UUID_RT;
   if (isTimestamp(ty)) return { kind: "timestamp" };
   if (isTimestamptz(ty)) return { kind: "timestamptz" };
@@ -1149,8 +1150,6 @@ export function rtName(t: ResolvedType): string {
       return "bpchar";
     case "decimal":
       return "decimal";
-    case "bytea":
-      return "bytea";
     case "timestamp":
       return "timestamp";
     case "timestamptz":
@@ -2046,8 +2045,6 @@ export function typeFromResolved(rt: ResolvedType): Type {
       return scalarT("bpchar");
     case "decimal":
       return scalarT("decimal");
-    case "bytea":
-      return scalarT("bytea");
     case "timestamp":
       return scalarT("timestamp");
     case "timestamptz":
@@ -3654,8 +3651,6 @@ export function renderRExpr(e: RExpr): string {
       return `${quoteExplainText(e.value)}::bpchar`;
     case "constDecimal":
       return e.value.render();
-    case "constBytea":
-      return quoteExplainText(render({ kind: "bytea", bytes: e.value }));
     case "constTimestamp":
       return quoteExplainText(render({ kind: "timestamp", micros: e.value }));
     case "constTimestamptz":

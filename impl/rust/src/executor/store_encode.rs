@@ -394,8 +394,9 @@ pub(crate) fn store_host(v: Value, e: &HostEntry, not_null: bool, col_name: &str
             Ok(Value::Null)
         }
         Value::Host(ref h) if h.type_name() == e.name => crate::host_type::bind_host(v, e),
-        // The preloaded uuid's inline value (host-types.md §2.2).
+        // The preloaded uuid's and bytea's inline values (host-types.md §2.2).
         Value::Uuid(_) if e.is_uuid() => Ok(v),
+        Value::Bytea(_) if e.is_bytea() => Ok(v),
         Value::Text(s) => crate::host_type::parse_host(e, &s),
         _ => Err(type_error(format!(
             "cannot store {} value in {} column {col_name}",
@@ -1222,7 +1223,6 @@ pub(crate) fn rexpr_const_to_value(node: &RExpr) -> Result<Value> {
         RExpr::ConstDecimal(d) => Value::Decimal(d.clone()),
         RExpr::ConstFloat32(f) => Value::Float32(*f),
         RExpr::ConstFloat64(f) => Value::Float64(*f),
-        RExpr::ConstBytea(b) => Value::Bytea(b.clone()),
         RExpr::ConstEnum(e) => Value::Enum(std::sync::Arc::clone(e)),
         RExpr::ConstHost(v) => v.clone(),
         RExpr::ConstTimestamp(m) => Value::Timestamp(*m),

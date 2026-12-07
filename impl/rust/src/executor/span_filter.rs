@@ -415,7 +415,6 @@ fn constant_operand(e: &RExpr, env: &EvalEnv) -> Option<(Value, i64)> {
             e,
             RExpr::ConstText(_)
                 | RExpr::ConstBpchar(_)
-                | RExpr::ConstBytea(_)
                 | RExpr::ConstHost(_)
                 | RExpr::ConstInt(_)
                 | RExpr::ConstNull
@@ -470,7 +469,8 @@ fn compile_atom<'a>(
                 _ => return None,
             };
             // A varbytes type using its class's equality — byte identity (layout-classes.md §3):
-            // text and bytea (not bpchar, whose equality is custom; not json, which has none).
+            // text (not bpchar, whose equality is custom; not json, which has none), and bytea and
+            // a host type of that class.
             let class_eq =
                 |s: &ScalarType| s.is_class(LayoutClass::Varbytes) && s.uses_class_equality();
             // Only such a column, or a varbytes host column, has a byte-identity atom; any other
@@ -488,7 +488,8 @@ fn compile_atom<'a>(
                     let w = t.chars().count();
                     (true, t.into_bytes(), w)
                 }
-                (ColType::Scalar(s), Value::Bytea(b)) if class_eq(s) => {
+                // bytea, the preloaded varbytes type (layout-classes.md §13.7): its inline value.
+                (ColType::Host(t), Value::Bytea(b)) if t.is_bytea() => {
                     let w = b.len();
                     (false, b, w)
                 }

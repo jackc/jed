@@ -833,7 +833,6 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
         RExpr::ConstDecimal(v) => RExpr::ConstDecimal(v.clone()),
         RExpr::ConstFloat32(v) => RExpr::ConstFloat32(*v),
         RExpr::ConstFloat64(v) => RExpr::ConstFloat64(*v),
-        RExpr::ConstBytea(v) => RExpr::ConstBytea(v.clone()),
         // A host constant (the preloaded uuid's among them — host-types.md §2.2).
         RExpr::ConstHost(v) => RExpr::ConstHost(v.clone()),
         RExpr::ConstJsonPath(v) => RExpr::ConstJsonPath(v.clone()),

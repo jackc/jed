@@ -201,6 +201,16 @@ impl ScalarType {
         matches!(self, ScalarType::Decimal)
     }
 
+    /// Whether this type's values are text that must be UTF-8 (`text`/`varchar`, `bpchar`, `json`,
+    /// `jsonpath`): a host lane result of one is UTF-8 checked (layout-classes.md §13.7 item 5,
+    /// extensibility.md §4.2.1).
+    pub(crate) fn output_is_utf8_text(self) -> bool {
+        matches!(
+            self,
+            ScalarType::Text | ScalarType::Bpchar | ScalarType::Json | ScalarType::JsonPath
+        )
+    }
+
     /// Whether this is the variable-width `bytea` type (raw bytes).
     pub fn is_bytea(self) -> bool {
         matches!(self, ScalarType::Bytea)
@@ -564,6 +574,17 @@ impl Type {
         }
     }
 
+    /// The built-in scalar this type is: a scalar's own, or the scalar a preloaded host type's
+    /// catalog family names (`uuid`, `bytea` — host-types.md §2.2), so a rule that reads a built-in
+    /// type's scalar reads a preloaded type's as before it was preloaded. `None` for every other
+    /// type.
+    pub(crate) fn builtin_scalar(&self) -> Option<ScalarType> {
+        match self {
+            Type::Host(h) => h.entry.as_ref().and_then(|e| e.family_scalar()),
+            _ => self.as_scalar(),
+        }
+    }
+
     /// The scalar key form a bound detector seeks the type by (indexes.md §5.1): the type's own
     /// scalar, or a host type's class key scalar (host-types.md §8).
     /// `None` for a type no bound seeks (composite, array, range, record, enum). A host key never
@@ -595,7 +616,7 @@ impl Type {
     }
 
     /// Whether this is a host-registered type or an array of one — the column types an
-    /// attached-database table refuses (0A000, host-types.md §4). A preloaded type (`uuid`) is
+    /// attached-database table refuses (0A000, host-types.md §4). A preloaded type (`uuid`, `bytea`) is
     /// always available, so it is admitted (host-types.md §2.2).
     pub(crate) fn has_host(&self) -> bool {
         match self {
@@ -605,13 +626,20 @@ impl Type {
         }
     }
 
-    /// The `Type` of scalar `s`: the scalar, except that the scalar the `uuid` catalog family names
-    /// is the preloaded `uuid` type (host-types.md §2.2).
+    /// The `Type` of scalar `s`: the scalar, except that the scalars the `uuid` and `bytea` catalog
+    /// families name are the preloaded `uuid` and `bytea` types (host-types.md §2.2,
+    /// layout-classes.md §13.7).
     pub(crate) fn of_scalar(s: ScalarType) -> Type {
         match s {
             ScalarType::Uuid => Type::uuid(),
+            ScalarType::Bytea => Type::bytea(),
             s => Type::Scalar(s),
         }
+    }
+
+    /// The preloaded `bytea` type (layout-classes.md §13.7).
+    pub(crate) fn bytea() -> Type {
+        Type::Host(crate::host_type::bytea_type_ref())
     }
 
     /// The preloaded `uuid` type (host-types.md §2.2, layout-classes.md §13.2).
@@ -745,8 +773,9 @@ impl Type {
             _ => self.is_text_like(),
         }
     }
+    /// Whether this is the `bytea` type, the preloaded host type (layout-classes.md §13.7).
     pub fn is_bytea(&self) -> bool {
-        matches!(self, Type::Scalar(s) if s.is_bytea())
+        matches!(self, Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.is_bytea()))
     }
     pub fn is_timestamp(&self) -> bool {
         matches!(self, Type::Scalar(s) if s.is_timestamp())

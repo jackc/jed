@@ -749,7 +749,9 @@ impl HostFunction {
                     return Ok(crate::host_type::host_value_of(e, body));
                 }
                 let scalar = self.result.scalar();
-                if scalar == ScalarType::Bytea {
+                // The UTF-8 check is a property of the result type: its output is text that must be
+                // UTF-8 (layout-classes.md §13.7 item 5). The other built-in varbytes type is bytea.
+                if !scalar.output_is_utf8_text() {
                     return Ok(Value::Bytea(body));
                 }
                 // Validated as convert_from(…, 'UTF8') validates its input: an invalid sequence or a

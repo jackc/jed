@@ -40,7 +40,7 @@ test("gist create and query (overlap / contains / maintenance)", () => {
 
 test("gist divergences (42704 / 0A000)", () => {
   const db = dbWith([
-    "CREATE TABLE t (id i32 PRIMARY KEY, r i32range, s i32range, j json, txt text)",
+    "CREATE TABLE t (id i32 PRIMARY KEY, r i32range, s i32range, j json, txt text, b bytea)",
   ]);
   // A GiST index on a type with no equality (json) → 42704 (no GiST opclass at all, §6).
   assert.equal(
@@ -50,6 +50,11 @@ test("gist divergences (42704 / 0A000)", () => {
   // A keyable-but-deferred scalar (text) → 0A000 (on the roadmap, the GIN element-staging precedent).
   assert.equal(
     errCode(() => db.execute("CREATE INDEX ON t USING gist (txt)")),
+    "0A000",
+  );
+  // bytea answers as the built-in it was, preloaded or not (layout-classes.md §13.7).
+  assert.equal(
+    errCode(() => db.execute("CREATE INDEX ON t USING gist (b)")),
     "0A000",
   );
   // An unknown access method → 42704.
@@ -263,6 +268,12 @@ test("exclude type errors", () => {
   assert.equal(
     errCode(() =>
       db.execute("CREATE TABLE b (id i32 PRIMARY KEY, s text, EXCLUDE USING gist (s WITH =))"),
+    ),
+    "0A000",
+  );
+  assert.equal(
+    errCode(() =>
+      db.execute("CREATE TABLE b2 (id i32 PRIMARY KEY, y bytea, EXCLUDE USING gist (y WITH =))"),
     ),
     "0A000",
   );

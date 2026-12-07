@@ -436,8 +436,8 @@ pub struct HostTypeEntry {
     pub(crate) key: Option<HostTypeKey>,
     /// The reason the type cannot be used (`None` for a registered type).
     pub(crate) unavailable: Option<String>,
-    /// A preloaded type's stable type code (host-types.md §2.2: `uuid` = 8); 0 for a
-    /// host-registered type or a placeholder.
+    /// A preloaded type's stable type code (host-types.md §2.2: `uuid` = 8, `bytea` = 7); 0 for
+    /// a host-registered type or a placeholder.
     pub(crate) type_code: u8,
     /// The type's `typcategory` and `typispreferred` (host-types.md §2.4); `'U'` and false on a
     /// placeholder or a name-only entry.
@@ -495,12 +495,19 @@ impl HostTypeEntry {
         self.type_code == UUID_TYPE_CODE
     }
 
-    /// The scalar a preloaded type's catalog family names (uuid: `ScalarType::Uuid`), the context a
-    /// sibling literal adapts to as to a built-in type (host-types.md §2.2); `None` for a
-    /// host-registered type.
+    /// Whether this is the preloaded `bytea` (layout-classes.md §13.7), whose values are held
+    /// inline as [`Value::Bytea`].
+    pub(crate) fn is_bytea(&self) -> bool {
+        self.type_code == BYTEA_TYPE_CODE
+    }
+
+    /// The scalar a preloaded type's catalog family names (uuid: `ScalarType::Uuid`, bytea:
+    /// `ScalarType::Bytea`), the context a sibling literal adapts to as to a built-in type
+    /// (host-types.md §2.2); `None` for a host-registered type.
     pub(crate) fn family_scalar(&self) -> Option<ScalarType> {
         match self.type_code {
             UUID_TYPE_CODE => Some(ScalarType::Uuid),
+            BYTEA_TYPE_CODE => Some(ScalarType::Bytea),
             _ => None,
         }
     }
@@ -797,9 +804,56 @@ pub(crate) fn uuid_in(text: &str) -> Result<[u8; 16]> {
     })
 }
 
-/// The preloaded type named `name` (the canonical name; `uuid` has no alias), if any.
+/// `bytea`'s stable type code (format.md), the code its preloaded entry persists by
+/// (layout-classes.md §13.7): never a code-25 descriptor.
+pub(crate) const BYTEA_TYPE_CODE: u8 = 7;
+
+/// The preloaded `bytea` (layout-classes.md §13.7, host-types.md §2.2): class `varbytes` with
+/// `byteain`/`byteaout` (types.md §13) as its input and output, entered after `uuid`. Its values are
+/// held inline as [`Value::Bytea`] (no type handle per value, as a built-in scalar's).
+pub(crate) fn bytea_entry() -> &'static HostEntry {
+    static BYTEA: OnceLock<HostEntry> = OnceLock::new();
+    BYTEA.get_or_init(|| {
+        HostEntry(Arc::new(HostTypeEntry {
+            name: "bytea".to_string(),
+            component_id: "jed".to_string(),
+            version: 0,
+            layout: HostLayout::of_class(LayoutClass::Varbytes, 0),
+            input: Some(Arc::new(byteain)),
+            output: Some(Arc::new(|body: &[u8]| crate::value::render_bytea_hex(body))),
+            int_input: None,
+            int_output: None,
+            gist: None,
+            key: None,
+            unavailable: None,
+            type_code: BYTEA_TYPE_CODE,
+            category: ScalarType::Bytea.layout().category,
+            preferred: ScalarType::Bytea.layout().preferred,
+            typmod: None,
+            spill_id: OnceLock::new(),
+        }))
+    })
+}
+
+/// The persisted reference of a `bytea` column, field or element type: the preloaded entry, bound.
+pub(crate) fn bytea_type_ref() -> HostTypeRef {
+    HostTypeRef::of_entry(bytea_entry())
+}
+
+/// `byteain` (types.md §13): the `\x` hex or the escape input form, `22P02` on malformed input.
+/// The preloaded `bytea`'s input.
+pub(crate) fn byteain(text: &str) -> Result<Vec<u8>> {
+    crate::executor::decode_bytea_literal(text)
+}
+
+/// The preloaded type named `name` (the canonical name; neither `uuid` nor `bytea` has an alias),
+/// if any.
 pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
-    (name == "uuid").then(uuid_entry)
+    match name {
+        "uuid" => Some(uuid_entry()),
+        "bytea" => Some(bytea_entry()),
+        _ => None,
+    }
 }
 
 /// The descriptor flags bit 6: the type registers its own GiST opclass, so a GiST index over it uses
@@ -968,10 +1022,10 @@ impl Eq for SigType {}
 
 impl SigType {
     /// The signature type of a type entry. A preloaded type is the built-in scalar its catalog
-    /// family names (`uuid`), as a host function declares it by name (host-types.md §2.2).
+    /// family names (`uuid`, `bytea`), as a host function declares it by name (host-types.md §2.2).
     pub(crate) fn of_entry(e: &HostTypeEntry) -> SigType {
-        if e.is_uuid() {
-            return SigType::Scalar(ScalarType::Uuid);
+        if let Some(s) = e.family_scalar() {
+            return SigType::Scalar(s);
         }
         SigType::Host(Arc::new(HostIdent {
             name: e.name.clone(),
@@ -1314,6 +1368,10 @@ pub(crate) fn spill_entry(id: u32) -> Option<HostEntry> {
 
 /// A host value of a registered (or placeholder) type of a bytes class (`varbytes`, `bytes(n)`).
 pub(crate) fn host_value_of(e: &HostEntry, body: Vec<u8>) -> Value {
+    if e.is_bytea() {
+        // The preloaded bytea's values are held inline (layout-classes.md §13.7).
+        return Value::Bytea(body);
+    }
     if e.is_uuid()
         && let Ok(u) = <[u8; 16]>::try_from(body.as_slice())
     {
@@ -1371,6 +1429,13 @@ pub(crate) fn bind_host(v: Value, e: &HostEntry) -> Result<Value> {
                 // A uuid built by name is the preloaded type's inline value (host-types.md §2.2).
                 return Ok(Value::Uuid(u));
             }
+            if e.is_bytea()
+                && let HostRepr::Body(b) = h.repr
+            {
+                // A bytea built by name is the preloaded type's inline value (layout-classes.md
+                // §13.7).
+                return Ok(Value::Bytea(b));
+            }
             match &h.repr {
                 HostRepr::Int(n) if e.is_int() => e.check_int(*n)?,
                 HostRepr::Body(b) if !e.is_int() => e.check_bytes(b.len())?,
@@ -1394,6 +1459,10 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
     if e.is_uuid() {
         // The preloaded uuid: uuid_in straight to the inline value (host-types.md §2.2).
         return Ok(Value::Uuid(uuid_in(text)?));
+    }
+    if e.is_bytea() {
+        // The preloaded bytea: byteain straight to the inline value (layout-classes.md §13.7).
+        return Ok(Value::Bytea(byteain(text)?));
     }
     if e.unavailable.is_some() {
         return Err(e.unavailable_err());

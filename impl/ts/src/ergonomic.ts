@@ -30,7 +30,7 @@ import {
   type Value,
   boolValue,
   arrayValue,
-  byteaValue,
+  byteaApiValue,
   decimalValue,
   float64Value,
   intValue,
@@ -111,7 +111,7 @@ export function toValue(arg: JsParam): Value {
       return textValue(arg);
     case "object":
       if (Array.isArray(arg)) return arrayValue(arg.map(toValue));
-      if (arg instanceof Uint8Array) return byteaValue(arg);
+      if (arg instanceof Uint8Array) return byteaApiValue(arg);
       if (arg instanceof Decimal) return decimalValue(arg);
       if ("kind" in arg) return arg as Value; // a raw engine Value passes through
       break;

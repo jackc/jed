@@ -11,7 +11,7 @@ import type { BinaryOp } from "./ast.ts";
 import { Decimal } from "./decimal.ts";
 import { flipCmp, type RExpr, rexprEqShifted } from "./executor.ts";
 import { paramValue } from "./plan_params.ts";
-import { type HostValue, hostCmp } from "./host_type.ts";
+import { BYTEA_HOST, type HostValue, hostCmp } from "./host_type.ts";
 import { compareTextC, type Value } from "./value.ts";
 
 // The prover's step budget (indexes.md §9.1): every invocation of one of its six procedures consumes
@@ -157,6 +157,9 @@ function constFromValue(v: Value): ProverConst | null {
 // hostConst is a host value's prover constant. A custom-key value's bytes are not its order, and a
 // non-comparable one has none (host-types.md §2.3): no prover constant.
 function hostConst(v: HostValue): ProverConst | null {
+  // A bytea constant is no prover constant, as before bytea was a preloaded type (a pin all cores
+  // share; layout-classes.md §13.7).
+  if (v.entry === BYTEA_HOST) return null;
   if (v.body !== undefined && v.entry !== undefined && (v.entry.customKey || !v.entry.comparable))
     return null;
   return { kind: "host", v };

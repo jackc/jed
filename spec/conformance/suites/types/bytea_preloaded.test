@@ -1,0 +1,119 @@
+# bytea as a preloaded type (spec/design/layout-classes.md §13.7 item 7, host-types.md §2.2): what
+# moved and what did not when bytea joined uuid on the preloaded-type path. A bare string literal
+# beside a bytea takes the bytea type in COALESCE, GREATEST, LEAST and CASE, as PostgreSQL does and
+# as for uuid; a CASE mixing bytea, uuid and a literal is 42804 at type resolution, before the
+# literal is read. An ARRAY[…] mixing uuid and bytea stays 42804 in either order; a bare literal
+# element of an ARRAY[…] assigned to a bytea[] column reads by byteain; and an equijoin on bytea[]
+# keys stays a hash join. (A standalone ARRAY['\x01'::bytea, '\xff'] with no column to type it is
+# 42804, as for uuid: a known gap from PostgreSQL, left out here.) jed reports an unconvertible pair
+# as 42804 where PostgreSQL says 42846 (ledgered). Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.update, dml.update_container, dml.insert_select, query.select, query.set_returning, query.where_eq, query.order_by, query.join_inner, query.qualified_column, query.explain, query.hash_join, expr.case, expr.coalesce, expr.greatest_least, types.i32, types.bytea, types.uuid, types.array, expr.arithmetic, cast.explicit, cast.operator, cast.runtime_text, resource.cost_metering
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, u uuid, b bytea, a bytea[])
+
+statement ok
+INSERT INTO t (id, u, b) VALUES (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '\x01'), (2, NULL, NULL)
+
+# --- a bare literal beside a bytea takes bytea -------------------------------------------------
+
+query T nosort
+SELECT COALESCE(b, '\xff') FROM t ORDER BY id
+----
+\x01
+\xff
+
+query T nosort
+SELECT GREATEST(b, '\xff') FROM t ORDER BY id
+----
+\xff
+\xff
+
+query T nosort
+SELECT LEAST('\x00', b) FROM t ORDER BY id
+----
+\x00
+\x00
+
+query T nosort
+SELECT CASE WHEN b IS NULL THEN '\xff' ELSE b END FROM t ORDER BY id
+----
+\x01
+\xff
+
+# the literal is read by byteain: escape input too
+query T nosort
+SELECT COALESCE(b, 'a\000b') FROM t ORDER BY id
+----
+\x01
+\x610062
+
+# a CASE whose arms are bytea and uuid has no common type, whatever the literal arm holds: 42804 at
+# resolution, not the literal's 22P02
+statement error 42804 CASE result types must be compatible
+SELECT CASE WHEN id = 1 THEN b WHEN id = 2 THEN u ELSE '\x00' END FROM t
+
+statement error 42804
+SELECT COALESCE(b, u) FROM t
+
+# --- ARRAY[…] over uuid and bytea -----------------------------------------------------------------
+
+statement error 42804 array elements must all be of the same type
+SELECT ARRAY[u, b] FROM t
+
+statement error 42804 array elements must all be of the same type
+SELECT ARRAY[b, u] FROM t
+
+# a bare literal element of an ARRAY[…] assigned to a bytea[] column reads as bytea
+statement ok
+INSERT INTO t (id, a) VALUES (3, ARRAY['\x01'::bytea, '\xff'])
+
+statement ok
+UPDATE t SET a = ARRAY[b, '\x02'] WHERE id = 1
+
+query IT nosort
+SELECT id, a FROM t WHERE a IS NOT NULL ORDER BY id
+----
+1
+{"\\x01","\\x02"}
+3
+{"\\x01","\\xff"}
+
+# --- an equijoin on bytea[] keys is a hash join ----------------------------------------------------
+
+statement ok
+CREATE TABLE l (id i32 PRIMARY KEY, a bytea[])
+
+statement ok
+CREATE TABLE r (id i32 PRIMARY KEY, a bytea[])
+
+statement ok
+INSERT INTO l SELECT g, ARRAY[g::text::bytea] FROM generate_series(1, 50) g
+
+statement ok
+INSERT INTO r SELECT g, ARRAY[(g % 40)::text::bytea] FROM generate_series(1, 50) g
+
+query ITTII nosort
+EXPLAIN SELECT l.id, r.id FROM l JOIN r ON l.a = r.a
+----
+0
+Hash Join
+inner; keys=1; on:conjuncts=1
+13
+293
+1
+Scan l
+Full scan; touched=2
+50
+51
+1
+Scan r
+Full scan; touched=2
+50
+51
+
+query II nosort
+SELECT count(*), sum(l.id - r.id) FROM l JOIN r ON l.a = r.a
+----
+49
+-400

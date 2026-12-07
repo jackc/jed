@@ -1528,7 +1528,6 @@ fn hash_join_leaf(expr: &RExpr) -> bool {
             | RExpr::ConstDecimal(_)
             | RExpr::ConstFloat32(_)
             | RExpr::ConstFloat64(_)
-            | RExpr::ConstBytea(_)
             | RExpr::ConstEnum(_)
             | RExpr::ConstHost(_)
             | RExpr::ConstTimestamp(_)
@@ -1572,8 +1571,10 @@ pub(crate) fn hash_join_column_type<'a>(
 pub(crate) fn hash_join_keyable_type(ty: &Type) -> bool {
     match ty {
         Type::Scalar(s) => hash_join_keyable_scalar(*s),
+        // A bytea element keys as before it was a preloaded type (layout-classes.md §13.7); a
+        // uuid or other host element stays on the nested loop.
         Type::Array(elem) | Type::Range(elem) => {
-            matches!(&**elem, Type::Scalar(s) if hash_join_keyable_scalar(*s))
+            matches!(&**elem, Type::Scalar(s) if hash_join_keyable_scalar(*s)) || elem.is_bytea()
         }
         // An enum join key stays on the nested loop, like a composite (spec/design/enum.md §5).
         Type::Composite(_) | Type::Record(_) | Type::Enum(_) => false,

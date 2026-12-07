@@ -668,6 +668,9 @@ func (db *engine) indexColumnTypeGate(kind indexKind, ty dataType) error {
 			return newError(FeatureNotSupported, "a gin index on "+ty.CanonicalName()+" is not supported yet")
 		}
 	case indexGist:
+		if isGistDeferredScalarType(ty) {
+			return newError(FeatureNotSupported, "a gist index on "+ty.CanonicalName()+" is not supported yet")
+		}
 		if ty.Host != nil {
 			// A host type is indexable when it registers a GiST opclass (host-types.md §7).
 			if e := ty.Host.entry; e != nil && e.unavailable != "" {

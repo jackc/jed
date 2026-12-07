@@ -1835,7 +1835,7 @@ mod registry_tests {
                     "boolean" => ResolvedType::Bool,
                     "numeric" => ResolvedType::Float(ScalarType::Float64),
                     "text" => ResolvedType::Text,
-                    "bytea" => ResolvedType::Bytea,
+                    "bytea" => ResolvedType::bytea(),
                     _ => ResolvedType::Int(ScalarType::Int32), // "any"
                 };
                 let probe = probe_of(a.arg_families[0]);

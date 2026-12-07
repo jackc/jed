@@ -73,7 +73,6 @@ fn trivially_evaluable(e: &RExpr) -> bool {
             | RExpr::ConstDecimal(_)
             | RExpr::ConstFloat32(_)
             | RExpr::ConstFloat64(_)
-            | RExpr::ConstBytea(_)
             | RExpr::ConstEnum(_)
             | RExpr::ConstHost(_)
             | RExpr::ConstJson(_)
@@ -102,7 +101,6 @@ fn clone_trivial(e: &RExpr) -> RExpr {
         RExpr::ConstDecimal(v) => RExpr::ConstDecimal(v.clone()),
         RExpr::ConstFloat32(v) => RExpr::ConstFloat32(*v),
         RExpr::ConstFloat64(v) => RExpr::ConstFloat64(*v),
-        RExpr::ConstBytea(v) => RExpr::ConstBytea(v.clone()),
         // A host constant (the preloaded uuid's among them — host-types.md §2.2).
         RExpr::ConstHost(v) => RExpr::ConstHost(v.clone()),
         RExpr::ConstJson(v) => RExpr::ConstJson(v.clone()),

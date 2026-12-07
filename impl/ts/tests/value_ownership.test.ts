@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runSync } from "../src/execution.ts";
-import { arrayValue, byteaValue, type Value } from "../src/value.ts";
+import { arrayValue, byteaApiValue, byteaValue, type Value } from "../src/value.ts";
 import { memDb } from "./mem_db.ts";
 
 test("native byte buffers are isolated on bind and result boundaries", () => {
@@ -63,7 +63,8 @@ test("deferred cursors snapshot bind values before their first pull", () => {
   params.length = 0;
   try {
     for (const row of rows) {
-      assert.deepStrictEqual(row[0], byteaValue(new Uint8Array([5, 6])));
+      // A result leaves in the API's bytea form (host-types.md §2.2).
+      assert.deepStrictEqual(row[0], byteaApiValue(new Uint8Array([5, 6])));
       if (row[0]!.kind === "bytea") row[0]!.bytes[0] = 8;
     }
   } finally {

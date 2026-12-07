@@ -14,10 +14,11 @@ import { StateCharge } from "./cost.ts";
 import { Decimal } from "./decimal.ts";
 import { jsonbIn, jsonbOut } from "./json.ts";
 import { rowBytes } from "./memsize.ts";
-import { type HostTypeEntry, hostIntValueOf, hostValueOf } from "./host_type.ts";
+import { BYTEA_HOST, type HostTypeEntry, hostIntValueOf, hostValueOf } from "./host_type.ts";
 import type { Row } from "./storage.ts";
 import {
   type Value,
+  byteaValue,
   emptyRangeValue,
   float32Value,
   float64Value,
@@ -458,10 +459,6 @@ function writeValue(w: ByteWriter, v: Value): void {
       }
       break;
     }
-    case "bytea":
-      w.u8(5);
-      w.bytesField(v.bytes);
-      break;
     case "timestamp":
       w.u8(7);
       w.u64(v.micros);
@@ -560,6 +557,12 @@ function writeValue(w: ByteWriter, v: Value): void {
         w.u8(27);
         w.u32(spillHostId(v));
         w.u64(v.int);
+        break;
+      }
+      if (v.entry === BYTEA_HOST) {
+        // bytea, the preloaded varbytes type, keeps its own tag 5: the body alone, no interned id.
+        w.u8(5);
+        w.bytesField(v.body);
         break;
       }
       // A host value — tag 26: its type's interned id (process-local, as a spill file is) then its
@@ -675,7 +678,7 @@ function readValue(r: SpillByteReader): Value {
       return { kind: "decimal", dec: Decimal.fromCodec(neg, scale, groups) };
     }
     case 5:
-      return { kind: "bytea", bytes: r.bytes(readU32(r)) };
+      return byteaValue(r.bytes(readU32(r)));
     case 7:
       return { kind: "timestamp", micros: BigInt.asIntN(64, r.u64()) };
     case 8:

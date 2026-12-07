@@ -106,7 +106,7 @@ import {
   gistOpsUsable,
   gistSplitLeafKey,
 } from "./gist.ts";
-import { sameSig } from "./host_type.ts";
+import { isByteaValue, sameSig } from "./host_type.ts";
 import { applyTypmod } from "./host_typmod.ts";
 import { verifyIndexTimezoneDeps } from "./index_dependencies.ts";
 import type { IntegrityKindName, IntegritySkipReasonName } from "./integrity_kinds.ts";
@@ -646,8 +646,8 @@ class Checker {
             const row = yield* this.values("", CAT_COL_TYPES, () => "body", page, leaf, i);
             const v = row?.[0];
             if (row === null) rowFailed = true;
-            else if (v === undefined || v.kind !== "bytea") malformed = true;
-            else stored.push({ key: leaf.keys[i]!.slice(), body: v.bytes });
+            else if (v === undefined || !isByteaValue(v)) malformed = true;
+            else stored.push({ key: leaf.keys[i]!.slice(), body: v.body });
           }.bind(this),
         );
       } finally {

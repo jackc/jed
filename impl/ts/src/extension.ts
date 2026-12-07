@@ -29,7 +29,7 @@ import { type EngineError, engineError } from "./errors.ts";
 import type { HostAggEntry } from "./host_aggregate.ts";
 import type { ScalarType, Type } from "./types.ts";
 import { Decimal } from "./decimal.ts";
-import { decimalValue, float64Value, type Value } from "./value.ts";
+import { byteaValue, decimalValue, float64Value, type Value } from "./value.ts";
 import {
   type HostLaneKernel,
   HostLaneError,
@@ -40,6 +40,7 @@ import {
   resolveLaneForms,
 } from "./host_lane.ts";
 import {
+  BYTEA_HOST,
   type HostCastEntry,
   type HostOperatorEntry,
   type HostSig,
@@ -109,7 +110,7 @@ function coercesValue(t: ScalarType, v: Value): boolean {
   return (
     (t === "decimal" && v.kind === "int") ||
     (t === "f64" && v.kind === "f32") ||
-    (t === "uuid" && v.kind === "host")
+    ((t === "uuid" || t === "bytea") && v.kind === "host")
   );
 }
 
@@ -219,7 +220,9 @@ export class HostFuncEntry {
     // arguments need no conversion.
     this.coerces =
       laneKernel === null &&
-      argTypes.some((t) => sigIsHost(t) || t === "decimal" || t === "f64" || t === "uuid");
+      argTypes.some(
+        (t) => sigIsHost(t) || t === "decimal" || t === "f64" || t === "uuid" || t === "bytea",
+      );
   }
 
   // Whether the executor may prefetch this function's results in a batch ahead of the row-at-a-time
@@ -425,8 +428,9 @@ export function coerceSigArg(t: HostSig, v: Value): Value {
   }
   if (t === "decimal" && v.kind === "int") return decimalValue(Decimal.fromBigInt(v.int));
   if (t === "f64" && v.kind === "f32") return float64Value(v.value);
-  // A uuid argument reaches the kernel in the API's uuid form (host-types.md §2.2).
+  // A uuid or bytea argument reaches the kernel in the API's form (host-types.md §2.2).
   if (t === "uuid" && v.kind === "host") return { kind: "uuid", bytes: v.body! };
+  if (t === "bytea" && v.kind === "host") return { kind: "bytea", bytes: v.body! };
   return v;
 }
 
@@ -715,6 +719,8 @@ export function bindTypeHosts(reg: HostFunctions | null, t: Type): void {
 export function checkHostResult(result: HostSig, out: Value): Value {
   if (out.kind === "host") {
     if (out.entry === result) return out;
+    // A lane kernel's bytea row is built as the preloaded bytea type's value already.
+    if (result === "bytea" && out.entry === BYTEA_HOST) return out;
     if (!sigIsHost(result) || out.type !== result.name) throw resultTypeError(result);
     // Bind it to the declared type, checking what its class can hold (host-types.md §2.1).
     checkHostForm(out, result);
@@ -727,6 +733,7 @@ export function checkHostResult(result: HostSig, out: Value): Value {
   if (!valueMatchesResult(out, result)) throw resultTypeError(result);
   // The API's uuid form enters the engine as the preloaded uuid type's value (host-types.md §2.2).
   if (out.kind === "uuid") return uuidHostValue(out.bytes);
+  if (out.kind === "bytea") return byteaValue(out.bytes);
   return out;
 }
 

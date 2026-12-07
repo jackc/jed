@@ -212,7 +212,10 @@ func hashJoinKeyableType(ty dataType) bool {
 		return false
 	}
 	if ty.Array != nil {
-		return ty.Array.isScalar() && hashJoinKeyableScalar(ty.Array.Scalar)
+		// A bytea element keeps the hash join it had as a scalar element before bytea was a
+		// preloaded type (layout-classes.md §13.7 item 7); an array of another host type (uuid[]
+		// included) stays on the nested loop.
+		return ty.Array.IsBytea() || ty.Array.isScalar() && hashJoinKeyableScalar(ty.Array.Scalar)
 	}
 	if ty.Range != nil {
 		return ty.Range.isScalar() && hashJoinKeyableScalar(ty.Range.Scalar)

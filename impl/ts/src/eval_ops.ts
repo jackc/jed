@@ -45,6 +45,7 @@ import {
 } from "./executor.ts";
 import { classifyComparable } from "./kernels.ts";
 import { hostLiteralConst } from "./host_resolve.ts";
+import { BYTEA_HOST } from "./host_type.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { typeCanonicalName } from "./types.ts";
 import { MAX_TIMESTAMP_PRECISION } from "./timestamp.ts";
@@ -984,8 +985,6 @@ export function scalarForParamHint(rt: ResolvedType): ScalarType | null {
       return "bpchar";
     case "decimal":
       return "decimal";
-    case "bytea":
-      return "bytea";
     // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
     case "host":
       return rt.t.scalar;
@@ -1405,9 +1404,11 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
     case "jsonpath":
     // An enum assigns only to a column of its own type (handled at the enum-target site).
     case "enum":
-    // A host value assigns only through a registered assignment cast (host-types.md §5.2).
-    case "host":
       return false;
+    // A host value assigns only through a registered assignment cast (host-types.md §5.2); bytea (the
+    // preloaded type) assigns to a bytea column.
+    case "host":
+      return t.t === BYTEA_HOST && isBytea(colTy);
     case "int":
       return isInteger(colTy) || isDecimal(colTy);
     case "decimal":
@@ -1423,8 +1424,6 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
       // stringLiteralAdaptsTo for an INSERT ... SELECT projection. text and bpchar assign to each
       // other (the implicit casts, bpchar.md §6).
       return isTextLike(colTy);
-    case "bytea":
-      return isBytea(colTy);
     case "timestamp":
       return isTimestamp(colTy);
     case "timestamptz":

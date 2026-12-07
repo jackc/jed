@@ -2300,7 +2300,8 @@ pub(crate) fn record_compress_units(
 fn value_payload(ty: &ColType, v: &Value) -> Vec<u8> {
     match (ty, v) {
         (ColType::Scalar(_), Value::Text(s) | Value::Bpchar(s)) => s.as_bytes().to_vec(),
-        (ColType::Scalar(_), Value::Bytea(b)) => b.clone(),
+        // bytea (the preloaded type, and the catalog tree's internal carrier column).
+        (ColType::Host(_) | ColType::Scalar(_), Value::Bytea(b)) => b.clone(),
         (ColType::Host(_), Value::Host(h)) => h.body().to_vec(),
         // json's payload is the verbatim UTF-8 (no length prefix — the chain tracks its own length,
         // exactly like text); jsonb's payload is the tagged-node tree body (spec/design/json.md §4/§2).
@@ -2333,7 +2334,7 @@ fn payload_bytes<'v>(ty: &ColType, v: &'v Value) -> Cow<'v, [u8]> {
         (ColType::Scalar(_), Value::Text(s) | Value::Bpchar(s) | Value::Json(s)) => {
             Cow::Borrowed(s.as_bytes())
         }
-        (ColType::Scalar(_), Value::Bytea(b)) => Cow::Borrowed(b),
+        (ColType::Host(_) | ColType::Scalar(_), Value::Bytea(b)) => Cow::Borrowed(b),
         (ColType::Host(_), Value::Host(h)) => Cow::Borrowed(h.body()),
         _ => Cow::Owned(value_payload(ty, v)),
     }
@@ -2352,8 +2353,9 @@ fn value_from_payload(ty: &ColType, payload: Vec<u8>) -> Result<Value> {
             let str = String::from_utf8(payload).map_err(|_| corrupt("non-UTF-8 text value"))?;
             Ok(Value::Bpchar(str))
         }
+        // The catalog tree's internal bytea carrier column.
         ColType::Scalar(s) if s.is_bytea() => Ok(Value::Bytea(payload)),
-        // A host value's body is a bytea's (host-types.md §8).
+        // A host value's body is a bytea's (host-types.md §8); bytea's own is held inline.
         ColType::Host(e) => Ok(crate::host_type::host_value_of(e, payload)),
         ColType::Scalar(s) if s.is_json() => {
             let str = String::from_utf8(payload).map_err(|_| corrupt("non-UTF-8 json value"))?;
@@ -10145,6 +10147,10 @@ fn read_host_inline(
         // The preloaded uuid, the most-read host value: its 16 bytes held inline (host-types.md
         // §2.2), as the uuid family's scalar reads them.
         return read_inline_scalar(ScalarType::Uuid, buf, pos, mode);
+    }
+    if e.is_bytea() {
+        // The preloaded bytea: its length-prefixed body held inline (layout-classes.md §13.7).
+        return read_inline_scalar(ScalarType::Bytea, buf, pos, mode);
     }
     if e.is_int() {
         return match read_inline_scalar(e.carrier(), buf, pos, mode)? {

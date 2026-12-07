@@ -44,6 +44,7 @@ import {
   sigEqual,
   sigIsHost,
   UUID_HOST,
+  BYTEA_HOST,
 } from "./host_type.ts";
 import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
 import { isAdaptableOperand, resolveParamNode } from "./kernels.ts";
@@ -285,10 +286,13 @@ export function resolveBinaryWithHosts(
   for (const e of [lhs, rhs]) {
     if (isAdaptableOperand(e)) continue;
     // A probe of the operand's type: whichever path resolves the operator resolves the operand
-    // again, so what the probe collected is dropped.
+    // again, so what the probe collected is dropped. Only a host-registered type is a host operand:
+    // a preloaded one (bytea, uuid) is a built-in type and resolves built-in first
+    // (extensibility.md §4.2.2, host-types.md §2.2).
     const m = aggMark(ag);
     try {
-      if (resolve(scope, e, null, ag, params).type.kind === "host") hostOperand = true;
+      const t = resolve(scope, e, null, ag, params).type;
+      if (t.kind === "host" && !t.t.preloaded()) hostOperand = true;
     } finally {
       aggRewind(ag, m);
     }
@@ -419,7 +423,7 @@ function resolveCastToHost(
   if (ity.kind === "text" || ity.kind === "bpchar") {
     return { node: { kind: "compositeCast", to: hostColType(h), operand: r.node }, type: target };
   }
-  if (ity.kind === "bytea" && h === UUID_HOST) {
+  if (ity.kind === "host" && ity.t === BYTEA_HOST && h === UUID_HOST) {
     // bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
     // types.md §14): the 16 raw bytes, 22P02 on another length.
     return {
@@ -452,7 +456,9 @@ export function resolveHostCast(
   const reg = hostRegistryOf(scope);
   const inner = e.inner;
   const h = hostTypeNamed(reg, e.typeName);
-  if (h !== null) {
+  // A bytea target keeps its intrinsic casts (the text ⇄ bytea I/O casts and uuid → bytea,
+  // layout-classes.md §13.7): the built-in cast resolution takes it.
+  if (h !== null && h !== BYTEA_HOST) {
     if (e.typeMod === null) return resolveCastToHost(scope, reg, h, inner, ag, params);
     if (h.preloaded() || !h.hasTypmod()) {
       throw engineError(
@@ -750,12 +756,8 @@ export function resolveHostArrayCast(
   // bytea ⇄ uuid, jed's intrinsic casts bound to the preloaded type (host-types.md §2.2): the
   // scalar element cast.
   if (
-    (from.kind === "bytea" && elemHost === UUID_HOST) ||
-    (from.kind === "host" &&
-      from.t === UUID_HOST &&
-      elemHost === null &&
-      elemCol.kind === "scalar" &&
-      elemCol.scalar === "bytea")
+    (from.kind === "host" && from.t === BYTEA_HOST && elemHost === UUID_HOST) ||
+    (from.kind === "host" && from.t === UUID_HOST && elemHost === BYTEA_HOST)
   ) {
     return node;
   }

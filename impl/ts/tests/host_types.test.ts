@@ -229,6 +229,123 @@ test("host type registration errors", () => {
   }
 });
 
+// bytea is the preloaded type of class varbytes (layout-classes.md §13.7): its name is a built-in
+// name, a value is never a host value at the API (the API's bytea form, an empty host-type name), a
+// host function over it resolves (a bare literal read by byteain), a host varbytes type stays an
+// island beside it, and it is available in an attached database. Mirrors Go's
+// TestByteaIsAPreloadedType.
+test("bytea is a preloaded type", () => {
+  const b: EnvironmentBuilder = Environment.builder();
+  assert.equal(
+    stateOf(() => b.registerType({ ...blobType(0), name: "bytea", componentId: "test/bytea" })),
+    "42710",
+    "registerType(bytea)",
+  );
+  b.registerType(blobType(0));
+  b.registerFunction({
+    name: "bytea_echo",
+    argTypes: ["bytea"],
+    result: "bytea",
+    kernel: (a) => {
+      // The kernel sees the API's bytea form.
+      if (a[0]!.kind !== "bytea") throw new Error("a bytea argument");
+      return a[0]!;
+    },
+  });
+  b.registerFunction({
+    name: "bytea_uuid",
+    argTypes: ["bytea"],
+    result: "uuid",
+    kernel: () => ({ kind: "uuid", bytes: new Uint8Array(16) }),
+  });
+  // A host operator over a preloaded type registers and resolves where no built-in one does.
+  for (const ty of ["bytea", "uuid"]) {
+    b.registerFunction({
+      name: `${ty}_op`,
+      argTypes: [ty, ty],
+      result: "bool",
+      kernel: () => boolValue(true),
+    });
+    assert.equal(
+      stateOf(() => b.registerOperator({ symbol: "+", function: `${ty}_op`, left: ty, right: ty })),
+      "",
+      `registerOperator(+, ${ty}, ${ty})`,
+    );
+  }
+  // One a built-in operator already accepts is 42723 (extensibility.md §4.2.2): bytea || bytea.
+  assert.equal(
+    stateOf(() =>
+      b.registerOperator({ symbol: "||", function: "bytea_op", left: "bytea", right: "bytea" }),
+    ),
+    "42723",
+    "registerOperator(||, bytea, bytea)",
+  );
+  // A cast between bytea and uuid is between two built-in types.
+  assert.equal(
+    stateOf(() =>
+      b.registerCast({
+        source: "bytea",
+        target: "uuid",
+        function: "bytea_uuid",
+        context: "explicit",
+      }),
+    ),
+    "0A000",
+    "registerCast(bytea, uuid)",
+  );
+  const db = createMemoryDatabase({ environment: b.build() });
+  try {
+    db.execute("CREATE TABLE t (id i32 PRIMARY KEY, b bytea, x blob)");
+    db.execute("INSERT INTO t VALUES (1, '\\x00ff', 'a')");
+    const one = (sql: string): Value => [...db.query(sql)][0]![0]!;
+    const echo = one("SELECT bytea_echo('\\x0102')");
+    assert.deepStrictEqual(echo, { kind: "bytea", bytes: new Uint8Array([1, 2]) });
+    assert.equal(render(echo), "\\x0102");
+    assert.deepStrictEqual(one("SELECT bytea_echo(b) FROM t"), {
+      kind: "bytea",
+      bytes: new Uint8Array([0, 255]),
+    });
+    assert.deepStrictEqual(one("SELECT b FROM t"), {
+      kind: "bytea",
+      bytes: new Uint8Array([0, 255]),
+    });
+    // A bytea parameter in the API's form binds as the preloaded type's value.
+    assert.equal(
+      run(db, "SELECT $1::bytea = b FROM t", [{ kind: "bytea", bytes: new Uint8Array([0, 255]) }]),
+      "true",
+    );
+    assert.equal(run(db, "SELECT b + b FROM t"), "true");
+    assert.equal(run(db, "SELECT b < '\\x01'::bytea FROM t"), "true");
+    assert.match(run(db, "SELECT b = x FROM t"), /^ERROR 42804:/);
+    assert.match(run(db, "SELECT x = b FROM t"), /^ERROR 42804:/);
+    // DDL over the name answers as over any built-in type name (here i32).
+    for (const ddl of [
+      "DROP TYPE %s",
+      "ALTER TYPE %s ADD VALUE 'x'",
+      "ALTER TYPE %s RENAME TO z",
+    ]) {
+      assert.equal(
+        stateOf(() => db.execute(ddl.replace("%s", "bytea"))),
+        stateOf(() => db.execute(ddl.replace("%s", "i32"))),
+        ddl,
+      );
+    }
+    // Always available: an attached database's table may hold bytea (unlike a host type).
+    db.attach("aux", attachMemory(), false);
+    assert.equal(
+      stateOf(() => db.execute("CREATE TABLE aux.t (id i32 PRIMARY KEY, b bytea)")),
+      "",
+    );
+    assert.equal(
+      stateOf(() => db.execute("INSERT INTO aux.t VALUES (1, '\\xab')")),
+      "",
+    );
+    assert.equal(run(db, "SELECT b FROM aux.t"), "\\xab");
+  } finally {
+    db.close();
+  }
+});
+
 // A file reopened with a different version of a host type is XX002 for the column, naming both
 // identities (host-types.md §9).
 test("host type version mismatch", () => {

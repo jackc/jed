@@ -15,6 +15,7 @@ import { EngineError, engineError } from "./errors.ts";
 import { LAYOUT_CLASSES, type LayoutClass, SCALAR_LAYOUTS } from "./layout_gen.ts";
 import { ALL_SCALAR_TYPES, type ScalarType, scalarTypeFromName } from "./types.ts";
 import { parseUuid, renderUuid } from "./uuid.ts";
+import { decodeByteaLiteral, renderByteaHex } from "./bytea.ts";
 import type { Value } from "./value.ts";
 import type { ResolvedType } from "./executor.ts";
 
@@ -496,15 +497,66 @@ export const UUID_HOST: HostTypeEntry = new HostTypeEntry(
 // UUID_RT is uuid's resolved type: the preloaded host type.
 export const UUID_RT: ResolvedType = { kind: "host", t: UUID_HOST };
 
+// BYTEA_LAYOUT_ROW is bytea's scalars.toml row, whose category and preferred flag the preloaded type
+// takes (host-types.md §2.4).
+const BYTEA_LAYOUT_ROW = SCALAR_LAYOUTS.find((r) => r.id === "bytea")!;
+
+// BYTEA_HOST is the preloaded `bytea` (layout-classes.md §13.7, host-types.md §2.2): class varbytes
+// from its scalars.toml row, byteain and byteaout (types.md §13) as its input and output (its input
+// raises its own 22P02 texts). It is entered after uuid and, like it, is never in a registry.
+export const BYTEA_HOST: HostTypeEntry = new HostTypeEntry(
+  "bytea",
+  "jed",
+  0,
+  decodeByteaLiteral,
+  renderByteaHex,
+  null,
+  "",
+  { classCode: HOST_CLASS_CODE.get("varbytes")!, width: 0, gist: false, kind: 0 },
+  null,
+  null,
+  { typeCode: 7, family: "bytea", scalar: "bytea" },
+  null,
+  BYTEA_LAYOUT_ROW.category,
+  BYTEA_LAYOUT_ROW.preferred,
+);
+
+// BYTEA_RT is bytea's resolved type: the preloaded host type.
+export const BYTEA_RT: ResolvedType = { kind: "host", t: BYTEA_HOST };
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (UUID_HOST for
-// "uuid"), or null.
+// "uuid", BYTEA_HOST for "bytea"), or null.
 export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
-  return s === "uuid" ? UUID_HOST : null;
+  return s === "uuid" ? UUID_HOST : s === "bytea" ? BYTEA_HOST : null;
 }
 
-// preloadedNamed is the preloaded type named name (its canonical name; uuid has no alias), or null.
+// preloadedNamed is the preloaded type named name (its canonical name; neither has an alias), or
+// null.
 export function preloadedNamed(name: string): HostTypeEntry | null {
-  return name === "uuid" ? UUID_HOST : null;
+  return name === "uuid" ? UUID_HOST : name === "bytea" ? BYTEA_HOST : null;
+}
+
+// byteaHostValue is a value of the preloaded bytea type over body (taken, not copied): the engine's
+// bytea value. The API's bytea form ({kind: "bytea"}) is mapped to and from it at the boundary
+// (layout-classes.md §13.7 item 6).
+export function byteaHostValue(body: Uint8Array): HostValue {
+  return { kind: "host", type: "bytea", body, entry: BYTEA_HOST };
+}
+
+// isByteaValue reports a value of the preloaded bytea type.
+export function isByteaValue(v: Value): v is HostValue & { body: Uint8Array } {
+  return v.kind === "host" && v.entry === BYTEA_HOST;
+}
+
+// rtIsBytea reports the resolved bytea type: the preloaded host type (layout-classes.md §13.7).
+export function rtIsBytea(t: ResolvedType): boolean {
+  return t.kind === "host" && t.t === BYTEA_HOST;
+}
+
+// isPreloadedValue reports a value of a preloaded type (uuid, bytea): never a host value at the API,
+// and never a type with a custom key.
+export function isPreloadedValue(v: Value): v is HostValue & { body: Uint8Array } {
+  return v.kind === "host" && (v.entry === BYTEA_HOST || v.entry === UUID_HOST);
 }
 
 // uuidHostValue is a value of the preloaded uuid type from its 16 raw bytes (taken, not copied).
@@ -756,14 +808,13 @@ export function hostKeyBytes(v: HostValue): Uint8Array | null {
 }
 
 // hostCarrier is a host value as the built-in value of its class (host-types.md §8): an integer
-// class's as an int value, a varbytes class's as a bytea. A bytes(n) value is its own carrier: no
-// built-in scalar value has that class (uuid is itself a preloaded host type, §2.2), so every codec
-// reads a host value of bytes(n) as its n raw bytes. The storage layer encodes by the column's
-// carrier scalar (hostColType).
+// class's as an int value. A bytes(n) or varbytes value is its own carrier: no built-in scalar value
+// has those classes (uuid and bytea are themselves preloaded host types, §2.2), so every codec reads a
+// host value of bytes(n) as its n raw bytes and one of varbytes as a bytea body. The storage layer
+// encodes by the column's carrier scalar (hostColType).
 export function hostCarrier(v: HostValue): Value {
   if (v.body === undefined) return { kind: "int", int: v.int };
-  if (v.entry !== undefined && v.entry.cls === "bytes") return v;
-  return { kind: "bytea", bytes: v.body };
+  return v;
 }
 
 // renderedHostValue rebuilds a host value received from another thread (the async transport): its

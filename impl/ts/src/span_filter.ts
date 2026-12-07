@@ -31,6 +31,7 @@ import { colAt, colAtNow, type PNode, type Span, storedIndex, storedLeaf } from 
 import type { Row } from "./storage.ts";
 import { classBodyWidth, classInteger, isClass, usesClassEquality } from "./layout.ts";
 import { inRange, isBytea, isInteger, isText } from "./types.ts";
+import { isByteaValue } from "./host_type.ts";
 import { isTrue, nullValue, type Value } from "./value.ts";
 import { Decimal, safeDigitCount } from "./decimal.ts";
 
@@ -591,7 +592,6 @@ function constantOperand(e: RExpr, env: EvalEnv): { value: Value; charge: bigint
   const literal = (x: RExpr): boolean =>
     x.kind === "constText" ||
     x.kind === "constBpchar" ||
-    x.kind === "constBytea" ||
     x.kind === "constHost" ||
     x.kind === "constInt" ||
     x.kind === "constNull" ||
@@ -698,8 +698,8 @@ function compileSpanAtom(
       const col = (lc ?? rc)!;
       const t = colTypes[col]!;
       if (t.kind !== "scalar") return null;
-      // A varbytes type using its class's equality — byte identity (layout-classes.md §3): text and
-      // bytea (not bpchar, whose equality is custom; not json, which has none). Only such a column
+      // A varbytes type using its class's equality — byte identity (layout-classes.md §3): text (not
+      // bpchar, whose equality is custom; not json, which has none). Only such a column
       // or a varbytes host column has a byte-identity atom; any other returns before the constant
       // is evaluated or an atom built (this compiles per execution).
       const bytesEq =
@@ -724,19 +724,6 @@ function compileSpanAtom(
           base,
         };
       }
-      if (bytesEq && k.value.kind === "bytea") {
-        const bytes = k.value.bytes;
-        return {
-          expr: e,
-          col,
-          kind: "bytesEq",
-          negated,
-          text: false,
-          k: bytes,
-          kWidth: bytes.length,
-          base,
-        };
-      }
       if (
         t.host !== undefined &&
         t.host.cls === "varbytes" &&
@@ -745,7 +732,8 @@ function compileSpanAtom(
         k.value.body !== undefined &&
         k.value.type === t.host.name
       ) {
-        // A varbytes host body is stored as a bytea's and its equality is byte identity
+        // A varbytes host body (bytea's among them, the preloaded type) is stored as a bytea's and
+        // its equality is byte identity
         // (packed-leaf.md Track A4): the atom compares the body with the constant's body.
         const bytes = k.value.body;
         return {
@@ -796,7 +784,7 @@ function compileSpanAtom(
         }
         let fits: boolean;
         if (isText(es) && v.kind === "text") fits = UTF8.encode(v.text).length <= 0xffff;
-        else if (isBytea(es) && v.kind === "bytea") fits = v.bytes.length <= 0xffff;
+        else if (isBytea(es) && isByteaValue(v)) fits = v.body.length <= 0xffff;
         else if (isInteger(es) && v.kind === "int") fits = inRange(es, v.int);
         // A temporal element of the column's own type: every value of it has a body.
         else if (!isInteger(es) && t.elem.host === undefined && v.kind === es) fits = true;

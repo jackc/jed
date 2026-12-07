@@ -116,14 +116,14 @@ export function datumToJson(v: Value, ty: ResolvedType, zone: ZoneRef, out: stri
     // Every other type is the JSON string of its text output (a range's timestamptz bounds in the
     // session zone).
     case "interval":
-    case "bytea":
     case "range":
     case "jsonpath":
       writeJsonString(renderIn(v, zone), out);
       return;
     case "uuid":
-      // The API's uuid form never enters the engine (host-types.md §2.2).
-      throw new Error("BUG: an API uuid value reached the engine");
+    case "bytea":
+      // The API's uuid and bytea forms never enter the engine (host-types.md §2.2).
+      throw new Error("BUG: an API uuid/bytea value reached the engine");
     case "unfetched":
       throw new Error("BUG: unfetched large value escaped the storage layer");
   }
@@ -226,13 +226,13 @@ export function datumToJsonb(v: Value, ty: ResolvedType, zone: ZoneRef): JsonNod
       }
       return { kind: "string", value: renderFloatPg(v.value, v.kind === "f32") };
     case "interval":
-    case "bytea":
     case "range":
     case "jsonpath":
       return { kind: "string", value: renderIn(v, zone) };
     case "uuid":
-      // The API's uuid form never enters the engine (host-types.md §2.2).
-      throw new Error("BUG: an API uuid value reached the engine");
+    case "bytea":
+      // The API's uuid and bytea forms never enter the engine (host-types.md §2.2).
+      throw new Error("BUG: an API uuid/bytea value reached the engine");
     case "unfetched":
       throw new Error("BUG: unfetched large value escaped the storage layer");
   }
@@ -297,15 +297,15 @@ export function jsonKeyText(v: Value, zone: ZoneRef): string {
     case "f64":
       return renderFloatPg(v.value, v.kind === "f32");
     case "interval":
-    case "bytea":
     case "range":
     case "jsonpath":
       return renderIn(v, zone);
     case "null":
       throw new Error("jsonKeyText: the caller rejects a NULL key");
     case "uuid":
-      // The API's uuid form never enters the engine (host-types.md §2.2).
-      throw new Error("BUG: an API uuid value reached the engine");
+    case "bytea":
+      // The API's uuid and bytea forms never enter the engine (host-types.md §2.2).
+      throw new Error("BUG: an API uuid/bytea value reached the engine");
     case "unfetched":
       throw new Error("BUG: unfetched large value escaped the storage layer");
   }

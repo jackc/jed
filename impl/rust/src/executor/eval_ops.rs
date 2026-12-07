@@ -1038,9 +1038,8 @@ pub(crate) fn scalar_for_param_hint(rt: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Text => Some(ScalarType::Text),
         ResolvedType::Bpchar => Some(ScalarType::Bpchar),
         ResolvedType::Decimal => Some(ScalarType::Decimal),
-        ResolvedType::Bytea => Some(ScalarType::Bytea),
         // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
-        ResolvedType::Host(h) if h.is_uuid() => Some(ScalarType::Uuid),
+        ResolvedType::Host(h) if h.preloaded() => h.family_scalar(),
         ResolvedType::Timestamp => Some(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
         ResolvedType::Date => Some(ScalarType::Date),
@@ -1334,7 +1333,6 @@ pub(crate) fn require_bool(ty: &ResolvedType, msg: &str) -> Result<()> {
         | ResolvedType::Text
         | ResolvedType::Bpchar
         | ResolvedType::Decimal
-        | ResolvedType::Bytea
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
@@ -2067,7 +2065,7 @@ fn resolve_container_assign_with(
     // adaptation `col = ARRAY[…]` uses — without it, bare int literals would type as i64 and miss a
     // narrower i32[]/i16[] column). A range gets no scalar hint (its bare-literal form was handled
     // above; other forms self-describe their element).
-    let hint = col_ty.array_element().and_then(|t| t.as_scalar());
+    let hint = col_ty.array_element().and_then(|t| t.builtin_scalar());
     let (mut node, ty) = resolve(scope, e, hint, agg, params)?;
     if matches!(ty, ResolvedType::Null) {
         return Ok(node); // a NULL-typed expression (e.g. a CASE that may be NULL)
@@ -2166,11 +2164,12 @@ pub(crate) fn coerce_string_literal(
     let typmod = tm.decimal;
     let varchar_len = tm.varchar_len;
     Ok(match target {
+        // The preloaded types the bytea and uuid families name: their input (host-types.md §2.2,
+        // layout-classes.md §13.7).
         ScalarType::Bytea => (
-            RExpr::ConstBytea(decode_bytea_literal(s)?),
-            ResolvedType::Bytea,
+            RExpr::ConstHost(Value::Bytea(crate::host_type::byteain(s)?)),
+            ResolvedType::bytea(),
         ),
-        // The preloaded type the uuid family names: its input (host-types.md §2.2).
         ScalarType::Uuid => (
             RExpr::ConstHost(Value::Uuid(crate::host_type::uuid_in(s)?)),
             ResolvedType::uuid(),

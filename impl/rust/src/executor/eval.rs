@@ -137,7 +137,6 @@ impl RExpr {
             RExpr::ConstDecimal(d) => Ok(Value::Decimal(d.clone())),
             RExpr::ConstFloat32(f) => Ok(Value::Float32(*f)),
             RExpr::ConstFloat64(f) => Ok(Value::Float64(*f)),
-            RExpr::ConstBytea(b) => Ok(Value::Bytea(b.clone())),
             RExpr::ConstEnum(e) => Ok(Value::Enum(std::sync::Arc::clone(e))),
             RExpr::ConstHost(v) => Ok(v.clone()),
             // The enum support functions (spec/design/enum.md §6): one `operator_eval`, over the
@@ -486,6 +485,9 @@ impl RExpr {
                         let scalar = match to_elem.as_ref().unwrap() {
                             ColType::Scalar(s) => s,
                             ColType::Host(h) if h.is_uuid() => &ScalarType::Uuid,
+                            // A bytea target element is the bytea family's scalar: the scalar
+                            // element casts (layout-classes.md §13.7).
+                            ColType::Host(h) if h.is_bytea() => &ScalarType::Bytea,
                             _ => unreachable!(
                                 "an array→array element cast has a scalar target element"
                             ),

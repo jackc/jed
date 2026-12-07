@@ -699,13 +699,12 @@ pub(crate) enum BoundSrc {
     Date(i32),
     Time(i64),
     Text(String),
-    Bytea(Vec<u8>),
     Decimal(Decimal),
     Float32(f32),
     Float64(f64),
     Interval(Interval),
-    /// A host constant (`Value::Host`, or the preloaded uuid's inline `Value::Uuid` — host-types.md
-    /// §2.2): its key is its class's key (host-types.md §8). The estimator orders two of one type by
+    /// A host constant (`Value::Host`, or the preloaded uuid's and bytea's inline `Value::Uuid` /
+    /// `Value::Bytea` — host-types.md §2.2): its key is its class's key (host-types.md §8). The estimator orders two of one type by
     /// their class (layout-classes.md §13.1) and the statistics probe the host value.
     Host(Value),
     Null,

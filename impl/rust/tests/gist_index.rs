@@ -565,6 +565,14 @@ fn exclude_type_errors() {
         ),
         "0A000"
     );
+    // ... and over bytea, preloaded or not (layout-classes.md §13.7).
+    assert_eq!(
+        err_code(
+            &mut db,
+            "CREATE TABLE b2 (id i32 PRIMARY KEY, y bytea, EXCLUDE USING gist (y WITH =))"
+        ),
+        "0A000"
+    );
     // `=` over a no-opclass type (json) → 42704.
     assert_eq!(
         err_code(

@@ -22,8 +22,13 @@ import { type ZoneRef, renderTimestamptzIn } from "./timezone.ts";
 import { type JsonNode, jsonNodeCmp, jsonbOut } from "./json.ts";
 import { type EnumLabel, compareSortKeys } from "./enum_type.ts";
 import type { HostTypeEntry } from "./host_type.ts";
-import { hostCmp, hostOutput, UUID_HOST, uuidHostValue } from "./host_type.ts";
+import { BYTEA_HOST, hostCmp, hostOutput, UUID_HOST, uuidHostValue } from "./host_type.ts";
 import { parseUuid, renderUuid } from "./uuid.ts";
+import { decodeHexPairs, filledPrefix, hexVal, parseByteaHex, renderByteaHex } from "./bytea.ts";
+
+// bytea's hex input and output live in bytea.ts (the preloaded bytea type's input and output,
+// layout-classes.md §13.7); re-exported for the existing importers.
+export { decodeHexPairs, filledPrefix, parseByteaHex, renderByteaHex };
 
 // uuid_in / uuid_out live in uuid.ts (the preloaded uuid type's input and output, host-types.md
 // §2.2); re-exported for the API and the existing importers.
@@ -339,16 +344,24 @@ export function floatTotalCmp(a: number, b: number): number {
   return ca < cb ? -1 : ca > cb ? 1 : 0;
 }
 
-// byteaValue builds a non-null bytea value from raw bytes.
+// byteaValue builds a non-null bytea value from raw bytes (taken, not copied): the engine holds a
+// bytea as a value of the preloaded bytea type (layout-classes.md §13.7, host_type.ts
+// byteaHostValue). The API's bytea form ({kind: "bytea"}) is byteaApiValue's.
 export function byteaValue(b: Uint8Array): Value {
+  return { kind: "host", type: "bytea", body: b, entry: BYTEA_HOST };
+}
+
+// byteaApiValue builds the API's bytea value from raw bytes. It exists only at the API: a parameter
+// enters the engine as the preloaded type's value, and a result leaves as this form.
+export function byteaApiValue(b: Uint8Array): Value {
   return { kind: "bytea", bytes: b };
 }
 
 // Values may share storage inside the engine. At a host boundary copy their mutable payloads so
 // changing a bind argument or returned row cannot alter committed data or a retained query plan.
-// copyHostValue is the result direction (engine → API): a value of the preloaded uuid type leaves as
-// the API's uuid form (host-types.md §2.2). copyParamValue is the parameter direction (API →
-// engine): an API uuid enters as the preloaded type's value.
+// copyHostValue is the result direction (engine → API): a value of the preloaded uuid or bytea type
+// leaves as the API's uuid or bytea form (host-types.md §2.2). copyParamValue is the parameter
+// direction (API → engine): an API uuid or bytea enters as the preloaded type's value.
 export function copyHostValue(v: Value): Value {
   return copyBoundaryValue(v, true);
 }
@@ -358,9 +371,15 @@ export function copyParamValue(v: Value): Value {
 }
 
 function copyBoundaryValue(v: Value, toApi: boolean): Value {
+  // A bytea result leaves as the API's form (host-types.md §2.2): the hot case, tested first.
+  if (toApi && v.kind === "host" && v.entry === BYTEA_HOST) {
+    return { kind: "bytea", bytes: new Uint8Array(v.body!) };
+  }
   switch (v.kind) {
     case "bytea":
-      return { ...v, bytes: new Uint8Array(v.bytes) };
+      return toApi
+        ? { kind: "bytea", bytes: new Uint8Array(v.bytes) }
+        : byteaValue(new Uint8Array(v.bytes));
     case "uuid":
       return toApi
         ? { ...v, bytes: new Uint8Array(v.bytes) }
@@ -390,8 +409,8 @@ function copyBoundaryValue(v: Value, toApi: boolean): Value {
       // An enum label entry is immutable and shared; the value object is copied.
       return { ...v };
     case "host":
-      // A uuid leaves as the API's uuid form; any other host value keeps its (shared) type entry
-      // and copies its body.
+      // A uuid leaves as the API's form (a bytea did above); any other host value keeps its (shared)
+      // type entry and copies its body.
       if (toApi && v.entry === UUID_HOST) return { kind: "uuid", bytes: v.body!.slice() };
       return v.body === undefined ? { ...v } : { ...v, body: v.body.slice() };
     case "unfetched":
@@ -539,36 +558,7 @@ export function compareBytea(a: Uint8Array, b: Uint8Array): number {
   return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
 }
 
-const HEX_DIGITS = "0123456789abcdef";
-
-// renderByteaHex renders raw bytes as PostgreSQL's hex output form: a `\x` prefix followed
-// by the LOWERCASE hex of each byte. The empty value renders as the bare prefix `\x`. The
-// spelling must be byte-identical across cores (CLAUDE.md §8).
-export function renderByteaHex(bytes: Uint8Array): string {
-  let s = "\\x";
-  for (let i = 0; i < bytes.length; i++) {
-    const byte = bytes[i]!;
-    s += HEX_DIGITS[byte >> 4]! + HEX_DIGITS[byte & 0xf]!;
-  }
-  return s;
-}
-
-// parseByteaHex decodes a bytea literal from its hex input form (spec/design/types.md §13):
-// a `\x` prefix followed by hexadecimal digit pairs (case-insensitive), each pair one byte, with
-// whitespace allowed between pairs (decodeHexPairs, over the string's UTF-8 bytes); `\x` alone is
-// the empty byte string. The inverse of renderByteaHex, so a value round-trips. Returns the bytes
-// on success, or { error } carrying PostgreSQL's message (the caller raises it as a 22P02).
-// decodeByteaLiteral routes here only a string that begins with `\x`; any other string is the
-// traditional escape input form, decoded by decode(s, 'escape')'s kernel instead.
-export function parseByteaHex(s: string): { bytes: Uint8Array } | { error: string } {
-  if (s.length < 2 || s[0] !== "\\" || s[1] !== "x") {
-    return { error: "bytea hex input must begin with \\x" };
-  }
-  return decodeHexPairs(HEX_INPUT_ENCODER.encode(s.slice(2)));
-}
-
 const HEX_INPUT_ENCODER = new TextEncoder();
-const HEX_ERROR_DECODER = new TextDecoder();
 
 // Successful hex input is ASCII, so it can be scanned directly without an intermediate UTF-8
 // buffer. Malformed input uses the byte decoder below: this keeps its first-error ordering and
@@ -591,62 +581,6 @@ export function decodeHexString(s: string): { bytes: Uint8Array } | { error: str
     out[j++] = (hi << 4) | lo;
   }
   return { bytes: filledPrefix(out, j) };
-}
-
-// decodeHexPairs is PostgreSQL's hex_decode_safe (encode.c), shared by bytea hex input and
-// decode(s, 'hex'): hexadecimal digit pairs (case-insensitive), each pair one byte. A space, tab,
-// newline, or carriage return is skipped *between* pairs only — inside a pair it is an invalid
-// digit. The scan is left to right, so the first failure wins: a non-hex byte is `invalid
-// hexadecimal digit: "<c>"` (the whole UTF-8 character starting there, as pg_mblen_range takes it),
-// and a final lone digit is `invalid hexadecimal data: odd number of digits`. Returns the bytes, or
-// { error } carrying PostgreSQL's message; each caller picks the SQLSTATE.
-export function decodeHexPairs(bytes: Uint8Array): { bytes: Uint8Array } | { error: string } {
-  const out = new Uint8Array(bytes.length >> 1);
-  let j = 0;
-  let i = 0;
-  while (i < bytes.length) {
-    const c = bytes[i]!;
-    if (c === 32 || c === 10 || c === 9 || c === 13) {
-      i++; // ' ' '\n' '\t' '\r'
-      continue;
-    }
-    const hi = hexVal(c);
-    if (hi < 0) return { error: invalidHexDigit(bytes, i) };
-    i++;
-    if (i >= bytes.length) return { error: "invalid hexadecimal data: odd number of digits" };
-    const lo = hexVal(bytes[i]!);
-    if (lo < 0) return { error: invalidHexDigit(bytes, i) };
-    i++;
-    out[j++] = (hi << 4) | lo;
-  }
-  return { bytes: filledPrefix(out, j) };
-}
-
-// filledPrefix is the first n bytes a decoder wrote into out, sized for its longest possible output:
-// out itself when it is full, else a copy, so the result never holds the unused tail.
-export function filledPrefix(out: Uint8Array, n: number): Uint8Array {
-  return n === out.length ? out : out.slice(0, n);
-}
-
-// invalidHexDigit is PostgreSQL's `invalid hexadecimal digit: "<c>"` message for the character
-// starting at bytes[i]: its UTF-8 sequence length by lead byte (pg_utf_mblen), clamped to the
-// input's end (pg_mblen_range).
-function invalidHexDigit(bytes: Uint8Array, i: number): string {
-  const lead = bytes[i]!;
-  let n = 1;
-  if ((lead & 0xe0) === 0xc0) n = 2;
-  else if ((lead & 0xf0) === 0xe0) n = 3;
-  else if ((lead & 0xf8) === 0xf0) n = 4;
-  const end = Math.min(i + n, bytes.length);
-  return `invalid hexadecimal digit: "${HEX_ERROR_DECODER.decode(bytes.subarray(i, end))}"`;
-}
-
-// hexVal returns one hex digit's value (0–15) from its char code, or -1 if not [0-9a-fA-F].
-function hexVal(c: number): number {
-  if (c >= 48 && c <= 57) return c - 48; // 0-9
-  if (c >= 97 && c <= 102) return c - 97 + 10; // a-f
-  if (c >= 65 && c <= 70) return c - 65 + 10; // A-F
-  return -1;
 }
 
 // numericCmp compares two numeric values by value, promoting an integer operand to decimal
@@ -1507,7 +1441,6 @@ export function eq3(a: Value, b: Value): ThreeValued {
   // §4/§5).
   if ((a.kind === "bpchar" || a.kind === "text") && (b.kind === "bpchar" || b.kind === "text"))
     return bool3(stringView(a) === stringView(b));
-  if (a.kind === "bytea" && b.kind === "bytea") return bool3(compareBytea(a.bytes, b.bytes) === 0);
   // Host values compare by canonical body (host-types.md §1).
   if (a.kind === "host" && b.kind === "host") return bool3(hostCmp(a, b) === 0);
   if (a.kind === "bool" && b.kind === "bool") return bool3(a.value === b.value);
@@ -1661,7 +1594,6 @@ export function lt3(a: Value, b: Value): ThreeValued {
   if (a.kind === "text" && b.kind === "text") return bool3(compareTextC(a.text, b.text) < 0);
   if ((a.kind === "bpchar" || a.kind === "text") && (b.kind === "bpchar" || b.kind === "text"))
     return bool3(compareTextC(stringView(a)!, stringView(b)!) < 0);
-  if (a.kind === "bytea" && b.kind === "bytea") return bool3(compareBytea(a.bytes, b.bytes) < 0);
   if (a.kind === "host" && b.kind === "host") return bool3(hostCmp(a, b) < 0);
   if (a.kind === "bool" && b.kind === "bool") return bool3(!a.value && b.value);
   if (a.kind === "timestamp" && b.kind === "timestamp") return bool3(a.micros < b.micros);
@@ -1704,7 +1636,6 @@ export function gt3(a: Value, b: Value): ThreeValued {
   if (a.kind === "text" && b.kind === "text") return bool3(compareTextC(a.text, b.text) > 0);
   if ((a.kind === "bpchar" || a.kind === "text") && (b.kind === "bpchar" || b.kind === "text"))
     return bool3(compareTextC(stringView(a)!, stringView(b)!) > 0);
-  if (a.kind === "bytea" && b.kind === "bytea") return bool3(compareBytea(a.bytes, b.bytes) > 0);
   if (a.kind === "host" && b.kind === "host") return bool3(hostCmp(a, b) > 0);
   if (a.kind === "bool" && b.kind === "bool") return bool3(a.value && !b.value);
   if (a.kind === "timestamp" && b.kind === "timestamp") return bool3(a.micros > b.micros);
