@@ -124,6 +124,15 @@ as their input and output, through the same path as a host type of that class. T
 comparison and promotion (§4), casts (§5) and literal typing (§6) are their own and do not change;
 their values keep their inline forms.
 
+**The temporal types are preloaded types** too ([layout-classes.md §13.7](layout-classes.md) 7c):
+`date` of layout class `int32`, and `time`, `timestamp` and `timestamptz` of class `int64`, with
+the literal parsing and canonical rendering of [date.md](date.md), [time.md](time.md) and
+[timestamp.md](timestamp.md) as their input and output. Each is its own type, never its class's
+integer: `date` is not `i32`, and `timestamp` is not `i64`. Their names (aliases included), stable
+type codes (`16`, `24`, `9`, `10`), precision typmods (§16), calendar arithmetic, clock-relative
+literals, time-zone rules ([timezones.md](timezones.md)), casts and range types are their own and
+do not change; their values keep their inline forms.
+
 ## 3. Integer overflow: trap, never wrap
 
 When an operation would produce a value outside a type's range, the engine **traps** —

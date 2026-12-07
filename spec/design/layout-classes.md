@@ -857,6 +857,40 @@ classes follow as 7c, a separate change, so each is measured alone.
 7. **Benchmarks.** Integers are on nearly every lane, so the gate is the whole built-in suite,
    not a set of new lanes.
 
+**7c. The temporal types: `date`, `time`, `timestamp`, `timestamptz`** (decided 2026-12-07). The
+same kind of change as 7b, and every rule of 7b applies with these particulars:
+
+1. **Registration.** The sixth to ninth preloaded types, entered in this order after `i64`:
+   `date` (class `int32`, code `16`), `time` (`int64`, code `24`), `timestamp` (`int64`, code `9`)
+   and `timestamptz` (`int64`, code `10`), each with its scalars.toml category and preferred flag
+   (`D`; `timestamptz` the preferred one). Their input and output are `date_in`/`date_out`,
+   `time_in`/`time_out`, `timestamp_in`/`timestamp_out` and `timestamptz_in`/`timestamptz_out`:
+   the existing literal parsing and canonical rendering ([date.md](date.md) §2–§3,
+   [time.md](time.md) §2–§3, [timestamp.md](timestamp.md) §3–§4), with their `22007` and `22008`
+   texts (no temporal input answers `22P02`). Their names include the aliases (`time without time zone`, `timestamp without time
+   zone`, `timestamp with time zone`). As the entries are type-level only (item 4), the I/O they
+   record is the zone-free and clock-free one: `timestamptz_in` reads an offset-less input as UTC
+   and `timestamptz_out` renders the canonical `+00` form (timestamp.md §4), and none of the four
+   reads `now`, `today` or the other clock-relative specials. The session-zone input and rendering
+   ([timezones.md](timezones.md) §9.3, §9.5) and the specials stay the intrinsic casts (item 3).
+2. **Identity is the type's, never the class carrier's.** `date` is not `i32`, and `time`,
+   `timestamp`, `timestamptz` and `i64` are four types of one class (7b item 6). A test that reads
+   which temporal type a value or column is reads the entry's own type.
+3. **What stays intrinsic.** The calendar arithmetic and its range traps
+   ([timestamp.md §2](timestamp.md)); the precision typmods `time(p)`, `timestamp(p)` and
+   `timestamptz(p)` (types.md §16) and their rounding; the clock-relative literals and functions
+   (`now()`, `CURRENT_DATE`, `'today'`, …), which read the host-injected clock; every cast among
+   the temporal types and with `text`, the integers and `interval`; the time-zone rules
+   ([timezones.md](timezones.md)), including the rendering of `timestamptz`, which follows the
+   session zone (§9.5) and so stays a stable intrinsic, not an immutable output; the range types
+   `daterange`, `tsrange` and `tstzrange`; and every catalog row over the family.
+4. **Values keep their inline forms** (Go `ValDate`, `ValTimestamp` and their kinds, Rust's and
+   TypeScript's temporal value forms) and the host API keeps its native bindings. As for the
+   integers, the entries are type-level only.
+5. **Not a host type of its class.** An `int64`-class host type compared with `timestamp`, stored
+   into a `date` column or referencing one stays `42804`, as against `i64`.
+6. **Benchmarks.** The `time_*`, `date_*` and `timestamp*` lanes and the whole reduced suite.
+
 ## 14. Decisions and open questions
 
 Taken with the approval of 2026-12-06. Items 2 and 4 are still open.

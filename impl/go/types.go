@@ -520,9 +520,9 @@ type compositeRef struct {
 }
 
 // ScalarT wraps a ScalarType as a (scalar) Type. The scalar a preloaded type's catalog family names
-// (scalarUuid, scalarBytea) is that type (host-types.md §2.2). An integer is bound to its preloaded
-// entry and keeps its own scalar beside it (layout-classes.md §13.7 7b): its values stay inline, so
-// it answers every scalar accessor as the scalar it is (isScalar).
+// (scalarUuid, scalarBytea) is that type (host-types.md §2.2). An integer or a temporal type is
+// bound to its preloaded entry and keeps its own scalar beside it (layout-classes.md §13.7 7b, 7c):
+// its values stay inline, so it answers every scalar accessor as the scalar it is (isScalar).
 func scalarT(s scalarType) dataType {
 	switch s {
 	case scalarUuid:
@@ -535,6 +535,14 @@ func scalarT(s scalarType) dataType {
 		return dataType{Host: i32HostRef, Scalar: s}
 	case scalarInt64:
 		return dataType{Host: i64HostRef, Scalar: s}
+	case scalarDate:
+		return dataType{Host: dateHostRef, Scalar: s}
+	case scalarTime:
+		return dataType{Host: timeHostRef, Scalar: s}
+	case scalarTimestamp:
+		return dataType{Host: timestampHostRef, Scalar: s}
+	case scalarTimestamptz:
+		return dataType{Host: timestamptzHostRef, Scalar: s}
 	}
 	return dataType{Scalar: s}
 }
@@ -577,7 +585,7 @@ func (t dataType) ScalarTy() scalarType {
 	if t.Host != nil && t.Scalar == scalarNone {
 		// A host type takes every byte rule of its class's carrier scalar (host-types.md §8): bytea
 		// for varbytes, the integer of an integer class, uuid for bytes(n) — the preloaded uuid's own
-		// scalar (§2.2). An inline preloaded type (an integer) is its own scalar, below.
+		// scalar (§2.2). An inline preloaded type (an integer, a temporal type) is its own scalar, below.
 		return hostClassCarrier(hostClassOfCode[t.Host.ClassCode])
 	}
 	return t.Scalar
@@ -674,8 +682,8 @@ func (t dataType) isScalar() bool {
 }
 
 // hostPath reports a type on the host-type path (host-types.md): a host-registered type, or a
-// preloaded type whose values are host values (uuid, bytea). An inline preloaded type (an integer,
-// layout-classes.md §13.7 7b) is bound to its entry but carries its own scalar, so it answers false
+// preloaded type whose values are host values (uuid, bytea). An inline preloaded type (an integer or
+// a temporal type, layout-classes.md §13.7 7b, 7c) is bound to its entry but carries its own scalar, so it answers false
 // here and true to isScalar: one field compare, no entry load.
 func (t dataType) hostPath() bool { return t.Host != nil && t.Scalar == scalarNone }
 

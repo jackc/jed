@@ -153,34 +153,46 @@ A `bool` class follows (§12); the other classes need the custom equality, order
 
 Every environment starts with jed's **preloaded types**, entered by the engine through this
 section's path before any host registration ([layout-classes.md §13.2](layout-classes.md)). Today
-there are five, entered in this order: **`uuid`**, class `bytes(16)`, whose input and output are
+there are nine, entered in this order: **`uuid`**, class `bytes(16)`, whose input and output are
 `uuid_in` and `uuid_out` ([types.md §14](types.md)); **`bytea`**, class `varbytes`, whose input
 and output are `byteain` and `byteaout` ([types.md §13](types.md),
-[layout-classes.md §13.7](layout-classes.md)); and the integers **`i16`**, **`i32`** and
-**`i64`**, classes `int16`, `int32` and `int64`, whose input and output are
-`int2in`/`int4in`/`int8in` ([types.md §5](types.md)) and `int2out`/`int4out`/`int8out` (7b of
-layout-classes.md §13.7). A preloaded type is a jed type, not host code: it is held to the corpus,
-pure and metered, and it differs from a host-registered type in exactly these ways:
+[layout-classes.md §13.7](layout-classes.md)); the integers **`i16`**, **`i32`** and **`i64`**,
+classes `int16`, `int32` and `int64`, whose input and output are `int2in`/`int4in`/`int8in`
+([types.md §5](types.md)) and `int2out`/`int4out`/`int8out` (7b of layout-classes.md §13.7); and
+the temporal types **`date`**, class `int32`, and **`time`**, **`timestamp`** and
+**`timestamptz`**, class `int64`, whose input and output are the existing literal parsing and
+canonical rendering ([date.md](date.md) §2–§3, [time.md](time.md) §2–§3,
+[timestamp.md](timestamp.md) §3–§4; 7c of layout-classes.md §13.7). A preloaded type is a jed
+type, not host code: it is held to the corpus, pure and metered, and it differs from a
+host-registered type in exactly these ways:
 
 - **Its name is a built-in name**, its aliases included (`int`, `integer`, `bigint`, `smallint`,
-  `int2`, `int4`, `int8`). Registering a host type of that name is `42710`, a host cast between it
-  and another built-in type is `0A000`, and `CREATE TYPE`, `DROP TYPE` and `ALTER TYPE` of it
-  answer as for any built-in type (§2's host-type answers do not apply).
+  `int2`, `int4`, `int8`, `time without time zone`, `timestamp without time zone`, `timestamp with
+  time zone`). Registering a host type of that name is `42710`, a host cast between it and another
+  built-in type is `0A000`, and `CREATE TYPE`, `DROP TYPE` and `ALTER TYPE` of it answer as for any
+  built-in type (§2's host-type answers do not apply).
 - **It is persisted by its stable type code** (`uuid` = `8`, `bytea` = `7`, `i16` = `1`, `i32` =
-  `2`, `i64` = `3`), with no code-25 descriptor (§8); the code implies the class and width, so no
-  file changes.
+  `2`, `i64` = `3`, `date` = `16`, `time` = `24`, `timestamp` = `9`, `timestamptz` = `10`), with its
+  typmod slot where it has one (`timestamp(p)`, [format.md](../fileformat/format.md)) and no code-25
+  descriptor (§8); the code implies the class and width, so no file changes.
 - **It is always available**: it is admitted on an attached database's table, and §9 never applies.
 - **Its functions, operators and casts are catalog rows**, engine intrinsics bound to the type: the
   comparison operators are its class's; `bytea`'s binary-string functions and operators stay as
   they are; `bytea ⇄ uuid` stay jed's intrinsic casts beside the `text ⇄ uuid` and
-  `text ⇄ bytea` I/O casts (§5.1); and the integers keep their arithmetic, overflow trap,
-  promotion, literal typing and every cast they take ([types.md §3–§6](types.md)).
+  `text ⇄ bytea` I/O casts (§5.1); the integers keep their arithmetic, overflow trap,
+  promotion, literal typing and every cast they take ([types.md §3–§6](types.md)); and the
+  temporal types keep their calendar arithmetic, precision typmods ([types.md §16](types.md)),
+  clock-relative literals and functions, time-zone rules ([timezones.md](timezones.md), including
+  `timestamptz`'s session-zone rendering), casts and range types.
 - **The host API keeps its native forms** (Go `ValUUID`, `UUIDValue` and `uuid.UUID`, `ValBytea`,
-  `ByteaValue` and `[]byte`, and `ValInt` and `IntValue`; Rust's and TypeScript's `uuid`, `bytea`
-  and integer value forms): the API layer maps them to and from the type, and a preloaded value is
-  never reported as a host value (`HostTypeName` is empty for it). An integer's value is never a
-  host value inside the engine either: it keeps its inline form, and only the type-level machinery
-  (the catalog binding, the registry's names) is the host path.
+  `ByteaValue` and `[]byte`, `ValInt` and `IntValue`, and `ValDate`, `ValTime`, `ValTimestamp`,
+  `ValTimestamptz` and their constructors; Rust's and TypeScript's `uuid`, `bytea`, integer and
+  temporal value forms): the API layer maps them to and from the type, and a preloaded value is
+  never reported as a host value (`HostTypeName` is empty for it). An integer's or a temporal
+  type's value is never a host value inside the engine either: it keeps its inline form, and only
+  the type-level machinery (the catalog binding, the registry's names) is the host path. Such a
+  type's identity is its own, never its class's: `date` is not `i32`, and `time`, `timestamp`,
+  `timestamptz` and `i64` are four types of class `int64`.
 - **It is not a host type of its class.** A host type of the same class compared with it, stored
   into its column or referencing it is `42804` unless a registered cast reconciles them (§3, §5.2);
   a host integer-class type takes no part in the integers' promotion or literal rules.

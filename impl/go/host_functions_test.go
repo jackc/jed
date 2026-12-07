@@ -1818,7 +1818,7 @@ func TestIntegersArePreloadedTypes(t *testing.T) {
 	if ty := tab.Columns[2].Type; !ty.hostPath() || ty.Host.Name != "n64" {
 		t.Fatalf("column n type %+v, want the host type n64", ty)
 	}
-	if ty := tab.Columns[3].Type; ty.Host != nil || !ty.IsDate() || ty.ScalarTy() != scalarDate || ty.CanonicalName() != "date" {
+	if ty := tab.Columns[3].Type; ty.Host.entry != dateHostType || ty.hostPath() || !ty.IsDate() || ty.ScalarTy() != scalarDate || ty.CanonicalName() != "date" {
 		t.Fatalf("column d type %+v, want date", ty)
 	}
 	if v := oneVal(t, s, "SELECT d FROM t"); v.Kind() != ValDate {
@@ -1828,6 +1828,195 @@ func TestIntegersArePreloadedTypes(t *testing.T) {
 	for _, ddl := range []string{"DROP TYPE %s", "ALTER TYPE %s ADD VALUE 'x'", "ALTER TYPE %s RENAME TO z", "CREATE TYPE %s AS ENUM ('a')"} {
 		_, errB := queryOutcome(s, fmt.Sprintf(ddl, "bool"), nil)
 		for _, name := range []string{"i16", "i64", "bigint"} {
+			_, errI := queryOutcome(s, fmt.Sprintf(ddl, name), nil)
+			cb, ci := "", ""
+			if errB != nil {
+				cb = errB.(*EngineError).Code()
+			}
+			if errI != nil {
+				ci = errI.(*EngineError).Code()
+			}
+			if cb != ci {
+				t.Fatalf("%q: %s answers %q, bool answers %q", ddl, name, ci, cb)
+			}
+		}
+	}
+}
+
+func TestTemporalTypesArePreloadedTypes(t *testing.T) {
+	t.Parallel()
+	// date, time, timestamp and timestamptz are preloaded types of classes int32 and int64
+	// (layout-classes.md §13.7 7c): their names (aliases included) are built-in names, their values
+	// stay inline and are never host values, a host function over one resolves and receives the
+	// inline value, and a type's identity is its own, never its class's carrier (date is not i32;
+	// time, timestamp and timestamptz are not i64) nor a host type of its class.
+	for _, p := range []struct {
+		e         *hostTypeEntry
+		st        scalarType
+		code      byte
+		class     layoutClass
+		ref       *hostTypeRef
+		preferred bool
+		lookup    string
+		in, out   string
+	}{
+		{dateHostType, scalarDate, 16, layoutInt32, dateHostRef, false, "date", " 2026-12-07 ", "2026-12-07"},
+		{timeHostType, scalarTime, 24, layoutInt64, timeHostRef, false, "time without time zone", "04:05:06.5", "04:05:06.5"},
+		{timestampHostType, scalarTimestamp, 9, layoutInt64, timestampHostRef, false, "timestamp without time zone", "2026-12-07 04:05:06", "2026-12-07 04:05:06"},
+		{timestamptzHostType, scalarTimestamptz, 10, layoutInt64, timestamptzHostRef, true, "timestamp with time zone", "2026-12-07 04:05:06-02", "2026-12-07 06:05:06+00"},
+	} {
+		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.typeCode != p.code || p.e.class() != p.class ||
+			p.e.typeCode != typeCodeForScalar(p.st) || preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil {
+			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
+		}
+		if st, ok := scalarTypeFromName(p.lookup); !ok || st != p.st {
+			t.Fatalf("%s: alias %q names %v", p.e.name, p.lookup, st)
+		}
+		if c, pref := p.e.categoryPair(); c != 'D' || pref != p.preferred {
+			t.Fatalf("%s: category %c %v, want D %v", p.e.name, c, pref, p.preferred)
+		}
+		// The catalog binding names the entry; the scalar accessors read the entry's own scalar.
+		dt := scalarT(p.st)
+		if dt.Host != p.ref || dt.hostPath() || dt.IsHost() || !dt.isScalar() || dt.IsInteger() || dt.ScalarTy() != p.st ||
+			dt.CanonicalName() != p.st.CanonicalName() || dt == scalarT(hostClassCarrier(p.class)) {
+			t.Fatalf("%s: dataType %+v", p.e.name, dt)
+		}
+		if s, ok := dt.AsScalar(); !ok || s != p.st {
+			t.Fatalf("%s: AsScalar = %v, %v", p.e.name, s, ok)
+		}
+		if s, ok := dt.keyScalar(); !ok || s != p.st {
+			t.Fatalf("%s: keyScalar = %v, %v", p.e.name, s, ok)
+		}
+		if ct := hostColType(p.e); hostT(p.e) != dt || ct.Host != nil || ct.Scalar != p.st || !reflect.DeepEqual(ct, scalarColType(p.st)) {
+			t.Fatalf("%s: hostT / hostColType are not the scalar's", p.e.name)
+		}
+		if sig := scalarSig(p.st); sig.host != nil || sig.scalar != p.st || hostSig(p.e) != sig {
+			t.Fatalf("%s: signature %+v", p.e.name, sig)
+		}
+		// The input is the existing literal parsing (22007/22008), the output the canonical render;
+		// the value is the type's own inline form.
+		v, err := parseHost(p.e, p.in)
+		if err != nil || v.kind != intClassValue(p.st, 0).kind || v.kind == ValHost {
+			t.Fatalf("%s input: %v, %v", p.e.name, v, err)
+		}
+		if got := p.e.intOutput(v.num); got != p.out {
+			t.Fatalf("%s output = %q, want %q", p.e.name, got, p.out)
+		}
+		if _, err := parseHost(p.e, "x"); err == nil || err.(*EngineError).Code() != "22007" {
+			t.Fatalf("%s input x: %v, want 22007", p.e.name, err)
+		}
+	}
+	if _, err := parseHost(dateHostType, "2026-13-01"); err == nil || err.(*EngineError).Code() != "22008" {
+		t.Fatalf("date input 2026-13-01: %v, want 22008", err)
+	}
+	in := func(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
+	out := func(v int64) string { return strconv.FormatInt(v, 10) }
+	b := NewEnvironmentBuilder()
+	for _, name := range []string{
+		"date", "time", "timestamp", "timestamptz", "time without time zone", "timestamp without time zone",
+		"timestamp with time zone",
+	} {
+		err := b.RegisterType(NewHostIntType(name, "test/t", HostInt64, in, out))
+		if name == strings.Fields(name)[0] {
+			if err == nil || err.(*EngineError).Code() != "42710" {
+				t.Fatalf("RegisterType(%s) = %v, want 42710", name, err)
+			}
+		} else if err == nil {
+			// An alias is not a host type name at all (42602 before the built-in check).
+			t.Fatalf("RegisterType(%q) succeeded", name)
+		}
+		if _, ok := scalarTypeFromName(name); !ok || !builtinTypeName(name) {
+			t.Fatalf("%q is not a built-in name", name)
+		}
+	}
+	if err := b.RegisterType(NewHostIntType("n64", "test/n64", HostInt64, in, out)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RegisterType(NewHostIntType("n32", "test/n32", HostInt32, in, out)); err != nil {
+		t.Fatal(err)
+	}
+	var sawTz, sawDate ValueKind
+	for _, f := range []*HostFunction{
+		NewHostFunction("tz_next", []string{"timestamp with time zone"}, "timestamptz", func(args []Value) (Value, error) {
+			sawTz = args[0].Kind()
+			return TimestamptzValue(args[0].num + 1_000_000), nil
+		}),
+		NewHostFunction("date_next", []string{"date"}, "date", func(args []Value) (Value, error) {
+			sawDate = args[0].Kind()
+			return DateValue(int32(args[0].num) + 1), nil
+		}),
+		NewHostFunction("date_ts", []string{"date"}, "timestamp", func(args []Value) (Value, error) {
+			return TimestampValue(args[0].num * 86_400_000_000), nil
+		}),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A cast between two temporal types is between two built-in types.
+	if err := b.RegisterCast("date", "timestamp", "date_ts", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
+		t.Fatalf("RegisterCast(date, timestamp) = %v, want 0A000", err)
+	}
+	env := b.Build()
+	path := filepath.Join(t.TempDir(), "temporal_preloaded.jed")
+	createGeoFile(t, path, env,
+		"CREATE TABLE t (id i32 PRIMARY KEY, d date, ts timestamp(3), tz timestamptz, n64 n64, n32 n32, tsa timestamp(2)[])",
+		"INSERT INTO t VALUES (1, '2026-12-07', '2026-12-07 04:05:06.12345', '2026-12-07 04:05:06+00', '7', '8', ARRAY['2026-12-07 04:05:06.129'::timestamp])")
+	db := openGeoFile(t, path, env)
+	defer db.Close()
+	s := mustSession(db, SessionOptions{})
+	for _, q := range []string{"SELECT date_next('2026-12-07')", "SELECT date_next(d) FROM t"} {
+		if v := oneVal(t, s, q); v.Kind() != ValDate || v.HostTypeName() != "" || v.HostBody() != nil || v.String() != "2026-12-08" || sawDate != ValDate {
+			t.Fatalf("%s = %v (%v, %q), want the date 2026-12-08", q, v, v.Kind(), v.HostTypeName())
+		}
+	}
+	for _, q := range []string{"SELECT tz_next('2026-12-07 04:05:06+00')", "SELECT tz_next(tz) FROM t"} {
+		if v := oneVal(t, s, q); v.Kind() != ValTimestamptz || v.HostTypeName() != "" || sawTz != ValTimestamptz {
+			t.Fatalf("%s = %v (%v, %q), want an inline timestamptz", q, v, v.Kind(), v.HostTypeName())
+		}
+	}
+	if v := oneVal(t, s, "SELECT ts FROM t"); v.Kind() != ValTimestamp || v.HostTypeName() != "" || v.String() != "2026-12-07 04:05:06.123" {
+		t.Fatalf("SELECT ts = %v (%v, %q), want an inline timestamp(3)", v, v.Kind(), v.HostTypeName())
+	}
+	if _, ok := oneVal(t, s, "SELECT d FROM t").HostInt(); ok {
+		t.Fatal("a date value answers HostInt")
+	}
+	// An integer-class host type is not a temporal type of its class (layout-classes.md §13.7 7c item 5).
+	for _, q := range []string{
+		"SELECT n64 = ts FROM t", "SELECT ts = n64 FROM t", "SELECT n64 = tz FROM t", "UPDATE t SET ts = n64",
+		"UPDATE t SET n64 = ts", "SELECT n32 = d FROM t", "SELECT d = n32 FROM t", "UPDATE t SET d = n32", "UPDATE t SET n32 = d",
+	} {
+		wantErr(t, s, q, "42804")
+	}
+	// The column types after the reopen: each is bound to its own preloaded entry (date is never
+	// i32), and timestamp(3) and timestamp(2)[] keep their typmods.
+	tab, _ := db.table("t")
+	for i, want := range []dataType{scalarT(scalarDate), scalarT(scalarTimestamp), scalarT(scalarTimestamptz)} {
+		if ty := tab.Columns[i+1].Type; ty != want || ty.Host.entry != preloadedOfScalar(want.Scalar) || ty.Host.entry == i32HostType || ty.Host.entry == i64HostType {
+			t.Fatalf("column %d type %+v, want %+v", i+1, ty, want)
+		}
+	}
+	if ty := tab.Columns[1].Type; !ty.IsDate() || ty.ScalarTy() != scalarDate || ty.CanonicalName() != "date" {
+		t.Fatalf("column d type %+v, want date", ty)
+	}
+	if tm := tab.Columns[2].Temporal; tm == nil || tm.Precision != 3 {
+		t.Fatalf("column ts typmod %+v, want timestamp(3)", tm)
+	}
+	if c := tab.Columns[6]; c.Type.Array == nil || *c.Type.Array != scalarT(scalarTimestamp) || c.Temporal == nil || c.Temporal.Precision != 2 {
+		t.Fatalf("column tsa type %+v typmod %+v, want timestamp(2)[]", c.Type, c.Temporal)
+	}
+	rows := hostRows(t, s, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal")
+	var types []string
+	for _, r := range rows {
+		types = append(types, r[0].String())
+	}
+	if got := strings.Join(types, " "); got != "i32 date timestamp(3) timestamptz n64 n32 timestamp(2)[]" {
+		t.Fatalf("jed_columns types = %q", got)
+	}
+	// DDL over the names answers as over any built-in type name (here bool).
+	for _, ddl := range []string{"DROP TYPE %s", "ALTER TYPE %s ADD VALUE 'x'", "ALTER TYPE %s RENAME TO z", "CREATE TYPE %s AS ENUM ('a')"} {
+		_, errB := queryOutcome(s, fmt.Sprintf(ddl, "bool"), nil)
+		for _, name := range []string{"date", "time", "timestamp", "timestamptz"} {
 			_, errI := queryOutcome(s, fmt.Sprintf(ddl, name), nil)
 			cb, ci := "", ""
 			if errB != nil {
