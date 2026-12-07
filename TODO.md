@@ -618,8 +618,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     - [x] 7a `bytea` (no format change; all three cores). Follow-ons: a `CASE` with its `uuid` arm
       before a `bytea` arm reads the literal as `uuid` first (`22P02`; PG `42846`), as for enums;
       a standalone `ARRAY['\x01'::bytea, '\xff']` (and the `uuid` form) is `42804` where PG
-      adapts the literal; Go's "a built-in operator already accepts" registration check never
-      fires (`42723`), Rust and TS refuse.
+      adapts the literal.
     - [ ] the integers and temporal types; floats; `text`/`varchar`/`bpchar`; `decimal` and
       `interval`; `json` and `jsonb`.
   - [ ] SIMD column kernels — per-core, any time after step 1; the route per core is an open

@@ -70,6 +70,10 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 		jed.NewHostFunction("blob_id", []string{"blob"}, "blob", ident),
 		jed.NewHostFunction("blob_has", []string{"blob", "blob"}, "bool", both),
 		jed.NewHostFunction("blob_bad", []string{"blob"}, "blob", func(a []jed.Value) (jed.Value, error) { return jed.TextValue("x"), nil }),
+		jed.NewHostFunction("bytea_cat", []string{"bytea", "bytea"}, "bytea", ident),
+		jed.NewHostFunction("bytea_has", []string{"bytea", "bytea"}, "bool", both),
+		jed.NewHostFunction("i32_add", []string{"i32", "i32"}, "i32", ident),
+		jed.NewHostFunction("text_cat", []string{"text", "text"}, "text", ident),
 	} {
 		if err := b.RegisterFunction(f); err != nil {
 			t.Fatal(err)
@@ -101,6 +105,12 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 		{"@>", "missing", "blob", "blob", "42883"},
 		{"@>", "blob_has", "blob", "blob", ""},
 		{"@>", "blob_has", "blob", "blob", "42723"},
+		// A pair a built-in operator already accepts (extensibility.md §4.2.2), a preloaded type's
+		// included; a symbol the built-ins do not define over the pair is free.
+		{"||", "bytea_cat", "bytea", "bytea", "42723"},
+		{"||", "text_cat", "text", "text", "42723"},
+		{"+", "i32_add", "i32", "i32", "42723"},
+		{"@>", "bytea_has", "bytea", "bytea", ""},
 	} {
 		if got := stateOf(b.RegisterOperator(c.sym, c.fn, c.l, c.r)); got != c.want {
 			t.Errorf("RegisterOperator(%s, %s, %s, %s): got %s, want %s", c.sym, c.fn, c.l, c.r, got, c.want)

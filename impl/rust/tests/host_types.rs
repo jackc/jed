@@ -142,6 +142,30 @@ fn host_type_registration_errors() {
             "blob",
             Box::new(|_: &[Value]| Ok(Value::Text("x".to_string()))),
         ),
+        HostFunction::new(
+            "bytea_cat",
+            vec!["bytea", "bytea"],
+            "bytea",
+            Box::new(|a: &[Value]| Ok(a[0].clone())),
+        ),
+        HostFunction::new(
+            "bytea_has",
+            vec!["bytea", "bytea"],
+            "bool",
+            Box::new(|_: &[Value]| Ok(Value::Bool(true))),
+        ),
+        HostFunction::new(
+            "i32_add",
+            vec!["i32", "i32"],
+            "i32",
+            Box::new(|a: &[Value]| Ok(a[0].clone())),
+        ),
+        HostFunction::new(
+            "text_cat",
+            vec!["text", "text"],
+            "text",
+            Box::new(|a: &[Value]| Ok(a[0].clone())),
+        ),
     ];
     for f in functions {
         b = b.register_function(f).unwrap();
@@ -176,6 +200,12 @@ fn host_type_registration_errors() {
         ("@>", "missing", "blob", "blob", "42883"),
         ("@>", "blob_has", "blob", "blob", ""),
         ("@>", "blob_has", "blob", "blob", "42723"),
+        // A pair a built-in operator already accepts (extensibility.md §4.2.2), a preloaded type's
+        // included; a symbol the built-ins do not define over the pair is free.
+        ("||", "bytea_cat", "bytea", "bytea", "42723"),
+        ("||", "text_cat", "text", "text", "42723"),
+        ("+", "i32_add", "i32", "i32", "42723"),
+        ("@>", "bytea_has", "bytea", "bytea", ""),
     ] {
         let res = b.clone().register_operator(sym, func, l, r);
         let got = res

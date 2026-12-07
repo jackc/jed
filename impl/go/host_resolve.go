@@ -263,7 +263,7 @@ func overloadableOperator(op binaryOp) bool {
 // builtinOperatorAccepts reports whether the built-in resolution of op accepts operands of types
 // left and right (extensibility.md §4.2.2: a registration it would always shadow is 42723). It runs
 // the built-in resolution over two typed NULLs.
-func builtinOperatorAccepts(op binaryOp, left, right hostSigType) (accepted bool) {
+func builtinOperatorAccepts(op binaryOp, left, right hostSigType) bool {
 	if left.isHost() || right.isHost() {
 		// The built-ins accept a host operand only in `||` beside text (host-types.md §3).
 		if op != opConcat {
@@ -275,17 +275,15 @@ func builtinOperatorAccepts(op binaryOp, left, right hostSigType) (accepted bool
 		}
 		return !other.isHost() && other.scalar.IsTextLike()
 	}
-	defer func() {
-		if recover() != nil {
-			accepted = false
-		}
-	}()
 	// A preloaded type (bytea, uuid) is named by its own name: its sig holds no scalar.
 	typed := func(t hostSigType) exprNode {
 		return exprNode{Kind: exprCast, Cast: &castExpr{Inner: exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalNull}}, TypeName: t.CanonicalName()}}
 	}
 	b := &binaryExpr{Op: op, Lhs: typed(left), Rhs: typed(right)}
-	_, _, err := resolveBuiltinBinary(nil, b, nil, &paramTypes{})
+	// Resolve against an empty database: the operands name built-in types only (a host type
+	// returned above), so no catalog object can change the answer, but resolution reads the
+	// catalog (types, enums) and needs one to read.
+	_, _, err := resolveBuiltinBinary(emptyScope(newEngine()), b, nil, &paramTypes{})
 	return err == nil
 }
 
