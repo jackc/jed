@@ -29,9 +29,10 @@ pub enum ScalarType {
     Decimal,
     /// Variable-width binary string (raw bytes), compared by unsigned byte order — types.md §13.
     Bytea,
-    /// Fixed 16-byte value (RFC 4122), compared by unsigned byte order — types.md §14. The first
-    /// non-integer type usable as a key (`boolean` is the second); `width_bytes` returns 16 (it is
-    /// genuinely fixed-width).
+    /// The storage carrier of the `bytes(n)` layout class (host-types.md §8: n raw bytes, compared
+    /// by unsigned byte order; `width_bytes` 16) and the scalar the catalog's `uuid` family names.
+    /// No column or resolved expression is of this scalar: `uuid` itself is the preloaded host type
+    /// (host-types.md §2.2), and [`Type::of_scalar`] / `resolved_type_of` map this scalar to it.
     Uuid,
     /// Zoneless wall clock, i64 microseconds since the Unix epoch (spec/design/timestamp.md).
     Timestamp,
@@ -203,11 +204,6 @@ impl ScalarType {
     /// Whether this is the variable-width `bytea` type (raw bytes).
     pub fn is_bytea(self) -> bool {
         matches!(self, ScalarType::Bytea)
-    }
-
-    /// Whether this is the fixed 16-byte `uuid` type.
-    pub fn is_uuid(self) -> bool {
-        matches!(self, ScalarType::Uuid)
     }
 
     /// Whether this is the zoneless `timestamp` type.
@@ -598,14 +594,34 @@ impl Type {
         matches!(self, Type::Host(_))
     }
 
-    /// Whether this is a host type or an array of one — the column types an attached-database table
-    /// refuses (0A000, host-types.md §4).
+    /// Whether this is a host-registered type or an array of one — the column types an
+    /// attached-database table refuses (0A000, host-types.md §4). A preloaded type (`uuid`) is
+    /// always available, so it is admitted (host-types.md §2.2).
     pub(crate) fn has_host(&self) -> bool {
         match self {
             Type::Array(e) => e.has_host(),
-            Type::Host(_) => true,
+            Type::Host(h) => !h.preloaded(),
             _ => false,
         }
+    }
+
+    /// The `Type` of scalar `s`: the scalar, except that the scalar the `uuid` catalog family names
+    /// is the preloaded `uuid` type (host-types.md §2.2).
+    pub(crate) fn of_scalar(s: ScalarType) -> Type {
+        match s {
+            ScalarType::Uuid => Type::uuid(),
+            s => Type::Scalar(s),
+        }
+    }
+
+    /// The preloaded `uuid` type (host-types.md §2.2, layout-classes.md §13.2).
+    pub(crate) fn uuid() -> Type {
+        Type::Host(crate::host_type::uuid_type_ref())
+    }
+
+    /// Whether this is the preloaded `uuid` type (host-types.md §2.2).
+    pub(crate) fn is_uuid_type(&self) -> bool {
+        matches!(self, Type::Host(h) if h.entry.as_ref().is_some_and(|e| e.is_uuid()))
     }
 
     /// Whether this is an enum type.
@@ -731,9 +747,6 @@ impl Type {
     }
     pub fn is_bytea(&self) -> bool {
         matches!(self, Type::Scalar(s) if s.is_bytea())
-    }
-    pub fn is_uuid(&self) -> bool {
-        matches!(self, Type::Scalar(s) if s.is_uuid())
     }
     pub fn is_timestamp(&self) -> bool {
         matches!(self, Type::Scalar(s) if s.is_timestamp())

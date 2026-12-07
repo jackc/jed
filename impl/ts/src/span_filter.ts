@@ -696,16 +696,19 @@ function compileSpanAtom(
       const rc = column(e.rhs);
       if ((lc === null) === (rc === null)) return null;
       const col = (lc ?? rc)!;
-      const k = constantOperand(lc !== null ? e.rhs : e.lhs, env);
-      if (k === null) return null;
       const t = colTypes[col]!;
       if (t.kind !== "scalar") return null;
-      const base = operatorCost(e.op) + k.charge;
-      const negated = e.op === "ne";
       // A varbytes type using its class's equality — byte identity (layout-classes.md §3): text and
-      // bytea (not bpchar, whose equality is custom; not json, which has none).
+      // bytea (not bpchar, whose equality is custom; not json, which has none). Only such a column
+      // or a varbytes host column has a byte-identity atom; any other returns before the constant
+      // is evaluated or an atom built (this compiles per execution).
       const bytesEq =
         t.host === undefined && isClass(t.scalar, "varbytes") && usesClassEquality(t.scalar);
+      if (!bytesEq && (t.host === undefined || t.host.cls !== "varbytes")) return null;
+      const k = constantOperand(lc !== null ? e.rhs : e.lhs, env);
+      if (k === null) return null;
+      const base = operatorCost(e.op) + k.charge;
+      const negated = e.op === "ne";
       if (bytesEq && isText(t.scalar) && k.value.kind === "text") {
         const bytes = UTF8.encode(k.value.text);
         return {

@@ -742,7 +742,7 @@ impl Engine {
                 | Type::Array(_)
                 | Type::Record(_)
                 | Type::Enum(_)
-                | Type::Host(_) => resolve_container_assign(
+                | Type::Host(_) => resolve_container_update(
                     &scope,
                     col,
                     &assignment.value,

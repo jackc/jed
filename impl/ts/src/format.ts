@@ -44,6 +44,7 @@ import {
   colTypeKeyable,
   indexColumnOrdinals,
   pkIndices,
+  scalarColType,
 } from "./catalog.ts";
 import { parseViewDefinition } from "./parser.ts";
 import { parseStoredExpression } from "./unparsed.ts";
@@ -162,6 +163,7 @@ import {
   MISSING_HOST_GIST,
   placeholderEntry,
   TYPE_CODE_HOST,
+  uuidHostValue,
   validHostDescriptor,
 } from "./host_type.ts";
 import { bindTypeHosts } from "./extension.ts";
@@ -233,6 +235,7 @@ import {
   isJsonb,
   rangeT,
   scalarT,
+  typePreloaded,
   typeScalar,
   widthBytes,
   isInteger,
@@ -271,7 +274,6 @@ import {
   timestampValue,
   timestamptzValue,
   timeValue,
-  uuidValue,
   jsonValue,
   jsonbValue,
 } from "./value.ts";
@@ -514,11 +516,22 @@ function pushArrayElementType(w: ByteWriter, elem: Type, tm: TypmodParts): void 
   pushScalarTypmod(w, elem.scalar, tm);
 }
 
-// pushHostType writes code 25 ‖ the host type's descriptor (host-types.md §8).
+// pushHostType writes code 25 ‖ the host type's descriptor (host-types.md §8), or a preloaded
+// type's own stable type code alone (§2.2).
 function pushHostType(
   w: ByteWriter,
-  h: { name: string; componentId: string; version: number; layout: HostLayout },
+  h: {
+    name: string;
+    componentId: string;
+    version: number;
+    layout: HostLayout;
+    entry?: HostTypeEntry | null;
+  },
 ): void {
+  if (h.entry?.preloaded()) {
+    w.u8(h.entry.typeCode);
+    return;
+  }
   w.u8(TYPE_CODE_HOST);
   writeHostTypeDescriptor(w, h.name, h.componentId, h.version, h.layout);
 }
@@ -1244,9 +1257,18 @@ function readFixedDecimal(fd: FixedDec, buf: Uint8Array, cur: Cursor, mode: Deco
 // (spec/fileformat/format.md). boolean is a single bool-byte body — 0x00 false, 0x01 true (types.md §9).
 function encodeScalar(ty: ScalarType, v: Value): Uint8Array {
   if (v.kind === "null") return encodeNullable(ty, null);
-  // A host value is encoded as the built-in value of its class (host-types.md §8); ty is the
-  // column's carrier scalar.
-  if (v.kind === "host") v = hostCarrier(v);
+  // A host value is encoded as the value of its class (host-types.md §8); ty is the column's
+  // carrier scalar. bytes(n): a fixed n-byte body, NO length prefix (format.md; uuid's).
+  if (v.kind === "host") {
+    if (ty === "uuid") {
+      const body = v.body!;
+      const out = new Uint8Array(1 + body.length);
+      out[0] = 0x00; // present
+      out.set(body, 1);
+      return out;
+    }
+    v = hostCarrier(v);
+  }
   if (v.kind === "unfetched") {
     // An unfetched reference is resolved before any encode/plan (the scan layer for reads,
     // the commit encoder writes a deferred value from its stored bytes — large-values.md §15).
@@ -1270,14 +1292,6 @@ function encodeScalar(ty: ScalarType, v: Value): Uint8Array {
     out[1] = (bytes.length >>> 8) & 0xff;
     out[2] = bytes.length & 0xff;
     out.set(bytes, 3);
-    return out;
-  }
-  if (v.kind === "uuid") {
-    // Fixed 16-byte body, NO length prefix (the first fixed-width non-integer value) —
-    // spec/fileformat/format.md. A bytes(n) host body (through hostCarrier) is its n bytes.
-    const out = new Uint8Array(1 + v.bytes.length);
-    out[0] = 0x00; // present
-    out.set(v.bytes, 1);
     return out;
   }
   if (v.kind === "bool") {
@@ -5534,7 +5548,7 @@ export function tableEntryBytes(table: Table): Uint8Array {
       pushDomainColumn(w, col, col.domain);
       continue;
     }
-    if (col.type.kind === "host") {
+    if (col.type.kind === "host" && !typePreloaded(col.type)) {
       // A host-type column (v67): type_code 25, flags, the type's descriptor in the typmod slot,
       // then a constant default's value bytes (flags bit2, v68) or the expr-text (host-types.md §8).
       w.u8(TYPE_CODE_HOST);
@@ -10648,7 +10662,7 @@ function decodeTableEntry(buf: Uint8Array, cur: Cursor): Table {
     }
     // A constant default is a scalar value (this branch is the scalar type path).
     const colDefault =
-      (flags & 0b100) !== 0 ? readValue({ kind: "scalar", scalar: ty }, buf, cur, null, []) : null;
+      (flags & 0b100) !== 0 ? readValue(scalarColType(ty), buf, cur, null, []) : null;
     let colDefaultExpr: DefaultExpr | null = null;
     if ((flags & 0b1000) !== 0) {
       // Text this binary cannot parse is kept, unparsed (spec/design/unparsable-definitions.md).
@@ -11458,9 +11472,10 @@ function readInlineScalar(ty: ScalarType, buf: Uint8Array, cur: Cursor, mode: De
     return jsonbValue(node);
   }
   if (isUuid(ty)) {
-    // Fixed 16 raw bytes, no length prefix. Must branch before the integer path —
-    // decodeInt would sign-flip and widthBytes is 16 there too. .slice() copies out.
-    return uuidValue(take(buf, cur, 16).slice());
+    // The uuid family's scalar: a uuid value (the preloaded type, host-types.md §2.2), fixed 16 raw
+    // bytes, no length prefix. Must branch before the integer path — decodeInt would sign-flip and
+    // widthBytes is 16 there too. .slice() copies out.
+    return uuidHostValue(take(buf, cur, 16).slice());
   }
   if (ty === "f64") {
     // 8 IEEE bytes, big-endian; bits preserved verbatim (a stored -0/NaN round-trips). DataView

@@ -346,7 +346,6 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
-        | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
         | RExpr::ConstHost(_)
         | RExpr::ConstJson(_)
@@ -549,7 +548,9 @@ pub(crate) fn arg_family(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Text => Some("text"),
         ResolvedType::Bpchar => Some("bpchar"),
         ResolvedType::Bytea => Some("bytea"),
-        ResolvedType::Uuid => Some("uuid"),
+        // A preloaded type's catalog family (uuid); none for a host-registered type
+        // (host-types.md §2.2).
+        ResolvedType::Host(h) if h.is_uuid() => Some("uuid"),
         ResolvedType::Timestamp => Some("timestamp"),
         ResolvedType::Timestamptz => Some("timestamptz"),
         ResolvedType::Date => Some("date"),
@@ -942,7 +943,8 @@ pub(crate) fn resolved_to_scalar(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Text => ScalarType::Text,
         ResolvedType::Bpchar => ScalarType::Bpchar,
         ResolvedType::Bytea => ScalarType::Bytea,
-        ResolvedType::Uuid => ScalarType::Uuid,
+        // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
+        ResolvedType::Host(h) if h.is_uuid() => ScalarType::Uuid,
         ResolvedType::Timestamp => ScalarType::Timestamp,
         ResolvedType::Timestamptz => ScalarType::Timestamptz,
         ResolvedType::Date => ScalarType::Date,
@@ -1196,7 +1198,8 @@ pub(crate) fn elem_scalar_hint(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Bpchar => Some(ScalarType::Bpchar),
         ResolvedType::Bool => Some(ScalarType::Bool),
         ResolvedType::Bytea => Some(ScalarType::Bytea),
-        ResolvedType::Uuid => Some(ScalarType::Uuid),
+        // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
+        ResolvedType::Host(h) if h.is_uuid() => Some(ScalarType::Uuid),
         ResolvedType::Timestamp => Some(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
         ResolvedType::Date => Some(ScalarType::Date),
@@ -1314,8 +1317,13 @@ fn resolve_poly_unknowns(
             continue;
         }
         if let Some(st) = family_param_type(slot) {
-            tys[i] =
-                adopt_unknown_arg(scope, &args[i], ColType::Scalar(st), &mut rargs[i], params)?;
+            tys[i] = adopt_unknown_arg(
+                scope,
+                &args[i],
+                ColType::of_scalar(st),
+                &mut rargs[i],
+                params,
+            )?;
         }
     }
     Ok(())
@@ -2593,7 +2601,21 @@ pub(crate) fn resolve_hypothetical_set_aggregate(
             Ok(Type::Scalar(s)) => Some(s),
             _ => None,
         };
-        let (anode, atype) = resolve(scope, arg, hint, agg, params)?;
+        // A bare string literal beside a host key (uuid included) reads by the type's input, and
+        // a bare parameter takes the key's type (host-types.md §3, layout-classes.md §13.1 item 9).
+        let (anode, atype) = match (&ktype, arg) {
+            (ResolvedType::Host(h), Expr::Literal(Literal::Text(_), _)) => {
+                (host_literal_const(h, arg)?, ktype.clone())
+            }
+            (ResolvedType::Host(h), Expr::Param(n1, _)) => resolve_param_node(
+                scope,
+                *n1,
+                Some(ColType::Host(h.clone())),
+                ktype.clone(),
+                params,
+            )?,
+            _ => resolve(scope, arg, hint, agg, params)?,
+        };
         if !hypo_arg_compatible(&atype, &ktype) {
             return Err(no_agg_overload(&lname));
         }
@@ -2685,7 +2707,6 @@ pub(crate) fn hypo_arg_compatible(arg: &ResolvedType, key: &ResolvedType) -> boo
             | (Text, Text)
             | (Bool, Bool)
             | (Bytea, Bytea)
-            | (Uuid, Uuid)
             | (Timestamp, Timestamp)
             | (Timestamptz, Timestamptz)
             | (Date, Date)

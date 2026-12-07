@@ -131,10 +131,6 @@ pub(crate) fn store_value(
                 // A string literal adapts to a bytea column, decoding its hex or escape
                 // input form (types.md §6/§13); malformed input traps 22P02.
                 Ok(Value::Bytea(decode_bytea_literal(&s)?))
-            } else if col_ty.is_uuid() {
-                // A string literal adapts to a uuid column via the PG-flexible input
-                // (types.md §6/§14); malformed input traps 22P02.
-                Ok(Value::Uuid(decode_uuid_literal(&s)?))
             } else if col_ty.is_timestamp() {
                 // A string literal adapts to a timestamp column (spec/design/timestamp.md);
                 // malformed input traps 22007, an out-of-range field 22008. A `timestamp(p)`
@@ -197,16 +193,6 @@ pub(crate) fn store_value(
             } else {
                 Err(type_error(format!(
                     "cannot store a bytea value in {} column {col_name}",
-                    col_ty.canonical_name()
-                )))
-            }
-        }
-        Value::Uuid(u) => {
-            if col_ty.is_uuid() {
-                Ok(Value::Uuid(u))
-            } else {
-                Err(type_error(format!(
-                    "cannot store a uuid value in {} column {col_name}",
                     col_ty.canonical_name()
                 )))
             }
@@ -322,10 +308,11 @@ pub(crate) fn store_value(
             "cannot store an enum value in {} column {col_name}",
             col_ty.canonical_name()
         ))),
-        // A host value assigns only through a registered assignment cast, applied at resolve.
-        Value::Host(h) => Err(type_error(format!(
-            "cannot store a {} value in {} column {col_name}",
-            h.type_name(),
+        // A host value (the preloaded uuid's inline value among them — host-types.md §2.2) assigns
+        // only through a registered assignment cast, applied at resolve.
+        Value::Host(_) | Value::Uuid(_) => Err(type_error(format!(
+            "cannot store {} value in {} column {col_name}",
+            stored_value_noun(&v),
             col_ty.canonical_name()
         ))),
         // A json value stores into a json column verbatim. json → jsonb remains explicit-only.
@@ -403,6 +390,8 @@ pub(crate) fn store_host(v: Value, e: &HostEntry, not_null: bool, col_name: &str
             Ok(Value::Null)
         }
         Value::Host(ref h) if h.type_name() == e.name => crate::host_type::bind_host(v, e),
+        // The preloaded uuid's inline value (host-types.md §2.2).
+        Value::Uuid(_) if e.is_uuid() => Ok(v),
         Value::Text(s) => crate::host_type::parse_host(e, &s),
         _ => Err(type_error(format!(
             "cannot store {} value in {} column {col_name}",
@@ -1039,7 +1028,6 @@ pub(crate) fn cast_array_element(
                 Ok(Value::Int(i64::from(b)))
             }
         }
-        Value::Text(s) if target.is_uuid() => Ok(Value::Uuid(decode_uuid_literal(&s)?)),
         Value::Text(s) if target.is_bool() => Ok(Value::Bool(parse_bool_literal(&s)?)),
         Value::Text(s) if target.is_decimal() => Ok(Value::Decimal(parse_decimal_literal(&s)?)),
         Value::Text(s) if target == ScalarType::Float32 => {
@@ -1047,8 +1035,10 @@ pub(crate) fn cast_array_element(
         }
         Value::Text(s) if target.is_float() => Ok(Value::Float64(parse_f64_literal(&s)?)),
         Value::Text(s) => Ok(Value::Int(parse_int_literal(&s, target)?)),
+        // bytea ⇄ uuid: jed's intrinsic casts bound to the preloaded uuid type (host-types.md §2.2);
+        // `target` is the uuid family's scalar for a uuid element.
         Value::Uuid(u) if target.is_bytea() => Ok(Value::Bytea(u.to_vec())),
-        Value::Bytea(b) if target.is_uuid() => {
+        Value::Bytea(b) if target == ScalarType::Uuid => {
             let len = b.len();
             let arr: [u8; 16] = b.try_into().map_err(|_| {
                 EngineError::new(
@@ -1085,15 +1075,16 @@ pub(crate) fn scalar_to_text(v: Value, env: &EvalEnv, m: &mut Meter) -> Result<S
 /// Whether jed admits an element-wise `array → other-element-array` cast from source element scalar
 /// `from` to target element scalar `to` (spec/design/array.md §7). Mirrors the scalar cast matrix
 /// (spec/types/casts.toml) for the pairs an array element can take: numeric↔numeric, text→numeric/
-/// boolean/uuid, boolean⇄i32, any scalar→text, uuid⇄bytea. The identity (`from == to`) is handled by the
+/// boolean, boolean⇄i32, any scalar→text. A host element (uuid included) is
+/// `resolve_host_array_cast`'s (host-types.md §5). The identity (`from == to`) is handled by the
 /// caller (it needs no cast node). A pair outside this set is rejected `0A000` at resolve.
 pub(crate) fn scalar_pair_castable(from: ScalarType, to: ScalarType) -> bool {
     let numeric = |t: ScalarType| t.is_integer() || t.is_decimal() || t.is_float();
     if numeric(from) && numeric(to) {
         return true; // numeric ↔ numeric (int/decimal/float in any combination)
     }
-    if from.is_text_like() && (numeric(to) || to.is_bool() || to.is_uuid()) {
-        return true; // text / bpchar → numeric / boolean / uuid (the runtime text + uuid cast slices)
+    if from.is_text_like() && (numeric(to) || to.is_bool()) {
+        return true; // text / bpchar → numeric / boolean (the runtime text cast slices)
     }
     if from.is_bool() && to == ScalarType::Int32 {
         return true; // boolean → i32 (the boolean cast slice — i32 only)
@@ -1104,12 +1095,6 @@ pub(crate) fn scalar_pair_castable(from: ScalarType, to: ScalarType) -> bool {
     if to.is_text_like() {
         // any scalar → text / bpchar (each type's output form — the scalar text cast; bpchar.md §6)
         return true;
-    }
-    if from.is_uuid() && to.is_bytea() {
-        return true; // uuid → bytea (the uuid cast slice)
-    }
-    if from.is_bytea() && to.is_uuid() {
-        return true; // bytea → uuid (the jed-only uuid cast)
     }
     false
 }
@@ -1234,7 +1219,6 @@ pub(crate) fn rexpr_const_to_value(node: &RExpr) -> Result<Value> {
         RExpr::ConstFloat32(f) => Value::Float32(*f),
         RExpr::ConstFloat64(f) => Value::Float64(*f),
         RExpr::ConstBytea(b) => Value::Bytea(b.clone()),
-        RExpr::ConstUuid(u) => Value::Uuid(*u),
         RExpr::ConstEnum(e) => Value::Enum(std::sync::Arc::clone(e)),
         RExpr::ConstHost(v) => v.clone(),
         RExpr::ConstTimestamp(m) => Value::Timestamp(*m),

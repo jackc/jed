@@ -1,4 +1,4 @@
-import type { TimeZoneDeps } from "./catalog.ts";
+import { scalarColType, type TimeZoneDeps } from "./catalog.ts";
 import type { Environment } from "./environment.ts";
 import type { InputZone } from "./timezone.ts";
 import { noteIndexZone } from "./index_dependencies.ts";
@@ -115,7 +115,7 @@ import type {
 import { cteBodyAsQuery, cteBodyIsDataModifying, forEachGroupExpr } from "./ast.ts";
 import { outputColumnLocation, requireSetopEquality, unifySetopColumn } from "./eval_ops.ts";
 import type { Value } from "./value.ts";
-import { bpcharTrim, copyHostValue, render, renderFloatPg } from "./value.ts";
+import { bpcharTrim, copyParamValue, render, renderFloatPg } from "./value.ts";
 import {
   coerceForStore,
   storeHost,
@@ -127,7 +127,7 @@ import { coerceStringToRange } from "./kernels.ts";
 import { finalizeRange, rangeForElement } from "./range.ts";
 import type { RangeDesc } from "./ranges_gen.ts";
 import { type ColType, colTypeScalar } from "./catalog.ts";
-import { hostOutput } from "./host_type.ts";
+import { hostOutput, UUID_RT } from "./host_type.ts";
 import { parseViewDefinition, quoteIdentifier } from "./parser.ts";
 import { checkTextEncoding } from "./lexer.ts";
 import type { Privilege } from "./privileges.ts";
@@ -1063,7 +1063,7 @@ export function resolvedTypeOf(ty: ScalarType): ResolvedType {
   if (isDecimal(ty)) return { kind: "decimal" };
   if (isFloat(ty)) return { kind: "float", ty };
   if (isBytea(ty)) return { kind: "bytea" };
-  if (isUuid(ty)) return { kind: "uuid" };
+  if (isUuid(ty)) return UUID_RT;
   if (isTimestamp(ty)) return { kind: "timestamp" };
   if (isTimestamptz(ty)) return { kind: "timestamptz" };
   if (isDate(ty)) return { kind: "date" };
@@ -1144,8 +1144,6 @@ export function rtName(t: ResolvedType): string {
       return "decimal";
     case "bytea":
       return "bytea";
-    case "uuid":
-      return "uuid";
     case "timestamp":
       return "timestamp";
     case "timestamptz":
@@ -2037,8 +2035,6 @@ export function typeFromResolved(rt: ResolvedType): Type {
       return scalarT("decimal");
     case "bytea":
       return scalarT("bytea");
-    case "uuid":
-      return scalarT("uuid");
     case "timestamp":
       return scalarT("timestamp");
     case "timestamptz":
@@ -2119,7 +2115,7 @@ export class ParamTypes {
   // note records that $(idx0+1) appears with scalar context type ty (null = no context here). It
   // unifies with any prior inference (noteCol).
   note(idx0: number, ty: ScalarType | null): void {
-    this.noteCol(idx0, ty === null ? null : { kind: "scalar", scalar: ty });
+    this.noteCol(idx0, ty === null ? null : scalarColType(ty));
   }
 
   // noteCol records that $(idx0+1) appears with context type ty, a scalar or a container (null = no
@@ -2220,13 +2216,14 @@ export function bindParams(
   for (const v of supplied) checkHostParamText(v);
   // A text value bound to a timestamptz parameter reads an offset-less string in the session zone,
   // as PostgreSQL's text-format parameter input does (timezones.md §9.3).
-  return types.map((ty, i) =>
-    copyHostValue(
-      ty.kind === "scalar" && ty.host === undefined
-        ? storeValue(supplied[i]!, ty.scalar, null, null, null, false, labels[i]!, iz)
-        : bindContainerParam(supplied[i]!, ty, labels[i]!, iz),
-    ),
-  );
+  // Each value is copied first (an API uuid entering as the preloaded type's value, host-types.md
+  // §2.2), so what is stored shares nothing with the caller's.
+  return types.map((ty, i) => {
+    const v = copyParamValue(supplied[i]!);
+    return ty.kind === "scalar" && ty.host === undefined
+      ? storeValue(v, ty.scalar, null, null, null, false, labels[i]!, iz)
+      : bindContainerParam(v, ty, labels[i]!, iz);
+  });
 }
 
 function checkHostParamText(v: Value): void {
@@ -3646,8 +3643,6 @@ export function renderRExpr(e: RExpr): string {
       return e.value.render();
     case "constBytea":
       return quoteExplainText(render({ kind: "bytea", bytes: e.value }));
-    case "constUuid":
-      return quoteExplainText(render({ kind: "uuid", bytes: e.value }));
     case "constTimestamp":
       return quoteExplainText(render({ kind: "timestamp", micros: e.value }));
     case "constTimestamptz":

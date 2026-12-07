@@ -57,7 +57,7 @@ impl Engine {
         };
         if let Some(base) = name.strip_suffix("[]") {
             let elem = match ScalarType::from_name(base) {
-                Some(s) => Type::Scalar(s),
+                Some(s) => Type::of_scalar(s),
                 None => self
                     .read_snap()
                     .user_type(base)
@@ -79,7 +79,7 @@ impl Engine {
         }
         if ScalarType::from_name(name).is_some() {
             let (s, tm) = resolve_type_and_typmod(name, type_mod)?;
-            return Ok((Type::Scalar(s), tm));
+            return Ok((Type::of_scalar(s), tm));
         }
         match self.read_snap().user_type(name) {
             Some(ut) => {

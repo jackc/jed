@@ -348,6 +348,7 @@ func hostSig(e *hostTypeEntry) hostSigType { return hostSigType{scalar: scalarNo
 // isHost reports a host-registered type: a preloaded type answers as the built-in type it is
 // (host-types.md §2.2).
 func (t hostSigType) isHost() bool { return t.host != nil && !t.host.preloaded() }
+
 func (t hostSigType) equal(o hostSigType) bool {
 	if t.host != nil || o.host != nil {
 		return t.host != nil && o.host != nil && t.host.name == o.host.name
@@ -430,7 +431,7 @@ type hostTypeRef struct {
 
 // preloaded reports a reference to a preloaded type (host-types.md §2.2), persisted by its stable
 // type code.
-func (h *hostTypeRef) preloaded() bool { return h.entry != nil && h.entry.preloaded() }
+func (h *hostTypeRef) preloaded() bool { return h != nil && h.entry != nil && h.entry.preloaded() }
 
 // gistScalar reports whether the scalar `=` GiST opclass serves a column of this host type: the type
 // registers no opclass of its own and its recorded class has a constant key width (int*, bytes(n);

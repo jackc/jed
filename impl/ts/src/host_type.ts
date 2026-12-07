@@ -13,7 +13,9 @@ import { encodeInt, encodeTerminated } from "./encoding.ts";
 import { EngineError, engineError } from "./errors.ts";
 import { LAYOUT_CLASSES, type LayoutClass } from "./layout_gen.ts";
 import { ALL_SCALAR_TYPES, type ScalarType, scalarTypeFromName } from "./types.ts";
+import { parseUuid, renderUuid } from "./uuid.ts";
 import type { Value } from "./value.ts";
+import type { ResolvedType } from "./executor.ts";
 
 // HostTypeInput parses a host type's text form into its canonical body; it throws to fail. A thrown
 // EngineError is raised as is; anything else is SQLSTATE 22P02 (invalid input syntax for type NAME).
@@ -143,9 +145,15 @@ export interface HostOperatorSpec {
   right: string;
 }
 
+// Preload is what makes an entry one of jed's preloaded types (host-types.md §2.2): its stable type
+// code (uuid = 8), the catalog family its intrinsic functions, operators and casts name, and the
+// family's scalar (the ScalarType the catalog and the type code name).
+export type Preload = { typeCode: number; family: string; scalar: ScalarType };
+
 // HostTypeEntry is a registered host type, or a placeholder for a persisted identity the environment
 // does not provide (`unavailable` non-empty, no input/output). A placeholder carries the layout its
-// descriptor records, so the bytes stay readable (host-types.md §8, §9).
+// descriptor records, so the bytes stay readable (host-types.md §8, §9). A preloaded type (uuid) is an
+// entry too, entered by the engine before any host registration (host-types.md §2.2).
 export class HostTypeEntry {
   readonly name: string;
   readonly componentId: string;
@@ -171,6 +179,12 @@ export class HostTypeEntry {
   readonly cls: LayoutClass;
   readonly isInt: boolean;
   readonly carrier: ScalarType;
+  // A preloaded type's stable type code (0 for a host-registered type or a placeholder), the catalog
+  // family its intrinsics name ("" otherwise, which the catalog never names), and that family's
+  // scalar (null otherwise) — host-types.md §2.2.
+  readonly typeCode: number;
+  readonly family: string;
+  readonly scalar: ScalarType | null;
 
   constructor(
     name: string,
@@ -183,6 +197,7 @@ export class HostTypeEntry {
     layout: HostLayout = VARBYTES_LAYOUT,
     intInput: HostIntInput | null = null,
     intOutput: HostIntOutput | null = null,
+    preload: Preload | null = null,
   ) {
     this.name = name;
     this.componentId = componentId;
@@ -199,6 +214,16 @@ export class HostTypeEntry {
     this.cls = HOST_CLASS_OF_CODE.get(layout.classCode) ?? "varbytes";
     this.isInt = this.cls === "int16" || this.cls === "int32" || this.cls === "int64";
     this.carrier = CARRIER[this.cls] ?? "bytea";
+    this.typeCode = preload?.typeCode ?? 0;
+    this.family = preload?.family ?? "";
+    this.scalar = preload?.scalar ?? null;
+  }
+
+  // preloaded reports one of jed's own types entered through the host-type path (host-types.md
+  // §2.2): a built-in name, persisted by its stable type code, always available, never a host value
+  // at the API.
+  preloaded(): boolean {
+    return this.typeCode !== 0;
   }
 
   // clone copies the registration (the GiST opclass is re-pointed by the caller).
@@ -214,6 +239,9 @@ export class HostTypeEntry {
       this.layout(),
       this.intInput,
       this.intOutput,
+      this.preloaded()
+        ? { typeCode: this.typeCode, family: this.family, scalar: this.scalar! }
+        : null,
     );
   }
 
@@ -299,6 +327,58 @@ const CARRIER: Partial<Record<LayoutClass, ScalarType>> = {
   bytes: "uuid",
   varbytes: "bytea",
 };
+
+// UUID_HOST is the preloaded `uuid` (layout-classes.md §13.2, host-types.md §2.2): class bytes(16)
+// from its scalars.toml row, uuid_in and uuid_out as its input and output (its input raises its own
+// 22P02 text). It is never in a registry: SQL finds it by name before the registered types
+// (hostTypeNamed), and its values carry this one entry.
+export const UUID_HOST: HostTypeEntry = new HostTypeEntry(
+  "uuid",
+  "jed",
+  0,
+  (text: string): Uint8Array => {
+    const r = parseUuid(text);
+    if ("error" in r) {
+      throw engineError(
+        "invalid_text_representation",
+        "invalid input syntax for type uuid: " + r.error,
+      );
+    }
+    return r.bytes;
+  },
+  renderUuid,
+  null,
+  "",
+  { classCode: HOST_CLASS_CODE.get("bytes")!, width: 16, gist: false },
+  null,
+  null,
+  { typeCode: 8, family: "uuid", scalar: "uuid" },
+);
+
+// UUID_RT is uuid's resolved type: the preloaded host type.
+export const UUID_RT: ResolvedType = { kind: "host", t: UUID_HOST };
+
+// preloadedOfScalar is the preloaded type the catalog family of scalar s names (UUID_HOST for
+// "uuid"), or null.
+export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
+  return s === "uuid" ? UUID_HOST : null;
+}
+
+// preloadedNamed is the preloaded type named name (its canonical name; uuid has no alias), or null.
+export function preloadedNamed(name: string): HostTypeEntry | null {
+  return name === "uuid" ? UUID_HOST : null;
+}
+
+// uuidHostValue is a value of the preloaded uuid type from its 16 raw bytes (taken, not copied).
+export function uuidHostValue(body: Uint8Array): HostValue {
+  return { kind: "host", type: "uuid", body, entry: UUID_HOST };
+}
+
+// isUuidValue reports a value of the preloaded uuid type, which the API reports in its own uuid form
+// (host-types.md §2.2).
+export function isUuidValue(v: Value): v is HostValue & { body: Uint8Array } {
+  return v.kind === "host" && v.entry === UUID_HOST;
+}
 
 // placeholderEntry is an unavailable entry for a persisted identity.
 export function placeholderEntry(
@@ -519,11 +599,13 @@ export function encodeHostKey(v: HostValue): Uint8Array {
 }
 
 // hostCarrier is a host value as the built-in value of its class (host-types.md §8): an integer
-// class's as an int value, a bytes(n) class's as a uuid-kind byte string, a varbytes class's as a
-// bytea. The storage layer encodes it by the column's carrier scalar (hostColType).
+// class's as an int value, a varbytes class's as a bytea. A bytes(n) value is its own carrier: no
+// built-in scalar value has that class (uuid is itself a preloaded host type, §2.2), so every codec
+// reads a host value of bytes(n) as its n raw bytes. The storage layer encodes by the column's
+// carrier scalar (hostColType).
 export function hostCarrier(v: HostValue): Value {
   if (v.body === undefined) return { kind: "int", int: v.int };
-  if (v.entry !== undefined && v.entry.cls === "bytes") return { kind: "uuid", bytes: v.body };
+  if (v.entry !== undefined && v.entry.cls === "bytes") return v;
   return { kind: "bytea", bytes: v.body };
 }
 

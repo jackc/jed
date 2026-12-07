@@ -1529,7 +1529,6 @@ fn hash_join_leaf(expr: &RExpr) -> bool {
             | RExpr::ConstFloat32(_)
             | RExpr::ConstFloat64(_)
             | RExpr::ConstBytea(_)
-            | RExpr::ConstUuid(_)
             | RExpr::ConstEnum(_)
             | RExpr::ConstHost(_)
             | RExpr::ConstTimestamp(_)

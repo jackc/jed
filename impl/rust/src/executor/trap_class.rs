@@ -38,7 +38,9 @@ fn resolved_scalar_name(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Bool => "boolean",
         ResolvedType::Text => "text",
         ResolvedType::Bpchar => "bpchar",
-        ResolvedType::Uuid => "uuid",
+        // A preloaded type's catalog name (uuid — host-types.md §2.2); a host-registered type has
+        // no casts.toml row.
+        ResolvedType::Host(h) if h.is_uuid() => "uuid",
         ResolvedType::Timestamp => "timestamp",
         ResolvedType::Date => "date",
         ResolvedType::Time => "time",
@@ -56,6 +58,14 @@ pub(crate) fn cast_trap_class(
 ) -> TrapClass {
     if typmod.is_some() {
         return TrapClass::May;
+    }
+    if let ResolvedType::Host(h) = from
+        && !h.preloaded()
+        && matches!(target, ScalarType::Text | ScalarType::Bpchar)
+    {
+        // A host type's output cannot fail and renders equal values equally (host-types.md §2),
+        // so its text casts classify as a preloaded type's do (layout-classes.md §13.1).
+        return TrapClass::None;
     }
     let Some(name) = resolved_scalar_name(from) else {
         return TrapClass::May;

@@ -501,7 +501,26 @@ func resolveHypotheticalSetAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, par
 				hint = &st
 			}
 		}
-		anode, atype, err := resolve(s, *arg, hint, ag, params)
+		var anode *rExpr
+		var atype resolvedType
+		switch {
+		case ktype.kind == rtHost && arg.Kind == exprLiteral && arg.Literal != nil && arg.Literal.Kind == literalText:
+			// A bare string literal beside a host key is read by the key type's input, as a
+			// built-in key's literal adapts to it (layout-classes.md §13.1).
+			anode, err = hostLiteralConst(ktype.host, *arg)
+			atype = ktype
+		case ktype.kind == rtHost && arg.Kind == exprParam:
+			// An untyped $N takes the host key's type.
+			kt, terr := typeFromResolved(ktype)
+			if terr != nil {
+				return nil, resolvedType{}, terr
+			}
+			snap := s.catalog.readSnap()
+			ct := resolveColType(kt, snap.types, snap.enums)
+			anode, atype, err = resolveParamNode(s, *arg, &ct, ktype, params)
+		default:
+			anode, atype, err = resolve(s, *arg, hint, ag, params)
+		}
 		if err != nil {
 			return nil, resolvedType{}, err
 		}

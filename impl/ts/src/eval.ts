@@ -62,7 +62,6 @@ import {
   textValue,
   timestampValue,
   timestamptzValue,
-  uuidValue,
   zoneRenderCount,
 } from "./value.ts";
 import { parseNameText } from "./parser.ts";
@@ -96,7 +95,6 @@ import {
   countNulls,
   decodeByteaLiteral,
   decodeText,
-  decodeUuidLiteral,
   encodeBytea,
   dateClockValue,
   dateMidnightMicros,
@@ -204,7 +202,7 @@ import type { Interval } from "./interval.ts";
 import { type EngineError, engineError } from "./errors.ts";
 import { checkHostResult, type HostCallFrame, type HostFuncEntry } from "./extension.ts";
 import { convertMembershipValues, evalHostArrayCast } from "./host_resolve.ts";
-import { hostOutput, parseHost } from "./host_type.ts";
+import { hostOutput, isUuidValue, parseHost, uuidHostValue } from "./host_type.ts";
 import {
   NO_VARS,
   type PassingVar,
@@ -688,8 +686,6 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
       return decimalValue(e.value);
     case "constBytea":
       return byteaValue(e.value);
-    case "constUuid":
-      return uuidValue(e.value);
     case "constTimestamp":
       return timestampValue(e.value);
     case "constTimestamptz":
@@ -2565,17 +2561,17 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
   // variant (and, for the timestamp, any version other than 1/7). The NULL-input case is
   // already handled above.
   if (e.func === "uuid_extract_version") {
-    const ver = uuidExtractVersion((vals[0] as { bytes: Uint8Array }).bytes);
+    const ver = uuidExtractVersion((vals[0] as { body: Uint8Array }).body);
     return ver === null ? nullValue() : intValue(ver);
   }
   if (e.func === "uuid_extract_timestamp") {
-    const mc = uuidExtractTimestampMicros((vals[0] as { bytes: Uint8Array }).bytes);
+    const mc = uuidExtractTimestampMicros((vals[0] as { body: Uint8Array }).body);
     return mc === null ? nullValue() : timestamptzValue(mc);
   }
   // uuid generators (spec/design/entropy.md §3): draw from the per-statement seam (env.rng),
   // advancing the PRNG/counter. The NULL-arg case is handled above.
   if (e.func === "uuidv4") {
-    return uuidValue(env.rng.uuidV4(env.environment));
+    return uuidHostValue(env.rng.uuidV4(env.environment));
   }
   if (e.func === "uuidv7") {
     const clock = env.rng.statementClockMicros(env.environment);
@@ -2592,7 +2588,7 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
       }
       shifted = tsShiftZoned(clock, iv, false, env.exec.session.timeZone);
     }
-    return uuidValue(env.rng.uuidV7(env.environment, shifted));
+    return uuidHostValue(env.rng.uuidV7(env.environment, shifted));
   }
   // current-time functions (spec/design/entropy.md §5): now() reads the statement clock ONCE and
   // reuses it (STABLE); clock_timestamp() reads the seam on every call (VOLATILE). Both return
@@ -4475,9 +4471,6 @@ export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | n
       return jsonValue(v.text);
     }
     if (isJsonb(target)) return jsonbValue(jsonbIn(v.text));
-    // text → uuid (the uuid cast slice, casts.toml/types.md §14): the PG-flexible uuid_in parser; a
-    // malformed string traps 22P02.
-    if (isUuid(target)) return uuidValue(decodeUuidLiteral(v.text));
     // text → interval / bytea (types.md §5): the literal's own input per row — parseInterval
     // (22007/22008) and the bytea input — `\x` hex or escape format (22P02).
     if (isInterval(target)) return intervalValue(parseInterval(v.text));
@@ -4485,7 +4478,7 @@ export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | n
     // text → numeric/boolean (the runtime-text-cast slice, grammar.md §36): the same per-row
     // coercion the `type 'string'` literal folds at resolve, run here over the runtime string. The
     // resolver admits only int/decimal/float/bool targets for a text source
-    // (uuid/interval/bytea/json/jsonb are the arms above). Malformed → 22P02, out of range → 22003 (per row).
+    // (interval/bytea/json/jsonb are the arms above). Malformed → 22P02, out of range → 22003 (per row).
     if (isBool(target)) return boolValue(parseBoolLiteral(v.text));
     if (isDecimal(target)) return decimalValue(coerceDecimal(parseDecimalLiteral(v.text), typmod));
     if (isFloat(target)) {
@@ -4495,10 +4488,10 @@ export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | n
     // An int target (i16/i32/i64): parseIntLiteral range-checks against target (22003).
     return intValue(parseIntLiteral(v.text, target));
   }
-  // uuid → bytea (the 16 raw bytes) — the uuid cast slice (casts.toml/types.md §14). uuid → text is
-  // scalarToText.
-  if (v.kind === "uuid") {
-    if (isBytea(target)) return byteaValue(v.bytes);
+  // uuid → bytea (the 16 raw bytes) — jed's intrinsic cast bound to the preloaded uuid type
+  // (host-types.md §2.2, types.md §14). uuid → text is scalarToText.
+  if (isUuidValue(v)) {
+    if (isBytea(target)) return byteaValue((v as { body: Uint8Array }).body);
     throw new Error("BUG: resolver rejects this uuid cast target");
   }
   // bytea → uuid (the uuid cast slice — a jed cast PG lacks): exactly 16 raw bytes; any other length
@@ -4511,7 +4504,7 @@ export function evalCast(v: Value, target: ScalarType, typmod: DecimalTypmod | n
           `invalid length for type uuid: ${v.bytes.length} bytes (expected 16)`,
         );
       }
-      return uuidValue(v.bytes);
+      return uuidHostValue(v.bytes);
     }
     throw new Error("BUG: resolver rejects this bytea cast target");
   }

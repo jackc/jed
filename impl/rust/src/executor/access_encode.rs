@@ -1262,7 +1262,6 @@ pub(crate) fn estimator_literal(expr: &RExpr) -> bool {
             | RExpr::ConstFloat32(_)
             | RExpr::ConstFloat64(_)
             | RExpr::ConstBytea(_)
-            | RExpr::ConstUuid(_)
             | RExpr::ConstEnum(_)
             | RExpr::ConstHost(_)
             | RExpr::ConstJsonPath(_)
@@ -1451,6 +1450,17 @@ pub(crate) fn estimator_literal_cmp(a: &RExpr, b: &RExpr) -> Option<std::cmp::Or
     estimator_const_cmp(&a, &b)
 }
 
+/// The order of two host constants of one type, by their class (layout-classes.md §13.1): the
+/// preloaded uuid's inline values (host-types.md §2.2) by their 16 bytes, any other host value by
+/// [`HostValue::class_cmp`](crate::host_type::HostValue::class_cmp). `None` across two types.
+fn host_const_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Value::Uuid(x), Value::Uuid(y)) => Some(x.cmp(y)),
+        (Value::Host(x), Value::Host(y)) if x.type_name() == y.type_name() => Some(x.class_cmp(y)),
+        _ => None,
+    }
+}
+
 fn estimator_const_cmp(a: &RExpr, b: &RExpr) -> Option<std::cmp::Ordering> {
     match (a, b) {
         (RExpr::ConstInt(x), RExpr::ConstInt(y)) => Some(x.cmp(y)),
@@ -1464,18 +1474,13 @@ fn estimator_const_cmp(a: &RExpr, b: &RExpr) -> Option<std::cmp::Ordering> {
             Some(crate::value::total_cmp_f64(*x, *y))
         }
         (RExpr::ConstBytea(x), RExpr::ConstBytea(y)) => Some(x.cmp(y)),
-        (RExpr::ConstUuid(x), RExpr::ConstUuid(y)) => Some(x.cmp(y)),
         (RExpr::ConstTimestamp(x), RExpr::ConstTimestamp(y))
         | (RExpr::ConstTimestamptz(x), RExpr::ConstTimestamptz(y)) => Some(x.cmp(y)),
         (RExpr::ConstDate(x), RExpr::ConstDate(y)) => Some(x.cmp(y)),
         (RExpr::ConstTime(x), RExpr::ConstTime(y)) => Some(x.cmp(y)),
         (RExpr::ConstInterval(x), RExpr::ConstInterval(y)) => Some(x.span().cmp(&y.span())),
         // A host constant orders by its class within its own type (layout-classes.md §13.1).
-        (RExpr::ConstHost(Value::Host(x)), RExpr::ConstHost(Value::Host(y)))
-            if x.type_name() == y.type_name() =>
-        {
-            Some(x.class_cmp(y))
-        }
+        (RExpr::ConstHost(x), RExpr::ConstHost(y)) => host_const_cmp(x, y),
         _ => None,
     }
 }
@@ -1581,7 +1586,6 @@ fn estimator_bound_src_cmp(
     match (a.as_ref(), b.as_ref()) {
         (BoundSrc::Int(x), BoundSrc::Int(y)) => Some(x.cmp(y)),
         (BoundSrc::Bool(x), BoundSrc::Bool(y)) => Some(x.cmp(y)),
-        (BoundSrc::Uuid(x), BoundSrc::Uuid(y)) => Some(x.cmp(y)),
         (BoundSrc::Timestamp(x), BoundSrc::Timestamp(y)) => Some(x.cmp(y)),
         (BoundSrc::Date(x), BoundSrc::Date(y)) => Some(x.cmp(y)),
         (BoundSrc::Time(x), BoundSrc::Time(y)) => Some(x.cmp(y)),
@@ -1589,6 +1593,7 @@ fn estimator_bound_src_cmp(
         (BoundSrc::Bytea(x), BoundSrc::Bytea(y)) => Some(x.cmp(y)),
         (BoundSrc::Decimal(x), BoundSrc::Decimal(y)) => Some(x.cmp_value(y)),
         (BoundSrc::Interval(x), BoundSrc::Interval(y)) => Some(x.span().cmp(&y.span())),
+        (BoundSrc::Host(x), BoundSrc::Host(y)) => host_const_cmp(x, y),
         _ => None,
     }
 }
@@ -2548,7 +2553,6 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
-        | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
         | RExpr::ConstHost(_)
         | RExpr::ConstJsonPath(_)
@@ -2857,7 +2861,6 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
-        | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
         | RExpr::ConstHost(_)
         | RExpr::ConstJsonPath(_)
@@ -5464,7 +5467,6 @@ pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: 
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
-        | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
         | RExpr::ConstHost(_)
         | RExpr::ConstJsonPath(_)
@@ -5634,7 +5636,6 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
         ResolvedType::Bpchar => Type::Scalar(ScalarType::Bpchar),
         ResolvedType::Decimal => Type::Scalar(ScalarType::Decimal),
         ResolvedType::Bytea => Type::Scalar(ScalarType::Bytea),
-        ResolvedType::Uuid => Type::Scalar(ScalarType::Uuid),
         ResolvedType::Timestamp => Type::Scalar(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Type::Scalar(ScalarType::Timestamptz),
         ResolvedType::Interval => Type::Scalar(ScalarType::Interval),
@@ -6593,7 +6594,7 @@ pub(crate) fn is_keyable_scalar(ty: &Type) -> bool {
         || ty.is_text_like()
         || ty.is_bytea()
         || ty.is_decimal()
-        || ty.is_uuid()
+        || ty.is_uuid_type()
         || ty.is_timestamp()
         || ty.is_timestamptz()
         || ty.is_date()
@@ -7345,7 +7346,6 @@ pub(crate) fn const_source(
         RExpr::ConstNull => Some(BoundSrc::Null),
         RExpr::ConstInt(n) if pk_type.is_integer() => Some(BoundSrc::Int(*n)),
         RExpr::ConstBool(b) if pk_type.is_bool() => Some(BoundSrc::Bool(*b)),
-        RExpr::ConstUuid(u) if pk_type.is_uuid() => Some(BoundSrc::Uuid(*u)),
         RExpr::ConstTimestamp(m) if pk_type.is_timestamp() => Some(BoundSrc::Timestamp(*m)),
         RExpr::ConstTimestamptz(m) if pk_type.is_timestamptz() => Some(BoundSrc::Timestamp(*m)),
         RExpr::ConstDate(d) if pk_type.is_date() => Some(BoundSrc::Date(*d)),
@@ -8176,7 +8176,6 @@ pub(crate) fn encode_bound_key(
             }
         }
         BoundSrc::Bool(b) => BoundKey::Key(encode_bool(*b)),
-        BoundSrc::Uuid(u) => BoundKey::Key(u.to_vec()),
         BoundSrc::Timestamp(m) => BoundKey::Key(encode_int(pk_ty, *m)),
         BoundSrc::Date(d) => BoundKey::Key(encode_int(pk_ty, *d as i64)),
         BoundSrc::Time(t) => BoundKey::Key(encode_int(pk_ty, *t)),
@@ -8613,7 +8612,6 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
-        | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
         | RExpr::ConstHost(_)
         | RExpr::ConstTimestamp(_)

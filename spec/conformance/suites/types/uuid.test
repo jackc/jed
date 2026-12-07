@@ -6,7 +6,7 @@
 # nil UUID (all-zero) is a distinct, non-NULL value. A single-quoted literal adapts to a uuid
 # context (§6); malformed input traps 22P02. A literal in a NON-uuid context stays text. uuid
 # renders under the `T` tag. Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.is_null, query.is_distinct_from, query.order_by, expr.case, expr.coalesce, expr.greatest_least, types.i32, types.text, types.uuid, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.is_null, query.is_distinct_from, query.order_by, expr.case, expr.coalesce, expr.greatest_least, expr.json_query_fns, func.json_table, query.hypothetical_set_aggregate, types.i32, types.text, types.uuid, resource.cost_metering
 
 # uuid is a valid PRIMARY KEY (the first non-integer key type) — this CREATE succeeds.
 statement ok
@@ -277,3 +277,29 @@ SELECT CASE WHEN ref IS NULL THEN '00000000-0000-0000-0000-000000000009' ELSE re
 
 statement error 22P02
 SELECT CASE WHEN ref IS NULL THEN ref ELSE 'x' END FROM w
+
+# A uuid read from JSON (JSON_VALUE … RETURNING uuid, a JSON_TABLE uuid column) parses by uuid's input.
+query T nosort
+SELECT JSON_VALUE('{"a":"550e8400-e29b-41d4-a716-446655440000"}', '$.a' RETURNING uuid)
+----
+550e8400-e29b-41d4-a716-446655440000
+
+query T nosort
+SELECT u FROM JSON_TABLE('[{"u":"F47AC10B-58CC-4372-A567-0E02B2C3D479"}]', '$[*]' COLUMNS (u uuid PATH '$.u')) AS jt
+----
+f47ac10b-58cc-4372-a567-0e02b2c3d479
+
+# A bare literal as a hypothetical-set aggregate's argument takes the uuid key's type.
+query II nosort
+SELECT rank('550e8400-e29b-41d4-a716-446655440000') WITHIN GROUP (ORDER BY ref), dense_rank('ffffffff-ffff-ffff-ffff-ffffffffffff') WITHIN GROUP (ORDER BY ref) FROM w
+----
+3
+4
+
+# The literal elements of an ARRAY[…] beside a uuid take the uuid type, as beside any built-in type
+# (jed divergence: PostgreSQL types the constructor text[] and has no uuid = text operator).
+query T nosort
+SELECT id FROM w WHERE ref = ANY(ARRAY['f47ac10b-58cc-4372-a567-0e02b2c3d479', 'ffffffff-ffff-ffff-ffff-ffffffffffff']) ORDER BY id
+----
+00000000-0000-0000-0000-000000000004
+00000000-0000-0000-0000-000000000006

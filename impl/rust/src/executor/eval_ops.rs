@@ -1039,7 +1039,8 @@ pub(crate) fn scalar_for_param_hint(rt: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Bpchar => Some(ScalarType::Bpchar),
         ResolvedType::Decimal => Some(ScalarType::Decimal),
         ResolvedType::Bytea => Some(ScalarType::Bytea),
-        ResolvedType::Uuid => Some(ScalarType::Uuid),
+        // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
+        ResolvedType::Host(h) if h.is_uuid() => Some(ScalarType::Uuid),
         ResolvedType::Timestamp => Some(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
         ResolvedType::Date => Some(ScalarType::Date),
@@ -1334,7 +1335,6 @@ pub(crate) fn require_bool(ty: &ResolvedType, msg: &str) -> Result<()> {
         | ResolvedType::Bpchar
         | ResolvedType::Decimal
         | ResolvedType::Bytea
-        | ResolvedType::Uuid
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
@@ -1647,19 +1647,6 @@ pub(crate) fn decode_bytea_literal(s: &str) -> Result<Vec<u8>> {
     parse_bytea_hex(s).map_err(|msg| EngineError::new(SqlState::InvalidTextRepresentation, msg))
 }
 
-/// Decode a single-quoted literal's content as a uuid value via PostgreSQL-flexible input
-/// (`value::parse_uuid`), mapping malformed input to a `22P02` (invalid_text_representation).
-/// Used when a string literal adapts to a uuid context (types.md §6/§14); the trap is
-/// deterministic and fires at resolve time, before any scan.
-pub(crate) fn decode_uuid_literal(s: &str) -> Result<[u8; 16]> {
-    parse_uuid(s).map_err(|detail| {
-        EngineError::new(
-            SqlState::InvalidTextRepresentation,
-            format!("invalid input syntax for type uuid: {detail}"),
-        )
-    })
-}
-
 /// Coerce a string literal's content to the named scalar `target` at resolve time — the shared
 /// engine of the `type 'string'` typed literal and `CAST(<string literal> AS target)` (PG's
 /// text→T cast over a literal operand; spec/design/grammar.md §36, types.md §5). Every scalar is
@@ -1786,7 +1773,43 @@ pub(crate) fn resolve_container_assign(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<RExpr> {
-    let mut node = resolve_container_assign_ty(scope, &col.ty, &col.name, e, agg, params)?;
+    resolve_container_assign_as(scope, col, e, agg, params, AssignKind::Insert)
+}
+
+/// [`resolve_container_assign`] for an UPDATE-style assignment (UPDATE SET, ON CONFLICT DO UPDATE,
+/// MERGE UPDATE): a host column's type mismatch is the built-in scalar assignment's "cannot assign
+/// a value to column …" (layout-classes.md §13.1).
+pub(crate) fn resolve_container_update(
+    scope: &Scope,
+    col: &Column,
+    e: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<RExpr> {
+    resolve_container_assign_as(scope, col, e, agg, params, AssignKind::Update)
+}
+
+/// The statement a container assignment serves: it picks the type-mismatch message a host column
+/// reports, the one a built-in column reports in the same place (layout-classes.md §13.1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AssignKind {
+    /// INSERT VALUES / SELECT: "column … is of type … but expression is of type …".
+    Insert,
+    /// UPDATE SET and its kin: "cannot assign a value to column …".
+    Update,
+    /// DEFAULT / GENERATED: "… but default expression is of type …", unlocated.
+    Default,
+}
+
+fn resolve_container_assign_as(
+    scope: &Scope,
+    col: &Column,
+    e: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+    kind: AssignKind,
+) -> Result<RExpr> {
+    let mut node = resolve_container_assign_with(scope, &col.ty, &col.name, e, agg, params, kind)?;
     // An assigned value folds like any other expression (planner.md §3.7).
     fold::fold_constants(scope.catalog, &mut node);
     Ok(node)
@@ -1934,6 +1957,30 @@ pub(crate) fn resolve_container_assign_ty(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<RExpr> {
+    resolve_container_assign_with(scope, col_ty, col_name, e, agg, params, AssignKind::Insert)
+}
+
+/// [`resolve_container_assign_ty`] for a DEFAULT or a generation expression.
+pub(crate) fn resolve_container_default(
+    scope: &Scope,
+    col_ty: &Type,
+    col_name: &str,
+    e: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<RExpr> {
+    resolve_container_assign_with(scope, col_ty, col_name, e, agg, params, AssignKind::Default)
+}
+
+fn resolve_container_assign_with(
+    scope: &Scope,
+    col_ty: &Type,
+    col_name: &str,
+    e: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+    kind: AssignKind,
+) -> Result<RExpr> {
     let col_rt = resolved_type_of_col(col_ty, scope.catalog);
     // A bare string literal adapts to the container context (the same string-adapts-to-context
     // rule the cast and INSERT VALUES paths use).
@@ -2029,6 +2076,23 @@ pub(crate) fn resolve_container_assign_ty(
             Ok(n) => return Ok(n),
             Err(n) => node = n,
         }
+        match kind {
+            AssignKind::Update => {
+                return Err(assignment_error(format!(
+                    "cannot assign a value to column {col_name} of type {}",
+                    col_ty.canonical_name()
+                ))
+                .with_position(e.location().0));
+            }
+            AssignKind::Default => {
+                return Err(assignment_error(format!(
+                    "column {col_name} is of type {} but default expression is of type {}",
+                    col_ty.canonical_name(),
+                    ty.type_name()
+                )));
+            }
+            AssignKind::Insert => {}
+        }
     }
     // Ranges/arrays compare equal only over equal element types (ResolvedType's derived Eq compares
     // the boxed element), matching the comparison rule (ranges.md §6 / array.md §5).
@@ -2096,9 +2160,10 @@ pub(crate) fn coerce_string_literal(
             RExpr::ConstBytea(decode_bytea_literal(s)?),
             ResolvedType::Bytea,
         ),
+        // The preloaded type the uuid family names: its input (host-types.md §2.2).
         ScalarType::Uuid => (
-            RExpr::ConstUuid(decode_uuid_literal(s)?),
-            ResolvedType::Uuid,
+            RExpr::ConstHost(Value::Uuid(crate::host_type::uuid_in(s)?)),
+            ResolvedType::uuid(),
         ),
         // A `timestamp(p)` target rounds the parsed value (timestamp.md §8); a qualified interval
         // target reads the text under its qualifier and cuts it (interval.md §6.1).

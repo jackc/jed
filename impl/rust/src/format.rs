@@ -720,8 +720,22 @@ fn push_array_element_type(out: &mut Vec<u8>, elem: &Type, tm: TypmodParts) {
 /// Append `code 25 ‖ u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version ‖ u8 class
 /// ‖ u8 n (bytes only) ‖ u8 flags` — a host type's persisted identity and layout (host-types.md §8).
 pub(crate) fn push_host_type(out: &mut Vec<u8>, h: &crate::host_type::HostTypeRef) {
+    // A preloaded type (uuid) persists as its own stable type code alone (host-types.md §2.2).
+    if let Some(s) = preloaded_scalar(h) {
+        out.push(type_code_for_scalar(s));
+        return;
+    }
     out.push(crate::host_type::TYPE_CODE_HOST);
     push_host_descriptor(out, &h.name, &h.component_id, h.version, h.layout);
+}
+
+/// The family scalar a preloaded host type persists as (its stable type code — host-types.md §2.2),
+/// or `None` for a host-registered type (code 25 and its descriptor).
+fn preloaded_scalar(h: &crate::host_type::HostTypeRef) -> Option<ScalarType> {
+    h.entry
+        .as_ref()
+        .filter(|e| e.preloaded())
+        .and_then(|e| scalar_for_type_code(e.type_code))
 }
 
 /// The descriptor after a host type's code 25 (format v68): the identity, then `u8 class ‖ u8 n
@@ -877,7 +891,7 @@ fn read_array_element_type(buf: &[u8], pos: &mut usize) -> Result<(Type, TypmodP
     } else {
         let s = scalar_for_type_code(code).ok_or_else(|| corrupt("invalid array element code"))?;
         let tm = read_scalar_typmod(buf, pos, s)?;
-        Ok((Type::Scalar(s), tm))
+        Ok((Type::of_scalar(s), tm))
     }
 }
 
@@ -5837,6 +5851,96 @@ fn check_table_row_count(root_data_page: u32, row_count: i64) -> Result<()> {
 /// definition entry (format.md *Table definition entry*), whose key carries the name. The table's
 /// roots and row count are not here: they are its table state entry's
 /// (`catalog_tree::cat_state_body`).
+/// The scalar a column of type `ty` persists as under the scalar column entry: a scalar's own, or a
+/// preloaded host type's family scalar (host-types.md §2.2).
+fn stored_scalar(ty: &Type) -> Option<ScalarType> {
+    match ty {
+        Type::Scalar(s) => Some(*s),
+        Type::Host(h) => preloaded_scalar(h),
+        _ => None,
+    }
+}
+
+/// Append a scalar column's entry after its name: the stable type code, flags, typmod, default and
+/// collation (format.md). A column of a preloaded host type (uuid) takes this path with its family
+/// scalar — its stable type code, no code-25 descriptor (host-types.md §2.2).
+fn push_scalar_column(out: &mut Vec<u8>, col: &Column) {
+    let s = &stored_scalar(&col.ty).expect("a scalar or preloaded column type");
+    out.push(type_code_for_scalar(*s));
+    let mut flags = 0u8;
+    if col.not_null {
+        flags |= 0b10;
+    }
+    if col.default.is_some() {
+        flags |= 0b100;
+    }
+    if col.default_expr.is_some() {
+        // bit3 default_is_expr (v8) — mutually exclusive with bit2 (a column has at
+        // most one of a constant or an expression default — spec/fileformat/format.md).
+        flags |= 0b1000;
+    }
+    // bit4 is_identity + bit5 identity_always (v15) — an IDENTITY column also carries
+    // not_null (bit1) + the nextval expression default (bit3) — spec/design/sequences.md §13.
+    match col.identity {
+        Some(IdentityKind::Always) => flags |= 0b11_0000,
+        Some(IdentityKind::ByDefault) => flags |= 0b1_0000,
+        None => {}
+    }
+    // bit6 has_collation (v17) — a text column with a non-`C` effective collation
+    // (spec/design/collation.md §5); the name is appended after the default.
+    if col.collation.is_some() {
+        flags |= 0b100_0000;
+    }
+    // bit7 is_generated (v55) — a stored generated column, always with bit3: its
+    // generation expression takes the expr-text slot (generated-columns.md §9). bit0
+    // generated_virtual (v62) — a virtual generated column, only with bit7.
+    if col.generated.is_some() {
+        flags |= 0b1000_1000;
+        if col.generated_virtual {
+            flags |= 0b1;
+        }
+    }
+    out.push(flags);
+    // A decimal column appends its typmod (precision, scale) — only for type_code 6,
+    // so non-decimal entries are byte-unchanged. `precision 0` = unconstrained.
+    if s.is_decimal() {
+        let (precision, scale) = match col.decimal {
+            Some(t) => (t.precision, t.scale),
+            None => (0u16, 0i16),
+        };
+        out.extend_from_slice(&precision.to_be_bytes());
+        out.extend_from_slice(&scale.to_be_bytes());
+    }
+    // A text column appends its `varchar(n)` max length — only for type_code 4 (v22).
+    // `0` = unbounded, so a plain `text` column carries `0`. spec/design/types.md §15.
+    if s.is_text_like() {
+        out.extend_from_slice(&col.varchar_len.unwrap_or(0).to_be_bytes());
+    }
+    // A timestamp / timestamptz / interval column appends its precision / qualifier
+    // typmod (v43, spec/design/timestamp.md §8, interval.md §6.1).
+    push_temporal_typmod(out, *s, col.temporal);
+    // A column with a constant DEFAULT (flags bit2) appends its pre-evaluated default
+    // value via the value codec rows use — AFTER the typmod, presence-gated. A
+    // `DEFAULT NULL` is one 0x01. An EXPRESSION default (flags bit3, v8) instead
+    // appends its expr-text (u16 length + UTF-8) there — bit2/bit3 are exclusive.
+    if let Some(d) = &col.default {
+        // A column DEFAULT is always a scalar value (composite columns carry no
+        // default this slice — composite.md §12), so encode the scalar body directly.
+        out.extend_from_slice(&encode_scalar(*s, d));
+    } else if let Some(de) = col.default_expr.as_ref().or(col.generated.as_ref()) {
+        let et = de.expr_text.as_bytes();
+        out.extend_from_slice(&(et.len() as u16).to_be_bytes());
+        out.extend_from_slice(et);
+    }
+    // The effective collation name (v17, flags bit6) — last in the per-column entry, so
+    // a non-collated column is byte-unchanged (spec/design/collation.md §5).
+    if let Some(coll) = &col.collation {
+        let cb = coll.as_bytes();
+        out.extend_from_slice(&(cb.len() as u16).to_be_bytes());
+        out.extend_from_slice(cb);
+    }
+}
+
 fn table_entry_bytes(table: &Table) -> Vec<u8> {
     let mut out = Vec::new();
     let name = table.name.as_bytes();
@@ -5854,6 +5958,7 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
             continue;
         }
         match &col.ty {
+            Type::Host(h) if preloaded_scalar(h).is_some() => push_scalar_column(&mut out, col),
             Type::Composite(_) | Type::Enum(_) | Type::Host(_) => {
                 // A composite column (v9): type_code 14, then flags, then the type name in the
                 // typmod slot (spec/fileformat/format.md). A composite DEFAULT is always an
@@ -5964,81 +6069,7 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
             Type::Record(_) => {
                 unreachable!("an anonymous record is never stored (composite.md §1)")
             }
-            Type::Scalar(s) => {
-                out.push(type_code_for_scalar(*s));
-                let mut flags = 0u8;
-                if col.not_null {
-                    flags |= 0b10;
-                }
-                if col.default.is_some() {
-                    flags |= 0b100;
-                }
-                if col.default_expr.is_some() {
-                    // bit3 default_is_expr (v8) — mutually exclusive with bit2 (a column has at
-                    // most one of a constant or an expression default — spec/fileformat/format.md).
-                    flags |= 0b1000;
-                }
-                // bit4 is_identity + bit5 identity_always (v15) — an IDENTITY column also carries
-                // not_null (bit1) + the nextval expression default (bit3) — spec/design/sequences.md §13.
-                match col.identity {
-                    Some(IdentityKind::Always) => flags |= 0b11_0000,
-                    Some(IdentityKind::ByDefault) => flags |= 0b1_0000,
-                    None => {}
-                }
-                // bit6 has_collation (v17) — a text column with a non-`C` effective collation
-                // (spec/design/collation.md §5); the name is appended after the default.
-                if col.collation.is_some() {
-                    flags |= 0b100_0000;
-                }
-                // bit7 is_generated (v55) — a stored generated column, always with bit3: its
-                // generation expression takes the expr-text slot (generated-columns.md §9). bit0
-                // generated_virtual (v62) — a virtual generated column, only with bit7.
-                if col.generated.is_some() {
-                    flags |= 0b1000_1000;
-                    if col.generated_virtual {
-                        flags |= 0b1;
-                    }
-                }
-                out.push(flags);
-                // A decimal column appends its typmod (precision, scale) — only for type_code 6,
-                // so non-decimal entries are byte-unchanged. `precision 0` = unconstrained.
-                if s.is_decimal() {
-                    let (precision, scale) = match col.decimal {
-                        Some(t) => (t.precision, t.scale),
-                        None => (0u16, 0i16),
-                    };
-                    out.extend_from_slice(&precision.to_be_bytes());
-                    out.extend_from_slice(&scale.to_be_bytes());
-                }
-                // A text column appends its `varchar(n)` max length — only for type_code 4 (v22).
-                // `0` = unbounded, so a plain `text` column carries `0`. spec/design/types.md §15.
-                if s.is_text_like() {
-                    out.extend_from_slice(&col.varchar_len.unwrap_or(0).to_be_bytes());
-                }
-                // A timestamp / timestamptz / interval column appends its precision / qualifier
-                // typmod (v43, spec/design/timestamp.md §8, interval.md §6.1).
-                push_temporal_typmod(&mut out, *s, col.temporal);
-                // A column with a constant DEFAULT (flags bit2) appends its pre-evaluated default
-                // value via the value codec rows use — AFTER the typmod, presence-gated. A
-                // `DEFAULT NULL` is one 0x01. An EXPRESSION default (flags bit3, v8) instead
-                // appends its expr-text (u16 length + UTF-8) there — bit2/bit3 are exclusive.
-                if let Some(d) = &col.default {
-                    // A column DEFAULT is always a scalar value (composite columns carry no
-                    // default this slice — composite.md §12), so encode the scalar body directly.
-                    out.extend_from_slice(&encode_scalar(*s, d));
-                } else if let Some(de) = col.default_expr.as_ref().or(col.generated.as_ref()) {
-                    let et = de.expr_text.as_bytes();
-                    out.extend_from_slice(&(et.len() as u16).to_be_bytes());
-                    out.extend_from_slice(et);
-                }
-                // The effective collation name (v17, flags bit6) — last in the per-column entry, so
-                // a non-collated column is byte-unchanged (spec/design/collation.md §5).
-                if let Some(coll) = &col.collation {
-                    let cb = coll.as_bytes();
-                    out.extend_from_slice(&(cb.len() as u16).to_be_bytes());
-                    out.extend_from_slice(cb);
-                }
-            }
+            Type::Scalar(_) => push_scalar_column(&mut out, col),
         }
     }
     // The primary key (v5): count, then the member column ordinals in KEY order
@@ -8245,7 +8276,7 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
             (Type::Range(Box::new(elem)), None)
         } else {
             let s = scalar_for_type_code(tc).ok_or_else(|| corrupt("unknown field type code"))?;
-            (Type::Scalar(s), None)
+            (Type::of_scalar(s), None)
         };
         let flags = read_u8(buf, pos)?;
         if flags & !0b1 != 0 {
@@ -9139,7 +9170,7 @@ fn decode_domain_entry(buf: &[u8], pos: &mut usize) -> Result<crate::catalog::Do
                 varchar_len = (n != 0).then_some(n);
             }
             temporal = read_temporal_typmod(buf, pos, s)?;
-            Type::Scalar(s)
+            Type::of_scalar(s)
         }
     };
     let flags = read_u8(buf, pos)?;
@@ -9662,7 +9693,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
         };
         columns.push(Column {
             name: cname,
-            ty: Type::Scalar(ty),
+            ty: Type::of_scalar(ty),
             decimal,
             varchar_len,
             temporal,
@@ -10059,6 +10090,11 @@ fn read_host_inline(
     pos: &mut usize,
     mode: DecodeMode,
 ) -> Result<Value> {
+    if e.is_uuid() {
+        // The preloaded uuid, the most-read host value: its 16 bytes held inline (host-types.md
+        // §2.2), as the uuid family's scalar reads them.
+        return read_inline_scalar(ScalarType::Uuid, buf, pos, mode);
+    }
     if e.is_int() {
         return match read_inline_scalar(e.carrier(), buf, pos, mode)? {
             Value::Int(n) => Ok(crate::host_type::host_int_value_of(e, n)),

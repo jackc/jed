@@ -27,8 +27,6 @@ pub(crate) enum ResolvedType {
     Decimal,
     /// The bytea family (raw bytes); does not promote.
     Bytea,
-    /// The uuid family (fixed 16 bytes); does not promote. The first non-integer key type.
-    Uuid,
     /// The `timestamp` family (zoneless instant). Does not compare/cast to `Timestamptz`.
     Timestamp,
     /// The `timestamptz` family (UTC instant). Does not compare/cast to `Timestamp`.
@@ -101,6 +99,11 @@ pub(crate) struct CompositeRType {
 }
 
 impl ResolvedType {
+    /// The preloaded `uuid` type (host-types.md §2.2): a host type, the entry the uuid family names.
+    pub(crate) fn uuid() -> ResolvedType {
+        ResolvedType::Host(crate::host_type::uuid_entry().clone())
+    }
+
     /// Whether a `timestamptz` occurs anywhere in this type — itself, an array element, a composite
     /// field, or a range subtype, at any depth. Rendering such a value to text reads the session zone
     /// (timezones.md §9.5).
@@ -132,7 +135,6 @@ impl ResolvedType {
             ResolvedType::Bpchar => "bpchar".to_string(),
             ResolvedType::Decimal => "decimal".to_string(),
             ResolvedType::Bytea => "bytea".to_string(),
-            ResolvedType::Uuid => "uuid".to_string(),
             ResolvedType::Timestamp => "timestamp".to_string(),
             ResolvedType::Timestamptz => "timestamptz".to_string(),
             ResolvedType::Interval => "interval".to_string(),
@@ -161,9 +163,9 @@ impl ResolvedType {
     /// authoritative family-level subset of `store_value` and MUST agree with it: an integer
     /// assigns to an integer or decimal column (int→decimal widens), a decimal only to a decimal column
     /// (decimal→int is explicit-CAST only), text only to text (a text-typed expression never
-    /// becomes a uuid/bytea/datetime value without a CAST, as in PostgreSQL; a bare string literal
+    /// becomes a bytea/datetime value without a CAST, as in PostgreSQL; a bare string literal
     /// adapts before this gate — at resolve, or via [`string_literal_adapts_to`] for an
-    /// `INSERT ... SELECT` projection), boolean→boolean, uuid→uuid, bytea→bytea, JSON identities plus the
+    /// `INSERT ... SELECT` projection), boolean→boolean, bytea→bytea, JSON identities plus the
     /// assignment-only jsonb→json rendering cast, a timestamp only to a timestamp
     /// column and a timestamptz only to a timestamptz column (the two never cross — they do not
     /// even compare, timestamp.md), and a NULL-typed projection to any column (a NOT NULL target
@@ -190,7 +192,6 @@ impl ResolvedType {
             // text and bpchar assign to each other (the implicit casts, bpchar.md §6).
             ResolvedType::Text | ResolvedType::Bpchar => col_ty.is_text_like(),
             ResolvedType::Bytea => col_ty.is_bytea(),
-            ResolvedType::Uuid => col_ty.is_uuid(),
             ResolvedType::Json => col_ty.is_json(),
             ResolvedType::Jsonb => col_ty.is_jsonb() || col_ty.is_json(),
             // jsonpath columns remain unsupported (literal-only), so it is not storage-assignable.
@@ -213,8 +214,7 @@ impl ResolvedType {
 /// (22P02/22007/22008 on malformed input, before the source runs). PostgreSQL leaves such a literal `unknown` until it meets the target column
 /// (spec/design/grammar.md §24); a numeric or boolean target still rejects it (42804).
 pub(crate) fn string_literal_adapts_to(col_ty: ScalarType) -> bool {
-    col_ty.is_uuid()
-        || col_ty.is_bytea()
+    col_ty.is_bytea()
         || col_ty.is_timestamp()
         || col_ty.is_timestamptz()
         || col_ty.is_interval()
@@ -900,7 +900,6 @@ pub(crate) enum RExpr {
     ConstFloat32(f32),
     ConstFloat64(f64),
     ConstBytea(Vec<u8>),
-    ConstUuid([u8; 16]),
     /// A `json` constant — JSON text stored VERBATIM (spec/design/json.md §4), validated
     /// well-formed at resolve.
     ConstJson(String),
@@ -923,7 +922,7 @@ pub(crate) enum RExpr {
     /// An enum constant (spec/design/enum.md): the shared label entry of its type.
     ConstEnum(std::sync::Arc<crate::enum_type::EnumLabel>),
     /// A host-type constant (spec/design/host-types.md §3): a literal read by the type's input at
-    /// resolve. Holds a `Value::Host`.
+    /// resolve. Holds a `Value::Host`, or a `Value::Uuid` for the preloaded `uuid` (§2.2).
     ConstHost(Value),
     /// An enum support function — `enum_first` / `enum_last` / `enum_range` (spec/design/enum.md §6)
     /// — over the label table `ty` captured at resolve. Its arguments supply only their type (and,

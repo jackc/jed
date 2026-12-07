@@ -2261,15 +2261,15 @@ pub(crate) fn is_adaptable_operand(e: &Expr) -> bool {
 }
 
 /// The context type a sibling operand offers an adaptable operand. For an integer literal this
-/// is the integer width it adopts; for a string literal, `bytea`/`uuid`/`text` (so it can decode
-/// the hex/uuid input); a bind parameter additionally adopts a `decimal`/`boolean` sibling (a
+/// is the integer width it adopts; for a string literal, `bytea`/`text` (so it can decode the hex
+/// input; a host sibling, the preloaded uuid among them, reads a literal by its input on the host
+/// path instead — host-types.md §2.2); a bind parameter additionally adopts a `decimal`/`boolean` sibling (a
 /// literal ignores those — its arm keeps i64/text — so widening the mapping is safe). Only a
 /// bare NULL offers no context.
 pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
     match ty {
         ResolvedType::Int(t) => Some(*t),
         ResolvedType::Bytea => Some(ScalarType::Bytea),
-        ResolvedType::Uuid => Some(ScalarType::Uuid),
         ResolvedType::Text => Some(ScalarType::Text),
         // A bpchar sibling adapts a string literal (and a parameter) to bpchar (bpchar.md §5).
         ResolvedType::Bpchar => Some(ScalarType::Bpchar),
@@ -2285,8 +2285,11 @@ pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
-        | ResolvedType::Enum(_)
-        | ResolvedType::Host(_) => None,
+        | ResolvedType::Enum(_) => None,
+        // A preloaded type offers the scalar its family names (uuid), so a sibling literal or
+        // ARRAY[…] adapts to it as to a built-in type (host-types.md §2.2); a registered host type
+        // offers none.
+        ResolvedType::Host(h) => h.family_scalar(),
         // A datetime sibling offers its type so a string literal parses as that datetime.
         ResolvedType::Timestamp => Some(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
@@ -2450,7 +2453,6 @@ pub(crate) fn require_numeric_operand(ty: &ResolvedType) -> Result<()> {
         | ResolvedType::Text
         | ResolvedType::Bpchar
         | ResolvedType::Bytea
-        | ResolvedType::Uuid
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
@@ -2476,7 +2478,7 @@ pub(crate) fn require_numeric_operand(ty: &ResolvedType) -> Result<()> {
 pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Result<()> {
     use ResolvedType::{
         Array, Bool, Bytea, Composite, Date, Decimal, Float, Int, Interval, Json, JsonPath, Jsonb,
-        Null, Range, Text, Timestamp, Timestamptz, Uuid,
+        Null, Range, Text, Timestamp, Timestamptz,
     };
     match (lt, rt) {
         // json is NOT comparable: PostgreSQL ships no btree/hash operator class for `json`, so jed
@@ -2619,8 +2621,6 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         | (Decimal, Bool)
         | (Bool, Bytea)
         | (Bytea, Bool)
-        | (Bool, Uuid)
-        | (Uuid, Bool)
         | (Bool, ResolvedType::Host(_))
         | (ResolvedType::Host(_), Bool) => Err(type_error(
             "cannot compare a boolean value with a non-boolean value",
@@ -2628,43 +2628,37 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         (Int(_), Text) | (Text, Int(_)) | (Decimal, Text) | (Text, Decimal) => Err(type_error(
             "cannot compare a text value with a numeric value",
         )),
-        // bytea compares only with bytea (or NULL); bytea with a number, text, or uuid is a mismatch.
+        // bytea compares only with bytea (or NULL); bytea with a number, text, or a host type (uuid
+        // among them) is a mismatch.
         (Bytea, Int(_))
         | (Int(_), Bytea)
         | (Bytea, Decimal)
         | (Decimal, Bytea)
         | (Bytea, Text)
         | (Text, Bytea)
-        | (Bytea, Uuid)
-        | (Uuid, Bytea)
         | (Bytea, ResolvedType::Host(_))
         | (ResolvedType::Host(_), Bytea) => Err(type_error(
             "cannot compare a bytea value with a non-bytea value",
         )),
-        // uuid compares only with uuid (or NULL); uuid with a number or text is a mismatch
-        // (the uuid/bool and uuid/bytea pairs are caught above).
-        (Uuid, Int(_))
-        | (Int(_), Uuid)
-        | (Uuid, Decimal)
-        | (Decimal, Uuid)
-        | (Uuid, Text)
-        | (Text, Uuid)
-        | (Uuid, ResolvedType::Host(_))
-        | (ResolvedType::Host(_), Uuid) => Err(type_error(
-            "cannot compare a uuid value with a non-uuid value",
-        )),
-        // A host type is an island like uuid, checked at the same position (layout-classes.md
-        // §13.1): it compares only with its own type (an implicit cast reconciles two host types
-        // before this check, host-types.md §5.2) or a bare NULL; anything else is jed's
-        // cross-family 42804 (the families above report their own message, as against uuid).
+        // A host type (uuid among them, the preloaded one — host-types.md §2.2) is an island like
+        // bytea (layout-classes.md §13.1): it compares only with its own type (an implicit cast
+        // reconciles two host types before this check, host-types.md §5.2) or a bare NULL;
+        // anything else is jed's cross-family 42804 (the families above report their own message),
+        // naming the preloaded operand of a pair if there is one, else the left.
         (ResolvedType::Host(a), ResolvedType::Host(b)) if a.name == b.name => Ok(()),
         (ResolvedType::Host(_), Null) | (Null, ResolvedType::Host(_)) => Ok(()),
+        (ResolvedType::Host(a), ResolvedType::Host(b)) if b.preloaded() && !a.preloaded() => {
+            Err(type_error(format!(
+                "cannot compare a {} value with a non-{} value",
+                b.name, b.name
+            )))
+        }
         (ResolvedType::Host(h), _) | (_, ResolvedType::Host(h)) => Err(type_error(format!(
             "cannot compare a {} value with a non-{} value",
             h.name, h.name
         ))),
         // Same-family pairs (numeric/numeric incl. int↔decimal, text/text, bool/bool,
-        // bytea/bytea, uuid/uuid) and any pairing with a bare NULL literal are comparable.
+        // bytea/bytea) and any pairing with a bare NULL literal are comparable.
         _ => Ok(()),
     }
 }

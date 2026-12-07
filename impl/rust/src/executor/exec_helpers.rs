@@ -994,7 +994,7 @@ pub(crate) fn value_to_rexpr(v: &Value) -> RExpr {
         Value::Float32(f) => RExpr::ConstFloat32(*f),
         Value::Float64(f) => RExpr::ConstFloat64(*f),
         Value::Bytea(b) => RExpr::ConstBytea(b.clone()),
-        Value::Uuid(u) => RExpr::ConstUuid(*u),
+        Value::Uuid(_) => RExpr::ConstHost(v.clone()),
         Value::Timestamp(m) => RExpr::ConstTimestamp(*m),
         Value::Timestamptz(m) => RExpr::ConstTimestamptz(*m),
         Value::Date(d) => RExpr::ConstDate(*d),
@@ -1251,7 +1251,6 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
-        | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
         | RExpr::ConstHost(_)
         | RExpr::ConstJsonPath(_)
@@ -1463,7 +1462,6 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
-        | RExpr::ConstUuid(_)
         | RExpr::ConstEnum(_)
         | RExpr::ConstHost(_)
         | RExpr::ConstJsonPath(_)

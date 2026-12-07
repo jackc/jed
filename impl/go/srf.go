@@ -2019,7 +2019,8 @@ func coerceJSONMemberVerbatim(sub string, colTy dataType, tm typmod, env *evalEn
 	if !ok {
 		return NullValue(), nil
 	}
-	if _, ok := colTy.AsScalar(); !ok {
+	if _, ok := colTy.AsScalar(); !ok && !colTy.Host.preloaded() {
+		// A preloaded type (uuid) coerces by its scalar, as before it was a host type.
 		return Value{}, newError(FeatureNotSupported, "a composite/array record column is not supported yet")
 	}
 	st := colTy.ScalarTy()
@@ -2052,7 +2053,8 @@ func coerceJSONMemberVerbatim(sub string, colTy dataType, tm typmod, env *evalEn
 func coerceJSONMember(node *JSONNode, colTy dataType, tm typmod, env *evalEnv, m *costMeter) (Value, error) {
 	// A composite / array / range field type is a deferred 0A000 (only scalar / json / jsonb coerce
 	// this slice). R1's col-def list rejects these at resolve; R2's composite fields can carry one.
-	if _, ok := colTy.AsScalar(); !ok {
+	if _, ok := colTy.AsScalar(); !ok && !colTy.Host.preloaded() {
+		// A preloaded type (uuid) coerces by its scalar, as before it was a host type.
 		return Value{}, newError(FeatureNotSupported, "a composite/array record column is not supported yet")
 	}
 	st := colTy.ScalarTy()

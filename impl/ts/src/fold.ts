@@ -370,7 +370,6 @@ function foldConstant(e: RExpr): boolean {
     case "constBpchar":
     case "constDecimal":
     case "constBytea":
-    case "constUuid":
     case "constFloat":
     case "constDate":
     case "constTimestamp":
@@ -385,7 +384,8 @@ function foldConstant(e: RExpr): boolean {
 }
 
 // foldValueInDomain is the fold value domain (planner.md §3.7): NULL, the integers, decimal,
-// f32/f64, boolean, text, bytea, uuid, date, timestamp, interval, a host value, and arrays of those.
+// f32/f64, boolean, text, bytea, date, timestamp, interval, a host value (uuid's among them), and
+// arrays of those.
 // timestamptz is out: nearly every operation over it reads the session time zone.
 function foldValueInDomain(v: Value): boolean {
   switch (v.kind) {
@@ -395,7 +395,6 @@ function foldValueInDomain(v: Value): boolean {
     case "text":
     case "decimal":
     case "bytea":
-    case "uuid":
     case "f32":
     case "f64":
     case "date":

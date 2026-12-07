@@ -3,7 +3,14 @@
 // gates (§9) — mirrors impl/go/host_resolve.go.
 
 import type { AlterTable, BinaryOp, Expr } from "./ast.ts";
-import { type ColType, type Column, colTypeHost, hostColType, type Table } from "./catalog.ts";
+import {
+  type ColType,
+  type Column,
+  colTypeHost,
+  hostColType,
+  scalarColType,
+  type Table,
+} from "./catalog.ts";
 import type { Meter } from "./cost.ts";
 import { Environment } from "./environment.ts";
 import { EngineError, atPosition, engineError } from "./errors.ts";
@@ -31,10 +38,12 @@ import {
   type HostValue,
   hostOutput,
   parseHost,
+  preloadedNamed,
   sameSig,
   setBuiltinOperatorAcceptsHook,
   sigEqual,
   sigIsHost,
+  UUID_HOST,
 } from "./host_type.ts";
 import { isAdaptableOperand, resolveParamNode } from "./kernels.ts";
 import {
@@ -59,7 +68,7 @@ import {
 } from "./types.ts";
 import { typeError } from "./store.ts";
 import { castTrapClass } from "./trap_class.ts";
-import { textValue, type Value } from "./value.ts";
+import { bpcharValue, textValue, type Value } from "./value.ts";
 
 // ---- signature helpers -----------------------------------------------------------------------
 
@@ -69,10 +78,17 @@ export function hostRegistryOf(scope: Scope): HostFunctions | null {
   return scope.catalog.session.environment.hostFunctions();
 }
 
+// hostTypeNamed is the type entry SQL finds by name on the host-type path: a preloaded type, else a
+// registered host type (host-types.md §2.2).
+export function hostTypeNamed(reg: HostFunctions | null, name: string): HostTypeEntry | null {
+  return preloadedNamed(name) ?? reg?.hostType(name) ?? null;
+}
+
 // sigOfResolved maps a resolved type to a host signature type; null for a container, NULL or any
-// type no host signature can name.
+// type no host signature can name. A preloaded type is named by its built-in scalar (host-types.md
+// §2.2: a host function declares `uuid` as it declares any built-in type).
 export function sigOfResolved(t: ResolvedType): HostSig | null {
-  if (t.kind === "host") return t.t;
+  if (t.kind === "host") return t.t.scalar ?? t.t;
   return resolvedToScalar(t);
 }
 
@@ -83,7 +99,7 @@ export function sigResolved(t: HostSig): ResolvedType {
 
 // sigColType is a signature type as a storage type.
 export function sigColType(t: HostSig): ColType {
-  return typeof t === "string" ? { kind: "scalar", scalar: t } : hostColType(t);
+  return typeof t === "string" ? scalarColType(t) : hostColType(t);
 }
 
 // hostCallNode builds the call node of host function id: a function call named label, or (op) a
@@ -365,9 +381,8 @@ export function resolveHostCast(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } | null {
   const reg = hostRegistryOf(scope);
-  if (reg === null || reg.types.length === 0) return null;
   const inner = e.inner;
-  const h = reg.hostType(e.typeName);
+  const h = hostTypeNamed(reg, e.typeName);
   if (h !== null) {
     if (e.typeMod !== null) {
       throw engineError(
@@ -391,8 +406,8 @@ export function resolveHostCast(
       return { node: r.node, type: target };
     }
     const src = sigOfResolved(ity);
-    if (src !== null) {
-      const hc = reg.cast(src, h);
+    if (reg !== null && src !== null) {
+      const hc = reg.cast(src, h.scalar ?? h);
       if (hc !== null) {
         params.attemptUnsafe = true;
         return { node: hostCastNode(reg, hc, r.node), type: target };
@@ -400,6 +415,21 @@ export function resolveHostCast(
     }
     if (ity.kind === "text" || ity.kind === "bpchar") {
       return { node: { kind: "compositeCast", to: hostColType(h), operand: r.node }, type: target };
+    }
+    if (ity.kind === "bytea" && h === UUID_HOST) {
+      // bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
+      // types.md §14): the 16 raw bytes, 22P02 on another length.
+      return {
+        node: {
+          kind: "cast",
+          target: "uuid",
+          typmod: null,
+          varcharLen: null,
+          temporal: null,
+          operand: r.node,
+        },
+        type: target,
+      };
     }
     if (ity.kind === "enum") throw enumCastError(ity, h.name);
     // No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
@@ -409,7 +439,7 @@ export function resolveHostCast(
   // A host operand to a non-host target: a registered cast, else the I/O cast to text, else the
   // built-in cast resolution reports it exactly as for a built-in island source (layout-classes.md
   // §13.1): a target that names its accepted sources is 42804, any other 0A000.
-  if (isAdaptableOperand(inner)) return null;
+  if (reg === null || reg.types.length === 0 || isAdaptableOperand(inner)) return null;
   if (e.typeName.endsWith("[]")) return null;
   // Only an operand that resolves to a host type takes this path; resolving any other operand here
   // would resolve it twice, so peek only at a column-shaped or call-shaped one.
@@ -422,7 +452,7 @@ export function resolveHostCast(
     return null;
   }
   const [target, typmod, varcharLen, temporal] = resolveTypeAndTypmod(e.typeName, e.typeMod);
-  const hc = reg.cast(ity.t, target);
+  const hc = reg.cast(sigOfResolved(ity)!, target);
   if (hc !== null) {
     params.attemptUnsafe = true;
     let node = hostCastNode(reg, hc, r.node);
@@ -673,14 +703,28 @@ export function resolveHostArrayCast(
     if (c !== null) return { ...node, hostElem: "call", hostFn: c.fn };
   }
   const elemHost = colTypeHost(elemCol);
-  if (from.kind === "text" && elemHost !== null) return { ...node, hostElem: "input" };
-  if (
-    from.kind === "host" &&
+  const toTextLike =
     elemHost === null &&
     elemCol.kind === "scalar" &&
-    elemCol.scalar === "text"
+    (elemCol.scalar === "text" || elemCol.scalar === "bpchar");
+  // text / bpchar → host: the type's input per element (a bpchar element read padded, as by every
+  // built-in input cast — bpchar.md §6).
+  if ((from.kind === "text" || from.kind === "bpchar") && elemHost !== null) {
+    return { ...node, hostElem: "input" };
+  }
+  // host → text / bpchar: the type's output per element, as the scalar element cast renders.
+  if (from.kind === "host" && toTextLike) return { ...node, hostElem: "output" };
+  // bytea ⇄ uuid, jed's intrinsic casts bound to the preloaded type (host-types.md §2.2): the
+  // scalar element cast.
+  if (
+    (from.kind === "bytea" && elemHost === UUID_HOST) ||
+    (from.kind === "host" &&
+      from.t === UUID_HOST &&
+      elemHost === null &&
+      elemCol.kind === "scalar" &&
+      elemCol.scalar === "bytea")
   ) {
-    return { ...node, hostElem: "output" };
+    return node;
   }
   throw typeError(`cannot cast ${rtName(from)}[] to ${rtName(to)}[]`);
 }
@@ -711,6 +755,13 @@ export function evalHostArrayCast(
     } else if (e.hostElem === "input") {
       const h = colTypeHost(e.toElem!)!;
       out.push(parseHost(h, (el as Value & { kind: "text" }).text));
+    } else if (
+      e.toElem !== undefined &&
+      e.toElem !== null &&
+      e.toElem.kind === "scalar" &&
+      e.toElem.scalar === "bpchar"
+    ) {
+      out.push(bpcharValue(hostOutput(el as HostValue)));
     } else {
       out.push(textValue(hostOutput(el as HostValue)));
     }

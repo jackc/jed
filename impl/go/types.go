@@ -553,9 +553,12 @@ func (t dataType) ScalarTy() scalarType {
 			"path must branch before this point (spec/design/enum.md)")
 	}
 	if t.Host != nil {
-		// A host type takes its class's carrier for every byte rule (spec/design/host-types.md §8):
-		// a preloaded type's is the scalar its stable type code names (uuid: bytes(16), code 8).
-		return hostClassCarrier(hostClassOfCode[t.Host.ClassCode])
+		// A preloaded type is the scalar its stable type code names (uuid: bytes(16), code 8,
+		// spec/design/host-types.md §2.2); a host-registered type answers bytea here, as before.
+		if t.Host.preloaded() {
+			return t.Host.entry.scalar
+		}
+		return scalarBytea
 	}
 	return t.Scalar
 }

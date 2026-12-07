@@ -53,6 +53,11 @@ GiST operator class of its own can still be indexed `USING gist` for `=` and use
 `EXCLUDE (col WITH =)`, as the built-in integers and `uuid` can. An array of any host type takes a
 GIN index (`array_ops`), as an array of the built-in type of its class does.
 
+The built-in `uuid` is itself a type of class `bytes(16)` that every Environment has preloaded: it
+runs on the same path as a host type, so a host type of that class behaves exactly as `uuid` does.
+Its name stays reserved (registering a type named `uuid` is `42710`), it keeps its own functions and
+its `bytea` casts, and the API still reads and binds it as a uuid, not as a host value.
+
 | | Go | Rust | TypeScript |
 |---|---|---|---|
 | integer type | `jed.NewHostIntType(name, component, jed.HostInt64, input, output)` | `HostType::new_int(name, component, HostIntClass::Int64, input, output)` | `{ …, class: "int64" }` |

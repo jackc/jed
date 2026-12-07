@@ -2186,7 +2186,6 @@ pub(crate) fn resolve_boolean_filter_unfolded(
         | ResolvedType::Bpchar
         | ResolvedType::Decimal
         | ResolvedType::Bytea
-        | ResolvedType::Uuid
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
@@ -2387,7 +2386,7 @@ impl ParamTypes {
     /// Unifies with any prior inference for the same index: equal types agree, two integer
     /// widths widen to the wider, an incompatible concrete pair is 42804.
     pub(crate) fn note(&mut self, idx0: usize, ty: Option<ScalarType>) -> Result<()> {
-        self.note_col(idx0, ty.map(ColType::Scalar))
+        self.note_col(idx0, ty.map(ColType::of_scalar))
     }
 
     /// Record that `$(idx0+1)` appears with context type `ty`, a scalar or a container (`None` = no
@@ -2583,7 +2582,7 @@ fn unified_param_type(unified: &ResolvedType) -> Option<ColType> {
     match unified {
         ResolvedType::Enum(t) => Some(ColType::Enum(t.clone())),
         ResolvedType::Host(h) => Some(ColType::Host(h.clone())),
-        other => scalar_for_param_hint(other).map(ColType::Scalar),
+        other => scalar_for_param_hint(other).map(ColType::of_scalar),
     }
 }
 
@@ -2617,7 +2616,7 @@ pub(crate) fn container_param_type(scope: &Scope, rt: &ResolvedType) -> Option<C
 /// scalar or a named composite (an array of arrays or ranges is not a jed type).
 pub(crate) fn array_param_elem(scope: &Scope, t: &ResolvedType) -> Option<ColType> {
     if let Some(s) = ctx_of(t) {
-        return Some(ColType::Scalar(s));
+        return Some(ColType::of_scalar(s));
     }
     match t {
         ResolvedType::Composite(_) | ResolvedType::Enum(_) | ResolvedType::Host(_) => {
@@ -3000,8 +2999,7 @@ pub(crate) fn render_bound_src(src: &BoundSrc) -> String {
         BoundSrc::Float32(v) => Value::Float32(*v).render(),
         BoundSrc::Float64(v) => Value::Float64(*v).render(),
         BoundSrc::Text(s) => quote_explain_text(s),
-        BoundSrc::Uuid(_)
-        | BoundSrc::Timestamp(_)
+        BoundSrc::Timestamp(_)
         | BoundSrc::Date(_)
         | BoundSrc::Time(_)
         | BoundSrc::Bytea(_)
@@ -3428,7 +3426,6 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::ConstFloat32(f) => Value::Float32(*f).render(),
         RExpr::ConstFloat64(f) => Value::Float64(*f).render(),
         RExpr::ConstBytea(b) => quote_explain_text(&Value::Bytea(b.clone()).render()),
-        RExpr::ConstUuid(u) => quote_explain_text(&Value::Uuid(*u).render()),
         RExpr::ConstEnum(e) => quote_explain_text(&e.label),
         // A host constant renders as its quoted output, as a built-in constant does (host-types.md §3).
         RExpr::ConstHost(v) => quote_explain_text(&v.render()),
@@ -5062,8 +5059,9 @@ pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
         ResolvedType::Decimal
     } else if ty.is_bytea() {
         ResolvedType::Bytea
-    } else if ty.is_uuid() {
-        ResolvedType::Uuid
+    } else if ty == ScalarType::Uuid {
+        // The scalar the uuid family names is the preloaded uuid type (host-types.md §2.2).
+        ResolvedType::uuid()
     } else if ty.is_timestamp() {
         ResolvedType::Timestamp
     } else if ty.is_timestamptz() {
@@ -5733,7 +5731,6 @@ fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
         | ResolvedType::Text
         | ResolvedType::Bpchar
         | ResolvedType::Bytea
-        | ResolvedType::Uuid
         | ResolvedType::Timestamp
         | ResolvedType::Timestamptz
         | ResolvedType::Date
@@ -6029,7 +6026,7 @@ fn resolve_node(
                 Some(t) => resolved_type_of(t),
                 None => ResolvedType::Null,
             };
-            resolve_param_node(scope, *n1, ctx.map(ColType::Scalar), rty, params)
+            resolve_param_node(scope, *n1, ctx.map(ColType::of_scalar), rty, params)
         }),
         Expr::FuncCall {
             name,
@@ -6218,9 +6215,10 @@ fn resolve_node(
                     RExpr::ConstBytea(decode_bytea_literal(s)?),
                     ResolvedType::Bytea,
                 )),
-                Some(t) if t.is_uuid() => Ok((
-                    RExpr::ConstUuid(decode_uuid_literal(s)?),
-                    ResolvedType::Uuid,
+                // A preloaded type's context (the uuid family): its input (host-types.md §2.2).
+                Some(ScalarType::Uuid) => Ok((
+                    RExpr::ConstHost(Value::Uuid(crate::host_type::uuid_in(s)?)),
+                    ResolvedType::uuid(),
                 )),
                 Some(t) if t.is_timestamp() => Ok((
                     RExpr::ConstTimestamp(parse_timestamp(s)?),
@@ -6347,7 +6345,7 @@ fn resolve_node(
             }
             // A host type name (`inet '10.0.0.1'`) reads the string by the type's input
             // (host-types.md §3).
-            if let Some(h) = host_registry(scope).hosts.host_type(type_name) {
+            if let Some(h) = host_registry(scope).hosts.named(type_name) {
                 let v =
                     crate::host_type::parse_host(h, text).map_err(|e| e.with_position(pos.0))?;
                 return Ok((RExpr::ConstHost(v), ResolvedType::Host(h.clone())));
@@ -6587,9 +6585,11 @@ fn resolve_node(
                     if let Some(base) = type_name.strip_suffix("[]") {
                         let (elem_col, elem_rt, elem_ty): (ColType, ResolvedType, Type) =
                             match ScalarType::from_name(base) {
-                                Some(s) => {
-                                    (ColType::Scalar(s), resolved_type_of(s), Type::Scalar(s))
-                                }
+                                Some(s) => (
+                                    ColType::of_scalar(s),
+                                    resolved_type_of(s),
+                                    Type::of_scalar(s),
+                                ),
                                 None => match scope.catalog.read_snap().user_type(base) {
                                     Some(cty) => {
                                         scope.catalog.trace_type(base);
@@ -7124,7 +7124,20 @@ fn resolve_node(
                             ResolvedType::Null | ResolvedType::Bytea => {
                                 Ok((rinner, ResolvedType::Bytea))
                             }
-                            ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Uuid => Ok((
+                            ResolvedType::Text | ResolvedType::Bpchar => Ok((
+                                RExpr::Cast {
+                                    inner: Box::new(rinner),
+                                    target,
+                                    typmod: None,
+                                    varchar_len: None,
+                                    trap: TrapClass::May,
+                                    temporal: None,
+                                },
+                                ResolvedType::Bytea,
+                            )),
+                            // uuid → bytea is jed's intrinsic cast bound to the preloaded type
+                            // (host-types.md §2.2).
+                            ResolvedType::Host(ref h) if h.is_uuid() => Ok((
                                 RExpr::Cast {
                                     inner: Box::new(rinner),
                                     target,
@@ -7140,44 +7153,6 @@ fn resolve_node(
                             }
                             _ => Err(type_error(format!(
                                 "cannot cast {} to bytea",
-                                ity.type_name()
-                            ))),
-                        };
-                    }
-                    // The uuid cast slice (spec/types/casts.toml, types.md §14): a uuid TARGET from a runtime
-                    // text or bytea expression. text → uuid runs uuid_in at eval (22P02 on malformed);
-                    // bytea → uuid takes the 16 raw bytes (22P02 on a length ≠ 16) — a jed cast PG lacks. A
-                    // string LITERAL operand was already coerced above (the §6 adaptation); `$1::uuid`
-                    // declares the param as uuid; a NULL adapts; a uuid operand is the identity.
-                    if target.is_uuid() {
-                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                            let (rinner, _) =
-                                resolve(scope, inner, Some(ScalarType::Uuid), agg, params)?;
-                            return Ok((rinner, ResolvedType::Uuid));
-                        }
-                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                        return match ity {
-                            ResolvedType::Null | ResolvedType::Uuid => {
-                                Ok((rinner, ResolvedType::Uuid))
-                            }
-                            ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Bytea => {
-                                Ok((
-                                    RExpr::Cast {
-                                        inner: Box::new(rinner),
-                                        target,
-                                        typmod: None,
-                                        varchar_len: None,
-                                        trap: TrapClass::May,
-                                        temporal: None,
-                                    },
-                                    ResolvedType::Uuid,
-                                ))
-                            }
-                            ResolvedType::Enum(_) => {
-                                Err(enum_cast_error(&ity, target.canonical_name()))
-                            }
-                            _ => Err(type_error(format!(
-                                "cannot cast {} to uuid",
                                 ity.type_name()
                             ))),
                         };
@@ -7411,13 +7386,6 @@ fn resolve_node(
                                 "casting from bytea is not supported yet",
                             ));
                         }
-                        // Casting FROM uuid is likewise deferred (0A000).
-                        ResolvedType::Uuid => {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                "casting from uuid is not supported yet",
-                            ));
-                        }
                         // Casting FROM a timestamp is likewise deferred (0A000).
                         ResolvedType::Timestamp | ResolvedType::Timestamptz => {
                             return Err(EngineError::new(
@@ -7451,7 +7419,8 @@ fn resolve_node(
                         ResolvedType::Enum(_) => {
                             return Err(enum_cast_error(&ity, target.canonical_name()));
                         }
-                        // So is casting FROM a host type with no registered cast to the target
+                        // So is casting FROM a host type (uuid among them, the preloaded one —
+                        // host-types.md §2.2) with no registered cast to the target
                         // (layout-classes.md §13.1; resolve_host_cast resolved every cast that exists).
                         ResolvedType::Host(ref h) => {
                             return Err(EngineError::new(
@@ -8038,10 +8007,11 @@ fn resolve_node(
                 None => (RExpr::ConstNull, ResolvedType::Null),
             };
             result_types.push(ety);
-            // A bare string literal result beside an enum one reads as that enum (enum.md §2).
+            // A bare string literal result beside an enum one reads as that enum (enum.md §2), and
+            // beside a host one (uuid included) by that type's input (host-types.md §3).
             if result_types
                 .iter()
-                .any(|t| matches!(t, ResolvedType::Enum(_)))
+                .any(|t| matches!(t, ResolvedType::Enum(_) | ResolvedType::Host(_)))
             {
                 let null = Expr::Literal(Literal::Null, SrcPos::NONE);
                 let mut exprs: Vec<&Expr> = whens.iter().map(|(_, res)| res).collect();
@@ -9075,7 +9045,6 @@ pub(crate) fn cast_to_text(
         | ResolvedType::Float(_)
         | ResolvedType::Bool
         | ResolvedType::Bytea
-        | ResolvedType::Uuid
         | ResolvedType::Timestamp
         | ResolvedType::Date
         | ResolvedType::Time
@@ -9083,6 +9052,10 @@ pub(crate) fn cast_to_text(
         | ResolvedType::Json
         | ResolvedType::Jsonb
         | ResolvedType::JsonPath => Ok(cast(rinner)),
+        // host → text / varchar(n) runs the type's output (host-types.md §5.1; the preloaded
+        // uuid's is uuid_out, §2.2): immutable, and trap-free with equal results for equal values
+        // (layout-classes.md §13.1, [`cast_trap_class`]).
+        ResolvedType::Host(_) => Ok(cast(rinner)),
         // array → text (spec/design/array.md §7): `array_out` renders `{…}` per row. Explicit
         // only — like the scalar casts above. Handled by `ArrayCast`. A `timestamptz` anywhere in
         // the element type renders in the session zone, so the cast is then STABLE (timezones.md
@@ -9130,26 +9103,6 @@ pub(crate) fn cast_to_text(
             };
             Ok(match varchar_len {
                 Some(_) => cast(node),
-                None => node,
-            })
-        }
-        // host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable, and
-        // trap-free with equal results for equal values, as uuid → text (layout-classes.md §13.1).
-        ResolvedType::Host(_) => {
-            let node = RExpr::CompositeCast {
-                inner: Box::new(rinner),
-                to: None,
-                trap: TrapClass::None,
-            };
-            Ok(match varchar_len {
-                Some(_) => RExpr::Cast {
-                    inner: Box::new(node),
-                    target,
-                    typmod: None,
-                    varchar_len,
-                    trap: TrapClass::None,
-                    temporal: None,
-                },
                 None => node,
             })
         }

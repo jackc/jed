@@ -940,7 +940,6 @@ pub(crate) fn type_from_resolved(rt: &ResolvedType) -> Result<Type> {
         ResolvedType::Bpchar => Type::Scalar(ScalarType::Bpchar),
         ResolvedType::Decimal => Type::Scalar(ScalarType::Decimal),
         ResolvedType::Bytea => Type::Scalar(ScalarType::Bytea),
-        ResolvedType::Uuid => Type::Scalar(ScalarType::Uuid),
         ResolvedType::Json => Type::Scalar(ScalarType::Json),
         ResolvedType::JsonPath => Type::Scalar(ScalarType::JsonPath),
         ResolvedType::Jsonb => Type::Scalar(ScalarType::Jsonb),

@@ -296,6 +296,9 @@ pub struct HostTypeEntry {
     pub(crate) gist: Option<Arc<HostGistEntry>>,
     /// The reason the type cannot be used (`None` for a registered type).
     pub(crate) unavailable: Option<String>,
+    /// A preloaded type's stable type code (host-types.md §2.2: `uuid` = 8); 0 for a
+    /// host-registered type or a placeholder.
+    pub(crate) type_code: u8,
     /// The process-local id a spilled value carries (assigned on first spill).
     spill_id: OnceLock<u32>,
 }
@@ -319,8 +322,31 @@ impl HostTypeEntry {
             int_output: None,
             gist: None,
             unavailable: Some(reason.into()),
+            type_code: 0,
             spill_id: OnceLock::new(),
         }))
+    }
+
+    /// Whether this is one of jed's preloaded types (host-types.md §2.2): a built-in name,
+    /// persisted by its stable type code, always available, never a host value at the API.
+    pub(crate) fn preloaded(&self) -> bool {
+        self.type_code != 0
+    }
+
+    /// Whether this is the preloaded `uuid` (host-types.md §2.2), whose values are held inline as
+    /// [`Value::Uuid`].
+    pub(crate) fn is_uuid(&self) -> bool {
+        self.type_code == UUID_TYPE_CODE
+    }
+
+    /// The scalar a preloaded type's catalog family names (uuid: `ScalarType::Uuid`), the context a
+    /// sibling literal adapts to as to a built-in type (host-types.md §2.2); `None` for a
+    /// host-registered type.
+    pub(crate) fn family_scalar(&self) -> Option<ScalarType> {
+        match self.type_code {
+            UUID_TYPE_CODE => Some(ScalarType::Uuid),
+            _ => None,
+        }
     }
 
     /// The entry's layout class.
@@ -413,6 +439,7 @@ impl HostTypeEntry {
             int_output: self.int_output.clone(),
             gist: self.gist.clone(),
             unavailable: self.unavailable.clone(),
+            type_code: self.type_code,
             spill_id: OnceLock::new(),
         }
     }
@@ -550,6 +577,57 @@ pub(crate) const MAX_HOST_GIST_BOUND: usize = 1024;
 /// The stable type code of a host type (host-types.md §8, format v67).
 pub(crate) const TYPE_CODE_HOST: u8 = 25;
 
+/// `uuid`'s stable type code (format.md), the code its preloaded entry persists by
+/// (host-types.md §2.2): never a code-25 descriptor.
+pub(crate) const UUID_TYPE_CODE: u8 = 8;
+
+/// The preloaded `uuid` (layout-classes.md §13.2, host-types.md §2.2): class `bytes(16)` with
+/// `uuid_in`/`uuid_out` as its input and output, entered before any host registration. Its values
+/// are held inline as [`Value::Uuid`] (no type handle per value, as a built-in scalar's).
+pub(crate) fn uuid_entry() -> &'static HostEntry {
+    static UUID: OnceLock<HostEntry> = OnceLock::new();
+    UUID.get_or_init(|| {
+        HostEntry(Arc::new(HostTypeEntry {
+            name: "uuid".to_string(),
+            component_id: "jed".to_string(),
+            version: 0,
+            layout: HostLayout::of_class(LayoutClass::Bytes, 16),
+            input: Some(Arc::new(|text: &str| uuid_in(text).map(|b| b.to_vec()))),
+            output: Some(Arc::new(|body: &[u8]| match <&[u8; 16]>::try_from(body) {
+                Ok(u) => crate::value::render_uuid(u),
+                Err(_) => String::new(),
+            })),
+            int_input: None,
+            int_output: None,
+            gist: None,
+            unavailable: None,
+            type_code: UUID_TYPE_CODE,
+            spill_id: OnceLock::new(),
+        }))
+    })
+}
+
+/// The persisted reference of a `uuid` column, field or element type: the preloaded entry, bound.
+pub(crate) fn uuid_type_ref() -> HostTypeRef {
+    HostTypeRef::of_entry(uuid_entry())
+}
+
+/// `uuid_in` (types.md §14): PostgreSQL's flexible uuid input over text, `22P02` on malformed
+/// input. The preloaded `uuid`'s input.
+pub(crate) fn uuid_in(text: &str) -> Result<[u8; 16]> {
+    crate::value::parse_uuid(text).map_err(|detail| {
+        EngineError::new(
+            SqlState::InvalidTextRepresentation,
+            format!("invalid input syntax for type uuid: {detail}"),
+        )
+    })
+}
+
+/// The preloaded type named `name` (the canonical name; `uuid` has no alias), if any.
+pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
+    (name == "uuid").then(uuid_entry)
+}
+
 /// The descriptor flags bit 6: the type registers its own GiST opclass, so a GiST index over it uses
 /// the host bound codec, not the scalar `=` opclass's (layout-classes.md §9, host-types.md §8).
 /// Bits 0–5 are layout-classes.md §9's, for later steps, and read as `XX001`.
@@ -681,7 +759,12 @@ impl PartialEq for SigType {
 impl Eq for SigType {}
 
 impl SigType {
+    /// The signature type of a type entry. A preloaded type is the built-in scalar its catalog
+    /// family names (`uuid`), as a host function declares it by name (host-types.md §2.2).
     pub(crate) fn of_entry(e: &HostTypeEntry) -> SigType {
+        if e.is_uuid() {
+            return SigType::Scalar(ScalarType::Uuid);
+        }
         SigType::Host(Arc::new(HostIdent {
             name: e.name.clone(),
             component_id: e.component_id.clone(),
@@ -761,6 +844,12 @@ impl HostTypeRef {
     /// Whether the scalar `=` GiST opclass serves a column of this type ([`HostLayout::gist_scalar`]).
     pub(crate) fn gist_scalar(&self) -> bool {
         self.layout.gist_scalar()
+    }
+
+    /// Whether this references a preloaded type (host-types.md §2.2), persisted by its stable type
+    /// code.
+    pub(crate) fn preloaded(&self) -> bool {
+        self.entry.as_ref().is_some_and(|e| e.preloaded())
     }
 
     /// The type's name.
@@ -916,6 +1005,7 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         int_output: None,
         gist: None,
         unavailable: Some("a value built by name".to_string()),
+        type_code: 0,
         spill_id: OnceLock::new(),
     }));
     all.push(e.clone());
@@ -942,6 +1032,12 @@ pub(crate) fn spill_entry(id: u32) -> Option<HostEntry> {
 
 /// A host value of a registered (or placeholder) type of a bytes class (`varbytes`, `bytes(n)`).
 pub(crate) fn host_value_of(e: &HostEntry, body: Vec<u8>) -> Value {
+    if e.is_uuid()
+        && let Ok(u) = <[u8; 16]>::try_from(body.as_slice())
+    {
+        // The preloaded uuid's values are held inline (host-types.md §2.2).
+        return Value::Uuid(u);
+    }
     Value::Host(HostValue {
         ty: e.clone(),
         repr: HostRepr::Body(body),
@@ -986,6 +1082,13 @@ pub(crate) fn bind_host(v: Value, e: &HostEntry) -> Result<Value> {
                     ),
                 ));
             }
+            if e.is_uuid()
+                && let HostRepr::Body(b) = &h.repr
+                && let Ok(u) = <[u8; 16]>::try_from(b.as_slice())
+            {
+                // A uuid built by name is the preloaded type's inline value (host-types.md §2.2).
+                return Ok(Value::Uuid(u));
+            }
             match &h.repr {
                 HostRepr::Int(n) if e.is_int() => e.check_int(*n)?,
                 HostRepr::Body(b) if !e.is_int() => e.check_bytes(b.len())?,
@@ -1006,6 +1109,10 @@ pub(crate) fn bind_host(v: Value, e: &HostEntry) -> Result<Value> {
 /// Run a host type's input over text (the I/O cast, a literal, a text parameter). The result is
 /// checked against the class (host-types.md §2.1).
 pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
+    if e.is_uuid() {
+        // The preloaded uuid: uuid_in straight to the inline value (host-types.md §2.2).
+        return Ok(Value::Uuid(uuid_in(text)?));
+    }
     if e.unavailable.is_some() {
         return Err(e.unavailable_err());
     }
@@ -1113,6 +1220,25 @@ impl HostTypeRegistry {
         self.types.iter().find(|e| e.name == name)
     }
 
+    /// The type entry SQL finds by name on the host-type path: a preloaded type, else a registered
+    /// host type (host-types.md §2.2).
+    pub(crate) fn named(&self, name: &str) -> Option<&HostEntry> {
+        match preloaded_named(name) {
+            Some(e) => Some(e),
+            None => self.host_type(name),
+        }
+    }
+
+    /// Whether a registered assignment or implicit cast stores a non-host value into host type `e`
+    /// (host-types.md §5.2).
+    pub(crate) fn stores_non_host_into(&self, e: &HostTypeEntry) -> bool {
+        self.casts.iter().any(|c| {
+            c.context != CastContext::Explicit
+                && !c.source.is_host()
+                && c.target.host_name() == Some(e.name.as_str())
+        })
+    }
+
     /// Bind a persisted host type identity to this registry: the registered entry when the name,
     /// component, version and layout (class, width, own-GiST flag) match, else an unavailable
     /// placeholder naming the reason (§9).
@@ -1217,6 +1343,7 @@ impl HostTypeRegistry {
             int_output: t.int_output,
             gist: None,
             unavailable: None,
+            type_code: 0,
             spill_id: OnceLock::new(),
         })));
         Ok(())

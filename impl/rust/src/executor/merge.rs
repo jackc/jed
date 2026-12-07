@@ -789,7 +789,7 @@ impl Engine {
                     .and_then(Option::take)
                     .unwrap_or_else(|| value_to_rexpr(col.default.as_ref().unwrap_or(&Value::Null)))
             } else if col_type.is_some() {
-                resolve_container_assign(scope, col, &a.value, &mut AggCtx::Forbidden, ptypes)?
+                resolve_container_update(scope, col, &a.value, &mut AggCtx::Forbidden, ptypes)?
             } else {
                 resolve_scalar_assign(scope, &a.value, target, &a.column, ptypes)?
             };

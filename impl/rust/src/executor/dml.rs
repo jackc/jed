@@ -683,6 +683,19 @@ impl Engine {
                 // input error at the literal before the source runs, even over a zero-row source
                 // (grammar.md §24).
                 for (i, col) in columns.iter().enumerate() {
+                    if let Type::Host(h) = &col.ty {
+                        // A host column reads the literal by its type's input now, as a built-in
+                        // string-native column does (layout-classes.md §13.1).
+                        if let Some(e) = h.entry.as_ref().filter(|e| e.unavailable.is_none())
+                            && let Some((text, loc)) = provided[i].and_then(|p| {
+                                super::plan_query::output_column_string_literal(&source, p)
+                            })
+                        {
+                            store_host(Value::Text(text.to_string()), e, false, &col.name)
+                                .map_err(|e| e.with_position(loc))?;
+                        }
+                        continue;
+                    }
                     let Type::Scalar(st) = col.ty else { continue };
                     if !super::string_literal_adapts_to(st) {
                         continue;
@@ -827,12 +840,20 @@ impl Engine {
                                     && !literal
                                     && *src != resolved_type_of_col(&col.ty, self)
                                 {
-                                    return Err(assignment_error(format!(
+                                    let err = assignment_error(format!(
                                         "column {} is of type {} but expression is of type {}",
                                         col.name,
                                         col.ty.canonical_name(),
                                         src.type_name(),
-                                    )));
+                                    ));
+                                    if col.ty.is_host() {
+                                        // Located at the source column, as a built-in column's
+                                        // mismatch is (layout-classes.md §13.1).
+                                        return Err(err.with_position(
+                                            super::plan_query::output_column_location(&source, p).0,
+                                        ));
+                                    }
+                                    return Err(err);
                                 }
                             }
                             Type::Composite(_)
@@ -909,15 +930,28 @@ impl Engine {
     }
 
     /// Make each literal slot of a `VALUES` row that targets a host-type column, other than a string
-    /// literal (the type's input reads it) or NULL, a general-expression slot: the literal then types
-    /// as it does in any expression and stores through a registered assignment or implicit cast, as
-    /// the same value from `INSERT … SELECT` does (host-types.md §5.2). Idempotent.
+    /// literal (the type's input reads it) or NULL, a general-expression slot when the registry
+    /// stores a non-host value into that type: the literal then types as it does in any expression
+    /// and stores through a registered assignment or implicit cast, as the same value from
+    /// `INSERT … SELECT` does (host-types.md §5.2). Without such a cast the slot stays a literal,
+    /// stored as a built-in column stores one (layout-classes.md §13.1). Idempotent.
     fn host_literal_slots(&self, ins: &mut Insert) {
         let Some(table) = self.table_scoped(ins.db.as_deref(), &ins.table) else {
             return;
         };
         let InsertSource::Values(rows) = &mut ins.source else {
             return;
+        };
+        // Only a host column whose type some registered assignment or implicit cast stores a
+        // non-host value into; without one the slot stays a literal, stored as a built-in column
+        // stores one (layout-classes.md §13.1).
+        let hosts = &self.session.env.functions().hosts;
+        let converts = |c: &Column| match &c.ty {
+            Type::Host(h) => h
+                .entry
+                .as_ref()
+                .is_some_and(|e| hosts.stores_non_host_into(e)),
+            _ => false,
         };
         let host_at: Vec<bool> = match &ins.columns {
             Some(names) => names
@@ -927,10 +961,10 @@ impl Engine {
                         .columns
                         .iter()
                         .find(|c| c.name == *n)
-                        .is_some_and(|c| c.ty.is_host())
+                        .is_some_and(converts)
                 })
                 .collect(),
-            None => table.columns.iter().map(|c| c.ty.is_host()).collect(),
+            None => table.columns.iter().map(converts).collect(),
         };
         if !host_at.contains(&true) {
             return;
@@ -2080,7 +2114,7 @@ impl Engine {
                             value_to_rexpr(col.default.as_ref().unwrap_or(&Value::Null))
                         })
                     } else if col_type.is_some() {
-                        resolve_container_assign(
+                        resolve_container_update(
                             &scope,
                             col,
                             &a.value,
@@ -4487,7 +4521,7 @@ impl Engine {
                     // via record_in/range_in/array_in, a bare NULL to the typed NULL) or must
                     // resolve to the SAME container type; an anonymous ROW(…) expression is 0A000
                     // (composite.md §12). Stored through coerce_for_store (carried as col_type).
-                    let source = resolve_container_assign(
+                    let source = resolve_container_update(
                         &scope,
                         col,
                         &a.value,

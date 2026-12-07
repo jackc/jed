@@ -14,6 +14,7 @@ import {
   type HostLayout,
   type HostTypeEntry,
   placeholderEntry,
+  UUID_HOST,
 } from "./host_type.ts";
 
 export type ScalarType =
@@ -553,8 +554,27 @@ export type Type =
       entry: HostTypeEntry | null;
     };
 
+// UUID_TYPE is the catalog type of a uuid column, field or element: the preloaded uuid host type
+// (host-types.md §2.2), persisted by its stable type code 8. Built on first use (the host_type.ts ↔
+// types.ts import cycle), then shared — a bound host Type is never mutated.
+let uuidType: Type | null = null;
+function uuidT(): Type {
+  if (uuidType === null) {
+    uuidType = {
+      kind: "host",
+      name: UUID_HOST.name,
+      componentId: UUID_HOST.componentId,
+      version: UUID_HOST.version,
+      layout: UUID_HOST.layout(),
+      entry: UUID_HOST,
+    };
+  }
+  return uuidType;
+}
+
 // hostT builds a host Type from a registered (or placeholder) entry.
 export function hostT(e: HostTypeEntry): Type {
+  if (e === UUID_HOST) return uuidT();
   return {
     kind: "host",
     name: e.name,
@@ -572,11 +592,18 @@ export function typeHostEntry(t: Type & { kind: "host" }): HostTypeEntry {
   );
 }
 
-// typeHasHost reports whether t is a host type or an array of one — the column types an
-// attached-database table refuses (0A000, host-types.md §4).
+// typeHasHost reports whether t is a host-registered type or an array of one — the column types an
+// attached-database table refuses (0A000, host-types.md §4). A preloaded type (uuid) is always
+// available, so it never counts (host-types.md §2.2).
 export function typeHasHost(t: Type): boolean {
   if (t.kind === "array") return typeHasHost(t.elem);
-  return t.kind === "host";
+  return t.kind === "host" && !typePreloaded(t);
+}
+
+// typePreloaded reports a preloaded host type (uuid — host-types.md §2.2): a built-in type that runs
+// on the host-type path, persisted by its stable type code.
+export function typePreloaded(t: Type): boolean {
+  return t.kind === "host" && t.entry !== null && t.entry.preloaded();
 }
 
 // enumT makes a by-name reference to an enum type (spec/design/enum.md).
@@ -612,7 +639,9 @@ export function recordT(fields: RecordField[]): Type {
 }
 
 // scalarT wraps a ScalarType as a Type.
+// The scalar a preloaded type's catalog family names ("uuid") is that type (host-types.md §2.2).
 export function scalarT(s: ScalarType): Type {
+  if (s === "uuid") return uuidT();
   return { kind: "scalar", scalar: s };
 }
 
@@ -675,8 +704,9 @@ export function typeScalar(t: Type): ScalarType {
       `enum type ${t.name} used where a scalar was expected; the enum path must branch before this point (spec/design/enum.md)`,
     );
   }
-  // A host type is a bytea for every byte rule (spec/design/host-types.md §8).
-  if (t.kind === "host") return "bytea";
+  // A host type is a bytea for every byte rule (spec/design/host-types.md §8); a preloaded type's
+  // is the scalar its stable type code names (uuid: bytes(16), code 8 — §2.2).
+  if (t.kind === "host") return t.entry?.preloaded() ? t.entry.scalar! : "bytea";
   throw new Error(
     `composite type ${t.name} used where a scalar was expected; the composite path must branch before this point (spec/design/composite.md)`,
   );
@@ -814,9 +844,6 @@ export function typeIsCollatable(t: Type): boolean {
 }
 export function typeIsBytea(t: Type): boolean {
   return t.kind === "scalar" && isBytea(t.scalar);
-}
-export function typeIsUuid(t: Type): boolean {
-  return t.kind === "scalar" && isUuid(t.scalar);
 }
 export function typeIsTimestamp(t: Type): boolean {
   return t.kind === "scalar" && isTimestamp(t.scalar);

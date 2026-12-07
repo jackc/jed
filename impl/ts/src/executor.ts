@@ -189,6 +189,7 @@ import {
   hostBytesWidth,
   hostColType,
   resolveColType,
+  scalarColType,
   storeColType,
 } from "./catalog.ts";
 import {
@@ -488,6 +489,7 @@ import {
   hostCastNode,
   gistHostMatch,
   hostExactMatch,
+  hostLiteralConst,
   hostRegistryOf,
   sigColType,
   sigOfResolved,
@@ -614,7 +616,6 @@ import {
   isText,
   isBpchar,
   isTextLike,
-  isUuid,
   isTimestamp,
   isTimestamptz,
   isInterval,
@@ -644,11 +645,11 @@ import {
   typeIsInterval,
   typeIsRange,
   typeIsJsonb,
-  typeIsUuid,
   typeAsScalar,
   hostKeyScalar,
   typeKeyScalar,
   typePeelWidth,
+  typePreloaded,
   typeScalar,
   widthBytes,
   isFixedWidth,
@@ -692,7 +693,7 @@ import {
 } from "./operators.ts";
 import {
   type Value,
-  copyHostValue,
+  copyParamValue,
   arrayValue,
   byteaValue,
   boolValue,
@@ -715,7 +716,6 @@ import {
   decodeHexString,
   filledPrefix,
   renderByteaHex,
-  renderUuid,
   textValue,
   intervalValue,
   jsonValue,
@@ -723,7 +723,6 @@ import {
   jsonPathValue,
   timestampValue,
   timestamptzValue,
-  uuidValue,
   zoneRenderCount,
   sqlLiteral,
   bpcharTrim,
@@ -821,6 +820,7 @@ import {
   materializeInsertValue,
   overflow,
   rexprConstToValue,
+  storeHost,
   storeValue,
   typeError,
   withAssignmentHint,
@@ -858,7 +858,10 @@ import {
   recordCastError,
   resolveContainerAssign,
   resolveContainerAssignTy,
+  resolveContainerDefault,
+  resolveContainerUpdate,
   resolveOperandPair,
+  resolveParamNode,
   widenFloatTo,
 } from "./kernels.ts";
 import {
@@ -7532,7 +7535,7 @@ export class Engine {
               { collecting: false, groupKeys: [], specs: [] },
               ptypes,
             ).node
-          : resolveContainerAssign(
+          : resolveContainerUpdate(
               scope,
               col,
               assignment.value,
@@ -9742,7 +9745,7 @@ export class Engine {
       node = a.node;
       rty = a.type;
     } else {
-      node = resolveContainerAssignTy(scope, col.type, col.name, ge.expr, forbidden, pt);
+      node = resolveContainerDefault(scope, col.type, col.name, ge.expr, forbidden, pt);
     }
     for (const r of checkReferencedColumns(ge.expr, table.columns)) {
       if (table.columns[r]!.generated) {
@@ -12250,7 +12253,7 @@ export class Engine {
   // re-evaluates it per row.
   private buildContainerDefault(ty: Type, colName: string, def: DefaultDef): DefaultExpr {
     rejectDefaultStructure(def.expr);
-    resolveContainerAssignTy(
+    resolveContainerDefault(
       Scope.empty(this),
       ty,
       colName,
@@ -15614,7 +15617,12 @@ export class Engine {
           }
         }
       }
-      hostLiteralSlots(values, table.columns, provided);
+      hostLiteralSlots(
+        this.session.environment.hostFunctions(),
+        values,
+        table.columns,
+        provided,
+      );
       valueExprs.push(
         this.resolveInsertRowExprs(values, table.columns, provided, ctx.bindings, ptypes),
       );
@@ -15959,7 +15967,22 @@ export class Engine {
       for (let i = 0; i < n; i++) {
         const p = provided[i]!;
         const col = table.columns[i]!;
-        if (p < 0 || col.type.kind !== "scalar" || !stringLiteralAdaptsTo(col.type.scalar)) continue;
+        if (p < 0) continue;
+        if (col.type.kind === "host") {
+          // A host column reads the literal by its type's input now, as a built-in string-native
+          // column does (layout-classes.md §13.1).
+          const e = col.type.entry;
+          if (e === null || e.unavailable !== "") continue;
+          const lit = outputColumnStringLiteral(ins.source.query, p);
+          if (lit === undefined) continue;
+          try {
+            storeHost(textValue(lit), e, false, col.name);
+          } catch (err) {
+            throw positionedAt(err, outputColumnLocation(ins.source.query, p));
+          }
+          continue;
+        }
+        if (col.type.kind !== "scalar" || !stringLiteralAdaptsTo(col.type.scalar)) continue;
         const lit = outputColumnStringLiteral(ins.source.query, p);
         if (lit === undefined) continue;
         try {
@@ -16060,9 +16083,18 @@ export class Engine {
             !literal &&
             !resolvedTypeEqual(src, resolvedTypeOfCol(col.type, this))
           ) {
-            throw assignmentError(
+            const err = assignmentError(
               `column ${col.name} is of type ${typeCanonicalName(col.type)} but expression is of type ${rtName(src)}`,
             );
+            // A host column's mismatch is located at the source column, as a built-in column's
+            // is (layout-classes.md §13.1).
+            if (col.type.kind === "host") {
+              throw positionedAt(
+                err,
+                outputColumnLocation(ins.source.query, p),
+              );
+            }
+            throw err;
           }
           continue;
         }
@@ -16160,7 +16192,12 @@ export class Engine {
           }
         }
       }
-      hostLiteralSlots(values, table.columns, provided);
+      hostLiteralSlots(
+        this.session.environment.hostFunctions(),
+        values,
+        table.columns,
+        provided,
+      );
       valueExprs.push(
         this.resolveInsertRowExprs(values, table.columns, provided, ctx.bindings, ptypes),
       );
@@ -17252,7 +17289,7 @@ export class Engine {
       if (col.type.kind !== "scalar") {
         const source = a.isDefault
           ? (defaultExprs[idx] ?? valueToRExpr(col.default ?? nullValue()))
-          : resolveContainerAssign(
+          : resolveContainerUpdate(
               scope,
               col,
               a.value,
@@ -19201,7 +19238,7 @@ export class Engine {
         // record_in/range_in/array_in, a bare NULL to the typed NULL) or must resolve to the SAME
         // container type; an anonymous ROW(…) expression is 0A000 (composite.md §12). Stored
         // through coerceForStore (carried on the plan as colType).
-        const node = resolveContainerAssign(
+        const node = resolveContainerUpdate(
           scope,
           col,
           a.value,
@@ -20206,7 +20243,7 @@ export class Engine {
       } else {
         const source = a.isDefault
           ? (defaultExprs[idx] ?? valueToRExpr(col.default ?? nullValue()))
-          : resolveContainerAssign(
+          : resolveContainerUpdate(
               scope,
               col,
               a.value,
@@ -28335,7 +28372,7 @@ export class Engine {
     // and never streams (streaming.md §7 / sequences.md §4).
     if (this.stmtIsWriteWithViews(stmt)) return null;
     if (stmt.kind !== "setOp" && stmt.kind !== "with") return null;
-    params = params.map(copyHostValue);
+    params = params.map(copyParamValue);
     // Resolve the output column names + types up front (the Rows cursor exposes them before the first
     // pull). Planning is unmetered + deterministic, so the names read here are IDENTICAL to what the
     // deferred run produces (it reuses runSetOp/runWith verbatim, so there is no rows/cost drift). A
@@ -35125,8 +35162,6 @@ function statisticsConstantValue(expr: RExpr): Value | null {
       return expr.ty === "f32" ? float32Value(expr.value) : float64Value(expr.value);
     case "constBytea":
       return byteaValue(expr.value);
-    case "constUuid":
-      return uuidValue(expr.value);
     case "constTimestamp":
       return timestampValue(expr.value);
     case "constTimestamptz":
@@ -35295,7 +35330,6 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
     (ty.scalar === "bpchar" && value.kind === "bpchar") ||
     (ty.scalar === "decimal" && value.kind === "decimal") ||
     (ty.scalar === "bytea" && value.kind === "bytea") ||
-    (ty.scalar === "uuid" && value.kind === "uuid") ||
     (ty.scalar === "timestamp" && value.kind === "timestamp") ||
     (ty.scalar === "timestamptz" && value.kind === "timestamptz") ||
     (ty.scalar === "date" && value.kind === "date") ||
@@ -36600,10 +36634,6 @@ export function estimatorLiteralCmp(lhs: RExpr, rhs: RExpr): number | null {
       if (b.kind !== "constBytea") return null;
       return compareBytes(a.value, b.value);
     }
-    case "constUuid": {
-      if (b.kind !== "constUuid") return null;
-      return compareBytes(a.value, b.value);
-    }
     case "constHost": {
       // A host constant orders by its class within its own type (layout-classes.md §13.1).
       if (b.kind !== "constHost" || a.value.type !== b.value.type) return null;
@@ -37443,7 +37473,6 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "constBpchar":
     case "constDecimal":
     case "constBytea":
-    case "constUuid":
     case "constEnum":
     case "constHost":
     case "constTimestamp":
@@ -39654,8 +39683,6 @@ export function resolvedToKeyType(rt: ResolvedType): Type | null {
       return scalarT("decimal");
     case "bytea":
       return scalarT("bytea");
-    case "uuid":
-      return scalarT("uuid");
     case "timestamp":
       return scalarT("timestamp");
     case "timestamptz":
@@ -40334,8 +40361,6 @@ function ginValueFits(ct: ColType, v: Value): boolean {
           return s === "decimal";
         case "bytea":
           return s === "bytea";
-        case "uuid":
-          return s === "uuid";
         case "timestamp":
           return s === "timestamp";
         case "timestamptz":
@@ -41490,7 +41515,9 @@ export function collatedTextKey(coll: Collation | null, s: string): Uint8Array {
 export function encodeKeyValue(ty: ScalarType, value: Value, coll: Collation | null): Uint8Array {
   if (value.kind === "int") return encodeInt(ty, value.int);
   if (value.kind === "bool") return encodeBool(value.value);
-  if (value.kind === "uuid") return value.bytes.slice();
+  // A host value keys by its class (host-types.md §8): bytes(n) — uuid's, the preloaded type's
+  // (§2.2) — as its n raw bytes.
+  if (value.kind === "host") return encodeHostKey(value);
   if (value.kind === "timestamp" || value.kind === "timestamptz")
     return encodeInt(ty, value.micros);
   if (value.kind === "date") return encodeInt(ty, value.days);
@@ -41499,8 +41526,6 @@ export function encodeKeyValue(ty: ScalarType, value: Value, coll: Collation | n
   // A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
   if (value.kind === "bpchar") return collatedTextKey(coll, bpcharTrim(value.text));
   if (value.kind === "bytea") return encodeTerminated(value.bytes);
-  // A host value keys as the built-in value of its class (host-types.md §8).
-  if (value.kind === "host") return encodeHostKey(value);
   if (value.kind === "decimal") return value.dec.encodeKey();
   if (value.kind === "interval") return intervalEncodeKey(value.iv);
   if (value.kind === "f64") return encodeFloat64Key(value.value);
@@ -41804,7 +41829,6 @@ export function typeIsKeyableScalar(t: Type): boolean {
     typeIsTextLike(t) ||
     typeIsBytea(t) ||
     typeIsDecimal(t) ||
-    typeIsUuid(t) ||
     typeIsTimestamp(t) ||
     typeIsTimestamptz(t) ||
     typeIsDate(t) ||
@@ -42358,8 +42382,6 @@ export function isConstSource(e: RExpr, pkType: ScalarType, siblingRange: Column
       return isInteger(pkType);
     case "constBool":
       return isBool(pkType);
-    case "constUuid":
-      return isUuid(pkType);
     case "constTimestamp":
       return isTimestamp(pkType);
     case "constTimestamptz":
@@ -42626,8 +42648,6 @@ export function encodeBoundKey(
         : { kind: "outOfRange" };
     case "constBool":
       return { kind: "key", key: encodeBool(src.value) };
-    case "constUuid":
-      return { kind: "key", key: src.value.slice() };
     case "constTimestamp":
     case "constTimestamptz":
     case "constDate":
@@ -42705,11 +42725,10 @@ export function encodeValueKey(pkType: ScalarType, v: Value, coll: Collation | n
     v = pv;
   }
   if (v.kind === "bool") return { kind: "key", key: encodeBool(v.value) };
-  if (v.kind === "uuid") return { kind: "key", key: v.bytes.slice() };
+  if (v.kind === "host") return { kind: "key", key: encodeHostKey(v) };
   if (v.kind === "text") return encodeTextBound(v.text, coll);
   if (v.kind === "bpchar") return encodeTextBound(bpcharTrim(v.text), coll);
   if (v.kind === "bytea") return { kind: "key", key: encodeTerminated(v.bytes) };
-  if (v.kind === "host") return { kind: "key", key: encodeHostKey(v) };
   if (v.kind === "decimal") return { kind: "key", key: v.dec.encodeKey() };
   if (v.kind === "interval") return { kind: "key", key: intervalEncodeKey(v.iv) };
   if (v.kind === "f32" && pkType === "f32") return { kind: "key", key: encodeFloat32Key(v.value) };
@@ -44800,8 +44819,6 @@ export function valueToRExpr(v: Value): RExpr {
       return { kind: "constDecimal", value: v.dec };
     case "bytea":
       return { kind: "constBytea", value: v.bytes };
-    case "uuid":
-      return { kind: "constUuid", value: v.bytes };
     case "timestamp":
       return { kind: "constTimestamp", value: v.micros };
     case "timestamptz":
@@ -44955,10 +44972,6 @@ export function distinctValueKey(v: Value): string {
       // A distinct 'y' tag over the hex form (collision-free), so a bytea never collides
       // with a text value of the same bytes.
       return "y" + renderByteaHex(v.bytes);
-    case "uuid":
-      // A distinct 'u' tag over the canonical form, so a uuid never collides with a
-      // bytea/text of the same bytes.
-      return "u" + renderUuid(v.bytes);
     case "timestamp":
       // The i64 microsecond instant under a distinct 's' tag: two literals for the same
       // instant (12:00:00 and 12:00:00.0) share micros and bucket together; the infinity
@@ -44996,13 +45009,16 @@ export function distinctValueKey(v: Value): string {
       // values of one enum type share a column, so the key is collision-free.
       return "e" + renderByteaHex(v.e.sortKey);
     case "host":
-      // An integer-class host value keys by its integer, a bytes one like a bytea: only values of one
-      // host type share a column.
+      // An integer-class host value keys by its integer, a bytes one (uuid's among them — the
+      // preloaded type, host-types.md §2.2) like a bytea: only values of one host type share a column.
       if (v.body === undefined) return "h" + v.int.toString();
       return "y" + renderByteaHex(v.body);
     case "unfetched":
       // A key is always built from resolved values (large-values.md §16).
       throw new Error("BUG: an unfetched value reached a dedup or grouping key");
+    case "uuid":
+      // The API's uuid form never enters the engine (host-types.md §2.2).
+      throw new Error("BUG: an API uuid value reached a dedup or grouping key");
   }
 }
 
@@ -45058,7 +45074,6 @@ export type ResolvedType =
   | { kind: "bpchar" }
   | { kind: "decimal" } // the decimal family (one type; the per-column typmod is separate)
   | { kind: "bytea" } // the bytea family (raw bytes); does not promote
-  | { kind: "uuid" } // the uuid family (fixed 16 bytes); does not promote. The first non-integer key.
   | { kind: "timestamp" } // zoneless instant; does not compare/cast to timestamptz
   | { kind: "timestamptz" } // UTC instant; does not compare/cast to timestamp
   | { kind: "date" } // calendar date (i32 days); strict island, no compare/cast to timestamp
@@ -45092,7 +45107,8 @@ export type ResolvedType =
   // catalog. Comparable only with the same enum type (42883 otherwise, §6).
   | { kind: "enum"; t: EnumType }
   // A host type (spec/design/host-types.md), carrying its registered (or placeholder) entry.
-  // Comparable only with the same host type, by canonical body (§3).
+  // Comparable only with the same host type, by canonical body (§3). uuid is the preloaded host type
+  // UUID_HOST (host-types.md §2.2; UUID_RT).
   | { kind: "host"; t: HostTypeEntry }
   | { kind: "null" };
 
@@ -45167,7 +45183,6 @@ export type RExpr =
   | { kind: "constBpchar"; value: string }
   | { kind: "constDecimal"; value: Decimal }
   | { kind: "constBytea"; value: Uint8Array }
-  | { kind: "constUuid"; value: Uint8Array }
   | { kind: "constTimestamp"; value: bigint }
   | { kind: "constTimestamptz"; value: bigint }
   | { kind: "constDate"; value: bigint }
@@ -46654,13 +46669,14 @@ function coerceJsonMemberVerbatim(
 ): Value {
   const text = verbatimToText(sub);
   if (text === null) return nullValue();
-  if (colTy.kind !== "scalar") {
+  // A preloaded type (uuid) coerces by its scalar, as before it was a host type.
+  if (colTy.kind !== "scalar" && !typePreloaded(colTy)) {
     throw engineError(
       "feature_not_supported",
       "a composite/array record column is not supported yet",
     );
   }
-  const st = colTy.scalar;
+  const st = typeScalar(colTy);
   if (st === "jsonb") return jsonbValue(jsonbIn(sub));
   if (st === "json") {
     return jsonValue(sub.startsWith('"') ? jsonbOut({ kind: "string", value: text }) : sub);
@@ -46687,13 +46703,14 @@ export function coerceJsonMember(
   env: EvalEnv,
   meter: Meter,
 ): Value {
-  if (colTy.kind !== "scalar") {
+  // A preloaded type (uuid) coerces by its scalar, as before it was a host type.
+  if (colTy.kind !== "scalar" && !typePreloaded(colTy)) {
     throw engineError(
       "feature_not_supported",
       "a composite/array record column is not supported yet",
     );
   }
-  const st = colTy.scalar;
+  const st = typeScalar(colTy);
   if (st === "jsonb") return jsonbValue(node);
   if (st === "json") return jsonValue(jsonbOut(node));
   const text = nodeToText(node);
@@ -51071,7 +51088,17 @@ export function resolveHypotheticalSetAggregate(
     // key's scalar type via the hint. Its type must match the key's family (else 42883).
     const kt = typeFromResolved(ktype);
     const hint: ScalarType | null = kt.kind === "scalar" ? kt.scalar : null;
-    const ar = resolve(scope, arg, hint, ag, params);
+    let ar: { node: RExpr; type: ResolvedType };
+    if (ktype.kind === "host" && arg.kind === "literal" && arg.literal.kind === "text") {
+      // A bare string literal beside a host key is read by the key type's input, as a built-in
+      // key's literal adapts to it (layout-classes.md §13.1).
+      ar = { node: hostLiteralConst(ktype.t, arg), type: ktype };
+    } else if (ktype.kind === "host" && arg.kind === "param") {
+      // An untyped $N takes the host key's type.
+      ar = resolveParamNode(scope, arg, hostColType(ktype.t), ktype, params);
+    } else {
+      ar = resolve(scope, arg, hint, ag, params);
+    }
     if (!hypoArgCompatible(ar.type, ktype)) {
       throw noAggOverload(name);
     }
@@ -51130,7 +51157,6 @@ export function hypoArgCompatible(arg: ResolvedType, key: ResolvedType): boolean
     (arg.kind === "text" && key.kind === "text") ||
     (arg.kind === "bool" && key.kind === "bool") ||
     (arg.kind === "bytea" && key.kind === "bytea") ||
-    (arg.kind === "uuid" && key.kind === "uuid") ||
     (arg.kind === "timestamp" && key.kind === "timestamp") ||
     (arg.kind === "timestamptz" && key.kind === "timestamptz") ||
     (arg.kind === "date" && key.kind === "date") ||
@@ -51819,8 +51845,6 @@ export function argFamily(t: ResolvedType): string | null {
       return "bpchar";
     case "bytea":
       return "bytea";
-    case "uuid":
-      return "uuid";
     case "timestamp":
       return "timestamp";
     case "timestamptz":
@@ -51851,9 +51875,10 @@ export function argFamily(t: ResolvedType): string | null {
     case "enum":
       // The polymorphic `anyenum` family is matched by the enum resolver (enum.md §6).
       return null;
-    // A host type is no built-in family: host calls match it exactly (host-types.md §6.2).
+    // A preloaded type's catalog family (uuid — host-types.md §2.2); a host-registered type is no
+    // built-in family: host calls match it exactly (host-types.md §6.2).
     case "host":
-      return null;
+      return t.t.preloaded() ? t.t.family : null;
     case "null":
       return null;
   }
@@ -53730,8 +53755,9 @@ export function resolvedToScalar(t: ResolvedType): ScalarType | null {
       return "decimal";
     case "bytea":
       return "bytea";
-    case "uuid":
-      return "uuid";
+    // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
+    case "host":
+      return t.t.scalar;
     case "timestamp":
       return "timestamp";
     case "timestamptz":
@@ -53749,20 +53775,18 @@ export function resolvedToScalar(t: ResolvedType): ScalarType | null {
 
 // Whether jed admits an element-wise array→array cast from source element scalar `from` to target
 // element scalar `to` (spec/design/array.md §7). Mirrors the scalar cast matrix (spec/types/casts.toml)
-// for the pairs an array element can take: numeric↔numeric, text→numeric/boolean/uuid, boolean⇄i32,
-// any scalar→text, uuid⇄bytea. The identity (from === to) is handled by the caller. A pair outside this set
-// is rejected (42804) at resolve.
+// for the pairs an array element can take: numeric↔numeric, text→numeric/boolean, boolean⇄i32, any
+// scalar→text (a host element, uuid's included, is resolveHostArrayCast's). The identity (from === to)
+// is handled by the caller. A pair outside this set is rejected (42804) at resolve.
 export function scalarPairCastable(from: ScalarType, to: ScalarType): boolean {
   const numeric = (t: ScalarType) => isInteger(t) || isDecimal(t) || isFloat(t);
   if (numeric(from) && numeric(to)) return true;
-  // text / bpchar → numeric / boolean / uuid (the runtime text + uuid cast slices)
-  if (isTextLike(from) && (numeric(to) || isBool(to) || isUuid(to))) return true;
+  // text / bpchar → numeric / boolean (the runtime text cast slices)
+  if (isTextLike(from) && (numeric(to) || isBool(to))) return true;
   if (isBool(from) && to === "i32") return true;
   if (from === "i32" && isBool(to)) return true;
   // any scalar → text / bpchar (each type's output form — the scalar text cast; bpchar.md §6)
   if (isTextLike(to)) return true;
-  if (isUuid(from) && isBytea(to)) return true;
-  if (isBytea(from) && isUuid(to)) return true;
   return false;
 }
 
@@ -53948,8 +53972,9 @@ export function elemScalarHint(t: ResolvedType): ScalarType | null {
       return "boolean";
     case "bytea":
       return "bytea";
-    case "uuid":
-      return "uuid";
+    // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
+    case "host":
+      return t.t.scalar;
     case "timestamp":
       return "timestamp";
     case "timestamptz":
@@ -54101,7 +54126,7 @@ function resolvePolyUnknowns(
     if (tys[i]!.kind !== "null" || isPolySlot(slot)) continue;
     const st = familyParamType(slot);
     if (st === null) continue;
-    const r = adoptUnknownArg(scope, args[i]!, { kind: "scalar", scalar: st }, rargs[i]!, params);
+    const r = adoptUnknownArg(scope, args[i]!, scalarColType(st), rargs[i]!, params);
     rargs[i] = r.node;
     tys[i] = r.type;
   }
@@ -54146,7 +54171,7 @@ function polyUnknownElem(
     else continue;
     const st = elemScalarHint(ty);
     const ct: ColType | null =
-      st !== null ? { kind: "scalar", scalar: st } : containerParamType(scope, ty);
+      st !== null ? scalarColType(st) : containerParamType(scope, ty);
     if (ct === null) continue;
     const r = adoptUnknownArg(scope, args[i]!, ct, rargs[i]!, params);
     rargs[i] = r.node;
@@ -54757,7 +54782,6 @@ export function discardSafe(e: RExpr): boolean {
     case "constDecimal":
     case "constFloat":
     case "constBytea":
-    case "constUuid":
     case "constEnum":
     case "constHost":
     case "constTimestamp":
@@ -55548,14 +55572,22 @@ function userTypeTypmodErr(_ut: Type, name: string): EngineError {
 }
 
 // hostLiteralSlots makes each literal slot that targets a host-type column, other than a string
-// literal (the type's input reads it) or NULL, a general-expression slot: the literal then types as
-// it does in any expression and stores through a registered assignment or implicit cast, as the same
-// value from INSERT … SELECT does (host-types.md §5.2). Idempotent, so a re-planned statement is
-// unchanged by it.
-function hostLiteralSlots(values: InsertValue[], columns: Column[], provided: number[]): void {
+// literal (the type's input reads it) or NULL, a general-expression slot when the registry stores a
+// non-host value into that type: the literal then types as it does in any expression and stores
+// through a registered assignment or implicit cast, as the same value from INSERT … SELECT does
+// (host-types.md §5.2). Without such a cast the slot stays a literal, stored as a built-in column
+// stores one (layout-classes.md §13.1). Idempotent, so a re-planned statement is unchanged by it.
+function hostLiteralSlots(
+  reg: HostFunctions | null,
+  values: InsertValue[],
+  columns: Column[],
+  provided: number[],
+): void {
   for (let i = 0; i < columns.length; i++) {
     const p = provided[i]!;
-    if (p < 0 || p >= values.length || columns[i]!.type.kind !== "host") continue;
+    const ty = columns[i]!.type;
+    if (p < 0 || p >= values.length || ty.kind !== "host") continue;
+    if (ty.entry === null || reg === null || !reg.storesNonHostInto(ty.entry)) continue;
     const iv = values[p]!;
     if (iv.kind !== "lit" || iv.lit.kind === "null" || iv.lit.kind === "text") continue;
     values[p] = {

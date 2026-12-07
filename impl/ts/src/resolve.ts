@@ -109,12 +109,13 @@ import {
   reconcileHostComparison,
   reconcileHostMembership,
   resolveBinaryWithHosts,
+  hostTypeNamed,
   resolveHostArrayCast,
   resolveHostCast,
   starColumnAvailable,
   unavailableHost,
 } from "./host_resolve.ts";
-import { parseHost } from "./host_type.ts";
+import { parseHost, preloadedOfScalar, UUID_HOST } from "./host_type.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import { castTrapClass } from "./trap_class.ts";
 import { castArrayTypmod, coerceStringToArray, overflow, typeError } from "./store.ts";
@@ -123,7 +124,7 @@ import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts
 import { foldConstants } from "./fold.ts";
 import { followLayer } from "./view_write.ts";
 import { type DomainPlan, eraseDecl, isDomainCastTarget } from "./domain.ts";
-import { colTypeHost, domainUseText, hostColType } from "./catalog.ts";
+import { colTypeHost, domainUseText, hostColType, scalarColType } from "./catalog.ts";
 import {
   classifyComparable,
   coerceStringLiteral,
@@ -133,7 +134,6 @@ import {
   dateArithResult,
   timeArithResult,
   decodeByteaLiteral,
-  decodeUuidLiteral,
   floatFromDecimalLiteral,
   intervalScaleResult,
   isAdaptableOperand,
@@ -175,8 +175,8 @@ import {
   isTextLike,
   isTimestamp,
   isTimestamptz,
-  isUuid,
   promoteFloat,
+  scalarT,
   scalarTypeFromName,
   typeIsCollatable,
 } from "./types.ts";
@@ -1272,7 +1272,7 @@ function resolveNode(
       return resolveFuncCallExpr(scope, e, ag, params);
     case "typedLiteral": {
       // A host type name (`inet '10.0.0.1'`) reads the string by the type's input (host-types.md §3).
-      const h = hostRegistryOf(scope)?.hostType(e.typeName) ?? null;
+      const h = hostTypeNamed(hostRegistryOf(scope), e.typeName);
       if (h !== null) {
         const v = atPosition(e.loc, () => parseHost(h, e.text));
         return { node: { kind: "constHost", value: v }, type: { kind: "host", t: h } };
@@ -1537,13 +1537,7 @@ function resolveParamExpr(
   // type from ctx — the sibling operand, target column, or CAST target. Record the inferred
   // type (null = no context here; finalize 42P18s a parameter that never gets one).
   const type: ResolvedType = ctx !== null ? resolvedTypeOf(ctx) : { kind: "null" };
-  return resolveParamNode(
-    scope,
-    e,
-    ctx === null ? null : { kind: "scalar", scalar: ctx },
-    type,
-    params,
-  );
+  return resolveParamNode(scope, e, ctx === null ? null : scalarColType(ctx), type, params);
 }
 
 // resolvedOfParamType is the resolved form of a parameter type (a scalar, an enum, or an array,
@@ -1778,10 +1772,10 @@ function resolveLiteralExpr(
         type: { kind: "bool" },
       };
     case "text": {
-      // A string literal is text by default (collation C). It adapts to a BYTEA or a UUID
-      // context (types.md §6/§13/§14): decode the bytea input (hex or escape) or the PG-flexible
-      // uuid input (uuid) — 22P02 on malformed; any other context — including none — keeps it
-      // text.
+      // A string literal is text by default (collation C). It adapts to a BYTEA context
+      // (types.md §6/§13): decode the bytea input (hex or escape) — 22P02 on malformed; a preloaded
+      // type's context (the uuid family) reads it by the type's input (host-types.md §2.2); any
+      // other context — including none — keeps it text.
       // A string literal is text by default (collation C). It adapts to a BYTEA context
       // (decode the bytea input, 22P02 on bad input) or a TIMESTAMP/TIMESTAMPTZ context (parse
       // the datetime, 22007/22008 — spec/design/timestamp.md). Any other context keeps it text.
@@ -1794,13 +1788,14 @@ function resolveLiteralExpr(
           type: { kind: "bytea" },
         };
       }
-      if (ctx !== null && isUuid(ctx)) {
+      const preloaded = ctx === null ? null : preloadedOfScalar(ctx);
+      if (preloaded !== null) {
         return {
           node: {
-            kind: "constUuid",
-            value: decodeUuidLiteral(e.literal.text),
+            kind: "constHost",
+            value: parseHost(preloaded, e.literal.text),
           },
-          type: { kind: "uuid" },
+          type: { kind: "host", t: preloaded },
         };
       }
       if (ctx !== null && isTimestamp(ctx)) {
@@ -2235,9 +2230,9 @@ function resolveCastExpr(
     let elemRt: ResolvedType;
     let elemTy: Type;
     if (elemScalar !== undefined) {
-      elemCol = { kind: "scalar", scalar: elemScalar };
+      elemCol = scalarColType(elemScalar);
       elemRt = resolvedTypeOf(elemScalar);
-      elemTy = { kind: "scalar", scalar: elemScalar };
+      elemTy = scalarT(elemScalar);
     } else if (baseUser !== null) {
       scope.catalog.traceType(base);
       elemCol = scope.catalog.colTypeOf(baseUser);
@@ -2574,10 +2569,10 @@ function resolveCastExpr(
   // (spec/types/casts.toml, types.md §9). It needs the inner type to decide (only an i32 / NULL
   // / bool source is castable), so it is handled AFTER the inner is resolved, below.
   // A bytea TARGET: runtime text → bytea decodes the per-row string with the literal's own bytea
-  // input (types.md §5/§13 — immutable, like PG's byteain), and the uuid cast slice admits uuid →
-  // bytea (the 16 raw bytes — a jed cast PG lacks; casts.toml, types.md §14). A string LITERAL
-  // was coerced above; a NULL adapts; a bytea operand is the identity. Any other source is a
-  // forbidden pair (42804).
+  // input (types.md §5/§13 — immutable, like PG's byteain), and uuid → bytea (the 16 raw bytes — a
+  // jed cast PG lacks; casts.toml, types.md §14) is jed's intrinsic cast bound to the preloaded uuid
+  // type (host-types.md §2.2). A string LITERAL was coerced above; a NULL adapts; a bytea operand is
+  // the identity. Any other source is a forbidden pair (42804).
   if (isBytea(target)) {
     if (e.inner.kind === "param") {
       const pinner = resolve(scope, e.inner, "bytea", ag, params);
@@ -2588,7 +2583,11 @@ function resolveCastExpr(
     if (ik === "null" || ik === "bytea") {
       return { node: inner.node, type: { kind: "bytea" } };
     }
-    if (ik === "text" || ik === "bpchar" || ik === "uuid") {
+    if (
+      ik === "text" ||
+      ik === "bpchar" ||
+      (inner.type.kind === "host" && inner.type.t === UUID_HOST)
+    ) {
       return {
         node: {
           kind: "cast",
@@ -2633,37 +2632,6 @@ function resolveCastExpr(
       };
     }
     throw engineError("cannot_coerce", `cannot cast type ${rtName(inner.type)} to jsonpath`);
-  }
-  // The uuid cast slice (spec/types/casts.toml, types.md §14): a uuid TARGET from a runtime text
-  // or bytea expression. text → uuid runs uuid_in at eval (22P02 on malformed); bytea → uuid takes
-  // the 16 raw bytes (22P02 on a length ≠ 16) — a jed cast PG lacks. A string LITERAL operand was
-  // coerced above (the §6 adaptation); $1::uuid declares the param as uuid; a NULL adapts; a uuid
-  // operand is the identity.
-  if (isUuid(target)) {
-    if (e.inner.kind === "param") {
-      const pinner = resolve(scope, e.inner, "uuid", ag, params);
-      return { node: pinner.node, type: { kind: "uuid" } };
-    }
-    const inner = resolve(scope, e.inner, null, ag, params);
-    const ik = inner.type.kind;
-    if (ik === "null" || ik === "uuid") {
-      return { node: inner.node, type: { kind: "uuid" } };
-    }
-    if (ik === "text" || ik === "bpchar" || ik === "bytea") {
-      return {
-        node: {
-          kind: "cast",
-          target,
-          typmod,
-          varcharLen: null,
-          temporal: null,
-          operand: inner.node,
-        },
-        type: { kind: "uuid" },
-      };
-    }
-    if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
-    throw typeError("cannot cast " + rtName(inner.type) + " to uuid");
   }
   // Datetime casts (timezones.md §9.3, types.md §5): a timestamp/timestamptz/date TARGET from
   // another datetime family or from runtime text. A same-family cast is the identity; a
@@ -2875,12 +2843,8 @@ function resolveCastExpr(
   if (inner.type.kind === "bytea") {
     throw engineError("feature_not_supported", "casting from bytea is not supported yet");
   }
-  // Casting FROM uuid is likewise deferred (0A000).
-  if (inner.type.kind === "uuid") {
-    throw engineError("feature_not_supported", "casting from uuid is not supported yet");
-  }
-  // So is casting FROM a host type with no registered cast to the target (layout-classes.md §13.1;
-  // resolveHostCast resolved every cast that exists).
+  // So is casting FROM a host type (uuid among them) with no registered cast to the target
+  // (layout-classes.md §13.1; resolveHostCast resolved every cast that exists).
   if (inner.type.kind === "host") {
     throw engineError(
       "feature_not_supported",
@@ -3331,8 +3295,9 @@ function resolveCaseExpr(
     els = { kind: "constNull" };
     resultTypes.push({ kind: "null" });
   }
-  // A bare string literal result beside an enum one reads as that enum (enum.md §2).
-  if (resultTypes.some((t) => t.kind === "enum")) {
+  // A bare string literal result beside an enum one reads as that enum (enum.md §2), and beside a
+  // host one (uuid's included) by that type's input (host-types.md §3).
+  if (resultTypes.some((t) => t.kind === "enum" || t.kind === "host")) {
     const exprs: Expr[] = [
       ...e.whens.map((w) => w.result),
       e.els ?? { kind: "literal", literal: { kind: "null" } },
@@ -6174,7 +6139,9 @@ export function castToText(
     case "float":
     case "bool":
     case "bytea":
-    case "uuid":
+    // host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable, and
+    // trap-free with equal results for equal values (castTrapClass, layout-classes.md §13.1).
+    case "host":
     case "timestamp":
     case "date":
     case "time":
@@ -6204,12 +6171,6 @@ export function castToText(
       params.nonimmutable = true;
       const cc: RExpr = { kind: "compositeCast", to: null, operand: node };
       return varcharLen === null ? cc : { ...cast, operand: cc };
-    }
-    // host → text / varchar(n) runs the type's output (host-types.md §5.1); immutable, and
-    // trap-free with equal results for equal values, as uuid → text (layout-classes.md §13.1).
-    case "host": {
-      const cc: RExpr = { kind: "compositeCast", to: null, operand: node, trap: "none" };
-      return varcharLen === null ? cc : { ...cast, operand: cc, trap: "none" };
     }
     default:
       throw engineError("feature_not_supported", "casting to text is not supported yet");
@@ -6355,5 +6316,5 @@ function unifiedParamType(unified: ResolvedType): ColType | null {
   if (unified.kind === "enum") return { kind: "enum", t: unified.t };
   if (unified.kind === "host") return hostColType(unified.t);
   const hint = scalarForParamHint(unified);
-  return hint === null ? null : { kind: "scalar", scalar: hint };
+  return hint === null ? null : scalarColType(hint);
 }

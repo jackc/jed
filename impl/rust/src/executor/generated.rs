@@ -239,7 +239,7 @@ impl Engine {
                 (node, Some((rty, *s)))
             }
             ty => (
-                resolve_container_assign_ty(
+                resolve_container_default(
                     &scope,
                     ty,
                     &col.name,

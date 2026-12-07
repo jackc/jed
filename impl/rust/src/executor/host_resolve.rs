@@ -30,7 +30,7 @@ pub(crate) fn sig_resolved(registry: &ExtensionRegistry, t: &SigType) -> Resolve
 /// A signature type as a storage type.
 pub(crate) fn sig_col_type(registry: &ExtensionRegistry, t: &SigType) -> ColType {
     match t {
-        SigType::Scalar(s) => ColType::Scalar(*s),
+        SigType::Scalar(s) => ColType::of_scalar(*s),
         SigType::Host(_) => ColType::Host(registry.sig_entry(t).expect("a host type")),
     }
 }
@@ -350,10 +350,8 @@ pub(crate) fn resolve_host_cast(
     params: &mut ParamTypes,
 ) -> Result<Option<(RExpr, ResolvedType)>> {
     let registry = host_registry(scope);
-    if registry.hosts.types.is_empty() {
-        return Ok(None);
-    }
-    if let Some(h) = registry.hosts.host_type(type_name) {
+    // The preloaded types first, then the registered ones (host-types.md §2.2).
+    if let Some(h) = registry.hosts.named(type_name) {
         if type_mod.is_some() {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
@@ -394,6 +392,21 @@ pub(crate) fn resolve_host_cast(
                 target,
             )));
         }
+        if matches!(ity, ResolvedType::Bytea) && h.is_uuid() {
+            // bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
+            // types.md §14): the 16 raw bytes, 22P02 on another length.
+            return Ok(Some((
+                RExpr::Cast {
+                    inner: Box::new(rinner),
+                    target: ScalarType::Uuid,
+                    typmod: None,
+                    varchar_len: None,
+                    trap: TrapClass::May,
+                    temporal: None,
+                },
+                target,
+            )));
+        }
         if matches!(ity, ResolvedType::Enum(_)) {
             return Err(enum_cast_error(&ity, &h.name));
         }
@@ -408,7 +421,10 @@ pub(crate) fn resolve_host_cast(
     // A host operand to a non-host target: a registered cast, else the I/O cast to text, else the
     // built-in cast resolution reports it exactly as for a built-in island source (layout-classes.md
     // §13.1): a target that names its accepted sources is 42804, any other 0A000.
-    if is_adaptable_operand(inner) || matches!(inner, Expr::Param(..)) {
+    if registry.hosts.types.is_empty()
+        || is_adaptable_operand(inner)
+        || matches!(inner, Expr::Param(..))
+    {
         return Ok(None);
     }
     if type_name.ends_with("[]") {
@@ -737,17 +753,28 @@ pub(crate) fn resolve_host_array_cast(
         inner: Box::new(inner),
         to_elem: Some(elem_col.clone()),
         typmod,
-        host: Some(mode),
+        host: mode,
     };
     if let (Some(src), Some(dst)) = (sig_of_resolved(from), sig_of_resolved(to))
         && let Some(c) = registry.hosts.cast(&src, &dst)
     {
-        return Ok(node(HostElemCast::Call(c.func)));
+        return Ok(node(Some(HostElemCast::Call(c.func))));
     }
     match (from, elem_col) {
-        (ResolvedType::Text, ColType::Host(_)) => Ok(node(HostElemCast::Input)),
-        (ResolvedType::Host(_), ColType::Scalar(ScalarType::Text)) => {
-            Ok(node(HostElemCast::Output))
+        // text / bpchar → host: the type's input per element (a bpchar element read padded, as by
+        // every built-in input cast — bpchar.md §6).
+        (ResolvedType::Text | ResolvedType::Bpchar, ColType::Host(_)) => {
+            Ok(node(Some(HostElemCast::Input)))
+        }
+        // host → text / bpchar: the type's output per element, as the scalar element cast renders.
+        (ResolvedType::Host(_), ColType::Scalar(s)) if s.is_text_like() => {
+            Ok(node(Some(HostElemCast::Output)))
+        }
+        // bytea ⇄ uuid, jed's intrinsic casts bound to the preloaded type (host-types.md §2.2): the
+        // scalar element cast.
+        (ResolvedType::Bytea, ColType::Host(h)) if h.is_uuid() => Ok(node(None)),
+        (ResolvedType::Host(h), ColType::Scalar(ScalarType::Bytea)) if h.is_uuid() => {
+            Ok(node(None))
         }
         _ => Err(type_error(format!(
             "cannot cast {}[] to {}[]",

@@ -1062,7 +1062,7 @@ impl Engine {
         let named = |n: &str| -> Result<Type> {
             if ScalarType::from_name(n).is_some() {
                 let (s, _) = resolve_type_and_typmod(n, &None)?;
-                return Ok(Type::Scalar(s));
+                return Ok(Type::of_scalar(s));
             }
             if let Some(rdesc) = crate::range::range_by_name(n) {
                 return Ok(Type::Range(Box::new(Type::Scalar(

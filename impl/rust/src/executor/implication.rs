@@ -78,7 +78,6 @@ enum ProverConst<'a> {
     Timestamp(i64),
     Timestamptz(i64),
     Bool(bool),
-    Uuid([u8; 16]),
     /// A host type's constant (named by its type), ordered by its class: an integer class
     /// numerically, a bytes class by its body (layout-classes.md §13.1).
     HostInt(Cow<'a, str>, i64),
@@ -96,7 +95,6 @@ impl<'a> ProverConst<'a> {
             RExpr::ConstTimestamp(t) => ProverConst::Timestamp(*t),
             RExpr::ConstTimestamptz(t) => ProverConst::Timestamptz(*t),
             RExpr::ConstBool(b) => ProverConst::Bool(*b),
-            RExpr::ConstUuid(u) => ProverConst::Uuid(*u),
             RExpr::ConstHost(v) => return Self::from_value(v),
             _ => return None,
         })
@@ -112,7 +110,8 @@ impl<'a> ProverConst<'a> {
             Value::Timestamp(t) => ProverConst::Timestamp(*t),
             Value::Timestamptz(t) => ProverConst::Timestamptz(*t),
             Value::Bool(b) => ProverConst::Bool(*b),
-            Value::Uuid(u) => ProverConst::Uuid(*u),
+            // The preloaded uuid's inline value, a bytes-class host constant (host-types.md §2.2).
+            Value::Uuid(u) => ProverConst::HostBytes(Cow::Borrowed("uuid"), Cow::Borrowed(u)),
             Value::Host(h) => match h.as_int() {
                 Some(n) => ProverConst::HostInt(Cow::Borrowed(h.type_name()), n),
                 None => {
@@ -134,7 +133,6 @@ impl<'a> ProverConst<'a> {
             Timestamp(t) => Timestamp(t),
             Timestamptz(t) => Timestamptz(t),
             Bool(b) => Bool(b),
-            Uuid(u) => Uuid(u),
             HostInt(t, n) => HostInt(Cow::Owned(t.into_owned()), n),
             HostBytes(t, b) => HostBytes(Cow::Owned(t.into_owned()), Cow::Owned(b.into_owned())),
         }
@@ -155,7 +153,6 @@ impl<'a> ProverConst<'a> {
             (Timestamp(a), Timestamp(b)) => a.cmp(b),
             (Timestamptz(a), Timestamptz(b)) => a.cmp(b),
             (Bool(a), Bool(b)) => a.cmp(b),
-            (Uuid(a), Uuid(b)) => a.cmp(b),
             (HostInt(ta, a), HostInt(tb, b)) if ta == tb => a.cmp(b),
             (HostBytes(ta, a), HostBytes(tb, b)) if ta == tb => a.cmp(b),
             _ => return None,

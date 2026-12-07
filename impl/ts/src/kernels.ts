@@ -38,9 +38,9 @@ import { EngineError, atPosition, engineError, positionedAt } from "./errors.ts"
 import { assignableTo, exprLocation } from "./eval_ops.ts";
 import { foldConstants } from "./fold.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
-import { emptyRangeValue, parseByteaHex, parseRecordTokens, parseUuid } from "./value.ts";
+import { emptyRangeValue, parseByteaHex, parseRecordTokens } from "./value.ts";
 import { canonicalName, minOf, rank, typeCanonicalName, typeHostEntry } from "./types.ts";
-import { parseHost } from "./host_type.ts";
+import { parseHost, UUID_HOST, UUID_RT } from "./host_type.ts";
 import { hostAssignCast, hostAssignToScalar, hostLiteralConst } from "./host_resolve.ts";
 import { radixDigitValue } from "./lexer.ts";
 import type { ColType, Column, CompositeField, CompositeType } from "./catalog.ts";
@@ -473,19 +473,16 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   if (byteaL !== byteaR && lt.kind !== "null" && rt.kind !== "null") {
     throw typeError("cannot compare a bytea value with a non-bytea value");
   }
-  // uuid compares only with uuid (or NULL); uuid with anything else is a mismatch.
-  const uuidL = lt.kind === "uuid";
-  const uuidR = rt.kind === "uuid";
-  if (uuidL !== uuidR && lt.kind !== "null" && rt.kind !== "null") {
-    throw typeError("cannot compare a uuid value with a non-uuid value");
-  }
-  // A host type is an island like uuid, checked at the same position (layout-classes.md §13.1): it
-  // compares only with its own type (an implicit cast reconciles two host types before this check,
-  // host-types.md §5.2) or a bare NULL; anything else is jed's cross-family 42804.
+  // A host type (uuid among them, the preloaded one — host-types.md §2.2) is an island like bytea
+  // (layout-classes.md §13.1): it compares only with its own type (an implicit cast reconciles two
+  // host types before this check, host-types.md §5.2) or a bare NULL; anything else is jed's
+  // cross-family 42804, naming the preloaded operand of a pair if there is one, else the left.
   if (lt.kind === "host" || rt.kind === "host") {
     if (lt.kind === "host" && rt.kind === "host" && lt.t.name === rt.t.name) return;
     if (lt.kind === "null" || rt.kind === "null") return;
-    const name = lt.kind === "host" ? lt.t.name : rt.kind === "host" ? rt.t.name : "";
+    let h = lt.kind === "host" ? lt.t : null;
+    if (rt.kind === "host" && (h === null || (rt.t.preloaded() && !h.preloaded()))) h = rt.t;
+    const name = h!.name;
     throw typeError(`cannot compare a ${name} value with a non-${name} value`);
   }
   // timestamp / timestamptz compare only within their own family (or with NULL). A mixed
@@ -532,17 +529,16 @@ export function isAdaptableOperand(e: Expr): boolean {
 }
 
 // ctxOf returns the type a sibling operand offers an adaptable operand. For an integer literal
-// this is the integer width it adopts; for a string literal, bytea/uuid/text (so it can decode
-// the hex/uuid input); a bind parameter additionally adopts a decimal/boolean sibling (a literal
-// ignores those — its arm keeps i64/text — so widening the mapping is safe). Only a bare NULL
-// offers no context (spec/design/api.md §5).
+// this is the integer width it adopts; for a string literal, bytea/text (so it can decode the hex
+// input; a host sibling, uuid's included, adapts it on the host path); a bind parameter
+// additionally adopts a decimal/boolean sibling (a literal ignores those — its arm keeps i64/text —
+// so widening the mapping is safe). Only a bare NULL offers no context (spec/design/api.md §5).
 export function ctxOf(t: ResolvedType): ScalarType | null {
   if (t.kind === "int") return t.ty;
   // A float sibling offers its width so an integer/decimal literal adapts to a float context
   // (float.md §4): `f + 1.5` types `1.5` as the float width, `f = 2` types `2` as the float width.
   if (t.kind === "float") return t.ty;
   if (t.kind === "bytea") return "bytea";
-  if (t.kind === "uuid") return "uuid";
   if (t.kind === "text") return "text";
   // A bpchar sibling adapts a string literal (and a parameter) to bpchar (bpchar.md §5).
   if (t.kind === "bpchar") return "bpchar";
@@ -558,6 +554,9 @@ export function ctxOf(t: ResolvedType): ScalarType | null {
   if (t.kind === "json") return "json";
   if (t.kind === "jsonb") return "jsonb";
   if (t.kind === "jsonpath") return "jsonpath";
+  // A preloaded type offers the scalar its family names (uuid), so a sibling literal or ARRAY[…]
+  // adapts to it as to a built-in type (host-types.md §2.2); a registered host type offers none.
+  if (t.kind === "host") return t.t.preloaded() ? t.t.scalar : null;
   return null;
 }
 
@@ -579,20 +578,6 @@ export function decodeByteaLiteral(str: string): Uint8Array {
   const r = parseByteaHex(str);
   if ("error" in r) {
     throw engineError("invalid_text_representation", r.error);
-  }
-  return r.bytes;
-}
-
-// decodeUuidLiteral decodes a single-quoted literal's content as a uuid value via the
-// PG-flexible input (parseUuid), mapping malformed input to a 22P02. Used when a string literal
-// adapts to a uuid context (types.md §6/§14); deterministic, fires at resolve before any scan.
-export function decodeUuidLiteral(str: string): Uint8Array {
-  const r = parseUuid(str);
-  if ("error" in r) {
-    throw engineError(
-      "invalid_text_representation",
-      "invalid input syntax for type uuid: " + r.error,
-    );
   }
   return r.bytes;
 }
@@ -645,11 +630,32 @@ export function resolveContainerAssign(
   e: Expr,
   ag: AggCtx,
   params: ParamTypes,
+  kind: AssignKind = "insert",
 ): RExpr {
-  const node = resolveContainerAssignTy(scope, col.type, col.name, e, ag, params);
+  const node = resolveContainerAssignTy(scope, col.type, col.name, e, ag, params, kind);
   // An assigned value folds like any other expression (planner.md §3.7).
   return foldConstants(node, scope.catalog.foldEnv());
 }
+
+// resolveContainerUpdate is resolveContainerAssign for an UPDATE-style assignment (UPDATE SET, ON
+// CONFLICT DO UPDATE, MERGE UPDATE): a host column's type mismatch is the built-in scalar
+// assignment's "cannot assign a value to column …" (layout-classes.md §13.1).
+export function resolveContainerUpdate(
+  scope: Scope,
+  col: Column,
+  e: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): RExpr {
+  return resolveContainerAssign(scope, col, e, ag, params, "update");
+}
+
+// AssignKind is the statement a container assignment serves: it picks the type-mismatch message a
+// host column reports, the one a built-in column reports in the same place (layout-classes.md
+// §13.1). "insert": INSERT VALUES / SELECT ("column … but expression is of type …"); "update":
+// UPDATE SET and its kin ("cannot assign a value to column …"); "default": DEFAULT / GENERATED
+// ("… but default expression is of type …", unlocated).
+export type AssignKind = "insert" | "update" | "default";
 
 // RowCoercion is how a ROW(…) constructor's fields coerce to a named composite's field types
 // (spec/design/composite.md §12): by the ASSIGNMENT rule of a stored column (each field must be
@@ -755,6 +761,18 @@ function fieldCastTarget(f: CompositeField): [string, TypeMod | null] {
   return [typeCanonicalName(f.type), typeMod];
 }
 
+// resolveContainerDefault is resolveContainerAssignTy for a DEFAULT or a generation expression.
+export function resolveContainerDefault(
+  scope: Scope,
+  colType: Type,
+  colName: string,
+  e: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): RExpr {
+  return resolveContainerAssignTy(scope, colType, colName, e, ag, params, "default");
+}
+
 // resolveContainerAssignTy is resolveContainerAssign over a bare container type and the name its
 // errors cite — shared by a column (UPDATE / DO UPDATE / an INSERT expression slot) and a composite
 // field one ROW(…) level down (resolveRowToComposite).
@@ -765,6 +783,7 @@ export function resolveContainerAssignTy(
   e: Expr,
   ag: AggCtx,
   params: ParamTypes,
+  kind: AssignKind = "insert",
 ): RExpr {
   const colRT = resolvedTypeOfCol(colType, scope.catalog);
   // A bare string literal adapts to the container context (the same string-adapts-to-context rule
@@ -839,6 +858,19 @@ export function resolveContainerAssignTy(
     // A registered assignment or implicit cast converts the value (host-types.md §5.2).
     const cast = hostAssignCast(scope, node, type, colRT);
     if (cast !== null) return cast;
+    if (kind === "update") {
+      throw positionedAt(
+        assignmentError(
+          `cannot assign a value to column ${colName} of type ${typeCanonicalName(colType)}`,
+        ),
+        exprLocation(e),
+      );
+    }
+    if (kind === "default") {
+      throw assignmentError(
+        `column ${colName} is of type ${typeCanonicalName(colType)} but default expression is of type ${rtName(type)}`,
+      );
+    }
   }
   // Ranges/arrays are assignable only over equal element types (resolvedTypeEqual compares the
   // element recursively), matching the comparison rule (ranges.md §6 / array.md §5).
@@ -903,9 +935,10 @@ export function coerceStringLiteral(
         type: { kind: "bytea" },
       };
     case "uuid":
+      // The preloaded type the uuid family names: its input (host-types.md §2.2).
       return {
-        node: { kind: "constUuid", value: decodeUuidLiteral(s) },
-        type: { kind: "uuid" },
+        node: { kind: "constHost", value: parseHost(UUID_HOST, s) },
+        type: UUID_RT,
       };
     case "timestamp":
       return {
@@ -1399,7 +1432,6 @@ export function requireNumericOperand(t: ResolvedType): void {
     t.kind === "text" ||
     t.kind === "bpchar" ||
     t.kind === "bytea" ||
-    t.kind === "uuid" ||
     t.kind === "timestamp" ||
     t.kind === "timestamptz" ||
     t.kind === "interval" ||
@@ -1542,7 +1574,6 @@ export function requireBool(t: ResolvedType, msg: string): void {
     t.kind === "bpchar" ||
     t.kind === "decimal" ||
     t.kind === "bytea" ||
-    t.kind === "uuid" ||
     t.kind === "timestamp" ||
     t.kind === "timestamptz" ||
     t.kind === "interval" ||

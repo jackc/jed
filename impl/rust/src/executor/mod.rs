@@ -49,7 +49,7 @@ pub(crate) use crate::storage::{Row, TableStore};
 pub(crate) use crate::timestamp::{InputZone, parse_timestamp};
 pub(crate) use crate::types::{DecimalTypmod, ScalarType, TemporalTypmod, Type};
 pub(crate) use crate::value::{
-    ArrayVal, RangeVal, ThreeValued, Value, and3, from3, not3, or3, parse_bytea_hex, parse_uuid,
+    ArrayVal, RangeVal, ThreeValued, Value, and3, from3, not3, or3, parse_bytea_hex,
 };
 pub(crate) use std::borrow::Cow;
 pub(crate) use std::collections::{BTreeSet, HashMap, HashSet};

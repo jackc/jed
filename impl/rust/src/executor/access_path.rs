@@ -977,6 +977,8 @@ fn gin_value_fits(ct: &ColType, v: &Value) -> bool {
             .all(|b| gin_value_fits(e, b)),
         (ColType::Enum(_), Value::Enum(_)) => true,
         (ColType::Host(h), Value::Host(v)) => v.type_name() == h.name,
+        // The preloaded uuid's inline value (host-types.md §2.2).
+        (ColType::Host(h), Value::Uuid(_)) => h.is_uuid(),
         (ColType::Host(_), _) => false,
         // A composite field is never the top-level fixed-width decimal slot.
         (ColType::FixedDecimal { .. }, v) => matches!(v, Value::Decimal(_)),
@@ -987,7 +989,6 @@ fn gin_value_fits(ct: &ColType, v: &Value) -> bool {
             Value::Bool(_) => *s == ScalarType::Bool,
             Value::Decimal(_) => *s == ScalarType::Decimal,
             Value::Bytea(_) => *s == ScalarType::Bytea,
-            Value::Uuid(_) => *s == ScalarType::Uuid,
             Value::Timestamp(_) => *s == ScalarType::Timestamp,
             Value::Timestamptz(_) => *s == ScalarType::Timestamptz,
             Value::Date(_) => *s == ScalarType::Date,

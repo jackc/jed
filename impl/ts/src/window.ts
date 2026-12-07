@@ -1351,7 +1351,6 @@ export function valueCmp(a: Value, b: Value): number {
   if (a.kind === "bytea" && b.kind === "bytea") return compareBytea(a.bytes, b.bytes);
   // A host value orders by its class (host-types.md §1).
   if (a.kind === "host" && b.kind === "host") return hostCmp(a, b);
-  if (a.kind === "uuid" && b.kind === "uuid") return compareBytea(a.bytes, b.bytes);
   if (a.kind === "bool" && b.kind === "bool") {
     return a.value === b.value ? 0 : a.value ? 1 : -1;
   }
@@ -1437,8 +1436,6 @@ export function familyRank(v: Value): number {
       return 6;
     case "bytea":
       return 7;
-    case "uuid":
-      return 8;
     case "timestamp":
       return 9;
     case "timestamptz":

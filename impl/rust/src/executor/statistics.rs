@@ -804,7 +804,6 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
                     | (ScalarType::Bpchar, Value::Bpchar(_))
                     | (ScalarType::Decimal, Value::Decimal(_))
                     | (ScalarType::Bytea, Value::Bytea(_))
-                    | (ScalarType::Uuid, Value::Uuid(_))
                     | (ScalarType::Timestamp, Value::Timestamp(_))
                     | (ScalarType::Timestamptz, Value::Timestamptz(_))
                     | (ScalarType::Date, Value::Date(_))
@@ -822,7 +821,9 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
         (Type::Range(_), value @ Value::Range(_)) => Some(value),
         // An enum literal probe is the literal's enum value (statistics.md §4.1).
         (Type::Enum(_), value @ Value::Enum(_)) => Some(value),
-        (Type::Host(_), value @ Value::Host(_)) => Some(value),
+        // A host column's probe is the host value (the preloaded uuid's inline form among them,
+        // host-types.md §2.2).
+        (Type::Host(_), value @ (Value::Host(_) | Value::Uuid(_))) => Some(value),
         _ => None,
     }
 }
@@ -923,7 +924,6 @@ fn statistics_bound_value(src: &BoundSrc, ty: ScalarType) -> Option<Value> {
     Some(match src {
         BoundSrc::Int(value) => Value::Int(*value),
         BoundSrc::Bool(value) => Value::Bool(*value),
-        BoundSrc::Uuid(value) => Value::Uuid(*value),
         BoundSrc::Timestamp(value) if ty == ScalarType::Timestamptz => Value::Timestamptz(*value),
         BoundSrc::Timestamp(value) => Value::Timestamp(*value),
         BoundSrc::Date(value) => Value::Date(*value),

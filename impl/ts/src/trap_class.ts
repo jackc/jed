@@ -39,8 +39,9 @@ function resolvedScalarName(t: ResolvedType): string | null {
       return "text";
     case "bpchar":
       return "bpchar";
-    case "uuid":
-      return "uuid";
+    case "host":
+      // A preloaded type's catalog name (uuid); null for a host-registered type (host-types.md §2.2).
+      return t.t.preloaded() ? t.t.family : null;
     case "timestamp":
       return "timestamp";
     case "date":
@@ -58,6 +59,11 @@ function resolvedScalarName(t: ResolvedType): string | null {
 // typmod can overflow, so such a cast may trap whatever its row says.
 export function castTrapClass(from: ResolvedType, target: ScalarType, typmod: unknown): TrapClass {
   if (typmod !== null && typmod !== undefined) return "may";
+  if (from.kind === "host" && from.t.family === "" && (target === "text" || target === "bpchar")) {
+    // A host type's output cannot fail and renders equal values equally (host-types.md §2), so
+    // its text casts classify as a preloaded type's do (layout-classes.md §13.1).
+    return "none";
+  }
   const name = resolvedScalarName(from);
   if (name === null) return "may";
   const row = NON_TRAPPING_CASTS.find((c) => c.from === name && c.to === target);

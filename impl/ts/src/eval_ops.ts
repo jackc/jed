@@ -89,7 +89,6 @@ import {
   isBpchar,
   isTimestamp,
   isTimestamptz,
-  isUuid,
   promoteFloat,
   scalarTypeFromName,
 } from "./types.ts";
@@ -987,8 +986,9 @@ export function scalarForParamHint(rt: ResolvedType): ScalarType | null {
       return "decimal";
     case "bytea":
       return "bytea";
-    case "uuid":
-      return "uuid";
+    // A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
+    case "host":
+      return rt.t.scalar;
     case "timestamp":
       return "timestamp";
     case "timestamptz":
@@ -1382,7 +1382,6 @@ export function astDeepEqual(a: unknown, b: unknown): boolean {
 // the target column (spec/design/grammar.md §24); a numeric or boolean target still rejects it (42804).
 export function stringLiteralAdaptsTo(colTy: ScalarType): boolean {
   return (
-    isUuid(colTy) ||
     isBytea(colTy) ||
     isTimestamp(colTy) ||
     isTimestamptz(colTy) ||
@@ -1426,8 +1425,6 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
       return isTextLike(colTy);
     case "bytea":
       return isBytea(colTy);
-    case "uuid":
-      return isUuid(colTy);
     case "timestamp":
       return isTimestamp(colTy);
     case "timestamptz":

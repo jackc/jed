@@ -2381,3 +2381,8 @@ reason = "jed: a forbidden cast pair is 42804 (types.md §5). PostgreSQL has no 
 file = "cast/time_casts.test"
 sql = "SELECT 3600::time"
 reason = "jed: a forbidden cast pair is 42804 (types.md §5). PostgreSQL has no integer → time cast and reports 42846."
+
+[[override]]
+file = "types/uuid.test"
+sql = "SELECT id FROM w WHERE ref = ANY(ARRAY['f47ac10b-58cc-4372-a567-0e02b2c3d479', 'ffffffff-ffff-ffff-ffff-ffffffffffff']) ORDER BY id"
+reason = "jed re-resolves an ARRAY[…] constructor beside a concrete scalar with that scalar as the element hint, so its string-literal elements adapt (array-functions.md §11.3), as they do beside date, bytea or any built-in type. uuid keeps this as a preloaded type (host-types.md §2.2). PostgreSQL types the constructor text[] and reports 42883 operator does not exist: uuid = text."

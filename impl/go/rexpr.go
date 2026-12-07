@@ -396,6 +396,14 @@ func ctxOf(t resolvedType) *scalarType {
 	case rtJsonb:
 		ty := scalarJsonb
 		return &ty
+	case rtHost:
+		// A preloaded type offers the scalar its family names (uuid), so a sibling literal or ARRAY[…]
+		// adapts to it as to a built-in type (host-types.md §2.2); a registered host type offers none.
+		if t.host.preloaded() {
+			ty := t.host.scalar
+			return &ty
+		}
+		return nil
 	case rtJsonPath:
 		ty := scalarJsonPath
 		return &ty

@@ -13,7 +13,12 @@ import {
 } from "./types.ts";
 import { type Value, sqlLiteral } from "./value.ts";
 import type { EnumType } from "./enum_type.ts";
-import { type HostSig, type HostTypeEntry, placeholderEntry } from "./host_type.ts";
+import {
+  type HostSig,
+  type HostTypeEntry,
+  placeholderEntry,
+  preloadedOfScalar,
+} from "./host_type.ts";
 
 // Column is a column definition: name, declared type, nullability, primary-key flag, default.
 // notNull is implied true for a PRIMARY KEY column.
@@ -654,6 +659,14 @@ export function hostColType(e: HostTypeEntry): ColType {
   return { kind: "scalar", scalar: e.carrier, fixedDec: undefined, host: e };
 }
 
+// scalarColType is a built-in scalar's storage type; the scalar a preloaded type's catalog family
+// names ("uuid") is that type's host storage type (host-types.md §2.2).
+export function scalarColType(s: ScalarType): ColType {
+  const p = preloadedOfScalar(s);
+  if (p !== null) return hostColType(p);
+  return { kind: "scalar", scalar: s, fixedDec: undefined };
+}
+
 // colTypeHost is the host entry of a host ColType, else null.
 export function colTypeHost(ct: ColType): HostTypeEntry | null {
   return ct.kind === "scalar" ? (ct.host ?? null) : null;
@@ -786,7 +799,7 @@ export function resolveColType(
 ): ColType {
   // fixedDec is always present on a resolved scalar (undefined here) so that every scalar ColType a
   // store holds has one object shape — the leaf codec reads these on its hot path.
-  if (ty.kind === "scalar") return { kind: "scalar", scalar: ty.scalar, fixedDec: undefined };
+  if (ty.kind === "scalar") return scalarColType(ty.scalar);
   if (ty.kind === "host") {
     const e =
       ty.entry ??

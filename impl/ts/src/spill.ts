@@ -462,10 +462,6 @@ function writeValue(w: ByteWriter, v: Value): void {
       w.u8(5);
       w.bytesField(v.bytes);
       break;
-    case "uuid":
-      w.u8(6);
-      w.raw(v.bytes); // exactly 16 bytes
-      break;
     case "timestamp":
       w.u8(7);
       w.u64(v.micros);
@@ -680,8 +676,6 @@ function readValue(r: SpillByteReader): Value {
     }
     case 5:
       return { kind: "bytea", bytes: r.bytes(readU32(r)) };
-    case 6:
-      return { kind: "uuid", bytes: r.bytes(16) };
     case 7:
       return { kind: "timestamp", micros: BigInt.asIntN(64, r.u64()) };
     case 8:

@@ -92,3 +92,57 @@ export function buildUuidV7(unixMs: bigint, counter: number, randB: Uint8Array):
   b[8] = (b[8]! & 0x3f) | 0x80; // RFC 4122 variant
   return b;
 }
+
+const UUID_HEX_DIGITS = "0123456789abcdef";
+
+// uuidHexVal returns one hex digit's value (0–15) from its char code, or -1 if not [0-9a-fA-F].
+function uuidHexVal(c: number): number {
+  if (c >= 48 && c <= 57) return c - 48; // 0-9
+  if (c >= 97 && c <= 102) return c - 97 + 10; // a-f
+  if (c >= 65 && c <= 70) return c - 65 + 10; // A-F
+  return -1;
+}
+
+// renderUuid formats 16 bytes as the canonical RFC 4122 text form: 32 LOWERCASE hex digits in
+// the 8-4-4-4-12 grouping joined by hyphens (PostgreSQL uuid_out). Byte-identical across cores
+// (CLAUDE.md §8), so the case and grouping are fixed here.
+export function renderUuid(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < 16; i++) {
+    if (i === 4 || i === 6 || i === 8 || i === 10) s += "-";
+    const byte = bytes[i]!;
+    s += UUID_HEX_DIGITS[byte >> 4]! + UUID_HEX_DIGITS[byte & 0xf]!;
+  }
+  return s;
+}
+
+// parseUuid decodes a uuid literal replicating PostgreSQL's uuid_in (spec/design/types.md §14):
+// an optional surrounding `{ }`, then 16 bytes as two hex digits each (case-insensitive), with an
+// optional hyphen consumed only after a whole pair of bytes (odd byte index, never the last) — so
+// the canonical 8-4-4-4-12 form, a hyphen-less 32-hex run, and the every-4-digit grouping all
+// parse, while a hyphen elsewhere is rejected (PG's exact algorithm, not a looser strip-all). The
+// inverse of renderUuid for the canonical form, so a value round-trips. Returns the bytes, or
+// { error } describing malformed input (the caller raises it as a 22P02).
+export function parseUuid(s: string): { bytes: Uint8Array } | { error: string } {
+  let pos = 0;
+  const braces = s.length > 0 && s[0] === "{";
+  if (braces) pos = 1;
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) {
+    if (pos + 1 >= s.length) return { error: "invalid uuid: too few hexadecimal digits" };
+    const hi = uuidHexVal(s.charCodeAt(pos));
+    const lo = uuidHexVal(s.charCodeAt(pos + 1));
+    if (hi < 0 || lo < 0) return { error: "invalid hexadecimal digit in uuid" };
+    out[i] = (hi << 4) | lo;
+    pos += 2;
+    // A hyphen is consumed only after a whole pair of bytes (odd byte index) and never after
+    // the last byte — exactly PostgreSQL's string_to_uuid rule.
+    if (i % 2 === 1 && i < 15 && s[pos] === "-") pos++;
+  }
+  if (braces) {
+    if (s[pos] !== "}") return { error: "invalid uuid: missing or misplaced closing brace" };
+    pos++;
+  }
+  if (pos !== s.length) return { error: "invalid uuid: trailing characters after the 16 bytes" };
+  return { bytes: out };
+}

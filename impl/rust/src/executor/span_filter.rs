@@ -469,11 +469,19 @@ fn compile_atom<'a>(
                 (None, Some(c)) => (c, lhs),
                 _ => return None,
             };
-            let (k, charge) = constant_operand(other, env)?;
             // A varbytes type using its class's equality — byte identity (layout-classes.md §3):
             // text and bytea (not bpchar, whose equality is custom; not json, which has none).
             let class_eq =
                 |s: &ScalarType| s.is_class(LayoutClass::Varbytes) && s.uses_class_equality();
+            // Only such a column, or a varbytes host column, has a byte-identity atom; any other
+            // returns before the constant is evaluated or an atom built (this compiles per
+            // execution).
+            match &col_types[col] {
+                ColType::Scalar(s) if class_eq(s) => {}
+                ColType::Host(t) if t.class() == LayoutClass::Varbytes => {}
+                _ => return None,
+            }
+            let (k, charge) = constant_operand(other, env)?;
             let (text, k, k_width) = match (&col_types[col], k) {
                 (ColType::Scalar(s), Value::Text(t)) if class_eq(s) && s.is_text() => {
                     let w = t.chars().count();

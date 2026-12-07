@@ -117,7 +117,7 @@ pub(crate) fn value_const(v: &Value) -> Option<RExpr> {
         Value::Bpchar(s) => RExpr::ConstBpchar(s.clone()),
         Value::Decimal(d) => RExpr::ConstDecimal(d.clone()),
         Value::Bytea(b) => RExpr::ConstBytea(b.clone()),
-        Value::Uuid(u) => RExpr::ConstUuid(*u),
+        Value::Uuid(_) => RExpr::ConstHost(v.clone()),
         Value::Timestamp(m) => RExpr::ConstTimestamp(*m),
         Value::Timestamptz(m) => RExpr::ConstTimestamptz(*m),
         Value::Date(d) => RExpr::ConstDate(*d),

@@ -1160,7 +1160,7 @@ impl Engine {
                     // 14 + name); a nested-array element stays deferred (0A000). The declaration's
                     // typmod is the element's (`numeric(p,s)[]`, array.md §13).
                     let elem = match ScalarType::from_name(base) {
-                        Some(s) => Type::Scalar(s),
+                        Some(s) => Type::of_scalar(s),
                         None => {
                             // A composite or enum element (composite.md §12, enum.md §1).
                             if let Some(ut) = self.read_snap().user_type(base) {
@@ -1200,7 +1200,7 @@ impl Engine {
                         ));
                     }
                     temporal = tm.temporal;
-                    (Type::Scalar(s), tm.decimal, tm.varchar_len)
+                    (Type::of_scalar(s), tm.decimal, tm.varchar_len)
                 } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {
                     // A composite or enum column (composite.md §3, enum.md §1); no typmod.
                     if def.type_mod.is_some() {
@@ -1692,7 +1692,6 @@ impl Engine {
                 | ResolvedType::Bpchar
                 | ResolvedType::Decimal
                 | ResolvedType::Bytea
-                | ResolvedType::Uuid
                 | ResolvedType::Timestamp
                 | ResolvedType::Timestamptz
                 | ResolvedType::Date
@@ -5110,7 +5109,7 @@ impl Engine {
     ) -> Result<DefaultExpr> {
         reject_default_structure(&def.expr)?;
         let scope = Scope::empty(self);
-        resolve_container_assign_ty(
+        resolve_container_default(
             &scope,
             ty,
             col_name,
@@ -5332,7 +5331,7 @@ impl Engine {
                 (Type::Scalar(sk), None, None)
             } else if let Some(base) = def.type_name.strip_suffix("[]") {
                 let elem = match ScalarType::from_name(base) {
-                    Some(s) => Type::Scalar(s),
+                    Some(s) => Type::of_scalar(s),
                     None => match self.read_snap().user_type(base) {
                         Some(ut) => ut,
                         None => {
@@ -5369,7 +5368,7 @@ impl Engine {
                     ));
                 }
                 temporal = tm.temporal;
-                (Type::Scalar(s), tm.decimal, tm.varchar_len)
+                (Type::of_scalar(s), tm.decimal, tm.varchar_len)
             } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {
                 if def.type_mod.is_some() {
                     return Err(user_type_typmod_err(&def.type_name));
@@ -7253,7 +7252,7 @@ impl Engine {
                     // stays deferred (0A000), exactly as for an array column. The declaration's
                     // typmod is the element's (array.md §13).
                     let elem = if let Some(s) = ScalarType::from_name(base) {
-                        Type::Scalar(s)
+                        Type::of_scalar(s)
                     } else if let Some(ut) = self.read_snap().user_type(base) {
                         ut
                     } else {
@@ -7268,7 +7267,7 @@ impl Engine {
                 } else if ScalarType::from_name(&f.type_name).is_some() {
                     let (s, tm) = resolve_type_and_typmod(&f.type_name, &f.type_mod)?;
                     ftemporal = tm.temporal;
-                    (Type::Scalar(s), tm.decimal, tm.varchar_len)
+                    (Type::of_scalar(s), tm.decimal, tm.varchar_len)
                 } else if let Some(rdesc) = crate::range::range_by_name(&f.type_name) {
                     // A range-typed field (spec/design/composite.md §3, format_version 41): the
                     // element is carried inline like a range column's, and a range takes no typmod.

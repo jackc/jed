@@ -38,10 +38,12 @@ import {
   checkHostForm,
   hostLayoutName,
   placeholderEntry,
+  preloadedOfScalar,
   retagHost,
   sameSig,
   sigIsHost,
   sigType,
+  uuidHostValue,
 } from "./host_type.ts";
 
 // A host function's planning volatility (PostgreSQL's notion). Recorded on registration; only
@@ -92,7 +94,11 @@ export class HostCallFrame {
 
 // Whether coerceArg converts a value of a built-in declared type t.
 function coercesValue(t: ScalarType, v: Value): boolean {
-  return (t === "decimal" && v.kind === "int") || (t === "f64" && v.kind === "f32");
+  return (
+    (t === "decimal" && v.kind === "int") ||
+    (t === "f64" && v.kind === "f32") ||
+    (t === "uuid" && v.kind === "host")
+  );
 }
 
 // The spec a host passes to EnvironmentBuilder.registerFunction. `argTypes`/`result` are canonical
@@ -182,7 +188,9 @@ export class HostFuncEntry {
     this.semanticVersion = spec.semanticVersion ?? 0;
     this.kernel = kernel;
     this.batchKernel = batchKernel;
-    this.coerces = argTypes.some((t) => sigIsHost(t) || t === "decimal" || t === "f64");
+    this.coerces = argTypes.some(
+      (t) => sigIsHost(t) || t === "decimal" || t === "f64" || t === "uuid",
+    );
   }
 
   // Whether the executor may prefetch this function's results in a batch ahead of the row-at-a-time
@@ -289,6 +297,8 @@ export class HostFuncEntry {
     }
     if (t === "decimal" && v.kind === "int") return decimalValue(Decimal.fromBigInt(v.int));
     if (t === "f64" && v.kind === "f32") return float64Value(v.value);
+    // A uuid argument reaches the kernel in the API's uuid form (host-types.md §2.2).
+    if (t === "uuid" && v.kind === "host") return { kind: "uuid", bytes: v.body! };
     return v;
   }
 
@@ -441,6 +451,19 @@ export class HostFunctions {
     return c !== null && c.context === "implicit" ? c : null;
   }
 
+  // storesNonHostInto reports whether a registered assignment or implicit cast stores a non-host value
+  // into host type e (host-types.md §5.2). A preloaded type's scalar (uuid) is a host type here
+  // (§2.2).
+  storesNonHostInto(e: HostTypeEntry): boolean {
+    for (const c of this.casts) {
+      if (c.context === "explicit") continue;
+      const nonHostSource = !sigIsHost(c.source) && preloadedOfScalar(c.source) === null;
+      const target = sigIsHost(c.target) ? c.target : preloadedOfScalar(c.target);
+      if (nonHostSource && target !== null && target.name === e.name) return true;
+    }
+    return false;
+  }
+
   // operatorsFor lists the host operators registered for symbol, in registration order.
   operatorsFor(symbol: string): HostOperatorEntry[] {
     return this.operators.filter((o) => o.symbol === symbol);
@@ -533,6 +556,8 @@ export function checkHostResult(result: HostSig, out: Value): Value {
     return retagHost(out, result);
   }
   if (!valueMatchesResult(out, result)) throw resultTypeError(result);
+  // The API's uuid form enters the engine as the preloaded uuid type's value (host-types.md §2.2).
+  if (out.kind === "uuid") return uuidHostValue(out.bytes);
   return out;
 }
 

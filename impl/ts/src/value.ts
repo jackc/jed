@@ -22,7 +22,12 @@ import { type ZoneRef, renderTimestamptzIn } from "./timezone.ts";
 import { type JsonNode, jsonNodeCmp, jsonbOut } from "./json.ts";
 import { type EnumLabel, compareSortKeys } from "./enum_type.ts";
 import type { HostTypeEntry } from "./host_type.ts";
-import { hostCmp, hostOutput } from "./host_type.ts";
+import { hostCmp, hostOutput, UUID_HOST, uuidHostValue } from "./host_type.ts";
+import { parseUuid, renderUuid } from "./uuid.ts";
+
+// uuid_in / uuid_out live in uuid.ts (the preloaded uuid type's input and output, host-types.md
+// §2.2); re-exported for the API and the existing importers.
+export { parseUuid, renderUuid };
 
 export type Value =
   | { kind: "null" }
@@ -341,29 +346,43 @@ export function byteaValue(b: Uint8Array): Value {
 
 // Values may share storage inside the engine. At a host boundary copy their mutable payloads so
 // changing a bind argument or returned row cannot alter committed data or a retained query plan.
+// copyHostValue is the result direction (engine → API): a value of the preloaded uuid type leaves as
+// the API's uuid form (host-types.md §2.2). copyParamValue is the parameter direction (API →
+// engine): an API uuid enters as the preloaded type's value.
 export function copyHostValue(v: Value): Value {
+  return copyBoundaryValue(v, true);
+}
+
+export function copyParamValue(v: Value): Value {
+  return copyBoundaryValue(v, false);
+}
+
+function copyBoundaryValue(v: Value, toApi: boolean): Value {
   switch (v.kind) {
     case "bytea":
-    case "uuid":
       return { ...v, bytes: new Uint8Array(v.bytes) };
+    case "uuid":
+      return toApi
+        ? { ...v, bytes: new Uint8Array(v.bytes) }
+        : uuidHostValue(new Uint8Array(v.bytes));
     case "decimal":
       return { ...v, dec: Decimal.fromParts(v.dec.neg, v.dec.scale, v.dec.limbs.slice()) };
     case "interval":
       return { ...v, iv: { ...v.iv } };
     case "composite":
-      return { ...v, fields: v.fields.map(copyHostValue) };
+      return { ...v, fields: v.fields.map((f) => copyBoundaryValue(f, toApi)) };
     case "array":
       return {
         ...v,
         dims: v.dims.slice(),
         lbounds: v.lbounds.slice(),
-        elements: v.elements.map(copyHostValue),
+        elements: v.elements.map((e) => copyBoundaryValue(e, toApi)),
       };
     case "range":
       return {
         ...v,
-        lower: v.lower === null ? null : copyHostValue(v.lower),
-        upper: v.upper === null ? null : copyHostValue(v.upper),
+        lower: v.lower === null ? null : copyBoundaryValue(v.lower, toApi),
+        upper: v.upper === null ? null : copyBoundaryValue(v.upper, toApi),
       };
     case "jsonb":
       return { ...v, node: copyHostJson(v.node) };
@@ -371,7 +390,9 @@ export function copyHostValue(v: Value): Value {
       // An enum label entry is immutable and shared; the value object is copied.
       return { ...v };
     case "host":
-      // The type entry is shared; the body is copied.
+      // A uuid leaves as the API's uuid form; any other host value keeps its (shared) type entry
+      // and copies its body.
+      if (toApi && v.entry === UUID_HOST) return { kind: "uuid", bytes: v.body!.slice() };
       return v.body === undefined ? { ...v } : { ...v, body: v.body.slice() };
     case "unfetched":
       throw new Error("BUG: unfetched large value escaped the storage layer");
@@ -396,7 +417,9 @@ function copyHostJson(v: JsonNode): JsonNode {
   }
 }
 
-// uuidValue builds a non-null uuid value from its 16 raw bytes (parseUuid guarantees 16).
+// uuidValue builds the API's uuid value from its 16 raw bytes (parseUuid guarantees 16). The engine
+// holds a uuid as the preloaded uuid type's value (host_type.ts uuidHostValue, host-types.md §2.2);
+// this form exists only at the API.
 export function uuidValue(b: Uint8Array): Value {
   return { kind: "uuid", bytes: b };
 }
@@ -624,50 +647,6 @@ function hexVal(c: number): number {
   if (c >= 97 && c <= 102) return c - 97 + 10; // a-f
   if (c >= 65 && c <= 70) return c - 65 + 10; // A-F
   return -1;
-}
-
-// renderUuid formats 16 bytes as the canonical RFC 4122 text form: 32 LOWERCASE hex digits in
-// the 8-4-4-4-12 grouping joined by hyphens (PostgreSQL uuid_out). Byte-identical across cores
-// (CLAUDE.md §8), so the case and grouping are fixed here.
-export function renderUuid(bytes: Uint8Array): string {
-  let s = "";
-  for (let i = 0; i < 16; i++) {
-    if (i === 4 || i === 6 || i === 8 || i === 10) s += "-";
-    const byte = bytes[i]!;
-    s += HEX_DIGITS[byte >> 4]! + HEX_DIGITS[byte & 0xf]!;
-  }
-  return s;
-}
-
-// parseUuid decodes a uuid literal replicating PostgreSQL's uuid_in (spec/design/types.md §14):
-// an optional surrounding `{ }`, then 16 bytes as two hex digits each (case-insensitive), with an
-// optional hyphen consumed only after a whole pair of bytes (odd byte index, never the last) — so
-// the canonical 8-4-4-4-12 form, a hyphen-less 32-hex run, and the every-4-digit grouping all
-// parse, while a hyphen elsewhere is rejected (PG's exact algorithm, not a looser strip-all). The
-// inverse of renderUuid for the canonical form, so a value round-trips. Returns the bytes, or
-// { error } describing malformed input (the caller raises it as a 22P02).
-export function parseUuid(s: string): { bytes: Uint8Array } | { error: string } {
-  let pos = 0;
-  const braces = s.length > 0 && s[0] === "{";
-  if (braces) pos = 1;
-  const out = new Uint8Array(16);
-  for (let i = 0; i < 16; i++) {
-    if (pos + 1 >= s.length) return { error: "invalid uuid: too few hexadecimal digits" };
-    const hi = hexVal(s.charCodeAt(pos));
-    const lo = hexVal(s.charCodeAt(pos + 1));
-    if (hi < 0 || lo < 0) return { error: "invalid hexadecimal digit in uuid" };
-    out[i] = (hi << 4) | lo;
-    pos += 2;
-    // A hyphen is consumed only after a whole pair of bytes (odd byte index) and never after
-    // the last byte — exactly PostgreSQL's string_to_uuid rule.
-    if (i % 2 === 1 && i < 15 && s[pos] === "-") pos++;
-  }
-  if (braces) {
-    if (s[pos] !== "}") return { error: "invalid uuid: missing or misplaced closing brace" };
-    pos++;
-  }
-  if (pos !== s.length) return { error: "invalid uuid: trailing characters after the 16 bytes" };
-  return { bytes: out };
 }
 
 // numericCmp compares two numeric values by value, promoting an integer operand to decimal
@@ -1531,7 +1510,6 @@ export function eq3(a: Value, b: Value): ThreeValued {
   if (a.kind === "bytea" && b.kind === "bytea") return bool3(compareBytea(a.bytes, b.bytes) === 0);
   // Host values compare by canonical body (host-types.md §1).
   if (a.kind === "host" && b.kind === "host") return bool3(hostCmp(a, b) === 0);
-  if (a.kind === "uuid" && b.kind === "uuid") return bool3(compareBytea(a.bytes, b.bytes) === 0);
   if (a.kind === "bool" && b.kind === "bool") return bool3(a.value === b.value);
   // Timestamps compare by the i64 instant (infinity is just an extreme value).
   if (a.kind === "timestamp" && b.kind === "timestamp") return bool3(a.micros === b.micros);
@@ -1685,7 +1663,6 @@ export function lt3(a: Value, b: Value): ThreeValued {
     return bool3(compareTextC(stringView(a)!, stringView(b)!) < 0);
   if (a.kind === "bytea" && b.kind === "bytea") return bool3(compareBytea(a.bytes, b.bytes) < 0);
   if (a.kind === "host" && b.kind === "host") return bool3(hostCmp(a, b) < 0);
-  if (a.kind === "uuid" && b.kind === "uuid") return bool3(compareBytea(a.bytes, b.bytes) < 0);
   if (a.kind === "bool" && b.kind === "bool") return bool3(!a.value && b.value);
   if (a.kind === "timestamp" && b.kind === "timestamp") return bool3(a.micros < b.micros);
   if (a.kind === "timestamptz" && b.kind === "timestamptz") return bool3(a.micros < b.micros);
@@ -1729,7 +1706,6 @@ export function gt3(a: Value, b: Value): ThreeValued {
     return bool3(compareTextC(stringView(a)!, stringView(b)!) > 0);
   if (a.kind === "bytea" && b.kind === "bytea") return bool3(compareBytea(a.bytes, b.bytes) > 0);
   if (a.kind === "host" && b.kind === "host") return bool3(hostCmp(a, b) > 0);
-  if (a.kind === "uuid" && b.kind === "uuid") return bool3(compareBytea(a.bytes, b.bytes) > 0);
   if (a.kind === "bool" && b.kind === "bool") return bool3(a.value && !b.value);
   if (a.kind === "timestamp" && b.kind === "timestamp") return bool3(a.micros > b.micros);
   if (a.kind === "timestamptz" && b.kind === "timestamptz") return bool3(a.micros > b.micros);

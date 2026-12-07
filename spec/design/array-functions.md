@@ -705,6 +705,10 @@ so this per-row cost is unchanged; only the scanned rows shrink.
     `NULL` operand is `42P18`** — the first two match PostgreSQL's codes and messages exactly; the
     third is jed's untyped-`NULL` strictness (PG defaults the array's element type), a degenerate case
     out of the oracle corpus, consistent with `unnest(NULL)` (§5 #6).
+15. **A bare `ARRAY[…]` of string literals adapts to `x`'s type** (§11.3): `d = ANY(ARRAY['2024-01-01'])`
+    over a `date`, or `u = ANY(ARRAY['…'])` over a `uuid`, compares as `date[]` / `uuid[]`. PostgreSQL
+    types the constructor `text[]` and reports `42883` (*operator does not exist: date = text*).
+    Ledgered in `oracle_overrides.toml` (`types/uuid.test`).
 
 ### 11.6 The subquery form — `x op ANY/ALL(SELECT …)`
 

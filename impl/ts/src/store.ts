@@ -34,7 +34,6 @@ import {
   textValue,
   timestampValue,
   timestamptzValue,
-  uuidValue,
 } from "./value.ts";
 import {
   canonicalName,
@@ -53,7 +52,6 @@ import {
   isBpchar,
   isTimestamp,
   isTimestamptz,
-  isUuid,
 } from "./types.ts";
 import { Decimal } from "./decimal.ts";
 import { float32FromText } from "./float_input.ts";
@@ -65,7 +63,6 @@ import {
   coerceStringLiteral,
   coerceStringToRange,
   decodeByteaLiteral,
-  decodeUuidLiteral,
 } from "./executor.ts";
 import {
   NEG_INFINITY,
@@ -169,8 +166,6 @@ export function storeValue(
       // A string literal adapts to a bytea column, decoding its hex or escape input
       // (types.md §6/§13); malformed input traps 22P02.
       if (isBytea(colTy)) return byteaValue(decodeByteaLiteral(v.text));
-      // ... and to a uuid column via the PG-flexible uuid input (types.md §6/§14); 22P02 on bad input.
-      if (isUuid(colTy)) return uuidValue(decodeUuidLiteral(v.text));
       // ... or to a timestamp column (spec/design/timestamp.md); bad input traps 22007/22008. A
       // timestamp(p) column rounds it (§8).
       if (isTimestamp(colTy)) {
@@ -207,11 +202,6 @@ export function storeValue(
       if (isBytea(colTy)) return v;
       throw typeError(
         "cannot store a bytea value in " + canonicalName(colTy) + " column " + colName,
-      );
-    case "uuid":
-      if (isUuid(colTy)) return v;
-      throw typeError(
-        "cannot store a uuid value in " + canonicalName(colTy) + " column " + colName,
       );
     case "timestamp":
       if (isTimestamp(colTy)) return timestampValue(adjustTimestampTypmod(v.micros, temporal));
@@ -448,6 +438,7 @@ export function storeHost(v: Value, e: HostTypeEntry, notNull: boolean, colName:
       if (notNull) throw notNullViolation(colName);
       return v;
     case "host":
+      if (v.entry === e) return v;
       if (v.type !== e.name) {
         throw typeError(`cannot store ${storedValueNoun(v)} value in ${e.name} column ${colName}`);
       }
@@ -474,8 +465,6 @@ function storedValueNoun(v: Value): string {
       return "a text";
     case "bytea":
       return "a bytea";
-    case "uuid":
-      return "a uuid";
     case "timestamp":
       return "a timestamp";
     case "timestamptz":
@@ -886,8 +875,6 @@ export function rexprConstToValue(e: RExpr): Value {
       return decimalValue(e.value);
     case "constBytea":
       return byteaValue(e.value);
-    case "constUuid":
-      return uuidValue(e.value);
     case "constTimestamp":
       return timestampValue(e.value);
     case "constTimestamptz":

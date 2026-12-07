@@ -138,7 +138,6 @@ impl RExpr {
             RExpr::ConstFloat32(f) => Ok(Value::Float32(*f)),
             RExpr::ConstFloat64(f) => Ok(Value::Float64(*f)),
             RExpr::ConstBytea(b) => Ok(Value::Bytea(b.clone())),
-            RExpr::ConstUuid(u) => Ok(Value::Uuid(*u)),
             RExpr::ConstEnum(e) => Ok(Value::Enum(std::sync::Arc::clone(e))),
             RExpr::ConstHost(v) => Ok(v.clone()),
             // The enum support functions (spec/design/enum.md §6): one `operator_eval`, over the
@@ -276,9 +275,6 @@ impl RExpr {
                         Ok(Value::Json(s))
                     }
                     Value::Text(s) if target.is_jsonb() => Ok(Value::Jsonb(json::jsonb_in(&s)?)),
-                    // text → uuid (the uuid cast slice, casts.toml/types.md §14): the PG-flexible
-                    // uuid_in parser; a malformed string traps 22P02.
-                    Value::Text(s) if target.is_uuid() => Ok(Value::Uuid(decode_uuid_literal(&s)?)),
                     // text → interval / bytea (types.md §5): the literal's own input per row —
                     // parse_interval (22007/22008) and the bytea input — `\x` hex or escape format (22P02).
                     // A runtime text is read WITHOUT the qualifier and then cut to it, as
@@ -307,9 +303,10 @@ impl RExpr {
                         Ok(Value::Float64(parse_f64_literal(&s)?))
                     }
                     Value::Text(s) => Ok(Value::Int(parse_int_literal(&s, *target)?)),
-                    // bytea → uuid (the uuid cast slice — a jed cast PG lacks): exactly 16 raw bytes;
-                    // any other length traps 22P02 (the wrong-width body — no PG code to match).
-                    Value::Bytea(b) if target.is_uuid() => {
+                    // bytea → uuid (the intrinsic cast bound to the preloaded uuid — a jed cast PG
+                    // lacks; target is the uuid family's scalar, host-types.md §2.2): exactly 16 raw
+                    // bytes; any other length traps 22P02 (the wrong-width body — no PG code to match).
+                    Value::Bytea(b) if *target == ScalarType::Uuid => {
                         let len = b.len();
                         let arr: [u8; 16] = b.try_into().map_err(|_| {
                             EngineError::new(
@@ -320,8 +317,9 @@ impl RExpr {
                         Ok(Value::Uuid(arr))
                     }
                     Value::Bytea(_) => unreachable!("resolver rejects a bytea cast operand"),
-                    // uuid → bytea (the 16 raw bytes) — the uuid cast slice (casts.toml/types.md
-                    // §14). uuid → text is the any-scalar → text arm above.
+                    // uuid → bytea (the 16 raw bytes) — jed's intrinsic cast bound to the preloaded
+                    // uuid type (host-types.md §2.2, types.md §14). uuid → text is the any-scalar →
+                    // text arm above.
                     Value::Uuid(u) if target.is_bytea() => Ok(Value::Bytea(u.to_vec())),
                     Value::Uuid(_) => unreachable!("resolver rejects a uuid cast operand"),
                     // timestamp(p) / timestamptz(p) / a qualified interval over a value already of
@@ -483,8 +481,14 @@ impl RExpr {
                         }))
                     }
                     Value::Array(a) => {
-                        let ColType::Scalar(scalar) = to_elem.as_ref().unwrap() else {
-                            unreachable!("an array→array element cast has a scalar target element")
+                        // A uuid target element is the uuid family's scalar: the intrinsic
+                        // bytea → uuid element cast (host-types.md §2.2).
+                        let scalar = match to_elem.as_ref().unwrap() {
+                            ColType::Scalar(s) => s,
+                            ColType::Host(h) if h.is_uuid() => &ScalarType::Uuid,
+                            _ => unreachable!(
+                                "an array→array element cast has a scalar target element"
+                            ),
                         };
                         // bytea → text renders hex, so a bytea[] → text[] cast is a growth kernel
                         // (cost.md §8.1), charged for the whole result array.
@@ -547,8 +551,10 @@ impl RExpr {
                     // The host I/O casts (host-types.md §5.1): host → text runs the output;
                     // text → host the input.
                     (Value::Host(h), None) => Ok(Value::Text(h.output())),
-                    (v, Some(ColType::Host(e))) => {
-                        crate::host_type::parse_host(e, crate::value::string_view(&v))
+                    // A bpchar source is read as its PADDED string, PostgreSQL's I/O cast
+                    // (bpchar.md §6), as by every built-in input cast.
+                    (Value::Text(s) | Value::Bpchar(s), Some(ColType::Host(e))) => {
+                        crate::host_type::parse_host(e, &s)
                     }
                     _ => unreachable!(
                         "a CompositeCast operand is text or composite (resolver-gated)"
@@ -4173,10 +4179,21 @@ fn eval_host_array_cast(
                 };
                 crate::host_type::parse_host(e, text)?
             }
-            HostElemCast::Output => match &el {
-                Value::Host(h) => Value::Text(h.output()),
-                _ => el,
-            },
+            HostElemCast::Output => {
+                let text = match &el {
+                    Value::Host(h) => h.output(),
+                    Value::Uuid(u) => crate::value::render_uuid(u),
+                    _ => {
+                        elements.push(el);
+                        continue;
+                    }
+                };
+                if matches!(to_elem, Some(ColType::Scalar(ScalarType::Bpchar))) {
+                    Value::Bpchar(text)
+                } else {
+                    Value::Text(text)
+                }
+            }
         });
     }
     Ok(Value::Array(ArrayVal {

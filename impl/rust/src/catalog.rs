@@ -878,7 +878,7 @@ pub fn resolve_col_type(
     enums: &EnumMap,
 ) -> ColType {
     match ty {
-        Type::Scalar(s) => ColType::Scalar(*s),
+        Type::Scalar(s) => ColType::of_scalar(*s),
         Type::Host(h) => ColType::Host(h.entry_or_placeholder()),
         Type::Enum(r) => ColType::Enum(Arc::clone(
             enums
@@ -934,6 +934,15 @@ pub fn resolve_col_type(
 static DECIMAL_VALUE: ColType = ColType::Scalar(ScalarType::Decimal);
 
 impl ColType {
+    /// The `ColType` of scalar `s`: the scalar, except that the scalar the `uuid` catalog family
+    /// names is the preloaded `uuid` type (host-types.md §2.2).
+    pub(crate) fn of_scalar(s: ScalarType) -> ColType {
+        match s {
+            ScalarType::Uuid => ColType::Host(crate::host_type::uuid_entry().clone()),
+            s => ColType::Scalar(s),
+        }
+    }
+
     /// The type of this column's values **outside a leaf slot** — the self-describing value codec
     /// a statistics entry, a catalog constant, or an overflow payload uses
     /// (spec/fileformat/format.md "Fixed-width column slot": the fixed form is the leaf slot only).
