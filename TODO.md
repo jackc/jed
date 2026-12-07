@@ -577,9 +577,13 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] Step 3a — host types follow the built-in conventions (§13.1): compare/cast/typmod errors,
     EXPLAIN constants, constant defaults (folded into v68), store errors, trap class, implication,
     hypothetical-set, `EXCLUDE … WITH =`, GIN over `host[]` (all three cores).
-  - [ ] Step 3 — proof: `uuid` as a preloaded host type, byte-, cost- and speed-identical.
-    _(size: L)_
-  - [ ] Step 4 — custom equality, order and key; non-comparable types. _(size: L)_
+  - [x] Step 3 — proof: `uuid` as a preloaded host type, byte-, cost- and speed-identical
+    (all three cores; corpus geomeans within ±0.9%, benchmarks.md). _(size: L)_ Follow-on: Rust
+    `uuid_range_scan` +3.8%.
+  - [ ] Step 4 — custom equality, order and key; non-comparable types (§13.3: a custom key or not
+    comparable, `varbytes` only; format v69). _(size: L)_ Follow-ons: equality without order, a
+    custom order over class equality, the fixed-width classes, host `equal`/`hash`/`compare` fast
+    paths, per-method cost rules.
   - [ ] Step 5 — typmods, categories, unification and coercion (format bump). _(size: XL)_
   - [ ] Step 6 — lane kernels and host aggregates. _(size: XL)_
   - [ ] Step 7 — further built-in types through the registry, each benchmark-gated. _(size: XL)_

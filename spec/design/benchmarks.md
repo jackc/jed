@@ -2414,6 +2414,34 @@ moved by less than the same-kind spread. Rust `hash_join_equijoin` was +1.1% and
 `constant_folding_scan` +2.6% on the re-runs, against TS run-to-run swings of 7.5–9.3 ms. No
 regression was found.
 
+### `uuid` as a preloaded host type (layout-classes.md §13.2)
+
+Five lanes cover `uuid` on the host-type path, over 100k-row `scratch` tables with md5-spread keys:
+
+- `uuid_pk_lookup` — a `k = '…'` point lookup on a `uuid` primary key;
+- `uuid_range_scan` — a 3193-row `BETWEEN` key range;
+- `uuid_order_by_limit` — top-100 by an unindexed `uuid` column;
+- `uuid_group_by` — `GROUP BY` a `uuid` with 1000 distinct values;
+- `uuid_hash_join` — 100k rows equijoined to a 1000-row table on a `uuid`.
+
+Measured on a 24-core Linux machine at `abf68ee1c` (step 3 in all cores), jed only; p50 per query,
+the faster of two runs. The checksums agree across the cores and with the base.
+
+| lane | Go | Rust | TS |
+|---|---|---|---|
+| `uuid_pk_lookup` | 0.97 µs | 1.87 µs | 7.7 µs |
+| `uuid_range_scan` | 348 µs | 332 µs | 1.77 ms |
+| `uuid_order_by_limit` | 9.47 ms | 3.16 ms | 23.8 ms |
+| `uuid_group_by` | 23.8 ms | 17.7 ms | 69.6 ms |
+| `uuid_hash_join` | 108 ms | 85.6 ms | 355 ms |
+
+**Regression check.** The whole corpus (216 lanes per core) ran twice, alternating base
+(`edb54a17b`, step 3a) and after. Geomean of the medians: Go +0.05%, Rust +0.12%, TS −0.86%.
+Every lane over 10% in either direction was re-run three times alternating on a pinned core: all
+were run-to-run noise (Go `decimal_sum_scan`, +79% in both full rounds, was +0.0 to −2% pinned).
+One small gap is real: Rust `uuid_range_scan` is +3.8% (320 → 333 µs, every run), recorded as a
+follow-up in TODO.md; it is within the step's performance bar.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
