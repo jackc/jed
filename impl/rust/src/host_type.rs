@@ -50,6 +50,14 @@ pub(crate) type FloatInput = Arc<dyn Fn(&str) -> Result<f64> + Send + Sync>;
 /// an `f32`'s value narrowed on the way out.
 pub(crate) type FloatOutput = Arc<dyn Fn(f64) -> String + Send + Sync>;
 
+/// A preloaded string type's text input (layout-classes.md §13.7 7g): `textin`/`bpcharin`, the
+/// UTF-8 check (`22021`) over the text as written. Crate-private: its values stay inline
+/// ([`Value::Text`], [`Value::Bpchar`]), never bodies, so it has no API type.
+pub(crate) type StringInput = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
+
+/// A preloaded string type's text output: `textout`/`bpcharout`, the text itself.
+pub(crate) type StringOutput = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 /// A host type's custom key (spec/design/host-types.md §2.3): a total function of a value's body
 /// whose bytes order and equate the type's values. It cannot fail.
 pub type HostTypeKey = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
@@ -499,6 +507,10 @@ pub struct HostTypeEntry {
     /// binary32 value.
     pub(crate) float_input: Option<FloatInput>,
     pub(crate) float_output: Option<FloatOutput>,
+    /// A preloaded string type's input and output (layout-classes.md §13.7 7g): `text` and `bpchar`
+    /// share `bytea`'s class but not its body form, so these, not `input`/`output`, are theirs.
+    pub(crate) string_input: Option<StringInput>,
+    pub(crate) string_output: Option<StringOutput>,
     pub(crate) gist: Option<Arc<HostGistEntry>>,
     /// A registered custom-key type's key (host-types.md §2.3); `None` for every other type and for
     /// a placeholder, which never compares (its kind is in `layout`).
@@ -540,6 +552,8 @@ impl HostTypeEntry {
             bool_output: None,
             float_input: None,
             float_output: None,
+            string_input: None,
+            string_output: None,
             gist: None,
             key: None,
             unavailable: Some(reason.into()),
@@ -575,7 +589,8 @@ impl HostTypeEntry {
     }
 
     /// The scalar a preloaded type's catalog family names (uuid: `ScalarType::Uuid`, bytea:
-    /// `ScalarType::Bytea`, the integers, the temporal types, `boolean` and the floats their own),
+    /// `ScalarType::Bytea`, the integers, the temporal types, `boolean`, the floats and the string
+    /// types their own),
     /// the context a sibling literal adapts to as to a built-in type (host-types.md §2.2); `None`
     /// for a host-registered type.
     pub(crate) fn family_scalar(&self) -> Option<ScalarType> {
@@ -587,13 +602,14 @@ impl HostTypeEntry {
     }
 
     /// The scalar of a preloaded type whose values keep their built-in inline form and whose catalog
-    /// type is that scalar (the integers, the temporal types, `boolean` and the floats,
-    /// layout-classes.md §13.7 7b, 7c, 7d, 7f):
+    /// type is that scalar (the integers, the temporal types, `boolean`, the floats and the string
+    /// types, layout-classes.md §13.7 7b, 7c, 7d, 7f, 7g):
     /// its values are never host values and it never runs on the host path. It is the type's own
     /// scalar, never its class's carrier (`date` is not `i32`; `time`, `timestamp` and
-    /// `timestamptz` are not `i64`; `f32` is not `f64`). `None` for every other entry, `uuid` and
-    /// `bytea` included (their catalog type is the host path, their inline value forms
-    /// notwithstanding).
+    /// `timestamptz` are not `i64`; `f32` is not `f64`; `text` and `bpchar` are not `bytea`, nor
+    /// each other). `None` for every other entry, `uuid` and `bytea` included (their catalog type is
+    /// the host path, their inline value forms notwithstanding): of class `varbytes`, only `bytea`
+    /// is held as a body.
     pub(crate) fn inline_scalar(&self) -> Option<ScalarType> {
         self.inline_scalar_of(self.type_code)
     }
@@ -610,6 +626,8 @@ impl HostTypeEntry {
             BOOL_TYPE_CODE => Some(ScalarType::Bool),
             F32_TYPE_CODE => Some(ScalarType::Float32),
             F64_TYPE_CODE => Some(ScalarType::Float64),
+            TEXT_TYPE_CODE => Some(ScalarType::Text),
+            BPCHAR_TYPE_CODE => Some(ScalarType::Bpchar),
             _ => None,
         }
     }
@@ -734,6 +752,8 @@ impl HostTypeEntry {
             bool_output: self.bool_output.clone(),
             float_input: self.float_input.clone(),
             float_output: self.float_output.clone(),
+            string_input: self.string_input.clone(),
+            string_output: self.string_output.clone(),
             gist: self.gist.clone(),
             key: self.key.clone(),
             unavailable: self.unavailable.clone(),
@@ -904,6 +924,8 @@ pub(crate) fn uuid_entry() -> &'static HostEntry {
             bool_output: None,
             float_input: None,
             float_output: None,
+            string_input: None,
+            string_output: None,
             gist: None,
             key: None,
             unavailable: None,
@@ -955,6 +977,8 @@ pub(crate) fn bytea_entry() -> &'static HostEntry {
             bool_output: None,
             float_input: None,
             float_output: None,
+            string_input: None,
+            string_output: None,
             gist: None,
             key: None,
             unavailable: None,
@@ -1118,6 +1142,8 @@ pub(crate) fn bool_entry() -> &'static HostEntry {
             bool_output: Some(Arc::new(|v: bool| if v { "t" } else { "f" }.to_string())),
             float_input: None,
             float_output: None,
+            string_input: None,
+            string_output: None,
             gist: None,
             key: None,
             unavailable: None,
@@ -1195,6 +1221,67 @@ fn preloaded_float_entry(
         bool_output: None,
         float_input: Some(input),
         float_output: Some(output),
+        string_input: None,
+        string_output: None,
+        gist: None,
+        key: None,
+        unavailable: None,
+        type_code,
+        category: s.layout().category,
+        preferred: s.layout().preferred,
+        typmod: None,
+        spill_id: OnceLock::new(),
+    }))
+}
+
+/// The stable type codes of `text` and `bpchar` (format.md), the codes their preloaded entries
+/// persist by (layout-classes.md §13.7 7g): never a code-25 descriptor.
+pub(crate) const TEXT_TYPE_CODE: u8 = 4;
+pub(crate) const BPCHAR_TYPE_CODE: u8 = 23;
+
+/// The preloaded string types (layout-classes.md §13.7 7g, host-types.md §2.2): `text` (aliases
+/// `varchar`, `character varying`, `string`) and `bpchar` (the `char(n)`/`character(n)`
+/// spellings), both of class `varbytes` from their scalars.toml rows (category `S`, `text` the
+/// preferred one), entered thirteenth and fourteenth after `f64`. Their input is `textin` /
+/// `bpcharin` ([`crate::executor::decode_utf8_text`]: a NUL byte is `22021`; an invalid sequence
+/// cannot reach a `&str`) and their output `textout` / `bpcharout`, the text itself. `bpchar`'s
+/// padding is its length typmod's (bpchar.md §3), which stays intrinsic like `varchar(n)`'s: the
+/// type-level input of an unbounded `bpchar` keeps the text as written. Their values stay inline
+/// ([`Value::Text`], [`Value::Bpchar`]) and their catalog type stays `Type::Scalar` of their own
+/// scalar — never held as bodies like `bytea`'s, the same class: the entries are type-level only,
+/// and collation, `bpchar`'s key, the `varchar(n)` check and every string function, operator and
+/// cast stay intrinsic. `varchar(n)` is `text` with a length typmod, so it has no entry.
+pub(crate) fn text_entry() -> &'static HostEntry {
+    static TEXT: OnceLock<HostEntry> = OnceLock::new();
+    TEXT.get_or_init(|| preloaded_string_entry(ScalarType::Text, TEXT_TYPE_CODE))
+}
+
+/// The preloaded `bpchar` ([`text_entry`]).
+pub(crate) fn bpchar_entry() -> &'static HostEntry {
+    static BPCHAR: OnceLock<HostEntry> = OnceLock::new();
+    BPCHAR.get_or_init(|| preloaded_string_entry(ScalarType::Bpchar, BPCHAR_TYPE_CODE))
+}
+
+/// A preloaded string type's entry (layout-classes.md §13.7 7g): class `varbytes`, its category and
+/// preferred flag from its scalar's layout row, `textin`/`textout` as its I/O.
+fn preloaded_string_entry(s: ScalarType, type_code: u8) -> HostEntry {
+    HostEntry(Arc::new(HostTypeEntry {
+        name: s.canonical_name().to_string(),
+        component_id: "jed".to_string(),
+        version: 0,
+        layout: HostLayout::of_class(LayoutClass::Varbytes, 0),
+        input: None,
+        output: None,
+        int_input: None,
+        int_output: None,
+        bool_input: None,
+        bool_output: None,
+        float_input: None,
+        float_output: None,
+        string_input: Some(Arc::new(|text: &str| {
+            crate::executor::decode_utf8_text(text.as_bytes())
+        })),
+        string_output: Some(Arc::new(|v: &str| v.to_string())),
         gist: None,
         key: None,
         unavailable: None,
@@ -1233,6 +1320,8 @@ fn preloaded_inline_entry(
         bool_output: None,
         float_input: None,
         float_output: None,
+        string_input: None,
+        string_output: None,
         gist: None,
         key: None,
         unavailable: None,
@@ -1245,10 +1334,10 @@ fn preloaded_inline_entry(
 }
 
 /// The preloaded type the catalog family of scalar `s` names (`uuid`, `bytea`, `i16`, `i32`,
-/// `i64`, `date`, `time`, `timestamp`, `timestamptz`, `boolean`, `f32`, `f64` — host-types.md
-/// §2.2), or `None`. A body-held one (`uuid`, `bytea`) is the catalog type itself
-/// ([`crate::types::Type::of_scalar`]); an integer's, a temporal type's, `boolean`'s or a float's
-/// catalog type is its own scalar, bound to this entry.
+/// `i64`, `date`, `time`, `timestamp`, `timestamptz`, `boolean`, `f32`, `f64`, `text`, `bpchar` —
+/// host-types.md §2.2), or `None`. A body-held one (`uuid`, `bytea`) is the catalog type itself
+/// ([`crate::types::Type::of_scalar`]); an integer's, a temporal type's, `boolean`'s, a float's or
+/// a string type's catalog type is its own scalar, bound to this entry.
 pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
     match s {
         ScalarType::Uuid => Some(uuid_entry()),
@@ -1263,14 +1352,16 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
         ScalarType::Bool => Some(bool_entry()),
         ScalarType::Float32 => Some(f32_entry()),
         ScalarType::Float64 => Some(f64_entry()),
+        ScalarType::Text => Some(text_entry()),
+        ScalarType::Bpchar => Some(bpchar_entry()),
         _ => None,
     }
 }
 
 /// The body-held preloaded type named `name` (the canonical name; neither `uuid` nor `bytea` has an
-/// alias), if any. The integers, the temporal types, `boolean` and the floats are named through
-/// [`ScalarType::from_name`] (their aliases included) and answer there as the built-in scalar each
-/// is bound to.
+/// alias), if any. The integers, the temporal types, `boolean`, the floats and the string types are
+/// named through [`ScalarType::from_name`] (their aliases included; `char`/`character` through the
+/// type grammar's `bpchar`) and answer there as the built-in scalar each is bound to.
 pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
     match name {
         "uuid" => Some(uuid_entry()),
@@ -1460,9 +1551,9 @@ impl Eq for SigType {}
 
 impl SigType {
     /// The signature type of a type entry. A preloaded type is the built-in scalar its catalog
-    /// family names (`uuid`, `bytea`, the integers, the temporal types, `boolean`, the floats), as a
-    /// host function declares it by name (host-types.md §2.2), so a persisted signature writes the
-    /// same bytes.
+    /// family names (`uuid`, `bytea`, the integers, the temporal types, `boolean`, the floats, the
+    /// string types), as a host function declares it by name (host-types.md §2.2), so a persisted
+    /// signature writes the same bytes.
     pub(crate) fn of_entry(e: &HostTypeEntry) -> SigType {
         if let Some(s) = e.family_scalar() {
             return SigType::Scalar(s);
@@ -1820,6 +1911,8 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         bool_output: None,
         float_input: None,
         float_output: None,
+        string_input: None,
+        string_output: None,
         gist: None,
         key: None,
         unavailable: Some("a value built by name".to_string()),
@@ -1987,6 +2080,17 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
             Value::Float32(f as f32)
         } else {
             Value::Float64(f)
+        });
+    }
+    if let Some(input) = &e.string_input {
+        // A preloaded string type: textin/bpcharin straight to its own scalar's inline value, never
+        // a body (layout-classes.md §13.7 7g): bytea shares the class, text and bpchar do not share
+        // its form. An unbounded bpchar keeps the text as written (padding is the typmod's).
+        let s = input(text)?;
+        return Ok(if e.type_code == BPCHAR_TYPE_CODE {
+            Value::Bpchar(s)
+        } else {
+            Value::Text(s)
         });
     }
     if let Some(s) = e.inline_scalar() {
@@ -2327,6 +2431,8 @@ impl HostTypeRegistry {
             bool_output: t.bool_output,
             float_input: None,
             float_output: None,
+            string_input: None,
+            string_output: None,
             gist: None,
             key: t.key,
             unavailable: None,
@@ -2852,5 +2958,114 @@ mod tests {
         );
         assert_ne!(f32_entry().class(), i32_entry().class());
         assert_ne!(f64_entry().class(), i64_entry().class());
+    }
+
+    /// text and bpchar are the preloaded types of class varbytes (layout-classes.md §13.7 7g):
+    /// their entries are type-level only, their catalog type is their own scalar bound to the entry
+    /// (text is never bpchar, and neither is bytea, the body-held type of the same class), their
+    /// input is textin/bpcharin (the text as written, a NUL byte 22021) and their output the text
+    /// itself, and their values stay inline. The SQL and host-API side is tests/host_types.rs
+    /// `string_types_are_preloaded_types`. Mirrors impl/go TestStringTypesArePreloadedTypes.
+    #[test]
+    fn string_types_are_preloaded_entries() {
+        let registry = HostTypeRegistry::default();
+        for (e, s, code, preferred, aliases) in [
+            (
+                text_entry(),
+                ScalarType::Text,
+                4,
+                true,
+                &["varchar", "character varying", "string"][..],
+            ),
+            (bpchar_entry(), ScalarType::Bpchar, 23, false, &[][..]),
+        ] {
+            let name = s.canonical_name();
+            assert!(e.preloaded() && e.unavailable.is_none(), "{name}");
+            assert_eq!(e.name, name);
+            assert_eq!(e.inline_scalar(), Some(s), "{name}");
+            assert_eq!(e.family_scalar(), Some(s), "{name}");
+            assert_eq!(e.type_code, code, "{name}");
+            assert_eq!(
+                e.type_code,
+                crate::format::type_code_for_scalar(s),
+                "{name}"
+            );
+            // bytea's class, but never its body form: not bytea, not the body-held set.
+            assert_eq!(e.class(), LayoutClass::Varbytes, "{name}");
+            assert!(s.is_class(LayoutClass::Varbytes), "{name}");
+            assert!(!e.is_int() && !e.is_bool() && !e.is_uuid() && !e.is_bytea());
+            assert!(
+                e.input.is_none() && e.output.is_none(),
+                "{name} has no body I/O"
+            );
+            assert!(preloaded_named(name).is_none(), "{name} is not body-held");
+            assert!(
+                Arc::ptr_eq(&preloaded_of_scalar(s).unwrap().0, &e.0),
+                "{name}"
+            );
+            assert_eq!((e.category, e.preferred), (b'S', preferred), "{name}");
+            // The catalog type is the scalar, never the host path; the signature type is the
+            // scalar; the type and its array stay collatable.
+            assert_eq!(Type::of_entry(e), Type::Scalar(s), "{name}");
+            assert_eq!(Type::of_scalar(s), Type::Scalar(s), "{name}");
+            let t = Type::of_scalar(s);
+            assert!(
+                !t.is_host() && !t.has_host() && t.is_text_like() && t.is_collatable(),
+                "{name}"
+            );
+            assert!(!t.is_bytea(), "{name}");
+            assert!(Type::Array(Box::new(t.clone())).is_collatable(), "{name}");
+            assert_eq!(SigType::of_entry(e), SigType::Scalar(s), "{name}");
+            for n in std::iter::once(name).chain(aliases.iter().copied()) {
+                assert_eq!(ScalarType::from_name(n), Some(s), "{n}");
+                assert_eq!(registry.sig_type(n).unwrap(), SigType::Scalar(s), "{n}");
+                assert!(builtin_type_name(n), "{n}");
+                assert!(registry.named(n).is_none(), "{n} is not on the host path");
+            }
+            // The input is textin/bpcharin: the text as written (an unbounded bpchar keeps its
+            // trailing spaces; padding is the length typmod's). The output is the text itself, and
+            // the value the type's own inline form.
+            let out = e.string_output.as_ref().unwrap();
+            for text in ["", " a b  ", "é€😀"] {
+                let v = parse_host(e, text).unwrap();
+                match &v {
+                    Value::Text(x) if s == ScalarType::Text => assert_eq!(x, text),
+                    Value::Bpchar(x) if s == ScalarType::Bpchar => assert_eq!(x, text),
+                    v => panic!("{name} input {text:?}: {v:?}"),
+                }
+                assert_eq!(v.host_type_name(), None, "{name} input {text:?}");
+                assert_eq!(out(text), text, "{name} output {text:?}");
+            }
+            // A NUL byte is 22021 naming it; an invalid UTF-8 sequence cannot reach a &str.
+            for text in ["a\0", "\0b"] {
+                let err = parse_host(e, text).unwrap_err();
+                assert_eq!(err.code(), "22021", "{name} input {text:?}");
+                assert_eq!(
+                    err.message,
+                    "invalid byte sequence for encoding \"UTF8\": 0x00"
+                );
+            }
+        }
+        // text is never bpchar, bytea or json, though all four are of class varbytes; only bytea
+        // is held as a body.
+        for other in [
+            ScalarType::Bpchar,
+            ScalarType::Bytea,
+            ScalarType::Json,
+            ScalarType::JsonPath,
+        ] {
+            assert_ne!(Type::of_scalar(ScalarType::Text), Type::of_scalar(other));
+            assert_ne!(
+                registry.sig_type("text").unwrap(),
+                registry.sig_type(other.canonical_name()).unwrap(),
+                "{other:?}"
+            );
+            assert!(other.is_class(LayoutClass::Varbytes), "{other:?}");
+        }
+        assert!(!Arc::ptr_eq(&text_entry().0, &bpchar_entry().0));
+        assert!(!Arc::ptr_eq(&text_entry().0, &bytea_entry().0));
+        assert_eq!(text_entry().class(), bytea_entry().class());
+        assert_eq!(preloaded_named("bytea").map(|e| e.type_code), Some(7));
+        assert!(Type::of_scalar(ScalarType::Bytea).is_host());
     }
 }

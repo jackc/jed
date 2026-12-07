@@ -1923,6 +1923,235 @@ fn floats_are_preloaded_types() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// text and bpchar are the preloaded types of class varbytes (layout-classes.md §13.7 7g): their
+/// names (aliases and the char(n) spellings included) are built-in names, their values stay inline
+/// and are never host values or bodies (bytea shares the class and is held as a body), a host
+/// function over text resolves and receives the inline value, and each type's identity is its own
+/// (text is never bpchar, bytea or json; varchar(n) is text with a typmod). A host varbytes type of
+/// category S is still not text. A reopen keeps varchar(10), char(5), a collated text and text[]
+/// with their typmods and collations. The entries themselves are src/host_type.rs
+/// `string_types_are_preloaded_entries`. Mirrors impl/go TestStringTypesArePreloadedTypes.
+#[test]
+fn string_types_are_preloaded_types() {
+    let input = |s: &str| -> jed::Result<Vec<u8>> { Ok(s.as_bytes().to_vec()) };
+    let output = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let unicode = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/collation/fixtures/unicode.jucd"),
+    )
+    .expect("read unicode.jucd");
+    let b = Environment::builder()
+        .load_unicode_data(&unicode)
+        .expect("load unicode.jucd");
+    for name in [
+        "text",
+        "varchar",
+        "string",
+        "bpchar",
+        "char",
+        "character",
+        "character varying",
+    ] {
+        let state = state_of(
+            b.clone()
+                .register_type(HostType::new(name, "test/t", input, output)),
+        );
+        if !name.contains(' ') {
+            assert_eq!(state, "42710", "register_type({name})");
+        } else {
+            // A multi-word alias is not a host type name at all (42602 before the built-in check).
+            assert_ne!(state, "", "register_type({name:?}) succeeded");
+        }
+    }
+    // A host type of class varbytes and category S is still not text.
+    let mut b = b
+        .register_type(HostType::new("label", "test/label", input, output).with_category('S'))
+        .unwrap();
+    let saw = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = saw.clone();
+    for f in [
+        HostFunction::new(
+            "shout",
+            vec!["text"],
+            "text",
+            Box::new(move |a: &[Value]| {
+                seen.lock().unwrap().push(a[0].clone());
+                match &a[0] {
+                    Value::Text(s) => Ok(Value::Text(s.to_uppercase() + "!")),
+                    v => panic!("shout({v:?})"),
+                }
+            }),
+        ),
+        HostFunction::new(
+            "text_to_bpchar",
+            vec!["text"],
+            "bpchar",
+            Box::new(|a: &[Value]| match &a[0] {
+                Value::Text(s) => Ok(Value::Bpchar(s.clone())),
+                v => panic!("text_to_bpchar({v:?})"),
+            }),
+        ),
+    ] {
+        b = b.register_function(f).unwrap();
+    }
+    // A cast between two string types is between two built-in types.
+    for (src, dst) in [("text", "bpchar"), ("varchar", "bpchar")] {
+        assert_eq!(
+            state_of(
+                b.clone()
+                    .register_cast(src, dst, "text_to_bpchar", CastContext::Explicit)
+            ),
+            "0A000",
+            "register_cast({src}, {dst})"
+        );
+    }
+    let env = b.build();
+    let path = tmp("string_preloaded.jed");
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                environment: env.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for sql in [
+        r#"CREATE TABLE t (id i32 PRIMARY KEY, s text, v varchar(10), c char(5), u text COLLATE "unicode", ta text[], l label)"#,
+        "INSERT INTO t VALUES (1, 'ab', 'cd', 'ef', 'b', '{x,y}', 'lab')",
+        "INSERT INTO t VALUES (2, 'zz', 'zz', 'zz', 'B', '{}', 'z')",
+    ] {
+        assert_eq!(run(&db, sql), "", "{sql}");
+    }
+    db.close().unwrap();
+
+    let db = open(&path, env);
+    let one = |sql: &str| -> Value {
+        let mut s = db.session(SessionOptions::default());
+        match s.query_outcome(sql, &[]) {
+            Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    for (sql, want, arg) in [
+        ("SELECT shout('ab')", "AB!", "ab"),
+        ("SELECT shout(s) FROM t WHERE id = 1", "AB!", "ab"),
+        ("SELECT shout(v) FROM t WHERE id = 1", "CD!", "cd"),
+        ("SELECT shout('ab'::varchar(1) || 'b')", "AB!", "ab"),
+    ] {
+        saw.lock().unwrap().clear();
+        let v = one(sql);
+        assert_eq!(v, Value::Text(want.to_string()), "{sql}");
+        assert_eq!(v.host_type_name(), None, "{sql}");
+        assert_eq!(v.host_body(), None, "{sql}");
+        assert_eq!(
+            *saw.lock().unwrap(),
+            vec![Value::Text(arg.to_string())],
+            "{sql}: the argument is an inline text"
+        );
+    }
+    match one("SELECT c FROM t WHERE id = 1") {
+        Value::Bpchar(ref s) => assert_eq!(s, "ef   ", "the padded bpchar"),
+        v => panic!("SELECT c = {v:?}, want the padded bpchar"),
+    }
+    assert_eq!(
+        one("SELECT l::text FROM t WHERE id = 1"),
+        Value::Text("lab".to_string()),
+        "the I/O cast's text"
+    );
+    // The unicode column orders by its collation ('b' < 'B'), the C one by bytes.
+    assert_eq!(
+        one("SELECT string_agg(u, ',' ORDER BY u) FROM t"),
+        Value::Text("b,B".to_string())
+    );
+    // `||` with text holds text by role (7g item 2): the host value reaches it through its output.
+    assert_eq!(
+        one("SELECT l || s FROM t WHERE id = 1"),
+        Value::Text("labab".to_string())
+    );
+    // A host varbytes type compared with or stored into a string type is 42804, whatever its
+    // category.
+    for sql in [
+        "SELECT l = s FROM t",
+        "SELECT s = l FROM t",
+        "SELECT l = c FROM t",
+        "SELECT v = l FROM t",
+        "UPDATE t SET s = l",
+        "UPDATE t SET l = s",
+        "UPDATE t SET c = l",
+        r#"SELECT l COLLATE "unicode" FROM t"#,
+    ] {
+        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+    }
+    // The column types after the reopen: each is its own scalar, with its own typmod and collation
+    // (varchar(10) is text, char(5) is bpchar, neither is bytea).
+    {
+        use jed::types::{ScalarType, Type};
+        let t = db.table("t").expect("table t");
+        let c = &t.columns;
+        for (i, s) in [
+            (1, ScalarType::Text),
+            (2, ScalarType::Text),
+            (3, ScalarType::Bpchar),
+            (4, ScalarType::Text),
+        ] {
+            assert_eq!(c[i].ty, Type::Scalar(s), "column {i}");
+            assert!(
+                !c[i].ty.is_host() && !c[i].ty.is_bytea() && c[i].ty.is_collatable(),
+                "column {i}"
+            );
+        }
+        assert_eq!(
+            (c[1].varchar_len, c[2].varchar_len, c[3].varchar_len),
+            (None, Some(10), Some(5)),
+            "length typmods"
+        );
+        assert_eq!(
+            (c[1].collation.as_deref(), c[4].collation.as_deref()),
+            (None, Some("unicode")),
+            "collations"
+        );
+        assert_eq!(
+            c[5].ty,
+            Type::Array(Box::new(Type::Scalar(ScalarType::Text))),
+            "column ta"
+        );
+        assert!(c[5].ty.is_collatable(), "column ta");
+        assert!(
+            c[6].ty.is_host() && !c[6].ty.is_collatable() && !c[6].ty.is_text_like(),
+            "column l: {:?}",
+            c[6].ty
+        );
+    }
+    assert_eq!(
+        run(
+            &db,
+            "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"
+        ),
+        "i32; text; varchar(10); bpchar(5); text; text[]; label"
+    );
+    // DDL over the names answers as over any built-in type name (here bool).
+    for ddl in [
+        "DROP TYPE {}",
+        "ALTER TYPE {} ADD VALUE 'x'",
+        "ALTER TYPE {} RENAME TO z",
+        "CREATE TYPE {} AS ENUM ('a')",
+    ] {
+        let want = exec_state(&db, &ddl.replace("{}", "bool"), &[]);
+        for name in ["text", "varchar", "bpchar", "string"] {
+            let got = exec_state(&db, &ddl.replace("{}", name), &[]);
+            assert_eq!(
+                got, want,
+                "{ddl}: {name} answers {got:?}, bool answers {want:?}"
+            );
+        }
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
 /// boolean is the tenth preloaded type, of class bool (layout-classes.md §13.7 7d): its names are
 /// built-in names, its values stay inline and are never host values, a host function over it
 /// receives the inline value, and a host type of the bool class is not boolean. The entry itself

@@ -9,7 +9,8 @@
 // errors, typmod_in's error mapping, the descriptor's typmod surviving a reopen, and a use recorded
 // with a typmod reopened under a registration without one; and, for the bool class (layout-classes.md
 // §13.7 7d), its registration errors, value forms and parameter binding, boolean as a preloaded type,
-// and the host_bool_table.jed golden (format v71); and the floats as preloaded types (7f).
+// and the host_bool_table.jed golden (format v71); and the floats (7f) and the string types (7g) as
+// preloaded types.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,7 +38,10 @@ import { Engine, execute, loadEngine } from "../src/tooling.ts";
 import { toImage, typeCodeForScalar } from "../src/format.ts";
 import {
   BOOL_HOST,
+  BPCHAR_HOST,
   bodyPreloadedOfScalar,
+  builtinTypeName,
+  BYTEA_HOST,
   DATE_HOST,
   F32_HOST,
   F64_HOST,
@@ -46,16 +50,33 @@ import {
   I32_HOST,
   I64_HOST,
   parseTypeInput,
+  preloadedNamed,
   preloadedOfScalar,
+  sigType,
+  TEXT_HOST,
   TIME_HOST,
   TIMESTAMP_HOST,
   TIMESTAMPTZ_HOST,
   validHostDescriptor,
 } from "../src/host_type.ts";
 import { colTypeHost, hostColType, scalarColType } from "../src/catalog.ts";
-import { hostT, scalarT, scalarTypeFromName, typeScalar } from "../src/types.ts";
+import {
+  arrayT,
+  hostT,
+  scalarT,
+  scalarTypeFromName,
+  typeAsScalar,
+  typeCanonicalName,
+  typeHasHost,
+  typeIsBytea,
+  typeIsCollatable,
+  typeIsTextLike,
+  typeKeyScalar,
+  typeScalar,
+} from "../src/types.ts";
 import {
   boolValue,
+  bpcharValue,
   dateValue,
   float32Value,
   float64Value,
@@ -2018,6 +2039,245 @@ test("the floats are preloaded types", () => {
     assert.ok(d!.kind === "scalar" && d!.entry === F64_HOST, "d");
     assert.ok(fa!.kind === "array" && fa!.elem === scalarT("f32"), "fa");
     assert.ok(n!.kind === "host" && n!.name === "n64", "n");
+  }
+});
+
+// text and bpchar are the preloaded types of class varbytes (layout-classes.md §13.7 7g): their names
+// (aliases and the char(n) spellings included) are built-in names, their values stay inline and are
+// never host values or bodies (bytea shares the class and is held as a body), a host function over
+// text resolves and receives the inline value, and each type's identity is its own (text is never
+// bpchar, bytea or json; varchar(n) is text with a typmod). Mirrors Go's
+// TestStringTypesArePreloadedTypes.
+test("the string types are preloaded types", () => {
+  for (const [e, st, code, preferred, aliases] of [
+    [TEXT_HOST, "text", 4, true, ["varchar", "character varying", "string"]],
+    [BPCHAR_HOST, "bpchar", 23, false, []],
+  ] as const) {
+    assert.ok(
+      e.preloaded() &&
+        e.inline &&
+        e.scalar === st &&
+        e.typeCode === code &&
+        e.cls === "varbytes" &&
+        e.name === st,
+      `${st}: entry`,
+    );
+    assert.equal(e.typeCode, typeCodeForScalar(st), `${st}: stable code`);
+    assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
+    assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
+    assert.equal(preloadedNamed(st), null, `${st}: not named as a body-held type`);
+    for (const alias of aliases) assert.equal(scalarTypeFromName(alias), st, `${st}: ${alias}`);
+    assert.equal(e.category, "S", `${st}: category`);
+    assert.equal(e.preferred, preferred, `${st}: preferred`);
+    // The catalog binding names the entry; every scalar reader reads the entry's own scalar, and the
+    // type stays collatable (a host varbytes type is not).
+    const dt = scalarT(st);
+    assert.ok(dt.kind === "scalar" && dt.scalar === st && dt.entry === e, `${st}: Type`);
+    assert.equal(typeScalar(dt), st);
+    assert.equal(typeAsScalar(dt), st);
+    assert.equal(typeKeyScalar(dt), st);
+    assert.ok(typeIsTextLike(dt) && typeIsCollatable(dt) && !typeIsBytea(dt), `${st}: text-like`);
+    assert.equal(typeCanonicalName(dt), st);
+    assert.equal(hostT(e), dt, `${st}: hostT`);
+    assert.deepStrictEqual(hostColType(e), scalarColType(st), `${st}: hostColType`);
+    assert.equal(colTypeHost(hostColType(e)), null, `${st}: stored inline`);
+    assert.equal(sigType([], st), st, `${st}: signature`);
+    const at = arrayT(dt);
+    assert.ok(typeIsCollatable(at) && !typeHasHost(at), `${st}: array type`);
+    // The input is textin/bpcharin: the text as written (an unbounded bpchar keeps its trailing
+    // spaces; padding is the length typmod's), checked as UTF-8 without NUL (22021). The output is
+    // the text itself, and the value the type's own inline form.
+    for (const text of ["", " a b  ", "é€😀"]) {
+      const v = parseTypeInput(e, text);
+      assert.ok(v.kind === st && v.text === text && render(v) === text, `${st}: input ${text}`);
+      assert.equal(e.stringOutput!(text), text, `${st}: output ${text}`);
+    }
+    // A JS string is UTF-16: its two invalid forms are a NUL and a lone surrogate (lexer.ts
+    // checkTextEncoding), named as PostgreSQL names their bytes.
+    for (const [text, detail] of [
+      ["a\u0000", "0x00"],
+      ["a\ud800b", "0xed 0xa0 0x80"],
+    ] as const) {
+      assert.throws(
+        () => parseTypeInput(e, text),
+        (err: unknown) =>
+          err instanceof EngineError &&
+          err.code() === "22021" &&
+          err.message.endsWith(`invalid byte sequence for encoding "UTF8": ${detail}`),
+        `${st}: input ${JSON.stringify(text)}`,
+      );
+    }
+  }
+  // text is never bpchar, bytea or json, though all four are of class varbytes; only bytea is held as
+  // a body.
+  for (const other of ["bpchar", "bytea", "json", "jsonpath"] as const) {
+    assert.notEqual(scalarT("text"), scalarT(other), `text is not ${other}`);
+    assert.notEqual(sigType([], "text"), sigType([], other), `text's signature is not ${other}'s`);
+  }
+  assert.ok(
+    TEXT_HOST !== BPCHAR_HOST &&
+      TEXT_HOST !== BYTEA_HOST &&
+      TEXT_HOST.cls === BYTEA_HOST.cls &&
+      bodyPreloadedOfScalar("bytea") === BYTEA_HOST,
+    "text, bpchar and bytea share an entry or a value form",
+  );
+  const input = (s: string): Uint8Array => UTF8.encode(s);
+  const output = (b: Uint8Array): string => UTF8_DECODE.decode(b);
+  const b: EnvironmentBuilder = Environment.builder().loadUnicodeData(
+    new Uint8Array(readFileSync(specPath("collation/fixtures/unicode.jucd"))),
+  );
+  for (const name of [
+    "text",
+    "varchar",
+    "string",
+    "bpchar",
+    "char",
+    "character",
+    "character varying",
+  ]) {
+    const got = stateOf(() => b.registerType({ name, componentId: "test/t", input, output }));
+    if (!name.includes(" ")) assert.equal(got, "42710", `registerType(${name})`);
+    // A multi-word alias is not a host type name at all (42602 before the built-in check).
+    else assert.notEqual(got, "", `registerType(${name})`);
+    assert.ok(builtinTypeName(name), `${name} is a built-in name`);
+  }
+  // A host type of class varbytes and category S is still not text.
+  b.registerType({ name: "label", componentId: "test/label", input, output, category: "S" });
+  let sawText = "";
+  b.registerFunction({
+    name: "shout",
+    argTypes: ["text"],
+    result: "text",
+    kernel: (a) => {
+      const v = a[0]!;
+      sawText = v.kind;
+      if (v.kind !== "text") throw new Error("an inline text argument");
+      return textValue(v.text.toUpperCase() + "!");
+    },
+  });
+  b.registerFunction({
+    name: "text_to_bpchar",
+    argTypes: ["text"],
+    result: "bpchar",
+    kernel: (a) => {
+      const v = a[0]!;
+      if (v.kind !== "text") throw new Error("an inline text argument");
+      return bpcharValue(v.text);
+    },
+  });
+  // A cast between two string types is between two built-in types.
+  for (const [source, target] of [
+    ["text", "bpchar"],
+    ["varchar", "bpchar"],
+  ]) {
+    assert.equal(
+      stateOf(() =>
+        b.registerCast({
+          source: source!,
+          target: target!,
+          function: "text_to_bpchar",
+          context: "explicit",
+        }),
+      ),
+      "0A000",
+      `registerCast(${source}, ${target})`,
+    );
+  }
+  const env = b.build();
+  const create =
+    'CREATE TABLE t (id i32 PRIMARY KEY, s text, v varchar(10), c char(5), u text COLLATE "unicode", ta text[], l label)';
+  const path = join(scratch, "string_preloaded.jed");
+  let db = createDatabase(path, { skipFsync: true, environment: env });
+  db.execute(create);
+  db.execute("INSERT INTO t VALUES (1, 'ab', 'cd', 'ef', 'b', '{x,y}', 'lab')");
+  db.execute("INSERT INTO t VALUES (2, 'zz', 'zz', 'zz', 'B', '{}', 'z')");
+  db.close();
+  db = openDatabase(path, { environment: env });
+  try {
+    const one = (sql: string): Value => [...db.query(sql)][0]![0]!;
+    for (const [q, want] of [
+      ["SELECT shout('ab')", "AB!"],
+      ["SELECT shout(s) FROM t WHERE id = 1", "AB!"],
+      ["SELECT shout(v) FROM t WHERE id = 1", "CD!"],
+      ["SELECT shout('ab'::varchar(1) || 'b')", "AB!"],
+    ] as const) {
+      sawText = "";
+      const v = one(q);
+      assert.ok(v.kind === "text" && v.text === want && sawText === "text", q);
+    }
+    const c = one("SELECT c FROM t WHERE id = 1");
+    assert.ok(c.kind === "bpchar" && c.text === "ef   ", "SELECT c: the padded bpchar");
+    const lt = one("SELECT l::text FROM t WHERE id = 1");
+    assert.ok(lt.kind === "text" && lt.text === "lab", "l::text: the I/O cast's text");
+    // The unicode column orders by its collation ('b' < 'B'), the C one by bytes.
+    assert.equal(run(db, "SELECT string_agg(u, ',' ORDER BY u) FROM t"), "b,B", "collated order");
+    // `||` with text holds text by role (7g item 2): the host value reaches it through its output.
+    const cat = one("SELECT l || s FROM t WHERE id = 1");
+    assert.ok(cat.kind === "text" && cat.text === "labab", "l || s");
+    // A host varbytes type compared with or stored into a string type is 42804, whatever its
+    // category.
+    for (const sql of [
+      "SELECT l = s FROM t",
+      "SELECT s = l FROM t",
+      "SELECT l = c FROM t",
+      "SELECT v = l FROM t",
+      "UPDATE t SET s = l",
+      "UPDATE t SET l = s",
+      "UPDATE t SET c = l",
+      'SELECT l COLLATE "unicode" FROM t',
+    ]) {
+      assert.match(run(db, sql), /^ERROR 42804:/, sql);
+    }
+    assert.equal(
+      run(db, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"),
+      "i32; text; varchar(10); bpchar(5); text; text[]; label",
+      "jed_columns types",
+    );
+    // DDL over the names answers as over any built-in type name (here bool).
+    for (const ddl of [
+      "DROP TYPE %s",
+      "ALTER TYPE %s ADD VALUE 'x'",
+      "ALTER TYPE %s RENAME TO z",
+      "CREATE TYPE %s AS ENUM ('a')",
+    ]) {
+      const want = stateOf(() => db.execute(ddl.replace("%s", "bool")));
+      for (const name of ["text", "varchar", "bpchar", "string"]) {
+        assert.equal(
+          stateOf(() => db.execute(ddl.replace("%s", name))),
+          want,
+          `${ddl} ${name}`,
+        );
+      }
+    }
+  } finally {
+    db.close();
+  }
+  // The column types after DDL and after a reopen: each is bound to its own preloaded entry, with its
+  // own typmod and collation (varchar(10) is text, char(5) is bpchar, neither is bytea).
+  const eng = new Engine(env);
+  execute(eng, create);
+  const reloaded = loadEngine(toImage(eng, 4096, 1n), env);
+  for (const table of [eng.table("t")!, reloaded.table("t")!]) {
+    const [, s, v, ch, u, ta, l] = table.columns;
+    for (const [col, want] of [
+      [s, "text"],
+      [v, "text"],
+      [ch, "bpchar"],
+      [u, "text"],
+    ] as const) {
+      assert.equal(col!.type, scalarT(want), `${col!.name}: type`);
+      assert.ok(col!.type.kind === "scalar" && col!.type.entry === preloadedOfScalar(want));
+      assert.ok(typeIsCollatable(col!.type), `${col!.name}: collatable`);
+    }
+    assert.ok(
+      s!.varcharLen === null && v!.varcharLen === 10 && ch!.varcharLen === 5,
+      "length typmods",
+    );
+    assert.ok(s!.collation === null && u!.collation === "unicode", "collations");
+    assert.ok(ta!.type.kind === "array" && ta!.type.elem === scalarT("text"), "ta is text[]");
+    assert.ok(typeIsCollatable(ta!.type), "ta collatable");
+    assert.ok(l!.type.kind === "host" && l!.type.name === "label", "l is the host type label");
+    assert.ok(!typeIsCollatable(l!.type) && !typeIsTextLike(l!.type), "label is not text");
   }
 });
 

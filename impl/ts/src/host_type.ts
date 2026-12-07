@@ -246,8 +246,9 @@ export interface HostOperatorSpec {
 // Preload is what makes an entry one of jed's preloaded types (host-types.md §2.2): its stable type
 // code (uuid = 8), the catalog family its intrinsic functions, operators and casts name, the
 // family's scalar (the ScalarType the catalog and the type code name), and whether its values keep
-// their built-in inline form (the integers, the temporal types and boolean, layout-classes.md §13.7
-// 7b item 6, 7c item 4, 7d item 4) rather than being host values (uuid, bytea).
+// their built-in inline form (the integers, the temporal types, boolean, the floats and the string
+// types, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4, 7f item 3, 7g item 5) rather than
+// being host values (uuid, bytea).
 export type Preload = { typeCode: number; family: string; scalar: ScalarType; inline?: boolean };
 
 // HostTypeEntry is a registered host type, or a placeholder for a persisted identity the environment
@@ -281,6 +282,11 @@ export class HostTypeEntry {
   // binary32 value.
   readonly floatInput: ((text: string) => number) | null;
   readonly floatOutput: ((v: number) => string) | null;
+  // A preloaded string type's input and output (layout-classes.md §13.7 7g; null otherwise): its
+  // values stay inline ({kind: "text"}, {kind: "bpchar"}), never bodies like bytea's (the same
+  // class), so they have no API type.
+  readonly stringInput: ((text: string) => string) | null;
+  readonly stringOutput: ((v: string) => string) | null;
   // The class, whether it is an integer class, whether it is the bool class, and the built-in scalar
   // whose byte rules a column of this type takes (host-types.md §8): i16/i32/i64 for the integer
   // classes, boolean for bool, uuid for bytes(n) (its width read from the entry wherever a width is
@@ -296,8 +302,8 @@ export class HostTypeEntry {
   readonly family: string;
   readonly scalar: ScalarType | null;
   // inline marks a preloaded type whose values keep their built-in inline form (the integers, the
-  // temporal types, boolean and the floats, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4,
-  // 7f item 3): a value is never a host value, and
+  // temporal types, boolean, the floats and the string types, layout-classes.md §13.7 7b item 6,
+  // 7c item 4, 7d item 4, 7f item 3, 7g item 5): a value is never a host value, and
   // the type's catalog binding is a scalar Type carrying this entry (types.ts scalarT), which every
   // scalar reader reads as the scalar it is. The type is never on the host-type path (kind "host").
   readonly inline: boolean;
@@ -337,6 +343,7 @@ export class HostTypeEntry {
     typmod: HostEntryTypmod | null = null,
     boolIO: HostBoolIO | null = null,
     floatIO: PreloadedFloatIO | null = null,
+    stringIO: PreloadedStringIO | null = null,
   ) {
     this.name = name;
     this.componentId = componentId;
@@ -354,6 +361,8 @@ export class HostTypeEntry {
     this.boolOutput = boolIO?.output ?? null;
     this.floatInput = floatIO?.input ?? null;
     this.floatOutput = floatIO?.output ?? null;
+    this.stringInput = stringIO?.input ?? null;
+    this.stringOutput = stringIO?.output ?? null;
     this.cls = HOST_CLASS_OF_CODE.get(layout.classCode) ?? "varbytes";
     this.isInt = this.cls === "int16" || this.cls === "int32" || this.cls === "int64";
     this.isBool = this.cls === "bool";
@@ -428,6 +437,9 @@ export class HostTypeEntry {
       this.floatInput === null || this.floatOutput === null
         ? null
         : { input: this.floatInput, output: this.floatOutput },
+      this.stringInput === null || this.stringOutput === null
+        ? null
+        : { input: this.stringInput, output: this.stringOutput },
     );
   }
 
@@ -803,9 +815,67 @@ function preloadedFloatType(s: "f32" | "f64", typeCode: number): HostTypeEntry {
 export const F32_HOST: HostTypeEntry = preloadedFloatType("f32", 13);
 export const F64_HOST: HostTypeEntry = preloadedFloatType("f64", 12);
 
+// stringInputHook is the string types' text check, checkTextEncoding (set by kernels.ts, which imports
+// lexer.ts, its owner, and this module; host_type.ts importing lexer.ts would close an import cycle).
+let stringInputHook: ((text: string) => void) | null = null;
+
+export function setStringInputHook(f: (text: string) => void): void {
+  stringInputHook = f;
+}
+
+// PreloadedStringIO is a preloaded string type's input and output (HostTypeEntry.stringInput,
+// stringOutput).
+type PreloadedStringIO = { input: (text: string) => string; output: (v: string) => string };
+
+// preloadedStringType builds a preloaded string type (layout-classes.md §13.7 7g): its class,
+// category and preferred flag from its scalars.toml row, textin/bpcharin (checkTextEncoding: valid
+// UTF-8 without NUL, else 22021 naming the bad sequence, the text kept as written) and
+// textout/bpcharout (the text itself) as its input and output. bpchar's padding is its length
+// typmod's (bpchar.md §3), which stays intrinsic like varchar(n)'s (7g item 3): the type-level input
+// of an unbounded bpchar keeps the text as written.
+function preloadedStringType(s: "text" | "bpchar", typeCode: number): HostTypeEntry {
+  const row = SCALAR_LAYOUTS.find((r) => r.id === s)!;
+  return new HostTypeEntry(
+    s,
+    "jed",
+    0,
+    null,
+    null,
+    null,
+    "",
+    { classCode: HOST_CLASS_CODE.get(row.class)!, width: row.param, gist: false, kind: 0 },
+    null,
+    null,
+    { typeCode, family: s, scalar: s, inline: true },
+    null,
+    row.category,
+    row.preferred,
+    null,
+    null,
+    null,
+    {
+      input: (text: string): string => {
+        stringInputHook!(text);
+        return text;
+      },
+      output: (v: string): string => v,
+    },
+  );
+}
+
+// TEXT_HOST and BPCHAR_HOST are the preloaded string types (layout-classes.md §13.7 7g,
+// host-types.md §2.2), entered thirteenth and fourteenth, both of class varbytes (category S, text
+// preferred), persisted as stable type codes 4 and 23. varchar(n) is text with a length typmod, not
+// a type of its own. Like the integers' their values stay inline ({kind: "text"}, {kind: "bpchar"}),
+// never held as bodies like bytea's (the same class), so the entries are type-level only: no engine
+// path calls this input or output, and collation, bpchar's key and padding, the varchar(n) check,
+// pattern matching and every string function, operator and cast stay intrinsic (7g item 3).
+export const TEXT_HOST: HostTypeEntry = preloadedStringType("text", 4);
+export const BPCHAR_HOST: HostTypeEntry = preloadedStringType("bpchar", 23);
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (UUID_HOST for
-// "uuid", BYTEA_HOST for "bytea", the integers', the temporal types', boolean's and the floats' for
-// theirs), or null.
+// "uuid", BYTEA_HOST for "bytea", the integers', the temporal types', boolean's, the floats' and the
+// string types' for theirs), or null.
 export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   switch (s) {
     case "boolean":
@@ -832,6 +902,10 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
       return F32_HOST;
     case "f64":
       return F64_HOST;
+    case "text":
+      return TEXT_HOST;
+    case "bpchar":
+      return BPCHAR_HOST;
     default:
       return null;
   }
@@ -839,14 +913,15 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
 
 // bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
 // (uuid, bytea), or null: the scalar its family names runs on the host-type path. An inline preloaded
-// type (an integer, a temporal type, boolean, a float) keeps its scalar on every value path.
+// type (an integer, a temporal type, boolean, a float, a string type) keeps its scalar on every value
+// path; text and bpchar share bytea's class but are never bodies (layout-classes.md §13.7 7g item 5).
 export function bodyPreloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   return s === "uuid" ? UUID_HOST : s === "bytea" ? BYTEA_HOST : null;
 }
 
 // preloadedNamed is the body-held preloaded type named name (its canonical name; neither has an
-// alias), or null. The integers, the temporal types, boolean and the floats are named through
-// scalarTypeFromName (their aliases included) and answer as the built-in scalar there.
+// alias), or null. The integers, the temporal types, boolean, the floats and the string types are
+// named through scalarTypeFromName (their aliases included) and answer as the built-in scalar there.
 export function preloadedNamed(name: string): HostTypeEntry | null {
   return name === "uuid" ? UUID_HOST : name === "bytea" ? BYTEA_HOST : null;
 }
@@ -1324,10 +1399,10 @@ export function parseHost(e: HostTypeEntry, text: string): HostValue {
 }
 
 // parseTypeInput runs a type entry's input over text: a host-path type's (parseHost), or an inline
-// preloaded type's, whose value is its own scalar's inline form (layout-classes.md §13.7 7b–7f): an
+// preloaded type's, whose value is its own scalar's inline form (layout-classes.md §13.7 7b–7g): an
 // integer's int2in/int4in/int8in with its 22P02 and 22003 texts, a temporal type's date_in/time_in/
 // timestamp_in/timestamptz_in with its 22007 and 22008 texts, boolean's boolin with its 22P02, a
-// float's float4in/float8in with its 22P02 and 22003.
+// float's float4in/float8in with its 22P02 and 22003, a string type's textin/bpcharin with its 22021.
 export function parseTypeInput(e: HostTypeEntry, text: string): Value {
   if (!e.inline) return parseHost(e, text);
   if (e.isBool) return { kind: "bool", value: e.boolInput!(text) };
@@ -1336,6 +1411,12 @@ export function parseTypeInput(e: HostTypeEntry, text: string): Value {
     // to binary32 (value.ts float32Value).
     const f = e.floatInput(text);
     return e.scalar === "f32" ? { kind: "f32", value: Math.fround(f) } : { kind: "f64", value: f };
+  }
+  if (e.stringInput !== null) {
+    // A preloaded string type's value is its own scalar's, never a body (layout-classes.md §13.7
+    // 7g): bytea shares the class, text and bpchar do not share its form.
+    const s = e.stringInput(text);
+    return e.scalar === "bpchar" ? { kind: "bpchar", text: s } : { kind: "text", text: s };
   }
   const n = e.intInput!(text);
   e.checkInt(n);

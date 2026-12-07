@@ -56,12 +56,13 @@ import {
   rtIsBytea,
   setBoolInputHook,
   setFloatInputHook,
+  setStringInputHook,
   setIntInputHook,
   UUID_HOST,
   UUID_RT,
 } from "./host_type.ts";
 import { hostAssignCast, hostAssignToScalar, hostLiteralConst } from "./host_resolve.ts";
-import { radixDigitValue } from "./lexer.ts";
+import { checkTextEncoding, radixDigitValue } from "./lexer.ts";
 import { hasEquality } from "./layout.ts";
 import type { ColType, Column, CompositeField, CompositeType } from "./catalog.ts";
 import { hostColType } from "./catalog.ts";
@@ -1423,6 +1424,9 @@ export function parseFloatLiteral(s: string, ty: ScalarType): number {
 
 // The preloaded floats' input is parseFloatLiteral (layout-classes.md §13.7 7f).
 setFloatInputHook(parseFloatLiteral);
+
+// The preloaded string types' input check is checkTextEncoding (layout-classes.md §13.7 7g).
+setStringInputHook(checkTextEncoding);
 
 // floatTextHasNonzeroDigit reports whether a finite float literal's mantissa (the text before any
 // e/E) holds a non-zero digit — i.e. the literal names a non-zero value, so a parse to 0 is an

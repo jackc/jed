@@ -657,8 +657,8 @@ export type ColType =
 // (host-types.md §8) — i16/i32/i64, uuid for bytes(n) (its width read from the entry wherever a width
 // is taken, hostBytesWidth), bytea for varbytes — with the entry the codec wraps decoded values in.
 export function hostColType(e: HostTypeEntry): ColType {
-  // An inline preloaded type (an integer, a temporal type, boolean, a float) stores as its own
-  // scalar (layout-classes.md §13.7).
+  // An inline preloaded type (an integer, a temporal type, boolean, a float, a string type) stores
+  // as its own scalar (layout-classes.md §13.7).
   if (e.inline) return { kind: "scalar", scalar: e.scalar!, fixedDec: undefined };
   return { kind: "scalar", scalar: e.carrier, fixedDec: undefined, host: e };
 }

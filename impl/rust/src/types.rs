@@ -629,9 +629,9 @@ impl Type {
     /// The `Type` of scalar `s`: the scalar, except that the scalars the `uuid` and `bytea` catalog
     /// families name are the preloaded `uuid` and `bytea` types (host-types.md §2.2,
     /// layout-classes.md §13.7). An inline preloaded type's catalog type (an integer's, a temporal
-    /// type's, `boolean`'s, a float's) is its own scalar, which names its entry
+    /// type's, `boolean`'s, a float's, a string type's) is its own scalar, which names its entry
     /// ([`crate::host_type::preloaded_of_scalar`]): its values stay inline, so it never runs on the
-    /// host path (§13.7 7b–7f).
+    /// host path (§13.7 7b–7g). `text` and `bpchar` share `bytea`'s class but not its body form.
     pub(crate) fn of_scalar(s: ScalarType) -> Type {
         match s {
             ScalarType::Uuid => Type::uuid(),
@@ -641,8 +641,9 @@ impl Type {
     }
 
     /// The catalog type of host type entry `e`: the host path, except that an inline preloaded
-    /// type's catalog type (an integer's, a temporal type's, `boolean`'s, a float's) is its own
-    /// scalar (never its class's carrier), bound to the entry (layout-classes.md §13.7 7b–7f).
+    /// type's catalog type (an integer's, a temporal type's, `boolean`'s, a float's, a string
+    /// type's) is its own scalar (never its class's carrier), bound to the entry (layout-classes.md
+    /// §13.7 7b–7g).
     pub(crate) fn of_entry(e: &crate::host_type::HostEntry) -> Type {
         match e.inline_scalar() {
             Some(s) => Type::Scalar(s),
