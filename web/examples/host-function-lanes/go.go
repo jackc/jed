@@ -21,7 +21,7 @@ func main() {
 				prices, qtys := args[0].Int64, args[1].Int32
 				for i, price := range prices {
 					total := price * int64(qtys[i])
-					if qtys[i] != 0 && total/int64(qtys[i]) != price {
+					if price != 0 && total/price != int64(qtys[i]) {
 						// Fail at this row: the rows before it stand, and the statement fails here, as a
 						// one-row call would.
 						return &jed.LaneError{Row: i, Err: &jed.EngineError{

@@ -3,9 +3,9 @@
 use std::time::Instant;
 
 use jed::{
-    CreateOptions, Database, Environment, HostFunction, HostType, HostTypeHandle, Locking,
-    OpenOptions, PreparedStatement, ScalarType, Session, SessionOptions, Synchronous, Value,
-    Volatility,
+    CreateOptions, Database, Environment, HostFunction, HostType, HostTypeHandle, Lane, LaneOut,
+    Locking, OpenOptions, PreparedStatement, ScalarType, Session, SessionOptions, Synchronous,
+    Value, Volatility,
 };
 
 use jed_bench::{
@@ -101,8 +101,9 @@ fn open_with(data_dir: &str, dataset: &str, cache_bytes: usize) -> BoxResult<Box
 }
 
 /// The bench host functions (benchmarks.md §8.2): the same cheap arithmetic as a single-row
-/// kernel (`bench_mix_row`) and a batch kernel (`bench_mix_batch`), and returning the bench host
-/// type (`bench_value_row`, `bench_value_batch`), registered in every handle's environment.
+/// kernel (`bench_mix_row`), a batch kernel (`bench_mix_batch`) and a lane kernel
+/// (`bench_mix_lane`), and returning the bench host type (`bench_value_row`,
+/// `bench_value_batch`), registered in every handle's environment.
 fn bench_environment() -> BoxResult<Environment> {
     fn mixed(v: &Value) -> i64 {
         let Value::Int(x) = v else {
@@ -159,6 +160,21 @@ fn bench_environment() -> BoxResult<Environment> {
                 ScalarType::Int64,
                 Box::new(|args: &[Vec<Value>], out: &mut Vec<Value>| {
                     out.extend(args[0].iter().map(mix));
+                    Ok(())
+                }),
+            )
+            .volatility(Volatility::Immutable),
+        )
+        .map_err(|e| e.to_string())?
+        .register_function(
+            HostFunction::lanes(
+                "bench_mix_lane",
+                vec![ScalarType::Int32],
+                ScalarType::Int64,
+                Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                    for (o, &x) in out.as_i64().iter_mut().zip(args[0].as_i32()) {
+                        *o = i64::from(x) * 2654435761 % 1000003;
+                    }
                     Ok(())
                 }),
             )

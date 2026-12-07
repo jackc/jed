@@ -135,7 +135,9 @@ pub use executor::{
 pub use environment::{Environment, EnvironmentBuilder};
 // Host extensibility (spec/design/extensibility.md §4.2) — the host registers scalar functions on an
 // `EnvironmentBuilder`.
-pub use extension::{HostBatchKernel, HostFunction, HostKernel, Volatility};
+pub use extension::{
+    HostBatchKernel, HostFunction, HostKernel, HostLaneKernel, Lane, LaneError, LaneOut, Volatility,
+};
 // Host types, casts, operators and GiST opclasses (spec/design/host-types.md).
 pub use host_type::{
     CastContext, DeclaredType, HostGistConsistent, HostGistLeafKey, HostGistOpclass,
@@ -1057,6 +1059,8 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "host.constant_folding",
     "host.comparison_casts",
     "host.typmods",
+    // Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
+    "host.lane_kernels",
     "func.local_clock",
     "grammar.datetime_typmod_zone_literal",
     // interval ± interval → interval and unary minus (interval.md §5).

@@ -602,7 +602,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     value already has (a pin, one `operator_eval`); a third modifier is `42601` where PG passes it
     to `typmod_in`; TS checks the apply form only when called (`22000`), Go and Rust at
     registration.
-  - [ ] Step 6a — lane kernels for host functions (§13.6; no format change). _(size: L)_
+  - [x] Step 6a — lane kernels for host functions (§13.6; no format change; all three cores).
+    _(size: L)_ Follow-ons: lane forms for `interval`, `decimal` and `jsonb`; lanes viewed directly on
+    stored leaf regions (today built from the gathered values); a batch or row kernel's text result
+    is not UTF-8 checked as a lane result is (`22021`); a Go host function with a `json` or
+    `jsonpath` argument does not resolve (`42883`, `resolvedToScalar` has no case for them).
   - [ ] Step 6b — host aggregates (§7.5; design in extensibility.md first). _(size: L)_
   - [ ] Step 7 — further built-in types through the registry, each benchmark-gated. _(size: XL)_
   - [ ] SIMD column kernels — per-core, any time after step 1; the route per core is an open

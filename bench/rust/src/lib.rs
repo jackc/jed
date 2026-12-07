@@ -404,9 +404,9 @@ pub trait Engine {
     fn stored_fingerprint(&mut self) -> BoxResult<String>;
 
     /// Whether this driver registered the bench host functions (`bench_mix_row` /
-    /// `bench_mix_batch`, and `bench_value_row` / `bench_value_batch` over the bench host type
-    /// `bench_value`, benchmarks.md §8.2). The default `false` makes the runner SKIP a
-    /// `host_functions = true` bench.
+    /// `bench_mix_batch` / `bench_mix_lane`, and `bench_value_row` / `bench_value_batch` over the
+    /// bench host type `bench_value`, benchmarks.md §8.2). The default `false` makes the runner
+    /// SKIP a `host_functions = true` bench.
     fn host_functions(&self) -> bool {
         false
     }

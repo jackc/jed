@@ -25,6 +25,7 @@ import {
   type HostFuncEntry,
   type HostFunctions,
 } from "./extension.ts";
+import { HostLaneScratch } from "./host_lane.ts";
 import type { Row } from "./storage.ts";
 import type { Value } from "./value.ts";
 
@@ -60,6 +61,8 @@ type Slot = {
   // once the next prefetch refills them), and one row's argument values while gathering.
   cols: Value[][];
   rowVals: Value[];
+  // A lane kernel's argument and output lanes, reused from chunk to chunk as cols is.
+  lanes: HostLaneScratch;
 };
 
 // Whether `e` is free and cannot raise, so a prefetch may evaluate it without a meter: a column or
@@ -125,6 +128,7 @@ function collect(e: RExpr, registry: HostFunctions, out: Slot[]): void {
           failure: null,
           cols: e.args.map((): Value[] => []),
           rowVals: new Array<Value>(e.args.length),
+          lanes: new HostLaneScratch(),
         });
       }
       return;
@@ -265,7 +269,7 @@ export class HostBatch {
       member[k] = batchRows++;
     }
     if (batchRows === 0) return;
-    slot.failure = hf.callBatch(cols, batchRows, slot.results);
+    slot.failure = hf.callBatch(cols, batchRows, slot.results, slot.lanes);
     if (slot.failure !== null) {
       // The chunk settles through the failing row: a later row starts a new chunk.
       const failing = slot.results.length;
@@ -446,6 +450,7 @@ export class HostValueRun {
   private readonly col: Value[][] = [[]];
   private readonly results: Value[] = [];
   private failure: HostBatchFailure | null = null;
+  private readonly lanes = new HostLaneScratch();
 
   constructor(hf: HostFuncEntry) {
     this.hf = hf;
@@ -495,7 +500,7 @@ export class HostValueRun {
       col.push(v);
     }
     if (col.length === 0) return;
-    this.failure = hf.callBatch(this.col, col.length, this.results);
+    this.failure = hf.callBatch(this.col, col.length, this.results, this.lanes);
     if (this.failure !== null) {
       const failing = this.results.length;
       for (let k = 0; k < size; k++) {

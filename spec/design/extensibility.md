@@ -565,10 +565,14 @@ a slot or result of one is `22023` *host function F: a lane kernel cannot take t
 
 **The output.** The engine hands the kernel an output lane of the result class with room for `n`
 rows: a fixed-width class as a typed column of length `n` (Go a slice, Rust `&mut [T]`, TS a typed
-array) the kernel fills by index; `varbytes` as `n` byte strings (Go `[][]byte`, Rust
-`Vec<Vec<u8>>`, TS `Uint8Array[]`). The lane's typing replaces the batch kernel's kind check: an
-`int32` result lane cannot hold an `i64`. A host type's results are then checked as a batch
-kernel's are (its class check, host-types.md §2).
+array; `bytes(n)` as `n × stride` zeroed bytes, in TS `{ bytes, stride }` as its input form) the
+kernel fills by index; `varbytes` as `n` byte strings (Go `[][]byte`, Rust `Vec<Vec<u8>>`, TS
+`Uint8Array[]`). The lane's typing replaces the batch kernel's kind check: an `int32` result lane
+cannot hold an `i64`. A host type's results are then checked as a batch kernel's are (its class
+check, host-types.md §2). A `text`, `bpchar`, `json` or `jsonpath` result is checked as
+`convert_from(…, 'UTF8')` checks its input: an invalid sequence or a NUL byte fails that row with
+`22021` *invalid byte sequence for encoding "UTF8": 0x…*, rows before it standing, so every core
+answers a misbehaving kernel alike.
 
 **Failure.** A kernel answers every row, or fails at one: Go returns `*jed.LaneError{Row, Err}`,
 Rust `Err(LaneError { row, error })`, TypeScript throws `new HostLaneError(row, cause)`. Rows

@@ -169,8 +169,8 @@ function benchValue(v: Value): Value {
 }
 
 // benchEnvironment registers the bench host functions in the environment every handle opens with: the
-// same arithmetic as a single-row kernel (bench_mix_row) and a batch kernel (bench_mix_batch), and
-// returning the bench host type (bench_value_row, bench_value_batch).
+// same arithmetic as a single-row kernel (bench_mix_row), a batch kernel (bench_mix_batch) and a lane
+// kernel (bench_mix_lane), and returning the bench host type (bench_value_row, bench_value_batch).
 function benchEnvironment(): Environment {
   return Environment.builder()
     .registerType({
@@ -194,6 +194,17 @@ function benchEnvironment(): Environment {
       volatility: "immutable",
       batchKernel: (args, out) => {
         for (const v of args[0]) out.push(benchMix(v));
+      },
+    })
+    .registerFunction({
+      name: "bench_mix_lane",
+      argTypes: ["i32"],
+      result: "i64",
+      volatility: "immutable",
+      laneKernel: (args, out) => {
+        const xs = args[0] as Int32Array;
+        const o = out as BigInt64Array;
+        for (let i = 0; i < xs.length; i++) o[i] = (BigInt(xs[i]!) * 2654435761n) % 1000003n;
       },
     })
     .registerFunction({

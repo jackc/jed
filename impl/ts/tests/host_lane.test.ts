@@ -1,0 +1,693 @@
+// Lane kernels (spec/design/extensibility.md §4.2.1 "Lane kernels", layout-classes.md §13.6) — the
+// host seams the corpus cannot see: which rows a lane kernel is called with, that its rows, cost and
+// errors equal a single-row kernel's at the in-hand and pulled sites, how a failure that names no row
+// (a plain throw, an out-of-range HostLaneError row) is raised, the 22023 registration refusal, and
+// the round trip of every lane form, with the carrier values a lane holds. Mirrors
+// impl/go/host_lane_test.go.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  createMemoryDatabase,
+  EngineError,
+  Environment,
+  type EnvironmentBuilder,
+  type FixedLane,
+  type HostFunctionSpec,
+  type HostLaneKernel,
+  HostLaneError,
+  type HostTypeSpec,
+  type LaneOut,
+  type VarLane,
+} from "../src/lib.ts";
+import type { Session } from "../src/shared.ts";
+import { intValue, render, type Value } from "../src/value.ts";
+import { queryOutcome } from "./util.ts";
+
+function dbExt(environment: Environment, stmts: string[] = []): Session {
+  const s = createMemoryDatabase({ environment }).session();
+  for (const stmt of stmts) s.execute(stmt);
+  return s;
+}
+
+function rowsOf(s: Session, sql: string): Value[][] {
+  const o = queryOutcome(s, sql);
+  if (o.kind !== "query") throw new Error(`expected a query result for ${sql}`);
+  return o.rows;
+}
+
+function oneVal(s: Session, sql: string): Value {
+  const rows = rowsOf(s, sql);
+  assert.equal(rows.length, 1, sql);
+  return rows[0]![0]!;
+}
+
+function show(v: Value): string {
+  return v.kind === "null" ? "NULL" : render(v);
+}
+
+// errOf is the EngineError fn throws, or null.
+function errOf(fn: () => unknown): EngineError | null {
+  try {
+    fn();
+  } catch (e) {
+    if (e instanceof EngineError) return e;
+    throw e;
+  }
+  return null;
+}
+
+function batchRun(s: Session, sql: string): string {
+  try {
+    const o = queryOutcome(s, sql);
+    if (o.kind === "statement") return `affected ${o.rowsAffected} cost ${o.cost}`;
+    return `rows ${JSON.stringify(o.rows.map((r) => r.map(show)))} cost ${o.cost}`;
+  } catch (e) {
+    if (e instanceof EngineError) return `error ${e.code()} ${e.message}`;
+    throw e;
+  }
+}
+
+function siteRun(s: Session, sql: string, after: string): string {
+  let r = batchRun(s, sql);
+  if (after !== "") r += ` | ${batchRun(s, after)}`;
+  return r;
+}
+
+function largest(sizes: number[]): number {
+  return sizes.reduce((m, n) => Math.max(m, n), 0);
+}
+
+// host_twice(i64) -> i64 as a LANE kernel: doubles each row; fails at the row whose value is failAt
+// with a HostLaneError naming it.
+function twiceLane(calls: number[], failAt: bigint | null): HostFunctionSpec {
+  return {
+    name: "host_twice",
+    argTypes: ["i64"],
+    result: "i64",
+    laneKernel: (args, out) => {
+      const a = args[0] as BigInt64Array;
+      const o = out as BigInt64Array;
+      calls.push(a.length);
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] === failAt) {
+          throw new HostLaneError(
+            i,
+            new EngineError("invalid_parameter_value", `host_twice refuses ${a[i]}`),
+          );
+        }
+        o[i] = a[i]! * 2n;
+      }
+    },
+    volatility: "immutable",
+    cost: 5n,
+  };
+}
+
+// The same function as a SINGLE-ROW kernel — the batch-of-one reference.
+function twiceRow(failAt: bigint | null): HostFunctionSpec {
+  return {
+    name: "host_twice",
+    argTypes: ["i64"],
+    result: "i64",
+    kernel: (args) => {
+      const x = (args[0] as { kind: "int"; int: bigint }).int;
+      if (x === failAt) throw new EngineError("invalid_parameter_value", `host_twice refuses ${x}`);
+      return intValue(x * 2n);
+    },
+    volatility: "immutable",
+    cost: 5n,
+  };
+}
+
+// A table t(id i64 PRIMARY KEY, a i64) of n rows (g, g), with a NULL where g % 10 = 0.
+function batchDb(f: HostFunctionSpec, n: number): Session {
+  const b = Environment.builder();
+  b.registerFunction(f);
+  return dbExt(b.build(), [
+    "CREATE TABLE t (id i64 PRIMARY KEY, a i64)",
+    `INSERT INTO t SELECT g, CASE WHEN g % 10 = 0 THEN NULL ELSE g END FROM generate_series(1, ${n}) AS g`,
+  ]);
+}
+
+// host_twice at the in-hand sites (the buffered projection, aggregate operands, the WHERE over rows
+// in hand, the mutation sites) and the pulled ones (the streaming key scan's projection and WHERE,
+// the streaming sort), each with a follow-up reading the table.
+const laneSiteQueries: { sql: string; after: string }[] = [
+  { sql: "SELECT id, host_twice(a), host_twice(id) FROM t WHERE id > 7", after: "" },
+  { sql: "SELECT a, host_twice(a) FROM t ORDER BY a LIMIT 9 OFFSET 3", after: "" },
+  { sql: "SELECT id, host_twice(a) FROM t ORDER BY id", after: "" },
+  {
+    sql: "SELECT id, host_twice(a) + 1 FROM t WHERE host_twice(a) > 100 ORDER BY id DESC",
+    after: "",
+  },
+  { sql: "SELECT host_twice(a) FROM t ORDER BY id LIMIT 7 OFFSET 90", after: "" },
+  { sql: "UPDATE t SET a = host_twice(a) WHERE id > 3", after: "SELECT * FROM t ORDER BY id" },
+  {
+    sql: "UPDATE t SET a = host_twice(a) + host_twice(id)",
+    after: "SELECT * FROM t ORDER BY id",
+  },
+  {
+    sql: "UPDATE t SET a = a + 1 WHERE id % 3 = 0 RETURNING id, host_twice(a), host_twice(old.a)",
+    after: "SELECT * FROM t ORDER BY id",
+  },
+  {
+    sql: "DELETE FROM t WHERE id < 150 RETURNING host_twice(a)",
+    after: "SELECT * FROM t ORDER BY id",
+  },
+  {
+    sql: "INSERT INTO t SELECT g + 1000, g FROM generate_series(1, 120) AS g RETURNING host_twice(a)",
+    after: "SELECT count(*) FROM t",
+  },
+  {
+    sql: "INSERT INTO t SELECT g, g FROM generate_series(150, 260) AS g ON CONFLICT (id) DO UPDATE SET a = 7 RETURNING host_twice(a)",
+    after: "SELECT * FROM t ORDER BY id",
+  },
+  {
+    sql:
+      "MERGE INTO t USING (SELECT g AS id, g * 3 AS v FROM generate_series(1, 250) AS g) AS s ON t.id = s.id " +
+      "WHEN MATCHED AND s.id % 7 <> 0 THEN UPDATE SET a = host_twice(s.v) WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)",
+    after: "SELECT * FROM t ORDER BY id",
+  },
+  {
+    sql: "SELECT x.id FROM t AS x JOIN t AS y ON x.id = y.id WHERE host_twice(x.a) > 100",
+    after: "",
+  },
+  { sql: "SELECT id, a + 1 FROM t WHERE host_twice(a) > 100", after: "" },
+  { sql: "SELECT sum(host_twice(a)), max(host_twice(id)) FROM t", after: "" },
+  { sql: "SELECT id % 4, sum(host_twice(a)) FROM t GROUP BY id % 4 ORDER BY 1", after: "" },
+  {
+    sql: "SELECT id % 2, id % 3, count(host_twice(a)) FROM t GROUP BY ROLLUP (id % 2, id % 3) ORDER BY 1, 2",
+    after: "",
+  },
+];
+
+test("a lane kernel matches the row kernel at every site", () => {
+  for (const c of laneSiteQueries) {
+    for (const materialized of [false, true]) {
+      if (materialized && !c.sql.startsWith("SELECT")) continue;
+      const calls: number[] = [];
+      const lane = batchDb(twiceLane(calls, null), 200);
+      const single = batchDb(twiceRow(null), 200);
+      const sql = materialized ? `WITH c AS (${c.sql}) SELECT * FROM c` : c.sql;
+      const l = siteRun(lane, sql, c.after);
+      const r = siteRun(single, sql, c.after);
+      assert.ok(!l.startsWith("error"), `${sql}: ${l.slice(0, 300)}`);
+      assert.equal(l, r, sql);
+      assert.ok(largest(calls) >= 2, `${sql}: largest lane call ${largest(calls)}`);
+    }
+  }
+});
+
+test("a HostLaneError raises at its row", () => {
+  // The kernel fails at a = 57: the rows before it stand, and an earlier per-row error (division by
+  // zero at id = 40) still wins, as with the single-row kernel.
+  for (const sql of [
+    "SELECT host_twice(a) FROM t",
+    "SELECT 1 / (id - 40), host_twice(a) FROM t",
+    "SELECT host_twice(a), 1 / (id - 40) FROM t",
+    "SELECT host_twice(a), 1 / (id - 60) FROM t",
+    "SELECT host_twice(a) FROM t ORDER BY id",
+    "SELECT id FROM t WHERE host_twice(a) > 0 ORDER BY id",
+    "SELECT host_twice(a), 1 / (id - 40) FROM t ORDER BY id",
+    "SELECT host_twice(a), 1 / (id - 60) FROM t ORDER BY id",
+    "UPDATE t SET a = host_twice(a) + 1 / (id - 60)",
+    "SELECT sum(host_twice(a)) FROM t",
+  ]) {
+    const lane = batchDb(twiceLane([], 57n), 200);
+    const single = batchDb(twiceRow(57n), 200);
+    const after = "SELECT * FROM t ORDER BY id";
+    const l = siteRun(lane, sql, after);
+    const r = siteRun(single, sql, after);
+    assert.ok(l.startsWith("error"), `${sql}: ${l.slice(0, 300)}`);
+    assert.equal(l, r, sql);
+  }
+  // A failure past the rows the statement reaches is dropped, and a later chunk starts after it.
+  const lane = batchDb(twiceLane([], 57n), 300);
+  const single = batchDb(twiceRow(57n), 300);
+  const sql = "SELECT id, host_twice(a) FROM t WHERE id <> 57";
+  const l = batchRun(lane, sql);
+  assert.ok(!l.startsWith("error"), l.slice(0, 300));
+  assert.equal(l, batchRun(single, sql));
+});
+
+test("a plain throw from a lane kernel raises at the batch's first row", () => {
+  // A plain error names no row: it is raised at the batch's first row, so here (the batch spans rows
+  // 1…) it beats the division by zero at id = 40 that a HostLaneError at a = 57 would lose to.
+  const plain: HostFunctionSpec = {
+    name: "host_twice",
+    argTypes: ["i64"],
+    result: "i64",
+    laneKernel: (args, out) => {
+      const a = args[0] as BigInt64Array;
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] === 57n) throw new EngineError("invalid_parameter_value", "plain refusal");
+        (out as BigInt64Array)[i] = a[i]! * 2n;
+      }
+    },
+    volatility: "immutable",
+  };
+  for (const sql of [
+    "SELECT host_twice(a), 1 / (id - 40) FROM t",
+    "SELECT host_twice(a), 1 / (id - 40) FROM t ORDER BY id",
+  ]) {
+    assert.equal(batchRun(batchDb(plain, 200), sql), "error 22023 22023: plain refusal", sql);
+    const named = batchRun(batchDb(twiceLane([], 57n), 200), sql);
+    assert.ok(named.startsWith("error 22012"), `${sql}: ${named}`);
+  }
+  // A lone call (no prefetch) raises the plain error as it is.
+  const e = errOf(() => queryOutcome(batchDb(plain, 5), "SELECT host_twice(57)"));
+  assert.equal(e?.code(), "22023");
+});
+
+test("a lane kernel's out-of-range row is 22000", () => {
+  for (const row of [(n: number) => n, (_n: number) => -1]) {
+    const bad: HostFunctionSpec = {
+      name: "host_bad",
+      argTypes: ["i64"],
+      result: "i64",
+      laneKernel: (args) => {
+        const n = (args[0] as BigInt64Array).length;
+        throw new HostLaneError(row(n), new EngineError("invalid_parameter_value", "never raised"));
+      },
+      volatility: "immutable",
+    };
+    for (const sql of [
+      "SELECT host_bad(a) FROM t",
+      "SELECT host_bad(a) FROM t ORDER BY id",
+      "SELECT host_bad(3)",
+    ]) {
+      const e = errOf(() => queryOutcome(batchDb(bad, 20), sql));
+      assert.equal(e?.code(), "22000", sql);
+      assert.match(
+        e!.message,
+        /^22000: host function host_bad reported a failure at row -?\d+ of a batch of \d+ rows$/,
+      );
+    }
+  }
+  // The exact text, through a lone call (a one-row batch).
+  const past: HostFunctionSpec = {
+    name: "host_bad",
+    argTypes: ["i64"],
+    result: "i64",
+    laneKernel: () => {
+      throw new HostLaneError(1, new EngineError("invalid_parameter_value", "never raised"));
+    },
+    volatility: "immutable",
+  };
+  assert.equal(
+    errOf(() => queryOutcome(batchDb(past, 5), "SELECT host_bad(3)"))?.message,
+    "22000: host function host_bad reported a failure at row 1 of a batch of 1 rows",
+  );
+  // A kernel that shortens its varbytes output lane is caught, not read past.
+  const short: HostFunctionSpec = {
+    name: "host_short",
+    argTypes: ["i64"],
+    result: "text",
+    laneKernel: (_args, out) => {
+      (out as Uint8Array[]).length = 0;
+    },
+    volatility: "immutable",
+  };
+  const se = errOf(() => queryOutcome(batchDb(short, 5), "SELECT host_short(a) FROM t"));
+  assert.equal(se?.code(), "22000");
+  assert.equal(
+    se?.message,
+    "22000: host function host_short replaced its output lane with a shorter one",
+  );
+  // A HostLaneError with no cause names nothing to raise either.
+  const empty: HostFunctionSpec = {
+    name: "host_empty",
+    argTypes: ["i64"],
+    result: "i64",
+    laneKernel: () => {
+      throw new HostLaneError(0, undefined);
+    },
+    volatility: "immutable",
+  };
+  assert.equal(
+    errOf(() => queryOutcome(batchDb(empty, 5), "SELECT host_empty(a) FROM t"))?.code(),
+    "22000",
+  );
+});
+
+test("lane kernel registration refuses types without a lane", () => {
+  const noop: HostLaneKernel = () => {};
+  for (const c of [
+    { args: ["interval"], result: "i64", bad: "interval" },
+    { args: ["i64", "numeric"], result: "i64", bad: "decimal" },
+    { args: ["i64"], result: "jsonb", bad: "jsonb" },
+    { args: ["text"], result: "interval", bad: "interval" },
+  ]) {
+    const e = errOf(() =>
+      Environment.builder().registerFunction({
+        name: "f",
+        argTypes: c.args,
+        result: c.result,
+        laneKernel: noop,
+      }),
+    );
+    assert.equal(e?.code(), "22023", JSON.stringify(c));
+    assert.equal(e?.message, `22023: host function f: a lane kernel cannot take type ${c.bad}`);
+  }
+  // An unknown type name is still 42704, before the lane check.
+  const e = errOf(() =>
+    Environment.builder().registerFunction({
+      name: "f",
+      argTypes: ["nope"],
+      result: "i64",
+      laneKernel: noop,
+    }),
+  );
+  assert.equal(e?.code(), "42704");
+  // Exactly one kernel shape.
+  for (const spec of [
+    { kernel: () => intValue(1n), laneKernel: noop },
+    { batchKernel: () => {}, laneKernel: noop },
+    {},
+  ]) {
+    const e2 = errOf(() =>
+      Environment.builder().registerFunction({ name: "f", argTypes: [], result: "i64", ...spec }),
+    );
+    assert.equal(e2?.code(), "22023");
+    assert.equal(
+      e2?.message,
+      "22023: host function f: exactly one of kernel, batchKernel or laneKernel must be given",
+    );
+  }
+});
+
+const UTF8 = new TextEncoder();
+const UTF8_DECODE = new TextDecoder();
+
+function hexIn(text: string): Uint8Array {
+  if (!/^([0-9a-f]{2})*$/.test(text)) throw new Error("bad hex");
+  const out = new Uint8Array(text.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(text.slice(2 * i, 2 * i + 2), 16);
+  return out;
+}
+
+function hexOut(body: Uint8Array): string {
+  let s = "";
+  for (const b of body) s += b.toString(16).padStart(2, "0");
+  return s;
+}
+
+// laneTypes are host types of every class a host may claim, for the round trip.
+function laneTypes(): HostTypeSpec[] {
+  return [
+    {
+      name: "lint",
+      componentId: "test/lint",
+      class: "int32",
+      input: (text: string) => BigInt(text),
+      output: (v: bigint) => String(v),
+    },
+    { name: "lfix", componentId: "test/lfix", class: "bytes(4)", input: hexIn, output: hexOut },
+    {
+      name: "lvar",
+      componentId: "test/lvar",
+      input: (text: string) => UTF8.encode(text),
+      output: (body: Uint8Array) => UTF8_DECODE.decode(body),
+    },
+  ];
+}
+
+function withLaneTypes(): EnvironmentBuilder {
+  const b = Environment.builder();
+  for (const t of laneTypes()) b.registerType(t);
+  return b;
+}
+
+// copyLane copies its one argument lane to the output, sharing varbytes storage with the argument
+// (the engine copies a varbytes result after the call).
+function copyLane(calls: number[]): HostLaneKernel {
+  return (args, out) => {
+    const inp = args[0]!;
+    if (Array.isArray(out)) {
+      const { blob, ends } = inp as VarLane;
+      let start = 0;
+      for (let i = 0; i < ends.length; i++) {
+        out[i] = blob.subarray(start, ends[i]!);
+        start = ends[i]!;
+      }
+      calls.push(ends.length);
+      return;
+    }
+    if ("stride" in out) {
+      const f = inp as FixedLane;
+      if (f.stride !== out.stride) throw new Error(`stride ${f.stride} in, ${out.stride} out`);
+      out.bytes.set(f.bytes);
+      calls.push(f.bytes.length / f.stride);
+      return;
+    }
+    (out as Exclude<LaneOut, FixedLane | Uint8Array[]>).set(inp as never);
+    calls.push((inp as Uint8Array).length);
+  };
+}
+
+test("every lane form round-trips", () => {
+  const cols = [
+    { name: "c_bool", typ: "bool", a: "true", b: "false", c: "true" },
+    { name: "c_i16", typ: "i16", a: "-32768", b: "7", c: "32767" },
+    { name: "c_i32", typ: "i32", a: "-2147483648", b: "0", c: "2147483647" },
+    { name: "c_i64", typ: "i64", a: "-9223372036854775808", b: "42", c: "9223372036854775807" },
+    { name: "c_f32", typ: "f32", a: "'-1.5'", b: "'NaN'", c: "'Infinity'" },
+    { name: "c_f64", typ: "f64", a: "'-0'", b: "0.1", c: "'-Infinity'" },
+    { name: "c_date", typ: "date", a: "'1970-01-02'", b: "'2026-12-07'", c: "'infinity'" },
+    {
+      name: "c_ts",
+      typ: "timestamp",
+      a: "'1970-01-01 00:00:01'",
+      b: "'1999-12-31 23:59:59.999999'",
+      c: "'-infinity'",
+    },
+    {
+      name: "c_tstz",
+      typ: "timestamptz",
+      a: "'2000-01-01 00:00:00+00'",
+      b: "'1960-06-30 12:00:00+00'",
+      c: "'infinity'",
+    },
+    { name: "c_time", typ: "time", a: "'00:00:00'", b: "'12:34:56.789'", c: "'24:00:00'" },
+    {
+      name: "c_uuid",
+      typ: "uuid",
+      a: "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'",
+      b: "'00000000-0000-0000-0000-000000000000'",
+      c: "'ffffffff-ffff-ffff-ffff-ffffffffffff'",
+    },
+    { name: "c_text", typ: "text", a: "''", b: "'héllo'", c: "'a longer text value'" },
+    { name: "c_bpchar", typ: "bpchar", a: "'ab  '", b: "'x'", c: "''" },
+    { name: "c_bytea", typ: "bytea", a: "'\\x'", b: "'\\x00ff'", c: "'\\xdeadbeef'" },
+    { name: "c_lint", typ: "lint", a: "'-5'", b: "'0'", c: "'2147483647'" },
+    { name: "c_lfix", typ: "lfix", a: "'00000000'", b: "'deadbeef'", c: "'ffffffff'" },
+    { name: "c_lvar", typ: "lvar", a: "''", b: "'any text'", c: "'é'" },
+  ];
+  const calls: number[] = [];
+  const b = withLaneTypes();
+  const defs = ["id i32 PRIMARY KEY", "v i32"];
+  for (const c of cols) {
+    b.registerFunction({
+      name: "lane_id",
+      argTypes: [c.typ],
+      result: c.typ,
+      laneKernel: copyLane(calls),
+      volatility: "immutable",
+    });
+    defs.push(`${c.name} ${c.typ}`);
+  }
+  // A json or jsonpath argument resolves to no host function yet, so their lanes are checked as
+  // results, from a text lane.
+  for (const typ of ["json", "jsonpath"]) {
+    b.registerFunction({
+      name: `lane_${typ}`,
+      argTypes: ["text"],
+      result: typ,
+      laneKernel: copyLane(calls),
+    });
+  }
+  const stmts = [`CREATE TABLE r (${defs.join(", ")})`];
+  const picks = [
+    (c: { a: string }) => c.a,
+    (c: { b: string }) => c.b,
+    (c: { c: string }) => c.c,
+    () => "NULL",
+    (c: { a: string }) => c.a,
+  ];
+  picks.forEach((pick, id) => {
+    const vals = [String(id + 1), String(100 - id)];
+    for (const c of cols) vals.push(pick(c));
+    stmts.push(`INSERT INTO r VALUES (${vals.join(", ")})`);
+  });
+  const s = dbExt(b.build(), stmts);
+  const hostName = (v: Value): string => (v.kind === "host" ? v.type : "");
+  for (const c of cols) {
+    for (const order of ["id", "v"]) {
+      const sql = `SELECT ${c.name}, lane_id(${c.name}) FROM r ORDER BY ${order}`;
+      const rows = rowsOf(s, sql);
+      assert.equal(rows.length, 5, sql);
+      for (const [x, y] of rows) {
+        assert.equal(y!.kind, x!.kind, sql);
+        assert.equal(show(y!), show(x!), sql);
+        assert.equal(hostName(y!), hostName(x!), sql);
+        if (x!.kind === "f64" || x!.kind === "f32") {
+          assert.ok(Object.is((x as { value: number }).value, (y as { value: number }).value));
+        }
+      }
+    }
+    // The same through a lone call.
+    const v = oneVal(s, `SELECT lane_id(${c.name}) FROM r WHERE id = 2`);
+    const w = oneVal(s, `SELECT ${c.name} FROM r WHERE id = 2`);
+    assert.equal(show(v), show(w), c.typ);
+  }
+  for (const c of [
+    { sql: `SELECT lane_json('{"b": 1,  "a": [2]}')`, want: `{"b": 1,  "a": [2]}` },
+    { sql: "SELECT lane_jsonpath('$.a[*]')", want: "$.a[*]" },
+  ]) {
+    assert.equal(show(oneVal(s, c.sql)), c.want, c.sql);
+  }
+  assert.ok(largest(calls) >= 2, `largest lane call ${largest(calls)}`);
+});
+
+test("a lane carries the class value", () => {
+  // A lane holds each value as its class carries it (§4.2.1 "Lane forms"): a date its days since
+  // 1970-01-01, a timestamp and a time their microseconds, an integer host type its value, a uuid its
+  // 16 bytes, text its UTF-8, a host type its body.
+  const toI64 =
+    (read: (l: unknown, i: number) => bigint): HostLaneKernel =>
+    (args, out) => {
+      const o = out as BigInt64Array;
+      for (let i = 0; i < o.length; i++) o[i] = read(args[0], i);
+    };
+  const toBytea: HostLaneKernel = (args, out) => {
+    const inp = args[0]!;
+    const o = out as Uint8Array[];
+    for (let i = 0; i < o.length; i++) {
+      if ("stride" in inp) {
+        o[i] = inp.bytes.subarray(i * inp.stride, (i + 1) * inp.stride);
+        continue;
+      }
+      const { blob, ends } = inp as VarLane;
+      o[i] = blob.subarray(i > 0 ? ends[i - 1]! : 0, ends[i]!);
+    }
+  };
+  const i32 = (l: unknown, i: number): bigint => BigInt((l as Int32Array)[i]!);
+  const i64 = (l: unknown, i: number): bigint => (l as BigInt64Array)[i]!;
+  const b = withLaneTypes();
+  for (const [arg, result, kernel] of [
+    ["date", "i64", toI64(i32)],
+    ["timestamp", "i64", toI64(i64)],
+    ["timestamptz", "i64", toI64(i64)],
+    ["time", "i64", toI64(i64)],
+    ["lint", "i64", toI64(i32)],
+    ["bool", "i64", toI64((l, i) => BigInt((l as Uint8Array)[i]!))],
+    ["uuid", "bytea", toBytea],
+    ["text", "bytea", toBytea],
+    ["lvar", "bytea", toBytea],
+    ["lfix", "bytea", toBytea],
+  ] as const) {
+    b.registerFunction({ name: "carrier", argTypes: [arg], result, laneKernel: kernel });
+  }
+  const s = dbExt(b.build());
+  for (const c of [
+    { sql: "SELECT carrier('1970-01-11'::date)", want: "10" },
+    { sql: "SELECT carrier('1969-12-31'::date)", want: "-1" },
+    { sql: "SELECT carrier('1970-01-01 00:00:01.5'::timestamp)", want: "1500000" },
+    { sql: "SELECT carrier('1970-01-01 00:00:02+00'::timestamptz)", want: "2000000" },
+    { sql: "SELECT carrier('00:01:00'::time)", want: "60000000" },
+    { sql: "SELECT carrier('-7'::lint)", want: "-7" },
+    { sql: "SELECT carrier(true)", want: "1" },
+    {
+      sql: "SELECT carrier('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid)",
+      want: "\\xa0eebc999c0b4ef8bb6d6bb9bd380a11",
+    },
+    { sql: "SELECT carrier('hé'::text)", want: "\\x68c3a9" },
+    { sql: "SELECT carrier('xy'::lvar)", want: "\\x7879" },
+    { sql: "SELECT carrier('01020304'::lfix)", want: "\\x01020304" },
+  ]) {
+    assert.equal(show(oneVal(s, c.sql)), c.want, c.sql);
+  }
+});
+
+test("a host function over the preloaded uuid resolves", () => {
+  // uuid is a preloaded type, not a builder entry: building the Environment keeps it in a host
+  // function's signature, so a uuid argument and result resolve — with host types registered too, so
+  // building re-points the signatures.
+  const b = withLaneTypes();
+  b.registerFunction({
+    name: "uuid_echo",
+    argTypes: ["uuid"],
+    result: "uuid",
+    kernel: (args) => args[0]!,
+  });
+  b.registerFunction({
+    name: "uuid_echo_lane",
+    argTypes: ["uuid"],
+    result: "uuid",
+    laneKernel: (args, out) => (out as FixedLane).bytes.set((args[0] as FixedLane).bytes),
+  });
+  const s = dbExt(b.build());
+  const u = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+  for (const f of ["uuid_echo", "uuid_echo_lane"]) {
+    assert.equal(show(oneVal(s, `SELECT ${f}('${u}'::uuid)`)), u, f);
+  }
+});
+
+test("a text-family lane result is UTF-8 checked", () => {
+  // A text-family result lane is checked as convert_from checks its input (extensibility.md §4.2.1
+  // "The output"), failing at the invalid row with 22021; a bytea result is not checked.
+  const bad: HostLaneKernel = (args, out) => {
+    const a = args[0] as BigInt64Array;
+    const o = out as Uint8Array[];
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] === 3n) o[i] = new Uint8Array([0x61, 0xc3, 0x28]);
+      else if (a[i] === 4n) o[i] = new Uint8Array([0x61, 0, 0x62]);
+      else o[i] = new TextEncoder().encode("ok");
+    }
+  };
+  const b = Environment.builder();
+  for (const typ of ["text", "bpchar", "json", "jsonpath", "bytea"]) {
+    b.registerFunction({
+      name: `lane_bad_${typ}`,
+      argTypes: ["i64"],
+      result: typ,
+      laneKernel: bad,
+      volatility: "immutable",
+    });
+  }
+  const s = dbExt(b.build(), [
+    "CREATE TABLE u (id i64 PRIMARY KEY)",
+    "INSERT INTO u SELECT g FROM generate_series(1, 6) g",
+  ]);
+  for (const typ of ["text", "bpchar", "json", "jsonpath"]) {
+    for (const c of [
+      { where: "", want: 'invalid byte sequence for encoding "UTF8": 0xc3 0x28' },
+      { where: " WHERE id <> 3", want: 'invalid byte sequence for encoding "UTF8": 0x00' },
+    ]) {
+      const sql = `SELECT id, lane_bad_${typ}(id) FROM u${c.where} ORDER BY id`;
+      assert.equal(batchRun(s, sql), `error 22021 22021: ${c.want}`, sql);
+    }
+  }
+  // A lone call fails the same way.
+  assert.equal(
+    batchRun(s, "SELECT lane_bad_text(3)"),
+    'error 22021 22021: invalid byte sequence for encoding "UTF8": 0xc3 0x28',
+  );
+  assert.equal(rowsOf(s, "SELECT lane_bad_bytea(id) FROM u ORDER BY id").length, 6);
+});
+
+// A leading byte-order mark is kept, as convert_from keeps it.
+test("a lane text result keeps a leading byte-order mark", () => {
+  const b = Environment.builder();
+  b.registerFunction({
+    name: "bom",
+    argTypes: ["i64"],
+    result: "text",
+    laneKernel: (_args, out) => {
+      (out as Uint8Array[])[0] = new Uint8Array([0xef, 0xbb, 0xbf, 0x61]);
+    },
+  });
+  const v = oneVal(dbExt(b.build()), "SELECT bom(1)");
+  assert.equal(v.kind === "text" ? v.text : "", "﻿a");
+});

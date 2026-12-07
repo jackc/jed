@@ -1,0 +1,557 @@
+// Lane kernels (spec/design/extensibility.md §4.2.1 "Lane kernels", layout-classes.md §13.6): a host
+// function's third kernel shape, which reads each argument as a typed column of its layout class and
+// writes its results into a typed output column, so it can be written as a loop over typed arrays with
+// no Value per row. Everything else is the batch kernel's contract (prefetch, replay, cost, errors):
+// HostFuncEntry runs a lane kernel where it runs a batch kernel. This module holds the public lane
+// types, the lane forms fixed at registration, and the reusable lane storage the engine fills and
+// reads back. Mirrors the lane half of impl/go/extension.go.
+
+import { engineError, type EngineError } from "./errors.ts";
+import {
+  type HostSig,
+  type HostTypeEntry,
+  hostIntValueOf,
+  hostValueOf,
+  sigIsHost,
+  sigName,
+} from "./host_type.ts";
+import { scalarLayout } from "./layout.ts";
+import { decodeUtf8Text } from "./utf8_text.ts";
+import type { LayoutClass } from "./layout_gen.ts";
+import {
+  boolValue,
+  bpcharValue,
+  byteaValue,
+  dateValue,
+  float32Value,
+  float64Value,
+  intValue,
+  jsonPathValue,
+  jsonValue,
+  textValue,
+  timestampValue,
+  timestamptzValue,
+  timeValue,
+  type Value,
+} from "./value.ts";
+
+// FixedLane is a bytes(n) lane: every row's n bytes back to back in `bytes`, with stride = n, so row
+// i is bytes.subarray(i * stride, (i + 1) * stride) — a uuid's 16 bytes, a bytes host type's body.
+export type FixedLane = { bytes: Uint8Array; stride: number };
+
+// VarLane is a varbytes lane: every row's content back to back in `blob`, and `ends`, where row i is
+// blob.subarray(ends[i - 1], ends[i]) with ends[-1] read as 0 — text and bpchar as UTF-8, a bytea's
+// bytes, json and jsonpath as text, a varbytes host type's body.
+export type VarLane = { blob: Uint8Array; ends: Uint32Array };
+
+// Lane is one argument of a HostLaneKernel: the argument's values for every row of the call, as a
+// typed column. Its form follows the layout class of the argument's declared type, built-in or host
+// alike:
+//
+//   - bool (boolean): a Uint8Array of 0 / 1.
+//   - int16, int32, int64: an Int16Array, Int32Array or BigInt64Array, holding each value as its class
+//     carries it — an integer, a date's days since 1970-01-01, a timestamp's or timestamptz's
+//     microseconds since 1970-01-01 00:00:00, a time's microseconds since midnight, an integer host
+//     type's value.
+//   - float32 (real), float64 (double precision): a Float32Array or Float64Array.
+//   - bytes(n): a FixedLane.
+//   - varbytes: a VarLane.
+//
+// The interval, decimal and jsonb classes have no lane form. A lane is valid only during the call:
+// the engine reuses its storage, so the kernel must neither keep nor modify it.
+export type Lane =
+  | Uint8Array
+  | Int16Array
+  | Int32Array
+  | BigInt64Array
+  | Float32Array
+  | Float64Array
+  | FixedLane
+  | VarLane;
+
+// LaneOut is the output of a HostLaneKernel: room for one result per row, in the layout class of the
+// declared result type. A fixed-width class is a typed array of length n (the Lane forms above: a
+// Uint8Array of 0 / 1 for bool), zeroed, that the kernel fills by index; bytes(n) is a FixedLane whose
+// `bytes` holds n * stride zeroed bytes. varbytes is an array of length n, every element empty, whose
+// element i the kernel sets to row i's content; the engine copies it after the call, so it may share
+// storage with an argument lane. A LaneOut is valid only during the call.
+export type LaneOut =
+  | Uint8Array
+  | Int16Array
+  | Int32Array
+  | BigInt64Array
+  | Float32Array
+  | Float64Array
+  | FixedLane
+  | Uint8Array[];
+
+// HostLaneKernel computes a host function's results for a batch of rows in one call, as a batch kernel
+// does, over typed columns instead of Values. `args` holds one Lane per declared argument, each with
+// the same row count n ≥ 1 and no NULL: a row with a NULL argument gets a NULL result without being
+// sent. A function with no arguments is always given exactly one row.
+//
+// The kernel writes row i's result into element i of `out` and returns. To fail at row i it throws
+// `new HostLaneError(i, cause)`: the results of the rows before i stand and the statement fails with
+// `cause` at the same row a one-row-at-a-time call would. Any other throw, or a HostLaneError whose
+// row is outside [0, n), fails at the first row of the batch (the latter with SQLSTATE 22000). Result
+// i must depend only on row i's arguments. `args` and `out` are valid only during the call: the engine
+// reuses their storage, so the kernel must not keep them.
+export type HostLaneKernel = (args: Lane[], out: LaneOut) => void;
+
+// HostLaneError is how a HostLaneKernel fails at a row: the rows before `row` stand, and the statement
+// fails at row `row` with `cause` (an EngineError is raised as is), exactly as if a one-row call had
+// failed there.
+export class HostLaneError extends Error {
+  // The index of the failing row, in [0, n).
+  readonly row: number;
+
+  constructor(row: number, cause: unknown) {
+    super(
+      cause === undefined
+        ? `host lane kernel failed at row ${row}`
+        : `row ${row}: ${cause instanceof Error ? cause.message : String(cause)}`,
+      { cause },
+    );
+    this.name = "HostLaneError";
+    this.row = row;
+  }
+}
+
+// LaneForm is the lane form of one declared type of a lane kernel: its layout class and, for bytes(n),
+// the stride n.
+export type LaneForm = { cls: LayoutClass; stride: number };
+
+// laneFormOf is the lane form of a declared type; null for a class with none (interval, decimal,
+// jsonb).
+function laneFormOf(t: HostSig): LaneForm | null {
+  let cls: LayoutClass;
+  let stride: number;
+  if (sigIsHost(t)) {
+    cls = t.cls;
+    stride = t.width;
+  } else {
+    const row = scalarLayout(t);
+    if (row === undefined) return null;
+    cls = row.class;
+    stride = row.param;
+  }
+  switch (cls) {
+    case "interval":
+    case "decimal":
+    case "jsonb":
+      return null;
+    case "bytes":
+      return { cls, stride };
+    default:
+      return { cls, stride: 0 };
+  }
+}
+
+// resolveLaneForms fixes a lane kernel's argument and result forms at registration: a type with no
+// lane form is 22023.
+export function resolveLaneForms(
+  name: string,
+  argTypes: readonly HostSig[],
+  result: HostSig,
+): { args: LaneForm[]; result: LaneForm } {
+  const refuse = (t: HostSig): EngineError =>
+    engineError(
+      "invalid_parameter_value",
+      `host function ${name}: a lane kernel cannot take type ${sigName(t)}`,
+    );
+  const args: LaneForm[] = [];
+  for (const t of argTypes) {
+    const form = laneFormOf(t);
+    if (form === null) throw refuse(t);
+    args.push(form);
+  }
+  const res = laneFormOf(result);
+  if (res === null) throw refuse(result);
+  return { args, result: res };
+}
+
+// Zero-length typed arrays every LaneBuffer starts from (never written: a lane has n ≥ 1 rows).
+const EMPTY_U8 = new Uint8Array(0);
+const EMPTY_I16 = new Int16Array(0);
+const EMPTY_I32 = new Int32Array(0);
+const EMPTY_I64 = new BigInt64Array(0);
+const EMPTY_F32 = new Float32Array(0);
+const EMPTY_F64 = new Float64Array(0);
+const EMPTY_U32 = new Uint32Array(0);
+
+// sized is `a` as a view of exactly n elements, reusing its storage when it is large enough (a has
+// exactly n elements most calls — the same chunk size, or the one row of a lone call — and is then
+// handed over as is), else a new array of n elements made by `make`. The caller keeps the larger of
+// the two as its storage.
+function sized<T extends { length: number; subarray(start: number, end: number): T }>(
+  a: T,
+  n: number,
+  make: (n: number) => T,
+): T {
+  if (a.length === n) return a;
+  if (a.length > n) return a.subarray(0, n);
+  return make(n);
+}
+
+// LaneBuffer is one lane's reusable storage: a lane kernel's argument or output slot always has the
+// same form, so only the fields of that form's class are ever grown.
+class LaneBuffer {
+  u8: Uint8Array = EMPTY_U8;
+  i16: Int16Array = EMPTY_I16;
+  i32: Int32Array = EMPTY_I32;
+  i64: BigInt64Array = EMPTY_I64;
+  f32: Float32Array = EMPTY_F32;
+  f64: Float64Array = EMPTY_F64;
+  ends: Uint32Array = EMPTY_U32;
+  // The lane objects handed to the kernel, reused.
+  readonly fixed: FixedLane = { bytes: EMPTY_U8, stride: 0 };
+  readonly var: VarLane = { blob: EMPTY_U8, ends: EMPTY_U32 };
+  readonly vars: Uint8Array[] = [];
+
+  // u8Of is a Uint8Array view of n bytes over the buffer, grown (doubling) when it is too small.
+  u8Of(n: number): Uint8Array {
+    if (this.u8.length < n) this.u8 = new Uint8Array(Math.max(n, this.u8.length * 2));
+    return this.u8.length === n ? this.u8 : this.u8.subarray(0, n);
+  }
+
+  // u8Exact is the u8 buffer as a view of exactly n elements (sized).
+  u8Exact(n: number): Uint8Array {
+    const v = sized(this.u8, n, (k) => new Uint8Array(k));
+    if (v.length > this.u8.length) this.u8 = v;
+    return v;
+  }
+
+  i16Of(n: number): Int16Array {
+    const v = sized(this.i16, n, (k) => new Int16Array(k));
+    if (v.length > this.i16.length) this.i16 = v;
+    return v;
+  }
+
+  i32Of(n: number): Int32Array {
+    const v = sized(this.i32, n, (k) => new Int32Array(k));
+    if (v.length > this.i32.length) this.i32 = v;
+    return v;
+  }
+
+  i64Of(n: number): BigInt64Array {
+    const v = sized(this.i64, n, (k) => new BigInt64Array(k));
+    if (v.length > this.i64.length) this.i64 = v;
+    return v;
+  }
+
+  f32Of(n: number): Float32Array {
+    const v = sized(this.f32, n, (k) => new Float32Array(k));
+    if (v.length > this.f32.length) this.f32 = v;
+    return v;
+  }
+
+  f64Of(n: number): Float64Array {
+    const v = sized(this.f64, n, (k) => new Float64Array(k));
+    if (v.length > this.f64.length) this.f64 = v;
+    return v;
+  }
+
+  endsOf(n: number): Uint32Array {
+    const v = sized(this.ends, n, (k) => new Uint32Array(k));
+    if (v.length > this.ends.length) this.ends = v;
+    return v;
+  }
+
+  // reserve grows the byte buffer to at least n bytes, keeping its first `keep` bytes.
+  reserve(n: number, keep: number): void {
+    if (this.u8.length >= n) return;
+    const grown = new Uint8Array(Math.max(n, this.u8.length * 2, 64));
+    grown.set(this.u8.subarray(0, keep));
+    this.u8 = grown;
+  }
+}
+
+// The integer a value of an integer class carries: an integer, a date's day count, a timestamp's,
+// timestamptz's or time's microseconds, an integer host value.
+function laneInt(v: Value): bigint {
+  switch (v.kind) {
+    case "int":
+      return v.int;
+    case "date":
+      return v.days;
+    case "timestamp":
+    case "timestamptz":
+    case "time":
+      return v.micros;
+    case "host":
+      return v.int ?? 0n;
+    default:
+      return 0n;
+  }
+}
+
+// The bytes a bytes(n) or varbytes value carries that are not a string: a bytea's, a uuid's, a host
+// value's body. null for a string value (text, bpchar, json, jsonpath).
+function laneBytes(v: Value): Uint8Array | null {
+  switch (v.kind) {
+    case "bytea":
+    case "uuid":
+      return v.bytes;
+    case "host":
+      return v.body ?? EMPTY_U8;
+    default:
+      return null;
+  }
+}
+
+// The string a string value of the varbytes class carries.
+function laneString(v: Value): string {
+  switch (v.kind) {
+    case "text":
+    case "bpchar":
+    case "json":
+    case "jsonpath":
+      return v.text;
+    default:
+      return "";
+  }
+}
+
+// writeUtf8 writes s as UTF-8 into buf from pos (which has room for 3 bytes per UTF-16 unit), a lone
+// surrogate as U+FFFD as TextEncoder does, and returns the end.
+function writeUtf8(s: string, buf: Uint8Array, pos: number): number {
+  for (let i = 0; i < s.length; i++) {
+    let c = s.charCodeAt(i);
+    if (c < 0x80) {
+      buf[pos++] = c;
+      continue;
+    }
+    if (c < 0x800) {
+      buf[pos++] = 0xc0 | (c >> 6);
+      buf[pos++] = 0x80 | (c & 0x3f);
+      continue;
+    }
+    if (c >= 0xd800 && c <= 0xdfff) {
+      const d = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (c <= 0xdbff && d >= 0xdc00 && d <= 0xdfff) {
+        const cp = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00);
+        buf[pos++] = 0xf0 | (cp >> 18);
+        buf[pos++] = 0x80 | ((cp >> 12) & 0x3f);
+        buf[pos++] = 0x80 | ((cp >> 6) & 0x3f);
+        buf[pos++] = 0x80 | (cp & 0x3f);
+        i++;
+        continue;
+      }
+      c = 0xfffd;
+    }
+    buf[pos++] = 0xe0 | (c >> 12);
+    buf[pos++] = 0x80 | ((c >> 6) & 0x3f);
+    buf[pos++] = 0x80 | (c & 0x3f);
+  }
+  return pos;
+}
+
+// fillLane sets buffer b's lane of form `form` to column col (n ≥ 1 non-NULL values of a type of that
+// form, each as its class carries it) and returns it.
+function fillLane(b: LaneBuffer, form: LaneForm, col: Value[]): Lane {
+  const n = col.length;
+  switch (form.cls) {
+    case "bool": {
+      const l = b.u8Exact(n);
+      for (let i = 0; i < n; i++) l[i] = (col[i] as { value: boolean }).value ? 1 : 0;
+      return l;
+    }
+    case "int16": {
+      const l = b.i16Of(n);
+      for (let i = 0; i < n; i++) l[i] = Number(laneInt(col[i]!));
+      return l;
+    }
+    case "int32": {
+      const l = b.i32Of(n);
+      for (let i = 0; i < n; i++) l[i] = Number(laneInt(col[i]!));
+      return l;
+    }
+    case "int64": {
+      const l = b.i64Of(n);
+      for (let i = 0; i < n; i++) l[i] = laneInt(col[i]!);
+      return l;
+    }
+    case "float32": {
+      const l = b.f32Of(n);
+      for (let i = 0; i < n; i++) l[i] = (col[i] as { value: number }).value;
+      return l;
+    }
+    case "float64": {
+      const l = b.f64Of(n);
+      for (let i = 0; i < n; i++) l[i] = (col[i] as { value: number }).value;
+      return l;
+    }
+    case "bytes": {
+      const s = form.stride;
+      const bytes = b.u8Of(n * s);
+      for (let i = 0; i < n; i++) {
+        const body = laneBytes(col[i]!) ?? EMPTY_U8;
+        bytes.set(body.subarray(0, s), i * s);
+      }
+      b.fixed.bytes = bytes;
+      b.fixed.stride = s;
+      return b.fixed;
+    }
+    default: {
+      // varbytes
+      const ends = b.endsOf(n);
+      let pos = 0;
+      for (let i = 0; i < n; i++) {
+        const v = col[i]!;
+        const body = laneBytes(v);
+        if (body !== null) {
+          b.reserve(pos + body.length, pos);
+          b.u8.set(body, pos);
+          pos += body.length;
+        } else {
+          const s = laneString(v);
+          b.reserve(pos + 3 * s.length, pos);
+          pos = writeUtf8(s, b.u8, pos);
+        }
+        ends[i] = pos;
+      }
+      b.var.blob = b.u8.subarray(0, pos);
+      b.var.ends = ends;
+      return b.var;
+    }
+  }
+}
+
+// prepareOut makes buffer b the output lane of n rows of form: the class's typed array of n zeroed
+// elements (n strides for bytes(n)), or n empty byte strings for varbytes.
+function prepareOut(b: LaneBuffer, form: LaneForm, n: number): LaneOut {
+  switch (form.cls) {
+    case "bool":
+      return b.u8Exact(n).fill(0);
+    case "int16":
+      return b.i16Of(n).fill(0);
+    case "int32":
+      return b.i32Of(n).fill(0);
+    case "int64":
+      return b.i64Of(n).fill(0n);
+    case "float32":
+      return b.f32Of(n).fill(0);
+    case "float64":
+      return b.f64Of(n).fill(0);
+    case "bytes":
+      b.fixed.bytes = b.u8Of(n * form.stride).fill(0);
+      b.fixed.stride = form.stride;
+      return b.fixed;
+    default: {
+      const vars = b.vars;
+      vars.length = n;
+      vars.fill(EMPTY_U8);
+      return vars;
+    }
+  }
+}
+
+// HostLaneScratch is a lane kernel's reusable argument and output lanes, kept beside the Value frames
+// a batch reuses (the prefetch slot, the value run, the batch-of-one call frame), so a call allocates
+// only what a larger batch or a varbytes result needs (§4.2.1 "The call path's floor"). Its buffers
+// are made on first use, so the scratch of a function with another kernel shape stays empty.
+export class HostLaneScratch {
+  private readonly argBufs: LaneBuffer[] = [];
+  private readonly args: Lane[] = [];
+  private outBuf: LaneBuffer | null = null;
+
+  // lanes fills the argument lanes from args (column-major, n ≥ 1 rows, no NULLs, already coerced).
+  lanes(forms: readonly LaneForm[], args: Value[][]): Lane[] {
+    const lanes = this.args;
+    lanes.length = args.length;
+    for (let j = 0; j < args.length; j++) {
+      let b = this.argBufs[j];
+      if (b === undefined) {
+        b = new LaneBuffer();
+        this.argBufs[j] = b;
+      }
+      lanes[j] = fillLane(b, forms[j]!, args[j]!);
+    }
+    return lanes;
+  }
+
+  // out is the output lane of n rows of form.
+  out(form: LaneForm, n: number): LaneOut {
+    if (this.outBuf === null) this.outBuf = new LaneBuffer();
+    return prepareOut(this.outBuf, form, n);
+  }
+}
+
+// laneOutHolds reports whether a varbytes output still holds `rows` rows — false only when a kernel
+// shortened the array it was handed. A typed array cannot be shortened.
+export function laneOutHolds(form: LaneForm, out: LaneOut, rows: number): boolean {
+  return form.cls !== "varbytes" || (out as Uint8Array[]).length >= rows;
+}
+
+// laneResultValue is output row i as a Value of the declared result type `result`: the lane's typing
+// fixes the class, so the value is built straight in the result type's form — a host value bound to
+// the declared entry, which the replay's checkHostResult then accepts as a batch kernel's bound value.
+// A bytes(n) or varbytes body is copied, since the output storage is reused. A text-family result
+// (text, bpchar, json, jsonpath) is UTF-8 checked as convert_from checks its input (extensibility.md
+// §4.2.1 "The output"): an invalid sequence or a NUL byte throws 22021, which the caller raises at
+// row i. null when a varbytes element is not a Uint8Array (the caller's 22000).
+export function laneResultValue(
+  form: LaneForm,
+  result: HostSig,
+  out: LaneOut,
+  i: number,
+): Value | null {
+  const host: HostTypeEntry | null = sigIsHost(result) ? result : null;
+  let n: bigint;
+  switch (form.cls) {
+    case "bool":
+      return boolValue((out as Uint8Array)[i] !== 0);
+    case "int16":
+      n = BigInt((out as Int16Array)[i]!);
+      break;
+    case "int32":
+      n = BigInt((out as Int32Array)[i]!);
+      break;
+    case "int64":
+      n = (out as BigInt64Array)[i]!;
+      break;
+    case "float32":
+      return float32Value((out as Float32Array)[i]!);
+    case "float64":
+      return float64Value((out as Float64Array)[i]!);
+    case "bytes": {
+      const s = form.stride;
+      const body = (out as FixedLane).bytes.slice(i * s, (i + 1) * s);
+      // uuid (the preloaded type) is declared by its scalar name: the API's uuid form, which
+      // checkHostResult turns into the engine's.
+      if (host === null) return { kind: "uuid", bytes: body };
+      return hostValueOf(host, body);
+    }
+    default: {
+      const v = (out as Uint8Array[])[i];
+      if (!(v instanceof Uint8Array)) return null;
+      if (host !== null) return hostValueOf(host, v.slice());
+      switch (result) {
+        case "bytea":
+          return byteaValue(v.slice());
+        case "bpchar":
+          return bpcharValue(decodeUtf8Text(v));
+        case "json":
+          return jsonValue(decodeUtf8Text(v));
+        case "jsonpath":
+          return jsonPathValue(decodeUtf8Text(v));
+        default:
+          return textValue(decodeUtf8Text(v));
+      }
+    }
+  }
+  // An integer class.
+  if (host !== null) return hostIntValueOf(host, n);
+  switch (result) {
+    case "date":
+      return dateValue(n);
+    case "timestamp":
+      return timestampValue(n);
+    case "timestamptz":
+      return timestamptzValue(n);
+    case "time":
+      return timeValue(n);
+    default:
+      return intValue(n);
+  }
+}

@@ -1,9 +1,11 @@
 package jed
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"sync"
+	"unicode/utf8"
 )
 
 // Host extensions (spec/design/extensibility.md §4.2 / §5.1 / §7) — the injection seam a host
@@ -752,7 +754,16 @@ func (f *hostFuncEntry) callLanes(args [][]Value, n int, out []Value, ls *hostLa
 	if !ls.out.holds(f.laneResult, answered) {
 		return out, newError(DataException, fmt.Sprintf("host function %s replaced its output lane with a shorter one", f.name))
 	}
+	// A text-family result is UTF-8 checked as convert_from checks its input (extensibility.md §4.2.1
+	// "The output"): an invalid row fails there, the rows before it standing.
+	checkText := f.laneResult.class == layoutVarbytes && f.result.host == nil && f.result.scalar != scalarBytea
 	for i := range answered {
+		if checkText {
+			if b := ls.out.Var[i]; !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
+				_, bad := decodeUTF8Text(string(b))
+				return out, bad
+			}
+		}
 		out = append(out, f.laneResultValue(&ls.out, i))
 	}
 	return out, err

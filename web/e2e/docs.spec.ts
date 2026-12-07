@@ -1021,20 +1021,25 @@ test('the host-functions API page wires up the idiomatic example for each langua
   page
 }) => {
   await page.goto('./docs/api/host-functions/');
+  // The page has two examples: registering a function (first) and a lane kernel (second).
+  const code = (lang: string, n: number) => page.getByTestId(`code-${lang}`).nth(n);
   // Default (Rust): build an Environment and register a HostFunction.
-  await expect(page.getByTestId('code-rust')).toBeVisible();
-  await expect(page.getByTestId('code-rust')).toContainText('Environment::builder');
-  await expect(page.getByTestId('code-rust')).toContainText('register_function');
+  await expect(code('rust', 0)).toBeVisible();
+  await expect(code('rust', 0)).toContainText('Environment::builder');
+  await expect(code('rust', 0)).toContainText('register_function');
+  await expect(code('rust', 1)).toContainText('HostFunction::lanes');
 
   // Go: NewHostFunction + RegisterFunction on the environment builder.
-  await page.getByTestId('lang-go').click();
-  await expect(page.getByTestId('code-go')).toContainText('NewHostFunction');
-  await expect(page.getByTestId('code-go')).toContainText('RegisterFunction');
+  await page.getByTestId('lang-go').first().click();
+  await expect(code('go', 0)).toContainText('NewHostFunction');
+  await expect(code('go', 0)).toContainText('RegisterFunction');
+  await expect(code('go', 1)).toContainText('NewHostLaneFunction');
 
   // TypeScript: registerFunction runs inside the database worker's configure callback.
-  await page.getByTestId('lang-ts').click();
-  await expect(page.getByTestId('code-ts')).toContainText('registerFunction');
-  await expect(page.getByTestId('code-ts')).toContainText('jed-ts');
+  await page.getByTestId('lang-ts').first().click();
+  await expect(code('ts', 0)).toContainText('registerFunction');
+  await expect(code('ts', 0)).toContainText('jed-ts');
+  await expect(code('ts', 1)).toContainText('laneKernel');
 });
 
 test('the reference pages are generated from the spec', async ({ page }) => {

@@ -19,8 +19,9 @@
 //     resolved argument scalar types exactly; no implicit promotion (a promotion/family-pattern
 //     signature is a follow-on). A built-in overload always wins over a host one (§4.2).
 //   * BATCHED kernels (§4.2.1) — every host function runs through ONE column-in → column-out batch
-//     kernel ABI. A host registers either a batch kernel ([`HostFunction::batched`]) or a single-row
-//     kernel ([`HostFunction::new`]), which a batch evaluation loops over. The executor prefetches
+//     kernel ABI. A host registers a batch kernel ([`HostFunction::batched`]), a lane kernel over
+//     typed columns ([`HostFunction::lanes`], §4.2.1 "Lane kernels"), or a single-row kernel
+//     ([`HostFunction::new`]), which a batch evaluation loops over. The executor prefetches
 //     a batch at the sites that hold a chunk of rows and replays the row-at-a-time evaluation against
 //     it, so cost, error order, and results are identical to batch-of-one by construction.
 //
@@ -68,6 +69,270 @@ pub type HostKernel = Box<dyn Fn(&[Value]) -> Result<Value> + Send + Sync>;
 /// only during the call.
 pub type HostBatchKernel = Box<dyn Fn(&[Vec<Value>], &mut Vec<Value>) -> Result<()> + Send + Sync>;
 
+/// One argument of a [`HostLaneKernel`] (extensibility.md §4.2.1 "Lane kernels"): the argument's
+/// values for every row of the call, as a typed column with no per-value boxing. The variant follows
+/// the layout class of the argument's declared type, built-in or host alike:
+///
+/// * `bool` (boolean): [`Lane::Bool`].
+/// * `int16`, `int32`, `int64`: [`Lane::I16`], [`Lane::I32`] or [`Lane::I64`], holding each value as
+///   its class carries it — an integer, a `date`'s days since 1970-01-01, a `timestamp`'s or
+///   `timestamptz`'s microseconds since 1970-01-01 00:00:00, a `time`'s microseconds since
+///   midnight, an integer host type's value.
+/// * `float32` (real), `float64` (double precision): [`Lane::F32`] or [`Lane::F64`].
+/// * `bytes(n)`: [`Lane::Fixed`], every row's `n` bytes back to back with `stride` = `n`, so row `i`
+///   is `bytes[i*n .. (i+1)*n]` — a `uuid`'s 16 bytes, a bytes host type's body.
+/// * `varbytes`: [`Lane::Var`], every row's content back to back in `blob`, where row `i` is
+///   `blob[ends[i-1] .. ends[i]]` with `ends[-1]` read as 0 — `text` and `bpchar` as UTF-8, a
+///   `bytea`'s bytes, `json` and `jsonpath` as text, a varbytes host type's body.
+///
+/// The `interval`, `decimal` and `jsonb` classes have no lane form. A lane borrows the engine's
+/// reusable storage, valid only during the call. The `as_*` accessors read a lane of a known class
+/// (an empty slice for a lane of another class), and [`row`](Lane::row) reads one row of a
+/// `bytes(n)` or `varbytes` lane.
+#[derive(Clone, Copy, Debug)]
+pub enum Lane<'a> {
+    Bool(&'a [bool]),
+    I16(&'a [i16]),
+    I32(&'a [i32]),
+    I64(&'a [i64]),
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+    Fixed { bytes: &'a [u8], stride: usize },
+    Var { blob: &'a [u8], ends: &'a [u32] },
+}
+
+impl<'a> Lane<'a> {
+    /// The lane's row count.
+    pub fn len(&self) -> usize {
+        match self {
+            Lane::Bool(v) => v.len(),
+            Lane::I16(v) => v.len(),
+            Lane::I32(v) => v.len(),
+            Lane::I64(v) => v.len(),
+            Lane::F32(v) => v.len(),
+            Lane::F64(v) => v.len(),
+            Lane::Fixed { bytes, stride } => bytes.len() / (*stride).max(1),
+            Lane::Var { ends, .. } => ends.len(),
+        }
+    }
+
+    /// Whether the lane has no rows (never, for a lane the engine hands a kernel).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// A `bool` lane's values; empty for another class.
+    pub fn as_bool(&self) -> &'a [bool] {
+        match self {
+            Lane::Bool(v) => v,
+            _ => &[],
+        }
+    }
+
+    /// An `int16` lane's values; empty for another class.
+    pub fn as_i16(&self) -> &'a [i16] {
+        match self {
+            Lane::I16(v) => v,
+            _ => &[],
+        }
+    }
+
+    /// An `int32` lane's values; empty for another class.
+    pub fn as_i32(&self) -> &'a [i32] {
+        match self {
+            Lane::I32(v) => v,
+            _ => &[],
+        }
+    }
+
+    /// An `int64` lane's values; empty for another class.
+    pub fn as_i64(&self) -> &'a [i64] {
+        match self {
+            Lane::I64(v) => v,
+            _ => &[],
+        }
+    }
+
+    /// A `float32` lane's values; empty for another class.
+    pub fn as_f32(&self) -> &'a [f32] {
+        match self {
+            Lane::F32(v) => v,
+            _ => &[],
+        }
+    }
+
+    /// A `float64` lane's values; empty for another class.
+    pub fn as_f64(&self) -> &'a [f64] {
+        match self {
+            Lane::F64(v) => v,
+            _ => &[],
+        }
+    }
+
+    /// Row `i`'s bytes of a `bytes(n)` or `varbytes` lane; empty for another class. Panics when `i`
+    /// is not a row of the lane.
+    pub fn row(&self, i: usize) -> &'a [u8] {
+        match *self {
+            Lane::Fixed { bytes, stride } => &bytes[i * stride..(i + 1) * stride],
+            Lane::Var { blob, ends } => {
+                let start = if i == 0 { 0 } else { ends[i - 1] as usize };
+                &blob[start..ends[i] as usize]
+            }
+            _ => &[],
+        }
+    }
+}
+
+/// The output of a [`HostLaneKernel`]: room for one result per row, in the layout class of the
+/// declared result type (the forms of [`Lane`]). A fixed-width class is a typed column of length
+/// `n`, zeroed (`Fixed` holds `n * stride` zeroed bytes for `bytes(n)`), which the kernel fills by
+/// index. `varbytes` is `n` byte strings, each empty, and the kernel sets (or extends) element `i`
+/// to row `i`'s content; the engine takes each answered row's bytes after the call. Valid only
+/// during the call. The `as_*` accessors reach the column of a known class (an empty slice for
+/// another class).
+#[derive(Debug)]
+pub enum LaneOut<'a> {
+    Bool(&'a mut [bool]),
+    I16(&'a mut [i16]),
+    I32(&'a mut [i32]),
+    I64(&'a mut [i64]),
+    F32(&'a mut [f32]),
+    F64(&'a mut [f64]),
+    Fixed { bytes: &'a mut [u8], stride: usize },
+    Var(&'a mut [Vec<u8>]),
+}
+
+impl LaneOut<'_> {
+    /// The output's row count.
+    pub fn len(&self) -> usize {
+        match self {
+            LaneOut::Bool(v) => v.len(),
+            LaneOut::I16(v) => v.len(),
+            LaneOut::I32(v) => v.len(),
+            LaneOut::I64(v) => v.len(),
+            LaneOut::F32(v) => v.len(),
+            LaneOut::F64(v) => v.len(),
+            LaneOut::Fixed { bytes, stride } => bytes.len() / (*stride).max(1),
+            LaneOut::Var(v) => v.len(),
+        }
+    }
+
+    /// Whether the output has no rows (never, for an output the engine hands a kernel).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// A `bool` output's column; empty for another class.
+    pub fn as_bool(&mut self) -> &mut [bool] {
+        match self {
+            LaneOut::Bool(v) => v,
+            _ => &mut [],
+        }
+    }
+
+    /// An `int16` output's column; empty for another class.
+    pub fn as_i16(&mut self) -> &mut [i16] {
+        match self {
+            LaneOut::I16(v) => v,
+            _ => &mut [],
+        }
+    }
+
+    /// An `int32` output's column; empty for another class.
+    pub fn as_i32(&mut self) -> &mut [i32] {
+        match self {
+            LaneOut::I32(v) => v,
+            _ => &mut [],
+        }
+    }
+
+    /// An `int64` output's column; empty for another class.
+    pub fn as_i64(&mut self) -> &mut [i64] {
+        match self {
+            LaneOut::I64(v) => v,
+            _ => &mut [],
+        }
+    }
+
+    /// A `float32` output's column; empty for another class.
+    pub fn as_f32(&mut self) -> &mut [f32] {
+        match self {
+            LaneOut::F32(v) => v,
+            _ => &mut [],
+        }
+    }
+
+    /// A `float64` output's column; empty for another class.
+    pub fn as_f64(&mut self) -> &mut [f64] {
+        match self {
+            LaneOut::F64(v) => v,
+            _ => &mut [],
+        }
+    }
+
+    /// A `bytes(n)` output's bytes (`n * stride` of them); empty for another class.
+    pub fn as_fixed(&mut self) -> &mut [u8] {
+        match self {
+            LaneOut::Fixed { bytes, .. } => bytes,
+            _ => &mut [],
+        }
+    }
+
+    /// A `varbytes` output's byte strings (one per row); empty for another class.
+    pub fn as_var(&mut self) -> &mut [Vec<u8>] {
+        match self {
+            LaneOut::Var(v) => v,
+            _ => &mut [],
+        }
+    }
+}
+
+/// How a [`HostLaneKernel`] fails at a row: the rows before `row` stand, and the statement fails at
+/// row `row` with `error`, exactly as if a one-row call had failed there. A `row` outside `[0, n)`
+/// breaks the kernel's shape: `22000` at the batch's first row. An [`EngineError`] converts into a
+/// `LaneError` at row 0 (so `?` in a kernel raises it at the batch's first row, the prefix rule
+/// with no rows answered).
+#[derive(Debug, Clone)]
+pub struct LaneError {
+    /// The index of the failing row, in `[0, n)`.
+    pub row: usize,
+    /// The row's error, raised as it is.
+    pub error: EngineError,
+}
+
+impl LaneError {
+    /// The failure of row `row` with `error`.
+    pub fn new(row: usize, error: EngineError) -> Self {
+        LaneError { row, error }
+    }
+}
+
+impl From<EngineError> for LaneError {
+    fn from(error: EngineError) -> Self {
+        LaneError { row: 0, error }
+    }
+}
+
+impl std::fmt::Display for LaneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "row {}: {}", self.row, self.error)
+    }
+}
+
+impl std::error::Error for LaneError {}
+
+/// A host **lane** kernel (extensibility.md §4.2.1 "Lane kernels"): computes a host function's
+/// results for a batch of rows in one call, as [`HostBatchKernel`] does, over typed columns instead
+/// of [`Value`]s, so it can be written as a loop a compiler can optimize. `args` holds one [`Lane`]
+/// per declared argument, each with the same row count `n ≥ 1` and no NULL: a row with a NULL
+/// argument gets a NULL result without being sent. A zero-argument function is always given exactly
+/// one row. The kernel writes row `i`'s result into element `i` of `out` and returns `Ok(())`, or
+/// fails at row `i` with `Err(LaneError { row: i, error })`: the rows before `i` stand and the
+/// statement fails at the same row a one-row-at-a-time call would. Result `i` must depend only on
+/// row `i`'s arguments.
+pub type HostLaneKernel =
+    Box<dyn Fn(&[Lane<'_>], &mut LaneOut<'_>) -> std::result::Result<(), LaneError> + Send + Sync>;
+
 /// One registered host scalar function (extensibility.md §4.2). Built with [`HostFunction::new`]
 /// (safe defaults: `Volatile`, not cross-core, unit cost) and refined with the builder setters.
 pub struct HostFunction {
@@ -101,13 +366,17 @@ pub struct HostFunction {
     /// index unusable (rebuild required), never a silent stale-key read. Default `0`.
     pub(crate) semantic_version: u32,
     pub(crate) kernel: Kernel,
+    /// A lane kernel's lane forms, fixed at registration (extensibility.md §4.2.1 "Lane kernels");
+    /// `None` for the other kernel shapes.
+    lane: Option<LaneSig>,
 }
 
-/// The kernel a host registered — either shape serves every evaluation (§4.2.1): a single-row kernel
-/// is looped over a batch, and a batch kernel is handed a one-row batch for a lone call.
+/// The kernel a host registered — any shape serves every evaluation (§4.2.1): a single-row kernel
+/// is looped over a batch, and a batch or lane kernel is handed a one-row batch for a lone call.
 pub(crate) enum Kernel {
     Row(HostKernel),
     Batch(HostBatchKernel),
+    Lane(HostLaneKernel),
 }
 
 /// The reusable column and result storage of a batch-of-one call to a batch kernel
@@ -121,6 +390,7 @@ pub(crate) enum Kernel {
 struct CallScratch {
     cols: Vec<Vec<Value>>,
     out: Vec<Value>,
+    lanes: LaneScratch,
 }
 
 thread_local! {
@@ -128,6 +398,7 @@ thread_local! {
         std::cell::Cell::new(CallScratch {
             cols: Vec::new(),
             out: Vec::new(),
+            lanes: LaneScratch::new(),
         })
     };
 }
@@ -174,6 +445,19 @@ impl HostFunction {
         HostFunction::with_kernel(name, arg_types, result.into(), Kernel::Batch(kernel))
     }
 
+    /// A host scalar function with a **lane** kernel (extensibility.md §4.2.1 "Lane kernels"),
+    /// which reads its arguments and writes its results as typed columns ([`Lane`], [`LaneOut`]).
+    /// Same safe defaults as [`new`](Self::new). Every argument and the result must be of a type
+    /// with a lane form; registering one over an `interval`, `decimal` or `jsonb` is `22023`.
+    pub fn lanes<A: Into<DeclaredType>>(
+        name: impl Into<String>,
+        arg_types: Vec<A>,
+        result: impl Into<DeclaredType>,
+        kernel: HostLaneKernel,
+    ) -> Self {
+        HostFunction::with_kernel(name, arg_types, result.into(), Kernel::Lane(kernel))
+    }
+
     fn with_kernel<A: Into<DeclaredType>>(
         name: impl Into<String>,
         arg_types: Vec<A>,
@@ -197,6 +481,7 @@ impl HostFunction {
             component_id: None,
             semantic_version: 0,
             kernel,
+            lane: None,
         }
     }
 
@@ -237,27 +522,28 @@ impl HostFunction {
     }
 
     /// Whether the executor may prefetch this function's results in a batch ahead of the row-at-a-time
-    /// replay (§4.2.1): a batch kernel (a single-row kernel is looped per row anyway, so prefetching
-    /// it would only add work and speculative calls) of any rung but `Volatile`, whose call set must
-    /// stay exactly the scalar one.
+    /// replay (§4.2.1): a batch or lane kernel (a single-row kernel is looped per row anyway, so
+    /// prefetching it would only add work and speculative calls) of any rung but `Volatile`, whose
+    /// call set must stay exactly the scalar one.
     pub(crate) fn batchable(&self) -> bool {
-        matches!(self.kernel, Kernel::Batch(_)) && self.volatility != Volatility::Volatile
+        matches!(self.kernel, Kernel::Batch(_) | Kernel::Lane(_))
+            && self.volatility != Volatility::Volatile
     }
 
     /// Call the kernel for ONE row (`args` non-NULL, one per parameter) — the batch-of-one path of
-    /// every site that does not prefetch. The arguments are converted in place and, for a batch
-    /// kernel, moved into a one-row batch built in this thread's reusable call storage
+    /// every site that does not prefetch. The arguments are converted in place and, for a batch or
+    /// lane kernel, moved into a one-row batch built in this thread's reusable call storage
     /// ([`CallScratch`]), so a call allocates nothing for its arguments, columns or result
-    /// (extensibility.md §4.2.1 "The call path's floor"). A batch kernel is held to the same shape
-    /// rules as [`call_batch_into`](Self::call_batch_into). `args` is left holding NULLs or the
-    /// converted values.
+    /// (extensibility.md §4.2.1 "The call path's floor"). A batch or lane kernel is held to the same
+    /// shape rules as [`call_batch_into`](Self::call_batch_into). `args` is left holding NULLs or
+    /// the converted values.
     pub(crate) fn call_one(&self, args: &mut [Value]) -> Result<Value> {
         for (i, v) in args.iter_mut().enumerate() {
             *v = self.coerce_arg(i, std::mem::replace(v, Value::Null));
         }
         match &self.kernel {
             Kernel::Row(k) => k(args),
-            Kernel::Batch(_) => {
+            Kernel::Batch(_) | Kernel::Lane(_) => {
                 // Taken (not borrowed) for the call: a kernel that re-enters the engine on this
                 // thread finds the slot empty and uses fresh storage, so no two live calls ever
                 // share it.
@@ -268,7 +554,8 @@ impl HostFunction {
                 for (col, v) in sc.cols.iter_mut().zip(args.iter_mut()) {
                     col.push(std::mem::replace(v, Value::Null));
                 }
-                let error = self.call_batch_into(&sc.cols[..args.len()], 1, &mut sc.out);
+                let error =
+                    self.call_batch_into(&sc.cols[..args.len()], 1, &mut sc.out, &mut sc.lanes);
                 let out = match error {
                     Some(e) => Err(e),
                     None => Ok(sc.out.pop().expect("a one-row batch yields one result")),
@@ -290,12 +577,15 @@ impl HostFunction {
     /// later row never computed. Enforces the ABI shape (§4.2.1, all `22000`): a successful return
     /// with too few results fails at the first unanswered row; too many results, or an error after
     /// answering every row, fails at the first row (`out` is then emptied). Results are NOT
-    /// type-checked here — the replay does that per row, so a type error surfaces at its own row.
+    /// type-checked here — the replay does that per row, so a type error surfaces at its own row. A
+    /// lane kernel runs through `lanes`, the caller's reusable lane storage
+    /// ([`call_lanes`](Self::call_lanes)).
     pub(crate) fn call_batch_into(
         &self,
         args: &[Vec<Value>],
         n: usize,
         out: &mut Vec<Value>,
+        lanes: &mut LaneScratch,
     ) -> Option<EngineError> {
         // A kernel learns the row count only from its columns, so a zero-argument call is always a
         // one-row batch (§4.2.1).
@@ -317,6 +607,7 @@ impl HostFunction {
         };
         let res = match &self.kernel {
             Kernel::Batch(k) => k(args, out),
+            Kernel::Lane(k) => self.call_lanes(k, args, n, out, lanes),
             Kernel::Row(k) => (|| {
                 let mut row = Vec::with_capacity(args.len());
                 for i in 0..n {
@@ -349,6 +640,150 @@ impl HostFunction {
                 self.name
             ),
         )
+    }
+
+    /// Run lane kernel `k` over `args` (column-major, `n ≥ 1` rows, no NULLs, already coerced)
+    /// through `ls`'s reusable lanes, appending the results to `out` with
+    /// [`call_batch_into`](Self::call_batch_into)'s prefix meaning: every row on success; the rows
+    /// before a [`LaneError`]'s `row`, then its error. A `row` outside `[0, n)` breaks the shape:
+    /// `22000` at the first row, as a batch kernel's shape error.
+    fn call_lanes(
+        &self,
+        k: &HostLaneKernel,
+        args: &[Vec<Value>],
+        n: usize,
+        out: &mut Vec<Value>,
+        ls: &mut LaneScratch,
+    ) -> Result<()> {
+        let sig = self
+            .lane
+            .as_ref()
+            .expect("a lane kernel's forms are fixed at registration");
+        if ls.args.len() < args.len() {
+            ls.args.resize_with(args.len(), LaneCols::default);
+        }
+        for ((cols, form), col) in ls.args.iter_mut().zip(&sig.args).zip(args) {
+            cols.fill(*form, col);
+        }
+        ls.out.prepare(sig.result, n, &mut ls.var);
+        let LaneScratch {
+            args: arg_cols,
+            out: out_cols,
+            var,
+        } = ls;
+        let res = {
+            let mut lane_out = out_cols.output(sig.result, n, var);
+            if args.len() <= LANE_INLINE_ARGS {
+                let mut inline = [Lane::Bool(&[]); LANE_INLINE_ARGS];
+                for (j, form) in sig.args.iter().enumerate() {
+                    inline[j] = arg_cols[j].lane(*form);
+                }
+                k(&inline[..args.len()], &mut lane_out)
+            } else {
+                let lanes: Vec<Lane<'_>> = std::iter::zip(arg_cols.iter(), &sig.args)
+                    .map(|(c, form)| c.lane(*form))
+                    .collect();
+                k(&lanes, &mut lane_out)
+            }
+        };
+        let (answered, error) = match res {
+            Ok(()) => (n, None),
+            Err(LaneError { row, error }) if row < n => (row, Some(error)),
+            Err(LaneError { row, .. }) => {
+                return Err(EngineError::new(
+                    SqlState::DataException,
+                    format!(
+                        "host function {} reported a failure at row {row} of a batch of {n} rows",
+                        self.name
+                    ),
+                ));
+            }
+        };
+        for i in 0..answered {
+            out.push(self.lane_value(sig, out_cols, var, i)?);
+        }
+        match error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Output row `i` as a value of the declared result type: the lane's typing fixes the class (an
+    /// `int32` lane cannot hold an `i64`), so the value is built straight in the result type's form —
+    /// a host value bound to the declared type's entry, which the replay's checked-result rule then
+    /// accepts (its class check holds by construction: an integer lane is in its class's range, and
+    /// a `bytes(n)` row is `n` bytes). A `varbytes` row's bytes are moved out, not copied. A text-like
+    /// result (`text`, `bpchar`, `json`, `jsonpath`) is validated as `convert_from(…, 'UTF8')`
+    /// validates its input: an invalid sequence or a NUL byte is `22021` at its row.
+    fn lane_value(
+        &self,
+        sig: &LaneSig,
+        o: &LaneCols,
+        var: &mut [Vec<u8>],
+        i: usize,
+    ) -> Result<Value> {
+        use crate::layout_gen::LayoutClass as C;
+        let entry = sig.result_entry.as_ref();
+        let n = match sig.result.class {
+            C::Bool => return Ok(Value::Bool(o.bools[i])),
+            C::Int16 => i64::from(o.i16s[i]),
+            C::Int32 => i64::from(o.i32s[i]),
+            C::Int64 => o.i64s[i],
+            C::Float32 => return Ok(Value::Float32(o.f32s[i])),
+            C::Float64 => return Ok(Value::Float64(o.f64s[i])),
+            C::Bytes => {
+                let s = sig.result.stride;
+                let body = &o.bytes[i * s..(i + 1) * s];
+                return Ok(match entry {
+                    Some(e) => crate::host_type::host_value_of(e, body.to_vec()),
+                    None => match <[u8; 16]>::try_from(body) {
+                        Ok(u) => Value::Uuid(u),
+                        Err(_) => unreachable!("the one built-in bytes(n) type is uuid"),
+                    },
+                });
+            }
+            _ => {
+                // varbytes
+                let body = std::mem::take(&mut var[i]);
+                if let Some(e) = entry {
+                    return Ok(crate::host_type::host_value_of(e, body));
+                }
+                let scalar = self.result.scalar();
+                if scalar == ScalarType::Bytea {
+                    return Ok(Value::Bytea(body));
+                }
+                // Validated as convert_from(…, 'UTF8') validates its input: an invalid sequence or a
+                // NUL byte is 22021 at this row (extensibility.md §4.2.1 "The output").
+                let s = match String::from_utf8(body) {
+                    Ok(s) if !s.contains('\0') => s,
+                    Ok(s) => {
+                        return Err(crate::executor::decode_utf8_text(s.as_bytes())
+                            .expect_err("a NUL byte is an error"));
+                    }
+                    Err(e) => {
+                        return Err(crate::executor::decode_utf8_text(e.as_bytes())
+                            .expect_err("invalid UTF-8 is an error"));
+                    }
+                };
+                return Ok(match scalar {
+                    ScalarType::Bpchar => Value::Bpchar(s),
+                    ScalarType::Json => Value::Json(s),
+                    ScalarType::JsonPath => Value::JsonPath(s),
+                    _ => Value::Text(s),
+                });
+            }
+        };
+        // An integer class.
+        if let Some(e) = entry {
+            return Ok(crate::host_type::host_int_value_of(e, n));
+        }
+        Ok(match self.result.scalar() {
+            ScalarType::Date => Value::Date(n as i32),
+            ScalarType::Timestamp => Value::Timestamp(n),
+            ScalarType::Timestamptz => Value::Timestamptz(n),
+            ScalarType::Time => Value::Time(n),
+            _ => Value::Int(n),
+        })
     }
 
     /// Convert an argument the coercion pass admitted to this function's declared type
@@ -389,6 +824,247 @@ impl HostFunction {
     }
 }
 
+// ---- lane kernels (extensibility.md §4.2.1 "Lane kernels", layout-classes.md §13.6) -------------
+
+/// How many argument lanes a lane-kernel call builds on the stack; a call with more collects them
+/// into a vector.
+const LANE_INLINE_ARGS: usize = 4;
+
+/// The lane form of one declared type of a lane kernel: its layout class and, for `bytes(n)`, the
+/// stride `n`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LaneForm {
+    class: crate::layout_gen::LayoutClass,
+    stride: usize,
+}
+
+/// A lane kernel's argument and result forms, and the registered entry of a host result type
+/// (`None` for a built-in result), fixed at registration.
+struct LaneSig {
+    args: Vec<LaneForm>,
+    result: LaneForm,
+    result_entry: Option<crate::host_type::HostEntry>,
+}
+
+/// The lane form of a declared type; `None` for a class with none (`interval`, `decimal`,
+/// `jsonb`).
+fn lane_form_of(t: &SigType, hosts: &HostTypeRegistry) -> Option<LaneForm> {
+    use crate::layout_gen::LayoutClass as C;
+    let (class, stride) = match t {
+        SigType::Host(h) => match hosts.host_type(&h.name) {
+            Some(e) => (e.class(), e.bytes_width().unwrap_or(0)),
+            None => (h.layout.class(), h.layout.bytes_width().unwrap_or(0)),
+        },
+        SigType::Scalar(s) => {
+            let row = s.layout();
+            (row.class, row.param as usize)
+        }
+    };
+    match class {
+        C::Interval | C::Decimal | C::Jsonb => None,
+        C::Bytes => Some(LaneForm { class, stride }),
+        _ => Some(LaneForm { class, stride: 0 }),
+    }
+}
+
+/// Typed columns of one lane — an argument's, or the output's — reused from call to call; only the
+/// column of the lane's class is in use.
+#[derive(Default)]
+struct LaneCols {
+    bools: Vec<bool>,
+    i16s: Vec<i16>,
+    i32s: Vec<i32>,
+    i64s: Vec<i64>,
+    f32s: Vec<f32>,
+    f64s: Vec<f64>,
+    bytes: Vec<u8>,
+    ends: Vec<u32>,
+}
+
+impl LaneCols {
+    const fn new() -> Self {
+        LaneCols {
+            bools: Vec::new(),
+            i16s: Vec::new(),
+            i32s: Vec::new(),
+            i64s: Vec::new(),
+            f32s: Vec::new(),
+            f64s: Vec::new(),
+            bytes: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+
+    /// Fill this lane with column `col` (`n ≥ 1` non-NULL values of a type of `form`), each value as
+    /// its class carries it: an integer-class value its integer (a date its day count, a timestamp
+    /// or time its microseconds, an integer host value its value), a float its value, a `bytes(n)`
+    /// or `varbytes` value its body.
+    fn fill(&mut self, form: LaneForm, col: &[Value]) {
+        use crate::layout_gen::LayoutClass as C;
+        match form.class {
+            C::Bool => {
+                self.bools.clear();
+                self.bools
+                    .extend(col.iter().map(|v| matches!(v, Value::Bool(true))));
+            }
+            C::Int16 => {
+                self.i16s.clear();
+                self.i16s.extend(col.iter().map(|v| lane_int(v) as i16));
+            }
+            C::Int32 => {
+                self.i32s.clear();
+                self.i32s.extend(col.iter().map(|v| lane_int(v) as i32));
+            }
+            C::Int64 => {
+                self.i64s.clear();
+                self.i64s.extend(col.iter().map(lane_int));
+            }
+            C::Float32 => {
+                self.f32s.clear();
+                self.f32s.extend(col.iter().map(|v| match v {
+                    Value::Float32(f) => *f,
+                    _ => 0.0,
+                }));
+            }
+            C::Float64 => {
+                self.f64s.clear();
+                self.f64s.extend(col.iter().map(|v| match v {
+                    Value::Float64(f) => *f,
+                    Value::Float32(f) => f64::from(*f),
+                    _ => 0.0,
+                }));
+            }
+            C::Bytes => {
+                self.bytes.clear();
+                for v in col {
+                    self.bytes.extend_from_slice(lane_body(v));
+                }
+            }
+            _ => {
+                // varbytes
+                self.bytes.clear();
+                self.ends.clear();
+                for v in col {
+                    self.bytes.extend_from_slice(lane_body(v));
+                    self.ends.push(self.bytes.len() as u32);
+                }
+            }
+        }
+    }
+
+    /// This lane, filled for `form`, as the kernel reads it.
+    fn lane(&self, form: LaneForm) -> Lane<'_> {
+        use crate::layout_gen::LayoutClass as C;
+        match form.class {
+            C::Bool => Lane::Bool(&self.bools),
+            C::Int16 => Lane::I16(&self.i16s),
+            C::Int32 => Lane::I32(&self.i32s),
+            C::Int64 => Lane::I64(&self.i64s),
+            C::Float32 => Lane::F32(&self.f32s),
+            C::Float64 => Lane::F64(&self.f64s),
+            C::Bytes => Lane::Fixed {
+                bytes: &self.bytes,
+                stride: form.stride,
+            },
+            _ => Lane::Var {
+                blob: &self.bytes,
+                ends: &self.ends,
+            },
+        }
+    }
+
+    /// Make this the output of `n` rows of `form`: the class's column `n` zeroed elements (`n`
+    /// strides for `bytes(n)`), or, for `varbytes`, `var` `n` empty byte strings.
+    fn prepare(&mut self, form: LaneForm, n: usize, var: &mut Vec<Vec<u8>>) {
+        use crate::layout_gen::LayoutClass as C;
+        fn zeroed<T: Default + Clone>(v: &mut Vec<T>, n: usize) {
+            v.clear();
+            v.resize(n, T::default());
+        }
+        match form.class {
+            C::Bool => zeroed(&mut self.bools, n),
+            C::Int16 => zeroed(&mut self.i16s, n),
+            C::Int32 => zeroed(&mut self.i32s, n),
+            C::Int64 => zeroed(&mut self.i64s, n),
+            C::Float32 => zeroed(&mut self.f32s, n),
+            C::Float64 => zeroed(&mut self.f64s, n),
+            C::Bytes => zeroed(&mut self.bytes, n * form.stride),
+            _ => {
+                // A row a kernel answered was moved out; one it did not keeps its bytes until here.
+                for b in var.iter_mut() {
+                    b.clear();
+                }
+                var.resize_with(n, Vec::new);
+            }
+        }
+    }
+
+    /// The output of `n` rows of `form`, prepared by [`prepare`](Self::prepare).
+    fn output<'a>(&'a mut self, form: LaneForm, n: usize, var: &'a mut [Vec<u8>]) -> LaneOut<'a> {
+        use crate::layout_gen::LayoutClass as C;
+        match form.class {
+            C::Bool => LaneOut::Bool(&mut self.bools[..n]),
+            C::Int16 => LaneOut::I16(&mut self.i16s[..n]),
+            C::Int32 => LaneOut::I32(&mut self.i32s[..n]),
+            C::Int64 => LaneOut::I64(&mut self.i64s[..n]),
+            C::Float32 => LaneOut::F32(&mut self.f32s[..n]),
+            C::Float64 => LaneOut::F64(&mut self.f64s[..n]),
+            C::Bytes => LaneOut::Fixed {
+                bytes: &mut self.bytes[..n * form.stride],
+                stride: form.stride,
+            },
+            _ => LaneOut::Var(&mut var[..n]),
+        }
+    }
+}
+
+/// An integer-class value's integer: an integer, a date's day count, a timestamp's, timestamptz's or
+/// time's microseconds, an integer host value's value.
+fn lane_int(v: &Value) -> i64 {
+    match v {
+        Value::Int(n) | Value::Timestamp(n) | Value::Timestamptz(n) | Value::Time(n) => *n,
+        Value::Date(d) => i64::from(*d),
+        Value::Host(h) => h.as_int().unwrap_or(0),
+        // Unreachable: a resolved, coerced argument of an integer class is one of the above.
+        _ => 0,
+    }
+}
+
+/// A `bytes(n)` or `varbytes` value's content: a uuid's 16 bytes, text's UTF-8, a bytea's bytes,
+/// json's and jsonpath's text, a host value's body.
+fn lane_body(v: &Value) -> &[u8] {
+    match v {
+        Value::Uuid(u) => u,
+        Value::Text(s) | Value::Bpchar(s) | Value::Json(s) | Value::JsonPath(s) => s.as_bytes(),
+        Value::Bytea(b) => b,
+        Value::Host(h) => h.body(),
+        // Unreachable: a resolved argument of a bytes class is one of the above.
+        _ => &[],
+    }
+}
+
+/// A lane kernel's reusable argument and output lanes (extensibility.md §4.2.1 "The call path's
+/// floor"), kept beside the value frames a batch reuses — a prefetch slot's, a value run's, the
+/// batch-of-one call storage — so a call allocates only what a larger batch or a `varbytes` result
+/// needs. Never shared by two live calls.
+#[derive(Default)]
+pub(crate) struct LaneScratch {
+    args: Vec<LaneCols>,
+    out: LaneCols,
+    /// A `varbytes` output's byte strings, one per row.
+    var: Vec<Vec<u8>>,
+}
+
+impl LaneScratch {
+    pub(crate) const fn new() -> Self {
+        LaneScratch {
+            args: Vec::new(),
+            out: LaneCols::new(),
+            var: Vec::new(),
+        }
+    }
+}
+
 /// The host scalar functions an [`Environment`](crate::Environment) carries (extensibility.md §7,
 /// environment.md §5): registered on an [`EnvironmentBuilder`](crate::EnvironmentBuilder) and frozen
 /// with the built environment, so every database and session using that environment sees the same
@@ -406,7 +1082,8 @@ pub(crate) struct ExtensionRegistry {
 }
 
 impl ExtensionRegistry {
-    /// Register a host scalar function. Errors on a **negative cost** (`22023`) or a second function
+    /// Register a host scalar function. Errors on a **negative cost** (`22023`), an unknown type
+    /// name (`42704`), a lane kernel over a type with no lane form (`22023`), or a second function
     /// with an **identical `(name, arg_types)` signature** (`42723` — signature-level, not
     /// name-level: a host may overload a name across argument types, §4.2). A signature that shadows a
     /// built-in is accepted but never reached at resolve (built-ins win, §4.2).
@@ -441,6 +1118,9 @@ impl ExtensionRegistry {
                 ),
             )
         })?;
+        if matches!(f.kernel, Kernel::Lane(_)) {
+            f.lane = Some(self.lane_sig(&f.name, &arg_types, &result)?);
+        }
         f.arg_types = arg_types;
         f.result = result;
         if self
@@ -459,6 +1139,26 @@ impl ExtensionRegistry {
         self.result_entries.push(self.result_entry(&f.result));
         self.functions.push(std::sync::Arc::new(f));
         Ok(())
+    }
+
+    /// A lane kernel's argument and result forms: a type with no lane form is `22023`.
+    fn lane_sig(&self, name: &str, args: &[SigType], result: &SigType) -> Result<LaneSig> {
+        let form = |t: &SigType| {
+            lane_form_of(t, &self.hosts).ok_or_else(|| {
+                EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!(
+                        "host function {name}: a lane kernel cannot take type {}",
+                        t.canonical_name()
+                    ),
+                )
+            })
+        };
+        Ok(LaneSig {
+            args: args.iter().map(form).collect::<Result<_>>()?,
+            result: form(result)?,
+            result_entry: self.result_entry(result),
+        })
     }
 
     /// The registered entry of a host result type (`None` for a built-in one).

@@ -13,6 +13,8 @@ import type { BrowserCreateOptions } from "./async.ts";
 
 export type { EnvironmentBuilder } from "../environment.ts";
 export type { HostFunctionSpec, HostKernel, HostBatchKernel, Volatility } from "../extension.ts";
+export { HostLaneError } from "../host_lane.ts";
+export type { FixedLane, HostLaneKernel, Lane, LaneOut, VarLane } from "../host_lane.ts";
 export { hostIntValue, hostValue } from "../host_type.ts";
 export type {
   CastContext,

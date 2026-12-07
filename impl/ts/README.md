@@ -105,7 +105,8 @@ Call `startDatabaseWorker` once, synchronously at the top level of the worker mo
 installs its message listener immediately and awaits `configure(builder)` before building the
 environment or opening storage. Configuration may load data asynchronously; SQL kernels remain
 synchronous. The public worker entry point exports registration types (`EnvironmentBuilder`,
-`HostFunctionSpec`, `HostKernel`, `HostBatchKernel`), `Value`, `intValue`, and `Decimal`.
+`HostFunctionSpec`, `HostKernel`, `HostBatchKernel`, `HostLaneKernel`, `Lane`, `LaneOut`,
+`HostLaneError`), `Value`, `intValue`, and `Decimal`.
 A shared `configure` module can import these and serve Node's `extensionModule` too when its
 other imports support both hosts.
 

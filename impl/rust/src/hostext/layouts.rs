@@ -5,7 +5,9 @@
 //! string category with an implicit cast to `text` (§2.4, §5.2, §5.3), and two types with a type
 //! modifier (§2.5) — `bounded` (`varbytes`, a length) and `step64` (`int64`, a step) — with a few
 //! functions, casts and an operator, so the corpus can exercise every class's bytes, keys and plans,
-//! a host type's unification with a built-in one, and typmods. It has no PostgreSQL counterpart.
+//! a host type's unification with a built-in one, and typmods — and five functions with lane kernels
+//! (extensibility.md §4.2.1 "Lane kernels"), one or more per lane form. It has no PostgreSQL
+//! counterpart.
 //!
 //! ```
 //! let env = jed::hostext::layouts::register(jed::Environment::builder())?.build();
@@ -13,8 +15,8 @@
 //! ```
 
 use crate::{
-    CastContext, EngineError, EnvironmentBuilder, HostFunction, HostIntClass, HostKernel, HostType,
-    Result, SqlState, Value, Volatility,
+    CastContext, EngineError, EnvironmentBuilder, HostFunction, HostIntClass, HostKernel,
+    HostLaneKernel, HostType, Lane, LaneError, LaneOut, Result, SqlState, Value, Volatility,
 };
 
 /// The component identity recorded for every type and function.
@@ -152,8 +154,131 @@ struct Function {
     kernel: HostKernel,
 }
 
+struct LaneFunction {
+    name: &'static str,
+    args: Vec<&'static str>,
+    result: &'static str,
+    kernel: HostLaneKernel,
+}
+
+/// A lane kernel's failure at row `i` with SQLSTATE `state`.
+fn lane_fail(i: usize, state: SqlState, msg: &str) -> LaneError {
+    LaneError::new(i, EngineError::new(state, msg))
+}
+
+/// The functions registered with lane kernels only (host-types.md §11.1), one or more per lane
+/// form, so the corpus drives every form through the prefetch sites.
+fn lane_functions() -> Vec<LaneFunction> {
+    vec![
+        // lane_scale(i64, i32) → i64: the product; overflow fails at its row.
+        LaneFunction {
+            name: "lane_scale",
+            args: vec!["i64", "i32"],
+            result: "i64",
+            kernel: Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                let (a, b, out) = (args[0].as_i64(), args[1].as_i32(), out.as_i64());
+                for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
+                    match a.checked_mul(i64::from(b)) {
+                        Some(p) => out[i] = p,
+                        None => {
+                            return Err(lane_fail(
+                                i,
+                                SqlState::NumericValueOutOfRange,
+                                "lane_scale out of range",
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }),
+        },
+        // lane_ord(ord16) → i16: the value negated; -32768 has no negation in an i16.
+        LaneFunction {
+            name: "lane_ord",
+            args: vec!["ord16"],
+            result: "i16",
+            kernel: Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                let out = out.as_i16();
+                for (i, &v) in args[0].as_i16().iter().enumerate() {
+                    match v.checked_neg() {
+                        Some(n) => out[i] = n,
+                        None => {
+                            return Err(lane_fail(
+                                i,
+                                SqlState::NumericValueOutOfRange,
+                                "lane_ord out of range",
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }),
+        },
+        // lane_flip(hex8) → hex8: the eight bytes in reverse order.
+        LaneFunction {
+            name: "lane_flip",
+            args: vec!["hex8"],
+            result: "hex8",
+            kernel: Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                let Lane::Fixed { bytes, stride } = args[0] else {
+                    return Ok(());
+                };
+                let out = out.as_fixed();
+                for (src, dst) in bytes.chunks(stride).zip(out.chunks_mut(stride)) {
+                    for (d, s) in dst.iter_mut().zip(src.iter().rev()) {
+                        *d = *s;
+                    }
+                }
+                Ok(())
+            }),
+        },
+        // lane_tag(label, bool) → label: ASCII letters raised when the flag is true, lowered when
+        // false.
+        LaneFunction {
+            name: "lane_tag",
+            args: vec!["label", "bool"],
+            result: "label",
+            kernel: Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                let flags = args[1].as_bool();
+                for (i, row) in out.as_var().iter_mut().enumerate() {
+                    let upper = flags[i];
+                    row.extend(args[0].row(i).iter().map(|&c| {
+                        if upper {
+                            c.to_ascii_uppercase()
+                        } else {
+                            c.to_ascii_lowercase()
+                        }
+                    }));
+                }
+                Ok(())
+            }),
+        },
+        // lane_ratio(f32, f64) → f64: the first divided by the second, in f64; a zero divisor fails.
+        LaneFunction {
+            name: "lane_ratio",
+            args: vec!["f32", "f64"],
+            result: "f64",
+            kernel: Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                let (a, b, out) = (args[0].as_f32(), args[1].as_f64(), out.as_f64());
+                for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
+                    if b == 0.0 {
+                        return Err(lane_fail(i, SqlState::DivisionByZero, "division by zero"));
+                    }
+                    out[i] = f64::from(a) / b;
+                }
+                Ok(())
+            }),
+        },
+    ]
+}
+
+/// A function's component identity: the extension's, its name and its argument types.
+fn component_of(name: &str, args: &[&str]) -> String {
+    format!("{COMPONENT_ID}/{name}({})", args.join(","))
+}
+
 /// Add the eleven types, their functions, the `i64`/`ord64` and `i64`/`step64` casts, the implicit
-/// `label → text` cast and `ord64 + i64` to `b`.
+/// `label → text` cast, `ord64 + i64` and the five lane-kernel functions to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -288,7 +413,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         b = b.register_type(t)?;
     }
     for f in fs {
-        let id = format!("{COMPONENT_ID}/{}({})", f.name, f.args.join(","));
+        let id = component_of(f.name, &f.args);
         let hf = HostFunction::new(f.name, f.args, f.result, f.kernel)
             .volatility(Volatility::Immutable)
             .cross_core(true)
@@ -300,5 +425,14 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     b = b.register_cast("label", "text", "label_text", CastContext::Implicit)?;
     b = b.register_operator("+", "ord_add", "ord64", "i64")?;
     b = b.register_cast("i64", "step64", "step64", CastContext::Assignment)?;
-    b.register_cast("step64", "i64", "step_value", CastContext::Explicit)
+    b = b.register_cast("step64", "i64", "step_value", CastContext::Explicit)?;
+    for f in lane_functions() {
+        let id = component_of(f.name, &f.args);
+        let hf = HostFunction::lanes(f.name, f.args, f.result, f.kernel)
+            .volatility(Volatility::Immutable)
+            .cross_core(true)
+            .component_id(id);
+        b = b.register_function(hf)?;
+    }
+    Ok(b)
 }

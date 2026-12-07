@@ -14,10 +14,11 @@
 //     the implicit argument-coercion pass (spec/design/arg-coercion.md §4.2). A built-in overload
 //     always wins over a host one (§4.2).
 //   - Batched kernels (§4.2.1) — every host function runs through ONE column-in → column-out batch
-//     kernel ABI. A host registers either a batch kernel (`batchKernel`) or a single-row kernel
-//     (`kernel`), which a batch evaluation loops over. The executor prefetches a batch at the sites
-//     that hold a chunk of rows and replays the row-at-a-time evaluation against it, so cost, error
-//     order, and results are identical to batch-of-one by construction.
+//     kernel ABI. A host registers a batch kernel (`batchKernel`), a lane kernel over typed columns
+//     (`laneKernel`, §4.2.1 "Lane kernels", host_lane.ts) or a single-row kernel (`kernel`), which a
+//     batch evaluation loops over. The executor prefetches a batch at the sites that hold a chunk of
+//     rows and replays the row-at-a-time evaluation against it, so cost, error order, and results are
+//     identical to batch-of-one by construction.
 //
 // `volatility` and `crossCore` are RECORDED forward-compat (only "immutable" will later admit
 // constant-folding / index-backing; `crossCore` governs the §10 determinism ledger — jed has no
@@ -28,6 +29,15 @@ import { type EngineError, engineError } from "./errors.ts";
 import type { ScalarType, Type } from "./types.ts";
 import { Decimal } from "./decimal.ts";
 import { decimalValue, float64Value, type Value } from "./value.ts";
+import {
+  type HostLaneKernel,
+  HostLaneError,
+  HostLaneScratch,
+  type LaneForm,
+  laneOutHolds,
+  laneResultValue,
+  resolveLaneForms,
+} from "./host_lane.ts";
 import {
   type HostCastEntry,
   type HostOperatorEntry,
@@ -73,17 +83,18 @@ export type HostBatchKernel = (args: Value[][], out: Value[]) => void;
 export type HostBatchFailure = { error: unknown };
 
 // HostCallFrame is the reusable storage of one batch-of-one host call (extensibility.md §4.2.1 "The
-// call path's floor"): the arguments, a batch kernel's one-row columns, and its result buffer. A call
-// takes a frame from its function's free list (HostFuncEntry.takeFrame), fills args, and the kernel
-// call returns it — so a call allocates nothing once its function has a free frame. A call nested in
-// another's arguments, or one held across an asynchronous argument, simply holds a different frame;
-// a frame dropped by a throw is garbage, never reused. Frames hang off the function entry, never a
+// call path's floor"): the arguments, a batch kernel's one-row columns, its result buffer, and a lane
+// kernel's lanes. A call takes a frame from its function's free list (HostFuncEntry.takeFrame), fills
+// args, and the kernel call returns it — so a call allocates nothing once its function has a free
+// frame. A call nested in another's arguments, or one held across an asynchronous argument, simply
+// holds a different frame; a frame dropped by a throw is garbage, never reused. Frames hang off the function entry, never a
 // plan node: JavaScript runs one evaluation at a time, and a frame is out of the free list for as long
 // as a call holds it.
 export class HostCallFrame {
   readonly args: Value[];
   readonly cols: Value[][];
   readonly out: Value[] = [];
+  readonly lanes = new HostLaneScratch();
 
   constructor(arity: number) {
     this.args = new Array<Value>(arity);
@@ -109,10 +120,13 @@ export interface HostFunctionSpec {
   name: string;
   argTypes: string[];
   result: string;
-  // Exactly ONE of `kernel` (a single-row kernel) or `batchKernel` (a column-in → column-out batch
-  // kernel, §4.2.1) must be given; either shape serves every evaluation.
+  // Exactly ONE of `kernel` (a single-row kernel), `batchKernel` (a column-in → column-out batch
+  // kernel, §4.2.1) or `laneKernel` (a batch kernel over typed columns, §4.2.1 "Lane kernels") must be
+  // given; any shape serves every evaluation. Every argument and the result of a lane kernel must be of
+  // a type with a lane form (see Lane); one over an interval, numeric or jsonb is refused (22023).
   kernel?: HostKernel;
   batchKernel?: HostBatchKernel;
+  laneKernel?: HostLaneKernel;
   volatility?: Volatility;
   crossCore?: boolean;
   cost?: bigint;
@@ -145,11 +159,16 @@ export class HostFuncEntry {
   // The host's semantic version at registration (extensibility.md §7). Default 0.
   readonly semanticVersion: number;
   // The kernel the host registered — exactly one is set (§4.2.1): a single-row kernel is looped over
-  // a batch, and a batch kernel is handed a one-row batch for a lone call.
+  // a batch, and a batch or lane kernel is handed a one-row batch for a lone call.
   private readonly kernel: HostKernel | null;
   private readonly batchKernel: HostBatchKernel | null;
+  private readonly laneKernel: HostLaneKernel | null;
+  // A lane kernel's lane forms, one per argument and the result, fixed at registration
+  // (extensibility.md §4.2.1 "Lane kernels"); null otherwise.
+  private readonly laneForms: { args: LaneForm[]; result: LaneForm } | null;
   private readonly spec: HostFunctionSpec;
-  // Whether any declared argument type may need coerceArg (a host, decimal or f64 parameter).
+  // Whether any declared argument type may need coerceArg (a host, decimal, f64 or uuid parameter of
+  // a kernel other than a lane kernel).
   private readonly coerces: boolean;
   // The free batch-of-one call frames (HostCallFrame).
   private readonly frames: HostCallFrame[] = [];
@@ -165,6 +184,8 @@ export class HostFuncEntry {
       this.cost,
       this.kernel,
       this.batchKernel,
+      this.laneKernel,
+      this.laneForms,
     );
   }
 
@@ -176,6 +197,8 @@ export class HostFuncEntry {
     cost: bigint,
     kernel: HostKernel | null,
     batchKernel: HostBatchKernel | null,
+    laneKernel: HostLaneKernel | null = null,
+    laneForms: { args: LaneForm[]; result: LaneForm } | null = null,
   ) {
     this.name = name;
     this.spec = spec;
@@ -188,17 +211,24 @@ export class HostFuncEntry {
     this.semanticVersion = spec.semanticVersion ?? 0;
     this.kernel = kernel;
     this.batchKernel = batchKernel;
-    this.coerces = argTypes.some(
-      (t) => sigIsHost(t) || t === "decimal" || t === "f64" || t === "uuid",
-    );
+    this.laneKernel = laneKernel;
+    this.laneForms = laneForms;
+    // A lane reads every value an argument of its slot's class can hold as the class carries it (an
+    // f32 into a float64 lane, a host value under any entry, a uuid in either form), so a lane kernel's
+    // arguments need no conversion.
+    this.coerces =
+      laneKernel === null &&
+      argTypes.some((t) => sigIsHost(t) || t === "decimal" || t === "f64" || t === "uuid");
   }
 
   // Whether the executor may prefetch this function's results in a batch ahead of the row-at-a-time
-  // replay (§4.2.1): a batch kernel (a single-row kernel is looped per row anyway, so prefetching it
-  // would only add work and speculative calls) of any rung but "volatile", whose call set must stay
-  // exactly the scalar one.
+  // replay (§4.2.1): a batch or lane kernel (a single-row kernel is looped per row anyway, so
+  // prefetching it would only add work and speculative calls) of any rung but "volatile", whose call
+  // set must stay exactly the scalar one.
   batchable(): boolean {
-    return this.batchKernel !== null && this.volatility !== "volatile";
+    return (
+      (this.batchKernel !== null || this.laneKernel !== null) && this.volatility !== "volatile"
+    );
   }
 
   // takeFrame hands out reusable storage for one batch-of-one call (HostCallFrame): a free frame of
@@ -216,8 +246,8 @@ export class HostFuncEntry {
   // callFrame calls the kernel for ONE row — the batch-of-one path of every site that does not
   // prefetch — whose arguments (non-NULL, one per parameter) fill frame.args, and returns the frame
   // to the free list. A single-row kernel's throw propagates unchanged (the frame is then dropped); a
-  // batch kernel is handed a one-row batch built in the frame and held to the same shape rules as
-  // callBatch.
+  // batch kernel is handed a one-row batch built in the frame, and a lane kernel one-row lanes, held to
+  // the same shape rules as callBatch.
   callFrame(frame: HostCallFrame): Value {
     const args = frame.args;
     if (this.coerces) for (let i = 0; i < args.length; i++) args[i] = this.coerceArg(i, args[i]!);
@@ -229,7 +259,7 @@ export class HostFuncEntry {
       for (let i = 0; i < args.length; i++) cols[i]![0] = args[i]!;
       const results = frame.out;
       results.length = 0;
-      const failure = this.runBatch(cols, 1, results);
+      const failure = this.runBatch(cols, 1, results, frame.lanes);
       if (failure !== null) throw failure.error;
       out = results[0]!;
       results.length = 0;
@@ -252,16 +282,28 @@ export class HostFuncEntry {
   // never computed). Enforces the ABI shape (§4.2.1, all 22000): a normal return with too few results
   // fails at the first unanswered row; too many results, or a throw after answering every row, fails
   // at the first row (out is emptied). Results are NOT type-checked here — the replay does that per
-  // row, so a type error surfaces at its own row.
-  callBatch(args: Value[][], n: number, out: Value[]): HostBatchFailure | null {
+  // row, so a type error surfaces at its own row. A lane kernel runs through `lanes`, the caller's
+  // reusable lane storage (runLanes).
+  callBatch(
+    args: Value[][],
+    n: number,
+    out: Value[],
+    lanes: HostLaneScratch,
+  ): HostBatchFailure | null {
     if (this.coerces && this.needsCoercion(args)) {
       args = args.map((col, i) => col.map((v) => this.coerceArg(i, v)));
     }
-    return this.runBatch(args, n, out);
+    return this.runBatch(args, n, out, lanes);
   }
 
   // runBatch is callBatch over arguments already of the declared types.
-  private runBatch(args: Value[][], n: number, out: Value[]): HostBatchFailure | null {
+  private runBatch(
+    args: Value[][],
+    n: number,
+    out: Value[],
+    lanes: HostLaneScratch,
+  ): HostBatchFailure | null {
+    if (this.laneKernel !== null) return this.runLanes(args, n, out, lanes);
     let failed = false;
     let err: unknown;
     try {
@@ -282,6 +324,67 @@ export class HostFuncEntry {
     }
     if (got < n) return { error: failed ? err : this.shapeError(n, got) };
     return null;
+  }
+
+  // runLanes runs the lane kernel over args (column-major, n ≥ 1 rows, no NULLs, already coerced)
+  // through ls's reusable lanes, and pushes the results to out with runBatch's prefix meaning: every
+  // row on success; the rows before a HostLaneError's row, failing with its cause; none on any other
+  // throw, which fails at the batch's first row. A row outside [0, n), or an output lane the kernel
+  // shortened, breaks the shape: 22000 at the first row, as runBatch's shape error.
+  private runLanes(
+    args: Value[][],
+    n: number,
+    out: Value[],
+    ls: HostLaneScratch,
+  ): HostBatchFailure | null {
+    const forms = this.laneForms!;
+    const lanes = ls.lanes(forms.args, args);
+    const lo = ls.out(forms.result, n);
+    let answered = n;
+    let failure: HostBatchFailure | null = null;
+    try {
+      this.laneKernel!(lanes, lo);
+    } catch (e) {
+      answered = 0;
+      failure = { error: e };
+      if (e instanceof HostLaneError) {
+        const row = e.row;
+        if (!Number.isInteger(row) || row < 0 || row >= n || e.cause === undefined) {
+          return {
+            error: engineError(
+              "data_exception",
+              `host function ${this.name} reported a failure at row ${row} of a batch of ${n} rows`,
+            ),
+          };
+        }
+        answered = row;
+        failure = { error: e.cause };
+      }
+    }
+    if (!laneOutHolds(forms.result, lo, answered)) {
+      return {
+        error: engineError(
+          "data_exception",
+          `host function ${this.name} replaced its output lane with a shorter one`,
+        ),
+      };
+    }
+    for (let i = 0; i < answered; i++) {
+      let v: Value | null;
+      try {
+        v = laneResultValue(forms.result, this.result, lo, i);
+      } catch (e) {
+        // A text-family row that is not valid UTF-8 (22021) fails at its row, the rows before it
+        // standing (extensibility.md §4.2.1 "The output").
+        return { error: e };
+      }
+      if (v === null) {
+        out.length = 0;
+        return { error: resultTypeError(this.result) };
+      }
+      out.push(v);
+    }
+    return failure;
   }
 
   // Convert an argument the coercion pass admitted to this function's declared type
@@ -324,7 +427,8 @@ export class HostFuncEntry {
 // newHostFunction validates a host scalar-function registration against the functions already
 // registered (`existing`) and returns its defaults-resolved entry — the check behind
 // EnvironmentBuilder.registerFunction (spec/design/environment.md §5). Throws on a negative cost or not
-// exactly one of kernel / batchKernel (22023), an unknown argument/result type (42704), or a second
+// exactly one of kernel / batchKernel / laneKernel (22023), an unknown argument/result type (42704), a
+// lane kernel over a type with no lane form (22023), or a second
 // function with an identical (name, argTypes) signature (42723 — signature-level, not name-level: a
 // host may overload a name across argument types, §4.2). A signature that shadows a built-in is
 // accepted but never reached (built-ins win).
@@ -342,10 +446,14 @@ export function newHostFunction(
     );
   const kernel = spec.kernel ?? null;
   const batchKernel = spec.batchKernel ?? null;
-  if ((kernel === null) === (batchKernel === null))
+  const laneKernel = spec.laneKernel ?? null;
+  if (
+    (kernel !== null ? 1 : 0) + (batchKernel !== null ? 1 : 0) + (laneKernel !== null ? 1 : 0) !==
+    1
+  )
     throw engineError(
       "invalid_parameter_value",
-      `host function ${name}: exactly one of kernel or batchKernel must be given`,
+      `host function ${name}: exactly one of kernel, batchKernel or laneKernel must be given`,
     );
   const argTypes: HostSig[] = [];
   for (const t of spec.argTypes) {
@@ -364,13 +472,24 @@ export function newHostFunction(
       `host function ${name}: unknown result type ${spec.result}`,
     );
   }
+  const laneForms = laneKernel === null ? null : resolveLaneForms(name, argTypes, result);
   for (const g of existing)
     if (g.name === name && sameSig(g.argTypes, argTypes))
       throw engineError(
         "duplicate_function",
         `host function ${name} already registered with this signature`,
       );
-  return new HostFuncEntry(name, spec, argTypes, result, cost, kernel, batchKernel);
+  return new HostFuncEntry(
+    name,
+    spec,
+    argTypes,
+    result,
+    cost,
+    kernel,
+    batchKernel,
+    laneKernel,
+    laneForms,
+  );
 }
 
 // HostFunctions is the immutable set of host scalar functions an Environment carries

@@ -69,6 +69,7 @@ const cases: Record<string, Example> = {
     output: ["tenant: acme", "missing: null", "2024-01-15 07:00:00-05"],
   },
   "host-functions": { output: ["host functions verified"] },
+  "host-function-lanes": { output: ["host function lanes verified"] },
   "host-types": { output: ["host types verified"] },
   "host-type-classes": { output: ["host type classes verified"] },
   "host-type-keys": { output: ["host type keys verified"] },
@@ -107,7 +108,8 @@ for (const [topic, example] of Object.entries(cases)) {
         }
       }
 
-      // The host-function, host-type, host-type-class, host-type-key and host-type-category tabs
+      // The host-function, host-function-lanes, host-type, host-type-class, host-type-key and
+      // host-type-category tabs
       // export worker-local registration; they must be loaded through extensionModule, not called in the application
       // process.
       const launcher =
@@ -210,7 +212,24 @@ try {
   await db.close();
 }
 `
-                    : 'await import("./example.ts");\n';
+                    : topic === "host-function-lanes"
+                      ? `import assert from "node:assert/strict";
+import { createMemoryDatabase, EngineError } from "jed-ts";
+const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
+try {
+  await db.execute("CREATE TABLE line (id i32 PRIMARY KEY, item text, price_cents i64, qty i32)");
+  await db.execute("INSERT INTO line VALUES (1, 'mug', 1250, 2), (2, 'notebook', 400, 5), (3, 'pen', 150, NULL)");
+  assert.deepEqual(await db.all("SELECT shout(item) AS item, line_total(price_cents, qty) AS total FROM line ORDER BY id"), [
+    { item: "MUG", total: 2500n }, { item: "NOTEBOOK", total: 2000n }, { item: "PEN", total: null },
+  ]);
+  await assert.rejects(db.get("SELECT line_total(9223372036854775807, 2)"),
+    (e) => e instanceof EngineError && e.code() === "22003");
+  console.log("host function lanes verified");
+} finally {
+  await db.close();
+}
+`
+                      : 'await import("./example.ts");\n';
       writeFileSync(join(directory, "run.mjs"), launcher);
       // A leaked execution worker keeps the child alive and fails the timeout.
       const { stdout } = await run(process.execPath, ["run.mjs"], {

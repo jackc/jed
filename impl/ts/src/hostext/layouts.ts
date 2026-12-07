@@ -4,8 +4,9 @@
 // opaque, not comparable, §2.3), label, a varbytes type of the string category with an implicit cast
 // to text (§2.4, §5.2, §5.3), and two types with a type modifier (§2.5) — bounded (varbytes, a length)
 // and step64 (int64, a step) — with a few functions, casts and an operator, so the corpus can exercise
-// every class's bytes, keys and plans, a host type's unification with a built-in one, and typmods. It
-// has no PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
+// every class's bytes, keys and plans, a host type's unification with a built-in one, and typmods —
+// and five functions with lane kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane
+// form. It has no PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
 // errors.
 //
 //   const b = new EnvironmentBuilder();
@@ -15,6 +16,7 @@
 import type { EnvironmentBuilder } from "../environment.ts";
 import { EngineError } from "../errors.ts";
 import type { HostKernel } from "../extension.ts";
+import { type FixedLane, type HostLaneKernel, HostLaneError, type VarLane } from "../host_lane.ts";
 import { hostIntValue, hostValue } from "../host_type.ts";
 import { byteaValue, intValue, textValue, type Value } from "../value.ts";
 
@@ -197,8 +199,116 @@ function functions(): Fn[] {
   return fs;
 }
 
+type LaneFn = { name: string; args: string[]; result: string; kernel: HostLaneKernel };
+
+// laneFail is a lane kernel's failure at row i with SQLSTATE condition `code`.
+function laneFail(
+  i: number,
+  code: "numeric_value_out_of_range" | "division_by_zero",
+  msg: string,
+): HostLaneError {
+  return new HostLaneError(i, new EngineError(code, msg));
+}
+
+// laneFunctions are the functions registered with lane kernels only (host-types.md §11.1), one or more
+// per lane form, so the corpus drives every form through the prefetch sites.
+function laneFunctions(): LaneFn[] {
+  return [
+    // lane_scale(i64, i32) → i64: the product; overflow fails at its row.
+    {
+      name: "lane_scale",
+      args: ["i64", "i32"],
+      result: "i64",
+      kernel: (args, out) => {
+        const a = args[0] as BigInt64Array;
+        const b = args[1] as Int32Array;
+        const o = out as BigInt64Array;
+        for (let i = 0; i < a.length; i++) {
+          const p = a[i]! * BigInt(b[i]!);
+          if (p < I64_MIN || p > I64_MAX)
+            throw laneFail(i, "numeric_value_out_of_range", "lane_scale out of range");
+          o[i] = p;
+        }
+      },
+    },
+    // lane_ord(ord16) → i16: the value negated; -32768 has no negation in an i16.
+    {
+      name: "lane_ord",
+      args: ["ord16"],
+      result: "i16",
+      kernel: (args, out) => {
+        const a = args[0] as Int16Array;
+        const o = out as Int16Array;
+        for (let i = 0; i < a.length; i++) {
+          if (a[i] === -32768)
+            throw laneFail(i, "numeric_value_out_of_range", "lane_ord out of range");
+          o[i] = -a[i]!;
+        }
+      },
+    },
+    // lane_flip(hex8) → hex8: the eight bytes in reverse order.
+    {
+      name: "lane_flip",
+      args: ["hex8"],
+      result: "hex8",
+      kernel: (args, out) => {
+        const { bytes: inp, stride: s } = args[0] as FixedLane;
+        const o = (out as FixedLane).bytes;
+        for (let i = 0; i < inp.length; i += s) {
+          for (let k = 0; k < s; k++) o[i + k] = inp[i + s - 1 - k]!;
+        }
+      },
+    },
+    // lane_tag(label, bool) → label: ASCII letters raised when the flag is true, lowered when false.
+    {
+      name: "lane_tag",
+      args: ["label", "bool"],
+      result: "label",
+      kernel: (args, out) => {
+        const { blob, ends } = args[0] as VarLane;
+        const flags = args[1] as Uint8Array;
+        const o = out as Uint8Array[];
+        let start = 0;
+        for (let i = 0; i < ends.length; i++) {
+          const end = ends[i]!;
+          const upper = flags[i] !== 0;
+          const t = new Uint8Array(end - start);
+          for (let k = 0; k < t.length; k++) {
+            let c = blob[start + k]!;
+            if (upper && c >= 0x61 && c <= 0x7a) c -= 0x20;
+            else if (!upper && c >= 0x41 && c <= 0x5a) c += 0x20;
+            t[k] = c;
+          }
+          o[i] = t;
+          start = end;
+        }
+      },
+    },
+    // lane_ratio(f32, f64) → f64: the first divided by the second, in f64; a zero divisor fails.
+    {
+      name: "lane_ratio",
+      args: ["f32", "f64"],
+      result: "f64",
+      kernel: (args, out) => {
+        const a = args[0] as Float32Array;
+        const b = args[1] as Float64Array;
+        const o = out as Float64Array;
+        for (let i = 0; i < a.length; i++) {
+          if (b[i] === 0) throw laneFail(i, "division_by_zero", "division by zero");
+          o[i] = a[i]! / b[i]!;
+        }
+      },
+    },
+  ];
+}
+
+// componentOf is a function's component identity: the extension's, its name and its argument types.
+function componentOf(name: string, args: string[]): string {
+  return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
+}
+
 // registerLayouts adds the eleven types, their functions, the i64/ord64 and i64/step64 casts, the
-// implicit label → text cast and `ord64 + i64` to b.
+// implicit label → text cast, `ord64 + i64` and the five lane-kernel functions to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -279,7 +389,7 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
       kernel: f.kernel,
       volatility: "immutable",
       crossCore: true,
-      componentId: `${LAYOUTS_COMPONENT_ID}/${f.name}(${f.args.join(",")})`,
+      componentId: componentOf(f.name, f.args),
     });
   }
   b.registerCast({ source: "i64", target: "ord64", function: "ord64", context: "assignment" });
@@ -288,5 +398,16 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   b.registerOperator({ symbol: "+", function: "ord_add", left: "ord64", right: "i64" });
   b.registerCast({ source: "i64", target: "step64", function: "step64", context: "assignment" });
   b.registerCast({ source: "step64", target: "i64", function: "step_value", context: "explicit" });
+  for (const f of laneFunctions()) {
+    b.registerFunction({
+      name: f.name,
+      argTypes: f.args,
+      result: f.result,
+      laneKernel: f.kernel,
+      volatility: "immutable",
+      crossCore: true,
+      componentId: componentOf(f.name, f.args),
+    });
+  }
   return b;
 }

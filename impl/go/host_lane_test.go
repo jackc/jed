@@ -401,3 +401,45 @@ func TestHostLaneCarriesTheClassValue(t *testing.T) {
 		}
 	}
 }
+
+// TestHostLaneTextResultIsUTF8Checked: a text-family result lane is checked as convert_from checks its
+// input (extensibility.md §4.2.1 "The output"), failing at the invalid row with 22021; a bytea result
+// is not checked.
+func TestHostLaneTextResultIsUTF8Checked(t *testing.T) {
+	t.Parallel()
+	bad := func(args []Lane, out *LaneOut) error {
+		for i := range args[0].Int64 {
+			switch args[0].Int64[i] {
+			case 3:
+				out.Var[i] = []byte{'a', 0xc3, 0x28}
+			case 4:
+				out.Var[i] = []byte{'a', 0, 'b'}
+			default:
+				out.Var[i] = []byte("ok")
+			}
+		}
+		return nil
+	}
+	b := NewEnvironmentBuilder()
+	for _, typ := range []string{"text", "bpchar", "json", "jsonpath", "bytea"} {
+		f := NewHostLaneFunction("lane_bad_"+typ, []string{"i64"}, typ, bad).WithVolatility(VolatilityImmutable)
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := dbExt(t, b.Build(), "CREATE TABLE u (id i64 PRIMARY KEY)", "INSERT INTO u SELECT g FROM generate_series(1, 6) g")
+	for _, typ := range []string{"text", "bpchar", "json", "jsonpath"} {
+		for _, c := range []struct{ where, want string }{
+			{"", `invalid byte sequence for encoding "UTF8": 0xc3 0x28`},
+			{" WHERE id <> 3", `invalid byte sequence for encoding "UTF8": 0x00`},
+		} {
+			sql := "SELECT id, lane_bad_" + typ + "(id) FROM u" + c.where + " ORDER BY id"
+			if got, want := batchRun(s, sql), "error 22021 "+c.want; got != want {
+				t.Fatalf("%s:\ngot  %s\nwant %s", sql, got, want)
+			}
+		}
+	}
+	if rows := hostRows(t, s, "SELECT lane_bad_bytea(id) FROM u ORDER BY id"); len(rows) != 6 {
+		t.Fatalf("bytea: %d rows", len(rows))
+	}
+}

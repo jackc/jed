@@ -340,7 +340,8 @@ export interface Engine {
     expectRows: number,
   ): Promise<ConcurrentOutcome>;
   // OPTIONAL: true when the driver registered the bench host functions (bench_mix_row /
-  // bench_mix_batch, benchmarks.md §8.2). A driver without it skips a host_functions bench.
+  // bench_mix_batch / bench_mix_lane, benchmarks.md §8.2). A driver without it skips a host_functions
+  // bench.
   hostFunctions?: boolean;
   // OPTIONAL: true when the driver binds an int_array parameter as an array (benchmarks.md §3). A
   // driver without it skips a bench with one.

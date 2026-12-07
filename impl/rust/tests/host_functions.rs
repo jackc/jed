@@ -2089,3 +2089,20 @@ fn coercion_leaves_an_exact_host_match_alone() {
         text("host:int")
     );
 }
+
+#[test]
+fn host_function_over_the_preloaded_uuid() {
+    // uuid is a preloaded type, not a builder entry: building the Environment keeps it in a host
+    // function's signature, so a uuid argument and result resolve.
+    let f = HostFunction::new(
+        "uuid_echo",
+        vec!["uuid"],
+        "uuid",
+        Box::new(|args: &[Value]| Ok(args[0].clone())),
+    );
+    let mut db = db_with_ext(registry(vec![f]), &[]);
+    const U: &str = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+    let v = one(&mut db, &format!("SELECT uuid_echo('{U}'::uuid)"));
+    assert!(matches!(v, Value::Uuid(_)), "uuid_echo = {v:?}");
+    assert_eq!(v.render(), U);
+}

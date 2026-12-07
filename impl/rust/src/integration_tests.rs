@@ -137,6 +137,8 @@ mod gist_index;
 mod host_batch_sites;
 #[path = "../tests/host_functions.rs"]
 mod host_functions;
+#[path = "../tests/host_lane.rs"]
+mod host_lane;
 #[path = "../tests/host_step0.rs"]
 mod host_step0;
 #[path = "../tests/host_types.rs"]

@@ -47,6 +47,8 @@ struct Slot {
     /// (emptied after each call, so they keep only their capacity).
     cols: RefCell<Vec<Vec<Value>>>,
     out: RefCell<Vec<Value>>,
+    /// A lane kernel's argument and output lanes, reused from chunk to chunk as `cols` is.
+    lanes: RefCell<crate::extension::LaneScratch>,
 }
 
 /// The prefetched host-function outcomes of one evaluation site (extensibility.md §4.2.1).
@@ -131,9 +133,10 @@ fn unfetched(a: &RExpr, row: &[Value], env: &EvalEnv) -> bool {
     }
 }
 
-/// Collect the eligible call nodes reachable from `e` (extensibility.md §4.2.1): a batch-kernel,
-/// non-`volatile` host call with at least one argument, all trivially evaluable, reached only through
-/// nodes that evaluate every operand (a cast, unary minus, NOT, IS [NOT] NULL, arithmetic, comparison).
+/// Collect the eligible call nodes reachable from `e` (extensibility.md §4.2.1): a batch- or
+/// lane-kernel, non-`volatile` host call with at least one argument, all trivially evaluable, reached
+/// only through nodes that evaluate every operand (a cast, unary minus, NOT, IS [NOT] NULL,
+/// arithmetic, comparison).
 fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<Slot>) {
     match e {
         RExpr::HostFunc { id, args, .. } => {
@@ -153,6 +156,7 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
                     error: RefCell::new(None),
                     cols: RefCell::new(args.iter().map(|_| Vec::new()).collect()),
                     out: RefCell::new(Vec::new()),
+                    lanes: RefCell::new(crate::extension::LaneScratch::new()),
                 });
             }
         }
@@ -311,7 +315,7 @@ fn prefetch<'r>(
         return;
     }
     let mut out = slot.out.borrow_mut();
-    let error = hf.call_batch_into(&cols, members.len(), &mut out);
+    let error = hf.call_batch_into(&cols, members.len(), &mut out, &mut slot.lanes.borrow_mut());
     for col in cols.iter_mut() {
         col.clear();
     }
@@ -386,6 +390,8 @@ pub(crate) struct HostValueRun<'r> {
     /// The argument column and the kernel's results (taken on replay), reused from chunk to chunk.
     col: Vec<Vec<Value>>,
     out: Vec<Value>,
+    /// A lane kernel's argument and output lanes, reused from chunk to chunk as `col` is.
+    lanes: crate::extension::LaneScratch,
     /// The error of batch row `out.len()`, when the kernel reported one.
     error: Option<EngineError>,
 }
@@ -402,6 +408,7 @@ impl<'r> HostValueRun<'r> {
             member: Vec::new(),
             col: vec![Vec::new()],
             out: Vec::new(),
+            lanes: crate::extension::LaneScratch::new(),
             error: None,
         }
     }
@@ -482,7 +489,7 @@ impl<'r> HostValueRun<'r> {
             col.push(x);
         }
         let rows = col.len();
-        self.error = hf.call_batch_into(&self.col, rows, &mut self.out);
+        self.error = hf.call_batch_into(&self.col, rows, &mut self.out, &mut self.lanes);
         self.col[0].clear();
         if self.error.is_some() {
             let failed = self.out.len();
