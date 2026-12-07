@@ -51,7 +51,7 @@ fn record_peak(ordinal: usize, db: &Database) {
     use std::io::Write;
     PEAK_SINK.with(|sink| {
         if let Some((out, rel)) = sink.borrow_mut().as_mut() {
-            let peak = jed::tooling::QUERY_MEMORY_PEAK.load(std::sync::atomic::Ordering::Relaxed);
+            let peak = jed::tooling::query_memory_peak();
             let storage = db.storage_bytes("main").expect("main is always present");
             writeln!(out, "{rel}\t{ordinal}\t{peak}\t{storage}").expect("write query-memory peaks");
         }
@@ -1411,7 +1411,7 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
         });
         let underflows_before =
             jed::tooling::QUERY_MEMORY_UNDERFLOWS.load(std::sync::atomic::Ordering::Relaxed);
-        jed::tooling::QUERY_MEMORY_PEAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        jed::tooling::reset_query_memory_peak();
         record_ordinal += 1;
         // Apply the per-record temp-storage ceiling (temp-tables.md §7); absent ⇒ unlimited (`0`), so a
         // `# max_temp_storage_bytes:` directive never leaks past its record. Mirrors `# max_cost:`.

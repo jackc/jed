@@ -861,7 +861,7 @@ impl Engine {
             return Ok(());
         }
         let pending = self.session.pending_write_bytes();
-        crate::cost::QUERY_MEMORY_PEAK.fetch_max(pending, std::sync::atomic::Ordering::Relaxed);
+        crate::cost::note_query_memory_peak(pending);
         if pending <= limit {
             return Ok(());
         }

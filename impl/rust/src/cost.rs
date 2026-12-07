@@ -45,10 +45,29 @@ pub struct Lifetime {
 pub static QUERY_MEMORY_UNDERFLOWS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// The highest balance any account has reached since the conformance harness last reset it — the
-/// minimal passing `max_query_memory_bytes` of the record just run. The harness's peak mode
-/// (`mise run conformance:query_memory`) compares it across cores for every record.
-pub static QUERY_MEMORY_PEAK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+thread_local! {
+    /// The highest balance any account on this thread has reached since the last reset — the
+    /// minimal passing `max_query_memory_bytes` of the statement just run. The conformance harness's
+    /// peak mode (`mise run conformance:query_memory`) compares it across cores for every record.
+    /// Per thread, as a statement's accounts are (`Rc`): tests running in parallel threads never see
+    /// each other's balances.
+    static QUERY_MEMORY_PEAK: Cell<i64> = const { Cell::new(0) };
+}
+
+/// This thread's query-memory peak since [`reset_query_memory_peak`] (tooling).
+pub fn query_memory_peak() -> i64 {
+    QUERY_MEMORY_PEAK.with(Cell::get)
+}
+
+/// Reset this thread's query-memory peak to 0 (tooling).
+pub fn reset_query_memory_peak() {
+    QUERY_MEMORY_PEAK.with(|p| p.set(0));
+}
+
+/// Raise this thread's query-memory peak to `used` if it is higher.
+pub(crate) fn note_query_memory_peak(used: i64) {
+    QUERY_MEMORY_PEAK.with(|p| p.set(p.get().max(used)));
+}
 
 /// A statement's live query-memory account (spec/design/memory.md §2): the shared running total and
 /// the budget (`limit <= 0` ⇒ unlimited). Cloned into every meter of the statement and into the
@@ -90,7 +109,7 @@ impl QueryAccount {
         }
         let used = self.used.get() + bytes;
         self.used.set(used);
-        QUERY_MEMORY_PEAK.fetch_max(used, std::sync::atomic::Ordering::Relaxed);
+        note_query_memory_peak(used);
         true
     }
 
@@ -578,7 +597,7 @@ impl Meter {
             ceiling_hit: self.ceiling_hit,
             scalar_bytes: self.scalar_bytes.get(),
             query_used: self.query.used.get(),
-            query_peak: QUERY_MEMORY_PEAK.load(std::sync::atomic::Ordering::Relaxed),
+            query_peak: query_memory_peak(),
         }
     }
 
@@ -595,7 +614,7 @@ impl Meter {
         // A discarded attempt's reservations are no part of what the statement needed (the tooling
         // peak is the minimal passing budget).
         if self.query.active() {
-            QUERY_MEMORY_PEAK.store(mark.query_peak, std::sync::atomic::Ordering::Relaxed);
+            QUERY_MEMORY_PEAK.with(|p| p.set(mark.query_peak));
         }
     }
 

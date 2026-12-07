@@ -193,7 +193,7 @@ pub mod tooling {
         CompositeType, IdentityKind, IndexKey, IndexKeyExpr, SequenceDef, Table, ViewDef,
     };
     /// Query-memory accounting underflows (spec/design/memory.md) — the conformance harness's check.
-    pub use crate::cost::{QUERY_MEMORY_PEAK, QUERY_MEMORY_UNDERFLOWS};
+    pub use crate::cost::{QUERY_MEMORY_UNDERFLOWS, query_memory_peak, reset_query_memory_peak};
     /// An index key element's sort order (spec/design/indexes.md §11) — the dump renders it.
     pub use crate::encoding::KeyOrder;
     /// Grouped columnar folds that handed their group table over to the spill structures

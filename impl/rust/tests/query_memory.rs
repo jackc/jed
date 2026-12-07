@@ -135,9 +135,9 @@ fn spilling_operator_state_releases_its_charge() {
     let peak = |s: &mut jed::Session, work_mem: usize| -> i64 {
         s.set_work_mem(work_mem);
         s.set_max_query_memory_bytes(1 << 40);
-        jed::tooling::QUERY_MEMORY_PEAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        jed::tooling::reset_query_memory_peak();
         s.query_outcome(sql, &[]).unwrap();
-        jed::tooling::QUERY_MEMORY_PEAK.load(std::sync::atomic::Ordering::Relaxed)
+        jed::tooling::query_memory_peak()
     };
     let resident = peak(&mut s, 1 << 30);
     let spilling = peak(&mut s, 4096);
