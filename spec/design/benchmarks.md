@@ -2602,6 +2602,18 @@ The lanes over 10% (Go) and 5% (TS, including `uuid_order_by_limit` at +62.5% un
 three times alternating, pinned to one core: all within ±3% (TS `any_array_f32_on_f64_pk_fallback`
 +2.7%, Go `regex_group_predicate` +1.8%, TS `uuid_order_by_limit` +0.1%).
 
+### The string types as preloaded types (layout-classes.md §13.7, 7g)
+
+No format change; the 67-lane reduced suite already holds the `text_*`, `varscan_text_max` and
+`regex_group_predicate` lanes. Two alternating runs, base `1fde60c72` (7f) and after `38b5893ab`, over
+the v72 datasets; every checksum agrees. Geomean of the per-lane minimum: Go +1.02%, Rust −0.24%, TS
++0.89%. The suspects (Go lanes over 10%, TS `varscan_text_max` +22.6% and `uuid_order_by_limit`
++66.0% unpinned) were re-run three times alternating, pinned to one core: all within ±3% (TS
+`varscan_text_max` −0.8%, Go `text_distinct` −1.6%) except Go `setop_pushdown_pk_residual` +9.7% and
+`bytea_functions` +3.0%. Six more alternating runs: `setop_pushdown_pk_residual` +0.6% (bimodal
+base), `bytea_functions` +2.3% (every head run above every base run; the lane touches no text, not
+profiled); recorded as small and incidental.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
