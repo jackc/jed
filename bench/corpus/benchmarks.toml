@@ -5232,7 +5232,7 @@ name = "bool_filter_scan"
 description = "count(*) WHERE a AND NOT b over a 100k-row table of bit-stored boolean columns"
 dataset = "scratch"
 kind = "query"
-sql = "SELECT count(*), sum(v) FROM bool_rows WHERE a AND NOT b"
+sql = "SELECT count(*), max(v) FROM bool_rows WHERE a AND NOT b"
 warmup = 4
 iterations = 39
 seed = 4826
@@ -5248,7 +5248,7 @@ name = "bool_group_by"
 description = "GROUP BY two boolean columns (one with NULLs) over 100k rows: six groups"
 dataset = "scratch"
 kind = "query"
-sql = "SELECT a, b, count(*) FROM bool_rows GROUP BY a, b ORDER BY a, b"
+sql = "SELECT a::text AS a_text, b::text AS b_text, count(*) FROM bool_rows GROUP BY a, b ORDER BY a, b"
 warmup = 4
 iterations = 39
 seed = 4827
@@ -5264,7 +5264,7 @@ name = "bool_point_lookup"
 description = "id = const point lookup returning three bit-stored booleans from a 100k-row table"
 dataset = "scratch"
 kind = "query"
-sql = "SELECT a, b, c FROM bool_rows WHERE id = 54321"
+sql = "SELECT a::text AS a_text, b::text AS b_text, c::text AS c_text FROM bool_rows WHERE id = 54321"
 warmup = 100
 iterations = 2000
 seed = 4828

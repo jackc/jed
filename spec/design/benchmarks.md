@@ -2574,6 +2574,25 @@ table `bool_rows (id bigint PRIMARY KEY, a boolean, b boolean, c boolean, v bigi
 tenth row: `bool_filter_scan` (`count(*), sum(v) WHERE a AND NOT b`), `bool_group_by` (`GROUP BY a, b`,
 six groups) and `bool_point_lookup` (three booleans by primary key).
 
+### One bit per `bool` value (layout-classes.md §13.7, 7e)
+
+7e bumps the format to v72. Base (`8fa3756fd`, 7d) ran on the v71 datasets and after (`0f37e4563`)
+on the corpus regenerated at v72; the reduced suite gains the three `bool_*` lanes (64 lanes; their
+results are `::text` and `max(v)`, since the harness checksums neither `boolean` nor `numeric`). Two
+alternating runs; every checksum agrees. Geomean of the per-lane minimum: Go +2.02%, Rust −0.19%,
+TS −1.01%. The `bool` lanes:
+
+| Lane | Go | Rust | TS |
+|---|---|---|---|
+| `bool_filter_scan` | 2.67 → 2.33 ms (−12.6%) | 4.91 → 4.94 ms (+0.6%) | 12.1 → 9.0 ms (−26.0%) |
+| `bool_group_by` | 19.6 → 19.8 ms (+1.4%) | 18.8 → 18.7 ms (−0.5%) | 45.6 → 42.9 ms (−5.8%) |
+| `bool_point_lookup` | 875 → 796 ns (−9.0%) | 1993 → 1948 ns (−2.3%) | 8.5 → 8.1 µs (−4.7%) |
+
+Rust's filter scan does not yet read the value bitmap a byte at a time (a follow-on). Go's unpinned
+lanes swung ±40% both ways; the seven over 15% re-run three times alternating, pinned to one core,
+were within ±2% except `decimal_group_by_high_card` +4.7% (tight), the lane that was +3% in 7b;
+recorded as small and incidental.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
