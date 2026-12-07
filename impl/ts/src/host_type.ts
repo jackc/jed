@@ -22,6 +22,9 @@ import { parseTime, renderTime } from "./time.ts";
 import { parseTimestamp, renderTimestamp, renderTimestamptz } from "./timestamp.ts";
 import type { Value } from "./value.ts";
 import type { ResolvedType } from "./executor.ts";
+import type { Decimal } from "./decimal.ts";
+import type { Interval } from "./interval.ts";
+import type { Typmod } from "./resolve.ts";
 
 // HostTypeInput parses a host type's text form into its canonical body; it throws to fail. A thrown
 // EngineError is raised as is; anything else is SQLSTATE 22P02 (invalid input syntax for type NAME).
@@ -246,9 +249,9 @@ export interface HostOperatorSpec {
 // Preload is what makes an entry one of jed's preloaded types (host-types.md §2.2): its stable type
 // code (uuid = 8), the catalog family its intrinsic functions, operators and casts name, the
 // family's scalar (the ScalarType the catalog and the type code name), and whether its values keep
-// their built-in inline form (the integers, the temporal types, boolean, the floats and the string
-// types, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4, 7f item 3, 7g item 5) rather than
-// being host values (uuid, bytea).
+// their built-in inline form (the integers, the temporal types, boolean, the floats, the string
+// types, decimal and interval, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4, 7f item 3,
+// 7g item 5, 7h) rather than being host values (uuid, bytea).
 export type Preload = { typeCode: number; family: string; scalar: ScalarType; inline?: boolean };
 
 // HostTypeEntry is a registered host type, or a placeholder for a persisted identity the environment
@@ -287,6 +290,18 @@ export class HostTypeEntry {
   // class), so they have no API type.
   readonly stringInput: ((text: string) => string) | null;
   readonly stringOutput: ((v: string) => string) | null;
+  // The preloaded decimal's and interval's input and output (layout-classes.md §13.7 7h; null
+  // otherwise): their values stay inline ({kind: "decimal"}, {kind: "interval"}), and no host type
+  // claims either class, so they have no API type.
+  readonly decimalInput: ((text: string) => Decimal) | null;
+  readonly decimalOutput: ((v: Decimal) => string) | null;
+  readonly intervalInput: ((text: string) => Interval) | null;
+  readonly intervalOutput: ((v: Interval) => string) | null;
+  // widthOfTypmod is the type's rule from a declared typmod to the stored width of a table column's
+  // slot (layout-classes.md §14 item 11; §13.7 7h item 2): 0 keeps the class's variable-width codec.
+  // Read once per column when its stored type is built (catalog.ts storeColType), never per value.
+  // Only the preloaded decimal has one; null for every other type.
+  readonly widthOfTypmod: WidthOfTypmod | null;
   // The class, whether it is an integer class, whether it is the bool class, and the built-in scalar
   // whose byte rules a column of this type takes (host-types.md §8): i16/i32/i64 for the integer
   // classes, boolean for bool, uuid for bytes(n) (its width read from the entry wherever a width is
@@ -302,8 +317,9 @@ export class HostTypeEntry {
   readonly family: string;
   readonly scalar: ScalarType | null;
   // inline marks a preloaded type whose values keep their built-in inline form (the integers, the
-  // temporal types, boolean, the floats and the string types, layout-classes.md §13.7 7b item 6,
-  // 7c item 4, 7d item 4, 7f item 3, 7g item 5): a value is never a host value, and
+  // temporal types, boolean, the floats, the string types, decimal and interval, layout-classes.md
+  // §13.7 7b item 6, 7c item 4, 7d item 4, 7f item 3, 7g item 5, 7h): a value is never a host value,
+  // and
   // the type's catalog binding is a scalar Type carrying this entry (types.ts scalarT), which every
   // scalar reader reads as the scalar it is. The type is never on the host-type path (kind "host").
   readonly inline: boolean;
@@ -344,6 +360,9 @@ export class HostTypeEntry {
     boolIO: HostBoolIO | null = null,
     floatIO: PreloadedFloatIO | null = null,
     stringIO: PreloadedStringIO | null = null,
+    decimalIO: PreloadedDecimalIO | null = null,
+    intervalIO: PreloadedIntervalIO | null = null,
+    widthOfTypmod: WidthOfTypmod | null = null,
   ) {
     this.name = name;
     this.componentId = componentId;
@@ -363,6 +382,11 @@ export class HostTypeEntry {
     this.floatOutput = floatIO?.output ?? null;
     this.stringInput = stringIO?.input ?? null;
     this.stringOutput = stringIO?.output ?? null;
+    this.decimalInput = decimalIO?.input ?? null;
+    this.decimalOutput = decimalIO?.output ?? null;
+    this.intervalInput = intervalIO?.input ?? null;
+    this.intervalOutput = intervalIO?.output ?? null;
+    this.widthOfTypmod = widthOfTypmod;
     this.cls = HOST_CLASS_OF_CODE.get(layout.classCode) ?? "varbytes";
     this.isInt = this.cls === "int16" || this.cls === "int32" || this.cls === "int64";
     this.isBool = this.cls === "bool";
@@ -440,6 +464,13 @@ export class HostTypeEntry {
       this.stringInput === null || this.stringOutput === null
         ? null
         : { input: this.stringInput, output: this.stringOutput },
+      this.decimalInput === null || this.decimalOutput === null
+        ? null
+        : { input: this.decimalInput, output: this.decimalOutput },
+      this.intervalInput === null || this.intervalOutput === null
+        ? null
+        : { input: this.intervalInput, output: this.intervalOutput },
+      this.widthOfTypmod,
     );
   }
 
@@ -873,9 +904,105 @@ function preloadedStringType(s: "text" | "bpchar", typeCode: number): HostTypeEn
 export const TEXT_HOST: HostTypeEntry = preloadedStringType("text", 4);
 export const BPCHAR_HOST: HostTypeEntry = preloadedStringType("bpchar", 23);
 
+// decimalInputHook is numeric_in with no typmod, parseDecimalLiteral plus the unconstrained value caps
+// (Decimal.checkCap), and intervalInputHook and intervalOutputHook are interval_in with no typmod and
+// interval_out, parseInterval and renderInterval (set by kernels.ts, which imports their owners and
+// this module; host_type.ts importing interval.ts would evaluate timezone.ts, which sets a hook here,
+// before this module).
+let decimalInputHook: ((text: string) => Decimal) | null = null;
+let intervalInputHook: ((text: string) => Interval) | null = null;
+let intervalOutputHook: ((v: Interval) => string) | null = null;
+
+export function setDecimalIntervalHooks(
+  decimalInput: (text: string) => Decimal,
+  intervalInput: (text: string) => Interval,
+  intervalOutput: (v: Interval) => string,
+): void {
+  decimalInputHook = decimalInput;
+  intervalInputHook = intervalInput;
+  intervalOutputHook = intervalOutput;
+}
+
+// PreloadedDecimalIO and PreloadedIntervalIO are the preloaded decimal's and interval's input and
+// output (HostTypeEntry.decimalInput, decimalOutput, intervalInput, intervalOutput).
+type PreloadedDecimalIO = { input: (text: string) => Decimal; output: (v: Decimal) => string };
+type PreloadedIntervalIO = { input: (text: string) => Interval; output: (v: Interval) => string };
+
+// WidthOfTypmod is a type's rule from a declared typmod to a table column's stored slot width
+// (HostTypeEntry.widthOfTypmod): 0 keeps the class's variable-width codec.
+export type WidthOfTypmod = (tm: Typmod) => 0 | 2 | 4 | 8 | 16;
+
+// decimalWidthOfTypmod is decimal's rule from typmod to stored width (layout-classes.md §13.7 7h
+// item 2; decimal.md §6a): a numeric(p,s) table column takes a 2-byte slot for p <= 4, 4 for p <= 9,
+// 8 for p <= 18 and 16 for p <= 38 (format.md "Fixed-width column slot"; v61 for 16); a wider
+// precision or an unconstrained numeric keeps the variable-width codec (0). The class is decimal at
+// every width (§14 item 10).
+function decimalWidthOfTypmod(tm: Typmod): 0 | 2 | 4 | 8 | 16 {
+  if (tm.decimal === null) return 0;
+  const p = tm.decimal.precision;
+  if (p < 1 || p > 38) return 0;
+  return p <= 4 ? 2 : p <= 9 ? 4 : p <= 18 ? 8 : 16;
+}
+
+// preloadedDecimalIntervalType builds the preloaded decimal or interval (layout-classes.md §13.7
+// 7h): its class, category and preferred flag from its scalars.toml row (decimal category N, not
+// preferred; interval category T, preferred). decimal's input is numeric_in (decimal.md §6's
+// spellings and 22P02 texts, with the value caps of an unconstrained numeric, 22003) and its output
+// numeric_out (the value at its display scale); interval's are interval_in (interval.md §3's
+// PostgreSQL subset with its 22007 and 22008 texts) and interval_out (IntervalStyle postgres). The
+// type-level input takes no typmod: a numeric(p,s) or an interval qualifier or precision stays the
+// typmod's, intrinsic (7h item 3). decimal's entry carries its typmod-to-width rule (7h item 2).
+function preloadedDecimalIntervalType(s: "decimal" | "interval", typeCode: number): HostTypeEntry {
+  const row = SCALAR_LAYOUTS.find((r) => r.id === s)!;
+  const dec = s === "decimal";
+  return new HostTypeEntry(
+    s,
+    "jed",
+    0,
+    null,
+    null,
+    null,
+    "",
+    { classCode: HOST_CLASS_CODE.get(row.class)!, width: row.param, gist: false, kind: 0 },
+    null,
+    null,
+    { typeCode, family: s, scalar: s, inline: true },
+    null,
+    row.category,
+    row.preferred,
+    null,
+    null,
+    null,
+    null,
+    dec
+      ? {
+          input: (text: string): Decimal => decimalInputHook!(text),
+          output: (v: Decimal): string => v.render(),
+        }
+      : null,
+    dec
+      ? null
+      : {
+          input: (text: string): Interval => intervalInputHook!(text),
+          output: (v: Interval): string => intervalOutputHook!(v),
+        },
+    dec ? decimalWidthOfTypmod : null,
+  );
+}
+
+// DECIMAL_HOST and INTERVAL_HOST are the preloaded decimal and interval (layout-classes.md §13.7 7h,
+// host-types.md §2.2), entered fifteenth and sixteenth, of classes decimal and interval, persisted
+// as stable type codes 6 and 11 (numeric and dec name decimal). Like the integers' their values stay
+// inline ({kind: "decimal"}, {kind: "interval"}), so the entries are type-level only: no engine path
+// calls this input or output, and the arithmetic, casts, promotion, aggregates, functions and
+// renderings stay intrinsic. No host may claim either class (decimal and interval stay
+// `host = false`).
+export const DECIMAL_HOST: HostTypeEntry = preloadedDecimalIntervalType("decimal", 6);
+export const INTERVAL_HOST: HostTypeEntry = preloadedDecimalIntervalType("interval", 11);
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (UUID_HOST for
-// "uuid", BYTEA_HOST for "bytea", the integers', the temporal types', boolean's, the floats' and the
-// string types' for theirs), or null.
+// "uuid", BYTEA_HOST for "bytea", the integers', the temporal types', boolean's, the floats', the
+// string types', decimal's and interval's for theirs), or null.
 export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   switch (s) {
     case "boolean":
@@ -906,6 +1033,10 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
       return TEXT_HOST;
     case "bpchar":
       return BPCHAR_HOST;
+    case "decimal":
+      return DECIMAL_HOST;
+    case "interval":
+      return INTERVAL_HOST;
     default:
       return null;
   }
@@ -913,15 +1044,16 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
 
 // bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
 // (uuid, bytea), or null: the scalar its family names runs on the host-type path. An inline preloaded
-// type (an integer, a temporal type, boolean, a float, a string type) keeps its scalar on every value
-// path; text and bpchar share bytea's class but are never bodies (layout-classes.md §13.7 7g item 5).
+// type (an integer, a temporal type, boolean, a float, a string type, decimal, interval) keeps its
+// scalar on every value path; text and bpchar share bytea's class but are never bodies (layout-classes.md §13.7 7g item 5).
 export function bodyPreloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   return s === "uuid" ? UUID_HOST : s === "bytea" ? BYTEA_HOST : null;
 }
 
 // preloadedNamed is the body-held preloaded type named name (its canonical name; neither has an
-// alias), or null. The integers, the temporal types, boolean, the floats and the string types are
-// named through scalarTypeFromName (their aliases included) and answer as the built-in scalar there.
+// alias), or null. The integers, the temporal types, boolean, the floats, the string types, decimal
+// and interval are named through scalarTypeFromName (their aliases included) and answer as the
+// built-in scalar there.
 export function preloadedNamed(name: string): HostTypeEntry | null {
   return name === "uuid" ? UUID_HOST : name === "bytea" ? BYTEA_HOST : null;
 }
@@ -1399,10 +1531,11 @@ export function parseHost(e: HostTypeEntry, text: string): HostValue {
 }
 
 // parseTypeInput runs a type entry's input over text: a host-path type's (parseHost), or an inline
-// preloaded type's, whose value is its own scalar's inline form (layout-classes.md §13.7 7b–7g): an
+// preloaded type's, whose value is its own scalar's inline form (layout-classes.md §13.7 7b–7h): an
 // integer's int2in/int4in/int8in with its 22P02 and 22003 texts, a temporal type's date_in/time_in/
 // timestamp_in/timestamptz_in with its 22007 and 22008 texts, boolean's boolin with its 22P02, a
-// float's float4in/float8in with its 22P02 and 22003, a string type's textin/bpcharin with its 22021.
+// float's float4in/float8in with its 22P02 and 22003, a string type's textin/bpcharin with its 22021,
+// decimal's numeric_in with its 22P02 and 22003, interval's interval_in with its 22007 and 22008.
 export function parseTypeInput(e: HostTypeEntry, text: string): Value {
   if (!e.inline) return parseHost(e, text);
   if (e.isBool) return { kind: "bool", value: e.boolInput!(text) };
@@ -1418,6 +1551,10 @@ export function parseTypeInput(e: HostTypeEntry, text: string): Value {
     const s = e.stringInput(text);
     return e.scalar === "bpchar" ? { kind: "bpchar", text: s } : { kind: "text", text: s };
   }
+  // The preloaded decimal's and interval's values are their own scalars' (layout-classes.md §13.7
+  // 7h); no host type claims either class.
+  if (e.decimalInput !== null) return { kind: "decimal", dec: e.decimalInput(text) };
+  if (e.intervalInput !== null) return { kind: "interval", iv: e.intervalInput(text) };
   const n = e.intInput!(text);
   e.checkInt(n);
   switch (e.scalar) {

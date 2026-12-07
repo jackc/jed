@@ -657,8 +657,8 @@ export type ColType =
 // (host-types.md §8) — i16/i32/i64, uuid for bytes(n) (its width read from the entry wherever a width
 // is taken, hostBytesWidth), bytea for varbytes — with the entry the codec wraps decoded values in.
 export function hostColType(e: HostTypeEntry): ColType {
-  // An inline preloaded type (an integer, a temporal type, boolean, a float, a string type) stores
-  // as its own scalar (layout-classes.md §13.7).
+  // An inline preloaded type (an integer, a temporal type, boolean, a float, a string type, decimal,
+  // interval) stores as its own scalar (layout-classes.md §13.7).
   if (e.inline) return { kind: "scalar", scalar: e.scalar!, fixedDec: undefined };
   return { kind: "scalar", scalar: e.carrier, fixedDec: undefined, host: e };
 }
@@ -705,31 +705,38 @@ export function colTypeMentionsEnum(ct: ColType, name: string): boolean {
 // read at.
 export type FixedDec = { width: 2 | 4 | 8 | 16; scale: number };
 
-// fixedDecimalWidth is the slot width of a numeric(p,s) column's fixed-width stored form, or null
-// when the column keeps the variable-width codec (p >= 39): 2 bytes for p <= 4, 4 for p <= 9, 8 for
-// p <= 18, 16 for p <= 38 (format v61).
-export function fixedDecimalWidth(precision: number): 2 | 4 | 8 | 16 | null {
-  if (precision < 1 || precision > 38) return null;
-  return precision <= 4 ? 2 : precision <= 9 ? 4 : precision <= 18 ? 8 : 16;
-}
-
 // storeColType is the resolved STORED type of a table column: resolveColType of its declared type,
-// except that a numeric(p,s) column with p <= 38 carries the fixed-width marker. This is the type a
+// except that a numeric(p,s) column whose typmod gives it a stored width carries the fixed-width
+// marker. The width is the decimal entry's rule from typmod to width (HostTypeEntry.widthOfTypmod,
+// layout-classes.md §13.7 7h item 2), read here once per column, never per value. This is the type a
 // table's store and leaf codec hold; a type resolved for a cast, an element, or a field goes through
 // resolveColType, which never yields the fixed form.
 export function storeColType(
-  col: { type: Type; decimal: DecimalTypmod | null },
+  col: StoredColumn,
   types: Map<string, CompositeType>,
   enums: EnumMap,
 ): ColType {
   if (col.type.kind === "scalar" && col.type.scalar === "decimal" && col.decimal !== null) {
-    const width = fixedDecimalWidth(col.decimal.precision);
-    if (width !== null) {
+    const width = col.type.entry!.widthOfTypmod!({
+      decimal: col.decimal,
+      varcharLen: col.varcharLen,
+      temporal: col.temporal,
+      host: hostTypmodOf(col.type),
+    });
+    if (width !== 0) {
       return { kind: "scalar", scalar: "decimal", fixedDec: { width, scale: col.decimal.scale } };
     }
   }
   return resolveColType(col.type, types, enums);
 }
+
+// StoredColumn is what storeColType reads of a column: its declared type and typmod.
+export type StoredColumn = {
+  type: Type;
+  decimal: DecimalTypmod | null;
+  varcharLen: number | null;
+  temporal: TemporalTypmod | null;
+};
 
 // singleValueColType is the type a SINGLE-VALUE context encodes a column's value under — a persisted
 // statistics value, like a catalog DEFAULT (format.md "Value codec"): the column's stored type

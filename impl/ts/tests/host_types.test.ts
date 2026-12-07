@@ -9,8 +9,8 @@
 // errors, typmod_in's error mapping, the descriptor's typmod surviving a reopen, and a use recorded
 // with a typmod reopened under a registration without one; and, for the bool class (layout-classes.md
 // §13.7 7d), its registration errors, value forms and parameter binding, boolean as a preloaded type,
-// and the host_bool_table.jed golden (format v71); and the floats (7f) and the string types (7g) as
-// preloaded types.
+// and the host_bool_table.jed golden (format v71); and the floats (7f), the string types (7g), and
+// decimal and interval (7h) as preloaded types.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -43,12 +43,14 @@ import {
   builtinTypeName,
   BYTEA_HOST,
   DATE_HOST,
+  DECIMAL_HOST,
   F32_HOST,
   F64_HOST,
   HOST_CLASS_CODE_OK,
   I16_HOST,
   I32_HOST,
   I64_HOST,
+  INTERVAL_HOST,
   parseTypeInput,
   preloadedNamed,
   preloadedOfScalar,
@@ -59,7 +61,7 @@ import {
   TIMESTAMPTZ_HOST,
   validHostDescriptor,
 } from "../src/host_type.ts";
-import { colTypeHost, hostColType, scalarColType } from "../src/catalog.ts";
+import { colTypeHost, hostColType, scalarColType, storeColType } from "../src/catalog.ts";
 import {
   arrayT,
   hostT,
@@ -70,6 +72,10 @@ import {
   typeHasHost,
   typeIsBytea,
   typeIsCollatable,
+  typeIsDecimal,
+  typeIsFloat,
+  typeIsInteger,
+  typeIsInterval,
   typeIsTextLike,
   typeKeyScalar,
   typeScalar,
@@ -78,9 +84,11 @@ import {
   boolValue,
   bpcharValue,
   dateValue,
+  decimalValue,
   float32Value,
   float64Value,
   intValue,
+  intervalValue,
   render,
   textValue,
   timestamptzValue,
@@ -2278,6 +2286,362 @@ test("the string types are preloaded types", () => {
     assert.ok(typeIsCollatable(ta!.type), "ta collatable");
     assert.ok(l!.type.kind === "host" && l!.type.name === "label", "l is the host type label");
     assert.ok(!typeIsCollatable(l!.type) && !typeIsTextLike(l!.type), "label is not text");
+  }
+});
+
+// decimal and interval are the preloaded types of classes decimal and interval (layout-classes.md
+// §13.7 7h): their names (aliases included) are built-in names, their values stay inline and are
+// never host values, a host function over one resolves and receives the inline value, each type's
+// identity is its own (decimal is never interval nor an integer), and decimal's entry carries its
+// rule from typmod to stored width (7h item 2). Mirrors Go's TestDecimalIntervalArePreloadedTypes.
+test("decimal and interval are preloaded types", () => {
+  for (const [e, st, code, category, preferred, aliases] of [
+    [DECIMAL_HOST, "decimal", 6, "N", false, ["numeric", "dec"]],
+    [INTERVAL_HOST, "interval", 11, "T", true, []],
+  ] as const) {
+    assert.ok(
+      e.preloaded() &&
+        e.inline &&
+        e.scalar === st &&
+        e.typeCode === code &&
+        e.cls === st &&
+        e.name === st,
+      `${st}: entry`,
+    );
+    assert.equal(e.typeCode, typeCodeForScalar(st), `${st}: stable code`);
+    assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
+    assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
+    assert.equal(preloadedNamed(st), null, `${st}: not named as a body-held type`);
+    // Neither class is open to host types (7h item 5).
+    assert.ok(
+      !LAYOUT_CLASSES.find((c) => c.name === st)!.host && !HOST_CLASS_CODE_OK.has(e.classCode),
+      `${st}: class open to host types`,
+    );
+    assert.equal(
+      validHostDescriptor("x", "c", e.classCode, 0, 0),
+      false,
+      `${st}: a host descriptor of class ${st}`,
+    );
+    for (const alias of aliases) assert.equal(scalarTypeFromName(alias), st, `${st}: ${alias}`);
+    assert.equal(e.category, category, `${st}: category`);
+    assert.equal(e.preferred, preferred, `${st}: preferred`);
+    // The catalog binding names the entry; every scalar reader reads the entry's own scalar.
+    const dt = scalarT(st);
+    assert.ok(dt.kind === "scalar" && dt.scalar === st && dt.entry === e, `${st}: Type`);
+    assert.equal(typeScalar(dt), st);
+    assert.equal(typeAsScalar(dt), st);
+    assert.equal(typeKeyScalar(dt), st);
+    assert.ok(
+      !typeIsInteger(dt) &&
+        !typeIsFloat(dt) &&
+        typeIsDecimal(dt) === (st === "decimal") &&
+        typeIsInterval(dt) === (st === "interval"),
+      `${st}: scalar predicates`,
+    );
+    assert.equal(typeCanonicalName(dt), st);
+    assert.equal(hostT(e), dt, `${st}: hostT`);
+    assert.deepStrictEqual(hostColType(e), scalarColType(st), `${st}: hostColType`);
+    assert.equal(colTypeHost(hostColType(e)), null, `${st}: stored inline`);
+    assert.equal(sigType([], st), st, `${st}: signature`);
+    const at = arrayT(dt);
+    assert.ok(at.kind === "array" && at.elem === dt && !typeHasHost(at), `${st}: array type`);
+  }
+  // decimal's input is numeric_in (decimal.md §6, 22P02 and the value caps' 22003), its output the
+  // value at its display scale; the value is the inline decimal.
+  for (const [text, want] of [
+    [" 1.50 ", "1.50"],
+    ["-0.000", "0.000"],
+    ["1_000.5", "1000.5"],
+    ["1.5e3", "1500"],
+    ["0x10", "16"],
+    [".5", "0.5"],
+  ] as const) {
+    const v = parseTypeInput(DECIMAL_HOST, text);
+    assert.ok(v.kind === "decimal" && render(v) === want, `decimal input ${text}`);
+    assert.equal(DECIMAL_HOST.decimalOutput!(v.dec), want, `decimal output ${text}`);
+  }
+  assert.throws(
+    () => parseTypeInput(DECIMAL_HOST, "x"),
+    (err: unknown) =>
+      err instanceof EngineError &&
+      err.code() === "22P02" &&
+      err.message.endsWith('invalid input syntax for type numeric: "x"'),
+    "decimal input x",
+  );
+  for (const text of ["NaN", "Infinity"]) {
+    assert.equal(
+      stateOf(() => parseTypeInput(DECIMAL_HOST, text)),
+      "22P02",
+      `decimal ${text}`,
+    );
+  }
+  assert.equal(
+    stateOf(() => parseTypeInput(DECIMAL_HOST, "1e131072")),
+    "22003",
+    "1e131072",
+  );
+  // interval's input is interval_in (interval.md §3, 22007 and 22008), its output IntervalStyle
+  // postgres; the value is the inline interval. The type-level input takes no qualifier.
+  for (const [text, want] of [
+    ["1 day 2 hours", "1 day 02:00:00"],
+    ["P1Y2M", "1 year 2 mons"],
+    [" 90 ", "00:01:30"],
+    ["@ 3 days ago", "-3 days"],
+    ["0", "00:00:00"],
+  ] as const) {
+    const v = parseTypeInput(INTERVAL_HOST, text);
+    assert.ok(v.kind === "interval" && render(v) === want, `interval input ${text}`);
+    assert.equal(INTERVAL_HOST.intervalOutput!(v.iv), want, `interval output ${text}`);
+  }
+  assert.throws(
+    () => parseTypeInput(INTERVAL_HOST, "x"),
+    (err: unknown) =>
+      err instanceof EngineError &&
+      err.code() === "22007" &&
+      err.message.endsWith('invalid input syntax for type interval: "x"'),
+    "interval input x",
+  );
+  assert.equal(
+    stateOf(() => parseTypeInput(INTERVAL_HOST, "2000000000 days 2000000000 days")),
+    "22008",
+    "interval input out of range",
+  );
+  // decimal's typmod-to-width rule: 2/4/8/16 bytes by precision, else the variable-width codec.
+  const tm = (p: number) => ({
+    decimal: { precision: p, scale: 2 },
+    varcharLen: null,
+    temporal: null,
+    host: null,
+  });
+  for (const [p, want] of [
+    [1, 2],
+    [4, 2],
+    [5, 4],
+    [9, 4],
+    [10, 8],
+    [18, 8],
+    [19, 16],
+    [38, 16],
+    [39, 0],
+    [1000, 0],
+  ] as const) {
+    assert.equal(DECIMAL_HOST.widthOfTypmod!(tm(p)), want, `decimal width at p = ${p}`);
+  }
+  assert.equal(
+    DECIMAL_HOST.widthOfTypmod!({ decimal: null, varcharLen: null, temporal: null, host: null }),
+    0,
+    "unconstrained decimal width",
+  );
+  for (const e of [INTERVAL_HOST, TEXT_HOST, I64_HOST, F64_HOST, BYTEA_HOST]) {
+    assert.equal(e.widthOfTypmod, null, `${e.name} carries a width rule`);
+  }
+  // decimal is never interval, nor either an integer or a float.
+  assert.ok(
+    scalarT("decimal") !== scalarT("interval") &&
+      sigType([], "decimal") !== sigType([], "interval") &&
+      DECIMAL_HOST !== INTERVAL_HOST &&
+      DECIMAL_HOST.cls !== I64_HOST.cls &&
+      INTERVAL_HOST.cls !== I64_HOST.cls,
+    "decimal and interval share an identity",
+  );
+  for (const other of ["i16", "i32", "i64", "f64"] as const) {
+    assert.notEqual(scalarT("decimal"), scalarT(other), `decimal is not ${other}`);
+    assert.notEqual(
+      sigType([], "decimal"),
+      sigType([], other),
+      `decimal's signature is ${other}'s`,
+    );
+  }
+  const intIn = (s: string): bigint => BigInt(s);
+  const intOut = (v: bigint): string => v.toString();
+  const b: EnvironmentBuilder = Environment.builder();
+  for (const name of ["decimal", "numeric", "dec", "interval"]) {
+    assert.equal(
+      stateOf(() =>
+        b.registerType({
+          name,
+          componentId: "test/t",
+          class: "int64",
+          input: intIn,
+          output: intOut,
+        }),
+      ),
+      "42710",
+      `registerType(${name})`,
+    );
+    assert.ok(builtinTypeName(name), `${name} is a built-in name`);
+    assert.notEqual(scalarTypeFromName(name), undefined, `${name} names a scalar`);
+  }
+  b.registerType({
+    name: "n64",
+    componentId: "test/n64",
+    class: "int64",
+    input: intIn,
+    output: intOut,
+  });
+  let sawDec = "";
+  let sawIv = "";
+  b.registerFunction({
+    name: "dec_twice",
+    argTypes: ["numeric"],
+    result: "decimal",
+    kernel: (a) => {
+      const v = a[0]!;
+      sawDec = v.kind;
+      if (v.kind !== "decimal") throw new Error("an inline decimal argument");
+      return decimalValue(v.dec.add(v.dec));
+    },
+  });
+  b.registerFunction({
+    name: "iv_days",
+    argTypes: ["interval"],
+    result: "i64",
+    kernel: (a) => {
+      const v = a[0]!;
+      sawIv = v.kind;
+      if (v.kind !== "interval") throw new Error("an inline interval argument");
+      return intValue(BigInt(v.iv.days));
+    },
+  });
+  b.registerFunction({
+    name: "dec_to_iv",
+    argTypes: ["decimal"],
+    result: "interval",
+    kernel: () => intervalValue({ months: 0, days: 0, micros: 0n }),
+  });
+  // A cast between decimal and interval is between two built-in types.
+  for (const source of ["decimal", "numeric"]) {
+    assert.equal(
+      stateOf(() =>
+        b.registerCast({ source, target: "interval", function: "dec_to_iv", context: "explicit" }),
+      ),
+      "0A000",
+      `registerCast(${source}, interval)`,
+    );
+  }
+  const env = b.build();
+  const create =
+    "CREATE TABLE t (id i32 PRIMARY KEY, a numeric(4,1), b numeric(12,2), c numeric(24,4), " +
+    "d numeric(50,2), e numeric, y interval year, s interval(3), da numeric(5,2)[], n n64)";
+  const path = join(scratch, "decimal_interval_preloaded.jed");
+  let db = createDatabase(path, { skipFsync: true, environment: env });
+  db.execute(create);
+  db.execute(
+    "INSERT INTO t VALUES (1, 1.25, 2.5, 3.5, 4.5, 21, '3 years 2 months', " +
+      "'4 days 1.23456 seconds', '{1.005,2}', '7')",
+  );
+  db.close();
+  db = openDatabase(path, { environment: env });
+  try {
+    const one = (sql: string): Value => [...db.query(sql)][0]![0]!;
+    for (const q of [
+      "SELECT dec_twice(21)",
+      "SELECT dec_twice(e) FROM t",
+      "SELECT dec_twice(21::numeric(4,1)) / 1.0",
+    ]) {
+      sawDec = "";
+      const v = one(q);
+      assert.ok(v.kind === "decimal" && render(v).startsWith("42") && sawDec === "decimal", q);
+    }
+    for (const q of ["SELECT iv_days(s) FROM t", "SELECT iv_days('4 days')"]) {
+      sawIv = "";
+      const v = one(q);
+      assert.ok(render(v) === "4" && sawIv === "interval", q);
+    }
+    // The typmods stay intrinsic: numeric(4,1) rounded on store, interval year cut, interval(3)
+    // rounded.
+    for (const [q, want] of [
+      ["SELECT a FROM t", "1.3"],
+      ["SELECT y FROM t", "3 years"],
+      ["SELECT s FROM t", "4 days 00:00:01.235"],
+      ["SELECT da FROM t", "{1.01,2.00}"],
+      ["SELECT c FROM t", "3.5000"],
+    ] as const) {
+      const v = one(q);
+      assert.ok(v.kind !== "host" && render(v) === want, `${q}: ${render(v)}`);
+    }
+    // A host type compared with or stored into decimal or interval is 42804 (7h item 5).
+    for (const sql of [
+      "SELECT n = e FROM t",
+      "SELECT e = n FROM t",
+      "SELECT n = a FROM t",
+      "SELECT n = s FROM t",
+      "UPDATE t SET e = n",
+      "UPDATE t SET n = e",
+      "UPDATE t SET s = n",
+    ]) {
+      assert.match(run(db, sql), /^ERROR 42804:/, sql);
+    }
+    // jed_columns renders jed's canonical names with their typmods, as before.
+    assert.equal(
+      run(db, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"),
+      "i32; decimal(4,1); decimal(12,2); decimal(24,4); decimal(50,2); decimal; interval year; " +
+        "interval(3); decimal(5,2)[]; n64",
+      "jed_columns types",
+    );
+    // DDL over the names answers as over any built-in type name (here bool).
+    for (const ddl of [
+      "DROP TYPE %s",
+      "ALTER TYPE %s ADD VALUE 'x'",
+      "ALTER TYPE %s RENAME TO z",
+      "CREATE TYPE %s AS ENUM ('a')",
+    ]) {
+      const want = stateOf(() => db.execute(ddl.replace("%s", "bool")));
+      for (const name of ["decimal", "numeric", "dec", "interval"]) {
+        assert.equal(
+          stateOf(() => db.execute(ddl.replace("%s", name))),
+          want,
+          `${ddl} ${name}`,
+        );
+      }
+    }
+  } finally {
+    db.close();
+  }
+  // The column types after DDL and after a reopen: each is bound to its own preloaded entry with its
+  // own typmod, and the stored slot is the width rule's (2, 8, 16, variable, variable).
+  const eng = new Engine(env);
+  execute(eng, create);
+  const reloaded = loadEngine(toImage(eng, 4096, 1n), env);
+  for (const table of [eng.table("t")!, reloaded.table("t")!]) {
+    const cols = table.columns;
+    for (const [i, want] of [
+      [1, "decimal"],
+      [2, "decimal"],
+      [3, "decimal"],
+      [4, "decimal"],
+      [5, "decimal"],
+      [6, "interval"],
+      [7, "interval"],
+    ] as const) {
+      const ty = cols[i]!.type;
+      assert.equal(ty, scalarT(want), `${cols[i]!.name}: type`);
+      assert.ok(ty.kind === "scalar" && ty.entry === preloadedOfScalar(want), cols[i]!.name);
+    }
+    for (const [i, p, s, slot] of [
+      [1, 4, 1, 2],
+      [2, 12, 2, 8],
+      [3, 24, 4, 16],
+      [4, 50, 2, 0],
+    ] as const) {
+      const c = cols[i]!;
+      assert.ok(c.decimal?.precision === p && c.decimal.scale === s, `${c.name}: typmod`);
+      const ct = storeColType(c, new Map(), new Map());
+      assert.ok(ct.kind === "scalar", c.name);
+      if (slot === 0) assert.equal(ct.fixedDec, undefined, `${c.name}: variable width`);
+      else assert.deepStrictEqual(ct.fixedDec, { width: slot, scale: s }, `${c.name}: slot`);
+    }
+    const ce = storeColType(cols[5]!, new Map(), new Map());
+    assert.ok(cols[5]!.decimal === null && ce.kind === "scalar" && ce.fixedDec === undefined, "e");
+    assert.ok(cols[6]!.temporal !== null && cols[7]!.temporal !== null, "interval typmods");
+    const da = cols[8]!;
+    assert.ok(
+      da.type.kind === "array" &&
+        da.type.elem === scalarT("decimal") &&
+        da.decimal?.precision === 5,
+      "da is numeric(5,2)[]",
+    );
+    assert.ok(cols[9]!.type.kind === "host" && cols[9]!.type.name === "n64", "n");
   }
 });
 

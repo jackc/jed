@@ -12,6 +12,7 @@ import type {
   DefaultExpr,
   IndexDef,
   SequenceDef,
+  StoredColumn,
   Table,
   ViewDef,
   ViewDepKind,
@@ -39,7 +40,7 @@ import { type Cap, plainCap } from "./cap.ts";
 import { compositeRefName, compositeT, enumRefName, enumT, hostT, userTypeName } from "./types.ts";
 import type { EnumType } from "./enum_type.ts";
 import type { FkDependent } from "./executor.ts";
-import type { DecimalTypmod, Type } from "./types.ts";
+import type { Type } from "./types.ts";
 import {
   type DomainType,
   type EnumMap,
@@ -610,7 +611,7 @@ export class Snapshot {
   }
 
   // storeColType is a table column's resolved STORED type against this snapshot's type catalog.
-  storeColType(col: { type: Type; decimal: DecimalTypmod | null }): ColType {
+  storeColType(col: StoredColumn): ColType {
     return storeColType(col, this.types, this.enums);
   }
 

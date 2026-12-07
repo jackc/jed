@@ -11733,6 +11733,18 @@ mod tests {
         let dec = |digits: &str, scale: u32, neg: bool| {
             Value::Decimal(Decimal::from_digits_scale(neg, digits, scale))
         };
+        // The slot width is the decimal entry's rule from typmod to width (layout-classes.md
+        // §13.7 7h item 2).
+        let width_of = |precision: u16| {
+            let rule = crate::host_type::decimal_entry().width_of_typmod.unwrap();
+            rule(crate::executor::Typmod {
+                decimal: Some(crate::types::DecimalTypmod {
+                    precision,
+                    scale: 0,
+                }),
+                ..crate::executor::Typmod::NONE
+            })
+        };
         for (precision, scale, int, digits, neg, u) in [
             (4u16, 2i16, ScalarType::Int16, "9999", false, 9999i64),
             (4, 2, ScalarType::Int16, "9999", true, -9999),
@@ -11747,7 +11759,7 @@ mod tests {
             ),
             (10, 2, ScalarType::Int64, "0", false, 0),
         ] {
-            let width = crate::catalog::fixed_decimal_width(precision).unwrap();
+            let width = width_of(precision);
             let ct = ColType::FixedDecimal { width, scale };
             assert_eq!(fixed_value_width(&ct), Some(int.width_bytes()));
             assert!(!is_spillable(&ct));
@@ -11775,10 +11787,10 @@ mod tests {
             encode_value(&ct, &dec("15", 1, false)),
             encode_value(&ColType::Scalar(ScalarType::Int16), &Value::Int(150))
         );
-        assert_eq!(crate::catalog::fixed_decimal_width(19), Some(16));
-        assert_eq!(crate::catalog::fixed_decimal_width(38), Some(16));
-        assert_eq!(crate::catalog::fixed_decimal_width(39), None);
-        assert_eq!(crate::catalog::fixed_decimal_width(0), None);
+        assert_eq!(width_of(19), 16);
+        assert_eq!(width_of(38), 16);
+        assert_eq!(width_of(39), 0);
+        assert_eq!(width_of(0), 0);
         // The codec is the slot's width and scale, so a leaf of one does not serve another.
         let shape = |ty: ColType| Arc::new(LeafShape::plain(vec![ty]));
         let a = shape(ColType::FixedDecimal { width: 8, scale: 2 });

@@ -2152,6 +2152,273 @@ fn string_types_are_preloaded_types() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// decimal and interval are the preloaded types of classes decimal and interval (layout-classes.md
+/// §13.7 7h): their names (aliases included) are built-in names, their values stay inline and are
+/// never host values, a host function over one resolves and receives the inline value, each type's
+/// identity is its own (decimal is never interval nor an integer), the typmods stay intrinsic, and a
+/// table column's stored decimal slot is the entry's typmod-to-width rule (7h item 2). A reopen
+/// keeps numeric(4,1), (12,2), (24,4), (50,2), numeric, interval year, interval(3) and
+/// numeric(5,2)[] with their typmods and slots. The entries themselves are src/host_type.rs
+/// `decimal_interval_are_preloaded_entries`. Mirrors impl/go TestDecimalIntervalArePreloadedTypes.
+#[test]
+fn decimal_interval_are_preloaded_types() {
+    use jed::interval::Interval;
+    let b = Environment::builder();
+    for name in ["decimal", "numeric", "dec", "interval"] {
+        assert_eq!(
+            state_of(b.clone().register_type(num_type(name, HostIntClass::Int64))),
+            "42710",
+            "register_type({name})"
+        );
+        assert!(
+            jed::types::ScalarType::from_name(name).is_some(),
+            "{name} is a scalar name"
+        );
+        assert!(
+            jed::host_type::builtin_type_name(name),
+            "{name} is a built-in name"
+        );
+    }
+    let saw = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let (seen_dec, seen_iv) = (saw.clone(), saw.clone());
+    let mut b = b
+        .register_type(num_type("n64", HostIntClass::Int64))
+        .unwrap();
+    for f in [
+        HostFunction::new(
+            "dec_twice",
+            vec!["numeric"],
+            "decimal",
+            Box::new(move |a: &[Value]| {
+                seen_dec.lock().unwrap().push(a[0].clone());
+                match &a[0] {
+                    Value::Decimal(d) => Ok(Value::Decimal(d.add(d)?)),
+                    v => panic!("dec_twice({v:?})"),
+                }
+            }),
+        ),
+        HostFunction::new(
+            "iv_days",
+            vec!["interval"],
+            "i64",
+            Box::new(move |a: &[Value]| {
+                seen_iv.lock().unwrap().push(a[0].clone());
+                match &a[0] {
+                    Value::Interval(iv) => Ok(Value::Int(i64::from(iv.days))),
+                    v => panic!("iv_days({v:?})"),
+                }
+            }),
+        ),
+        HostFunction::new(
+            "dec_to_iv",
+            vec!["decimal"],
+            "interval",
+            Box::new(|_: &[Value]| {
+                Ok(Value::Interval(Interval {
+                    months: 0,
+                    days: 0,
+                    micros: 0,
+                }))
+            }),
+        ),
+    ] {
+        b = b.register_function(f).unwrap();
+    }
+    // A cast between decimal and interval is between two built-in types.
+    for src in ["decimal", "numeric"] {
+        assert_eq!(
+            state_of(
+                b.clone()
+                    .register_cast(src, "interval", "dec_to_iv", CastContext::Explicit)
+            ),
+            "0A000",
+            "register_cast({src}, interval)"
+        );
+    }
+    let env = b.build();
+    let path = tmp("decimal_interval_preloaded.jed");
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                environment: env.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id i32 PRIMARY KEY, a numeric(4,1), b numeric(12,2), c numeric(24,4), \
+         d numeric(50,2), e numeric, y interval year, s interval(3), da numeric(5,2)[], n n64)",
+        "INSERT INTO t VALUES (1, 1.25, 2.5, 3.5, 4.5, 21, '3 years 2 months', \
+         '4 days 1.23456 seconds', '{1.005,2}', '7')",
+    ] {
+        assert_eq!(run(&db, sql), "", "{sql}");
+    }
+    db.close().unwrap();
+
+    let db = open(&path, env);
+    let one = |sql: &str| -> Value {
+        let mut s = db.session(SessionOptions::default());
+        match s.query_outcome(sql, &[]) {
+            Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    for sql in [
+        "SELECT dec_twice(21)",
+        "SELECT dec_twice(e) FROM t",
+        "SELECT dec_twice(21::numeric(4,1)) / 1.0",
+    ] {
+        saw.lock().unwrap().clear();
+        let v = one(sql);
+        assert!(
+            matches!(v, Value::Decimal(_)) && v.render().starts_with("42"),
+            "{sql} = {v:?}, want the decimal 42"
+        );
+        assert_eq!(v.host_type_name(), None, "{sql}");
+        assert_eq!(v.host_body(), None, "{sql}");
+        let seen = saw.lock().unwrap();
+        assert!(
+            seen.len() == 1 && matches!(seen[0], Value::Decimal(_)),
+            "{sql}: the argument is an inline decimal: {seen:?}"
+        );
+    }
+    for sql in ["SELECT iv_days(s) FROM t", "SELECT iv_days('4 days')"] {
+        saw.lock().unwrap().clear();
+        assert_eq!(one(sql), Value::Int(4), "{sql}");
+        let seen = saw.lock().unwrap();
+        assert!(
+            seen.len() == 1 && matches!(seen[0], Value::Interval(_)),
+            "{sql}: the argument is an inline interval: {seen:?}"
+        );
+    }
+    // The typmods stay intrinsic: numeric(4,1) rounded on store, interval year cut, interval(3)
+    // rounded.
+    for (sql, want) in [
+        ("SELECT a FROM t", "1.3"),
+        ("SELECT y FROM t", "3 years"),
+        ("SELECT s FROM t", "4 days 00:00:01.235"),
+        ("SELECT da FROM t", "{1.01,2.00}"),
+        ("SELECT c FROM t", "3.5000"),
+    ] {
+        let v = one(sql);
+        assert_eq!(v.render(), want, "{sql}");
+        assert_eq!(v.host_type_name(), None, "{sql}");
+    }
+    // A host type compared with or stored into decimal or interval is 42804 (7h item 5).
+    for sql in [
+        "SELECT n = e FROM t",
+        "SELECT e = n FROM t",
+        "SELECT n = a FROM t",
+        "SELECT n = s FROM t",
+        "UPDATE t SET e = n",
+        "UPDATE t SET n = e",
+        "UPDATE t SET s = n",
+    ] {
+        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+    }
+    // The column types after the reopen: each is its own scalar with its own typmod, and the stored
+    // slot is the width rule's (2, 8, 16, variable, variable).
+    {
+        use jed::catalog::{ColType, EnumMap, store_col_type};
+        use jed::types::{DecimalTypmod, ScalarType, Type};
+        let t = db.table("t").expect("table t");
+        let c = &t.columns;
+        for (i, s) in [
+            (1, ScalarType::Decimal),
+            (2, ScalarType::Decimal),
+            (3, ScalarType::Decimal),
+            (4, ScalarType::Decimal),
+            (5, ScalarType::Decimal),
+            (6, ScalarType::Interval),
+            (7, ScalarType::Interval),
+        ] {
+            assert_eq!(c[i].ty, Type::Scalar(s), "column {i}");
+            assert!(!c[i].ty.is_host() && !c[i].ty.is_integer(), "column {i}");
+        }
+        let slot = |i: usize| store_col_type(&c[i], &Default::default(), &EnumMap::new());
+        for (i, precision, scale, width) in [
+            (1, 4, 1, Some(2)),
+            (2, 12, 2, Some(8)),
+            (3, 24, 4, Some(16)),
+            (4, 50, 2, None),
+        ] {
+            assert_eq!(
+                c[i].decimal,
+                Some(DecimalTypmod { precision, scale }),
+                "column {} typmod",
+                c[i].name
+            );
+            match (slot(i), width) {
+                (
+                    ColType::FixedDecimal {
+                        width: w,
+                        scale: sc,
+                    },
+                    Some(want),
+                ) => {
+                    assert_eq!((w, sc), (want, scale), "column {} slot", c[i].name)
+                }
+                (ColType::Scalar(ScalarType::Decimal), None) => {}
+                (ct, _) => panic!("column {} slot {ct:?}, want {width:?}", c[i].name),
+            }
+        }
+        assert_eq!(c[5].decimal, None, "column e typmod");
+        assert_eq!(
+            slot(5),
+            ColType::Scalar(ScalarType::Decimal),
+            "column e slot"
+        );
+        assert_eq!(c[6].temporal.map(|t| t.fields != 0), Some(true), "column y");
+        assert_eq!(
+            c[7].temporal.map(|t| t.precision),
+            Some(Some(3)),
+            "column s"
+        );
+        assert_eq!(
+            c[8].ty,
+            Type::Array(Box::new(Type::Scalar(ScalarType::Decimal))),
+            "column da"
+        );
+        assert_eq!(
+            c[8].decimal,
+            Some(DecimalTypmod {
+                precision: 5,
+                scale: 2
+            }),
+            "column da typmod"
+        );
+    }
+    assert_eq!(
+        run(
+            &db,
+            "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"
+        ),
+        "i32; decimal(4,1); decimal(12,2); decimal(24,4); decimal(50,2); decimal; interval year; \
+         interval(3); decimal(5,2)[]; n64"
+    );
+    // DDL over the names answers as over any built-in type name (here bool).
+    for ddl in [
+        "DROP TYPE {}",
+        "ALTER TYPE {} ADD VALUE 'x'",
+        "ALTER TYPE {} RENAME TO z",
+        "CREATE TYPE {} AS ENUM ('a')",
+    ] {
+        let want = exec_state(&db, &ddl.replace("{}", "bool"), &[]);
+        for name in ["decimal", "numeric", "dec", "interval"] {
+            let got = exec_state(&db, &ddl.replace("{}", name), &[]);
+            assert_eq!(
+                got, want,
+                "{ddl}: {name} answers {got:?}, bool answers {want:?}"
+            );
+        }
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
 /// boolean is the tenth preloaded type, of class bool (layout-classes.md §13.7 7d): its names are
 /// built-in names, its values stay inline and are never host values, a host function over it
 /// receives the inline value, and a host type of the bool class is not boolean. The entry itself

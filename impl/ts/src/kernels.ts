@@ -55,6 +55,7 @@ import {
   parseHost,
   rtIsBytea,
   setBoolInputHook,
+  setDecimalIntervalHooks,
   setFloatInputHook,
   setStringInputHook,
   setIntInputHook,
@@ -73,7 +74,12 @@ import type { Value } from "./value.ts";
 import { parseTimestamp } from "./timestamp.ts";
 import type { InputZone } from "./timezone.ts";
 import { parseDate } from "./date.ts";
-import { parseFactorDecimal, parseIntervalTypmod } from "./interval.ts";
+import {
+  parseFactorDecimal,
+  parseInterval,
+  parseIntervalTypmod,
+  renderInterval,
+} from "./interval.ts";
 import { jsonbIn, validateJson } from "./json.ts";
 import { compile as jsonPathCompile, render as jsonPathRender } from "./jsonpath.ts";
 export function widthBucketNumeric(
@@ -1427,6 +1433,15 @@ setFloatInputHook(parseFloatLiteral);
 
 // The preloaded string types' input check is checkTextEncoding (layout-classes.md §13.7 7g).
 setStringInputHook(checkTextEncoding);
+
+// The preloaded decimal's input is parseDecimalLiteral with the unconstrained value caps (numeric_in
+// with no typmod: 22P02, 22003), interval's input and output parseInterval and renderInterval
+// (layout-classes.md §13.7 7h).
+setDecimalIntervalHooks(
+  (s: string): Decimal => parseDecimalLiteral(s).checkCap(),
+  parseInterval,
+  renderInterval,
+);
 
 // floatTextHasNonzeroDigit reports whether a finite float literal's mantissa (the text before any
 // e/E) holds a non-zero digit — i.e. the literal names a non-zero value, so a parse to 0 is an

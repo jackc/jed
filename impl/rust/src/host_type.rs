@@ -12,7 +12,10 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::decimal::Decimal;
 use crate::error::{EngineError, Result};
+use crate::executor::Typmod;
+use crate::interval::Interval;
 use crate::layout_gen::LayoutClass;
 use crate::sqlstate::SqlState;
 use crate::types::ScalarType;
@@ -57,6 +60,27 @@ pub(crate) type StringInput = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
 
 /// A preloaded string type's text output: `textout`/`bpcharout`, the text itself.
 pub(crate) type StringOutput = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// The preloaded `decimal`'s text input (layout-classes.md §13.7 7h): `numeric_in` with no typmod,
+/// the decimal literal parse plus the unconstrained value caps. Crate-private: its values stay
+/// inline ([`Value::Decimal`]) and no host type claims the class, so it has no API type.
+pub(crate) type DecimalInput = Arc<dyn Fn(&str) -> Result<Decimal> + Send + Sync>;
+
+/// The preloaded `decimal`'s text output: `numeric_out`, the value at its display scale.
+pub(crate) type DecimalOutput = Arc<dyn Fn(&Decimal) -> String + Send + Sync>;
+
+/// The preloaded `interval`'s text input (layout-classes.md §13.7 7h): `interval_in` with no typmod.
+/// Crate-private: its values stay inline ([`Value::Interval`]) and no host type claims the class.
+pub(crate) type IntervalInput = Arc<dyn Fn(&str) -> Result<Interval> + Send + Sync>;
+
+/// The preloaded `interval`'s text output: `interval_out` (`IntervalStyle = postgres`).
+pub(crate) type IntervalOutput = Arc<dyn Fn(&Interval) -> String + Send + Sync>;
+
+/// A type's rule from a declared typmod to the stored width of a table column's slot
+/// (layout-classes.md §14 item 11; §13.7 7h item 2): 0 keeps the class's variable-width codec.
+/// Read once per column when its stored type is built ([`crate::catalog::store_col_type`]), never
+/// per value.
+pub(crate) type WidthOfTypmod = fn(Typmod) -> u8;
 
 /// A host type's custom key (spec/design/host-types.md §2.3): a total function of a value's body
 /// whose bytes order and equate the type's values. It cannot fail.
@@ -511,6 +535,17 @@ pub struct HostTypeEntry {
     /// share `bytea`'s class but not its body form, so these, not `input`/`output`, are theirs.
     pub(crate) string_input: Option<StringInput>,
     pub(crate) string_output: Option<StringOutput>,
+    /// The preloaded `decimal`'s and `interval`'s input and output (layout-classes.md §13.7 7h):
+    /// their values stay inline ([`Value::Decimal`], [`Value::Interval`]), and no host type claims
+    /// either class, so they have no API type.
+    pub(crate) decimal_input: Option<DecimalInput>,
+    pub(crate) decimal_output: Option<DecimalOutput>,
+    pub(crate) interval_input: Option<IntervalInput>,
+    pub(crate) interval_output: Option<IntervalOutput>,
+    /// The type's rule from a declared typmod to a table column's stored slot width
+    /// ([`WidthOfTypmod`]; layout-classes.md §14 item 11, §13.7 7h item 2). Only the preloaded
+    /// `decimal` has one; `None` for every other type.
+    pub(crate) width_of_typmod: Option<WidthOfTypmod>,
     pub(crate) gist: Option<Arc<HostGistEntry>>,
     /// A registered custom-key type's key (host-types.md §2.3); `None` for every other type and for
     /// a placeholder, which never compares (its kind is in `layout`).
@@ -554,6 +589,11 @@ impl HostTypeEntry {
             float_output: None,
             string_input: None,
             string_output: None,
+            decimal_input: None,
+            decimal_output: None,
+            interval_input: None,
+            interval_output: None,
+            width_of_typmod: None,
             gist: None,
             key: None,
             unavailable: Some(reason.into()),
@@ -589,8 +629,8 @@ impl HostTypeEntry {
     }
 
     /// The scalar a preloaded type's catalog family names (uuid: `ScalarType::Uuid`, bytea:
-    /// `ScalarType::Bytea`, the integers, the temporal types, `boolean`, the floats and the string
-    /// types their own),
+    /// `ScalarType::Bytea`, the integers, the temporal types, `boolean`, the floats, the string
+    /// types, `decimal` and `interval` their own),
     /// the context a sibling literal adapts to as to a built-in type (host-types.md §2.2); `None`
     /// for a host-registered type.
     pub(crate) fn family_scalar(&self) -> Option<ScalarType> {
@@ -602,12 +642,12 @@ impl HostTypeEntry {
     }
 
     /// The scalar of a preloaded type whose values keep their built-in inline form and whose catalog
-    /// type is that scalar (the integers, the temporal types, `boolean`, the floats and the string
-    /// types, layout-classes.md §13.7 7b, 7c, 7d, 7f, 7g):
+    /// type is that scalar (the integers, the temporal types, `boolean`, the floats, the string
+    /// types, `decimal` and `interval`, layout-classes.md §13.7 7b, 7c, 7d, 7f, 7g, 7h):
     /// its values are never host values and it never runs on the host path. It is the type's own
     /// scalar, never its class's carrier (`date` is not `i32`; `time`, `timestamp` and
     /// `timestamptz` are not `i64`; `f32` is not `f64`; `text` and `bpchar` are not `bytea`, nor
-    /// each other). `None` for every other entry, `uuid` and `bytea` included (their catalog type is
+    /// each other; `decimal` is not `interval`, nor an integer). `None` for every other entry, `uuid` and `bytea` included (their catalog type is
     /// the host path, their inline value forms notwithstanding): of class `varbytes`, only `bytea`
     /// is held as a body.
     pub(crate) fn inline_scalar(&self) -> Option<ScalarType> {
@@ -628,6 +668,8 @@ impl HostTypeEntry {
             F64_TYPE_CODE => Some(ScalarType::Float64),
             TEXT_TYPE_CODE => Some(ScalarType::Text),
             BPCHAR_TYPE_CODE => Some(ScalarType::Bpchar),
+            DECIMAL_TYPE_CODE => Some(ScalarType::Decimal),
+            INTERVAL_TYPE_CODE => Some(ScalarType::Interval),
             _ => None,
         }
     }
@@ -754,6 +796,11 @@ impl HostTypeEntry {
             float_output: self.float_output.clone(),
             string_input: self.string_input.clone(),
             string_output: self.string_output.clone(),
+            decimal_input: self.decimal_input.clone(),
+            decimal_output: self.decimal_output.clone(),
+            interval_input: self.interval_input.clone(),
+            interval_output: self.interval_output.clone(),
+            width_of_typmod: self.width_of_typmod,
             gist: self.gist.clone(),
             key: self.key.clone(),
             unavailable: self.unavailable.clone(),
@@ -926,6 +973,11 @@ pub(crate) fn uuid_entry() -> &'static HostEntry {
             float_output: None,
             string_input: None,
             string_output: None,
+            decimal_input: None,
+            decimal_output: None,
+            interval_input: None,
+            interval_output: None,
+            width_of_typmod: None,
             gist: None,
             key: None,
             unavailable: None,
@@ -979,6 +1031,11 @@ pub(crate) fn bytea_entry() -> &'static HostEntry {
             float_output: None,
             string_input: None,
             string_output: None,
+            decimal_input: None,
+            decimal_output: None,
+            interval_input: None,
+            interval_output: None,
+            width_of_typmod: None,
             gist: None,
             key: None,
             unavailable: None,
@@ -1144,6 +1201,11 @@ pub(crate) fn bool_entry() -> &'static HostEntry {
             float_output: None,
             string_input: None,
             string_output: None,
+            decimal_input: None,
+            decimal_output: None,
+            interval_input: None,
+            interval_output: None,
+            width_of_typmod: None,
             gist: None,
             key: None,
             unavailable: None,
@@ -1223,6 +1285,11 @@ fn preloaded_float_entry(
         float_output: Some(output),
         string_input: None,
         string_output: None,
+        decimal_input: None,
+        decimal_output: None,
+        interval_input: None,
+        interval_output: None,
+        width_of_typmod: None,
         gist: None,
         key: None,
         unavailable: None,
@@ -1282,6 +1349,11 @@ fn preloaded_string_entry(s: ScalarType, type_code: u8) -> HostEntry {
             crate::executor::decode_utf8_text(text.as_bytes())
         })),
         string_output: Some(Arc::new(|v: &str| v.to_string())),
+        decimal_input: None,
+        decimal_output: None,
+        interval_input: None,
+        interval_output: None,
+        width_of_typmod: None,
         gist: None,
         key: None,
         unavailable: None,
@@ -1291,6 +1363,99 @@ fn preloaded_string_entry(s: ScalarType, type_code: u8) -> HostEntry {
         typmod: None,
         spill_id: OnceLock::new(),
     }))
+}
+
+/// The stable type codes of `decimal` and `interval` (format.md), the codes their preloaded entries
+/// persist by (layout-classes.md §13.7 7h): never a code-25 descriptor.
+pub(crate) const DECIMAL_TYPE_CODE: u8 = 6;
+pub(crate) const INTERVAL_TYPE_CODE: u8 = 11;
+
+/// The preloaded `decimal` and `interval` (layout-classes.md §13.7 7h, host-types.md §2.2): classes
+/// `decimal` and `interval` from their scalars.toml rows (`decimal` category `N`, not preferred,
+/// aliases `numeric` and `dec`; `interval` category `T`, preferred), entered fifteenth and sixteenth
+/// after `bpchar`. `decimal`'s input is `numeric_in` ([`crate::executor::parse_decimal_literal`]
+/// with the value caps of an unconstrained `numeric`, [`Decimal::check_cap`]: decimal.md §6's
+/// spellings and `22P02` texts, `22003` over the caps) and its output `numeric_out` (the value at
+/// its display scale); `interval`'s are `interval_in` ([`crate::interval::parse_interval`]:
+/// interval.md §3's PostgreSQL subset with its `22007` and `22008` texts) and `interval_out`
+/// ([`crate::interval::render_interval`], `IntervalStyle = postgres`). The type-level input takes
+/// no typmod: a `numeric(p,s)` or an interval qualifier or precision stays the typmod's, intrinsic
+/// (7h item 3). `decimal`'s entry carries its rule from typmod to stored width (7h item 2,
+/// [`decimal_width_of_typmod`]). Their values stay inline ([`Value::Decimal`], [`Value::Interval`])
+/// and their catalog type stays `Type::Scalar` of their own scalar: the entries are type-level only,
+/// and the arithmetic, casts, promotion, aggregates, functions and renderings stay intrinsic. No
+/// host type may claim either class.
+pub(crate) fn decimal_entry() -> &'static HostEntry {
+    static DECIMAL: OnceLock<HostEntry> = OnceLock::new();
+    DECIMAL.get_or_init(|| {
+        let mut e = preloaded_scalar_entry(ScalarType::Decimal, DECIMAL_TYPE_CODE);
+        e.decimal_input = Some(Arc::new(|text: &str| {
+            crate::executor::parse_decimal_literal(text)?.check_cap()
+        }));
+        e.decimal_output = Some(Arc::new(Decimal::render));
+        e.width_of_typmod = Some(decimal_width_of_typmod);
+        HostEntry(Arc::new(e))
+    })
+}
+
+/// The preloaded `interval` ([`decimal_entry`]).
+pub(crate) fn interval_entry() -> &'static HostEntry {
+    static INTERVAL: OnceLock<HostEntry> = OnceLock::new();
+    INTERVAL.get_or_init(|| {
+        let mut e = preloaded_scalar_entry(ScalarType::Interval, INTERVAL_TYPE_CODE);
+        e.interval_input = Some(Arc::new(crate::interval::parse_interval));
+        e.interval_output = Some(Arc::new(crate::interval::render_interval));
+        HostEntry(Arc::new(e))
+    })
+}
+
+/// `decimal`'s rule from typmod to stored width (layout-classes.md §13.7 7h item 2; decimal.md
+/// §6a): a `numeric(p,s)` table column takes a 2-byte slot for `p ≤ 4`, 4 for `p ≤ 9`, 8 for
+/// `p ≤ 18` and 16 for `p ≤ 38` (format.md "Fixed-width column slot"; v61 for 16); a wider
+/// precision or an unconstrained `numeric` keeps the variable-width codec (0). The class is
+/// `decimal` at every width (§14 item 10).
+fn decimal_width_of_typmod(tm: Typmod) -> u8 {
+    match tm.decimal.map(|d| d.precision) {
+        Some(1..=4) => 2,
+        Some(5..=9) => 4,
+        Some(10..=18) => 8,
+        Some(19..=38) => 16,
+        _ => 0,
+    }
+}
+
+/// A preloaded entry with no I/O yet (`decimal`, `interval`: layout-classes.md §13.7 7h): its class,
+/// category and preferred flag from its scalar's layout row.
+fn preloaded_scalar_entry(s: ScalarType, type_code: u8) -> HostTypeEntry {
+    HostTypeEntry {
+        name: s.canonical_name().to_string(),
+        component_id: "jed".to_string(),
+        version: 0,
+        layout: HostLayout::of_class(s.layout().class, 0),
+        input: None,
+        output: None,
+        int_input: None,
+        int_output: None,
+        bool_input: None,
+        bool_output: None,
+        float_input: None,
+        float_output: None,
+        string_input: None,
+        string_output: None,
+        decimal_input: None,
+        decimal_output: None,
+        interval_input: None,
+        interval_output: None,
+        width_of_typmod: None,
+        gist: None,
+        key: None,
+        unavailable: None,
+        type_code,
+        category: s.layout().category,
+        preferred: s.layout().preferred,
+        typmod: None,
+        spill_id: OnceLock::new(),
+    }
 }
 
 /// A preloaded entry of an integer class whose values stay inline (an integer, a temporal type:
@@ -1322,6 +1487,11 @@ fn preloaded_inline_entry(
         float_output: None,
         string_input: None,
         string_output: None,
+        decimal_input: None,
+        decimal_output: None,
+        interval_input: None,
+        interval_output: None,
+        width_of_typmod: None,
         gist: None,
         key: None,
         unavailable: None,
@@ -1334,10 +1504,11 @@ fn preloaded_inline_entry(
 }
 
 /// The preloaded type the catalog family of scalar `s` names (`uuid`, `bytea`, `i16`, `i32`,
-/// `i64`, `date`, `time`, `timestamp`, `timestamptz`, `boolean`, `f32`, `f64`, `text`, `bpchar` —
-/// host-types.md §2.2), or `None`. A body-held one (`uuid`, `bytea`) is the catalog type itself
-/// ([`crate::types::Type::of_scalar`]); an integer's, a temporal type's, `boolean`'s, a float's or
-/// a string type's catalog type is its own scalar, bound to this entry.
+/// `i64`, `date`, `time`, `timestamp`, `timestamptz`, `boolean`, `f32`, `f64`, `text`, `bpchar`,
+/// `decimal`, `interval` — host-types.md §2.2), or `None`. A body-held one (`uuid`, `bytea`) is
+/// the catalog type itself ([`crate::types::Type::of_scalar`]); an integer's, a temporal type's,
+/// `boolean`'s, a float's, a string type's, `decimal`'s or `interval`'s catalog type is its own
+/// scalar, bound to this entry.
 pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
     match s {
         ScalarType::Uuid => Some(uuid_entry()),
@@ -1354,14 +1525,17 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
         ScalarType::Float64 => Some(f64_entry()),
         ScalarType::Text => Some(text_entry()),
         ScalarType::Bpchar => Some(bpchar_entry()),
+        ScalarType::Decimal => Some(decimal_entry()),
+        ScalarType::Interval => Some(interval_entry()),
         _ => None,
     }
 }
 
 /// The body-held preloaded type named `name` (the canonical name; neither `uuid` nor `bytea` has an
-/// alias), if any. The integers, the temporal types, `boolean`, the floats and the string types are
-/// named through [`ScalarType::from_name`] (their aliases included; `char`/`character` through the
-/// type grammar's `bpchar`) and answer there as the built-in scalar each is bound to.
+/// alias), if any. The integers, the temporal types, `boolean`, the floats, the string types,
+/// `decimal` and `interval` are named through [`ScalarType::from_name`] (their aliases included;
+/// `char`/`character` through the type grammar's `bpchar`) and answer there as the built-in scalar
+/// each is bound to.
 pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
     match name {
         "uuid" => Some(uuid_entry()),
@@ -1552,7 +1726,7 @@ impl Eq for SigType {}
 impl SigType {
     /// The signature type of a type entry. A preloaded type is the built-in scalar its catalog
     /// family names (`uuid`, `bytea`, the integers, the temporal types, `boolean`, the floats, the
-    /// string types), as a host function declares it by name (host-types.md §2.2), so a persisted
+    /// string types, `decimal`, `interval`), as a host function declares it by name (host-types.md §2.2), so a persisted
     /// signature writes the same bytes.
     pub(crate) fn of_entry(e: &HostTypeEntry) -> SigType {
         if let Some(s) = e.family_scalar() {
@@ -1913,6 +2087,11 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         float_output: None,
         string_input: None,
         string_output: None,
+        decimal_input: None,
+        decimal_output: None,
+        interval_input: None,
+        interval_output: None,
+        width_of_typmod: None,
         gist: None,
         key: None,
         unavailable: Some("a value built by name".to_string()),
@@ -2092,6 +2271,16 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
         } else {
             Value::Text(s)
         });
+    }
+    if let Some(input) = &e.decimal_input {
+        // The preloaded decimal: numeric_in straight to the inline value, never a host value
+        // (layout-classes.md §13.7 7h); no host type claims the class. A typmod is not the
+        // type-level input's.
+        return Ok(Value::Decimal(input(text)?));
+    }
+    if let Some(input) = &e.interval_input {
+        // Likewise the preloaded interval's (7h).
+        return Ok(Value::Interval(input(text)?));
     }
     if let Some(s) = e.inline_scalar() {
         // An inline preloaded type (an integer, a temporal type): its input straight to its own
@@ -2433,6 +2622,11 @@ impl HostTypeRegistry {
             float_output: None,
             string_input: None,
             string_output: None,
+            decimal_input: None,
+            decimal_output: None,
+            interval_input: None,
+            interval_output: None,
+            width_of_typmod: None,
             gist: None,
             key: t.key,
             unavailable: None,
@@ -3067,5 +3261,199 @@ mod tests {
         assert_eq!(text_entry().class(), bytea_entry().class());
         assert_eq!(preloaded_named("bytea").map(|e| e.type_code), Some(7));
         assert!(Type::of_scalar(ScalarType::Bytea).is_host());
+    }
+
+    /// decimal and interval are the preloaded types of classes decimal and interval
+    /// (layout-classes.md §13.7 7h): their entries are type-level only, their catalog type is their
+    /// own scalar bound to the entry (decimal is never interval, nor an integer or a float), their
+    /// input is numeric_in / interval_in with no typmod and their output numeric_out /
+    /// interval_out, their values stay inline, and decimal's entry carries its rule from typmod to
+    /// stored width (7h item 2). The SQL and host-API side is tests/host_types.rs
+    /// `decimal_interval_are_preloaded_types`. Mirrors impl/go TestDecimalIntervalArePreloadedTypes.
+    #[test]
+    fn decimal_interval_are_preloaded_entries() {
+        let registry = HostTypeRegistry::default();
+        for (e, s, code, class, category, preferred, aliases) in [
+            (
+                decimal_entry(),
+                ScalarType::Decimal,
+                6,
+                LayoutClass::Decimal,
+                b'N',
+                false,
+                &["numeric", "dec"][..],
+            ),
+            (
+                interval_entry(),
+                ScalarType::Interval,
+                11,
+                LayoutClass::Interval,
+                b'T',
+                true,
+                &[][..],
+            ),
+        ] {
+            let name = s.canonical_name();
+            assert!(e.preloaded() && e.unavailable.is_none(), "{name}");
+            assert_eq!(e.name, name);
+            assert_eq!(e.inline_scalar(), Some(s), "{name}");
+            assert_eq!(e.family_scalar(), Some(s), "{name}");
+            assert_eq!(e.type_code, code, "{name}");
+            assert_eq!(
+                e.type_code,
+                crate::format::type_code_for_scalar(s),
+                "{name}"
+            );
+            // The entry's class is its own, and a host may not claim it (7h item 5).
+            assert_eq!(e.class(), class, "{name}");
+            assert!(s.is_class(class), "{name}");
+            assert!(!crate::layout::class_info(class).host, "{name}");
+            assert_eq!(crate::layout::host_class_of_code(e.layout.code), None);
+            assert!(!e.is_int() && !e.is_bool() && !e.is_uuid() && !e.is_bytea());
+            assert!(
+                e.input.is_none() && e.output.is_none(),
+                "{name} has no body I/O"
+            );
+            assert!(preloaded_named(name).is_none(), "{name} is not body-held");
+            assert!(
+                Arc::ptr_eq(&preloaded_of_scalar(s).unwrap().0, &e.0),
+                "{name}"
+            );
+            assert_eq!((e.category, e.preferred), (category, preferred), "{name}");
+            // The catalog type is the scalar, never the host path; the signature type is the
+            // scalar; neither is an integer or a float.
+            assert_eq!(Type::of_entry(e), Type::Scalar(s), "{name}");
+            assert_eq!(Type::of_scalar(s), Type::Scalar(s), "{name}");
+            let t = Type::of_scalar(s);
+            assert!(
+                !t.is_host() && !t.has_host() && !t.is_integer() && !t.is_float(),
+                "{name}"
+            );
+            assert_eq!(t.is_decimal(), s == ScalarType::Decimal, "{name}");
+            assert_eq!(t.is_interval(), s == ScalarType::Interval, "{name}");
+            assert!(!Type::Array(Box::new(t.clone())).has_host(), "{name}");
+            assert_eq!(SigType::of_entry(e), SigType::Scalar(s), "{name}");
+            for n in std::iter::once(name).chain(aliases.iter().copied()) {
+                assert_eq!(ScalarType::from_name(n), Some(s), "{n}");
+                assert_eq!(registry.sig_type(n).unwrap(), SigType::Scalar(s), "{n}");
+                assert!(builtin_type_name(n), "{n}");
+                assert!(registry.named(n).is_none(), "{n} is not on the host path");
+            }
+        }
+        // decimal's input is numeric_in (decimal.md §6, 22P02 and the value caps' 22003), its
+        // output the value at its display scale; the value is the inline decimal.
+        let out = decimal_entry().decimal_output.as_ref().unwrap();
+        for (text, want) in [
+            (" 1.50 ", "1.50"),
+            ("-0.000", "0.000"),
+            ("1_000.5", "1000.5"),
+            ("1.5e3", "1500"),
+            ("0x10", "16"),
+            (".5", "0.5"),
+        ] {
+            let v = parse_host(decimal_entry(), text).unwrap();
+            match &v {
+                Value::Decimal(d) => assert_eq!(out(d), want, "decimal input {text:?}"),
+                v => panic!("decimal input {text:?}: {v:?}"),
+            }
+            assert_eq!(v.render(), want, "decimal input {text:?}");
+            assert_eq!(v.host_type_name(), None, "decimal input {text:?}");
+        }
+        let err = parse_host(decimal_entry(), "x").unwrap_err();
+        assert_eq!(err.code(), "22P02");
+        assert_eq!(err.message, "invalid input syntax for type numeric: \"x\"");
+        for text in ["NaN", "Infinity"] {
+            let err = parse_host(decimal_entry(), text).unwrap_err();
+            assert_eq!(err.code(), "22P02", "decimal input {text}");
+        }
+        let err = parse_host(decimal_entry(), "1e131072").unwrap_err();
+        assert_eq!(err.code(), "22003");
+        // interval's input is interval_in (interval.md §3, 22007 and 22008), its output
+        // IntervalStyle postgres; the value is the inline interval. The type-level input takes no
+        // qualifier.
+        let out = interval_entry().interval_output.as_ref().unwrap();
+        for (text, want) in [
+            ("1 day 2 hours", "1 day 02:00:00"),
+            ("P1Y2M", "1 year 2 mons"),
+            (" 90 ", "00:01:30"),
+            ("@ 3 days ago", "-3 days"),
+            ("0", "00:00:00"),
+        ] {
+            let v = parse_host(interval_entry(), text).unwrap();
+            match &v {
+                Value::Interval(iv) => assert_eq!(out(iv), want, "interval input {text:?}"),
+                v => panic!("interval input {text:?}: {v:?}"),
+            }
+            assert_eq!(v.render(), want, "interval input {text:?}");
+            assert_eq!(v.host_type_name(), None, "interval input {text:?}");
+        }
+        let err = parse_host(interval_entry(), "x").unwrap_err();
+        assert_eq!(err.code(), "22007");
+        assert_eq!(err.message, "invalid input syntax for type interval: \"x\"");
+        let err = parse_host(interval_entry(), "2000000000 days 2000000000 days").unwrap_err();
+        assert_eq!(err.code(), "22008");
+        // decimal's typmod-to-width rule: 2/4/8/16 bytes by precision, else the variable-width
+        // codec; no other entry has one.
+        let rule = decimal_entry().width_of_typmod.unwrap();
+        let at = |precision: u16| {
+            rule(Typmod {
+                decimal: Some(crate::types::DecimalTypmod {
+                    precision,
+                    scale: 2,
+                }),
+                ..Typmod::NONE
+            })
+        };
+        for (p, want) in [
+            (1, 2),
+            (4, 2),
+            (5, 4),
+            (9, 4),
+            (10, 8),
+            (18, 8),
+            (19, 16),
+            (38, 16),
+            (39, 0),
+            (1000, 0),
+        ] {
+            assert_eq!(at(p), want, "decimal width at p = {p}");
+        }
+        assert_eq!(rule(Typmod::NONE), 0, "unconstrained decimal width");
+        for e in [
+            interval_entry(),
+            text_entry(),
+            i64_entry(),
+            f64_entry(),
+            uuid_entry(),
+            bytea_entry(),
+        ] {
+            assert!(
+                e.width_of_typmod.is_none(),
+                "{} carries a width rule",
+                e.name
+            );
+        }
+        // decimal is never interval, nor either an integer or a float.
+        assert!(!Arc::ptr_eq(&decimal_entry().0, &interval_entry().0));
+        assert_ne!(decimal_entry().class(), i64_entry().class());
+        assert_ne!(interval_entry().class(), i64_entry().class());
+        assert_ne!(
+            registry.sig_type("decimal").unwrap(),
+            registry.sig_type("interval").unwrap()
+        );
+        for other in [
+            ScalarType::Int16,
+            ScalarType::Int32,
+            ScalarType::Int64,
+            ScalarType::Float64,
+            ScalarType::Interval,
+        ] {
+            assert_ne!(Type::of_scalar(ScalarType::Decimal), Type::of_scalar(other));
+            assert_ne!(
+                registry.sig_type("numeric").unwrap(),
+                registry.sig_type(other.canonical_name()).unwrap(),
+                "{other:?}"
+            );
+        }
     }
 }

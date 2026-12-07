@@ -821,35 +821,29 @@ pub enum ColType {
 /// The database's enum types by exact name (spec/design/enum.md).
 pub type EnumMap = HashMap<String, Arc<EnumType>>;
 
-/// The slot width of a `numeric(p,s)` column's fixed-width stored form, or `None` when the column
-/// keeps the variable-width codec (`p ≥ 39`): 2 bytes for `p ≤ 4`, 4 for `p ≤ 9`, 8 for `p ≤ 18`,
-/// 16 for `p ≤ 38` (spec/fileformat/format.md "Fixed-width column slot"; v61 for 16).
-pub fn fixed_decimal_width(precision: u16) -> Option<u8> {
-    match precision {
-        1..=4 => Some(2),
-        5..=9 => Some(4),
-        10..=18 => Some(8),
-        19..=38 => Some(16),
-        _ => None,
-    }
-}
-
 /// The resolved **stored** type of a table column: [`resolve_col_type`] of its declared type,
-/// except that a `numeric(p,s)` column with `p ≤ 38` is [`ColType::FixedDecimal`]. This is the type
-/// a table's store and leaf codec hold; a type resolved for a cast, an element, or a field goes
-/// through [`resolve_col_type`], which never yields the fixed form.
+/// except that a `numeric(p,s)` column whose typmod gives it a stored width is
+/// [`ColType::FixedDecimal`]. The width is the decimal entry's rule from typmod to width
+/// (`HostTypeEntry::width_of_typmod`, layout-classes.md §13.7 7h item 2), read here once per
+/// column, never per value. This is the type a table's store and leaf codec hold; a type resolved
+/// for a cast, an element, or a field goes through [`resolve_col_type`], which never yields the
+/// fixed form.
 pub fn store_col_type(
     col: &Column,
     types: &HashMap<String, CompositeType>,
     enums: &EnumMap,
 ) -> ColType {
-    if let (Type::Scalar(ScalarType::Decimal), Some(tm)) = (&col.ty, col.decimal)
-        && let Some(width) = fixed_decimal_width(tm.precision)
+    if let (Type::Scalar(s @ ScalarType::Decimal), Some(tm)) = (&col.ty, col.decimal)
+        && let Some(rule) =
+            crate::host_type::preloaded_of_scalar(*s).and_then(|e| e.width_of_typmod)
     {
-        return ColType::FixedDecimal {
-            width,
-            scale: tm.scale,
-        };
+        let width = rule(crate::executor::Typmod::of_column(col));
+        if width != 0 {
+            return ColType::FixedDecimal {
+                width,
+                scale: tm.scale,
+            };
+        }
     }
     resolve_col_type(&col.ty, types, enums)
 }

@@ -12,10 +12,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { type ColType, fixedDecimalWidth } from "../src/catalog.ts";
+import type { ColType } from "../src/catalog.ts";
 import { Decimal, workLinear } from "../src/decimal.ts";
 import { decodeIntAt, encodeInt } from "../src/encoding.ts";
 import { encodeValue, readInlineBody } from "../src/format.ts";
+import { DECIMAL_HOST } from "../src/host_type.ts";
 import { createDatabase, createMemoryDatabase, openDatabase } from "../src/tooling.ts";
 import { decimalValue, render, type Value } from "../src/value.ts";
 
@@ -285,10 +286,18 @@ test("a fixed-width decimal slot widens a lower-scale value exactly and refuses 
 
 test("a numeric(p,s) column stores fixed-width slots and reads the values back", () => {
   // p <= 4, <= 9, <= 18, <= 38 take 2-, 4-, 8- and 16-byte slots (16 since format v61); p = 39 and an
-  // unconstrained column keep the variable-width codec.
+  // unconstrained column keep the variable-width codec (0), by the decimal entry's rule from typmod to
+  // width (layout-classes.md §13.7 7h item 2).
   assert.deepEqual(
-    [1, 4, 5, 9, 10, 18, 19, 38, 39].map((p) => fixedDecimalWidth(p)),
-    [2, 2, 4, 4, 8, 8, 16, 16, null],
+    [1, 4, 5, 9, 10, 18, 19, 38, 39].map((p) =>
+      DECIMAL_HOST.widthOfTypmod!({
+        decimal: { precision: p, scale: 2 },
+        varcharLen: null,
+        temporal: null,
+        host: null,
+      }),
+    ),
+    [2, 2, 4, 4, 8, 8, 16, 16, 0],
   );
   // Through a file, reopened, so the rows come off packed leaves. The third value of each row is
   // stored three ways: an 8-byte slot, numeric(19,2) (a 16-byte slot), and unconstrained.
