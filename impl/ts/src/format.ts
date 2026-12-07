@@ -1717,17 +1717,28 @@ function forEligible(ty: ColType): boolean {
 }
 
 // arrElemWidth is the element width of a column a leaf may write as packed integer arrays (format.md
-// "Leaf node", kind 4) — i16[] / i32[] / i64[] — or 0.
+// "Leaf node", kind 4) — an array of an integer layout class (i16[] / i32[] / i64[], date[], time[],
+// timestamp[], timestamptz[]) — or 0.
 function arrElemWidth(ty: ColType): number {
   if (ty.kind !== "array" || ty.elem.kind !== "scalar" || ty.elem.fixedDec !== undefined) return 0;
   return packedArrayElemWidth(ty.elem.scalar);
 }
 
 // packedArrayElemWidth is the element width of an array the packed element region (kind 4) serves, 0
-// for none: an integer class's body width (layout-classes.md §3), for the integer TYPES only — the
-// temporal types of those classes are §3's "Packed element region" widening row, a pin change.
+// for none: an integer class's body width (layout-classes.md §3) — the integers, date, time and the
+// two timestamps, whose bodies are all the int-be-signflip codec.
 function packedArrayElemWidth(s: ScalarType): number {
-  return isInteger(s) ? classBodyWidth(s) : 0;
+  return classInteger(s) ? classBodyWidth(s) : 0;
+}
+
+// intClassValue is the value of an integer-class scalar s whose body decodes to n: the value kind is
+// the type's, the payload the integer itself (a time outside 0..=24:00:00 is corrupt, time.md §5).
+function intClassValue(s: ScalarType, n: bigint): Value {
+  if (isDate(s)) return dateValue(n);
+  if (isTime(s)) return checkedTimeValue(n);
+  if (isTimestamp(s)) return timestampValue(n);
+  if (isTimestamptz(s)) return timestamptzValue(n);
+  return intValue(n);
 }
 
 // forSlotValue is a base-plus-offsets column's present value as the signed integer its slot holds.
@@ -9621,11 +9632,17 @@ function paxArrValue(payload: Uint8Array, r: ArrRegion, i: number, ty: ColType):
       bit += r.bits;
     }
   }
-  // An integer-class host element type wraps each integer as its host value (host-types.md §8).
-  const host = ty.kind === "array" && ty.elem.kind === "scalar" ? ty.elem.host : undefined;
+  // An integer-class host element type wraps each integer as its host value (host-types.md §8); a
+  // temporal element type (date, time, the two timestamps — integer layout classes) builds a value of
+  // its own kind from the integer its body is.
+  const elem = ty.kind === "array" && ty.elem.kind === "scalar" ? ty.elem : undefined;
+  const host = elem?.host;
   if (host !== undefined) {
     for (let e = 0; e < cnt; e++)
       elements[e] = hostIntValueOf(host, (elements[e] as { int: bigint }).int);
+  } else if (elem !== undefined && !isInteger(elem.scalar)) {
+    for (let e = 0; e < cnt; e++)
+      elements[e] = intClassValue(elem.scalar, (elements[e] as { int: bigint }).int);
   }
   return { kind: "array", dims: [cnt], lbounds: [1], elements };
 }

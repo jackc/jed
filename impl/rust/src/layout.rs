@@ -82,11 +82,6 @@ const fn layout_width(w: i32, param: u8) -> u8 {
 enum Which {
     Body,
     Key,
-    /// The key width less the INTERVAL class: the width the table-key peel, the foreign-key reverse
-    /// tail, the adjacency merge of key intervals, the estimator's key width and the streaming
-    /// top-k take ([`ScalarType::width_bytes`]). layout-classes.md §3 lists admitting interval
-    /// there as a pin change.
-    Peel,
 }
 
 /// One width per scalar, by discriminant, resolved once at compile time.
@@ -99,13 +94,6 @@ const fn widths(which: Which) -> [u8; N] {
         out[i] = match which {
             Which::Body => layout_width(class.body_width, row.param),
             Which::Key => layout_width(class.key_width, row.param),
-            Which::Peel => {
-                if matches!(row.class, LayoutClass::Interval) {
-                    0
-                } else {
-                    layout_width(class.key_width, row.param)
-                }
-            }
         };
         i += 1;
     }
@@ -117,7 +105,6 @@ const fn widths(which: Which) -> [u8; N] {
 const ROW_OF: [usize; N] = row_index();
 static BODY_WIDTH: [u8; N] = widths(Which::Body);
 static KEY_WIDTH: [u8; N] = widths(Which::Key);
-static PEEL_WIDTH: [u8; N] = widths(Which::Peel);
 
 impl ScalarType {
     /// This scalar's layout row (spec/types/scalars.toml).
@@ -141,20 +128,14 @@ impl ScalarType {
         KEY_WIDTH[self as usize] as usize
     }
 
-    /// The class key width less the interval class (see [`Which::Peel`]), 0 for none.
-    pub(crate) fn peel_width(self) -> usize {
-        PEEL_WIDTH[self as usize] as usize
-    }
-
     /// A class whose key bytes ARE the stored body at a constant width (bool, int*, bytes(n)): a
-    /// key column is derivable from the key (the elided primary-key column), and the scalar `=`
-    /// GiST opclass compares it bytewise (gist.md §6).
+    /// key column is derivable from the key (the elided primary-key column).
     pub(crate) fn key_is_body_fixed(self) -> bool {
         self.class_info().key_is_body && self.class_key_width() > 0
     }
 
-    /// An integer class (int16/int32/int64): the base-plus-offset regions read the body as an
-    /// integer.
+    /// An integer class (int16/int32/int64 — the integers, date, time and the two timestamps):
+    /// the base-plus-offset regions read the body as an integer.
     pub(crate) fn class_integer(self) -> bool {
         self.class_info().integer
     }

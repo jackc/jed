@@ -182,7 +182,7 @@ enum ElemCodec {
     Text,
     /// `u16` length + bytes.
     Bytea,
-    /// A fixed-width big-endian integer body.
+    /// A fixed-width int-be-signflip body (an integer layout class).
     Fixed(usize),
 }
 
@@ -536,9 +536,9 @@ fn compile_atom<'a>(
                     };
                     (codec, *s)
                 }
-                // The integer TYPES of an integer class; the temporal ones are §3's
-                // array-containment widening row, a pin change of its own.
-                ColType::Scalar(s) if s.is_integer() => {
+                // An integer class (the integers, date, time, the two timestamps): equal
+                // int-be-signflip bodies ⇔ equal elements (layout-classes.md §3).
+                ColType::Scalar(s) if s.class_integer() => {
                     (ElemCodec::Fixed(s.class_body_width()), *s)
                 }
                 // An integer-class host element is stored as the integer of its class
@@ -563,7 +563,16 @@ fn compile_atom<'a>(
                     }
                     (ElemCodec::Text, Value::Text(t)) => t.len() <= u16::MAX as usize,
                     (ElemCodec::Bytea, Value::Bytea(b)) => b.len() <= u16::MAX as usize,
-                    (ElemCodec::Fixed(_), Value::Int(n)) => scalar.in_range(*n),
+                    (ElemCodec::Fixed(_), Value::Int(n)) if scalar.is_integer() => {
+                        scalar.in_range(*n)
+                    }
+                    // A temporal element of the column's own type: every value of it has a body.
+                    (ElemCodec::Fixed(_), Value::Date(_)) => scalar == ScalarType::Date,
+                    (ElemCodec::Fixed(_), Value::Time(_)) => scalar == ScalarType::Time,
+                    (ElemCodec::Fixed(_), Value::Timestamp(_)) => scalar == ScalarType::Timestamp,
+                    (ElemCodec::Fixed(_), Value::Timestamptz(_)) => {
+                        scalar == ScalarType::Timestamptz
+                    }
                     // An integer-class host element: its lane value, encoded as its class's integer.
                     (ElemCodec::Fixed(_), Value::Host(h))
                         if matches!(&**elem_ty, ColType::Host(_)) =>

@@ -43,7 +43,7 @@ import {
   spanScanUnits,
   stringPayload,
 } from "./format.ts";
-import { isInteger } from "./types.ts";
+import { classInteger } from "./layout.ts";
 
 // The reusable span scratch for laneScanUnits (single-threaded).
 const LANE_SPAN: Span = { buf: new Uint8Array(0), start: 0, end: 0 };
@@ -665,17 +665,16 @@ export class TableStore {
     return anySpillableMasked(this.colTypes, mask);
   }
 
-  // columnIsInteger reports whether column `ord` is a bare scalar-INTEGER column (i16/i32/i64) — the
-  // vectorized aggregate GROUP-BY-key gate (packed-leaf.md §11): a non-NULL integer's int64 bucket key
+  // columnIsIntClass reports whether column `ord` is a bare scalar column of an integer layout class
+  // (the integers, date, time and the two timestamps — layout-classes.md §3) — the vectorized
+  // aggregate GROUP-BY-key gate (packed-leaf.md §11): a non-NULL key's int64 bucket key (laneIntKey)
   // is a bijection of the value-canonical group key, so an int64 map yields the same buckets as the
-  // scalar distinctRowKey map. A composite/array/range or non-integer scalar column returns false.
-  // The integer TYPES only, not every integer class: admitting date, time and the timestamps is
-  // layout-classes.md §3's "Integer GROUP BY lane" row, a change of its own.
-  columnIsInteger(ord: number): boolean {
+  // scalar distinctRowKey map. A composite/array/range or other scalar column returns false.
+  columnIsIntClass(ord: number): boolean {
     const ct = this.colTypes[ord];
     // A host column of an integer class carries its class's integer scalar and takes this lane, its
     // keys re-wrapped as values of the type (host-types.md §3).
-    return ct !== undefined && ct.kind === "scalar" && isInteger(ct.scalar);
+    return ct !== undefined && ct.kind === "scalar" && classInteger(ct.scalar);
   }
 
   // getWithUnits is the fused single-descent point lookup: the row at key (if any) PLUS the

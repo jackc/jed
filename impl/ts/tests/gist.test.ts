@@ -40,11 +40,11 @@ test("gist create and query (overlap / contains / maintenance)", () => {
 
 test("gist divergences (42704 / 0A000)", () => {
   const db = dbWith([
-    "CREATE TABLE t (id i32 PRIMARY KEY, r i32range, s i32range, f f64, txt text)",
+    "CREATE TABLE t (id i32 PRIMARY KEY, r i32range, s i32range, j json, txt text)",
   ]);
-  // A GiST index on a non-keyable, non-range type (float) → 42704 (no GiST opclass at all, §6).
+  // A GiST index on a type with no equality (json) → 42704 (no GiST opclass at all, §6).
   assert.equal(
-    errCode(() => db.execute("CREATE INDEX ON t USING gist (f)")),
+    errCode(() => db.execute("CREATE INDEX ON t USING gist (j)")),
     "42704",
   );
   // A keyable-but-deferred scalar (text) → 0A000 (on the roadmap, the GIN element-staging precedent).
@@ -268,7 +268,7 @@ test("exclude type errors", () => {
   );
   assert.equal(
     errCode(() =>
-      db.execute("CREATE TABLE c (id i32 PRIMARY KEY, f f64, EXCLUDE USING gist (f WITH =))"),
+      db.execute("CREATE TABLE c (id i32 PRIMARY KEY, j json, EXCLUDE USING gist (j WITH =))"),
     ),
     "42704",
   );

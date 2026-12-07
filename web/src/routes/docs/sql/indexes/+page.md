@@ -560,8 +560,9 @@ above all **range overlap and containment**. It is also what backs an
 - **Range columns** — the planner considers the index for `col && Q` (overlaps) and `col @> Q`
   (contains a range) when `Q` is a constant or an earlier table's column in the same `FROM`. The other
   range operators, and `@>` of a single element, read the table.
-- **Scalar columns** — integers, `boolean`, `uuid`, `date`, `timestamp`, and `timestamptz` take a
-  GiST index, considered for `col = Q`. PostgreSQL needs the `btree_gist` extension for this; jed ships it
+- **Scalar columns** — integers, `boolean`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`,
+  `f32`, `f64`, and `interval` take a GiST index, considered for `col = Q` (`-0` finds `0`, and
+  `'1 month'` finds `'30 days'`, as `=` does). `text`, `bytea`, and `decimal` are not supported yet. PostgreSQL needs the `btree_gist` extension for this; jed ships it
   built in. An ordinary index is the better choice for a scalar column on its own; the scalar form
   exists so a multi-column index can pair it with a range, as an `EXCLUDE (room WITH =, during WITH
   &&)` constraint does.

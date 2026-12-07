@@ -185,7 +185,8 @@ fn is_fixed_width_partitions_width_bytes_domain() {
     // on `is_fixed_width`. So `is_fixed_width` MUST be true exactly when `width_bytes` does not
     // panic; this pins the two partitions together so a newly-added type cannot drift them apart
     // (the latent gap this guards against — a panic on a multi-column index with a text/decimal/
-    // bytea/interval trailing key column under an equality on the leading column).
+    // bytea trailing key column under an equality on the leading column). interval's 16-byte span
+    // key is constant-width (layout-classes.md §3), so it skips like the others.
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {})); // silence the expected width_bytes panics
     let domain: Vec<(ScalarType, bool)> = ScalarType::all()
@@ -202,13 +203,8 @@ fn is_fixed_width_partitions_width_bytes_domain() {
     }
 
     // The concrete partition, spelled out so the intent is legible and all 14 types are accounted
-    // for (4 variable-width + 10 fixed-width).
-    for st in [
-        ScalarType::Text,
-        ScalarType::Decimal,
-        ScalarType::Bytea,
-        ScalarType::Interval,
-    ] {
+    // for (3 variable-width + 11 fixed-width).
+    for st in [ScalarType::Text, ScalarType::Decimal, ScalarType::Bytea] {
         assert!(!st.is_fixed_width(), "{st:?} is variable-width");
     }
     for st in [
@@ -222,6 +218,7 @@ fn is_fixed_width_partitions_width_bytes_domain() {
         ScalarType::Float32,
         ScalarType::Float64,
         ScalarType::Date,
+        ScalarType::Interval,
     ] {
         assert!(st.is_fixed_width(), "{st:?} is fixed-width");
     }

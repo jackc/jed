@@ -7171,7 +7171,7 @@ func (p *packedLeaf) valueResolved(c, i int) (Value, error) {
 		return NullValue(), nil
 	}
 	if lz := p.dirs.regions[c].lazy; lz != nil && lz.kind == regionArr {
-		return lz.arrValue(i), nil // decoded alone from the page
+		return lz.arrValue(i) // decoded alone from the page
 	}
 	ty := p.colTypes[c]
 	vb, err := p.dirs.value(c, i, nil)
@@ -8072,7 +8072,7 @@ func resolveUnfetched(ty colType, u *unfetchedValue, fetch func(pageRef) ([]byte
 		// Inline-deferred (lazy-record.md §5b, L2): the bytes are already owned — no chain read, no
 		// decompression. Re-run the decoder over the captured span in construct mode.
 		if u.lazy != nil && u.lazy.kind == regionArr {
-			return u.lazy.arrValue(u.lazyIdx), nil // decoded alone from the page
+			return u.lazy.arrValue(u.lazyIdx) // decoded alone from the page
 		}
 		body, err := u.bodyErr()
 		if err != nil {

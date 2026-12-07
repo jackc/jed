@@ -29,7 +29,7 @@ import { collectTouched, type EvalEnv, hasCorrelatedSubquery, type RExpr } from 
 import { encodeValue, fixedValueWidth, resolveUnfetchedSelfSteps } from "./format.ts";
 import { colAt, colAtNow, type PNode, type Span, storedIndex, storedLeaf } from "./pmap.ts";
 import type { Row } from "./storage.ts";
-import { classBodyWidth, isClass, usesClassEquality } from "./layout.ts";
+import { classBodyWidth, classInteger, isClass, usesClassEquality } from "./layout.ts";
 import { inRange, isBytea, isInteger, isText } from "./types.ts";
 import { isTrue, nullValue, type Value } from "./value.ts";
 import { Decimal, safeDigitCount } from "./decimal.ts";
@@ -226,8 +226,8 @@ export type SpanPred =
 type ArrayOpKind = "colContainsK" | "kContainsCol" | "overlaps";
 
 // An array element body's delimiting — the element types whose value equality is byte equality of
-// their stored bodies (strict element equality over text/bytea is byte order; integers are a
-// fixed-width bijective codec). width === 0 is a u16-length-prefixed body.
+// their stored bodies (strict element equality over text/bytea is byte order; an integer layout class
+// is a fixed-width bijective int-be-signflip codec). width === 0 is a u16-length-prefixed body.
 type ElemCodec = { width: number; text: boolean };
 
 // SpanAtom is a predicate leaf evaluated on its column's stored bytes. expr is the original leaf,
@@ -775,9 +775,9 @@ function compileSpanAtom(
       let elem: ElemCodec;
       // text and bytea elements (layout-classes.md §3): equal bodies ⇔ equal elements.
       if (isClass(es, "varbytes") && usesClassEquality(es)) elem = { width: 0, text: isText(es) };
-      // The integer TYPES of an integer class; the temporal ones are §3's array-containment widening
-      // row, a pin change of its own.
-      else if (isInteger(es)) elem = { width: classBodyWidth(es), text: false };
+      // An integer class (the integers, date, time, the two timestamps): equal int-be-signflip
+      // bodies ⇔ equal elements (layout-classes.md §3).
+      else if (classInteger(es)) elem = { width: classBodyWidth(es), text: false };
       else return null;
       const k = constantOperand(colFirst ? e.args[1]! : e.args[0]!, env);
       if (k === null || k.value.kind !== "array") return null;
@@ -792,6 +792,8 @@ function compileSpanAtom(
         if (isText(es) && v.kind === "text") fits = UTF8.encode(v.text).length <= 0xffff;
         else if (isBytea(es) && v.kind === "bytea") fits = v.bytes.length <= 0xffff;
         else if (isInteger(es) && v.kind === "int") fits = inRange(es, v.int);
+        // A temporal element of the column's own type: every value of it has a body.
+        else if (!isInteger(es) && t.elem.host === undefined && v.kind === es) fits = true;
         // An integer-class host element is its lane value, encoded as the integer of its class
         // (host-types.md §3).
         else if (

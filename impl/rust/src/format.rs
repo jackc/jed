@@ -7282,8 +7282,9 @@ impl PaxDirs {
     /// Present value `(record i, column c)` of a packed-array region, decoded alone straight from
     /// its packed elements: the value its plain span ([`arr_span`](Self::arr_span)) decodes to.
     /// `ty` is the column's type: an array of an integer-class host type wraps each element in a
-    /// value of that type (host-types.md §8).
-    fn arr_value(&self, payload: &[u8], c: usize, i: usize, ty: &ColType) -> Value {
+    /// value of that type (host-types.md §8). A `time` element outside 0..=24:00:00 is corrupt, as
+    /// the scalar time value codec rejects it (time.md §5).
+    fn arr_value(&self, payload: &[u8], c: usize, i: usize, ty: &ColType) -> Result<Value> {
         let RegionDir::Arr {
             width,
             counts,
@@ -7297,30 +7298,27 @@ impl PaxDirs {
         };
         let m = payload[counts + i] as usize;
         if m == 0 {
-            return Value::Array(ArrayVal::empty());
+            return Ok(Value::Array(ArrayVal::empty()));
         }
         let (w, bits) = (*width, *bits);
         let data = &payload[*data..];
         let mut bit = self.arr_first_bit(payload, c, i);
         let half = 1u64 << (8 * w - 1);
-        let host = match ty {
-            ColType::Array(e) => match &**e {
-                ColType::Host(h) => Some(h),
-                _ => None,
-            },
-            _ => None,
+        let ColType::Array(elem) = ty else {
+            unreachable!("a packed-array region's column is an array")
         };
         let mut elements = Vec::with_capacity(m);
         for _ in 0..m {
             let u = base.wrapping_add(get_bits(data, bit, bits));
             let n = u.wrapping_sub(half) as i64;
-            elements.push(match host {
-                Some(h) => crate::host_type::host_int_value_of(h, n),
-                None => Value::Int(n),
+            elements.push(match &**elem {
+                ColType::Host(h) => crate::host_type::host_int_value_of(h, n),
+                ColType::Scalar(s) => int_class_value(*s, n)?,
+                _ => unreachable!("a packed-array element is of an integer class"),
             });
             bit += bits;
         }
-        Value::Array(ArrayVal::one_dim(elements))
+        Ok(Value::Array(ArrayVal::one_dim(elements)))
     }
 
     /// Value `(record i, column c)` of a packed-array region in its plain tagged form (format.md
@@ -7609,7 +7607,7 @@ impl PackedLeaf {
             );
         }
         if matches!(self.dirs.regions[c], RegionDir::Arr { .. }) {
-            return Ok(self.dirs.arr_value(payload, c, i, ty));
+            return self.dirs.arr_value(payload, c, i, ty);
         }
         let span = self.dirs.var_span(payload, c, i);
         let span = span.bytes();
@@ -10339,6 +10337,24 @@ fn read_inline_scalar(
     }
 }
 
+/// The value of an integer-class scalar `s` whose body decodes to `n` (layout-classes.md §3): the
+/// value kind is the type's, the payload the integer itself. A `time` outside 0..=24:00:00 is
+/// corrupt, as the scalar value codec rejects it (spec/design/time.md §5).
+fn int_class_value(s: ScalarType, n: i64) -> Result<Value> {
+    Ok(match s {
+        ScalarType::Date => Value::Date(n as i32),
+        ScalarType::Time => {
+            if !crate::time::is_valid_time(n) {
+                return Err(corrupt("time value out of range"));
+            }
+            Value::Time(n)
+        }
+        ScalarType::Timestamp => Value::Timestamp(n),
+        ScalarType::Timestamptz => Value::Timestamptz(n),
+        _ => Value::Int(n),
+    })
+}
+
 /// Decode a decimal value's body — `flags` (sign), `u16` scale, `u16` ndigits, then that many
 /// base-10⁴ groups (spec/fileformat/format.md). Shared by the inline path and by external
 /// reconstruction (a spilled decimal's chain payload is exactly this body — large-values.md §12).
@@ -12286,6 +12302,81 @@ mod tests {
             bad[dict_kind] = kind;
             corrupt(bad);
         }
+    }
+
+    /// The packed element region (kind 4) serves an array of any integer layout class
+    /// (layout-classes.md §3): a `time[]` column packs, its elements decode straight from the region
+    /// as `time` values, and a packed `time` element outside 0..=24:00:00 is corrupt exactly as the
+    /// scalar time value codec rejects it (time.md §5).
+    #[test]
+    fn packed_time_array_region_checks_time_range() {
+        use crate::time::MICROS_PER_DAY;
+        let col_types = vec![
+            ColType::Scalar(ScalarType::Int32),
+            ColType::Array(Box::new(ColType::Scalar(ScalarType::Time))),
+        ];
+        let shape = Arc::new(LeafShape::table(col_types.clone(), &[0]));
+        let hour = 3_600_000_000i64;
+        let rows: Vec<Vec<Value>> = (0..40i64)
+            .map(|i| {
+                vec![
+                    Value::Int(i),
+                    Value::Array(ArrayVal::one_dim(vec![
+                        Value::Time(hour * (i % 24)),
+                        Value::Time(hour * (i % 24) + 1),
+                        Value::Time(MICROS_PER_DAY - i),
+                    ])),
+                ]
+            })
+            .collect();
+        let keys: Vec<Vec<u8>> = (0..40i64)
+            .map(|i| {
+                encode_value(&ColType::Scalar(ScalarType::Int32), &Value::Int(i))[1..].to_vec()
+            })
+            .collect();
+        let row_refs: Vec<&[Value]> = rows.iter().map(Vec::as_slice).collect();
+        let ps = 8192usize;
+        let cap = Cap::plain(ps as u32);
+        let payload = encode_leaf_pax(
+            &shape,
+            &keys,
+            &row_refs,
+            Sealer::plain(ps),
+            &mut || unreachable!("no value spills"),
+            &mut Vec::new(),
+            &mut ChainSource::resident(),
+            None,
+        )
+        .unwrap();
+        let decode = |payload: &[u8]| {
+            decode_leaf_node(
+                Arc::new(make_page(ps, PAGE_LEAF, rows.len() as u32, 0, payload)),
+                PageRef::plain(2),
+                shape.clone(),
+                std::sync::Weak::new(),
+                cap,
+            )
+            .expect("decode leaf")
+        };
+        let node = decode(&payload);
+        let packed = node.packed.as_ref().unwrap();
+        let RegionDir::Arr { width, counts, .. } = packed.dirs.regions[1] else {
+            panic!("a time[] column takes the packed element region");
+        };
+        assert_eq!(width, 8);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(node.col_at_resolved(i, 1).unwrap(), row[1], "row {i}");
+        }
+        // Raise the region's base so every element decodes past 24:00:00.
+        let base_at = counts + rows.len();
+        let half = 1u64 << 63;
+        let mut bad = payload.clone();
+        bad[base_at..base_at + 8]
+            .copy_from_slice(&(half + MICROS_PER_DAY as u64 + 1).to_be_bytes());
+        let node = decode(&bad);
+        let err = node.col_at_resolved(0, 1).unwrap_err();
+        assert_eq!(err.state, SqlState::DataCorrupted);
+        assert_eq!(err.message, "time value out of range");
     }
 
     /// P1 keeps PAX end-offset directories as page-backed byte ranges, but validation remains an

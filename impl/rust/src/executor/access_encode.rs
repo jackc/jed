@@ -4607,7 +4607,7 @@ pub(crate) fn frame_backward_safe(frame: &Option<ResolvedFrame>, unique: bool) -
 
 /// The fixed byte width of a table's stored primary key (`encode_pk_key` = the bare per-column
 /// order-preserving keys concatenated, no NULL tags — a PK is `NOT NULL`), or `None` when ANY PK
-/// column is variable-width (`text`/`decimal`/`bytea`/`interval`) or non-scalar (range/composite),
+/// column is variable-width (`text`/`decimal`/`bytea`) or non-scalar (range/composite),
 /// or the table has no PK. Used by the secondary-index-order scan to **peel the PK suffix off the
 /// END of each index entry key** (the "key-suffix skip", cost.md §3) — sound only when that suffix
 /// is a known fixed length, which is exactly when this returns `Some`.
@@ -6031,26 +6031,26 @@ pub(crate) fn gin_element_admitted(elem: &ColType) -> bool {
 }
 
 /// Does the scalar `=` GiST opclass admit this column type (spec/design/gist.md §6)? A type with an
-/// equality whose layout class's key IS its body at a constant width (bool, int*, bytes(n) —
+/// equality whose layout class has a constant key width (bool, int*, float*, bytes(n), interval —
 /// layout-classes.md §3), so the bound is `[min, max]` over the key bytes compared raw (no decode,
-/// no collation). The float classes (a canonicalized key) are §3's GiST-`=` widening row.
+/// no collation). Each such key is an equality key: equal values share it (-0 and +0, every NaN,
+/// '1 month' and '30 days'), so a bracket over key bytes finds every equal row.
 pub(crate) fn is_gist_scalar_type(ty: &Type) -> bool {
     if let Type::Host(h) = ty {
         // A host type of a constant-width class with no opclass of its own (host-types.md §4).
         return h.gist_scalar();
     }
-    matches!(ty.as_scalar(), Some(s) if s.has_equality() && s.key_is_body_fixed())
+    matches!(ty.as_scalar(), Some(s) if s.has_equality() && s.class_key_width() > 0)
 }
 
 /// A keyable scalar the GiST scalar `=` opclass will eventually admit but defers this slice
-/// (spec/design/gist.md §6/§11): a type with an equality of the varbytes, decimal or interval
-/// class (`text`, `bpchar`, `bytea`, `decimal`, `interval`). A column of one is `0A000` ("not
-/// supported yet"), not `42704` (it is on the roadmap, like each GIN element type before it).
+/// (spec/design/gist.md §6/§11): a type with an equality of the varbytes or decimal class (`text`,
+/// `bpchar`, `bytea`, `decimal`), whose key is variable-width or collation-sensitive. A column of
+/// one is `0A000` ("not supported yet"), not `42704` (it is on the roadmap, like each GIN element
+/// type before it).
 pub(crate) fn is_gist_deferred_scalar_type(ty: &Type) -> bool {
     matches!(ty.as_scalar(), Some(s) if s.has_equality()
-        && (s.is_class(LayoutClass::Varbytes)
-            || s.is_class(LayoutClass::Decimal)
-            || s.is_class(LayoutClass::Interval)))
+        && (s.is_class(LayoutClass::Varbytes) || s.is_class(LayoutClass::Decimal)))
 }
 
 /// A GIN index's entry keys for one row (spec/design/gin.md §4): one entry per DISTINCT non-NULL

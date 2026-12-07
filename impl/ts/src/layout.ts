@@ -28,11 +28,6 @@ const LAYOUT_ROW = new Map<string, ScalarLayoutRow>();
 const CLASS_INFO = new Map<string, LayoutClassInfo>();
 const BODY_WIDTH = new Map<string, number>();
 const KEY_WIDTH = new Map<string, number>();
-// PEEL_WIDTH is KEY_WIDTH less the interval CLASS: the width the table-key peel, the foreign-key
-// reverse tail, the adjacency merge of key intervals, the estimator and the streaming top-k take
-// (types.ts widthBytes). layout-classes.md §3 lists admitting interval there as a pin change
-// ("Fixed-width table-key peel … adds interval").
-const PEEL_WIDTH = new Map<string, number>();
 
 // layoutWidth resolves a class width sentinel against the type's class parameter: a positive
 // constant, or 0 when variable (or set by the column's typmod).
@@ -51,7 +46,6 @@ for (const row of SCALAR_LAYOUTS) {
   const key = layoutWidth(info.keyWidth, row.param);
   BODY_WIDTH.set(row.id, body);
   KEY_WIDTH.set(row.id, key);
-  PEEL_WIDTH.set(row.id, row.class === "interval" ? 0 : key);
 }
 
 // scalarLayout returns this scalar's layout row, or undefined for a name with none.
@@ -68,11 +62,6 @@ export function classBodyWidth(t: ScalarType): number {
 // classKeyWidth is the key image's constant width in bytes, 0 when variable.
 export function classKeyWidth(t: ScalarType): number {
   return KEY_WIDTH.get(t) ?? 0;
-}
-
-// classPeelWidth is classKeyWidth less the interval class (PEEL_WIDTH).
-export function classPeelWidth(t: ScalarType): number {
-  return PEEL_WIDTH.get(t) ?? 0;
 }
 
 // keyIsBodyFixed reports a class whose key bytes ARE the stored body at a constant width (bool,

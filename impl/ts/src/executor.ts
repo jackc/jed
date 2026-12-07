@@ -243,7 +243,6 @@ import {
   classNumeric,
   hasEquality,
   isClass,
-  keyIsBodyFixed,
 } from "./layout.ts";
 import { mergeHashJoinPlan, optimizeSelect } from "./optimize.ts";
 import {
@@ -960,6 +959,7 @@ import {
   renderBoundSrc,
   renderBoundTerms,
   renderRExpr,
+  resolvedRangeElementScalar,
   resolvedTypeOf,
   resolvedTypeOfCol,
   rtCollatable,
@@ -29476,9 +29476,7 @@ export class Engine {
           MEMORY_DECIMAL_GROUP * Math.ceil((col.decimal.precision + Math.max(0, -col.decimal.scale)) / 4);
         continue;
       }
-      // A layout class with a constant key width (layout-classes.md §3), the interval class
-      // excepted — admitting it is §3's "Top-k heap admission" row, a pin change (it moves the
-      // statement's query-memory thresholds).
+      // A layout class with a constant key width (layout-classes.md §3), interval included.
       if ((scalar === undefined || !isFixedWidth(scalar)) && typePeelWidth(col.type) === 0) {
         return false;
       }
@@ -30311,11 +30309,12 @@ export class Engine {
   // vectorizedAggEligible reports whether plan is a shape execVectorizedAgg specializes: a single-base-
   // table SUM/COUNT/MIN/MAX/AVG with no DISTINCT / FILTER / window (a HAVING and an ORDER BY are
   // allowed), over a full or primary-key-bounded scan, that is EITHER whole-table (no GROUP BY) OR
-  // grouped by a single integer key — a bare column or one expression (memory.md §5.4). Mostly pure
-  // plan inspection — it charges nothing, so a bail is free and the general path runs with identical
-  // results + cost; the single-key case additionally reads the group-key column's static type from the
-  // table store (a one-time lookup, not per row) to confirm it is a scalar integer (so the int64-keyed
-  // bucket is a bijection of the value-canonical group key — groupByIntKey).
+  // grouped by a single key of an integer layout class — a bare column or one expression (memory.md
+  // §5.4). Mostly pure plan inspection — it charges nothing, so a bail is free and the general path
+  // runs with identical results + cost; the single-key case additionally reads the group-key column's
+  // static type from the table store (a one-time lookup, not per row) to confirm it is a scalar of an
+  // integer class — an integer, date, time or timestamp (so the int64-keyed bucket is a bijection of
+  // the value-canonical group key — groupByIntKey).
   private vectorizedAggEligible(plan: SelectPlan): boolean {
     if (!plan.isAgg) return false;
     // One base table, no join.
@@ -30347,18 +30346,19 @@ export class Engine {
       if (plan.groupKeys.length !== 0) return false;
     } else if (gset.keyCols.length === 1) {
       // Single-key GROUP BY: the sole master grouping column is this key, its synthetic slot is 0, and
-      // the key is a bare scalar-INTEGER column of the base table.
+      // the key is a bare column of an integer layout class (an integer, date, time or timestamp).
       if (plan.groupKeys.length !== 1 || plan.groupKeys[0] !== gset.keyCols[0]) return false;
       if (gset.slotSrc.length !== 1 || gset.slotSrc[0] !== 0) return false;
       const store = this.lkpStoreScoped(rel.db, rel.tableName);
       const ord = gset.keyCols[0]! - rel.offset;
       if (plan.groupExprs.length === 1) {
         // An expression key (memory.md §5.4): its synthetic slot follows the table's columns, its
-        // result is an integer (so the bigint bucket is again a bijection), and it is safe to
-        // discard, since a run that evaluates it is always an attempt (cost.md §6.1).
+        // result is of an integer layout class (so the bigint bucket is again a bijection), and it is
+        // safe to discard, since a run that evaluates it is always an attempt (cost.md §6.1).
         if (ord !== store.columnTypes().length) return false;
-        if (plan.groupExprTypes[0]!.kind !== "int" || !discardSafe(plan.groupExprs[0]!)) return false;
-      } else if (!store.columnIsInteger(ord)) {
+        const st = resolvedRangeElementScalar(plan.groupExprTypes[0]!);
+        if (st === undefined || !classInteger(st) || !discardSafe(plan.groupExprs[0]!)) return false;
+      } else if (!store.columnIsIntClass(ord)) {
         return false;
       }
     } else {
@@ -40442,23 +40442,24 @@ function gistExclusionOp(ty: Type, operator: string): ExclusionOp {
 }
 
 // isGistScalarType reports whether the scalar `=` GiST opclass admits this column type (gist.md §6):
-// a type with an equality whose layout class's key IS its body at a constant width (bool, int*,
-// bytes(n) — layout-classes.md §3), so the bound is [min,max] over the key bytes compared raw (no
-// decode, no collation). The float classes (a canonicalized key) are §3's GiST-`=` widening row.
+// a type with an equality whose layout class has a constant key width (bool, int*, float*, bytes(n),
+// interval — layout-classes.md §3), so the bound is [min,max] over the key bytes compared raw (no
+// decode, no collation). Each such key is an equality key: equal values share it (-0 and +0, every
+// NaN, '1 month' and '30 days'), so a bracket over key bytes finds every equal row.
 export function isGistScalarType(ty: Type): boolean {
   // A host type of a constant-width class with no GiST opclass of its own (host-types.md §4).
   if (ty.kind === "host") return layoutGistScalar(ty.layout);
-  return ty.kind === "scalar" && hasEquality(ty.scalar) && keyIsBodyFixed(ty.scalar);
+  return ty.kind === "scalar" && hasEquality(ty.scalar) && classKeyWidth(ty.scalar) > 0;
 }
 
 // isGistDeferredScalarType reports a keyable scalar the GiST scalar `=` opclass will eventually admit
-// but defers this slice (gist.md §6/§11): a type with an equality of the varbytes, decimal or
-// interval class (text, bpchar, bytea, decimal, interval). A column of one is 0A000 ("not supported
-// yet"), not 42704.
+// but defers this slice (gist.md §6/§11): a type with an equality of the varbytes or decimal class
+// (text, bpchar, bytea, decimal), whose key is variable-width or collation-sensitive. A column of one
+// is 0A000 ("not supported yet"), not 42704.
 export function isGistDeferredScalarType(ty: Type): boolean {
   if (ty.kind !== "scalar" || !hasEquality(ty.scalar)) return false;
   const s = ty.scalar;
-  return isClass(s, "varbytes") || isClass(s, "decimal") || isClass(s, "interval");
+  return isClass(s, "varbytes") || isClass(s, "decimal");
 }
 
 // ginEntries builds a GIN index's entry keys for one row (spec/design/gin.md §4): one entry per
@@ -55536,10 +55537,23 @@ function hostLiteralSlots(values: InsertValue[], columns: Column[], provided: nu
   }
 }
 
-// laneIntKey is an integer GROUP BY lane key's lane value: an integer's, or an integer-class host
-// value's (host-types.md §3); null for a NULL key.
+// laneIntKey is an integer GROUP BY lane key's lane value: the integer an integer layout class's body
+// is — an integer's, a date's day count, a time's or a timestamp's microseconds (layout-classes.md
+// §3), or an integer-class host value's (host-types.md §3); null for a NULL key. One key column or
+// expression has one type, so the integer is a bijection of the value-canonical group key.
 export function laneIntKey(v: Value): bigint | null {
-  if (v.kind === "int") return v.int;
-  if (v.kind === "host" && v.body === undefined) return v.int;
-  return null;
+  switch (v.kind) {
+    case "int":
+      return v.int;
+    case "host":
+      return v.body === undefined ? v.int : null;
+    case "date":
+      return v.days;
+    case "time":
+    case "timestamp":
+    case "timestamptz":
+      return v.micros;
+    default:
+      return null;
+  }
 }

@@ -14,8 +14,8 @@
 /// variable-width binary string (raw bytes), compared by unsigned byte order — §13. The
 /// integer accessors `min`/`max`/`rank`/`in_range` panic on the non-integer types; `width_bytes`
 /// covers every fixed-width KEYABLE type (the integers, `uuid` → 16, `boolean` → 1, the i64
-/// timestamps, the floats) but panics on the variable-width / non-key `Text`/`Decimal`/`Bytea`/
-/// `Interval`. Callers route the panicking cases through their own paths (the value codec, the
+/// timestamps, the floats, `interval` → 16) but panics on the variable-width / non-key `Text`/
+/// `Decimal`/`Bytea`. Callers route the panicking cases through their own paths (the value codec, the
 /// comparators), never these, so the panic is an internal-invariant guard.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ScalarType {
@@ -300,19 +300,17 @@ impl ScalarType {
     /// Fixed storage width in bytes — the KEY-encoding width, the bare key body, no presence tag —
     /// of a type whose layout class has a constant key width (layout-classes.md §3): bool 1, int16
     /// 2, int32 4, int64 8 (the integers, date, time and the two timestamps), float32 4, float64 8,
-    /// bytes(n) n (uuid 16). Used by the index tail-slot skip (each self-delimiting component is
-    /// `0x01` NULL or `0x00` + this many bytes) and the fixed-width value codecs. The INTERVAL class
-    /// is excepted: its 16-byte span key is constant-width, but every consumer of this width (the
-    /// tail-slot skip, the table-key peel, the foreign-key reverse tail, the adjacency merge of key
-    /// intervals, the estimator's key width, the streaming top-k) admits it only by §3's pin change
-    /// "Fixed-width table-key peel … adds interval"; the index key slot and the leaf's fixed key take
-    /// interval's width from `class_key_width`. A float or bytes(n) body is not an integer: callers
-    /// branch on the type before the integer decode path. Calling it on a type without such a width
-    /// (a variable-width class, or interval) is a bug.
+    /// bytes(n) n (uuid 16), interval 16. Used by the index tail-slot skip (each self-delimiting
+    /// component is `0x01` NULL or `0x00` + this many bytes) and the fixed-width value codecs. Its
+    /// planner consumers (the tail-slot skip, the table-key peel, the foreign-key reverse tail, the
+    /// adjacency merge of key intervals, the estimator's key width, the streaming top-k) only skip,
+    /// compare or count key bytes. A float, bytes(n) or interval body is not an integer: callers
+    /// branch on the type before the integer decode path (and interval's key is a lossy span, never
+    /// decoded). Calling it on a type without such a width (a variable-width class) is a bug.
     pub fn width_bytes(self) -> usize {
-        match self.peel_width() {
+        match self.class_key_width() {
             0 => unreachable!(
-                "{} has no fixed key width (variable-width class or interval)",
+                "{} has no fixed key width (variable-width class)",
                 self.canonical_name()
             ),
             w => w,
@@ -320,12 +318,12 @@ impl ScalarType {
     }
 
     /// Whether this scalar has a fixed KEY-encoding width — exactly the types `width_bytes` returns
-    /// a value for (interval excepted, as there). These two MUST agree: any caller that skips a key
-    /// component by `width_bytes` (the index tail-slot skip, executor.rs) is sound only when this
-    /// returns true, so the index-bound pushdown gates on it (a variable-width tail column ⇒ no
-    /// pushdown, full scan instead).
+    /// a value for. These two MUST agree: any caller that skips a key component by `width_bytes`
+    /// (the index tail-slot skip, executor.rs) is sound only when this returns true, so the
+    /// index-bound pushdown gates on it (a variable-width tail column ⇒ no pushdown, full scan
+    /// instead).
     pub fn is_fixed_width(self) -> bool {
-        self.peel_width() > 0
+        self.class_key_width() > 0
     }
 
     /// Inclusive minimum value (integer-only).
@@ -583,11 +581,13 @@ impl Type {
 
     /// The type's constant key width for the planner's fixed-width key paths (the table-key peel,
     /// the foreign-key reverse tail, the adjacency merge, the estimator's key width, top-k
-    /// admission): a scalar's [`ScalarType::width_bytes`] (the interval class excepted), a host
-    /// type's class key width (host-types.md §8). 0 for every other type.
+    /// admission): a scalar's [`ScalarType::width_bytes`], a host type's class key width
+    /// (host-types.md §8). 0 for every other type. Every consumer only skips, compares or counts key
+    /// bytes — none decodes a value from them, so interval's lossy span key (1 month and 30 days
+    /// share it) is admitted.
     pub(crate) fn peel_width(&self) -> usize {
         match self {
-            Type::Scalar(s) => s.peel_width(),
+            Type::Scalar(s) => s.class_key_width(),
             Type::Host(h) => h.layout.key_width(),
             _ => 0,
         }

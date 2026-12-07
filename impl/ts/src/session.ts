@@ -16,6 +16,7 @@ import {
   exprCallsHostFunction,
   finalizeAcc,
   foldAcc,
+  laneIntKey,
   needsEagerScan,
   newAccFromSpec,
 } from "./executor.ts";
@@ -618,11 +619,11 @@ export function* foldAggWholeSteps(
   }
 }
 
-// groupByIntKey buckets `nsurv` survivors from `at` by their single INTEGER group-key column and folds
-// each aggregate per group, returning the finalized synthetic rows [key, agg0, …] in scan-order-of-
-// first-appearance. The bucket is a Map<bigint, number> over the raw key (a bijection of the scalar
-// path's value-canonical group key for a fixed-width integer column) plus one sentinel group for NULL
-// keys. The fold reuses foldAcc (byte-identical acc state); aggregateAccumulate is charged once per
+// groupByIntKey buckets `nsurv` survivors from `at` by their single group key of an integer layout
+// class (an integer, date, time or timestamp — laneIntKey) and folds each aggregate per group,
+// returning the finalized synthetic rows [key, agg0, …] in scan-order-of-first-appearance. The bucket
+// is a Map<bigint, number> over the key's integer (a bijection of the scalar path's value-canonical
+// group key for a column of an integer class) plus one sentinel group for NULL keys. The fold reuses foldAcc (byte-identical acc state); aggregateAccumulate is charged once per
 // (survivor × spec) in bulk — the identical total to the scalar loop. The bucketing is unmetered
 // (cost.md §3), so the bigint map is a free internal choice. The caller has verified every needed lane
 // is populated.
@@ -662,19 +663,21 @@ export function* groupByIntKeySteps(
         kv = isPendingEval(r) ? yield* r : r;
       }
       let gi: number;
-      // An integer-class host key rides the lane as its lane value (host-types.md §3).
-      if (kv.kind === "int" || (kv.kind === "host" && kv.body === undefined)) {
-        const g = index.get(kv.int);
+      // A key of an integer layout class rides the lane as its integer (laneIntKey): an integer, a
+      // date, time or timestamp, or an integer-class host value (host-types.md §3).
+      const ki = laneIntKey(kv);
+      if (ki !== null) {
+        const g = index.get(ki);
         if (g === undefined) {
           if (charge.active()) charge.reserve(meter, entryBytes([kv]));
           gi = groups.length;
-          index.set(kv.int, gi);
+          index.set(ki, gi);
           groups.push({ key: kv, accs: specs.map((s) => newAccFromSpec(s, zone)) });
         } else {
           gi = g;
         }
       } else {
-        // A NULL integer key (the only other case for an integer column) buckets into one sentinel
+        // A NULL key (the only other case for an integer-class column) buckets into one sentinel
         // group, exactly as the scalar path groups all NULLs together.
         if (nullGi < 0) {
           if (charge.active()) charge.reserve(meter, entryBytes([nullValue()]));

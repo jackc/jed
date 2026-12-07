@@ -120,16 +120,16 @@ fn gist_on_unsupported_type_is_42704() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
-    run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, f f64)");
-    // No GiST opclass at all for a non-keyable, non-range type (float) — 42704 (gist.md §6).
+    run(&mut db, "CREATE TABLE t (id i32 PRIMARY KEY, j json)");
+    // No GiST opclass at all for a type with no equality (json) — 42704 (gist.md §6).
     assert_eq!(
-        err_code(&mut db, "CREATE INDEX ON t USING gist (f)"),
+        err_code(&mut db, "CREATE INDEX ON t USING gist (j)"),
         "42704"
     );
 }
 
 /// GX2 narrowing (gist.md §6/§11): the scalar `=` opclass ships the FIXED-WIDTH keyables first; a
-/// keyable-but-deferred scalar (text/bytea/decimal/interval) is `0A000` ("not supported yet"), on
+/// keyable-but-deferred scalar (text/bytea/decimal) is `0A000` ("not supported yet"), on
 /// the roadmap like each GIN element type — NOT `42704` (which means no opclass exists at all).
 #[test]
 fn gist_on_deferred_scalar_is_0a000() {
@@ -138,9 +138,9 @@ fn gist_on_deferred_scalar_is_0a000() {
         .session(SessionOptions::default());
     run(
         &mut db,
-        "CREATE TABLE t (id i32 PRIMARY KEY, s text, b bytea, d decimal, v interval)",
+        "CREATE TABLE t (id i32 PRIMARY KEY, s text, b bytea, d decimal)",
     );
-    for col in ["s", "b", "d", "v"] {
+    for col in ["s", "b", "d"] {
         assert_eq!(
             err_code(&mut db, &format!("CREATE INDEX ON t USING gist ({col})")),
             "0A000",
@@ -565,11 +565,11 @@ fn exclude_type_errors() {
         ),
         "0A000"
     );
-    // `=` over a no-opclass type (f64) → 42704.
+    // `=` over a no-opclass type (json) → 42704.
     assert_eq!(
         err_code(
             &mut db,
-            "CREATE TABLE c (id i32 PRIMARY KEY, f f64, EXCLUDE USING gist (f WITH =))"
+            "CREATE TABLE c (id i32 PRIMARY KEY, j json, EXCLUDE USING gist (j WITH =))"
         ),
         "42704"
     );

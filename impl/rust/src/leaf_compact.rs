@@ -85,13 +85,13 @@ pub(crate) fn string_payload(ty: &ColType) -> bool {
     }
 }
 
-/// The element width of an `i16[]` / `i32[]` / `i64[]` column (the packed array region, kind 4),
-/// or 0. Integer TYPES only, not the integer class: lifting the packed region to every fixed-width
-/// class element is the layout-classes.md §3 row "Packed array region (kind 4)".
+/// The element width of an array column the packed element region (kind 4) serves, or 0: an
+/// integer class's body width (layout-classes.md §3) — the integers, date, time and the two
+/// timestamps, whose bodies are all the int-be-signflip codec.
 pub(crate) fn arr_elem_width(ty: &ColType) -> usize {
     match ty {
         ColType::Array(e) => match &**e {
-            ColType::Scalar(s) if s.is_integer() => s.class_body_width(),
+            ColType::Scalar(s) if s.class_integer() => s.class_body_width(),
             // An integer-class host element takes the region of the integer type of its width
             // (host-types.md §8).
             ColType::Host(h) if h.is_int() => h.carrier().class_body_width(),

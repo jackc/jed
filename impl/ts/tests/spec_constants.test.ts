@@ -381,8 +381,9 @@ test("isFixedWidth partitions the widthBytes domain", () => {
   // therefore exclude a variable-width tail column from the index-bound pushdown — it gates on
   // isFixedWidth. So isFixedWidth MUST be true exactly when widthBytes does not throw; this pins
   // the two partitions together so a newly-added type cannot drift them apart (the latent gap this
-  // guards against — a throw on a multi-column index with a text/decimal/bytea/interval trailing
-  // key column under an equality on the leading column).
+  // guards against — a throw on a multi-column index with a text/decimal/bytea trailing key column
+  // under an equality on the leading column). interval's 16-byte span key is constant-width
+  // (layout-classes.md §3), so it skips like the others.
   for (const t of ALL_SCALAR_TYPES) {
     let widthOk = true;
     try {
@@ -393,8 +394,8 @@ test("isFixedWidth partitions the widthBytes domain", () => {
     assert.equal(isFixedWidth(t), widthOk, `${t}: isFixedWidth must match the widthBytes domain`);
   }
   // The concrete partition, spelled out so the intent is legible and all 14 types are accounted
-  // for (4 variable-width + 10 fixed-width).
-  for (const t of ["text", "decimal", "bytea", "interval"] as const) {
+  // for (3 variable-width + 11 fixed-width).
+  for (const t of ["text", "decimal", "bytea"] as const) {
     assert.equal(isFixedWidth(t), false, `${t} is variable-width`);
   }
   for (const t of [
@@ -408,6 +409,7 @@ test("isFixedWidth partitions the widthBytes domain", () => {
     "f32",
     "f64",
     "date",
+    "interval",
   ] as const) {
     assert.equal(isFixedWidth(t), true, `${t} is fixed-width`);
   }

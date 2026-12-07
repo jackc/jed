@@ -941,11 +941,12 @@ func (r *lazyRegion) arrElems(i int) (w int, base uint64, bw int, data []byte, b
 }
 
 // arrValue is row i's present value of a typed-array region, constructed straight from its packed
-// elements (the value arrSpan's bytes decode to). The row must not be NULL.
-func (r *lazyRegion) arrValue(i int) Value {
+// elements (the value arrSpan's bytes decode to). The row must not be NULL. A time element outside
+// 0..=24:00:00 is corrupt, as in the value codec (time.md §5).
+func (r *lazyRegion) arrValue(i int) (Value, error) {
 	c := int(r.raw[i])
 	if c == 0 {
-		return arrayValueOf(emptyArray())
+		return arrayValueOf(emptyArray()), nil
 	}
 	w, base, bw, data, bit := r.arrElems(i)
 	half := uint64(1) << (8*w - 1)
@@ -960,11 +961,14 @@ func (r *lazyRegion) arrValue(i int) Value {
 		if host != nil {
 			elems[e] = hostIntValueOf(host, n)
 		} else {
+			if es == scalarTime && !isValidTime(n) {
+				return Value{}, newError(DataCorrupted, "time value out of range")
+			}
 			elems[e] = intClassValue(es, n)
 		}
 		bit += bw
 	}
-	return arrayValueOf(&ArrayVal{Dims: []int{c}, Lbounds: []int32{1}, Elements: elems})
+	return arrayValueOf(&ArrayVal{Dims: []int{c}, Lbounds: []int32{1}, Elements: elems}), nil
 }
 
 // arrSpan is row i's value of a typed-array region in its plain tagged form (as decodeArr writes it),

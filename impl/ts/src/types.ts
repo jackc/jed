@@ -7,7 +7,7 @@
 // exceeds JS's safe-integer range, so every integer flows through bigint — uniform,
 // exact at all widths).
 
-import { classPeelWidth } from "./layout.ts";
+import { classKeyWidth } from "./layout.ts";
 import { RANGES } from "./ranges_gen.ts";
 import {
   HOST_CLASS_OF_CODE,
@@ -343,27 +343,25 @@ export function scalarTypeFromName(name: string): ScalarType | undefined {
 // widthBytes is the fixed KEY-encoding width in bytes — the bare key body, no presence tag — of a
 // type whose layout class has a constant key width (layout-classes.md §3): bool 1, int16 2, int32 4,
 // int64 8 (the integers, date, time and the two timestamps), float32 4, float64 8, bytes(n) n (uuid
-// 16). It throws for a variable-width class — and for the INTERVAL class, whose 16-byte span key is
-// constant-width but which every consumer of this width (the index tail-slot skip, the table-key
-// peel, the foreign-key reverse tail, the adjacency merge of key intervals, the estimator's key
-// width, the streaming top-k) admits only by §3's pin change "Fixed-width table-key peel … adds
-// interval"; the index key slot and the leaf's fixed key take interval's width from classKeyWidth.
-// A float or bytes(n) body is not an integer: callers branch on the class before the integer decode
-// path, since decodeInt would sign-flip it. boolean's VALUE codec has its own 1-byte branch; this
-// width is the key path only.
+// 16), interval 16. It throws for a variable-width class. Its consumers (the index tail-slot skip,
+// the table-key peel, the foreign-key reverse tail, the adjacency merge of key intervals, the
+// estimator's key width, the streaming top-k) only skip, compare or count key bytes. A float,
+// bytes(n) or interval body is not an integer: callers branch on the class before the integer
+// decode path, since decodeInt would sign-flip it (and interval's key is a lossy span, never
+// decoded). boolean's VALUE codec has its own 1-byte branch; this width is the key path only.
 export function widthBytes(t: ScalarType): number {
-  const w = classPeelWidth(t);
+  const w = classKeyWidth(t);
   if (w === 0) throw new Error(`${t} has no fixed key width; widthBytes is fixed-width only`);
   return w;
 }
 
 // isFixedWidth reports whether this scalar has a fixed KEY-encoding width — exactly the types
-// widthBytes returns a value for (rather than throwing; interval excepted, as there). These two MUST
+// widthBytes returns a value for (rather than throwing). These two MUST
 // agree: any caller that skips a key component by widthBytes (the index tail-slot skip,
 // executor.ts) is sound only when this returns true, so the index-bound pushdown gates on it (a
 // variable-width tail column ⇒ no pushdown, full scan instead).
 export function isFixedWidth(t: ScalarType): boolean {
-  return classPeelWidth(t) > 0;
+  return classKeyWidth(t) > 0;
 }
 
 // minOf is the inclusive minimum value (integer-only).
@@ -718,10 +716,11 @@ export function hostKeyScalar(l: HostLayout): ScalarType {
 
 // typePeelWidth is a catalog type's constant key width for the planner's fixed-width key paths (the
 // table-key peel, the foreign-key reverse tail, the adjacency merge, the estimator's key width, top-k
-// admission): a scalar's widthBytes (the interval class excepted), a host type's class key width
-// (host-types.md §8). 0 for every other type.
+// admission): a scalar's widthBytes, a host type's class key width (host-types.md §8). 0 for every
+// other type. Every consumer only skips, compares or counts key bytes — none decodes a value from
+// them, so interval's lossy span key (1 month and 30 days share it) is admitted.
 export function typePeelWidth(t: Type): number {
-  if (t.kind === "scalar") return classPeelWidth(t.scalar);
+  if (t.kind === "scalar") return classKeyWidth(t.scalar);
   if (t.kind === "host") {
     switch (HOST_CLASS_OF_CODE.get(t.layout.classCode)) {
       case "int16":

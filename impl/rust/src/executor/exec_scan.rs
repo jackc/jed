@@ -1739,9 +1739,7 @@ impl Engine {
                         .div_ceil(4);
                 return false;
             }
-            // A layout class with a constant key width (layout-classes.md §3), the interval class
-            // excepted (`is_fixed_width`): admitting it is §3's top-k widening row, a pin change
-            // (it moves the statement's query-memory thresholds).
+            // A layout class with a constant key width (layout-classes.md §3), interval included.
             col.ty.peel_width() == 0
         }) {
             return false;
@@ -3010,7 +3008,7 @@ impl Engine {
     /// expression (memory.md §5.4). Mostly pure plan inspection — it charges nothing, so a bail is
     /// free and the general path runs with identical results + cost; the single-key case additionally
     /// reads the group-key column's static type from the table store (a one-time lookup, not per row)
-    /// to confirm it is a scalar integer or an integer-class host type (so the int64-keyed bucket,
+    /// to confirm it is of an integer layout class, scalar or host (so the int64-keyed bucket,
     /// over the key's lane value, is a bijection of the value-canonical group key — see
     /// [`group_by_int_key`]).
     pub(crate) fn vectorized_agg_eligible(&self, plan: &SelectPlan) -> bool {
@@ -3054,8 +3052,9 @@ impl Engine {
                 }
             }
             // Single-key GROUP BY: the sole master grouping column is this key, its synthetic slot is
-            // 0, and the key is a bare scalar-INTEGER column of the base table (so the int64 bucket key
-            // is a bijection of the scalar path's value-canonical group key).
+            // 0, and the key is a bare column of an integer layout class (an integer, date, time or
+            // timestamp — so the int64 bucket key is a bijection of the scalar path's value-canonical
+            // group key).
             1 => {
                 if plan.group_keys.len() != 1 || plan.group_keys[0] != gset.key_cols[0] {
                     return false;
@@ -3067,18 +3066,19 @@ impl Engine {
                 let ord = gset.key_cols[0].wrapping_sub(rel.offset);
                 if let [key_expr] = plan.group_exprs.as_slice() {
                     // An expression key (memory.md §5.4): its synthetic slot follows the table's
-                    // columns, its result is an integer (so the i64 bucket is again a bijection),
-                    // and it is safe to discard, since a run that evaluates it is always an attempt
-                    // (cost.md §6.1).
+                    // columns, its result is of an integer layout class (so the i64 bucket is again
+                    // a bijection), and it is safe to discard, since a run that evaluates it is
+                    // always an attempt (cost.md §6.1).
                     if ord != store.col_types().len()
-                        || !matches!(plan.group_expr_types[0], ResolvedType::Int(_))
+                        || !resolved_range_element_scalar(&plan.group_expr_types[0])
+                            .is_some_and(|s| s.class_integer())
                         || !discard_safe(key_expr)
                     {
                         return false;
                     }
                 } else {
                     match store.col_types().get(ord) {
-                        Some(ColType::Scalar(s)) if s.is_integer() => {}
+                        Some(ColType::Scalar(s)) if s.class_integer() => {}
                         // An integer-class host key: its lane value is the same bijection
                         // (host-types.md §8).
                         Some(ColType::Host(e)) if e.is_int() => {}
@@ -3521,7 +3521,7 @@ impl Engine {
                     fold_live += meter.accrued - fold_start;
                     return Ok(());
                 }
-                // A NULL integer key buckets into one sentinel group (the value-canonical key groups
+                // A NULL key buckets into one sentinel group (the value-canonical key groups
                 // all NULLs together — matching the scalar/lane path). An expression key is evaluated
                 // before the operands (memory.md §5.4).
                 let key_value = match key_expr {
@@ -3535,11 +3535,7 @@ impl Engine {
                 };
                 // The bucket is the key's lane value; the group keeps the key value itself (an
                 // integer-class host key outputs as its host value, host-types.md §8).
-                let key = match &key_value {
-                    Value::Int(k) => Some(*k),
-                    Value::Host(h) => h.as_int(),
-                    _ => None,
-                };
+                let key = int_lane_key(&key_value);
                 if let Some(spill) = spilled.as_mut() {
                     // Handed over: the per-row step `blocking_aggregate` runs — load the group's
                     // state, fold each aggregate, store it back. An integer key charges no hash work.
