@@ -2087,7 +2087,8 @@ larger saving, kind `1` on a tie.
   (as kind 0's: `ceil(N/8)` bytes, MSB-first, a set bit = NULL) comes a **value bitmap** of
   `ceil(N/8)` bytes in the same bit order: record `i`'s bit is `0x80 >> (i mod 8)` of byte `i / 8`,
   set = `true` (the value body `0x01`), clear = `false` (`0x00`). A NULL's value bit is `0`, and so is
-  every padding bit past record `N − 1` of both bitmaps' last byte; any other pattern, or a region whose
+  every padding bit past record `N − 1` of the value bitmap's last byte (the null bitmap's padding is
+  not read, as in kind 0); any other pattern, or a region whose
   extent is not `1 + 2·ceil(N/8)`, is `XX001`.
 
   ```

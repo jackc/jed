@@ -185,7 +185,7 @@ test("storage steps: resident traversal yields and cancels without restarting ro
       [intValue(BigInt(i))],
       16,
       CAP,
-      { fixed: 1, var: 0, elided: 0, keyLen: 0, sizer: null },
+      { fixed: 1, var: 0, elided: 0, bits: 0, keyLen: 0, sizer: null },
       null,
     );
   }
@@ -263,7 +263,7 @@ test("storage steps: mutations retain split/merge results and snapshot ownership
   const sync = mutationTree();
   const async = mutationTree();
   const original = async.map.clone();
-  const shape = { fixed: 1, var: 0, elided: 0, keyLen: 0, sizer: null };
+  const shape = { fixed: 1, var: 0, elided: 0, bits: 0, keyLen: 0, sizer: null };
   for (let value = 7; value < 40; value++) {
     const row = [intValue(BigInt(value * 2))];
     assert.deepEqual(
@@ -291,7 +291,7 @@ test("storage steps: clone during a write page await freezes the captured mutati
   const tree = mutationTree(() => {
     if (capture) snapshot = tree.map.clone();
   });
-  const shape = { fixed: 1, var: 0, elided: 0, keyLen: 0, sizer: null };
+  const shape = { fixed: 1, var: 0, elided: 0, bits: 0, keyLen: 0, sizer: null };
   // Make the root owned by the active generation while its right child remains on disk.
   tree.map.insert(key(0), [intValue(0n)], 16, CAP, shape, tree.source);
   capture = true;
@@ -315,7 +315,7 @@ test("storage steps: cancellation while loading a delete sibling publishes no pa
       tree.map.removeSteps(
         key(1),
         CAP,
-        { fixed: 1, var: 0, elided: 0, keyLen: 0, sizer: null },
+        { fixed: 1, var: 0, elided: 0, bits: 0, keyLen: 0, sizer: null },
         tree.source,
       ),
       {

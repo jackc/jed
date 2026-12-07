@@ -21,7 +21,7 @@ const CAP: Cap = { c: 240, tag: 0 };
 const W = 16;
 // row() has one fixed-width value column — the v24 leaf overhead scales with the class mix
 // (format.md "Leaf node").
-const SHAPE: LeafShape = { fixed: 1, var: 0, elided: 0, keyLen: 0, sizer: null };
+const SHAPE: LeafShape = { fixed: 1, var: 0, elided: 0, bits: 0, keyLen: 0, sizer: null };
 
 function key(n: number): Uint8Array {
   const b = new Uint8Array(8);
@@ -313,7 +313,7 @@ test("pmap: near-cap keys force degenerate interior nodes", () => {
   // Index-tree shape: zero value columns, record = key alone. RECORD_MAX(0) = (240-12)/2 = 114;
   // keys of 112 bytes keep records under the cap while two separators (2·112 + 20) overflow an
   // interior.
-  const shape: LeafShape = { fixed: 0, var: 0, elided: 0, keyLen: 0, sizer: null };
+  const shape: LeafShape = { fixed: 0, var: 0, elided: 0, bits: 0, keyLen: 0, sizer: null };
   const bigKey = (n: number): Uint8Array => {
     const k = new Uint8Array(112).fill(0xab);
     new DataView(k.buffer).setBigUint64(0, BigInt(n));

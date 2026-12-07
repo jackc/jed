@@ -25,6 +25,7 @@ import type { CompressMemo } from "./format.ts";
 import type { Row } from "./storage.ts";
 import type { Value } from "./value.ts";
 import { leafPrefixSaving } from "./leaf_compact.ts";
+import { bitsSaving } from "./leaf_bits.ts";
 import {
   COOPERATE,
   ioSteps,
@@ -95,7 +96,8 @@ export interface PackedLeaf {
   // column's tagged bytes, a fixed-width column's untagged slot. out.buf is the page payload, or a
   // buffer of the caller's own holding a value the page stores in another form (a base-plus-offsets
   // value, an elided key column's value under a shared prefix, a packed array — format.md "Leaf
-  // node"). False for NULL.
+  // node"), or, for a bit region's value, the shared constant one-byte bodies (leaf_bits.ts
+  // BIT_BODIES, never written). False for NULL.
   span(i: number, c: number, out: Span): boolean;
   // recordWeights is weight(i) for every record, read column by column from the directories.
   recordWeights(): number[];
@@ -479,15 +481,17 @@ function isLeaf(n: PNode): boolean {
 
 // LeafShape is a leaf's shape — what its size arithmetic needs beyond its records (format.md "Page
 // model", "Fan-out"): the stored fixed-width and variable-width column counts, the elided key column
-// count (fixed + var + elided = K), the tree's fixed key length (0 when keys vary), and the sizer
-// measuring its content-dependent region savings (null when no column has one). Computed once per
-// store from its column types (format.ts leafShape) and threaded through the B+tree's size
-// arithmetic, which never sees the types themselves. An index tree (zero value columns, keys of
-// varying length) is { 0, 0, 0, 0, null }.
+// count (fixed + var + elided = K), the stored bool columns among the fixed ones (each a bit region
+// from two records on, leaf_bits.ts, whose saving depends on N alone), the tree's fixed key length (0
+// when keys vary), and the sizer measuring its content-dependent region savings (null when no column
+// has one). Computed once per store from its column types (format.ts leafShape) and threaded through
+// the B+tree's size arithmetic, which never sees the types themselves. An index tree (zero value
+// columns, keys of varying length) is { 0, 0, 0, 0, 0, null }.
 export type LeafShape = {
   fixed: number;
   var: number;
   elided: number;
+  bits: number;
   keyLen: number;
   sizer: LeafSizer | null;
   // memo is the writing store's compression memo, set on the copy a store hands its tree for an
@@ -600,13 +604,22 @@ export interface LeafSizer {
 // content-dependent savings (format.md "Page model"): the leaf flags byte, the key directory (2·N, or
 // the 2-byte key length of a fixed-key tree), the column directory (2·(K+1)), and per stored region a
 // kind byte plus — fixed-width — the null bitmap (ceil(N/8)) or — variable-width — the value
-// directory (2·N). Defined here (not format.ts) to avoid a format↔pmap import cycle; the cross-core
-// goldens catch any drift. Interior nodes do not use this (their payload is 8·N + 4 + Σ sep_len).
-//   leafOverhead(N, cols) = 1 + keyDir(N) + 2·(K+1) + F·(1 + ceil(N/8)) + V·(1 + 2·N)
+// directory (2·N). The bit regions' saving (leaf_bits.ts), a function of N alone, is taken here too,
+// so a bool column's part is 1 + 2·ceil(N/8) from two records on. Defined here (not format.ts) to
+// avoid a format↔pmap import cycle; the cross-core goldens catch any drift. Interior nodes do not use
+// this (their payload is 8·N + 4 + Σ sep_len).
+//   leafOverhead(N, cols) = 1 + keyDir(N) + 2·(K+1) + F·(1 + ceil(N/8)) + V·(1 + 2·N) − B·bitsSaving(N)
 export function leafOverhead(n: number, shape: LeafShape): number {
   const k = shape.fixed + shape.var + shape.elided;
   const keyDir = shape.keyLen > 0 ? 2 : 2 * n;
-  return 1 + keyDir + 2 * (k + 1) + shape.fixed * (1 + Math.ceil(n / 8)) + shape.var * (1 + 2 * n);
+  return (
+    1 +
+    keyDir +
+    2 * (k + 1) +
+    shape.fixed * (1 + Math.ceil(n / 8)) +
+    shape.var * (1 + 2 * n) -
+    (shape.bits === 0 ? 0 : shape.bits * bitsSaving(n))
+  );
 }
 
 // payload is this node's serialized size (format.md "Leaf payload"): a leaf is Σ weights +

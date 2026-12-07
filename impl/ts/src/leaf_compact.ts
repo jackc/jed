@@ -20,7 +20,8 @@ export const REGION_PLAIN = 0;
 export const REGION_FOR = 1; // base plus offsets
 export const REGION_DICT = 2; // dictionary
 export const REGION_ARR = 4; // packed integer arrays
-// 6 is base plus offsets with exceptions (format v54): leaf_pfor.ts.
+// 6 is base plus offsets with exceptions (format v54): leaf_pfor.ts. 7 is a bool column's bits
+// (format v72): leaf_bits.ts.
 
 // leafPrefixLen is the length of the prefix a leaf of n keys stores once: the common prefix of its
 // first and last key (which every key between shares, keys being sorted) when storing it saves bytes

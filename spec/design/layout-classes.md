@@ -932,7 +932,7 @@ same kind of change as 7b, and every rule of 7b applies with these particulars:
    domain over either; never an array): the null bitmap of kind 0, then a **value bitmap** of
    `ceil(N/8)` bytes, **MSB-first** as the null bitmap is (record `i`'s bit is `0x80 >> (i mod 8)`
    of byte `i / 8`; a set bit is `true`); a NULL's value bit is zero, and the padding bits of the
-   last byte are zero. Any other bit pattern
+   value bitmap's last byte are zero (the null bitmap's are not read, as in kind 0). Any other bit pattern
    is `XX001`.
 2. **When it is taken.** Kind 0 for a `bool` column is `ceil(N/8) + N` bytes after the kind byte;
    kind 7 is `2·ceil(N/8)`. As for every kind, a region takes kind 7 exactly when it is smaller:

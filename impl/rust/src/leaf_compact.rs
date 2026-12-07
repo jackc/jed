@@ -7,7 +7,8 @@
 //! an integer-like column, the dictionary form of a string column, and the bit-packed form of an
 //! integer-array column. The encoder ([`super::encode_leaf_pax`]) makes each choice by the same
 //! arithmetic this module measures with, so a leaf measured from its decoded rows and the page it
-//! is written to agree.
+//! is written to agree. A `bool` column's bit region (kind 7, format v72) saves bytes by the record
+//! count alone, so its saving is part of [`leaf_base`], not of the content-dependent saving.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -36,6 +37,8 @@ pub(crate) const REGION_FOR: u8 = 1;
 pub(crate) const REGION_DICT: u8 = 2;
 /// Region kind 4: packed integer arrays. (Kinds 3 and 5 are reserved.)
 pub(crate) const REGION_ARR: u8 = 4;
+/// Region kind 7: a column of class `bool` as bits (format v72).
+pub(crate) const REGION_BITS: u8 = 7;
 
 /// A column a leaf may write as base plus offsets.
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +73,9 @@ pub(crate) struct LeafShape {
     pub(crate) item_cols: Vec<ItemCol>,
     /// The bytes the stored fixed-width columns add to every record.
     pub(crate) fixed_bytes: usize,
+    /// The stored columns of class `bool`, each a bit region from two records on ([`bit_eligible`]):
+    /// their saving depends on N alone, so [`leaf_base`] takes it.
+    pub(crate) bits: usize,
 }
 
 /// Whether a column's content payload is a resident value's string body verbatim: a scalar of a
@@ -138,6 +144,32 @@ pub(super) fn for_eligible(ty: &ColType) -> bool {
     }
 }
 
+/// Whether a stored column is of class `bool` — `boolean` (a domain over one included: the column
+/// resolves to its base) or a `bool`-class host type — and so is written as a bit region (kind 7,
+/// format v72; spec/fileformat/format.md "Leaf node"):
+///
+/// ```text
+/// kind byte 7 | null bitmap ⌈N/8⌉ | value bitmap ⌈N/8⌉
+/// ```
+///
+/// Both bitmaps are MSB-first (record `i`'s bit is `0x80 >> (i mod 8)` of byte `i / 8`); a set value
+/// bit is true, and a NULL's value bit and the last byte's padding bits are zero. The plain region
+/// spends `⌈N/8⌉ + N` bytes after the kind byte, this one `2·⌈N/8⌉`, so the saving is
+/// [`bits_saving`]`(N)`, a function of N alone. An elided key column is not stored, so the caller
+/// asks only of a stored one; an element, a field or a decimal slot is never of this type.
+pub(crate) fn bit_eligible(ty: &ColType) -> bool {
+    match ty {
+        ColType::Scalar(s) => s.is_bool(),
+        ColType::Host(e) => e.is_bool(),
+        _ => false,
+    }
+}
+
+/// The bytes a `bool` column of `n` records saves as a bit region: `n − ⌈n/8⌉`, 0 below two records.
+pub(crate) fn bits_saving(n: usize) -> usize {
+    n - n.div_ceil(8)
+}
+
 impl LeafShape {
     /// The shape of a tree with these value columns and no key facts: keys vary in length and no
     /// column is elided. An index tree (no columns) has this shape.
@@ -176,7 +208,7 @@ impl LeafShape {
                     .unwrap_or(0)
             };
         }
-        let (mut fixed, mut elided, mut fixed_bytes) = (0, 0, 0);
+        let (mut fixed, mut elided, mut fixed_bytes, mut bits) = (0, 0, 0, 0);
         let mut for_cols = Vec::new();
         let mut item_cols = Vec::new();
         for (c, ty) in col_types.iter().enumerate() {
@@ -187,6 +219,9 @@ impl LeafShape {
                 fixed_bytes += w;
                 if for_eligible(ty) {
                     for_cols.push(ForCol { col: c, w });
+                }
+                if bit_eligible(ty) {
+                    bits += 1;
                 }
             } else if string_payload(ty) {
                 item_cols.push(ItemCol { col: c, arr_w: 0 });
@@ -205,6 +240,7 @@ impl LeafShape {
             for_cols,
             item_cols,
             fixed_bytes,
+            bits,
             col_types,
         }
     }
@@ -237,9 +273,19 @@ pub(crate) fn index_shape() -> &'static Arc<LeafShape> {
 /// (fixed-width) or value directory (variable-width).
 ///
 /// `leaf_overhead(N, cols) = 1 + keyDir(N) + 2·(K+1) + F·(1 + ceil(N/8)) + V·(1 + 2·N)`
+///
+/// The bit regions' saving, a function of N alone, comes off in [`leaf_base`].
 pub(crate) fn leaf_overhead(n: usize, shape: &LeafShape) -> usize {
     let key_dir = if shape.key_len > 0 { 2 } else { 2 * n };
     1 + key_dir + 2 * (shape.k() + 1) + shape.fixed * (1 + n.div_ceil(8)) + shape.var * (1 + 2 * n)
+}
+
+/// A leaf of `n` records weighing `weights` (their `Σ record_size`), before its content-dependent
+/// savings: `weights + leaf_overhead(N, shape) − B·bits_saving(N)`, where `B` is the shape's stored
+/// `bool` columns (each a bit region from two records on, so a `bool` column's part is
+/// `1 + 2·⌈N/8⌉`). Never negative: each such column's records weigh N bytes.
+pub(crate) fn leaf_base(weights: usize, n: usize, shape: &LeafShape) -> usize {
+    weights + leaf_overhead(n, shape) - shape.bits * bits_saving(n)
 }
 
 /// The length of the prefix a leaf of `n` keys stores once: the common prefix of its first and
@@ -1413,7 +1459,7 @@ impl<'a> LeafScan<'a> {
             run.add(self, shape, row(m - 1), m - 1, true);
             // A half is no larger than its records and overhead, so a boundary whose bound decides
             // neither test is not measured.
-            let bound = prefix[m] + leaf_overhead(m, shape);
+            let bound = leaf_base(prefix[m], m, shape);
             if bound <= cap_bytes && (m_balanced.is_some() || 2 * bound < payload) {
                 m_max = Some(m);
                 continue;
@@ -1435,7 +1481,7 @@ impl<'a> LeafScan<'a> {
         };
         let mut run = RunningFacts::new(shape);
         let right = |run: &mut RunningFacts, m: usize| {
-            total - prefix[m] + leaf_overhead(n - m, shape)
+            leaf_base(total - prefix[m], n - m, shape)
                 - leaf_prefix_saving(n - m, key(m), key(n - 1))
                 - run.saving(shape, n - m)
         };

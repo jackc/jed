@@ -183,6 +183,7 @@ impl PackedLeaf {
                 RegionDir::Fixed { width, .. } | RegionDir::For { width, .. } => {
                     fixed += *width as u32
                 }
+                RegionDir::Bits { .. } => fixed += 1,
                 RegionDir::Var { ends, .. } => {
                     let mut lo = 0;
                     for (i, wi) in w.iter_mut().enumerate() {
@@ -238,6 +239,7 @@ impl PackedLeaf {
         let plain = match &self.dirs.regions[c] {
             RegionDir::Elided { .. } | RegionDir::Fixed { .. } | RegionDir::Var { .. } => return 0,
             RegionDir::For { width, .. } => 1 + n.div_ceil(8) + n * width,
+            RegionDir::Bits { .. } => 1 + n.div_ceil(8) + n,
             RegionDir::Dict { ends, body, codes } => {
                 let mut lens = [0usize; 256];
                 let mut lo = 0;

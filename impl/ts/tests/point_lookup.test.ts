@@ -37,7 +37,7 @@ test("bounded range + overlap over a multi-leaf tree", () => {
       pnodeRow(n),
       W,
       CAP,
-      { fixed: 1, var: 0, elided: 0, keyLen: 0, sizer: null },
+      { fixed: 1, var: 0, elided: 0, bits: 0, keyLen: 0, sizer: null },
       null,
     ); // one fixed-width value column
   assert.ok(m.nodeCount() > 1, "test needs a multi-leaf tree");

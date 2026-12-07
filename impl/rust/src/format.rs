@@ -219,7 +219,12 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // take every byte rule of `boolean` (the one-byte body, the fixed leaf slot, the body as an unframed
 // key, the scalar `=` GiST opclass); descriptor flags bit 6 on it is invalid
 // (spec/design/host-types.md §2.1, §8; layout-classes.md §13.7 7d).
-pub(crate) const FORMAT_VERSION: u16 = 71;
+// v72: one bit per `bool` value — a stored column of class `bool` (`boolean`, a `bool`-class host
+// type) of two or more records is region kind 7: the null bitmap, then a value bitmap of ⌈N/8⌉
+// bytes, MSB-first, set = true, a NULL's bit and the padding bits zero — saving N − ⌈N/8⌉ bytes,
+// which the leaf's size takes from its record count alone (spec/fileformat/format.md "Leaf node";
+// layout-classes.md §13.7 7e).
+pub(crate) const FORMAT_VERSION: u16 = 72;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -245,12 +250,12 @@ pub(crate) use commit_manifest::stamp_of;
 use leaf_compact::leaf_saving;
 use leaf_compact::{
     ArrAcc, DictAcc, ForFacts, Item, LEAF_FLAG_FIXED_KEY, LEAF_FLAG_PREFIX, REGION_ARR,
-    REGION_DICT, REGION_FOR, TAG_INLINE_BARE, arr_bits, arr_elem_width, arr_elems, arr_saving,
-    be_uint, dict_saving, for_kind1_saving, for_width, get_bits, leaf_prefix_len, put_be_uint,
-    put_bits, span_item,
+    REGION_BITS, REGION_DICT, REGION_FOR, TAG_INLINE_BARE, arr_bits, arr_elem_width, arr_elems,
+    arr_saving, be_uint, bit_eligible, bits_saving, dict_saving, for_kind1_saving, for_width,
+    get_bits, leaf_prefix_len, put_be_uint, put_bits, span_item,
 };
 pub(crate) use leaf_compact::{
-    DistinctGroup, LeafScan, LeafShape, LeafSizes, SplitFacts, index_shape, leaf_overhead,
+    DistinctGroup, LeafScan, LeafShape, LeafSizes, SplitFacts, index_shape, leaf_base,
     leaf_prefix_saving, string_payload,
 };
 #[cfg(test)]
@@ -5316,8 +5321,8 @@ fn encode_leaf_keys_len<K: AsRef<[u8]>>(
 
 /// Append stored column `c`'s region for `n` values (format.md "Leaf node"), led by its kind byte:
 /// the plain region of the column's class (kind 0), or base plus offsets (1), a dictionary (2),
-/// packed integer arrays (4) or base plus offsets with exceptions (6), each taken exactly when the
-/// size rule says it is smaller.
+/// packed integer arrays (4), base plus offsets with exceptions (6) or bits (7, a `bool` column),
+/// each taken exactly when the size rule says it is smaller.
 ///
 /// A fixed-width column gives `body` as `n` dense slots (zeros for NULL) and no `ends`; a
 /// variable-width column gives its tagged spans laid end to end in `body` (nothing for NULL) and
@@ -5335,6 +5340,28 @@ fn encode_region(
     let ty = &shape.col_types[c];
     let start = out.len();
     let push16 = |out: &mut Vec<u8>, v: usize| out.extend_from_slice(&(v as u16).to_be_bytes());
+    if bit_eligible(ty) && bits_saving(n) > 0 {
+        // A `bool` column as bits (format v72): the null bitmap, then the value bitmap. A NULL's
+        // slot is zero, so its value bit stays clear.
+        let nb = n.div_ceil(8);
+        out.push(REGION_BITS);
+        let bitmap = out.len();
+        out.resize(bitmap + 2 * nb, 0);
+        for i in 0..n {
+            let mask = 0x80u8 >> (i % 8);
+            if nulls[i] {
+                out[bitmap + i / 8] |= mask;
+            } else if body[i] != 0 {
+                out[bitmap + nb + i / 8] |= mask;
+            }
+        }
+        debug_assert_eq!(
+            out.len() - start,
+            1 + nb + n - bits_saving(n),
+            "a region's measured size"
+        );
+        return;
+    }
     if let Some(w) = fixed_value_width(ty) {
         let plain = 1 + n.div_ceil(8) + body.len();
         let mut narrow = None;
@@ -7091,6 +7118,13 @@ enum RegionDir {
         body: usize,
         codes: usize,
     },
+    /// A `bool` column as bits (kind 7): record `i`'s value is bit `i` of the value bitmap at
+    /// `bits`, MSB-first ([`PaxDirs::bit`]), read in place.
+    Bits {
+        /// Payload offsets of the null bitmap and of the value bitmap, each `ceil(N/8)` bytes.
+        bitmap: usize,
+        bits: usize,
+    },
     /// Packed integer arrays (kind 4): `N` count bytes at `counts`, and the elements as
     /// `element − base` in `bits` bits each from `data`. A value is decoded alone when read
     /// ([`PaxDirs::arr_value`]); `starts[k]` is the element index at which row
@@ -7270,9 +7304,9 @@ impl PaxDirs {
     fn is_null(&self, payload: &[u8], c: usize, i: usize) -> bool {
         match &self.regions[c] {
             RegionDir::Elided { .. } => false,
-            RegionDir::Fixed { bitmap, .. } | RegionDir::For { bitmap, .. } => {
-                payload[bitmap + i / 8] & (0x80 >> (i % 8)) != 0
-            }
+            RegionDir::Fixed { bitmap, .. }
+            | RegionDir::For { bitmap, .. }
+            | RegionDir::Bits { bitmap, .. } => payload[bitmap + i / 8] & (0x80 >> (i % 8)) != 0,
             RegionDir::Var { ends, .. } => {
                 let (lo, hi) = Self::dir_span(payload, *ends, i);
                 lo == hi
@@ -7315,10 +7349,21 @@ impl PaxDirs {
                 buf[..8].copy_from_slice(&self.for_value(payload, c, i).to_be_bytes());
                 &buf[8 - w..8]
             }
+            RegionDir::Bits { bits, .. } => {
+                buf[0] = Self::bit(payload, *bits, i);
+                &buf[..1]
+            }
             RegionDir::Var { .. } | RegionDir::Dict { .. } | RegionDir::Arr { .. } => {
                 unreachable!("a variable-width region has no slots")
             }
         }
+    }
+
+    /// Bit `i` of the value bitmap at `bits` (MSB-first): a bit region's present value `i`, 1 for
+    /// true and 0 for false — its one-byte slot.
+    #[inline]
+    fn bit(payload: &[u8], bits: usize, i: usize) -> u8 {
+        (payload[bits + i / 8] >> (7 - i % 8)) & 1
     }
 
     /// A base-plus-offsets value `(record i, column c)`: the base plus offset `i`, one load of the
@@ -7380,6 +7425,7 @@ impl PaxDirs {
     fn fixed_u64(&self, payload: &[u8], c: usize, i: usize) -> u64 {
         match &self.regions[c] {
             RegionDir::For { .. } => self.for_value(payload, c, i),
+            RegionDir::Bits { bits, .. } => Self::bit(payload, *bits, i) as u64,
             _ => {
                 let mut buf = [0u8; 16];
                 be_uint(self.slot(payload, c, i, &mut buf))
@@ -7503,7 +7549,10 @@ impl PaxDirs {
                 VarSpan::Page(body + lo, &payload[body + lo..body + hi])
             }
             RegionDir::Arr { .. } => VarSpan::Owned(self.arr_span(payload, c, i)),
-            RegionDir::Elided { .. } | RegionDir::Fixed { .. } | RegionDir::For { .. } => {
+            RegionDir::Elided { .. }
+            | RegionDir::Fixed { .. }
+            | RegionDir::For { .. }
+            | RegionDir::Bits { .. } => {
                 unreachable!("a fixed-width region has no spans")
             }
         }
@@ -7529,6 +7578,7 @@ impl PaxDirs {
         match &self.regions[c] {
             RegionDir::Elided { .. } => 0,
             RegionDir::Fixed { width, .. } | RegionDir::For { width, .. } => *width,
+            RegionDir::Bits { .. } => 1,
             RegionDir::Var { ends, .. } => {
                 let (lo, hi) = Self::dir_span(payload, *ends, i);
                 hi - lo
@@ -7800,6 +7850,13 @@ impl PackedLeaf {
                 RegionDir::Fixed { width, body, .. } => {
                     Cow::Borrowed(&payload[body + i * width..body + (i + 1) * width])
                 }
+                // A bit's one-byte slot is one of two constants: nothing is built.
+                RegionDir::Bits { bits, .. } => {
+                    Cow::Borrowed(match PaxDirs::bit(payload, *bits, i) {
+                        0 => &[0u8][..],
+                        _ => &[1u8][..],
+                    })
+                }
                 _ => Cow::Owned(
                     self.dirs
                         .slot(payload, c, i, slot_buf(&mut [0; 16], &mut Vec::new(), w))
@@ -8040,6 +8097,23 @@ fn parse_pax_leaf(payload: &[u8], n: usize, shape: &LeafShape) -> Result<PaxDirs
                     exc_shift: shift,
                     exc_mask: mask,
                 });
+            }
+            (REGION_BITS, Some(1)) if bit_eligible(ty) => {
+                // A `bool` column as bits: two bitmaps exactly, no NULL with its value bit set,
+                // and the value bitmap's padding bits past record N−1 clear (the null bitmap's
+                // padding is not read, as in kind 0 — format.md *Leaf node*).
+                let nb = n.div_ceil(8);
+                if p + 2 * nb != end {
+                    return Err(corrupt("PAX leaf bit region extent mismatch"));
+                }
+                let (bitmap, bits) = (p, p + nb);
+                if (0..nb).any(|j| payload[bits + j] & payload[bitmap + j] != 0) {
+                    return Err(corrupt("PAX leaf bit region sets a NULL's value bit"));
+                }
+                if !n.is_multiple_of(8) && payload[bits + nb - 1] & (0xFF >> (n % 8)) != 0 {
+                    return Err(corrupt("PAX leaf bit region sets a padding bit"));
+                }
+                regions.push(RegionDir::Bits { bitmap, bits });
             }
             (REGION_DICT, None) if string_payload(ty) => {
                 let d = read_u16(payload, &mut p)? as usize;
@@ -12492,7 +12566,7 @@ mod tests {
         assert!(saving > 0);
         assert_eq!(
             payload.len(),
-            weights + leaf_overhead(rows.len(), &shape) - saving,
+            leaf_base(weights, rows.len(), &shape) - saving,
             "the encoded leaf is the size the split rules measure"
         );
 
@@ -12516,6 +12590,7 @@ mod tests {
                 RegionDir::Elided { .. } => b'e',
                 RegionDir::Fixed { .. } => b'f',
                 RegionDir::For { .. } => b'o',
+                RegionDir::Bits { .. } => b'b',
                 RegionDir::Var { .. } => b'v',
                 RegionDir::Dict { .. } => b'd',
                 RegionDir::Arr { .. } => b'a',
@@ -12860,5 +12935,103 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A `bool` column's region (format.md "Leaf node" kind 7): one record stays plain (no saving),
+    /// two or more take kind 7 — the null bitmap, then the value bitmap, MSB-first, a NULL's bit and
+    /// the padding zero — and the size is the plain size less `N − ⌈N/8⌉`, which the leaf's base
+    /// takes from the shape. A parse reads the bits in place and refuses every other pattern
+    /// (`XX001`): a set padding bit, a NULL's value bit, a wrong extent, kind 7 on another column.
+    /// The goldens and integrity fixtures pin the same bytes across cores.
+    #[test]
+    fn bit_region_bytes_and_parse() {
+        let bool_ty = || ColType::Scalar(ScalarType::Bool);
+        let region = |vals: &[Option<bool>]| {
+            let shape = LeafShape::plain(vec![bool_ty()]);
+            let body: Vec<u8> = vals.iter().map(|v| u8::from(*v == Some(true))).collect();
+            let nulls: Vec<bool> = vals.iter().map(Option::is_none).collect();
+            let mut out = Vec::new();
+            encode_region(&shape, 0, vals.len(), &body, &[], &nulls, &mut out);
+            out
+        };
+        let (t, f) = (Some(true), Some(false));
+        assert_eq!(region(&[t]), [0, 0, 1], "one record stays plain");
+        assert_eq!(region(&[None]), [0, 0x80, 0], "one NULL stays plain");
+        assert_eq!(region(&[t, None]), [REGION_BITS, 0x40, 0x80]);
+        let vals = [t, f, t, None, f, t, t, t, None, t];
+        let n = vals.len();
+        let bits = region(&vals);
+        assert_eq!(bits, [REGION_BITS, 0x10, 0x80, 0xA7, 0x40]);
+        assert_eq!(1 + n.div_ceil(8) + n - bits.len(), bits_saving(n));
+        assert_eq!((bits_saving(0), bits_saving(1), bits_saving(2)), (0, 0, 1));
+
+        // The shape counts the stored bool columns (not an elided key, not an array), and the
+        // leaf's base takes their saving.
+        let shape = LeafShape::table(
+            vec![
+                ColType::Scalar(ScalarType::Bool),
+                bool_ty(),
+                ColType::Array(Box::new(bool_ty())),
+                bool_ty(),
+            ],
+            &[0],
+        );
+        assert_eq!(shape.bits, 2);
+        assert_eq!(
+            100 + leaf_compact::leaf_overhead(10, &shape) - leaf_base(100, 10, &shape),
+            2 * bits_saving(10)
+        );
+
+        // A whole leaf: flags fixed_key, a 1-byte key length, the keys, the column directory, the
+        // region.
+        let leaf = |region: &[u8]| {
+            let mut payload = vec![LEAF_FLAG_FIXED_KEY, 0, 1];
+            payload.extend((0..n).map(|i| i as u8));
+            let start = payload.len() + 4;
+            payload.extend_from_slice(&(start as u16).to_be_bytes());
+            payload.extend_from_slice(&((start + region.len()) as u16).to_be_bytes());
+            payload.extend_from_slice(region);
+            payload
+        };
+        let bool_shape = LeafShape::plain(vec![bool_ty()]);
+        let payload = leaf(&bits);
+        let dirs = parse_pax_leaf(&payload, n, &bool_shape).expect("a bool leaf parses");
+        for (i, v) in vals.iter().enumerate() {
+            assert_eq!(dirs.is_null(&payload, 0, i), v.is_none(), "row {i}");
+            if let Some(v) = v {
+                let mut buf = [0u8; 16];
+                assert_eq!(
+                    dirs.slot(&payload, 0, i, &mut buf),
+                    [u8::from(*v)],
+                    "row {i}"
+                );
+                assert_eq!(dirs.fixed_u64(&payload, 0, i), u64::from(*v), "row {i}");
+            }
+            assert_eq!(dirs.value_len(&payload, 0, i), 1);
+        }
+        let i16_shape = LeafShape::plain(vec![ColType::Scalar(ScalarType::Int16)]);
+        let corrupt =
+            |payload: &[u8], shape: &LeafShape, what: &str| match parse_pax_leaf(payload, n, shape)
+            {
+                Err(e) => assert_eq!(e.state, SqlState::DataCorrupted, "{what}"),
+                Ok(_) => panic!("{what}: parsed"),
+            };
+        corrupt(&payload, &i16_shape, "kind 7 on an i16 column");
+        for (what, at, bit) in [
+            ("a value padding bit", 4, 0x20),
+            ("a NULL's value bit", 3, 0x10),
+        ] {
+            let mut bad = bits.clone();
+            bad[at] |= bit;
+            corrupt(&leaf(&bad), &bool_shape, what);
+        }
+        corrupt(
+            &leaf(&bits[..bits.len() - 1]),
+            &bool_shape,
+            "a short extent",
+        );
+        let mut long = bits.clone();
+        long.push(0);
+        corrupt(&leaf(&long), &bool_shape, "a long extent");
     }
 }

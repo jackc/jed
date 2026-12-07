@@ -42,7 +42,7 @@ use crate::catalog::ColType;
 use crate::error::Result;
 use crate::format::{
     Cap, DistinctGroup, LazyView, LeafScan, LeafShape, LeafSizes, PackedLeaf, PageRef, SplitFacts,
-    leaf_overhead, leaf_prefix_saving,
+    leaf_base, leaf_prefix_saving,
 };
 use crate::leaf_vec::LeafVec;
 use crate::storage::Row;
@@ -619,7 +619,7 @@ impl Node {
 
     /// A leaf's payload before its content-dependent savings.
     fn plain_payload(&self, shape: &LeafShape) -> usize {
-        self.total_weight() + leaf_overhead(self.len(), shape)
+        leaf_base(self.total_weight(), self.len(), shape)
     }
 
     /// The bytes a **decoded** leaf's content-dependent encodings save: the shared key prefix and
@@ -1486,7 +1486,7 @@ fn leaf_split_point<'a>(
     group: Option<DistinctGroup>,
 ) -> LeafPlan {
     let n = weights.len();
-    let plain: usize = weights.iter().map(|&w| w as usize).sum::<usize>() + leaf_overhead(n, shape);
+    let plain = leaf_base(weights.iter().map(|&w| w as usize).sum::<usize>(), n, shape);
     if plain <= cap.c || n < 2 {
         return LeafPlan::whole(None);
     }
@@ -1546,9 +1546,9 @@ fn leaf_split_point<'a>(
     // Both stay monotone in `m`: a record added to a half adds at least its stored bytes, the
     // half's key prefix can only shorten, an offset width only widen, and a region's size is the
     // smallest of nondecreasing sizes (for kind 6 too: format.md "Leaf split (copy-up)").
-    let leftpayload = |m: usize| prefix[m] + leaf_overhead(m, shape) - facts.left(shape, m);
+    let leftpayload = |m: usize| leaf_base(prefix[m], m, shape) - facts.left(shape, m);
     let rightpayload =
-        |m: usize| (total - prefix[m]) + leaf_overhead(n - m, shape) - facts.right(shape, m);
+        |m: usize| leaf_base(total - prefix[m], n - m, shape) - facts.right(shape, m);
     let tabled = split_point(
         1,
         n - 1,

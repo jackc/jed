@@ -2010,3 +2010,56 @@ test("host_bool_table.jed: reads back, and is XX002 without the extension", () =
     db.close();
   }
 });
+
+// bool_bits_table.jed's statements (format v72, format.md "Leaf node" kind 7): 300 rows of three bool
+// columns, one of them the layouts extension's flag, over several 256-byte leaves whose split points
+// the bit regions' saving decides. Must match spec/fileformat/verify.rb's BOOL_BITS_TABLE and Go's
+// boolBitsGoldenSQL.
+const BOOL_BITS_GOLDEN_SQL = [
+  "CREATE TABLE t (id i32 PRIMARY KEY, a boolean, b boolean, f flag)",
+  "INSERT INTO t SELECT g, g % 3 = 0, CASE WHEN g <= 150 AND g % 9 = 0 THEN NULL ELSE g <= 150 END, " +
+    "CASE WHEN g % 4 = 0 THEN NULL ELSE g % 2 = 1 END FROM generate_series(1, 300) AS s(g)",
+];
+
+const BOOL_BITS_FIXTURE = specPath("fileformat/fixtures/bool_bits_table.jed");
+const BOOL_BITS_GOLDEN_PAGE_SIZE = 256;
+
+test("bool_bits_table.jed: the TS core writes the golden byte-identically", () => {
+  const db = new Engine(layoutsEnv());
+  db.pageSize = BOOL_BITS_GOLDEN_PAGE_SIZE;
+  for (const sql of BOOL_BITS_GOLDEN_SQL) execute(db, sql);
+  const image = toImage(db, BOOL_BITS_GOLDEN_PAGE_SIZE, 1n);
+  const want = new Uint8Array(readFileSync(BOOL_BITS_FIXTURE));
+  assert.ok(
+    bytesEqual(image, want),
+    `bool_bits_table.jed: serialized bytes differ (got ${image.length} B, want ${want.length} B)`,
+  );
+});
+
+// The golden reads back its bits, through a scan, a filter and a key lookup.
+test("bool_bits_table.jed: reads back", () => {
+  const path = join(scratch, "bool_bits.jed");
+  writeFileSync(path, readFileSync(BOOL_BITS_FIXTURE));
+  const db = openDatabase(path, { skipFsync: true, environment: layoutsEnv() });
+  try {
+    for (const [sql, want] of [
+      ["SELECT count(*), count(a), count(b), count(f) FROM t", "300|300|284|225"],
+      ["SELECT count(*) FROM t WHERE a", "100"],
+      ["SELECT count(*) FROM t WHERE b", "134"],
+      ["SELECT count(*) FROM t WHERE NOT b", "150"],
+      ["SELECT count(*) FROM t WHERE f = 'yes'", "150"],
+      [
+        "SELECT a, b, f FROM t WHERE id IN (8, 9, 151, 299, 300) ORDER BY id",
+        "false|true|NULL; true|NULL|yes; false|false|yes; false|false|yes; true|false|NULL",
+      ],
+    ] as const)
+      assert.equal(run(db, sql), want, sql);
+    for (const level of ["quick", "full"] as const) {
+      const r = db.integrityCheck("main", { level, maxFindings: 0, constraints: level === "full" });
+      assert.deepEqual(r.findings, [], level);
+      assert.deepEqual(r.skipped, [], level);
+    }
+  } finally {
+    db.close();
+  }
+});

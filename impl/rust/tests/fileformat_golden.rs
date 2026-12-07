@@ -3757,6 +3757,118 @@ fn host_bool_golden_read() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The statements that build bool_bits_table.jed. Must match spec/fileformat/verify.rb's
+/// BOOL_BITS_TABLE.
+const BOOL_BITS_GOLDEN_SQL: &[&str] = &[
+    "CREATE TABLE t (id i32 PRIMARY KEY, a boolean, b boolean, f flag)",
+    "INSERT INTO t SELECT g, g % 3 = 0, CASE WHEN g <= 150 AND g % 9 = 0 THEN NULL ELSE g <= 150 END, \
+     CASE WHEN g % 4 = 0 THEN NULL ELSE g % 2 = 1 END FROM generate_series(1, 300) AS s(g)",
+];
+
+/// bool_bits_table.jed (format v72, spec/fileformat/format.md "Leaf node" kind 7): 300 rows of three
+/// bool columns, one of them the layouts extension's flag, over several 256-byte leaves whose split
+/// points the bit regions' saving decides. Mirrors impl/go/host_bool_golden_test.go.
+fn bool_bits_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: layouts_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    for sql in BOOL_BITS_GOLDEN_SQL {
+        run(&mut db, sql);
+    }
+    db
+}
+
+/// The Rust core writes bool_bits_table.jed byte-identically.
+#[test]
+fn bool_bits_golden_write() {
+    let image = bool_bits_table_db().to_image(GOLDEN_PAGE_SIZE, 1).unwrap();
+    let want = fixture("bool_bits_table.jed");
+    assert!(
+        image == want,
+        "bool_bits_table.jed: Rust's image differs from the golden ({} vs {} bytes)",
+        image.len(),
+        want.len()
+    );
+}
+
+/// The golden reads back its bits, through a scan, a filter and a key lookup, and checks clean.
+#[test]
+fn bool_bits_golden_read() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("bool_bits_golden_{}.jed", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, fixture("bool_bits_table.jed")).unwrap();
+    let db = Database::open_with_options(
+        &path,
+        jed::OpenOptions {
+            environment: layouts_env(),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("open: {}", e.message));
+    let mut s = db.session(SessionOptions::default());
+    for (sql, want) in [
+        (
+            "SELECT count(*), count(a), count(b), count(f) FROM t",
+            "300|300|284|225",
+        ),
+        ("SELECT count(*) FROM t WHERE a", "100"),
+        ("SELECT count(*) FROM t WHERE b", "134"),
+        ("SELECT count(*) FROM t WHERE NOT b", "150"),
+        ("SELECT count(*) FROM t WHERE f = 'yes'", "150"),
+        (
+            "SELECT a, b, f FROM t WHERE id IN (8, 9, 151, 299, 300) ORDER BY id",
+            "false|true|NULL; true|NULL|yes; false|false|yes; false|false|yes; true|false|NULL",
+        ),
+    ] {
+        let rows = match s
+            .query_outcome(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        {
+            jed::Outcome::Query { rows, .. } => rows,
+            jed::Outcome::Statement { .. } => panic!("{sql}: expected rows"),
+        };
+        let got = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|v| match v {
+                        Value::Null => "NULL".to_string(),
+                        v => v.render(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(got, want, "{sql}");
+    }
+    let report = db
+        .integrity_check(
+            "main",
+            &jed::IntegrityCheckOptions {
+                level: jed::IntegrityLevel::Full,
+                max_findings: 0,
+                constraints: true,
+                cancel: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        report.ok() && report.skipped.is_empty(),
+        "{:#?} skipped {:#?}",
+        report.findings,
+        report.skipped
+    );
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// The Rust core writes host_layouts_table.jed byte-identically.
 #[test]
 fn host_layouts_golden_write() {
