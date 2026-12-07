@@ -55,6 +55,7 @@ import {
   parseHost,
   rtIsBytea,
   setBoolInputHook,
+  setFloatInputHook,
   setIntInputHook,
   UUID_HOST,
   UUID_RT,
@@ -1419,6 +1420,9 @@ export function parseFloatLiteral(s: string, ty: ScalarType): number {
   if (n === 0 && floatTextHasNonzeroDigit(t)) throw overflow(ty);
   return n;
 }
+
+// The preloaded floats' input is parseFloatLiteral (layout-classes.md §13.7 7f).
+setFloatInputHook(parseFloatLiteral);
 
 // floatTextHasNonzeroDigit reports whether a finite float literal's mantissa (the text before any
 // e/E) holds a non-zero digit — i.e. the literal names a non-zero value, so a parse to 0 is an

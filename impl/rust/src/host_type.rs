@@ -41,6 +41,15 @@ pub type HostBoolInput = Arc<dyn Fn(&str) -> Result<bool> + Send + Sync>;
 /// A bool-class host type's text output: its value → text. Must be a pure function of the value.
 pub type HostBoolOutput = Arc<dyn Fn(bool) -> String + Send + Sync>;
 
+/// A preloaded float's text input (layout-classes.md §13.7 7f): `float4in`/`float8in`, an `f32`'s
+/// value carried as the `f64` of its binary32 value. Crate-private: no host type claims a float
+/// class.
+pub(crate) type FloatInput = Arc<dyn Fn(&str) -> Result<f64> + Send + Sync>;
+
+/// A preloaded float's text output: `float4out`/`float8out`, the shortest round trip (float.md §9),
+/// an `f32`'s value narrowed on the way out.
+pub(crate) type FloatOutput = Arc<dyn Fn(f64) -> String + Send + Sync>;
+
 /// A host type's custom key (spec/design/host-types.md §2.3): a total function of a value's body
 /// whose bytes order and equate the type's values. It cannot fail.
 pub type HostTypeKey = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
@@ -474,7 +483,8 @@ pub struct HostTypeEntry {
     pub(crate) component_id: String,
     pub(crate) version: u32,
     /// The layout class (host-types.md §2.1, §8): its descriptor byte (layout_classes.toml `code`;
-    /// always one a host may claim — registration and the descriptor reader check it) and, for
+    /// one a host may claim — registration and the descriptor reader check it — or a preloaded
+    /// type's own class, the floats', layout-classes.md §13.7 7f) and, for
     /// `bytes(n)`, `n`. A placeholder carries the class its descriptor records, so its bytes stay
     /// readable (§9).
     pub(crate) layout: HostLayout,
@@ -484,6 +494,11 @@ pub struct HostTypeEntry {
     pub(crate) int_output: Option<HostIntOutput>,
     pub(crate) bool_input: Option<HostBoolInput>,
     pub(crate) bool_output: Option<HostBoolOutput>,
+    /// A preloaded float's input and output (layout-classes.md §13.7 7f): no host type claims a
+    /// float class, so they have no API type. An `f32`'s value is carried as the `f64` of its
+    /// binary32 value.
+    pub(crate) float_input: Option<FloatInput>,
+    pub(crate) float_output: Option<FloatOutput>,
     pub(crate) gist: Option<Arc<HostGistEntry>>,
     /// A registered custom-key type's key (host-types.md §2.3); `None` for every other type and for
     /// a placeholder, which never compares (its kind is in `layout`).
@@ -523,6 +538,8 @@ impl HostTypeEntry {
             int_output: None,
             bool_input: None,
             bool_output: None,
+            float_input: None,
+            float_output: None,
             gist: None,
             key: None,
             unavailable: Some(reason.into()),
@@ -558,9 +575,9 @@ impl HostTypeEntry {
     }
 
     /// The scalar a preloaded type's catalog family names (uuid: `ScalarType::Uuid`, bytea:
-    /// `ScalarType::Bytea`, the integers and the temporal types their own), the context a sibling
-    /// literal adapts to as to a built-in type (host-types.md §2.2); `None` for a host-registered
-    /// type.
+    /// `ScalarType::Bytea`, the integers, the temporal types, `boolean` and the floats their own),
+    /// the context a sibling literal adapts to as to a built-in type (host-types.md §2.2); `None`
+    /// for a host-registered type.
     pub(crate) fn family_scalar(&self) -> Option<ScalarType> {
         match self.type_code {
             UUID_TYPE_CODE => Some(ScalarType::Uuid),
@@ -570,12 +587,13 @@ impl HostTypeEntry {
     }
 
     /// The scalar of a preloaded type whose values keep their built-in inline form and whose catalog
-    /// type is that scalar (the integers, the temporal types and `boolean`, layout-classes.md §13.7
-    /// 7b, 7c, 7d):
+    /// type is that scalar (the integers, the temporal types, `boolean` and the floats,
+    /// layout-classes.md §13.7 7b, 7c, 7d, 7f):
     /// its values are never host values and it never runs on the host path. It is the type's own
     /// scalar, never its class's carrier (`date` is not `i32`; `time`, `timestamp` and
-    /// `timestamptz` are not `i64`). `None` for every other entry, `uuid` and `bytea` included
-    /// (their catalog type is the host path, their inline value forms notwithstanding).
+    /// `timestamptz` are not `i64`; `f32` is not `f64`). `None` for every other entry, `uuid` and
+    /// `bytea` included (their catalog type is the host path, their inline value forms
+    /// notwithstanding).
     pub(crate) fn inline_scalar(&self) -> Option<ScalarType> {
         self.inline_scalar_of(self.type_code)
     }
@@ -590,6 +608,8 @@ impl HostTypeEntry {
             TIMESTAMP_TYPE_CODE => Some(ScalarType::Timestamp),
             TIMESTAMPTZ_TYPE_CODE => Some(ScalarType::Timestamptz),
             BOOL_TYPE_CODE => Some(ScalarType::Bool),
+            F32_TYPE_CODE => Some(ScalarType::Float32),
+            F64_TYPE_CODE => Some(ScalarType::Float64),
             _ => None,
         }
     }
@@ -712,6 +732,8 @@ impl HostTypeEntry {
             int_output: self.int_output.clone(),
             bool_input: self.bool_input.clone(),
             bool_output: self.bool_output.clone(),
+            float_input: self.float_input.clone(),
+            float_output: self.float_output.clone(),
             gist: self.gist.clone(),
             key: self.key.clone(),
             unavailable: self.unavailable.clone(),
@@ -880,6 +902,8 @@ pub(crate) fn uuid_entry() -> &'static HostEntry {
             int_output: None,
             bool_input: None,
             bool_output: None,
+            float_input: None,
+            float_output: None,
             gist: None,
             key: None,
             unavailable: None,
@@ -929,6 +953,8 @@ pub(crate) fn bytea_entry() -> &'static HostEntry {
             int_output: None,
             bool_input: None,
             bool_output: None,
+            float_input: None,
+            float_output: None,
             gist: None,
             key: None,
             unavailable: None,
@@ -1090,6 +1116,8 @@ pub(crate) fn bool_entry() -> &'static HostEntry {
             int_output: None,
             bool_input: Some(Arc::new(crate::executor::parse_bool_literal)),
             bool_output: Some(Arc::new(|v: bool| if v { "t" } else { "f" }.to_string())),
+            float_input: None,
+            float_output: None,
             gist: None,
             key: None,
             unavailable: None,
@@ -1100,6 +1128,82 @@ pub(crate) fn bool_entry() -> &'static HostEntry {
             spill_id: OnceLock::new(),
         }))
     })
+}
+
+/// The stable type codes of `f32` and `f64` (format.md), the codes their preloaded entries persist
+/// by (layout-classes.md §13.7 7f): never a code-25 descriptor.
+pub(crate) const F32_TYPE_CODE: u8 = 13;
+pub(crate) const F64_TYPE_CODE: u8 = 12;
+
+/// The preloaded floats (layout-classes.md §13.7 7f, host-types.md §2.2): classes `float32` and
+/// `float64` from their scalars.toml rows (category `N`, `f64` the preferred one), `float4in` /
+/// `float8in` (the float literal parsing, float.md §4's spellings with its `22P02` and `22003`
+/// texts) and `float4out` / `float8out` (the shortest round trip, float.md §9) as their input and
+/// output, entered eleventh and twelfth after `boolean`. Like the integers' their values stay
+/// inline (`Value::Float32`, `Value::Float64`) and their catalog type stays `Type::Scalar` of their
+/// own scalar: the entries are type-level only, and the arithmetic, casts, promotion, aggregates,
+/// functions and renderings stay intrinsic (7f item 2). No host type may claim a float class.
+pub(crate) fn f32_entry() -> &'static HostEntry {
+    static F32: OnceLock<HostEntry> = OnceLock::new();
+    F32.get_or_init(|| {
+        preloaded_float_entry(
+            ScalarType::Float32,
+            F32_TYPE_CODE,
+            Arc::new(|text: &str| crate::executor::parse_f32_literal(text).map(f64::from)),
+            // An f32 value is carried widened; its output narrows it back (float4out).
+            Arc::new(|v: f64| crate::value::render_float_pg(v, true)),
+        )
+    })
+}
+
+/// The preloaded `f64` ([`f32_entry`]).
+pub(crate) fn f64_entry() -> &'static HostEntry {
+    static F64: OnceLock<HostEntry> = OnceLock::new();
+    F64.get_or_init(|| {
+        preloaded_float_entry(
+            ScalarType::Float64,
+            F64_TYPE_CODE,
+            Arc::new(crate::executor::parse_f64_literal),
+            Arc::new(|v: f64| crate::value::render_float_pg(v, false)),
+        )
+    })
+}
+
+/// A preloaded float's entry (layout-classes.md §13.7 7f): its class, category and preferred flag
+/// from its scalar's layout row, `input` and `output` as its I/O.
+fn preloaded_float_entry(
+    s: ScalarType,
+    type_code: u8,
+    input: FloatInput,
+    output: FloatOutput,
+) -> HostEntry {
+    let class = if s == ScalarType::Float32 {
+        LayoutClass::Float32
+    } else {
+        LayoutClass::Float64
+    };
+    HostEntry(Arc::new(HostTypeEntry {
+        name: s.canonical_name().to_string(),
+        component_id: "jed".to_string(),
+        version: 0,
+        layout: HostLayout::of_class(class, 0),
+        input: None,
+        output: None,
+        int_input: None,
+        int_output: None,
+        bool_input: None,
+        bool_output: None,
+        float_input: Some(input),
+        float_output: Some(output),
+        gist: None,
+        key: None,
+        unavailable: None,
+        type_code,
+        category: s.layout().category,
+        preferred: s.layout().preferred,
+        typmod: None,
+        spill_id: OnceLock::new(),
+    }))
 }
 
 /// A preloaded entry of an integer class whose values stay inline (an integer, a temporal type:
@@ -1127,6 +1231,8 @@ fn preloaded_inline_entry(
         int_output: Some(output),
         bool_input: None,
         bool_output: None,
+        float_input: None,
+        float_output: None,
         gist: None,
         key: None,
         unavailable: None,
@@ -1139,10 +1245,10 @@ fn preloaded_inline_entry(
 }
 
 /// The preloaded type the catalog family of scalar `s` names (`uuid`, `bytea`, `i16`, `i32`,
-/// `i64`, `date`, `time`, `timestamp`, `timestamptz`, `boolean` — host-types.md §2.2), or `None`.
-/// A body-held one (`uuid`, `bytea`) is the catalog type itself
-/// ([`crate::types::Type::of_scalar`]); an integer's, a temporal type's or `boolean`'s catalog type
-/// is its own scalar, bound to this entry.
+/// `i64`, `date`, `time`, `timestamp`, `timestamptz`, `boolean`, `f32`, `f64` — host-types.md
+/// §2.2), or `None`. A body-held one (`uuid`, `bytea`) is the catalog type itself
+/// ([`crate::types::Type::of_scalar`]); an integer's, a temporal type's, `boolean`'s or a float's
+/// catalog type is its own scalar, bound to this entry.
 pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
     match s {
         ScalarType::Uuid => Some(uuid_entry()),
@@ -1155,12 +1261,14 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
         ScalarType::Timestamp => Some(timestamp_entry()),
         ScalarType::Timestamptz => Some(timestamptz_entry()),
         ScalarType::Bool => Some(bool_entry()),
+        ScalarType::Float32 => Some(f32_entry()),
+        ScalarType::Float64 => Some(f64_entry()),
         _ => None,
     }
 }
 
 /// The body-held preloaded type named `name` (the canonical name; neither `uuid` nor `bytea` has an
-/// alias), if any. The integers, the temporal types and `boolean` are named through
+/// alias), if any. The integers, the temporal types, `boolean` and the floats are named through
 /// [`ScalarType::from_name`] (their aliases included) and answer there as the built-in scalar each
 /// is bound to.
 pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
@@ -1212,7 +1320,8 @@ impl HostLayout {
         kind: HOST_KIND_CLASS,
     };
 
-    /// The layout of class `c` (a class a host may claim) with width `width` (`bytes(n)` only).
+    /// The layout of class `c` (a class a host may claim, or a preloaded float's) with width `width`
+    /// (`bytes(n)` only).
     pub(crate) fn of_class(c: LayoutClass, width: u8) -> HostLayout {
         HostLayout {
             code: crate::layout::class_info(c).code,
@@ -1232,10 +1341,10 @@ impl HostLayout {
         self.kind != HOST_KIND_NOT_COMPARABLE
     }
 
-    /// The class. The code is always one a host may claim (registration and the descriptor reader
-    /// check it).
+    /// The class. The code is one a host may claim (registration and the descriptor reader check
+    /// it), or a preloaded type's own class (the floats', layout-classes.md §13.7 7f).
     pub(crate) fn class(&self) -> LayoutClass {
-        crate::layout::host_class_of_code(self.code).unwrap_or(LayoutClass::Varbytes)
+        crate::layout::class_of_code(self.code).unwrap_or(LayoutClass::Varbytes)
     }
 
     /// Whether the class is an integer class.
@@ -1351,8 +1460,9 @@ impl Eq for SigType {}
 
 impl SigType {
     /// The signature type of a type entry. A preloaded type is the built-in scalar its catalog
-    /// family names (`uuid`, `bytea`, the integers, the temporal types), as a host function
-    /// declares it by name (host-types.md §2.2), so a persisted signature writes the same bytes.
+    /// family names (`uuid`, `bytea`, the integers, the temporal types, `boolean`, the floats), as a
+    /// host function declares it by name (host-types.md §2.2), so a persisted signature writes the
+    /// same bytes.
     pub(crate) fn of_entry(e: &HostTypeEntry) -> SigType {
         if let Some(s) = e.family_scalar() {
             return SigType::Scalar(s);
@@ -1708,6 +1818,8 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         int_output: None,
         bool_input: None,
         bool_output: None,
+        float_input: None,
+        float_output: None,
         gist: None,
         key: None,
         unavailable: Some("a value built by name".to_string()),
@@ -1866,6 +1978,16 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
         // The preloaded boolean: boolin straight to the inline value, never a host value
         // (layout-classes.md §13.7 7d).
         return Ok(Value::Bool(crate::executor::parse_bool_literal(text)?));
+    }
+    if let Some(input) = &e.float_input {
+        // A preloaded float: float4in/float8in straight to its own scalar's inline value, never a
+        // host value (layout-classes.md §13.7 7f); no host type claims a float class.
+        let f = input(text)?;
+        return Ok(if e.type_code == F32_TYPE_CODE {
+            Value::Float32(f as f32)
+        } else {
+            Value::Float64(f)
+        });
     }
     if let Some(s) = e.inline_scalar() {
         // An inline preloaded type (an integer, a temporal type): its input straight to its own
@@ -2203,6 +2325,8 @@ impl HostTypeRegistry {
             int_output: t.int_output,
             bool_input: t.bool_input,
             bool_output: t.bool_output,
+            float_input: None,
+            float_output: None,
             gist: None,
             key: t.key,
             unavailable: None,
@@ -2616,5 +2740,117 @@ mod tests {
         assert_eq!(parse_host(e, "o").unwrap_err().code(), "22P02");
         let out = e.bool_output.as_ref().unwrap();
         assert_eq!((out(true).as_str(), out(false).as_str()), ("t", "f"));
+    }
+
+    /// f32 and f64 are the preloaded types of classes float32 and float64 (layout-classes.md
+    /// §13.7 7f): their entries are type-level only, their catalog type is their own scalar bound
+    /// to the entry (f32 is never f64, and neither is an integer), their input is float4in/float8in
+    /// (22P02, 22003) and their output the shortest round trip, their values stay inline, and the
+    /// float classes stay closed to host types. The SQL and host-API side is tests/host_types.rs
+    /// `floats_are_preloaded_types`. Mirrors impl/go TestFloatsArePreloadedTypes.
+    #[test]
+    fn floats_are_preloaded_entries() {
+        let registry = HostTypeRegistry::default();
+        for (e, s, code, class, preferred, aliases) in [
+            (
+                f32_entry(),
+                ScalarType::Float32,
+                13,
+                LayoutClass::Float32,
+                false,
+                &["real", "float4"][..],
+            ),
+            (
+                f64_entry(),
+                ScalarType::Float64,
+                12,
+                LayoutClass::Float64,
+                true,
+                &["double precision", "float", "float8"][..],
+            ),
+        ] {
+            let name = s.canonical_name();
+            assert!(e.preloaded() && e.unavailable.is_none(), "{name}");
+            assert_eq!(e.name, name);
+            assert_eq!(e.inline_scalar(), Some(s), "{name}");
+            assert_eq!(e.family_scalar(), Some(s), "{name}");
+            assert_eq!(e.type_code, code, "{name}");
+            assert_eq!(
+                e.type_code,
+                crate::format::type_code_for_scalar(s),
+                "{name}"
+            );
+            // The entry's class is its own (class_of_code answers every class), and a host may
+            // not claim it (7f item 4).
+            assert_eq!(e.class(), class, "{name}");
+            assert!(!crate::layout::class_info(class).host, "{name}");
+            assert_eq!(crate::layout::host_class_of_code(e.layout.code), None);
+            assert!(!e.is_int() && !e.is_bool() && !e.is_uuid() && !e.is_bytea());
+            assert!(
+                Arc::ptr_eq(&preloaded_of_scalar(s).unwrap().0, &e.0),
+                "{name}"
+            );
+            assert_eq!((e.category, e.preferred), (b'N', preferred), "{name}");
+            // The catalog type is the scalar, never the host path; the signature type is the scalar.
+            assert_eq!(Type::of_entry(e), Type::Scalar(s), "{name}");
+            assert_eq!(Type::of_scalar(s), Type::Scalar(s), "{name}");
+            let t = Type::of_scalar(s);
+            assert!(!t.is_host() && t.is_float() && !t.is_integer(), "{name}");
+            assert_eq!(SigType::of_entry(e), SigType::Scalar(s), "{name}");
+            for n in std::iter::once(name).chain(aliases.iter().copied()) {
+                assert_eq!(ScalarType::from_name(n), Some(s), "{n}");
+                assert_eq!(registry.sig_type(n).unwrap(), SigType::Scalar(s), "{n}");
+                assert!(builtin_type_name(n), "{n}");
+                assert!(registry.named(n).is_none(), "{n} is not on the host path");
+            }
+            // The input is float4in/float8in, the output the shortest round trip; the value is
+            // the type's own inline form.
+            let out = e.float_output.as_ref().unwrap();
+            for (text, want) in [
+                (" 1.5 ", "1.5"),
+                ("0.1", "0.1"),
+                ("-Infinity", "-Infinity"),
+                ("nan", "NaN"),
+                ("-0", "-0"),
+            ] {
+                let v = parse_host(e, text).unwrap();
+                let f = match v {
+                    Value::Float32(f) if s == ScalarType::Float32 => f64::from(f),
+                    Value::Float64(f) if s == ScalarType::Float64 => f,
+                    ref v => panic!("{name} input {text:?}: {v:?}"),
+                };
+                assert_eq!(v.render(), want, "{name} input {text:?}");
+                assert_eq!(out(f), want, "{name} output {text:?}");
+            }
+            let err = parse_host(e, "x").unwrap_err();
+            assert_eq!(err.code(), "22P02", "{name} input x");
+            assert_eq!(
+                err.message,
+                format!("invalid input syntax for type {name}: \"x\"")
+            );
+            assert_eq!(
+                parse_host(e, "1e400").unwrap_err().code(),
+                "22003",
+                "{name} input 1e400"
+            );
+            let want = if s == ScalarType::Float32 {
+                "0.1"
+            } else {
+                "0.10000000149011612"
+            };
+            assert_eq!(out(f64::from(0.1f32)), want, "{name} output");
+        }
+        assert_eq!(parse_host(f32_entry(), "1e40").unwrap_err().code(), "22003");
+        // f32 is never f64, nor either an integer of its width.
+        assert_ne!(
+            Type::of_scalar(ScalarType::Float32),
+            Type::of_scalar(ScalarType::Float64)
+        );
+        assert_ne!(
+            SigType::of_entry(f32_entry()),
+            SigType::of_entry(f64_entry())
+        );
+        assert_ne!(f32_entry().class(), i32_entry().class());
+        assert_ne!(f64_entry().class(), i64_entry().class());
     }
 }

@@ -177,10 +177,34 @@ impl ScalarType {
 }
 
 /// The class a host type descriptor's class byte names, when a host may claim it
-/// (layout_classes.toml `code` and `host`; host-types.md §8).
+/// (layout_classes.toml `code` and `host`; host-types.md §8): a descriptor is read only after this
+/// admits its byte.
 pub(crate) fn host_class_of_code(code: u8) -> Option<LayoutClass> {
     HOST_CLASS_BY_CODE[code as usize]
 }
+
+/// The class a class byte names, every class answered (layout_classes.toml `code`): a preloaded
+/// type's entry records its class's code even where no host may claim it (the floats',
+/// layout-classes.md §13.7 7f). Whether a host may claim it is [`host_class_of_code`]'s question.
+pub(crate) fn class_of_code(code: u8) -> Option<LayoutClass> {
+    CLASS_BY_CODE[code as usize]
+}
+
+/// [`class_of_code`] as a table indexed by the code, built once from [`LAYOUT_CLASSES`] (asked per
+/// value on hot paths through [`crate::host_type::HostLayout::class`]). The first class claiming a
+/// code wins, as a search in declaration order would find.
+const CLASS_BY_CODE: [Option<LayoutClass>; 256] = {
+    let mut table = [None; 256];
+    let mut i = 0;
+    while i < LAYOUT_CLASSES.len() {
+        let c = &LAYOUT_CLASSES[i];
+        if table[c.code as usize].is_none() {
+            table[c.code as usize] = Some(c.class);
+        }
+        i += 1;
+    }
+    table
+};
 
 /// [`host_class_of_code`] as a table indexed by the code, built once from [`LAYOUT_CLASSES`]: a host
 /// value's class is asked per value on hot paths, so the lookup is a load, not a search. The first

@@ -1721,6 +1721,208 @@ fn host_type_bool_class() {
     assert_eq!(h.bool_value(true).as_host_int(), None);
 }
 
+/// f32 and f64 are the preloaded types of classes float32 and float64 (layout-classes.md §13.7
+/// 7f): their names (aliases included) are built-in names, their values stay inline and are never
+/// host values, a host function over one resolves and receives the inline value, and each type's
+/// identity is its own (f32 is never f64, and neither is an integer). A reopen keeps `real`,
+/// `double precision` and `f32[]` columns bound to their own entries. The entries themselves are
+/// src/host_type.rs `floats_are_preloaded_entries`. Mirrors impl/go TestFloatsArePreloadedTypes.
+#[test]
+fn floats_are_preloaded_types() {
+    let b = Environment::builder();
+    for name in [
+        "f32",
+        "f64",
+        "real",
+        "float4",
+        "float",
+        "float8",
+        "double precision",
+    ] {
+        let state = state_of(b.clone().register_type(num_type(name, HostIntClass::Int64)));
+        if !name.contains(' ') {
+            assert_eq!(state, "42710", "register_type({name})");
+        } else {
+            // A multi-word alias is not a host type name at all (42602 before the built-in check).
+            assert_ne!(state, "", "register_type({name:?}) succeeded");
+        }
+    }
+    let saw = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let (seen64, seen32) = (saw.clone(), saw.clone());
+    let mut b = b
+        .register_type(num_type("n64", HostIntClass::Int64))
+        .unwrap();
+    for f in [
+        HostFunction::new(
+            "f64_twice",
+            vec!["double precision"],
+            "f64",
+            Box::new(move |a: &[Value]| {
+                seen64.lock().unwrap().push(a[0].clone());
+                match a[0] {
+                    Value::Float64(f) => Ok(Value::Float64(2.0 * f)),
+                    ref v => panic!("f64_twice({v:?})"),
+                }
+            }),
+        ),
+        HostFunction::new(
+            "f32_half",
+            vec!["real"],
+            "f32",
+            Box::new(move |a: &[Value]| {
+                seen32.lock().unwrap().push(a[0].clone());
+                match a[0] {
+                    Value::Float32(f) => Ok(Value::Float32(f / 2.0)),
+                    ref v => panic!("f32_half({v:?})"),
+                }
+            }),
+        ),
+        HostFunction::new(
+            "f32_to_f64",
+            vec!["f32"],
+            "f64",
+            Box::new(|a: &[Value]| match a[0] {
+                Value::Float32(f) => Ok(Value::Float64(f64::from(f))),
+                ref v => panic!("f32_to_f64({v:?})"),
+            }),
+        ),
+    ] {
+        b = b.register_function(f).unwrap();
+    }
+    // A cast between two floats is between two built-in types.
+    assert_eq!(
+        state_of(
+            b.clone()
+                .register_cast("f32", "f64", "f32_to_f64", CastContext::Explicit)
+        ),
+        "0A000",
+        "register_cast(f32, f64)"
+    );
+    let env = b.build();
+    let path = tmp("float_preloaded.jed");
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                environment: env.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id i32 PRIMARY KEY, r real, d double precision, fa f32[], n n64)",
+        "INSERT INTO t VALUES (1, 1.5, 21, '{0.1,NaN}', '7')",
+    ] {
+        assert_eq!(run(&db, sql), "", "{sql}");
+    }
+    db.close().unwrap();
+
+    let db = open(&path, env);
+    let one = |sql: &str| -> Value {
+        let mut s = db.session(SessionOptions::default());
+        match s.query_outcome(sql, &[]) {
+            Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    for sql in [
+        "SELECT f64_twice(21)",
+        "SELECT f64_twice(d) FROM t",
+        "SELECT f64_twice(21::f64)",
+    ] {
+        saw.lock().unwrap().clear();
+        let v = one(sql);
+        assert_eq!(v, Value::Float64(42.0), "{sql}");
+        assert_eq!(v.host_type_name(), None, "{sql}");
+        assert_eq!(v.host_body(), None, "{sql}");
+        assert_eq!(v.render(), "42", "{sql}");
+        assert_eq!(
+            *saw.lock().unwrap(),
+            vec![Value::Float64(21.0)],
+            "{sql}: the argument is an inline f64"
+        );
+    }
+    saw.lock().unwrap().clear();
+    let v = one("SELECT f32_half(r) FROM t");
+    assert_eq!(v, Value::Float32(0.75));
+    assert_eq!(v.host_type_name(), None);
+    assert_eq!(v.render(), "0.75");
+    assert_eq!(
+        *saw.lock().unwrap(),
+        vec![Value::Float32(1.5)],
+        "the argument is an inline f32"
+    );
+    let v = one("SELECT r FROM t");
+    assert_eq!(v, Value::Float32(1.5));
+    assert_eq!(v.host_type_name(), None);
+    assert_eq!(one("SELECT d FROM t").as_host_int(), None);
+    assert_eq!(one("SELECT n FROM t").host_type_name(), Some("n64"));
+    // A host type compared with or stored into a float is 42804 (layout-classes.md §13.7 7f
+    // item 4).
+    for sql in [
+        "SELECT n = d FROM t",
+        "SELECT d = n FROM t",
+        "SELECT n = r FROM t",
+        "UPDATE t SET d = n",
+        "UPDATE t SET n = d",
+    ] {
+        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+    }
+    // The float(p) precision typmod stays unaccepted (float.md §2).
+    assert_eq!(exec_state(&db, "SELECT 1::float(53)", &[]), "0A000");
+    // The column types after the reopen: each is its own scalar (f32 is never f64, nor i32).
+    {
+        use jed::types::{ScalarType, Type};
+        let t = db.table("t").expect("table t");
+        assert_eq!(
+            t.columns[1].ty,
+            Type::Scalar(ScalarType::Float32),
+            "column r"
+        );
+        assert_eq!(
+            t.columns[2].ty,
+            Type::Scalar(ScalarType::Float64),
+            "column d"
+        );
+        assert_eq!(
+            t.columns[3].ty,
+            Type::Array(Box::new(Type::Scalar(ScalarType::Float32))),
+            "column fa"
+        );
+        for i in [1, 2] {
+            let ty = &t.columns[i].ty;
+            assert!(!ty.is_host() && ty.is_float() && !ty.is_integer(), "{ty:?}");
+        }
+    }
+    assert_eq!(
+        run(
+            &db,
+            "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"
+        ),
+        "i32; f32; f64; f32[]; n64"
+    );
+    // DDL over the names answers as over any built-in type name (here bool).
+    for ddl in [
+        "DROP TYPE {}",
+        "ALTER TYPE {} ADD VALUE 'x'",
+        "ALTER TYPE {} RENAME TO z",
+        "CREATE TYPE {} AS ENUM ('a')",
+    ] {
+        let want = exec_state(&db, &ddl.replace("{}", "bool"), &[]);
+        for name in ["f32", "f64", "real", "float8"] {
+            let got = exec_state(&db, &ddl.replace("{}", name), &[]);
+            assert_eq!(
+                got, want,
+                "{ddl}: {name} answers {got:?}, bool answers {want:?}"
+            );
+        }
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
 /// boolean is the tenth preloaded type, of class bool (layout-classes.md §13.7 7d): its names are
 /// built-in names, its values stay inline and are never host values, a host function over it
 /// receives the inline value, and a host type of the bool class is not boolean. The entry itself

@@ -22,7 +22,14 @@ import { type ZoneRef, renderTimestamptzIn } from "./timezone.ts";
 import { type JsonNode, jsonNodeCmp, jsonbOut } from "./json.ts";
 import { type EnumLabel, compareSortKeys } from "./enum_type.ts";
 import type { HostTypeEntry } from "./host_type.ts";
-import { BYTEA_HOST, hostCmp, hostOutput, UUID_HOST, uuidHostValue } from "./host_type.ts";
+import {
+  BYTEA_HOST,
+  hostCmp,
+  hostOutput,
+  setFloatOutputHook,
+  UUID_HOST,
+  uuidHostValue,
+} from "./host_type.ts";
 import { parseUuid, renderUuid } from "./uuid.ts";
 import { decodeHexPairs, filledPrefix, hexVal, parseByteaHex, renderByteaHex } from "./bytea.ts";
 
@@ -1438,6 +1445,9 @@ export function renderFloatPg(n: number, is32: boolean): string {
   }
   return neg ? `-${body}` : body;
 }
+
+// The preloaded floats' output is renderFloatPg (layout-classes.md §13.7 7f).
+setFloatOutputHook(renderFloatPg);
 
 // eq3 is three-valued equality. NULL compared with anything (including NULL) is
 // UNKNOWN — equality is not reflexive across NULL (CLAUDE.md §4). Integers compare by

@@ -26,6 +26,8 @@ import {
   TIMESTAMP_HOST,
   TIMESTAMPTZ_HOST,
   BOOL_HOST,
+  F32_HOST,
+  F64_HOST,
 } from "./host_type.ts";
 
 export type ScalarType =
@@ -539,9 +541,9 @@ export function roundToWidth(ty: ScalarType, v: number): number {
 // boring/explicit style (CLAUDE.md §10) — never methods on the union. As of slice S1 no composite
 // can yet be created; scalar-only paths call typeScalar(t).
 export type Type =
-  // A built-in scalar. `entry` is the preloaded registry entry an integer, a temporal type or boolean
-  // is bound to (i16, i32, i64, date, time, timestamp, timestamptz, boolean — layout-classes.md
-  // §13.7 7b, 7c, 7d):
+  // A built-in scalar. `entry` is the preloaded registry entry an integer, a temporal type, boolean
+  // or a float is bound to (i16, i32, i64, date, time, timestamp, timestamptz, boolean, f32, f64 —
+  // layout-classes.md §13.7 7b, 7c, 7d, 7f):
   // the type-level binding (the registry's names, the class, persistence by stable code), read only
   // where a type's identity is asked. Every scalar reader reads `scalar`, the type's own scalar, so
   // a preloaded type's identity is never its class's carrier. Its values stay inline; the type is
@@ -611,8 +613,8 @@ function byteaT(): Type {
   return byteaType;
 }
 
-// The catalog types of the inline preloaded types, the integers, the temporal types and boolean
-// (layout-classes.md §13.7 7b, 7c, 7d): a scalar Type bound to its entry. Built on first use (the import
+// The catalog types of the inline preloaded types, the integers, the temporal types, boolean and the
+// floats (layout-classes.md §13.7 7b, 7c, 7d, 7f): a scalar Type bound to its entry. Built on first use (the import
 // cycle, as uuidT), then shared; never mutated.
 type InlineScalar =
   | "i16"
@@ -622,7 +624,9 @@ type InlineScalar =
   | "time"
   | "timestamp"
   | "timestamptz"
-  | "boolean";
+  | "boolean"
+  | "f32"
+  | "f64";
 let inlineTypes: Record<InlineScalar, Type> | null = null;
 function inlineT(s: InlineScalar): Type {
   if (inlineTypes === null) {
@@ -635,13 +639,15 @@ function inlineT(s: InlineScalar): Type {
       timestamp: { kind: "scalar", scalar: "timestamp", entry: TIMESTAMP_HOST },
       timestamptz: { kind: "scalar", scalar: "timestamptz", entry: TIMESTAMPTZ_HOST },
       boolean: { kind: "scalar", scalar: "boolean", entry: BOOL_HOST },
+      f32: { kind: "scalar", scalar: "f32", entry: F32_HOST },
+      f64: { kind: "scalar", scalar: "f64", entry: F64_HOST },
     };
   }
   return inlineTypes[s];
 }
 
 // hostT builds a Type from a registered (or placeholder) entry: a host Type, or an inline preloaded
-// type's (an integer's, a temporal type's, boolean's) own scalar Type.
+// type's (an integer's, a temporal type's, boolean's, a float's) own scalar Type.
 export function hostT(e: HostTypeEntry): Type {
   if (e.inline) return scalarT(e.scalar!);
   if (e === UUID_HOST) return uuidT();
@@ -690,7 +696,8 @@ export function typeHasHost(t: Type): boolean {
 
 // typePreloaded reports a preloaded type on the host-type path (uuid, bytea — host-types.md §2.2): a
 // built-in type whose values are host values, persisted by its stable type code. The preloaded
-// integers, temporal types and boolean are scalar Types bound to their entries, never counted here.
+// integers, temporal types, boolean and floats are scalar Types bound to their entries, never
+// counted here.
 export function typePreloaded(t: Type): boolean {
   return t.kind === "host" && t.entry !== null && t.entry.preloaded();
 }
@@ -729,9 +736,10 @@ export function recordT(fields: RecordField[]): Type {
 
 // scalarT wraps a ScalarType as a Type.
 // The scalar a preloaded type's catalog family names ("uuid", "bytea") is that type (host-types.md
-// §2.2). An integer, a temporal type or boolean is bound to its preloaded entry and keeps its own
-// scalar beside it (layout-classes.md §13.7 7b, 7c, 7d): its values stay inline, so it is a scalar Type to every
-// reader, and its identity is its own scalar, never its class's carrier (date is never i32).
+// §2.2). An integer, a temporal type, boolean or a float is bound to its preloaded entry and keeps its
+// own scalar beside it (layout-classes.md §13.7 7b, 7c, 7d, 7f): its values stay inline, so it is a
+// scalar Type to every reader, and its identity is its own scalar, never its class's carrier (date is
+// never i32; f32 is never f64).
 export function scalarT(s: ScalarType): Type {
   switch (s) {
     case "uuid":
@@ -746,6 +754,8 @@ export function scalarT(s: ScalarType): Type {
     case "timestamp":
     case "timestamptz":
     case "boolean":
+    case "f32":
+    case "f64":
       return inlineT(s);
     default:
       return { kind: "scalar", scalar: s };

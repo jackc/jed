@@ -9,7 +9,7 @@
 // errors, typmod_in's error mapping, the descriptor's typmod surviving a reopen, and a use recorded
 // with a typmod reopened under a registration without one; and, for the bool class (layout-classes.md
 // §13.7 7d), its registration errors, value forms and parameter binding, boolean as a preloaded type,
-// and the host_bool_table.jed golden (format v71).
+// and the host_bool_table.jed golden (format v71); and the floats as preloaded types (7f).
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,6 +39,9 @@ import {
   BOOL_HOST,
   bodyPreloadedOfScalar,
   DATE_HOST,
+  F32_HOST,
+  F64_HOST,
+  HOST_CLASS_CODE_OK,
   I16_HOST,
   I32_HOST,
   I64_HOST,
@@ -54,12 +57,15 @@ import { hostT, scalarT, scalarTypeFromName, typeScalar } from "../src/types.ts"
 import {
   boolValue,
   dateValue,
+  float32Value,
+  float64Value,
   intValue,
   render,
   textValue,
   timestamptzValue,
   timestampValue,
 } from "../src/value.ts";
+import { LAYOUT_CLASSES } from "../src/layout_gen.ts";
 import { specPath } from "./tomlmini.ts";
 import { bytesEqual } from "./util.ts";
 
@@ -1786,6 +1792,232 @@ test("boolean is a preloaded type", () => {
       "42710",
       `registerType(${name})`,
     );
+  }
+});
+
+// f32 and f64 are the preloaded types of classes float32 and float64 (layout-classes.md §13.7 7f):
+// their names (aliases included) are built-in names, their values stay inline and are never host
+// values, a host function over one resolves and receives the inline value, and each type's identity
+// is its own (f32 is never f64, and neither is an integer). Mirrors Go's TestFloatsArePreloadedTypes.
+test("the floats are preloaded types", () => {
+  for (const [e, st, code, cls, preferred, aliases, intSibling] of [
+    [F32_HOST, "f32", 13, "float32", false, ["real", "float4"], I32_HOST],
+    [F64_HOST, "f64", 12, "float64", true, ["double precision", "float", "float8"], I64_HOST],
+  ] as const) {
+    assert.ok(
+      e.preloaded() &&
+        e.inline &&
+        e.scalar === st &&
+        e.typeCode === code &&
+        e.cls === cls &&
+        e.name === st,
+      `${st}: entry`,
+    );
+    assert.equal(e.typeCode, typeCodeForScalar(st), `${st}: stable code`);
+    assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
+    assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
+    assert.ok(e.cls !== intSibling.cls, `${st}: not an integer class`);
+    // The float classes stay closed to host types (7f item 4).
+    assert.ok(
+      !LAYOUT_CLASSES.find((c) => c.name === cls)!.host && !HOST_CLASS_CODE_OK.has(e.classCode),
+      `${st}: class open to host types`,
+    );
+    assert.equal(
+      validHostDescriptor("x", "c", e.classCode, 0, 0),
+      false,
+      `${st}: a host descriptor of a float class`,
+    );
+    for (const alias of aliases) assert.equal(scalarTypeFromName(alias), st, `${st}: ${alias}`);
+    assert.equal(e.category, "N", `${st}: category`);
+    assert.equal(e.preferred, preferred, `${st}: preferred`);
+    // The catalog binding names the entry; every scalar reader reads the entry's own scalar.
+    const dt = scalarT(st);
+    assert.ok(dt.kind === "scalar" && dt.scalar === st && dt.entry === e, `${st}: Type`);
+    assert.equal(typeScalar(dt), st);
+    assert.equal(hostT(e), dt, `${st}: hostT`);
+    assert.deepStrictEqual(hostColType(e), scalarColType(st), `${st}: hostColType`);
+    assert.equal(colTypeHost(hostColType(e)), null, `${st}: stored inline`);
+    // The input is float4in/float8in (22P02, 22003), the output the shortest round trip; the value
+    // is the type's own inline form.
+    for (const [text, want] of [
+      [" 1.5 ", "1.5"],
+      ["0.1", "0.1"],
+      ["-Infinity", "-Infinity"],
+      ["nan", "NaN"],
+      ["-0", "-0"],
+    ] as const) {
+      const v = parseTypeInput(e, text);
+      assert.ok(v.kind === st && render(v) === want, `${st}: input ${text}`);
+      assert.equal(e.floatOutput!(v.value), want, `${st}: output ${text}`);
+    }
+    assert.throws(
+      () => parseTypeInput(e, "x"),
+      (err: unknown) =>
+        err instanceof EngineError &&
+        err.code() === "22P02" &&
+        err.message.endsWith(`invalid input syntax for type ${st}: "x"`),
+      `${st}: input x`,
+    );
+    assert.equal(
+      stateOf(() => parseTypeInput(e, "1e400")),
+      "22003",
+      `${st}: input 1e400`,
+    );
+    assert.equal(
+      e.floatOutput!(Math.fround(0.1)),
+      st === "f32" ? "0.1" : "0.10000000149011612",
+      `${st}: output`,
+    );
+  }
+  assert.equal(
+    stateOf(() => parseTypeInput(F32_HOST, "1e40")),
+    "22003",
+    "f32 input 1e40",
+  );
+  // f32 is never f64.
+  assert.notEqual(scalarT("f32"), scalarT("f64"));
+  assert.notEqual(F32_HOST.cls, F64_HOST.cls);
+  const decimalIn = (s: string): bigint => BigInt(s);
+  const decimalOut = (v: bigint): string => v.toString();
+  const b: EnvironmentBuilder = Environment.builder();
+  for (const name of ["f32", "f64", "real", "float4", "float", "float8", "double precision"]) {
+    const got = stateOf(() =>
+      b.registerType({
+        name,
+        componentId: "test/t",
+        class: "int64",
+        input: decimalIn,
+        output: decimalOut,
+      }),
+    );
+    if (!name.includes(" ")) assert.equal(got, "42710", `registerType(${name})`);
+    // A multi-word alias is not a host type name at all (42602 before the built-in check).
+    else assert.notEqual(got, "", `registerType(${name})`);
+    assert.notEqual(scalarTypeFromName(name), undefined, `${name} is a built-in name`);
+  }
+  b.registerType({
+    name: "n64",
+    componentId: "test/n64",
+    class: "int64",
+    input: decimalIn,
+    output: decimalOut,
+  });
+  let saw64 = "";
+  let saw32 = "";
+  b.registerFunction({
+    name: "f64_twice",
+    argTypes: ["double precision"],
+    result: "f64",
+    kernel: (a) => {
+      const v = a[0]!;
+      saw64 = v.kind;
+      if (v.kind !== "f64") throw new Error("an inline f64 argument");
+      return float64Value(2 * v.value);
+    },
+  });
+  b.registerFunction({
+    name: "f32_half",
+    argTypes: ["real"],
+    result: "f32",
+    kernel: (a) => {
+      const v = a[0]!;
+      saw32 = v.kind;
+      if (v.kind !== "f32") throw new Error("an inline f32 argument");
+      return float32Value(v.value / 2);
+    },
+  });
+  b.registerFunction({
+    name: "f32_to_f64",
+    argTypes: ["f32"],
+    result: "f64",
+    kernel: (a) => {
+      const v = a[0]!;
+      if (v.kind !== "f32") throw new Error("an inline f32 argument");
+      return float64Value(v.value);
+    },
+  });
+  // A cast between two floats is between two built-in types.
+  assert.equal(
+    stateOf(() =>
+      b.registerCast({ source: "f32", target: "f64", function: "f32_to_f64", context: "explicit" }),
+    ),
+    "0A000",
+    "registerCast(f32, f64)",
+  );
+  const env = b.build();
+  const create = "CREATE TABLE t (id i32 PRIMARY KEY, r real, d double precision, fa f32[], n n64)";
+  const path = join(scratch, "float_preloaded.jed");
+  let db = createDatabase(path, { skipFsync: true, environment: env });
+  db.execute(create);
+  db.execute("INSERT INTO t VALUES (1, 1.5, 21, '{0.1,NaN}', '7')");
+  db.close();
+  db = openDatabase(path, { environment: env });
+  try {
+    const one = (sql: string): Value => [...db.query(sql)][0]![0]!;
+    for (const q of [
+      "SELECT f64_twice(21)",
+      "SELECT f64_twice(d) FROM t",
+      "SELECT f64_twice(21::f64)",
+    ]) {
+      saw64 = "";
+      const v = one(q);
+      assert.ok(v.kind === "f64" && render(v) === "42" && saw64 === "f64", q);
+    }
+    saw32 = "";
+    const h = one("SELECT f32_half(r) FROM t");
+    assert.ok(h.kind === "f32" && render(h) === "0.75" && saw32 === "f32", "f32_half(r)");
+    assert.equal(one("SELECT r FROM t").kind, "f32", "an f32 value is never a host value");
+    assert.equal(one("SELECT d FROM t").kind, "f64", "an f64 value is never a host value");
+    // A host type compared with or stored into a float is 42804 (layout-classes.md §13.7 7f item 4).
+    for (const sql of [
+      "SELECT n = d FROM t",
+      "SELECT d = n FROM t",
+      "SELECT n = r FROM t",
+      "UPDATE t SET d = n",
+      "UPDATE t SET n = d",
+    ]) {
+      assert.match(run(db, sql), /^ERROR 42804:/, sql);
+    }
+    // The float(p) precision typmod stays unaccepted (float.md §2).
+    assert.match(run(db, "SELECT 1::float(53)"), /^ERROR 0A000:/, "float(53)");
+    assert.equal(
+      run(db, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"),
+      "i32; f32; f64; f32[]; n64",
+      "jed_columns types",
+    );
+    // DDL over the names answers as over any built-in type name (here bool).
+    for (const ddl of [
+      "DROP TYPE %s",
+      "ALTER TYPE %s ADD VALUE 'x'",
+      "ALTER TYPE %s RENAME TO z",
+      "CREATE TYPE %s AS ENUM ('a')",
+    ]) {
+      const want = stateOf(() => db.execute(ddl.replace("%s", "bool")));
+      for (const name of ["f32", "f64", "real", "float8"]) {
+        assert.equal(
+          stateOf(() => db.execute(ddl.replace("%s", name))),
+          want,
+          `${ddl} ${name}`,
+        );
+      }
+    }
+  } finally {
+    db.close();
+  }
+  // The column types after DDL and after a reopen: each is bound to its own preloaded entry (f32 is
+  // never f64, nor i32), and f32[] is an array of f32.
+  const eng = new Engine(env);
+  execute(eng, create);
+  const reloaded = loadEngine(toImage(eng, 4096, 1n), env);
+  for (const table of [eng.table("t")!, reloaded.table("t")!]) {
+    const [, r, d, fa, n] = table.columns.map((c) => c.type);
+    assert.equal(r, scalarT("f32"));
+    assert.equal(d, scalarT("f64"));
+    assert.ok(r!.kind === "scalar" && r!.entry === F32_HOST, "r");
+    assert.ok(r!.kind === "scalar" && r!.entry !== F64_HOST && r!.entry !== I32_HOST, "r is f32");
+    assert.ok(d!.kind === "scalar" && d!.entry === F64_HOST, "d");
+    assert.ok(fa!.kind === "array" && fa!.elem === scalarT("f32"), "fa");
+    assert.ok(n!.kind === "host" && n!.name === "n64", "n");
   }
 });
 

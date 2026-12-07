@@ -144,15 +144,18 @@ export interface HostBoolTypeSpec {
   typmod?: HostTypmodSpec<HostTypmodApply | HostIntTypmodApply>;
 }
 
-// HOST_CLASS_OF_CODE maps a host descriptor's class byte to its class, for the classes a host may
-// claim (layout_classes.toml `code`, `host`; host-types.md §8). HOST_CLASS_CODE is the inverse.
+// HOST_CLASS_OF_CODE maps a class byte to its class (every class: a preloaded type's entry records
+// its class's code even where no host may claim it, the floats', layout-classes.md §13.7 7f), and
+// HOST_CLASS_CODE is the inverse. HOST_CLASS_CODE_OK holds the codes a host may claim
+// (layout_classes.toml `code`, `host`; host-types.md §8): a descriptor is read only after it admits
+// its byte.
 export const HOST_CLASS_OF_CODE = new Map<number, LayoutClass>();
 export const HOST_CLASS_CODE = new Map<LayoutClass, number>();
+export const HOST_CLASS_CODE_OK = new Set<number>();
 for (const c of LAYOUT_CLASSES) {
-  if (c.host) {
-    HOST_CLASS_OF_CODE.set(c.code, c.name);
-    HOST_CLASS_CODE.set(c.name, c.code);
-  }
+  HOST_CLASS_OF_CODE.set(c.code, c.name);
+  HOST_CLASS_CODE.set(c.name, c.code);
+  if (c.host) HOST_CLASS_CODE_OK.add(c.code);
 }
 const VARBYTES_CODE = HOST_CLASS_CODE.get("varbytes")!;
 
@@ -273,6 +276,11 @@ export class HostTypeEntry {
   // The bool class's input and output (null for another class or a placeholder).
   readonly boolInput: HostBoolInput | null;
   readonly boolOutput: HostBoolOutput | null;
+  // A preloaded float's input and output (layout-classes.md §13.7 7f; null otherwise): no host type
+  // claims a float class, so they have no API type. An f32's value is carried as the number of its
+  // binary32 value.
+  readonly floatInput: ((text: string) => number) | null;
+  readonly floatOutput: ((v: number) => string) | null;
   // The class, whether it is an integer class, whether it is the bool class, and the built-in scalar
   // whose byte rules a column of this type takes (host-types.md §8): i16/i32/i64 for the integer
   // classes, boolean for bool, uuid for bytes(n) (its width read from the entry wherever a width is
@@ -288,7 +296,8 @@ export class HostTypeEntry {
   readonly family: string;
   readonly scalar: ScalarType | null;
   // inline marks a preloaded type whose values keep their built-in inline form (the integers, the
-  // temporal types and boolean, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4): a value is never a host value, and
+  // temporal types, boolean and the floats, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4,
+  // 7f item 3): a value is never a host value, and
   // the type's catalog binding is a scalar Type carrying this entry (types.ts scalarT), which every
   // scalar reader reads as the scalar it is. The type is never on the host-type path (kind "host").
   readonly inline: boolean;
@@ -327,6 +336,7 @@ export class HostTypeEntry {
     preferred = false,
     typmod: HostEntryTypmod | null = null,
     boolIO: HostBoolIO | null = null,
+    floatIO: PreloadedFloatIO | null = null,
   ) {
     this.name = name;
     this.componentId = componentId;
@@ -342,6 +352,8 @@ export class HostTypeEntry {
     this.intOutput = intOutput;
     this.boolInput = boolIO?.input ?? null;
     this.boolOutput = boolIO?.output ?? null;
+    this.floatInput = floatIO?.input ?? null;
+    this.floatOutput = floatIO?.output ?? null;
     this.cls = HOST_CLASS_OF_CODE.get(layout.classCode) ?? "varbytes";
     this.isInt = this.cls === "int16" || this.cls === "int32" || this.cls === "int64";
     this.isBool = this.cls === "bool";
@@ -413,6 +425,9 @@ export class HostTypeEntry {
       this.boolInput === null || this.boolOutput === null
         ? null
         : { input: this.boolInput, output: this.boolOutput },
+      this.floatInput === null || this.floatOutput === null
+        ? null
+        : { input: this.floatInput, output: this.floatOutput },
     );
   }
 
@@ -733,9 +748,64 @@ export const BOOL_HOST: HostTypeEntry = new HostTypeEntry(
   { input: (text: string): boolean => boolInputHook!(text), output: (v) => (v ? "t" : "f") },
 );
 
+// floatInputHook is the floats' text input, parseFloatLiteral (set by kernels.ts, which owns it and
+// imports this module); floatOutputHook is their output, renderFloatPg (set by value.ts, likewise).
+let floatInputHook: ((text: string, ty: ScalarType) => number) | null = null;
+let floatOutputHook: ((v: number, is32: boolean) => string) | null = null;
+
+export function setFloatInputHook(f: (text: string, ty: ScalarType) => number): void {
+  floatInputHook = f;
+}
+
+export function setFloatOutputHook(f: (v: number, is32: boolean) => string): void {
+  floatOutputHook = f;
+}
+
+// PreloadedFloatIO is a preloaded float's input and output (HostTypeEntry.floatInput, floatOutput).
+type PreloadedFloatIO = { input: (text: string) => number; output: (v: number) => string };
+
+// preloadedFloatType builds a preloaded float (layout-classes.md §13.7 7f): its class, category and
+// preferred flag from its scalars.toml row, float4in/float8in (parseFloatLiteral: float.md §4's
+// spellings, with its 22P02 and 22003 texts) and float4out/float8out (renderFloatPg: the shortest
+// round trip, float.md §9) as its input and output.
+function preloadedFloatType(s: "f32" | "f64", typeCode: number): HostTypeEntry {
+  const row = SCALAR_LAYOUTS.find((r) => r.id === s)!;
+  return new HostTypeEntry(
+    s,
+    "jed",
+    0,
+    null,
+    null,
+    null,
+    "",
+    { classCode: HOST_CLASS_CODE.get(row.class)!, width: row.param, gist: false, kind: 0 },
+    null,
+    null,
+    { typeCode, family: "float", scalar: s, inline: true },
+    null,
+    row.category,
+    row.preferred,
+    null,
+    null,
+    {
+      input: (text: string): number => floatInputHook!(text, s),
+      output: (v: number): string => floatOutputHook!(v, s === "f32"),
+    },
+  );
+}
+
+// F32_HOST and F64_HOST are the preloaded floats (layout-classes.md §13.7 7f, host-types.md §2.2),
+// entered eleventh and twelfth, of classes float32 and float64 (category N, f64 preferred),
+// persisted as stable type codes 13 and 12. Like the integers' their values stay inline ({kind:
+// "f32"}, {kind: "f64"}), so the entries are type-level only: no engine path calls this input or
+// output, and the arithmetic, casts, promotion, aggregates, functions and renderings stay intrinsic
+// (7f item 2). No host may claim a float class (float32 and float64 stay `host = false`).
+export const F32_HOST: HostTypeEntry = preloadedFloatType("f32", 13);
+export const F64_HOST: HostTypeEntry = preloadedFloatType("f64", 12);
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (UUID_HOST for
-// "uuid", BYTEA_HOST for "bytea", the integers', the temporal types' and boolean's for theirs), or
-// null.
+// "uuid", BYTEA_HOST for "bytea", the integers', the temporal types', boolean's and the floats' for
+// theirs), or null.
 export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   switch (s) {
     case "boolean":
@@ -758,6 +828,10 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
       return TIMESTAMP_HOST;
     case "timestamptz":
       return TIMESTAMPTZ_HOST;
+    case "f32":
+      return F32_HOST;
+    case "f64":
+      return F64_HOST;
     default:
       return null;
   }
@@ -765,14 +839,14 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
 
 // bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
 // (uuid, bytea), or null: the scalar its family names runs on the host-type path. An inline preloaded
-// type (an integer, a temporal type, boolean) keeps its scalar on every value path.
+// type (an integer, a temporal type, boolean, a float) keeps its scalar on every value path.
 export function bodyPreloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   return s === "uuid" ? UUID_HOST : s === "bytea" ? BYTEA_HOST : null;
 }
 
 // preloadedNamed is the body-held preloaded type named name (its canonical name; neither has an
-// alias), or null. The integers, the temporal types and boolean are named through scalarTypeFromName
-// (their aliases included) and answer as the built-in scalar there.
+// alias), or null. The integers, the temporal types, boolean and the floats are named through
+// scalarTypeFromName (their aliases included) and answer as the built-in scalar there.
 export function preloadedNamed(name: string): HostTypeEntry | null {
   return name === "uuid" ? UUID_HOST : name === "bytea" ? BYTEA_HOST : null;
 }
@@ -1250,12 +1324,19 @@ export function parseHost(e: HostTypeEntry, text: string): HostValue {
 }
 
 // parseTypeInput runs a type entry's input over text: a host-path type's (parseHost), or an inline
-// preloaded type's, whose value is its own scalar's inline form (layout-classes.md §13.7 7b, 7c): an
+// preloaded type's, whose value is its own scalar's inline form (layout-classes.md §13.7 7b–7f): an
 // integer's int2in/int4in/int8in with its 22P02 and 22003 texts, a temporal type's date_in/time_in/
-// timestamp_in/timestamptz_in with its 22007 and 22008 texts, boolean's boolin with its 22P02.
+// timestamp_in/timestamptz_in with its 22007 and 22008 texts, boolean's boolin with its 22P02, a
+// float's float4in/float8in with its 22P02 and 22003.
 export function parseTypeInput(e: HostTypeEntry, text: string): Value {
   if (!e.inline) return parseHost(e, text);
   if (e.isBool) return { kind: "bool", value: e.boolInput!(text) };
+  if (e.floatInput !== null) {
+    // A preloaded float's value is its own scalar's (layout-classes.md §13.7 7f), an f32's rounded
+    // to binary32 (value.ts float32Value).
+    const f = e.floatInput(text);
+    return e.scalar === "f32" ? { kind: "f32", value: Math.fround(f) } : { kind: "f64", value: f };
+  }
   const n = e.intInput!(text);
   e.checkInt(n);
   switch (e.scalar) {
@@ -1309,7 +1390,7 @@ export function validHostDescriptor(
   flags: number,
 ): boolean {
   const c = HOST_CLASS_OF_CODE.get(classCode);
-  if (c === undefined) return false;
+  if (c === undefined || !HOST_CLASS_CODE_OK.has(classCode)) return false;
   if (c === "bytes" && width === 0) return false;
   if ((flags & ~(HOST_FLAG_GIST | HOST_FLAG_TYPMOD | HOST_KIND_MASK)) !== 0) return false;
   if (
