@@ -4,7 +4,7 @@
 
 <svelte:head>
 	<title>Host types — jed</title>
-	<meta name="description" content="Register your own scalar types, casts, operators and GiST operator classes on the Environment. A type stores like bytea by default, or claims an integer or fixed-width bytes layout and then stores, indexes and costs exactly like i16/i32/i64 or uuid. Values work in keys, arrays, composites and indexes. Each core ships PostgreSQL's inet and cidr as an example." />
+	<meta name="description" content="Register your own scalar types, casts, operators and GiST operator classes on the Environment. A type stores like bytea by default, or claims an integer, boolean or fixed-width bytes layout and then stores, indexes and costs exactly like i16/i32/i64, boolean or uuid. Values work in keys, arrays, composites and indexes. Each core ships PostgreSQL's inet and cidr as an example." />
 </svelte:head>
 
 # Host types
@@ -45,12 +45,14 @@ storage rule, plan and cost of the built-in type of that class:
 |---|---|---|
 | `varbytes` (default) | `bytea` | `[]byte` / `Vec<u8>` / `Uint8Array` |
 | `int16`, `int32`, `int64` | `i16`, `i32`, `i64` | `int64` / `i64` / `bigint` |
+| `bool` | `boolean` | `bool` / `bool` / `boolean` |
 | `bytes(n)`, `1 ≤ n ≤ 255` | `n` raw bytes (`bytes(16)` is byte-for-byte a `uuid`) | `[]byte` / `Vec<u8>` / `Uint8Array` |
 
 An integer-class type orders numerically, and a primary-key lookup, range scan or `ORDER BY … LIMIT`
-on it plans and costs as it would on an `i64` key. A type of class `int*` or `bytes(n)` without a
+on it plans and costs as it would on an `i64` key. A `bool`-class type orders false before true and
+stores one byte per value, as `boolean` does. A type of class `int*`, `bool` or `bytes(n)` without a
 GiST operator class of its own can still be indexed `USING gist` for `=` and used in
-`EXCLUDE (col WITH =)`, as the built-in integers and `uuid` can. An array of any host type takes a
+`EXCLUDE (col WITH =)`, as the built-in integers, `boolean` and `uuid` can. An array of any host type takes a
 GIN index (`array_ops`), as an array of the built-in type of its class does.
 
 The built-in `uuid` is itself a type of class `bytes(16)` that every Environment has preloaded: it
@@ -64,11 +66,21 @@ its `bytea` casts, and the API still reads and binds it as a uuid, not as a host
 | `bytes(n)` type | `jed.NewHostBytesType(name, component, n, input, output)` | `HostType::new_bytes(name, component, n, input, output)` | `{ …, class: "bytes(16)" }` |
 | build an integer value | `t.IntValue(v)`, `jed.HostIntValue(name, v)` | `t.handle().int_value(v)`, `Value::host_int(name, v)` | `hostIntValue(name, v)` |
 | read an integer value | `v.HostInt()` | `v.as_host_int()` | `v.int` |
+| `bool` type | `jed.NewHostBoolType(name, component, input, output)` | `HostType::new_bool(name, component, input, output)` | `{ …, class: "bool" }` |
+| build a `bool` value | `t.BoolValue(v)`, `jed.HostBoolValue(name, v)` | `t.handle().bool_value(v)`, `Value::host_bool(name, v)` | `hostBoolValue(name, v)` |
+| read a `bool` value | `v.HostBool()` | `v.as_host_bool()` | `v.bool` |
 
 <CodeTabs topic="host-type-classes" />
 
+**A `bool` type is not `boolean`.** It has `boolean`'s bytes, keys, indexes and costs, but `WHERE`,
+`HAVING`, `ON`, `CHECK`, `CASE WHEN`, `FILTER` and `AND`/`OR`/`NOT` take only a real `boolean`, and
+answer `42804` for it, as they do for any other non-boolean value: compare it (`WHERE taxed = 'yes'`)
+or convert it explicitly through a registered cast or a function. A registered cast to `boolean` is
+not applied there implicitly. A `bool` type takes no type modifier.
+
 The engine checks every value that enters: an integer outside the class's range is `22003`, a
-`bytes(n)` value of another length is `22000`. Changing a type's class is a layout change: a file
+`bytes(n)` value of another length is `22000`, and a value built in another class's form (an
+integer for a `bool` type, a boolean for an integer type) is `22000`. Changing a type's class is a layout change: a file
 written with the old class opens, and the type is unavailable until the old class is registered
 again (below).
 

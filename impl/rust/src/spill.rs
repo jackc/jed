@@ -558,8 +558,9 @@ fn write_value<W: Write>(w: &mut W, v: &Value) -> io::Result<()> {
         }
         // A host value — tag 26: its type's interned id (process-local, as a spill file is) then
         // its body (host-types.md §3).
-        Value::Host(h) => match h.as_int() {
-            // An integer-class host value — tag 27: its type's id, then the integer.
+        Value::Host(h) => match h.inline_num() {
+            // An integer- or bool-class host value — tag 27: its type's id, then the integer (a
+            // boolean's 0 or 1); the type's class tells the form back.
             Some(n) => {
                 w.write_all(&[27])?;
                 write_u32(w, crate::host_type::spill_id(&h.ty))?;
@@ -803,7 +804,7 @@ fn read_value<R: Read>(r: &mut R) -> io::Result<Value> {
             let e = crate::host_type::spill_entry(id).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "unknown host type id in spill")
             })?;
-            crate::host_type::host_int_value_of(&e, n)
+            crate::host_type::host_inline_value_of(&e, n)
         }
         22 => Value::JsonPath(String::from_utf8(read_bytes(r)?).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "bad jsonpath utf-8 in spill")

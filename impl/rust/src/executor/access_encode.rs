@@ -6160,10 +6160,10 @@ pub(crate) fn gin_element_term(elem: &ColType, v: &Value) -> Result<Vec<u8>> {
             return Ok(crate::encoding::encode_terminated(&b[..b.len().min(MAX)]));
         }
         // A host element's term is its class's built-in term (layout-classes.md §13.1): an
-        // integer class's integer term, a bytes(n) body as uuid's fixed term, a varbytes body as
-        // bytea's (cut at MAX before framing). A custom-key element's term is its key as a bytea
-        // term (host-types.md §2.3).
-        (_, Value::Host(h)) if h.as_int().is_none() && h.ty.class() != LayoutClass::Bytes => {
+        // integer class's integer term, a bool class's boolean term, a bytes(n) body as uuid's
+        // fixed term, a varbytes body as bytea's (cut at MAX before framing). A custom-key element's
+        // term is its key as a bytea term (host-types.md §2.3).
+        (_, Value::Host(h)) if h.inline_num().is_none() && h.ty.class() != LayoutClass::Bytes => {
             if h.ty.custom_key() && h.ty.key.is_none() {
                 return Err(h.ty.unavailable_err());
             }

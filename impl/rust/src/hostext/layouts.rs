@@ -3,10 +3,11 @@
 //! classes) and `hex3`, `hex8` and `hex16` (`bytes(n)`) — two `varbytes` types of the other kinds
 //! (`icase`, a custom key; `opaque`, not comparable — §2.3), `label`, a `varbytes` type of the
 //! string category with an implicit cast to `text` (§2.4, §5.2, §5.3), and two types with a type
-//! modifier (§2.5) — `bounded` (`varbytes`, a length) and `step64` (`int64`, a step) — with a few
-//! functions, casts and an operator, so the corpus can exercise every class's bytes, keys and plans,
-//! a host type's unification with a built-in one, and typmods — and five functions with lane kernels
-//! (extensibility.md §4.2.1 "Lane kernels"), one or more per lane form — and six aggregates
+//! modifier (§2.5) — `bounded` (`varbytes`, a length) and `step64` (`int64`, a step) — and `flag`
+//! (the `bool` class) — with a few functions, casts and an operator, so the corpus can exercise every
+//! class's bytes, keys and plans, a host type's unification with a built-in one, and typmods — and
+//! six functions with lane kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane
+//! form — and six aggregates
 //! (extensibility.md §4.2.3) covering the folding rules. It has no PostgreSQL counterpart.
 //!
 //! ```
@@ -46,6 +47,19 @@ fn ord_input(type_name: &str, text: &str) -> Result<i64> {
 
 fn ord_output(v: i64) -> String {
     format!("#{v}")
+}
+
+/// `flag`'s input: exactly `yes` or `no`.
+fn flag_input(text: &str) -> Result<bool> {
+    match text {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        _ => Err(input_err("flag", text)),
+    }
+}
+
+fn flag_output(v: bool) -> String {
+    if v { "yes" } else { "no" }.to_string()
 }
 
 /// Exactly `2n` hex digits, either case.
@@ -146,6 +160,11 @@ fn int_arg(v: &Value) -> i64 {
         Value::Int(n) => *n,
         _ => 0,
     }
+}
+
+/// A boolean argument.
+fn bool_arg(v: &Value) -> bool {
+    matches!(v, Value::Bool(true))
 }
 
 struct Function {
@@ -250,6 +269,19 @@ fn lane_functions() -> Vec<LaneFunction> {
                             c.to_ascii_lowercase()
                         }
                     }));
+                }
+                Ok(())
+            }),
+        },
+        // lane_flag_not(flag) → flag: the flag negated, over a bool lane.
+        LaneFunction {
+            name: "lane_flag_not",
+            args: vec!["flag"],
+            result: "flag",
+            kernel: Box::new(|args: &[Lane<'_>], out: &mut LaneOut<'_>| {
+                let out = out.as_bool();
+                for (i, &v) in args[0].as_bool().iter().enumerate() {
+                    out[i] = !v;
                 }
                 Ok(())
             }),
@@ -411,8 +443,9 @@ fn component_of(name: &str, args: &[&str]) -> String {
     format!("{COMPONENT_ID}/{name}({})", args.join(","))
 }
 
-/// Add the eleven types, their functions, the `i64`/`ord64` and `i64`/`step64` casts, the implicit
-/// `label → text` cast, `ord64 + i64`, the five lane-kernel functions and the six aggregates to `b`.
+/// Add the twelve types, their functions, the `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag`
+/// casts, the implicit `label → text` cast, `ord64 + i64`, the six lane-kernel functions and the six
+/// aggregates to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -544,6 +577,37 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         result: "i64",
         kernel: Box::new(|args| Ok(Value::Int(args[0].as_host_int().unwrap_or_default()))),
     });
+    // flag is a host type of the bool class (layout-classes.md §13.7 7d): `yes` or `no`, stored,
+    // keyed and indexed as a boolean is, but not boolean.
+    let flag = HostType::new_bool("flag", COMPONENT_ID, flag_input, flag_output);
+    let flag_handle = flag.handle();
+    types.push(flag);
+    fs.push(Function {
+        name: "flag",
+        args: vec!["bool"],
+        result: "flag",
+        kernel: Box::new(move |args| Ok(flag_handle.bool_value(bool_arg(&args[0])))),
+    });
+    fs.push(Function {
+        name: "flag_value",
+        args: vec!["flag"],
+        result: "bool",
+        kernel: Box::new(|args| Ok(Value::Bool(args[0].as_host_bool().unwrap_or_default()))),
+    });
+    // flag_from_int and ord_from_bool build their result in another class's form, so the engine's
+    // 22000 applies (host-types.md §2.1).
+    fs.push(Function {
+        name: "flag_from_int",
+        args: vec!["i64"],
+        result: "flag",
+        kernel: Box::new(|args| Ok(Value::host_int("flag", int_arg(&args[0])))),
+    });
+    fs.push(Function {
+        name: "ord_from_bool",
+        args: vec!["bool"],
+        result: "ord64",
+        kernel: Box::new(|args| Ok(Value::host_bool("ord64", bool_arg(&args[0])))),
+    });
     let (agg_hex8, agg_label) = (types[4].handle(), types[8].handle());
     for t in types {
         b = b.register_type(t)?;
@@ -562,6 +626,8 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     b = b.register_operator("+", "ord_add", "ord64", "i64")?;
     b = b.register_cast("i64", "step64", "step64", CastContext::Assignment)?;
     b = b.register_cast("step64", "i64", "step_value", CastContext::Explicit)?;
+    b = b.register_cast("bool", "flag", "flag", CastContext::Assignment)?;
+    b = b.register_cast("flag", "bool", "flag_value", CastContext::Explicit)?;
     for f in lane_functions() {
         let id = component_of(f.name, &f.args);
         let hf = HostFunction::lanes(f.name, f.args, f.result, f.kernel)

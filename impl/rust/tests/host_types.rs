@@ -1571,3 +1571,276 @@ fn temporal_types_are_preloaded_types() {
     db.close().unwrap();
     let _ = std::fs::remove_file(&path);
 }
+
+/// A bool-class type's registration errors, value forms and parameter binding (host-types.md §2.1,
+/// §3; layout-classes.md §13.7 7d), which the corpus cannot reach. Mirrors impl/go
+/// TestHostTypeBoolClass.
+#[test]
+fn host_type_bool_class() {
+    let bool_type = |name: &str| {
+        HostType::new_bool(
+            name,
+            "test/tb",
+            |s: &str| match s {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                _ => Err(EngineError::new(
+                    SqlState::InvalidTextRepresentation,
+                    format!("invalid input syntax for type tb: \"{s}\""),
+                )),
+            },
+            |v: bool| v.to_string(),
+        )
+    };
+    let tm_in = |_: &[i64]| -> jed::Result<i32> { Ok(0) };
+    let tm_out = |_: i32| String::new();
+    // A bool type takes no typmod, by either form.
+    for ty in [
+        bool_type("tb").with_typmod(tm_in, tm_out, |b: &[u8], _: i32, _: bool| Ok(b.to_vec())),
+        bool_type("tb").with_int_typmod(tm_in, tm_out, |v: i64, _: i32, _: bool| Ok(v)),
+    ] {
+        match Environment::builder().register_type(ty) {
+            Ok(_) => panic!("a bool type with a typmod registered"),
+            Err(e) => {
+                assert_eq!(e.code(), "22023", "{}", e.message);
+                assert_eq!(
+                    e.message,
+                    "host type tb: a bool class takes no type modifier"
+                );
+            }
+        }
+    }
+    for name in ["bool", "boolean"] {
+        assert_eq!(
+            state_of(Environment::builder().register_type(bool_type(name))),
+            "42710",
+            "register_type({name})"
+        );
+    }
+    let ty = bool_type("tb");
+    let h = ty.handle();
+    let b = Environment::builder()
+        .register_type(ty)
+        .unwrap()
+        .register_type(num_type("ti", HostIntClass::Int64))
+        .unwrap();
+    // A GiST opclass on a bool-class type is a follow-on, as on an integer class: it takes the
+    // scalar `=` opclass.
+    let op = HostGistOpclass {
+        name: "tb_ops".to_string(),
+        operators: Vec::new(),
+        leaf_key: Some(Arc::new(|b: &[u8]| b.to_vec())),
+        union: Some(Arc::new(|a: &[u8], _: &[u8]| a.to_vec())),
+        consistent: Some(Arc::new(|_: &[u8], _: &str, _: &Value| true)),
+    };
+    assert_eq!(
+        state_of(b.clone().register_gist_opclass("tb", op)),
+        "0A000",
+        "register_gist_opclass on bool"
+    );
+    let db = Database::create_memory(MemoryOptions {
+        environment: b.build(),
+        page_size: 256,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        run(&db, "CREATE TABLE t (id i32 PRIMARY KEY, v tb, w ti)"),
+        ""
+    );
+    // A bound parameter: a value of the type in its form, by the handle or by name, or a text value
+    // the input reads; a value in another class's form is 22000; any other value is 42804.
+    for (i, (v, want)) in [
+        (h.bool_value(true), ""),
+        (Value::host_bool("tb", false), ""),
+        (Value::Text("true".to_string()), ""),
+        (Value::Text("maybe".to_string()), "22P02"),
+        (Value::host_int("tb", 1), "22000"),
+        (Value::host("tb", vec![1]), "22000"),
+        (Value::Bool(true), "42804"),
+        (Value::host_bool("ti", true), "42804"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            exec_state(
+                &db,
+                "INSERT INTO t (id, v) VALUES ($1, $2)",
+                &[Value::Int(i as i64), v.clone()]
+            ),
+            want,
+            "bind {i} ({v:?})"
+        );
+    }
+    // A boolean bound for an integer-class type is 22000 (built in another class's form), and the
+    // text names the class's form.
+    let mut s = db.session(SessionOptions::default());
+    match s.query_outcome(
+        "INSERT INTO t (id, w) VALUES (9, $1)",
+        &[Value::host_bool("ti", true)],
+    ) {
+        Ok(_) => panic!("a boolean for ti was stored"),
+        Err(e) => {
+            assert_eq!(e.code(), "22000", "{}", e.message);
+            assert_eq!(
+                e.message,
+                "a value of host type ti must be built from an integer"
+            );
+        }
+    }
+    match s.query_outcome(
+        "INSERT INTO t (id, v) VALUES (10, $1)",
+        &[Value::host_int("tb", 1)],
+    ) {
+        Ok(_) => panic!("an integer for tb was stored"),
+        Err(e) => assert_eq!(
+            e.message,
+            "a value of host type tb must be built from a boolean"
+        ),
+    }
+    let rows = match s
+        .query_outcome("SELECT v FROM t WHERE v IS NOT NULL ORDER BY id", &[])
+        .unwrap()
+    {
+        Outcome::Query { rows, .. } => rows,
+        Outcome::Statement { .. } => panic!("expected rows"),
+    };
+    let mut got = Vec::new();
+    for row in &rows {
+        let v = &row[0];
+        let b = v.as_host_bool().unwrap_or_else(|| panic!("{v:?}"));
+        assert_eq!(v.as_host_int(), None, "{v:?}");
+        assert_eq!(v.host_body(), None, "{v:?}");
+        assert_eq!(v.host_type_name(), Some("tb"), "{v:?}");
+        assert_eq!(v.render(), b.to_string(), "{v:?}");
+        got.push(v.render());
+    }
+    assert_eq!(got.join(" "), "true false true");
+    assert_eq!(Value::Bool(true).as_host_bool(), None);
+    assert_eq!(h.bool_value(true).as_host_int(), None);
+}
+
+/// boolean is the tenth preloaded type, of class bool (layout-classes.md §13.7 7d): its names are
+/// built-in names, its values stay inline and are never host values, a host function over it
+/// receives the inline value, and a host type of the bool class is not boolean. The entry itself
+/// is src/host_type.rs `boolean_is_a_preloaded_entry`. Mirrors impl/go TestBooleanIsAPreloadedType.
+#[test]
+fn boolean_is_a_preloaded_type() {
+    let yn = HostType::new_bool(
+        "yn",
+        "test/yn",
+        |s: &str| Ok(s == "y"),
+        |v: bool| if v { "y" } else { "n" }.to_string(),
+    );
+    let saw = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let seen = saw.clone();
+    let mut b = Environment::builder().register_type(yn).unwrap();
+    for f in [
+        HostFunction::new(
+            "negate",
+            vec!["boolean"],
+            "bool",
+            Box::new(move |a: &[Value]| {
+                *seen.lock().unwrap() = Some(a[0].clone());
+                match a[0] {
+                    Value::Bool(v) => Ok(Value::Bool(!v)),
+                    ref v => panic!("negate({v:?})"),
+                }
+            }),
+        ),
+        HostFunction::new(
+            "yn",
+            vec!["bool"],
+            "yn",
+            Box::new(|a: &[Value]| Ok(Value::host_bool("yn", matches!(a[0], Value::Bool(true))))),
+        ),
+    ] {
+        b = b.register_function(f).unwrap();
+    }
+    let env = b.build();
+    let path = tmp("bool_preloaded.jed");
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                environment: env.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id i32 PRIMARY KEY, b boolean, f yn, bs bool[])",
+        "INSERT INTO t VALUES (1, true, 'y', '{t,f}')",
+    ] {
+        assert_eq!(run(&db, sql), "", "{sql}");
+    }
+    db.close().unwrap();
+
+    let db = open(&path, env);
+    let one = |sql: &str| -> Value {
+        let mut s = db.session(SessionOptions::default());
+        match s.query_outcome(sql, &[]) {
+            Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    for sql in ["SELECT negate(true)", "SELECT negate(b) FROM t"] {
+        *saw.lock().unwrap() = None;
+        let v = one(sql);
+        assert_eq!(v, Value::Bool(false), "{sql}");
+        assert_eq!(v.host_type_name(), None, "{sql}");
+        assert_eq!(
+            *saw.lock().unwrap(),
+            Some(Value::Bool(true)),
+            "{sql}: the argument is an inline boolean"
+        );
+    }
+    let v = one("SELECT f FROM t");
+    assert_eq!(v.host_type_name(), Some("yn"));
+    assert_eq!(v.as_host_bool(), Some(true));
+    assert_eq!(v.render(), "y");
+    assert_eq!(one("SELECT b FROM t").as_host_bool(), None);
+    // A bool-class host type is not boolean (layout-classes.md §13.7 7d item 3).
+    for sql in [
+        "SELECT f = b FROM t",
+        "SELECT b = f FROM t",
+        "UPDATE t SET b = f",
+        "UPDATE t SET f = b",
+        "SELECT 1 FROM t WHERE f",
+        "SELECT NOT f FROM t",
+        "SELECT f AND b FROM t",
+    ] {
+        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+    }
+    // Nor does a bool-class value fill a host function's boolean argument, nor a boolean a
+    // bool-class one: 42883.
+    for sql in ["SELECT negate(f) FROM t", "SELECT yn(f) FROM t"] {
+        assert_eq!(exec_state(&db, sql, &[]), "42883", "{sql}");
+    }
+    {
+        use jed::types::{ScalarType, Type};
+        let t = db.table("t").expect("table t");
+        assert_eq!(t.columns[1].ty, Type::Scalar(ScalarType::Bool), "column b");
+        assert_eq!(
+            t.columns[3].ty,
+            Type::Array(Box::new(Type::Scalar(ScalarType::Bool))),
+            "column bs"
+        );
+        let ty = &t.columns[2].ty;
+        assert!(ty.is_host(), "column f: {ty:?}");
+        assert_eq!(ty.scalar(), ScalarType::Bool, "column f's carrier");
+        assert_ne!(*ty, Type::Scalar(ScalarType::Bool), "column f");
+    }
+    assert_eq!(
+        run(
+            &db,
+            "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"
+        ),
+        "i32; boolean; yn; boolean[]"
+    );
+    db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
+}

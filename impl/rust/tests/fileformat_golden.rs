@@ -3601,7 +3601,7 @@ fn layouts_env() -> jed::Environment {
         .build()
 }
 
-/// host_layouts_table.jed (format v70, spec/design/host-types.md §8), built with the layouts example
+/// host_layouts_table.jed (format v71, spec/design/host-types.md §8), built with the layouts example
 /// extension: integer- and bytes(n)-class host columns, keys, arrays, a composite field, a domain,
 /// B-tree and GiST indexes, a bytes(3) primary key, a custom-key (icase) index beside a
 /// non-comparable (opaque) column, and columns with typmods (bounded(3), step64(10),
@@ -3618,6 +3618,143 @@ fn host_layouts_table_db() -> Session {
         run(&mut db, sql);
     }
     db
+}
+
+/// The statements that build host_bool_table.jed. Must match spec/fileformat/verify.rb's
+/// HOST_BOOL_TABLE.
+const HOST_BOOL_GOLDEN_SQL: &[&str] = &[
+    "CREATE TYPE fpair AS (a flag, b i32)",
+    "CREATE TABLE t (k flag, id i32, v flag, xs flag[], p fpair, PRIMARY KEY (k, id))",
+    "INSERT INTO t VALUES ('no', 1, 'yes', '{yes,no}', ROW('yes', 7)), ('no', 2, NULL, NULL, NULL), \
+     ('yes', 1, 'no', '{NULL}', ROW(NULL, NULL)), ('yes', 3, 'yes', '{}', ROW('no', -1))",
+    "CREATE INDEX t_v ON t (v)",
+    "CREATE INDEX t_vg ON t USING gist (v)",
+    "CREATE TABLE d (id i32 PRIMARY KEY, f flag DEFAULT 'yes', g flag DEFAULT NULL)",
+    "INSERT INTO d (id) VALUES (1), (2)",
+];
+
+/// host_bool_table.jed (format v71, spec/design/host-types.md §2.1, §8), built with the layouts
+/// example extension's flag, a host type of the bool class: a leading primary-key member (elided
+/// from the leaf), a value column with a B-tree and a GiST index (the scalar `=` opclass), an array,
+/// a composite field, and constant defaults. Mirrors impl/go/host_bool_golden_test.go.
+fn host_bool_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: layouts_env(),
+        page_size: HOST_LAYOUTS_GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    for sql in HOST_BOOL_GOLDEN_SQL {
+        run(&mut db, sql);
+    }
+    db
+}
+
+/// The Rust core writes host_bool_table.jed byte-identically.
+#[test]
+fn host_bool_golden_write() {
+    let image = host_bool_table_db()
+        .to_image(HOST_LAYOUTS_GOLDEN_PAGE_SIZE, 1)
+        .unwrap();
+    let want = fixture("host_bool_table.jed");
+    assert!(
+        image == want,
+        "host_bool_table.jed: Rust's image differs from the golden ({} vs {} bytes)",
+        image.len(),
+        want.len()
+    );
+}
+
+/// The golden opens with the extension, reads back its rows through its keys and indexes, and checks
+/// clean at every level; without the extension the file opens but a column of an unregistered type
+/// is XX002.
+#[test]
+fn host_bool_golden_read() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("host_bool_golden_{}.jed", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, fixture("host_bool_table.jed")).unwrap();
+    let db = Database::open_with_options(
+        &path,
+        jed::OpenOptions {
+            environment: layouts_env(),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("open: {}", e.message));
+    let mut s = db.session(SessionOptions::default());
+    for (sql, want) in [
+        (
+            "SELECT k, id, v, xs, p FROM t ORDER BY k, id",
+            "no|1|yes|{yes,no}|(yes,7); no|2|NULL|NULL|NULL; yes|1|no|{NULL}|(,); yes|3|yes|{}|(no,-1)",
+        ),
+        ("SELECT id FROM t WHERE k = 'yes' ORDER BY id", "1; 3"),
+        (
+            "SELECT k, id FROM t WHERE v = 'yes' ORDER BY k, id",
+            "no|1; yes|3",
+        ),
+        ("SELECT count(*) FROM t WHERE v = 'no'", "1"),
+        (
+            "SELECT id, f, g FROM d ORDER BY id",
+            "1|yes|NULL; 2|yes|NULL",
+        ),
+    ] {
+        let rows = match s
+            .query_outcome(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        {
+            jed::Outcome::Query { rows, .. } => rows,
+            jed::Outcome::Statement { .. } => panic!("{sql}: expected rows"),
+        };
+        let got = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|v| match v {
+                        Value::Null => "NULL".to_string(),
+                        v => v.render(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(got, want, "{sql}");
+    }
+    for level in [jed::IntegrityLevel::Quick, jed::IntegrityLevel::Full] {
+        let report = db
+            .integrity_check(
+                "main",
+                &jed::IntegrityCheckOptions {
+                    level,
+                    max_findings: 0,
+                    constraints: level == jed::IntegrityLevel::Full,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            report.ok() && report.skipped.is_empty(),
+            "{level:?}: {:#?} skipped {:#?}",
+            report.findings,
+            report.skipped
+        );
+    }
+    drop(s);
+    drop(db);
+
+    // Without the extension the database opens; a column of an unregistered type is XX002.
+    let db = Database::open_with_options(&path, jed::OpenOptions::default())
+        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message));
+    let mut s = db.session(SessionOptions::default());
+    match s.query_outcome("SELECT k FROM t", &[]) {
+        Ok(_) => panic!("SELECT over an unregistered host type succeeded, want XX002"),
+        Err(e) => assert_eq!(e.code(), "XX002", "{}", e.message),
+    }
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
 }
 
 /// The Rust core writes host_layouts_table.jed byte-identically.

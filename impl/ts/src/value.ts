@@ -129,13 +129,36 @@ export type Value =
   // is the label. Only values of one enum type ever meet (the resolver's gate).
   | { kind: "enum"; e: EnumLabel }
   // A HOST-TYPE value (spec/design/host-types.md §3): its type's name and, by its layout class
-  // (§2.1), its canonical body (varbytes, bytes(n)) or its integer (int16/int32/int64; `body` is then
-  // absent). Equality, hashing and ordering are the class's (§1: the body's bytes, or the integer);
-  // render is the type's output. `entry` is the registered type the engine bound it to — absent on a
-  // value a host built with hostValue / hostIntValue until the engine binds it to a declared type.
-  // Only values of one host type ever meet (the resolver's gate).
-  | { kind: "host"; type: string; body: Uint8Array; int?: undefined; entry?: HostTypeEntry }
-  | { kind: "host"; type: string; int: bigint; body?: undefined; entry?: HostTypeEntry }
+  // (§2.1), its canonical body (varbytes, bytes(n)), its integer (int16/int32/int64) or its boolean
+  // (bool); the other two fields are then absent. Equality, hashing and ordering are the class's (§1:
+  // the body's bytes, the integer, or false before true); render is the type's output. `entry` is the
+  // registered type the engine bound it to — absent on a value a host built with hostValue /
+  // hostIntValue / hostBoolValue until the engine binds it to a declared type. Only values of one
+  // host type ever meet (the resolver's gate).
+  | {
+      kind: "host";
+      type: string;
+      body: Uint8Array;
+      int?: undefined;
+      bool?: undefined;
+      entry?: HostTypeEntry;
+    }
+  | {
+      kind: "host";
+      type: string;
+      int: bigint;
+      body?: undefined;
+      bool?: undefined;
+      entry?: HostTypeEntry;
+    }
+  | {
+      kind: "host";
+      type: string;
+      bool: boolean;
+      body?: undefined;
+      int?: undefined;
+      entry?: HostTypeEntry;
+    }
   // An UNFETCHED large-value reference (spec/design/large-values.md §14): a stored
   // external/compressed value loaded as its on-disk pointer instead of being materialized.
   // Internal to the storage/scan layers — the scan layer resolves every column a query

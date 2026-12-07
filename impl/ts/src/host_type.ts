@@ -3,14 +3,15 @@
 //
 // A host type is a name, a layout class (host-types.md §2.1) and a text input and output. A value of
 // a bytes class (varbytes, the default, or bytes(n)) is a CANONICAL BODY — the byte string the input
-// produces; a value of an integer class (int16/int32/int64) is a bigint. Equality and order are the
+// produces; a value of an integer class (int16/int32/int64) is a bigint, and one of the bool class a
+// boolean. Equality and order are the
 // class's (host-types.md §1) unless a varbytes type registers a custom key, whose bytes order and
 // equate its values, or registers as not comparable (§2.3). On disk a host value takes every byte
 // rule of the built-in type of its class (§8); only the type descriptor (code 25) is new. A host
 // value carries its type's name and, once the engine has bound it, its registered entry, so it
 // renders itself through the type's output.
 
-import { encodeInt, encodeTerminated } from "./encoding.ts";
+import { encodeBool, encodeInt, encodeTerminated } from "./encoding.ts";
 import { EngineError, engineError } from "./errors.ts";
 import { LAYOUT_CLASSES, type LayoutClass, SCALAR_LAYOUTS } from "./layout_gen.ts";
 import { ALL_SCALAR_TYPES, type ScalarType, scalarTypeFromName } from "./types.ts";
@@ -38,6 +39,13 @@ export type HostIntInput = (text: string) => bigint;
 
 // HostIntOutput renders an integer-class host type's value as text. It must be a pure function of v.
 export type HostIntOutput = (v: bigint) => string;
+
+// HostBoolInput parses a bool-class host type's text form into its value (host-types.md §2.1); it
+// throws to fail, as HostTypeInput does. It must be a pure function of text.
+export type HostBoolInput = (text: string) => boolean;
+
+// HostBoolOutput renders a bool-class host type's value as text. It must be a pure function of v.
+export type HostBoolOutput = (v: boolean) => string;
 
 // HostTypmodIn turns the integer modifiers written after a type's name (`bounded(3)`: [3n]) into its
 // typmod, a non-negative int32 (spec/design/host-types.md §2.5); it throws to fail. A thrown
@@ -71,14 +79,15 @@ export interface HostTypmodSpec<A> {
 // (host-types.md §2). `version` defaults to 0; bump it when a change to the body format or its byte
 // order would make stored values or index entries wrong. `class` is the type's layout class
 // (host-types.md §2.1): "varbytes" (the default) or "bytes(n)", 1 ≤ n ≤ 255, take a byte input and
-// output; "int16", "int32" and "int64" an integer (bigint) input and output. `category` and
+// output; "int16", "int32" and "int64" an integer (bigint) input and output; "bool" a boolean input
+// and output. `category` and
 // `preferred` are PostgreSQL's typcategory and typispreferred (host-types.md §2.4): one printable
 // ASCII character, "U" (user-defined) by default, and false by default. The upper-case letters are
 // PostgreSQL's own categories (N numeric, S string, I network, …), and a type may claim one to join
 // it. The category steers which host candidate an unknown argument selects and how the type unifies
 // with others in CASE, COALESCE, VALUES and set operations; a preferred type is its category's
 // preferred one, as text is among the string types.
-export type HostTypeSpec = HostBytesTypeSpec | HostIntTypeSpec;
+export type HostTypeSpec = HostBytesTypeSpec | HostIntTypeSpec | HostBoolTypeSpec;
 
 // HostTypeKey is a host type's custom key (spec/design/host-types.md §2.3): a total function of a
 // value's body whose bytes order and equate the type's values. It cannot fail and must be pure.
@@ -117,6 +126,24 @@ export interface HostIntTypeSpec {
   typmod?: HostTypmodSpec<HostIntTypmodApply>;
 }
 
+// HostBoolTypeSpec registers a type of the bool class (layout-classes.md §13.7 7d): stored, keyed and
+// indexed as boolean is, false before true, but not boolean — WHERE and the other places that need a
+// boolean refuse it. It takes no type modifier (22023), and `key` and `comparable: false` are
+// varbytes only (22023, host-types.md §2.3).
+export interface HostBoolTypeSpec {
+  name: string;
+  componentId: string;
+  version?: number;
+  class: "bool";
+  input: HostBoolInput;
+  output: HostBoolOutput;
+  key?: HostTypeKey;
+  comparable?: boolean;
+  category?: string;
+  preferred?: boolean;
+  typmod?: HostTypmodSpec<HostTypmodApply | HostIntTypmodApply>;
+}
+
 // HOST_CLASS_OF_CODE maps a host descriptor's class byte to its class, for the classes a host may
 // claim (layout_classes.toml `code`, `host`; host-types.md §8). HOST_CLASS_CODE is the inverse.
 export const HOST_CLASS_OF_CODE = new Map<number, LayoutClass>();
@@ -150,11 +177,11 @@ export type HostLayout = { classCode: number; width: number; gist: boolean; kind
 
 // layoutGistScalar reports whether the scalar `=` GiST opclass serves a column of a host type of this
 // recorded layout: the type registers no opclass of its own and its class has a constant key width
-// (int*, bytes(n); host-types.md §4, gist.md §6).
+// (int*, bool, bytes(n); host-types.md §4, gist.md §6).
 export function layoutGistScalar(l: HostLayout): boolean {
   if (l.gist) return false;
   const c = HOST_CLASS_OF_CODE.get(l.classCode);
-  return c === "int16" || c === "int32" || c === "int64" || c === "bytes";
+  return c === "int16" || c === "int32" || c === "int64" || c === "bool" || c === "bytes";
 }
 
 // VARBYTES_LAYOUT is the layout of a type registered with no class and no opclass.
@@ -216,8 +243,8 @@ export interface HostOperatorSpec {
 // Preload is what makes an entry one of jed's preloaded types (host-types.md §2.2): its stable type
 // code (uuid = 8), the catalog family its intrinsic functions, operators and casts name, the
 // family's scalar (the ScalarType the catalog and the type code name), and whether its values keep
-// their built-in inline form (the integers and the temporal types, layout-classes.md §13.7 7b item 6,
-// 7c item 4) rather than being host values (uuid, bytea).
+// their built-in inline form (the integers, the temporal types and boolean, layout-classes.md §13.7
+// 7b item 6, 7c item 4, 7d item 4) rather than being host values (uuid, bytea).
 export type Preload = { typeCode: number; family: string; scalar: ScalarType; inline?: boolean };
 
 // HostTypeEntry is a registered host type, or a placeholder for a persisted identity the environment
@@ -240,14 +267,19 @@ export class HostTypeEntry {
   readonly width: number;
   // A placeholder's recorded descriptor bit 6; a registered entry answers from gist (ownGist).
   readonly gistFlag: boolean;
-  // An integer class's input and output (null for a bytes class or a placeholder).
+  // An integer class's input and output (null for another class or a placeholder).
   readonly intInput: HostIntInput | null;
   readonly intOutput: HostIntOutput | null;
-  // The class, whether it is an integer class, and the built-in scalar whose byte rules a column of
-  // this type takes (host-types.md §8): i16/i32/i64 for the integer classes, uuid for bytes(n) (its
-  // width read from the entry wherever a width is taken), bytea for varbytes.
+  // The bool class's input and output (null for another class or a placeholder).
+  readonly boolInput: HostBoolInput | null;
+  readonly boolOutput: HostBoolOutput | null;
+  // The class, whether it is an integer class, whether it is the bool class, and the built-in scalar
+  // whose byte rules a column of this type takes (host-types.md §8): i16/i32/i64 for the integer
+  // classes, boolean for bool, uuid for bytes(n) (its width read from the entry wherever a width is
+  // taken), bytea for varbytes.
   readonly cls: LayoutClass;
   readonly isInt: boolean;
+  readonly isBool: boolean;
   readonly carrier: ScalarType;
   // A preloaded type's stable type code (0 for a host-registered type or a placeholder), the catalog
   // family its intrinsics name ("" otherwise, which the catalog never names), and that family's
@@ -255,8 +287,8 @@ export class HostTypeEntry {
   readonly typeCode: number;
   readonly family: string;
   readonly scalar: ScalarType | null;
-  // inline marks a preloaded type whose values keep their built-in inline form (the integers and the
-  // temporal types, layout-classes.md §13.7 7b item 6, 7c item 4): a value is never a host value, and
+  // inline marks a preloaded type whose values keep their built-in inline form (the integers, the
+  // temporal types and boolean, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4): a value is never a host value, and
   // the type's catalog binding is a scalar Type carrying this entry (types.ts scalarT), which every
   // scalar reader reads as the scalar it is. The type is never on the host-type path (kind "host").
   readonly inline: boolean;
@@ -294,6 +326,7 @@ export class HostTypeEntry {
     category = "U",
     preferred = false,
     typmod: HostEntryTypmod | null = null,
+    boolIO: HostBoolIO | null = null,
   ) {
     this.name = name;
     this.componentId = componentId;
@@ -307,8 +340,11 @@ export class HostTypeEntry {
     this.gistFlag = layout.gist;
     this.intInput = intInput;
     this.intOutput = intOutput;
+    this.boolInput = boolIO?.input ?? null;
+    this.boolOutput = boolIO?.output ?? null;
     this.cls = HOST_CLASS_OF_CODE.get(layout.classCode) ?? "varbytes";
     this.isInt = this.cls === "int16" || this.cls === "int32" || this.cls === "int64";
+    this.isBool = this.cls === "bool";
     this.carrier = CARRIER[this.cls] ?? "bytea";
     this.typeCode = preload?.typeCode ?? 0;
     this.family = preload?.family ?? "";
@@ -374,6 +410,9 @@ export class HostTypeEntry {
       this.category,
       this.preferred,
       this.entryTypmod(),
+      this.boolInput === null || this.boolOutput === null
+        ? null
+        : { input: this.boolInput, output: this.boolOutput },
     );
   }
 
@@ -395,7 +434,7 @@ export class HostTypeEntry {
   }
 
   // gistScalar reports whether the scalar `=` GiST opclass serves a column of this type: the type
-  // registers no opclass of its own and its class has a constant key width (int*, bytes(n);
+  // registers no opclass of its own and its class has a constant key width (int*, bool, bytes(n);
   // host-types.md §4, gist.md §6).
   gistScalar(): boolean {
     return layoutGistScalar(this.layout());
@@ -406,10 +445,12 @@ export class HostTypeEntry {
     return this.cls === "bytes" ? this.width : 0;
   }
 
-  // keyWidth is the class's constant key width: 2/4/8 for an integer class, n for bytes(n), 0 for
-  // varbytes.
+  // keyWidth is the class's constant key width: 2/4/8 for an integer class, 1 for bool, n for
+  // bytes(n), 0 for varbytes.
   keyWidth(): number {
     switch (this.cls) {
+      case "bool":
+        return 1;
       case "int16":
         return 2;
       case "int32":
@@ -459,6 +500,9 @@ export class HostTypeEntry {
   }
 }
 
+// HostBoolIO is a bool-class type's input and output as an entry holds them.
+export type HostBoolIO = { input: HostBoolInput; output: HostBoolOutput };
+
 // HostEntryTypmod is a registered type's type modifier as an entry holds it: one of apply (a bytes
 // class) and intApply (an integer class).
 export type HostEntryTypmod = {
@@ -472,6 +516,7 @@ const CARRIER: Partial<Record<LayoutClass, ScalarType>> = {
   int16: "i16",
   int32: "i32",
   int64: "i64",
+  bool: "boolean",
   bytes: "uuid",
   varbytes: "bytea",
 };
@@ -647,10 +692,54 @@ export const TIMESTAMPTZ_HOST: HostTypeEntry = preloadedInlineType(
   renderTimestamptz,
 );
 
+// boolInputHook is boolean's text input, parseBoolLiteral (set by kernels.ts, which owns it and
+// imports this module).
+let boolInputHook: ((text: string) => boolean) | null = null;
+
+export function setBoolInputHook(f: (text: string) => boolean): void {
+  boolInputHook = f;
+}
+
+// BOOLEAN_LAYOUT_ROW is boolean's scalars.toml row, whose class, category and preferred flag the
+// preloaded type takes (host-types.md §2.4).
+const BOOLEAN_LAYOUT_ROW = SCALAR_LAYOUTS.find((r) => r.id === "boolean")!;
+
+// BOOL_HOST is the preloaded `boolean` (layout-classes.md §13.7 7d, host-types.md §2.2), entered
+// tenth: class bool from its scalars.toml row, persisted as stable type code 5, boolin
+// (parseBoolLiteral: PostgreSQL's literal forms, 22P02) and boolout (`t` and `f`) as its input and
+// output. Like the integers' its values stay inline ({kind: "bool"}), so the entry is type-level
+// only: three-valued logic, the connectives and every cast stay intrinsic.
+export const BOOL_HOST: HostTypeEntry = new HostTypeEntry(
+  "boolean",
+  "jed",
+  0,
+  null,
+  null,
+  null,
+  "",
+  {
+    classCode: HOST_CLASS_CODE.get(BOOLEAN_LAYOUT_ROW.class)!,
+    width: BOOLEAN_LAYOUT_ROW.param,
+    gist: false,
+    kind: 0,
+  },
+  null,
+  null,
+  { typeCode: 5, family: "boolean", scalar: "boolean", inline: true },
+  null,
+  BOOLEAN_LAYOUT_ROW.category,
+  BOOLEAN_LAYOUT_ROW.preferred,
+  null,
+  { input: (text: string): boolean => boolInputHook!(text), output: (v) => (v ? "t" : "f") },
+);
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (UUID_HOST for
-// "uuid", BYTEA_HOST for "bytea", the integers' and the temporal types' for theirs), or null.
+// "uuid", BYTEA_HOST for "bytea", the integers', the temporal types' and boolean's for theirs), or
+// null.
 export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   switch (s) {
+    case "boolean":
+      return BOOL_HOST;
     case "uuid":
       return UUID_HOST;
     case "bytea":
@@ -676,14 +765,14 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
 
 // bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
 // (uuid, bytea), or null: the scalar its family names runs on the host-type path. An inline preloaded
-// type (an integer, a temporal type) keeps its scalar on every value path.
+// type (an integer, a temporal type, boolean) keeps its scalar on every value path.
 export function bodyPreloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   return s === "uuid" ? UUID_HOST : s === "bytea" ? BYTEA_HOST : null;
 }
 
 // preloadedNamed is the body-held preloaded type named name (its canonical name; neither has an
-// alias), or null. The integers and the temporal types are named through scalarTypeFromName (their
-// aliases included) and answer as the built-in scalar there.
+// alias), or null. The integers, the temporal types and boolean are named through scalarTypeFromName
+// (their aliases included) and answer as the built-in scalar there.
 export function preloadedNamed(name: string): HostTypeEntry | null {
   return name === "uuid" ? UUID_HOST : name === "bytea" ? BYTEA_HOST : null;
 }
@@ -893,6 +982,12 @@ export function hostIntValue(typeName: string, v: bigint): Value {
   return { kind: "host", type: typeName, int: v, entry: undefined };
 }
 
+// hostBoolValue builds a value of the bool-class host type named typeName (host-types.md §2.1, §3),
+// bound in place as hostValue's is.
+export function hostBoolValue(typeName: string, v: boolean): Value {
+  return { kind: "host", type: typeName, bool: v, entry: undefined };
+}
+
 export type HostValue = Value & { kind: "host" };
 
 // hostValueOf builds a value of a registered (or placeholder) host type of a bytes class (varbytes or
@@ -907,21 +1002,36 @@ export function hostIntValueOf(e: HostTypeEntry, n: bigint): HostValue {
   return { kind: "host", type: e.name, int: n, entry: e };
 }
 
+// hostBoolValueOf builds a value of a bool-class host type: the boolean, as a boolean's is, and the
+// entry.
+export function hostBoolValueOf(e: HostTypeEntry, b: boolean): HostValue {
+  return { kind: "host", type: e.name, bool: b, entry: e };
+}
+
 // retagHost is v, a value of a host type named as e is, carrying e: the form is kept and nothing is
 // checked.
 export function retagHost(v: HostValue, e: HostTypeEntry): HostValue {
-  return v.body === undefined ? hostIntValueOf(e, v.int) : hostValueOf(e, v.body);
+  if (v.body !== undefined) return hostValueOf(e, v.body);
+  if (v.bool !== undefined) return hostBoolValueOf(e, v.bool);
+  return hostIntValueOf(e, v.int);
+}
+
+// hostFormRank orders a host value's forms for a mixed pair, which never meets (one host type per
+// comparison): a boolean, then an integer, then bytes.
+function hostFormRank(v: HostValue): number {
+  return v.bool !== undefined ? 0 : v.body === undefined ? 1 : 2;
 }
 
 // hostCmp orders two values of one host type by its class (host-types.md §1): an integer class
-// numerically, a bytes class by its body's bytes (unsigned) — or, for a custom-key type, by its
-// key's bytes (§2.3).
+// numerically, the bool class false before true, a bytes class by its body's bytes (unsigned) — or,
+// for a custom-key type, by its key's bytes (§2.3).
 export function hostCmp(a: HostValue, b: HostValue): number {
   if (a.body === undefined || b.body === undefined) {
-    if (a.body === undefined && b.body === undefined)
+    if (a.bool !== undefined && b.bool !== undefined)
+      return a.bool === b.bool ? 0 : a.bool ? 1 : -1;
+    if (a.int !== undefined && b.int !== undefined)
       return a.int < b.int ? -1 : a.int > b.int ? 1 : 0;
-    // A mixed pair never meets (one host type per comparison); order the integer form first.
-    return a.body === undefined ? -1 : 1;
+    return hostFormRank(a) - hostFormRank(b) < 0 ? -1 : 1;
   }
   const e = a.entry;
   if (e !== undefined && e.customKey) return compareBytes(e.keyOf(a.body), e.keyOf(b.body));
@@ -938,11 +1048,12 @@ function compareBytes(x: Uint8Array, y: Uint8Array): number {
 }
 
 // encodeHostKey is a host value's key body: the key of the built-in value of its class
-// (host-types.md §8) — an integer class's as the integer of its width (int-be-signflip), a bytes(n)
-// class's as its n bytes (unframed), a varbytes class's as a bytea (terminated-escaped). A custom-key
-// type's is its key under the same bytea framing (§2.3); without its host code (an unavailable type,
-// §9) it has none (XX002).
+// (host-types.md §8) — an integer class's as the integer of its width (int-be-signflip), the bool
+// class's as a boolean's byte, a bytes(n) class's as its n bytes (unframed), a varbytes class's as a
+// bytea (terminated-escaped). A custom-key type's is its key under the same bytea framing (§2.3);
+// without its host code (an unavailable type, §9) it has none (XX002).
 export function encodeHostKey(v: HostValue): Uint8Array {
+  if (v.bool !== undefined) return encodeBool(v.bool);
   if (v.body === undefined) return encodeInt(v.entry?.carrier ?? "i64", v.int);
   const e = v.entry;
   if (e !== undefined) {
@@ -960,23 +1071,54 @@ export function hostKeyBytes(v: HostValue): Uint8Array | null {
 }
 
 // hostCarrier is a host value as the built-in value of its class (host-types.md §8): an integer
-// class's as an int value. A bytes(n) or varbytes value is its own carrier: no built-in scalar value
+// class's as an int value, the bool class's as a boolean. A bytes(n) or varbytes value is its own carrier: no built-in scalar value
 // has those classes (uuid and bytea are themselves preloaded host types, §2.2), so every codec reads a
 // host value of bytes(n) as its n raw bytes and one of varbytes as a bytea body. The storage layer
 // encodes by the column's carrier scalar (hostColType).
 export function hostCarrier(v: HostValue): Value {
+  if (v.bool !== undefined) return { kind: "bool", value: v.bool };
   if (v.body === undefined) return { kind: "int", int: v.int };
   return v;
 }
 
 // renderedHostValue rebuilds a host value received from another thread (the async transport): its
-// type name, body (or integer) and the output text the engine rendered — a value no host routine can
-// reach again, so it carries a private entry whose output is that text.
+// type name, body (or integer, or boolean) and the output text the engine rendered — a value no host
+// routine can reach again, so it carries a private entry whose output is that text.
 export function renderedHostValue(
   typeName: string,
-  body: Uint8Array | bigint,
+  body: Uint8Array | bigint | boolean,
   text: string,
 ): Value {
+  if (typeof body === "boolean") {
+    const layout: HostLayout = {
+      classCode: HOST_CLASS_CODE.get("bool")!,
+      width: 0,
+      gist: false,
+      kind: 0,
+    };
+    const e = new HostTypeEntry(
+      typeName,
+      "",
+      0,
+      null,
+      null,
+      null,
+      "",
+      layout,
+      null,
+      null,
+      null,
+      null,
+      "U",
+      false,
+      null,
+      {
+        input: () => body,
+        output: () => text,
+      },
+    );
+    return { kind: "host", type: typeName, bool: body, entry: e };
+  }
   if (typeof body === "bigint") {
     const layout: HostLayout = {
       classCode: HOST_CLASS_CODE.get("int64")!,
@@ -994,6 +1136,11 @@ export function renderedHostValue(
 // hostOutput renders a host value through its type's output. A value the engine never bound (a
 // host printing its own unchecked value) or of an unavailable type gets a neutral form.
 export function hostOutput(v: Value & { kind: "host" }): string {
+  if (v.bool !== undefined) {
+    const out = v.entry?.boolOutput;
+    if (out === null || out === undefined) return `${v.type}:${v.bool}`;
+    return out(v.bool);
+  }
   if (v.body === undefined) {
     const out = v.entry?.intOutput;
     if (out === null || out === undefined) return `${v.type}:${v.int}`;
@@ -1008,22 +1155,35 @@ export function hostOutput(v: Value & { kind: "host" }): string {
   return out(v.body);
 }
 
-// checkHostForm checks a value of e's name against e's class (host-types.md §2.1): 22000 for a value
-// built in the other form (bytes for an integer type, an integer for a bytes type) or a bytes(n)
-// value of another length, 22003 for an integer outside the class's range.
-export function checkHostForm(v: HostValue, e: HostTypeEntry): void {
-  if ((v.body === undefined) !== e.isInt) {
-    throw engineError(
-      "data_exception",
-      `a value of host type ${e.name} must be built from ${e.isInt ? "an integer" : "bytes"}`,
-    );
-  }
-  if (v.body === undefined) e.checkInt(v.int);
-  else e.checkBytes(v.body.length);
+// hostValueForm names the form a host value was built in (host-types.md §2.1): "bytes", "an
+// integer" or "a boolean", as entryValueForm names a class's.
+function hostValueForm(v: HostValue): string {
+  return v.bool !== undefined ? "a boolean" : v.body === undefined ? "an integer" : "bytes";
 }
 
-// bindHost attaches a host value to the expected type entry: a value built with hostValue or
-// hostIntValue carries only a type name. A value of another type, or one its class cannot hold, is
+// entryValueForm names the form a value of e's class is built in: "an integer" for an integer
+// class, "a boolean" for bool, "bytes" for bytes(n) and varbytes.
+function entryValueForm(e: HostTypeEntry): string {
+  return e.isBool ? "a boolean" : e.isInt ? "an integer" : "bytes";
+}
+
+// checkHostForm checks a value of e's name against e's class (host-types.md §2.1): 22000 for a value
+// built in another class's form (bytes, an integer or a boolean) or a bytes(n) value of another
+// length, 22003 for an integer outside the class's range.
+export function checkHostForm(v: HostValue, e: HostTypeEntry): void {
+  const form = entryValueForm(e);
+  if (hostValueForm(v) !== form) {
+    throw engineError(
+      "data_exception",
+      `a value of host type ${e.name} must be built from ${form}`,
+    );
+  }
+  if (v.body !== undefined) e.checkBytes(v.body.length);
+  else if (v.int !== undefined) e.checkInt(v.int);
+}
+
+// bindHost attaches a host value to the expected type entry: a value built with hostValue,
+// hostIntValue or hostBoolValue carries only a type name. A value of another type, or one its class cannot hold, is
 // checkHostForm's error.
 export function bindHost(v: HostValue, e: HostTypeEntry): HostValue {
   if (v.entry === e) return v;
@@ -1055,6 +1215,17 @@ export function parseHost(e: HostTypeEntry, text: string): HostValue {
       `BUG: the preloaded ${e.name} type's value is inline, never a host value (layout-classes.md §13.7)`,
     );
   }
+  if (e.isBool) {
+    if (e.boolInput === null) throw e.unavailableErr();
+    let b: boolean;
+    try {
+      b = e.boolInput(text);
+    } catch (err) {
+      throw hostInputErr(e, text, err);
+    }
+    if (typeof b !== "boolean") throw hostInputErr(e, text, null);
+    return hostBoolValueOf(e, b);
+  }
   if (e.isInt) {
     if (e.intInput === null) throw e.unavailableErr();
     let n: bigint;
@@ -1081,9 +1252,10 @@ export function parseHost(e: HostTypeEntry, text: string): HostValue {
 // parseTypeInput runs a type entry's input over text: a host-path type's (parseHost), or an inline
 // preloaded type's, whose value is its own scalar's inline form (layout-classes.md §13.7 7b, 7c): an
 // integer's int2in/int4in/int8in with its 22P02 and 22003 texts, a temporal type's date_in/time_in/
-// timestamp_in/timestamptz_in with its 22007 and 22008 texts.
+// timestamp_in/timestamptz_in with its 22007 and 22008 texts, boolean's boolin with its 22P02.
 export function parseTypeInput(e: HostTypeEntry, text: string): Value {
   if (!e.inline) return parseHost(e, text);
+  if (e.isBool) return { kind: "bool", value: e.boolInput!(text) };
   const n = e.intInput!(text);
   e.checkInt(n);
   switch (e.scalar) {
@@ -1127,8 +1299,8 @@ export function refEntry(ref: HostTypeRef): HostTypeEntry {
 
 // validHostDescriptor reports whether a decoded descriptor is well-formed (XX001 otherwise): a valid
 // name, a non-empty component, a class a host may claim, a bytes width of 1…255, no flags bit but
-// bits 0–4, bit 5 (a typmod, format v70) and bit 6, bit 6 not on an integer class, and bits 0–4 a kind (0, 0x07 or 0x18) with a
-// nonzero kind on varbytes only (host-types.md §8).
+// bits 0–4, bit 5 (a typmod, format v70) and bit 6, bit 6 not on an integer or the bool class, and
+// bits 0–4 a kind (0, 0x07 or 0x18) with a nonzero kind on varbytes only (host-types.md §8).
 export function validHostDescriptor(
   name: string,
   componentId: string,
@@ -1140,7 +1312,10 @@ export function validHostDescriptor(
   if (c === undefined) return false;
   if (c === "bytes" && width === 0) return false;
   if ((flags & ~(HOST_FLAG_GIST | HOST_FLAG_TYPMOD | HOST_KIND_MASK)) !== 0) return false;
-  if ((flags & HOST_FLAG_GIST) !== 0 && (c === "int16" || c === "int32" || c === "int64")) {
+  if (
+    (flags & HOST_FLAG_GIST) !== 0 &&
+    (c === "int16" || c === "int32" || c === "int64" || c === "bool")
+  ) {
     return false;
   }
   const kind = flags & HOST_KIND_MASK;
@@ -1247,7 +1422,18 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
   const preferred = t.preferred === true;
   const cls = HOST_CLASS_OF_CODE.get(layout.classCode);
   const isInt = cls === "int16" || cls === "int32" || cls === "int64";
-  const typmod = registrationTypmod(t.name, t.typmod, isInt);
+  if (cls === "bool" && t.typmod !== undefined && t.typmod !== null) {
+    // A bool type takes no typmod (layout-classes.md §13.7 7d item 2).
+    throw engineError(
+      "invalid_parameter_value",
+      `host type ${t.name}: a bool class takes no type modifier`,
+    );
+  }
+  const typmod = registrationTypmod(
+    t.name,
+    t.typmod as HostTypmodSpec<HostTypmodApply> | HostTypmodSpec<HostIntTypmodApply> | undefined,
+    isInt,
+  );
   const key = t.key ?? null;
   if (key !== null && typeof key !== "function") {
     throw engineError("invalid_parameter_value", `host type ${t.name}: key must be a function`);
@@ -1267,6 +1453,30 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
   }
   if (key !== null) layout.kind = HOST_KIND_CUSTOM_KEY;
   else if (notComparable) layout.kind = HOST_KIND_NOT_COMPARABLE;
+  if (cls === "bool") {
+    const bt = t as HostBoolTypeSpec;
+    reg.types.push(
+      new HostTypeEntry(
+        t.name,
+        t.componentId,
+        version,
+        null,
+        null,
+        null,
+        "",
+        layout,
+        null,
+        null,
+        null,
+        null,
+        category,
+        preferred,
+        null,
+        { input: bt.input, output: bt.output },
+      ),
+    );
+    return;
+  }
   if (isInt) {
     const it = t as HostIntTypeSpec;
     reg.types.push(
@@ -1352,12 +1562,12 @@ function categoryText(c: unknown): string {
 }
 
 // parseHostClass reads a registration's `class` (host-types.md §2.1): absent or "varbytes", "int16",
-// "int32", "int64", or "bytes(n)" with 1 ≤ n ≤ 255 written in decimal digits. Anything else is
-// 22023.
+// "int32", "int64", "bool", or "bytes(n)" with 1 ≤ n ≤ 255 written in decimal digits. Anything else
+// is 22023.
 function parseHostClass(name: string, cls: unknown): HostLayout {
   if (cls === undefined || cls === "varbytes")
     return { classCode: VARBYTES_CODE, width: 0, gist: false, kind: 0 };
-  if (cls === "int16" || cls === "int32" || cls === "int64") {
+  if (cls === "int16" || cls === "int32" || cls === "int64" || cls === "bool") {
     return { classCode: HOST_CLASS_CODE.get(cls)!, width: 0, gist: false, kind: 0 };
   }
   if (typeof cls === "string") {
@@ -1397,8 +1607,9 @@ export function registerHostGistOpclass(
       `type ${JSON.stringify(typeName)} already has a GiST operator class`,
     );
   }
-  if (e.isInt) {
-    // An integer-class type has the scalar `=` opclass instead (host-types.md §7, a follow-on).
+  if (e.isInt || e.isBool) {
+    // An integer- or bool-class type has the scalar `=` opclass instead (host-types.md §7, a
+    // follow-on).
     throw engineError(
       "feature_not_supported",
       `a GiST operator class on host type ${JSON.stringify(typeName)} of class ${hostLayoutName({ ...e.layout(), gist: false })} is not supported yet`,

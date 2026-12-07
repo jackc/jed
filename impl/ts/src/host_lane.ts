@@ -10,6 +10,7 @@ import { engineError, type EngineError } from "./errors.ts";
 import {
   type HostSig,
   type HostTypeEntry,
+  hostBoolValueOf,
   hostIntValueOf,
   hostValueOf,
   sigIsHost,
@@ -48,7 +49,7 @@ export type VarLane = { blob: Uint8Array; ends: Uint32Array };
 // typed column. Its form follows the layout class of the argument's declared type, built-in or host
 // alike:
 //
-//   - bool (boolean): a Uint8Array of 0 / 1.
+//   - bool (boolean, a bool host type): a Uint8Array of 0 / 1.
 //   - int16, int32, int64: an Int16Array, Int32Array or BigInt64Array, holding each value as its class
 //     carries it — an integer, a date's days since 1970-01-01, a timestamp's or timestamptz's
 //     microseconds since 1970-01-01 00:00:00, a time's microseconds since midnight, an integer host
@@ -285,6 +286,18 @@ function laneInt(v: Value): bigint {
   }
 }
 
+// The boolean a bool-class value carries: a boolean's, a bool-class host value's.
+function laneBool(v: Value): boolean {
+  switch (v.kind) {
+    case "bool":
+      return v.value;
+    case "host":
+      return v.bool === true;
+    default:
+      return false;
+  }
+}
+
 // The bytes a bytes(n) or varbytes value carries that are not a string: a bytea's, a uuid's, a host
 // value's body. null for a string value (text, bpchar, json, jsonpath).
 function laneBytes(v: Value): Uint8Array | null {
@@ -352,7 +365,7 @@ function fillLane(b: LaneBuffer, form: LaneForm, col: Value[]): Lane {
   switch (form.cls) {
     case "bool": {
       const l = b.u8Exact(n);
-      for (let i = 0; i < n; i++) l[i] = (col[i] as { value: boolean }).value ? 1 : 0;
+      for (let i = 0; i < n; i++) l[i] = laneBool(col[i]!) ? 1 : 0;
       return l;
     }
     case "int16": {
@@ -498,8 +511,10 @@ export function laneResultValue(
   const host: HostTypeEntry | null = sigIsHost(result) ? result : null;
   let n: bigint;
   switch (form.cls) {
-    case "bool":
-      return boolValue((out as Uint8Array)[i] !== 0);
+    case "bool": {
+      const b = (out as Uint8Array)[i] !== 0;
+      return host !== null ? hostBoolValueOf(host, b) : boolValue(b);
+    }
     case "int16":
       n = BigInt((out as Int16Array)[i]!);
       break;

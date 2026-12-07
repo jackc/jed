@@ -794,7 +794,7 @@ function compileSpanAtom(
           isInteger(es) &&
           t.elem.host !== undefined &&
           v.kind === "host" &&
-          v.body === undefined
+          v.int !== undefined
         )
           fits = inRange(es, v.int);
         else fits = false;

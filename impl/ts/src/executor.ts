@@ -30963,7 +30963,8 @@ export class Engine {
             }
             if (
               kv !== null &&
-              (kv.kind === "int" || (kv.kind === "host" && kv.body === undefined)) &&
+              (kv.kind === "int" || kv.kind === "host") &&
+              kv.int !== undefined &&
               kv.int <= MAX_SAFE_BIGINT &&
               kv.int >= -MAX_SAFE_BIGINT
             )
@@ -35094,7 +35095,7 @@ function statisticsPosition(value: Value): bigint | null {
     case "time":
       return value.micros;
     case "host":
-      return value.body === undefined ? value.int : null; // an integer-class host value
+      return value.int ?? null; // an integer-class host value
     default:
       return null;
   }
@@ -45118,10 +45119,11 @@ export function distinctValueKey(v: Value): string {
       // values of one enum type share a column, so the key is collision-free.
       return "e" + renderByteaHex(v.e.sortKey);
     case "host":
-      // An integer-class host value keys by its integer, a bytes one (bytea's and uuid's among them —
-      // the preloaded types, host-types.md §2.2) by the hex form of its body under a distinct 'y' tag
-      // (collision-free, so a body never collides with a text value of the same bytes): only values
-      // of one host type share a column.
+      // An integer-class host value keys by its integer, a bool-class one by its boolean, a bytes one
+      // (bytea's and uuid's among them — the preloaded types, host-types.md §2.2) by the hex form of
+      // its body under a distinct 'y' tag (collision-free, so a body never collides with a text value
+      // of the same bytes): only values of one host type share a column.
+      if (v.bool !== undefined) return v.bool ? "hb1" : "hb0";
       if (v.body === undefined) return "h" + v.int.toString();
       // A custom-key value groups by its key, under a distinct 'k' tag (host-types.md §2.3).
       if (v.entry !== undefined && v.entry.customKey)
@@ -56087,7 +56089,7 @@ export function laneIntKey(v: Value): bigint | null {
     case "int":
       return v.int;
     case "host":
-      return v.body === undefined ? v.int : null;
+      return v.int ?? null;
     case "date":
       return v.days;
     case "time":

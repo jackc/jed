@@ -3,10 +3,11 @@
 // hex3, hex8 and hex16 (bytes(n)) — two varbytes types of the other kinds (icase, a custom key;
 // opaque, not comparable, §2.3), label, a varbytes type of the string category with an implicit cast
 // to text (§2.4, §5.2, §5.3), and two types with a type modifier (§2.5) — bounded (varbytes, a length)
-// and step64 (int64, a step) — with a few functions, casts and an operator, so the corpus can exercise
-// every class's bytes, keys and plans, a host type's unification with a built-in one, and typmods —
-// and five functions with lane kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane
-// form — and six aggregates (extensibility.md §4.2.3) covering the folding rules. It has no PostgreSQL
+// and step64 (int64, a step), and flag (the bool class) — with a few functions, casts and an operator,
+// so the corpus can exercise every class's bytes, keys and plans, a host type's unification with a
+// built-in one, and typmods — and six functions with lane kernels (extensibility.md §4.2.1 "Lane
+// kernels"), one or more per lane form — and six aggregates (extensibility.md §4.2.3) covering the
+// folding rules. It has no PostgreSQL
 // counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
 // errors.
 //
@@ -19,8 +20,8 @@ import { EngineError } from "../errors.ts";
 import type { HostKernel } from "../extension.ts";
 import type { HostAggregateSpec } from "../host_aggregate.ts";
 import { type FixedLane, type HostLaneKernel, HostLaneError, type VarLane } from "../host_lane.ts";
-import { hostIntValue, hostValue } from "../host_type.ts";
-import { byteaValue, intValue, nullValue, textValue, type Value } from "../value.ts";
+import { hostBoolValue, hostIntValue, hostValue } from "../host_type.ts";
+import { boolValue, byteaValue, intValue, nullValue, textValue, type Value } from "../value.ts";
 
 // LAYOUTS_COMPONENT_ID is the component identity recorded for every type and function.
 export const LAYOUTS_COMPONENT_ID = "jed.example/layouts";
@@ -51,6 +52,17 @@ function ordInput(text: string): bigint {
 
 function ordOutput(v: bigint): string {
   return `#${v}`;
+}
+
+// flagInput reads exactly `yes` or `no`.
+function flagInput(text: string): boolean {
+  if (text === "yes") return true;
+  if (text === "no") return false;
+  throw inputError();
+}
+
+function flagOutput(v: boolean): string {
+  return v ? "yes" : "no";
 }
 
 // hexInput reads exactly 2n hex digits, either case.
@@ -157,7 +169,17 @@ function intArg(v: Value): bigint {
 
 // hostIntArg reads an integer-class host argument.
 function hostIntArg(v: Value): bigint {
-  return v.kind === "host" && v.body === undefined ? v.int : 0n;
+  return v.kind === "host" && v.int !== undefined ? v.int : 0n;
+}
+
+// boolArg reads a boolean argument.
+function boolArg(v: Value): boolean {
+  return v.kind === "bool" && v.value;
+}
+
+// hostBoolArg reads a bool-class host argument.
+function hostBoolArg(v: Value): boolean {
+  return v.kind === "host" && v.bool === true;
 }
 
 type Fn = { name: string; args: string[]; result: string; kernel: HostKernel };
@@ -198,6 +220,12 @@ function functions(): Fn[] {
   });
   add("step64", ["i64"], "step64", (args) => hostIntValue("step64", intArg(args[0]!)));
   add("step_value", ["step64"], "i64", (args) => intValue(hostIntArg(args[0]!)));
+  add("flag", ["bool"], "flag", (args) => hostBoolValue("flag", boolArg(args[0]!)));
+  add("flag_value", ["flag"], "bool", (args) => boolValue(hostBoolArg(args[0]!)));
+  // flag_from_int and ord_from_bool build their result in another class's form, so the engine's
+  // 22000 applies (host-types.md §2.1).
+  add("flag_from_int", ["i64"], "flag", (args) => hostIntValue("flag", intArg(args[0]!)));
+  add("ord_from_bool", ["bool"], "ord64", (args) => hostBoolValue("ord64", boolArg(args[0]!)));
   return fs;
 }
 
@@ -284,6 +312,17 @@ function laneFunctions(): LaneFn[] {
           o[i] = t;
           start = end;
         }
+      },
+    },
+    // lane_flag_not(flag) → flag: the flag negated, over a bool lane.
+    {
+      name: "lane_flag_not",
+      args: ["flag"],
+      result: "flag",
+      kernel: (args, out) => {
+        const a = args[0] as Uint8Array;
+        const o = out as Uint8Array;
+        for (let i = 0; i < a.length; i++) o[i] = a[i] === 0 ? 1 : 0;
       },
     },
     // lane_ratio(f32, f64) → f64: the first divided by the second, in f64; a zero divisor fails.
@@ -419,9 +458,9 @@ function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
 }
 
-// registerLayouts adds the eleven types, their functions, the i64/ord64 and i64/step64 casts, the
-// implicit label → text cast, `ord64 + i64`, the five lane-kernel functions and the six aggregates
-// to b.
+// registerLayouts adds the twelve types, their functions, the i64/ord64, i64/step64 and boolean/flag
+// casts, the implicit label → text cast, `ord64 + i64`, the six lane-kernel functions and the six
+// aggregates to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -494,6 +533,15 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
     output: ordOutput,
     typmod: { in: step64TypmodIn, out: parenTypmodOut, apply: step64Apply },
   });
+  // flag is a host type of the bool class (layout-classes.md §13.7 7d): `yes` or `no`, stored, keyed
+  // and indexed as a boolean is, but not boolean.
+  b.registerType({
+    name: "flag",
+    componentId: LAYOUTS_COMPONENT_ID,
+    class: "bool",
+    input: flagInput,
+    output: flagOutput,
+  });
   for (const f of functions()) {
     b.registerFunction({
       name: f.name,
@@ -511,6 +559,8 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   b.registerOperator({ symbol: "+", function: "ord_add", left: "ord64", right: "i64" });
   b.registerCast({ source: "i64", target: "step64", function: "step64", context: "assignment" });
   b.registerCast({ source: "step64", target: "i64", function: "step_value", context: "explicit" });
+  b.registerCast({ source: "bool", target: "flag", function: "flag", context: "assignment" });
+  b.registerCast({ source: "flag", target: "bool", function: "flag_value", context: "explicit" });
   for (const f of laneFunctions()) {
     b.registerFunction({
       name: f.name,

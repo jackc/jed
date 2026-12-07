@@ -1,13 +1,14 @@
 //! Host types, host casts, host operators and host GiST opclasses (spec/design/host-types.md).
 //!
 //! A host type is a name, a layout class (host-types.md §2.1) and a text input and output. A value of
-//! class `varbytes` or `bytes(n)` is a CANONICAL BODY — the byte string the input produces — and one
-//! of class `int16`/`int32`/`int64` an integer; equality and order are the class's (host-types.md
-//! §1), so the engine never calls host code to compare, hash or key a value — unless a `varbytes`
-//! type registers a custom key (§2.3), whose bytes then order, equate and key it, or registers as
-//! not comparable, so it has no equality or order at all. On disk a value takes
-//! every byte rule of the built-in type of its class (§8); only the type descriptor (code 25) is
-//! new. A host value carries its registered type, so it renders itself through the type's output.
+//! class `varbytes` or `bytes(n)` is a CANONICAL BODY — the byte string the input produces — one of
+//! class `int16`/`int32`/`int64` an integer, and one of class `bool` a boolean; equality and order
+//! are the class's (host-types.md §1), so the engine never calls host code to compare, hash or key a
+//! value — unless a `varbytes` type registers a custom key (§2.3), whose bytes then order, equate
+//! and key it, or registers as not comparable, so it has no equality or order at all. On disk a
+//! value takes every byte rule of the built-in type of its class (§8); only the type descriptor
+//! (code 25) is new. A host value carries its registered type, so it renders itself through the
+//! type's output.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -32,6 +33,13 @@ pub type HostIntInput = Arc<dyn Fn(&str) -> Result<i64> + Send + Sync>;
 
 /// An integer-class host type's text output: its value → text. Must be a pure function of the value.
 pub type HostIntOutput = Arc<dyn Fn(i64) -> String + Send + Sync>;
+
+/// A bool-class host type's text input (host-types.md §2.1): text → its value, or an error, raised
+/// as for [`HostTypeInput`]. Must be a pure function of the text.
+pub type HostBoolInput = Arc<dyn Fn(&str) -> Result<bool> + Send + Sync>;
+
+/// A bool-class host type's text output: its value → text. Must be a pure function of the value.
+pub type HostBoolOutput = Arc<dyn Fn(bool) -> String + Send + Sync>;
 
 /// A host type's custom key (spec/design/host-types.md §2.3): a total function of a value's body
 /// whose bytes order and equate the type's values. It cannot fail.
@@ -109,7 +117,7 @@ pub struct HostType {
     pub(crate) component_id: String,
     pub(crate) version: u32,
     /// The layout class (host-types.md §2.1): `Varbytes` unless built by [`HostType::new_bytes`]
-    /// (`Bytes`, with `width`) or [`HostType::new_int`].
+    /// (`Bytes`, with `width`), [`HostType::new_int`] or [`HostType::new_bool`].
     pub(crate) class: LayoutClass,
     /// A `bytes(n)` type's `n`, unchecked until registration (`22023` outside 1 … 255).
     pub(crate) width: usize,
@@ -119,6 +127,9 @@ pub struct HostType {
     /// The input and output of an integer class.
     pub(crate) int_input: Option<HostIntInput>,
     pub(crate) int_output: Option<HostIntOutput>,
+    /// The input and output of the bool class.
+    pub(crate) bool_input: Option<HostBoolInput>,
+    pub(crate) bool_output: Option<HostBoolOutput>,
     /// A custom key ([`HostType::with_key`]) and a non-comparable type
     /// ([`HostType::not_comparable`]), host-types.md §2.3; registration rejects both together or
     /// either off `varbytes`.
@@ -154,6 +165,8 @@ impl HostType {
             output: Some(Arc::new(output)),
             int_input: None,
             int_output: None,
+            bool_input: None,
+            bool_output: None,
             key: None,
             not_comparable: false,
             category: 'U',
@@ -203,6 +216,39 @@ impl HostType {
             output: None,
             int_input: Some(Arc::new(input)),
             int_output: Some(Arc::new(output)),
+            bool_input: None,
+            bool_output: None,
+            key: None,
+            not_comparable: false,
+            category: 'U',
+            preferred: false,
+            typmod: None,
+        }
+    }
+
+    /// A host type whose values are booleans (layout class `bool`, spec/design/host-types.md §2.1).
+    /// Its values are stored, keyed and indexed as the built-in `boolean` is, false before true, but
+    /// it is not `boolean`: `WHERE` and the other places that need a boolean do not take it. Build
+    /// values with [`HostTypeHandle::bool_value`] or [`Value::host_bool`] and read them with
+    /// [`Value::as_host_bool`].
+    pub fn new_bool(
+        name: impl Into<String>,
+        component_id: impl Into<String>,
+        input: impl Fn(&str) -> Result<bool> + Send + Sync + 'static,
+        output: impl Fn(bool) -> String + Send + Sync + 'static,
+    ) -> Self {
+        HostType {
+            name: name.into(),
+            component_id: component_id.into(),
+            version: 0,
+            class: LayoutClass::Bool,
+            width: 0,
+            input: None,
+            output: None,
+            int_input: None,
+            int_output: None,
+            bool_input: Some(Arc::new(input)),
+            bool_output: Some(Arc::new(output)),
             key: None,
             not_comparable: false,
             category: 'U',
@@ -321,6 +367,12 @@ impl HostTypeHandle {
         host_int_value_of(&self.entry, v)
     }
 
+    /// A value of this bool-class type, to return from a host function or bind as a parameter
+    /// (spec/design/host-types.md §3). It resolves nothing per call and allocates nothing.
+    pub fn bool_value(&self, v: bool) -> Value {
+        host_bool_value_of(&self.entry, v)
+    }
+
     /// The type's name.
     pub fn name(&self) -> &str {
         &self.entry.name
@@ -430,6 +482,8 @@ pub struct HostTypeEntry {
     pub(crate) output: Option<HostTypeOutput>,
     pub(crate) int_input: Option<HostIntInput>,
     pub(crate) int_output: Option<HostIntOutput>,
+    pub(crate) bool_input: Option<HostBoolInput>,
+    pub(crate) bool_output: Option<HostBoolOutput>,
     pub(crate) gist: Option<Arc<HostGistEntry>>,
     /// A registered custom-key type's key (host-types.md §2.3); `None` for every other type and for
     /// a placeholder, which never compares (its kind is in `layout`).
@@ -467,6 +521,8 @@ impl HostTypeEntry {
             output: None,
             int_input: None,
             int_output: None,
+            bool_input: None,
+            bool_output: None,
             gist: None,
             key: None,
             unavailable: Some(reason.into()),
@@ -514,7 +570,8 @@ impl HostTypeEntry {
     }
 
     /// The scalar of a preloaded type whose values keep their built-in inline form and whose catalog
-    /// type is that scalar (the integers and the temporal types, layout-classes.md §13.7 7b, 7c):
+    /// type is that scalar (the integers, the temporal types and `boolean`, layout-classes.md §13.7
+    /// 7b, 7c, 7d):
     /// its values are never host values and it never runs on the host path. It is the type's own
     /// scalar, never its class's carrier (`date` is not `i32`; `time`, `timestamp` and
     /// `timestamptz` are not `i64`). `None` for every other entry, `uuid` and `bytea` included
@@ -532,6 +589,7 @@ impl HostTypeEntry {
             TIME_TYPE_CODE => Some(ScalarType::Time),
             TIMESTAMP_TYPE_CODE => Some(ScalarType::Timestamp),
             TIMESTAMPTZ_TYPE_CODE => Some(ScalarType::Timestamptz),
+            BOOL_TYPE_CODE => Some(ScalarType::Bool),
             _ => None,
         }
     }
@@ -546,14 +604,32 @@ impl HostTypeEntry {
         self.layout.is_int()
     }
 
+    /// Whether the class is `bool` (layout-classes.md §13.7 7d).
+    pub(crate) fn is_bool(&self) -> bool {
+        self.class() == LayoutClass::Bool
+    }
+
+    /// The form a value of this type's class is built in (host-types.md §2.1): `an integer` for an
+    /// integer class, `a boolean` for `bool`, `bytes` for `bytes(n)` and `varbytes` — the form the
+    /// `22000` of a value built in another names.
+    pub(crate) fn value_form(&self) -> &'static str {
+        if self.is_bool() {
+            "a boolean"
+        } else if self.is_int() {
+            "an integer"
+        } else {
+            "bytes"
+        }
+    }
+
     /// A `bytes(n)` type's `n`; `None` for every other class.
     pub(crate) fn bytes_width(&self) -> Option<usize> {
         self.layout.bytes_width()
     }
 
     /// The built-in scalar whose byte rules a column of this type takes (host-types.md §8):
-    /// `i16`/`i32`/`i64` for the integer classes, `uuid` for `bytes(n)` (its width read from the
-    /// entry wherever a width is taken), `bytea` for `varbytes`.
+    /// `i16`/`i32`/`i64` for the integer classes, `boolean` for `bool`, `uuid` for `bytes(n)` (its
+    /// width read from the entry wherever a width is taken), `bytea` for `varbytes`.
     pub(crate) fn carrier(&self) -> ScalarType {
         self.layout.carrier()
     }
@@ -634,6 +710,8 @@ impl HostTypeEntry {
             output: self.output.clone(),
             int_input: self.int_input.clone(),
             int_output: self.int_output.clone(),
+            bool_input: self.bool_input.clone(),
+            bool_output: self.bool_output.clone(),
             gist: self.gist.clone(),
             key: self.key.clone(),
             unavailable: self.unavailable.clone(),
@@ -800,6 +878,8 @@ pub(crate) fn uuid_entry() -> &'static HostEntry {
             })),
             int_input: None,
             int_output: None,
+            bool_input: None,
+            bool_output: None,
             gist: None,
             key: None,
             unavailable: None,
@@ -847,6 +927,8 @@ pub(crate) fn bytea_entry() -> &'static HostEntry {
             output: Some(Arc::new(|body: &[u8]| crate::value::render_bytea_hex(body))),
             int_input: None,
             int_output: None,
+            bool_input: None,
+            bool_output: None,
             gist: None,
             key: None,
             unavailable: None,
@@ -983,6 +1065,43 @@ pub(crate) fn timestamptz_entry() -> &'static HostEntry {
     })
 }
 
+/// `boolean`'s stable type code (format.md), the code its preloaded entry persists by
+/// (layout-classes.md §13.7 7d): never a code-25 descriptor.
+pub(crate) const BOOL_TYPE_CODE: u8 = 5;
+
+/// The preloaded `boolean` (layout-classes.md §13.7 7d, host-types.md §2.2): class `bool` from its
+/// scalars.toml row (category `B`, preferred), `boolin` (the literal forms, types.md §9, with their
+/// `22P02`) and `boolout` (`t` / `f`) as its input and output, entered tenth after `timestamptz`.
+/// Like the integers' its values stay inline (`Value::Bool`) and its catalog type stays
+/// `Type::Scalar(Bool)`: the entry is type-level only. Three-valued logic, the connectives and every
+/// cast stay intrinsic.
+pub(crate) fn bool_entry() -> &'static HostEntry {
+    static BOOL: OnceLock<HostEntry> = OnceLock::new();
+    BOOL.get_or_init(|| {
+        let s = ScalarType::Bool;
+        HostEntry(Arc::new(HostTypeEntry {
+            name: s.canonical_name().to_string(),
+            component_id: "jed".to_string(),
+            version: 0,
+            layout: HostLayout::of_class(LayoutClass::Bool, 0),
+            input: None,
+            output: None,
+            int_input: None,
+            int_output: None,
+            bool_input: Some(Arc::new(crate::executor::parse_bool_literal)),
+            bool_output: Some(Arc::new(|v: bool| if v { "t" } else { "f" }.to_string())),
+            gist: None,
+            key: None,
+            unavailable: None,
+            type_code: BOOL_TYPE_CODE,
+            category: s.layout().category,
+            preferred: s.layout().preferred,
+            typmod: None,
+            spill_id: OnceLock::new(),
+        }))
+    })
+}
+
 /// A preloaded entry of an integer class whose values stay inline (an integer, a temporal type:
 /// layout-classes.md §13.7 7b, 7c): its class, category and preferred flag from its scalar's layout
 /// row, `input` and `output` as its I/O.
@@ -1006,6 +1125,8 @@ fn preloaded_inline_entry(
         output: None,
         int_input: Some(input),
         int_output: Some(output),
+        bool_input: None,
+        bool_output: None,
         gist: None,
         key: None,
         unavailable: None,
@@ -1018,10 +1139,10 @@ fn preloaded_inline_entry(
 }
 
 /// The preloaded type the catalog family of scalar `s` names (`uuid`, `bytea`, `i16`, `i32`,
-/// `i64`, `date`, `time`, `timestamp`, `timestamptz` — host-types.md §2.2), or `None`. A
-/// body-held one (`uuid`, `bytea`) is the catalog type itself
-/// ([`crate::types::Type::of_scalar`]); an integer's or a temporal type's catalog type is its own
-/// scalar, bound to this entry.
+/// `i64`, `date`, `time`, `timestamp`, `timestamptz`, `boolean` — host-types.md §2.2), or `None`.
+/// A body-held one (`uuid`, `bytea`) is the catalog type itself
+/// ([`crate::types::Type::of_scalar`]); an integer's, a temporal type's or `boolean`'s catalog type
+/// is its own scalar, bound to this entry.
 pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
     match s {
         ScalarType::Uuid => Some(uuid_entry()),
@@ -1033,13 +1154,15 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
         ScalarType::Time => Some(time_entry()),
         ScalarType::Timestamp => Some(timestamp_entry()),
         ScalarType::Timestamptz => Some(timestamptz_entry()),
+        ScalarType::Bool => Some(bool_entry()),
         _ => None,
     }
 }
 
 /// The body-held preloaded type named `name` (the canonical name; neither `uuid` nor `bytea` has an
-/// alias), if any. The integers and the temporal types are named through [`ScalarType::from_name`]
-/// (their aliases included) and answer there as the built-in scalar each is bound to.
+/// alias), if any. The integers, the temporal types and `boolean` are named through
+/// [`ScalarType::from_name`] (their aliases included) and answer there as the built-in scalar each
+/// is bound to.
 pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
     match name {
         "uuid" => Some(uuid_entry()),
@@ -1134,6 +1257,7 @@ impl HostLayout {
     /// The built-in scalar whose byte rules the class takes ([`HostTypeEntry::carrier`]).
     pub(crate) fn carrier(&self) -> ScalarType {
         match self.class() {
+            LayoutClass::Bool => ScalarType::Bool,
             LayoutClass::Int16 => ScalarType::Int16,
             LayoutClass::Int32 => ScalarType::Int32,
             LayoutClass::Int64 => ScalarType::Int64,
@@ -1143,28 +1267,35 @@ impl HostLayout {
     }
 
     /// Whether the scalar `=` GiST opclass serves a column of this layout: the type registers no
-    /// opclass of its own and its class has a constant key width (`int*`, `bytes(n)`;
+    /// opclass of its own and its class has a constant key width (`int*`, `bool`, `bytes(n)`;
     /// host-types.md §4, gist.md §6).
     pub(crate) fn gist_scalar(&self) -> bool {
-        !self.gist && (self.is_int() || self.class() == LayoutClass::Bytes)
+        !self.gist
+            && (self.is_int() || matches!(self.class(), LayoutClass::Bool | LayoutClass::Bytes))
     }
 
-    /// The class's constant key width: 2/4/8 for an integer class, `n` for `bytes(n)`, 0 for
-    /// `varbytes` — the width the planner's fixed-width key paths take (`peel_width`).
+    /// The class's constant key width: 2/4/8 for an integer class, 1 for `bool`, `n` for
+    /// `bytes(n)`, 0 for `varbytes` — the width the planner's fixed-width key paths take
+    /// (`peel_width`).
     pub(crate) fn key_width(&self) -> usize {
         match self.bytes_width() {
             Some(n) => n,
-            None if self.is_int() => self.carrier().class_key_width(),
+            None if self.is_int() || self.class() == LayoutClass::Bool => {
+                self.carrier().class_key_width()
+            }
             None => 0,
         }
     }
 
     /// The built-in scalar a key bound over this layout seeks by: the class's carrier for an
-    /// integer class and `bytes(16)`, `bytea` (the terminated key form, which no fixed-width rule
-    /// reads) otherwise. The bound encoders key a host value by its class whatever this is.
+    /// integer class, `bool` and `bytes(16)`, `bytea` (the terminated key form, which no
+    /// fixed-width rule reads) otherwise. The bound encoders key a host value by its class whatever
+    /// this is.
     pub(crate) fn key_scalar(&self) -> ScalarType {
         match self.class() {
-            LayoutClass::Int16 | LayoutClass::Int32 | LayoutClass::Int64 => self.carrier(),
+            LayoutClass::Bool | LayoutClass::Int16 | LayoutClass::Int32 | LayoutClass::Int64 => {
+                self.carrier()
+            }
             LayoutClass::Bytes if self.width == 16 => ScalarType::Uuid,
             _ => ScalarType::Bytea,
         }
@@ -1375,12 +1506,26 @@ impl std::fmt::Debug for HostTypeRef {
 // ---- values -----------------------------------------------------------------------------------
 
 /// A host value's representation (host-types.md §3): the canonical body of a bytes class
-/// (`varbytes`, `bytes(n)`), or the integer of an integer class — held inline, as an `i64`'s is, so
-/// building one allocates nothing (layout-classes.md §6). Both forms fit the `Vec`'s three words.
+/// (`varbytes`, `bytes(n)`), the integer of an integer class, or the boolean of the `bool` class —
+/// the last two held inline, as an `i64`'s and a `boolean`'s are, so building one allocates nothing
+/// (layout-classes.md §6). Every form fits the `Vec`'s three words. The form is the value's own:
+/// a value built by name ([`Value::host_bool`]) carries no class until it is bound.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum HostRepr {
     Body(Vec<u8>),
     Int(i64),
+    Bool(bool),
+}
+
+impl HostRepr {
+    /// A fixed rank of the form, ordering values of different forms (never of one type).
+    fn form_rank(&self) -> u8 {
+        match self {
+            HostRepr::Int(_) => 0,
+            HostRepr::Bool(_) => 1,
+            HostRepr::Body(_) => 2,
+        }
+    }
 }
 
 /// The payload of a [`Value::Host`]: the value's type and its body or integer.
@@ -1396,28 +1541,46 @@ impl HostValue {
         &self.ty.name
     }
 
-    /// The canonical body of a bytes-class value (empty for an integer-class value; read that with
-    /// [`as_int`](Self::as_int)).
+    /// The canonical body of a bytes-class value (empty for an integer- or bool-class value; read
+    /// those with [`as_int`](Self::as_int) and [`as_bool`](Self::as_bool)).
     pub fn body(&self) -> &[u8] {
         match &self.repr {
             HostRepr::Body(b) => b,
-            HostRepr::Int(_) => &[],
+            HostRepr::Int(_) | HostRepr::Bool(_) => &[],
         }
     }
 
-    /// The value of an integer-class value; `None` for a bytes-class one.
+    /// The value of an integer-class value; `None` for a value of any other class.
     pub fn as_int(&self) -> Option<i64> {
         match self.repr {
             HostRepr::Int(n) => Some(n),
+            HostRepr::Body(_) | HostRepr::Bool(_) => None,
+        }
+    }
+
+    /// The value of a bool-class value; `None` for a value of any other class.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self.repr {
+            HostRepr::Bool(b) => Some(b),
+            HostRepr::Body(_) | HostRepr::Int(_) => None,
+        }
+    }
+
+    /// The value's inline lane integer (host-types.md §8): an integer-class value's integer, a
+    /// bool-class value's 0 or 1; `None` for a bytes-class value.
+    pub(crate) fn inline_num(&self) -> Option<i64> {
+        match self.repr {
+            HostRepr::Int(n) => Some(n),
+            HostRepr::Bool(b) => Some(i64::from(b)),
             HostRepr::Body(_) => None,
         }
     }
 
-    /// The body of a bytes-class value; `None` for an integer-class one.
+    /// The body of a bytes-class value; `None` for an integer- or bool-class one.
     pub(crate) fn bytes(&self) -> Option<&[u8]> {
         match &self.repr {
             HostRepr::Body(b) => Some(b),
-            HostRepr::Int(_) => None,
+            HostRepr::Int(_) | HostRepr::Bool(_) => None,
         }
     }
 
@@ -1428,12 +1591,14 @@ impl HostValue {
     }
 
     /// The value's key: the key of the built-in value of its class (host-types.md §8) — an integer
-    /// class's integer key at its width, a `bytes(n)` body's `n` bytes unframed, a `varbytes` body's
+    /// class's integer key at its width, a `bool` value's `boolean` key (its one byte), a `bytes(n)`
+    /// body's `n` bytes unframed, a `varbytes` body's
     /// `bytea` key — or a custom-key type's key under the `bytea` framing (§2.3). A custom-key type
     /// without its host code (an unavailable type, §9) has no key: its `XX002`.
     pub(crate) fn key(&self) -> Result<Vec<u8>> {
         Ok(match &self.repr {
             HostRepr::Int(n) => crate::encoding::encode_int(self.ty.carrier(), *n),
+            HostRepr::Bool(b) => crate::encoding::encode_bool(*b),
             HostRepr::Body(b) if self.ty.class() == LayoutClass::Bytes => b.clone(),
             HostRepr::Body(b) => match &self.ty.key {
                 Some(k) => crate::encoding::encode_terminated(&k(b)),
@@ -1473,16 +1638,18 @@ impl HostValue {
     }
 
     /// The order of two values of one host type (host-types.md §1): an integer class numerically,
-    /// a bytes class by its body's bytes, a custom-key type by its keys' bytes (§2.3).
+    /// `bool` false before true, a bytes class by its body's bytes, a custom-key type by its keys'
+    /// bytes (§2.3).
     pub(crate) fn class_cmp(&self, other: &HostValue) -> std::cmp::Ordering {
         match (&self.repr, &other.repr) {
             (HostRepr::Int(a), HostRepr::Int(b)) => a.cmp(b),
+            (HostRepr::Bool(a), HostRepr::Bool(b)) => a.cmp(b),
             (HostRepr::Body(a), HostRepr::Body(b)) => match &self.ty.key {
                 Some(k) => k(a).cmp(&k(b)),
                 None => a.cmp(b),
             },
-            (HostRepr::Int(_), HostRepr::Body(_)) => std::cmp::Ordering::Less,
-            (HostRepr::Body(_), HostRepr::Int(_)) => std::cmp::Ordering::Greater,
+            // Values of one type share a form; a fixed order keeps the comparator total.
+            (a, b) => a.form_rank().cmp(&b.form_rank()),
         }
     }
 
@@ -1492,6 +1659,10 @@ impl HostValue {
             HostRepr::Int(n) => match &self.ty.int_output {
                 Some(out) => out(*n),
                 None => format!("{}:{n}", self.ty.name),
+            },
+            HostRepr::Bool(b) => match &self.ty.bool_output {
+                Some(out) => out(*b),
+                None => format!("{}:{b}", self.ty.name),
             },
             HostRepr::Body(body) => match &self.ty.output {
                 Some(out) => out(body),
@@ -1514,6 +1685,7 @@ impl std::fmt::Debug for HostValue {
         match &self.repr {
             HostRepr::Body(b) => write!(f, "Host({}, {:?})", self.ty.name, b),
             HostRepr::Int(n) => write!(f, "Host({}, {n})", self.ty.name),
+            HostRepr::Bool(b) => write!(f, "Host({}, {b})", self.ty.name),
         }
     }
 }
@@ -1534,6 +1706,8 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         output: None,
         int_input: None,
         int_output: None,
+        bool_input: None,
+        bool_output: None,
         gist: None,
         key: None,
         unavailable: Some("a value built by name".to_string()),
@@ -1592,6 +1766,25 @@ pub(crate) fn host_int_value_of(e: &HostEntry, n: i64) -> Value {
     })
 }
 
+/// A host value of a registered (or placeholder) bool-class type: the boolean held inline, as a
+/// `boolean`'s is (layout-classes.md §6: no allocation per value).
+pub(crate) fn host_bool_value_of(e: &HostEntry, b: bool) -> Value {
+    Value::Host(HostValue {
+        ty: e.clone(),
+        repr: HostRepr::Bool(b),
+    })
+}
+
+/// A host value of an inline class (an integer class or `bool`) of entry `e` from its lane integer
+/// `n` (a boolean's 0 or 1): the form `e`'s class takes (host-types.md §8).
+pub(crate) fn host_inline_value_of(e: &HostEntry, n: i64) -> Value {
+    if e.is_bool() {
+        host_bool_value_of(e, n != 0)
+    } else {
+        host_int_value_of(e, n)
+    }
+}
+
 /// `h`, a value of a host type named as `e` is, carrying `e`: its form is kept and nothing is
 /// checked.
 pub(crate) fn retag_host(h: HostValue, e: &HostEntry) -> Value {
@@ -1602,8 +1795,9 @@ pub(crate) fn retag_host(h: HostValue, e: &HostEntry) -> Value {
 }
 
 /// Attach a host value to the expected type entry: a value built with [`Value::host`],
-/// [`Value::host_int`] or a [`HostTypeHandle`] carries only a type name. A value of another type, or
-/// built in the other form (bytes for an integer type, an integer for a bytes type), is `22000`; a
+/// [`Value::host_int`], [`Value::host_bool`] or a [`HostTypeHandle`] carries only a type name. A
+/// value of another type, or built in another form than its class's (bytes, an integer or a
+/// boolean), is `22000`; a
 /// value its class cannot hold is [`HostTypeEntry::check_int`]'s or
 /// [`HostTypeEntry::check_bytes`]'s error (host-types.md §2.1).
 pub(crate) fn bind_host(v: Value, e: &HostEntry) -> Result<Value> {
@@ -1637,12 +1831,17 @@ pub(crate) fn bind_host(v: Value, e: &HostEntry) -> Result<Value> {
             }
             match &h.repr {
                 HostRepr::Int(n) if e.is_int() => e.check_int(*n)?,
-                HostRepr::Body(b) if !e.is_int() => e.check_bytes(b.len())?,
+                // Every boolean is a value of the class.
+                HostRepr::Bool(_) if e.is_bool() => {}
+                HostRepr::Body(b) if !e.is_int() && !e.is_bool() => e.check_bytes(b.len())?,
                 _ => {
-                    let form = if e.is_int() { "an integer" } else { "bytes" };
                     return Err(EngineError::new(
                         SqlState::DataException,
-                        format!("a value of host type {} must be built from {form}", e.name),
+                        format!(
+                            "a value of host type {} must be built from {}",
+                            e.name,
+                            e.value_form()
+                        ),
                     ));
                 }
             }
@@ -1663,6 +1862,11 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
         // The preloaded bytea: byteain straight to the inline value (layout-classes.md §13.7).
         return Ok(Value::Bytea(byteain(text)?));
     }
+    if e.type_code == BOOL_TYPE_CODE {
+        // The preloaded boolean: boolin straight to the inline value, never a host value
+        // (layout-classes.md §13.7 7d).
+        return Ok(Value::Bool(crate::executor::parse_bool_literal(text)?));
+    }
     if let Some(s) = e.inline_scalar() {
         // An inline preloaded type (an integer, a temporal type): its input straight to its own
         // scalar's inline value, never a host value (layout-classes.md §13.7 7b, 7c).
@@ -1674,6 +1878,13 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
     }
     if e.unavailable.is_some() {
         return Err(e.unavailable_err());
+    }
+    if e.is_bool() {
+        let input = e
+            .bool_input
+            .as_ref()
+            .expect("a registered bool host type has an input");
+        return Ok(host_bool_value_of(e, input(text)?));
     }
     if e.is_int() {
         let input = e
@@ -1925,6 +2136,13 @@ impl HostTypeRegistry {
             ));
         }
         if let Some(tm) = &t.typmod {
+            if t.class == LayoutClass::Bool {
+                // A bool type takes no typmod (layout-classes.md §13.7 7d item 2).
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!("host type {}: a bool class takes no type modifier", t.name),
+                ));
+            }
             let integer = crate::layout::class_info(t.class).integer;
             match tm.apply {
                 HostTypmodApplyFn::Bytes(_) if integer => {
@@ -1983,6 +2201,8 @@ impl HostTypeRegistry {
             output: t.output,
             int_input: t.int_input,
             int_output: t.int_output,
+            bool_input: t.bool_input,
+            bool_output: t.bool_output,
             gist: None,
             key: t.key,
             unavailable: None,
@@ -2038,9 +2258,9 @@ impl HostTypeRegistry {
                 format!("type \"{type_name}\" already has a GiST operator class"),
             ));
         }
-        if e.is_int() {
-            // An integer-class type has the scalar `=` opclass instead (host-types.md §7, a
-            // follow-on).
+        if e.is_int() || e.is_bool() {
+            // An integer- or bool-class type has the scalar `=` opclass instead (host-types.md §7,
+            // a follow-on).
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
                 format!(
@@ -2346,5 +2566,55 @@ mod tests {
                 .render(),
             "2026-12-07 04:05:06+00"
         );
+    }
+
+    /// boolean is the preloaded type of class bool (layout-classes.md §13.7 7d): its entry is
+    /// type-level only, its catalog type is its own scalar bound to the entry, its input is boolin
+    /// (the literal forms, 22P02) and its output boolout (t/f), and its values stay inline. The SQL
+    /// and host-API side is tests/host_types.rs `boolean_is_a_preloaded_type`. Mirrors impl/go
+    /// TestBooleanIsAPreloadedType.
+    #[test]
+    fn boolean_is_a_preloaded_entry() {
+        let registry = HostTypeRegistry::default();
+        let e = bool_entry();
+        let s = ScalarType::Bool;
+        assert!(e.preloaded() && e.unavailable.is_none());
+        assert_eq!(e.name, "boolean");
+        assert_eq!(e.inline_scalar(), Some(s));
+        assert_eq!(e.family_scalar(), Some(s));
+        assert_eq!(e.type_code, 5);
+        assert_eq!(e.type_code, crate::format::type_code_for_scalar(s));
+        assert_eq!(e.class(), LayoutClass::Bool);
+        assert!(e.is_bool() && !e.is_int() && !e.is_uuid() && !e.is_bytea());
+        assert_eq!(e.carrier(), s);
+        assert!(Arc::ptr_eq(&preloaded_of_scalar(s).unwrap().0, &e.0));
+        assert_eq!((e.category, e.preferred), (b'B', true));
+        assert_eq!(Type::of_entry(e), Type::Scalar(s));
+        assert_eq!(Type::of_scalar(s), Type::Scalar(s));
+        assert!(!Type::of_scalar(s).is_host());
+        assert_eq!(SigType::of_entry(e), SigType::Scalar(s));
+        assert_eq!(e.layout.key_width(), 1);
+        assert_eq!(e.layout.key_scalar(), s);
+        assert_eq!(e.layout.fixed_width(), Some(1));
+        for n in ["boolean", "bool"] {
+            assert_eq!(ScalarType::from_name(n), Some(s), "{n}");
+            assert_eq!(registry.sig_type(n).unwrap(), SigType::Scalar(s), "{n}");
+            assert!(builtin_type_name(n), "{n}");
+            assert!(registry.named(n).is_none(), "{n} is not on the host path");
+        }
+        // The input is boolin, the output boolout; the value is a boolean, never a host value.
+        for (text, want) in [
+            (" TRUE ", true),
+            ("yes", true),
+            ("on", true),
+            ("1", true),
+            ("f", false),
+            ("off", false),
+        ] {
+            assert_eq!(parse_host(e, text).unwrap(), Value::Bool(want), "{text:?}");
+        }
+        assert_eq!(parse_host(e, "o").unwrap_err().code(), "22P02");
+        let out = e.bool_output.as_ref().unwrap();
+        assert_eq!((out(true).as_str(), out(false).as_str()), ("t", "f"));
     }
 }

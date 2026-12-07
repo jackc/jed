@@ -1245,11 +1245,14 @@ export type {
 } from "./host_aggregate.ts";
 // Host types (spec/design/host-types.md): a host-registered scalar type, its casts, operators and GiST
 // operator class (EnvironmentBuilder.registerType / registerCast / registerOperator /
-// registerGistOpclass), and hostValue / hostIntValue to bind one by its body or, for an integer-class
-// type (host-types.md §2.1), its integer.
-export { hostIntValue, hostValue } from "./host_type.ts";
+// registerGistOpclass), and hostValue / hostIntValue / hostBoolValue to bind one by its body or, for
+// an integer-class or bool-class type (host-types.md §2.1), its integer or boolean.
+export { hostBoolValue, hostIntValue, hostValue } from "./host_type.ts";
 export type {
   CastContext,
+  HostBoolInput,
+  HostBoolOutput,
+  HostBoolTypeSpec,
   HostCastSpec,
   HostGistOpclassSpec,
   HostGistOperatorSpec,

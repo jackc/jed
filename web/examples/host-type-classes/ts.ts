@@ -20,26 +20,47 @@ export function configure(builder: EnvironmentBuilder): void {
     },
     output: (v: bigint): string => `$${v / 100n}.${(v % 100n).toString().padStart(2, '0')}`
   });
+  // yesno is a "yes" or "no" answer. It claims the bool layout class, so jed stores, keys and sorts
+  // it exactly like a boolean (false before true), and the input and output see a boolean. It is
+  // still not a boolean: WHERE wants a comparison (taxed = 'yes'), not the bare column.
+  builder.registerType({
+    name: 'yesno',
+    componentId: 'example.com/money',
+    class: 'bool',
+    input: (text: string): boolean => {
+      if (text === 'yes') return true;
+      if (text === 'no') return false;
+      throw new EngineError('invalid_text_representation', `invalid yesno: ${text}`);
+    },
+    output: (v: boolean): string => (v ? 'yes' : 'no')
+  });
 }
 
 // In a separate Node application module:
-// import { createMemoryDatabase, hostIntValue, render } from 'jed-ts';
+// import { createMemoryDatabase, hostBoolValue, hostIntValue, render } from 'jed-ts';
 //
 // const db = await createMemoryDatabase({
 //   extensionModule: new URL('./cents-extension.ts', import.meta.url).href
 // });
-// await db.execute('CREATE TABLE price (sku text PRIMARY KEY, amount cents NOT NULL)');
+// await db.execute('CREATE TABLE price (sku text PRIMARY KEY, amount cents NOT NULL, taxed yesno NOT NULL)');
 // await db.execute('CREATE INDEX price_amount ON price (amount)');
-// // A value built from the type is bound as a parameter like any other.
-// await db.execute("INSERT INTO price VALUES ('tea', '$4.50'), ('cake', '$12.00'), ('jam', $1)",
-//   [hostIntValue('cents', 375n)]);
+// // Values built from the types are bound as parameters like any other.
+// await db.execute(
+//   "INSERT INTO price VALUES ('tea', '$4.50', 'yes'), ('cake', '$12.00', 'yes'), ('jam', $1, $2)",
+//   [hostIntValue('cents', 375n), hostBoolValue('yesno', false)]
+// );
 //
 // // The comparison seeks the index as it would an i64 key; the order is numeric. A raw row keeps
-// // the host value: render() gives its text, .int its bigint.
-// const rows = await db.query("SELECT sku, amount FROM price WHERE amount < '$10.00' ORDER BY amount");
-// for await (const [sku, amount] of rows) {
+// // the host values: render() gives their text, .int a cents bigint, .bool a yesno boolean.
+// const rows = await db.query(
+//   "SELECT sku, amount, taxed FROM price WHERE amount < '$10.00' ORDER BY amount"
+// );
+// for await (const [sku, amount, taxed] of rows) {
 //   const n = amount.kind === 'host' ? amount.int : undefined;
-//   // jam $3.75 (375), tea $4.50 (450)
-//   console.log(`${render(sku)} ${render(amount)} (${n})`);
+//   const b = taxed.kind === 'host' ? taxed.bool : undefined;
+//   // jam $3.75 (375) no (false), tea $4.50 (450) yes (true)
+//   console.log(`${render(sku)} ${render(amount)} (${n}) ${render(taxed)} (${b})`);
 // }
+// // WHERE taxed alone is 42804 (a yesno is not a boolean); compare it instead.
+// const { n } = await db.get("SELECT count(*) AS n FROM price WHERE taxed = 'yes'"); // 2n
 // await db.close();

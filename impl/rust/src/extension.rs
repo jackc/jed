@@ -725,7 +725,13 @@ impl HostFunction {
         use crate::layout_gen::LayoutClass as C;
         let entry = sig.result_entry.as_ref();
         let n = match sig.result.class {
-            C::Bool => return Ok(Value::Bool(o.bools[i])),
+            C::Bool => {
+                return Ok(match entry {
+                    // A bool-class host result (layout-classes.md §13.7 7d).
+                    Some(e) => crate::host_type::host_bool_value_of(e, o.bools[i]),
+                    None => Value::Bool(o.bools[i]),
+                });
+            }
             C::Int16 => i64::from(o.i16s[i]),
             C::Int32 => i64::from(o.i32s[i]),
             C::Int64 => o.i64s[i],
@@ -898,16 +904,20 @@ impl LaneCols {
     }
 
     /// Fill this lane with column `col` (`n ≥ 1` non-NULL values of a type of `form`), each value as
-    /// its class carries it: an integer-class value its integer (a date its day count, a timestamp
-    /// or time its microseconds, an integer host value its value), a float its value, a `bytes(n)`
-    /// or `varbytes` value its body.
+    /// its class carries it: a bool-class value its boolean (a `boolean`, a bool host value), an
+    /// integer-class value its integer (a date its day count, a timestamp or time its microseconds,
+    /// an integer host value its value), a float its value, a `bytes(n)` or `varbytes` value its
+    /// body.
     fn fill(&mut self, form: LaneForm, col: &[Value]) {
         use crate::layout_gen::LayoutClass as C;
         match form.class {
             C::Bool => {
                 self.bools.clear();
-                self.bools
-                    .extend(col.iter().map(|v| matches!(v, Value::Bool(true))));
+                self.bools.extend(col.iter().map(|v| match v {
+                    Value::Bool(b) => *b,
+                    Value::Host(h) => h.as_bool() == Some(true),
+                    _ => false,
+                }));
             }
             C::Int16 => {
                 self.i16s.clear();

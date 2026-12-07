@@ -108,7 +108,7 @@ export function applyTypmod(e: HostTypeEntry, v: Value, tm: number, explicit: bo
   if (v.kind !== "host") return v;
   if (e.unavailable !== "") throw e.unavailableErr();
   if (e.isInt) {
-    if (e.intTypmodApply === null || v.body !== undefined) throw e.unavailableErr();
+    if (e.intTypmodApply === null || v.int === undefined) throw e.unavailableErr();
     const n = e.intTypmodApply(v.int, tm, explicit);
     if (typeof n !== "bigint") {
       throw engineError(

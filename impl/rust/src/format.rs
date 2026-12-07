@@ -215,7 +215,11 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // v70: host type modifiers — a host type descriptor's flags take bit 5 when that use of the type (a
 // column, composite field, array element or domain base) carries a typmod, and the typmod follows
 // the flags byte as a big-endian i32, never negative (spec/design/host-types.md §2.5, §8).
-pub(crate) const FORMAT_VERSION: u16 = 70;
+// v71: the bool class for host types — a host type descriptor may name class 1 (`bool`), whose values
+// take every byte rule of `boolean` (the one-byte body, the fixed leaf slot, the body as an unframed
+// key, the scalar `=` GiST opclass); descriptor flags bit 6 on it is invalid
+// (spec/design/host-types.md §2.1, §8; layout-classes.md §13.7 7d).
+pub(crate) const FORMAT_VERSION: u16 = 71;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -825,7 +829,7 @@ fn read_host_descriptor(
                 | crate::host_type::HOST_FLAG_TYPMOD
                 | crate::host_type::HOST_KIND_MASK)
             != 0
-        || (layout.gist && layout.is_int())
+        || (layout.gist && (layout.is_int() || class == Some(crate::layout_gen::LayoutClass::Bool)))
         || !kind_ok
     {
         return Err(corrupt("invalid host type descriptor"));
@@ -1121,12 +1125,15 @@ pub(crate) fn slot_buf<'a>(
 }
 
 /// A host value's value-codec encoding: the built-in value of its class (host-types.md §8) — an
-/// integer class's as the integer of its width, a `bytes(n)` body as its `n` bytes with no length
-/// prefix (as a `uuid`'s 16 are), a `varbytes` body as a `bytea`.
+/// integer class's as the integer of its width, a `bool` value as a `boolean`, a `bytes(n)` body as
+/// its `n` bytes with no length prefix (as a `uuid`'s 16 are), a `varbytes` body as a `bytea`.
 fn encode_host(e: &crate::host_type::HostEntry, v: &Value) -> Vec<u8> {
     match v {
         Value::Host(h) => match h.as_int() {
             Some(n) => encode_scalar(e.carrier(), &Value::Int(n)),
+            None if h.as_bool().is_some() => {
+                encode_scalar(ScalarType::Bool, &Value::Bool(h.as_bool() == Some(true)))
+            }
             None if e.bytes_width().is_some() => {
                 let mut out = Vec::with_capacity(1 + h.body().len());
                 out.push(0x00); // present
@@ -1146,6 +1153,9 @@ fn encode_host_default(layout: crate::host_type::HostLayout, v: &Value) -> Vec<u
     match v {
         Value::Host(h) => match h.as_int() {
             Some(n) => encode_scalar(layout.carrier(), &Value::Int(n)),
+            None if h.as_bool().is_some() => {
+                encode_scalar(ScalarType::Bool, &Value::Bool(h.as_bool() == Some(true)))
+            }
             None if layout.bytes_width().is_some() => {
                 let mut out = Vec::with_capacity(1 + h.body().len());
                 out.push(0x00); // present
@@ -1785,7 +1795,7 @@ pub(crate) fn fixed_value_width(ty: &ColType) -> Option<usize> {
         },
         ColType::FixedDecimal { width, .. } => Some(*width as usize),
         // A host column is the built-in type of its class (host-types.md §8): an integer class's
-        // width, a `bytes(n)` class's `n`; a varbytes body is variable.
+        // width, `bool`'s one byte, a `bytes(n)` class's `n`; a varbytes body is variable.
         ColType::Host(e) => e.layout.fixed_width(),
         // An enum is a variable-length (kind 0) column (format.md v57).
         ColType::Composite { .. } | ColType::Array(_) | ColType::Range(_) | ColType::Enum(_) => {
@@ -9429,7 +9439,7 @@ fn read_stored_expr(buf: &[u8], pos: &mut usize) -> Result<DefaultExpr> {
 /// The v55 `is_generated` flag rules for a container column (generated-columns.md §9): bit7
 /// requires bit3, and bits 2, 4 and 5 are never set on such a column; returns whether it is set.
 /// A host column's constant default (host-types.md §8, v68): its class's value codec, decoded to
-/// the class's built-in carrier value (an integer, or the body as a `bytea`) until
+/// the class's built-in carrier value (an integer, a boolean, or the body as a `bytea`) until
 /// [`bind_host_default`] tags it with the bound type. A `bytes(n)` body is `n` bytes, never
 /// compressed.
 fn read_host_default(
@@ -9458,6 +9468,7 @@ fn read_host_default(
 fn bind_host_default(e: &crate::host_type::HostEntry, v: Value) -> Value {
     match v {
         Value::Int(n) => crate::host_type::host_int_value_of(e, n),
+        Value::Bool(b) => crate::host_type::host_bool_value_of(e, b),
         Value::Bytea(b) => crate::host_type::host_value_of(e, b),
         v => v,
     }
@@ -10131,8 +10142,8 @@ fn read_inline_body(ty: &ColType, buf: &[u8], pos: &mut usize, mode: DecodeMode)
 }
 
 /// A host value's present inline body, by its type's class (host-types.md §8): an integer class's
-/// as the integer of its width, a `bytes(n)` class's as its `n` raw bytes, a `varbytes` class's as a
-/// `bytea` body; each carrying the type.
+/// as the integer of its width, a `bool` class's as a `boolean`'s byte, a `bytes(n)` class's as its
+/// `n` raw bytes, a `varbytes` class's as a `bytea` body; each carrying the type.
 fn read_host_inline(
     e: &crate::host_type::HostEntry,
     buf: &[u8],
@@ -10151,6 +10162,12 @@ fn read_host_inline(
     if e.is_int() {
         return match read_inline_scalar(e.carrier(), buf, pos, mode)? {
             Value::Int(n) => Ok(crate::host_type::host_int_value_of(e, n)),
+            v => Ok(v),
+        };
+    }
+    if e.is_bool() {
+        return match read_inline_scalar(ScalarType::Bool, buf, pos, mode)? {
+            Value::Bool(b) => Ok(crate::host_type::host_bool_value_of(e, b)),
             v => Ok(v),
         };
     }
@@ -11333,8 +11350,8 @@ mod tests {
 
     /// The descriptor flags byte (host-types.md §8, format v70): bits 0–4 the kind, bit 5 a typmod,
     /// bit 6 the own-GiST flag. Each legal kind and a typmod round-trip; a kind on a class other than
-    /// varbytes, a set of bits 0–4 other than the three kinds, bit 7, bit 5 without its i32 and a
-    /// negative typmod are `XX001`.
+    /// varbytes, a set of bits 0–4 other than the three kinds, bit 7, bit 5 without its i32, bit 6 on
+    /// an integer or bool class (v71) and a negative typmod are `XX001`.
     #[test]
     fn host_descriptor_kind_bits() {
         use crate::host_type::{
@@ -11358,6 +11375,8 @@ mod tests {
             (LayoutClass::Varbytes, 0, false, HOST_KIND_NOT_COMPARABLE),
             (LayoutClass::Bytes, 4, true, HOST_KIND_CLASS),
             (LayoutClass::Int32, 0, false, HOST_KIND_CLASS),
+            // The bool class (format v71, layout-classes.md §13.7 7d).
+            (LayoutClass::Bool, 0, false, HOST_KIND_CLASS),
         ] {
             let layout = HostLayout {
                 gist,
@@ -11391,12 +11410,19 @@ mod tests {
             let err = read(&with_flags(&varbytes, flags)).unwrap_err();
             assert_eq!(err.code(), "XX001", "flags {flags:#04x}");
         }
-        for class in [LayoutClass::Int64, LayoutClass::Bytes] {
+        for class in [LayoutClass::Int64, LayoutClass::Bool, LayoutClass::Bytes] {
             let base = bytes(HostLayout::of_class(class, 8));
             for kind in [HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE] {
                 let err = read(&with_flags(&base, kind)).unwrap_err();
                 assert_eq!(err.code(), "XX001", "{class:?} kind {kind:#04x}");
             }
+        }
+        // The own-GiST flag on an integer or bool class (which take the scalar `=` opclass) is
+        // XX001 (format v71).
+        for class in [LayoutClass::Int16, LayoutClass::Bool] {
+            let base = bytes(HostLayout::of_class(class, 0));
+            let err = read(&with_flags(&base, HOST_FLAG_GIST)).unwrap_err();
+            assert_eq!(err.code(), "XX001", "{class:?} with the GiST flag");
         }
         // A typmod (format v70): bit 5 and a big-endian i32 after the flags byte, round-tripped
         // beside the GiST flag and a kind; a negative typmod is XX001.

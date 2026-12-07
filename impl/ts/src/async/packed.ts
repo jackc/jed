@@ -262,9 +262,15 @@ export class PackedRowsWriter {
         return;
       case "host":
         // A host value crosses as its type name, output text and body (host-types.md §3).
-        // An integer-class value (host-types.md §2.1) crosses as form 1 and its integer.
+        // An integer-class value (host-types.md §2.1) crosses as form 1 and its integer, a
+        // bool-class value as form 2 and its byte.
         this.text(value.type);
         this.text(hostOutput(value));
+        if (value.bool !== undefined) {
+          this.u8(2);
+          this.u8(Number(value.bool));
+          return;
+        }
         if (value.body === undefined) {
           this.u8(1);
           this.i64(value.int);
@@ -573,7 +579,12 @@ class PackedReader {
       case TAG.host: {
         const type = this.text();
         const text = this.text();
-        if (this.u8() === 1) {
+        const form = this.u8();
+        if (form === 2) {
+          const b = this.bool();
+          return this.build ? renderedHostValue(type!, b, text!) : undefined;
+        }
+        if (form === 1) {
           const int = this.i64();
           return this.build ? renderedHostValue(type!, int, text!) : undefined;
         }

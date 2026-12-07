@@ -7,7 +7,9 @@
 // under the layouts example extension; for the kinds of §2.3, the custom-key and not-comparable
 // registration errors and the kind-mismatch verdict; and, for the typmods of §2.5, the registration
 // errors, typmod_in's error mapping, the descriptor's typmod surviving a reopen, and a use recorded
-// with a typmod reopened under a registration without one.
+// with a typmod reopened under a registration without one; and, for the bool class (layout-classes.md
+// §13.7 7d), its registration errors, value forms and parameter binding, boolean as a preloaded type,
+// and the host_bool_table.jed golden (format v71).
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,6 +26,7 @@ import {
   Environment,
   type EnvironmentBuilder,
   type HostGistOpclassSpec,
+  hostBoolValue,
   hostIntValue,
   hostValue,
   type IntegritySkip,
@@ -33,6 +36,7 @@ import {
 import { Engine, execute, loadEngine } from "../src/tooling.ts";
 import { toImage, typeCodeForScalar } from "../src/format.ts";
 import {
+  BOOL_HOST,
   bodyPreloadedOfScalar,
   DATE_HOST,
   I16_HOST,
@@ -1643,6 +1647,365 @@ test("host type typmod", () => {
       );
     }
     assert.equal(run(db, "SELECT id, w FROM t"), "1|unbounded");
+  } finally {
+    db.close();
+  }
+});
+
+// boolean is the tenth preloaded type, of class bool (layout-classes.md §13.7 7d): its names are
+// built-in names, its values stay inline and are never host values, a host function over it receives
+// the inline value, and a host type of the bool class is not boolean. Mirrors Go's
+// TestBooleanIsAPreloadedType.
+test("boolean is a preloaded type", () => {
+  const e = BOOL_HOST;
+  assert.ok(
+    e.preloaded() && e.inline && e.scalar === "boolean" && e.typeCode === 5 && e.cls === "bool",
+    "entry",
+  );
+  assert.equal(e.typeCode, typeCodeForScalar("boolean"), "stable code");
+  assert.equal(preloadedOfScalar("boolean"), e, "preloadedOfScalar");
+  assert.equal(bodyPreloadedOfScalar("boolean"), null, "not body-held");
+  assert.equal(e.category, "B", "category");
+  assert.equal(e.preferred, true, "preferred");
+  assert.equal(scalarTypeFromName("bool"), "boolean", "bool");
+  const dt = scalarT("boolean");
+  assert.ok(dt.kind === "scalar" && dt.scalar === "boolean" && dt.entry === e, "Type");
+  assert.equal(typeScalar(dt), "boolean");
+  assert.equal(hostT(e), dt, "hostT");
+  assert.deepStrictEqual(hostColType(e), scalarColType("boolean"), "hostColType");
+  assert.equal(colTypeHost(hostColType(e)), null, "stored inline");
+  // The input is boolin (the literal forms, 22P02), the output boolout (t/f); the value is a boolean,
+  // never a host value.
+  for (const [text, want] of [
+    [" TRUE ", true],
+    ["yes", true],
+    ["on", true],
+    ["1", true],
+    ["f", false],
+    ["off", false],
+  ] as const) {
+    assert.deepStrictEqual(parseTypeInput(e, text), boolValue(want), `input ${text}`);
+  }
+  assert.equal(
+    stateOf(() => parseTypeInput(e, "o")),
+    "22P02",
+    "input o",
+  );
+  assert.equal(e.boolOutput!(true), "t");
+  assert.equal(e.boolOutput!(false), "f");
+  const b: EnvironmentBuilder = Environment.builder();
+  b.registerType({
+    name: "yn",
+    componentId: "test/yn",
+    class: "bool",
+    input: (s: string): boolean => s === "y",
+    output: (v: boolean): string => (v ? "y" : "n"),
+  });
+  let saw = "";
+  b.registerFunction({
+    name: "negate",
+    argTypes: ["boolean"],
+    result: "bool",
+    kernel: (a) => {
+      const v = a[0]!;
+      saw = v.kind;
+      if (v.kind !== "bool") throw new Error("an inline boolean argument");
+      return boolValue(!v.value);
+    },
+  });
+  b.registerFunction({
+    name: "yn",
+    argTypes: ["bool"],
+    result: "yn",
+    kernel: (a) => {
+      const v = a[0]!;
+      return hostBoolValue("yn", v.kind === "bool" && v.value);
+    },
+  });
+  const env = b.build();
+  const create = "CREATE TABLE t (id i32 PRIMARY KEY, b boolean, f yn, bs bool[])";
+  const path = join(scratch, "bool_preloaded.jed");
+  let db = createDatabase(path, { skipFsync: true, environment: env });
+  db.execute(create);
+  db.execute("INSERT INTO t VALUES (1, true, 'y', '{t,f}')");
+  db.close();
+  db = openDatabase(path, { environment: env });
+  try {
+    const one = (sql: string): Value => [...db.query(sql)][0]![0]!;
+    for (const q of ["SELECT negate(true)", "SELECT negate(b) FROM t"]) {
+      saw = "";
+      const v = one(q);
+      assert.ok(v.kind === "bool" && !v.value && saw === "bool", q);
+    }
+    const f = one("SELECT f FROM t");
+    assert.ok(f.kind === "host" && f.type === "yn" && f.bool === true && render(f) === "y", "f");
+    assert.equal(one("SELECT b FROM t").kind, "bool", "a boolean value is never a host value");
+    // A bool-class host type is not boolean (layout-classes.md §13.7 7d item 3).
+    for (const sql of [
+      "SELECT f = b FROM t",
+      "SELECT b = f FROM t",
+      "UPDATE t SET b = f",
+      "UPDATE t SET f = b",
+      "SELECT 1 FROM t WHERE f",
+      "SELECT NOT f FROM t",
+      "SELECT f AND b FROM t",
+    ]) {
+      assert.match(run(db, sql), /^ERROR 42804:/, sql);
+    }
+    // Nor does a bool-class value fill a host function's boolean argument, nor a boolean a
+    // bool-class one: 42883.
+    for (const sql of ["SELECT negate(f) FROM t", "SELECT yn(f) FROM t"]) {
+      assert.match(run(db, sql), /^ERROR 42883:/, sql);
+    }
+  } finally {
+    db.close();
+  }
+  // The column types after DDL and after a reopen: b is bound to the preloaded boolean, bs is
+  // boolean[], and f is the host type yn.
+  const eng = new Engine(env);
+  execute(eng, create);
+  const reloaded = loadEngine(toImage(eng, 4096, 1n), env);
+  for (const table of [eng.table("t")!, reloaded.table("t")!]) {
+    const [, bt, ft, bst] = table.columns.map((c) => c.type);
+    assert.equal(bt, scalarT("boolean"));
+    assert.ok(bt!.kind === "scalar" && bt!.entry === BOOL_HOST, "b");
+    assert.ok(bst!.kind === "array" && bst!.elem === scalarT("boolean"), "bs");
+    assert.ok(ft!.kind === "host" && ft!.name === "yn", "f");
+  }
+  for (const name of ["bool", "boolean"]) {
+    assert.equal(
+      stateOf(() =>
+        Environment.builder().registerType({
+          name,
+          componentId: "test/b",
+          class: "bool",
+          input: (s: string): boolean => s === "t",
+          output: (v: boolean): string => String(v),
+        }),
+      ),
+      "42710",
+      `registerType(${name})`,
+    );
+  }
+});
+
+// A bool-class type's registration errors, value forms and parameter binding (host-types.md §2.1,
+// §3; layout-classes.md §13.7 7d), which the corpus cannot reach. Mirrors Go's TestHostTypeBoolClass.
+test("host type bool class", () => {
+  const boolIn = (s: string): boolean => {
+    if (s === "true") return true;
+    if (s === "false") return false;
+    throw new Error("not a boolean");
+  };
+  const boolOut = (v: boolean): string => String(v);
+  const tmIn = (): number => 0;
+  const tmOut = (): string => "";
+  // A bool type takes no typmod, by either apply form.
+  for (const apply of [(x: Uint8Array): Uint8Array => x, (v: bigint): bigint => v]) {
+    const got = stateOf(() =>
+      Environment.builder().registerType({
+        name: "tb",
+        componentId: "test/tb",
+        class: "bool",
+        input: boolIn,
+        output: boolOut,
+        typmod: { in: tmIn, out: tmOut, apply },
+      }),
+    );
+    assert.equal(got, "22023", "a bool type with a typmod");
+  }
+  assert.throws(
+    () =>
+      Environment.builder().registerType({
+        name: "tb",
+        componentId: "test/tb",
+        class: "bool",
+        input: boolIn,
+        output: boolOut,
+        typmod: { in: tmIn, out: tmOut, apply: (v: bigint): bigint => v },
+      }),
+    (e: unknown) =>
+      e instanceof EngineError &&
+      e.message.includes("host type tb: a bool class takes no type modifier"),
+  );
+  assert.equal(
+    stateOf(() =>
+      Environment.builder().registerType({
+        name: "tb",
+        componentId: "test/tb",
+        class: "bool",
+        input: undefined as unknown as (s: string) => boolean,
+        output: boolOut,
+      }),
+    ),
+    "22023",
+    "a bool type without an input",
+  );
+  // A custom key is varbytes only.
+  assert.equal(
+    stateOf(() =>
+      Environment.builder().registerType({
+        name: "tb",
+        componentId: "test/tb",
+        class: "bool",
+        input: boolIn,
+        output: boolOut,
+        key: (x: Uint8Array) => x,
+      }),
+    ),
+    "22023",
+    "a bool type with a custom key",
+  );
+  const b = Environment.builder();
+  b.registerType({
+    name: "tb",
+    componentId: "test/tb",
+    class: "bool",
+    input: boolIn,
+    output: boolOut,
+  });
+  b.registerType({
+    name: "ti",
+    componentId: "test/ti",
+    class: "int64",
+    input: decimalIn,
+    output: decimalOut,
+  });
+  // A GiST opclass on a bool-class type is a follow-on, as on an integer class: it takes the scalar
+  // `=` opclass.
+  const op: HostGistOpclassSpec = {
+    name: "tb_ops",
+    leafKey: (x) => x,
+    union: (x) => x,
+    consistent: () => true,
+  };
+  assert.equal(
+    stateOf(() => b.registerGistOpclass("tb", op)),
+    "0A000",
+    "registerGistOpclass on bool",
+  );
+  // A descriptor naming class 1 (bool) is admitted from format v71; its GiST bit is invalid.
+  assert.ok(validHostDescriptor("tb", "test/tb", 1, 0, 0), "bool descriptor");
+  assert.ok(!validHostDescriptor("tb", "test/tb", 1, 0, 0x40), "bool descriptor with bit 6");
+  assert.ok(!validHostDescriptor("tb", "test/tb", 1, 0, 0x07), "bool descriptor with a custom key");
+  const db = createMemoryDatabase({ environment: b.build() });
+  try {
+    db.execute("CREATE TABLE t (id i32 PRIMARY KEY, v tb, w ti)");
+    // A bound parameter: a value of the type in its form, or a text value the input reads; a value
+    // in another class's form is 22000; any other value is 42804.
+    const cases: [Value, string][] = [
+      [hostBoolValue("tb", true), ""],
+      [hostBoolValue("tb", false), ""],
+      [textValue("true"), ""],
+      [textValue("maybe"), "22P02"],
+      [hostIntValue("tb", 1n), "22000"],
+      [hostValue("tb", new Uint8Array([1])), "22000"],
+      [boolValue(true), "42804"],
+      [hostBoolValue("ti", true), "42804"],
+    ];
+    cases.forEach(([v, want], i) => {
+      assert.equal(
+        stateOf(() =>
+          db.execute("INSERT INTO t (id, v) VALUES ($1, $2)", [intValue(BigInt(i)), v]),
+        ),
+        want,
+        `bind ${i}`,
+      );
+    });
+    assert.match(
+      run(db, "INSERT INTO t (id, v) VALUES (20, $1)", [hostIntValue("tb", 1n)]),
+      /^ERROR 22000: a value of host type tb must be built from a boolean$/,
+    );
+    // A boolean bound for an integer-class type is 22000 (built in another class's form).
+    assert.match(
+      run(db, "INSERT INTO t (id, w) VALUES (9, $1)", [hostBoolValue("ti", true)]),
+      /^ERROR 22000: a value of host type ti must be built from an integer$/,
+    );
+    const got: string[] = [];
+    for (const row of db.query("SELECT v FROM t WHERE v IS NOT NULL ORDER BY id")) {
+      const v = row[0]!;
+      assert.ok(
+        v.kind === "host" &&
+          typeof v.bool === "boolean" &&
+          v.int === undefined &&
+          v.body === undefined &&
+          v.type === "tb" &&
+          render(v) === String(v.bool),
+        `value ${JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? String(x) : x))}`,
+      );
+      got.push(render(v));
+    }
+    assert.equal(got.join(" "), "true false true");
+  } finally {
+    db.close();
+  }
+});
+
+// host_bool_table.jed's statements (format v71, host-types.md §2.1, §8) under the layouts example
+// extension's flag, a host type of the bool class: a leading primary-key member (elided from the
+// leaf), a value column with a B-tree and a GiST index (the scalar `=` opclass), an array, a
+// composite field, and constant defaults. Must match spec/fileformat/verify.rb's HOST_BOOL_TABLE and
+// Go's hostBoolGoldenSQL.
+const HOST_BOOL_GOLDEN_SQL = [
+  "CREATE TYPE fpair AS (a flag, b i32)",
+  "CREATE TABLE t (k flag, id i32, v flag, xs flag[], p fpair, PRIMARY KEY (k, id))",
+  "INSERT INTO t VALUES ('no', 1, 'yes', '{yes,no}', ROW('yes', 7)), ('no', 2, NULL, NULL, NULL), " +
+    "('yes', 1, 'no', '{NULL}', ROW(NULL, NULL)), ('yes', 3, 'yes', '{}', ROW('no', -1))",
+  "CREATE INDEX t_v ON t (v)",
+  "CREATE INDEX t_vg ON t USING gist (v)",
+  "CREATE TABLE d (id i32 PRIMARY KEY, f flag DEFAULT 'yes', g flag DEFAULT NULL)",
+  "INSERT INTO d (id) VALUES (1), (2)",
+];
+
+const HOST_BOOL_FIXTURE = specPath("fileformat/fixtures/host_bool_table.jed");
+
+test("host_bool_table.jed: the TS core writes the golden byte-identically", () => {
+  const db = new Engine(layoutsEnv());
+  db.pageSize = HOST_LAYOUTS_GOLDEN_PAGE_SIZE;
+  for (const sql of HOST_BOOL_GOLDEN_SQL) execute(db, sql);
+  const image = toImage(db, HOST_LAYOUTS_GOLDEN_PAGE_SIZE, 1n);
+  const want = new Uint8Array(readFileSync(HOST_BOOL_FIXTURE));
+  assert.ok(
+    bytesEqual(image, want),
+    `host_bool_table.jed: serialized bytes differ (got ${image.length} B, want ${want.length} B)`,
+  );
+});
+
+// The golden opens with the extension and reads back its rows through its keys and indexes; without
+// the extension the file opens but a column of an unregistered type is XX002.
+test("host_bool_table.jed: reads back, and is XX002 without the extension", () => {
+  const path = join(scratch, "host_bool.jed");
+  writeFileSync(path, readFileSync(HOST_BOOL_FIXTURE));
+  let db = openDatabase(path, { skipFsync: true, environment: layoutsEnv() });
+  try {
+    for (const [sql, want] of [
+      [
+        "SELECT k, id, v, xs, p FROM t ORDER BY k, id",
+        "no|1|yes|{yes,no}|(yes,7); no|2|NULL|NULL|NULL; yes|1|no|{NULL}|(,); yes|3|yes|{}|(no,-1)",
+      ],
+      ["SELECT id FROM t WHERE k = 'yes' ORDER BY id", "1; 3"],
+      ["SELECT k, id FROM t WHERE v = 'yes' ORDER BY k, id", "no|1; yes|3"],
+      ["SELECT count(*) FROM t WHERE v = 'no'", "1"],
+      ["SELECT id, f, g FROM d ORDER BY id", "1|yes|NULL; 2|yes|NULL"],
+      // The persisted constant default reads back bound to the type.
+      ["INSERT INTO d (id) VALUES (3)", ""],
+      ["SELECT f, g, f = 'yes' FROM d WHERE id = 3", "yes|NULL|true"],
+    ] as const)
+      assert.equal(run(db, sql), want, sql);
+    for (const level of ["quick", "full"] as const) {
+      const r = db.integrityCheck("main", { level, maxFindings: 0, constraints: level === "full" });
+      assert.deepEqual(r.findings, [], level);
+      assert.deepEqual(r.skipped, [], level);
+    }
+  } finally {
+    db.close();
+  }
+  db = openDatabase(path, { skipFsync: true, environment: new Environment() });
+  try {
+    assert.equal(
+      stateOf(() => db.query("SELECT k FROM t")),
+      "XX002",
+    );
   } finally {
     db.close();
   }

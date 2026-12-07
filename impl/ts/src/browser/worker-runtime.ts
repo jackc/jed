@@ -21,9 +21,12 @@ export type {
   HostAggregateSpec,
   HostAggregateStep,
 } from "../host_aggregate.ts";
-export { hostIntValue, hostValue } from "../host_type.ts";
+export { hostBoolValue, hostIntValue, hostValue } from "../host_type.ts";
 export type {
   CastContext,
+  HostBoolInput,
+  HostBoolOutput,
+  HostBoolTypeSpec,
   HostCastSpec,
   HostGistOpclassSpec,
   HostGistOperatorSpec,

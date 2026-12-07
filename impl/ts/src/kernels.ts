@@ -54,6 +54,7 @@ import {
   BYTEA_RT,
   parseHost,
   rtIsBytea,
+  setBoolInputHook,
   setIntInputHook,
   UUID_HOST,
   UUID_RT,
@@ -1355,6 +1356,9 @@ export function parseBoolLiteral(s: string): boolean {
       );
   }
 }
+
+// The preloaded boolean's input is parseBoolLiteral (layout-classes.md §13.7 7d).
+setBoolInputHook(parseBoolLiteral);
 
 // FLOAT_GRAMMAR is jed's f64 string-input grammar (float.md §4 — PG's float8in subset): an
 // optional sign, then either a finite decimal (digits with an optional point and optional

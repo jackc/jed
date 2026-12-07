@@ -145,10 +145,10 @@ pub use host_aggregate::{
 };
 // Host types, casts, operators and GiST opclasses (spec/design/host-types.md).
 pub use host_type::{
-    CastContext, DeclaredType, HostGistConsistent, HostGistLeafKey, HostGistOpclass,
-    HostGistOperator, HostGistUnion, HostIntClass, HostIntInput, HostIntOutput, HostIntTypmodApply,
-    HostType, HostTypeHandle, HostTypeInput, HostTypeKey, HostTypeOutput, HostTypmodApply,
-    HostTypmodIn, HostTypmodOut, HostValue,
+    CastContext, DeclaredType, HostBoolInput, HostBoolOutput, HostGistConsistent, HostGistLeafKey,
+    HostGistOpclass, HostGistOperator, HostGistUnion, HostIntClass, HostIntInput, HostIntOutput,
+    HostIntTypmodApply, HostType, HostTypeHandle, HostTypeInput, HostTypeKey, HostTypeOutput,
+    HostTypmodApply, HostTypmodIn, HostTypmodOut, HostValue,
 };
 // The integrity check (spec/design/integrity-check.md): `Database::integrity_check`'s options and report.
 pub use integrity::{

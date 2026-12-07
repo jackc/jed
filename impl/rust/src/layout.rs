@@ -199,9 +199,9 @@ const HOST_CLASS_BY_CODE: [Option<LayoutClass>; 256] = {
 };
 
 /// The stored body width of a host column whose descriptor names class `code` with parameter
-/// `width` (host-types.md §8): a `bytes(n)` class's `n`, an integer class's constant width, `None`
-/// (variable) for every other class. A column's width is asked per stored value (a leaf's slot or
-/// span), so it is one load from a table built from [`LAYOUT_CLASSES`].
+/// `width` (host-types.md §8): a `bytes(n)` class's `n`, an integer class's or `bool`'s constant
+/// width, `None` (variable) for every other class. A column's width is asked per stored value (a
+/// leaf's slot or span), so it is one load from a table built from [`LAYOUT_CLASSES`].
 pub(crate) fn host_fixed_width(code: u8, width: u8) -> Option<usize> {
     match HOST_FIXED_WIDTH_BY_CODE[code as usize] {
         WIDTH_PARAM => Some(width as usize),
@@ -211,7 +211,8 @@ pub(crate) fn host_fixed_width(code: u8, width: u8) -> Option<usize> {
 }
 
 /// [`host_fixed_width`]'s table: per code, its class's (the [`HOST_CLASS_BY_CODE`] one)
-/// [`WIDTH_PARAM`] for `bytes(n)`, its body width for an integer class, else [`WIDTH_VARIABLE`].
+/// [`WIDTH_PARAM`] for `bytes(n)`, its body width for an integer class or `bool`, else
+/// [`WIDTH_VARIABLE`].
 const HOST_FIXED_WIDTH_BY_CODE: [i32; 256] = {
     let mut table = [WIDTH_VARIABLE; 256];
     let mut code = 0;
@@ -220,7 +221,7 @@ const HOST_FIXED_WIDTH_BY_CODE: [i32; 256] = {
             let info = &LAYOUT_CLASSES[class as usize];
             if matches!(class, LayoutClass::Bytes) {
                 table[code] = WIDTH_PARAM;
-            } else if info.integer {
+            } else if info.integer || matches!(class, LayoutClass::Bool) {
                 table[code] = info.body_width;
             }
         }

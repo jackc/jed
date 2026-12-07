@@ -133,19 +133,27 @@ try {
 `
           : topic === "host-type-classes"
             ? `import assert from "node:assert/strict";
-import { createMemoryDatabase, hostIntValue, render } from "jed-ts";
+import { createMemoryDatabase, EngineError, hostBoolValue, hostIntValue, render } from "jed-ts";
 const db = await createMemoryDatabase({ extensionModule: new URL("./example.ts", import.meta.url).href });
 try {
-  await db.execute("CREATE TABLE price (sku text PRIMARY KEY, amount cents NOT NULL)");
+  await db.execute("CREATE TABLE price (sku text PRIMARY KEY, amount cents NOT NULL, taxed yesno NOT NULL)");
   await db.execute("CREATE INDEX price_amount ON price (amount)");
-  await db.execute("INSERT INTO price VALUES ('tea', '$4.50'), ('cake', '$12.00'), ('jam', $1)", [hostIntValue("cents", 375n)]);
-  const rows = await db.query("SELECT sku, amount FROM price WHERE amount < '$10.00' ORDER BY amount");
+  await db.execute("INSERT INTO price VALUES ('tea', '$4.50', 'yes'), ('cake', '$12.00', 'yes'), ('jam', $1, $2)",
+    [hostIntValue("cents", 375n), hostBoolValue("yesno", false)]);
+  const rows = await db.query("SELECT sku, amount, taxed FROM price WHERE amount < '$10.00' ORDER BY amount");
   const got = [];
-  for await (const [sku, amount] of rows) {
+  for await (const [sku, amount, taxed] of rows) {
     const n = amount.kind === "host" ? amount.int : undefined;
-    got.push(\`\${render(sku)} \${render(amount)} (\${n})\`);
+    const b = taxed.kind === "host" ? taxed.bool : undefined;
+    got.push(\`\${render(sku)} \${render(amount)} (\${n}) \${render(taxed)} (\${b})\`);
   }
-  assert.deepEqual(got, ["jam $3.75 (375)", "tea $4.50 (450)"]);
+  assert.deepEqual(got, ["jam $3.75 (375) no (false)", "tea $4.50 (450) yes (true)"]);
+  await assert.rejects(db.query("SELECT count(*) FROM price WHERE taxed"),
+    (e) => e instanceof EngineError && e.code() === "42804");
+  const { n } = await db.get("SELECT count(*) AS n FROM price WHERE taxed = 'yes'");
+  assert.equal(n, 2n);
+  await assert.rejects(db.execute("INSERT INTO price VALUES ('tart', '$1.00', 'maybe')"),
+    (e) => e instanceof EngineError && e.code() === "22P02");
   console.log("host type classes verified");
 } finally {
   await db.close();

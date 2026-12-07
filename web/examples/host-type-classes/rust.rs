@@ -23,30 +23,53 @@ fn main() -> jed::Result<()> {
         },
         |v: i64| format!("${}.{:02}", v / 100, v % 100),
     );
-    // The handle builds values of the type once it is registered.
+    // yesno is a "yes" or "no" answer. It claims the bool layout class, so jed stores, keys and sorts it
+    // exactly like a boolean (false before true), and the input and output see a bool. It is still not a
+    // boolean: WHERE wants a comparison (taxed = 'yes'), not the bare column.
+    let yesno = HostType::new_bool(
+        "yesno",
+        "example.com/money",
+        |text: &str| match text {
+            "yes" => Ok(true),
+            "no" => Ok(false),
+            _ => Err(EngineError::new(SqlState::InvalidTextRepresentation, format!("invalid yesno: {text}"))),
+        },
+        |v: bool| if v { "yes" } else { "no" }.to_string(),
+    );
+    // The handles build values of the types once they are registered.
     let handle = cents.handle();
-    let env = Environment::builder().register_type(cents)?.build();
+    let yesno_handle = yesno.handle();
+    let env = Environment::builder().register_type(cents)?.register_type(yesno)?.build();
 
     let db = Database::create_memory(MemoryOptions {
         environment: env,
         ..Default::default()
     })?;
 
-    db.execute("CREATE TABLE price (sku text PRIMARY KEY, amount cents NOT NULL)", &[])?;
-    db.execute("CREATE INDEX price_amount ON price (amount)", &[])?;
-    // A value built from the type is bound as a parameter like any other.
     db.execute(
-        "INSERT INTO price VALUES ('tea', '$4.50'), ('cake', '$12.00'), ('jam', $1)",
-        &[handle.int_value(375)],
+        "CREATE TABLE price (sku text PRIMARY KEY, amount cents NOT NULL, taxed yesno NOT NULL)",
+        &[],
+    )?;
+    db.execute("CREATE INDEX price_amount ON price (amount)", &[])?;
+    // Values built from the types are bound as parameters like any other.
+    db.execute(
+        "INSERT INTO price VALUES ('tea', '$4.50', 'yes'), ('cake', '$12.00', 'yes'), ('jam', $1, $2)",
+        &[handle.int_value(375), yesno_handle.bool_value(false)],
     )?;
 
     // The comparison seeks the index as it would an i64 key; the order is numeric.
-    let sql = "SELECT sku, amount FROM price WHERE amount < '$10.00' ORDER BY amount";
+    let sql = "SELECT sku, amount, taxed FROM price WHERE amount < '$10.00' ORDER BY amount";
     for row in db.query(sql, &[])? {
         let row = row?;
         let n = row[1].as_host_int().unwrap_or_default();
-        // jam $3.75 (375), tea $4.50 (450)
-        println!("{} {} ({n})", row[0].render(), row[1].render());
+        let b = row[2].as_host_bool().unwrap_or_default();
+        // jam $3.75 (375) no (false), tea $4.50 (450) yes (true)
+        println!("{} {} ({n}) {} ({b})", row[0].render(), row[1].render(), row[2].render());
+    }
+
+    // WHERE taxed alone is 42804 (a yesno is not a boolean); compare it instead.
+    for row in db.query("SELECT count(*) FROM price WHERE taxed = 'yes'", &[])? {
+        println!("taxed: {}", row?[0].render()); // taxed: 2
     }
 
     Ok(())

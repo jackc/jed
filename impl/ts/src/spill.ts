@@ -14,7 +14,13 @@ import { StateCharge } from "./cost.ts";
 import { Decimal } from "./decimal.ts";
 import { jsonbIn, jsonbOut } from "./json.ts";
 import { rowBytes } from "./memsize.ts";
-import { BYTEA_HOST, type HostTypeEntry, hostIntValueOf, hostValueOf } from "./host_type.ts";
+import {
+  BYTEA_HOST,
+  type HostTypeEntry,
+  hostBoolValueOf,
+  hostIntValueOf,
+  hostValueOf,
+} from "./host_type.ts";
 import type { Row } from "./storage.ts";
 import {
   type Value,
@@ -553,10 +559,11 @@ function writeValue(w: ByteWriter, v: Value): void {
       break;
     case "host":
       if (v.body === undefined) {
-        // An integer-class host value — tag 27: its type's interned id, then the integer.
+        // An integer- or bool-class host value — tag 27: its type's interned id, then the integer
+        // (a boolean's 0 or 1); the type's class tells the form back.
         w.u8(27);
         w.u32(spillHostId(v));
-        w.u64(v.int);
+        w.u64(v.bool !== undefined ? (v.bool ? 1n : 0n) : v.int);
         break;
       }
       if (v.entry === BYTEA_HOST) {
@@ -660,6 +667,7 @@ function readValue(r: SpillByteReader): Value {
     case 27: {
       const t = SPILL_HOST_TYPES[readU32(r)]!;
       const int = BigInt.asIntN(64, r.u64());
+      if (t.entry?.isBool) return hostBoolValueOf(t.entry, int !== 0n);
       return t.entry !== undefined
         ? hostIntValueOf(t.entry, int)
         : { kind: "host", type: t.name, int };

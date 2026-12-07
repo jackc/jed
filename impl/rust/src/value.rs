@@ -776,8 +776,14 @@ impl Value {
         crate::host_type::host_int_value_of(&crate::host_type::name_only_entry(type_name), v)
     }
 
-    /// The canonical body of a host value of a bytes class (`None` for an integer-class host value
-    /// and for any other value).
+    /// A value of the bool-class host type named `type_name`, to return from a host function or
+    /// bind as a parameter (spec/design/host-types.md §2.1, §3).
+    pub fn host_bool(type_name: &str, v: bool) -> Value {
+        crate::host_type::host_bool_value_of(&crate::host_type::name_only_entry(type_name), v)
+    }
+
+    /// The canonical body of a host value of a bytes class (`None` for an integer- or bool-class
+    /// host value and for any other value).
     pub fn host_body(&self) -> Option<&[u8]> {
         match self {
             Value::Host(h) => h.bytes(),
@@ -789,6 +795,14 @@ impl Value {
     pub fn as_host_int(&self) -> Option<i64> {
         match self {
             Value::Host(h) => h.as_int(),
+            _ => None,
+        }
+    }
+
+    /// The value of a bool-class host value (`None` for any other value, a `boolean` included).
+    pub fn as_host_bool(&self) -> Option<bool> {
+        match self {
+            Value::Host(h) => h.as_bool(),
             _ => None,
         }
     }

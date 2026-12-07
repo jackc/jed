@@ -39,8 +39,23 @@ type WireDatum =
     >
   // A host value crosses as its type name, body and output text (host-types.md §3): the receiver
   // renders it without the host's routines.
-  | { kind: "host"; type: string; body: Uint8Array; int?: undefined; text: string }
-  | { kind: "host"; type: string; int: bigint; body?: undefined; text: string }
+  | {
+      kind: "host";
+      type: string;
+      body: Uint8Array;
+      int?: undefined;
+      bool?: undefined;
+      text: string;
+    }
+  | { kind: "host"; type: string; int: bigint; body?: undefined; bool?: undefined; text: string }
+  | {
+      kind: "host";
+      type: string;
+      bool: boolean;
+      body?: undefined;
+      int?: undefined;
+      text: string;
+    }
   // An enum value crosses as its label and sort key (spec/design/enum.md §3); the receiver's value
   // compares and renders as the engine's shared entry does.
   | { kind: "enum"; e: { label: string; sortKey: Uint8Array } }
@@ -263,6 +278,12 @@ function measureDatum(value: WireDatum, budget: WireBudget, depth: number, decod
         decode ? value.text : hostOutput(value as unknown as Value & { kind: "host" }),
         budget,
       );
+      if (value.bool !== undefined) {
+        // A bool-class host value (host-types.md §2.1).
+        if (typeof value.bool !== "boolean") invalid();
+        budget.reserve(32 + 1);
+        return;
+      }
       if (value.body === undefined) {
         // An integer-class host value (host-types.md §2.1).
         if (typeof value.int !== "bigint") invalid();
@@ -376,9 +397,21 @@ function copyDatum(value: WireDatum, decode: boolean): WireDatum {
       if (decode) {
         return renderedHostValue(
           value.type,
-          value.body === undefined ? value.int : value.body.slice(),
+          value.bool !== undefined
+            ? value.bool
+            : value.body === undefined
+              ? value.int
+              : value.body.slice(),
           value.text,
         ) as unknown as WireDatum;
+      }
+      if (value.bool !== undefined) {
+        return {
+          kind: "host",
+          type: value.type,
+          bool: value.bool,
+          text: hostOutput(value as unknown as Value & { kind: "host" }),
+        };
       }
       if (value.body === undefined) {
         return {

@@ -25,6 +25,7 @@ import {
   TIME_HOST,
   TIMESTAMP_HOST,
   TIMESTAMPTZ_HOST,
+  BOOL_HOST,
 } from "./host_type.ts";
 
 export type ScalarType =
@@ -538,8 +539,9 @@ export function roundToWidth(ty: ScalarType, v: number): number {
 // boring/explicit style (CLAUDE.md §10) — never methods on the union. As of slice S1 no composite
 // can yet be created; scalar-only paths call typeScalar(t).
 export type Type =
-  // A built-in scalar. `entry` is the preloaded registry entry an integer or a temporal type is
-  // bound to (i16, i32, i64, date, time, timestamp, timestamptz — layout-classes.md §13.7 7b, 7c):
+  // A built-in scalar. `entry` is the preloaded registry entry an integer, a temporal type or boolean
+  // is bound to (i16, i32, i64, date, time, timestamp, timestamptz, boolean — layout-classes.md
+  // §13.7 7b, 7c, 7d):
   // the type-level binding (the registry's names, the class, persistence by stable code), read only
   // where a type's identity is asked. Every scalar reader reads `scalar`, the type's own scalar, so
   // a preloaded type's identity is never its class's carrier. Its values stay inline; the type is
@@ -609,10 +611,18 @@ function byteaT(): Type {
   return byteaType;
 }
 
-// The catalog types of the inline preloaded types, the integers and the temporal types
-// (layout-classes.md §13.7 7b, 7c): a scalar Type bound to its entry. Built on first use (the import
+// The catalog types of the inline preloaded types, the integers, the temporal types and boolean
+// (layout-classes.md §13.7 7b, 7c, 7d): a scalar Type bound to its entry. Built on first use (the import
 // cycle, as uuidT), then shared; never mutated.
-type InlineScalar = "i16" | "i32" | "i64" | "date" | "time" | "timestamp" | "timestamptz";
+type InlineScalar =
+  | "i16"
+  | "i32"
+  | "i64"
+  | "date"
+  | "time"
+  | "timestamp"
+  | "timestamptz"
+  | "boolean";
 let inlineTypes: Record<InlineScalar, Type> | null = null;
 function inlineT(s: InlineScalar): Type {
   if (inlineTypes === null) {
@@ -624,13 +634,14 @@ function inlineT(s: InlineScalar): Type {
       time: { kind: "scalar", scalar: "time", entry: TIME_HOST },
       timestamp: { kind: "scalar", scalar: "timestamp", entry: TIMESTAMP_HOST },
       timestamptz: { kind: "scalar", scalar: "timestamptz", entry: TIMESTAMPTZ_HOST },
+      boolean: { kind: "scalar", scalar: "boolean", entry: BOOL_HOST },
     };
   }
   return inlineTypes[s];
 }
 
 // hostT builds a Type from a registered (or placeholder) entry: a host Type, or an inline preloaded
-// type's (an integer's, a temporal type's) own scalar Type.
+// type's (an integer's, a temporal type's, boolean's) own scalar Type.
 export function hostT(e: HostTypeEntry): Type {
   if (e.inline) return scalarT(e.scalar!);
   if (e === UUID_HOST) return uuidT();
@@ -679,7 +690,7 @@ export function typeHasHost(t: Type): boolean {
 
 // typePreloaded reports a preloaded type on the host-type path (uuid, bytea — host-types.md §2.2): a
 // built-in type whose values are host values, persisted by its stable type code. The preloaded
-// integers and temporal types are scalar Types bound to their entries, never counted here.
+// integers, temporal types and boolean are scalar Types bound to their entries, never counted here.
 export function typePreloaded(t: Type): boolean {
   return t.kind === "host" && t.entry !== null && t.entry.preloaded();
 }
@@ -718,8 +729,8 @@ export function recordT(fields: RecordField[]): Type {
 
 // scalarT wraps a ScalarType as a Type.
 // The scalar a preloaded type's catalog family names ("uuid", "bytea") is that type (host-types.md
-// §2.2). An integer or a temporal type is bound to its preloaded entry and keeps its own scalar
-// beside it (layout-classes.md §13.7 7b, 7c): its values stay inline, so it is a scalar Type to every
+// §2.2). An integer, a temporal type or boolean is bound to its preloaded entry and keeps its own
+// scalar beside it (layout-classes.md §13.7 7b, 7c, 7d): its values stay inline, so it is a scalar Type to every
 // reader, and its identity is its own scalar, never its class's carrier (date is never i32).
 export function scalarT(s: ScalarType): Type {
   switch (s) {
@@ -734,6 +745,7 @@ export function scalarT(s: ScalarType): Type {
     case "time":
     case "timestamp":
     case "timestamptz":
+    case "boolean":
       return inlineT(s);
     default:
       return { kind: "scalar", scalar: s };
@@ -800,7 +812,7 @@ export function typeScalar(t: Type): ScalarType {
     );
   }
   // A host type takes every byte rule of its class's carrier scalar (host-types.md §8): bytea for
-  // varbytes, the integer of an integer class, uuid for bytes(n) — the preloaded uuid's own scalar
+  // varbytes, the integer of an integer class, boolean for bool, uuid for bytes(n) — the preloaded uuid's own scalar
   // (§2.2).
   if (t.kind === "host") return hostLayoutCarrier(t.layout);
   throw new Error(
@@ -823,8 +835,8 @@ export function typeKeyScalar(t: Type): ScalarType | undefined {
 }
 
 // hostLayoutCarrier is the carrier scalar of a recorded host type's class (HostTypeEntry.carrier):
-// i16/i32/i64 for the integer classes, uuid for bytes(n) (its width read from the layout wherever a
-// width is taken), bytea for varbytes.
+// i16/i32/i64 for the integer classes, boolean for bool, uuid for bytes(n) (its width read from the
+// layout wherever a width is taken), bytea for varbytes.
 export function hostLayoutCarrier(l: HostLayout): ScalarType {
   switch (HOST_CLASS_OF_CODE.get(l.classCode)) {
     case "int16":
@@ -833,6 +845,8 @@ export function hostLayoutCarrier(l: HostLayout): ScalarType {
       return "i32";
     case "int64":
       return "i64";
+    case "bool":
+      return "boolean";
     case "bytes":
       return "uuid";
     default:
@@ -841,8 +855,9 @@ export function hostLayoutCarrier(l: HostLayout): ScalarType {
 }
 
 // hostKeyScalar is the built-in scalar a recorded host type's key bounds seek by: its class's carrier
-// for an integer class and bytes(16), bytea (the terminated key form, which no fixed-width rule reads)
-// otherwise. The bound encoders key a host value by its class whatever this is (host-types.md §8).
+// for an integer class, bool and bytes(16), bytea (the terminated key form, which no fixed-width rule
+// reads) otherwise. The bound encoders key a host value by its class whatever this is (host-types.md
+// §8).
 export function hostKeyScalar(l: HostLayout): ScalarType {
   switch (HOST_CLASS_OF_CODE.get(l.classCode)) {
     case "int16":
@@ -851,6 +866,8 @@ export function hostKeyScalar(l: HostLayout): ScalarType {
       return "i32";
     case "int64":
       return "i64";
+    case "bool":
+      return "boolean";
     case "bytes":
       return l.width === 16 ? "uuid" : "bytea";
     default:
