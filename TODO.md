@@ -638,8 +638,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       or `varbytes` before).
     - [x] 7g `text` (with `varchar`) and `bpchar` (§13.7; type-level only, no observable change;
       all three cores). Go `bytea_functions` +2.3% pinned, not profiled.
-    - [ ] 7h `decimal` (its stored width by typmod as the entry's rule, §14 item 11) and `interval`
-      (§13.7).
+    - [x] 7h `decimal` (its stored width by typmod as the entry's rule, §14 item 11) and `interval`
+      (§13.7; type-level only, no observable change; all three cores).
     - [ ] 7i the typmod-to-class rule open to host types (§14 item 11).
     - [ ] `json` and `jsonb`.
   - [ ] Step 8 — names are type identity: a per-file type directory replaces the stable scalar

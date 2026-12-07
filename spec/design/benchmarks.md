@@ -2614,6 +2614,16 @@ the v72 datasets; every checksum agrees. Geomean of the per-lane minimum: Go +1.
 base), `bytea_functions` +2.3% (every head run above every base run; the lane touches no text, not
 profiled); recorded as small and incidental.
 
+### `decimal` and `interval` as preloaded types (layout-classes.md §13.7, 7h)
+
+No format change. The reduced suite gains `decimal_sum_scan`, `decimal_filter_scan`,
+`decimal_wide_sum_scan` and `interval_set_pk` (71 lanes). Two alternating runs, base `a7e546f61` (7g)
+and after `d45db8223`, over the v72 datasets; every checksum agrees. Geomean of the per-lane minimum:
+Go +1.84%, Rust −0.31%, TS −0.39%. The Go lanes over 9% (five `decimal_*` lanes among them, unpinned
+−29% to +45%) were re-run three times alternating, pinned to one core: all within ±3% (`decimal_group_by`
++1.8%, `decimal_group_by_ordered` +1.2%, `decimal_filter_scan` −2.2%, `decimal_order_by_limit` −2.9%,
+`decimal_sum_scan` −1.6%).
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
