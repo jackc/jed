@@ -1148,11 +1148,11 @@ func sortedUnique(v []int) []int {
 func typesEqual(a, b dataType) bool {
 	if (a.Comp != nil) != (b.Comp != nil) || (a.Array != nil) != (b.Array != nil) ||
 		(a.Range != nil) != (b.Range != nil) || (a.Record != nil) != (b.Record != nil) ||
-		(a.Enum != nil) != (b.Enum != nil) || (a.Host != nil) != (b.Host != nil) {
+		(a.Enum != nil) != (b.Enum != nil) || a.hostPath() != b.hostPath() {
 		return false
 	}
 	switch {
-	case a.Host != nil:
+	case a.hostPath():
 		return a.Host.Name == b.Host.Name
 	case a.Comp != nil:
 		return a.Comp.Name == b.Comp.Name
@@ -1356,7 +1356,7 @@ func encodeTypedKey(ty dataType, value Value, coll *compiledCollation) ([]byte, 
 			// An enum-element array: each present element keys by its enum-sortkey-terminated body.
 			return encodeArrayKey(scalarNone, value.arrayVal(), coll)
 		}
-		if ty.Array.Host != nil {
+		if ty.Array.hostPath() {
 			// Each host element keys by its class (encodeKeyValue's host arm).
 			return encodeArrayKey(scalarNone, value.arrayVal(), coll)
 		}
@@ -1473,7 +1473,7 @@ func isKeyableScalarType(s scalarType) bool {
 // keyable — the array key admits only scalar elements, so array-of-composite stays 0A000 even though
 // the bare composite container is now itself keyable (§2.15).
 func isArrayKeyable(ty dataType) bool {
-	return ty.Array != nil && (ty.Array.Enum != nil || ty.Array.Host != nil && ty.Array.equatable() || (ty.Array.isScalar() && isKeyableScalarType(ty.Array.Scalar)))
+	return ty.Array != nil && (ty.Array.Enum != nil || ty.Array.hostPath() && ty.Array.equatable() || (ty.Array.isScalar() && isKeyableScalarType(ty.Array.Scalar)))
 }
 
 // fkProbeKind tags which physical tree a built foreign-key probe addresses.

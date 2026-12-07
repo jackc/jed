@@ -168,7 +168,7 @@ func colKeySlot(ct colType, collated bool) (keySlot, bool) {
 // other type. Every consumer only skips, compares or counts key bytes — none decodes a value from
 // them, so interval's lossy span key (1 month and 30 days share it) is admitted.
 func (t dataType) peelWidth() int {
-	if h := t.Host; h != nil && t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil {
+	if h := t.Host; t.hostPath() && t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil {
 		return h.keyWidth()
 	}
 	if s, ok := t.AsScalar(); ok {

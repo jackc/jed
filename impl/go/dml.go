@@ -216,7 +216,7 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 		return hostT(rt.host), true
 	case rtArray:
 		et, ok := resolvedToKeyType(*rt.elem)
-		if ok && (et.Enum != nil || et.Host != nil) {
+		if ok && (et.Enum != nil || et.hostPath()) {
 			return arrayT(et), true
 		}
 		if !ok || !et.isScalar() || !isKeyableScalarType(et.Scalar) {
@@ -372,7 +372,7 @@ func gistEntries(columns []catColumn, cols []int, storageKey []byte, row storedR
 		if v.kind == ValNull {
 			return nil, nil // any NULL excluded column → row not indexed (the §7 NULL rule)
 		}
-		if col.Type.Host != nil && !col.Type.Host.gistScalar() {
+		if col.Type.hostPath() && !col.Type.Host.gistScalar() {
 			// A host opclass: the row body's LeafKey (host-types.md §7.1).
 			g := col.Type.Host.entry.gist
 			if g == nil {
@@ -516,7 +516,7 @@ func ginElementAdmitted(elem colType) bool {
 // decode, no collation). Each such key is an equality key: equal values share it (-0 and +0, every
 // NaN, '1 month' and '30 days'), so a bracket over key bytes finds every equal row.
 func isGistScalarType(ty dataType) bool {
-	if ty.Host != nil {
+	if ty.hostPath() {
 		return ty.Host.gistScalar()
 	}
 	s, ok := ty.AsScalar()

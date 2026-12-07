@@ -1593,7 +1593,7 @@ func coerceStringToComposite(text string, ct *compositeType, catalog *engine, iz
 			}
 			nodes[i] = node
 			fields[i] = compositeRField{name: f.Name, ty: ty}
-		case f.Type.Host != nil:
+		case f.Type.hostPath():
 			// A host-typed field reads its token by the type's input (host-types.md §3).
 			ht := resolveColType(f.Type, snap.types, snap.enums).Host
 			v, err := parseHost(ht, *tokens[i])

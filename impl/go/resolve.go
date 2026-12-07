@@ -1350,7 +1350,7 @@ func resolvedTypeOfCol(ty dataType, snap *snapshot) resolvedType {
 		}
 		return resolvedType{kind: rtEnum, enum: et}
 	}
-	if ty.Host != nil {
+	if ty.hostPath() {
 		return resolvedType{kind: rtHost, host: resolveColType(ty, nil, nil).Host}
 	}
 	if ty.Comp == nil {
@@ -2973,10 +2973,10 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			// escape input, 22P02), a UUID context (PG-flexible input, 22P02 — types.md §6/§13/§14), or a
 			// TIMESTAMP/TIMESTAMPTZ context (parse the datetime, 22007/22008 — spec/design/timestamp.md).
 			switch {
-			case ctx != nil && preloadedOfScalar(*ctx) != nil:
+			case ctx != nil && bodyPreloadedOfScalar(*ctx) != nil:
 				// A preloaded type's context (the bytea and uuid families): its input (host-types.md
 				// §2.2) — byteain's hex or escape form, uuid_in's PG-flexible form.
-				pt := preloadedOfScalar(*ctx)
+				pt := bodyPreloadedOfScalar(*ctx)
 				v, err := parseHost(pt, e.Literal.Str)
 				if err != nil {
 					return nil, resolvedType{}, err

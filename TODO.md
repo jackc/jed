@@ -619,7 +619,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       before a `bytea` arm reads the literal as `uuid` first (`22P02`; PG `42846`), as for enums;
       a standalone `ARRAY['\x01'::bytea, '\xff']` (and the `uuid` form) is `42804` where PG
       adapts the literal.
-    - [ ] the integers and temporal types; `bool` (then its bit region, §14 item 9, a format bump);
+    - [ ] 7b the integers (`i16`, `i32`, `i64`; §13.7).
+    - [ ] 7c the temporal types (`date`, `time`, `timestamp`, `timestamptz`); `bool` (then its bit region, §14 item 9, a format bump);
       floats; `text`/`varchar`/`bpchar`; `decimal` (with the class chosen by typmod, §14 item 11)
       and `interval`; `json` and `jsonb`.
   - [ ] Step 8 — names are type identity: a per-file type directory replaces the stable scalar

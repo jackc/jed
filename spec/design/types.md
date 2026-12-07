@@ -116,6 +116,14 @@ becomes an atomic alias for the canonical `i64range` with no collision against a
 The old jed names `int16`/`int32`/`int64`/`float32`/`float64` are a **clean break** — no
 longer accepted (an unknown type, 42704), replaced wholesale by the `i`/`f` prefix.
 
+**The integers are preloaded types** ([host-types.md §2.2](host-types.md),
+[layout-classes.md §13.7](layout-classes.md) 7b): the engine holds `i16`, `i32` and `i64` as types
+of layout classes `int16`, `int32` and `int64`, with the text input of §5 and the decimal digits
+as their input and output, through the same path as a host type of that class. Their names
+(aliases included), stable type codes `1`, `2` and `3`, arithmetic and overflow trap (§3),
+comparison and promotion (§4), casts (§5) and literal typing (§6) are their own and do not change;
+their values keep their inline forms.
+
 ## 3. Integer overflow: trap, never wrap
 
 When an operation would produce a value outside a type's range, the engine **traps** —

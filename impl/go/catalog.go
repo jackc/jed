@@ -858,7 +858,7 @@ type colField struct {
 
 // ScalarColType wraps a scalar type as a (scalar) ColType.
 func scalarColType(s scalarType) colType {
-	if e := preloadedOfScalar(s); e != nil {
+	if e := bodyPreloadedOfScalar(s); e != nil {
 		// The scalar a preloaded type's family names is that type (host-types.md §2.2).
 		return hostColType(e)
 	}
@@ -912,7 +912,7 @@ func (ct colType) keyable() bool {
 // validateCompositeTypes (the two-pass load / CREATE TYPE gate) proved every reference exists and the
 // graph is acyclic before any store is built (spec/design/composite.md §3).
 func resolveColType(ty dataType, types map[string]*compositeType, enums map[string]*enumType) colType {
-	if ty.Host != nil {
+	if ty.hostPath() {
 		e := ty.Host.entry
 		if e == nil {
 			e = &hostTypeEntry{name: ty.Host.Name, componentID: ty.Host.ComponentID, version: ty.Host.Version, unavailable: "it is not registered"}

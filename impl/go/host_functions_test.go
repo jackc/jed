@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1708,6 +1709,137 @@ func TestHostFunctionOverThePreloadedUUID(t *testing.T) {
 	const u = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
 	if v := oneVal(t, s, "SELECT uuid_echo('"+u+"'::uuid)"); v.Kind() != ValUUID || v.String() != u {
 		t.Fatalf("uuid_echo = %v (%v), want %s", v, v.Kind(), u)
+	}
+}
+
+func TestIntegersArePreloadedTypes(t *testing.T) {
+	t.Parallel()
+	// i16, i32 and i64 are the preloaded types of classes int16, int32 and int64 (layout-classes.md
+	// §13.7 7b): their names (aliases included) are built-in names, their values stay inline and are
+	// never host values, a host function over one resolves, and a host integer-class type stays an
+	// island beside them.
+	for _, p := range []struct {
+		e      *hostTypeEntry
+		st     scalarType
+		code   byte
+		class  layoutClass
+		ref    *hostTypeRef
+		lookup string
+	}{
+		{i16HostType, scalarInt16, 1, layoutInt16, i16HostRef, "smallint"},
+		{i32HostType, scalarInt32, 2, layoutInt32, i32HostRef, "integer"},
+		{i64HostType, scalarInt64, 3, layoutInt64, i64HostRef, "bigint"},
+	} {
+		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.typeCode != p.code || p.e.class() != p.class ||
+			p.e.typeCode != typeCodeForScalar(p.st) || preloadedOfScalar(p.st) != p.e {
+			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
+		}
+		if c, pref := p.e.categoryPair(); c != 'N' || pref {
+			t.Fatalf("%s: category %c %v, want N false", p.e.name, c, pref)
+		}
+		// The catalog binding names the entry; the scalar accessors read the entry's own scalar.
+		dt := scalarT(p.st)
+		if dt.Host != p.ref || dt.hostPath() || dt.IsHost() || !dt.isScalar() || !dt.IsInteger() || dt.ScalarTy() != p.st ||
+			dt.CanonicalName() != p.st.CanonicalName() {
+			t.Fatalf("%s: dataType %+v", p.e.name, dt)
+		}
+		if s, ok := dt.AsScalar(); !ok || s != p.st {
+			t.Fatalf("%s: AsScalar = %v, %v", p.e.name, s, ok)
+		}
+		if s, ok := dt.keyScalar(); !ok || s != p.st {
+			t.Fatalf("%s: keyScalar = %v, %v", p.e.name, s, ok)
+		}
+		if ct := hostColType(p.e); hostT(p.e) != dt || ct.Host != nil || ct.Scalar != p.st || !reflect.DeepEqual(ct, scalarColType(p.st)) {
+			t.Fatalf("%s: hostT / hostColType are not the scalar's", p.e.name)
+		}
+		// The input is int2in/int4in/int8in, with its 22P02 and 22003.
+		if v, err := parseHost(p.e, " -12 "); err != nil || v.kind != ValInt || v.num != -12 {
+			t.Fatalf("%s input: %v, %v", p.e.name, v, err)
+		}
+		if _, err := parseHost(p.e, "x"); err == nil || err.(*EngineError).Code() != "22P02" {
+			t.Fatalf("%s input x: %v, want 22P02", p.e.name, err)
+		}
+		if _, err := parseHost(p.e, "99999999999999999999"); err == nil || err.(*EngineError).Code() != "22003" {
+			t.Fatalf("%s input overflow: %v, want 22003", p.e.name, err)
+		}
+		if p.e.intOutput(-12) != "-12" {
+			t.Fatalf("%s output", p.e.name)
+		}
+	}
+	in := func(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
+	out := func(v int64) string { return strconv.FormatInt(v, 10) }
+	b := NewEnvironmentBuilder()
+	for _, name := range []string{"i16", "i32", "i64", "int", "integer", "bigint", "smallint", "int2", "int4", "int8"} {
+		if err := b.RegisterType(NewHostIntType(name, "test/"+name, HostInt64, in, out)); err == nil || err.(*EngineError).Code() != "42710" {
+			t.Fatalf("RegisterType(%s) = %v, want 42710", name, err)
+		}
+	}
+	if err := b.RegisterType(NewHostIntType("n64", "test/n64", HostInt64, in, out)); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []*HostFunction{
+		NewHostFunction("i64_twice", []string{"bigint"}, "i64", func(args []Value) (Value, error) { return IntValue(2 * args[0].num), nil }),
+		NewHostFunction("i32_to_i64", []string{"i32"}, "i64", func(args []Value) (Value, error) { return args[0], nil }),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A cast between two integers is between two built-in types.
+	if err := b.RegisterCast("i32", "i64", "i32_to_i64", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
+		t.Fatalf("RegisterCast(i32, i64) = %v, want 0A000", err)
+	}
+	s := dbExt(t, b.Build(), "CREATE TABLE t (id i32 PRIMARY KEY, i i64, n n64, d date)",
+		"INSERT INTO t VALUES (1, 41, '7', '2026-12-07')")
+	for _, q := range []string{"SELECT i64_twice(21)", "SELECT i64_twice(i - 20) FROM t", "SELECT i64_twice(id + 20) FROM t"} {
+		if v := oneVal(t, s, q); v.Kind() != ValInt || v.num != 42 || v.HostTypeName() != "" || v.HostBody() != nil {
+			t.Fatalf("%s = %v (%v, %q), want the i64 42", q, v, v.Kind(), v.HostTypeName())
+		}
+	}
+	if v := oneVal(t, s, "SELECT i FROM t"); v.Kind() != ValInt || v.HostTypeName() != "" {
+		t.Fatalf("SELECT i = %v (%v, %q), want an inline i64", v, v.Kind(), v.HostTypeName())
+	}
+	if _, ok := oneVal(t, s, "SELECT i FROM t").HostInt(); ok {
+		t.Fatal("an i64 value answers HostInt")
+	}
+	// An int64-class host type is not i64 (layout-classes.md §13.7 item 5).
+	wantErr(t, s, "SELECT n = i FROM t", "42804")
+	wantErr(t, s, "SELECT i = n FROM t", "42804")
+	wantErr(t, s, "UPDATE t SET i = n", "42804")
+	wantErr(t, s, "UPDATE t SET n = i", "42804")
+	// The column types: an integer column is bound to its preloaded entry, and date, which shares
+	// int32 with i32, still reports date (never its class's carrier).
+	tab, _ := s.table("t")
+	for i, want := range []dataType{scalarT(scalarInt32), scalarT(scalarInt64)} {
+		if ty := tab.Columns[i].Type; ty != want || ty.ScalarTy() != want.Scalar || ty.Host.entry != preloadedOfScalar(want.Scalar) {
+			t.Fatalf("column %d type %+v, want %+v", i, ty, want)
+		}
+	}
+	if ty := tab.Columns[2].Type; !ty.hostPath() || ty.Host.Name != "n64" {
+		t.Fatalf("column n type %+v, want the host type n64", ty)
+	}
+	if ty := tab.Columns[3].Type; ty.Host != nil || !ty.IsDate() || ty.ScalarTy() != scalarDate || ty.CanonicalName() != "date" {
+		t.Fatalf("column d type %+v, want date", ty)
+	}
+	if v := oneVal(t, s, "SELECT d FROM t"); v.Kind() != ValDate {
+		t.Fatalf("SELECT d = %v (%v), want a date", v, v.Kind())
+	}
+	// DDL over the names answers as over any built-in type name (here bool).
+	for _, ddl := range []string{"DROP TYPE %s", "ALTER TYPE %s ADD VALUE 'x'", "ALTER TYPE %s RENAME TO z", "CREATE TYPE %s AS ENUM ('a')"} {
+		_, errB := queryOutcome(s, fmt.Sprintf(ddl, "bool"), nil)
+		for _, name := range []string{"i16", "i64", "bigint"} {
+			_, errI := queryOutcome(s, fmt.Sprintf(ddl, name), nil)
+			cb, ci := "", ""
+			if errB != nil {
+				cb = errB.(*EngineError).Code()
+			}
+			if errI != nil {
+				ci = errI.(*EngineError).Code()
+			}
+			if cb != ci {
+				t.Fatalf("%q: %s answers %q, bool answers %q", ddl, name, ci, cb)
+			}
+		}
 	}
 }
 

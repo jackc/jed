@@ -271,6 +271,10 @@ type hostTypeEntry struct {
 	// scalar is a preloaded type's family scalar (scalarUuid: the scalar the catalog's uuid family
 	// and its stable type code name); scalarNone otherwise.
 	scalar scalarType
+	// inline marks a preloaded type whose values keep their built-in inline form (the integers,
+	// layout-classes.md §13.7 item 6): a value is never a host value, and the type's catalog
+	// binding carries its own scalar, which every scalar accessor reads (dataType.isScalar).
+	inline bool
 	// outputString is a preloaded bytes-class type's output over the body as held, so rendering
 	// copies no body (uuid_out); nil otherwise.
 	outputString func(body string) string
@@ -344,9 +348,39 @@ func init() {
 	byteaHostType.outputString = renderByteaString
 }
 
+// The preloaded integers (layout-classes.md §13.7 7b): classes int16, int32 and int64 from their
+// scalars.toml rows, int2in/int4in/int8in (parseIntLiteral: types.md §5's 22P02 and 22003) and
+// int2out/int4out/int8out as their input and output. Interned third to fifth. Their values stay
+// inline (ValInt), so their entries are type-level only: the catalog binding, the registry's
+// names, persistence by stable code.
+var (
+	i16HostType = newPreloadedIntType(scalarInt16, 1)
+	i32HostType = newPreloadedIntType(scalarInt32, 2)
+	i64HostType = newPreloadedIntType(scalarInt64, 3)
+)
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar st names (uuidHostType for
-// scalarUuid, byteaHostType for scalarBytea), or nil.
+// scalarUuid, byteaHostType for scalarBytea, the integers' for i16/i32/i64), or nil.
 func preloadedOfScalar(st scalarType) *hostTypeEntry {
+	switch st {
+	case scalarUuid:
+		return uuidHostType
+	case scalarBytea:
+		return byteaHostType
+	case scalarInt16:
+		return i16HostType
+	case scalarInt32:
+		return i32HostType
+	case scalarInt64:
+		return i64HostType
+	}
+	return nil
+}
+
+// bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
+// (uuid, bytea), or nil: the scalar its family names runs on the host path. An inline preloaded
+// type (an integer) keeps its scalar on every value path.
+func bodyPreloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
 	case scalarUuid:
 		return uuidHostType
@@ -356,8 +390,9 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 	return nil
 }
 
-// preloadedNamed is the preloaded type named name (the canonical name; neither has an alias), or
-// nil.
+// preloadedNamed is the body-held preloaded type named name (the canonical name; neither has an
+// alias), or nil. The integers are named through scalarTypeFromName (their aliases included) and
+// answer as the built-in scalar there.
 func preloadedNamed(name string) *hostTypeEntry {
 	switch name {
 	case "uuid":
@@ -368,8 +403,8 @@ func preloadedNamed(name string) *hostTypeEntry {
 	return nil
 }
 
-// hostTypeNamed is the type entry SQL finds by name on the host-type path: a preloaded type, else a
-// registered host type (host-types.md §2.2). nil-safe in reg.
+// hostTypeNamed is the type entry SQL finds by name on the host-type path: a body-held preloaded
+// type, else a registered host type (host-types.md §2.2). nil-safe in reg.
 func hostTypeNamed(reg *hostRegistry, name string) *hostTypeEntry {
 	if e := preloadedNamed(name); e != nil {
 		return e
@@ -386,11 +421,16 @@ var uuidHostRef = &hostTypeRef{Name: "uuid", ClassCode: uuidHostType.classCode, 
 // uuidRT is uuid's resolved type.
 var uuidRT = resolvedType{kind: rtHost, host: uuidHostType}
 
-// byteaHostID is byteaHostType's interned id. The preloaded types hold the ids up to
-// lastPreloadedID; a host-registered (or placeholder) type's id is above it.
+// The preloaded types' interned ids, in their order of entry (host-types.md §2.2); a
+// host-registered (or placeholder) type's id is above i64HostID. A ValHost value carries an id up to
+// lastBodyPreloadedID only for a preloaded type held as a body (uuid, bytea): an integer's value is
+// inline, so no value carries i16HostID…i64HostID.
 const (
-	byteaHostID     = 2
-	lastPreloadedID = byteaHostID
+	byteaHostID         = 2
+	lastBodyPreloadedID = byteaHostID
+	i16HostID           = 3
+	i32HostID           = 4
+	i64HostID           = 5
 )
 
 // byteaHostRef is the one persisted reference of a bytea column, field or element type.
@@ -402,36 +442,65 @@ var byteaRT = resolvedType{kind: rtHost, host: byteaHostType}
 // newPreloadedType builds and interns a preloaded type whose class is its built-in scalar's layout
 // row (scalars.toml).
 func newPreloadedType(st scalarType, typeCode byte, family string, input HostTypeInput, output HostTypeOutput) *hostTypeEntry {
+	e := preloadedEntry(st, typeCode, family)
+	e.input, e.output = input, output
+	e.internID()
+	return e
+}
+
+// newPreloadedIntType builds and interns a preloaded integer (layout-classes.md §13.7 7b): its
+// class from its scalars.toml row, parseIntLiteral and the decimal digits as its input and output,
+// its values inline.
+func newPreloadedIntType(st scalarType, typeCode byte) *hostTypeEntry {
+	e := preloadedEntry(st, typeCode, "integer")
+	e.intInput = func(text string) (int64, error) { return parseIntLiteral(text, st) }
+	e.intOutput = func(v int64) string { return strconv.FormatInt(v, 10) }
+	e.inline = true
+	e.internID()
+	return e
+}
+
+// preloadedEntry is a preloaded type's entry (not yet interned) from its scalar's layout row.
+func preloadedEntry(st scalarType, typeCode byte, family string) *hostTypeEntry {
 	var row scalarLayoutRow
 	for _, r := range scalarLayouts { // package initialization runs before layout.go's init
 		if r.id == st.CanonicalName() {
 			row = r
 		}
 	}
-	e := &hostTypeEntry{
-		name: st.CanonicalName(), componentID: "jed", input: input, output: output,
+	return &hostTypeEntry{
+		name: st.CanonicalName(), componentID: "jed",
 		classCode: layoutClasses[row.class].code, width: uint8(row.param), typeCode: typeCode, family: family,
 		scalar: st, category: row.category, preferred: row.preferred,
 	}
-	e.internID()
-	return e
 }
 
 func init() {
-	if uuidHostType.internID() != uuidHostID {
-		panic("BUG: the preloaded uuid type is not interned first")
-	}
-	if byteaHostType.internID() != byteaHostID {
-		panic("BUG: the preloaded bytea type is not interned second")
+	for _, p := range []struct {
+		e  *hostTypeEntry
+		id int64
+	}{{uuidHostType, uuidHostID}, {byteaHostType, byteaHostID}, {i16HostType, i16HostID}, {i32HostType, i32HostID}, {i64HostType, i64HostID}} {
+		if p.e.internID() != p.id {
+			panic("BUG: the preloaded type " + p.e.name + " is not interned in its place")
+		}
 	}
 }
+
+// The preloaded integers' persisted references: an integer column, field or element type is bound to
+// its entry, its scalar carried beside it (dataType.Scalar), so every scalar accessor reads the
+// entry's own type, never its class's carrier.
+var (
+	i16HostRef = &hostTypeRef{Name: "i16", ClassCode: i16HostType.classCode, entry: i16HostType}
+	i32HostRef = &hostTypeRef{Name: "i32", ClassCode: i32HostType.classCode, entry: i32HostType}
+	i64HostRef = &hostTypeRef{Name: "i64", ClassCode: i64HostType.classCode, entry: i64HostType}
+)
 
 // clone copies an entry's registration (not its interned id).
 func (e *hostTypeEntry) clone() *hostTypeEntry {
 	return &hostTypeEntry{
 		name: e.name, componentID: e.componentID, version: e.version, input: e.input,
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
-		gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, typeCode: e.typeCode, family: e.family, scalar: e.scalar,
+		gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, typeCode: e.typeCode, family: e.family, scalar: e.scalar, inline: e.inline,
 		outputString: e.outputString, category: e.category, preferred: e.preferred,
 		typmodIn: e.typmodIn, typmodOut: e.typmodOut, typmodApply: e.typmodApply, intTypmodApply: e.intTypmodApply,
 	}
@@ -480,10 +549,11 @@ type hostSigType struct {
 	host   *hostTypeEntry
 }
 
-// scalarSig is a built-in scalar's signature type; the scalar a preloaded type's family names
-// (scalarUuid) is that type.
+// scalarSig is a built-in scalar's signature type; the scalar a body-held preloaded type's family
+// names (scalarUuid, scalarBytea) is that type. An integer's signature is its scalar, which names
+// its preloaded entry (preloadedOfScalar): its values reach a host function inline.
 func scalarSig(s scalarType) hostSigType {
-	if e := preloadedOfScalar(s); e != nil {
+	if e := bodyPreloadedOfScalar(s); e != nil {
 		return hostSig(e)
 	}
 	return hostSigType{scalar: s}
@@ -493,6 +563,10 @@ func scalarSig(s scalarType) hostSigType {
 // names (bytea, uuid), which a rule reading a built-in slot's scalar reads as before the type was
 // preloaded (host-types.md §2.2); equality and naming go by the type.
 func hostSig(e *hostTypeEntry) hostSigType {
+	if e.inline {
+		// An integer's signature is its scalar (scalarSig).
+		return hostSigType{scalar: e.scalar}
+	}
 	if e.preloaded() {
 		return hostSigType{scalar: e.scalar, host: e}
 	}
@@ -608,6 +682,9 @@ func (h *hostTypeRef) gistScalar() bool {
 
 // hostT builds a host Type from a registered entry.
 func hostT(e *hostTypeEntry) dataType {
+	if e.inline {
+		return scalarT(e.scalar)
+	}
 	switch e {
 	case uuidHostType:
 		return dataType{Host: uuidHostRef, Scalar: scalarNone}
@@ -620,15 +697,21 @@ func hostT(e *hostTypeEntry) dataType {
 // hostColType is a host type's storage type: its class's carrier scalar for every byte rule
 // (host-types.md §8), with the entry the codec wraps decoded values in.
 func hostColType(e *hostTypeEntry) colType {
+	if e.inline {
+		// An inline preloaded type (an integer) stores as its own scalar (layout-classes.md §13.7).
+		return colType{Scalar: e.scalar}
+	}
 	return colType{Scalar: e.carrier(), Host: e, Name: e.name}
 }
 
-// IsHost reports whether this is a host type.
-func (t dataType) IsHost() bool { return t.Host != nil }
+// IsHost reports whether this is a type on the host path (hostPath): a host-registered type, uuid or
+// bytea, not an inline preloaded integer.
+func (t dataType) IsHost() bool { return t.hostPath() }
 
-// hostEntry returns the bound entry of a host type ref (nil for a non-host type).
+// hostEntry returns the bound entry of a type on the host path (nil for any other type, an inline
+// preloaded integer included).
 func (t dataType) hostEntry() *hostTypeEntry {
-	if t.Host == nil {
+	if !t.hostPath() {
 		return nil
 	}
 	return t.Host.entry
@@ -783,7 +866,7 @@ func byteaConst(b []byte) *rExpr { return &rExpr{kind: reConstHost, cHost: Bytea
 // isPreloadedBody reports a value of a preloaded type held as a body (uuid, bytea): neither a
 // host value at the API nor a type with a custom key.
 func (v Value) isPreloadedBody() bool {
-	if v.kind != ValHost || v.num > lastPreloadedID || v.num < 1 {
+	if v.kind != ValHost || v.num > lastBodyPreloadedID || v.num < 1 {
 		return false
 	}
 	_, ok := v.ref.(string)
@@ -820,7 +903,7 @@ func (v Value) hostCarrier() Value {
 // numerically, a bytes class by its body's bytes.
 func hostCmp(a, b Value) int {
 	if as, ok := a.ref.(string); ok {
-		if a.num > lastPreloadedID {
+		if a.num > lastBodyPreloadedID {
 			if e := hostTypeByID(a.num); e.customKey() {
 				return bytes.Compare(e.key([]byte(as)), e.key([]byte(b.str())))
 			}
@@ -833,7 +916,7 @@ func hostCmp(a, b Value) int {
 // hostEq is hostCmp(a, b) == 0.
 func hostEq(a, b Value) bool {
 	if as, ok := a.ref.(string); ok {
-		if a.num > lastPreloadedID {
+		if a.num > lastBodyPreloadedID {
 			if e := hostTypeByID(a.num); e.customKey() {
 				return bytes.Equal(e.key([]byte(as)), e.key([]byte(b.str())))
 			}
@@ -982,6 +1065,10 @@ func parseHost(e *hostTypeEntry, text string) (Value, error) {
 		}
 		if err := e.checkInt(n); err != nil {
 			return Value{}, err
+		}
+		if e.inline {
+			// A preloaded integer's value is inline, never a host value (layout-classes.md §13.7).
+			return IntValue(n), nil
 		}
 		return hostIntValueOf(e, n), nil
 	}

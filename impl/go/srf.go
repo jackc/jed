@@ -1042,7 +1042,7 @@ func catalogTypeText(ty dataType, dec *decimalTypmod, vlen *uint32, temporal *te
 	if ty.Enum != nil {
 		return ty.Enum.Name
 	}
-	if ty.Host != nil {
+	if ty.hostPath() {
 		// A host use's typmod renders by typmod_out (`bounded(3)`, host-types.md §2.5).
 		return hostRefName(ty.Host)
 	}

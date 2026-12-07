@@ -520,13 +520,21 @@ type compositeRef struct {
 }
 
 // ScalarT wraps a ScalarType as a (scalar) Type. The scalar a preloaded type's catalog family names
-// (scalarUuid, scalarBytea) is that type (host-types.md §2.2).
+// (scalarUuid, scalarBytea) is that type (host-types.md §2.2). An integer is bound to its preloaded
+// entry and keeps its own scalar beside it (layout-classes.md §13.7 7b): its values stay inline, so
+// it answers every scalar accessor as the scalar it is (isScalar).
 func scalarT(s scalarType) dataType {
 	switch s {
 	case scalarUuid:
 		return dataType{Host: uuidHostRef, Scalar: scalarNone}
 	case scalarBytea:
 		return dataType{Host: byteaHostRef, Scalar: scalarNone}
+	case scalarInt16:
+		return dataType{Host: i16HostRef, Scalar: s}
+	case scalarInt32:
+		return dataType{Host: i32HostRef, Scalar: s}
+	case scalarInt64:
+		return dataType{Host: i64HostRef, Scalar: s}
 	}
 	return dataType{Scalar: s}
 }
@@ -566,10 +574,10 @@ func (t dataType) ScalarTy() scalarType {
 		panic("BUG: enum type " + t.Enum.Name + " used where a scalar was expected; the enum " +
 			"path must branch before this point (spec/design/enum.md)")
 	}
-	if t.Host != nil {
+	if t.Host != nil && t.Scalar == scalarNone {
 		// A host type takes every byte rule of its class's carrier scalar (host-types.md §8): bytea
 		// for varbytes, the integer of an integer class, uuid for bytes(n) — the preloaded uuid's own
-		// scalar (§2.2).
+		// scalar (§2.2). An inline preloaded type (an integer) is its own scalar, below.
 		return hostClassCarrier(hostClassOfCode[t.Host.ClassCode])
 	}
 	return t.Scalar
@@ -588,7 +596,7 @@ func (t dataType) AsScalar() (scalarType, bool) {
 // §8). ok=false for a type no bound seeks (composite, array, range, record, enum). A host key never
 // meets a bytea operand: a comparison pairs a host type only with itself (host-types.md §3).
 func (t dataType) keyScalar() (scalarType, bool) {
-	if t.Host != nil && t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil {
+	if t.hostPath() && t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil {
 		return t.Host.keyScalar(), true
 	}
 	return t.AsScalar()
@@ -662,8 +670,14 @@ func (t dataType) CanonicalName() string {
 // (0A000), and family branches fall through to their composite/array handling.
 
 func (t dataType) isScalar() bool {
-	return t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil && t.Host == nil
+	return t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil && (t.Host == nil || t.Scalar != scalarNone)
 }
+
+// hostPath reports a type on the host-type path (host-types.md): a host-registered type, or a
+// preloaded type whose values are host values (uuid, bytea). An inline preloaded type (an integer,
+// layout-classes.md §13.7 7b) is bound to its entry but carries its own scalar, so it answers false
+// here and true to isScalar: one field compare, no entry load.
+func (t dataType) hostPath() bool { return t.Host != nil && t.Scalar == scalarNone }
 
 // IsInteger reports whether this is a scalar integer type (false for a composite/array).
 func (t dataType) IsInteger() bool { return t.isScalar() && t.Scalar.IsInteger() }
@@ -721,7 +735,7 @@ func (t dataType) IsJson() bool { return t.isScalar() && t.Scalar.IsJson() }
 // a scalar whose scalars.toml row says `equality = "none"` (json, jsonpath) and a host type
 // registered not comparable (host-types.md §2.3). A container is not looked into.
 func (t dataType) equatable() bool {
-	if t.Host != nil {
+	if t.hostPath() {
 		return t.Host.Kind != hostKindNotComparable
 	}
 	return !t.isScalar() || t.Scalar.hasEquality()

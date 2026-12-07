@@ -159,7 +159,7 @@ type statisticsProbe struct {
 // statisticsInterpolates reports whether a column type has the numeric distance statistics.md §6.2
 // interpolates over.
 func statisticsInterpolates(ty dataType) bool {
-	if ty.Host != nil {
+	if ty.hostPath() {
 		// A host type of an integer class interpolates as the built-in of its class (host-types.md §8).
 		return layoutClasses[hostClassOfCode[ty.Host.ClassCode]].integer
 	}
@@ -685,7 +685,7 @@ func statisticsKeyValue(value Value, ty dataType) (Value, bool) {
 	if ty.Enum != nil {
 		return value, value.kind == ValEnum
 	}
-	if ty.Host != nil {
+	if ty.hostPath() {
 		return value, value.kind == ValHost
 	}
 	if ty.Comp != nil || ty.Array != nil || ty.Record != nil {

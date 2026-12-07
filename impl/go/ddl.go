@@ -595,7 +595,7 @@ func (db *engine) resolveExclusionDefinition(table *catTable, using string, elem
 // (gist.md §7): && needs a range column (range_ops), = a fixed-width keyable scalar (the in-core
 // btree_gist).
 func gistExclusionOp(ty dataType, operator string) (exclusionOp, error) {
-	if ty.Host != nil && (ty.Host.Gist || operator != "&&" && operator != "=") {
+	if ty.hostPath() && (ty.Host.Gist || operator != "&&" && operator != "=") {
 		// EXCLUDE with a host operator (a type with its own GiST opclass) is a follow-on
 		// (host-types.md §4). Without one, = takes the scalar = opclass of the class and && is a
 		// non-range's 42704, as over the built-in type of the class (layout-classes.md §13.1).
@@ -671,7 +671,7 @@ func (db *engine) indexColumnTypeGate(kind indexKind, ty dataType) error {
 		if isGistDeferredScalarType(ty) {
 			return newError(FeatureNotSupported, "a gist index on "+ty.CanonicalName()+" is not supported yet")
 		}
-		if ty.Host != nil {
+		if ty.hostPath() {
 			// A host type is indexable when it registers a GiST opclass (host-types.md §7).
 			if e := ty.Host.entry; e != nil && e.unavailable != "" {
 				return e.unavailableErr()
@@ -708,7 +708,7 @@ func (db *engine) typeIsKeyable(ty dataType) bool {
 	switch {
 	case ty.Enum != nil:
 		return true
-	case ty.Host != nil:
+	case ty.hostPath():
 		// A host type keys as its body's bytea key (host-types.md §1) or its custom key; a
 		// non-comparable one has none (§2.3).
 		return ty.equatable()
@@ -3882,7 +3882,7 @@ func (db *engine) buildDomainDefault(ty dataType, name string, def *defaultDef) 
 // as a value, as a built-in scalar column's does. ok=false (no error) leaves any other default, and
 // any other column, to its own path.
 func (db *engine) hostConstDefault(ty dataType, name string, def *defaultDef) (*Value, bool, error) {
-	if ty.Host == nil || def == nil || def.Expr.Kind != exprLiteral {
+	if !ty.hostPath() || def == nil || def.Expr.Kind != exprLiteral {
 		return nil, false, nil
 	}
 	v, err := coerceForStore(literalToValue(*def.Expr.Literal), hostColType(ty.Host.entry), typmod{}, false, name, db.inputZone())

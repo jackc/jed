@@ -3318,7 +3318,7 @@ func writeRowKey(b *rowKeyBuilder, row []Value) {
 				b.WriteString(strconv.FormatInt(v.num, 10))
 				break
 			}
-			if v.num > lastPreloadedID {
+			if v.num > lastBodyPreloadedID {
 				if k, ok := hostKeyBytes(v); ok {
 					// A custom-key value groups by its key (host-types.md §2.3).
 					b.WriteByte('k')

@@ -2141,7 +2141,7 @@ func (db *engine) buildGistBoundForIndex(filter *rExpr, idx indexDef, rel scopeR
 	for _, ci := range cols {
 		colGlobal := rel.offset + ci
 		colTy := rel.table.Columns[ci].Type
-		if colTy.Host != nil && !colTy.Host.gistScalar() {
+		if colTy.hostPath() && !colTy.Host.gistScalar() {
 			// A host opclass: a `col SYMBOL Q` conjunct over one of its operators.
 			g := colTy.Host.entry.gist
 			if g == nil || colTy.Host.entry.unavailable != "" {

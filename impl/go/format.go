@@ -215,7 +215,7 @@ func pushArrayElementType(out []byte, elem dataType, tm typmod) []byte {
 		out = appendU16(out, uint16(len(elem.Enum.Name)))
 		return append(out, elem.Enum.Name...)
 	}
-	if elem.Host != nil {
+	if elem.hostPath() {
 		// A host-type element (v67): type code 25 + the type's descriptor (host-types.md §8).
 		return pushHostType(out, elem.Host)
 	}
@@ -2115,7 +2115,7 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 		for i := range table.Columns {
 			c := &table.Columns[i]
 			env.hosts.bindDataType(c.Type)
-			if c.Type.Host != nil && c.Default != nil {
+			if c.Type.hostPath() && c.Default != nil {
 				d := bindHostDefault(c.Type.Host.entry, *c.Default)
 				c.Default = &d
 			}
@@ -4362,7 +4362,7 @@ func compositeTypeEntryBytes(ct *compositeType) []byte {
 			out = append(out, 21)
 			out = appendU16(out, uint16(len(f.Type.Enum.Name)))
 			out = append(out, f.Type.Enum.Name...)
-		} else if f.Type.Host != nil {
+		} else if f.Type.hostPath() {
 			// A host-typed field (v67): type code 25 + the type's descriptor (host-types.md §8).
 			out = pushHostType(out, f.Type.Host)
 		} else if f.Type.Array != nil {
@@ -5534,7 +5534,7 @@ func validateLoadedReferences(snap *snapshot) error {
 					ty := t.Columns[key.Col].Type
 					// A host column always decodes its bounds (u16 len ‖ bytes); whether the host
 					// provides its opclass routines is a per-handle verdict (host-types.md §9).
-					if _, isRange := ty.RangeElement(); !isRange && !isGistScalarType(ty) && ty.Host == nil {
+					if _, isRange := ty.RangeElement(); !isRange && !isGistScalarType(ty) && !ty.hostPath() {
 						return newError(DataCorrupted, "GiST index "+idx.Name+" column has no operator class")
 					}
 				}

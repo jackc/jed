@@ -817,6 +817,42 @@ A smaller incidental cost is recorded with the step's numbers and fixed later.
    on a `bytea` primary key, top-k, `GROUP BY`, hash join, the binary-string functions and hex
    output) join `varscan_bytea_eq` and `gin_bytea_contains`.
 
+**7b. The integers: `i16`, `i32`, `i64`** (decided 2026-12-07). The temporal types of the same
+classes follow as 7c, a separate change, so each is measured alone.
+
+1. **Registration.** `i16`, `i32` and `i64` are the third to fifth preloaded types, entered in
+   that order after `bytea`, of classes `int16`, `int32` and `int64`. Their input and output are
+   `int2in`/`int4in`/`int8in` and `int2out`/`int4out`/`int8out`: the existing text input, with its
+   `22P02` and `22003` texts ([types.md §5](types.md)), and the decimal digits. They persist as
+   stable type codes `1`, `2` and `3`; their category is `N`, not preferred (host-types.md §2.4).
+2. **The class is already the integers' bytes.** An integer-class host type already stores, keys,
+   charges and takes the base-plus-offset regions, the packed array region, the integer `GROUP BY`
+   lane, histogram interpolation and the elided primary-key column as the built-in integer of its
+   width (step 2, §3). None of them changes, and there is no format change.
+3. **The engine holds them by role** (§12 item 1). The untyped integer constant and its context
+   rules ([types.md §6](types.md)), `LIMIT` and `OFFSET`, array subscripts and bounds, the results
+   of `count`, `row_number`, `rank`, `array_length` and the other built-ins that return an integer,
+   and `generate_series` over integers name the preloaded entries; no host type can stand in for
+   one.
+4. **What stays intrinsic** (§13.2 item 5). The arithmetic with its overflow trap
+   ([types.md §3](types.md)); comparison and promotion across the three widths and with `decimal`
+   and the floats (§4), the numeric unification that rests on them, and the literal adaptation of
+   §6; every cast among the integers, `decimal`, the floats, `boolean`, `text` and the other types
+   it reaches today; and every catalog row that takes or returns an integer, the aggregates
+   included. Comparisons, hashing and keys are the class's.
+5. **An integer is still not a host type of its class.** An `int64`-class host type compared with
+   `i64`, stored into an `i64` column, or referencing one stays as today (`42804`, unless a
+   registered cast reconciles them, host-types.md §3 and §5.2). A host integer-class type takes
+   no part in the integer promotion or the literal rules of [types.md §6](types.md).
+6. **Values keep their inline forms in every core**, and the host API keeps its integer forms
+   (§13.2 item 6): Go's `ValInt` and `IntValue`, Rust's `Value::I16`/`I32`/`I64`, TypeScript's
+   `number` and `bigint`. The type-level machinery (resolved type, catalog binding, class tests) is
+   the host path; a value never becomes a host value and is never boxed per row. A test that reads
+   a preloaded type's identity reads the entry's own type, never its class's carrier (`date` and
+   `i32` share `int32`; `i64`, `time`, `timestamp` and `timestamptz` share `int64`).
+7. **Benchmarks.** Integers are on nearly every lane, so the gate is the whole built-in suite,
+   not a set of new lanes.
+
 ## 14. Decisions and open questions
 
 Taken with the approval of 2026-12-06. Items 2 and 4 are still open.

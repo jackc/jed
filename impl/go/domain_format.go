@@ -104,7 +104,7 @@ func domainEntryBody(d *domainType) []byte {
 		out = pushNamedType(out, 14, d.Type.Comp.Name)
 	case d.Type.Enum != nil:
 		out = pushNamedType(out, 21, d.Type.Enum.Name)
-	case d.Type.Host != nil:
+	case d.Type.hostPath():
 		out = pushHostType(out, d.Type.Host)
 	case d.Type.Array != nil:
 		out = append(out, 15)

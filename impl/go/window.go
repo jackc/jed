@@ -1442,7 +1442,7 @@ func valueCmp(a, b Value) int {
 	case a.kind == ValHost && b.kind == ValHost:
 		// A host value orders by its class (host-types.md §1). A preloaded body (bytea, uuid) is
 		// compared here, inline: the sort comparator is hot and hostCmp is not inlined.
-		if as, ok := a.ref.(string); ok && a.num <= lastPreloadedID {
+		if as, ok := a.ref.(string); ok && a.num <= lastBodyPreloadedID {
 			return strings.Compare(as, b.str())
 		}
 		return hostCmp(a, b)
