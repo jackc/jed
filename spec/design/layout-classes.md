@@ -971,6 +971,42 @@ as 7b, and every rule of 7b applies with these particulars:
 5. **Benchmarks.** `json_float_render` and the two `any_array_f32_on_f64_pk` lanes join the reduced
    suite, with the whole suite as the gate.
 
+**7g. The string types: `text` (with `varchar`) and `bpchar`** (decided 2026-12-07; no format
+change). The same kind of change as 7b; every rule of 7b applies, with these particulars:
+
+1. **Registration.** The thirteenth and fourteenth preloaded types, after `f64`: `text` (class
+   `varbytes`, code `4`, aliases `varchar`, `character varying`, `string`; category `S`, preferred)
+   and `bpchar` (class `varbytes`, code `23`, the `char(n)`/`character(n)` spellings of
+   [bpchar.md §1](bpchar.md); category `S`, not preferred). `varchar(n)` is `text` with a length
+   typmod ([types.md §15](types.md)), not a type of its own, so it has no entry. Their input and
+   output are `textin`/`textout` and `bpcharin`/`bpcharout`: the UTF-8 check (`22021`) and the text
+   itself. `bpchar`'s padding rules belong to its length typmod (item 3), so the type-level input
+   of an unbounded `bpchar` keeps the text as written, as PostgreSQL's `bpcharin` does at typmod
+   `-1`.
+2. **Held by role** (§12 item 1). An untyped string literal, the I/O casts every host type has
+   (host-types.md §5.1, `text ⇄ H`), `||` with text, `concat`, `format`, `to_char`, the text
+   rendering of every value, and every built-in that returns text name the `text` entry; no host
+   type can stand in for it. A host type of category `S` (the test extension's `label`) is still
+   not `text`: comparing it with or storing it into a string type is `42804`, and it reaches text
+   only through a cast (its explicit I/O cast or a registered one) or as the non-text operand of
+   `||`, which renders it by its output as for any non-array type.
+3. **What stays intrinsic.** Collation: a `text` comparison orders by the column's or the
+   expression's collation ([types.md §11](types.md), [collation.md](collation.md)), not by the
+   class's byte order, which it equals only under `C`. `bpchar`'s key strips trailing spaces
+   (bpchar.md §4) and its typmod pads on assignment and cuts on an explicit cast (§3). Both would be
+   a custom order or key if these were host types (§13.3); for the preloaded entries they stay the
+   engine's. The `varchar(n)` length check; `LIKE`, `ILIKE`, `SIMILAR TO` and the regular
+   expressions; every string function and operator; the string-literal resolution rules of
+   [functions.md §9.1](functions.md); and every catalog row over the families stay as they are.
+4. **What the class already gives** is unchanged: the inline-plain tag `0x05`, the dictionary
+   region, large values (compression, overflow), the terminated-escape key, statistics and the
+   `varlen_compare` charges.
+5. **Values keep their inline forms** (Go `ValText`, Rust `Value::Text`, TypeScript `string`) and
+   the host API its native bindings; the entries are type-level only. `text` is never `bpchar`,
+   `bytea` or `json`, all of class `varbytes`.
+6. **Benchmarks.** The `text_*`, `varscan_text_max` and `regex_group_predicate` lanes already in the
+   reduced suite, and the whole suite as the gate.
+
 ## 14. Decisions and open questions
 
 Taken with the approval of 2026-12-06. Items 2 and 4 are still open.

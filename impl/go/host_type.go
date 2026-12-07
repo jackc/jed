@@ -296,7 +296,11 @@ type hostTypeEntry struct {
 	// carried as the f64 of its binary32 value.
 	floatInput  func(text string) (float64, error)
 	floatOutput func(v float64) string
-	gist        *hostGistEntry
+	// stringInput and stringOutput are a preloaded string type's input and output (layout-classes.md
+	// §13.7 7g): its values stay inline (ValText, ValBpchar), never bodies, so they have no API type.
+	stringInput  func(text string) (string, error)
+	stringOutput func(v string) string
+	gist         *hostGistEntry
 	// unavailable is the reason the type cannot be used ("" for a registered type).
 	unavailable string
 	// nameOnly marks the shared entry of a value built by name alone (HostValue), not yet bound.
@@ -312,9 +316,9 @@ type hostTypeEntry struct {
 	// and its stable type code name); scalarNone otherwise.
 	scalar scalarType
 	// inline marks a preloaded type whose values keep their built-in inline form (the integers, the
-	// temporal types, boolean and the floats, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4,
-	// 7f item 3): a value is never a host value, and the type's catalog binding carries its own scalar, which every
-	// scalar accessor reads (dataType.isScalar).
+	// temporal types, boolean, the floats and the string types, layout-classes.md §13.7 7b item 6,
+	// 7c item 4, 7d item 4, 7f item 3, 7g item 5): a value is never a host value, and the type's
+	// catalog binding carries its own scalar, which every scalar accessor reads (dataType.isScalar).
 	inline bool
 	// outputString is a preloaded bytes-class type's output over the body as held, so rendering
 	// copies no body (uuid_out); nil otherwise.
@@ -468,9 +472,33 @@ func newPreloadedFloatType(st scalarType, typeCode byte, bits int) *hostTypeEntr
 	return e
 }
 
+// textHostType and bpcharHostType are the preloaded string types (layout-classes.md §13.7 7g): both
+// of class varbytes from their scalars.toml rows (category S, text preferred). Their input is
+// textin/bpcharin (decodeUTF8Text: valid UTF-8 without NUL, else 22021 naming the bad sequence) and
+// their output textout/bpcharout, the text itself. bpchar's padding is its length typmod's
+// (bpchar.md §3), which stays intrinsic like varchar(n)'s (7g item 3): the type-level input of an
+// unbounded bpchar keeps the text as written. Interned thirteenth and fourteenth. Their values stay
+// inline (ValText, ValBpchar), so the entries are type-level only, never held as bodies like
+// bytea's (the same class): no engine path calls this input or output, and collation, bpchar's
+// key, every string function, operator and cast stay intrinsic.
+var (
+	textHostType   = newPreloadedStringType(scalarText, 4, "text")
+	bpcharHostType = newPreloadedStringType(scalarBpchar, 23, "bpchar")
+)
+
+// newPreloadedStringType builds and interns a preloaded string type (layout-classes.md §13.7 7g).
+func newPreloadedStringType(st scalarType, typeCode byte, family string) *hostTypeEntry {
+	e := preloadedEntry(st, typeCode, family)
+	e.stringInput = decodeUTF8Text
+	e.stringOutput = func(v string) string { return v }
+	e.inline = true
+	e.internID()
+	return e
+}
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar st names (uuidHostType for
-// scalarUuid, byteaHostType for scalarBytea, the integers', the temporal types', boolean's and the
-// floats' for theirs), or nil.
+// scalarUuid, byteaHostType for scalarBytea, the integers', the temporal types', boolean's, the
+// floats' and the string types' for theirs), or nil.
 func preloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
 	case scalarBool:
@@ -497,13 +525,18 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 		return f32HostType
 	case scalarFloat64:
 		return f64HostType
+	case scalarText:
+		return textHostType
+	case scalarBpchar:
+		return bpcharHostType
 	}
 	return nil
 }
 
 // bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
 // (uuid, bytea), or nil: the scalar its family names runs on the host path. An inline preloaded
-// type (an integer, a temporal type, boolean, a float) keeps its scalar on every value path.
+// type (an integer, a temporal type, boolean, a float, a string type) keeps its scalar on every
+// value path; text and bpchar share bytea's class but are never bodies (7g item 5).
 func bodyPreloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
 	case scalarUuid:
@@ -515,8 +548,8 @@ func bodyPreloadedOfScalar(st scalarType) *hostTypeEntry {
 }
 
 // preloadedNamed is the body-held preloaded type named name (the canonical name; neither has an
-// alias), or nil. The integers, the temporal types, boolean and the floats are named through
-// scalarTypeFromName (their aliases included) and answer as the built-in scalar there.
+// alias), or nil. The integers, the temporal types, boolean, the floats and the string types are
+// named through scalarTypeFromName (their aliases included) and answer as the built-in scalar there.
 func preloadedNamed(name string) *hostTypeEntry {
 	switch name {
 	case "uuid":
@@ -546,9 +579,10 @@ var uuidHostRef = &hostTypeRef{Name: "uuid", ClassCode: uuidHostType.classCode, 
 var uuidRT = resolvedType{kind: rtHost, host: uuidHostType}
 
 // The preloaded types' interned ids, in their order of entry (host-types.md §2.2); a
-// host-registered (or placeholder) type's id is above f64HostID. A ValHost value carries an id up
+// host-registered (or placeholder) type's id is above bpcharHostID. A ValHost value carries an id up
 // to lastBodyPreloadedID only for a preloaded type held as a body (uuid, bytea): an integer's, a
-// temporal type's, a boolean's or a float's value is inline, so no value carries i16HostID…f64HostID.
+// temporal type's, a boolean's, a float's or a string type's value is inline, so no value carries
+// i16HostID…bpcharHostID.
 const (
 	byteaHostID         = 2
 	lastBodyPreloadedID = byteaHostID
@@ -562,6 +596,8 @@ const (
 	boolHostID          = 10
 	f32HostID           = 11
 	f64HostID           = 12
+	textHostID          = 13
+	bpcharHostID        = 14
 )
 
 // byteaHostRef is the one persisted reference of a bytea column, field or element type.
@@ -631,6 +667,8 @@ func init() {
 		{boolHostType, boolHostID},
 		{f32HostType, f32HostID},
 		{f64HostType, f64HostID},
+		{textHostType, textHostID},
+		{bpcharHostType, bpcharHostID},
 	} {
 		if p.e.internID() != p.id {
 			panic("BUG: the preloaded type " + p.e.name + " is not interned in its place")
@@ -638,10 +676,12 @@ func init() {
 	}
 }
 
-// The inline preloaded types' persisted references: an integer, temporal, boolean or float column,
-// field or element type is bound to its entry, its scalar carried beside it (dataType.Scalar), so
-// every scalar accessor reads the entry's own type, never its class's carrier (date is never i32;
-// time, timestamp and timestamptz are never i64; f32 is never f64).
+// The inline preloaded types' persisted references: an integer, temporal, boolean, float or string
+// column, field or element type is bound to its entry, its scalar carried beside it
+// (dataType.Scalar), so every scalar accessor reads the entry's own type, never its class's carrier
+// (date is never i32; time, timestamp and timestamptz are never i64; f32 is never f64; text is never
+// bpchar, nor either bytea). A varchar(n) or char(n) keeps its length in the column's typmod, as
+// before: the reference is the type's alone.
 var (
 	i16HostRef         = &hostTypeRef{Name: "i16", ClassCode: i16HostType.classCode, entry: i16HostType}
 	i32HostRef         = &hostTypeRef{Name: "i32", ClassCode: i32HostType.classCode, entry: i32HostType}
@@ -653,6 +693,8 @@ var (
 	boolHostRef        = &hostTypeRef{Name: "boolean", ClassCode: boolHostType.classCode, entry: boolHostType}
 	f32HostRef         = &hostTypeRef{Name: "f32", ClassCode: f32HostType.classCode, entry: f32HostType}
 	f64HostRef         = &hostTypeRef{Name: "f64", ClassCode: f64HostType.classCode, entry: f64HostType}
+	textHostRef        = &hostTypeRef{Name: "text", ClassCode: textHostType.classCode, entry: textHostType}
+	bpcharHostRef      = &hostTypeRef{Name: "bpchar", ClassCode: bpcharHostType.classCode, entry: bpcharHostType}
 )
 
 // clone copies an entry's registration (not its interned id).
@@ -661,6 +703,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		name: e.name, componentID: e.componentID, version: e.version, input: e.input,
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
 		boolInput: e.boolInput, boolOutput: e.boolOutput, floatInput: e.floatInput, floatOutput: e.floatOutput,
+		stringInput: e.stringInput, stringOutput: e.stringOutput,
 		gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, typeCode: e.typeCode, family: e.family, scalar: e.scalar, inline: e.inline,
 		outputString: e.outputString, category: e.category, preferred: e.preferred,
 		typmodIn: e.typmodIn, typmodOut: e.typmodOut, typmodApply: e.typmodApply, intTypmodApply: e.intTypmodApply,
@@ -712,8 +755,8 @@ type hostSigType struct {
 
 // scalarSig is a built-in scalar's signature type; the scalar a body-held preloaded type's family
 // names (scalarUuid, scalarBytea) is that type. An inline preloaded type's signature (an integer's,
-// a temporal type's, boolean's, a float's) is its scalar, which names its preloaded entry (preloadedOfScalar): its values reach a host function
-// inline.
+// a temporal type's, boolean's, a float's, a string type's) is its scalar, which names its preloaded
+// entry (preloadedOfScalar): its values reach a host function inline.
 func scalarSig(s scalarType) hostSigType {
 	if e := bodyPreloadedOfScalar(s); e != nil {
 		return hostSig(e)
@@ -860,15 +903,16 @@ func hostT(e *hostTypeEntry) dataType {
 // (host-types.md §8), with the entry the codec wraps decoded values in.
 func hostColType(e *hostTypeEntry) colType {
 	if e.inline {
-		// An inline preloaded type (an integer, a temporal type, boolean, a float) stores as its
-		// own scalar (layout-classes.md §13.7).
+		// An inline preloaded type (an integer, a temporal type, boolean, a float, a string type)
+		// stores as its own scalar (layout-classes.md §13.7).
 		return colType{Scalar: e.scalar}
 	}
 	return colType{Scalar: e.carrier(), Host: e, Name: e.name}
 }
 
 // IsHost reports whether this is a type on the host path (hostPath): a host-registered type, uuid or
-// bytea, not an inline preloaded type (an integer, a temporal type, boolean, a float).
+// bytea, not an inline preloaded type (an integer, a temporal type, boolean, a float, a string
+// type).
 func (t dataType) IsHost() bool { return t.hostPath() }
 
 // hostEntry returns the bound entry of a type on the host path (nil for any other type, an inline
@@ -1342,6 +1386,18 @@ func parseHost(e *hostTypeEntry, text string) (Value, error) {
 			return Float32Value(float32(f)), nil
 		}
 		return Float64Value(f), nil
+	}
+	if e.stringInput != nil {
+		// A preloaded string type's value is its own scalar's, never a body (layout-classes.md
+		// §13.7 7g): bytea shares the class, text and bpchar do not share its form.
+		s, err := e.stringInput(text)
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		if e.scalar == scalarBpchar {
+			return bpcharValue(s), nil
+		}
+		return TextValue(s), nil
 	}
 	body, err := e.input(text)
 	if err != nil {

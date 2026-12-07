@@ -148,6 +148,18 @@ layout class `float32` and `f64` of class `float64`, with the literal spellings 
 arithmetic, casts and promotion ([float.md](float.md)) and catalog rows are their own and do not
 change; their values keep their inline forms. No host type claims a float class yet.
 
+**`text` and `bpchar` are preloaded types** too ([layout-classes.md §13.7](layout-classes.md) 7g):
+both of layout class `varbytes`, with `textin`/`bpcharin` (valid UTF-8 without NUL, else `22021`,
+§11) and `textout`/`bpcharout` (the text itself) as their input and output. `varchar(n)` is `text`
+with a length typmod (§15), not a type of its own, and `text` is never `bpchar` or `bytea`, though
+all three share the class. Their names (`varchar`, `character varying`, `string`, and the
+`char(n)`/`character(n)` spellings of [bpchar.md](bpchar.md) §1 included), stable type codes
+(`4`, `23`), length typmods, collation (§11, [collation.md](collation.md)), `bpchar`'s padding and
+trailing-space-insensitive key (bpchar.md §3–§4), string functions, operators, pattern matching,
+casts and catalog rows are their own and do not change; `text` stays the type every untyped string
+literal, I/O cast and text rendering holds; their values keep their inline forms. A host type of
+class `varbytes` is none of them and is not collatable.
+
 ## 3. Integer overflow: trap, never wrap
 
 When an operation would produce a value outside a type's range, the engine **traps** —

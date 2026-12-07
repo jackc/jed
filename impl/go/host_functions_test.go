@@ -2329,6 +2329,216 @@ func TestFloatsArePreloadedTypes(t *testing.T) {
 	}
 }
 
+func TestStringTypesArePreloadedTypes(t *testing.T) {
+	t.Parallel()
+	// text and bpchar are the preloaded types of class varbytes (layout-classes.md §13.7 7g): their
+	// names (aliases and the char(n) spellings included) are built-in names, their values stay
+	// inline and are never host values or bodies (bytea shares the class and is held as a body), a
+	// host function over text resolves and receives the inline value, and each type's identity is its
+	// own (text is never bpchar, bytea or json; varchar(n) is text with a typmod).
+	for _, p := range []struct {
+		e         *hostTypeEntry
+		st        scalarType
+		code      byte
+		ref       *hostTypeRef
+		id        int64
+		preferred bool
+		aliases   []string
+		kind      ValueKind
+	}{
+		{textHostType, scalarText, 4, textHostRef, textHostID, true, []string{"varchar", "character varying", "string"}, ValText},
+		{bpcharHostType, scalarBpchar, 23, bpcharHostRef, bpcharHostID, false, nil, ValBpchar},
+	} {
+		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.typeCode != p.code || p.e.class() != layoutVarbytes ||
+			p.e.typeCode != typeCodeForScalar(p.st) || preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
+			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() || preloadedNamed(p.e.name) != nil {
+			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
+		}
+		for _, alias := range p.aliases {
+			if st, ok := scalarTypeFromName(alias); !ok || st != p.st {
+				t.Fatalf("%s: alias %q names %v", p.e.name, alias, st)
+			}
+		}
+		if c, pref := p.e.categoryPair(); c != 'S' || pref != p.preferred {
+			t.Fatalf("%s: category %c %v, want S %v", p.e.name, c, pref, p.preferred)
+		}
+		// The catalog binding names the entry; the scalar accessors read the entry's own scalar, and
+		// the type stays collatable (a host varbytes type is not).
+		dt := scalarT(p.st)
+		if dt.Host != p.ref || dt.hostPath() || dt.IsHost() || !dt.isScalar() || !dt.IsTextLike() || !dt.IsCollatable() ||
+			dt.IsBytea() || dt.ScalarTy() != p.st || dt.CanonicalName() != p.st.CanonicalName() || dt.hostEntry() != nil {
+			t.Fatalf("%s: dataType %+v", p.e.name, dt)
+		}
+		if s, ok := dt.AsScalar(); !ok || s != p.st {
+			t.Fatalf("%s: AsScalar = %v, %v", p.e.name, s, ok)
+		}
+		if s, ok := dt.keyScalar(); !ok || s != p.st {
+			t.Fatalf("%s: keyScalar = %v, %v", p.e.name, s, ok)
+		}
+		if ct := hostColType(p.e); hostT(p.e) != dt || ct.Host != nil || ct.Scalar != p.st || !reflect.DeepEqual(ct, scalarColType(p.st)) {
+			t.Fatalf("%s: hostT / hostColType are not the scalar's", p.e.name)
+		}
+		if sig := scalarSig(p.st); sig.host != nil || sig.scalar != p.st || hostSig(p.e) != sig {
+			t.Fatalf("%s: signature %+v", p.e.name, sig)
+		}
+		if at := arrayT(dt); !at.IsCollatable() || *at.Array != dt || dataTypeHasHost(at) {
+			t.Fatalf("%s: array type %+v", p.e.name, at)
+		}
+		// The input is textin/bpcharin: the text as written (an unbounded bpchar keeps its trailing
+		// spaces; padding is the length typmod's), checked as UTF-8 without NUL (22021). The output is
+		// the text itself, and the value the type's own inline form.
+		for _, text := range []string{"", " a b  ", "é€😀"} {
+			v, err := parseHost(p.e, text)
+			if err != nil || v.kind != p.kind || v.String() != text || p.e.stringOutput(v.str()) != text ||
+				v.HostTypeName() != "" || v.isPreloadedBody() || v.hostVarbytes() {
+				t.Fatalf("%s input %q: %v, %v", p.e.name, text, v, err)
+			}
+		}
+		for text, detail := range map[string]string{"a\xffb": "0xff", "a\x00": "0x00", "\xe2\x82": "0xe2 0x82"} {
+			if _, err := parseHost(p.e, text); err == nil || err.(*EngineError).Code() != "22021" ||
+				err.(*EngineError).Message != `invalid byte sequence for encoding "UTF8": `+detail {
+				t.Fatalf("%s input %q: %v, want 22021 %s", p.e.name, text, err, detail)
+			}
+		}
+	}
+	// text is never bpchar, bytea or json, though all four are of class varbytes; only bytea is held
+	// as a body.
+	for _, other := range []scalarType{scalarBpchar, scalarBytea, scalarJson, scalarJsonPath} {
+		if scalarT(scalarText) == scalarT(other) || scalarSig(scalarText) == scalarSig(other) || !scalarT(other).ScalarTy().isClass(layoutVarbytes) {
+			t.Fatalf("text shares an identity with %s", other.CanonicalName())
+		}
+	}
+	if textHostType == bpcharHostType || textHostType == byteaHostType || bodyPreloadedOfScalar(scalarBytea) != byteaHostType ||
+		textHostType.class() != byteaHostType.class() || lastBodyPreloadedID >= textHostID {
+		t.Fatal("text, bpchar and bytea share an entry or a value form")
+	}
+	in := func(s string) ([]byte, error) { return []byte(s), nil }
+	out := func(b []byte) string { return string(b) }
+	b := NewEnvironmentBuilder()
+	if err := b.LoadUnicodeData(readSpecFixture("collation/fixtures/unicode.jucd")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"text", "varchar", "string", "bpchar", "char", "character", "character varying"} {
+		err := b.RegisterType(NewHostType(name, "test/t", in, out))
+		if name == strings.Fields(name)[0] {
+			if err == nil || err.(*EngineError).Code() != "42710" {
+				t.Fatalf("RegisterType(%s) = %v, want 42710", name, err)
+			}
+		} else if err == nil {
+			// A multi-word alias is not a host type name at all (42602 before the built-in check).
+			t.Fatalf("RegisterType(%q) succeeded", name)
+		}
+		if !builtinTypeName(name) {
+			t.Fatalf("%q is not a built-in name", name)
+		}
+	}
+	// A host type of class varbytes and category S is still not text.
+	if err := b.RegisterType(NewHostType("label", "test/label", in, out).WithCategory('S')); err != nil {
+		t.Fatal(err)
+	}
+	var sawText ValueKind
+	for _, f := range []*HostFunction{
+		NewHostFunction("shout", []string{"text"}, "text", func(args []Value) (Value, error) {
+			sawText = args[0].Kind()
+			return TextValue(strings.ToUpper(args[0].String()) + "!"), nil
+		}),
+		NewHostFunction("text_to_bpchar", []string{"text"}, "bpchar", func(args []Value) (Value, error) {
+			return bpcharValue(args[0].String()), nil
+		}),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A cast between two string types is between two built-in types.
+	for _, pair := range [][2]string{{"text", "bpchar"}, {"varchar", "bpchar"}} {
+		if err := b.RegisterCast(pair[0], pair[1], "text_to_bpchar", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
+			t.Fatalf("RegisterCast(%s, %s) = %v, want 0A000", pair[0], pair[1], err)
+		}
+	}
+	env := b.Build()
+	path := filepath.Join(t.TempDir(), "string_preloaded.jed")
+	createGeoFile(t, path, env,
+		`CREATE TABLE t (id i32 PRIMARY KEY, s text, v varchar(10), c char(5), u text COLLATE "unicode", ta text[], l label)`,
+		`INSERT INTO t VALUES (1, 'ab', 'cd', 'ef', 'b', '{x,y}', 'lab')`,
+		`INSERT INTO t VALUES (2, 'zz', 'zz', 'zz', 'B', '{}', 'z')`)
+	db := openGeoFile(t, path, env)
+	defer db.Close()
+	s := mustSession(db, SessionOptions{})
+	for _, q := range []string{"SELECT shout('ab')", "SELECT shout(s) FROM t WHERE id = 1", "SELECT shout(v) FROM t WHERE id = 1", "SELECT shout('ab'::varchar(1) || 'b')"} {
+		if v := oneVal(t, s, q); v.Kind() != ValText || v.HostTypeName() != "" || v.HostBody() != nil || sawText != ValText ||
+			(v.String() != "AB!" && v.String() != "CD!") {
+			t.Fatalf("%s = %v (%v, %q), want an inline text", q, v, v.Kind(), v.HostTypeName())
+		}
+	}
+	if v := oneVal(t, s, "SELECT c FROM t WHERE id = 1"); v.Kind() != ValBpchar || v.HostTypeName() != "" || v.String() != "ef   " {
+		t.Fatalf("SELECT c = %q (%v, %q), want the padded bpchar", v.String(), v.Kind(), v.HostTypeName())
+	}
+	if v := oneVal(t, s, "SELECT l::text FROM t WHERE id = 1"); v.Kind() != ValText || v.String() != "lab" {
+		t.Fatalf("l::text = %v (%v), want the I/O cast's text", v, v.Kind())
+	}
+	// The unicode column orders by its collation ('b' < 'B'), the C one by bytes.
+	if v := oneVal(t, s, "SELECT string_agg(u, ',' ORDER BY u) FROM t"); v.String() != "b,B" {
+		t.Fatalf("collated order = %q, want b,B", v.String())
+	}
+	// `||` with text holds text by role (7g item 2): the host value reaches it through its output.
+	if v := oneVal(t, s, "SELECT l || s FROM t WHERE id = 1"); v.Kind() != ValText || v.String() != "labab" {
+		t.Fatalf("l || s = %v (%v), want the text labab", v, v.Kind())
+	}
+	// A host varbytes type compared with or stored into a string type is 42804, whatever its category.
+	for _, q := range []string{"SELECT l = s FROM t", "SELECT s = l FROM t", "SELECT l = c FROM t", "SELECT v = l FROM t", "UPDATE t SET s = l", "UPDATE t SET l = s", "UPDATE t SET c = l"} {
+		wantErr(t, s, q, "42804")
+	}
+	wantErr(t, s, `SELECT l COLLATE "unicode" FROM t`, "42804")
+	// The column types after the reopen: each is bound to its own preloaded entry, with its own
+	// typmod and collation (varchar(10) is text, char(5) is bpchar, neither is bytea).
+	tab, _ := db.table("t")
+	want := []dataType{scalarT(scalarText), scalarT(scalarText), scalarT(scalarBpchar), scalarT(scalarText)}
+	for i, w := range want {
+		if ty := tab.Columns[i+1].Type; ty != w || ty.Host.entry != preloadedOfScalar(w.Scalar) || ty.hostPath() || !ty.IsCollatable() {
+			t.Fatalf("column %d type %+v, want %+v", i+1, ty, w)
+		}
+	}
+	cols := tab.Columns
+	if cols[1].VarcharLen != nil || cols[2].VarcharLen == nil || *cols[2].VarcharLen != 10 || cols[3].VarcharLen == nil || *cols[3].VarcharLen != 5 {
+		t.Fatalf("length typmods %v %v %v", cols[1].VarcharLen, cols[2].VarcharLen, cols[3].VarcharLen)
+	}
+	if cols[1].Collation != "" || cols[4].Collation != "unicode" {
+		t.Fatalf("collations %q %q, want \"\" unicode", cols[1].Collation, cols[4].Collation)
+	}
+	if c := cols[5]; c.Type.Array == nil || *c.Type.Array != scalarT(scalarText) || !c.Type.IsCollatable() {
+		t.Fatalf("column ta type %+v, want text[]", c.Type)
+	}
+	if c := cols[6]; !c.Type.hostPath() || c.Type.IsCollatable() || c.Type.IsTextLike() {
+		t.Fatalf("column l type %+v, want the host type label", c.Type)
+	}
+	rows := hostRows(t, s, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal")
+	var types []string
+	for _, r := range rows {
+		types = append(types, r[0].String())
+	}
+	if got := strings.Join(types, " "); got != "i32 text varchar(10) bpchar(5) text text[] label" {
+		t.Fatalf("jed_columns types = %q", got)
+	}
+	// DDL over the names answers as over any built-in type name (here bool).
+	for _, ddl := range []string{"DROP TYPE %s", "ALTER TYPE %s ADD VALUE 'x'", "ALTER TYPE %s RENAME TO z", "CREATE TYPE %s AS ENUM ('a')"} {
+		_, errB := queryOutcome(s, fmt.Sprintf(ddl, "bool"), nil)
+		for _, name := range []string{"text", "varchar", "bpchar", "string"} {
+			_, errI := queryOutcome(s, fmt.Sprintf(ddl, name), nil)
+			cb, ci := "", ""
+			if errB != nil {
+				cb = errB.(*EngineError).Code()
+			}
+			if errI != nil {
+				ci = errI.(*EngineError).Code()
+			}
+			if cb != ci {
+				t.Fatalf("%q: %s answers %q, bool answers %q", ddl, name, ci, cb)
+			}
+		}
+	}
+}
+
 func TestByteaIsAPreloadedType(t *testing.T) {
 	t.Parallel()
 	// bytea is the preloaded type of class varbytes (layout-classes.md §13.7): its name is a

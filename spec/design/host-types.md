@@ -166,7 +166,7 @@ The other classes need the custom equality, order and key of
 
 Every environment starts with jed's **preloaded types**, entered by the engine through this
 section's path before any host registration ([layout-classes.md §13.2](layout-classes.md)). Today
-there are twelve, entered in this order: **`uuid`**, class `bytes(16)`, whose input and output are
+there are fourteen, entered in this order: **`uuid`**, class `bytes(16)`, whose input and output are
 `uuid_in` and `uuid_out` ([types.md §14](types.md)); **`bytea`**, class `varbytes`, whose input
 and output are `byteain` and `byteaout` ([types.md §13](types.md),
 [layout-classes.md §13.7](layout-classes.md)); the integers **`i16`**, **`i32`** and **`i64`**,
@@ -177,23 +177,30 @@ the temporal types **`date`**, class `int32`, and **`time`**, **`timestamp`** an
 canonical rendering ([date.md](date.md) §2–§3, [time.md](time.md) §2–§3,
 [timestamp.md](timestamp.md) §3–§4; 7c of layout-classes.md §13.7); **`boolean`**, class
 `bool`, whose input and output are `boolin` (the literal forms, [grammar.md §36](grammar.md)) and
-`boolout` (`t`, `f`; 7d of layout-classes.md §13.7); and the floats **`f32`**, class `float32`,
+`boolout` (`t`, `f`; 7d of layout-classes.md §13.7); the floats **`f32`**, class `float32`,
 and **`f64`**, class `float64`, whose input and output are `float4in`/`float8in` (the literal
 spellings, [float.md](float.md) §4) and `float4out`/`float8out` (the shortest round trip,
-[float.md](float.md) §9; 7f of layout-classes.md §13.7). A preloaded type is a jed
+[float.md](float.md) §9; 7f of layout-classes.md §13.7); and the string types **`text`** and
+**`bpchar`**, both class `varbytes`, whose input and output are `textin`/`bpcharin` (valid UTF-8
+without NUL, else `22021`, [types.md §11](types.md); `bpchar`'s padding is its length typmod's,
+[bpchar.md](bpchar.md) §3) and `textout`/`bpcharout` (the text itself; 7g of layout-classes.md
+§13.7). `varchar(n)` is `text` with a length typmod ([types.md §15](types.md)), not a type of its
+own. A preloaded type is a jed
 type, not host code: it is held to the corpus, pure and metered, and it differs from a
 host-registered type in exactly these ways:
 
 - **Its name is a built-in name**, its aliases included (`int`, `integer`, `bigint`, `smallint`,
   `int2`, `int4`, `int8`, `time without time zone`, `timestamp without time zone`, `timestamp with
-  time zone`, `bool`, `real`, `float4`, `double precision`, `float`, `float8`). Registering a host
+  time zone`, `bool`, `real`, `float4`, `double precision`, `float`, `float8`, `varchar`,
+  `character varying`, `string`, `char`, `character`). Registering a host
   type of that name is `42710`, a host cast between it and another built-in type is `0A000`, and
   `CREATE TYPE`, `DROP TYPE` and `ALTER TYPE` of it answer as for any built-in type (§2's host-type
   answers do not apply).
 - **It is persisted by its stable type code** (`uuid` = `8`, `bytea` = `7`, `i16` = `1`, `i32` =
   `2`, `i64` = `3`, `date` = `16`, `time` = `24`, `timestamp` = `9`, `timestamptz` = `10`,
-  `boolean` = `5`, `f32` = `13`, `f64` = `12`), with its
-  typmod slot where it has one (`time(p)`, `timestamp(p)`, `timestamptz(p)`, [format.md](../fileformat/format.md)) and no code-25
+  `boolean` = `5`, `f32` = `13`, `f64` = `12`, `text` = `4`, `bpchar` = `23`), with its typmod
+  slot where it has one (`time(p)`, `timestamp(p)`, `timestamptz(p)`, `varchar(n)`, `char(n)`,
+  [format.md](../fileformat/format.md)) and its collation where it carries one, and no code-25
   descriptor (§8); the code implies the class and width, so no file changes.
 - **It is always available**: it is admitted on an attached database's table, and §9 never applies.
 - **Its functions, operators and casts are catalog rows**, engine intrinsics bound to the type: the
@@ -208,23 +215,35 @@ host-registered type in exactly these ways:
   place that needs a boolean holds by role; and the floats keep their correctly-rounded arithmetic,
   strict casts, promotion tower with the integers and `decimal`, scan-order `SUM`/`AVG` fold,
   function sets and renderings ([float.md](float.md)), and their classes give what they gave:
-  PostgreSQL's total order, `-0 = +0`, one NaN and the canonicalized key.
+  PostgreSQL's total order, `-0 = +0`, one NaN and the canonicalized key; and `text` and `bpchar`
+  keep their collation (a comparison orders by the column's or expression's collation,
+  [types.md §11](types.md), [collation.md](collation.md), the class's byte order only under `C`),
+  `bpchar`'s trailing-space-stripping key and its padding and cutting length typmod
+  ([bpchar.md](bpchar.md) §3–§4), the `varchar(n)` length check, `LIKE`, `ILIKE`, `SIMILAR TO`, the
+  regular expressions, every string function and operator, the string-literal resolution rules
+  ([functions.md §9.1](functions.md)) and every catalog row over them, and `text` is the type every
+  untyped string literal, I/O cast (§5.1), `||`, `concat`, `format`, `to_char` and text rendering
+  holds by role.
 - **The host API keeps its native forms** (Go `ValUUID`, `UUIDValue` and `uuid.UUID`, `ValBytea`,
   `ByteaValue` and `[]byte`, `ValInt` and `IntValue`, `ValDate`, `ValTime`, `ValTimestamp`,
-  `ValTimestamptz` and their constructors, `ValBool` and `BoolValue`, and `ValFloat32`,
-  `ValFloat64`, `Float32Value` and `Float64Value`; Rust's and TypeScript's `uuid`, `bytea`,
-  integer, temporal, boolean and float value forms): the API layer maps them to and from the type,
-  and a preloaded value is never reported as a host value (`HostTypeName` is empty for it). An
-  integer's, a temporal type's, a boolean's or a float's value is never a host value inside the
-  engine either: it keeps its inline form, and only the type-level machinery (the catalog binding,
-  the registry's names) is the host path. Such a type's identity is its own, never its class's:
-  `date` is not `i32`, `time`, `timestamp`, `timestamptz` and `i64` are four types of class
-  `int64`, and `f32` is not `f64`.
+  `ValTimestamptz` and their constructors, `ValBool` and `BoolValue`, `ValFloat32`,
+  `ValFloat64`, `Float32Value` and `Float64Value`, and `ValText`, `ValBpchar`, `TextValue` and
+  `string`; Rust's and TypeScript's `uuid`, `bytea`, integer, temporal, boolean, float and string
+  value forms): the API layer maps them to and from the type, and a preloaded value is never
+  reported as a host value (`HostTypeName` is empty for it). An integer's, a temporal type's, a
+  boolean's, a float's or a string type's value is never a host value inside the engine either: it
+  keeps its inline form, and only the type-level machinery (the catalog binding, the registry's
+  names) is the host path. Such a type's identity is its own, never its class's: `date` is not
+  `i32`, `time`, `timestamp`, `timestamptz` and `i64` are four types of class `int64`, `f32` is not
+  `f64`, and `text`, `bpchar` and `bytea` (and `json`, not yet preloaded) are distinct types of
+  class `varbytes`.
 - **It is not a host type of its class.** A host type of the same class compared with it, stored
   into its column or referencing it is `42804` unless a registered cast reconciles them (§3, §5.2);
   a host integer-class type takes no part in the integers' promotion or literal rules. The float
   classes are not yet open to host types (§2.1), so a host type compared with or stored into a
-  float is `42804`.
+  float is `42804`. A host `varbytes` type is not `text` (nor `bpchar` or `bytea`): it is not
+  collatable, compared with or stored into a `text` column it is `42804`, and it reaches `text` only
+  through a cast (its explicit I/O cast, §5.1, or a registered one), whatever its category.
 
 ### 2.3 Equality, order and key
 

@@ -636,7 +636,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     - [x] 7f floats (`f32`, `f64`; §13.7; type-level only, no observable change; all three cores).
       The class-from-code tables now answer every class in all cores (a float entry read as `bool`
       or `varbytes` before).
-    - [ ] `text`/`varchar`/`bpchar`; `decimal` (with the class chosen by typmod, §14 item 11)
+    - [ ] 7g `text` (with `varchar`) and `bpchar` (§13.7).
+    - [ ] `decimal` (with the class chosen by typmod, §14 item 11)
       and `interval`; `json` and `jsonb`.
   - [ ] Step 8 — names are type identity: a per-file type directory replaces the stable scalar
     type codes and the per-use code-25 descriptor (§14 item 13; a format bump), and host types are
