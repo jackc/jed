@@ -619,7 +619,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       before a `bytea` arm reads the literal as `uuid` first (`22P02`; PG `42846`), as for enums;
       a standalone `ARRAY['\x01'::bytea, '\xff']` (and the `uuid` form) is `42804` where PG
       adapts the literal.
-    - [ ] 7b the integers (`i16`, `i32`, `i64`; §13.7).
+    - [x] 7b the integers (`i16`, `i32`, `i64`; §13.7; no format change, no observable change; all
+      three cores). The entries are type-level only; values, the resolved type and every intrinsic
+      stay. Follow-on: Go `decimal_group_by`/`decimal_order_by_limit` +3–4% pinned, no 7b code in
+      the profile.
     - [ ] 7c the temporal types (`date`, `time`, `timestamp`, `timestamptz`); `bool` (then its bit region, §14 item 9, a format bump);
       floats; `text`/`varchar`/`bpchar`; `decimal` (with the class chosen by typmod, §14 item 11)
       and `interval`; `json` and `jsonb`.

@@ -2533,6 +2533,18 @@ comparator called a non-inlined host compare; the comparator now compares a prel
 `setop_pushdown_pk`, `point_lookup_pk`) were within ±2%, and `uuid_pk_lookup` is a sub-microsecond
 lane whose spread is larger than its gap.
 
+### The integers as preloaded types (layout-classes.md §13.7, 7b)
+
+7b adds no lanes: integers are on nearly every lane, so the whole reduced suite is the gate. The 58
+lanes ran twice, alternating base (`0a79da2da`) and after (`cc620f4e3`), over the v70 datasets;
+every checksum agrees. Geomean of the per-lane minimum: Go −2.73%, Rust +0.08%, TS +0.08%. Go's
+unpinned lanes swung ±40% both ways this round. The Go and TS lanes over 10% were re-run three times
+alternating, pinned to one core: all within ±1% (TS `text_distinct` −4.8%, wide spread) except Go
+`decimal_group_by` +3.0% and `decimal_order_by_limit` +3.7%, both tight. A `perf` profile of
+`decimal_group_by` before and after shows the same functions at the same shares (allocation and GC
+lead, then the decimal kernels) and no 7b code, so the gap is attributed to code layout and GC
+timing; it is recorded as a small incidental cost (the 2026-12-06 bar), not fixed.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
