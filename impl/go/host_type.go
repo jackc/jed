@@ -300,7 +300,19 @@ type hostTypeEntry struct {
 	// §13.7 7g): its values stay inline (ValText, ValBpchar), never bodies, so they have no API type.
 	stringInput  func(text string) (string, error)
 	stringOutput func(v string) string
-	gist         *hostGistEntry
+	// decimalInput, decimalOutput, intervalInput and intervalOutput are the preloaded decimal's and
+	// interval's input and output (layout-classes.md §13.7 7h): their values stay inline
+	// (ValDecimal, ValInterval), and no host type claims either class, so they have no API type.
+	decimalInput   func(text string) (Decimal, error)
+	decimalOutput  func(v Decimal) string
+	intervalInput  func(text string) (Interval, error)
+	intervalOutput func(v Interval) string
+	// widthOfTypmod is the type's rule from a declared typmod to the stored width of a table
+	// column's slot (layout-classes.md §14 item 11; §13.7 7h item 2): 0 keeps the class's
+	// variable-width codec. Read once per column when its stored type is built (storeColType), never
+	// per value. Only the preloaded decimal has one; nil for every other type.
+	widthOfTypmod func(tm typmod) uint8
+	gist          *hostGistEntry
 	// unavailable is the reason the type cannot be used ("" for a registered type).
 	unavailable string
 	// nameOnly marks the shared entry of a value built by name alone (HostValue), not yet bound.
@@ -496,9 +508,75 @@ func newPreloadedStringType(st scalarType, typeCode byte, family string) *hostTy
 	return e
 }
 
+// decimalHostType and intervalHostType are the preloaded decimal and interval (layout-classes.md
+// §13.7 7h): classes decimal and interval from their scalars.toml rows (decimal category N, not
+// preferred; interval category T, preferred). decimal's input is numeric_in (parseDecimalLiteral
+// with the value caps of an unconstrained numeric: decimal.md §6's spellings and 22P02 texts) and
+// its output numeric_out (the value at its display scale); interval's are interval_in
+// (parseInterval: interval.md §3's PostgreSQL subset with its 22007 and 22008 texts) and
+// interval_out (renderInterval, IntervalStyle postgres). The type-level input takes no typmod: a
+// numeric(p,s) or an interval qualifier or precision stays the typmod's, intrinsic (7h item 3).
+// decimal's entry carries its typmod-to-width rule (7h item 2). Interned fifteenth and sixteenth.
+// Their values stay inline (ValDecimal, ValInterval), so the entries are type-level only: no engine
+// path calls this input or output, and the arithmetic, casts, promotion, aggregates, functions and
+// renderings stay intrinsic.
+var (
+	decimalHostType  = newPreloadedDecimalType()
+	intervalHostType = newPreloadedIntervalType()
+)
+
+// newPreloadedDecimalType builds and interns the preloaded decimal (layout-classes.md §13.7 7h).
+func newPreloadedDecimalType() *hostTypeEntry {
+	e := preloadedEntry(scalarDecimal, 6, "decimal")
+	e.decimalInput = func(text string) (Decimal, error) {
+		d, err := parseDecimalLiteral(text)
+		if err != nil {
+			return Decimal{}, err
+		}
+		return d.checkCap()
+	}
+	e.decimalOutput = Decimal.String
+	e.widthOfTypmod = decimalWidthOfTypmod
+	e.inline = true
+	e.internID()
+	return e
+}
+
+// decimalWidthOfTypmod is decimal's rule from typmod to stored width (layout-classes.md §13.7 7h
+// item 2; decimal.md §6a): a numeric(p,s) table column takes a 2-byte slot for p <= 4, 4 for
+// p <= 9, 8 for p <= 18 and 16 for p <= 38 (format.md "Fixed-width column slot"; v61 for 16); a
+// wider precision or an unconstrained numeric keeps the variable-width codec (0). The class is
+// decimal at every width (§14 item 10).
+func decimalWidthOfTypmod(tm typmod) uint8 {
+	if tm.Decimal == nil {
+		return 0
+	}
+	switch p := tm.Decimal.Precision; {
+	case p >= 1 && p <= 4:
+		return 2
+	case p >= 5 && p <= 9:
+		return 4
+	case p >= 10 && p <= 18:
+		return 8
+	case p >= 19 && p <= 38:
+		return 16
+	}
+	return 0
+}
+
+// newPreloadedIntervalType builds and interns the preloaded interval (layout-classes.md §13.7 7h).
+func newPreloadedIntervalType() *hostTypeEntry {
+	e := preloadedEntry(scalarInterval, 11, "interval")
+	e.intervalInput = parseInterval
+	e.intervalOutput = renderInterval
+	e.inline = true
+	e.internID()
+	return e
+}
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar st names (uuidHostType for
 // scalarUuid, byteaHostType for scalarBytea, the integers', the temporal types', boolean's, the
-// floats' and the string types' for theirs), or nil.
+// floats', the string types', decimal's and interval's for theirs), or nil.
 func preloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
 	case scalarBool:
@@ -529,14 +607,18 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 		return textHostType
 	case scalarBpchar:
 		return bpcharHostType
+	case scalarDecimal:
+		return decimalHostType
+	case scalarInterval:
+		return intervalHostType
 	}
 	return nil
 }
 
 // bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
 // (uuid, bytea), or nil: the scalar its family names runs on the host path. An inline preloaded
-// type (an integer, a temporal type, boolean, a float, a string type) keeps its scalar on every
-// value path; text and bpchar share bytea's class but are never bodies (7g item 5).
+// type (an integer, a temporal type, boolean, a float, a string type, decimal, interval) keeps its
+// scalar on every value path; text and bpchar share bytea's class but are never bodies (7g item 5).
 func bodyPreloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
 	case scalarUuid:
@@ -548,8 +630,9 @@ func bodyPreloadedOfScalar(st scalarType) *hostTypeEntry {
 }
 
 // preloadedNamed is the body-held preloaded type named name (the canonical name; neither has an
-// alias), or nil. The integers, the temporal types, boolean, the floats and the string types are
-// named through scalarTypeFromName (their aliases included) and answer as the built-in scalar there.
+// alias), or nil. The integers, the temporal types, boolean, the floats, the string types, decimal
+// and interval are named through scalarTypeFromName (their aliases included) and answer as the
+// built-in scalar there.
 func preloadedNamed(name string) *hostTypeEntry {
 	switch name {
 	case "uuid":
@@ -579,10 +662,10 @@ var uuidHostRef = &hostTypeRef{Name: "uuid", ClassCode: uuidHostType.classCode, 
 var uuidRT = resolvedType{kind: rtHost, host: uuidHostType}
 
 // The preloaded types' interned ids, in their order of entry (host-types.md §2.2); a
-// host-registered (or placeholder) type's id is above bpcharHostID. A ValHost value carries an id up
-// to lastBodyPreloadedID only for a preloaded type held as a body (uuid, bytea): an integer's, a
-// temporal type's, a boolean's, a float's or a string type's value is inline, so no value carries
-// i16HostID…bpcharHostID.
+// host-registered (or placeholder) type's id is above intervalHostID. A ValHost value carries an id
+// up to lastBodyPreloadedID only for a preloaded type held as a body (uuid, bytea): an integer's, a
+// temporal type's, a boolean's, a float's, a string type's, a decimal's or an interval's value is
+// inline, so no value carries i16HostID…intervalHostID.
 const (
 	byteaHostID         = 2
 	lastBodyPreloadedID = byteaHostID
@@ -598,6 +681,8 @@ const (
 	f64HostID           = 12
 	textHostID          = 13
 	bpcharHostID        = 14
+	decimalHostID       = 15
+	intervalHostID      = 16
 )
 
 // byteaHostRef is the one persisted reference of a bytea column, field or element type.
@@ -669,6 +754,8 @@ func init() {
 		{f64HostType, f64HostID},
 		{textHostType, textHostID},
 		{bpcharHostType, bpcharHostID},
+		{decimalHostType, decimalHostID},
+		{intervalHostType, intervalHostID},
 	} {
 		if p.e.internID() != p.id {
 			panic("BUG: the preloaded type " + p.e.name + " is not interned in its place")
@@ -676,12 +763,12 @@ func init() {
 	}
 }
 
-// The inline preloaded types' persisted references: an integer, temporal, boolean, float or string
-// column, field or element type is bound to its entry, its scalar carried beside it
+// The inline preloaded types' persisted references: an integer, temporal, boolean, float, string,
+// decimal or interval column, field or element type is bound to its entry, its scalar carried beside it
 // (dataType.Scalar), so every scalar accessor reads the entry's own type, never its class's carrier
 // (date is never i32; time, timestamp and timestamptz are never i64; f32 is never f64; text is never
-// bpchar, nor either bytea). A varchar(n) or char(n) keeps its length in the column's typmod, as
-// before: the reference is the type's alone.
+// bpchar, nor either bytea). A varchar(n) or char(n), a numeric(p,s) and an interval qualifier or
+// precision keep their typmods in the column's, as before: the reference is the type's alone.
 var (
 	i16HostRef         = &hostTypeRef{Name: "i16", ClassCode: i16HostType.classCode, entry: i16HostType}
 	i32HostRef         = &hostTypeRef{Name: "i32", ClassCode: i32HostType.classCode, entry: i32HostType}
@@ -695,6 +782,8 @@ var (
 	f64HostRef         = &hostTypeRef{Name: "f64", ClassCode: f64HostType.classCode, entry: f64HostType}
 	textHostRef        = &hostTypeRef{Name: "text", ClassCode: textHostType.classCode, entry: textHostType}
 	bpcharHostRef      = &hostTypeRef{Name: "bpchar", ClassCode: bpcharHostType.classCode, entry: bpcharHostType}
+	decimalHostRef     = &hostTypeRef{Name: "decimal", ClassCode: decimalHostType.classCode, entry: decimalHostType}
+	intervalHostRef    = &hostTypeRef{Name: "interval", ClassCode: intervalHostType.classCode, entry: intervalHostType}
 )
 
 // clone copies an entry's registration (not its interned id).
@@ -704,7 +793,9 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
 		boolInput: e.boolInput, boolOutput: e.boolOutput, floatInput: e.floatInput, floatOutput: e.floatOutput,
 		stringInput: e.stringInput, stringOutput: e.stringOutput,
-		gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, typeCode: e.typeCode, family: e.family, scalar: e.scalar, inline: e.inline,
+		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
+		widthOfTypmod: e.widthOfTypmod, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, typeCode: e.typeCode,
+		family: e.family, scalar: e.scalar, inline: e.inline,
 		outputString: e.outputString, category: e.category, preferred: e.preferred,
 		typmodIn: e.typmodIn, typmodOut: e.typmodOut, typmodApply: e.typmodApply, intTypmodApply: e.intTypmodApply,
 	}
@@ -755,8 +846,8 @@ type hostSigType struct {
 
 // scalarSig is a built-in scalar's signature type; the scalar a body-held preloaded type's family
 // names (scalarUuid, scalarBytea) is that type. An inline preloaded type's signature (an integer's,
-// a temporal type's, boolean's, a float's, a string type's) is its scalar, which names its preloaded
-// entry (preloadedOfScalar): its values reach a host function inline.
+// a temporal type's, boolean's, a float's, a string type's, decimal's, interval's) is its scalar,
+// which names its preloaded entry (preloadedOfScalar): its values reach a host function inline.
 func scalarSig(s scalarType) hostSigType {
 	if e := bodyPreloadedOfScalar(s); e != nil {
 		return hostSig(e)
@@ -903,8 +994,8 @@ func hostT(e *hostTypeEntry) dataType {
 // (host-types.md §8), with the entry the codec wraps decoded values in.
 func hostColType(e *hostTypeEntry) colType {
 	if e.inline {
-		// An inline preloaded type (an integer, a temporal type, boolean, a float, a string type)
-		// stores as its own scalar (layout-classes.md §13.7).
+		// An inline preloaded type (an integer, a temporal type, boolean, a float, a string type,
+		// decimal, interval) stores as its own scalar (layout-classes.md §13.7).
 		return colType{Scalar: e.scalar}
 	}
 	return colType{Scalar: e.carrier(), Host: e, Name: e.name}
@@ -912,7 +1003,7 @@ func hostColType(e *hostTypeEntry) colType {
 
 // IsHost reports whether this is a type on the host path (hostPath): a host-registered type, uuid or
 // bytea, not an inline preloaded type (an integer, a temporal type, boolean, a float, a string
-// type).
+// type, decimal, interval).
 func (t dataType) IsHost() bool { return t.hostPath() }
 
 // hostEntry returns the bound entry of a type on the host path (nil for any other type, an inline
@@ -1398,6 +1489,23 @@ func parseHost(e *hostTypeEntry, text string) (Value, error) {
 			return bpcharValue(s), nil
 		}
 		return TextValue(s), nil
+	}
+	if e.decimalInput != nil {
+		// The preloaded decimal's value is its own scalar's, never a host value (layout-classes.md
+		// §13.7 7h); no host type claims the class.
+		d, err := e.decimalInput(text)
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		return DecimalValue(d), nil
+	}
+	if e.intervalInput != nil {
+		// Likewise the preloaded interval's (7h).
+		iv, err := e.intervalInput(text)
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		return IntervalValue(iv), nil
 	}
 	body, err := e.input(text)
 	if err != nil {

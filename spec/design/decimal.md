@@ -284,7 +284,10 @@ fixed-width region — 2 bytes for `p ≤ 4`, 4 for `p ≤ 9`, 8 for `p ≤ 18`,
 back is `u × 10^−s` at display scale `max(s, 0)` (§2): for `s ≥ 0` the coefficient `u` at scale `s`;
 for a negative scale the integer `u · 10^|s|` at scale 0. The slot rule holds for any scale, so a
 negative scale or one above the precision (§2, v61) takes the slot its precision names. The byte
-contract is [../fileformat/format.md](../fileformat/format.md) *Fixed-width column slot*.
+contract is [../fileformat/format.md](../fileformat/format.md) *Fixed-width column slot*. This slot
+rule is the preloaded `decimal` entry's rule from typmod to stored width, which the cores read
+where they choose a column's slot ([layout-classes.md](layout-classes.md) §13.7 7h item 2, §14
+item 11).
 
 - *Lossless:* a constrained column coerces every stored value to `(p,s)` before it is written (§2),
   so the unscaled integer and the declared scale are the whole value. `|u| < 10^p ≤ 10^38 < 2^127`

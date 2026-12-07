@@ -808,31 +808,16 @@ func (t colType) valueType() colType {
 	return t
 }
 
-// fixedDecimalWidth is the slot width of a numeric(p,s) column's fixed-width stored form, or 0 when
-// the column keeps the variable-width codec (p >= 39): 2 bytes for p <= 4, 4 for p <= 9, 8 for
-// p <= 18, 16 for p <= 38 (spec/fileformat/format.md "Fixed-width column slot"; v61 for 16).
-func fixedDecimalWidth(precision uint16) uint8 {
-	switch {
-	case precision >= 1 && precision <= 4:
-		return 2
-	case precision >= 5 && precision <= 9:
-		return 4
-	case precision >= 10 && precision <= 18:
-		return 8
-	case precision >= 19 && precision <= 38:
-		return 16
-	}
-	return 0
-}
-
 // storeColType is the resolved STORED type of a table column: resolveColType of its declared type,
-// except that a numeric(p,s) column with p <= 38 carries its fixed-width slot (DecSlot/DecScale).
-// This is the type a table's store and leaf codec hold; a type resolved for a cast, an element, or a
-// field goes through resolveColType, which never yields the fixed form.
+// except that a numeric(p,s) column whose typmod gives it a stored width carries its fixed-width
+// slot (DecSlot/DecScale). The width is the decimal entry's rule from typmod to width
+// (hostTypeEntry.widthOfTypmod, layout-classes.md §13.7 7h item 2), read here once per column, never
+// per value. This is the type a table's store and leaf codec hold; a type resolved for a cast, an
+// element, or a field goes through resolveColType, which never yields the fixed form.
 func storeColType(c *catColumn, types map[string]*compositeType, enums map[string]*enumType) colType {
 	ct := resolveColType(c.Type, types, enums)
 	if c.Decimal != nil && c.Type.IsDecimal() {
-		if w := fixedDecimalWidth(c.Decimal.Precision); w != 0 {
+		if w := c.Type.Host.entry.widthOfTypmod(columnTypmod(c)); w != 0 {
 			ct.DecSlot, ct.DecScale = w, c.Decimal.Scale
 		}
 	}

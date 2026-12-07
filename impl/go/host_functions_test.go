@@ -2539,6 +2539,264 @@ func TestStringTypesArePreloadedTypes(t *testing.T) {
 	}
 }
 
+func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
+	t.Parallel()
+	// decimal and interval are the preloaded types of classes decimal and interval (layout-classes.md
+	// §13.7 7h): their names (aliases included) are built-in names, their values stay inline and are
+	// never host values, a host function over one resolves and receives the inline value, each
+	// type's identity is its own (decimal is never interval nor an integer), and decimal's entry
+	// carries its rule from typmod to stored width (7h item 2).
+	for _, p := range []struct {
+		e         *hostTypeEntry
+		st        scalarType
+		code      byte
+		class     layoutClass
+		ref       *hostTypeRef
+		id        int64
+		category  byte
+		preferred bool
+		aliases   []string
+		kind      ValueKind
+	}{
+		{decimalHostType, scalarDecimal, 6, layoutDecimal, decimalHostRef, decimalHostID, 'N', false, []string{"numeric", "dec"}, ValDecimal},
+		{intervalHostType, scalarInterval, 11, layoutInterval, intervalHostRef, intervalHostID, 'T', true, nil, ValInterval},
+	} {
+		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.typeCode != p.code || p.e.class() != p.class ||
+			p.e.typeCode != typeCodeForScalar(p.st) || preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
+			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() || preloadedNamed(p.e.name) != nil {
+			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
+		}
+		// Neither class is open to host types (7h item 5).
+		if layoutClasses[p.class].host || hostClassCodeOK[p.e.classCode] {
+			t.Fatalf("%s: class %v is open to host types", p.e.name, p.class)
+		}
+		for _, alias := range p.aliases {
+			if st, ok := scalarTypeFromName(alias); !ok || st != p.st {
+				t.Fatalf("%s: alias %q names %v", p.e.name, alias, st)
+			}
+		}
+		if c, pref := p.e.categoryPair(); c != p.category || pref != p.preferred {
+			t.Fatalf("%s: category %c %v, want %c %v", p.e.name, c, pref, p.category, p.preferred)
+		}
+		// The catalog binding names the entry; the scalar accessors read the entry's own scalar.
+		dt := scalarT(p.st)
+		if dt.Host != p.ref || dt.hostPath() || dt.IsHost() || !dt.isScalar() || dt.IsInteger() || dt.IsFloat() ||
+			dt.IsDecimal() != (p.st == scalarDecimal) || dt.IsInterval() != (p.st == scalarInterval) ||
+			dt.ScalarTy() != p.st || dt.CanonicalName() != p.st.CanonicalName() || dt.hostEntry() != nil {
+			t.Fatalf("%s: dataType %+v", p.e.name, dt)
+		}
+		if s, ok := dt.AsScalar(); !ok || s != p.st {
+			t.Fatalf("%s: AsScalar = %v, %v", p.e.name, s, ok)
+		}
+		if s, ok := dt.keyScalar(); !ok || s != p.st {
+			t.Fatalf("%s: keyScalar = %v, %v", p.e.name, s, ok)
+		}
+		if ct := hostColType(p.e); hostT(p.e) != dt || ct.Host != nil || ct.Scalar != p.st || !reflect.DeepEqual(ct, scalarColType(p.st)) {
+			t.Fatalf("%s: hostT / hostColType are not the scalar's", p.e.name)
+		}
+		if sig := scalarSig(p.st); sig.host != nil || sig.scalar != p.st || hostSig(p.e) != sig {
+			t.Fatalf("%s: signature %+v", p.e.name, sig)
+		}
+		if at := arrayT(dt); *at.Array != dt || dataTypeHasHost(at) {
+			t.Fatalf("%s: array type %+v", p.e.name, at)
+		}
+	}
+	// decimal's input is numeric_in (decimal.md §6, 22P02 and the value caps' 22003), its output the
+	// value at its display scale; the value is the inline decimal.
+	for text, want := range map[string]string{" 1.50 ": "1.50", "-0.000": "0.000", "1_000.5": "1000.5", "1.5e3": "1500", "0x10": "16", ".5": "0.5"} {
+		v, err := parseHost(decimalHostType, text)
+		if err != nil || v.kind != ValDecimal || v.String() != want || decimalHostType.decimalOutput(*v.decimal()) != want ||
+			v.HostTypeName() != "" || v.isPreloadedBody() {
+			t.Fatalf("decimal input %q: %v, %v", text, v, err)
+		}
+	}
+	if _, err := parseHost(decimalHostType, "x"); err == nil || err.(*EngineError).Code() != "22P02" ||
+		err.(*EngineError).Message != `invalid input syntax for type numeric: "x"` {
+		t.Fatalf("decimal input x: %v, want 22P02", err)
+	}
+	for _, text := range []string{"NaN", "Infinity"} {
+		if _, err := parseHost(decimalHostType, text); err == nil || err.(*EngineError).Code() != "22P02" {
+			t.Fatalf("decimal input %s: %v, want 22P02", text, err)
+		}
+	}
+	if _, err := parseHost(decimalHostType, "1e131072"); err == nil || err.(*EngineError).Code() != "22003" {
+		t.Fatalf("decimal input 1e131072: %v, want 22003", err)
+	}
+	// interval's input is interval_in (interval.md §3, 22007 and 22008), its output IntervalStyle
+	// postgres; the value is the inline interval. The type-level input takes no qualifier.
+	for text, want := range map[string]string{"1 day 2 hours": "1 day 02:00:00", "P1Y2M": "1 year 2 mons", " 90 ": "00:01:30", "@ 3 days ago": "-3 days", "0": "00:00:00"} {
+		v, err := parseHost(intervalHostType, text)
+		if err != nil || v.kind != ValInterval || v.String() != want || intervalHostType.intervalOutput(v.interval()) != want ||
+			v.HostTypeName() != "" || v.isPreloadedBody() {
+			t.Fatalf("interval input %q: %v, %v", text, v, err)
+		}
+	}
+	if _, err := parseHost(intervalHostType, "x"); err == nil || err.(*EngineError).Code() != "22007" ||
+		err.(*EngineError).Message != `invalid input syntax for type interval: "x"` {
+		t.Fatalf("interval input x: %v, want 22007", err)
+	}
+	if _, err := parseHost(intervalHostType, "2000000000 days 2000000000 days"); err == nil || err.(*EngineError).Code() != "22008" {
+		t.Fatalf("interval input out of range: %v, want 22008", err)
+	}
+	// decimal's typmod-to-width rule: 2/4/8/16 bytes by precision, else the variable-width codec.
+	for _, c := range []struct {
+		p    uint16
+		want uint8
+	}{{1, 2}, {4, 2}, {5, 4}, {9, 4}, {10, 8}, {18, 8}, {19, 16}, {38, 16}, {39, 0}, {1000, 0}} {
+		if got := decimalHostType.widthOfTypmod(typmod{Decimal: &decimalTypmod{Precision: c.p, Scale: 2}}); got != c.want {
+			t.Fatalf("decimal width at p = %d: %d, want %d", c.p, got, c.want)
+		}
+	}
+	if got := decimalHostType.widthOfTypmod(typmod{}); got != 0 {
+		t.Fatalf("unconstrained decimal width %d, want 0", got)
+	}
+	for _, e := range []*hostTypeEntry{intervalHostType, textHostType, i64HostType, uuidHostType} {
+		if e.widthOfTypmod != nil {
+			t.Fatalf("%s carries a width rule", e.name)
+		}
+	}
+	// decimal is never interval, nor either an integer or a float.
+	if scalarT(scalarDecimal) == scalarT(scalarInterval) || scalarSig(scalarDecimal) == scalarSig(scalarInterval) ||
+		decimalHostType == intervalHostType || decimalHostType.class() == i64HostType.class() ||
+		intervalHostType.class() == i64HostType.class() || lastBodyPreloadedID >= decimalHostID {
+		t.Fatal("decimal and interval share an identity")
+	}
+	for _, other := range []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarFloat64} {
+		if scalarT(scalarDecimal) == scalarT(other) || scalarSig(scalarDecimal) == scalarSig(other) {
+			t.Fatalf("decimal shares an identity with %s", other.CanonicalName())
+		}
+	}
+	in := func(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
+	out := func(v int64) string { return strconv.FormatInt(v, 10) }
+	b := NewEnvironmentBuilder()
+	for _, name := range []string{"decimal", "numeric", "dec", "interval"} {
+		if err := b.RegisterType(NewHostIntType(name, "test/t", HostInt64, in, out)); err == nil || err.(*EngineError).Code() != "42710" {
+			t.Fatalf("RegisterType(%s) = %v, want 42710", name, err)
+		}
+		if _, ok := scalarTypeFromName(name); !ok || !builtinTypeName(name) {
+			t.Fatalf("%q is not a built-in name", name)
+		}
+	}
+	if err := b.RegisterType(NewHostIntType("n64", "test/n64", HostInt64, in, out)); err != nil {
+		t.Fatal(err)
+	}
+	var sawDec, sawIv ValueKind
+	for _, f := range []*HostFunction{
+		NewHostFunction("dec_twice", []string{"numeric"}, "decimal", func(args []Value) (Value, error) {
+			sawDec = args[0].Kind()
+			d, err := args[0].decimal().add(*args[0].decimal())
+			return DecimalValue(d), err
+		}),
+		NewHostFunction("iv_days", []string{"interval"}, "i64", func(args []Value) (Value, error) {
+			sawIv = args[0].Kind()
+			return IntValue(int64(args[0].interval().Days)), nil
+		}),
+		NewHostFunction("dec_to_iv", []string{"decimal"}, "interval", func(args []Value) (Value, error) {
+			return IntervalValue(Interval{}), nil
+		}),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A cast between decimal and interval is between two built-in types.
+	for _, pair := range [][2]string{{"decimal", "interval"}, {"numeric", "interval"}} {
+		if err := b.RegisterCast(pair[0], pair[1], "dec_to_iv", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
+			t.Fatalf("RegisterCast(%s, %s) = %v, want 0A000", pair[0], pair[1], err)
+		}
+	}
+	env := b.Build()
+	path := filepath.Join(t.TempDir(), "decimal_interval_preloaded.jed")
+	createGeoFile(t, path, env,
+		"CREATE TABLE t (id i32 PRIMARY KEY, a numeric(4,1), b numeric(12,2), c numeric(24,4), d numeric(50,2), e numeric, "+
+			"y interval year, s interval(3), da numeric(5,2)[], n n64)",
+		"INSERT INTO t VALUES (1, 1.25, 2.5, 3.5, 4.5, 21, '3 years 2 months', '4 days 1.23456 seconds', '{1.005,2}', '7')")
+	db := openGeoFile(t, path, env)
+	defer db.Close()
+	s := mustSession(db, SessionOptions{})
+	for _, q := range []string{"SELECT dec_twice(21)", "SELECT dec_twice(e) FROM t", "SELECT dec_twice(21::numeric(4,1)) / 1.0"} {
+		if v := oneVal(t, s, q); v.Kind() != ValDecimal || v.HostTypeName() != "" || v.HostBody() != nil || sawDec != ValDecimal ||
+			!strings.HasPrefix(v.String(), "42") {
+			t.Fatalf("%s = %v (%v, %q), want the decimal 42", q, v, v.Kind(), v.HostTypeName())
+		}
+	}
+	for _, q := range []string{"SELECT iv_days(s) FROM t", "SELECT iv_days('4 days')"} {
+		if v := oneVal(t, s, q); v.String() != "4" || sawIv != ValInterval {
+			t.Fatalf("%s = %v, want 4", q, v)
+		}
+	}
+	// The typmods stay intrinsic: numeric(4,1) rounded on store, interval year cut, interval(3) rounded.
+	for q, want := range map[string]string{
+		"SELECT a FROM t": "1.3", "SELECT y FROM t": "3 years", "SELECT s FROM t": "4 days 00:00:01.235",
+		"SELECT da FROM t": "{1.01,2.00}", "SELECT c FROM t": "3.5000",
+	} {
+		if v := oneVal(t, s, q); v.String() != want || v.HostTypeName() != "" {
+			t.Fatalf("%s = %q, want %q", q, v.String(), want)
+		}
+	}
+	// A host type compared with or stored into decimal or interval is 42804 (7h item 5).
+	for _, q := range []string{
+		"SELECT n = e FROM t", "SELECT e = n FROM t", "SELECT n = a FROM t", "SELECT n = s FROM t",
+		"UPDATE t SET e = n", "UPDATE t SET n = e", "UPDATE t SET s = n",
+	} {
+		wantErr(t, s, q, "42804")
+	}
+	// The column types after the reopen: each is bound to its own preloaded entry with its own
+	// typmod, and the stored slot is the width rule's (2, 8, 16, variable, variable).
+	tab, _ := db.table("t")
+	cols := tab.Columns
+	for i, w := range []dataType{scalarT(scalarDecimal), scalarT(scalarDecimal), scalarT(scalarDecimal), scalarT(scalarDecimal), scalarT(scalarDecimal), scalarT(scalarInterval), scalarT(scalarInterval)} {
+		if ty := cols[i+1].Type; ty != w || ty.Host.entry != preloadedOfScalar(w.Scalar) || ty.hostPath() {
+			t.Fatalf("column %d type %+v, want %+v", i+1, ty, w)
+		}
+	}
+	for i, want := range []struct {
+		p    uint16
+		s    int16
+		slot uint8
+	}{{4, 1, 2}, {12, 2, 8}, {24, 4, 16}, {50, 2, 0}} {
+		c := cols[i+1]
+		if c.Decimal == nil || c.Decimal.Precision != want.p || c.Decimal.Scale != want.s {
+			t.Fatalf("column %s typmod %+v", c.Name, c.Decimal)
+		}
+		if ct := storeColType(&c, nil, nil); ct.DecSlot != want.slot || (want.slot != 0 && ct.DecScale != want.s) {
+			t.Fatalf("column %s slot %d scale %d, want %d", c.Name, ct.DecSlot, ct.DecScale, want.slot)
+		}
+	}
+	if ct := storeColType(&cols[5], nil, nil); cols[5].Decimal != nil || ct.DecSlot != 0 {
+		t.Fatalf("column e: typmod %+v slot %d", cols[5].Decimal, ct.DecSlot)
+	}
+	if c := cols[8]; c.Type.Array == nil || *c.Type.Array != scalarT(scalarDecimal) || c.Decimal == nil || c.Decimal.Precision != 5 {
+		t.Fatalf("column da type %+v typmod %+v, want numeric(5,2)[]", c.Type, c.Decimal)
+	}
+	// jed_columns renders jed's canonical names with their typmods, as before.
+	rows := hostRows(t, s, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal")
+	var types []string
+	for _, r := range rows {
+		types = append(types, r[0].String())
+	}
+	if got := strings.Join(types, " | "); got != "i32 | decimal(4,1) | decimal(12,2) | decimal(24,4) | decimal(50,2) | decimal | interval year | interval(3) | decimal(5,2)[] | n64" {
+		t.Fatalf("jed_columns types = %q", got)
+	}
+	// DDL over the names answers as over any built-in type name (here bool).
+	for _, ddl := range []string{"DROP TYPE %s", "ALTER TYPE %s ADD VALUE 'x'", "ALTER TYPE %s RENAME TO z", "CREATE TYPE %s AS ENUM ('a')"} {
+		_, errB := queryOutcome(s, fmt.Sprintf(ddl, "bool"), nil)
+		for _, name := range []string{"decimal", "numeric", "dec", "interval"} {
+			_, errI := queryOutcome(s, fmt.Sprintf(ddl, name), nil)
+			cb, ci := "", ""
+			if errB != nil {
+				cb = errB.(*EngineError).Code()
+			}
+			if errI != nil {
+				ci = errI.(*EngineError).Code()
+			}
+			if cb != ci {
+				t.Fatalf("%q: %s answers %q, bool answers %q", ddl, name, ci, cb)
+			}
+		}
+	}
+}
+
 func TestByteaIsAPreloadedType(t *testing.T) {
 	t.Parallel()
 	// bytea is the preloaded type of class varbytes (layout-classes.md §13.7): its name is a

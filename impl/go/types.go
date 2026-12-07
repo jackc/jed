@@ -521,9 +521,9 @@ type compositeRef struct {
 
 // ScalarT wraps a ScalarType as a (scalar) Type. The scalar a preloaded type's catalog family names
 // (scalarUuid, scalarBytea) is that type (host-types.md §2.2). An integer, a temporal type,
-// boolean, a float or a string type (text, bpchar) is bound to its preloaded entry and keeps its own
-// scalar beside it (layout-classes.md §13.7 7b, 7c, 7d, 7f, 7g): its values stay inline, so it
-// answers every scalar accessor as the scalar it is (isScalar).
+// boolean, a float, a string type (text, bpchar), decimal or interval is bound to its preloaded
+// entry and keeps its own scalar beside it (layout-classes.md §13.7 7b, 7c, 7d, 7f, 7g, 7h): its
+// values stay inline, so it answers every scalar accessor as the scalar it is (isScalar).
 func scalarT(s scalarType) dataType {
 	switch s {
 	case scalarUuid:
@@ -554,6 +554,10 @@ func scalarT(s scalarType) dataType {
 		return dataType{Host: textHostRef, Scalar: s}
 	case scalarBpchar:
 		return dataType{Host: bpcharHostRef, Scalar: s}
+	case scalarDecimal:
+		return dataType{Host: decimalHostRef, Scalar: s}
+	case scalarInterval:
+		return dataType{Host: intervalHostRef, Scalar: s}
 	}
 	return dataType{Scalar: s}
 }
@@ -597,7 +601,7 @@ func (t dataType) ScalarTy() scalarType {
 		// A host type takes every byte rule of its class's carrier scalar (host-types.md §8): bytea
 		// for varbytes, the integer of an integer class, uuid for bytes(n) — the preloaded uuid's own
 		// scalar (§2.2). An inline preloaded type (an integer, a temporal type, boolean, a float, a
-		// string type) is its own scalar, below.
+		// string type, decimal, interval) is its own scalar, below.
 		return hostClassCarrier(hostClassOfCode[t.Host.ClassCode])
 	}
 	return t.Scalar
@@ -695,8 +699,8 @@ func (t dataType) isScalar() bool {
 
 // hostPath reports a type on the host-type path (host-types.md): a host-registered type, or a
 // preloaded type whose values are host values (uuid, bytea). An inline preloaded type (an integer,
-// a temporal type, boolean, a float or a string type, layout-classes.md §13.7 7b–7g) is bound to
-// its entry but carries its own scalar, so it answers false here and true to isScalar: one field
+// a temporal type, boolean, a float, a string type, decimal or interval, layout-classes.md §13.7
+// 7b–7h) is bound to its entry but carries its own scalar, so it answers false here and true to isScalar: one field
 // compare, no entry load. text and bpchar share bytea's class but never its body form.
 func (t dataType) hostPath() bool { return t.Host != nil && t.Scalar == scalarNone }
 

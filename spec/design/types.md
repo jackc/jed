@@ -160,6 +160,17 @@ casts and catalog rows are their own and do not change; `text` stays the type ev
 literal, I/O cast and text rendering holds; their values keep their inline forms. A host type of
 class `varbytes` is none of them and is not collatable.
 
+**`decimal` and `interval` are preloaded types** too ([layout-classes.md §13.7](layout-classes.md)
+7h): `decimal` of layout class `decimal` (aliases `numeric`, `dec`; code `6`) and `interval` of class
+`interval` (code `11`), with `numeric_in`/`numeric_out` ([decimal.md](decimal.md) §6) and
+`interval_in`/`interval_out` ([interval.md](interval.md) §3–§4) as their input and output.
+`decimal`'s entry carries its rule from typmod to stored width: a `numeric(p,s)` table column's
+2-, 4-, 8- or 16-byte slot ([decimal.md](decimal.md) §6a), the class `decimal` at every width.
+Their names, typmods (`numeric(p,s)`, the interval qualifiers and precision), arithmetic, result
+scales and rounding, promotion, casts, aggregates, functions, `interval`'s span comparison and
+catalog rows are their own and do not change; their values keep their inline forms. No host type
+claims either class.
+
 ## 3. Integer overflow: trap, never wrap
 
 When an operation would produce a value outside a type's range, the engine **traps** —

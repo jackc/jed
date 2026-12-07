@@ -1007,6 +1007,44 @@ change). The same kind of change as 7b; every rule of 7b applies, with these par
 6. **Benchmarks.** The `text_*`, `varscan_text_max` and `regex_group_predicate` lanes already in the
    reduced suite, and the whole suite as the gate.
 
+**7h. `decimal` and `interval`** (decided 2026-12-07; no format change). The same kind of change as
+7b; every rule of 7b applies, with these particulars:
+
+1. **Registration.** The fifteenth and sixteenth preloaded types, after `bpchar`: `decimal` (class
+   `decimal`, code `6`, aliases `numeric`, `dec`; category `N`, not preferred) and `interval` (class
+   `interval`, code `11`; category `T`, preferred). Their input and output are
+   `numeric_in`/`numeric_out` ([decimal.md](decimal.md) §6: the existing literal parsing with its
+   `22P02` texts, and rendering at the value's display scale) and `interval_in`/`interval_out`
+   ([interval.md](interval.md) §3, §4: the PostgreSQL input subset with its `22007`/`22008` texts,
+   `22008` standing for PostgreSQL's `22015` as interval.md §3.4 ledgers, and
+   `IntervalStyle = postgres`). The type-level input takes no typmod: a qualifier or a
+   precision is the typmod's (item 3).
+2. **`decimal`'s stored width follows its typmod** (§14 item 11, its first user). The entry
+   carries its rule from typmod to stored width, and the cores read it where they choose a column's
+   slot today: a table column of `numeric(p,s)` takes a 2-byte slot for `p ≤ 4`, 4 for `p ≤ 9`, 8
+   for `p ≤ 18` and 16 for `p ≤ 38`; a wider precision, an unconstrained `numeric`, and every use
+   [decimal.md](decimal.md) §6a lists outside a table column keep the variable-width codec. The rule
+   is the existing one: the class stays `decimal` at every width (§14 item 10), and no byte, key,
+   cost or statistic changes. Opening the rule to host types is 7i.
+3. **What stays intrinsic.** For `decimal`: exact arithmetic and PostgreSQL's result scales,
+   rounding, the `numeric(p,s)` typmod (its packing, coercion and `22003`), the transcendentals, the
+   promotion tower with the integers and the floats, every cast, `in_range`, `SUM`/`AVG`, and the
+   `decimal_work` charges ([decimal.md](decimal.md)). For `interval`: the field qualifiers and
+   precision typmod (interval.md §6.1), arithmetic with the temporal types and the numbers,
+   `justify_*`, `EXTRACT`/`date_part`, and the span comparison, under which `'1 day'` equals
+   `'24 hours'` (§2). Every catalog row over either family stays as it is.
+4. **What the class already gives** is unchanged: for `decimal`, the `decimal-order-preserving`
+   key, histogram interpolation and the base-plus-offset regions for the 2-, 4- and 8-byte slots;
+   for `interval`, the 16-byte fixed leaf slot, the 128-bit span key, top-k heap admission, the
+   fixed-width key peel and the scalar `=` GiST opclass (§3).
+5. **Values keep their inline forms** (Go `ValDecimal` and `ValInterval`, Rust `Value::Decimal` and
+   `Value::Interval`, TypeScript's decimal and interval values) and the host API its native
+   bindings; the entries are type-level only. `decimal` and `interval` stay `host = false` (§14
+   item 5): a host type compared with or stored into either stays `42804`.
+6. **Benchmarks.** The five `decimal_*` lanes already in the reduced suite; `decimal_sum_scan`,
+   `decimal_filter_scan`, `decimal_wide_sum_scan` and `interval_set_pk` join it. The whole suite is
+   the gate.
+
 ## 14. Decisions and open questions
 
 Taken with the approval of 2026-12-06. Items 2 and 4 are still open.
