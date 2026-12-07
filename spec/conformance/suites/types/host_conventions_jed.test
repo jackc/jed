@@ -2,7 +2,7 @@
 # shown on hex16, the `layouts` extension's bytes(16) type (host-types.md §11.1), next to the same
 # statement on uuid, the built-in type of that class, with the same outcome — error code, plan, cost
 # and result. jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
-# requires: host.types, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, ddl.gin_index, ddl.gist_scalar_index, ddl.exclusion_constraint, ddl.alter_table, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.order_by, query.aggregates, query.hypothetical_set_aggregate, query.explain, query.set_returning, func.array_containment, cast.explicit, cast.string_literal, types.i32, types.uuid, types.bytea, types.text, types.boolean, types.array, resource.cost_metering
+# requires: host.types, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, ddl.gin_index, ddl.gist_scalar_index, ddl.exclusion_constraint, ddl.alter_table, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.order_by, query.aggregates, query.hypothetical_set_aggregate, query.explain, query.set_returning, func.array_containment, func.array_quantified, cast.explicit, cast.string_literal, types.i32, types.uuid, types.bytea, types.text, types.boolean, types.array, resource.cost_metering
 # load-extension: layouts
 
 statement ok
@@ -331,3 +331,23 @@ query I nosort
 SELECT count(*) FROM ga WHERE us @> ARRAY['00000000-0000-0000-0000-000000000005'::uuid]
 ----
 43
+
+# A bare ARRAY[…] of string literals beside a host value reads each literal by the type's input, as
+# beside a built-in (array-functions.md §11.5 item 15); a malformed one is the input's 22P02.
+query I rowsort
+SELECT id FROM hu WHERE h = ANY(ARRAY['00000000000000000000000000000001', 'FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF'])
+----
+1
+3
+
+query I rowsort
+SELECT id FROM hu WHERE u = ANY(ARRAY['00000000-0000-0000-0000-000000000001', 'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF'])
+----
+1
+3
+
+statement error 22P02
+SELECT id FROM hu WHERE h = ANY(ARRAY['00000000000000000000000000000001', 'zz'])
+
+statement error 22P02
+SELECT id FROM hu WHERE u = ANY(ARRAY['00000000-0000-0000-0000-000000000001', 'zz'])

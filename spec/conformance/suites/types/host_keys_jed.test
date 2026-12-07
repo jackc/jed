@@ -1,0 +1,367 @@
+# Host types with a custom key or no comparison at all (spec/design/host-types.md §2.3;
+# layout-classes.md §13.3), through the `layouts` test extension (host-types.md §11.1): icase compares
+# by its text with ASCII letters lowered, so 'Apple' = 'apple' and 'a' < 'B'; opaque is not
+# comparable, and answers wherever json answers. jed-only (the extension has no PostgreSQL
+# counterpart); cross-core-checked.
+# requires: host.types, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.foreign_key, ddl.gin_index, dml.insert, dml.insert_multi_row, dml.insert_on_conflict, dml.update, query.select, query.select_no_from, query.where_eq, query.comparison_order, query.order_by, query.group_by, query.aggregates, query.aggregate_distinct, query.distinct, query.union, query.intersect, query.join_inner, query.hash_join, query.is_distinct_from, query.window, query.window_ranking, query.explain, maintenance.analyze, func.array_containment, func.array_quantified, expr.case, cast.explicit, cast.string_literal, types.i32, types.text, types.array, types.composite_bare_row
+# load-extension: layouts
+
+# ---- icase: a custom key ------------------------------------------------------------------------
+
+# A value keeps its text; only comparison reads the key.
+query TT nosort
+SELECT 'Apple'::icase, 'apple'::icase
+----
+Apple
+apple
+
+query BBBB nosort
+SELECT 'Apple'::icase = 'aPPLE'::icase, 'a'::icase < 'B'::icase, 'Apple'::icase <> 'apple'::icase, 'Apple'::icase IS DISTINCT FROM 'apple'::icase
+----
+true
+true
+false
+false
+
+statement ok
+CREATE TABLE ic (id i32 PRIMARY KEY, v icase)
+
+statement ok
+INSERT INTO ic VALUES (1, 'Apple'), (2, 'apple'), (3, 'banana'), (4, 'BANANA'), (5, 'Cherry'), (6, NULL), (7, 'a'), (8, 'B')
+
+query I rowsort
+SELECT id FROM ic WHERE v = 'APPLE'
+----
+1
+2
+
+query I rowsort
+SELECT id FROM ic WHERE v IN ('aPPle', 'cherry')
+----
+1
+2
+5
+
+query I rowsort
+SELECT id FROM ic WHERE v = ANY(ARRAY['BANANA', 'a'])
+----
+3
+4
+7
+
+# The key's order, not the bytes' ('B' sorts after 'apple', though 0x42 < 0x61).
+query IT nosort
+SELECT id, v FROM ic ORDER BY v, id
+----
+7
+a
+1
+Apple
+2
+apple
+8
+B
+3
+banana
+4
+BANANA
+5
+Cherry
+6
+NULL
+
+query IT nosort
+SELECT id, v FROM ic WHERE v >= 'b' AND v < 'C' ORDER BY id
+----
+3
+banana
+4
+BANANA
+8
+B
+
+query TT nosort
+SELECT min(v), max(v) FROM ic
+----
+a
+Cherry
+
+query I nosort
+SELECT count(DISTINCT v) FROM ic
+----
+5
+
+# A group shows one of its equal values, unspecified which: read it through a key-stable form.
+query IT rowsort
+SELECT count(*), lower(v::text) FROM ic GROUP BY v
+----
+1
+NULL
+1
+a
+1
+b
+1
+cherry
+2
+apple
+2
+banana
+
+query I nosort
+SELECT count(*) FROM (SELECT DISTINCT v FROM ic) d
+----
+6
+
+query I nosort
+SELECT count(*) FROM ic a JOIN ic b ON a.v = b.v
+----
+11
+
+query I nosort
+SELECT count(*) FROM (SELECT v FROM ic WHERE id IN (1, 3) INTERSECT SELECT v FROM ic WHERE id IN (2, 4, 5)) s
+----
+2
+
+query I nosort
+SELECT count(*) FROM (SELECT v FROM ic UNION SELECT 'CHERRY'::icase) s
+----
+6
+
+query II nosort
+SELECT id, dense_rank() OVER (ORDER BY v) FROM ic WHERE v IS NOT NULL ORDER BY id
+----
+1
+2
+2
+2
+3
+4
+4
+4
+5
+5
+7
+1
+8
+3
+
+query II rowsort
+SELECT id, count(*) OVER (PARTITION BY v) FROM ic WHERE v IS NOT NULL
+----
+1
+2
+2
+2
+3
+2
+4
+2
+5
+1
+7
+1
+8
+1
+
+query II nosort
+SELECT id, CASE v WHEN 'APPLE' THEN 1 ELSE 0 END FROM ic WHERE id IN (1, 3) ORDER BY id
+----
+1
+1
+3
+0
+
+query B nosort
+SELECT ARRAY['A'::icase] = ARRAY['a'::icase]
+----
+true
+
+query T nosort
+SELECT NULLIF('X'::icase, 'x'::icase)
+----
+NULL
+
+query B nosort
+SELECT ROW('A'::icase, 1) = ROW('a'::icase, 1)
+----
+true
+
+# Keys: a primary key, UNIQUE and ON CONFLICT see equal keys as one value.
+statement ok
+CREATE TABLE icu (v icase PRIMARY KEY, n i32)
+
+statement ok
+INSERT INTO icu VALUES ('Key', 1)
+
+statement error 23505
+INSERT INTO icu VALUES ('KEY', 2)
+
+statement ok
+INSERT INTO icu VALUES ('kEy', 3) ON CONFLICT (v) DO UPDATE SET n = excluded.n
+
+query TI nosort
+SELECT v, n FROM icu
+----
+Key
+3
+
+query I nosort
+SELECT n FROM icu WHERE v = 'key'
+----
+3
+
+statement ok
+CREATE TABLE icf (id i32 PRIMARY KEY, v icase REFERENCES icu (v))
+
+statement ok
+INSERT INTO icf VALUES (1, 'KEY')
+
+statement error 23503
+INSERT INTO icf VALUES (2, 'lock')
+
+statement ok
+CREATE TABLE icq (id i32 PRIMARY KEY, v icase UNIQUE)
+
+statement ok
+INSERT INTO icq VALUES (1, 'x')
+
+statement error 23505
+INSERT INTO icq VALUES (2, 'X')
+
+# A secondary index orders its entries by the key, so a bounded read returns the key's range.
+statement ok
+CREATE INDEX ic_v ON ic (v)
+
+query I rowsort
+SELECT id FROM ic WHERE v = 'Banana'
+----
+3
+4
+
+query IT nosort
+SELECT id, v FROM ic WHERE v > 'apple' AND v <= 'BANANA' ORDER BY v, id
+----
+8
+B
+3
+banana
+4
+BANANA
+
+statement ok
+ANALYZE ic
+
+query I nosort
+SELECT count(*) FROM ic WHERE v = 'cherry'
+----
+1
+
+# Arrays: containment and GIN terms are by the key.
+query BB nosort
+SELECT ARRAY['A'::icase, 'b'::icase] @> ARRAY['B'::icase], ARRAY['A'::icase] && ARRAY['a'::icase]
+----
+true
+true
+
+statement ok
+CREATE TABLE ica (id i32 PRIMARY KEY, vs icase[])
+
+statement ok
+INSERT INTO ica VALUES (1, ARRAY['Red', 'Green']), (2, ARRAY['blue']), (3, ARRAY['RED'])
+
+statement ok
+CREATE INDEX ica_vs ON ica USING gin (vs)
+
+query I rowsort
+SELECT id FROM ica WHERE vs @> ARRAY['red'::icase]
+----
+1
+3
+
+# ---- opaque: not comparable ---------------------------------------------------------------------
+
+statement ok
+CREATE TABLE op (id i32 PRIMARY KEY, v opaque)
+
+statement ok
+INSERT INTO op VALUES (1, 'x'), (2, 'Y'), (3, NULL)
+
+query IT nosort
+SELECT id, v FROM op ORDER BY id
+----
+1
+x
+2
+Y
+3
+NULL
+
+query I nosort
+SELECT id FROM op WHERE v IS NULL
+----
+3
+
+query I nosort
+SELECT id FROM op WHERE v::text = 'Y'
+----
+2
+
+statement error 42883
+SELECT id FROM op WHERE v = 'x'
+
+statement error 42883
+SELECT id FROM op WHERE v < 'x'
+
+statement error 42883
+SELECT id FROM op WHERE v IN ('x', 'y')
+
+statement error 42883
+SELECT id FROM op ORDER BY v
+
+statement error 42883
+SELECT DISTINCT v FROM op
+
+statement error 42883
+SELECT v FROM op GROUP BY v
+
+statement error 42883
+SELECT count(DISTINCT v) FROM op
+
+statement error 42883
+SELECT min(v) FROM op
+
+statement error 42883
+SELECT v FROM op UNION SELECT v FROM op
+
+query I nosort
+SELECT count(*) FROM (SELECT v FROM op UNION ALL SELECT v FROM op) s
+----
+6
+
+statement error 42883
+SELECT row_number() OVER (PARTITION BY v) FROM op
+
+statement error 42883
+SELECT row_number() OVER (ORDER BY v) FROM op
+
+statement error 42883
+SELECT ARRAY[v] = ARRAY[v] FROM op
+
+statement error 42883
+SELECT ROW(v) = ROW(v) FROM op
+
+statement error 0A000
+CREATE TABLE opk (v opaque PRIMARY KEY)
+
+statement error 0A000
+CREATE TABLE opu (id i32 PRIMARY KEY, v opaque UNIQUE)
+
+statement error 0A000
+CREATE INDEX op_v ON op (v)
+
+statement ok
+CREATE TABLE opa (id i32 PRIMARY KEY, vs opaque[])
+
+statement error 42883
+CREATE INDEX opa_vs ON opa USING gin (vs)

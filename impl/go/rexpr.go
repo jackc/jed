@@ -412,6 +412,20 @@ func ctxOf(t resolvedType) *scalarType {
 	}
 }
 
+// equatable reports a type that has an equality, and so an order (layout-classes.md §13.3): a
+// scalar unless its scalars.toml row says `equality = "none"` (json, jsonpath), a host type unless
+// registered not comparable (host-types.md §2.3). A container answers by classifyComparable's
+// recursion over its elements or fields.
+func (t resolvedType) equatable() bool {
+	if t.kind == rtHost {
+		return t.host == nil || t.host.comparable()
+	}
+	if c := ctxOf(t); c != nil {
+		return c.hasEquality()
+	}
+	return true
+}
+
 // rExprKind tags a resolved expression node.
 type rExprKind int
 

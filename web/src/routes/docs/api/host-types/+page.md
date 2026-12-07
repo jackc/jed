@@ -25,8 +25,8 @@ On the same environment builder, a host also registers:
   its output and input.
 - **Operators**: overloads of jed's existing binary operator symbols (`&&`, `<<`, `+`, `||`, …, and
   the `<<=` / `>>=` tokens that exist for this purpose) over the host's types, each bound to a
-  registered host function. The comparisons `=`, `<`, … are not overloadable; they always compare
-  bodies.
+  registered host function. The comparisons `=`, `<`, … are not overloadable; they compare bodies,
+  or keys for a type with a custom key (below).
 - **A GiST operator class** that lets `CREATE INDEX … USING gist` accelerate some of those
   operators. The host supplies a leaf key, a `union` of two bounds and a `consistent` test; the
   tree, its splits and its pages are jed's. Every candidate row is rechecked with the operator, so
@@ -71,6 +71,26 @@ The engine checks every value that enters: an integer outside the class's range 
 `bytes(n)` value of another length is `22000`. Changing a type's class is a layout change: a file
 written with the old class opens, and the type is unavailable until the old class is registered
 again (below).
+
+## Custom keys and non-comparable types
+
+Comparing by the body's bytes is the default. A `varbytes` type whose values are equal without
+having equal bodies registers a **key**: a function from a body to bytes, and jed compares, groups,
+joins and indexes the type by its key, as the built-in `bpchar` compares without its trailing
+spaces. Each value still renders from its own body. A type with no meaningful equality at all
+registers as **not comparable**, and then answers like `json`: `=`, `<`, `ORDER BY`, `DISTINCT`,
+`GROUP BY`, `MIN`/`MAX` and a window's `PARTITION BY` over it are `42883`, and a primary key,
+`UNIQUE` or B-tree index over it is `0A000`.
+
+| | Go | Rust | TypeScript |
+|---|---|---|---|
+| custom key | `t.WithKey(key)` | `.with_key(key)` | `{ …, key }` |
+| not comparable | `t.NotComparable()` | `.not_comparable()` | `{ …, comparable: false }` |
+
+A key cannot fail, and the host writes no decoder for it. Changing a type's kind is a layout change,
+as changing its class is.
+
+<CodeTabs topic="host-type-keys" />
 
 ## The inet example
 

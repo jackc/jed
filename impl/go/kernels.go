@@ -1314,13 +1314,12 @@ func classifyComparable(lt, rt resolvedType) error {
 	// matches it (spec/design/json.md §5). ANY json comparison — even json × json, json × jsonb,
 	// or json × a bare NULL — is 42883 (operator does not exist), distinct from the cross-family
 	// 42804 other types use. Must precede the jsonb arms so json × jsonb is 42883.
-	if lt.kind == rtJson || rt.kind == rtJson {
-		return newError(UndefinedFunction, "operator does not exist: json is not comparable")
-	}
-	// jsonpath is likewise NOT comparable (PG ships no opclass — jsonpath.md §1): every comparison is
-	// 42883.
-	if lt.kind == rtJsonPath || rt.kind == rtJsonPath {
-		return newError(UndefinedFunction, "operator does not exist: jsonpath is not comparable")
+	// jsonpath (jsonpath.md §1) and a host type registered not comparable (host-types.md §2.3) answer
+	// the same way: the rule is the type's `equality = "none"` (layout-classes.md §13.3).
+	for _, t := range [2]resolvedType{lt, rt} {
+		if !t.equatable() {
+			return newError(UndefinedFunction, "operator does not exist: "+rtName(t)+" is not comparable")
+		}
 	}
 	// An enum compares only with a value of its own enum type (or a bare NULL), by sort key. Another
 	// enum type or any typed non-enum operand is 42883 — PostgreSQL's "operator does not exist: mood

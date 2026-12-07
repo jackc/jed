@@ -204,6 +204,10 @@ use the separate, simpler **value codec** (sign + scale + base-10⁴ groups, no 
 
 ### 2.6 Bytea — `bytea-terminated-escape` (authored; unexercised this slice)
 
+> **Also the frame of a host custom key** ([host-types.md §2.3](host-types.md)): a host type with a
+> custom key has as its key image the host's key bytes under this rule, in place of its body's, so
+> the host writes no key decoder and the key stays self-delimiting.
+
 `bytea` is variable-width, so it needs the **same** order-preserving + self-delimiting rule as
 text (§2.4) — a plain length prefix sorts by length first, which is wrong. The rule is
 identical in structure; only step 1 differs, because bytea has no character encoding:

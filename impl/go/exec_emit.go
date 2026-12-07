@@ -3319,6 +3319,14 @@ func writeRowKey(b *rowKeyBuilder, row []Value) {
 				b.WriteString(strconv.FormatInt(v.num, 10))
 				break
 			}
+			if k, ok := hostKeyBytes(v); ok {
+				// A custom-key value groups by its key (host-types.md §2.3).
+				b.WriteByte('k')
+				b.WriteString(strconv.Itoa(len(k)))
+				b.WriteByte(':')
+				b.writeBody(string(k))
+				break
+			}
 			b.WriteByte('y')
 			b.WriteString(strconv.Itoa(len(v.str())))
 			b.WriteByte(':')

@@ -659,7 +659,7 @@ func (db *engine) indexColumnTypeGate(kind indexKind, ty dataType) error {
 			return newError(UndefinedObject,
 				"data type "+ty.CanonicalName()+" has no default operator class for access method gin")
 		}
-		if ty.Array.IsJson() {
+		if !ty.Array.equatable() {
 			return newError(UndefinedFunction,
 				"could not identify a comparison function for type "+ty.Array.CanonicalName())
 		}
@@ -703,9 +703,12 @@ func (db *engine) indexColumnTypeGate(kind indexKind, ty dataType) error {
 // calls.
 func (db *engine) typeIsKeyable(ty dataType) bool {
 	switch {
-	case ty.Enum != nil, ty.Host != nil:
-		// A host type keys as its body's bytea key (host-types.md §1).
+	case ty.Enum != nil:
 		return true
+	case ty.Host != nil:
+		// A host type keys as its body's bytea key (host-types.md §1) or its custom key; a
+		// non-comparable one has none (§2.3).
+		return ty.equatable()
 	case ty.Comp != nil:
 		return resolveColType(ty, db.readSnap().types, db.readSnap().enums).keyable()
 	case ty.Array != nil:

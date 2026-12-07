@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -75,7 +76,24 @@ type HostType struct {
 	// once here so building a value takes no lock and looks nothing up (host-types.md §3 "Building a
 	// value").
 	valueID int64
+	// key is a custom key (WithKey) and notComparable a non-comparable type (NotComparable),
+	// host-types.md §2.3; RegisterType rejects both together or either off varbytes.
+	key           HostTypeKey
+	notComparable bool
 }
+
+// HostTypeKey is a host type's custom key (spec/design/host-types.md §2.3): a total function of a
+// value's body whose bytes order and equate the type's values. It cannot fail.
+type HostTypeKey func(body []byte) []byte
+
+// WithKey makes the type compare by a custom key instead of its body (host-types.md §2.3): two
+// values are equal iff their keys are equal, and one sorts before another iff its key is bytewise
+// smaller. A varbytes type only.
+func (t *HostType) WithKey(key HostTypeKey) *HostType { t.key = key; return t }
+
+// NotComparable makes the type have no equality or order, as json has none (host-types.md §2.3):
+// comparisons, DISTINCT, GROUP BY, ORDER BY and keys over it are errors. A varbytes type only.
+func (t *HostType) NotComparable() *HostType { t.notComparable = true; return t }
 
 // NewHostType returns a host type named name (a lowercase SQL identifier) with the given component
 // identity — a stable string naming the implementation, such as "com.example/inet" — and text
@@ -201,7 +219,25 @@ type hostTypeEntry struct {
 	// outputString is a preloaded bytes-class type's output over the body as held, so rendering
 	// copies no body (uuid_out); nil otherwise.
 	outputString func(body string) string
+	// kind is how the type compares (host-types.md §2.3), as its descriptor flags record it; key is
+	// a registered custom-key type's key (nil on a placeholder, which never compares).
+	kind uint8
+	key  HostTypeKey
 }
+
+// A host type's kind (host-types.md §2.3) and its descriptor flags bits 0–4 (§8).
+const (
+	hostKindClass         uint8 = 0
+	hostKindCustomKey     uint8 = 0x07 // custom equality, order and key
+	hostKindNotComparable uint8 = 0x18 // not equatable, not orderable
+	hostKindMask          uint8 = 0x1F
+)
+
+// customKey reports a type that compares by its custom key.
+func (e *hostTypeEntry) customKey() bool { return e.kind == hostKindCustomKey }
+
+// comparable reports a type with an equality and an order.
+func (e *hostTypeEntry) comparable() bool { return e.kind != hostKindNotComparable }
 
 // preloaded reports one of jed's own types entered through the host-type path (host-types.md §2.2):
 // a built-in name, persisted by its stable type code, always available, never a host value at the
@@ -286,7 +322,7 @@ func init() {
 func (e *hostTypeEntry) clone() *hostTypeEntry {
 	return &hostTypeEntry{
 		name: e.name, componentID: e.componentID, version: e.version, input: e.input,
-		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, intInput: e.intInput, intOutput: e.intOutput,
+		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
 		gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, typeCode: e.typeCode, family: e.family, scalar: e.scalar,
 		outputString: e.outputString,
 	}
@@ -425,7 +461,10 @@ type hostTypeRef struct {
 	Width     uint8
 	// Gist is the descriptor's flags bit 6 (hostFlagGist): the type registers its own GiST opclass, so a GiST index
 	// over it keeps the host bound codec rather than the scalar `=` opclass's (§7, §8).
-	Gist  bool
+	Gist bool
+	// Kind is the descriptor's flags bits 0–4 (hostKindClass, hostKindCustomKey or
+	// hostKindNotComparable; host-types.md §2.3).
+	Kind  uint8
 	entry *hostTypeEntry
 }
 
@@ -449,7 +488,7 @@ func hostT(e *hostTypeEntry) dataType {
 	if e == uuidHostType {
 		return dataType{Host: uuidHostRef, Scalar: scalarNone}
 	}
-	return dataType{Host: &hostTypeRef{Name: e.name, ComponentID: e.componentID, Version: e.version, ClassCode: e.classCode, Width: e.width, Gist: e.ownGist(), entry: e}, Scalar: scalarNone}
+	return dataType{Host: &hostTypeRef{Name: e.name, ComponentID: e.componentID, Version: e.version, ClassCode: e.classCode, Width: e.width, Gist: e.ownGist(), Kind: e.kind, entry: e}, Scalar: scalarNone}
 }
 
 // hostColType is a host type's storage type: its class's carrier scalar for every byte rule
@@ -476,7 +515,7 @@ func (t dataType) unavailableHost(comp func(string) *compositeType) *hostTypeEnt
 	case t.Host != nil:
 		if t.Host.entry == nil || t.Host.entry.unavailable != "" {
 			if t.Host.entry == nil {
-				return &hostTypeEntry{name: t.Host.Name, classCode: t.Host.ClassCode, width: t.Host.Width, gistFlag: t.Host.Gist, unavailable: "it is not registered"}
+				return &hostTypeEntry{name: t.Host.Name, classCode: t.Host.ClassCode, width: t.Host.Width, gistFlag: t.Host.Gist, kind: t.Host.Kind, unavailable: "it is not registered"}
 			}
 			return t.Host.entry
 		}
@@ -623,6 +662,11 @@ func (v Value) hostCarrier() Value {
 // numerically, a bytes class by its body's bytes.
 func hostCmp(a, b Value) int {
 	if as, ok := a.ref.(string); ok {
+		if a.num != uuidHostID {
+			if e := hostTypeByID(a.num); e.customKey() {
+				return bytes.Compare(e.key([]byte(as)), e.key([]byte(b.str())))
+			}
+		}
 		return strings.Compare(as, b.str())
 	}
 	return cmpInt64(a.num, b.num)
@@ -631,9 +675,26 @@ func hostCmp(a, b Value) int {
 // hostEq is hostCmp(a, b) == 0.
 func hostEq(a, b Value) bool {
 	if as, ok := a.ref.(string); ok {
+		if a.num != uuidHostID {
+			if e := hostTypeByID(a.num); e.customKey() {
+				return bytes.Equal(e.key([]byte(as)), e.key([]byte(b.str())))
+			}
+		}
 		return as == b.str()
 	}
 	return a.num == b.num
+}
+
+// hostKeyBytes is a custom-key value's key (host-types.md §2.3); ok is false for any other value.
+func hostKeyBytes(v Value) ([]byte, bool) {
+	if v.kind != ValHost || v.num == uuidHostID || v.hostIsInt() {
+		return nil, false
+	}
+	e := hostTypeByID(v.num)
+	if !e.customKey() {
+		return nil, false
+	}
+	return e.key([]byte(v.str())), true
 }
 
 // retagHost is v, a value of a host type named as e is, carrying e: the form is kept and nothing is
@@ -891,10 +952,21 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 		}
 		width = t.width
 	}
+	kind := hostKindClass
+	switch {
+	case t.key != nil && t.notComparable:
+		return newError(InvalidParameterValue, "host type "+t.name+": a custom key and not comparable cannot be combined")
+	case (t.key != nil || t.notComparable) && t.class != layoutVarbytes:
+		return newError(InvalidParameterValue, "host type "+t.name+": a custom key or not comparable needs layout class varbytes")
+	case t.key != nil:
+		kind = hostKindCustomKey
+	case t.notComparable:
+		kind = hostKindNotComparable
+	}
 	b.types = append(b.types, &hostTypeEntry{
 		name: t.name, componentID: t.componentID, version: t.version,
 		input: t.input, output: t.output, intInput: t.intInput, intOutput: t.intOutput,
-		classCode: layoutClasses[t.class].code, width: uint8(width),
+		classCode: layoutClasses[t.class].code, width: uint8(width), kind: kind, key: t.key,
 	})
 	return nil
 }
@@ -914,7 +986,7 @@ func (b *EnvironmentBuilder) RegisterGistOpclass(typeName string, op *HostGistOp
 	}
 	if e.isIntClass() {
 		// An integer-class type has the scalar `=` opclass instead (host-types.md §7, a follow-on).
-		return newError(FeatureNotSupported, fmt.Sprintf("a GiST operator class on host type %q of class %s is not supported yet", typeName, hostLayoutName(e.classCode, e.width, false)))
+		return newError(FeatureNotSupported, fmt.Sprintf("a GiST operator class on host type %q of class %s is not supported yet", typeName, hostLayoutName(e.classCode, e.width, false, e.kind)))
 	}
 	g, err := b.resolveGist(e, op)
 	if err != nil {
@@ -1079,13 +1151,13 @@ func (r *hostRegistry) hostType(name string) *hostTypeEntry {
 // (host-types.md §9). Placeholders are cached so every reference to one identity shares one entry.
 func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
 	if r == nil {
-		return &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, unavailable: "it is not registered"}
+		return &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, kind: ref.Kind, unavailable: "it is not registered"}
 	}
 	e := r.hostType(ref.Name)
-	if e != nil && e.componentID == ref.ComponentID && e.version == ref.Version && e.classCode == ref.ClassCode && e.width == ref.Width && e.ownGist() == ref.Gist {
+	if e != nil && e.componentID == ref.ComponentID && e.version == ref.Version && e.classCode == ref.ClassCode && e.width == ref.Width && e.ownGist() == ref.Gist && e.kind == ref.Kind {
 		return e
 	}
-	key := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%t", ref.Name, ref.ComponentID, ref.Version, ref.ClassCode, ref.Width, ref.Gist)
+	key := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%t\x00%d", ref.Name, ref.ComponentID, ref.Version, ref.ClassCode, ref.Width, ref.Gist, ref.Kind)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if p := r.placeholders[key]; p != nil {
@@ -1094,12 +1166,12 @@ func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
 	reason := "it is not registered"
 	if e != nil && e.componentID == ref.ComponentID && e.version == ref.Version {
 		reason = fmt.Sprintf("the database was written with layout %s, but layout %s is registered",
-			hostLayoutName(ref.ClassCode, ref.Width, ref.Gist), hostLayoutName(e.classCode, e.width, e.ownGist()))
+			hostLayoutName(ref.ClassCode, ref.Width, ref.Gist, ref.Kind), hostLayoutName(e.classCode, e.width, e.ownGist(), e.kind))
 	} else if e != nil {
 		reason = fmt.Sprintf("the database was written with component %q version %d, but component %q version %d is registered",
 			ref.ComponentID, ref.Version, e.componentID, e.version)
 	}
-	p := &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, unavailable: reason}
+	p := &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, kind: ref.Kind, unavailable: reason}
 	if r.placeholders == nil {
 		r.placeholders = map[string]*hostTypeEntry{}
 	}
@@ -1174,8 +1246,8 @@ const typeCodeHost byte = 25
 
 // appendHostTypeDescriptor writes a host type's persisted identity and layout (host-types.md §8,
 // format v68): u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version ‖ u8 class ‖
-// u8 n (class bytes only) ‖ u8 flags (only hostFlagGist is written this version).
-func appendHostTypeDescriptor(out []byte, name, componentID string, version uint32, classCode, width uint8, gist bool) []byte {
+// u8 n (class bytes only) ‖ u8 flags (bits 0–4 the kind, format v69; bit 6 hostFlagGist).
+func appendHostTypeDescriptor(out []byte, name, componentID string, version uint32, classCode, width uint8, gist bool, kind uint8) []byte {
 	out = appendString(out, name)
 	out = appendString(out, componentID)
 	out = appendU32(out, version)
@@ -1184,23 +1256,35 @@ func appendHostTypeDescriptor(out []byte, name, componentID string, version uint
 		out = append(out, width)
 	}
 	if gist {
-		return append(out, hostFlagGist)
+		return append(out, kind|hostFlagGist)
 	}
-	return append(out, 0)
+	return append(out, kind)
 }
 
 // hostFlagGist is the descriptor flags bit 6: the type registers its own GiST opclass, so a GiST
 // index over it uses the host bound codec, not the scalar `=` opclass's (layout-classes.md §9,
-// host-types.md §8). Bits 0–5 are layout-classes.md §9's, for later steps, and read as XX001.
+// host-types.md §8). Bits 0–4 are the kind (hostKindMask, §2.3); bits 5 and 7 read as XX001.
 const hostFlagGist = 0x40
+
+// hostKindOK reports a recorded kind legal on class code: class on any class, a custom key or not
+// comparable on varbytes only (host-types.md §8).
+func hostKindOK(kind, code uint8) bool {
+	return kind == hostKindClass || (kind == hostKindCustomKey || kind == hostKindNotComparable) && hostClassOfCode[code] == layoutVarbytes
+}
 
 // hostLayoutName renders a recorded layout for a message: the class name, bytes(n) with its width,
 // and whether the type has its own GiST opclass.
-func hostLayoutName(classCode, width uint8, gist bool) string {
+func hostLayoutName(classCode, width uint8, gist bool, kind uint8) string {
 	c := hostClassOfCode[classCode]
 	name := layoutClasses[c].name
 	if c == layoutBytes {
 		name = fmt.Sprintf("bytes(%d)", width)
+	}
+	switch kind {
+	case hostKindCustomKey:
+		name += " with a custom key"
+	case hostKindNotComparable:
+		name += ", not comparable"
 	}
 	if gist {
 		name += " with a GiST operator class"
@@ -1238,11 +1322,11 @@ func readHostTypeDescriptor(buf []byte, pos *int) (*hostTypeRef, error) {
 		return nil, err
 	}
 	if !isHostTypeName(name) || builtinTypeName(name) || comp == "" || !hostClassCodeOK[code] ||
-		(hostClassOfCode[code] == layoutBytes && width == 0) || flags&^hostFlagGist != 0 ||
-		(flags&hostFlagGist != 0 && layoutClasses[hostClassOfCode[code]].integer) {
+		(hostClassOfCode[code] == layoutBytes && width == 0) || flags&^(hostFlagGist|hostKindMask) != 0 ||
+		(flags&hostFlagGist != 0 && layoutClasses[hostClassOfCode[code]].integer) || !hostKindOK(flags&hostKindMask, code) {
 		return nil, newError(DataCorrupted, "invalid host type descriptor")
 	}
-	return &hostTypeRef{Name: name, ComponentID: comp, Version: v, ClassCode: code, Width: width, Gist: flags&hostFlagGist != 0}, nil
+	return &hostTypeRef{Name: name, ComponentID: comp, Version: v, ClassCode: code, Width: width, Gist: flags&hostFlagGist != 0, Kind: flags & hostKindMask}, nil
 }
 
 // appendSigType writes one host-function dependency type: a scalar's type code, or code 25 and
@@ -1253,7 +1337,7 @@ func appendSigType(out []byte, t hostSigType) []byte {
 	}
 	if t.host != nil {
 		out = append(out, typeCodeHost)
-		return appendHostTypeDescriptor(out, t.host.name, t.host.componentID, t.host.version, t.host.classCode, t.host.width, t.host.ownGist())
+		return appendHostTypeDescriptor(out, t.host.name, t.host.componentID, t.host.version, t.host.classCode, t.host.width, t.host.ownGist(), t.host.kind)
 	}
 	return append(out, typeCodeForScalar(t.scalar))
 }
@@ -1271,7 +1355,7 @@ func readSigType(buf []byte, pos *int) (hostSigType, error) {
 		if err != nil {
 			return hostSigType{}, err
 		}
-		return hostSig(&hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, unavailable: "a persisted signature"}), nil
+		return hostSig(&hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, kind: ref.Kind, unavailable: "a persisted signature"}), nil
 	}
 	st, ok := scalarForTypeCode(tc)
 	if !ok {

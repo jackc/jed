@@ -2173,6 +2173,12 @@ func resolveScalarArrayOperands(s *scope, lhs, array exprNode, ag *aggCtx, param
 			if ra, at, err = reResolve(s, array, h, fa, ag, params); err != nil {
 				return nil, resolvedType{}, nil, resolvedType{}, err
 			}
+		} else if lt.kind == rtHost && array.Kind == exprArray {
+			// A host type has no scalar context, so its string literals are read by the type's input
+			// here, as a scalar context adapts them for a built-in (array-functions.md §11.5 item 15).
+			if ra, at, err = hostArrayCtor(s, array, lt, ag, params); err != nil {
+				return nil, resolvedType{}, nil, resolvedType{}, err
+			}
 		}
 	}
 	// If the array resolved to E[] and `x` is an adaptable bare literal, adapt `x` to E (with a

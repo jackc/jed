@@ -17,12 +17,23 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 68)
+## Version scope (`format_version` 69)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **69** — **custom keys and non-comparable host types**
+([../design/layout-classes.md](../design/layout-classes.md) §9, step 4 of its §13;
+[../design/host-types.md](../design/host-types.md) §2.3, §8). A host type's descriptor `flags`
+take bits 0–4: `0x07` (custom equality, order and key) for a type with a custom key, `0x18` (not
+equatable, not orderable) for a non-comparable type, none for a class type. Either set is legal
+only on class `varbytes`; any other set of bits 0–4 is `XX001`, as are bits 5 and 7. A
+custom-key column's B-tree key image is the host's key bytes under `bytea-terminated-escape`
+([../design/encoding.md §2.6](../design/encoding.md)); its value bytes are `varbytes` as before. A
+file with no such type is byte-identical to v68 apart from the version byte and the meta CRC.
+Readers accept only the exact current version.
 
 `format_version` **68** — **host layout classes**
 ([../design/layout-classes.md](../design/layout-classes.md) §9, step 2 of its §13;

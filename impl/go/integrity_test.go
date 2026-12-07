@@ -163,6 +163,8 @@ func TestIntegrityFixtures(t *testing.T) {
 var integrityGoldenSkips = map[string][]IntegritySkip{
 	"collation_skew_corrupt.jed": {{Object: "t_name_idx", Reason: IntegritySkipMissingLoadedData}},
 	"hostfunc_index_table.jed":   {{Object: "t_geo_idx", Reason: IntegritySkipMissingHostFunction}},
+	// Opened without the layouts extension: icase's custom key is unknown (host-types.md §2.3).
+	"host_layouts_table.jed": {{Object: "s_v", Reason: IntegritySkipMissingHostType}},
 	// The constraint stage: a CHECK calling the unregistered geo_hash skips, though its table is empty
 	// (decided before rows).
 	"hostfunc_check_table.jed": {{Object: "t_a_check1", Reason: IntegritySkipMissingHostFunction}},

@@ -172,6 +172,11 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 			return nil, resolvedType{}, err
 		}
 		plan, result = aggregatePlan(name, desc.Result, t)
+		// MIN/MAX need an order: a non-comparable type has none (json, jsonpath, a host type
+		// registered not comparable — layout-classes.md §13.3), PostgreSQL's missing overload.
+		if (plan == planMin || plan == planMax) && !t.equatable() {
+			return nil, resolvedType{}, noAggOverload(name)
+		}
 		operand = r
 		// A JSON aggregate converts each input by its static type (json-sql-functions.md §4).
 		if isJSONAggPlan(plan) {
@@ -212,8 +217,8 @@ func resolveAggregate(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 // (PG ships no equality opclass — json.md §5), so a DISTINCT aggregate over a json argument is 42883,
 // the same rule SELECT DISTINCT applies to a json output column.
 func rejectJSONDistinct(t resolvedType) error {
-	if t.kind == rtJson {
-		return newError(UndefinedFunction, "could not identify an equality operator for type json").noHint()
+	if !t.equatable() {
+		return newError(UndefinedFunction, "could not identify an equality operator for type "+rtName(t)).noHint()
 	}
 	return nil
 }
@@ -297,8 +302,8 @@ func resolveAggOrder(s *scope, keys []orderKey, distinct bool, args []*exprNode,
 		if err != nil {
 			return nil, err
 		}
-		if ktype.kind == rtJson {
-			return nil, newError(UndefinedFunction, "could not identify an ordering operator for type json").
+		if !ktype.equatable() {
+			return nil, newError(UndefinedFunction, "could not identify an ordering operator for type "+rtName(ktype)).
 				hinted(hintNoOrderingOperator)
 		}
 		if distinct {
@@ -1042,6 +1047,12 @@ func resolveWindowDef(s *scope, wd *windowDef, keyCtx *aggCtx, windowKeys *[]*rE
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		// A non-comparable key (json, a host type registered not comparable) has no equality to
+		// partition by (layout-classes.md §13.3; PostgreSQL's 42883).
+		if !ty.equatable() {
+			return nil, nil, nil, newError(UndefinedFunction, "could not identify an equality operator for type "+rtName(ty)).
+				noHint().withPosition(int32(exprLocation(key)))
+		}
 		// Partitioning groups by byte equality, but an indeterminate key is still 42P21
 		// (spec/design/collation.md §1 "A sort or grouping target").
 		if ty.collatable() {
@@ -1067,6 +1078,10 @@ func resolveWindowDef(s *scope, wd *windowDef, keyCtx *aggCtx, windowKeys *[]*rE
 		rexpr, ty, err := resolve(s, key.Expr, nil, keyCtx, params)
 		if err != nil {
 			return nil, nil, nil, err
+		}
+		if !ty.equatable() {
+			return nil, nil, nil, newError(UndefinedFunction, "could not identify an ordering operator for type "+rtName(ty)).
+				hinted(hintNoOrderingOperator).withPosition(int32(exprLocation(key.Expr)))
 		}
 		// The sort-key collation. An explicit trailing COLLATE (rare — parseExpr usually absorbs a
 		// COLLATE into the key expression) must be on a text key (42804); otherwise the collation is

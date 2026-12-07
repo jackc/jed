@@ -698,8 +698,12 @@ func ginElementTerm(elem colType, v Value) ([]byte, error) {
 	}
 	if v.kind == ValHost {
 		// A host element's term is its class's built-in term (layout-classes.md §13.1): elem's
-		// Scalar is the class's carrier.
-		v = v.hostCarrier()
+		// Scalar is the class's carrier. A custom-key element's term is its key (host-types.md §2.3).
+		if k, ok := hostKeyBytes(v); ok {
+			v = Value{kind: ValBytea, ref: string(k)}
+		} else {
+			v = v.hostCarrier()
+		}
 	}
 	var key []byte
 	switch {

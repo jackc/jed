@@ -39,8 +39,9 @@ is the class's key image of the body, whose `memcmp` order is the body order). A
 type has a natural order designs its body so that bytes sort that way (an order-preserving prefix
 followed by whatever else the value needs — §11 does this for `inet`). A host type with no
 meaningful order still gets the byte order; its `ORDER BY` is then deterministic but arbitrary,
-which is the cost of the simplification. A host comparator, for a type whose order cannot be its
-bytes, is a follow-on (§12).
+which is the cost of the simplification. That rule is the default, not the only one: a `varbytes`
+type whose equality or order cannot be its bytes registers a custom key, and one with no equality
+at all registers as not comparable (§2.3).
 
 The other decisions:
 
@@ -168,6 +169,62 @@ pure and metered, and it differs from a host-registered type in exactly these wa
 - **The host API keeps its native forms** (Go `ValUUID`, `UUIDValue` and `uuid.UUID`; Rust's and
   TypeScript's `uuid` value forms): the API layer maps them to and from the type, and a preloaded
   value is never reported as a host value (`HostTypeName` is empty for it).
+
+### 2.3 Equality, order and key
+
+A type compares by its class (§1) unless it declares otherwise
+([layout-classes.md §4, §5](layout-classes.md), step 4 of its §13). A `varbytes` type may
+register as one of:
+
+| Kind | Properties (`equality`, `order`, `key`) | Built-in precedent |
+|---|---|---|
+| **class** (the default) | `class`, `class`, `class` | `text`, `bytea` |
+| **custom key** | `custom`, `custom`, `custom` | `bpchar` |
+| **not comparable** | `none`, `none`, — | `json`, `jsonpath` |
+
+| | Go | Rust | TS |
+|---|---|---|---|
+| custom key | `.WithKey(key)`, `key func(body []byte) []byte` | `.with_key(key)`, `Fn(&[u8]) -> Vec<u8>` | `{ …, key: (body: Uint8Array) => Uint8Array }` |
+| not comparable | `.NotComparable()` | `.not_comparable()` | `{ …, comparable: false }` |
+
+**A custom key** is a total function of the body; it cannot fail. Two values are equal iff their
+keys are equal, and one sorts before another iff its key is bytewise smaller. jed derives every
+equality, hash and order of the type from the key, so the invariant of
+[layout-classes.md §5](layout-classes.md) holds by construction and the host writes no separate
+`equal`, `hash` or `compare`. Wherever jed compares two values of the type — the comparison
+operators, `IN`, `CASE`, `NULLIF`, `IS DISTINCT FROM`, `ORDER BY`, `MIN`/`MAX`, `DISTINCT`,
+`GROUP BY`, the set operations, window partitions and orders, joins, an array or composite that
+holds it — it compares keys. The type's B-tree key image (a primary key, `UNIQUE`, an ordered
+index, a foreign key, `ON CONFLICT`, statistics) is the key under the `bytea` framing
+(`bytea-terminated-escape`, [encoding.md §2.6](encoding.md)), so the host writes no key decoder
+and none is needed: a key column is never read back from its key, since a `varbytes` key member is
+not elided from the leaf. Values that are equal and differ in their bodies are distinct values:
+each renders by `output` from its own body, and a group, a `DISTINCT` row or a set-operation row
+shows one of its equal values, unspecified which (as for `decimal`'s `1.5` and `1.50`).
+
+Nothing that reads a custom-key type's **stored bytes as its order** applies to it: the
+stored-bytes predicates and span atoms of [layout-classes.md §13](layout-classes.md) step 0, and
+the prover's and estimator's byte comparisons. The type takes the evaluated path a `bpchar` takes.
+A GiST opclass the type registers (§7) is host code over bodies, as for any host type.
+
+**A non-comparable type** answers wherever `json` answers, with the same code and message and its
+own name ([json.md §5](json.md)): a comparison (`=`, `<`, …, `IN`, `CASE`, a quantified
+comparison) is `42883`; `DISTINCT`, `GROUP BY`, a set operation other than `UNION ALL`, `ORDER BY`,
+`MIN` and `MAX` are `42883` (*could not identify an equality operator for type NAME* or *… an
+ordering operator …*); a `PRIMARY KEY`, `UNIQUE` or ordered index over it is `0A000`; a GIN index
+over an array of it is `42883`. A composite or array that holds it is not comparable either, as
+one holding `json` is not. `IS [NOT] NULL`, casts, functions and storage work as for any host
+type.
+
+**Registration errors** (beside §2's and §2.1's): a custom key or `not comparable` on a class
+other than `varbytes`, or both on one type, is `22023`. The other combinations of
+[layout-classes.md §4](layout-classes.md) (equality without order, a custom order over class
+equality) have no built-in precedent and are follow-ons (§12).
+
+**Cost.** A comparison, hash or key of a custom-key value charges what the class's would over the
+same bodies (`varlen_compare` by body length, as for `bytea`, §10); the key call itself is host
+code, not metered separately. A declared per-method cost rule ([extensibility.md §9](extensibility.md))
+is a follow-on.
 
 ## 3. Values
 
@@ -439,7 +496,7 @@ whose acceptance is a follow-on — is `42704` *operator class "x" does not exis
 it. (PostgreSQL's `inet` has no *default* GiST opclass, so a PostgreSQL index needs the name; jed
 accepts it with or without.)
 
-## 8. Format (`format_version` 68)
+## 8. Format (`format_version` 69)
 
 The *Stable type codes* have **`25` = host type**, legal wherever a type is persisted: a column, a
 composite field, an array element descriptor, and a domain's base. After the code (in a column, in
@@ -456,9 +513,12 @@ in [../types/layout_classes.toml](../types/layout_classes.toml) (`varbytes` 0, `
 `int32` 3, `int64` 4, `bytes` 7); `n` follows only for `bytes`, `1 … 255`. `flags` bit 6 (`0x40`)
 is set when the type registers its own GiST opclass (§7), which fixes the bound bytes of a GiST
 index over it (the host's `u16 len ‖ bytes`, or the scalar `=` opclass's `[min, max]` key pair,
-[gist.md §6](gist.md)); the other bits are layout-classes.md §9's, for later steps, and are `0`. A
-class a host may not claim, a width outside `1 … 255`, any other `flags` bit, bit 6 on an integer
-class, or a bad name or component is `XX001`.
+[gist.md §6](gist.md)). Bits 0–4 record §2.3's kind (`format_version` 69): a custom key is
+bits 0, 1 and 2 (`0x07`: custom equality, order and key), a non-comparable type bits 3 and 4
+(`0x18`: not equatable, not orderable); a class type sets none of them. Bit 5 (typmod) and bit 7
+are `0`. A class a host may not claim, a width outside `1 … 255`, a set of bits 0–4 other than
+those three, either kind on a class other than `varbytes`, bit 5 or 7, bit 6 on an integer class,
+or a bad name or component is `XX001`.
 
 **The class decides every other byte rule**, the same as for the built-in type of that class: the
 value codec, the leaf regions, large values, the key encoding (and whether a primary-key member is
@@ -485,7 +545,8 @@ text, as before. A `bytes(n)` default is `0x00` and its `n` bytes, and `NULL` is
 
 A file records each host type's identity where it is used (§8). When a database is opened, a
 persisted host type whose name is not registered, or whose registered `component_id`, `version`,
-layout class (with its width) or GiST-opclass flag (§8) differs, is **unavailable** for that handle. The database opens; the verdict is per object
+layout class (with its width), kind (§2.3) or GiST-opclass flag (§8) differs, is **unavailable**
+for that handle. The database opens; the verdict is per object
 ([extensibility.md §11](extensibility.md)):
 
 - A statement that **references a column** whose type is or contains an unavailable host type
@@ -507,8 +568,9 @@ layout class (with its width) or GiST-opclass flag (§8) differs, is **unavailab
 - A view, composite or domain over the type fails the same way when used.
 
 The rule is conservative on purpose: jed cannot interpret the bytes without the host, so it neither
-renders, compares, nor rewrites them. Because a host type's order is its bytes, an index that is
-merely *read* would be sound, but no read reaches one without referencing the column.
+renders, compares, nor rewrites them. For a class type, whose order is its bytes, an index that is
+merely *read* would be sound, but no read reaches one without referencing the column; a custom-key
+type's index needs its key code even to be read.
 
 ## 10. Cost and determinism
 
@@ -597,6 +659,13 @@ input does not check an `ord16` or `ord32` value's range: that is the engine's c
 **Casts:** `i64 → ord64` assignment (via `ord64`), `ord64 → i64` explicit (via `ord_value`).
 **Operator:** `+ (ord64, i64)` via `ord_add`.
 
+Two `varbytes` types exercise §2.3's kinds:
+
+| Type | Kind | Text form |
+|---|---|---|
+| `icase` | custom key: the body with ASCII `A`–`Z` lowered, so `'Abc' = 'aBC'` and `'a' < 'B'` | any text, kept as written (the body is its UTF-8) |
+| `opaque` | not comparable | any text, kept as written |
+
 ## 12. Follow-ons
 
 [layout-classes.md](layout-classes.md) (decided 2026-12-06) absorbs several of these. Its step 2
@@ -605,8 +674,10 @@ default instead of the rule and sets the goal that a built-in scalar type is a p
 type. This doc describes what is built and is edited as each step of that design lands.
 
 - A host type of class `bool`, and an integer-class type with a GiST opclass of its own (§7).
-- A host **comparator** (and key encoder) for a type whose order cannot be its bytes; a
-  non-orderable host type (no `<`, `ORDER BY` `42883`).
+- The other equality/order combinations of layout-classes.md §4 (equality without order; custom
+  order over class equality), custom keys and non-comparable types on the fixed-width classes, and
+  host `equal`/`hash`/`compare` methods as fast paths beside a custom key (§2.3), each when a type
+  needs one.
 - Implicit host casts in `CASE`/`COALESCE`/`VALUES`/set-operation unification.
 - A host GIN opclass.
 - `EXCLUDE` with a host operator; the commuted `q SYMBOL col` and join-sibling GiST bounds.

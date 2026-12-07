@@ -7,7 +7,7 @@
 # NOT comparable (PG ships no opclass): every json comparison / ORDER BY / DISTINCT / GROUP BY is
 # 42883, and a jsonb × json comparison is 42883 too. Output matches the postgres:18 oracle.
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.distinct, query.aggregates, query.group_by, types.jsonb, types.json, types.jsonb_compare
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.distinct, query.aggregates, query.group_by, query.window, types.jsonb, types.json, types.jsonb_compare
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, b jsonb)
@@ -127,6 +127,19 @@ SELECT DISTINCT doc FROM j
 
 statement error 42883
 SELECT doc FROM j GROUP BY doc
+
+# MIN/MAX and a window's PARTITION BY / ORDER BY need the same operators (layout-classes.md §13.3).
+statement error 42883
+SELECT min(doc) FROM j
+
+statement error 42883
+SELECT max(doc) FROM j
+
+statement error 42883
+SELECT row_number() OVER (PARTITION BY doc) FROM j
+
+statement error 42883
+SELECT row_number() OVER (ORDER BY doc) FROM j
 
 # A jsonb × json comparison is also 42883 (json has no operator at all).
 statement error 42883

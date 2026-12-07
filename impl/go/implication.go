@@ -106,11 +106,15 @@ type proverConst struct {
 }
 
 // proverHostConst is a host value's prover constant.
-func proverHostConst(v Value) proverConst {
+func proverHostConst(v Value) (proverConst, bool) {
 	if v.hostIsInt() {
-		return proverConst{kind: pcHostInt, i: v.num, host: v.hostType().name}
+		return proverConst{kind: pcHostInt, i: v.num, host: v.hostType().name}, true
 	}
-	return proverConst{kind: pcHostBytes, s: v.str(), host: v.hostType().name}
+	// A custom-key value's bytes are not its order (host-types.md §2.3): no prover constant.
+	if !v.hostType().comparable() || v.hostType().customKey() {
+		return proverConst{}, false
+	}
+	return proverConst{kind: pcHostBytes, s: v.str(), host: v.hostType().name}, true
 }
 
 func proverConstFromRExpr(e *rExpr) (proverConst, bool) {
@@ -132,7 +136,7 @@ func proverConstFromRExpr(e *rExpr) (proverConst, bool) {
 	case reConstBool:
 		return proverBool(e.cBool), true
 	case reConstHost:
-		return proverHostConst(e.cHost), true
+		return proverHostConst(e.cHost)
 	}
 	return proverConst{}, false
 }
@@ -156,7 +160,7 @@ func proverConstFromValue(v Value) (proverConst, bool) {
 	case ValBool:
 		return proverBool(v.num != 0), true
 	case ValHost:
-		return proverHostConst(v), true
+		return proverHostConst(v)
 	}
 	return proverConst{}, false
 }

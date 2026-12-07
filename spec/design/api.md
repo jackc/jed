@@ -1702,7 +1702,9 @@ A type may claim a layout class other than `varbytes` ([host-types.md §2.1](hos
 `NewHostIntType` / `NewHostBytesType`, Rust `HostType::new_int` / `HostType::new_bytes`, TS the
 registration's `class` field; an integer-class value is built and read as an integer (Go
 `IntValue` / `HostIntValue` / `HostInt`, Rust `int_value` / `Value::host_int` / `as_host_int`, TS
-`hostIntValue` / `.int`).
+`hostIntValue` / `.int`). A `varbytes` type may instead compare by a custom key or be not comparable
+([host-types.md §2.3](host-types.md)): Go `.WithKey(key)` / `.NotComparable()`, Rust
+`.with_key(key)` / `.not_comparable()`, TS the registration's `key` and `comparable: false`.
 
 ### Scalar allocation setting
 

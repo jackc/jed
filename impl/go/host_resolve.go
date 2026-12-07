@@ -703,3 +703,30 @@ func starColumnAvailable(s *scope, ty dataType) error {
 	}
 	return nil
 }
+
+// hostArrayCtor resolves a bare ARRAY[…] constructor beside an operand of host type t: each bare
+// string literal element is read by the type's input, every other element resolves as it would
+// alone, and the elements unify as in any constructor (array-functions.md §11.5 item 15).
+func hostArrayCtor(s *scope, array exprNode, t resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	if len(array.RowItems) == 0 {
+		return resolve(s, array, nil, ag, params)
+	}
+	nodes := make([]*rExpr, len(array.RowItems))
+	elemTypes := make([]resolvedType, len(array.RowItems))
+	for i, item := range array.RowItems {
+		if item.Kind == exprLiteral && item.Literal != nil && item.Literal.Kind == literalText {
+			node, err := hostLiteralConst(t.host, item)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			nodes[i], elemTypes[i] = node, t
+			continue
+		}
+		node, ty, err := resolve(s, item, nil, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		nodes[i], elemTypes[i] = node, ty
+	}
+	return arrayCtorNode(array.RowItems, nodes, elemTypes)
+}

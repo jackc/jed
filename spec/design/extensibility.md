@@ -253,6 +253,13 @@ Two refinements over the previous draft, both from the review:
   index-corruption bug, and it is exactly what jed's no-reference-implementation stance cannot
   discover any other way.
 
+  **As built** ([layout-classes.md §13.3](layout-classes.md), [host-types.md §2.3](host-types.md)):
+  the ladder is a layout class plus hooks. A type compares by its class (Storable through Keyable
+  with no host method), or supplies only `key-encode` and jed derives `equals`, hash and `compare`
+  from the key, so the invariant above holds by construction; or it declares itself not
+  comparable, stopping at Storable as `json` does. Equatable-without-Ordered and a host `compare`
+  beside the key are not built yet.
+
 Two cross-cutting declarations the registration also carries (contracts, not methods):
 
 - **cross-core-deterministic?** — does the host assert (and the harness verify, §12) that

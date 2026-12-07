@@ -14,9 +14,10 @@ import (
 
 const hostLayoutsGoldenPageSize = 1024
 
-// hostLayoutsTableDB builds host_layouts_table.jed (format v68, spec/design/host-types.md §8) with
+// hostLayoutsTableDB builds host_layouts_table.jed (format v69, spec/design/host-types.md §8) with
 // the layouts example extension: integer- and bytes(n)-class host columns, keys, arrays, a composite
-// field, a domain, B-tree and GiST indexes, and a bytes(3) primary key. Must match
+// field, a domain, B-tree and GiST indexes, a bytes(3) primary key, and a custom-key (icase) index
+// beside a non-comparable (opaque) column. Must match
 // spec/fileformat/verify.rb's HOST_LAYOUTS_TABLE.
 func hostLayoutsTableDB(t *testing.T) *jed.Database {
 	t.Helper()
@@ -51,6 +52,9 @@ var hostLayoutsGoldenSQL = []string{
 	"CREATE INDEX t_e ON t USING gist (e)",
 	"CREATE TABLE k (k hex3 PRIMARY KEY, v ord16 DEFAULT '#9', w hex8 DEFAULT NULL, x hex3 DEFAULT 'abcdef')",
 	"INSERT INTO k (k, v) VALUES ('0a0000', '#1'), ('000a00', '#2'), ('00000a', '#3')",
+	"CREATE TABLE s (id i32 PRIMARY KEY, v icase, w opaque)",
+	"INSERT INTO s VALUES (1, 'Bb', 'x'), (2, 'a', NULL), (3, 'C', 'Y'), (4, NULL, 'z')",
+	"CREATE UNIQUE INDEX s_v ON s (v)",
 }
 
 func hostLayoutsFixturePath(t *testing.T) string {

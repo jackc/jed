@@ -28,7 +28,7 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 68 # v68: a host type's descriptor gains its layout class — ‖ u8 class ‖ u8 n (class bytes only)
+VERSION = 69 # v69: a host type descriptor's flags take bits 0–4, 0x07 (a custom key) or 0x18 (not comparable), on class varbytes; a custom-key index entry keys by the host's key (host-types.md §2.3). v68: a host type's descriptor gains its layout class — ‖ u8 class ‖ u8 n (class bytes only)
 # ‖ u8 flags (bit 6: the type registers its own GiST opclass) — and the class decides every other byte
 # rule of a code-25 value, as for the built-in type of that class (../design/host-types.md §8,
 # ../design/layout-classes.md §9): varbytes a bytea, int16/32/64 an i16/i32/i64, bytes(n) n raw bytes.
@@ -719,10 +719,14 @@ end
 # type for every byte rule but the descriptor.
 #
 # `cls` is the class's `code` in ../types/layout_classes.toml (varbytes 0, int16 2, int32 3, int64 4,
-# bytes 7), `width` the n of bytes(n), `gist` whether the type registers its own GiST opclass.
-def htype(name, component, version = 0, cls: 0, width: nil, gist: false)
-  { name: name, component: component, version: version, cls: cls, width: width, gist: gist }
+# bytes 7), `width` the n of bytes(n), `gist` whether the type registers its own GiST opclass, `kind`
+# the descriptor's flags bits 0–4 (v69, host-types.md §2.3: 0x07 a custom key, 0x18 not comparable).
+def htype(name, component, version = 0, cls: 0, width: nil, gist: false, kind: 0)
+  { name: name, component: component, version: version, cls: cls, width: width, gist: gist, kind: kind }
 end
+
+HOST_KIND_CUSTOM_KEY = 0x07
+HOST_KIND_NOT_COMPARABLE = 0x18
 
 HOST_CLASS_VARBYTES = 0
 HOST_CLASS_BYTES = 7
@@ -735,7 +739,13 @@ HOST_TYPES = { "inet" => htype("inet", "jed.example/inet", gist: true),
                "ord64" => htype("ord64", "jed.example/layouts", cls: 4),
                "hex3" => htype("hex3", "jed.example/layouts", cls: HOST_CLASS_BYTES, width: 3),
                "hex8" => htype("hex8", "jed.example/layouts", cls: HOST_CLASS_BYTES, width: 8),
-               "hex16" => htype("hex16", "jed.example/layouts", cls: HOST_CLASS_BYTES, width: 16) }.freeze
+               "hex16" => htype("hex16", "jed.example/layouts", cls: HOST_CLASS_BYTES, width: 16),
+               "icase" => htype("icase", "jed.example/layouts", kind: HOST_KIND_CUSTOM_KEY),
+               "opaque" => htype("opaque", "jed.example/layouts", kind: HOST_KIND_NOT_COMPARABLE) }.freeze
+
+# A custom-key host type's key (host-types.md §2.3), by name: the layouts extension's icase lowers ASCII
+# letters. Its B-tree key image is the key under bytea-terminated-escape.
+HOST_KEYS = { "icase" => ->(body) { body.b.tr("A-Z", "a-z") } }.freeze
 
 HOST_TYPE_CODE = 25
 HOST_FLAG_GIST = 0x40
@@ -762,7 +772,7 @@ def host_descriptor(h)
   out = u16(h[:name].bytesize) + h[:name].b + u16(h[:component].bytesize) + h[:component].b + u32(h[:version])
   out << [h[:cls]].pack("C")
   out << [h[:width]].pack("C") if h[:cls] == HOST_CLASS_BYTES
-  out << [h[:gist] ? HOST_FLAG_GIST : 0].pack("C")
+  out << [(h[:gist] ? HOST_FLAG_GIST : 0) | h[:kind]].pack("C")
 end
 
 # The built-in type names and aliases a host type may not take (host-types.md §2): every scalar and
@@ -799,13 +809,16 @@ def read_host_descriptor(buf, pos)
   end
   fb, pos = take(buf, pos, 1)
   flags = fb.getbyte(0)
-  raise "host type #{name}: flags #{flags}" unless (flags & ~HOST_FLAG_GIST).zero?
-  raise "host type #{name}: a GiST opclass on an integer class" if flags != 0 && HOST_INT_CLASSES.key?(cls)
+  kind = flags & 0x1F
+  raise "host type #{name}: flags #{flags}" unless (flags & ~(HOST_FLAG_GIST | 0x1F)).zero?
+  raise "host type #{name}: kind #{kind}" unless kind.zero? ||
+    ([HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE].include?(kind) && cls == HOST_CLASS_VARBYTES)
+  raise "host type #{name}: a GiST opclass on an integer class" if flags.anybits?(HOST_FLAG_GIST) && HOST_INT_CLASSES.key?(cls)
   raise "invalid host type name #{name.inspect}" unless name.b.match?(/\A[a-z_][a-z0-9_]*\z/) && name.bytesize <= 63
   raise "host type name #{name.inspect} is a built-in type name" if builtin_type_names.include?(name)
   raise "host type #{name} has an empty component id" if component.empty?
 
-  [htype(name, component, vb.unpack1("N"), cls: cls, width: width, gist: flags != 0), pos]
+  [htype(name, component, vb.unpack1("N"), cls: cls, width: width, gist: flags.anybits?(HOST_FLAG_GIST), kind: kind), pos]
 end
 
 # The host types the decoder has met, keyed by name: every use of a name must carry one identity.
@@ -1756,7 +1769,11 @@ HOST_LAYOUTS_TABLE = {
            { name: "k", columns: [col("k", "hex3", pk: true), col("v", "ord16", default: 9),
                                   col("w", "hex8", default: nil), col("x", "hex3", default: hex_b("abcdef"))],
              rows: [[hex_b("0a0000"), 1, nil, hex_b("abcdef")], [hex_b("000a00"), 2, nil, hex_b("abcdef")],
-                    [hex_b("00000a"), 3, nil, hex_b("abcdef")]] }]
+                    [hex_b("00000a"), 3, nil, hex_b("abcdef")]] },
+           # icase's unique index is in key order (a < Bb < C), not byte order (v69).
+           { name: "s", columns: [col("id", "i32", pk: true), col("v", "icase"), col("w", "opaque")],
+             indexes: [{ name: "s_v", cols: [1], unique: true }],
+             rows: [[1, "Bb", "x"], [2, "a", nil], [3, "C", "Y"], [4, nil, "z"]] }]
 }.freeze
 
 # The malformed-time source (v66): row 2's v is 12:34:56, which the forge overwrites with
@@ -4531,7 +4548,8 @@ def index_entry_key(table, ix, storage_key, row)
       # column's frozen collation, as every other fixture does.
       coll = ix.key?(:key_collation) ? ix[:key_collation] : (ci.is_a?(Hash) ? nil : table[:columns][ci][:collation])
       coll = nil if coll == "C"
-      body = key_body(type, v, coll)
+      hkey = !ci.is_a?(Hash) && (h = table[:columns][ci][:host]) && HOST_KEYS[h[:name]]
+      body = hkey ? enc_terminated(hkey.call(v)) : key_body(type, v, coll)
       # A DESC element's body is bitwise inverted (§2.16).
       body = body.bytes.map { |b| b ^ 0xFF }.pack("C*") if desc
       out << body

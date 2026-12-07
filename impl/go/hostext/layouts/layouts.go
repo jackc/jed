@@ -1,7 +1,7 @@
 // Package layouts is jed's test extension for host layout classes (spec/design/host-types.md §11.1):
 // one host type of each class a host may claim besides varbytes — ord16, ord32 and ord64 (the
-// integer classes) and hex3, hex8 and hex16 (bytes(n)) — with a few functions, a cast pair and an
-// operator, so the corpus can exercise every class's bytes, keys and plans. It has no PostgreSQL
+// integer classes) and hex3, hex8 and hex16 (bytes(n)) — and two varbytes types of the other kinds
+// (icase, a custom key; opaque, not comparable), with a few functions, a cast pair and an operator, so the corpus can exercise every class's bytes, keys and plans. It has no PostgreSQL
 // counterpart.
 package layouts
 
@@ -25,7 +25,28 @@ var (
 	hex3  = jed.NewHostBytesType("hex3", ComponentID, 3, hexInput(3), hexOutput)
 	hex8  = jed.NewHostBytesType("hex8", ComponentID, 8, hexInput(8), hexOutput)
 	hex16 = jed.NewHostBytesType("hex16", ComponentID, 16, hexInput(16), hexOutput)
+	// icase and opaque are varbytes types of the two kinds of host-types.md §2.3: icase compares by
+	// a custom key (its text with ASCII letters lowered), opaque is not comparable.
+	icase  = jed.NewHostType("icase", ComponentID, textInput, textOutput).WithKey(icaseKey)
+	opaque = jed.NewHostType("opaque", ComponentID, textInput, textOutput).NotComparable()
 )
+
+// textInput keeps any text as written: the body is its UTF-8.
+func textInput(text string) ([]byte, error) { return []byte(text), nil }
+
+func textOutput(body []byte) string { return string(body) }
+
+// icaseKey is the body with ASCII A–Z lowered.
+func icaseKey(body []byte) []byte {
+	k := make([]byte, len(body))
+	for i, c := range body {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		k[i] = c
+	}
+	return k
+}
 
 // errInput makes the engine raise its 22P02 for the text.
 var errInput = errors.New("invalid input")
@@ -127,9 +148,9 @@ func functions() []function {
 	return fs
 }
 
-// Register adds the six types, their functions, the i64/ord64 casts and `ord64 + i64` to b.
+// Register adds the eight types, their functions, the i64/ord64 casts and `ord64 + i64` to b.
 func Register(b *jed.EnvironmentBuilder) error {
-	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16} {
+	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque} {
 		if err := b.RegisterType(t); err != nil {
 			return err
 		}

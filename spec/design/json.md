@@ -294,7 +294,10 @@ with jsonpath's own escape set ([jsonpath.md](jsonpath.md) §2.1).
   jed matches it. `=` / `<>` / `<` / `ORDER BY` / `DISTINCT` / `GROUP BY` on `json` raise
   **`42883`** (no operator) at resolve time; a `json` `PRIMARY KEY` / index / `UNIQUE`
   raises **`0A000`** (no key encoding). Only whole-value `IS [NOT] NULL` works. `json` joins
-  `float` as a non-comparable / non-keyable scalar — recorded in its `scalars.toml` row.
+  `float` as a non-comparable / non-keyable scalar — recorded in its `scalars.toml` row
+  (`equality = "none"`, `order = "none"`). The engine answers from that rule, not from the type's
+  name, so `jsonpath` and a non-comparable host type answer the same way with their own names
+  ([host-types.md §2.3](host-types.md), [layout-classes.md §13.3](layout-classes.md)).
 
 - **`jsonb` IS comparable** — PostgreSQL's total btree order, implemented as a hand-written
   **recursive comparator** in each core's value module (`eq3`/`lt3`/`gt3`), like

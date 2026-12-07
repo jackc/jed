@@ -871,6 +871,10 @@ func scalarColType(s scalarType) colType {
 // depth-bounded (MAX_COMPOSITE_DEPTH) at CREATE TYPE (spec/design/composite.md §3).
 func (ct colType) keyable() bool {
 	switch {
+	case ct.Host != nil:
+		// A host type keys by its class or its custom key; a non-comparable one has no key
+		// (host-types.md §2.3).
+		return ct.Host.comparable()
 	case ct.Composite:
 		for _, f := range ct.Fields {
 			if !f.Type.keyable() {
@@ -888,6 +892,9 @@ func (ct colType) keyable() bool {
 		// A scalar- or enum-element array is keyable (float included); an array-of-composite is not.
 		if ct.Elem.Enum != nil {
 			return true
+		}
+		if ct.Elem.Host != nil {
+			return ct.Elem.Host.comparable()
 		}
 		return ct.Elem.Composite == false && ct.Elem.RangeElem == nil && ct.Elem.Elem == nil &&
 			ct.Elem.Scalar.IsKeyable()

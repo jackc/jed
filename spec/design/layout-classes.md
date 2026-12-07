@@ -466,8 +466,9 @@ The class byte is the class's `code` in [../types/layout_classes.toml](../types/
 Step 2 landed the class byte (`format_version` 68, [host-types.md §8](host-types.md)) and bit 6,
 which says the type registers its own GiST opclass: a `bytes(n)` type without one takes the scalar
 `=` opclass, whose bounds differ from a host opclass's, so a file must say which one its GiST
-indexes use even when the type is not registered. Bits 0–5 are written `0` and must read `0`; the
-typmod bytes wait for step 5.
+indexes use even when the type is not registered. Step 4 landed bits 0–4 (`format_version` 69,
+§13.3): `0x07` for a custom key, `0x18` for a non-comparable type. Bit 5 is written `0` and must
+read `0`; the typmod bytes wait for step 5.
 
 - Every byte rule then follows the class: a host type of class `bytes(16)` has `uuid`'s value
   codec body, leaf slot, key and elision; one of class `int64` has `i64`'s, including kinds 1
@@ -633,6 +634,28 @@ Step 3 decides what "preloaded" means; step 7 reuses it for every further type.
    value forms. They are the API layer's mapping to and from the preloaded type, not engine arms.
 7. **Pass bar** (§13 step 3): goldens byte-identical, the corpus and its costs unchanged, no
    `bench:diff` regression. Each core may land on its own, Go first.
+
+### 13.3 Step 4: custom keys and non-comparable types
+
+Step 4 decides how much of §4 and §5 a host needs now, taking the combinations a built-in type
+already has ([host-types.md §2.3](host-types.md)):
+
+1. **Three kinds, not a free product of properties.** `class` (every property `class`), **custom
+   key** (`equality`, `order` and `key` all `custom`: `bpchar`'s shape) and **not comparable**
+   (`equality` and `order` `none`: `json`'s). Equality without order, and a custom order over class
+   equality, have no built-in precedent and wait for a type that needs them.
+2. **The key is the one method.** A custom-key type supplies only `key_encode`; jed derives
+   `equal`, `hash` and `compare` from it (`equal` iff keys equal, `compare` is `memcmp` of keys),
+   so §5's invariant holds by construction. `equal`, `hash` and `compare` as host methods are a
+   later fast path, needed only if deriving them from the key proves slow.
+3. **`varbytes` only.** §5's table: the fixed-width classes compare by class and need no hook.
+4. **Non-comparability is a type property, one path for every type.** The engine's `json` checks
+   become checks of the `equality`/`order` rule (`none`), so `json`, `jsonpath` and a
+   non-comparable host type answer through the same code, each with its own name. `json`'s codes
+   and messages do not move.
+5. **Cost and format.** A custom comparison charges the class's comparison over the bodies; the
+   key call is host code (§10's declared per-method rule is a follow-on). The descriptor's bits 0–4
+   record the kind (§9, `format_version` 69), and a differing kind makes the type unavailable.
 
 ## 14. Decisions and open questions
 

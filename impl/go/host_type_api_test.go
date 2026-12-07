@@ -398,3 +398,85 @@ func testHostBytesWideKey(t *testing.T, n int) {
 		t.Fatalf("after update: %q", got)
 	}
 }
+
+// TestHostTypeKeyKinds: the custom-key and not-comparable registration errors, and a reopen under a
+// registration of a different kind (host-types.md §2.3, §9): the recorded kind is part of the layout,
+// so a mismatch makes the type unavailable while the table's other columns stay readable.
+func TestHostTypeKeyKinds(t *testing.T) {
+	in := func(s string) ([]byte, error) { return []byte(s), nil }
+	out := func(b []byte) string { return string(b) }
+	lower := func(b []byte) []byte { return []byte(strings.ToLower(string(b))) }
+	iin := func(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
+	iout := func(v int64) string { return strconv.FormatInt(v, 10) }
+	for _, c := range []struct {
+		ty   *jed.HostType
+		want string
+	}{
+		{jed.NewHostType("k", "test/k", in, out).WithKey(lower).NotComparable(), "a custom key and not comparable cannot be combined"},
+		{jed.NewHostBytesType("k", "test/k", 4, in, out).WithKey(lower), "needs layout class varbytes"},
+		{jed.NewHostIntType("k", "test/k", jed.HostInt32, iin, iout).NotComparable(), "needs layout class varbytes"},
+	} {
+		err := jed.NewEnvironmentBuilder().RegisterType(c.ty)
+		var ee *jed.EngineError
+		if !errors.As(err, &ee) || ee.State.Code() != "22023" || !strings.Contains(ee.Message, c.want) {
+			t.Errorf("got %v, want 22023 %q", err, c.want)
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "k.jed")
+	env := func(ty *jed.HostType) *jed.Environment {
+		b := jed.NewEnvironmentBuilder()
+		if err := b.RegisterType(ty); err != nil {
+			t.Fatal(err)
+		}
+		return b.Build()
+	}
+	keyed := func() *jed.HostType { return jed.NewHostType("ci", "test/ci", in, out).WithKey(lower) }
+	db, err := jed.Create(path, jed.CreateOptions{Open: jed.OpenOptions{Environment: env(keyed())}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{"CREATE TABLE t (id i32 PRIMARY KEY, v ci)", "INSERT INTO t VALUES (1, 'A'), (2, 'b')"} {
+		if _, err := db.Exec(context.Background(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	for _, c := range []struct {
+		ty   *jed.HostType
+		want string
+	}{
+		{jed.NewHostType("ci", "test/ci", in, out), "written with layout varbytes with a custom key, but layout varbytes is registered"},
+		{jed.NewHostType("ci", "test/ci", in, out).NotComparable(), "written with layout varbytes with a custom key, but layout varbytes, not comparable is registered"},
+	} {
+		db, err := jed.Open(path, jed.OpenOptions{Environment: env(c.ty)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Query(context.Background(), "SELECT v FROM t")
+		var ee *jed.EngineError
+		if !errors.As(err, &ee) || ee.State.Code() != "XX002" || !strings.Contains(ee.Message, c.want) {
+			t.Errorf("got %v, want XX002 %q", err, c.want)
+		}
+		rows, err := db.Query(context.Background(), "SELECT id FROM t")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows.Close()
+		db.Close()
+	}
+	// The matching registration reads the key's order back.
+	db, err = jed.Open(path, jed.OpenOptions{Environment: env(keyed())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.Query(context.Background(), "SELECT id FROM t WHERE v = 'a'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() || rows.Row()[0].String() != "1" {
+		t.Fatalf("lookup by key: %v", rows.Err())
+	}
+}

@@ -906,6 +906,12 @@ func (k *integrityChecker) resolveForAgreement(table *catTable, def indexDef) (r
 	if def.Kind == indexGist && !gistOpsUsable(gistOpclassesFor(def.columnOrdinals(), table.Columns)) {
 		return resolvedIndex{}, IntegritySkipMissingHostType, nil
 	}
+	// Nor can a key over a custom-key host type whose key code is not registered (host-types.md §2.3, §9).
+	for _, c := range def.columnOrdinals() {
+		if c >= 0 && c < len(table.Columns) && table.Columns[c].Type.customKeyUnavailable() {
+			return resolvedIndex{}, IntegritySkipMissingHostType, nil
+		}
+	}
 	rindex, err := k.engine().resolveIndex(table, def)
 	if err != nil {
 		var ee *EngineError

@@ -781,8 +781,8 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			if gr.isColumn {
 				// `json` has no equality operator (PG ships no hash/btree opclass — spec/design/json.md
 				// §5), so GROUP BY a json column is 42883. jsonb IS groupable.
-				if s.columnAt(gr.index).Type.IsJson() {
-					return nil, newError(UndefinedFunction, "could not identify an equality operator for type json").noHint().
+				if ct := s.columnAt(gr.index).Type; !ct.equatable() {
+					return nil, newError(UndefinedFunction, "could not identify an equality operator for type "+ct.CanonicalName()).noHint().
 						withPosition(int32(exprLocation(*key)))
 				}
 				idx = gr.index
@@ -809,8 +809,8 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 						return nil, err
 					}
 				}
-				if gr.ty.kind == rtJson {
-					return nil, newError(UndefinedFunction, "could not identify an equality operator for type json").noHint().
+				if !gr.ty.equatable() {
+					return nil, newError(UndefinedFunction, "could not identify an equality operator for type "+rtName(gr.ty)).noHint().
 						withPosition(int32(exprLocation(*key)))
 				}
 				// Reuse an identical expression key already registered (`GROUP BY a+b, a+b`).
@@ -1005,10 +1005,10 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	// 42883. jsonb IS distinguishable (its btree equality, §5).
 	if sel.Distinct && len(sel.DistinctOn) == 0 {
 		for i, t := range columnTypes {
-			if t.kind == rtJson {
+			if !t.equatable() {
 				// Reported at that select item (spec/design/error-fields.md §10.2), when the list has no
 				// `*` expansion to shift the columns.
-				return nil, newError(UndefinedFunction, "could not identify an equality operator for type json").noHint().
+				return nil, newError(UndefinedFunction, "could not identify an equality operator for type "+rtName(t)).noHint().
 					withPosition(int32(distinctItemLocation(sel.Items, i)))
 			}
 		}
@@ -1197,8 +1197,8 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				if rerr != nil {
 					return nil, rerr
 				}
-				if ty.kind == rtJson {
-					return nil, orderJSONError(key, appendedOn)
+				if !ty.equatable() {
+					return nil, orderJSONError(key, appendedOn, rtName(ty))
 				}
 				var coll *compiledCollation
 				if key.Collation != "" {
@@ -1218,8 +1218,8 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			}
 			// `json` has no ordering operator (PG ships no btree opclass — spec/design/json.md §5):
 			// ORDER BY a json column is 42883. jsonb IS orderable (its btree total order, §5).
-			if s.columnOf(r).Type.IsJson() {
-				return nil, orderJSONError(key, appendedOn)
+			if ct := s.columnOf(r).Type; !ct.equatable() {
+				return nil, orderJSONError(key, appendedOn, ct.CanonicalName())
 			}
 			idx := r.index
 			// The sort key's collation (spec/design/collation.md §1/§7). An explicit COLLATE must be on a
@@ -1300,8 +1300,8 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		// row, evaluated against the outer-row environment still in scope when materializeOrderExprs
 		// runs. PostgreSQL accepts it; it is a degenerate (constant) leading key.
 		// A non-orderable result type — json (no btree opclass) — is 42883; jsonb orders.
-		if ty.kind == rtJson {
-			return nil, orderJSONError(key, appendedOn)
+		if !ty.equatable() {
+			return nil, orderJSONError(key, appendedOn, rtName(ty))
 		}
 		// The collation of an expression key (collation.md §1): an explicit trailing COLLATE (rare —
 		// parseExpr usually absorbs one into the key) must be on a text key (42804); otherwise it is
@@ -2232,12 +2232,12 @@ func distinctOnOrder(orderBy, on []orderKey, items selectItems, s *scope) ([]ord
 // orderJSONError is a json sort key's 42883 (json has no btree opclass — json.md §5), at the key.
 // An appended DISTINCT ON key has no ORDER BY spelling, so PostgreSQL reports it as the grouping's
 // missing equality operator (grammar.md §11.1).
-func orderJSONError(key orderKey, appendedOn bool) error {
+func orderJSONError(key orderKey, appendedOn bool, typeName string) error {
 	if appendedOn {
-		return newError(UndefinedFunction, "could not identify an equality operator for type json").noHint().
+		return newError(UndefinedFunction, "could not identify an equality operator for type "+typeName).noHint().
 			withPosition(int32(key.location()))
 	}
-	return newError(UndefinedFunction, "could not identify an ordering operator for type json").
+	return newError(UndefinedFunction, "could not identify an ordering operator for type "+typeName).
 		hinted(hintNoOrderingOperator).withPosition(int32(key.location()))
 }
 

@@ -553,12 +553,10 @@ func (t dataType) ScalarTy() scalarType {
 			"path must branch before this point (spec/design/enum.md)")
 	}
 	if t.Host != nil {
-		// A preloaded type is the scalar its stable type code names (uuid: bytes(16), code 8,
-		// spec/design/host-types.md §2.2); a host-registered type answers bytea here, as before.
-		if t.Host.preloaded() {
-			return t.Host.entry.scalar
-		}
-		return scalarBytea
+		// A host type takes every byte rule of its class's carrier scalar (host-types.md §8): bytea
+		// for varbytes, the integer of an integer class, uuid for bytes(n) — the preloaded uuid's own
+		// scalar (§2.2).
+		return hostClassCarrier(hostClassOfCode[t.Host.ClassCode])
 	}
 	return t.Scalar
 }
@@ -701,6 +699,26 @@ func (t dataType) IsInterval() bool { return t.isScalar() && t.Scalar.IsInterval
 
 // IsJson reports whether this is the scalar json type (false for a composite/array).
 func (t dataType) IsJson() bool { return t.isScalar() && t.Scalar.IsJson() }
+
+// equatable reports a type with an equality, and so an order (layout-classes.md §13.3): false for
+// a scalar whose scalars.toml row says `equality = "none"` (json, jsonpath) and a host type
+// registered not comparable (host-types.md §2.3). A container is not looked into.
+func (t dataType) equatable() bool {
+	if t.Host != nil {
+		return t.Host.Kind != hostKindNotComparable
+	}
+	return !t.isScalar() || t.Scalar.hasEquality()
+}
+
+// customKeyUnavailable reports a host type, or an array of one, recorded with a custom key whose host
+// code this environment lacks (host-types.md §2.3, §9): its keys cannot be derived.
+func (t dataType) customKeyUnavailable() bool {
+	h := t.Host
+	if t.Array != nil {
+		h = t.Array.Host
+	}
+	return h != nil && h.Kind == hostKindCustomKey && (h.entry == nil || h.entry.key == nil)
+}
 
 // IsJsonb reports whether this is the scalar jsonb type (false for a composite/array).
 func (t dataType) IsJsonb() bool { return t.isScalar() && t.Scalar.IsJsonb() }

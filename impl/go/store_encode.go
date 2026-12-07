@@ -1282,6 +1282,14 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 		if value.hostType().class() == layoutBytes {
 			return []byte(value.str()), nil
 		}
+		// A custom-key type keys by its key, under the same framing (host-types.md §2.3); without
+		// its host code (an unavailable type, §9) it has no key.
+		if e := value.hostType(); e.customKey() && e.key == nil {
+			return nil, e.unavailableErr()
+		}
+		if k, ok := hostKeyBytes(value); ok {
+			return encodeTerminated(k), nil
+		}
 		return encodeTerminated([]byte(value.str())), nil
 	case ValBytea:
 		return encodeTerminated([]byte(value.str())), nil
@@ -1461,7 +1469,7 @@ func isKeyableScalarType(s scalarType) bool {
 // keyable — the array key admits only scalar elements, so array-of-composite stays 0A000 even though
 // the bare composite container is now itself keyable (§2.15).
 func isArrayKeyable(ty dataType) bool {
-	return ty.Array != nil && (ty.Array.Enum != nil || ty.Array.Host != nil || (ty.Array.isScalar() && isKeyableScalarType(ty.Array.Scalar)))
+	return ty.Array != nil && (ty.Array.Enum != nil || ty.Array.Host != nil && ty.Array.equatable() || (ty.Array.isScalar() && isKeyableScalarType(ty.Array.Scalar)))
 }
 
 // fkProbeKind tags which physical tree a built foreign-key probe addresses.
