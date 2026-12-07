@@ -2465,6 +2465,16 @@ minimum: Go +1.02%, Rust −0.04%, TS +0.00%. The four lanes slower in both roun
 `window_pushdown_pk_residual` +6%) were re-run three times alternating, Go pinned to one core: each
 was within ±0.5%.
 
+### Type modifiers for host types (layout-classes.md §13.5)
+
+Step 5b adds a typmod field to a host type reference, a check for a host typmod on store (taken only
+when a column's type carries one) and format v70's descriptor bit. The same 51 lanes ran twice,
+alternating base (`79f587006`, step 5a, over v69 datasets) and after (`5d2210f24`, over v70
+datasets); every checksum agrees. Geomean of the per-lane minimum: Go +0.89%, Rust −0.59%, TS
+−1.00%. The six Go lanes slower in both rounds (`distinct_on_pk_limit`, `uuid_order_by_limit`,
+`text_union`, `setop_pushdown_pk_residual`, `group_by_agg_multi_key`, `decimal_order_by_limit`, +8%
+to +27% by minimum) were re-run three times alternating, pinned to one core: each was within ±2%.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
