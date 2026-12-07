@@ -849,7 +849,7 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 					newRow[a.idx] = NullValue()
 					continue
 				}
-				checked, err := a.check(raw, db.inputZone())
+				checked, err := a.check(raw, db.meteredInputZone(meter))
 				if err != nil {
 					return stampTable(err, table.Name)
 				}

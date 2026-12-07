@@ -1707,7 +1707,12 @@ registration's `class` field; an integer-class value is built and read as an int
 `.with_key(key)` / `.not_comparable()`, TS the registration's `key` and `comparable: false`. Any
 type may declare PostgreSQL's category and preferred flag ([host-types.md §2.4](host-types.md)):
 Go `.WithCategory(c)` / `.Preferred()`, Rust `.with_category(c)` / `.preferred()`, TS the
-registration's `category` and `preferred`.
+registration's `category` and `preferred`. A non-preloaded type may take PostgreSQL's type
+modifier, `bounded(3)` ([host-types.md §2.5](host-types.md)), by registering `typmod_in`,
+`typmod_out` and `typmod_apply` together: Go `.WithTypmod(in, out, apply)` for a bytes class and
+`.WithIntTypmod(in, out, apply)` for an integer class (the function types `HostTypmodIn`,
+`HostTypmodOut`, `HostTypmodApply`, `HostIntTypmodApply`), Rust `.with_typmod` / `.with_int_typmod`,
+TS the registration's `typmod`. A result column's type names no typmod, as for a built-in type.
 
 ### Scalar allocation setting
 

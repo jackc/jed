@@ -278,6 +278,21 @@ func valueTypmodHolds(ct colType, tm typmod, v Value, name string, iz *inputZone
 		return true, nil
 	case ct.RangeElem != nil || ct.Enum != nil:
 		return true, nil
+	case ct.Host != nil:
+		// A host typmod (host-types.md §2.5): the store's typmod_apply (explicit false) must succeed
+		// and leave the value as it is. An unavailable type is the column's skip, not this check's.
+		if tm.Host == nil || ct.Host.unavailable != "" || v.kind != ValHost {
+			return true, nil
+		}
+		stored, err := ct.Host.applyTypmod(v, *tm.Host, false)
+		if err != nil {
+			var ee *EngineError
+			if !errors.As(err, &ee) {
+				return false, err
+			}
+			return false, nil
+		}
+		return bytes.Equal(encodeValue(ct, v), encodeValue(ct, stored)), nil
 	}
 	// A scalar (a fixed-width decimal slot always reads at the column's scale, so its only violation
 	// is a magnitude of 10^p or more — format.md v51).

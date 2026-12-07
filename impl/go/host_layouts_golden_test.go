@@ -14,10 +14,11 @@ import (
 
 const hostLayoutsGoldenPageSize = 1024
 
-// hostLayoutsTableDB builds host_layouts_table.jed (format v69, spec/design/host-types.md §8) with
+// hostLayoutsTableDB builds host_layouts_table.jed (format v70, spec/design/host-types.md §8) with
 // the layouts example extension: integer- and bytes(n)-class host columns, keys, arrays, a composite
-// field, a domain, B-tree and GiST indexes, a bytes(3) primary key, and a custom-key (icase) index
-// beside a non-comparable (opaque) column. Must match
+// field, a domain, B-tree and GiST indexes, a bytes(3) primary key, a custom-key (icase) index
+// beside a non-comparable (opaque) column, and columns with typmods (bounded(3), step64(10),
+// bounded(2)[]). Must match
 // spec/fileformat/verify.rb's HOST_LAYOUTS_TABLE.
 func hostLayoutsTableDB(t *testing.T) *jed.Database {
 	t.Helper()
@@ -55,6 +56,8 @@ var hostLayoutsGoldenSQL = []string{
 	"CREATE TABLE s (id i32 PRIMARY KEY, v icase, w opaque)",
 	"INSERT INTO s VALUES (1, 'Bb', 'x'), (2, 'a', NULL), (3, 'C', 'Y'), (4, NULL, 'z')",
 	"CREATE UNIQUE INDEX s_v ON s (v)",
+	"CREATE TABLE m (id i32 PRIMARY KEY, b bounded(3), s step64(10), bs bounded(2)[])",
+	"INSERT INTO m VALUES (1, 'abc', '#17', '{ab,c}'), (2, NULL, '#-25', NULL), (3, 'x', NULL, '{NULL,xy}')",
 }
 
 func hostLayoutsFixturePath(t *testing.T) string {
@@ -109,6 +112,7 @@ func TestHostLayoutsGoldenRead(t *testing.T) {
 		{"SELECT id FROM t WHERE d > '7000000000000000' ORDER BY d", "#7; #6; #5"},
 		{"SELECT id FROM t WHERE e = '00000000000000000000000000000002'", "#2"},
 		{"SELECT k, v FROM k ORDER BY k", "00000a|#3; 000a00|#2; 0a0000|#1"},
+		{"SELECT id, b, s, bs FROM m ORDER BY id", "1|abc|#10|{ab,c}; 2|NULL|#-20|NULL; 3|x|NULL|{NULL,xy}"},
 	} {
 		if got := queryJoined(t, db, c.sql); got != c.want {
 			t.Errorf("%s\n got: %s\nwant: %s", c.sql, got, c.want)

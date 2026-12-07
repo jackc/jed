@@ -1686,7 +1686,13 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		if v.kind == ValNull {
 			return v, nil
 		}
-		return coerceForStore(v, *e.assignTy, e.assignTm, false, e.assignCol, env.exec.inputZone())
+		return coerceForStore(v, *e.assignTy, e.assignTm, false, e.assignCol, env.exec.meteredInputZone(m))
+	case reHostTypmod:
+		v, err := e.operand.eval(row, env, m)
+		if err != nil {
+			return Value{}, err
+		}
+		return e.evalHostTypmod(v, m)
 	case reDomainCoerce:
 		// A cast to a domain (spec/design/domain.md §4): the base conversion, then the domain's check
 		// plan. A domain cast is one operator_eval; the plan charges only its checks.

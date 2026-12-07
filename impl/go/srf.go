@@ -1043,7 +1043,8 @@ func catalogTypeText(ty dataType, dec *decimalTypmod, vlen *uint32, temporal *te
 		return ty.Enum.Name
 	}
 	if ty.Host != nil {
-		return ty.Host.Name
+		// A host use's typmod renders by typmod_out (`bounded(3)`, host-types.md §2.5).
+		return hostRefName(ty.Host)
 	}
 	// timestamp(3), timestamptz(0), interval day to second(3), interval(2) — the canonical name with
 	// PostgreSQL's format_type modifier spelling.

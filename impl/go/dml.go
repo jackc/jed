@@ -2966,7 +2966,7 @@ func (db *engine) buildInsertRow(table *catTable, colTypes []colType, provided [
 			row[i] = NullValue()
 			continue
 		}
-		v, err := coerceForStore(candidate, colTypes[i], columnTypmod(&col), col.NotNull, col.Name, db.inputZone())
+		v, err := coerceForStore(candidate, colTypes[i], columnTypmod(&col), col.NotNull, col.Name, db.meteredInputZone(meter))
 		if err != nil {
 			err = assignmentHint(stampTable(err, table.Name))
 			if p := provided[i]; p >= 0 {
@@ -3581,7 +3581,7 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 				newRow[ap.idx] = NullValue()
 				continue
 			}
-			checked, err := ap.check(raw, db.inputZone())
+			checked, err := ap.check(raw, db.meteredInputZone(meter))
 			if err != nil {
 				return 0, nil, stampTable(err, relation)
 			}
@@ -5267,7 +5267,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 				newRow[p.idx] = NullValue()
 				continue
 			}
-			checked, err := p.check(raw, db.inputZone())
+			checked, err := p.check(raw, db.meteredInputZone(meter))
 			if err != nil {
 				return outcome{}, stampTable(err, table.Name)
 			}

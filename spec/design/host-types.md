@@ -105,9 +105,9 @@ first. `CREATE TYPE` or `CREATE DOMAIN` of a registered host type's name is `427
 it is `2BP01` *cannot drop type inet because it is registered by the host* (with or without
 `IF EXISTS`, PostgreSQL's answer for a system type), and `ALTER TYPE` / `DROP DOMAIN` of it are
 `42809`. A type
-modifier on a host type (`inet(3)`) is `0A000` *a type modifier is not supported for type inet*, as on
-every built-in type that takes none (a recorded divergence from PostgreSQL's `42601`,
-[layout-classes.md §13.1](layout-classes.md)). There
+modifier on a host type that registers no typmod (`inet(3)`, §2.5) is `0A000` *a type modifier is
+not supported for type inet*, as on every built-in type that takes none (a recorded divergence from
+PostgreSQL's `42601`, [layout-classes.md §13.1](layout-classes.md)). There
 is no range over a host type.
 
 ### 2.1 The layout class
@@ -249,6 +249,73 @@ are `U`, …); a preloaded type takes its built-in's pair.
 The pair is not recorded in the file (§8). It steers two things only, both where a host type takes
 part: choosing among host candidates for an unknown argument (§6.2) and unifying types (§5.3).
 Built-in overload resolution never reads it ([functions.md §9.1](functions.md)).
+
+### 2.5 Type modifiers
+
+A type may take PostgreSQL's **type modifier** (typmod) — `bounded(3)`, as `varchar(3)` — by
+registering three functions together ([layout-classes.md §13.5](layout-classes.md)):
+
+- **`typmod_in`** — the modifiers → a typmod: a non-negative `i32`, or an error. The modifiers are
+  the integer constants written in parentheses after the name — one or two, as the grammar's
+  `type_name` takes for every type (a third is `42601`) — passed as `i64`s, a sign included. It is
+  the host's to reject a count or value it does not take (as PostgreSQL's `varchar(-1)` is the
+  type's own `22023`); its jed error is raised as is, any other error as `22023` *invalid type
+  modifier for type NAME*, and a negative result is `22023` *typmod_in for type NAME returned a
+  negative typmod*. It runs when the statement is resolved, so a constant's cast reports it even
+  where no row is read.
+- **`typmod_out`** — a typmod → the text that follows the name wherever jed names the type with
+  its modifier (`(3)`). It cannot fail.
+- **`typmod_apply`** — a value, a typmod and whether the context is explicit → the value coerced to
+  the typmod, or an error. It takes and returns the value in its class's host form: the body for
+  `varbytes` and `bytes(n)`, an `i64` for an integer class (§2.1). Its error is raised as a host
+  function's is (§4); a result its class cannot hold is the class's error, as for a host function's
+  result (`22003` outside an integer class's range, `22000` for a `bytes(n)` body of another width).
+
+| | Go | Rust | TS |
+|---|---|---|---|
+| bytes classes | `.WithTypmod(in, out, apply)`, apply `func(body []byte, typmod int32, explicit bool) ([]byte, error)` | `.with_typmod(in, out, apply)`, apply `Fn(&[u8], i32, bool) -> Result<Vec<u8>>` | `typmod?: { in, out, apply }`, apply `(body: Uint8Array, typmod: number, explicit: boolean) => Uint8Array` |
+| integer classes | `.WithIntTypmod(in, out, apply)`, apply `func(v int64, typmod int32, explicit bool) (int64, error)` | `.with_int_typmod(in, out, apply)`, apply `Fn(i64, i32, bool) -> Result<i64>` | the same `typmod` field, apply `(v: bigint, typmod: number, explicit: boolean) => bigint` |
+| `typmod_in` / `typmod_out` | `func(mods []int64) (int32, error)` / `func(typmod int32) string` | `Fn(&[i64]) -> Result<i32>` / `Fn(i32) -> String` | `(mods: bigint[]) => number` (throw to fail) / `(typmod: number) => string` |
+
+The apply form must match the type's class: the other one, or a typmod on a preloaded type, is
+`22023` at registration. All three must be pure (§10).
+
+**Where it applies**, as PostgreSQL applies a length coercion:
+
+| Context | `explicit` |
+|---|---|
+| a value stored into a column, composite field, domain base or array element declared with a typmod (`INSERT`, `UPDATE`, `MERGE`, `ON CONFLICT`, a `DEFAULT`, a generated column) | false |
+| `CAST(x AS H(3))`, `x::H(3)`, a typed literal `H(3) '…'` | true |
+| a registered cast whose target is written with a typmod (§5.2) | as the cast's context |
+
+An array value applies it to each non-NULL element; NULL is never passed. A cast that names the
+typmod its operand already has (`x::H(3)` of a column declared `H(3)`, or of an `H(3)` cast) is not
+applied again, as PostgreSQL skips a length coercion to the typmod an expression has. A store
+calls it for every non-NULL value it writes to a declared typmod, whatever expression the value came
+from — a compatibility pin ([spec-tiers.md](spec-tiers.md)): the store coerces a value, not an
+expression, so `INSERT … SELECT` from an `H(3)` column into an `H(3)` column calls it again, where
+PostgreSQL would not (the result is the same for an apply that is idempotent, as a length coercion
+is). An `UPDATE` calls it only for the columns it sets. A `DEFAULT` is checked when it is applied,
+not when the table is created, as PostgreSQL's `varchar(n) DEFAULT '…'` is; a stored generated column
+is coerced as it is stored, a virtual one where it is read.
+
+Comparison, unification, function matching and the I/O casts ignore the typmod, as in PostgreSQL;
+a set-operation or `VALUES` column keeps a typmod its inputs agree on ([create-table-as.md
+§2](create-table-as.md)), so `CREATE TABLE … AS` and a view's column take it. A function result
+has none.
+
+**Cost.** Each call charges one `operator_eval` — a cast's or typed literal's as its node's, a
+store's at the store — so an untrusted statement cannot buy host work for free. That is one more
+than a built-in store pays, whose length check is not an expression node. A cast over constants
+folds at plan time ([planner.md §3.7](planner.md): it is host code under the §10 purity rule) and charges
+nothing at run time.
+
+**Rendering.** jed names the type `name` + `typmod_out` wherever it names a built-in type with its
+modifier: `jed_columns.type`, `jed_type_fields.type`, a view's columns, and EXPLAIN, which renders
+the explicit coercion as `cast(x as H(3))` (`cast(x as H(3)[])` over an array). The host API's
+result column types carry no typmod, as for a built-in type. The integrity check
+([integrity-check.md](integrity-check.md)) reports a stored value that `typmod_apply` with
+`explicit` false would reject or change as a `typmod_violation`.
 
 ## 3. Values
 
@@ -583,7 +650,7 @@ whose acceptance is a follow-on — is `42704` *operator class "x" does not exis
 it. (PostgreSQL's `inet` has no *default* GiST opclass, so a PostgreSQL index needs the name; jed
 accepts it with or without.)
 
-## 8. Format (`format_version` 69)
+## 8. Format (`format_version` 70)
 
 The *Stable type codes* have **`25` = host type**, legal wherever a type is persisted: a column, a
 composite field, an array element descriptor, and a domain's base. After the code (in a column, in
@@ -592,7 +659,7 @@ its typmod slot) comes the type's descriptor
 
 ```
 u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version
-‖ u8 class ‖ u8 n (class bytes only) ‖ u8 flags
+‖ u8 class ‖ u8 n (class bytes only) ‖ u8 flags ‖ i32 typmod (bit 5 only)
 ```
 
 `name` is a valid host type name (§2) and `component_id` non-empty. `class` is the class's `code`
@@ -602,10 +669,12 @@ is set when the type registers its own GiST opclass (§7), which fixes the bound
 index over it (the host's `u16 len ‖ bytes`, or the scalar `=` opclass's `[min, max]` key pair,
 [gist.md §6](gist.md)). Bits 0–4 record §2.3's kind (`format_version` 69): a custom key is
 bits 0, 1 and 2 (`0x07`: custom equality, order and key), a non-comparable type bits 3 and 4
-(`0x18`: not equatable, not orderable); a class type sets none of them. Bit 5 (typmod) and bit 7
-are `0`. A class a host may not claim, a width outside `1 … 255`, a set of bits 0–4 other than
-those three, either kind on a class other than `varbytes`, bit 5 or 7, bit 6 on an integer class,
-or a bad name or component is `XX001`.
+(`0x18`: not equatable, not orderable); a class type sets none of them. Bit 5 (`format_version`
+70) is set when this use of the type carries a typmod (§2.5: a column, field, element or domain base
+declared `H(3)`), and the typmod follows as a big-endian `i32`. Bit 7 is `0`. A class a host may not
+claim, a width outside `1 … 255`, a set of bits 0–4 other than those three, either kind on a class
+other than `varbytes`, bit 7, bit 6 on an integer class, a negative typmod, or a bad name or
+component is `XX001`.
 
 **The class decides every other byte rule**, the same as for the built-in type of that class: the
 value codec, the leaf regions, large values, the key encoding (and whether a primary-key member is
@@ -632,14 +701,16 @@ text, as before. A `bytes(n)` default is `0x00` and its `n` bytes, and `NULL` is
 
 A file records each host type's identity where it is used (§8). When a database is opened, a
 persisted host type whose name is not registered, or whose registered `component_id`, `version`,
-layout class (with its width), kind (§2.3) or GiST-opclass flag (§8) differs, is **unavailable**
+layout class (with its width), kind (§2.3) or GiST-opclass flag (§8) differs, or a use recorded
+with a typmod (§2.5) of a type now registered without one, is **unavailable**
 for that handle. The database opens; the verdict is per object
 ([extensibility.md §11](extensibility.md)):
 
 - A statement that **references a column** whose type is or contains an unavailable host type
   (`SELECT *` included) is `XX002` *type "inet" is not available: …* naming the reason (not
   registered / registered with a different component or version / registered with a different
-  layout).
+  layout / *the database was written with a type modifier, but the registered type takes none*).
+  A type registered with a typmod reads a use recorded without one as it was: an unmodified use.
 - A **write** to a table with such a column (`INSERT`, `UPDATE`, `DELETE`, `MERGE`) is `XX002`, as
   are `CREATE INDEX` on the table, `REINDEX` of it, and every `ALTER TABLE` of it except one whose
   every action is `DROP COLUMN` of an unavailable column.
@@ -756,7 +827,17 @@ Two `varbytes` types exercise §2.3's kinds:
 | `icase` | custom key: the body with ASCII `A`–`Z` lowered, so `'Abc' = 'aBC'` and `'a' < 'B'` | any text, kept as written (the body is its UTF-8) |
 | `opaque` | not comparable | any text, kept as written |
 
-A third `varbytes` type exercises §2.4, §5.2 and §5.3 beside a built-in type:
+Two types exercise §2.5's typmods, one per apply form:
+
+| Type | Class | Typmod | Text form |
+|---|---|---|---|
+| `bounded` | `varbytes` | one modifier `n`, `1 … 1000` (else `22023` *length for type bounded must be between 1 and 1000*); output `(n)`; apply: a value longer than `n` characters is truncated to `n` when explicit, else `22001` *value too long for type bounded(n)* | any text, kept as written |
+| `step64` | `int64` | one modifier `n`, `1 … 1000000` (else `22023` *step for type step64 must be between 1 and 1000000*); output `(n)`; apply: the value rounded toward zero to a multiple of `n` (`v - v % n`, the remainder taking `v`'s sign) in every context, which cannot overflow | as `ord64` |
+
+with the functions `step64(i64)` and `step_value(step64)` → `i64`, and the casts `i64 → step64`
+assignment and `step64 → i64` explicit, as `ord64`'s.
+
+One more `varbytes` type exercises §2.4, §5.2 and §5.3 beside a built-in type:
 
 | Type | Category | Text form |
 |---|---|---|

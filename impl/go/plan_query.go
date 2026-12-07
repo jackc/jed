@@ -1916,6 +1916,8 @@ func typmodTypeName(ty resolvedType, tm typmod) string {
 		return fmt.Sprintf("varchar(%d)", *tm.VarcharLen)
 	case ty.kind == rtBpchar && tm.VarcharLen != nil:
 		return fmt.Sprintf("bpchar(%d)", *tm.VarcharLen)
+	case ty.kind == rtHost && tm.Host != nil:
+		return hostTypmodName(ty.host, tm.Host)
 	default:
 		return rtName(ty)
 	}
@@ -1990,6 +1992,7 @@ func cteSyntheticTableCols(name string, bodyNames []string, bodyTypes []resolved
 			columns[i].Decimal = bodyTypmods[i].Decimal
 			columns[i].VarcharLen = bodyTypmods[i].VarcharLen
 			columns[i].Temporal = bodyTypmods[i].Temporal
+			columns[i].Type = withHostTypmod(columns[i].Type, bodyTypmods[i].Host)
 		}
 	}
 	return &catTable{Name: name, Columns: columns}, nil

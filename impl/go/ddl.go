@@ -891,7 +891,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			} else {
 				return outcome{}, newError(UndefinedObject, "type does not exist: "+base).withPosition(int32(def.TypePos))
 			}
-			tm, err := arrayElementTypmod(elem, def.TypeMod)
+			elem, tm, err := declArrayElem(elem, def.TypeMod)
 			if err != nil {
 				return outcome{}, err
 			}
@@ -925,8 +925,14 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			// (host-types.md §2.2).
 			isComposite = colType.IsHost()
 		} else if ut, ok := db.readSnap().userType(def.TypeName); ok {
-			// A composite or enum column (composite.md §3, enum.md §1); no typmod.
-			if def.TypeMod != nil {
+			// A composite or enum column (composite.md §3, enum.md §1); no typmod. A host type's
+			// typmod is its typmod_in's (host-types.md §2.5).
+			if ht, ok, err := hostDeclType(ut, def.TypeMod); ok {
+				if err != nil {
+					return outcome{}, err
+				}
+				ut = ht
+			} else if def.TypeMod != nil {
 				return outcome{}, userTypeTypmodErr(ut, def.TypeName)
 			}
 			colType = ut
@@ -3459,7 +3465,7 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 					if err != nil {
 						return outcome{}, err
 					}
-					v, err = coerceForStore(v, step.addedType, columnTypmod(&step.added), step.added.NotNull, step.added.Name, db.inputZone())
+					v, err = coerceForStore(v, step.addedType, columnTypmod(&step.added), step.added.NotNull, step.added.Name, db.meteredInputZone(meter))
 					if err != nil {
 						return outcome{}, err
 					}
@@ -3482,7 +3488,7 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 						return outcome{}, err
 					}
 					if !v.IsNull() {
-						v, err = coerceForStore(v, step.addedType, columnTypmod(&step.added), false, step.added.Name, db.inputZone())
+						v, err = coerceForStore(v, step.addedType, columnTypmod(&step.added), false, step.added.Name, db.meteredInputZone(meter))
 						if err != nil {
 							return outcome{}, assignmentHint(stampTable(err, table.Name))
 						}
@@ -3970,7 +3976,7 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 			return catColumn{}, newError(UndefinedObject, "type does not exist: "+base).withPosition(int32(def.TypePos))
 		}
 		// The declaration's typmod is the element's (array.md §13).
-		tm, err := arrayElementTypmod(elem, def.TypeMod)
+		elem, tm, err := declArrayElem(elem, def.TypeMod)
 		if err != nil {
 			return catColumn{}, err
 		}
@@ -3990,7 +3996,12 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 		}
 		ty, decimal, varcharLen, temporal = scalarT(s), tm.Decimal, tm.VarcharLen, tm.Temporal
 	} else if ut, ok := db.readSnap().userType(def.TypeName); ok {
-		if def.TypeMod != nil {
+		if ht, ok, err := hostDeclType(ut, def.TypeMod); ok {
+			if err != nil {
+				return catColumn{}, err
+			}
+			ut = ht
+		} else if def.TypeMod != nil {
 			return catColumn{}, userTypeTypmodErr(ut, def.TypeName)
 		}
 		ty = ut
@@ -5420,7 +5431,7 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 			} else {
 				return outcome{}, newError(UndefinedObject, "type does not exist: "+base)
 			}
-			tm, err := arrayElementTypmod(elem, f.TypeMod)
+			elem, tm, err := declArrayElem(elem, f.TypeMod)
 			if err != nil {
 				return outcome{}, err
 			}
@@ -5440,8 +5451,14 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 			}
 			fty = rangeT(scalarT(elementScalar(rdesc)))
 		} else if ut, ok := db.readSnap().userType(f.TypeName); ok {
-			// A composite or enum field (composite.md §3, enum.md §1).
-			if f.TypeMod != nil {
+			// A composite or enum field (composite.md §3, enum.md §1); a host field's typmod is its
+			// typmod_in's (host-types.md §2.5).
+			if ht, ok, err := hostDeclType(ut, f.TypeMod); ok {
+				if err != nil {
+					return outcome{}, err
+				}
+				ut = ht
+			} else if f.TypeMod != nil {
 				return outcome{}, newError(FeatureNotSupported,
 					"a type modifier is not supported for type "+f.TypeName)
 			}

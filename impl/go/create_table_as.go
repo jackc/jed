@@ -186,6 +186,8 @@ func (db *engine) ctasColumns(ct *createTable, plan *queryPlan, targetTemp bool)
 		} else if ty.Array != nil && ty.Array.isScalar() {
 			tm = typmods[i]
 		}
+		// A host column keeps its typmod in its type (host-types.md §2.5).
+		ty = withHostTypmod(ty, typmods[i].Host)
 		collation := ""
 		if ty.IsCollatable() {
 			switch d := derivs[i]; d.kind {

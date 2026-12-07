@@ -459,7 +459,7 @@ u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version
 ‖ u8 class ‖ class parameter (u8 n for bytes(n); absent otherwise)
 ‖ u8 flags (bit 0 custom equality · bit 1 custom order · bit 2 custom key · bit 3 not equatable
             · bit 4 not orderable · bit 5 has typmod · bit 6 own GiST opclass)
-‖ typmod bytes when bit 5 is set (u16 len ‖ bytes)
+‖ i32 typmod when bit 5 is set (big-endian, ≥ 0; §13.5)
 ```
 
 The class byte is the class's `code` in [../types/layout_classes.toml](../types/layout_classes.toml).
@@ -467,8 +467,8 @@ Step 2 landed the class byte (`format_version` 68, [host-types.md §8](host-type
 which says the type registers its own GiST opclass: a `bytes(n)` type without one takes the scalar
 `=` opclass, whose bounds differ from a host opclass's, so a file must say which one its GiST
 indexes use even when the type is not registered. Step 4 landed bits 0–4 (`format_version` 69,
-§13.3): `0x07` for a custom key, `0x18` for a non-comparable type. Bit 5 is written `0` and must
-read `0`; the typmod bytes wait for step 5.
+§13.3): `0x07` for a custom key, `0x18` for a non-comparable type. Step 5b landed bit 5 and the
+typmod (`format_version` 70, §13.5).
 
 - Every byte rule then follows the class: a host type of class `bytes(16)` has `uuid`'s value
   codec body, leaf slot, key and elision; one of class `int64` has `i64`'s, including kinds 1
@@ -688,6 +688,28 @@ extension. Typmods change the format, so they land on their own as 5b. 5a decide
    cost 10, the cost §6.2 gives the same conversion into a host slot
    ([arg-coercion.md §4.2](arg-coercion.md)). Built-in operators do not take it: operators are
    their own design (above).
+
+### 13.5 Step 5b: typmods
+
+Step 5b gives a host type PostgreSQL's type modifier ([host-types.md §2.5](host-types.md)):
+
+1. **A typmod is PostgreSQL's `int32`, not a byte string.** §9 first sketched `u16 len ‖ bytes`.
+   PostgreSQL's `typmod_in` returns a non-negative `int32` (`-1` is "none"), every built-in
+   modifier fits one (`numeric(p,s)` packs both), and an integer keeps typmod equality and
+   PostgreSQL's `select_common_typmod` trivial. The descriptor carries it as a big-endian `i32`
+   after the flags byte, when bit 5 is set.
+2. **Three methods, registered together.** `typmod_in` (the modifier list → typmod), `typmod_out`
+   (typmod → the text after the name, `(3)`) and `typmod_apply` (value, typmod, explicit → value or
+   error). PostgreSQL splits the last into a self-cast (the length-coercion function); jed takes it
+   with the other two, because a typmod a type cannot apply is never useful.
+3. **Modifiers are integer constants**, as every built-in type's are, passed to `typmod_in` as
+   64-bit integers; the host validates them.
+4. **Applied where PostgreSQL applies its length coercion**: an assignment to a column, composite
+   field, domain base or array element declared with a typmod (`explicit` false), and an explicit
+   cast or typed literal naming one (`explicit` true). Comparison, unification and function
+   matching ignore typmods, as in PostgreSQL.
+5. **Every class may take a typmod.** `typmod_apply` takes and returns the value in its class's host
+   form (the body, or an `i64` for an integer class), as `input` does.
 
 ## 14. Decisions and open questions
 

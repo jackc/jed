@@ -482,6 +482,12 @@ const (
 	// varchar(2) raises 22001). A NULL passes through. One operator_eval per node. assignTy /
 	// assignTm / assignCol are the column's type, typmod and name.
 	reAssignCoerce
+	// reHostTypmod is an explicit cast or typed literal naming a host type with a type modifier
+	// (`x::bounded(3)`, spec/design/host-types.md §2.5): operand's value coerced to the typmod by the
+	// type's typmod_apply — each element of an array when castElem is an array type. castElem is the
+	// target host type (or array of it), cInt the typmod, negated the explicit flag (always true
+	// here). One operator_eval per typmod_apply call; a NULL passes through.
+	reHostTypmod
 	reNeg
 	reNot
 	reArith

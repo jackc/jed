@@ -367,7 +367,12 @@ func coerceForStore(v Value, ty colType, tm typmod, notNull bool, colName string
 		return storeEnum(v, ty.Enum, notNull, colName)
 	}
 	if ty.Host != nil {
-		return storeHost(v, ty.Host, notNull, colName)
+		v, err := storeHost(v, ty.Host, notNull, colName)
+		if err != nil || tm.Host == nil {
+			return v, err
+		}
+		// A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false.
+		return storeHostTypmod(v, ty.Host, tm.Host, iz)
 	}
 	return storeValue(v, ty.Scalar, tm, notNull, colName, iz)
 }

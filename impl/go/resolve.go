@@ -3260,6 +3260,24 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// string-literal form `'{…}'::T[]` and a bare NULL; every other array cast (runtime
 		// text→array, array→text, element-wise array→array) is a documented 0A000 narrowing.
 		if base, ok := strings.CutSuffix(e.Cast.TypeName, "[]"); ok {
+			// A host element written with a typmod (`…::bounded(2)[]`, host-types.md §2.5): the cast
+			// to the unmodified array, then typmod_apply on every element under the explicit rule —
+			// unless the operand already has that element typmod.
+			if h := hostTypeNamed(hostRegistryOf(s), base); e.Cast.TypeMod != nil && h != nil && !h.preloaded() && h.hasTypmod() {
+				htm, err := hostTypmodIn(h, e.Cast.TypeMod)
+				if err != nil {
+					return nil, resolvedType{}, err
+				}
+				plain := *e.Cast
+				plain.TypeMod = nil
+				e2 := e
+				e2.Cast = &plain
+				node, rt, err := resolveNode(s, e2, ctx, ag, params)
+				if err != nil {
+					return nil, resolvedType{}, err
+				}
+				return hostTypmodNode(node, h, htm, deriveTypmod(s, e.Cast.Inner), true), rt, nil
+			}
 			snap := s.catalog.readSnap()
 			var elemCol colType
 			var elemRT resolvedType
@@ -4676,27 +4694,34 @@ type typmod struct {
 	Decimal    *decimalTypmod
 	VarcharLen *uint32
 	Temporal   *temporalTypmod
+	// Host is a host type's typmod (host-types.md §2.5) — of a host scalar, or of an array's host
+	// element. A catalog column, field or domain carries it in its type (hostTypeRef.Typmod), so
+	// columnTypmod and fieldTypmod read it from there.
+	Host *int32
 }
 
 // columnTypmod is a column's declared typmod (a catalog column, or a synthetic one that recorded its
 // body's).
 func columnTypmod(col *catColumn) typmod {
-	return typmod{Decimal: col.Decimal, VarcharLen: col.VarcharLen, Temporal: col.Temporal}
+	return typmod{Decimal: col.Decimal, VarcharLen: col.VarcharLen, Temporal: col.Temporal, Host: hostTypmodOf(col.Type)}
 }
 
 // fieldTypmod is the typmod of a composite field (PostgreSQL's FieldSelect keeps it).
 func fieldTypmod(f *compositeField) typmod {
-	return typmod{Decimal: f.Decimal, VarcharLen: f.VarcharLen, Temporal: f.Temporal}
+	return typmod{Decimal: f.Decimal, VarcharLen: f.VarcharLen, Temporal: f.Temporal, Host: hostTypmodOf(f.Type)}
 }
 
 // colFieldTypmod is the typmod of a resolved composite field (the codec/coercion path's view of one).
 func colFieldTypmod(f *colField) typmod {
-	return typmod{Decimal: f.Typmod, VarcharLen: f.VarcharLen, Temporal: f.Temporal}
+	return typmod{Decimal: f.Typmod, VarcharLen: f.VarcharLen, Temporal: f.Temporal, Host: f.HostTypmod}
 }
 
 // equal reports whether two typmods are the same (by value — the pointers may differ).
 func (t typmod) equal(o typmod) bool {
 	if (t.Decimal == nil) != (o.Decimal == nil) || (t.VarcharLen == nil) != (o.VarcharLen == nil) {
+		return false
+	}
+	if (t.Host == nil) != (o.Host == nil) || (t.Host != nil && *t.Host != *o.Host) {
 		return false
 	}
 	if t.Decimal != nil && *t.Decimal != *o.Decimal {
@@ -4750,6 +4775,16 @@ func deriveTypmod(s *scope, e exprNode) typmod {
 			return typmod{}
 		}
 		base := strings.TrimSuffix(e.Cast.TypeName, "[]")
+		if h := hostTypeNamed(hostRegistryOf(s), base); h != nil {
+			// A host type's typmod is its typmod_in's (host-types.md §2.5).
+			if h.preloaded() || !h.hasTypmod() {
+				return typmod{}
+			}
+			if htm, err := hostTypmodIn(h, e.Cast.TypeMod); err == nil {
+				return typmod{Host: htm}
+			}
+			return typmod{}
+		}
 		if _, tm, err := resolveTypeAndTypmod(base, e.Cast.TypeMod); err == nil {
 			return tm
 		}

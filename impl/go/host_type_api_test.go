@@ -564,3 +564,154 @@ func TestHostTypeCategory(t *testing.T) {
 		}
 	}
 }
+
+// limType is a toy varbytes type taking varchar(n)'s typmod (host-types.md §2.5): one modifier n in
+// 1 … 100, a value of more than n bytes cut to n by an explicit cast and refused (22001) by a store.
+// typmod_in fails with a plain error for 0 and returns -1 for 99, to reach the engine's own errors.
+func limType(withTypmod bool) *jed.HostType {
+	ty := jed.NewHostType("lim", "test/lim", func(s string) ([]byte, error) { return []byte(s), nil },
+		func(b []byte) string { return string(b) })
+	if !withTypmod {
+		return ty
+	}
+	return ty.WithTypmod(func(mods []int64) (int32, error) {
+		switch {
+		case len(mods) == 1 && mods[0] == 0:
+			return 0, errors.New("zero")
+		case len(mods) == 1 && mods[0] == 99:
+			return -1, nil
+		case len(mods) != 1 || mods[0] < 1 || mods[0] > 100:
+			return 0, &jed.EngineError{State: jed.InvalidParameterValue, Message: "bad lim"}
+		}
+		return int32(mods[0]), nil
+	}, func(tm int32) string { return "(" + strconv.Itoa(int(tm)) + ")" },
+		func(body []byte, tm int32, explicit bool) ([]byte, error) {
+			if len(body) <= int(tm) {
+				return body, nil
+			}
+			if !explicit {
+				return nil, &jed.EngineError{State: jed.StringDataRightTruncation, Message: "too long for lim"}
+			}
+			return body[:tm], nil
+		})
+}
+
+// TestHostTypeTypmod covers what the corpus cannot reach of a host typmod (host-types.md §2.5, §8,
+// §9): the registration errors, typmod_in's error mapping, the descriptor's typmod surviving a
+// reopen, and a use recorded with a typmod reopened under a registration without one.
+func TestHostTypeTypmod(t *testing.T) {
+	in := func(s string) ([]byte, error) { return []byte(s), nil }
+	out := func(b []byte) string { return string(b) }
+	iin := func(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
+	iout := func(v int64) string { return strconv.FormatInt(v, 10) }
+	tmIn := func([]int64) (int32, error) { return 1, nil }
+	tmOut := func(int32) string { return "(1)" }
+	apply := func(b []byte, _ int32, _ bool) ([]byte, error) { return b, nil }
+	intApply := func(v int64, _ int32, _ bool) (int64, error) { return v, nil }
+	for _, c := range []struct {
+		ty   *jed.HostType
+		want string
+	}{
+		{jed.NewHostIntType("m", "test/m", jed.HostInt32, iin, iout).WithTypmod(tmIn, tmOut, apply), "WithIntTypmod"},
+		{jed.NewHostType("m", "test/m", in, out).WithIntTypmod(tmIn, tmOut, intApply), "WithTypmod"},
+		{jed.NewHostBytesType("m", "test/m", 4, in, out).WithIntTypmod(tmIn, tmOut, intApply), "WithTypmod"},
+		{jed.NewHostType("m", "test/m", in, out).WithTypmod(nil, tmOut, apply), "required together"},
+		{jed.NewHostType("m", "test/m", in, out).WithTypmod(tmIn, nil, apply), "required together"},
+		{jed.NewHostType("m", "test/m", in, out).WithTypmod(tmIn, tmOut, nil), "required together"},
+	} {
+		err := jed.NewEnvironmentBuilder().RegisterType(c.ty)
+		var ee *jed.EngineError
+		if !errors.As(err, &ee) || ee.State.Code() != "22023" || !strings.Contains(ee.Message, c.want) {
+			t.Errorf("got %v, want 22023 %q", err, c.want)
+		}
+	}
+	// Both apply forms register on their own class.
+	for _, ty := range []*jed.HostType{
+		jed.NewHostIntType("m", "test/m", jed.HostInt16, iin, iout).WithIntTypmod(tmIn, tmOut, intApply),
+		jed.NewHostBytesType("m", "test/m", 4, in, out).WithTypmod(tmIn, tmOut, apply),
+	} {
+		if err := jed.NewEnvironmentBuilder().RegisterType(ty); err != nil {
+			t.Errorf("register: %v", err)
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "tm.jed")
+	env := func(ty *jed.HostType) *jed.Environment {
+		b := jed.NewEnvironmentBuilder()
+		if err := b.RegisterType(ty); err != nil {
+			t.Fatal(err)
+		}
+		return b.Build()
+	}
+	db, err := jed.Create(path, jed.CreateOptions{Open: jed.OpenOptions{Environment: env(limType(true))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	// typmod_in's errors: its own as is, a plain one 22023, a negative typmod 22023.
+	for _, c := range []struct{ sql, state, msg string }{
+		{"SELECT 'x'::lim(101)", "22023", "bad lim"},
+		{"SELECT 'x'::lim(0)", "22023", "invalid type modifier for type lim"},
+		{"CREATE TABLE z (v lim(99))", "22023", "typmod_in for type lim returned a negative typmod"},
+	} {
+		_, err := db.Exec(ctx, c.sql)
+		var ee *jed.EngineError
+		if !errors.As(err, &ee) || ee.State.Code() != c.state || !strings.Contains(ee.Message, c.msg) {
+			t.Errorf("%s: got %v, want %s %q", c.sql, err, c.state, c.msg)
+		}
+	}
+	for _, sql := range []string{
+		"CREATE TYPE pr AS (x lim(2))",
+		"CREATE DOMAIN dl AS lim(2)",
+		"CREATE TABLE t (id i32 PRIMARY KEY, v lim(3), vs lim(2)[], p pr, d dl, w lim)",
+		"INSERT INTO t VALUES (1, 'abc', '{ab}', ROW('xy'), 'de', 'unbounded')",
+	} {
+		if _, err := db.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	db.Close()
+
+	// The same registration reads every typmod back from the descriptors and still applies it.
+	db, err = jed.Open(path, jed.OpenOptions{Environment: env(limType(true))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := queryJoined(t, db, "SELECT name, type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"); got != "id|i32; v|lim(3); vs|lim(2)[]; p|pr; d|dl; w|lim" {
+		t.Errorf("columns: %s", got)
+	}
+	if got := queryJoined(t, db, "SELECT name, type FROM jed_type_fields"); got != "x|lim(2)" {
+		t.Errorf("fields: %s", got)
+	}
+	for _, sql := range []string{
+		"INSERT INTO t (id, v) VALUES (2, 'abcd')",
+		"INSERT INTO t (id, vs) VALUES (2, '{abc}')",
+		"INSERT INTO t (id, p) VALUES (2, ROW('abc'))",
+		"INSERT INTO t (id, d) VALUES (2, 'abc')",
+	} {
+		if _, err := db.Exec(ctx, sql); stateOf(err) != "22001" {
+			t.Errorf("%s: %v, want 22001", sql, err)
+		}
+	}
+	db.Close()
+
+	// A registration without the typmod: the uses recorded with one are unavailable (XX002); the
+	// column of the same type without one stays readable.
+	db, err = jed.Open(path, jed.OpenOptions{Environment: env(limType(false))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, sql := range []string{"SELECT v FROM t", "SELECT vs FROM t", "SELECT * FROM t"} {
+		_, err = db.Query(ctx, sql)
+		var ee *jed.EngineError
+		if !errors.As(err, &ee) || ee.State.Code() != "XX002" ||
+			!strings.Contains(ee.Message, `type "lim" is not available: the database was written with a type modifier, but the registered type takes none`) {
+			t.Errorf("%s: got %v", sql, err)
+		}
+	}
+	// The table's other columns stay readable.
+	if got := queryJoined(t, db, "SELECT id, w FROM t"); got != "1|unbounded" {
+		t.Errorf("w: %s", got)
+	}
+}

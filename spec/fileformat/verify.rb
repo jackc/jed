@@ -28,7 +28,10 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 69 # v69: a host type descriptor's flags take bits 0–4, 0x07 (a custom key) or 0x18 (not comparable), on class varbytes; a custom-key index entry keys by the host's key (host-types.md §2.3). v68: a host type's descriptor gains its layout class — ‖ u8 class ‖ u8 n (class bytes only)
+VERSION = 70 # v70: a host type descriptor's flags take bit 5 when that use of the type (a column, composite
+# field, array element or domain base) carries a typmod, and the typmod follows the flags byte as a
+# big-endian i32, never negative (../design/host-types.md §2.5, §8).
+# v69: a host type descriptor's flags take bits 0–4, 0x07 (a custom key) or 0x18 (not comparable), on class varbytes; a custom-key index entry keys by the host's key (host-types.md §2.3). v68: a host type's descriptor gains its layout class — ‖ u8 class ‖ u8 n (class bytes only)
 # ‖ u8 flags (bit 6: the type registers its own GiST opclass) — and the class decides every other byte
 # rule of a code-25 value, as for the built-in type of that class (../design/host-types.md §8,
 # ../design/layout-classes.md §9): varbytes a bytea, int16/32/64 an i16/i32/i64, bytes(n) n raw bytes.
@@ -720,9 +723,12 @@ end
 #
 # `cls` is the class's `code` in ../types/layout_classes.toml (varbytes 0, int16 2, int32 3, int64 4,
 # bytes 7), `width` the n of bytes(n), `gist` whether the type registers its own GiST opclass, `kind`
-# the descriptor's flags bits 0–4 (v69, host-types.md §2.3: 0x07 a custom key, 0x18 not comparable).
-def htype(name, component, version = 0, cls: 0, width: nil, gist: false, kind: 0)
-  { name: name, component: component, version: version, cls: cls, width: width, gist: gist, kind: kind }
+# the descriptor's flags bits 0–4 (v69, host-types.md §2.3: 0x07 a custom key, 0x18 not comparable),
+# `typmod` a use's type modifier (v70, host-types.md §2.5: flags bit 5 and an i32), nil for none — a
+# property of the use, not of the type's identity.
+def htype(name, component, version = 0, cls: 0, width: nil, gist: false, kind: 0, typmod: nil)
+  { name: name, component: component, version: version, cls: cls, width: width, gist: gist, kind: kind,
+    typmod: typmod }
 end
 
 HOST_KIND_CUSTOM_KEY = 0x07
@@ -741,7 +747,23 @@ HOST_TYPES = { "inet" => htype("inet", "jed.example/inet", gist: true),
                "hex8" => htype("hex8", "jed.example/layouts", cls: HOST_CLASS_BYTES, width: 8),
                "hex16" => htype("hex16", "jed.example/layouts", cls: HOST_CLASS_BYTES, width: 16),
                "icase" => htype("icase", "jed.example/layouts", kind: HOST_KIND_CUSTOM_KEY),
-               "opaque" => htype("opaque", "jed.example/layouts", kind: HOST_KIND_NOT_COMPARABLE) }.freeze
+               "opaque" => htype("opaque", "jed.example/layouts", kind: HOST_KIND_NOT_COMPARABLE),
+               "bounded" => htype("bounded", "jed.example/layouts"),
+               "step64" => htype("step64", "jed.example/layouts", cls: 4) }.freeze
+
+# The host type a declared type string names, with its use's typmod (v70): `name` or `name(n)` for
+# a type of htypes whose typmod_in reads one modifier n as n (the layouts extension's bounded and
+# step64, host-types.md §11.1); nil for any other string.
+def host_type_of(type, htypes = HOST_TYPES)
+  if type =~ /\A([a-z_][a-z0-9_]*)\((\d+)\)\z/
+    h = htypes[Regexp.last_match(1)] or return nil
+    return h.merge(typmod: Regexp.last_match(2).to_i)
+  end
+  htypes[type]
+end
+
+# A decoded host use's type string: the name, with `(typmod)` when the use carries one (v70).
+def host_use_name(h) = h[:typmod] ? "#{h[:name]}(#{h[:typmod]})" : h[:name]
 
 # A custom-key host type's key (host-types.md §2.3), by name: the layouts extension's icase lowers ASCII
 # letters. Its B-tree key image is the key under bytea-terminated-escape.
@@ -749,6 +771,7 @@ HOST_KEYS = { "icase" => ->(body) { body.b.tr("A-Z", "a-z") } }.freeze
 
 HOST_TYPE_CODE = 25
 HOST_FLAG_GIST = 0x40
+HOST_FLAG_TYPMOD = 0x20
 
 # The built-in type a host type's bytes are, by its class (host-types.md §8): bytea for varbytes, the
 # integer of an integer class; for bytes(n), uuid at n = 16, the integer of that width at n = 2, 4 or 8
@@ -767,12 +790,14 @@ end
 def bytes_n_width(type) = type.is_a?(String) && type =~ /\Abytes\((\d+)\)\z/ ? Regexp.last_match(1).to_i : nil
 
 # The descriptor bytes: u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version ‖ u8 class
-# ‖ u8 n (class bytes only) ‖ u8 flags.
+# ‖ u8 n (class bytes only) ‖ u8 flags ‖ i32 typmod (flags bit 5 only, v70).
 def host_descriptor(h)
   out = u16(h[:name].bytesize) + h[:name].b + u16(h[:component].bytesize) + h[:component].b + u32(h[:version])
   out << [h[:cls]].pack("C")
   out << [h[:width]].pack("C") if h[:cls] == HOST_CLASS_BYTES
-  out << [(h[:gist] ? HOST_FLAG_GIST : 0) | h[:kind]].pack("C")
+  out << [(h[:gist] ? HOST_FLAG_GIST : 0) | (h[:typmod] ? HOST_FLAG_TYPMOD : 0) | h[:kind]].pack("C")
+  out << [h[:typmod]].pack("l>") if h[:typmod]
+  out
 end
 
 # The built-in type names and aliases a host type may not take (host-types.md §2): every scalar and
@@ -810,7 +835,14 @@ def read_host_descriptor(buf, pos)
   fb, pos = take(buf, pos, 1)
   flags = fb.getbyte(0)
   kind = flags & 0x1F
-  raise "host type #{name}: flags #{flags}" unless (flags & ~(HOST_FLAG_GIST | 0x1F)).zero?
+  raise "host type #{name}: flags #{flags}" unless (flags & ~(HOST_FLAG_GIST | HOST_FLAG_TYPMOD | 0x1F)).zero?
+
+  typmod = nil
+  if flags.anybits?(HOST_FLAG_TYPMOD)
+    tb, pos = take(buf, pos, 4)
+    typmod = tb.unpack1("l>")
+    raise "host type #{name}: negative typmod #{typmod}" if typmod.negative?
+  end
   raise "host type #{name}: kind #{kind}" unless kind.zero? ||
     ([HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE].include?(kind) && cls == HOST_CLASS_VARBYTES)
   raise "host type #{name}: a GiST opclass on an integer class" if flags.anybits?(HOST_FLAG_GIST) && HOST_INT_CLASSES.key?(cls)
@@ -818,13 +850,16 @@ def read_host_descriptor(buf, pos)
   raise "host type name #{name.inspect} is a built-in type name" if builtin_type_names.include?(name)
   raise "host type #{name} has an empty component id" if component.empty?
 
-  [htype(name, component, vb.unpack1("N"), cls: cls, width: width, gist: flags.anybits?(HOST_FLAG_GIST), kind: kind), pos]
+  [htype(name, component, vb.unpack1("N"), cls: cls, width: width, gist: flags.anybits?(HOST_FLAG_GIST), kind: kind,
+         typmod: typmod), pos]
 end
 
-# The host types the decoder has met, keyed by name: every use of a name must carry one identity.
+# The host types the decoder has met, keyed by name: every use of a name must carry one identity (a
+# use's typmod is not part of it).
 $read_htypes = {}
 
 def register_read_host_type(h)
+  h = h.merge(typmod: nil)
   prev = $read_htypes[h[:name]]
   raise "host type #{h[:name]} is recorded with two identities" if prev && prev != h
 
@@ -835,7 +870,7 @@ end
 # array of one; else unchanged.
 def erase_host_member(m, htypes = HOST_TYPES)
   element = m[:type].end_with?("[]")
-  h = htypes[element ? m[:type].delete_suffix("[]") : m[:type]] or return m
+  h = host_type_of(element ? m[:type].delete_suffix("[]") : m[:type], htypes) or return m
   t = host_class_type(h)
   m.merge(type: element ? "#{t}[]" : t, host: h)
 end
@@ -1728,6 +1763,8 @@ HOST_INET_TABLE = {
 #   CREATE INDEX t_e ON t USING gist (e)
 #   CREATE TABLE k (k hex3 PRIMARY KEY, v ord16)
 #   INSERT INTO k VALUES ('0a0000', '#1'), ('000a00', '#2'), ('00000a', '#3')
+#   CREATE TABLE m (id i32 PRIMARY KEY, b bounded(3), s step64(10), bs bounded(2)[])
+#   INSERT INTO m VALUES (1, 'abc', '#17', '{ab,c}'), (2, NULL, '#-25', NULL), (3, 'x', NULL, '{NULL,xy}')
 def hex_b(hex) = [hex].pack("H*").b
 
 # The i64 whose int-be-signflip body is the eight bytes `hex` (a bytes(8) value, erased to i64).
@@ -1773,7 +1810,12 @@ HOST_LAYOUTS_TABLE = {
            # icase's unique index is in key order (a < Bb < C), not byte order (v69).
            { name: "s", columns: [col("id", "i32", pk: true), col("v", "icase"), col("w", "opaque")],
              indexes: [{ name: "s_v", cols: [1], unique: true }],
-             rows: [[1, "Bb", "x"], [2, "a", nil], [3, "C", "Y"], [4, nil, "z"]] }]
+             rows: [[1, "Bb", "x"], [2, "a", nil], [3, "C", "Y"], [4, nil, "z"]] },
+           # Uses with a typmod (v70, host-types.md §2.5): each descriptor carries flags bit 5 and the
+           # i32. The values are stored as typmod_apply left them (step64(10) rounds toward zero).
+           { name: "m", columns: [col("id", "i32", pk: true), col("b", "bounded(3)"), col("s", "step64(10)"),
+                                  col("bs", "bounded(2)[]")],
+             rows: [[1, "abc", 10, %w[ab c]], [2, nil, -20, nil], [3, "x", nil, [nil, "xy"]]] }]
 }.freeze
 
 # The malformed-time source (v66): row 2's v is 12:34:56, which the forge overwrites with
@@ -3663,7 +3705,7 @@ end
 # `tm` is the declaration's typmod hash (:precision/:scale, :varchar_len, :temporal) — for an array,
 # its element's (v59, ../design/array.md §13), written after a scalar element code that takes one.
 def push_array_element_type(out, elem_type, tm = {})
-  if (h = tm[:host] || HOST_TYPES[elem_type])
+  if (h = tm[:host] || host_type_of(elem_type))
     out << [HOST_TYPE_CODE].pack("C") << host_descriptor(h) # a host element (v67)
   elsif enum_labels(elem_type)
     out << [21].pack("C") << u16(elem_type.bytesize) << elem_type.b # an enum element (v57)
@@ -3724,7 +3766,7 @@ def read_array_element_type(buf, pos)
     # A host element (v67): the descriptor; the element type is the host type's name, erased later.
     h, pos = read_host_descriptor(buf, pos)
     register_read_host_type(h)
-    [h[:name], { precision: nil, scale: nil, varchar_len: nil, temporal: nil }, pos]
+    [host_use_name(h), { precision: nil, scale: nil, varchar_len: nil, temporal: nil }, pos]
   else
     type = CODETYPE.fetch(code)
     tm, pos = decode_scalar_typmod(type, buf, pos)
@@ -6916,7 +6958,7 @@ def domain_entry_body(d)
     out << [17].pack("C") << [TYPECODE.fetch(relem)].pack("C")
   elsif enum_labels(base)
     out << [21].pack("C") << u16(base.bytesize) << base.b
-  elsif (h = HOST_TYPES[base])
+  elsif (h = host_type_of(base))
     out << [HOST_TYPE_CODE].pack("C") << host_descriptor(h) # a host base (v67)
   elsif composite_fields(base)
     out << [14].pack("C") << u16(base.bytesize) << base.b
@@ -6956,7 +6998,7 @@ def decode_domain_entry(name, buf, pos)
     # A host base (v67): the descriptor; the base is the host type's name.
     h, pos = read_host_descriptor(buf, pos)
     register_read_host_type(h)
-    base = h[:name]
+    base = host_use_name(h)
   when 15
     if buf.getbyte(pos) == 22
       pos += 1
@@ -7035,7 +7077,7 @@ def decode_composite_type_entry(buf, pos)
       # A host field (v67): the descriptor; the type is the host type's name, erased below.
       h, pos = read_host_descriptor(buf, pos)
       register_read_host_type(h)
-      type = h[:name]
+      type = host_use_name(h)
     elsif code == 15 && buf.getbyte(pos) == 22
       tnl, pos = take(buf, pos + 1, 2)
       tname, pos = take(buf, pos, tnl.unpack1("n"))
@@ -7127,7 +7169,7 @@ def decode_table_entry(buf, pos, state: true)
       text = nil
       text, pos = take_str(buf, pos) if (hf & 0b1000) != 0
       gen = (hf & 0b1000_0000) != 0 ? text : nil
-      columns << { name: cname, type: h[:name], pk: false, not_null: (hf & 0b10) != 0,
+      columns << { name: cname, type: host_use_name(h), pk: false, not_null: (hf & 0b10) != 0,
                    precision: nil, scale: nil, varchar_len: nil, default: default,
                    default_expr: gen ? nil : text, identity: nil, collation: nil, temporal: nil }
                  .merge(gen ? { generated: gen } : {})

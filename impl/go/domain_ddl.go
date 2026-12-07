@@ -40,7 +40,7 @@ func (db *engine) resolvePlainType(name string, tm *typeMod, pos srcPos) (dataTy
 			elem = ut
 		}
 		// The declaration's typmod is the element's (array.md §13).
-		etm, err := arrayElementTypmod(elem, tm)
+		elem, etm, err := declArrayElem(elem, tm)
 		if err != nil {
 			return dataType{}, typmod{}, err
 		}
@@ -62,6 +62,11 @@ func (db *engine) resolvePlainType(name string, tm *typeMod, pos srcPos) (dataTy
 	ut, ok := db.readSnap().userType(name)
 	if !ok {
 		return dataType{}, typmod{}, missing()
+	}
+	if tm != nil && ut.Host != nil && ut.Host.entry != nil && ut.Host.entry.hasTypmod() {
+		// A host type that registers a typmod takes it as a domain base (host-types.md §2.5).
+		ht, _, err := hostDeclType(ut, tm)
+		return ht, typmod{}, err
 	}
 	if tm != nil {
 		return dataType{}, typmod{}, newError(SyntaxError, fmt.Sprintf("type modifier is not allowed for type %q", name))

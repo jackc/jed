@@ -339,7 +339,7 @@ func (db *engine) computeGenerated(columns []catColumn, colTypes []colType, gene
 		if v.kind == ValNull {
 			row[i] = NullValue()
 		} else {
-			cv, err := coerceForStore(v, colTypes[i], columnTypmod(col), false, col.Name, db.inputZone())
+			cv, err := coerceForStore(v, colTypes[i], columnTypmod(col), false, col.Name, db.meteredInputZone(meter))
 			if err != nil {
 				return nullCol, assignmentHint(stampTable(err, relation))
 			}
@@ -366,7 +366,7 @@ func (db *engine) computeGenerated(columns []catColumn, colTypes []colType, gene
 			}
 			isNull = v.kind == ValNull
 			if !isNull {
-				if _, err := coerceForStore(v, colTypes[i], columnTypmod(col), false, col.Name, db.inputZone()); err != nil {
+				if _, err := coerceForStore(v, colTypes[i], columnTypmod(col), false, col.Name, db.meteredInputZone(meter)); err != nil {
 					return nullCol, assignmentHint(stampTable(err, relation))
 				}
 			}

@@ -850,7 +850,10 @@ type colField struct {
 	VarcharLen *uint32
 	// Temporal is the timestamp precision / interval qualifier typmod (mirrors catColumn).
 	Temporal *temporalTypmod
-	NotNull  bool
+	// HostTypmod is a host field's typmod (host-types.md §2.5), its catalog type's
+	// hostTypeRef.Typmod.
+	HostTypmod *int32
+	NotNull    bool
 }
 
 // ScalarColType wraps a scalar type as a (scalar) ColType.
@@ -956,6 +959,7 @@ func resolveColType(ty dataType, types map[string]*compositeType, enums map[stri
 			Typmod:     f.Decimal,
 			VarcharLen: f.VarcharLen,
 			Temporal:   f.Temporal,
+			HostTypmod: hostTypmodOf(f.Type),
 			NotNull:    f.NotNull,
 		}
 	}

@@ -587,6 +587,14 @@ func (db *engine) inputZone() *inputZone {
 	return &inputZone{zone: db.session.timeZone, prop: db.session.env.propertyTable()}
 }
 
+// meteredInputZone is inputZone for a store under meter m: a host typmod_apply call it makes charges
+// m (host-types.md §2.5).
+func (db *engine) meteredInputZone(m *costMeter) *inputZone {
+	iz := db.inputZone()
+	iz.meter = m
+	return iz
+}
+
 // readSnap is the snapshot a read sees: the read pin if one is set (a data-modifying WITH statement
 // pins the pre-statement snapshot so every sub-statement reads it — writable-cte.md §2), else the
 // open transaction's working (read-your-writes for a writable tx; the pinned snapshot for a

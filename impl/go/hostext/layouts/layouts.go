@@ -1,18 +1,21 @@
 // Package layouts is jed's test extension for host layout classes (spec/design/host-types.md §11.1):
 // one host type of each class a host may claim besides varbytes — ord16, ord32 and ord64 (the
 // integer classes) and hex3, hex8 and hex16 (bytes(n)) — two varbytes types of the other kinds
-// (icase, a custom key; opaque, not comparable), and label, a varbytes type of the string category
-// with an implicit cast to text (§2.4, §5.2, §5.3), with a few functions, casts and an operator, so
-// the corpus can exercise every class's bytes, keys and plans and a host type's unification with a
-// built-in one. It has no PostgreSQL counterpart.
+// (icase, a custom key; opaque, not comparable), label, a varbytes type of the string category with
+// an implicit cast to text (§2.4, §5.2, §5.3), and two types with a type modifier (§2.5) — bounded
+// (varbytes, a length) and step64 (int64, a step) — with a few functions, casts and an operator, so
+// the corpus can exercise every class's bytes, keys and plans, a host type's unification with a
+// built-in one, and typmods. It has no PostgreSQL counterpart.
 package layouts
 
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	jed "github.com/jackc/jed/impl/go"
 )
@@ -34,7 +37,55 @@ var (
 	// label is a varbytes type of PostgreSQL's string category S, not preferred, with an implicit
 	// cast to text: it unifies with text and fills a built-in text slot as varchar does.
 	label = jed.NewHostType("label", ComponentID, textInput, textOutput).WithCategory('S')
+	// bounded is varchar(n) as a host type (host-types.md §2.5): any text, whose typmod n (1 … 1000)
+	// bounds its length in characters — an explicit cast truncates, a store raises 22001.
+	bounded = jed.NewHostType("bounded", ComponentID, textInput, textOutput).
+		WithTypmod(boundedTypmodIn, parenTypmodOut, boundedApply)
+	// step64 is an int64 whose typmod n (1 … 1000000) rounds a value toward zero to a multiple of n
+	// in every context.
+	step64 = jed.NewHostIntType("step64", ComponentID, jed.HostInt64, ordInput, ordOutput).
+		WithIntTypmod(step64TypmodIn, parenTypmodOut, step64Apply)
 )
+
+// oneModifier reads a typmod of exactly one modifier in lo … hi, else 22023 with msg.
+func oneModifier(mods []int64, lo, hi int64, msg string) (int32, error) {
+	if len(mods) != 1 || mods[0] < lo || mods[0] > hi {
+		return 0, &jed.EngineError{State: jed.InvalidParameterValue, Message: msg}
+	}
+	return int32(mods[0]), nil
+}
+
+func boundedTypmodIn(mods []int64) (int32, error) {
+	return oneModifier(mods, 1, 1000, "length for type bounded must be between 1 and 1000")
+}
+
+func step64TypmodIn(mods []int64) (int32, error) {
+	return oneModifier(mods, 1, 1000000, "step for type step64 must be between 1 and 1000000")
+}
+
+// parenTypmodOut renders a one-modifier typmod, `(n)`.
+func parenTypmodOut(typmod int32) string { return "(" + strconv.FormatInt(int64(typmod), 10) + ")" }
+
+// boundedApply cuts a value longer than n characters to n when explicit, else raises 22001.
+func boundedApply(body []byte, n int32, explicit bool) ([]byte, error) {
+	if utf8.RuneCount(body) <= int(n) {
+		return body, nil
+	}
+	if !explicit {
+		return nil, &jed.EngineError{State: jed.StringDataRightTruncation, Message: fmt.Sprintf("value too long for type bounded(%d)", n)}
+	}
+	cut, i := 0, 0
+	for cut < int(n) {
+		_, size := utf8.DecodeRune(body[i:])
+		i += size
+		cut++
+	}
+	return body[:i], nil
+}
+
+// step64Apply rounds v toward zero to a multiple of n (the remainder takes v's sign), which cannot
+// overflow.
+func step64Apply(v int64, n int32, _ bool) (int64, error) { return v - v%int64(n), nil }
 
 // textInput keeps any text as written: the body is its UTF-8.
 func textInput(text string) ([]byte, error) { return []byte(text), nil }
@@ -153,13 +204,20 @@ func functions() []function {
 	add("label_text", []string{"label"}, "text", func(args []jed.Value) (jed.Value, error) {
 		return jed.TextValue(string(args[0].HostBody())), nil
 	})
+	add("step64", []string{"i64"}, "step64", func(args []jed.Value) (jed.Value, error) {
+		return step64.IntValue(intArg(args[0])), nil
+	})
+	add("step_value", []string{"step64"}, "i64", func(args []jed.Value) (jed.Value, error) {
+		n, _ := args[0].HostInt()
+		return jed.IntValue(n), nil
+	})
 	return fs
 }
 
-// Register adds the nine types, their functions, the i64/ord64 casts, the implicit label → text
-// cast and `ord64 + i64` to b.
+// Register adds the eleven types, their functions, the i64/ord64 and i64/step64 casts, the implicit
+// label → text cast and `ord64 + i64` to b.
 func Register(b *jed.EnvironmentBuilder) error {
-	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label} {
+	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64} {
 		if err := b.RegisterType(t); err != nil {
 			return err
 		}
@@ -182,5 +240,11 @@ func Register(b *jed.EnvironmentBuilder) error {
 	if err := b.RegisterCast("label", "text", "label_text", jed.CastImplicit); err != nil {
 		return err
 	}
-	return b.RegisterOperator("+", "ord_add", "ord64", "i64")
+	if err := b.RegisterOperator("+", "ord_add", "ord64", "i64"); err != nil {
+		return err
+	}
+	if err := b.RegisterCast("i64", "step64", "step64", jed.CastAssignment); err != nil {
+		return err
+	}
+	return b.RegisterCast("step64", "i64", "step_value", jed.CastExplicit)
 }

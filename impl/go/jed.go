@@ -788,6 +788,7 @@ var supportedCapabilities = []string{
 	"host.key_bounds",
 	"host.constant_folding",
 	"host.comparison_casts",
+	"host.typmods",
 	"func.local_clock",
 	"grammar.datetime_typmod_zone_literal",
 	// interval ± interval → interval and unary minus (interval.md §5).

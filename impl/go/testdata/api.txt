@@ -467,7 +467,9 @@ method (*HostType) NotComparable() *HostType
 method (*HostType) Preferred() *HostType
 method (*HostType) Value([]byte) Value
 method (*HostType) WithCategory(byte) *HostType
+method (*HostType) WithIntTypmod(HostTypmodIn, HostTypmodOut, HostIntTypmodApply) *HostType
 method (*HostType) WithKey(HostTypeKey) *HostType
+method (*HostType) WithTypmod(HostTypmodIn, HostTypmodOut, HostTypmodApply) *HostType
 method (*HostType) WithVersion(uint32) *HostType
 method (*ManualClock) Advance(int64)
 method (*ManualClock) NowMicros() int64
@@ -617,11 +619,15 @@ type HostGistOperator struct
 type HostIntClass uint8
 type HostIntInput func(string) (int64, error)
 type HostIntOutput func(int64) string
+type HostIntTypmodApply func(int64, int32, bool) (int64, error)
 type HostKernel func([]Value) (Value, error)
 type HostType struct
 type HostTypeInput func(string) ([]byte, error)
 type HostTypeKey func([]byte) []byte
 type HostTypeOutput func([]byte) string
+type HostTypmodApply func([]byte, int32, bool) ([]byte, error)
+type HostTypmodIn func([]int64) (int32, error)
+type HostTypmodOut func(int32) string
 type IntegrityCheckOptions struct
 type IntegrityFinding struct
 type IntegrityKind string

@@ -137,8 +137,8 @@ input error is reported as the host raised it (`22P02` for `inet`).
 
 A host type follows the rules a built-in type follows. Comparing it with a value of another type
 is `42804`, as comparing a `uuid` with an integer is. A cast to it from a type with no registered
-or text cast is `42804`, and a cast from it to such a type is `0A000`. A type modifier
-(`inet(3)`) is `0A000`. A literal `DEFAULT` is converted when the table is created, so a bad one
+or text cast is `42804`, and a cast from it to such a type is `0A000`. A type modifier on a
+type that registers none (`inet(3)`) is `0A000`; see [Type modifiers](#type-modifiers). A literal `DEFAULT` is converted when the table is created, so a bad one
 fails the `CREATE TABLE`. Storing a value of another type is `42804`, a parameter included.
 `EXPLAIN` shows a constant as its quoted text output.
 
@@ -169,6 +169,46 @@ to `text` then behaves like PostgreSQL's `varchar`: `COALESCE(slug_col, text_col
 such as `+` or `~`, do not apply these casts.
 
 <CodeTabs topic="host-type-categories" />
+
+## Type modifiers
+
+A type may take a **type modifier**, as `varchar(12)` does: `tag(12)`. It registers three functions
+together:
+
+- **`typmod_in`** turns the modifiers written after the name (one or two integers) into a
+  non-negative 32-bit typmod, or rejects them. A `jed` error is raised as is; any other error is
+  `22023`.
+- **`typmod_out`** turns a typmod back into the text after the name, `(12)`. jed uses it wherever it
+  names the type: `jed_columns`, `jed_type_fields`, `EXPLAIN`.
+- **`typmod_apply`** coerces a value to a typmod. It is told whether the context is explicit.
+
+| | Go | Rust | TypeScript |
+|---|---|---|---|
+| bytes classes | `t.WithTypmod(in, out, apply)` | `.with_typmod(in, out, apply)` | `{ …, typmod: { in, out, apply } }` |
+| integer classes | `t.WithIntTypmod(in, out, apply)` | `.with_int_typmod(in, out, apply)` | the same `typmod`, `apply` on a `bigint` |
+
+`apply` takes and returns the value in its class's form: the bytes, or the integer for an integer
+class. Registering the other form for the class, or a typmod on a preloaded type, is `22023`.
+
+A modifier may follow the name wherever a type is written: a column, a composite field, a domain's
+base type, an array element (`tag(12)[]`), `CAST`, `::` and a typed literal. `typmod_apply` runs
+where PostgreSQL applies `varchar`'s length:
+
+- **Stores** (`explicit` false): `INSERT`, `UPDATE`, `MERGE`, `ON CONFLICT`, a `DEFAULT` and a
+  generated column, into a column, composite field, domain or array element declared with the
+  typmod. Each element of an array is coerced on its own. A `DEFAULT` is checked when it is used, not
+  when the table is created.
+- **Explicit casts and typed literals** (`explicit` true): `x::tag(6)`, `CAST(x AS tag(6))`,
+  `tag(6) '…'`. A cast to the typmod the value already has does nothing.
+
+Comparison and function matching ignore the typmod. A `UNION` or `VALUES` column keeps a typmod all
+its inputs share, so `CREATE TABLE … AS` and a view keep it too. Each call costs one
+`operator_eval`; a cast of a constant is computed once, when the statement is planned.
+
+The typmod is stored with each column that uses it. Reopening the database with the type registered
+without a typmod makes those columns unavailable (`XX002`).
+
+<CodeTabs topic="host-type-typmods" />
 
 ## Reopening without the type
 

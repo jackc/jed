@@ -1799,6 +1799,9 @@ func fieldCastTarget(f compositeField) (string, *typeMod) {
 			p := int64(f.Temporal.Precision)
 			tm.Precision = &p
 		}
+	case hostTypmodOf(f.Type) != nil:
+		// A host typmod is spelled back as read: typmod_in cannot be run backwards (host-types.md §2.5).
+		tm = &typeMod{HostTypmod: hostTypmodOf(f.Type)}
 	}
 	return f.Type.CanonicalName(), tm
 }

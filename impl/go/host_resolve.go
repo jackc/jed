@@ -283,50 +283,77 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 	c := e.Cast
 	in := c.Inner
 	if h := hostTypeNamed(reg, c.TypeName); h != nil {
-		if c.TypeMod != nil {
+		if c.TypeMod == nil {
+			return resolveCastToHost(s, reg, h, in, ag, params)
+		}
+		if h.preloaded() || !h.hasTypmod() {
 			return nil, resolvedType{}, true, newError(FeatureNotSupported, "a type modifier is not supported for type "+h.name)
 		}
-		target := resolvedType{kind: rtHost, host: h}
-		switch {
-		case in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalText:
-			node, err := hostLiteralConst(h, in)
-			return node, target, true, err
-		case in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalNull:
-			return &rExpr{kind: reConstNull}, target, true, nil
-		case in.Kind == exprParam:
-			ct := hostColType(h)
-			r, t, err := resolveParamNode(s, in, &ct, target, params)
-			return r, t, true, err
-		}
-		rinner, ity, err := resolve(s, in, nil, ag, params)
+		// A target written with a typmod (host-types.md §2.5): the cast, then typmod_apply under the
+		// explicit rule — unless the operand already has that typmod.
+		htm, err := hostTypmodIn(h, c.TypeMod)
 		if err != nil {
 			return nil, resolvedType{}, true, err
 		}
-		if ity.kind == rtNull || (ity.kind == rtHost && ity.host.name == h.name) {
-			return rinner, target, true, nil
+		node, t, done, err := resolveCastToHost(s, reg, h, in, ag, params)
+		if err != nil {
+			return node, t, done, err
 		}
-		if src, ok := sigOfResolved(ity); ok {
-			if hc := reg.cast(src, hostSig(h)); hc != nil {
-				params.attemptUnsafe = true
-				return hostCastNode(reg, hc, rinner), target, true, nil
-			}
-		}
-		if ity.kind == rtText || ity.kind == rtBpchar {
-			to := hostColType(h)
-			return &rExpr{kind: reCompositeCast, operand: rinner, castElem: &to}, target, true, nil
-		}
-		if ity.kind == rtBytea && h == uuidHostType {
-			// bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
-			// types.md §14): the 16 raw bytes, 22P02 on another length.
-			return &rExpr{kind: reCast, operand: rinner, result: scalarUuid}, target, true, nil
-		}
-		if ity.kind == rtEnum {
-			return nil, resolvedType{}, true, enumCastError(ity, h.name)
-		}
-		// No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
-		// (layout-classes.md §13.1).
-		return nil, resolvedType{}, true, typeError("cannot cast " + rtName(ity) + " to " + h.name)
+		return hostTypmodNode(node, h, htm, deriveTypmod(s, in), false), t, done, nil
 	}
+	return resolveCastFromHost(s, reg, e, ag, params)
+}
+
+// resolveCastToHost resolves a cast of in to host type h (host-types.md §5): a registered cast of
+// the pair wins over the I/O casts.
+func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	target := resolvedType{kind: rtHost, host: h}
+	switch {
+	case in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalText:
+		node, err := hostLiteralConst(h, in)
+		return node, target, true, err
+	case in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalNull:
+		return &rExpr{kind: reConstNull}, target, true, nil
+	case in.Kind == exprParam:
+		ct := hostColType(h)
+		r, t, err := resolveParamNode(s, in, &ct, target, params)
+		return r, t, true, err
+	}
+	rinner, ity, err := resolve(s, in, nil, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, true, err
+	}
+	if ity.kind == rtNull || (ity.kind == rtHost && ity.host.name == h.name) {
+		return rinner, target, true, nil
+	}
+	if src, ok := sigOfResolved(ity); ok {
+		if hc := reg.cast(src, hostSig(h)); hc != nil {
+			params.attemptUnsafe = true
+			return hostCastNode(reg, hc, rinner), target, true, nil
+		}
+	}
+	if ity.kind == rtText || ity.kind == rtBpchar {
+		to := hostColType(h)
+		return &rExpr{kind: reCompositeCast, operand: rinner, castElem: &to}, target, true, nil
+	}
+	if ity.kind == rtBytea && h == uuidHostType {
+		// bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
+		// types.md §14): the 16 raw bytes, 22P02 on another length.
+		return &rExpr{kind: reCast, operand: rinner, result: scalarUuid}, target, true, nil
+	}
+	if ity.kind == rtEnum {
+		return nil, resolvedType{}, true, enumCastError(ity, h.name)
+	}
+	// No cast to the host type: jed's forbidden-cast 42804, as for a built-in target
+	// (layout-classes.md §13.1).
+	return nil, resolvedType{}, true, typeError("cannot cast " + rtName(ity) + " to " + h.name)
+}
+
+// resolveCastFromHost resolves a cast of a host operand to a non-host target; done=false leaves the
+// cast to the built-in resolution.
+func resolveCastFromHost(s *scope, reg *hostRegistry, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	c := e.Cast
+	in := c.Inner
 	// A host operand to a non-host target: a registered cast, else the I/O cast to text, else the
 	// built-in cast resolution reports it exactly as for a built-in island source (layout-classes.md
 	// §13.1): a target that names its accepted sources is 42804, any other 0A000.

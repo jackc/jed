@@ -1537,6 +1537,13 @@ func renderRExpr(e *rExpr) string {
 		return "array_cast(" + renderRExpr(e.operand) + ")"
 	case reAssignCoerce:
 		return "assign(" + renderRExpr(e.operand) + " as " + e.assignCol + ")"
+	case reHostTypmod:
+		tm := int32(e.cInt)
+		target := hostTypmodName(e.hostTypmodEntry(), &tm)
+		if e.castElem.Elem != nil {
+			target += "[]"
+		}
+		return "cast(" + renderRExpr(e.operand) + " as " + target + ")"
 	case reDomainCoerce:
 		if e.domLabeled {
 			return "cast(" + renderRExpr(e.operand) + " as " + e.domLabel + ")"

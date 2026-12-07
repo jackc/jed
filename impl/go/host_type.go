@@ -84,6 +84,45 @@ type HostType struct {
 	// 'U' and false unless WithCategory / Preferred set them.
 	category  byte
 	preferred bool
+	// typmodIn, typmodOut and typmodApply (or intTypmodApply for an integer class) are the type's
+	// type modifier (WithTypmod / WithIntTypmod, host-types.md §2.5); nil when it takes none.
+	typmodIn       HostTypmodIn
+	typmodOut      HostTypmodOut
+	typmodApply    HostTypmodApply
+	intTypmodApply HostIntTypmodApply
+}
+
+// HostTypmodIn turns the integer modifiers written after a type's name (`bounded(3)`: [3]) into its
+// typmod, a non-negative int32, or fails (spec/design/host-types.md §2.5). A returned *EngineError
+// is raised as is; any other error as SQLSTATE 22023. It must be a pure function of mods.
+type HostTypmodIn func(mods []int64) (int32, error)
+
+// HostTypmodOut renders a typmod as the text that follows the type's name (`(3)`). It must be a
+// pure function of typmod.
+type HostTypmodOut func(typmod int32) string
+
+// HostTypmodApply coerces a bytes-class value's body to a typmod: explicit is true for a cast or
+// typed literal, false for a store into a column, field, domain or array element declared with it
+// (spec/design/host-types.md §2.5). It must be a pure function of its arguments.
+type HostTypmodApply func(body []byte, typmod int32, explicit bool) ([]byte, error)
+
+// HostIntTypmodApply is [HostTypmodApply] for an integer-class type: it takes and returns the value.
+type HostIntTypmodApply func(v int64, typmod int32, explicit bool) (int64, error)
+
+// WithTypmod gives a bytes-class type (varbytes or bytes(n)) a type modifier, as varchar(n) has one
+// (spec/design/host-types.md §2.5): in reads the modifiers written after the name, out renders a
+// typmod after the name, and apply coerces a value to a typmod wherever one is declared or cast to.
+// RegisterType rejects it on an integer class (SQLSTATE 22023; use WithIntTypmod).
+func (t *HostType) WithTypmod(in HostTypmodIn, out HostTypmodOut, apply HostTypmodApply) *HostType {
+	t.typmodIn, t.typmodOut, t.typmodApply = in, out, apply
+	return t
+}
+
+// WithIntTypmod is [HostType.WithTypmod] for an integer-class type, whose apply takes and returns the
+// value. RegisterType rejects it on a bytes class (SQLSTATE 22023).
+func (t *HostType) WithIntTypmod(in HostTypmodIn, out HostTypmodOut, apply HostIntTypmodApply) *HostType {
+	t.typmodIn, t.typmodOut, t.intTypmodApply = in, out, apply
+	return t
 }
 
 // WithCategory sets the type's category (spec/design/host-types.md §2.4), PostgreSQL's
@@ -243,7 +282,16 @@ type hostTypeEntry struct {
 	// category 0 (a placeholder or name-only entry) reads as 'U'.
 	category  byte
 	preferred bool
+	// typmodIn, typmodOut, typmodApply and intTypmodApply are a registered type's type modifier
+	// (host-types.md §2.5); nil when it takes none (and on a placeholder).
+	typmodIn       HostTypmodIn
+	typmodOut      HostTypmodOut
+	typmodApply    HostTypmodApply
+	intTypmodApply HostIntTypmodApply
 }
+
+// hasTypmod reports a type that registers a type modifier (host-types.md §2.5).
+func (e *hostTypeEntry) hasTypmod() bool { return e.typmodIn != nil }
 
 // categoryPair is the type's (category, preferred) pair (host-types.md §2.4).
 func (e *hostTypeEntry) categoryPair() (byte, bool) {
@@ -353,6 +401,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
 		gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, typeCode: e.typeCode, family: e.family, scalar: e.scalar,
 		outputString: e.outputString, category: e.category, preferred: e.preferred,
+		typmodIn: e.typmodIn, typmodOut: e.typmodOut, typmodApply: e.typmodApply, intTypmodApply: e.intTypmodApply,
 	}
 }
 
@@ -492,8 +541,13 @@ type hostTypeRef struct {
 	Gist bool
 	// Kind is the descriptor's flags bits 0–4 (hostKindClass, hostKindCustomKey or
 	// hostKindNotComparable; host-types.md §2.3).
-	Kind  uint8
-	entry *hostTypeEntry
+	Kind uint8
+	// Typmod is this use's type modifier (host-types.md §2.5: a column, field, element or domain
+	// base declared `bounded(3)`), nil for none — the descriptor's flags bit 5 and its i32 (§8,
+	// format v70). It is part of the use, not of the type's identity: two refs of one type compare
+	// equal whatever their typmods.
+	Typmod *int32
+	entry  *hostTypeEntry
 }
 
 // preloaded reports a reference to a preloaded type (host-types.md §2.2), persisted by its stable
@@ -984,6 +1038,17 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 	if t.category < 0x20 || t.category > 0x7E {
 		return newError(InvalidParameterValue, fmt.Sprintf("host type %s: a category must be one printable ASCII character, not %d", t.name, t.category))
 	}
+	if t.typmodIn != nil || t.typmodOut != nil || t.typmodApply != nil || t.intTypmodApply != nil {
+		integer := layoutClasses[t.class].integer
+		switch {
+		case t.typmodIn == nil || t.typmodOut == nil || (t.typmodApply == nil && t.intTypmodApply == nil):
+			return newError(InvalidParameterValue, "host type "+t.name+": typmod_in, typmod_out and typmod_apply are required together")
+		case integer && t.typmodApply != nil:
+			return newError(InvalidParameterValue, "host type "+t.name+": an integer class takes its typmod with WithIntTypmod")
+		case !integer && t.intTypmodApply != nil:
+			return newError(InvalidParameterValue, "host type "+t.name+": a bytes class takes its typmod with WithTypmod")
+		}
+	}
 	kind := hostKindClass
 	switch {
 	case t.key != nil && t.notComparable:
@@ -1000,6 +1065,7 @@ func (b *EnvironmentBuilder) RegisterType(t *HostType) error {
 		input: t.input, output: t.output, intInput: t.intInput, intOutput: t.intOutput,
 		classCode: layoutClasses[t.class].code, width: uint8(width), kind: kind, key: t.key,
 		category: t.category, preferred: t.preferred,
+		typmodIn: t.typmodIn, typmodOut: t.typmodOut, typmodApply: t.typmodApply, intTypmodApply: t.intTypmodApply,
 	})
 	return nil
 }
@@ -1187,17 +1253,21 @@ func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
 		return &hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, kind: ref.Kind, unavailable: "it is not registered"}
 	}
 	e := r.hostType(ref.Name)
-	if e != nil && e.componentID == ref.ComponentID && e.version == ref.Version && e.classCode == ref.ClassCode && e.width == ref.Width && e.ownGist() == ref.Gist && e.kind == ref.Kind {
+	identical := e != nil && e.componentID == ref.ComponentID && e.version == ref.Version && e.classCode == ref.ClassCode && e.width == ref.Width && e.ownGist() == ref.Gist && e.kind == ref.Kind
+	if identical && (ref.Typmod == nil || e.hasTypmod()) {
 		return e
 	}
-	key := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%t\x00%d", ref.Name, ref.ComponentID, ref.Version, ref.ClassCode, ref.Width, ref.Gist, ref.Kind)
+	key := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%t\x00%d\x00%t", ref.Name, ref.ComponentID, ref.Version, ref.ClassCode, ref.Width, ref.Gist, ref.Kind, ref.Typmod != nil)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if p := r.placeholders[key]; p != nil {
 		return p
 	}
 	reason := "it is not registered"
-	if e != nil && e.componentID == ref.ComponentID && e.version == ref.Version {
+	if identical {
+		// A use recorded with a typmod of a type now registered without one (host-types.md §9).
+		reason = "the database was written with a type modifier, but the registered type takes none"
+	} else if e != nil && e.componentID == ref.ComponentID && e.version == ref.Version {
 		reason = fmt.Sprintf("the database was written with layout %s, but layout %s is registered",
 			hostLayoutName(ref.ClassCode, ref.Width, ref.Gist, ref.Kind), hostLayoutName(e.classCode, e.width, e.ownGist(), e.kind))
 	} else if e != nil {
@@ -1279,8 +1349,9 @@ const typeCodeHost byte = 25
 
 // appendHostTypeDescriptor writes a host type's persisted identity and layout (host-types.md §8,
 // format v68): u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version ‖ u8 class ‖
-// u8 n (class bytes only) ‖ u8 flags (bits 0–4 the kind, format v69; bit 6 hostFlagGist).
-func appendHostTypeDescriptor(out []byte, name, componentID string, version uint32, classCode, width uint8, gist bool, kind uint8) []byte {
+// u8 n (class bytes only) ‖ u8 flags (bits 0–4 the kind, format v69; bit 5 hostFlagTypmod, format
+// v70; bit 6 hostFlagGist) ‖ i32 typmod (bit 5 only, big-endian).
+func appendHostTypeDescriptor(out []byte, name, componentID string, version uint32, classCode, width uint8, gist bool, kind uint8, typmod *int32) []byte {
 	out = appendString(out, name)
 	out = appendString(out, componentID)
 	out = appendU32(out, version)
@@ -1288,16 +1359,25 @@ func appendHostTypeDescriptor(out []byte, name, componentID string, version uint
 	if hostClassOfCode[classCode] == layoutBytes {
 		out = append(out, width)
 	}
+	flags := kind
 	if gist {
-		return append(out, kind|hostFlagGist)
+		flags |= hostFlagGist
 	}
-	return append(out, kind)
+	if typmod == nil {
+		return append(out, flags)
+	}
+	out = append(out, flags|hostFlagTypmod)
+	return appendU32(out, uint32(*typmod))
 }
 
 // hostFlagGist is the descriptor flags bit 6: the type registers its own GiST opclass, so a GiST
 // index over it uses the host bound codec, not the scalar `=` opclass's (layout-classes.md §9,
-// host-types.md §8). Bits 0–4 are the kind (hostKindMask, §2.3); bits 5 and 7 read as XX001.
+// host-types.md §8). Bits 0–4 are the kind (hostKindMask, §2.3); bit 7 reads as XX001.
 const hostFlagGist = 0x40
+
+// hostFlagTypmod is the descriptor flags bit 5 (format v70): this use of the type carries a typmod,
+// the big-endian i32 after the flags byte (host-types.md §2.5, §8).
+const hostFlagTypmod = 0x20
 
 // hostKindOK reports a recorded kind legal on class code: class on any class, a custom key or not
 // comparable on varbytes only (host-types.md §8).
@@ -1354,12 +1434,24 @@ func readHostTypeDescriptor(buf []byte, pos *int) (*hostTypeRef, error) {
 	if err != nil {
 		return nil, err
 	}
+	var typmod *int32
+	if flags&hostFlagTypmod != 0 {
+		raw, err := readU32(buf, pos)
+		if err != nil {
+			return nil, err
+		}
+		tm := int32(raw)
+		if tm < 0 {
+			return nil, newError(DataCorrupted, "invalid host type descriptor")
+		}
+		typmod = &tm
+	}
 	if !isHostTypeName(name) || builtinTypeName(name) || comp == "" || !hostClassCodeOK[code] ||
-		(hostClassOfCode[code] == layoutBytes && width == 0) || flags&^(hostFlagGist|hostKindMask) != 0 ||
+		(hostClassOfCode[code] == layoutBytes && width == 0) || flags&^(hostFlagGist|hostFlagTypmod|hostKindMask) != 0 ||
 		(flags&hostFlagGist != 0 && layoutClasses[hostClassOfCode[code]].integer) || !hostKindOK(flags&hostKindMask, code) {
 		return nil, newError(DataCorrupted, "invalid host type descriptor")
 	}
-	return &hostTypeRef{Name: name, ComponentID: comp, Version: v, ClassCode: code, Width: width, Gist: flags&hostFlagGist != 0, Kind: flags & hostKindMask}, nil
+	return &hostTypeRef{Name: name, ComponentID: comp, Version: v, ClassCode: code, Width: width, Gist: flags&hostFlagGist != 0, Kind: flags & hostKindMask, Typmod: typmod}, nil
 }
 
 // appendSigType writes one host-function dependency type: a scalar's type code, or code 25 and
@@ -1370,7 +1462,7 @@ func appendSigType(out []byte, t hostSigType) []byte {
 	}
 	if t.host != nil {
 		out = append(out, typeCodeHost)
-		return appendHostTypeDescriptor(out, t.host.name, t.host.componentID, t.host.version, t.host.classCode, t.host.width, t.host.ownGist(), t.host.kind)
+		return appendHostTypeDescriptor(out, t.host.name, t.host.componentID, t.host.version, t.host.classCode, t.host.width, t.host.ownGist(), t.host.kind, nil)
 	}
 	return append(out, typeCodeForScalar(t.scalar))
 }

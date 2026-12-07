@@ -199,6 +199,9 @@ func foldAdmitted(db *engine, e *rExpr) bool {
 		return reg != nil && reg.function(e.index).volatility == VolatilityImmutable
 	case reCompositeCast:
 		return hostIOCast(e)
+	case reHostTypmod:
+		// A host type's typmod coercion: typmod_apply is pure (host-types.md §2.5).
+		return true
 	}
 	return false
 }
@@ -250,7 +253,7 @@ const foldMaxCallBytes = 1024
 // call, and a host call or I/O cast (host code; a host value's payload is its body).
 func foldSizeOK(e *rExpr, v Value) bool {
 	switch e.kind {
-	case reScalarFunc, reCasing, reHostFunc, reCompositeCast:
+	case reScalarFunc, reCasing, reHostFunc, reCompositeCast, reHostTypmod:
 		return memPayloadBytes(v) <= foldMaxCallBytes
 	}
 	return true

@@ -1325,6 +1325,8 @@ func viewColumnTypeText(t resolvedType, tm typmod) string {
 		return fmt.Sprintf("decimal(%d,%d)", tm.Decimal.Precision, tm.Decimal.Scale)
 	case (t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval) && tm.Temporal != nil:
 		return rtName(t) + temporalTypmodText(*tm.Temporal)
+	case t.kind == rtHost && tm.Host != nil:
+		return hostTypmodName(t.host, tm.Host)
 	}
 	return rtName(t)
 }

@@ -666,7 +666,9 @@ kinds** and every operand is a **constant of the fold domain**:
   declared `immutable`** is admitted too ([layout-classes.md §4](layout-classes.md)): a call of a
   host function registered `immutable`, a host operator whose function is `immutable`, a registered
   host cast whose function is `immutable`, and a host type's I/O casts (text → host type runs its
-  input, host type → text its output; both immutable, [host-types.md §5.1](host-types.md)). A host
+  input, host type → text its output; both immutable, [host-types.md §5.1](host-types.md)), and a
+  host type's typmod coercion (`x::H(3)`: its `typmod_apply`, pure like its I/O,
+  [host-types.md §2.5](host-types.md)). A host
   kernel may raise; an evaluation that raises is simply not folded (below). Host code at plan time
   is called through the same row path execution uses (a batch kernel with one row), with the
   declared cost charged to the fold meter. A `stable` or `volatile` host function is never folded,

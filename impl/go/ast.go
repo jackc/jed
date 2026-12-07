@@ -900,6 +900,10 @@ type typeMod struct {
 	Scale     *int64
 	// IntervalFields is the interval field qualifier's code (1..=13), or 0 for none.
 	IntervalFields uint8
+	// HostTypmod is a host type's typmod already read (host-types.md §2.5): the modifier a resolved
+	// type spells back as (typeTarget, a domain's base) when typmod_in cannot be run backwards. Never
+	// set by the parser.
+	HostTypmod *int32
 }
 
 // Insert is an INSERT ... [(col, ..)] whose rows come from DEFAULT VALUES, a VALUES list (each

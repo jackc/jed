@@ -576,6 +576,9 @@ type inputZone struct {
 	// prop is the handle Environment's casing table (nil ⇒ ASCII) — the one text-input parse that
 	// needs it is a jsonpath literal, whose like_regex `i` flag folds its pattern at compile.
 	prop *propertyTable
+	// meter is the statement's cost meter a store charges a host typmod_apply call to (host-types.md
+	// §2.5); nil where the store is not metered (a DDL default's plan-time check).
+	meter *costMeter
 }
 
 // parseTimestamptz is the package parseTimestamptz in this zone, recording a zone consult for an
