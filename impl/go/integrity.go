@@ -633,7 +633,7 @@ func (k *integrityChecker) checkCatalogTree() error {
 		}
 		malformed := false
 		if err := k.scanRows(root, catColTypes, 0, func(key []byte, row storedRow) error {
-			if len(row) != 1 || row[0].kind != ValBytea {
+			if len(row) != 1 || !row[0].isBytea() {
 				malformed = true
 				return nil
 			}

@@ -3476,8 +3476,6 @@ func ginValueFits(ct colType, v Value) bool {
 		return s == scalarBool
 	case ValDecimal:
 		return s == scalarDecimal
-	case ValBytea:
-		return s == scalarBytea
 	case ValTimestamp:
 		return s == scalarTimestamp
 	case ValTimestamptz:
@@ -4148,8 +4146,6 @@ func isConstSource(e *rExpr, pkType scalarType, siblingColumns columnRanges) boo
 		return pkType.IsText()
 	case reConstBpchar:
 		return pkType.IsBpchar()
-	case reConstBytea:
-		return pkType.IsBytea()
 	case reConstHost:
 		// The comparison's resolution pairs a host key only with a constant of its own type, and the
 		// bound encoder keys it by its class (indexes.md §5.1, host-types.md §8).
@@ -4332,8 +4328,6 @@ func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []store
 	case reConstBpchar:
 		// A bpchar key holds the stripped value (encoding.md §2.18).
 		return encodeTextBound(bpcharTrim(src.cText), coll)
-	case reConstBytea:
-		return encodeTerminated(src.cBytea), false, true
 	case reConstHost:
 		// A host value keys as the built-in value of its class (host-types.md §8).
 		k, err := encodeKeyValue(scalarNone, src.cHost, coll)

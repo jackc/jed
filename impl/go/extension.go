@@ -710,8 +710,6 @@ func (f *hostFuncEntry) laneResultValue(o *LaneOut, i int) Value {
 		switch r.scalar {
 		case scalarBpchar:
 			return bpcharValue(body)
-		case scalarBytea:
-			return Value{kind: ValBytea, ref: body}
 		case scalarJson:
 			return JSONValue(body)
 		case scalarJsonPath:
@@ -767,8 +765,9 @@ func (f *hostFuncEntry) callLanes(args [][]Value, n int, out []Value, ls *hostLa
 		return out, newError(DataException, fmt.Sprintf("host function %s replaced its output lane with a shorter one", f.name))
 	}
 	// A text-family result is UTF-8 checked as convert_from checks its input (extensibility.md §4.2.1
-	// "The output"): an invalid row fails there, the rows before it standing.
-	checkText := f.laneResult.class == layoutVarbytes && f.result.host == nil && f.result.scalar != scalarBytea
+	// "The output"): an invalid row fails there, the rows before it standing. The check is a property
+	// of the result type — its output is text that must be UTF-8 (layout-classes.md §13.7 item 5).
+	checkText := f.result.host == nil && f.result.scalar.outputIsUTF8Text()
 	for i := range answered {
 		if checkText {
 			if b := ls.out.Var[i]; !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
@@ -988,8 +987,6 @@ func valueMatchesResult(v Value, sig hostSigType) bool {
 		return ty == scalarBpchar
 	case ValDecimal:
 		return ty == scalarDecimal
-	case ValBytea:
-		return ty == scalarBytea
 	case ValTimestamp:
 		return ty == scalarTimestamp
 	case ValTimestamptz:

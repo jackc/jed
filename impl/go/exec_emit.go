@@ -3090,8 +3090,6 @@ func valueToRExpr(v Value) *rExpr {
 		return &rExpr{kind: reConstBpchar, cText: v.str()}
 	case ValDecimal:
 		return &rExpr{kind: reConstDecimal, cDec: *v.decimal()}
-	case ValBytea:
-		return &rExpr{kind: reConstBytea, cBytea: []byte(v.str())}
 	case ValTimestamp:
 		return &rExpr{kind: reConstTimestamp, cInt: v.num}
 	case ValTimestamptz:
@@ -3313,32 +3311,30 @@ func writeRowKey(b *rowKeyBuilder, row []Value) {
 			b.WriteByte('d')
 			b.WriteString(v.decimal().canonicalString())
 		case ValHost:
-			if v.hostIsInt() {
+			body, isBody := v.ref.(string)
+			if !isBody {
 				// An integer-class host value keys by its integer (one host type per column).
 				b.WriteByte('h')
 				b.WriteString(strconv.FormatInt(v.num, 10))
 				break
 			}
-			if k, ok := hostKeyBytes(v); ok {
-				// A custom-key value groups by its key (host-types.md §2.3).
-				b.WriteByte('k')
-				b.WriteString(strconv.Itoa(len(k)))
-				b.WriteByte(':')
-				b.writeBody(string(k))
-				break
+			if v.num > lastPreloadedID {
+				if k, ok := hostKeyBytes(v); ok {
+					// A custom-key value groups by its key (host-types.md §2.3).
+					b.WriteByte('k')
+					b.WriteString(strconv.Itoa(len(k)))
+					b.WriteByte(':')
+					b.writeBody(string(k))
+					break
+				}
 			}
+			// Length-prefix the body (bytea's raw bytes among them; a distinct 'y' tag, so a body
+			// never collides with a text value of the same bytes). Only values of one type share a
+			// column.
 			b.WriteByte('y')
-			b.WriteString(strconv.Itoa(len(v.str())))
+			b.WriteString(strconv.Itoa(len(body)))
 			b.WriteByte(':')
-			b.writeBody(v.str())
-		case ValBytea:
-			// Length-prefix the raw bytes (held in Str; a distinct 'y' tag, so a bytea never
-			// collides with a text value of the same bytes). A host body keys the same way: only
-			// values of one host type share a column.
-			b.WriteByte('y')
-			b.WriteString(strconv.Itoa(len(v.str())))
-			b.WriteByte(':')
-			b.writeBody(v.str())
+			b.writeBody(body)
 		case ValTimestamp:
 			// The i64 microsecond instant (held in Int), under a distinct 's' tag. Two literals
 			// for the same instant (e.g. 12:00:00 and 12:00:00.0) share the int, so they bucket

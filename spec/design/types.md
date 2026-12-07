@@ -678,6 +678,13 @@ a distinct, non-NULL value (a zero-length string), separate from `NULL`. This is
 `bytea`, borrowed because §1 makes PG the default and binary data is a common storable need that
 the strict type system should model explicitly rather than smuggle through `text`.
 
+**`bytea` is a preloaded type** ([host-types.md §2.2](host-types.md),
+[layout-classes.md §13.7](layout-classes.md)): the engine holds it as a type of layout class
+`varbytes` with `byteain`/`byteaout` (the input and rendering below) as its input and output,
+through the same path as a host type of that class. Everything below is what that class and those
+functions give; what is `bytea`'s own is its name, its stable type code `7`, its binary-string
+functions and its casts.
+
 **Comparison and ordering: unsigned byte order (`memcmp`).** Two bytea values compare by their
 raw bytes, lexicographically, as **unsigned** bytes — exactly PostgreSQL's `bytea` comparison.
 A shorter byte string that is a prefix of a longer one sorts first (`\x61 < \x6161 < \x62`).

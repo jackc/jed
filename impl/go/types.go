@@ -290,6 +290,17 @@ func (t scalarType) IsBool() bool { return t == scalarBool }
 // IsDecimal reports whether this is the exact decimal type.
 func (t scalarType) IsDecimal() bool { return t == scalarDecimal }
 
+// outputIsUTF8Text reports a type whose values are text that must be UTF-8 (text, varchar, bpchar,
+// json, jsonpath): a host lane result of one is UTF-8 checked (layout-classes.md §13.7 item 5,
+// extensibility.md §4.2.1).
+func (t scalarType) outputIsUTF8Text() bool {
+	switch t {
+	case scalarText, scalarBpchar, scalarJson, scalarJsonPath:
+		return true
+	}
+	return false
+}
+
 // IsBytea reports whether this is the variable-width bytea type (raw bytes).
 func (t scalarType) IsBytea() bool { return t == scalarBytea }
 
@@ -509,10 +520,13 @@ type compositeRef struct {
 }
 
 // ScalarT wraps a ScalarType as a (scalar) Type. The scalar a preloaded type's catalog family names
-// (scalarUuid) is that type (host-types.md §2.2).
+// (scalarUuid, scalarBytea) is that type (host-types.md §2.2).
 func scalarT(s scalarType) dataType {
-	if s == scalarUuid {
+	switch s {
+	case scalarUuid:
 		return dataType{Host: uuidHostRef, Scalar: scalarNone}
+	case scalarBytea:
+		return dataType{Host: byteaHostRef, Scalar: scalarNone}
 	}
 	return dataType{Scalar: s}
 }
@@ -679,8 +693,11 @@ func (t dataType) IsCollatable() bool {
 	return t.IsTextLike() || (t.Array != nil && t.Array.IsTextLike())
 }
 
-// IsBytea reports whether this is the scalar bytea type (false for a composite/array).
-func (t dataType) IsBytea() bool { return t.isScalar() && t.Scalar.IsBytea() }
+// IsBytea reports whether this is the bytea type, the preloaded host type (false for a
+// composite/array).
+func (t dataType) IsBytea() bool {
+	return t.Host != nil && t.Host.entry == byteaHostType && t.Comp == nil && t.Array == nil && t.Range == nil
+}
 
 // IsTimestamp reports whether this is the scalar timestamp type (false for a composite/array).
 func (t dataType) IsTimestamp() bool { return t.isScalar() && t.Scalar.IsTimestamp() }

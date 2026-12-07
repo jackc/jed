@@ -70,7 +70,7 @@ func triviallyEvaluable(e *rExpr) bool {
 	switch e.kind {
 	case reColumn, reOuterColumn, reParam,
 		reConstInt, reConstBool, reConstText, reConstDecimal, reConstFloat32, reConstFloat64,
-		reConstBytea, reConstJson, reConstJsonb, reConstJsonPath,
+		reConstJson, reConstJsonb, reConstJsonPath,
 		reConstTimestamp, reConstTimestamptz, reConstDate, reConstInterval, reConstNull, reConstEnum, reConstHost,
 		reConstBpchar:
 		return true

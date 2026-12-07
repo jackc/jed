@@ -199,8 +199,6 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 		return scalarT(scalarBpchar), true
 	case rtDecimal:
 		return scalarT(scalarDecimal), true
-	case rtBytea:
-		return scalarT(scalarBytea), true
 	case rtTimestamp:
 		return scalarT(scalarTimestamp), true
 	case rtTimestamptz:
@@ -697,20 +695,27 @@ func ginElementTerm(elem colType, v Value) ([]byte, error) {
 		return b
 	}
 	if v.kind == ValHost {
-		// A host element's term is its class's built-in term (layout-classes.md §13.1): elem's
-		// Scalar is the class's carrier. A custom-key element's term is its key (host-types.md §2.3).
-		if k, ok := hostKeyBytes(v); ok {
-			v = Value{kind: ValBytea, ref: string(k)}
-		} else {
-			v = v.hostCarrier()
+		// A host element's term is its class's term (layout-classes.md §13.1): a varbytes body's
+		// (bytea's, the preloaded type, among them) is its first ginMaxTermBytes bytes, terminated;
+		// elem's Scalar is any other class's carrier. A custom-key element's term is its key, framed
+		// as a varbytes body (host-types.md §2.3).
+		if v.isBytea() {
+			return encodeTerminated(cut([]byte(v.str()))), nil
 		}
+		if k, ok := hostKeyBytes(v); ok {
+			return encodeTerminated(cut(k)), nil
+		}
+		if !v.hostIsInt() && v.hostType().class() == layoutVarbytes {
+			return encodeTerminated(cut([]byte(v.str()))), nil
+		}
+		v = v.hostCarrier()
 	}
 	var key []byte
 	switch {
 	case elem.isScalar() && elem.Scalar == scalarBpchar && (v.kind == ValBpchar || v.kind == ValText):
 		// Equal under either comparison, equal stripped (gin.md §4.2).
 		return encodeTerminated(cut([]byte(bpcharTrim(v.str())))), nil
-	case v.kind == ValText, v.kind == ValBytea:
+	case v.kind == ValText:
 		return encodeTerminated(cut([]byte(v.str()))), nil
 	case v.kind == ValDecimal:
 		key = v.decimal().encodeKey()

@@ -927,6 +927,14 @@ func encodeScalar(ty scalarType, v Value) []byte {
 			out = append(out, 0x00) // present
 			return append(out, v.str()...)
 		}
+		if body, ok := v.ref.(string); ok {
+			// varbytes (bytea's, the preloaded type, among them): the compact length-prefixed body
+			// text shares.
+			out := make([]byte, 0, 3+len(body))
+			out = append(out, 0x00) // present
+			out = appendU16(out, uint16(len(body)))
+			return append(out, body...)
+		}
 		v = v.hostCarrier()
 	}
 	switch v.kind {
@@ -960,10 +968,10 @@ func encodeScalar(ty scalarType, v Value) []byte {
 		// jsonb: present tag, then the self-delimiting tagged-node tree (spec/design/json.md §2).
 		out := []byte{0x00} // present
 		return encodeJsonbBody(v.jsonb(), out)
-	case ValText, ValBpchar, ValBytea:
-		// text / bpchar (UTF-8), bytea (raw bytes) and a varbytes host body (host-types.md §8, through
-		// hostCarrier) share the compact length-prefixed body; all hold their bytes in Str, so the
-		// on-disk form is identical.
+	case ValText, ValBpchar:
+		// text / bpchar (UTF-8) and a varbytes host body (bytea's among them, above) share the
+		// compact length-prefixed body; all hold their bytes in Str, so the on-disk form is
+		// identical.
 		out := make([]byte, 0, 3+len(v.str()))
 		out = append(out, 0x00) // present
 		out = appendU16(out, uint16(len(v.str())))
@@ -3778,6 +3786,9 @@ func valuePayload(ty colType, v Value) []byte {
 // valueFromStringPayload is valueFromPayload for a text / bytea / json payload already held as a
 // string (stringPayload types), so the value takes the string without another copy.
 func valueFromStringPayload(ty colType, payload string) (Value, error) {
+	if ty.Host == byteaHostType {
+		return byteaOf(payload), nil
+	}
 	if ty.Host != nil {
 		// A host value's body is a bytea's (host-types.md §8).
 		return hostValueOf(ty.Host, payload), nil
@@ -3794,7 +3805,7 @@ func valueFromStringPayload(ty colType, payload string) (Value, error) {
 		}
 		return bpcharValue(payload), nil
 	case ty.Scalar.IsBytea():
-		return Value{kind: ValBytea, ref: payload}, nil
+		return byteaOf(payload), nil
 	default: // json
 		if !utf8.ValidString(payload) {
 			return Value{}, newError(DataCorrupted, "non-UTF-8 json value")
@@ -3806,6 +3817,9 @@ func valueFromStringPayload(ty colType, payload string) (Value, error) {
 // valueFromPayload reconstructs a value from the P(v) content gathered from its overflow chain
 // (inverse of valuePayload) — large-values.md §12.
 func valueFromPayload(ty colType, payload []byte) (Value, error) {
+	if ty.Host == byteaHostType {
+		return ByteaValue(payload), nil
+	}
 	if ty.Host != nil {
 		return hostValueOf(ty.Host, string(payload)), nil
 	}
@@ -8409,8 +8423,11 @@ func bindHostDefault(e *hostTypeEntry, v Value) Value {
 	switch v.kind {
 	case ValInt:
 		return hostIntValueOf(e, v.num)
-	case ValBytea:
-		return hostValueOf(e, v.str())
+	case ValHost:
+		// The body as read (a bytea value), under the bound type.
+		if body, ok := v.ref.(string); ok {
+			return hostValueOf(e, body)
+		}
 	}
 	return v
 }
@@ -8419,6 +8436,10 @@ func bindHostDefault(e *hostTypeEntry, v Value) Value {
 // an integer class's as the integer of its width, a bytes(n) class's as its n raw bytes, a varbytes
 // class's as a bytea body; each carrying the type.
 func readHostInline(e *hostTypeEntry, buf []byte, pos *int, mode decodeMode) (Value, error) {
+	if e == byteaHostType {
+		// The preloaded bytea: its length-prefixed body under its constant id.
+		return readByteaBody(buf, pos, mode)
+	}
 	if e == uuidHostType {
 		// The preloaded uuid, the most-read host value: its 16 bytes under its constant id.
 		b, err := take(buf, pos, 16)
@@ -8442,11 +8463,31 @@ func readHostInline(e *hostTypeEntry, buf []byte, pos *int, mode decodeMode) (Va
 		}
 		return hostIntValueOf(e, v.num), nil
 	}
+	// varbytes: a bytea body (readInlineScalar builds the preloaded bytea's value), under e.
 	v, err := readInlineScalar(scalarBytea, buf, pos, mode)
-	if err != nil || v.kind != ValBytea {
+	if err != nil || v.kind != ValHost || e == byteaHostType {
 		return v, err
 	}
-	return hostValueOf(e, v.str()), nil
+	v.num = e.internID()
+	return v, nil
+}
+
+// readByteaBody decodes a present bytea body (u16 length, then the bytes) as a value of the preloaded
+// bytea type; NULL when mode only skips.
+func readByteaBody(buf []byte, pos *int, mode decodeMode) (Value, error) {
+	n, err := readU16(buf, pos)
+	if err != nil {
+		return Value{}, err
+	}
+	bb, err := take(buf, pos, int(n))
+	if err != nil {
+		return Value{}, err
+	}
+	if !mode.constructs() {
+		return NullValue(), nil // skip: no copy
+	}
+	// ByteaValue copies the bytes into a string, so the value owns its content.
+	return ByteaValue(bb), nil
 }
 
 // decodeFixedDecimalSlot is the unscaled integer a fixed-width decimal slot holds — the i16/i32/i64
@@ -8723,19 +8764,7 @@ func readInlineScalar(ty scalarType, buf []byte, pos *int, mode decodeMode) (Val
 	case ty.IsDecimal():
 		return decodeDecimalBody(buf, pos, mode)
 	case ty.IsBytea():
-		n, err := readU16(buf, pos)
-		if err != nil {
-			return Value{}, err
-		}
-		bb, err := take(buf, pos, int(n))
-		if err != nil {
-			return Value{}, err
-		}
-		if !mode.constructs() {
-			return NullValue(), nil // skip: no copy
-		}
-		// ByteaValue copies the bytes into a string, so the value owns its content.
-		return ByteaValue(bb), nil
+		return readByteaBody(buf, pos, mode)
 	case ty.IsJson():
 		// json: verbatim text, length-prefixed exactly like text (spec/design/json.md §4).
 		n, err := readU16(buf, pos)

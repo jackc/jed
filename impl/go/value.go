@@ -2,7 +2,6 @@ package jed
 
 import (
 	"bytes"
-	"encoding/hex"
 	"math"
 	"strconv"
 	"strings"
@@ -183,7 +182,10 @@ type Value struct {
 	// inline Iv (interval) and Str (text/bytea/uuid/json/jsonpath) box into it — a small header
 	// allocation for the string kinds, but the underlying bytes stay shared/zero-copy. The concrete
 	// dynamic type per Kind:
-	//   ValText/ValBpchar/ValBytea/ValUUID/ValJSON/ValJSONPath → string (accessor str())
+	//   ValText/ValBpchar/ValJSON/ValJSONPath → string (accessor str())
+	//   ValHost (a body: bytea, uuid, a bytes-class host type; the type's interned id in num — Kind
+	//   reports the preloaded bytea and uuid as ValBytea and ValUUID) → string (accessor str())
+	//   ValHost (an integer-class host type; the integer in num) → *hostTypeEntry
 	//   ValDecimal                                    → *Decimal  (accessor decimal())
 	//   ValInterval                                   → Interval  (accessor interval())
 	//   ValComposite                                  → *[]Value  (accessor composite())
@@ -374,7 +376,12 @@ func stringPair(a, b Value) (string, string, bool) {
 func DecimalValue(d Decimal) Value { return Value{kind: ValDecimal, ref: &d} }
 
 // ByteaValue returns a bytea Value holding a copy of b.
-func ByteaValue(b []byte) Value { return Value{kind: ValBytea, ref: string(b)} }
+// The engine holds it as a value of the preloaded bytea type (layout-classes.md §13.7): ValBytea is
+// the API's name for that kind, never a kind the engine stores.
+func ByteaValue(b []byte) Value { return Value{kind: ValHost, num: byteaHostID, ref: string(b)} }
+
+// byteaOf is a bytea value over body as held (no copy).
+func byteaOf(body string) Value { return Value{kind: ValHost, num: byteaHostID, ref: body} }
 
 // UUIDValue returns a uuid Value from its 16 raw bytes, copying them. b must be exactly 16 bytes
 // long.
@@ -595,6 +602,20 @@ func renderUUID(b []byte) string {
 	return string(out)
 }
 
+// renderByteaString is byteaout (types.md §13): `\x` and the body's lowercase hex, rendered from the
+// body as held.
+func renderByteaString(b string) string {
+	const hexd = "0123456789abcdef"
+	var sb strings.Builder
+	sb.Grow(2 + 2*len(b))
+	sb.WriteString(`\x`)
+	for i := 0; i < len(b); i++ {
+		sb.WriteByte(hexd[b[i]>>4])
+		sb.WriteByte(hexd[b[i]&0x0f])
+	}
+	return sb.String()
+}
+
 // renderUUIDString is renderUUID over the 16 bytes held as a string.
 func renderUUIDString(b string) string {
 	const hexd = "0123456789abcdef"
@@ -616,8 +637,15 @@ func (v Value) IsNull() bool { return v.kind == ValNull }
 
 // Kind reports the value's type. A NULL of any type is ValNull.
 func (v Value) Kind() ValueKind {
-	if v.isUUID() {
-		return ValUUID
+	if v.kind == ValHost {
+		if _, ok := v.ref.(string); ok {
+			switch v.num {
+			case uuidHostID:
+				return ValUUID
+			case byteaHostID:
+				return ValBytea
+			}
+		}
 	}
 	return v.kind
 }
@@ -714,8 +742,6 @@ func (v Value) String() string {
 		// Decimal renders as its canonical base-10 string, preserving display scale
 		// (the D tag — spec/design/decimal.md §6).
 		return v.decimal().String()
-	case ValBytea:
-		return "\\x" + hex.EncodeToString([]byte(v.str()))
 	case ValTimestamp:
 		return renderTimestamp(v.num)
 	case ValTimestamptz:
@@ -899,10 +925,7 @@ func (v Value) eq3(o Value) threeValued {
 	if v.kind == ValBool || o.kind == ValBool {
 		return bool3(v.boolVal() == o.boolVal())
 	}
-	if v.kind == ValBytea || o.kind == ValBytea {
-		return bool3(v.str() == o.str())
-	}
-	// Host values (uuid among them, host-types.md §2.2) compare by their class's order (§1).
+	// Host values (uuid and bytea among them, host-types.md §2.2) compare by their class's order (§1).
 	if v.kind == ValHost && o.kind == ValHost {
 		return bool3(hostEq(v, o))
 	}
@@ -1039,10 +1062,7 @@ func (v Value) lt3(o Value) threeValued {
 	if v.kind == ValBool || o.kind == ValBool {
 		return bool3(!v.boolVal() && o.boolVal())
 	}
-	if v.kind == ValBytea || o.kind == ValBytea {
-		return bool3(v.str() < o.str())
-	}
-	// Host values (uuid among them, host-types.md §2.2) compare by their class's order (§1).
+	// Host values (uuid and bytea among them, host-types.md §2.2) compare by their class's order (§1).
 	if v.kind == ValHost && o.kind == ValHost {
 		return bool3(hostCmp(v, o) < 0)
 	}
@@ -1116,10 +1136,7 @@ func (v Value) gt3(o Value) threeValued {
 	if v.kind == ValBool || o.kind == ValBool {
 		return bool3(v.boolVal() && !o.boolVal())
 	}
-	if v.kind == ValBytea || o.kind == ValBytea {
-		return bool3(v.str() > o.str())
-	}
-	// Host values (uuid among them, host-types.md §2.2) compare by their class's order (§1).
+	// Host values (uuid and bytea among them, host-types.md §2.2) compare by their class's order (§1).
 	if v.kind == ValHost && o.kind == ValHost {
 		return bool3(hostCmp(v, o) > 0)
 	}

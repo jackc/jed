@@ -107,6 +107,11 @@ type proverConst struct {
 
 // proverHostConst is a host value's prover constant.
 func proverHostConst(v Value) (proverConst, bool) {
+	if v.isBytea() {
+		// A bytea constant is no prover constant, as before bytea was a preloaded type (a pin all
+		// cores share; layout-classes.md §13.7).
+		return proverConst{}, false
+	}
 	if v.hostIsInt() {
 		return proverConst{kind: pcHostInt, i: v.num, host: v.hostType().name}, true
 	}

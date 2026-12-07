@@ -245,10 +245,10 @@ func appendMemoValue(b []byte, v Value) []byte {
 			b = append(b, byte(u>>(8*i)))
 		}
 		return b
-	case ValText, ValBpchar, ValBytea, ValJSON, ValJSONPath:
+	case ValText, ValBpchar, ValJSON, ValJSONPath:
 		return appendMemoString(b, v.str())
 	case ValHost:
-		// A host value (uuid among them) by its lane value: its integer, or its body.
+		// A host value (uuid and bytea among them) by its lane value: its integer, or its body.
 		if v.hostIsInt() {
 			u := uint64(v.num)
 			for i := 0; i < 8; i++ {

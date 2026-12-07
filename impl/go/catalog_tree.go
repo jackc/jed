@@ -295,7 +295,7 @@ func catScan(store *tableStore, prefix []byte) ([]catEntry, error) {
 		if err != nil {
 			return false, err
 		}
-		if len(full) != 1 || full[0].kind != ValBytea {
+		if len(full) != 1 || !full[0].isBytea() {
 			return false, newError(DataCorrupted, "malformed catalog tree entry")
 		}
 		out = append(out, catEntry{key: append([]byte(nil), key...), body: []byte(full[0].str())})

@@ -5102,3 +5102,123 @@ setup_sql = [
   "CREATE TABLE uuid_groups (grp uuid PRIMARY KEY, w bigint)",
   "INSERT INTO uuid_groups SELECT md5(g::text)::uuid, g FROM generate_series(0, 999) AS g"
 ]
+
+# bytea as a preloaded host type (spec/design/layout-classes.md §13.7, benchmarks.md): 100k-row scratch
+# tables with 16-byte md5-spread bytea keys; the lanes mirror the uuid_* lanes and add the binary-string
+# functions and the hex output/input path.
+
+[[bench]]
+name = "bytea_pk_lookup"
+description = "k = '\\x…' point lookup on a 100k-row 16-byte bytea PK (md5-spread keys); the literal bounds the key"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT v FROM bytea_keys WHERE k = '\\x45e81409831b77407fbc22afc09f0d78'"
+warmup = 100
+iterations = 2000
+seed = 4530
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS bytea_keys",
+  "CREATE TABLE bytea_keys (k bytea PRIMARY KEY, v bigint, b bytea, grp bytea)",
+  "INSERT INTO bytea_keys SELECT decode(md5(g::text), 'hex'), g * 3, decode(md5((g * 7919 % 100000)::text || 'b'), 'hex'), ('grp' || (g % 1000)::text)::bytea FROM generate_series(0, 99999) AS g"
+]
+[[bench]]
+name = "bytea_range_scan"
+description = "k BETWEEN two bytea bounds on a 100k-row bytea PK: a key range of about 1/32 of the rows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(v) FROM bytea_keys WHERE k BETWEEN '\\x10' AND '\\x18'"
+warmup = 20
+iterations = 400
+seed = 4531
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS bytea_keys",
+  "CREATE TABLE bytea_keys (k bytea PRIMARY KEY, v bigint, b bytea, grp bytea)",
+  "INSERT INTO bytea_keys SELECT decode(md5(g::text), 'hex'), g * 3, decode(md5((g * 7919 % 100000)::text || 'b'), 'hex'), ('grp' || (g % 1000)::text)::bytea FROM generate_series(0, 99999) AS g"
+]
+[[bench]]
+name = "bytea_order_by_limit"
+description = "Top-100 by an unindexed bytea column over 100k rows, rendered as hex"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT k::text AS k_text, b::text AS b_text FROM bytea_keys ORDER BY b DESC, k LIMIT 100"
+warmup = 4
+iterations = 39
+seed = 4532
+expect_rows_per_iter = 100
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS bytea_keys",
+  "CREATE TABLE bytea_keys (k bytea PRIMARY KEY, v bigint, b bytea, grp bytea)",
+  "INSERT INTO bytea_keys SELECT decode(md5(g::text), 'hex'), g * 3, decode(md5((g * 7919 % 100000)::text || 'b'), 'hex'), ('grp' || (g % 1000)::text)::bytea FROM generate_series(0, 99999) AS g"
+]
+[[bench]]
+name = "bytea_group_by"
+description = "GROUP BY a bytea with 1000 distinct values over 100k rows"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(n) FROM (SELECT grp, count(*) AS n FROM bytea_keys GROUP BY grp) AS s"
+warmup = 4
+iterations = 39
+seed = 4533
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS bytea_keys",
+  "CREATE TABLE bytea_keys (k bytea PRIMARY KEY, v bigint, b bytea, grp bytea)",
+  "INSERT INTO bytea_keys SELECT decode(md5(g::text), 'hex'), g * 3, decode(md5((g * 7919 % 100000)::text || 'b'), 'hex'), ('grp' || (g % 1000)::text)::bytea FROM generate_series(0, 99999) AS g"
+]
+[[bench]]
+name = "bytea_hash_join"
+description = "100k rows equijoined to a 1000-row table on a bytea"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*), max(g.w) FROM bytea_keys AS a JOIN bytea_groups AS g ON a.grp = g.grp"
+warmup = 4
+iterations = 39
+seed = 4534
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS bytea_keys",
+  "CREATE TABLE bytea_keys (k bytea PRIMARY KEY, v bigint, b bytea, grp bytea)",
+  "INSERT INTO bytea_keys SELECT decode(md5(g::text), 'hex'), g * 3, decode(md5((g * 7919 % 100000)::text || 'b'), 'hex'), ('grp' || (g % 1000)::text)::bytea FROM generate_series(0, 99999) AS g",
+  "DROP TABLE IF EXISTS bytea_groups",
+  "CREATE TABLE bytea_groups (grp bytea PRIMARY KEY, w bigint)",
+  "INSERT INTO bytea_groups SELECT ('grp' || g::text)::bytea, g FROM generate_series(0, 999) AS g"
+]
+[[bench]]
+name = "bytea_functions"
+description = "Binary-string functions over 100k rows: ||, length, substr, get_byte"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT sum(length(b || k)), sum(get_byte(substr(b, 3, 4), 1)) FROM bytea_keys"
+warmup = 4
+iterations = 39
+seed = 4535
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS bytea_keys",
+  "CREATE TABLE bytea_keys (k bytea PRIMARY KEY, v bigint, b bytea, grp bytea)",
+  "INSERT INTO bytea_keys SELECT decode(md5(g::text), 'hex'), g * 3, decode(md5((g * 7919 % 100000)::text || 'b'), 'hex'), ('grp' || (g % 1000)::text)::bytea FROM generate_series(0, 99999) AS g"
+]
+[[bench]]
+name = "bytea_text_roundtrip"
+description = "bytea output and input over 100k rows: b::text::bytea = b"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT count(*) FROM bytea_keys WHERE b::text::bytea = b"
+warmup = 4
+iterations = 39
+seed = 4536
+expect_rows_per_iter = 1
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS bytea_keys",
+  "CREATE TABLE bytea_keys (k bytea PRIMARY KEY, v bigint, b bytea, grp bytea)",
+  "INSERT INTO bytea_keys SELECT decode(md5(g::text), 'hex'), g * 3, decode(md5((g * 7919 % 100000)::text || 'b'), 'hex'), ('grp' || (g % 1000)::text)::bytea FROM generate_series(0, 99999) AS g"
+]

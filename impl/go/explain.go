@@ -1464,8 +1464,6 @@ func renderRExpr(e *rExpr) string {
 		return quoteExplainText(e.cText) + "::bpchar"
 	case reConstDecimal:
 		return e.cDec.String()
-	case reConstBytea:
-		return quoteExplainText(ByteaValue(e.cBytea).String())
 	case reConstEnum:
 		return quoteExplainText(e.cEnum.Label)
 	case reConstHost:

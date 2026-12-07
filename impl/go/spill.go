@@ -522,10 +522,13 @@ func spillWriteValue(w *bufio.Writer, v Value) {
 			binary.LittleEndian.PutUint16(gb[:], g)
 			_, _ = w.Write(gb[:])
 		}
-	case ValBytea:
-		_ = w.WriteByte(5)
-		spillWriteBytes(w, []byte(v.str()))
 	case ValHost:
+		if v.isBytea() {
+			// bytea (the preloaded type) — tag 5: its body.
+			_ = w.WriteByte(5)
+			spillWriteBytes(w, []byte(v.str()))
+			break
+		}
 		if v.hostIsInt() {
 			// An integer-class host value — tag 27: its type's interned id, then the integer.
 			_ = w.WriteByte(27)

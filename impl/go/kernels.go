@@ -1163,7 +1163,7 @@ func widthBucketFloat(op, low, high float64, count int64) (int64, error) {
 // requireNumericOperand requires that an arithmetic operand is numeric (integer or decimal,
 // or NULL); a boolean or text operand is a 42804 type error.
 func requireNumericOperand(t resolvedType) error {
-	if t.kind == rtBool || t.kind == rtText || t.kind == rtBpchar || t.kind == rtBytea ||
+	if t.kind == rtBool || t.kind == rtText || t.kind == rtBpchar ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
 		t.kind == rtRange || t.kind == rtComposite || t.kind == rtArray ||
 		t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum || t.kind == rtHost ||
@@ -1417,7 +1417,7 @@ func classifyComparable(lt, rt resolvedType) error {
 		switch other.kind {
 		case rtBpchar, rtText, rtNull:
 			return nil
-		case rtBool, rtInt, rtDecimal, rtBytea, rtHost:
+		case rtBool, rtInt, rtDecimal, rtHost:
 			return typeError("cannot compare a bpchar value with a value of a different type")
 		}
 	}
@@ -1431,8 +1431,9 @@ func classifyComparable(lt, rt resolvedType) error {
 	if (lNum && rt.kind == rtText) || (lt.kind == rtText && rNum) {
 		return typeError("cannot compare a text value with a numeric value")
 	}
-	// bytea compares only with bytea (or NULL); bytea with a number or text is a mismatch.
-	byteaL, byteaR := lt.kind == rtBytea, rt.kind == rtBytea
+	// bytea compares only with bytea (or NULL); bytea with a number, text or another host type is a
+	// mismatch, reported before the host-type check below.
+	byteaL, byteaR := lt.isBytea(), rt.isBytea()
 	if byteaL != byteaR && lt.kind != rtNull && rt.kind != rtNull {
 		return typeError("cannot compare a bytea value with a non-bytea value")
 	}
@@ -2003,7 +2004,7 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		return &rExpr{kind: reConstBytea, cBytea: b}, resolvedType{kind: rtBytea}, nil
+		return byteaConst(b), byteaRT, nil
 	case scalarUuid:
 		// The preloaded type the uuid family names: its input (host-types.md §2.2).
 		v, err := parseHost(uuidHostType, s)
@@ -2535,7 +2536,7 @@ func promote(a, b resolvedType) scalarType {
 }
 
 func requireBool(t resolvedType, msg string) error {
-	if t.kind == rtInt || t.kind == rtText || t.kind == rtBpchar || t.kind == rtDecimal || t.kind == rtBytea ||
+	if t.kind == rtInt || t.kind == rtText || t.kind == rtBpchar || t.kind == rtDecimal ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
 		t.kind == rtRange || t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum || t.kind == rtHost {
 		return typeError(msg)

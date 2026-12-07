@@ -92,7 +92,7 @@ func datumToJSON(v Value, ty resolvedType, zone zoneRef, out *strings.Builder) e
 		} else {
 			out.WriteString(renderFloatPG(f, bits))
 		}
-	case ValInterval, ValBytea, ValRange, ValJSONPath:
+	case ValInterval, ValRange, ValJSONPath:
 		// Every other type is the JSON string of its text output (a range's timestamptz bounds in
 		// the session zone).
 		text, err := v.renderIn(zone)
@@ -203,7 +203,7 @@ func datumToJSONB(v Value, ty resolvedType, zone zoneRef) (JSONNode, error) {
 			return JSONNode{Kind: JString, S: renderFloatPG(f, bits)}, nil
 		}
 		return JSONNode{Kind: JNumber, Num: floatJSONNumber(f, bits)}, nil
-	case ValInterval, ValBytea, ValRange, ValJSONPath:
+	case ValInterval, ValRange, ValJSONPath:
 		text, err := v.renderIn(zone)
 		if err != nil {
 			return JSONNode{}, err
@@ -268,7 +268,7 @@ func jsonKeyText(v Value, zone zoneRef) (string, error) {
 	case ValFloat32, ValFloat64:
 		f, bits := floatOf(v)
 		return renderFloatPG(f, bits), nil
-	case ValInterval, ValBytea, ValRange, ValJSONPath:
+	case ValInterval, ValRange, ValJSONPath:
 		return v.renderIn(zone)
 	case ValNull:
 		panic("jsonKeyText: the caller rejects a NULL key")

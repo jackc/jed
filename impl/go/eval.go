@@ -1560,8 +1560,6 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		return bpcharValue(e.cText), nil
 	case reConstDecimal:
 		return DecimalValue(e.cDec), nil
-	case reConstBytea:
-		return ByteaValue(e.cBytea), nil
 	case reConstEnum:
 		return enumValue(e.cEnum), nil
 	case reConstHost:
@@ -1660,7 +1658,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		}
 		// Rendering bytea (hex) or jsonb (escapes) to text, and jsonb to json, is a growth kernel
 		// (cost.md §8.1). The full render is charged, before any varchar(n) truncation below.
-		if (v.kind == ValJSONB || v.kind == ValBytea) && (out.kind == ValText || out.kind == ValBpchar || out.kind == ValJSON) && !rexprIsConstant(e.operand) {
+		if (v.kind == ValJSONB || v.isBytea()) && (out.kind == ValText || out.kind == ValBpchar || out.kind == ValJSON) && !rexprIsConstant(e.operand) {
 			if err := chargeOutput(m, out); err != nil {
 				return Value{}, err
 			}
@@ -3498,7 +3496,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			// length(text) → i32 — the number of characters (Unicode code points). Go strings are
 			// UTF-8, so utf8.RuneCountInString counts code points (string-functions.md §3). Over
 			// bytea, length is the byte count (string-functions.md §4).
-			if vals[0].kind == ValBytea {
+			if vals[0].isBytea() {
 				return IntValue(int64(len(vals[0].str()))), nil
 			}
 			// length(bpchar) ignores the trailing spaces (bpchar.md §7).
@@ -3522,7 +3520,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 				c := vals[2].num
 				count = &c
 			}
-			if vals[0].kind == ValBytea {
+			if vals[0].isBytea() {
 				r, err := substrBytes([]byte(vals[0].str()), vals[1].num, count)
 				if err != nil {
 					return Value{}, err
@@ -3564,7 +3562,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return TextValue(r), nil
 		case sfBtrim:
 			// btrim(text[, chars]) → text — trim `chars`-set characters from both ends.
-			if vals[0].kind == ValBytea {
+			if vals[0].isBytea() {
 				// btrim(bytea, bytes) → bytea — the same trim over a byte set (§4).
 				return ByteaValue(trimBytes([]byte(vals[0].str()), []byte(vals[1].str()), true, true)), nil
 			}
@@ -3575,7 +3573,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return TextValue(trimChars(vals[0].str(), set, true, true)), nil
 		case sfLtrim:
 			// ltrim(text[, chars]) → text — trim `chars`-set characters from the LEFT end.
-			if vals[0].kind == ValBytea {
+			if vals[0].isBytea() {
 				// ltrim(bytea, bytes) → bytea — the same trim over a byte set (§4).
 				return ByteaValue(trimBytes([]byte(vals[0].str()), []byte(vals[1].str()), true, false)), nil
 			}
@@ -3586,7 +3584,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return TextValue(trimChars(vals[0].str(), set, true, false)), nil
 		case sfRtrim:
 			// rtrim(text[, chars]) → text — trim `chars`-set characters from the RIGHT end.
-			if vals[0].kind == ValBytea {
+			if vals[0].isBytea() {
 				// rtrim(bytea, bytes) → bytea — the same trim over a byte set (§4).
 				return ByteaValue(trimBytes([]byte(vals[0].str()), []byte(vals[1].str()), false, true)), nil
 			}
@@ -3622,7 +3620,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		case sfStrpos:
 			// strpos(text, substring) → i32 — 1-based code-point position, else 0. strings.Index
 			// gives a BYTE offset; convert by counting code points in the prefix (empty sub → 1).
-			if vals[0].kind == ValBytea {
+			if vals[0].isBytea() {
 				// position(bytea, sub) → i32 — the 1-based byte position (§4); empty sub → 1, absent
 				// (Index -1) → 0.
 				return IntValue(int64(strings.Index(vals[0].str(), vals[1].str())) + 1), nil
@@ -3764,7 +3762,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			// defaults to length(new) (characters for text, bytes for bytea). A growth kernel
 			// (cost.md §8.1), free over constant operands.
 			start := vals[2].num
-			if vals[0].kind == ValBytea {
+			if vals[0].isBytea() {
 				count := int64(len(vals[1].str()))
 				if len(vals) > 3 {
 					count = vals[3].num
@@ -5209,7 +5207,7 @@ func evalCast(v Value, target scalarType, typmod *decimalTypmod, temporal *tempo
 	}
 	// bytea → uuid (the intrinsic cast — a jed cast PG lacks; target is the uuid family's scalar):
 	// exactly 16 raw bytes; any other length traps 22P02 (the wrong-width body — no PG code to match).
-	if v.kind == ValBytea {
+	if v.isBytea() {
 		if target == scalarUuid {
 			if len(v.str()) != 16 {
 				return Value{}, newError(InvalidTextRepresentation,
@@ -5399,10 +5397,9 @@ func varlenCompareWork(a, b Value) int64 {
 		if m := utf8.RuneCountInString(bpcharTrim(b.str())); m < n {
 			n = m
 		}
-	case a.kind == ValBytea && b.kind == ValBytea,
-		a.kind == ValHost && b.kind == ValHost && !a.hostIsInt() && a.hostType().class() == layoutVarbytes:
-		// A host value is a bytea body (layout class varbytes): it is metered as bytea is
-		// (spec/design/host-types.md §10, layout-classes.md §10).
+	case b.kind == ValHost && a.hostVarbytes():
+		// A varbytes body (bytea's, the preloaded type, or a host type's of that class): metered by
+		// its bytes (spec/design/host-types.md §10, layout-classes.md §10).
 		n = len(a.str())
 		if len(b.str()) < n {
 			n = len(b.str())
@@ -5713,7 +5710,7 @@ func (e *rExpr) evalArrayCastValue(v Value, env *evalEnv, m *costMeter) (Value, 
 			continue
 		}
 		if scalar.IsText() {
-			grows = grows || el.kind == ValBytea
+			grows = grows || el.isBytea()
 			s, err := scalarToText(el, env, m)
 			if err != nil {
 				return Value{}, err

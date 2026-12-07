@@ -1710,3 +1710,77 @@ func TestHostFunctionOverThePreloadedUUID(t *testing.T) {
 		t.Fatalf("uuid_echo = %v (%v), want %s", v, v.Kind(), u)
 	}
 }
+
+func TestByteaIsAPreloadedType(t *testing.T) {
+	t.Parallel()
+	// bytea is the preloaded type of class varbytes (layout-classes.md §13.7): its name is a
+	// built-in name, a value is never a host value at the API, a host function over it resolves
+	// (a bare literal read by byteain), and a host varbytes type stays an island beside it.
+	in := func(s string) ([]byte, error) { return []byte(s), nil }
+	out := func(b []byte) string { return string(b) }
+	b := NewEnvironmentBuilder()
+	if err := b.RegisterType(NewHostType("bytea", "test/bytea", in, out)); err == nil || err.(*EngineError).Code() != "42710" {
+		t.Fatalf("RegisterType(bytea) = %v, want 42710", err)
+	}
+	if err := b.RegisterType(NewHostType("blob", "test/blob", in, out)); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []*HostFunction{
+		NewHostFunction("bytea_echo", []string{"bytea"}, "bytea", func(args []Value) (Value, error) { return args[0], nil }),
+		NewHostFunction("bytea_uuid", []string{"bytea"}, "uuid", func(args []Value) (Value, error) { return UUIDValue(make([]byte, 16)), nil }),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A host operator over a preloaded type registers and resolves where no built-in one does.
+	for _, ty := range []string{"bytea", "uuid"} {
+		f := NewHostFunction(ty+"_op", []string{ty, ty}, "bool", func(args []Value) (Value, error) { return BoolValue(true), nil })
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.RegisterOperator("+", ty+"_op", ty, ty); err != nil {
+			t.Fatalf("RegisterOperator(+, %s, %s) = %v", ty, ty, err)
+		}
+	}
+	// A cast between bytea and uuid is between two built-in types.
+	if err := b.RegisterCast("bytea", "uuid", "bytea_uuid", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
+		t.Fatalf("RegisterCast(bytea, uuid) = %v, want 0A000", err)
+	}
+	s := dbExt(t, b.Build(), "CREATE TABLE t (id i32 PRIMARY KEY, b bytea, x blob)",
+		`INSERT INTO t VALUES (1, '\x00ff', 'a')`)
+	v := oneVal(t, s, `SELECT bytea_echo('\x0102')`)
+	if v.Kind() != ValBytea || v.String() != `\x0102` || v.HostTypeName() != "" || v.HostBody() != nil {
+		t.Fatalf("bytea_echo = %v (%v, %q), want the bytea \\x0102", v, v.Kind(), v.HostTypeName())
+	}
+	if v := oneVal(t, s, "SELECT bytea_echo(b) FROM t"); v.Kind() != ValBytea || v.str() != "\x00\xff" {
+		t.Fatalf("bytea_echo(b) = %v, want \\x00ff", v)
+	}
+	var got []byte
+	if err := assignValue(oneVal(t, s, "SELECT b FROM t"), &got); err != nil || string(got) != "\x00\xff" {
+		t.Fatalf("scan bytea into []byte = %v, %v", got, err)
+	}
+	if v := oneVal(t, s, "SELECT b + b FROM t"); v.Kind() != ValBool || !v.boolVal() {
+		t.Fatalf("b + b = %v, want the host operator's true", v)
+	}
+	if v := oneVal(t, s, `SELECT b < '\x01'::bytea FROM t`); v.Kind() != ValBool || !v.boolVal() {
+		t.Fatalf("b < \\x01 = %v, want the built-in's true", v)
+	}
+	wantErr(t, s, "SELECT b = x FROM t", "42804")
+	wantErr(t, s, "SELECT x = b FROM t", "42804")
+	// DDL over the name answers as over any built-in type name (here i32).
+	for _, ddl := range []string{"DROP TYPE %s", "ALTER TYPE %s ADD VALUE 'x'", "ALTER TYPE %s RENAME TO z"} {
+		_, errB := queryOutcome(s, fmt.Sprintf(ddl, "bytea"), nil)
+		_, errI := queryOutcome(s, fmt.Sprintf(ddl, "i32"), nil)
+		cb, ci := "", ""
+		if errB != nil {
+			cb = errB.(*EngineError).Code()
+		}
+		if errI != nil {
+			ci = errI.(*EngineError).Code()
+		}
+		if cb != ci {
+			t.Fatalf("%q: bytea answers %q, i32 answers %q", ddl, cb, ci)
+		}
+	}
+}

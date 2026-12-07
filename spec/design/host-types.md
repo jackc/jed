@@ -153,22 +153,27 @@ A `bool` class follows (§12); the other classes need the custom equality, order
 
 Every environment starts with jed's **preloaded types**, entered by the engine through this
 section's path before any host registration ([layout-classes.md §13.2](layout-classes.md)). Today
-there is one: **`uuid`**, class `bytes(16)`, whose input and output are `uuid_in` and `uuid_out`
-([types.md §14](types.md)). A preloaded type is a jed type, not host code: it is held to the corpus,
-pure and metered, and it differs from a host-registered type in exactly these ways:
+there are two, entered in this order: **`uuid`**, class `bytes(16)`, whose input and output are
+`uuid_in` and `uuid_out` ([types.md §14](types.md)), and **`bytea`**, class `varbytes`, whose input
+and output are `byteain` and `byteaout` ([types.md §13](types.md),
+[layout-classes.md §13.7](layout-classes.md)). A preloaded type is a jed type, not host code: it is
+held to the corpus, pure and metered, and it differs from a host-registered type in exactly these
+ways:
 
 - **Its name is a built-in name.** Registering a host type of that name is `42710`, a host cast
   between it and another built-in type is `0A000`, and `CREATE TYPE`, `DROP TYPE` and `ALTER TYPE`
   of it answer as for any built-in type (§2's host-type answers do not apply).
-- **It is persisted by its stable type code** (`uuid` = `8`), with no code-25 descriptor (§8); the
-  code implies the class and width, so no file changes.
+- **It is persisted by its stable type code** (`uuid` = `8`, `bytea` = `7`), with no code-25
+  descriptor (§8); the code implies the class and width, so no file changes.
 - **It is always available**: it is admitted on an attached database's table, and §9 never applies.
 - **Its functions, operators and casts are catalog rows**, engine intrinsics bound to the type: the
-  comparison operators are its class's, and `bytea ⇄ uuid` stay jed's intrinsic casts beside the
-  `text ⇄ uuid` I/O casts (§5.1).
-- **The host API keeps its native forms** (Go `ValUUID`, `UUIDValue` and `uuid.UUID`; Rust's and
-  TypeScript's `uuid` value forms): the API layer maps them to and from the type, and a preloaded
-  value is never reported as a host value (`HostTypeName` is empty for it).
+  comparison operators are its class's; `bytea`'s binary-string functions and operators stay as
+  they are; and `bytea ⇄ uuid` stay jed's intrinsic casts beside the `text ⇄ uuid` and
+  `text ⇄ bytea` I/O casts (§5.1).
+- **The host API keeps its native forms** (Go `ValUUID`, `UUIDValue` and `uuid.UUID`, and
+  `ValBytea`, `ByteaValue` and `[]byte`; Rust's and TypeScript's `uuid` and `bytea` value forms):
+  the API layer maps them to and from the type, and a preloaded value is never reported as a host
+  value (`HostTypeName` is empty for it).
 
 ### 2.3 Equality, order and key
 

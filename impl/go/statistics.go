@@ -699,7 +699,6 @@ func statisticsKeyValue(value Value, ty dataType) (Value, bool) {
 		(ty.Scalar == scalarText && value.kind == ValText) ||
 		(ty.Scalar == scalarBpchar && value.kind == ValBpchar) ||
 		(ty.Scalar == scalarDecimal && value.kind == ValDecimal) ||
-		(ty.Scalar == scalarBytea && value.kind == ValBytea) ||
 		(ty.Scalar == scalarTimestamp && value.kind == ValTimestamp) ||
 		(ty.Scalar == scalarTimestamptz && value.kind == ValTimestamptz) ||
 		(ty.Scalar == scalarDate && value.kind == ValDate) ||

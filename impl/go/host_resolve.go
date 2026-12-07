@@ -179,7 +179,8 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		if t.kind == rtHost {
+		// A preloaded type (bytea, uuid) is a built-in type: the built-in operators take it first.
+		if isHostRegistered(t) {
 			hostOperand = true
 		}
 	}
@@ -279,10 +280,11 @@ func builtinOperatorAccepts(op binaryOp, left, right hostSigType) (accepted bool
 			accepted = false
 		}
 	}()
-	typed := func(st scalarType) exprNode {
-		return exprNode{Kind: exprCast, Cast: &castExpr{Inner: exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalNull}}, TypeName: st.CanonicalName()}}
+	// A preloaded type (bytea, uuid) is named by its own name: its sig holds no scalar.
+	typed := func(t hostSigType) exprNode {
+		return exprNode{Kind: exprCast, Cast: &castExpr{Inner: exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalNull}}, TypeName: t.CanonicalName()}}
 	}
-	b := &binaryExpr{Op: op, Lhs: typed(left.scalar), Rhs: typed(right.scalar)}
+	b := &binaryExpr{Op: op, Lhs: typed(left), Rhs: typed(right)}
 	_, _, err := resolveBuiltinBinary(nil, b, nil, &paramTypes{})
 	return err == nil
 }
@@ -297,7 +299,9 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 	reg := hostRegistryOf(s)
 	c := e.Cast
 	in := c.Inner
-	if h := hostTypeNamed(reg, c.TypeName); h != nil {
+	if h := hostTypeNamed(reg, c.TypeName); h != nil && h != byteaHostType {
+		// A bytea target keeps its intrinsic casts (the text ⇄ bytea I/O casts and uuid → bytea,
+		// layout-classes.md §13.7): the built-in cast resolution takes it.
 		if c.TypeMod == nil {
 			return resolveCastToHost(s, reg, h, in, ag, params)
 		}
@@ -351,7 +355,7 @@ func resolveCastToHost(s *scope, reg *hostRegistry, h *hostTypeEntry, in exprNod
 		to := hostColType(h)
 		return &rExpr{kind: reCompositeCast, operand: rinner, castElem: &to}, target, true, nil
 	}
-	if ity.kind == rtBytea && h == uuidHostType {
+	if ity.isBytea() && h == uuidHostType {
 		// bytea → uuid, jed's intrinsic cast bound to the preloaded type (host-types.md §2.2,
 		// types.md §14): the 16 raw bytes, 22P02 on another length.
 		return &rExpr{kind: reCast, operand: rinner, result: scalarUuid}, target, true, nil
@@ -659,8 +663,8 @@ func resolveHostArrayCast(s *scope, from resolvedType, elemCol colType, to resol
 		// host → text / bpchar: the type's output per element, as the scalar element cast renders.
 		node.hostElemMode = hostElemOutput
 		return node, nil
-	case from.kind == rtBytea && elemCol.Host == uuidHostType,
-		from.kind == rtHost && from.host == uuidHostType && elemCol.Host == nil && elemCol.isScalar() && elemCol.Scalar == scalarBytea:
+	case from.isBytea() && elemCol.Host == uuidHostType,
+		from.kind == rtHost && from.host == uuidHostType && elemCol.Host == byteaHostType:
 		// bytea ⇄ uuid, jed's intrinsic casts bound to the preloaded type (host-types.md §2.2): the
 		// scalar element cast.
 		return node, nil

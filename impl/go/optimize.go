@@ -169,7 +169,7 @@ func hashJoinLeafConjunct(expr *rExpr) bool {
 
 func hashJoinLeaf(expr *rExpr) bool {
 	switch expr.kind {
-	case reColumn, reConstInt, reConstBool, reConstText, reConstDecimal, reConstBytea,
+	case reColumn, reConstInt, reConstBool, reConstText, reConstDecimal,
 		reConstTimestamp, reConstTimestamptz, reConstDate, reConstInterval,
 		reConstFloat32, reConstFloat64, reConstJson, reConstJsonb, reConstJsonPath, reConstNull,
 		reConstArray, reConstRange, reConstEnum, reConstHost, reConstBpchar:

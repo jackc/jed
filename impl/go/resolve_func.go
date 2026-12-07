@@ -45,10 +45,8 @@ func argFamily(t resolvedType) string {
 		return "text"
 	case rtBpchar:
 		return "bpchar"
-	case rtBytea:
-		return "bytea"
 	case rtHost:
-		// A preloaded type's catalog family (uuid); "" for a host-registered type (host-types.md §2.2).
+		// A preloaded type's catalog family (bytea, uuid); "" for a host-registered type (host-types.md §2.2).
 		return t.host.family
 	case rtTimestamp:
 		return "timestamp"
@@ -843,8 +841,6 @@ func resolvedToScalar(t resolvedType) (scalarType, bool) {
 		return scalarBpchar, true
 	case rtDecimal:
 		return scalarDecimal, true
-	case rtBytea:
-		return scalarBytea, true
 	case rtHost:
 		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
 		return t.host.scalar, t.host.preloaded()
@@ -1072,8 +1068,6 @@ func elemScalarHint(t resolvedType) (scalarType, bool) {
 		return scalarBpchar, true
 	case rtBool:
 		return scalarBool, true
-	case rtBytea:
-		return scalarBytea, true
 	case rtHost:
 		// A preloaded type's family scalar (host-types.md §2.2); a host-registered type has none.
 		return t.host.scalar, t.host.preloaded()
@@ -1898,7 +1892,7 @@ func resolveConcat(s *scope, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) 
 	}
 	// BYTEA axis: a bytea operand with no array operand routes `||` to bytea concatenation
 	// (string-functions.md §4). A bytea[] operand stays on the array overloads below.
-	if (lt.kind == rtBytea || rt.kind == rtBytea) && lt.kind != rtArray && rt.kind != rtArray && !anyTypedText {
+	if (lt.isBytea() || rt.isBytea()) && lt.kind != rtArray && rt.kind != rtArray && !anyTypedText {
 		return resolveByteaConcat(s, lhs, rhs, fl, fr, ag, params)
 	}
 	// TEXT axis: with no array operand, `||` is text concatenation when either operand is text, a bare
@@ -2771,13 +2765,13 @@ func resolveByteaConcat(s *scope, lhs, rhs exprNode, fl, fr firstPass, ag *aggCt
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	ok := func(t resolvedType) bool { return t.kind == rtBytea || t.kind == rtNull }
+	ok := func(t resolvedType) bool { return t.isBytea() || t.kind == rtNull }
 	if !ok(at) || !ok(bt) {
 		return nil, resolvedType{}, newError(UndefinedFunction,
 			fmt.Sprintf("operator does not exist: %s || %s", rtName(at), rtName(bt)))
 	}
 	return &rExpr{kind: reScalarFunc, sfunc: sfByteaConcat, sargs: []*rExpr{a, b}, result: scalarBytea},
-		resolvedType{kind: rtBytea}, nil
+		byteaRT, nil
 }
 
 // resolveTextConcat resolves `text || text` and PG's `text || anynonarray` / `anynonarray || text`
@@ -3143,7 +3137,7 @@ func resolveJSONPassing(s *scope, passing []jsonPassing, ag *aggCtx, params *par
 			return &rExpr{kind: reJsonImage, jiFunc: jiToJsonb, sargs: []*rExpr{r}, jiType: &t}
 		}
 		if p.Encoding != "" {
-			if ty.kind != rtBytea {
+			if !ty.isBytea() {
 				return nil, nil, newError(DatatypeMismatch, "JSON ENCODING clause is only allowed for bytea input type")
 			}
 			if p.Encoding != "UTF8" {
@@ -3152,7 +3146,7 @@ func resolveJSONPassing(s *scope, passing []jsonPassing, ag *aggCtx, params *par
 		}
 		var value *rExpr
 		switch {
-		case ty.kind == rtBytea && p.FormatJSON:
+		case ty.isBytea() && p.FormatJSON:
 			value = r
 		case ty.kind == rtNull || ty.kind == rtJsonb:
 			value = r
@@ -3207,8 +3201,9 @@ func passingBindings(exprs []*rExpr, names []string, row storedRow, env *evalEnv
 			node = JSONNode{Kind: JString, S: v.str()}
 		case ValJSONB:
 			node = *v.jsonb()
-		case ValBytea:
-			// FORMAT JSON on a bytea value: UTF-8 encoded JSON text, parsed as the text cast does.
+		case ValHost:
+			// FORMAT JSON on a bytea value (the only host value kept here: every other converts to
+			// jsonb at resolve): UTF-8 encoded JSON text, parsed as the text cast does.
 			m.Charge(costs.OperatorEval)
 			text, err := decodeUTF8Text(v.str())
 			if err != nil {
@@ -3734,7 +3729,7 @@ func aggregatePlan(surface, result string, t resolvedType) (aggPlan, resolvedTyp
 	case surface == "string_agg" && result == "text":
 		return planStringAgg, resolvedType{kind: rtText}
 	case surface == "string_agg" && result == "bytea":
-		return planStringAgg, resolvedType{kind: rtBytea}
+		return planStringAgg, byteaRT
 	case surface == "array_agg" && result == "array_of_input":
 		// An array input stacks into one more dimension of the same (dimension-agnostic) array type.
 		if t.kind == rtArray {

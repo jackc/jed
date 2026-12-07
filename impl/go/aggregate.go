@@ -1040,8 +1040,8 @@ func finalizeStringAgg(rows []Value) Value {
 		}
 		b.WriteString(f[0].str())
 	}
-	if (*rows[0].composite())[0].kind == ValBytea {
-		return ByteaValue([]byte(b.String()))
+	if (*rows[0].composite())[0].isBytea() {
+		return byteaOf(b.String())
 	}
 	return TextValue(b.String())
 }

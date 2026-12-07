@@ -1440,11 +1440,12 @@ func valueCmp(a, b Value) int {
 		// bpchar orders by its stripped value, and meets text as text (bpchar.md §4/§5).
 		return strings.Compare(a.stringView(), b.stringView())
 	case a.kind == ValHost && b.kind == ValHost:
-		// A host value orders by its class (host-types.md §1).
+		// A host value orders by its class (host-types.md §1). A preloaded body (bytea, uuid) is
+		// compared here, inline: the sort comparator is hot and hostCmp is not inlined.
+		if as, ok := a.ref.(string); ok && a.num <= lastPreloadedID {
+			return strings.Compare(as, b.str())
+		}
 		return hostCmp(a, b)
-	case a.kind == ValBytea && b.kind == ValBytea:
-		// bytea is held in Str (raw bytes); strings.Compare is unsigned byte order.
-		return strings.Compare(a.str(), b.str())
 	case a.kind == ValBool && b.kind == ValBool:
 		return cmpInt64(newOrderKey(a), newOrderKey(b))
 	case a.kind == ValTimestamp && b.kind == ValTimestamp:
@@ -1555,8 +1556,6 @@ func familyRank(v Value) int {
 		return 3
 	case ValText:
 		return 4
-	case ValBytea:
-		return 5
 	case ValTimestamp:
 		return 7
 	case ValTimestamptz:

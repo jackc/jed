@@ -16,7 +16,8 @@ package jed
 // literal range-check live; the evaluator is a pure tree-walk.
 // ============================================================================
 
-// rtKind tags the static type of a resolved expression.
+// rtKind tags the static type of a resolved expression. bytea and uuid are preloaded host types
+// (rtHost, host-types.md §2.2; isBytea).
 type rtKind int
 
 const (
@@ -25,7 +26,6 @@ const (
 	rtBool
 	rtText        // text (one family, collation C); does not promote
 	rtDecimal     // decimal (one family; the per-column typmod is carried separately)
-	rtBytea       // bytea (one family, raw bytes); does not promote
 	rtTimestamp   // timestamp (zoneless instant); does not compare/cast to timestamptz
 	rtTimestamptz // timestamptz (UTC instant); does not compare/cast to timestamp
 	rtDate        // date (calendar date, i32 days); strict island, no compare/cast to timestamp
@@ -156,7 +156,8 @@ func resolvedOfColumn(ty scalarType) resolvedType {
 	case ty.IsDecimal():
 		return resolvedType{kind: rtDecimal}
 	case ty.IsBytea():
-		return resolvedType{kind: rtBytea}
+		// The scalar the bytea family names is the preloaded bytea type (layout-classes.md §13.7).
+		return byteaRT
 	case ty.IsTimestamp():
 		return resolvedType{kind: rtTimestamp}
 	case ty.IsTimestamptz():
@@ -202,8 +203,9 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 	case rtText, rtBpchar:
 		// text and bpchar assign to each other (the implicit casts, bpchar.md §6).
 		return colTy.IsTextLike()
-	case rtBytea:
-		return colTy.IsBytea()
+	case rtHost:
+		// bytea (the preloaded type) assigns to a bytea column.
+		return t.isBytea() && colTy.IsBytea()
 	case rtJson:
 		return colTy.IsJson()
 	case rtJsonb:
@@ -266,8 +268,6 @@ func rtName(t resolvedType) string {
 		return "bpchar"
 	case rtDecimal:
 		return "decimal"
-	case rtBytea:
-		return "bytea"
 	case rtTimestamp:
 		return "timestamp"
 	case rtTimestamptz:
@@ -351,9 +351,6 @@ func ctxOf(t resolvedType) *scalarType {
 	case rtInt:
 		ty := t.intTy
 		return &ty
-	case rtBytea:
-		ty := scalarBytea
-		return &ty
 	case rtText:
 		ty := scalarText
 		return &ty
@@ -397,7 +394,7 @@ func ctxOf(t resolvedType) *scalarType {
 		ty := scalarJsonb
 		return &ty
 	case rtHost:
-		// A preloaded type offers the scalar its family names (uuid), so a sibling literal or ARRAY[…]
+		// A preloaded type offers the scalar its family names (uuid, bytea), so a sibling literal or ARRAY[…]
 		// adapts to it as to a built-in type (host-types.md §2.2); a registered host type offers none.
 		if t.host.preloaded() {
 			ty := t.host.scalar
@@ -411,6 +408,9 @@ func ctxOf(t resolvedType) *scalarType {
 		return nil
 	}
 }
+
+// isBytea reports the preloaded bytea type (layout-classes.md §13.7).
+func (t resolvedType) isBytea() bool { return t.kind == rtHost && t.host == byteaHostType }
 
 // equatable reports a type that has an equality, and so an order (layout-classes.md §13.3): a
 // scalar unless its scalars.toml row says `equality = "none"` (json, jsonpath), a host type unless
@@ -439,7 +439,6 @@ const (
 	reConstBool
 	reConstText
 	reConstDecimal
-	reConstBytea
 	reConstTimestamp
 	reConstTimestamptz
 	reConstDate
@@ -1286,7 +1285,6 @@ type rExpr struct {
 	cBool    bool            // reConstBool
 	cText    string          // reConstText / reConstBpchar
 	cDec     Decimal         // reConstDecimal
-	cBytea   []byte          // reConstBytea
 	cIv      Interval        // reConstInterval
 	cFloat   float64         // reConstFloat32 / reConstFloat64 (a f32 const is held as the f64 of its value)
 	op       binaryOp        // reArith, reCompare

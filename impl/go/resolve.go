@@ -1295,7 +1295,8 @@ func resolvedTypeOf(ty scalarType) resolvedType {
 	case ty.IsDecimal():
 		return resolvedType{kind: rtDecimal}
 	case ty.IsBytea():
-		return resolvedType{kind: rtBytea}
+		// The scalar the bytea family names is the preloaded bytea type (layout-classes.md §13.7).
+		return byteaRT
 	case ty == scalarUuid:
 		// The scalar the uuid family names is the preloaded uuid type (host-types.md §2.2).
 		return uuidRT
@@ -2972,14 +2973,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			// escape input, 22P02), a UUID context (PG-flexible input, 22P02 — types.md §6/§13/§14), or a
 			// TIMESTAMP/TIMESTAMPTZ context (parse the datetime, 22007/22008 — spec/design/timestamp.md).
 			switch {
-			case ctx != nil && ctx.IsBytea():
-				b, err := decodeByteaLiteral(e.Literal.Str)
-				if err != nil {
-					return nil, resolvedType{}, err
-				}
-				return &rExpr{kind: reConstBytea, cBytea: b}, resolvedType{kind: rtBytea}, nil
 			case ctx != nil && preloadedOfScalar(*ctx) != nil:
-				// A preloaded type's context (the uuid family): its input (host-types.md §2.2).
+				// A preloaded type's context (the bytea and uuid families): its input (host-types.md
+				// §2.2) — byteain's hex or escape form, uuid_in's PG-flexible form.
 				pt := preloadedOfScalar(*ctx)
 				v, err := parseHost(pt, e.Literal.Str)
 				if err != nil {
@@ -3360,7 +3356,8 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				}
 				// A host element on either side: the I/O casts and registered casts one level down
 				// (host-types.md §5).
-				if ity.elem.kind == rtHost || elemCol.Host != nil {
+				// A bytea element keeps the scalar element casts (layout-classes.md §13.7).
+				if (ity.elem.kind == rtHost && !ity.elem.isBytea()) || (elemCol.Host != nil && elemCol.Host != byteaHostType) {
 					node, err := resolveHostArrayCast(s, *ity.elem, elemCol, elemRT, arrayCast(rinner))
 					if err != nil {
 						return nil, resolvedType{}, err
@@ -3662,18 +3659,19 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				if err != nil {
 					return nil, resolvedType{}, err
 				}
-				return pinner, resolvedType{kind: rtBytea}, nil
+				return pinner, byteaRT, nil
 			}
 			rinner, ity, err := resolve(s, e.Cast.Inner, nil, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
 			switch {
-			case ity.kind == rtNull, ity.kind == rtBytea:
-				return rinner, resolvedType{kind: rtBytea}, nil
+			case ity.kind == rtNull, ity.isBytea():
+				return rinner, byteaRT, nil
 			case ity.kind == rtText, ity.kind == rtBpchar, ity.kind == rtHost && ity.host == uuidHostType:
-				// uuid → bytea is jed's intrinsic cast bound to the preloaded type (host-types.md §2.2).
-				return &rExpr{kind: reCast, operand: rinner, result: target}, resolvedType{kind: rtBytea}, nil
+				// The I/O cast text → bytea, and uuid → bytea, are the intrinsic casts bound to the
+				// preloaded types (layout-classes.md §13.7, host-types.md §2.2).
+				return &rExpr{kind: reCast, operand: rinner, result: target}, byteaRT, nil
 			case ity.kind == rtEnum:
 				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
 			default:
@@ -3883,11 +3881,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if ity.kind == rtEnum {
 			return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
 		}
-		// Casting FROM bytea is likewise deferred (0A000).
-		if ity.kind == rtBytea {
-			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from bytea is not supported yet")
-		}
-		// So is casting FROM a host type (uuid among them) with no registered cast to the target
+		// So is casting FROM a host type (bytea and uuid among them) with no registered cast to the target
 		// (layout-classes.md §13.1; resolveHostCast resolved every cast that exists).
 		if ity.kind == rtHost {
 			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from "+ity.host.name+" is not supported yet")
@@ -5951,7 +5945,7 @@ func castToText(rinner *rExpr, ity resolvedType, target scalarType, varcharLen *
 		// expression), as PG's timestamptz_out is.
 		params.nonimmutable = true
 		return cast, nil
-	case rtInt, rtDecimal, rtFloat32, rtFloat64, rtBool, rtBytea, rtHost, rtTimestamp, rtDate,
+	case rtInt, rtDecimal, rtFloat32, rtFloat64, rtBool, rtHost, rtTimestamp, rtDate,
 		rtTime, rtInterval, rtJson, rtJsonb, rtJsonPath:
 		// The planner's trap classification (casts.toml, planner.md §3.5).
 		cast.trap = castTrapClass(ity, scalarText, nil)

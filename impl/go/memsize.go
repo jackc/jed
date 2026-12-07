@@ -19,12 +19,17 @@ func memValueBytes(v Value) int64 {
 	switch v.kind {
 	case ValHost:
 		// A host value counts as its class (memory.md §3): a fixed-width class as a fixed scalar, varbytes
-		// by body length.
+		// (bytea's, the preloaded type, among them) by body length.
+		if v.num == byteaHostID {
+			if body, ok := v.ref.(string); ok {
+				return memoryValue + int64(len(body))
+			}
+		}
 		if v.hostIsInt() || v.hostType().class() == layoutBytes {
 			return memoryValue
 		}
 		return memoryValue + int64(len(v.str()))
-	case ValText, ValBpchar, ValJSON, ValJSONPath, ValBytea:
+	case ValText, ValBpchar, ValJSON, ValJSONPath:
 		return memoryValue + int64(len(v.str()))
 	case ValEnum:
 		// An enum counts its label's UTF-8 length, the text it renders (memory.md §3).

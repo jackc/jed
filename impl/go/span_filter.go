@@ -455,7 +455,7 @@ func arrayElementSpans(body []byte, elem elemCodec, spans *[][2]int) (anyNull, o
 func constantOperand(e *rExpr, env *evalEnv) (Value, int64, bool) {
 	literal := func(e *rExpr) bool {
 		switch e.kind {
-		case reConstText, reConstBpchar, reConstBytea, reConstHost, reConstInt, reConstNull, reConstArray, reParam:
+		case reConstText, reConstBpchar, reConstHost, reConstInt, reConstNull, reConstArray, reParam:
 			return true
 		}
 		return false
@@ -525,15 +525,14 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 		}
 		a := &spanAtom{expr: e, col: col, kind: atomBytesEq, negated: e.op == opNe, base: operatorCost(e.op.catalogName()) + charge}
 		switch {
-		// A varbytes type using its class's equality — byte identity (layout-classes.md §3): text and
-		// bytea (not bpchar, whose equality is custom; not json, which has none).
+		// A varbytes type using its class's equality — byte identity (layout-classes.md §3): text (not
+		// bpchar, whose equality is custom; not json, which has none).
 		case builtinVarbytes && k.kind == ValText && t.Scalar.IsText():
 			a.text, a.k, a.kWidth = true, []byte(k.str()), utf8.RuneCountInString(k.str())
-		case builtinVarbytes && k.kind == ValBytea:
-			a.k, a.kWidth = []byte(k.str()), len(k.str())
 		case t.Host != nil && t.Host.class() == layoutVarbytes && !t.Host.customKey() && k.kind == ValHost && k.hostType() == t.Host:
-			// A host body is stored as a bytea's and its equality is byte identity (packed-leaf.md
-			// Track A4): the atom compares the body with the constant's body.
+			// A host body (bytea's among them, the preloaded type) is stored as a bytea's and its
+			// equality is byte identity (packed-leaf.md Track A4): the atom compares the body with
+			// the constant's body.
 			a.k, a.kWidth = []byte(k.str()), len(k.str())
 		default:
 			return nil
@@ -595,7 +594,7 @@ func compileSpanAtom(e *rExpr, colTypes []colType, mask []bool, env *evalEnv) *s
 			case v.IsNull():
 				a.kHasNull = true
 				continue
-			case es.IsText() && v.kind == ValText, es.IsBytea() && v.kind == ValBytea:
+			case es.IsText() && v.kind == ValText, es.IsBytea() && v.isBytea():
 				fits = len(v.str()) <= 0xFFFF
 			case es.IsInteger() && v.kind == ValInt:
 				fits = es.InRange(v.num)

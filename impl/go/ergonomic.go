@@ -453,7 +453,7 @@ func (r *Rows) Bytes(col int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if v.kind != ValBytea && !v.isUUID() {
+	if !v.isPreloadedBody() {
 		return nil, typeErr(v, "bytea")
 	}
 	return []byte(v.str()), nil
@@ -807,9 +807,9 @@ func assignValue(v Value, dest any) error {
 			*d = v.enumLabel().Label
 			break
 		}
-		if v.kind == ValHost && !v.isUUID() {
-			// A host value reads as its type's output (host-types.md §3); a uuid stays the API's
-			// ValUUID (§2.2).
+		if v.kind == ValHost && !v.isPreloadedBody() {
+			// A host value reads as its type's output (host-types.md §3); a uuid or bytea stays the
+			// API's ValUUID or ValBytea (§2.2).
 			*d = v.String()
 			break
 		}
@@ -818,7 +818,7 @@ func assignValue(v Value, dest any) error {
 		}
 		*d = v.str()
 	case *[]byte:
-		if v.kind != ValBytea && !v.isUUID() {
+		if !v.isPreloadedBody() {
 			return typeErr(v, "[]byte")
 		}
 		*d = []byte(v.str())

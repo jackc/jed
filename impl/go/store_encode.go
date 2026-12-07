@@ -254,11 +254,6 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			return JSONBValue(node), nil
 		}
 		return Value{}, typeError("cannot store a text value in " + colTy.CanonicalName() + " column " + colName)
-	case ValBytea:
-		if colTy.IsBytea() {
-			return v, nil
-		}
-		return Value{}, typeError("cannot store a bytea value in " + colTy.CanonicalName() + " column " + colName)
 	case ValTimestamp:
 		if colTy.IsTimestamp() {
 			if tm.Temporal == nil {
@@ -341,6 +336,10 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 		// An enum never assigns to a scalar column: enum → text is an explicit cast (enum.md §2).
 		return Value{}, typeError("cannot store an enum value in " + colTy.CanonicalName() + " column " + colName)
 	case ValHost:
+		// A bytea value (the preloaded type) stores into its own family's carrier as is.
+		if colTy.IsBytea() && v.isBytea() {
+			return v, nil
+		}
 		// A host value assigns only through a registered assignment cast, applied at resolve.
 		return Value{}, typeError("cannot store a " + v.hostType().name + " value in " + colTy.CanonicalName() + " column " + colName)
 	default: // ValBool
@@ -393,6 +392,9 @@ func storeHost(v Value, e *hostTypeEntry, notNull bool, colName string) (Value, 
 		}
 		return NullValue(), nil
 	case ValHost:
+		if v.num == byteaHostID && e == byteaHostType && v.isBytea() {
+			return v, nil
+		}
 		t := v.hostType()
 		if t == e {
 			return v, nil
@@ -421,8 +423,6 @@ func storedValueNoun(v Value) string {
 		return "a bpchar"
 	case ValText:
 		return "a text"
-	case ValBytea:
-		return "a bytea"
 	case ValTimestamp:
 		return "a timestamp"
 	case ValTimestamptz:
@@ -1082,8 +1082,6 @@ func rExprConstToValue(e *rExpr) (Value, error) {
 		return bpcharValue(e.cText), nil
 	case reConstDecimal:
 		return DecimalValue(e.cDec), nil
-	case reConstBytea:
-		return ByteaValue(e.cBytea), nil
 	case reConstTimestamp:
 		return TimestampValue(e.cInt), nil
 	case reConstTimestamptz:
@@ -1281,6 +1279,9 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 	case ValHost:
 		// A host value keys by its class (host-types.md §8): an integer as the integer of its width,
 		// bytes(n) as its n raw bytes (uuid-raw16 for bytes(16)), varbytes as a bytea.
+		if value.isBytea() {
+			return encodeTerminated([]byte(value.str())), nil
+		}
 		if value.hostIsInt() {
 			return encodeInt(value.hostType().carrier(), value.num), nil
 		}
@@ -1295,8 +1296,6 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 		if k, ok := hostKeyBytes(value); ok {
 			return encodeTerminated(k), nil
 		}
-		return encodeTerminated([]byte(value.str())), nil
-	case ValBytea:
 		return encodeTerminated([]byte(value.str())), nil
 	case ValDecimal:
 		return value.decimal().encodeKey(), nil

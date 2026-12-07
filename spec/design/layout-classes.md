@@ -751,6 +751,53 @@ Step 6b takes these ([extensibility.md §4.2.3](extensibility.md)):
    overlap PostgreSQL allows, and costs SQL nothing. A host aggregate may take only a fresh name or
    a built-in plain aggregate's.
 
+### 13.7 Step 7: further built-in types through the registry
+
+Each type in step 7 becomes a preloaded type under §13.2's rules. This section records only what
+is particular to each one. Each type is its own change and may land one core at a time, Go first.
+Its pass bar is §13.2 item 7 (byte-identical goldens, an unchanged corpus and costs) plus the
+speed bar of 2026-12-06: no large loss on the type's own benchmark lanes or on the built-in suite.
+A smaller incidental cost is recorded with the step's numbers and fixed later.
+
+**7a. `bytea`** (decided 2026-12-07).
+
+1. **Registration.** `bytea` is the second preloaded type, class `varbytes`, entered after `uuid`.
+   Its input and output are `byteain` and `byteaout` ([types.md §13](types.md)): hex or escape
+   input with the existing `22P02` texts, and lowercase hex output. It persists as stable type
+   code `7`.
+2. **The class is already `bytea`'s bytes.** A `varbytes` host type already stores, keys and
+   charges as `bytea` (host-types.md §1, §8, §10). The value codec, the dictionary region, large
+   values, the `bytea-terminated-escape` key, the GIN element terms, statistics and the
+   `varlen_compare` charges are therefore the class's, and none of them changes. There is no format
+   change.
+3. **What stays intrinsic** (§13.2 item 5). Every catalog row over the `bytea` family stays an
+   engine intrinsic bound to the type: the comparisons; the binary-string functions and operators
+   (`||`, `length`, `substr`, `overlay`, `position`, the trims, `get_byte`/`set_byte`, the bit
+   functions and the digests, [string-functions.md §4](string-functions.md)); `encode`, `decode`,
+   `convert_to` and `convert_from`; `string_agg(bytea, bytea)`; and every other row that takes or
+   returns `bytea`. Two pairs of casts stay as they are. `text ⇄ bytea` are the type's I/O casts.
+   `uuid ⇄ bytea` stay intrinsic casts between two preloaded types. The rule that a bare string
+   literal argument is read as `bytea` input where no text overload applies
+   ([functions.md §9.1](functions.md)) is a resolution rule and does not change.
+4. **`bytea` is still not a host type of its class.** A host `varbytes` type compared with or
+   referencing `bytea` stays `42804` (host-types.md §3, §4), as two built-in types of one class
+   (`text`, `bytea`) do. The rules §13.1 gives host types apply to host-registered types only, so
+   none of them moves `bytea`. In particular, a `bytea` constant is still not a prover constant
+   (indexes.md §9.1 lists the families, and `bytea` is not one; §13.1 item 8 is for registered
+   types). An operator with a `bytea` (or `uuid`) operand resolves built-in first, as any built-in
+   type's does ([extensibility.md §4.2.2](extensibility.md)).
+5. **The UTF-8 check on a lane result is a property of the result type.** The check applies to
+   the types whose output is text that must be UTF-8: `text`, `varchar`, `bpchar`, `json` and
+   `jsonpath` ([extensibility.md §4.2.1](extensibility.md)). A test that reads "varbytes, but not
+   `bytea` and not a host type" becomes that test.
+6. **The host API keeps its `bytea` forms** as the type's native binding (§13.2 item 6): Go's
+   `ValBytea` kind, `ByteaValue` and `[]byte`, Rust's `Value::Bytea`, and TypeScript's
+   `Uint8Array`. A core may keep an inline value form for the type, as Rust keeps `uuid`'s, as long
+   as the type-level machinery is the host path.
+7. **Benchmarks.** The `bytea_*` lanes of [benchmarks.md](benchmarks.md) (point lookup and range
+   on a `bytea` primary key, top-k, `GROUP BY`, hash join, the binary-string functions and hex
+   output) join `varscan_bytea_eq` and `gin_bytea_contains`.
+
 ## 14. Decisions and open questions
 
 Taken with the approval of 2026-12-06. Items 2 and 4 are still open.

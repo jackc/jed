@@ -19,7 +19,7 @@ func TestUuidToByteaIsThe16Bytes(t *testing.T) {
 	t.Parallel()
 	db := mustSession(memDB(), SessionOptions{})
 	v := castOne(t, db, "SELECT '550e8400-e29b-41d4-a716-446655440000'::uuid::bytea")
-	if v.kind != ValBytea || v.str() != uuid16 {
+	if v.Kind() != ValBytea || v.str() != uuid16 {
 		t.Fatalf("uuid::bytea = %v, want the 16 bytes", v)
 	}
 }
@@ -59,7 +59,7 @@ func TestUuidByteaRoundTripThroughColumns(t *testing.T) {
 		"INSERT INTO t VALUES (1, '550e8400-e29b-41d4-a716-446655440000', "+
 			"'\\x550e8400e29b41d4a716446655440000'), (2, NULL, NULL)",
 	)
-	if v := castOne(t, db, "SELECT u::bytea FROM t WHERE id = 1"); v.kind != ValBytea || v.str() != uuid16 {
+	if v := castOne(t, db, "SELECT u::bytea FROM t WHERE id = 1"); v.Kind() != ValBytea || v.str() != uuid16 {
 		t.Fatalf("u::bytea = %v, want the 16 bytes", v)
 	}
 	if v := castOne(t, db, "SELECT b::uuid FROM t WHERE id = 1"); v.Kind() != ValUUID || v.str() != uuid16 {
