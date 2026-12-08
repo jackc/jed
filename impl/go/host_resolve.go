@@ -687,34 +687,46 @@ func setHostElemCall(node *rExpr, fn int, params *paramTypes) {
 	}
 }
 
-// evalHostArrayCast converts every present element of an array by the node's host element mode.
-func (e *rExpr) evalHostArrayCast(v Value, env *evalEnv, m *costMeter) (Value, error) {
+// hostCallElements converts every present element of the (non-NULL) array v by the cast function
+// hf, each charged hf's declared cost before its call (host-types.md §5.2); a NULL element stays
+// NULL and the dimensions and bounds are kept. The elements are in hand, so the run prefetches them
+// in chunks (extensibility.md §4.2.1).
+func hostCallElements(hf *hostFuncEntry, v Value, m *costMeter) (Value, error) {
 	src := v.arrayVal()
 	out := make([]Value, len(src.Elements))
-	var hf *hostFuncEntry
-	var run *hostValueRun
-	if e.hostElemMode == hostElemCall {
-		hf = env.exec.session.env.hosts.function(e.hostElemFn)
-		// The elements are in hand: the cast prefetches them in chunks (extensibility.md §4.2.1).
-		run = newHostValueRun(hf)
-	}
+	run := newHostValueRun(hf)
 	at := func(k int) Value { return src.Elements[k] }
 	for i, el := range src.Elements {
 		if el.kind == ValNull {
 			out[i] = el
 			continue
 		}
+		m.Charge(hf.cost)
+		if err := m.Checkpoint(); err != nil {
+			return Value{}, err
+		}
+		r, err := run.call(i, len(src.Elements), at, m)
+		if err != nil {
+			return Value{}, err
+		}
+		out[i] = r
+	}
+	return arrayValueOf(&ArrayVal{Dims: src.Dims, Lbounds: src.Lbounds, Elements: out}), nil
+}
+
+// evalHostArrayCast converts every present element of an array by the node's host element mode.
+func (e *rExpr) evalHostArrayCast(v Value, env *evalEnv, m *costMeter) (Value, error) {
+	if e.hostElemMode == hostElemCall {
+		return hostCallElements(env.exec.session.env.hosts.function(e.hostElemFn), v, m)
+	}
+	src := v.arrayVal()
+	out := make([]Value, len(src.Elements))
+	for i, el := range src.Elements {
+		if el.kind == ValNull {
+			out[i] = el
+			continue
+		}
 		switch e.hostElemMode {
-		case hostElemCall:
-			m.Charge(hf.cost)
-			if err := m.Checkpoint(); err != nil {
-				return Value{}, err
-			}
-			r, err := run.call(i, len(src.Elements), at, m)
-			if err != nil {
-				return Value{}, err
-			}
-			out[i] = r
 		case hostElemInput:
 			r, err := parseHost(e.castElem.Host, el.str())
 			if err != nil {

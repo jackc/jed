@@ -1499,6 +1499,10 @@ type rExpr struct {
 	// elements through castElem.Host's input) or hostElemOutput (host elements to text by output).
 	hostElemMode uint8
 	hostElemFn   int
+	// reArrayCast: an array converted to a common type (host-types.md §5.3 "Arrays of host types"),
+	// charged only its non-NULL elements' calls — no operator_eval of its own, nothing for a NULL
+	// array.
+	unifyCast bool
 	// reEnumFunc: the support function and the enum type's label table captured at resolve.
 	efunc  enumFunc
 	enumTy *enumType

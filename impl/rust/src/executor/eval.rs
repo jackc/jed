@@ -405,15 +405,19 @@ impl RExpr {
             // The three array-involving casts (spec/design/array.md §7), none expressible by the
             // scalar `Cast` node: array→text (`array_out`), runtime text→T[] (`array_in` per row),
             // and element-wise array→array (each element through the scalar cast). The node carries
-            // the cast's `operator_eval` charge (no new cost unit). `to_elem` is `None` for the
+            // the cast's `operator_eval` charge (no new cost unit), except an array converted to a
+            // common type, which charges only its elements' calls. `to_elem` is `None` for the
             // text target and `Some(target element)` for the two array-producing casts.
             RExpr::ArrayCast {
                 inner,
                 to_elem,
                 typmod,
                 host,
+                unify,
             } => outline(|| {
-                m.charge(COSTS.operator_eval);
+                if !*unify {
+                    m.charge(COSTS.operator_eval);
+                }
                 // A typmod'd target (`…::numeric(5,2)[]`) coerces each converted element under the
                 // explicit-cast rule (spec/design/array.md §13).
                 let tm = typmod.as_deref().copied().unwrap_or(Typmod::NONE);
@@ -4143,33 +4147,18 @@ fn eval_host_array_cast(
     m: &mut Meter,
 ) -> Result<Value> {
     use crate::executor::rexpr::HostElemCast;
-    let reg = env.exec.session.env.functions();
-    // The elements are in hand: a cast function prefetches them in chunks (extensibility.md
-    // §4.2.1 "per-value cast loops").
-    let mut run = match mode {
-        HostElemCast::Call(id) => Some(super::HostValueRun::new(reg, *id)),
-        _ => None,
-    };
-    // Each element is moved out as it is converted; the run reads only the elements after it.
-    let mut src = a.elements;
-    let n = src.len();
-    let mut elements = Vec::with_capacity(n);
-    for k in 0..n {
-        let el = std::mem::replace(&mut src[k], Value::Null);
+    if let HostElemCast::Call(id) = mode {
+        return host_call_elements(env.exec.session.env.functions(), *id, a, m);
+    }
+    let src = a.elements;
+    let mut elements = Vec::with_capacity(src.len());
+    for el in src {
         if matches!(el, Value::Null) {
             elements.push(el);
             continue;
         }
         elements.push(match mode {
-            HostElemCast::Call(id) => {
-                let hf = reg.function(*id);
-                m.charge(hf.cost);
-                m.checkpoint()?;
-                let run = run
-                    .as_mut()
-                    .expect("a cast-function element cast has a run");
-                run.call(k, n, el, |j| src[j].clone(), Some(m))?
-            }
+            HostElemCast::Call(_) => unreachable!("a cast-function element cast returned above"),
             HostElemCast::Input => {
                 let Some(ColType::Host(e)) = to_elem else {
                     unreachable!("a host input element cast has a host target element")

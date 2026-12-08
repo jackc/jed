@@ -27,6 +27,12 @@ pub(crate) fn is_host_registered(t: &ResolvedType) -> bool {
     matches!(t, ResolvedType::Host(h) if !h.preloaded())
 }
 
+/// Whether `t` is an array whose element type is host-registered, which counts as a host type
+/// among a common-type site's inputs (§5.3 "Arrays of host types").
+pub(crate) fn is_host_array(t: &ResolvedType) -> bool {
+    matches!(t, ResolvedType::Array(e) if is_host_registered(e))
+}
+
 /// A type's PostgreSQL category and preferred flag (host-types.md §2.4): a host type's registration,
 /// a built-in scalar's scalars.toml pair, `A` for an array, `C` for a composite or record, `E` for an
 /// enum, `R` for a range, and `X` (unknown) for a bare NULL. A domain is erased to its base by
@@ -65,9 +71,9 @@ pub(crate) fn sig_category(registry: &ExtensionRegistry, t: &SigType) -> (u8, bo
     }
 }
 
-/// Whether §5.3 decides the common type of the inputs `types`: a host-registered type is among the
-/// inputs that are neither a bare NULL nor a bare string literal (`literal` marks those, `None` for
-/// none), and they are not all one type or a literal is to adapt.
+/// Whether §5.3 decides the common type of the inputs `types`: a host-registered type or an array of
+/// one is among the inputs that are neither a bare NULL nor a bare string literal (`literal` marks
+/// those, `None` for none), and they are not all one type or a literal is to adapt.
 pub(crate) fn host_unify_applies(types: &[ResolvedType], literal: Option<&[bool]>) -> bool {
     let (mut host, mut mixed, mut lit) = (false, false, false);
     let mut first: Option<&ResolvedType> = None;
@@ -79,7 +85,7 @@ pub(crate) fn host_unify_applies(types: &[ResolvedType], literal: Option<&[bool]
         if matches!(t, ResolvedType::Null) {
             continue;
         }
-        host = host || is_host_registered(t);
+        host = host || is_host_registered(t) || is_host_array(t);
         match first {
             None => first = Some(t),
             Some(f) if f != t => mixed = true,
@@ -90,7 +96,9 @@ pub(crate) fn host_unify_applies(types: &[ResolvedType], literal: Option<&[bool]
 }
 
 /// Whether an implicit cast reaches `y` from `x` (§5.3): `x` is `y`, a registered implicit cast
-/// `x → y`, or, for two built-in types, the form's built-in rule unifying them as `y`.
+/// `x → y`, or, for two built-in types, the form's built-in rule unifying them as `y`. Two arrays,
+/// one of a host-registered element type, are reached as their element types are (PostgreSQL's
+/// array coercion, §5.3 "Arrays of host types").
 fn host_reaches(
     registry: &ExtensionRegistry,
     x: &ResolvedType,
@@ -99,6 +107,9 @@ fn host_reaches(
 ) -> bool {
     if x == y {
         return true;
+    }
+    if let Some(c) = host_array_elem_cast(registry, x, y) {
+        return c.is_some() || array_elems_equal(x, y);
     }
     if !is_host_registered(x) && !is_host_registered(y) {
         if builtin(x, y).is_some_and(|u| &u == y) {
@@ -118,6 +129,31 @@ pub(crate) fn host_implicit_cast<'r>(
     let xs = sig_of_resolved(x)?;
     let ys = sig_of_resolved(y)?;
     registry.hosts.implicit_cast(&xs, &ys)
+}
+
+/// The registered implicit cast converting the elements of an array of type `x` to those of type
+/// `y`, when both are arrays and either's element type is host-registered (`Some`; the inner cast
+/// `None` when none is registered, or the elements are already of one type). `None` otherwise.
+pub(crate) fn host_array_elem_cast<'r>(
+    registry: &'r ExtensionRegistry,
+    x: &ResolvedType,
+    y: &ResolvedType,
+) -> Option<Option<&'r HostCastEntry>> {
+    let (ResolvedType::Array(xe), ResolvedType::Array(ye)) = (x, y) else {
+        return None;
+    };
+    if !is_host_array(x) && !is_host_array(y) {
+        return None;
+    }
+    if xe == ye {
+        return Some(None);
+    }
+    Some(host_implicit_cast(registry, xe, ye))
+}
+
+/// Whether `x` and `y` are arrays of one element type.
+fn array_elems_equal(x: &ResolvedType, y: &ResolvedType) -> bool {
+    matches!((x, y), (ResolvedType::Array(xe), ResolvedType::Array(ye)) if xe == ye)
 }
 
 /// Where §5.3 failed: the input at index `at`, either of another category than the candidate's
@@ -215,9 +251,11 @@ pub(crate) fn fixed_mismatch(
 }
 
 /// Convert `node`, an input of type `from`, to the common type `to` (§5.3 "Conversion"): wrapped in
-/// the registered implicit cast when either is host-registered; a bpchar to text is stripped. Any
-/// other built-in pair is converted by the form itself (an integer to decimal, an f32 to f64), so
-/// `node` is left unchanged. Returns (changed, a host cast was applied).
+/// the registered implicit cast when either is host-registered, or in the element-wise array cast
+/// through it when either is an array of a host-registered type (a call of the cast's function per
+/// element, §5.2); a bpchar to text is stripped. Any other built-in pair is converted by the form
+/// itself (an integer to decimal, an f32 to f64), so `node` is left unchanged. Returns (changed, a
+/// host cast was applied).
 fn convert_to_common(
     registry: &ExtensionRegistry,
     node: &mut RExpr,
@@ -226,6 +264,20 @@ fn convert_to_common(
 ) -> (bool, bool) {
     if from == to || matches!(from, ResolvedType::Null) {
         return (false, false);
+    }
+    if let Some(c) = host_array_elem_cast(registry, from, to) {
+        let Some(c) = c else {
+            return (false, false);
+        };
+        let arg = std::mem::replace(node, RExpr::ConstNull);
+        *node = RExpr::ArrayCast {
+            inner: Box::new(arg),
+            to_elem: Some(sig_col_type(registry, &c.target)),
+            typmod: None,
+            host: Some(HostElemCast::Call(c.func)),
+            unify: true,
+        };
+        return (true, true);
     }
     if is_host_registered(from) || is_host_registered(to) {
         if let Some(c) = host_implicit_cast(registry, from, to) {

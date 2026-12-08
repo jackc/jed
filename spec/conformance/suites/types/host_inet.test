@@ -3,7 +3,7 @@
 # row here is oracle-checked against PostgreSQL's built-in inet/cidr: input forms and their errors,
 # output, ordering (PostgreSQL's network_cmp, which is the body's byte order), a PRIMARY KEY, arrays,
 # composites and domains over them, the casts, the functions and the operators.
-# requires: host.types, host.operators, ddl.create_table, ddl.primary_key, ddl.unique, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.select_no_from, query.union, query.cte, query.cte_recursive, query.where_eq, query.comparison_order, query.order_by, query.is_null, query.distinct, query.group_by, query.aggregates, cast.explicit, cast.string_literal, types.i32, types.i64, types.text, types.boolean, types.array, types.composite, types.domain
+# requires: host.types, host.operators, ddl.create_table, ddl.primary_key, ddl.unique, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.select_no_from, query.union, query.cte, query.cte_recursive, query.where_eq, query.comparison_order, query.order_by, query.is_null, query.distinct, query.group_by, query.aggregates, cast.explicit, cast.string_literal, types.i32, types.i64, types.text, types.boolean, types.array, types.composite, types.domain, query.intersect, query.derived_table, query.values, query.lateral, query.comma_from, expr.case, expr.coalesce, expr.greatest_least, expr.array_subscript, func.array, func.unnest, types.array_multidim, ddl.index_expr
 # load-extension: inet
 
 # ---- input and output -------------------------------------------------------------------------
@@ -693,3 +693,278 @@ WITH RECURSIVE c(x, n) AS (SELECT '10.0.0.0/8'::cidr, 1 UNION ALL SELECT '10.0.0
 
 statement error 22P02
 WITH RECURSIVE c(x, n) AS (SELECT '10.0.0.1'::inet, 1 UNION ALL SELECT 'nope', n + 1 FROM c WHERE false) SELECT x, n FROM c
+
+# ---- arrays of cidr and inet ------------------------------------------------------------------
+
+# An array of a host type unifies as its element type does (host-types.md §5.3 "Arrays of host
+# types"): cidr[] beside inet[] is inet[] at every common-type site, each cidr[] converted element by
+# element through the implicit cast cidr → inet, its dimensions and bounds kept. abbrev shows each
+# element's type: abbrev(inet) keeps the address (10.0.0.0/8), abbrev(cidr) drops the zero octets
+# (10/8).
+statement ok
+CREATE TABLE na (id i32 PRIMARY KEY, c cidr[], i inet[])
+
+statement ok
+INSERT INTO na VALUES (1, '{10.0.0.0/8,NULL}', '{10.1.2.3/16}'), (2, NULL, '{192.168.0.1}'), (3, '{{10.0.0.0/8,10.1.0.0/16},{NULL,192.168.0.0/24}}', NULL), (4, '[2:3]={10.2.0.0/16,10.3.0.0/16}', '{}'), (5, NULL, NULL)
+
+# types: inet[], text
+query TT nosort
+SELECT COALESCE(ARRAY['10.0.0.0/8'::cidr], ARRAY['10.0.0.1'::inet]), abbrev((COALESCE(ARRAY['10.0.0.0/8'::cidr], ARRAY['10.0.0.1'::inet]))[1])
+----
+{10.0.0.0/8}
+10.0.0.0/8
+
+# types: inet[], text
+query TT nosort
+SELECT COALESCE(NULL::inet[], ARRAY['10.0.0.0/8'::cidr]), abbrev((COALESCE(NULL::inet[], ARRAY['10.0.0.0/8'::cidr]))[1])
+----
+{10.0.0.0/8}
+10.0.0.0/8
+
+# types: i32, inet[], text
+query ITT nosort
+SELECT id, COALESCE(c, i), array_dims(COALESCE(c, i)) FROM na ORDER BY id
+----
+1
+{10.0.0.0/8,NULL}
+[1:2]
+2
+{192.168.0.1}
+[1:1]
+3
+{{10.0.0.0/8,10.1.0.0/16},{NULL,192.168.0.0/24}}
+[1:2][1:2]
+4
+[2:3]={10.2.0.0/16,10.3.0.0/16}
+[2:3]
+5
+NULL
+NULL
+
+query IT nosort
+SELECT id, abbrev(e) FROM na, unnest(COALESCE(c, i)) e ORDER BY id, 2
+----
+1
+10.0.0.0/8
+1
+NULL
+2
+192.168.0.1
+3
+10.0.0.0/8
+3
+10.1.0.0/16
+3
+192.168.0.0/24
+3
+NULL
+4
+10.2.0.0/16
+4
+10.3.0.0/16
+
+query IT nosort
+SELECT id, abbrev(e) FROM na, unnest(COALESCE(i, c)) e ORDER BY id, 2
+----
+1
+10.1.2.3/16
+2
+192.168.0.1
+3
+10.0.0.0/8
+3
+10.1.0.0/16
+3
+192.168.0.0/24
+3
+NULL
+
+# A typed NULL::cidr[] takes part as a cidr[], in either position.
+# types: i32, inet[], inet[]
+query ITT nosort
+SELECT id, COALESCE(i, NULL::cidr[]), COALESCE(NULL::cidr[], i) FROM na ORDER BY id
+----
+1
+{10.1.2.3/16}
+{10.1.2.3/16}
+2
+{192.168.0.1}
+{192.168.0.1}
+3
+NULL
+NULL
+4
+{}
+{}
+5
+NULL
+NULL
+
+query IT nosort
+SELECT id, abbrev(e) FROM na, unnest(CASE WHEN id < 3 THEN i ELSE c END) e ORDER BY id, 2
+----
+1
+10.1.2.3/16
+2
+192.168.0.1
+3
+10.0.0.0/8
+3
+10.1.0.0/16
+3
+192.168.0.0/24
+3
+NULL
+4
+10.2.0.0/16
+4
+10.3.0.0/16
+
+query T nosort
+SELECT abbrev((CASE WHEN false THEN ARRAY['10.0.0.1'::inet] ELSE ARRAY['10.0.0.0/8'::cidr] END)[1])
+----
+10.0.0.0/8
+
+query IT nosort
+SELECT id, abbrev(e) FROM na, unnest(GREATEST(c, i)) e ORDER BY id, 2
+----
+1
+10.1.2.3/16
+2
+192.168.0.1
+3
+10.0.0.0/8
+3
+10.1.0.0/16
+3
+192.168.0.0/24
+3
+NULL
+4
+10.2.0.0/16
+4
+10.3.0.0/16
+
+query TT nosort
+SELECT abbrev((GREATEST(ARRAY['10.0.0.0/8'::cidr], ARRAY['9.0.0.1'::inet]))[1]), abbrev((LEAST(ARRAY['10.0.0.0/8'::cidr], ARRAY['11.0.0.1'::inet]))[1])
+----
+10.0.0.0/8
+10.0.0.0/8
+
+# types: inet[]
+query T nosort
+SELECT x FROM (VALUES ('{10.0.0.0/8}'::cidr[]), ('{10.1.2.3}'::inet[]), (NULL)) v(x) ORDER BY 1
+----
+{10.0.0.0/8}
+{10.1.2.3}
+NULL
+
+query T nosort
+SELECT abbrev(x[1]) FROM (VALUES (ARRAY['10.0.0.1'::inet]), (ARRAY['10.0.0.0/8'::cidr])) v(x) ORDER BY 1
+----
+10.0.0.0/8
+10.0.0.1
+
+# The ARRAY[…] constructor over a cidr[] and an inet[] stacks them into a 2-D inet[].
+# types: inet[], text
+query TT nosort
+SELECT ARRAY[ARRAY['10.0.0.0/8'::cidr], ARRAY['10.0.0.1'::inet]], abbrev((ARRAY[ARRAY['10.0.0.0/8'::cidr], ARRAY['10.0.0.1'::inet]])[1][1])
+----
+{{10.0.0.0/8},{10.0.0.1}}
+10.0.0.0/8
+
+# A set operation converts each array of the cidr[] arm, left arm first.
+query T nosort
+SELECT abbrev(e) FROM (SELECT c FROM na UNION ALL SELECT i FROM na) s(x), unnest(x) e ORDER BY 1
+----
+10.0.0.0/8
+10.0.0.0/8
+10.1.0.0/16
+10.1.2.3/16
+10.2.0.0/16
+10.3.0.0/16
+192.168.0.0/24
+192.168.0.1
+NULL
+NULL
+
+# types: inet[]
+query T nosort
+SELECT x FROM (SELECT i FROM na UNION SELECT c FROM na) s(x) ORDER BY 1
+----
+{}
+{{10.0.0.0/8,10.1.0.0/16},{NULL,192.168.0.0/24}}
+{10.0.0.0/8,NULL}
+{10.1.2.3/16}
+[2:3]={10.2.0.0/16,10.3.0.0/16}
+{192.168.0.1}
+NULL
+
+query T nosort
+SELECT abbrev(x[1]) FROM (SELECT ARRAY['10.0.0.0/8'::cidr] INTERSECT SELECT ARRAY['10.0.0.0/8'::inet]) s(x)
+----
+10.0.0.0/8
+
+# A bare string literal beside a cidr[] is read as a cidr[].
+# types: cidr[]
+query T nosort
+SELECT x FROM (SELECT c FROM na UNION ALL SELECT '{10.9.0.0/16}') s(x) ORDER BY 1
+----
+{{10.0.0.0/8,10.1.0.0/16},{NULL,192.168.0.0/24}}
+{10.0.0.0/8,NULL}
+[2:3]={10.2.0.0/16,10.3.0.0/16}
+{10.9.0.0/16}
+NULL
+NULL
+
+query IB nosort
+SELECT id, COALESCE(c, i) = COALESCE(i, c) FROM na ORDER BY id
+----
+1
+false
+2
+true
+3
+true
+4
+false
+5
+NULL
+
+# An index on the unified expression: the element-wise cast calls an IMMUTABLE function.
+statement ok
+CREATE INDEX na_ci ON na ((COALESCE(c, i)))
+
+query I nosort
+SELECT id FROM na WHERE COALESCE(c, i) = '{10.0.0.0/8,NULL}' ORDER BY id
+----
+1
+
+# A recursive CTE's terms unify as a UNION's: an inet[] anchor takes a cidr[] recursive term, a
+# cidr[] anchor would widen to inet[] (42804).
+query TI nosort
+WITH RECURSIVE r(x, n) AS (SELECT ARRAY['10.0.0.1'::inet], 1 UNION ALL SELECT ARRAY['10.0.0.0/8'::cidr], n + 1 FROM r WHERE n < 3) SELECT abbrev(x[1]), n FROM r
+----
+10.0.0.1
+1
+10.0.0.0/8
+2
+10.0.0.0/8
+3
+
+statement error 42804
+WITH RECURSIVE r(x, n) AS (SELECT ARRAY['10.0.0.0/8'::cidr], 1 UNION ALL SELECT ARRAY['10.0.0.1'::inet], n + 1 FROM r WHERE n < 3) SELECT x FROM r
+
+# inet[] and text[] are both of category A with no implicit cast either way: 42846 at the input that
+# cannot be converted, as in PostgreSQL. An array beside a scalar is a category mismatch (42804).
+statement error 42846
+SELECT COALESCE(ARRAY['10.0.0.1'::inet], ARRAY['x'::text])
+
+statement error 42846
+SELECT CASE WHEN true THEN ARRAY['10.0.0.1'::inet] ELSE ARRAY['x'::text] END
+
+statement error 42846
+SELECT ARRAY['10.0.0.1'::inet] UNION SELECT ARRAY['x'::text]
+
+statement error 42804
+SELECT COALESCE(ARRAY['10.0.0.1'::inet], '10.0.0.0/8'::cidr)

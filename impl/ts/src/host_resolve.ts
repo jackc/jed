@@ -26,7 +26,7 @@ import {
   resolvedToScalar,
   rexprIsConstant,
 } from "./executor.ts";
-import type { HostFunctions } from "./extension.ts";
+import type { HostFuncEntry, HostFunctions } from "./extension.ts";
 import { HostValueRun } from "./host_batch.ts";
 import { castAppliesIn, isBuiltinCastSig } from "./cast_registry.ts";
 import {
@@ -910,16 +910,12 @@ export function resolveHostArrayCast(
   throw typeError(`cannot cast ${rtName(from)}[] to ${rtName(to)}[]`);
 }
 
-// evalHostArrayCast converts every present element of an array by the node's host element mode.
-export function evalHostArrayCast(
-  e: RExpr & { kind: "arrayCast" },
-  v: Value & { kind: "array" },
-  reg: HostFunctions | null,
-  m: Meter,
-): Value {
-  const hf = e.hostElem === "call" ? reg!.functionAt(e.hostFn!) : null;
-  // The elements are in hand: the cast prefetches them in chunks (extensibility.md §4.2.1).
-  const run = hf === null ? null : new HostValueRun(hf);
+// hostCallElements converts every present element of the (non-NULL) array v by the cast function
+// hf, each charged hf's declared cost before its call (host-types.md §5.2); a NULL element stays
+// NULL and the dimensions and bounds are kept. The elements are in hand, so the run prefetches them
+// in chunks (extensibility.md §4.2.1).
+export function hostCallElements(hf: HostFuncEntry, v: Value & { kind: "array" }, m: Meter): Value {
+  const run = new HostValueRun(hf);
   const elements = v.elements;
   const at = (k: number): Value => elements[k]!;
   const out: Value[] = [];
@@ -929,10 +925,25 @@ export function evalHostArrayCast(
       out.push(el);
       continue;
     }
-    if (hf !== null) {
-      m.charge(hf.cost);
-      m.guard();
-      out.push(run!.call(i, elements.length, at, m));
+    m.charge(hf.cost);
+    m.guard();
+    out.push(run.call(i, elements.length, at, m));
+  }
+  return { kind: "array", dims: v.dims.slice(), lbounds: v.lbounds.slice(), elements: out };
+}
+
+// evalHostArrayCast converts every present element of an array by the node's host element mode.
+export function evalHostArrayCast(
+  e: RExpr & { kind: "arrayCast" },
+  v: Value & { kind: "array" },
+  reg: HostFunctions | null,
+  m: Meter,
+): Value {
+  if (e.hostElem === "call") return hostCallElements(reg!.functionAt(e.hostFn!), v, m);
+  const out: Value[] = [];
+  for (const el of v.elements) {
+    if (el.kind === "null") {
+      out.push(el);
     } else if (e.hostElem === "input") {
       const h = colTypeHost(e.toElem!)!;
       out.push(parseHost(h, (el as Value & { kind: "text" }).text));

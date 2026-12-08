@@ -2448,6 +2448,16 @@ func (db *engine) unifyHostSetopColumn(op setOpKind, lhs, rhs queryExpr, i int, 
 	var conv [2]setopConvert
 	for k, t := range types {
 		switch {
+		case literal[k] && common.kind == rtArray:
+			// A literal column beside an array of a host type is read by the array's input, as
+			// beside a built-in array (types.md §5).
+			s := &scope{parent: parent, catalog: db, allowSubquery: true}
+			item := outputColumnUnknownItem(arms[k], i)
+			node, _, err := adaptLiteralToCommon(s, item.Expr, common, &aggCtx{}, ptypes)
+			if err != nil {
+				return resolvedType{}, setopConvert{}, setopConvert{}, true, positionError(err, exprLocation(item.Expr))
+			}
+			conv[k] = setopConvert{literal: node}
 		case literal[k] && common.kind == rtHost:
 			// The literal is read at execution; a malformed one is reported here, at the literal.
 			if item := outputColumnUnknownItem(arms[k], i); item != nil {
@@ -2457,6 +2467,12 @@ func (db *engine) unifyHostSetopColumn(op setOpKind, lhs, rhs queryExpr, i int, 
 			}
 			conv[k] = setopConvert{input: common.host}
 		case literal[k] || resolvedTypeEqual(t, common) || t.kind == rtNull:
+		case isHostArray(t) || isHostArray(common):
+			// An array converts element-wise through the cast (§5.3 "Arrays of host types").
+			if c, _ := hostArrayElemCast(reg, t, common); c != nil {
+				conv[k] = setopConvert{cast: true, array: true, fn: c.fn}
+				ptypes.attemptUnsafe = true
+			}
 		case isHostRegistered(t) || isHostRegistered(common):
 			if c := hostImplicitCast(reg, t, common); c != nil {
 				conv[k] = setopConvert{cast: true, fn: c.fn}
@@ -2468,11 +2484,13 @@ func (db *engine) unifyHostSetopColumn(op setOpKind, lhs, rhs queryExpr, i int, 
 }
 
 // setopConvert is one arm column's conversion to a set operation's common type (host-types.md
-// §5.3): a registered implicit cast's function (cast), a bare string literal column read by a host
-// type's input (input), or one read as a built-in type at resolve (literal, the resolved literal,
-// types.md §5). The zero value converts nothing.
+// §5.3): a registered implicit cast's function (cast; array, applied to each element of an array
+// value), a bare string literal column read by a host type's input (input), or one read as a
+// built-in type at resolve (literal, the resolved literal, types.md §5). The zero value converts
+// nothing.
 type setopConvert struct {
 	cast    bool
+	array   bool
 	fn      int
 	input   *hostTypeEntry
 	literal *rExpr
@@ -2480,10 +2498,11 @@ type setopConvert struct {
 
 // applySetopConverts converts an arm's rows in place by its columns' conversions, in row order:
 // each non-NULL value of a cast column is charged the cast function's declared cost before its call,
-// as an element of an array cast is (host-types.md §5.3); a literal column's text is read by the
-// host type's input, or replaced by the literal resolved as the built-in type, evaluated for each
-// row as the arm's item would be had it been written of that type (free for a constant). Every cast
-// column's run prefetches in chunks (extensibility.md §4.2.1).
+// as an element of an array cast is (host-types.md §5.3), and of an array column each non-NULL
+// element of each array; a literal column's text is read by the host type's input, or replaced by
+// the literal resolved as the built-in type, evaluated for each row as the arm's item would be had
+// it been written of that type (free for a constant). Every cast column's run prefetches in chunks
+// (extensibility.md §4.2.1).
 func applySetopConverts(reg *hostRegistry, conv []setopConvert, rows [][]Value, env *evalEnv, m *costMeter) error {
 	for pos, c := range conv {
 		switch {
@@ -2497,6 +2516,20 @@ func applySetopConverts(reg *hostRegistry, conv []setopConvert, rows [][]Value, 
 					return err
 				}
 				row[pos] = v
+			}
+		case c.cast && c.array:
+			// Each element of each array value, as the element-wise array cast converts it (§5.2):
+			// every non-NULL element is charged before its call; dimensions and bounds are kept.
+			hf := reg.function(c.fn)
+			for _, row := range rows {
+				if row[pos].kind == ValNull {
+					continue
+				}
+				out, err := hostCallElements(hf, row[pos], m)
+				if err != nil {
+					return err
+				}
+				row[pos] = out
 			}
 		case c.cast:
 			hf := reg.function(c.fn)

@@ -1171,6 +1171,7 @@ pub(crate) fn coerce_compatible_arg(
             to_elem: Some(ColType::Scalar(target)),
             typmod: None,
             host: None,
+            unify: false,
         }
     }
 }

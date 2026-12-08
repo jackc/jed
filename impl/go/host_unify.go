@@ -23,9 +23,16 @@ func isHostRegistered(t resolvedType) bool {
 	return t.kind == rtHost && t.host != nil && !t.host.preloaded()
 }
 
+// isHostArray reports an array whose element type is host-registered, which counts as a host type
+// among a common-type site's inputs (§5.3 "Arrays of host types").
+func isHostArray(t resolvedType) bool {
+	return t.kind == rtArray && t.elem != nil && isHostRegistered(*t.elem)
+}
+
 // hostUnifyApplies reports whether §5.3 decides the common type of the inputs types: a
-// host-registered type is among the inputs that are neither a bare NULL nor a bare string literal
-// (literal marks those, nil for none), and they are not all one type or a literal is to adapt.
+// host-registered type or an array of one is among the inputs that are neither a bare NULL nor a
+// bare string literal (literal marks those, nil for none), and they are not all one type or a
+// literal is to adapt.
 func hostUnifyApplies(types []resolvedType, literal []bool) bool {
 	host, mixed, lit := false, false, false
 	var first *resolvedType
@@ -37,7 +44,7 @@ func hostUnifyApplies(types []resolvedType, literal []bool) bool {
 		if types[i].kind == rtNull {
 			continue
 		}
-		host = host || isHostRegistered(types[i])
+		host = host || isHostRegistered(types[i]) || isHostArray(types[i])
 		if first == nil {
 			first = &types[i]
 		} else if !resolvedTypeEqual(*first, types[i]) {
@@ -48,10 +55,15 @@ func hostUnifyApplies(types []resolvedType, literal []bool) bool {
 }
 
 // hostReaches reports whether an implicit cast reaches y from x (§5.3): x is y, a registered
-// implicit cast x → y, or, for two built-in types, the form's built-in rule unifying them as y.
+// implicit cast x → y, or, for two built-in types, the form's built-in rule unifying them as y. Two
+// arrays, one of a host-registered element type, are reached as their element types are
+// (PostgreSQL's array coercion, §5.3 "Arrays of host types").
 func hostReaches(reg *hostRegistry, x, y resolvedType, builtin builtinUnify) bool {
 	if resolvedTypeEqual(x, y) {
 		return true
+	}
+	if c, ok := hostArrayElemCast(reg, x, y); ok {
+		return c != nil || resolvedTypeEqual(*x.elem, *y.elem)
 	}
 	if !isHostRegistered(x) && !isHostRegistered(y) {
 		if u, ok := builtin(x, y); ok && resolvedTypeEqual(u, y) {
@@ -71,6 +83,19 @@ func hostImplicitCast(reg *hostRegistry, x, y resolvedType) *hostCastEntry {
 		return nil
 	}
 	return reg.implicitCast(xs, ys)
+}
+
+// hostArrayElemCast is the registered implicit cast converting the elements of an array of type x to
+// those of type y, when both are arrays and either's element type is host-registered (ok; the cast
+// nil when none is registered, or the elements are already of one type).
+func hostArrayElemCast(reg *hostRegistry, x, y resolvedType) (cast *hostCastEntry, ok bool) {
+	if x.kind != rtArray || y.kind != rtArray || x.elem == nil || y.elem == nil || !(isHostArray(x) || isHostArray(y)) {
+		return nil, false
+	}
+	if resolvedTypeEqual(*x.elem, *y.elem) {
+		return nil, true
+	}
+	return hostImplicitCast(reg, *x.elem, *y.elem), true
 }
 
 // hostUnifyFailure is where §5.3 failed: the input at index at, either of another category than
@@ -134,12 +159,21 @@ func fixedMismatch(msg string) func(a, b resolvedType) error {
 }
 
 // convertToCommon converts node, an input of type from, to the common type to (§5.3 "Conversion"):
-// wrapped in the registered implicit cast when either is host-registered; a bpchar to text is
-// stripped. Any other built-in pair is converted by the form itself (an integer to decimal, an f32
-// to f64), so node is returned unchanged. cast reports a host cast was applied.
+// wrapped in the registered implicit cast when either is host-registered, or in the element-wise
+// array cast through it when either is an array of a host-registered type (a call of the cast's
+// function per element, §5.2); a bpchar to text is stripped. Any other built-in pair is converted
+// by the form itself (an integer to decimal, an f32 to f64), so node is returned unchanged. cast
+// reports a host cast was applied.
 func convertToCommon(reg *hostRegistry, node *rExpr, from, to resolvedType) (out *rExpr, cast bool) {
 	if resolvedTypeEqual(from, to) || from.kind == rtNull {
 		return node, false
+	}
+	if c, ok := hostArrayElemCast(reg, from, to); ok {
+		if c == nil {
+			return node, false
+		}
+		elem := c.target.colType()
+		return &rExpr{kind: reArrayCast, operand: node, castElem: &elem, hostElemMode: hostElemCall, hostElemFn: c.fn, unifyCast: true}, true
 	}
 	if isHostRegistered(from) || isHostRegistered(to) {
 		if c := hostImplicitCast(reg, from, to); c != nil {

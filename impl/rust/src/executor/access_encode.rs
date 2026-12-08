@@ -8549,6 +8549,9 @@ pub(crate) enum SetopConvert {
     None,
     /// A registered implicit cast's function (its host function id).
     Cast(usize),
+    /// A registered implicit cast's function applied to each element of an array value (host-types.md
+    /// §5.3 "Arrays of host types").
+    ArrayCast(usize),
     /// A bare string literal column read by a host type's input.
     Input(HostEntry),
     /// A bare string literal column read as a built-in type at resolve (types.md §5): the resolved

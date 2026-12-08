@@ -42,9 +42,11 @@ import {
   sigIsHost,
 } from "./host_type.ts";
 import {
+  hostCallElements,
   hostCastNode,
   hostLiteralConst,
   hostRegistryOf,
+  sigColType,
   sigOfResolved,
   sigResolved,
 } from "./host_resolve.ts";
@@ -212,9 +214,16 @@ export function isHostRegistered(t: ResolvedType): t is { kind: "host"; t: HostT
   return t.kind === "host" && !t.t.preloaded();
 }
 
+// isHostArray reports an array whose element type is host-registered, which counts as a host type
+// among a common-type site's inputs (§5.3 "Arrays of host types").
+export function isHostArray(t: ResolvedType): t is { kind: "array"; elem: ResolvedType } {
+  return t.kind === "array" && isHostRegistered(t.elem);
+}
+
 // hostUnifyApplies reports whether §5.3 decides the common type of the inputs types: a
-// host-registered type is among the inputs that are neither a bare NULL nor a bare string literal
-// (literal marks those, null for none), and they are not all one type or a literal is to adapt.
+// host-registered type or an array of one is among the inputs that are neither a bare NULL nor a
+// bare string literal (literal marks those, null for none), and they are not all one type or a
+// literal is to adapt.
 export function hostUnifyApplies(
   types: readonly ResolvedType[],
   literal: readonly boolean[] | null,
@@ -230,7 +239,7 @@ export function hostUnifyApplies(
     }
     const t = types[i]!;
     if (t.kind === "null") continue;
-    host = host || isHostRegistered(t);
+    host = host || isHostRegistered(t) || isHostArray(t);
     if (first === null) first = t;
     else if (!resolvedTypeEqual(first, t)) mixed = true;
   }
@@ -238,7 +247,9 @@ export function hostUnifyApplies(
 }
 
 // hostReaches reports whether an implicit cast reaches y from x (§5.3): x is y, a registered
-// implicit cast x → y, or, for two built-in types, the form's built-in rule unifying them as y.
+// implicit cast x → y, or, for two built-in types, the form's built-in rule unifying them as y. Two
+// arrays, one of a host-registered element type, are reached as their element types are
+// (PostgreSQL's array coercion, §5.3 "Arrays of host types").
 function hostReaches(
   reg: HostFunctions | null,
   x: ResolvedType,
@@ -246,6 +257,9 @@ function hostReaches(
   builtin: BuiltinUnify,
 ): boolean {
   if (resolvedTypeEqual(x, y)) return true;
+  // Arrays of one element type were x is y above, so no cast is no reach.
+  const ac = hostArrayElemCast(reg, x, y);
+  if (ac !== undefined) return ac !== null;
   if (!isHostRegistered(x) && !isHostRegistered(y)) {
     const u = builtin(x, y);
     if (u !== null && resolvedTypeEqual(u, y)) return true;
@@ -266,6 +280,22 @@ export function hostImplicitCast(
   const ys = sigOfResolved(y);
   if (xs === null || ys === null) return null;
   return reg.implicitCast(xs, ys);
+}
+
+// hostArrayElemCast is the registered implicit cast converting the elements of an array of type x
+// to those of type y, when both are arrays and either's element type is host-registered; null when
+// none is registered or the elements are already of one type; undefined when x and y are not such
+// a pair.
+export function hostArrayElemCast(
+  reg: HostFunctions | null,
+  x: ResolvedType,
+  y: ResolvedType,
+): HostCastEntry | null | undefined {
+  if (x.kind !== "array" || y.kind !== "array" || !(isHostArray(x) || isHostArray(y))) {
+    return undefined;
+  }
+  if (resolvedTypeEqual(x.elem, y.elem)) return null;
+  return hostImplicitCast(reg, x.elem, y.elem);
 }
 
 // HostUnifyFailure is where §5.3 failed: the input at index at, either of another category than the
@@ -344,9 +374,11 @@ export function fixedMismatch(msg: string): (a: ResolvedType, b: ResolvedType) =
 }
 
 // convertToCommon converts node, an input of type from, to the common type to (§5.3 "Conversion"):
-// wrapped in the registered implicit cast when either is host-registered; a bpchar to text is
-// stripped. Any other built-in pair is converted by the form itself (an integer to decimal, an f32
-// to f64), so node is returned unchanged. cast reports a host cast was applied.
+// wrapped in the registered implicit cast when either is host-registered, or in the element-wise
+// array cast through it when either is an array of a host-registered type (a call of the cast's
+// function per element, §5.2); a bpchar to text is stripped. Any other built-in pair is converted
+// by the form itself (an integer to decimal, an f32 to f64), so node is returned unchanged. cast
+// reports a host cast was applied.
 function convertToCommon(
   reg: HostFunctions | null,
   node: RExpr,
@@ -354,6 +386,20 @@ function convertToCommon(
   to: ResolvedType,
 ): { out: RExpr; cast: boolean } {
   if (resolvedTypeEqual(from, to) || from.kind === "null") return { out: node, cast: false };
+  const ac = hostArrayElemCast(reg, from, to);
+  if (ac !== undefined) {
+    if (ac === null) return { out: node, cast: false };
+    const out: RExpr = {
+      kind: "arrayCast",
+      toElem: sigColType(ac.target),
+      operand: node,
+      typmod: null,
+      hostElem: "call",
+      hostFn: ac.fn,
+      unifyCast: true,
+    };
+    return { out, cast: true };
+  }
   if (isHostRegistered(from) || isHostRegistered(to)) {
     const c = hostImplicitCast(reg, from, to);
     if (c !== null && reg !== null) return { out: hostCastNode(reg, c, node), cast: true };
@@ -652,11 +698,12 @@ export function hostSlotArgs(
 // ---- set operations (host-types.md §5.3) -----------------------------------------------------
 
 // SetopConvert is one arm column's conversion to a set operation's common type (host-types.md
-// §5.3): a registered implicit cast's function (fn), a bare string literal column read by a host
+// §5.3): a registered implicit cast's function (fn; array, applied to each element of an array
+// value), a bare string literal column read by a host
 // type's input (input), or one read as a built-in type at resolve (literal, the resolved literal,
 // types.md §5). null converts nothing.
 export type SetopConvert =
-  | { kind: "cast"; fn: number }
+  | { kind: "cast"; fn: number; array: boolean }
   | { kind: "input"; input: HostTypeEntry }
   | { kind: "literal"; node: RExpr };
 
@@ -766,17 +813,41 @@ export function unifyHostSetopColumn(
   const conv: (SetopConvert | null)[] = [null, null];
   for (let k = 0; k < 2; k++) {
     const t = types[k]!;
-    if (literal[k] && common.kind === "host") {
+    if (literal[k] && common.kind === "array") {
+      // A literal column beside an array of a host type is read by the array's input, as beside a
+      // built-in array (types.md §5).
+      const item = outputColumnUnknownItem(arms[k]!, i)!;
+      let r: { node: RExpr; type: ResolvedType };
+      try {
+        r = adaptLiteralToCommon(
+          scope,
+          item.expr,
+          common,
+          { collecting: false, groupKeys: [], specs: [] },
+          ptypes,
+        );
+      } catch (err) {
+        throw positionedAt(err, exprLocation(item.expr));
+      }
+      conv[k] = { kind: "literal", node: r.node };
+    } else if (literal[k] && common.kind === "host") {
       // The literal is read at execution; a malformed one is reported here, at the literal.
       const item = outputColumnUnknownItem(arms[k]!, i);
       if (item !== undefined) hostLiteralConst(common.t, item.expr);
       conv[k] = { kind: "input", input: common.t };
     } else if (literal[k] || resolvedTypeEqual(t, common) || t.kind === "null") {
       // nothing to convert
+    } else if (isHostArray(t) || isHostArray(common)) {
+      // An array converts element-wise through the cast (§5.3 "Arrays of host types").
+      const c = hostArrayElemCast(reg, t, common);
+      if (c !== null && c !== undefined) {
+        conv[k] = { kind: "cast", fn: c.fn, array: true };
+        ptypes.attemptUnsafe = true;
+      }
     } else if (isHostRegistered(t) || isHostRegistered(common)) {
       const c = hostImplicitCast(reg, t, common);
       if (c !== null) {
-        conv[k] = { kind: "cast", fn: c.fn };
+        conv[k] = { kind: "cast", fn: c.fn, array: false };
         ptypes.attemptUnsafe = true;
       }
     }
@@ -786,10 +857,11 @@ export function unifyHostSetopColumn(
 
 // applySetopConverts converts an arm's rows in place by its columns' conversions, in row order:
 // each non-NULL value of a cast column is charged the cast function's declared cost before its call,
-// as an element of an array cast is (host-types.md §5.3); a literal column's text is read by the
-// host type's input, or replaced by the literal resolved as the built-in type, evaluated for each
-// row as the arm's item would be had it been written of that type (free for a constant). Every cast
-// column's run prefetches in chunks (extensibility.md §4.2.1).
+// as an element of an array cast is (host-types.md §5.3), and of an array column each non-NULL
+// element of each array; a literal column's text is read by the host type's input, or replaced by
+// the literal resolved as the built-in type, evaluated for each row as the arm's item would be had
+// it been written of that type (free for a constant). Every cast column's run prefetches in chunks
+// (extensibility.md §4.2.1).
 export function applySetopConverts(
   reg: HostFunctions | null,
   conv: readonly (SetopConvert | null)[],
@@ -804,6 +876,15 @@ export function applySetopConverts(
       for (const row of rows) {
         if (row[pos]!.kind !== "text") continue;
         row[pos] = evalExpr(c.node, [], env, m);
+      }
+    } else if (c.kind === "cast" && c.array) {
+      // Each element of each array value, as the element-wise array cast converts it (§5.2): every
+      // non-NULL element is charged before its call; dimensions and bounds are kept.
+      const hf = reg!.functionAt(c.fn);
+      for (const row of rows) {
+        const v = row[pos]!;
+        if (v.kind === "null") continue;
+        row[pos] = hostCallElements(hf, v as Value & { kind: "array" }, m);
       }
     } else if (c.kind === "cast") {
       const hf = reg!.functionAt(c.fn);

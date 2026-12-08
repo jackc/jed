@@ -690,6 +690,19 @@ So `COALESCE(cidr_col, inet_col)`, `CASE … THEN cidr … ELSE inet … END`, `
 `VALUES` and `UNION` over `cidr` and `inet` are `inet`, and `COALESCE(inet_col, text_col)` is
 `42804`, as in PostgreSQL.
 
+**Arrays of host types.** An array whose element type is host-registered counts as a host type
+among the inputs, of category `A` (§2.4), and the steps above read "an implicit cast reaches `Y[]`
+from `X[]`" as an implicit cast reaching `Y` from `X` — PostgreSQL's array coercion. So
+`COALESCE(cidr_arr, inet_arr)`, `CASE`, `GREATEST`/`LEAST`, `ARRAY[…]` over the two arrays (a
+2-D `inet[]`), `VALUES` and a set operation over `cidr[]` and `inet[]` are `inet[]`, a typed
+`NULL::cidr[]` included, and a recursive CTE's `inet[]` anchor takes a `cidr[]` recursive term (a
+`cidr[]` anchor beside an `inet[]` term is `42804`, as for the scalar types); an `inet[]` beside a
+`text[]` is `42846` *COALESCE could not convert type text[] to inet[]* (both of category `A`, no
+implicit cast either way), at the `text[]` input. The array converts by the element-wise cast, which
+is a call of the cast's function (§5.2): each non-NULL element is charged the cast's declared cost
+before its call where the array is evaluated, as a set-operation column's values are, and nothing
+else is charged — a NULL array or element is free; the array's dimensions and bounds are kept.
+
 **Conversion.** An input not of the common type converts through its implicit cast: a `CASE` arm,
 `COALESCE`/`GREATEST`/`LEAST` argument, array element or `VALUES` value is wrapped in the cast,
 charged as a cast call where it is evaluated. A set-operation column converts each value a branch
@@ -1148,9 +1161,8 @@ type. This doc describes what is built and is edited as each step of that design
   aggregate's argument (`string_agg(label_col, ',')`) converted through a registered implicit host
   cast (§5.2), with [layout-classes.md §8](layout-classes.md)'s operator items; PostgreSQL converts
   both.
-- §5.3's unification beyond a top-level host type: containers of host types (`cidr[]` with
-  `inet[]`, which PostgreSQL unifies through the element cast) and a recursive CTE's terms keep the
-  built-in rule (`42804`).
+- §5.3's unification of two different composite or range types containing host types keeps the
+  built-in rule (PostgreSQL has no implicit cast between two composite or range types either).
 - A host argument in the slot of a built-in function that is not a catalog row (resolver-routed:
   `gcd`, `lcm`, `div`, `width_bucket`, …) takes no conversion (§5.2).
 - An unknown argument beside a typed argument that needs a coercion into a host function's slot:

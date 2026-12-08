@@ -5784,7 +5784,9 @@ fn resolve_first_node(
         });
     }
     match e {
-        Expr::Array(items, _) => {
+        // Each arm is outlined (stack.rs): its locals would otherwise widen the frame every nested
+        // call of a two-pass operand resolver pays for.
+        Expr::Array(items, _) => outline(|| {
             let mut nodes = Vec::with_capacity(items.len());
             let mut elem_types = Vec::with_capacity(items.len());
             let mut shapes = Vec::with_capacity(items.len());
@@ -5804,10 +5806,10 @@ fn resolve_first_node(
                 ty,
                 shape: Shape::Array(shapes),
             })
-        }
+        }),
         Expr::Collate {
             inner, collation, ..
-        } => {
+        } => outline(|| {
             let first = resolve_first(scope, inner, agg, params)?;
             let (node, ty) = collate_node(scope, collation, (first.node, first.ty.clone()))?;
             Ok(FirstPass {
@@ -5815,12 +5817,12 @@ fn resolve_first_node(
                 ty,
                 shape: Shape::Wrap(first.ty, Box::new(first.shape)),
             })
-        }
+        }),
         Expr::Unary {
             op: UnaryOp::Neg,
             operand,
             ..
-        } => {
+        } => outline(|| {
             let first = resolve_first(scope, operand, agg, params)?;
             let (node, ty) = neg_node((first.node, first.ty.clone()))?;
             Ok(FirstPass {
@@ -5828,7 +5830,7 @@ fn resolve_first_node(
                 ty,
                 shape: Shape::Wrap(first.ty, Box::new(first.shape)),
             })
-        }
+        }),
         _ => {
             let (node, ty) = resolve_node(scope, e, None, agg, params)?;
             Ok(FirstPass {
@@ -6961,6 +6963,7 @@ fn resolve_node(
                                     to_elem: Some(elem_col),
                                     typmod,
                                     host: None,
+                                    unify: false,
                                 },
                                 rt,
                             ));
@@ -6981,6 +6984,7 @@ fn resolve_node(
                                     to_elem: Some(elem_col),
                                     typmod,
                                     host: None,
+                                    unify: false,
                                 },
                                 result_rt,
                             )),
@@ -6996,6 +7000,7 @@ fn resolve_node(
                                         to_elem: Some(elem_col),
                                         typmod,
                                         host: None,
+                                        unify: false,
                                     },
                                     result_rt,
                                 ))
@@ -7038,6 +7043,7 @@ fn resolve_node(
                                         to_elem: Some(elem_col),
                                         typmod,
                                         host: None,
+                                        unify: false,
                                     },
                                     result_rt,
                                 ))
@@ -7068,6 +7074,7 @@ fn resolve_node(
                                             to_elem: Some(elem_col),
                                             typmod,
                                             host: Some(HostElemCast::Call(hc.func)),
+                                            unify: false,
                                         },
                                         result_rt,
                                     ));
@@ -7084,6 +7091,7 @@ fn resolve_node(
                                             to_elem: Some(elem_col),
                                             typmod,
                                             host: None,
+                                            unify: false,
                                         },
                                         result_rt,
                                     ))
@@ -9491,6 +9499,7 @@ pub(crate) fn cast_to_text(
                 to_elem: None,
                 typmod: None,
                 host: None,
+                unify: false,
             })
         }
         // composite → text (spec/design/composite.md §8): `record_out` renders `(…)` per row.

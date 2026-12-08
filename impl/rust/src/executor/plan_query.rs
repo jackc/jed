@@ -1484,7 +1484,23 @@ impl Engine {
         let mut conv = [SetopConvert::None, SetopConvert::None];
         for (k, t) in types.iter().enumerate() {
             if literal[k] {
-                if let ResolvedType::Host(h) = &common {
+                if matches!(common, ResolvedType::Array(_)) {
+                    // A literal column beside an array of a host type is read by the array's
+                    // input, as beside a built-in array (types.md §5). Outlined: the scope is a
+                    // large local on the set operation's recursive path.
+                    let node = outline(|| -> Result<RExpr> {
+                        let mut scope = Scope::empty(self);
+                        scope.parent = parent;
+                        scope.allow_subquery = true;
+                        let item = output_column_unknown_item(arms[k], i)
+                            .expect("a literal column is a select item");
+                        let mut agg = AggCtx::Forbidden;
+                        adapt_literal_to_common(&scope, &item.expr, &common, &mut agg, ptypes)
+                            .map(|(node, _)| node)
+                            .map_err(|e| e.with_position(item.expr.location().0))
+                    })?;
+                    conv[k] = SetopConvert::Literal(Box::new(node));
+                } else if let ResolvedType::Host(h) = &common {
                     // The literal is read at execution; a malformed one is reported here, at the
                     // literal.
                     if let Some(item) = output_column_unknown_item(arms[k], i) {
@@ -1495,6 +1511,14 @@ impl Engine {
                 continue;
             }
             if *t == common || *t == ResolvedType::Null {
+                continue;
+            }
+            if is_host_array(t) || is_host_array(&common) {
+                // An array converts element-wise through the cast (§5.3 "Arrays of host types").
+                if let Some(Some(c)) = host_array_elem_cast(registry, t, &common) {
+                    conv[k] = SetopConvert::ArrayCast(c.func);
+                    ptypes.attempt_unsafe = true;
+                }
                 continue;
             }
             if (is_host_registered(t) || is_host_registered(&common))
@@ -1837,10 +1861,11 @@ impl Engine {
 
 /// Convert an arm's rows in place by its columns' conversions (host-types.md §5.3), in row order:
 /// each non-NULL value of a cast column is charged the cast function's declared cost before its
-/// call, as an element of an array cast is; a literal column's text is read by the host type's
-/// input, or replaced by the literal resolved as the built-in type, evaluated for each row as the
-/// arm's item would be had it been written of that type (free for a constant; types.md §5). Every
-/// cast column's run prefetches in chunks (extensibility.md §4.2.1).
+/// call, as an element of an array cast is, and of an array column each non-NULL element of each
+/// array; a literal column's text is read by the host type's input, or replaced by the literal
+/// resolved as the built-in type, evaluated for each row as the arm's item would be had it been
+/// written of that type (free for a constant; types.md §5). Every cast column's run prefetches in
+/// chunks (extensibility.md §4.2.1).
 fn apply_setop_converts(
     registry: &crate::extension::ExtensionRegistry,
     conv: &[SetopConvert],
@@ -1871,6 +1896,17 @@ fn apply_setop_converts(
                     let v = std::mem::replace(&mut rows[k][pos], Value::Null);
                     let out = run.call(k, rows.len(), v, |j| rows[j][pos].clone(), Some(m))?;
                     rows[k][pos] = out;
+                }
+            }
+            SetopConvert::ArrayCast(id) => {
+                // Each element of each array value, as the element-wise array cast converts it
+                // (§5.2): every non-NULL element is charged before its call; dimensions and bounds
+                // are kept.
+                for row in rows.iter_mut() {
+                    let Value::Array(a) = std::mem::replace(&mut row[pos], Value::Null) else {
+                        continue;
+                    };
+                    row[pos] = host_call_elements(registry, *id, a, m)?;
                 }
             }
             SetopConvert::Input(e) => {

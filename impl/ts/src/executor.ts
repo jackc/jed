@@ -45599,6 +45599,9 @@ export type RExpr =
       typmod: Typmod | null;
       hostElem?: "call" | "input" | "output";
       hostFn?: number;
+      // An array converted to a common type (host-types.md §5.3 "Arrays of host types"), charged
+      // only its non-NULL elements' calls: no operator_eval of its own, nothing for a NULL array.
+      unifyCast?: boolean;
     }
   // A runtime cast that INVOLVES a composite type (spec/design/composite.md §8): text → composite
   // (record_in per row, `to` = the composite's ColType) and composite → text (record_out per row,

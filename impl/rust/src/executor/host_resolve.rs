@@ -761,6 +761,7 @@ pub(crate) fn reconcile_host_array_comparison(
                 to_elem: Some(sig_col_type(registry, &to_l.target)),
                 typmod: None,
                 host: Some(HostElemCast::Call(to_l.func)),
+                unify: false,
             };
             let at = ResolvedType::Array(Box::new(lt.clone()));
             (rl, lt, node, at)
@@ -897,6 +898,7 @@ pub(crate) fn resolve_host_array_cast(
         to_elem: Some(elem_col.clone()),
         typmod,
         host: mode,
+        unify: false,
     };
     if let (Some(src), Some(dst)) = (sig_of_resolved(from), sig_of_resolved(to))
         && let Some(c) = registry.hosts.cast(&src, &dst)
@@ -1023,4 +1025,37 @@ pub(crate) fn alter_host_gate(
         }
     }
     Ok(())
+}
+
+/// Convert every present element of the array `a` by the cast function `id`, each charged the
+/// function's declared cost before its call (host-types.md §5.2); a NULL element stays NULL and the
+/// dimensions and bounds are kept. The elements are in hand, so the run prefetches them in chunks
+/// (extensibility.md §4.2.1 "per-value cast loops").
+pub(crate) fn host_call_elements(
+    reg: &ExtensionRegistry,
+    id: usize,
+    a: ArrayVal,
+    m: &mut Meter,
+) -> Result<Value> {
+    let hf = reg.function(id);
+    let mut run = HostValueRun::new(reg, id);
+    // Each element is moved out as it is converted; the run reads only the elements after it.
+    let mut src = a.elements;
+    let n = src.len();
+    let mut elements = Vec::with_capacity(n);
+    for k in 0..n {
+        let el = std::mem::replace(&mut src[k], Value::Null);
+        if matches!(el, Value::Null) {
+            elements.push(el);
+            continue;
+        }
+        m.charge(hf.cost);
+        m.checkpoint()?;
+        elements.push(run.call(k, n, el, |j| src[j].clone(), Some(m))?);
+    }
+    Ok(Value::Array(ArrayVal {
+        dims: a.dims,
+        lbounds: a.lbounds,
+        elements,
+    }))
 }

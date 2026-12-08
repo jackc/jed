@@ -1767,8 +1767,11 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 	case reArrayCast:
 		// The three array-involving casts (spec/design/array.md §7): array → text (array_out),
 		// runtime text → T[] (array_in per row), and element-wise array → array (each element through
-		// the scalar cast). The node carries the cast's operator_eval charge (no new cost unit).
-		m.Charge(costs.OperatorEval)
+		// the scalar cast). The node carries the cast's operator_eval charge (no new cost unit),
+		// except an array converted to a common type, which charges only its elements' calls.
+		if !e.unifyCast {
+			m.Charge(costs.OperatorEval)
+		}
 		v, err := e.operand.eval(row, env, m)
 		if err != nil {
 			return Value{}, err
