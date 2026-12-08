@@ -2636,6 +2636,16 @@ harness's path, over the same rows shows no such cost: head 1–5% faster than b
 allocations. The difference is therefore outside the lookup path (binary layout, or the fresh
 datasets); it is recorded here and not profiled further.
 
+### `json`, `jsonb` and `jsonpath` are preloaded types (layout-classes.md §13.7, 7j)
+
+No format change. The 71-lane reduced suite plus `gin_jsonb_contains`, `gin_jsonb_path_match` and
+`gin_jsonb_exists` (74 lanes; `json_float_render` was already in it). Two alternating runs, base
+`3af841058` (7i) and after `c8fdd6594`, over the same v73 datasets; every checksum agrees. Geomean of the
+per-lane minimum: Go −3.00%, Rust +0.07%, TS −0.85%. The lanes over +5% (Go `bool_point_lookup`,
+`date_fold_pk`, `bytea_range_scan`, `bytea_text_roundtrip`; Rust `bytea_text_roundtrip`; TS
+`varscan_text_max`, `time_pk_lookup`) and the four json lanes in Go were re-run three times alternating,
+pinned to one core: all within −4.1% … +1.6% (Go's within ±2.1%; the json lanes within ±0.1%).
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)

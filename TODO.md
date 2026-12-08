@@ -605,8 +605,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [x] Step 6a — lane kernels for host functions (§13.6; no format change; all three cores).
     _(size: L)_ Follow-ons: lane forms for `interval`, `decimal` and `jsonb`; lanes viewed directly on
     stored leaf regions (today built from the gathered values); a batch or row kernel's text result
-    is not UTF-8 checked as a lane result is (`22021`); a Go host function with a `json` or
-    `jsonpath` argument does not resolve (`42883`, `resolvedToScalar` has no case for them).
+    is not UTF-8 checked as a lane result is (`22021`); a host function's json-family argument
+    does not resolve in every core (step 7j's follow-on).
   - [x] Step 6b — host aggregates (§7.5; extensibility.md §4.2.3; no format change; all three
     cores). _(size: L)_ Follow-ons: `merge` (a striped fold or parallel plan), a moving-aggregate
     inverse, non-strict steps, polymorphic arguments, multi-row step runs at the aggregate-operand
@@ -642,7 +642,16 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       (§13.7; type-level only, no observable change; all three cores).
     - [x] 7i the typmod-to-class rule open to host types (§14 item 11; format v73; all three cores).
       Go bench: `uuid_pk_lookup`/`bool_point_lookup` +6–9% in the harness, not reproduced in-package.
-    - [ ] 7j `json`, `jsonb` and `jsonpath` (no format change).
+    - [x] 7j `json`, `jsonb` and `jsonpath` (§13.7; type-level only, no observable change; all
+      three cores). Every built-in scalar type is now a preloaded entry.
+      - [ ] _follow-on (cross-core, found porting 7j):_ a host function's json-family argument. A
+        json, jsonb or jsonpath column or cast argument is `42883` in Rust and TS
+        (`resolvedToScalar` has no case for them), and json/jsonpath in Go (jsonb unpinned); a
+        string-literal argument to a `jsonpath` parameter resolves in TS but is `42883` in Go and
+        Rust. Make them resolve in all three cores, with corpus coverage.
+      - [ ] _follow-on (cross-core):_ storing `ARRAY['$.a'::jsonpath]` into a `jsonpath[]` column is
+        `42804` with different texts (Rust names `jsonpath[]` on both sides); a jsonpath composite
+        field, array element or domain base is admitted though it can hold only `NULL` (7j item 2).
   - [ ] Step 8 — names are type identity: a per-file type directory replaces the stable scalar
     type codes and the per-use code-25 descriptor (§14 item 13; a format bump), and host types are
     admitted on an attached database's table (§14 item 14). After step 7. _(size: L)_
