@@ -660,7 +660,8 @@ fn host_lane_every_form_round_trips() {
             r#"SELECT lane_json('{"b": 1,  "a": [2]}')"#,
             r#"{"b": 1,  "a": [2]}"#,
         ),
-        ("SELECT lane_jsonpath('$.a[*]')", "$.a[*]"),
+        // A jsonpath result is read through jsonpath_in: its canonical text (extensibility.md §4.2).
+        ("SELECT lane_jsonpath('$.a[*]')", r#"$."a"[*]"#),
     ] {
         assert_eq!(one_val(&mut db, sql).render(), want, "{sql}");
     }

@@ -2742,41 +2742,49 @@ fn json_types_are_preloaded_types() {
     ] {
         assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
     }
-    // A jsonpath table column stays 0A000 with today's text, however it is declared (7j item 2).
-    assert_eq!(run(&db, "CREATE DOMAIN dp AS jsonpath"), "");
+    // A jsonpath table column holds the path's canonical text, however it is declared (format v75,
+    // jsonpath.md §1; the staged limitation of 7j item 2 is gone).
     for sql in [
+        "CREATE DOMAIN dp AS jsonpath",
         "CREATE TABLE p (a jsonpath)",
-        "ALTER TABLE t ADD COLUMN p jsonpath",
-        "CREATE TABLE p AS SELECT '$.a'::jsonpath AS a",
-        "CREATE MATERIALIZED VIEW p AS SELECT '$.a'::jsonpath AS a",
-        "CREATE TABLE p (a dp)",
-        "ALTER TABLE t ADD COLUMN p dp",
+        "ALTER TABLE p ADD COLUMN b jsonpath",
+        "CREATE TABLE pt AS SELECT '$.a'::jsonpath AS a",
+        "CREATE MATERIALIZED VIEW pm AS SELECT '$.a'::jsonpath AS a",
+        "CREATE TABLE pd (a dp)",
+        "ALTER TABLE pd ADD COLUMN b dp",
+        "INSERT INTO p VALUES ('$ . a', '$.b[*]')",
+        "INSERT INTO pd VALUES ('$.c', '$.d')",
     ] {
-        assert_eq!(
-            run(&db, sql),
-            "ERROR 0A000: a jsonpath column is not supported yet",
-            "{sql}"
-        );
+        assert_eq!(run(&db, sql), "", "{sql}");
     }
-    // A jsonpath array element or composite field is admitted, as today, and holds only NULL:
-    // assigning a jsonpath value is 42804 for an array column, 42846 for a composite field.
     for (sql, want) in [
-        ("CREATE TABLE pa (id i32 PRIMARY KEY, a jsonpath[])", ""),
-        ("INSERT INTO pa VALUES (1, NULL)", ""),
-        ("INSERT INTO pa VALUES (2, ARRAY['$.a'::jsonpath])", "42804"),
-        (r#"INSERT INTO pa VALUES (3, '{"$.a"}')"#, "42804"),
-        ("CREATE TYPE cp AS (x i32, j jsonpath)", ""),
-        ("CREATE TABLE pc (id i32 PRIMARY KEY, c cp)", ""),
-        ("INSERT INTO pc VALUES (1, ROW(1, NULL))", ""),
-        (
-            "INSERT INTO pc VALUES (2, ROW(1, '$.a'::jsonpath))",
-            "42846",
-        ),
+        ("SELECT a, b FROM p", r#"$."a"|$."b"[*]"#),
+        ("SELECT a FROM pt", r#"$."a""#),
+        ("SELECT a FROM pm", r#"$."a""#),
+        ("SELECT a, b FROM pd", r#"$."c"|$."d""#),
     ] {
-        assert_eq!(exec_state(&db, sql, &[]), want, "{sql}");
+        assert_eq!(run(&db, sql), want, "{sql}");
     }
-    assert_eq!(run(&db, "SELECT a FROM pa"), "NULL");
-    assert_eq!(run(&db, "SELECT (c).j FROM pc"), "NULL");
+    // A jsonpath array element or composite field holds jsonpath values too.
+    for sql in [
+        "CREATE TABLE pa (id i32 PRIMARY KEY, a jsonpath[])",
+        "INSERT INTO pa VALUES (1, ARRAY['$.a'::jsonpath])",
+        r#"INSERT INTO pa VALUES (2, '{"$ . b"}')"#,
+        "CREATE TYPE cp AS (x i32, j jsonpath)",
+        "CREATE TABLE pc (id i32 PRIMARY KEY, c cp)",
+        "INSERT INTO pc VALUES (1, ROW(1, NULL))",
+        "INSERT INTO pc VALUES (2, ROW(1, '$.a'::jsonpath))",
+    ] {
+        assert_eq!(exec_state(&db, sql, &[]), "", "{sql}");
+    }
+    assert_eq!(
+        run(&db, "SELECT a FROM pa ORDER BY id"),
+        r#"{"$.\"a\""}; {"$.\"b\""}"#
+    );
+    assert_eq!(
+        run(&db, "SELECT (c).j FROM pc ORDER BY id"),
+        r#"NULL; $."a""#
+    );
     // The column types after the reopen: each is its own scalar.
     {
         use jed::types::{ScalarType, Type};

@@ -1497,7 +1497,7 @@ impl ExtensionRegistry {
 
     /// Check host function `id`'s returned value against its declared result (the checked-result
     /// rule, extensibility.md §4.2; a host value of another type, or any non-host value for a host
-    /// result, is `22000`), and bind a host result to the registered type (host-types.md §3). A
+    /// result, is `22000`), read a json or jsonpath result through its type's input, and bind a host result to the registered type (host-types.md §3). A
     /// value a kernel built by name or from a [`HostTypeHandle`](crate::HostTypeHandle) carries a
     /// name-only entry; re-tagging it compares the entry and the name — it looks nothing up
     /// (§4.2.1 "The call path's floor").
@@ -1519,7 +1519,11 @@ impl ExtensionRegistry {
                 if !value_matches_result(&out, &hf.result) {
                     return Err(result_type_error(hf));
                 }
-                Ok(out)
+                // A json or jsonpath result is read through its type's input (extensibility.md
+                // §4.2): json_in checks a json text (22P02), jsonpath_in compiles a jsonpath and
+                // keeps its canonical text (42601). A lane kernel's result reaches here after its
+                // UTF-8 check (`lane_value`).
+                crate::executor::read_host_json_value(out, None)
             }
         }
     }

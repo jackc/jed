@@ -2808,8 +2808,8 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	// (layout-classes.md §13.7 7j): their names are built-in names, their values stay inline and are
 	// never host values or bodies (bytea shares json's and jsonpath's class and is held as a body),
 	// json and jsonpath are not comparable by their entries' rule, a host function over json or jsonb
-	// receives the inline value, each type's identity is its own, and jsonpath's entry records its
-	// staged not-storable limitation (7j item 2).
+	// receives the inline value, and each type's identity is its own. Every one is storable (jsonpath
+	// from format v75, jsonpath.md §1).
 	for _, p := range []struct {
 		e          *hostTypeEntry
 		st         scalarType
@@ -2835,10 +2835,6 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 		// Comparability is the entry's rule, read from the type's scalars.toml row (7j item 3).
 		if p.e.comparable() != p.comparable || p.e.customKey() || p.st.hasEquality() != p.comparable || p.st.equalityNone() == p.comparable {
 			t.Fatalf("%s: comparable %v, want %v", p.e.name, p.e.comparable(), p.comparable)
-		}
-		// Only jsonpath records the staged limitation (7j item 2).
-		if p.e.notStorable != (p.st == scalarJsonPath) || p.st.columnStorable() != (p.st != scalarJsonPath) {
-			t.Fatalf("%s: notStorable %v", p.e.name, p.e.notStorable)
 		}
 		// The catalog binding names the entry; the scalar accessors read the entry's own scalar.
 		dt := scalarT(p.st)
@@ -3011,20 +3007,21 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	if _, err := queryOutcome(s, "SELECT a = a FROM t", nil); err == nil || err.(*EngineError).Message != "operator does not exist: json is not comparable" {
 		t.Fatalf("json = json: %v", err)
 	}
-	// A jsonpath table column stays 0A000 with today's text, however it is declared (7j item 2).
+	// A jsonpath table column holds the path's canonical text, however it is declared (format v75,
+	// jsonpath.md §1; the staged limitation of 7j item 2 is gone).
 	for _, q := range []string{
-		"CREATE TABLE p (a jsonpath)", "ALTER TABLE t ADD COLUMN p jsonpath", "CREATE TABLE p AS SELECT '$.a'::jsonpath AS a",
-		"CREATE DOMAIN dp AS jsonpath", "CREATE TABLE p (a dp)",
+		"CREATE TABLE p (a jsonpath)", "ALTER TABLE p ADD COLUMN b jsonpath", "CREATE TABLE pc AS SELECT '$.a'::jsonpath AS a",
+		"CREATE DOMAIN dp AS jsonpath", "CREATE TABLE pd (a dp)", "INSERT INTO p VALUES ('$ . a', '$.b[*]')", "INSERT INTO pd VALUES ('$.c')",
 	} {
-		_, err := queryOutcome(s, q, nil)
-		if q == "CREATE DOMAIN dp AS jsonpath" {
-			if err != nil {
-				t.Fatalf("%s: %v", q, err)
-			}
-			continue
+		if _, err := queryOutcome(s, q, nil); err != nil {
+			t.Fatalf("%s: %v", q, err)
 		}
-		if ee, ok := err.(*EngineError); !ok || ee.Code() != "0A000" || ee.Message != "a jsonpath column is not supported yet" {
-			t.Fatalf("%s: %v, want 0A000 a jsonpath column is not supported yet", q, err)
+	}
+	for q, want := range map[string]string{
+		"SELECT a FROM p": `$."a"`, "SELECT b FROM p": `$."b"[*]`, "SELECT a FROM pc": `$."a"`, "SELECT a FROM pd": `$."c"`,
+	} {
+		if v := oneVal(t, s, q); v.Kind() != ValJSONPath || v.String() != want {
+			t.Fatalf("%s = %v (%v), want %s", q, v, v.Kind(), want)
 		}
 	}
 	// The column types after the reopen: each is bound to its own preloaded entry.

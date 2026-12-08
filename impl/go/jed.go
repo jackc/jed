@@ -1080,9 +1080,13 @@ var supportedCapabilities = []string{
 	"func.json_populate",
 	// The jsonpath scalar type (P1a) — the '…'::jsonpath / jsonpath '…' literal cast compiled at
 	// resolve + the canonical render ($.a → $."a", lax omitted, strict kept); structural-accessor
-	// $name / datetime methods → 0A000; non-comparable (42883); literal-only (a
-	// jsonpath column → 0A000); malformed → 42601 (spec/design/jsonpath.md).
+	// $name / datetime methods → 0A000; non-comparable (42883); malformed → 42601
+	// (spec/design/jsonpath.md).
 	"types.jsonpath",
+	// A storable jsonpath (format v75, jsonpath.md §1): a jsonpath column, jsonpath[] column, composite
+	// field and domain base hold the path's canonical text, stored as a json value is; golden
+	// jsonpath_table.jed.
+	"types.jsonpath_storable",
 	// The jsonpath query functions (P1b/P2) over the structural-accessor evaluator: jsonb_path_exists
 	// / jsonb_path_query (SRF) / jsonb_path_query_first / jsonb_path_query_array, each `(jsonb,
 	// jsonpath)`; lax auto-unwraps arrays + suppresses navigation failures, strict raises (2203A

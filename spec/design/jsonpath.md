@@ -37,15 +37,24 @@ program and run per row, never re-parsed per row.
   analogue of `regex::compile`. Hand-written recursive-descent **per core** (a parser — on
   the CLAUDE.md §5 do-not-codegen list), kept byte-identical by conformance + the compiled-
   program shape being a pure function of the source.
-- **Storage.** **Not storable yet**: a `jsonpath` column is `0A000`
-  ([layout-classes.md](layout-classes.md) §13.7 7j item 2); where the catalog names the type (a
-  host-function signature, a composite field, array element or domain base) it is a type reference
-  to its type directory entry ([format.md *Type reference*](../fileformat/format.md)). Once
-  storable it is **not keyable** (`0A000` as a key, like `float`/`json`), and the on-disk codec is
-  the **normalized source text** of the parsed path (PG stores
-  a binary jsonpath; jed stores the normalized text and recompiles on load — exactly as
-  regex recompiles its pattern; a path is small). A `jsonpath` value is **not comparable**
-  (`42883`; PG ships no btree opclass for it) — only whole-value `IS [NOT] NULL`.
+- **Storage.** **Storable** (format v75): a `jsonpath` column (declared directly, through a domain,
+  by `CREATE TABLE AS`, a materialized view or `ADD COLUMN`), a `jsonpath[]` column, a composite
+  field and a domain base hold `jsonpath` values, as in PostgreSQL. Where the catalog names the type
+  (a column, a host-function signature, a composite field, array element or domain base) it is a type
+  reference to its type directory entry ([format.md *Type reference*](../fileformat/format.md)).
+  The on-disk codec is the **canonical text** of the parsed path (`jsonpath_out`'s output), the
+  bytes of its layout class `varbytes` exactly as a `json` value's (PG stores a binary jsonpath; jed
+  stores the normalized text — exactly as regex keeps its pattern; a path is small). A value is held
+  and stored as that text and is not compiled when read: every evaluation compiles its path and
+  charges for it (§7), as it does for a path from a literal or a runtime cast. Every producer yields
+  canonical text — the literal and the runtime cast through `jsonpath_in`, and a value from the host
+  (a bind parameter or a host function's result), which is read through `jsonpath_in` before it is
+  used or stored (`42601` for a malformed one). The decoder checks a stored text's UTF-8 as it
+  does a `text` value's (`XX001`) and nothing more. A `jsonpath` is **not keyable** (`0A000` as a
+  primary-key, unique or index key, like `float`/`json`) and **not comparable** (`42883`; PG ships
+  no btree opclass for it): no `=`, `ORDER BY`, `GROUP BY`, `DISTINCT` or set-operation
+  de-duplication over it — only whole-value `IS [NOT] NULL`. Its statistics are a `json` column's
+  (no distribution, json.md §5).
 - **Literal coercion.** A string literal becomes a path by cast (`'$.a'::jsonpath`,
   `jsonpath '$.a'`) at resolve time, routed through `JsonPath::compile`; a malformed path is
   a **`42601`** (syntax error) at resolve, matching PG's syntax-error class for a bad path

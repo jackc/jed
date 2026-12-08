@@ -671,7 +671,7 @@ fn write_value<W: Write>(w: &mut W, v: &Value) -> io::Result<()> {
             w.write_all(&[20])?;
             write_bytes(w, json::jsonb_out(n).as_bytes())
         }
-        // Non-storable values can still be carried by derived/CTE relation spools.
+        // jsonpath — tag 22: its canonical text (jsonpath.md §1), as a json value spills.
         Value::JsonPath(source) => {
             w.write_all(&[22])?;
             write_bytes(w, source.as_bytes())

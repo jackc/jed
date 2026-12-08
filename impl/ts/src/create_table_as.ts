@@ -18,7 +18,6 @@ import {
   queryPlanColumnDerivs,
   queryPlanColumnTypmods,
 } from "./executor.ts";
-import { columnStorable } from "./host_type.ts";
 import { TYPMOD_NONE } from "./resolve.ts";
 import { rtCollatable, rtName, typeFromResolved } from "./scope.ts";
 import { type Type, typeCanonicalName, typeIsCollatable, withHostTypmod } from "./types.ts";
@@ -115,19 +114,13 @@ export function rejectPseudoType(name: string, rt: ResolvedType): void {
 
 // ctasColumnType is the table-column type of a query output column of resolved type rt
 // (create-table-as.md §2): an untyped NULL is text, as in PostgreSQL. An anonymous ROW(…) (or an array
-// of one) has no storable type — PostgreSQL's pseudo-type record, 42P16. The types a declared column
-// cannot have in jed either are the same 0A000: a jsonpath column, and an array whose element is
-// itself an array or a range.
+// of one) has no storable type — PostgreSQL's pseudo-type record, 42P16. The type a declared column
+// cannot have in jed either is the same 0A000: an array whose element is itself an array or a range.
 function ctasColumnType(name: string, rt: ResolvedType): Type {
   rejectPseudoType(name, rt);
   const ty = typeFromResolved(rt);
   let supported: boolean;
   switch (ty.kind) {
-    case "scalar":
-      // A scalar whose preloaded entry records it not storable: jsonpath (layout-classes.md §13.7
-      // 7j item 2).
-      supported = columnStorable(ty.scalar);
-      break;
     case "array":
       // A scalar, composite, enum or host element (as Go's ctasColumnType): never a nested array,
       // range or record.

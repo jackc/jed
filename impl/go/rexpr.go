@@ -227,8 +227,8 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 		// f64 assigns only to a f64 column (f64→f32 is explicit-CAST only).
 		return colTy.IsFloat64()
 	case rtJsonPath:
-		// jsonpath columns remain unsupported (literal-only), so it is not storage-assignable.
-		return false
+		// A jsonpath assigns only to a jsonpath column (jsonpath.md §1, format v75).
+		return colTy.IsJsonPath()
 	default:
 		return false
 	}

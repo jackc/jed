@@ -128,8 +128,8 @@ export type Value =
   // the canonical form makes structural equality the value equality). Rendered canonically (jsonb_out).
   | { kind: "jsonb"; node: JsonNode }
   // A `jsonpath` value (spec/design/jsonpath.md, P1a) — the canonical normalized source text. NOT
-  // comparable (the resolver maps any comparison to 42883); rendered as its text. Literal-only this
-  // slice (a jsonpath column is 0A000), so it never reaches the storage / spill codecs.
+  // comparable (the resolver maps any comparison to 42883); rendered as its text. Storable from
+  // format v75: stored as that text, exactly as a json value is (jsonpath.md §1).
   | { kind: "jsonpath"; text: string }
   // An ENUM value (spec/design/enum.md §3): the label and its immutable sort key, shared from the
   // type's label table. Equality, hashing and ordering use the sort key alone (unsigned bytes); render

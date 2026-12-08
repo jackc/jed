@@ -1235,15 +1235,6 @@ impl Engine {
                     (Type::Range(Box::new(Type::Scalar(elem))), None, None)
                 } else if ScalarType::from_name(&def.type_name).is_some() {
                     let (s, tm) = resolve_type_and_typmod(&def.type_name, &def.type_mod)?;
-                    // `jsonpath` is literal-only this slice (P1a) — a jsonpath COLUMN is `0A000`, like a
-                    // J0-stage json column (a storable jsonpath is a follow-on): the staged
-                    // limitation its preloaded entry records (layout-classes.md §13.7 7j item 2).
-                    if !s.column_storable() {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "a jsonpath column is not supported yet".to_string(),
-                        ));
-                    }
                     temporal = tm.temporal;
                     (Type::of_scalar(s), tm.decimal, tm.varchar_len)
                 } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {
@@ -5419,13 +5410,6 @@ impl Engine {
                 )
             } else if ScalarType::from_name(&def.type_name).is_some() {
                 let (s, tm) = resolve_type_and_typmod(&def.type_name, &def.type_mod)?;
-                // jsonpath's staged limitation (layout-classes.md §13.7 7j item 2).
-                if !s.column_storable() {
-                    return Err(EngineError::new(
-                        SqlState::FeatureNotSupported,
-                        "a jsonpath column is not supported yet",
-                    ));
-                }
                 temporal = tm.temporal;
                 (Type::of_scalar(s), tm.decimal, tm.varchar_len)
             } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {

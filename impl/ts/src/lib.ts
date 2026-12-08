@@ -156,10 +156,13 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "types.json_casts",
   // The jsonpath scalar type (P1a, spec/design/jsonpath.md): a first-class type (reserved type
   // code 20) built from a '…'::jsonpath / jsonpath '…' literal, compiled at resolve and rendered
-  // to its canonical normalized form. LITERAL-ONLY (a jsonpath column is 0A000; a jsonpath value is
-  // NOT comparable → 42883). A valid-PG $name / datetime method is a deferred 0A000; a malformed
-  // path literal is 42601.
+  // to its canonical normalized form. A jsonpath value is NOT comparable → 42883. A valid-PG $name
+  // / datetime method is a deferred 0A000; a malformed path literal is 42601.
   "types.jsonpath",
+  // A storable jsonpath (format v75, jsonpath.md §1): a jsonpath column, jsonpath[] column, composite
+  // field and domain base hold the path's canonical text, stored as a json value is; golden
+  // jsonpath_table.jed.
+  "types.jsonpath_storable",
   // The jsonpath query functions (P2) — jsonb_path_exists / jsonb_path_query / jsonb_path_query_first
   // / jsonb_path_query_array (jsonpath.md §5).
   "func.jsonb_path",

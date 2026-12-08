@@ -2903,14 +2903,17 @@ pub(crate) fn bind_params_with_labels(
         // A host text value is checked as PostgreSQL checks a text-format parameter's encoding: a
         // NUL byte is 22021 (types.md §11), so no such value is ever compared, stored, or rendered.
         check_host_param_text(v)?;
+        // A json, jsonb or jsonpath value (at any depth) is read through its type's input, as a
+        // string literal assigned to the type is (api.md §5).
+        let v = read_host_json_param(v.clone(), iz.casing())?;
         // A bound parameter is coerced exactly like a literal in that position: typmod is
         // unconstrained (a comparison/insert against a column re-applies the column typmod),
         // not_null is false (NULL is a legal bound value; a NOT NULL target re-checks at store).
         // A text value bound to a timestamptz parameter reads an offset-less string in the session
         // zone, as PostgreSQL's text-format parameter input does (timezones.md §9.3).
         bound.push(match ty {
-            ColType::Scalar(s) => store_value(v.clone(), *s, Typmod::NONE, false, &labels[i], iz)?,
-            _ => bind_container_param(v.clone(), ty, &labels[i], iz)?,
+            ColType::Scalar(s) => store_value(v, *s, Typmod::NONE, false, &labels[i], iz)?,
+            _ => bind_container_param(v, ty, &labels[i], iz)?,
         });
     }
     Ok(bound)

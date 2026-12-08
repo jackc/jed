@@ -85,6 +85,7 @@ import {
   isInterval,
   isJson,
   isJsonb,
+  isJsonPath,
   isText,
   isTextLike,
   isBpchar,
@@ -1393,7 +1394,7 @@ export function stringLiteralAdaptsTo(colTy: ScalarType): boolean {
 // assignableTo is the authoritative scalar storage-assignment predicate used by INSERT ...
 // SELECT, expression defaults, UPDATE, and ON CONFLICT DO UPDATE. It is the family-level subset
 // of storeValue: identities for every storable scalar, lossless numeric widening, and jsonb → json
-// assignment rendering. Containers and literal-only jsonpath are handled/rejected separately.
+// assignment rendering. Containers are handled separately.
 export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
   switch (t.kind) {
     case "null":
@@ -1401,7 +1402,6 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
     case "composite":
     case "array":
     case "range":
-    case "jsonpath":
     // An enum assigns only to a column of its own type (handled at the enum-target site).
     case "enum":
       return false;
@@ -1438,6 +1438,9 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
       return isJson(colTy);
     case "jsonb":
       return isJsonb(colTy) || isJson(colTy);
+    case "jsonpath":
+      // A jsonpath assigns only to a jsonpath column (jsonpath.md §1, format v75).
+      return isJsonPath(colTy);
   }
 }
 

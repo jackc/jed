@@ -28,7 +28,10 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 74 # v74: a per-file type directory — catalog group 10 holds one entry per scalar type the catalog
+VERSION = 75 # v75: storable jsonpath — a jsonpath column, a jsonpath[] column, a composite field and a domain base
+# hold values, each the path's canonical text stored by class varbytes exactly as a json value (0x00 ‖ u16 len ‖
+# UTF-8, leaf tag 0x05 inline, overflow + LZ4); no other byte changes (format.md v75; ../design/jsonpath.md §1).
+# v74: a per-file type directory — catalog group 10 holds one entry per scalar type the catalog
 # references (u16 component_len ‖ component_id ‖ u32 version ‖ u8 class ‖ [u8 n] ‖ u8 flags ‖ [pairs]), and
 # every scalar type reference is code 26 ‖ u16 directory index ‖ i32 typmod; the scalar codes and the code-25
 # host descriptor are retired; values, leaves, keys and pages are unchanged (format.md *Type directory entry*,
@@ -2636,6 +2639,26 @@ JSON_TABLE = {
          [3, nil]]
 }.freeze
 
+# A table with jsonpath values (v75 — ../design/jsonpath.md §1): a jsonpath column, a jsonpath[] column and a
+# composite field of jsonpath, each value the path's canonical text stored exactly as a json value (the
+# type directory names jsonpath once for all three uses). The stored text is the compiler's canonical
+# rendering, not the input: '$.a' is stored as $."a", 'lax $.a.b[1 to last]' as $."a"."b"[1 to last]
+# (lax omitted), '$ ? (@ > 1)' as $?(@ > 1). Row 2 has a NULL path, an empty array and a NULL composite;
+# row 3 a NULL array element and a NULL field. The cores build this via
+#   CREATE TYPE pathrow AS (label text, path jsonpath)
+#   CREATE TABLE t (id i32 PRIMARY KEY, p jsonpath, ps jsonpath[], r pathrow)
+#   INSERT (1, '$.a', '{"$.b","strict $.c[*]"}', ROW('x', '$ ? (@ > 1)'));
+#          (2, NULL, '{}', NULL); (3, 'lax $.a.b[1 to last]', '{"$.x",NULL}', ROW('y', NULL))
+JSONPATH_TABLE = {
+  types: [ctype("pathrow", [field("label", "text"), field("path", "jsonpath")])],
+  tables: [{ name: "t",
+             columns: [col("id", "i32", pk: true), col("p", "jsonpath"), col("ps", "jsonpath[]"),
+                       col("r", "pathrow")],
+             rows: [[1, '$."a"', ['$."b"', 'strict $."c"[*]'], ["x", "$?(@ > 1)"]],
+                    [2, nil, [], nil],
+                    [3, '$."a"."b"[1 to last]', ['$."x"', nil], ["y", nil]]] }]
+}.freeze
+
 # A table with a jsonb column (v19 — spec/design/json.md §2): pins the catalog jsonb-column entry
 # (type_code 19, a plain scalar — no extra descriptor) and the self-delimiting tagged-node value
 # body. The rows exercise every node tag: row 1 an OBJECT (canonical key order a,b) with a NUMBER and
@@ -3614,6 +3637,7 @@ FIXTURES = ([
   { file: "gist_followon_table.jed", page_size: 256, tables: [GIST_FOLLOWON_TABLE] },
   { file: "json_table.jed", page_size: 256, tables: [JSON_TABLE] },
   { file: "jsonb_table.jed", page_size: 256, tables: [JSONB_TABLE] },
+  { file: "jsonpath_table.jed", page_size: 256, types: JSONPATH_TABLE[:types], tables: JSONPATH_TABLE[:tables] },
   { file: "composite_type_table.jed", page_size: 256,
     types: COMPOSITE_TYPE_TABLE[:types], tables: COMPOSITE_TYPE_TABLE[:tables] },
   { file: "temporal_typmod_table.jed", page_size: 256,
@@ -3952,8 +3976,9 @@ def encode_value(type, v)
   end
 
   case type
-  when "text", "bpchar", "bytea", "json"
-    # json stores the verbatim text body, length-prefixed exactly like text (spec/design/json.md §4).
+  when "text", "bpchar", "bytea", "json", "jsonpath"
+    # json stores the verbatim text body, length-prefixed exactly like text (spec/design/json.md §4);
+    # jsonpath (v75) its canonical text exactly as json's (../design/jsonpath.md §1).
     bytes = v.b
     "\x00".b + u16(bytes.bytesize) + bytes
   when "jsonb"
@@ -5496,7 +5521,7 @@ end
 # --- out-of-line large values (large-values.md §12) -------------------------
 
 # A fixed-width `numeric(p,s)` column (v51) is not spillable: its value is a slot, not a codec body.
-def spillable?(col) = %w[text bpchar bytea json].include?(col[:type]) || (col[:type] == "decimal" && !fixed_decimal_width(col))
+def spillable?(col) = %w[text bpchar bytea json jsonpath].include?(col[:type]) || (col[:type] == "decimal" && !fixed_decimal_width(col))
 # RECORD_MAX(K) = (C − max(12, 12+16K))/2 (format.md "Why the record cap"): the value is KEPT from
 # v23 (bplus-reshape.md §4.2), re-derived leaf-only — the v52 worst-case two-record leaf overhead
 # (all-variable with a key directory, 7+7K) stays under the reserve, and savings only lower a payload.
@@ -5574,7 +5599,7 @@ end
 # its bytes, and its region may be a dictionary (kind 2); a key-derivable primary-key column in the
 # leading run of its key is elided; a fixed-key table tree stores its key length once; an offset
 # column's region may be base plus offsets (kind 1); an integer-array column's may be packed (kind 4).
-STRING_TYPES = %w[text bpchar bytea json].freeze
+STRING_TYPES = %w[text bpchar bytea json jsonpath].freeze
 KEY_DERIVABLE_TYPES = %w[i16 i32 i64 date time timestamp timestamptz boolean uuid].freeze
 FIXED_KEY_TYPES = (KEY_DERIVABLE_TYPES + %w[f32 f64 interval]).freeze
 OFFSET_TYPES = %w[i16 i32 i64 date time timestamp timestamptz].freeze
@@ -5968,7 +5993,7 @@ end
 # UTF-8 / raw bytes for text/bytea, the decimal body for decimal (large-values.md §12).
 def value_payload(type, v)
   case type
-  when "text", "bpchar", "bytea", "json" then v.b
+  when "text", "bpchar", "bytea", "json", "jsonpath" then v.b
   when "decimal" then encode_decimal(v) # the body (no presence tag)
   else raise "only spillable values are externalized"
   end
@@ -8144,7 +8169,7 @@ def value_from_payload(type, payload)
   case type
   when "text", "bpchar" then payload.dup.force_encoding("UTF-8")
   when "bytea" then payload.dup.force_encoding("ASCII-8BIT")
-  when "json" then payload.dup.force_encoding("UTF-8")
+  when "json", "jsonpath" then payload.dup.force_encoding("UTF-8")
   when "jsonb" then decode_jsonb_body(payload, 0).first
   when "decimal" then decode_decimal_body(payload, 0).first
   else raise "a non-spillable type was stored external"
@@ -8262,8 +8287,10 @@ def decode_value(type, buf, pos, fetch = nil)
   when ->(t) { bytes_n_width(t) }
     bb, pos = take(buf, pos, bytes_n_width(type)) # a host bytes(n): n raw bytes
     [bb.dup.force_encoding("ASCII-8BIT"), pos]
-  when "json"
-    len, pos = take(buf, pos, 2) # verbatim text, length-prefixed like text (spec/design/json.md §4)
+  when "json", "jsonpath"
+    # verbatim text, length-prefixed like text (spec/design/json.md §4); a jsonpath's canonical text
+    # in the same form (v75, ../design/jsonpath.md §1)
+    len, pos = take(buf, pos, 2)
     sb, pos = take(buf, pos, len.unpack1("n"))
     [sb.dup.force_encoding("UTF-8"), pos]
   when "jsonb"

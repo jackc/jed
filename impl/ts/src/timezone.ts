@@ -1,6 +1,7 @@
 import type { TimeZoneDep } from "./catalog.ts";
 import type { Environment } from "./environment.ts";
 import type { Meter } from "./cost.ts";
+import type { PropertyTable } from "./collation.ts";
 import { compareTextC } from "./value.ts";
 // Time zones: the JTZ bundle codec + an RFC 8536 TZif reader + zone resolution against an
 // Environment's loaded zones (spec/design/environment.md).
@@ -779,12 +780,16 @@ setTimestamptzInputHook((s: string): bigint => parseTimestamptz(s, { fixed: true
 export class InputZone {
   readonly zone: ZoneRef;
   consulted = false;
+  // prop is the handle Environment's casing table (undefined ⇒ ASCII) — the one text-input parse
+  // that needs it is a jsonpath's, whose like_regex `i` flag folds its pattern at compile.
+  readonly prop: PropertyTable | undefined;
   // meter is the statement's cost meter a store charges a host typmod_apply call to (host-types.md
   // §2.5); null where the store is not metered (a DDL default's plan-time check).
   meter: Meter | null = null;
 
-  constructor(zone: ZoneRef) {
+  constructor(zone: ZoneRef, prop?: PropertyTable) {
     this.zone = zone;
+    this.prop = prop;
   }
 
   // parseTimestamptz in this zone, recording a zone consult for an offset-less wall clock.

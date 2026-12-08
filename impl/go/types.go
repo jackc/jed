@@ -63,8 +63,8 @@ const (
 	scalarJsonb
 	// JsonPathType is a compiled SQL/JSON path (spec/design/jsonpath.md, slice P1a): a first-class
 	// scalar (reserved on-disk type code 20), built from a '…'::jsonpath literal. NOT comparable (PG
-	// ships no opclass — 42883), and literal-only this slice (a jsonpath COLUMN is 0A000, like a
-	// J0-stage json column). The stored value is the canonical normalized source text. (Named
+	// ships no opclass — 42883), and storable from format v75 (jsonpath.md §1): the value, held and
+	// stored, is the canonical normalized source text, compiled per evaluation. (Named
 	// JsonPathType, not JsonPath, because JsonPath is the compiled-path struct in jsonpath.go.)
 	scalarJsonPath
 	// Bpchar is the blank-padded character type `bpchar` — `char(n)` / `character(n)`

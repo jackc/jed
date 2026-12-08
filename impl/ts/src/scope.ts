@@ -124,6 +124,7 @@ import {
   storeHost,
   coerceRecordTextToValue,
   coerceStringToArray,
+  readHostJsonParam,
   storeValue,
 } from "./store.ts";
 import { coerceStringToRange } from "./kernels.ts";
@@ -2232,8 +2233,9 @@ export function bindParams(
   // as PostgreSQL's text-format parameter input does (timezones.md §9.3).
   // Each value is copied first (an API uuid entering as the preloaded type's value, host-types.md
   // §2.2), so what is stored shares nothing with the caller's.
+  // A json, jsonb or jsonpath value (at any depth) is read through its type's input (api.md §5).
   return types.map((ty, i) => {
-    const v = copyParamValue(supplied[i]!);
+    const v = readHostJsonParam(copyParamValue(supplied[i]!), iz);
     return ty.kind === "scalar" && ty.host === undefined
       ? storeValue(v, ty.scalar, null, null, null, false, labels[i]!, iz)
       : bindContainerParam(v, ty, labels[i]!, iz);

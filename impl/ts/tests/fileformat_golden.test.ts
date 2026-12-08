@@ -1553,6 +1553,20 @@ function jsonTableDB(): Engine {
   return db;
 }
 
+// jsonpathTableDB has jsonpath values (format v75, spec/design/jsonpath.md §1): a jsonpath column, a
+// jsonpath[] column and a composite field of jsonpath, each stored as the path's canonical text exactly
+// as a json value is. The inputs are not canonical ('$.a' is stored as $."a"), so this pins that the
+// stored text is the compiler's rendering. Pins jsonpath_table.jed.
+function jsonpathTableDB(): Engine {
+  const db = goldenDb();
+  run(db, "CREATE TYPE pathrow AS (label text, path jsonpath)");
+  run(db, "CREATE TABLE t (id i32 PRIMARY KEY, p jsonpath, ps jsonpath[], r pathrow)");
+  run(db, `INSERT INTO t VALUES (1, '$.a', '{"$.b","strict $.c[*]"}', ROW('x', '$ ? (@ > 1)'))`);
+  run(db, "INSERT INTO t VALUES (2, NULL, '{}', NULL)");
+  run(db, `INSERT INTO t VALUES (3, 'lax $.a.b[1 to last]', '{"$.x",NULL}', ROW('y', NULL))`);
+  return db;
+}
+
 // jsonbTableDB has a jsonb column (the canonical tagged-node tree, type_code 19 —
 // spec/design/json.md §2). The rows exercise every node tag: an object (NTAG_OBJECT, canonical key
 // order a,b) with a number (NTAG_NUMBER), a nested array (NTAG_ARRAY) of a boolean TRUE (NTAG_TRUE)
@@ -1659,6 +1673,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "composite_range_field_table.jed", build: compositeRangeFieldTableDB },
     { name: "json_table.jed", build: jsonTableDB },
     { name: "jsonb_table.jed", build: jsonbTableDB },
+    { name: "jsonpath_table.jed", build: jsonpathTableDB },
     { name: "tall_tree.jed", build: tallTreeDB },
     { name: "max_sep_table.jed", build: maxSepTableDB },
   ];
@@ -1762,6 +1777,7 @@ test("read goldens reproduces rows", () => {
     { name: "composite_range_field_table.jed", build: compositeRangeFieldTableDB, table: "t" },
     { name: "json_table.jed", build: jsonTableDB, table: "t" },
     { name: "jsonb_table.jed", build: jsonbTableDB, table: "t" },
+    { name: "jsonpath_table.jed", build: jsonpathTableDB, table: "t" },
     { name: "tall_tree.jed", build: tallTreeDB, table: "t" },
     { name: "max_sep_table.jed", build: maxSepTableDB, table: "m" },
     { name: "torn_meta_slot0.jed", build: pkTableDB, table: "t" },

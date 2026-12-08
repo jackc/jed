@@ -269,7 +269,9 @@ func checkSigValue(v Value, t hostSigType, mismatch func() error) (Value, error)
 	if v.kind == ValInt && !t.scalar.InRange(v.num) {
 		return Value{}, overflowErr(t.scalar)
 	}
-	return v, nil
+	// A json or jsonpath state or result is read through its type's input, as a host function's
+	// result is (extensibility.md §4.2).
+	return readHostJSONValue(v, nil)
 }
 
 // fold folds one row's arguments (v: the argument, or a Row of them for several) into the running

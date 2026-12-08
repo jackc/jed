@@ -177,8 +177,8 @@ claims either class.
 `jsonpath` of class `varbytes` (code `20`), with `json_in`/`json_out` ([json.md](json.md) §4, §6.2),
 `jsonb_in`/`jsonb_out` (json.md §2, §6.2) and `jsonpath_in`/`jsonpath_out`
 ([jsonpath.md](jsonpath.md) §2) as their input and output. `json` and `jsonpath` are not comparable
-(their `equality` and `order` are `none`), and `jsonpath` is still not storable: a table column of
-it is `0A000`. `json` is never `jsonb`, `text` or `bytea`. Their operators, functions, casts, the
+(their `equality` and `order` are `none`); a `jsonpath` column stores the path's canonical text
+(format v75, [jsonpath.md](jsonpath.md) §1). `json` is never `jsonb`, `text` or `bytea`. Their operators, functions, casts, the
 jsonpath compiler and evaluator, the GIN `jsonb_ops` terms and catalog rows are their own and do
 not change; their values keep their inline forms. No host type claims the class `jsonb`. With them
 every built-in scalar type is a preloaded type.

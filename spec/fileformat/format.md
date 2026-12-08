@@ -17,12 +17,25 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 74)
+## Version scope (`format_version` 75)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **75** — **storable `jsonpath`** ([../design/jsonpath.md](../design/jsonpath.md) §1;
+[../design/layout-classes.md](../design/layout-classes.md) §13.7 7j item 2). A table column may be of
+type `jsonpath` — declared directly, through a domain, by `CREATE TABLE AS`, a materialized view or
+`ADD COLUMN` — and a `jsonpath[]` column, a composite field and a domain base of `jsonpath` hold
+values, where through v74 a column was `0A000` and the others held only `NULL`. A `jsonpath` value
+is the path's **canonical text** (`jsonpath_out`'s output), stored by its class `varbytes` exactly as
+a `json` value is (`0x00` present ‖ `u16` byte length ‖ UTF-8; the leaf-only tag `0x05` inline; the
+large-value overflow + LZ4 path); a non-UTF-8 text is `XX001`. It is not keyable, so it is never a
+key column, a key image, a GIN term or a statistics distribution. No other byte changes: a file with
+no `jsonpath` value is byte-identical to v74 apart from the version byte and the meta CRC, and the
+new `jsonpath_table` golden pins a `jsonpath` column, a `jsonpath[]` column and a composite field of
+`jsonpath`. Readers accept only the exact current version.
 
 `format_version` **74** — **a per-file type directory**
 ([../design/layout-classes.md](../design/layout-classes.md) §13.8, §14 items 13–14;
@@ -1979,9 +1992,9 @@ named through the type directory, so the type codes are the codes of a type refe
 descriptor: `1` `i16`, `2` `i32`, `3` `i64`, `4` `text`, `5` `boolean`, `6` `decimal`, `7` `bytea`,
 `8` `uuid`, `9` `timestamp`, `10` `timestamptz`, `11` `interval`, `12` `f64`, `13` `f32`, `16`
 `date`, `18` `json`, `19` `jsonb`, `20` `jsonpath`, `23` `bpchar`, `24` `time`, `25` a
-host type's descriptor. At v74 each is `XX001` wherever a type reference is read. `jsonpath` is not storable as a column, but a composite field, array element or domain base of it
-(holding only `NULL`) and a host-function signature may name it, so its entry may appear in a
-directory ([../design/layout-classes.md](../design/layout-classes.md) §13.7 7j item 2).
+host type's descriptor. At v74 each is `XX001` wherever a type reference is read. Through v74
+`jsonpath` was not storable as a column, and a composite field, array element or domain base of it
+held only `NULL`; from v75 each holds values ([../design/jsonpath.md](../design/jsonpath.md) §1).
 
 **Each preloaded type below is of one class** ([../design/layout-classes.md](../design/layout-classes.md)):
 `i16` `int16`; `i32` and `date` `int32`; `i64`, `timestamp`, `timestamptz` and `time` `int64`;

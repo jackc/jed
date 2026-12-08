@@ -54,6 +54,7 @@ module SimGen
     "host_inet" => 0,    # host types (format v67): the inet extension's `inet` / `cidr` / `inet[]` columns in main, GiST-indexed (inet_ops), also added by ADD COLUMN
     "host_layouts" => 0, # host layout classes (format v69/v70): the layouts extension's `icase` (custom key, uniquely indexed) / `bounded(8)` / `step64(10)` / `bounded(4)[]` (typmods) columns in main, B-tree-indexed, also added by ADD COLUMN
     "host_class_rule" => 0, # a host type's class follows its typmod (format v73): the layouts extension's `tag(3)` (bytes(3)) / `scaled(4)` (int16) / `scaled(12)` / `tag(2)[]` columns in main, B-tree-indexed, also added by ADD COLUMN
+    "jsonpath" => 0,     # storable jsonpath (format v75): `jsonpath` / `jsonpath[]` columns holding canonical path text (some past a page, spilled), also added by ADD COLUMN, read back through the digest
     "bool" => 0,         # one bit per bool value (format v72): `boolean` / `flag` (main only) columns, also added by ADD COLUMN and indexed; the permille chance a new table is bool-heavy (every column a bool)
     "gin" => 0,          # GIN (format v64): `i32[]` columns holding `{}`, NULL and element arrays, GIN-indexed
     "generated" => 0,    # generated columns (format v55/v62): stored and virtual columns over id, created and added, never written
@@ -317,6 +318,12 @@ module SimGen
     # element as bytes(2) — so a per-use class rides the descriptor, the leaves and the keys. Main
     # only, as inet.
     HOST_CLASS_RULE_TYPES = %w[tag(3) scaled(4) scaled(12) tag(2)[]].freeze
+
+    # The `jsonpath` knob's column types (jsonpath.md §1, format v75): a path stored as its canonical text
+    # exactly as a json value is (inline, or past the record cap through overflow and LZ4), and an array
+    # of paths. Never keyed (a jsonpath has no equality), so never indexed. Any database may hold them:
+    # the type is preloaded.
+    JSONPATH_TYPES = %w[jsonpath jsonpath[]].freeze
 
     # The `bool` knob's column types (format.md "Leaf node" kind 7, layout-classes.md §13.7 7e): a
     # boolean, and the layouts extension's flag (a bool-class host type, main only, as inet), stored
@@ -1051,6 +1058,7 @@ module SimGen
       types += %w[i32[]] if @p["gin"].positive?
       types += HOST_LAYOUTS_TYPES if @p["host_layouts"].positive? && db == "main"
       types += HOST_CLASS_RULE_TYPES if @p["host_class_rule"].positive? && db == "main"
+      types += JSONPATH_TYPES if @p["jsonpath"].positive?
       types += bool_types(db)
       # A bool-heavy table (the `bool` knob): every column a bool, so a leaf holds many rows of bits.
       types = bool_types(db) if !bool_types(db).empty? && @rng.chance(@p["bool"])
@@ -1177,6 +1185,7 @@ module SimGen
                        (@p["gin"].positive? ? %w[i32[]] : []) +
                        (@p["host_layouts"].positive? && db_of(t.name) == "main" ? HOST_LAYOUTS_TYPES : []) +
                        (@p["host_class_rule"].positive? && db_of(t.name) == "main" ? HOST_CLASS_RULE_TYPES : []) +
+                       (@p["jsonpath"].positive? ? JSONPATH_TYPES : []) +
                        bool_types(db_of(t.name)))
       name = "c#{t.cols.length}x#{@next['col'] += 1}"
       if @p["generated"].positive? && @rng.chance(400)
@@ -1433,6 +1442,8 @@ module SimGen
       when "scaled(4)" then "('#' || ((#{x}) * #{@rng.range(1, 997)} % 19999 - 9999))::scaled"
       when "scaled(12)" then "('#' || ((#{x})::i64 * #{@rng.range(1, 99_999)} - 4000000000))::scaled"
       when "tag(2)[]" then "ARRAY[md5((#{x})::text), NULL, 'a']::tag(2)[]"
+      when "jsonpath" then jsonpath_expr(x)
+      when "jsonpath[]" then "ARRAY[#{jsonpath_expr(x)}, NULL, 'strict $ . b [*]'::jsonpath]"
       # A bool (the `bool` knob): NULL every few rows, otherwise a run-length or a scattered pattern.
       # A flag takes the boolean by its assignment cast.
       when "boolean", "flag" then bool_expr(x)
@@ -1442,6 +1453,20 @@ module SimGen
         m = @rng.range(1, 9)
         "CASE (#{x}) % 6 WHEN 0 THEN '{}'::i32[] WHEN 1 THEN NULL WHEN 2 THEN ARRAY[NULL::i32] " \
           "ELSE ARRAY[(#{x}) % #{m}, (#{x} * 3) % 11, (#{x}) % #{m}]::i32[] END"
+      end
+    end
+
+    # A jsonpath (the `jsonpath` knob, jsonpath.md §1): built at run time through the text → jsonpath
+    # cast, so the stored value is the compiler's canonical text, not the input (`$ . k3` is stored as
+    # `$."k3"`); NULL every few rows, a filter or a predicate now and then, and a path past the record
+    # cap (a long string literal, compressible) that takes the overflow path.
+    def jsonpath_expr(x)
+      case @rng.range(0, 5)
+      when 0 then "CASE WHEN (#{x}) % 7 = 0 THEN NULL ELSE ('$ . k' || ((#{x}) % 97)::text)::jsonpath END"
+      when 1 then "('lax $.a[*] ? (@ > ' || (#{x})::text || ')')::jsonpath"
+      when 2 then "('$.n == ' || ((#{x}) % 13)::text)::jsonpath"
+      when 3 then "('$.s ? (@ == \"' || repeat(md5((#{x})::text), #{@rng.range(8, 40)}) || '\")')::jsonpath"
+      else "('strict $.k' || (#{x})::text || '[last]')::jsonpath"
       end
     end
 
@@ -1510,6 +1535,10 @@ module SimGen
       when "scaled(4)" then "('#' || (id * #{@rng.range(1, 997)} % 19999 - 9999))::scaled"
       when "scaled(12)" then "('#' || (id::i64 * #{@rng.range(1, 99_999)} - 4000000000))::scaled"
       when "tag(2)[]" then "ARRAY[substr(md5(id::text), 1, 1 + id % 4)]::tag(2)[]"
+      # A path extended through its text (NULL stays NULL), or rewritten; an array appended to or replaced.
+      when "jsonpath" then @rng.chance(500) ? "(#{name}::text || '.z')::jsonpath" : jsonpath_expr("id")
+      when "jsonpath[]"
+        @rng.chance(500) ? "#{name} || ('$.u' || (id % 5)::text)::jsonpath" : "ARRAY[#{jsonpath_expr('id')}]"
       # Flip the bits (NULL stays NULL), turn NULLs true and trues false, clear, or rewrite them.
       when "boolean", "flag"
         cur = type == "flag" ? "#{name}::boolean" : name

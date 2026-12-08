@@ -315,6 +315,15 @@ test('the types page autoruns the jsonb_set_lax demo', async ({ page }) => {
   await expect(rows).toContainText('{"b": 2}');
 });
 
+test('the types page autoruns the jsonpath column demo', async ({ page }) => {
+  await page.goto('./docs/sql/types/');
+  // A stored path reads back as its canonical text and evaluates from the column.
+  const rows = livePanel(page, 'jsonpathColumnDemo').getByTestId('result-rows');
+  await expect(rows).toContainText('$."a"');
+  await expect(rows).toContainText('[1]');
+  await expect(rows).toContainText('["xy", "xz"]');
+});
+
 test('the types page autoruns the verbatim json accessor demo', async ({ page }) => {
   await page.goto('./docs/sql/types/');
   // json -> keeps the last duplicate's exact text; jsonb -> is canonical; #>> renders 1.50 verbatim.

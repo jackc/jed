@@ -75,8 +75,8 @@ A column is created for each output column of the query, in order, with:
 - **its type** — the query output's resolved type. An untyped `NULL` (and a string literal, already
   `text` in a select list) is `text`, PostgreSQL's `unknown` → `text`. An anonymous `ROW(…)` has no
   storable type: **`42P16`** *column "r" has pseudo-type record* (`record[]` for an array of one).
-  A type no declared column may have in jed is the same `0A000` as for `CREATE TABLE`: a `jsonpath`
-  column, and an array whose element is an array or a range.
+  A type no declared column may have in jed is the same `0A000` as for `CREATE TABLE`: an array
+  whose element is an array or a range.
 - **its typmod** — the `numeric(p,s)` precision and scale, the `varchar(n)` or `char(n)` length
   ([bpchar.md](bpchar.md) §3), or the
   `timestamp(p)` precision / interval qualifier and precision (timestamp.md §8, interval.md §6.1)

@@ -131,6 +131,13 @@ All notable changes to jed are documented here. The format follows
   and `enum_range` ([enum.md](spec/design/enum.md)).
 - **Domains:** `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAIN`, with `NOT NULL` and `CHECK`
   enforced wherever a value is assigned or cast to the domain ([domain.md](spec/design/domain.md)).
+- **Storable `jsonpath`** ([jsonpath.md §1](spec/design/jsonpath.md)), as in PostgreSQL: a
+  `jsonpath` column, a `jsonpath[]` column, a composite field and a domain over `jsonpath` hold
+  paths, each stored as its canonical text (`'$.a'` reads back `$."a"`; format 75). A stored path
+  works wherever a path does and is compiled each time it is evaluated; like `json` it is neither a
+  key nor comparable. A `jsonpath` bind parameter now accepts text as well as a path value, and a
+  host function's `json` or `jsonpath` result is read through the type's input (`22P02` / `42601`)
+  instead of being trusted.
 - **Array element typmods:** `numeric(p,s)[]`, `varchar(n)[]`, `timestamp(p)[]`,
   `timestamptz(p)[]` and `interval(p)[]` apply the modifier to every element
   ([array.md §13](spec/design/array.md)).

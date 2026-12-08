@@ -48,6 +48,7 @@ import {
   isInterval,
   isJson,
   isJsonb,
+  isJsonPath,
   isText,
   isBpchar,
   isTimestamp,
@@ -75,6 +76,7 @@ import { DATE_NEG_INFINITY, DATE_POS_INFINITY, dateClockSpecial, parseDate } fro
 import { adjustIntervalForTypmod, parseIntervalTypmod, tsShift } from "./interval.ts";
 import { adjustTimeForTypmod, parseTime, timeAddMicros, timeOfDay, timeSubMicros } from "./time.ts";
 import { jsonbIn, jsonbOut, validateJson } from "./json.ts";
+import { compile as compileJsonPath, render as renderJsonPath } from "./jsonpath.ts";
 import type { BinaryOp, InsertValue, Literal } from "./ast.ts";
 import { checkHostUse, type ColField, type ColType } from "./catalog.ts";
 import type { EnumType } from "./enum_type.ts";
@@ -196,6 +198,9 @@ export function storeValue(
       }
       // ... or to a jsonb column (§2): parse + canonicalize; malformed → 22P02.
       if (isJsonb(colTy)) return jsonbValue(jsonbIn(v.text));
+      // ... or to a jsonpath column through jsonpath_in: compiled, kept as its canonical text;
+      // malformed → 42601 (jsonpath.md §1). A host's text value takes the same path.
+      if (isJsonPath(colTy)) return jsonpathIn(v.text, iz);
       throw typeError(
         "cannot store a text value in " + canonicalName(colTy) + " column " + colName,
       );
@@ -238,7 +243,10 @@ export function storeValue(
         "cannot store a jsonb value in " + canonicalName(colTy) + " column " + colName,
       );
     case "jsonpath":
-      // A jsonpath value never stores into a column (a jsonpath column is 0A000 — literal-only).
+      // A jsonpath value is canonical text from the compiler (jsonpath.md §1): it stores into a
+      // jsonpath column as is. A host's value is read through jsonpath_in before it reaches here
+      // (readHostJsonValue).
+      if (isJsonPath(colTy)) return v;
       throw typeError(
         "cannot store a jsonpath value in " + canonicalName(colTy) + " column " + colName,
       );
@@ -488,6 +496,8 @@ function storedValueNoun(v: Value): string {
       return "a json";
     case "jsonb":
       return "a jsonb";
+    case "jsonpath":
+      return "a jsonpath";
     case "enum":
       return "an enum";
     case "host":
@@ -1192,4 +1202,78 @@ export function dateClockValue(
     throw engineError("datetime_field_overflow", "date out of range");
   }
   return dateValue(days);
+}
+
+// jsonpathIn is jsonpath_in (jsonpath.md §1, §2): text compiled to a path and kept as the path's
+// canonical text; a malformed path is 42601. It is the input of every jsonpath value that does not
+// come from a compiled literal or cast — a string assigned to a jsonpath column or parameter, and a
+// host's value. iz supplies the session's casing table (null: the ASCII table, as the type-level
+// input).
+export function jsonpathIn(text: string, iz: InputZone | null): Value {
+  return jsonPathValue(renderJsonPath(compileJsonPath(text, iz?.prop)));
+}
+
+// readHostJsonValue reads a json or jsonpath value from the host — a bind parameter or a host
+// function's result — through its type's input (api.md §5, extensibility.md §4.2): json_in checks a
+// json value's text (22P02 with its texts) and keeps it verbatim; jsonpath_in compiles a jsonpath
+// value and replaces it by its canonical text (42601 for a malformed path, jsonpath.md §1). Any other
+// value is returned as is.
+export function readHostJsonValue(v: Value, iz: InputZone | null): Value {
+  if (v.kind === "json") {
+    validateJson(v.text);
+    return v;
+  }
+  if (v.kind === "jsonpath") {
+    const r = jsonpathIn(v.text, iz);
+    return r.kind === "jsonpath" && r.text === v.text ? v : r;
+  }
+  return v;
+}
+
+// readHostJsonParam reads every json, jsonb and jsonpath value in a supplied parameter (at any depth
+// of an array or composite) through its type's input, as a string literal assigned to the type is
+// (api.md §5): a json value's text is checked by json_in (22P02), a jsonb value is rebuilt by jsonb_in
+// from its text, and a jsonpath value is compiled by jsonpath_in and replaced by its canonical text
+// (42601). So no malformed json, non-canonical jsonb or non-canonical jsonpath from the host is ever
+// evaluated or stored. Any other value is returned as is, with no copy.
+export function readHostJsonParam(v: Value, iz: InputZone | null): Value {
+  return readHostJsonIn(v, iz).value;
+}
+
+// readHostJsonIn is readHostJsonParam, reporting whether the value changed (a container is rebuilt
+// only then).
+function readHostJsonIn(v: Value, iz: InputZone | null): { value: Value; changed: boolean } {
+  switch (v.kind) {
+    case "json":
+    case "jsonpath": {
+      const r = readHostJsonValue(v, iz);
+      return { value: r, changed: r !== v };
+    }
+    case "jsonb":
+      return { value: jsonbValue(jsonbIn(jsonbOut(v.node))), changed: true };
+    case "array": {
+      const out = readHostJsonList(v.elements, iz);
+      if (out === null) return { value: v, changed: false };
+      return { value: { ...v, elements: out }, changed: true };
+    }
+    case "composite": {
+      const out = readHostJsonList(v.fields, iz);
+      if (out === null) return { value: v, changed: false };
+      return { value: { ...v, fields: out }, changed: true };
+    }
+  }
+  // A range's bounds are never json values: no range type over one exists.
+  return { value: v, changed: false };
+}
+
+// readHostJsonList is readHostJsonIn over a container's values: a new array when any changed, else
+// null.
+function readHostJsonList(vals: readonly Value[], iz: InputZone | null): Value[] | null {
+  let out: Value[] | null = null;
+  for (let i = 0; i < vals.length; i++) {
+    const r = readHostJsonIn(vals[i]!, iz);
+    if (r.changed && out === null) out = vals.slice(0, i);
+    if (out !== null) out.push(r.value);
+  }
+  return out;
 }

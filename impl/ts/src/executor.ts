@@ -507,7 +507,6 @@ import {
   BYTEA_HOST,
   BYTEA_RT,
   byteaHostValue,
-  columnStorable,
   isByteaValue,
   encodeHostKey,
   hostCarrier,
@@ -2732,7 +2731,7 @@ export class Engine {
   // offset-less timestamptz string — literal, assignment, bound parameter, container text — reads
   // it.
   inputZone(): InputZone {
-    return new InputZone(this.session.timeZone);
+    return new InputZone(this.session.timeZone, this.session.environment.property());
   }
 
   // meteredInputZone is inputZone for a store under meter m: a host typmod_apply call it makes
@@ -8279,12 +8278,6 @@ export class Engine {
         decimal = null;
       } else if (scalarTypeFromName(def.typeName) !== undefined) {
         const [s, d, vl, tm] = resolveTypeAndTypmod(def.typeName, def.typeMod);
-        // jsonpath is literal-only this slice (P1a) — a jsonpath COLUMN is 0A000, like a J0-stage
-        // json column (a storable jsonpath is a follow-on): the staged limitation its preloaded entry
-        // records (layout-classes.md §13.7 7j item 2).
-        if (!columnStorable(s)) {
-          throw engineError("feature_not_supported", "a jsonpath column is not supported yet");
-        }
         colType = scalarT(s);
         decimal = d;
         varcharLen = vl;
@@ -12453,9 +12446,6 @@ export class Engine {
       type = rangeT(scalarT(elementScalar(rangeByName(def.typeName)!)));
     } else if (scalarTypeFromName(def.typeName) !== undefined) {
       const [scalar, d, vl, tm] = resolveTypeAndTypmod(def.typeName, def.typeMod);
-      // jsonpath's staged limitation (layout-classes.md §13.7 7j item 2).
-      if (!columnStorable(scalar))
-        throw engineError("feature_not_supported", "a jsonpath column is not supported yet");
       type = scalarT(scalar);
       decimal = d;
       varcharLen = vl;
@@ -45409,7 +45399,7 @@ export type ResolvedType =
   // The jsonb family (canonical binary — spec/design/json.md §2). Comparable with itself by PG's
   // total btree order (§5).
   | { kind: "jsonb" }
-  // The jsonpath type (spec/design/jsonpath.md, P1a). NOT comparable (42883); literal-only.
+  // The jsonpath type (spec/design/jsonpath.md, P1a). NOT comparable (42883).
   | { kind: "jsonpath" }
   // A composite (row) type (spec/design/composite.md §5). `name` is non-null for a named catalog
   // type — rendered in the `# types:` output and the basis for cross-comparability — or null for an

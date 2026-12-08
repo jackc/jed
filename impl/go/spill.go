@@ -634,7 +634,7 @@ func spillWriteValue(w *bufio.Writer, v Value) {
 		_ = w.WriteByte(20)
 		spillWriteBytes(w, []byte(jsonbOut(v.jsonb())))
 	case ValJSONPath:
-		// Derived/CTE rows may carry a non-storable jsonpath through a blocking operator.
+		// jsonpath — tag 22: its canonical text (jsonpath.md §1), as a json value spills.
 		_ = w.WriteByte(22)
 		spillWriteBytes(w, []byte(v.str()))
 	case ValEnum:

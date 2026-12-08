@@ -428,10 +428,6 @@ export class HostTypeEntry {
   // stay inline ({kind: "jsonb"}), and no host type claims the class, so they have no API type.
   readonly jsonbInput: ((text: string) => JsonNode) | null;
   readonly jsonbOutput: ((v: JsonNode) => string) | null;
-  // notStorable is a staged limitation of the preloaded jsonpath alone (layout-classes.md §13.7 7j
-  // item 2): a table column of the type is 0A000 until the storable jsonpath column lands. It is not
-  // a property a host can register (every host type is storable); false for every other type.
-  readonly notStorable: boolean;
   // The preloaded decimal's and interval's input and output (layout-classes.md §13.7 7h; null
   // otherwise): their values stay inline ({kind: "decimal"}, {kind: "interval"}), and no host type
   // claims either class, so they have no API type.
@@ -513,7 +509,6 @@ export class HostTypeEntry {
     intervalIO: PreloadedIntervalIO | null = null,
     widthOfTypmod: WidthOfTypmod | null = null,
     jsonbIO: PreloadedJsonbIO | null = null,
-    notStorable = false,
   ) {
     this.name = name;
     this.componentId = componentId;
@@ -540,7 +535,6 @@ export class HostTypeEntry {
     this.widthOfTypmod = widthOfTypmod;
     this.jsonbInput = jsonbIO?.input ?? null;
     this.jsonbOutput = jsonbIO?.output ?? null;
-    this.notStorable = notStorable;
     this.cls = HOST_CLASS_OF_CODE.get(layout.classCode) ?? "varbytes";
     this.isInt = this.cls === "int16" || this.cls === "int32" || this.cls === "int64";
     this.isBool = this.cls === "bool";
@@ -675,7 +669,6 @@ export class HostTypeEntry {
       this.jsonbInput === null || this.jsonbOutput === null
         ? null
         : { input: this.jsonbInput, output: this.jsonbOutput },
-      this.notStorable,
     );
   }
 
@@ -1234,7 +1227,8 @@ type PreloadedJsonbIO = { input: (text: string) => JsonNode; output: (v: JsonNod
 // 22P05 and 54001 texts) and jsonb_out (the canonical rendering, json.md §2, §6.2); jsonpath's input
 // is jsonpath_in (the compiler with its 42601, 22P02 and 0A000 texts; no casing table, as the
 // type-level input reads no environment, jsonpath.md §2, §8) and its output the canonical text
-// (§2.3). jsonpath's entry records its staged limitation (notStorable, 7j item 2).
+// (§2.3). Every one is storable: a jsonpath value is stored as its canonical text, as json's
+// (jsonpath.md §1, format v75).
 function preloadedJsonType(s: "json" | "jsonb" | "jsonpath"): HostTypeEntry {
   const row = SCALAR_LAYOUTS.find((r) => r.id === s)!;
   const kind =
@@ -1285,7 +1279,6 @@ function preloadedJsonType(s: "json" | "jsonb" | "jsonpath"): HostTypeEntry {
     null,
     null,
     jsonbIO,
-    s === "jsonpath",
   );
 }
 
@@ -1299,14 +1292,6 @@ function preloadedJsonType(s: "json" | "jsonb" | "jsonpath"): HostTypeEntry {
 export const JSON_HOST: HostTypeEntry = preloadedJsonType("json");
 export const JSONB_HOST: HostTypeEntry = preloadedJsonType("jsonb");
 export const JSONPATH_HOST: HostTypeEntry = preloadedJsonType("jsonpath");
-
-// columnStorable reports a scalar a table column may be declared of: every built-in scalar but one
-// whose preloaded entry records the staged not-storable limitation (jsonpath, layout-classes.md
-// §13.7 7j item 2). Read by the DDL that declares a column, never per value.
-export function columnStorable(s: ScalarType): boolean {
-  const e = preloadedOfScalar(s);
-  return e === null || !e.notStorable;
-}
 
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (UUID_HOST for
 // "uuid", BYTEA_HOST for "bytea", and every other built-in scalar's inline entry for its own), or

@@ -372,7 +372,7 @@ sits so the options stay open (CLAUDE.md §9).
   asking for it — the same value codec per column (the pool is keyed by page alone, so a pointer
   into another table's cached leaf is otherwise read with the wrong regions or types); a decimal
   digit group is ≤ 9999, a stored range's finite bounds are ordered, an array's upper bounds fit
-  `i32`, no stored body is a jsonpath, a stored key column is never NULL, and a key value matches
+  `i32`, a stored `json` or `jsonpath` text is UTF-8, a stored key column is never NULL, and a key value matches
   its column type; and the catalog facts the executor relies on are checked once at open — table
   names and index names are unique, a decimal typmod is one DDL accepts, a no-PK table's last
   rowid key is an in-range 8-byte key, a composite type has a field and every composite reference

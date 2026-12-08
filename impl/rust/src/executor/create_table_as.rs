@@ -243,21 +243,19 @@ pub(crate) fn reject_pseudo_type(name: &str, rt: &ResolvedType) -> Result<()> {
 
 /// The table-column type of a query output column of resolved type `rt` (create-table-as.md §2): an
 /// untyped NULL is `text`, as in PostgreSQL. An anonymous `ROW(…)` (or an array of one) has no
-/// storable type — PostgreSQL's pseudo-type `record`, 42P16. The types a declared column cannot have
-/// in jed either are the same 0A000: a `jsonpath` column, and an array whose element is itself an
-/// array or a range.
+/// storable type — PostgreSQL's pseudo-type `record`, 42P16. The type a declared column cannot have
+/// in jed either is the same 0A000: an array whose element is itself an array or a range.
 fn ctas_column_type(name: &str, rt: &ResolvedType) -> Result<Type> {
     reject_pseudo_type(name, rt)?;
     let ty = type_from_resolved(rt)?;
     let supported = match &ty {
-        // A scalar whose preloaded entry records it not storable: jsonpath (layout-classes.md
-        // §13.7 7j item 2).
-        Type::Scalar(s) => s.column_storable(),
         Type::Array(e) => matches!(
             **e,
             Type::Scalar(_) | Type::Composite(_) | Type::Enum(_) | Type::Host(_)
         ),
-        Type::Range(_) | Type::Composite(_) | Type::Enum(_) | Type::Host(_) => true,
+        Type::Scalar(_) | Type::Range(_) | Type::Composite(_) | Type::Enum(_) | Type::Host(_) => {
+            true
+        }
         // Unreachable: the pseudo-type check above rejects a record (and a record[]) first.
         Type::Record(_) => false,
     };

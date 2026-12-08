@@ -1142,7 +1142,9 @@ with the two document types.
    (`42804` for an array column, `42846` for a composite field), so no `jsonpath` value reaches the
    value codec. This is a staged limitation the entry records for the one type that has it, not a
    property a host can register: every host type is storable, and the limitation goes when the
-   storable `jsonpath` column lands ([TODO.md](../../TODO.md)).
+   storable `jsonpath` column lands ([TODO.md](../../TODO.md)). **It went at format v75**
+   ([jsonpath.md](jsonpath.md) §1): a `jsonpath` column, array, composite field and domain base hold
+   values, stored as the path's canonical text, so no preloaded type is unstorable.
 3. **Non-comparability is the entry's rule.** `json` and `jsonpath` answer every comparison, key and
    grouping question through the `none` rule of step 4 (§13.3 item 4), as a non-comparable host
    type does, with their own names and today's codes. A gate that still excludes the json types by

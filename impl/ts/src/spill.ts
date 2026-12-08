@@ -553,7 +553,7 @@ function writeValue(w: ByteWriter, v: Value): void {
       w.bytesField(new TextEncoder().encode(jsonbOut(v.node)));
       break;
     case "jsonpath":
-      // A derived/CTE input can carry this non-storable value through a blocking operator.
+      // jsonpath — tag 22: its canonical text (jsonpath.md §1), as a json value spills.
       w.u8(22);
       w.bytesField(new TextEncoder().encode(v.text));
       break;

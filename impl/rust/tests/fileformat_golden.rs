@@ -625,6 +625,38 @@ fn json_table_db() -> Session {
     db
 }
 
+/// A table with jsonpath values (format v75, spec/design/jsonpath.md §1): a jsonpath column, a
+/// jsonpath[] column and a composite field of jsonpath, each stored as the path's canonical text
+/// exactly as a json value is. The inputs are not canonical (`$.a` is stored as `$."a"`), so this
+/// pins that the stored text is the compiler's rendering. Pins jsonpath_table.jed.
+fn jsonpath_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(
+        &mut db,
+        "CREATE TYPE pathrow AS (label text, path jsonpath)",
+    );
+    run(
+        &mut db,
+        "CREATE TABLE t (id i32 PRIMARY KEY, p jsonpath, ps jsonpath[], r pathrow)",
+    );
+    run(
+        &mut db,
+        r#"INSERT INTO t VALUES (1, '$.a', '{"$.b","strict $.c[*]"}', ROW('x', '$ ? (@ > 1)'))"#,
+    );
+    run(&mut db, "INSERT INTO t VALUES (2, NULL, '{}', NULL)");
+    run(
+        &mut db,
+        r#"INSERT INTO t VALUES (3, 'lax $.a.b[1 to last]', '{"$.x",NULL}', ROW('y', NULL))"#,
+    );
+    db
+}
+
 /// A table with a `jsonb` column (the canonical tagged-node tree, type_code 19 —
 /// spec/design/json.md §2). The rows exercise every node tag: an object (NTAG_OBJECT) with a
 /// number (NTAG_NUMBER), a nested array (NTAG_ARRAY) of a boolean (NTAG_TRUE) and JSON null
@@ -2830,6 +2862,7 @@ fn write_matches_goldens() {
         ("collation_array_table.jed", collation_array_table_db),
         ("json_table.jed", json_table_db),
         ("jsonb_table.jed", jsonb_table_db),
+        ("jsonpath_table.jed", jsonpath_table_db),
         ("tall_tree.jed", tall_tree_db),
         ("max_sep_table.jed", max_sep_table_db),
     ];
@@ -2954,6 +2987,7 @@ fn read_goldens_reproduces_rows() {
         ("collation_array_table.jed", collation_array_table_db, "t"),
         ("json_table.jed", json_table_db, "t"),
         ("jsonb_table.jed", jsonb_table_db, "t"),
+        ("jsonpath_table.jed", jsonpath_table_db, "t"),
         ("serial_table.jed", serial_table_db, "t"),
         ("identity_table.jed", identity_table_db, "t"),
         ("view_table.jed", view_table_db, "t"),

@@ -63,8 +63,8 @@ pub enum ScalarType {
     Jsonb,
     /// A compiled SQL/JSON path (spec/design/jsonpath.md, slice P1a): a first-class scalar
     /// (reserved type code 20), built from a `'…'::jsonpath` literal. NOT comparable (PG ships no
-    /// opclass — `42883`), and literal-only this slice (a `jsonpath` COLUMN is `0A000`, like a
-    /// J0-stage json column). The stored value is the canonical normalized source text.
+    /// opclass — `42883`), and storable from format v75 (jsonpath.md §1): the value, held and stored,
+    /// is the canonical normalized source text, compiled per evaluation.
     JsonPath,
     /// The blank-padded character type `bpchar` — `char(n)` / `character(n)` (spec/design/bpchar.md).
     /// A text-shaped value (the same codec, leaf layout and length typmod slot as `Text`, on-disk
@@ -249,6 +249,11 @@ impl ScalarType {
     /// Whether this is the canonicalized-binary `jsonb` type.
     pub fn is_jsonb(self) -> bool {
         matches!(self, ScalarType::Jsonb)
+    }
+
+    /// Whether this is the compiled SQL/JSON path type `jsonpath`.
+    pub fn is_jsonpath(self) -> bool {
+        matches!(self, ScalarType::JsonPath)
     }
 
     /// Whether this scalar has an order-preserving **key** encoding (spec/design/encoding.md §2): a

@@ -63,7 +63,7 @@ pub(crate) enum ResolvedType {
     /// The `jsonb` family (canonical binary — spec/design/json.md §2). Comparable with itself by
     /// PG's total btree order (§5).
     Jsonb,
-    /// The `jsonpath` type (spec/design/jsonpath.md, P1a). NOT comparable (42883); literal-only.
+    /// The `jsonpath` type (spec/design/jsonpath.md, P1a). NOT comparable (42883); storable (v75).
     JsonPath,
     /// A user-defined enum type (spec/design/enum.md), carrying its label table as of the
     /// statement's catalog. Comparable only with the same enum type (42883 otherwise, §6).
@@ -212,8 +212,8 @@ impl ResolvedType {
             ResolvedType::Text | ResolvedType::Bpchar => col_ty.is_text_like(),
             ResolvedType::Json => col_ty.is_json(),
             ResolvedType::Jsonb => col_ty.is_jsonb() || col_ty.is_json(),
-            // jsonpath columns remain unsupported (literal-only), so it is not storage-assignable.
-            ResolvedType::JsonPath => false,
+            // A jsonpath assigns only to a jsonpath column (jsonpath.md §1, format v75).
+            ResolvedType::JsonPath => col_ty.is_jsonpath(),
             ResolvedType::Timestamp => col_ty.is_timestamp(),
             ResolvedType::Timestamptz => col_ty.is_timestamptz(),
             ResolvedType::Interval => col_ty.is_interval(),

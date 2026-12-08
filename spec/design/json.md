@@ -234,7 +234,7 @@ The reverse `json → jsonb` direction remains **explicit-only** (`value::jsonb`
 silently discard whitespace, key order, or duplicate keys on assignment. PostgreSQL admits that
 direction as an assignment cast; rejecting it with `42804` is jed's deliberate strict-matrix
 divergence. A bare string literal still adapts through `json_in` / `jsonb_in`, as described in §6.1.
-Composite-column UPDATE, `jsonpath` columns, and the separately documented container-parameter /
+Composite-column UPDATE and the separately documented container-parameter /
 upsert limitations are unaffected by this scalar rule.
 
 ### 4.2 `\u` escapes: lexed vs. decoded
@@ -469,8 +469,8 @@ compiled, rendered, and evaluated. The compiler counts nesting the way the SQL p
 ([cost.md §7](cost.md)): **+1** for each filter `?(`, each parenthesized group, each `!`, each
 `&&` / `||` or binary arithmetic step, each unary operator, and each subscript list. It checks the
 count against the same `MAX_JSON_DEPTH = 256` and raises `54001`, for the path's canonical text as
-well as its source ([jsonpath.md](jsonpath.md) §8). A `jsonpath` is literal-only (no storable column,
-§7), so the compiler is its only producer. Evaluating a path walks its steps **iteratively**, not
+well as its source ([jsonpath.md](jsonpath.md) §8). Every `jsonpath` value is canonical text from
+the compiler, a stored one included (jsonpath.md §1), so the compiler is its only producer. Evaluating a path walks its steps **iteratively**, not
 recursively by document depth, so a deep document needs no extra guard there.
 
 **Why `256`, and why a fixed number.** PostgreSQL bounds JSON nesting only through
@@ -525,7 +525,7 @@ The three rows the J-/P-series slices add to [../types/scalars.toml](../types/sc
 |---|---|---|---|---|---|---|
 | `json` | `json` | true | **false** | false | **18** | verbatim text body; not in `compare.toml` |
 | `jsonb` | `jsonb` | true | **true** (self only) | deferred `0A000` | **19** | tagged-node body §2; recursive `eq3`/`lt3`/`gt3` |
-| `jsonpath` | `jsonpath` | false (a column is `0A000`, [layout-classes.md](layout-classes.md) §13.7 7j item 2) | false | false | **20** (a field, element or domain base only) | compiled-program type — [jsonpath.md](jsonpath.md) |
+| `jsonpath` | `jsonpath` | true (from v75, [jsonpath.md](jsonpath.md) §1) | false | false | **20** | canonical path text body; compiled per evaluation — [jsonpath.md](jsonpath.md) |
 
 From `format_version` 74 the type codes are retired: a stored type names its type directory entry
 (`json`, `jsonb`) by a type reference ([format.md *Type reference*](../fileformat/format.md)).

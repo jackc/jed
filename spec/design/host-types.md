@@ -203,9 +203,9 @@ node tree with its `22P02`, `22P05` and `54001` texts, and its canonical renderi
 §6.2–§6.4) and `jsonpath_in`/`jsonpath_out` (the compiler with its `42601`, `22P02` and `0A000`
 texts, and the canonical path text, [jsonpath.md](jsonpath.md) §2, §2.3, §8; 7j of
 layout-classes.md §13.7). `json` and `jsonpath` are not
-comparable (§2.3: their `equality` and `order` are `none`), and `jsonpath` is not yet storable: a
-table column of it is `0A000` (7j item 2), a staged limitation of that one type, not a property a
-host can register. With 7j every built-in scalar type is a preloaded type, so a host function may
+comparable (§2.3: their `equality` and `order` are `none`). Every preloaded type is storable, as
+every host type is: the staged limitation 7j item 2 recorded for `jsonpath` went at format v75
+([jsonpath.md](jsonpath.md) §1). With 7j every built-in scalar type is a preloaded type, so a host function may
 declare any of them as a parameter or result type, the json types included: a column, cast or
 expression of the type matches its slot, and a string literal adapts through the type's input, as
 for any slot (§6.2; `json_size`, `jsonb_count` and `path_size` of §11.1). `varchar(n)` is `text` with a

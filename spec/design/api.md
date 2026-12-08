@@ -912,6 +912,13 @@ count and has each field coerced (`42804` otherwise). A text value is read by th
 function, as a string literal assigned to that type is (`'{1,2}'`, `'[1,5)'`, `'(1,x)'`; malformed
 input is `22P02`). Any other value is `42804`.
 
+A `json`, `jsonb` or `jsonpath` parameter accepts the matching host value or its text form, and
+either is read through the type's input as a string literal assigned to that type is: `json_in`
+checks a `json` value's text (`22P02`), `jsonb_in` builds a `jsonb` value from text, and
+`jsonpath_in` compiles a `jsonpath` value or text and keeps its canonical text (`42601` for a
+malformed path, [jsonpath.md](jsonpath.md) §1). So no malformed `json` and no non-canonical
+`jsonpath` is ever evaluated or stored.
+
 **Plans see the values.** Types never depend on values, but the plan does: each execution is planned
 as if its bound values were literals of their parameters' types ([estimator.md](estimator.md) §6.1),
 so statistics reach a parameterized query exactly as they reach the literal one. `EXPLAIN` given

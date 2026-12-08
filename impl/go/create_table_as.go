@@ -232,9 +232,8 @@ func rejectPseudoType(name string, rt resolvedType) error {
 
 // ctasColumnType is the table-column type of a query output column of resolved type rt
 // (create-table-as.md §2): an untyped NULL is text, as in PostgreSQL. An anonymous ROW(…) (or an array
-// of one) has no storable type — PostgreSQL's pseudo-type record, 42P16. The types a declared column
-// cannot have in jed either are the same 0A000: a jsonpath column, and an array whose element is
-// itself an array or a range.
+// of one) has no storable type — PostgreSQL's pseudo-type record, 42P16. The type a declared column
+// cannot have in jed either is the same 0A000: an array whose element is itself an array or a range.
 func ctasColumnType(name string, rt resolvedType) (dataType, error) {
 	if err := rejectPseudoType(name, rt); err != nil {
 		return dataType{}, err
@@ -250,10 +249,6 @@ func ctasColumnType(name string, rt resolvedType) (dataType, error) {
 	case ty.Record != nil:
 		// Unreachable: rejectPseudoType rejects a record (and a record[]) first.
 		supported = false
-	case ty.Comp == nil && ty.Range == nil:
-		// A scalar whose preloaded entry records it not storable: jsonpath (layout-classes.md §13.7
-		// 7j item 2).
-		supported = ty.Scalar.columnStorable()
 	}
 	if !supported {
 		return dataType{}, newError(FeatureNotSupported, "a "+ty.CanonicalName()+" column is not supported yet")

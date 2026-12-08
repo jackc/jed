@@ -31,6 +31,7 @@ import { type CastEntry, CastIndex, lookupPreloadedCast } from "./cast_registry.
 import type { ScalarType, Type } from "./types.ts";
 import { Decimal } from "./decimal.ts";
 import { byteaValue, decimalValue, float64Value, type Value } from "./value.ts";
+import { readHostJsonValue } from "./store.ts";
 import {
   type HostLaneKernel,
   HostLaneError,
@@ -782,7 +783,10 @@ export function checkHostResult(result: HostSig, out: Value): Value {
   // The API's uuid form enters the engine as the preloaded uuid type's value (host-types.md §2.2).
   if (out.kind === "uuid") return uuidHostValue(out.bytes);
   if (out.kind === "bytea") return byteaValue(out.bytes);
-  return out;
+  // A json or jsonpath result is read through its type's input (extensibility.md §4.2): json_in
+  // checks a json text (22P02), jsonpath_in compiles a jsonpath and keeps its canonical text (42601).
+  // A lane kernel's result reaches here after its UTF-8 check (laneResultValue).
+  return readHostJsonValue(out, null);
 }
 
 function resultTypeError(result: HostSig): EngineError {

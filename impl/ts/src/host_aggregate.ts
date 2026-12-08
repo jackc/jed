@@ -8,6 +8,7 @@ import { cancellationCheckpoint } from "./cancel.ts";
 import type { Meter } from "./cost.ts";
 import { type EngineError, engineError } from "./errors.ts";
 import { coerceSigArg, valueMatchesResult } from "./extension.ts";
+import { readHostJsonValue } from "./store.ts";
 import {
   HostLaneError,
   HostLaneScratch,
@@ -274,7 +275,9 @@ export function checkSigValue(v: Value, t: HostSig, mismatch: (() => EngineError
       "value out of range for type " + canonicalName(t),
     ).withDataType(canonicalName(t));
   }
-  return v;
+  // A json or jsonpath state or result is read through its type's input, as a host function's
+  // result is (extensibility.md §4.2).
+  return readHostJsonValue(v, null);
 }
 
 // newHostAggregate validates a host aggregate registration against the aggregates and functions

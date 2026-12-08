@@ -618,10 +618,6 @@ pub struct HostTypeEntry {
     /// ([`Value::Jsonb`]), and no host type claims the class, so they have no API type.
     pub(crate) jsonb_input: Option<JsonbInput>,
     pub(crate) jsonb_output: Option<JsonbOutput>,
-    /// A staged limitation of the preloaded `jsonpath` alone (layout-classes.md §13.7 7j item 2): a
-    /// table column of the type is `0A000` until the storable `jsonpath` column lands. Not a property
-    /// a host can register (every host type is storable); false for every other type.
-    pub(crate) not_storable: bool,
     /// The type's rule from a declared typmod to a table column's stored slot width
     /// ([`WidthOfTypmod`]; layout-classes.md §14 item 11, §13.7 7h item 2). Only the preloaded
     /// `decimal` has one; `None` for every other type.
@@ -685,7 +681,6 @@ impl HostTypeEntry {
             interval_output: None,
             jsonb_input: None,
             jsonb_output: None,
-            not_storable: false,
             width_of_typmod: None,
             gist: None,
             key: None,
@@ -928,7 +923,6 @@ impl HostTypeEntry {
             interval_output: self.interval_output.clone(),
             jsonb_input: self.jsonb_input.clone(),
             jsonb_output: self.jsonb_output.clone(),
-            not_storable: self.not_storable,
             width_of_typmod: self.width_of_typmod,
             gist: self.gist.clone(),
             key: self.key.clone(),
@@ -1104,7 +1098,6 @@ pub(crate) fn uuid_entry() -> &'static HostEntry {
             interval_output: None,
             jsonb_input: None,
             jsonb_output: None,
-            not_storable: false,
             width_of_typmod: None,
             gist: None,
             key: None,
@@ -1164,7 +1157,6 @@ pub(crate) fn bytea_entry() -> &'static HostEntry {
             interval_output: None,
             jsonb_input: None,
             jsonb_output: None,
-            not_storable: false,
             width_of_typmod: None,
             gist: None,
             key: None,
@@ -1323,7 +1315,6 @@ pub(crate) fn bool_entry() -> &'static HostEntry {
             interval_output: None,
             jsonb_input: None,
             jsonb_output: None,
-            not_storable: false,
             width_of_typmod: None,
             gist: None,
             key: None,
@@ -1401,7 +1392,6 @@ fn preloaded_float_entry(s: ScalarType, input: FloatInput, output: FloatOutput) 
         interval_output: None,
         jsonb_input: None,
         jsonb_output: None,
-        not_storable: false,
         width_of_typmod: None,
         gist: None,
         key: None,
@@ -1466,7 +1456,6 @@ fn preloaded_string_entry(s: ScalarType) -> HostEntry {
         interval_output: None,
         jsonb_input: None,
         jsonb_output: None,
-        not_storable: false,
         width_of_typmod: None,
         gist: None,
         key: None,
@@ -1549,8 +1538,8 @@ fn decimal_width_of_typmod(tm: Typmod) -> u8 {
 /// [`crate::json::jsonb_out`]: the canonical rendering, json.md §2, §6.2) and `jsonpath_in` /
 /// `jsonpath_out` (the jsonpath compiler with its `42601`, `22P02` and `0A000` texts, under the
 /// ASCII casing table as the type-level input reads no environment; the canonical render,
-/// jsonpath.md §2, §2.3). `jsonpath`'s entry records its staged limitation (`not_storable`, 7j item
-/// 2). Their values stay inline ([`Value::Json`], [`Value::Jsonb`], [`Value::JsonPath`]) and their
+/// jsonpath.md §2, §2.3). Every one is storable: a `jsonpath` value is stored as its canonical
+/// text, as json's (jsonpath.md §1, format v75). Their values stay inline ([`Value::Json`], [`Value::Jsonb`], [`Value::JsonPath`]) and their
 /// catalog type stays `Type::Scalar` of their own scalar: the entries are type-level only, and the
 /// operators, functions, casts, the jsonpath compiler and evaluator and the GIN `jsonb_ops` terms
 /// stay intrinsic (7j item 4). No host type may claim the class `jsonb`.
@@ -1587,18 +1576,8 @@ pub(crate) fn jsonpath_entry() -> &'static HostEntry {
             Ok(crate::jsonpath::JsonPath::compile(text, None)?.render())
         }));
         e.string_output = Some(Arc::new(|v: &str| v.to_string()));
-        e.not_storable = true;
         HostEntry(Arc::new(e))
     })
-}
-
-impl ScalarType {
-    /// Whether a table column may be declared of this scalar: every built-in scalar but one whose
-    /// preloaded entry records the staged not-storable limitation (`jsonpath`, layout-classes.md
-    /// §13.7 7j item 2). Read by the DDL that declares a column, never per value.
-    pub(crate) fn column_storable(self) -> bool {
-        preloaded_of_scalar(self).is_none_or(|e| !e.not_storable)
-    }
 }
 
 /// A preloaded entry with no I/O yet (`decimal`, `interval`, the json types: layout-classes.md
@@ -1632,7 +1611,6 @@ fn preloaded_scalar_entry(s: ScalarType) -> HostTypeEntry {
         interval_output: None,
         jsonb_input: None,
         jsonb_output: None,
-        not_storable: false,
         width_of_typmod: None,
         gist: None,
         key: None,
@@ -1683,7 +1661,6 @@ fn preloaded_inline_entry(
         interval_output: None,
         jsonb_input: None,
         jsonb_output: None,
-        not_storable: false,
         width_of_typmod: None,
         gist: None,
         key: None,
@@ -2449,7 +2426,6 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         interval_output: None,
         jsonb_input: None,
         jsonb_output: None,
-        not_storable: false,
         width_of_typmod: None,
         gist: None,
         key: None,
@@ -2953,7 +2929,6 @@ impl HostTypeRegistry {
             interval_output: None,
             jsonb_input: None,
             jsonb_output: None,
-            not_storable: false,
             width_of_typmod: None,
             gist: None,
             key: t.key,
@@ -3786,7 +3761,7 @@ mod tests {
     /// own scalar bound to the entry (json is never jsonb, text or bytea), json and jsonpath are not
     /// comparable by their entries' rule (their scalars.toml rows' `none`), their input is json_in /
     /// jsonb_in / jsonpath_in and their output json_out / jsonb_out / jsonpath_out, their values stay
-    /// inline, and jsonpath's entry records its staged not-storable limitation (7j item 2). With them
+    /// inline, and every one is storable (jsonpath from format v75, jsonpath.md §1). With them
     /// every built-in scalar is a preloaded type. The SQL and host-API side is tests/host_types.rs
     /// `json_types_are_preloaded_types`. Mirrors impl/go TestJSONTypesArePreloadedTypes.
     #[test]
@@ -3826,9 +3801,6 @@ mod tests {
             assert_eq!(e.comparable(), comparable, "{name}");
             assert!(!e.custom_key(), "{name}");
             assert_eq!(s.has_equality(), comparable, "{name}");
-            // Only jsonpath records the staged limitation (7j item 2).
-            assert_eq!(e.not_storable, s == ScalarType::JsonPath, "{name}");
-            assert_eq!(s.column_storable(), s != ScalarType::JsonPath, "{name}");
             // The catalog type is the scalar, never the host path; the signature type is the
             // scalar; neither is text, bytea or collatable.
             assert_eq!(Type::of_entry(e), Type::Scalar(s), "{name}");

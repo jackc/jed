@@ -345,8 +345,9 @@ func (f *hostFuncEntry) callOneIn(sc *hostCallScratch, vals []Value) (Value, err
 	return results[0], nil
 }
 
-// checkResult checks a kernel's result against the declared result type (22000 otherwise) and binds
-// a host value to the declared type's entry. A host value a kernel built by name or from its
+// checkResult checks a kernel's result against the declared result type (22000 otherwise), reads a
+// json or jsonpath result through its type's input, and binds a host value to the declared type's
+// entry. A host value a kernel built by name or from its
 // HostType carries a name-only entry; re-tagging it compares interned ids and the name — it looks
 // nothing up and allocates nothing (extensibility.md §4.2.1 "The call path's floor").
 func (f *hostFuncEntry) checkResult(out Value) (Value, error) {
@@ -367,7 +368,10 @@ func (f *hostFuncEntry) checkResult(out Value) (Value, error) {
 	if !valueMatchesResult(out, f.result) {
 		return Value{}, f.resultTypeError()
 	}
-	return out, nil
+	// A json or jsonpath result is read through its type's input (extensibility.md §4.2): json_in
+	// checks a json text (22P02), jsonpath_in compiles a jsonpath and keeps its canonical text (42601).
+	// A lane kernel's result reaches here after its UTF-8 check (callLanes).
+	return readHostJSONValue(out, nil)
 }
 
 func (f *hostFuncEntry) resultTypeError() error {

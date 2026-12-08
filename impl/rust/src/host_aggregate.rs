@@ -524,7 +524,9 @@ pub(crate) fn check_sig_value(
             {
                 return Err(crate::executor::overflow(*s));
             }
-            Ok(v)
+            // A json or jsonpath state or result is read through its type's input, as a host
+            // function's result is (extensibility.md §4.2).
+            crate::executor::read_host_json_value(v, None)
         }
     }
 }

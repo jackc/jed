@@ -57,7 +57,6 @@ import {
   I32_HOST,
   I64_HOST,
   INTERVAL_HOST,
-  columnStorable,
   HOST_KIND_CLASS,
   HOST_KIND_NOT_COMPARABLE,
   JSON_HOST,
@@ -2902,9 +2901,6 @@ test("json, jsonb and jsonpath are preloaded types", () => {
         hasEquality(st) === comparable,
       `${st}: comparable`,
     );
-    // Only jsonpath records the staged limitation (7j item 2).
-    assert.equal(e.notStorable, st === "jsonpath", `${st}: notStorable`);
-    assert.equal(columnStorable(st), st !== "jsonpath", `${st}: columnStorable`);
     // The catalog binding names the entry; every scalar reader reads the entry's own scalar.
     const dt = scalarT(st);
     assert.ok(dt.kind === "scalar" && dt.scalar === st && dt.entry === e, `${st}: Type`);
@@ -2928,11 +2924,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
     const at = arrayT(dt);
     assert.ok(at.kind === "array" && at.elem === dt && !typeIsHostOnly(at), `${st}: array type`);
   }
-  // Every other built-in scalar is storable; no host may claim jsonb's class, varbytes is open
-  // (7j item 5).
-  for (const st of ALL_SCALAR_TYPES) {
-    assert.equal(columnStorable(st), st !== "jsonpath", `${st}: columnStorable`);
-  }
+  // No host may claim jsonb's class, varbytes is open (7j item 5).
   assert.ok(
     !LAYOUT_CLASSES.find((c) => c.name === "jsonb")!.host &&
       !HOST_CLASS_CODE_OK.has(JSONB_HOST.classCode) &&
@@ -3169,40 +3161,44 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       /operator does not exist: json is not comparable$/,
       "json = json",
     );
-    // A jsonpath table column stays 0A000 with today's text, however it is declared (7j item 2);
-    // the domain itself is admitted.
-    assert.equal(run(db, "CREATE DOMAIN dp AS jsonpath"), "", "CREATE DOMAIN dp AS jsonpath");
+    // A jsonpath table column holds the path's canonical text, however it is declared (format v75,
+    // jsonpath.md §1; the staged limitation of 7j item 2 is gone).
     for (const sql of [
       "CREATE TABLE p (a jsonpath)",
-      "ALTER TABLE t ADD COLUMN p jsonpath",
-      "CREATE TABLE p AS SELECT '$.a'::jsonpath AS a",
-      "CREATE MATERIALIZED VIEW p AS SELECT '$.a'::jsonpath AS a",
-      "CREATE TABLE p (a dp)",
-      "ALTER TABLE t ADD COLUMN p dp",
-    ]) {
-      assert.match(run(db, sql), /^ERROR 0A000: .*a jsonpath column is not supported yet$/, sql);
-    }
-    // A jsonpath array element, composite field or domain base is admitted, holds only NULL, and a
-    // value assigned to it answers today's error (42804 for an array column, 42846 for a field).
-    for (const sql of [
-      "CREATE TABLE pa (id i32 PRIMARY KEY, a jsonpath[], d dp[])",
-      "INSERT INTO pa VALUES (1, NULL, NULL), (2, ARRAY[NULL::jsonpath], NULL)",
-      "CREATE TYPE pc AS (x jsonpath, y dp)",
-      "CREATE TABLE pt (id i32 PRIMARY KEY, c pc)",
-      "INSERT INTO pt VALUES (1, NULL), (2, ROW(NULL, NULL))",
+      "ALTER TABLE p ADD COLUMN b jsonpath",
+      "CREATE TABLE pc AS SELECT '$.a'::jsonpath AS a",
+      "CREATE MATERIALIZED VIEW pm AS SELECT '$.a'::jsonpath AS a",
+      "CREATE DOMAIN dp AS jsonpath",
+      "CREATE TABLE pd (a dp)",
+      "ALTER TABLE pd ADD COLUMN b dp",
+      "INSERT INTO p VALUES ('$ . a', '$.b[*]')",
+      "INSERT INTO pd VALUES ('$.c', NULL)",
     ]) {
       assert.equal(run(db, sql), "", sql);
     }
-    assert.match(
-      run(db, "INSERT INTO pa VALUES (3, ARRAY['$.a'::jsonpath], NULL)"),
-      /^ERROR 42804:/,
-      "a jsonpath array value",
-    );
-    assert.match(
-      run(db, "INSERT INTO pt VALUES (3, ROW('$.a'::jsonpath, NULL))"),
-      /^ERROR 42846:/,
-      "a jsonpath field value",
-    );
+    for (const [q, want] of [
+      ["SELECT a FROM p", '$."a"'],
+      ["SELECT b FROM p", '$."b"[*]'],
+      ["SELECT a FROM pc", '$."a"'],
+      ["SELECT a FROM pm", '$."a"'],
+      ["SELECT a FROM pd", '$."c"'],
+    ] as const) {
+      const v = one(q);
+      assert.ok(v.kind === "jsonpath" && v.text === want, `${q}: ${JSON.stringify(v)}`);
+    }
+    // A jsonpath array element, composite field or domain base holds a value too.
+    for (const sql of [
+      "CREATE TABLE pa (id i32 PRIMARY KEY, a jsonpath[], d dp[])",
+      "INSERT INTO pa VALUES (1, NULL, NULL), (2, ARRAY[NULL::jsonpath], NULL)",
+      "INSERT INTO pa VALUES (3, ARRAY['$.a'::jsonpath], ARRAY['$.d'::dp])",
+      "CREATE TYPE pcomp AS (x jsonpath, y dp)",
+      "CREATE TABLE pt (id i32 PRIMARY KEY, c pcomp)",
+      "INSERT INTO pt VALUES (1, NULL), (2, ROW(NULL, NULL)), (3, ROW('$.a'::jsonpath, NULL))",
+    ]) {
+      assert.equal(run(db, sql), "", sql);
+    }
+    assert.equal(run(db, "SELECT a, d FROM pa WHERE id = 3"), '{"$.\\"a\\""}|{"$.\\"d\\""}');
+    assert.equal(run(db, "SELECT c FROM pt WHERE id = 3"), '("$.""a""",)');
     assert.equal(
       run(db, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"),
       "i32; json; jsonb; json[]; jsonb[]; hv",
@@ -3227,11 +3223,16 @@ test("json, jsonb and jsonpath are preloaded types", () => {
   } finally {
     db.close();
   }
-  // After a reopen the jsonpath element, field and domain base keep their type and their NULLs.
+  // After a reopen the jsonpath columns, element, field and domain base keep their type and values.
   db = openDatabase(path, { environment: env });
   try {
-    assert.equal(run(db, "SELECT a, d FROM pa ORDER BY id"), "NULL|NULL; {NULL}|NULL");
-    assert.equal(run(db, "SELECT (c).x FROM pt ORDER BY id"), "NULL; NULL");
+    assert.equal(
+      run(db, "SELECT a, d FROM pa ORDER BY id"),
+      'NULL|NULL; {NULL}|NULL; {"$.\\"a\\""}|{"$.\\"d\\""}',
+    );
+    assert.equal(run(db, "SELECT (c).x FROM pt ORDER BY id"), 'NULL; NULL; $."a"');
+    assert.equal(run(db, "SELECT a, b FROM p"), '$."a"|$."b"[*]');
+    assert.equal(run(db, "SELECT a, b FROM pd"), '$."c"|NULL');
     assert.equal(
       run(db, "SELECT type FROM jed_columns WHERE table_name = 'pa' ORDER BY ordinal"),
       "i32; jsonpath[]; dp[]",

@@ -190,8 +190,8 @@ export function isJsonb(t: ScalarType): boolean {
 }
 
 // isJsonPath reports whether this is the compiled SQL/JSON path type (spec/design/jsonpath.md,
-// P1a). NOT comparable (PG ships no opclass — 42883); literal-only this slice (a jsonpath column
-// is 0A000). Reserved on-disk type code 20.
+// P1a). NOT comparable (PG ships no opclass — 42883); storable from format v75 as its canonical
+// text, compiled per evaluation (jsonpath.md §1).
 export function isJsonPath(t: ScalarType): boolean {
   return t === "jsonpath";
 }

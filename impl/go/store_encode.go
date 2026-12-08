@@ -253,6 +253,11 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			}
 			return JSONBValue(node), nil
 		}
+		if colTy.IsJsonPath() {
+			// A string literal (or a host's text value) adapts to a jsonpath column through
+			// jsonpath_in: compiled, kept as its canonical text; malformed → 42601 (jsonpath.md §1).
+			return jsonpathIn(v.str(), iz)
+		}
 		return Value{}, typeError("cannot store a text value in " + colTy.CanonicalName() + " column " + colName)
 	case ValTimestamp:
 		if colTy.IsTimestamp() {
@@ -323,6 +328,14 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			return v, nil
 		}
 		return Value{}, typeError("cannot store a json value in " + colTy.CanonicalName() + " column " + colName)
+	case ValJSONPath:
+		// A jsonpath value is canonical text from the compiler (jsonpath.md §1): it stores into a
+		// jsonpath column as is. A host's value is read through jsonpath_in before it reaches here
+		// (readHostJSONValue).
+		if colTy.IsJsonPath() {
+			return v, nil
+		}
+		return Value{}, typeError("cannot store a jsonpath value in " + colTy.CanonicalName() + " column " + colName)
 	case ValJSONB:
 		if colTy.IsJsonb() {
 			return v, nil
@@ -446,6 +459,8 @@ func storedValueNoun(v Value) string {
 		return "a json"
 	case ValJSONB:
 		return "a jsonb"
+	case ValJSONPath:
+		return "a jsonpath"
 	case ValEnum:
 		return "an enum"
 	case ValHost:

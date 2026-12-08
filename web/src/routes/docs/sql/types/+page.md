@@ -174,6 +174,11 @@ RETURNING body, raw;`;
   length(('"a' || chr(65279) || 'b"')::jsonb #>> '{}') AS characters,
   ('"' || chr(65279) || '"')::jsonb = to_jsonb(chr(65279)) AS preserved;`;
 
+	const jsonpathColumnDemo = `CREATE TABLE rules (id i32 PRIMARY KEY, path jsonpath);
+INSERT INTO rules VALUES (1, '$.a'), (2, '$.tags[*] ? (@ starts with "x")');
+SELECT id, path, jsonb_path_query_array('{"a": 1, "tags": ["xy", "z", "xz"]}', path) AS matches
+FROM rules ORDER BY id;`;
+
 	const enumDemo = `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
 CREATE TABLE person (name text PRIMARY KEY, m mood NOT NULL DEFAULT 'ok');
 INSERT INTO person VALUES ('ann', 'happy'), ('bob', 'sad'), ('cy', 'ok');
@@ -731,6 +736,16 @@ value without error. jsonpath string literals reject the same two escapes. A run
 value casts to `jsonpath` the way the literal does: `('$' || '.a')::jsonpath` compiles the text per
 row and yields its canonical form (`$."a"`); a malformed path raises `42601`, and a non-text
 source is `42846`.
+
+A table can store paths, as in PostgreSQL: a `jsonpath` column, a `jsonpath[]` column, a composite
+field, or a domain over `jsonpath`. The stored value is the canonical text, so `'$.a'` reads back as
+`$."a"`, and a path from a literal, a cast, or a bind parameter (text or a jsonpath value) is
+checked on the way in (`42601` if malformed). A stored path works anywhere a path does
+(`doc @? t.path`, `jsonb_path_query(doc, t.path)`) and is compiled each time it is evaluated. Like
+`json`, a `jsonpath` has no equality or order: it cannot be a key (`0A000`; PostgreSQL reports
+`42704`), and `=`, `ORDER BY`, `GROUP BY`, `DISTINCT`, and `UNION` reject it (`42883`).
+
+<LiveSql demo="jsonpathColumnDemo" query={jsonpathColumnDemo} rows={2} />
 
 A `jsonpath` (`jsonb_path_query`, `@?`, `JSON_VALUE`, and the rest) can end a step in an item method:
 `.type()`, `.size()`, `.abs()`, `.floor()`, `.ceiling()`, `.double()`, `.bigint()`, `.integer()`,

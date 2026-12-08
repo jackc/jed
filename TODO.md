@@ -648,14 +648,20 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
         result, operator and aggregate slot resolves in all three cores (host-types.md §2.2;
         `types/host_json_args_jed.test`, capability `host.json_args`; `layouts` gained `json_size`,
         `jsonb_count`, `path_size`).
-      - [ ] _follow-on (found with the one above):_ a value from the host is not read through its
-        type's input: a host function's malformed `json` result crashes json's verbatim walk on
-        `-> 'a'`, a returned `jsonpath` is not canonicalised, and a text bound to a `jsonpath`
-        parameter is `42804` (api.md §5, extensibility.md §4.2 now say how; lands with storable
-        `jsonpath`).
-      - [ ] _follow-on (cross-core):_ storing `ARRAY['$.a'::jsonpath]` into a `jsonpath[]` column is
-        `42804` with different texts (Rust names `jsonpath[]` on both sides); a jsonpath composite
-        field, array element or domain base is admitted though it can hold only `NULL` (7j item 2).
+      - [x] _follow-on (found with the one above):_ a value from the host is read through its
+        type's input (api.md §5, extensibility.md §4.2): a host function's malformed `json` result
+        is `22P02` at the call (it crashed json's verbatim walk on `-> 'a'`), a returned or bound
+        `jsonpath` is compiled to its canonical text (`42601`), a text binds to a `jsonpath`
+        parameter, and a bound `jsonb` is rebuilt canonically (all three cores).
+      - [ ] _follow-on (cross-core, found porting the one above):_ with several bad parameters the
+        first error can differ: Go checks each text parameter's encoding (`22021`) as it coerces
+        that parameter, TS checks every parameter's encoding first (api.md §5 says "first" without
+        fixing the order across parameters). Pin the order in api.md and make the cores agree.
+      - [x] _follow-on (cross-core):_ storable `jsonpath`, as in PostgreSQL (format v75;
+        [jsonpath.md](spec/design/jsonpath.md) §1; all three cores): a `jsonpath` column, array,
+        composite field and domain hold the path's canonical text, so the staged limitation of 7j
+        item 2 and its mismatched `42804` texts are gone (`json/jsonpath_column.test`, capability
+        `types.jsonpath_storable`, the sim's `jsonpath` knob, the `jsonpath_table` golden).
   - [x] Step 8 — names are type identity: a per-file type directory replaces the stable scalar
     type codes and the per-use code-25 descriptor (§13.8, §14 item 13; format v74; all three
     cores), and host types are admitted on an attached database's table (§14 item 14). _(size: L)_

@@ -17,7 +17,9 @@
 # values beside the registered int64. Boolean and flag columns, and
 # now and then a table of nothing else, store one bit per value (format v72, kind 7). Columns are
 # added and dropped, so types enter and leave the file's type directory (format v74) and the types
-# after them are renumbered, every reference rewritten, under faults and reopens.
+# after them are renumbered, every reference rewritten, under faults and reopens. jsonpath and
+# jsonpath[] columns (format v75) hold canonical path text, some past the record cap, created, added,
+# updated and read back through the digest.
 
 description = "CREATE/DROP/ALTER of tables, indexes, columns (added and dropped), and sequences; REINDEX; enum ADD VALUE; ALTER DOMAIN; materialized views"
 
@@ -31,6 +33,7 @@ time = 1
 host_inet = 1
 host_layouts = 1
 host_class_rule = 1
+jsonpath = 1
 bool = 250
 generated = 1
 gin = 1

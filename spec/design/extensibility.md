@@ -360,7 +360,13 @@ must carry:
     `value out of range for type <declared>`. TS's `bigint` carrier is unbounded, so there a declared
     `i64` result is range-checked too; Rust/Go cannot represent one past `i64`.
 
-  Both checks run at replay, so a batched kernel's bad result raises at the same row, in the same
+  - **a `json` or `jsonpath` result is read through its type's input**: a `json` text is checked as
+    `json_in` checks it (`22P02` with its texts), and a `jsonpath` text is compiled by `jsonpath_in`
+    and replaced by its canonical text (`42601` for a malformed path), so no malformed `json` and no
+    non-canonical `jsonpath` reaches an operator, a codec or a column ([jsonpath.md](jsonpath.md) §1).
+    A lane kernel's `json` or `jsonpath` result is checked the same way after its UTF-8 check.
+
+  The checks run at replay, so a batched kernel's bad result raises at the same row, in the same
   order against other per-row errors, as a single-row kernel's (§4.2.1).
 
 ### 4.2.1 The batched kernel ABI — column-in, column-out (✅ landed, all 3 cores)

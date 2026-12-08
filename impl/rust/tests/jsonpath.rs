@@ -1,9 +1,10 @@
 //! The `jsonpath` type (spec/design/jsonpath.md) — the per-core checks the conformance corpus
 //! cannot express (CLAUDE.md §10): the deliberate PG divergences (the unsupported constructs are
 //! `0A000`, where PG compiles them; a `like_regex` pattern is jed's regex subset; a jsonpath is
-//! non-comparable / a jsonpath column is `0A000`; an item method reads a string with jed's own
-//! number grammar). The agreeing behavior (the canonical render, malformed → 42601, the item
-//! methods) is oracle-clean in suites/json/jsonpath_literal.test and jsonpath_methods.test.
+//! non-comparable; an item method reads a string with jed's own number grammar). A jsonpath column
+//! (format v75) is in suites/json/jsonpath_column.test. The agreeing behavior (the canonical
+//! render, malformed → 42601, the item methods) is oracle-clean in suites/json/jsonpath_literal.test
+//! and jsonpath_methods.test.
 
 use jed::{Database, MemoryOptions, Session, SessionOptions};
 
@@ -89,16 +90,6 @@ fn jsonpath_is_not_comparable() {
         err(&mut db, "SELECT '$.a'::jsonpath < '$.b'::jsonpath"),
         "42883"
     );
-}
-
-/// A `jsonpath` COLUMN is `0A000` — jsonpath is literal-only this slice (P1a, like a J0-stage json
-/// column). PostgreSQL allows a jsonpath column, so this is a documented divergence.
-#[test]
-fn jsonpath_column_is_unsupported() {
-    let mut db = Database::create_memory(MemoryOptions::default())
-        .unwrap()
-        .session(SessionOptions::default());
-    assert_eq!(err(&mut db, "CREATE TABLE t (p jsonpath)"), "0A000");
 }
 
 /// A jsonpath using a datetime method is `0A000` — it fails to compile. PostgreSQL evaluates it, so

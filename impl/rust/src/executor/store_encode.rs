@@ -180,6 +180,11 @@ pub(crate) fn store_value(
             } else if col_ty.is_jsonb() {
                 // A string literal adapts to a jsonb column (§2): parse + canonicalize; → 22P02.
                 Ok(Value::Jsonb(json::jsonb_in(&s)?))
+            } else if col_ty.is_jsonpath() {
+                // A string literal (or a host's text value) adapts to a jsonpath column through
+                // jsonpath_in: compiled, kept as its canonical text; malformed → 42601
+                // (jsonpath.md §1).
+                Ok(Value::JsonPath(jsonpath_in(&s, iz.casing())?))
             } else {
                 Err(type_error(format!(
                     "cannot store a text value in {} column {col_name}",
@@ -299,10 +304,19 @@ pub(crate) fn store_value(
             "cannot store a range value in {} column {col_name}",
             col_ty.canonical_name()
         ))),
-        Value::JsonPath(_) => Err(type_error(format!(
-            "cannot store a jsonpath value in {} column {col_name}",
-            col_ty.canonical_name()
-        ))),
+        // A jsonpath value is canonical text from the compiler (jsonpath.md §1): it stores into a
+        // jsonpath column as is. A host's value is read through jsonpath_in before it reaches here
+        // (`read_host_json_value`).
+        Value::JsonPath(s) => {
+            if col_ty.is_jsonpath() {
+                Ok(Value::JsonPath(s))
+            } else {
+                Err(type_error(format!(
+                    "cannot store a jsonpath value in {} column {col_name}",
+                    col_ty.canonical_name()
+                )))
+            }
+        }
         // An enum never assigns to a scalar column: enum → text is an explicit cast (enum.md §2).
         Value::Enum(_) => Err(type_error(format!(
             "cannot store an enum value in {} column {col_name}",
@@ -432,12 +446,92 @@ fn stored_value_noun(v: &Value) -> String {
         Value::Float64(_) => "a f64",
         Value::Json(_) => "a json",
         Value::Jsonb(_) => "a jsonb",
+        Value::JsonPath(_) => "a jsonpath",
         Value::Enum(_) => "an enum",
         Value::Host(h) => return format!("a {}", h.type_name()),
         Value::Bool(_) => "a boolean",
         _ => "a non-scalar",
     };
     noun.to_string()
+}
+
+/// `jsonpath_in` (jsonpath.md §1, §2): text compiled to a path and kept as the path's canonical
+/// text; a malformed path is `42601`. It is the input of every jsonpath value that does not come
+/// from a compiled literal or cast — a string assigned to a jsonpath column or parameter, and a
+/// host's value. `casing` is the session's casing table (`None`: the ASCII table, as the type-level
+/// input).
+pub(crate) fn jsonpath_in(
+    text: &str,
+    casing: Option<&crate::collation::PropertyTable>,
+) -> Result<String> {
+    Ok(crate::jsonpath::JsonPath::compile(text, casing)?.render())
+}
+
+/// Read every `json`, `jsonb` and `jsonpath` value in a supplied parameter (at any depth of an
+/// array or composite) through its type's input, as a string literal assigned to the type is
+/// (api.md §5): a json value's text is checked by `json_in` (`22P02`), a jsonb value is rebuilt by
+/// `jsonb_in` from its text, and a jsonpath value is compiled by `jsonpath_in` and replaced by its
+/// canonical text (`42601`). So no malformed json, non-canonical jsonb or non-canonical jsonpath
+/// from the host is ever evaluated or stored. Any other value is returned as is.
+pub(crate) fn read_host_json_param(
+    v: Value,
+    casing: Option<&crate::collation::PropertyTable>,
+) -> Result<Value> {
+    match v {
+        Value::Json(_) | Value::JsonPath(_) => read_host_json_value(v, casing),
+        Value::Jsonb(n) => Ok(Value::Jsonb(json::jsonb_in(&json::jsonb_out(&n))?)),
+        Value::Array(mut a) => {
+            for e in &mut a.elements {
+                if holds_json(e) {
+                    *e = read_host_json_param(std::mem::replace(e, Value::Null), casing)?;
+                }
+            }
+            Ok(Value::Array(a))
+        }
+        Value::Composite(mut fields) => {
+            for f in &mut fields {
+                if holds_json(f) {
+                    *f = read_host_json_param(std::mem::replace(f, Value::Null), casing)?;
+                }
+            }
+            Ok(Value::Composite(fields))
+        }
+        // A range's bounds are never json values: no range type over one exists.
+        v => Ok(v),
+    }
+}
+
+/// Whether a value is, or a container holding at any depth, a `json`, `jsonb` or `jsonpath` value
+/// ([`read_host_json_param`]'s work).
+fn holds_json(v: &Value) -> bool {
+    match v {
+        Value::Json(_) | Value::Jsonb(_) | Value::JsonPath(_) => true,
+        Value::Array(a) => a.elements.iter().any(holds_json),
+        Value::Composite(fields) => fields.iter().any(holds_json),
+        _ => false,
+    }
+}
+
+/// Read a `json` or `jsonpath` value from the host — a bind parameter or a host function's result —
+/// through its type's input (api.md §5, extensibility.md §4.2): `json_in` checks a json value's
+/// text (`22P02` with its texts) and keeps it verbatim; `jsonpath_in` compiles a jsonpath value and
+/// replaces it by its canonical text (`42601` for a malformed path, jsonpath.md §1). Any other value
+/// is returned as is.
+pub(crate) fn read_host_json_value(
+    v: Value,
+    casing: Option<&crate::collation::PropertyTable>,
+) -> Result<Value> {
+    match v {
+        Value::Json(s) => {
+            json::validate_json(&s)?;
+            Ok(Value::Json(s))
+        }
+        Value::JsonPath(s) => {
+            let canonical = jsonpath_in(&s, casing)?;
+            Ok(Value::JsonPath(if canonical == s { s } else { canonical }))
+        }
+        v => Ok(v),
+    }
 }
 
 /// Coerce a value into an **enum** column (spec/design/enum.md §2): NULL honours NOT NULL (23502);

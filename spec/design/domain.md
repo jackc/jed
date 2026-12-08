@@ -46,8 +46,8 @@ DROP DOMAIN [IF EXISTS] posint [, …] [CASCADE | RESTRICT]
   (whose element may itself be a domain), or another **domain** (constraints stack, §3). A type
   modifier on a domain itself (`posint(3)`) is `42601` *type modifier is not allowed for type
   "posint"*. An unknown base is `42704`. `AS` is optional. A `serial` pseudo-type is not a type here
-  (`42704`), as in PostgreSQL; `jsonpath` is accepted as a base, and like a `jsonpath` column a column
-  of such a domain is `0A000`.
+  (`42704`), as in PostgreSQL; `jsonpath` is accepted as a base, and a column of such a domain
+  stores its values as a `jsonpath` column does ([jsonpath.md](jsonpath.md) §1).
 - **The type namespace is shared** with composite and enum types: a name any type has is `42710`
   *type "…" already exists*, for `CREATE DOMAIN` and `CREATE TYPE` alike. A built-in type name is not
   taken (the name resolves to the built-in first, as PostgreSQL's `pg_catalog` precedes `public`). The

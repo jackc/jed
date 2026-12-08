@@ -1,0 +1,311 @@
+# A storable jsonpath (format v75, spec/design/jsonpath.md §1). A jsonpath column — declared directly,
+# through a domain, by CREATE TABLE AS, a materialized view or ADD COLUMN — a jsonpath[] column and a
+# composite field hold jsonpath values, each stored as the path's canonical text (jsonpath_out's
+# output: `$.a` is `$."a"`, `lax` omitted, `strict` kept), exactly as a json value's text is stored.
+# A string literal, a runtime text::jsonpath cast and a stored path are all read through jsonpath_in
+# (42601 for a malformed one). A stored path is not compiled on read: every evaluation compiles it, as
+# a literal's or a cast's is (§7). A jsonpath is not keyable (a primary key is 0A000 — a ledgered
+# divergence: PostgreSQL has no btree operator class for it, 42704) and not comparable (42883 for =,
+# ORDER BY, GROUP BY, DISTINCT, UNION de-duplication). Output matches the postgres:18 oracle.
+# Format: ../../../design/conformance.md.
+# requires: harness.params, ddl.create_table, ddl.primary_key, ddl.alter_table, ddl.create_table_as, ddl.materialized_view, dml.insert, dml.insert_multi_row, dml.update, query.select, query.order_by, query.where_eq, query.cross_join, query.union, query.group_by, query.distinct, cast.explicit, cast.string_literal, types.i32, types.text, types.composite, types.array, types.domain, types.jsonb, types.jsonpath, types.jsonpath_storable, func.jsonb_path, expr.jsonpath_filter, expr.jsonpath_match
+
+statement ok
+CREATE TYPE jpc_step AS (label text, path jsonpath)
+
+statement ok
+CREATE DOMAIN jpc_path AS jsonpath
+
+statement ok
+CREATE TABLE jpc_paths (id i32 PRIMARY KEY, p jsonpath, ps jsonpath[], r jpc_step, d jpc_path)
+
+# A string literal adapts through jsonpath_in, a cast and a runtime text cast compile, and NULL is
+# a NULL path, an empty array or a NULL composite; a composite field and an array element may be NULL.
+statement ok
+INSERT INTO jpc_paths VALUES
+  (1, '$.a', '{"$.b", "strict $.c[*]"}', ROW('first', '$ ? (@ > 1)'), '$.a.b'),
+  (2, 'lax $.a.b[1 to last]', ARRAY['$.x'::jsonpath, NULL], ROW('second', NULL), NULL),
+  (3, ('$.' || 'n' || ' == 5')::jsonpath, '{}', NULL, '$[*] ? (@.k starts with "x")'),
+  (4, NULL, NULL, ROW(NULL, '$.n'), 'strict $.**{2 to last}')
+
+# Each value reads back as its canonical text.
+query ITTTT nosort
+SELECT id, p, ps, r, d FROM jpc_paths ORDER BY id
+----
+1
+$."a"
+{"$.\"b\"","strict $.\"c\"[*]"}
+(first,"$?(@ > 1)")
+$."a"."b"
+2
+$."a"."b"[1 to last]
+{"$.\"x\"",NULL}
+(second,)
+NULL
+3
+($."n" == 5)
+{}
+NULL
+$[*]?(@."k" starts with "x")
+4
+NULL
+NULL
+(,"$.""n""")
+strict $.**{2 to last}
+
+query TTT nosort
+SELECT ps[1], (r).path, p::text FROM jpc_paths ORDER BY id
+----
+$."b"
+$?(@ > 1)
+$."a"
+$."x"
+NULL
+$."a"."b"[1 to last]
+NULL
+NULL
+($."n" == 5)
+NULL
+$."n"
+NULL
+
+# A stored path drives the path functions and operators against a jsonb document: each evaluation
+# compiles it (a NULL path is a NULL result).
+statement ok
+CREATE TABLE jpc_docs (id i32 PRIMARY KEY, doc jsonb)
+
+statement ok
+INSERT INTO jpc_docs VALUES (1, '{"a": {"b": [1, 2, 3]}, "n": 5}'), (2, '{"a": 7, "b": [1], "c": [true]}'), (3, '[{"k": "xy"}, {"k": "z"}]')
+
+query IIB nosort
+SELECT d.id, p.id, jsonb_path_query_first(d.doc, p.p) IS NOT NULL FROM jpc_docs d, jpc_paths p WHERE d.doc @? p.p ORDER BY d.id, p.id
+----
+1
+1
+true
+1
+2
+true
+1
+3
+true
+2
+1
+true
+2
+3
+true
+3
+3
+true
+
+query IIB nosort
+SELECT d.id, p.id, d.doc @@ p.p FROM jpc_docs d, jpc_paths p WHERE p.id = 3 ORDER BY d.id
+----
+1
+3
+true
+2
+3
+false
+3
+3
+false
+
+query IT nosort
+SELECT p.id, jsonb_path_query_array(d.doc, p.d) FROM jpc_docs d, jpc_paths p WHERE d.id = 1 ORDER BY p.id
+----
+1
+[[1, 2, 3]]
+2
+NULL
+3
+[]
+4
+[[1, 2, 3], 1, 2, 3]
+
+query IB nosort
+SELECT p.id, jsonb_path_exists(d.doc, p.ps[1]) FROM jpc_docs d, jpc_paths p WHERE d.id = 2 ORDER BY p.id
+----
+1
+true
+2
+false
+3
+NULL
+4
+NULL
+
+query IT nosort
+SELECT p.id, q FROM jpc_docs d, jpc_paths p, jsonb_path_query(d.doc, (p.r).path) q WHERE d.id = 1 ORDER BY p.id, q
+----
+4
+5
+
+# UPDATE through a literal, a runtime cast and an array append; a malformed path is 42601.
+statement ok
+UPDATE jpc_paths SET p = '$ . u [0]', ps = ps || ('$.v' || id::text)::jsonpath WHERE id <= 2
+
+statement ok
+UPDATE jpc_paths SET r = ROW('fourth', (p::text || '.w')::jsonpath) WHERE id = 1
+
+query ITT nosort
+SELECT id, p, ps FROM jpc_paths ORDER BY id
+----
+1
+$."u"[0]
+{"$.\"b\"","strict $.\"c\"[*]","$.\"v1\""}
+2
+$."u"[0]
+{"$.\"x\"",NULL,"$.\"v2\""}
+3
+($."n" == 5)
+{}
+4
+NULL
+NULL
+
+query T nosort
+SELECT r FROM jpc_paths WHERE id = 1
+----
+(fourth,"$.""u""[0].""w""")
+
+statement error 42601
+INSERT INTO jpc_paths (id, p) VALUES (9, '$.(')
+
+statement error 42601
+UPDATE jpc_paths SET p = ('$.' || '(')::jsonpath WHERE id = 1
+
+statement error 42601
+INSERT INTO jpc_paths (id, ps) VALUES (9, '{"$.a", "$ ? ("}')
+
+# CREATE TABLE AS, a materialized view and ADD COLUMN copy or declare jsonpath columns.
+statement ok
+CREATE TABLE jpc_copy AS SELECT id, p, ps, r FROM jpc_paths WHERE id <> 4
+
+query ITTT nosort
+SELECT id, p, ps, r FROM jpc_copy ORDER BY id
+----
+1
+$."u"[0]
+{"$.\"b\"","strict $.\"c\"[*]","$.\"v1\""}
+(fourth,"$.""u""[0].""w""")
+2
+$."u"[0]
+{"$.\"x\"",NULL,"$.\"v2\""}
+(second,)
+3
+($."n" == 5)
+{}
+NULL
+
+statement ok
+CREATE MATERIALIZED VIEW jpc_mv AS SELECT id, d, '$.m'::jsonpath AS m FROM jpc_paths
+
+query ITT nosort
+SELECT id, d, m FROM jpc_mv ORDER BY id
+----
+1
+$."a"."b"
+$."m"
+2
+NULL
+$."m"
+3
+$[*]?(@."k" starts with "x")
+$."m"
+4
+strict $.**{2 to last}
+$."m"
+
+statement ok
+ALTER TABLE jpc_docs ADD COLUMN path jsonpath DEFAULT '$.a'
+
+statement ok
+UPDATE jpc_docs SET path = 'strict $.c' WHERE id = 2
+
+query ITT nosort
+SELECT id, path, jsonb_path_query_array(doc, path) FROM jpc_docs ORDER BY id
+----
+1
+$."a"
+[{"b": [1, 2, 3]}]
+2
+strict $."c"
+[[true]]
+3
+$."a"
+[]
+
+# A path longer than a page is stored through the large-value path and reads back whole.
+statement ok
+INSERT INTO jpc_paths (id, p) VALUES (5, ('$.s ? (@ == "' || repeat('abcdefgh', 600) || '")')::jsonpath)
+
+query II nosort
+SELECT length(p::text), length(replace(p::text, 'abcdefgh', '')) FROM jpc_paths WHERE id = 5
+----
+4815
+15
+
+query B nosort
+SELECT jsonb_path_exists(jsonb_build_object('s', repeat('abcdefgh', 600)), p) FROM jpc_paths WHERE id = 5
+----
+true
+
+# Only IS [NOT] NULL tests a path: = , ORDER BY, GROUP BY, DISTINCT and UNION are 42883.
+query IB nosort
+SELECT id, p IS NULL FROM jpc_paths ORDER BY id
+----
+1
+false
+2
+false
+3
+false
+4
+true
+5
+false
+
+statement error 42883
+SELECT id FROM jpc_paths WHERE p = p
+
+statement error 42883
+SELECT p FROM jpc_paths ORDER BY p
+
+statement error 42883
+SELECT p FROM jpc_paths GROUP BY p
+
+statement error 42883
+SELECT DISTINCT p FROM jpc_paths
+
+statement error 42883
+SELECT p FROM jpc_paths UNION SELECT p FROM jpc_copy
+
+query T rowsort
+SELECT p FROM jpc_paths WHERE id <= 3 UNION ALL SELECT p FROM jpc_copy WHERE id = 3
+----
+$."u"[0]
+$."u"[0]
+($."n" == 5)
+($."n" == 5)
+
+# A bind parameter's text is read through jsonpath_in (api.md §5): stored canonical, 42601 malformed.
+# params: '$ . p [*]'
+statement ok
+INSERT INTO jpc_paths (id, p) VALUES (6, $1)
+
+# params: 'lax $.p'
+query IT nosort
+SELECT id, p FROM jpc_paths WHERE id = 6 AND jsonb_path_exists('{"p": [1]}', $1)
+----
+6
+$."p"[*]
+
+# params: '$.p ? ('
+statement error 42601
+INSERT INTO jpc_paths (id, p) VALUES (7, $1)
+
+# A jsonpath is not keyable: a primary key on one is rejected (0A000 in jed, ledgered).
+statement error 0A000
+CREATE TABLE jpc_key (p jsonpath PRIMARY KEY)

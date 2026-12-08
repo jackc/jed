@@ -636,9 +636,6 @@ fn layout_variable_is_complement_of_fixed() {
     use crate::catalog::ColType;
     use crate::format::{fixed_value_width, is_spillable};
     for st in ScalarType::all() {
-        if st == ScalarType::JsonPath {
-            continue; // not storable as a column
-        }
         let ct = ColType::Scalar(st);
         let fixed = fixed_value_width(&ct).is_some();
         assert_ne!(

@@ -1291,6 +1291,10 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "func.json_object",
     // the jsonpath scalar type (P1a) — literal + compile + canonical render (jsonpath.md).
     "types.jsonpath",
+    // a storable jsonpath (format v75, jsonpath.md §1): a jsonpath column, jsonpath[] column,
+    // composite field and domain base hold the path's canonical text, stored as a json value is;
+    // golden jsonpath_table.jed.
+    "types.jsonpath_storable",
     // the jsonpath query functions (P2) — jsonb_path_exists/query/query_first/query_array (jsonpath.md §5).
     "func.jsonb_path",
     // jsonpath filter expressions `?(predicate)` + the `@?` exists operator (P1b, jsonpath.md §4/§6).

@@ -235,7 +235,11 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // type codes 1–13, 16, 18–20, 23–25 and the per-use host descriptor are retired, and a dependency
 // list's signature types are references too (format.md *Type directory entry*, *Type reference*;
 // layout-classes.md §13.8).
-pub(crate) const FORMAT_VERSION: u16 = 74;
+// v75: storable jsonpath — a jsonpath column, a jsonpath[] column, a composite field and a domain
+// base hold values, each the path's canonical text stored by class varbytes exactly as a json value
+// (0x00 ‖ u16 len ‖ UTF-8, leaf tag 0x05 inline, overflow + LZ4); a non-UTF-8 text is XX001; no
+// other byte changes (spec/fileformat/format.md v75; jsonpath.md §1).
+pub(crate) const FORMAT_VERSION: u16 = 75;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -1453,10 +1457,10 @@ fn encode_scalar(ty: ScalarType, v: &Value) -> Vec<u8> {
         Value::Array(_) => panic!("BUG: an array value reached the scalar codec"),
         // A range value is not storable yet (R2 adds the range codec); it never reaches here.
         Value::Range(_) => panic!("BUG: a range value reached the scalar codec (R2)"),
-        Value::JsonPath(_) => panic!("BUG: a jsonpath value reached the scalar codec"),
         Value::Enum(_) => panic!("BUG: an enum value reached the scalar codec"),
-        // json: the verbatim text body, length-prefixed exactly like `text` (spec/design/json.md §4).
-        Value::Json(s) => {
+        // json: the verbatim text body, length-prefixed exactly like `text` (spec/design/json.md §4);
+        // jsonpath: its canonical text, stored exactly as json's (jsonpath.md §1, format v75).
+        Value::Json(s) | Value::JsonPath(s) => {
             let bytes = s.as_bytes();
             let mut out = Vec::with_capacity(3 + bytes.len());
             out.push(0x00); // present
@@ -1618,7 +1622,9 @@ fn value_facts(ty: &ColType, v: &Value) -> (usize, usize) {
         }
         // A leaf stores an inline text / bytea / json value as a tag and its bytes (format.md
         // "Leaf node"); the payload is the bytes: no encoding is needed to size them.
-        Value::Text(s) | Value::Bpchar(s) | Value::Json(s) if string_payload(ty) => {
+        Value::Text(s) | Value::Bpchar(s) | Value::Json(s) | Value::JsonPath(s)
+            if string_payload(ty) =>
+        {
             (1 + s.len(), s.len())
         }
         Value::Bytea(b) if string_payload(ty) => (1 + b.len(), b.len()),
@@ -2059,8 +2065,9 @@ fn value_payload(ty: &ColType, v: &Value) -> Vec<u8> {
         (ColType::Host(_) | ColType::Scalar(_), Value::Bytea(b)) => b.clone(),
         (ColType::Host(_), Value::Host(h)) => h.body().to_vec(),
         // json's payload is the verbatim UTF-8 (no length prefix — the chain tracks its own length,
-        // exactly like text); jsonb's payload is the tagged-node tree body (spec/design/json.md §4/§2).
-        (ColType::Scalar(_), Value::Json(s)) => s.as_bytes().to_vec(),
+        // exactly like text), jsonpath's its canonical text; jsonb's payload is the tagged-node tree body
+        // (spec/design/json.md §4/§2, jsonpath.md §1).
+        (ColType::Scalar(_), Value::Json(s) | Value::JsonPath(s)) => s.as_bytes().to_vec(),
         (ColType::Scalar(_), Value::Jsonb(n)) => {
             let mut out = Vec::new();
             encode_jsonb_body(n, &mut out);
@@ -2086,9 +2093,10 @@ fn value_payload(ty: &ColType, v: &Value) -> Vec<u8> {
 /// `json` body — and built otherwise, so a large string is read in place rather than copied.
 fn payload_bytes<'v>(ty: &ColType, v: &'v Value) -> Cow<'v, [u8]> {
     match (ty, v) {
-        (ColType::Scalar(_), Value::Text(s) | Value::Bpchar(s) | Value::Json(s)) => {
-            Cow::Borrowed(s.as_bytes())
-        }
+        (
+            ColType::Scalar(_),
+            Value::Text(s) | Value::Bpchar(s) | Value::Json(s) | Value::JsonPath(s),
+        ) => Cow::Borrowed(s.as_bytes()),
         (ColType::Host(_) | ColType::Scalar(_), Value::Bytea(b)) => Cow::Borrowed(b),
         (ColType::Host(_), Value::Host(h)) => Cow::Borrowed(h.body()),
         _ => Cow::Owned(value_payload(ty, v)),
@@ -2115,6 +2123,12 @@ fn value_from_payload(ty: &ColType, payload: Vec<u8>) -> Result<Value> {
         ColType::Scalar(s) if s.is_json() => {
             let str = String::from_utf8(payload).map_err(|_| corrupt("non-UTF-8 json value"))?;
             Ok(Value::Json(str))
+        }
+        // A stored jsonpath is its canonical text, UTF-8 checked and not compiled (jsonpath.md §1).
+        ColType::Scalar(ScalarType::JsonPath) => {
+            let str =
+                String::from_utf8(payload).map_err(|_| corrupt("non-UTF-8 jsonpath value"))?;
+            Ok(Value::JsonPath(str))
         }
         ColType::Scalar(s) if s.is_jsonb() => {
             let mut pos = 0usize;
@@ -10151,9 +10165,6 @@ fn read_inline_scalar(
     mode: DecodeMode,
 ) -> Result<Value> {
     match ty {
-        // `jsonpath` reserves a type code but has no value codec; a catalog naming it for a column,
-        // field, or element is corrupt.
-        ScalarType::JsonPath => Err(corrupt("a stored body holds a jsonpath value")),
         ScalarType::Text | ScalarType::Bpchar => {
             let len = read_u16(buf, pos)? as usize;
             let bytes = take(buf, pos, len)?;
@@ -10196,6 +10207,18 @@ fn read_inline_scalar(
             let s =
                 String::from_utf8(bytes.to_vec()).map_err(|_| corrupt("non-UTF-8 json value"))?;
             Ok(Value::Json(s))
+        }
+        ScalarType::JsonPath => {
+            // jsonpath: its canonical text in json's form, UTF-8 checked and not compiled
+            // (jsonpath.md §1, format v75).
+            let len = read_u16(buf, pos)? as usize;
+            let bytes = take(buf, pos, len)?;
+            if !mode.constructs() {
+                return Ok(Value::Null); // skip: no alloc, no UTF-8 validation
+            }
+            let s = String::from_utf8(bytes.to_vec())
+                .map_err(|_| corrupt("non-UTF-8 jsonpath value"))?;
+            Ok(Value::JsonPath(s))
         }
         ScalarType::Jsonb => {
             // jsonb: the self-delimiting tagged-node tree (spec/design/json.md §2).

@@ -348,6 +348,20 @@ func jsonTableDB(t *testing.T) *Session {
 	return db
 }
 
+// jsonpathTableDB has jsonpath values (format v75, spec/design/jsonpath.md §1): a jsonpath column, a
+// jsonpath[] column and a composite field of jsonpath, each stored as the path's canonical text exactly
+// as a json value is. The inputs are not canonical ('$.a' is stored as $."a"), so this pins that the
+// stored text is the compiler's rendering. Pins jsonpath_table.jed.
+func jsonpathTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE TYPE pathrow AS (label text, path jsonpath)")
+	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, p jsonpath, ps jsonpath[], r pathrow)")
+	run(t, db, `INSERT INTO t VALUES (1, '$.a', '{"$.b","strict $.c[*]"}', ROW('x', '$ ? (@ > 1)'))`)
+	run(t, db, "INSERT INTO t VALUES (2, NULL, '{}', NULL)")
+	run(t, db, `INSERT INTO t VALUES (3, 'lax $.a.b[1 to last]', '{"$.x",NULL}', ROW('y', NULL))`)
+	return db
+}
+
 // jsonbTableDB has a jsonb column (the canonical tagged-node tree, type_code 19 —
 // spec/design/json.md §2). The rows exercise every node tag: an object (ntagObject) with a number
 // (ntagNumber), a nested array (ntagArray) of a boolean (ntagTrue) and JSON null (ntagNull); a bare
@@ -1556,6 +1570,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"collation_array_table.jed", collationArrayTableDB},
 		{"json_table.jed", jsonTableDB},
 		{"jsonb_table.jed", jsonbTableDB},
+		{"jsonpath_table.jed", jsonpathTableDB},
 		{"tall_tree.jed", tallTreeDB},
 		{"max_sep_table.jed", maxSepTableDB},
 	}
@@ -1665,6 +1680,7 @@ func TestReadGoldensReproducesRows(t *testing.T) {
 		{"collation_array_table.jed", collationArrayTableDB, "t"},
 		{"json_table.jed", jsonTableDB, "t"},
 		{"jsonb_table.jed", jsonbTableDB, "t"},
+		{"jsonpath_table.jed", jsonpathTableDB, "t"},
 		{"tall_tree.jed", tallTreeDB, "t"},
 		{"max_sep_table.jed", maxSepTableDB, "m"},
 		{"torn_meta_slot0.jed", pkTableDB, "t"},

@@ -314,7 +314,8 @@ func TestHostLaneEveryFormRoundTrips(t *testing.T) {
 	}
 	for _, c := range []struct{ sql, want string }{
 		{`SELECT lane_json('{"b": 1,  "a": [2]}')`, `{"b": 1,  "a": [2]}`},
-		{"SELECT lane_jsonpath('$.a[*]')", "$.a[*]"},
+		// A jsonpath result is read through jsonpath_in: its canonical text (extensibility.md §4.2).
+		{"SELECT lane_jsonpath('$.a[*]')", `$."a"[*]`},
 	} {
 		if got := oneVal(t, s, c.sql); got.String() != c.want {
 			t.Fatalf("%s = %v, want %s", c.sql, got, c.want)
@@ -415,7 +416,9 @@ func TestHostLaneTextResultIsUTF8Checked(t *testing.T) {
 			case 4:
 				out.Var[i] = []byte{'a', 0, 'b'}
 			default:
-				out.Var[i] = []byte("ok")
+				// Valid text of every result type: a json or jsonpath result is then read through
+				// its type's input after the UTF-8 check (extensibility.md §4.2).
+				out.Var[i] = []byte("1")
 			}
 		}
 		return nil

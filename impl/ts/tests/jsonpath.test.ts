@@ -1,7 +1,8 @@
 // The `jsonpath` type (spec/design/jsonpath.md) — the per-core checks the conformance corpus cannot
 // express (CLAUDE.md §10): the deliberate PG divergences (the unsupported constructs are 0A000 and
-// ARE-only like_regex patterns 2201B, where PG compiles them; a jsonpath is non-comparable / a
-// jsonpath column is 0A000; an item method reads a string with jed's own number grammar). The agreeing behavior (the canonical render, malformed →
+// ARE-only like_regex patterns 2201B, where PG compiles them; a jsonpath is non-comparable; an item
+// method reads a string with jed's own number grammar). A jsonpath column (format v75) is in
+// suites/json/jsonpath_column.test. The agreeing behavior (the canonical render, malformed →
 // 42601, the item methods) is oracle-clean in suites/json/jsonpath_literal.test and
 // jsonpath_methods.test. Mirrors impl/rust/tests/jsonpath.rs.
 
@@ -77,16 +78,6 @@ test("jsonpath is not comparable", () => {
   assert.equal(
     errCode(() => db.execute("SELECT '$.a'::jsonpath < '$.b'::jsonpath")),
     "42883",
-  );
-});
-
-// A `jsonpath` COLUMN is 0A000 — jsonpath is literal-only this slice (P1a, like a J0-stage json
-// column). PostgreSQL allows a jsonpath column, so this is a documented divergence.
-test("jsonpath column is unsupported", () => {
-  const db = dbWith([]);
-  assert.equal(
-    errCode(() => db.execute("CREATE TABLE t (p jsonpath)")),
-    "0A000",
   );
 });
 

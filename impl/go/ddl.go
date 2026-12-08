@@ -931,12 +931,6 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			if err != nil {
 				return outcome{}, err
 			}
-			// jsonpath is literal-only this slice (P1a) — a jsonpath COLUMN is 0A000, like a J0-stage
-			// json column (a storable jsonpath is a follow-on): the staged limitation its preloaded
-			// entry records (layout-classes.md §13.7 7j item 2).
-			if !ty.columnStorable() {
-				return outcome{}, newError(FeatureNotSupported, "a jsonpath column is not supported yet")
-			}
 			colType = scalarT(ty)
 			decimal = tm.Decimal
 			varcharLen = tm.VarcharLen
@@ -4016,10 +4010,6 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 		s, tm, err := resolveTypeAndTypmod(def.TypeName, def.TypeMod)
 		if err != nil {
 			return catColumn{}, err
-		}
-		if !s.columnStorable() {
-			// jsonpath's staged limitation (layout-classes.md §13.7 7j item 2).
-			return catColumn{}, newError(FeatureNotSupported, "a jsonpath column is not supported yet")
 		}
 		ty, decimal, varcharLen, temporal = scalarT(s), tm.Decimal, tm.VarcharLen, tm.Temporal
 	} else if ut, ok := db.readSnap().userType(def.TypeName); ok {

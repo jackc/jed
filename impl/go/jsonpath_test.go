@@ -2,10 +2,10 @@ package jed
 
 // The jsonpath type (spec/design/jsonpath.md) — the per-core checks the conformance corpus cannot
 // express (CLAUDE.md §10): the deliberate PG divergences (the deferred constructs are 0A000, where PG
-// compiles them; a jsonpath is non-comparable / a jsonpath column is 0A000; an item method reads a
-// string with jed's own number grammar). The agreeing behavior (the canonical render, malformed →
-// 42601, the item methods) is oracle-clean in suites/json/jsonpath_literal.test and
-// jsonpath_methods.test. Mirrors impl/rust/tests/jsonpath.rs.
+// compiles them; a jsonpath is non-comparable; an item method reads a string with jed's own number
+// grammar). A jsonpath column (format v75) is in suites/json/jsonpath_column.test. The agreeing
+// behavior (the canonical render, malformed → 42601, the item methods) is oracle-clean in
+// suites/json/jsonpath_literal.test and jsonpath_methods.test. Mirrors impl/rust/tests/jsonpath.rs.
 
 import "testing"
 
@@ -72,16 +72,6 @@ func TestJsonpathIsNotComparable(t *testing.T) {
 	}
 	if got := jpErr(t, db, "SELECT '$.a'::jsonpath < '$.b'::jsonpath"); got != "42883" {
 		t.Errorf("jsonpath < jsonpath should be 42883, got %s", got)
-	}
-}
-
-// A jsonpath COLUMN is 0A000 — jsonpath is literal-only this slice (P1a, like a J0-stage json
-// column). PostgreSQL allows a jsonpath column, so this is a documented divergence.
-func TestJsonpathColumnIsUnsupported(t *testing.T) {
-	t.Parallel()
-	db := mustSession(memDB(), SessionOptions{})
-	if got := jpErr(t, db, "CREATE TABLE t (p jsonpath)"); got != "0A000" {
-		t.Errorf("a jsonpath column should be 0A000, got %s", got)
 	}
 }
 

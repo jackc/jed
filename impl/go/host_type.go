@@ -364,10 +364,6 @@ type hostTypeEntry struct {
 	// type.
 	jsonbInput  func(text string) (JSONNode, error)
 	jsonbOutput func(v *JSONNode) string
-	// notStorable is a staged limitation of the preloaded jsonpath alone (layout-classes.md §13.7 7j
-	// item 2): a table column of the type is 0A000 until the storable jsonpath column lands. It is
-	// not a property a host can register (every host type is storable); false for every other type.
-	notStorable bool
 	// decimalInput, decimalOutput, intervalInput and intervalOutput are the preloaded decimal's and
 	// interval's input and output (layout-classes.md §13.7 7h): their values stay inline
 	// (ValDecimal, ValInterval), and no host type claims either class, so they have no API type.
@@ -661,7 +657,8 @@ func newPreloadedIntervalType() *hostTypeEntry {
 // 22P05 texts; jsonbOut: the canonical rendering, json.md §2, §6.2) and jsonpath_in / jsonpath_out
 // (compile: the jsonpath compiler with its 42601, 22P02 and 0A000 texts, under the ASCII casing
 // table as the type-level input reads no environment; the canonical render, jsonpath.md §2, §2.3).
-// jsonpath's entry records its staged limitation (notStorable, 7j item 2). Interned seventeenth to
+// Every one is storable: a jsonpath value is stored as its canonical text, as json's (jsonpath.md
+// §1, format v75). Interned seventeenth to
 // nineteenth. Their values stay inline (ValJSON, ValJSONB, ValJSONPath), so the entries are
 // type-level only: no engine path calls this input or output, and the operators, functions, casts,
 // the jsonpath compiler and evaluator and the GIN jsonb_ops terms stay intrinsic (7j item 4).
@@ -707,18 +704,9 @@ func newPreloadedJsonpathType() *hostTypeEntry {
 		return jp.Render(), nil
 	}
 	e.stringOutput = func(v string) string { return v }
-	e.notStorable = true
 	e.inline = true
 	e.internID()
 	return e
-}
-
-// columnStorable reports a scalar a table column may be declared of: every built-in scalar but one
-// whose preloaded entry records the staged not-storable limitation (jsonpath, layout-classes.md
-// §13.7 7j item 2). Read by the DDL that declares a column, never per value.
-func (st scalarType) columnStorable() bool {
-	e := preloadedOfScalar(st)
-	return e == nil || !e.notStorable
 }
 
 // preloadedOfScalar is the preloaded type the catalog family of scalar st names (uuidHostType for
@@ -968,7 +956,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		name: e.name, componentID: e.componentID, version: e.version, input: e.input,
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
 		boolInput: e.boolInput, boolOutput: e.boolOutput, floatInput: e.floatInput, floatOutput: e.floatOutput,
-		stringInput: e.stringInput, stringOutput: e.stringOutput, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput, notStorable: e.notStorable,
+		stringInput: e.stringInput, stringOutput: e.stringOutput, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput,
 		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
 		widthOfTypmod: e.widthOfTypmod, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, isPreloaded: e.isPreloaded,
 		family: e.family, scalar: e.scalar, inline: e.inline,

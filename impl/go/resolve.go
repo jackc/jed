@@ -1209,18 +1209,22 @@ func bindParamsWithLabels(supplied []Value, types []colType, labels []string, iz
 	for i, ty := range types {
 		var v Value
 		var err error
-		if err := checkHostParam(supplied[i]); err != nil {
+		sv := supplied[i]
+		if err := checkHostParam(sv); err != nil {
+			return nil, err
+		}
+		if sv, err = readHostJSONParam(sv, iz); err != nil {
 			return nil, err
 		}
 		if ty.isScalar() {
 			// A text value bound to a timestamptz parameter reads an offset-less string in the session
 			// zone, as PostgreSQL's text-format parameter input does (timezones.md §9.3).
-			v, err = hostTimeParam(supplied[i], &ty.Scalar)
+			v, err = hostTimeParam(sv, &ty.Scalar)
 			if err == nil {
 				v, err = storeValue(v, ty.Scalar, typmod{}, false, labels[i], iz)
 			}
 		} else {
-			v, err = hostTimeArrayParam(supplied[i], ty)
+			v, err = hostTimeArrayParam(sv, ty)
 			if err == nil {
 				v, err = bindContainerParam(v, ty, labels[i], iz)
 			}
@@ -1265,6 +1269,110 @@ func checkHostParam(v Value) error {
 		}
 	}
 	return nil
+}
+
+// readHostJSONParam reads every json, jsonb and jsonpath value in a supplied parameter (at any depth
+// of an array or composite) through its type's input, as a string literal assigned to the type is
+// (api.md §5): a json value's text is checked by json_in (22P02), a jsonb value is rebuilt by jsonb_in
+// from its text, and a jsonpath value is compiled by jsonpath_in and replaced by its canonical text
+// (42601). So no malformed json, non-canonical jsonb or non-canonical jsonpath from the host is ever
+// evaluated or stored. Any other value is returned as is, with no copy.
+func readHostJSONParam(v Value, iz *inputZone) (Value, error) {
+	out, _, err := readHostJSONIn(v, iz)
+	return out, err
+}
+
+// readHostJSONIn is readHostJSONParam, reporting whether the value changed (a container is rebuilt
+// only then).
+func readHostJSONIn(v Value, iz *inputZone) (Value, bool, error) {
+	switch v.kind {
+	case ValJSON, ValJSONPath:
+		r, err := readHostJSONValue(v, iz)
+		if err != nil {
+			return Value{}, false, err
+		}
+		return r, v.kind == ValJSONPath && r.str() != v.str(), nil
+	case ValJSONB:
+		node, err := jsonbIn(jsonbOut(v.jsonb()))
+		if err != nil {
+			return Value{}, false, err
+		}
+		return JSONBValue(node), true, nil
+	case ValArray:
+		a := v.arrayVal()
+		out, changed, err := readHostJSONList(a.Elements, iz)
+		if err != nil || !changed {
+			return v, false, err
+		}
+		return arrayValueOf(&ArrayVal{Dims: a.Dims, Lbounds: a.Lbounds, Elements: out}), true, nil
+	case ValComposite:
+		out, changed, err := readHostJSONList(*v.composite(), iz)
+		if err != nil || !changed {
+			return v, false, err
+		}
+		return CompositeValue(out), true, nil
+	}
+	// A range's bounds are never json values: no range type over one exists.
+	return v, false, nil
+}
+
+// readHostJSONList is readHostJSONIn over a container's values: a new slice when any changed.
+func readHostJSONList(vals []Value, iz *inputZone) ([]Value, bool, error) {
+	var out []Value
+	for i, e := range vals {
+		r, changed, err := readHostJSONIn(e, iz)
+		if err != nil {
+			return nil, false, err
+		}
+		if changed && out == nil {
+			out = append(make([]Value, 0, len(vals)), vals[:i]...)
+		}
+		if out != nil {
+			out = append(out, r)
+		}
+	}
+	return out, out != nil, nil
+}
+
+// readHostJSONValue reads a json or jsonpath value from the host — a bind parameter or a host
+// function's result — through its type's input (api.md §5, extensibility.md §4.2): json_in checks a
+// json value's text (22P02 with its texts) and keeps it verbatim; jsonpath_in compiles a jsonpath value
+// and replaces it by its canonical text (42601 for a malformed path, jsonpath.md §1). Any other value
+// is returned as is.
+func readHostJSONValue(v Value, iz *inputZone) (Value, error) {
+	switch v.kind {
+	case ValJSON:
+		if err := validateJSON(v.str()); err != nil {
+			return Value{}, err
+		}
+		return v, nil
+	case ValJSONPath:
+		r, err := jsonpathIn(v.str(), iz)
+		if err != nil {
+			return Value{}, err
+		}
+		if r.str() == v.str() {
+			return v, nil
+		}
+		return r, nil
+	}
+	return v, nil
+}
+
+// jsonpathIn is jsonpath_in (jsonpath.md §1, §2): text compiled to a path and kept as the path's
+// canonical text; a malformed path is 42601. It is the input of every jsonpath value that does not
+// come from a compiled literal or cast — a string assigned to a jsonpath column or parameter, and a
+// host's value. iz supplies the session's casing table (nil: the ASCII table, as the type-level input).
+func jsonpathIn(text string, iz *inputZone) (Value, error) {
+	var prop *propertyTable
+	if iz != nil {
+		prop = iz.prop
+	}
+	jp, err := compile(text, prop)
+	if err != nil {
+		return Value{}, err
+	}
+	return JSONPathValue(jp.Render()), nil
 }
 
 // hostTimeArrayParam is hostTimeParam for a container parameter: a one-dimensional array bound from

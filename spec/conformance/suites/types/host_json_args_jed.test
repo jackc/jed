@@ -2,10 +2,11 @@
 # may be a host function's parameter, json, jsonb and jsonpath included, through the `layouts` test
 # extension's json_size(json), jsonb_count(jsonb) and path_size(jsonpath) (each → i64). A slot of the
 # type takes a column of it, a domain over it, a cast or an expression of it, a bare string literal
-# read by the type's input (malformed json 22P02, a malformed path 42601), NULL and a bind parameter.
+# read by the type's input (malformed json 22P02, a malformed path 42601), NULL and a bind parameter
+# (its text read by the type's input too).
 # Another json type, or text, stays 42883: no implicit cast reaches the slot, as in PostgreSQL.
 # jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
-# requires: host.json_args, host.types, harness.params, types.domain, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, query.explain, cast.explicit, cast.string_literal, types.i32, types.text, types.json, types.jsonb, types.jsonpath, types.json_casts, func.jsonb_access, func.jsonb_mutate, func.json_builders, resource.cost_metering
+# requires: host.json_args, host.types, harness.params, types.domain, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, query.explain, cast.explicit, cast.string_literal, types.i32, types.text, types.json, types.jsonb, types.jsonpath, types.json_casts, func.jsonb_path, func.jsonb_access, func.jsonb_mutate, func.json_builders, resource.cost_metering
 # load-extension: layouts
 
 statement ok
@@ -133,6 +134,34 @@ NULL
 # params: '[1,'
 statement error 22P02
 SELECT jsonb_count($1)
+
+# A text value bound to a jsonpath parameter is read through jsonpath_in, as a string literal is
+# (api.md §5): compiled, and the host function receives its canonical text ($."a b"[*], 10 bytes); a
+# malformed path is 42601, a malformed json text 22P02.
+# params: '$ . "a b" [*]'
+query I nosort
+SELECT path_size($1)
+----
+10
+
+# params: 'lax $.a ? (@ > 0)'
+query BB nosort
+SELECT jsonb_path_exists('{"a": 1}', $1), '{"a": [0]}'::jsonb @? $1
+----
+true
+false
+
+# params: '$.a['
+statement error 42601
+SELECT path_size($1)
+
+# params: '$ ? ('
+statement error 42601
+SELECT jsonb_path_exists('{}', $1)
+
+# params: '{"a":'
+statement error 22P02
+SELECT json_size($1)
 
 # ---- another json type, or text: no implicit cast -----------------------------------------------------
 

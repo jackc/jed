@@ -1666,6 +1666,12 @@ file = "json/jsonpath_predicates.test"
 sql = "SELECT '(exists ($[*])).type()'::jsonpath, '(($ > 1) is unknown).type()'::jsonpath, '(!($ > 1)).type()'::jsonpath"
 reason = "jed keeps the parentheses that make `exists (…)`, `(…) is unknown`, and `!(…)` the operand of the accessors after them: `(exists ($[*])).type()`. PostgreSQL's printJsonPathItem prints these predicates without outer brackets, so it renders `exists ($[*]).type()`, `($ > 1) is unknown.type()`, and `!($ > 1).type()`, none of which parse. jed evaluates a jsonpath from its canonical text (jsonpath.md §1), so the text must read back as the same path (jsonpath.md §2.3)."
 
+# --- a jsonpath key: rejected as json's is (jsonpath.md §1).
+[[override]]
+file = "json/jsonpath_column.test"
+sql = "CREATE TABLE jpc_key (p jsonpath PRIMARY KEY)"
+reason = "jed: a jsonpath has no equality, so it has no key: a primary-key, unique or index key of one is 0A000, as for json (jsonpath.md §1, layout-classes.md §13.3 item 4). PostgreSQL ships no btree operator class for jsonpath and reports 42704 (data type jsonpath has no default operator class for access method btree). Both reject; the codes differ."
+
 # --- jsonpath datetime item methods: not supported by decision (jsonpath.md §3.1).
 [[override]]
 file = "json/json_datetime_extract.test"

@@ -543,7 +543,8 @@ test("every lane form round-trips", () => {
   }
   for (const c of [
     { sql: `SELECT lane_json('{"b": 1,  "a": [2]}')`, want: `{"b": 1,  "a": [2]}` },
-    { sql: "SELECT lane_jsonpath('$.a[*]')", want: "$.a[*]" },
+    // A jsonpath result is read through jsonpath_in: its canonical text (extensibility.md §4.2).
+    { sql: "SELECT lane_jsonpath('$.a[*]')", want: '$."a"[*]' },
   ]) {
     assert.equal(show(oneVal(s, c.sql)), c.want, c.sql);
   }
@@ -643,7 +644,9 @@ test("a text-family lane result is UTF-8 checked", () => {
     for (let i = 0; i < a.length; i++) {
       if (a[i] === 3n) o[i] = new Uint8Array([0x61, 0xc3, 0x28]);
       else if (a[i] === 4n) o[i] = new Uint8Array([0x61, 0, 0x62]);
-      else o[i] = new TextEncoder().encode("ok");
+      // Valid text of every result type: a json or jsonpath result is then read through its type's
+      // input after the UTF-8 check (extensibility.md §4.2).
+      else o[i] = new TextEncoder().encode("1");
     }
   };
   const b = Environment.builder();
