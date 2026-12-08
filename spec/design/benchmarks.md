@@ -2682,6 +2682,11 @@ every one within −0.5% … +3.7%, except TS `uuid_order_by_limit`, which is bi
 (about 19 ms or 59 ms per run; five more runs each: base 19.0–64.0 ms, after 18.9–60.3 ms), not the
 change.
 
+The common-type literal change (`f68aee7d3`, which reworks set-operation conversion) was measured on
+the set-operation lanes and `point_lookup_pk`, three alternating runs each pinned to one core against
+`0c3405085` over the v75 datasets: `text_union`, `text_distinct`, `setop_pushdown_pk`,
+`setop_pushdown_pk_residual` and `point_lookup_pk` are within −0.8% … +2.1% in every core.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
