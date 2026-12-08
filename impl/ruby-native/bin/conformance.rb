@@ -173,6 +173,10 @@ class NativeCorpus
   def run
     corpus = ENV.fetch('JED_NATIVE_CORPUS_ROOT', File.join(ROOT, 'spec/conformance/suites'))
     paths = Dir[File.join(corpus, '**/*.test')].sort.select { |p| p.include?(@filter) }
+    if (shard = ENV['JED_NATIVE_SHARD'])
+      index, count = shard.split('/').map { |v| Integer(v) }
+      paths = paths.each_with_index.select { |_, i| i % count == index }.map(&:first)
+    end
     abort "no corpus paths match #{@filter.inspect}" if paths.empty?
     abort "unknown storage mode #{@mode.inspect}" unless %w[memory disk].include?(@mode)
     locking = ENV.fetch('JED_NATIVE_LOCKING', 'auto')
