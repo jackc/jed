@@ -658,8 +658,13 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     Bench: `cold_open_pk*` +1–3% (the directory resolves once per open); Rust `json_float_render`
     +5.2% pinned, not profiled.
   - [ ] Step 9 — casts through the registry: built-in casts become preloaded cast entries; an
-    additive explicit or assignment host cast between two built-in types (§14 item 12; no format
-    change). _(size: M)_
+    additive explicit or assignment host cast between two built-in types (§13.9, §14 item 12; no
+    format change). _(size: M)_ Go and spec landed (casts.toml gained the six json rows;
+    `types/host_builtin_cast_jed.test`, capability `host.builtin_casts`); Rust and TS next.
+    - [ ] _follow-on (found in step 9):_ an element-wise array cast through a registered cast's
+      function (a host element, or a registered pair of built-in types) in an index expression or
+      CHECK records no dependency and skips the immutability gate (the walk sees only `reHostFunc`
+      nodes, not a `reArrayCast`'s element function).
   - [ ] SIMD column kernels — per-core, any time after step 1; the route per core is an open
     decision (its §14 item 4).
 

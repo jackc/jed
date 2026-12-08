@@ -22,7 +22,10 @@ On the same environment builder, a host also registers:
 
 - **Casts** between its types and other types, as implicit, assignment or explicit casts, each
   computed by a registered host function. Every host type also casts to and from `text` through
-  its output and input.
+  its output and input. A host may also add an explicit or assignment cast between two built-in
+  types that have none, such as `boolean` to `numeric`: it only makes statements that failed work.
+  Registering one for a pair that already has a cast is `42710`, and an implicit one between two
+  built-in types is `0A000`.
 - **Operators**: overloads of jed's existing binary operator symbols (`&&`, `<<`, `+`, `||`, …, and
   the `<<=` / `>>=` tokens that exist for this purpose) over the host's types, each bound to a
   registered host function. The comparisons `=`, `<`, … are not overloadable; they compare bodies,

@@ -3379,10 +3379,24 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				}
 				srcS, srcScalar := resolvedToScalar(*ity.elem)
 				tgtScalar := !elemCol.Composite && elemCol.Elem == nil && elemCol.RangeElem == nil
-				if srcScalar && tgtScalar && scalarPairCastable(srcS, elemCol.Scalar) {
-					// timestamptz elements render in the session zone (STABLE).
-					params.nonimmutable = params.nonimmutable || (srcS == scalarTimestamptz && elemCol.Scalar.IsText())
-					return arrayCast(rinner), resultRT, nil
+				if srcScalar && tgtScalar {
+					// The element pair's entry in the cast registry (layout-classes.md §13.9): a
+					// preloaded one casts each element by the scalar element cast (the pairs
+					// scalarPairCastable admits), a registered one by its function.
+					reg := hostRegistryOf(s)
+					if ce, ok := reg.lookupCast(scalarSig(srcS), scalarSig(elemCol.Scalar)); ok {
+						if ce.preloaded() && scalarPairCastable(srcS, elemCol.Scalar) {
+							// timestamptz elements render in the session zone (STABLE).
+							params.nonimmutable = params.nonimmutable || (srcS == scalarTimestamptz && elemCol.Scalar.IsText())
+							return arrayCast(rinner), resultRT, nil
+						}
+						if !ce.preloaded() {
+							node := arrayCast(rinner)
+							// As resolveHostArrayCast's element call.
+							node.hostElemMode, node.hostElemFn = hostElemCall, ce.host.fn
+							return node, resultRT, nil
+						}
+					}
 				}
 				// A composite element on either side is the deferred composite cast surface (0A000).
 				if !srcScalar || elemCol.Composite {

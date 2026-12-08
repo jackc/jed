@@ -1713,9 +1713,12 @@ aggregate's. The folding rules, options and registration errors are in
 ### Host types, casts, operators and GiST opclasses
 
 The same builder registers host **types** (`RegisterType` / `register_type` / `registerType`), casts
-(`RegisterCast`), operators over existing binary symbols (`RegisterOperator`) and a GiST operator
-class per type (`RegisterGistOpclass`), and the value API gains a host kind (`ValHost` /
-`Value::Host` / `{ kind: "host" }`). The contract, per-core names and errors are in
+(`RegisterCast` / `register_cast` / `registerCast`), operators over existing binary symbols
+(`RegisterOperator`) and a GiST operator class per type (`RegisterGistOpclass`), and the value API
+gains a host kind (`ValHost` / `Value::Host` / `{ kind: "host" }`). A cast may name two built-in
+types when the pair has no cast and its context is explicit or assignment (`42710` for a pair that
+has one, `0A000` for an implicit one — [host-types.md §5.2](host-types.md),
+[layout-classes.md §13.9](layout-classes.md)). The contract, per-core names and errors are in
 [host-types.md](host-types.md); each core ships PostgreSQL's `inet`/`cidr` as an example extension
 built only on that surface (Go `hostext/inet`, Rust `jed::hostext::inet`, TS `hostext/inet`).
 A type may claim a layout class other than `varbytes` ([host-types.md §2.1](host-types.md)): Go

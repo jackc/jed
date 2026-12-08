@@ -794,6 +794,8 @@ var supportedCapabilities = []string{
 	// Host lane kernels (extensibility.md §4.2.1 "Lane kernels").
 	"host.lane_kernels",
 	"host.aggregates",
+	// Host casts between two built-in types (layout-classes.md §13.9).
+	"host.builtin_casts",
 	"func.local_clock",
 	"grammar.datetime_typmod_zone_literal",
 	// interval ± interval → interval and unary minus (interval.md §5).

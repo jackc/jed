@@ -572,9 +572,15 @@ exactly that one-argument signature:
 register_cast(source, target, function_name, context)   -- context: explicit | assignment | implicit
 ```
 
-At least one of `source` and `target` must be a host type (decided to change at
-[layout-classes.md](layout-classes.md) step 9, §14 item 12: an additive explicit or assignment cast
-between two built-in types). A registered cast **replaces** the I/O
+`source` and `target` may be any two scalar types, host or built-in (a preloaded type is a
+built-in type, §2.2). Between two **built-in** types a cast is accepted only for a pair that has
+no cast — no row of [casts.toml](../types/casts.toml) and none registered — and only in the
+`explicit` or `assignment` context ([layout-classes.md §13.9](layout-classes.md)): it is purely
+additive, so a statement that ran before keeps its meaning and only a statement that failed gains
+one. Such a cast is an entry of the same cast registry as jed's own casts and behaves as every
+registered cast below does (`boolean → decimal` explicit and `i16 → boolean` assignment in the
+§11.1 extension). An `implicit` one is refused, since it could change which overload or common type
+an existing statement resolves to. A registered cast **replaces** the I/O
 cast of the same pair (so a host can make `inet::text` render differently from the output, as
 PostgreSQL's `text(inet)` cast does). The cast takes the function's volatility, cost and identity;
 a persisted expression containing it records the function as a dependency
@@ -628,15 +634,15 @@ when an implicit cast `S → B` is registered for a type `B` of the slot's famil
 than one type of the family, the slot does not admit `S`. A built-in operator's operand takes no
 such conversion (§12).
 
-**Registration errors:**
+**Registration errors**, checked in this order:
 
 | Case | SQLSTATE |
 |---|---|
 | An unknown type name | `42704` |
-| Neither type is a host type | `0A000` |
 | `source` equals `target` | `42P17` |
 | No registered function of that name taking exactly (`source`) and returning `target` | `42883` |
-| A second cast for the same (`source`, `target`) | `42710` |
+| The pair already has a cast: a second registration, or two built-in types with a casts.toml row, in any context | `42710` *cast from type S to type T already exists* |
+| An `implicit` cast between two built-in types | `0A000` *an implicit cast between two built-in types is not supported* |
 
 ### 5.3 Unifying a host type with other types
 
@@ -1027,10 +1033,16 @@ input does not check an `ord16` or `ord32` value's range: that is the engine's c
 | `flag_value(flag)` → `bool` | the value |
 | `flag_from_int(i64)` → `flag` | the integer built as an integer-class value of `flag` (Go `HostIntValue("flag", n)`), so the engine's `22000` applies |
 | `ord_from_bool(bool)` → `ord64` | the boolean built as a `bool`-class value of `ord64` (Go `HostBoolValue("ord64", b)`), so the engine's `22000` applies |
+| `bool_to_decimal(bool)` → `decimal` | `1` for true, `0` for false |
+| `i16_to_bool(i16)` → `bool` | true for a nonzero value, false for zero |
 
 **Casts:** `i64 → ord64` assignment (via `ord64`), `ord64 → i64` explicit (via `ord_value`);
 `bool → flag` assignment (via `flag`), `flag → bool` explicit (via `flag_value`), so no implicit
 cast reconciles a `flag` with a `boolean` and `flag` stays refused where a boolean is needed.
+Two casts between built-in types that have none in jed or PostgreSQL (§5.2,
+[layout-classes.md §13.9](layout-classes.md); corpus `types/host_builtin_cast_jed.test`):
+`boolean → decimal` explicit (via `bool_to_decimal`) and `i16 → boolean` assignment (via
+`i16_to_bool`), registered after the `flag` casts.
 **Operator:** `+ (ord64, i64)` via `ord_add`.
 
 Two `varbytes` types exercise §2.3's kinds:

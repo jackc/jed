@@ -283,7 +283,11 @@ its built-in step.
 
 See [../types/casts.toml](../types/casts.toml). The matrix is **strict**: any `(from, to)`
 not listed is forbidden. Identity casts are implicit and always succeed (implied, not
-listed).
+listed). The rows are every scalar cast jed performs, and they are the preloaded entries of each
+environment's cast registry ([layout-classes.md §13.9](layout-classes.md)): a host may add an
+`explicit` or `assignment` cast for a pair the file does not list, never an `implicit` one and never
+one for a listed pair ([host-types.md §5.2](host-types.md)), so the listed pairs mean the same in
+every environment.
 
 - **Widening** (`i16→i32`, `i16→i64`, `i32→i64`) is lossless, so it is
   **implicit** — inserted automatically wherever a wider integer is wanted.

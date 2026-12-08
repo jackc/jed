@@ -1785,9 +1785,10 @@ func TestIntegersArePreloadedTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A cast between two integers is between two built-in types.
-	if err := b.RegisterCast("i32", "i64", "i32_to_i64", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
-		t.Fatalf("RegisterCast(i32, i64) = %v, want 0A000", err)
+	// A cast between two integers is between two built-in types, and the pair has one already
+	// (layout-classes.md §13.9 item 4).
+	if err := b.RegisterCast("i32", "i64", "i32_to_i64", CastExplicit); err == nil || err.(*EngineError).Code() != "42710" {
+		t.Fatalf("RegisterCast(i32, i64) = %v, want 42710", err)
 	}
 	s := dbExt(t, b.Build(), "CREATE TABLE t (id i32 PRIMARY KEY, i i64, n n64, d date)",
 		"INSERT INTO t VALUES (1, 41, '7', '2026-12-07')")
@@ -1953,9 +1954,10 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A cast between two temporal types is between two built-in types.
-	if err := b.RegisterCast("date", "timestamp", "date_ts", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
-		t.Fatalf("RegisterCast(date, timestamp) = %v, want 0A000", err)
+	// A cast between two temporal types is between two built-in types, and the pair has one
+	// already (layout-classes.md §13.9 item 4).
+	if err := b.RegisterCast("date", "timestamp", "date_ts", CastExplicit); err == nil || err.(*EngineError).Code() != "42710" {
+		t.Fatalf("RegisterCast(date, timestamp) = %v, want 42710", err)
 	}
 	env := b.Build()
 	path := filepath.Join(t.TempDir(), "temporal_preloaded.jed")
@@ -2256,9 +2258,10 @@ func TestFloatsArePreloadedTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A cast between two floats is between two built-in types.
-	if err := b.RegisterCast("f32", "f64", "f32_to_f64", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
-		t.Fatalf("RegisterCast(f32, f64) = %v, want 0A000", err)
+	// A cast between two floats is between two built-in types, and the pair has one already
+	// (layout-classes.md §13.9 item 4).
+	if err := b.RegisterCast("f32", "f64", "f32_to_f64", CastExplicit); err == nil || err.(*EngineError).Code() != "42710" {
+		t.Fatalf("RegisterCast(f32, f64) = %v, want 42710", err)
 	}
 	env := b.Build()
 	path := filepath.Join(t.TempDir(), "float_preloaded.jed")
@@ -2450,10 +2453,11 @@ func TestStringTypesArePreloadedTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A cast between two string types is between two built-in types.
+	// A cast between two string types is between two built-in types, and the pair has one already
+	// (layout-classes.md §13.9 item 4).
 	for _, pair := range [][2]string{{"text", "bpchar"}, {"varchar", "bpchar"}} {
-		if err := b.RegisterCast(pair[0], pair[1], "text_to_bpchar", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
-			t.Fatalf("RegisterCast(%s, %s) = %v, want 0A000", pair[0], pair[1], err)
+		if err := b.RegisterCast(pair[0], pair[1], "text_to_bpchar", CastExplicit); err == nil || err.(*EngineError).Code() != "42710" {
+			t.Fatalf("RegisterCast(%s, %s) = %v, want 42710", pair[0], pair[1], err)
 		}
 	}
 	env := b.Build()
@@ -2699,9 +2703,10 @@ func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A cast between decimal and interval is between two built-in types.
+	// A cast between decimal and interval is between two built-in types with none: an implicit one
+	// is refused (layout-classes.md §13.9 item 4).
 	for _, pair := range [][2]string{{"decimal", "interval"}, {"numeric", "interval"}} {
-		if err := b.RegisterCast(pair[0], pair[1], "dec_to_iv", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
+		if err := b.RegisterCast(pair[0], pair[1], "dec_to_iv", CastImplicit); err == nil || err.(*EngineError).Code() != "0A000" {
 			t.Fatalf("RegisterCast(%s, %s) = %v, want 0A000", pair[0], pair[1], err)
 		}
 	}
@@ -2956,10 +2961,11 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A cast between two json types is between two built-in types.
-	for _, pair := range [][2]string{{"json", "jsonb"}, {"jsonb", "json"}, {"jsonpath", "json"}, {"text", "json"}} {
-		if err := b.RegisterCast(pair[0], pair[1], "to_doc", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
-			t.Fatalf("RegisterCast(%s, %s) = %v, want 0A000", pair[0], pair[1], err)
+	// A cast between two json types is between two built-in types: text -> json has one already,
+	// and the others name no function of their signature (layout-classes.md §13.9 item 4).
+	for _, c := range []struct{ src, dst, want string }{{"json", "jsonb", "42883"}, {"jsonb", "json", "42883"}, {"jsonpath", "json", "42883"}, {"text", "json", "42710"}} {
+		if err := b.RegisterCast(c.src, c.dst, "to_doc", CastExplicit); err == nil || err.(*EngineError).Code() != c.want {
+			t.Fatalf("RegisterCast(%s, %s) = %v, want %s", c.src, c.dst, err, c.want)
 		}
 	}
 	env := b.Build()
@@ -3089,9 +3095,10 @@ func TestByteaIsAPreloadedType(t *testing.T) {
 			t.Fatalf("RegisterOperator(+, %s, %s) = %v", ty, ty, err)
 		}
 	}
-	// A cast between bytea and uuid is between two built-in types.
-	if err := b.RegisterCast("bytea", "uuid", "bytea_uuid", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
-		t.Fatalf("RegisterCast(bytea, uuid) = %v, want 0A000", err)
+	// A cast between bytea and uuid is between two built-in types, and the pair has one already
+	// (layout-classes.md §13.9 item 4).
+	if err := b.RegisterCast("bytea", "uuid", "bytea_uuid", CastExplicit); err == nil || err.(*EngineError).Code() != "42710" {
+		t.Fatalf("RegisterCast(bytea, uuid) = %v, want 42710", err)
 	}
 	s := dbExt(t, b.Build(), "CREATE TABLE t (id i32 PRIMARY KEY, b bytea, x blob)",
 		`INSERT INTO t VALUES (1, '\x00ff', 'a')`)

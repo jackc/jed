@@ -635,7 +635,7 @@ Step 3 decides what "preloaded" means; step 7 reuses it for every further type.
    its input returns its own jed errors (`22P02`, the existing text). A preloaded type is not host
    code: it is held to the corpus like any jed type and is pure and metered (§12 item 3).
 2. **It is still a built-in name.** Registering a host type or a host cast over `uuid` answers as
-   for any built-in type (`42710`; a cast between two built-in types, `0A000`), and `CREATE TYPE`,
+   for any built-in type (`42710`; a cast between two built-in types, §13.9 item 4), and `CREATE TYPE`,
    `DROP TYPE` and `ALTER TYPE` of it answer as for a built-in type, not as for a
    host-registered one (host-types.md §2).
 3. **Persistence.** A preloaded type keeps its stable type code (`uuid` = 8) wherever a type is
@@ -1288,6 +1288,75 @@ item 13 leaves open:
       types or domains; when it differs from the committed one the commit compares every entry's
       bytes, so exactly the entries whose references were renumbered are put (catalog-tree.md §13.1's
       rule, unchanged).
+
+### 13.9 Step 9: casts through the registry
+
+Step 9 takes §14 item 12 (decided 2026-12-08; no format change). These are the details item 12
+leaves open:
+
+1. **The cast registry holds both kinds.** Each environment's cast registry holds one entry per
+   `(source, target)` pair of scalar types (preloaded or registered), with the cast's context,
+   function and cost. Its **preloaded entries** are the rows of
+   [../types/casts.toml](../types/casts.toml), entered before any host registration as preloaded
+   types are. A preloaded entry's function is jed's intrinsic for the pair, its context the row's
+   `mode` and its cost the cast's existing charge ([cost.md](cost.md)). A registered entry is
+   host-types.md §5.2's.
+2. **One resolution path.** Every explicit and assignment lookup of a cast between two scalar types
+   (`CAST`, `::`, a store, an array's element pair) asks the registry for the pair and its context;
+   the implicit sites read data that item 3's test holds equal to the implicit entries (below). What a preloaded entry runs, and every rule around it, is unchanged: literal
+   adaptation and the string-literal coercion, the typmod step after a cast, the storage gate, the
+   planner's trap classification, the element-wise array casts (which take each element pair from
+   the registry: a preloaded pair casts element-wise when [array.md §7](array.md) admits it — the
+   pairs listed there, a subset of the preloaded entries — and a registered pair by its function),
+   and the casts that are not scalar pairs (to and from arrays, composites, domains and enums, and a
+   host type's I/O casts, host-types.md §5.1, which stay rules and are not entries). The implicit
+   sites (a comparison's reconciliation, a built-in function's slot, unification) keep reading
+   compare.toml's promotion and argument-coercion rows, which agree with the implicit entries
+   (item 3's test, and verify.rb's check that every argument-coercion value row is an implicit
+   entry); a registered cast between two built-in types is never implicit (item 4), so it reaches
+   none of them.
+3. **`casts.toml` is every scalar cast.** A pair the engine casts today and the file does not list
+   gains its row, and a row the engine does not honour is fixed, so that "the pair has a cast" means
+   exactly "the registry has an entry". Each core pins this with a unit test over every ordered pair
+   of the 19 built-in scalar types: the engine's answer in each context matches the registry's —
+   explicit is `CAST` of a non-literal operand, assignment a store (`INSERT … SELECT` and `UPDATE`,
+   which must agree; a `jsonpath` target has none), and implicit is unification (a `CASE` whose
+   result is the target with the arms in either order). The rows this added are the six json rows
+   [json.md §6.1](json.md) already listed and the engine already ran: `text` and `bpchar` → `json`
+   and → `jsonb` explicit, `json → jsonb` explicit, and `jsonb → json` assignment. No row was wrong.
+4. **A registered cast between two built-in types** (host-types.md §5.2). Registering one is
+   accepted when the pair has no entry and the context is `explicit` or `assignment`. It is
+   `42710` *cast from type S to type T already exists* when the pair has an entry, preloaded or
+   registered, in any context; and `0A000` *an implicit cast between two built-in types is not
+   supported* in the `implicit` context on a pair without one. The registration checks run in this
+   order: `42704`, `42P17`, `42883`, `42710`, then the `0A000`. A preloaded type is a built-in type
+   here (§2.2).
+5. **Such a cast behaves as every registered cast does** (host-types.md §5.2): it takes the
+   function's volatility, cost and identity, is recorded as a dependency of a persisted expression
+   that contains it, applies in its context and those §5.2 lists for it, runs the typmod step on a
+   modified built-in target, and casts element-wise between arrays of the pair as any registered
+   cast does. It reconciles no comparison and widens no function slot, since those take implicit
+   casts only. Its operand is typed as the built-in cast types it: an untyped literal or parameter
+   keeps the built-in path (`5::boolean` is the `i32` literal's cast, whatever casts from `i64` are
+   registered), and an integer literal in an `INSERT … VALUES` slot of a built-in column stays the
+   built-in column's literal (`42804` for a `boolean` column), so only a typed value stores through
+   such a cast. On reopen without the cast, an index expression containing it no longer resolves:
+   a read that would use the index skips it, and a write that would maintain it is the cast's `42804`
+   (the function at another version or component is `XX002`, as for a call). One gap is shared
+   with every registered cast: an element-wise array cast's function is neither recorded nor
+   volatility-checked in an index expression or `CHECK` (the walk sees only call nodes), a
+   follow-on in [TODO.md](../../TODO.md).
+6. **What does not change.** Every statement that ran before registration means what it meant:
+   results, errors, plans, `EXPLAIN` and cost are those of today for every statement over built-in
+   types, with or without host casts registered, apart from the statements a new cast makes
+   succeed. A built-in pair with no entry stays the error it is today until a host registers one:
+   `42804`, `42846` for a `jsonpath` target, and `0A000` (*casting from T is not supported yet*) for
+   a numeric target from `bytea`, `uuid`, a timestamp, `date`, `interval` or a json type.
+7. **Coverage.** A corpus file over the test extension's casts between built-in types (an
+   `explicit` one and an `assignment` one: `CAST`, `::`, `INSERT`/`UPDATE` stores, an array of the
+   pair, a typmod'd target, an index expression that persists the dependency, and the statements
+   that stay `42804`); the registration errors are per-core host-API tests.
+8. **Benchmarks.** Cast resolution runs once per statement; the reduced suite is the gate.
 
 ## 14. Decisions and open questions
 

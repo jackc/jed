@@ -794,7 +794,12 @@ type hostRegistry struct {
 	types       []*hostTypeEntry
 	typesByName map[string]*hostTypeEntry
 	casts       []hostCastEntry
-	operators   []hostOperatorEntry
+	// castIndex is the cast registry (layout-classes.md §13.9): casts.toml's preloaded entries and
+	// every registered cast, by (source, target) name; built once by indexCasts.
+	castIndex map[castKey]castEntry
+	// builtinCastTargets names the targets of the registered casts between two built-in types.
+	builtinCastTargets map[string]bool
+	operators          []hostOperatorEntry
 	// aggregates is every registered host aggregate (extensibility.md §4.2.3); an index is its id.
 	aggregates []hostAggEntry
 	// placeholders caches the unavailable entries bindType makes for persisted identities the
@@ -845,6 +850,7 @@ func (b *EnvironmentBuilder) freezeHosts() *hostRegistry {
 		c.source, c.target = sig(c.source), sig(c.target)
 		r.casts = append(r.casts, c)
 	}
+	r.indexCasts()
 	for _, o := range b.operators {
 		o.left, o.right = sig(o.left), sig(o.right)
 		r.operators = append(r.operators, o)

@@ -294,6 +294,10 @@ func hostOperatorText(sym string, l, r string) string { return fmt.Sprintf("(%s 
 // done=false leaves every other cast to the built-in resolution. A registered cast of the pair
 // wins over the I/O casts.
 func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	// A registered cast between two built-in types (layout-classes.md §13.9 item 5).
+	if r, t, done, err := resolveBuiltinRegisteredCast(s, e, ag, params); done {
+		return r, t, true, err
+	}
 	reg := hostRegistryOf(s)
 	c := e.Cast
 	in := c.Inner
@@ -396,24 +400,9 @@ func resolveCastFromHost(s *scope, reg *hostRegistry, e exprNode, ag *aggCtx, pa
 	}
 	if hc := reg.cast(hostSig(ity.host), scalarSig(target)); hc != nil {
 		params.attemptUnsafe = true
-		node := hostCastNode(reg, hc, rinner)
 		// A target with a type modifier coerces the cast function's result to it, as the built-in
 		// cast to that modifier does (host-types.md §5.2): PostgreSQL's length-coercion step.
-		switch {
-		case target.IsTextLike() && tm.VarcharLen != nil:
-			if target.IsBpchar() {
-				node, err = castToBpchar(node, resolvedType{kind: rtText}, tm.VarcharLen, params)
-			} else {
-				node, err = castToText(node, resolvedType{kind: rtText}, target, tm.VarcharLen, params)
-			}
-		case target.IsDecimal() && tm.Decimal != nil:
-			// numeric(p,s) rounds and checks the precision (22003), the decimal identity cast.
-			node = &rExpr{kind: reCast, operand: node, result: target, typmod: tm.Decimal, trap: castTrapClass(resolvedTypeOf(target), target, tm.Decimal)}
-		case tm.Temporal != nil:
-			// timestamp(p) / timestamptz(p) / time(p) / a qualified interval rounds or cuts the
-			// value, as the built-in cast's scaling reCast does.
-			node = &rExpr{kind: reCast, operand: node, result: target, temporal: tm.Temporal}
-		}
+		node, err := registeredCastTypmod(hostCastNode(reg, hc, rinner), target, tm, params)
 		return node, resolvedTypeOf(target), true, err
 	}
 	switch {
@@ -444,20 +433,31 @@ func hostAssignCast(s *scope, node *rExpr, from, to resolvedType) (*rExpr, bool)
 	return hostCastNode(reg, c, node), true
 }
 
-// hostAssignToScalar converts node, a host-typed value stored into a built-in scalar target — a
-// column, a composite field, or a domain over that type — by a registered assignment or implicit
-// cast (host-types.md §5.2). The store then coerces the cast's result to the target's type modifier,
-// as it does any assigned value of that type. ok=false (node and ty unchanged) when ty is not a host
-// type or no such cast is registered: the caller's assignment gate then raises its 42804, as it does
-// for an explicit-only cast.
+// hostAssignToScalar converts node, a host-typed value — or a built-in value of a pair with a
+// registered cast between two built-in types (layout-classes.md §13.9) — stored into a built-in scalar
+// target (a column, a composite field, or a domain over that type) by a registered assignment or
+// implicit cast (host-types.md §5.2). The store then coerces the cast's result to the target's type
+// modifier, as it does any assigned value of that type. ok=false (node and ty unchanged) when no such
+// cast is registered: the caller's assignment gate then raises its 42804, as it does for an
+// explicit-only cast.
 func hostAssignToScalar(s *scope, node *rExpr, ty resolvedType, target scalarType, params *paramTypes) (*rExpr, resolvedType, bool) {
-	if ty.kind != rtHost {
-		return node, ty, false
-	}
 	to := resolvedTypeOf(target)
-	cast, ok := hostAssignCast(s, node, ty, to)
-	if !ok {
-		return node, ty, false
+	var cast *rExpr
+	if ty.kind == rtHost {
+		c, ok := hostAssignCast(s, node, ty, to)
+		if !ok {
+			return node, ty, false
+		}
+		cast = c
+	} else {
+		// A built-in value stores through a registered cast between two built-in types
+		// (layout-classes.md §13.9 item 5), which exists only for a pair the built-in gate refuses.
+		reg := hostRegistryOf(s)
+		hc := registeredBuiltinCast(reg, ty, to, CastAssignment)
+		if hc == nil {
+			return node, ty, false
+		}
+		cast = hostCastNode(reg, hc, node)
 	}
 	if params != nil {
 		params.attemptUnsafe = true
@@ -557,10 +557,16 @@ type hostStoreCastAt struct {
 }
 
 // hostStoreCast returns the registered assignment-or-implicit cast storing a value of type from
-// into a slot of type to, when they differ and at least one is a host type; nil otherwise.
+// into a slot of type to, when they differ and at least one is a host type or the pair is two
+// built-in types with a registered cast; nil otherwise.
 func hostStoreCast(reg *hostRegistry, from, to resolvedType) *hostCastEntry {
-	if reg == nil || (from.kind != rtHost && to.kind != rtHost) {
+	if reg == nil {
 		return nil
+	}
+	if from.kind != rtHost && to.kind != rtHost {
+		// Two built-in types store through a registered cast of the pair (layout-classes.md §13.9
+		// item 5), which exists only for a pair the built-in gate refuses.
+		return registeredBuiltinCast(reg, from, to, CastAssignment)
 	}
 	src, ok1 := sigOfResolved(from)
 	dst, ok2 := sigOfResolved(to)

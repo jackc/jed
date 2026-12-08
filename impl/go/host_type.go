@@ -2065,10 +2065,12 @@ func (b *EnvironmentBuilder) sigType(name string) (hostSigType, error) {
 
 // RegisterCast adds a cast from source to target, computed by the registered host function
 // function (taking exactly source and returning target), applying in context
-// (spec/design/host-types.md §5.2). At least one of the types must be a host type. A registered
-// cast replaces the text input/output cast of the same pair. It fails with SQLSTATE 42704 for an
-// unknown type, 0A000 when neither type is a host type, 42P17 when they are the same, 42883 when no
-// such function is registered, and 42710 when the cast is already registered.
+// (spec/design/host-types.md §5.2). A cast between two built-in types is accepted for a pair with no
+// cast in the explicit and assignment contexts (layout-classes.md §13.9 item 4). A registered cast
+// replaces the text input/output cast of the same pair. It fails, checked in this order, with SQLSTATE
+// 42704 for an unknown type, 42P17 when the types are the same, 42883 when no such function is
+// registered, 42710 when the pair already has a cast (built-in or registered), and 0A000 for an
+// implicit cast between two built-in types.
 func (b *EnvironmentBuilder) RegisterCast(source, target, function string, context CastContext) error {
 	src, err := b.sigType(source)
 	if err != nil {
@@ -2077,9 +2079,6 @@ func (b *EnvironmentBuilder) RegisterCast(source, target, function string, conte
 	dst, err := b.sigType(target)
 	if err != nil {
 		return err
-	}
-	if !src.isHost() && !dst.isHost() {
-		return newError(FeatureNotSupported, "a cast between two built-in types cannot be registered")
 	}
 	if src.equal(dst) {
 		return newError(InvalidObjectDefinition, "source data type and target data type are the same")
@@ -2095,10 +2094,20 @@ func (b *EnvironmentBuilder) RegisterCast(source, target, function string, conte
 	if fn < 0 {
 		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) returning %s does not exist", function, src.CanonicalName(), dst.CanonicalName()))
 	}
+	exists := false
+	if _, ok := preloadedCasts[castKeyOf(src, dst)]; ok {
+		exists = true
+	}
 	for _, c := range b.casts {
 		if c.source.equal(src) && c.target.equal(dst) {
-			return newError(DuplicateObject, fmt.Sprintf("cast from type %s to type %s already exists", src.CanonicalName(), dst.CanonicalName()))
+			exists = true
 		}
+	}
+	if exists {
+		return newError(DuplicateObject, fmt.Sprintf("cast from type %s to type %s already exists", src.CanonicalName(), dst.CanonicalName()))
+	}
+	if context == CastImplicit && isBuiltinCastSig(src) && isBuiltinCastSig(dst) {
+		return newError(FeatureNotSupported, "an implicit cast between two built-in types is not supported")
 	}
 	b.casts = append(b.casts, hostCastEntry{source: src, target: dst, fn: fn, context: context})
 	return nil
@@ -2213,15 +2222,11 @@ func (r *hostRegistry) bindType(ref *hostTypeRef) *hostTypeEntry {
 	return p
 }
 
-// cast returns the registered cast from source to target, or nil.
+// cast returns the registered cast from source to target, or nil: the cast registry's entry for the
+// pair when it is a registered one (layout-classes.md §13.9).
 func (r *hostRegistry) cast(source, target hostSigType) *hostCastEntry {
-	if r == nil {
-		return nil
-	}
-	for i := range r.casts {
-		if r.casts[i].source.equal(source) && r.casts[i].target.equal(target) {
-			return &r.casts[i]
-		}
+	if e, ok := r.lookupCast(source, target); ok {
+		return e.host
 	}
 	return nil
 }

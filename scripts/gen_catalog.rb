@@ -97,6 +97,26 @@ def non_trapping_casts
   end
 end
 
+# Every row of spec/types/casts.toml, in file order, as [from, to, mode]: the preloaded entries of
+# each environment's cast registry (layout-classes.md §13.9 item 1). Emitted for Go (the Rust and TS
+# cores read it when they take step 9).
+CAST_MODES = %w[implicit assignment explicit].freeze
+
+def cast_rows
+  data = TomlRB.load_file(CASTS_SRC)
+  seen = {}
+  (data["cast"] || []).map do |c|
+    id = "#{c['from']} -> #{c['to']}"
+    fail!("#{CASTS_SRC}: cast #{id}: mode must be one of #{CAST_MODES.join(', ')}") unless CAST_MODES.include?(c["mode"])
+    fail!("#{CASTS_SRC}: cast #{id}: identity casts are implied, not listed") if c["from"] == c["to"]
+    fail!("#{CASTS_SRC}: cast #{id}: listed twice") if seen[id]
+    seen[id] = true
+    [c["from"], c["to"], c["mode"]]
+  end
+end
+
+GO_CAST_CONTEXTS = { "implicit" => "CastImplicit", "assignment" => "CastAssignment", "explicit" => "CastExplicit" }.freeze
+
 # The [[arg_coercion]] cost table of spec/types/compare.toml (arg-coercion.md §3): each row is
 # [from, to, cost], in file order. spec/functions/verify.rb checks the rows; this only emits them.
 def arg_coercions
@@ -623,6 +643,19 @@ def go_file(ops, aggs, srfs, wins)
     // safe-conjunct gate, planner.md §3.5). A cast absent from it may trap.
     var nonTrappingCasts = []castTrapDesc{
     #{non_trapping_casts.map { |f, t, pe| "\t{From: #{go_str(f)}, To: #{go_str(t)}, PreservesEq: #{pe}}," }.join("\n")}
+    }
+
+    // castRowDesc is one row of spec/types/casts.toml: a preloaded entry of every environment's cast
+    // registry (layout-classes.md §13.9 item 1), applying in Context.
+    type castRowDesc struct {
+    \tFrom    string
+    \tTo      string
+    \tContext CastContext
+    }
+
+    // castRows lists every row of casts.toml, in file order.
+    var castRows = []castRowDesc{
+    #{cast_rows.map { |f, t, m| "\t{From: #{go_str(f)}, To: #{go_str(t)}, Context: #{GO_CAST_CONTEXTS.fetch(m)}}," }.join("\n")}
     }
 
     // argCoercionDesc is one row of the argument-coercion cost table (spec/types/compare.toml,

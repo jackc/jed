@@ -326,6 +326,25 @@ func functions() []function {
 		_ = args[0].Scan(&b)
 		return jed.HostBoolValue("ord64", b), nil
 	})
+	// bool_to_decimal and i16_to_bool back the casts between two built-in types (host-types.md §11.1,
+	// layout-classes.md §13.9): boolean → decimal explicit and i16 → boolean assignment, pairs with
+	// no cast in jed or PostgreSQL.
+	add("bool_to_decimal", []string{"bool"}, "decimal", func(args []jed.Value) (jed.Value, error) {
+		var b bool
+		_ = args[0].Scan(&b)
+		n := "0"
+		if b {
+			n = "1"
+		}
+		d, err := jed.ParseDecimal(n)
+		if err != nil {
+			return jed.Value{}, err
+		}
+		return jed.DecimalValue(d), nil
+	})
+	add("i16_to_bool", []string{"i16"}, "bool", func(args []jed.Value) (jed.Value, error) {
+		return jed.BoolValue(intArg(args[0]) != 0), nil
+	})
 	return fs
 }
 
@@ -513,8 +532,8 @@ func componentOf(name string, args []string) string {
 }
 
 // Register adds the fourteen types, their functions, the i64/ord64, i64/step64 and boolean/flag casts,
-// the implicit label → text cast, `ord64 + i64`, the six lane-kernel functions and the six
-// aggregates to b.
+// the implicit label → text cast, the boolean → decimal and i16 → boolean casts between built-in
+// types, `ord64 + i64`, the six lane-kernel functions and the six aggregates to b.
 func Register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled} {
 		if err := b.RegisterType(t); err != nil {
@@ -552,6 +571,12 @@ func Register(b *jed.EnvironmentBuilder) error {
 		return err
 	}
 	if err := b.RegisterCast("flag", "bool", "flag_value", jed.CastExplicit); err != nil {
+		return err
+	}
+	if err := b.RegisterCast("bool", "decimal", "bool_to_decimal", jed.CastExplicit); err != nil {
+		return err
+	}
+	if err := b.RegisterCast("i16", "bool", "i16_to_bool", jed.CastAssignment); err != nil {
 		return err
 	}
 	for _, f := range laneFunctions() {

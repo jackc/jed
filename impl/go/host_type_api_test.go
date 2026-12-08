@@ -84,7 +84,9 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 		want         string
 	}{
 		{"nope", "text", "blob_text", "42704"},
-		{"i32", "text", "blob_text", "0A000"},
+		// Two built-in types are no longer refused outright (layout-classes.md §13.9 item 4): the
+		// function check comes first.
+		{"i32", "text", "blob_text", "42883"},
 		{"blob", "blob", "blob_id", "42P17"},
 		{"blob", "text", "missing", "42883"},
 		{"blob", "text", "blob_text", ""},
