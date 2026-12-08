@@ -652,9 +652,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       - [ ] _follow-on (cross-core):_ storing `ARRAY['$.a'::jsonpath]` into a `jsonpath[]` column is
         `42804` with different texts (Rust names `jsonpath[]` on both sides); a jsonpath composite
         field, array element or domain base is admitted though it can hold only `NULL` (7j item 2).
-  - [ ] Step 8 — names are type identity: a per-file type directory replaces the stable scalar
-    type codes and the per-use code-25 descriptor (§14 item 13; a format bump), and host types are
-    admitted on an attached database's table (§14 item 14). After step 7. _(size: L)_
+  - [x] Step 8 — names are type identity: a per-file type directory replaces the stable scalar
+    type codes and the per-use code-25 descriptor (§13.8, §14 item 13; format v74; all three
+    cores), and host types are admitted on an attached database's table (§14 item 14). _(size: L)_
+    Bench: `cold_open_pk*` +1–3% (the directory resolves once per open); Rust `json_float_render`
+    +5.2% pinned, not profiled.
   - [ ] Step 9 — casts through the registry: built-in casts become preloaded cast entries; an
     additive explicit or assignment host cast between two built-in types (§14 item 12; no format
     change). _(size: M)_

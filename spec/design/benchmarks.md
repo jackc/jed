@@ -2646,6 +2646,20 @@ per-lane minimum: Go −3.00%, Rust +0.07%, TS −0.85%. The lanes over +5% (Go 
 `varscan_text_max`, `time_pk_lookup`) and the four json lanes in Go were re-run three times alternating,
 pinned to one core: all within −4.1% … +1.6% (Go's within ±2.1%; the json lanes within ±0.1%).
 
+### A per-file type directory (layout-classes.md §13.8, step 8)
+
+Format v74. The 74-lane suite of 7j plus `cold_open_pk`, `cold_open_pk_small` and
+`alter_rewrite_large_rollback` (77 lanes): opening a file now resolves its directory, and DDL that
+brings in a type rewrites the entries it renumbers. Two alternating runs, base `5c447edb4` (7j) over
+fresh v73 datasets and after `cdfed6bf2` over fresh v74 ones; every checksum agrees. Geomean of the
+per-lane minimum: Go −2.50%, Rust +0.43%, TS −0.59%. The lanes over +5% and the open and DDL lanes
+were re-run three times alternating, pinned to one core. Opening costs what the directory adds:
+`cold_open_pk` Go +1.0%, Rust +1.3%, TS −2.5%; `cold_open_pk_small` Go +1.2%, Rust +3.2%, TS +1.3%.
+`alter_rewrite_large_rollback` is −4.0% in Go. Every other re-run lane is within −2.4% … +3.4% except
+Rust `json_float_render`, +5.2% (about 0.45 ms over 9.1 ms, every head run above every base run).
+Step 8 adds nothing to that lane's path (`to_json` over `f64` values; the Rust change replaces each
+preloaded entry's type code with its scalar and adds two fields), so it is recorded and not profiled.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
