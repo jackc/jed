@@ -2660,6 +2660,17 @@ Rust `json_float_render`, +5.2% (about 0.45 ms over 9.1 ms, every head run above
 Step 8 adds nothing to that lane's path (`to_json` over `f64` values; the Rust change replaces each
 preloaded entry's type code with its scalar and adds two fields), so it is recorded and not profiled.
 
+### Casts through the registry (layout-classes.md §13.9, step 9)
+
+No format change. The 77-lane suite of step 8; two alternating runs, base `71ad7bce3` (step 8) and after
+`3aeafeb39`, over the same v74 datasets; every checksum agrees. Geomean of the per-lane minimum: Go
++0.37%, Rust +0.11%, TS −0.18%. The lanes over +4% were re-run three times alternating, pinned to one
+core: every one within −5.7% … +3.1%, except TS `bytea_pk_lookup` at +38.7% (8 µs → 11 µs over 2,000
+iterations), which at 200,000 iterations, three runs each, is −0.8%: a warm-up effect of the short
+lane, not the change. The TS `cold_open_pk` lanes, +15–20% in the suite, are +2.2% and +2.5% pinned
+(each environment copies the 117 preloaded cast entries into its index once). Rust `json_float_render`,
++5.2% after step 8, is −5.2% here against step 8: that step's figure was layout, not cost.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
