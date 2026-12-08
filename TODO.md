@@ -613,7 +613,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     sites, host aggregates in the columnar aggregate lane, ordered-set and hypothetical-set host
     aggregates; the many hand-written built-in name classifiers per core (`isSetReturningName`,
     `jsonImageClassify`, …) could read `hand_resolved_functions` too.
-  - [ ] Step 7 — further built-in types through the registry, each benchmark-gated (§13.7).
+  - [x] Step 7 — further built-in types through the registry, each benchmark-gated (§13.7).
     _(size: XL)_
     - [x] 7a `bytea` (no format change; all three cores). Follow-ons: a `CASE` with its `uuid` arm
       before a `bytea` arm reads the literal as `uuid` first (`22P02`; PG `42846`), as for enums;
