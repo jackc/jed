@@ -169,7 +169,8 @@ refuses `json[]`, `jsonpath[]` and `jsonb[]` keys), and the list of types a stri
 to (a property of input parsing, not of layout; it becomes the category rule of step 5). The
 hash-join key and statistics-distribution gates exclude the json types by name (`json`, `jsonpath`
 have no equality; `jsonb` has one but no hash or distribution form yet); they become rule tests
-with step 4.
+with step 4. (7j item 3 converts `json`'s and `jsonpath`'s arms of these three lists; `jsonb`'s
+stay by name.)
 
 The class set and each class's properties are shared data,
 [../types/layout_classes.toml](../types/layout_classes.toml), and each built-in type's class is a
@@ -563,7 +564,8 @@ change. A step that changes behavior, cost or bytes lands in all three cores at 
 7. **Further built-in types through the registry**, in order of distance: `bytea`; the integers
    and temporal types; `bool` (the class claimable by a host first, §14 item 5, then its bit
    region, §14 item 9); floats; `text`/`varchar`/`bpchar`; `decimal` (with the class chosen by
-   typmod, §14 item 11) and `interval`; `json` and `jsonb`. Each is its own benchmark-gated change.
+   typmod, §14 item 11) and `interval`; `json`, `jsonb` and `jsonpath`. Each is its own
+   benchmark-gated change.
 8. **Names are type identity: a per-file type directory** (§14 item 13; a format bump). After
    step 7, so every built-in scalar type is preloaded and the directory holds one kind of entry.
    Host types become admitted on an attached database's table in the same change (§14 item 14).
@@ -1107,6 +1109,65 @@ change). The same kind of change as 7b; every rule of 7b applies, with these par
    each, indexes probed with values that do not fit), errors and costs.
 9. **Benchmarks.** None of the built-in types moves: the reduced suite is the gate, as for every
    step 7 change.
+
+**7j. `json`, `jsonb` and `jsonpath`** (decided 2026-12-07; no format change). The same kind of
+change as 7b; every rule of 7b applies, with these particulars. `jsonpath` is not named in §13's
+list, but it is the last built-in scalar type, and step 8 needs every one preloaded, so it lands here
+with the two document types.
+
+1. **Registration.** The seventeenth to nineteenth preloaded types, after `interval`: `json` (class
+   `varbytes`, code `18`, not comparable), `jsonb` (class `jsonb`, code `19`) and `jsonpath` (class
+   `varbytes`, code `20`, not comparable), each of category `U`, not preferred. Their input and
+   output are `json_in`/`json_out` (well-formedness checked, the text kept verbatim,
+   [json.md](json.md) §4, §6.2), `jsonb_in`/`jsonb_out` (the canonicalized node tree and its
+   canonical rendering, json.md §2, §6.2) and `jsonpath_in`/`jsonpath_out` (the compiler and the
+   canonical render, [jsonpath.md](jsonpath.md) §2, §2.3), with their existing codes and texts
+   (json.md §6.3, §6.4; jsonpath.md §8).
+2. **`jsonpath` stays not storable, exactly as today.** A table column of type `jsonpath`, however it
+   is declared (directly, through a domain over `jsonpath`, by `CREATE TABLE AS`, a materialized
+   view or `ADD COLUMN`), stays `0A000` *a jsonpath column is not supported yet*. A `jsonpath`
+   composite field, array element or domain base is admitted by its DDL, as today, and persisted by
+   code `20`; it holds only `NULL`, since assigning a `jsonpath` value to it answers today's error
+   (`42804` for an array column, `42846` for a composite field), so no `jsonpath` value reaches the
+   value codec. This is a staged limitation the entry records for the one type that has it, not a
+   property a host can register: every host type is storable, and the limitation goes when the
+   storable `jsonpath` column lands ([TODO.md](../../TODO.md)).
+3. **Non-comparability is the entry's rule.** `json` and `jsonpath` answer every comparison, key and
+   grouping question through the `none` rule of step 4 (§13.3 item 4), as a non-comparable host
+   type does, with their own names and today's codes. A gate that still excludes the json types by
+   name (the hash-join key, the statistics distribution, the keyable array element, §3) becomes a
+   test of the entry's rule or class where that test answers exactly what the name list answers
+   today; a gate where it would answer differently keeps the name list and is recorded here.
+   Converted: `json`'s and `jsonpath`'s arms of the hash-join key and statistics-distribution gates
+   and of the keyable-scalar list (the test of an `equality` of `none`), and the GIN element
+   admission, which becomes "the element has an equality". Kept, recorded here: `jsonb`'s arm of
+   the same three gates, since `jsonb` has an equality but no hash form, no distribution form and no
+   exercised key yet (json.md §5, §6.3); each goes when its form lands. The intrinsic surfaces of
+   item 4 (the string-literal and typed-literal inputs, the casts, the GIN `jsonb_ops` gates, the
+   value forms and the type codes) still name the json types; they are not gates of this item.
+4. **What stays intrinsic** (§13.2 item 5). The operators over the json types (`->`, `->>`, `#>`,
+   `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`, `#-`, `@?`, `@@`), the json and SQL/JSON functions,
+   constructors and aggregates, `JSON_TABLE` and the record functions, `to_json` and `to_jsonb` over
+   every type, the jsonpath compiler and evaluator, every cast to and from the json types, and the
+   GIN `jsonb_ops` terms and jsonpath extraction ([gin.md](gin.md) §2). Every catalog row over the
+   three families stays as it is.
+5. **What the class already gives** is unchanged. For `json`, class `varbytes`: the inline-plain
+   tag, the dictionary region, large values, and the UTF-8 check on a lane result (7a item 5). For
+   `jsonb`, its own class: the node-tree codec and the decoder's nesting gate (`XX001`, json.md
+   §6.4), the comparator of json.md §5, the authored key ([encoding.md §2.13](encoding.md)), still
+   `0A000` as a key, large values, and no lane form (§13.6 item 3). No host may claim `jsonb`
+   (host-types.md §2.1).
+6. **Values keep their inline forms** in every core and the host API its native bindings (§13.2
+   item 6); the entries are type-level only, never on the host path (no value of them is a host
+   value), and the class `jsonb` stays `host = false`. `json` and `jsonpath` share `varbytes`, which
+   a host may claim, but a host type is not either of them: a host type compared with, stored into
+   or referencing one of the three answers as today (`42883` compared with `json` or `jsonpath`,
+   which are not comparable; `42804` compared with `jsonb` or stored into a `json` or `jsonb` column).
+7. **Benchmarks.** `json_float_render`, `gin_jsonb_contains`, `gin_jsonb_path_match` and
+   `gin_jsonb_exists` join the reduced suite; the whole suite is the gate.
+
+After 7j every built-in scalar type is a preloaded entry; the containers (arrays, ranges,
+composites), enums and domains are not scalar types and are not entries.
 
 ## 14. Decisions and open questions
 

@@ -642,7 +642,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       (§13.7; type-level only, no observable change; all three cores).
     - [x] 7i the typmod-to-class rule open to host types (§14 item 11; format v73; all three cores).
       Go bench: `uuid_pk_lookup`/`bool_point_lookup` +6–9% in the harness, not reproduced in-package.
-    - [ ] `json` and `jsonb`.
+    - [ ] 7j `json`, `jsonb` and `jsonpath` (no format change).
   - [ ] Step 8 — names are type identity: a per-file type directory replaces the stable scalar
     type codes and the per-use code-25 descriptor (§14 item 13; a format bump), and host types are
     admitted on an attached database's table (§14 item 14). After step 7. _(size: L)_

@@ -328,14 +328,13 @@ func (t scalarType) IsJsonb() bool { return t == scalarJsonb }
 // IsJsonPath reports whether this is the jsonpath type.
 func (t scalarType) IsJsonPath() bool { return t == scalarJsonPath }
 
-// IsKeyable reports whether this scalar has an order-preserving key encoding (encoding.md §2): every
-// scalar EXCEPT json/jsonb/jsonpath (json is never comparable; the jsonb key is authored but
-// deferred, §2.13; jsonpath has no key). Used by the composite key gate (§2.15) and the container
-// element gates. Mirrors isKeyableScalarType.
+// IsKeyable reports whether this scalar has an order-preserving key encoding (encoding.md §2): a
+// built-in scalar with an equality (json and jsonpath have none and so no key, layout-classes.md
+// §13.3 item 4), except jsonb, whose key is authored but deferred (§2.13) — kept by name
+// (layout-classes.md §13.7 7j item 3). False for scalarNone. Used by the composite key gate (§2.15)
+// and the container element gates (isKeyableScalarType).
 func (t scalarType) IsKeyable() bool {
-	return t.IsInteger() || t.IsBool() || t.IsTextLike() || t.IsBytea() || t.IsDecimal() ||
-		t == scalarUuid || t.IsTimestamp() || t.IsTimestamptz() || t.IsDate() || t.IsTime() || t.IsInterval() ||
-		t.IsFloat()
+	return t.hasEquality() && t != scalarJsonb
 }
 
 // IsFloat32 reports whether this is the binary32 float type (real).
@@ -520,10 +519,11 @@ type compositeRef struct {
 }
 
 // ScalarT wraps a ScalarType as a (scalar) Type. The scalar a preloaded type's catalog family names
-// (scalarUuid, scalarBytea) is that type (host-types.md §2.2). An integer, a temporal type,
-// boolean, a float, a string type (text, bpchar), decimal or interval is bound to its preloaded
-// entry and keeps its own scalar beside it (layout-classes.md §13.7 7b, 7c, 7d, 7f, 7g, 7h): its
-// values stay inline, so it answers every scalar accessor as the scalar it is (isScalar).
+// (scalarUuid, scalarBytea) is that type (host-types.md §2.2). Every other built-in scalar (an
+// integer, a temporal type, boolean, a float, a string type (text, bpchar), decimal, interval, json,
+// jsonb, jsonpath) is bound to its preloaded entry and keeps its own scalar beside it
+// (layout-classes.md §13.7 7b, 7c, 7d, 7f, 7g, 7h, 7j): its values stay inline, so it answers every
+// scalar accessor as the scalar it is (isScalar).
 func scalarT(s scalarType) dataType {
 	switch s {
 	case scalarUuid:
@@ -558,6 +558,12 @@ func scalarT(s scalarType) dataType {
 		return dataType{Host: decimalHostRef, Scalar: s}
 	case scalarInterval:
 		return dataType{Host: intervalHostRef, Scalar: s}
+	case scalarJson:
+		return dataType{Host: jsonHostRef, Scalar: s}
+	case scalarJsonb:
+		return dataType{Host: jsonbHostRef, Scalar: s}
+	case scalarJsonPath:
+		return dataType{Host: jsonpathHostRef, Scalar: s}
 	}
 	return dataType{Scalar: s}
 }
@@ -600,8 +606,8 @@ func (t dataType) ScalarTy() scalarType {
 	if t.Host != nil && t.Scalar == scalarNone {
 		// A host type takes every byte rule of its class's carrier scalar (host-types.md §8): bytea
 		// for varbytes, the integer of an integer class, uuid for bytes(n) — the preloaded uuid's own
-		// scalar (§2.2). An inline preloaded type (an integer, a temporal type, boolean, a float, a
-		// string type, decimal, interval) is its own scalar, below.
+		// scalar (§2.2). An inline preloaded type (every other built-in scalar) is its own scalar,
+		// below.
 		return hostClassCarrier(hostClassOfCode[t.Host.ClassCode])
 	}
 	return t.Scalar
@@ -698,10 +704,10 @@ func (t dataType) isScalar() bool {
 }
 
 // hostPath reports a type on the host-type path (host-types.md): a host-registered type, or a
-// preloaded type whose values are host values (uuid, bytea). An inline preloaded type (an integer,
-// a temporal type, boolean, a float, a string type, decimal or interval, layout-classes.md §13.7
-// 7b–7h) is bound to its entry but carries its own scalar, so it answers false here and true to isScalar: one field
-// compare, no entry load. text and bpchar share bytea's class but never its body form.
+// preloaded type whose values are host values (uuid, bytea). An inline preloaded type (every other
+// built-in scalar, layout-classes.md §13.7 7b–7j) is bound to its entry but carries its own scalar,
+// so it answers false here and true to isScalar: one field compare, no entry load. text, bpchar,
+// json and jsonpath share bytea's class but never its body form.
 func (t dataType) hostPath() bool { return t.Host != nil && t.Scalar == scalarNone }
 
 // IsInteger reports whether this is a scalar integer type (false for a composite/array).

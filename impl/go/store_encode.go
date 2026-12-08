@@ -1485,12 +1485,10 @@ func encodeCompositeKey(fields []colField, vals []Value) ([]byte, error) {
 }
 
 // isKeyableScalarType reports whether a scalar is key-encodable — the element-type gate for
-// isArrayKeyable. With float keys exercised (§2.8) every scalar is keyable; only the recursive
-// composite container is excluded (it is not a ScalarType).
+// isArrayKeyable: IsKeyable (every scalar with an equality but jsonb; float keys exercised, §2.8).
+// The recursive composite container is excluded (it is not a ScalarType).
 func isKeyableScalarType(s scalarType) bool {
-	return s.IsInteger() || s.IsBool() || s.IsTextLike() || s.IsBytea() || s.IsDecimal() ||
-		s == scalarUuid || s.IsTimestamp() || s.IsTimestamptz() || s.IsDate() || s.IsTime() || s.IsInterval() ||
-		s.IsFloat()
+	return s.IsKeyable()
 }
 
 // isArrayKeyable reports whether ty is an array whose element is a key-encodable scalar — so the array

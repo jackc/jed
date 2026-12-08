@@ -223,8 +223,12 @@ func hashJoinKeyableType(ty dataType) bool {
 	return hashJoinKeyableScalar(ty.Scalar)
 }
 
+// hashJoinKeyableScalar reports a scalar a hash join may key on: one with an equality
+// (layout-classes.md §13.3 item 4: json and jsonpath have none), but not jsonb, which has an
+// equality and no hash form yet — kept by name (§13.7 7j item 3). scalarNone (a host type) is keyed
+// by its class.
 func hashJoinKeyableScalar(ty scalarType) bool {
-	return ty != scalarJson && ty != scalarJsonb && ty != scalarJsonPath
+	return !ty.equalityNone() && ty != scalarJsonb
 }
 
 // ruleOrderByLimitTopK — bounded selection for a BLOCKING ORDER BY with a constant LIMIT. Plain

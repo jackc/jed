@@ -2797,6 +2797,266 @@ func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
 	}
 }
 
+func TestJSONTypesArePreloadedTypes(t *testing.T) {
+	t.Parallel()
+	// json, jsonb and jsonpath are the preloaded types of classes varbytes, jsonb and varbytes
+	// (layout-classes.md §13.7 7j): their names are built-in names, their values stay inline and are
+	// never host values or bodies (bytea shares json's and jsonpath's class and is held as a body),
+	// json and jsonpath are not comparable by their entries' rule, a host function over json or jsonb
+	// receives the inline value, each type's identity is its own, and jsonpath's entry records its
+	// staged not-storable limitation (7j item 2).
+	for _, p := range []struct {
+		e          *hostTypeEntry
+		st         scalarType
+		code       byte
+		class      layoutClass
+		ref        *hostTypeRef
+		id         int64
+		comparable bool
+		kind       ValueKind
+	}{
+		{jsonHostType, scalarJson, 18, layoutVarbytes, jsonHostRef, jsonHostID, false, ValJSON},
+		{jsonbHostType, scalarJsonb, 19, layoutJsonb, jsonbHostRef, jsonbHostID, true, ValJSONB},
+		{jsonpathHostType, scalarJsonPath, 20, layoutVarbytes, jsonpathHostRef, jsonpathHostID, false, ValJSONPath},
+	} {
+		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.typeCode != p.code || p.e.class() != p.class ||
+			p.e.typeCode != typeCodeForScalar(p.st) || preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
+			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() || preloadedNamed(p.e.name) != nil || p.e.family != p.e.name {
+			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
+		}
+		if c, pref := p.e.categoryPair(); c != 'U' || pref {
+			t.Fatalf("%s: category %c %v, want U false", p.e.name, c, pref)
+		}
+		// Comparability is the entry's rule, read from the type's scalars.toml row (7j item 3).
+		if p.e.comparable() != p.comparable || p.e.customKey() || p.st.hasEquality() != p.comparable || p.st.equalityNone() == p.comparable {
+			t.Fatalf("%s: comparable %v, want %v", p.e.name, p.e.comparable(), p.comparable)
+		}
+		// Only jsonpath records the staged limitation (7j item 2).
+		if p.e.notStorable != (p.st == scalarJsonPath) || p.st.columnStorable() != (p.st != scalarJsonPath) {
+			t.Fatalf("%s: notStorable %v", p.e.name, p.e.notStorable)
+		}
+		// The catalog binding names the entry; the scalar accessors read the entry's own scalar.
+		dt := scalarT(p.st)
+		if dt.Host != p.ref || dt.hostPath() || dt.IsHost() || !dt.isScalar() || dt.IsText() || dt.IsBytea() || dt.IsCollatable() ||
+			dt.IsJson() != (p.st == scalarJson) || dt.IsJsonb() != (p.st == scalarJsonb) || dt.IsJsonPath() != (p.st == scalarJsonPath) ||
+			dt.equatable() != p.comparable || dt.ScalarTy() != p.st || dt.CanonicalName() != p.st.CanonicalName() || dt.hostEntry() != nil {
+			t.Fatalf("%s: dataType %+v", p.e.name, dt)
+		}
+		if s, ok := dt.AsScalar(); !ok || s != p.st {
+			t.Fatalf("%s: AsScalar = %v, %v", p.e.name, s, ok)
+		}
+		if ct := hostColType(p.e); hostT(p.e) != dt || ct.Host != nil || ct.Scalar != p.st || !reflect.DeepEqual(ct, scalarColType(p.st)) {
+			t.Fatalf("%s: hostT / hostColType are not the scalar's", p.e.name)
+		}
+		if sig := scalarSig(p.st); sig.host != nil || sig.scalar != p.st || hostSig(p.e) != sig {
+			t.Fatalf("%s: signature %+v", p.e.name, sig)
+		}
+		if at := arrayT(dt); *at.Array != dt || dataTypeHasHost(at) {
+			t.Fatalf("%s: array type %+v", p.e.name, at)
+		}
+	}
+	// No host may claim jsonb's class; varbytes is open (7j item 5).
+	if layoutClasses[layoutJsonb].host || hostClassCodeOK[jsonbHostType.classCode] || !hostClassCodeOK[jsonHostType.classCode] {
+		t.Fatal("jsonb's class is open to host types, or varbytes is not")
+	}
+	// json's input is json_in: well-formedness checked, the text kept verbatim (json.md §4).
+	for _, text := range []string{` {"b":1, "a" : [1, 2.50], "b": 2} `, `"\u0000"`, `[]`} {
+		v, err := parseHost(jsonHostType, text)
+		if err != nil || v.kind != ValJSON || v.String() != text || jsonHostType.stringOutput(v.str()) != text ||
+			v.HostTypeName() != "" || v.isPreloadedBody() || v.hostVarbytes() {
+			t.Fatalf("json input %q: %v, %v", text, v, err)
+		}
+	}
+	if _, err := parseHost(jsonHostType, "{bad"); err == nil || err.(*EngineError).Code() != "22P02" ||
+		err.(*EngineError).Message != "invalid input syntax for type json" || err.(*EngineError).Detail != `Token "bad" is invalid.` {
+		t.Fatalf("json input {bad: %v, want 22P02", err)
+	}
+	// jsonb's input is jsonb_in (the canonicalized node tree), its output jsonb_out (json.md §2, §6.2).
+	for text, want := range map[string]string{` {"b":1, "a" : [1, 2.50], "b": 2} `: `{"a": [1, 2.50], "b": 2}`, `"s"`: `"s"`, `[]`: `[]`} {
+		v, err := parseHost(jsonbHostType, text)
+		if err != nil || v.kind != ValJSONB || v.String() != want || jsonbHostType.jsonbOutput(v.jsonb()) != want ||
+			v.HostTypeName() != "" || v.isPreloadedBody() {
+			t.Fatalf("jsonb input %q: %v, %v", text, v, err)
+		}
+	}
+	if _, err := parseHost(jsonbHostType, "{bad"); err == nil || err.(*EngineError).Code() != "22P02" ||
+		err.(*EngineError).Message != "invalid input syntax for type json" {
+		t.Fatalf("jsonb input {bad: %v, want 22P02", err)
+	}
+	if _, err := parseHost(jsonbHostType, `"\u0000"`); err == nil || err.(*EngineError).Code() != "22P05" {
+		t.Fatalf(`jsonb input "\u0000": %v, want 22P05`, err)
+	}
+	// Both inputs gate the nesting depth (json.md §6.4): 256 levels pass, 257 are 54001.
+	for _, e := range []*hostTypeEntry{jsonHostType, jsonbHostType} {
+		if _, err := parseHost(e, strings.Repeat("[", 256)+strings.Repeat("]", 256)); err != nil {
+			t.Fatalf("%s input at depth 256: %v", e.name, err)
+		}
+		if _, err := parseHost(e, strings.Repeat("[", 257)+strings.Repeat("]", 257)); err == nil || err.(*EngineError).Code() != "54001" {
+			t.Fatalf("%s input at depth 257: %v, want 54001", e.name, err)
+		}
+	}
+	// jsonpath's input is the compiler (jsonpath_in), its output the canonical text (jsonpath.md §2).
+	for text, want := range map[string]string{"$.a": `$."a"`, "lax $.a[*]": `$."a"[*]`, "strict $": "strict $"} {
+		v, err := parseHost(jsonpathHostType, text)
+		if err != nil || v.kind != ValJSONPath || v.String() != want || jsonpathHostType.stringOutput(v.str()) != want ||
+			v.HostTypeName() != "" || v.isPreloadedBody() {
+			t.Fatalf("jsonpath input %q: %v, %v", text, v, err)
+		}
+	}
+	if _, err := parseHost(jsonpathHostType, "$.a ? ("); err == nil || err.(*EngineError).Code() != "42601" ||
+		err.(*EngineError).Message != "invalid jsonpath: unexpected end of input" {
+		t.Fatalf("jsonpath input $.a ? (: %v, want 42601", err)
+	}
+	if _, err := parseHost(jsonpathHostType, ""); err == nil || err.(*EngineError).Code() != "22P02" ||
+		err.(*EngineError).Message != `invalid input syntax for type jsonpath: ""` {
+		t.Fatalf("jsonpath input empty: %v, want 22P02", err)
+	}
+	// json is never jsonb, text or bytea, nor jsonpath json, though json, jsonpath, text and bytea
+	// share a class; only bytea is held as a body.
+	for _, pair := range [][2]scalarType{{scalarJson, scalarJsonb}, {scalarJson, scalarText}, {scalarJson, scalarBytea}, {scalarJson, scalarJsonPath}, {scalarJsonPath, scalarText}} {
+		if scalarT(pair[0]) == scalarT(pair[1]) || scalarSig(pair[0]) == scalarSig(pair[1]) || preloadedOfScalar(pair[0]) == preloadedOfScalar(pair[1]) {
+			t.Fatalf("%s shares an identity with %s", pair[0].CanonicalName(), pair[1].CanonicalName())
+		}
+	}
+	if lastBodyPreloadedID >= jsonHostID {
+		t.Fatal("a json type's value is held as a body")
+	}
+	in := func(s string) ([]byte, error) { return []byte(s), nil }
+	out := func(b []byte) string { return string(b) }
+	b := NewEnvironmentBuilder()
+	for _, name := range []string{"json", "jsonb", "jsonpath"} {
+		if err := b.RegisterType(NewHostType(name, "test/t", in, out)); err == nil || err.(*EngineError).Code() != "42710" {
+			t.Fatalf("RegisterType(%s) = %v, want 42710", name, err)
+		}
+		if _, ok := scalarTypeFromName(name); !ok || !builtinTypeName(name) {
+			t.Fatalf("%q is not a built-in name", name)
+		}
+	}
+	if err := b.RegisterType(NewHostType("hv", "test/hv", in, out)); err != nil {
+		t.Fatal(err)
+	}
+	var sawJSON, sawJsonb ValueKind
+	for _, f := range []*HostFunction{
+		NewHostFunction("json_kind", []string{"json"}, "text", func(args []Value) (Value, error) {
+			sawJSON = args[0].Kind()
+			return TextValue(args[0].String()), nil
+		}),
+		NewHostFunction("jsonb_kind", []string{"jsonb"}, "text", func(args []Value) (Value, error) {
+			sawJsonb = args[0].Kind()
+			return TextValue(args[0].String()), nil
+		}),
+		NewHostFunction("jsonpath_kind", []string{"jsonpath"}, "text", func(args []Value) (Value, error) {
+			return TextValue(args[0].String()), nil
+		}),
+		NewHostFunction("to_doc", []string{"text"}, "json", func(args []Value) (Value, error) {
+			return JSONValue(args[0].String()), nil
+		}),
+	} {
+		if err := b.RegisterFunction(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A cast between two json types is between two built-in types.
+	for _, pair := range [][2]string{{"json", "jsonb"}, {"jsonb", "json"}, {"jsonpath", "json"}, {"text", "json"}} {
+		if err := b.RegisterCast(pair[0], pair[1], "to_doc", CastExplicit); err == nil || err.(*EngineError).Code() != "0A000" {
+			t.Fatalf("RegisterCast(%s, %s) = %v, want 0A000", pair[0], pair[1], err)
+		}
+	}
+	env := b.Build()
+	path := filepath.Join(t.TempDir(), "json_preloaded.jed")
+	createGeoFile(t, path, env,
+		"CREATE TABLE t (id i32 PRIMARY KEY, a json, b jsonb, aa json[], ba jsonb[], h hv)",
+		`INSERT INTO t VALUES (1, '{"k": 1, "k": 2}', '{"z": 1, "a": 2}', '{"[1]"}', ARRAY['{"x":1}'::jsonb], 'h1')`)
+	db := openGeoFile(t, path, env)
+	defer db.Close()
+	s := mustSession(db, SessionOptions{})
+	if v := oneVal(t, s, `SELECT json_kind('{"x" : 1}')`); v.String() != `{"x" : 1}` || sawJSON != ValJSON {
+		t.Fatalf("json_kind = %v (saw %v), want the inline json", v, sawJSON)
+	}
+	if v := oneVal(t, s, `SELECT jsonb_kind('{"y": 2, "a": 1}')`); v.String() != `{"a": 1, "y": 2}` || sawJsonb != ValJSONB {
+		t.Fatalf("jsonb_kind = %v (saw %v), want the inline jsonb", v, sawJsonb)
+	}
+	if v := oneVal(t, s, `SELECT to_doc('[1]')`); v.Kind() != ValJSON || v.HostTypeName() != "" || v.String() != "[1]" {
+		t.Fatalf("to_doc = %v (%v), want the inline json", v, v.Kind())
+	}
+	// A Go host function over jsonpath registers but no argument reaches it, as before the entry
+	// (a TODO.md follow-on of layout-classes step 6a: resolvedToScalar has no case for it).
+	wantErr(t, s, "SELECT jsonpath_kind('$.a')", "42883")
+	for _, q := range []string{"SELECT a FROM t", "SELECT b FROM t", "SELECT aa[1] FROM t", "SELECT ba[1] FROM t"} {
+		if v := oneVal(t, s, q); v.HostTypeName() != "" || v.isPreloadedBody() || (v.Kind() != ValJSON && v.Kind() != ValJSONB) {
+			t.Fatalf("%s = %v (%v), want an inline json value", q, v, v.Kind())
+		}
+	}
+	// json and jsonpath are not comparable (42883, today's texts); a host varbytes type compared with
+	// or stored into a json type answers as before (7j item 6).
+	for q, code := range map[string]string{
+		"SELECT a = a FROM t": "42883", "SELECT h = a FROM t": "42883", "SELECT a = h FROM t": "42883",
+		"SELECT DISTINCT a FROM t": "42883", "SELECT '$.a'::jsonpath = '$.a'::jsonpath": "42883",
+		"SELECT h = b FROM t": "42804", "SELECT b = h FROM t": "42804",
+		"UPDATE t SET a = h": "42804", "UPDATE t SET b = h": "42804", "UPDATE t SET h = a": "42804", "UPDATE t SET h = b": "42804",
+		"SELECT h::json FROM t": "42804", "SELECT b::hv FROM t": "42804",
+	} {
+		wantErr(t, s, q, code)
+	}
+	if _, err := queryOutcome(s, "SELECT a = a FROM t", nil); err == nil || err.(*EngineError).Message != "operator does not exist: json is not comparable" {
+		t.Fatalf("json = json: %v", err)
+	}
+	// A jsonpath table column stays 0A000 with today's text, however it is declared (7j item 2).
+	for _, q := range []string{
+		"CREATE TABLE p (a jsonpath)", "ALTER TABLE t ADD COLUMN p jsonpath", "CREATE TABLE p AS SELECT '$.a'::jsonpath AS a",
+		"CREATE DOMAIN dp AS jsonpath", "CREATE TABLE p (a dp)",
+	} {
+		_, err := queryOutcome(s, q, nil)
+		if q == "CREATE DOMAIN dp AS jsonpath" {
+			if err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+			continue
+		}
+		if ee, ok := err.(*EngineError); !ok || ee.Code() != "0A000" || ee.Message != "a jsonpath column is not supported yet" {
+			t.Fatalf("%s: %v, want 0A000 a jsonpath column is not supported yet", q, err)
+		}
+	}
+	// The column types after the reopen: each is bound to its own preloaded entry.
+	tab, _ := db.table("t")
+	cols := tab.Columns
+	for i, w := range []dataType{scalarT(scalarJson), scalarT(scalarJsonb)} {
+		if ty := cols[i+1].Type; ty != w || ty.Host.entry != preloadedOfScalar(w.Scalar) || ty.hostPath() {
+			t.Fatalf("column %d type %+v, want %+v", i+1, ty, w)
+		}
+	}
+	for i, w := range []dataType{scalarT(scalarJson), scalarT(scalarJsonb)} {
+		if c := cols[i+3]; c.Type.Array == nil || *c.Type.Array != w {
+			t.Fatalf("column %s type %+v, want %s[]", c.Name, c.Type, w.CanonicalName())
+		}
+	}
+	rows := hostRows(t, s, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal")
+	var types []string
+	for _, r := range rows {
+		types = append(types, r[0].String())
+	}
+	if got := strings.Join(types, " "); got != "i32 json jsonb json[] jsonb[] hv" {
+		t.Fatalf("jed_columns types = %q", got)
+	}
+	// DDL over the names answers as over any built-in type name (here bool).
+	for _, ddl := range []string{"DROP TYPE %s", "ALTER TYPE %s ADD VALUE 'x'", "ALTER TYPE %s RENAME TO z", "CREATE TYPE %s AS ENUM ('a')"} {
+		_, errB := queryOutcome(s, fmt.Sprintf(ddl, "bool"), nil)
+		for _, name := range []string{"json", "jsonb", "jsonpath"} {
+			_, errI := queryOutcome(s, fmt.Sprintf(ddl, name), nil)
+			cb, ci := "", ""
+			if errB != nil {
+				cb = errB.(*EngineError).Code()
+			}
+			if errI != nil {
+				ci = errI.(*EngineError).Code()
+			}
+			if cb != ci {
+				t.Fatalf("%q: %s answers %q, bool answers %q", ddl, name, ci, cb)
+			}
+		}
+	}
+}
+
 func TestByteaIsAPreloadedType(t *testing.T) {
 	t.Parallel()
 	// bytea is the preloaded type of class varbytes (layout-classes.md §13.7): its name is a

@@ -525,7 +525,7 @@ The three rows the J-/P-series slices add to [../types/scalars.toml](../types/sc
 |---|---|---|---|---|---|---|
 | `json` | `json` | true | **false** | false | **18** | verbatim text body; not in `compare.toml` |
 | `jsonb` | `jsonb` | true | **true** (self only) | deferred `0A000` | **19** | tagged-node body §2; recursive `eq3`/`lt3`/`gt3` |
-| `jsonpath` | `jsonpath` | true | false | false | **20** | compiled-program type — [jsonpath.md](jsonpath.md) |
+| `jsonpath` | `jsonpath` | false (a column is `0A000`, [layout-classes.md](layout-classes.md) §13.7 7j item 2) | false | false | **20** | compiled-program type — [jsonpath.md](jsonpath.md) |
 
 `json`/`jsonb`/`jsonpath` take no `bits`/`min`/`max`/`overflow` (those are integer-only
 fields). `json` and `jsonpath` carry **no `encoding`** (non-keyable, like `float`); `jsonb`'s

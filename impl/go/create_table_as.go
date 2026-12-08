@@ -251,7 +251,9 @@ func ctasColumnType(name string, rt resolvedType) (dataType, error) {
 		// Unreachable: rejectPseudoType rejects a record (and a record[]) first.
 		supported = false
 	case ty.Comp == nil && ty.Range == nil:
-		supported = ty.Scalar != scalarJsonPath
+		// A scalar whose preloaded entry records it not storable: jsonpath (layout-classes.md §13.7
+		// 7j item 2).
+		supported = ty.Scalar.columnStorable()
 	}
 	if !supported {
 		return dataType{}, newError(FeatureNotSupported, "a "+ty.CanonicalName()+" column is not supported yet")

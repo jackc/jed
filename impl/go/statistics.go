@@ -1350,8 +1350,12 @@ func statisticsHash(b []byte) uint64 {
 	return h ^ (h >> 31)
 }
 
+// statisticsDistributionEligible reports a column type with a distribution (statistics.md §4): not
+// a container, not a scalar without an equality (json, jsonpath: layout-classes.md §13.3 item 4),
+// and not jsonb, which has an equality and no distribution form yet — kept by name (§13.7 7j item
+// 3).
 func statisticsDistributionEligible(ty dataType) bool {
-	if ty.IsComposite() || ty.IsRecord() || ty.IsArray() || ty.IsJson() || ty.IsJsonb() || ty.IsJsonPath() {
+	if ty.IsComposite() || ty.IsRecord() || ty.IsArray() || ty.isScalar() && ty.Scalar.equalityNone() || ty.IsJsonb() {
 		return false
 	}
 	return true // every remaining scalar plus range has a canonical comparison key

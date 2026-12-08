@@ -505,7 +505,9 @@ func ginElementAdmitted(elem colType) bool {
 	case elem.Composite:
 		return elem.keyable()
 	case elem.isScalar():
-		return elem.Scalar == scalarJsonb || elem.Scalar.IsKeyable()
+		// Every key scalar, and jsonb (its key is authored, §4.6): every scalar with an equality
+		// (json and jsonpath have none, layout-classes.md §13.3 item 4; §13.7 7j item 3).
+		return elem.Scalar.hasEquality()
 	}
 	return false
 }

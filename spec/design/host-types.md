@@ -170,7 +170,7 @@ The other classes need the custom equality, order and key of
 
 Every environment starts with jed's **preloaded types**, entered by the engine through this
 section's path before any host registration ([layout-classes.md §13.2](layout-classes.md)). Today
-there are sixteen, entered in this order: **`uuid`**, class `bytes(16)`, whose input and output are
+there are nineteen, entered in this order: **`uuid`**, class `bytes(16)`, whose input and output are
 `uuid_in` and `uuid_out` ([types.md §14](types.md)); **`bytea`**, class `varbytes`, whose input
 and output are `byteain` and `byteaout` ([types.md §13](types.md),
 [layout-classes.md §13.7](layout-classes.md)); the integers **`i16`**, **`i32`** and **`i64`**,
@@ -192,7 +192,17 @@ without NUL, else `22021`, [types.md §11](types.md); `bpchar`'s padding is its 
 output are `numeric_in`/`numeric_out` (the literal spellings with their `22P02` texts, and the value
 at its display scale, [decimal.md](decimal.md) §6) and `interval_in`/`interval_out` (the PostgreSQL
 input subset with its `22007`/`22008` texts, and `IntervalStyle = postgres`,
-[interval.md](interval.md) §3–§4; 7h of layout-classes.md §13.7). `varchar(n)` is `text` with a
+[interval.md](interval.md) §3–§4; 7h of layout-classes.md §13.7); and the json types **`json`**,
+class `varbytes`, **`jsonb`**, class `jsonb`, and **`jsonpath`**, class `varbytes`, whose input and
+output are `json_in`/`json_out` (well-formedness checked with its `22P02` and `54001` texts, the
+text kept verbatim, [json.md](json.md) §4, §6.2–§6.4), `jsonb_in`/`jsonb_out` (the canonicalized
+node tree with its `22P02`, `22P05` and `54001` texts, and its canonical rendering, json.md §2,
+§6.2–§6.4) and `jsonpath_in`/`jsonpath_out` (the compiler with its `42601`, `22P02` and `0A000`
+texts, and the canonical path text, [jsonpath.md](jsonpath.md) §2, §2.3, §8; 7j of
+layout-classes.md §13.7). `json` and `jsonpath` are not
+comparable (§2.3: their `equality` and `order` are `none`), and `jsonpath` is not yet storable: a
+table column of it is `0A000` (7j item 2), a staged limitation of that one type, not a property a
+host can register. With 7j every built-in scalar type is a preloaded type. `varchar(n)` is `text` with a
 length typmod ([types.md §15](types.md)), not a type of its own; `numeric(p,s)` is `decimal` with a
 precision typmod, and an interval qualifier or precision is `interval`'s typmod. A preloaded type
 is a jed
@@ -209,7 +219,7 @@ host-registered type in exactly these ways:
 - **It is persisted by its stable type code** (`uuid` = `8`, `bytea` = `7`, `i16` = `1`, `i32` =
   `2`, `i64` = `3`, `date` = `16`, `time` = `24`, `timestamp` = `9`, `timestamptz` = `10`,
   `boolean` = `5`, `f32` = `13`, `f64` = `12`, `text` = `4`, `bpchar` = `23`, `decimal` = `6`,
-  `interval` = `11`), with its typmod slot where it has one (`time(p)`, `timestamp(p)`,
+  `interval` = `11`, `json` = `18`, `jsonb` = `19`, `jsonpath` = `20`), with its typmod slot where it has one (`time(p)`, `timestamp(p)`,
   `timestamptz(p)`, `varchar(n)`, `char(n)`, `numeric(p,s)`, an interval qualifier or precision,
   [format.md](../fileformat/format.md)) and its collation where it carries one, and no code-25
   descriptor (§8); the code implies the class and width, so no file changes. `decimal`'s entry
@@ -246,27 +256,39 @@ host-registered type in exactly these ways:
   `'24 hours'`), with every catalog row over either; their classes give what they gave: for
   `decimal` the order-preserving key, histogram interpolation and the 2-, 4- and 8-byte slots'
   base-plus-offset regions, for `interval` the 16-byte fixed slot, the 128-bit span key, top-k
-  admission, the fixed-width key peel and the scalar `=` GiST opclass.
+  admission, the fixed-width key peel and the scalar `=` GiST opclass; and the json types keep
+  their operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`, `#-`, `@?`,
+  `@@`), the json and SQL/JSON functions, constructors and aggregates, `JSON_TABLE` and the record
+  functions, `to_json` and `to_jsonb` over every type, the jsonpath compiler and evaluator, every
+  cast to and from them, the GIN `jsonb_ops` terms and jsonpath extraction ([gin.md](gin.md) §2)
+  and every catalog row over the three families; their classes give what they gave: for `json` the
+  inline-plain tag, the dictionary region, large values and the UTF-8 check on a lane result, for
+  `jsonb` the node-tree codec and its nesting gate (`XX001`), the comparator of json.md §5, the
+  authored key (still `0A000` as a key) and large values.
 - **The host API keeps its native forms** (Go `ValUUID`, `UUIDValue` and `uuid.UUID`, `ValBytea`,
   `ByteaValue` and `[]byte`, `ValInt` and `IntValue`, `ValDate`, `ValTime`, `ValTimestamp`,
   `ValTimestamptz` and their constructors, `ValBool` and `BoolValue`, `ValFloat32`,
   `ValFloat64`, `Float32Value` and `Float64Value`, `ValText`, `ValBpchar`, `TextValue` and
-  `string`, and `ValDecimal`, `DecimalValue`, `ValInterval` and `IntervalValue`; Rust's and
-  TypeScript's `uuid`, `bytea`, integer, temporal, boolean, float, string, decimal and interval
-  value forms): the API layer maps them to and from the type, and a preloaded value is never
-  reported as a host value (`HostTypeName` is empty for it). An integer's, a temporal type's, a
-  boolean's, a float's, a string type's, a decimal's or an interval's value is never a host value
-  inside the engine either: it
+  `string`, `ValDecimal`, `DecimalValue`, `ValInterval` and `IntervalValue`, and `ValJSON`,
+  `ValJSONB`, `ValJSONPath`, `JSONValue`, `JSONBValue` and `JSONPathValue`; Rust's and
+  TypeScript's `uuid`, `bytea`, integer, temporal, boolean, float, string, decimal, interval and
+  json value forms): the API layer maps them to and from the type, and a preloaded value is never
+  reported as a host value (`HostTypeName` is empty for it). Every preloaded value but a `uuid`'s
+  and a `bytea`'s (an integer's, a temporal type's, a boolean's, a float's, a string type's, a
+  decimal's, an interval's, a json type's) is never a host value inside the engine either: it
   keeps its inline form, and only the type-level machinery (the catalog binding, the registry's
   names) is the host path. Such a type's identity is its own, never its class's: `date` is not
   `i32`, `time`, `timestamp`, `timestamptz` and `i64` are four types of class `int64`, `f32` is not
-  `f64`, `text`, `bpchar` and `bytea` (and `json`, not yet preloaded) are distinct types of
-  class `varbytes`, and `decimal` is never `interval` nor an integer.
+  `f64`, `text`, `bpchar`, `bytea`, `json` and `jsonpath` are distinct types of class `varbytes`,
+  `json` is never `jsonb`, and `decimal` is never `interval` nor an integer.
 - **It is not a host type of its class.** A host type of the same class compared with it, stored
   into its column or referencing it is `42804` unless a registered cast reconciles them (§3, §5.2);
   a host integer-class type takes no part in the integers' promotion or literal rules. The float
   classes are not yet open to host types (§2.1), so a host type compared with or stored into a
-  float is `42804`; nor are the `decimal` and `interval` classes, so the same holds for them. A host `varbytes` type is not `text` (nor `bpchar` or `bytea`): it is not
+  float is `42804`; nor are the `decimal`, `interval` and `jsonb` classes, so the same holds for
+  them. A host `varbytes` type is not `json` or `jsonpath`: compared with either it is `42883`,
+  as any comparison with a type that is not comparable is (§2.3), and stored into a `json` column
+  it is `42804`. A host `varbytes` type is not `text` (nor `bpchar` or `bytea`): it is not
   collatable, compared with or stored into a `text` column it is `42804`, and it reaches `text` only
   through a cast (its explicit I/O cast, §5.1, or a registered one), whatever its category.
 

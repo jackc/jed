@@ -94,8 +94,9 @@ func typeCodeForScalar(ty scalarType) byte {
 		return 18
 	case scalarJsonb:
 		return 19
-	// jsonpath reserves type code 20, but is literal-only this slice (no storable column), so this
-	// code is never written to disk yet — a storable jsonpath column is a P1a follow-on.
+	// jsonpath: type code 20. A jsonpath table column is not storable yet (layout-classes.md §13.7 7j
+	// item 2), so the code is written only as an array element, composite field or domain base type,
+	// which holds only NULL — a storable jsonpath column is a P1a follow-on.
 	case scalarJsonPath:
 		return 20
 	// bpchar (spec/design/bpchar.md §8, format v60): a text-shaped body and typmod slot.
@@ -366,7 +367,7 @@ func scalarForTypeCode(code byte) (scalarType, bool) {
 		return scalarJson, true
 	case 19:
 		return scalarJsonb, true
-	// jsonpath reserves code 20 (non-storable this slice, so never actually decoded off disk).
+	// jsonpath: code 20 (an element, field or domain base type only; 7j item 2).
 	case 20:
 		return scalarJsonPath, true
 	case 23:

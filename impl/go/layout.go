@@ -133,6 +133,14 @@ func (t scalarType) hasEquality() bool {
 	return ok && row.equality != ruleNone
 }
 
+// equalityNone reports a built-in scalar whose equality rule is `none` (json, jsonpath): no `=`,
+// no hash and no key (layout-classes.md §13.3 item 4). False for scalarNone (a container or a host
+// type, which answers by its own rule), unlike !hasEquality.
+func (t scalarType) equalityNone() bool {
+	row, ok := t.layout()
+	return ok && row.equality == ruleNone
+}
+
 // usesClassEquality reports a type whose equality is its class's own: for a class with byte
 // equality, byte identity of the stored body (the stored-bytes `=` predicate).
 func (t scalarType) usesClassEquality() bool {

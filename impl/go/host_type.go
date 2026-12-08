@@ -354,10 +354,20 @@ type hostTypeEntry struct {
 	// carried as the f64 of its binary32 value.
 	floatInput  func(text string) (float64, error)
 	floatOutput func(v float64) string
-	// stringInput and stringOutput are a preloaded string type's input and output (layout-classes.md
-	// §13.7 7g): its values stay inline (ValText, ValBpchar), never bodies, so they have no API type.
+	// stringInput and stringOutput are the input and output of a preloaded type whose inline value
+	// is a string (layout-classes.md §13.7 7g, 7j): text, bpchar, json and jsonpath. Their values stay
+	// inline (ValText, ValBpchar, ValJSON, ValJSONPath), never bodies, so they have no API type.
 	stringInput  func(text string) (string, error)
 	stringOutput func(v string) string
+	// jsonbInput and jsonbOutput are the preloaded jsonb's input and output (layout-classes.md §13.7
+	// 7j): its values stay inline (ValJSONB), and no host type claims the class, so they have no API
+	// type.
+	jsonbInput  func(text string) (JSONNode, error)
+	jsonbOutput func(v *JSONNode) string
+	// notStorable is a staged limitation of the preloaded jsonpath alone (layout-classes.md §13.7 7j
+	// item 2): a table column of the type is 0A000 until the storable jsonpath column lands. It is
+	// not a property a host can register (every host type is storable); false for every other type.
+	notStorable bool
 	// decimalInput, decimalOutput, intervalInput and intervalOutput are the preloaded decimal's and
 	// interval's input and output (layout-classes.md §13.7 7h): their values stay inline
 	// (ValDecimal, ValInterval), and no host type claims either class, so they have no API type.
@@ -385,9 +395,9 @@ type hostTypeEntry struct {
 	// scalar is a preloaded type's family scalar (scalarUuid: the scalar the catalog's uuid family
 	// and its stable type code name); scalarNone otherwise.
 	scalar scalarType
-	// inline marks a preloaded type whose values keep their built-in inline form (the integers, the
-	// temporal types, boolean, the floats and the string types, layout-classes.md §13.7 7b item 6,
-	// 7c item 4, 7d item 4, 7f item 3, 7g item 5): a value is never a host value, and the type's
+	// inline marks a preloaded type whose values keep their built-in inline form (every preloaded
+	// type but uuid and bytea, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4, 7f item 3,
+	// 7g item 5, 7h item 5, 7j item 6): a value is never a host value, and the type's
 	// catalog binding carries its own scalar, which every scalar accessor reads (dataType.isScalar).
 	inline bool
 	// outputString is a preloaded bytes-class type's output over the body as held, so rendering
@@ -636,9 +646,78 @@ func newPreloadedIntervalType() *hostTypeEntry {
 	return e
 }
 
+// jsonHostType, jsonbHostType and jsonpathHostType are the preloaded json types (layout-classes.md
+// §13.7 7j), from their scalars.toml rows (category U, not preferred): json of class varbytes and
+// jsonpath of class varbytes, both not comparable (their rows' equality and order `none`, which
+// preloadedEntry reads), and jsonb of its own class jsonb. Their input and output are json_in /
+// json_out (validateJSON: the well-formedness check with its 22P02 texts, the text kept verbatim,
+// json.md §4, §6.2), jsonb_in / jsonb_out (jsonbIn: the canonicalized node tree with its 22P02 and
+// 22P05 texts; jsonbOut: the canonical rendering, json.md §2, §6.2) and jsonpath_in / jsonpath_out
+// (compile: the jsonpath compiler with its 42601, 22P02 and 0A000 texts, under the ASCII casing
+// table as the type-level input reads no environment; the canonical render, jsonpath.md §2, §2.3).
+// jsonpath's entry records its staged limitation (notStorable, 7j item 2). Interned seventeenth to
+// nineteenth. Their values stay inline (ValJSON, ValJSONB, ValJSONPath), so the entries are
+// type-level only: no engine path calls this input or output, and the operators, functions, casts,
+// the jsonpath compiler and evaluator and the GIN jsonb_ops terms stay intrinsic (7j item 4).
+var (
+	jsonHostType     = newPreloadedJSONType()
+	jsonbHostType    = newPreloadedJsonbType()
+	jsonpathHostType = newPreloadedJsonpathType()
+)
+
+// newPreloadedJSONType builds and interns the preloaded json (layout-classes.md §13.7 7j).
+func newPreloadedJSONType() *hostTypeEntry {
+	e := preloadedEntry(scalarJson, 18, "json")
+	e.stringInput = func(text string) (string, error) {
+		if err := validateJSON(text); err != nil {
+			return "", err
+		}
+		return text, nil
+	}
+	e.stringOutput = func(v string) string { return v }
+	e.inline = true
+	e.internID()
+	return e
+}
+
+// newPreloadedJsonbType builds and interns the preloaded jsonb (layout-classes.md §13.7 7j).
+func newPreloadedJsonbType() *hostTypeEntry {
+	e := preloadedEntry(scalarJsonb, 19, "jsonb")
+	e.jsonbInput = jsonbIn
+	e.jsonbOutput = jsonbOut
+	e.inline = true
+	e.internID()
+	return e
+}
+
+// newPreloadedJsonpathType builds and interns the preloaded jsonpath (layout-classes.md §13.7 7j).
+func newPreloadedJsonpathType() *hostTypeEntry {
+	e := preloadedEntry(scalarJsonPath, 20, "jsonpath")
+	e.stringInput = func(text string) (string, error) {
+		jp, err := compile(text, nil)
+		if err != nil {
+			return "", err
+		}
+		return jp.Render(), nil
+	}
+	e.stringOutput = func(v string) string { return v }
+	e.notStorable = true
+	e.inline = true
+	e.internID()
+	return e
+}
+
+// columnStorable reports a scalar a table column may be declared of: every built-in scalar but one
+// whose preloaded entry records the staged not-storable limitation (jsonpath, layout-classes.md
+// §13.7 7j item 2). Read by the DDL that declares a column, never per value.
+func (st scalarType) columnStorable() bool {
+	e := preloadedOfScalar(st)
+	return e == nil || !e.notStorable
+}
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar st names (uuidHostType for
-// scalarUuid, byteaHostType for scalarBytea, the integers', the temporal types', boolean's, the
-// floats', the string types', decimal's and interval's for theirs), or nil.
+// scalarUuid, byteaHostType for scalarBytea, and every other built-in scalar's inline entry for
+// its own), or nil.
 func preloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
 	case scalarBool:
@@ -673,14 +752,20 @@ func preloadedOfScalar(st scalarType) *hostTypeEntry {
 		return decimalHostType
 	case scalarInterval:
 		return intervalHostType
+	case scalarJson:
+		return jsonHostType
+	case scalarJsonb:
+		return jsonbHostType
+	case scalarJsonPath:
+		return jsonpathHostType
 	}
 	return nil
 }
 
 // bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
 // (uuid, bytea), or nil: the scalar its family names runs on the host path. An inline preloaded
-// type (an integer, a temporal type, boolean, a float, a string type, decimal, interval) keeps its
-// scalar on every value path; text and bpchar share bytea's class but are never bodies (7g item 5).
+// type (every other built-in scalar) keeps its scalar on every value path; text, bpchar, json and
+// jsonpath share bytea's class but are never bodies (7g item 5, 7j item 6).
 func bodyPreloadedOfScalar(st scalarType) *hostTypeEntry {
 	switch st {
 	case scalarUuid:
@@ -692,9 +777,9 @@ func bodyPreloadedOfScalar(st scalarType) *hostTypeEntry {
 }
 
 // preloadedNamed is the body-held preloaded type named name (the canonical name; neither has an
-// alias), or nil. The integers, the temporal types, boolean, the floats, the string types, decimal
-// and interval are named through scalarTypeFromName (their aliases included) and answer as the
-// built-in scalar there.
+// alias), or nil. Every other built-in scalar (the integers, the temporal types, boolean, the floats,
+// the string types, decimal, interval and the json types) is named through scalarTypeFromName (its
+// aliases included) and answers as the built-in scalar there.
 func preloadedNamed(name string) *hostTypeEntry {
 	switch name {
 	case "uuid":
@@ -724,10 +809,9 @@ var uuidHostRef = &hostTypeRef{Name: "uuid", ClassCode: uuidHostType.classCode, 
 var uuidRT = resolvedType{kind: rtHost, host: uuidHostType}
 
 // The preloaded types' interned ids, in their order of entry (host-types.md §2.2); a
-// host-registered (or placeholder) type's id is above intervalHostID. A ValHost value carries an id
-// up to lastBodyPreloadedID only for a preloaded type held as a body (uuid, bytea): an integer's, a
-// temporal type's, a boolean's, a float's, a string type's, a decimal's or an interval's value is
-// inline, so no value carries i16HostID…intervalHostID.
+// host-registered (or placeholder) type's id is above jsonpathHostID. A ValHost value carries an id
+// up to lastBodyPreloadedID only for a preloaded type held as a body (uuid, bytea): every other
+// preloaded type's value is inline, so no value carries i16HostID…jsonpathHostID.
 const (
 	byteaHostID         = 2
 	lastBodyPreloadedID = byteaHostID
@@ -745,6 +829,9 @@ const (
 	bpcharHostID        = 14
 	decimalHostID       = 15
 	intervalHostID      = 16
+	jsonHostID          = 17
+	jsonbHostID         = 18
+	jsonpathHostID      = 19
 )
 
 // byteaHostRef is the one persisted reference of a bytea column, field or element type.
@@ -790,10 +877,17 @@ func preloadedEntry(st scalarType, typeCode byte, family string) *hostTypeEntry 
 			row = r
 		}
 	}
+	// A row whose equality and order are `none` (json, jsonpath) is a not-comparable type
+	// (layout-classes.md §13.3 item 4, §13.7 7j item 3). bpchar's custom comparison stays the
+	// engine's (7g item 3), so its entry keeps the class kind.
+	kind := hostKindClass
+	if row.equality == ruleNone && row.order == ruleNone {
+		kind = hostKindNotComparable
+	}
 	return &hostTypeEntry{
 		name: st.CanonicalName(), componentID: "jed",
 		classCode: layoutClasses[row.class].code, width: uint8(row.param), typeCode: typeCode, family: family,
-		scalar: st, category: row.category, preferred: row.preferred,
+		scalar: st, category: row.category, preferred: row.preferred, kind: kind,
 	}
 }
 
@@ -818,6 +912,9 @@ func init() {
 		{bpcharHostType, bpcharHostID},
 		{decimalHostType, decimalHostID},
 		{intervalHostType, intervalHostID},
+		{jsonHostType, jsonHostID},
+		{jsonbHostType, jsonbHostID},
+		{jsonpathHostType, jsonpathHostID},
 	} {
 		if p.e.internID() != p.id {
 			panic("BUG: the preloaded type " + p.e.name + " is not interned in its place")
@@ -826,10 +923,11 @@ func init() {
 }
 
 // The inline preloaded types' persisted references: an integer, temporal, boolean, float, string,
-// decimal or interval column, field or element type is bound to its entry, its scalar carried beside it
-// (dataType.Scalar), so every scalar accessor reads the entry's own type, never its class's carrier
-// (date is never i32; time, timestamp and timestamptz are never i64; f32 is never f64; text is never
-// bpchar, nor either bytea). A varchar(n) or char(n), a numeric(p,s) and an interval qualifier or
+// decimal, interval or json column, field or element type is bound to its entry, its scalar carried
+// beside it (dataType.Scalar), so every scalar accessor reads the entry's own type, never its class's
+// carrier (date is never i32; time, timestamp and timestamptz are never i64; f32 is never f64; text
+// is never bpchar, nor either bytea; json and jsonpath are never text or bytea, and json is never
+// jsonb). A varchar(n) or char(n), a numeric(p,s) and an interval qualifier or
 // precision keep their typmods in the column's, as before: the reference is the type's alone.
 var (
 	i16HostRef         = &hostTypeRef{Name: "i16", ClassCode: i16HostType.classCode, entry: i16HostType}
@@ -846,6 +944,9 @@ var (
 	bpcharHostRef      = &hostTypeRef{Name: "bpchar", ClassCode: bpcharHostType.classCode, entry: bpcharHostType}
 	decimalHostRef     = &hostTypeRef{Name: "decimal", ClassCode: decimalHostType.classCode, entry: decimalHostType}
 	intervalHostRef    = &hostTypeRef{Name: "interval", ClassCode: intervalHostType.classCode, entry: intervalHostType}
+	jsonHostRef        = &hostTypeRef{Name: "json", ClassCode: jsonHostType.classCode, entry: jsonHostType}
+	jsonbHostRef       = &hostTypeRef{Name: "jsonb", ClassCode: jsonbHostType.classCode, entry: jsonbHostType}
+	jsonpathHostRef    = &hostTypeRef{Name: "jsonpath", ClassCode: jsonpathHostType.classCode, entry: jsonpathHostType}
 )
 
 // clone copies an entry's registration (not its interned id).
@@ -854,7 +955,7 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		name: e.name, componentID: e.componentID, version: e.version, input: e.input,
 		output: e.output, classCode: e.classCode, width: e.width, gistFlag: e.gistFlag, kind: e.kind, key: e.key, intInput: e.intInput, intOutput: e.intOutput,
 		boolInput: e.boolInput, boolOutput: e.boolOutput, floatInput: e.floatInput, floatOutput: e.floatOutput,
-		stringInput: e.stringInput, stringOutput: e.stringOutput,
+		stringInput: e.stringInput, stringOutput: e.stringOutput, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput, notStorable: e.notStorable,
 		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
 		widthOfTypmod: e.widthOfTypmod, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, typeCode: e.typeCode,
 		family: e.family, scalar: e.scalar, inline: e.inline,
@@ -908,9 +1009,9 @@ type hostSigType struct {
 }
 
 // scalarSig is a built-in scalar's signature type; the scalar a body-held preloaded type's family
-// names (scalarUuid, scalarBytea) is that type. An inline preloaded type's signature (an integer's,
-// a temporal type's, boolean's, a float's, a string type's, decimal's, interval's) is its scalar,
-// which names its preloaded entry (preloadedOfScalar): its values reach a host function inline.
+// names (scalarUuid, scalarBytea) is that type. An inline preloaded type's signature (every other
+// built-in scalar's: an integer's, a temporal type's, boolean's, a float's, a string type's,
+// decimal's, interval's, a json type's) is its scalar, which names its preloaded entry (preloadedOfScalar): its values reach a host function inline.
 func scalarSig(s scalarType) hostSigType {
 	if e := bodyPreloadedOfScalar(s); e != nil {
 		return hostSig(e)
@@ -1057,8 +1158,8 @@ func hostT(e *hostTypeEntry) dataType {
 // (host-types.md §8), with the entry the codec wraps decoded values in.
 func hostColType(e *hostTypeEntry) colType {
 	if e.inline {
-		// An inline preloaded type (an integer, a temporal type, boolean, a float, a string type,
-		// decimal, interval) stores as its own scalar (layout-classes.md §13.7).
+		// An inline preloaded type (every built-in scalar but uuid and bytea) stores as its own
+		// scalar (layout-classes.md §13.7).
 		return colType{Scalar: e.scalar}
 	}
 	return colType{Scalar: e.carrier(), hostWidth: e.width, Host: e, Name: e.name}
@@ -1102,8 +1203,7 @@ func carrierClass(s scalarType) layoutClass {
 }
 
 // IsHost reports whether this is a type on the host path (hostPath): a host-registered type, uuid or
-// bytea, not an inline preloaded type (an integer, a temporal type, boolean, a float, a string
-// type, decimal, interval).
+// bytea, not an inline preloaded type (every other built-in scalar).
 func (t dataType) IsHost() bool { return t.hostPath() }
 
 // hostEntry returns the bound entry of a type on the host path (nil for any other type, an inline
@@ -1600,16 +1700,31 @@ func parseHost(e *hostTypeEntry, text string) (Value, error) {
 		return Float64Value(f), nil
 	}
 	if e.stringInput != nil {
-		// A preloaded string type's value is its own scalar's, never a body (layout-classes.md
-		// §13.7 7g): bytea shares the class, text and bpchar do not share its form.
+		// A preloaded string-valued type's value is its own scalar's, never a body
+		// (layout-classes.md §13.7 7g, 7j): bytea shares the class, text, bpchar, json and jsonpath
+		// do not share its form.
 		s, err := e.stringInput(text)
 		if err != nil {
 			return Value{}, hostInputErr(e, text, err)
 		}
-		if e.scalar == scalarBpchar {
+		switch e.scalar {
+		case scalarBpchar:
 			return bpcharValue(s), nil
+		case scalarJson:
+			return JSONValue(s), nil
+		case scalarJsonPath:
+			return JSONPathValue(s), nil
 		}
 		return TextValue(s), nil
+	}
+	if e.jsonbInput != nil {
+		// The preloaded jsonb's value is its own scalar's, never a host value (layout-classes.md
+		// §13.7 7j); no host type claims the class.
+		n, err := e.jsonbInput(text)
+		if err != nil {
+			return Value{}, hostInputErr(e, text, err)
+		}
+		return JSONBValue(n), nil
 	}
 	if e.decimalInput != nil {
 		// The preloaded decimal's value is its own scalar's, never a host value (layout-classes.md
