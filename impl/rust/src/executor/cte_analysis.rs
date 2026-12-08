@@ -374,92 +374,121 @@ pub(crate) fn recursive_cte_order(ctes: &[Cte]) -> Result<Vec<usize>> {
     Ok(order)
 }
 
-/// Check a recursive CTE's column types (recursive-cte.md §2): the output types are FIXED by the
-/// non-recursive (anchor) term, and the recursive term's columns must be assignable to them — a
-/// literal adapts, an equal type passes, a WIDER type is `42804` (matching PostgreSQL). Mechanically
-/// the would-be UNION unified type must EQUAL the anchor type; any widening of the anchor is the
-/// error. An arity mismatch is `42601`, like a plain UNION. A `UNION` (not `UNION ALL`) recursive
-/// CTE dedups its rows, so each column also needs an equality operator (42883 for json/jsonpath).
-/// `carried` is the number of hidden trailing outputs a SEARCH / CYCLE recursive term carries
-/// (recursive-cte.md §9), which are not compared.
-pub(crate) fn check_recursive_column_types(
-    anchor_ast: &QueryExpr,
-    anchor: &QueryPlan,
-    recursive: &QueryPlan,
-    name: &str,
-    union_all: bool,
-    carried: usize,
-) -> Result<()> {
-    let a = anchor.column_types();
-    let all = recursive.column_types();
-    let r = &all[..all.len() - carried];
-    if a.len() != r.len() {
-        return Err(EngineError::new(
-            SqlState::SyntaxError,
-            "each UNION query must have the same number of columns".to_string(),
-        ));
-    }
-    for (i, (at, rt)) in a.iter().zip(r.iter()).enumerate() {
-        // PostgreSQL reports a column the recursive term changes at the non-recursive term's column.
-        let at_col = plan_query::output_column_location(anchor_ast, i).0;
-        let unified = unify_setop_column(at, rt, SetOpKind::Union)?;
-        if &unified != at {
+impl Engine {
+    /// Check a recursive CTE's column types (recursive-cte.md §2): the output types are FIXED by
+    /// the non-recursive (anchor) term, and the recursive term's columns must be assignable to them
+    /// — a literal adapts, an equal type passes, a WIDER type is `42804` (matching PostgreSQL).
+    /// Mechanically each column of the two terms (`anchor_ast` and `recursive_ast`) unifies exactly
+    /// as a UNION of them would ([`Engine::unify_setop_arms`], so a bare string literal of the
+    /// recursive term adapts as at any common-type site, types.md §5, and a host type unifies by
+    /// host-types.md §5.3), and the result must EQUAL the anchor type; any widening of the anchor
+    /// is the error. It returns the recursive term's per-column conversion to the anchor type
+    /// (`None` when no column converts), applied to each iteration's rows. An arity mismatch is
+    /// `42601`, like a plain UNION. A `UNION` (not `UNION ALL`) recursive CTE dedups its rows, so
+    /// each column also needs an equality operator (42883 for json/jsonpath). `carried` is the
+    /// number of hidden trailing outputs a SEARCH / CYCLE recursive term carries (recursive-cte.md
+    /// §9), which are not compared.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_recursive_column_types<'a>(
+        &'a self,
+        anchor_ast: &QueryExpr,
+        recursive_ast: &QueryExpr,
+        anchor: &QueryPlan,
+        recursive: &QueryPlan,
+        name: &str,
+        union_all: bool,
+        carried: usize,
+        parent: Option<&Scope<'a>>,
+        ptypes: &mut ParamTypes,
+    ) -> Result<Option<Vec<SetopConvert>>> {
+        let a = anchor.column_types();
+        let all = recursive.column_types();
+        let r = &all[..all.len() - carried];
+        if a.len() != r.len() {
             return Err(EngineError::new(
-                SqlState::DatatypeMismatch,
-                format!(
-                    "recursive query \"{name}\" column {} has type {} in non-recursive term but type {} overall",
-                    i + 1,
-                    at.type_name(),
-                    unified.type_name(),
-                ),
-            )
-            .hinted(error_hint::RECURSIVE_TERM_TYPE)
-            .with_position(at_col));
+                SqlState::SyntaxError,
+                "each UNION query must have the same number of columns".to_string(),
+            ));
         }
-        // The non-recursive term also fixed the column's typmod, so the overall common typmod must
-        // equal it (PostgreSQL compares type and typmod — create-table-as.md §2).
-        let at_mod = anchor.column_typmods()[i];
-        let overall_mod = common_typmod([at_mod, recursive.column_typmods()[i]]);
-        if overall_mod != at_mod {
-            return Err(EngineError::new(
-                SqlState::DatatypeMismatch,
-                format!(
-                    "recursive query \"{name}\" column {} has type {} in non-recursive term but type {} overall",
-                    i + 1,
-                    typmod_type_name(at, at_mod),
-                    typmod_type_name(at, overall_mod),
-                ),
-            )
-            .hinted(error_hint::RECURSIVE_TERM_TYPE)
-            .with_position(at_col));
-        }
-        if !union_all {
-            require_setop_equality(at)?;
-        }
-        // The non-recursive term fixed the relation's collation, so the UNION's overall common
-        // collation must equal it (PostgreSQL's recursive-CTE check, spec/design/collation.md §1):
-        // a recursive term cannot re-collate a column. Mismatch is 42P21.
-        if at.collatable() {
-            let ad = &anchor.column_derivs()[i];
-            let overall = common_collation(
-                &[ad.clone(), recursive.column_derivs()[i].clone()],
-                union_all,
+        let mut convert: Option<Vec<SetopConvert>> = None;
+        for (i, (at, rt)) in a.iter().zip(r.iter()).enumerate() {
+            // PostgreSQL reports a column the recursive term changes at the non-recursive term's column.
+            let at_col = plan_query::output_column_location(anchor_ast, i).0;
+            let (unified, _, rc) = self.unify_setop_arms(
+                SetOpKind::Union,
+                anchor_ast,
+                recursive_ast,
+                i,
+                at,
+                rt,
+                parent,
+                ptypes,
             )?;
-            let (non_rec, all) = (collation_identity(ad), collation_identity(&overall));
-            if non_rec != all {
+            // An anchor column converted to the common type (a bare literal beside a typed recursive
+            // column) changed its type, so it is the error below.
+            if &unified != at {
                 return Err(EngineError::new(
-                    SqlState::CollationMismatch,
+                    SqlState::DatatypeMismatch,
                     format!(
-                        "recursive query \"{name}\" column {} has collation \"{non_rec}\" in non-recursive term but collation \"{all}\" overall",
+                        "recursive query \"{name}\" column {} has type {} in non-recursive term but type {} overall",
                         i + 1,
+                        at.type_name(),
+                        unified.type_name(),
                     ),
                 )
-                .hinted(error_hint::RECURSIVE_TERM_COLLATION)
+                .hinted(error_hint::RECURSIVE_TERM_TYPE)
                 .with_position(at_col));
             }
+            if !matches!(rc, SetopConvert::None) {
+                convert
+                    .get_or_insert_with(|| (0..all.len()).map(|_| SetopConvert::None).collect())
+                    [i] = rc;
+            }
+            // The non-recursive term also fixed the column's typmod, so the overall common typmod must
+            // equal it (PostgreSQL compares type and typmod — create-table-as.md §2).
+            let at_mod = anchor.column_typmods()[i];
+            let overall_mod = common_typmod([at_mod, recursive.column_typmods()[i]]);
+            if overall_mod != at_mod {
+                return Err(EngineError::new(
+                    SqlState::DatatypeMismatch,
+                    format!(
+                        "recursive query \"{name}\" column {} has type {} in non-recursive term but type {} overall",
+                        i + 1,
+                        typmod_type_name(at, at_mod),
+                        typmod_type_name(at, overall_mod),
+                    ),
+                )
+                .hinted(error_hint::RECURSIVE_TERM_TYPE)
+                .with_position(at_col));
+            }
+            if !union_all {
+                require_setop_equality(at)?;
+            }
+            // The non-recursive term fixed the relation's collation, so the UNION's overall common
+            // collation must equal it (PostgreSQL's recursive-CTE check, spec/design/collation.md §1):
+            // a recursive term cannot re-collate a column. Mismatch is 42P21.
+            if at.collatable() {
+                let ad = &anchor.column_derivs()[i];
+                let overall = common_collation(
+                    &[ad.clone(), recursive.column_derivs()[i].clone()],
+                    union_all,
+                )?;
+                let (non_rec, all) = (collation_identity(ad), collation_identity(&overall));
+                if non_rec != all {
+                    return Err(EngineError::new(
+                        SqlState::CollationMismatch,
+                        format!(
+                            "recursive query \"{name}\" column {} has collation \"{non_rec}\" in non-recursive term but collation \"{all}\" overall",
+                            i + 1,
+                        ),
+                    )
+                    .hinted(error_hint::RECURSIVE_TERM_COLLATION)
+                    .with_position(at_col));
+                }
+            }
         }
+        Ok(convert)
     }
-    Ok(())
 }
 
 /// A resolved type's name with its typmod applied (`decimal(10,2)`, `varchar(5)`), as a column of it

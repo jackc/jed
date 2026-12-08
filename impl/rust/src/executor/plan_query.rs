@@ -229,18 +229,22 @@ impl Engine {
                     let CteSource::Query(anchor_ref) = &bindings[i].source else {
                         unreachable!("the anchor binding was just pushed as a query source")
                     };
-                    check_recursive_column_types(
+                    let convert = self.check_recursive_column_types(
                         anchor,
+                        recursive_term,
                         anchor_ref,
                         &rhs_plan,
                         &bindings[i].name,
                         union_all,
                         added,
+                        parent,
+                        ptypes,
                     )?;
                     bindings[i].recursive = Some(RecursiveTerm {
                         plan: rhs_plan,
                         union_all,
                         search_cycle: sc,
+                        convert,
                     });
                     Ok(())
                 })?,
@@ -723,7 +727,7 @@ impl Engine {
             cancel_meter.poll()?;
             acct.release(acct.measure_rows(&rhs_buffers[ci]));
             rhs_buffers[ci] = std::mem::take(&mut working);
-            let rr = {
+            let (mut new_rows, before) = {
                 let view = CteCtxView::extend_at(
                     inherited,
                     outer,
@@ -732,12 +736,32 @@ impl Engine {
                     &rhs_buffers,
                 );
                 let ctx = view.ctx();
-                self.exec_query_plan(&rt.plan, outer, params, ctx)?
+                let rr = self.exec_query_plan(&rt.plan, outer, params, ctx)?;
+                *total_cost += rr.cost;
+                guard(*total_cost)?;
+                let mut new_rows = rr.rows;
+                let before = acct.measure_rows(&new_rows);
+                // The recursive term's conversions to the anchor's types, as a set-operation arm's:
+                // a host cast charges on a meter that starts from the statement's accrued cost, so
+                // its guard sees the whole statement.
+                if let Some(convert) = &rt.convert {
+                    let registry = self.session.env.functions();
+                    let stmt_rng = self.session.statement_rng();
+                    let env = EvalEnv {
+                        exec: self,
+                        params,
+                        outer,
+                        rng: &stmt_rng,
+                        ctes: ctx,
+                        host_batch: None,
+                    };
+                    let mut meter = self.session.new_meter();
+                    meter.accrued = *total_cost;
+                    apply_setop_converts(registry, convert, &mut new_rows, &env, &mut meter)?;
+                    *total_cost = meter.accrued;
+                }
+                (new_rows, before)
             };
-            *total_cost += rr.cost;
-            guard(*total_cost)?;
-            let mut new_rows = rr.rows;
-            let before = acct.measure_rows(&new_rows);
             coerce_setop_rows(&mut new_rows, &rhs_types, &anchor_types)?;
             acct.reserve(acct.measure_rows(&new_rows) - before)?;
             // SEARCH / CYCLE: drop a row whose parent closed a cycle, then replace the carried parent
@@ -1263,34 +1287,16 @@ impl Engine {
             .zip(rhs.column_types().iter())
             .enumerate()
         {
-            // A host-registered type among the two columns unifies by select_common_type, each
-            // arm's values converted to it at execution (host-types.md §5.3).
-            if let Some((t, lc, rc)) = self.unify_host_setop_column(so, i, l, r, parent, ptypes)? {
-                if !matches!(lc, SetopConvert::None) || !matches!(rc, SetopConvert::None) {
-                    let c = convert.get_or_insert_with(|| SetopConverts {
-                        lhs: (0..width).map(|_| SetopConvert::None).collect(),
-                        rhs: (0..width).map(|_| SetopConvert::None).collect(),
-                    });
-                    c.lhs[i] = lc;
-                    c.rhs[i] = rc;
-                }
-                column_types.push(t);
-                continue;
+            let (t, lc, rc) =
+                self.unify_setop_arms(so.op, &so.lhs, &so.rhs, i, l, r, parent, ptypes)?;
+            if !matches!(lc, SetopConvert::None) || !matches!(rc, SetopConvert::None) {
+                let c = convert.get_or_insert_with(|| SetopConverts {
+                    lhs: (0..width).map(|_| SetopConvert::None).collect(),
+                    rhs: (0..width).map(|_| SetopConvert::None).collect(),
+                });
+                c.lhs[i] = lc;
+                c.rhs[i] = rc;
             }
-            let t = (|| {
-                match (l, r) {
-                    // A string-literal column facing a bpchar one adapts to bpchar (an unknown
-                    // literal is skipped by select_common_type — bpchar.md §5).
-                    (ResolvedType::Text, ResolvedType::Bpchar)
-                        if output_column_is_string_literal(&so.lhs, i) =>
-                    {
-                        return Ok(r.clone());
-                    }
-                    _ => {}
-                }
-                unify_setop_column(l, r, so.op)
-                    .map_err(|e| e.with_position(output_column_location(&so.rhs, i).0))
-            })()?;
             column_types.push(t);
         }
         // Every form but UNION ALL matches rows, so each column needs an equality operator (42883
@@ -1373,14 +1379,53 @@ impl Engine {
         })
     }
 
+    /// Unify output column `i` of a set operation's arms — `lhs` and `rhs`, planned to the column
+    /// types `l` and `r` — into the column's type, with each arm's conversion to it: host-types.md
+    /// §5.3 when a host-registered type or a bare string literal column takes part
+    /// ([`Self::unify_host_setop_column`]), else the built-in rule (grammar.md §25), a mismatch
+    /// located at the right arm's column (PostgreSQL's select_common_type). A recursive CTE unifies
+    /// its two terms by it too (recursive-cte.md §2).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn unify_setop_arms<'a>(
+        &'a self,
+        op: SetOpKind,
+        lhs: &QueryExpr,
+        rhs: &QueryExpr,
+        i: usize,
+        l: &ResolvedType,
+        r: &ResolvedType,
+        parent: Option<&Scope<'a>>,
+        ptypes: &mut ParamTypes,
+    ) -> Result<(ResolvedType, SetopConvert, SetopConvert)> {
+        // A host-registered type among the two columns unifies by select_common_type, each arm's
+        // values converted to it at execution (host-types.md §5.3).
+        if let Some(u) = self.unify_host_setop_column(op, lhs, rhs, i, l, r, parent, ptypes)? {
+            return Ok(u);
+        }
+        // A string-literal column facing a bpchar one adapts to bpchar (an unknown literal is
+        // skipped by select_common_type — bpchar.md §5).
+        if *l == ResolvedType::Text
+            && *r == ResolvedType::Bpchar
+            && output_column_is_string_literal(lhs, i)
+        {
+            return Ok((r.clone(), SetopConvert::None, SetopConvert::None));
+        }
+        let t = unify_setop_column(l, r, op)
+            .map_err(|e| e.with_position(output_column_location(rhs, i).0))?;
+        Ok((t, SetopConvert::None, SetopConvert::None))
+    }
+
     /// host-types.md §5.3 for output column `i` of a set operation whose arms' column types are `l`
     /// and `r`: `None` when it does not apply (no host-registered type among them, and no bare
     /// string literal column read as the other arm's built-in type). Otherwise the common type and
     /// each arm's conversion to it. A bare string literal column is unknown-typed and read by the
     /// common type's input; a failure is located at the arm's column.
+    #[allow(clippy::too_many_arguments)]
     fn unify_host_setop_column<'a>(
         &'a self,
-        so: &SetOp,
+        op: SetOpKind,
+        lhs: &QueryExpr,
+        rhs: &QueryExpr,
         i: usize,
         l: &ResolvedType,
         r: &ResolvedType,
@@ -1389,10 +1434,10 @@ impl Engine {
     ) -> Result<Option<(ResolvedType, SetopConvert, SetopConvert)>> {
         let types = [l.clone(), r.clone()];
         let literal = [
-            *l == ResolvedType::Text && output_column_is_string_literal(&so.lhs, i),
-            *r == ResolvedType::Text && output_column_is_string_literal(&so.rhs, i),
+            *l == ResolvedType::Text && output_column_is_string_literal(lhs, i),
+            *r == ResolvedType::Text && output_column_is_string_literal(rhs, i),
         ];
-        let arms = [&so.lhs, &so.rhs];
+        let arms = [lhs, rhs];
         if !host_unify_applies(&types, Some(&literal)) {
             // With no host-registered type, a literal column beside a string-native, enum, array
             // or range column is read as that type (types.md §5): resolved here, its error located
@@ -1427,13 +1472,13 @@ impl Engine {
                         SqlState::DatatypeMismatch,
                         format!(
                             "{} types {} and {} cannot be matched",
-                            setop_name(so.op),
+                            setop_name(op),
                             a.type_name(),
                             b.type_name()
                         ),
                     )
                 };
-                f.err(setop_name(so.op), &mismatch)
+                f.err(setop_name(op), &mismatch)
                     .with_position(output_column_location(arms[f.at], i).0)
             })?;
         let mut conv = [SetopConvert::None, SetopConvert::None];

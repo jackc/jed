@@ -359,12 +359,13 @@ every environment.
   (`id = ANY('{1,5}')`). A malformed literal is the input function's `22P02`. Beside a composite a
   bare string is not adapted (PostgreSQL reads it as an anonymous `record`, which it rejects).
   **At a common-type site** — `CASE` results, `COALESCE`, `GREATEST`/`LEAST`, the elements of
-  `ARRAY[…]`, a `VALUES` column and a set-operation column — a bare string literal takes no part in
-  choosing the common type, as in PostgreSQL's `select_common_type`: the other inputs choose it, and
-  when it is a string-native type (category `U`, `D` or `T`: the list above), an enum, an array or
-  a range, the literal is read through that type's input (`22P02` / `22007` / `22008` at the
-  literal when malformed; in a set operation as [host-types.md](host-types.md) §5.3 step 1 reads
-  one), so `COALESCE(date_col, '2024-01-01')` is a `date` and `ARRAY['…'::uuid, '…']` a `uuid[]`.
+  `ARRAY[…]`, a `VALUES` column, a set-operation column and a recursive CTE's column (its recursive
+  term beside the non-recursive term's fixed type, [recursive-cte.md](recursive-cte.md) §2) — a
+  bare string literal takes no part in choosing the common type, as in PostgreSQL's
+  `select_common_type`: the other inputs choose it, and when it is a string-native type (category
+  `U`, `D` or `T`: the list above), an enum, an array or a range, the literal is read through that
+  type's input (`22P02` / `22007` / `22008` at the literal when malformed; in a set operation as
+  [host-types.md](host-types.md) §5.3 step 1 reads one), so `COALESCE(date_col, '2024-01-01')` is a `date` and `ARRAY['…'::uuid, '…']` a `uuid[]`.
   It is read once, when the statement is resolved, and costs and renders (`EXPLAIN`) as that
   literal written with its type does; a set-operation arm's rows take the resolved value as they
   arrive, which costs nothing for a constant and the clock read for `'today'` and its kin (date.md §6).

@@ -192,10 +192,11 @@ func (db *engine) planCteBindings(ctes []cte, recursive bool, inherited []*cteBi
 				return nil, err
 			}
 			bindings[bi].starHidden = 0
-			if err := checkRecursiveColumnTypes(so.Lhs, &bindings[bi].plan, &rhsPlan, lname, unionAll, added); err != nil {
+			convert, err := db.checkRecursiveColumnTypes(so.Lhs, rhs, &bindings[bi].plan, &rhsPlan, lname, unionAll, added, parent, ptypes)
+			if err != nil {
 				return nil, err
 			}
-			bindings[bi].recursive = &recursiveTerm{plan: rhsPlan, unionAll: unionAll, searchCycle: sc}
+			bindings[bi].recursive = &recursiveTerm{plan: rhsPlan, unionAll: unionAll, searchCycle: sc, convert: convert}
 			continue
 		}
 
@@ -656,6 +657,22 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 			return nil, err
 		}
 		before := measureRows(acct, rr.rows)
+		// The recursive term's conversions to the anchor's types, as a set-operation arm's: a host
+		// cast charges on a meter that starts from the statement's accrued cost, so its guard sees
+		// the whole statement.
+		if rt.convert != nil {
+			var reg *hostRegistry
+			if db.session.env != nil {
+				reg = db.session.env.hosts
+			}
+			env := &evalEnv{exec: db, params: params, outer: outer, rng: db.session.statementRng(), ctes: ctx}
+			meter := db.session.newMeter()
+			meter.Accrued = *totalCost
+			if err := applySetopConverts(reg, rt.convert, rr.rows, env, meter); err != nil {
+				return nil, err
+			}
+			*totalCost = meter.Accrued
+		}
 		if err := coerceSetopRows(rr.rows, rhsTypes, anchorTypes); err != nil {
 			return nil, err
 		}
@@ -1847,41 +1864,54 @@ func selectExprs(s *selectStmt) []exprNode {
 // checkRecursiveColumnTypes checks a recursive CTE's column types (recursive-cte.md §2): the output
 // types are FIXED by the non-recursive (anchor) term, and the recursive term's columns must be
 // assignable to them — a literal adapts, an equal type passes, a WIDER type is 42804 (matching
-// PostgreSQL). Mechanically the would-be UNION unified type must EQUAL the anchor type; any widening
-// of the anchor is the error. An arity mismatch is 42601, like a plain UNION.
-func checkRecursiveColumnTypes(anchorAST queryExpr, anchor, recursive *queryPlan, name string, unionAll bool, carried int) error {
+// PostgreSQL). Mechanically each column of the two terms (anchorAST and recursiveAST) unifies
+// exactly as a UNION of them would (unifySetopArms, so a bare string literal of the recursive term
+// adapts as at any common-type site, types.md §5, and a host type unifies by host-types.md §5.3), and
+// the result must EQUAL the anchor type; any widening of the anchor is the error. It returns the
+// recursive term's per-column conversion to the anchor type (nil when no column converts), applied
+// to each iteration's rows. An arity mismatch is 42601, like a plain UNION.
+func (db *engine) checkRecursiveColumnTypes(anchorAST, recursiveAST queryExpr, anchor, recursive *queryPlan, name string, unionAll bool, carried int, parent *scope, ptypes *paramTypes) ([]setopConvert, error) {
 	a := anchor.columnTypes()
 	all := recursive.columnTypes()
 	r := all[:len(all)-carried]
 	if len(a) != len(r) {
-		return newError(SyntaxError, "each UNION query must have the same number of columns")
+		return nil, newError(SyntaxError, "each UNION query must have the same number of columns")
 	}
+	var convert []setopConvert
 	for i := range a {
 		// PostgreSQL reports a column the recursive term changes at the non-recursive term's column.
 		atCol := int32(outputColumnLocation(anchorAST, i))
-		unified, err := unifySetopColumn(a[i], r[i], setOpUnion)
+		unified, _, rc, err := db.unifySetopArms(setOpUnion, anchorAST, recursiveAST, i, a[i], r[i], parent, ptypes)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		// An anchor column converted to the common type (a bare literal beside a typed recursive
+		// column) changed its type, so it is the error below.
 		if rtName(unified) != rtName(a[i]) {
-			return newError(DatatypeMismatch, fmt.Sprintf(
+			return nil, newError(DatatypeMismatch, fmt.Sprintf(
 				"recursive query %q column %d has type %s in non-recursive term but type %s overall",
 				name, i+1, rtName(a[i]), rtName(unified),
 			)).hinted(hintRecursiveTermType).withPosition(atCol)
+		}
+		if rc != (setopConvert{}) {
+			if convert == nil {
+				convert = make([]setopConvert, len(all))
+			}
+			convert[i] = rc
 		}
 		// The non-recursive term also fixed the column's typmod, so the overall common typmod must
 		// equal it (PostgreSQL compares type and typmod — create-table-as.md §2).
 		atMod := anchor.columnTypmods()[i]
 		overallMod := commonTypmod([]typmod{atMod, recursive.columnTypmods()[i]})
 		if !overallMod.equal(atMod) {
-			return newError(DatatypeMismatch, fmt.Sprintf(
+			return nil, newError(DatatypeMismatch, fmt.Sprintf(
 				"recursive query %q column %d has type %s in non-recursive term but type %s overall",
 				name, i+1, typmodTypeName(a[i], atMod), typmodTypeName(a[i], overallMod),
 			)).hinted(hintRecursiveTermType).withPosition(atCol)
 		}
 		if !unionAll {
 			if err := requireSetopEquality(a[i]); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		// The non-recursive term fixed the relation's collation, so the UNION's overall common
@@ -1891,18 +1921,18 @@ func checkRecursiveColumnTypes(anchorAST queryExpr, anchor, recursive *queryPlan
 			ad := anchor.columnDerivs()[i]
 			overall, err := commonCollation([]deriv{ad, recursive.columnDerivs()[i]}, unionAll)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			nonRec, all := collationIdentity(ad), collationIdentity(overall)
 			if nonRec != all {
-				return newError(CollationMismatch, fmt.Sprintf(
+				return nil, newError(CollationMismatch, fmt.Sprintf(
 					"recursive query \"%s\" column %d has collation \"%s\" in non-recursive term but collation \"%s\" overall",
 					name, i+1, nonRec, all,
 				)).hinted(hintRecursiveTermCollation).withPosition(atCol)
 			}
 		}
 	}
-	return nil
+	return convert, nil
 }
 
 // typmodTypeName is a resolved type's name with its typmod applied (decimal(10,2), varchar(5)), as a
@@ -2263,33 +2293,17 @@ func (db *engine) planSetOp(so *setOp, parent *scope, ctes []*cteBinding, ptypes
 	columnTypes := make([]resolvedType, len(lhs.columnTypes()))
 	var lhsConvert, rhsConvert []setopConvert
 	for i := range columnTypes {
-		// A host-registered type among the two columns unifies by select_common_type, each arm's
-		// values converted to it at execution (host-types.md §5.3).
-		if t, lc, rc, done, err := db.unifyHostSetopColumn(so, i, lhs.columnTypes()[i], rhs.columnTypes()[i], parent, ptypes); err != nil {
-			return nil, err
-		} else if done {
-			columnTypes[i] = t
-			if lc != (setopConvert{}) || rc != (setopConvert{}) {
-				if lhsConvert == nil {
-					lhsConvert, rhsConvert = make([]setopConvert, len(columnTypes)), make([]setopConvert, len(columnTypes))
-				}
-				lhsConvert[i], rhsConvert[i] = lc, rc
-			}
-			continue
-		}
-		l, r := lhs.columnTypes()[i], rhs.columnTypes()[i]
-		// A string-literal column facing a bpchar one adapts to bpchar (an unknown literal is
-		// skipped by select_common_type — bpchar.md §5).
-		if l.kind == rtText && r.kind == rtBpchar && outputColumnIsStringLiteral(so.Lhs, i) {
-			columnTypes[i] = r
-			continue
-		}
-		t, err := unifySetopColumn(lhs.columnTypes()[i], rhs.columnTypes()[i], so.Op)
+		t, lc, rc, err := db.unifySetopArms(so.Op, so.Lhs, so.Rhs, i, lhs.columnTypes()[i], rhs.columnTypes()[i], parent, ptypes)
 		if err != nil {
-			// A mismatch is located at the right operand's column (PostgreSQL's select_common_type).
-			return nil, positionError(err, outputColumnLocation(so.Rhs, i))
+			return nil, err
 		}
 		columnTypes[i] = t
+		if lc != (setopConvert{}) || rc != (setopConvert{}) {
+			if lhsConvert == nil {
+				lhsConvert, rhsConvert = make([]setopConvert, len(columnTypes)), make([]setopConvert, len(columnTypes))
+			}
+			lhsConvert[i], rhsConvert[i] = lc, rc
+		}
 	}
 	// Every form but UNION ALL matches rows, so each column needs an equality operator (42883 for
 	// json / jsonpath, as PostgreSQL).
@@ -2361,18 +2375,42 @@ func (db *engine) planSetOp(so *setOp, parent *scope, ctes []*cteBinding, ptypes
 	}, nil
 }
 
+// unifySetopArms unifies output column i of a set operation's arms — lhs and rhs, planned to the
+// column types l and r — into the column's type, with each arm's conversion to it (zero for none):
+// host-types.md §5.3 when a host-registered type or a bare string literal column takes part
+// (unifyHostSetopColumn), else the built-in rule (grammar.md §25), a mismatch located at the right
+// arm's column (PostgreSQL's select_common_type). A recursive CTE unifies its two terms by it too
+// (recursive-cte.md §2).
+func (db *engine) unifySetopArms(op setOpKind, lhs, rhs queryExpr, i int, l, r resolvedType, parent *scope, ptypes *paramTypes) (resolvedType, setopConvert, setopConvert, error) {
+	// A host-registered type among the two columns unifies by select_common_type, each arm's
+	// values converted to it at execution (host-types.md §5.3).
+	if t, lc, rc, done, err := db.unifyHostSetopColumn(op, lhs, rhs, i, l, r, parent, ptypes); err != nil || done {
+		return t, lc, rc, err
+	}
+	// A string-literal column facing a bpchar one adapts to bpchar (an unknown literal is skipped by
+	// select_common_type — bpchar.md §5).
+	if l.kind == rtText && r.kind == rtBpchar && outputColumnIsStringLiteral(lhs, i) {
+		return r, setopConvert{}, setopConvert{}, nil
+	}
+	t, err := unifySetopColumn(l, r, op)
+	if err != nil {
+		return resolvedType{}, setopConvert{}, setopConvert{}, positionError(err, outputColumnLocation(rhs, i))
+	}
+	return t, setopConvert{}, setopConvert{}, nil
+}
+
 // unifyHostSetopColumn is host-types.md §5.3 for output column i of a set operation whose arms'
 // column types are l and r: done=false when it does not apply (no host-registered type among them,
 // and no bare string literal column read as the other arm's built-in type). Otherwise it returns
 // the common type and each arm's conversion to it. A bare string literal column is unknown-typed
 // and read by the common type's input; a failure is located at the arm's column.
-func (db *engine) unifyHostSetopColumn(so *setOp, i int, l, r resolvedType, parent *scope, ptypes *paramTypes) (resolvedType, setopConvert, setopConvert, bool, error) {
+func (db *engine) unifyHostSetopColumn(op setOpKind, lhs, rhs queryExpr, i int, l, r resolvedType, parent *scope, ptypes *paramTypes) (resolvedType, setopConvert, setopConvert, bool, error) {
 	types := []resolvedType{l, r}
 	literal := []bool{
-		l.kind == rtText && outputColumnIsStringLiteral(so.Lhs, i),
-		r.kind == rtText && outputColumnIsStringLiteral(so.Rhs, i),
+		l.kind == rtText && outputColumnIsStringLiteral(lhs, i),
+		r.kind == rtText && outputColumnIsStringLiteral(rhs, i),
 	}
-	arms := []queryExpr{so.Lhs, so.Rhs}
+	arms := []queryExpr{lhs, rhs}
 	if !hostUnifyApplies(types, literal) {
 		// With no host-registered type, a literal column beside a string-native, enum, array or
 		// range column is read as that type (types.md §5): resolved here, its error located at the
@@ -2403,9 +2441,9 @@ func (db *engine) unifyHostSetopColumn(so *setOp, i int, l, r resolvedType, pare
 	common, fail := selectHostCommonType(reg, types, literal, commonType)
 	if fail != nil {
 		mismatch := func(a, b resolvedType) error {
-			return newError(DatatypeMismatch, fmt.Sprintf("%s types %s and %s cannot be matched", setopName(so.Op), rtName(a), rtName(b)))
+			return newError(DatatypeMismatch, fmt.Sprintf("%s types %s and %s cannot be matched", setopName(op), rtName(a), rtName(b)))
 		}
-		return resolvedType{}, setopConvert{}, setopConvert{}, true, positionError(fail.err(setopName(so.Op), mismatch), outputColumnLocation(arms[fail.at], i))
+		return resolvedType{}, setopConvert{}, setopConvert{}, true, positionError(fail.err(setopName(op), mismatch), outputColumnLocation(arms[fail.at], i))
 	}
 	var conv [2]setopConvert
 	for k, t := range types {

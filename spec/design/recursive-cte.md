@@ -72,11 +72,25 @@ type passes, and a *wider* type is rejected. This is **not** the symmetric type 
 | `int` | `int` | `int` | equal |
 | `decimal` | `int` | `decimal` | `int` is assignable to `decimal` |
 | `int` | `bigint` | **`42804`** | `bigint` does not fit the fixed `int` column |
+| `date` | `'2020-02-02'` (a bare literal) | `date` | the literal adapts (types.md §5) |
+| an enum | `'sad'` | the enum | the literal adapts |
+| `int` | `'2'` | **`42804`** | a bare string never becomes a number (types.md §5); PostgreSQL adapts it |
+| `'ok'` (a bare literal, so `text`) | `'sad'::mood` | **`42804`** | the anchor fixes `text`, as in PostgreSQL |
+| `inet` (a host type) | `'10.0.0.2'`, or a `cidr` | `inet` | read by `inet`'s input; `cidr` by the implicit cast ([host-types.md](host-types.md) §5.3) |
+| `bigint` | `2` | `bigint` | a bare integer literal in a `UNION` arm is `bigint` (types.md §6) |
+| `int`, `double precision` | `2` | **`42804`** | the literal is `bigint` (below); PostgreSQL's is `int4` and passes |
 
 The `42804` message matches PostgreSQL: *recursive query "c" column 1 has type integer in
-non-recursive term but type bigint overall*. Mechanically jed computes the would-be `UNION` unified
-type of the two and requires it to **equal** the anchor type; any widening of the anchor is the
-error.
+non-recursive term but type bigint overall*. Mechanically jed unifies each column of the two terms
+exactly as a `UNION` of them would — the same function, so a bare literal in the recursive term
+takes no part in choosing the type and adapts as at any common-type site ([types.md](types.md) §5),
+and a bare numeric literal is typed as it is in a `UNION` arm — and requires the result to **equal**
+the anchor type; any widening of the anchor is the error. A literal that adapts is read once, when
+the statement is resolved, as a set-operation arm's is: a malformed one is its type's input error
+(`22P02` / `22007`) at the literal, even when the recursion produces no rows. A host implicit cast
+converts each value the recursive term produces, charged as in a set operation. Types the `UNION`
+cannot match at all are its own `42804` (*UNION types integer and boolean cannot be matched*), at the
+recursive term's column, as in PostgreSQL.
 
 **The typmod is fixed too** (PostgreSQL compares type *and* typmod). An anchor column that keeps a
 `numeric(p,s)` / `varchar(n)` typmod ([create-table-as.md](create-table-as.md) §2) — a base-table
@@ -90,7 +104,10 @@ anchor's typmod.
 > jed's bare integer literal defaults to `i64` (a pre-existing documented divergence —
 > [types.md](types.md) §6), so `SELECT 1` seeds an `i64` column where PostgreSQL would use
 > `integer`. This affects only the render *width* of an all-literal recursion, never a value or a
-> row count; a recursion seeded from a typed base-table column takes that column's exact type.
+> row count; a recursion seeded from a typed base-table column takes that column's exact type. The
+> one observable consequence is a bare integer literal in the recursive term beside an `i32`, `i16`
+> or `f64` anchor column: the literal is `i64` there as in any `UNION` arm, so the column widens
+> (`42804`) where PostgreSQL's `int4` literal fits (ledgered; cast the literal, `2::i32`).
 
 ## 3. Visibility — self, not forward
 

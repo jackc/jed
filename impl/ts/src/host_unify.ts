@@ -6,7 +6,7 @@
 // select_common_type over categories (§2.4) and implicit casts replaces jed's built-in rule. With no
 // host-registered type among the inputs the built-in rule runs unchanged.
 
-import type { Expr, SetOp } from "./ast.ts";
+import type { Expr, QueryExpr, SetOpKind } from "./ast.ts";
 import type { Meter } from "./cost.ts";
 import { EngineError, engineError, positionedAt } from "./errors.ts";
 import {
@@ -16,6 +16,7 @@ import {
   outputColumnLocation,
   outputColumnUnknownItem,
   setopName,
+  unifySetopColumn,
 } from "./eval_ops.ts";
 import { HostValueRun } from "./host_batch.ts";
 import {
@@ -659,6 +660,47 @@ export type SetopConvert =
   | { kind: "input"; input: HostTypeEntry }
   | { kind: "literal"; node: RExpr };
 
+// SetopColumn is a set operation's output column type with each arm's conversion to it (null for
+// none).
+export type SetopColumn = {
+  type: ResolvedType;
+  lhs: SetopConvert | null;
+  rhs: SetopConvert | null;
+};
+
+// unifySetopArms unifies output column i of a set operation's arms — lhs and rhs, planned to the
+// column types l and r — into the column's type, with each arm's conversion to it: host-types.md
+// §5.3 when a host-registered type or a bare string literal column takes part
+// (unifyHostSetopColumn), else the built-in rule (grammar.md §25), a mismatch located at the right
+// arm's column (PostgreSQL's select_common_type). A recursive CTE unifies its two terms by it too
+// (recursive-cte.md §2). scope resolves a literal column read as a built-in type.
+export function unifySetopArms(
+  reg: HostFunctions | null,
+  op: SetOpKind,
+  lhs: QueryExpr,
+  rhs: QueryExpr,
+  i: number,
+  l: ResolvedType,
+  r: ResolvedType,
+  scope: Scope,
+  ptypes: ParamTypes,
+): SetopColumn {
+  // A host-registered type among the two columns unifies by select_common_type, each arm's values
+  // converted to it at execution (host-types.md §5.3).
+  const host = unifyHostSetopColumn(reg, op, lhs, rhs, i, l, r, scope, ptypes);
+  if (host !== null) return host;
+  // A string-literal column facing a bpchar one adapts to bpchar (an unknown literal is skipped by
+  // select_common_type — bpchar.md §5).
+  if (l.kind === "text" && r.kind === "bpchar" && outputColumnIsStringLiteral(lhs, i)) {
+    return { type: r, lhs: null, rhs: null };
+  }
+  try {
+    return { type: unifySetopColumn(l, r, op), lhs: null, rhs: null };
+  } catch (err) {
+    throw positionedAt(err, outputColumnLocation(rhs, i));
+  }
+}
+
 // unifyHostSetopColumn is host-types.md §5.3 for output column i of a set operation whose arms'
 // column types are l and r: null when it does not apply (no host-registered type among them, and no
 // bare string literal column read as the other arm's built-in type). Otherwise it returns the common
@@ -667,19 +709,21 @@ export type SetopConvert =
 // read as a built-in type.
 export function unifyHostSetopColumn(
   reg: HostFunctions | null,
-  so: SetOp,
+  op: SetOpKind,
+  lhs: QueryExpr,
+  rhs: QueryExpr,
   i: number,
   l: ResolvedType,
   r: ResolvedType,
   scope: Scope,
   ptypes: ParamTypes,
-): { type: ResolvedType; lhs: SetopConvert | null; rhs: SetopConvert | null } | null {
+): SetopColumn | null {
   const types = [l, r];
   const literal = [
-    l.kind === "text" && outputColumnIsStringLiteral(so.lhs, i),
-    r.kind === "text" && outputColumnIsStringLiteral(so.rhs, i),
+    l.kind === "text" && outputColumnIsStringLiteral(lhs, i),
+    r.kind === "text" && outputColumnIsStringLiteral(rhs, i),
   ];
-  const arms = [so.lhs, so.rhs];
+  const arms = [lhs, rhs];
   if (!hostUnifyApplies(types, literal)) {
     // With no host-registered type, a literal column beside a string-native, enum, array or range
     // column is read as that type (types.md §5): resolved here, its error located at the literal,
@@ -711,10 +755,10 @@ export function unifyHostSetopColumn(
     const mismatch = (a: ResolvedType, b: ResolvedType): EngineError =>
       engineError(
         "datatype_mismatch",
-        `${setopName(so.op)} types ${rtName(a)} and ${rtName(b)} cannot be matched`,
+        `${setopName(op)} types ${rtName(a)} and ${rtName(b)} cannot be matched`,
       );
     throw positionedAt(
-      hostUnifyError(sel.fail, setopName(so.op), mismatch),
+      hostUnifyError(sel.fail, setopName(op), mismatch),
       outputColumnLocation(arms[sel.fail.at]!, i),
     );
   }

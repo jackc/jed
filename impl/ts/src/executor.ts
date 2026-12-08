@@ -535,7 +535,7 @@ import {
   pickHostUnknownCandidate,
   type SetopConvert,
   unifyHostInputs,
-  unifyHostSetopColumn,
+  unifySetopArms,
 } from "./host_unify.ts";
 import { type ScriptSummary, splitStatements } from "./split.ts";
 import type { FileHost } from "./filehost.ts";
@@ -874,7 +874,6 @@ import {
   setopName,
   requireSetopEquality,
   stringLiteralAdaptsTo,
-  unifySetopColumn,
   unifyValuesColumn,
   widenToUnified,
 } from "./eval_ops.ts";
@@ -21264,8 +21263,24 @@ export class Engine {
         if (anchorSrc.kind !== "query") {
           throw new Error("the anchor binding was just pushed as a query source");
         }
-        checkRecursiveColumnTypes(so.lhs, anchorSrc.plan, rhsPlan, lname, shape.unionAll, added);
-        bindings[bi]!.recursive = { plan: rhsPlan, unionAll: shape.unionAll, searchCycle: sc };
+        const convert = checkRecursiveColumnTypes(
+          so.lhs,
+          rhs,
+          anchorSrc.plan,
+          rhsPlan,
+          lname,
+          shape.unionAll,
+          added,
+          this.session.environment.hostFunctions(),
+          new Scope([], this, parent, true),
+          ptypes,
+        );
+        bindings[bi]!.recursive = {
+          plan: rhsPlan,
+          unionAll: shape.unionAll,
+          searchCycle: sc,
+          convert,
+        };
         continue;
       }
       if (bodyQuery !== null) {
@@ -21712,21 +21727,37 @@ export class Engine {
       acct.release(acct.measureRows(rhsBuffers[ci]!));
       rhsBuffers[ci] = working;
       working = [];
-      const rr = yield* this.execQueryPlanSteps(
-        rt.plan,
+      const ctx = extendCteCtx(
+        inherited,
         outer,
-        params,
-        extendCteCtx(
-          inherited,
-          outer,
-          modes.slice(0, ci + 1),
-          bindings.slice(0, ci + 1),
-          rhsBuffers,
-        ),
+        modes.slice(0, ci + 1),
+        bindings.slice(0, ci + 1),
+        rhsBuffers,
       );
+      const rr = yield* this.execQueryPlanSteps(rt.plan, outer, params, ctx);
       totalCost.value += rr.cost;
       guard(totalCost.value);
       const beforeCoerce = acct.measureRows(rr.rows);
+      // The recursive term's conversions to the anchor's types, as a set-operation arm's: a host
+      // cast charges on a meter that starts from the statement's accrued cost, so its guard sees
+      // the whole statement.
+      if (rt.convert !== null) {
+        const env: EvalEnv = {
+          params,
+          outer,
+          runSubquery: (p, o) => this.execHiddenQueryPlan(p, o, params, ctx),
+          runSubquerySteps: (p, o) => this.execHiddenQueryPlanSteps(p, o, params, ctx),
+          environment: this.session.environment,
+          rng: this.session.statementRng(),
+          ctes: ctx,
+          exec: this,
+        };
+        const meter = this.session.newMeter();
+        meter.accrued = totalCost.value;
+        const reg = this.session.environment.hostFunctions();
+        applySetopConverts(reg, rt.convert, rr.rows, env, meter);
+        totalCost.value = meter.accrued;
+      }
       coerceSetopRows(rr.rows, rhsTypes, anchorTypes);
       acct.reserve(acct.measureRows(rr.rows) - beforeCoerce);
       let newRows = rr.rows;
@@ -24406,43 +24437,30 @@ export class Engine {
         `each ${setopName(so.op)} query must have the same number of columns`,
       );
     }
-    // A mismatch is located at the right operand's column (PostgreSQL's select_common_type).
     let lhsConvert: (SetopConvert | null)[] | null = null;
     let rhsConvert: (SetopConvert | null)[] | null = null;
     const hostReg = this.session.environment.hostFunctions();
     const columnTypes = lhs.columnTypes.map((l, i) => {
-      const r = rhs.columnTypes[i]!;
-      // A host-registered type among the two columns unifies by select_common_type, each arm's
-      // values converted to it at execution (host-types.md §5.3).
-      const host = unifyHostSetopColumn(
+      const col = unifySetopArms(
         hostReg,
-        so,
+        so.op,
+        so.lhs,
+        so.rhs,
         i,
         l,
-        r,
+        rhs.columnTypes[i]!,
         new Scope([], this, parent, true),
         ptypes,
       );
-      if (host !== null) {
-        if (host.lhs !== null || host.rhs !== null) {
-          if (lhsConvert === null || rhsConvert === null) {
-            lhsConvert = lhs.columnTypes.map(() => null);
-            rhsConvert = lhs.columnTypes.map(() => null);
-          }
-          lhsConvert[i] = host.lhs;
-          rhsConvert[i] = host.rhs;
+      if (col.lhs !== null || col.rhs !== null) {
+        if (lhsConvert === null || rhsConvert === null) {
+          lhsConvert = lhs.columnTypes.map(() => null);
+          rhsConvert = lhs.columnTypes.map(() => null);
         }
-        return host.type;
+        lhsConvert[i] = col.lhs;
+        rhsConvert[i] = col.rhs;
       }
-      // A string-literal column facing a bpchar one adapts to bpchar (an unknown literal is skipped
-      // by select_common_type — bpchar.md §5).
-      if (l.kind === "text" && r.kind === "bpchar" && outputColumnIsStringLiteral(so.lhs, i))
-        return r;
-      try {
-        return unifySetopColumn(l, rhs.columnTypes[i]!, so.op);
-      } catch (err) {
-        throw positionedAt(err, outputColumnLocation(so.rhs, i));
-      }
+      return col.type;
     });
     // Every form but UNION ALL matches rows, so each column needs an equality operator (42883 for
     // json / jsonpath, as PostgreSQL).
@@ -48067,6 +48085,11 @@ export type RecursiveTerm = {
   plan: QueryPlan;
   unionAll: boolean;
   searchCycle: SearchCyclePlan | null;
+  // convert is the recursive term's per-column conversion to the anchor's type, as a
+  // set-operation arm's to its common type (a bare string literal read as the type, a host implicit
+  // cast — recursive-cte.md §2, host-types.md §5.3), applied to each iteration's rows; null when no
+  // column converts.
+  convert: (SetopConvert | null)[] | null;
 };
 export type CteBinding = {
   name: string;

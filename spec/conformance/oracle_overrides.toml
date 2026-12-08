@@ -2458,3 +2458,28 @@ reason = "jed: a bare string literal never becomes a number (types.md §5, stric
 file = "types/common_type_literal.test"
 sql = "SELECT COALESCE(true, 'false')"
 reason = "jed: a bare string literal never becomes a boolean (types.md §5, strictness), so it stays text beside a boolean and the site's 42804 stands. PostgreSQL resolves the unknown literal to boolean and returns a value. A standing, documented divergence."
+
+[[override]]
+file = "types/common_type_literal.test"
+sql = "WITH RECURSIVE c(x, n) AS (SELECT 1, 1 UNION ALL SELECT '2', n + 1 FROM c WHERE n < 3) SELECT x, n FROM c"
+reason = "jed: a bare string literal never becomes a number (types.md §5, strictness). A recursive CTE unifies its terms as a UNION of them would (recursive-cte.md §2), so beside the i64 anchor column the recursive term's literal stays text and the UNION's 42804 stands. PostgreSQL resolves the unknown literal to integer and returns rows. The same standing divergence as SELECT 1 UNION SELECT '2'."
+
+[[override]]
+file = "types/common_type_literal.test"
+sql = "WITH RECURSIVE c(x, n) AS (SELECT true, 1 UNION ALL SELECT 'f', n + 1 FROM c WHERE n < 3) SELECT x, n FROM c"
+reason = "jed: a bare string literal never becomes a boolean (types.md §5, strictness). A recursive CTE unifies its terms as a UNION of them would (recursive-cte.md §2), so beside the boolean anchor column the recursive term's literal stays text and the UNION's 42804 stands. PostgreSQL resolves the unknown literal to boolean and returns rows. The same standing divergence as COALESCE(true, 'false')."
+
+# --- a bare numeric literal in a recursive CTE's recursive term (cte/recursive_errors.test) ---------
+# A recursive CTE unifies its terms as a UNION of them would (recursive-cte.md §2), so a bare integer
+# literal of the recursive term is a no-context i64 (types.md §6, jed's one integer-literal
+# divergence) where PostgreSQL types it int4; the column must then equal the anchor's type.
+
+[[override]]
+file = "cte/recursive_errors.test"
+sql = "WITH RECURSIVE c(x, n) AS (SELECT 1::i32, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c"
+reason = "jed: a bare integer literal with no context is i64 (types.md §6), so a UNION of an i32 column and 2 is i64 and the recursive term widens the i32 anchor: 42804 (recursive-cte.md §2). PostgreSQL types the literal int4, which equals the anchor, and returns rows. A consequence of the documented no-context i64 default."
+
+[[override]]
+file = "cte/recursive_errors.test"
+sql = "WITH RECURSIVE c(x, n) AS (SELECT 1.5::f64, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c"
+reason = "jed: a bare integer literal with no context is i64 (types.md §6), and f64 and i64 have no common type (no implicit int→float promotion, float.md §6), so the UNION of the two terms is 42804, as SELECT 1.5::f64 UNION SELECT 2 is. PostgreSQL types the literal int4, unifies it to float8 and returns rows."

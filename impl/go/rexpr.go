@@ -1751,6 +1751,11 @@ type recursiveTerm struct {
 	unionAll bool
 	// searchCycle is the SEARCH / CYCLE columns the executor adds to each row (recursive-cte.md §9).
 	searchCycle *searchCyclePlan
+	// convert is the recursive term's per-column conversion to the anchor's type, as a set-operation
+	// arm's to its common type (a bare string literal read as the type, a host implicit cast —
+	// recursive-cte.md §2, host-types.md §5.3), applied to each iteration's rows; nil when no column
+	// converts.
+	convert []setopConvert
 }
 
 // cteCtx is the per-statement CTE execution context, threaded through exec* and evalEnv so a FROM

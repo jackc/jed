@@ -3,7 +3,7 @@
 # PostgreSQL; the anchor-fixed column types give `42804`; PG-unimplemented shapes (ORDER BY in a
 # recursive query, mutual recursion) are `0A000` in both. Codes verified against the live PostgreSQL
 # 18 oracle. Set-operation and FROM-subquery recursive terms are in recursive_setop.test.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.union, query.cross_join, query.join_left, query.aggregates, query.subquery_scalar, query.cte, query.cte_recursive, types.i32
+# requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.union, query.cross_join, query.join_left, query.aggregates, query.subquery_scalar, query.cte, query.cte_recursive, types.i16, types.i32, types.i64, types.f64, types.decimal
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY)
@@ -43,6 +43,53 @@ WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT base.n FROM base LEFT JOIN c O
 # column (integer anchor, bigint recursive) is 42804 — NOT the symmetric UNION widening.
 statement error 42804
 WITH RECURSIVE c(n) AS (SELECT id FROM t UNION ALL SELECT (n + 1)::i64 FROM c WHERE n < 100) SELECT n FROM c
+
+# A bare numeric literal in the recursive term is typed as in a UNION arm (recursive-cte.md §2): an
+# integer literal there has no context, so it is i64 (types.md §6), and the column's type must still
+# equal the anchor's. An i64 or decimal anchor takes it; an i32, i16 or f64 anchor is 42804.
+# PostgreSQL types the literal int4 (smallest fitting), so it accepts an int4 or float8 anchor
+# (ledgered) and rejects int2 as jed does.
+query II nosort
+WITH RECURSIVE c(x, n) AS (SELECT 1::i64, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
+----
+1
+1
+2
+2
+2
+3
+
+query DI nosort
+WITH RECURSIVE c(x, n) AS (SELECT 1.5::decimal, 1 UNION SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
+----
+1.5
+1
+2
+2
+2
+3
+
+statement error 42804
+WITH RECURSIVE c(x, n) AS (SELECT 1::i32, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
+
+statement error 42804
+WITH RECURSIVE c(x, n) AS (SELECT 1.5::f64, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
+
+statement error 42804
+WITH RECURSIVE c(x, n) AS (SELECT 1::i16, 1 UNION ALL SELECT 2, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
+
+statement error 42804
+WITH RECURSIVE c(x, n) AS (SELECT 1::i16, 1 UNION SELECT 100000, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
+
+statement error 42804
+WITH RECURSIVE c(x, n) AS (SELECT 1::i32, 1 UNION ALL SELECT 2.5, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
+
+statement error 42804
+WITH RECURSIVE c(x, n) AS (SELECT 1::i32, 1 UNION ALL SELECT 2::i64, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
+
+# Types the UNION cannot match are its own 42804, at the recursive term's column.
+statement error 42804
+WITH RECURSIVE c(x, n) AS (SELECT 1, 1 UNION ALL SELECT true, n + 1 FROM c WHERE n < 3) SELECT x, n FROM c
 
 # ORDER BY in a recursive query is not implemented (PostgreSQL also 0A000).
 statement error 0A000

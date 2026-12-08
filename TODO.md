@@ -602,10 +602,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       reads one transaction clock per transaction, resolved lazily by its first clock read
       (`clock_timestamp()` included); `uuidv7` keeps the statement clock (entropy.md §1,
       transactions.md §7; `expr/transaction_clock.test`, all three cores).
-    - [ ] _follow-on (every core):_ a recursive CTE's terms are not a common-type site:
-      `WITH RECURSIVE c(x) AS (SELECT 'ok'::mood UNION ALL SELECT 'sad' FROM c …)` (or a `date`) is
-      `42804` where PostgreSQL adapts the literal (`cte_analysis` unifies on its own); with the 5a
-      follow-on for host types there.
+    - [x] _follow-on (every core):_ a recursive CTE's terms are a common-type site: the recursive
+      term unifies with the anchor exactly as a `UNION` of them would, so `SELECT 'ok'::mood …
+      UNION ALL SELECT 'sad' FROM c …` (a `date`, a host type) adapts the literal, then the result
+      must equal the anchor's type (recursive-cte.md §2; `types/common_type_literal.test`,
+      `cte/recursive_errors.test`, `types/host_inet.test`, oracle-checked; all three cores).
   - [x] Step 5a — categories, unification and coercion (§13.4; no format change; all three
     cores). Follow-ons: unification of host-type containers (`cidr[]` beside `inet[]`) and recursive
     CTE terms; the slot cast for a built-in aggregate's argument and a built-in operator's operand;

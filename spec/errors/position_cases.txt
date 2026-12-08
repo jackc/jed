@@ -1700,6 +1700,31 @@ code: 42804
 position: 32
 hint: Cast the output of the non-recursive term to the correct type.
 
+# The two terms unify as a UNION of them would (recursive-cte.md §2): types the UNION cannot match
+# are its 42804 at the recursive term's column, and a bare literal read as the other term's type
+# fails at the literal (types.md §5).
+
+case: recursive CTE terms the UNION cannot match
+run: WITH RECURSIVE r(x, n) AS (SELECT 1, 1 UNION ALL SELECT true, n + 1 FROM r WHERE n < 3) SELECT * FROM r
+code: 42804
+position: 57
+
+case: recursive term literal read as date
+run: WITH RECURSIVE r(x, n) AS (SELECT '2020-01-01'::date, 1 UNION ALL SELECT 'garbage', n + 1 FROM r WHERE n < 3) SELECT * FROM r
+code: 22007
+position: 74
+
+case: recursive term literal read as enum
+setup: CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+run: WITH RECURSIVE r(x, n) AS (SELECT 'ok'::mood, 1 UNION SELECT 'nope', n + 1 FROM r WHERE n < 3) SELECT * FROM r
+code: 22P02
+position: 62
+
+case: non-recursive term literal read as date
+run: WITH RECURSIVE r(x, n) AS (SELECT 'garbage', 1 UNION ALL SELECT '2020-01-01'::date, n + 1 FROM r WHERE n < 3) SELECT * FROM r
+code: 22007
+position: 35
+
 # --- type names (42704) ----------------------------------------------------------------------------
 # An unknown type points at the type name (PostgreSQL's typenameType).
 

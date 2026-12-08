@@ -116,7 +116,8 @@ import type {
   WithQuery,
 } from "./ast.ts";
 import { cteBodyAsQuery, cteBodyIsDataModifying, forEachGroupExpr } from "./ast.ts";
-import { outputColumnLocation, requireSetopEquality, unifySetopColumn } from "./eval_ops.ts";
+import { outputColumnLocation, requireSetopEquality } from "./eval_ops.ts";
+import { type SetopConvert, unifySetopArms } from "./host_unify.ts";
 import type { Value } from "./value.ts";
 import { bpcharTrim, copyParamValue, render, renderFloatPg } from "./value.ts";
 import {
@@ -1859,25 +1860,49 @@ export function selectExprs(s: Select): Expr[] {
 // checkRecursiveColumnTypes checks a recursive CTE's column types (recursive-cte.md §2): the output
 // types are FIXED by the non-recursive (anchor) term, and the recursive term's columns must be
 // assignable to them — a literal adapts, an equal type passes, a WIDER type is 42804 (matching
-// PostgreSQL). Mechanically the would-be UNION unified type must EQUAL the anchor type; any widening
-// of the anchor is the error. An arity mismatch is 42601, like a plain UNION.
+// PostgreSQL). Mechanically each column of the two terms (anchorAst and recursiveAst) unifies
+// exactly as a UNION of them would (unifySetopArms, so a bare string literal of the recursive term
+// adapts as at any common-type site, types.md §5, and a host type unifies by host-types.md §5.3),
+// and the result must EQUAL the anchor type; any widening of the anchor is the error. It returns
+// the recursive term's per-column conversion to the anchor type (null when no column converts),
+// applied to each iteration's rows. An arity mismatch is 42601, like a plain UNION. scope resolves a
+// literal column read as a built-in type.
 export function checkRecursiveColumnTypes(
   anchorAst: QueryExpr,
+  recursiveAst: QueryExpr,
   anchor: QueryPlan,
   recursive: QueryPlan,
   name: string,
   unionAll: boolean,
-  carried = 0,
-): void {
+  carried: number,
+  reg: HostFunctions | null,
+  scope: Scope,
+  ptypes: ParamTypes,
+): (SetopConvert | null)[] | null {
   const a = anchor.columnTypes;
-  const r = recursive.columnTypes.slice(0, recursive.columnTypes.length - carried);
+  const recTypes = recursive.columnTypes;
+  const r = recTypes.slice(0, recTypes.length - carried);
   if (a.length !== r.length) {
     throw engineError("syntax_error", "each UNION query must have the same number of columns");
   }
+  let convert: (SetopConvert | null)[] | null = null;
   for (let i = 0; i < a.length; i++) {
     // PostgreSQL reports a column the recursive term changes at the non-recursive term's column.
     const atCol = outputColumnLocation(anchorAst, i);
-    const unified = unifySetopColumn(a[i]!, r[i]!, "union");
+    const col = unifySetopArms(
+      reg,
+      "union",
+      anchorAst,
+      recursiveAst,
+      i,
+      a[i]!,
+      r[i]!,
+      scope,
+      ptypes,
+    );
+    const unified = col.type;
+    // An anchor column converted to the common type (a bare literal beside a typed recursive
+    // column) changed its type, so it is the error below.
     if (rtName(unified) !== rtName(a[i]!)) {
       throw engineError(
         "datatype_mismatch",
@@ -1885,6 +1910,10 @@ export function checkRecursiveColumnTypes(
       )
         .hinted(RECURSIVE_TERM_TYPE)
         .withPosition(atCol);
+    }
+    if (col.rhs !== null) {
+      convert ??= recTypes.map(() => null);
+      convert[i] = col.rhs;
     }
     // The non-recursive term also fixed the column's typmod, so the overall common typmod must
     // equal it (PostgreSQL compares type and typmod — create-table-as.md §2).
@@ -1917,6 +1946,7 @@ export function checkRecursiveColumnTypes(
       }
     }
   }
+  return convert;
 }
 
 // typmodTypeName is a resolved type's name with its typmod applied (`decimal(10,2)`, `varchar(5)`),

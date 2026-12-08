@@ -502,6 +502,11 @@ pub(crate) struct RecursiveTerm {
     pub(crate) union_all: bool,
     /// The `SEARCH` / `CYCLE` columns the executor adds to each row (recursive-cte.md §9).
     pub(crate) search_cycle: Option<SearchCyclePlan>,
+    /// The recursive term's per-column conversion to the anchor's type, as a set-operation arm's to
+    /// its common type (a bare string literal read as the type, a host implicit cast —
+    /// recursive-cte.md §2, host-types.md §5.3), applied to each iteration's rows; `None` when no
+    /// column converts.
+    pub(crate) convert: Option<Vec<SetopConvert>>,
 }
 
 /// How a column reference resolved against the scope CHAIN (spec/design/grammar.md §26).
