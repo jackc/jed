@@ -2226,15 +2226,17 @@ export function bindParams(
       `bind parameter count mismatch: statement expects ${types.length}, got ${supplied.length}`,
     );
   }
-  // A host text value is checked as PostgreSQL checks a text-format parameter's encoding: a NUL or
-  // a lone surrogate is 22021 (types.md §11), so no such value is ever compared, stored, or rendered.
-  for (const v of supplied) checkHostParamText(v);
+  // The parameters are checked one at a time, in order, each completely before the next (api.md §5),
+  // as PostgreSQL's bind step reads them. A host text value is checked as PostgreSQL checks a
+  // text-format parameter's encoding: a NUL or a lone surrogate is 22021 (types.md §11), so no such
+  // value is ever compared, stored, or rendered.
   // A text value bound to a timestamptz parameter reads an offset-less string in the session zone,
   // as PostgreSQL's text-format parameter input does (timezones.md §9.3).
   // Each value is copied first (an API uuid entering as the preloaded type's value, host-types.md
   // §2.2), so what is stored shares nothing with the caller's.
   // A json, jsonb or jsonpath value (at any depth) is read through its type's input (api.md §5).
   return types.map((ty, i) => {
+    checkHostParamText(supplied[i]!);
     const v = readHostJsonParam(copyParamValue(supplied[i]!), iz);
     return ty.kind === "scalar" && ty.host === undefined
       ? storeValue(v, ty.scalar, null, null, null, false, labels[i]!, iz)

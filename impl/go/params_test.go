@@ -75,6 +75,19 @@ func TestNestedTextParametersRejectBadEncodingBeforeStoring(t *testing.T) {
 	}
 }
 
+// The parameters are checked one at a time, in order, each completely before the next (api.md §5):
+// an earlier parameter's bad value is reported ahead of a later one's bad encoding, and the reverse.
+func TestParametersAreCheckedInOrder(t *testing.T) {
+	t.Parallel()
+	db := dbWith(t)
+	if code := paramErrCode(t, db, "SELECT $1::i16, $2::text", IntValue(100000), TextValue("a\x00b")); code != "22003" {
+		t.Fatalf("$1 out of range before $2's encoding: got %s", code)
+	}
+	if code := paramErrCode(t, db, "SELECT $1::text, $2::i16", TextValue("a\x00b"), IntValue(100000)); code != "22021" {
+		t.Fatalf("$1's encoding before $2 out of range: got %s", code)
+	}
+}
+
 func TestCompositePKFloatParamWidensSoundly(t *testing.T) {
 	t.Parallel()
 	db := dbWith(t,

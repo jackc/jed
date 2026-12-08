@@ -653,10 +653,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
         is `22P02` at the call (it crashed json's verbatim walk on `-> 'a'`), a returned or bound
         `jsonpath` is compiled to its canonical text (`42601`), a text binds to a `jsonpath`
         parameter, and a bound `jsonb` is rebuilt canonically (all three cores).
-      - [ ] _follow-on (cross-core, found porting the one above):_ with several bad parameters the
-        first error can differ: Go checks each text parameter's encoding (`22021`) as it coerces
-        that parameter, TS checks every parameter's encoding first (api.md §5 says "first" without
-        fixing the order across parameters). Pin the order in api.md and make the cores agree.
+      - [x] _follow-on (cross-core, found porting the one above):_ parameters are checked one at a
+        time, in order, each completely (encoding, json-family input, coercion) before the next, as
+        PostgreSQL's bind step does (api.md §5); TS checked every encoding first, Go and Rust
+        already agreed.
       - [x] _follow-on (cross-core):_ storable `jsonpath`, as in PostgreSQL (format v75;
         [jsonpath.md](spec/design/jsonpath.md) §1; all three cores): a `jsonpath` column, array,
         composite field and domain hold the path's canonical text, so the staged limitation of 7j

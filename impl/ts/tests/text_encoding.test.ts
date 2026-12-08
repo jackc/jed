@@ -24,6 +24,15 @@ test("nested text parameters reject invalid encoding before storing", () => {
   assert.equal(db.get("SELECT $1::text[] AS v", ["hé😀"])!.v, "{hé😀}");
 });
 
+// The parameters are checked one at a time, in order, each completely before the next (api.md §5):
+// an earlier parameter's bad value is reported ahead of a later one's bad encoding, and the reverse.
+test("parameters are checked in order", () => {
+  const db = memDb();
+  const bad = "a\u0000b";
+  assert.equal(errorOf(() => db.get("SELECT $1::i16, $2::text", 100000, bad)).code(), "22003");
+  assert.equal(errorOf(() => db.get("SELECT $1::text, $2::i16", bad, 100000)).code(), "22021");
+});
+
 function errorOf(fn: () => unknown): EngineError {
   try {
     fn();

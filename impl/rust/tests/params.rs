@@ -35,6 +35,30 @@ fn err_code(db: &mut Session, sql: &str, params: &[Value]) -> String {
         .to_string()
 }
 
+/// The parameters are checked one at a time, in order, each completely before the next (api.md §5):
+/// an earlier parameter's bad value is reported ahead of a later one's bad encoding, and the reverse.
+#[test]
+fn parameters_are_checked_in_order() {
+    let mut db = db_with(&[]);
+    let bad = Value::Text("a\0b".to_string());
+    assert_eq!(
+        err_code(
+            &mut db,
+            "SELECT $1::i16, $2::text",
+            &[Value::Int(100000), bad.clone()]
+        ),
+        "22003"
+    );
+    assert_eq!(
+        err_code(
+            &mut db,
+            "SELECT $1::text, $2::i16",
+            &[bad, Value::Int(100000)]
+        ),
+        "22021"
+    );
+}
+
 #[test]
 fn nested_text_parameters_reject_nul_before_storing() {
     let mut db = db_with(&[

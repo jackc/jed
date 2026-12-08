@@ -900,7 +900,12 @@ value is first checked as PostgreSQL checks a text-format parameter's encoding: 
 UTF-8 without a NUL byte ([types.md §11](types.md)), else `22021` naming the first bad sequence
 (`invalid byte sequence for encoding "UTF8": 0xff`), so no such value is ever compared, stored, or
 rendered. (A `&str` / JS string cannot carry an invalid sequence, so there the check is the NUL; a
-Go `string` is checked whole.) Supplying the
+Go `string` is checked whole.) The values are checked **one parameter at a time, in order** (`$1`,
+then `$2`, …), as PostgreSQL's bind step reads them: each parameter's text encoding (at any depth of
+an array, range or composite), then the input of a `json`, `jsonb` or `jsonpath` value in it, then
+its coercion to the parameter's type, before the next parameter is looked at. So with several bad
+values the error is the first parameter's, whatever its kind, and a later parameter's bad encoding
+is not reported ahead of an earlier parameter's bad value. Supplying the
 wrong number of values is `42601` (a malformed invocation — PG's `08P01` is wire-protocol
 only and the engine has no wire protocol).
 
