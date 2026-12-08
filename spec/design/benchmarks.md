@@ -2712,6 +2712,10 @@ lanes, `point_lookup_pk` and `any_array_f32_on_f64_pk`: within −4.0% … +1.3%
 re-running the two outliers (Go `any_array_f32_on_f64_pk`, Rust `setop_pushdown_pk_residual`), which
 were noise.
 
+Built-in array unification by element type, against `f874a2588`, same lanes: within −2.8% … +2.0% in
+every core; Go `setop_pushdown_pk_residual`'s +9.0% on the minimum is one fast base run (27.8 ms),
+with the head median lower (31.1 vs 32.6 ms).
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
