@@ -224,7 +224,12 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // bytes, MSB-first, set = true, a NULL's bit and the padding bits zero — saving N − ⌈N/8⌉ bytes,
 // which the leaf's size takes from its record count alone (spec/fileformat/format.md "Leaf node";
 // layout-classes.md §13.7 7e).
-pub(crate) const FORMAT_VERSION: u16 = 72;
+// v73: a host type's class follows its typmod — a host type descriptor at a use with a typmod
+// (flags bit 5) records the class its type's class rule names for that typmod (an integer class
+// for an integer type, `varbytes` or `bytes(n)` for a bytes type), which may differ from the class
+// of a use without one, and every byte rule of that use follows the recorded class; no byte layout
+// change (spec/design/host-types.md §2.5, §8; layout-classes.md §13.7 7i).
+pub(crate) const FORMAT_VERSION: u16 = 73;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -1132,7 +1137,7 @@ pub(crate) fn slot_buf<'a>(
 /// A host value's value-codec encoding: the built-in value of its class (host-types.md §8) — an
 /// integer class's as the integer of its width, a `bool` value as a `boolean`, a `bytes(n)` body as
 /// its `n` bytes with no length prefix (as a `uuid`'s 16 are), a `varbytes` body as a `bytea`.
-fn encode_host(e: &crate::host_type::HostEntry, v: &Value) -> Vec<u8> {
+fn encode_host(e: &crate::host_type::HostUse, v: &Value) -> Vec<u8> {
     match v {
         Value::Host(h) => match h.as_int() {
             Some(n) => encode_scalar(e.carrier(), &Value::Int(n)),
@@ -2367,7 +2372,7 @@ fn value_from_payload(ty: &ColType, payload: Vec<u8>) -> Result<Value> {
         // The catalog tree's internal bytea carrier column.
         ColType::Scalar(s) if s.is_bytea() => Ok(Value::Bytea(payload)),
         // A host value's body is a bytea's (host-types.md §8); bytea's own is held inline.
-        ColType::Host(e) => Ok(crate::host_type::host_value_of(e, payload)),
+        ColType::Host(e) => Ok(crate::host_type::host_value_of(&e.entry, payload)),
         ColType::Scalar(s) if s.is_json() => {
             let str = String::from_utf8(payload).map_err(|_| corrupt("non-UTF-8 json value"))?;
             Ok(Value::Json(str))
@@ -7487,7 +7492,7 @@ impl PaxDirs {
             let u = base.wrapping_add(get_bits(data, bit, bits));
             let n = u.wrapping_sub(half) as i64;
             elements.push(match &**elem {
-                ColType::Host(h) => crate::host_type::host_int_value_of(h, n),
+                ColType::Host(h) => crate::host_type::host_int_value_of(&h.entry, n),
                 ColType::Scalar(s) => int_class_value(*s, n)?,
                 _ => unreachable!("a packed-array element is of an integer class"),
             });
@@ -8216,7 +8221,7 @@ fn same_leaf_codecs(a: &Arc<Vec<ColType>>, b: &Arc<Vec<ColType>>) -> bool {
             // One enum type before and after `ADD VALUE`: a leaf written before holds only labels
             // both tables have, and an enum value's bytes are its sort key either way.
             (ColType::Enum(a), ColType::Enum(b)) => a.name == b.name,
-            (ColType::Host(a), ColType::Host(b)) => a.name == b.name,
+            (ColType::Host(a), ColType::Host(b)) => a == b,
             _ => false,
         }
     }
@@ -10219,11 +10224,15 @@ fn read_inline_body(ty: &ColType, buf: &[u8], pos: &mut usize, mode: DecodeMode)
 /// as the integer of its width, a `bool` class's as a `boolean`'s byte, a `bytes(n)` class's as its
 /// `n` raw bytes, a `varbytes` class's as a `bytea` body; each carrying the type.
 fn read_host_inline(
-    e: &crate::host_type::HostEntry,
+    u: &crate::host_type::HostUse,
     buf: &[u8],
     pos: &mut usize,
     mode: DecodeMode,
 ) -> Result<Value> {
+    // The body is read in the class the use stores in, and the value built in the type's registered
+    // form (layout-classes.md §13.7 7i): an integer read via the use's carrier, a bytes(n) body as
+    // the use's n bytes.
+    let e = &u.entry;
     if e.is_uuid() {
         // The preloaded uuid, the most-read host value: its 16 bytes held inline (host-types.md
         // §2.2), as the uuid family's scalar reads them.
@@ -10233,19 +10242,19 @@ fn read_host_inline(
         // The preloaded bytea: its length-prefixed body held inline (layout-classes.md §13.7).
         return read_inline_scalar(ScalarType::Bytea, buf, pos, mode);
     }
-    if e.is_int() {
-        return match read_inline_scalar(e.carrier(), buf, pos, mode)? {
+    if u.is_int() {
+        return match read_inline_scalar(u.carrier(), buf, pos, mode)? {
             Value::Int(n) => Ok(crate::host_type::host_int_value_of(e, n)),
             v => Ok(v),
         };
     }
-    if e.is_bool() {
+    if u.is_bool() {
         return match read_inline_scalar(ScalarType::Bool, buf, pos, mode)? {
             Value::Bool(b) => Ok(crate::host_type::host_bool_value_of(e, b)),
             v => Ok(v),
         };
     }
-    if let Some(n) = e.bytes_width() {
+    if let Some(n) = u.bytes_width() {
         let b = take(buf, pos, n)?;
         if !matches!(mode, DecodeMode::Construct) {
             return Ok(Value::Null);

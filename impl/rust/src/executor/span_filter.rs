@@ -478,8 +478,15 @@ fn compile_atom<'a>(
             // execution).
             match &col_types[col] {
                 ColType::Scalar(s) if class_eq(s) => {}
-                // A custom-key type's bytes are not its equality (host-types.md §2.3).
-                ColType::Host(t) if t.class() == LayoutClass::Varbytes && !t.custom_key() => {}
+                // A custom-key type's bytes are not its equality (host-types.md §2.3). A host
+                // column's stored bytes are a varbytes body only when its use stores in varbytes,
+                // and its comparison is metered as varbytes only when its type is of that class
+                // (layout-classes.md §13.7 7i items 3, 4): a class rule may make the two differ,
+                // and then there is no atom.
+                ColType::Host(t)
+                    if t.class() == LayoutClass::Varbytes
+                        && t.entry.class() == LayoutClass::Varbytes
+                        && !t.entry.custom_key() => {}
                 _ => return None,
             }
             let (k, charge) = constant_operand(other, env)?;
@@ -489,14 +496,14 @@ fn compile_atom<'a>(
                     (true, t.into_bytes(), w)
                 }
                 // bytea, the preloaded varbytes type (layout-classes.md §13.7): its inline value.
-                (ColType::Host(t), Value::Bytea(b)) if t.is_bytea() => {
+                (ColType::Host(t), Value::Bytea(b)) if t.entry.is_bytea() => {
                     let w = b.len();
                     (false, b, w)
                 }
                 // A host body is stored as a bytea's and its equality is byte identity
                 // (packed-leaf.md Track A4): the atom compares the body with the constant's body.
                 (ColType::Host(t), Value::Host(h))
-                    if *t == h.ty && h.is_varbytes() && !t.custom_key() =>
+                    if t.entry == h.ty && h.is_varbytes() && !t.entry.custom_key() =>
                 {
                     let b = h.body().to_vec();
                     let w = b.len();

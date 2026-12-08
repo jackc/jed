@@ -2919,3 +2919,215 @@ test("bool_bits_table.jed: reads back", () => {
     db.close();
   }
 });
+
+// host_class_rule_table.jed's statements (format v73, host-types.md §2.5, §8; layout-classes.md §13.7
+// 7i) under the layouts example extension's tag(n) and scaled(p), whose class rules make each use with
+// a typmod store in its own class: primary-key members of bytes(3) and int16, an int32 column with a
+// B-tree, the registered int64 and varbytes uses, a domain base, array elements, composite fields,
+// and defaults. Must match spec/fileformat/verify.rb's HOST_CLASS_RULE_TABLE and Go's
+// hostClassRuleGoldenSQL.
+const HOST_CLASS_RULE_GOLDEN_SQL = [
+  "CREATE TYPE tpair AS (a tag(2), b scaled(4))",
+  "CREATE DOMAIN tdom AS scaled(9)",
+  "CREATE TABLE t (k tag(3), s scaled(4), w scaled(9), v scaled(12), u tag, d tdom, xs tag(2)[], " +
+    "ys scaled(4)[], p tpair, PRIMARY KEY (k, s))",
+  "INSERT INTO t VALUES ('ab', '#1', '#100000', '#123456789012', 'free', '#-7', '{a,bc}', '{#1,#-9999}', " +
+    "ROW('x', '#12')), ('ab', '#-2', NULL, NULL, NULL, NULL, NULL, NULL, NULL), " +
+    "('zzz', '#9999', '#-999999999', '#-1', '', '#0', '{NULL}', '{}', ROW(NULL, NULL))",
+  "CREATE INDEX t_u ON t (u)",
+  "CREATE INDEX t_w ON t (w)",
+  "CREATE TABLE d (id i32 PRIMARY KEY, t tag(3) DEFAULT 'x', s scaled(4) DEFAULT NULL, n scaled DEFAULT '#5')",
+  "INSERT INTO d (id) VALUES (1), (2)",
+];
+
+const HOST_CLASS_RULE_FIXTURE = specPath("fileformat/fixtures/host_class_rule_table.jed");
+
+test("host_class_rule_table.jed: the TS core writes the golden byte-identically", () => {
+  const db = new Engine(layoutsEnv());
+  db.pageSize = HOST_LAYOUTS_GOLDEN_PAGE_SIZE;
+  for (const sql of HOST_CLASS_RULE_GOLDEN_SQL) execute(db, sql);
+  const image = toImage(db, HOST_LAYOUTS_GOLDEN_PAGE_SIZE, 1n);
+  const want = new Uint8Array(readFileSync(HOST_CLASS_RULE_FIXTURE));
+  assert.ok(
+    bytesEqual(image, want),
+    `host_class_rule_table.jed: serialized bytes differ (got ${image.length} B, want ${want.length} B)`,
+  );
+});
+
+// The golden opens with the extension and reads back its rows through its keys and indexes; without
+// the extension the file opens but a column of an unregistered type is XX002.
+test("host_class_rule_table.jed: reads back, and is XX002 without the extension", () => {
+  const path = join(scratch, "host_class_rule.jed");
+  writeFileSync(path, readFileSync(HOST_CLASS_RULE_FIXTURE));
+  let db = openDatabase(path, { skipFsync: true, environment: layoutsEnv() });
+  try {
+    for (const [sql, want] of [
+      [
+        "SELECT k, s, w, v, u, d, xs, ys, p FROM t ORDER BY k, s",
+        'ab |#-2|NULL|NULL|NULL|NULL|NULL|NULL|NULL; ab |#1|#100000|#123456789012|free|#-7|{"a ",bc}|{#1,#-9999}|("x ",#12); zzz|#9999|#-999999999|#-1||#0|{NULL}|{}|(,)',
+      ],
+      ["SELECT s FROM t WHERE k = 'ab ' ORDER BY s", "#-2; #1"],
+      ["SELECT k FROM t WHERE w = '#-999999999'", "zzz"],
+      ["SELECT count(*) FROM t WHERE w = '#100000000000'", "0"],
+      ["SELECT k FROM t WHERE u = 'free'", "ab "],
+      ["SELECT id, t, s, n FROM d ORDER BY id", "1|x  |NULL|#5; 2|x  |NULL|#5"],
+    ] as const)
+      assert.equal(run(db, sql), want, sql);
+    for (const level of ["quick", "full"] as const) {
+      const r = db.integrityCheck("main", { level, maxFindings: 0, constraints: level === "full" });
+      assert.deepEqual(r.findings, [], level);
+      assert.deepEqual(r.skipped, [], level);
+    }
+  } finally {
+    db.close();
+  }
+  db = openDatabase(path, { skipFsync: true, environment: new Environment() });
+  try {
+    assert.equal(
+      stateOf(() => db.query("SELECT k FROM t")),
+      "XX002",
+    );
+  } finally {
+    db.close();
+  }
+});
+
+// crType is a varbytes test type whose typmod is its one modifier and whose class rule (when classOf is
+// given) names a class per typmod; its typmod_apply leaves the body unchanged, so a stored body of
+// another width reaches the use's class check (host-types.md §2.5; layout-classes.md §13.7 7i).
+function crType(classOf?: (tm: number) => string) {
+  return {
+    name: "cr",
+    componentId: "test/cr",
+    input: (s: string): Uint8Array => UTF8.encode(s),
+    output: (b: Uint8Array): string => UTF8_DECODE.decode(b),
+    typmod: {
+      in: (mods: bigint[]): number => Number(mods[0]!),
+      out: (tm: number): string => `(${tm})`,
+      apply: (body: Uint8Array): Uint8Array => body,
+      ...(classOf === undefined ? {} : { classOf }),
+    },
+  };
+}
+
+// crRule names bytes(n) for typmods 1 … 99 and, past that, the classes a rule may not name for a bytes
+// type: bool (100), bytes(0) (101), no class (102), int16 (103); varbytes otherwise.
+function crRule(tm: number): string {
+  if (tm >= 1 && tm <= 99) return `bytes(${tm})`;
+  if (tm === 100) return "bool";
+  if (tm === 101) return "bytes(0)";
+  if (tm === 102) return undefined as unknown as string;
+  if (tm === 103) return "int16";
+  return "varbytes";
+}
+
+// A class rule's registration errors, the result-class errors where a typmod is resolved, the use's
+// class check (22000, which the layouts extension's tag cannot reach), and the reopen verdict when the
+// rule changes (host-types.md §2.5, §9; layout-classes.md §13.7 7i).
+test("host type class rule", () => {
+  const input = (s: string): Uint8Array => UTF8.encode(s);
+  const output = (b: Uint8Array): string => UTF8_DECODE.decode(b);
+  const tm = {
+    in: (): number => 1,
+    out: (): string => "(1)",
+    apply: (b: Uint8Array): Uint8Array => b,
+    classOf: (): string => "bytes(1)",
+  };
+  for (const [spec, want] of [
+    [
+      { name: "m", componentId: "test/m", input, output, typmod: { classOf: tm.classOf } },
+      "a class rule needs a type modifier",
+    ],
+    [
+      { name: "m", componentId: "test/m", input, output, typmod: tm, key: (b: Uint8Array) => b },
+      "a class rule needs the class's own equality, order and key",
+    ],
+    [
+      { name: "m", componentId: "test/m", input, output, typmod: tm, comparable: false },
+      "a class rule needs the class's own equality, order and key",
+    ],
+  ] as const) {
+    assert.throws(
+      () => Environment.builder().registerType(spec as never),
+      (e: unknown) => e instanceof EngineError && e.code() === "22023" && e.message.includes(want),
+      want,
+    );
+  }
+  // A type with a class rule takes no GiST opclass of its own.
+  const b = Environment.builder().registerType(crType(crRule));
+  assert.throws(
+    () =>
+      b.registerGistOpclass("cr", {
+        name: "cr_ops",
+        union: (a: Uint8Array) => a,
+        consistent: () => true,
+      }),
+    (e: unknown) =>
+      e instanceof EngineError &&
+      e.code() === "22023" &&
+      e.message.includes("a type with a class rule takes no GiST operator class"),
+  );
+
+  const path = join(scratch, "class-rule.jed");
+  const env = (classOf?: (tm: number) => string): Environment =>
+    Environment.builder().registerType(crType(classOf)).build();
+  let db = createDatabase(path, { skipFsync: true, environment: env(crRule) });
+  try {
+    // A rule naming a class outside the type's lane value is 22023 where the typmod is resolved.
+    for (const [sql, msg] of [
+      ["SELECT 'x'::cr(100)", "class rule for type cr returned class bool"],
+      ["SELECT 'x'::cr(101)", "class rule for type cr returned class bytes(0)"],
+      ["CREATE TABLE z (v cr(102))", "class rule for type cr returned class none"],
+      ["CREATE TABLE z (v cr(103)[])", "class rule for type cr returned class int16"],
+    ] as const) {
+      assert.throws(
+        () => db.execute(sql),
+        (e: unknown) => e instanceof EngineError && e.code() === "22023" && e.message.includes(msg),
+        sql,
+      );
+    }
+    db.execute("CREATE TABLE t (id i32 PRIMARY KEY, v cr(3), w cr(200), u cr)");
+    db.execute("INSERT INTO t VALUES (1, 'abc', 'any length', 'free')");
+    // typmod_apply's result must fit the use's class: 22000 for a bytes(3) body of another width.
+    for (const sql of ["INSERT INTO t (id, v) VALUES (2, 'ab')", "UPDATE t SET v = 'abcd'"]) {
+      assert.throws(
+        () => db.execute(sql),
+        (e: unknown) =>
+          e instanceof EngineError &&
+          e.code() === "22000" &&
+          e.message.includes("a value of host type cr must be 3 bytes"),
+        sql,
+      );
+    }
+  } finally {
+    db.close();
+  }
+
+  // The same rule reads every use back.
+  db = openDatabase(path, { skipFsync: true, environment: env(crRule) });
+  try {
+    assert.equal(run(db, "SELECT v, w, u FROM t"), "abc|any length|free");
+  } finally {
+    db.close();
+  }
+
+  // A rule that names another class for a recorded typmod, or no rule at all, makes the type
+  // unavailable for that handle (XX002 naming both layouts).
+  for (const [classOf, msg] of [
+    [() => "varbytes", "written with layout bytes(3), but layout varbytes is registered"],
+    [undefined, "written with layout bytes(3), but layout varbytes is registered"],
+    [() => "bytes(4)", "written with layout bytes(3), but layout bytes(4) is registered"],
+  ] as const) {
+    db = openDatabase(path, { skipFsync: true, environment: env(classOf) });
+    try {
+      assert.throws(
+        () => db.query("SELECT v FROM t"),
+        (e: unknown) => e instanceof EngineError && e.code() === "XX002" && e.message.includes(msg),
+        msg,
+      );
+      assert.equal(run(db, "SELECT id FROM t"), "1");
+    } finally {
+      db.close();
+    }
+  }
+});

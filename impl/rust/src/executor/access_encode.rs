@@ -53,6 +53,9 @@ pub(crate) struct GistComp {
     /// can encode the equality constant to its order-preserving key bytes. `None` for `range_ops`,
     /// whose `&&`/`@>` query is a range constant the resident R-tree compares directly.
     pub(crate) scalar_type: Option<ScalarType>,
+    /// The column's host key use when its class follows its typmod (layout-classes.md §13.7 7i
+    /// item 6): an equality constant its class cannot hold matches nothing.
+    pub(crate) host_key: Option<HostKeyUse>,
     /// The opclass and operator symbol of a host component (strategy `Host`, host-types.md §7.2).
     pub(crate) host: Option<(std::sync::Arc<crate::host_type::HostGistEntry>, String)>,
 }
@@ -253,6 +256,8 @@ impl GinBound {
 #[derive(Clone)]
 pub(crate) struct IndexEqCol {
     pub(crate) col_type: ScalarType,
+    /// The column's host key use (layout-classes.md §13.7 7i item 6; [`host_key_use`]).
+    pub(crate) host: Option<HostKeyUse>,
     pub(crate) coll: Option<std::sync::Arc<Collation>>,
     pub(crate) srcs: Vec<BoundSrc>,
     /// The key element's sort order (indexes.md §11): the probe slot is its §2.16 present slot.
@@ -265,6 +270,7 @@ pub(crate) struct IndexEqCol {
 #[derive(Clone)]
 pub(crate) struct IndexRange {
     pub(crate) col_type: ScalarType,
+    pub(crate) host: Option<HostKeyUse>,
     pub(crate) coll: Option<std::sync::Arc<Collation>>,
     pub(crate) terms: Vec<BoundTerm>,
     /// The range element's sort order (indexes.md §11): a DESC element swaps the byte endpoints.
@@ -585,6 +591,7 @@ pub(crate) fn build_index_access_predicate(
     for (key, &order) in rindex.keys.iter().zip(&rindex.orders) {
         // Each key element yields (its scalar key type, its key collation, the matcher against a
         // WHERE conjunct operand). A non-scalar / skewed element stops the prefix.
+        let mut host = None;
         let (ty, coll, matcher): (ScalarType, Option<std::sync::Arc<Collation>>, KeyMatch) =
             match key {
                 ResolvedKey::Column(ci) => {
@@ -596,6 +603,7 @@ pub(crate) fn build_index_access_predicate(
                     let Some(coll) = key_collation_ctx(catalog, &rel.table.columns[*ci]) else {
                         break;
                     };
+                    host = host_key_use(&rel.table.columns[*ci].ty);
                     (ty, coll, KeyMatch::Column(rel.offset + *ci))
                 }
                 ResolvedKey::Expr(rexpr, ety, ecoll) => {
@@ -623,6 +631,7 @@ pub(crate) fn build_index_access_predicate(
         if !eqs.is_empty() {
             eq_cols.push(IndexEqCol {
                 col_type: ty,
+                host,
                 coll,
                 srcs: eqs.into_iter().map(|t| t.src).collect(),
                 order,
@@ -632,6 +641,7 @@ pub(crate) fn build_index_access_predicate(
         if !ranges.is_empty() {
             range = Some(IndexRange {
                 col_type: ty,
+                host,
                 coll,
                 terms: ranges,
                 order,
@@ -933,6 +943,7 @@ pub(crate) fn inventory_scan_candidates<'a>(
             detect_interval_set(filter_expr, rel.offset + pk_local, sty, coll.as_deref())?;
         Some(PkKeySet {
             pk_type: sty,
+            host: host_key_use(&rel.table.columns[pk_local].ty),
             coll,
             specs,
             clip,
@@ -3660,6 +3671,7 @@ fn detect_tuple_interval_set_conjuncts(
     let (tuple, has_set) = walk_tuple_members(conjuncts, rel, &pk, catalog, siblings);
     has_set.then(|| PkKeySet {
         pk_type: tuple[0].col_type,
+        host: None,
         coll: None,
         specs: Vec::new(),
         clip: Vec::new(),
@@ -3749,6 +3761,7 @@ fn walk_tuple_members(
             name: rel.table.columns[*ci].name.clone(),
             column: *ci,
             col_type: ty,
+            host: host_key_use(&rel.table.columns[*ci].ty),
             coll,
             specs,
             clip,
@@ -4073,6 +4086,7 @@ pub(crate) fn point_value(key_type: ScalarType, v: &Value) -> Option<Cow<'_, Val
 /// elements are flat in storage order.
 fn array_point_keys(
     key_type: ScalarType,
+    host: Option<&HostKeyUse>,
     src: &ArrayPointSource,
     params: &[Value],
     outer: &[&[Value]],
@@ -4085,7 +4099,7 @@ fn array_point_keys(
                 elems
                     .iter()
                     .filter_map(|elem| {
-                        match encode_bound_key(key_type, elem, params, outer, coll, left) {
+                        match encode_probe_key(key_type, host, elem, params, outer, coll, left) {
                             BoundKey::Key(k) => Some(k),
                             BoundKey::Null | BoundKey::OutOfRange => None,
                         }
@@ -4099,9 +4113,11 @@ fn array_point_keys(
             return points
                 .values
                 .get()
-                .map(|values| value_point_keys(key_type, values, coll));
+                .map(|values| value_point_keys(key_type, host, values, coll));
         }
-        ArrayPointSource::List(values) => return Some(value_point_keys(key_type, values, coll)),
+        ArrayPointSource::List(values) => {
+            return Some(value_point_keys(key_type, host, values, coll));
+        }
         ArrayPointSource::Param(i) => &params[*i],
         ArrayPointSource::Outer { level, index } => &outer[outer.len() - level][*index],
         // Index-nested-loop: the sibling column of the current combined left-hand row.
@@ -4110,29 +4126,35 @@ fn array_point_keys(
             None => return Some(Vec::new()),
         },
         ArrayPointSource::Const(a) => {
-            return Some(array_value_point_keys(key_type, a, coll));
+            return Some(value_point_keys(key_type, host, &a.elements, coll));
         }
     };
     Some(match value {
-        Value::Array(a) => array_value_point_keys(key_type, a, coll),
+        Value::Array(a) => value_point_keys(key_type, host, &a.elements, coll),
         _ => Vec::new(),
     })
 }
 
-fn array_value_point_keys(
-    key_type: ScalarType,
-    arr: &ArrayVal,
-    coll: Option<&Collation>,
-) -> Vec<Vec<u8>> {
-    value_point_keys(key_type, &arr.elements, coll)
-}
-
-/// Element values as key points, in order: a NULL element and one no key can equal contribute none.
+/// Element values as key points, in order: a NULL element and one no key can equal contribute none
+/// — under a host key use, one its class cannot hold (layout-classes.md §13.7 7i item 6).
 fn value_point_keys(
     key_type: ScalarType,
+    host: Option<&HostKeyUse>,
     elems: &[Value],
     coll: Option<&Collation>,
 ) -> Vec<Vec<u8>> {
+    if let Some(hu) = host {
+        return elems
+            .iter()
+            .filter_map(|elem| match elem {
+                Value::Host(h) => match hu.probe(h, CmpOp::Eq) {
+                    HostProbe::Key(k, _) => Some(k),
+                    HostProbe::Empty | HostProbe::Drop => None,
+                },
+                _ => None,
+            })
+            .collect();
+    }
     elems
         .iter()
         .filter_map(
@@ -4324,6 +4346,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
                     name_key,
                     eq_cols: vec![IndexEqCol {
                         col_type: ty,
+                        host: host_key_use(&rel.table.columns[ci].ty),
                         coll,
                         srcs: eqs,
                         order: idx.key_order(0),
@@ -4353,6 +4376,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
             )?;
             Some(PkKeySet {
                 pk_type: sty,
+                host: host_key_use(&rel.table.columns[pk_local].ty),
                 coll,
                 specs,
                 clip,
@@ -4417,6 +4441,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
                                 strategy,
                                 col_global,
                                 scalar_type: None,
+                                host_key: None,
                                 host: None,
                             }],
                         })),
@@ -4437,6 +4462,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
                             strategy: crate::gist::GistStrategy::Equal,
                             col_global,
                             scalar_type: Some(col_ty.scalar()),
+                            host_key: host_key_use(col_ty),
                             host: None,
                         }],
                     })),
@@ -5063,6 +5089,7 @@ pub(crate) fn build_gist_bound_for_index(
                 strategy: crate::gist::GistStrategy::Host,
                 col_global,
                 scalar_type: None,
+                host_key: None,
                 host: Some((g, sym)),
             });
         } else if col_ty.range_element().is_some() {
@@ -5071,6 +5098,7 @@ pub(crate) fn build_gist_bound_for_index(
                 strategy,
                 col_global,
                 scalar_type: None,
+                host_key: None,
                 host: None,
             });
         } else if is_gist_scalar_type(col_ty) {
@@ -5079,6 +5107,7 @@ pub(crate) fn build_gist_bound_for_index(
                 strategy: crate::gist::GistStrategy::Equal,
                 col_global,
                 scalar_type: Some(col_ty.scalar()),
+                host_key: host_key_use(col_ty),
                 host: None,
             });
         } else {
@@ -6163,6 +6192,25 @@ pub(crate) fn gin_element_term(elem: &ColType, v: &Value) -> Result<Vec<u8>> {
         // integer class's integer term, a bool class's boolean term, a bytes(n) body as uuid's
         // fixed term, a varbytes body as bytea's (cut at MAX before framing). A custom-key element's
         // term is its key as a bytea term (host-types.md §2.3).
+        // The element's use decides terminated or raw (layout-classes.md §13.7 7i): a varbytes
+        // use's element is terminated, a bytes(n) use's its n raw bytes, whatever its type's class.
+        (ColType::Host(u), Value::Host(h))
+            if h.inline_num().is_none() && u.class() != LayoutClass::Bytes =>
+        {
+            if h.ty.custom_key() && h.ty.key.is_none() {
+                return Err(h.ty.unavailable_err());
+            }
+            if let Some(k) = h.custom_key_bytes() {
+                return Ok(crate::encoding::encode_terminated(&k[..k.len().min(MAX)]));
+            }
+            let b = h.body();
+            return Ok(crate::encoding::encode_terminated(&b[..b.len().min(MAX)]));
+        }
+        // A bytes(n) use's element: its n raw bytes, uncut, the key of the use's class (gin.md §1).
+        (ColType::Host(u), Value::Host(h)) if h.inline_num().is_none() => {
+            return h.key_in(&u.layout);
+        }
+        (ColType::Host(u), Value::Host(h)) => h.key_in(&u.layout)?,
         (_, Value::Host(h)) if h.inline_num().is_none() && h.ty.class() != LayoutClass::Bytes => {
             if h.ty.custom_key() && h.ty.key.is_none() {
                 return Err(h.ty.unavailable_err());
@@ -6410,8 +6458,16 @@ pub(crate) fn encode_key_value(
         }
         Value::Bytea(b) => encode_terminated(b),
         // A host value keys as the built-in value of its class (host-types.md §8), a custom-key
-        // value as its key (§2.3).
-        Value::Host(h) => h.key()?,
+        // value as its key (§2.3) — in the class of the slot `ty` names when it is one a class rule
+        // can make differ from the value's (an integer width, `uuid` for `bytes(n)`; layout-classes.md
+        // §13.7 7i), the caller having checked the value fits it.
+        Value::Host(h) => match (ty, h.as_int(), h.bytes()) {
+            (ScalarType::Int16 | ScalarType::Int32 | ScalarType::Int64, Some(n), _) => {
+                encode_int(ty, n)
+            }
+            (ScalarType::Uuid, _, Some(b)) => b.to_vec(),
+            _ => h.key()?,
+        },
         Value::Decimal(d) => d.encode_key(),
         Value::Interval(iv) => iv.encode_key(),
         Value::Float64(f) => encode_f64_key(*f),
@@ -6498,13 +6554,19 @@ pub(crate) fn encode_typed_key(
         Value::Array(a) => match ty.array_element() {
             Some(Type::Scalar(elem)) => encode_array_key(*elem, a, coll),
             Some(Type::Enum(_)) => encode_enum_array_key(a),
-            Some(Type::Host(_)) => encode_array_key(ScalarType::Bytea, a, coll),
+            // Each host element keys by the class its use stores in (layout-classes.md §13.7 7i;
+            // the element reference records it).
+            Some(Type::Host(h)) => encode_host_array_key(&h.layout, a, coll),
             _ => Err(key_kind_mismatch()),
         },
         Value::Enum(e) if ty.is_enum() => Ok(encode_enum_key(e)),
         _ => match ty {
             Type::Scalar(s) => encode_key_value(*s, value, coll),
-            Type::Host(_) => encode_key_value(ScalarType::Bytea, value, coll),
+            // A host value keys by the class of the use it keys into (layout-classes.md §13.7 7i).
+            Type::Host(h) => match value {
+                Value::Host(hv) => hv.key_in(&h.layout),
+                _ => encode_key_value(ScalarType::Bytea, value, coll),
+            },
             _ => Err(key_kind_mismatch()),
         },
     }
@@ -6542,10 +6604,13 @@ pub(crate) fn encode_key_ct(
         (ColType::Array(elem), Value::Array(a)) => match &**elem {
             ColType::Scalar(s) => encode_array_key(*s, a, coll),
             ColType::Enum(_) => encode_enum_array_key(a),
-            ColType::Host(_) => encode_array_key(ScalarType::Bytea, a, coll),
+            // Each host element keys by the class its use stores in (layout-classes.md §13.7 7i).
+            ColType::Host(u) => encode_host_array_key(&u.layout, a, coll),
             _ => Err(key_kind_mismatch()),
         },
         (ColType::Enum(_), Value::Enum(e)) => Ok(encode_enum_key(e)),
+        // A host value keys by the class of the use it keys into (layout-classes.md §13.7 7i).
+        (ColType::Host(u), Value::Host(h)) => h.key_in(&u.layout),
         (ColType::Host(_), _) => encode_key_value(ScalarType::Bytea, value, coll),
         (ColType::Scalar(_) | ColType::FixedDecimal { .. }, _) => {
             encode_key_value(ct.scalar(), value, coll)
@@ -6625,6 +6690,20 @@ pub(crate) fn encode_array_key(
     coll: Option<&Collation>,
 ) -> Result<Vec<u8>> {
     encode_array_key_by(a, |v| encode_key_value(elem, v, coll))
+}
+
+/// [`encode_array_key`] for an array of a host type whose element use stores in `layout`
+/// (layout-classes.md §13.7 7i): each host element keys by that class; the preloaded `uuid`'s and
+/// `bytea`'s inline elements by their own.
+fn encode_host_array_key(
+    layout: &crate::host_type::HostLayout,
+    a: &ArrayVal,
+    coll: Option<&Collation>,
+) -> Result<Vec<u8>> {
+    encode_array_key_by(a, |v| match v {
+        Value::Host(h) => h.key_in(layout),
+        v => encode_key_value(ScalarType::Bytea, v, coll),
+    })
 }
 
 /// [`encode_array_key`] for an array of an enum type (encoding.md §2.14 + §2.17): each present
@@ -6713,6 +6792,18 @@ pub(crate) fn fk_value_as<'a>(
     v: &'a Value,
 ) -> Result<Option<std::borrow::Cow<'a, Value>>> {
     use std::borrow::Cow;
+    if let Some(hu) = host_key_use(target) {
+        // A host column whose class follows its typmod holds only the values its use's class
+        // holds (layout-classes.md §13.7 7i item 6): one it cannot hold has no equal there.
+        return Ok(match v {
+            Value::Unfetched(u) => {
+                let resolved = crate::format::resolve_unfetched_self(u)?;
+                fk_value_as(target, &resolved)?.map(|c| Cow::Owned(c.into_owned()))
+            }
+            Value::Host(h) if !hu.fits(h) => None,
+            _ => Some(Cow::Borrowed(v)),
+        });
+    }
     let Some(t) = target.as_scalar() else {
         return Ok(Some(Cow::Borrowed(v)));
     };
@@ -7010,6 +7101,7 @@ pub(crate) fn detect_pk_bound(
             eq_cols.push(PkEqCol {
                 name: rel.table.columns[*ci].name.clone(),
                 col_type: ty,
+                host: host_key_use(&rel.table.columns[*ci].ty),
                 srcs: eqs,
                 ranges,
                 coll,
@@ -7020,6 +7112,7 @@ pub(crate) fn detect_pk_bound(
             range = Some(PkRange {
                 name: rel.table.columns[*ci].name.clone(),
                 col_type: ty,
+                host: host_key_use(&rel.table.columns[*ci].ty),
                 terms: ranges,
                 coll,
             });
@@ -7400,6 +7493,7 @@ pub(crate) fn flip_cmp(op: CmpOp) -> CmpOp {
 /// dropped as a sound widening because the complete predicate remains the residual filter.
 fn build_logical_interval(
     key_type: ScalarType,
+    host: Option<&HostKeyUse>,
     terms: &[BoundTerm],
     params: &[Value],
     outer: &[&[Value]],
@@ -7408,7 +7502,10 @@ fn build_logical_interval(
 ) -> Option<KeyBound> {
     let mut b = KeyBound::unbounded();
     for term in terms {
-        let key = match encode_bound_key(key_type, &term.src, params, outer, coll, left) {
+        let (key, inc) = term_probe_key(
+            key_type, host, term.op, &term.src, params, outer, coll, left,
+        );
+        let key = match key {
             BoundKey::Null => return None,
             BoundKey::OutOfRange if matches!(term.op, CmpOp::Eq) => return None,
             BoundKey::OutOfRange => continue,
@@ -7419,10 +7516,8 @@ fn build_logical_interval(
                 intersect_lo(&mut b, &key, true);
                 intersect_hi(&mut b, &key, true);
             }
-            CmpOp::Gt => intersect_lo(&mut b, &key, false),
-            CmpOp::Ge => intersect_lo(&mut b, &key, true),
-            CmpOp::Lt => intersect_hi(&mut b, &key, false),
-            CmpOp::Le => intersect_hi(&mut b, &key, true),
+            CmpOp::Gt | CmpOp::Ge => intersect_lo(&mut b, &key, inc),
+            CmpOp::Lt | CmpOp::Le => intersect_hi(&mut b, &key, inc),
             CmpOp::Ne => {}
         }
     }
@@ -7439,8 +7534,10 @@ fn intersect_bounds(mut a: KeyBound, b: &KeyBound) -> KeyBound {
     a
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn canonical_interval_set(
     key_type: ScalarType,
+    host: Option<&HostKeyUse>,
     specs: &[IntervalSpec],
     clip_terms: &[BoundTerm],
     params: &[Value],
@@ -7450,7 +7547,8 @@ pub(crate) fn canonical_interval_set(
 ) -> Vec<KeyBound> {
     let clip = if clip_terms.is_empty() {
         KeyBound::unbounded()
-    } else if let Some(b) = build_logical_interval(key_type, clip_terms, params, outer, coll, left)
+    } else if let Some(b) =
+        build_logical_interval(key_type, host, clip_terms, params, outer, coll, left)
     {
         b
     } else {
@@ -7463,13 +7561,14 @@ pub(crate) fn canonical_interval_set(
             let point_clip = if spec.terms.is_empty() {
                 clip.clone()
             } else if let Some(b) =
-                build_logical_interval(key_type, &spec.terms, params, outer, coll, left)
+                build_logical_interval(key_type, host, &spec.terms, params, outer, coll, left)
             {
                 intersect_bounds(b, &clip)
             } else {
                 continue;
             };
-            let Some(keys) = array_point_keys(key_type, array, params, outer, coll, left) else {
+            let Some(keys) = array_point_keys(key_type, host, array, params, outer, coll, left)
+            else {
                 if !bound_empty(&point_clip) {
                     intervals.push(point_clip);
                 }
@@ -7486,7 +7585,8 @@ pub(crate) fn canonical_interval_set(
             }
             continue;
         }
-        let Some(b) = build_logical_interval(key_type, &spec.terms, params, outer, coll, left)
+        let Some(b) =
+            build_logical_interval(key_type, host, &spec.terms, params, outer, coll, left)
         else {
             continue;
         };
@@ -7561,6 +7661,7 @@ impl PkKeySet {
         }
         canonical_interval_set(
             self.pk_type,
+            self.host.as_ref(),
             &self.specs,
             &self.clip,
             params,
@@ -7581,7 +7682,9 @@ fn member_points(
     left: &[Value],
 ) -> Option<Vec<Vec<u8>>> {
     let coll = m.coll.as_deref();
-    let Some(clip) = build_logical_interval(m.col_type, &m.clip, params, outer, coll, left) else {
+    let host = m.host.as_ref();
+    let Some(clip) = build_logical_interval(m.col_type, host, &m.clip, params, outer, coll, left)
+    else {
         return Some(Vec::new());
     };
     let Some(specs) = &m.specs else {
@@ -7600,17 +7703,18 @@ fn member_points(
             let within = if spec.terms.is_empty() {
                 clip.clone()
             } else if let Some(b) =
-                build_logical_interval(m.col_type, &spec.terms, params, outer, coll, left)
+                build_logical_interval(m.col_type, host, &spec.terms, params, outer, coll, left)
             {
                 intersect_bounds(b, &clip)
             } else {
                 continue;
             };
-            let points = array_point_keys(m.col_type, array, params, outer, coll, left)?;
+            let points = array_point_keys(m.col_type, host, array, params, outer, coll, left)?;
             keys.extend(points.into_iter().filter(|key| inside(key, &within)));
             continue;
         }
-        if let Some(b) = build_logical_interval(m.col_type, &spec.terms, params, outer, coll, left)
+        if let Some(b) =
+            build_logical_interval(m.col_type, host, &spec.terms, params, outer, coll, left)
             && let Some(key) = b.lo
             && inside(&key, &clip)
         {
@@ -7631,11 +7735,12 @@ fn final_member_intervals(
     left: &[Value],
 ) -> Vec<KeyBound> {
     let coll = m.coll.as_deref();
+    let host = m.host.as_ref();
     match &m.specs {
         Some(specs) => {
-            canonical_interval_set(m.col_type, specs, &m.clip, params, outer, coll, left)
+            canonical_interval_set(m.col_type, host, specs, &m.clip, params, outer, coll, left)
         }
-        None => build_logical_interval(m.col_type, &m.clip, params, outer, coll, left)
+        None => build_logical_interval(m.col_type, host, &m.clip, params, outer, coll, left)
             .into_iter()
             .collect(),
     }
@@ -7921,26 +8026,33 @@ fn build_pk_equality_prefix(
     for ec in &bp.eq_cols {
         let mut agreed: Option<Vec<u8>> = None;
         for src in &ec.srcs {
-            let key =
-                match encode_bound_key(ec.col_type, src, params, outer, ec.coll.as_deref(), left) {
-                    BoundKey::Null => return PkEqualityPrefix::Empty,
-                    // Float bound encoding remains deferred. Preserve the old sound widening (and its
-                    // INL re-scan shape), retaining only an already-encoded tuple prefix.
-                    BoundKey::OutOfRange if ec.col_type.is_float() => {
-                        return PkEqualityPrefix::Widened(if p.is_empty() {
-                            KeyBound::unbounded()
-                        } else {
-                            KeyBound {
-                                lo: Some(p.clone()),
-                                lo_inc: true,
-                                hi: prefix_successor(&p),
-                                hi_inc: false,
-                            }
-                        });
-                    }
-                    BoundKey::OutOfRange => return PkEqualityPrefix::Empty,
-                    BoundKey::Key(k) => k,
-                };
+            let key = match encode_probe_key(
+                ec.col_type,
+                ec.host.as_ref(),
+                src,
+                params,
+                outer,
+                ec.coll.as_deref(),
+                left,
+            ) {
+                BoundKey::Null => return PkEqualityPrefix::Empty,
+                // Float bound encoding remains deferred. Preserve the old sound widening (and its
+                // INL re-scan shape), retaining only an already-encoded tuple prefix.
+                BoundKey::OutOfRange if ec.col_type.is_float() => {
+                    return PkEqualityPrefix::Widened(if p.is_empty() {
+                        KeyBound::unbounded()
+                    } else {
+                        KeyBound {
+                            lo: Some(p.clone()),
+                            lo_inc: true,
+                            hi: prefix_successor(&p),
+                            hi_inc: false,
+                        }
+                    });
+                }
+                BoundKey::OutOfRange => return PkEqualityPrefix::Empty,
+                BoundKey::Key(k) => k,
+            };
             match &agreed {
                 None => agreed = Some(key),
                 Some(prev) if *prev == key => {}
@@ -7948,14 +8060,17 @@ fn build_pk_equality_prefix(
             }
         }
         for term in &ec.ranges {
-            let key = match encode_bound_key(
+            let (key, inc) = term_probe_key(
                 ec.col_type,
+                ec.host.as_ref(),
+                term.op,
                 &term.src,
                 params,
                 outer,
                 ec.coll.as_deref(),
                 left,
-            ) {
+            );
+            let key = match key {
                 BoundKey::Null => return PkEqualityPrefix::Empty,
                 BoundKey::OutOfRange => continue,
                 BoundKey::Key(k) => k,
@@ -7964,11 +8079,12 @@ fn build_pk_equality_prefix(
                 .as_ref()
                 .expect("PK equality member has a source")
                 .cmp(&key);
+            // The term's inclusivity in the key space, which a host key use may move.
             let false_term = match term.op {
-                CmpOp::Gt => !cmp.is_gt(),
-                CmpOp::Ge => cmp.is_lt(),
-                CmpOp::Lt => !cmp.is_lt(),
-                CmpOp::Le => cmp.is_gt(),
+                CmpOp::Gt | CmpOp::Ge if inc => cmp.is_lt(),
+                CmpOp::Gt | CmpOp::Ge => !cmp.is_gt(),
+                CmpOp::Lt | CmpOp::Le if inc => cmp.is_gt(),
+                CmpOp::Lt | CmpOp::Le => !cmp.is_lt(),
                 CmpOp::Eq | CmpOp::Ne => false,
             };
             if false_term {
@@ -8010,28 +8126,32 @@ pub(crate) fn build_key_bound(
     };
     if let Some(rng) = &bp.range {
         for t in &rng.terms {
-            let key = match encode_bound_key(
+            let (key, inc) = term_probe_key(
                 rng.col_type,
+                rng.host.as_ref(),
+                t.op,
                 &t.src,
                 params,
                 outer,
                 rng.coll.as_deref(),
                 left,
-            ) {
+            );
+            let key = match key {
                 BoundKey::Null => return None,
                 BoundKey::OutOfRange => continue,
                 BoundKey::Key(k) => k,
             };
             let mut endpoint = p.clone();
             endpoint.extend_from_slice(&key);
+            // The term's inclusivity in the key space, which a host key use may move.
             match t.op {
-                CmpOp::Gt => {
+                CmpOp::Gt | CmpOp::Ge if !inc => {
                     let next = prefix_successor(&endpoint)?;
                     intersect_lo(&mut b, &next, true)
                 }
-                CmpOp::Ge => intersect_lo(&mut b, &endpoint, true),
-                CmpOp::Lt => intersect_hi(&mut b, &endpoint, false),
-                CmpOp::Le => {
+                CmpOp::Gt | CmpOp::Ge => intersect_lo(&mut b, &endpoint, true),
+                CmpOp::Lt | CmpOp::Le if !inc => intersect_hi(&mut b, &endpoint, false),
+                CmpOp::Lt | CmpOp::Le => {
                     if let Some(next) = prefix_successor(&endpoint) {
                         intersect_hi(&mut b, &next, false);
                     }
@@ -8088,11 +8208,18 @@ pub(crate) fn build_index_bound(
         // integer can equal no stored value — all provably empty.
         let mut agreed: Option<Vec<u8>> = None;
         for src in &ec.srcs {
-            let k =
-                match encode_bound_key(ec.col_type, src, params, outer, ec.coll.as_deref(), left) {
-                    BoundKey::Null | BoundKey::OutOfRange => return None,
-                    BoundKey::Key(k) => k,
-                };
+            let k = match encode_probe_key(
+                ec.col_type,
+                ec.host.as_ref(),
+                src,
+                params,
+                outer,
+                ec.coll.as_deref(),
+                left,
+            ) {
+                BoundKey::Null | BoundKey::OutOfRange => return None,
+                BoundKey::Key(k) => k,
+            };
             match &agreed {
                 None => agreed = Some(k),
                 Some(prev) if *prev == k => {}
@@ -8126,23 +8253,24 @@ pub(crate) fn build_index_bound(
     let mut logical = KeyBound::unbounded();
     for t in &rng.terms {
         // A collated range column's probe is the collation's sort key (the stored key form).
-        let key = match encode_bound_key(
+        let (key, inc) = term_probe_key(
             rng.col_type,
+            rng.host.as_ref(),
+            t.op,
             &t.src,
             params,
             outer,
             rng.coll.as_deref(),
             left,
-        ) {
+        );
+        let key = match key {
             BoundKey::Null => return None,
             BoundKey::OutOfRange => continue, // drop this half-bound (a wider, still-sound scan)
             BoundKey::Key(k) => k,
         };
         match t.op {
-            CmpOp::Ge => intersect_lo(&mut logical, &key, true),
-            CmpOp::Gt => intersect_lo(&mut logical, &key, false),
-            CmpOp::Lt => intersect_hi(&mut logical, &key, false),
-            CmpOp::Le => intersect_hi(&mut logical, &key, true),
+            CmpOp::Ge | CmpOp::Gt => intersect_lo(&mut logical, &key, inc),
+            CmpOp::Lt | CmpOp::Le => intersect_hi(&mut logical, &key, inc),
             // `=` never reaches range terms (filtered into the equality prefix); `<>` never becomes a
             // bound term at all. Both contribute no half-bound.
             CmpOp::Eq | CmpOp::Ne => {}
@@ -8205,6 +8333,70 @@ pub(crate) fn encode_bound_key(
             Some(v) => encode_value_key(pk_ty, v, coll),
             None => BoundKey::OutOfRange,
         },
+    }
+}
+
+/// [`encode_bound_key`] for an equality source of a key column whose host key use is `host`
+/// (`None` for every other column, which takes `encode_bound_key` unchanged): `Null` also reports
+/// a value the use's class cannot hold, which equals no key (layout-classes.md §13.7 7i item 6).
+pub(crate) fn encode_probe_key(
+    key_ty: ScalarType,
+    host: Option<&HostKeyUse>,
+    src: &BoundSrc,
+    params: &[Value],
+    outer: &[&[Value]],
+    coll: Option<&Collation>,
+    left: &[Value],
+) -> BoundKey {
+    match host {
+        None => encode_bound_key(key_ty, src, params, outer, coll, left),
+        Some(_) => term_probe_key(key_ty, host, CmpOp::Eq, src, params, outer, coll, left).0,
+    }
+}
+
+/// Encode a bound term `key op src` as [`encode_bound_key`] does, with the term's inclusivity in
+/// the key space (`op`'s own: inclusive for `=`, `>=` and `<=`). For a column whose host key use is
+/// `host` it keys the source's value by [`HostKeyUse::probe`], which may move the bound (another
+/// inclusivity), report it empty (`Null`: no row satisfies the term) or drop it (`OutOfRange`), as
+/// layout-classes.md §13.7 7i item 6 says.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn term_probe_key(
+    key_ty: ScalarType,
+    host: Option<&HostKeyUse>,
+    op: CmpOp,
+    src: &BoundSrc,
+    params: &[Value],
+    outer: &[&[Value]],
+    coll: Option<&Collation>,
+    left: &[Value],
+) -> (BoundKey, bool) {
+    let inc = matches!(op, CmpOp::Eq | CmpOp::Ge | CmpOp::Le);
+    let Some(hu) = host else {
+        return (
+            encode_bound_key(key_ty, src, params, outer, coll, left),
+            inc,
+        );
+    };
+    let v = match src {
+        BoundSrc::Null => return (BoundKey::Null, inc),
+        BoundSrc::Host(v) => v,
+        BoundSrc::Param(i) => &params[*i],
+        BoundSrc::Outer { level, index } => &outer[outer.len() - level][*index],
+        BoundSrc::Sibling(index) => match left.get(*index) {
+            Some(v) => v,
+            None => return (BoundKey::OutOfRange, inc),
+        },
+        _ => return (BoundKey::OutOfRange, inc),
+    };
+    match v {
+        // NULL is 3VL-never-true; any other kind keys nothing here (a sound, wider scan).
+        Value::Null => (BoundKey::Null, inc),
+        Value::Host(h) => match hu.probe(h, op) {
+            HostProbe::Key(k, inc) => (BoundKey::Key(k), inc),
+            HostProbe::Empty => (BoundKey::Null, inc),
+            HostProbe::Drop => (BoundKey::OutOfRange, inc),
+        },
+        _ => (BoundKey::OutOfRange, inc),
     }
 }
 

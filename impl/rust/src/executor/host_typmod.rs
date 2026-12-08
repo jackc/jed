@@ -22,6 +22,14 @@ pub(crate) fn with_host_typmod(ty: Type, tm: Option<i32>) -> Type {
         Type::Array(elem) => Type::Array(Box::new(with_host_typmod(*elem, Some(tm)))),
         Type::Host(mut h) if !h.preloaded() => {
             h.typmod = Some(tm);
+            if let Some(e) = h.entry.as_ref().filter(|e| e.class_rule.is_some())
+                && let Some(layout) = e.use_layout(Some(tm))
+            {
+                // The use stores in its typmod's class (layout-classes.md §13.7 7i item 3): the
+                // descriptor records it, and every byte rule reads it from the reference.
+                // `host_typmod_in` checked the rule.
+                h.layout = layout;
+            }
             Type::Host(h)
         }
         other => other,
@@ -53,6 +61,9 @@ pub(crate) fn host_typmod_in(e: &HostTypeEntry, tm: &Option<TypeMod>) -> Result<
             format!("typmod_in for type {} returned a negative typmod", e.name),
         ));
     }
+    // The class rule runs where typmod_in does, and its result is checked there (layout-classes.md
+    // §13.7 7i item 2).
+    e.check_class_rule(v)?;
     Ok(Some(v))
 }
 
@@ -214,5 +225,86 @@ impl Engine {
         let out = f(&iz);
         charge_host_applies(&iz, meter);
         out
+    }
+}
+
+/// A key column's host use when a class rule makes the class it stores in differ from its type's
+/// registered class (layout-classes.md §13.7 7i item 6). A probe value of the type — a constant, a
+/// parameter, an outer or sibling row's column — is keyed into the use's class, and one the class
+/// cannot hold matches nothing or moves its bound ([`HostKeyUse::probe`]). `None` for every other
+/// key column ([`host_key_use`]), whose probes key by the value's own class as before.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HostKeyUse {
+    layout: crate::host_type::HostLayout,
+}
+
+/// What a probe of a [`HostKeyUse`] keys to.
+pub(crate) enum HostProbe {
+    /// The key in the use's class and the term's inclusivity there.
+    Key(Vec<u8>, bool),
+    /// No value of the class satisfies the term.
+    Empty,
+    /// Every value of the class satisfies the term, so it bounds nothing.
+    Drop,
+}
+
+/// The key use of a bare host column of type `ty`: `None` unless its use's recorded class differs
+/// from its bound type's registered class.
+pub(crate) fn host_key_use(ty: &Type) -> Option<HostKeyUse> {
+    let Type::Host(h) = ty else {
+        return None;
+    };
+    let e = h.entry.as_ref()?;
+    if e.unavailable.is_some()
+        || (h.layout.code == e.layout.code && h.layout.width == e.layout.width)
+    {
+        return None;
+    }
+    Some(HostKeyUse { layout: h.layout })
+}
+
+impl HostKeyUse {
+    /// Key `v`, a non-NULL value of the column's type, as the source of a bound term `col op v`
+    /// (layout-classes.md §13.7 7i item 6). A value the class holds keeps `op`'s own inclusivity.
+    /// For an integer class, an equality outside the range, a lower bound above it and an upper
+    /// bound below it are empty; a lower bound below it and an upper bound above it drop. For
+    /// `bytes(n)`, an equality of another length is empty, and a bound `b` of another length moves
+    /// whatever its inclusivity: a lower bound shorter than `n` to `b ‖ 0x00…` inclusive, a longer one
+    /// to `b[:n]` exclusive; an upper bound shorter than `n` to `b ‖ 0x00…` exclusive, a longer one
+    /// to `b[:n]` inclusive. Each keeps exactly the rows the value comparison keeps.
+    pub(crate) fn probe(&self, v: &crate::host_type::HostValue, op: CmpOp) -> HostProbe {
+        let inc = matches!(op, CmpOp::Eq | CmpOp::Ge | CmpOp::Le);
+        let lower = matches!(op, CmpOp::Gt | CmpOp::Ge);
+        if let Some(n) = v.as_int() {
+            let carrier = self.layout.carrier();
+            if carrier.in_range(n) {
+                return HostProbe::Key(crate::encoding::encode_int(carrier, n), inc);
+            }
+            let above = n > 0;
+            return match op {
+                CmpOp::Eq => HostProbe::Empty,
+                _ if lower == above => HostProbe::Empty,
+                _ => HostProbe::Drop,
+            };
+        }
+        let b = v.bytes().unwrap_or_default();
+        match self.layout.bytes_width() {
+            Some(w) if b.len() == w => HostProbe::Key(b.to_vec(), inc),
+            Some(_) if op == CmpOp::Eq => HostProbe::Empty,
+            Some(w) if b.len() < w => {
+                let mut key = b.to_vec();
+                key.resize(w, 0);
+                HostProbe::Key(key, lower)
+            }
+            Some(w) => HostProbe::Key(b[..w].to_vec(), !lower),
+            // varbytes: every value fits, keyed as a varbytes body.
+            None => HostProbe::Key(crate::encoding::encode_terminated(b), inc),
+        }
+    }
+
+    /// Whether the use's class holds `v`, a non-NULL value of the column's type: the only probe
+    /// values an equality-only key (a GIN element, the scalar `=` GiST opclass) can match.
+    pub(crate) fn fits(&self, v: &crate::host_type::HostValue) -> bool {
+        self.layout.holds(v)
     }
 }

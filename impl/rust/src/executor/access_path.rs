@@ -491,6 +491,13 @@ impl Engine {
                     });
                 }
                 (GistStrategy::Host, _) => matches_nothing = true,
+                // A constant the column use's class cannot hold equals no key (layout-classes.md
+                // §13.7 7i item 6), as a NULL one.
+                (GistStrategy::Equal, Value::Host(h))
+                    if comp.host_key.as_ref().is_some_and(|hu| !hu.fits(&h)) =>
+                {
+                    matches_nothing = true
+                }
                 // scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
                 (GistStrategy::Equal, v) => {
                     let s = comp
@@ -976,10 +983,10 @@ fn gin_value_fits(ct: &ColType, v: &Value) -> bool {
             .flatten()
             .all(|b| gin_value_fits(e, b)),
         (ColType::Enum(_), Value::Enum(_)) => true,
-        (ColType::Host(h), Value::Host(v)) => v.type_name() == h.name,
+        (ColType::Host(h), Value::Host(v)) => v.type_name() == h.entry.name,
         // The preloaded uuid's and bytea's inline values (host-types.md §2.2).
-        (ColType::Host(h), Value::Uuid(_)) => h.is_uuid(),
-        (ColType::Host(h), Value::Bytea(_)) => h.is_bytea(),
+        (ColType::Host(h), Value::Uuid(_)) => h.entry.is_uuid(),
+        (ColType::Host(h), Value::Bytea(_)) => h.entry.is_bytea(),
         (ColType::Host(_), _) => false,
         // A composite field is never the top-level fixed-width decimal slot.
         (ColType::FixedDecimal { .. }, v) => matches!(v, Value::Decimal(_)),
@@ -1073,6 +1080,14 @@ fn jsonb_query_terms(strategy: GinStrategy, qv: &Value) -> GinQuery {
 /// equals no element either. Every other value takes the shared element term ([`gin_element_term`]),
 /// which never collates or fails.
 fn gin_query_term(elem: &ColType, v: &Value) -> Result<Option<Vec<u8>>> {
+    if let (ColType::Host(u), Value::Host(h)) = (elem, v)
+        && u.entry.class_rule.is_some()
+        && !u.fits(h)
+    {
+        // A value the element use's class cannot hold equals no element (layout-classes.md §13.7
+        // 7i item 6).
+        return Ok(None);
+    }
     let ColType::Scalar(scalar) = elem else {
         // An enum, composite, or jsonb query element has the column's element type (gin.md §4.6).
         return gin_element_term(elem, v).map(Some);

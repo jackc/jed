@@ -2814,7 +2814,7 @@ pub(crate) fn resolve_hypothetical_set_aggregate(
             (ResolvedType::Host(h), Expr::Param(n1, _)) => resolve_param_node(
                 scope,
                 *n1,
-                Some(ColType::Host(h.clone())),
+                Some(ColType::Host(HostUse::of(h.clone()))),
                 ktype.clone(),
                 params,
             )?,

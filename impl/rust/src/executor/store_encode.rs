@@ -370,10 +370,16 @@ pub(crate) fn coerce_for_store(
         ColType::Array(elem) => store_array(v, elem, tm, not_null, col_name, iz),
         ColType::Range(elem) => store_range(v, elem, not_null, col_name, iz),
         ColType::Enum(t) => store_enum(v, t, not_null, col_name),
-        ColType::Host(e) => {
-            let v = store_host(v, e, not_null, col_name)?;
+        ColType::Host(u) => {
+            let v = store_host(v, &u.entry, not_null, col_name)?;
             // A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false.
-            store_host_typmod(v, e, tm.host, iz)
+            let v = store_host_typmod(v, &u.entry, tm.host, iz)?;
+            if u.entry.class_rule.is_some() {
+                // Its result must fit the class the use stores in (layout-classes.md §13.7 7i
+                // item 5).
+                u.check(&v)?;
+            }
+            Ok(v)
         }
     }
 }
@@ -1140,7 +1146,7 @@ pub(crate) fn coerce_array_element_text(
         }
         ColType::Composite { name, fields } => coerce_record_text(tok, name, fields, iz),
         ColType::Enum(t) => Ok(Value::Enum(t.parse(tok)?)),
-        ColType::Host(e) => crate::host_type::parse_host(e, tok),
+        ColType::Host(e) => crate::host_type::parse_host(&e.entry, tok),
         ColType::Array(inner) => coerce_string_to_array(tok, inner, iz),
         // A range element token is unreachable: array-of-range is not a storable jed type (R2),
         // so an array element ColType is never a range.
@@ -1187,7 +1193,7 @@ pub(crate) fn coerce_record_text(
                     fields: f2,
                 } => coerce_record_text(&s, n2, f2, iz)?,
                 ColType::Enum(t) => Value::Enum(t.parse(&s)?),
-                ColType::Host(e) => crate::host_type::parse_host(e, &s)?,
+                ColType::Host(e) => crate::host_type::parse_host(&e.entry, &s)?,
                 ColType::Array(inner) => cast_array_typmod(
                     coerce_string_to_array(&s, inner, iz)?,
                     Typmod::of_col_field(f),

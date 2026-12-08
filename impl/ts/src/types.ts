@@ -692,6 +692,18 @@ export function withHostTypmod(ty: Type, tm: number | null): Type {
   if (tm === null) return ty;
   if (ty.kind === "array") return { kind: "array", elem: withHostTypmod(ty.elem, tm) };
   if (ty.kind !== "host" || ty.entry?.preloaded()) return ty;
+  if (ty.entry !== null && ty.entry.classRule !== null) {
+    // The use stores in its typmod's class (layout-classes.md §13.7 7i item 3): the descriptor
+    // records it, and every byte rule reads it from the layout. hostTypmodIn checked the rule.
+    const uc = ty.entry.useClass(tm);
+    if (uc !== null) {
+      return {
+        ...ty,
+        layout: { ...ty.layout, classCode: uc.classCode, width: uc.width },
+        typmod: tm,
+      };
+    }
+  }
   return { ...ty, typmod: tm };
 }
 

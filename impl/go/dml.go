@@ -714,8 +714,8 @@ func ginElementTerm(elem colType, v Value) ([]byte, error) {
 			return encodeTerminated(cut([]byte(v.str()))), nil
 		}
 		if !v.hostInline() {
-			// A bytes(n) element: its n raw bytes, the key of the use's class.
-			return cut([]byte(v.str())), nil
+			// A bytes(n) element: its n raw bytes, uncut, the key of the use's class (gin.md §1).
+			return []byte(v.str()), nil
 		}
 		v = v.hostCarrier()
 	}

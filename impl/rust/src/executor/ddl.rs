@@ -5214,15 +5214,23 @@ impl Engine {
         let Expr::Literal(lit, _) = &def.expr else {
             return Ok(None);
         };
+        let entry = h.entry_or_placeholder();
+        let rule = entry.class_rule.is_some();
         let v = coerce_for_store(
             literal_to_value(lit),
-            &ColType::Host(h.entry_or_placeholder()),
+            &ColType::Host(HostUse::of(entry)),
             Typmod::NONE,
             false,
             name,
             &self.input_zone(),
         )
         .map_err(assignment_hint)?;
+        if !matches!(v, Value::Null) && h.typmod.is_some() && rule {
+            // A use whose class follows its typmod (layout-classes.md §13.7 7i) need not hold the
+            // unapplied value its default converts to, so the default persists as expression
+            // text: it is still converted now, and applied, checked and stored per row.
+            return Ok(None);
+        }
         Ok(Some(v))
     }
 

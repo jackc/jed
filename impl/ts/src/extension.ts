@@ -584,15 +584,20 @@ export class HostFunctions {
     const e = this.hostType(ref.name);
     const l = ref.layout;
     const same = e !== null && e.componentId === ref.componentId && e.version === ref.version;
+    const hasTypmod = ref.typmod !== undefined && ref.typmod !== null;
+    // The class a use records is its typmod's under the type's class rule, else the registered class
+    // (layout-classes.md §13.7 7i item 7); a use recorded with a typmod of a type now registered
+    // without one is unavailable below, whatever its class.
+    const use = e === null ? null : e.useClass(hasTypmod && e.hasTypmod() ? ref.typmod! : null);
     const identical =
       same &&
-      e.classCode === l.classCode &&
-      e.width === l.width &&
+      use !== null &&
+      use.classCode === l.classCode &&
+      use.width === l.width &&
       e.ownGist() === l.gist &&
       e.kind === l.kind;
-    const hasTypmod = ref.typmod !== undefined && ref.typmod !== null;
     if (identical && (!hasTypmod || e.hasTypmod())) return e;
-    const key = `${ref.name}\0${ref.componentId}\0${ref.version}\0${l.classCode}\0${l.width}\0${l.gist}\0${l.kind}\0${hasTypmod}`;
+    const key = `${ref.name}\0${ref.componentId}\0${ref.version}\0${l.classCode}\0${l.width}\0${l.gist}\0${l.kind}\0${hasTypmod ? ref.typmod : ""}`;
     const cached = this.placeholders.get(key);
     if (cached !== undefined) return cached;
     let reason: string;
@@ -601,7 +606,10 @@ export class HostFunctions {
       // A use recorded with a typmod of a type now registered without one (host-types.md §9).
       reason = "the database was written with a type modifier, but the registered type takes none";
     } else if (same) {
-      reason = `the database was written with layout ${hostLayoutName(l)}, but layout ${hostLayoutName(e.layout())} is registered`;
+      // The rule names no class of the registered value form for the recorded typmod: the
+      // registered class is named.
+      const u = use ?? { classCode: e.classCode, width: e.width };
+      reason = `the database was written with layout ${hostLayoutName(l)}, but layout ${hostLayoutName({ ...e.layout(), classCode: u.classCode, width: u.width })} is registered`;
     } else {
       reason = `the database was written with component ${JSON.stringify(ref.componentId)} version ${ref.version}, but component ${JSON.stringify(e.componentId)} version ${e.version} is registered`;
     }

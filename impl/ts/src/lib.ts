@@ -1270,6 +1270,7 @@ export type {
   HostTypmodIn,
   HostTypmodOut,
   HostTypmodSpec,
+  HostClassOf,
 } from "./host_type.ts";
 export {
   AdvancingClock,

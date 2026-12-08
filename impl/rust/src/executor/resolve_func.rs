@@ -2622,7 +2622,7 @@ fn resolved_of_param_type(ct: &ColType) -> ResolvedType {
         ColType::Scalar(s) => resolved_type_of(*s),
         ColType::FixedDecimal { .. } => ResolvedType::Decimal,
         ColType::Enum(t) => ResolvedType::Enum(t.clone()),
-        ColType::Host(h) => ResolvedType::Host(h.clone()),
+        ColType::Host(h) => ResolvedType::Host(h.entry.clone()),
         ColType::Array(e) => ResolvedType::Array(Box::new(resolved_of_param_type(e))),
         ColType::Range(e) => ResolvedType::Range(Box::new(resolved_of_param_type(e))),
         ColType::Composite { name, fields } => ResolvedType::Composite(Box::new(CompositeRType {
@@ -2750,7 +2750,7 @@ fn adapt_string_literal_to_container(
 fn unified_param_type(unified: &ResolvedType) -> Option<ColType> {
     match unified {
         ResolvedType::Enum(t) => Some(ColType::Enum(t.clone())),
-        ResolvedType::Host(h) => Some(ColType::Host(h.clone())),
+        ResolvedType::Host(h) => Some(ColType::Host(HostUse::of(h.clone()))),
         other => scalar_for_param_hint(other).map(ColType::of_scalar),
     }
 }
@@ -2776,7 +2776,7 @@ pub(crate) fn container_param_type(scope: &Scope, rt: &ResolvedType) -> Option<C
         // An enum parameter takes a text value read by `enum_in` (spec/design/enum.md §2).
         ResolvedType::Enum(t) => Some(ColType::Enum(t.clone())),
         // A host parameter takes a host value or a text value read by the input (host-types.md §3).
-        ResolvedType::Host(h) => Some(ColType::Host(h.clone())),
+        ResolvedType::Host(h) => Some(ColType::Host(HostUse::of(h.clone()))),
         _ => None,
     }
 }
@@ -3645,7 +3645,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             let target = match to {
                 Some(ColType::Composite { name, .. }) => name.as_str(),
                 Some(ColType::Enum(t)) => t.name.as_str(),
-                Some(ColType::Host(h)) => h.name.as_str(),
+                Some(ColType::Host(h)) => h.entry.name.as_str(),
                 _ => "text",
             };
             format!("cast({} as {target})", render_rexpr(inner))
@@ -6942,7 +6942,7 @@ fn resolve_node(
                             ResolvedType::Array(ref src_elem)
                                 if (matches!(**src_elem, ResolvedType::Host(_))
                                     && !src_elem.is_bytea())
-                                    || matches!(elem_col, ColType::Host(ref h) if !h.is_bytea()) =>
+                                    || matches!(elem_col, ColType::Host(ref h) if !h.entry.is_bytea()) =>
                             {
                                 let node = resolve_host_array_cast(
                                     scope, src_elem, &elem_col, &elem_rt, rinner, typmod,

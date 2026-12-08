@@ -812,10 +812,12 @@ pub enum ColType {
     /// key to its shared label entry through it. Rebuilt for every table that uses the type when
     /// `ALTER TYPE … ADD VALUE` changes it.
     Enum(Arc<EnumType>),
-    /// A host type's entry (spec/design/host-types.md §8): a `bytea` for every byte rule — the codec,
-    /// leaf regions, keys and statistics treat the body as a bytea, and the decode entry points wrap
-    /// each body in a host value of this type.
-    Host(crate::host_type::HostEntry),
+    /// A use of a host type (spec/design/host-types.md §8): its entry and the layout the use stores
+    /// in (its class's carrier scalar and width) — the codec, leaf regions, keys and statistics treat
+    /// the value as that class's built-in type, and the decode entry points wrap each value in a host
+    /// value of the entry (its registered form). A class rule may make the use's class differ from
+    /// the entry's (layout-classes.md §13.7 7i): every byte rule reads the use's.
+    Host(crate::host_type::HostUse),
 }
 
 /// The database's enum types by exact name (spec/design/enum.md).
@@ -878,7 +880,7 @@ pub fn resolve_col_type(
 ) -> ColType {
     match ty {
         Type::Scalar(s) => ColType::of_scalar(*s),
-        Type::Host(h) => ColType::Host(h.entry_or_placeholder()),
+        Type::Host(h) => ColType::Host(crate::host_type::HostUse::of_ref(h)),
         Type::Enum(r) => ColType::Enum(Arc::clone(
             enums
                 .get(&r.name)
@@ -940,8 +942,12 @@ impl ColType {
     /// layout-classes.md §13.7).
     pub(crate) fn of_scalar(s: ScalarType) -> ColType {
         match s {
-            ScalarType::Uuid => ColType::Host(crate::host_type::uuid_entry().clone()),
-            ScalarType::Bytea => ColType::Host(crate::host_type::bytea_entry().clone()),
+            ScalarType::Uuid => ColType::Host(crate::host_type::HostUse::of(
+                crate::host_type::uuid_entry().clone(),
+            )),
+            ScalarType::Bytea => ColType::Host(crate::host_type::HostUse::of(
+                crate::host_type::bytea_entry().clone(),
+            )),
             s => ColType::Scalar(s),
         }
     }
@@ -977,8 +983,8 @@ impl ColType {
                 "enum type {} used where a scalar was expected (spec/design/enum.md)",
                 e.name
             ),
-            // A host type takes every byte rule of its class's carrier scalar (i16/i32/i64, uuid
-            // for bytes(n) — its width read from the entry —, bytea for varbytes;
+            // A host type takes every byte rule of its use's class's carrier scalar (i16/i32/i64,
+            // uuid for bytes(n) — its width read from the use —, bytea for varbytes;
             // spec/design/host-types.md §8).
             ColType::Host(e) => e.carrier(),
         }
@@ -1012,7 +1018,7 @@ impl ColType {
             ColType::Enum(_) => true,
             // A host type keys by its class or its custom key; a non-comparable one has no key
             // (host-types.md §2.3).
-            ColType::Host(h) => h.comparable(),
+            ColType::Host(h) => h.entry.comparable(),
             // A range's element is always a keyable scalar subtype (spec/design/ranges.md §2).
             ColType::Range(_) => true,
             // A scalar-element array is keyable (`float` included); an array-of-composite is not
@@ -1020,7 +1026,7 @@ impl ColType {
             ColType::Array(elem) => match &**elem {
                 ColType::Scalar(s) => s.is_keyable(),
                 ColType::Enum(_) => true,
-                ColType::Host(h) => h.comparable(),
+                ColType::Host(h) => h.entry.comparable(),
                 _ => false,
             },
             ColType::Composite { fields, .. } => fields.iter().all(|f| f.ty.keyable()),

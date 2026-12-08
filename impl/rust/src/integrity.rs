@@ -2080,10 +2080,10 @@ fn value_typmod_holds(
             let Some(htm) = tm.host else {
                 return true;
             };
-            if e.unavailable.is_some() {
+            if e.entry.unavailable.is_some() {
                 return true;
             }
-            match crate::executor::apply_host_typmod(e, v.clone(), htm, false) {
+            match crate::executor::apply_host_typmod(&e.entry, v.clone(), htm, false) {
                 Ok(stored) => {
                     crate::format::encode_value(ct, v) == crate::format::encode_value(ct, &stored)
                 }

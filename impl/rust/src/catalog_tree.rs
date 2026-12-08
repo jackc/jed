@@ -424,7 +424,13 @@ impl Snapshot {
                 let types_changed = !Arc::ptr_eq(&old.types, &maps.types);
                 if types_changed {
                     for (name, ct) in maps.types.iter() {
-                        if old.types.get(name) != Some(ct) {
+                        if !old.types.get(name).is_some_and(|o| {
+                            o == ct
+                                && o.fields
+                                    .iter()
+                                    .zip(&ct.fields)
+                                    .all(|(a, b)| a.ty.same_host_uses(&b.ty))
+                        }) {
                             let entry = composite_type_entry_bytes(ct);
                             let (key, want) =
                                 one(CAT_GROUP_TYPE, name, Some(cat_strip_name(&entry)));
@@ -455,7 +461,11 @@ impl Snapshot {
                 }
                 if !Arc::ptr_eq(&old.domains, &maps.domains) {
                     for (name, d) in maps.domains.iter() {
-                        if old.domains.get(name) != Some(d) {
+                        if !old
+                            .domains
+                            .get(name)
+                            .is_some_and(|o| o == d && o.ty.same_host_uses(&d.ty))
+                        {
                             let body = crate::format::domain_entry_body(d);
                             let (key, want) = one(CAT_GROUP_DOMAIN, name, Some(&body));
                             candidate(&key, want)?;
@@ -508,7 +518,15 @@ impl Snapshot {
                             &table.name, name,
                             "catalog tree: a table is not keyed by its name"
                         );
-                        if old.tables.get(name) != Some(table) {
+                        // Type equality ignores a host use's typmod and class, which the entry
+                        // records (host-types.md §8).
+                        if !old.tables.get(name).is_some_and(|o| {
+                            o == table
+                                && o.columns
+                                    .iter()
+                                    .zip(&table.columns)
+                                    .all(|(a, b)| a.ty.same_host_uses(&b.ty))
+                        }) {
                             changed.insert(name.as_str());
                             let def = self.cat_table_def(table);
                             let key = def.key.clone();

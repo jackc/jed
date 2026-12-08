@@ -8,6 +8,7 @@ import {
   type ScalarType,
   type TemporalTypmod,
   type Type,
+  hostLayoutCarrier,
   hostTypmodOf,
   scalarIsKeyable,
   scalarTypeFromName,
@@ -15,11 +16,13 @@ import {
 import { type Value, sqlLiteral } from "./value.ts";
 import type { EnumType } from "./enum_type.ts";
 import {
+  HOST_CLASS_CODE_OK,
   type HostSig,
   type HostTypeEntry,
   placeholderEntry,
   bodyPreloadedOfScalar,
 } from "./host_type.ts";
+import { engineError } from "./errors.ts";
 
 // Column is a column definition: name, declared type, nullability, primary-key flag, default.
 // notNull is implied true for a PRIMARY KEY column.
@@ -625,16 +628,19 @@ export type ColType =
   // offset keyAt − 1, and a leaf stores no region for it. Set only on a table store's column types
   // (format.ts markKeyColumns); it is a fact about where the value is stored, not part of the type.
   //
-  // `host`, when set, says this is a HOST type (spec/design/host-types.md §8): `scalar` is its class's
-  // carrier (hostColType) — the codec, leaf regions, keys and statistics treat the value as that
-  // built-in type's, a bytes(n) column taking n from the entry — and the decode entry points wrap each
-  // value in a host value of this entry.
+  // `host`, when set, says this is a HOST type (spec/design/host-types.md §8): `scalar` is the carrier
+  // of the class this use stores in (hostUseColType) — the codec, leaf regions, keys and statistics
+  // treat the value as that built-in type's — and the decode entry points wrap each value in a host
+  // value of this entry (its registered form). `hostWidth` is a bytes(n) use's n (scalar "uuid"), 0
+  // otherwise. The use's class may differ from the entry's under a class rule (layout-classes.md
+  // §13.7 7i): every byte rule reads the use's class here, never the entry's.
   | {
       kind: "scalar";
       scalar: ScalarType;
       fixedDec?: FixedDec;
       keyAt?: number;
       host?: HostTypeEntry;
+      hostWidth?: number;
     }
   // A composite type's resolved fields, in declaration order. `name` is the (original-case) type
   // name, used in store-coercion error messages.
@@ -660,7 +666,85 @@ export function hostColType(e: HostTypeEntry): ColType {
   // An inline preloaded type (an integer, a temporal type, boolean, a float, a string type, decimal,
   // interval) stores as its own scalar (layout-classes.md §13.7).
   if (e.inline) return { kind: "scalar", scalar: e.scalar!, fixedDec: undefined };
-  return { kind: "scalar", scalar: e.carrier, fixedDec: undefined, host: e };
+  return { kind: "scalar", scalar: e.carrier, fixedDec: undefined, host: e, hostWidth: e.width };
+}
+
+// hostUseColType is the storage type of a use of host type e recorded with layout l (its class code
+// and bytes width): the class's carrier scalar and width, with e (its registered form) for the values
+// it decodes (layout-classes.md §13.7 7i item 3). The class is e's own except at a use whose typmod a
+// class rule maps to another.
+export function hostUseColType(e: HostTypeEntry, l: { classCode: number; width: number }): ColType {
+  if (e.inline || (l.classCode === e.classCode && l.width === e.width)) return hostColType(e);
+  if (!HOST_CLASS_CODE_OK.has(l.classCode)) return hostColType(e);
+  const scalar = hostLayoutCarrier({
+    classCode: l.classCode,
+    width: l.width,
+    gist: false,
+    kind: 0,
+  });
+  return {
+    kind: "scalar",
+    scalar,
+    fixedDec: undefined,
+    host: e,
+    hostWidth: scalar === "uuid" ? l.width : 0,
+  };
+}
+
+// colTypeGistScalar reports whether the scalar `=` GiST opclass serves a host column of ct's use: the
+// type registers no opclass of its own and the use's class has a constant key width (int*, bool,
+// bytes(n); host-types.md §8 "A use's class").
+export function colTypeGistScalar(ct: ColType & { kind: "scalar" }, e: HostTypeEntry): boolean {
+  return !e.ownGist() && ct.scalar !== "bytea";
+}
+
+// checkHostUse is the class error of a value of ct's host type that the class its use stores in
+// cannot hold (layout-classes.md §13.7 7i item 5), as host-types.md §2.1 raises one for the type's
+// own class: 22003 outside an integer class's range, 22000 for a bytes(n) body of another width. A
+// use's class is of its type's value form, so no other mismatch can arise.
+export function checkHostUse(ct: ColType, v: Value): void {
+  if (v.kind !== "host" || ct.kind !== "scalar" || ct.host === undefined) return;
+  const s = ct.scalar;
+  if (s === "i16" || s === "i32" || s === "i64") {
+    if (v.int !== undefined && !scalarInRange(s, v.int)) {
+      throw engineError(
+        "numeric_value_out_of_range",
+        `value out of range for type ${ct.host.name}`,
+      );
+    }
+  } else if (s === "uuid") {
+    const m = v.body?.length ?? 0;
+    if (m !== ct.hostWidth) {
+      throw engineError(
+        "data_exception",
+        `a value of host type ${ct.host.name} must be ${ct.hostWidth} bytes, not ${m}`,
+      );
+    }
+  }
+}
+
+// hostUseFits reports whether the class host column ct's use stores in holds v, a non-NULL value of
+// its type (checkHostUse without the error): the only values an equality-only key (a GIN element, a
+// foreign-key probe) can match there.
+export function hostUseFits(ct: ColType, v: Value): boolean {
+  if (v.kind !== "host" || ct.kind !== "scalar" || ct.host === undefined) return true;
+  const s = ct.scalar;
+  if (s === "i16" || s === "i32" || s === "i64")
+    return v.int === undefined || scalarInRange(s, v.int);
+  if (s === "uuid") return (v.body?.length ?? 0) === ct.hostWidth;
+  return true;
+}
+
+// scalarInRange reports whether n is inside integer scalar s's range.
+function scalarInRange(s: "i16" | "i32" | "i64", n: bigint): boolean {
+  switch (s) {
+    case "i16":
+      return n >= -32768n && n <= 32767n;
+    case "i32":
+      return n >= -2147483648n && n <= 2147483647n;
+    default:
+      return n >= -9223372036854775808n && n <= 9223372036854775807n;
+  }
 }
 
 // scalarColType is a built-in scalar's storage type; the scalar a body-held preloaded type's catalog
@@ -678,7 +762,9 @@ export function colTypeHost(ct: ColType): HostTypeEntry | null {
 
 // hostBytesWidth is a bytes(n) host column's n, 0 for every other column type.
 export function hostBytesWidth(ct: ColType): number {
-  return ct.kind === "scalar" && ct.host !== undefined ? ct.host.bytesWidth() : 0;
+  return ct.kind === "scalar" && ct.host !== undefined && ct.scalar === "uuid"
+    ? (ct.hostWidth ?? 0)
+    : 0;
 }
 
 // EnumMap is the database's enum types by exact name (spec/design/enum.md).
@@ -821,7 +907,9 @@ export function resolveColType(
     const e =
       ty.entry ??
       placeholderEntry(ty.name, ty.componentId, ty.version, "it is not registered", ty.layout);
-    return hostColType(e);
+    // A persisted use stores in the class its reference records: its typmod's under a class rule
+    // (layout-classes.md §13.7 7i item 3), the registered class otherwise.
+    return hostUseColType(e, ty.layout);
   }
   if (ty.kind === "array") return { kind: "array", elem: resolveColType(ty.elem, types, enums) };
   if (ty.kind === "enum") {

@@ -484,10 +484,10 @@ impl RExpr {
                         // bytea → uuid element cast (host-types.md §2.2).
                         let scalar = match to_elem.as_ref().unwrap() {
                             ColType::Scalar(s) => s,
-                            ColType::Host(h) if h.is_uuid() => &ScalarType::Uuid,
+                            ColType::Host(h) if h.entry.is_uuid() => &ScalarType::Uuid,
                             // A bytea target element is the bytea family's scalar: the scalar
                             // element casts (layout-classes.md §13.7).
-                            ColType::Host(h) if h.is_bytea() => &ScalarType::Bytea,
+                            ColType::Host(h) if h.entry.is_bytea() => &ScalarType::Bytea,
                             _ => unreachable!(
                                 "an array→array element cast has a scalar target element"
                             ),
@@ -556,7 +556,7 @@ impl RExpr {
                     // A bpchar source is read as its PADDED string, PostgreSQL's I/O cast
                     // (bpchar.md §6), as by every built-in input cast.
                     (Value::Text(s) | Value::Bpchar(s), Some(ColType::Host(e))) => {
-                        crate::host_type::parse_host(e, &s)
+                        crate::host_type::parse_host(&e.entry, &s)
                     }
                     _ => unreachable!(
                         "a CompositeCast operand is text or composite (resolver-gated)"
@@ -4187,7 +4187,7 @@ fn eval_host_array_cast(
                     Value::Text(s) | Value::Bpchar(s) => s.as_str(),
                     _ => "",
                 };
-                crate::host_type::parse_host(e, text)?
+                crate::host_type::parse_host(&e.entry, text)?
             }
             HostElemCast::Output => {
                 let text = match &el {

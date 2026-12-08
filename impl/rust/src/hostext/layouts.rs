@@ -3,8 +3,9 @@
 //! classes) and `hex3`, `hex8` and `hex16` (`bytes(n)`) — two `varbytes` types of the other kinds
 //! (`icase`, a custom key; `opaque`, not comparable — §2.3), `label`, a `varbytes` type of the
 //! string category with an implicit cast to `text` (§2.4, §5.2, §5.3), and two types with a type
-//! modifier (§2.5) — `bounded` (`varbytes`, a length) and `step64` (`int64`, a step) — and `flag`
-//! (the `bool` class) — with a few functions, casts and an operator, so the corpus can exercise every
+//! modifier (§2.5) — `bounded` (`varbytes`, a length) and `step64` (`int64`, a step) — `flag`
+//! (the `bool` class), and `tag` and `scaled`, whose class follows their typmod (layout-classes.md
+//! §13.7 7i) — with a few functions, casts and an operator, so the corpus can exercise every
 //! class's bytes, keys and plans, a host type's unification with a built-in one, and typmods — and
 //! six functions with lane kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane
 //! form — and six aggregates
@@ -16,9 +17,9 @@
 //! ```
 
 use crate::{
-    CastContext, EngineError, EnvironmentBuilder, HostAggregate, HostFunction, HostIntClass,
-    HostKernel, HostLaneKernel, HostType, HostTypeHandle, Lane, LaneError, LaneOut, Result,
-    SqlState, Value, Volatility,
+    CastContext, EngineError, EnvironmentBuilder, HostAggregate, HostClass, HostFunction,
+    HostIntClass, HostKernel, HostLaneKernel, HostType, HostTypeHandle, Lane, LaneError, LaneOut,
+    Result, SqlState, Value, Volatility,
 };
 
 /// The component identity recorded for every type and function.
@@ -152,6 +153,77 @@ fn bounded_apply(body: &[u8], n: i32, explicit: bool) -> Result<Vec<u8>> {
 /// cannot overflow.
 fn step64_apply(v: i64, n: i32, _explicit: bool) -> Result<i64> {
     Ok(v - v % i64::from(n))
+}
+
+/// `tag`'s input: printable ASCII text (`0x20`–`0x7E`), kept as written, so a byte is a character.
+fn tag_input(text: &str) -> Result<Vec<u8>> {
+    if !text.bytes().all(|c| (0x20..=0x7E).contains(&c)) {
+        return Err(input_err("tag", text));
+    }
+    Ok(text.as_bytes().to_vec())
+}
+
+/// `tag`'s typmod: its length, 1 … 255.
+fn tag_typmod_in(mods: &[i64]) -> Result<i32> {
+    one_modifier(
+        mods,
+        1,
+        255,
+        "length for type tag must be between 1 and 255",
+    )
+}
+
+/// `tag(n)` makes a value exactly `n` bytes, as `char(n)` does: a shorter one is padded with
+/// spaces; a longer one is cut to `n` when explicit or when every byte past `n` is a space, else
+/// `22001`.
+fn tag_apply(body: &[u8], n: i32, explicit: bool) -> Result<Vec<u8>> {
+    let n = n as usize;
+    if body.len() <= n {
+        let mut out = body.to_vec();
+        out.resize(n, b' ');
+        return Ok(out);
+    }
+    if !explicit && body[n..].iter().any(|&c| c != b' ') {
+        return Err(EngineError::new(
+            SqlState::StringDataRightTruncation,
+            format!("value too long for type tag({n})"),
+        ));
+    }
+    Ok(body[..n].to_vec())
+}
+
+/// `scaled`'s typmod: its precision, 1 … 18.
+fn scaled_typmod_in(mods: &[i64]) -> Result<i32> {
+    one_modifier(
+        mods,
+        1,
+        18,
+        "precision for type scaled must be between 1 and 18",
+    )
+}
+
+/// `scaled(p)`: `22003` for a value of more than `p` decimal digits (`|v| ≥ 10^p`) in every
+/// context; any other value as it is.
+fn scaled_apply(v: i64, p: i32, _explicit: bool) -> Result<i64> {
+    let lim = 10i64.pow(p as u32);
+    if v <= -lim || v >= lim {
+        return Err(EngineError::new(
+            SqlState::NumericValueOutOfRange,
+            format!("value out of range for type scaled({p})"),
+        ));
+    }
+    Ok(v)
+}
+
+/// `scaled`'s class rule: `int16` for `p ≤ 4`, `int32` for `p ≤ 9`, `int64` otherwise.
+fn scaled_class(p: i32) -> HostClass {
+    if p <= 4 {
+        HostClass::Int16
+    } else if p <= 9 {
+        HostClass::Int32
+    } else {
+        HostClass::Int64
+    }
 }
 
 /// An integer argument.
@@ -443,7 +515,7 @@ fn component_of(name: &str, args: &[&str]) -> String {
     format!("{COMPONENT_ID}/{name}({})", args.join(","))
 }
 
-/// Add the twelve types, their functions, the `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag`
+/// Add the fourteen types, their functions, the `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag`
 /// casts, the implicit `label → text` cast, `ord64 + i64`, the six lane-kernel functions and the six
 /// aggregates to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
@@ -588,6 +660,25 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         result: "flag",
         kernel: Box::new(move |args| Ok(flag_handle.bool_value(bool_arg(&args[0])))),
     });
+    // tag and scaled are types whose class follows their typmod (layout-classes.md §13.7 7i): tag is
+    // char(n) as a varbytes type whose use tag(n) stores in bytes(n), scaled an int64 whose use
+    // scaled(p) stores in the narrowest integer class that holds p decimal digits.
+    types.push(
+        HostType::new("tag", COMPONENT_ID, tag_input, text_output)
+            .with_typmod(tag_typmod_in, paren_typmod_out, tag_apply)
+            .with_class_rule(|n| HostClass::Bytes(n as usize)),
+    );
+    types.push(
+        HostType::new_int(
+            "scaled",
+            COMPONENT_ID,
+            HostIntClass::Int64,
+            |text: &str| ord_input("scaled", text),
+            ord_output,
+        )
+        .with_int_typmod(scaled_typmod_in, paren_typmod_out, scaled_apply)
+        .with_class_rule(scaled_class),
+    );
     fs.push(Function {
         name: "flag_value",
         args: vec!["flag"],

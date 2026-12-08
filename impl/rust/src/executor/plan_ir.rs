@@ -732,6 +732,9 @@ pub(crate) struct BoundTerm {
 pub(crate) struct PkEqCol {
     pub(crate) name: String,
     pub(crate) col_type: ScalarType,
+    /// The column's host key use when a class rule makes its class differ from its type's
+    /// (layout-classes.md §13.7 7i item 6), else `None`; likewise every `host` field below.
+    pub(crate) host: Option<HostKeyUse>,
     pub(crate) srcs: Vec<BoundSrc>,
     pub(crate) ranges: Vec<BoundTerm>,
     pub(crate) coll: Option<std::sync::Arc<Collation>>,
@@ -741,6 +744,7 @@ pub(crate) struct PkEqCol {
 pub(crate) struct PkRange {
     pub(crate) name: String,
     pub(crate) col_type: ScalarType,
+    pub(crate) host: Option<HostKeyUse>,
     pub(crate) terms: Vec<BoundTerm>,
     pub(crate) coll: Option<std::sync::Arc<Collation>>,
 }
@@ -839,6 +843,7 @@ pub(crate) enum ArrayPointSource {
 #[derive(Clone)]
 pub(crate) struct PkKeySet {
     pub(crate) pk_type: ScalarType,
+    pub(crate) host: Option<HostKeyUse>,
     pub(crate) coll: Option<std::sync::Arc<Collation>>,
     pub(crate) specs: Vec<IntervalSpec>,
     pub(crate) clip: Vec<BoundTerm>,
@@ -856,6 +861,7 @@ pub(crate) struct TupleMember {
     pub(crate) name: String,
     pub(crate) column: usize,
     pub(crate) col_type: ScalarType,
+    pub(crate) host: Option<HostKeyUse>,
     pub(crate) coll: Option<std::sync::Arc<Collation>>,
     pub(crate) specs: Option<Vec<IntervalSpec>>,
     pub(crate) clip: Vec<BoundTerm>,

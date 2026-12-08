@@ -10,8 +10,8 @@ use std::sync::Arc;
 use jed::integrity_kinds as kinds;
 use jed::value::Value;
 use jed::{
-    AttachSource, CastContext, CreateOptions, Database, EngineError, Environment, HostFunction,
-    HostGistOpclass, HostGistOperator, HostIntClass, HostType, IntegrityCheckOptions,
+    AttachSource, CastContext, CreateOptions, Database, EngineError, Environment, HostClass,
+    HostFunction, HostGistOpclass, HostGistOperator, HostIntClass, HostType, IntegrityCheckOptions,
     MemoryOptions, OpenOptions, Outcome, SessionOptions, SqlState,
 };
 
@@ -2540,5 +2540,192 @@ fn boolean_is_a_preloaded_type() {
         "i32; boolean; yn; boolean[]"
     );
     db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
+/// `cr` is a varbytes type whose typmod is the modifier itself, with `rule` as its class rule.
+fn cr_type(rule: Option<fn(i32) -> HostClass>) -> HostType {
+    let ty = HostType::new(
+        "cr",
+        "test/cr",
+        |s: &str| Ok(s.as_bytes().to_vec()),
+        |b: &[u8]| String::from_utf8_lossy(b).into_owned(),
+    )
+    .with_typmod(
+        |mods: &[i64]| Ok(mods[0] as i32),
+        |tm: i32| format!("({tm})"),
+        |body: &[u8], _: i32, _: bool| Ok(body.to_vec()),
+    );
+    match rule {
+        Some(rule) => ty.with_class_rule(rule),
+        None => ty,
+    }
+}
+
+/// `cr_rule` names bytes(n) for typmods 1 … 99 and, past that, the classes a rule may not name for
+/// a bytes type: bool (100), bytes(0) (101), int16 (103); varbytes otherwise. (Go's "no class" case
+/// has no Rust counterpart: `HostClass` has no empty value.)
+fn cr_rule(tm: i32) -> HostClass {
+    match tm {
+        1..=99 => HostClass::Bytes(tm as usize),
+        100 => HostClass::Bool,
+        101 => HostClass::Bytes(0),
+        103 => HostClass::Int16,
+        _ => HostClass::Varbytes,
+    }
+}
+
+/// A class rule's registration errors, the result-class errors where a typmod is resolved, the use's
+/// class check (22000, which the layouts extension's tag cannot reach), and the reopen verdict when
+/// the rule changes (host-types.md §2.5, §9; layout-classes.md §13.7 7i). Mirrors Go's
+/// TestHostTypeClassRule.
+#[test]
+fn host_type_class_rule() {
+    let input = |s: &str| -> jed::Result<Vec<u8>> { Ok(s.as_bytes().to_vec()) };
+    let output = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let tm_in = |_: &[i64]| -> jed::Result<i32> { Ok(1) };
+    let tm_out = |_: i32| "(1)".to_string();
+    let apply = |b: &[u8], _: i32, _: bool| -> jed::Result<Vec<u8>> { Ok(b.to_vec()) };
+    let rule = |_: i32| HostClass::Bytes(1);
+    for (ty, want) in [
+        (
+            HostType::new("m", "test/m", input, output).with_class_rule(rule),
+            "a class rule needs a type modifier",
+        ),
+        (
+            HostType::new("m", "test/m", input, output)
+                .with_typmod(tm_in, tm_out, apply)
+                .with_key(|b: &[u8]| b.to_vec())
+                .with_class_rule(rule),
+            "a class rule needs the class's own equality, order and key",
+        ),
+        (
+            HostType::new("m", "test/m", input, output)
+                .with_typmod(tm_in, tm_out, apply)
+                .not_comparable()
+                .with_class_rule(rule),
+            "a class rule needs the class's own equality, order and key",
+        ),
+    ] {
+        match Environment::builder().register_type(ty) {
+            Err(e) => assert!(
+                e.code() == "22023" && e.message.contains(want),
+                "got {} {}, want 22023 {want:?}",
+                e.code(),
+                e.message
+            ),
+            Ok(_) => panic!("registered, want 22023 {want:?}"),
+        }
+    }
+    // A type with a class rule takes no GiST opclass of its own.
+    let b = Environment::builder()
+        .register_type(cr_type(Some(cr_rule)))
+        .unwrap();
+    let op = HostGistOpclass {
+        name: "cr_ops".to_string(),
+        operators: Vec::new(),
+        leaf_key: None,
+        union: Some(Arc::new(|a: &[u8], _: &[u8]| a.to_vec())),
+        consistent: Some(Arc::new(|_: &[u8], _: &str, _: &Value| true)),
+    };
+    match b.register_gist_opclass("cr", op) {
+        Err(e) => assert!(
+            e.code() == "22023"
+                && e.message
+                    .contains("a type with a class rule takes no GiST operator class"),
+            "register_gist_opclass: {} {}",
+            e.code(),
+            e.message
+        ),
+        Ok(_) => panic!("register_gist_opclass registered, want 22023"),
+    }
+
+    let path = tmp("class_rule.jed");
+    let env = |rule: Option<fn(i32) -> HostClass>| -> Environment {
+        Environment::builder()
+            .register_type(cr_type(rule))
+            .unwrap()
+            .build()
+    };
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                environment: env(Some(cr_rule)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // A rule naming a class outside the type's value form is 22023 where the typmod is resolved.
+    for (sql, want) in [
+        (
+            "SELECT 'x'::cr(100)",
+            "ERROR 22023: class rule for type cr returned class bool",
+        ),
+        (
+            "SELECT 'x'::cr(101)",
+            "ERROR 22023: class rule for type cr returned class bytes(0)",
+        ),
+        (
+            "CREATE TABLE z (v cr(103)[])",
+            "ERROR 22023: class rule for type cr returned class int16",
+        ),
+    ] {
+        assert_eq!(run(&db, sql), want, "{sql}");
+    }
+    for sql in [
+        "CREATE TABLE t (id i32 PRIMARY KEY, v cr(3), w cr(200), u cr)",
+        "INSERT INTO t VALUES (1, 'abc', 'any length', 'free')",
+    ] {
+        assert_eq!(run(&db, sql), "", "{sql}");
+    }
+    // typmod_apply's result must fit the use's class: 22000 for a bytes(3) body of another width.
+    for sql in [
+        "INSERT INTO t (id, v) VALUES (2, 'ab')",
+        "UPDATE t SET v = 'abcd'",
+    ] {
+        let got = run(&db, sql);
+        assert!(
+            got.starts_with("ERROR 22000: ")
+                && got.contains("a value of host type cr must be 3 bytes"),
+            "{sql}: got {got}"
+        );
+    }
+    db.close().unwrap();
+
+    // The same rule reads every use back.
+    let db = open(&path, env(Some(cr_rule)));
+    assert_eq!(run(&db, "SELECT v, w, u FROM t"), "abc|any length|free");
+    db.close().unwrap();
+
+    // A rule that names another class for a recorded typmod, or no rule at all, makes the type
+    // unavailable for that handle (XX002 naming both layouts).
+    let varbytes: fn(i32) -> HostClass = |_| HostClass::Varbytes;
+    let bytes4: fn(i32) -> HostClass = |_| HostClass::Bytes(4);
+    for (rule, want) in [
+        (
+            Some(varbytes),
+            "written with layout bytes(3), but layout varbytes is registered",
+        ),
+        (
+            None,
+            "written with layout bytes(3), but layout varbytes is registered",
+        ),
+        (
+            Some(bytes4),
+            "written with layout bytes(3), but layout bytes(4) is registered",
+        ),
+    ] {
+        let db = open(&path, env(rule));
+        let got = run(&db, "SELECT v FROM t");
+        assert!(
+            got.starts_with("ERROR XX002: ") && got.contains(want),
+            "got {got}, want XX002 {want:?}"
+        );
+        assert_eq!(run(&db, "SELECT id FROM t"), "1");
+        db.close().unwrap();
+    }
     let _ = std::fs::remove_file(&path);
 }

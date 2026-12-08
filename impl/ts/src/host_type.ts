@@ -68,14 +68,27 @@ export type HostTypmodApply = (body: Uint8Array, typmod: number, explicit: boole
 // HostIntTypmodApply is HostTypmodApply for an integer-class type: it takes and returns the value.
 export type HostIntTypmodApply = (v: bigint, typmod: number, explicit: boolean) => bigint;
 
+// HostClassOf is a type's class rule (spec/design/host-types.md §2.5; layout-classes.md §13.7 7i): the
+// layout class a use declared with typmod stores in, as a `class` string of HostTypeSpec ("int16",
+// "bytes(3)", "varbytes", …). It must be a pure function of typmod and may name only a class of the
+// registered class's value form — int16, int32 or int64 for an integer type, bytes(n) or varbytes for
+// a bytes type.
+export type HostClassOf = (typmod: number) => string;
+
 // HostTypmodSpec is a type's type modifier (host-types.md §2.5): `in` reads the modifiers written
 // after the name, `out` renders a typmod after the name, and `apply` coerces a value to a typmod
 // wherever one is declared or cast to — over the body for a bytes class, over the bigint for an
-// integer class. All three are required together.
+// integer class. All three are required together. `classOf`, optional, is the type's class rule
+// (§2.5, format v73): a use declared with a typmod — a column, composite field, array element or
+// domain base written `t(3)` — stores, keys and indexes its values in classOf(3)'s class, while its
+// values keep the registered class's form, equality and order everywhere else. registerType rejects
+// it without in/out/apply, with a custom key or not comparable (22023), and registerGistOpclass a
+// type that has one.
 export interface HostTypmodSpec<A> {
   in: HostTypmodIn;
   out: HostTypmodOut;
   apply: A;
+  classOf?: HostClassOf;
 }
 
 // HostTypeSpec is the registration a host passes to EnvironmentBuilder.registerType
@@ -340,6 +353,10 @@ export class HostTypeEntry {
   readonly typmodOut: HostTypmodOut | null;
   readonly typmodApply: HostTypmodApply | null;
   readonly intTypmodApply: HostIntTypmodApply | null;
+  // classRule is the type's class rule (HostTypmodSpec.classOf, layout-classes.md §13.7 7i): the class
+  // a use with a typmod stores in. null when every use takes the registered class (and on a
+  // placeholder, which carries the class its descriptor records).
+  readonly classRule: HostClassOf | null;
 
   constructor(
     name: string,
@@ -405,6 +422,7 @@ export class HostTypeEntry {
     this.typmodOut = typmod?.out ?? null;
     this.typmodApply = typmod?.apply ?? null;
     this.intTypmodApply = typmod?.intApply ?? null;
+    this.classRule = typmod?.classOf ?? null;
   }
 
   // hasTypmod reports a type that registers a type modifier (host-types.md §2.5).
@@ -420,7 +438,45 @@ export class HostTypeEntry {
       out: this.typmodOut,
       apply: this.typmodApply,
       intApply: this.intTypmodApply,
+      classOf: this.classRule,
     };
+  }
+
+  // useClass is the layout (class code and bytes width) a use of the type declared with typmod tm
+  // stores in (layout-classes.md §13.7 7i): its class rule's for a use with a typmod, the registered
+  // class otherwise. null when the rule names a class of another value form than the registered
+  // class's (item 2) — int16, int32 or int64 for an integer type, bytes(n) with 1 ≤ n ≤ 255 or
+  // varbytes for a bytes type — or no class at all.
+  useClass(tm: number | null): { classCode: number; width: number } | null {
+    if (tm === null || this.classRule === null) {
+      return { classCode: this.classCode, width: this.width };
+    }
+    const c = this.classRule(tm);
+    if (typeof c !== "string") return null;
+    if (this.isInt) {
+      if (c === "int16" || c === "int32" || c === "int64") {
+        return { classCode: HOST_CLASS_CODE.get(c)!, width: 0 };
+      }
+      return null;
+    }
+    if (this.cls !== "bytes" && this.cls !== "varbytes") return null;
+    if (c === "varbytes") return { classCode: VARBYTES_CODE, width: 0 };
+    const m = /^bytes\(([0-9]+)\)$/.exec(c);
+    if (m === null) return null;
+    const n = Number(m[1]);
+    if (n < 1 || n > 255) return null;
+    return { classCode: HOST_CLASS_CODE.get("bytes")!, width: n };
+  }
+
+  // checkClassRule is the 22023 of a class rule naming a class outside the registered class's value
+  // form for typmod tm (layout-classes.md §13.7 7i item 2), raised where the typmod is resolved.
+  checkClassRule(tm: number): void {
+    if (this.useClass(tm) !== null) return;
+    const c = this.classRule!(tm);
+    throw engineError(
+      "invalid_parameter_value",
+      `class rule for type ${this.name} returned class ${typeof c === "string" ? c : "none"}`,
+    );
   }
 
   // preloaded reports one of jed's own types entered through the host-type path (host-types.md
@@ -568,6 +624,7 @@ export type HostEntryTypmod = {
   out: HostTypmodOut;
   apply: HostTypmodApply | null;
   intApply: HostIntTypmodApply | null;
+  classOf?: HostClassOf | null;
 };
 
 const CARRIER: Partial<Record<LayoutClass, ScalarType>> = {
@@ -1728,16 +1785,38 @@ export function registerHostType(reg: HostRegistration, t: HostTypeSpec): void {
       `host type ${t.name}: a bool class takes no type modifier`,
     );
   }
-  const typmod = registrationTypmod(
-    t.name,
-    t.typmod as HostTypmodSpec<HostTypmodApply> | HostTypmodSpec<HostIntTypmodApply> | undefined,
-    isInt,
-  );
+  const tmSpec = t.typmod as
+    | HostTypmodSpec<HostTypmodApply>
+    | HostTypmodSpec<HostIntTypmodApply>
+    | undefined;
+  const classOf = tmSpec?.classOf ?? null;
+  if (classOf !== null && typeof classOf !== "function") {
+    throw engineError(
+      "invalid_parameter_value",
+      `host type ${t.name}: a class rule must be a function`,
+    );
+  }
+  if (classOf !== null && tmSpec!.in === undefined) {
+    // A class rule maps a typmod to a class (layout-classes.md §13.7 7i item 1): a typmod spec of
+    // only classOf registers no type modifier.
+    throw engineError(
+      "invalid_parameter_value",
+      `host type ${t.name}: a class rule needs a type modifier`,
+    );
+  }
+  const typmod = registrationTypmod(t.name, tmSpec, isInt);
   const key = t.key ?? null;
   if (key !== null && typeof key !== "function") {
     throw engineError("invalid_parameter_value", `host type ${t.name}: key must be a function`);
   }
   const notComparable = t.comparable === false;
+  if (classOf !== null && (key !== null || notComparable)) {
+    // A class rule keeps the class's own equality, order and key (layout-classes.md §13.7 7i item 1).
+    throw engineError(
+      "invalid_parameter_value",
+      `host type ${t.name}: a class rule needs the class's own equality, order and key`,
+    );
+  }
   if (key !== null && notComparable) {
     throw engineError(
       "invalid_parameter_value",
@@ -1840,9 +1919,10 @@ function registrationTypmod(
       `host type ${name}: typmod_in, typmod_out and typmod_apply are required together`,
     );
   }
+  const classOf = tm.classOf ?? null;
   return isInt
-    ? { in: tm.in, out: tm.out, apply: null, intApply: tm.apply as HostIntTypmodApply }
-    : { in: tm.in, out: tm.out, apply: tm.apply as HostTypmodApply, intApply: null };
+    ? { in: tm.in, out: tm.out, apply: null, intApply: tm.apply as HostIntTypmodApply, classOf }
+    : { in: tm.in, out: tm.out, apply: tm.apply as HostTypmodApply, intApply: null, classOf };
 }
 
 // validCategory reports a registration's category is one printable ASCII character, 0x20–0x7E
@@ -1904,6 +1984,14 @@ export function registerHostGistOpclass(
     throw engineError(
       "duplicate_object",
       `type ${JSON.stringify(typeName)} already has a GiST operator class`,
+    );
+  }
+  if (e.classRule !== null) {
+    // A type whose class follows its typmod has the scalar `=` opclass of each use's class, if any
+    // (layout-classes.md §13.7 7i item 1).
+    throw engineError(
+      "invalid_parameter_value",
+      `host type ${e.name}: a type with a class rule takes no GiST operator class`,
     );
   }
   if (e.isInt || e.isBool) {

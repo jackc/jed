@@ -3757,6 +3757,145 @@ fn host_bool_golden_read() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The statements that build host_class_rule_table.jed. Must match spec/fileformat/verify.rb's
+/// HOST_CLASS_RULE_TABLE.
+const HOST_CLASS_RULE_GOLDEN_SQL: &[&str] = &[
+    "CREATE TYPE tpair AS (a tag(2), b scaled(4))",
+    "CREATE DOMAIN tdom AS scaled(9)",
+    "CREATE TABLE t (k tag(3), s scaled(4), w scaled(9), v scaled(12), u tag, d tdom, xs tag(2)[], \
+     ys scaled(4)[], p tpair, PRIMARY KEY (k, s))",
+    "INSERT INTO t VALUES ('ab', '#1', '#100000', '#123456789012', 'free', '#-7', '{a,bc}', '{#1,#-9999}', \
+     ROW('x', '#12')), ('ab', '#-2', NULL, NULL, NULL, NULL, NULL, NULL, NULL), \
+     ('zzz', '#9999', '#-999999999', '#-1', '', '#0', '{NULL}', '{}', ROW(NULL, NULL))",
+    "CREATE INDEX t_u ON t (u)",
+    "CREATE INDEX t_w ON t (w)",
+    "CREATE TABLE d (id i32 PRIMARY KEY, t tag(3) DEFAULT 'x', s scaled(4) DEFAULT NULL, n scaled DEFAULT '#5')",
+    "INSERT INTO d (id) VALUES (1), (2)",
+];
+
+/// host_class_rule_table.jed (format v73, spec/design/host-types.md §2.5, §8; layout-classes.md
+/// §13.7 7i), built with the layouts example extension's tag(n) and scaled(p), whose class rules
+/// make each use with a typmod store in its own class: primary-key members of bytes(3) and int16, an
+/// int32 column with a B-tree, the registered int64 and varbytes uses, a domain base, array elements,
+/// composite fields, and defaults. Mirrors impl/go/host_class_rule_golden_test.go.
+fn host_class_rule_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: layouts_env(),
+        page_size: HOST_LAYOUTS_GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    for sql in HOST_CLASS_RULE_GOLDEN_SQL {
+        run(&mut db, sql);
+    }
+    db
+}
+
+/// The Rust core writes host_class_rule_table.jed byte-identically.
+#[test]
+fn host_class_rule_golden_write() {
+    let image = host_class_rule_table_db()
+        .to_image(HOST_LAYOUTS_GOLDEN_PAGE_SIZE, 1)
+        .unwrap();
+    let want = fixture("host_class_rule_table.jed");
+    assert!(
+        image == want,
+        "host_class_rule_table.jed: Rust's image differs from the golden ({} vs {} bytes)",
+        image.len(),
+        want.len()
+    );
+}
+
+/// The golden opens with the extension, reads back its rows through its keys and indexes, and checks
+/// clean at every level; without the extension the file opens but a column of an unregistered type
+/// is XX002.
+#[test]
+fn host_class_rule_golden_read() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("host_class_rule_golden_{}.jed", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, fixture("host_class_rule_table.jed")).unwrap();
+    let db = Database::open_with_options(
+        &path,
+        jed::OpenOptions {
+            environment: layouts_env(),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("open: {}", e.message));
+    let mut s = db.session(SessionOptions::default());
+    for (sql, want) in [
+        (
+            "SELECT k, s, w, v, u, d, xs, ys, p FROM t ORDER BY k, s",
+            "ab |#-2|NULL|NULL|NULL|NULL|NULL|NULL|NULL; ab |#1|#100000|#123456789012|free|#-7|{\"a \",bc}|{#1,#-9999}|(\"x \",#12); zzz|#9999|#-999999999|#-1||#0|{NULL}|{}|(,)",
+        ),
+        ("SELECT s FROM t WHERE k = 'ab ' ORDER BY s", "#-2; #1"),
+        ("SELECT k FROM t WHERE w = '#-999999999'", "zzz"),
+        ("SELECT count(*) FROM t WHERE w = '#100000000000'", "0"),
+        ("SELECT k FROM t WHERE u = 'free'", "ab "),
+        (
+            "SELECT id, t, s, n FROM d ORDER BY id",
+            "1|x  |NULL|#5; 2|x  |NULL|#5",
+        ),
+    ] {
+        let rows = match s
+            .query_outcome(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message))
+        {
+            jed::Outcome::Query { rows, .. } => rows,
+            jed::Outcome::Statement { .. } => panic!("{sql}: expected rows"),
+        };
+        let got = rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|v| match v {
+                        Value::Null => "NULL".to_string(),
+                        v => v.render(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert_eq!(got, want, "{sql}");
+    }
+    for level in [jed::IntegrityLevel::Quick, jed::IntegrityLevel::Full] {
+        let report = db
+            .integrity_check(
+                "main",
+                &jed::IntegrityCheckOptions {
+                    level,
+                    max_findings: 0,
+                    constraints: level == jed::IntegrityLevel::Full,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            report.ok() && report.skipped.is_empty(),
+            "{level:?}: {:#?} skipped {:#?}",
+            report.findings,
+            report.skipped
+        );
+    }
+    drop(s);
+    drop(db);
+
+    // Without the extension the database opens; a column of an unregistered type is XX002.
+    let db = Database::open_with_options(&path, jed::OpenOptions::default())
+        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message));
+    let mut s = db.session(SessionOptions::default());
+    match s.query_outcome("SELECT k FROM t", &[]) {
+        Ok(_) => panic!("SELECT over an unregistered host type succeeded, want XX002"),
+        Err(e) => assert_eq!(e.code(), "XX002", "{}", e.message),
+    }
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// The statements that build bool_bits_table.jed. Must match spec/fileformat/verify.rb's
 /// BOOL_BITS_TABLE.
 const BOOL_BITS_GOLDEN_SQL: &[&str] = &[

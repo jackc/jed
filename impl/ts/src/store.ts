@@ -76,7 +76,7 @@ import { adjustIntervalForTypmod, parseIntervalTypmod, tsShift } from "./interva
 import { adjustTimeForTypmod, parseTime, timeAddMicros, timeOfDay, timeSubMicros } from "./time.ts";
 import { jsonbIn, jsonbOut, validateJson } from "./json.ts";
 import type { BinaryOp, InsertValue, Literal } from "./ast.ts";
-import type { ColField, ColType } from "./catalog.ts";
+import { checkHostUse, type ColField, type ColType } from "./catalog.ts";
 import type { EnumType } from "./enum_type.ts";
 import { BYTEA_HOST, bindHost, type HostTypeEntry, parseHost } from "./host_type.ts";
 import { storeHostTypmod } from "./host_typmod.ts";
@@ -418,7 +418,11 @@ export function coerceForStore(
     if (ty.host !== undefined) {
       const hv = storeHost(v, ty.host, notNull, colName);
       // A declared typmod (host-types.md §2.5): the store's typmod_apply, explicit false.
-      return hostTypmod === null ? hv : storeHostTypmod(hv, ty.host, hostTypmod, iz);
+      if (hostTypmod === null) return hv;
+      const av = storeHostTypmod(hv, ty.host, hostTypmod, iz);
+      // Its result must fit the class the use stores in (layout-classes.md §13.7 7i item 5).
+      if (ty.host.classRule !== null) checkHostUse(ty, av);
+      return av;
     }
     return storeValue(v, ty.scalar, typmod, varcharLen, temporal, notNull, colName, iz);
   }

@@ -7,7 +7,8 @@
 // explicit cast or typed literal naming it (explicit true, the hostTypmod node). Comparison,
 // unification and matching ignore it.
 
-import type { TypeMod } from "./ast.ts";
+import type { BinaryOp, TypeMod } from "./ast.ts";
+import { encodeInt, encodeTerminated } from "./encoding.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS } from "./costs.ts";
 import { arrayElementTypmod } from "./eval_ops.ts";
@@ -16,7 +17,15 @@ import type { RExpr } from "./executor.ts";
 import { type HostTypeEntry, hostIntValueOf, hostValueOf } from "./host_type.ts";
 import type { Typmod } from "./resolve.ts";
 import type { InputZone } from "./timezone.ts";
-import { type DecimalTypmod, type TemporalTypmod, type Type, withHostTypmod } from "./types.ts";
+import {
+  type DecimalTypmod,
+  hostLayoutCarrier,
+  inRange,
+  type ScalarType,
+  type TemporalTypmod,
+  type Type,
+  withHostTypmod,
+} from "./types.ts";
 import type { Value } from "./value.ts";
 
 // hostTypmodIn reads the type modifier tm written after host type e's name (host-types.md §2.5): null
@@ -49,6 +58,9 @@ export function hostTypmodIn(e: HostTypeEntry, tm: TypeMod | null): number | nul
       `typmod_in for type ${e.name} returned a negative typmod`,
     );
   }
+  // The class rule runs where typmod_in does, and its result is checked there (layout-classes.md
+  // §13.7 7i item 2).
+  if (e.classRule !== null) e.checkClassRule(v);
   return v;
 }
 
@@ -176,4 +188,72 @@ export function storeHostTypmod(
   if (tm === null || v.kind !== "host") return v;
   if (iz.meter !== null) iz.meter.charge(COSTS.operatorEval);
   return applyTypmod(e, v, tm, false);
+}
+
+// HostKeyUse is a key column's host use when a class rule makes the class it stores in differ from its
+// type's registered class (layout-classes.md §13.7 7i item 6). A probe value of the type — a
+// constant, a parameter, an outer or sibling row's column — is keyed into the use's class, and one
+// the class cannot hold matches nothing or moves its bound (hostProbe). null for every other key
+// column, whose probes key by the value's own class as before. carrier is the use's class carrier:
+// an integer, "uuid" for bytes(width), or "bytea" for varbytes.
+export type HostKeyUse = { carrier: ScalarType; width: number };
+
+// hostKeyUse is the key use of a bare host column of type t (null unless its use's recorded class
+// differs from its bound type's registered class).
+export function hostKeyUse(t: Type): HostKeyUse | null {
+  if (t.kind !== "host") return null;
+  const e = t.entry;
+  if (e === null || e.unavailable !== "") return null;
+  if (t.layout.classCode === e.classCode && t.layout.width === e.width) return null;
+  return { carrier: hostLayoutCarrier(t.layout), width: t.layout.width };
+}
+
+// HostProbe is hostProbe's result: key is the value's key in the use's class and inc the term's
+// inclusivity there; empty reports a term no value of the class satisfies, drop one every value of the
+// class satisfies (so it bounds nothing).
+export type HostProbe = { key: Uint8Array | null; inc: boolean; empty: boolean; drop: boolean };
+
+// hostProbe keys v, a non-NULL value of the column's type, as the source of a bound term `col op v`
+// (layout-classes.md §13.7 7i item 6). A value the class holds keeps op's own inclusivity. For an
+// integer class, an equality outside the range, a lower bound above it and an upper bound below it are
+// empty; a lower bound below it and an upper bound above it drop. For bytes(n), an equality of another
+// length is empty, and a bound b of another length moves whatever its inclusivity: a lower bound
+// shorter than n to b ‖ 0x00… inclusive, a longer one to b[:n] exclusive; an upper bound shorter than n
+// to b ‖ 0x00… exclusive, a longer one to b[:n] inclusive. Each keeps exactly the rows the value
+// comparison keeps.
+export function hostProbe(h: HostKeyUse, v: Value & { kind: "host" }, op: BinaryOp): HostProbe {
+  const inc = op === "eq" || op === "ge" || op === "le";
+  const lower = op === "gt" || op === "ge";
+  const c = h.carrier;
+  if (c === "i16" || c === "i32" || c === "i64") {
+    const n = v.int ?? 0n;
+    if (inRange(c, n)) return { key: encodeInt(c, n), inc, empty: false, drop: false };
+    const above = n > 0n;
+    if (op === "eq") return { key: null, inc, empty: true, drop: false };
+    if (lower) return { key: null, inc, empty: above, drop: !above };
+    return { key: null, inc, empty: !above, drop: above };
+  }
+  const b = v.body ?? new Uint8Array(0);
+  if (c === "uuid") {
+    const m = b.length;
+    if (m === h.width) return { key: b.slice(), inc, empty: false, drop: false };
+    if (op === "eq") return { key: null, inc, empty: true, drop: false };
+    if (m < h.width) {
+      const key = new Uint8Array(h.width);
+      key.set(b);
+      return { key, inc: lower, empty: false, drop: false };
+    }
+    return { key: b.slice(0, h.width), inc: !lower, empty: false, drop: false };
+  }
+  // varbytes: every value fits, keyed as a varbytes body.
+  return { key: encodeTerminated(b), inc, empty: false, drop: false };
+}
+
+// hostFits reports whether the use's class holds v, a non-NULL value of the column's type: the only
+// probe values an equality-only key (a GIN element, the scalar `=` GiST opclass) can match.
+export function hostFits(h: HostKeyUse, v: Value & { kind: "host" }): boolean {
+  const c = h.carrier;
+  if (c === "i16" || c === "i32" || c === "i64") return v.int === undefined || inRange(c, v.int);
+  if (c === "uuid") return (v.body?.length ?? 0) === h.width;
+  return true;
 }

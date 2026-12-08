@@ -31,7 +31,7 @@ pub(crate) fn sig_resolved(registry: &ExtensionRegistry, t: &SigType) -> Resolve
 pub(crate) fn sig_col_type(registry: &ExtensionRegistry, t: &SigType) -> ColType {
     match t {
         SigType::Scalar(s) => ColType::of_scalar(*s),
-        SigType::Host(_) => ColType::Host(registry.sig_entry(t).expect("a host type")),
+        SigType::Host(_) => ColType::Host(HostUse::of(registry.sig_entry(t).expect("a host type"))),
     }
 }
 
@@ -471,7 +471,7 @@ fn resolve_cast_to_host(
         }
         Expr::Literal(Literal::Null, _) => return Ok((RExpr::ConstNull, target)),
         Expr::Param(n1, _) => {
-            let ct = ColType::Host(h.clone());
+            let ct = ColType::Host(HostUse::of(h.clone()));
             return resolve_param_node(scope, *n1, Some(ct), target, params);
         }
         _ => {}
@@ -492,7 +492,7 @@ fn resolve_cast_to_host(
         return Ok((
             RExpr::CompositeCast {
                 inner: Box::new(rinner),
-                to: Some(ColType::Host(h.clone())),
+                to: Some(ColType::Host(HostUse::of(h.clone()))),
                 trap: TrapClass::May,
             },
             target,
@@ -658,7 +658,7 @@ pub(crate) fn reconcile_host_array_comparison(
             };
             let node = RExpr::ArrayCast {
                 inner: Box::new(ra),
-                to_elem: Some(ColType::Host(h.clone())),
+                to_elem: Some(ColType::Host(HostUse::of(h.clone()))),
                 typmod: None,
                 host: Some(HostElemCast::Call(to_l.func)),
             };
@@ -809,8 +809,12 @@ pub(crate) fn resolve_host_array_cast(
         }
         // bytea ⇄ uuid, jed's intrinsic casts bound to the preloaded type (host-types.md §2.2): the
         // scalar element cast.
-        (ResolvedType::Host(b), ColType::Host(h)) if b.is_bytea() && h.is_uuid() => Ok(node(None)),
-        (ResolvedType::Host(h), ColType::Host(b)) if h.is_uuid() && b.is_bytea() => Ok(node(None)),
+        (ResolvedType::Host(b), ColType::Host(h)) if b.is_bytea() && h.entry.is_uuid() => {
+            Ok(node(None))
+        }
+        (ResolvedType::Host(h), ColType::Host(b)) if h.is_uuid() && b.entry.is_bytea() => {
+            Ok(node(None))
+        }
         _ => Err(type_error(format!(
             "cannot cast {}[] to {}[]",
             from.type_name(),

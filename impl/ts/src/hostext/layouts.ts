@@ -3,7 +3,8 @@
 // hex3, hex8 and hex16 (bytes(n)) — two varbytes types of the other kinds (icase, a custom key;
 // opaque, not comparable, §2.3), label, a varbytes type of the string category with an implicit cast
 // to text (§2.4, §5.2, §5.3), and two types with a type modifier (§2.5) — bounded (varbytes, a length)
-// and step64 (int64, a step), and flag (the bool class) — with a few functions, casts and an operator,
+// and step64 (int64, a step), flag (the bool class), and tag and scaled, whose class follows their
+// typmod (layout-classes.md §13.7 7i) — with a few functions, casts and an operator,
 // so the corpus can exercise every class's bytes, keys and plans, a host type's unification with a
 // built-in one, and typmods — and six functions with lane kernels (extensibility.md §4.2.1 "Lane
 // kernels"), one or more per lane form — and six aggregates (extensibility.md §4.2.3) covering the
@@ -154,6 +155,63 @@ function boundedApply(body: Uint8Array, n: number, explicit: boolean): Uint8Arra
     throw new EngineError("string_data_right_truncation", `value too long for type bounded(${n})`);
   }
   return body.slice(0, cut);
+}
+
+// tagInput keeps printable ASCII text (0x20–0x7E) as written, so a byte is a character.
+function tagInput(text: string): Uint8Array {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x20 || c > 0x7e) throw inputError();
+  }
+  return UTF8_ENCODER.encode(text);
+}
+
+function tagTypmodIn(mods: bigint[]): number {
+  return oneModifier(mods, 1n, 255n, "length for type tag must be between 1 and 255");
+}
+
+// tagApply makes a value exactly n bytes, as char(n) does: a shorter one is padded with spaces; a
+// longer one is cut to n when explicit or when every byte past n is a space, else it raises 22001.
+function tagApply(body: Uint8Array, n: number, explicit: boolean): Uint8Array {
+  if (body.length <= n) {
+    const out = new Uint8Array(n).fill(0x20);
+    out.set(body);
+    return out;
+  }
+  if (!explicit) {
+    for (let i = n; i < body.length; i++) {
+      if (body[i] !== 0x20) {
+        throw new EngineError("string_data_right_truncation", `value too long for type tag(${n})`);
+      }
+    }
+  }
+  return body.slice(0, n);
+}
+
+// tagClass is tag's class rule: bytes(n).
+function tagClass(n: number): string {
+  return `bytes(${n})`;
+}
+
+function scaledTypmodIn(mods: bigint[]): number {
+  return oneModifier(mods, 1n, 18n, "precision for type scaled must be between 1 and 18");
+}
+
+// scaledApply raises 22003 for a value of more than p decimal digits (|v| ≥ 10^p) in every context,
+// and leaves any other value as it is.
+function scaledApply(v: bigint, p: number, _explicit: boolean): bigint {
+  const lim = 10n ** BigInt(p);
+  if (v <= -lim || v >= lim) {
+    throw new EngineError("numeric_value_out_of_range", `value out of range for type scaled(${p})`);
+  }
+  return v;
+}
+
+// scaledClass is scaled's class rule: int16 for p ≤ 4, int32 for p ≤ 9, int64 otherwise.
+function scaledClass(p: number): string {
+  if (p <= 4) return "int16";
+  if (p <= 9) return "int32";
+  return "int64";
 }
 
 // step64Apply rounds v toward zero to a multiple of n (the remainder takes v's sign), which cannot
@@ -458,7 +516,7 @@ function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
 }
 
-// registerLayouts adds the twelve types, their functions, the i64/ord64, i64/step64 and boolean/flag
+// registerLayouts adds the fourteen types, their functions, the i64/ord64, i64/step64 and boolean/flag
 // casts, the implicit label → text cast, `ord64 + i64`, the six lane-kernel functions and the six
 // aggregates to b.
 // Throws an EngineError when a registration is rejected.
@@ -541,6 +599,24 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
     class: "bool",
     input: flagInput,
     output: flagOutput,
+  });
+  // tag and scaled are types whose class follows their typmod (layout-classes.md §13.7 7i): tag is
+  // char(n) as a varbytes type whose use tag(n) stores in bytes(n), scaled an int64 whose use
+  // scaled(p) stores in the narrowest integer class that holds p decimal digits.
+  b.registerType({
+    name: "tag",
+    componentId: LAYOUTS_COMPONENT_ID,
+    input: tagInput,
+    output: textOutput,
+    typmod: { in: tagTypmodIn, out: parenTypmodOut, apply: tagApply, classOf: tagClass },
+  });
+  b.registerType({
+    name: "scaled",
+    componentId: LAYOUTS_COMPONENT_ID,
+    class: "int64",
+    input: ordInput,
+    output: ordOutput,
+    typmod: { in: scaledTypmodIn, out: parenTypmodOut, apply: scaledApply, classOf: scaledClass },
   });
   for (const f of functions()) {
     b.registerFunction({

@@ -189,6 +189,7 @@ import {
   colTypeScalar,
   hostBytesWidth,
   hostColType,
+  hostUseFits,
   resolveColType,
   scalarColType,
   storeColType,
@@ -519,7 +520,15 @@ import {
   sigEqual,
   sigIsHost,
 } from "./host_type.ts";
-import { declArrayElem, hostDeclType, hostRefName } from "./host_typmod.ts";
+import {
+  declArrayElem,
+  hostDeclType,
+  hostFits,
+  type HostKeyUse,
+  hostKeyUse,
+  hostProbe,
+  hostRefName,
+} from "./host_typmod.ts";
 import {
   applySetopConverts,
   builtinOperatorSlots,
@@ -12256,9 +12265,16 @@ export class Engine {
     if (ty.kind !== "host" || def === null || def.expr.kind !== "literal") return undefined;
     const lit = literalToValue(def.expr.literal);
     const entry = typeHostEntry(ty);
-    return withAssignmentHint(() =>
+    const v = withAssignmentHint(() =>
       coerceForStore(lit, hostColType(entry), null, null, null, null, false, name, this.inputZone()),
     );
+    if (v.kind !== "null" && ty.typmod != null && entry.classRule !== null) {
+      // A use whose class follows its typmod (layout-classes.md §13.7 7i) need not hold the unapplied
+      // value its default converts to, so the default persists as expression text: it is still
+      // converted now, and applied, checked and stored per row.
+      return undefined;
+    }
+    return v;
   }
 
   // buildContainerDefault validates a composite column's DEFAULT (composite.md §12) and keeps it as
@@ -15204,6 +15220,12 @@ export class Engine {
       if (c.strategy === "equal") {
         // scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
         if (qv.kind === "null") return none;
+        if (c.hostKey != null) {
+          // A constant the column's use cannot hold equals no row (layout-classes.md §13.7 7i
+          // item 6).
+          const rv = residentValue(qv);
+          if (rv.kind === "host" && !hostFits(c.hostKey, rv)) return none;
+        }
         gq.push({ skey: encodeKeyValue(c.scalarType!, qv, null) });
         allAny = false;
         continue;
@@ -34173,6 +34195,7 @@ export type IntervalSpec = { terms: BoundTerm[]; array?: RExpr };
 // unused.
 export type PkKeySet = {
   pkType: ScalarType;
+  host: HostKeyUse | null;
   coll: Collation | null;
   specs: IntervalSpec[];
   clip: BoundTerm[];
@@ -34189,6 +34212,7 @@ export type TupleMember = {
   name: string;
   column: number;
   colType: ScalarType;
+  host: HostKeyUse | null;
   coll: Collation | null;
   specs: IntervalSpec[] | null;
   clip: BoundTerm[];
@@ -34239,6 +34263,9 @@ export type GistComp = {
   // GX2): gistBoundRows encodes the equality constant to its order-preserving key bytes with it.
   // Undefined for range_ops, whose &&/@> query is a range constant the R-tree compares directly.
   scalarType?: ScalarType;
+  // hostKey is the column's host key use when its class follows its typmod (layout-classes.md
+  // §13.7 7i item 6): an equality constant its class cannot hold matches nothing.
+  hostKey?: HostKeyUse | null;
   // host and hostSym are the opclass and operator symbol of a "host" component (host-types.md §7.2).
   host?: HostGistEntry;
   hostSym?: string;
@@ -34414,6 +34441,7 @@ function ginStructuralSelectivity(gb: GinBound): Selectivity {
 // order is the key element's sort order (indexes.md §11): the probe slot is its §2.16 present slot.
 export type IndexEqCol = {
   colType: ScalarType;
+  host: HostKeyUse | null;
   coll: Collation | null;
   srcs: RExpr[];
   order: KeyOrder;
@@ -34426,6 +34454,7 @@ export type IndexEqCol = {
 // order is the range element's sort order (indexes.md §11): a DESC element swaps the byte endpoints.
 export type IndexRange = {
   colType: ScalarType;
+  host: HostKeyUse | null;
   coll: Collation | null;
   terms: BoundTerm[];
   order: KeyOrder;
@@ -34786,10 +34815,12 @@ export function buildIndexAccessPredicate(
     let ty: ScalarType;
     let coll: Collation | null;
     let matcher: KeyMatch;
+    let hu: HostKeyUse | null = null;
     if (key.kind === "column") {
       const ci = key.column;
       const s = typeKeyScalar(rel.table.columns[ci]!.type);
       if (s === undefined) break; // a range/array/composite column cannot be seeked
+      hu = hostKeyUse(rel.table.columns[ci]!.type);
       // Collation.md §8/§12: a Skewed collated column refuses the bound (its stored keys are wrong
       // for the loaded bundle) — stop the prefix. C/Full admissible.
       const ctx = keyCollationCtx(snap, rel.table.columns[ci]!);
@@ -34825,10 +34856,10 @@ export function buildIndexAccessPredicate(
     };
     walk(filter);
     if (eqs.length > 0) {
-      eqCols.push({ colType: ty, coll, srcs: eqs, order });
+      eqCols.push({ colType: ty, host: hu, coll, srcs: eqs, order });
       continue; // extend the equality prefix
     }
-    if (ranges.length > 0) range = { colType: ty, coll, terms: ranges, order };
+    if (ranges.length > 0) range = { colType: ty, host: hu, coll, terms: ranges, order };
     break; // first non-equality element ends the prefix (with or without a trailing range)
   }
   if (eqCols.length === 0 && range === null) return null; // nothing bound
@@ -35009,7 +35040,10 @@ export function inventoryScanCandidates(
       const ctx = keyCollationCtx(snap, rel.table.columns[pkLocal]!);
       if (ctx !== null) {
         const set = detectIntervalSet(filter, rel.offset + pkLocal, sty, ctx.coll);
-        if (set !== null) pkIntervals = { pkType: sty, coll: ctx.coll, ...set };
+        if (set !== null) {
+          const host = hostKeyUse(rel.table.columns[pkLocal]!.type);
+          pkIntervals = { pkType: sty, host, coll: ctx.coll, ...set };
+        }
       }
     }
   }
@@ -38197,6 +38231,7 @@ function detectTupleIntervalSetConjuncts(
   if (!hasSet) return null;
   return {
     pkType: tuple[0]!.colType,
+    host: null,
     coll: null,
     specs: [],
     clip: [],
@@ -38270,7 +38305,17 @@ function walkTupleMembers(
     const point = hasEq || (specs !== null && pointSpecs(specs));
     if (!point && specs === null && clip.length === 0) break;
     hasSet = hasSet || specs !== null;
-    tuple.push({ name: column.name, column: ci, colType: ty, coll: ctx.coll, specs, clip, point });
+    const host = hostKeyUse(column.type);
+    tuple.push({
+      name: column.name,
+      column: ci,
+      colType: ty,
+      host,
+      coll: ctx.coll,
+      specs,
+      clip,
+      point,
+    });
     if (!point) break;
   }
   return { tuple, hasSet };
@@ -38551,6 +38596,7 @@ function pointValue(keyType: ScalarType, v: Value): Value | null {
 // IN-list's disjuncts would.
 function arrayPointKeys(
   keyType: ScalarType,
+  hu: HostKeyUse | null,
   src: RExpr,
   params: Value[],
   outer: Row[],
@@ -38562,16 +38608,16 @@ function arrayPointKeys(
   // widens to every key.
   if (src.kind === "subquery") {
     const values = src.points?.values ?? null;
-    return values === null ? null : valuePointKeys(keyType, values, coll);
+    return values === null ? null : valuePointKeys(keyType, hu, values, coll);
   }
-  if (src.kind === "inValues") return valuePointKeys(keyType, src.list, coll);
+  if (src.kind === "inValues") return valuePointKeys(keyType, hu, src.list, coll);
   if (src.kind === "initPlan") {
     const values = src.slot.points?.values ?? null;
-    return values === null ? null : valuePointKeys(keyType, values, coll);
+    return values === null ? null : valuePointKeys(keyType, hu, values, coll);
   }
   if (src.kind === "array") {
     for (const elem of src.elements) {
-      const encoded = encodeBoundKey(keyType, elem, params, outer, coll, left);
+      const encoded = probeBoundKey(keyType, hu, "eq", elem, params, outer, coll, left);
       if (encoded.kind === "key") keys.push(encoded.key);
     }
     return keys;
@@ -38593,14 +38639,28 @@ function arrayPointKeys(
       break;
   }
   if (v === null || v.kind !== "array") return keys;
-  return valuePointKeys(keyType, v.elements, coll);
+  return valuePointKeys(keyType, hu, v.elements, coll);
 }
 
 // valuePointKeys encodes element values as key points, in order: a NULL element and one no key can
 // equal contribute none.
-function valuePointKeys(keyType: ScalarType, elems: Value[], coll: Collation | null): Uint8Array[] {
+function valuePointKeys(
+  keyType: ScalarType,
+  hu: HostKeyUse | null,
+  elems: Value[],
+  coll: Collation | null,
+): Uint8Array[] {
   const keys: Uint8Array[] = [];
   for (const elem of elems) {
+    if (hu !== null) {
+      // A host key use (layout-classes.md §13.7 7i item 6): an element its class cannot hold is no
+      // point.
+      const v = residentValue(elem);
+      if (v.kind !== "host") continue;
+      const p = hostProbe(hu, v, "eq");
+      if (!p.empty) keys.push(p.key!);
+      continue;
+    }
     const point = pointValue(keyType, elem);
     if (point === null) continue;
     const encoded = encodeValueKey(keyType, point, coll);
@@ -38786,7 +38846,15 @@ export function inventoryINLCandidates(
         kind: "index",
         index: {
           nameKey: idx.name,
-          eqCols: [{ colType: ty, coll: ctx.coll, srcs: eqs, order: indexKeyOrder(idx, 0) }],
+          eqCols: [
+            {
+              colType: ty,
+              host: hostKeyUse(rel.table.columns[ci]!.type),
+              coll: ctx.coll,
+              srcs: eqs,
+              order: indexKeyOrder(idx, 0),
+            },
+          ],
           range: null,
           suffix,
         },
@@ -38811,7 +38879,10 @@ export function inventoryINLCandidates(
         ctx.coll,
         siblingRange,
       );
-      if (set !== null) pkSet = { pkType: sty, coll: ctx.coll, ...set };
+      if (set !== null) {
+        const host = hostKeyUse(rel.table.columns[pkLocal]!.type);
+        pkSet = { pkType: sty, host, coll: ctx.coll, ...set };
+      }
     }
   }
   if (pkSet !== null && keySetUsesSibling(pkSet.specs, pkSet.clip, pkSet.tuple ?? [])) {
@@ -38879,7 +38950,14 @@ export function inventoryINLCandidates(
                 kind: "gist",
                 gist: {
                   nameKey: idx.name,
-                  comps: [{ strategy: "equal", colGlobal, scalarType: typeScalar(colType) }],
+                  comps: [
+                    {
+                      strategy: "equal",
+                      colGlobal,
+                      scalarType: typeScalar(colType),
+                      hostKey: hostKeyUse(colType),
+                    },
+                  ],
                 },
               },
               whereFilter,
@@ -39461,7 +39539,12 @@ export function buildGistBoundForIndex(
       comps.push({ strategy: m.strategy, colGlobal });
     } else if (isGistScalarType(colType)) {
       if (gistScalarMatch(filter, colGlobal) === null) return null;
-      comps.push({ strategy: "equal", colGlobal, scalarType: typeScalar(colType) });
+      comps.push({
+        strategy: "equal",
+        colGlobal,
+        scalarType: typeScalar(colType),
+        hostKey: hostKeyUse(colType),
+      });
     } else {
       return null;
     }
@@ -40404,6 +40487,16 @@ function jsonbQueryTerms(strategy: GinStrategy, qv: Value): GinQuery {
 function ginQueryTerm(elemType: ColType, v: Value): Uint8Array | null {
   // An enum, composite, or jsonb query element has the column's element type (gin.md §4.6).
   if (elemType.kind !== "scalar") return ginElementTerm(elemType, v);
+  if (
+    v.kind === "host" &&
+    elemType.host !== undefined &&
+    elemType.host.classRule !== null &&
+    !hostUseFits(elemType, v)
+  ) {
+    // A value the element use's class cannot hold equals no element (layout-classes.md §13.7 7i
+    // item 6).
+    return null;
+  }
   const elem = elemType.scalar;
   if (elem === "f32" && v.kind === "f64") {
     const narrowed = Math.fround(v.value);
@@ -40510,7 +40603,12 @@ export function ginElementTerm(elem: ColType, v: Value): Uint8Array {
       if (e === BYTEA_HOST) return encodeTerminated(cut(v.body));
       const k = hostKeyBytes(v);
       if (k !== null) return encodeTerminated(cut(k));
-      if (e === undefined || e.cls === "varbytes") return encodeTerminated(cut(v.body));
+      // A varbytes element: its use's class (layout-classes.md §13.7 7i), whatever its type's.
+      if (e === undefined || (elem.kind === "scalar" && elem.scalar === "bytea")) {
+        return encodeTerminated(cut(v.body));
+      }
+      // A bytes(n) element: its n raw bytes, uncut, the key of the use's class (gin.md §1).
+      return v.body;
     }
     v = hostCarrier(v);
   }
@@ -41631,9 +41729,11 @@ export function collatedTextKey(coll: Collation | null, s: string): Uint8Array {
 export function encodeKeyValue(ty: ScalarType, value: Value, coll: Collation | null): Uint8Array {
   if (value.kind === "int") return encodeInt(ty, value.int);
   if (value.kind === "bool") return encodeBool(value.value);
-  // A host value keys by its class (host-types.md §8): bytes(n) — uuid's, the preloaded type's
-  // (§2.2) — as its n raw bytes.
-  if (value.kind === "host") return encodeHostKey(value);
+  // A host value keys by the class of the slot it keys into (host-types.md §8): bytes(n) — uuid's,
+  // the preloaded type's (§2.2) — as its n raw bytes. ty is that slot's carrier scalar (a column's
+  // use, whose class a class rule may make differ from the value's type's, layout-classes.md §13.7
+  // 7i, and the caller has checked the value fits it).
+  if (value.kind === "host") return encodeHostKeyAs(ty, value);
   if (value.kind === "timestamp" || value.kind === "timestamptz")
     return encodeInt(ty, value.micros);
   if (value.kind === "date") return encodeInt(ty, value.days);
@@ -41650,6 +41750,23 @@ export function encodeKeyValue(ty: ScalarType, value: Value, coll: Collation | n
   // Every key site's type passes a keyability gate and every write type-checks its values, so a
   // value of another kind can only come from a stored row that lies about its column (storage.md §7).
   throw engineError("data_corrupted", "a key value does not match its column type");
+}
+
+// encodeHostKeyAs is a host value's key in a slot whose carrier scalar is ty (layout-classes.md §13.7
+// 7i): an integer as the integer of the slot's width, bytes as the slot's bytes(n) (raw) or varbytes
+// (terminated, a custom key's key) form; any other ty keys the value by its own class
+// (encodeHostKey).
+function encodeHostKeyAs(ty: ScalarType, v: Value & { kind: "host" }): Uint8Array {
+  if (v.bool !== undefined) return encodeBool(v.bool);
+  if (v.body === undefined) {
+    return ty === "i16" || ty === "i32" || ty === "i64" ? encodeInt(ty, v.int) : encodeHostKey(v);
+  }
+  if (ty === "uuid") return v.body.slice();
+  if (ty === "bytea") {
+    const k = hostKeyBytes(v);
+    return encodeTerminated(k ?? v.body);
+  }
+  return encodeHostKey(v);
 }
 
 // encodeTypedKey is the order-preserving key bytes for one keyable value given its column Type — the
@@ -41673,7 +41790,7 @@ export function encodeTypedKey(ty: Type, value: Value, coll: Collation | null): 
     return encodeArrayKey(typeScalar(ty.elem), value, coll);
   }
   if (value.kind === "enum" && ty.kind === "enum") return encodeEnumKey(value.e);
-  if (value.kind === "host" && ty.kind === "host") return encodeHostKey(value);
+  if (value.kind === "host" && ty.kind === "host") return encodeHostKeyAs(typeScalar(ty), value);
   if (ty.kind !== "scalar")
     throw engineError("data_corrupted", "a key value does not match its column type");
   return encodeKeyValue(ty.scalar, value, coll);
@@ -42013,6 +42130,15 @@ export function fkValueAs(target: Type, v: Value): Value | null {
 }
 
 export function* fkValueAsSteps(target: Type, v: Value): Steps<Value | null> {
+  if (target.kind === "host" && (v.kind === "host" || v.kind === "unfetched")) {
+    // A host column whose class follows its typmod holds only the values its use's class holds
+    // (layout-classes.md §13.7 7i item 6): one it cannot hold has no equal there.
+    const hu = hostKeyUse(target);
+    if (hu !== null) {
+      v = yield* residentValueSteps(v);
+      return v.kind !== "host" || hostFits(hu, v) ? v : null;
+    }
+  }
   if (target.kind !== "scalar") return v;
   const t = target.scalar;
   v = yield* residentValueSteps(v);
@@ -42195,9 +42321,12 @@ function columnRangeContains(range: ColumnRange, index: number): boolean {
   return range !== null && range.some((span) => index >= span.start && index < span.end);
 }
 
+// host is the column's host key use when a class rule makes its class differ from its type's
+// (layout-classes.md §13.7 7i item 6), else null; likewise every host field below.
 export type PkEqCol = {
   name: string;
   colType: ScalarType;
+  host: HostKeyUse | null;
   srcs: RExpr[];
   ranges: BoundTerm[];
   coll: Collation | null;
@@ -42205,6 +42334,7 @@ export type PkEqCol = {
 export type PkRange = {
   name: string;
   colType: ScalarType;
+  host: HostKeyUse | null;
   terms: BoundTerm[];
   coll: Collation | null;
 };
@@ -42224,7 +42354,13 @@ export function renderPkBound(bound: PkBound): string {
 
 // BoundKey is the outcome of encoding a const-source into the PK key space: a usable key, a NULL const
 // (the comparison is 3VL-unknown ⇒ empty range), or an out-of-range integer (drop this half-bound).
-export type BoundKey = { kind: "key"; key: Uint8Array } | { kind: "null" } | { kind: "outOfRange" };
+// A key's `inc`, when set, is the bound term's inclusivity in the key space, which a host key use's
+// probe may move (layout-classes.md §13.7 7i item 6, probeBoundKey); unset, it is the term's op's own
+// (inclusive for =, >= and <=).
+export type BoundKey =
+  | { kind: "key"; key: Uint8Array; inc?: boolean }
+  | { kind: "null" }
+  | { kind: "outOfRange" };
 
 // detectPkBound constructs a PK tuple's maximal equality prefix plus optional next-member range.
 export function detectPkBound(
@@ -42265,11 +42401,13 @@ export function detectPkBound(
     const eqs = terms.filter((t) => t.op === "eq").map((t) => t.src);
     const ranges = terms.filter((t) => t.op !== "eq");
     if (eqs.length > 0) {
-      eqCols.push({ name: column.name, colType: ty, srcs: eqs, ranges, coll: ctx.coll });
+      const host = hostKeyUse(column.type);
+      eqCols.push({ name: column.name, colType: ty, host, srcs: eqs, ranges, coll: ctx.coll });
       continue;
     }
     if (ranges.length > 0) {
-      range = { name: column.name, colType: ty, terms: ranges, coll: ctx.coll };
+      const host = hostKeyUse(column.type);
+      range = { name: column.name, colType: ty, host, terms: ranges, coll: ctx.coll };
     }
     break;
   }
@@ -42559,7 +42697,7 @@ function buildPkEqualityPrefix(
   for (const ec of bp.eqCols) {
     let agreed: Uint8Array | null = null;
     for (const src of ec.srcs) {
-      const encoded = encodeBoundKey(ec.colType, src, params, outer, ec.coll, left);
+      const encoded = probeBoundKey(ec.colType, ec.host, "eq", src, params, outer, ec.coll, left);
       if (encoded.kind === "null") return { kind: "empty" };
       if (encoded.kind === "outOfRange") {
         // Float bound encoding remains deferred. Preserve the old sound widening (and its INL
@@ -42582,15 +42720,26 @@ function buildPkEqualityPrefix(
       else if (!bytesEq(agreed, encoded.key)) return { kind: "empty" };
     }
     for (const term of ec.ranges) {
-      const encoded = encodeBoundKey(ec.colType, term.src, params, outer, ec.coll, left);
+      const encoded = probeBoundKey(
+        ec.colType,
+        ec.host,
+        term.op,
+        term.src,
+        params,
+        outer,
+        ec.coll,
+        left,
+      );
       if (encoded.kind === "null") return { kind: "empty" };
       if (encoded.kind === "outOfRange") continue;
       const cmp = compareBytes(agreed!, encoded.key);
+      const lower = term.op === "gt" || term.op === "ge";
+      const inc = encoded.inc ?? (term.op === "ge" || term.op === "le");
       if (
-        (term.op === "gt" && cmp <= 0) ||
-        (term.op === "ge" && cmp < 0) ||
-        (term.op === "lt" && cmp >= 0) ||
-        (term.op === "le" && cmp > 0)
+        (lower && !inc && cmp <= 0) ||
+        (lower && inc && cmp < 0) ||
+        (!lower && !inc && cmp >= 0) ||
+        (!lower && inc && cmp > 0)
       ) {
         return { kind: "empty" };
       }
@@ -42626,29 +42775,25 @@ export function buildKeyBound(
     hiInc: false,
   };
   if (bp.range !== null) {
-    for (const t of bp.range.terms) {
-      const encoded = encodeBoundKey(bp.range.colType, t.src, params, outer, bp.range.coll, left);
+    const r = bp.range;
+    for (const t of r.terms) {
+      const encoded = probeBoundKey(r.colType, r.host, t.op, t.src, params, outer, r.coll, left);
       if (encoded.kind === "null") return null;
       if (encoded.kind === "outOfRange") continue;
       const endpoint = concatBytes([p, encoded.key]);
-      switch (t.op) {
-        case "gt": {
-          const next = prefixSuccessor(endpoint);
-          if (next === null) return null;
-          intersectLo(b, next, true);
-          break;
-        }
-        case "ge":
-          intersectLo(b, endpoint, true);
-          break;
-        case "lt":
-          intersectHi(b, endpoint, false);
-          break;
-        case "le": {
-          const next = prefixSuccessor(endpoint);
-          if (next !== null) intersectHi(b, next, false);
-          break;
-        }
+      const lower = t.op === "gt" || t.op === "ge";
+      const inc = encoded.inc ?? (t.op === "ge" || t.op === "le");
+      if (lower && !inc) {
+        const next = prefixSuccessor(endpoint);
+        if (next === null) return null;
+        intersectLo(b, next, true);
+      } else if (lower) {
+        intersectLo(b, endpoint, true);
+      } else if (!inc) {
+        intersectHi(b, endpoint, false);
+      } else {
+        const next = prefixSuccessor(endpoint);
+        if (next !== null) intersectHi(b, next, false);
       }
     }
   }
@@ -42697,7 +42842,7 @@ export function buildIndexBound(
     // integer can equal no stored value — all provably empty.
     let agreed: Uint8Array | null = null;
     for (const src of ec.srcs) {
-      const bk = encodeBoundKey(ec.colType, src, params, outer, ec.coll, left);
+      const bk = probeBoundKey(ec.colType, ec.host, "eq", src, params, outer, ec.coll, left);
       if (bk.kind !== "key") return null;
       if (agreed === null) agreed = bk.key;
       else if (!bytesEq(agreed, bk.key)) return null;
@@ -42716,23 +42861,21 @@ export function buildIndexBound(
   // tightened by each term's logical interval mapped through the column's order (§2.16; a DESC
   // column swaps the byte endpoints).
   const logical = unboundedBound();
-  for (const t of ib.range.terms) {
+  const r = ib.range;
+  for (const t of r.terms) {
     // A collated range column's probe is the collation's sort key (the stored key form).
-    const bk = encodeBoundKey(ib.range.colType, t.src, params, outer, ib.range.coll, left);
+    const bk = probeBoundKey(r.colType, r.host, t.op, t.src, params, outer, r.coll, left);
     if (bk.kind === "null") return null;
     if (bk.kind === "outOfRange") continue; // drop this half-bound (a wider, still-sound scan)
+    const inc = bk.inc ?? (t.op === "ge" || t.op === "le");
     switch (t.op) {
       case "ge":
-        intersectLo(logical, bk.key, true);
-        break;
       case "gt":
-        intersectLo(logical, bk.key, false);
+        intersectLo(logical, bk.key, inc);
         break;
       case "lt":
-        intersectHi(logical, bk.key, false);
-        break;
       case "le":
-        intersectHi(logical, bk.key, true);
+        intersectHi(logical, bk.key, inc);
         break;
       // "eq" never reaches range terms (folded into the equality prefix); "ne" never a bound term.
     }
@@ -42740,6 +42883,50 @@ export function buildIndexBound(
   if (boundEmpty(logical)) return null;
   const b = prefixedInterval(p, indexLogicalInterval(logical, ib.range.order));
   return boundEmpty(b) ? null : { bound: b, prefixLen: p.length };
+}
+
+// probeBoundKey encodes a bound term `key op src` as encodeBoundKey does (unchanged for every column but
+// one whose host key use is hu). For such a column it keys src's value by hostProbe, which may move
+// the bound (the key's inc), report it empty ("null": no row satisfies the term) or drop it
+// ("outOfRange"), as layout-classes.md §13.7 7i item 6 says.
+export function probeBoundKey(
+  pkType: ScalarType,
+  hu: HostKeyUse | null,
+  op: BinaryOp,
+  src: RExpr,
+  params: Value[],
+  outer: Row[],
+  coll: Collation | null,
+  left: Row,
+): BoundKey {
+  if (hu === null) return encodeBoundKey(pkType, src, params, outer, coll, left);
+  let v: Value;
+  switch (src.kind) {
+    case "constNull":
+      return { kind: "null" };
+    case "constHost":
+      v = src.value;
+      break;
+    case "param":
+      v = params[src.index]!;
+      break;
+    case "outerColumn":
+      v = outer[outer.length - src.level]![src.index]!;
+      break;
+    case "column":
+      if (src.index >= left.length) return { kind: "outOfRange" };
+      v = left[src.index]!;
+      break;
+    default:
+      return { kind: "outOfRange" };
+  }
+  v = residentValue(v);
+  // NULL is 3VL-never-true; any other kind keys nothing here (a sound, wider scan).
+  if (v.kind !== "host") return v.kind === "null" ? { kind: "null" } : { kind: "outOfRange" };
+  const p = hostProbe(hu, v, op);
+  if (p.empty) return { kind: "null" };
+  if (p.drop) return { kind: "outOfRange" };
+  return { kind: "key", key: p.key!, inc: p.inc };
 }
 
 // encodeBoundKey encodes a const-source's value into the PK's storage key (the same codec INSERT uses —
@@ -42859,6 +43046,7 @@ export function encodeValueKey(pkType: ScalarType, v: Value, coll: Collation | n
 // an unencodable range endpoint is dropped as a sound widening because WHERE remains residual.
 function buildLogicalInterval(
   keyType: ScalarType,
+  hu: HostKeyUse | null,
   terms: BoundTerm[],
   params: Value[],
   outer: Row[],
@@ -42867,28 +43055,25 @@ function buildLogicalInterval(
 ): KeyBound | null {
   const b = unboundedBound();
   for (const term of terms) {
-    const encoded = encodeBoundKey(keyType, term.src, params, outer, coll, left);
+    const encoded = probeBoundKey(keyType, hu, term.op, term.src, params, outer, coll, left);
     if (encoded.kind === "null") return null;
     if (encoded.kind === "outOfRange") {
       if (term.op === "eq") return null;
       continue;
     }
+    const inc = encoded.inc ?? (term.op === "ge" || term.op === "le");
     switch (term.op) {
       case "eq":
         intersectLo(b, encoded.key, true);
         intersectHi(b, encoded.key, true);
         break;
       case "gt":
-        intersectLo(b, encoded.key, false);
-        break;
       case "ge":
-        intersectLo(b, encoded.key, true);
+        intersectLo(b, encoded.key, inc);
         break;
       case "lt":
-        intersectHi(b, encoded.key, false);
-        break;
       case "le":
-        intersectHi(b, encoded.key, true);
+        intersectHi(b, encoded.key, inc);
         break;
     }
   }
@@ -42904,6 +43089,7 @@ function intersectBounds(a: KeyBound, b: KeyBound): KeyBound {
 
 export function canonicalIntervalSet(
   keyType: ScalarType,
+  hu: HostKeyUse | null,
   specs: IntervalSpec[],
   clipTerms: BoundTerm[],
   params: Value[],
@@ -42914,7 +43100,7 @@ export function canonicalIntervalSet(
   const clip =
     clipTerms.length === 0
       ? unboundedBound()
-      : buildLogicalInterval(keyType, clipTerms, params, outer, coll, left);
+      : buildLogicalInterval(keyType, hu, clipTerms, params, outer, coll, left);
   if (clip === null) return [];
   const intervals: KeyBound[] = [];
   for (const spec of specs) {
@@ -42922,11 +43108,11 @@ export function canonicalIntervalSet(
       // An array disjunct's points are clipped by its own leaf's comparisons, then the clip.
       let pointClip = clip;
       if (spec.terms.length > 0) {
-        const b = buildLogicalInterval(keyType, spec.terms, params, outer, coll, left);
+        const b = buildLogicalInterval(keyType, hu, spec.terms, params, outer, coll, left);
         if (b === null) continue;
         pointClip = intersectBounds(b, clip);
       }
-      const keys = arrayPointKeys(keyType, spec.array, params, outer, coll, left);
+      const keys = arrayPointKeys(keyType, hu, spec.array, params, outer, coll, left);
       if (keys === null) {
         if (!boundEmpty(pointClip)) intervals.push(pointClip);
         continue;
@@ -42940,7 +43126,7 @@ export function canonicalIntervalSet(
       }
       continue;
     }
-    const raw = buildLogicalInterval(keyType, spec.terms, params, outer, coll, left);
+    const raw = buildLogicalInterval(keyType, hu, spec.terms, params, outer, coll, left);
     if (raw === null) continue;
     const b = intersectBounds(raw, clip);
     if (!boundEmpty(b)) intervals.push(b);
@@ -43000,7 +43186,7 @@ export function pkKeySetIntervals(
   left: Row,
 ): KeyBound[] {
   if (ks.tuple !== undefined) return tupleIntervalSet(ks, params, outer, left);
-  return canonicalIntervalSet(ks.pkType, ks.specs, ks.clip, params, outer, ks.coll, left);
+  return canonicalIntervalSet(ks.pkType, ks.host, ks.specs, ks.clip, params, outer, ks.coll, left);
 }
 
 // memberPoints is a point member's sorted, de-duplicated encoded points (never merged), each inside
@@ -43012,7 +43198,7 @@ function memberPoints(
   outer: Row[],
   left: Row,
 ): Uint8Array[] | null {
-  const clip = buildLogicalInterval(m.colType, m.clip, params, outer, m.coll, left);
+  const clip = buildLogicalInterval(m.colType, m.host, m.clip, params, outer, m.coll, left);
   if (clip === null) return [];
   if (m.specs === null) return clip.lo !== null ? [clip.lo] : [];
   const keys: Uint8Array[] = [];
@@ -43027,16 +43213,16 @@ function memberPoints(
       // The array's points are clipped by their own leaf's comparisons as well as the clip.
       let within = clip;
       if (spec.terms.length > 0) {
-        const b = buildLogicalInterval(m.colType, spec.terms, params, outer, m.coll, left);
+        const b = buildLogicalInterval(m.colType, m.host, spec.terms, params, outer, m.coll, left);
         if (b === null) continue;
         within = intersectBounds(b, clip);
       }
-      const points = arrayPointKeys(m.colType, spec.array, params, outer, m.coll, left);
+      const points = arrayPointKeys(m.colType, m.host, spec.array, params, outer, m.coll, left);
       if (points === null) return null;
       for (const key of points) keep(key, within);
       continue;
     }
-    const b = buildLogicalInterval(m.colType, spec.terms, params, outer, m.coll, left);
+    const b = buildLogicalInterval(m.colType, m.host, spec.terms, params, outer, m.coll, left);
     if (b !== null && b.lo !== null) keep(b.lo, clip);
   }
   keys.sort(compareBytes);
@@ -43056,9 +43242,9 @@ function finalMemberIntervals(
   left: Row,
 ): KeyBound[] {
   if (m.specs !== null) {
-    return canonicalIntervalSet(m.colType, m.specs, m.clip, params, outer, m.coll, left);
+    return canonicalIntervalSet(m.colType, m.host, m.specs, m.clip, params, outer, m.coll, left);
   }
-  const b = buildLogicalInterval(m.colType, m.clip, params, outer, m.coll, left);
+  const b = buildLogicalInterval(m.colType, m.host, m.clip, params, outer, m.coll, left);
   return b === null ? [] : [b];
 }
 

@@ -704,9 +704,16 @@ function compileSpanAtom(
       // is evaluated or an atom built (this compiles per execution).
       const bytesEq =
         t.host === undefined && isClass(t.scalar, "varbytes") && usesClassEquality(t.scalar);
-      // A custom-key host type's equality is its key's, not byte identity (host-types.md §2.3).
-      if (!bytesEq && (t.host === undefined || t.host.cls !== "varbytes" || t.host.customKey))
-        return null;
+      // A custom-key host type's equality is its key's, not byte identity (host-types.md §2.3). A
+      // host column's stored bytes are a varbytes body only when its use stores in varbytes, and its
+      // comparison is metered as varbytes only when its type is of that class (layout-classes.md
+      // §13.7 7i items 3, 4): a class rule may make the two differ, and then there is no atom.
+      const hostVarbytes =
+        t.host !== undefined &&
+        t.scalar === "bytea" &&
+        t.host.cls === "varbytes" &&
+        !t.host.customKey;
+      if (!bytesEq && !hostVarbytes) return null;
       const k = constantOperand(lc !== null ? e.rhs : e.lhs, env);
       if (k === null) return null;
       const base = operatorCost(e.op) + k.charge;
@@ -725,12 +732,10 @@ function compileSpanAtom(
         };
       }
       if (
-        t.host !== undefined &&
-        t.host.cls === "varbytes" &&
-        !t.host.customKey &&
+        hostVarbytes &&
         k.value.kind === "host" &&
         k.value.body !== undefined &&
-        k.value.type === t.host.name
+        k.value.type === t.host!.name
       ) {
         // A varbytes host body (bytea's among them, the preloaded type) is stored as a bytea's and
         // its equality is byte identity

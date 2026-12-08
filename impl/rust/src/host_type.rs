@@ -131,6 +131,45 @@ pub enum HostIntClass {
     Int64,
 }
 
+/// A layout class a class rule names (spec/design/host-types.md §2.1, §2.5; layout-classes.md
+/// §13.7 7i). A rule may name only a class of its type's registered value form: `Int16`, `Int32` or
+/// `Int64` for an integer type, `Bytes(n)` (`1 ≤ n ≤ 255`) or `Varbytes` for a bytes type. `Bool`
+/// names the bool class, which no rule may name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostClass {
+    /// Values from -32768 to 32767, stored in two bytes.
+    Int16,
+    /// Values from -2147483648 to 2147483647, stored in four bytes.
+    Int32,
+    /// Any `i64`, stored in eight bytes.
+    Int64,
+    /// Values of exactly `n` bytes.
+    Bytes(usize),
+    /// Values of bytes of any length.
+    Varbytes,
+    /// Booleans.
+    Bool,
+}
+
+impl std::fmt::Display for HostClass {
+    /// The class as jed's messages name it: `int16`, `bytes(3)`, `varbytes`, ….
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HostClass::Int16 => f.write_str("int16"),
+            HostClass::Int32 => f.write_str("int32"),
+            HostClass::Int64 => f.write_str("int64"),
+            HostClass::Bytes(n) => write!(f, "bytes({n})"),
+            HostClass::Varbytes => f.write_str("varbytes"),
+            HostClass::Bool => f.write_str("bool"),
+        }
+    }
+}
+
+/// A type's class rule (spec/design/host-types.md §2.5; layout-classes.md §13.7 7i): the layout
+/// class a use declared with `typmod` stores in. It must be a pure function of `typmod` and may name
+/// only a class of the registered class's value form.
+pub type HostClassRule = Arc<dyn Fn(i32) -> HostClass + Send + Sync>;
+
 /// A host GiST opclass's leaf key: one stored body → its bound.
 pub type HostGistLeafKey = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
 
@@ -183,6 +222,9 @@ pub struct HostType {
     /// The type modifier ([`HostType::with_typmod`] / [`HostType::with_int_typmod`],
     /// host-types.md §2.5); `None` when the type takes none.
     pub(crate) typmod: Option<HostTypmod>,
+    /// The class rule ([`HostType::with_class_rule`], layout-classes.md §13.7 7i): the class a use
+    /// with a typmod takes; `None` when every use takes the registered class.
+    pub(crate) class_rule: Option<HostClassRule>,
 }
 
 impl HostType {
@@ -213,6 +255,7 @@ impl HostType {
             category: 'U',
             preferred: false,
             typmod: None,
+            class_rule: None,
         }
     }
 
@@ -264,6 +307,7 @@ impl HostType {
             category: 'U',
             preferred: false,
             typmod: None,
+            class_rule: None,
         }
     }
 
@@ -295,6 +339,7 @@ impl HostType {
             category: 'U',
             preferred: false,
             typmod: None,
+            class_rule: None,
         }
     }
 
@@ -372,6 +417,20 @@ impl HostType {
             output: Arc::new(output),
             apply: HostTypmodApplyFn::Int(Arc::new(apply)),
         });
+        self
+    }
+
+    /// Give a type that takes a type modifier a class rule (spec/design/host-types.md §2.5;
+    /// layout-classes.md §13.7 7i): a use declared with a typmod — a column, composite field, array
+    /// element or domain base written `t(3)` — stores, keys and indexes its values in `rule(3)`'s
+    /// class, while its values keep the registered class's form, equality and order everywhere else.
+    /// Registration rejects it on a type with no type modifier, a custom key or not comparable
+    /// (SQLSTATE `22023`), and `register_gist_opclass` on a type that has one.
+    pub fn with_class_rule(
+        mut self,
+        rule: impl Fn(i32) -> HostClass + Send + Sync + 'static,
+    ) -> Self {
+        self.class_rule = Some(Arc::new(rule));
         self
     }
 
@@ -562,6 +621,10 @@ pub struct HostTypeEntry {
     /// A registered type's type modifier (host-types.md §2.5); `None` when it takes none (and on a
     /// placeholder).
     pub(crate) typmod: Option<HostTypmod>,
+    /// A registered type's class rule (host-types.md §2.5; layout-classes.md §13.7 7i): the class a
+    /// use with a typmod stores in. `None` when every use takes the registered class (and on a
+    /// placeholder, which carries the class its descriptor records).
+    pub(crate) class_rule: Option<HostClassRule>,
     /// The process-local id a spilled value carries (assigned on first spill).
     spill_id: OnceLock<u32>,
 }
@@ -601,6 +664,7 @@ impl HostTypeEntry {
             category: b'U',
             preferred: false,
             typmod: None,
+            class_rule: None,
             spill_id: OnceLock::new(),
         }))
     }
@@ -737,6 +801,58 @@ impl HostTypeEntry {
         }
     }
 
+    /// The layout a use of the type declared with typmod `tm` stores in (layout-classes.md §13.7
+    /// 7i): its class rule's class for a use with a typmod, the registered class otherwise, with the
+    /// type's kind and own-GiST flag. `None` when the rule names a class of another value form than
+    /// the registered class's (item 2) — `int16`, `int32` or `int64` for an integer type, `bytes(n)`
+    /// with `1 ≤ n ≤ 255` or `varbytes` for a bytes type.
+    pub(crate) fn use_layout(&self, tm: Option<i32>) -> Option<HostLayout> {
+        let registered = self.recorded_layout();
+        let (Some(tm), Some(rule)) = (tm, &self.class_rule) else {
+            return Some(registered);
+        };
+        let c = rule(tm);
+        let (class, width) = match c {
+            HostClass::Int16 if self.is_int() => (LayoutClass::Int16, 0),
+            HostClass::Int32 if self.is_int() => (LayoutClass::Int32, 0),
+            HostClass::Int64 if self.is_int() => (LayoutClass::Int64, 0),
+            HostClass::Varbytes if self.bytes_family() => (LayoutClass::Varbytes, 0),
+            HostClass::Bytes(n) if self.bytes_family() && (1..=255).contains(&n) => {
+                (LayoutClass::Bytes, n as u8)
+            }
+            _ => return None,
+        };
+        Some(HostLayout {
+            gist: registered.gist,
+            kind: registered.kind,
+            ..HostLayout::of_class(class, width)
+        })
+    }
+
+    /// Whether the registered class is a bytes class (`bytes(n)` or `varbytes`).
+    fn bytes_family(&self) -> bool {
+        matches!(self.class(), LayoutClass::Bytes | LayoutClass::Varbytes)
+    }
+
+    /// The `22023` of a class rule naming a class outside the registered class's value form for
+    /// typmod `tm` (layout-classes.md §13.7 7i item 2), raised where the typmod is resolved.
+    pub(crate) fn check_class_rule(&self, tm: i32) -> Result<()> {
+        let Some(rule) = &self.class_rule else {
+            return Ok(());
+        };
+        if self.use_layout(Some(tm)).is_some() {
+            return Ok(());
+        }
+        Err(EngineError::new(
+            SqlState::InvalidParameterValue,
+            format!(
+                "class rule for type {} returned class {}",
+                self.name,
+                rule(tm)
+            ),
+        ))
+    }
+
     /// The `22003` of an integer outside an integer class's range (host-types.md §2.1).
     pub(crate) fn check_int(&self, n: i64) -> Result<()> {
         let (lo, hi) = match self.class() {
@@ -808,6 +924,7 @@ impl HostTypeEntry {
             category: self.category,
             preferred: self.preferred,
             typmod: self.typmod.clone(),
+            class_rule: self.class_rule.clone(),
             spill_id: OnceLock::new(),
         }
     }
@@ -985,6 +1102,7 @@ pub(crate) fn uuid_entry() -> &'static HostEntry {
             category: ScalarType::Uuid.layout().category,
             preferred: ScalarType::Uuid.layout().preferred,
             typmod: None,
+            class_rule: None,
             spill_id: OnceLock::new(),
         }))
     })
@@ -1043,6 +1161,7 @@ pub(crate) fn bytea_entry() -> &'static HostEntry {
             category: ScalarType::Bytea.layout().category,
             preferred: ScalarType::Bytea.layout().preferred,
             typmod: None,
+            class_rule: None,
             spill_id: OnceLock::new(),
         }))
     })
@@ -1213,6 +1332,7 @@ pub(crate) fn bool_entry() -> &'static HostEntry {
             category: s.layout().category,
             preferred: s.layout().preferred,
             typmod: None,
+            class_rule: None,
             spill_id: OnceLock::new(),
         }))
     })
@@ -1297,6 +1417,7 @@ fn preloaded_float_entry(
         category: s.layout().category,
         preferred: s.layout().preferred,
         typmod: None,
+        class_rule: None,
         spill_id: OnceLock::new(),
     }))
 }
@@ -1361,6 +1482,7 @@ fn preloaded_string_entry(s: ScalarType, type_code: u8) -> HostEntry {
         category: s.layout().category,
         preferred: s.layout().preferred,
         typmod: None,
+        class_rule: None,
         spill_id: OnceLock::new(),
     }))
 }
@@ -1454,6 +1576,7 @@ fn preloaded_scalar_entry(s: ScalarType, type_code: u8) -> HostTypeEntry {
         category: s.layout().category,
         preferred: s.layout().preferred,
         typmod: None,
+        class_rule: None,
         spill_id: OnceLock::new(),
     }
 }
@@ -1499,6 +1622,7 @@ fn preloaded_inline_entry(
         category: s.layout().category,
         preferred: s.layout().preferred,
         typmod: None,
+        class_rule: None,
         spill_id: OnceLock::new(),
     }))
 }
@@ -1640,6 +1764,19 @@ impl HostLayout {
         }
     }
 
+    /// Whether a use of this layout holds `v`, a non-NULL value of a type of its value form
+    /// (layout-classes.md §13.7 7i): an integer in an integer class's range, a body of a `bytes(n)`
+    /// class's width; every value of another class.
+    pub(crate) fn holds(&self, v: &HostValue) -> bool {
+        if let Some(n) = v.as_int() {
+            return !self.is_int() || self.carrier().in_range(n);
+        }
+        match self.bytes_width() {
+            Some(w) => v.bytes().map(<[u8]>::len) == Some(w),
+            None => true,
+        }
+    }
+
     /// Whether the scalar `=` GiST opclass serves a column of this layout: the type registers no
     /// opclass of its own and its class has a constant key width (`int*`, `bool`, `bytes(n)`;
     /// host-types.md §4, gist.md §6).
@@ -1691,6 +1828,98 @@ impl HostLayout {
             name.push_str(" with a GiST operator class");
         }
         name
+    }
+}
+
+/// A use of a host type as a resolved storage type ([`ColType::Host`](crate::catalog::ColType)):
+/// the type's entry, whose registered form every value decoded from the use takes, and the layout
+/// the use stores in, which a class rule may make differ from the entry's (layout-classes.md §13.7
+/// 7i). Every byte rule of the use — the codec body, the leaf slot and regions, the key image, the
+/// GIN terms — reads `layout`, never the entry's; every value it decodes carries `entry`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HostUse {
+    pub(crate) entry: HostEntry,
+    pub(crate) layout: HostLayout,
+}
+
+impl HostUse {
+    /// The use of `e` in its registered class: an expression's type, a cast's target, a use with
+    /// no typmod.
+    pub(crate) fn of(e: HostEntry) -> HostUse {
+        let layout = e.recorded_layout();
+        HostUse { entry: e, layout }
+    }
+
+    /// The use a persisted reference records: its bound entry (or an unavailable placeholder) in
+    /// the class the reference records (its typmod's under a class rule, §13.7 7i item 3).
+    pub(crate) fn of_ref(h: &HostTypeRef) -> HostUse {
+        HostUse {
+            entry: h.entry_or_placeholder(),
+            layout: h.layout,
+        }
+    }
+
+    /// The use's layout class.
+    pub(crate) fn class(&self) -> LayoutClass {
+        self.layout.class()
+    }
+
+    /// Whether the use's class is an integer class (the type's is then one too).
+    pub(crate) fn is_int(&self) -> bool {
+        self.layout.is_int()
+    }
+
+    /// Whether the use's class is `bool`.
+    pub(crate) fn is_bool(&self) -> bool {
+        self.class() == LayoutClass::Bool
+    }
+
+    /// The use's `bytes(n)` `n`; `None` for every other class.
+    pub(crate) fn bytes_width(&self) -> Option<usize> {
+        self.layout.bytes_width()
+    }
+
+    /// The built-in scalar whose byte rules the use takes ([`HostLayout::carrier`]).
+    pub(crate) fn carrier(&self) -> ScalarType {
+        self.layout.carrier()
+    }
+
+    /// Whether the use's class differs from its type's registered class (a class rule's use,
+    /// §13.7 7i): only then can a value of the type fail to fit it.
+    pub(crate) fn follows_typmod(&self) -> bool {
+        self.layout.code != self.entry.layout.code || self.layout.width != self.entry.layout.width
+    }
+
+    /// Whether the use's class holds `v`, a non-NULL value of the type (§13.7 7i item 6).
+    pub(crate) fn fits(&self, v: &HostValue) -> bool {
+        self.layout.holds(v)
+    }
+
+    /// The class error of a value the use's class cannot hold (layout-classes.md §13.7 7i item 5),
+    /// as host-types.md §2.1 raises one for the type's own class: `22003` outside an integer class's
+    /// range, `22000` for a `bytes(n)` body of another width. A use's class is of its type's value
+    /// form, so no other mismatch can arise.
+    pub(crate) fn check(&self, v: &Value) -> Result<()> {
+        let Value::Host(h) = v else {
+            return Ok(());
+        };
+        if self.fits(h) {
+            return Ok(());
+        }
+        if let Some(n) = self.bytes_width() {
+            return Err(EngineError::new(
+                SqlState::DataException,
+                format!(
+                    "a value of host type {} must be {n} bytes, not {}",
+                    self.entry.name,
+                    h.bytes().map_or(0, <[u8]>::len)
+                ),
+            ));
+        }
+        Err(EngineError::new(
+            SqlState::NumericValueOutOfRange,
+            format!("value out of range for type {}", self.entry.name),
+        ))
     }
 }
 
@@ -1971,10 +2200,22 @@ impl HostValue {
     /// `bytea` key — or a custom-key type's key under the `bytea` framing (§2.3). A custom-key type
     /// without its host code (an unavailable type, §9) has no key: its `XX002`.
     pub(crate) fn key(&self) -> Result<Vec<u8>> {
+        self.key_in(&self.ty.layout)
+    }
+
+    /// The value's key in a slot of `layout`, the class of the use it keys into (host-types.md §8;
+    /// layout-classes.md §13.7 7i): an integer as the integer of the slot's width, a body as a
+    /// `bytes(n)` slot's raw bytes or a `varbytes` slot's terminated bytes. The caller has checked the
+    /// value fits the slot's class; a use's class is of the type's value form, and a custom-key type
+    /// has no class rule, so its slot is its own class.
+    pub(crate) fn key_in(&self, layout: &HostLayout) -> Result<Vec<u8>> {
         Ok(match &self.repr {
+            HostRepr::Int(n) if layout.is_int() => {
+                crate::encoding::encode_int(layout.carrier(), *n)
+            }
             HostRepr::Int(n) => crate::encoding::encode_int(self.ty.carrier(), *n),
             HostRepr::Bool(b) => crate::encoding::encode_bool(*b),
-            HostRepr::Body(b) if self.ty.class() == LayoutClass::Bytes => b.clone(),
+            HostRepr::Body(b) if layout.class() == LayoutClass::Bytes => b.clone(),
             HostRepr::Body(b) => match &self.ty.key {
                 Some(k) => crate::encoding::encode_terminated(&k(b)),
                 None if self.ty.custom_key() => return Err(self.ty.unavailable_err()),
@@ -2099,6 +2340,7 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         category: b'U',
         preferred: false,
         typmod: None,
+        class_rule: None,
         spill_id: OnceLock::new(),
     }));
     all.push(e.clone());
@@ -2443,11 +2685,16 @@ impl HostTypeRegistry {
     /// placeholder naming the reason (§9).
     pub(crate) fn bind_type(&self, h: &HostTypeRef) -> HostEntry {
         let (name, component_id, version) = (h.name.as_str(), h.component_id.as_str(), h.version);
+        // The layout a use records is its typmod's under the type's class rule, else the registered
+        // class's (layout-classes.md §13.7 7i item 7); a use recorded with a typmod of a type now
+        // registered without one is unavailable below, whatever its class.
+        let use_layout =
+            |e: &HostTypeEntry| e.use_layout(if e.has_typmod() { h.typmod } else { None });
         match self.host_type(name) {
             Some(e)
                 if e.component_id == component_id
                     && e.version == version
-                    && e.recorded_layout() == h.layout =>
+                    && use_layout(e) == Some(h.layout) =>
             {
                 if h.typmod.is_some() && !e.has_typmod() {
                     // A use recorded with a typmod of a type now registered without one (§9).
@@ -2470,7 +2717,9 @@ impl HostTypeRegistry {
                     format!(
                         "the database was written with layout {}, but layout {} is registered",
                         h.layout.name(),
-                        e.recorded_layout().name()
+                        // The rule names no class of the registered value form for the recorded
+                        // typmod: the registered class.
+                        use_layout(e).unwrap_or_else(|| e.recorded_layout()).name()
                     ),
                 )
             }
@@ -2581,6 +2830,25 @@ impl HostTypeRegistry {
                 _ => {}
             }
         }
+        if t.class_rule.is_some() {
+            // A class rule maps a typmod to a class, over the class's own equality, order and key
+            // (layout-classes.md §13.7 7i item 1).
+            if t.typmod.is_none() {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!("host type {}: a class rule needs a type modifier", t.name),
+                ));
+            }
+            if t.key.is_some() || t.not_comparable {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!(
+                        "host type {}: a class rule needs the class's own equality, order and key",
+                        t.name
+                    ),
+                ));
+            }
+        }
         let kind = match (t.key.is_some(), t.not_comparable) {
             (true, true) => {
                 return Err(EngineError::new(
@@ -2634,6 +2902,7 @@ impl HostTypeRegistry {
             category: t.category as u8,
             preferred: t.preferred,
             typmod: t.typmod,
+            class_rule: t.class_rule,
             spill_id: OnceLock::new(),
         })));
         Ok(())
@@ -2680,6 +2949,16 @@ impl HostTypeRegistry {
             return Err(EngineError::new(
                 SqlState::DuplicateObject,
                 format!("type \"{type_name}\" already has a GiST operator class"),
+            ));
+        }
+        if e.class_rule.is_some() {
+            // A type whose class follows its typmod has the scalar `=` opclass of each use's class,
+            // if any (layout-classes.md §13.7 7i item 1).
+            return Err(EngineError::new(
+                SqlState::InvalidParameterValue,
+                format!(
+                    "host type {type_name}: a type with a class rule takes no GiST operator class"
+                ),
             ));
         }
         if e.is_int() || e.is_bool() {

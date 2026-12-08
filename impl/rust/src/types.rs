@@ -585,6 +585,23 @@ impl Type {
         }
     }
 
+    /// Whether `self` and `other`, equal types, also record the same host uses: each host leaf's
+    /// typmod and the class it stores in (host-types.md §2.5, §8; layout-classes.md §13.7 7i), which
+    /// type equality ignores. A persisted catalog entry that differs only there must still be
+    /// rewritten.
+    pub(crate) fn same_host_uses(&self, other: &Type) -> bool {
+        match (self, other) {
+            (Type::Host(a), Type::Host(b)) => a.typmod == b.typmod && a.layout == b.layout,
+            (Type::Array(a), Type::Array(b)) | (Type::Range(a), Type::Range(b)) => {
+                a.same_host_uses(b)
+            }
+            (Type::Record(a), Type::Record(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.1.same_host_uses(&y.1))
+            }
+            _ => true,
+        }
+    }
+
     /// The scalar key form a bound detector seeks the type by (indexes.md §5.1): the type's own
     /// scalar, or a host type's class key scalar (host-types.md §8).
     /// `None` for a type no bound seeks (composite, array, range, record, enum). A host key never
