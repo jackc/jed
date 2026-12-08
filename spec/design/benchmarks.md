@@ -2687,6 +2687,15 @@ the set-operation lanes and `point_lookup_pk`, three alternating runs each pinne
 `0c3405085` over the v75 datasets: `text_union`, `text_distinct`, `setop_pushdown_pk`,
 `setop_pushdown_pk_residual` and `point_lookup_pk` are within −0.8% … +2.1% in every core.
 
+One `StmtRng` per statement (`833b28a7e`) was measured the same way against `4eb3fb055`:
+`point_lookup_pk`, `uuid_pk_lookup`, `bool_point_lookup`, `setop_pushdown_pk`,
+`setop_pushdown_pk_residual`, `text_union`, `lateral_top_n_per_group` and
+`alter_rewrite_large_rollback` are within −3.0% … +2.4% in every core, except TS
+`alter_rewrite_large_rollback` at +6% (7.0 → 7.4 ms over eight alternating runs). Its CPU profile
+shows no StmtRng work: the time is lz4 compression, the disposition planner and the blocking lane
+in both builds. The likely cause is V8's handling of the very large `executeAlterTableSteps`
+generator, which the change grew by a few lines; it is left for later.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
