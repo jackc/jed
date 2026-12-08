@@ -53,6 +53,48 @@ fn sort_host_deps(deps: &mut [HostFuncDep]) {
     deps.sort_by_cached_key(dep_sort_key);
 }
 
+/// Invoke `visit` on every call of a host function reachable in a resolved expression, in
+/// evaluation-tree order — the shared traversal the index and CHECK dependency rules, the stored
+/// generated column's host-call narrowing and the streaming-scan gate drive
+/// (spec/design/extensibility.md §8.1). A call is a host-function node ([`RExpr::HostFunc`]: a call,
+/// a host operator or a registered scalar cast), with its function, or an element-wise array cast
+/// through a registered cast's function ([`RExpr::ArrayCast`] with [`HostElemCast::Call`]), with that
+/// function: the cast calls it on every element, so every rule that reads calls reads it
+/// (host-types.md §5.2).
+fn walk_host_calls(node: &RExpr, visit: &mut dyn FnMut(&RExpr, usize) -> Result<()>) -> Result<()> {
+    match node {
+        RExpr::HostFunc { id, .. } => visit(node, *id)?,
+        RExpr::ArrayCast {
+            host: Some(HostElemCast::Call(func)),
+            ..
+        } => visit(node, *func)?,
+        _ => {}
+    }
+    for child in estimator_expression_children(node) {
+        walk_host_calls(child, visit)?;
+    }
+    Ok(())
+}
+
+/// Whether a resolved expression calls a host function anywhere, by [`walk_host_calls`].
+pub(crate) fn rexpr_calls_host(node: &RExpr) -> bool {
+    let mut found = false;
+    let _ = walk_host_calls(node, &mut |_, _| {
+        found = true;
+        Ok(())
+    });
+    found
+}
+
+/// Names a host call [`walk_host_calls`] visited, for a message: the call's text (a function's name,
+/// an operator's symbol), or the cast function's name for an element-wise cast.
+fn host_call_text<'a>(node: &'a RExpr, hf: &'a crate::extension::HostFunction) -> &'a str {
+    match node {
+        RExpr::HostFunc { name, .. } => name,
+        _ => &hf.name,
+    }
+}
+
 /// The shared walk behind [`collect_index_host_deps`] / [`collect_check_host_deps`]: it admits each
 /// host call (`require_immutable` only for an index) and appends one dependency per distinct
 /// `(name, arg types)` signature to `out`.
@@ -63,8 +105,9 @@ fn collect_host_deps(
     site: &str,
     out: &mut Vec<HostFuncDep>,
 ) -> Result<()> {
-    if let RExpr::HostFunc { id, name, .. } = node {
-        let hf = reg.function(*id);
+    walk_host_calls(node, &mut |n, id| {
+        let hf = reg.function(id);
+        let name = host_call_text(n, hf);
         if require_immutable && hf.volatility != crate::extension::Volatility::Immutable {
             return Err(EngineError::new(
                 SqlState::InvalidObjectDefinition,
@@ -89,11 +132,8 @@ fn collect_host_deps(
                 semantic_version: hf.semantic_version,
             });
         }
-    }
-    for child in estimator_expression_children(node) {
-        collect_host_deps(child, reg, require_immutable, site, out)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Verify a resolved index key / predicate expression's host-function references still match the
@@ -110,10 +150,13 @@ fn verify_index_host_deps(
     reg: &crate::extension::ExtensionRegistry,
     deps: &[HostFuncDep],
 ) -> Result<()> {
-    if let RExpr::HostFunc { id, name, .. } = node
-        && !host_dep_matches(reg.function(*id), deps)
-    {
-        return Err(EngineError::new(
+    walk_host_calls(node, &mut |n, id| {
+        let hf = reg.function(id);
+        if host_dep_matches(hf, deps) {
+            return Ok(());
+        }
+        let name = host_call_text(n, hf);
+        Err(EngineError::new(
             // XX002 — the graded "a versioned dependency no longer matches" reopen verdict, shared
             // with the collation version-skew case (extensibility.md §11/§15).
             SqlState::CollationVersionMismatch,
@@ -121,12 +164,8 @@ fn verify_index_host_deps(
                 "index depends on host function {name} whose registered component/version no \
                      longer matches the file; the index is unusable until it is rebuilt"
             ),
-        ));
-    }
-    for child in estimator_expression_children(node) {
-        verify_index_host_deps(child, reg, deps)?;
-    }
-    Ok(())
+        ))
+    })
 }
 
 /// Whether `node` reads a column of `table` whose collation `unavailable` reports (the integrity
@@ -173,21 +212,20 @@ fn verify_check_host_deps(
     reg: &crate::extension::ExtensionRegistry,
     deps: &[HostFuncDep],
 ) -> Result<()> {
-    if let RExpr::HostFunc { id, name, .. } = node
-        && !host_dep_matches(reg.function(*id), deps)
-    {
-        return Err(EngineError::new(
+    walk_host_calls(node, &mut |n, id| {
+        let hf = reg.function(id);
+        if host_dep_matches(hf, deps) {
+            return Ok(());
+        }
+        let name = host_call_text(n, hf);
+        Err(EngineError::new(
             SqlState::CollationVersionMismatch,
             format!(
                 "check constraint {check_name} depends on host function {name} whose registered \
                      component/version no longer matches the file; the constraint must be re-added"
             ),
-        ));
-    }
-    for child in estimator_expression_children(node) {
-        verify_check_host_deps(check_name, child, reg, deps)?;
-    }
-    Ok(())
+        ))
+    })
 }
 
 /// Whether a resolved host function's current registration matches one of `deps` by signature,

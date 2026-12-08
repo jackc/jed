@@ -104,6 +104,47 @@ pub(crate) fn note_type(idx0: usize, ty: Option<ColType>) {
     })
 }
 
+/// A probe frame's observations at a point in resolution ([`frame_mark`]): what a speculative
+/// resolution that is then discarded may have changed in the innermost frame.
+#[derive(Clone)]
+pub(crate) struct FrameMark {
+    sensitive: bool,
+    null_read: bool,
+    types: Vec<Option<ColType>>,
+}
+
+/// The innermost frame's observations, when it is a probe frame (a custom frame observes nothing).
+pub(crate) fn frame_mark() -> Option<FrameMark> {
+    FRAMES.with(|frames| match frames.borrow().last() {
+        Some(Frame::Probe {
+            sensitive,
+            null_read,
+            types,
+        }) => Some(FrameMark {
+            sensitive: *sensitive,
+            null_read: *null_read,
+            types: types.clone(),
+        }),
+        _ => None,
+    })
+}
+
+/// Restore the innermost probe frame's observations to `m` ([`frame_mark`]).
+pub(crate) fn frame_rewind(m: &FrameMark) {
+    FRAMES.with(|frames| {
+        if let Some(Frame::Probe {
+            sensitive,
+            null_read,
+            types,
+        }) = frames.borrow_mut().last_mut()
+        {
+            *sensitive = m.sensitive;
+            *null_read = m.null_read;
+            types.clone_from(&m.types);
+        }
+    })
+}
+
 /// The constant a literal of a bound value's type resolves to — `None` for a value with no literal
 /// form (a composite), which then keeps the generic estimate.
 pub(crate) fn value_const(v: &Value) -> Option<RExpr> {

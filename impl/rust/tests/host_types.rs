@@ -2527,9 +2527,10 @@ fn decimal_interval_are_preloaded_types() {
 /// compared with or stored into one answers as before (7j item 6), a jsonpath table column stays
 /// 0A000 however it is declared while a jsonpath array element or composite field is admitted and
 /// holds only NULL (7j item 2), and a reopen keeps json, jsonb, json[] and jsonb[]. A host function
-/// over json or jsonb receives the inline value of a literal argument; Rust's answers today for a
-/// json- or jsonb-typed expression argument and for any jsonpath argument (42883) are pinned as
-/// they are. The entries themselves are src/host_type.rs `json_types_are_preloaded_entries`.
+/// over json or jsonb receives the inline value of a literal argument, and one over any of the three
+/// takes an expression of its type, a jsonpath literal read by jsonpath's input into its canonical
+/// text (host-types.md §2.2). The entries themselves are src/host_type.rs
+/// `json_types_are_preloaded_entries`.
 /// Mirrors impl/go TestJSONTypesArePreloadedTypes.
 #[test]
 fn json_types_are_preloaded_types() {
@@ -2664,18 +2665,25 @@ fn json_types_are_preloaded_types() {
     let v = one("SELECT to_doc('[1]')");
     assert_eq!(v, Value::Json("[1]".into()));
     assert_eq!(v.host_type_name(), None);
-    // Rust's answers today, pinned (cf. layout-classes step 6a in TODO.md): a json- or jsonb-typed
-    // expression argument and a jsonpath argument reach no host function.
-    for sql in [
-        "SELECT json_kind(a) FROM t",
-        r#"SELECT json_kind('{"x" : 1}'::json)"#,
-        "SELECT jsonb_kind(b) FROM t",
-        "SELECT jsonpath_kind('$.a')",
-        "SELECT jsonpath_kind('$.a'::jsonpath)",
+    // A json- or jsonb-typed expression argument reaches the host function, and a host function
+    // over jsonpath takes a path, a bare string literal read by jsonpath's input into its canonical
+    // text (host-types.md §2.2).
+    for (sql, want) in [
+        ("SELECT json_kind(a) FROM t", r#"{"k": 1, "k": 2}"#),
+        (r#"SELECT json_kind('{"x" : 1}'::json)"#, r#"{"x" : 1}"#),
+        ("SELECT jsonb_kind(b) FROM t", r#"{"a": 2, "z": 1}"#),
+        ("SELECT jsonpath_kind('$.a')", r#"$."a""#),
+        ("SELECT jsonpath_kind('$ . a'::jsonpath)", r#"$."a""#),
     ] {
-        assert_eq!(exec_state(&db, sql, &[]), "42883", "{sql}");
+        assert_eq!(one(sql), Value::Text(want.into()), "{sql}");
     }
-    assert!(saw.lock().unwrap().len() == 2, "no further call");
+    {
+        let seen = saw.lock().unwrap();
+        assert!(
+            seen.len() == 7 && matches!(&seen[6], Value::JsonPath(s) if s == r#"$."a""#),
+            "the jsonpath argument is the inline canonical path: {seen:?}"
+        );
+    }
     for sql in [
         "SELECT a FROM t",
         "SELECT b FROM t",

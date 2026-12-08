@@ -3,10 +3,11 @@
 # EXPLICIT (via bool_to_decimal: true is 1, false 0) and i16 → boolean ASSIGNMENT (via i16_to_bool:
 # nonzero is true), two pairs with no cast in jed or PostgreSQL. Such a cast behaves as every
 # registered cast does: CAST and ::, a store in its context, element-wise over arrays, the typmod step
-# on a modified target, and a dependency of a persisted index expression. It reconciles no comparison
-# and unifies nothing, and every pair still without a cast stays 42804. The registration errors are
-# per-core host-API tests. jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
-# requires: host.builtin_casts, host.types, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.insert_on_conflict, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, query.explain, expr.case, cast.explicit, cast.string_literal, types.i16, types.i32, types.boolean, types.decimal, types.array, resource.cost_metering
+# on a modified target, and a dependency of a persisted index expression or CHECK (element-wise too).
+# It reconciles no comparison and unifies nothing, and every pair still without a cast stays 42804.
+# The registration errors, and the dependency across a reopen, are per-core host-API tests. jed-only
+# (the extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.builtin_casts, host.types, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, ddl.check, expr.array_subscript, dml.insert, dml.insert_multi_row, dml.insert_select, dml.insert_on_conflict, dml.update, query.select, query.select_no_from, query.where_eq, query.order_by, query.explain, expr.case, cast.explicit, cast.string_literal, types.i16, types.i32, types.boolean, types.decimal, types.array, resource.cost_metering
 # load-extension: layouts
 
 statement ok
@@ -191,6 +192,31 @@ SELECT id FROM t WHERE b::decimal = 1 ORDER BY id
 ----
 1
 40
+
+# ---- an element-wise array cast: a call of the cast's function ---------------------------------------
+
+# Cast element by element, the array cast calls bool_to_decimal on each element, so in an index
+# expression or a CHECK the function is a persisted dependency, as a call is (host-types.md §5.2).
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, ba boolean[], CHECK ((ba::decimal[])[1] = 1))
+
+statement ok
+CREATE INDEX u_bd ON u ((ba::decimal[]))
+
+statement ok
+INSERT INTO u VALUES (1, '{t,f}'), (2, '{t,NULL}'), (3, NULL), (4, '{t,f}'), (5, '{NULL}')
+
+statement error 23514
+INSERT INTO u VALUES (6, '{f,t}')
+
+statement error 23514
+UPDATE u SET ba = '{f}' WHERE id = 1
+
+query I nosort
+SELECT id FROM u WHERE ba::decimal[] = '{1,0}' ORDER BY id
+----
+1
+4
 
 # ---- cost ------------------------------------------------------------------------------------------
 

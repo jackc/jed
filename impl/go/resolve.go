@@ -1040,6 +1040,78 @@ func (p *paramTypes) noteCol(idx0 int, ty *colType) error {
 	return nil
 }
 
+// probeMark is the resolution state before a probe: a speculative resolution of an operand, made
+// only to learn its type, whose result is discarded when the path it probes for does not apply
+// (resolveBuiltinRegisteredCast, resolveCastFromHost, resolveBinary, hostSlotArgs). The path taken
+// resolves the operand again, perhaps in another context, so nothing the probe changed may survive
+// it — the aggregates it collected, and everything it noted in the parameter state: an inferred
+// parameter type, the plan flags, a time zone dependency, the type it recorded in an enclosing
+// CAST's operand slot (the CAST's error location), and the plan frame's observations. rewindProbe
+// restores all of them, so the statement resolves exactly as it would without the probe.
+type probeMark struct {
+	ag     aggMark
+	params paramMark
+}
+
+// paramMark is a copy of the paramTypes state resolution changes. resolveDepth is balanced across
+// any resolve, and indexContext and frame are the statement's.
+type paramMark struct {
+	types        []*colType
+	castOperands []castOperandSlot
+	uncacheable  bool
+	nonimmutable bool
+	attempt      bool
+	lastAttempt  bool
+	timezoneDeps timeZoneDeps
+	frameTypes   []*colType
+	sensitive    bool
+	nullRead     bool
+}
+
+// markProbe records the state a probe starts from. The slices are copied: noting a type or a zone
+// writes into them in place.
+func markProbe(ag *aggCtx, params *paramTypes) probeMark {
+	m := probeMark{ag: ag.mark()}
+	if params == nil {
+		return m
+	}
+	m.params = paramMark{
+		types:        slices.Clone(params.types),
+		castOperands: slices.Clone(params.castOperands),
+		uncacheable:  params.uncacheable,
+		nonimmutable: params.nonimmutable,
+		attempt:      params.attemptUnsafe,
+		lastAttempt:  params.lastSubqueryAttemptSafe,
+		timezoneDeps: timeZoneDeps{Dynamic: params.timezoneDeps.Dynamic, Zones: slices.Clone(params.timezoneDeps.Zones)},
+	}
+	if f := params.frame; f != nil {
+		m.params.frameTypes = slices.Clone(f.types)
+		m.params.sensitive, m.params.nullRead = f.sensitive, f.nullRead
+	}
+	return m
+}
+
+// rewindProbe undoes every change a probe made since m (probeMark).
+func rewindProbe(ag *aggCtx, params *paramTypes, m probeMark) {
+	ag.rewind(m.ag)
+	if params == nil {
+		return
+	}
+	// Copied again, so a mark rewound twice (resolveBinary's) restores the same state each time.
+	p := m.params
+	params.types = slices.Clone(p.types)
+	params.castOperands = slices.Clone(p.castOperands)
+	params.uncacheable = p.uncacheable
+	params.nonimmutable = p.nonimmutable
+	params.attemptUnsafe = p.attempt
+	params.lastSubqueryAttemptSafe = p.lastAttempt
+	params.timezoneDeps = timeZoneDeps{Dynamic: p.timezoneDeps.Dynamic, Zones: slices.Clone(p.timezoneDeps.Zones)}
+	if f := params.frame; f != nil {
+		f.types = slices.Clone(p.frameTypes)
+		f.sensitive, f.nullRead = p.sensitive, p.nullRead
+	}
+}
+
 // noteInputZone records a resolve-time literal fold that read an offset-less timestamptz in the
 // session zone (timezones.md §9.3): the folded instant depends on the zone, so the plan must not be
 // shared through a cache (a cached plan serves every session) and must not persist (an index
@@ -1318,6 +1390,8 @@ func resolvedTypeOf(ty scalarType) resolvedType {
 		return resolvedType{kind: rtJson}
 	case ty.IsJsonb():
 		return resolvedType{kind: rtJsonb}
+	case ty.IsJsonPath():
+		return resolvedType{kind: rtJsonPath}
 	default:
 		return resolvedType{kind: rtInt, intTy: ty}
 	}
@@ -2087,6 +2161,10 @@ func castVerdict(s *scope, e exprNode, slot castOperandSlot, castTy resolvedType
 		inTy = resolvedType{kind: rtDecimal}
 	case slot.seen:
 		inTy = slot.ty
+	case in.Kind == exprRow:
+		// A ROW(…) cast to a composite type casts field by field and never resolves the ROW as one
+		// value (resolveRowToComposite): an anonymous record into a named type always converts.
+		return castConverts
 	default:
 		return castUnresolved
 	}
@@ -3358,7 +3436,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				// (host-types.md §5).
 				// A bytea element keeps the scalar element casts (layout-classes.md §13.7).
 				if (ity.elem.kind == rtHost && !ity.elem.isBytea()) || (elemCol.Host != nil && elemCol.Host != byteaHostType) {
-					node, err := resolveHostArrayCast(s, *ity.elem, elemCol, elemRT, arrayCast(rinner))
+					node, err := resolveHostArrayCast(s, *ity.elem, elemCol, elemRT, arrayCast(rinner), params)
 					if err != nil {
 						return nil, resolvedType{}, err
 					}
@@ -3393,7 +3471,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 						if !ce.preloaded() {
 							node := arrayCast(rinner)
 							// As resolveHostArrayCast's element call.
-							node.hostElemMode, node.hostElemFn = hostElemCall, ce.host.fn
+							setHostElemCall(node, ce.host.fn, params)
 							return node, resultRT, nil
 						}
 					}

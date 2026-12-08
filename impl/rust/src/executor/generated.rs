@@ -207,14 +207,6 @@ fn is_set_returning_name(name: &str) -> bool {
     )
 }
 
-/// Whether a resolved expression calls a host function anywhere.
-fn rexpr_calls_host(node: &RExpr) -> bool {
-    matches!(node, RExpr::HostFunc { .. })
-        || estimator_expression_children(node)
-            .into_iter()
-            .any(rexpr_calls_host)
-}
-
 impl Engine {
     /// Admit column `ci`'s generation expression against `table` (generated-columns.md §2), in
     /// PostgreSQL's order: the structural pre-walk; name and type resolution (`42703`, operator

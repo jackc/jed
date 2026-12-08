@@ -796,6 +796,8 @@ var supportedCapabilities = []string{
 	"host.aggregates",
 	// Host casts between two built-in types (layout-classes.md §13.9).
 	"host.builtin_casts",
+	// A host function's json, jsonb or jsonpath parameter (host-types.md §2.2).
+	"host.json_args",
 	"func.local_clock",
 	"grammar.datetime_typmod_zone_literal",
 	// interval ± interval → interval and unary minus (interval.md §5).

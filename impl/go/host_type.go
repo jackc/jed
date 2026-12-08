@@ -1101,11 +1101,21 @@ func sameSig(a, b []hostSigType) bool {
 	return true
 }
 
-// sigOfResolved maps a resolved type to a host signature type; ok=false for a container, NULL or
-// any type no host signature can name.
+// sigOfResolved maps a resolved type to a host signature type, the type a registry entry (a host
+// function's parameter or result, a cast's source or target) names: every preloaded type, the json
+// types included (host-types.md §2.2), and every host type. ok=false for a container, NULL or any
+// type no host signature can name (an enum, a composite). The json types are mapped here, not by
+// resolvedToScalar, whose callers read a scalar for rules the json types take no part in.
 func sigOfResolved(t resolvedType) (hostSigType, bool) {
-	if t.kind == rtHost {
+	switch t.kind {
+	case rtHost:
 		return hostSig(t.host), true
+	case rtJson:
+		return scalarSig(scalarJson), true
+	case rtJsonb:
+		return scalarSig(scalarJsonb), true
+	case rtJsonPath:
+		return scalarSig(scalarJsonPath), true
 	}
 	st, ok := resolvedToScalar(t)
 	if !ok {

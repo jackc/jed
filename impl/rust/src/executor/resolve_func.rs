@@ -2508,6 +2508,58 @@ pub(crate) struct ParamTypes {
     pub(crate) cast_operands: Vec<(usize, Option<ResolvedType>)>,
 }
 
+/// The resolution state before a probe: a speculative resolution of an operand, made only to learn
+/// its type, whose result is discarded when the path it probes for does not apply
+/// ([`resolve_builtin_registered_cast`], [`resolve_cast_from_host`], the binary-operand probe and
+/// its attempts, the host slot arguments' probe). The path taken resolves the operand again, perhaps
+/// in another context, so nothing the probe changed may survive it — the aggregates it collected, and
+/// everything it noted in the parameter state: an inferred parameter type, the plan flags, a time
+/// zone dependency, the type it recorded in an enclosing CAST's operand slot (the CAST's error
+/// location), and the plan frame's observations. [`rewind_probe`] restores all of them, so the
+/// statement resolves exactly as it would without the probe. `index_context` is the statement's.
+pub(crate) struct ProbeMark {
+    agg: AggMark,
+    types: Vec<Option<ColType>>,
+    cast_operands: Vec<(usize, Option<ResolvedType>)>,
+    uncacheable: bool,
+    nonimmutable: bool,
+    attempt_unsafe: bool,
+    last_subquery_attempt_safe: bool,
+    timezone_deps: TimeZoneDeps,
+    frame: Option<plan_params::FrameMark>,
+}
+
+/// The state a probe starts from ([`ProbeMark`]).
+pub(crate) fn mark_probe(agg: &AggCtx, params: &ParamTypes) -> ProbeMark {
+    ProbeMark {
+        agg: agg.mark(),
+        types: params.types.clone(),
+        cast_operands: params.cast_operands.clone(),
+        uncacheable: params.uncacheable,
+        nonimmutable: params.nonimmutable,
+        attempt_unsafe: params.attempt_unsafe,
+        last_subquery_attempt_safe: params.last_subquery_attempt_safe,
+        timezone_deps: params.timezone_deps.clone(),
+        frame: plan_params::frame_mark(),
+    }
+}
+
+/// Undo every change a probe made since `m` ([`ProbeMark`]). A mark may be rewound more than once
+/// (the binary operator's attempts), restoring the same state each time.
+pub(crate) fn rewind_probe(agg: &mut AggCtx, params: &mut ParamTypes, m: &ProbeMark) {
+    agg.rewind(m.agg);
+    params.types.clone_from(&m.types);
+    params.cast_operands.clone_from(&m.cast_operands);
+    params.uncacheable = m.uncacheable;
+    params.nonimmutable = m.nonimmutable;
+    params.attempt_unsafe = m.attempt_unsafe;
+    params.last_subquery_attempt_safe = m.last_subquery_attempt_safe;
+    params.timezone_deps.clone_from(&m.timezone_deps);
+    if let Some(f) = &m.frame {
+        plan_params::frame_rewind(f);
+    }
+}
+
 /// Resolve a date-context string literal naming one of the special values beyond ±infinity
 /// (date.md §6): `'epoch'` folds to the constant 1970-01-01 like any date literal, while the
 /// CLOCK-RELATIVE words `'today'` / `'now'` / `'tomorrow'` / `'yesterday'` become the STABLE
@@ -5257,6 +5309,8 @@ pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
         ResolvedType::Json
     } else if ty.is_jsonb() {
         ResolvedType::Jsonb
+    } else if ty == ScalarType::JsonPath {
+        ResolvedType::JsonPath
     } else if ty.is_float() {
         ResolvedType::Float(ty)
     } else {
@@ -5609,7 +5663,14 @@ fn cast_is_noop(
             }
         }
         Expr::Literal(Literal::Decimal(_), _) => ResolvedType::Decimal,
-        _ => operand_ty?.clone(),
+        _ => match operand_ty {
+            Some(t) => t.clone(),
+            // A ROW(…) cast to a composite type casts field by field and never resolves the ROW as
+            // one value (resolve_row_to_composite): an anonymous record into a named type always
+            // converts.
+            None if matches!(inner, Expr::Row(..)) => return Some(false),
+            None => return None,
+        },
     };
     if operand_domain(scope, inner).is_some() {
         return Some(false);
@@ -6945,7 +7006,7 @@ fn resolve_node(
                                     || matches!(elem_col, ColType::Host(ref h) if !h.entry.is_bytea()) =>
                             {
                                 let node = resolve_host_array_cast(
-                                    scope, src_elem, &elem_col, &elem_rt, rinner, typmod,
+                                    scope, src_elem, &elem_col, &elem_rt, rinner, typmod, params,
                                 )?;
                                 Ok((node, result_rt))
                             }
@@ -6995,6 +7056,9 @@ fn resolve_node(
                                 if let Some(e) = entry
                                     && let Some(hc) = e.host
                                 {
+                                    // As resolve_host_array_cast's element call: the cast calls
+                                    // the function, so the statement is not attempt-safe.
+                                    params.attempt_unsafe = true;
                                     return Ok((
                                         RExpr::ArrayCast {
                                             inner: Box::new(rinner),
@@ -9552,4 +9616,91 @@ fn subquery_points(
             elem_promoted,
         })
     })
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    /// The parameter state and the probe frame's observations, comparable.
+    type Snapshot = (
+        Vec<Option<ColType>>,
+        Vec<(usize, Option<ResolvedType>)>,
+        [bool; 4],
+        TimeZoneDeps,
+        (bool, bool),
+        Vec<Option<ColType>>,
+    );
+
+    /// The probe invariant ([`ProbeMark`]): a probe that does not apply leaves the parameter state
+    /// exactly as it found it — every field resolution writes, the probe frame's observations
+    /// included — and a mark rewound twice restores the same state both times. Mirrors impl/go
+    /// TestProbeRewindRestoresResolutionState.
+    #[test]
+    fn probe_rewind_restores_resolution_state() {
+        let planning = plan_params::begin();
+        let mut p = ParamTypes::default();
+        p.note_col(0, Some(ColType::of_scalar(ScalarType::Int32)))
+            .unwrap();
+        p.cast_operands = vec![(2, None)];
+        p.timezone_deps = TimeZoneDeps {
+            dynamic: false,
+            zones: vec![crate::catalog::TimeZoneDep {
+                name: "b".into(),
+                version: String::new(),
+                checksum: 0,
+            }],
+        };
+        let snap = |p: &ParamTypes| -> Snapshot {
+            (
+                p.types.clone(),
+                p.cast_operands.clone(),
+                [
+                    p.uncacheable,
+                    p.nonimmutable,
+                    p.attempt_unsafe,
+                    p.last_subquery_attempt_safe,
+                ],
+                p.timezone_deps.clone(),
+                planning.probe_facts(),
+                planning.probe_types(),
+            )
+        };
+        let before = snap(&p);
+        let mut agg = AggCtx::Forbidden;
+        let m = mark_probe(&agg, &p);
+        for round in 1..=2 {
+            // What a probe's resolution may write: a widened and a new parameter type, the
+            // enclosing CAST's operand slot, the plan flags, a zone dependency and the frame's
+            // observations.
+            let i64t = ColType::of_scalar(ScalarType::Int64);
+            p.note_col(0, Some(i64t.clone())).unwrap();
+            p.note_col(2, Some(i64t)).unwrap();
+            p.cast_operands[0].1 = Some(resolved_type_of(ScalarType::Int64));
+            p.uncacheable = true;
+            p.nonimmutable = true;
+            p.attempt_unsafe = true;
+            p.last_subquery_attempt_safe = true;
+            p.timezone_deps.dynamic = true;
+            p.timezone_deps.zones.insert(
+                0,
+                crate::catalog::TimeZoneDep {
+                    name: "a".into(),
+                    version: String::new(),
+                    checksum: 0,
+                },
+            );
+            let _ = plan_params::param_value(0);
+            let _ = plan_params::param_is_null(0);
+            assert!(
+                snap(&p) != before,
+                "round {round}: the probe changed nothing"
+            );
+            rewind_probe(&mut agg, &mut p, &m);
+            assert!(
+                snap(&p) == before,
+                "round {round}: rewind restores the state"
+            );
+        }
+    }
 }

@@ -4,7 +4,7 @@
 # behaves as PostgreSQL's varchar does beside text: CASE, COALESCE, GREATEST/LEAST, ARRAY[…], VALUES
 # and set operations over label and text are text, and a built-in text slot takes a label through
 # the cast. jed-only (the extension has no PostgreSQL counterpart); cross-core-checked.
-# requires: host.types, ddl.create_table, ddl.primary_key, ddl.create_table_as, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, query.derived_table, query.values, query.union, query.explain, expr.case, expr.coalesce, expr.greatest_least, cast.explicit, cast.string_literal, types.i32, types.text, types.bpchar, types.array, resource.cost_metering
+# requires: host.types, ddl.create_table, ddl.primary_key, ddl.check, ddl.create_table_as, func.array_quantified, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.where_eq, query.order_by, query.derived_table, query.values, query.union, query.explain, expr.case, expr.coalesce, expr.greatest_least, cast.explicit, cast.string_literal, types.i32, types.text, types.bpchar, types.array, resource.cost_metering
 # load-extension: layouts
 
 statement ok
@@ -247,3 +247,42 @@ query T nosort
 SELECT upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper(upper('a' || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b') || 'b')
 ----
 ABBBBBBBBBBBBBBBBBBBBBBBBB
+
+# ---- op ANY / ALL over an array of labels ----------------------------------------------------------
+
+# text beside label[]: the implicit cast label → text converts every element of the array to text
+# (an element-wise cast through label_text, host-types.md §5.2), and text compares.
+query BB nosort
+SELECT 'Lab'::text = ANY (ARRAY['x'::label, 'Lab'::label]), 'Lab'::text <> ALL (ARRAY['x'::label, NULL])
+----
+true
+NULL
+
+statement ok
+CREATE TABLE la (id i32 PRIMARY KEY, t text, ls label[], CHECK (t = ANY (ls)))
+
+statement ok
+INSERT INTO la VALUES (1, 'a', '{a,b}'), (2, NULL, '{a}'), (3, 'c', NULL)
+
+statement error 23514
+INSERT INTO la VALUES (4, 'z', '{a,b}')
+
+query IB nosort
+SELECT id, t = ANY (ls) FROM la ORDER BY id
+----
+1
+true
+2
+NULL
+3
+NULL
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT id FROM la WHERE t = ANY (ls)
+----
+0
+Filter
+filter=#1 = any(array_cast(#2)); output=[#0]
+1
+Scan la
+Full scan; touched=3

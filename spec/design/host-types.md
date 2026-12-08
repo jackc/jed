@@ -205,7 +205,10 @@ texts, and the canonical path text, [jsonpath.md](jsonpath.md) §2, §2.3, §8; 
 layout-classes.md §13.7). `json` and `jsonpath` are not
 comparable (§2.3: their `equality` and `order` are `none`), and `jsonpath` is not yet storable: a
 table column of it is `0A000` (7j item 2), a staged limitation of that one type, not a property a
-host can register. With 7j every built-in scalar type is a preloaded type. `varchar(n)` is `text` with a
+host can register. With 7j every built-in scalar type is a preloaded type, so a host function may
+declare any of them as a parameter or result type, the json types included: a column, cast or
+expression of the type matches its slot, and a string literal adapts through the type's input, as
+for any slot (§6.2; `json_size`, `jsonb_count` and `path_size` of §11.1). `varchar(n)` is `text` with a
 length typmod ([types.md §15](types.md)), not a type of its own; `numeric(p,s)` is `decimal` with a
 precision typmod, and an interval qualifier or precision is `interval`'s typmod. A preloaded type
 is a jed
@@ -584,7 +587,12 @@ an existing statement resolves to. A registered cast **replaces** the I/O
 cast of the same pair (so a host can make `inet::text` render differently from the output, as
 PostgreSQL's `text(inet)` cast does). The cast takes the function's volatility, cost and identity;
 a persisted expression containing it records the function as a dependency
-([extensibility.md §7.1/§8.1](extensibility.md)), exactly as a call would.
+([extensibility.md §7.1/§8.1](extensibility.md)), exactly as a call would. This holds wherever the
+cast's function runs, on one value or on each element of an array (§5.1): an element-wise array cast
+through it is a call of that function to every rule that reads calls — the dependency it records,
+the `IMMUTABLE` requirement of an index expression (`42P17`), and the statement's eligibility for
+the columnar lanes' attempt ([cost.md §6.1](cost.md): it is a host function, in a subquery body
+too).
 
 | Context | Applies in |
 |---|---|
@@ -1035,6 +1043,9 @@ input does not check an `ord16` or `ord32` value's range: that is the engine's c
 | `ord_from_bool(bool)` → `ord64` | the boolean built as a `bool`-class value of `ord64` (Go `HostBoolValue("ord64", b)`), so the engine's `22000` applies |
 | `bool_to_decimal(bool)` → `decimal` | `1` for true, `0` for false |
 | `i16_to_bool(i16)` → `bool` | true for a nonzero value, false for zero |
+| `json_size(json)` → `i64` | the length in bytes of the value's text, as stored (whitespace and key order kept) |
+| `jsonb_count(jsonb)` → `i64` | the number of an object's members or an array's elements; `0` for a scalar |
+| `path_size(jsonpath)` → `i64` | the length in bytes of the path's canonical text |
 
 **Casts:** `i64 → ord64` assignment (via `ord64`), `ord64 → i64` explicit (via `ord_value`);
 `bool → flag` assignment (via `flag`), `flag → bool` explicit (via `flag_value`), so no implicit

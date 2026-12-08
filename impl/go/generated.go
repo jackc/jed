@@ -190,7 +190,7 @@ func isSetReturningName(name string) bool {
 // rexprCallsHost reports whether a resolved expression calls a host function anywhere.
 func rexprCallsHost(node *rExpr) bool {
 	found := false
-	_ = walkIndexExprHostFuncs(node, func(*rExpr) error {
+	_ = walkIndexExprHostFuncs(node, func(*rExpr, int) error {
 		found = true
 		return nil
 	})

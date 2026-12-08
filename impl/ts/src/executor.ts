@@ -44209,26 +44209,40 @@ function derivedJoinGroup(plan: QueryPlan): JoinGroupLayout | null {
   return plan.group;
 }
 
-// A resolved host-function call node — the hostFunc RExpr variant, carried by collectHostFuncNodes.
-type HostFuncNode = Extract<RExpr, { kind: "hostFunc" }>;
+// A call of a host function collectHostFuncNodes found: the function's id, and the text naming the
+// call in a message — a hostFunc node's (a function's name, an operator's symbol), or null for an
+// element-wise array cast, which a message names by its cast function's name (hostCallText).
+type HostCall = { id: number; text: string | null };
 
-// collectHostFuncNodes appends every hostFunc call node reachable in a resolved expression tree
-// (spec/design/extensibility.md §8.1, delivery step 4). The traversal mirrors collectTouched (every
-// child-bearing RExpr kind). An index key / predicate expression can never contain a
-// subquery/aggregate/window/param (all rejected at CREATE INDEX), but the walk covers every kind for
-// robustness — the analogue of Rust's estimator_expression_children recursion.
-// exprCallsHostFunction reports whether e calls a host function, by the walk index dependencies use.
-export function exprCallsHostFunction(e: RExpr): boolean {
-  const nodes: HostFuncNode[] = [];
-  collectHostFuncNodes(e, nodes);
-  return nodes.length > 0;
+// hostCallText names a host call for a message.
+function hostCallText(c: HostCall, hf: HostFuncEntry): string {
+  return c.text ?? hf.name;
 }
 
-function collectHostFuncNodes(e: RExpr, out: HostFuncNode[]): void {
+// exprCallsHostFunction reports whether e calls a host function, by the walk index dependencies use.
+export function exprCallsHostFunction(e: RExpr): boolean {
+  const calls: HostCall[] = [];
+  collectHostFuncNodes(e, calls);
+  return calls.length > 0;
+}
+
+// collectHostFuncNodes appends every call of a host function reachable in a resolved expression tree
+// (spec/design/extensibility.md §8.1, delivery step 4), in evaluation-tree order. A call is a hostFunc
+// node (a call, a host operator or a registered scalar cast), or an element-wise array cast through a
+// registered cast's function (arrayCast with hostElem "call"): the cast calls the function on every
+// element, so every rule that reads calls reads it (host-types.md §5.2). The traversal mirrors
+// collectTouched (every child-bearing RExpr kind). An index key / predicate expression can never
+// contain a subquery/aggregate/window/param (all rejected at CREATE INDEX), but the walk covers every
+// kind for robustness — the analogue of Rust's estimator_expression_children recursion.
+function collectHostFuncNodes(e: RExpr, out: HostCall[]): void {
   switch (e.kind) {
     case "hostFunc":
-      out.push(e);
+      out.push({ id: e.id, text: e.name });
       for (const a of e.args) collectHostFuncNodes(a, out);
+      return;
+    case "arrayCast":
+      if (e.hostElem === "call") out.push({ id: e.hostFn!, text: null });
+      collectHostFuncNodes(e.operand, out);
       return;
     case "subquery":
     case "initPlan":
@@ -44246,7 +44260,6 @@ function collectHostFuncNodes(e: RExpr, out: HostFuncNode[]): void {
       collectHostFuncNodes(e.thresholds, out);
       return;
     case "cast":
-    case "arrayCast":
     case "compositeCast":
     case "domainCoerce":
     case "assignCoerce":
@@ -44386,20 +44399,20 @@ function collectHostDeps(
   site: string,
   out: HostFuncDep[],
 ): void {
-  const nodes: HostFuncNode[] = [];
-  collectHostFuncNodes(node, nodes);
-  for (const hn of nodes) {
-    const hf = reg.functionAt(hn.id);
+  const calls: HostCall[] = [];
+  collectHostFuncNodes(node, calls);
+  for (const c of calls) {
+    const hf = reg.functionAt(c.id);
     if (requireImmutable && hf.volatility !== "immutable") {
       throw engineError(
         "invalid_object_definition",
-        `host function ${hn.name} in ${site} must be IMMUTABLE`,
+        `host function ${hostCallText(c, hf)} in ${site} must be IMMUTABLE`,
       );
     }
     if (hf.componentId === null) {
       throw engineError(
         "invalid_object_definition",
-        `host function ${hn.name} used in ${site} must declare a component identity`,
+        `host function ${hostCallText(c, hf)} used in ${site} must declare a component identity`,
       );
     }
     if (!out.some((d) => d.name === hf.name && sameSig(d.argTypes, hf.argTypes))) {
@@ -44423,15 +44436,16 @@ function collectHostDeps(
 // propagates (the table is read-only until a rebuild). A MISSING function is caught earlier by
 // resolution itself (42883). A no-op for an index that records no host dependency.
 function verifyIndexHostDeps(node: RExpr, reg: HostFunctions, deps: HostFuncDep[]): void {
-  const nodes: HostFuncNode[] = [];
-  collectHostFuncNodes(node, nodes);
-  for (const hn of nodes) {
-    if (!hostDepMatches(reg.functionAt(hn.id), deps)) {
+  const calls: HostCall[] = [];
+  collectHostFuncNodes(node, calls);
+  for (const c of calls) {
+    const hf = reg.functionAt(c.id);
+    if (!hostDepMatches(hf, deps)) {
       throw engineError(
         // XX002 — the graded "a versioned dependency no longer matches" reopen verdict, shared with
         // the collation version-skew case (extensibility.md §11/§15).
         "collation_version_mismatch",
-        `index depends on host function ${hn.name} whose registered component/version no longer ` +
+        `index depends on host function ${hostCallText(c, hf)} whose registered component/version no longer ` +
           "matches the file; the index is unusable until it is rebuilt",
       );
     }
@@ -44448,13 +44462,14 @@ function verifyCheckHostDeps(
   reg: HostFunctions | null,
   deps: readonly HostFuncDep[],
 ): void {
-  const nodes: HostFuncNode[] = [];
-  collectHostFuncNodes(node, nodes);
-  for (const hn of nodes) {
-    if (!hostDepMatches(reg!.functionAt(hn.id), deps)) {
+  const calls: HostCall[] = [];
+  collectHostFuncNodes(node, calls);
+  for (const c of calls) {
+    const hf = reg!.functionAt(c.id);
+    if (!hostDepMatches(hf, deps)) {
       throw engineError(
         "collation_version_mismatch",
-        `check constraint ${name} depends on host function ${hn.name} whose registered ` +
+        `check constraint ${name} depends on host function ${hostCallText(c, hf)} whose registered ` +
           "component/version no longer matches the file; the constraint must be re-added",
       );
     }
@@ -50438,9 +50453,14 @@ function mergeWritten(action: MergeUpdateAction, i: number): boolean {
   return action.assigns.some((a) => a.idx === i) || (action.generated[i] ?? null) !== null;
 }
 
-// rexprCallsHost reports whether a resolved expression calls a host function anywhere.
+// rexprCallsHost reports whether a resolved expression calls a host function anywhere: a hostFunc
+// node, or an element-wise array cast through a registered cast's function (collectHostFuncNodes).
 export function rexprCallsHost(node: RExpr): boolean {
-  return node.kind === "hostFunc" || estimatorExpressionChildren(node).some(rexprCallsHost);
+  return (
+    node.kind === "hostFunc" ||
+    (node.kind === "arrayCast" && node.hostElem === "call") ||
+    estimatorExpressionChildren(node).some(rexprCallsHost)
+  );
 }
 
 // typeHasUserType reports whether a column type is or contains (as an array element) a user-defined

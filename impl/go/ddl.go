@@ -43,15 +43,24 @@ func rexprChildren(node *rExpr) []*rExpr {
 	return out
 }
 
-// walkIndexExprHostFuncs invokes visit on every host-function call node (reHostFunc) reachable in a
-// resolved index key/predicate expression, in evaluation-tree order — the shared traversal
+// walkIndexExprHostFuncs invokes visit on every call of a host function reachable in a resolved
+// index key/predicate expression, in evaluation-tree order — the shared traversal
 // collectIndexHostDeps + verifyIndexHostDeps both drive (spec/design/extensibility.md §8.1, step 4).
-func walkIndexExprHostFuncs(node *rExpr, visit func(*rExpr) error) error {
+// A call is a host-function node (reHostFunc: a call, a host operator or a registered scalar cast),
+// fn its function, or an element-wise array cast through a registered cast's function
+// (reArrayCast with hostElemCall), fn that function: the cast calls it on every element, so every
+// rule that reads calls reads it (host-types.md §5.2).
+func walkIndexExprHostFuncs(node *rExpr, visit func(n *rExpr, fn int) error) error {
 	if node == nil {
 		return nil
 	}
-	if node.kind == reHostFunc {
-		if err := visit(node); err != nil {
+	switch {
+	case node.kind == reHostFunc:
+		if err := visit(node, node.index); err != nil {
+			return err
+		}
+	case node.kind == reArrayCast && node.hostElemMode == hostElemCall:
+		if err := visit(node, node.hostElemFn); err != nil {
 			return err
 		}
 	}
@@ -61,6 +70,15 @@ func walkIndexExprHostFuncs(node *rExpr, visit func(*rExpr) error) error {
 		}
 	}
 	return nil
+}
+
+// hostCallText names a host call walkIndexExprHostFuncs visited, for a message: the call's text (a
+// function's name, an operator's symbol), or the cast function's name for an element-wise cast.
+func hostCallText(n *rExpr, hf *hostFuncEntry) string {
+	if n.kind == reHostFunc {
+		return n.cText
+	}
+	return hf.name
 }
 
 // collectIndexHostDeps walks a resolved index key/predicate expression and collects the HOST-FUNCTION
@@ -113,15 +131,15 @@ func sortHostDeps(deps []hostFuncDep) {
 // each host call (requireImmutable only for an index) and appends one dependency per distinct
 // (name, arg types) signature to out.
 func collectHostDeps(node *rExpr, reg *hostRegistry, requireImmutable bool, site string, out *[]hostFuncDep) error {
-	return walkIndexExprHostFuncs(node, func(n *rExpr) error {
-		hf := reg.function(n.index)
+	return walkIndexExprHostFuncs(node, func(n *rExpr, fn int) error {
+		hf := reg.function(fn)
 		if requireImmutable && hf.volatility != VolatilityImmutable {
 			return newError(InvalidObjectDefinition,
-				"host function "+n.cText+" in "+site+" must be IMMUTABLE")
+				"host function "+hostCallText(n, hf)+" in "+site+" must be IMMUTABLE")
 		}
 		if hf.componentID == nil {
 			return newError(InvalidObjectDefinition,
-				"host function "+n.cText+" used in "+site+" must declare a component identity")
+				"host function "+hostCallText(n, hf)+" used in "+site+" must declare a component identity")
 		}
 		for _, d := range *out {
 			if d.Name == hf.name && sameSig(d.ArgTypes, hf.argTypes) {
@@ -148,12 +166,13 @@ func collectHostDeps(node *rExpr, reg *hostRegistry, requireImmutable bool, site
 // (the table is read-only until a rebuild). A MISSING function is caught earlier by resolution itself
 // (42883). A no-op for an index that records no host dependency.
 func verifyIndexHostDeps(node *rExpr, reg *hostRegistry, deps []hostFuncDep) error {
-	return walkIndexExprHostFuncs(node, func(n *rExpr) error {
-		if hostDepMatches(reg.function(n.index), deps) {
+	return walkIndexExprHostFuncs(node, func(n *rExpr, fn int) error {
+		hf := reg.function(fn)
+		if hostDepMatches(hf, deps) {
 			return nil
 		}
 		return newError(CollationVersionMismatch,
-			"index depends on host function "+n.cText+" whose registered component/version no longer "+
+			"index depends on host function "+hostCallText(n, hf)+" whose registered component/version no longer "+
 				"matches the file; the index is unusable until it is rebuilt")
 	})
 }
@@ -163,12 +182,13 @@ func verifyIndexHostDeps(node *rExpr, reg *hostRegistry, deps []hostFuncDep) err
 // index there is no read-side fallback to take — only a statement that evaluates the check resolves it.
 // A check that persisted no dependency but now resolves to a host function fails the same way.
 func verifyCheckHostDeps(name string, node *rExpr, reg *hostRegistry, deps []hostFuncDep) error {
-	return walkIndexExprHostFuncs(node, func(n *rExpr) error {
-		if hostDepMatches(reg.function(n.index), deps) {
+	return walkIndexExprHostFuncs(node, func(n *rExpr, fn int) error {
+		hf := reg.function(fn)
+		if hostDepMatches(hf, deps) {
 			return nil
 		}
 		return newError(CollationVersionMismatch,
-			"check constraint "+name+" depends on host function "+n.cText+" whose registered "+
+			"check constraint "+name+" depends on host function "+hostCallText(n, hf)+" whose registered "+
 				"component/version no longer matches the file; the constraint must be re-added")
 	})
 }

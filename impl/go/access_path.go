@@ -4624,7 +4624,7 @@ func projectsOnlyColumns(plan *selectPlan) bool {
 // callsHostFunction reports whether the plan's projections or WHERE call a host function, by the
 // walk index dependencies use (walkIndexExprHostFuncs).
 func callsHostFunction(plan *selectPlan) bool {
-	found := func(*rExpr) error { return errHostCallFound }
+	found := func(*rExpr, int) error { return errHostCallFound }
 	if plan.filter != nil && walkIndexExprHostFuncs(plan.filter, found) != nil {
 		return true
 	}

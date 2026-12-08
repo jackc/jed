@@ -2,7 +2,8 @@
 //! host-types.md §5.2): what the corpus (types/host_builtin_cast_jed.test) cannot express — the
 //! registry equal to the engine over every pair of built-in scalar types, registered casts in the same
 //! registry, the registration errors and their order, a built-in statement unchanged by registering
-//! such casts, and the persisted index dependency across a reopen. Mirrors
+//! such casts, the persisted index and CHECK dependency across a reopen (an element-wise array cast's
+//! too), the array cast's admission and attempt-safety, and the json types in host signatures. Mirrors
 //! impl/go/cast_registry_test.go and impl/go/host_builtin_cast_test.go.
 
 use jed::value::Value;
@@ -555,4 +556,317 @@ fn builtin_cast_literal_stores() {
             assert_eq!(got, want, "{sql} (cast registered: {registered})");
         }
     }
+}
+
+/// An element-wise array cast through a registered cast's function calls the function on every
+/// element, so a persisted index expression or CHECK holding one records the function as a
+/// dependency, as a call does (host-types.md §5.2) — [`builtin_cast_index_dependency`] over
+/// boolean[] → decimal[]. On reopen with the same registration the index and the check are used and
+/// maintained; with the function at another version a write is refused (XX002); with the cast no
+/// longer registered the expression no longer resolves, so a write that needs it is refused with the
+/// array cast's 42804, while a read that does not name it works.
+#[test]
+fn builtin_cast_array_element_dependency() {
+    for (name, ddl) in [
+        ("index", "CREATE INDEX t_bd ON t ((ba::decimal[]))"),
+        (
+            "check",
+            "ALTER TABLE t ADD CONSTRAINT first_true CHECK ((ba::decimal[])[1] = 1)",
+        ),
+    ] {
+        let path = tmp(&format!("array_{name}.jed"));
+        {
+            let mut db = Database::create(
+                &path,
+                CreateOptions {
+                    open: OpenOptions {
+                        skip_fsync: true,
+                        environment: builtin_cast_env(true, 1),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for q in [
+                "CREATE TABLE t (id i64 PRIMARY KEY, ba boolean[])",
+                "INSERT INTO t VALUES (1, '{t,f}'), (2, '{t}')",
+                ddl,
+            ] {
+                db.query_outcome(q, &[])
+                    .unwrap_or_else(|e| panic!("{name}: setup {q:?}: {}", e.message));
+            }
+        }
+
+        let mut db = open_file(&path, builtin_cast_env(true, 1));
+        db.query_outcome("INSERT INTO t VALUES (3, '{t,t}')", &[])
+            .unwrap_or_else(|e| panic!("{name}: a write maintaining it: {}", e.message));
+        assert_eq!(
+            ids(&mut db, "SELECT id FROM t WHERE ba::decimal[] = '{1,1}'"),
+            vec![Value::Int(3)],
+            "{name}: matching reopen read"
+        );
+        drop(db);
+
+        // The dependency is the function's identity: another version makes the index or the check
+        // stale.
+        let mut db = open_file(&path, builtin_cast_env(true, 2));
+        assert_eq!(
+            code_of(db.query_outcome("INSERT INTO t VALUES (4, '{t}')", &[])),
+            "XX002",
+            "{name}: write over a version-bumped dependency"
+        );
+        assert_eq!(
+            ids(&mut db, "SELECT id FROM t ORDER BY id"),
+            vec![Value::Int(1), Value::Int(2), Value::Int(3)],
+            "{name}: version-bumped read"
+        );
+        drop(db);
+
+        // The function still registered but not the cast, and then no extension at all.
+        for env in [builtin_cast_env(false, 1), Environment::default()] {
+            let mut db = open_file(&path, env);
+            assert_eq!(
+                ids(&mut db, "SELECT id FROM t ORDER BY id"),
+                vec![Value::Int(1), Value::Int(2), Value::Int(3)],
+                "{name}: plain read without the cast"
+            );
+            assert_eq!(
+                code_of(db.query_outcome("INSERT INTO t VALUES (4, '{t}')", &[])),
+                "42804",
+                "{name}: write needing the unregistered cast"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(path.with_extension("jed.lock"));
+    }
+}
+
+/// The admission rules a call meets apply to an element-wise array cast's function (host-types.md
+/// §5.2): an index expression needs it IMMUTABLE (42P17), a CHECK or an index needs its component
+/// identity (42P17), and a stored generated column refuses it as it refuses a host call (0A000).
+#[test]
+fn builtin_cast_array_element_admission() {
+    let env = |f: HostFunction| {
+        Environment::builder()
+            .register_function(f)
+            .unwrap()
+            .register_cast(
+                "boolean",
+                "decimal",
+                "bool_to_decimal",
+                CastContext::Explicit,
+            )
+            .unwrap()
+            .build()
+    };
+    let kernel = || {
+        Box::new(|a: &[Value]| {
+            Ok(Value::Decimal(Decimal::from_i64(i64::from(matches!(
+                a[0],
+                Value::Bool(true)
+            )))))
+        })
+    };
+    let volatile = env(
+        HostFunction::new("bool_to_decimal", vec!["bool"], "decimal", kernel())
+            .component_id("test/bool_to_decimal"),
+    );
+    let unversioned = env(
+        HostFunction::new("bool_to_decimal", vec!["bool"], "decimal", kernel())
+            .volatility(Volatility::Immutable),
+    );
+    let setup = ["CREATE TABLE t (id i64 PRIMARY KEY, b boolean, ba boolean[])"];
+    let mut s = session(volatile, &setup);
+    for (sql, want) in [
+        ("CREATE INDEX t_bd ON t ((ba::decimal[]))", "42P17"),
+        // The scalar form, for comparison.
+        ("CREATE INDEX t_bd ON t ((b::decimal))", "42P17"),
+        // A CHECK has no volatility gate: a versioned VOLATILE function is admitted.
+        (
+            "ALTER TABLE t ADD CONSTRAINT c CHECK ((ba::decimal[])[1] = 1)",
+            "",
+        ),
+    ] {
+        assert_eq!(code_of(s.query_outcome(sql, &[])), want, "volatile: {sql}");
+    }
+    let mut s = session(unversioned, &setup);
+    for sql in [
+        "CREATE INDEX t_bd ON t ((ba::decimal[]))",
+        "ALTER TABLE t ADD CONSTRAINT c CHECK ((ba::decimal[])[1] = 1)",
+    ] {
+        assert_eq!(
+            code_of(s.query_outcome(sql, &[])),
+            "42P17",
+            "unversioned: {sql}"
+        );
+    }
+    let mut s = session(builtin_cast_env(true, 1), &setup);
+    for sql in [
+        "ALTER TABLE t ADD COLUMN g decimal[] GENERATED ALWAYS AS (ba::decimal[]) STORED",
+        "ALTER TABLE t ADD COLUMN g decimal GENERATED ALWAYS AS (b::decimal) STORED",
+    ] {
+        assert_eq!(code_of(s.query_outcome(sql, &[])), "0A000", "{sql}");
+    }
+}
+
+/// An uncorrelated subquery whose body casts an array element by element through a registered
+/// cast's function is not attempt-safe, as one holding the scalar cast is not (cost.md §6.1,
+/// host-types.md §5.2): the cast runs host code a discarded columnar attempt could not take back.
+#[test]
+fn builtin_cast_array_element_attempt() {
+    use crate::executor::{QueryPlan, RExpr};
+    let mut db = crate::Engine::new();
+    db.set_environment(builtin_cast_env(true, 1));
+    for q in [
+        "CREATE TABLE t (id i64 PRIMARY KEY, b boolean, ba boolean[])",
+        "INSERT INTO t VALUES (1, true, '{t,f}')",
+    ] {
+        crate::execute(&mut db, q).unwrap_or_else(|e| panic!("setup {q:?}: {}", e.message));
+    }
+    // The attempt-safety of the first subquery node in a resolved expression.
+    fn find(e: &RExpr) -> Option<bool> {
+        match e {
+            RExpr::Subquery { attempt_safe, .. } => Some(*attempt_safe),
+            RExpr::InitPlan { slot, .. } => Some(slot.attempt_safe),
+            _ => crate::executor::estimator_expression_children(e)
+                .into_iter()
+                .find_map(find),
+        }
+    }
+    for (sql, safe) in [
+        ("SELECT (SELECT ba FROM t WHERE id = 1)", true),
+        ("SELECT (SELECT b::decimal FROM t WHERE id = 1)", false),
+        ("SELECT (SELECT ba::decimal[] FROM t WHERE id = 1)", false),
+        ("SELECT (SELECT ba::text[] FROM t WHERE id = 1)", true),
+    ] {
+        let stmt = crate::parser::Parser::parse_sql(sql).unwrap();
+        let plan = db
+            .plan_explain_inner(&stmt)
+            .unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+        let QueryPlan::Select(sel) = plan else {
+            panic!("{sql}: not a SELECT plan");
+        };
+        let got = sel.projections.iter().find_map(find);
+        assert_eq!(got, Some(safe), "{sql}: the subquery's attempt_safe");
+    }
+}
+
+/// json, jsonb and jsonpath are preloaded types, so a host function may return one and a host
+/// operator or aggregate may take one (host-types.md §2.2): the corpus's layouts functions
+/// (types/host_json_args_jed.test) take them as arguments; here the other sites. Mirrors impl/go
+/// TestHostJSONFamilySignatures.
+#[test]
+fn host_json_family_signatures() {
+    let mut b = Environment::builder();
+    for f in [
+        HostFunction::new(
+            "mk_jsonb",
+            vec!["i64"],
+            "jsonb",
+            Box::new(|_: &[Value]| {
+                Ok(Value::Jsonb(crate::json::jsonb_in(
+                    r#"{"a": 1, "b": [1, 2]}"#,
+                )?))
+            }),
+        ),
+        HostFunction::new(
+            "mk_json",
+            vec!["i64"],
+            "json",
+            Box::new(|_: &[Value]| Ok(Value::Json(r#"{"a":  1}"#.into()))),
+        ),
+        HostFunction::new(
+            "mk_path",
+            vec!["i64"],
+            "jsonpath",
+            Box::new(|_: &[Value]| Ok(Value::JsonPath(r#"$."a""#.into()))),
+        ),
+        HostFunction::new(
+            "jb_plus",
+            vec!["jsonb", "i64"],
+            "i64",
+            Box::new(|a: &[Value]| {
+                let n = match &a[0] {
+                    Value::Jsonb(crate::json::JsonNode::Array(elems)) => elems.len(),
+                    _ => 0,
+                };
+                let Value::Int(k) = a[1] else {
+                    unreachable!("an i64 argument")
+                };
+                Ok(Value::Int(i64::try_from(n).unwrap() + k))
+            }),
+        ),
+    ] {
+        b = b
+            .register_function(f.volatility(Volatility::Immutable))
+            .unwrap();
+    }
+    let b = b
+        .register_operator("+", "jb_plus", "jsonb", "i64")
+        .unwrap()
+        .register_aggregate(
+            jed::HostAggregate::new(
+                "jb_count",
+                vec!["jsonb"],
+                "i64",
+                "i64",
+                Box::new(|st: &Value, _: &[Value]| {
+                    let Value::Int(n) = st else {
+                        unreachable!("an i64 state")
+                    };
+                    Ok(Value::Int(n + 1))
+                }),
+            )
+            .initial(Value::Int(0)),
+        )
+        .unwrap();
+    let mut s = session(
+        b.build(),
+        &[
+            "CREATE TABLE j (id i64 PRIMARY KEY, b jsonb, a json)",
+            "INSERT INTO j VALUES (1, '[1, 2]', '[3]'), (2, '{}', NULL)",
+        ],
+    );
+    let mut rows = |sql: &str| -> Vec<Vec<String>> {
+        match s.query_outcome(sql, &[]) {
+            Ok(Outcome::Query { rows, .. }) => rows
+                .iter()
+                .map(|r| r.iter().map(Value::render).collect())
+                .collect(),
+            Ok(Outcome::Statement { .. }) => Vec::new(),
+            Err(e) => panic!("{sql}: {}: {}", e.code(), e.message),
+        }
+    };
+    for (sql, want) in [
+        (
+            "SELECT mk_jsonb(1) -> 'b', jsonb_typeof(mk_jsonb(1))",
+            vec![vec!["[1, 2]", "object"]],
+        ),
+        (
+            "SELECT mk_json(1), mk_json(1) -> 'a'",
+            vec![vec![r#"{"a":  1}"#, "1"]],
+        ),
+        (
+            r#"SELECT jsonb_path_query_first('{"a": 2}', mk_path(1))"#,
+            vec![vec!["2"]],
+        ),
+        (
+            "SELECT b + 1 FROM j ORDER BY id",
+            vec![vec!["3"], vec!["1"]],
+        ),
+        ("SELECT '[7]' + 1, '[7]'::jsonb + 2", vec![vec!["2", "3"]]),
+        (
+            "SELECT jb_count(b), jb_count(a::jsonb), jb_count('[1]') FROM j",
+            vec![vec!["2", "1", "2"]],
+        ),
+    ] {
+        assert_eq!(rows(sql), want, "{sql}");
+    }
+    rows("INSERT INTO j SELECT 3, mk_jsonb(1), mk_json(1)");
+    assert_eq!(
+        rows("SELECT b, a FROM j WHERE id = 3"),
+        vec![vec![r#"{"a": 1, "b": [1, 2]}"#, r#"{"a":  1}"#]],
+        "stored host results"
+    );
 }

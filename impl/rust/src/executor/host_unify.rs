@@ -449,9 +449,9 @@ fn probe_arg(
     {
         return t.clone();
     }
-    let m = agg.mark();
+    let m = mark_probe(agg, params);
     let r = resolve(scope, a, None, agg, params);
-    agg.rewind(m);
+    rewind_probe(agg, params, &m);
     let t = r.ok().map(|(_, t)| t);
     scope
         .host_probes

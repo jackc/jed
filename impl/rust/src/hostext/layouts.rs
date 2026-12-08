@@ -6,8 +6,9 @@
 //! modifier (§2.5) — `bounded` (`varbytes`, a length) and `step64` (`int64`, a step) — `flag`
 //! (the `bool` class), and `tag` and `scaled`, whose class follows their typmod (layout-classes.md
 //! §13.7 7i) — with a few functions, casts and an operator, so the corpus can exercise every
-//! class's bytes, keys and plans, a host type's unification with a built-in one, and typmods — and
-//! six functions with lane kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane
+//! class's bytes, keys and plans, a host type's unification with a built-in one, and typmods — three
+//! functions over the json types, so a preloaded type is a host function's parameter (host-types.md
+//! §2.2) — six functions with lane kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane
 //! form — and six aggregates
 //! (extensibility.md §4.2.3) covering the folding rules. It has no PostgreSQL counterpart.
 //!
@@ -232,6 +233,15 @@ fn int_arg(v: &Value) -> i64 {
         Value::Int(n) => *n,
         _ => 0,
     }
+}
+
+/// The byte length of a json or jsonpath argument's text.
+fn text_len(v: &Value) -> i64 {
+    let n = match v {
+        Value::Json(s) | Value::JsonPath(s) => s.len(),
+        _ => 0,
+    };
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 /// A boolean argument.
@@ -515,8 +525,8 @@ fn component_of(name: &str, args: &[&str]) -> String {
     format!("{COMPONENT_ID}/{name}({})", args.join(","))
 }
 
-/// Add the fourteen types, their functions, the `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag`
-/// casts, the implicit `label → text` cast, the `boolean → decimal` and `i16 → boolean` casts between
+/// Add the fourteen types, their functions, `json_size`, `jsonb_count` and `path_size`, the
+/// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the `boolean → decimal` and `i16 → boolean` casts between
 /// built-in types, `ord64 + i64`, the six lane-kernel functions and the six aggregates to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
@@ -717,6 +727,35 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         args: vec!["i16"],
         result: "bool",
         kernel: Box::new(|args| Ok(Value::Bool(int_arg(&args[0]) != 0))),
+    });
+    // json_size, jsonb_count and path_size take the json types (host-types.md §2.2, §11.1): any
+    // preloaded type may be a host function's parameter.
+    fs.push(Function {
+        name: "json_size",
+        args: vec!["json"],
+        result: "i64",
+        // A json value's text, as stored.
+        kernel: Box::new(|args| Ok(Value::Int(text_len(&args[0])))),
+    });
+    fs.push(Function {
+        name: "jsonb_count",
+        args: vec!["jsonb"],
+        result: "i64",
+        kernel: Box::new(|args| {
+            let n = match &args[0] {
+                Value::Jsonb(crate::json::JsonNode::Object(members)) => members.len(),
+                Value::Jsonb(crate::json::JsonNode::Array(elems)) => elems.len(),
+                _ => 0,
+            };
+            Ok(Value::Int(i64::try_from(n).unwrap_or(i64::MAX)))
+        }),
+    });
+    fs.push(Function {
+        name: "path_size",
+        args: vec!["jsonpath"],
+        result: "i64",
+        // A jsonpath value's canonical text.
+        kernel: Box::new(|args| Ok(Value::Int(text_len(&args[0])))),
     });
     let (agg_hex8, agg_label) = (types[4].handle(), types[8].handle());
     for t in types {

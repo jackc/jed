@@ -6,6 +6,8 @@ import { codePointCount } from "./memsize.ts";
 // column name (spec/design/grammar.md §8). `*` expands across ALL relations in FROM order,
 // each relation's columns in catalog order (§15).
 import {
+  aggMark,
+  aggRewind,
   decimalArgument,
   type Engine,
   ParamTypes,
@@ -64,6 +66,7 @@ import type {
 } from "./ast.ts";
 import type {
   AggCtx,
+  AggMark,
   ArrayFuncName,
   DeleteKind,
   FoldedPoints,
@@ -107,6 +110,7 @@ import { lookupCast } from "./extension.ts";
 import { arrayElementPair, fixedMismatch, unifyHostInputs } from "./host_unify.ts";
 import {
   hostBinaryCandidate,
+  hostElemCall,
   hostLiteralConst,
   hostRegistryOf,
   reconcileHostArrayComparison,
@@ -208,7 +212,8 @@ import {
 } from "./jsonpath.ts";
 import type { ExtractSrc } from "./datetime_fn.ts";
 import { extractField } from "./datetime_fn.ts";
-import type { ColType, Column, CompositeType, Table } from "./catalog.ts";
+import type { ColType, Column, CompositeType, Table, TimeZoneDeps } from "./catalog.ts";
+import { type FrameMark, markFrame, rewindFrame } from "./plan_params.ts";
 import type { RegexProgram } from "./regex.ts";
 import { type PropertyTable, sortKey as collationSortKey } from "./collation.ts";
 import { compileRegex, compileSimilar, foldRegexPattern, similarToEscape } from "./regex.ts";
@@ -837,7 +842,7 @@ export function resolve(
   const decide = e.kind === "cast" && castLocationDecided(e);
   if (decide) {
     castOperandWatch.add(e.inner);
-    castOperandTypes.delete(e.inner);
+    setCastOperandType(params, e.inner, undefined);
   }
   let r: { node: RExpr; type: ResolvedType };
   try {
@@ -846,7 +851,7 @@ export function resolve(
     if (err instanceof EngineError) throw locateNodeError(err, e);
     throw err;
   }
-  if (castOperandWatch.has(e)) castOperandTypes.set(e, r.type);
+  if (castOperandWatch.has(e)) setCastOperandType(params, e, r.type);
   if (decide) {
     const verdict = castVerdict(scope, e, r.type);
     if (verdict === undefined) castNoopVerdicts.delete(e);
@@ -859,6 +864,79 @@ export function resolve(
 // castOperandTypes records each one's resolved type once it has resolved.
 const castOperandWatch = new WeakSet<Expr>();
 const castOperandTypes = new WeakMap<Expr, ResolvedType>();
+
+// castOperandTypeOf is the CAST operand e's recorded type, undefined when none is recorded.
+export function castOperandTypeOf(e: Expr): ResolvedType | undefined {
+  return castOperandTypes.get(e);
+}
+
+// setCastOperandType records (or, undefined, clears) the CAST operand e's resolved type, logging the
+// value it replaces in params.castJournal so a probe can rewind it (markProbe).
+export function setCastOperandType(params: ParamTypes, e: Expr, t: ResolvedType | undefined): void {
+  params.castJournal.push({ e, prev: castOperandTypes.get(e) });
+  if (t === undefined) castOperandTypes.delete(e);
+  else castOperandTypes.set(e, t);
+}
+
+// ProbeMark is the resolution state before a probe: a speculative resolution of an operand, made only
+// to learn its type, whose result is discarded when the path it probes for does not apply
+// (resolveBuiltinRegisteredCast and resolveHostCast's host-operand peek, resolveBinaryWithHosts,
+// hostSlotArgs). The path taken resolves the operand again, perhaps in another context, so nothing
+// the probe changed may survive it — the aggregates it collected, and everything it noted in the
+// parameter state: an inferred parameter type, the plan flags, a time zone dependency, the type it
+// recorded for an enclosing CAST's operand (the CAST's error location), and the planning frame's
+// observations. rewindProbe restores all of them, so the statement resolves exactly as it would
+// without the probe. indexContext is the statement's, so it needs no mark.
+export type ProbeMark = {
+  ag: AggMark;
+  types: (ColType | null)[];
+  uncacheable: boolean;
+  nonimmutable: boolean;
+  attemptUnsafe: boolean;
+  lastSubqueryAttemptSafe: boolean;
+  timezoneDeps: TimeZoneDeps;
+  castJournal: number;
+  frame: FrameMark;
+};
+
+// markProbe records the state a probe starts from. The arrays are copied: noting a type or a zone
+// writes into them in place.
+export function markProbe(ag: AggCtx, params: ParamTypes): ProbeMark {
+  return {
+    ag: aggMark(ag),
+    types: [...params.types],
+    uncacheable: params.uncacheable,
+    nonimmutable: params.nonimmutable,
+    attemptUnsafe: params.attemptUnsafe,
+    lastSubqueryAttemptSafe: params.lastSubqueryAttemptSafe,
+    timezoneDeps: {
+      dynamic: params.timezoneDeps.dynamic,
+      zones: [...params.timezoneDeps.zones],
+    },
+    castJournal: params.castJournal.length,
+    frame: markFrame(),
+  };
+}
+
+// rewindProbe undoes every change a probe made since m (ProbeMark). The arrays are copied again, so
+// a mark rewound twice (resolveBinaryWithHosts') restores the same state each time.
+export function rewindProbe(ag: AggCtx, params: ParamTypes, m: ProbeMark): void {
+  aggRewind(ag, m.ag);
+  params.types = [...m.types];
+  params.uncacheable = m.uncacheable;
+  params.nonimmutable = m.nonimmutable;
+  params.attemptUnsafe = m.attemptUnsafe;
+  params.lastSubqueryAttemptSafe = m.lastSubqueryAttemptSafe;
+  params.timezoneDeps.dynamic = m.timezoneDeps.dynamic;
+  params.timezoneDeps.zones = [...m.timezoneDeps.zones];
+  const j = params.castJournal;
+  while (j.length > m.castJournal) {
+    const w = j.pop()!;
+    if (w.prev === undefined) castOperandTypes.delete(w.e);
+    else castOperandTypes.set(w.e, w.prev);
+  }
+  rewindFrame(m.frame);
+}
 
 // castVerdict decides whether the CAST(x AS t) e, resolved to castTy, is a no-op — PostgreSQL's
 // coerce_to_target_type returning x itself (spec/design/error-fields.md §10.2): x's type is exactly
@@ -883,7 +961,12 @@ function castVerdict(scope: Scope, e: Of<"cast">, castTy: ResolvedType): boolean
     inTy = { kind: "decimal" };
   } else {
     const seen = castOperandTypes.get(inner);
-    if (seen === undefined) return undefined;
+    if (seen === undefined) {
+      // A ROW(…) cast to a composite type casts field by field and never resolves the ROW as one
+      // value (resolveRowToComposite): an anonymous record into a named type always converts.
+      if (inner.kind === "row") return false;
+      return undefined;
+    }
     inTy = seen;
   }
   if (operandDomain(scope, inner) !== "") return false;
@@ -2376,12 +2459,19 @@ function resolveCastExpr(
         (inner.type.elem.kind === "host" && inner.type.elem.t !== BYTEA_HOST) ||
         (toHost !== null && toHost !== BYTEA_HOST)
       ) {
-        const node = resolveHostArrayCast(scope, inner.type.elem, elemCol, elemRt, {
-          kind: "arrayCast",
-          toElem: elemCol,
-          operand: inner.node,
-          typmod,
-        });
+        const node = resolveHostArrayCast(
+          scope,
+          inner.type.elem,
+          elemCol,
+          elemRt,
+          {
+            kind: "arrayCast",
+            toElem: elemCol,
+            operand: inner.node,
+            typmod,
+          },
+          params,
+        );
         return { node, type: resultType };
       }
       // Element-wise text[] → enum[] (enum_in per element) and enum[] → text[] (the label per
@@ -2417,14 +2507,11 @@ function resolveCastExpr(
         if (ce !== null && ce.host !== null) {
           // As resolveHostArrayCast's element call.
           return {
-            node: {
-              kind: "arrayCast",
-              toElem: elemCol,
-              operand: inner.node,
-              typmod,
-              hostElem: "call",
-              hostFn: ce.host.fn,
-            },
+            node: hostElemCall(
+              { kind: "arrayCast", toElem: elemCol, operand: inner.node, typmod },
+              ce.host.fn,
+              params,
+            ),
             type: resultType,
           };
         }

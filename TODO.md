@@ -644,11 +644,15 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       Go bench: `uuid_pk_lookup`/`bool_point_lookup` +6–9% in the harness, not reproduced in-package.
     - [x] 7j `json`, `jsonb` and `jsonpath` (§13.7; type-level only, no observable change; all
       three cores). Every built-in scalar type is now a preloaded entry.
-      - [ ] _follow-on (cross-core, found porting 7j):_ a host function's json-family argument. A
-        json, jsonb or jsonpath column or cast argument is `42883` in Rust and TS
-        (`resolvedToScalar` has no case for them), and json/jsonpath in Go (jsonb unpinned); a
-        string-literal argument to a `jsonpath` parameter resolves in TS but is `42883` in Go and
-        Rust. Make them resolve in all three cores, with corpus coverage.
+      - [x] _follow-on (cross-core, found porting 7j):_ a host function's json-family argument,
+        result, operator and aggregate slot resolves in all three cores (host-types.md §2.2;
+        `types/host_json_args_jed.test`, capability `host.json_args`; `layouts` gained `json_size`,
+        `jsonb_count`, `path_size`).
+      - [ ] _follow-on (found with the one above):_ a value from the host is not read through its
+        type's input: a host function's malformed `json` result crashes json's verbatim walk on
+        `-> 'a'`, a returned `jsonpath` is not canonicalised, and a text bound to a `jsonpath`
+        parameter is `42804` (api.md §5, extensibility.md §4.2 now say how; lands with storable
+        `jsonpath`).
       - [ ] _follow-on (cross-core):_ storing `ARRAY['$.a'::jsonpath]` into a `jsonpath[]` column is
         `42804` with different texts (Rust names `jsonpath[]` on both sides); a jsonpath composite
         field, array element or domain base is admitted though it can hold only `NULL` (7j item 2).
@@ -661,17 +665,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     additive explicit or assignment host cast between two built-in types (§13.9, §14 item 12; no
     format change; all three cores). _(size: M)_ casts.toml gained the six json rows;
     `types/host_builtin_cast_jed.test`, capability `host.builtin_casts`.
-    - [ ] _follow-on (found in step 9):_ an element-wise array cast through a registered cast's
-      function (a host element, or a registered pair of built-in types) in an index expression or
-      CHECK records no dependency and skips the immutability gate (the walk sees only `reHostFunc`
-      nodes, not a `reArrayCast`'s element function).
-    - [ ] _follow-on (found in step 9, every core):_ an element-wise array cast through a registered
-      cast's function does not mark the statement ineligible for the columnar lanes' attempt, as the
-      scalar host cast does (host-types.md §5.2, cost.md §6.1); decide whether it must.
-    - [ ] _follow-on (found in step 9, every core):_ the registered-cast probe (and the older
-      host-operand probe) resolves an operand, then rewinds only the aggregates it collected when no
-      registered cast applies: parameter flags it set (`nonimmutable`, an inferred parameter type)
-      stay. Reached only when a registered cast reaches the target type; make the rewind complete.
+    - [x] _follow-ons (found in step 9, all three cores):_ an element-wise array cast through a
+      registered cast's function is a call of it (host-types.md §5.2): its dependency is recorded,
+      an index expression requires it `IMMUTABLE`, and it makes the statement ineligible for the
+      columnar attempt; the cast and host-operand probes rewind every piece of resolution state
+      (with `CAST(ROW(…) AS comp)` a converting cast, so its error position holds); and
+      `text = ANY(label[])` no longer crashes Go and Rust (TS answered `42883`).
   - [ ] SIMD column kernels — per-core, any time after step 1; the route per core is an open
     decision (its §14 item 4).
 

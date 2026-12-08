@@ -20,8 +20,6 @@ import {
 import { HostValueRun } from "./host_batch.ts";
 import {
   type AggCtx,
-  aggMark,
-  aggRewind,
   familyMatches,
   familyParamType,
   isAggregateName,
@@ -50,7 +48,7 @@ import {
 import { ctxOf, isAdaptableOperand, unifyArrayElementTypes } from "./kernels.ts";
 import { scalarLayout } from "./layout.ts";
 import { OPERATORS } from "./operators.ts";
-import { bpcharToText, resolve } from "./resolve.ts";
+import { bpcharToText, markProbe, resolve, rewindProbe } from "./resolve.ts";
 import { type ParamTypes, rtName, type Scope } from "./scope.ts";
 import { typeError } from "./store.ts";
 import type { ScalarType } from "./types.ts";
@@ -528,14 +526,14 @@ export function hostSlotArgs(
     if (scope.hostProbes === null) scope.hostProbes = new Map();
     let pr = scope.hostProbes.get(a);
     if (pr === undefined) {
-      const m = aggMark(ag);
+      const m = markProbe(ag, params);
       try {
         pr = { t: resolve(scope, a, null, ag, params).type, ok: true };
       } catch (err) {
         if (!(err instanceof EngineError)) throw err;
         pr = { t: { kind: "null" }, ok: false };
       }
-      aggRewind(ag, m);
+      rewindProbe(ag, params, m);
       scope.hostProbes.set(a, pr);
     }
     const t = pr.t;

@@ -264,9 +264,9 @@ func hostSlotArgs(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) *f
 		// error, perhaps with a type hint the probe lacks), so what the probe collected is dropped.
 		pr, seen := s.hostProbes[a]
 		if !seen {
-			m := ag.mark()
+			m := markProbe(ag, params)
 			_, t, err := resolve(s, *a, nil, ag, params)
-			ag.rewind(m)
+			rewindProbe(ag, params, m)
 			pr = hostProbe{t: t, ok: err == nil}
 			if s.hostProbes == nil {
 				s.hostProbes = map[*exprNode]hostProbe{}

@@ -6,8 +6,9 @@
 // (varbytes, a length) and step64 (int64, a step), flag (the bool class), and tag and scaled, whose
 // class follows their typmod (layout-classes.md §13.7 7i) — with a few functions,
 // casts and an operator, so the corpus can exercise every class's bytes, keys and plans, a host
-// type's unification with a built-in one, and typmods — and six functions with lane kernels
-// (extensibility.md §4.2.1 "Lane kernels"), one or more per lane form — and six aggregates
+// type's unification with a built-in one, and typmods — three functions over the json types, so a
+// preloaded type is a host function's parameter (host-types.md §2.2) — six functions with lane
+// kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane form — and six aggregates
 // (extensibility.md §4.2.3) covering the folding rules. It has no PostgreSQL counterpart.
 package layouts
 
@@ -345,6 +346,29 @@ func functions() []function {
 	add("i16_to_bool", []string{"i16"}, "bool", func(args []jed.Value) (jed.Value, error) {
 		return jed.BoolValue(intArg(args[0]) != 0), nil
 	})
+	// json_size, jsonb_count and path_size take the json types (host-types.md §2.2, §11.1): any
+	// preloaded type may be a host function's parameter.
+	add("json_size", []string{"json"}, "i64", func(args []jed.Value) (jed.Value, error) {
+		// A json value's text, as stored.
+		return jed.IntValue(int64(len(args[0].String()))), nil
+	})
+	add("jsonb_count", []string{"jsonb"}, "i64", func(args []jed.Value) (jed.Value, error) {
+		var n jed.JSONNode
+		if err := args[0].Scan(&n); err != nil {
+			return jed.Value{}, err
+		}
+		switch n.Kind {
+		case jed.JObject:
+			return jed.IntValue(int64(len(n.Obj))), nil
+		case jed.JArray:
+			return jed.IntValue(int64(len(n.Arr))), nil
+		}
+		return jed.IntValue(0), nil
+	})
+	add("path_size", []string{"jsonpath"}, "i64", func(args []jed.Value) (jed.Value, error) {
+		// A jsonpath value's canonical text.
+		return jed.IntValue(int64(len(args[0].String()))), nil
+	})
 	return fs
 }
 
@@ -531,9 +555,10 @@ func componentOf(name string, args []string) string {
 	return ComponentID + "/" + name + "(" + strings.Join(args, ",") + ")"
 }
 
-// Register adds the fourteen types, their functions, the i64/ord64, i64/step64 and boolean/flag casts,
-// the implicit label → text cast, the boolean → decimal and i16 → boolean casts between built-in
-// types, `ord64 + i64`, the six lane-kernel functions and the six aggregates to b.
+// Register adds the fourteen types, their functions, json_size, jsonb_count and path_size, the
+// i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean →
+// decimal and i16 → boolean casts between built-in types, `ord64 + i64`, the six lane-kernel
+// functions and the six aggregates to b.
 func Register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled} {
 		if err := b.RegisterType(t); err != nil {

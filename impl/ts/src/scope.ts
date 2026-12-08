@@ -2106,6 +2106,10 @@ export class ParamTypes {
   lastSubqueryAttemptSafe = false;
   indexContext = false;
   timezoneDeps: TimeZoneDeps = { dynamic: false, zones: [] };
+  // castJournal logs every write resolution makes to the CAST operand types it records (resolve.ts
+  // castOperandTypes, keyed by the operand) with the value it replaced, so a probe can rewind them
+  // (resolve.ts markProbe).
+  castJournal: { e: Expr; prev: ResolvedType | undefined }[] = [];
   noteIndexZone(node: RExpr, env: Environment): void {
     if (this.indexContext) noteIndexZone(this.timezoneDeps, node, env);
   }

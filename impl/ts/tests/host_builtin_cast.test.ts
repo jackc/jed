@@ -1,7 +1,9 @@
 // Host casts between two built-in types (spec/design/layout-classes.md §13.9, host-types.md §5.2):
 // what the corpus (types/host_builtin_cast_jed.test) cannot express — the registration errors and
 // their order, a built-in statement unchanged by registering such casts, and the persisted index
-// dependency across a reopen. Mirrors impl/go/host_builtin_cast_test.go.
+// dependency across a reopen, the same for an element-wise array cast through a registered cast's
+// function, the probe rewind invariant, and the json types at a host signature's other sites. Mirrors
+// impl/go/host_builtin_cast_test.go.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,7 +20,25 @@ import {
   openDatabase,
   type Value,
 } from "../src/lib.ts";
-import { boolValue, decimalValue, render } from "../src/value.ts";
+import type { Expr, Select } from "../src/ast.ts";
+import { scalarColType } from "../src/catalog.ts";
+import { type AggCtx, Engine, type SelectPlan } from "../src/executor.ts";
+import { mergeTimezoneDeps } from "../src/index_dependencies.ts";
+import { jsonbIn } from "../src/json.ts";
+import { parseSQL } from "../src/parser.ts";
+import { Planning, paramIsNull, paramValue } from "../src/plan_params.ts";
+import { castOperandTypeOf, markProbe, rewindProbe, setCastOperandType } from "../src/resolve.ts";
+import { ParamTypes, resolvedTypeOf } from "../src/scope.ts";
+import { execute } from "../src/tooling.ts";
+import {
+  boolValue,
+  decimalValue,
+  intValue,
+  jsonPathValue,
+  jsonValue,
+  jsonbValue,
+  render,
+} from "../src/value.ts";
 import { queryOutcome } from "./util.ts";
 
 const scratch = mkdtempSync(join(tmpdir(), "jed-host-builtin-cast-"));
@@ -301,4 +321,265 @@ test("a bare literal in a store is typed as the store types it", () => {
       );
     }
   }
+});
+
+// An element-wise array cast through a registered cast's function calls the function on every
+// element, so a persisted index expression or CHECK holding one records the function as a dependency,
+// as a call does (host-types.md §5.2), the scalar form's index test over boolean[] → decimal[]. On
+// reopen with the same registration the index and the check are used and maintained; with the
+// function at another version a write is refused (XX002); with the cast no longer registered the
+// expression no longer resolves, so a write that needs it is refused with the array cast's 42804, while
+// a read that does not name it works.
+for (const [name, ddl] of [
+  ["index", "CREATE INDEX t_bd ON t ((ba::decimal[]))"],
+  ["check", "ALTER TABLE t ADD CONSTRAINT first_true CHECK ((ba::decimal[])[1] = 1)"],
+] as const) {
+  test(`an element-wise cast between built-in types is a dependency (${name})`, () => {
+    const path = join(scratch, `builtin_cast_array_${name}.jed`);
+    let db = createDatabase(path, { skipFsync: true, environment: builtinCastEnv(true, 1) });
+    db.execute("CREATE TABLE t (id i64 PRIMARY KEY, ba boolean[])");
+    db.execute("INSERT INTO t VALUES (1, '{t,f}'), (2, '{t}')");
+    db.execute(ddl);
+    db.close();
+
+    db = openDatabase(path, { skipFsync: true, environment: builtinCastEnv(true, 1) });
+    db.execute("INSERT INTO t VALUES (3, '{t,t}')");
+    assert.deepEqual(ids(db, "SELECT id FROM t WHERE ba::decimal[] = '{1,1}'"), [3n]);
+    db.close();
+
+    // The dependency is the function's identity: another version makes the index or the check stale.
+    db = openDatabase(path, { skipFsync: true, environment: builtinCastEnv(true, 2) });
+    assert.equal(
+      stateOf(() => db.execute("INSERT INTO t VALUES (4, '{t}')")),
+      "XX002",
+    );
+    assert.deepEqual(ids(db, "SELECT id FROM t ORDER BY id"), [1n, 2n, 3n]);
+    db.close();
+
+    // The function still registered but not the cast, and then no extension at all.
+    for (const env of [builtinCastEnv(false, 1), new Environment()]) {
+      db = openDatabase(path, { skipFsync: true, environment: env });
+      assert.deepEqual(ids(db, "SELECT id FROM t ORDER BY id"), [1n, 2n, 3n]);
+      assert.equal(
+        stateOf(() => db.execute("INSERT INTO t VALUES (4, '{t}')")),
+        "42804",
+      );
+      db.close();
+    }
+  });
+}
+
+// The admission rules a call meets apply to an element-wise array cast's function (host-types.md
+// §5.2): an index expression needs it IMMUTABLE (42P17), a CHECK or an index needs its component
+// identity (42P17), and a stored generated column refuses it as it refuses a host call (0A000).
+test("an element-wise cast's function meets a call's admission rules", () => {
+  const env = (spec: Partial<HostFunctionSpec>): Environment =>
+    Environment.builder()
+      .registerFunction({
+        ...boolToDecimal("", 1),
+        componentId: undefined,
+        semanticVersion: undefined,
+        volatility: undefined,
+        ...spec,
+      })
+      .registerCast({
+        source: "boolean",
+        target: "decimal",
+        function: "bool_to_decimal",
+        context: "explicit",
+      })
+      .build();
+  const volatileEnv = env({ componentId: "test/bool_to_decimal" });
+  const unversioned = env({ volatility: "immutable" });
+  const setup = "CREATE TABLE t (id i64 PRIMARY KEY, b boolean, ba boolean[])";
+  const session = (e: Environment) => {
+    const s = createMemoryDatabase({ environment: e }).session();
+    s.execute(setup);
+    return s;
+  };
+
+  let s = session(volatileEnv);
+  assert.equal(
+    stateOf(() => s.execute("CREATE INDEX t_bd ON t ((ba::decimal[]))")),
+    "42P17",
+  );
+  // The scalar form, for comparison.
+  assert.equal(
+    stateOf(() => s.execute("CREATE INDEX t_bd ON t ((b::decimal))")),
+    "42P17",
+  );
+  // A CHECK has no volatility gate: a versioned VOLATILE function is admitted.
+  s.execute("ALTER TABLE t ADD CONSTRAINT c CHECK ((ba::decimal[])[1] = 1)");
+
+  s = session(unversioned);
+  assert.equal(
+    stateOf(() => s.execute("CREATE INDEX t_bd ON t ((ba::decimal[]))")),
+    "42P17",
+  );
+  assert.equal(
+    stateOf(() => s.execute("ALTER TABLE t ADD CONSTRAINT c CHECK ((ba::decimal[])[1] = 1)")),
+    "42P17",
+  );
+
+  s = session(builtinCastEnv(true, 1));
+  assert.equal(
+    stateOf(() =>
+      s.execute("ALTER TABLE t ADD COLUMN g decimal[] GENERATED ALWAYS AS (ba::decimal[]) STORED"),
+    ),
+    "0A000",
+  );
+  assert.equal(
+    stateOf(() =>
+      s.execute("ALTER TABLE t ADD COLUMN g decimal GENERATED ALWAYS AS (b::decimal) STORED"),
+    ),
+    "0A000",
+  );
+});
+
+type PlannerInternals = {
+  planSelect(select: Select, parent: null, ctes: [], ptypes: ParamTypes): SelectPlan;
+};
+
+// An uncorrelated subquery whose body casts an array element by element through a registered cast's
+// function is not attempt-safe, as one holding the scalar cast is not (cost.md §6.1, host-types.md
+// §5.2): the cast runs host code a discarded columnar attempt could not take back.
+test("an element-wise cast's function makes a subquery attempt-unsafe", () => {
+  const db = new Engine(builtinCastEnv(true, 1));
+  execute(db, "CREATE TABLE t (id i64 PRIMARY KEY, b boolean, ba boolean[])");
+  execute(db, "INSERT INTO t VALUES (1, true, '{t,f}')");
+  for (const [sql, safe] of [
+    ["SELECT (SELECT ba FROM t WHERE id = 1)", true],
+    ["SELECT (SELECT b::decimal FROM t WHERE id = 1)", false],
+    ["SELECT (SELECT ba::decimal[] FROM t WHERE id = 1)", false],
+    ["SELECT (SELECT ba::text[] FROM t WHERE id = 1)", true],
+  ] as const) {
+    const parsed = parseSQL(sql);
+    assert.equal(parsed.kind, "select");
+    const plan = (db as unknown as PlannerInternals).planSelect(
+      parsed as Select,
+      null,
+      [],
+      new ParamTypes(),
+    );
+    const sub = plan.projections.find((p) => p.kind === "subquery");
+    assert.ok(sub !== undefined && sub.kind === "subquery", `${sql}: no subquery node in the plan`);
+    assert.equal(sub.attemptSafe, safe, `${sql}: attemptSafe`);
+  }
+});
+
+// The probe invariant (markProbe): a probe that does not apply leaves the resolution state exactly as
+// it found it — every field resolution writes, including the arrays it writes in place, the CAST
+// operand types and the planning frame's observations — and a mark rewound twice restores the same
+// state both times.
+test("a probe's rewind restores the resolution state", () => {
+  const planning = Planning.begin();
+  try {
+    const p = new ParamTypes();
+    p.noteCol(0, scalarColType("i32"));
+    const outer: Expr = { kind: "literal", literal: { kind: "null" } };
+    const inner: Expr = { kind: "literal", literal: { kind: "null" } };
+    setCastOperandType(p, outer, resolvedTypeOf("i32"));
+    p.timezoneDeps = { dynamic: false, zones: [{ name: "b", version: "1", checksum: 0 }] };
+    const ag: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+    const snap = () => ({
+      types: p.types.map((t) => (t === null ? null : { ...t })),
+      outer: castOperandTypeOf(outer),
+      inner: castOperandTypeOf(inner),
+      flags: [p.uncacheable, p.nonimmutable, p.attemptUnsafe, p.lastSubqueryAttemptSafe],
+      zones: { dynamic: p.timezoneDeps.dynamic, zones: [...p.timezoneDeps.zones] },
+      frameTypes: planning.probeTypes(),
+      frameFacts: planning.probeFacts(),
+      specs: ag.specs.length,
+    });
+    const before = snap();
+    const m = markProbe(ag, p);
+    for (let round = 1; round <= 2; round++) {
+      // What a probe's resolution may write: a widened and a new parameter type (in place), the
+      // enclosing CAST's operand type and a nested one's, the plan flags, a zone dependency (sorted
+      // in place) and the frame's observations.
+      p.noteCol(0, scalarColType("i64"));
+      p.noteCol(2, scalarColType("i64"));
+      setCastOperandType(p, outer, resolvedTypeOf("i64"));
+      setCastOperandType(p, inner, resolvedTypeOf("i64"));
+      p.uncacheable = p.nonimmutable = p.attemptUnsafe = p.lastSubqueryAttemptSafe = true;
+      mergeTimezoneDeps(p.timezoneDeps, {
+        dynamic: true,
+        zones: [{ name: "a", version: "1", checksum: 0 }],
+      });
+      paramValue(0);
+      paramIsNull(0);
+      ag.specs.push({} as AggCtx["specs"][number]);
+      rewindProbe(ag, p, m);
+      assert.deepEqual(snap(), before, `rewind ${round}`);
+    }
+  } finally {
+    planning.end();
+  }
+});
+
+// json, jsonb and jsonpath are preloaded types, so a host function may return one and a host operator
+// or aggregate may take one (host-types.md §2.2): the corpus's layouts functions
+// (types/host_json_args_jed.test) take them as arguments; here the other sites.
+test("a host function, operator or aggregate over the json types", () => {
+  const b = Environment.builder();
+  const fns: HostFunctionSpec[] = [
+    {
+      name: "mk_jsonb",
+      argTypes: ["i64"],
+      result: "jsonb",
+      kernel: () => jsonbValue(jsonbIn('{"a": 1, "b": [1, 2]}')),
+    },
+    { name: "mk_json", argTypes: ["i64"], result: "json", kernel: () => jsonValue('{"a":  1}') },
+    {
+      name: "mk_path",
+      argTypes: ["i64"],
+      result: "jsonpath",
+      kernel: () => jsonPathValue('$."a"'),
+    },
+    {
+      name: "jb_plus",
+      argTypes: ["jsonb", "i64"],
+      result: "i64",
+      kernel: (a) => {
+        const j = a[0]!;
+        const n = a[1]!;
+        const len = j.kind === "jsonb" && j.node.kind === "array" ? j.node.elements.length : 0;
+        return intValue(BigInt(len) + (n.kind === "int" ? n.int : 0n));
+      },
+    },
+  ];
+  for (const f of fns) b.registerFunction({ ...f, volatility: "immutable" });
+  b.registerOperator({ symbol: "+", function: "jb_plus", left: "jsonb", right: "i64" });
+  b.registerAggregate({
+    name: "jb_count",
+    args: ["jsonb"],
+    state: "i64",
+    result: "i64",
+    step: (st) => intValue((st.kind === "int" ? st.int : 0n) + 1n),
+    initial: intValue(0n),
+  });
+  const s = createMemoryDatabase({ environment: b.build() }).session();
+  s.execute("CREATE TABLE j (id i64 PRIMARY KEY, b jsonb, a json)");
+  s.execute("INSERT INTO j VALUES (1, '[1, 2]', '[3]'), (2, '{}', NULL)");
+  const rows = (sql: string): string => {
+    const o = queryOutcome(s, sql);
+    assert.equal(o.kind, "query", sql);
+    return o.kind === "query"
+      ? o.rows
+          .map((r) => r.map((v) => (v.kind === "null" ? "NULL" : render(v))).join("|"))
+          .join("; ")
+      : "";
+  };
+  for (const [sql, want] of [
+    ["SELECT mk_jsonb(1) -> 'b', jsonb_typeof(mk_jsonb(1))", "[1, 2]|object"],
+    ["SELECT mk_json(1), mk_json(1) -> 'a'", '{"a":  1}|1'],
+    [`SELECT jsonb_path_query_first('{"a": 2}', mk_path(1))`, "2"],
+    ["SELECT b + 1 FROM j ORDER BY id", "3; 1"],
+    ["SELECT '[7]' + 1, '[7]'::jsonb + 2", "2|3"],
+    ["SELECT jb_count(b), jb_count(a::jsonb), jb_count('[1]') FROM j", "2|1|2"],
+  ] as const) {
+    assert.equal(rows(sql), want, sql);
+  }
+  s.execute("INSERT INTO j SELECT 3, mk_jsonb(1), mk_json(1)");
+  assert.equal(rows("SELECT b, a FROM j WHERE id = 3"), '{"a": 1, "b": [1, 2]}|{"a":  1}');
 });

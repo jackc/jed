@@ -90,21 +90,6 @@ func (r *hostRegistry) castsBetweenBuiltins() bool {
 	return r != nil && len(r.builtinCastTargets) > 0
 }
 
-// castSigOf is a resolved type's registry type: sigOfResolved, and the json types, which are built-in
-// scalars of the registry too. ok=false for a type no registry entry names (an array, a composite,
-// an enum, a range, NULL).
-func castSigOf(t resolvedType) (hostSigType, bool) {
-	switch t.kind {
-	case rtJson:
-		return scalarSig(scalarJson), true
-	case rtJsonb:
-		return scalarSig(scalarJsonb), true
-	case rtJsonPath:
-		return scalarSig(scalarJsonPath), true
-	}
-	return sigOfResolved(t)
-}
-
 // registeredBuiltinCast is the registered cast from from to to when both are built-in types and the
 // registry's entry for the pair is registered and applies in ctx; nil otherwise. A registered entry
 // between built-in types exists only for a pair with no preloaded one (host-types.md §5.2), so the
@@ -113,8 +98,8 @@ func registeredBuiltinCast(reg *hostRegistry, from, to resolvedType, ctx CastCon
 	if !reg.castsBetweenBuiltins() {
 		return nil
 	}
-	src, ok1 := castSigOf(from)
-	dst, ok2 := castSigOf(to)
+	src, ok1 := sigOfResolved(from)
+	dst, ok2 := sigOfResolved(to)
 	if !ok1 || !ok2 || !isBuiltinCastSig(src) || !isBuiltinCastSig(dst) || src.equal(dst) {
 		return nil
 	}
@@ -130,7 +115,8 @@ func registeredBuiltinCast(reg *hostRegistry, from, to resolvedType, ctx CastCon
 // for a modified target. done=false leaves the cast to the built-in resolution, which admits the
 // preloaded entries; it runs only when the environment registers a cast between built-in types into
 // T, and then resolves the operand as the built-in resolution would (an untyped literal or parameter
-// keeps the built-in path), rewinding what the probe collected when no registered entry applies.
+// keeps the built-in path), rewinding everything the probe changed when no registered entry applies
+// (probeMark).
 func resolveBuiltinRegisteredCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	reg := hostRegistryOf(s)
 	c := e.Cast
@@ -158,14 +144,14 @@ func resolveBuiltinRegisteredCast(s *scope, e exprNode, ag *aggCtx, params *para
 		t := scalarInt32
 		ctx = &t
 	}
-	m := ag.mark()
+	m := markProbe(ag, params)
 	rinner, ity, err := resolve(s, in, ctx, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, true, err
 	}
 	hc := registeredBuiltinCast(reg, ity, resolvedTypeOf(target), CastExplicit)
 	if hc == nil {
-		ag.rewind(m)
+		rewindProbe(ag, params, m)
 		return nil, resolvedType{}, false, nil
 	}
 	params.attemptUnsafe = true

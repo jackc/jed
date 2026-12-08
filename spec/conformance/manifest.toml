@@ -1205,6 +1205,10 @@ id = "host.builtin_casts"
 description = "A host cast between two built-in types (spec/design/layout-classes.md §13.9, host-types.md §5.2): a registered explicit or assignment cast for a pair casts.toml leaves without a cast (the layouts extension's boolean → decimal explicit and i16 → boolean assignment). CAST and ::, a store in its context (INSERT … SELECT, an INSERT … VALUES expression, UPDATE, ON CONFLICT DO UPDATE), element-wise over arrays of the pair, the typmod step on a modified target (numeric(p,s)), and a dependency of a persisted index expression, as every registered cast. It reconciles no comparison and unifies nothing; a pair still without a cast stays 42804. No format change. Builds on host.types."
 
 [[capability]]
+id = "host.json_args"
+description = "A host function over the json types (spec/design/host-types.md §2.2, §11.1): a host function may declare json, jsonb or jsonpath as a parameter, as every preloaded type, and its slot takes a column, a domain over the type, a cast or an expression of the type, a bare string literal read by the type's input (malformed json 22P02, a malformed path 42601), NULL and a bind parameter — the layouts extension's json_size(json), jsonb_count(jsonb) and path_size(jsonpath). No format change. Builds on host.types."
+
+[[capability]]
 id = "host.lane_kernels"
 description = "Host functions registered with a lane kernel (spec/design/extensibility.md §4.2.1 \"Lane kernels\", layout-classes.md §13.6): each argument arrives as a typed column of its layout class (bool, int16/int32/int64 — a date, timestamp, time or integer host type as its integer — float32/float64, bytes(n) with a stride, varbytes as a blob and ends) and the results are written to an output lane of the result class. Rows, cost and errors are a batch kernel's at every prefetch site: strict NULL handling, the declared cost per call, and a failure at a row (the prefix rule) raised at that row, an earlier row's error from another expression winning. Exercised through the layouts extension's lane_* functions. No format change. Builds on host.types."
 

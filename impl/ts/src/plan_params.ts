@@ -94,6 +94,32 @@ export function noteParamType(idx0: number, ty: ColType | null): void {
   if (ty !== null) f.types[idx0] = ty;
 }
 
+// FrameMark is the planning frame's observations before a resolution probe (resolve.ts markProbe):
+// the frame itself, and copies of what a resolution writes into it (the types in place).
+export type FrameMark = {
+  frame: Frame | undefined;
+  types: (ColType | null)[];
+  sensitive: boolean;
+  nullRead: boolean;
+};
+
+// markFrame records the current frame's observations.
+export function markFrame(): FrameMark {
+  const f = top();
+  if (f === undefined) return { frame: undefined, types: [], sensitive: false, nullRead: false };
+  return { frame: f, types: [...f.types], sensitive: f.sensitive, nullRead: f.nullRead };
+}
+
+// rewindFrame restores the observations markFrame recorded, in the frame it recorded them from. The
+// types are copied again, so a mark rewound twice restores the same state each time.
+export function rewindFrame(m: FrameMark): void {
+  const f = m.frame;
+  if (f === undefined) return;
+  f.types = [...m.types];
+  f.sensitive = m.sensitive;
+  f.nullRead = m.nullRead;
+}
+
 function hasNull(values: Value[]): boolean {
   return values.some((v) => v.kind === "null");
 }

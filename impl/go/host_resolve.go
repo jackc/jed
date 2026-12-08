@@ -173,9 +173,9 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 		}
 		// A probe of the operand's type: whichever path resolves the operator resolves the operand
 		// again, so what the probe collected is dropped.
-		m := ag.mark()
+		m := markProbe(ag, params)
 		_, t, err := resolve(s, e, nil, ag, params)
-		ag.rewind(m)
+		rewindProbe(ag, params, m)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -187,20 +187,20 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 	// Each attempt that falls through is discarded and the next resolves the operands again, so
 	// what it collected is dropped first.
 	var builtinErr error
-	m := ag.mark()
+	m := markProbe(ag, params)
 	if !hostOperand {
 		r, t, err := resolveBuiltinBinary(s, b, ag, params)
 		if err == nil || !isOperatorMismatch(err) {
 			return r, t, err
 		}
 		builtinErr = err
-		ag.rewind(m)
+		rewindProbe(ag, params, m)
 	}
 	r, t, ok, err := resolveHostOperator(s, b, ag, params)
 	if err != nil || ok {
 		return r, t, err
 	}
-	ag.rewind(m)
+	rewindProbe(ag, params, m)
 	if hostOperand {
 		return resolveBuiltinBinary(s, b, ag, params)
 	}
@@ -384,14 +384,14 @@ func resolveCastFromHost(s *scope, reg *hostRegistry, e exprNode, ag *aggCtx, pa
 	if _, isArr := cutArraySuffix(c.TypeName); isArr {
 		return nil, resolvedType{}, false, nil
 	}
-	m := ag.mark()
+	m := markProbe(ag, params)
 	rinner, ity, err := resolve(s, in, nil, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, true, err
 	}
 	if ity.kind != rtHost {
 		// Not a host operand: the built-in cast resolves it again, so drop what this probe collected.
-		ag.rewind(m)
+		rewindProbe(ag, params, m)
 		return nil, resolvedType{}, false, nil
 	}
 	target, tm, err := resolveTypeAndTypmod(c.TypeName, c.TypeMod)
@@ -413,7 +413,7 @@ func resolveCastFromHost(s *scope, reg *hostRegistry, e exprNode, ag *aggCtx, pa
 		node, err := castToText(rinner, ity, target, tm.VarcharLen, params)
 		return node, resolvedType{kind: rtText}, true, err
 	}
-	ag.rewind(m)
+	rewindProbe(ag, params, m)
 	return nil, resolvedType{}, false, nil
 }
 
@@ -524,7 +524,8 @@ func reconcileHostArrayComparison(s *scope, rl *rExpr, lt resolvedType, ra *rExp
 	case toR != nil:
 		return hostCastNode(reg, toR, rl), *at.elem, ra, at
 	case toL != nil:
-		elem := hostColType(lt.host)
+		// The cast's target is the left operand's type, a built-in one (label → text) or a host one.
+		elem := toL.target.colType()
 		node := &rExpr{kind: reArrayCast, operand: ra, castElem: &elem, hostElemMode: hostElemCall, hostElemFn: toL.fn}
 		e := lt
 		return rl, lt, node, resolvedType{kind: rtArray, elem: &e}
@@ -646,13 +647,13 @@ const (
 // resolveHostArrayCast completes an element-wise array cast with a host element on either side:
 // a registered cast of the element pair (any context — this is an explicit cast), else
 // text[] → H[] by the input or H[] → text[] by the output, else 42804 (host-types.md §5).
-func resolveHostArrayCast(s *scope, from resolvedType, elemCol colType, to resolvedType, node *rExpr) (*rExpr, error) {
+func resolveHostArrayCast(s *scope, from resolvedType, elemCol colType, to resolvedType, node *rExpr, params *paramTypes) (*rExpr, error) {
 	reg := hostRegistryOf(s)
 	src, ok1 := sigOfResolved(from)
 	dst, ok2 := sigOfResolved(to)
 	if ok1 && ok2 {
 		if c := reg.cast(src, dst); c != nil {
-			node.hostElemMode, node.hostElemFn = hostElemCall, c.fn
+			setHostElemCall(node, c.fn, params)
 			return node, nil
 		}
 	}
@@ -674,6 +675,16 @@ func resolveHostArrayCast(s *scope, from resolvedType, elemCol colType, to resol
 		return node, nil
 	}
 	return nil, typeError(fmt.Sprintf("cannot cast %s[] to %s[]", rtName(from), rtName(to)))
+}
+
+// setHostElemCall makes the element-wise array cast node convert each element by the registered
+// cast function fn. The cast calls fn, so the statement is not attempt-safe (cost.md §6.1), as for
+// the scalar cast (host-types.md §5.2).
+func setHostElemCall(node *rExpr, fn int, params *paramTypes) {
+	node.hostElemMode, node.hostElemFn = hostElemCall, fn
+	if params != nil {
+		params.attemptUnsafe = true
+	}
 }
 
 // evalHostArrayCast converts every present element of an array by the node's host element mode.

@@ -75,7 +75,7 @@ pub(crate) use autoname::*;
 mod create_table_as;
 mod ddl;
 mod generated;
-pub(crate) use ddl::IndexDeriveSkip;
+pub(crate) use ddl::{IndexDeriveSkip, rexpr_calls_host};
 pub(crate) use generated::*;
 mod index_dependencies;
 pub(crate) use index_dependencies::*;

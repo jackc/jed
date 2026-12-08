@@ -3124,15 +3124,15 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       assert.equal(run(db, q), want, q);
       assert.equal(saw[fn], kind, `${q}: the inline value`);
     }
-    // A json-, jsonb- or jsonpath-typed expression argument does not resolve, as before the entries
-    // (resolvedToScalar has no case for them; the TODO.md follow-on of layout-classes step 6a).
-    for (const q of [
-      "SELECT json_kind(a) FROM t",
-      `SELECT json_kind('{"x" : 1}'::json)`,
-      "SELECT jsonb_kind(b) FROM t",
-      "SELECT jsonpath_kind('$.a'::jsonpath)",
-    ]) {
-      assert.match(run(db, q), /^ERROR 42883:/, q);
+    // A json-, jsonb- or jsonpath-typed expression argument reaches the function as that type
+    // (host-types.md §2.2): a jsonpath cast is read by jsonpath's input into its canonical text.
+    for (const [q, want] of [
+      ["SELECT json_kind(a) FROM t", '{"k": 1, "k": 2}'],
+      [`SELECT json_kind('{"x" : 1}'::json)`, '{"x" : 1}'],
+      ["SELECT jsonb_kind(b) FROM t", '{"a": 2, "z": 1}'],
+      ["SELECT jsonpath_kind('$ . a'::jsonpath)", '$."a"'],
+    ] as const) {
+      assert.equal(run(db, q), want, q);
     }
     const one = (sql: string): Value => [...db.query(sql)][0]![0]!;
     const doc = one("SELECT to_doc('[1]')");

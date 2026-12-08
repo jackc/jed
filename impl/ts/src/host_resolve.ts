@@ -19,8 +19,6 @@ import {
   bareStringLiterals,
   Engine,
   type AggCtx,
-  aggMark,
-  aggRewind,
   type RExpr,
   type ResolvedType,
   resolveCoercedHostCall,
@@ -57,9 +55,11 @@ import {
   castToText,
   deriveTypmod,
   enumCastError,
+  markProbe,
   resolve,
   resolveArg,
   resolveBuiltinBinary,
+  rewindProbe,
 } from "./resolve.ts";
 import { ParamTypes, resolvedTypeOf, rtName, Scope } from "./scope.ts";
 import {
@@ -91,12 +91,25 @@ export function hostTypeNamed(reg: HostFunctions | null, name: string): HostType
   return preloadedNamed(name) ?? reg?.hostType(name) ?? null;
 }
 
-// sigOfResolved maps a resolved type to a host signature type; null for a container, NULL or any
-// type no host signature can name. A preloaded type is named by its built-in scalar (host-types.md
-// §2.2: a host function declares `uuid` as it declares any built-in type).
+// sigOfResolved maps a resolved type to a host signature type, the type a registry entry (a host
+// function's parameter or result, a cast's source or target) names: every preloaded type, the json
+// types included (host-types.md §2.2), and every host type. null for a container, NULL or any type no
+// host signature can name (an enum, a composite). A preloaded type is named by its built-in scalar (a
+// host function declares `uuid` as it declares any built-in type). The json types are mapped here, not
+// by resolvedToScalar, whose callers read a scalar for rules the json types take no part in.
 export function sigOfResolved(t: ResolvedType): HostSig | null {
-  if (t.kind === "host") return t.t.scalar ?? t.t;
-  return resolvedToScalar(t);
+  switch (t.kind) {
+    case "host":
+      return t.t.scalar ?? t.t;
+    case "json":
+      return "json";
+    case "jsonb":
+      return "jsonb";
+    case "jsonpath":
+      return "jsonpath";
+    default:
+      return resolvedToScalar(t);
+  }
 }
 
 // sigResolved is a signature type as a resolved expression type.
@@ -293,17 +306,17 @@ export function resolveBinaryWithHosts(
     // again, so what the probe collected is dropped. Only a host-registered type is a host operand:
     // a preloaded one (bytea, uuid) is a built-in type and resolves built-in first
     // (extensibility.md §4.2.2, host-types.md §2.2).
-    const m = aggMark(ag);
+    const m = markProbe(ag, params);
     try {
       const t = resolve(scope, e, null, ag, params).type;
       if (t.kind === "host" && !t.t.preloaded()) hostOperand = true;
     } finally {
-      aggRewind(ag, m);
+      rewindProbe(ag, params, m);
     }
   }
   // Each attempt that falls through is discarded and the next resolves the operands again, so what
   // it collected is dropped first.
-  const m = aggMark(ag);
+  const m = markProbe(ag, params);
   let builtinErr: unknown = null;
   if (!hostOperand) {
     try {
@@ -312,11 +325,11 @@ export function resolveBinaryWithHosts(
       if (!isOperatorMismatch(err)) throw err;
       builtinErr = err;
     }
-    aggRewind(ag, m);
+    rewindProbe(ag, params, m);
   }
   const r = resolveHostOperator(scope, op, lhs, rhs, ag, params);
   if (r !== null) return r;
-  aggRewind(ag, m);
+  rewindProbe(ag, params, m);
   if (hostOperand) return resolveBuiltinBinary(scope, op, lhs, rhs, ag, params);
   throw builtinErr;
 }
@@ -391,22 +404,6 @@ setBuiltinOperatorAcceptsHook((symbol: string, left: ScalarType, right: ScalarTy
 
 // ---- casts -----------------------------------------------------------------------------------
 
-// castSigOf is a resolved type's cast registry type: sigOfResolved, and the json types, which are
-// built-in scalars of the registry too. null for a type no registry entry names (an array, a
-// composite, an enum, a range, NULL).
-export function castSigOf(t: ResolvedType): HostSig | null {
-  switch (t.kind) {
-    case "json":
-      return "json";
-    case "jsonb":
-      return "jsonb";
-    case "jsonpath":
-      return "jsonpath";
-    default:
-      return sigOfResolved(t);
-  }
-}
-
 // registeredBuiltinCast is the registered cast from `from` to `to` when both are built-in types and
 // the registry's entry for the pair is registered and applies in ctx; null otherwise. A registered
 // entry between built-in types exists only for a pair with no preloaded one (host-types.md §5.2), so
@@ -418,8 +415,8 @@ export function registeredBuiltinCast(
   ctx: CastContext,
 ): HostCastEntry | null {
   if (reg === null || !reg.castsBetweenBuiltins()) return null;
-  const src = castSigOf(from);
-  const dst = castSigOf(to);
+  const src = sigOfResolved(from);
+  const dst = sigOfResolved(to);
   if (
     src === null ||
     dst === null ||
@@ -439,7 +436,8 @@ export function registeredBuiltinCast(
 // modified target. null leaves the cast to the built-in resolution, which admits the preloaded
 // entries; it runs only when the environment registers a cast between built-in types into T, and then
 // resolves the operand as the built-in resolution would (an untyped literal or parameter keeps the
-// built-in path), rewinding what the probe collected when no registered entry applies.
+// built-in path), rewinding everything the probe changed when no registered entry applies
+// (markProbe).
 function resolveBuiltinRegisteredCast(
   scope: Scope,
   e: Expr & { kind: "cast" },
@@ -462,11 +460,11 @@ function resolveBuiltinRegisteredCast(
   const [target, typmod, varcharLen, temporal] = resolved;
   // The operand's context is the built-in resolution's: a boolean target types its operand as i32.
   const ctx: ScalarType | null = isBool(target) ? "i32" : null;
-  const m = aggMark(ag);
+  const m = markProbe(ag, params);
   const r = resolve(scope, inner, ctx, ag, params);
   const hc = registeredBuiltinCast(reg, r.type, resolvedTypeOf(target), "explicit");
   if (hc === null) {
-    aggRewind(ag, m);
+    rewindProbe(ag, params, m);
     return null;
   }
   params.attemptUnsafe = true;
@@ -614,12 +612,12 @@ export function resolveHostCast(
   if (e.typeName.endsWith("[]")) return null;
   // Only an operand that resolves to a host type takes this path; resolving any other operand here
   // would resolve it twice, so peek only at a column-shaped or call-shaped one.
-  const m = aggMark(ag);
+  const m = markProbe(ag, params);
   const r = resolve(scope, inner, null, ag, params);
   const ity = r.type;
   if (ity.kind !== "host") {
     // Not a host operand: the built-in cast resolves it again, so drop what this probe collected.
-    aggRewind(ag, m);
+    rewindProbe(ag, params, m);
     return null;
   }
   const [target, typmod, varcharLen, temporal] = resolveTypeAndTypmod(e.typeName, e.typeMod);
@@ -645,7 +643,7 @@ export function resolveHostCast(
     return { node: castToText(r.node, ity, target, varcharLen, params), type: { kind: "text" } };
   }
   // No cast: the built-in resolution reports it, so drop what this probe collected.
-  aggRewind(ag, m);
+  rewindProbe(ag, params, m);
   return null;
 }
 
@@ -749,10 +747,11 @@ export function reconcileHostArrayComparison(
   const reg = hostRegistryOf(scope);
   if (toR !== null || toL !== null) params.attemptUnsafe = true;
   if (toR !== null) return { rl: hostCastNode(reg!, toR, p.rl), lt: elem, ra: p.ra, at: p.at };
-  if (toL !== null && p.lt.kind === "host") {
+  if (toL !== null) {
+    // The cast's target is the left operand's type, a built-in one (label → text) or a host one.
     const node: RExpr = {
       kind: "arrayCast",
-      toElem: hostColType(p.lt.t),
+      toElem: sigColType(toL.target),
       operand: p.ra,
       typmod: null,
       hostElem: "call",
@@ -858,6 +857,18 @@ export function applyHostStoreCasts(
   }
 }
 
+// hostElemCall makes the element-wise array cast node convert each element by the registered cast
+// function fn. The cast calls fn, so the statement is not attempt-safe (cost.md §6.1), as for the
+// scalar cast (host-types.md §5.2).
+export function hostElemCall(
+  node: RExpr & { kind: "arrayCast" },
+  fn: number,
+  params: ParamTypes,
+): RExpr {
+  params.attemptUnsafe = true;
+  return { ...node, hostElem: "call", hostFn: fn };
+}
+
 // resolveHostArrayCast completes an element-wise array cast with a host element on either side: a
 // registered cast of the element pair (any context — this is an explicit cast), else text[] → H[] by
 // the input or H[] → text[] by the output, else 42804 (host-types.md §5).
@@ -867,13 +878,14 @@ export function resolveHostArrayCast(
   elemCol: ColType,
   to: ResolvedType,
   node: RExpr & { kind: "arrayCast" },
+  params: ParamTypes,
 ): RExpr {
   const reg = hostRegistryOf(scope);
   const src = sigOfResolved(from);
   const dst = sigOfResolved(to);
   if (reg !== null && src !== null && dst !== null) {
     const c = reg.cast(src, dst);
-    if (c !== null) return { ...node, hostElem: "call", hostFn: c.fn };
+    if (c !== null) return hostElemCall(node, c.fn, params);
   }
   const elemHost = colTypeHost(elemCol);
   const toTextLike =

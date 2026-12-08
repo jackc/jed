@@ -6,8 +6,9 @@
 // and step64 (int64, a step), flag (the bool class), and tag and scaled, whose class follows their
 // typmod (layout-classes.md §13.7 7i) — with a few functions, casts and an operator,
 // so the corpus can exercise every class's bytes, keys and plans, a host type's unification with a
-// built-in one, and typmods — and six functions with lane kernels (extensibility.md §4.2.1 "Lane
-// kernels"), one or more per lane form — and six aggregates (extensibility.md §4.2.3) covering the
+// built-in one, and typmods — three functions over the json types, so a preloaded type is a host
+// function's parameter (host-types.md §2.2) — six functions with lane kernels (extensibility.md
+// §4.2.1 "Lane kernels"), one or more per lane form — and six aggregates (extensibility.md §4.2.3) covering the
 // folding rules. It has no PostgreSQL
 // counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
 // errors.
@@ -300,6 +301,32 @@ function functions(): Fn[] {
     decimalValue(Decimal.fromBigInt(boolArg(args[0]!) ? 1n : 0n)),
   );
   add("i16_to_bool", ["i16"], "bool", (args) => boolValue(intArg(args[0]!) !== 0n));
+  // json_size, jsonb_count and path_size take the json types (host-types.md §2.2, §11.1): any
+  // preloaded type may be a host function's parameter.
+  add("json_size", ["json"], "i64", (args) => {
+    const v = args[0]!;
+    if (v.kind !== "json") throw new Error("json_size: not a json value");
+    // A json value's text, as stored, in UTF-8 bytes.
+    return intValue(BigInt(UTF8_ENCODER.encode(v.text).length));
+  });
+  add("jsonb_count", ["jsonb"], "i64", (args) => {
+    const v = args[0]!;
+    if (v.kind !== "jsonb") throw new Error("jsonb_count: not a jsonb value");
+    switch (v.node.kind) {
+      case "object":
+        return intValue(BigInt(v.node.members.length));
+      case "array":
+        return intValue(BigInt(v.node.elements.length));
+      default:
+        return intValue(0n);
+    }
+  });
+  add("path_size", ["jsonpath"], "i64", (args) => {
+    const v = args[0]!;
+    if (v.kind !== "jsonpath") throw new Error("path_size: not a jsonpath value");
+    // A jsonpath value's canonical text, in UTF-8 bytes.
+    return intValue(BigInt(UTF8_ENCODER.encode(v.text).length));
+  });
   return fs;
 }
 
@@ -532,9 +559,10 @@ function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
 }
 
-// registerLayouts adds the fourteen types, their functions, the i64/ord64, i64/step64 and boolean/flag
-// casts, the implicit label → text cast, the boolean → decimal and i16 → boolean casts between built-in
-// types, `ord64 + i64`, the six lane-kernel functions and the six aggregates to b.
+// registerLayouts adds the fourteen types, their functions, json_size, jsonb_count and path_size, the
+// i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean → decimal
+// and i16 → boolean casts between built-in types, `ord64 + i64`, the six lane-kernel functions and the
+// six aggregates to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [

@@ -8681,13 +8681,9 @@ fn projects_only_columns(plan: &SelectPlan) -> bool {
 }
 
 /// Whether the plan's projections or WHERE call a host function, by the walk index dependencies use
-/// (`estimator_expression_children`).
+/// (`walk_host_calls`).
 fn calls_host_function(plan: &SelectPlan) -> bool {
-    fn calls(expr: &RExpr) -> bool {
-        matches!(expr, RExpr::HostFunc { .. })
-            || estimator_expression_children(expr).into_iter().any(calls)
-    }
-    plan.filter.get().is_some_and(calls) || plan.projections.iter().any(calls)
+    plan.filter.get().is_some_and(rexpr_calls_host) || plan.projections.iter().any(rexpr_calls_host)
 }
 
 pub(crate) fn pull_streaming_scan_eligible(plan: &SelectPlan) -> bool {

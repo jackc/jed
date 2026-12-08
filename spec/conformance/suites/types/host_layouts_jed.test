@@ -4,7 +4,7 @@
 # takes every byte rule of the built-in type of its class, so its plans and costs are those of a
 # built-in table of the same shape; the paired tables below check that. jed-only (the extension
 # has no PostgreSQL counterpart); cross-core-checked.
-# requires: host.types, types.composite, ddl.composite_key, types.domain, func.array_containment, host.operators, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gist_index, ddl.gist_scalar_index, ddl.exclusion_constraint, query.gist_scan, query.gist_scalar_scan, maintenance.analyze, query.set_returning, dml.insert_select, ddl.unique, ddl.foreign_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_no_from, query.where_eq, query.order_by, query.limit, query.group_by, query.aggregates, query.distinct, query.explain, query.join_inner, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.uuid, types.bytea, types.text, types.array, resource.cost_metering
+# requires: host.types, types.composite, ddl.check, ddl.index_expr, expr.array_subscript, ddl.composite_key, types.domain, func.array_containment, host.operators, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.gist_index, ddl.gist_scalar_index, ddl.exclusion_constraint, query.gist_scan, query.gist_scalar_scan, maintenance.analyze, query.set_returning, dml.insert_select, ddl.unique, ddl.foreign_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_no_from, query.where_eq, query.order_by, query.limit, query.group_by, query.aggregates, query.distinct, query.explain, query.join_inner, cast.explicit, cast.string_literal, types.i16, types.i32, types.i64, types.uuid, types.bytea, types.text, types.array, resource.cost_metering
 # load-extension: layouts
 
 # ---- input, output, and the class checks ---------------------------------------------------------
@@ -337,6 +337,27 @@ SELECT xs, ys FROM arr ORDER BY id
 {010203}
 {#5,#-6}
 {aabbcc,ddeeff}
+
+# An array cast through a registered cast's function (ord64 → i64 via ord_value) calls it on each
+# element: in an index expression or a CHECK the function is a persisted dependency, as a call is
+# (host-types.md §5.2).
+statement ok
+CREATE TABLE arc (id i32 PRIMARY KEY, xs ord64[], CHECK ((xs::i64[])[1] > 0))
+
+statement ok
+CREATE INDEX arc_x ON arc ((xs::i64[]))
+
+statement ok
+INSERT INTO arc VALUES (1, '{#1,#2}'), (2, '{#3}'), (3, NULL)
+
+statement error 23514
+INSERT INTO arc VALUES (4, '{#-1,#5}')
+
+query IT nosort
+SELECT id, xs::i64[] FROM arc WHERE xs::i64[] = '{3}'
+----
+2
+{3}
 
 # A plain i64 into an ord64 column takes the assignment cast.
 statement ok

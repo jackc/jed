@@ -11,11 +11,17 @@ pub(crate) fn host_registry<'a>(scope: &Scope<'a>) -> &'a ExtensionRegistry {
     scope.catalog.session.env.functions()
 }
 
-/// A resolved type as a host signature type; `None` for a container, NULL or any type no host
-/// signature can name.
+/// A resolved type as a host signature type, the type a registry entry (a host function's parameter
+/// or result, a cast's source or target) names: every preloaded type, the json types included
+/// (host-types.md §2.2), and every host type. `None` for a container, NULL or any type no host
+/// signature can name (an enum, a composite). The json types are mapped here, not by
+/// `resolved_to_scalar`, whose callers read a scalar for rules the json types take no part in.
 pub(crate) fn sig_of_resolved(t: &ResolvedType) -> Option<SigType> {
     match t {
         ResolvedType::Host(h) => Some(SigType::of_entry(h)),
+        ResolvedType::Json => Some(SigType::Scalar(ScalarType::Json)),
+        ResolvedType::Jsonb => Some(SigType::Scalar(ScalarType::Jsonb)),
+        ResolvedType::JsonPath => Some(SigType::Scalar(ScalarType::JsonPath)),
         _ => resolved_to_scalar(t).map(SigType::Scalar),
     }
 }
@@ -240,9 +246,9 @@ pub(crate) fn resolve_binary(
         }
         // A probe of the operand's type: whichever path resolves the operator resolves the operand
         // again, so what the probe collected is dropped.
-        let m = agg.mark();
+        let m = mark_probe(agg, params);
         let probed = resolve(scope, e, None, agg, params);
-        agg.rewind(m);
+        rewind_probe(agg, params, &m);
         let (_, t) = probed?;
         // A preloaded type (bytea, uuid) is a built-in type: the built-in operators take it first
         // (extensibility.md §4.2.2, layout-classes.md §13.7).
@@ -252,19 +258,19 @@ pub(crate) fn resolve_binary(
     }
     // Each attempt that falls through is discarded and the next resolves the operands again, so
     // what it collected is dropped first.
-    let m = agg.mark();
+    let m = mark_probe(agg, params);
     let mut builtin_err = None;
     if !host_operand {
         match resolve_builtin_binary(scope, op, lhs, rhs, agg, params) {
             Err(err) if is_operator_mismatch(&err) => builtin_err = Some(err),
             r => return r,
         }
-        agg.rewind(m);
+        rewind_probe(agg, params, &m);
     }
     if let Some(r) = resolve_host_operator(scope, op, lhs, rhs, agg, params)? {
         return Ok(r);
     }
-    agg.rewind(m);
+    rewind_probe(agg, params, &m);
     match builtin_err {
         Some(err) => Err(err),
         None => resolve_builtin_binary(scope, op, lhs, rhs, agg, params),
@@ -403,11 +409,11 @@ pub(crate) fn resolve_host_cast(
     if type_name.ends_with("[]") {
         return Ok(None);
     }
-    let m = agg.mark();
+    let m = mark_probe(agg, params);
     let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
     let ResolvedType::Host(src) = &ity else {
         // Not a host operand: the built-in cast resolves it again, so drop what this probe collected.
-        agg.rewind(m);
+        rewind_probe(agg, params, &m);
         return Ok(None);
     };
     let (target, tm) = resolve_type_and_typmod(type_name, type_mod)?;
@@ -430,20 +436,8 @@ pub(crate) fn resolve_host_cast(
         let node = cast_to_text(rinner, ity.clone(), target, tm.varchar_len, params)?;
         return Ok(Some((node, ResolvedType::Text)));
     }
-    agg.rewind(m);
+    rewind_probe(agg, params, &m);
     Ok(None)
-}
-
-/// A resolved type's registry type ([`sig_of_resolved`], and the json types, which are built-in
-/// scalars of the cast registry too); `None` for a type no registry entry names (an array, a
-/// composite, an enum, a range, NULL).
-pub(crate) fn cast_sig_of(t: &ResolvedType) -> Option<SigType> {
-    match t {
-        ResolvedType::Json => Some(SigType::Scalar(ScalarType::Json)),
-        ResolvedType::Jsonb => Some(SigType::Scalar(ScalarType::Jsonb)),
-        ResolvedType::JsonPath => Some(SigType::Scalar(ScalarType::JsonPath)),
-        _ => sig_of_resolved(t),
-    }
 }
 
 /// The registered cast from `from` to `to` when both are built-in types and the cast registry's
@@ -459,8 +453,8 @@ pub(crate) fn registered_builtin_cast<'a>(
     if !registry.hosts.casts_between_builtins() {
         return None;
     }
-    let src = cast_sig_of(from)?;
-    let dst = cast_sig_of(to)?;
+    let src = sig_of_resolved(from)?;
+    let dst = sig_of_resolved(to)?;
     if !is_builtin_cast_sig(&src) || !is_builtin_cast_sig(&dst) || src == dst {
         return None;
     }
@@ -476,8 +470,8 @@ pub(crate) fn registered_builtin_cast<'a>(
 /// target. `Ok(None)` leaves the cast to the built-in resolution, which admits the preloaded
 /// entries. It runs only when the environment registers a cast between built-in types into the
 /// target, and then resolves the operand as the built-in resolution would (an untyped literal or
-/// parameter, and a bare NULL, keep the built-in path), rewinding what the probe collected when no
-/// registered entry applies.
+/// parameter, and a bare NULL, keep the built-in path), rewinding everything the probe changed when
+/// no registered entry applies ([`ProbeMark`]).
 pub(crate) fn resolve_builtin_registered_cast(
     scope: &Scope,
     inner: &Expr,
@@ -503,11 +497,11 @@ pub(crate) fn resolve_builtin_registered_cast(
     };
     // The operand's context is the built-in resolution's: a boolean target types its operand as i32.
     let ctx = target.is_bool().then_some(ScalarType::Int32);
-    let m = agg.mark();
+    let m = mark_probe(agg, params);
     let (rinner, ity) = resolve(scope, inner, ctx, agg, params)?;
     let to = resolved_type_of(target);
     let Some(hc) = registered_builtin_cast(registry, &ity, &to, CastContext::Explicit) else {
-        agg.rewind(m);
+        rewind_probe(agg, params, &m);
         return Ok(None);
     };
     params.attempt_unsafe = true;
@@ -760,12 +754,11 @@ pub(crate) fn reconcile_host_array_comparison(
         }
         (None, Some(to_l)) => {
             params.attempt_unsafe = true;
-            let ResolvedType::Host(h) = &lt else {
-                unreachable!("a cast converting the elements targets the left operand's host type")
-            };
+            // The cast's target is the left operand's type, a built-in one (label → text) or a
+            // host one.
             let node = RExpr::ArrayCast {
                 inner: Box::new(ra),
-                to_elem: Some(ColType::Host(HostUse::of(h.clone()))),
+                to_elem: Some(sig_col_type(registry, &to_l.target)),
                 typmod: None,
                 host: Some(HostElemCast::Call(to_l.func)),
             };
@@ -886,7 +879,9 @@ pub(crate) fn apply_host_store_casts(
 
 /// Complete an element-wise array cast with a host element on either side: a registered cast of
 /// the element pair (any context — this is an explicit cast), else `text[] → H[]` by the input or
-/// `H[] → text[]` by the output, else 42804 (host-types.md §5).
+/// `H[] → text[]` by the output, else 42804 (host-types.md §5). A cast through a registered cast's
+/// function calls it on every element, so the statement is not attempt-safe (cost.md §6.1), as for
+/// the scalar cast (host-types.md §5.2).
 pub(crate) fn resolve_host_array_cast(
     scope: &Scope,
     from: &ResolvedType,
@@ -894,6 +889,7 @@ pub(crate) fn resolve_host_array_cast(
     to: &ResolvedType,
     inner: RExpr,
     typmod: Option<Box<Typmod>>,
+    params: &mut ParamTypes,
 ) -> Result<RExpr> {
     let registry = host_registry(scope);
     let node = |mode| RExpr::ArrayCast {
@@ -905,6 +901,7 @@ pub(crate) fn resolve_host_array_cast(
     if let (Some(src), Some(dst)) = (sig_of_resolved(from), sig_of_resolved(to))
         && let Some(c) = registry.hosts.cast(&src, &dst)
     {
+        params.attempt_unsafe = true;
         return Ok(node(Some(HostElemCast::Call(c.func))));
     }
     match (from, elem_col) {

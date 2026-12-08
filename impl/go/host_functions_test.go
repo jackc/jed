@@ -2985,9 +2985,13 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 	if v := oneVal(t, s, `SELECT to_doc('[1]')`); v.Kind() != ValJSON || v.HostTypeName() != "" || v.String() != "[1]" {
 		t.Fatalf("to_doc = %v (%v), want the inline json", v, v.Kind())
 	}
-	// A Go host function over jsonpath registers but no argument reaches it, as before the entry
-	// (a TODO.md follow-on of layout-classes step 6a: resolvedToScalar has no case for it).
-	wantErr(t, s, "SELECT jsonpath_kind('$.a')", "42883")
+	// A Go host function over jsonpath takes a path, a bare string literal read by jsonpath's input
+	// into its canonical text (host-types.md §2.2).
+	for _, q := range []string{`SELECT jsonpath_kind('$.a')`, `SELECT jsonpath_kind('$ . a'::jsonpath)`} {
+		if v := oneVal(t, s, q); v.String() != `$."a"` {
+			t.Fatalf("%s = %v, want the canonical path", q, v)
+		}
+	}
 	for _, q := range []string{"SELECT a FROM t", "SELECT b FROM t", "SELECT aa[1] FROM t", "SELECT ba[1] FROM t"} {
 		if v := oneVal(t, s, q); v.HostTypeName() != "" || v.isPreloadedBody() || (v.Kind() != ValJSON && v.Kind() != ValJSONB) {
 			t.Fatalf("%s = %v (%v), want an inline json value", q, v, v.Kind())

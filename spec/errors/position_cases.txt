@@ -1857,6 +1857,14 @@ code: 42804
 position: 31
 hint: You will need to rewrite or cast the expression.
 
+# A ROW(…) cast to a composite type converts (an anonymous record into a named type), though its
+# fields are cast one by one and the ROW never resolves as one value.
+case: CAST of a ROW constructor to a composite type
+setup: CREATE TYPE c AS (a int, b int)
+run: SELECT 1 WHERE CAST(ROW(1, 2) AS c)
+code: 42804
+position: 16
+
 # --- CREATE TYPE field type ------------------------------------------------------------------------
 # PostgreSQL's DefineCompositeType resolves field types without a parse state: no position.
 
