@@ -28,7 +28,12 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 73 # v73: a host type descriptor at a use with a typmod (flags bit 5) records the class that use stores
+VERSION = 74 # v74: a per-file type directory — catalog group 10 holds one entry per scalar type the catalog
+# references (u16 component_len ‖ component_id ‖ u32 version ‖ u8 class ‖ [u8 n] ‖ u8 flags ‖ [pairs]), and
+# every scalar type reference is code 26 ‖ u16 directory index ‖ i32 typmod; the scalar codes and the code-25
+# host descriptor are retired; values, leaves, keys and pages are unchanged (format.md *Type directory entry*,
+# *Type reference*; ../design/layout-classes.md §13.8).
+# v73: a host type descriptor at a use with a typmod (flags bit 5) records the class that use stores
 # in, which a type's class rule may make differ from the class of its uses without one — within one lane
 # value: an integer class for an integer type, varbytes or bytes(n) for a bytes type. Every byte rule of that
 # use follows the recorded class; no byte layout changes (../design/host-types.md §2.5, §8;
@@ -528,13 +533,8 @@ end
 
 WIDTH = { "i16" => 2, "i32" => 4, "i64" => 8, "timestamp" => 8, "timestamptz" => 8,
           "date" => 4, "time" => 8 }.freeze
-TYPECODE = { "i16" => 1, "i32" => 2, "i64" => 3, "text" => 4, "boolean" => 5, "decimal" => 6,
-             "bytea" => 7, "uuid" => 8, "timestamp" => 9, "timestamptz" => 10, "interval" => 11,
-             "f64" => 12, "f32" => 13, "date" => 16, "json" => 18, "jsonb" => 19,
-             "bpchar" => 23, "time" => 24 }.freeze
-CODETYPE = TYPECODE.invert.freeze
-# The text-shaped scalars: `bpchar` (code 23, v60) takes every byte rule of `text` (code 4) — the
-# u32 typmod slot, the value codec, the leaf tag, large values — except the key (format.md v60).
+# The text-shaped scalars: `bpchar` (v60) takes every byte rule of `text` — the value codec, the leaf
+# tag, large values — except the key (format.md v60).
 TEXT_LIKE = %w[text bpchar].freeze
 
 # An array (T[]) column type is the element type's string with a trailing "[]" (spec/design/array.md
@@ -587,41 +587,6 @@ end
 # interval qualifier code (spec/types/datetime_units.toml, 0 = none — always 0 for a timestamp) and
 # `precision` 0..6 or nil.
 def temporal(fields: 0, precision: nil) = { fields: fields, precision: precision }
-
-TEMPORAL_TYPES = %w[timestamp timestamptz time interval].freeze
-NO_TEMPORAL_PRECISION = 0xFF
-
-# The v43 temporal typmod slot of a timestamp/timestamptz (u8 precision) or interval (u8 fields ‖ u8
-# precision) column or field; empty for every other type.
-def temporal_typmod_bytes(type, tm)
-  prec = tm&.dig(:precision) || NO_TEMPORAL_PRECISION
-  case type
-  when "timestamp", "timestamptz", "time" then [prec].pack("C")
-  when "interval" then [tm&.dig(:fields) || 0, prec].pack("CC")
-  else "".b
-  end
-end
-
-# Decode the slot temporal_typmod_bytes writes (nil = no typmod); an out-of-range precision or an
-# unknown qualifier code is corrupt.
-def decode_temporal_typmod(type, buf, pos)
-  return [nil, pos] unless TEMPORAL_TYPES.include?(type)
-
-  fields = 0
-  if type == "interval"
-    fb, pos = take(buf, pos, 1)
-    fields = fb.getbyte(0)
-    raise "unknown interval qualifier #{fields}" if fields > 13
-  end
-  pb, pos = take(buf, pos, 1)
-  prec = pb.getbyte(0)
-  raise "invalid temporal precision #{prec}" unless prec == NO_TEMPORAL_PRECISION || prec <= 6
-
-  precision = prec == NO_TEMPORAL_PRECISION ? nil : prec
-  return [nil, pos] if fields.zero? && precision.nil?
-
-  [temporal(fields: fields, precision: precision), pos]
-end
 
 # A composite-type field (format.md *Composite-type entry*, v9): a name + type (a scalar string,
 # or a composite type NAME for a nested composite) + NOT NULL flag + decimal typmod / varchar(n) len.
@@ -805,9 +770,7 @@ def host_use_name(h) = h[:typmod] ? "#{h[:name]}(#{h[:typmod]})" : h[:name]
 # letters. Its B-tree key image is the key under bytea-terminated-escape.
 HOST_KEYS = { "icase" => ->(body) { body.b.tr("A-Z", "a-z") } }.freeze
 
-HOST_TYPE_CODE = 25
 HOST_FLAG_GIST = 0x40
-HOST_FLAG_TYPMOD = 0x20
 
 # The built-in type a host type's bytes are, by its class (host-types.md §8): bytea for varbytes, the
 # integer of an integer class, boolean for bool (v71); for bytes(n), uuid at n = 16, the integer of that width at n = 2, 4 or 8
@@ -826,17 +789,6 @@ end
 # fixed n-byte leaf slot, the bytes themselves as an unframed key (so a primary-key member is elided).
 def bytes_n_width(type) = type.is_a?(String) && type =~ /\Abytes\((\d+)\)\z/ ? Regexp.last_match(1).to_i : nil
 
-# The descriptor bytes: u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version ‖ u8 class
-# ‖ u8 n (class bytes only) ‖ u8 flags ‖ i32 typmod (flags bit 5 only, v70).
-def host_descriptor(h)
-  out = u16(h[:name].bytesize) + h[:name].b + u16(h[:component].bytesize) + h[:component].b + u32(h[:version])
-  out << [h[:cls]].pack("C")
-  out << [h[:width]].pack("C") if h[:cls] == HOST_CLASS_BYTES
-  out << [(h[:gist] ? HOST_FLAG_GIST : 0) | (h[:typmod] ? HOST_FLAG_TYPMOD : 0) | h[:kind]].pack("C")
-  out << [h[:typmod]].pack("l>") if h[:typmod]
-  out
-end
-
 # The built-in type names and aliases a host type may not take (host-types.md §2): every scalar and
 # range id and alias of spec/types/, and the parser-only names.
 def builtin_type_names
@@ -850,46 +802,6 @@ def builtin_type_names
     end
     names.to_set
   end
-end
-
-# Decode a descriptor (inverse of host_descriptor), validating it as a reader must: the name a
-# lowercase identifier of at most 63 bytes that is no built-in type name, the component non-empty.
-def read_host_descriptor(buf, pos)
-  name, pos = take_str(buf, pos)
-  component, pos = take_str(buf, pos)
-  vb, pos = take(buf, pos, 4)
-  cb, pos = take(buf, pos, 1)
-  cls = cb.getbyte(0)
-  raise "host type #{name}: class #{cls} is not one a host may claim" unless
-    [HOST_CLASS_VARBYTES, HOST_CLASS_BOOL, HOST_CLASS_BYTES, *HOST_INT_CLASSES.keys].include?(cls)
-
-  width = nil
-  if cls == HOST_CLASS_BYTES
-    wb, pos = take(buf, pos, 1)
-    width = wb.getbyte(0)
-    raise "host type #{name}: bytes width 0" if width.zero?
-  end
-  fb, pos = take(buf, pos, 1)
-  flags = fb.getbyte(0)
-  kind = flags & 0x1F
-  raise "host type #{name}: flags #{flags}" unless (flags & ~(HOST_FLAG_GIST | HOST_FLAG_TYPMOD | 0x1F)).zero?
-
-  typmod = nil
-  if flags.anybits?(HOST_FLAG_TYPMOD)
-    tb, pos = take(buf, pos, 4)
-    typmod = tb.unpack1("l>")
-    raise "host type #{name}: negative typmod #{typmod}" if typmod.negative?
-  end
-  raise "host type #{name}: kind #{kind}" unless kind.zero? ||
-    ([HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE].include?(kind) && cls == HOST_CLASS_VARBYTES)
-  raise "host type #{name}: a GiST opclass on an integer or bool class" if flags.anybits?(HOST_FLAG_GIST) &&
-                                                                           (HOST_INT_CLASSES.key?(cls) || cls == HOST_CLASS_BOOL)
-  raise "invalid host type name #{name.inspect}" unless name.b.match?(/\A[a-z_][a-z0-9_]*\z/) && name.bytesize <= 63
-  raise "host type name #{name.inspect} is a built-in type name" if builtin_type_names.include?(name)
-  raise "host type #{name} has an empty component id" if component.empty?
-
-  [htype(name, component, vb.unpack1("N"), cls: cls, width: width, gist: flags.anybits?(HOST_FLAG_GIST), kind: kind,
-         typmod: typmod), pos]
 end
 
 # The host types the decoder has met, keyed by name: every use of a name must carry one identity (a
@@ -934,6 +846,343 @@ def erase_host_member(m, htypes = HOST_TYPES)
   h = host_type_of(element ? m[:type].delete_suffix("[]") : m[:type], htypes) or return m
   t = host_class_type(h)
   m.merge(type: element ? "#{t}[]" : t, host: h)
+end
+
+# --- the type directory (v74, format.md *Type directory entry*, *Type reference*; layout-classes.md §13.8)
+#
+# Catalog group 10 holds one entry per scalar type the catalog's references name, preloaded or host,
+# keyed by the type's name. A reference is code 26 ‖ u16 index ‖ i32 typmod, the index the entry's
+# 0-based rank in the group's key order. A preloaded type's entry has the empty component id, version 1,
+# its class's code and its scalars.toml rules as flags; a host type's is its identity. When flags bit 5
+# is set, pairs i32 typmod ‖ u8 class ‖ [u8 n] follow, ascending by typmod: the class each typmod the
+# references use stores in where it differs from the entry's class (7i).
+
+TYPE_REF_SCALAR = 26
+PRELOADED_TYPE_VERSION = 1
+TYPE_DIR_FLAG_PAIRS = 0x20
+INTERVAL_NO_PRECISION = 0xFFFF
+
+# The class codes of ../types/layout_classes.toml, by id.
+def layout_class_codes
+  @layout_class_codes ||= begin
+    codes = {}
+    id = nil
+    File.read(File.join(__dir__, "../types/layout_classes.toml")).each_line do |line|
+      id = Regexp.last_match(1) if line =~ /\Aid\s*=\s*"([^"]+)"/
+      codes[id] = Regexp.last_match(1).to_i if line =~ /\Acode\s*=\s*(\d+)/ && id
+    end
+    codes.freeze
+  end
+end
+
+# The preloaded types (../types/scalars.toml, one [[type]] each) as directory identities, by name: class
+# code and n (bytes(n) only), and flags from the type's rules — custom equality, order and key set bits
+# 0–2, no equality and no order bits 3–4 (§13.8 item 3).
+def preloaded_types
+  @preloaded_types ||= begin
+    types = {}
+    cur = nil
+    flush = lambda do
+      next unless cur
+
+      cls = cur[:class]
+      width = nil
+      if cls =~ /\Abytes\((\d+)\)\z/
+        width = Regexp.last_match(1).to_i
+        cls = "bytes"
+      end
+      flags = 0
+      flags |= 0x01 if cur[:equality] == "custom"
+      flags |= 0x02 if cur[:order] == "custom"
+      flags |= 0x04 if cur[:key] == "custom"
+      flags |= 0x08 if cur[:equality] == "none"
+      flags |= 0x10 if cur[:order] == "none"
+      types[cur[:id]] = { name: cur[:id], component: "", version: PRELOADED_TYPE_VERSION,
+                          cls: layout_class_codes.fetch(cls), width: width, flags: flags }
+    end
+    File.read(File.join(__dir__, "../types/scalars.toml")).each_line do |line|
+      if line.start_with?("[[type]]")
+        flush.call
+        cur = {}
+      elsif cur && line =~ /\A(id|class|equality|order|key)\s*=\s*"([^"]+)"/
+        cur[Regexp.last_match(1).to_sym] = Regexp.last_match(2)
+      end
+    end
+    flush.call
+    types.freeze
+  end
+end
+
+# The interval qualifier codes of ../types/datetime_units.toml → the qualifier's least field.
+def interval_qualifier_least
+  @interval_qualifier_least ||= File.read(File.join(__dir__, "../types/datetime_units.toml"))
+                                    .scan(/\{ code = (\d+), name = "[^"]+", least = "([a-z]+)"/)
+                                    .to_h { |c, l| [c.to_i, l] }.freeze
+end
+
+# A preloaded type's typmod, packed into a reference's i32 from a member's typmod hash (§13.8 item 5);
+# −1 for none and for every type that takes none.
+def pack_typmod(type, tm)
+  tm ||= {}
+  case type
+  when "text", "bpchar" then tm[:varchar_len] || -1
+  when "decimal" then tm[:precision] ? (tm[:precision] << 16) | ((tm[:scale] || 0) & 0xFFFF) : -1
+  when "timestamp", "timestamptz", "time" then tm.dig(:temporal, :precision) || -1
+  when "interval"
+    fields = tm.dig(:temporal, :fields) || 0
+    prec = tm.dig(:temporal, :precision)
+    fields.zero? && prec.nil? ? -1 : (fields << 16) | (prec || INTERVAL_NO_PRECISION)
+  else -1
+  end
+end
+
+# The typmod hash a preloaded type's packed typmod stands for (inverse of pack_typmod); a value that is
+# not one pack_typmod writes for the type is corrupt.
+def unpack_typmod(type, v)
+  none = { precision: nil, scale: nil, varchar_len: nil, temporal: nil }
+  return none if v == -1
+
+  case type
+  when "text", "bpchar"
+    raise "invalid #{type} typmod #{v}" unless v.between?(1, 10_485_760)
+
+    none.merge(varchar_len: v)
+  when "decimal"
+    p = v >> 16
+    s = [v & 0xFFFF].pack("n").unpack1("s>")
+    raise "invalid decimal typmod #{v}" unless p.between?(1, 1000) && s.between?(-1000, 1000)
+
+    none.merge(precision: p, scale: s)
+  when "timestamp", "timestamptz", "time"
+    raise "invalid #{type} typmod #{v}" unless v.between?(0, 6)
+
+    none.merge(temporal: temporal(precision: v))
+  when "interval"
+    fields = v >> 16
+    prec = v & 0xFFFF
+    raise "invalid interval typmod #{v}" if fields.zero? && prec == INTERVAL_NO_PRECISION
+    raise "invalid interval typmod #{v}" unless prec == INTERVAL_NO_PRECISION || prec <= 6
+    unless fields.zero?
+      least = interval_qualifier_least[fields] or raise "invalid interval typmod #{v}"
+      raise "invalid interval typmod #{v}" if prec != INTERVAL_NO_PRECISION && least != "second"
+    end
+    none.merge(temporal: temporal(fields: fields, precision: prec == INTERVAL_NO_PRECISION ? nil : prec))
+  else
+    raise "type #{type} takes no typmod, the reference has #{v}"
+  end
+end
+
+# A class code and its n: n only for bytes(n).
+def dir_class(cls, width) = [cls, cls == HOST_CLASS_BYTES ? width : nil]
+
+def dir_class_bytes(cls, width)
+  out = [cls].pack("C")
+  out << [width].pack("C") if cls == HOST_CLASS_BYTES
+  out
+end
+
+# A host type use's directory identity: the registered type's (HOST_TYPES, whose cls is the class of a
+# use without a typmod), with the GiST opclass flag and the kind bits.
+def host_ident(h)
+  t = HOST_TYPES[h[:name]] || h
+  cls, width = dir_class(t[:cls], t[:width])
+  { name: h[:name], component: h[:component], version: h[:version], cls: cls, width: width,
+    flags: (h[:gist] ? HOST_FLAG_GIST : 0) | h[:kind] }
+end
+
+# The directory of a catalog being encoded. A collecting directory records each reference's identity
+# and the class of each typmod it uses, and writes index 0; build! turns it into the writing directory,
+# which writes each name's rank, and returns its entries as [key, body] records.
+class TypeDirectory
+  def initialize
+    @uses = {}
+    @index = nil
+  end
+
+  def ref(ident, typmod, use_cls, use_width)
+    out = [TYPE_REF_SCALAR].pack("C")
+    if @index
+      out << u16(@index.fetch(ident[:name])) << [typmod].pack("l>")
+      return out
+    end
+    u = (@uses[ident[:name]] ||= { ident: ident, pairs: {} })
+    raise "type #{ident[:name]} is referenced with two identities" unless u[:ident] == ident
+
+    use = dir_class(use_cls, use_width)
+    if typmod >= 0 && use != [ident[:cls], ident[:width]]
+      raise "type #{ident[:name]}(#{typmod}) is referenced with two classes" if u[:pairs].key?(typmod) && u[:pairs][typmod] != use
+
+      u[:pairs][typmod] = use
+    end
+    out << u16(0) << [typmod].pack("l>")
+  end
+
+  def build!
+    names = @uses.keys.sort_by(&:b)
+    raise "more than 65535 scalar types" if names.size > 0xFFFF
+
+    @index = names.each_with_index.to_h
+    names.map do |n|
+      u = @uses[n]
+      id = u[:ident]
+      body = u16(id[:component].bytesize) + id[:component].b + u32(id[:version]) + dir_class_bytes(id[:cls], id[:width])
+      pairs = u[:pairs].sort_by(&:first)
+      body << [id[:flags] | (pairs.empty? ? 0 : TYPE_DIR_FLAG_PAIRS)].pack("C")
+      unless pairs.empty?
+        body << u16(pairs.size)
+        pairs.each { |tm, (cls, width)| body << [tm].pack("l>") << dir_class_bytes(cls, width) }
+      end
+      [cat_key(CAT_TYPEDIR, n), body]
+    end
+  end
+end
+
+$tdir = nil
+
+# The reference of a preloaded type `type` (a scalars.toml id) declared with the typmod hash `tm`.
+def scalar_ref(type, tm = {})
+  id = preloaded_types.fetch(type) { raise "no preloaded type #{type}" }
+  $tdir.ref(id, pack_typmod(type, tm), id[:cls], id[:width])
+end
+
+# The reference of a host type use (host_type_of's hash): its typmod, and the class it stores in.
+def host_ref(h) = $tdir.ref(host_ident(h), h[:typmod] || -1, h[:cls], h[:width])
+
+# --- reading the directory
+
+# One directory entry's body, validated as a reader must (§13.8): a preloaded entry must be the preloaded
+# type exactly (a mismatch is unavailable — a Go/Rust/TS open reports XX002 or a placeholder; the
+# reference reader rejects it), a host entry a valid host identity; pairs only on a plain (kind 0,
+# no GiST) type, ascending, non-negative, each a class other than the entry's and of its lane value.
+def decode_type_dir_entry(name, body)
+  component, pos = take_str(body, 0)
+  vb, pos = take(body, pos, 4)
+  cb, pos = take(body, pos, 1)
+  cls = cb.getbyte(0)
+  raise "type #{name}: unknown class #{cls}" unless layout_class_codes.value?(cls)
+
+  width = nil
+  if cls == HOST_CLASS_BYTES
+    wb, pos = take(body, pos, 1)
+    width = wb.getbyte(0)
+    raise "type #{name}: bytes width 0" if width.zero?
+  end
+  fb, pos = take(body, pos, 1)
+  flags = fb.getbyte(0)
+  raise "type #{name}: reserved flag bit 7" if flags.anybits?(0x80)
+
+  pairs = {}
+  if flags.anybits?(TYPE_DIR_FLAG_PAIRS)
+    nb, pos = take(body, pos, 2)
+    raise "type #{name}: a pair flag with no pairs" if nb.unpack1("n").zero?
+
+    prev = nil
+    nb.unpack1("n").times do
+      tb, pos = take(body, pos, 4)
+      tm = tb.unpack1("l>")
+      raise "type #{name}: a negative pair typmod" if tm.negative?
+      raise "type #{name}: pairs are not ascending" if prev && tm <= prev
+
+      prev = tm
+      pc, pos = take(body, pos, 1)
+      pcls = pc.getbyte(0)
+      pw = nil
+      if pcls == HOST_CLASS_BYTES
+        pwb, pos = take(body, pos, 1)
+        pw = pwb.getbyte(0)
+        raise "type #{name}: bytes width 0" if pw.zero?
+      end
+      raise "type #{name}: pair class #{pcls} is not one a host may claim" unless
+        [HOST_CLASS_VARBYTES, HOST_CLASS_BOOL, HOST_CLASS_BYTES, *HOST_INT_CLASSES.keys].include?(pcls)
+      raise "type #{name}: a pair names the entry's class" if [pcls, pw] == [cls, width]
+      raise "type #{name}: a pair class of another lane value" if host_lane_value(pcls) != host_lane_value(cls)
+
+      pairs[tm] = [pcls, pw]
+    end
+  end
+  raise "trailing bytes in the type directory entry #{name}" unless pos == body.bytesize
+
+  name = name.dup.force_encoding("UTF-8")
+  component = component.force_encoding("UTF-8")
+  kind = flags & 0x1F
+  gist = flags.anybits?(HOST_FLAG_GIST)
+  slot = { name: name, component: component, version: vb.unpack1("N"), cls: cls, width: width, flags: flags & ~TYPE_DIR_FLAG_PAIRS,
+           pairs: pairs, used: false, typmods: Set.new }
+  if component.empty?
+    want = preloaded_types[name] or raise "type #{name}: an empty component id on a type that is not preloaded"
+    got = slot.slice(:name, :component, :version, :cls, :width, :flags)
+    raise "type #{name}: the directory entry differs from the preloaded type" unless got == want
+    raise "type #{name}: class-rule pairs on a preloaded type" unless pairs.empty?
+
+    return slot.merge(preloaded: true)
+  end
+  raise "invalid host type name #{name.inspect}" unless name.b.match?(/\A[a-z_][a-z0-9_]*\z/) && name.bytesize <= 63
+  raise "host type name #{name.inspect} is a built-in type name" if builtin_type_names.include?(name)
+  raise "host type #{name}: class #{cls} is not one a host may claim" unless
+    [HOST_CLASS_VARBYTES, HOST_CLASS_BOOL, HOST_CLASS_BYTES, *HOST_INT_CLASSES.keys].include?(cls)
+  raise "host type #{name}: kind #{kind}" unless kind.zero? ||
+    ([HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE].include?(kind) && cls == HOST_CLASS_VARBYTES)
+  raise "host type #{name}: a GiST opclass on an integer or bool class" if gist && (HOST_INT_CLASSES.key?(cls) || cls == HOST_CLASS_BOOL)
+  raise "host type #{name}: class-rule pairs on a custom-key, non-comparable or GiST type" if !pairs.empty? && (kind != 0 || gist)
+
+  slot.merge(preloaded: false, gist: gist, kind: kind)
+end
+
+# The directory a catalog read is decoding against (decode_catalog reads group 10 first).
+$read_dir = []
+
+# Read a reference after its code byte 26 → [type string, typmod hash, host use or nil, pos]. A host use
+# is registered (register_read_host_type) and its type string is its use name, erased later.
+def read_type_ref(buf, pos)
+  ib, pos = take(buf, pos, 2)
+  tb, pos = take(buf, pos, 4)
+  idx = ib.unpack1("n")
+  typmod = tb.unpack1("l>")
+  slot = $read_dir[idx] or raise "type reference #{idx} past the directory's #{$read_dir.size} entries"
+  raise "type reference typmod #{typmod}" if typmod < -1
+
+  slot[:used] = true
+  if slot[:preloaded]
+    return [slot[:name], unpack_typmod(slot[:name], typmod), nil, pos]
+  end
+
+  slot[:typmods] << typmod if typmod >= 0
+  cls, width = slot[:pairs].fetch(typmod, [slot[:cls], slot[:width]])
+  h = htype(slot[:name], slot[:component], slot[:version], cls: cls, width: width, gist: slot[:gist], kind: slot[:kind],
+                                                           typmod: typmod >= 0 ? typmod : nil)
+  register_read_host_type(h)
+  [host_use_name(h), { precision: nil, scale: nil, varchar_len: nil, temporal: nil }, h, pos]
+end
+
+# Read a code-26 reference (the code byte included) that carries no typmod: a range element or a
+# function signature's type.
+def read_plain_type_ref(buf, pos, what)
+  cb, pos = take(buf, pos, 1)
+  raise "#{what}: type code #{cb.getbyte(0)} is not a type reference" unless cb.getbyte(0) == TYPE_REF_SCALAR
+
+  type, _tm, h, pos2 = read_type_ref(buf, pos)
+  raise "#{what}: a type modifier" unless buf.byteslice(pos + 2, 4).unpack1("l>") == -1
+
+  [type, h, pos2]
+end
+
+# Read a range's element reference (code 17 already consumed) → [range name, pos].
+def read_range_elem(buf, pos)
+  type, h, pos = read_plain_type_ref(buf, pos, "range element")
+  raise "type #{type} is not a range element subtype" if h
+
+  [RANGE_ELEM.key(type) || raise("type #{type} is not a range element subtype"), pos]
+end
+
+# After a whole catalog is read: every entry is used, and every pair's typmod is one a reference uses.
+def check_type_directory!
+  $read_dir.each do |s|
+    raise "type directory entry #{s[:name]} is used by no reference" unless s[:used]
+
+    s[:pairs].each_key do |tm|
+      raise "type #{s[:name]}: a pair for typmod #{tm}, which no reference uses" unless s[:typmods].include?(tm)
+    end
+  end
 end
 
 # The inet example extension's body (host-types.md §11): family ‖ network ‖ bits ‖ address, from the
@@ -1790,7 +2039,7 @@ HOST_INET_TABLE = {
                        col("tags", "inet[]"), col("e", "endpoint")],
              indexes: [{ name: "t_a", cols: [1], kind: "gist" },
                        { name: "t_masklen", cols: [{ expr: "masklen ( a )" }],
-                         host_deps: [{ name: "masklen", arg_types: [HOST_TYPES["inet"]], result: 2,
+                         host_deps: [{ name: "masklen", arg_types: [HOST_TYPES["inet"]], result: "i32",
                                        component_id: "jed.example/inet/masklen(inet)", semantic_version: 0 }] }],
              rows: [[1, inet_body("192.168.1.5/24"), cidr_body("192.168.1.0/24"),
                      [inet_body("10.0.0.1"), inet_body("::1")], [inet_body("10.1.2.3"), 80]],
@@ -1979,6 +2228,27 @@ HOST_CLASS_RULE_TABLE = {
            { name: "d", columns: [col("id", "i32", pk: true), col("t", "tag(3)", default_expr: "'x'"),
                                   col("s", "scaled(4)", default: nil), col("n", "scaled", default: 5)],
              rows: [[1, "x  ", nil, 5], [2, "x  ", nil, 5]] }]
+}.freeze
+
+# The type directory golden (v74, format.md *Type directory entry*; layout-classes.md §13.8): every kind
+# of reference in one catalog, so the directory's numbering is pinned across uses — a host type with a
+# class-rule pair (tag(3) stores as bytes(3), tag(2) as bytes(2), its entry varbytes) and one without a
+# typmod (scaled), varchar(n), numeric(p,s), an interval qualifier with a precision, timestamp(p), an
+# array of varchar(n), a range (whose element shares timestamp's entry), a composite's numeric and host
+# fields, and a domain over char(n).
+TYPE_DIRECTORY_TABLE = {
+  types: [ctype("tdpair", [field("q", "decimal", precision: 6, scale: 2), field("h", "tag(2)")]),
+          dtype("tdcode", "bpchar", varchar_len: 3)],
+  tables: [{ name: "t",
+             columns: [col("id", "i32", pk: true), col("name", "text", varchar_len: 8),
+                       col("amt", "decimal", precision: 10, scale: 2),
+                       col("iv", "interval", temporal: temporal(fields: 10, precision: 2)),
+                       col("ts", "timestamp", temporal: temporal(precision: 3)), col("tz", "timestamptz"),
+                       col("tags", "text[]", varchar_len: 4), col("r", "tsrange"), col("p", "tdpair"),
+                       col("c", "tdcode"), col("k", "tag(3)"), col("sc", "scaled")],
+             rows: [[1, "alpha", "12.50", [0, 1, 7_384_500_000], 1_704_110_400_125_000, nil, %w[ab cd], nil,
+                     ["1.50", bytes2_i16("a ")], "xy ", "ab ", nil],
+                    [2, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil]] }]
 }.freeze
 
 # The malformed-time source (v66): row 2's v is 12:34:56, which the forge overwrites with
@@ -2265,7 +2535,7 @@ HOSTFUNC_CHECK_TABLE = {
   checks: [
     { name: "t_a_check", expr: "a <> 0" },
     { name: "t_a_check1", expr: "geo_hash ( a ) > 0",
-      host_deps: [{ name: "geo_hash", arg_types: [3], result: 3,
+      host_deps: [{ name: "geo_hash", arg_types: ["i64"], result: "i64",
                     component_id: "com.example/geo_hash", semantic_version: 1 }] }
   ],
   rows: []
@@ -2276,7 +2546,7 @@ HOSTFUNC_INDEX_TABLE = {
   columns: [col("id", "i64", pk: true), col("a", "i64")],
   indexes: [
     { name: "t_geo_idx", cols: [{ expr: "geo_hash ( a )" }],
-      host_deps: [{ name: "geo_hash", arg_types: [3], result: 3,
+      host_deps: [{ name: "geo_hash", arg_types: ["i64"], result: "i64",
                     component_id: "com.example/geo_hash", semantic_version: 1 }] }
   ],
   rows: []
@@ -3365,6 +3635,8 @@ FIXTURES = ([
     tables: HOST_BOOL_TABLE[:tables] },
   { file: "host_class_rule_table.jed", page_size: 1024, types: HOST_CLASS_RULE_TABLE[:types],
     tables: HOST_CLASS_RULE_TABLE[:tables] },
+  { file: "type_directory_table.jed", page_size: 1024, types: TYPE_DIRECTORY_TABLE[:types],
+    tables: TYPE_DIRECTORY_TABLE[:tables] },
   { file: "decimal_wide_table.jed", page_size: 1024, types: DECIMAL_WIDE_TABLE[:types],
     tables: DECIMAL_WIDE_TABLE[:tables] },
   { file: "array_composite_table.jed", page_size: 256,
@@ -3870,57 +4142,21 @@ def encode_jsonb_body(node)
   end
 end
 
-# An array column's ELEMENT-TYPE descriptor (spec/design/array.md §3): the element's type code,
-# then (for a composite element) its name. v1 elements are scalars. Mutates `out`.
-# `tm` is the declaration's typmod hash (:precision/:scale, :varchar_len, :temporal) — for an array,
-# its element's (v59, ../design/array.md §13), written after a scalar element code that takes one.
+# An array column's ELEMENT-TYPE descriptor (spec/design/array.md §3): code 21 or 14 and the name for
+# an enum or composite element, else the element's type reference (v74, code 26 ‖ u16 index ‖ i32
+# typmod) — a preloaded or a host type. Mutates `out`. `tm` is the declaration's typmod hash
+# (:precision/:scale, :varchar_len, :temporal, or :host) — for an array, its element's (v59,
+# ../design/array.md §13).
 def push_array_element_type(out, elem_type, tm = {})
   if (h = tm[:host] || host_type_of(elem_type))
-    out << [HOST_TYPE_CODE].pack("C") << host_descriptor(h) # a host element (v67)
+    out << host_ref(h) # a host element (v67)
   elsif enum_labels(elem_type)
     out << [21].pack("C") << u16(elem_type.bytesize) << elem_type.b # an enum element (v57)
   elsif composite_fields(elem_type)
     out << [14].pack("C") << u16(elem_type.bytesize) << elem_type.b
   else
-    out << [TYPECODE.fetch(elem_type)].pack("C")
-    out << scalar_typmod_bytes(elem_type, tm)
+    out << scalar_ref(elem_type, tm)
   end
-end
-
-# A scalar's typmod slot: decimal u16 precision ‖ u16 scale, text u32 varchar_max_len, the v43
-# temporal slot; empty for any other type.
-def scalar_typmod_bytes(type, tm)
-  out = +"".b
-  out << u16(tm[:precision] || 0) << i16(tm[:scale] || 0) if type == "decimal"
-  out << u32(tm[:varchar_len] || 0) if TEXT_LIKE.include?(type)
-  out << temporal_typmod_bytes(type, tm[:temporal])
-  out
-end
-
-# A persisted decimal typmod (v61): precision 0 (unconstrained, scale 0) or 1..1000, and an i16
-# scale -1000..1000 independent of the precision (../design/decimal.md §2).
-def valid_decimal_typmod?(p, s) = p.zero? ? s.zero? : (p <= 1000 && s.between?(-1000, 1000))
-
-# Decode the slot scalar_typmod_bytes writes -> [{precision:, scale:, varchar_len:, temporal:}, pos].
-def decode_scalar_typmod(type, buf, pos)
-  precision = scale = varchar_len = nil
-  if type == "decimal"
-    pb, pos = take(buf, pos, 2)
-    sb, pos = take(buf, pos, 2)
-    p = pb.unpack1("n")
-    s = sb.unpack1("s>")
-    raise "invalid decimal typmod" unless valid_decimal_typmod?(p, s)
-
-    precision = p.zero? ? nil : p
-    scale = p.zero? ? nil : s
-  end
-  if TEXT_LIKE.include?(type)
-    vb, pos = take(buf, pos, 4)
-    n = vb.unpack1("N")
-    varchar_len = n.zero? ? nil : n
-  end
-  tm, pos = decode_temporal_typmod(type, buf, pos)
-  [{ precision: precision, scale: scale, varchar_len: varchar_len, temporal: tm }, pos]
 end
 
 # Decode an array's element-type descriptor (inverse of push_array_element_type) -> the element type
@@ -3932,15 +4168,11 @@ def read_array_element_type(buf, pos)
     nl, pos = take(buf, pos, 2)
     name, pos = take(buf, pos, nl.unpack1("n"))
     [name, { precision: nil, scale: nil, varchar_len: nil, temporal: nil }, pos]
-  elsif code == HOST_TYPE_CODE
-    # A host element (v67): the descriptor; the element type is the host type's name, erased later.
-    h, pos = read_host_descriptor(buf, pos)
-    register_read_host_type(h)
-    [host_use_name(h), { precision: nil, scale: nil, varchar_len: nil, temporal: nil }, pos]
-  else
-    type = CODETYPE.fetch(code)
-    tm, pos = decode_scalar_typmod(type, buf, pos)
+  elsif code == TYPE_REF_SCALAR
+    type, tm, _h, pos = read_type_ref(buf, pos)
     [type, tm, pos]
+  else
+    raise "array element type code #{code} is retired or unknown"
   end
 end
 
@@ -4051,23 +4283,6 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
       out << u16(text.bytesize) << text.b if text
       next
     end
-    # A host column (v67) takes the enum column's layout with type_code 25 and the descriptor where
-    # an enum puts its name (host-types.md §8). A constant default (v68, flags bit2) follows the
-    # descriptor in its class's value codec, as a built-in scalar column's follows its typmod.
-    if c[:host] && !array_elem(c[:type])
-      hflags = c[:not_null] ? 0b10 : 0
-      hflags |= 0b100 if c[:default] != :none
-      hflags |= 0b1000 if c[:default_expr]
-      hflags |= 0b1000_1000 if c[:generated]
-      out << [HOST_TYPE_CODE, hflags].pack("CC") << host_descriptor(c[:host])
-      text = c[:default_expr] || c[:generated]
-      if c[:default] != :none
-        out << encode_value(c[:type], c[:default])
-      elsif text
-        out << u16(text.bytesize) << text.b
-      end
-      next
-    end
     # An array column (v10): type_code 15, flags, then the element-type descriptor
     # (spec/design/array.md §3). Array columns carry no default this slice (bits 2/3 = 0). A text[]
     # column with a non-C collation sets bit6 has_collation (v36) and appends the name after the
@@ -4096,11 +4311,15 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
       rflags |= 0b1000_1000 if c[:generated]
       rflags |= 0b1 if c[:virtual]
       out << [rflags].pack("C")
-      out << [TYPECODE.fetch(relem)].pack("C")
+      out << scalar_ref(relem) # the element's reference, no typmod (v74)
       out << u16(c[:generated].bytesize) << c[:generated].b if c[:generated]
       next
     end
-    out << [TYPECODE.fetch(c[:type])].pack("C")
+    # A scalar column (v74): code 26, flags, then the rest of its type reference — u16 directory
+    # index ‖ i32 typmod — for a preloaded and a host type alike (format.md *Type reference*). A host
+    # column's constant default (v68) is in its class's value codec: c[:type] is the erased class type.
+    ref = c[:host] && !array_elem(c[:type]) ? host_ref(c[:host]) : scalar_ref(c[:type], c)
+    out << ref.byteslice(0, 1)
     has_default = c[:default] != :none
     has_default_expr = !c[:default_expr].nil?
     # bit0 (primary_key through v4) is RETIRED in v5 — the pk ordinal list below is the
@@ -4124,14 +4343,7 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
     flags |= 0b1000_1000 if c[:generated]
     flags |= 0b1 if c[:virtual]
     out << [flags].pack("C")
-    # A decimal column appends its typmod (precision, scale) — only for type_code 6, so
-    # non-decimal entries are byte-unchanged. precision 0 = unconstrained numeric.
-    out << u16(c[:precision] || 0) << i16(c[:scale] || 0) if c[:type] == "decimal"
-    # A text column appends its varchar(n) max length (u32) — only for type_code 4 (v22). 0 =
-    # unbounded (spec/design/types.md §15).
-    out << u32(c[:varchar_len] || 0) if TEXT_LIKE.include?(c[:type])
-    # A timestamp/timestamptz/interval column appends its precision / qualifier typmod (v43).
-    out << temporal_typmod_bytes(c[:type], c[:temporal])
+    out << ref.byteslice(1..) # u16 index ‖ i32 typmod
     # A column with a constant DEFAULT (flags bit2) appends its pre-evaluated default value via
     # the same value codec rows use — AFTER the typmod, presence-gated. A DEFAULT NULL is one
     # 0x01. An EXPRESSION default (flags bit3, v8) instead appends its expr-text (u16 length +
@@ -4266,6 +4478,7 @@ CAT_STATS = 6
 CAT_VIEW = 7
 CAT_ENUM = 8
 CAT_DOMAIN = 9
+CAT_TYPEDIR = 10
 CATALOG_TABLE = { name: "\x00catalog", catalog: true, columns: [{ name: "body", type: "bytea" }] }.freeze
 
 # group ‖ name_key ‖ suffix: name_key is the text-terminated-escape key of the name's bytes
@@ -4305,8 +4518,22 @@ end
 
 # Every entry of a catalog as [key, body], in ascending key order. `tables` are in name order with
 # `root_data` / `index_roots` parallel to them. `forge: :drop_types` leaves the composite types out
-# (the malformed_missing_type forgery).
+# (the malformed_missing_type forgery). The type directory (v74, group 10) is the set of scalar types the
+# entries reference, so the entries are encoded twice: once collecting the directory, once writing each
+# reference's index into it.
 def catalog_records(types, sequences, collations, tables, root_data, index_roots, views, forge: nil)
+  $tdir = TypeDirectory.new
+  catalog_entry_records(types, sequences, collations, tables, root_data, index_roots, views, forge: forge)
+  dir = $tdir.build!
+  recs = catalog_entry_records(types, sequences, collations, tables, root_data, index_roots, views, forge: forge) + dir
+  recs.sort_by!(&:first)
+  recs.each_cons(2) { |a, b| raise "duplicate catalog key #{a[0].unpack1('H*')}" if a[0] == b[0] }
+  recs
+ensure
+  $tdir = nil
+end
+
+def catalog_entry_records(types, sequences, collations, tables, root_data, index_roots, views, forge: nil)
   recs = [[cat_key(CAT_DATABASE), "".b]]
   unless forge == :drop_types
     types.each do |ct|
@@ -4331,8 +4558,6 @@ def catalog_records(types, sequences, collations, tables, root_data, index_roots
     statistics_entries(t).each { |e| recs << statistics_record(e) }
   end
   views.each { |v| recs << [cat_key(CAT_VIEW, v[:name]), strip_entry_name(view_entry_bytes(v))] }
-  recs.sort_by!(&:first)
-  recs.each_cons(2) { |a, b| raise "duplicate catalog key #{a[0].unpack1('H*')}" if a[0] == b[0] }
   recs
 end
 
@@ -4481,24 +4706,19 @@ def composite_type_entry_bytes(ct)
       out << [15].pack("C")
       push_array_element_type(out, elem, f)
     elsif f[:host]
-      out << [HOST_TYPE_CODE].pack("C") << host_descriptor(f[:host]) # a host field (v67)
+      out << host_ref(f[:host]) # a host field (v67)
     elsif (relem = range_elem(f[:type]))
-      # A range-typed field (v41, composite.md §3): type_code 17 + the one-byte range element
-      # descriptor (ranges.md §3), before the flags byte. A range takes no typmod.
-      out << [17].pack("C") << [TYPECODE.fetch(relem)].pack("C")
-    elsif TYPECODE.key?(f[:type])
-      out << [TYPECODE.fetch(f[:type])].pack("C")
+      # A range-typed field (v41, composite.md §3): code 17 + the element's reference (ranges.md §3),
+      # before the flags byte. A range takes no typmod.
+      out << [17].pack("C") << scalar_ref(relem)
+    elsif preloaded_types.key?(f[:type])
+      out << scalar_ref(f[:type], f) # the field's reference carries its typmod (v74)
     elsif enum_labels(f[:type])
       out << [21].pack("C") << u16(f[:type].bytesize) << f[:type].b # an enum field (v57), by name
     else
       out << [14].pack("C") << u16(f[:type].bytesize) << f[:type].b # nested composite, by name
     end
     out << [f[:not_null] ? 1 : 0].pack("C")
-    out << u16(f[:precision] || 0) << i16(f[:scale] || 0) if f[:type] == "decimal"
-    # A text field appends its varchar(n) max length (u32, v22); 0 = unbounded (types.md §15).
-    out << u32(f[:varchar_len] || 0) if TEXT_LIKE.include?(f[:type])
-    # A timestamp/timestamptz/interval field appends its typmod (v43).
-    out << temporal_typmod_bytes(f[:type], f[:temporal])
   end
   out
 end
@@ -6819,10 +7039,9 @@ end
 # The v31 host-function dependency list (extensibility.md §8.1), shared by an index (v31) and a CHECK
 # (v35, §7.1.3): u16 dep_count, then per dependency name ‖ u16 arg_count ‖ arg type codes ‖ result
 # type code ‖ component_id ‖ u32 semantic_version, in ascending (name, arg-type codes) order.
-# A host-function dependency's argument or result type: its u8 type code, followed for a host type
-# (code 25, v67) by the descriptor. A fixture writes a scalar type as its code, a host type as its
-# descriptor hash.
-def host_dep_type_bytes(t) = t.is_a?(Hash) ? [HOST_TYPE_CODE].pack("C") + host_descriptor(t) : [t].pack("C")
+# A host-function dependency's argument or result type: its type reference with no typmod (v74). A
+# fixture writes a preloaded type as its name, a host type as its htype hash.
+def host_dep_type_bytes(t) = t.is_a?(Hash) ? host_ref(t) : scalar_ref(t)
 
 def write_host_deps(out, deps)
   out << u16(deps.size)
@@ -6837,13 +7056,12 @@ def write_host_deps(out, deps)
 end
 
 def read_host_dep_type(buf, pos)
-  tcb, pos = take(buf, pos, 1)
-  return [tcb.getbyte(0), pos] unless tcb.getbyte(0) == HOST_TYPE_CODE
-
-  h, pos = read_host_descriptor(buf, pos)
-  register_read_host_type(h)
-  [h, pos]
+  type, h, pos = read_plain_type_ref(buf, pos, "a host-function dependency")
+  [h || type, pos]
 end
+
+# A dependency type's name, the key the list sorts by.
+def dep_type_name(t) = t.is_a?(Hash) ? t[:name] : t
 
 def read_host_deps(buf, pos)
   deps = []
@@ -6854,14 +7072,13 @@ def read_host_deps(buf, pos)
     dnl, pos = take(buf, pos, 2)
     dname, pos = take(buf, pos, dnl.unpack1("n"))
     ac, pos = take(buf, pos, 2)
-    args_at = pos
     arg_types = []
     ac.unpack1("n").times do
       t, pos = read_host_dep_type(buf, pos)
       arg_types << t
     end
-    # The list sorts by (name, the encoded argument types) (v67).
-    order = [dname.b, buf.byteslice(args_at...pos).b]
+    # The list sorts by name, then the argument types' names one by one, a prefix first (v74).
+    order = [dname.b, arg_types.map { |t| dep_type_name(t).b }]
     raise "host-function dependencies are not in (name, argument types) order" if prev && (prev <=> order) == 1
 
     prev = order
@@ -7178,18 +7395,15 @@ def domain_entry_body(d)
     out << [15].pack("C")
     push_array_element_type(out, elem, d)
   elsif (relem = range_elem(base))
-    out << [17].pack("C") << [TYPECODE.fetch(relem)].pack("C")
+    out << [17].pack("C") << scalar_ref(relem)
   elsif enum_labels(base)
     out << [21].pack("C") << u16(base.bytesize) << base.b
   elsif (h = host_type_of(base))
-    out << [HOST_TYPE_CODE].pack("C") << host_descriptor(h) # a host base (v67)
+    out << host_ref(h) # a host base (v67)
   elsif composite_fields(base)
     out << [14].pack("C") << u16(base.bytesize) << base.b
   else
-    out << [TYPECODE.fetch(base)].pack("C")
-    out << u16(d[:precision] || 0) << i16(d[:scale] || 0) if base == "decimal"
-    out << u32(d[:varchar_len] || 0) if TEXT_LIKE.include?(base)
-    out << temporal_typmod_bytes(base, d[:temporal])
+    out << scalar_ref(base, d) # the base's reference carries its typmod (v74)
   end
   flags = (d[:not_null] ? 1 : 0) | (d[:default] ? 2 : 0) | (d[:collation] ? 4 : 0)
   out << [flags].pack("C")
@@ -7217,11 +7431,10 @@ def decode_domain_entry(name, buf, pos)
   case code
   when 22, 14, 21
     base, pos = str.call(pos)
-  when HOST_TYPE_CODE
-    # A host base (v67): the descriptor; the base is the host type's name.
-    h, pos = read_host_descriptor(buf, pos)
-    register_read_host_type(h)
-    base = host_use_name(h)
+  when TYPE_REF_SCALAR
+    # A preloaded or host base (v74): its reference; a host base is the host type's use name.
+    base, btm, _h, pos = read_type_ref(buf, pos)
+    precision, scale, varchar_len, tm = btm.values_at(:precision, :scale, :varchar_len, :temporal)
   when 15
     if buf.getbyte(pos) == 22
       pos += 1
@@ -7233,24 +7446,9 @@ def decode_domain_entry(name, buf, pos)
       precision, scale, varchar_len, tm = etm.values_at(:precision, :scale, :varchar_len, :temporal)
     end
   when 17
-    ecb, pos = take(buf, pos, 1)
-    base = RANGE_ELEM.key(CODETYPE.fetch(ecb.getbyte(0))) or raise "invalid domain range base"
+    base, pos = read_range_elem(buf, pos)
   else
-    base = CODETYPE.fetch(code)
-    if base == "decimal"
-      pb, pos = take(buf, pos, 2)
-      sb, pos = take(buf, pos, 2)
-      p = pb.unpack1("n")
-      raise "invalid decimal typmod" unless valid_decimal_typmod?(p, sb.unpack1("s>"))
-
-      precision = p.zero? ? nil : p
-      scale = p.zero? ? nil : sb.unpack1("s>")
-    end
-    if TEXT_LIKE.include?(base)
-      vb, pos = take(buf, pos, 4)
-      varchar_len = vb.unpack1("N").zero? ? nil : vb.unpack1("N")
-    end
-    tm, pos = decode_temporal_typmod(base, buf, pos)
+    raise "domain base type code #{code} is retired or unknown"
   end
   fb, pos = take(buf, pos, 1)
   flags = fb.getbyte(0)
@@ -7296,11 +7494,10 @@ def decode_composite_type_entry(buf, pos)
       tname, pos = take(buf, pos, tnl.unpack1("n"))
       type = tname
       domain = tname if code == 22
-    elsif code == HOST_TYPE_CODE
-      # A host field (v67): the descriptor; the type is the host type's name, erased below.
-      h, pos = read_host_descriptor(buf, pos)
-      register_read_host_type(h)
-      type = host_use_name(h)
+    elsif code == TYPE_REF_SCALAR
+      # A preloaded or host field (v74): its reference; a host field's type is the host type's use
+      # name, erased below.
+      type, elem_tm, _h, pos = read_type_ref(buf, pos)
     elsif code == 15 && buf.getbyte(pos) == 22
       tnl, pos = take(buf, pos + 1, 2)
       tname, pos = take(buf, pos, tnl.unpack1("n"))
@@ -7312,34 +7509,18 @@ def decode_composite_type_entry(buf, pos)
       elem, elem_tm, pos = read_array_element_type(buf, pos)
       type = "#{elem}[]"
     elsif code == 17
-      # A range-typed field (v41): the one-byte range element descriptor (inverse of the code-17
-      # branch above), then (below) the flags byte. The type string is the range's canonical name.
-      ecb, pos = take(buf, pos, 1)
-      type = RANGE_ELEM.key(CODETYPE.fetch(ecb.getbyte(0))) or raise "type code is not a valid range element subtype"
+      # A range-typed field (v41): the element's reference, then (below) the flags byte. The type
+      # string is the range's canonical name.
+      type, pos = read_range_elem(buf, pos)
     else
-      type = CODETYPE.fetch(code)
+      raise "composite field type code #{code} is retired or unknown"
     end
     fl, pos = take(buf, pos, 1)
     raise "reserved composite field flag set" if (fl.getbyte(0) & ~0b1) != 0
 
     not_null = (fl.getbyte(0) & 1) != 0
-    if type == "decimal" && !domain
-      pb, pos = take(buf, pos, 2)
-      sb, pos = take(buf, pos, 2)
-      p = pb.unpack1("n")
-      raise "invalid decimal typmod" unless valid_decimal_typmod?(p, sb.unpack1("s>"))
-
-      precision = p.zero? ? nil : p
-      scale = p.zero? ? nil : sb.unpack1("s>")
-    end
-    if TEXT_LIKE.include?(type) && !domain
-      vb, pos = take(buf, pos, 4)
-      n = vb.unpack1("N")
-      varchar_len = n.zero? ? nil : n
-    end
-    tm = nil
-    tm, pos = decode_temporal_typmod(type, buf, pos) unless domain
-    # An array field's typmod is its element's, carried in the element descriptor (v59).
+    varchar_len = tm = nil
+    # A field's typmod is its reference's, an array field's its element's (v59, v74).
     precision, scale, varchar_len, tm = elem_tm.values_at(:precision, :scale, :varchar_len, :temporal) if elem_tm
     fields << { name: fname, type: type, not_null: not_null, precision: precision, scale: scale,
                 varchar_len: varchar_len, temporal: tm }.merge(domain ? { domain: domain } : {})
@@ -7373,29 +7554,6 @@ def decode_table_entry(buf, pos, state: true)
                    precision: nil, scale: nil, varchar_len: nil, default: :none,
                    default_expr: gen ? nil : text, identity: nil, collation: dcoll, temporal: nil,
                    domain: dname }.merge(gen ? { generated: gen } : {})
-      next
-    end
-    if tc.getbyte(0) == HOST_TYPE_CODE
-      # A host column (v67): an enum column's layout — flags (only bit1 not_null, bit2 has_default
-      # (v68), bit3 default_is_expr, bit7 is_generated), the descriptor, then a constant default's
-      # value bytes in its class's codec or the expression text.
-      hb, pos = take(buf, pos, 1)
-      hf = hb.getbyte(0)
-      raise "invalid host column flags" if (hf & ~0b1000_1110 & 0xff) != 0
-      raise "column has both a constant and an expression default" if (hf & 0b1100) == 0b1100
-
-      check_container_generated_flags(hf & ~0b100 & 0xff)
-      h, pos = read_host_descriptor(buf, pos)
-      register_read_host_type(h)
-      default = :none
-      default, pos = decode_value(host_class_type(h), buf, pos) if (hf & 0b100) != 0
-      text = nil
-      text, pos = take_str(buf, pos) if (hf & 0b1000) != 0
-      gen = (hf & 0b1000_0000) != 0 ? text : nil
-      columns << { name: cname, type: host_use_name(h), pk: false, not_null: (hf & 0b10) != 0,
-                   precision: nil, scale: nil, varchar_len: nil, default: default,
-                   default_expr: gen ? nil : text, identity: nil, collation: nil, temporal: nil }
-                 .merge(gen ? { generated: gen } : {})
       next
     end
     # A composite column (v9, type_code 14): flags, then the type NAME in the typmod slot
@@ -7474,9 +7632,7 @@ def decode_table_entry(buf, pos, state: true)
       raise "invalid range column flags" if (rf & 0b100_0000) != 0 ||
                                             ((rf & 0b1000) != 0 && (rf & 0b1000_0000).zero?)
 
-      ecb, pos = take(buf, pos, 1)
-      elem_type = CODETYPE.fetch(ecb.getbyte(0))
-      rname = RANGE_ELEM.key(elem_type) or raise "type code is not a valid range element subtype"
+      rname, pos = read_range_elem(buf, pos)
       rgenerated = nil
       rgenerated, pos = take_str(buf, pos) if (rf & 0b1000_0000) != 0
       columns << { name: cname, type: rname, pk: false, not_null: (rf & 0b10) != 0,
@@ -7486,6 +7642,8 @@ def decode_table_entry(buf, pos, state: true)
                  .merge((rf & 0b1) != 0 ? { virtual: true } : {})
       next
     end
+    raise "column type code #{tc.getbyte(0)} is retired or unknown" unless tc.getbyte(0) == TYPE_REF_SCALAR
+
     flags, pos = take(buf, pos, 1)
     f = flags.getbyte(0)
     # bit0 (primary_key through v4) is generated_virtual since v62, only with bit7 is_generated.
@@ -7500,33 +7658,17 @@ def decode_table_entry(buf, pos, state: true)
                  (f & 0b10_0000) != 0 ? :always : :by_default
                end
 
-    type = CODETYPE.fetch(tc.getbyte(0))
-    precision = nil
-    scale = nil
-    varchar_len = nil
-    if type == "decimal"
-      pb, pos = take(buf, pos, 2)
-      sb, pos = take(buf, pos, 2)
-      p = pb.unpack1("n")
-      raise "invalid decimal typmod" unless valid_decimal_typmod?(p, sb.unpack1("s>"))
-
-      precision = p.zero? ? nil : p
-      scale = p.zero? ? nil : sb.unpack1("s>")
-    end
-    # A text column carries its varchar(n) max length (u32, v22); 0 = unbounded (types.md §15).
-    if TEXT_LIKE.include?(type)
-      vb, pos = take(buf, pos, 4)
-      n = vb.unpack1("N")
-      varchar_len = n.zero? ? nil : n
-    end
-    # A timestamp/timestamptz/interval column carries its precision / qualifier typmod (v43).
-    tm, pos = decode_temporal_typmod(type, buf, pos)
+    # The rest of the column's type reference (v74): u16 directory index ‖ i32 typmod. A host column
+    # (v67) takes only bits 1, 2, 3, 7 and 0 (virtual); its constant default is in its class's codec.
+    type, ctm, h, pos = read_type_ref(buf, pos)
+    precision, scale, varchar_len, tm = ctm.values_at(:precision, :scale, :varchar_len, :temporal)
+    raise "invalid host column flags" if h && (f & 0b0111_0000) != 0
     # The default follows the typmod: a CONSTANT default (bit2) is a value via the value codec; an
     # EXPRESSION default (bit3, v8) is the expr-text (u16 length + UTF-8). Mutually exclusive.
     raise "column has both a constant and an expression default" if (f & 0b1100) == 0b1100
 
     default = :none
-    default, pos = decode_value(type, buf, pos) if (f & 0b100) != 0
+    default, pos = decode_value(h ? host_class_type(h) : type, buf, pos) if (f & 0b100) != 0
     default_expr = nil
     if (f & 0b1000) != 0
       el, pos = take(buf, pos, 2)
@@ -7756,7 +7898,7 @@ end
 # undoing the text-terminated-escape encoding; a malformed key is corruption.
 def split_catalog_key(key)
   group = key.getbyte(0) or raise "empty catalog key"
-  raise "unknown catalog group #{group}" if group > CAT_DOMAIN
+  raise "unknown catalog group #{group}" if group > CAT_TYPEDIR
 
   if group == CAT_DATABASE
     raise "the database entry's key is longer than its group byte" unless key.bytesize == 1
@@ -7810,6 +7952,11 @@ def decode_catalog(entries)
   $etypes ||= {}
   $read_htypes = {}
   domains = {}
+  # The type directory (v74, group 10) sorts last but every reference reads through it: read it first.
+  $read_dir = entries.filter_map do |key, body|
+    group, name, = split_catalog_key(key)
+    decode_type_dir_entry(name, body) if group == CAT_TYPEDIR
+  end
   entries.each do |key, body|
     group, name, suffix = split_catalog_key(key)
     named = name && (u16(name.bytesize) + name)
@@ -7864,6 +8011,8 @@ def decode_catalog(entries)
 
       types << dt
       domains[dt[:name]] = dt
+    when CAT_TYPEDIR
+      nil # read above
     when CAT_ENUM
       et, pos = decode_enum_type_entry(name, body, 0)
       whole.call("enum type", body, pos)
@@ -7874,6 +8023,8 @@ def decode_catalog(entries)
     end
   end
   raise "the catalog has no database entry" unless database
+
+  check_type_directory!
 
   # Erase every domain use (v58): the domains read last (group 9), the tables and fields before.
   $dtypes = domains

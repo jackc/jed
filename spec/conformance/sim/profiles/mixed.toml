@@ -43,6 +43,7 @@ drop_table = 1
 create_index = 2
 drop_index = 1
 add_column = 1
+drop_column = 0                 # drops a column add_column added (types leave the type directory, format v74)
 analyze = 1
 sequence = 1
 invalid = 1

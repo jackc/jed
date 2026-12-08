@@ -5,7 +5,7 @@
 > [../types/compare.toml](../types/compare.toml) — comparability/ordering;
 > [../types/casts.toml](../types/casts.toml) — casts;
 > [../functions/catalog.toml](../functions/catalog.toml) — operators and functions;
-> [../fileformat/format.md](../fileformat/format.md) — the on-disk value codec + type code;
+> [../fileformat/format.md](../fileformat/format.md) — the on-disk value codec + type directory entry;
 > [../encoding/times.toml](../encoding/times.toml) — the parse/render byte vectors).
 > This doc is the *why* and the precise parse/render/arithmetic the three cores must reproduce
 > **byte-identically** (CLAUDE.md §2, §8). It is the sibling of [timestamp.md](timestamp.md) and
@@ -117,9 +117,10 @@ canonical name with PostgreSQL's modifier, as for `timestamp(3)`
   verbatim — the timestamp key. A `time` primary key, secondary index, `UNIQUE`, foreign key, ordered
   index slot, GIN element (`time[]`), composite field and array element key all follow from it, and
   the point/range/key-set pushdown that serves a timestamp key serves a time key.
-- **On disk** (type code **24**, `format_version` 66 — [format.md](../fileformat/format.md)): a
-  `time` is a `timestamp` (type code 9) for **every byte rule** — the 8-byte value body, the `u8
-  ts_precision` typmod slot (column, composite field, array element descriptor, domain base), the
+- **On disk** (its own type directory entry from `format_version` 74, type code **24** from v66
+  through v73 — [format.md](../fileformat/format.md)): a `time` is a `timestamp` for **every byte
+  rule** — the 8-byte value body, the precision typmod `p` (`−1` for none) of its type reference
+  (column, composite field, array element descriptor, domain base), the
   fixed-width 8-byte leaf slot and its base-plus-offsets regions, the elided primary-key column (the
   body *is* the key), and the statistics. A reader additionally rejects (`XX001`) a decoded `time`
   value outside `0 ..= 86 400 000 000` wherever it decodes one (the forged
@@ -237,6 +238,6 @@ corpus shows one.
    orders last; arithmetic never produces it, rounding may.
 4. **Typmod** — half up from midnight, no epoch shift, may land on `24:00:00`.
 5. **Strict island** — no implicit `time → interval`; `time × interval` is `42804`.
-6. **Distinct type code (24)** and `Value` variant; never collapse to `i64` or `timestamp` (the
+6. **Distinct on-disk type** (its own directory entry; code 24 through v73) and `Value` variant; never collapse to `i64` or `timestamp` (the
    render needs the type).
 7. **Reader range check** — a stored value outside `0 ..= 86 400 000 000` is `XX001` in every core.

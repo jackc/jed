@@ -1,0 +1,104 @@
+# skip: disk — in-memory host attachments do not survive the disk-mode per-record reopen
+# (spec/design/conformance.md §3, attached-databases.md §5).
+# Host types on an attached database's table (layout-classes.md §13.8 item 8, attached-databases.md
+# §8, host-types.md §4): each file names its types in its own type directory, resolved against the
+# one registry the handle shares, so a host-typed column — with a typmod, a class rule, or as an array
+# element — is admitted on an attachment table like a built-in one. Composite, enum and domain types
+# are catalog objects of one database and stay 0A000 there. Persistence across a reopen and the
+# per-file availability rules are unit tests (impl/*/host_type_api tests). jed-only (the layouts
+# extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, host.typmods, attach.host_types, attach.in_memory, harness.attach, query.qualified_table, ddl.create_table, ddl.primary_key, ddl.alter_table, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.update, query.select, query.where_eq, query.order_by, types.i32, types.array, types.composite, types.domain, types.enum, introspect.columns
+# load-extension: layouts
+# attach: aux
+
+statement ok
+CREATE TABLE aux.t (id i32 PRIMARY KEY, b bounded(3), s step64(10), k tag(3), bs bounded(2)[], u bounded)
+
+statement ok
+CREATE INDEX t_k ON aux.t (k)
+
+statement ok
+ALTER TABLE aux.t ADD COLUMN n scaled(4)
+
+query TT nosort
+SELECT name, type FROM aux.jed_columns WHERE table_name = 't' ORDER BY ordinal
+----
+id
+i32
+b
+bounded(3)
+s
+step64(10)
+k
+tag(3)
+bs
+bounded(2)[]
+u
+bounded
+n
+scaled(4)
+
+# typmod_apply runs on a store into an attachment's column as into a main one.
+statement ok
+INSERT INTO aux.t VALUES (1, 'abc', '#17', 'xyz', '{ab,c}', 'free', '#12'), (2, NULL, 27, 'zzz', NULL, NULL, NULL)
+
+statement error 22001
+INSERT INTO aux.t (id, b) VALUES (3, 'abcd')
+
+statement ok
+UPDATE aux.t SET s = '#-9' WHERE id = 2
+
+query TTTTTTT nosort
+SELECT id, b, s, k, bs, u, n FROM aux.t ORDER BY id
+----
+1
+abc
+#10
+xyz
+{ab,c}
+free
+#12
+2
+NULL
+#0
+zzz
+NULL
+NULL
+NULL
+
+query T nosort
+SELECT id FROM aux.t WHERE k = 'zzz'
+----
+2
+
+# The same type in main and in the attachment is one type: a join compares them.
+statement ok
+CREATE TABLE m (id i32 PRIMARY KEY, k tag(3))
+
+statement ok
+INSERT INTO m VALUES (10, 'xyz')
+
+query TT nosort
+SELECT m.id, a.id FROM m JOIN aux.t a ON a.k = m.k
+----
+10
+1
+
+# Composite, enum and domain types live in one database's catalog: 0A000 on an attachment table.
+statement ok
+CREATE TYPE pr AS (x bounded(2))
+
+statement ok
+CREATE TYPE mood AS ENUM ('ok')
+
+statement ok
+CREATE DOMAIN bd AS bounded(2)
+
+statement error 0A000
+CREATE TABLE aux.c (p pr)
+
+statement error 0A000
+CREATE TABLE aux.e (m mood)
+
+statement error 0A000
+CREATE TABLE aux.d (d bd)

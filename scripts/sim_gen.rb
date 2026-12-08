@@ -71,7 +71,7 @@ module SimGen
       "open_write" => 10, "open_read" => 6, "close_read" => 5, "read_query" => 8,
       "insert" => 14, "update" => 9, "delete" => 5, "upsert" => 4, "update_narrow" => 0,
       "create_table" => 2, "drop_table" => 1, "create_index" => 2, "drop_index" => 1,
-      "add_column" => 1, "analyze" => 1, "reindex" => 1, "sequence" => 1, "invalid" => 1,
+      "add_column" => 1, "drop_column" => 0, "analyze" => 1, "reindex" => 1, "sequence" => 1, "invalid" => 1,
       "commit" => 9, "rollback" => 2, "check" => 2, "reopen" => 1, "clock" => 1,
       "crash_power" => 1, "crash_process" => 1, "compact" => 0, "backup" => 0,
       "spawn" => 0, "exit" => 0, "kill" => 0, "disconnect" => 0,
@@ -300,8 +300,9 @@ module SimGen
     TIME_TYPES = %w[time time(2) time(0)[]].freeze
 
     # The `host_inet` knob's column types (host-types.md §11): the inet extension every core's
-    # simulation environment registers. Host-typed columns live in main only (an attached database
-    # refuses them, host-types.md §4).
+    # simulation environment registers. The generator keeps host-typed columns in main (an attached
+    # database admits them from format v74, layout-classes.md §13.8 item 8, which the corpus and the
+    # per-core unit tests cover).
     HOST_INET_TYPES = %w[inet cidr inet[]].freeze
 
     # The `host_layouts` knob's column types (host-types.md §2.3, §2.5, §11.1): the layouts extension
@@ -895,6 +896,7 @@ module SimGen
       when "create_index" then create_index
       when "drop_index" then drop_index
       when "add_column" then add_column
+      when "drop_column" then drop_column
       when "analyze" then analyze
       when "reindex" then reindex
       when "sequence" then sequence
@@ -1183,6 +1185,22 @@ module SimGen
       end
       t.cols << [name, type, :plain]
       on("ALTER TABLE #{t.name} ADD COLUMN #{name} #{type}")
+    end
+
+    # ALTER TABLE … DROP COLUMN of a column ADD COLUMN added that no index keys. With add_column it moves
+    # types in and out of the file's type directory (format v74, layout-classes.md §13.8 item 2): the
+    # drop of a type's last use removes its entry and renumbers the types after it, rewriting every
+    # catalog entry that references them, under faults; each reopen's digest (jed_columns renders
+    # every column's type and typmod) checks that they read back.
+    def drop_column
+      t = pick_table or return
+      keyed = t.indexes.values.map { |col, *| col.to_s }
+      names = t.cols.drop(t.orig).map(&:first).reject { |n| keyed.any? { |k| k.include?(n) } }
+      return if names.empty?
+
+      name = @rng.pick(names.sort)
+      t.cols.reject! { |c| c[0] == name }
+      on("ALTER TABLE #{t.name} DROP COLUMN #{name}")
     end
 
     # A generated column's declaration over the immutable id: virtual (the bare form) or stored, an

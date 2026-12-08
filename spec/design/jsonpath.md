@@ -25,9 +25,10 @@
 
 ## 1. Why a first-class type
 
-`jsonpath` is a **new scalar type** (stable `type_code 20`,
-[../types/scalars.toml](../types/scalars.toml)), not path strings re-parsed inside each
-kernel. This matches PostgreSQL (its `jsonpath` is a real type — you can write
+`jsonpath` is a **new scalar type** (a preloaded type, [../types/scalars.toml](../types/scalars.toml);
+type code `20` through `format_version` 73, written only for a composite field, array element or domain
+base holding `NULL`; a type directory entry from v74), not path
+strings re-parsed inside each kernel. This matches PostgreSQL (its `jsonpath` is a real type — you can write
 `'$.a'::jsonpath`, store it, and pass it as a parameter) and mirrors jed's own strongest
 precedent, the **regex VM** ([regex.md](regex.md)): a path is compiled once to a flat
 program and run per row, never re-parsed per row.
@@ -36,8 +37,12 @@ program and run per row, never re-parsed per row.
   analogue of `regex::compile`. Hand-written recursive-descent **per core** (a parser — on
   the CLAUDE.md §5 do-not-codegen list), kept byte-identical by conformance + the compiled-
   program shape being a pure function of the source.
-- **Storage.** `type_code 20`, **storable but not keyable** (`0A000` as a key, like `float`/
-  `json`). The on-disk codec is the **normalized source text** of the parsed path (PG stores
+- **Storage.** **Not storable yet**: a `jsonpath` column is `0A000`
+  ([layout-classes.md](layout-classes.md) §13.7 7j item 2); where the catalog names the type (a
+  host-function signature, a composite field, array element or domain base) it is a type reference
+  to its type directory entry ([format.md *Type reference*](../fileformat/format.md)). Once
+  storable it is **not keyable** (`0A000` as a key, like `float`/`json`), and the on-disk codec is
+  the **normalized source text** of the parsed path (PG stores
   a binary jsonpath; jed stores the normalized text and recompiles on load — exactly as
   regex recompiles its pattern; a path is small). A `jsonpath` value is **not comparable**
   (`42883`; PG ships no btree opclass for it) — only whole-value `IS [NOT] NULL`.
@@ -821,7 +826,7 @@ divergence ([json.md §6.4](json.md)).
 
 After the `jsonb` foundation ([json.md §12](json.md), J0–J2):
 
-- **P1** — the `jsonpath` type (type_code 20) + `JsonPath::compile` program + the
+- **P1** — the `jsonpath` type (type code 20 reserved; retired at v74) + `JsonPath::compile` program + the
   `jsonpath_compile`/`jsonpath_step` cost units + the lax/strict evaluation engine (§3–§4) +
   `like_regex` → Pike VM (§4.3) + the `2203x` error registration (§8). **Highest novelty
   after `JSON_TABLE`** — a whole sub-language and evaluator. Capability `types.jsonpath`.

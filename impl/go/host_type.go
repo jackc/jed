@@ -387,13 +387,12 @@ type hostTypeEntry struct {
 	nameOnly bool
 	// id is the interned id a Value carries (0 until first used; internID).
 	id atomic.Int64
-	// typeCode is a preloaded type's stable type code (host-types.md §2.2: `uuid` = 8), 0 for a
-	// host-registered type or a placeholder. family is the catalog family its intrinsic functions,
-	// operators and casts name ("" for a host-registered type, which the catalog never names).
-	typeCode byte
-	family   string
-	// scalar is a preloaded type's family scalar (scalarUuid: the scalar the catalog's uuid family
-	// and its stable type code name); scalarNone otherwise.
+	// isPreloaded marks one of jed's own types (host-types.md §2.2), false for a host-registered
+	// type or a placeholder. family is the catalog family its intrinsic functions, operators and
+	// casts name ("" for a host-registered type, which the catalog never names).
+	isPreloaded bool
+	family      string
+	// scalar is a preloaded type's family scalar (scalarUuid for uuid); scalarNone otherwise.
 	scalar scalarType
 	// inline marks a preloaded type whose values keep their built-in inline form (every preloaded
 	// type but uuid and bytea, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4, 7f item 3,
@@ -419,8 +418,15 @@ type hostTypeEntry struct {
 	intTypmodApply HostIntTypmodApply
 	// classRule is a registered type's class rule (host-types.md §2.5; layout-classes.md §13.7 7i):
 	// the class a use with a typmod stores in. nil when every use takes the registered class (and on
-	// a placeholder, which carries the class its descriptor records).
+	// a placeholder, which carries the class its directory entry records).
 	classRule HostClassRule
+	// dirFlags are a preloaded type's type-directory flags, its scalars.toml rules (layout-classes.md
+	// §13.8 item 3); 0 for any other entry.
+	dirFlags uint8
+	// packTypmod and unpackTypmod are a preloaded type's typmod packing into a type reference's i32
+	// and back (§13.8 item 5; format.md *Type reference*); nil for a type that takes no typmod.
+	packTypmod   func(tm typmod) int32
+	unpackTypmod func(v int32) (typmod, bool)
 }
 
 // hasTypmod reports a type that registers a type modifier (host-types.md §2.5).
@@ -449,14 +455,14 @@ func (e *hostTypeEntry) customKey() bool { return e.kind == hostKindCustomKey }
 func (e *hostTypeEntry) comparable() bool { return e.kind != hostKindNotComparable }
 
 // preloaded reports one of jed's own types entered through the host-type path (host-types.md §2.2):
-// a built-in name, persisted by its stable type code, always available, never a host value at the
-// API.
-func (e *hostTypeEntry) preloaded() bool { return e.typeCode != 0 }
+// a built-in name, persisted in the type directory with an empty component, never a host value at
+// the API.
+func (e *hostTypeEntry) preloaded() bool { return e.isPreloaded }
 
 // uuidHostType is the preloaded `uuid` (layout-classes.md §13.2): class bytes(16) from its
 // scalars.toml row, uuid_in and uuid_out as its input and output. It is interned first, so its
 // values carry the constant id uuidHostID.
-var uuidHostType = newPreloadedType(scalarUuid, 8, "uuid",
+var uuidHostType = newPreloadedType(scalarUuid, "uuid",
 	func(text string) ([]byte, error) {
 		b, reason := parseUUID(text)
 		if reason != "" {
@@ -469,7 +475,7 @@ var uuidHostType = newPreloadedType(scalarUuid, 8, "uuid",
 // byteaHostType is the preloaded `bytea` (layout-classes.md §13.7): class varbytes from its
 // scalars.toml row, byteain and byteaout (types.md §13) as its input and output. It is interned
 // second, so its values carry the constant id byteaHostID.
-var byteaHostType = newPreloadedType(scalarBytea, 7, "bytea", decodeByteaLiteral,
+var byteaHostType = newPreloadedType(scalarBytea, "bytea", decodeByteaLiteral,
 	func(body []byte) string { return renderByteaString(string(body)) })
 
 func init() {
@@ -483,9 +489,9 @@ func init() {
 // inline (ValInt), so their entries are type-level only: the catalog binding, the registry's
 // names, persistence by stable code.
 var (
-	i16HostType = newPreloadedIntType(scalarInt16, 1)
-	i32HostType = newPreloadedIntType(scalarInt32, 2)
-	i64HostType = newPreloadedIntType(scalarInt64, 3)
+	i16HostType = newPreloadedIntType(scalarInt16)
+	i32HostType = newPreloadedIntType(scalarInt32)
+	i64HostType = newPreloadedIntType(scalarInt64)
 )
 
 // The preloaded temporal types (layout-classes.md §13.7 7c): date of class int32, time, timestamp
@@ -499,15 +505,15 @@ var (
 // The session-zone input and rendering, the clock-relative specials and every cast stay the
 // intrinsic ones (7c item 3).
 var (
-	dateHostType = newPreloadedInlineType(scalarDate, 16, "date",
+	dateHostType = newPreloadedInlineType(scalarDate, "date",
 		func(text string) (int64, error) {
 			d, err := parseDate(text)
 			return int64(d), err
 		},
 		func(v int64) string { return renderDate(int32(v)) })
-	timeHostType        = newPreloadedInlineType(scalarTime, 24, "time", parseTime, renderTime)
-	timestampHostType   = newPreloadedInlineType(scalarTimestamp, 9, "timestamp", parseTimestamp, renderTimestamp)
-	timestamptzHostType = newPreloadedInlineType(scalarTimestamptz, 10, "timestamptz",
+	timeHostType        = newPreloadedInlineType(scalarTime, "time", parseTime, renderTime)
+	timestampHostType   = newPreloadedInlineType(scalarTimestamp, "timestamp", parseTimestamp, renderTimestamp)
+	timestamptzHostType = newPreloadedInlineType(scalarTimestamptz, "timestamptz",
 		func(text string) (int64, error) { return parseTimestamptz(text, zoneRef{Fixed: true}) },
 		renderTimestamptz)
 )
@@ -521,7 +527,7 @@ var boolHostType = newPreloadedBoolType()
 
 // newPreloadedBoolType builds and interns the preloaded boolean (layout-classes.md §13.7 7d).
 func newPreloadedBoolType() *hostTypeEntry {
-	e := preloadedEntry(scalarBool, 5, "boolean")
+	e := preloadedEntry(scalarBool, "boolean")
 	e.boolInput = parseBoolLiteral
 	e.boolOutput = func(v bool) string {
 		if v {
@@ -542,13 +548,13 @@ func newPreloadedBoolType() *hostTypeEntry {
 // ValFloat64), so the entries are type-level only: no engine path calls this input or output, and
 // the arithmetic, casts, promotion, aggregates, functions and renderings stay intrinsic (7f item 2).
 var (
-	f32HostType = newPreloadedFloatType(scalarFloat32, 13, 32)
-	f64HostType = newPreloadedFloatType(scalarFloat64, 12, 64)
+	f32HostType = newPreloadedFloatType(scalarFloat32, 32)
+	f64HostType = newPreloadedFloatType(scalarFloat64, 64)
 )
 
 // newPreloadedFloatType builds and interns a preloaded float (layout-classes.md §13.7 7f).
-func newPreloadedFloatType(st scalarType, typeCode byte, bits int) *hostTypeEntry {
-	e := preloadedEntry(st, typeCode, "float")
+func newPreloadedFloatType(st scalarType, bits int) *hostTypeEntry {
+	e := preloadedEntry(st, "float")
 	e.floatInput = func(text string) (float64, error) { return parseFloatLiteral(text, st) }
 	e.floatOutput = func(v float64) string { return renderFloatPG(v, bits) }
 	e.inline = true
@@ -566,13 +572,13 @@ func newPreloadedFloatType(st scalarType, typeCode byte, bits int) *hostTypeEntr
 // bytea's (the same class): no engine path calls this input or output, and collation, bpchar's
 // key, every string function, operator and cast stay intrinsic.
 var (
-	textHostType   = newPreloadedStringType(scalarText, 4, "text")
-	bpcharHostType = newPreloadedStringType(scalarBpchar, 23, "bpchar")
+	textHostType   = newPreloadedStringType(scalarText, "text")
+	bpcharHostType = newPreloadedStringType(scalarBpchar, "bpchar")
 )
 
 // newPreloadedStringType builds and interns a preloaded string type (layout-classes.md §13.7 7g).
-func newPreloadedStringType(st scalarType, typeCode byte, family string) *hostTypeEntry {
-	e := preloadedEntry(st, typeCode, family)
+func newPreloadedStringType(st scalarType, family string) *hostTypeEntry {
+	e := preloadedEntry(st, family)
 	e.stringInput = decodeUTF8Text
 	e.stringOutput = func(v string) string { return v }
 	e.inline = true
@@ -599,7 +605,7 @@ var (
 
 // newPreloadedDecimalType builds and interns the preloaded decimal (layout-classes.md §13.7 7h).
 func newPreloadedDecimalType() *hostTypeEntry {
-	e := preloadedEntry(scalarDecimal, 6, "decimal")
+	e := preloadedEntry(scalarDecimal, "decimal")
 	e.decimalInput = func(text string) (Decimal, error) {
 		d, err := parseDecimalLiteral(text)
 		if err != nil {
@@ -638,7 +644,7 @@ func decimalWidthOfTypmod(tm typmod) uint8 {
 
 // newPreloadedIntervalType builds and interns the preloaded interval (layout-classes.md §13.7 7h).
 func newPreloadedIntervalType() *hostTypeEntry {
-	e := preloadedEntry(scalarInterval, 11, "interval")
+	e := preloadedEntry(scalarInterval, "interval")
 	e.intervalInput = parseInterval
 	e.intervalOutput = renderInterval
 	e.inline = true
@@ -667,7 +673,7 @@ var (
 
 // newPreloadedJSONType builds and interns the preloaded json (layout-classes.md §13.7 7j).
 func newPreloadedJSONType() *hostTypeEntry {
-	e := preloadedEntry(scalarJson, 18, "json")
+	e := preloadedEntry(scalarJson, "json")
 	e.stringInput = func(text string) (string, error) {
 		if err := validateJSON(text); err != nil {
 			return "", err
@@ -682,7 +688,7 @@ func newPreloadedJSONType() *hostTypeEntry {
 
 // newPreloadedJsonbType builds and interns the preloaded jsonb (layout-classes.md §13.7 7j).
 func newPreloadedJsonbType() *hostTypeEntry {
-	e := preloadedEntry(scalarJsonb, 19, "jsonb")
+	e := preloadedEntry(scalarJsonb, "jsonb")
 	e.jsonbInput = jsonbIn
 	e.jsonbOutput = jsonbOut
 	e.inline = true
@@ -692,7 +698,7 @@ func newPreloadedJsonbType() *hostTypeEntry {
 
 // newPreloadedJsonpathType builds and interns the preloaded jsonpath (layout-classes.md §13.7 7j).
 func newPreloadedJsonpathType() *hostTypeEntry {
-	e := preloadedEntry(scalarJsonPath, 20, "jsonpath")
+	e := preloadedEntry(scalarJsonPath, "jsonpath")
 	e.stringInput = func(text string) (string, error) {
 		jp, err := compile(text, nil)
 		if err != nil {
@@ -842,8 +848,8 @@ var byteaRT = resolvedType{kind: rtHost, host: byteaHostType}
 
 // newPreloadedType builds and interns a preloaded type whose class is its built-in scalar's layout
 // row (scalars.toml).
-func newPreloadedType(st scalarType, typeCode byte, family string, input HostTypeInput, output HostTypeOutput) *hostTypeEntry {
-	e := preloadedEntry(st, typeCode, family)
+func newPreloadedType(st scalarType, family string, input HostTypeInput, output HostTypeOutput) *hostTypeEntry {
+	e := preloadedEntry(st, family)
 	e.input, e.output = input, output
 	e.internID()
 	return e
@@ -852,8 +858,8 @@ func newPreloadedType(st scalarType, typeCode byte, family string, input HostTyp
 // newPreloadedIntType builds and interns a preloaded integer (layout-classes.md §13.7 7b): its
 // class from its scalars.toml row, parseIntLiteral and the decimal digits as its input and output,
 // its values inline.
-func newPreloadedIntType(st scalarType, typeCode byte) *hostTypeEntry {
-	return newPreloadedInlineType(st, typeCode, "integer",
+func newPreloadedIntType(st scalarType) *hostTypeEntry {
+	return newPreloadedInlineType(st, "integer",
 		func(text string) (int64, error) { return parseIntLiteral(text, st) },
 		func(v int64) string { return strconv.FormatInt(v, 10) })
 }
@@ -861,8 +867,8 @@ func newPreloadedIntType(st scalarType, typeCode byte) *hostTypeEntry {
 // newPreloadedInlineType builds and interns a preloaded type of an integer class whose values stay
 // inline (an integer, a temporal type: layout-classes.md §13.7 7b, 7c): its class from its
 // scalars.toml row, input and output as its I/O.
-func newPreloadedInlineType(st scalarType, typeCode byte, family string, input HostIntInput, output HostIntOutput) *hostTypeEntry {
-	e := preloadedEntry(st, typeCode, family)
+func newPreloadedInlineType(st scalarType, family string, input HostIntInput, output HostIntOutput) *hostTypeEntry {
+	e := preloadedEntry(st, family)
 	e.intInput, e.intOutput = input, output
 	e.inline = true
 	e.internID()
@@ -870,7 +876,7 @@ func newPreloadedInlineType(st scalarType, typeCode byte, family string, input H
 }
 
 // preloadedEntry is a preloaded type's entry (not yet interned) from its scalar's layout row.
-func preloadedEntry(st scalarType, typeCode byte, family string) *hostTypeEntry {
+func preloadedEntry(st scalarType, family string) *hostTypeEntry {
 	var row scalarLayoutRow
 	for _, r := range scalarLayouts { // package initialization runs before layout.go's init
 		if r.id == st.CanonicalName() {
@@ -886,9 +892,16 @@ func preloadedEntry(st scalarType, typeCode byte, family string) *hostTypeEntry 
 	}
 	return &hostTypeEntry{
 		name: st.CanonicalName(), componentID: "jed",
-		classCode: layoutClasses[row.class].code, width: uint8(row.param), typeCode: typeCode, family: family,
-		scalar: st, category: row.category, preferred: row.preferred, kind: kind,
+		classCode: layoutClasses[row.class].code, width: uint8(row.param), isPreloaded: true, family: family,
+		scalar: st, category: row.category, preferred: row.preferred, kind: kind, dirFlags: preloadedFlags(row),
 	}
+}
+
+// preloadedEntries is every preloaded type, in interning order (host-types.md §2.2).
+var preloadedEntries = []*hostTypeEntry{
+	uuidHostType, byteaHostType, i16HostType, i32HostType, i64HostType, dateHostType, timeHostType,
+	timestampHostType, timestamptzHostType, boolHostType, f32HostType, f64HostType, textHostType,
+	bpcharHostType, decimalHostType, intervalHostType, jsonHostType, jsonbHostType, jsonpathHostType,
 }
 
 func init() {
@@ -957,11 +970,11 @@ func (e *hostTypeEntry) clone() *hostTypeEntry {
 		boolInput: e.boolInput, boolOutput: e.boolOutput, floatInput: e.floatInput, floatOutput: e.floatOutput,
 		stringInput: e.stringInput, stringOutput: e.stringOutput, jsonbInput: e.jsonbInput, jsonbOutput: e.jsonbOutput, notStorable: e.notStorable,
 		decimalInput: e.decimalInput, decimalOutput: e.decimalOutput, intervalInput: e.intervalInput, intervalOutput: e.intervalOutput,
-		widthOfTypmod: e.widthOfTypmod, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, typeCode: e.typeCode,
+		widthOfTypmod: e.widthOfTypmod, gist: e.gist, unavailable: e.unavailable, nameOnly: e.nameOnly, isPreloaded: e.isPreloaded,
 		family: e.family, scalar: e.scalar, inline: e.inline,
 		outputString: e.outputString, category: e.category, preferred: e.preferred,
 		typmodIn: e.typmodIn, typmodOut: e.typmodOut, typmodApply: e.typmodApply, intTypmodApply: e.intTypmodApply,
-		classRule: e.classRule,
+		classRule: e.classRule, dirFlags: e.dirFlags, packTypmod: e.packTypmod, unpackTypmod: e.unpackTypmod,
 	}
 }
 
@@ -2262,40 +2275,11 @@ func (r *hostRegistry) typeNames() []string {
 
 // ---- persisted signatures --------------------------------------------------------------------
 
-// typeCodeHost is the stable type code of a host type (host-types.md §8, format v67).
-const typeCodeHost byte = 25
-
-// appendHostTypeDescriptor writes a host type's persisted identity and layout (host-types.md §8,
-// format v68): u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version ‖ u8 class ‖
-// u8 n (class bytes only) ‖ u8 flags (bits 0–4 the kind, format v69; bit 5 hostFlagTypmod, format
-// v70; bit 6 hostFlagGist) ‖ i32 typmod (bit 5 only, big-endian).
-func appendHostTypeDescriptor(out []byte, name, componentID string, version uint32, classCode, width uint8, gist bool, kind uint8, typmod *int32) []byte {
-	out = appendString(out, name)
-	out = appendString(out, componentID)
-	out = appendU32(out, version)
-	out = append(out, classCode)
-	if hostClassOfCode[classCode] == layoutBytes {
-		out = append(out, width)
-	}
-	flags := kind
-	if gist {
-		flags |= hostFlagGist
-	}
-	if typmod == nil {
-		return append(out, flags)
-	}
-	out = append(out, flags|hostFlagTypmod)
-	return appendU32(out, uint32(*typmod))
-}
-
-// hostFlagGist is the descriptor flags bit 6: the type registers its own GiST opclass, so a GiST
-// index over it uses the host bound codec, not the scalar `=` opclass's (layout-classes.md §9,
-// host-types.md §8). Bits 0–4 are the kind (hostKindMask, §2.3); bit 7 reads as XX001.
+// hostFlagGist is a type directory entry's flags bit 6: the type registers its own GiST opclass, so a
+// GiST index over it uses the host bound codec, not the scalar `=` opclass's (layout-classes.md §9,
+// host-types.md §8). Bits 0–4 are the kind (hostKindMask, §2.3), bit 5 the class-rule pairs; bit 7
+// reads as XX001.
 const hostFlagGist = 0x40
-
-// hostFlagTypmod is the descriptor flags bit 5 (format v70): this use of the type carries a typmod,
-// the big-endian i32 after the flags byte (host-types.md §2.5, §8).
-const hostFlagTypmod = 0x20
 
 // hostKindOK reports a recorded kind legal on class code: class on any class, a custom key or not
 // comparable on varbytes only (host-types.md §8).
@@ -2323,91 +2307,6 @@ func hostLayoutName(classCode, width uint8, gist bool, kind uint8) string {
 	return name
 }
 
-// readHostTypeDescriptor reads appendHostTypeDescriptor's bytes; a malformed name or an empty
-// component is XX001.
-func readHostTypeDescriptor(buf []byte, pos *int) (*hostTypeRef, error) {
-	name, err := readString(buf, pos)
-	if err != nil {
-		return nil, err
-	}
-	comp, err := readString(buf, pos)
-	if err != nil {
-		return nil, err
-	}
-	v, err := readU32(buf, pos)
-	if err != nil {
-		return nil, err
-	}
-	code, err := readU8(buf, pos)
-	if err != nil {
-		return nil, err
-	}
-	var width uint8
-	if hostClassCodeOK[code] && hostClassOfCode[code] == layoutBytes {
-		if width, err = readU8(buf, pos); err != nil {
-			return nil, err
-		}
-	}
-	flags, err := readU8(buf, pos)
-	if err != nil {
-		return nil, err
-	}
-	var typmod *int32
-	if flags&hostFlagTypmod != 0 {
-		raw, err := readU32(buf, pos)
-		if err != nil {
-			return nil, err
-		}
-		tm := int32(raw)
-		if tm < 0 {
-			return nil, newError(DataCorrupted, "invalid host type descriptor")
-		}
-		typmod = &tm
-	}
-	if !isHostTypeName(name) || builtinTypeName(name) || comp == "" || !hostClassCodeOK[code] ||
-		(hostClassOfCode[code] == layoutBytes && width == 0) || flags&^(hostFlagGist|hostFlagTypmod|hostKindMask) != 0 ||
-		(flags&hostFlagGist != 0 && (layoutClasses[hostClassOfCode[code]].integer || hostClassOfCode[code] == layoutBool)) ||
-		!hostKindOK(flags&hostKindMask, code) {
-		return nil, newError(DataCorrupted, "invalid host type descriptor")
-	}
-	return &hostTypeRef{Name: name, ComponentID: comp, Version: v, ClassCode: code, Width: width, Gist: flags&hostFlagGist != 0, Kind: flags & hostKindMask, Typmod: typmod}, nil
-}
-
-// appendSigType writes one host-function dependency type: a scalar's type code, or code 25 and
-// the host type's descriptor.
-func appendSigType(out []byte, t hostSigType) []byte {
-	if t.host != nil && t.host.preloaded() {
-		return append(out, t.host.typeCode)
-	}
-	if t.host != nil {
-		out = append(out, typeCodeHost)
-		return appendHostTypeDescriptor(out, t.host.name, t.host.componentID, t.host.version, t.host.classCode, t.host.width, t.host.ownGist(), t.host.kind, nil)
-	}
-	return append(out, typeCodeForScalar(t.scalar))
-}
-
-// readSigType reads appendSigType's bytes. A host type decodes to a detached entry carrying only
-// its identity: a dependency matches a registration by name (the type's own identity is checked
-// where it is used, §9).
-func readSigType(buf []byte, pos *int) (hostSigType, error) {
-	tc, err := readU8(buf, pos)
-	if err != nil {
-		return hostSigType{}, err
-	}
-	if tc == typeCodeHost {
-		ref, err := readHostTypeDescriptor(buf, pos)
-		if err != nil {
-			return hostSigType{}, err
-		}
-		return hostSig(&hostTypeEntry{name: ref.Name, componentID: ref.ComponentID, version: ref.Version, classCode: ref.ClassCode, width: ref.Width, gistFlag: ref.Gist, kind: ref.Kind, unavailable: "a persisted signature"}), nil
-	}
-	st, ok := scalarForTypeCode(tc)
-	if !ok {
-		return hostSigType{}, newError(DataCorrupted, "invalid host-dep type code")
-	}
-	return scalarSig(st), nil
-}
-
 // bindDataType binds every persisted host type reference in t (an array element included) to this
 // environment (host-types.md §9). A reference bound already is left as is.
 func (r *hostRegistry) bindDataType(t dataType) {
@@ -2430,15 +2329,6 @@ func (s *snapshot) unavailableHostColumn(t *catTable) error {
 		}
 	}
 	return nil
-}
-
-// dataTypeHasHost reports whether ty is a host type or an array of one — the column types an
-// attached-database table refuses (0A000, host-types.md §4).
-func dataTypeHasHost(ty dataType) bool {
-	if ty.Array != nil {
-		return dataTypeHasHost(*ty.Array)
-	}
-	return ty.Host != nil && (ty.Host.entry == nil || !ty.Host.entry.preloaded())
 }
 
 // alterHostGate is the XX002 of an ALTER TABLE on a table with a column of an unavailable host type

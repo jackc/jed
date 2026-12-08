@@ -249,17 +249,18 @@ domain the same statement drops is no dependent (`DROP DOMAIN p2, pos` where `p2
 Full byte layout in [../fileformat/format.md](../fileformat/format.md); the shape:
 
 - **Domain entry — catalog group `9`**, keyed by the domain's name. Its body: the base type
-  descriptor (a column's `type_code` and typmod slot — a scalar's typmod bytes, a composite's or
-  enum's code and name, an array's element descriptor, a range's element code, or **code `22`** + the
-  base domain's name), a `flags` byte (bit0 `not_null`, bit1 `has_default`, bit2 `has_collation`),
-  the `NOT NULL` constraint's name when bit0, the default's expression text when bit1, the collation
+  reference ([format.md *Type reference*](../fileformat/format.md), `format_version` 74 — a scalar's
+  `26 ‖ u16 type_index ‖ i32 typmod`, a composite's or enum's code and name, an array's element
+  descriptor, a range's element reference, or **code `22`** + the base domain's name), a `flags`
+  byte (bit0 `not_null`, bit1 `has_default`, bit2 `has_collation`), the `NOT NULL` constraint's
+  name when bit0, the default's expression text when bit1, the collation
   name when bit2, then `check_count u16` and per check (ascending name order) its name, a `check_flags`
   byte (bit0 `not_valid`) and its expression text. Expression texts are canonical token text
   ([format.md *Check-expression text*](../fileformat/format.md)), `VALUE` rendering as `value`.
 - **Type code `22` = domain**, followed by `u16 name_len` + the domain's name, wherever a type is
-  persisted: a column (in the typmod slot), a composite field, an array element descriptor, and a
-  domain's base. A domain column's `flags` follow the enum column's: bit1 `not_null`, bit3
-  `default_is_expr` with the expression text (a default on a domain column is always an expression
+  persisted: a column (after the flags byte, where a scalar's index and typmod sit), a composite
+  field, an array element descriptor, and a domain's base. A domain column's `flags` follow the enum
+  column's: bit1 `not_null`, bit3 `default_is_expr` with the expression text (a default on a domain column is always an expression
   default), bit6 `has_collation` with the collation name, bit7 `is_generated` with bit3. The column
   stores no typmod — it is the domain's.
 - **Load.** Domain entries are read with the composite and enum entries, before any table: every

@@ -17,12 +17,43 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 73)
+## Version scope (`format_version` 74)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **74** — **a per-file type directory**
+([../design/layout-classes.md](../design/layout-classes.md) §13.8, §14 items 13–14;
+[../design/host-types.md](../design/host-types.md) §8, §9). Catalog group `10` holds one
+[type directory entry](#type-directory-entry-group-10-v74) per scalar type the catalog references —
+a preloaded type (`i64`, `text`, `uuid`, …) and a host type alike — keyed by the type's name, its body
+the type's identity (component id, version, class, flags) and the classes its typmods store in. Every
+place the catalog names a scalar type is a [type reference](#type-reference-v74): code `26` ‖ `u16`
+directory index ‖ `i32` typmod. That replaces the scalar type codes `1`–`13`, `16`, `18`–`20`, `23`
+and `24`, each with its own typmod slot (`precision`/`scale`, `varchar_max_len`, `ts_precision`,
+`interval_fields`/`interval_precision`), and the code-`25` host type descriptor carried at every use —
+in a table definition's columns, a composite type's fields, an array's element, a range's element, a
+domain's base, and the v31/v35 host-function dependency lists (whose order is now by argument type
+name). Each of those codes is `XX001` at v74; the structural codes `14`, `15`, `17`, `21` and `22`
+keep their shapes. Opening a file resolves the directory once, before it builds any table, composite
+type or domain, and a preloaded type's entry that does not match the running jed is unavailable as a
+host type's is (host-types.md §9). Values, leaves, keys, page layouts and the other catalog entries do
+not change: every golden changes in its catalog pages only (and, where its catalog grew past a
+page or an entry past the inline threshold, in the pages after them), and the new
+`type_directory_table` golden pins a directory that every kind of reference shares. Readers accept
+only the exact current version.
+
+The **v31/v35 host-function dependency list** is, at v74: `u16 dep_count`, then per dependency
+`u16 name_len ‖ name ‖ u16 arg_count ‖ arg_count` argument type references `‖` the result's type
+reference `‖ u16 component_len ‖ component_id ‖ u32 semantic_version`. Each type reference is code
+`26` with typmod `−1` (a signature takes no typmod; any other code or typmod is `XX001`). The list is
+in ascending order of the name, then of the argument types' **names** compared one by one (byte
+order of a preloaded type's `id` or a host type's name), a list before every list it is a prefix
+of — not of the encoded references, whose indices depend on the file's directory. Through v73 an
+argument or result was a `u8` scalar code or `25` and the descriptor, and the list sorted by the
+encoded bytes.
 
 `format_version` **73** — **a host type's class follows its typmod**
 ([../design/layout-classes.md](../design/layout-classes.md) §13.7 7i;
@@ -1253,6 +1284,7 @@ body's bytes, whatever form the leaf stores them in (inline, compressed, or on a
 | `7` | view | the view's name | none | *View entry* |
 | `8` | enum type | the type's name | none | *Enum-type entry* (v57) |
 | `9` | domain | the domain's name | none | *Domain entry* (v58) |
+| `10` | type directory | the type's name | none | *Type directory entry* (v74) |
 
 `name_key` is the `text-terminated-escape` key encoding of the name's exact bytes
 ([../design/encoding.md §2.4](../design/encoding.md)): each `00` byte is written `00 FF`, and the
@@ -1262,7 +1294,7 @@ big-endian. A reader recovers an entry's name from its key, and **no body repeat
 carries**: a body is the v55 entry without its `entry_kind` and name (and, for statistics, without
 the suffix fields). The name keeps its original case, as it did in the entry.
 
-A key whose group is above `9`, whose `name_key` is malformed or unterminated, that has bytes after
+A key whose group is above `10`, whose `name_key` is malformed or unterminated, that has bytes after
 the terminator in a group with no suffix, whose group-`6` suffix is not exactly 5 bytes, or whose
 name is not valid UTF-8, is `XX001`. Two records cannot share a key, so a name is unique within its
 group. A name is an identifier of at most 63 bytes ([../design/api.md](../design/api.md),
@@ -1270,8 +1302,8 @@ group. A name is an identifier of at most 63 bytes ([../design/api.md](../design
 be `0A000` by the tree's ordinary rule.
 
 Key order is the catalog's order: the database entry, then composite types, sequences, collation
-references, table definitions, table states, statistics, views, enum types, and domains, each group in ascending byte
-order of the name (statistics by table name, then `column_ordinal`, `stats_kind`, `item_ordinal`).
+references, table definitions, table states, statistics, views, enum types, domains, and the type
+directory, each group in ascending byte order of the name (statistics by table name, then `column_ordinal`, `stats_kind`, `item_ordinal`).
 Apart from the table states, this is the order the chain emitted through v55, so a collated table's
 definition is still read after the collation entry it references.
 
@@ -1313,7 +1345,13 @@ golden pin them. A core that goes on committing after writing such an image (hos
 continues from the tree it built.
 
 **Load.** The reader walks the tree in key order, its interiors resolved through the *Remap list*,
-and decodes each entry by its group. It is two-pass for composite types (v9): every group-`1` entry
+and decodes each entry by its group. **The type directory comes first** (v74): its group sorts last,
+but every type reference in a table definition, composite type or domain is an index into it, so a
+reader collects the group-`10` entries before it decodes any other, and resolves each against the
+handle's registry once (*Type directory entry*, "Resolution"). A reader that decodes the typed
+entries before it builds anything from them finishes the directory's typmod-dependent checks then
+(each used typmod against the registered type), so availability is a property of the entry and is
+fixed for the whole open. It is two-pass for composite types (v9): every group-`1` entry
 is collected into a name→definition map, every composite **referenced** by a column or a field is
 checked to exist and the reference graph to be **acyclic** (a dangling or cyclic reference is
 `XX001`), and only then are the tables built, each composite column's type name resolved against the
@@ -1342,15 +1380,11 @@ after the checks, and retires column-flag bit0; **v56** drops the name, and move
 | per column (×`col_count`): | |
 | &nbsp;&nbsp;`col_name_len` | u16 |
 | &nbsp;&nbsp;`col_name` | UTF-8 (original case) |
-| &nbsp;&nbsp;`type_code` | u8 (stable, see below) |
+| &nbsp;&nbsp;`type_code` | u8 — `26` (a scalar type, **v74**) or a structural code `14` / `15` / `17` / `21` / `22` (*Stable type codes* below; each structural column's layout is described after this table) |
 | &nbsp;&nbsp;`flags` | u8 — bit0 `generated_virtual` (**new in v62** — a virtual generated column, [../design/generated-columns.md §9](../design/generated-columns.md); only with bit7, else `XX001`; reserved 0 from v5 through v61, and `primary_key` through v4 — the `pk` list below is the authority), bit1 `not_null`, bit2 `has_default` (constant default), bit3 `default_is_expr` (**new in v8** — expression default; mutually exclusive with bit2, both set is `XX001`), bit4 `is_identity` (**new in v15** — a `GENERATED … AS IDENTITY` column; implies bit1 + bit3 — sequences.md §13), bit5 `identity_always` (**new in v15** — `GENERATED ALWAYS` when set, `GENERATED BY DEFAULT` when clear; meaningful only with bit4, else `XX001`), bit6 `has_collation` (**new in v17** — a text column with a non-`C` effective collation, collation.md §5); bit7 `is_generated` (**new in v55** — a generated column, [../design/generated-columns.md §9](../design/generated-columns.md); requires bit3, whose text is then the generation expression, and excludes bit2 and bit4, else `XX001`) |
-| &nbsp;&nbsp;`precision` | u16 — **only present when `type_code == 6` (decimal)**; `0` = unconstrained, else `1 … 1000` |
-| &nbsp;&nbsp;`scale` | i16 (two's complement; **v61**, a `u16 ≤ precision` before) — **only present when `type_code == 6` (decimal)**; `−1000 … 1000`, `0` when unconstrained |
-| &nbsp;&nbsp;`varchar_max_len` | u32 — **only present when `type_code == 4` (text)** (**new in v22**) **or `23` (bpchar)** (**v60**); `0` = unbounded (`text`/`varchar`/`string`; `bpchar`), `1 … 10485760` = the `varchar(n)` / `char(n)` length ([../design/types.md §15](../design/types.md), [../design/bpchar.md §8](../design/bpchar.md)) |
-| &nbsp;&nbsp;`ts_precision` | u8 — **only present when `type_code` is 9 or 10 (timestamp / timestamptz)** (**new in v43**) **or 24 (time)** (**v66**); `0xFF` = none, `0 … 6` = `timestamp(p)` / `time(p)` ([../design/timestamp.md §8](../design/timestamp.md), [../design/time.md §4](../design/time.md)) |
-| &nbsp;&nbsp;`interval_fields` | u8 — **only present when `type_code == 11` (interval)** (**new in v43**); `0` = no qualifier, `1 … 13` = the [datetime_units.toml](../types/datetime_units.toml) qualifier code ([../design/interval.md §6.1](../design/interval.md)) |
-| &nbsp;&nbsp;`interval_precision` | u8 — **only present when `type_code == 11`** (**new in v43**), after `interval_fields`; `0xFF` = none, `0 … 6`; set only with no qualifier or one whose least field is `second` (else `XX001`) |
-| &nbsp;&nbsp;`default` | value-codec bytes — **only present when `flags` bit2 (`has_default`)**; written *after* the typmod |
+| &nbsp;&nbsp;`type_index` | u16 — **only present when `type_code == 26`** (**v74**): the rest of the column's [type reference](#type-reference-v74), the column type's index in the type directory |
+| &nbsp;&nbsp;`typmod` | i32 — **only present when `type_code == 26`** (**v74**), after `type_index`: the column's typmod, `−1` for none (*Type reference*). It replaces the per-type `precision`/`scale` (v51/v61), `varchar_max_len` (v22/v60), `ts_precision` (v43/v66) and `interval_fields`/`interval_precision` (v43) slots |
+| &nbsp;&nbsp;`default` | value-codec bytes — **only present when `flags` bit2 (`has_default`)**; written *after* the typmod. A host type's constant default is in its class's value codec (host-types.md §8), the class of the reference's typmod (*Type directory entry*, pairs) |
 | &nbsp;&nbsp;`default_expr_len` | u16 — **only present when `flags` bit3 (`default_is_expr`)**; written *after* the typmod (in place of `default`) |
 | &nbsp;&nbsp;`default_expr` | UTF-8 — the default's expression text (*Check-expression text* below), `default_expr_len` bytes; with `flags` bit7 (**v55**) the generation expression's text instead |
 | &nbsp;&nbsp;`collation_len` | u16 — **only present when `flags` bit6 (`has_collation`)** (**new in v17**); written *after* the default |
@@ -1415,8 +1449,15 @@ reference to a missing table or out-of-range parent column in an otherwise-valid
 constraint owns no extra B-tree (its backing GiST index is in the index list); an out-of-range
 `excl_col_ordinal` or an unknown `excl_op` in an otherwise-valid file is `XX001`.
 
+A **scalar column** (`type_code == 26`, **v74**) is one of a preloaded or a host type: the flags byte
+sits between the reference's code and the rest of it (`type_index`, `typmod`), as it sat between the
+type code and the typmod slot before v74. A column of a host type (a directory entry with a
+non-empty component) takes only bits 0, 1, 2, 3 and 7; bits 4, 5 or 6 on it are `XX001`. Its
+`type_index` past the directory's last entry, or a `typmod` that is not one the type packs, is
+`XX001` (*Type reference*).
+
 A **composite column** (a column whose type is a user-defined composite — `type_code == 14`)
-appends, in the column entry's typmod slot (where a decimal appends precision/scale), a
+appends, after the flags byte, a
 `u16 type_name_len` then that many UTF-8 bytes naming the composite type. The named type must
 appear in this catalog's composite-type entries (else `XX001`). The entry's `flags` byte carries
 only bit1 `not_null` and (**v44**) bit3 `default_is_expr`: a composite column's DEFAULT is always an
@@ -1428,14 +1469,11 @@ bit3) makes that text the generation expression of a stored generated column. An
 
 An **array column** (a structural `T[]` type — `type_code == 15`, **v10**;
 [../design/array.md §3](../design/array.md)) appends, in the typmod slot, an **element type
-descriptor**: a `u8 element_type_code` (the *Stable type codes* table — a scalar `1`–`13`, `16`,
-`18`, `19`, or `14` / `21` / `22` + a `u16 name_len` + name for a composite / enum / domain element;
-a nested-array element `15` is not a jed type), then (**v59**) the element's **typmod**, for the
-scalar codes that take one: `4` (and, **v60**, `23`) a `u32 varchar_max_len`, `6` a `u16 precision` + `u16 scale`, `9` /
-`10` a `u8 ts_precision`, `11` a `u8 interval_fields` + `u8 interval_precision` — the bytes, ranges
-and "none" values of the column entry's `varchar_max_len`, `precision`/`scale`, `ts_precision`, and
-`interval_fields`/`interval_precision` rows below ([../design/array.md §13](../design/array.md)). An
-out-of-range typmod is `XX001`, as on a scalar column.
+descriptor**: the element's [type reference](#type-reference-v74) (**v74**: `26 ‖ u16 type_index ‖
+i32 typmod` for a scalar element, its typmod the element typmod of `numeric(5,2)[]` or `varchar(8)[]`,
+[../design/array.md §13](../design/array.md)), or `14` / `21` / `22` + a `u16 name_len` + name for a
+composite / enum / domain element; a nested-array element `15` is not a jed type, and every other code
+is `XX001`. A typmod its type does not pack is `XX001`, as on a scalar column.
 The element type is carried **inline** (no array-type catalog object — arrays are structural, not
 nominal), so an array column is self-describing. The entry's `flags` byte is a scalar column's bit1
 `not_null` plus, **new in v36**, bit6 `has_collation` for a `text[]` column with a non-`C`
@@ -1444,8 +1482,11 @@ non-`text` element is `XX001`. **New in v55**, bit7 `is_generated` with bit3 mar
 column: its generation expression's text (`u16` length + UTF-8) follows the element descriptor,
 before any collation name. Bit3 without bit7, bit7 without bit3, or bit2, bit4 or bit5 is `XX001`.
 **New in v62**, bit0 `generated_virtual` with bit7 marks a virtual generated column; bit0 without
-bit7 is `XX001`. A **range column** (`type_code == 17`) takes the same v55 and v62 rules, the text
-following its element code; bit6 on a range column is `XX001`. An array column is **not** a key this slice — an
+bit7 is `XX001`. A **range column** (`type_code == 17`) appends its element's type reference (**v74**
+— `26 ‖ u16 type_index ‖ i32 typmod`, the typmod `−1`, the type one of `i32`, `i64`, `decimal`,
+`timestamp`, `timestamptz` or `date`; [../design/ranges.md §3](../design/ranges.md)) and takes the
+same v55 and v62 rules, the text following the element reference; bit6 on a range column is
+`XX001`. An array column is **not** a key this slice — an
 array `PRIMARY KEY` / index / `UNIQUE` is rejected `0A000` at DDL ([../design/array.md §8](../design/array.md)).
 
 An **IDENTITY column** (`flags` bit 4 `is_identity`, **v15**; [../design/sequences.md §13](../design/sequences.md))
@@ -1612,17 +1653,13 @@ Its body:
 | per field (×`field_count`): | |
 | &nbsp;&nbsp;`field_name_len` | u16 |
 | &nbsp;&nbsp;`field_name` | UTF-8 (original case) |
-| &nbsp;&nbsp;`field_type_code` | u8 (the *Stable type codes* table; `14` = a nested composite, `15` = an array-typed field, `17` = a range-typed field — **v41**) |
-| &nbsp;&nbsp;`field_type_name_len` | u16 — **only when `field_type_code == 14`** |
-| &nbsp;&nbsp;`field_type_name` | UTF-8 — **only when `field_type_code == 14`**: the referenced composite type's name |
-| &nbsp;&nbsp;`field_element_descriptor` | **only when `field_type_code == 15`**: the array element-type descriptor (a `u8 element_type_code`, then `14` + `u16 name_len` + name for a composite element, or — **v59** — the element typmod for codes 4, 6, 9, 10, 11, and — **v60** — 23) — the same descriptor an array *column* uses (*Table definition entry*), one level down. An array field's typmod is its element's, so none follows the flags byte |
-| &nbsp;&nbsp;`field_range_element_code` | u8 — **only when `field_type_code == 17`** (**v41**): the range element-type descriptor, one of the six range element codes (`2`, `3`, `6`, `9`, `10`, `16`; any other code is `XX001`) — the same descriptor a range *column* uses. No typmod follows (a `numrange` element is the unconstrained `decimal`) |
-| &nbsp;&nbsp;`field_flags` | u8 — bit0 `not_null` (declared `NOT NULL`); bits 1–7 reserved, written 0 (a set reserved bit is `XX001`) |
-| &nbsp;&nbsp;`precision` | u16 — **only when `field_type_code == 6` (decimal)**; `0` = unconstrained, else `1 … 1000` |
-| &nbsp;&nbsp;`scale` | i16 (**v61**) — **only when `field_type_code == 6` (decimal)**; as the column entry's |
-| &nbsp;&nbsp;`varchar_max_len` | u32 — **only when `field_type_code == 4` (text)** (**new in v22**) **or `23` (bpchar)** (**v60**); `0` = unbounded, `1 … 10485760` = the `varchar(n)` / `char(n)` length |
-| &nbsp;&nbsp;`ts_precision` | u8 — **only when `field_type_code` is 9 or 10** (**new in v43**) **or 24** (**v66**); as the column entry's |
-| &nbsp;&nbsp;`interval_fields`, `interval_precision` | u8, u8 — **only when `field_type_code == 11`** (**new in v43**); as the column entry's |
+| &nbsp;&nbsp;`field_type_code` | u8 — `26` (a scalar field, **v74**), `14` (a nested composite), `15` (an array-typed field), `17` (a range-typed field — **v41**), `21` (an enum field, v57) or `22` (a domain field, v58); any other code is `XX001` |
+| &nbsp;&nbsp;`field_type_index`, `field_typmod` | u16, i32 — **only when `field_type_code == 26`** (**v74**): the rest of the field's [type reference](#type-reference-v74), before the flags byte. It replaces the per-type `precision`/`scale`, `varchar_max_len`, `ts_precision` and `interval_fields`/`interval_precision` that followed the flags byte through v73 |
+| &nbsp;&nbsp;`field_type_name_len` | u16 — **only when `field_type_code` is `14`, `21` or `22`** |
+| &nbsp;&nbsp;`field_type_name` | UTF-8 — **only when `field_type_code` is `14`, `21` or `22`**: the referenced composite, enum or domain type's name |
+| &nbsp;&nbsp;`field_element_descriptor` | **only when `field_type_code == 15`**: the array element-type descriptor — the same descriptor an array *column* uses (*Table definition entry*), one level down (v74: a scalar element is its type reference, its typmod the field's). An array field's typmod is its element's |
+| &nbsp;&nbsp;`field_range_element` | **only when `field_type_code == 17`** (**v41**): the range's element type reference, as a range *column*'s (v74: `26 ‖ u16 type_index ‖ i32 −1`, the type one of the six range element types, else `XX001`) |
+| &nbsp;&nbsp;`field_flags` | u8 — bit0 `not_null` (declared `NOT NULL`); bits 1–7 reserved, written 0 (a set reserved bit is `XX001`). Last in the field: nothing follows it (v74) |
 
 Fields are emitted in **declaration order** (the order they appear in `CREATE TYPE`). A field
 type code of `14` references another composite **by name** (nested composites); a field type code
@@ -1633,7 +1670,7 @@ loader's two-pass validation rejects a dangling reference or a definition cycle 
 composite reached **through an array field** — as `XX001` (a v10 additive extension; no
 `format_version` bump, since an array element descriptor is already a v10 shape). A field type code
 of `17` (**v41**) is a **range-typed field** (`span i32range`, [../design/composite.md
-§3](../design/composite.md)), carrying the one-byte range element code in the same position; a range
+§3](../design/composite.md)), carrying its element's type reference in the same position; a range
 element is always a scalar, so a range field references no other type and adds no load-order
 dependency.
 
@@ -1656,7 +1693,7 @@ A reader rejects as `XX001`: a label over 63 bytes or not UTF-8, two equal label
 key, sort keys not strictly ascending, trailing bytes, and an enum whose name is also a composite
 type's (group `1`) name. The declaration order is the sort-key order, so the entry is written in it.
 
-A column, composite field, or array element of an enum type stores type code `21` and the enum's
+A column, composite field, or array element of an enum type stores code `21` and the enum's
 name (`u16 name_len` + UTF-8) where a composite stores code `14` and its name; the name must name an
 enum-type entry, else `XX001`. An **enum column**'s `flags` byte follows the composite column's
 rules: bit1 `not_null`, bit3 `default_is_expr` with its expression text after the name, bit7
@@ -1671,8 +1708,8 @@ body:
 
 | field | encoding |
 |---|---|
-| `base_type_code` | u8 — the base type (the *Stable type codes*; `22` = another domain) |
-| `base_descriptor` | what a column entry writes in its typmod slot for that code: a decimal's `precision`/`scale`, a text's or (v60) bpchar's `varchar_max_len`, a timestamp's `ts_precision`, an interval's `interval_fields` + `interval_precision`, a composite's (`14`), enum's (`21`) or domain's (`22`) `u16 name_len` + name, an array's (`15`) element descriptor (whose element code may be `22` + name; v59: with its element typmod), a range's (`17`) element code; nothing for any other scalar |
+| `base_type_code` | u8 — the base type: `26` (a scalar base, **v74**), `14`, `15`, `17`, `21` or `22` (another domain); any other code is `XX001` |
+| `base_descriptor` | for `26` (**v74**) the rest of the base's [type reference](#type-reference-v74), `u16 type_index ‖ i32 typmod` — the typmod of `CREATE DOMAIN d AS numeric(5,2)` or of a host type's `bounded(4)`; a composite's (`14`), enum's (`21`) or domain's (`22`) `u16 name_len` + name; an array's (`15`) element descriptor (whose element may be `22` + name; v59: a scalar element's reference carries its typmod); a range's (`17`) element reference |
 | `flags` | u8 — bit0 `not_null`, bit1 `has_default`, bit2 `has_collation`; bits 3–7 reserved, written 0 |
 | `not_null_name_len`, `not_null_name` | u16 + UTF-8 — **only when bit0**: the `NOT NULL` constraint's name |
 | `default_len`, `default` | u16 + UTF-8 — **only when bit1**: the default's expression text (*Check-expression text*) |
@@ -1693,7 +1730,7 @@ check names not strictly ascending; a set reserved bit; and trailing bytes. A ch
 that does not parse is kept and written back verbatim
 ([../design/unparsable-definitions.md](../design/unparsable-definitions.md)).
 
-A column, composite field, or array element of a domain type stores type code `22` and the
+A column, composite field, or array element of a domain type stores code `22` and the
 domain's name (`u16 name_len` + UTF-8) where a composite stores code `14` and its name. It stores no
 typmod — the domain's base carries it. A **domain column**'s `flags` byte: bit1 `not_null`, bit3
 `default_is_expr` with its expression text after the name (a default on a domain column is always an
@@ -1791,49 +1828,171 @@ but no independent order; the list is what lifted the `0A000` list-order narrowi
 record's `key` is the concatenation of the members' encodings in that order
 ([../design/encoding.md §2.3](../design/encoding.md)).
 
+### Type directory entry (group `10`, v74)
+
+The catalog's **type directory** names every scalar type its entries reference: one entry per type,
+preloaded ([../design/host-types.md §2.2](../design/host-types.md): `i16`, `i32`, `i64`, `date`,
+`time`, `timestamp`, `timestamptz`, `boolean`, `f32`, `f64`, `text`, `bpchar`, `decimal`,
+`interval`, `bytea`, `uuid`, `json`, `jsonb`, `jsonpath`) or registered by the host. Its key carries
+the type's name — a preloaded type's [scalars.toml](../types/scalars.toml) `id`, a host type's
+registered name. Its body is the type's identity, the code-`25` descriptor of v67–v73 less the name
+and the per-use typmod:
+
+| field | encoding |
+|---|---|
+| `component_len`, `component_id` | u16 + UTF-8 — the host's component id; **empty for a preloaded type** (the reserved component, which no host may register — host-types.md §2) |
+| `version` | u32 — the type's version; `1` for a preloaded type |
+| `class` | u8 — its layout class's `code` in [layout_classes.toml](../types/layout_classes.toml) (`varbytes` 0, `bool` 1, `int16` 2, `int32` 3, `int64` 4, `float32` 5, `float64` 6, `bytes` 7, `interval` 8, `decimal` 9, `jsonb` 10): a preloaded type's class, or a host type's registered class (the class of its uses without a typmod) |
+| `n` | u8 — **only when `class` is `7` (`bytes`)**: the width, `1 … 255` (`0` is `XX001`); `uuid`'s is `16` |
+| `flags` | u8 — bits 0–4 the kind: `0`, `0x07` (custom equality, order and key) or `0x18` (no equality, no order), on class `varbytes` only (host-types.md §2.3); bit 5 `has_pairs`; bit 6 `own_gist` (the type registers its own GiST opclass; not on an integer or `bool` class); bit 7 reserved, written 0 |
+| `pair_count` | u16 — **only when bit 5**: ≥ 1 |
+| per pair (×`pair_count`), ascending by `typmod`: | |
+| &nbsp;&nbsp;`typmod` | i32 — ≥ 0, strictly ascending |
+| &nbsp;&nbsp;`class`, `n` | u8, u8 (`n` only for class `7`) — the class the type's uses with that typmod store in |
+
+**Preloaded entries.** A preloaded type's entry is a function of the running jed: component `""`,
+version `1`, its class's code (and `n` for `uuid`), and as flags its scalars.toml rules — `equality`,
+`order`, `key` `custom` set bits 0, 1, 2; `equality`, `order` `none` set bits 3, 4 — so `bpchar` is
+`0x07`, `json` and `jsonpath` `0x18`, every other `0`. Bit 6 is clear and no preloaded entry has
+pairs. A preloaded type whose byte rules change takes a new version under host-types.md §9, not a
+format bump.
+
+**Pairs** record the 7i class rule ([../design/layout-classes.md](../design/layout-classes.md)
+§13.7): one pair for each distinct typmod the file's references use with the type whose class is
+not the entry's class. A reference with a typmod and no pair stores in the entry's class. A writer
+sets bit 5 exactly when it writes at least one pair.
+
+**Order and indices.** Entries are in ascending byte order of the name, like every group. A
+reference names a type by its entry's 0-based **rank** in that order (its *index*). The directory is
+exactly the set of scalar types the catalog's references name, so it and every index are a function
+of the catalog alone: adding the first use of a type, or removing the last, adds or removes its
+entry and renumbers the types after it, and a commit puts every entry whose bytes that changes
+(*Commit*). A catalog naming more than 65 535 scalar types is `0A000` at commit.
+
+A reader rejects as `XX001`: an unknown class code; `n` of `0`; a set bit 7; a kind other than `0`,
+`0x07` or `0x18`, or a non-zero kind on a class other than `varbytes`; bit 6 on an integer or `bool`
+class; pairs on a type with a non-zero kind or bit 6; bit 5 with a zero count; pair typmods negative
+or not strictly ascending; a pair whose class is the entry's class, is not a class a host may claim
+(`varbytes`, `bool`, `int16`, `int32`, `int64`, `bytes(n)`), or is of another lane value than the
+entry's (the integer classes; `varbytes` and `bytes(n)`; `bool`); a pair for a typmod no reference
+uses; an entry no reference uses; trailing bytes; and, for a non-empty component, a name that is not
+a lowercase identifier of at most 63 bytes, a built-in type name, or a class a host may not claim.
+
+**Resolution.** On open, before any table, composite type or domain is built, each entry resolves
+by name against the handle's registry, once ([../design/layout-classes.md](../design/layout-classes.md)
+§13.8 item 7). It is **available** when the registry's type of that name has the recorded component
+id, version, class (and `n`) and kind and GiST flag, its class rule gives each pair's class for that
+typmod and the entry's class for every other typmod a reference uses, and, if any reference has a
+typmod, it takes one. A preloaded entry is the same check against the running jed's preloaded type.
+Otherwise every use of the entry is **unavailable** (host-types.md §9: a column of it is `XX002` when
+read, the file opens). An empty-component entry whose class a host could not claim (`float32`,
+`float64`, `interval`, `decimal`, `jsonb`) and that does not match makes the open `XX002`, naming the
+type: no host type can stand in for it. A range element (`i32`, `i64`, `decimal`, `timestamp`,
+`timestamptz`, `date`) whose entry is unavailable also makes the open `XX002`. Availability is decided
+once per entry, per file: a type means the same in every file of a handle, and each attached file
+resolves its own directory (§13.8 item 8).
+
+### Type reference (v74)
+
+Wherever the catalog names a type — a column, a composite field, an array's element, a range's
+element, a domain's base, and an argument or result of a persisted host-function signature — it
+writes a **type reference**: a `u8` code and what follows it.
+
+| code | followed by | names |
+|---|---|---|
+| `26` | `u16 type_index ‖ i32 typmod` | a scalar type: the directory entry at `type_index`, with the typmod (`−1` = none) |
+| `14` | `u16 name_len ‖ name` | a composite type (group `1`) |
+| `15` | the element's type reference | an array (a structural `T[]`; its element is `26`, `14`, `21` or `22`) |
+| `17` | the element's type reference | a range (its element `26` with typmod `−1`, the type one of the six range element types) |
+| `21` | `u16 name_len ‖ name` | an enum type (group `8`) |
+| `22` | `u16 name_len ‖ name` | a domain (group `9`) |
+
+All integers are big-endian; the `i32` is two's complement. In a **column** entry the flags byte sits
+between the code and the rest of the reference (*Table definition entry*); everywhere else the
+reference is contiguous, and a composite field's and a domain's flags byte follows it. A
+`type_index` at or past the directory's entry count, a typmod below `−1`, a code-`26` reference with
+a typmod in a range element or a function signature, and any other code are `XX001`.
+
+**Typmods.** A host type's typmod is what its `typmod_in` returned (host-types.md §2.5), any value
+`≥ 0`. A preloaded type's packs the declaration's modifiers:
+
+| type | typmod |
+|---|---|
+| `text` (`varchar(n)`), `bpchar` (`char(n)`) | `n`, `1 … 10 485 760` |
+| `decimal` (`numeric(p,s)`) | `p << 16 \| (s & 0xFFFF)`: `p` `1 … 1000` in the high half, `s` `−1000 … 1000` as an `i16` in the low half |
+| `timestamp(p)`, `timestamptz(p)`, `time(p)` | `p`, `0 … 6` |
+| `interval` | `fields << 16 \| precision`: `fields` `0` (no qualifier) or the [datetime_units.toml](../types/datetime_units.toml) `interval_qualifier` code `1 … 13`; `precision` `0 … 6`, or `0xFFFF` for none, set only with no qualifier or one whose least field is `second`. No qualifier and no precision is `−1` |
+| every other preloaded type | `−1` |
+
+A typmod that is not one of these for its preloaded type is `XX001`; `−1` is always "none", so
+`numeric` is `−1` and `numeric(5,2)` is `0x00050002`. A composite field, an array element and a domain
+base pack exactly as a column does.
+
+**Worked example.** A table `t (id i32 PRIMARY KEY, amt numeric(10,2) NOT NULL)` alone in its catalog
+has a directory of two entries, `decimal` (index 0) and `i32` (index 1) — byte order of the names. The
+`i32` entry is the key `0A 69 33 32 00 01` (group 10, `i32`, the `00 01` terminator) and the body
+`00 00 ‖ 00 00 00 01 ‖ 03 ‖ 00`: an empty component, version 1, class `int32`, flags 0. The column
+`amt` in `t`'s definition is
+
+```
+00 03 61 6D 74     col_name_len 3, "amt"
+1A                 type_code 26 (a scalar type reference)
+02                 flags: bit1 not_null
+00 00              type_index 0 (decimal)
+00 0A 00 02        typmod 10 << 16 | 2
+```
+
+and `id` is `00 02 69 64 ‖ 1A ‖ 02 ‖ 00 01 ‖ FF FF FF FF` (`i32`, no typmod; a primary-key member is
+`NOT NULL`). Adding a `name varchar(8)` column adds a `text` entry at index 2, after `i32`, and no
+index moves; adding a `b boolean` instead adds `boolean` at index 0, and `decimal` and `i32` move to 1
+and 2, so `t`'s definition changes in both references. A host type `tag` of the layouts extension
+(component `jed.example/layouts`, version 0, class `varbytes`, whose class rule stores `tag(n)` as
+`bytes(n)`) used as `tag(3)` has the body
+
+```
+00 13 6A 65 64 2E 65 78 61 6D 70 6C 65 2F 6C 61 79 6F 75 74 73     component "jed.example/layouts"
+00 00 00 00        version 0
+00                 class varbytes
+20                 flags: bit5 has_pairs
+00 01              pair_count 1
+00 00 00 03 07 03  typmod 3 → class bytes, n 3
+```
+
+and a column `k tag(3)` is `1A ‖ flags ‖ u16 index ‖ 00 00 00 03`.
+
 ### Stable type codes
 
-Independent of any in-memory enum discriminant (which may be reordered):
+Independent of any in-memory enum discriminant (which may be reordered). From v74 a scalar type is
+named through the type directory, so the type codes are the codes of a type reference:
 
 | `type_code` | type |
 |---|---|
 | 0 | reserved |
-| 1 | `i16` |
-| 2 | `i32` |
-| 3 | `i64` |
-| 4 | `text` |
-| 5 | `boolean` |
-| 6 | `decimal` |
-| 7 | `bytea` |
-| 8 | `uuid` (the preloaded type of class `bytes(16)`: its code, never a code-25 descriptor — [../design/host-types.md §2.2](../design/host-types.md)) |
-| 9 | `timestamp` |
-| 10 | `timestamptz` |
-| 11 | `interval` |
-| 12 | `f64` |
-| 13 | `f32` |
 | 14 | composite (a user-defined row type — followed by the type name, **not** a fixed body; v9) |
-| 15 | array (a structural `T[]` — followed by the element type descriptor, **not** a fixed body; v10) |
-| 16 | `date` (a calendar date — i32 days since the Unix epoch, fixed 4-byte body; v12) |
-| 17 | range (a structural range over a scalar element — followed by the element type descriptor, **not** a fixed body; v16 — [../design/ranges.md](../design/ranges.md)) |
-| 18 | `json` (validated text stored verbatim, a `text`-shaped variable-length body; v19 — [../design/json.md §4](../design/json.md)) |
-| 19 | `jsonb` (a self-describing tagged-node tree body, **not** a fixed body; v19 — [../design/json.md §2](../design/json.md)) |
+| 15 | array (a structural `T[]` — followed by the element's type reference, **not** a fixed body; v10) |
+| 17 | range (a structural range over a scalar element — followed by the element's type reference, **not** a fixed body; v16 — [../design/ranges.md](../design/ranges.md)) |
 | 21 | enum (a user-defined enum type — followed by `u16 name_len` + the type name, **not** a fixed body; v57 — [../design/enum.md](../design/enum.md)) |
-| 23 | `bpchar` (`char(n)` — a `text`-shaped body and typmod slot; every byte rule of `text` applies, only the key strips trailing spaces; v60 — [../design/bpchar.md](../design/bpchar.md)) |
-| 24 | `time` (a time of day — i64 microseconds since midnight, `0 … 86 400 000 000`; every byte rule of `timestamp` applies, including the `u8 ts_precision` typmod slot; v66 — [../design/time.md](../design/time.md)) |
-| 25 | host type (a type a host registers — followed by its descriptor `u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version ‖ u8 class ‖ u8 n (bytes only) ‖ u8 flags`; every byte rule of the built-in type of its layout class applies to its value; v67, class v68 — [../design/host-types.md](../design/host-types.md) §8) |
 | 22 | domain (a user-defined domain — followed by `u16 name_len` + the domain's name; it adds no value body: a value is its base type's; v58 — [../design/domain.md](../design/domain.md)) |
-| 20 | `jsonpath` (**RESERVED, not yet landed** — a compiled-path type stored as normalized source text, a `text`-shaped body; [../design/jsonpath.md §1](../design/jsonpath.md)) |
+| 26 | scalar (a preloaded or host type — followed by `u16 type_index ‖ i32 typmod` naming its *Type directory entry*; v74) |
 
-> **Codes 18–20 are allocations reserved by the JSON design** ([../design/json.md](../design/json.md),
-> [../design/jsonpath.md](../design/jsonpath.md)) to prevent collisions with concurrent work; their
-> value layouts are specified in those docs and become normative here when the first storable JSON
-> slice lands (the `format_version` bumps `v18 → v19` then). A `json`/`jsonpath` value rides the
-> `text` value codec; a `jsonb` value is the tagged-node body of [../design/json.md §2](../design/json.md),
-> which reserves a `has_jsonb_dict` column-entry flag bit (clear today, the string-dictionary door)
-> exactly as `has_collation` (below) reserves text's.
+**Retired codes.** Through v73 each scalar had its own code and a host type the code-`25`
+descriptor: `1` `i16`, `2` `i32`, `3` `i64`, `4` `text`, `5` `boolean`, `6` `decimal`, `7` `bytea`,
+`8` `uuid`, `9` `timestamp`, `10` `timestamptz`, `11` `interval`, `12` `f64`, `13` `f32`, `16`
+`date`, `18` `json`, `19` `jsonb`, `20` `jsonpath`, `23` `bpchar`, `24` `time`, `25` a
+host type's descriptor. At v74 each is `XX001` wherever a type reference is read. `jsonpath` is not storable as a column, but a composite field, array element or domain base of it
+(holding only `NULL`) and a host-function signature may name it, so its entry may appear in a
+directory ([../design/layout-classes.md](../design/layout-classes.md) §13.7 7j item 2).
 
-A **`f64`** value (`type_code == 12`) is the **8 IEEE 754 bytes, big-endian**, and a
-**`f32`** value (`type_code == 13`) is the **4 IEEE 754 bytes, big-endian** — both behind the
+**Each preloaded type below is of one class** ([../design/layout-classes.md](../design/layout-classes.md)):
+`i16` `int16`; `i32` and `date` `int32`; `i64`, `timestamp`, `timestamptz` and `time` `int64`;
+`boolean` `bool`; `f32` `float32`; `f64` `float64`; `uuid` `bytes(16)`; `decimal` `decimal`;
+`interval` `interval`; `text`, `bpchar`, `bytea`, `json` and `jsonpath` `varbytes`; `jsonb` `jsonb`;
+and a host type the class its directory entry records for the reference's typmod (a pair's class,
+else the entry's: `varbytes`, `bool`, `int16`, `int32`, `int64` or `bytes(n)`). The value layouts
+below are stated per type; each is its class's.
+
+A **`f64`** value is the **8 IEEE 754 bytes, big-endian**, and a
+**`f32`** value is the **4 IEEE 754 bytes, big-endian** — both behind the
 presence tag, fixed-width, no length prefix, the `i64`/`uuid`/`timestamp` shape. The stored bits
 are preserved verbatim for every value **except `NaN`**: a stored `-0.0` keeps its sign bit and
 `±Infinity`/finite values keep theirs, but a `NaN` is **canonicalized to the single quiet pattern**
@@ -1851,18 +2010,14 @@ leaves the bit clear and writes nothing, so a non-collated column is byte-unchan
 `uuid` have no collation. A non-integer PRIMARY KEY needs no extra catalog field — the key bytes live
 in the data-page record (below), not the catalog.
 
-A **decimal** column carries a **typmod** (the `numeric(p,s)` precision/scale) appended to the
-column entry **only when `type_code == 6`** — a big-endian `u16` `precision` then a big-endian
-**`i16`** `scale` (two's complement, **v61**; through v60 a `u16` no greater than `precision`).
-`precision == 0` means **unconstrained** `numeric` (`scale` then `0`); a constrained `numeric(p,s)`
-stores `precision = p` (`1 … 1000`) and `scale = s` (`−1000 … 1000`, independent of `p` —
-[../design/decimal.md §2](../design/decimal.md)). Any other pair is `XX001`.
-
-A **text** column carries a **`varchar(n)` typmod** (**new in v22**, [../design/types.md §15](../design/types.md))
-appended to the column entry **only when `type_code == 4`** — one big-endian `u32`, `varchar_max_len`.
-`varchar_max_len == 0` means **unbounded** (`text` / `varchar` / `string`); `1 … 10485760` is the
-`varchar(n)` / `string(n)` length limit (code points). The same `u32` rides a composite type's `text`
-field. The limit is enforced before a value is encoded, so the value codec is unchanged.
+A **decimal** column's `numeric(p,s)` and a **text** or **bpchar** column's `varchar(n)` / `char(n)`
+(**v22**, **v60**; [../design/types.md §15](../design/types.md)) are typmods of the column's type
+reference (*Type reference*, v74): `p` `1 … 1000` and `s` `−1000 … 1000` independent of `p`
+([../design/decimal.md §2](../design/decimal.md), v61), `n` `1 … 10485760` code points, and `−1`
+for an unconstrained `numeric` or an unbounded `text` / `varchar` / `string` / `bpchar`. A length
+limit is enforced before a value is encoded, so the value codec is unchanged. Through v73 these were
+a `u16 precision ‖ i16 scale` (`0` unconstrained) and a `u32 varchar_max_len` (`0` unbounded)
+appended to the column entry after its flags byte.
 
 A column with a **`DEFAULT`** ([../design/constraints.md](../design/constraints.md) §2)
 persists in one of two presence-gated forms, after the typmod (so a column without a default is
@@ -1926,12 +2081,13 @@ The width is the type's **layout class**'s body width
 ([../design/layout-classes.md §3](../design/layout-classes.md),
 [../types/layout_classes.toml](../types/layout_classes.toml)): `bool` 1, `int16` 2, `int32` 4,
 `int64` 8, `float32` 4, `float64` 8, `bytes(n)` n, `interval` 16, a `decimal` slot by typmod; the
-classes `varbytes` and `jsonb`, and `decimal` without a slot, are variable-width. Each built-in
-type code below stands for a type of one class: `i16` `int16`; `i32` and `date` `int32`; `i64`,
+classes `varbytes` and `jsonb`, and `decimal` without a slot, are variable-width. Each preloaded
+type below is of one class: `i16` `int16`; `i32` and `date` `int32`; `i64`,
 `timestamp`, `timestamptz` and `time` `int64`; `boolean` `bool`; `f32` `float32`; `f64`
 `float64`; `uuid` `bytes(16)`; `interval` `interval`; `decimal` `decimal`; `text`, `bpchar`,
-`bytea` and `json` `varbytes`; `jsonb` `jsonb`; and a host type (code 25) the class its
-descriptor records (`varbytes`, `bool`, `int16`, `int32`, `int64` or `bytes(n)`). Every byte rule that this
+`bytea` and `json` `varbytes`; `jsonb` `jsonb`; and a host type the class its type directory entry
+records for the use's typmod (a pair's class, else the entry's: `varbytes`, `bool`, `int16`, `int32`,
+`int64` or `bytes(n)`; v74). Every byte rule that this
 document states for a set of types — the leaf region shapes, kinds 1, 2, 4, 6 and 7, an elided
 primary-key column, `fixed_key` — is a rule over the classes, restated by type for reading; no
 byte depends on which type of a class a column has.
@@ -2447,7 +2603,7 @@ The present-**inline-plain** body depends on the type:
   **no length prefix**.
 
 - **`timestamp` / `timestamptz`** — both store an **`i64` microsecond instant** via the
-  **same 8-byte order-preserving integer body as `i64`** (the two type codes 9/10 differ in
+  **same 8-byte order-preserving integer body as `i64`** (the two types differ in
   semantics, not bytes); the `±infinity` sentinels are the extreme `i64` values.
 
 - **`interval`** — a **fixed 16-byte** body: **`i32` months**, **`i32` days**, **`i64` micros**,
@@ -2871,7 +3027,7 @@ the interior-node format and the split contract.
 | `text_table.jed` | a text column — the value codec's text branch; empty string, embedded quote, multi-byte + astral chars, a NULL (single leaf) |
 | `temporal_typmod_table.jed` | the v43 temporal typmod slot: `timestamp(3)` / `timestamptz(0)` / `interval day to second(2)` columns (table `t`), `interval year` / `interval(4)` columns (table `u`), and a composite type with `timestamp(1)` / `interval minute` fields used by a column (table `v`); stored values already rounded/cut, beside an all-NULL row |
 | `array_typmod_table.jed` | **v59** array element typmods: table `t` with `decimal(5,2)[]` (a multidimensional value and a NULL element), `varchar(3)[]`, `timestamp(2)[]`, `timestamptz(0)[]`, `interval day to second(1)[]` and unconstrained `decimal[]` / `text[]` columns — each element descriptor followed by its typmod bytes, the unconstrained ones by their "none" values; a composite type `c` whose `xs decimal(4,1)[]` field carries the typmod in its field element descriptor, used by table `u`; a domain `dn` over `decimal(3,1)` used as a `dn[]` column (no typmod stored on the column) and a domain `da` over `varchar(2)[]` (the typmod in the domain's base descriptor), used by table `w`; stored values already coerced, beside an all-NULL row |
-| `varchar_table.jed` | a `varchar(n)` column — the v22 text-column `u32 varchar_max_len` typmod slot (a bounded `varchar(5)` beside an unbounded `text` column, in one catalog); stored values are within-limit text |
+| `varchar_table.jed` | a `varchar(n)` column — the text column's `varchar(n)` typmod (v22; from v74 the typmod `5` of its type reference) (a bounded `varchar(5)` beside an unbounded `text` column, in one catalog); stored values are within-limit text |
 | `bool_table.jed` | a boolean column — the `bool-byte` value branch (single leaf; its region is kind 7 since v72) |
 | `bool_pk_table.jed` | a **boolean PRIMARY KEY** (the second non-integer stored key — the `bool-byte` key, `00`/`01`, no presence tag) + a nullable boolean column; rows in key order (false then true) |
 | `bool_bits_table.jed` | **v72** region kind 7 (bits) over several leaves under an interior root: 300 rows of `t (id i32 PRIMARY KEY, a boolean, b boolean, f flag)` — `flag` a `bool`-class host type — with NULLs in `b` (every ninth of the first 150 rows) and `f` (every fourth); the leaf split points reflect the `N − ceil(N/8)` saving per column |
@@ -2888,8 +3044,9 @@ the interior-node format and the split contract.
 | `generated_table.jed` | **v55** stored generated columns — `flags` bit7 `is_generated` with bit3 and the generation text in the expr-text slot: a scalar `i32` column (after the typmod), a `NOT NULL` `text` column (after the varchar length), an `i32[]` column and an `i32range` column (after the element descriptor). Empty table — computation is covered by the conformance corpus |
 | `default_expr_table.jed` | columns with an **expression** `DEFAULT` (v8) — the `default_is_expr` flag (bit3) + the expr-text after the typmod: a `uuid DEFAULT uuidv7()`, an `i32 DEFAULT 1 + 1`, beside a plain no-default column and a constant-default column (bit2) in the same catalog (empty table — the row eval is covered by the conformance corpus) |
 | `timestamp_table.jed` | a timestamp column — the 8-byte i64 branch; epoch, pre-1970, BC-era, `±infinity`, NULL |
-| `timestamptz_table.jed` | a timestamptz column — the same 8-byte branch under type code 10 |
-| `time_table.jed` | **v66** `time` (type code 24) — table `t(k time PRIMARY KEY, a time(3), tags time(2)[])` with midnight, `24:00:00` (the largest value, in the key and a typmod column), a fractional key, a NULL and an empty array; table `v(id, s span)` over the composite `span(starts time(0), ends time)` |
+| `timestamptz_table.jed` | a timestamptz column — the same 8-byte branch as `timestamp` |
+| `time_table.jed` | **v66** `time` — table `t(k time PRIMARY KEY, a time(3), tags time(2)[])` with midnight, `24:00:00` (the largest value, in the key and a typmod column), a fractional key, a NULL and an empty array; table `v(id, s span)` over the composite `span(starts time(0), ends time)` |
+| `type_directory_table.jed` | **v74** the type directory — table `t` with an `i32` key, `varchar(8)`, `numeric(10,2)`, `interval day to second(2)`, `timestamp(3)`, `timestamptz`, `varchar(4)[]`, `tsrange` (its element sharing `timestamp`'s entry), a composite `tdpair (q numeric(6,2), h tag(2))`, a domain `tdcode` over `char(3)`, the layouts extension's `tag(3)` and `scaled` (page size 1024): one directory of preloaded and host entries, `tag`'s with two class-rule pairs (`tag(2)` → `bytes(2)`, `tag(3)` → `bytes(3)`), every kind of reference into it, and a NULL row |
 | `interval_table.jed` | an interval column — the fixed 16-byte branch (i32 months ‖ i32 days ‖ i64 micros, big-endian); a positive multi-field value, a negative value, the zero interval, a months-only/`'1 mon'` value (vs a `'30 days'` value that is span-equal but byte-distinct), and a NULL (single leaf) |
 | `nopk_table.jed` | a no-PK table — the stored synthetic `i64` rowid key |
 | `composite_pk_table.jed` | a **composite PRIMARY KEY** (`i32` ‖ `i16`) — the concatenated key encoding (encoding.md §2.3) + the v5 `pk_ordinal` list; negative first component and tie-breaking second |

@@ -6,8 +6,8 @@
 > lockstep (CLAUDE.md §2). The type data is in [../types/scalars.toml](../types/scalars.toml),
 > [../types/compare.toml](../types/compare.toml) and [../types/casts.toml](../types/casts.toml); the
 > function rows in [../functions/catalog.toml](../functions/catalog.toml); the bytes in
-> [../fileformat/format.md](../fileformat/format.md) (`format_version` 60, type code 23); the key
-> encoding in [encoding.md §2.18](encoding.md) with vectors in
+> [../fileformat/format.md](../fileformat/format.md) (`format_version` 60, type code 23 through
+> v73; its type directory entry from v74); the key encoding in [encoding.md §2.18](encoding.md) with vectors in
 > [../encoding/bpchar.toml](../encoding/bpchar.toml). Every behavior below was pinned against the live
 > `postgres:18` oracle (CLAUDE.md §1). Status: **built** in all three cores (capability
 > `types.bpchar`, corpus `suites/types/bpchar.test`, `suites/types/bpchar_containers.test`,
@@ -16,8 +16,8 @@
 `bpchar` is a **distinct scalar type**, not a typmod on `text` the way `varchar(n)` is
 ([types.md §15](types.md)): its comparison rule differs from text's, so values of the two must never
 meet without a conversion. It reuses text's machinery wherever the two agree — the value codec and
-leaf layout, the `C` collation and loaded collations, the length typmod (the same `u32` slot and the
-same derivation rules), the string functions.
+leaf layout, the `C` collation and loaded collations, the length typmod (the same typmod encoding and
+the same derivation rules), the string functions.
 
 ## 1. Surface and spellings
 
@@ -191,10 +191,13 @@ preserve equality.
 
 ## 8. Storage
 
-- **Type code 23** (format.md *Stable type codes*), in every place a type code is persisted: a column,
-  a composite field, an array element descriptor, a domain base. `format_version` **60**.
-- **The typmod slot** is text's: a `u32 bpchar_len` after the type code (column entry, composite
-  field, array element descriptor — the v59 rule), `0` = unbounded `bpchar`, `1 … 10485760` = `char(n)`.
+- **Its own type directory entry** (format.md *Type directory entry*, `format_version` 74), named by
+  a type reference in every place a type is persisted: a column, a composite field, an array element
+  descriptor, a domain base. `format_version` **60** gave it type code 23, which v74 retired.
+- **The typmod** is text's: the reference's `i32` typmod (format.md *Type reference*), `−1` =
+  unbounded `bpchar`, `1 … 10485760` = `char(n)`. Through v73 it was a `u32 bpchar_len` slot after
+  the type code (column entry, composite field, array element descriptor — the v59 rule), `0` =
+  unbounded.
 - **Every value and leaf rule of `text` applies unchanged**: the value codec, the inline tag `0x05`,
   dictionary and plain regions, large values (overflow, LZ4), statistics. A `bpchar` column is a
   `text` column for every byte rule except the key (§4).

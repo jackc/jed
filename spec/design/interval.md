@@ -5,7 +5,7 @@
 > [../types/compare.toml](../types/compare.toml) — comparability/ordering;
 > [../types/casts.toml](../types/casts.toml) — casts (only `interval → text` so far);
 > [../functions/catalog.toml](../functions/catalog.toml) — comparison + arithmetic operators;
-> [../fileformat/format.md](../fileformat/format.md) — the on-disk value codec + type code;
+> [../fileformat/format.md](../fileformat/format.md) — the on-disk value codec + type directory entry;
 > [../encoding/intervals.toml](../encoding/intervals.toml) — the parse/render vectors).
 > This doc is the *why* and the precise field/parse/render/arithmetic math the three cores must
 > reproduce **byte-identically** (CLAUDE.md §2, §8). When a decision here changes, change the data
@@ -434,7 +434,8 @@ one-argument form one for the current day and, for `timestamptz`, one for its mi
 - **Field qualifiers and precision** (`interval YEAR TO MONTH`, `INTERVAL '1' DAY`, `interval(3)`,
   `interval DAY TO SECOND(3)`) are a type modifier — §6.1. Without one, input reads as PG's
   unqualified `interval` does (§3).
-- **On-disk value codec** (type code **11**, [format.md](../fileformat/format.md)): a fixed 16-byte
+- **On-disk value codec** (type code **11** through v73, the `interval` class and type directory
+  entry from v74, [format.md](../fileformat/format.md)): a fixed 16-byte
   body — `i32 months`, `i32 days`, `i64 micros`, big-endian two's-complement, no sign-flip, no
   length prefix.
 - **Cost** ([cost.md](cost.md)): every interval/temporal arithmetic node — compare, `±`, unary
@@ -527,9 +528,11 @@ describes. `jed_columns.type` shows PostgreSQL's spelling: `interval day to seco
 `interval(2)`, `interval year` ([introspection.md](introspection.md) §5). A typmod on `interval[]`
 stays `0A000`.
 
-**On disk** (`format_version` 43, [format.md](../fileformat/format.md)): an interval column entry
-or composite field appends `u8 interval_fields` (the qualifier code, 0 for none) then `u8 precision`
-(`0xFF` for none). The value codec is unchanged.
+**On disk** ([format.md](../fileformat/format.md) *Type reference*): an interval type reference
+(column, composite field, array element, domain base) carries `fields << 16 | precision` as its
+`i32` typmod — `fields` the qualifier code (`0` for none), `precision` `0xFFFF` for none, and `−1`
+when both are absent (from `format_version` 74; v43–v73 appended `u8 interval_fields` then `u8
+precision`, `0xFF` for none, in a typmod slot). The value codec is unchanged.
 
 Pinned by suites/types/interval_qualifier.test (oracle-checked) and
 suites/introspection/temporal_typmod.test.

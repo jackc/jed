@@ -28,7 +28,7 @@ import (
 var magic = [4]byte{'J', 'E', 'D', 'B'}
 
 const (
-	formatVersion    uint16 = 73    // 73 = a host type's class follows its typmod: a host type descriptor at a use with a typmod (flags bit 5) records the class its type's class rule names for that typmod — an integer class for an integer type, varbytes or bytes(n) for a bytes type — which may differ from the class of a use without one, and every byte rule of that use follows the recorded class; no byte layout change (spec/design/host-types.md §2.5, §8; layout-classes.md §13.7 7i); 72 = one bit per bool value: a stored column of class bool (boolean, a bool-class host type) of two or more records is region kind 7 — the null bitmap, then a value bitmap of ceil(N/8) bytes, MSB-first, set = true, a NULL's bit and the padding bits zero — saving N − ceil(N/8) bytes (spec/fileformat/format.md "Leaf node"; layout-classes.md §13.7 7e); 71 = the bool class for host types: a host type descriptor may name class 1 (bool), whose values take every byte rule of boolean — the one-byte body, the fixed leaf slot, the body as an unframed key (a primary-key member elided), the scalar = GiST opclass; descriptor flags bit 6 on it is invalid (spec/design/host-types.md §2.1, §8; layout-classes.md §13.7 7d); 70 = host type modifiers: a host type descriptor's flags take bit 5 when that use of the type (a column, composite field, array element or domain base) carries a typmod, and the typmod follows the flags byte as a big-endian i32, never negative (spec/design/host-types.md §2.5, §8); 69 = custom keys and non-comparable host types: a host type descriptor's flags take bits 0–4, 0x07 (custom equality, order and key) or 0x18 (not equatable, not orderable), on class varbytes only; a custom-key column's key image is the host's key bytes under bytea-terminated-escape (spec/design/host-types.md §2.3, §8); 68 = host layout classes: a host type descriptor gains u8 class (layout_classes.toml code) ‖ u8 n (bytes only) ‖ u8 flags (0), and every other byte rule of a host value is the built-in type of its class (spec/design/host-types.md §8); 67 = host types: type code 25 + the type's descriptor (u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version) wherever a type is persisted — a column (an enum column's layout), a composite field, an array element, a domain's base, and a host-function dependency's argument or result type; a host value is a bytea for every byte rule, and a host GiST bound is u16 len ‖ bytes (spec/design/host-types.md §8); 66 = time: type code 24 with a timestamp's body, typmod slot, leaf slot and key; a decoded time outside 0..=24:00:00 is corrupt (spec/design/time.md §5); 65 = GiST follow-ons: the v27 has_predicate bit is legal on any GiST index, not only one that backs a partial exclusion (a partial GiST index serves reads, spec/design/gist.md §5.1); 64 = GIN follow-ons: an array_ops GIN posting prefix leads with a category byte — 0x00 ‖ the element key, or 0x02 alone, the empty item an element-less array carries (spec/design/gin.md §4); 63 = materialized views: view_flags bit2 materialized and bit3 populated, a materialized view entry paired with a same-named table half (spec/design/materialized-views.md §5); 62 = virtual generated columns: column flags bit0 generated_virtual, only with bit7, on a scalar, array or range column entry (spec/design/generated-columns.md §9); 61 = wide and signed-scale numeric(p,s): a decimal typmod scale is an i16 (-1000..1000, independent of the precision) wherever one is persisted, a numeric(p,s) column with 19 <= p <= 38 is a 16-byte fixed-width slot (always a plain kind 0 region), and a slot reads at display scale max(s, 0) (spec/design/decimal.md §2, §6a); 60 = bpchar: type code 23 wherever a type is persisted, with text's u32 typmod slot and every text byte rule (spec/design/bpchar.md §8); 59 = array element typmods: an array's element descriptor (an array column, an array-typed composite field, a domain's array base) appends, after a scalar element code, that scalar's typmod slot — decimal u16 precision ‖ u16 scale, text u32 varchar_max_len, timestamp/timestamptz u8 precision, interval u8 fields ‖ u8 precision (spec/design/array.md §3/§13); 58 = domains: catalog group 9 (the domain entry) and type code 22 + the domain's name wherever a type is persisted (a column, a composite field, an array element, a domain's base); a domain adds no value bytes (spec/design/domain.md §7); 57 = enum types: catalog group 8 (the enum-type entry), type code 21 wherever a type is persisted, and the enum value body sort_key_len u8 ‖ sort key (spec/design/enum.md §4); 56 = the catalog is a B+tree (spec/fileformat/format.md *Catalog*, spec/design/catalog-tree.md): one more table-shaped tree rooted at the meta's root_page, its records the catalog's entries keyed group ‖ name_key ‖ suffix, each body the v55 entry without the fields its key carries; a table's roots and row count live in a table state entry; one database entry is always present; page_type 1 and the continued flag are retired and a set page_flags bit is corrupt on every page; 55 = stored generated columns 55 = stored generated columns — column flags bit7 is_generated, always with bit3, and the expression-text slot holds the generation expression (spec/design/generated-columns.md §6); 54 = a base-plus-offsets column region may store one value whole as an exception (region kind 6: null bitmap, base, offset width, exception row u16, exception body, N offsets with the exception's zero), taken when it saves more than kind 1 (spec/fileformat/format.md "Leaf node"; spec/design/leaf-write-cost.md §4); 53 = deferred interior pages, narrow commit-manifest entries and the page stamp (spec/fileformat/format.md "Version scope", *Remap list*, *Deferral*, *Commit manifest*, *Page header*; spec/design/deferred-interior.md §9, manifest-crc32.md): a commit writes only the nodes whose own content changed, a retained interior keeping its page with a (parent, slot) → page remap list in the meta's last third (remap_entries at offset 60), folded when it would overflow; a manifest entry is a page id and its own header CRC-32 (an encrypted page's CRC-32 of its ciphertext), the overflow chain's digest a CRC-32; page header bytes 2-3 carry the low 16 bits of the writing commit's txid, checked against the commit window in manifest validation; 52 = the compact leaf (spec/fileformat/format.md "Leaf node", spec/design/leaf-structural.md): a leaf payload leads with a flags byte and every directory entry is a u16; a table column that is a leading primary-key member with a key-recoverable value has no region; a table whose keys all have one length stores that length once and no key directory; an inline text / bytea / json value in a leaf is tag 0x05 + its bytes, without a length; a leaf may store its keys' shared prefix once; and a region may be base-plus-offsets (integer-like fixed-width columns), a dictionary (string columns) or bit-packed (integer arrays), so a leaf's size is Σ record_size + leafOverhead − the savings its keys and rows give; interior, catalog, overflow and GiST pages are unchanged; 51 = a numeric(p,s) table column with p <= 18 is a fixed-width leaf column — a null bitmap and 2/4/8-byte slots holding the value's unscaled integer — instead of the variable-width decimal codec (colType.DecSlot; spec/design/decimal.md §6a); the catalog is unchanged; 50 = the per-index index_flags byte gains bit5 is_constraint: set on the unique index that backs a UNIQUE constraint, clear on a bare CREATE UNIQUE INDEX (legal only with bit0 unique; spec/design/constraints.md §5.5); 49 = batched durability (spec/design/validated-cow.md §4): a commit writes the meta slot that does not hold the newest durable meta (txid & 1 under synchronous = on, one slot for a whole relaxed batch), and a pending commit's manifest also lists every body page written since that floor; no byte layout change; 48 = view column defaults (a per-column flags byte + u32 default text), view dep kinds 2 (sequence) / 3 (type) sorted by (name, kind), a trailing view flags byte (bit0 security_barrier, bit1 security_invoker), and catalog entries longer than a page spanning consecutive catalog pages (header byte 1 bit0 continued; spec/design/views.md §3/§6/§16); 47 = multi-column GIN indexes: a GIN index may list several key columns, and every entry of a multi-column GIN index is column_tag (u8, the 0-based key position) ‖ term ‖ storage key (spec/design/gin.md §4.4); a single-column GIN's entries are unchanged and the catalog bytes do not change; 46 = ordered index keys (spec/design/indexes.md §11, encoding.md §2.16): the per-index index_flags byte gains bit4 has_key_options, and (only when set) one option byte per key element (bit0 desc, bit1 nulls_first) after the optional timezone dependencies; a DESC / NULLS FIRST key's entry slots use the §2.16 ordered slot; an index with only default (ASC NULLS LAST) keys is byte-identical to v45; 45 = exclusion-constraint follow-ons (spec/design/gist.md §7.1/§7.2) — no byte layout change; the v27 has_predicate bit is now legal on a GiST index that backs an exclusion constraint (the partial EXCLUDE … WHERE (predicate)), and an exclusion constraint may name an ordered (btree, index_kind 0, non-unique) backing index whose every element operator is = (EXCLUDE USING btree); a v44 reader rejected both shapes as corrupt, hence the version break; 44 = a composite column may carry an expression DEFAULT — column flags bit3 (default_is_expr), with the expr-text (u16 length + UTF-8) after the type name (spec/design/composite.md §12); any other composite column flag but not_null is corrupt; no other byte layout change; 43 = timestamp(p) / interval qualifier typmods (spec/design/timestamp.md §8, interval.md §6.1): a timestamp / timestamptz column or composite field appends u8 precision (0xFF = none, else 0..6), an interval one u8 interval_fields ‖ u8 precision (fields 0 = no qualifier, else the datetime_units.toml qualifier code) in the typmod slot; no other byte layout change; 42 = GIN term statistics (spec/design/statistics.md §4.5/§7): a statistics summary's flags byte gains bit2 term_eligible, and (only when set) term_occurrences i64 ‖ untracked_term_rows i64 ‖ term_count u16 follow histogram_count; stats_kind 3 term items (ordinal u16, rows i64, term_len u16 + term bytes) follow the histogram items; no other byte layout change; 41 = a composite-type entry admits a range-typed field — field_type_code 17 + the one-byte range element descriptor, before the field flags byte (spec/design/composite.md §3); no other byte layout change; 40 = a foreign key's actions byte gains bit 6 match_full (MATCH FULL; 0 = MATCH SIMPLE — spec/design/constraints.md §6.3/§6.9); bit 7 stays reserved 0; no other byte layout change; 39 = every view entry gains a trailing u8 check_option (0 none, 1 LOCAL, 2 CASCADED; spec/design/views.md §15.6); no other byte layout change; 38 = views: entry_kind 5 view catalog entries emitted last in view-name byte order (spec/design/views.md §3); no other byte layout change; 37 = exact (folded) identifier names: no byte layout change; catalog names are byte-exact and name-ordered groups sort by exact-name bytes; persisted expression text renders bare words folded and quoted identifiers as "…" (spec/design/grammar.md §3); 36 = an array column entry's flags byte gains bit6 has_collation (legal only for a text element), the collation name (u16 len + UTF-8) following the element descriptor; a collated text[] key encodes each present element as its UCA sort key (spec/design/collation.md §1, encoding.md §2.14); 35 = every CHECK catalog entry gains a trailing check_flags byte (bit0 has_host_deps; bits 1-7 reserved 0) followed, when bit0 is set, by the v31 host-function dependency list (spec/design/extensibility.md §7.1.3); 34 = meta offset 56 carries the exact live page count (spec/design/memory.md §8.7); 33 = validated COW commit manifests; 32 = timezone index dependencies (index-dependencies.md); 31 = host-function index dependencies (spec/design/extensibility.md §8.1): the per-index index_flags byte gains bit2 has_host_deps, and (only when set) after the v27 predicate a u16 dep_count + per dependency name (u16 len + UTF-8) ‖ arg_count u16 ‖ arg type codes (u8 each) ‖ result type code (u8) ‖ component_id (u16 len + UTF-8) ‖ semantic_version u32, in ascending (name, arg-type codes) order; an index with no host-function key is byte-identical to v30, so a file with no such index moves to v31 only by its version byte + meta CRC. 30 = three-bit FOREIGN KEY action codes for CASCADE / SET NULL / SET DEFAULT; 29 = deterministic per-column statistics (kind 4; spec/design/statistics.md); 28 = exact table row count: each table catalog entry appends a nonnegative i64 row_count after root_data_page, with (root_data_page == 0) == (row_count == 0);  on-disk format version (27 = partial-index predicates (spec/design/indexes.md §9): the per-index index_flags byte gains bit1 has_predicate, and (only when set) a u16 length + the canonical predicate text (the Check-expression text form) follows index_root_page; on load a partial predicate re-parses that text (XX001 on failure, like a stored CHECK) and a non-btree index with bit1 set is data_corrupted. B-tree only. A non-partial index is byte-identical to v26, so a file with no partial index moves to v27 only by its version byte + meta CRC. 26 = expression index keys (spec/design/indexes.md §1/§6): a per-index key element is a u16 column ordinal OR the 0xFFFF sentinel + a u16 length + the canonical expression text (the Check-expression text form); on load an expression element re-parses that text (XX001 on failure, like a stored CHECK), and a GIN/GiST index with a non-column key is data_corrupted. Only the index-list changes — a plain column index is byte-identical to v6. 25 = on-disk free-list persistence (spec/fileformat/format.md; storage.md §6): meta offset 28 becomes free_list_head (0 = empty), and a page_type 7 free-list page persists the unconsumed free-list so open reads it directly instead of reconstructing it by walking every leaf; paired with continuous within-session reclamation. A from-scratch image (create/goldens) has an EMPTY free-list, so free_list_head = 0 and no page_type 7 page: every golden's only v25 change is its version byte + meta CRC. 24 = the B+tree reshape (spec/design/bplus-reshape.md, slice B1; spec/fileformat/format.md "The per-table data B+tree"): records live ONLY in leaves — an INTERIOR page (page_type 3) is a record-free routing skeleton, N+1 child pointers ‖ an N-entry end-offset separator directory ‖ the separator key blob (a separator is a COPY of a boundary key; leaf splits copy up, interior splits push up, leaf merges remove the parent separator, interior merges pull it down). A LEAF page's column regions each lead with a reserved flags byte (0 — the string-dictionary door) and take a class-determined shape: a FIXED-WIDTH column is a null bitmap (ceil(N/8), MSB-first, set = NULL) + N×width dense UNTAGGED slots (a NULL slot zero-filled); a VARIABLE-WIDTH column is an N-entry end-offset value directory + the tagged v23 codec bytes with NULL a ZERO-LENGTH SPAN (no 0x01 tag inside a leaf; the single-value codec elsewhere is unchanged). All directories become N-entry END offsets (the redundant leading 0 of the v23 N+1 prefix sums is dropped). record_size is restated as key_len + Σ value_size (fixed → its width always, variable → 0 when NULL else the tagged encoded size; the v23 phantom 2+ is dropped); RECORD_MAX keeps its v23 value (C − max(12, 12+16K))/2, re-derived leaf-only. Catalog/overflow/GiST pages are byte-identical to v23. 23 = PAX leaf layout (spec/fileformat/format.md "Leaf node"): a B-tree LEAF page (page_type 2) stores its records COLUMN-MAJOR — key directory (N+1 u32 prefix-sum) ‖ key blob ‖ column directory (K+1 u32 region offsets, colStart[K] = payload end) ‖ per column a value directory (N+1 u32 prefix-sum) then that column's N value bodies. The value codec is byte-unchanged (same 1-byte tag + body); interior pages (page_type 3) stay row-major (child pointers ‖ records). 22 = varchar(n) length limits (spec/design/types.md §15): a text column entry appends a u32 varchar_max_len in the typmod slot (type_code 4) — 0 = unbounded, 1…10485760 = the varchar(n)/string(n) limit; a composite text field carries the same u32. The value codec is unchanged (a value is checked/truncated before encoding). A file whose every text column is unbounded still moves to v22 by its version byte + a 0 on each text column/field. 21 = EXCLUDE constraints (spec/design/gist.md §7/§8, GX3): a per-table exclusion list after the foreign-key list — each entry the constraint name, its backing GiST index name, and a (column ordinal u16, operator strategy u8) element vector (&& = 0, = 1). The backing GiST index is stored like any GiST index — the index list now admits MULTI-COLUMN GiST indexes whose leaf/interior bound is the per-column component bounds concatenated (single-column GX1/GX2 bytes unchanged). A table with no exclusion still moves to v21 by its version byte + the zero count. 20 = GiST indexes (spec/design/gist.md, GX1): a per-index index_kind = 2 selects the GiST access method, and the index's on-disk form is a persisted R-tree of bounding-predicate nodes — two new page types 5 (GiST leaf) / 6 (GiST interior). A leaf entry is bound_len(u16) ‖ encode_range_body(bound) ‖ skey_len(u16) ‖ skey; an interior entry is bound_len(u16) ‖ encode_range_body(union) ‖ child_page(u32). The catalog index entry is unchanged (index_root_page points at the R-tree root, 0 for empty); a file with no GiST index still moves to v20 only by its version byte. 19 = storable json/jsonb columns (spec/design/json.md, J1/J1b): a column type can be json (type_code 18) or jsonb (type_code 19) — plain scalar catalog entries with no extra descriptor (the has_jsonb_dict door §3.2 stays clear, zero bytes). A json value's body is the verbatim text, length-prefixed like text (§4); a jsonb value's body is the self-delimiting tagged-node tree (§2 — node tags + LEB128 varint counts, numbers as the decimal body), riding the large-value overflow + LZ4 path. No catalog-shape change, so a file with no json/jsonb column still moves to v19 only by its version byte. 18 = reference-only collations: the catalog entry_kind 3 collation entry is metadata ONLY — a flags byte bit0 is_default, then name + unicode_version + cldr_version + description (each u16-len + UTF-8) — emitted after sequences and before tables; the compiled table is NOT in the file, it is vendored into the binary and resolved by name on open, spec/design/collation.md §2/§5/§9. This supersedes v17's baked snapshot (the LZ4-compressed .coll artifact is gone). The per-column collation is unchanged (column flags byte bit6 has_collation + a trailing name). 17 = baked collations (superseded). 16 = range columns: type_code 17 + an inline element-type descriptor in the catalog — one scalar code, spec/design/ranges.md §3 — and the compact range value body, a flags byte EMPTY/LB_INF/UB_INF/LB_INC/UB_INC + present bound bodies, §4). 15 = IDENTITY columns: the column-entry flags byte gains bit4 is_identity + bit5 identity_always; an identity column desugars like serial plus those two bits, spec/design/sequences.md §13. 14 = the serial owned-sequence link: the sequence-entry flags byte gains a has_owner bit + a trailing owner table-name/column-ordinal, spec/design/sequences.md §12. 13 = GIN inverted indexes: each catalog index entry gains a one-byte index_kind (0 = ordered B-tree, 1 = GIN) between index_flags and index_root_page, spec/design/gin.md. 12 = sequences: an entry_kind = 2 catalog entry — name + six i64 fields + a flags byte — emitted after composite-type entries and before table entries, spec/design/sequences.md §3, plus the date scalar. 11 = FOREIGN KEY constraints: a per-table catalog foreign-key list after the index list, spec/design/constraints.md §6. 10 = array (T[]) columns: type_code 15 + an element-type descriptor in the catalog, spec/design/array.md §3, and the compact array value body, §4. 9 = composite (row) types; 8 = per-column expression-default flag; 7 = per-page crc32. Each bump is atomic across Rust/Go/TS + the Ruby golden reference (every .jed golden's version byte + CRC changed together).
+	formatVersion    uint16 = 74    // 74 = a per-file type directory: catalog group 10 holds one entry per scalar type the catalog names (preloaded or host), keyed by type name, its body u16 component_len ‖ component_id ‖ u32 version ‖ u8 class ‖ [u8 n] ‖ u8 flags ‖ [the class-by-typmod pairs]; every scalar type reference — a column, composite field, array element, range element, domain base and host-dependency argument or result — is code 26 ‖ u16 directory index ‖ i32 typmod (−1 = none); the scalar codes 1–13, 16, 18–20, 23 and the host descriptor code 25 are retired; values, leaves, keys and pages are unchanged (spec/fileformat/format.md *Type directory entry*, *Type reference*; layout-classes.md §13.8); 73 = a host type's class follows its typmod: a host type descriptor at a use with a typmod (flags bit 5) records the class its type's class rule names for that typmod — an integer class for an integer type, varbytes or bytes(n) for a bytes type — which may differ from the class of a use without one, and every byte rule of that use follows the recorded class; no byte layout change (spec/design/host-types.md §2.5, §8; layout-classes.md §13.7 7i); 72 = one bit per bool value: a stored column of class bool (boolean, a bool-class host type) of two or more records is region kind 7 — the null bitmap, then a value bitmap of ceil(N/8) bytes, MSB-first, set = true, a NULL's bit and the padding bits zero — saving N − ceil(N/8) bytes (spec/fileformat/format.md "Leaf node"; layout-classes.md §13.7 7e); 71 = the bool class for host types: a host type descriptor may name class 1 (bool), whose values take every byte rule of boolean — the one-byte body, the fixed leaf slot, the body as an unframed key (a primary-key member elided), the scalar = GiST opclass; descriptor flags bit 6 on it is invalid (spec/design/host-types.md §2.1, §8; layout-classes.md §13.7 7d); 70 = host type modifiers: a host type descriptor's flags take bit 5 when that use of the type (a column, composite field, array element or domain base) carries a typmod, and the typmod follows the flags byte as a big-endian i32, never negative (spec/design/host-types.md §2.5, §8); 69 = custom keys and non-comparable host types: a host type descriptor's flags take bits 0–4, 0x07 (custom equality, order and key) or 0x18 (not equatable, not orderable), on class varbytes only; a custom-key column's key image is the host's key bytes under bytea-terminated-escape (spec/design/host-types.md §2.3, §8); 68 = host layout classes: a host type descriptor gains u8 class (layout_classes.toml code) ‖ u8 n (bytes only) ‖ u8 flags (0), and every other byte rule of a host value is the built-in type of its class (spec/design/host-types.md §8); 67 = host types: type code 25 + the type's descriptor (u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version) wherever a type is persisted — a column (an enum column's layout), a composite field, an array element, a domain's base, and a host-function dependency's argument or result type; a host value is a bytea for every byte rule, and a host GiST bound is u16 len ‖ bytes (spec/design/host-types.md §8); 66 = time: type code 24 with a timestamp's body, typmod slot, leaf slot and key; a decoded time outside 0..=24:00:00 is corrupt (spec/design/time.md §5); 65 = GiST follow-ons: the v27 has_predicate bit is legal on any GiST index, not only one that backs a partial exclusion (a partial GiST index serves reads, spec/design/gist.md §5.1); 64 = GIN follow-ons: an array_ops GIN posting prefix leads with a category byte — 0x00 ‖ the element key, or 0x02 alone, the empty item an element-less array carries (spec/design/gin.md §4); 63 = materialized views: view_flags bit2 materialized and bit3 populated, a materialized view entry paired with a same-named table half (spec/design/materialized-views.md §5); 62 = virtual generated columns: column flags bit0 generated_virtual, only with bit7, on a scalar, array or range column entry (spec/design/generated-columns.md §9); 61 = wide and signed-scale numeric(p,s): a decimal typmod scale is an i16 (-1000..1000, independent of the precision) wherever one is persisted, a numeric(p,s) column with 19 <= p <= 38 is a 16-byte fixed-width slot (always a plain kind 0 region), and a slot reads at display scale max(s, 0) (spec/design/decimal.md §2, §6a); 60 = bpchar: type code 23 wherever a type is persisted, with text's u32 typmod slot and every text byte rule (spec/design/bpchar.md §8); 59 = array element typmods: an array's element descriptor (an array column, an array-typed composite field, a domain's array base) appends, after a scalar element code, that scalar's typmod slot — decimal u16 precision ‖ u16 scale, text u32 varchar_max_len, timestamp/timestamptz u8 precision, interval u8 fields ‖ u8 precision (spec/design/array.md §3/§13); 58 = domains: catalog group 9 (the domain entry) and type code 22 + the domain's name wherever a type is persisted (a column, a composite field, an array element, a domain's base); a domain adds no value bytes (spec/design/domain.md §7); 57 = enum types: catalog group 8 (the enum-type entry), type code 21 wherever a type is persisted, and the enum value body sort_key_len u8 ‖ sort key (spec/design/enum.md §4); 56 = the catalog is a B+tree (spec/fileformat/format.md *Catalog*, spec/design/catalog-tree.md): one more table-shaped tree rooted at the meta's root_page, its records the catalog's entries keyed group ‖ name_key ‖ suffix, each body the v55 entry without the fields its key carries; a table's roots and row count live in a table state entry; one database entry is always present; page_type 1 and the continued flag are retired and a set page_flags bit is corrupt on every page; 55 = stored generated columns 55 = stored generated columns — column flags bit7 is_generated, always with bit3, and the expression-text slot holds the generation expression (spec/design/generated-columns.md §6); 54 = a base-plus-offsets column region may store one value whole as an exception (region kind 6: null bitmap, base, offset width, exception row u16, exception body, N offsets with the exception's zero), taken when it saves more than kind 1 (spec/fileformat/format.md "Leaf node"; spec/design/leaf-write-cost.md §4); 53 = deferred interior pages, narrow commit-manifest entries and the page stamp (spec/fileformat/format.md "Version scope", *Remap list*, *Deferral*, *Commit manifest*, *Page header*; spec/design/deferred-interior.md §9, manifest-crc32.md): a commit writes only the nodes whose own content changed, a retained interior keeping its page with a (parent, slot) → page remap list in the meta's last third (remap_entries at offset 60), folded when it would overflow; a manifest entry is a page id and its own header CRC-32 (an encrypted page's CRC-32 of its ciphertext), the overflow chain's digest a CRC-32; page header bytes 2-3 carry the low 16 bits of the writing commit's txid, checked against the commit window in manifest validation; 52 = the compact leaf (spec/fileformat/format.md "Leaf node", spec/design/leaf-structural.md): a leaf payload leads with a flags byte and every directory entry is a u16; a table column that is a leading primary-key member with a key-recoverable value has no region; a table whose keys all have one length stores that length once and no key directory; an inline text / bytea / json value in a leaf is tag 0x05 + its bytes, without a length; a leaf may store its keys' shared prefix once; and a region may be base-plus-offsets (integer-like fixed-width columns), a dictionary (string columns) or bit-packed (integer arrays), so a leaf's size is Σ record_size + leafOverhead − the savings its keys and rows give; interior, catalog, overflow and GiST pages are unchanged; 51 = a numeric(p,s) table column with p <= 18 is a fixed-width leaf column — a null bitmap and 2/4/8-byte slots holding the value's unscaled integer — instead of the variable-width decimal codec (colType.DecSlot; spec/design/decimal.md §6a); the catalog is unchanged; 50 = the per-index index_flags byte gains bit5 is_constraint: set on the unique index that backs a UNIQUE constraint, clear on a bare CREATE UNIQUE INDEX (legal only with bit0 unique; spec/design/constraints.md §5.5); 49 = batched durability (spec/design/validated-cow.md §4): a commit writes the meta slot that does not hold the newest durable meta (txid & 1 under synchronous = on, one slot for a whole relaxed batch), and a pending commit's manifest also lists every body page written since that floor; no byte layout change; 48 = view column defaults (a per-column flags byte + u32 default text), view dep kinds 2 (sequence) / 3 (type) sorted by (name, kind), a trailing view flags byte (bit0 security_barrier, bit1 security_invoker), and catalog entries longer than a page spanning consecutive catalog pages (header byte 1 bit0 continued; spec/design/views.md §3/§6/§16); 47 = multi-column GIN indexes: a GIN index may list several key columns, and every entry of a multi-column GIN index is column_tag (u8, the 0-based key position) ‖ term ‖ storage key (spec/design/gin.md §4.4); a single-column GIN's entries are unchanged and the catalog bytes do not change; 46 = ordered index keys (spec/design/indexes.md §11, encoding.md §2.16): the per-index index_flags byte gains bit4 has_key_options, and (only when set) one option byte per key element (bit0 desc, bit1 nulls_first) after the optional timezone dependencies; a DESC / NULLS FIRST key's entry slots use the §2.16 ordered slot; an index with only default (ASC NULLS LAST) keys is byte-identical to v45; 45 = exclusion-constraint follow-ons (spec/design/gist.md §7.1/§7.2) — no byte layout change; the v27 has_predicate bit is now legal on a GiST index that backs an exclusion constraint (the partial EXCLUDE … WHERE (predicate)), and an exclusion constraint may name an ordered (btree, index_kind 0, non-unique) backing index whose every element operator is = (EXCLUDE USING btree); a v44 reader rejected both shapes as corrupt, hence the version break; 44 = a composite column may carry an expression DEFAULT — column flags bit3 (default_is_expr), with the expr-text (u16 length + UTF-8) after the type name (spec/design/composite.md §12); any other composite column flag but not_null is corrupt; no other byte layout change; 43 = timestamp(p) / interval qualifier typmods (spec/design/timestamp.md §8, interval.md §6.1): a timestamp / timestamptz column or composite field appends u8 precision (0xFF = none, else 0..6), an interval one u8 interval_fields ‖ u8 precision (fields 0 = no qualifier, else the datetime_units.toml qualifier code) in the typmod slot; no other byte layout change; 42 = GIN term statistics (spec/design/statistics.md §4.5/§7): a statistics summary's flags byte gains bit2 term_eligible, and (only when set) term_occurrences i64 ‖ untracked_term_rows i64 ‖ term_count u16 follow histogram_count; stats_kind 3 term items (ordinal u16, rows i64, term_len u16 + term bytes) follow the histogram items; no other byte layout change; 41 = a composite-type entry admits a range-typed field — field_type_code 17 + the one-byte range element descriptor, before the field flags byte (spec/design/composite.md §3); no other byte layout change; 40 = a foreign key's actions byte gains bit 6 match_full (MATCH FULL; 0 = MATCH SIMPLE — spec/design/constraints.md §6.3/§6.9); bit 7 stays reserved 0; no other byte layout change; 39 = every view entry gains a trailing u8 check_option (0 none, 1 LOCAL, 2 CASCADED; spec/design/views.md §15.6); no other byte layout change; 38 = views: entry_kind 5 view catalog entries emitted last in view-name byte order (spec/design/views.md §3); no other byte layout change; 37 = exact (folded) identifier names: no byte layout change; catalog names are byte-exact and name-ordered groups sort by exact-name bytes; persisted expression text renders bare words folded and quoted identifiers as "…" (spec/design/grammar.md §3); 36 = an array column entry's flags byte gains bit6 has_collation (legal only for a text element), the collation name (u16 len + UTF-8) following the element descriptor; a collated text[] key encodes each present element as its UCA sort key (spec/design/collation.md §1, encoding.md §2.14); 35 = every CHECK catalog entry gains a trailing check_flags byte (bit0 has_host_deps; bits 1-7 reserved 0) followed, when bit0 is set, by the v31 host-function dependency list (spec/design/extensibility.md §7.1.3); 34 = meta offset 56 carries the exact live page count (spec/design/memory.md §8.7); 33 = validated COW commit manifests; 32 = timezone index dependencies (index-dependencies.md); 31 = host-function index dependencies (spec/design/extensibility.md §8.1): the per-index index_flags byte gains bit2 has_host_deps, and (only when set) after the v27 predicate a u16 dep_count + per dependency name (u16 len + UTF-8) ‖ arg_count u16 ‖ arg type codes (u8 each) ‖ result type code (u8) ‖ component_id (u16 len + UTF-8) ‖ semantic_version u32, in ascending (name, arg-type codes) order; an index with no host-function key is byte-identical to v30, so a file with no such index moves to v31 only by its version byte + meta CRC. 30 = three-bit FOREIGN KEY action codes for CASCADE / SET NULL / SET DEFAULT; 29 = deterministic per-column statistics (kind 4; spec/design/statistics.md); 28 = exact table row count: each table catalog entry appends a nonnegative i64 row_count after root_data_page, with (root_data_page == 0) == (row_count == 0);  on-disk format version (27 = partial-index predicates (spec/design/indexes.md §9): the per-index index_flags byte gains bit1 has_predicate, and (only when set) a u16 length + the canonical predicate text (the Check-expression text form) follows index_root_page; on load a partial predicate re-parses that text (XX001 on failure, like a stored CHECK) and a non-btree index with bit1 set is data_corrupted. B-tree only. A non-partial index is byte-identical to v26, so a file with no partial index moves to v27 only by its version byte + meta CRC. 26 = expression index keys (spec/design/indexes.md §1/§6): a per-index key element is a u16 column ordinal OR the 0xFFFF sentinel + a u16 length + the canonical expression text (the Check-expression text form); on load an expression element re-parses that text (XX001 on failure, like a stored CHECK), and a GIN/GiST index with a non-column key is data_corrupted. Only the index-list changes — a plain column index is byte-identical to v6. 25 = on-disk free-list persistence (spec/fileformat/format.md; storage.md §6): meta offset 28 becomes free_list_head (0 = empty), and a page_type 7 free-list page persists the unconsumed free-list so open reads it directly instead of reconstructing it by walking every leaf; paired with continuous within-session reclamation. A from-scratch image (create/goldens) has an EMPTY free-list, so free_list_head = 0 and no page_type 7 page: every golden's only v25 change is its version byte + meta CRC. 24 = the B+tree reshape (spec/design/bplus-reshape.md, slice B1; spec/fileformat/format.md "The per-table data B+tree"): records live ONLY in leaves — an INTERIOR page (page_type 3) is a record-free routing skeleton, N+1 child pointers ‖ an N-entry end-offset separator directory ‖ the separator key blob (a separator is a COPY of a boundary key; leaf splits copy up, interior splits push up, leaf merges remove the parent separator, interior merges pull it down). A LEAF page's column regions each lead with a reserved flags byte (0 — the string-dictionary door) and take a class-determined shape: a FIXED-WIDTH column is a null bitmap (ceil(N/8), MSB-first, set = NULL) + N×width dense UNTAGGED slots (a NULL slot zero-filled); a VARIABLE-WIDTH column is an N-entry end-offset value directory + the tagged v23 codec bytes with NULL a ZERO-LENGTH SPAN (no 0x01 tag inside a leaf; the single-value codec elsewhere is unchanged). All directories become N-entry END offsets (the redundant leading 0 of the v23 N+1 prefix sums is dropped). record_size is restated as key_len + Σ value_size (fixed → its width always, variable → 0 when NULL else the tagged encoded size; the v23 phantom 2+ is dropped); RECORD_MAX keeps its v23 value (C − max(12, 12+16K))/2, re-derived leaf-only. Catalog/overflow/GiST pages are byte-identical to v23. 23 = PAX leaf layout (spec/fileformat/format.md "Leaf node"): a B-tree LEAF page (page_type 2) stores its records COLUMN-MAJOR — key directory (N+1 u32 prefix-sum) ‖ key blob ‖ column directory (K+1 u32 region offsets, colStart[K] = payload end) ‖ per column a value directory (N+1 u32 prefix-sum) then that column's N value bodies. The value codec is byte-unchanged (same 1-byte tag + body); interior pages (page_type 3) stay row-major (child pointers ‖ records). 22 = varchar(n) length limits (spec/design/types.md §15): a text column entry appends a u32 varchar_max_len in the typmod slot (type_code 4) — 0 = unbounded, 1…10485760 = the varchar(n)/string(n) limit; a composite text field carries the same u32. The value codec is unchanged (a value is checked/truncated before encoding). A file whose every text column is unbounded still moves to v22 by its version byte + a 0 on each text column/field. 21 = EXCLUDE constraints (spec/design/gist.md §7/§8, GX3): a per-table exclusion list after the foreign-key list — each entry the constraint name, its backing GiST index name, and a (column ordinal u16, operator strategy u8) element vector (&& = 0, = 1). The backing GiST index is stored like any GiST index — the index list now admits MULTI-COLUMN GiST indexes whose leaf/interior bound is the per-column component bounds concatenated (single-column GX1/GX2 bytes unchanged). A table with no exclusion still moves to v21 by its version byte + the zero count. 20 = GiST indexes (spec/design/gist.md, GX1): a per-index index_kind = 2 selects the GiST access method, and the index's on-disk form is a persisted R-tree of bounding-predicate nodes — two new page types 5 (GiST leaf) / 6 (GiST interior). A leaf entry is bound_len(u16) ‖ encode_range_body(bound) ‖ skey_len(u16) ‖ skey; an interior entry is bound_len(u16) ‖ encode_range_body(union) ‖ child_page(u32). The catalog index entry is unchanged (index_root_page points at the R-tree root, 0 for empty); a file with no GiST index still moves to v20 only by its version byte. 19 = storable json/jsonb columns (spec/design/json.md, J1/J1b): a column type can be json (type_code 18) or jsonb (type_code 19) — plain scalar catalog entries with no extra descriptor (the has_jsonb_dict door §3.2 stays clear, zero bytes). A json value's body is the verbatim text, length-prefixed like text (§4); a jsonb value's body is the self-delimiting tagged-node tree (§2 — node tags + LEB128 varint counts, numbers as the decimal body), riding the large-value overflow + LZ4 path. No catalog-shape change, so a file with no json/jsonb column still moves to v19 only by its version byte. 18 = reference-only collations: the catalog entry_kind 3 collation entry is metadata ONLY — a flags byte bit0 is_default, then name + unicode_version + cldr_version + description (each u16-len + UTF-8) — emitted after sequences and before tables; the compiled table is NOT in the file, it is vendored into the binary and resolved by name on open, spec/design/collation.md §2/§5/§9. This supersedes v17's baked snapshot (the LZ4-compressed .coll artifact is gone). The per-column collation is unchanged (column flags byte bit6 has_collation + a trailing name). 17 = baked collations (superseded). 16 = range columns: type_code 17 + an inline element-type descriptor in the catalog — one scalar code, spec/design/ranges.md §3 — and the compact range value body, a flags byte EMPTY/LB_INF/UB_INF/LB_INC/UB_INC + present bound bodies, §4). 15 = IDENTITY columns: the column-entry flags byte gains bit4 is_identity + bit5 identity_always; an identity column desugars like serial plus those two bits, spec/design/sequences.md §13. 14 = the serial owned-sequence link: the sequence-entry flags byte gains a has_owner bit + a trailing owner table-name/column-ordinal, spec/design/sequences.md §12. 13 = GIN inverted indexes: each catalog index entry gains a one-byte index_kind (0 = ordered B-tree, 1 = GIN) between index_flags and index_root_page, spec/design/gin.md. 12 = sequences: an entry_kind = 2 catalog entry — name + six i64 fields + a flags byte — emitted after composite-type entries and before table entries, spec/design/sequences.md §3, plus the date scalar. 11 = FOREIGN KEY constraints: a per-table catalog foreign-key list after the index list, spec/design/constraints.md §6. 10 = array (T[]) columns: type_code 15 + an element-type descriptor in the catalog, spec/design/array.md §3, and the compact array value body, §4. 9 = composite (row) types; 8 = per-column expression-default flag; 7 = per-page crc32. Each bump is atomic across Rust/Go/TS + the Ruby golden reference (every .jed golden's version byte + CRC changed together).
 	pageHeader              = 16    // bytes of the catalog/B-tree/overflow page header (v7: 12-byte v6 header + a 4-byte per-page crc32 at offset 12)
 	recordMaxReserve        = 12    // bytes reserved inside RECORD_MAX beyond the per-column term — independent of pageHeader (format.md "Why the record cap"). Historically the two-key interior node's 3 child pointers (4·3); since v24 the value is kept as the K = 0 floor of the leaf-only re-derivation (a two-record index leaf is exactly 2·(C−12)/2 + 4·2 + 4 = C)
 	pageCatalog      byte   = 1     // retired in v56 (through v55 a catalog chain page); no reader accepts it
@@ -57,145 +57,12 @@ const (
 	sCompress = 32
 )
 
-// typeCodeForScalar maps a scalar type to its stable on-disk code, independent of
-// the in-memory iota discriminant (which may be reordered). See format.md.
-func typeCodeForScalar(ty scalarType) byte {
-	switch ty {
-	case scalarInt16:
-		return 1
-	case scalarInt32:
-		return 2
-	case scalarInt64:
-		return 3
-	case scalarText:
-		return 4
-	case scalarBool:
-		return 5
-	case scalarDecimal:
-		return 6
-	case scalarBytea:
-		return 7
-	case scalarUuid:
-		return 8
-	case scalarTimestamp:
-		return 9
-	case scalarTimestamptz:
-		return 10
-	case scalarInterval:
-		return 11
-	case scalarFloat64:
-		return 12
-	case scalarFloat32:
-		return 13
-	case scalarDate:
-		return 16
-	// 14 (composite) / 15 (array) / 17 (range) are container element-type codes, not scalars.
-	case scalarJson:
-		return 18
-	case scalarJsonb:
-		return 19
-	// jsonpath: type code 20. A jsonpath table column is not storable yet (layout-classes.md §13.7 7j
-	// item 2), so the code is written only as an array element, composite field or domain base type,
-	// which holds only NULL — a storable jsonpath column is a P1a follow-on.
-	case scalarJsonPath:
-		return 20
-	// bpchar (spec/design/bpchar.md §8, format v60): a text-shaped body and typmod slot.
-	case scalarBpchar:
-		return 23
-	// time (spec/design/time.md §5, format v66): a timestamp's body and typmod slot.
-	case scalarTime:
-		return 24
-	default:
-		return 0
-	}
-}
-
-// pushScalarTypmod appends a scalar's typmod slot (format.md): a decimal's u16 precision ‖ i16
-// scale (0 = unconstrained), a text's u32 varchar_max_len (0 = unbounded), a timestamp's or
-// interval's temporal slot (appendTemporalTypmod); nothing for any other scalar.
-func pushScalarTypmod(out []byte, s scalarType, tm typmod) []byte {
-	if s.IsDecimal() {
-		out = appendDecimalTypmod(out, tm.Decimal)
-	}
-	if s.IsTextLike() {
-		var n uint32
-		if tm.VarcharLen != nil {
-			n = *tm.VarcharLen
-		}
-		out = appendU32(out, n)
-	}
-	return appendTemporalTypmod(out, s, tm.Temporal)
-}
-
-// appendDecimalTypmod appends a decimal typmod slot (format.md v61): u16 precision ‖ i16 scale (two's
-// complement), 0 ‖ 0 for an unconstrained numeric.
-func appendDecimalTypmod(out []byte, dt *decimalTypmod) []byte {
-	var p, sc uint16
-	if dt != nil {
-		p, sc = dt.Precision, uint16(dt.Scale)
-	}
-	out = appendU16(out, p)
-	return appendU16(out, sc)
-}
-
-// readDecimalTypmod reads the slot appendDecimalTypmod writes: nil for an unconstrained numeric.
-// valid is false for a pair DDL never writes — precision above 1000, a scale outside -1000..1000, or
-// a nonzero scale with precision 0 — which the caller reports as XX001 (spec/design/decimal.md §2).
-func readDecimalTypmod(buf []byte, pos *int) (dt *decimalTypmod, valid bool, err error) {
-	p, err := readU16(buf, pos)
-	if err != nil {
-		return nil, false, err
-	}
-	raw, err := readU16(buf, pos)
-	if err != nil {
-		return nil, false, err
-	}
-	sc := int16(raw)
-	if p == 0 {
-		return nil, sc == 0, nil
-	}
-	if p > maxPrecision || sc < -maxPrecision || sc > maxPrecision {
-		return nil, false, nil
-	}
-	return &decimalTypmod{Precision: p, Scale: sc}, true, nil
-}
-
-// readScalarTypmod reads the typmod slot pushScalarTypmod writes for s (an out-of-range typmod is
-// XX001).
-func readScalarTypmod(buf []byte, pos *int, s scalarType) (typmod, error) {
-	var tm typmod
-	if s.IsDecimal() {
-		dt, valid, err := readDecimalTypmod(buf, pos)
-		if err != nil {
-			return typmod{}, err
-		}
-		if !valid {
-			return typmod{}, newError(DataCorrupted, "invalid decimal typmod")
-		}
-		tm.Decimal = dt
-	}
-	if s.IsTextLike() {
-		n, err := readU32(buf, pos)
-		if err != nil {
-			return typmod{}, err
-		}
-		if n != 0 {
-			tm.VarcharLen = &n
-		}
-	}
-	t, err := readTemporalTypmod(buf, pos, s)
-	if err != nil {
-		return typmod{}, err
-	}
-	tm.Temporal = t
-	return tm, nil
-}
-
-// pushArrayElementType appends an array's element type descriptor (spec/design/array.md §3): the
-// element's type code, then a composite's or enum's name, or (v59) a scalar element's typmod slot —
-// the element typmod tm (array.md §13). A nested array element is rejected (multidimensionality is
-// a value property, not array-of-array — §2).
-func pushArrayElementType(out []byte, elem dataType, tm typmod) []byte {
+// pushArrayElementType appends an array's element type reference (spec/design/array.md §3,
+// format.md *Type reference*): a composite's (14) or enum's (21) name, else the element's scalar
+// reference (26) with its typmod — tm for a preloaded element (array.md §13), a host element's own
+// (its reference's). A nested array element is rejected (multidimensionality is a value property, not
+// array-of-array — §2).
+func pushArrayElementType(out []byte, w *typeDirWriter, elem dataType, tm typmod) []byte {
 	if elem.Array != nil {
 		panic("nested array element (array-of-array) is not a jed type — array.md §2")
 	}
@@ -206,42 +73,13 @@ func pushArrayElementType(out []byte, elem dataType, tm typmod) []byte {
 		panic("an anonymous record is never stored (composite.md §1)")
 	}
 	if elem.Comp != nil {
-		out = append(out, 14)
-		out = appendU16(out, uint16(len(elem.Comp.Name)))
-		return append(out, elem.Comp.Name...)
+		return pushNamedType(out, 14, elem.Comp.Name)
 	}
 	if elem.Enum != nil {
 		// An enum element (v57): type code 21 + the enum type's name (enum.md §4).
-		out = append(out, 21)
-		out = appendU16(out, uint16(len(elem.Enum.Name)))
-		return append(out, elem.Enum.Name...)
+		return pushNamedType(out, 21, elem.Enum.Name)
 	}
-	if elem.hostPath() {
-		// A host-type element (v67): type code 25 + the type's descriptor (host-types.md §8).
-		return pushHostType(out, elem.Host)
-	}
-	out = append(out, typeCodeForScalar(elem.Scalar))
-	return pushScalarTypmod(out, elem.Scalar, tm)
-}
-
-// pushHostType appends code 25 ‖ the host type's descriptor (host-types.md §8), or a preloaded
-// type's own stable type code alone (§2.2).
-func pushHostType(out []byte, h *hostTypeRef) []byte {
-	if h.preloaded() {
-		return append(out, h.entry.typeCode)
-	}
-	out = append(out, typeCodeHost)
-	return appendHostTypeDescriptor(out, h.Name, h.ComponentID, h.Version, h.ClassCode, h.Width, h.Gist, h.Kind, h.Typmod)
-}
-
-// readHostType reads a host type's descriptor after its code 25 as an unbound catalog type; the
-// loader binds it to the environment (host-types.md §9).
-func readHostType(buf []byte, pos *int) (dataType, error) {
-	ref, err := readHostTypeDescriptor(buf, pos)
-	if err != nil {
-		return dataType{}, err
-	}
-	return dataType{Host: ref, Scalar: scalarNone}, nil
+	return w.typeRef(out, elem, tm)
 }
 
 // pushNamedType appends code ‖ u16 name_len ‖ name — a by-name type reference (composite 14, enum
@@ -252,131 +90,64 @@ func pushNamedType(out []byte, code byte, name string) []byte {
 	return append(out, name...)
 }
 
-// readArrayElementDecl decodes an array element descriptor that may name a DOMAIN (code 22, v58 —
+// readArrayElementDecl decodes an array element reference that may name a DOMAIN (code 22, v58 —
 // domain.md §7): the domain's name (and a placeholder type the loader fills in, with no typmod) for
 // a domain element.
-func readArrayElementDecl(buf []byte, pos *int) (dataType, string, typmod, error) {
+func readArrayElementDecl(buf []byte, pos *int, ld *typeDirLoad) (dataType, string, typmod, error) {
 	if *pos < len(buf) && buf[*pos] == 22 {
 		*pos++
 		name, err := readString(buf, pos)
 		return scalarT(scalarInt32), name, typmod{}, err
 	}
-	t, tm, err := readArrayElementType(buf, pos)
+	t, tm, err := readArrayElementType(buf, pos, ld)
 	return t, "", tm, err
 }
 
-// readArrayElementType decodes an array's element type descriptor and its (v59) element typmod
-// (inverse of pushArrayElementType).
-func readArrayElementType(buf []byte, pos *int) (dataType, typmod, error) {
+// readArrayElementType decodes an array's element type reference and its element typmod (inverse of
+// pushArrayElementType).
+func readArrayElementType(buf []byte, pos *int, ld *typeDirLoad) (dataType, typmod, error) {
 	code, err := readU8(buf, pos)
 	if err != nil {
 		return dataType{}, typmod{}, err
 	}
-	if code == 14 {
+	switch code {
+	case 14, 21:
 		name, err := readString(buf, pos)
 		if err != nil {
 			return dataType{}, typmod{}, err
 		}
-		return compositeT(name), typmod{}, nil
-	}
-	if code == 21 {
-		name, err := readString(buf, pos)
-		if err != nil {
-			return dataType{}, typmod{}, err
+		if code == 14 {
+			return compositeT(name), typmod{}, nil
 		}
 		return enumT(name), typmod{}, nil
+	case typeRefScalar:
+		return ld.readType(buf, pos)
 	}
-	if code == typeCodeHost {
-		t, err := readHostType(buf, pos)
-		return t, typmod{}, err
-	}
-	s, ok := scalarForTypeCode(code)
-	if !ok {
-		return dataType{}, typmod{}, newError(DataCorrupted, "invalid array element code")
-	}
-	tm, err := readScalarTypmod(buf, pos, s)
-	if err != nil {
-		return dataType{}, typmod{}, err
-	}
-	return scalarT(s), tm, nil
+	return dataType{}, typmod{}, newError(DataCorrupted, "invalid array element type reference")
 }
 
-// pushRangeElementType appends a range column's element type descriptor (spec/design/ranges.md §3): a
-// single u8 scalar type code. A range element is always one of the six scalar subtypes (i32/i64/
-// decimal/timestamp/timestamptz/date) — never composite, array, or nested range — and numrange's
-// element is the unconstrained decimal, so no typmod is stored (the type name fully determines the
-// element). The element descriptor is self-describing: it identifies which of the six ranges the
-// column is.
-func pushRangeElementType(out []byte, elem dataType) []byte {
+// pushRangeElementType appends a range's element type reference (spec/design/ranges.md §3): the
+// scalar reference of one of the six range subtypes (i32/i64/decimal/timestamp/timestamptz/date),
+// with no typmod — numrange's element is the unconstrained decimal. The reference identifies which of
+// the six ranges the column is.
+func pushRangeElementType(out []byte, w *typeDirWriter, elem dataType) []byte {
 	if elem.Comp != nil || elem.Array != nil || elem.Range != nil {
 		panic("a range element is always a scalar subtype (ranges.md §2)")
 	}
-	return append(out, typeCodeForScalar(elem.Scalar))
+	return w.typeRef(out, elem, typmod{})
 }
 
-// readRangeElementType decodes a range column's element type descriptor (inverse of
-// pushRangeElementType): one scalar code, validated to be one of the six range element subtypes
-// (else XX001).
-func readRangeElementType(buf []byte, pos *int) (dataType, error) {
+// readRangeElementType decodes a range's element type reference (inverse of pushRangeElementType):
+// one of the six range subtypes with no typmod (else XX001).
+func readRangeElementType(buf []byte, pos *int, ld *typeDirLoad) (dataType, error) {
 	code, err := readU8(buf, pos)
 	if err != nil {
 		return dataType{}, err
 	}
-	s, ok := scalarForTypeCode(code)
-	if !ok {
-		return dataType{}, newError(DataCorrupted, "invalid range element code")
+	if code != typeRefScalar {
+		return dataType{}, newError(DataCorrupted, "invalid range element type reference")
 	}
-	if _, ok := rangeForElement(s); !ok {
-		return dataType{}, newError(DataCorrupted, "type code is not a valid range element subtype")
-	}
-	return scalarT(s), nil
-}
-
-// scalarForTypeCode is the inverse of typeCodeForScalar; ok=false for an unknown code.
-func scalarForTypeCode(code byte) (scalarType, bool) {
-	switch code {
-	case 1:
-		return scalarInt16, true
-	case 2:
-		return scalarInt32, true
-	case 3:
-		return scalarInt64, true
-	case 4:
-		return scalarText, true
-	case 5:
-		return scalarBool, true
-	case 6:
-		return scalarDecimal, true
-	case 7:
-		return scalarBytea, true
-	case 8:
-		return scalarUuid, true
-	case 9:
-		return scalarTimestamp, true
-	case 10:
-		return scalarTimestamptz, true
-	case 11:
-		return scalarInterval, true
-	case 12:
-		return scalarFloat64, true
-	case 13:
-		return scalarFloat32, true
-	case 16:
-		return scalarDate, true
-	case 18:
-		return scalarJson, true
-	case 19:
-		return scalarJsonb, true
-	// jsonpath: code 20 (an element, field or domain base type only; 7j item 2).
-	case 20:
-		return scalarJsonPath, true
-	case 23:
-		return scalarBpchar, true
-	case 24:
-		return scalarTime, true
-	default:
-		return 0, false
-	}
+	return ld.readRangeElement(buf, pos)
 }
 
 // crc32IEEE is CRC-32/IEEE (reflected, poly 0xEDB88320, init/final 0xFFFFFFFF) — the
@@ -2008,6 +1779,44 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 		return nil, err
 	}
 	payload := treeCat.payload
+	// The type directory (group 10) is resolved against the registry first: it sorts last, but every
+	// table definition, composite type and domain references it (format.md *Load*). Those entries are
+	// decoded before any is built, so the availability their references decide (a typmod, a class
+	// rule's class) is final when the first table takes its column types.
+	dirLoad, err := loadTypeDirectory(treeCat.directory, env.hosts)
+	if err != nil {
+		return nil, err
+	}
+	predecoded := make([]any, treeCat.items)
+	for i, start := uint32(0), 0; i < treeCat.items; i++ {
+		p := start
+		start = treeCat.ends[i]
+		var obj any
+		var err error
+		switch payload[p] {
+		case 0:
+			p++
+			obj, err = decodeTableEntry(payload, &p, pcap, dirLoad)
+		case 1:
+			p++
+			obj, err = decodeCompositeTypeEntry(payload, &p, dirLoad)
+		case 7:
+			p++
+			obj, err = decodeDomainEntry(payload, &p, dirLoad)
+		default:
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if p != start {
+			return nil, newError(DataCorrupted, "a catalog entry's body is not the length its fields give")
+		}
+		predecoded[i] = obj
+	}
+	if err := dirLoad.finish(); err != nil {
+		return nil, err
+	}
 	pos := 0
 	for i := uint32(0); i < treeCat.items; i++ {
 		if i > 0 && pos != treeCat.ends[i-1] {
@@ -2023,10 +1832,8 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 		if kind == 7 {
 			// A domain entry (v58): collected, then erased together once every domain is read (they
 			// lead the stream after the enums, before any type or table names one).
-			d, err := decodeDomainEntry(payload, &pos)
-			if err != nil {
-				return nil, err
-			}
+			d := predecoded[i].(*domainType)
+			pos = treeCat.ends[i]
 			env.hosts.bindDataType(d.Type)
 			pendingDomains = append(pendingDomains, d)
 			continue
@@ -2048,10 +1855,8 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 			continue
 		}
 		if kind == 1 {
-			ct, err := decodeCompositeTypeEntry(payload, &pos)
-			if err != nil {
-				return nil, err
-			}
+			ct := predecoded[i].(*compositeType)
+			pos = treeCat.ends[i]
 			for _, f := range ct.Fields {
 				env.hosts.bindDataType(f.Type)
 			}
@@ -2109,10 +1914,8 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 		if kind != 0 {
 			return nil, newError(DataCorrupted, "unknown catalog entry kind")
 		}
-		table, err := decodeTableEntry(payload, &pos, pcap)
-		if err != nil {
-			return nil, err
-		}
+		table := predecoded[i].(*catTable)
+		pos = treeCat.ends[i]
 		for i := range table.Columns {
 			c := &table.Columns[i]
 			env.hosts.bindDataType(c.Type)
@@ -4333,11 +4136,11 @@ func writeOverflowChain[S ~string | ~[]byte](payload S, seal sealer, take func()
 }
 
 // compositeTypeEntryBytes serializes a composite-type catalog entry's BODY (after its
-// entry_kind = 1 byte): name, field count, then per field — name, type code, [type name when code
-// 14 (nested composite), the element descriptor when code 15 (array) or 17 (range)], flags (bit0
-// not_null), [decimal typmod when code 6]
+// entry_kind = 1 byte): name, field count, then per field — name, its type reference (a nested
+// composite's (14) or enum's (21) name, an array's (15) or range's (17) element reference, a domain's
+// (22) name, a scalar's (26) directory index and typmod), then flags (bit0 not_null)
 // (spec/fileformat/format.md *Composite-type entry*).
-func compositeTypeEntryBytes(ct *compositeType) []byte {
+func compositeTypeEntryBytes(ct *compositeType, w *typeDirWriter) []byte {
 	var out []byte
 	out = appendU16(out, uint16(len(ct.Name)))
 	out = append(out, ct.Name...)
@@ -4348,123 +4151,38 @@ func compositeTypeEntryBytes(ct *compositeType) []byte {
 		if f.Type.Record != nil {
 			panic("an anonymous record is never stored (composite.md §1)")
 		}
-		if f.Domain != nil {
+		switch {
+		case f.Domain != nil:
 			// A domain-typed field (v58): code 22 + name, or an array of a domain (15, 22 + name); the
-			// domain carries the typmod, so none follows the flags.
+			// domain carries the typmod.
 			if f.Domain.Element {
 				out = append(out, 15)
 			}
 			out = pushNamedType(out, 22, f.Domain.Name)
-			var flags byte
-			if f.NotNull {
-				flags |= 0b1
-			}
-			out = append(out, flags)
-			continue
-		}
-		if f.Type.Comp != nil {
-			out = append(out, 14)
-			out = appendU16(out, uint16(len(f.Type.Comp.Name)))
-			out = append(out, f.Type.Comp.Name...)
-		} else if f.Type.Enum != nil {
+		case f.Type.Comp != nil:
+			out = pushNamedType(out, 14, f.Type.Comp.Name)
+		case f.Type.Enum != nil:
 			// An enum-typed field (v57): type code 21 + the enum's name, like a nested composite.
-			out = append(out, 21)
-			out = appendU16(out, uint16(len(f.Type.Enum.Name)))
-			out = append(out, f.Type.Enum.Name...)
-		} else if f.Type.hostPath() {
-			// A host-typed field (v67): type code 25 + the type's descriptor (host-types.md §8).
-			out = pushHostType(out, f.Type.Host)
-		} else if f.Type.Array != nil {
-			// An array-typed field (spec/design/array.md §12): type_code 15, then the same inline
-			// element-type descriptor an array column uses (§3), before the flags byte — mirroring
-			// where a nested-composite field's name sits.
+			out = pushNamedType(out, 21, f.Type.Enum.Name)
+		case f.Type.Array != nil:
+			// An array-typed field (spec/design/array.md §12): code 15, then the same element reference
+			// an array column uses (§3), its element typmod included.
 			out = append(out, 15)
-			out = pushArrayElementType(out, *f.Type.Array, typmod{Decimal: f.Decimal, VarcharLen: f.VarcharLen, Temporal: f.Temporal})
-		} else if f.Type.Range != nil {
-			// A range-typed field (v41): type_code 17, then the same one-byte element descriptor a
-			// range column uses (spec/design/ranges.md §3), before the flags byte.
+			out = pushArrayElementType(out, w, *f.Type.Array, typmod{Decimal: f.Decimal, VarcharLen: f.VarcharLen, Temporal: f.Temporal})
+		case f.Type.Range != nil:
+			// A range-typed field (v41): code 17, then the same element reference a range column uses.
 			out = append(out, 17)
-			out = pushRangeElementType(out, *f.Type.Range)
-		} else {
-			out = append(out, typeCodeForScalar(f.Type.ScalarTy()))
+			out = pushRangeElementType(out, w, *f.Type.Range)
+		default:
+			out = w.typeRef(out, f.Type, typmod{Decimal: f.Decimal, VarcharLen: f.VarcharLen, Temporal: f.Temporal})
 		}
 		var flags byte
 		if f.NotNull {
 			flags |= 0b1
 		}
 		out = append(out, flags)
-		if f.Type.Comp == nil && f.Type.IsDecimal() {
-			out = appendDecimalTypmod(out, f.Decimal)
-		}
-		// A text field appends its varchar(n) max length (v22); 0 = unbounded (types.md §15).
-		if f.Type.Comp == nil && f.Type.IsTextLike() {
-			var n uint32
-			if f.VarcharLen != nil {
-				n = *f.VarcharLen
-			}
-			out = appendU32(out, n)
-		}
-		// A timestamp / timestamptz / interval field appends its typmod (v43).
-		if s, ok := f.Type.AsScalar(); ok {
-			out = appendTemporalTypmod(out, s, f.Temporal)
-		}
 	}
 	return out
-}
-
-// appendTemporalTypmod appends a timestamp / timestamptz / interval column's or field's typmod slot
-// (format.md v43): a timestamp writes u8 precision, an interval u8 interval_fields ‖ u8 precision,
-// with precision 0xFF for none and fields 0 for no qualifier. Other types write nothing.
-func appendTemporalTypmod(out []byte, s scalarType, tm *temporalTypmod) []byte {
-	precision := noTemporalPrecision
-	var fields uint8
-	if tm != nil {
-		precision, fields = tm.Precision, tm.Fields
-	}
-	if s.IsTimestamp() || s.IsTimestamptz() || s.IsTime() {
-		out = append(out, precision)
-	} else if s.IsInterval() {
-		out = append(out, fields, precision)
-	}
-	return out
-}
-
-// readTemporalTypmod reads the typmod slot appendTemporalTypmod writes. A precision above 6 (other
-// than 0xFF), an unknown qualifier code, or a precision on a qualifier that does not end in SECOND
-// is XX001.
-func readTemporalTypmod(buf []byte, pos *int, s scalarType) (*temporalTypmod, error) {
-	isTS := s.IsTimestamp() || s.IsTimestamptz() || s.IsTime()
-	if !isTS && !s.IsInterval() {
-		return nil, nil
-	}
-	var fields uint8
-	if !isTS {
-		f, err := readU8(buf, pos)
-		if err != nil {
-			return nil, err
-		}
-		fields = f
-	}
-	precision, err := readU8(buf, pos)
-	if err != nil {
-		return nil, err
-	}
-	if precision != noTemporalPrecision && precision > maxTimestampPrecision {
-		return nil, newError(DataCorrupted, "invalid timestamp or interval precision")
-	}
-	if fields != 0 {
-		q, ok := intervalQualifierByCode(fields)
-		if !ok {
-			return nil, newError(DataCorrupted, "unknown interval qualifier")
-		}
-		if precision != noTemporalPrecision && q.least != "second" {
-			return nil, newError(DataCorrupted, "interval precision on a qualifier without SECOND")
-		}
-	}
-	if fields == 0 && precision == noTemporalPrecision {
-		return nil, nil
-	}
-	return &temporalTypmod{Fields: fields, Precision: precision}, nil
 }
 
 // enumTypeEntryBody is an enum-type entry's body (format.md *Enum-type entry*, v57): label_count
@@ -4548,7 +4266,7 @@ func decodeEnumTypeEntry(buf []byte, pos *int) (*enumType, error) {
 // compositeTypeEntryBytes); the caller has already consumed the entry_kind byte. Nested composite
 // fields hold the referenced type's NAME (resolved/validated after the whole catalog is read — the
 // two-pass load).
-func decodeCompositeTypeEntry(buf []byte, pos *int) (*compositeType, error) {
+func decodeCompositeTypeEntry(buf []byte, pos *int, ld *typeDirLoad) (*compositeType, error) {
 	name, err := readString(buf, pos)
 	if err != nil {
 		return nil, err
@@ -4573,64 +4291,50 @@ func decodeCompositeTypeEntry(buf []byte, pos *int) (*compositeType, error) {
 		}
 		var fty dataType
 		var fdomain *domainUse
-		// An array field's element typmod (v59) rides its element descriptor.
-		var elemTm typmod
-		isDecimal := false
-		isText := false
-		if tc == 22 {
+		var tm typmod
+		switch {
+		case tc == 22:
 			// A domain-typed field (v58): the loader fills in the erased type (domain.md §7).
 			tn, err := readString(buf, pos)
 			if err != nil {
 				return nil, err
 			}
 			fty, fdomain = scalarT(scalarInt32), &domainUse{Name: tn}
-		} else if tc == 15 && *pos < len(buf) && buf[*pos] == 22 {
-			_, tn, _, err := readArrayElementDecl(buf, pos)
+		case tc == 15 && *pos < len(buf) && buf[*pos] == 22:
+			_, tn, _, err := readArrayElementDecl(buf, pos, ld)
 			if err != nil {
 				return nil, err
 			}
 			fty, fdomain = scalarT(scalarInt32), &domainUse{Name: tn, Element: true}
-		} else if tc == 14 {
+		case tc == 14 || tc == 21:
 			tn, err := readString(buf, pos)
 			if err != nil {
 				return nil, err
 			}
 			fty = compositeT(tn)
-		} else if tc == 21 {
-			tn, err := readString(buf, pos)
+			if tc == 21 {
+				fty = enumT(tn)
+			}
+		case tc == 15:
+			// An array-typed field (spec/design/array.md §12): the element reference and its typmod.
+			elem, etm, err := readArrayElementType(buf, pos, ld)
 			if err != nil {
 				return nil, err
 			}
-			fty = enumT(tn)
-		} else if tc == typeCodeHost {
-			if fty, err = readHostType(buf, pos); err != nil {
-				return nil, err
-			}
-		} else if tc == 15 {
-			// An array-typed field (spec/design/array.md §12): the element-type descriptor, then
-			// (below) the flags byte — the inverse of the array arm in compositeTypeEntryBytes.
-			elem, tm, err := readArrayElementType(buf, pos)
-			if err != nil {
-				return nil, err
-			}
-			fty = arrayT(elem)
-			elemTm = tm
-		} else if tc == 17 {
-			// A range-typed field (v41): the one-byte range element descriptor — the inverse of the
-			// range arm in compositeTypeEntryBytes.
-			elem, err := readRangeElementType(buf, pos)
+			fty, tm = arrayT(elem), etm
+		case tc == 17:
+			// A range-typed field (v41): the range element reference.
+			elem, err := readRangeElementType(buf, pos, ld)
 			if err != nil {
 				return nil, err
 			}
 			fty = rangeT(elem)
-		} else {
-			s, ok := scalarForTypeCode(tc)
-			if !ok {
-				return nil, newError(DataCorrupted, "unknown field type code")
+		case tc == typeRefScalar:
+			if fty, tm, err = ld.readType(buf, pos); err != nil {
+				return nil, err
 			}
-			fty = scalarT(s)
-			isDecimal = s.IsDecimal()
-			isText = s.IsTextLike()
+		default:
+			return nil, newError(DataCorrupted, "unknown field type code")
 		}
 		flags, err := readU8(buf, pos)
 		if err != nil {
@@ -4639,39 +4343,7 @@ func decodeCompositeTypeEntry(buf []byte, pos *int) (*compositeType, error) {
 		if flags&^uint8(0b1) != 0 {
 			return nil, newError(DataCorrupted, "reserved composite field flag set")
 		}
-		var decimal *decimalTypmod
-		if isDecimal {
-			dt, valid, err := readDecimalTypmod(buf, pos)
-			if err != nil {
-				return nil, err
-			}
-			if !valid {
-				return nil, newError(DataCorrupted, "invalid decimal typmod")
-			}
-			decimal = dt
-		}
-		// A text field carries its varchar(n) max length (v22); 0 = unbounded (types.md §15).
-		var varcharLen *uint32
-		if isText {
-			n, err := readU32(buf, pos)
-			if err != nil {
-				return nil, err
-			}
-			if n != 0 {
-				varcharLen = &n
-			}
-		}
-		// A timestamp / timestamptz / interval field carries its typmod (v43).
-		var temporal *temporalTypmod
-		if s, ok := fty.AsScalar(); ok && fdomain == nil {
-			if temporal, err = readTemporalTypmod(buf, pos, s); err != nil {
-				return nil, err
-			}
-		}
-		if fty.IsArray() {
-			decimal, varcharLen, temporal = elemTm.Decimal, elemTm.VarcharLen, elemTm.Temporal
-		}
-		fields = append(fields, compositeField{Name: fname, Type: fty, Decimal: decimal, VarcharLen: varcharLen, Temporal: temporal, NotNull: flags&0b1 != 0, Domain: fdomain})
+		fields = append(fields, compositeField{Name: fname, Type: fty, Decimal: tm.Decimal, VarcharLen: tm.VarcharLen, Temporal: tm.Temporal, NotNull: flags&0b1 != 0, Domain: fdomain})
 	}
 	return &compositeType{Name: name, Fields: fields}, nil
 }
@@ -5630,8 +5302,8 @@ func checkTableRowCount(rootDataPage uint32, rowCount int64) error {
 // tableEntryBytes builds one table's definition: its name (u16 length, then the bytes), then the
 // body of its table definition entry (format.md *Table definition entry*), whose key carries the
 // name. The table's roots and row count are not here: they are its table state entry's
-// (catStateBody).
-func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
+// (catStateBody). w writes the type references (a collecting writer gathers the type directory).
+func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef, w *typeDirWriter) []byte {
 	var out []byte
 	out = appendU16(out, uint16(len(table.Name)))
 	out = append(out, table.Name...)
@@ -5646,44 +5318,11 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 			out = pushDomainColumn(out, &col)
 			continue
 		}
-		if col.Type.Host != nil && !col.Type.Host.preloaded() {
-			// A host-type column (v67): type_code 25, flags, the type's descriptor in the typmod
-			// slot, then a constant default's value bytes (flags bit2, v68) or the expr-text
-			// (host-types.md §8).
-			out = append(out, typeCodeHost)
-			var flags byte
-			if col.NotNull {
-				flags |= 0b10
-			}
-			if col.Default != nil {
-				flags |= 0b100
-			}
-			if col.DefaultExpr != nil {
-				flags |= 0b1000
-			}
-			if col.Generated != nil {
-				flags |= 0b1000_1000
-				// bit0 generated_virtual (v62): a host type may back a virtual column (host-types.md §4).
-				if col.GeneratedVirtual {
-					flags |= 0b1
-				}
-			}
-			out = append(out, flags)
-			out = appendHostTypeDescriptor(out, col.Type.Host.Name, col.Type.Host.ComponentID, col.Type.Host.Version, col.Type.Host.ClassCode, col.Type.Host.Width, col.Type.Host.Gist, col.Type.Host.Kind, col.Type.Host.Typmod)
-			if col.Default != nil {
-				// The class's value codec, as a row stores the value (a NULL is one 0x01).
-				out = append(out, encodeScalar(hostClassCarrier(hostClassOfCode[col.Type.Host.ClassCode]), *col.Default)...)
-			} else if de := col.exprTextSlot(); de != nil {
-				out = appendU16(out, uint16(len(de.ExprText)))
-				out = append(out, de.ExprText...)
-			}
-			continue
-		}
 		if col.Type.Comp != nil || col.Type.Enum != nil {
-			// A composite column (v9): type_code 14, then flags, then the type name in the typmod
-			// slot (spec/fileformat/format.md). A composite DEFAULT is always an EXPRESSION default
-			// (v44, flags bit3): its expr-text follows the type name. Bit2 (a constant default) is
-			// never set. An enum column (v57) is the same with type_code 21 (spec/design/enum.md §4).
+			// A composite column (v9): type_code 14, then flags, then the type name (spec/fileformat/
+			// format.md). A composite DEFAULT is always an EXPRESSION default (v44, flags bit3): its
+			// expr-text follows the type name. Bit2 (a constant default) is never set. An enum column
+			// (v57) is the same with type_code 21 (spec/design/enum.md §4).
 			code, tname := byte(14), ""
 			if col.Type.Comp != nil {
 				tname = col.Type.Comp.Name
@@ -5712,7 +5351,7 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 			continue
 		}
 		if col.Type.Array != nil {
-			// An array column (v10): type_code 15, flags, then the element type descriptor
+			// An array column (v10): type_code 15, flags, then the element type reference
 			// (spec/design/array.md §3). Arrays carry no default this slice (flags bits 2/3 = 0).
 			out = append(out, 15)
 			var flags byte
@@ -5720,12 +5359,12 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 				flags |= 0b10
 			}
 			// bit6 has_collation (v36) — a text[] column with a non-C effective collation; the name
-			// follows the element descriptor (spec/design/array.md §3).
+			// follows the element reference (spec/design/array.md §3).
 			if col.Collation != "" {
 				flags |= 0b100_0000
 			}
 			// bit7 is_generated + bit3 (v55): the generation expression text follows the element
-			// descriptor, before the collation name. bit0 generated_virtual (v62).
+			// reference, before the collation name. bit0 generated_virtual (v62).
 			if col.Generated != nil {
 				flags |= 0b1000_1000
 				if col.GeneratedVirtual {
@@ -5733,7 +5372,7 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 				}
 			}
 			out = append(out, flags)
-			out = pushArrayElementType(out, *col.Type.Array, columnTypmod(&col))
+			out = pushArrayElementType(out, w, *col.Type.Array, columnTypmod(&col))
 			out = pushGeneratedText(out, &col)
 			if col.Collation != "" {
 				out = appendU16(out, uint16(len(col.Collation)))
@@ -5742,16 +5381,15 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 			continue
 		}
 		if col.Type.Range != nil {
-			// A range column (v16): type_code 17, flags, then the element type descriptor — one
-			// scalar code (spec/design/ranges.md §3). Ranges carry no default this slice (flags bits
-			// 2/3 = 0), so the entry is type_code ‖ flags ‖ element_code.
+			// A range column (v16): type_code 17, flags, then the element type reference (spec/design/
+			// ranges.md §3). Ranges carry no default this slice (flags bits 2/3 = 0).
 			out = append(out, 17)
 			var flags byte
 			if col.NotNull {
 				flags |= 0b10
 			}
 			// bit7 is_generated + bit3 (v55): the generation expression text follows the element
-			// descriptor. bit0 generated_virtual (v62).
+			// reference. bit0 generated_virtual (v62).
 			if col.Generated != nil {
 				flags |= 0b1000_1000
 				if col.GeneratedVirtual {
@@ -5759,11 +5397,14 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 				}
 			}
 			out = append(out, flags)
-			out = pushRangeElementType(out, *col.Type.Range)
+			out = pushRangeElementType(out, w, *col.Type.Range)
 			out = pushGeneratedText(out, &col)
 			continue
 		}
-		out = append(out, typeCodeForScalar(col.Type.ScalarTy()))
+		// A scalar column (v74): code 26, flags, then the rest of its type reference — u16 directory
+		// index ‖ i32 typmod (format.md *Type reference*) — for a preloaded and a host type alike.
+		ref := w.typeRef(nil, col.Type, typmod{Decimal: col.Decimal, VarcharLen: col.VarcharLen, Temporal: col.Temporal})
+		out = append(out, ref[0])
 		// bit0 (primary_key through v4) is RETIRED in v5 — the pk ordinal list below is
 		// the single authority; the bit is reserved, written 0 (spec/fileformat/format.md).
 		var flags byte
@@ -5801,35 +5442,19 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 			}
 		}
 		out = append(out, flags)
-		// A decimal column appends its typmod (precision, scale) — only for type_code 6, so
-		// non-decimal entries are byte-unchanged (spec/fileformat/format.md). precision 0 =
-		// unconstrained numeric.
-		if col.Type.IsDecimal() {
-			out = appendDecimalTypmod(out, col.Decimal)
-		}
-		// A text column appends its varchar(n) max length — only for type_code 4 (v22). 0 =
-		// unbounded, so a plain text column carries 0 (spec/design/types.md §15).
-		if col.Type.IsTextLike() {
-			var n uint32
-			if col.VarcharLen != nil {
-				n = *col.VarcharLen
-			}
-			out = appendU32(out, n)
-		}
-		// A timestamp / timestamptz / interval column appends its precision / qualifier typmod
-		// (v43, spec/design/timestamp.md §8, interval.md §6.1).
-		if s, ok := col.Type.AsScalar(); ok {
-			out = appendTemporalTypmod(out, s, col.Temporal)
-		}
+		out = append(out, ref[1:]...)
 		// A column with a constant DEFAULT (flags bit2) appends its pre-evaluated default value
-		// via the same value codec rows use — AFTER the typmod, presence-gated, so a column
+		// via the same value codec rows use — AFTER the type reference, presence-gated, so a column
 		// without a default is byte-unchanged (spec/fileformat/format.md). A DEFAULT NULL is one
 		// 0x01. An EXPRESSION default (flags bit3, v8) instead appends its expr-text (u16 length
 		// + UTF-8) there, the same token rendering a CHECK uses — bit2/bit3 are exclusive.
 		if col.Default != nil {
-			// A column DEFAULT is always a scalar value (composite columns carry no default this
-			// slice — composite.md §12), so encode the scalar body directly.
-			out = append(out, encodeScalar(col.Type.ScalarTy(), *col.Default)...)
+			if col.Type.hostPath() && !col.Type.Host.preloaded() {
+				// A host column's default is in its use's class codec (host-types.md §8).
+				out = append(out, encodeScalar(hostClassCarrier(hostClassOfCode[col.Type.Host.ClassCode]), *col.Default)...)
+			} else {
+				out = append(out, encodeScalar(col.Type.ScalarTy(), *col.Default)...)
+			}
 		} else if de := col.exprTextSlot(); de != nil {
 			out = appendU16(out, uint16(len(de.ExprText)))
 			out = append(out, de.ExprText...)
@@ -5860,7 +5485,7 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 		// v35: check_flags (bit0 has_host_deps — extensibility.md §7.1.3), then the dependency list.
 		if len(check.HostDeps) > 0 {
 			out = append(out, 1)
-			out = appendHostDeps(out, check.HostDeps)
+			out = appendHostDeps(out, w, check.HostDeps)
 		} else {
 			out = append(out, 0)
 		}
@@ -5917,7 +5542,7 @@ func tableEntryBytes(table *catTable, pcap pageCap, sym symChainRef) []byte {
 		// v31: the host-function dependency list (extensibility.md §8.1) after the predicate — only when
 		// bit2 is set. Already sorted by (name, arg-type codes) at CREATE INDEX (a stable order, §8).
 		if len(idx.HostDeps) > 0 {
-			out = appendHostDeps(out, idx.HostDeps)
+			out = appendHostDeps(out, w, idx.HostDeps)
 		}
 		if !idx.TimezoneDeps.empty() {
 			dynamic := byte(0)
@@ -7351,7 +6976,7 @@ func decodeLeafNode(block []byte, pageID pageRef, colTypes []colType, paging *sh
 // decodeTableEntry decodes one table definition as tableEntryBytes writes it: the name, then the
 // definition entry's body, giving the *Table with its pk list, checks and index definitions. The
 // roots and the row count come from the table's state entry (decodeCatState).
-func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
+func decodeTableEntry(buf []byte, pos *int, pcap pageCap, ld *typeDirLoad) (*catTable, error) {
 	name, err := readString(buf, pos)
 	if err != nil {
 		return nil, err
@@ -7378,56 +7003,28 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 			columns = append(columns, col)
 			continue
 		}
-		if tc == 14 || tc == 21 || tc == typeCodeHost {
+		if tc == 14 || tc == 21 {
 			// A composite column (v9): flags, then the type name (spec/fileformat/format.md), then
-			// (v44, flags bit3) the expression DEFAULT's text. Only bit1 (not_null) and bit3
-			// (default_is_expr) may be set — a composite never has a constant default, an
-			// identity, or a collation.
+			// (v44, flags bit3) the expression DEFAULT's text. Only bit1 (not_null), bit3
+			// (default_is_expr) and bit7 (is_generated, with bit3) may be set — a composite never has a
+			// constant default, an identity, a collation or a virtual generation.
 			flags, err := readU8(buf, pos)
 			if err != nil {
 				return nil, err
 			}
-			// bit0 generated_virtual (v62) is legal only on a host column, and only with bit7 is_generated:
-			// a composite or enum column is never virtual (generated-columns.md §2).
-			if flags&0b01 != 0 && (tc != typeCodeHost || flags&0b1000_0000 == 0) {
-				if tc == typeCodeHost {
-					return nil, newError(DataCorrupted, "generated_virtual set without is_generated")
-				}
+			if flags&0b01 != 0 {
 				return nil, newError(DataCorrupted, "reserved column flag bit0 set")
 			}
-			// bit2 has_default (v68) is legal only on a host column (host-types.md §8).
-			if flags&^0b1000_1011 != 0 && (tc != typeCodeHost || flags&^0b1000_1111 != 0) {
+			if flags&^0b1000_1011 != 0 {
 				return nil, newError(DataCorrupted, "invalid composite column flags")
 			}
-			if flags&0b1100 == 0b1100 {
-				return nil, newError(DataCorrupted, "column has both a constant and an expression default")
-			}
-			gflags := flags
-			if tc == typeCodeHost {
-				gflags &^= 0b100 // a host column's has_default (v68), checked above against bit3
-			}
-			isGenerated, err := containerGeneratedFlag(gflags)
+			isGenerated, err := containerGeneratedFlag(flags)
 			if err != nil {
 				return nil, err
 			}
-			var tname string
-			var hostTy dataType
-			if tc == typeCodeHost {
-				// A host-type column (v67): its descriptor in the typmod slot (host-types.md §8).
-				hostTy, err = readHostType(buf, pos)
-			} else {
-				tname, err = readString(buf, pos)
-			}
+			tname, err := readString(buf, pos)
 			if err != nil {
 				return nil, err
-			}
-			var defaultVal *Value
-			if flags&0b100 != 0 {
-				dv, err := readHostDefault(hostTy.Host, buf, pos)
-				if err != nil {
-					return nil, err
-				}
-				defaultVal = &dv
 			}
 			var defaultExpr, generated *defaultExprDef
 			if flags&0b1000 != 0 {
@@ -7444,23 +7041,17 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 			if tc == 21 {
 				cty = enumT(tname)
 			}
-			if tc == typeCodeHost {
-				cty = hostTy
-			}
 			columns = append(columns, catColumn{
 				Name:        cname,
 				Type:        cty,
 				NotNull:     flags&0b10 != 0,
-				Default:     defaultVal,
 				DefaultExpr: defaultExpr,
 				Generated:   generated,
-
-				GeneratedVirtual: flags&0b1 != 0,
 			})
 			continue
 		}
 		if tc == 15 {
-			// An array column (v10): flags, then the element type descriptor (array.md §3).
+			// An array column (v10): flags, then the element type reference (array.md §3).
 			flags, err := readU8(buf, pos)
 			if err != nil {
 				return nil, err
@@ -7476,7 +7067,7 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 			if isGenerated != (flags&0b1000 != 0) {
 				return nil, newError(DataCorrupted, "default_is_expr set on an array column")
 			}
-			elem, elemDomain, elemTm, err := readArrayElementDecl(buf, pos)
+			elem, elemDomain, elemTm, err := readArrayElementDecl(buf, pos, ld)
 			if err != nil {
 				return nil, err
 			}
@@ -7487,7 +7078,7 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 				}
 			}
 			// bit6 has_collation (v36): a text[] column's non-C collation name follows the element
-			// descriptor; the bit on any other element type is corrupt (spec/design/array.md §3). An
+			// reference; the bit on any other element type is corrupt (spec/design/array.md §3). An
 			// array of a domain is checked when the loader erases it (domain.md §7).
 			collation := ""
 			if flags&0b100_0000 != 0 {
@@ -7518,8 +7109,8 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 			continue
 		}
 		if tc == 17 {
-			// A range column (v16): flags, then the element type descriptor — one scalar code
-			// (spec/design/ranges.md §3). Ranges carry no default this slice.
+			// A range column (v16): flags, then the element type reference (spec/design/ranges.md §3).
+			// Ranges carry no default this slice.
 			flags, err := readU8(buf, pos)
 			if err != nil {
 				return nil, err
@@ -7538,7 +7129,7 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 			if isGenerated != (flags&0b1000 != 0) {
 				return nil, newError(DataCorrupted, "invalid range column flags")
 			}
-			elem, err := readRangeElementType(buf, pos)
+			elem, err := readRangeElementType(buf, pos, ld)
 			if err != nil {
 				return nil, err
 			}
@@ -7558,13 +7149,24 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 			})
 			continue
 		}
-		ty, ok := scalarForTypeCode(tc)
-		if !ok {
+		if tc != typeRefScalar {
 			return nil, newError(DataCorrupted, "unknown type code")
 		}
+		// A scalar column (v74): flags, then the rest of its type reference — u16 directory index ‖
+		// i32 typmod (format.md *Type reference*).
 		flags, err := readU8(buf, pos)
 		if err != nil {
 			return nil, err
+		}
+		ty, tm, err := ld.readType(buf, pos)
+		if err != nil {
+			return nil, err
+		}
+		// A host column's use of a registered type (a non-empty component): no identity and no
+		// collation (host-types.md §8).
+		hostCol := ty.hostPath() && !ty.Host.preloaded() && ty.Host.ComponentID != ""
+		if hostCol && flags&0b111_0000 != 0 {
+			return nil, newError(DataCorrupted, "invalid host column flags")
 		}
 		// bit0 was the primary_key flag through v4; v5 retired it (the pk list below is
 		// the authority) and reserves it as must-be-zero. bit6 = has_collation (v17); bit7 is
@@ -7590,37 +7192,8 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 			}
 			identity = &k
 		}
-		// A decimal column carries its typmod (precision, scale); precision 0 = unconstrained.
-		var decimal *decimalTypmod
-		if ty.IsDecimal() {
-			dt, valid, err := readDecimalTypmod(buf, pos)
-			if err != nil {
-				return nil, err
-			}
-			if !valid {
-				return nil, newError(DataCorrupted, "invalid decimal typmod")
-			}
-			decimal = dt
-		}
-		// A text column carries its varchar(n) max length (v22); 0 = unbounded (types.md §15).
-		var varcharLen *uint32
-		if ty.IsTextLike() {
-			n, err := readU32(buf, pos)
-			if err != nil {
-				return nil, err
-			}
-			if n != 0 {
-				varcharLen = &n
-			}
-		}
-		// A timestamp / timestamptz / interval column carries its precision / qualifier typmod
-		// (v43, spec/design/timestamp.md §8, interval.md §6.1).
-		temporal, err := readTemporalTypmod(buf, pos, ty)
-		if err != nil {
-			return nil, err
-		}
-		// The default follows the typmod (spec/fileformat/format.md): a CONSTANT default (flags
-		// bit2) is a value via the same value codec rows use — never externalized, so no
+		// The default follows the type reference (spec/fileformat/format.md): a CONSTANT default
+		// (flags bit2) is a value via the same value codec rows use — never externalized, so no
 		// overflow reader is needed (a 0x02 tag here would be a corrupt catalog). An EXPRESSION
 		// default (flags bit3, v8) is instead the expr-text (u16 length + UTF-8), re-parsed with
 		// the ordinary expression parser (unparsed if it fails, like a stored check). The two bits
@@ -7630,9 +7203,14 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 		}
 		var defaultVal *Value
 		if flags&0b100 != 0 {
-			var sink []uint32
-			// A constant default is a scalar value (this branch is the scalar type path).
-			dv, err := readValue(scalarColType(ty), buf, pos, nil, &sink)
+			var dv Value
+			if ty.hostPath() && !ty.Host.preloaded() {
+				// A host column's default is in its use's class codec (host-types.md §8).
+				dv, err = readHostDefault(ty.Host, buf, pos)
+			} else {
+				var sink []uint32
+				dv, err = readValue(scalarColType(ty.ScalarTy()), buf, pos, nil, &sink)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -7659,10 +7237,10 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 		}
 		columns = append(columns, catColumn{
 			Name:       cname,
-			Type:       scalarT(ty),
-			Decimal:    decimal,
-			VarcharLen: varcharLen,
-			Temporal:   temporal,
+			Type:       ty,
+			Decimal:    tm.Decimal,
+			VarcharLen: tm.VarcharLen,
+			Temporal:   tm.Temporal,
 			// PrimaryKey is set from the pk list below.
 			NotNull:     flags&0b10 != 0,
 			Default:     defaultVal,
@@ -7724,7 +7302,7 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 		}
 		var checkDeps []hostFuncDep
 		if cflags&1 != 0 {
-			if checkDeps, err = readHostDeps(buf, pos); err != nil {
+			if checkDeps, err = readHostDeps(buf, pos, ld); err != nil {
 				return nil, err
 			}
 		}
@@ -7837,7 +7415,7 @@ func decodeTableEntry(buf []byte, pos *int, pcap pageCap) (*catTable, error) {
 		}
 		var hostDeps []hostFuncDep
 		if hasHostDeps {
-			if hostDeps, err = readHostDeps(buf, pos); err != nil {
+			if hostDeps, err = readHostDeps(buf, pos, ld); err != nil {
 				return nil, err
 			}
 		}
@@ -9125,15 +8703,15 @@ func readString(buf []byte, pos *int) (string, error) {
 // shared by an index (v31) and a CHECK (v35, §7.1.3): u16 dep_count, then per dependency name ‖
 // u16 arg_count ‖ arg type codes ‖ result type code ‖ component_id ‖ u32 semantic_version. The
 // caller has already sorted deps by (name, arg-type codes).
-func appendHostDeps(out []byte, deps []hostFuncDep) []byte {
+func appendHostDeps(out []byte, w *typeDirWriter, deps []hostFuncDep) []byte {
 	out = appendU16(out, uint16(len(deps)))
 	for _, dep := range deps {
 		out = appendString(out, dep.Name)
 		out = appendU16(out, uint16(len(dep.ArgTypes)))
 		for _, a := range dep.ArgTypes {
-			out = appendSigType(out, a)
+			out = w.sigRef(out, a)
 		}
-		out = appendSigType(out, dep.Result)
+		out = w.sigRef(out, dep.Result)
 		out = appendString(out, dep.ComponentID)
 		out = appendU32(out, dep.SemanticVersion)
 	}
@@ -9142,7 +8720,7 @@ func appendHostDeps(out []byte, deps []hostFuncDep) []byte {
 
 // readHostDeps reads a list appendHostDeps wrote. An empty list is XX001: a flag bit announces it,
 // so a writer never emits a zero count.
-func readHostDeps(buf []byte, pos *int) ([]hostFuncDep, error) {
+func readHostDeps(buf []byte, pos *int, ld *typeDirLoad) ([]hostFuncDep, error) {
 	dc, err := readU16(buf, pos)
 	if err != nil {
 		return nil, err
@@ -9162,13 +8740,13 @@ func readHostDeps(buf []byte, pos *int) ([]hostFuncDep, error) {
 		}
 		argTypes := make([]hostSigType, 0, minCap(uint64(ac)))
 		for m := uint16(0); m < ac; m++ {
-			st, err := readSigType(buf, pos)
+			st, err := ld.readSig(buf, pos)
 			if err != nil {
 				return nil, err
 			}
 			argTypes = append(argTypes, st)
 		}
-		result, err := readSigType(buf, pos)
+		result, err := ld.readSig(buf, pos)
 		if err != nil {
 			return nil, err
 		}

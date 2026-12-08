@@ -47,9 +47,12 @@ The other decisions:
 
 - **Bytes are the class's.** On disk a host value follows its class for every byte rule (value
   codec, leaf regions, large values, key encoding, statistics): a `varbytes` value is a `bytea`, an
-  `int64` value an `i64`, a `bytes(16)` value a `uuid`. Only its type descriptor is new (§8).
-- **Identity is persisted inline.** Every persisted reference to a host type carries its name,
-  component id and version. There is no host-type catalog entry and so no lifecycle to manage.
+  `int64` value an `i64`, a `bytes(16)` value a `uuid`. Only its type's identity is new (§8).
+- **Identity is persisted per file.** Each file's type directory records every type its catalog
+  references, host-registered or preloaded, with its name, component id, version and class, and every
+  persisted reference names its entry (§8, `format_version` 74; through v73 each use carried the
+  identity inline). The entry exists exactly while a reference does, so it has no lifecycle of its
+  own to manage.
 - **One version.** A host type carries `component_id` and one `version`. A file whose recorded
   identity differs from the registration (or whose type is not registered) treats the type as
   unavailable (§9). The five-field tuple of extensibility.md §7 is not needed yet.
@@ -216,17 +219,22 @@ host-registered type in exactly these ways:
   type of that name is `42710`, a host cast between it and another built-in type is `0A000`, and
   `CREATE TYPE`, `DROP TYPE` and `ALTER TYPE` of it answer as for any built-in type (§2's host-type
   answers do not apply).
-- **It is persisted by its stable type code** (`uuid` = `8`, `bytea` = `7`, `i16` = `1`, `i32` =
-  `2`, `i64` = `3`, `date` = `16`, `time` = `24`, `timestamp` = `9`, `timestamptz` = `10`,
-  `boolean` = `5`, `f32` = `13`, `f64` = `12`, `text` = `4`, `bpchar` = `23`, `decimal` = `6`,
-  `interval` = `11`, `json` = `18`, `jsonb` = `19`, `jsonpath` = `20`), with its typmod slot where it has one (`time(p)`, `timestamp(p)`,
-  `timestamptz(p)`, `varchar(n)`, `char(n)`, `numeric(p,s)`, an interval qualifier or precision,
-  [format.md](../fileformat/format.md)) and its collation where it carries one, and no code-25
-  descriptor (§8); the code implies the class and width, so no file changes. `decimal`'s entry
+- **It is persisted as a directory entry with the reserved empty component id** and version `1`,
+  its class's code and its rules as flags, like a host type's (§8, [layout-classes.md](layout-classes.md)
+  §13.8 item 3); a reference to it is code `26`, the entry's index and its typmod packed into an `i32`
+  where it has one (`time(p)`, `timestamp(p)`, `timestamptz(p)`, `varchar(n)`, `char(n)`,
+  `numeric(p,s)`, an interval qualifier or precision — [format.md](../fileformat/format.md) *Type
+  reference*), and its collation where it carries one. Through v73 it had a stable type code of its
+  own (`uuid` = `8`, `bytea` = `7`, `i16` = `1`, `i32` = `2`, `i64` = `3`, `date` = `16`, `time` =
+  `24`, `timestamp` = `9`, `timestamptz` = `10`, `boolean` = `5`, `f32` = `13`, `f64` = `12`, `text`
+  = `4`, `bpchar` = `23`, `decimal` = `6`, `interval` = `11`, `json` = `18`, `jsonb` = `19`, and `20`
+  reserved for `jsonpath`) with a typmod slot per type. `decimal`'s entry
   carries its rule from typmod to stored width, the slot a `numeric(p,s)` table column takes
   ([decimal.md](decimal.md) §6a; 7h item 2 of layout-classes.md §13.7): the class stays `decimal` at
   every width.
-- **It is always available**: it is admitted on an attached database's table, and §9 never applies.
+- **It is available whenever the file's entry matches the running jed** (§9 applies to it as to a
+  host type, layout-classes.md §13.8 item 7), and, like a host type, it is admitted on an attached
+  database's table.
 - **Its functions, operators and casts are catalog rows**, engine intrinsics bound to the type: the
   comparison operators are its class's; `bytea`'s binary-string functions and operators stay as
   they are; `bytea ⇄ uuid` stay jed's intrinsic casts beside the `text ⇄ uuid` and
@@ -529,7 +537,7 @@ A host value is the pair (type, body). In the host API:
 | `EXCLUDE … WITH =` over a host-type column | yes for a type without a GiST opclass of its own and a use's class (§8) with a constant key width: the scalar `=` opclass, as for the built-in type of its class ([gist.md §7](gist.md)); otherwise, and with any host operator, `0A000` (follow-on) |
 | array element (`inet[]`), composite field, domain base | yes |
 | range subtype | no such type (`42704`) |
-| attached database table | `0A000`, as for every user-defined type (decided to change at [layout-classes.md](layout-classes.md) step 8, §14 item 14) |
+| attached database table | yes (`format_version` 74, [layout-classes.md](layout-classes.md) §13.8 item 8): each file's type directory resolves against the handle's one registry, so the type means the same in every file, and §9 applies per file. A composite, enum or domain column there stays `0A000` |
 
 ## 5. Casts
 
@@ -806,50 +814,60 @@ whose acceptance is a follow-on — is `42704` *operator class "x" does not exis
 it. (PostgreSQL's `inet` has no *default* GiST opclass, so a PostgreSQL index needs the name; jed
 accepts it with or without.)
 
-## 8. Format (`format_version` 73)
+## 8. Format (`format_version` 74)
 
-The *Stable type codes* have **`25` = host type**, legal wherever a type is persisted: a column, a
-composite field, an array element descriptor, and a domain's base. After the code (in a column, in
-its typmod slot) comes the type's descriptor
-([layout-classes.md §9](layout-classes.md)):
+A file names every scalar type its catalog references in its **type directory**, catalog group `10`
+([format.md](../fileformat/format.md) *Type directory entry*; [layout-classes.md §13.8](layout-classes.md)):
+one entry per type, keyed by its name, whose body is the type's identity
 
 ```
-u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version
-‖ u8 class ‖ u8 n (class bytes only) ‖ u8 flags ‖ i32 typmod (bit 5 only)
+u16 component_len ‖ component_id ‖ u32 version ‖ u8 class ‖ u8 n (class bytes only) ‖ u8 flags
+‖ (bit 5 only) u16 pair_count ‖ pair_count × (i32 typmod ‖ u8 class ‖ u8 n (class bytes only))
 ```
 
-`name` is a valid host type name (§2) and `component_id` non-empty. `class` is the class's `code`
+and every place a type is persisted — a column, a composite field, an array element, a domain's
+base, and an argument or result of a host-function signature — is a **type reference**, code `26 ‖
+u16 index ‖ i32 typmod`: the entry's rank in the directory and the use's typmod (`−1` for none).
+Through v73 each of those places carried code `25` and the whole descriptor, the name and (bit 5) the
+typmod included.
+
+`name` is a valid host type name (§2) and `component_id` non-empty (an empty one is a preloaded
+type's, §2.2). `class` is the class's `code`
 in [../types/layout_classes.toml](../types/layout_classes.toml) (`varbytes` 0, `bool` 1
-(`format_version` 71), `int16` 2, `int32` 3, `int64` 4, `bytes` 7); `n` follows only for `bytes`, `1 … 255`. `flags` bit 6 (`0x40`)
+(`format_version` 71), `int16` 2, `int32` 3, `int64` 4, `bytes` 7) — the registered class, that of a
+use without a typmod; `n` follows only for `bytes`, `1 … 255`. `flags` bit 6 (`0x40`)
 is set when the type registers its own GiST opclass (§7), which fixes the bound bytes of a GiST
 index over it (the host's `u16 len ‖ bytes`, or the scalar `=` opclass's `[min, max]` key pair,
 [gist.md §6](gist.md)). Bits 0–4 record §2.3's kind (`format_version` 69): a custom key is
 bits 0, 1 and 2 (`0x07`: custom equality, order and key), a non-comparable type bits 3 and 4
-(`0x18`: not equatable, not orderable); a class type sets none of them. Bit 5 (`format_version`
-70) is set when this use of the type carries a typmod (§2.5: a column, field, element or domain base
-declared `H(3)`), and the typmod follows as a big-endian `i32`. Bit 7 is `0`. A class a host may not
+(`0x18`: not equatable, not orderable); a class type sets none of them. Bit 5 is set when pairs follow:
+the class of each typmod the file's references use whose class differs from the entry's (the class
+rule, §2.5 and below). A reference's typmod is what `typmod_in` returned (§2.5), never below `−1`.
+Bit 7 is `0`. A class a host may not
 claim, a width outside `1 … 255`, a set of bits 0–4 other than those three, either kind on a class
-other than `varbytes`, bit 7, bit 6 on an integer or `bool` class, a negative typmod, or a bad name or
-component is `XX001`.
+other than `varbytes`, bit 7, bit 6 on an integer or `bool` class, pairs on a custom-key,
+non-comparable or GiST type, a negative typmod, or a bad name or component is `XX001`.
 
 **The class decides every other byte rule**, the same as for the built-in type of that class: the
 value codec, the leaf regions, large values, the key encoding (and whether a primary-key member is
 elided from the leaf), the GIN element terms and the statistics. A `varbytes` host type is a
-`bytea` (type code 7); `int16`, `int32` and `int64` are `i16`, `i32` and `i64` (codes 1, 2, 3),
-base-plus-offset regions included; `bool` is `boolean` (code 5): the one-byte body `0x00`/`0x01`,
+`bytea`; `int16`, `int32` and `int64` are `i16`, `i32` and `i64`,
+base-plus-offset regions included; `bool` is `boolean`: the one-byte body `0x00`/`0x01`,
 a fixed one-byte leaf slot, the byte as its unframed key (so a primary-key member is elided), and
 from `format_version` 72 the bit region (kind 7) in a leaf of two or more records; `bytes(n)` is `n` raw bytes with no length prefix in the value
 codec, a fixed `n`-byte leaf slot, and the `n` bytes as its key with no framing, so it is elided
-from the leaf as a `uuid` key is (`bytes(16)` is exactly `uuid`, code 8). `bytes(2)`, `bytes(4)`
+from the leaf as a `uuid` key is (`bytes(16)` is exactly `uuid`). `bytes(2)`, `bytes(4)`
 and `bytes(8)` also take the base-plus-offset regions (kinds 1 and 6), reading the body as the
 `i16`, `i32` or `i64` it would encode. A GiST component bound over a host column is §7.1's when
 the type registers an opclass, and the scalar `=` opclass's bound of its class otherwise. The
-`host_inet_table`, `host_layouts_table`, `host_bool_table` and `bool_bits_table` goldens pin the shapes. Readers accept only the exact
+`host_inet_table`, `host_layouts_table`, `host_bool_table`, `bool_bits_table`,
+`host_class_rule_table` and `type_directory_table` goldens pin the shapes. Readers accept only the exact
 current version.
 
-**A use's class** (`format_version` 73, [layout-classes.md §13.7](layout-classes.md) 7i). The
-descriptor's `class` and `n` are the class of *this use*: `rule(typmod)` at a use with bit 5 set
-of a type with a class rule (§2.5), the registered class otherwise. Every byte rule above follows
+**A use's class** (`format_version` 73, [layout-classes.md §13.7](layout-classes.md) 7i; recorded in
+the directory from `format_version` 74). The class of *a use* is `rule(typmod)` at a use with a typmod
+of a type with a class rule (§2.5), the registered class otherwise. The directory records it once per
+typmod: the pair for the use's typmod, else the entry's class. Every byte rule above follows
 it, at a column, a composite field, an array element and a domain base alike; a value read back
 from any use is a value of the type in its registered lane form. A probe of an index over such a
 use by a value the use's class cannot hold (a constant, parameter or outer row of another use or of
@@ -862,7 +880,7 @@ class's question: `tag(3)` (`bytes(3)`) takes it, `tag` (`varbytes`) does not.
 
 **A host column's constant default** ([layout-classes.md §13.1](layout-classes.md) item 5): a
 host-type column entry's `flags` take bit2 `has_default`, as a built-in scalar column's do, and
-the default's value-codec bytes (its class's codec) follow the descriptor. Bit2 and bit3
+the default's value-codec bytes (its class's codec) follow the type reference. Bit2 and bit3
 (`default_is_expr`) stay mutually exclusive. A `DEFAULT` that is a bare literal (`NULL` included)
 converts when the DDL runs, by the column's store rule (its input's error is the DDL's), and is
 stored this way, exactly when a built-in scalar column's would be; any other default is expression
@@ -874,16 +892,22 @@ registered class, which the file does not record.
 
 ## 9. A host type that is missing or changed on reopen
 
-A file records each host type's identity where it is used (§8). When a database is opened, a
-persisted host type whose name is not registered, or whose registered `component_id`, `version`,
-layout class (with its width), kind (§2.3) or GiST-opclass flag (§8) differs, or a use recorded
-with a typmod (§2.5) of a type now registered without one, is **unavailable**
-for that handle. The class compared is the use's (§8, `format_version` 73): `rule(typmod)` of the
-registered class rule at a use recorded with a typmod, the registered class at any other use. So a
-rule that now names another class for a recorded typmod (or none of the type's lane value), or a
-rule added or removed where a use records a class other than the one it now gets, makes the type
-unavailable, as a changed class does. The database opens; the verdict is per object
-([extensibility.md §11](extensibility.md)):
+A file records each type's identity once, in its type directory (§8). When a database is opened, each
+directory entry resolves against the handle's registry once, before any table is built
+([layout-classes.md §13.8](layout-classes.md) item 7). An entry whose name is not registered, or
+whose registered `component_id`, `version`, layout class (with its width), kind (§2.3) or
+GiST-opclass flag (§8) differs, or one with a reference that carries a typmod (§2.5) of a type now
+registered without one, is **unavailable** for that handle, and so is **every** use of it — the
+verdict is per entry, per file, not per use (`format_version` 74; through v73 it was per use). The
+classes compared are the uses' (§8): for every typmod a reference uses, `rule(typmod)` of the
+registered class rule must be the pair's class, or the entry's class where there is no pair; the
+entry's class must be the registered class. So a rule that now names another class for a recorded
+typmod (or none of the type's lane value), or a rule added or removed where a use records a class
+other than the one it now gets, makes the type unavailable, as a changed class does. A preloaded
+type's entry that does not match the running jed is unavailable the same way; one whose class no host
+type could claim (`float32`, `float64`, `decimal`, `interval`, `jsonb`) makes the open `XX002`, as does
+an unavailable range element. Each attached file resolves its own directory. The database opens; the
+verdict is per object ([extensibility.md §11](extensibility.md)):
 
 - A statement that **references a column** whose type is or contains an unavailable host type
   (`SELECT *` included) is `XX002` *type "inet" is not available: …* naming the reason (not

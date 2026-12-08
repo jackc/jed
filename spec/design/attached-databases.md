@@ -346,7 +346,16 @@ Kept deliberately narrow, and each consistent with an existing jed deferral:
   it structurally anyway. → `0A000`.
 - **No cross-database catalog references.** A table in database A may not use a **composite type** or
   **sequence** defined in database B; types/sequences resolve within the table's own database. (Same
-  self-describing reason as §7.)
+  self-describing reason as §7.) A composite, enum or domain column on an attachment table is `0A000`:
+  those types are catalog objects of one database.
+- **Host types are admitted** (`format_version` 74, [layout-classes.md](layout-classes.md) §13.8 item
+  8). A host type is not a catalog object of any database: it belongs to the handle's environment, and
+  each file names the types it uses in its own type directory ([../fileformat/format.md](../fileformat/format.md)
+  *Type directory entry*), resolved against the one registry the handle shares. So a host-typed column
+  (with or without a typmod, or as an array element) on an attachment table means the same as on a
+  main one, compares with main's values of the type, and is self-describing in its file; whether the
+  type is available is decided per file, at the attachment's open ([host-types.md](host-types.md) §9).
+  Through v73 a host-typed column there was `0A000`.
 - **DDL targets a single database.** `CREATE TABLE reports.t` creates in `reports`, `CREATE INDEX …
   ON reports.t` indexes it there, and `DROP INDEX reports.ix` / `REINDEX INDEX reports.ix` name the
   index in `reports` ([indexes.md](indexes.md) §2, §10.2) (subject to the
@@ -397,7 +406,7 @@ The whole design is arranged so the §13 guarantee needs **no new exception**:
 | `42712` | `duplicate_alias` | two relations resolve to the same label across databases (`main.t`+`reports.t`, unaliased) | reused, no new rule (§3) |
 | `42P07` | `duplicate_table` | an overlap **within** one database's implicit namespace | unchanged (temp-tables.md §3) |
 | `25006` | `read_only_sql_transaction` | any write (DML or DDL) targeting a **read-only** attachment (§4) | reused — the read-only-context family (also a read-only txn/handle, transactions.md §4.3); attachment-scoped message |
-| `0A000` | `feature_not_supported` | writing a **second** durable (file-backed) database in one txn (§5, Slice 2); a cross-database FK/type/sequence ref (§8); an attachment name in a **persisted** definition (§7); on an **attachment table** (1b): FOREIGN KEY, EXCLUDE, a composite-typed / serial / IDENTITY column, `COLLATE`, a non-btree (GIN/GiST) index, `ON CONFLICT` | the honest v1 narrowings |
+| `0A000` | `feature_not_supported` | writing a **second** durable (file-backed) database in one txn (§5, Slice 2); a cross-database FK/type/sequence ref (§8); an attachment name in a **persisted** definition (§7); on an **attachment table** (1b): FOREIGN KEY, EXCLUDE, a composite-, enum- or domain-typed / serial / IDENTITY column (not a host-typed one, v74), `COLLATE`, a non-btree (GIN/GiST) index, `ON CONFLICT` | the honest v1 narrowings |
 | `55006` | `object_in_use` | `detach` of an attachment with a live pinned snapshot (§8) | **landed** (registry.toml); PG's `object_in_use` is class 55 |
 | `42710` | `duplicate_object` | `db.attach` of a **reserved** name (`main`/`temp`) or an **already-attached** name | host-API; reused |
 | `42704` | `undefined_object` | `db.detach` of a name that is **not attached** (`main`/`temp` are not detachable) | host-API; reused |
@@ -479,7 +488,8 @@ Sequenced to put the durability-risky part last:
     *before any I/O* (§4); `detach` of a pinned attachment is `55006` (§8, the one new code). An
     attachment table this slice supports plain scalar/array/range columns with PK / NOT NULL / DEFAULT /
     CHECK / UNIQUE / secondary btree indexes; **deferred narrowings, each a clean `0A000`**: FOREIGN
-    KEY, EXCLUDE, a composite-typed column, a serial / IDENTITY column, `COLLATE`, a non-btree (GIN /
+    KEY, EXCLUDE, a composite-, enum- or domain-typed column (a host-typed one is admitted from
+    `format_version` 74, §8), a serial / IDENTITY column, `COLLATE`, a non-btree (GIN /
     GiST) index, and `ON CONFLICT` (no cross-scope catalog / sequence / index-store threading yet). An
     attachment relation **full-scans** (index-bound pushdown into an attachment is a perf follow-on — the
     bounded-scan exec path resolves index stores unscoped). Cross-attachment joins are corpus-tested (a

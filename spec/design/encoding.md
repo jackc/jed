@@ -344,8 +344,8 @@ radius from query-time order to *stored* order. This is a **bounded widening of 
 ledger entry**, not a new exemption — and it is PG-faithful (PostgreSQL admits `float8`/`float4`
 in btree keys, CLAUDE.md §1). The goldens above deliberately store only in-contract literals, so
 they stay byte-identical `rust == go == ts == ruby`. Stored float *values* still use the simpler
-fixed value codec ([../fileformat/format.md](../fileformat/format.md), type code 12 for `f64` / 13
-for `f32`), which preserves the bits verbatim (only NaN canonicalized) because a stored value never
+fixed value codec ([../fileformat/format.md](../fileformat/format.md), the `float64` class for `f64`
+/ `float32` for `f32`), which preserves the bits verbatim (only NaN canonicalized) because a stored value never
 needs to sort — the §3 key/value seam diverging as it does for `decimal` (§2.5) and `interval`
 (§2.10).
 
@@ -362,7 +362,7 @@ self-delimiting by width alone. The rule is the simplest in this doc:
 Because `0x00 < 0x01`, unsigned `memcmp` over the one byte **is** the type's logical order
 (`false < true`), so the byte already sorts correctly with no transformation. The body is
 byte-identical to the boolean *value* codec (a stored boolean is the same `bool-byte` behind
-the §2.2 presence tag — [../fileformat/format.md](../fileformat/format.md), type code 5), the
+the §2.2 presence tag — [../fileformat/format.md](../fileformat/format.md), the `bool` class), the
 simplest case of the §3 key/value seam coinciding (as for uuid). Worked bytes:
 
 | value | encoded key bytes |
@@ -425,7 +425,7 @@ The **nullable** slot is the §2.2 tag (`0x00` present ‖ the 16 bytes, or `0x0
 `UNIQUE` key ([interval.md §6](interval.md)) — the **third** fixed-width non-integer key (after uuid
 §2.7 and boolean §2.9), and the first whose 16-byte key body is *not* its value body (the value
 codec stores the three raw fields — `months ‖ days ‖ micros`, [../fileformat/format.md](../fileformat/format.md)
-type code 11 — while the key stores the derived span; the §3 key/value seam genuinely diverging). An
+`interval` class — while the key stores the derived span; the §3 key/value seam genuinely diverging). An
 interval PK stores the bare 16-byte span (a PK is NOT NULL, so no presence tag); an index entry /
 composite member wraps it in the §2.2 nullable slot, and because it is fixed-width it qualifies as a
 **GIN element** too ([gin.md §3](gin.md) — span-equal elements share a term, matching the `@>`/`&&`

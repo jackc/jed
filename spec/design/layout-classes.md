@@ -428,8 +428,8 @@ no SIMD is fully conforming.
 What registration must be able to say for a host type to behave as a built-in does. Each item is
 a gap today (appendix).
 
-- **Typmods** (§5). The descriptor of a column, field, element or domain base carries the typmod
-  the type's `typmod_in` produced.
+- **Typmods** (§5). The type reference of a column, field, element or domain base carries the typmod
+  the type's `typmod_in` produced (the descriptor through `format_version` 73; §13.8).
 - **Category and preferred type** (§4).
 - **Casts.** A registered cast already has a context. Parity adds: implicit host casts in
   `CASE`/`COALESCE`/`GREATEST`/`LEAST`/`VALUES`/set-operation unification, and coercion of a host
@@ -449,10 +449,18 @@ a gap today (appendix).
 
 ## 9. Format
 
-Built-in type codes 0–24 are unchanged. Each is shorthand for a preloaded registry entry, so no
-existing byte moves for a file that uses only built-in types.
+> **Step 8 replaced the per-use descriptor** (`format_version` 74, §13.8). A file now names every
+> scalar type its catalog references — preloaded and host alike — once, in a per-file **type
+> directory** (catalog group `10`), and every reference is `26 ‖ u16 index ‖ i32 typmod`
+> ([../fileformat/format.md](../fileformat/format.md) *Type directory entry*, *Type reference*). The
+> built-in type codes `1`–`24` and the code-`25` descriptor below are retired. The rest of this
+> section is the history of the descriptor (steps 2, 4, 5b, 7i), whose fields the directory entry
+> carries less the name and the per-use typmod.
 
-A host type's descriptor (type code 25, [host-types.md §8](host-types.md)) gains its layout, so
+Through `format_version` 73, built-in type codes 0–24 were unchanged. Each was shorthand for a
+preloaded registry entry, so no existing byte moved for a file that used only built-in types.
+
+A host type's descriptor (type code 25, [host-types.md §8](host-types.md)) gained its layout, so
 that a file stays structurally readable when the host type is not registered:
 
 ```
@@ -469,13 +477,15 @@ which says the type registers its own GiST opclass: a `bytes(n)` type without on
 `=` opclass, whose bounds differ from a host opclass's, so a file must say which one its GiST
 indexes use even when the type is not registered. Step 4 landed bits 0–4 (`format_version` 69,
 §13.3): `0x07` for a custom key, `0x18` for a non-comparable type. Step 5b landed bit 5 and the
-typmod (`format_version` 70, §13.5).
+typmod (`format_version` 70, §13.5). In the directory (step 8) bit 5 instead marks the class-rule
+pairs, and the typmod is the reference's.
 
 - Every byte rule then follows the class: a host type of class `bytes(16)` has `uuid`'s value
   codec body, leaf slot, key and elision; one of class `int64` has `i64`'s, including kinds 1
   and 6.
 - A registered type whose class or flags differ from the recorded ones is **unavailable** for
-  that handle (host-types.md §9), as a differing version is.
+  that handle (host-types.md §9), as a differing version is. From step 8 this is decided per
+  directory entry, for preloaded types too (§13.8 item 7).
 - A type with a custom key whose host code is missing keeps the existing rule: its values can be
   carried and its indexes cannot be maintained, so writes are refused.
 
@@ -611,8 +621,8 @@ PostgreSQL in the corpus ledger:
 11. **GIN over a host-typed array** (`array_ops`): the element terms are the class's keys, as for
     the built-in type of the class.
 
-What stays host-only: a host-registered type is still refused on an attached database's table,
-because it can be missing on reopen (§12 item 3), and its input error, when the input returns no
+What stays host-only: a host-registered type was still refused on an attached database's table,
+because it can be missing on reopen (§12 item 3) — until step 8 (§13.8 item 8) — and its input error, when the input returns no
 jed error, is `22P02` *invalid input syntax for type NAME: "TEXT"*.
 
 ### 13.2 Step 3: preloaded host types
@@ -630,9 +640,10 @@ Step 3 decides what "preloaded" means; step 7 reuses it for every further type.
    host-registered one (host-types.md §2).
 3. **Persistence.** A preloaded type keeps its stable type code (`uuid` = 8) wherever a type is
    persisted, with no code-25 descriptor; the code implies the class and width. No format change:
-   the goldens stay byte-identical.
+   the goldens stay byte-identical. (Step 8 replaced the code with a type directory entry, §13.8.)
 4. **Availability.** A preloaded type cannot be missing on reopen, so it is admitted on an
-   attached database's table, as a built-in type is.
+   attached database's table, as a built-in type is. (From step 8 a file's preloaded entry that does
+   not match the running jed is unavailable as a host type's is, §13.8 item 7.)
 5. **Functions, operators and casts.** The catalog rows over the `uuid` family (the comparisons,
    `uuid_extract_version`, `uuid_extract_timestamp`, `uuidv4`/`gen_random_uuid`, `uuidv7`) stay
    engine intrinsics, bound to the preloaded type (§11). Comparisons, hashing and keys are the
@@ -1127,7 +1138,7 @@ with the two document types.
    is declared (directly, through a domain over `jsonpath`, by `CREATE TABLE AS`, a materialized
    view or `ADD COLUMN`), stays `0A000` *a jsonpath column is not supported yet*. A `jsonpath`
    composite field, array element or domain base is admitted by its DDL, as today, and persisted by
-   code `20`; it holds only `NULL`, since assigning a `jsonpath` value to it answers today's error
+   code `20` (a type reference from step 8, §13.8); it holds only `NULL`, since assigning a `jsonpath` value to it answers today's error
    (`42804` for an array column, `42846` for a composite field), so no `jsonpath` value reaches the
    value codec. This is a staged limitation the entry records for the one type that has it, not a
    property a host can register: every host type is storable, and the limitation goes when the
@@ -1168,6 +1179,115 @@ with the two document types.
 
 After 7j every built-in scalar type is a preloaded entry; the containers (arrays, ranges,
 composites), enums and domains are not scalar types and are not entries.
+
+### 13.8 Step 8: a per-file type directory
+
+Step 8 takes §14 items 13 and 14 (decided 2026-12-08; `format_version` 74). These are the details
+item 13 leaves open:
+
+1. **The directory is a catalog group.** Group `10` of the catalog tree
+   ([../fileformat/format.md](../fileformat/format.md) *Catalog*) holds one **type directory entry**
+   per scalar type the catalog references, preloaded or registered. Its key's `name_key` is the
+   type's name (a preloaded type's is its `scalars.toml` id: `i64`, `boolean`, `text`, …). Its body
+   is the identity the code-25 descriptor carried (§9), less the name and the per-use typmod:
+   `u16 component_len ‖ component_id ‖ u32 version ‖ u8 class ‖ class parameter ‖ u8 flags`, then
+   the class-rule pairs of item 5 when flags bit 5 is set.
+2. **A type's index is its rank.** A reference names a scalar type by its entry's 0-based position
+   in the group's key order (ascending bytes of the name). The directory is exactly the set of
+   scalar types the catalog's references name, so it, and every index, is a function of the catalog
+   alone: an entry no reference uses, or a reference past the last entry, is `XX001`. Adding or
+   removing the last use of a type renumbers the types after it, and the entries whose references
+   change are rewritten by the ordinary commit rule (*Catalog*, *Commit*: bodies whose bytes
+   differ). DDL that brings a new type into a file is rare beside the statements it serves, and a
+   stable numbering would need allocation state that a from-scratch image (compaction) must then
+   reproduce.
+3. **Preloaded types take the reserved component id, the empty string**, which no host may register
+   (host-types.md §2: an empty `component_id` is `22023`), and version `1`. Their class byte is
+   their class's `code` and their flags are their `scalars.toml` rules, bits 0–4 as for a host type
+   (§9: `equality`/`order`/`key` `custom` set bits 0–2, `equality`/`order` `none` set bits 3–4), bit
+   6 clear. A preloaded type's encoding change is a new version under host-types.md §9's rules
+   (§14 item 13), not a file format bump.
+4. **A type reference** is `u8 code` and what follows it, wherever the catalog names a type: a
+   column, a composite field, an array element, a range element, a domain base, and an argument or
+   result of a persisted host-function signature (the v31 dependency lists). Code **`26`**
+   (*scalar*) is followed by `u16 index ‖ i32 typmod`, big-endian; the structural codes `14`
+   (composite), `15` (array), `17` (range), `21` (enum) and `22` (domain) keep their shapes, their
+   element descriptors now type references. The scalar codes `1`–`13`, `16`, `18`–`20` and `23`–`25`
+   are retired: each is `XX001` at v74.
+5. **One typmod form.** A reference's typmod is an `i32`, `−1` for none, else `≥ 0`: a host type's
+   is what its `typmod_in` returned (§13.5), and a preloaded type's packs today's fields:
+   `text`/`varchar` and `bpchar` the length `n`; `decimal` `p << 16 | (s & 0xFFFF)` (`s` as an
+   `i16`); `timestamp`, `timestamptz` and `time` the precision; `interval` `fields << 16 |
+   precision`, with `0xFFFF` for no precision and `0` for no qualifier (both absent is `−1`). A
+   typmod that is not one of those values for its preloaded type, a non-`−1` typmod on a type that
+   takes none, a typmod on a range element or a function signature's type, is `XX001`. The typmod
+   bytes the column entry, composite field and array descriptor carried per type (`precision`,
+   `scale`, `varchar_max_len`, `ts_precision`, `interval_fields`, `interval_precision`) go.
+6. **Class-rule pairs** (7i). A use's class follows its typmod: the descriptor recorded it at each
+   use; the directory records it once per typmod. When flags bit 5 is set, `u16 count` pairs
+   `i32 typmod ‖ u8 class ‖ class parameter` follow, ascending by typmod, one for each distinct
+   typmod the file's references use with the type whose class is not the entry's class. A reference
+   with a typmod and no pair stores in the entry's class. Bit 5 set with a zero count, a pair
+   for a typmod no reference uses, or a pair class outside the entry class's lane value is `XX001`.
+   The availability check of host-types.md §9 compares the registered rule against each reference's
+   recorded class, as before.
+7. **Resolution on open.** Each entry resolves by name against the handle's registry once, before
+   any table, composite or domain is built. An entry is available when the registry's type of that
+   name has the recorded component id, version, class and flags, its class rule gives each recorded
+   pair, and, if any reference has a typmod, it registers one; otherwise every use of it is
+   unavailable under host-types.md §9, for preloaded and registered types alike. A core's interned
+   ids are unchanged, and no value carries a type tag.
+8. **Attached databases** (§14 item 14). A host type on an attached database's table is no longer
+   `0A000` (host-types.md §4, [attached-databases.md](attached-databases.md)): each file's directory
+   resolves against the one registry the handle shares, so a type means the same in every file of
+   the handle, and §9's rules apply per file. Composite, enum and domain types on an attached table
+   keep their `0A000`; they are catalog objects of one database.
+9. **What does not change.** Every value, leaf, key and page byte; costs, plans and results; the
+   in-memory types. Every golden changes in its catalog pages only, and the simulation's generator
+   adds and drops columns whose types enter and leave the directory, checking each reopen.
+10. **Benchmarks.** Opening a file resolves the directory once, and DDL that adds a type rewrites
+    the entries it renumbers. Neither is on a query path; the reduced suite is the gate, plus the
+    open and DDL lanes it already has.
+11. **Settled while building it** (decided 2026-12-08, [../fileformat/format.md](../fileformat/format.md)
+    *Type directory entry*, *Type reference* states each as bytes):
+    - **Where the reference sits.** In a column entry the flags byte stays between the code and the
+      rest of the reference (`26 ‖ flags ‖ u16 index ‖ i32 typmod`), where it sat between the type
+      code and the typmod slot. Everywhere else the reference is contiguous: a composite field is its
+      reference then `field_flags`, a domain's base its reference then the domain's flags, an array or
+      range element its reference after code `15` or `17`.
+    - **One packing everywhere.** A composite field, an array element and a domain base pack a
+      preloaded type's typmod exactly as a column does, and a host type's typmod is its `typmod_in`
+      result at every one of them.
+    - **The packings** (item 5, made exact): `text`/`bpchar` `n` in `1 … 10485760`; `decimal`
+      `p << 16 | (s & 0xFFFF)` with `p` `1 … 1000` and `s` `−1000 … 1000`; `timestamp`, `timestamptz`,
+      `time` `0 … 6`; `interval` `fields << 16 | precision`, where `fields` is the
+      [datetime_units.toml](../types/datetime_units.toml) `interval_qualifier` code (`1 … 13`, `0` none),
+      `precision` `0 … 6` or `0xFFFF` for none, a precision allowed only with no qualifier or one whose
+      least field is `second`, and neither present is `−1`. Every other value is `XX001`.
+    - **A range element** is a type reference with typmod `−1` whose entry is one of the six range
+      element types; an unavailable one makes the open `XX002`, since no range can be built over it.
+    - **A preloaded entry that cannot be stood in for.** An empty-component entry that does not match
+      the running jed (or names a type it does not know) is unavailable, as item 7 says. When its class
+      is one no host may claim (`float32`, `float64`, `decimal`, `interval`, `jsonb`), no placeholder can
+      carry its values, so the open is `XX002` naming the type.
+    - **The dependency-list order.** A persisted host-function signature's list sorts by function
+      name, then by its argument types' names compared one by one (a list before every list it is a
+      prefix of) — names, not encoded references, so the order does not depend on a file's numbering.
+    - **Validation** (all `XX001`): a pair whose class is the entry's, is not host-claimable, or is of
+      another lane value; pairs on a custom-key, non-comparable or own-GiST type; bit 5 with a zero
+      count; pair typmods negative or not ascending; an unknown class code; bit 7; a typmod below `−1`;
+      a non-empty component with a built-in type name or a class a host may not claim; a host-typed
+      column's flags bit 4, 5 or 6.
+    - **Availability is final at open.** It is a property of the entry: a reader decodes every typed
+      entry (tables, composite types, domains) before it builds any, then checks each used typmod
+      against the registered class rule and marks the entry unavailable if one differs. A file whose
+      directory holds an unavailable entry keeps it while any reference does; a statement that would
+      write a second identity for that name (a new use of the now-registered type) is `XX002` at
+      commit, since one file records one identity per name.
+    - **Commit.** The directory is recomputed when a commit changes the catalog's tables, composite
+      types or domains; when it differs from the committed one the commit compares every entry's
+      bytes, so exactly the entries whose references were renumbered are put (catalog-tree.md §13.1's
+      rule, unchanged).
 
 ## 14. Decisions and open questions
 
@@ -1241,8 +1361,8 @@ format v72); §13 says when each of the others lands.
 13. **A type's identity is its name — decided.** Built-in scalar types do not keep global type
     codes once they are preloaded types. Each file holds a **type directory**: one entry per
     scalar type it uses, preloaded or registered, carrying the name, component id (a reserved one
-    for jed's preloaded types), version, class and flags — what the code-25 descriptor repeats at
-    every use today (§9). A column, composite field, array element, domain base and persisted
+    for jed's preloaded types), version, class and flags — what the code-25 descriptor repeated at
+    every use through `format_version` 73 (§9). Landed in step 8 (§13.8, `format_version` 74). A column, composite field, array element, domain base and persisted
     function signature store a file-local directory index and their own typmod. On open the
     directory resolves against the registry by name, once, so two files may number one type
     differently (PostgreSQL's `hstore` with a different OID per database, made harmless); a core's
@@ -1320,7 +1440,7 @@ From the 2026-12-06 audit. "Plumbing" means the gap needs engine work only; "cla
 | JSON | always a JSON string; not accepted by `JSON_TABLE` or `json_populate_record` | method, plumbing |
 | Host API | no native binding type | §6 |
 | Domains and generated columns | a host function, operator or registered cast is `0A000` there | plumbing |
-| Lifecycle | unavailable when not registered; not allowed in attached databases | §12 |
+| Lifecycle | unavailable when not registered (per file, from step 8); allowed in attached databases from step 8 (§13.8 item 8) | §12 |
 | CLI | the CLI registers no host types, so such columns cannot be read or dumped | plumbing |
 
 **Defects found by the audit**, fixed in step 0 of §13:

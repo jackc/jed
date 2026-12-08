@@ -5,7 +5,7 @@
 > [../types/compare.toml](../types/compare.toml) — comparability/ordering;
 > [../types/casts.toml](../types/casts.toml) — casts (deferred);
 > [../functions/catalog.toml](../functions/catalog.toml) — comparison operators;
-> [../fileformat/format.md](../fileformat/format.md) — the on-disk value codec + type codes;
+> [../fileformat/format.md](../fileformat/format.md) — the on-disk value codec + type directory entries;
 > [../encoding/timestamps.toml](../encoding/timestamps.toml) — the parse/render byte vectors).
 > This doc is the *why* and the precise calendar/parse/render arithmetic the three cores must
 > reproduce **byte-identically** (CLAUDE.md §2, §8). When a decision here changes, change the
@@ -14,7 +14,8 @@
 
 `timestamp` (zoneless wall clock) and `timestamptz` (UTC instant) are the datetime types. They
 are the first case where **two distinct SQL types share one physical representation** — an
-`i64` microsecond instant — differing only in semantics and on-disk type code.
+`i64` microsecond instant — differing only in semantics and on-disk type (its type directory entry;
+a type code through `format_version` 73).
 
 This slice deliberately ships **no time-zone database and no named zones**. The split is the
 PostgreSQL *instant* model, not the SQL-standard *offset-bearing* model:
@@ -250,7 +251,8 @@ comparable value (always definite).
   reuse the fixed-width `int-be-signflip` integer key encoding **verbatim** — and unlike
   text/bytea/decimal it is **exercised** this slice, so a timestamp / timestamptz `PRIMARY KEY`
   is **supported** (the bytes already sort in instant order, infinities included).
-- **On-disk value codec** (type codes **9** / **10**, [format.md](../fileformat/format.md)): the
+- **On-disk value codec** (type codes **9** / **10** through v73, type directory entries from v74,
+  [format.md](../fileformat/format.md)): the
   same 8-byte integer body behind the presence tag.
 - **Cost** ([cost.md](cost.md)): a datetime compare node charges **one** uniform
   `operator_eval`, like integer/text — the `# cost:` contract is unchanged.
@@ -274,7 +276,8 @@ comparable value (always definite).
    only exactly `24:00:00` normalizes. All trap `22008`; malformed syntax `22007`.
 8. **Render trim** — fractional digits appended only when nonzero, trailing zeros trimmed;
    identical zero-padding of every field across cores.
-9. **Two types, one representation** — distinct `Value` variants and type codes (9 vs 10); never
+9. **Two types, one representation** — distinct `Value` variants and on-disk types (codes 9 vs 10
+   through v73, two type directory entries from v74); never
    collapse to the integer variant (results render via `Value::render()`, which needs the type).
    `timestamp × timestamptz` is `42804`.
 10. **Resolve-time parse** — a bad literal in `WHERE` traps before any scan, deterministically,
@@ -323,9 +326,11 @@ carried beside the column like `numeric(p,s)` and `varchar(n)`
   `localtimestamp()`, [functions.md](functions.md) §12).
 - **Arrays** — `timestamp(p)[]`, `timestamptz(p)[]` and `interval(p)[]` / a qualified `interval …[]`
   round (and cut) every element, on assignment and on cast ([array.md](array.md) §13).
-- **On disk** (`format_version` 43, [format.md](../fileformat/format.md)): a `timestamp` /
-  `timestamptz` column entry or composite field appends one `u8` precision in its typmod slot,
-  `0xFF` for none. The value codec is unchanged — a value is rounded before it is encoded.
+- **On disk** ([format.md](../fileformat/format.md) *Type reference*): a `timestamp` /
+  `timestamptz` type reference (column, composite field, array element, domain base) carries the
+  precision `p` as its `i32` typmod, `−1` for none (from `format_version` 74; v43–v73 appended a
+  `u8` precision in a typmod slot, `0xFF` for none). The value codec is unchanged — a value is
+  rounded before it is encoded.
 
 Pinned by suites/types/timestamp_precision.test (oracle-checked) and
 suites/introspection/temporal_typmod.test (catalog text, CTAS, ALTER, DEFAULT).

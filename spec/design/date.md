@@ -4,7 +4,7 @@
 > ([../types/scalars.toml](../types/scalars.toml) — the type, family, encoding method;
 > [../types/compare.toml](../types/compare.toml) — comparability/ordering;
 > [../types/casts.toml](../types/casts.toml) — casts (deferred);
-> [../fileformat/format.md](../fileformat/format.md) — the on-disk value codec + type code;
+> [../fileformat/format.md](../fileformat/format.md) — the on-disk value codec + type directory entry;
 > [../encoding/dates.toml](../encoding/dates.toml) — the parse/render byte vectors).
 > This doc is the *why* and the precise calendar/parse/render arithmetic the three cores must
 > reproduce **byte-identically** (CLAUDE.md §2, §8). When a decision here changes, change the
@@ -184,7 +184,8 @@ coercion to the cast follow-on (§6).
   timestamp (and unlike text/decimal/bytea/interval), it is **exercised** this slice, so a
   `date` PRIMARY KEY is **supported** (the bytes already sort in calendar order, infinities
   included).
-- **On-disk value codec** (type code **16**, [format.md](../fileformat/format.md)): the same
+- **On-disk value codec** (type code **16** through v73, a type directory entry from v74,
+  [format.md](../fileformat/format.md)): the same
   4-byte order-preserving integer body as `i32`, behind the presence tag. Adding the type code
   is **additive** within the current `format_version` (the uuid/timestamp/interval/float
   precedent — a new scalar code does not bump the version); a new `date_table.jed` golden pins
@@ -364,7 +365,8 @@ Scoped out (each its own future slice), matching the timestamp/interval preceden
 6. **Field validation** — month/day (leap Feb-29)/hour/minute/second ranges; `:60` rejected;
    only exactly `24:00:00` accepted for the hour. All trap `22008`; malformed syntax `22007`.
 7. **Resolve-time parse** — a bad literal in `WHERE` traps before any scan, deterministically.
-8. **Own family** — a distinct `Value` variant and type code (16); never collapse to the i32
+8. **Own family** — a distinct `Value` variant and on-disk type (code 16 through v73, its own
+   type directory entry from v74); never collapse to the i32
    variant (results render via the value's own `render()`, which needs the type). `date ×
    timestamp` is `42804`.
 9. **Clock specials split by layer** — `epoch` is `parse_date`'s (a constant, every input path);

@@ -48,7 +48,8 @@
 > review.** The material changes from the previous draft: the `TypeExpr` type model (§3) replaces
 > the loose "in-memory `Type` gains arms" framing; the capability ladder splits **Equatable from
 > Ordered** and drops the host key *decoder* (§3/§4.3); the extension `type_code` is corrected from
-> the stale `14` (which collides with the landed composite type) to the **next free code** (`21` then; `25` now, §6);
+> the stale `14` (which collides with the landed composite type) to the **next free code** (`21` then; `25` through `format_version` 73, retired at v74 for the type
+> directory, §6);
 > **component identity** becomes a five-field version tuple, not one "version" (§6/§7); host function
 > collision is **signature-level, not name-level** (§4.2); the index connection gains
 > **resolved-dependency persistence** (§8, a soundness fix) and the **opclass registry** (§8.2);
@@ -787,7 +788,7 @@ storable-first and rejected key use with `0A000` until the order-preserving enco
 
 | Ladder reached | On-disk | Keys/index | Difficulty |
 |---|---|---|---|
-| **Storable / Equatable / Ordered** | `type_code = 25` (extension) + a **length-framed opaque body** jed round-trips without understanding | `0A000` | easy–medium — "store my domain value, get it back, sort it" is single-core G1 |
+| **Storable / Equatable / Ordered** | a type reference to its type directory entry (v74; `type_code = 25` + descriptor through v73) + a **length-framed opaque body** jed round-trips without understanding | `0A000` | easy–medium — "store my domain value, get it back, sort it" is single-core G1 |
 | **Keyable** | (as above) | PK/index allowed; the order-preserving key bytes are the cross-core obligation | hard — the full G2/G3 byte contract lands here (multi-core only) |
 | **Indexed** | (as above) + opclass routines (§8.2) | GIN/GiST | hardest — deepest determinism surface (GiST tree bytes) |
 
@@ -896,15 +897,18 @@ They feel like one decision; they are not. The seam ships with every built-in ar
 
 ## 6. On-disk + catalog representation
 
-**Landed at `format_version` 67 ([host-types.md §8](host-types.md)).** A host scalar type takes
-the stable type code **25** ([../fileformat/format.md](../fileformat/format.md) *Stable type codes*;
-0–25 are allocated). This revision replaces the earlier plan of a persisted host-type catalog with a
-per-database `DatabaseTypeId`: each persisted *use* of a host type — a column, a composite field, an
-array element, a domain base — carries the type's identity inline after the code,
-`u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version`. There is no separate catalog
-entry, because there is nothing else to record: the body is opaque and decoding needs the
-registered input/output regardless. Type code 25 is a `bytea` for every other byte rule (value
-codec, leaf regions, large values, the key encoding).
+**Landed at `format_version` 67; a per-file type directory from v74
+([host-types.md §8](host-types.md)).** A host scalar type has a **type directory entry** (catalog
+group `10`, [../fileformat/format.md](../fileformat/format.md) *Type directory entry*) keyed by its
+name, whose body is its identity — `u16 component_len ‖ component_id ‖ u32 version`, its layout
+class, kind flags and class-rule pairs — and each persisted *use* of it — a column, a composite
+field, an array element, a domain base, a host-function signature — is a **type reference**,
+`26 ‖ u16 type_index ‖ i32 typmod` (format.md *Type reference*), the same as a preloaded type's.
+From v67 through v73 a host type instead took the stable type code **25**, and each use carried the
+identity inline after the code (`u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32
+version`, later the class and typmod) with no separate catalog entry. The type's layout class
+decides every other byte rule (value codec, leaf regions, large values, the key encoding;
+host-types.md §8) — a `varbytes` host type is a `bytea`.
 
 - **Host-scalar on-disk body** = the canonical body the host's input produced, stored as a `bytea`.
   Equality and order are the body bytes, so no host comparator is needed (host-types.md §1).
@@ -1099,7 +1103,7 @@ Every `CHECK` entry in the table catalog gains a trailing flags byte, after `che
 | field | encoding |
 |---|---|
 | `check_flags` | u8: bit0 `has_host_deps`; bits 1–7 reserved and written 0 (a set reserved bit is `XX001`) |
-| `host_deps` | present only when bit0 is set: the v31 dependency list, byte-for-byte the per-index encoding in [format.md](../fileformat/format.md) (`u16 dep_count`, then per dependency `name` ‖ `u16 arg_count` ‖ arg type codes ‖ result type code ‖ `component_id` ‖ `u32 semantic_version`, in ascending `(name, arg-type codes)` order) |
+| `host_deps` | present only when bit0 is set: the v31 dependency list, byte-for-byte the per-index encoding in [format.md](../fileformat/format.md) (at v74: `u16 dep_count`, then per dependency `name` ‖ `u16 arg_count` ‖ argument type references ‖ the result's type reference ‖ `component_id` ‖ `u32 semantic_version`, each reference `26 ‖ u16 type_index ‖ i32 −1`, in ascending order of the name, then of the argument types' names; through v73 each type was a `u8` code (or `25` + descriptor) and the list sorted by `(name, arg-type codes)`) |
 
 A flags byte rather than a bare optional list leaves room for later per-check dependencies, such as
 the timezone pins of [index-dependencies.md](index-dependencies.md) if a stricter `CHECK` admission
@@ -1435,7 +1439,8 @@ cleanup, not a prerequisite. A suggested sequence:
 5. **Host scalar *types*** ✅ **landed (all three cores, `format_version` 67)** —
    [host-types.md](host-types.md) is the contract. It collapses steps 5 and 6: a host value is its
    canonical body, equal and ordered by its bytes, so every host type is Storable, Equatable,
-   Ordered and Keyable at once (type code 25, a `bytea` for every byte rule), with arrays,
+   Ordered and Keyable at once (type code 25 through v73, a type directory entry from v74; a `bytea`
+   for every byte rule), with arrays,
    composites and domains over it, registered casts, and the per-object reopen verdict (§11).
 6. **Keyable** host scalar types — subsumed by step 5 (bytes order). A host *comparator* for a type
    whose order cannot be its bytes is a follow-on ([host-types.md §12](host-types.md)).
@@ -1464,8 +1469,8 @@ When a section here is ratified, update **in the same change** (mirrors [determi
 - **[../fileformat/format.md](../fileformat/format.md)** — the per-index **host-function dependency
   list** (`index_flags` bit2 + the dep tuple) at **`format_version 31`** (✅ done, §14 step 4); the
   per-check dependency list (`check_flags` bit0) at **`format_version 35`** (✅ done, §7.1 — step 4b);
-  the `type_code = 25` host-type catalog + opaque-framed body come later at the next free
-  `format_version` (§14 step 5).
+  the `type_code = 25` host-type catalog + opaque-framed body came at `format_version` 67 (§14 step
+  5), and the per-file type directory replaced code 25 at v74 ([host-types.md §8](host-types.md)).
 - **[functions.md](functions.md)** — when §4.2.2 lands: the host-operator step after built-in
   operator resolution, and the overloadable symbol set (shared data beside the catalog's operators,
   CLAUDE.md §5). **[api.md](api.md)** gains `register_operator` beside `register_function`.
@@ -1497,9 +1502,9 @@ When a section here is ratified, update **in the same change** (mirrors [determi
 | §4.1 | Composite types (derived codec, G2 free, self-describing) | **landed as a type**; composite-**as-key** **landed** (§14 step 2, `composite-field-slots` [encoding.md §2.15](encoding.md); array-of-composite element the lone remaining `0A000`) |
 | §4.2 | Host scalar functions (registry, signature overloads, vectorized, cost, volatility) | **landed** (all 3 cores): registry + resolve + eval seam, exact-signature overloading, cost charged/gated, strict, wrong-type-caught, 42723 (§14 step 3); **plus** `component_id`/`semantic_version` + index-backing (§14 step 4); **plus** the batched column-in/column-out kernel ABI (§4.2.1), batched at the buffered projection, the streaming primary-key scan (projection + `WHERE`), and the streaming sort/spool emission. Non-strict, container args, cross-core *taint enforcement*, and batching at the remaining sites still deferred |
 | §4.2.2 | Host operators — overloads of existing binary symbols, bound to host functions | **landed** (all 3 cores, §14 step 4c; [host-types.md §6](host-types.md)) |
-| §4.3 | Host scalar types (Storable→Indexed ladder, `type_code 25`, opaque) | **landed** in the byte-order form of [host-types.md](host-types.md) (all 3 cores, `format_version` 67); a host comparator is a follow-on |
+| §4.3 | Host scalar types (Storable→Indexed ladder, `type_code 25`, opaque) | **landed** in the byte-order form of [host-types.md](host-types.md) (all 3 cores, `format_version` 67; a type directory entry from v74); a host comparator is a follow-on |
 | §5 | Dispatch — registry the many, inline the few (§5.1 splits the **seam** from the **dogfood**; function seam first) | **built** for built-in scalar functions + aggregates *and* the **host function injection seam** (§14 step 3, all 3 cores): a host kernel is reached by id through the frozen registry alongside the inlined built-in arms. Type-vtable depth (Fork A) + the type-method seam (step 5) **proposed** |
-| §6 | Persisted host-type catalog + on-disk representation (`type_code 25`) | **landed** at `format_version` 67 as an inline per-use identity (name, component, version — [host-types.md §8](host-types.md)), not a separate catalog |
+| §6 | Persisted host-type catalog + on-disk representation (`type_code 25`) | **landed** at `format_version` 67 as an inline per-use identity (name, component, version — [host-types.md §8](host-types.md)), not a separate catalog; from v74 a per-file type directory (catalog group 10) that each use references by index |
 | §7 | Registration — **Model B (registry-only, no SQL DDL)**; lean `component_id` + `semantic_version` | **landed for functions** (§14 step 4, all 3 cores); §7.1 host functions in `DEFAULT`/`CHECK` **landed** (step 4b, all 3 cores, `format_version 35`); the full 5-field tuple + host-type catalog **proposed** |
 | §8 | The index connection — expression indexes (resolved-dependency persistence) + opclass registry | **§8.1 landed** (all 3 cores, `format_version 31`, §14 step 4); §8.2 **host GiST opclasses landed** (all 3 cores, [host-types.md §7](host-types.md)); host GIN opclasses **proposed** |
 | §9 | Cost — cooperative accounting + admission, **not** a sandbox | **proposed** (adopts [cost.md](cost.md) §6) |

@@ -191,8 +191,9 @@ Full byte layout in [../fileformat/format.md](../fileformat/format.md); the shap
   UTF-8, a duplicate label, a malformed sort key (§3), keys not strictly ascending, and an enum whose
   name is also a composite type's name.
 - **Type code `21` = enum**, followed by `u16 name_len` + the enum type's name, wherever a type is
-  persisted: a column (in the typmod slot, as composite code `14`), a composite field, and an array
-  element descriptor (`mood[]`). The name must name an enum-type entry (else `XX001`). An enum column
+  persisted: a column (after the flags byte, as composite code `14`), a composite field, and an array
+  element descriptor (`mood[]`) — the structural codes of a type reference
+  ([format.md *Type reference*](../fileformat/format.md), v74). The name must name an enum-type entry (else `XX001`). An enum column
   takes the composite column's flag rules: `not_null`, and `default_is_expr` (with `is_generated`)
   followed by the expression text after the name. A default on an enum column is always an expression
   default (never a stored constant value), and its text is the default's canonical token text as
@@ -207,7 +208,7 @@ Full byte layout in [../fileformat/format.md](../fileformat/format.md); the shap
   (`dep_kind 3`, [views.md §6.2](views.md)).
 
 `ADD VALUE` rewrites only the enum's own catalog entry (catalog-tree.md §3.3: one put). A reader
-loads every enum-type entry **before** the other catalog entries (group `8` sorts last in key order, but
+loads every enum-type entry **before** the other catalog entries (group `8` sorts after the table definitions in key order, but
 a table definition and a composite field name an enum), so an enum is known before anything resolves
 it. In memory, a table whose columns use the enum — directly, as an array element, or through a
 composite field — re-resolves its column types when `ADD VALUE` changes the label table, so its value

@@ -1860,18 +1860,52 @@ func TestCRC32IncrementalCompositionAndPageCoverage(t *testing.T) {
 	}
 }
 
-func TestTypeCodesRoundTrip(t *testing.T) {
-	for _, ty := range allScalarTypes() {
-		got, ok := scalarForTypeCode(typeCodeForScalar(ty))
-		if !ok || got != ty {
-			t.Errorf("type code round trip failed for %v", ty)
+// TestPreloadedTypmodRoundTrip checks every preloaded type's directory typmod packing
+// (layout-classes.md §13.8): unpack(pack(tm)) == tm, none packs to -1, and every preloaded type is a
+// directory identity with an empty component at version 1.
+func TestPreloadedTypmodRoundTrip(t *testing.T) {
+	for _, e := range preloadedEntries {
+		id := preloadedDirIdent(e)
+		if id.componentID != "" || id.version != preloadedTypeVersion || id.name != e.name {
+			t.Errorf("%s: directory identity %+v", e.name, id)
+		}
+		if e.typmodOf(typmod{}) != -1 {
+			t.Errorf("%s: no typmod should pack to -1", e.name)
 		}
 	}
-	if _, ok := scalarForTypeCode(0); ok {
-		t.Errorf("type code 0 (reserved) should be unknown")
+	u32 := func(n uint32) *uint32 { return &n }
+	cases := []struct {
+		e  *hostTypeEntry
+		tm typmod
+		v  int32
+	}{
+		{textHostType, typmod{VarcharLen: u32(1)}, 1},
+		{textHostType, typmod{VarcharLen: u32(10485760)}, 10485760},
+		{bpcharHostType, typmod{VarcharLen: u32(3)}, 3},
+		{decimalHostType, typmod{Decimal: &decimalTypmod{Precision: 10, Scale: 2}}, 10<<16 | 2},
+		{decimalHostType, typmod{Decimal: &decimalTypmod{Precision: 5, Scale: -3}}, 5<<16 | 0xFFFD},
+		{timestampHostType, typmod{Temporal: &temporalTypmod{Precision: 3}}, 3},
+		{timestamptzHostType, typmod{Temporal: &temporalTypmod{Precision: 0}}, 0},
+		{timeHostType, typmod{Temporal: &temporalTypmod{Precision: 6}}, 6},
+		{intervalHostType, typmod{Temporal: &temporalTypmod{Precision: 2}}, 2},
+		{intervalHostType, typmod{Temporal: &temporalTypmod{Fields: 1, Precision: noTemporalPrecision}}, 1<<16 | 0xFFFF},
 	}
-	if _, ok := scalarForTypeCode(14); ok {
-		t.Errorf("type code 14 should be unknown")
+	for _, c := range cases {
+		got := c.e.typmodOf(c.tm)
+		if got != c.v {
+			t.Errorf("%s packs to %d, want %d", c.e.name, got, c.v)
+			continue
+		}
+		back, ok := c.e.unpackTypmod(got)
+		if !ok || !reflect.DeepEqual(back, c.tm) {
+			t.Errorf("%s %d unpacks to %+v %v, want %+v", c.e.name, got, back, ok, c.tm)
+		}
+	}
+	if _, ok := textHostType.unpackTypmod(0); ok {
+		t.Errorf("text typmod 0 should be invalid")
+	}
+	if _, ok := timestampHostType.unpackTypmod(7); ok {
+		t.Errorf("timestamp typmod 7 should be invalid")
 	}
 }
 
@@ -2348,11 +2382,12 @@ func patchedDomainImage(t *testing.T, find []byte, patch map[int]byte) []byte {
 	return image
 }
 
-// posintEntry is the posint domain entry body (format.md *Domain entry*): base i32 (code 2), flags
-// 0, one check posint_check (flags 0, text `value > 0`); smallEntryHead the small entry's head (base
-// domain posint, flags not_null + default); idColumn column id's entry (code 22, not_null, small).
+// posintEntry is the posint domain entry body (format.md *Domain entry*): base i32 (a v74 type
+// reference: code 26, directory index 0, typmod −1), flags 0, one check posint_check (flags 0, text
+// `value > 0`); smallEntryHead the small entry's head (base domain posint, flags not_null + default);
+// idColumn column id's entry (code 22, not_null, small).
 var (
-	posintEntry    = []byte("\x02\x00\x00\x01\x00\x0cposint_check\x00\x00\x09value > 0")
+	posintEntry    = []byte("\x1a\x00\x00\xff\xff\xff\xff\x00\x00\x01\x00\x0cposint_check\x00\x00\x09value > 0")
 	smallEntryHead = []byte("\x16\x00\x06posint\x03\x00\x0esmall_not_null")
 	idColumn       = []byte("\x02id\x16\x02\x00\x05small")
 )
@@ -2365,9 +2400,12 @@ func TestDomainEntryCorruptionIsRejected(t *testing.T) {
 		find  []byte
 		patch map[int]byte
 	}{
-		{"a reserved domain flag", posintEntry, map[int]byte{1: 0x08}},
-		{"a reserved domain check flag", posintEntry, map[int]byte{18: 0x02}},
+		{"a reserved domain flag", posintEntry, map[int]byte{7: 0x08}},
+		{"a reserved domain check flag", posintEntry, map[int]byte{24: 0x02}},
 		{"an unknown domain base type code", posintEntry, map[int]byte{0: 0x63}},
+		{"a retired domain base type code", posintEntry, map[int]byte{0: 0x02}},
+		{"a domain base reference past the directory", posintEntry, map[int]byte{1: 0x7f}},
+		{"a typmod on a type that takes none", posintEntry, map[int]byte{3: 0, 4: 0, 5: 0, 6: 0x05}},
 		{"a domain base naming no domain", smallEntryHead, map[int]byte{8: 'x'}},
 		{"a column type code 22 naming no domain", idColumn, map[int]byte{7: 'x'}},
 	}
@@ -2415,16 +2453,17 @@ func patchedBpcharImage(t *testing.T, pattern, replacement []byte) []byte {
 	return image
 }
 
-// A corrupt bpchar entry is XX001 (format.md v60): a column or composite field whose type code 23
-// becomes the unassigned 25 fails the load, and a stored bpchar value that is not UTF-8 fails the
-// read, as a text value does.
+// A corrupt bpchar entry is XX001 (format.md v60, v74): a column or composite field whose type
+// reference becomes the retired code 23 (bpchar's code before v74) or 25 (the retired host descriptor)
+// fails the load, and a stored bpchar value that is not UTF-8 fails the read, as a text value does.
 func TestBpcharEntryCorruptionIsRejected(t *testing.T) {
 	cases := []struct {
 		pattern, replacement []byte
 		what                 string
 	}{
-		{[]byte("\x00\x01b\x17"), []byte("\x00\x01b\x19"), "a column type code 25"},
-		{[]byte("\x00\x01f\x17"), []byte("\x00\x01f\x19"), "a field type code 25"},
+		{[]byte("\x00\x01b\x1a"), []byte("\x00\x01b\x19"), "a column type code 25"},
+		{[]byte("\x00\x01b\x1a"), []byte("\x00\x01b\x17"), "a column type code 23"},
+		{[]byte("\x00\x01f\x1a"), []byte("\x00\x01f\x19"), "a field type code 25"},
 	}
 	for _, c := range cases {
 		_, err := loadEngine(patchedBpcharImage(t, c.pattern, c.replacement), goldenEnv())
@@ -2450,16 +2489,19 @@ func TestBpcharEntryCorruptionIsRejected(t *testing.T) {
 	}
 }
 
-// A corrupt time entry is XX001 (format.md v66): column a's type code 24 becomes the unassigned 25
-// and fails the load; the unpatched fixture (the same pattern written back unchanged) loads.
+// A corrupt time entry is XX001 (format.md v66, v74): column a's reference code 26 becomes the
+// retired 24 (time's code before v74), or its typmod 3 becomes 7, and fails the load; the unpatched
+// fixture (the same pattern written back unchanged) loads.
 func TestTimeEntryCorruptionIsRejected(t *testing.T) {
-	// column `a`: name, type code 24, then the u8 precision 3.
+	// column `a time(3)`: name, code 26, flags 0, directory index 0, typmod 3.
+	a := []byte("\x00\x01a\x1a\x00\x00\x01\x00\x00\x00\x03")
 	cases := []struct {
 		pattern, replacement []byte
 		what                 string
 	}{
-		{[]byte("\x00\x01a\x18"), []byte("\x00\x01a\x19"), "a column type code 25"},
-		{[]byte("\x00\x01a\x18"), []byte("\x00\x01a\x18"), "the unpatched fixture"},
+		{a, []byte("\x00\x01a\x18\x00\x00\x01\x00\x00\x00\x03"), "a column type code 24"},
+		{a, []byte("\x00\x01a\x1a\x00\x00\x01\x00\x00\x00\x07"), "a time precision above 6"},
+		{a, a, "the unpatched fixture"},
 	}
 	for _, c := range cases {
 		image := fixture(t, "time_table.jed")
@@ -2488,16 +2530,24 @@ func TestTimeEntryCorruptionIsRejected(t *testing.T) {
 // kind patched from GiST (2) to GIN (1) fails the load. The unpatched fixture loads and serves the
 // partial read.
 func TestGistFollowonEntryCorruptionIsRejected(t *testing.T) {
-	// name t_span_live, one key (column 2), flags bit1 has_predicate, kind 2 (GiST).
+	// name t_span_live, one key (column 2), flags bit1 has_predicate, kind 2 (GiST). From v74 the
+	// golden's table entry is long enough to be stored compressed, so the patch goes into the same
+	// catalog written at a page size that keeps it inline.
+	const ps = 4096
 	pattern := []byte("t_span_live\x00\x01\x00\x02\x02\x02")
-	image := fixture(t, "gist_followon_table.jed")
+	image, err := gistFollowonTableDB(t).toImage(ps, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	at := bytes.Index(image, pattern)
 	if at < 0 {
 		t.Fatal("locate the index entry")
 	}
 	image[at+len(pattern)-1] = 0x01
-	refreshGoldenPageCRC(image, at)
-	_, err := loadEngine(image, goldenEnv())
+	pageStart := at / ps * ps
+	covered := append(append([]byte(nil), image[pageStart:pageStart+12]...), image[pageStart+16:pageStart+ps]...)
+	binary.BigEndian.PutUint32(image[pageStart+12:pageStart+16], crc32IEEE(covered))
+	_, err = loadEngine(image, goldenEnv())
 	var ee *EngineError
 	if err == nil || !asEngineError(err, &ee) || ee.Code() != "XX001" {
 		t.Fatalf("a partial GIN index: want XX001, got %v", err)
@@ -2532,27 +2582,32 @@ func patchedArrayTypmodImage(t *testing.T, pattern, replacement []byte) []byte {
 	return image
 }
 
-// An array element descriptor whose typmod is out of range is XX001 at load (format.md v59): a
-// decimal precision above 1000 or an i16 scale outside ±1000 (v61), a timestamp precision above 6, an
-// unknown interval qualifier, a precision on a qualifier without SECOND — on a column, and on a
-// composite's array field.
+// An array element reference whose typmod is not one its preloaded type packs is XX001 at load
+// (format.md v59, v74 *Type reference*): a decimal precision above 1000 or an i16 scale outside ±1000
+// (v61), a timestamp precision above 6, an unknown interval qualifier, a precision on a qualifier
+// without SECOND, a typmod below −1 — on a column, and on a composite's array field — and the retired
+// scalar element codes.
 func TestArrayElementTypmodCorruptionIsRejected(t *testing.T) {
-	// Column `n decimal(5,2)[]`: name, code 15, flags, element code 6, precision, scale.
-	n := []byte("\x00\x01n\x0f\x00\x06\x00\x05\x00\x02")
+	// Column `n decimal(5,2)[]`: name, code 15, flags, element reference code 26, index 0, typmod 5<<16|2.
+	n := []byte("\x00\x01n\x0f\x00\x1a\x00\x00\x00\x05\x00\x02")
+	// Column `ts timestamp(2)[]`: element reference index 4, typmod 2.
+	ts := []byte("\x00\x02ts\x0f\x00\x1a\x00\x04\x00\x00\x00\x02")
+	// Column `iv interval day to second(1)[]`: element reference index 2, typmod 10<<16|1.
+	iv := []byte("\x00\x02iv\x0f\x00\x1a\x00\x02\x00\x0a\x00\x01")
 	cases := []struct {
 		pattern, replacement []byte
 		what                 string
 	}{
-		{n, []byte("\x00\x01n\x0f\x00\x06\x03\xe9\x00\x02"), "a decimal element precision above 1000"},
-		{n, []byte("\x00\x01n\x0f\x00\x06\x00\x05\x03\xe9"), "a decimal element scale above 1000"},
-		{n, []byte("\x00\x01n\x0f\x00\x06\x00\x05\xfc\x17"), "a decimal element scale below -1000"},
-		// Column `ts timestamp(2)[]`: element code 9, precision.
-		{[]byte("\x00\x02ts\x0f\x00\x09\x02"), []byte("\x00\x02ts\x0f\x00\x09\x07"), "a timestamp element precision above 6"},
-		// Column `iv interval day to second(1)[]`: element code 11, qualifier 10, precision.
-		{[]byte("\x00\x02iv\x0f\x00\x0b\x0a\x01"), []byte("\x00\x02iv\x0f\x00\x0b\x0e\x01"), "an unknown interval element qualifier"},
-		{[]byte("\x00\x02iv\x0f\x00\x0b\x0a\x01"), []byte("\x00\x02iv\x0f\x00\x0b\x01\x01"), "an interval element precision without SECOND"},
-		// Composite field `xs decimal(4,1)[]`: code 15, element code 6, precision, scale, flags.
-		{[]byte("\x00\x02xs\x0f\x06\x00\x04\x00\x01\x00"), []byte("\x00\x02xs\x0f\x06\x00\x04\xfc\x17\x00"), "a composite array field's element scale below -1000"},
+		{n, []byte("\x00\x01n\x0f\x00\x1a\x00\x00\x03\xe9\x00\x02"), "a decimal element precision above 1000"},
+		{n, []byte("\x00\x01n\x0f\x00\x1a\x00\x00\x00\x05\x03\xe9"), "a decimal element scale above 1000"},
+		{n, []byte("\x00\x01n\x0f\x00\x1a\x00\x00\x00\x05\xfc\x17"), "a decimal element scale below -1000"},
+		{n, []byte("\x00\x01n\x0f\x00\x1a\x00\x00\xff\xff\xff\xfe"), "a typmod below -1"},
+		{n, []byte("\x00\x01n\x0f\x00\x06\x00\x00\x00\x05\x00\x02"), "a retired element type code 6"},
+		{ts, []byte("\x00\x02ts\x0f\x00\x1a\x00\x04\x00\x00\x00\x07"), "a timestamp element precision above 6"},
+		{iv, []byte("\x00\x02iv\x0f\x00\x1a\x00\x02\x00\x0e\x00\x01"), "an unknown interval element qualifier"},
+		{iv, []byte("\x00\x02iv\x0f\x00\x1a\x00\x02\x00\x01\x00\x01"), "an interval element precision without SECOND"},
+		// Composite field `xs decimal(4,1)[]`: code 15, element reference index 0, typmod 4<<16|1, flags.
+		{[]byte("\x00\x02xs\x0f\x1a\x00\x00\x00\x04\x00\x01\x00"), []byte("\x00\x02xs\x0f\x1a\x00\x00\x00\x04\xfc\x17\x00"), "a composite array field's element scale below -1000"},
 	}
 	for _, c := range cases {
 		_, err := loadEngine(patchedArrayTypmodImage(t, c.pattern, c.replacement), goldenEnv())

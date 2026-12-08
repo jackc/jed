@@ -86,9 +86,9 @@ func decodeDomainColumn(buf []byte, pos *int, cname string) (catColumn, error) {
 }
 
 // domainEntryBody is a domain entry's body (format.md *Domain entry*, v58): the base type
-// descriptor, the flags, the NOT NULL name, default text and collation as flagged, then the checks
-// in name order.
-func domainEntryBody(d *domainType) []byte {
+// reference (v74: a scalar base is code 26 ‖ index ‖ typmod), the flags, the NOT NULL name, default
+// text and collation as flagged, then the checks in name order.
+func domainEntryBody(d *domainType, w *typeDirWriter) []byte {
 	var out []byte
 	putStr := func(s string) {
 		out = appendU16(out, uint16(len(s)))
@@ -104,28 +104,14 @@ func domainEntryBody(d *domainType) []byte {
 		out = pushNamedType(out, 14, d.Type.Comp.Name)
 	case d.Type.Enum != nil:
 		out = pushNamedType(out, 21, d.Type.Enum.Name)
-	case d.Type.hostPath():
-		out = pushHostType(out, d.Type.Host)
 	case d.Type.Array != nil:
 		out = append(out, 15)
-		out = pushArrayElementType(out, *d.Type.Array, typmod{Decimal: d.Decimal, VarcharLen: d.VarcharLen, Temporal: d.Temporal})
+		out = pushArrayElementType(out, w, *d.Type.Array, typmod{Decimal: d.Decimal, VarcharLen: d.VarcharLen, Temporal: d.Temporal})
 	case d.Type.Range != nil:
 		out = append(out, 17)
-		out = pushRangeElementType(out, *d.Type.Range)
+		out = pushRangeElementType(out, w, *d.Type.Range)
 	default:
-		s := d.Type.Scalar
-		out = append(out, typeCodeForScalar(s))
-		if s.IsDecimal() {
-			out = appendDecimalTypmod(out, d.Decimal)
-		}
-		if s.IsTextLike() {
-			var n uint32
-			if d.VarcharLen != nil {
-				n = *d.VarcharLen
-			}
-			out = appendU32(out, n)
-		}
-		out = appendTemporalTypmod(out, s, d.Temporal)
+		out = w.typeRef(out, d.Type, typmod{Decimal: d.Decimal, VarcharLen: d.VarcharLen, Temporal: d.Temporal})
 	}
 	var flags byte
 	if d.NotNull {
@@ -162,7 +148,7 @@ func domainEntryBody(d *domainType) []byte {
 
 // decodeDomainEntry decodes a domain entry (the loader's kind-7 stream entry: the name, then the
 // body). The erased base of a domain over a domain is a placeholder until resolveLoadedDomains.
-func decodeDomainEntry(buf []byte, pos *int) (*domainType, error) {
+func decodeDomainEntry(buf []byte, pos *int, ld *typeDirLoad) (*domainType, error) {
 	name, err := readString(buf, pos)
 	if err != nil {
 		return nil, err
@@ -173,32 +159,21 @@ func decodeDomainEntry(buf []byte, pos *int) (*domainType, error) {
 	}
 	d := &domainType{Name: name}
 	switch code {
-	case 22:
+	case 22, 14, 21:
 		n, err := readString(buf, pos)
 		if err != nil {
 			return nil, err
 		}
-		d.Type, d.BaseDomain = scalarT(scalarInt32), &domainUse{Name: n}
-	case 14:
-		n, err := readString(buf, pos)
-		if err != nil {
-			return nil, err
+		switch code {
+		case 22:
+			d.Type, d.BaseDomain = scalarT(scalarInt32), &domainUse{Name: n}
+		case 14:
+			d.Type = compositeT(n)
+		default:
+			d.Type = enumT(n)
 		}
-		d.Type = compositeT(n)
-	case 21:
-		n, err := readString(buf, pos)
-		if err != nil {
-			return nil, err
-		}
-		d.Type = enumT(n)
-	case typeCodeHost:
-		t, err := readHostType(buf, pos)
-		if err != nil {
-			return nil, err
-		}
-		d.Type = t
 	case 15:
-		elem, dn, tm, err := readArrayElementDecl(buf, pos)
+		elem, dn, tm, err := readArrayElementDecl(buf, pos, ld)
 		if err != nil {
 			return nil, err
 		}
@@ -209,39 +184,20 @@ func decodeDomainEntry(buf []byte, pos *int) (*domainType, error) {
 			d.Decimal, d.VarcharLen, d.Temporal = tm.Decimal, tm.VarcharLen, tm.Temporal
 		}
 	case 17:
-		elem, err := readRangeElementType(buf, pos)
+		elem, err := readRangeElementType(buf, pos, ld)
 		if err != nil {
 			return nil, err
 		}
 		d.Type = rangeT(elem)
-	default:
-		s, ok := scalarForTypeCode(code)
-		if !ok {
-			return nil, domainCorrupt("unknown domain base type code")
-		}
-		d.Type = scalarT(s)
-		if s.IsDecimal() {
-			dt, valid, err := readDecimalTypmod(buf, pos)
-			if err != nil {
-				return nil, err
-			}
-			if !valid {
-				return nil, domainCorrupt("invalid decimal typmod")
-			}
-			d.Decimal = dt
-		}
-		if s.IsTextLike() {
-			n, err := readU32(buf, pos)
-			if err != nil {
-				return nil, err
-			}
-			if n != 0 {
-				d.VarcharLen = &n
-			}
-		}
-		if d.Temporal, err = readTemporalTypmod(buf, pos, s); err != nil {
+	case typeRefScalar:
+		t, tm, err := ld.readType(buf, pos)
+		if err != nil {
 			return nil, err
 		}
+		d.Type = t
+		d.Decimal, d.VarcharLen, d.Temporal = tm.Decimal, tm.VarcharLen, tm.Temporal
+	default:
+		return nil, domainCorrupt("unknown domain base type code")
 	}
 	flags, err := readU8(buf, pos)
 	if err != nil {

@@ -10,14 +10,16 @@
 # i32[] columns hold empty arrays (the empty item), NULL arrays and element arrays (gin.md §2, §4).
 # GiST-indexed i32range columns are indexed whole or partially (WHERE id % 3 <> 0, gist.md §5.1), alone
 # or after an integer key column (a multi-column GiST index, gist.md §5.2). The inet extension's host
-# types store type code 25 columns, inet[] arrays and inet_ops GiST bounds (host-types.md §7.1, §8);
+# types store inet / cidr columns, inet[] arrays and inet_ops GiST bounds (host-types.md §7.1, §8);
 # the layouts extension's store a custom-key icase (B-tree and unique keys) and bounded(n) / step64(n)
-# typmods in the host type descriptor (host-types.md §2.3, §2.5, §8), and tag(n) / scaled(p) columns
+# typmods in their type references (host-types.md §2.3, §2.5, §8), and tag(n) / scaled(p) columns
 # whose class follows their typmod (format v73) store bytes(3), int16 and bytes(2) element keys and
 # values beside the registered int64. Boolean and flag columns, and
-# now and then a table of nothing else, store one bit per value (format v72, kind 7).
+# now and then a table of nothing else, store one bit per value (format v72, kind 7). Columns are
+# added and dropped, so types enter and leave the file's type directory (format v74) and the types
+# after them are renumbered, every reference rewritten, under faults and reopens.
 
-description = "CREATE/DROP/ALTER of tables, indexes, columns, and sequences; REINDEX; enum ADD VALUE; ALTER DOMAIN; materialized views"
+description = "CREATE/DROP/ALTER of tables, indexes, columns (added and dropped), and sequences; REINDEX; enum ADD VALUE; ALTER DOMAIN; materialized views"
 
 max_tables = 5
 enum = 1
@@ -42,6 +44,7 @@ drop_table = 4
 create_index = 6
 drop_index = 4
 add_column = 4
+drop_column = 3
 sequence = 3
 analyze = 2
 reindex = 3

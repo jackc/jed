@@ -120,7 +120,7 @@ longer accepted (an unknown type, 42704), replaced wholesale by the `i`/`f` pref
 [layout-classes.md §13.7](layout-classes.md) 7b): the engine holds `i16`, `i32` and `i64` as types
 of layout classes `int16`, `int32` and `int64`, with the text input of §5 and the decimal digits
 as their input and output, through the same path as a host type of that class. Their names
-(aliases included), stable type codes `1`, `2` and `3`, arithmetic and overflow trap (§3),
+(aliases included), type directory entries (codes `1`, `2` and `3` through `format_version` 73), arithmetic and overflow trap (§3),
 comparison and promotion (§4), casts (§5) and literal typing (§6) are their own and do not change;
 their values keep their inline forms.
 
@@ -128,14 +128,14 @@ their values keep their inline forms.
 `date` of layout class `int32`, and `time`, `timestamp` and `timestamptz` of class `int64`, with
 the literal parsing and canonical rendering of [date.md](date.md), [time.md](time.md) and
 [timestamp.md](timestamp.md) as their input and output. Each is its own type, never its class's
-integer: `date` is not `i32`, and `timestamp` is not `i64`. Their names (aliases included), stable
-type codes (`16`, `24`, `9`, `10`), precision typmods (§16), calendar arithmetic, clock-relative
+integer: `date` is not `i32`, and `timestamp` is not `i64`. Their names (aliases included), type
+directory entries (codes `16`, `24`, `9`, `10` through v73), precision typmods (§16), calendar arithmetic, clock-relative
 literals, time-zone rules ([timezones.md](timezones.md)), casts and range types are their own and
 do not change; their values keep their inline forms.
 
 **`boolean` is a preloaded type** too ([layout-classes.md §13.7](layout-classes.md) 7d): of layout
 class `bool`, with the literal forms of §9 (`boolin`) and `t`/`f` (`boolout`) as its input and
-output. Its names (`bool` included), stable type code `5`, three-valued logic and connectives
+output. Its names (`bool` included), type directory entry (code `5` through v73), three-valued logic and connectives
 (§9), casts and catalog rows are its own and do not change, and it stays the type every place that
 needs a boolean holds; its values keep their inline form. A host type of class `bool`
 ([host-types.md §2.1](host-types.md)) has its bytes but is not `boolean`.
@@ -144,7 +144,8 @@ needs a boolean holds; its values keep their inline form. A host type of class `
 layout class `float32` and `f64` of class `float64`, with the literal spellings of
 [float.md](float.md) §4 (`float4in`/`float8in`) and the shortest round trip of §9
 (`float4out`/`float8out`) as their input and output. `f32` is never `f64`. Their names (`real`,
-`float4`, `double precision`, `float` and `float8` included), stable type codes (`13`, `12`),
+`float4`, `double precision`, `float` and `float8` included), type directory entries (codes `13`,
+`12` through v73),
 arithmetic, casts and promotion ([float.md](float.md)) and catalog rows are their own and do not
 change; their values keep their inline forms. No host type claims a float class yet.
 
@@ -153,16 +154,16 @@ both of layout class `varbytes`, with `textin`/`bpcharin` (valid UTF-8 without N
 §11) and `textout`/`bpcharout` (the text itself) as their input and output. `varchar(n)` is `text`
 with a length typmod (§15), not a type of its own, and `text` is never `bpchar` or `bytea`, though
 all three share the class. Their names (`varchar`, `character varying`, `string`, and the
-`char(n)`/`character(n)` spellings of [bpchar.md](bpchar.md) §1 included), stable type codes
-(`4`, `23`), length typmods, collation (§11, [collation.md](collation.md)), `bpchar`'s padding and
+`char(n)`/`character(n)` spellings of [bpchar.md](bpchar.md) §1 included), type directory entries
+(codes `4`, `23` through v73), length typmods, collation (§11, [collation.md](collation.md)), `bpchar`'s padding and
 trailing-space-insensitive key (bpchar.md §3–§4), string functions, operators, pattern matching,
 casts and catalog rows are their own and do not change; `text` stays the type every untyped string
 literal, I/O cast and text rendering holds; their values keep their inline forms. A host type of
 class `varbytes` is none of them and is not collatable.
 
 **`decimal` and `interval` are preloaded types** too ([layout-classes.md §13.7](layout-classes.md)
-7h): `decimal` of layout class `decimal` (aliases `numeric`, `dec`; code `6`) and `interval` of class
-`interval` (code `11`), with `numeric_in`/`numeric_out` ([decimal.md](decimal.md) §6) and
+7h): `decimal` of layout class `decimal` (aliases `numeric`, `dec`; code `6` through v73) and `interval` of class
+`interval` (code `11` through v73), with `numeric_in`/`numeric_out` ([decimal.md](decimal.md) §6) and
 `interval_in`/`interval_out` ([interval.md](interval.md) §3–§4) as their input and output.
 `decimal`'s entry carries its rule from typmod to stored width: a `numeric(p,s)` table column's
 2-, 4-, 8- or 16-byte slot ([decimal.md](decimal.md) §6a), the class `decimal` at every width.
@@ -514,9 +515,9 @@ is TRUE; FALSE and NULL/unknown both exclude). The domain is `{false, true}` plu
 t(flag boolean)`, INSERT/store/retrieve of `false`/`true`/`NULL`, `boolean × boolean`
 comparison (`= < > <= >=`, `IS [NOT] DISTINCT FROM` — §4), and `ORDER BY` (false `<` true,
 NULLs last — the PostgreSQL model) all work. A stored boolean uses the value codec's 1-byte
-`bool-byte` body (`0x00` false, `0x01` true) behind the shared presence tag (on-disk type code
-`5` — [../fileformat/format.md](../fileformat/format.md)); the same order-preserving `bool-byte`
-is the key encoding rule (scalars.toml), false sorting below true.
+`bool-byte` body (`0x00` false, `0x01` true) behind the shared presence tag (on disk the `boolean`
+type directory entry; type code `5` through v73 — [../fileformat/format.md](../fileformat/format.md));
+the same order-preserving `bool-byte` is the key encoding rule (scalars.toml), false sorting below true.
 
 **boolean PRIMARY KEY / index — supported.** boolean is the **second non-integer key type**
 (after uuid): a `boolean PRIMARY KEY`, a boolean member of a composite key, and a secondary
@@ -567,8 +568,8 @@ NULL = false`, `true OR NULL = true` — so `AND`/`OR` are `kleene`, not plain p
   the key-encoding spec (§4, [encoding.md §4](encoding.md)). No longer open.
 - **Operator result types** — ✅ authored in [../functions/](../functions/): comparisons and
   connectives yield `boolean`, arithmetic yields the promoted operand type (functions.md §7).
-- **Storable boolean** — ✅ landed (§9): boolean is a column type with on-disk type code `5`,
-  the `bool-byte` value codec, a golden round-trip fixture (`bool_table.jed`), and
+- **Storable boolean** — ✅ landed (§9): boolean is a column type with on-disk type code `5`
+  (through v73; v74 names it by a type directory entry), the `bool-byte` value codec, a golden round-trip fixture (`bool_table.jed`), and
   `boolean × boolean` comparison + `ORDER BY`. **boolean in a key / PRIMARY KEY** — ✅ has since
   landed (§9): the `bool-byte` key encoding is exercised (the second non-integer key after uuid),
   with boolean key byte-fixtures (`encoding/integers.toml`) and the `bool_pk_table.jed` golden.
@@ -730,7 +731,8 @@ it settles.
 - **Casts (stricter than PG).** `int → decimal` is implicit (lossless); `decimal → int` is
   **explicit CAST only** (rounds half-away, traps `22003`) — jed forbids the silent decimal→int
   narrowing PG allows, consistent with the strict matrix (§5, [../types/casts.toml](../types/casts.toml)).
-- **Storage.** On-disk value codec, type code 6 ([../fileformat/format.md](../fileformat/format.md));
+- **Storage.** On-disk value codec, type code 6 through v73, the `decimal` type directory entry from
+  v74 ([../fileformat/format.md](../fileformat/format.md));
   rendered under the new **`D`** conformance tag. A decimal **key** (`PRIMARY KEY`/index) is
   rejected `0A000` this slice — the order-preserving rule is authored in
   [encoding.md](encoding.md) §2.5 but unexercised, the text-PK precedent.
@@ -748,7 +750,7 @@ the strict type system should model explicitly rather than smuggle through `text
 [layout-classes.md §13.7](layout-classes.md)): the engine holds it as a type of layout class
 `varbytes` with `byteain`/`byteaout` (the input and rendering below) as its input and output,
 through the same path as a host type of that class. Everything below is what that class and those
-functions give; what is `bytea`'s own is its name, its stable type code `7`, its binary-string
+functions give; what is `bytea`'s own is its name, its type directory entry (code `7` through v73), its binary-string
 functions and its casts.
 
 **Comparison and ordering: unsigned byte order (`memcmp`).** Two bytea values compare by their
@@ -808,8 +810,8 @@ type assertion — conformance.md §1; a bytea renders as a printable ASCII hex 
 must emit the identical lowercase spelling, or the corpus diverges (a CLAUDE.md §8 decision, like
 the boolean `true`/`false` spelling).
 
-**On-disk.** Stable type code `7` (format.md). The stored value uses the same compact value
-codec as text — a presence tag, then a `u16` big-endian byte-length followed by that many **raw**
+**On-disk.** The `bytea` type directory entry (format.md; type code `7` through v73). The stored
+value uses the same compact value codec as text — a presence tag, then a `u16` big-endian byte-length followed by that many **raw**
 bytes (no UTF-8 validation, the one difference from text's branch) — because a stored value never
 needs to sort. The empty value is the tag plus a zero length. A value longer than `0xFFFF` bytes,
 like an oversized text value, trips the whole-image oversized-item `0A000` narrowing.
@@ -844,7 +846,7 @@ and a UUID is an extremely common key/identifier the strict type system should m
 [layout-classes.md §13.2](layout-classes.md)): the engine holds it as a type of layout class
 `bytes(16)` with `uuid_in`/`uuid_out` as its input and output, through the same path as a host type
 of that class. Everything below is what that class and those functions give; what is `uuid`'s own
-is its name, its stable type code `8`, its catalog functions and its `bytea` casts.
+is its name, its type directory entry (code `8` through v73), its catalog functions and its `bytea` casts.
 
 **Comparison and ordering: unsigned byte order (`memcmp`) over the 16 bytes** — exactly
 PostgreSQL's `uuid` comparison. Because every value is the same width there is no prefix/length
@@ -893,8 +895,8 @@ and the sorted store iterates uuid PKs correctly with no comparator. This made u
 the executor key path generalizes beyond integers (the narrowing lift those other types followed).
 A uuid PK is NOT NULL (every PK is), so its key carries no nullable presence tag.
 
-**On-disk.** Stable type code `8` (format.md). The stored value uses a **fixed 16-byte** body
-behind the presence tag — **no `u16` length prefix** (the width is implied by the type), the first
+**On-disk.** The `uuid` type directory entry (format.md; type code `8` through v73). The stored
+value uses a **fixed 16-byte** body behind the presence tag — **no `u16` length prefix** (the width is implied by the type), the first
 fixed-width non-integer value. For uuid the stored value body and the key body coincide (both the
 raw 16 bytes), so reusing one codec is exact. A uuid is always 16 bytes, far below the page limit,
 so the oversized-item narrowing never applies.
@@ -940,7 +942,7 @@ every other bytea cast is a forbidden pair (`42804`).
 alias `string(n)`) is a `text` column/field/cast-target that carries a
 **maximum length** — the **second parameterized type** after `decimal(p,s)` (§12), reusing the same
 `type_name "(" integer ")"` grammar (grammar.md §6/§14). The type is still `text` (canonical name
-`text`, type code 4, the `C` collation, the same value codec, comparison, and key encoding — §11);
+`text`, the `text` type directory entry, the `C` collation, the same value codec, comparison, and key encoding — §11);
 the length is a per-column **type modifier**, not a distinct type. A bare `varchar` / `string` / `text`
 with no `(n)` is **unbounded**, exactly as before.
 
@@ -968,11 +970,12 @@ precision (§16).
   PostgreSQL's explicit-cast rule (truncate, don't error). The truncation applies to both a string
   literal (folded at resolve) and a runtime `text` expression (per row in the evaluator).
 
-**On-disk.** A `text` column entry appends, in the typmod slot (where a `decimal` appends
-precision/scale, §12), a single **`u32` `max_len`** big-endian; `0` = unbounded. A composite type's
-`text` field carries the same `u32`. This is the change behind `format_version` **22**
-([../fileformat/format.md](../fileformat/format.md)); the stored *value* codec is unchanged (the
-value is already truncated/checked before it reaches the codec).
+**On-disk.** A `text` column's type reference carries `n` as its `i32` typmod, `−1` = unbounded
+([../fileformat/format.md](../fileformat/format.md) *Type reference*, `format_version` 74); a
+composite type's `text` field, an array element and a domain base carry it the same way. The change
+behind `format_version` **22** appended a `u32 max_len` in the typmod slot (`0` = unbounded), which
+v74 replaced; the stored *value* codec is unchanged (the value is already truncated/checked
+before it reaches the codec).
 
 **Deferred sub-features** (relaxable, each its own follow-on):
 
@@ -994,7 +997,8 @@ the plain type's. The semantics are PostgreSQL's and are specified with the type
 [interval.md](interval.md) §6.1 (qualifier-steered input, cutting below the least field, precision
 rounding). `0 ≤ p ≤ 6`, a larger `p` reduced to 6 (PostgreSQL warns; jed has no warning channel). The
 thirteen qualifiers are shared data ([datetime_units.toml](../types/datetime_units.toml)
-`interval_qualifier`, generated into each core). On disk (`format_version` 43) the column/field entry
-carries the modifier in its typmod slot ([format.md](../fileformat/format.md)); the typmod is
+`interval_qualifier`, generated into each core). On disk the column/field type reference
+carries the modifier in its `i32` typmod ([format.md](../fileformat/format.md) *Type reference*: `p`,
+or `fields << 16 | precision`; a typmod slot from `format_version` 43 through 73); the typmod is
 tracked through query outputs like the others ([create-table-as.md](create-table-as.md) §2). A typmod
 on an array type stays `0A000` (§15's narrowing).

@@ -1,7 +1,6 @@
 package jed
 
 import (
-	"bytes"
 	"fmt"
 	"slices"
 	"sort"
@@ -64,16 +63,6 @@ func walkIndexExprHostFuncs(node *rExpr, visit func(*rExpr) error) error {
 	return nil
 }
 
-// hostDepArgCodes maps a dependency's argument types to their stable on-disk type codes — the
-// tie-break key for the (name, arg-type codes) sort that fixes the on-disk dependency order (§8).
-func hostDepArgCodes(d hostFuncDep) []byte {
-	var out []byte
-	for _, a := range d.ArgTypes {
-		out = appendSigType(out, a)
-	}
-	return out
-}
-
 // collectIndexHostDeps walks a resolved index key/predicate expression and collects the HOST-FUNCTION
 // dependencies it references (spec/design/extensibility.md §8.1, delivery step 4), enforcing the two
 // admission rules a host function must meet to back a PERSISTED index:
@@ -102,14 +91,21 @@ func collectCheckHostDeps(node *rExpr, reg *hostRegistry) ([]hostFuncDep, error)
 	return deps, nil
 }
 
-// sortHostDeps fixes a stable on-disk / cross-core order (CLAUDE.md §8): by (name, on-disk arg-type
-// codes), so registration order never leaks into the file bytes.
+// sortHostDeps fixes a stable on-disk / cross-core order (CLAUDE.md §8): by name, then by the
+// argument types' names compared one by one (a list before every list it is a prefix of), so neither
+// registration order nor a file's type directory numbering leaks into the order (format.md *Version
+// scope*, v31 and v74).
 func sortHostDeps(deps []hostFuncDep) {
 	slices.SortFunc(deps, func(a, b hostFuncDep) int {
 		if c := strings.Compare(a.Name, b.Name); c != 0 {
 			return c
 		}
-		return bytes.Compare(hostDepArgCodes(a), hostDepArgCodes(b))
+		for i := 0; i < len(a.ArgTypes) && i < len(b.ArgTypes); i++ {
+			if c := strings.Compare(a.ArgTypes[i].CanonicalName(), b.ArgTypes[i].CanonicalName()); c != 0 {
+				return c
+			}
+		}
+		return len(a.ArgTypes) - len(b.ArgTypes)
 	})
 }
 
@@ -1759,7 +1755,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		// secondary btree indexes are fully supported.
 		for _, c := range table.Columns {
 			// An enum type lives in the main catalog too (enum.md §1), as does a domain (domain.md §1).
-			if c.Type.IsComposite() || c.Type.EnumRefOf() != nil || c.Domain != nil || dataTypeHasHost(c.Type) {
+			if c.Type.IsComposite() || c.Type.EnumRefOf() != nil || c.Domain != nil {
 				return outcome{}, newError(FeatureNotSupported, "a composite-typed column on an attached-database table is not supported yet")
 			}
 			if c.Collation != "" {
@@ -4041,7 +4037,7 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 	if tempScope && collation != "" {
 		return catColumn{}, newError(FeatureNotSupported, "COLLATE on a temporary-table column is not yet supported")
 	}
-	if attachmentScope && (ty.IsComposite() || ty.EnumRefOf() != nil || erased != nil || collation != "" || dataTypeHasHost(ty)) {
+	if attachmentScope && (ty.IsComposite() || ty.EnumRefOf() != nil || erased != nil || collation != "") {
 		return catColumn{}, newError(FeatureNotSupported, "this column type or collation is not supported on an attached-database table")
 	}
 

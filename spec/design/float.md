@@ -536,9 +536,9 @@ byte-identical across cores ([formatting.md](formatting.md) §6.3).
 
 ## 10. On-disk, keys, and cost
 
-- **On-disk value codec** — stable **type code 12** (`f64`, 8 bytes) and **13** (`f32`,
-  4 bytes) (format.md). The body is the IEEE bytes, **big-endian** (`f64`: Go
-  `math.Float64bits`, TS `DataView.setFloat64(_, false)`, Rust `f64::to_bits().to_be_bytes()`;
+- **On-disk value codec** — the `f64` (8 bytes) and `f32` (4 bytes) type directory entries
+  (format.md; stable **type codes 12** and **13** through v73). The body is the IEEE bytes,
+  **big-endian** (`f64`: Go `math.Float64bits`, TS `DataView.setFloat64(_, false)`, Rust `f64::to_bits().to_be_bytes()`;
   `f32`: Go `math.Float32bits`, TS `setFloat32(_, false)`, Rust `f32::to_bits().to_be_bytes()`)
   behind the shared presence tag (NULL = tag only). Fixed-width, so no length prefix — like
   `uuid`/`timestamp`. The stored bits are preserved **verbatim for every value except `NaN`**: a

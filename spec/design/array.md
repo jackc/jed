@@ -120,22 +120,21 @@ Arrays need **no new catalog section** (the structural payoff — contrast compo
 chain): an array column encodes its element type **inline** in its catalog column entry, recursively.
 The on-disk shape (full byte layout in [../fileformat/format.md](../fileformat/format.md)):
 
-- **A new `type_code = 15` ("array").** Codes 1–13 are scalars, 14 is composite-by-name
-  ([composite.md §3](composite.md)); **15** is the next free. An array column stores `type_code =
-  15` followed by an **element type descriptor**, recursively:
-  - `element_type_code u8` — `1`–`13` for a scalar element, `14` for a composite element, `15` for
-    a nested-array element (**deferred `0A000` this slice** — never emitted in v1).
-  - then, only when the element code needs it: `name_len u16` + name when the element is a
-    composite (code `14`).
-  This reuses the existing per-type catalog framing exactly — the same slot a `composite` column's
-  name occupies, one level down.
-  - **`format_version` 59** — the element **typmod** (§13): after a scalar element code that takes
-    one, the descriptor carries exactly the bytes a column of that scalar type writes in its typmod
-    slot — `4` (text) a `u32 varchar_max_len`, `6` (decimal) `u16 precision ‖ u16 scale`, `9`/`10`
-    (timestamp/timestamptz) a `u8 ts_precision`, `11` (interval) `u8 interval_fields ‖ u8
-    interval_precision`, each with its "none" value (`0`, `0`/`0`, `0xFF`, `0`/`0xFF`) for an
-    unconstrained element. Every descriptor carries them — an array column's, an array-typed
-    composite field's, and a domain base's — so `text[]` and `numeric[]` descriptors grew at v59.
+- **A new `type_code = 15` ("array").** Codes 1–13 were then the scalars, 14 composite-by-name
+  ([composite.md §3](composite.md)); **15** was the next free. An array column stores `type_code =
+  15` followed by an **element type descriptor**, recursively — since `format_version` 74 the
+  element's **type reference** ([../fileformat/format.md](../fileformat/format.md) *Type reference*):
+  - `26 ‖ u16 type_index ‖ i32 typmod` for a scalar element (a preloaded or host type, named by its
+    *Type directory entry*), `14` + `name_len u16` + name for a composite element, `21`/`22` + name
+    for an enum or domain element, `15` for a nested-array element (**deferred `0A000` this slice** —
+    never emitted in v1).
+  This reuses the per-type catalog framing exactly — the same reference a column of the element type
+  carries, one level down.
+  - **`format_version` 59** — the element **typmod** (§13): every descriptor carries the element's
+    typmod — an array column's, an array-typed composite field's, and a domain base's. Through v73 it
+    was the scalar code's own typmod slot (text's `u32` length, decimal's `u16 precision ‖ u16
+    scale`, …), so `text[]` and `numeric[]` descriptors grew at v59; from v74 it is the reference's
+    `i32` typmod, packed as a column's is (`−1` for an unconstrained element).
 - **No persisted array-type entry, no array-type id.** Because the type is structural and the
   element descriptor is inline, an array file is self-describing with no extra catalog object —
   *more* portable than composite (which persists a field list) and far simpler than PG (no

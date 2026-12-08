@@ -114,6 +114,7 @@ minus the fields its key now carries.
 | 7 view | name | as today |
 | 8 enum type | name | the enum's labels and sort keys (format v57, [enum.md](enum.md) §4) |
 | 9 domain | name | the domain's base, constraints, default and collation (format v58, [domain.md](domain.md) §7) |
+| 10 type directory | type name | one scalar type's identity and class-rule pairs, which every type reference names by index (format v74, [format.md](../fileformat/format.md) *Type directory entry*) |
 
 **The database entry** (§7 decision 4) is always present, from the image `create` writes onward. Its
 key is the single byte `00` and its body is empty; a missing database entry, a second key in group

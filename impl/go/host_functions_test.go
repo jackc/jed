@@ -1730,8 +1730,8 @@ func TestIntegersArePreloadedTypes(t *testing.T) {
 		{i32HostType, scalarInt32, 2, layoutInt32, i32HostRef, "integer"},
 		{i64HostType, scalarInt64, 3, layoutInt64, i64HostRef, "bigint"},
 	} {
-		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.typeCode != p.code || p.e.class() != p.class ||
-			p.e.typeCode != typeCodeForScalar(p.st) || preloadedOfScalar(p.st) != p.e {
+		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
+			preloadedOfScalar(p.st) != p.e {
 			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
 		}
 		if c, pref := p.e.categoryPair(); c != 'N' || pref {
@@ -1865,8 +1865,8 @@ func TestTemporalTypesArePreloadedTypes(t *testing.T) {
 		{timestampHostType, scalarTimestamp, 9, layoutInt64, timestampHostRef, false, "timestamp without time zone", "2026-12-07 04:05:06", "2026-12-07 04:05:06"},
 		{timestamptzHostType, scalarTimestamptz, 10, layoutInt64, timestamptzHostRef, true, "timestamp with time zone", "2026-12-07 04:05:06-02", "2026-12-07 06:05:06+00"},
 	} {
-		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.typeCode != p.code || p.e.class() != p.class ||
-			p.e.typeCode != typeCodeForScalar(p.st) || preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil {
+		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
+			preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil {
 			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
 		}
 		if st, ok := scalarTypeFromName(p.lookup); !ok || st != p.st {
@@ -2038,7 +2038,7 @@ func TestBooleanIsAPreloadedType(t *testing.T) {
 	// built-in names, its values stay inline and are never host values, a host function over it
 	// receives the inline value, and a host type of the bool class is not boolean.
 	e := boolHostType
-	if !e.preloaded() || !e.inline || e.scalar != scalarBool || e.typeCode != 5 || e.typeCode != typeCodeForScalar(scalarBool) ||
+	if !e.preloaded() || !e.inline || e.scalar != scalarBool ||
 		e.class() != layoutBool || preloadedOfScalar(scalarBool) != e || bodyPreloadedOfScalar(scalarBool) != nil || e.internID() != boolHostID {
 		t.Fatalf("entry %+v", e)
 	}
@@ -2156,8 +2156,8 @@ func TestFloatsArePreloadedTypes(t *testing.T) {
 		{f32HostType, scalarFloat32, 13, layoutFloat32, f32HostRef, f32HostID, false, []string{"real", "float4"}, ValFloat32, 32},
 		{f64HostType, scalarFloat64, 12, layoutFloat64, f64HostRef, f64HostID, true, []string{"double precision", "float", "float8"}, ValFloat64, 64},
 	} {
-		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.typeCode != p.code || p.e.class() != p.class ||
-			p.e.typeCode != typeCodeForScalar(p.st) || preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
+		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
+			preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
 			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() {
 			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
 		}
@@ -2349,8 +2349,8 @@ func TestStringTypesArePreloadedTypes(t *testing.T) {
 		{textHostType, scalarText, 4, textHostRef, textHostID, true, []string{"varchar", "character varying", "string"}, ValText},
 		{bpcharHostType, scalarBpchar, 23, bpcharHostRef, bpcharHostID, false, nil, ValBpchar},
 	} {
-		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.typeCode != p.code || p.e.class() != layoutVarbytes ||
-			p.e.typeCode != typeCodeForScalar(p.st) || preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
+		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != layoutVarbytes ||
+			preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
 			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() || preloadedNamed(p.e.name) != nil {
 			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
 		}
@@ -2561,8 +2561,8 @@ func TestDecimalIntervalArePreloadedTypes(t *testing.T) {
 		{decimalHostType, scalarDecimal, 6, layoutDecimal, decimalHostRef, decimalHostID, 'N', false, []string{"numeric", "dec"}, ValDecimal},
 		{intervalHostType, scalarInterval, 11, layoutInterval, intervalHostRef, intervalHostID, 'T', true, nil, ValInterval},
 	} {
-		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.typeCode != p.code || p.e.class() != p.class ||
-			p.e.typeCode != typeCodeForScalar(p.st) || preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
+		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
+			preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
 			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() || preloadedNamed(p.e.name) != nil {
 			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
 		}
@@ -2819,8 +2819,8 @@ func TestJSONTypesArePreloadedTypes(t *testing.T) {
 		{jsonbHostType, scalarJsonb, 19, layoutJsonb, jsonbHostRef, jsonbHostID, true, ValJSONB},
 		{jsonpathHostType, scalarJsonPath, 20, layoutVarbytes, jsonpathHostRef, jsonpathHostID, false, ValJSONPath},
 	} {
-		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.typeCode != p.code || p.e.class() != p.class ||
-			p.e.typeCode != typeCodeForScalar(p.st) || preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
+		if !p.e.preloaded() || !p.e.inline || p.e.scalar != p.st || p.e.class() != p.class ||
+			preloadedOfScalar(p.st) != p.e || bodyPreloadedOfScalar(p.st) != nil ||
 			p.e.internID() != p.id || p.e.name != p.st.CanonicalName() || preloadedNamed(p.e.name) != nil || p.e.family != p.e.name {
 			t.Fatalf("%s: entry %+v", p.st.CanonicalName(), p.e)
 		}
@@ -3129,4 +3129,13 @@ func TestByteaIsAPreloadedType(t *testing.T) {
 			t.Fatalf("%q: bytea answers %q, i32 answers %q", ddl, cb, ci)
 		}
 	}
+}
+
+// dataTypeHasHost reports whether ty is a registered host type or an array of one (a preloaded type,
+// held in the host path or not, is not).
+func dataTypeHasHost(ty dataType) bool {
+	if ty.Array != nil {
+		return dataTypeHasHost(*ty.Array)
+	}
+	return ty.Host != nil && (ty.Host.entry == nil || !ty.Host.entry.preloaded())
 }

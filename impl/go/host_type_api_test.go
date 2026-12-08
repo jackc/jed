@@ -176,17 +176,14 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 	if got := stateOf(exec("SELECT blob_bad(v) FROM t")); got != "22000" {
 		t.Errorf("blob_bad: got %s", got)
 	}
-	// A table in an attached database cannot use a host type (0A000, as for every user type).
+	// A table in an attached database may use a host type (layout-classes.md §13.8 item 8): each file
+	// resolves its own type directory against the handle's one registry.
 	if err := db.Attach(ctx, "aux", jed.AttachMemory(), jed.AttachOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, sql := range []string{"CREATE TABLE aux.t (v blob)", "CREATE TABLE aux.u (v blob[])", "CREATE TABLE aux.w (id i32)", "ALTER TABLE aux.w ADD COLUMN v blob"} {
-		want := "0A000"
-		if sql == "CREATE TABLE aux.w (id i32)" {
-			want = ""
-		}
-		if got := stateOf(exec(sql)); got != want {
-			t.Errorf("%s: got %s, want %s", sql, got, want)
+		if got := stateOf(exec(sql)); got != "" {
+			t.Errorf("%s: got %s, want success", sql, got)
 		}
 	}
 	// A leaf bound over 1024 bytes is 54000 at the write.
@@ -195,6 +192,101 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 	}
 	if got := stateOf(exec("INSERT INTO t VALUES (99, $1)", strings.Repeat("x", 1024))); got != "" {
 		t.Errorf("1024-byte bound: got %s", got)
+	}
+}
+
+// TestHostTypeOnAttachedFile: a host-typed column on a file-backed attachment's table persists in that
+// file's own type directory (layout-classes.md §13.8 item 8, attached-databases.md §8): it reads back
+// through the attachment and standalone, and the type's availability is decided per file — the
+// attachment of the file to a handle without the type, or with another version, opens, and its
+// host-typed columns are XX002. A composite, enum or domain column there stays 0A000.
+func TestHostTypeOnAttachedFile(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	env := func(v uint32) *jed.Environment {
+		b := jed.NewEnvironmentBuilder()
+		if v != 0 {
+			if err := b.RegisterType(blobType(v)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return b.Build()
+	}
+	auxPath := filepath.Join(dir, "aux.jed")
+	aux, err := jed.Create(auxPath, jed.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aux.Close()
+	attached := func(v uint32) *jed.Database {
+		db, err := jed.CreateMemory(jed.MemoryOptions{Environment: env(v)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Attach(ctx, "aux", jed.AttachFile(auxPath, jed.AttachFileOptions{}), jed.AttachOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+
+	db := attached(1)
+	for _, sql := range []string{
+		"CREATE TABLE aux.t (id i32 PRIMARY KEY, v blob, vs blob[], n varchar(4))",
+		"INSERT INTO aux.t VALUES (1, 'one', '{a,b}', 'x'), (2, NULL, NULL, NULL)",
+		"CREATE INDEX t_v ON aux.t (v)",
+	} {
+		if _, err := db.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	for _, sql := range []string{"CREATE TYPE pr AS (a i32)", "CREATE TYPE mood AS ENUM ('a')", "CREATE DOMAIN dm AS blob"} {
+		if _, err := db.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	for _, sql := range []string{"CREATE TABLE aux.c (p pr)", "CREATE TABLE aux.e (m mood)", "CREATE TABLE aux.d (d dm)"} {
+		if _, err := db.Exec(ctx, sql); stateOf(err) != "0A000" {
+			t.Errorf("%s: %v, want 0A000", sql, err)
+		}
+	}
+	if got := queryJoined(t, db, "SELECT id, v, vs, n FROM aux.t ORDER BY id"); got != "1|one|{a,b}|x; 2|NULL|NULL|NULL" {
+		t.Errorf("attached rows: %s", got)
+	}
+	if err := db.Detach("aux"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	// Standalone, with the type registered: the rows and the column types read back.
+	alone, err := jed.Open(auxPath, jed.OpenOptions{Environment: env(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := queryJoined(t, alone, "SELECT name, type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"); got != "id|i32; v|blob; vs|blob[]; n|varchar(4)" {
+		t.Errorf("columns: %s", got)
+	}
+	if got := queryJoined(t, alone, "SELECT id FROM t WHERE v = 'one'"); got != "1" {
+		t.Errorf("index read: %s", got)
+	}
+	alone.Close()
+
+	// Attached to a handle without the type, or with another version: the attachment opens, its blob
+	// columns are XX002, and the others read.
+	for _, v := range []uint32{0, 2} {
+		db := attached(v)
+		for _, sql := range []string{"SELECT v FROM aux.t", "SELECT vs FROM aux.t"} {
+			_, err := db.Query(ctx, sql)
+			if stateOf(err) != "XX002" {
+				t.Errorf("version %d: %s: %v, want XX002", v, sql, err)
+			}
+		}
+		if got := queryJoined(t, db, "SELECT id, n FROM aux.t ORDER BY id"); got != "1|x; 2|NULL" {
+			t.Errorf("version %d: other columns: %s", v, got)
+		}
+		if err := db.Detach("aux"); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
 	}
 }
 
@@ -705,14 +797,15 @@ func TestHostTypeTypmod(t *testing.T) {
 	}
 	db.Close()
 
-	// A registration without the typmod: the uses recorded with one are unavailable (XX002); the
-	// column of the same type without one stays readable.
+	// A registration without the typmod: the file's directory entry for lim is unavailable, so every
+	// use of it is (XX002) — the column of the same type without a typmod too (layout-classes.md
+	// §13.8 item 7: availability is per directory entry).
 	db, err = jed.Open(path, jed.OpenOptions{Environment: env(limType(false))})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, sql := range []string{"SELECT v FROM t", "SELECT vs FROM t", "SELECT * FROM t"} {
+	for _, sql := range []string{"SELECT v FROM t", "SELECT vs FROM t", "SELECT * FROM t", "SELECT w FROM t"} {
 		_, err = db.Query(ctx, sql)
 		var ee *jed.EngineError
 		if !errors.As(err, &ee) || ee.State.Code() != "XX002" ||
@@ -721,8 +814,8 @@ func TestHostTypeTypmod(t *testing.T) {
 		}
 	}
 	// The table's other columns stay readable.
-	if got := queryJoined(t, db, "SELECT id, w FROM t"); got != "1|unbounded" {
-		t.Errorf("w: %s", got)
+	if got := queryJoined(t, db, "SELECT id FROM t"); got != "1" {
+		t.Errorf("id: %s", got)
 	}
 }
 

@@ -103,22 +103,26 @@ Ranges need **no new catalog section** (the structural payoff, like array): a ra
 encodes its element type **inline** in its catalog column entry. The on-disk shape (full byte
 layout in [../fileformat/format.md](../fileformat/format.md), landed R2):
 
-- **A new `type_code = 17` ("range").** Codes 1–13 are scalars, 14 composite, 15 array, 16
-  `date`; **17** is the next free. The full column entry is `type_code = 17 ‖ flags ‖
-  element_type_code` — the `type_code`, then the **column flags byte** (bit1 `not_null`; bits
-  0/2/3 reserved 0, since a range column carries no `DEFAULT` this slice — §8), then a single
+- **A new `type_code = 17` ("range").** Codes 1–13 were then the scalars, 14 composite, 15 array,
+  16 `date`; **17** was the next free. The full column entry is `type_code = 17 ‖ flags ‖ element
+  reference` — the `type_code`, then the **column flags byte** (bit1 `not_null`; bits 0/2/3
+  reserved 0, since a range column carries no `DEFAULT` this slice — §8), then the element's
+  **type reference** (`format_version` 74, [../fileformat/format.md](../fileformat/format.md) *Type
+  reference*): `26 ‖ u16 type_index ‖ i32 −1`, the directory entry one of the six element types
+  (`i32`, `i64`, `decimal`, `timestamp`, `timestamptz`, `date`). Through v73 it was a single
   `u8 element_type_code` (one of the six scalar codes: 2, 3, 6, 9, 10, 16). **No typmod is
-  stored even when the element is `decimal`**: `numrange`'s element is the *unconstrained*
-  `decimal` (there is no `numrange(p,s)`), and the type-code alone fully determines which of the
-  six ranges the column is — so the descriptor is self-describing with the element code only,
-  the same inline-descriptor framing an array column uses one level down. No persisted
-  range-type entry, no range-type id; a range file is self-describing.
+  stored even when the element is `decimal`** (a non-`−1` typmod is `XX001`): `numrange`'s element
+  is the *unconstrained* `decimal` (there is no `numrange(p,s)`), and the element type alone fully
+  determines which of the six ranges the column is — so the descriptor is self-describing with the
+  element reference only, the same inline-descriptor framing an array column uses one level down.
+  No persisted range-type entry, no range-type id; a range file is self-describing.
 - **`format_version` 16** is a clean break (the v16 reader rejects v15 and earlier, as
   v9/v10/v13 did). All existing `.jed` goldens regenerate at the bump (the version byte);
   range columns appear only in new goldens.
 - **A range-typed composite field** (`CREATE TYPE booking AS (room text, span int4range)`,
-  **`format_version` 41**) carries the same one-byte element descriptor in the composite-type
-  catalog entry: `field_type_code = 17 ‖ element_type_code`, before the field flags byte
+  **`format_version` 41**) carries the same element descriptor in the composite-type catalog
+  entry: `field_type_code = 17 ‖` the element reference (a one-byte element code through v73),
+  before the field flags byte
   ([composite.md §3](composite.md)). The value body inside a composite is the range body below
   (§4), recursed into exactly as a range column's is.
 

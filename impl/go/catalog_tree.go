@@ -50,6 +50,9 @@ const (
 	catGroupEnum byte = 8
 	// catGroupDomain is the group of the domain entries (format v58, spec/design/domain.md §7).
 	catGroupDomain byte = 9
+	// catGroupTypeDir is the group of the type directory entries (format v74, format.md *Type directory
+	// entry*; layout-classes.md §13.8).
+	catGroupTypeDir byte = 10
 )
 
 type catEntry struct {
@@ -74,6 +77,10 @@ type catSync struct {
 	stats            map[string]map[int]*columnStatistics
 	defaultCollation string
 	state            map[string]catTableState
+	// dir and dirEntries are the type directory the tree holds (format.md *Type directory entry*):
+	// the writer of its references and its entries in key order.
+	dir        *typeDirWriter
+	dirEntries []catEntry
 	// grew says the sync that built this added an entry or lengthened a body: the catalog tree's form
 	// of "the commit grows the catalog" in the storage limit's repair exemption (memory.md §8.3).
 	grew bool
@@ -201,12 +208,12 @@ func (s *snapshot) catStore(pcap pageCap) *tableStore {
 	return st
 }
 
-func (s *snapshot) catTableDef(name string, pcap pageCap, sym symChainRef) catEntry {
+func (s *snapshot) catTableDef(name string, pcap pageCap, sym symChainRef, w *typeDirWriter) catEntry {
 	t := s.tables[name]
 	if t.Name != name {
 		panic("catalog tree: a table is not keyed by its name")
 	}
-	body := tableEntryBytes(t, pcap, sym)
+	body := tableEntryBytes(t, pcap, sym, w)
 	return catEntry{key: catKey(catGroupTable, name), body: catStripName(body)}
 }
 
@@ -237,9 +244,18 @@ func (s *snapshot) catStats(table string, column int) []catEntry {
 
 // catAllEntries is every entry of the snapshot's catalog, in key order.
 func (s *snapshot) catAllEntries(keys []string, state map[string]string, symRefs []symChainRef, pcap pageCap) ([]catEntry, error) {
+	w, dirEntries, err := s.typeDirectory(pcap)
+	if err != nil {
+		return nil, err
+	}
+	return s.catAllEntriesWith(w, dirEntries, keys, state, symRefs, pcap)
+}
+
+// catAllEntriesWith is catAllEntries with the snapshot's type directory already collected.
+func (s *snapshot) catAllEntriesWith(w *typeDirWriter, dirEntries []catEntry, keys []string, state map[string]string, symRefs []symChainRef, pcap pageCap) ([]catEntry, error) {
 	out := []catEntry{{key: []byte{catGroupDatabase}, body: []byte{}}}
 	for _, ct := range s.compositeTypesSorted() {
-		out = append(out, catEntry{key: catKey(catGroupType, ct.Name), body: catStripName(compositeTypeEntryBytes(ct))})
+		out = append(out, catEntry{key: catKey(catGroupType, ct.Name), body: catStripName(compositeTypeEntryBytes(ct, w))})
 	}
 	for _, sq := range s.sequencesSorted() {
 		out = append(out, catEntry{key: catKey(catGroupSequence, sq.Name), body: catStripName(sequenceEntryBytes(sq))})
@@ -250,7 +266,7 @@ func (s *snapshot) catAllEntries(keys []string, state map[string]string, symRefs
 	}
 	out = append(out, colls...)
 	for ti, k := range keys {
-		out = append(out, s.catTableDef(k, pcap, symRefs[ti]))
+		out = append(out, s.catTableDef(k, pcap, symRefs[ti], w))
 	}
 	for _, k := range keys {
 		out = append(out, catEntry{key: catKey(catGroupState, k), body: []byte(state[k])})
@@ -265,8 +281,9 @@ func (s *snapshot) catAllEntries(keys []string, state map[string]string, symRefs
 		out = append(out, catEntry{key: catKey(catGroupEnum, e.Name), body: enumTypeEntryBody(e)})
 	}
 	for _, d := range s.domainsSorted() {
-		out = append(out, catEntry{key: catKey(catGroupDomain, d.Name), body: domainEntryBody(d)})
+		out = append(out, catEntry{key: catKey(catGroupDomain, d.Name), body: domainEntryBody(d, w)})
 	}
+	out = append(out, dirEntries...)
 	sort.SliceStable(out, func(i, j int) bool { return bytes.Compare(out[i].key, out[j].key) < 0 })
 	return out, nil
 }
@@ -372,8 +389,23 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 	}
 	out := &catSync{defaultCollation: s.defaultCollation}
 	var ops []catEntry
-	if sync == nil || sync.root != catRootPage(store) || (sync.root == 0 && store.treeRoot() != nil) {
-		want, err := s.catAllEntries(keys, bodies(), symRefs, pcap)
+	// The type directory (format.md *Type directory entry*) is a function of the table definitions,
+	// composite types and domains, so a commit that changed none of them keeps the one the tree holds.
+	// A directory that changed may renumber references in entries whose objects did not change, so
+	// the whole catalog is compared then (DDL that adds or drops a type's last use is rare).
+	var dir *typeDirWriter
+	var dirEntries []catEntry
+	if sync != nil && sync.dir != nil && sync.typedObjectsAre(s) {
+		dir, dirEntries = sync.dir, sync.dirEntries
+	} else {
+		var err error
+		if dir, dirEntries, err = s.typeDirectory(pcap); err != nil {
+			return nil, err
+		}
+	}
+	out.dir, out.dirEntries = dir, dirEntries
+	if sync == nil || sync.root != catRootPage(store) || (sync.root == 0 && store.treeRoot() != nil) || !catEntriesEqual(dirEntries, sync.dirEntries) {
+		want, err := s.catAllEntriesWith(dir, dirEntries, keys, bodies(), symRefs, pcap)
 		if err != nil {
 			return nil, err
 		}
@@ -415,7 +447,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		for name, ct := range s.types {
 			if sync.types[name] != ct {
 				typesChanged = true
-				if err := one(catGroupType, name, true, func() []byte { return catStripName(compositeTypeEntryBytes(ct)) }); err != nil {
+				if err := one(catGroupType, name, true, func() []byte { return catStripName(compositeTypeEntryBytes(ct, dir)) }); err != nil {
 					return nil, err
 				}
 			}
@@ -453,7 +485,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		for name, d := range s.domains {
 			if sync.domains[name] != d {
 				domainsChanged = true
-				if err := one(catGroupDomain, name, true, func() []byte { return domainEntryBody(d) }); err != nil {
+				if err := one(catGroupDomain, name, true, func() []byte { return domainEntryBody(d, dir) }); err != nil {
 					return nil, err
 				}
 			}
@@ -508,7 +540,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		for ti, name := range keys {
 			if sync.tables[name] != s.tables[name] || leafSymCol {
 				changed[name] = true
-				def := s.catTableDef(name, pcap, symRefs[ti])
+				def := s.catTableDef(name, pcap, symRefs[ti], dir)
 				if err := candidate(def.key, []catEntry{def}); err != nil {
 					return nil, err
 				}
@@ -648,6 +680,30 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 	}
 	out.root = catRootPage(store)
 	return out, nil
+}
+
+// typedObjectsAre reports whether the snapshot's table definitions, composite types and domains — the
+// objects whose entries hold type references — are the ones the sync describes.
+func (c *catSync) typedObjectsAre(s *snapshot) bool {
+	if len(c.tables) != len(s.tables) || len(c.types) != len(s.types) || len(c.domains) != len(s.domains) {
+		return false
+	}
+	for k, v := range s.tables {
+		if c.tables[k] != v {
+			return false
+		}
+	}
+	for k, v := range s.types {
+		if c.types[k] != v {
+			return false
+		}
+	}
+	for k, v := range s.domains {
+		if c.domains[k] != v {
+			return false
+		}
+	}
+	return true
 }
 
 // fill copies the snapshot's object maps into the sync, each one only when asked.
@@ -864,6 +920,9 @@ type catLoaded struct {
 	// ends[i] is where entry i ends in payload: its decoder must stop exactly there.
 	ends  []int
 	state map[string]catTableState
+	// directory is the type directory's entries (group 10) in key order, which the loader resolves
+	// before any entry that references a type (format.md *Load*).
+	directory []catEntry
 }
 
 // loadCatalogTree reads the catalog tree rooted at root.
@@ -941,6 +1000,9 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 			}
 			out.state[string(e.key)] = st
 			continue
+		case catGroupTypeDir:
+			out.directory = append(out.directory, e)
+			continue
 		case catGroupType:
 			entry = append(append([]byte{1}, named...), e.body...)
 		case catGroupSequence:
@@ -991,7 +1053,7 @@ func catSplitKey(key []byte) (group byte, name string, suffix []byte, err error)
 		return bad("empty catalog key")
 	}
 	group = key[0]
-	if group > catGroupDomain {
+	if group > catGroupTypeDir {
 		return bad("unknown catalog entry group")
 	}
 	if group == catGroupDatabase {
@@ -1048,5 +1110,6 @@ func (s *snapshot) adoptCatalogTree(loaded *catLoaded) {
 		sync.state[k] = loaded.state[string(catKey(catGroupState, k))]
 	}
 	sync.fill(s, true, true, true, true, true, true)
+	sync.dir, sync.dirEntries = typeDirWriterOf(loaded.directory), loaded.directory
 	s.catSync = sync
 }

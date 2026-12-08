@@ -521,12 +521,14 @@ be produced with a crafted file, so it is a per-core unit test (CLAUDE.md §10).
 The three rows the J-/P-series slices add to [../types/scalars.toml](../types/scalars.toml)
 (`jsonpath` lives here too, detailed in [jsonpath.md](jsonpath.md)):
 
-| id | family | storable | comparable | keyable | stable type_code | notes |
+| id | family | storable | comparable | keyable | type code (through v73) | notes |
 |---|---|---|---|---|---|---|
 | `json` | `json` | true | **false** | false | **18** | verbatim text body; not in `compare.toml` |
 | `jsonb` | `jsonb` | true | **true** (self only) | deferred `0A000` | **19** | tagged-node body §2; recursive `eq3`/`lt3`/`gt3` |
-| `jsonpath` | `jsonpath` | false (a column is `0A000`, [layout-classes.md](layout-classes.md) §13.7 7j item 2) | false | false | **20** | compiled-program type — [jsonpath.md](jsonpath.md) |
+| `jsonpath` | `jsonpath` | false (a column is `0A000`, [layout-classes.md](layout-classes.md) §13.7 7j item 2) | false | false | **20** (a field, element or domain base only) | compiled-program type — [jsonpath.md](jsonpath.md) |
 
+From `format_version` 74 the type codes are retired: a stored type names its type directory entry
+(`json`, `jsonb`) by a type reference ([format.md *Type reference*](../fileformat/format.md)).
 `json`/`jsonb`/`jsonpath` take no `bits`/`min`/`max`/`overflow` (those are integer-only
 fields). `json` and `jsonpath` carry **no `encoding`** (non-keyable, like `float`); `jsonb`'s
 `encoding` is authored as the deferred `jsonb` key (`§2.13`) and marked unexercised. The
@@ -603,12 +605,13 @@ kernels in [json-sql-functions.md](json-sql-functions.md)):
 
 ## 11. On-disk format & version
 
-[format.md](../fileformat/format.md) records: stable type codes **18 (`json`)**,
-**19 (`jsonb`)**, **20 (`jsonpath`)**; the `jsonb` node-body layout (§2.1); the json
+[format.md](../fileformat/format.md) records: the `json` and `jsonb` type directory entries (from
+v74; through v73 the stable type codes **18 (`json`)** and **19 (`jsonb`)**, with **20
+(`jsonpath`)** for a field, element or domain base); the `jsonb` node-body layout (§2.1); the json
 verbatim-text body (§4); and the reserved `has_jsonb_dict` column-entry flag (§3.2). The
 `format_version` bumps **once**, at the first storable-JSON slice (the current tip is `v18`
 → `v19`); later JSON slices that add only operators/functions are format-orthogonal. A
-`jsonb` column needs no extra catalog descriptor bytes (just `type_code 19`) — like
+`jsonb` column needs no extra catalog descriptor bytes (just its type reference, typmod `−1`) — like
 `text`/`bytea`/`uuid`, unlike array/range/composite — until the dictionary slice sets the
 reserved flag.
 
