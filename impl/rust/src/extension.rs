@@ -1360,9 +1360,12 @@ fn declared_name(d: &DeclaredType) -> String {
 }
 
 impl ExtensionRegistry {
-    /// Register a cast (spec/design/host-types.md §5.2): `42704` for an unknown type, `0A000` when
-    /// neither type is a host type, `42P17` when they are the same, `42883` when no function of
-    /// exactly that signature is registered, and `42710` when the cast is already registered.
+    /// Register a cast (spec/design/host-types.md §5.2). A cast between two built-in types is
+    /// accepted for a pair with no cast, in the explicit and assignment contexts (layout-classes.md
+    /// §13.9 item 4). The checks run in this order: `42704` for an unknown type, `42P17` when the
+    /// types are the same, `42883` when no function of exactly that signature is registered, `42710`
+    /// when the pair already has a cast (preloaded or registered), and `0A000` for an implicit cast
+    /// between two built-in types.
     pub(crate) fn register_cast(
         &mut self,
         source: &str,
@@ -1372,12 +1375,6 @@ impl ExtensionRegistry {
     ) -> Result<()> {
         let src = self.hosts.sig_type(source)?;
         let dst = self.hosts.sig_type(target)?;
-        if !src.is_host() && !dst.is_host() {
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                "a cast between two built-in types cannot be registered",
-            ));
-        }
         if src == dst {
             return Err(EngineError::new(
                 SqlState::InvalidObjectDefinition,
@@ -1396,7 +1393,9 @@ impl ExtensionRegistry {
                 ),
             ));
         };
-        if self.hosts.cast(&src, &dst).is_some() {
+        if crate::cast_registry::has_preloaded_cast(&src, &dst)
+            || self.hosts.cast(&src, &dst).is_some()
+        {
             return Err(EngineError::new(
                 SqlState::DuplicateObject,
                 format!(
@@ -1406,7 +1405,16 @@ impl ExtensionRegistry {
                 ),
             ));
         }
-        self.hosts.casts.push(crate::host_type::HostCastEntry {
+        if context == crate::host_type::CastContext::Implicit
+            && crate::cast_registry::is_builtin_cast_sig(&src)
+            && crate::cast_registry::is_builtin_cast_sig(&dst)
+        {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "an implicit cast between two built-in types is not supported",
+            ));
+        }
+        self.hosts.add_cast(crate::host_type::HostCastEntry {
             source: src,
             target: dst,
             func,

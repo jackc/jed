@@ -22,7 +22,16 @@ import type { HostKernel } from "../extension.ts";
 import type { HostAggregateSpec } from "../host_aggregate.ts";
 import { type FixedLane, type HostLaneKernel, HostLaneError, type VarLane } from "../host_lane.ts";
 import { hostBoolValue, hostIntValue, hostValue } from "../host_type.ts";
-import { boolValue, byteaValue, intValue, nullValue, textValue, type Value } from "../value.ts";
+import { Decimal } from "../decimal.ts";
+import {
+  boolValue,
+  byteaValue,
+  decimalValue,
+  intValue,
+  nullValue,
+  textValue,
+  type Value,
+} from "../value.ts";
 
 // LAYOUTS_COMPONENT_ID is the component identity recorded for every type and function.
 export const LAYOUTS_COMPONENT_ID = "jed.example/layouts";
@@ -284,6 +293,13 @@ function functions(): Fn[] {
   // 22000 applies (host-types.md §2.1).
   add("flag_from_int", ["i64"], "flag", (args) => hostIntValue("flag", intArg(args[0]!)));
   add("ord_from_bool", ["bool"], "ord64", (args) => hostBoolValue("ord64", boolArg(args[0]!)));
+  // bool_to_decimal and i16_to_bool back the casts between two built-in types (host-types.md §11.1,
+  // layout-classes.md §13.9): boolean → decimal explicit and i16 → boolean assignment, pairs with no
+  // cast in jed or PostgreSQL.
+  add("bool_to_decimal", ["bool"], "decimal", (args) =>
+    decimalValue(Decimal.fromBigInt(boolArg(args[0]!) ? 1n : 0n)),
+  );
+  add("i16_to_bool", ["i16"], "bool", (args) => boolValue(intArg(args[0]!) !== 0n));
   return fs;
 }
 
@@ -517,8 +533,8 @@ function componentOf(name: string, args: string[]): string {
 }
 
 // registerLayouts adds the fourteen types, their functions, the i64/ord64, i64/step64 and boolean/flag
-// casts, the implicit label → text cast, `ord64 + i64`, the six lane-kernel functions and the six
-// aggregates to b.
+// casts, the implicit label → text cast, the boolean → decimal and i16 → boolean casts between built-in
+// types, `ord64 + i64`, the six lane-kernel functions and the six aggregates to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -637,6 +653,13 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   b.registerCast({ source: "step64", target: "i64", function: "step_value", context: "explicit" });
   b.registerCast({ source: "bool", target: "flag", function: "flag", context: "assignment" });
   b.registerCast({ source: "flag", target: "bool", function: "flag_value", context: "explicit" });
+  b.registerCast({
+    source: "bool",
+    target: "decimal",
+    function: "bool_to_decimal",
+    context: "explicit",
+  });
+  b.registerCast({ source: "i16", target: "bool", function: "i16_to_bool", context: "assignment" });
   for (const f of laneFunctions()) {
     b.registerFunction({
       name: f.name,

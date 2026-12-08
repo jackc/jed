@@ -30,7 +30,9 @@ import {
 } from "./executor.ts";
 import type { HostFunctions } from "./extension.ts";
 import { HostValueRun } from "./host_batch.ts";
+import { castAppliesIn, isBuiltinCastSig } from "./cast_registry.ts";
 import {
+  type CastContext,
   type HostCastEntry,
   type HostGistEntry,
   type HostSig,
@@ -63,10 +65,12 @@ import { ParamTypes, resolvedTypeOf, rtName, Scope } from "./scope.ts";
 import {
   type ScalarType,
   type Type,
+  isBool,
   isBpchar,
   isDecimal,
   isText,
   isTextLike,
+  scalarTypeFromName,
   typeHostEntry,
 } from "./types.ts";
 import { typeError } from "./store.ts";
@@ -387,6 +391,131 @@ setBuiltinOperatorAcceptsHook((symbol: string, left: ScalarType, right: ScalarTy
 
 // ---- casts -----------------------------------------------------------------------------------
 
+// castSigOf is a resolved type's cast registry type: sigOfResolved, and the json types, which are
+// built-in scalars of the registry too. null for a type no registry entry names (an array, a
+// composite, an enum, a range, NULL).
+export function castSigOf(t: ResolvedType): HostSig | null {
+  switch (t.kind) {
+    case "json":
+      return "json";
+    case "jsonb":
+      return "jsonb";
+    case "jsonpath":
+      return "jsonpath";
+    default:
+      return sigOfResolved(t);
+  }
+}
+
+// registeredBuiltinCast is the registered cast from `from` to `to` when both are built-in types and
+// the registry's entry for the pair is registered and applies in ctx; null otherwise. A registered
+// entry between built-in types exists only for a pair with no preloaded one (host-types.md §5.2), so
+// the built-in resolution, which admits exactly the preloaded entries, never reaches it.
+export function registeredBuiltinCast(
+  reg: HostFunctions | null,
+  from: ResolvedType,
+  to: ResolvedType,
+  ctx: CastContext,
+): HostCastEntry | null {
+  if (reg === null || !reg.castsBetweenBuiltins()) return null;
+  const src = castSigOf(from);
+  const dst = castSigOf(to);
+  if (
+    src === null ||
+    dst === null ||
+    !isBuiltinCastSig(src) ||
+    !isBuiltinCastSig(dst) ||
+    sigEqual(src, dst)
+  ) {
+    return null;
+  }
+  const e = reg.lookupCast(src, dst);
+  if (e === null || e.host === null || !castAppliesIn(e, ctx)) return null;
+  return e.host;
+}
+
+// resolveBuiltinRegisteredCast resolves CAST(x AS T) between two built-in types by a registered cast
+// of the pair (layout-classes.md §13.9 item 5): the cast function's call, then the typmod step for a
+// modified target. null leaves the cast to the built-in resolution, which admits the preloaded
+// entries; it runs only when the environment registers a cast between built-in types into T, and then
+// resolves the operand as the built-in resolution would (an untyped literal or parameter keeps the
+// built-in path), rewinding what the probe collected when no registered entry applies.
+function resolveBuiltinRegisteredCast(
+  scope: Scope,
+  e: Expr & { kind: "cast" },
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } | null {
+  const reg = hostRegistryOf(scope);
+  const inner = e.inner;
+  if (reg === null || !reg.castsBetweenBuiltins() || isAdaptableOperand(inner)) return null;
+  if (inner.kind === "literal" && inner.literal.kind === "null") return null;
+  if (e.typeName.endsWith("[]")) return null;
+  const named = scalarTypeFromName(e.typeName);
+  if (named === undefined || !reg.castsBuiltinInto(named)) return null;
+  let resolved: ReturnType<typeof resolveTypeAndTypmod>;
+  try {
+    resolved = resolveTypeAndTypmod(e.typeName, e.typeMod);
+  } catch {
+    return null;
+  }
+  const [target, typmod, varcharLen, temporal] = resolved;
+  // The operand's context is the built-in resolution's: a boolean target types its operand as i32.
+  const ctx: ScalarType | null = isBool(target) ? "i32" : null;
+  const m = aggMark(ag);
+  const r = resolve(scope, inner, ctx, ag, params);
+  const hc = registeredBuiltinCast(reg, r.type, resolvedTypeOf(target), "explicit");
+  if (hc === null) {
+    aggRewind(ag, m);
+    return null;
+  }
+  params.attemptUnsafe = true;
+  const node = registeredCastTypmod(
+    hostCastNode(reg, hc, r.node),
+    target,
+    typmod,
+    varcharLen,
+    temporal,
+    params,
+  );
+  return { node, type: resolvedTypeOf(target) };
+}
+
+// registeredCastTypmod coerces a registered cast's result to a built-in target's type modifier, as
+// the built-in cast to that modifier does (host-types.md §5.2): PostgreSQL's length-coercion step.
+function registeredCastTypmod(
+  node: RExpr,
+  target: ScalarType,
+  typmod: ReturnType<typeof resolveTypeAndTypmod>[1],
+  varcharLen: ReturnType<typeof resolveTypeAndTypmod>[2],
+  temporal: ReturnType<typeof resolveTypeAndTypmod>[3],
+  params: ParamTypes,
+): RExpr {
+  if (isTextLike(target) && varcharLen !== null) {
+    return isBpchar(target)
+      ? castToBpchar(node, { kind: "text" }, varcharLen, params)
+      : castToText(node, { kind: "text" }, target, varcharLen, params);
+  }
+  if (isDecimal(target) && typmod !== null) {
+    // numeric(p,s) rounds and checks the precision (22003), the decimal identity cast.
+    return {
+      kind: "cast",
+      target,
+      typmod,
+      varcharLen: null,
+      temporal: null,
+      operand: node,
+      trap: castTrapClass(resolvedTypeOf(target), target, typmod),
+    };
+  }
+  if (temporal !== null) {
+    // timestamp(p) / timestamptz(p) / time(p) / a qualified interval rounds or cuts the value, as
+    // the built-in cast's scaling cast does.
+    return { kind: "cast", target, typmod: null, varcharLen: null, temporal, operand: node };
+  }
+  return node;
+}
+
 // resolveCastToHost resolves a cast of inner to host type h (host-types.md §5): a registered cast of
 // the pair wins over the I/O casts.
 function resolveCastToHost(
@@ -453,6 +582,9 @@ export function resolveHostCast(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } | null {
+  // A registered cast between two built-in types (layout-classes.md §13.9 item 5).
+  const builtin = resolveBuiltinRegisteredCast(scope, e, ag, params);
+  if (builtin !== null) return builtin;
   const reg = hostRegistryOf(scope);
   const inner = e.inner;
   const h = hostTypeNamed(reg, e.typeName);
@@ -494,29 +626,16 @@ export function resolveHostCast(
   const hc = reg.cast(sigOfResolved(ity)!, target);
   if (hc !== null) {
     params.attemptUnsafe = true;
-    let node = hostCastNode(reg, hc, r.node);
     // A target with a type modifier coerces the cast function's result to it, as the built-in cast
     // to that modifier does (host-types.md §5.2): PostgreSQL's length-coercion step.
-    if (isTextLike(target) && varcharLen !== null) {
-      node = isBpchar(target)
-        ? castToBpchar(node, { kind: "text" }, varcharLen, params)
-        : castToText(node, { kind: "text" }, target, varcharLen, params);
-    } else if (isDecimal(target) && typmod !== null) {
-      // numeric(p,s) rounds and checks the precision (22003), the decimal identity cast.
-      node = {
-        kind: "cast",
-        target,
-        typmod,
-        varcharLen: null,
-        temporal: null,
-        operand: node,
-        trap: castTrapClass(resolvedTypeOf(target), target, typmod),
-      };
-    } else if (temporal !== null) {
-      // timestamp(p) / timestamptz(p) / time(p) / a qualified interval rounds or cuts the value, as
-      // the built-in cast's scaling cast does.
-      node = { kind: "cast", target, typmod: null, varcharLen: null, temporal, operand: node };
-    }
+    const node = registeredCastTypmod(
+      hostCastNode(reg, hc, r.node),
+      target,
+      typmod,
+      varcharLen,
+      temporal,
+      params,
+    );
     return { node, type: resolvedTypeOf(target) };
   }
   if (isBpchar(target)) {
@@ -547,11 +666,12 @@ export function hostAssignCast(
   return hostCastNode(reg, c, node);
 }
 
-// hostAssignToScalar converts node, a host-typed value stored into a built-in scalar target — a
-// column, a composite field, or a domain over that type — by a registered assignment or implicit cast
-// (host-types.md §5.2). The store then coerces the cast's result to the target's type modifier, as it
-// does any assigned value of that type. Node and type come back unchanged when type is not a host type
-// or no such cast is registered: the caller's assignment gate then raises its 42804, as it does for an
+// hostAssignToScalar converts node, a host-typed value — or a built-in value of a pair with a
+// registered cast between two built-in types (layout-classes.md §13.9) — stored into a built-in scalar
+// target (a column, a composite field, or a domain over that type) by a registered assignment or
+// implicit cast (host-types.md §5.2). The store then coerces the cast's result to the target's type
+// modifier, as it does any assigned value of that type. Node and type come back unchanged when no such
+// cast is registered: the caller's assignment gate then raises its 42804, as it does for an
 // explicit-only cast.
 export function hostAssignToScalar(
   scope: Scope,
@@ -560,9 +680,17 @@ export function hostAssignToScalar(
   target: ScalarType,
   params: ParamTypes | null,
 ): { node: RExpr; type: ResolvedType } {
-  if (type.kind !== "host") return { node, type };
   const to = resolvedTypeOf(target);
-  const cast = hostAssignCast(scope, node, type, to);
+  let cast: RExpr | null;
+  if (type.kind === "host") {
+    cast = hostAssignCast(scope, node, type, to);
+  } else {
+    // A built-in value stores through a registered cast between two built-in types
+    // (layout-classes.md §13.9 item 5), which exists only for a pair the built-in gate refuses.
+    const reg = hostRegistryOf(scope);
+    const hc = registeredBuiltinCast(reg, type, to, "assignment");
+    cast = hc === null ? null : hostCastNode(reg!, hc, node);
+  }
   if (cast === null) return { node, type };
   if (params !== null) params.attemptUnsafe = true;
   return { node: cast, type: to };
@@ -684,13 +812,19 @@ export function convertMembershipValues(
 export type HostStoreCastAt = { pos: number; cast: HostCastEntry };
 
 // hostStoreCast returns the registered assignment-or-implicit cast storing a value of type from into
-// a slot of type to, when they differ and at least one is a host type; null otherwise.
+// a slot of type to, when they differ and at least one is a host type or the pair is two built-in
+// types with a registered cast; null otherwise.
 export function hostStoreCast(
   reg: HostFunctions | null,
   from: ResolvedType,
   to: ResolvedType,
 ): HostCastEntry | null {
-  if (reg === null || (from.kind !== "host" && to.kind !== "host")) return null;
+  if (reg === null) return null;
+  if (from.kind !== "host" && to.kind !== "host") {
+    // Two built-in types store through a registered cast of the pair (layout-classes.md §13.9
+    // item 5), which exists only for a pair the built-in gate refuses.
+    return registeredBuiltinCast(reg, from, to, "assignment");
+  }
   const src = sigOfResolved(from);
   const dst = sigOfResolved(to);
   if (src === null || dst === null || sigEqual(src, dst)) return null;

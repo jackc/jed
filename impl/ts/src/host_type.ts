@@ -29,6 +29,7 @@ import {
   type TemporalTypmod,
 } from "./types.ts";
 import { parseUuid, renderUuid } from "./uuid.ts";
+import { hasPreloadedCast, isBuiltinCastSig } from "./cast_registry.ts";
 import { decodeByteaLiteral, renderByteaHex } from "./bytea.ts";
 import { parseDate, renderDate } from "./date.ts";
 import { parseTime, renderTime } from "./time.ts";
@@ -2277,9 +2278,11 @@ export function registerHostGistOpclass(
 // A host function as registration needs it: its name, argument types and result.
 type FnSig = { name: string; argTypes: readonly HostSig[]; result: HostSig };
 
-// registerHostCast adds a cast (host-types.md §5.2): 42704 for an unknown type, 0A000 when neither
-// type is a host type, 42P17 when they are the same, 42883 when no such function is registered, and
-// 42710 when the cast is already registered.
+// registerHostCast adds a cast (host-types.md §5.2). A cast between two built-in types is accepted for
+// a pair with no cast in the explicit and assignment contexts (layout-classes.md §13.9 item 4). It
+// fails, checked in this order, with 42704 for an unknown type, 42P17 when the types are the same,
+// 42883 when no such function is registered, 42710 when the pair already has a cast (built-in or
+// registered), and 0A000 for an implicit cast between two built-in types.
 export function registerHostCast(
   reg: HostRegistration,
   functions: readonly FnSig[],
@@ -2287,12 +2290,6 @@ export function registerHostCast(
 ): void {
   const src = sigType(reg.types, c.source);
   const dst = sigType(reg.types, c.target);
-  if (!sigIsHost(src) && !sigIsHost(dst)) {
-    throw engineError(
-      "feature_not_supported",
-      "a cast between two built-in types cannot be registered",
-    );
-  }
   if (sigEqual(src, dst)) {
     throw engineError(
       "invalid_object_definition",
@@ -2308,13 +2305,22 @@ export function registerHostCast(
       `function ${c.function}(${sigName(src)}) returning ${sigName(dst)} does not exist`,
     );
   }
-  if (reg.casts.some((x) => sigEqual(x.source, src) && sigEqual(x.target, dst))) {
+  if (
+    hasPreloadedCast(src, dst) ||
+    reg.casts.some((x) => sigEqual(x.source, src) && sigEqual(x.target, dst))
+  ) {
     throw engineError(
       "duplicate_object",
       `cast from type ${sigName(src)} to type ${sigName(dst)} already exists`,
     );
   }
   const context = c.context;
+  if (context === "implicit" && isBuiltinCastSig(src) && isBuiltinCastSig(dst)) {
+    throw engineError(
+      "feature_not_supported",
+      "an implicit cast between two built-in types is not supported",
+    );
+  }
   if (context !== "explicit" && context !== "assignment" && context !== "implicit") {
     throw engineError("invalid_parameter_value", `unknown cast context ${String(context)}`);
   }

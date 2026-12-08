@@ -2,8 +2,9 @@
 //! (spec/design/extensibility.md §4.2.2).
 
 use super::*;
+use crate::cast_registry::is_builtin_cast_sig;
 use crate::extension::ExtensionRegistry;
-use crate::host_type::{HostCastEntry, HostGistEntry};
+use crate::host_type::{CastContext, HostCastEntry, HostGistEntry};
 
 /// The statement's frozen host registry.
 pub(crate) fn host_registry<'a>(scope: &Scope<'a>) -> &'a ExtensionRegistry {
@@ -361,6 +362,12 @@ pub(crate) fn resolve_host_cast(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<Option<(RExpr, ResolvedType)>> {
+    // A registered cast between two built-in types (layout-classes.md §13.9 item 5).
+    if let Some(r) =
+        resolve_builtin_registered_cast(scope, inner, type_name, type_mod, agg, params)?
+    {
+        return Ok(Some(r));
+    }
     let registry = host_registry(scope);
     // The preloaded types first, then the registered ones (host-types.md §2.2). A bytea target keeps
     // its intrinsic casts (the text ⇄ bytea I/O casts and uuid → bytea, layout-classes.md §13.7):
@@ -409,37 +416,10 @@ pub(crate) fn resolve_host_cast(
         .cast(&SigType::of_entry(src), &SigType::Scalar(target))
     {
         params.attempt_unsafe = true;
-        let mut node = host_cast_node(registry, hc, rinner);
         // A target with a type modifier coerces the cast function's result to it, as the built-in
         // cast to that modifier does (host-types.md §5.2): PostgreSQL's length-coercion step.
-        if target.is_text_like() && tm.varchar_len.is_some() {
-            node = if target.is_bpchar() {
-                cast_to_bpchar(node, ResolvedType::Text, tm.varchar_len, params)?
-            } else {
-                cast_to_text(node, ResolvedType::Text, target, tm.varchar_len, params)?
-            };
-        } else if target.is_decimal() && tm.decimal.is_some() {
-            // numeric(p,s) rounds and checks the precision (22003), the decimal identity cast.
-            node = RExpr::Cast {
-                inner: Box::new(node),
-                target,
-                typmod: tm.decimal,
-                varchar_len: None,
-                trap: cast_trap_class(&resolved_type_of(target), target, tm.decimal.as_ref()),
-                temporal: None,
-            };
-        } else if tm.temporal.is_some() {
-            // timestamp(p) / timestamptz(p) / time(p) / a qualified interval rounds or cuts the
-            // value, as the built-in cast's scaling Cast does.
-            node = RExpr::Cast {
-                inner: Box::new(node),
-                target,
-                typmod: None,
-                varchar_len: None,
-                trap: TrapClass::May,
-                temporal: tm.temporal,
-            };
-        }
+        let node =
+            registered_cast_typmod(host_cast_node(registry, hc, rinner), target, tm, params)?;
         return Ok(Some((node, resolved_type_of(target))));
     }
     if target.is_bpchar() {
@@ -452,6 +432,128 @@ pub(crate) fn resolve_host_cast(
     }
     agg.rewind(m);
     Ok(None)
+}
+
+/// A resolved type's registry type ([`sig_of_resolved`], and the json types, which are built-in
+/// scalars of the cast registry too); `None` for a type no registry entry names (an array, a
+/// composite, an enum, a range, NULL).
+pub(crate) fn cast_sig_of(t: &ResolvedType) -> Option<SigType> {
+    match t {
+        ResolvedType::Json => Some(SigType::Scalar(ScalarType::Json)),
+        ResolvedType::Jsonb => Some(SigType::Scalar(ScalarType::Jsonb)),
+        ResolvedType::JsonPath => Some(SigType::Scalar(ScalarType::JsonPath)),
+        _ => sig_of_resolved(t),
+    }
+}
+
+/// The registered cast from `from` to `to` when both are built-in types and the cast registry's
+/// entry for the pair is registered and applies in `ctx`; `None` otherwise. A registered entry
+/// between built-in types exists only for a pair with no preloaded one (host-types.md §5.2), so the
+/// built-in resolution, which admits exactly the preloaded entries, never reaches it.
+pub(crate) fn registered_builtin_cast<'a>(
+    registry: &'a ExtensionRegistry,
+    from: &ResolvedType,
+    to: &ResolvedType,
+    ctx: CastContext,
+) -> Option<&'a HostCastEntry> {
+    if !registry.hosts.casts_between_builtins() {
+        return None;
+    }
+    let src = cast_sig_of(from)?;
+    let dst = cast_sig_of(to)?;
+    if !is_builtin_cast_sig(&src) || !is_builtin_cast_sig(&dst) || src == dst {
+        return None;
+    }
+    let e = registry.hosts.lookup_cast(&src, &dst)?;
+    if e.preloaded() || !e.applies_in(ctx) {
+        return None;
+    }
+    e.host
+}
+
+/// Resolve `CAST(inner AS type_name)` between two built-in types by a registered cast of the pair
+/// (layout-classes.md §13.9 item 5): the cast function's call, then the typmod step for a modified
+/// target. `Ok(None)` leaves the cast to the built-in resolution, which admits the preloaded
+/// entries. It runs only when the environment registers a cast between built-in types into the
+/// target, and then resolves the operand as the built-in resolution would (an untyped literal or
+/// parameter, and a bare NULL, keep the built-in path), rewinding what the probe collected when no
+/// registered entry applies.
+pub(crate) fn resolve_builtin_registered_cast(
+    scope: &Scope,
+    inner: &Expr,
+    type_name: &str,
+    type_mod: &Option<TypeMod>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(RExpr, ResolvedType)>> {
+    let registry = host_registry(scope);
+    if !registry.hosts.casts_between_builtins()
+        || is_adaptable_operand(inner)
+        || matches!(inner, Expr::Literal(Literal::Null, _))
+        || type_name.ends_with("[]")
+    {
+        return Ok(None);
+    }
+    match ScalarType::from_name(type_name) {
+        Some(t) if registry.hosts.casts_builtin_into(t) => {}
+        _ => return Ok(None),
+    }
+    let Ok((target, tm)) = resolve_type_and_typmod(type_name, type_mod) else {
+        return Ok(None);
+    };
+    // The operand's context is the built-in resolution's: a boolean target types its operand as i32.
+    let ctx = target.is_bool().then_some(ScalarType::Int32);
+    let m = agg.mark();
+    let (rinner, ity) = resolve(scope, inner, ctx, agg, params)?;
+    let to = resolved_type_of(target);
+    let Some(hc) = registered_builtin_cast(registry, &ity, &to, CastContext::Explicit) else {
+        agg.rewind(m);
+        return Ok(None);
+    };
+    params.attempt_unsafe = true;
+    let node = registered_cast_typmod(host_cast_node(registry, hc, rinner), target, tm, params)?;
+    Ok(Some((node, to)))
+}
+
+/// Coerce a registered cast's result `node` to a built-in target's type modifier, as the built-in
+/// cast to that modifier does (host-types.md §5.2): PostgreSQL's length-coercion step.
+pub(crate) fn registered_cast_typmod(
+    node: RExpr,
+    target: ScalarType,
+    tm: Typmod,
+    params: &mut ParamTypes,
+) -> Result<RExpr> {
+    if target.is_text_like() && tm.varchar_len.is_some() {
+        return if target.is_bpchar() {
+            cast_to_bpchar(node, ResolvedType::Text, tm.varchar_len, params)
+        } else {
+            cast_to_text(node, ResolvedType::Text, target, tm.varchar_len, params)
+        };
+    }
+    if target.is_decimal() && tm.decimal.is_some() {
+        // numeric(p,s) rounds and checks the precision (22003), the decimal identity cast.
+        return Ok(RExpr::Cast {
+            inner: Box::new(node),
+            target,
+            typmod: tm.decimal,
+            varchar_len: None,
+            trap: cast_trap_class(&resolved_type_of(target), target, tm.decimal.as_ref()),
+            temporal: None,
+        });
+    }
+    if tm.temporal.is_some() {
+        // timestamp(p) / timestamptz(p) / time(p) / a qualified interval rounds or cuts the value,
+        // as the built-in cast's scaling Cast does.
+        return Ok(RExpr::Cast {
+            inner: Box::new(node),
+            target,
+            typmod: None,
+            varchar_len: None,
+            trap: TrapClass::May,
+            temporal: tm.temporal,
+        });
+    }
+    Ok(node)
 }
 
 /// Resolve a cast of `inner` to host type `h` (host-types.md §5): a registered cast of the pair
@@ -538,19 +640,18 @@ pub(crate) fn host_assign_cast(
         return Err(node);
     };
     match registry.hosts.cast(&src, &dst) {
-        Some(c) if c.context != crate::host_type::CastContext::Explicit => {
-            Ok(host_cast_node(registry, c, node))
-        }
+        Some(c) if c.context != CastContext::Explicit => Ok(host_cast_node(registry, c, node)),
         _ => Err(node),
     }
 }
 
-/// Convert `node`, a host-typed value stored into a built-in scalar target — a column, a composite
-/// field, or a domain over that type — by a registered assignment or implicit cast (host-types.md
-/// §5.2). The store then coerces the cast's result to the target's type modifier, as it does any
-/// assigned value of that type. Returns `node` and `ty` unchanged when `ty` is not a host type or no
-/// such cast is registered: the caller's assignment gate then raises its 42804, as it does for an
-/// explicit-only cast. The cast runs host code, so the statement is not attempt-safe (cost.md §6.1).
+/// Convert `node`, a host-typed value — or a built-in value of a pair with a registered cast between
+/// two built-in types (layout-classes.md §13.9) — stored into a built-in scalar target (a column, a
+/// composite field, or a domain over that type) by a registered assignment or implicit cast
+/// (host-types.md §5.2). The store then coerces the cast's result to the target's type modifier, as
+/// it does any assigned value of that type. Returns `node` and `ty` unchanged when no such cast is
+/// registered: the caller's assignment gate then raises its 42804, as it does for an explicit-only
+/// cast. The cast runs host code, so the statement is not attempt-safe (cost.md §6.1).
 pub(crate) fn host_assign_to_scalar(
     scope: &Scope,
     node: RExpr,
@@ -558,19 +659,25 @@ pub(crate) fn host_assign_to_scalar(
     target: ScalarType,
     params: Option<&mut ParamTypes>,
 ) -> (RExpr, ResolvedType) {
-    if !matches!(ty, ResolvedType::Host(_)) {
-        return (node, ty);
-    }
     let to = resolved_type_of(target);
-    match host_assign_cast(scope, node, &ty, &to) {
-        Ok(cast) => {
-            if let Some(p) = params {
-                p.attempt_unsafe = true;
-            }
-            (cast, to)
+    let cast = if matches!(ty, ResolvedType::Host(_)) {
+        match host_assign_cast(scope, node, &ty, &to) {
+            Ok(cast) => cast,
+            Err(node) => return (node, ty),
         }
-        Err(node) => (node, ty),
+    } else {
+        // A built-in value stores through a registered cast between two built-in types
+        // (layout-classes.md §13.9 item 5), which exists only for a pair the built-in gate refuses.
+        let registry = host_registry(scope);
+        match registered_builtin_cast(registry, &ty, &to, CastContext::Assignment) {
+            Some(hc) => host_cast_node(registry, hc, node),
+            None => return (node, ty),
+        }
+    };
+    if let Some(p) = params {
+        p.attempt_unsafe = true;
     }
+    (cast, to)
 }
 
 /// Apply a registered implicit cast between the operands of a comparison whose types differ and
@@ -726,14 +833,17 @@ pub(crate) fn convert_membership_values(
 }
 
 /// The registered assignment-or-implicit cast storing a value of type `from` into a slot of type
-/// `to`, when they differ and at least one is a host type.
+/// `to`, when they differ and at least one is a host type or the pair is two built-in types with a
+/// registered cast.
 pub(crate) fn host_store_cast(
     registry: &ExtensionRegistry,
     from: &ResolvedType,
     to: &ResolvedType,
 ) -> Option<HostCastEntry> {
     if !matches!(from, ResolvedType::Host(_)) && !matches!(to, ResolvedType::Host(_)) {
-        return None;
+        // Two built-in types store through a registered cast of the pair (layout-classes.md §13.9
+        // item 5), which exists only for a pair the built-in gate refuses.
+        return registered_builtin_cast(registry, from, to, CastContext::Assignment).cloned();
     }
     let src = sig_of_resolved(from)?;
     let dst = sig_of_resolved(to)?;
@@ -743,7 +853,7 @@ pub(crate) fn host_store_cast(
     registry
         .hosts
         .cast(&src, &dst)
-        .filter(|c| c.context != crate::host_type::CastContext::Explicit)
+        .filter(|c| c.context != CastContext::Explicit)
         .cloned()
 }
 

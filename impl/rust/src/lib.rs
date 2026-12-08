@@ -23,6 +23,7 @@ mod ast;
 mod blockstore;
 mod bufferpool;
 mod cancel;
+mod cast_registry;
 mod catalog;
 mod collation;
 mod compress_memo;
@@ -1071,6 +1072,8 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "host.lane_kernels",
     // Host aggregates (extensibility.md §4.2.3).
     "host.aggregates",
+    // Host casts between two built-in types (layout-classes.md §13.9).
+    "host.builtin_casts",
     "func.local_clock",
     "grammar.datetime_typmod_zone_literal",
     // interval ± interval → interval and unary minus (interval.md §5).

@@ -657,14 +657,21 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     cores), and host types are admitted on an attached database's table (§14 item 14). _(size: L)_
     Bench: `cold_open_pk*` +1–3% (the directory resolves once per open); Rust `json_float_render`
     +5.2% pinned, not profiled.
-  - [ ] Step 9 — casts through the registry: built-in casts become preloaded cast entries; an
+  - [x] Step 9 — casts through the registry: built-in casts become preloaded cast entries; an
     additive explicit or assignment host cast between two built-in types (§13.9, §14 item 12; no
-    format change). _(size: M)_ Go and spec landed (casts.toml gained the six json rows;
-    `types/host_builtin_cast_jed.test`, capability `host.builtin_casts`); Rust and TS next.
+    format change; all three cores). _(size: M)_ casts.toml gained the six json rows;
+    `types/host_builtin_cast_jed.test`, capability `host.builtin_casts`.
     - [ ] _follow-on (found in step 9):_ an element-wise array cast through a registered cast's
       function (a host element, or a registered pair of built-in types) in an index expression or
       CHECK records no dependency and skips the immutability gate (the walk sees only `reHostFunc`
       nodes, not a `reArrayCast`'s element function).
+    - [ ] _follow-on (found in step 9, every core):_ an element-wise array cast through a registered
+      cast's function does not mark the statement ineligible for the columnar lanes' attempt, as the
+      scalar host cast does (host-types.md §5.2, cost.md §6.1); decide whether it must.
+    - [ ] _follow-on (found in step 9, every core):_ the registered-cast probe (and the older
+      host-operand probe) resolves an operand, then rewinds only the aggregates it collected when no
+      registered cast applies: parameter flags it set (`nonimmutable`, an inferred parameter type)
+      stay. Reached only when a registered cast reaches the target type; make the rewind complete.
   - [ ] SIMD column kernels — per-core, any time after step 1; the route per core is an open
     decision (its §14 item 4).
 

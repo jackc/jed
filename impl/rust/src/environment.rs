@@ -171,10 +171,12 @@ impl EnvironmentBuilder {
 
     /// Register a cast from `source` to `target` computed by the registered host function `function`
     /// (taking exactly `source` and returning `target`), applying in `context`
-    /// (spec/design/host-types.md §5.2). At least one of the types must be a host type; a registered
-    /// cast replaces the text input/output cast of the same pair. Fails with `42704` for an unknown
-    /// type, `0A000` when neither type is a host type, `42P17` when they are the same, `42883` when no
-    /// such function is registered, and `42710` when the cast is already registered.
+    /// (spec/design/host-types.md §5.2). A cast between two built-in types is accepted for a pair with
+    /// no cast in the explicit and assignment contexts (layout-classes.md §13.9 item 4). A registered
+    /// cast replaces the text input/output cast of the same pair. Fails, checked in this order, with
+    /// `42704` for an unknown type, `42P17` when the types are the same, `42883` when no such function
+    /// is registered, `42710` when the pair already has a cast (built-in or registered), and `0A000`
+    /// for an implicit cast between two built-in types.
     pub fn register_cast(
         mut self,
         source: &str,

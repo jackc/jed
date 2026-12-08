@@ -1338,9 +1338,12 @@ leaves open:
    cast does. It reconciles no comparison and widens no function slot, since those take implicit
    casts only. Its operand is typed as the built-in cast types it: an untyped literal or parameter
    keeps the built-in path (`5::boolean` is the `i32` literal's cast, whatever casts from `i64` are
-   registered), and an integer literal in an `INSERT … VALUES` slot of a built-in column stays the
-   built-in column's literal (`42804` for a `boolean` column), so only a typed value stores through
-   such a cast. On reopen without the cast, an index expression containing it no longer resolves:
+   registered). A bare literal in a store is typed as that store types it today: in an
+   `INSERT … VALUES` slot or a column `DEFAULT` of a built-in column it adapts to the column as a
+   literal (`42804` for an integer into a `boolean` column, whatever casts are registered), while in
+   `UPDATE … SET`, `ON CONFLICT DO UPDATE`, `MERGE … UPDATE` and an `INSERT … SELECT` list it is an
+   expression (an integer literal is `i64`), so it stores through a registered `i64 → T` cast as a
+   typed `i64` value does. On reopen without the cast, an index expression containing it no longer resolves:
    a read that would use the index skips it, and a write that would maintain it is the cast's `42804`
    (the function at another version or component is `XX002`, as for a call). One gap is shared
    with every registered cast: an element-wise array cast's function is neither recorded nor

@@ -6979,9 +6979,35 @@ fn resolve_node(
                                 ))
                             }
                             ResolvedType::Array(ref src_elem) => {
+                                // The element pair's entry in the cast registry (layout-classes.md
+                                // §13.9): a preloaded one casts each element by the scalar element
+                                // cast (the pairs scalar_pair_castable admits), a registered one by
+                                // its function.
+                                let entry = match (resolved_to_scalar(src_elem), &elem_col) {
+                                    (Some(src_s), ColType::Scalar(tgt_s)) => {
+                                        host_registry(scope).hosts.lookup_cast(
+                                            &SigType::Scalar(src_s),
+                                            &SigType::Scalar(*tgt_s),
+                                        )
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(e) = entry
+                                    && let Some(hc) = e.host
+                                {
+                                    return Ok((
+                                        RExpr::ArrayCast {
+                                            inner: Box::new(rinner),
+                                            to_elem: Some(elem_col),
+                                            typmod,
+                                            host: Some(HostElemCast::Call(hc.func)),
+                                        },
+                                        result_rt,
+                                    ));
+                                }
                                 match (resolved_to_scalar(src_elem), &elem_col) {
                                 (Some(src_s), ColType::Scalar(tgt_s))
-                                    if scalar_pair_castable(src_s, *tgt_s) =>
+                                    if entry.is_some() && scalar_pair_castable(src_s, *tgt_s) =>
                                 {
                                     // timestamptz elements render in the session zone (STABLE).
                                     params.nonimmutable |= src_s.is_timestamptz() && tgt_s.is_text();

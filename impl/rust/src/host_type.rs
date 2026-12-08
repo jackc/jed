@@ -2051,6 +2051,22 @@ impl PartialEq for SigType {
 
 impl Eq for SigType {}
 
+/// Consistent with [`PartialEq`]: a type's identity is its name (layout-classes.md §14 item 13).
+impl std::hash::Hash for SigType {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            SigType::Scalar(s) => {
+                state.write_u8(0);
+                s.canonical_name().hash(state);
+            }
+            SigType::Host(h) => {
+                state.write_u8(1);
+                h.name.hash(state);
+            }
+        }
+    }
+}
+
 impl SigType {
     /// The signature type of a type entry. A preloaded type is the built-in scalar its catalog
     /// family names (`uuid`, `bytea`, the integers, the temporal types, `boolean`, the floats, the
@@ -2762,7 +2778,14 @@ pub(crate) fn overloadable_symbol(symbol: &str) -> bool {
 #[derive(Clone, Default)]
 pub(crate) struct HostTypeRegistry {
     pub(crate) types: Vec<HostEntry>,
+    /// Every registered cast, in registration order; added only by [`add_cast`](Self::add_cast).
     pub(crate) casts: Vec<HostCastEntry>,
+    /// The registered entries of the cast registry (layout-classes.md §13.9): each registered cast's
+    /// position in `casts`, by its pair. The preloaded entries are casts.toml's, shared by every
+    /// registry (crate::cast_registry).
+    cast_index: std::collections::HashMap<(SigType, SigType), usize>,
+    /// The targets of the registered casts between two built-in types.
+    pub(crate) builtin_cast_targets: Vec<ScalarType>,
     pub(crate) operators: Vec<HostOperatorEntry>,
 }
 
@@ -3057,11 +3080,28 @@ impl HostTypeRegistry {
         Ok(())
     }
 
-    /// The registered cast from `source` to `target`, if any.
+    /// The registered cast from `source` to `target`, if any: the cast registry's entry for the pair
+    /// when it is a registered one (layout-classes.md §13.9).
     pub(crate) fn cast(&self, source: &SigType, target: &SigType) -> Option<&HostCastEntry> {
-        self.casts
-            .iter()
-            .find(|c| &c.source == source && &c.target == target)
+        if self.casts.is_empty() {
+            return None;
+        }
+        self.cast_index
+            .get(&(source.clone(), target.clone()))
+            .map(|&i| &self.casts[i])
+    }
+
+    /// Add a registered cast (the checks of `register_cast` already made) and enter it in the cast
+    /// registry's index.
+    pub(crate) fn add_cast(&mut self, c: HostCastEntry) {
+        let key = (c.source.clone(), c.target.clone());
+        if let (SigType::Scalar(_), SigType::Scalar(t)) = (&c.source, &c.target)
+            && !self.builtin_cast_targets.contains(t)
+        {
+            self.builtin_cast_targets.push(*t);
+        }
+        self.cast_index.insert(key, self.casts.len());
+        self.casts.push(c);
     }
 
     /// The registered implicit cast from `source` to `target`, if any.

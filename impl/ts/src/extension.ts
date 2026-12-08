@@ -27,6 +27,7 @@
 
 import { type EngineError, engineError } from "./errors.ts";
 import type { HostAggEntry } from "./host_aggregate.ts";
+import { type CastEntry, CastIndex, lookupPreloadedCast } from "./cast_registry.ts";
 import type { ScalarType, Type } from "./types.ts";
 import { Decimal } from "./decimal.ts";
 import { byteaValue, decimalValue, float64Value, type Value } from "./value.ts";
@@ -520,6 +521,9 @@ export class HostFunctions {
   readonly types: readonly HostTypeEntry[];
   private readonly typesByName: Map<string, HostTypeEntry>;
   readonly casts: readonly HostCastEntry[];
+  // The cast registry (layout-classes.md §13.9): casts.toml's preloaded entries and every registered
+  // cast, by (source, target) name; built once with the environment.
+  private readonly castIndex: CastIndex;
   readonly operators: readonly HostOperatorEntry[];
   // Every registered host aggregate (extensibility.md §4.2.3); an index is its id.
   readonly aggregates: readonly HostAggEntry[];
@@ -538,6 +542,7 @@ export class HostFunctions {
     this.types = types;
     this.typesByName = new Map(types.map((t) => [t.name, t]));
     this.casts = casts;
+    this.castIndex = new CastIndex(casts);
     this.operators = operators;
     this.aggregates = aggregates;
   }
@@ -628,12 +633,27 @@ export class HostFunctions {
     return p;
   }
 
-  // cast returns the registered cast from source to target, or null.
+  // cast returns the registered cast from source to target, or null: the cast registry's entry for
+  // the pair when it is a registered one (layout-classes.md §13.9).
   cast(source: HostSig, target: HostSig): HostCastEntry | null {
-    for (const c of this.casts) {
-      if (sameSig([c.source, c.target], [source, target])) return c;
-    }
-    return null;
+    return this.castIndex.lookup(source, target)?.host ?? null;
+  }
+
+  // lookupCast is the cast registry's entry for the pair (source, target), or null when it has none
+  // (layout-classes.md §13.9).
+  lookupCast(source: HostSig, target: HostSig): CastEntry | null {
+    return this.castIndex.lookup(source, target);
+  }
+
+  // castsBuiltinInto reports a registered cast between two built-in types whose target is target: the
+  // only case the explicit cast's probe (resolveBuiltinRegisteredCast) runs.
+  castsBuiltinInto(target: ScalarType): boolean {
+    return this.castIndex.castsBuiltinInto(target);
+  }
+
+  // castsBetweenBuiltins reports any registered cast between two built-in types.
+  castsBetweenBuiltins(): boolean {
+    return this.castIndex.castsBetweenBuiltins();
   }
 
   // implicitCast returns the registered implicit cast from source to target, or null.
@@ -693,6 +713,16 @@ export class HostFunctions {
     if (!f) throw new Error(`host function id ${id} out of range`);
     return f;
   }
+}
+
+// lookupCast is the cast registry's entry for the pair (source, target), or null: nil-safe, so without
+// an environment the registry is the preloaded entries alone (layout-classes.md §13.9).
+export function lookupCast(
+  reg: HostFunctions | null,
+  source: HostSig,
+  target: HostSig,
+): CastEntry | null {
+  return reg === null ? lookupPreloadedCast(source, target) : reg.lookupCast(source, target);
 }
 
 // bindRefType binds a persisted host type reference to a registry (an unbound reference in an

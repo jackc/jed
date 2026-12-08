@@ -103,6 +103,7 @@ import {
   castNoopVerdicts,
   commonType,
 } from "./eval_ops.ts";
+import { lookupCast } from "./extension.ts";
 import { arrayElementPair, fixedMismatch, unifyHostInputs } from "./host_unify.ts";
 import {
   hostBinaryCandidate,
@@ -2400,13 +2401,33 @@ function resolveCastExpr(
         };
       }
       const srcS = resolvedToScalar(inner.type.elem);
-      if (srcS !== null && elemCol.kind === "scalar" && scalarPairCastable(srcS, elemCol.scalar)) {
-        // timestamptz elements render in the session zone (STABLE).
-        params.nonimmutable ||= srcS === "timestamptz" && isText(elemCol.scalar);
-        return {
-          node: { kind: "arrayCast", toElem: elemCol, operand: inner.node, typmod },
-          type: resultType,
-        };
+      if (srcS !== null && elemCol.kind === "scalar") {
+        // The element pair's entry in the cast registry (layout-classes.md §13.9): a preloaded one
+        // casts each element by the scalar element cast (the pairs scalarPairCastable admits), a
+        // registered one by its function.
+        const ce = lookupCast(hostRegistryOf(scope), srcS, elemCol.scalar);
+        if (ce !== null && ce.host === null && scalarPairCastable(srcS, elemCol.scalar)) {
+          // timestamptz elements render in the session zone (STABLE).
+          params.nonimmutable ||= srcS === "timestamptz" && isText(elemCol.scalar);
+          return {
+            node: { kind: "arrayCast", toElem: elemCol, operand: inner.node, typmod },
+            type: resultType,
+          };
+        }
+        if (ce !== null && ce.host !== null) {
+          // As resolveHostArrayCast's element call.
+          return {
+            node: {
+              kind: "arrayCast",
+              toElem: elemCol,
+              operand: inner.node,
+              typmod,
+              hostElem: "call",
+              hostFn: ce.host.fn,
+            },
+            type: resultType,
+          };
+        }
       }
       // A composite element on either side is the deferred composite cast surface (0A000).
       if (srcS === null || elemCol.kind === "composite") {

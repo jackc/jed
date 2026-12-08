@@ -231,3 +231,53 @@ func TestBuiltinCastIndexDependency(t *testing.T) {
 		db.Close()
 	}
 }
+
+// TestBuiltinCastLiteralStores: a bare literal in a store is typed as that store types it without
+// the cast (layout-classes.md §13.9 item 5). With an i64 → boolean assignment cast registered, an
+// integer literal in an INSERT … VALUES slot or a DEFAULT still adapts to the boolean column (42804),
+// while in UPDATE … SET, ON CONFLICT DO UPDATE, MERGE … UPDATE and an INSERT … SELECT list it is an
+// i64 expression and stores through the cast. Without the cast every one is 42804.
+func TestBuiltinCastLiteralStores(t *testing.T) {
+	t.Parallel()
+	b := NewEnvironmentBuilder()
+	f := NewHostFunction("i64_to_bool", []string{"i64"}, "bool", func(a []Value) (Value, error) {
+		var n int64
+		_ = a[0].Scan(&n)
+		return BoolValue(n != 0), nil
+	}).WithVolatility(VolatilityImmutable).WithCrossCore(true).WithComponentID("test/i64_to_bool")
+	if err := b.RegisterFunction(f); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.RegisterCast("i64", "boolean", "i64_to_bool", CastAssignment); err != nil {
+		t.Fatal(err)
+	}
+	withCast := b.Build()
+	stmts := []struct {
+		sql        string
+		storesWith bool
+	}{
+		{"INSERT INTO t (id, b) VALUES (9, 0)", false},
+		{"CREATE TABLE u (id i32, b boolean DEFAULT 0)", false},
+		{"ALTER TABLE t ADD COLUMN c boolean DEFAULT 0", false},
+		{"INSERT INTO t (id, b) VALUES (10, 0 + 0)", true},
+		{"INSERT INTO t (id, b) SELECT 11, 0", true},
+		{"UPDATE t SET b = 0 WHERE id = 1", true},
+		{"INSERT INTO t (id, b) VALUES (1, true) ON CONFLICT (id) DO UPDATE SET b = 0", true},
+		{"MERGE INTO t USING (SELECT 1 AS k) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET b = 0", true},
+	}
+	for _, env := range []*Environment{NewEnvironment(), withCast} {
+		for _, st := range stmts {
+			s := dbExt(t, env, "CREATE TABLE t (id i32 PRIMARY KEY, b boolean)", "INSERT INTO t VALUES (1, true)")
+			_, err := queryOutcome(s, st.sql, nil)
+			if env == withCast && st.storesWith {
+				if err != nil {
+					t.Errorf("%s with the cast: %v, want success", st.sql, err)
+				}
+				continue
+			}
+			if ee, ok := err.(*EngineError); !ok || ee.Code() != "42804" {
+				t.Errorf("%s (cast registered: %v): %v, want 42804", st.sql, env == withCast, err)
+			}
+		}
+	}
+}

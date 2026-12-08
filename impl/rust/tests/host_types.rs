@@ -173,7 +173,9 @@ fn host_type_registration_errors() {
 
     for (src, dst, func, want) in [
         ("nope", "text", "blob_text", "42704"),
-        ("i32", "text", "blob_text", "0A000"),
+        // Two built-in types are no longer refused outright (layout-classes.md §13.9 item 4): the
+        // function check comes first.
+        ("i32", "text", "blob_text", "42883"),
         ("blob", "blob", "blob_id", "42P17"),
         ("blob", "text", "missing", "42883"),
         ("blob", "text", "blob_text", ""),
@@ -1248,13 +1250,14 @@ fn bytea_is_a_preloaded_type() {
             .register_operator("+", &format!("{ty}_op"), ty, ty)
             .unwrap_or_else(|e| panic!("register_operator(+, {ty}, {ty}) = {e:?}"));
     }
-    // A cast between bytea and uuid is between two built-in types.
+    // A cast between bytea and uuid is between two built-in types, and the pair has one already
+    // (layout-classes.md §13.9 item 4).
     assert_eq!(
         state_of(
             b.clone()
                 .register_cast("bytea", "uuid", "bytea_uuid", CastContext::Explicit)
         ),
-        "0A000",
+        "42710",
         "register_cast(bytea, uuid)"
     );
     let db = Database::create_memory(MemoryOptions {
@@ -1354,13 +1357,14 @@ fn integers_are_preloaded_types() {
     ] {
         b = b.register_function(f).unwrap();
     }
-    // A cast between two integers is between two built-in types.
+    // A cast between two integers is between two built-in types, and the pair has one already
+    // (layout-classes.md §13.9 item 4).
     assert_eq!(
         state_of(
             b.clone()
                 .register_cast("i32", "i64", "i32_to_i64", CastContext::Explicit)
         ),
-        "0A000",
+        "42710",
         "register_cast(i32, i64)"
     );
     let db = Database::create_memory(MemoryOptions {
@@ -1503,13 +1507,14 @@ fn temporal_types_are_preloaded_types() {
     ] {
         b = b.register_function(f).unwrap();
     }
-    // A cast between two temporal types is between two built-in types.
+    // A cast between two temporal types is between two built-in types, and the pair has one
+    // already (layout-classes.md §13.9 item 4).
     assert_eq!(
         state_of(
             b.clone()
                 .register_cast("date", "timestamp", "date_ts", CastContext::Explicit)
         ),
-        "0A000",
+        "42710",
         "register_cast(date, timestamp)"
     );
     let env = b.build();
@@ -1883,13 +1888,14 @@ fn floats_are_preloaded_types() {
     ] {
         b = b.register_function(f).unwrap();
     }
-    // A cast between two floats is between two built-in types.
+    // A cast between two floats is between two built-in types, and the pair has one already
+    // (layout-classes.md §13.9 item 4).
     assert_eq!(
         state_of(
             b.clone()
                 .register_cast("f32", "f64", "f32_to_f64", CastContext::Explicit)
         ),
-        "0A000",
+        "42710",
         "register_cast(f32, f64)"
     );
     let env = b.build();
@@ -2088,14 +2094,15 @@ fn string_types_are_preloaded_types() {
     ] {
         b = b.register_function(f).unwrap();
     }
-    // A cast between two string types is between two built-in types.
+    // A cast between two string types is between two built-in types, and the pair has one already
+    // (layout-classes.md §13.9 item 4).
     for (src, dst) in [("text", "bpchar"), ("varchar", "bpchar")] {
         assert_eq!(
             state_of(
                 b.clone()
                     .register_cast(src, dst, "text_to_bpchar", CastContext::Explicit)
             ),
-            "0A000",
+            "42710",
             "register_cast({src}, {dst})"
         );
     }
@@ -2318,12 +2325,13 @@ fn decimal_interval_are_preloaded_types() {
     ] {
         b = b.register_function(f).unwrap();
     }
-    // A cast between decimal and interval is between two built-in types.
+    // A cast between decimal and interval is between two built-in types with none: an implicit one
+    // is refused (layout-classes.md §13.9 item 4).
     for src in ["decimal", "numeric"] {
         assert_eq!(
             state_of(
                 b.clone()
-                    .register_cast(src, "interval", "dec_to_iv", CastContext::Explicit)
+                    .register_cast(src, "interval", "dec_to_iv", CastContext::Implicit)
             ),
             "0A000",
             "register_cast({src}, interval)"
@@ -2588,19 +2596,20 @@ fn json_types_are_preloaded_types() {
     ] {
         b = b.register_function(f).unwrap();
     }
-    // A cast between two json types, or text and json, is between two built-in types.
-    for (src, dst) in [
-        ("json", "jsonb"),
-        ("jsonb", "json"),
-        ("jsonpath", "json"),
-        ("text", "json"),
+    // A cast between two json types is between two built-in types: text -> json has one already,
+    // and the others name no function of their signature (layout-classes.md §13.9 item 4).
+    for (src, dst, want) in [
+        ("json", "jsonb", "42883"),
+        ("jsonb", "json", "42883"),
+        ("jsonpath", "json", "42883"),
+        ("text", "json", "42710"),
     ] {
         assert_eq!(
             state_of(
                 b.clone()
                     .register_cast(src, dst, "to_doc", CastContext::Explicit)
             ),
-            "0A000",
+            want,
             "register_cast({src}, {dst})"
         );
     }

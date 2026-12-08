@@ -1112,6 +1112,8 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "host.lane_kernels",
   // Host aggregates (extensibility.md §4.2.3).
   "host.aggregates",
+  // Host casts between two built-in types (layout-classes.md §13.9).
+  "host.builtin_casts",
   // The `# attach: <name>` directive attaches a fresh empty read-write in-memory database to the
   // running handle before the records run, so the corpus can populate + join across attachments
   // (spec/design/attached-databases.md §6). In-memory attachments cannot survive the disk reopen, so

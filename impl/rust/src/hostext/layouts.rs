@@ -516,8 +516,8 @@ fn component_of(name: &str, args: &[&str]) -> String {
 }
 
 /// Add the fourteen types, their functions, the `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag`
-/// casts, the implicit `label → text` cast, `ord64 + i64`, the six lane-kernel functions and the six
-/// aggregates to `b`.
+/// casts, the implicit `label → text` cast, the `boolean → decimal` and `i16 → boolean` casts between
+/// built-in types, `ord64 + i64`, the six lane-kernel functions and the six aggregates to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -699,6 +699,25 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         result: "ord64",
         kernel: Box::new(|args| Ok(Value::host_bool("ord64", bool_arg(&args[0])))),
     });
+    // bool_to_decimal and i16_to_bool back the casts between two built-in types (host-types.md
+    // §11.1, layout-classes.md §13.9): boolean → decimal explicit and i16 → boolean assignment, pairs
+    // with no cast in jed or PostgreSQL.
+    fs.push(Function {
+        name: "bool_to_decimal",
+        args: vec!["bool"],
+        result: "decimal",
+        kernel: Box::new(|args| {
+            Ok(Value::Decimal(crate::Decimal::from_i64(i64::from(
+                bool_arg(&args[0]),
+            ))))
+        }),
+    });
+    fs.push(Function {
+        name: "i16_to_bool",
+        args: vec!["i16"],
+        result: "bool",
+        kernel: Box::new(|args| Ok(Value::Bool(int_arg(&args[0]) != 0))),
+    });
     let (agg_hex8, agg_label) = (types[4].handle(), types[8].handle());
     for t in types {
         b = b.register_type(t)?;
@@ -719,6 +738,8 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     b = b.register_cast("step64", "i64", "step_value", CastContext::Explicit)?;
     b = b.register_cast("bool", "flag", "flag", CastContext::Assignment)?;
     b = b.register_cast("flag", "bool", "flag_value", CastContext::Explicit)?;
+    b = b.register_cast("bool", "decimal", "bool_to_decimal", CastContext::Explicit)?;
+    b = b.register_cast("i16", "bool", "i16_to_bool", CastContext::Assignment)?;
     for f in lane_functions() {
         let id = component_of(f.name, &f.args);
         let hf = HostFunction::lanes(f.name, f.args, f.result, f.kernel)

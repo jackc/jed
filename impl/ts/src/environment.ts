@@ -378,11 +378,13 @@ export class EnvironmentBuilder {
     return this;
   }
 
-  // registerCast registers a cast between a host type and another type, computed by a registered
-  // host function taking exactly the source and returning the target (host-types.md §5.2). A
-  // registered cast replaces the text input/output cast of the same pair. 42704 for an unknown type,
-  // 0A000 when neither type is a host type, 42P17 when they are the same, 42883 when no such function
-  // is registered, 42710 when the cast is already registered.
+  // registerCast registers a cast, computed by a registered host function taking exactly the source
+  // and returning the target (host-types.md §5.2). A cast between two built-in types is accepted for a
+  // pair with no cast in the explicit and assignment contexts (layout-classes.md §13.9 item 4). A
+  // registered cast replaces the text input/output cast of the same pair. Checked in this order: 42704
+  // for an unknown type, 42P17 when the types are the same, 42883 when no such function is registered,
+  // 42710 when the pair already has a cast (built-in or registered), and 0A000 for an implicit cast
+  // between two built-in types.
   registerCast(spec: HostCastSpec): this {
     registerHostCast(this.contents.hosts, this.contents.functions, spec);
     return this;
