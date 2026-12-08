@@ -51,6 +51,12 @@ import {
   I32_HOST,
   I64_HOST,
   INTERVAL_HOST,
+  columnStorable,
+  HOST_KIND_CLASS,
+  HOST_KIND_NOT_COMPARABLE,
+  JSON_HOST,
+  JSONB_HOST,
+  JSONPATH_HOST,
   parseTypeInput,
   preloadedNamed,
   preloadedOfScalar,
@@ -63,6 +69,7 @@ import {
 } from "../src/host_type.ts";
 import { colTypeHost, hostColType, scalarColType, storeColType } from "../src/catalog.ts";
 import {
+  ALL_SCALAR_TYPES,
   arrayT,
   hostT,
   scalarT,
@@ -76,6 +83,11 @@ import {
   typeIsFloat,
   typeIsInteger,
   typeIsInterval,
+  typeEquatable,
+  typeIsJson,
+  typeIsJsonb,
+  typeIsJsonPath,
+  scalarIsKeyable,
   typeIsTextLike,
   typeKeyScalar,
   typeScalar,
@@ -89,12 +101,15 @@ import {
   float64Value,
   intValue,
   intervalValue,
+  jsonValue,
   render,
   textValue,
   timestamptzValue,
   timestampValue,
 } from "../src/value.ts";
 import { LAYOUT_CLASSES } from "../src/layout_gen.ts";
+import { hasEquality } from "../src/layout.ts";
+import { ginElementAdmitted } from "../src/executor.ts";
 import { specPath } from "./tomlmini.ts";
 import { bytesEqual } from "./util.ts";
 
@@ -2642,6 +2657,397 @@ test("decimal and interval are preloaded types", () => {
       "da is numeric(5,2)[]",
     );
     assert.ok(cols[9]!.type.kind === "host" && cols[9]!.type.name === "n64", "n");
+  }
+});
+
+// json, jsonb and jsonpath are the preloaded types of classes varbytes, jsonb and varbytes
+// (layout-classes.md §13.7 7j): their names are built-in names, their values stay inline and are never
+// host values or bodies (bytea shares json's and jsonpath's class and is held as a body), json and
+// jsonpath are not comparable by their entries' rule, a host function over json or jsonb receives the
+// inline value of a string literal, each type's identity is its own, and jsonpath's entry records its
+// staged not-storable limitation (7j item 2). Mirrors Go's TestJSONTypesArePreloadedTypes.
+test("json, jsonb and jsonpath are preloaded types", () => {
+  for (const [e, st, code, cls, comparable] of [
+    [JSON_HOST, "json", 18, "varbytes", false],
+    [JSONB_HOST, "jsonb", 19, "jsonb", true],
+    [JSONPATH_HOST, "jsonpath", 20, "varbytes", false],
+  ] as const) {
+    assert.ok(
+      e.preloaded() &&
+        e.inline &&
+        e.scalar === st &&
+        e.typeCode === code &&
+        e.cls === cls &&
+        e.name === st &&
+        e.family === st,
+      `${st}: entry`,
+    );
+    assert.equal(e.typeCode, typeCodeForScalar(st), `${st}: stable code`);
+    assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
+    assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
+    assert.equal(preloadedNamed(st), null, `${st}: not named as a body-held type`);
+    assert.ok(e.category === "U" && !e.preferred, `${st}: category`);
+    // Comparability is the entry's rule, read from the type's scalars.toml row (7j item 3).
+    assert.ok(
+      e.comparable === comparable &&
+        !e.customKey &&
+        e.kind === (comparable ? HOST_KIND_CLASS : HOST_KIND_NOT_COMPARABLE) &&
+        hasEquality(st) === comparable,
+      `${st}: comparable`,
+    );
+    // Only jsonpath records the staged limitation (7j item 2).
+    assert.equal(e.notStorable, st === "jsonpath", `${st}: notStorable`);
+    assert.equal(columnStorable(st), st !== "jsonpath", `${st}: columnStorable`);
+    // The catalog binding names the entry; every scalar reader reads the entry's own scalar.
+    const dt = scalarT(st);
+    assert.ok(dt.kind === "scalar" && dt.scalar === st && dt.entry === e, `${st}: Type`);
+    assert.equal(typeScalar(dt), st);
+    assert.equal(typeAsScalar(dt), st);
+    assert.ok(
+      !typeIsTextLike(dt) &&
+        !typeIsBytea(dt) &&
+        !typeIsCollatable(dt) &&
+        typeIsJson(dt) === (st === "json") &&
+        typeIsJsonb(dt) === (st === "jsonb") &&
+        typeIsJsonPath(dt) === (st === "jsonpath") &&
+        typeEquatable(dt) === comparable,
+      `${st}: scalar predicates`,
+    );
+    assert.equal(typeCanonicalName(dt), st);
+    assert.equal(hostT(e), dt, `${st}: hostT`);
+    assert.deepStrictEqual(hostColType(e), scalarColType(st), `${st}: hostColType`);
+    assert.equal(colTypeHost(hostColType(e)), null, `${st}: stored inline`);
+    assert.equal(sigType([], st), st, `${st}: signature`);
+    const at = arrayT(dt);
+    assert.ok(at.kind === "array" && at.elem === dt && !typeHasHost(at), `${st}: array type`);
+  }
+  // Every other built-in scalar is storable; no host may claim jsonb's class, varbytes is open
+  // (7j item 5).
+  for (const st of ALL_SCALAR_TYPES) {
+    assert.equal(columnStorable(st), st !== "jsonpath", `${st}: columnStorable`);
+  }
+  assert.ok(
+    !LAYOUT_CLASSES.find((c) => c.name === "jsonb")!.host &&
+      !HOST_CLASS_CODE_OK.has(JSONB_HOST.classCode) &&
+      HOST_CLASS_CODE_OK.has(JSON_HOST.classCode),
+    "jsonb's class is open to host types, or varbytes is not",
+  );
+  // The gates over the equality rule (7j item 3): the key scalars are those with an equality but
+  // jsonb, and a GIN element is admitted by having an equality (jsonb included).
+  for (const st of ALL_SCALAR_TYPES) {
+    const json = st === "json" || st === "jsonb" || st === "jsonpath";
+    assert.equal(scalarIsKeyable(st), !json, `${st}: keyable`);
+    assert.equal(
+      ginElementAdmitted(scalarColType(st)),
+      st !== "json" && st !== "jsonpath",
+      `${st}: GIN element`,
+    );
+  }
+  // json's input is json_in: well-formedness checked, the text kept verbatim (json.md §4).
+  for (const text of [' {"b":1, "a" : [1, 2.50], "b": 2} ', '"\\u0000"', "[]"]) {
+    const v = parseTypeInput(JSON_HOST, text);
+    assert.ok(v.kind === "json" && v.text === text, `json input ${text}`);
+    assert.equal(JSON_HOST.stringOutput!(v.text), text, `json output ${text}`);
+  }
+  assert.throws(
+    () => parseTypeInput(JSON_HOST, "{bad"),
+    (err: unknown) =>
+      err instanceof EngineError &&
+      err.code() === "22P02" &&
+      err.message.endsWith("invalid input syntax for type json") &&
+      err.detail === 'Token "bad" is invalid.',
+    "json input {bad",
+  );
+  // jsonb's input is jsonb_in (the canonicalized node tree), its output jsonb_out (json.md §2,
+  // §6.2).
+  for (const [text, want] of [
+    [' {"b":1, "a" : [1, 2.50], "b": 2} ', '{"a": [1, 2.50], "b": 2}'],
+    ['"s"', '"s"'],
+    ["[]", "[]"],
+  ] as const) {
+    const v = parseTypeInput(JSONB_HOST, text);
+    assert.ok(v.kind === "jsonb" && render(v) === want, `jsonb input ${text}`);
+    assert.equal(JSONB_HOST.jsonbOutput!(v.node), want, `jsonb output ${text}`);
+  }
+  assert.throws(
+    () => parseTypeInput(JSONB_HOST, "{bad"),
+    (err: unknown) =>
+      err instanceof EngineError &&
+      err.code() === "22P02" &&
+      err.message.endsWith("invalid input syntax for type json"),
+    "jsonb input {bad",
+  );
+  assert.equal(
+    stateOf(() => parseTypeInput(JSONB_HOST, '"\\u0000"')),
+    "22P05",
+    "jsonb NUL",
+  );
+  // Both inputs gate the nesting depth (json.md §6.4): 256 levels pass, 257 are 54001.
+  for (const e of [JSON_HOST, JSONB_HOST]) {
+    assert.equal(
+      stateOf(() => parseTypeInput(e, "[".repeat(256) + "]".repeat(256))),
+      "",
+      `${e.name} depth 256`,
+    );
+    assert.equal(
+      stateOf(() => parseTypeInput(e, "[".repeat(257) + "]".repeat(257))),
+      "54001",
+      `${e.name} depth 257`,
+    );
+  }
+  // jsonpath's input is the compiler (jsonpath_in), its output the canonical text (jsonpath.md §2).
+  for (const [text, want] of [
+    ["$.a", '$."a"'],
+    ["lax $.a[*]", '$."a"[*]'],
+    ["strict $", "strict $"],
+  ] as const) {
+    const v = parseTypeInput(JSONPATH_HOST, text);
+    assert.ok(v.kind === "jsonpath" && v.text === want, `jsonpath input ${text}`);
+    assert.equal(JSONPATH_HOST.stringOutput!(v.text), want, `jsonpath output ${text}`);
+  }
+  assert.throws(
+    () => parseTypeInput(JSONPATH_HOST, "$.a ? ("),
+    (err: unknown) =>
+      err instanceof EngineError &&
+      err.code() === "42601" &&
+      err.message.endsWith("invalid jsonpath: unexpected end of input"),
+    "jsonpath input $.a ? (",
+  );
+  assert.throws(
+    () => parseTypeInput(JSONPATH_HOST, ""),
+    (err: unknown) =>
+      err instanceof EngineError &&
+      err.code() === "22P02" &&
+      err.message.endsWith('invalid input syntax for type jsonpath: ""'),
+    "jsonpath input empty",
+  );
+  // json is never jsonb, text or bytea, nor jsonpath json, though json, jsonpath, text and bytea
+  // share a class; only bytea is held as a body.
+  for (const [x, y] of [
+    ["json", "jsonb"],
+    ["json", "text"],
+    ["json", "bytea"],
+    ["json", "jsonpath"],
+    ["jsonpath", "text"],
+  ] as const) {
+    assert.ok(
+      scalarT(x) !== scalarT(y) &&
+        sigType([], x) !== sigType([], y) &&
+        preloadedOfScalar(x) !== preloadedOfScalar(y),
+      `${x} shares an identity with ${y}`,
+    );
+  }
+  const enc = (s: string): Uint8Array => UTF8.encode(s);
+  const dec = (b: Uint8Array): string => UTF8_DECODE.decode(b);
+  const b: EnvironmentBuilder = Environment.builder();
+  for (const name of ["json", "jsonb", "jsonpath"]) {
+    assert.equal(
+      stateOf(() => b.registerType({ name, componentId: "test/t", input: enc, output: dec })),
+      "42710",
+      `registerType(${name})`,
+    );
+    assert.ok(builtinTypeName(name), `${name} is a built-in name`);
+    assert.notEqual(scalarTypeFromName(name), undefined, `${name} names a scalar`);
+  }
+  b.registerType({ name: "hv", componentId: "test/hv", input: enc, output: dec });
+  const saw: Record<string, string> = {};
+  for (const [name, arg] of [
+    ["json_kind", "json"],
+    ["jsonb_kind", "jsonb"],
+    ["jsonpath_kind", "jsonpath"],
+  ] as const) {
+    b.registerFunction({
+      name,
+      argTypes: [arg],
+      result: "text",
+      kernel: (a) => {
+        saw[name] = a[0]!.kind;
+        return textValue(render(a[0]!));
+      },
+    });
+  }
+  b.registerFunction({
+    name: "to_doc",
+    argTypes: ["text"],
+    result: "json",
+    kernel: (a) => jsonValue(render(a[0]!)),
+  });
+  // A cast between two json types is between two built-in types.
+  for (const [source, target] of [
+    ["json", "jsonb"],
+    ["jsonb", "json"],
+    ["jsonpath", "json"],
+    ["text", "json"],
+  ]) {
+    assert.equal(
+      stateOf(() =>
+        b.registerCast({
+          source: source!,
+          target: target!,
+          function: "to_doc",
+          context: "explicit",
+        }),
+      ),
+      "0A000",
+      `registerCast(${source}, ${target})`,
+    );
+  }
+  const env = b.build();
+  const create =
+    "CREATE TABLE t (id i32 PRIMARY KEY, a json, b jsonb, aa json[], ba jsonb[], h hv)";
+  const path = join(scratch, "json_preloaded.jed");
+  let db = createDatabase(path, { skipFsync: true, environment: env });
+  db.execute(create);
+  db.execute(
+    `INSERT INTO t VALUES (1, '{"k": 1, "k": 2}', '{"z": 1, "a": 2}', '{"[1]"}', ` +
+      `ARRAY['{"x":1}'::jsonb], 'h1')`,
+  );
+  db.close();
+  db = openDatabase(path, { environment: env });
+  try {
+    // A string literal argument reaches a host function over json, jsonb or jsonpath as the inline
+    // value its input reads.
+    for (const [q, fn, want, kind] of [
+      [`SELECT json_kind('{"x" : 1}')`, "json_kind", '{"x" : 1}', "json"],
+      [`SELECT jsonb_kind('{"y": 2, "a": 1}')`, "jsonb_kind", '{"a": 1, "y": 2}', "jsonb"],
+      ["SELECT jsonpath_kind('$.a')", "jsonpath_kind", '$."a"', "jsonpath"],
+    ] as const) {
+      delete saw[fn];
+      assert.equal(run(db, q), want, q);
+      assert.equal(saw[fn], kind, `${q}: the inline value`);
+    }
+    // A json-, jsonb- or jsonpath-typed expression argument does not resolve, as before the entries
+    // (resolvedToScalar has no case for them; the TODO.md follow-on of layout-classes step 6a).
+    for (const q of [
+      "SELECT json_kind(a) FROM t",
+      `SELECT json_kind('{"x" : 1}'::json)`,
+      "SELECT jsonb_kind(b) FROM t",
+      "SELECT jsonpath_kind('$.a'::jsonpath)",
+    ]) {
+      assert.match(run(db, q), /^ERROR 42883:/, q);
+    }
+    const one = (sql: string): Value => [...db.query(sql)][0]![0]!;
+    const doc = one("SELECT to_doc('[1]')");
+    assert.ok(doc.kind === "json" && doc.text === "[1]", "to_doc: the inline json");
+    for (const [q, kind] of [
+      ["SELECT a FROM t", "json"],
+      ["SELECT b FROM t", "jsonb"],
+      ["SELECT aa[1] FROM t", "json"],
+      ["SELECT ba[1] FROM t", "jsonb"],
+    ] as const) {
+      assert.equal(one(q).kind, kind, q);
+    }
+    // json and jsonpath are not comparable (42883, today's texts); a host varbytes type compared
+    // with or stored into a json type answers as before (7j item 6).
+    for (const [sql, code] of [
+      ["SELECT a = a FROM t", "42883"],
+      ["SELECT h = a FROM t", "42883"],
+      ["SELECT a = h FROM t", "42883"],
+      ["SELECT DISTINCT a FROM t", "42883"],
+      ["SELECT '$.a'::jsonpath = '$.a'::jsonpath", "42883"],
+      ["SELECT h = b FROM t", "42804"],
+      ["SELECT b = h FROM t", "42804"],
+      ["UPDATE t SET a = h", "42804"],
+      ["UPDATE t SET b = h", "42804"],
+      ["UPDATE t SET h = a", "42804"],
+      ["UPDATE t SET h = b", "42804"],
+      ["SELECT h::json FROM t", "42804"],
+      ["SELECT b::hv FROM t", "42804"],
+    ] as const) {
+      assert.ok(run(db, sql).startsWith(`ERROR ${code}:`), `${sql}: ${run(db, sql)}`);
+    }
+    assert.match(
+      run(db, "SELECT a = a FROM t"),
+      /operator does not exist: json is not comparable$/,
+      "json = json",
+    );
+    // A jsonpath table column stays 0A000 with today's text, however it is declared (7j item 2);
+    // the domain itself is admitted.
+    assert.equal(run(db, "CREATE DOMAIN dp AS jsonpath"), "", "CREATE DOMAIN dp AS jsonpath");
+    for (const sql of [
+      "CREATE TABLE p (a jsonpath)",
+      "ALTER TABLE t ADD COLUMN p jsonpath",
+      "CREATE TABLE p AS SELECT '$.a'::jsonpath AS a",
+      "CREATE MATERIALIZED VIEW p AS SELECT '$.a'::jsonpath AS a",
+      "CREATE TABLE p (a dp)",
+      "ALTER TABLE t ADD COLUMN p dp",
+    ]) {
+      assert.match(run(db, sql), /^ERROR 0A000: .*a jsonpath column is not supported yet$/, sql);
+    }
+    // A jsonpath array element, composite field or domain base is admitted, holds only NULL, and a
+    // value assigned to it answers today's error (42804 for an array column, 42846 for a field).
+    for (const sql of [
+      "CREATE TABLE pa (id i32 PRIMARY KEY, a jsonpath[], d dp[])",
+      "INSERT INTO pa VALUES (1, NULL, NULL), (2, ARRAY[NULL::jsonpath], NULL)",
+      "CREATE TYPE pc AS (x jsonpath, y dp)",
+      "CREATE TABLE pt (id i32 PRIMARY KEY, c pc)",
+      "INSERT INTO pt VALUES (1, NULL), (2, ROW(NULL, NULL))",
+    ]) {
+      assert.equal(run(db, sql), "", sql);
+    }
+    assert.match(
+      run(db, "INSERT INTO pa VALUES (3, ARRAY['$.a'::jsonpath], NULL)"),
+      /^ERROR 42804:/,
+      "a jsonpath array value",
+    );
+    assert.match(
+      run(db, "INSERT INTO pt VALUES (3, ROW('$.a'::jsonpath, NULL))"),
+      /^ERROR 42846:/,
+      "a jsonpath field value",
+    );
+    assert.equal(
+      run(db, "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"),
+      "i32; json; jsonb; json[]; jsonb[]; hv",
+      "jed_columns types",
+    );
+    // DDL over the names answers as over any built-in type name (here bool).
+    for (const ddl of [
+      "DROP TYPE %s",
+      "ALTER TYPE %s ADD VALUE 'x'",
+      "ALTER TYPE %s RENAME TO z",
+      "CREATE TYPE %s AS ENUM ('a')",
+    ]) {
+      const want = stateOf(() => db.execute(ddl.replace("%s", "bool")));
+      for (const name of ["json", "jsonb", "jsonpath"]) {
+        assert.equal(
+          stateOf(() => db.execute(ddl.replace("%s", name))),
+          want,
+          `${ddl} ${name}`,
+        );
+      }
+    }
+  } finally {
+    db.close();
+  }
+  // After a reopen the jsonpath element, field and domain base keep their type and their NULLs.
+  db = openDatabase(path, { environment: env });
+  try {
+    assert.equal(run(db, "SELECT a, d FROM pa ORDER BY id"), "NULL|NULL; {NULL}|NULL");
+    assert.equal(run(db, "SELECT (c).x FROM pt ORDER BY id"), "NULL; NULL");
+    assert.equal(
+      run(db, "SELECT type FROM jed_columns WHERE table_name = 'pa' ORDER BY ordinal"),
+      "i32; jsonpath[]; dp[]",
+    );
+  } finally {
+    db.close();
+  }
+  // The column types after DDL and after a reopen: each is bound to its own preloaded entry.
+  const eng = new Engine(env);
+  execute(eng, create);
+  const reloaded = loadEngine(toImage(eng, 4096, 1n), env);
+  for (const table of [eng.table("t")!, reloaded.table("t")!]) {
+    const cols = table.columns;
+    for (const [i, want] of [
+      [1, "json"],
+      [2, "jsonb"],
+    ] as const) {
+      const ty = cols[i]!.type;
+      assert.equal(ty, scalarT(want), `${cols[i]!.name}: type`);
+      assert.ok(ty.kind === "scalar" && ty.entry === preloadedOfScalar(want), cols[i]!.name);
+      const at = cols[i + 2]!.type;
+      assert.ok(at.kind === "array" && at.elem === scalarT(want), `${cols[i + 2]!.name}: type`);
+    }
+    assert.ok(cols[5]!.type.kind === "host" && cols[5]!.type.name === "hv", "h");
   }
 });
 

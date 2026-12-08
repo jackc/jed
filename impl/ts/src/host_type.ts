@@ -13,7 +13,7 @@
 
 import { encodeBool, encodeInt, encodeTerminated } from "./encoding.ts";
 import { EngineError, engineError } from "./errors.ts";
-import { LAYOUT_CLASSES, type LayoutClass, SCALAR_LAYOUTS } from "./layout_gen.ts";
+import { LAYOUT_CLASSES, type LayoutClass, RULE_NONE, SCALAR_LAYOUTS } from "./layout_gen.ts";
 import { ALL_SCALAR_TYPES, type ScalarType, scalarTypeFromName } from "./types.ts";
 import { parseUuid, renderUuid } from "./uuid.ts";
 import { decodeByteaLiteral, renderByteaHex } from "./bytea.ts";
@@ -25,6 +25,7 @@ import type { ResolvedType } from "./executor.ts";
 import type { Decimal } from "./decimal.ts";
 import type { Interval } from "./interval.ts";
 import type { Typmod } from "./resolve.ts";
+import type { JsonNode } from "./json.ts";
 
 // HostTypeInput parses a host type's text form into its canonical body; it throws to fail. A thrown
 // EngineError is raised as is; anything else is SQLSTATE 22P02 (invalid input syntax for type NAME).
@@ -262,9 +263,9 @@ export interface HostOperatorSpec {
 // Preload is what makes an entry one of jed's preloaded types (host-types.md §2.2): its stable type
 // code (uuid = 8), the catalog family its intrinsic functions, operators and casts name, the
 // family's scalar (the ScalarType the catalog and the type code name), and whether its values keep
-// their built-in inline form (the integers, the temporal types, boolean, the floats, the string
-// types, decimal and interval, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4, 7f item 3,
-// 7g item 5, 7h) rather than being host values (uuid, bytea).
+// their built-in inline form (every preloaded type but uuid and bytea, layout-classes.md §13.7 7b
+// item 6, 7c item 4, 7d item 4, 7f item 3, 7g item 5, 7h item 5, 7j item 6) rather than being host
+// values (uuid, bytea).
 export type Preload = { typeCode: number; family: string; scalar: ScalarType; inline?: boolean };
 
 // HostTypeEntry is a registered host type, or a placeholder for a persisted identity the environment
@@ -298,11 +299,20 @@ export class HostTypeEntry {
   // binary32 value.
   readonly floatInput: ((text: string) => number) | null;
   readonly floatOutput: ((v: number) => string) | null;
-  // A preloaded string type's input and output (layout-classes.md §13.7 7g; null otherwise): its
-  // values stay inline ({kind: "text"}, {kind: "bpchar"}), never bodies like bytea's (the same
-  // class), so they have no API type.
+  // The input and output of a preloaded type whose inline value is a string (layout-classes.md §13.7
+  // 7g, 7j; null otherwise): text, bpchar, json and jsonpath. Their values stay inline ({kind:
+  // "text"}, {kind: "bpchar"}, {kind: "json"}, {kind: "jsonpath"}), never bodies like bytea's (the
+  // same class), so they have no API type.
   readonly stringInput: ((text: string) => string) | null;
   readonly stringOutput: ((v: string) => string) | null;
+  // The preloaded jsonb's input and output (layout-classes.md §13.7 7j; null otherwise): its values
+  // stay inline ({kind: "jsonb"}), and no host type claims the class, so they have no API type.
+  readonly jsonbInput: ((text: string) => JsonNode) | null;
+  readonly jsonbOutput: ((v: JsonNode) => string) | null;
+  // notStorable is a staged limitation of the preloaded jsonpath alone (layout-classes.md §13.7 7j
+  // item 2): a table column of the type is 0A000 until the storable jsonpath column lands. It is not
+  // a property a host can register (every host type is storable); false for every other type.
+  readonly notStorable: boolean;
   // The preloaded decimal's and interval's input and output (layout-classes.md §13.7 7h; null
   // otherwise): their values stay inline ({kind: "decimal"}, {kind: "interval"}), and no host type
   // claims either class, so they have no API type.
@@ -329,11 +339,9 @@ export class HostTypeEntry {
   readonly typeCode: number;
   readonly family: string;
   readonly scalar: ScalarType | null;
-  // inline marks a preloaded type whose values keep their built-in inline form (the integers, the
-  // temporal types, boolean, the floats, the string types, decimal and interval, layout-classes.md
-  // §13.7 7b item 6, 7c item 4, 7d item 4, 7f item 3, 7g item 5, 7h): a value is never a host value,
-  // and
-  // the type's catalog binding is a scalar Type carrying this entry (types.ts scalarT), which every
+  // inline marks a preloaded type whose values keep their built-in inline form (every preloaded type
+  // but uuid and bytea, layout-classes.md §13.7 7b item 6, 7c item 4, 7d item 4, 7f item 3, 7g item
+  // 5, 7h item 5, 7j item 6): a value is never a host value, and the type's catalog binding is a scalar Type carrying this entry (types.ts scalarT), which every
   // scalar reader reads as the scalar it is. The type is never on the host-type path (kind "host").
   readonly inline: boolean;
   // How the type compares (host-types.md §2.3), as its descriptor's flags bits 0–4 record it, and a
@@ -380,6 +388,8 @@ export class HostTypeEntry {
     decimalIO: PreloadedDecimalIO | null = null,
     intervalIO: PreloadedIntervalIO | null = null,
     widthOfTypmod: WidthOfTypmod | null = null,
+    jsonbIO: PreloadedJsonbIO | null = null,
+    notStorable = false,
   ) {
     this.name = name;
     this.componentId = componentId;
@@ -404,6 +414,9 @@ export class HostTypeEntry {
     this.intervalInput = intervalIO?.input ?? null;
     this.intervalOutput = intervalIO?.output ?? null;
     this.widthOfTypmod = widthOfTypmod;
+    this.jsonbInput = jsonbIO?.input ?? null;
+    this.jsonbOutput = jsonbIO?.output ?? null;
+    this.notStorable = notStorable;
     this.cls = HOST_CLASS_OF_CODE.get(layout.classCode) ?? "varbytes";
     this.isInt = this.cls === "int16" || this.cls === "int32" || this.cls === "int64";
     this.isBool = this.cls === "bool";
@@ -527,6 +540,10 @@ export class HostTypeEntry {
         ? null
         : { input: this.intervalInput, output: this.intervalOutput },
       this.widthOfTypmod,
+      this.jsonbInput === null || this.jsonbOutput === null
+        ? null
+        : { input: this.jsonbInput, output: this.jsonbOutput },
+      this.notStorable,
     );
   }
 
@@ -1057,9 +1074,118 @@ function preloadedDecimalIntervalType(s: "decimal" | "interval", typeCode: numbe
 export const DECIMAL_HOST: HostTypeEntry = preloadedDecimalIntervalType("decimal", 6);
 export const INTERVAL_HOST: HostTypeEntry = preloadedDecimalIntervalType("interval", 11);
 
+// jsonInputHook, jsonbInputHook, jsonbOutputHook and jsonpathInputHook are json_in (validateJson: the
+// well-formedness check, the text kept verbatim), jsonb_in and jsonb_out (jsonbIn, jsonbOut) and
+// jsonpath_in (the jsonpath compiler and its canonical render), set by kernels.ts, which imports
+// their owners and this module (jsonpath.ts imports kernels.ts, so host_type.ts importing it would
+// close an import cycle).
+let jsonInputHook: ((text: string) => void) | null = null;
+let jsonbInputHook: ((text: string) => JsonNode) | null = null;
+let jsonbOutputHook: ((v: JsonNode) => string) | null = null;
+let jsonpathInputHook: ((text: string) => string) | null = null;
+
+export function setJsonHooks(
+  jsonInput: (text: string) => void,
+  jsonbInput: (text: string) => JsonNode,
+  jsonbOutput: (v: JsonNode) => string,
+  jsonpathInput: (text: string) => string,
+): void {
+  jsonInputHook = jsonInput;
+  jsonbInputHook = jsonbInput;
+  jsonbOutputHook = jsonbOutput;
+  jsonpathInputHook = jsonpathInput;
+}
+
+// PreloadedJsonbIO is the preloaded jsonb's input and output (HostTypeEntry.jsonbInput,
+// jsonbOutput).
+type PreloadedJsonbIO = { input: (text: string) => JsonNode; output: (v: JsonNode) => string };
+
+// preloadedJsonType builds a preloaded json type (layout-classes.md §13.7 7j): its class, category
+// and preferred flag from its scalars.toml row (each of category U, not preferred), and its
+// comparability from the row's rules: json and jsonpath, whose equality and order are `none`, are not
+// comparable (§13.3 item 4, 7j item 3), jsonb compares by its class. json's input is json_in (the
+// well-formedness check with its 22P02 and 54001 texts, the text kept verbatim, json.md §4, §6.2,
+// §6.4), its output the text; jsonb's are jsonb_in (the canonicalized node tree with its 22P02,
+// 22P05 and 54001 texts) and jsonb_out (the canonical rendering, json.md §2, §6.2); jsonpath's input
+// is jsonpath_in (the compiler with its 42601, 22P02 and 0A000 texts; no casing table, as the
+// type-level input reads no environment, jsonpath.md §2, §8) and its output the canonical text
+// (§2.3). jsonpath's entry records its staged limitation (notStorable, 7j item 2).
+function preloadedJsonType(s: "json" | "jsonb" | "jsonpath", typeCode: number): HostTypeEntry {
+  const row = SCALAR_LAYOUTS.find((r) => r.id === s)!;
+  const kind =
+    row.equality === RULE_NONE && row.order === RULE_NONE
+      ? HOST_KIND_NOT_COMPARABLE
+      : HOST_KIND_CLASS;
+  let stringIO: PreloadedStringIO | null = null;
+  let jsonbIO: PreloadedJsonbIO | null = null;
+  if (s === "json") {
+    stringIO = {
+      input: (text: string): string => {
+        jsonInputHook!(text);
+        return text;
+      },
+      output: (v: string): string => v,
+    };
+  } else if (s === "jsonpath") {
+    stringIO = {
+      input: (text: string): string => jsonpathInputHook!(text),
+      output: (v: string): string => v,
+    };
+  } else {
+    jsonbIO = {
+      input: (text: string): JsonNode => jsonbInputHook!(text),
+      output: (v: JsonNode): string => jsonbOutputHook!(v),
+    };
+  }
+  return new HostTypeEntry(
+    s,
+    "jed",
+    0,
+    null,
+    null,
+    null,
+    "",
+    { classCode: HOST_CLASS_CODE.get(row.class)!, width: row.param, gist: false, kind },
+    null,
+    null,
+    { typeCode, family: s, scalar: s, inline: true },
+    null,
+    row.category,
+    row.preferred,
+    null,
+    null,
+    null,
+    stringIO,
+    null,
+    null,
+    null,
+    jsonbIO,
+    s === "jsonpath",
+  );
+}
+
+// JSON_HOST, JSONB_HOST and JSONPATH_HOST are the preloaded json types (layout-classes.md §13.7 7j,
+// host-types.md §2.2), entered seventeenth to nineteenth, of classes varbytes, jsonb and varbytes,
+// persisted as stable type codes 18, 19 and 20. Like the integers' their values stay inline ({kind:
+// "json"}, {kind: "jsonb"}, {kind: "jsonpath"}), never held as bodies like bytea's (json's and
+// jsonpath's class), so the entries are type-level only: no engine path calls this input or output,
+// and the operators, functions, casts, the jsonpath compiler and evaluator and the GIN jsonb_ops
+// terms stay intrinsic (7j item 4). No host may claim the class jsonb (`host = false`).
+export const JSON_HOST: HostTypeEntry = preloadedJsonType("json", 18);
+export const JSONB_HOST: HostTypeEntry = preloadedJsonType("jsonb", 19);
+export const JSONPATH_HOST: HostTypeEntry = preloadedJsonType("jsonpath", 20);
+
+// columnStorable reports a scalar a table column may be declared of: every built-in scalar but one
+// whose preloaded entry records the staged not-storable limitation (jsonpath, layout-classes.md
+// §13.7 7j item 2). Read by the DDL that declares a column, never per value.
+export function columnStorable(s: ScalarType): boolean {
+  const e = preloadedOfScalar(s);
+  return e === null || !e.notStorable;
+}
+
 // preloadedOfScalar is the preloaded type the catalog family of scalar s names (UUID_HOST for
-// "uuid", BYTEA_HOST for "bytea", the integers', the temporal types', boolean's, the floats', the
-// string types', decimal's and interval's for theirs), or null.
+// "uuid", BYTEA_HOST for "bytea", and every other built-in scalar's inline entry for its own), or
+// null.
 export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   switch (s) {
     case "boolean":
@@ -1094,6 +1220,12 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
       return DECIMAL_HOST;
     case "interval":
       return INTERVAL_HOST;
+    case "json":
+      return JSON_HOST;
+    case "jsonb":
+      return JSONB_HOST;
+    case "jsonpath":
+      return JSONPATH_HOST;
     default:
       return null;
   }
@@ -1101,16 +1233,16 @@ export function preloadedOfScalar(s: ScalarType): HostTypeEntry | null {
 
 // bodyPreloadedOfScalar is preloadedOfScalar for a preloaded type whose values are host values
 // (uuid, bytea), or null: the scalar its family names runs on the host-type path. An inline preloaded
-// type (an integer, a temporal type, boolean, a float, a string type, decimal, interval) keeps its
-// scalar on every value path; text and bpchar share bytea's class but are never bodies (layout-classes.md §13.7 7g item 5).
+// type (every other built-in scalar) keeps its scalar on every value path; text, bpchar, json and
+// jsonpath share bytea's class but are never bodies (layout-classes.md §13.7 7g item 5, 7j item 6).
 export function bodyPreloadedOfScalar(s: ScalarType): HostTypeEntry | null {
   return s === "uuid" ? UUID_HOST : s === "bytea" ? BYTEA_HOST : null;
 }
 
 // preloadedNamed is the body-held preloaded type named name (its canonical name; neither has an
-// alias), or null. The integers, the temporal types, boolean, the floats, the string types, decimal
-// and interval are named through scalarTypeFromName (their aliases included) and answer as the
-// built-in scalar there.
+// alias), or null. Every other built-in scalar (the integers, the temporal types, boolean, the floats,
+// the string types, decimal, interval and the json types) is named through scalarTypeFromName (its
+// aliases included) and answers as the built-in scalar there.
 export function preloadedNamed(name: string): HostTypeEntry | null {
   return name === "uuid" ? UUID_HOST : name === "bytea" ? BYTEA_HOST : null;
 }
@@ -1588,11 +1720,13 @@ export function parseHost(e: HostTypeEntry, text: string): HostValue {
 }
 
 // parseTypeInput runs a type entry's input over text: a host-path type's (parseHost), or an inline
-// preloaded type's, whose value is its own scalar's inline form (layout-classes.md §13.7 7b–7h): an
+// preloaded type's, whose value is its own scalar's inline form (layout-classes.md §13.7 7b–7j): an
 // integer's int2in/int4in/int8in with its 22P02 and 22003 texts, a temporal type's date_in/time_in/
 // timestamp_in/timestamptz_in with its 22007 and 22008 texts, boolean's boolin with its 22P02, a
 // float's float4in/float8in with its 22P02 and 22003, a string type's textin/bpcharin with its 22021,
-// decimal's numeric_in with its 22P02 and 22003, interval's interval_in with its 22007 and 22008.
+// decimal's numeric_in with its 22P02 and 22003, interval's interval_in with its 22007 and 22008,
+// json's json_in with its 22P02 and 54001, jsonb's jsonb_in with its 22P02, 22P05 and 54001,
+// jsonpath's jsonpath_in with its 42601, 22P02 and 0A000.
 export function parseTypeInput(e: HostTypeEntry, text: string): Value {
   if (!e.inline) return parseHost(e, text);
   if (e.isBool) return { kind: "bool", value: e.boolInput!(text) };
@@ -1603,11 +1737,23 @@ export function parseTypeInput(e: HostTypeEntry, text: string): Value {
     return e.scalar === "f32" ? { kind: "f32", value: Math.fround(f) } : { kind: "f64", value: f };
   }
   if (e.stringInput !== null) {
-    // A preloaded string type's value is its own scalar's, never a body (layout-classes.md §13.7
-    // 7g): bytea shares the class, text and bpchar do not share its form.
+    // A preloaded string-valued type's value is its own scalar's, never a body (layout-classes.md
+    // §13.7 7g, 7j): bytea shares the class, text, bpchar, json and jsonpath do not share its form.
     const s = e.stringInput(text);
-    return e.scalar === "bpchar" ? { kind: "bpchar", text: s } : { kind: "text", text: s };
+    switch (e.scalar) {
+      case "bpchar":
+        return { kind: "bpchar", text: s };
+      case "json":
+        return { kind: "json", text: s };
+      case "jsonpath":
+        return { kind: "jsonpath", text: s };
+      default:
+        return { kind: "text", text: s };
+    }
   }
+  // The preloaded jsonb's value is its own scalar's, never a host value (layout-classes.md §13.7
+  // 7j); no host type claims the class.
+  if (e.jsonbInput !== null) return { kind: "jsonb", node: e.jsonbInput(text) };
   // The preloaded decimal's and interval's values are their own scalars' (layout-classes.md §13.7
   // 7h); no host type claims either class.
   if (e.decimalInput !== null) return { kind: "decimal", dec: e.decimalInput(text) };

@@ -158,9 +158,12 @@ fn stats_hash(bytes: &[u8]) -> u64 {
     hash ^ (hash >> 31)
 }
 
+/// Whether a column type has a distribution (statistics.md §4): not a container, not a scalar
+/// without an equality (`json`, `jsonpath`: layout-classes.md §13.3 item 4), and not `jsonb`, which
+/// has an equality and no distribution form yet — kept by name (§13.7 7j item 3).
 pub(crate) fn distribution_eligible(ty: &Type) -> bool {
     match ty {
-        Type::Scalar(ScalarType::Json | ScalarType::Jsonb | ScalarType::JsonPath) => false,
+        Type::Scalar(s) if !s.has_equality() || *s == ScalarType::Jsonb => false,
         // An enum keys its facts by sort key (statistics.md §4.1, enum.md §6).
         Type::Scalar(_) | Type::Range(_) | Type::Enum(_) | Type::Host(_) => true,
         Type::Composite(_) | Type::Array(_) | Type::Record(_) => false,

@@ -251,32 +251,15 @@ impl ScalarType {
         matches!(self, ScalarType::Jsonb)
     }
 
-    /// Whether this scalar has an order-preserving **key** encoding (spec/design/encoding.md §2):
-    /// every scalar **except** `json`/`jsonb`/`jsonpath` (json is never comparable; the jsonb key
-    /// is authored but deferred, §2.13; jsonpath has no key). Used by the composite key gate (§2.15)
-    /// and the container-element gates — a composite field or an array element of a non-keyable
-    /// scalar makes the whole key `0A000`. Explicit inclusion so a new scalar opts in deliberately;
-    /// mirrors the `Type`-level [`is_keyable_scalar`](crate::executor::is_keyable_scalar).
+    /// Whether this scalar has an order-preserving **key** encoding (spec/design/encoding.md §2): a
+    /// scalar with an equality (`json` and `jsonpath` have none and so no key, layout-classes.md
+    /// §13.3 item 4), except `jsonb`, whose key is authored but deferred (§2.13) — kept by name
+    /// (layout-classes.md §13.7 7j item 3). Used by the composite key gate (§2.15) and the
+    /// container-element gates — a composite field or an array element of a non-keyable scalar
+    /// makes the whole key `0A000`. Mirrors the `Type`-level
+    /// [`is_keyable_scalar`](crate::executor::is_keyable_scalar).
     pub fn is_keyable(self) -> bool {
-        matches!(
-            self,
-            ScalarType::Int16
-                | ScalarType::Int32
-                | ScalarType::Int64
-                | ScalarType::Text
-                | ScalarType::Bpchar
-                | ScalarType::Bool
-                | ScalarType::Decimal
-                | ScalarType::Bytea
-                | ScalarType::Uuid
-                | ScalarType::Timestamp
-                | ScalarType::Timestamptz
-                | ScalarType::Interval
-                | ScalarType::Float32
-                | ScalarType::Float64
-                | ScalarType::Date
-                | ScalarType::Time
-        )
+        self.has_equality() && self != ScalarType::Jsonb
     }
 
     /// Whether this is the `f32` (binary32) type.
@@ -645,10 +628,12 @@ impl Type {
 
     /// The `Type` of scalar `s`: the scalar, except that the scalars the `uuid` and `bytea` catalog
     /// families name are the preloaded `uuid` and `bytea` types (host-types.md §2.2,
-    /// layout-classes.md §13.7). An inline preloaded type's catalog type (an integer's, a temporal
-    /// type's, `boolean`'s, a float's, a string type's, `decimal`'s, `interval`'s) is its own
-    /// scalar, which names its entry ([`crate::host_type::preloaded_of_scalar`]): its values stay
-    /// inline, so it never runs on the host path (§13.7 7b–7h). `text` and `bpchar` share `bytea`'s class but not its body form.
+    /// layout-classes.md §13.7). Every other built-in scalar's catalog type (an integer's, a
+    /// temporal type's, `boolean`'s, a float's, a string type's, `decimal`'s, `interval`'s, a json
+    /// type's) is its own scalar, which names its inline preloaded entry
+    /// ([`crate::host_type::preloaded_of_scalar`]): its values stay inline, so it never runs on the
+    /// host path (§13.7 7b–7j). `text`, `bpchar`, `json` and `jsonpath` share `bytea`'s class but
+    /// not its body form.
     pub(crate) fn of_scalar(s: ScalarType) -> Type {
         match s {
             ScalarType::Uuid => Type::uuid(),
@@ -658,9 +643,8 @@ impl Type {
     }
 
     /// The catalog type of host type entry `e`: the host path, except that an inline preloaded
-    /// type's catalog type (an integer's, a temporal type's, `boolean`'s, a float's, a string
-    /// type's, `decimal`'s, `interval`'s) is its own scalar (never its class's carrier), bound to
-    /// the entry (layout-classes.md §13.7 7b–7h).
+    /// type's catalog type (every built-in scalar's but `uuid`'s and `bytea`'s) is its own scalar
+    /// (never its class's carrier), bound to the entry (layout-classes.md §13.7 7b–7j).
     pub(crate) fn of_entry(e: &crate::host_type::HostEntry) -> Type {
         match e.inline_scalar() {
             Some(s) => Type::Scalar(s),

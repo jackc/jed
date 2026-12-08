@@ -1583,9 +1583,9 @@ pub(crate) fn hash_join_keyable_type(ty: &Type) -> bool {
     }
 }
 
+/// A scalar a hash join may key on: one with an equality (layout-classes.md §13.3 item 4: `json`
+/// and `jsonpath` have none), but not `jsonb`, which has an equality and no hash form yet — kept by
+/// name (§13.7 7j item 3).
 fn hash_join_keyable_scalar(ty: ScalarType) -> bool {
-    !matches!(
-        ty,
-        ScalarType::Json | ScalarType::Jsonb | ScalarType::JsonPath
-    )
+    ty.has_equality() && ty != ScalarType::Jsonb
 }

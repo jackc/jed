@@ -262,6 +262,7 @@ import {
   classKeyWidth,
   classString,
   classVariable,
+  hasEquality,
   isClass,
   keyIsBodyFixed,
 } from "./layout.ts";
@@ -397,8 +398,9 @@ export function typeCodeForScalar(ty: ScalarType): number {
       return 18;
     case "jsonb":
       return 19;
-    // jsonpath reserves type code 20, but is literal-only this slice (no storable column), so this
-    // code is never written to disk yet — a storable jsonpath column is a P1a follow-on.
+    // jsonpath: type code 20. A jsonpath table column is not storable yet (layout-classes.md §13.7 7j
+    // item 2), so the code is written only as an array element, composite field or domain base type,
+    // which holds only NULL — a storable jsonpath column is a P1a follow-on.
     case "jsonpath":
       return 20;
     // bpchar (spec/design/bpchar.md §8, format v60): a text-shaped body and typmod slot.
@@ -449,7 +451,7 @@ function scalarForTypeCode(code: number): ScalarType | undefined {
       return "json";
     case 19:
       return "jsonb";
-    // jsonpath reserves code 20 (non-storable this slice, so never actually decoded off disk).
+    // jsonpath: code 20 (an element, field or domain base type only; layout-classes.md §13.7 7j item 2).
     case 20:
       return "jsonpath";
     default:
@@ -4993,7 +4995,9 @@ function statisticsDistributionEligible(type: Type): boolean {
     type.kind === "enum" ||
     // A host type's facts are its bodies' bytea facts (host-types.md §8).
     type.kind === "host" ||
-    (type.scalar !== "json" && type.scalar !== "jsonb" && type.scalar !== "jsonpath")
+    // Not a scalar without an equality (json, jsonpath: layout-classes.md §13.3 item 4), and not
+    // jsonb, which has an equality and no distribution form yet — kept by name (§13.7 7j item 3).
+    (hasEquality(type.scalar) && type.scalar !== "jsonb")
   );
 }
 

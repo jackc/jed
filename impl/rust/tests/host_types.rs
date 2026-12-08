@@ -2419,6 +2419,295 @@ fn decimal_interval_are_preloaded_types() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// json, jsonb and jsonpath are the seventeenth to nineteenth preloaded types (layout-classes.md
+/// §13.7 7j): their names are built-in names, their values stay inline and are never host values
+/// or bodies, json and jsonpath are not comparable (42883 with today's texts), a host varbytes type
+/// compared with or stored into one answers as before (7j item 6), a jsonpath table column stays
+/// 0A000 however it is declared while a jsonpath array element or composite field is admitted and
+/// holds only NULL (7j item 2), and a reopen keeps json, jsonb, json[] and jsonb[]. A host function
+/// over json or jsonb receives the inline value of a literal argument; Rust's answers today for a
+/// json- or jsonb-typed expression argument and for any jsonpath argument (42883) are pinned as
+/// they are. The entries themselves are src/host_type.rs `json_types_are_preloaded_entries`.
+/// Mirrors impl/go TestJSONTypesArePreloadedTypes.
+#[test]
+fn json_types_are_preloaded_types() {
+    let input = |s: &str| -> jed::Result<Vec<u8>> { Ok(s.as_bytes().to_vec()) };
+    let output = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let b = Environment::builder();
+    for name in ["json", "jsonb", "jsonpath"] {
+        assert_eq!(
+            state_of(
+                b.clone()
+                    .register_type(HostType::new(name, "test/t", input, output))
+            ),
+            "42710",
+            "register_type({name})"
+        );
+        assert!(
+            jed::types::ScalarType::from_name(name).is_some(),
+            "{name} is a scalar name"
+        );
+        assert!(
+            jed::host_type::builtin_type_name(name),
+            "{name} is a built-in name"
+        );
+    }
+    let saw = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let (seen_json, seen_jsonb, seen_path) = (saw.clone(), saw.clone(), saw.clone());
+    let mut b = b
+        .register_type(HostType::new("hv", "test/hv", input, output))
+        .unwrap();
+    for f in [
+        HostFunction::new(
+            "json_kind",
+            vec!["json"],
+            "text",
+            Box::new(move |a: &[Value]| {
+                seen_json.lock().unwrap().push(a[0].clone());
+                Ok(Value::Text(a[0].render()))
+            }),
+        ),
+        HostFunction::new(
+            "jsonb_kind",
+            vec!["jsonb"],
+            "text",
+            Box::new(move |a: &[Value]| {
+                seen_jsonb.lock().unwrap().push(a[0].clone());
+                Ok(Value::Text(a[0].render()))
+            }),
+        ),
+        HostFunction::new(
+            "jsonpath_kind",
+            vec!["jsonpath"],
+            "text",
+            Box::new(move |a: &[Value]| {
+                seen_path.lock().unwrap().push(a[0].clone());
+                Ok(Value::Text(a[0].render()))
+            }),
+        ),
+        HostFunction::new(
+            "to_doc",
+            vec!["text"],
+            "json",
+            Box::new(|a: &[Value]| Ok(Value::Json(a[0].render()))),
+        ),
+    ] {
+        b = b.register_function(f).unwrap();
+    }
+    // A cast between two json types, or text and json, is between two built-in types.
+    for (src, dst) in [
+        ("json", "jsonb"),
+        ("jsonb", "json"),
+        ("jsonpath", "json"),
+        ("text", "json"),
+    ] {
+        assert_eq!(
+            state_of(
+                b.clone()
+                    .register_cast(src, dst, "to_doc", CastContext::Explicit)
+            ),
+            "0A000",
+            "register_cast({src}, {dst})"
+        );
+    }
+    let env = b.build();
+    let path = tmp("json_preloaded.jed");
+    let db = Database::create(
+        &path,
+        CreateOptions {
+            open: OpenOptions {
+                environment: env.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id i32 PRIMARY KEY, a json, b jsonb, aa json[], ba jsonb[], h hv)",
+        r#"INSERT INTO t VALUES (1, '{"k": 1, "k": 2}', '{"z": 1, "a": 2}', '{"[1]"}', ARRAY['{"x":1}'::jsonb], 'h1')"#,
+    ] {
+        assert_eq!(run(&db, sql), "", "{sql}");
+    }
+    db.close().unwrap();
+
+    let db = open(&path, env);
+    let one = |sql: &str| -> Value {
+        let mut s = db.session(SessionOptions::default());
+        match s.query_outcome(sql, &[]) {
+            Ok(Outcome::Query { mut rows, .. }) => rows.remove(0).remove(0),
+            other => panic!("{sql}: {other:?}"),
+        }
+    };
+    // A host function over json or jsonb receives the inline value of a literal argument.
+    saw.lock().unwrap().clear();
+    assert_eq!(
+        one(r#"SELECT json_kind('{"x" : 1}')"#),
+        Value::Text(r#"{"x" : 1}"#.into())
+    );
+    assert_eq!(
+        one(r#"SELECT jsonb_kind('{"y": 2, "a": 1}')"#),
+        Value::Text(r#"{"a": 1, "y": 2}"#.into())
+    );
+    {
+        let seen = saw.lock().unwrap();
+        assert!(
+            seen.len() == 2
+                && matches!(&seen[0], Value::Json(s) if s == r#"{"x" : 1}"#)
+                && matches!(seen[1], Value::Jsonb(_)),
+            "the arguments are the inline json and jsonb: {seen:?}"
+        );
+    }
+    let v = one("SELECT to_doc('[1]')");
+    assert_eq!(v, Value::Json("[1]".into()));
+    assert_eq!(v.host_type_name(), None);
+    // Rust's answers today, pinned (cf. layout-classes step 6a in TODO.md): a json- or jsonb-typed
+    // expression argument and a jsonpath argument reach no host function.
+    for sql in [
+        "SELECT json_kind(a) FROM t",
+        r#"SELECT json_kind('{"x" : 1}'::json)"#,
+        "SELECT jsonb_kind(b) FROM t",
+        "SELECT jsonpath_kind('$.a')",
+        "SELECT jsonpath_kind('$.a'::jsonpath)",
+    ] {
+        assert_eq!(exec_state(&db, sql, &[]), "42883", "{sql}");
+    }
+    assert!(saw.lock().unwrap().len() == 2, "no further call");
+    for sql in [
+        "SELECT a FROM t",
+        "SELECT b FROM t",
+        "SELECT aa[1] FROM t",
+        "SELECT ba[1] FROM t",
+    ] {
+        let v = one(sql);
+        assert!(
+            matches!(v, Value::Json(_) | Value::Jsonb(_)),
+            "{sql} = {v:?}, want an inline json value"
+        );
+        assert_eq!(v.host_type_name(), None, "{sql}");
+        assert_eq!(v.host_body(), None, "{sql}");
+    }
+    // json and jsonpath are not comparable (42883, today's texts); a host varbytes type compared
+    // with or stored into a json type answers as before (7j item 6).
+    for (sql, want) in [
+        (
+            "SELECT a = a FROM t",
+            "ERROR 42883: operator does not exist: json is not comparable",
+        ),
+        (
+            "SELECT h = a FROM t",
+            "ERROR 42883: operator does not exist: json is not comparable",
+        ),
+        (
+            "SELECT a = h FROM t",
+            "ERROR 42883: operator does not exist: json is not comparable",
+        ),
+        (
+            "SELECT DISTINCT a FROM t",
+            "ERROR 42883: could not identify an equality operator for type json",
+        ),
+        (
+            "SELECT '$.a'::jsonpath = '$.a'::jsonpath",
+            "ERROR 42883: operator does not exist: jsonpath is not comparable",
+        ),
+        (
+            "SELECT h = b FROM t",
+            "ERROR 42804: cannot compare a jsonb value with a value of a different type",
+        ),
+        (
+            "SELECT b = h FROM t",
+            "ERROR 42804: cannot compare a jsonb value with a value of a different type",
+        ),
+    ] {
+        assert_eq!(run(&db, sql), want, "{sql}");
+    }
+    for sql in [
+        "UPDATE t SET a = h",
+        "UPDATE t SET b = h",
+        "UPDATE t SET h = a",
+        "UPDATE t SET h = b",
+        "SELECT h::json FROM t",
+        "SELECT b::hv FROM t",
+    ] {
+        assert_eq!(exec_state(&db, sql, &[]), "42804", "{sql}");
+    }
+    // A jsonpath table column stays 0A000 with today's text, however it is declared (7j item 2).
+    assert_eq!(run(&db, "CREATE DOMAIN dp AS jsonpath"), "");
+    for sql in [
+        "CREATE TABLE p (a jsonpath)",
+        "ALTER TABLE t ADD COLUMN p jsonpath",
+        "CREATE TABLE p AS SELECT '$.a'::jsonpath AS a",
+        "CREATE MATERIALIZED VIEW p AS SELECT '$.a'::jsonpath AS a",
+        "CREATE TABLE p (a dp)",
+        "ALTER TABLE t ADD COLUMN p dp",
+    ] {
+        assert_eq!(
+            run(&db, sql),
+            "ERROR 0A000: a jsonpath column is not supported yet",
+            "{sql}"
+        );
+    }
+    // A jsonpath array element or composite field is admitted, as today, and holds only NULL:
+    // assigning a jsonpath value is 42804 for an array column, 42846 for a composite field.
+    for (sql, want) in [
+        ("CREATE TABLE pa (id i32 PRIMARY KEY, a jsonpath[])", ""),
+        ("INSERT INTO pa VALUES (1, NULL)", ""),
+        ("INSERT INTO pa VALUES (2, ARRAY['$.a'::jsonpath])", "42804"),
+        (r#"INSERT INTO pa VALUES (3, '{"$.a"}')"#, "42804"),
+        ("CREATE TYPE cp AS (x i32, j jsonpath)", ""),
+        ("CREATE TABLE pc (id i32 PRIMARY KEY, c cp)", ""),
+        ("INSERT INTO pc VALUES (1, ROW(1, NULL))", ""),
+        (
+            "INSERT INTO pc VALUES (2, ROW(1, '$.a'::jsonpath))",
+            "42846",
+        ),
+    ] {
+        assert_eq!(exec_state(&db, sql, &[]), want, "{sql}");
+    }
+    assert_eq!(run(&db, "SELECT a FROM pa"), "NULL");
+    assert_eq!(run(&db, "SELECT (c).j FROM pc"), "NULL");
+    // The column types after the reopen: each is its own scalar.
+    {
+        use jed::types::{ScalarType, Type};
+        let t = db.table("t").expect("table t");
+        let c = &t.columns;
+        for (i, ty) in [
+            (1, Type::Scalar(ScalarType::Json)),
+            (2, Type::Scalar(ScalarType::Jsonb)),
+            (3, Type::Array(Box::new(Type::Scalar(ScalarType::Json)))),
+            (4, Type::Array(Box::new(Type::Scalar(ScalarType::Jsonb)))),
+        ] {
+            assert_eq!(c[i].ty, ty, "column {}", c[i].name);
+            assert!(!c[i].ty.is_host(), "column {}", c[i].name);
+        }
+    }
+    assert_eq!(
+        run(
+            &db,
+            "SELECT type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"
+        ),
+        "i32; json; jsonb; json[]; jsonb[]; hv"
+    );
+    // DDL over the names answers as over any built-in type name (here bool).
+    for ddl in [
+        "DROP TYPE {}",
+        "ALTER TYPE {} ADD VALUE 'x'",
+        "ALTER TYPE {} RENAME TO z",
+        "CREATE TYPE {} AS ENUM ('a')",
+    ] {
+        let want = exec_state(&db, &ddl.replace("{}", "bool"), &[]);
+        for name in ["json", "jsonb", "jsonpath"] {
+            let got = exec_state(&db, &ddl.replace("{}", name), &[]);
+            assert_eq!(
+                got, want,
+                "{ddl}: {name} answers {got:?}, bool answers {want:?}"
+            );
+        }
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_file(&path);
+}
+
 /// boolean is the tenth preloaded type, of class bool (layout-classes.md §13.7 7d): its names are
 /// built-in names, its values stay inline and are never host values, a host function over it
 /// receives the inline value, and a host type of the bool class is not boolean. The entry itself

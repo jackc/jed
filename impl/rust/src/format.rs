@@ -655,8 +655,9 @@ pub(crate) fn type_code_for_scalar(ty: ScalarType) -> u8 {
         // 14 (composite) / 15 (array) / 17 (range) are container element-type codes, not scalars.
         ScalarType::Json => 18,
         ScalarType::Jsonb => 19,
-        // `jsonpath` reserves type code 20, but is literal-only this slice (no storable column), so
-        // this code is never written to disk yet — a storable jsonpath column is a P1a follow-on.
+        // `jsonpath`: type code 20. A jsonpath table column is not storable yet (layout-classes.md
+        // §13.7 7j item 2), so the code is written only as an array element, composite field or
+        // domain base type, which holds only NULL — a storable jsonpath column is a P1a follow-on.
         ScalarType::JsonPath => 20,
         // `bpchar` (spec/design/bpchar.md §8, format v60): a text-shaped body and typmod slot.
         ScalarType::Bpchar => 23,
@@ -996,7 +997,7 @@ fn scalar_for_type_code(code: u8) -> Option<ScalarType> {
         16 => Some(ScalarType::Date),
         18 => Some(ScalarType::Json),
         19 => Some(ScalarType::Jsonb),
-        // `jsonpath` reserves code 20 (non-storable this slice, so never actually decoded off disk).
+        // `jsonpath`: code 20 (an element, field or domain base type only; 7j item 2).
         20 => Some(ScalarType::JsonPath),
         23 => Some(ScalarType::Bpchar),
         24 => Some(ScalarType::Time),

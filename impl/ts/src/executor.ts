@@ -509,6 +509,7 @@ import {
   BYTEA_HOST,
   BYTEA_RT,
   byteaHostValue,
+  columnStorable,
   isByteaValue,
   encodeHostKey,
   hostCarrier,
@@ -685,7 +686,6 @@ import {
   isFixedWidth,
   ALL_SCALAR_TYPES,
   btreeOpclass,
-  scalarIsKeyable,
   typeCustomKeyUnavailable,
 } from "./types.ts";
 import { StmtRng } from "./seam.ts";
@@ -8283,8 +8283,9 @@ export class Engine {
       } else if (scalarTypeFromName(def.typeName) !== undefined) {
         const [s, d, vl, tm] = resolveTypeAndTypmod(def.typeName, def.typeMod);
         // jsonpath is literal-only this slice (P1a) — a jsonpath COLUMN is 0A000, like a J0-stage
-        // json column (a storable jsonpath is a follow-on).
-        if (s === "jsonpath") {
+        // json column (a storable jsonpath is a follow-on): the staged limitation its preloaded entry
+        // records (layout-classes.md §13.7 7j item 2).
+        if (!columnStorable(s)) {
           throw engineError("feature_not_supported", "a jsonpath column is not supported yet");
         }
         colType = scalarT(s);
@@ -12460,7 +12461,8 @@ export class Engine {
       type = rangeT(scalarT(elementScalar(rangeByName(def.typeName)!)));
     } else if (scalarTypeFromName(def.typeName) !== undefined) {
       const [scalar, d, vl, tm] = resolveTypeAndTypmod(def.typeName, def.typeMod);
-      if (scalar === "jsonpath")
+      // jsonpath's staged limitation (layout-classes.md §13.7 7j item 2).
+      if (!columnStorable(scalar))
         throw engineError("feature_not_supported", "a jsonpath column is not supported yet");
       type = scalarT(scalar);
       decimal = d;
@@ -40305,7 +40307,9 @@ export function ginElementAdmitted(elem: ColType): boolean {
     case "scalar":
       // A host element of any class: its terms are its class's (layout-classes.md §13.1).
       if (elem.host) return true;
-      return elem.scalar === "jsonb" || scalarIsKeyable(elem.scalar);
+      // Every key scalar, and jsonb (its key is authored, encoding.md §2.13): every scalar with an
+      // equality (json and jsonpath have none, layout-classes.md §13.3 item 4; §13.7 7j item 3).
+      return hasEquality(elem.scalar);
     case "enum":
       return true;
     case "composite":

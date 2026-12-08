@@ -6056,8 +6056,9 @@ pub(crate) fn exclusion_pair_conflicts(
 /// (§4.3). An enum, composite, or `jsonb` term is its key cut at 128 bytes (§4.6).
 pub(crate) fn gin_element_admitted(elem: &ColType) -> bool {
     match elem {
-        ColType::Scalar(ScalarType::Jsonb) => true,
-        ColType::Scalar(s) => s.is_keyable(),
+        // Every key scalar, and `jsonb` (its key is authored, §4.6): every scalar with an equality
+        // (`json` and `jsonpath` have none, layout-classes.md §13.3 item 4; §13.7 7j item 3).
+        ColType::Scalar(s) => s.has_equality(),
         ColType::Enum(_) => true,
         // A host element of any class: its terms are its class's (layout-classes.md §13.1).
         ColType::Host(_) => true,

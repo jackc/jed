@@ -250,7 +250,9 @@ fn ctas_column_type(name: &str, rt: &ResolvedType) -> Result<Type> {
     reject_pseudo_type(name, rt)?;
     let ty = type_from_resolved(rt)?;
     let supported = match &ty {
-        Type::Scalar(s) => *s != ScalarType::JsonPath,
+        // A scalar whose preloaded entry records it not storable: jsonpath (layout-classes.md
+        // §13.7 7j item 2).
+        Type::Scalar(s) => s.column_storable(),
         Type::Array(e) => matches!(
             **e,
             Type::Scalar(_) | Type::Composite(_) | Type::Enum(_) | Type::Host(_)

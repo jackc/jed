@@ -56,6 +56,7 @@ import {
   rtIsBytea,
   setBoolInputHook,
   setDecimalIntervalHooks,
+  setJsonHooks,
   setFloatInputHook,
   setStringInputHook,
   setIntInputHook,
@@ -80,7 +81,7 @@ import {
   parseIntervalTypmod,
   renderInterval,
 } from "./interval.ts";
-import { jsonbIn, validateJson } from "./json.ts";
+import { jsonbIn, jsonbOut, validateJson } from "./json.ts";
 import { compile as jsonPathCompile, render as jsonPathRender } from "./jsonpath.ts";
 export function widthBucketNumeric(
   op: Decimal,
@@ -1441,6 +1442,13 @@ setDecimalIntervalHooks(
   (s: string): Decimal => parseDecimalLiteral(s).checkCap(),
   parseInterval,
   renderInterval,
+);
+
+// The preloaded json types' input and output (layout-classes.md §13.7 7j): json_in is validateJson
+// (the text kept verbatim), jsonb_in and jsonb_out are jsonbIn and jsonbOut, and jsonpath_in is the
+// compiler and its canonical render, as the typed-literal input reads them.
+setJsonHooks(validateJson, jsonbIn, jsonbOut, (s: string): string =>
+  jsonPathRender(jsonPathCompile(s, undefined)),
 );
 
 // floatTextHasNonzeroDigit reports whether a finite float literal's mantissa (the text before any

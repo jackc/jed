@@ -16,6 +16,7 @@ use crate::decimal::Decimal;
 use crate::error::{EngineError, Result};
 use crate::executor::Typmod;
 use crate::interval::Interval;
+use crate::json::JsonNode;
 use crate::layout_gen::LayoutClass;
 use crate::sqlstate::SqlState;
 use crate::types::ScalarType;
@@ -53,13 +54,24 @@ pub(crate) type FloatInput = Arc<dyn Fn(&str) -> Result<f64> + Send + Sync>;
 /// an `f32`'s value narrowed on the way out.
 pub(crate) type FloatOutput = Arc<dyn Fn(f64) -> String + Send + Sync>;
 
-/// A preloaded string type's text input (layout-classes.md §13.7 7g): `textin`/`bpcharin`, the
-/// UTF-8 check (`22021`) over the text as written. Crate-private: its values stay inline
-/// ([`Value::Text`], [`Value::Bpchar`]), never bodies, so it has no API type.
+/// The text input of a preloaded type whose inline value is a string (layout-classes.md §13.7 7g,
+/// 7j): `textin`/`bpcharin`, the UTF-8 check (`22021`) over the text as written; `json_in`, the
+/// well-formedness check with the text kept verbatim; `jsonpath_in`, the compiler and the canonical
+/// render. Crate-private: its values stay inline ([`Value::Text`], [`Value::Bpchar`],
+/// [`Value::Json`], [`Value::JsonPath`]), never bodies, so it has no API type.
 pub(crate) type StringInput = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
 
-/// A preloaded string type's text output: `textout`/`bpcharout`, the text itself.
+/// A preloaded string-valued type's text output: `textout`/`bpcharout`/`json_out`/`jsonpath_out`,
+/// the text itself.
 pub(crate) type StringOutput = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// The preloaded `jsonb`'s text input (layout-classes.md §13.7 7j): `jsonb_in`, the canonicalized
+/// node tree. Crate-private: its values stay inline ([`Value::Jsonb`]) and no host type claims the
+/// class `jsonb`, so it has no API type.
+pub(crate) type JsonbInput = Arc<dyn Fn(&str) -> Result<JsonNode> + Send + Sync>;
+
+/// The preloaded `jsonb`'s text output: `jsonb_out`, the canonical rendering.
+pub(crate) type JsonbOutput = Arc<dyn Fn(&JsonNode) -> String + Send + Sync>;
 
 /// The preloaded `decimal`'s text input (layout-classes.md §13.7 7h): `numeric_in` with no typmod,
 /// the decimal literal parse plus the unconstrained value caps. Crate-private: its values stay
@@ -590,8 +602,9 @@ pub struct HostTypeEntry {
     /// binary32 value.
     pub(crate) float_input: Option<FloatInput>,
     pub(crate) float_output: Option<FloatOutput>,
-    /// A preloaded string type's input and output (layout-classes.md §13.7 7g): `text` and `bpchar`
-    /// share `bytea`'s class but not its body form, so these, not `input`/`output`, are theirs.
+    /// The input and output of a preloaded type whose inline value is a string (layout-classes.md
+    /// §13.7 7g, 7j): `text`, `bpchar`, `json` and `jsonpath` share `bytea`'s class but not its body
+    /// form, so these, not `input`/`output`, are theirs.
     pub(crate) string_input: Option<StringInput>,
     pub(crate) string_output: Option<StringOutput>,
     /// The preloaded `decimal`'s and `interval`'s input and output (layout-classes.md §13.7 7h):
@@ -601,6 +614,14 @@ pub struct HostTypeEntry {
     pub(crate) decimal_output: Option<DecimalOutput>,
     pub(crate) interval_input: Option<IntervalInput>,
     pub(crate) interval_output: Option<IntervalOutput>,
+    /// The preloaded `jsonb`'s input and output (layout-classes.md §13.7 7j): its values stay inline
+    /// ([`Value::Jsonb`]), and no host type claims the class, so they have no API type.
+    pub(crate) jsonb_input: Option<JsonbInput>,
+    pub(crate) jsonb_output: Option<JsonbOutput>,
+    /// A staged limitation of the preloaded `jsonpath` alone (layout-classes.md §13.7 7j item 2): a
+    /// table column of the type is `0A000` until the storable `jsonpath` column lands. Not a property
+    /// a host can register (every host type is storable); false for every other type.
+    pub(crate) not_storable: bool,
     /// The type's rule from a declared typmod to a table column's stored slot width
     /// ([`WidthOfTypmod`]; layout-classes.md §14 item 11, §13.7 7h item 2). Only the preloaded
     /// `decimal` has one; `None` for every other type.
@@ -656,6 +677,9 @@ impl HostTypeEntry {
             decimal_output: None,
             interval_input: None,
             interval_output: None,
+            jsonb_input: None,
+            jsonb_output: None,
+            not_storable: false,
             width_of_typmod: None,
             gist: None,
             key: None,
@@ -693,8 +717,7 @@ impl HostTypeEntry {
     }
 
     /// The scalar a preloaded type's catalog family names (uuid: `ScalarType::Uuid`, bytea:
-    /// `ScalarType::Bytea`, the integers, the temporal types, `boolean`, the floats, the string
-    /// types, `decimal` and `interval` their own),
+    /// `ScalarType::Bytea`, every other built-in scalar its own),
     /// the context a sibling literal adapts to as to a built-in type (host-types.md §2.2); `None`
     /// for a host-registered type.
     pub(crate) fn family_scalar(&self) -> Option<ScalarType> {
@@ -706,14 +729,16 @@ impl HostTypeEntry {
     }
 
     /// The scalar of a preloaded type whose values keep their built-in inline form and whose catalog
-    /// type is that scalar (the integers, the temporal types, `boolean`, the floats, the string
-    /// types, `decimal` and `interval`, layout-classes.md §13.7 7b, 7c, 7d, 7f, 7g, 7h):
-    /// its values are never host values and it never runs on the host path. It is the type's own
-    /// scalar, never its class's carrier (`date` is not `i32`; `time`, `timestamp` and
-    /// `timestamptz` are not `i64`; `f32` is not `f64`; `text` and `bpchar` are not `bytea`, nor
-    /// each other; `decimal` is not `interval`, nor an integer). `None` for every other entry, `uuid` and `bytea` included (their catalog type is
-    /// the host path, their inline value forms notwithstanding): of class `varbytes`, only `bytea`
-    /// is held as a body.
+    /// type is that scalar (every built-in scalar but `uuid` and `bytea`: the integers, the temporal
+    /// types, `boolean`, the floats, the string types, `decimal`, `interval`, `json`, `jsonb` and
+    /// `jsonpath`, layout-classes.md §13.7 7b, 7c, 7d, 7f, 7g, 7h, 7j): its values are never host
+    /// values and it never runs on the host path. It is the type's own scalar, never its class's
+    /// carrier (`date` is not `i32`; `time`, `timestamp` and `timestamptz` are not `i64`; `f32` is
+    /// not `f64`; `text` and `bpchar` are not `bytea`, nor each other; `decimal` is not `interval`,
+    /// nor an integer; `json` and `jsonpath` are not `text` or `bytea`, and `json` is not `jsonb`).
+    /// `None` for every other entry, `uuid` and `bytea` included (their catalog type is the host
+    /// path, their inline value forms notwithstanding): of class `varbytes`, only `bytea` is held as
+    /// a body.
     pub(crate) fn inline_scalar(&self) -> Option<ScalarType> {
         self.inline_scalar_of(self.type_code)
     }
@@ -734,6 +759,9 @@ impl HostTypeEntry {
             BPCHAR_TYPE_CODE => Some(ScalarType::Bpchar),
             DECIMAL_TYPE_CODE => Some(ScalarType::Decimal),
             INTERVAL_TYPE_CODE => Some(ScalarType::Interval),
+            JSON_TYPE_CODE => Some(ScalarType::Json),
+            JSONB_TYPE_CODE => Some(ScalarType::Jsonb),
+            JSONPATH_TYPE_CODE => Some(ScalarType::JsonPath),
             _ => None,
         }
     }
@@ -916,6 +944,9 @@ impl HostTypeEntry {
             decimal_output: self.decimal_output.clone(),
             interval_input: self.interval_input.clone(),
             interval_output: self.interval_output.clone(),
+            jsonb_input: self.jsonb_input.clone(),
+            jsonb_output: self.jsonb_output.clone(),
+            not_storable: self.not_storable,
             width_of_typmod: self.width_of_typmod,
             gist: self.gist.clone(),
             key: self.key.clone(),
@@ -1094,6 +1125,9 @@ pub(crate) fn uuid_entry() -> &'static HostEntry {
             decimal_output: None,
             interval_input: None,
             interval_output: None,
+            jsonb_input: None,
+            jsonb_output: None,
+            not_storable: false,
             width_of_typmod: None,
             gist: None,
             key: None,
@@ -1153,6 +1187,9 @@ pub(crate) fn bytea_entry() -> &'static HostEntry {
             decimal_output: None,
             interval_input: None,
             interval_output: None,
+            jsonb_input: None,
+            jsonb_output: None,
+            not_storable: false,
             width_of_typmod: None,
             gist: None,
             key: None,
@@ -1324,6 +1361,9 @@ pub(crate) fn bool_entry() -> &'static HostEntry {
             decimal_output: None,
             interval_input: None,
             interval_output: None,
+            jsonb_input: None,
+            jsonb_output: None,
+            not_storable: false,
             width_of_typmod: None,
             gist: None,
             key: None,
@@ -1409,6 +1449,9 @@ fn preloaded_float_entry(
         decimal_output: None,
         interval_input: None,
         interval_output: None,
+        jsonb_input: None,
+        jsonb_output: None,
+        not_storable: false,
         width_of_typmod: None,
         gist: None,
         key: None,
@@ -1474,6 +1517,9 @@ fn preloaded_string_entry(s: ScalarType, type_code: u8) -> HostEntry {
         decimal_output: None,
         interval_input: None,
         interval_output: None,
+        jsonb_input: None,
+        jsonb_output: None,
+        not_storable: false,
         width_of_typmod: None,
         gist: None,
         key: None,
@@ -1546,14 +1592,90 @@ fn decimal_width_of_typmod(tm: Typmod) -> u8 {
     }
 }
 
-/// A preloaded entry with no I/O yet (`decimal`, `interval`: layout-classes.md §13.7 7h): its class,
-/// category and preferred flag from its scalar's layout row.
+/// The stable type codes of `json`, `jsonb` and `jsonpath` (format.md), the codes their preloaded
+/// entries persist by (layout-classes.md §13.7 7j): never a code-25 descriptor.
+pub(crate) const JSON_TYPE_CODE: u8 = 18;
+pub(crate) const JSONB_TYPE_CODE: u8 = 19;
+pub(crate) const JSONPATH_TYPE_CODE: u8 = 20;
+
+/// The preloaded `json`, `jsonb` and `jsonpath` (layout-classes.md §13.7 7j, host-types.md §2.2),
+/// from their scalars.toml rows (category `U`, not preferred): `json` of class `varbytes` and
+/// `jsonpath` of class `varbytes`, both not comparable (their rows' `equality` and `order` are
+/// `none`, which [`preloaded_scalar_entry`] reads), and `jsonb` of its own class `jsonb`, entered
+/// seventeenth to nineteenth after `interval`. Their input and output are `json_in` / `json_out`
+/// ([`crate::json::validate_json`]: the well-formedness check with its `22P02` texts and the `54001`
+/// nesting gate, the text kept verbatim, json.md §4, §6.2), `jsonb_in` / `jsonb_out`
+/// ([`crate::json::jsonb_in`]: the canonicalized node tree with its `22P02` and `22P05` texts;
+/// [`crate::json::jsonb_out`]: the canonical rendering, json.md §2, §6.2) and `jsonpath_in` /
+/// `jsonpath_out` (the jsonpath compiler with its `42601`, `22P02` and `0A000` texts, under the
+/// ASCII casing table as the type-level input reads no environment; the canonical render,
+/// jsonpath.md §2, §2.3). `jsonpath`'s entry records its staged limitation (`not_storable`, 7j item
+/// 2). Their values stay inline ([`Value::Json`], [`Value::Jsonb`], [`Value::JsonPath`]) and their
+/// catalog type stays `Type::Scalar` of their own scalar: the entries are type-level only, and the
+/// operators, functions, casts, the jsonpath compiler and evaluator and the GIN `jsonb_ops` terms
+/// stay intrinsic (7j item 4). No host type may claim the class `jsonb`.
+pub(crate) fn json_entry() -> &'static HostEntry {
+    static JSON: OnceLock<HostEntry> = OnceLock::new();
+    JSON.get_or_init(|| {
+        let mut e = preloaded_scalar_entry(ScalarType::Json, JSON_TYPE_CODE);
+        e.string_input = Some(Arc::new(|text: &str| {
+            crate::json::validate_json(text)?;
+            Ok(text.to_string())
+        }));
+        e.string_output = Some(Arc::new(|v: &str| v.to_string()));
+        HostEntry(Arc::new(e))
+    })
+}
+
+/// The preloaded `jsonb` ([`json_entry`]).
+pub(crate) fn jsonb_entry() -> &'static HostEntry {
+    static JSONB: OnceLock<HostEntry> = OnceLock::new();
+    JSONB.get_or_init(|| {
+        let mut e = preloaded_scalar_entry(ScalarType::Jsonb, JSONB_TYPE_CODE);
+        e.jsonb_input = Some(Arc::new(crate::json::jsonb_in));
+        e.jsonb_output = Some(Arc::new(crate::json::jsonb_out));
+        HostEntry(Arc::new(e))
+    })
+}
+
+/// The preloaded `jsonpath` ([`json_entry`]).
+pub(crate) fn jsonpath_entry() -> &'static HostEntry {
+    static JSONPATH: OnceLock<HostEntry> = OnceLock::new();
+    JSONPATH.get_or_init(|| {
+        let mut e = preloaded_scalar_entry(ScalarType::JsonPath, JSONPATH_TYPE_CODE);
+        e.string_input = Some(Arc::new(|text: &str| {
+            Ok(crate::jsonpath::JsonPath::compile(text, None)?.render())
+        }));
+        e.string_output = Some(Arc::new(|v: &str| v.to_string()));
+        e.not_storable = true;
+        HostEntry(Arc::new(e))
+    })
+}
+
+impl ScalarType {
+    /// Whether a table column may be declared of this scalar: every built-in scalar but one whose
+    /// preloaded entry records the staged not-storable limitation (`jsonpath`, layout-classes.md
+    /// §13.7 7j item 2). Read by the DDL that declares a column, never per value.
+    pub(crate) fn column_storable(self) -> bool {
+        preloaded_of_scalar(self).is_none_or(|e| !e.not_storable)
+    }
+}
+
+/// A preloaded entry with no I/O yet (`decimal`, `interval`, the json types: layout-classes.md
+/// §13.7 7h, 7j): its class, category and preferred flag from its scalar's layout row. A row whose
+/// `equality` and `order` are `none` (`json`, `jsonpath`) is a not-comparable type
+/// (layout-classes.md §13.3 item 4, §13.7 7j item 3).
 fn preloaded_scalar_entry(s: ScalarType, type_code: u8) -> HostTypeEntry {
+    let row = s.layout();
+    let mut layout = HostLayout::of_class(row.class, 0);
+    if row.equality == crate::layout_gen::RULE_NONE && row.order == crate::layout_gen::RULE_NONE {
+        layout.kind = HOST_KIND_NOT_COMPARABLE;
+    }
     HostTypeEntry {
         name: s.canonical_name().to_string(),
         component_id: "jed".to_string(),
         version: 0,
-        layout: HostLayout::of_class(s.layout().class, 0),
+        layout,
         input: None,
         output: None,
         int_input: None,
@@ -1568,6 +1690,9 @@ fn preloaded_scalar_entry(s: ScalarType, type_code: u8) -> HostTypeEntry {
         decimal_output: None,
         interval_input: None,
         interval_output: None,
+        jsonb_input: None,
+        jsonb_output: None,
+        not_storable: false,
         width_of_typmod: None,
         gist: None,
         key: None,
@@ -1614,6 +1739,9 @@ fn preloaded_inline_entry(
         decimal_output: None,
         interval_input: None,
         interval_output: None,
+        jsonb_input: None,
+        jsonb_output: None,
+        not_storable: false,
         width_of_typmod: None,
         gist: None,
         key: None,
@@ -1627,12 +1755,11 @@ fn preloaded_inline_entry(
     }))
 }
 
-/// The preloaded type the catalog family of scalar `s` names (`uuid`, `bytea`, `i16`, `i32`,
-/// `i64`, `date`, `time`, `timestamp`, `timestamptz`, `boolean`, `f32`, `f64`, `text`, `bpchar`,
-/// `decimal`, `interval` — host-types.md §2.2), or `None`. A body-held one (`uuid`, `bytea`) is
-/// the catalog type itself ([`crate::types::Type::of_scalar`]); an integer's, a temporal type's,
-/// `boolean`'s, a float's, a string type's, `decimal`'s or `interval`'s catalog type is its own
-/// scalar, bound to this entry.
+/// The preloaded type the catalog family of scalar `s` names (every built-in scalar has one —
+/// host-types.md §2.2). A body-held one (`uuid`, `bytea`) is the catalog type itself
+/// ([`crate::types::Type::of_scalar`]); every other built-in scalar's catalog type (an integer's, a
+/// temporal type's, `boolean`'s, a float's, a string type's, `decimal`'s, `interval`'s, a json
+/// type's) is its own scalar, bound to this entry.
 pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
     match s {
         ScalarType::Uuid => Some(uuid_entry()),
@@ -1651,15 +1778,17 @@ pub(crate) fn preloaded_of_scalar(s: ScalarType) -> Option<&'static HostEntry> {
         ScalarType::Bpchar => Some(bpchar_entry()),
         ScalarType::Decimal => Some(decimal_entry()),
         ScalarType::Interval => Some(interval_entry()),
-        _ => None,
+        ScalarType::Json => Some(json_entry()),
+        ScalarType::Jsonb => Some(jsonb_entry()),
+        ScalarType::JsonPath => Some(jsonpath_entry()),
     }
 }
 
 /// The body-held preloaded type named `name` (the canonical name; neither `uuid` nor `bytea` has an
-/// alias), if any. The integers, the temporal types, `boolean`, the floats, the string types,
-/// `decimal` and `interval` are named through [`ScalarType::from_name`] (their aliases included;
-/// `char`/`character` through the type grammar's `bpchar`) and answer there as the built-in scalar
-/// each is bound to.
+/// alias), if any. Every other built-in scalar (the integers, the temporal types, `boolean`, the
+/// floats, the string types, `decimal`, `interval` and the json types) is named through
+/// [`ScalarType::from_name`] (its aliases included; `char`/`character` through the type grammar's
+/// `bpchar`) and answers there as the built-in scalar it is bound to.
 pub(crate) fn preloaded_named(name: &str) -> Option<&'static HostEntry> {
     match name {
         "uuid" => Some(uuid_entry()),
@@ -2332,6 +2461,9 @@ pub(crate) fn name_only_entry(name: &str) -> HostEntry {
         decimal_output: None,
         interval_input: None,
         interval_output: None,
+        jsonb_input: None,
+        jsonb_output: None,
+        not_storable: false,
         width_of_typmod: None,
         gist: None,
         key: None,
@@ -2504,15 +2636,22 @@ pub(crate) fn parse_host(e: &HostEntry, text: &str) -> Result<Value> {
         });
     }
     if let Some(input) = &e.string_input {
-        // A preloaded string type: textin/bpcharin straight to its own scalar's inline value, never
-        // a body (layout-classes.md §13.7 7g): bytea shares the class, text and bpchar do not share
-        // its form. An unbounded bpchar keeps the text as written (padding is the typmod's).
+        // A preloaded string-valued type: textin/bpcharin/json_in/jsonpath_in straight to its own
+        // scalar's inline value, never a body (layout-classes.md §13.7 7g, 7j): bytea shares the
+        // class, text, bpchar, json and jsonpath do not share its form. An unbounded bpchar keeps
+        // the text as written (padding is the typmod's).
         let s = input(text)?;
-        return Ok(if e.type_code == BPCHAR_TYPE_CODE {
-            Value::Bpchar(s)
-        } else {
-            Value::Text(s)
+        return Ok(match e.type_code {
+            BPCHAR_TYPE_CODE => Value::Bpchar(s),
+            JSON_TYPE_CODE => Value::Json(s),
+            JSONPATH_TYPE_CODE => Value::JsonPath(s),
+            _ => Value::Text(s),
         });
+    }
+    if let Some(input) = &e.jsonb_input {
+        // The preloaded jsonb: jsonb_in straight to the inline value, never a host value
+        // (layout-classes.md §13.7 7j); no host type claims the class.
+        return Ok(Value::Jsonb(input(text)?));
     }
     if let Some(input) = &e.decimal_input {
         // The preloaded decimal: numeric_in straight to the inline value, never a host value
@@ -2894,6 +3033,9 @@ impl HostTypeRegistry {
             decimal_output: None,
             interval_input: None,
             interval_output: None,
+            jsonb_input: None,
+            jsonb_output: None,
+            not_storable: false,
             width_of_typmod: None,
             gist: None,
             key: t.key,
@@ -3733,6 +3875,216 @@ mod tests {
                 registry.sig_type(other.canonical_name()).unwrap(),
                 "{other:?}"
             );
+        }
+    }
+
+    /// json, jsonb and jsonpath are the preloaded types of classes varbytes, jsonb and varbytes
+    /// (layout-classes.md §13.7 7j): their entries are type-level only, their catalog type is their
+    /// own scalar bound to the entry (json is never jsonb, text or bytea), json and jsonpath are not
+    /// comparable by their entries' rule (their scalars.toml rows' `none`), their input is json_in /
+    /// jsonb_in / jsonpath_in and their output json_out / jsonb_out / jsonpath_out, their values stay
+    /// inline, and jsonpath's entry records its staged not-storable limitation (7j item 2). With them
+    /// every built-in scalar is a preloaded type. The SQL and host-API side is tests/host_types.rs
+    /// `json_types_are_preloaded_types`. Mirrors impl/go TestJSONTypesArePreloadedTypes.
+    #[test]
+    fn json_types_are_preloaded_entries() {
+        let registry = HostTypeRegistry::default();
+        for (e, s, code, class, comparable) in [
+            (
+                json_entry(),
+                ScalarType::Json,
+                18,
+                LayoutClass::Varbytes,
+                false,
+            ),
+            (
+                jsonb_entry(),
+                ScalarType::Jsonb,
+                19,
+                LayoutClass::Jsonb,
+                true,
+            ),
+            (
+                jsonpath_entry(),
+                ScalarType::JsonPath,
+                20,
+                LayoutClass::Varbytes,
+                false,
+            ),
+        ] {
+            let name = s.canonical_name();
+            assert!(e.preloaded() && e.unavailable.is_none(), "{name}");
+            assert_eq!(e.name, name);
+            assert_eq!(e.inline_scalar(), Some(s), "{name}");
+            assert_eq!(e.family_scalar(), Some(s), "{name}");
+            assert_eq!(e.type_code, code, "{name}");
+            assert_eq!(
+                e.type_code,
+                crate::format::type_code_for_scalar(s),
+                "{name}"
+            );
+            assert_eq!(e.class(), class, "{name}");
+            assert!(s.is_class(class), "{name}");
+            assert!(!e.is_int() && !e.is_bool() && !e.is_uuid() && !e.is_bytea());
+            assert!(
+                e.input.is_none() && e.output.is_none(),
+                "{name} has no body I/O"
+            );
+            assert!(preloaded_named(name).is_none(), "{name} is not body-held");
+            assert!(
+                Arc::ptr_eq(&preloaded_of_scalar(s).unwrap().0, &e.0),
+                "{name}"
+            );
+            assert_eq!((e.category, e.preferred), (b'U', false), "{name}");
+            // Comparability is the entry's rule, read from the type's scalars.toml row (7j item 3).
+            assert_eq!(e.comparable(), comparable, "{name}");
+            assert!(!e.custom_key(), "{name}");
+            assert_eq!(s.has_equality(), comparable, "{name}");
+            // Only jsonpath records the staged limitation (7j item 2).
+            assert_eq!(e.not_storable, s == ScalarType::JsonPath, "{name}");
+            assert_eq!(s.column_storable(), s != ScalarType::JsonPath, "{name}");
+            // The catalog type is the scalar, never the host path; the signature type is the
+            // scalar; neither is text, bytea or collatable.
+            assert_eq!(Type::of_entry(e), Type::Scalar(s), "{name}");
+            assert_eq!(Type::of_scalar(s), Type::Scalar(s), "{name}");
+            let t = Type::of_scalar(s);
+            assert!(
+                !t.is_host() && !t.has_host() && !t.is_text_like() && !t.is_bytea(),
+                "{name}"
+            );
+            assert!(!t.is_collatable(), "{name}");
+            assert_eq!(t.is_json(), s == ScalarType::Json, "{name}");
+            assert_eq!(t.is_jsonb(), s == ScalarType::Jsonb, "{name}");
+            assert_eq!(t.as_scalar(), Some(s), "{name}");
+            assert_eq!(t.equatable(), comparable, "{name}");
+            assert!(!Type::Array(Box::new(t.clone())).has_host(), "{name}");
+            assert_eq!(SigType::of_entry(e), SigType::Scalar(s), "{name}");
+            assert_eq!(ScalarType::from_name(name), Some(s), "{name}");
+            assert_eq!(registry.sig_type(name).unwrap(), SigType::Scalar(s));
+            assert!(builtin_type_name(name), "{name}");
+            assert!(
+                registry.named(name).is_none(),
+                "{name} is not on the host path"
+            );
+        }
+        // No host may claim jsonb's class; varbytes is open (7j item 5).
+        assert!(!crate::layout::class_info(LayoutClass::Jsonb).host);
+        assert_eq!(
+            crate::layout::host_class_of_code(jsonb_entry().layout.code),
+            None
+        );
+        assert_eq!(
+            crate::layout::host_class_of_code(json_entry().layout.code),
+            Some(LayoutClass::Varbytes)
+        );
+        // json's input is json_in: well-formedness checked, the text kept verbatim (json.md §4).
+        let out = json_entry().string_output.as_ref().unwrap();
+        for text in [r#" {"b":1, "a" : [1, 2.50], "b": 2} "#, r#""\u0000""#, "[]"] {
+            let v = parse_host(json_entry(), text).unwrap();
+            match &v {
+                Value::Json(x) => assert_eq!(x, text, "json input {text:?}"),
+                v => panic!("json input {text:?}: {v:?}"),
+            }
+            assert_eq!(v.render(), text, "json input {text:?}");
+            assert_eq!(out(text), text, "json output {text:?}");
+            assert_eq!(v.host_type_name(), None, "json input {text:?}");
+        }
+        let err = parse_host(json_entry(), "{bad").unwrap_err();
+        assert_eq!(err.code(), "22P02");
+        assert_eq!(err.message, "invalid input syntax for type json");
+        assert_eq!(err.detail.as_deref(), Some(r#"Token "bad" is invalid."#));
+        // jsonb's input is jsonb_in (the canonicalized node tree), its output jsonb_out (json.md
+        // §2, §6.2).
+        let out = jsonb_entry().jsonb_output.as_ref().unwrap();
+        for (text, want) in [
+            (
+                r#" {"b":1, "a" : [1, 2.50], "b": 2} "#,
+                r#"{"a": [1, 2.50], "b": 2}"#,
+            ),
+            (r#""s""#, r#""s""#),
+            ("[]", "[]"),
+        ] {
+            let v = parse_host(jsonb_entry(), text).unwrap();
+            match &v {
+                Value::Jsonb(n) => assert_eq!(out(n), want, "jsonb input {text:?}"),
+                v => panic!("jsonb input {text:?}: {v:?}"),
+            }
+            assert_eq!(v.render(), want, "jsonb input {text:?}");
+            assert_eq!(v.host_type_name(), None, "jsonb input {text:?}");
+        }
+        let err = parse_host(jsonb_entry(), "{bad").unwrap_err();
+        assert_eq!(err.code(), "22P02");
+        assert_eq!(err.message, "invalid input syntax for type json");
+        let err = parse_host(jsonb_entry(), r#""\u0000""#).unwrap_err();
+        assert_eq!(err.code(), "22P05");
+        // Both inputs gate the nesting depth (json.md §6.4): 256 levels pass, 257 are 54001.
+        for e in [json_entry(), jsonb_entry()] {
+            let nested = |d: usize| format!("{}{}", "[".repeat(d), "]".repeat(d));
+            assert!(
+                parse_host(e, &nested(256)).is_ok(),
+                "{} at depth 256",
+                e.name
+            );
+            let err = parse_host(e, &nested(257)).unwrap_err();
+            assert_eq!(err.code(), "54001", "{} at depth 257", e.name);
+        }
+        // jsonpath's input is the compiler (jsonpath_in), its output the canonical text
+        // (jsonpath.md §2).
+        let out = jsonpath_entry().string_output.as_ref().unwrap();
+        for (text, want) in [
+            ("$.a", r#"$."a""#),
+            ("lax $.a[*]", r#"$."a"[*]"#),
+            ("strict $", "strict $"),
+        ] {
+            let v = parse_host(jsonpath_entry(), text).unwrap();
+            match &v {
+                Value::JsonPath(x) => assert_eq!(out(x), want, "jsonpath input {text:?}"),
+                v => panic!("jsonpath input {text:?}: {v:?}"),
+            }
+            assert_eq!(v.render(), want, "jsonpath input {text:?}");
+            assert_eq!(v.host_type_name(), None, "jsonpath input {text:?}");
+        }
+        let err = parse_host(jsonpath_entry(), "$.a ? (").unwrap_err();
+        assert_eq!(err.code(), "42601");
+        assert_eq!(err.message, "invalid jsonpath: unexpected end of input");
+        let err = parse_host(jsonpath_entry(), "").unwrap_err();
+        assert_eq!(err.code(), "22P02");
+        assert_eq!(err.message, r#"invalid input syntax for type jsonpath: """#);
+        // json is never jsonb, text or bytea, nor jsonpath json, though json, jsonpath, text and
+        // bytea share a class; only bytea is held as a body.
+        for (a, b) in [
+            (ScalarType::Json, ScalarType::Jsonb),
+            (ScalarType::Json, ScalarType::Text),
+            (ScalarType::Json, ScalarType::Bytea),
+            (ScalarType::Json, ScalarType::JsonPath),
+            (ScalarType::JsonPath, ScalarType::Text),
+        ] {
+            assert_ne!(Type::of_scalar(a), Type::of_scalar(b), "{a:?} {b:?}");
+            assert_ne!(
+                registry.sig_type(a.canonical_name()).unwrap(),
+                registry.sig_type(b.canonical_name()).unwrap(),
+                "{a:?} {b:?}"
+            );
+            assert!(
+                !Arc::ptr_eq(
+                    &preloaded_of_scalar(a).unwrap().0,
+                    &preloaded_of_scalar(b).unwrap().0
+                ),
+                "{a:?} {b:?}"
+            );
+        }
+        // After 7j every built-in scalar is a preloaded type, each its own entry, and only uuid
+        // and bytea are held as bodies.
+        for s in ScalarType::all() {
+            let e = preloaded_of_scalar(s).unwrap_or_else(|| panic!("{s:?} has no entry"));
+            assert_eq!(e.family_scalar(), Some(s), "{s:?}");
+            assert_eq!(e.name, s.canonical_name(), "{s:?}");
+            assert_eq!(
+                e.inline_scalar().is_none(),
+                matches!(s, ScalarType::Uuid | ScalarType::Bytea),
+                "{s:?}"
+            );
+            assert_eq!(e.comparable(), s.has_equality(), "{s:?}");
         }
     }
 }

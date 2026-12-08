@@ -32,6 +32,9 @@ import {
   BPCHAR_HOST,
   DECIMAL_HOST,
   INTERVAL_HOST,
+  JSON_HOST,
+  JSONB_HOST,
+  JSONPATH_HOST,
 } from "./host_type.ts";
 
 export type ScalarType =
@@ -119,31 +122,13 @@ export function isTextLike(t: ScalarType): boolean {
 }
 
 // scalarIsKeyable reports whether this scalar has an order-preserving key encoding (encoding.md §2):
-// every scalar EXCEPT json/jsonb/jsonpath (json is never comparable; the jsonb key is authored but
-// deferred, §2.13; jsonpath has no key). Used by the composite key gate (§2.15) and the container
-// element gates. This is an EXPLICIT allowlist, NOT a `!== json/jsonb/jsonpath` denylist, so a future
-// scalar opts in deliberately and stays in lockstep with the Rust `ScalarType::is_keyable` / Go
-// `scalarType.IsKeyable` allowlists and the Type-level typeIsKeyableScalar (a denylist would silently
-// make a new scalar keyable in TS composites while the other cores reject it — a cross-core divergence).
+// a built-in scalar with an equality (json and jsonpath have none and so no key, layout-classes.md
+// §13.3 item 4), except jsonb, whose key is authored but deferred (§2.13) — kept by name
+// (layout-classes.md §13.7 7j item 3). Used by the composite key gate (§2.15) and the container
+// element gates. A new scalar opts in through its scalars.toml equality rule, the data every core
+// reads, so the cores stay in lockstep.
 export function scalarIsKeyable(t: ScalarType): boolean {
-  return (
-    t === "i16" ||
-    t === "i32" ||
-    t === "i64" ||
-    t === "text" ||
-    t === "bpchar" ||
-    t === "boolean" ||
-    t === "decimal" ||
-    t === "bytea" ||
-    t === "uuid" ||
-    t === "timestamp" ||
-    t === "timestamptz" ||
-    t === "date" ||
-    t === "time" ||
-    t === "interval" ||
-    t === "f32" ||
-    t === "f64"
-  );
+  return hasEquality(t) && t !== "jsonb";
 }
 
 // isBool reports whether this is the boolean type (false/true; stored as a bool-byte —
@@ -545,10 +530,9 @@ export function roundToWidth(ty: ScalarType, v: number): number {
 // boring/explicit style (CLAUDE.md §10) — never methods on the union. As of slice S1 no composite
 // can yet be created; scalar-only paths call typeScalar(t).
 export type Type =
-  // A built-in scalar. `entry` is the preloaded registry entry an integer, a temporal type, boolean,
-  // a float, a string type, decimal or interval is bound to (i16, i32, i64, date, time, timestamp,
-  // timestamptz, boolean, f32, f64, text, bpchar, decimal, interval — layout-classes.md §13.7 7b,
-  // 7c, 7d, 7f, 7g, 7h):
+  // A built-in scalar. `entry` is the preloaded registry entry every built-in scalar but uuid and
+  // bytea is bound to (i16, i32, i64, date, time, timestamp, timestamptz, boolean, f32, f64, text,
+  // bpchar, decimal, interval, json, jsonb, jsonpath — layout-classes.md §13.7 7b–7j):
   // the type-level binding (the registry's names, the class, persistence by stable code), read only
   // where a type's identity is asked. Every scalar reader reads `scalar`, the type's own scalar, so
   // a preloaded type's identity is never its class's carrier. Its values stay inline; the type is
@@ -618,26 +602,12 @@ function byteaT(): Type {
   return byteaType;
 }
 
-// The catalog types of the inline preloaded types, the integers, the temporal types, boolean, the
-// floats, the string types, decimal and interval (layout-classes.md §13.7 7b, 7c, 7d, 7f, 7g, 7h): a
-// scalar Type bound to its entry. Built on first use (the import cycle, as uuidT), then shared; never
+// The catalog types of the inline preloaded types, every built-in scalar but uuid and bytea: the
+// integers, the temporal types, boolean, the floats, the string types, decimal, interval and the
+// json types (layout-classes.md §13.7 7b–7j): a scalar Type bound to its entry. Built on first use (the import cycle, as uuidT), then shared; never
 // mutated. A varchar(n) or char(n), a numeric(p,s) and an interval qualifier or precision keep their
 // typmods in the column's, as before: the Type is the type's alone.
-type InlineScalar =
-  | "i16"
-  | "i32"
-  | "i64"
-  | "date"
-  | "time"
-  | "timestamp"
-  | "timestamptz"
-  | "boolean"
-  | "f32"
-  | "f64"
-  | "text"
-  | "bpchar"
-  | "decimal"
-  | "interval";
+type InlineScalar = Exclude<ScalarType, "uuid" | "bytea">;
 let inlineTypes: Record<InlineScalar, Type> | null = null;
 function inlineT(s: InlineScalar): Type {
   if (inlineTypes === null) {
@@ -656,14 +626,16 @@ function inlineT(s: InlineScalar): Type {
       bpchar: { kind: "scalar", scalar: "bpchar", entry: BPCHAR_HOST },
       decimal: { kind: "scalar", scalar: "decimal", entry: DECIMAL_HOST },
       interval: { kind: "scalar", scalar: "interval", entry: INTERVAL_HOST },
+      json: { kind: "scalar", scalar: "json", entry: JSON_HOST },
+      jsonb: { kind: "scalar", scalar: "jsonb", entry: JSONB_HOST },
+      jsonpath: { kind: "scalar", scalar: "jsonpath", entry: JSONPATH_HOST },
     };
   }
   return inlineTypes[s];
 }
 
 // hostT builds a Type from a registered (or placeholder) entry: a host Type, or an inline preloaded
-// type's (an integer's, a temporal type's, boolean's, a float's, a string type's, decimal's,
-// interval's) own scalar Type.
+// type's (every built-in scalar's but uuid's and bytea's) own scalar Type.
 export function hostT(e: HostTypeEntry): Type {
   if (e.inline) return scalarT(e.scalar!);
   if (e === UUID_HOST) return uuidT();
@@ -723,9 +695,9 @@ export function typeHasHost(t: Type): boolean {
 }
 
 // typePreloaded reports a preloaded type on the host-type path (uuid, bytea — host-types.md §2.2): a
-// built-in type whose values are host values, persisted by its stable type code. The preloaded
-// integers, temporal types, boolean, floats, string types, decimal and interval are scalar Types
-// bound to their entries, never counted here.
+// built-in type whose values are host values, persisted by its stable type code. Every other
+// preloaded type (the integers, temporal types, boolean, floats, string types, decimal, interval and
+// json types) is a scalar Type bound to its entry, never counted here.
 export function typePreloaded(t: Type): boolean {
   return t.kind === "host" && t.entry !== null && t.entry.preloaded();
 }
@@ -764,34 +736,20 @@ export function recordT(fields: RecordField[]): Type {
 
 // scalarT wraps a ScalarType as a Type.
 // The scalar a preloaded type's catalog family names ("uuid", "bytea") is that type (host-types.md
-// §2.2). An integer, a temporal type, boolean, a float, a string type, decimal or interval is bound
-// to its preloaded entry and keeps its own scalar beside it (layout-classes.md §13.7 7b, 7c, 7d, 7f,
-// 7g, 7h): its values stay inline, so it is a scalar Type to every reader, and its identity is its
-// own scalar, never its class's carrier (date is never i32; f32 is never f64; text is never bpchar,
-// nor either bytea; decimal is never interval).
+// §2.2). Every other built-in scalar (an integer, a temporal type, boolean, a float, a string type,
+// decimal, interval, json, jsonb, jsonpath) is bound to its preloaded entry and keeps its own scalar
+// beside it (layout-classes.md §13.7 7b–7j): its values stay inline, so it is a scalar Type to every
+// reader, and its identity is its own scalar, never its class's carrier (date is never i32; f32 is
+// never f64; text is never bpchar, nor either bytea; decimal is never interval; json and jsonpath
+// are never text or bytea, and json is never jsonb).
 export function scalarT(s: ScalarType): Type {
   switch (s) {
     case "uuid":
       return uuidT();
     case "bytea":
       return byteaT();
-    case "i16":
-    case "i32":
-    case "i64":
-    case "date":
-    case "time":
-    case "timestamp":
-    case "timestamptz":
-    case "boolean":
-    case "f32":
-    case "f64":
-    case "text":
-    case "bpchar":
-    case "decimal":
-    case "interval":
-      return inlineT(s);
     default:
-      return { kind: "scalar", scalar: s };
+      return inlineT(s);
   }
 }
 

@@ -18,6 +18,7 @@ import {
   queryPlanColumnDerivs,
   queryPlanColumnTypmods,
 } from "./executor.ts";
+import { columnStorable } from "./host_type.ts";
 import { TYPMOD_NONE } from "./resolve.ts";
 import { rtCollatable, rtName, typeFromResolved } from "./scope.ts";
 import { type Type, typeCanonicalName, typeIsCollatable, withHostTypmod } from "./types.ts";
@@ -123,7 +124,9 @@ function ctasColumnType(name: string, rt: ResolvedType): Type {
   let supported: boolean;
   switch (ty.kind) {
     case "scalar":
-      supported = ty.scalar !== "jsonpath";
+      // A scalar whose preloaded entry records it not storable: jsonpath (layout-classes.md §13.7
+      // 7j item 2).
+      supported = columnStorable(ty.scalar);
       break;
     case "array":
       // A scalar, composite, enum or host element (as Go's ctasColumnType): never a nested array,

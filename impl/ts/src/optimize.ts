@@ -44,6 +44,7 @@ import {
 } from "./executor.ts";
 import { JOIN_DP_LIMIT } from "./estimator_constants.ts";
 import { BYTEA_HOST } from "./host_type.ts";
+import { hasEquality } from "./layout.ts";
 import { accessPredicate, pushdownSafe } from "./rewrite.ts";
 import type { Snapshot } from "./snapshot.ts";
 import { isAttachmentScope } from "./session.ts";
@@ -283,8 +284,11 @@ function hashJoinKeyableType(type: Type): boolean {
   return hashJoinKeyableScalar(type.scalar);
 }
 
+// hashJoinKeyableScalar reports a scalar a hash join may key on: one with an equality
+// (layout-classes.md §13.3 item 4: json and jsonpath have none), but not jsonb, which has an equality
+// and no hash form yet — kept by name (§13.7 7j item 3).
 function hashJoinKeyableScalar(type: ScalarType): boolean {
-  return type !== "json" && type !== "jsonb" && type !== "jsonpath";
+  return hasEquality(type) && type !== "jsonb";
 }
 
 // ruleScanBounds — primary-key / index predicate pushdown, per base relation: detect WHERE
