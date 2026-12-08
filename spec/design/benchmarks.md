@@ -2671,6 +2671,17 @@ lane, not the change. The TS `cold_open_pk` lanes, +15–20% in the suite, are +
 (each environment copies the 117 preloaded cast entries into its index once). Rust `json_float_render`,
 +5.2% after step 8, is −5.2% here against step 8: that step's figure was layout, not cost.
 
+### Layout-classes follow-ons and storable `jsonpath` (format v75)
+
+The 77-lane suite of step 8; two alternating runs, base `c159405ef` (step 9) over its v74 datasets and
+after `48253c53e` over freshly generated v75 datasets (no lane stores a `jsonpath`, so the files differ
+only in the version byte); every checksum agrees. The follow-ons add a full save and restore of the
+resolution state around each cast and host-operand probe. Geomean of the per-lane minimum: Go −2.99%,
+Rust −0.28%, TS +0.63%. The lanes over +4% were re-run three times alternating, pinned to one core:
+every one within −0.5% … +3.7%, except TS `uuid_order_by_limit`, which is bimodal on both sides
+(about 19 ms or 59 ms per run; five more runs each: base 19.0–64.0 ms, after 18.9–60.3 ms), not the
+change.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
