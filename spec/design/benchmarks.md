@@ -2624,6 +2624,18 @@ Go +1.84%, Rust −0.31%, TS −0.39%. The Go lanes over 9% (five `decimal_*` la
 +1.8%, `decimal_group_by_ordered` +1.2%, `decimal_filter_scan` −2.2%, `decimal_order_by_limit` −2.9%,
 `decimal_sum_scan` −1.6%).
 
+### A host type's class follows its typmod (layout-classes.md §13.7, 7i)
+
+Format v73. No built-in type moves, so the 71-lane reduced suite is the gate. Two alternating runs, base
+`567fe9f82` (7h) over the v72 datasets and after `d113d0e8e` over fresh v73 ones; every checksum agrees.
+Geomean of the per-lane minimum: Go −1.17%, Rust −0.12%, TS −0.25%. The Go lanes over 10% were re-run
+three times alternating, pinned to one core: all within ±3% except the two ~1 µs lookups by a constant
+key, `uuid_pk_lookup` and `bool_point_lookup`, at +6–9% (about 50–80 ns; every head run above every
+base run over 300,000 iterations). An in-package benchmark of the same two prepared queries, the bench
+harness's path, over the same rows shows no such cost: head 1–5% faster than base, with identical
+allocations. The difference is therefore outside the lookup path (binary layout, or the fresh
+datasets); it is recorded here and not profiled further.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)

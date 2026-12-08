@@ -640,7 +640,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       all three cores). Go `bytea_functions` +2.3% pinned, not profiled.
     - [x] 7h `decimal` (its stored width by typmod as the entry's rule, §14 item 11) and `interval`
       (§13.7; type-level only, no observable change; all three cores).
-    - [ ] 7i the typmod-to-class rule open to host types (§14 item 11).
+    - [x] 7i the typmod-to-class rule open to host types (§14 item 11; format v73; all three cores).
+      Go bench: `uuid_pk_lookup`/`bool_point_lookup` +6–9% in the harness, not reproduced in-package.
     - [ ] `json` and `jsonb`.
   - [ ] Step 8 — names are type identity: a per-file type directory replaces the stable scalar
     type codes and the per-use code-25 descriptor (§14 item 13; a format bump), and host types are
