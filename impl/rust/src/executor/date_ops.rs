@@ -159,16 +159,16 @@ pub(crate) fn eval_date_convert(
     }
 }
 
-/// Compute a clock-relative date (date.md §6): the STATEMENT clock's day in the SESSION zone,
+/// Compute a clock-relative date (date.md §6): the TRANSACTION clock's day in the SESSION zone,
 /// shifted by `offset_days` (`'today'`/`'now'` 0, `'tomorrow'` +1, `'yesterday'` −1). STABLE —
-/// the statement clock is read once per statement and reused (entropy.md §5), so every row and
-/// every clock-relative literal in a statement see the same day. The zone consultation charges
+/// the transaction clock is read once per transaction and reused (entropy.md §1), so every row,
+/// statement and clock-relative literal in a transaction see the same day. The zone consultation charges
 /// one `timezone` unit, like every session-zone consumer (timezones.md §10); the caller's node
 /// charges its own `operator_eval`. Shared by the `DateClock` eval, the runtime text→date cast's
 /// special path, and the INSERT VALUES literal-adaptation site (env-less, hence the split args).
 pub(crate) fn date_clock_value(
     exec: &Engine,
-    rng: &std::cell::Cell<crate::seam::StmtRng>,
+    rng: &crate::seam::StmtRng,
     m: &mut Meter,
     offset_days: i32,
 ) -> Result<Value> {
@@ -176,9 +176,7 @@ pub(crate) fn date_clock_value(
     let zr = exec.session.time_zone.clone();
     m.charge(COSTS.timezone);
     m.guard()?;
-    let mut r = rng.get();
-    let clock = r.statement_clock_micros(&exec.session.env);
-    rng.set(r);
+    let clock = rng.transaction_clock_micros(&exec.session.env);
     // An injected extreme clock can shift past the timestamp range: 22008, like the day bound.
     let local = crate::timezone::instant_to_local_micros(&zr, clock)
         .ok_or_else(crate::timestamp::zone_shift_out_of_range)?;

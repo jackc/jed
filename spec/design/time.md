@@ -184,7 +184,7 @@ unit above).
   notation with PostgreSQL's names (`hour`, `min`, `sec`). Immutable.
 - **`min(time)` / `max(time)`**, and `GREATEST`/`LEAST`/`COALESCE`/`CASE`/`DISTINCT`/`GROUP BY`/
   `ORDER BY`/window ordering over `time` follow from the comparison.
-- **`LOCALTIME` / `LOCALTIME(p)`** → `time` — the statement clock ([entropy.md](entropy.md) §5) as a
+- **`LOCALTIME` / `LOCALTIME(p)`** → `time` — the transaction clock ([entropy.md](entropy.md) §1) as a
   wall clock in the session zone, its time of day, rounded to `p` (§4) when given. STABLE, one
   `timezone` unit; `42P17` in an index expression. Parser sugar: `LOCALTIME` desugars to the
   `localtime()` catalog function and `LOCALTIME(p)` to `CAST(localtime() AS time(p))`, so the default

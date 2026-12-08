@@ -111,15 +111,26 @@ test("advancing clock steps per read; now() caches while clock_timestamp() advan
   clk.reset(50n, 10n);
   assert.equal(clk.nowMicros(), 50n);
   assert.equal(clk.nowMicros(), 60n);
-  // now() (statementClockMicros) reads ONCE and caches: it pulls 1000 then stays 1000 even as
-  // clock_timestamp() (clockNowMicros) keeps advancing the SAME source — the stable-vs-volatile
-  // distinction, made deterministic.
+  // The statement clock (statementClockMicros, uuidv7's) and the transaction clock
+  // (transactionClockMicros, now()'s) read ONCE and cache: the first read, 1000, resolves both, and
+  // they stay 1000 even as clock_timestamp() (clockNowMicros) keeps advancing the SAME source — the
+  // stable-vs-volatile distinction, made deterministic.
   const env = Environment.builder().clockSource(new AdvancingClock(1000n, 1n)).build();
-  const r = new StmtRng();
+  let r = new StmtRng();
   assert.equal(r.statementClockMicros(env), 1000n); // first read → 1000, cached
   assert.equal(r.clockNowMicros(env), 1001n); // per-call read advances the source
   assert.equal(r.clockNowMicros(env), 1002n);
   assert.equal(r.statementClockMicros(env), 1000n); // still the cached statement clock
+  assert.equal(r.transactionClockMicros(env), 1000n); // the shared first read
+  // A clock_timestamp() read made first resolves the transaction clock but not the statement clock
+  // (entropy.md §1): the next statement over the same transaction cell reads afresh for uuidv7.
+  r = new StmtRng();
+  assert.equal(r.clockNowMicros(env), 1003n, "first-read clock_timestamp");
+  assert.equal(r.transactionClockMicros(env), 1003n, "transaction clock = clock_timestamp's read");
+  assert.equal(r.statementClockMicros(env), 1004n, "statement clock takes a fresh read");
+  const next = new StmtRng(r.tx);
+  assert.equal(next.transactionClockMicros(env), 1003n, "next statement shares the cell");
+  assert.equal(next.statementClockMicros(env), 1005n, "next statement clock takes a fresh read");
 });
 
 // A cursor's statement keeps its one StmtRng across fetches (entropy.md §5 "One StmtRng per
@@ -174,4 +185,67 @@ test("a cursor keeps its statement clock across fetches and later statements", (
     assert.equal(micros(row[0]), start + step, `arm ${n} now()`);
   }
   assert.equal(n, 2);
+});
+
+// The transaction clock (entropy.md §1): the host API's blocks — Session.begin and Session.view (the
+// closure form) — share one clock across their statements, resolved by the block's first clock
+// read, while uuidv7's statement clock takes a fresh read per statement. A cursor opened in a block
+// keeps the block's transaction clock after commit and after a later block resolves a different
+// one. The corpus cannot express the host-API blocks or a cursor interleaved with later statements.
+// An advancing clock makes every fresh read distinct. Mirrors Go's
+// TestTransactionClockSpansHostBlocksAndCursors.
+test("the transaction clock spans host-API blocks and cursors", () => {
+  const start = 1_721_056_591_872_000n;
+  const step = 1_000_000n;
+  const clock = new AdvancingClock(start, step);
+  const env = Environment.builder().clockSource(clock).build();
+  const s = createMemoryDatabase({ environment: env }).session();
+  s.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+  s.execute("INSERT INTO t VALUES (1), (2), (3)");
+  const micros = (v: Value | undefined): bigint => {
+    assert.ok(v !== undefined && v.kind === "timestamptz", `expected timestamptz, got ${v?.kind}`);
+    return v.micros;
+  };
+  const one = (q: { query(sql: string): Iterable<Value[]> }, sql: string): Value[] => {
+    const rows = [...q.query(sql)];
+    assert.equal(rows.length, 1, sql);
+    return rows[0]!;
+  };
+
+  // Session.begin: the first statement resolves the block's clock (start); later statements reuse
+  // it while uuidv7 and clock_timestamp() each take a fresh read.
+  clock.reset(start, step);
+  s.begin(true);
+  assert.equal(micros(one(s, "SELECT now()")[0]), start, "block now()");
+  const row = one(
+    s,
+    "SELECT now(), uuid_extract_timestamp(uuidv7()), clock_timestamp(), CURRENT_DATE = 'today'::date",
+  );
+  assert.equal(micros(row[0]), start, "second statement now()");
+  assert.equal(micros(row[1]), start + step, "second statement uuidv7 instant");
+  assert.equal(micros(row[2]), start + 2n * step, "second statement clock_timestamp()");
+  // A cursor opened in the block: its first fetch reads the block's clock.
+  const it = s.query("SELECT now() FROM t")[Symbol.iterator]();
+  const first = it.next();
+  assert.equal(first.done, false, "no first cursor row");
+  assert.equal(micros(first.value![0]), start, "cursor first fetch now()");
+  s.commit();
+
+  // view (read only): a new block resolves a new clock (the next read), shared by its statements;
+  // the cursor still yields the committed block's clock.
+  const blockClock = s.view((tx) => {
+    const c = micros(one(tx, "SELECT clock_timestamp()")[0]);
+    assert.equal(micros(one(tx, "SELECT now()")[0]), c, "view block now()");
+    return c;
+  });
+  assert.equal(blockClock, start + 3n * step, "view block clock");
+  let n = 1;
+  for (let r = it.next(); !r.done; r = it.next()) {
+    n++;
+    assert.equal(micros(r.value[0]), start, `cursor fetch ${n} keeps the committed block's clock`);
+  }
+  assert.equal(n, 3);
+
+  // Outside a block each statement is its own transaction: a fresh read.
+  assert.equal(micros(one(s, "SELECT now()")[0]), start + 4n * step, "autocommit now()");
 });

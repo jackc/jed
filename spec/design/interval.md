@@ -383,10 +383,10 @@ the reverse is `-1 mons -1 days`. Because the sign comes from the instants but t
 session-zone wall clocks, a DST fall-back pair whose later instant has the earlier wall clock borrows
 through the year and comes out as PG prints it (`-1 mons +29 days 23:40:00`) — oracle-pinned.
 
-**One argument.** `age(x)` is PG's SQL wrapper `age(CURRENT_DATE::timestamp[tz], x)`: the statement
+**One argument.** `age(x)` is PG's SQL wrapper `age(CURRENT_DATE::timestamp[tz], x)`: the transaction
 clock's day in the session zone ([date.md](date.md) §6), at midnight — for `timestamptz`, that
 midnight read in the session zone (PostgreSQL's DST gap rule if midnight does not exist). It reads
-the clock seam once per statement ([entropy.md](entropy.md) §5, the `date-clock-literal` ledger
+the clock seam once per transaction ([entropy.md](entropy.md) §1, the `date-clock-literal` ledger
 entry), so it is **STABLE**, never folded, and un-indexable (`42P17`), as in PostgreSQL.
 
 **Errors and divergences.**

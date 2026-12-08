@@ -302,6 +302,12 @@ type sessionState struct {
 	// statement makes. Replaced (never mutated in place) at each statement start like scalarBytes, so
 	// a frozen cursor's session copy keeps its own statement's across later statements.
 	stmtRng *stmtRng
+	// txClock is the current transaction's clock cell (entropy.md §1, transactions.md §7): the
+	// transaction clock the now() family reads, which each StmtRng refers to. Transaction state: a
+	// fresh cell when an explicit block begins (beginTx) and, outside one, at each statement start
+	// (the autocommit statement's own transaction); savepoints never touch it. Replaced, never reset
+	// in place, so a cursor's StmtRng keeps its transaction's cell after the transaction ends.
+	txClock *txClock
 	// queryBytes is the current statement's live query-memory total and maxQueryMemoryBytes its
 	// budget (<= 0 ⇒ unlimited), replaced at each statement start like scalarBytes
 	// (spec/design/memory.md §2). A frozen cursor's session copy keeps its statement's account.
@@ -1827,12 +1833,16 @@ func (s *sessionState) queryAccount() queryAccount {
 }
 
 // resetStatementMemory starts a statement's scalar allowance and query-memory account afresh, and
-// mints the statement's one StmtRng (entropy.md §5). Under a finite budget the account opens holding
-// the transaction's pending writes, so the statement's own reservations must fit beside them
-// (spec/design/memory.md §7).
+// mints the statement's one StmtRng (entropy.md §5) over its transaction's clock cell: the open
+// block's, or — outside a block — a fresh cell for the statement's own transaction (entropy.md §1).
+// Under a finite budget the account opens holding the transaction's pending writes, so the
+// statement's own reservations must fit beside them (spec/design/memory.md §7).
 func (s *sessionState) resetStatementMemory() {
 	s.scalarBytes = new(int64)
-	s.stmtRng = newStmtRng()
+	if s.tx == nil || s.txClock == nil {
+		s.txClock = &txClock{}
+	}
+	s.stmtRng = newStmtRng(s.txClock)
 	s.queryBytes = new(int64)
 	s.queryFloor = new(int64)
 	if s.maxQueryMemoryBytes > 0 {
@@ -1866,7 +1876,7 @@ func (s *sessionState) pendingWriteBytes() int64 {
 // context with no statement (a unit test, a build meter) gets one on first use.
 func (s *sessionState) statementRng() *stmtRng {
 	if s.stmtRng == nil {
-		s.stmtRng = newStmtRng()
+		s.stmtRng = newStmtRng(s.txClock)
 	}
 	return s.stmtRng
 }

@@ -844,6 +844,9 @@ impl Engine {
             self.session.temp_committed.clone(),
             &self.session,
         ));
+        // The block's transaction clock (entropy.md §1): a fresh cell every statement of the block
+        // shares, resolved by its first clock read. BEGIN itself reads no clock.
+        self.session.tx_clock = crate::seam::TxClock::new();
         Ok(Outcome::Statement {
             cost: 0,
             rows_affected: None,

@@ -1173,13 +1173,13 @@ export function evalDateConvert(v: Value, to: ScalarType, env: EvalEnv, m: Meter
   );
 }
 
-// dateClockValue computes a clock-relative date (date.md §6): the STATEMENT clock's day in the
+// dateClockValue computes a clock-relative date (date.md §6): the TRANSACTION clock's day in the
 // SESSION zone, shifted by offsetDays ('today'/'now' 0, 'tomorrow' +1, 'yesterday' −1). STABLE —
-// the statement clock is read once per statement and reused (entropy.md §5), so every row and
-// every clock-relative literal in a statement see the same day. The zone consultation charges one
-// timezone unit, like every session-zone consumer (timezones.md §10); the caller's node charges
-// its own operator_eval. Shared by the dateClock eval, the runtime text→date cast's special path,
-// and the INSERT VALUES literal-adaptation site (env-less, hence the split args).
+// the transaction clock is read once per transaction and reused (entropy.md §1), so every row,
+// statement and clock-relative literal in a transaction see the same day. The zone consultation
+// charges one timezone unit, like every session-zone consumer (timezones.md §10); the caller's
+// node charges its own operator_eval. Shared by the dateClock eval, the runtime text→date cast's
+// special path, and the INSERT VALUES literal-adaptation site (env-less, hence the split args).
 export function dateClockValue(
   exec: Engine,
   rng: StmtRng,
@@ -1191,7 +1191,7 @@ export function dateClockValue(
   const zr = exec.session.timeZone;
   m.charge(COSTS.timezone);
   m.guard();
-  const clock = rng.statementClockMicros(environment);
+  const clock = rng.transactionClockMicros(environment);
   // An injected extreme clock can shift past the timestamp range: 22008, like the day bound.
   const local = instantToLocalMicros(zr, clock);
   const floored =

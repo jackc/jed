@@ -1082,7 +1082,9 @@ overflowing step; this example raises `22008` before applying the negative day c
 
 A date literal also accepts PostgreSQL's special words: `'epoch'` (1970-01-01) and the
 **clock-relative** `'today'` / `'now'` / `'tomorrow'` / `'yesterday'` — the current day in the
-session time zone, also reachable as the SQL-standard `current_date` keyword. Unlike PostgreSQL,
+session time zone, also reachable as the SQL-standard `current_date` keyword. As in PostgreSQL,
+they and `now()` read the clock once per transaction, so every statement of a `BEGIN … COMMIT`
+block sees the same instant (`clock_timestamp()` reads it afresh on each call). Unlike PostgreSQL,
 jed **never freezes** a clock-relative word into a constant:
 `DEFAULT 'today'` re-evaluates on every INSERT (PostgreSQL locks in the table-creation day), a
 prepared statement tracks the clock, and an index expression containing one is rejected rather
@@ -1102,7 +1104,7 @@ and from other types must be written out, as everywhere in jed:
 
 <LiveSql demo="timeDemo" query={timeDemo} rows={1} />
 
-`localtime` and `localtimestamp` read the current statement time in the session time zone as a
+`localtime` and `localtimestamp` read the current transaction time in the session time zone as a
 `time` and a `timestamp`; `localtime(0)`, `localtimestamp(3)` and `current_timestamp(2)` round it to
 a precision. jed does not implement `time with time zone` (`timetz`), which PostgreSQL itself
 discourages, so it and `current_time` raise `0A000`:

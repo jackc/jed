@@ -665,7 +665,7 @@ var supportedCapabilities = []string{
 	// Immutable (indexable). Builds on func.named_arguments.
 	"func.make_date",
 	// The SQL-standard bare keyword CURRENT_DATE → the current_date() catalog function
-	// (functions.md §12, date.md §6): the statement clock's day in the SESSION zone — the 'today'
+	// (functions.md §12, date.md §6): the transaction clock's day in the SESSION zone — the 'today'
 	// literal as a function. STABLE (one timezone unit beyond operator_eval); un-indexable 42P17.
 	// jed also resolves the explicit call form current_date(), which PG rejects as a syntax
 	// error — a documented jed-lenient divergence (per-core tested).

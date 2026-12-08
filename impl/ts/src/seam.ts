@@ -169,29 +169,76 @@ export function advancingClock(start: bigint, step: bigint): AdvancingClock {
   return new AdvancingClock(start, step);
 }
 
-// StmtRng is the per-statement mutable seam state: the uuidv7 monotonic counter and the
-// once-resolved statement clock (entropy.md §5 — read once, reused, so a statement's time cannot
-// vary row-to-row). The PRNG state itself lives in the environment's random source.
+// TxClock is a transaction's clock cell (entropy.md §1 "Stability scope"): the transaction clock,
+// resolved by the transaction's first clock read and then reused by every now()-family reader of
+// every statement in it. A new cell per transaction — an explicit block (Engine.beginTx) or an
+// autocommit statement's own implicit transaction (SessionState.resetStatementMemory); savepoints
+// keep it. Shared by reference between the session and each statement's StmtRng.
+export interface TxClock {
+  micros: bigint;
+  resolved: boolean;
+}
+
+// newTxClock returns a fresh, unresolved transaction clock cell.
+export function newTxClock(): TxClock {
+  return { micros: 0n, resolved: false };
+}
+
+// StmtRng is the per-statement mutable seam state: the uuidv7 monotonic counter, the once-resolved
+// statement clock (read by uuidv7 only), and a reference to its transaction's clock cell, which the
+// now() family reads (entropy.md §1, §5 — each resolved once and reused, so a statement's time
+// cannot vary row-to-row nor a transaction's statement-to-statement). The PRNG state itself lives
+// in the environment's random source.
 export class StmtRng {
   private counter = 0;
   private clock = 0n;
   private clockResolved = false;
+  // The transaction clock cell: the given one, or a fresh cell of its own when none is given (a
+  // context with no transaction: a unit test, a standalone evaluation).
+  readonly tx: TxClock;
 
-  // The statement clock in micros since the Unix epoch, resolved once (entropy.md §5): the
-  // environment's clock source. Reused for every uuidv7 / now() in the statement (STABLE).
-  statementClockMicros(env: Environment): bigint {
-    if (!this.clockResolved) {
-      this.clock = env.clockSource().nowMicros();
+  constructor(tx: TxClock | null = null) {
+    this.tx = tx ?? newTxClock();
+  }
+
+  // sourceRead reads the environment's clock once and applies the shared-read rule (entropy.md §1):
+  // a read made while the transaction clock is unresolved resolves it, and a read made for a cached
+  // clock reader (stmt true: now() family or uuidv7) also resolves the statement clock.
+  private sourceRead(env: Environment, stmt: boolean): bigint {
+    const v = env.clockSource().nowMicros();
+    if (!this.tx.resolved) {
+      this.tx.micros = v;
+      this.tx.resolved = true;
+    }
+    if (stmt && !this.clockResolved) {
+      this.clock = v;
       this.clockResolved = true;
     }
+    return v;
+  }
+
+  // The transaction clock in micros since the Unix epoch — what now(), CURRENT_DATE,
+  // LOCALTIMESTAMP / LOCALTIME, the clock-relative date literals and age(x) read (entropy.md §1).
+  // It reads the source only while the transaction clock is unresolved.
+  transactionClockMicros(env: Environment): bigint {
+    if (!this.tx.resolved) this.sourceRead(env, true);
+    return this.tx.micros;
+  }
+
+  // The statement clock in micros since the Unix epoch, resolved once (entropy.md §1, §5): the
+  // environment's clock source. Read by uuidv7 only, so its timestamp keeps moving between the
+  // statements of a transaction.
+  statementClockMicros(env: Environment): bigint {
+    if (!this.clockResolved) this.sourceRead(env, true);
     return this.clock;
   }
 
   // A fresh read of the environment's clock in micros since the Unix epoch — used by
-  // clock_timestamp() (entropy.md §5), which reads on EVERY call (VOLATILE) and so does NOT touch the
-  // once-resolved statement clock above. It caches nothing.
+  // clock_timestamp() (entropy.md §1), which reads on EVERY call (VOLATILE) and never uses a cache.
+  // The read resolves the transaction clock when that is still unresolved, never the statement
+  // clock.
   clockNowMicros(env: Environment): bigint {
-    return env.clockSource().nowMicros();
+    return this.sourceRead(env, false);
   }
 
   // uuidv4 — 16 bytes from the environment's random source, version/variant overwritten

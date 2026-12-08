@@ -825,6 +825,7 @@ impl Engine {
         dst.query_bytes = src.query_bytes.clone();
         dst.query_floor = src.query_floor.clone();
         dst.stmt_rng = src.stmt_rng.clone(); // the statement's one StmtRng (entropy.md §5)
+        dst.tx_clock = src.tx_clock.clone(); // and its transaction's clock cell (entropy.md §1)
         dst.lifetime_max_cost = src.lifetime_max_cost;
         dst.lifetime_total = src.lifetime_total.clone(); // shared gauge — streaming cost counts (§5)
         dst.cancel = src.cancel.clone();
@@ -1772,7 +1773,7 @@ impl Engine {
         meter: &mut Meter,
         params: &[Value],
         outer: &[&[Value]],
-        stmt_rng: &std::cell::Cell<crate::seam::StmtRng>,
+        stmt_rng: &crate::seam::StmtRng,
     ) -> Result<SelectResult> {
         let profile_start = meter.accrued;
         let mut rel_work = std::collections::HashMap::<usize, i64>::new();
@@ -1964,7 +1965,7 @@ impl Engine {
         meter: &mut Meter,
         params: &[Value],
         outer: &[&[Value]],
-        stmt_rng: &std::cell::Cell<crate::seam::StmtRng>,
+        stmt_rng: &crate::seam::StmtRng,
     ) -> Result<SelectResult> {
         let profile_start = meter.accrued;
         let mut filter_work = 0i64;
@@ -2154,7 +2155,7 @@ impl Engine {
         params: &[Value],
         outer: &[&[Value]],
         left: &[Value],
-        rng: &std::cell::Cell<crate::seam::StmtRng>,
+        rng: &crate::seam::StmtRng,
         ctes: CteCtx,
         meter: &mut Meter,
     ) -> Result<Vec<Row>> {
@@ -2172,7 +2173,7 @@ impl Engine {
         params: &[Value],
         outer: &[&[Value]],
         left: &[Value],
-        rng: &std::cell::Cell<crate::seam::StmtRng>,
+        rng: &crate::seam::StmtRng,
         ctes: CteCtx,
         meter: &mut Meter,
         buffer: Option<&[bool]>,
@@ -2220,7 +2221,7 @@ impl Engine {
         params: &[Value],
         outer: &[&[Value]],
         left: &[Value],
-        rng: &std::cell::Cell<crate::seam::StmtRng>,
+        rng: &crate::seam::StmtRng,
         ctes: CteCtx,
         meter: &mut Meter,
         buffer: Option<&[bool]>,

@@ -430,14 +430,16 @@ Every corpus entry MUST obey:
   default draws from the OS CSPRNG per value + the wall clock; only those raw reads are
   non-deterministic (the ledger entries).
 - **The current-time functions** (`now()` / `current_timestamp` / `clock_timestamp()`,
-  [entropy.md](entropy.md) §5) are the other class-**B** ledgered exception, also kept **exact** in
+  [entropy.md](entropy.md) §1) are the other class-**B** ledgered exception, also kept **exact** in
   the corpus by injecting the clock seam. A record pins the clock with **`# clock: N`** (a fixed
   instant) — enough for `now()` / `current_timestamp` (STABLE, one read) and for `clock_timestamp()`
   under a frozen clock — or with **`# clock_advance: start,step`** (an advancing clock that returns
   `start, start+step, …`, one increment per read in expression-evaluation order). The advancing form
   is what makes the VOLATILE `clock_timestamp()`'s per-call reads deterministic *and* distinguishable
-  from the statement-stable `now()` (under it, two `now()` are equal while two `clock_timestamp()`
-  differ). Both directives are stock-runner-ignored comments, bound to the next record and reset
+  from the transaction-stable `now()` (under it, two `now()` are equal while two `clock_timestamp()`
+  differ). A directive inside an explicit block installs that record's clock source, but the
+  now()-family readers keep the transaction clock the block's first clock read resolved
+  (`suites/expr/transaction_clock.test`). Both directives are stock-runner-ignored comments, bound to the next record and reset
   after — like `# clock:`/`# cost:`. NOT oracle-imported (PG's wall clock differs); `# cost:` is exact
   and clock-independent. Production reads the wall clock.
 - **Canonical boolean spelling.** A boolean prints as exactly `true`/`false` (NULL as

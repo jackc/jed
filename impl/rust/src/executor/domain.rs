@@ -486,7 +486,7 @@ impl Engine {
         &self,
         col: &Column,
         v: &Value,
-        rng: &std::cell::Cell<crate::seam::StmtRng>,
+        rng: &crate::seam::StmtRng,
         meter: &mut Meter,
     ) -> Result<()> {
         let Some(plan) = self.column_domain_plan(col)? else {

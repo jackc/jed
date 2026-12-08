@@ -2162,8 +2162,8 @@ function applyDateConvert(e: Of<"dateConvert">, v: Value, env: EvalEnv, m: Meter
 
 function evalDateClockNode(e: Of<"dateClock">, env: EvalEnv, m: Meter): Value {
   // A clock-relative date literal ('today'/'now'/'tomorrow'/'yesterday' — date.md §6): the
-  // statement clock's day in the session zone + offsetDays. STABLE — the clock is read once
-  // per statement, so every evaluation in the statement yields the same day.
+  // transaction clock's day in the session zone + offsetDays. STABLE — the clock is read once
+  // per transaction, so every evaluation in the transaction yields the same day.
   m.charge(COSTS.operatorEval);
   return dateClockValue(env.exec, env.rng, env.environment, m, e.offsetDays);
 }
@@ -2417,17 +2417,17 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     return timeValue(makeTime(geti(0), geti(1), (vals[2] as { value: number }).value));
   }
   if (e.func === "localtime" || e.func === "localtimestamp") {
-    // LOCALTIME / LOCALTIMESTAMP (functions.md §12, time.md §8): the statement clock read as a
+    // LOCALTIME / LOCALTIMESTAMP (functions.md §12, time.md §8): the transaction clock read as a
     // session-zone wall clock — one timezone unit.
     const zr = env.exec.session.timeZone;
     m.charge(COSTS.timezone);
     m.guard();
-    const clock = env.rng.statementClockMicros(env.environment);
+    const clock = env.rng.transactionClockMicros(env.environment);
     const local = instantToLocalMicros(zr, clock);
     return e.func === "localtime" ? timeValue(timeOfDay(local)) : timestampValue(local);
   }
   if (e.func === "current_date") {
-    // CURRENT_DATE (functions.md §12, date.md §6): the statement clock's day in the session
+    // CURRENT_DATE (functions.md §12, date.md §6): the transaction clock's day in the session
     // zone — the 'today' literal as a function. STABLE; dateClockValue charges the timezone
     // unit.
     return dateClockValue(env.exec, env.rng, env.environment, m, 0n);
@@ -2496,7 +2496,7 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     return intervalValue(justifyInterval((vals[0] as { iv: Interval }).iv));
   }
   // age (spec/design/interval.md §5.2). The one-argument form is PG's SQL wrapper
-  // age(CURRENT_DATE::timestamp[tz], x): the statement clock's day in the session zone
+  // age(CURRENT_DATE::timestamp[tz], x): the transaction clock's day in the session zone
   // (dateClockValue charges one timezone unit), widened to midnight — for timestamptz, midnight
   // read in the session zone (one more timezone unit). A timestamptz pair then decomposes each
   // finite operand in the session zone (one timezone unit each); any ±infinity operand traps
@@ -2566,11 +2566,11 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     }
     return uuidHostValue(env.rng.uuidV7(env.environment, shifted));
   }
-  // current-time functions (spec/design/entropy.md §5): now() reads the statement clock ONCE and
-  // reuses it (STABLE); clock_timestamp() reads the seam on every call (VOLATILE). Both return
-  // the seam's micros directly as timestamptz.
+  // current-time functions (spec/design/entropy.md §1): now() reads the transaction clock, resolved
+  // ONCE per transaction and reused (STABLE); clock_timestamp() reads the seam on every call
+  // (VOLATILE). Both return the seam's micros directly as timestamptz.
   if (e.func === "now") {
-    return timestamptzValue(env.rng.statementClockMicros(env.environment));
+    return timestamptzValue(env.rng.transactionClockMicros(env.environment));
   }
   if (e.func === "clock_timestamp") {
     return timestamptzValue(env.rng.clockNowMicros(env.environment));

@@ -598,6 +598,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       every block, subquery, set-operation arm, write path and DDL backfill shares it, so the
       statement clock is read at most once and the `uuidv7` counter never restarts inside a
       statement; a cursor keeps its own (`expr/statement_clock.test`, all three cores).
+    - [x] _follow-on (every core):_ transaction-stable `now()`, PostgreSQL's: the now() family
+      reads one transaction clock per transaction, resolved lazily by its first clock read
+      (`clock_timestamp()` included); `uuidv7` keeps the statement clock (entropy.md §1,
+      transactions.md §7; `expr/transaction_clock.test`, all three cores).
     - [ ] _follow-on (every core):_ a recursive CTE's terms are not a common-type site:
       `WITH RECURSIVE c(x) AS (SELECT 'ok'::mood UNION ALL SELECT 'sad' FROM c …)` (or a `date`) is
       `42804` where PostgreSQL adapts the literal (`cte_analysis` unifies on its own); with the 5a

@@ -303,7 +303,7 @@ pub(crate) struct StreamingScan {
     /// (spec/design/api.md §2.4). Read-only during iteration (the fold ran before wrapping).
     pub(crate) plan: std::rc::Rc<SelectPlan>,
     pub(crate) params: Vec<Value>,
-    pub(crate) rng: std::rc::Rc<std::cell::Cell<crate::seam::StmtRng>>,
+    pub(crate) rng: std::rc::Rc<crate::seam::StmtRng>,
     pub(crate) scan: StreamingFeed,
     pub(crate) meter: Meter,
     pub(crate) offset: i64,
@@ -506,7 +506,7 @@ pub(crate) struct BufferedScan {
     /// The resolved plan, shared (`Rc`) with a prepared statement's plan cache (see [`StreamingScan`]).
     pub(crate) plan: std::rc::Rc<SelectPlan>,
     pub(crate) params: Vec<Value>,
-    pub(crate) rng: std::rc::Rc<std::cell::Cell<crate::seam::StmtRng>>,
+    pub(crate) rng: std::rc::Rc<crate::seam::StmtRng>,
     pub(crate) meter: Meter,
     pub(crate) state: BufState,
 }

@@ -1456,9 +1456,9 @@ class Checker {
             `column ${col.name} does not fit its typmod`,
           );
         } else if (plans[c] !== null) {
-          // Each value's checks have a write's scalar allowance and its own statement clock, as one
-          // INSERT would (entropy.md §5).
-          storage.session.resetStatementRng();
+          // Each value's checks have a write's scalar allowance and their own statement and
+          // transaction clocks, as one autocommit INSERT would (entropy.md §1, §5).
+          storage.session.resetStandaloneRng();
           try {
             storage.applyDomainPlan(plans[c]!, v, storage.indexMaintenanceEnv(), new Meter());
           } catch (e) {

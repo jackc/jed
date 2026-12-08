@@ -157,8 +157,9 @@ control time and randomness.
   out of every public surface (encrypted.md §8).
 - **Determinism** is stated as "deterministic given the environment" instead of "given the handle's
   seam inputs" (CLAUDE.md §10, determinism.md §5).
-- **Per-statement behavior is unchanged**: `now()` reads the clock once per statement,
-  `clock_timestamp()` per call, and `uuidv7` keeps its per-statement counter (entropy.md §5).
+- **Clock behavior is unchanged by the environment**: `now()` reads the clock once per transaction,
+  `clock_timestamp()` per call, and `uuidv7` reads its statement clock once per statement and keeps
+  its per-statement counter (entropy.md §1, §5).
 
 ## 5. Host functions and host types
 

@@ -926,7 +926,7 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // timestamptz in the session zone (STABLE). Explicit only; composite/range → text stay 0A000.
     "cast.scalar_text",
     // Clock-relative date literals (date.md §6): 'today' / 'now' (0), 'tomorrow' (+1),
-    // 'yesterday' (−1) — the STATEMENT clock's day in the SESSION zone (one timezone unit) —
+    // 'yesterday' (−1) — the TRANSACTION clock's day in the SESSION zone (one timezone unit) —
     // plus the constant 'epoch' (1970-01-01, folds like any literal). Accepted by LITERAL
     // adaptation (a date context, an INSERT VALUES slot), the DATE '…' typed literal, the
     // cast-of-literal, and the runtime text→date cast; NOT by the assignment coercion of
@@ -941,7 +941,7 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // Immutable (indexable). Builds on func.named_arguments.
     "func.make_date",
     // The SQL-standard bare keyword CURRENT_DATE → the current_date() catalog function
-    // (functions.md §12, date.md §6): the statement clock's day in the SESSION zone — the 'today'
+    // (functions.md §12, date.md §6): the transaction clock's day in the SESSION zone — the 'today'
     // literal as a function. STABLE (one timezone unit beyond operator_eval); un-indexable 42P17.
     // jed also resolves the explicit call form current_date(), which PG rejects as a syntax
     // error — a documented jed-lenient divergence (per-core tested).

@@ -2083,7 +2083,7 @@ mod tests {
             .plan_select(&select, None, &[], &mut ParamTypes::default())
             .unwrap();
         assert_eq!(plan.rel_masks[0], vec![true, false]);
-        let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let rng = crate::seam::StmtRng::new();
         let env = EvalEnv {
             exec: engine,
             params: &[],

@@ -1,6 +1,9 @@
 package jed
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 // seededEnv returns an environment on the provided deterministic random source (seed) + a manual
 // clock — the test / reproducible path (spec/design/entropy.md §6).
@@ -42,7 +45,7 @@ func TestSplitmix64PinnedVectors(t *testing.T) {
 func TestUUIDv4DeterministicAndWellFormed(t *testing.T) {
 	t.Parallel()
 	env := seededEnv(1, 0)
-	r := newStmtRng()
+	r := newStmtRng(nil)
 	b, err := r.uuidV4(env)
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +63,7 @@ func TestUUIDv7EmbedsClockAndIsMonotonic(t *testing.T) {
 	t.Parallel()
 	clock := int64(1_721_056_591_872_000)
 	env := seededEnv(42, clock)
-	r := newStmtRng()
+	r := newStmtRng(nil)
 	a, err := r.uuidV7(env, clock)
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +88,7 @@ func TestUnseededPathUsesOSEntropyAndWallClock(t *testing.T) {
 	// The PRODUCTION path: the empty environment's default sources → crypto/rand per draw + the wall
 	// clock. Assert only STRUCTURAL invariants so the outcome is deterministic.
 	env := NewEnvironment()
-	r := newStmtRng()
+	r := newStmtRng(nil)
 	v4, err := r.uuidV4(env)
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +108,7 @@ func TestUnseededPathUsesOSEntropyAndWallClock(t *testing.T) {
 func TestUUIDv7RejectsOutOfRange(t *testing.T) {
 	t.Parallel()
 	env := seededEnv(1, 0)
-	r := newStmtRng()
+	r := newStmtRng(nil)
 	if _, err := r.uuidV7(env, -1000000); err == nil {
 		t.Fatal("expected 22008 for a pre-epoch clock")
 	}
@@ -125,13 +128,14 @@ func TestAdvancingClockStepsPerReadAndNowCaches(t *testing.T) {
 	if got := clk.NowMicros(); got != 1000 {
 		t.Fatalf("reset read = %d, want 1000", got)
 	}
-	// now() (statementClockMicros) reads ONCE and caches: it pulls 1000 then stays 1000 even as
-	// clock_timestamp() (clockNowMicros) keeps advancing the SAME source — the stable-vs-volatile
-	// distinction, made deterministic.
+	// The statement clock (statementClockMicros, uuidv7's) and the transaction clock
+	// (transactionClockMicros, now()'s) read ONCE and cache: the first read, 1000, resolves both, and
+	// they stay 1000 even as clock_timestamp() (clockNowMicros) keeps advancing the SAME source — the
+	// stable-vs-volatile distinction, made deterministic.
 	b := NewEnvironmentBuilder()
 	b.SetClockSource(NewAdvancingClock(1000, 1))
 	env := b.Build()
-	r := newStmtRng()
+	r := newStmtRng(nil)
 	if got := r.statementClockMicros(env); got != 1000 {
 		t.Fatalf("first statement clock = %d, want 1000", got)
 	}
@@ -143,6 +147,28 @@ func TestAdvancingClockStepsPerReadAndNowCaches(t *testing.T) {
 	}
 	if got := r.statementClockMicros(env); got != 1000 {
 		t.Fatalf("statement clock after advances = %d, want cached 1000", got)
+	}
+	if got := r.transactionClockMicros(env); got != 1000 {
+		t.Fatalf("transaction clock = %d, want the shared first read 1000", got)
+	}
+	// A clock_timestamp() read made first resolves the transaction clock but not the statement clock
+	// (entropy.md §1): the next statement over the same transaction cell reads afresh for uuidv7.
+	r = newStmtRng(nil)
+	if got := r.clockNowMicros(env); got != 1003 {
+		t.Fatalf("first-read clock_timestamp = %d, want 1003", got)
+	}
+	if got := r.transactionClockMicros(env); got != 1003 {
+		t.Fatalf("transaction clock = %d, want clock_timestamp's read 1003", got)
+	}
+	if got := r.statementClockMicros(env); got != 1004 {
+		t.Fatalf("statement clock = %d, want a fresh read 1004", got)
+	}
+	next := newStmtRng(r.tx)
+	if got := next.transactionClockMicros(env); got != 1003 {
+		t.Fatalf("next statement's transaction clock = %d, want the shared cell's 1003", got)
+	}
+	if got := next.statementClockMicros(env); got != 1005 {
+		t.Fatalf("next statement clock = %d, want a fresh read 1005", got)
 	}
 }
 
@@ -241,5 +267,116 @@ func TestCursorKeepsItsStatementClock(t *testing.T) {
 	}
 	if err := rows.Err(); err != nil || n != 2 {
 		t.Fatalf("drain: %d rows, %v", n, err)
+	}
+}
+
+// The transaction clock (entropy.md §1): the host API's blocks — Session.Begin and Session.BeginFunc
+// (the View/Update form) — share one clock across their statements, resolved by the block's first
+// clock read, while uuidv7's statement clock takes a fresh read per statement. A cursor opened in a
+// block keeps the block's transaction clock after COMMIT and after a later block resolves a different
+// one. The corpus cannot express the host-API blocks or a cursor interleaved with later statements.
+// An advancing clock makes every fresh read distinct.
+func TestTransactionClockSpansHostBlocksAndCursors(t *testing.T) {
+	t.Parallel()
+	const start, step int64 = 1_721_056_591_872_000, 1_000_000
+	ctx := context.Background()
+	clock := NewAdvancingClock(start, step)
+	b := NewEnvironmentBuilder()
+	b.SetClockSource(clock)
+	s := mustSession(memDBIn(b.Build()), SessionOptions{})
+	defer s.Close()
+	for _, sql := range []string{
+		"CREATE TABLE t (id i32 PRIMARY KEY)",
+		"INSERT INTO t VALUES (1), (2), (3)",
+	} {
+		if _, err := queryOutcome(s, sql, nil); err != nil {
+			t.Fatalf("setup %q: %v", sql, err)
+		}
+	}
+	micros := func(v Value) int64 {
+		t.Helper()
+		if v.kind != ValTimestamptz {
+			t.Fatalf("expected timestamptz, got %v", v)
+		}
+		return v.num
+	}
+	one := func(q func(string, []Value) (*Rows, error), sql string) []Value {
+		t.Helper()
+		rows, err := q(sql, nil)
+		if err != nil {
+			t.Fatalf("%q: %v", sql, err)
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			t.Fatalf("%q: no row: %v", sql, rows.Err())
+		}
+		return rows.Row()
+	}
+
+	// Session.Begin: the first statement resolves the block's clock (start); later statements reuse it
+	// while uuidv7 and clock_timestamp() each take a fresh read.
+	clock.Reset(start, step)
+	tx, err := s.Begin(ctx, TxOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := micros(one(tx.queryValues, "SELECT now()")[0]); got != start {
+		t.Fatalf("block now() = %d, want %d", got, start)
+	}
+	row := one(tx.queryValues, "SELECT now(), uuid_extract_timestamp(uuidv7()), clock_timestamp(), CURRENT_DATE = 'today'::date")
+	if got := micros(row[0]); got != start {
+		t.Fatalf("second statement now() = %d, want %d", got, start)
+	}
+	if got := micros(row[1]); got != start+step {
+		t.Fatalf("second statement uuidv7 instant = %d, want the statement clock %d", got, start+step)
+	}
+	if got := micros(row[2]); got != start+2*step {
+		t.Fatalf("second statement clock_timestamp() = %d, want %d", got, start+2*step)
+	}
+	// A cursor opened in the block: its first fetch reads the block's clock.
+	cur, err := tx.queryValues("SELECT now() FROM t", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cur.Next() {
+		t.Fatalf("no first cursor row: %v", cur.Err())
+	}
+	if got := micros(cur.Row()[0]); got != start {
+		t.Fatalf("cursor first fetch now() = %d, want %d", got, start)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// BeginFunc (read only): a new block resolves a new clock (the next read), shared by its
+	// statements; the cursor still yields the committed block's clock.
+	var blockClock int64
+	err = s.BeginFunc(ctx, TxOptions{AccessMode: ReadOnly}, func(tx *Transaction) error {
+		blockClock = micros(one(tx.queryValues, "SELECT clock_timestamp()")[0])
+		if got := micros(one(tx.queryValues, "SELECT now()")[0]); got != blockClock {
+			t.Fatalf("view block now() = %d, want its first read %d", got, blockClock)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blockClock != start+3*step {
+		t.Fatalf("view block clock = %d, want %d", blockClock, start+3*step)
+	}
+	n := 1
+	for cur.Next() {
+		n++
+		if got := micros(cur.Row()[0]); got != start {
+			t.Fatalf("cursor fetch %d now() = %d, want the committed block's clock %d", n, got, start)
+		}
+	}
+	if err := cur.Err(); err != nil || n != 3 {
+		t.Fatalf("drain: %d rows, %v", n, err)
+	}
+
+	// Outside a block each statement is its own transaction: a fresh read.
+	if got := micros(castOne(t, s, "SELECT now()")); got != start+4*step {
+		t.Fatalf("autocommit now() = %d, want %d", got, start+4*step)
 	}
 }

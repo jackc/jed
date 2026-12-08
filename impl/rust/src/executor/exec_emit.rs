@@ -234,7 +234,7 @@ impl Engine {
         materialized: &[Vec<Row>],
         rel_work: &mut [i64],
         step_count: usize,
-        stmt_rng: &std::cell::Cell<crate::seam::StmtRng>,
+        stmt_rng: &crate::seam::StmtRng,
         meter: &mut Meter,
     ) -> Result<Vec<Row>> {
         let driver = plan.phys.relation_order[0];
@@ -385,7 +385,7 @@ impl Engine {
         outer_stack: &[&[Value]],
         materialized: &[Vec<Row>],
         rel_work: &mut [i64],
-        stmt_rng: &std::cell::Cell<crate::seam::StmtRng>,
+        stmt_rng: &crate::seam::StmtRng,
         meter: &mut Meter,
     ) -> Result<Vec<Row>> {
         let outer_ordinal = super::optimize::physical_rel_ordinal(plan, 0);
@@ -542,7 +542,7 @@ impl Engine {
         outer: &[&[Value]],
         params: &[Value],
         ctes: CteCtx,
-        stmt_rng: &std::cell::Cell<crate::seam::StmtRng>,
+        stmt_rng: &crate::seam::StmtRng,
         meter: &mut Meter,
     ) -> Result<Emitter> {
         // A deferred body's key-bound uncorrelated subqueries run as its block is set up, before any
@@ -2205,7 +2205,7 @@ impl Engine {
             | RExpr::ConstInterval(_)
             | RExpr::ConstArray(_)
             | RExpr::ConstRange(_)
-            // A DateClock leaf reads only the statement clock/session zone — nothing to fold.
+            // A DateClock leaf reads only the transaction clock/session zone — nothing to fold.
             | RExpr::DateClock { .. }
             | RExpr::ConstNull => Ok(()),
         }

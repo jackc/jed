@@ -18,6 +18,8 @@
 
 use crate::environment::Environment;
 use crate::error::{EngineError, Result, SqlState};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -198,44 +200,109 @@ pub fn advancing_clock(start: i64, step: i64) -> Arc<AdvancingClock> {
     Arc::new(AdvancingClock::new(start, step))
 }
 
-/// The per-statement mutable entropy/clock state: the uuidv7 monotonic counter and the once-resolved
-/// statement clock (entropy.md §5 — read once, reused, so a statement's time cannot vary
-/// row-to-row). A statement has exactly one, minted at statement start beside its meter
-/// (`SessionState::reset_statement_memory`) and reached through `SessionState::statement_rng` by
-/// every block, subquery, set-operation arm and write/DDL path of the statement. The PRNG state
-/// itself lives in the environment's [`RandomSource`], not here. `Copy` so it can live in a `Cell<StmtRng>` on the `&`-shared `EvalEnv` (interior
-/// mutability — the draw order is fixed by eval order regardless).
-#[derive(Clone, Copy, Default)]
+/// A transaction's clock cell (entropy.md §1 "Stability scope"): the transaction clock, resolved by
+/// the transaction's first clock read and then reused by every now()-family reader of every statement
+/// in it. A new cell per transaction — an explicit block (`Engine::begin_tx`) or an autocommit
+/// statement's own implicit transaction (`SessionState::reset_statement_memory`); savepoints keep it.
+/// Shared (`Rc`) by the transaction's statements' `StmtRng`s; interior mutability like the rest of
+/// the seam state.
+#[derive(Default)]
+pub struct TxClock {
+    micros: Cell<Option<i64>>,
+}
+
+impl TxClock {
+    pub fn new() -> Rc<Self> {
+        Rc::new(Self::default())
+    }
+}
+
+/// The per-statement mutable entropy/clock state: the uuidv7 monotonic counter, the once-resolved
+/// statement clock (read by uuidv7 only), and a reference to its transaction's clock cell, which the
+/// now() family reads (entropy.md §1, §5 — each resolved once and reused, so a statement's time
+/// cannot vary row-to-row nor a transaction's statement-to-statement). A statement has exactly one,
+/// minted at statement start beside its meter (`SessionState::reset_statement_memory`) and reached
+/// through `SessionState::statement_rng` by every block, subquery, set-operation arm and write/DDL
+/// path of the statement. The PRNG state itself lives in the environment's [`RandomSource`], not
+/// here. Its fields are `Cell`s so it is used through the `&`-shared `EvalEnv` (interior mutability —
+/// the draw order is fixed by eval order regardless).
 pub struct StmtRng {
-    counter: u32,
-    clock: i64,
-    clock_resolved: bool,
+    counter: Cell<u32>,
+    clock: Cell<Option<i64>>,
+    tx: Rc<TxClock>,
+}
+
+impl Default for StmtRng {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StmtRng {
+    /// A StmtRng over a fresh transaction clock cell of its own (a context with no transaction: a
+    /// unit test, a standalone evaluation).
     pub fn new() -> Self {
-        Self::default()
+        Self::with_tx(TxClock::new())
     }
 
-    /// The statement clock in micros since the Unix epoch, resolved once (entropy.md §5): the
-    /// environment's clock source. Reused for every uuidv7 / now() in the statement (STABLE).
-    pub fn statement_clock_micros(&mut self, env: &Environment) -> i64 {
-        if !self.clock_resolved {
-            self.clock = env.now_micros();
-            self.clock_resolved = true;
+    /// A StmtRng over the transaction clock cell `tx`.
+    pub fn with_tx(tx: Rc<TxClock>) -> Self {
+        StmtRng {
+            counter: Cell::new(0),
+            clock: Cell::new(None),
+            tx,
         }
-        self.clock
     }
 
-    /// A fresh read of the environment's clock in micros since the Unix epoch — used by clock_timestamp()
-    /// (entropy.md §5), which reads on EVERY call (VOLATILE) and so does NOT touch the once-resolved
-    /// statement clock above. No `&mut self`: it caches nothing.
+    /// The transaction clock cell this statement reads.
+    pub fn tx_clock(&self) -> Rc<TxClock> {
+        self.tx.clone()
+    }
+
+    /// Read the environment's clock once and apply the shared-read rule (entropy.md §1): a read made
+    /// while the transaction clock is unresolved resolves it, and a read made for a cached clock
+    /// reader (`stmt` true: the now() family or uuidv7) also resolves the statement clock.
+    fn source_read(&self, env: &Environment, stmt: bool) -> i64 {
+        let v = env.now_micros();
+        if self.tx.micros.get().is_none() {
+            self.tx.micros.set(Some(v));
+        }
+        if stmt && self.clock.get().is_none() {
+            self.clock.set(Some(v));
+        }
+        v
+    }
+
+    /// The transaction clock in micros since the Unix epoch — what now(), CURRENT_DATE,
+    /// LOCALTIMESTAMP / LOCALTIME, the clock-relative date literals and age(x) read (entropy.md §1).
+    /// Reads the source only while the transaction clock is unresolved.
+    pub fn transaction_clock_micros(&self, env: &Environment) -> i64 {
+        match self.tx.micros.get() {
+            Some(v) => v,
+            None => self.source_read(env, true),
+        }
+    }
+
+    /// The statement clock in micros since the Unix epoch, resolved once (entropy.md §1, §5): the
+    /// environment's clock source. Read by uuidv7 only, so its timestamp keeps moving between the
+    /// statements of a transaction.
+    pub fn statement_clock_micros(&self, env: &Environment) -> i64 {
+        match self.clock.get() {
+            Some(v) => v,
+            None => self.source_read(env, true),
+        }
+    }
+
+    /// A fresh read of the environment's clock in micros since the Unix epoch — used by
+    /// clock_timestamp() (entropy.md §1), which reads on EVERY call (VOLATILE) and never uses a cache.
+    /// The read resolves the transaction clock when that is still unresolved, never the statement
+    /// clock.
     pub fn clock_now_micros(&self, env: &Environment) -> i64 {
-        env.now_micros()
+        self.source_read(env, false)
     }
 
     /// uuidv4 — 16 bytes from the environment's random source, version/variant overwritten (entropy.md §3).
-    pub fn uuid_v4(&mut self, env: &Environment) -> Result<[u8; 16]> {
+    pub fn uuid_v4(&self, env: &Environment) -> Result<[u8; 16]> {
         let mut b = [0u8; 16];
         env.fill(&mut b)?;
         Ok(crate::uuid::build_v4(b))
@@ -244,7 +311,7 @@ impl StmtRng {
     /// uuidv7 — the 48-bit ms of `shifted_micros` (the statement clock, possibly interval-shifted by
     /// the caller), a per-statement monotonic counter in rand_a, and 62 random bits (8 bytes from
     /// the environment's random source) in rand_b (entropy.md §3). An out-of-48-bit ms traps `22008`.
-    pub fn uuid_v7(&mut self, env: &Environment, shifted_micros: i64) -> Result<[u8; 16]> {
+    pub fn uuid_v7(&self, env: &Environment, shifted_micros: i64) -> Result<[u8; 16]> {
         let unix_ms = shifted_micros.div_euclid(1000);
         if !(0..(1i64 << 48)).contains(&unix_ms) {
             return Err(EngineError::new(
@@ -252,8 +319,8 @@ impl StmtRng {
                 "uuidv7 timestamp out of range",
             ));
         }
-        let counter = (self.counter & 0x0FFF) as u16;
-        self.counter = self.counter.wrapping_add(1);
+        let counter = (self.counter.get() & 0x0FFF) as u16;
+        self.counter.set(self.counter.get().wrapping_add(1));
         let mut rand_b = [0u8; 8];
         env.fill(&mut rand_b)?;
         Ok(crate::uuid::build_v7(unix_ms as u64, counter, rand_b))
@@ -308,7 +375,7 @@ mod tests {
     #[test]
     fn uuid_v4_is_deterministic_and_well_formed() {
         let env = seeded(1, 0);
-        let mut r = StmtRng::new();
+        let r = StmtRng::new();
         let b = r.uuid_v4(&env).unwrap();
         // Two splitmix64 draws (910a2dec89025cc1, beeb8da1658eec67), version 4 + RFC variant.
         assert_eq!(
@@ -323,7 +390,7 @@ mod tests {
     fn uuid_v7_embeds_clock_and_is_monotonic() {
         let clock = 1_721_056_591_872_000_i64; // micros; ms = 1721056591872
         let env = seeded(42, clock);
-        let mut r = StmtRng::new();
+        let r = StmtRng::new();
         let a = r.uuid_v7(&env, clock).unwrap();
         let b = r.uuid_v7(&env, clock).unwrap();
         // Version 7, RFC variant, and the embedded ms round-trips through the extractor.
@@ -344,7 +411,7 @@ mod tests {
         // clock. Assert only STRUCTURAL invariants (always true), so the test outcome is
         // deterministic while still exercising getrandom + SystemTime at runtime.
         let env = Environment::default();
-        let mut r = StmtRng::new();
+        let r = StmtRng::new();
         let v4 = r.uuid_v4(&env).unwrap();
         assert_eq!(extract_version(&v4), Some(4));
         assert_eq!(v4[8] & 0xC0, 0x80); // RFC variant
@@ -377,23 +444,36 @@ mod tests {
         assert_eq!(clk.now_micros(), 50);
         assert_eq!(clk.now_micros(), 55);
 
-        // now() (statement_clock_micros) reads ONCE and caches: it pulls 1000, then stays 1000 even
-        // as clock_timestamp() (clock_now_micros) keeps advancing the SAME source. This is what
-        // makes the now()-stable vs clock_timestamp()-volatile distinction deterministic.
+        // The statement clock (statement_clock_micros, uuidv7's) and the transaction clock
+        // (transaction_clock_micros, now()'s) read ONCE and cache: the first read, 1000, resolves
+        // both, and they stay 1000 even as clock_timestamp() (clock_now_micros) keeps advancing the
+        // SAME source — the stable-vs-volatile distinction, made deterministic.
         let env = Environment::builder()
             .clock_source(advancing_clock(1_000, 1))
             .build();
-        let mut r = StmtRng::new();
+        let r = StmtRng::new();
         assert_eq!(r.statement_clock_micros(&env), 1_000); // first read → 1000, cached
         assert_eq!(r.clock_now_micros(&env), 1_001); // per-call read advances the source
         assert_eq!(r.clock_now_micros(&env), 1_002);
         assert_eq!(r.statement_clock_micros(&env), 1_000); // still the cached statement clock
+        assert_eq!(r.transaction_clock_micros(&env), 1_000); // the shared first read
+
+        // A clock_timestamp() read made first resolves the transaction clock but not the statement
+        // clock (entropy.md §1): the next statement over the same transaction cell reads afresh for
+        // uuidv7.
+        let r = StmtRng::new();
+        assert_eq!(r.clock_now_micros(&env), 1_003);
+        assert_eq!(r.transaction_clock_micros(&env), 1_003); // clock_timestamp()'s read
+        assert_eq!(r.statement_clock_micros(&env), 1_004); // a fresh read
+        let next = StmtRng::with_tx(r.tx_clock());
+        assert_eq!(next.transaction_clock_micros(&env), 1_003); // the shared cell's
+        assert_eq!(next.statement_clock_micros(&env), 1_005); // a fresh read
     }
 
     #[test]
     fn uuid_v7_rejects_out_of_range_ms() {
         let env = seeded(1, 0);
-        let mut r = StmtRng::new();
+        let r = StmtRng::new();
         // A pre-epoch (negative) instant has no RFC 9562 v7 representation → 22008.
         assert!(r.uuid_v7(&env, -1).is_err());
         // Beyond 2^48 ms also traps.
@@ -473,5 +553,104 @@ mod tests {
             assert_eq!(micros(&row.unwrap()[0]), START + STEP, "arm {n} now()");
         }
         assert_eq!(n, 2);
+    }
+
+    /// The transaction clock (entropy.md §1): the host API's blocks — `Session::begin` and the
+    /// closure form `Session::view` — share one clock across their statements, resolved by the
+    /// block's first clock read, while uuidv7's statement clock takes a fresh read per statement. A
+    /// cursor opened in a block keeps the block's transaction clock after COMMIT and after a later
+    /// block resolves a different one. The corpus cannot express the host-API blocks or a cursor
+    /// interleaved with later statements. An advancing clock makes every fresh read distinct.
+    /// Mirrors impl/go/seam_test.go `TestTransactionClockSpansHostBlocksAndCursors`.
+    #[test]
+    fn transaction_clock_spans_host_blocks_and_cursors() {
+        use crate::value::Value;
+        const START: i64 = 1_721_056_591_872_000;
+        const STEP: i64 = 1_000_000;
+        let clock = advancing_clock(START, STEP);
+        let env = Environment::builder().clock_source(clock.clone()).build();
+        let db = crate::Database::create_memory(crate::MemoryOptions {
+            environment: env,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut s = db.session(crate::SessionOptions::default());
+        for sql in [
+            "CREATE TABLE t (id i32 PRIMARY KEY)",
+            "INSERT INTO t VALUES (1), (2), (3)",
+        ] {
+            s.query_outcome(sql, &[]).unwrap();
+        }
+        let micros = |v: &Value| match v {
+            Value::Timestamptz(m) => *m,
+            other => panic!("expected timestamptz, got {other:?}"),
+        };
+        let one = |rows: Result<crate::Rows>| -> Vec<Value> {
+            rows.unwrap().next().expect("a row").unwrap()
+        };
+
+        // Session::begin: the first statement resolves the block's clock (START); later statements
+        // reuse it while uuidv7 and clock_timestamp() each take a fresh read.
+        clock.reset(START, STEP);
+        s.begin(true).unwrap();
+        assert_eq!(
+            micros(&one(s.query("SELECT now()", &[]))[0]),
+            START,
+            "block now()"
+        );
+        let row = one(s.query(
+            "SELECT now(), uuid_extract_timestamp(uuidv7()), clock_timestamp(), \
+             CURRENT_DATE = 'today'::date",
+            &[],
+        ));
+        assert_eq!(micros(&row[0]), START, "second statement now()");
+        assert_eq!(
+            micros(&row[1]),
+            START + STEP,
+            "second statement uuidv7 instant: the statement clock"
+        );
+        assert_eq!(
+            micros(&row[2]),
+            START + 2 * STEP,
+            "second statement clock_timestamp()"
+        );
+        assert_eq!(row[3], Value::Bool(true));
+        // A cursor opened in the block: its first fetch reads the block's clock.
+        let mut cur = s.query("SELECT now() FROM t", &[]).unwrap();
+        let first = cur.next().expect("a first cursor row").unwrap();
+        assert_eq!(micros(&first[0]), START, "cursor first fetch now()");
+        s.commit().unwrap();
+
+        // Session::view (read only): a new block resolves a new clock (the next read), shared by its
+        // statements; the cursor still yields the committed block's clock.
+        let block_clock = s
+            .view(|tx| {
+                let c = micros(&one(tx.query("SELECT clock_timestamp()", &[]))[0]);
+                assert_eq!(
+                    micros(&one(tx.query("SELECT now()", &[]))[0]),
+                    c,
+                    "view block now(): its first read"
+                );
+                Ok(c)
+            })
+            .unwrap();
+        assert_eq!(block_clock, START + 3 * STEP, "view block clock");
+        let mut n = 1;
+        for row in &mut cur {
+            n += 1;
+            assert_eq!(
+                micros(&row.unwrap()[0]),
+                START,
+                "cursor fetch {n} now(): want the committed block's clock"
+            );
+        }
+        assert_eq!(n, 3);
+
+        // Outside a block each statement is its own transaction: a fresh read.
+        assert_eq!(
+            micros(&one(s.query("SELECT now()", &[]))[0]),
+            START + 4 * STEP,
+            "autocommit now()"
+        );
     }
 }

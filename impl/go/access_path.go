@@ -2371,7 +2371,7 @@ func rexprAvailable(e *rExpr, colOK func(int) bool, outer bool) bool {
 		// a virtual column's assignment coercion (generated-columns.md §5.2).
 		return false
 	case reDateClock:
-		// Row-independent but EXECUTION-scoped (the statement clock + session zone) —
+		// Row-independent but EXECUTION-scoped (the transaction clock + session zone) —
 		// conservatively not a "constant", so no plan-time consumer ever evaluates it without a
 		// live statement environment (date.md §6).
 		return false

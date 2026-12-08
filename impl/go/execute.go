@@ -159,6 +159,9 @@ func (db *engine) beginTx(writable, modeSet bool) (outcome, error) {
 		writable = !db.readOnly
 	}
 	db.session.tx = db.newTx(writable)
+	// The block's transaction clock (entropy.md §1): a fresh cell every statement of the block shares,
+	// resolved by its first clock read. BEGIN itself reads no clock.
+	db.session.txClock = &txClock{}
 	return outcome{Kind: outcomeStatement, Cost: 0}, nil
 }
 

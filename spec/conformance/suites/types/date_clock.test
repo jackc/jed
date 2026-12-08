@@ -1,10 +1,10 @@
 # Clock-relative date literals (spec/design/date.md §6) — 'today' / 'now' (offset 0),
-# 'tomorrow' (+1), 'yesterday' (−1): the STATEMENT clock's day in the SESSION zone (here the
+# 'tomorrow' (+1), 'yesterday' (−1): the TRANSACTION clock's day in the SESSION zone (here the
 # default UTC), plus the constant 'epoch' (1970-01-01, folds like any date literal). A
 # clock-relative word resolves to a STABLE node, NEVER folded: the `# clock:` directive pins the
-# statement clock (entropy.md §6), so the values are exact and byte-identical across Rust/Go/TS.
+# clock (entropy.md §6) each record's transaction reads first, so the values are exact and byte-identical across Rust/Go/TS.
 # NOT oracle-imported — PG's wall clock differs, and PG FOLDS the literal at parse where jed
-# re-evaluates per statement (the DEFAULT / index / prepared-statement fold-footgun divergences,
+# re-evaluates per transaction (the DEFAULT / index / prepared-statement fold-footgun divergences,
 # date.md §6). The specials ride literal adaptation (a date context, an INSERT VALUES slot), the
 # DATE '…' typed literal, the cast-of-literal, and the runtime text→date cast; the assignment
 # coercion of non-literal text DATA (INSERT … SELECT) deliberately stays strict.
@@ -66,7 +66,7 @@ SELECT '  TODAY  '::date
 ----
 2024-07-15
 
-# --- STABLE: the statement clock is read ONCE, so every clock-relative literal in a statement
+# --- STABLE: the transaction clock is read ONCE, so every clock-relative literal in a statement
 # sees the same day, even under an ADVANCING clock (one tick per read) ----------------------------
 # clock_advance: 1721056591872000,86400000000
 query B nosort
@@ -132,7 +132,7 @@ SELECT d FROM t WHERE id = 5
 statement error 22007
 INSERT INTO t (id, d) SELECT 6, 'today'
 
-# ... and the explicit runtime cast DOES evaluate them, per row against the statement clock
+# ... and the explicit runtime cast DOES evaluate them, per row against the transaction clock
 statement ok
 CREATE TABLE s (id integer PRIMARY KEY, w text)
 

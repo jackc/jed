@@ -137,12 +137,18 @@ pub struct SessionState {
     /// The pending-write balance the current statement's account opened with (memory.md §7).
     pub(crate) query_floor: std::rc::Rc<std::cell::Cell<i64>>,
     /// The current statement's one `StmtRng` (entropy.md §5 "One `StmtRng` per statement"): the
-    /// once-resolved statement clock and the uuidv7 counter, shared by every evaluation the statement
+    /// once-resolved statement clock, the uuidv7 counter and its transaction's clock cell, shared by every evaluation the statement
     /// makes. Replaced (never mutated in place) at each statement start like `scalar_bytes`, so a
     /// cursor's frozen engine ([`Engine::snapshot_engine`]) keeps its own statement's across later
     /// statements. A context with no statement (a unit test, a build meter) uses the one minted with
     /// the session.
-    pub(crate) stmt_rng: std::rc::Rc<std::cell::Cell<crate::seam::StmtRng>>,
+    pub(crate) stmt_rng: std::rc::Rc<crate::seam::StmtRng>,
+    /// The current transaction's clock cell (entropy.md §1, transactions.md §7): the transaction
+    /// clock the now() family reads, which each `StmtRng` refers to. Transaction state: a fresh cell
+    /// when an explicit block begins ([`Engine::begin_tx`]) and, outside one, at each statement start
+    /// (the autocommit statement's own transaction); savepoints never touch it. Replaced, never reset
+    /// in place, so a cursor's `StmtRng` keeps its transaction's cell after the transaction ends.
+    pub(crate) tx_clock: std::rc::Rc<crate::seam::TxClock>,
     /// The open transaction, if any. `None` is autocommit between statements (transactions.md
     /// §4.1); a single-statement autocommit write opens one implicitly for its duration. The
     /// `Idle`/`Open`/`Failed` status (session.md §2.2) is derived from this ([`TxStatus::of`]).
@@ -335,7 +341,8 @@ impl SessionState {
     }
 
     /// Start a statement's scalar allowance and query-memory account afresh, and mint the
-    /// statement's one `StmtRng` (entropy.md §5). Under a finite budget the account opens holding the
+    /// statement's one `StmtRng` (entropy.md §5) over its transaction's clock cell (entropy.md §1).
+    /// Under a finite budget the account opens holding the
     /// transaction's pending writes, so the statement's own reservations must fit beside them
     /// (spec/design/memory.md §7).
     pub(crate) fn reset_statement_memory(&mut self) {
@@ -350,22 +357,28 @@ impl SessionState {
         self.query_floor = std::rc::Rc::new(std::cell::Cell::new(pending));
     }
 
-    /// Mint a fresh `StmtRng` for a starting statement (entropy.md §5). Replaces the shared handle
-    /// rather than resetting it in place, so a cursor still holding the previous statement's keeps
-    /// it. Called by [`reset_statement_memory`](Self::reset_statement_memory), and per value by the
-    /// integrity checker's domain pass (a host maintenance operation, each value checked as one
+    /// Mint a fresh `StmtRng` for a starting statement (entropy.md §5) over its transaction's clock
+    /// cell: the open block's, or — outside a block — a fresh cell for the statement's own
+    /// transaction (entropy.md §1). Replaces the shared handles rather than resetting them in place,
+    /// so a cursor still holding the previous statement's keeps it. Called by
+    /// [`reset_statement_memory`](Self::reset_statement_memory), and per value by the integrity
+    /// checker's domain pass (a host maintenance operation with no block, each value checked as one
     /// INSERT would be).
     pub(crate) fn mint_statement_rng(&mut self) {
-        self.stmt_rng = std::rc::Rc::new(std::cell::Cell::new(crate::seam::StmtRng::new()));
+        if self.tx.is_none() {
+            self.tx_clock = crate::seam::TxClock::new();
+        }
+        self.stmt_rng = std::rc::Rc::new(crate::seam::StmtRng::with_tx(self.tx_clock.clone()));
     }
 
     /// The current statement's `StmtRng` (entropy.md §5), minted at statement start by
     /// [`reset_statement_memory`](Self::reset_statement_memory). Every evaluation of the statement —
     /// each query block, subquery re-execution, set-operation arm, write-path default / check /
     /// RETURNING, and a DDL statement's per-row work — shares it, so the statement clock is read at
-    /// most once and the uuidv7 counter never restarts. A shared handle (`Rc` clone): the caller
-    /// borrows `&Cell<StmtRng>` from it for its `EvalEnv` without holding a borrow of the session.
-    pub(crate) fn statement_rng(&self) -> std::rc::Rc<std::cell::Cell<crate::seam::StmtRng>> {
+    /// most once (the transaction clock at most once per transaction) and the uuidv7 counter never
+    /// restarts. A shared handle (`Rc` clone): the caller
+    /// borrows `&StmtRng` from it for its `EvalEnv` without holding a borrow of the session.
+    pub(crate) fn statement_rng(&self) -> std::rc::Rc<crate::seam::StmtRng> {
         self.stmt_rng.clone()
     }
 
@@ -407,7 +420,8 @@ impl SessionState {
             max_query_memory_bytes: opts.max_query_memory_bytes,
             query_bytes: std::rc::Rc::new(std::cell::Cell::new(0)),
             query_floor: std::rc::Rc::new(std::cell::Cell::new(0)),
-            stmt_rng: std::rc::Rc::new(std::cell::Cell::new(crate::seam::StmtRng::new())),
+            stmt_rng: std::rc::Rc::new(crate::seam::StmtRng::new()),
+            tx_clock: crate::seam::TxClock::new(),
             max_cost: opts.max_cost,
             lifetime_max_cost: opts.lifetime_max_cost,
             lifetime_total: std::rc::Rc::new(std::cell::Cell::new(0)),

@@ -803,12 +803,11 @@ so the value passes straight through). They are oracle-*incompatible* by nature 
 differs), so they are NOT oracle-imported; the corpus pins them under an injected clock
 (`suites/expr/clock_functions.test`).
 
-- **`now()`** — **STABLE**. Reads the **statement clock** ([entropy.md](entropy.md) §5): the seam is
-  read **once per statement** (`StmtRng.statement_clock_micros`) and reused for every row, so a
-  statement's time cannot vary row-to-row, nor between its blocks, subqueries and set-operation arms.
-  PG's `now()` is `transaction_timestamp()`, stable for a whole transaction; jed's is stable for one
-  statement, so inside an explicit transaction block two statements see different instants where PG
-  sees one (a divergence; `suites/expr/statement_clock.test` pins the statement scope). Rendered UTC with
+- **`now()`** — **STABLE**. Reads the **transaction clock** ([entropy.md](entropy.md) §1, §5): the
+  seam is read **once per transaction**, on the transaction's first clock read, and reused for every
+  row and statement, so a transaction's time cannot vary between rows, blocks, subqueries,
+  set-operation arms or statements. This is PG's `now()` = `transaction_timestamp()`
+  (`suites/expr/transaction_clock.test`; `suites/expr/statement_clock.test` for one statement). Rendered UTC with
   the `+00` suffix (jed's timestamptz rendering — a documented PG divergence vs. session-tz display).
 - **`current_timestamp`** — the SQL-standard **bare keyword** (no parens), reserved like the
   `true`/`false`/`null` value literals. Pure **parser sugar**: it desugars to a `now()` call node, so
@@ -817,21 +816,22 @@ differs), so they are NOT oracle-imported; the corpus pins them under an injecte
   `current_timestamp(p)` desugars to `CAST(now() AS timestamptz(p))` — the cast's rounding, with
   its default label `current_timestamp`, as PostgreSQL's.
 - **`clock_timestamp()`** — **VOLATILE**. Reads the seam on **every** call (`StmtRng.clock_now_micros`,
-  a fresh read that does *not* touch the statement-clock cache), so it may advance within a statement.
+  a fresh read that never uses a cache, though it resolves the transaction clock when that is still
+  unresolved — entropy.md §1), so it may advance within a statement.
   The reads follow expression-evaluation order. Tested with an injected **advancing** clock
   (the `# clock_advance: start,step` directive, [entropy.md](entropy.md) §6) so the per-call advance
   is deterministic and distinguishable from `now()` cross-core.
-- **`current_date`** — the fourth clock reader, returning **`date`**: the statement clock's day in
+- **`current_date`** — the fourth clock reader, returning **`date`**: the transaction clock's day in
   the **session zone** — the `'today'` clock-relative literal as a function ([date.md §6](date.md)).
-  **STABLE**, sharing `now()`'s once-per-statement clock read, plus one `timezone` unit for the
+  **STABLE**, sharing `now()`'s once-per-transaction clock read, plus one `timezone` unit for the
   zone decomposition. Unlike `current_timestamp` it desugars to its **own** catalog function
   (`current_date()`, default label `current_date`), so the explicit call spelling also resolves —
   where PG rejects it as a syntax error (a documented jed-lenient divergence). Un-indexable
   (`42P17`), like every clock reader.
-- **`localtimestamp`** / **`localtime`** — the SQL-standard bare keywords returning the statement clock
+- **`localtimestamp`** / **`localtime`** — the SQL-standard bare keywords returning the transaction clock
   read in the **session zone** as a **`timestamp`** / **`time`** ([time.md §8](time.md)). Like
   `current_date` each desugars to its own catalog function (`localtimestamp()` / `localtime()`, the
-  explicit call spellings also resolving), **STABLE**, sharing `now()`'s once-per-statement clock
+  explicit call spellings also resolving), **STABLE**, sharing `now()`'s once-per-transaction clock
   read plus one `timezone` unit. The precision forms `localtimestamp(p)` / `localtime(p)` are a cast to
   `timestamp(p)` / `time(p)` around the call. `current_time` (any form) is `0A000`: it returns the
   unsupported `time with time zone`.
@@ -839,7 +839,7 @@ differs), so they are NOT oracle-imported; the corpus pins them under an injecte
 Each charges the uniform one `operator_eval` per call (independent of the clock value; the
 session-zone decomposers add their `timezone` unit). The clock reads are class-**B**
 determinism-ledger entries (`now-clock`, `clock-timestamp-clock`, `date-clock-literal`); the
-session-zone readers `current_date` / `localtimestamp` / `localtime` read the same statement clock.
+session-zone readers `current_date` / `localtimestamp` / `localtime` read the same transaction clock.
 
 ## 13. Purity — the built-in surface is safe for untrusted queries
 

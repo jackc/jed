@@ -2,7 +2,7 @@ import { SpillSet } from "./blocking.ts";
 import type { ActiveTx, SessionOptions, TxStatus } from "./snapshot.ts";
 import { LifetimeBudget, Meter, newQueryAccount, type QueryAccount } from "./cost.ts";
 import type { Environment } from "./environment.ts";
-import { StmtRng } from "./seam.ts";
+import { StmtRng, type TxClock, newTxClock } from "./seam.ts";
 import type { SequenceDef } from "./catalog.ts";
 import { Privileges } from "./privileges.ts";
 import { Snapshot, requireCustomVarName, txStatusOf } from "./snapshot.ts";
@@ -72,6 +72,12 @@ export class SessionState {
   // cursor's session copy keeps its own statement's across later statements. Null until the first
   // statement (statementRng mints one on first use where there is no statement).
   stmtRng: StmtRng | null = null;
+  // The current transaction's clock cell (entropy.md §1, transactions.md §7): the transaction clock
+  // the now() family reads, which each StmtRng refers to. Transaction state: a fresh cell when an
+  // explicit block begins (Engine.beginTx) and, outside one, at each statement start (the
+  // autocommit statement's own transaction); savepoints never touch it. Replaced, never reset in
+  // place, so a cursor's StmtRng keeps its transaction's cell after the transaction ends.
+  txClock: TxClock | null = null;
   // The live query-memory budget per statement (spec/design/memory.md §2; <= 0n ⇒ unlimited, the
   // default) and the current statement's account, replaced at each statement start like scalarBytes.
   maxQueryMemoryBytes: bigint;
@@ -211,6 +217,7 @@ export class SessionState {
     frozen.maxScalarBytes = source.maxScalarBytes;
     frozen.scalarBytes = source.scalarBytes;
     frozen.stmtRng = source.stmtRng; // the cursor keeps its statement's StmtRng (entropy.md §5)
+    frozen.txClock = source.txClock; // and through it the transaction clock (entropy.md §1)
     frozen.maxQueryMemoryBytes = source.maxQueryMemoryBytes;
     frozen.queryAccount = source.queryAccount;
     frozen.fkActionDepth = source.fkActionDepth;
@@ -270,9 +277,10 @@ export class SessionState {
     return this.maxQueryMemoryBytes > 0n ? this.maxQueryMemoryBytes : 0n;
   }
   // resetStatementMemory starts a statement's scalar allowance and query-memory account afresh, and
-  // mints the statement's one StmtRng (entropy.md §5). Under a finite budget the account opens
-  // holding the transaction's pending writes, so the statement's own reservations must fit beside
-  // them (spec/design/memory.md §7).
+  // mints the statement's one StmtRng (entropy.md §5) over its transaction's clock cell: the open
+  // block's, or — outside a block — a fresh cell for the statement's own transaction (entropy.md
+  // §1). Under a finite budget the account opens holding the transaction's pending writes, so the
+  // statement's own reservations must fit beside them (spec/design/memory.md §7).
   resetStatementMemory(): void {
     this.scalarBytes = { used: 0n };
     this.resetStatementRng();
@@ -291,11 +299,19 @@ export class SessionState {
   statementRng(): StmtRng {
     return this.stmtRng ?? this.resetStatementRng();
   }
-  // resetStatementRng mints a fresh StmtRng as the current statement's and returns it: at statement
-  // start (resetStatementMemory), and per value by a host maintenance operation that evaluates each
-  // value as its own statement would (the integrity check's domain checks, integrity-check.md
-  // §3.4).
+  // resetStatementRng mints a fresh StmtRng as the current statement's and returns it, at statement
+  // start (resetStatementMemory). Outside a block the statement is its own transaction, so it also
+  // mints a fresh transaction clock cell (entropy.md §1); inside one it keeps the block's.
   resetStatementRng(): StmtRng {
+    if (this.tx === null || this.txClock === null) this.txClock = newTxClock();
+    this.stmtRng = new StmtRng(this.txClock);
+    return this.stmtRng;
+  }
+  // resetStandaloneRng mints a fresh StmtRng over a transaction clock cell of its own, leaving the
+  // session's cell alone: per value by a host maintenance operation that evaluates each value as
+  // its own autocommit statement would (the integrity check's domain checks, integrity-check.md
+  // §3.4).
+  resetStandaloneRng(): StmtRng {
     this.stmtRng = new StmtRng();
     return this.stmtRng;
   }

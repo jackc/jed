@@ -88,7 +88,7 @@ Rules (all identical to timestamp §3 unless noted):
   **`epoch`** parses to the constant day 0 (1970-01-01) — a pure constant, so it belongs to
   `parse_date` itself (PG's `date_in` special). The **clock-relative** specials (`today`,
   `tomorrow`, `yesterday`, `now`) are deliberately **not** `parse_date`'s — they need the
-  statement clock + session zone, so they resolve a **level above** it (the STABLE date-clock
+  transaction clock + session zone, so they resolve a **level above** it (the STABLE date-clock
   node, §6); `parse_date` stays a pure function and traps them `22007`.
 - **Date is required; time/offset are optional and discarded.** `'2024-01-01'`,
   `'2024-01-01 12:34:56'`, `'2024-01-01T12:34:56.789+05'` all parse to the **same** date
@@ -249,7 +249,7 @@ scan. The cast node's existing `operator_eval` charge meters it (zone-free — n
 Two deliberate properties:
 
 - **STABLE, not immutable.** The cast's input grammar admits the **clock-relative specials**
-  (`today`/`now`/…, the follow-on below), so its result is a function of the statement clock, not
+  (`today`/`now`/…, the follow-on below), so its result is a function of the transaction clock, not
   of its input alone. PostgreSQL marks `date_in` stable for the same reason.
 - **Un-indexable.** An index **expression or predicate** containing the cast is rejected
   **`42P17`** (*functions in index expression must be marked IMMUTABLE*) at `CREATE INDEX` —
@@ -268,12 +268,12 @@ The accepted grammar agrees with PostgreSQL and is oracle-checked
 The special date-input words beyond `±infinity` (PG's `date_in` set): **`epoch`** is the
 constant 1970-01-01 and folds like any date literal (it lives in `parse_date` itself, §2). The
 **clock-relative** words — **`today`** / **`now`** (offset 0), **`tomorrow`** (+1),
-**`yesterday`** (−1) — name the **statement clock's day in the session zone**, shifted by the
+**`yesterday`** (−1) — name the **transaction clock's day in the session zone**, shifted by the
 offset. Case-insensitive, whitespace-trimmed.
 
 **The design decision: a STABLE runtime node, never a fold.** A clock-relative word resolves to
 a dedicated node (`DateClock`/`reDateClock`/`dateClock`) that reads, **at eval**, the
-once-per-statement statement clock ([entropy.md §5](entropy.md) — the same read `now()` caches)
+once-per-transaction transaction clock ([entropy.md §1](entropy.md) — the same read `now()` caches)
 and decomposes it in the **session `TimeZone`** ([timezones.md §9.4](timezones.md), one
 `timezone` cost unit per evaluation beyond the node's `operator_eval`; `epoch` is a plain
 constant — no clock read, no node cost). PostgreSQL instead **folds the literal at parse time**
@@ -294,7 +294,7 @@ each falling on jed's side of "honest to the clock":
 **Where the specials are recognized — literal/cast syntax, not data.** They are evaluated by
 (a) **literal adaptation** — a string literal in a date context, including an `INSERT VALUES`
 slot and an `UPDATE SET`; (b) the **`DATE '…'` typed literal**; (c) the **cast of a literal**
-(`'today'::date`); and (d) the **runtime `text → date` cast** — per row, against the statement
+(`'today'::date`); and (d) the **runtime `text → date` cast** — per row, against the transaction
 clock (the reason that cast is STABLE, above). They are deliberately **not** evaluated by the
 **assignment coercion of non-literal text data** — `INSERT … SELECT` of a text projection, a
 `$N` bind value, array/range/composite text input — which stays strict (`22007`, where PG's
@@ -302,10 +302,11 @@ clock (the reason that cast is STABLE, above). They are deliberately **not** eva
 explicit `::date` cast is the opt-in. (`epoch`, being a constant in `parse_date`, works on every
 input path, exactly like PG.)
 
-STABLE means statement-stable: the clock is read **once per statement**, so every row and every
-clock-relative literal in one statement see the same day — pinned by the corpus under an
-advancing injected clock (`suites/types/date_clock.test`, the `# clock:`/`# clock_advance:`
-directives; not oracle-imported, since PG's wall clock differs and PG folds). The session-zone
+STABLE means transaction-stable: the clock is read **once per transaction**, so every row, every
+statement and every clock-relative literal in one transaction see the same day — pinned by the
+corpus under an advancing injected clock (`suites/types/date_clock.test`,
+`suites/expr/transaction_clock.test`, the `# clock:`/`# clock_advance:` directives; not
+oracle-imported, since PG's wall clock differs and PG folds). The session-zone
 interaction and the never-folds property are per-core tested (`date_clock` tests — the corpus
 cannot set a session zone). The determinism ledger carries the clock read as the class-B
 `date-clock-literal` entry ([determinism.md](determinism.md)); the timestamp family's own `now`
@@ -323,7 +324,7 @@ The three remaining date functions (each oracle-checked / corpus-pinned; the cap
   index expression, unlike the clock readers.
 - **`current_date → date`** — the SQL-standard bare keyword, desugared by the parser to the
   `current_date()` catalog function (the `CURRENT_TIMESTAMP → now()` precedent): exactly the
-  `'today'` literal as a function — the same STABLE statement-clock read, session-zone
+  `'today'` literal as a function — the same STABLE transaction-clock read, session-zone
   decomposition (one `timezone` unit), never-folds semantics, and `42P17` un-indexability (the
   name joins the non-immutable call blacklist). jed also resolves the explicit `current_date()`
   spelling, which PG rejects as a syntax error (a documented jed-lenient divergence).
@@ -372,6 +373,6 @@ Scoped out (each its own future slice), matching the timestamp/interval preceden
 9. **Clock specials split by layer** — `epoch` is `parse_date`'s (a constant, every input path);
    the clock-relative words are the resolver's / the explicit casts' (the STABLE node), never
    `parse_date`'s and never the assignment-coercion paths' (§6). The node computes
-   `floor_div(instant_to_local_micros(session_zone, statement_clock), 86 400e6) + offset` —
+   `floor_div(instant_to_local_micros(session_zone, transaction_clock), 86 400e6) + offset` —
    floored division (a pre-epoch instant must round toward −∞), one `timezone` charge, and the
-   statement clock read through the same cached `StmtRng` read `now()` uses.
+   transaction clock read through the same cached cell (via the `StmtRng`) `now()` uses.

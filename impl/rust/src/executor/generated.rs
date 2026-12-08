@@ -369,7 +369,7 @@ impl Engine {
         col_types: &[ColType],
         generated: &[Option<RExpr>],
         row: &mut Row,
-        rng: &std::cell::Cell<crate::seam::StmtRng>,
+        rng: &crate::seam::StmtRng,
         meter: &mut Meter,
         relation: &str,
         null_col: &mut Option<usize>,

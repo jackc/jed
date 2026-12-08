@@ -425,12 +425,12 @@ pub(crate) enum ScalarFunc {
     /// checks, 22008 past them.
     MakeTime,
     /// localtime() → time / localtimestamp() → timestamp (LOCALTIME / LOCALTIMESTAMP desugar —
-    /// functions.md §12, time.md §8): the statement clock as a session-zone wall clock. STABLE;
+    /// functions.md §12, time.md §8): the transaction clock as a session-zone wall clock. STABLE;
     /// one timezone unit beyond operator_eval.
     LocalTime,
     LocalTimestamp,
     /// CURRENT_DATE (parser-desugared, also callable — functions.md §12, date.md §6): the
-    /// statement clock's day in the session zone — the 'today' literal as a function. STABLE;
+    /// transaction clock's day in the session zone — the 'today' literal as a function. STABLE;
     /// charges one timezone unit beyond operator_eval.
     CurrentDate,
     /// date_part(field, source) → f64 — the float8-returning EXTRACT twin (timezones.md §9.2):
@@ -460,7 +460,7 @@ pub(crate) enum ScalarFunc {
     /// age(timestamp[tz], timestamp[tz]) → interval, and the one-argument age(x) =
     /// age(CURRENT_DATE at midnight, x) — PostgreSQL's symbolic field-wise difference with borrow
     /// (spec/design/interval.md §5.2). A timestamptz decomposes in the session zone; the one-arg
-    /// form reads the statement clock (STABLE). Any ±infinity operand traps 22008.
+    /// form reads the transaction clock (STABLE). Any ±infinity operand traps 22008.
     Age,
     /// uuid_extract_version(uuid) → i16 — the version nibble, NULL off-RFC-variant (§12).
     UuidExtractVersion,
@@ -471,11 +471,11 @@ pub(crate) enum ScalarFunc {
     /// uuidv7([interval]) → uuid — ms timestamp + monotonic counter + random (the entropy+clock
     /// seam, entropy.md §3); the optional interval shifts the embedded instant. VOLATILE.
     Uuidv7,
-    /// now() → timestamptz — the statement clock (the clock seam, entropy.md §5), read ONCE and
-    /// reused for the whole statement. STABLE. `current_timestamp` is parser sugar for this.
+    /// now() → timestamptz — the transaction clock (the clock seam, entropy.md §1), read ONCE and
+    /// reused for the whole transaction. STABLE. `current_timestamp` is parser sugar for this.
     Now,
     /// clock_timestamp() → timestamptz — the clock seam read on EVERY call, so it may advance
-    /// within a statement (entropy.md §5). VOLATILE.
+    /// within a statement (entropy.md §1). VOLATILE.
     ClockTimestamp,
     /// nextval(text) → i64 — advance the named sequence and return the new value
     /// (spec/design/sequences.md §4). VOLATILE; MUTATES the working snapshot (via `pending_seq`),
@@ -1299,7 +1299,7 @@ pub(crate) enum RExpr {
     },
     /// A clock-relative date literal — `'today'` / `'now'` (0), `'tomorrow'` (+1), `'yesterday'`
     /// (−1) — resolved to a STABLE node, never folded (date.md §6): at eval it reads the
-    /// STATEMENT clock (once per statement, like `now()`) and takes its day in the SESSION zone
+    /// TRANSACTION clock (once per transaction, like `now()`) and takes its day in the SESSION zone
     /// (charging `timezone`), shifted by `offset_days`. Flagged non-immutable at birth (42P17 in
     /// an index expression). `'epoch'` is not this node — it folds to the constant 1970-01-01.
     DateClock {

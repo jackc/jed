@@ -1,11 +1,11 @@
 # LOCALTIME / LOCALTIMESTAMP and the clock precision forms (spec/design/functions.md §12, time.md §8):
-# the STATEMENT clock (entropy.md §5) read as a wall clock in the SESSION zone — LOCALTIMESTAMP the
+# the TRANSACTION clock (entropy.md §1) read as a wall clock in the SESSION zone — LOCALTIMESTAMP the
 # whole wall clock as timestamp, LOCALTIME its time of day as time — one timezone cost unit, STABLE.
 # CURRENT_TIMESTAMP(p) / LOCALTIMESTAMP(p) / LOCALTIME(p) are a cast of the clock call to
 # timestamptz(p) / timestamp(p) / time(p) (rounded half up). The parser desugars the bare keywords to
 # the localtime() / localtimestamp() catalog functions, whose explicit call spellings jed also
 # resolves (PostgreSQL rejects them — the current_date() precedent). CURRENT_TIME returns time with
-# time zone, which jed does not implement: 0A000. The `# clock:` directive pins the statement clock
+# time zone, which jed does not implement: 0A000. The `# clock:` directive pins the clock
 # (1721056591872000 µs = 2024-07-15 15:16:31.872 UTC). NOT oracle-imported (PG's wall clock
 # differs); values are exact and byte-identical across Rust/Go/TS.
 # requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_expr, dml.insert, query.select, query.select_no_from, types.i32, types.boolean, types.time, types.timestamp, types.timestamptz, types.timestamp_precision, func.now, func.local_clock, cast.explicit, session.timezone, resource.cost_metering
@@ -55,7 +55,7 @@ SELECT localtimestamp = now()::timestamp AND localtime = now()::time
 ----
 true
 
-# --- STABLE: the statement clock is read once, even under an advancing clock -----------------
+# --- STABLE: the transaction clock is read once, even under an advancing clock ---------------
 # clock_advance: 1721056591872000,1000000
 query B nosort
 SELECT localtime = localtime AND localtimestamp = localtimestamp

@@ -1165,10 +1165,10 @@ environment:
   reseedable in place; the conformance corpus drives it via the **`# seed:`** directive
   ([conformance.md](conformance.md) §4).
 - **Clock source** — returns micros since the Unix epoch that `uuidv7` embeds and that
-  `now()`/`current_timestamp` (read once per statement) and `clock_timestamp()` (read per call)
+  `now()`/`current_timestamp` (read once per transaction) and `clock_timestamp()` (read per call)
   return (the default: the wall clock — entropy.md §5). The engine provides a **manual clock**
   (`set`/`advance`) and an **advancing clock** (returns `start, start+step, …`, one increment per
-  read, `reset`-able — distinguishes the per-call `clock_timestamp()` from the statement-stable
+  read, `reset`-able — distinguishes the per-call `clock_timestamp()` from the transaction-stable
   `now()`); the corpus drives them via the **`# clock:`** and **`# clock_advance:`** directives.
 
 A source is an object; the environment fixes *which* source is installed, and the host keeps a

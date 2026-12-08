@@ -2563,7 +2563,7 @@ pub(crate) fn rewind_probe(agg: &mut AggCtx, params: &mut ParamTypes, m: &ProbeM
 /// Resolve a date-context string literal naming one of the special values beyond ±infinity
 /// (date.md §6): `'epoch'` folds to the constant 1970-01-01 like any date literal, while the
 /// CLOCK-RELATIVE words `'today'` / `'now'` / `'tomorrow'` / `'yesterday'` become the STABLE
-/// `DateClock` node — the statement clock's day in the session zone, computed at EVAL and never
+/// `DateClock` node — the transaction clock's day in the session zone, computed at EVAL and never
 /// folded at resolve. (PostgreSQL folds the literal at parse — the frozen-'today'
 /// DEFAULT/index/prepared-statement footgun — a documented divergence; jed's node re-evaluates
 /// per execution, so a cached plan tracks the clock.) The node flags the plan non-immutable,

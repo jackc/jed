@@ -366,6 +366,15 @@ value on rollback); jed has no such observable to preserve. Any future transacti
 (e.g. an `IDENTITY`/sequence, if ever added) would have to decide burn-vs-restore explicitly;
 the internal rowid restores.
 
+The **transaction clock** ([entropy.md](entropy.md) §1) is transaction state too, though it lives
+outside the `Snapshot`: each transaction — an explicit block, a host `begin` / `view` / `update`
+block, an `execute_script` wrapper, or an autocommit statement's implicit transaction — gets a
+new, unresolved clock cell, resolved by its first clock read and read by `now()`,
+`CURRENT_DATE`, `LOCALTIMESTAMP` / `LOCALTIME`, the clock-relative date literals and `age(x)` in
+every statement of it. Savepoints neither capture nor restore it (`ROLLBACK TO` keeps the
+resolved instant, as PostgreSQL's transaction timestamp survives a subtransaction rollback), and
+a cursor keeps its statement's cell after the transaction ends.
+
 ## 8. The reader-liveness watermark (realized on the `Database` core; gates file-backed reclamation)
 
 Every `Snapshot` carries its `txid` (its **version**). The **oldest live version** is the

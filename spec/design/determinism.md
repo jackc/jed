@@ -192,12 +192,12 @@ class **B** is the raw clock read and the raw per-value entropy draws; everythin
 rendering of `now()`, the bit-layout of a UUID, the distribution of `random()`) stays in the
 deterministic, honesty-mechanism-covered world.
 
-**Stability scope.** Match PG: `now()` / `current_timestamp` are fixed for the **statement**
-(one read, reused for every row), so a statement's time value cannot vary row-to-row and is
-trivially parallel-safe (§7). **Landed:** `now()` reads the once-resolved statement clock and
-`current_timestamp` is parser sugar for it; the per-call `clock_timestamp()` is the distinct,
-separately ledgered function (`clock-timestamp-clock`) — it reads the clock seam on every call (a
-fresh read that bypasses the statement-clock cache), and is tested with an injected **advancing**
+**Stability scope.** Match PG: `now()` / `current_timestamp` are fixed for the **transaction**
+(one read, reused for every row and every statement — entropy.md §1), so a statement's time value
+cannot vary row-to-row and is trivially parallel-safe (§7). **Landed:** `now()` reads the
+once-resolved transaction clock and `current_timestamp` is parser sugar for it; the per-call
+`clock_timestamp()` is the distinct, separately ledgered function (`clock-timestamp-clock`) — it
+reads the clock seam on every call (a fresh read that never uses the cache), and is tested with an injected **advancing**
 clock so its per-call advance is deterministic and distinguishable from `now()`.
 
 **Not class B — deterministic counters.** Sequences / `SERIAL` / identity columns and jed's

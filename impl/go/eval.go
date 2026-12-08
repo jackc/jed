@@ -1394,10 +1394,10 @@ func evalDateConvert(v Value, to scalarType, env *evalEnv, m *costMeter) (Value,
 	}
 }
 
-// dateClockValue computes a clock-relative date (date.md §6): the STATEMENT clock's day in the
+// dateClockValue computes a clock-relative date (date.md §6): the TRANSACTION clock's day in the
 // SESSION zone, shifted by offsetDays ('today'/'now' 0, 'tomorrow' +1, 'yesterday' −1). STABLE —
-// the statement clock is read once per statement and reused (entropy.md §5), so every row and
-// every clock-relative literal in a statement see the same day. The zone consultation charges one
+// the transaction clock is read once per transaction and reused (entropy.md §1), so every row,
+// statement and clock-relative literal in a transaction see the same day. The zone consultation charges one
 // timezone unit, like every session-zone consumer (timezones.md §10); the caller's node charges
 // its own operator_eval. Shared by the reDateClock eval, the runtime text→date cast's special
 // path, and the INSERT VALUES literal-adaptation site (dml.go — env-less, hence the split args).
@@ -1408,7 +1408,7 @@ func dateClockValue(exec *engine, rng *stmtRng, m *costMeter, offsetDays int64) 
 	if err := m.Guard(); err != nil {
 		return Value{}, err
 	}
-	clock := rng.statementClockMicros(exec.session.env)
+	clock := rng.transactionClockMicros(exec.session.env)
 	// An injected extreme clock can shift past the timestamp range: 22008, like the day bound.
 	local, ok := instantToLocalMicros(zr, clock)
 	if !ok {
@@ -2893,8 +2893,8 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		return evalDateConvert(v, e.result, env, m)
 	case reDateClock:
 		// A clock-relative date literal ('today'/'now'/'tomorrow'/'yesterday' — date.md §6): the
-		// statement clock's day in the session zone + cInt days. STABLE — the clock is read once
-		// per statement, so every evaluation in the statement yields the same day.
+		// transaction clock's day in the session zone + cInt days. STABLE — the clock is read once
+		// per transaction, so every evaluation in the transaction yields the same day.
 		m.Charge(costs.OperatorEval)
 		return dateClockValue(env.exec, env.rng, m, e.cInt)
 	case reCase:
@@ -3158,14 +3158,14 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			}
 			return TimeValue(t), nil
 		case sfLocalTime, sfLocalTimestamp:
-			// LOCALTIME / LOCALTIMESTAMP (functions.md §12, time.md §8): the statement clock read as a
+			// LOCALTIME / LOCALTIMESTAMP (functions.md §12, time.md §8): the transaction clock read as a
 			// session-zone wall clock — one timezone unit.
 			zr := env.exec.session.timeZone
 			m.Charge(costs.Timezone)
 			if err := m.Guard(); err != nil {
 				return Value{}, err
 			}
-			clock := env.rng.statementClockMicros(env.exec.session.env)
+			clock := env.rng.transactionClockMicros(env.exec.session.env)
 			local, ok := instantToLocalMicros(zr, clock)
 			if !ok {
 				return Value{}, errZoneShiftOutOfRange()
@@ -3175,7 +3175,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			}
 			return TimestampValue(local), nil
 		case sfCurrentDate:
-			// CURRENT_DATE (functions.md §12, date.md §6): the statement clock's day in the
+			// CURRENT_DATE (functions.md §12, date.md §6): the transaction clock's day in the
 			// session zone — the 'today' literal as a function. STABLE; dateClockValue charges the
 			// timezone unit.
 			return dateClockValue(env.exec, env.rng, m, 0)
@@ -3266,7 +3266,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return IntervalValue(iv), nil
 		case sfAge:
 			// age (spec/design/interval.md §5.2). The one-argument form is PG's SQL wrapper
-			// age(CURRENT_DATE::timestamp[tz], x): the statement clock's day in the session zone
+			// age(CURRENT_DATE::timestamp[tz], x): the transaction clock's day in the session zone
 			// (dateClockValue charges one timezone unit), widened to midnight — for timestamptz,
 			// midnight read in the session zone (one more timezone unit). A timestamptz pair then
 			// decomposes each finite operand in the session zone (one timezone unit each); any
@@ -3370,10 +3370,10 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			}
 			return UUIDValue(b), nil
 		case sfNow:
-			// current-time functions (spec/design/entropy.md §5): now() reads the statement clock
-			// ONCE and reuses it (STABLE); clock_timestamp() reads the seam on every call
-			// (VOLATILE). Both return the seam's micros directly as timestamptz.
-			return TimestamptzValue(env.rng.statementClockMicros(env.exec.session.env)), nil
+			// current-time functions (spec/design/entropy.md §1): now() reads the transaction clock,
+			// resolved ONCE per transaction and reused (STABLE); clock_timestamp() reads the seam on
+			// every call (VOLATILE). Both return the seam's micros directly as timestamptz.
+			return TimestamptzValue(env.rng.transactionClockMicros(env.exec.session.env)), nil
 		case sfClockTimestamp:
 			return TimestamptzValue(env.rng.clockNowMicros(env.exec.session.env)), nil
 		case sfNextval:

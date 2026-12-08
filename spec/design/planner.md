@@ -679,7 +679,7 @@ kinds** and every operand is a **constant of the fold domain**:
   The session-free datetime types are in the domain; `timestamptz` is not, since nearly every
   operation over it reads the session time zone. A cast admitted for folding moves between domain
   types only, and never from text to date, timestamp, or interval: those parse the clock-relative
-  specials (`'now'`, `'today'`, …, [date.md](date.md) §6), so they read the statement clock.
+  specials (`'now'`, `'today'`, …, [date.md](date.md) §6), so they read the transaction clock.
 
 The node is evaluated once by the ordinary evaluator — no row, no parameter, and a fresh meter whose
 ceiling is **10000** cost units — and replaced by the constant it produces, when that constant is

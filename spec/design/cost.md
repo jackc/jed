@@ -2293,7 +2293,7 @@ contain:
   function, or a volatile host function — by the function catalog's volatility, the data index
   admission already reads ([index-dependencies.md](index-dependencies.md)). Entropy and the clock live
   in the environment and cannot be rewound; a stable call (`now()`, a session setting) is fine,
-  because the statement clock is resolved once and kept;
+  because the transaction clock is resolved once and kept;
 - no correlated subquery, and no uncorrelated one whose body could leave such an effect (below).
   An uncorrelated subquery the attempt runs is forgotten if the attempt is discarded, so the row
   path that replaces it runs it again at its own first use, with the same cost and result.
@@ -2313,7 +2313,7 @@ and identical in every core. An expression is safe to discard exactly when it is
 - a call to a built-in scalar function that the function catalog does not mark `volatile`
   (`spec/functions/catalog.toml`; the volatile ones are `uuidv4` / `gen_random_uuid`, `uuidv7`,
   `clock_timestamp`, `nextval`, `currval`, `setval`, `lastval`) — `now()` and the other
-  statement-clock reads included, since the statement clock is resolved once and survives a
+  transaction-clock reads included, since the transaction clock is resolved once and survives a
   discarded attempt;
 - the datetime nodes: `EXTRACT`, `date_trunc`, `AT TIME ZONE`, a datetime-family conversion, and a
   clock-relative date literal (`'today'`); and `upper` / `lower`;
@@ -3007,7 +3007,7 @@ Rules for both classes:
   itself, charges nothing. So do unselected `CASE` arms.
 - A growth kernel whose operands are all **constant** charges nothing. Constant
   means built only from literals, parameters, and pure operations over them: no
-  column, outer column, subquery, statement clock, or host function. This is the
+  column, outer column, subquery, clock read, or host function. This is the
   `rexpr_is_constant` predicate that GIN admission ([gin.md](gin.md) §6) and the
   estimator already share. Such a result is fixed by the statement and its
   parameters, the way a literal is, so it cannot grow from row to row. Without

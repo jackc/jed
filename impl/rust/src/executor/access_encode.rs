@@ -5475,7 +5475,7 @@ pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: 
         RExpr::InitPlan { lhs, .. } => lhs
             .as_deref()
             .is_none_or(|x| rexpr_available(x, col_ok, outer)),
-        // A DateClock is row-independent but EXECUTION-scoped (the statement clock + session
+        // A DateClock is row-independent but EXECUTION-scoped (the transaction clock + session
         // zone) — conservatively not a "constant", so no plan-time consumer ever evaluates it
         // without a live statement environment (date.md §6).
         RExpr::DateClock { .. } => false,
@@ -8617,10 +8617,11 @@ pub(crate) struct EvalEnv<'a> {
     pub(crate) outer: &'a [&'a [Value]],
     /// The statement's one entropy+clock state (spec/design/entropy.md §5 — shared by every
     /// evaluation of the statement, [`SessionState::statement_rng`]): the uuidv7 monotonic
-    /// counter + the once-resolved statement clock, behind a `Cell` (interior mutability — `EvalEnv`
-    /// is `&`-shared; the draw order is fixed by eval order). The injected random/clock functions
-    /// live on `exec.seam` (handle-scoped); only the volatile uuid generators touch any of this.
-    pub(crate) rng: &'a std::cell::Cell<crate::seam::StmtRng>,
+    /// counter + the once-resolved statement clock + its transaction's clock cell, in `Cell`s
+    /// (interior mutability — `EvalEnv` is `&`-shared; the draw order is fixed by eval order). The
+    /// injected random/clock sources live on the session's environment (handle-scoped); only the
+    /// uuid generators and clock readers touch any of this.
+    pub(crate) rng: &'a crate::seam::StmtRng,
     /// The statement's CTE execution context (spec/design/cte.md §5), so a FROM reference at any
     /// nesting depth delivers a CTE's rows. `CteCtx::empty()` for every non-`WITH` statement.
     pub(crate) ctes: CteCtx<'a>,

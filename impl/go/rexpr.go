@@ -923,12 +923,12 @@ const (
 	// checks, 22008 past them (spec/design/time.md §8).
 	sfMakeTime
 	// sfLocalTime / sfLocalTimestamp are localtime() → time / localtimestamp() → timestamp (the
-	// LOCALTIME / LOCALTIMESTAMP desugar — functions.md §12, time.md §8): the statement clock as a
+	// LOCALTIME / LOCALTIMESTAMP desugar — functions.md §12, time.md §8): the transaction clock as a
 	// session-zone wall clock. STABLE; one timezone unit beyond operator_eval.
 	sfLocalTime
 	sfLocalTimestamp
 	// sfCurrentDate is the SQL-standard niladic CURRENT_DATE (parser-desugared, also callable):
-	// the statement clock's day in the session zone — the 'today' literal as a function
+	// the transaction clock's day in the session zone — the 'today' literal as a function
 	// (spec/design/date.md §6). STABLE; charges one timezone unit beyond operator_eval.
 	sfCurrentDate
 	// sfDatePart is date_part(field, source) — the float8-returning EXTRACT twin
@@ -944,7 +944,7 @@ const (
 	// age(timestamp[tz], timestamp[tz]) → interval, and the one-argument age(x) =
 	// age(CURRENT_DATE at midnight, x) — PostgreSQL's symbolic field-wise difference with borrow
 	// (spec/design/interval.md §5.2). A timestamptz decomposes in the session zone; the one-arg
-	// form reads the statement clock (STABLE). Any ±infinity operand traps 22008.
+	// form reads the transaction clock (STABLE). Any ±infinity operand traps 22008.
 	sfAge
 	// uuid extractors (spec/design/functions.md §12): pure inspectors of a uuid's bits.
 	// sfUuidExtractVersion → i16 (NULL off-RFC-variant); sfUuidExtractTimestamp → timestamptz
@@ -955,7 +955,7 @@ const (
 	// timestamp + monotonic counter + random, with an optional interval shift.
 	sfUuidv4
 	sfUuidv7
-	// current-time functions (spec/design/entropy.md §5): sfNow → timestamptz, the statement clock
+	// current-time functions (spec/design/entropy.md §1): sfNow → timestamptz, the transaction clock
 	// read ONCE and reused (STABLE; current_timestamp is parser sugar for it); sfClockTimestamp →
 	// timestamptz, the clock seam read on EVERY call (VOLATILE).
 	sfNow
@@ -2254,8 +2254,8 @@ type evalEnv struct {
 	params []Value
 	outer  []storedRow
 	// The per-statement entropy+clock state (spec/design/entropy.md §5): the uuidv7 monotonic counter
-	// + the once-resolved statement clock. The random/clock sources live on exec.session.env
-	// (handle-scoped); only the volatile uuid generators touch any of this.
+	// + the once-resolved statement clock + its transaction's clock cell. The random/clock sources
+	// live on exec.session.env (handle-scoped); only the uuid generators and clock readers touch it.
 	rng *stmtRng
 	// ctes is the statement's CTE execution context (spec/design/cte.md §5), so a FROM reference at
 	// any nesting depth delivers a CTE's rows. The zero cteCtx for every non-WITH statement.

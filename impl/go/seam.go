@@ -173,35 +173,79 @@ func (c *AdvancingClock) NowMicros() int64 {
 	return v
 }
 
-// StmtRng is the per-statement mutable seam state: the uuidv7 monotonic counter and the
-// once-resolved statement clock (entropy.md §5 — read once, reused, so a statement's time cannot
-// vary row-to-row). A statement has exactly one, minted at statement start beside its meter
-// (sessionState.resetStatementMemory) and reached through sessionState.statementRng by every block,
-// subquery, set-operation arm and write/DDL path of the statement. The PRNG state itself lives in
-// the environment's RandomSource.
+// txClock is a transaction's clock cell (entropy.md §1 "Stability scope"): the transaction clock,
+// resolved by the transaction's first clock read and then reused by every now()-family reader of
+// every statement in it. A new cell per transaction — an explicit block (beginTx) or an autocommit
+// statement's own implicit transaction (sessionState.resetStatementMemory); savepoints keep it.
+type txClock struct {
+	micros   int64
+	resolved bool
+}
+
+// StmtRng is the per-statement mutable seam state: the uuidv7 monotonic counter, the once-resolved
+// statement clock (read by uuidv7 only), and a reference to its transaction's clock cell, which the
+// now() family reads (entropy.md §1, §5 — each resolved once and reused, so a statement's time cannot
+// vary row-to-row nor a transaction's statement-to-statement). A statement has exactly one, minted at
+// statement start beside its meter (sessionState.resetStatementMemory) and reached through
+// sessionState.statementRng by every block, subquery, set-operation arm and write/DDL path of the
+// statement. The PRNG state itself lives in the environment's RandomSource.
 type stmtRng struct {
 	counter       uint32
 	clock         int64
 	clockResolved bool
+	tx            *txClock
 }
 
-func newStmtRng() *stmtRng { return &stmtRng{} }
+// newStmtRng returns a StmtRng over the transaction clock cell tx, or over a fresh cell of its own when
+// tx is nil (a context with no transaction: a unit test, a standalone evaluation).
+func newStmtRng(tx *txClock) *stmtRng {
+	if tx == nil {
+		tx = &txClock{}
+	}
+	return &stmtRng{tx: tx}
+}
+
+// sourceRead reads the environment's clock once and applies the shared-read rule (entropy.md §1):
+// a read made while the transaction clock is unresolved resolves it, and a read made for a cached
+// clock reader (stmt true: now() family or uuidv7) also resolves the statement clock.
+func (r *stmtRng) sourceRead(env *Environment, stmt bool) int64 {
+	v := env.nowMicros()
+	if !r.tx.resolved {
+		r.tx.micros = v
+		r.tx.resolved = true
+	}
+	if stmt && !r.clockResolved {
+		r.clock = v
+		r.clockResolved = true
+	}
+	return v
+}
+
+// transactionClockMicros returns the transaction clock in micros since the Unix epoch — what now(),
+// CURRENT_DATE, LOCALTIMESTAMP / LOCALTIME, the clock-relative date literals and age(x) read
+// (entropy.md §1). It reads the source only while the transaction clock is unresolved.
+func (r *stmtRng) transactionClockMicros(env *Environment) int64 {
+	if !r.tx.resolved {
+		r.sourceRead(env, true)
+	}
+	return r.tx.micros
+}
 
 // statementClockMicros returns the statement clock in micros since the Unix epoch, resolved once
-// (entropy.md §5): the environment's clock source. Reused for every uuidv7 / now() in the statement (STABLE).
+// (entropy.md §1, §5): the environment's clock source. Read by uuidv7 only, so its timestamp keeps
+// moving between the statements of a transaction.
 func (r *stmtRng) statementClockMicros(env *Environment) int64 {
 	if !r.clockResolved {
-		r.clock = env.nowMicros()
-		r.clockResolved = true
+		r.sourceRead(env, true)
 	}
 	return r.clock
 }
 
 // clockNowMicros is a fresh read of the environment's clock in micros since the Unix epoch — used by
-// clock_timestamp() (entropy.md §5), which reads on EVERY call (VOLATILE) and so does NOT touch the
-// once-resolved statement clock above. It caches nothing.
+// clock_timestamp() (entropy.md §1), which reads on EVERY call (VOLATILE) and never uses a cache. The
+// read resolves the transaction clock when that is still unresolved, never the statement clock.
 func (r *stmtRng) clockNowMicros(env *Environment) int64 {
-	return env.nowMicros()
+	return r.sourceRead(env, false)
 }
 
 // uuidV4 — 16 bytes from the environment's random source, version/variant overwritten (entropy.md §3).

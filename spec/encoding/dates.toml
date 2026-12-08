@@ -75,7 +75,7 @@ cases = [
   { input = "Jan 15, 2024",              error = "22007" },  # month name
   { input = "01/15/2024",                error = "22007" },  # slash / DateStyle form
   # The CLOCK-RELATIVE specials (today/now/tomorrow/yesterday) are deliberately NOT parse_date's:
-  # they need the statement clock + session zone, so they resolve a LEVEL ABOVE parse_date (the
+  # they need the transaction clock + session zone, so they resolve a LEVEL ABOVE parse_date (the
   # STABLE date-clock node / literal adaptation — ../design/date.md §6); parse_date itself stays a
   # pure function and rejects them. ('epoch' IS parse_date's — a pure constant, above.)
   { input = "now",                       error = "22007" },  # clock-relative: not parse_date's

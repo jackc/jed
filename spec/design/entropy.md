@@ -32,20 +32,37 @@ corpus tests the generators with **exact** assertions under injected seam functi
 exception, no property-only check. The only irreducible production nondeterminism is the raw
 CSPRNG bytes and the raw clock read; everything downstream is in-contract.
 
-**Stability scope (determinism.md §5).** The clock is read **once per statement** and reused for
-every row (PG's `now()` semantics). The random source is asked for fresh bytes per generated value,
-in row-evaluation order, so distinct rows get distinct values.
+**Stability scope (determinism.md §5).** There are two cached clocks and one uncached reader, as in
+PostgreSQL:
+
+- The **transaction clock** is resolved once per **transaction** and reused by every statement in
+  it (PG's `now()` = `transaction_timestamp()`). A transaction is an explicit block (`BEGIN … COMMIT`
+  or the host's `begin` / `view` / `update`) or, in autocommit, the single statement's own implicit
+  transaction ([transactions.md](transactions.md) §4). Savepoints do not affect it.
+- The **statement clock** is resolved once per **statement**; only `uuidv7` reads it (§3), so its
+  timestamp keeps moving between the statements of a long transaction.
+- `clock_timestamp()` reads the source on every call.
+
+Reads are lazy: a statement that uses no clock reader never reads the source. A source read made
+while the transaction clock is unresolved also resolves it, whichever reader made the read; a read
+made for `now()` or `uuidv7` also resolves the statement clock if that is unresolved. So the
+transaction clock is the transaction's **first** clock read, and `now()` is never later than any
+`clock_timestamp()` or `uuidv7` timestamp in the transaction, as in PG, where it is the transaction's
+start. The random source is asked for fresh bytes per generated value, in row-evaluation order, so
+distinct rows get distinct values.
 
 **Other clock-seam consumers — `now()` / `current_timestamp` / `clock_timestamp()`.** The clock
 seam also feeds the current-time functions ([functions.md](functions.md) §12), all returning
 `timestamptz` (the seam's micros are exactly timestamptz's internal representation). `now()` (and its
-bare-keyword sugar `current_timestamp`) is **STABLE**: it reads the once-resolved **statement clock**
-above and reuses it for every row. `clock_timestamp()` is **VOLATILE**: it reads the seam on **every**
-call (a fresh read that does *not* touch the statement-clock cache), so it may advance within a
+bare-keyword sugar `current_timestamp`) is **STABLE**: it reads the once-resolved **transaction
+clock** above and reuses it for every row and every statement of the transaction. `clock_timestamp()`
+is **VOLATILE**: it reads the seam on **every** call (a fresh read that never uses a cache, though it
+resolves the transaction clock when that is still unresolved), so it may advance within a
 statement — the draws follow expression-evaluation order, exactly like the random source's. They take
 no entropy. The **clock-relative date literals** (`'today'`/`'now'`/`'tomorrow'`/`'yesterday'` —
-[date.md §6](date.md)) are a further STABLE consumer: the same once-resolved statement clock,
-decomposed into a day in the session zone — as are `CURRENT_DATE` and the one-argument `age(x)`,
+[date.md §6](date.md)) are a further STABLE consumer: the same once-resolved transaction clock,
+decomposed into a day in the session zone — as are `CURRENT_DATE`, `LOCALTIMESTAMP` / `LOCALTIME`
+and the one-argument `age(x)`,
 which measures from that day's midnight ([interval.md §5.2](interval.md)).
 
 ## 2. The provided deterministic source — splitmix64, byte-exact shared data
@@ -111,7 +128,7 @@ RFC 9562 §5.7 layout with the **Method 1 (fixed-length dedicated counter)** mon
 5. Fill `b[8..16]` from the random source (8 bytes); then
    `b[8] = (b[8] & 0x3F) | 0x80`           — RFC 4122 variant (overwrites the top 2 bits).
 
-**Monotonicity.** With a statement-stable clock, every uuidv7 in a statement shares `b[0..6]`; the
+**Monotonicity.** With a once-resolved statement clock, every uuidv7 in a statement shares `b[0..6]`; the
 counter in `b[6..8]` strictly increases per call, so the values sort in generation order (uuidv7's
 reason to exist). The random `rand_b` keeps them distinct across statements/seeds even at equal
 counters. This is deterministic under an injected random source + clock and cross-core identical.
@@ -137,10 +154,13 @@ The **random and clock sources** are installed in the handle's **environment**
 ([environment.md](environment.md) §4) — the default environment carries the OS random source and
 the wall clock. The evaluator reaches them through the session's environment from the per-statement
 `EvalEnv`. A small per-statement `StmtRng` carries the uuidv7 monotonic **counter** and the
-once-resolved **clock** (read once — §1 stability); it is created where the cost `Meter` is. Rust
-holds it as `Cell<StmtRng>` borrowed by `EvalEnv` (interior mutability — the seam state advances and
-`EvalEnv` is `&`-shared; the draw order is fixed by eval order regardless); Go a `*StmtRng`; TS a
-`StmtRng` object. **No syscall on the hot path**: a query with no generator never calls the
+once-resolved **statement clock** (§1 stability); it is created where the cost `Meter` is. It refers
+to its transaction's **transaction clock**, a cell created when the transaction starts and resolved
+on its first read (§1). Rust
+holds it as an `Rc<StmtRng>` whose fields are `Cell`s, borrowed by `EvalEnv` (interior mutability —
+the seam state advances and `EvalEnv` is `&`-shared; the draw order is fixed by eval order
+regardless), with the transaction clock an `Rc<TxClock>`; Go a `*StmtRng` and `*txClock`; TS
+`StmtRng` and `TxClock` objects. **No syscall on the hot path**: a query with no generator never calls the
 random/clock source.
 
 A source is an **object** the environment shares by reference. A *deterministic* source keeps its
@@ -155,12 +175,13 @@ every query block, every subquery (each re-execution of a correlated one include
 set-operation arms and the set-operation literal conversion, and the write paths: defaults, CHECK
 and domain checks, generated columns, `RETURNING`, `ON CONFLICT` and `MERGE` actions. It also covers
 the per-row work of a DDL statement (an `ADD COLUMN` default backfill, a `USING` rewrite, constraint
-and domain validation). So the statement clock is read **at most once per statement**: `now()`, the
-clock-relative literals, `CURRENT_DATE` and `age(x)` agree across arms, blocks and subqueries even
-under an advancing clock. The `uuidv7` counter likewise advances across the whole statement in
-evaluation order and never restarts inside it. A cursor's statement keeps its `StmtRng` across
-fetches. A lane attempt that cost.md §6.1 may discard makes no volatile draw (its eligibility
-rule), and a statement-clock read it makes is kept, as the clock is resolved once. The counter-keyed RNG of determinism.md §7
+and domain validation). So the statement clock is resolved **at most once per statement**, and the transaction clock at
+most once per transaction: `now()`, the clock-relative literals, `CURRENT_DATE`, `LOCALTIMESTAMP` and
+`age(x)` agree across arms, blocks, subqueries and statements of one transaction even under an
+advancing clock. The `uuidv7` counter likewise advances across the whole statement in
+evaluation order and never restarts inside it. A cursor's statement keeps its `StmtRng`, and so its transaction clock,
+across fetches. A lane attempt that cost.md §6.1 may discard makes no volatile draw (its eligibility
+rule), and a clock read it makes is kept, as each clock is resolved once. The counter-keyed RNG of determinism.md §7
 (`prng(seed, row_key)`) is the refinement for parallel execution, deferred with parallelism.
 
 ## 6. Host API — sources in the environment
@@ -190,8 +211,9 @@ The engine provides these sources:
 The **manual clock** replaces the former `fixed_clock`: it returns the instant it was last set to
 (or advanced to) on every read. The **advancing clock** returns `start`, then `start+step`,
 `start+2·step`, … — one increment per read. It makes `clock_timestamp()`'s per-call reads
-deterministic and distinguishable from the statement-stable `now()` (which reads the source only
-once): under it, two `now()` in a statement are equal while two `clock_timestamp()` differ. The
+deterministic and distinguishable from the transaction-stable `now()` (which reads the source at
+most once per transaction): under it, two `now()` in a transaction are equal while two
+`clock_timestamp()` differ. The
 conformance harness drives it via the **`# clock_advance: start,step`** directive
 ([conformance.md](conformance.md) §4), the advancing counterpart to `# clock:`.
 
@@ -225,6 +247,6 @@ exception (and is not oracle-comparable to PG's own counter, since neither core 
 entropy; the generators are not oracle-imported).
 
 The clock functions are the two further class-**B** entries `now-clock` (STABLE) and
-`clock-timestamp-clock` (VOLATILE, a distinct entry — per-call, not statement-stable): with a fixed
+`clock-timestamp-clock` (VOLATILE, a distinct entry — per-call, not transaction-stable): with a fixed
 or advancing clock injected they keep **G1+G2**; production drops G1/G2 only on the raw wall-clock
 read(s). They are likewise **not** oracle-imported (PG's wall clock differs).

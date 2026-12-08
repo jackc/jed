@@ -684,7 +684,7 @@ import {
   btreeOpclass,
   typeCustomKeyUnavailable,
 } from "./types.ts";
-import type { StmtRng } from "./seam.ts";
+import { type StmtRng, newTxClock } from "./seam.ts";
 import { ginJsonbIndexTerms, ginJsonbKeyTerm } from "./gin_jsonb.ts";
 import {
   ginDecodeRun,
@@ -4382,6 +4382,9 @@ export class Engine {
       );
     }
     this.session.tx = this.newTx(writable ?? !this.readOnly);
+    // The block's transaction clock (entropy.md §1): a fresh cell every statement of the block
+    // shares, resolved by its first clock read. BEGIN itself reads no clock.
+    this.session.txClock = newTxClock();
     return { kind: "statement", cost: 0n, rowsAffected: null };
   }
 
@@ -16320,7 +16323,7 @@ export class Engine {
           ) {
             // A date-special string in a VALUES slot is LITERAL adaptation (date.md §6): 'epoch'
             // is the constant 1970-01-01, and a clock-relative word ('today'/'now'/…) names the
-            // statement-clock day in the session zone, computed here through the shared stmtRng —
+            // transaction-clock day in the session zone, computed here through the shared stmtRng —
             // never a stored constant. An ordinary date string takes the normal materialize path
             // (parse to a value); non-literal text DATA (INSERT … SELECT, a $N bind) stays
             // strict — the specials are literal/cast syntax, not an assignment coercion.
@@ -39692,7 +39695,7 @@ export function rexprAvailable(
     case "subquery":
       return false;
     case "dateClock":
-      // Row-independent but EXECUTION-scoped (the statement clock + session zone) —
+      // Row-independent but EXECUTION-scoped (the transaction clock + session zone) —
       // conservatively not a "constant", so no plan-time consumer ever evaluates it without a
       // live statement environment (date.md §6).
       return false;
@@ -46100,7 +46103,7 @@ export type ScalarFuncName =
   // 22008 past them.
   | "make_time"
   // localtime() → time / localtimestamp() → timestamp (LOCALTIME / LOCALTIMESTAMP desugar —
-  // functions.md §12, time.md §8): the statement clock as a session-zone wall clock. STABLE; one
+  // functions.md §12, time.md §8): the transaction clock as a session-zone wall clock. STABLE; one
   // timezone unit beyond operator_eval.
   | "localtime"
   | "localtimestamp"
@@ -46124,9 +46127,9 @@ export type ScalarFuncName =
   // + monotonic counter + random, with an optional interval shift.
   | "uuidv4"
   | "uuidv7"
-  // current-time functions (spec/design/entropy.md §5): now → timestamptz, the statement clock read
-  // ONCE and reused (STABLE; current_timestamp is parser sugar for it); clock_timestamp →
-  // timestamptz, the clock seam read on EVERY call (VOLATILE).
+  // current-time functions (spec/design/entropy.md §1): now → timestamptz, the transaction clock
+  // read ONCE per transaction and reused (STABLE; current_timestamp is parser sugar for it);
+  // clock_timestamp → timestamptz, the clock seam read on EVERY call (VOLATILE).
   | "now"
   | "clock_timestamp"
   // Sequence value functions (spec/design/sequences.md §4/§6). nextval → i64, advance the named
@@ -55510,8 +55513,8 @@ export function discardSafe(e: RExpr): boolean {
       return false;
     }
     // A built-in call, unless the catalog marks it volatile: entropy, the per-call clock, the
-    // sequence functions (VOLATILE_SCALAR_FUNCS). now() and the other statement-clock reads are
-    // stable: the clock is resolved once per statement and survives a discarded attempt.
+    // sequence functions (VOLATILE_SCALAR_FUNCS). now() and the other transaction-clock reads are
+    // stable: the clock is resolved once per transaction and survives a discarded attempt.
     case "scalarFunc":
       return !VOLATILE_SCALAR_FUNCS.has(e.func) && e.args.every((arg) => discardSafe(arg));
     case "dateClock":

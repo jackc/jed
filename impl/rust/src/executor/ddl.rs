@@ -6201,7 +6201,7 @@ impl Engine {
         &self,
         col: &Column,
         default_rexpr: Option<&RExpr>,
-        rng: &std::cell::Cell<crate::seam::StmtRng>,
+        rng: &crate::seam::StmtRng,
         meter: &mut Meter,
     ) -> Result<Value> {
         // A stored generated column has no default: its slot is computed after the base row

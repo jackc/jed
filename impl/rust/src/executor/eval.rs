@@ -2061,9 +2061,9 @@ impl RExpr {
             }),
             RExpr::DateClock { offset_days } => outline(|| {
                 // A clock-relative date literal ('today'/'now'/'tomorrow'/'yesterday' —
-                // date.md §6): the statement clock's day in the session zone + offset_days.
-                // STABLE — the clock is read once per statement, so every evaluation in the
-                // statement yields the same day.
+                // date.md §6): the transaction clock's day in the session zone + offset_days.
+                // STABLE — the clock is read once per transaction, so every evaluation in the
+                // transaction yields the same day.
                 m.charge(COSTS.operator_eval);
                 date_clock_value(env.exec, env.rng, m, *offset_days)
             }),
@@ -2632,14 +2632,12 @@ impl RExpr {
                         Ok(Value::Time(crate::time::make_time(geti(0), geti(1), sec)?))
                     }
                     ScalarFunc::LocalTime | ScalarFunc::LocalTimestamp => {
-                        // LOCALTIME / LOCALTIMESTAMP (functions.md §12, time.md §8): the statement
+                        // LOCALTIME / LOCALTIMESTAMP (functions.md §12, time.md §8): the transaction
                         // clock read as a session-zone wall clock — one timezone unit.
                         let zr = env.exec.session.time_zone.clone();
                         m.charge(COSTS.timezone);
                         m.guard()?;
-                        let mut r = env.rng.get();
-                        let clock = r.statement_clock_micros(&env.exec.session.env);
-                        env.rng.set(r);
+                        let clock = env.rng.transaction_clock_micros(&env.exec.session.env);
                         let local = crate::timezone::instant_to_local_micros(&zr, clock)
                             .ok_or_else(crate::timestamp::zone_shift_out_of_range)?;
                         Ok(if matches!(func, ScalarFunc::LocalTime) {
@@ -2649,7 +2647,7 @@ impl RExpr {
                         })
                     }
                     ScalarFunc::CurrentDate => {
-                        // CURRENT_DATE (functions.md §12, date.md §6): the statement clock's day
+                        // CURRENT_DATE (functions.md §12, date.md §6): the transaction clock's day
                         // in the session zone — the 'today' literal as a function. STABLE;
                         // date_clock_value charges the timezone unit.
                         date_clock_value(env.exec, env.rng, m, 0)
@@ -2763,7 +2761,7 @@ impl RExpr {
                         _ => unreachable!("resolver restricts justify_* to an interval"),
                     },
                     // age (spec/design/interval.md §5.2). The one-argument form is PG's SQL
-                    // wrapper age(CURRENT_DATE::timestamp[tz], x): the statement clock's day in
+                    // wrapper age(CURRENT_DATE::timestamp[tz], x): the transaction clock's day in
                     // the session zone (date_clock_value charges one timezone unit), widened to
                     // midnight — for timestamptz, midnight read in the session zone (one more
                     // timezone unit). A timestamptz pair then decomposes each finite operand in
@@ -2833,16 +2831,14 @@ impl RExpr {
                         _ => unreachable!("resolver restricts uuid_extract_timestamp to a uuid"),
                     },
                     // uuid generators (spec/design/entropy.md §3): draw from the per-statement seam
-                    // (a Cell on EvalEnv — interior mutability), advancing the PRNG/counter. The
+                    // (Cells on EvalEnv's StmtRng — interior mutability), advancing the PRNG/counter. The
                     // NULL-arg case (uuidv7(NULL)) already returned NULL above.
                     ScalarFunc::Uuidv4 => {
-                        let mut r = env.rng.get();
-                        let b = r.uuid_v4(&env.exec.session.env)?;
-                        env.rng.set(r);
+                        let b = env.rng.uuid_v4(&env.exec.session.env)?;
                         Ok(Value::Uuid(b))
                     }
                     ScalarFunc::Uuidv7 => {
-                        let mut r = env.rng.get();
+                        let r = &env.rng;
                         let clock = r.statement_clock_micros(&env.exec.session.env);
                         // The optional interval arg shifts the embedded instant via the existing
                         // calendar-aware timestamptz arithmetic — in the session zone, as PG's
@@ -2868,23 +2864,18 @@ impl RExpr {
                             None => clock,
                         };
                         let b = r.uuid_v7(&env.exec.session.env, shifted)?;
-                        env.rng.set(r);
                         Ok(Value::Uuid(b))
                     }
-                    // current-time functions (spec/design/entropy.md §5): now() reads the statement
-                    // clock ONCE and reuses it (STABLE); clock_timestamp() reads the seam on every
-                    // call (VOLATILE). Both return the seam's micros directly as timestamptz.
-                    ScalarFunc::Now => {
-                        let mut r = env.rng.get();
-                        let micros = r.statement_clock_micros(&env.exec.session.env);
-                        env.rng.set(r);
-                        Ok(Value::Timestamptz(micros))
-                    }
-                    ScalarFunc::ClockTimestamp => {
-                        let r = env.rng.get();
-                        let micros = r.clock_now_micros(&env.exec.session.env);
-                        Ok(Value::Timestamptz(micros))
-                    }
+                    // current-time functions (spec/design/entropy.md §1): now() reads the transaction
+                    // clock, resolved ONCE per transaction and reused (STABLE); clock_timestamp()
+                    // reads the seam on every call (VOLATILE). Both return the seam's micros directly
+                    // as timestamptz.
+                    ScalarFunc::Now => Ok(Value::Timestamptz(
+                        env.rng.transaction_clock_micros(&env.exec.session.env),
+                    )),
+                    ScalarFunc::ClockTimestamp => Ok(Value::Timestamptz(
+                        env.rng.clock_now_micros(&env.exec.session.env),
+                    )),
                     // Sequence value functions (spec/design/sequences.md §4/§6). nextval charges an
                     // additional sequence_advance unit (the catalog-tuple read+rewrite) and mutates
                     // the per-statement pending state; currval is a pure session-state read.

@@ -1,7 +1,7 @@
 # The one-argument age(timestamp) / age(timestamptz) (spec/design/interval.md §5.2) — PostgreSQL's
-# SQL wrappers age(CURRENT_DATE::timestamp[tz], x): the STATEMENT clock's day in the SESSION zone,
+# SQL wrappers age(CURRENT_DATE::timestamp[tz], x): the TRANSACTION clock's day in the SESSION zone,
 # at midnight, minus x by age's symbolic field-wise difference. STABLE like CURRENT_DATE: the clock
-# is read once per statement and shared. The `# clock:` directive pins the statement clock
+# is read once per transaction and shared. The `# clock:` directive pins the clock
 # (1721056591872000 µs = 2024-07-15 15:16:31.872 UTC — already 2024-07-16 on Lord Howe Island), so
 # values are exact and byte-identical across Rust/Go/TS. NOT oracle-imported (PG's wall clock
 # differs); every value here equals the two-argument age with that explicit midnight, which

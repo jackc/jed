@@ -157,7 +157,7 @@ statement error 22007
 INSERT INTO t VALUES (9, 'not a date')
 
 # (the clock-relative specials — today/now/tomorrow/yesterday/epoch — have since LANDED; they are
-# exercised with an injected statement clock in types/date_clock.test)
+# exercised with an injected clock in types/date_clock.test)
 
 # an out-of-range field traps 22008: month 13 ...
 statement error 22008
