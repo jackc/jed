@@ -2696,6 +2696,12 @@ shows no StmtRng work: the time is lz4 compression, the disposition planner and 
 in both builds. The likely cause is V8's handling of the very large `executeAlterTableSteps`
 generator, which the change grew by a few lines; it is left for later.
 
+Transaction-stable `now()` (`dbade1a6e`) against `72c8555f0`, same lanes plus `date_fold_pk`: within
+−3.9% … +3.0% in every core, apart from two lanes re-run five more times. Go
+`setop_pushdown_pk_residual` (+7.4% at first) is noise: its base runs span 29–34 ms and the head runs
+fall inside them. TS `alter_rewrite_large_rollback` is +4.6% on the minimum (7.0 → 7.3 ms), adding to
+the previous change's; neither change does clock work on that path, and it stays left for later.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
