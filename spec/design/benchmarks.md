@@ -2702,6 +2702,11 @@ Transaction-stable `now()` (`dbade1a6e`) against `72c8555f0`, same lanes plus `d
 fall inside them. TS `alter_rewrite_large_rollback` is +4.6% on the minimum (7.0 → 7.3 ms), adding to
 the previous change's; neither change does clock work on that path, and it stays left for later.
 
+Recursive CTE terms as a common-type site (the set-operation unification extracted into one
+function) against `6655f0a47`, on `point_lookup_pk`, `setop_pushdown_pk`, `setop_pushdown_pk_residual`,
+`text_distinct` and `text_union`: within −3.1% … +1.4% after re-runs, except Go `point_lookup_pk` at
+about +2% on the median (1.84 → 1.89 µs, ranges overlapping), a path the change does not touch.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
