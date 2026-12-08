@@ -328,7 +328,7 @@ impl Engine {
         params: &[Value],
         outer: &[&[Value]],
     ) -> Result<(Vec<Row>, i64)> {
-        let stmt_rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let stmt_rng = self.session.statement_rng();
         let env = EvalEnv {
             exec: self,
             params,

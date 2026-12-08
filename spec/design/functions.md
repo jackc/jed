@@ -805,8 +805,10 @@ differs), so they are NOT oracle-imported; the corpus pins them under an injecte
 
 - **`now()`** — **STABLE**. Reads the **statement clock** ([entropy.md](entropy.md) §5): the seam is
   read **once per statement** (`StmtRng.statement_clock_micros`) and reused for every row, so a
-  statement's time cannot vary row-to-row (PG's `now()` / `transaction_timestamp()` semantics; jed
-  has no cross-statement transaction yet, so statement scope is the whole of it). Rendered UTC with
+  statement's time cannot vary row-to-row, nor between its blocks, subqueries and set-operation arms.
+  PG's `now()` is `transaction_timestamp()`, stable for a whole transaction; jed's is stable for one
+  statement, so inside an explicit transaction block two statements see different instants where PG
+  sees one (a divergence; `suites/expr/statement_clock.test` pins the statement scope). Rendered UTC with
   the `+00` suffix (jed's timestamptz rendering — a documented PG divergence vs. session-tz display).
 - **`current_timestamp`** — the SQL-standard **bare keyword** (no parens), reserved like the
   `true`/`false`/`null` value literals. Pure **parser sugar**: it desugars to a `now()` call node, so

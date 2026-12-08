@@ -164,3 +164,82 @@ func TestManualClockSetAndAdvance(t *testing.T) {
 		t.Fatalf("set manual clock = %d, want -3", got)
 	}
 }
+
+// A cursor's statement keeps its one StmtRng across fetches (entropy.md §5 "One StmtRng per
+// statement"): a statement run on the same session between two fetches mints its own StmtRng and
+// never moves the cursor's statement clock, and a deferred cursor resolves its clock once for all its
+// arms. The corpus runs one record at a time, so interleaving a cursor with a later statement is
+// host-API surface only this test reaches. An advancing clock makes every fresh read distinct.
+func TestCursorKeepsItsStatementClock(t *testing.T) {
+	t.Parallel()
+	const start, step int64 = 1_721_056_591_872_000, 1_000_000
+	clock := NewAdvancingClock(start, step)
+	b := NewEnvironmentBuilder()
+	b.SetClockSource(clock)
+	s := mustSession(memDBIn(b.Build()), SessionOptions{})
+	defer s.Close()
+	for _, sql := range []string{
+		"CREATE TABLE t (id i32 PRIMARY KEY)",
+		"INSERT INTO t VALUES (1), (2), (3)",
+	} {
+		if _, err := queryOutcome(s, sql, nil); err != nil {
+			t.Fatalf("setup %q: %v", sql, err)
+		}
+	}
+	micros := func(v Value) int64 {
+		t.Helper()
+		if v.kind != ValTimestamptz {
+			t.Fatalf("expected timestamptz, got %v", v)
+		}
+		return v.num
+	}
+
+	// A streaming scan cursor: the first fetch resolves the statement clock (start); a statement run
+	// before the next fetch reads its own (start + step); the remaining fetches keep start.
+	clock.Reset(start, step)
+	rows, err := s.queryValues("SELECT now() FROM t", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		t.Fatalf("no first row: %v", rows.Err())
+	}
+	if got := micros(rows.Row()[0]); got != start {
+		t.Fatalf("first fetch now() = %d, want %d", got, start)
+	}
+	if got := micros(castOne(t, s, "SELECT now()")); got != start+step {
+		t.Fatalf("interleaved statement now() = %d, want %d", got, start+step)
+	}
+	n := 1
+	for rows.Next() {
+		n++
+		if got := micros(rows.Row()[0]); got != start {
+			t.Fatalf("fetch %d now() = %d, want the cursor's statement clock %d", n, got, start)
+		}
+	}
+	if err := rows.Err(); err != nil || n != 3 {
+		t.Fatalf("drain: %d rows, %v", n, err)
+	}
+
+	// A deferred set-operation cursor runs at its first fetch, after a later statement read the
+	// clock: both arms share the cursor's own statement clock (start + step), not the later
+	// statement's (start), and not one read per arm.
+	clock.Reset(start, step)
+	rows, err = s.queryValues("SELECT now() UNION ALL SELECT now()", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := micros(castOne(t, s, "SELECT now()")); got != start {
+		t.Fatalf("interleaved statement now() = %d, want %d", got, start)
+	}
+	n = 0
+	for rows.Next() {
+		n++
+		if got := micros(rows.Row()[0]); got != start+step {
+			t.Fatalf("arm %d now() = %d, want %d", n, got, start+step)
+		}
+	}
+	if err := rows.Err(); err != nil || n != 2 {
+		t.Fatalf("drain: %d rows, %v", n, err)
+	}
+}

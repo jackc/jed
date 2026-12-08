@@ -1317,8 +1317,10 @@ impl Checker<'_> {
                     let detail = format!("column {} does not fit its typmod", col.name);
                     (kinds::TYPMOD_VIOLATION, detail)
                 } else if let Some(plan) = &plans[ci] {
-                    // Each value's checks have a write's scalar allowance, as one INSERT would.
+                    // Each value's checks have a write's scalar allowance and its own StmtRng, as
+                    // one INSERT would (entropy.md §5).
                     c.engine.session.scalar_bytes.set(0);
+                    c.engine.session.mint_statement_rng();
                     match c.engine.apply_domain_plan_for_check(plan, v) {
                         Ok(()) => continue,
                         Err(e) if e.state == SqlState::QueryCanceled => {

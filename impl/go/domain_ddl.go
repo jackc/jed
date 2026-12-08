@@ -318,7 +318,7 @@ func (db *engine) validateDomainCheckRows(d *domainType, c *domainCheck, meter *
 	if err != nil {
 		return err
 	}
-	env := &evalEnv{exec: db, rng: newStmtRng()}
+	env := &evalEnv{exec: db, rng: db.session.statementRng()}
 	return db.scanDomainValues(d.Name, meter, func(v Value, m *costMeter) (bool, error) {
 		r, err := rx.eval(storedRow{v}, env, m)
 		if err != nil {

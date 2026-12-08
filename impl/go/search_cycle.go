@@ -290,7 +290,7 @@ func (db *engine) planSearchCycle(c *cte, user *catTable, userTypes []resolvedTy
 // row is dropped unless the filter is TRUE. Each row is a cost-ceiling check point; the expressions
 // charge their ordinary evaluation cost, returned as the second value.
 func (db *engine) searchCycleRows(plan *searchCyclePlan, exprs []*rExpr, filter *rExpr, rows [][]Value, params []Value, outer []storedRow) ([][]Value, int64, error) {
-	env := &evalEnv{exec: db, params: params, outer: outer, rng: newStmtRng()}
+	env := &evalEnv{exec: db, params: params, outer: outer, rng: db.session.statementRng()}
 	meter := db.session.newMeter()
 	acct := db.session.queryAccount()
 	before := measureRows(acct, rows)

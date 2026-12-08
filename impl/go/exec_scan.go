@@ -491,7 +491,7 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 		cur := &streamingCursor{
 			eng:      snap,
 			plan:     sp,
-			env:      &evalEnv{exec: snap, params: bound, outer: nil, rng: newStmtRng(), ctes: cteCtx{}},
+			env:      &evalEnv{exec: snap, params: bound, outer: nil, rng: snap.session.statementRng(), ctes: cteCtx{}},
 			meter:    meter,
 			offset:   offset,
 			limit:    sp.limit,
@@ -524,7 +524,7 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 		eng:    snap,
 		plan:   sp,
 		params: bound,
-		rng:    newStmtRng(),
+		rng:    snap.session.statementRng(),
 		meter:  meter,
 	}
 	return &Rows{columnNames: sp.columnNames, columnTypes: resultTypes, cursor: c}, true, nil
@@ -2631,7 +2631,7 @@ func (db *engine) execSelectPlan(plan *selectPlan, outer []storedRow, params []V
 	// materialized drive). The lazy queryValues drive walks the SAME emitter row by row via
 	// bufferedCursor (streaming.md §4); both charge the identical units at the identical sites, so the
 	// totals agree (streaming.md §6).
-	rng := newStmtRng()
+	rng := db.session.statementRng()
 	meter := db.session.newMeter()
 	em, err := db.execSelectEmit(plan, outer, params, ctes, rng, meter)
 	if err != nil {

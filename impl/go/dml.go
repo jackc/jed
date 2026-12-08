@@ -1571,7 +1571,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 	if err != nil {
 		return outcome{}, err
 	}
-	stmtRng := newStmtRng()
+	stmtRng := db.session.statementRng()
 
 	// Resolve the optional column list once. provided[i] >= 0 means table column i takes that
 	// value position in each row; -1 means column i is omitted (its default, else NULL). With no
@@ -2389,7 +2389,7 @@ func (db *engine) bindInsertValuesParams(params []Value, plan *insertValuesPlan)
 // against this execution's params (a cacheable plan has no subquery to fold).
 func (db *engine) executeInsertValuesPlan(ins *insert, bound []Value, ctx cteCtx, plan *insertValuesPlan, fold bool) (outcome, error) {
 	store := db.writeStoreScoped(ins.DB, ins.Table)
-	stmtRng := newStmtRng()
+	stmtRng := db.session.statementRng()
 	meter := db.session.newMeter()
 	if fold {
 		if err := db.foldValueExprs(plan.valueExprs, bound, ctx, meter); err != nil {
@@ -4117,7 +4117,7 @@ func (db *engine) resolveReturning(table *catTable, returning returningClause, b
 // against: others[i] is the row's opposite version (UPDATE's old rows), nil the all-NULL
 // row (INSERT's old side, DELETE's new side).
 func (db *engine) projectReturning(nodes []*rExpr, rows []storedRow, others []storedRow, params []Value, ctes cteCtx, meter *costMeter) ([][]Value, error) {
-	env := &evalEnv{exec: db, params: params, rng: newStmtRng(), ctes: ctes}
+	env := &evalEnv{exec: db, params: params, rng: db.session.statementRng(), ctes: ctes}
 	combine := func(i int) storedRow {
 		row := rows[i]
 		combined := make(storedRow, 0, 2*len(row))
@@ -4655,7 +4655,7 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 			return outcome{}, err
 		}
 	}
-	env := &evalEnv{exec: db, params: bound, rng: newStmtRng(), ctes: ctx}
+	env := &evalEnv{exec: db, params: bound, rng: db.session.statementRng(), ctes: ctx}
 	// The scan reads the pin (readSnap) — under the writable-CTE read pin (writable-cte.md §2) a
 	// DELETE sees the PRE-statement rows, not an earlier sub-statement's table writes; phase 2 below
 	// writes into working. readSnap == working for an ordinary DELETE, so the scan is unchanged there.
@@ -5089,7 +5089,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 	if err := db.foldViewChecks(viewChecks, bound, ctx, meter); err != nil {
 		return outcome{}, err
 	}
-	env := &evalEnv{exec: db, params: bound, rng: newStmtRng(), ctes: ctx}
+	env := &evalEnv{exec: db, params: bound, rng: db.session.statementRng(), ctes: ctx}
 	// The scan + per-row column resolution read the pin (readSnap) — under the writable-CTE read pin
 	// (writable-cte.md §2) an UPDATE sees the PRE-statement rows; phase 2 below writes into working.
 	// readSnap == working for an ordinary UPDATE, so this is unchanged there.

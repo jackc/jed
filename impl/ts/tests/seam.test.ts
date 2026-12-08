@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Environment } from "../src/environment.ts";
+import { createMemoryDatabase } from "../src/lib.ts";
 import {
   AdvancingClock,
   advancingClock,
@@ -15,7 +16,7 @@ import {
   seededRandomSource,
   StmtRng,
 } from "../src/seam.ts";
-import { parseUuid } from "../src/value.ts";
+import { parseUuid, type Value } from "../src/value.ts";
 import { uuidExtractTimestampMicros, uuidExtractVersion } from "../src/uuid.ts";
 
 // An environment on the provided deterministic random source (seed) + a manual clock — the test path.
@@ -119,4 +120,58 @@ test("advancing clock steps per read; now() caches while clock_timestamp() advan
   assert.equal(r.clockNowMicros(env), 1001n); // per-call read advances the source
   assert.equal(r.clockNowMicros(env), 1002n);
   assert.equal(r.statementClockMicros(env), 1000n); // still the cached statement clock
+});
+
+// A cursor's statement keeps its one StmtRng across fetches (entropy.md §5 "One StmtRng per
+// statement"): a statement run on the same session between two fetches mints its own StmtRng and
+// never moves the cursor's statement clock, and a deferred cursor resolves its clock once for all
+// its arms. The corpus runs one record at a time, so interleaving a cursor with a later statement is
+// host-API surface only this test reaches. An advancing clock makes every fresh read distinct.
+// Mirrors Go's TestCursorKeepsItsStatementClock.
+test("a cursor keeps its statement clock across fetches and later statements", () => {
+  const start = 1_721_056_591_872_000n;
+  const step = 1_000_000n;
+  const clock = new AdvancingClock(start, step);
+  const env = Environment.builder().clockSource(clock).build();
+  const s = createMemoryDatabase({ environment: env }).session();
+  s.execute("CREATE TABLE t (id i32 PRIMARY KEY)");
+  s.execute("INSERT INTO t VALUES (1), (2), (3)");
+  const micros = (v: Value | undefined): bigint => {
+    assert.ok(v !== undefined && v.kind === "timestamptz", `expected timestamptz, got ${v?.kind}`);
+    return v.micros;
+  };
+  const nowOnce = (): bigint => {
+    const rows = [...s.query("SELECT now()")];
+    assert.equal(rows.length, 1);
+    return micros(rows[0]![0]);
+  };
+
+  // A streaming scan cursor: the first fetch resolves the statement clock (start); a statement run
+  // before the next fetch reads its own (start + step); the remaining fetches keep start.
+  clock.reset(start, step);
+  const scan = s.query("SELECT now() FROM t");
+  const it = scan[Symbol.iterator]();
+  const first = it.next();
+  assert.equal(first.done, false, "no first row");
+  assert.equal(micros(first.value![0]), start, "first fetch now()");
+  assert.equal(nowOnce(), start + step, "interleaved statement now()");
+  let n = 1;
+  for (let r = it.next(); !r.done; r = it.next()) {
+    n++;
+    assert.equal(micros(r.value[0]), start, `fetch ${n} keeps the cursor's statement clock`);
+  }
+  assert.equal(n, 3);
+
+  // A deferred set-operation cursor runs at its first fetch, after a later statement read the
+  // clock: both arms share the cursor's own statement clock (start + step), not the later
+  // statement's (start), and not one read per arm.
+  clock.reset(start, step);
+  const deferred = s.query("SELECT now() UNION ALL SELECT now()");
+  assert.equal(nowOnce(), start, "interleaved statement now()");
+  n = 0;
+  for (const row of deferred) {
+    n++;
+    assert.equal(micros(row[0]), start + step, `arm ${n} now()`);
+  }
+  assert.equal(n, 2);
 });

@@ -4235,7 +4235,7 @@ impl Engine {
                                     &mut AggCtx::Forbidden,
                                     &mut ParamTypes::default(),
                                 )?;
-                                let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+                                let rng = self.session.statement_rng();
                                 let env = EvalEnv {
                                     exec: self,
                                     params: &[],
@@ -4519,7 +4519,7 @@ impl Engine {
                 rewrite_next_rowid = 0;
             }
             meter.charge_block(pages, slabs);
-            let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+            let rng = self.session.statement_rng();
             let env = EvalEnv {
                 exec: self,
                 params: &[],
@@ -4744,7 +4744,7 @@ impl Engine {
                     rows
                 }
             };
-            let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+            let rng = self.session.statement_rng();
             let env = EvalEnv {
                 exec: self,
                 params: &[],
@@ -4821,7 +4821,7 @@ impl Engine {
                 .collect();
             let mut seen =
                 std::collections::HashMap::<String, std::collections::HashSet<Vec<u8>>>::new();
-            let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+            let rng = self.session.statement_rng();
             for (key, mut row) in rows.iter().cloned() {
                 meter.checkpoint()?;
                 if rewrite_entries.is_none() {
@@ -5982,7 +5982,7 @@ impl Engine {
     /// Apply a domain check plan to one stored value for the integrity check, unmetered as its
     /// `CHECK` evaluation is.
     pub(crate) fn apply_domain_plan_for_check(&self, plan: &DomainPlan, v: &Value) -> Result<()> {
-        let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let rng = self.session.statement_rng();
         let env = EvalEnv {
             exec: self,
             params: &[],
@@ -5996,7 +5996,7 @@ impl Engine {
     }
 
     pub(crate) fn eval_check_for_check(&self, check: &RExpr, row: &Row) -> Result<Value> {
-        let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let rng = self.session.statement_rng();
         let env = EvalEnv {
             exec: self,
             params: &[],
@@ -6029,7 +6029,7 @@ impl Engine {
 
     /// A row's secondary-index entry keys for maintenance (spec/design/indexes.md §4), building the
     /// unmetered eval env internally (an index expression is immutable — no params/CTE/seam, so the
-    /// fresh statement rng is never read). Returns owned bytes, so callers compute all entries
+    /// statement's rng is never read). Returns owned bytes, so callers compute all entries
     /// through this `&self` call BEFORE taking a `&mut` store borrow to write them.
     pub(crate) fn index_entries(
         &self,
@@ -6040,7 +6040,7 @@ impl Engine {
         storage_key: &[u8],
         row: &Row,
     ) -> Result<Vec<Vec<u8>>> {
-        let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let rng = self.session.statement_rng();
         let env = EvalEnv {
             exec: self,
             params: &[],
@@ -6062,7 +6062,7 @@ impl Engine {
         rindex: &ResolvedIndex,
         row: &Row,
     ) -> Result<Option<Vec<u8>>> {
-        let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let rng = self.session.statement_rng();
         let env = EvalEnv {
             exec: self,
             params: &[],
@@ -6086,7 +6086,7 @@ impl Engine {
         rindexes: &[ResolvedIndex],
         row: &Row,
     ) -> Result<Option<Vec<u8>>> {
-        let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let rng = self.session.statement_rng();
         let env = EvalEnv {
             exec: self,
             params: &[],
@@ -7046,10 +7046,10 @@ impl Engine {
             }
         }
         // Resolve the index once (column ordinals + resolved expression keys); the eval env for any
-        // expression key (a fresh statement rng — index expressions are immutable, so it is never
+        // expression key (the statement's rng — index expressions are immutable, so it is never
         // read). Built before the `&mut self` writes below, so the `&self` borrow is released first.
         let rindex = self.resolve_index(table, def)?;
-        let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let rng = self.session.statement_rng();
         // Each entry with its storage-key length (a GIN entry's term ‖ storage-key split, gin.md §4.5).
         let mut entries: Vec<(Vec<u8>, usize)> = Vec::new();
         // A UNIQUE build verifies the existing rows before the index is registered

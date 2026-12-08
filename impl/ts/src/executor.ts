@@ -684,7 +684,7 @@ import {
   btreeOpclass,
   typeCustomKeyUnavailable,
 } from "./types.ts";
-import { StmtRng } from "./seam.ts";
+import type { StmtRng } from "./seam.ts";
 import { ginJsonbIndexTerms, ginJsonbKeyTerm } from "./gin_jsonb.ts";
 import {
   ginDecodeRun,
@@ -9179,9 +9179,10 @@ export class Engine {
   // the seam rng is shared/threaded (an immutable index expression never reads it). Used by the index
   // maintenance helpers and CREATE INDEX build.
   // foldEnv is the environment plan-time constant folding evaluates a closed subtree in
-  // (spec/design/planner.md §3.7): no parameters, no outer rows, a fresh statement rng.
+  // (spec/design/planner.md §3.7): no parameters, no outer rows, the statement's rng (entropy.md
+  // §5) — never read, as a folded subtree is immutable.
   foldEnv(): EvalEnv {
-    return this.maintenanceEnv(new StmtRng());
+    return this.maintenanceEnv(this.session.statementRng());
   }
 
   private maintenanceEnv(rng: StmtRng): EvalEnv {
@@ -9201,7 +9202,10 @@ export class Engine {
   // statement: the integrity check derives each row's index entries through it, as a write would
   // (spec/design/integrity-check.md §3.4).
   indexMaintenanceEnv(): EvalEnv {
-    return { ...this.maintenanceEnv(new StmtRng()), maintenanceMeter: () => new Meter() };
+    return {
+      ...this.maintenanceEnv(this.session.statementRng()),
+      maintenanceMeter: () => new Meter(),
+    };
   }
 
   // resolveIndex resolves an index's key elements for one statement's maintenance
@@ -9305,7 +9309,7 @@ export class Engine {
       rindex,
       storageKey,
       row,
-      this.maintenanceEnv(new StmtRng()),
+      this.maintenanceEnv(this.session.statementRng()),
     );
   }
 
@@ -9332,7 +9336,7 @@ export class Engine {
       colls,
       rindex,
       row,
-      this.maintenanceEnv(new StmtRng()),
+      this.maintenanceEnv(this.session.statementRng()),
     );
   }
 
@@ -9365,7 +9369,7 @@ export class Engine {
       colls,
       rindexes,
       row,
-      this.maintenanceEnv(new StmtRng()),
+      this.maintenanceEnv(this.session.statementRng()),
     );
   }
 
@@ -11622,7 +11626,7 @@ export class Engine {
                 const converted = evalExpr(
                   node,
                   [oldColumn.default],
-                  this.maintenanceEnv(new StmtRng()),
+                  this.maintenanceEnv(this.session.statementRng()),
                   m,
                 );
                 prepCost += m.accrued;
@@ -11800,7 +11804,7 @@ export class Engine {
       meter.charge(
         COSTS.pageRead * BigInt(scan.pages) + COSTS.valueDecompress * BigInt(scan.slabs),
       );
-      const rng = new StmtRng();
+      const rng = this.session.statementRng();
       const env = this.maintenanceEnv(rng);
       const colls = this.columnCollations(table.columns);
       const seenKeys = new Set<string>();
@@ -11965,7 +11969,7 @@ export class Engine {
         );
         rows = scan.entries;
       }
-      const env = this.maintenanceEnv(new StmtRng());
+      const env = this.maintenanceEnv(this.session.statementRng());
       for (const entry of rows) {
         meter.guard();
         if (rewriteRows === null) meter.charge(COSTS.storageRowRead);
@@ -12021,7 +12025,8 @@ export class Engine {
         // rows — against the main catalog (readSnap), where composite types live for both main and temp
         // tables (CREATE TYPE is persistent), matching the sibling rewriteColTypes.
         alterColTypes = table.columns.map((c) => this.readSnap().resolveColType(c.type)),
-        seen = new Map<string, Set<string>>();
+        seen = new Map<string, Set<string>>(),
+        checkEnv = this.maintenanceEnv(this.session.statementRng());
       for (const entry of all.entries) {
         meter.guard();
         if (rewriteRows === null) meter.charge(COSTS.storageRowRead);
@@ -12029,7 +12034,7 @@ export class Engine {
         // PostgreSQL's ADD CHECK validation carries no DETAIL (error-fields.md §9.2).
         for (const ck of checks) {
           try {
-            yield* evalChecksSteps([ck], table.name, row, this.maintenanceEnv(new StmtRng()), meter);
+            yield* evalChecksSteps([ck], table.name, row, checkEnv, meter);
           } catch (e) {
             if (e instanceof EngineError) e.withDetail(undefined);
             throw e;
@@ -12057,7 +12062,7 @@ export class Engine {
                     ix,
                     ri,
                     row,
-                    this.maintenanceEnv(new StmtRng()),
+                    this.maintenanceEnv(this.session.statementRng()),
                     DETAIL_DUPLICATED,
                   ),
                 );
@@ -13388,9 +13393,9 @@ export class Engine {
       for (const c of checkReferencedColumns(def.predicate.expr, columns)) mask[c] = true;
     }
     // Resolve the index once (column ordinals + resolved expression keys); an env for any expression
-    // key (a fresh statement rng — index expressions are immutable, so it is never read).
+    // key (the statement's rng — index expressions are immutable, so it is never read).
     const rindex = this.resolveIndex(table, def);
-    const env = this.maintenanceEnv(new StmtRng());
+    const env = this.maintenanceEnv(this.session.statementRng());
     const store = this.lkpStoreScoped(scope, table.name);
     const { entries: stored, pages: nodes, slabs } = yield* store.scanWithUnitsSteps(mask);
     meter.charge(COSTS.pageRead * BigInt(nodes) + COSTS.valueDecompress * BigInt(slabs));
@@ -14012,7 +14017,7 @@ export class Engine {
   private validateDomainCheckRows(d: DomainType, c: DomainCheck, meter: Meter): void {
     this.refuseDomainContainers(d.name);
     const rx = this.compileDomainCheck(d, c, new ParamTypes());
-    const env = this.maintenanceEnv(new StmtRng());
+    const env = this.maintenanceEnv(this.session.statementRng());
     this.scanDomainValues(
       d.name,
       meter,
@@ -15708,7 +15713,7 @@ export class Engine {
     ctx: CteCtx,
   ): Steps<Outcome> {
     const meter = this.session.newMeter();
-    const rng = new StmtRng();
+    const rng = this.session.statementRng();
     const store = this.writeStoreScoped(ins.db, ins.table);
     const rowsIn = ins.source.kind === "values" ? ins.source.rows : [];
     const rows: Value[][] = [];
@@ -15898,7 +15903,7 @@ export class Engine {
     // The check-option checks of a write through a view (views.md §15.6), nearest the table first;
     // insertRows evaluates them per candidate row after its UNIQUE checks.
     const viewChecks = this.resolveViewChecks(table, vw);
-    const stmtRng = new StmtRng();
+    const stmtRng = this.session.statementRng();
 
     // Resolve the optional column list once. provided[i] >= 0 means table column i takes that
     // value position in each row; -1 means column i is omitted (its default, else NULL). With no
@@ -17041,7 +17046,11 @@ export class Engine {
   }
 
   *exclusionParticipatesSteps(chk: ExclusionCheck, row: Row): Steps<boolean> {
-    return yield* indexRowQualifiesSteps(chk.rindex, row, this.maintenanceEnv(new StmtRng()));
+    return yield* indexRowQualifiesSteps(
+      chk.rindex,
+      row,
+      this.maintenanceEnv(this.session.statementRng()),
+    );
   }
 
   // exclusionKey is a row's exclusion probe key (gist.md §7), or null when the row can never
@@ -18394,7 +18403,7 @@ export class Engine {
       runSubquery: (p, o) => this.execHiddenQueryPlan(p, o, params, ctes),
       runSubquerySteps: (p, o) => this.execHiddenQueryPlanSteps(p, o, params, ctes),
       environment: this.session.environment,
-      rng: new StmtRng(),
+      rng: this.session.statementRng(),
       ctes,
       exec: this,
     };
@@ -18924,7 +18933,7 @@ export class Engine {
       runSubquery: (p, o) => this.execHiddenQueryPlan(p, o, bound, ctx),
       runSubquerySteps: (p, o) => this.execHiddenQueryPlanSteps(p, o, bound, ctx),
       environment: this.session.environment,
-      rng: new StmtRng(),
+      rng: this.session.statementRng(),
       ctes: ctx,
       exec: this,
     };
@@ -19369,7 +19378,7 @@ export class Engine {
       runSubquery: (p, o) => this.execHiddenQueryPlan(p, o, bound, ctx),
       runSubquerySteps: (p, o) => this.execHiddenQueryPlanSteps(p, o, bound, ctx),
       environment: this.session.environment,
-      rng: new StmtRng(),
+      rng: this.session.statementRng(),
       ctes: ctx,
       exec: this,
     };
@@ -20422,7 +20431,7 @@ export class Engine {
     // A retained old row (retainedOldRow) keeps every column resolved when RETURNING may read it.
     const keepOld: boolean[] | null = plan.returning !== null ? new Array(n).fill(true) : null;
 
-    const stmtRng = new StmtRng();
+    const stmtRng = this.session.statementRng();
     const env: EvalEnv = {
       params: bound,
       outer: [],
@@ -20877,7 +20886,7 @@ export class Engine {
       // RETURNING (§7): one row per action over [source | target | old | new | action].
       let returned: Value[][] | null = null;
       if (plan.returning !== null) {
-        const renv: EvalEnv = { ...env, rng: new StmtRng() };
+        const renv: EvalEnv = env;
         const nullTarget: Row = table.columns.map(() => nullValue());
         const nullSrc: Row = new Array(w).fill(null).map(() => nullValue());
         returned = [];
@@ -21630,7 +21639,7 @@ export class Engine {
       runSubquery: (p, o) => this.execHiddenQueryPlan(p, o, params, EMPTY_CTE_CTX),
       runSubquerySteps: (p, o) => this.execHiddenQueryPlanSteps(p, o, params, EMPTY_CTE_CTX),
       environment: this.session.environment,
-      rng: new StmtRng(),
+      rng: this.session.statementRng(),
       ctes: EMPTY_CTE_CTX,
       exec: this,
     };
@@ -24538,7 +24547,7 @@ export class Engine {
         runSubquery: (p, o) => this.execHiddenQueryPlan(p, o, params, ctes),
         runSubquerySteps: (p, o) => this.execHiddenQueryPlanSteps(p, o, params, ctes),
         environment: this.session.environment,
-        rng: new StmtRng(),
+        rng: this.session.statementRng(),
         ctes,
         exec: this,
       };
@@ -24763,7 +24772,7 @@ export class Engine {
       runSubquery: (p, o) => this.execHiddenQueryPlan(p, o, params, ctes),
       runSubquerySteps: (p, o) => this.execHiddenQueryPlanSteps(p, o, params, ctes),
       environment: this.session.environment,
-      rng: new StmtRng(),
+      rng: this.session.statementRng(),
       ctes,
       exec: this,
     };
@@ -28325,7 +28334,7 @@ export class Engine {
         runSubquery: (p, o) => snap.execHiddenQueryPlan(p, o, bound, EMPTY_CTE_CTX),
         runSubquerySteps: (p, o) => snap.execHiddenQueryPlanSteps(p, o, bound, EMPTY_CTE_CTX),
         environment: snap.session.environment,
-        rng: new StmtRng(),
+        rng: snap.session.statementRng(),
         ctes: EMPTY_CTE_CTX,
         exec: snap,
       };
@@ -28348,7 +28357,7 @@ export class Engine {
       runSubquery: (p, o) => snap.execHiddenQueryPlan(p, o, bound, EMPTY_CTE_CTX),
       runSubquerySteps: (p, o) => snap.execHiddenQueryPlanSteps(p, o, bound, EMPTY_CTE_CTX),
       environment: snap.session.environment,
-      rng: new StmtRng(),
+      rng: snap.session.statementRng(),
       ctes: EMPTY_CTE_CTX,
       exec: snap,
     };
@@ -30145,7 +30154,7 @@ export class Engine {
       runSubquery: (p, o) => this.execHiddenQueryPlan(p, o, params, ctes),
       runSubquerySteps: (p, o) => this.execHiddenQueryPlanSteps(p, o, params, ctes),
       environment: this.session.environment,
-      rng: new StmtRng(),
+      rng: this.session.statementRng(),
       ctes,
       exec: this,
     };

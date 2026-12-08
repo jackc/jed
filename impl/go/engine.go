@@ -297,6 +297,11 @@ type sessionState struct {
 	// All meters and frozen cursors of one statement share this allocation account.
 	scalarBytes    *int64
 	maxScalarBytes int64
+	// stmtRng is the current statement's one StmtRng (entropy.md §5 "One StmtRng per statement"):
+	// the once-resolved statement clock and the uuidv7 counter, shared by every evaluation the
+	// statement makes. Replaced (never mutated in place) at each statement start like scalarBytes, so
+	// a frozen cursor's session copy keeps its own statement's across later statements.
+	stmtRng *stmtRng
 	// queryBytes is the current statement's live query-memory total and maxQueryMemoryBytes its
 	// budget (<= 0 ⇒ unlimited), replaced at each statement start like scalarBytes
 	// (spec/design/memory.md §2). A frozen cursor's session copy keeps its statement's account.
@@ -1821,11 +1826,13 @@ func (s *sessionState) queryAccount() queryAccount {
 	return queryAccount{used: s.queryBytes, limit: s.maxQueryMemoryBytes, floor: s.queryFloor}
 }
 
-// resetStatementMemory starts a statement's scalar allowance and query-memory account afresh. Under a
-// finite budget the account opens holding the transaction's pending writes, so the statement's own
-// reservations must fit beside them (spec/design/memory.md §7).
+// resetStatementMemory starts a statement's scalar allowance and query-memory account afresh, and
+// mints the statement's one StmtRng (entropy.md §5). Under a finite budget the account opens holding
+// the transaction's pending writes, so the statement's own reservations must fit beside them
+// (spec/design/memory.md §7).
 func (s *sessionState) resetStatementMemory() {
 	s.scalarBytes = new(int64)
+	s.stmtRng = newStmtRng()
 	s.queryBytes = new(int64)
 	s.queryFloor = new(int64)
 	if s.maxQueryMemoryBytes > 0 {
@@ -1850,6 +1857,18 @@ func (s *sessionState) pendingWriteBytes() int64 {
 		sum = saturatingCostAdd(sum, ws.stagedBytes())
 	}
 	return sum
+}
+
+// statementRng is the current statement's StmtRng (entropy.md §5), minted at statement start by
+// resetStatementMemory. Every evaluation of the statement — each query block, subquery re-execution,
+// set-operation arm, write-path default / check / RETURNING, and a DDL statement's per-row work —
+// shares it, so the statement clock is read at most once and the uuidv7 counter never restarts. A
+// context with no statement (a unit test, a build meter) gets one on first use.
+func (s *sessionState) statementRng() *stmtRng {
+	if s.stmtRng == nil {
+		s.stmtRng = newStmtRng()
+	}
+	return s.stmtRng
 }
 
 // scratchMeter keeps legacy unreported evaluation cost while sharing scalar admission.

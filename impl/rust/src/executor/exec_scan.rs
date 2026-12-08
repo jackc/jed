@@ -824,6 +824,7 @@ impl Engine {
         dst.max_query_memory_bytes = src.max_query_memory_bytes;
         dst.query_bytes = src.query_bytes.clone();
         dst.query_floor = src.query_floor.clone();
+        dst.stmt_rng = src.stmt_rng.clone(); // the statement's one StmtRng (entropy.md §5)
         dst.lifetime_max_cost = src.lifetime_max_cost;
         dst.lifetime_total = src.lifetime_total.clone(); // shared gauge — streaming cost counts (§5)
         dst.cancel = src.cancel.clone();
@@ -1135,11 +1136,14 @@ impl Engine {
                 &plan.projections,
                 self.session.env.functions(),
             );
+            // The cursor keeps its statement's one StmtRng across fetches (entropy.md §5): a later
+            // statement on the live session mints its own and never moves this one's clock.
+            let rng = snap.session.statement_rng();
             let stream = StreamingScan {
                 engine: snap,
                 plan,
                 params: bound_params,
-                rng: std::cell::Cell::new(crate::seam::StmtRng::new()),
+                rng,
                 scan,
                 meter,
                 offset,
@@ -1166,11 +1170,12 @@ impl Engine {
         let snap = self.snapshot_engine();
         let mut meter = snap.session.new_meter();
         meter.accrued = subquery_cost; // the folded constant cost (lifetime already charged)
+        let rng = snap.session.statement_rng();
         let stream = BufferedScan {
             engine: snap,
             plan,
             params: bound_params,
-            rng: std::cell::Cell::new(crate::seam::StmtRng::new()),
+            rng,
             meter,
             state: BufState::Pending,
         };
@@ -2542,7 +2547,7 @@ impl Engine {
         // materialized `execute()` path the conformance corpus drives — byte-unchanged). The lazy
         // `query()` path drives the SAME `Emitter` row by row via `BufferedScan` (streaming.md §4);
         // both charge the identical units at the identical sites, so the totals agree (streaming.md §6).
-        let stmt_rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let stmt_rng = self.session.statement_rng();
         let mut meter = self.session.new_meter();
         let emitter = self.exec_select_emit(plan, outer, params, ctes, &stmt_rng, &mut meter)?;
         // Draining the emitter runs in its own frame, off the query-nesting recursion above

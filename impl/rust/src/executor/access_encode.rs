@@ -8615,7 +8615,8 @@ pub(crate) struct EvalEnv<'a> {
     pub(crate) exec: &'a Engine,
     pub(crate) params: &'a [Value],
     pub(crate) outer: &'a [&'a [Value]],
-    /// The per-statement entropy+clock state (spec/design/entropy.md §5): the uuidv7 monotonic
+    /// The statement's one entropy+clock state (spec/design/entropy.md §5 — shared by every
+    /// evaluation of the statement, [`SessionState::statement_rng`]): the uuidv7 monotonic
     /// counter + the once-resolved statement clock, behind a `Cell` (interior mutability — `EvalEnv`
     /// is `&`-shared; the draw order is fixed by eval order). The injected random/clock functions
     /// live on `exec.seam` (handle-scoped); only the volatile uuid generators touch any of this.

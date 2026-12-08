@@ -200,7 +200,10 @@ pub fn advancing_clock(start: i64, step: i64) -> Arc<AdvancingClock> {
 
 /// The per-statement mutable entropy/clock state: the uuidv7 monotonic counter and the once-resolved
 /// statement clock (entropy.md §5 — read once, reused, so a statement's time cannot vary
-/// row-to-row). The PRNG state itself lives in the environment's [`RandomSource`], not here. `Copy` so it can live in a `Cell<StmtRng>` on the `&`-shared `EvalEnv` (interior
+/// row-to-row). A statement has exactly one, minted at statement start beside its meter
+/// (`SessionState::reset_statement_memory`) and reached through `SessionState::statement_rng` by
+/// every block, subquery, set-operation arm and write/DDL path of the statement. The PRNG state
+/// itself lives in the environment's [`RandomSource`], not here. `Copy` so it can live in a `Cell<StmtRng>` on the `&`-shared `EvalEnv` (interior
 /// mutability — the draw order is fixed by eval order regardless).
 #[derive(Clone, Copy, Default)]
 pub struct StmtRng {
@@ -395,5 +398,80 @@ mod tests {
         assert!(r.uuid_v7(&env, -1).is_err());
         // Beyond 2^48 ms also traps.
         assert!(r.uuid_v7(&env, (1i64 << 48) * 1000).is_err());
+    }
+
+    /// A cursor's statement keeps its one StmtRng across fetches (entropy.md §5 "One `StmtRng` per
+    /// statement"): a statement run on the same session between two fetches mints its own StmtRng
+    /// and never moves the cursor's statement clock, and a deferred cursor resolves its clock once
+    /// for all its arms. The corpus runs one record at a time, so interleaving a cursor with a later
+    /// statement is host-API surface only this test reaches. An advancing clock makes every fresh
+    /// read distinct. Mirrors impl/go/seam_test.go `TestCursorKeepsItsStatementClock`.
+    #[test]
+    fn cursor_keeps_its_statement_clock() {
+        use crate::value::Value;
+        const START: i64 = 1_721_056_591_872_000;
+        const STEP: i64 = 1_000_000;
+        let clock = advancing_clock(START, STEP);
+        let env = Environment::builder().clock_source(clock.clone()).build();
+        let db = crate::Database::create_memory(crate::MemoryOptions {
+            environment: env,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut s = db.session(crate::SessionOptions::default());
+        for sql in [
+            "CREATE TABLE t (id i32 PRIMARY KEY)",
+            "INSERT INTO t VALUES (1), (2), (3)",
+        ] {
+            s.query_outcome(sql, &[]).unwrap();
+        }
+        let micros = |v: &Value| match v {
+            Value::Timestamptz(m) => *m,
+            other => panic!("expected timestamptz, got {other:?}"),
+        };
+        let now_once = |s: &mut crate::Session| -> i64 {
+            let row = s
+                .query("SELECT now()", &[])
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            micros(&row[0])
+        };
+
+        // A streaming scan cursor: the first fetch resolves the statement clock (START); a statement
+        // run before the next fetch reads its own (START + STEP); the remaining fetches keep START.
+        clock.reset(START, STEP);
+        let mut rows = s.query("SELECT now() FROM t", &[]).unwrap();
+        let first = rows.next().expect("a first row").unwrap();
+        assert_eq!(micros(&first[0]), START, "first fetch now()");
+        assert_eq!(
+            now_once(&mut s),
+            START + STEP,
+            "interleaved statement now()"
+        );
+        let mut n = 1;
+        for row in &mut rows {
+            n += 1;
+            assert_eq!(
+                micros(&row.unwrap()[0]),
+                START,
+                "fetch {n} now(): want the cursor's statement clock"
+            );
+        }
+        assert_eq!(n, 3);
+
+        // A deferred set-operation cursor runs at its first fetch, after a later statement read the
+        // clock: both arms share the cursor's own statement clock (START + STEP), not the later
+        // statement's (START), and not one read per arm.
+        clock.reset(START, STEP);
+        let rows = s.query("SELECT now() UNION ALL SELECT now()", &[]).unwrap();
+        assert_eq!(now_once(&mut s), START, "interleaved statement now()");
+        let mut n = 0;
+        for row in rows {
+            n += 1;
+            assert_eq!(micros(&row.unwrap()[0]), START + STEP, "arm {n} now()");
+        }
+        assert_eq!(n, 2);
     }
 }

@@ -175,7 +175,10 @@ func (c *AdvancingClock) NowMicros() int64 {
 
 // StmtRng is the per-statement mutable seam state: the uuidv7 monotonic counter and the
 // once-resolved statement clock (entropy.md §5 — read once, reused, so a statement's time cannot
-// vary row-to-row). The PRNG state itself lives in the environment's RandomSource.
+// vary row-to-row). A statement has exactly one, minted at statement start beside its meter
+// (sessionState.resetStatementMemory) and reached through sessionState.statementRng by every block,
+// subquery, set-operation arm and write/DDL path of the statement. The PRNG state itself lives in
+// the environment's RandomSource.
 type stmtRng struct {
 	counter       uint32
 	clock         int64

@@ -766,7 +766,7 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 		}
 	}
 
-	env := &evalEnv{exec: db, params: bound, rng: newStmtRng(), ctes: ctx}
+	env := &evalEnv{exec: db, params: bound, rng: db.session.statementRng(), ctes: ctx}
 	pkChanged := make([]bool, len(plan.clauses))
 	for ci := range plan.clauses {
 		pkChanged[ci] = slices.ContainsFunc(pkMembers, plan.clauses[ci].written)
@@ -1314,7 +1314,7 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 	// RETURNING (§7): one row per action over [source | target | old | new | action].
 	var returned [][]Value
 	if plan.returning != nil {
-		renv := &evalEnv{exec: db, params: bound, rng: newStmtRng(), ctes: ctx}
+		renv := &evalEnv{exec: db, params: bound, rng: db.session.statementRng(), ctes: ctx}
 		nullTarget := make(storedRow, n)
 		nullSrc := make(storedRow, mw)
 		for i := range nullTarget {

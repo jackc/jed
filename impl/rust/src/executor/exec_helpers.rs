@@ -255,7 +255,8 @@ pub(crate) struct EstimatorInputSignature {
 /// so the CALLER pulls each row. It owns a frozen snapshot [`Engine`] (eval's `exec`, so the cursor
 /// is self-contained and outlives the handle — streaming.md §5), a pull B-tree
 /// [`StoreScan`](crate::storage::StoreScan) over that snapshot (the scan pin), the resolved + folded
-/// plan, bound params, a per-statement entropy cell, and its own cost [`Meter`]. Each
+/// plan, bound params, its statement's one entropy cell (captured at open, so a later statement
+/// never moves its clock — entropy.md §5), and its own cost [`Meter`]. Each
 /// [`next_row`](crate::cursor::RowStream::next_row) runs scan → resolve touched columns → `WHERE` →
 /// project for ONE output row, accruing the identical cost units at the identical sites as the eager
 /// path — so a fully-drained streaming query observes the same rows + total cost (streaming.md §6),
@@ -302,7 +303,7 @@ pub(crate) struct StreamingScan {
     /// (spec/design/api.md §2.4). Read-only during iteration (the fold ran before wrapping).
     pub(crate) plan: std::rc::Rc<SelectPlan>,
     pub(crate) params: Vec<Value>,
-    pub(crate) rng: std::cell::Cell<crate::seam::StmtRng>,
+    pub(crate) rng: std::rc::Rc<std::cell::Cell<crate::seam::StmtRng>>,
     pub(crate) scan: StreamingFeed,
     pub(crate) meter: Meter,
     pub(crate) offset: i64,
@@ -489,7 +490,8 @@ impl crate::cursor::RowStream for StreamingScan {
 /// a blocking operator (spec/design/streaming.md §4, S4) — the generalization of `SortedRows::next()`
 /// to every blocking shape. It owns a frozen snapshot [`Engine`] (eval's `exec`, so the cursor is
 /// self-contained and outlives the handle — streaming.md §5), the resolved + folded plan, bound
-/// params, a per-statement entropy cell, its own cost [`Meter`], and the lazy emission `state`. On its
+/// params, its statement's one entropy cell (captured at open — entropy.md §5), its own cost
+/// [`Meter`], and the lazy emission `state`. On its
 /// FIRST [`next_row`](crate::cursor::RowStream::next_row) it runs the blocking part
 /// ([`exec_select_emit`](Engine::exec_select_emit)) to completion into an [`Emitter`] — buffering the
 /// input (correctly: a sort/group/dedup/join must see it all) and charging the scan/sort/group/dedup
@@ -504,7 +506,7 @@ pub(crate) struct BufferedScan {
     /// The resolved plan, shared (`Rc`) with a prepared statement's plan cache (see [`StreamingScan`]).
     pub(crate) plan: std::rc::Rc<SelectPlan>,
     pub(crate) params: Vec<Value>,
-    pub(crate) rng: std::cell::Cell<crate::seam::StmtRng>,
+    pub(crate) rng: std::rc::Rc<std::cell::Cell<crate::seam::StmtRng>>,
     pub(crate) meter: Meter,
     pub(crate) state: BufState,
 }

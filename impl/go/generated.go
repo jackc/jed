@@ -853,7 +853,7 @@ func (db *engine) checkVirtualNotNull(table *catTable, checks []int, dbScope *st
 		meter.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs))
 		rows = scanned
 	}
-	env := &evalEnv{exec: db, rng: newStmtRng()}
+	env := &evalEnv{exec: db, rng: db.session.statementRng()}
 	for _, e := range rows {
 		if err := meter.Step(); err != nil {
 			return err

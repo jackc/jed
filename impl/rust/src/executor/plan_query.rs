@@ -1648,7 +1648,7 @@ impl Engine {
         params: &[Value],
         ctes: CteCtx,
     ) -> Result<SelectResult> {
-        let stmt_rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let stmt_rng = self.session.statement_rng();
         let env = EvalEnv {
             exec: self,
             params,
@@ -1716,7 +1716,7 @@ impl Engine {
         meter.accrued = left.cost + right.cost;
         if let Some(convert) = &plan.convert {
             let registry = self.session.env.functions();
-            let stmt_rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+            let stmt_rng = self.session.statement_rng();
             let env = EvalEnv {
                 exec: self,
                 params,

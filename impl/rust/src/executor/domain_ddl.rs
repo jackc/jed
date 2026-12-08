@@ -366,7 +366,7 @@ impl Engine {
     ) -> Result<()> {
         self.refuse_domain_containers(&d.name)?;
         let rx = self.compile_domain_check(d, c, &mut ParamTypes::default())?;
-        let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let rng = self.session.statement_rng();
         let env = EvalEnv {
             exec: self,
             params: &[],

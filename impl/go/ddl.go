@@ -2077,10 +2077,10 @@ func (db *engine) resolveTableIndexesWithParams(table *catTable, ptypes *paramTy
 }
 
 // indexMaintEnv builds the unmetered eval env for phase-1 index-expression evaluation: params/CTEs
-// are empty (an index expression cannot reference them) and the fresh statement rng is never read
+// are empty (an index expression cannot reference them) and the statement's rng is never read
 // (an index expression is immutable). Used by the index-entries / index-prefix / arbiter helpers.
 func (db *engine) indexMaintEnv() *evalEnv {
-	return &evalEnv{exec: db, rng: newStmtRng()}
+	return &evalEnv{exec: db, rng: db.session.statementRng()}
 }
 
 // indexEntries computes a row's secondary-index entry keys for maintenance (spec/design/indexes.md
@@ -3223,7 +3223,7 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 						return outcome{}, err
 					}
 					m := db.session.newMeter()
-					v, err := node.eval(storedRow{*oldColumn.Default}, &evalEnv{exec: db, rng: newStmtRng()}, m)
+					v, err := node.eval(storedRow{*oldColumn.Default}, &evalEnv{exec: db, rng: db.session.statementRng()}, m)
 					if err != nil {
 						return outcome{}, err
 					}
@@ -3439,7 +3439,7 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 			rewriteNextRowid = 0
 		}
 		meter.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs))
-		rng := newStmtRng()
+		rng := db.session.statementRng()
 		env := &evalEnv{exec: db, rng: rng}
 		colls := db.columnCollations(table.Columns)
 		var rewriteStoreTypes []colType

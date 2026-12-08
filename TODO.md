@@ -594,11 +594,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     type the other inputs choose when it is string-native (category `U`/`D`/`T`), an enum, an
     array or a range, as host types already did; numbers and `boolean` stay strict (types.md §5;
     `types/common_type_literal.test`, oracle-checked; all three cores).
-    - [ ] _follow-on (found with it, every core):_ the "once per statement" clock (entropy.md §1)
-      is once per `StmtRng`, and a statement makes several (Go: each `SELECT` plan execution, the
-      set-operation literal conversion, DML paths…; Rust and TS alike), so with an advancing clock
-      `now()` or `'today'` in two arms or a subquery may differ. Thread one `StmtRng` through a
-      statement, with a test under a stepping clock.
+    - [x] _follow-on (found with it, every core):_ one `StmtRng` per statement (entropy.md §5):
+      every block, subquery, set-operation arm, write path and DDL backfill shares it, so the
+      statement clock is read at most once and the `uuidv7` counter never restarts inside a
+      statement; a cursor keeps its own (`expr/statement_clock.test`, all three cores).
     - [ ] _follow-on (every core):_ a recursive CTE's terms are not a common-type site:
       `WITH RECURSIVE c(x) AS (SELECT 'ok'::mood UNION ALL SELECT 'sad' FROM c …)` (or a `date`) is
       `42804` where PostgreSQL adapts the literal (`cte_analysis` unifies on its own); with the 5a

@@ -30,7 +30,7 @@ fn fold_node(engine: &Engine, e: &mut RExpr) {
         return;
     }
     if fold_operands_constant(e) {
-        let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let rng = engine.session.statement_rng();
         let env = EvalEnv {
             exec: engine,
             params: &[],

@@ -314,7 +314,7 @@ impl Engine {
             .store_scoped(db.as_deref(), &table)
             .col_types()
             .to_vec();
-        let stmt_rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let stmt_rng = self.session.statement_rng();
 
         // Resolve the optional column list once. `provided[i] = Some(p)` means table column i
         // takes value position `p` in each row; `None` means column i is omitted (its default,
@@ -1398,7 +1398,7 @@ impl Engine {
         let InsertSource::Values(rows_in) = &ins.source else {
             unreachable!("plain VALUES cache called for a SELECT source")
         };
-        let stmt_rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let stmt_rng = self.session.statement_rng();
         let use_single = rows_in.len() == 1;
         let mut single_values: Option<Vec<Value>> = None;
         let mut rows: Vec<Vec<Value>> =
@@ -2924,7 +2924,7 @@ impl Engine {
     /// is partial and its predicate is not TRUE for the row (gist.md §7.1 — PostgreSQL's partial
     /// exclusion; the predicate eval is unmetered, like a partial index's).
     pub(crate) fn exclusion_participates(&self, chk: &ExclusionCheck, row: &Row) -> Result<bool> {
-        let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let rng = self.session.statement_rng();
         let env = EvalEnv {
             exec: self,
             params: &[],
@@ -3474,7 +3474,7 @@ impl Engine {
         ctes: CteCtx,
         meter: &mut Meter,
     ) -> Result<Vec<Vec<Value>>> {
-        let stmt_rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let stmt_rng = self.session.statement_rng();
         // The written rows are in hand, so the items' host calls prefetch over a window of their
         // `[base | other]` rows (extensibility.md §4.2.1 "in-hand mutation sites").
         let batch = HostBatch::for_exprs(nodes, self.session.env.functions());
@@ -4158,7 +4158,7 @@ impl Engine {
         // A correlated subquery in the WHERE re-runs per row: the eval environment pushes the
         // current row, so `target.col` (an `OuterColumn`) reads it. `outer` starts empty (DELETE
         // is the top-level statement — no enclosing query).
-        let stmt_rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let stmt_rng = self.session.statement_rng();
         let env = EvalEnv {
             exec: self,
             params: &bound,
@@ -4638,7 +4638,7 @@ impl Engine {
         // A correlated subquery (in an RHS or the WHERE) re-runs per row: the eval environment
         // pushes the current (old) row, so `target.col` (an `OuterColumn`) reads it. `outer`
         // starts empty (UPDATE is the top-level statement — no enclosing query).
-        let stmt_rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let stmt_rng = self.session.statement_rng();
         let env = EvalEnv {
             exec: self,
             params: &bound,

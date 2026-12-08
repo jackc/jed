@@ -2,6 +2,7 @@ import { SpillSet } from "./blocking.ts";
 import type { ActiveTx, SessionOptions, TxStatus } from "./snapshot.ts";
 import { LifetimeBudget, Meter, newQueryAccount, type QueryAccount } from "./cost.ts";
 import type { Environment } from "./environment.ts";
+import { StmtRng } from "./seam.ts";
 import type { SequenceDef } from "./catalog.ts";
 import { Privileges } from "./privileges.ts";
 import { Snapshot, requireCustomVarName, txStatusOf } from "./snapshot.ts";
@@ -65,6 +66,12 @@ export interface ReadPin {
 export class SessionState {
   maxScalarBytes: bigint;
   scalarBytes = { used: 0n };
+  // The current statement's one StmtRng (entropy.md §5 "One StmtRng per statement"): the
+  // once-resolved statement clock and the uuidv7 counter, shared by every evaluation the statement
+  // makes. Replaced (never mutated in place) at each statement start like scalarBytes, so a frozen
+  // cursor's session copy keeps its own statement's across later statements. Null until the first
+  // statement (statementRng mints one on first use where there is no statement).
+  stmtRng: StmtRng | null = null;
   // The live query-memory budget per statement (spec/design/memory.md §2; <= 0n ⇒ unlimited, the
   // default) and the current statement's account, replaced at each statement start like scalarBytes.
   maxQueryMemoryBytes: bigint;
@@ -203,6 +210,7 @@ export class SessionState {
     frozen.maxCost = source.maxCost;
     frozen.maxScalarBytes = source.maxScalarBytes;
     frozen.scalarBytes = source.scalarBytes;
+    frozen.stmtRng = source.stmtRng; // the cursor keeps its statement's StmtRng (entropy.md §5)
     frozen.maxQueryMemoryBytes = source.maxQueryMemoryBytes;
     frozen.queryAccount = source.queryAccount;
     frozen.fkActionDepth = source.fkActionDepth;
@@ -261,16 +269,35 @@ export class SessionState {
   queryMemoryLimitSetting(): bigint {
     return this.maxQueryMemoryBytes > 0n ? this.maxQueryMemoryBytes : 0n;
   }
-  // resetStatementMemory starts a statement's scalar allowance and query-memory account afresh. Under a
-  // finite budget the account opens holding the transaction's pending writes, so the statement's own
-  // reservations must fit beside them (spec/design/memory.md §7).
+  // resetStatementMemory starts a statement's scalar allowance and query-memory account afresh, and
+  // mints the statement's one StmtRng (entropy.md §5). Under a finite budget the account opens
+  // holding the transaction's pending writes, so the statement's own reservations must fit beside
+  // them (spec/design/memory.md §7).
   resetStatementMemory(): void {
     this.scalarBytes = { used: 0n };
+    this.resetStatementRng();
     this.queryAccount = newQueryAccount(this.maxQueryMemoryBytes);
     if (this.queryAccount.limit > 0) {
       this.queryAccount.floor = this.pendingWriteBytes();
       this.queryAccount.used = this.queryAccount.floor;
     }
+  }
+  // statementRng is the current statement's StmtRng (entropy.md §5), minted at statement start by
+  // resetStatementMemory. Every evaluation of the statement — each query block, subquery
+  // re-execution, set-operation arm, write-path default / check / RETURNING, and a DDL statement's
+  // per-row work — shares it, so the statement clock is read at most once and the uuidv7 counter
+  // never restarts. A context with no statement (a unit test, plan-time folding outside one) gets
+  // one on first use.
+  statementRng(): StmtRng {
+    return this.stmtRng ?? this.resetStatementRng();
+  }
+  // resetStatementRng mints a fresh StmtRng as the current statement's and returns it: at statement
+  // start (resetStatementMemory), and per value by a host maintenance operation that evaluates each
+  // value as its own statement would (the integrity check's domain checks, integrity-check.md
+  // §3.4).
+  resetStatementRng(): StmtRng {
+    this.stmtRng = new StmtRng();
+    return this.stmtRng;
   }
   // netStaging reports whether the session's writes keep the per-key record that makes pending writes
   // net (memory.md §7.1): only under a finite query-memory budget, so the default path pays nothing.

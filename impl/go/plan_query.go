@@ -2522,7 +2522,7 @@ func (db *engine) execSetOpPlan(plan *setOpPlan, outer []storedRow, params []Val
 		if db.session.env != nil {
 			reg = db.session.env.hosts
 		}
-		env := &evalEnv{exec: db, params: params, outer: outer, rng: newStmtRng(), ctes: ctes}
+		env := &evalEnv{exec: db, params: params, outer: outer, rng: db.session.statementRng(), ctes: ctes}
 		if err := applySetopConverts(reg, plan.lhsConvert, left.rows, env, meter); err != nil {
 			return selectResult{}, err
 		}
@@ -2732,7 +2732,7 @@ func (db *engine) planValues(rows [][]*exprNode, parent *scope, ctes []*cteBindi
 // operator_eval (the evaluator) — the derived table's intrinsic cost (cost.md §3), folded into the
 // caller's meter via execQueryPlan.
 func (db *engine) execValuesPlan(plan *valuesPlan, outer []storedRow, params []Value, ctes cteCtx) (selectResult, error) {
-	env := &evalEnv{exec: db, params: params, outer: outer, rng: newStmtRng(), ctes: ctes}
+	env := &evalEnv{exec: db, params: params, outer: outer, rng: db.session.statementRng(), ctes: ctes}
 	meter := db.session.newMeter()
 	rows := make([][]Value, 0, len(plan.rows))
 	for _, row := range plan.rows {

@@ -136,6 +136,13 @@ pub struct SessionState {
     pub(crate) query_bytes: std::rc::Rc<std::cell::Cell<i64>>,
     /// The pending-write balance the current statement's account opened with (memory.md §7).
     pub(crate) query_floor: std::rc::Rc<std::cell::Cell<i64>>,
+    /// The current statement's one `StmtRng` (entropy.md §5 "One `StmtRng` per statement"): the
+    /// once-resolved statement clock and the uuidv7 counter, shared by every evaluation the statement
+    /// makes. Replaced (never mutated in place) at each statement start like `scalar_bytes`, so a
+    /// cursor's frozen engine ([`Engine::snapshot_engine`]) keeps its own statement's across later
+    /// statements. A context with no statement (a unit test, a build meter) uses the one minted with
+    /// the session.
+    pub(crate) stmt_rng: std::rc::Rc<std::cell::Cell<crate::seam::StmtRng>>,
     /// The open transaction, if any. `None` is autocommit between statements (transactions.md
     /// §4.1); a single-statement autocommit write opens one implicitly for its duration. The
     /// `Idle`/`Open`/`Failed` status (session.md §2.2) is derived from this ([`TxStatus::of`]).
@@ -327,11 +334,13 @@ impl SessionState {
         meter.guard().err()
     }
 
-    /// Start a statement's scalar allowance and query-memory account afresh. Under a finite budget
-    /// the account opens holding the transaction's pending writes, so the statement's own
-    /// reservations must fit beside them (spec/design/memory.md §7).
+    /// Start a statement's scalar allowance and query-memory account afresh, and mint the
+    /// statement's one `StmtRng` (entropy.md §5). Under a finite budget the account opens holding the
+    /// transaction's pending writes, so the statement's own reservations must fit beside them
+    /// (spec/design/memory.md §7).
     pub(crate) fn reset_statement_memory(&mut self) {
         self.scalar_bytes = std::rc::Rc::new(std::cell::Cell::new(0));
+        self.mint_statement_rng();
         let pending = if self.max_query_memory_bytes > 0 {
             self.pending_write_bytes()
         } else {
@@ -339,6 +348,25 @@ impl SessionState {
         };
         self.query_bytes = std::rc::Rc::new(std::cell::Cell::new(pending));
         self.query_floor = std::rc::Rc::new(std::cell::Cell::new(pending));
+    }
+
+    /// Mint a fresh `StmtRng` for a starting statement (entropy.md §5). Replaces the shared handle
+    /// rather than resetting it in place, so a cursor still holding the previous statement's keeps
+    /// it. Called by [`reset_statement_memory`](Self::reset_statement_memory), and per value by the
+    /// integrity checker's domain pass (a host maintenance operation, each value checked as one
+    /// INSERT would be).
+    pub(crate) fn mint_statement_rng(&mut self) {
+        self.stmt_rng = std::rc::Rc::new(std::cell::Cell::new(crate::seam::StmtRng::new()));
+    }
+
+    /// The current statement's `StmtRng` (entropy.md §5), minted at statement start by
+    /// [`reset_statement_memory`](Self::reset_statement_memory). Every evaluation of the statement —
+    /// each query block, subquery re-execution, set-operation arm, write-path default / check /
+    /// RETURNING, and a DDL statement's per-row work — shares it, so the statement clock is read at
+    /// most once and the uuidv7 counter never restarts. A shared handle (`Rc` clone): the caller
+    /// borrows `&Cell<StmtRng>` from it for its `EvalEnv` without holding a borrow of the session.
+    pub(crate) fn statement_rng(&self) -> std::rc::Rc<std::cell::Cell<crate::seam::StmtRng>> {
+        self.stmt_rng.clone()
     }
 
     /// Whether the session's writes keep the per-key record that makes pending writes net (memory.md
@@ -379,6 +407,7 @@ impl SessionState {
             max_query_memory_bytes: opts.max_query_memory_bytes,
             query_bytes: std::rc::Rc::new(std::cell::Cell::new(0)),
             query_floor: std::rc::Rc::new(std::cell::Cell::new(0)),
+            stmt_rng: std::rc::Rc::new(std::cell::Cell::new(crate::seam::StmtRng::new())),
             max_cost: opts.max_cost,
             lifetime_max_cost: opts.lifetime_max_cost,
             lifetime_total: std::rc::Rc::new(std::cell::Cell::new(0)),

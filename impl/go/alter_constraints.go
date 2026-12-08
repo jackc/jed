@@ -715,6 +715,7 @@ func (db *engine) validateAlterConstraints(original, t *catTable, dbScope *strin
 			entries[nk] = nil
 		}
 	}
+	checkEnv := &evalEnv{exec: db, rng: db.session.statementRng()}
 	for _, e := range rows {
 		if err := meter.Step(); err != nil {
 			return nil, err
@@ -727,7 +728,7 @@ func (db *engine) validateAlterConstraints(original, t *catTable, dbScope *strin
 			return nil, err
 		}
 		for _, c := range checks {
-			if err := evalChecks([]namedCheck{c}, t.Name, row, &evalEnv{exec: db, rng: newStmtRng()}, meter); err != nil {
+			if err := evalChecks([]namedCheck{c}, t.Name, row, checkEnv, meter); err != nil {
 				// PostgreSQL's ADD CHECK validation carries no DETAIL (error-fields.md §9.2).
 				var ee *EngineError
 				if errors.As(err, &ee) {

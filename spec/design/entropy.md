@@ -149,14 +149,19 @@ and session that uses the environment), not in `StmtRng`; Rust and Go sources ar
 sessions may run concurrently. The production OS source is stateless from the engine's view (each fill
 is fresh OS entropy).
 
-**Per-statement, not per-block (a documented bound).** The `StmtRng` is created per query-block
-execution (where `EvalEnv` is built), so the monotonic counter and cached clock reset per block. A
-generator inside a **correlated subquery** or a **set-operation arm** therefore resets its counter
-per re-execution: the output stays deterministic and cross-core identical, but the counter ordering
-restarts. The long-term refinement is the counter-keyed RNG of determinism.md §7 (`prng(seed,
-row_key)`), deferred with parallelism; until then a generator's natural home is a single query block
-(projection / `INSERT … SELECT` / a `generate_series` feed), where it is both deterministic and
-ordered.
+**One `StmtRng` per statement.** A statement creates exactly one `StmtRng` when it starts
+executing, beside its cost `Meter`, and every evaluation the statement makes shares it. That covers
+every query block, every subquery (each re-execution of a correlated one included), CTEs,
+set-operation arms and the set-operation literal conversion, and the write paths: defaults, CHECK
+and domain checks, generated columns, `RETURNING`, `ON CONFLICT` and `MERGE` actions. It also covers
+the per-row work of a DDL statement (an `ADD COLUMN` default backfill, a `USING` rewrite, constraint
+and domain validation). So the statement clock is read **at most once per statement**: `now()`, the
+clock-relative literals, `CURRENT_DATE` and `age(x)` agree across arms, blocks and subqueries even
+under an advancing clock. The `uuidv7` counter likewise advances across the whole statement in
+evaluation order and never restarts inside it. A cursor's statement keeps its `StmtRng` across
+fetches. A lane attempt that cost.md §6.1 may discard makes no volatile draw (its eligibility
+rule), and a statement-clock read it makes is kept, as the clock is resolved once. The counter-keyed RNG of determinism.md §7
+(`prng(seed, row_key)`) is the refinement for parallel execution, deferred with parallelism.
 
 ## 6. Host API — sources in the environment
 

@@ -159,7 +159,7 @@ func (k *integrityChecker) checkColumns(table *catTable, store *tableStore, root
 				}
 				// Each value's checks have a write's scalar allowance, as one INSERT would.
 				eng.session.resetStatementMemory()
-				err := eng.applyDomainPlan(plans[c], v, newStmtRng(), eng.session.scratchMeter())
+				err := eng.applyDomainPlan(plans[c], v, eng.session.statementRng(), eng.session.scratchMeter())
 				if err == nil {
 					continue
 				}

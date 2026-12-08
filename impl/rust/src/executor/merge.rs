@@ -940,7 +940,7 @@ impl Engine {
         // A retained old row keeps every column resolved when RETURNING may read it.
         let keep_all = vec![true; n];
 
-        let stmt_rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+        let stmt_rng = self.session.statement_rng();
         let env = EvalEnv {
             exec: self,
             params: &bound,
@@ -1596,7 +1596,7 @@ impl Engine {
         let returned = match &plan.returning {
             None => None,
             Some((nodes, ..)) => {
-                let ret_rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+                let ret_rng = self.session.statement_rng();
                 let renv = EvalEnv {
                     exec: self,
                     params: &bound,
