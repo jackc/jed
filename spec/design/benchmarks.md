@@ -2707,6 +2707,11 @@ function) against `6655f0a47`, on `point_lookup_pk`, `setop_pushdown_pk`, `setop
 `text_distinct` and `text_union`: within −3.1% … +1.4% after re-runs, except Go `point_lookup_pk` at
 about +2% on the median (1.84 → 1.89 µs, ranges overlapping), a path the change does not touch.
 
+Arrays of host types unifying through their element cast, against `9e4af4815`, on the set-operation
+lanes, `point_lookup_pk` and `any_array_f32_on_f64_pk`: within −4.0% … +1.3% in every core after
+re-running the two outliers (Go `any_array_f32_on_f64_pk`, Rust `setop_pushdown_pk_residual`), which
+were noise.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
