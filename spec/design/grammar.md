@@ -3041,7 +3041,13 @@ named `timestamp` / `interval` / `integer` still parses (`SELECT timestamp FROM 
 `SELECT interval + 1 FROM t`). This is the one-token lookahead used for `CAST` / `EXISTS` /
 function names — a §8 cross-core determinism surface, byte-identical across the three hand-written
 parsers. (`true` / `false` / `null` are excluded from the type-name position — they are their own
-value literals, so `true 'x'` is not `CAST('x' AS true)`.)
+value literals, so `true 'x'` is not `CAST('x' AS true)`.) More generally, no word PostgreSQL
+reserves (a `reserved` row of [pg_keywords.toml](../grammar/pg_keywords.toml), which `true`,
+`false` and `null` are) heads a typed literal, since PostgreSQL's typed-literal type is a
+`type_function_name` or a `ConstTypename` and never a reserved word: `CASE 'x' WHEN 'x' THEN 1 END`
+is a simple `CASE` over the string `'x'`, and `NOT 'x'`, `ARRAY 'x'` or `DISTINCT 'x'` reads the
+word as itself, then the string (each then answers as its own construct does). A quoted identifier
+(`"case" 'x'`) is a name, not the keyword, so it still heads one (`42704`, no type `case`).
 
 **With a type modifier — `type(p[, s]) '…'`.** A parenthesized integer modifier may sit between the
 name and the string: `INTERVAL(2) '1.2345'` (`00:00:01.23`), `NUMERIC(5,2) '1.239'` (`1.24`),

@@ -588,9 +588,21 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     is `42883` (comparison and key gates already reject it); `= ANY`/`ALL (subquery)` and
     `GREATEST` over one word their `42883` differently from `=`; the integrity skip of an index
     whose custom key is missing does not look inside a composite field.
-  - [ ] Parser: `CASE 'x' WHEN …` reads `case 'x'` as a typed literal (`42601`); a reserved
-    keyword must not head one (pg_keywords.toml categories). `ARRAY['…'::uuid, '…']` does not adapt
-    a bare literal to its typed sibling (`42804`; PG does).
+  - [x] Parser: a reserved word (pg_keywords.toml `reserved`) never heads a typed literal, so
+    `CASE 'x' WHEN …` is a simple `CASE` (grammar.md §36). A bare string literal at a common-type
+    site (`CASE`, `COALESCE`, `GREATEST`/`LEAST`, `ARRAY[…]`, `VALUES`, set operations) takes the
+    type the other inputs choose when it is string-native (category `U`/`D`/`T`), an enum, an
+    array or a range, as host types already did; numbers and `boolean` stay strict (types.md §5;
+    `types/common_type_literal.test`, oracle-checked; all three cores).
+    - [ ] _follow-on (found with it, every core):_ the "once per statement" clock (entropy.md §1)
+      is once per `StmtRng`, and a statement makes several (Go: each `SELECT` plan execution, the
+      set-operation literal conversion, DML paths…; Rust and TS alike), so with an advancing clock
+      `now()` or `'today'` in two arms or a subquery may differ. Thread one `StmtRng` through a
+      statement, with a test under a stepping clock.
+    - [ ] _follow-on (every core):_ a recursive CTE's terms are not a common-type site:
+      `WITH RECURSIVE c(x) AS (SELECT 'ok'::mood UNION ALL SELECT 'sad' FROM c …)` (or a `date`) is
+      `42804` where PostgreSQL adapts the literal (`cte_analysis` unifies on its own); with the 5a
+      follow-on for host types there.
   - [x] Step 5a — categories, unification and coercion (§13.4; no format change; all three
     cores). Follow-ons: unification of host-type containers (`cidr[]` beside `inet[]`) and recursive
     CTE terms; the slot cast for a built-in aggregate's argument and a built-in operator's operand;

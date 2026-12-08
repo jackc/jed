@@ -8244,8 +8244,10 @@ func (p *parser) parsePrimary() (exprNode, error) {
 	// CAST('string' AS type) over a string-literal operand: ANY type-naming word immediately followed
 	// by a string (`INTERVAL '1 day'`, `TIMESTAMP '...'`, `INTEGER '42'`, `BYTEA '\xDE'`, …).
 	// Recognized only when the next token is a string — a one-token lookahead — so the word stays
-	// usable as a column / function name otherwise. true/false/null are excluded (their own value
-	// literals). The type name is resolved (and the string coerced to it) at resolve; unknown → 42704.
+	// usable as a column / function name otherwise. A word PostgreSQL reserves never heads one
+	// (true/false/null are their own value literals; `CASE 'x' WHEN …` is a CASE), while a quoted
+	// identifier always may. The type name is resolved (and the string coerced to it) at resolve;
+	// unknown → 42704.
 	// `char 'x'` / `character 'x'` / `national character 'x'` — the blank-padded typed literal. With
 	// no length it is UNBOUNDED, CAST('x' AS bpchar) — PostgreSQL's ConstCharacter rule (bpchar.md
 	// §1), unlike 'x'::char, which is char(1).
@@ -8259,7 +8261,7 @@ func (p *parser) parsePrimary() (exprNode, error) {
 		lit := exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalText, Str: t.Word}, Pos: pos}
 		return exprNode{Kind: exprCast, Cast: &castExpr{Inner: lit, TypeName: "bpchar", CastPos: typePos, TypePos: typePos}, Pos: pos}, nil
 	}
-	if t0 := p.peek(); isIdentKind(t0.Kind) && !(t0.Kind == tokWord && (t0.Word == "null" || t0.Word == "true" || t0.Word == "false")) && p.peekKindAt(1) == tokStr {
+	if t0 := p.peek(); isIdentKind(t0.Kind) && !isReservedWord(t0) && p.peekKindAt(1) == tokStr {
 		typePos := p.here()
 		name := p.advance().Word // the named type (folded or quoted; resolved byte-exactly)
 		if err := rejectTimetz(name); err != nil {
@@ -9278,10 +9280,10 @@ func (p *parser) peekKeywordAt(offset int) string {
 // Used by the EXISTS / scalar-subquery lookahead (grammar.md §26).
 // typmodLiteralLookahead reports the token count of a `type(p[, s]) '…'` typed literal starting at
 // the cursor (a type-naming word, `(`, one or two integers, `)`, a string), or 0 if there is none
-// (grammar.md §36). true/false/null are excluded, as for `type '…'`.
+// (grammar.md §36). A reserved word is excluded, as for `type '…'`.
 func (p *parser) typmodLiteralLookahead() int {
 	t0 := p.peek()
-	if !isIdentKind(t0.Kind) || (t0.Kind == tokWord && (t0.Word == "null" || t0.Word == "true" || t0.Word == "false")) {
+	if !isIdentKind(t0.Kind) || isReservedWord(t0) {
 		return 0
 	}
 	// An argument is an integer, optionally negated (`numeric(3, -2) '…'`): the offset past it, or 0.
@@ -9858,6 +9860,16 @@ func renderToken(t token) string {
 // isIdentKind reports whether a token kind can be an identifier: a bare word or a quoted
 // identifier (grammar.md §3).
 func isIdentKind(k tokenKind) bool { return k == tokWord || k == tokQuotedIdent }
+
+// isReservedWord reports a bare word PostgreSQL reserves (pg_keywords.toml's `reserved` rows), which
+// never heads a typed literal (grammar.md §36). A quoted identifier is a name, never the keyword.
+func isReservedWord(t token) bool {
+	if t.Kind != tokWord {
+		return false
+	}
+	_, found := slices.BinarySearch(pgReservedKeywords, t.Word)
+	return found
+}
 
 // valuesLabel is the label of a VALUES query's relation (PostgreSQL's "*VALUES*").
 const valuesLabel = "*VALUES*"

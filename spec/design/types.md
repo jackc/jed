@@ -357,10 +357,24 @@ every environment.
   operand's type and reads through `array_in` / `range_in` (`x = '{1,2}'`, `r && '[2,6)'`); as the
   array operand of `ANY`/`ALL` or `width_bucket` it is the array of the other operand's type
   (`id = ANY('{1,5}')`). A malformed literal is the input function's `22P02`. Beside a composite a
-  bare string is not adapted (PostgreSQL reads it as an anonymous `record`, which it rejects). The
-  adaptation is to a *sibling operand*: `CASE`/`COALESCE`/`GREATEST`/`LEAST` arms and set-operation
-  columns unify by `common_type` without it, so `COALESCE(date_col, '2024-01-01')` is `42804`
-  where PostgreSQL resolves the literal to `date`. Only a *literal* adapts: a text-typed expression (a
+  bare string is not adapted (PostgreSQL reads it as an anonymous `record`, which it rejects).
+  **At a common-type site** — `CASE` results, `COALESCE`, `GREATEST`/`LEAST`, the elements of
+  `ARRAY[…]`, a `VALUES` column and a set-operation column — a bare string literal takes no part in
+  choosing the common type, as in PostgreSQL's `select_common_type`: the other inputs choose it, and
+  when it is a string-native type (category `U`, `D` or `T`: the list above), an enum, an array or
+  a range, the literal is read through that type's input (`22P02` / `22007` / `22008` at the
+  literal when malformed; in a set operation as [host-types.md](host-types.md) §5.3 step 1 reads
+  one), so `COALESCE(date_col, '2024-01-01')` is a `date` and `ARRAY['…'::uuid, '…']` a `uuid[]`.
+  It is read once, when the statement is resolved, and costs and renders (`EXPLAIN`) as that
+  literal written with its type does; a set-operation arm's rows take the resolved value as they
+  arrive, which costs nothing for a constant and the clock read for `'today'` and its kin (date.md §6).
+  When the common type is numeric or boolean the literal stays `text` and the site's `42804`
+  stands (`COALESCE(1, '2')`, `ARRAY[1, '2']`: the strictness above), and beside a `text` or
+  `bpchar` input the built-in text unification is unchanged; inputs that are all bare literals
+  are `text`, as before. A host type among the inputs takes the same step (host-types.md §5.3).
+  This reverses the earlier divergence, which unified these sites without the literal
+  ([layout-classes.md](layout-classes.md) §13.4: a built-in type answers as a host type does).
+  Only a *literal* adapts: a text-typed expression (a
   text column, `||`, a subquery) stored into a string-native column is `42804`, as in PostgreSQL
   ([grammar.md](grammar.md) §24). So `type 'string'` admits the *explicit* spelling of a
   text→scalar cast without weakening the implicit rules.

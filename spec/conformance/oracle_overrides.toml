@@ -2418,3 +2418,43 @@ reason = "jed reports an unconvertible pair at a type-unification position as 42
 file = "types/bytea_preloaded.test"
 sql = "EXPLAIN SELECT l.id, r.id FROM l JOIN r ON l.a = r.a"
 reason = "jed's EXPLAIN is its own plan, estimate and cost output (cost.md, planner.md), not PostgreSQL's: the record pins that an equijoin on bytea[] keys stays a Hash Join now that bytea is a preloaded type (layout-classes.md §13.7 item 7). The join's rows are oracle-checked by the next record."
+
+# --- a bare string literal at a common-type site (types/common_type_literal.test, types.md §5) -----
+# The literal takes no part in choosing the common type and is read as a string-native, enum, array
+# or range common type, as in PostgreSQL. A numeric or boolean common type keeps it text: a bare
+# string never becomes a number or a boolean in jed (types.md §5 "Strictness is preserved").
+
+[[override]]
+file = "types/common_type_literal.test"
+sql = "SELECT NOT 'true'"
+reason = "jed: a bare string literal never becomes a boolean (types.md §5, strictness), so NOT over it is 42804. PostgreSQL resolves the unknown literal as the boolean operand and returns false. A standing, documented divergence (grammar.md §36: NOT is read as itself, not as a typed literal's type)."
+
+[[override]]
+file = "types/common_type_literal.test"
+sql = "SELECT COALESCE(1, '2')"
+reason = "jed: a bare string literal never becomes a number (types.md §5, strictness): at a common-type site it is read as the common type only when that type is string-native, an enum, an array or a range, so beside an integer it stays text and the site's 42804 stands. PostgreSQL resolves the unknown literal to the integer common type and returns a value. A standing, documented divergence."
+
+[[override]]
+file = "types/common_type_literal.test"
+sql = "SELECT ARRAY[1, '2']"
+reason = "jed: a bare string literal never becomes a number (types.md §5, strictness): at a common-type site it is read as the common type only when that type is string-native, an enum, an array or a range, so beside an integer it stays text and the site's 42804 stands. PostgreSQL resolves the unknown literal to the integer common type and returns a value. A standing, documented divergence."
+
+[[override]]
+file = "types/common_type_literal.test"
+sql = "SELECT CASE WHEN true THEN 1 ELSE '2' END"
+reason = "jed: a bare string literal never becomes a number (types.md §5, strictness): at a common-type site it is read as the common type only when that type is string-native, an enum, an array or a range, so beside an integer it stays text and the site's 42804 stands. PostgreSQL resolves the unknown literal to the integer common type and returns a value. A standing, documented divergence."
+
+[[override]]
+file = "types/common_type_literal.test"
+sql = "SELECT 1 UNION SELECT '2'"
+reason = "jed: a bare string literal never becomes a number (types.md §5, strictness): at a common-type site it is read as the common type only when that type is string-native, an enum, an array or a range, so beside an integer it stays text and the site's 42804 stands. PostgreSQL resolves the unknown literal to the integer common type and returns a value. A standing, documented divergence."
+
+[[override]]
+file = "types/common_type_literal.test"
+sql = "SELECT * FROM (VALUES (1), ('2')) v(x)"
+reason = "jed: a bare string literal never becomes a number (types.md §5, strictness): at a common-type site it is read as the common type only when that type is string-native, an enum, an array or a range, so beside an integer it stays text and the site's 42804 stands. PostgreSQL resolves the unknown literal to the integer common type and returns a value. A standing, documented divergence."
+
+[[override]]
+file = "types/common_type_literal.test"
+sql = "SELECT COALESCE(true, 'false')"
+reason = "jed: a bare string literal never becomes a boolean (types.md §5, strictness), so it stays text beside a boolean and the site's 42804 stands. PostgreSQL resolves the unknown literal to boolean and returns a value. A standing, documented divergence."

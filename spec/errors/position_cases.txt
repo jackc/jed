@@ -1594,6 +1594,44 @@ run: SELECT 1 UNION SELECT 2 UNION SELECT 'a'::text
 code: 42804
 position: 38
 
+# A bare string literal read as a string-native, array or range common type (types.md §5): a
+# malformed one is its type's input error, at the literal.
+
+case: COALESCE literal read as date
+run: SELECT COALESCE('2020-01-01'::date, 'garbage')
+code: 22007
+position: 37
+
+case: ARRAY literal read as date
+run: SELECT ARRAY['2020-01-01'::date, 'garbage']
+code: 22007
+position: 34
+
+case: CASE literal read as date
+run: SELECT CASE WHEN true THEN '2020-01-01'::date ELSE 'garbage' END
+code: 22007
+position: 52
+
+case: VALUES literal read as date
+run: SELECT * FROM (VALUES ('2020-01-01'::date), ('garbage')) v(d)
+code: 22007
+position: 46
+
+case: UNION literal column read as date
+run: SELECT '2020-01-01'::date UNION SELECT 'garbage'
+code: 22007
+position: 40
+
+case: UNION left literal column read as date
+run: SELECT 'garbage' UNION SELECT '2020-01-01'::date
+code: 22007
+position: 8
+
+case: COALESCE literal read as an array
+run: SELECT COALESCE('{1}'::int[], '{x}')
+code: 22P02
+position: 31
+
 # --- assignments (42804) -------------------------------------------------------------------------
 # A value of the wrong type for its target column points at the value and carries PostgreSQL's
 # assignment hint (error-fields.md §11.7).

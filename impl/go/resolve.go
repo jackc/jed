@@ -4435,13 +4435,13 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
+			// A literal read as the common type (types.md §5) is converted in place either way.
+			resultTypes[last] = types[0]
+			copy(resultTypes[:last], types[1:])
 			if done {
 				unified, hostUnified = u, true
-				resultTypes[last] = types[0]
-				copy(resultTypes[:last], types[1:])
 			}
 		}
-		// A bare string literal result beside an enum one reads as that enum (enum.md §2).
 		if !hostUnified {
 			exprs := make([]exprNode, 0, len(arms)+1)
 			nodes := make([]**rExpr, 0, len(arms)+1)
@@ -4455,9 +4455,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				exprs = append(exprs, exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalNull}})
 			}
 			nodes = append(nodes, &rels)
-			if err := adaptLiteralsToEnum(exprs, nodes, resultTypes); err != nil {
-				return nil, resolvedType{}, err
-			}
 			// bpchar / text results unify by PostgreSQL's rule, which scans the ELSE first
 			// (transformCaseExpr — bpchar.md §5).
 			order := make([]int, 0, len(resultTypes))
@@ -4529,9 +4526,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, err
 		}
 		if !hostUnified {
-			if err := adaptLiteralsToEnum(e.Coalesce, argNodePtrs(args), argTypes); err != nil {
-				return nil, resolvedType{}, err
-			}
 			adaptBpcharArms(e.Coalesce, argNodePtrs(args), argTypes, identityOrder(len(args)))
 			unified, err = unifyCaseTypes(argTypes, "COALESCE types must be compatible")
 			if err != nil {
@@ -4582,9 +4576,6 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, err
 		}
 		if !hostUnified {
-			if err := adaptLiteralsToEnum(e.GreatestLeast, argNodePtrs(args), argTypes); err != nil {
-				return nil, resolvedType{}, err
-			}
 			adaptBpcharArms(e.GreatestLeast, argNodePtrs(args), argTypes, identityOrder(len(args)))
 			unified, err = unifyCaseTypes(argTypes, strings.ToUpper(name)+" types must be compatible")
 			if err != nil {
@@ -6301,49 +6292,6 @@ func adaptBpcharArms(exprs []exprNode, nodes []**rExpr, types []resolvedType, or
 		}
 		types[i] = resolvedType{kind: target}
 	}
-}
-
-// adaptLiteralsToEnum is PostgreSQL's unknown-literal rule for an enum in a unified expression list —
-// CASE results, COALESCE / GREATEST / LEAST arguments (spec/design/enum.md §2): when an expression of
-// the list is of an enum type, each bare string literal of the list reads as that enum (enum_in, 22P02
-// at the literal for no such label), so the list unifies to the enum. exprs, nodes and types are
-// parallel.
-func adaptLiteralsToEnum(exprs []exprNode, nodes []**rExpr, types []resolvedType) error {
-	var et *enumType
-	for _, t := range types {
-		if t.kind == rtEnum {
-			et = t.enum
-			break
-		}
-		if t.kind == rtHost {
-			// A host type reads each bare string literal by its input (host-types.md §3).
-			for i, e := range exprs {
-				if e.Kind == exprLiteral && e.Literal != nil && e.Literal.Kind == literalText {
-					node, err := hostLiteralConst(t.host, e)
-					if err != nil {
-						return err
-					}
-					*nodes[i] = node
-					types[i] = t
-				}
-			}
-			return nil
-		}
-	}
-	if et == nil {
-		return nil
-	}
-	for i, e := range exprs {
-		if e.Kind == exprLiteral && e.Literal != nil && e.Literal.Kind == literalText {
-			l, err := et.parse(e.Literal.Str)
-			if err != nil {
-				return positionError(err, e.Pos)
-			}
-			*nodes[i] = &rExpr{kind: reConstEnum, cEnum: l}
-			types[i] = resolvedType{kind: rtEnum, enum: et}
-		}
-	}
-	return nil
 }
 
 // identityOrder is 0, 1, …, n-1 — the scan order of a COALESCE / GREATEST / LEAST argument list.

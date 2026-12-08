@@ -2265,7 +2265,7 @@ func (db *engine) planSetOp(so *setOp, parent *scope, ctes []*cteBinding, ptypes
 	for i := range columnTypes {
 		// A host-registered type among the two columns unifies by select_common_type, each arm's
 		// values converted to it at execution (host-types.md §5.3).
-		if t, lc, rc, done, err := db.unifyHostSetopColumn(so, i, lhs.columnTypes()[i], rhs.columnTypes()[i], ptypes); err != nil {
+		if t, lc, rc, done, err := db.unifyHostSetopColumn(so, i, lhs.columnTypes()[i], rhs.columnTypes()[i], parent, ptypes); err != nil {
 			return nil, err
 		} else if done {
 			columnTypes[i] = t
@@ -2277,17 +2277,7 @@ func (db *engine) planSetOp(so *setOp, parent *scope, ctes []*cteBinding, ptypes
 			}
 			continue
 		}
-		// A string-literal column facing an enum column takes the enum (PostgreSQL's unknown
-		// literal, spec/design/enum.md §2); its text is read at execution.
 		l, r := lhs.columnTypes()[i], rhs.columnTypes()[i]
-		if l.kind == rtEnum && r.kind == rtText && outputColumnIsStringLiteral(so.Rhs, i) {
-			columnTypes[i] = l
-			continue
-		}
-		if l.kind == rtText && r.kind == rtEnum && outputColumnIsStringLiteral(so.Lhs, i) {
-			columnTypes[i] = r
-			continue
-		}
 		// A string-literal column facing a bpchar one adapts to bpchar (an unknown literal is
 		// skipped by select_common_type — bpchar.md §5).
 		if l.kind == rtText && r.kind == rtBpchar && outputColumnIsStringLiteral(so.Lhs, i) {
@@ -2372,23 +2362,44 @@ func (db *engine) planSetOp(so *setOp, parent *scope, ctes []*cteBinding, ptypes
 }
 
 // unifyHostSetopColumn is host-types.md §5.3 for output column i of a set operation whose arms'
-// column types are l and r: done=false when it does not apply (no host-registered type among them).
-// Otherwise it returns the common type and each arm's conversion to it. A bare string literal column
-// is unknown-typed and read by the common type's input; a failure is located at the arm's column.
-func (db *engine) unifyHostSetopColumn(so *setOp, i int, l, r resolvedType, ptypes *paramTypes) (resolvedType, setopConvert, setopConvert, bool, error) {
+// column types are l and r: done=false when it does not apply (no host-registered type among them,
+// and no bare string literal column read as the other arm's built-in type). Otherwise it returns
+// the common type and each arm's conversion to it. A bare string literal column is unknown-typed
+// and read by the common type's input; a failure is located at the arm's column.
+func (db *engine) unifyHostSetopColumn(so *setOp, i int, l, r resolvedType, parent *scope, ptypes *paramTypes) (resolvedType, setopConvert, setopConvert, bool, error) {
 	types := []resolvedType{l, r}
 	literal := []bool{
 		l.kind == rtText && outputColumnIsStringLiteral(so.Lhs, i),
 		r.kind == rtText && outputColumnIsStringLiteral(so.Rhs, i),
 	}
+	arms := []queryExpr{so.Lhs, so.Rhs}
 	if !hostUnifyApplies(types, literal) {
-		return resolvedType{}, setopConvert{}, setopConvert{}, false, nil
+		// With no host-registered type, a literal column beside a string-native, enum, array or
+		// range column is read as that type (types.md §5): resolved here, its error located at the
+		// literal, and the value replacing each of the arm's rows' text when they arrive.
+		common, ok := builtinLiteralCommon(types, literal, commonType)
+		if !ok {
+			return resolvedType{}, setopConvert{}, setopConvert{}, false, nil
+		}
+		var conv [2]setopConvert
+		for k := range types {
+			if !literal[k] {
+				continue
+			}
+			s := &scope{parent: parent, catalog: db, allowSubquery: true}
+			item := outputColumnUnknownItem(arms[k], i)
+			node, _, err := adaptLiteralToCommon(s, item.Expr, common, &aggCtx{}, ptypes)
+			if err != nil {
+				return resolvedType{}, setopConvert{}, setopConvert{}, true, positionError(err, exprLocation(item.Expr))
+			}
+			conv[k] = setopConvert{literal: node}
+		}
+		return common, conv[0], conv[1], true, nil
 	}
 	var reg *hostRegistry
 	if db.session.env != nil {
 		reg = db.session.env.hosts
 	}
-	arms := []queryExpr{so.Lhs, so.Rhs}
 	common, fail := selectHostCommonType(reg, types, literal, commonType)
 	if fail != nil {
 		mismatch := func(a, b resolvedType) error {
@@ -2418,22 +2429,37 @@ func (db *engine) unifyHostSetopColumn(so *setOp, i int, l, r resolvedType, ptyp
 	return common, conv[0], conv[1], true, nil
 }
 
-// setopConvert is one arm column's conversion to a set operation's host common type (host-types.md
-// §5.3): a registered implicit cast's function (cast), or a bare string literal column read by the
-// type's input (input). The zero value converts nothing.
+// setopConvert is one arm column's conversion to a set operation's common type (host-types.md
+// §5.3): a registered implicit cast's function (cast), a bare string literal column read by a host
+// type's input (input), or one read as a built-in type at resolve (literal, the resolved literal,
+// types.md §5). The zero value converts nothing.
 type setopConvert struct {
-	cast  bool
-	fn    int
-	input *hostTypeEntry
+	cast    bool
+	fn      int
+	input   *hostTypeEntry
+	literal *rExpr
 }
 
-// applySetopConverts converts an arm's rows in place by its columns' host conversions, in row order:
+// applySetopConverts converts an arm's rows in place by its columns' conversions, in row order:
 // each non-NULL value of a cast column is charged the cast function's declared cost before its call,
 // as an element of an array cast is (host-types.md §5.3); a literal column's text is read by the
-// type's input. Every cast column's run prefetches in chunks (extensibility.md §4.2.1).
-func applySetopConverts(reg *hostRegistry, conv []setopConvert, rows [][]Value, m *costMeter) error {
+// host type's input, or replaced by the literal resolved as the built-in type, evaluated for each
+// row as the arm's item would be had it been written of that type (free for a constant). Every cast
+// column's run prefetches in chunks (extensibility.md §4.2.1).
+func applySetopConverts(reg *hostRegistry, conv []setopConvert, rows [][]Value, env *evalEnv, m *costMeter) error {
 	for pos, c := range conv {
 		switch {
+		case c.literal != nil:
+			for _, row := range rows {
+				if row[pos].kind != ValText {
+					continue
+				}
+				v, err := c.literal.eval(nil, env, m)
+				if err != nil {
+					return err
+				}
+				row[pos] = v
+			}
 		case c.cast:
 			hf := reg.function(c.fn)
 			run := newHostValueRun(hf)
@@ -2492,11 +2518,15 @@ func (db *engine) execSetOpPlan(plan *setOpPlan, outer []storedRow, params []Val
 	meter := db.session.newMeter()
 	meter.Accrued = left.cost + right.cost
 	if plan.lhsConvert != nil {
-		reg := db.session.env.hosts
-		if err := applySetopConverts(reg, plan.lhsConvert, left.rows, meter); err != nil {
+		var reg *hostRegistry
+		if db.session.env != nil {
+			reg = db.session.env.hosts
+		}
+		env := &evalEnv{exec: db, params: params, outer: outer, rng: newStmtRng(), ctes: ctes}
+		if err := applySetopConverts(reg, plan.lhsConvert, left.rows, env, meter); err != nil {
 			return selectResult{}, err
 		}
-		if err := applySetopConverts(reg, plan.rhsConvert, right.rows, meter); err != nil {
+		if err := applySetopConverts(reg, plan.rhsConvert, right.rows, env, meter); err != nil {
 			return selectResult{}, err
 		}
 	}
@@ -2636,45 +2666,13 @@ func (db *engine) planValues(rows [][]*exprNode, parent *scope, ctes []*cteBindi
 			colTypes[ci] = u
 			continue
 		}
+		// A bare string literal read as the column's string-native, enum, array or range type
+		// (types.md §5) was converted in place.
+		for ri := range rows {
+			cellTypes[ri][ci] = types[ri]
+		}
 		for ri, row := range rows {
 			val, node, ty := row[ci], resolvedRows[ri][ci], cellTypes[ri][ci]
-			// An enum column reads a bare string literal by enum_in (spec/design/enum.md §2), in
-			// either order: a literal after the column became an enum adapts at once, and an enum
-			// after literal-only rows adapts those rows.
-			if ri > 0 {
-				isText := val.Kind == exprLiteral && val.Literal != nil && val.Literal.Kind == literalText
-				if colTypes[ci].kind == rtEnum && isText {
-					l, err := colTypes[ci].enum.parse(val.Literal.Str)
-					if err != nil {
-						return nil, positionError(err, val.Pos)
-					}
-					node = &rExpr{kind: reConstEnum, cEnum: l}
-					ty = colTypes[ci]
-				} else if ty.kind == rtEnum && colTypes[ci].kind == rtText {
-					allLiteral := true
-					for _, prev := range rows[:ri] {
-						pv := prev[ci]
-						if pv.Kind != exprLiteral || pv.Literal == nil ||
-							(pv.Literal.Kind != literalText && pv.Literal.Kind != literalNull) {
-							allLiteral = false
-							break
-						}
-					}
-					if allLiteral {
-						for pi, prev := range rows[:ri] {
-							pv := prev[ci]
-							if pv.Literal.Kind == literalText {
-								l, err := ty.enum.parse(pv.Literal.Str)
-								if err != nil {
-									return nil, positionError(err, pv.Pos)
-								}
-								resolvedRows[pi][ci] = &rExpr{kind: reConstEnum, cEnum: l}
-							}
-						}
-						colTypes[ci] = ty
-					}
-				}
-			}
 			if ri == 0 {
 				colTypes[ci] = ty
 			} else if ty.kind == rtBpchar && colTypes[ci].kind == rtText && allStringLiterals(rows[:ri], ci) {
@@ -2977,20 +2975,6 @@ func scalarForParamHint(rt resolvedType) *scalarType {
 // actually changed are touched.
 func coerceSetopRows(rows [][]Value, from, to []resolvedType) error {
 	for i := range to {
-		// A string-literal column of one operand unified with an enum column of the other reads its
-		// text by enum_in (spec/design/enum.md §2).
-		if from[i].kind == rtText && to[i].kind == rtEnum {
-			for r := range rows {
-				if rows[r][i].kind == ValText {
-					l, err := to[i].enum.parse(rows[r][i].str())
-					if err != nil {
-						return err
-					}
-					rows[r][i] = enumValue(l)
-				}
-			}
-			continue
-		}
 		widens := (from[i].kind == rtInt && to[i].kind == rtDecimal) ||
 			(from[i].kind == rtFloat32 && to[i].kind == rtFloat64) ||
 			(from[i].kind == rtText && to[i].kind == rtBpchar) ||

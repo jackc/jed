@@ -223,7 +223,7 @@ export function adoptContainerParam(
 // adaptStringLiteralToContainer folds the bare string literal text as a value of the array or range
 // type other, through array_in / range_in (22P02 on malformed input, positioned at the literal).
 // null when other is neither.
-function adaptStringLiteralToContainer(
+export function adaptStringLiteralToContainer(
   scope: Scope,
   text: string,
   loc: SrcLoc | undefined,

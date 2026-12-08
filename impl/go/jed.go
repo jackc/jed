@@ -835,6 +835,7 @@ var supportedCapabilities = []string{
 	"expr.case",
 	"expr.coalesce",
 	"expr.greatest_least",
+	"expr.common_type_literal",
 	"expr.nullif",
 	// Cost-accounting seam — the harness asserts the deterministic, cross-core-identical
 	// accrued cost via the `# cost:` directive (CLAUDE.md §13).

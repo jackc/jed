@@ -44,7 +44,6 @@ import {
   rtName,
 } from "./executor.ts";
 import { classifyComparable } from "./kernels.ts";
-import { hostLiteralConst } from "./host_resolve.ts";
 import { BYTEA_HOST } from "./host_type.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { typeCanonicalName } from "./types.ts";
@@ -65,7 +64,7 @@ import {
   rangeOverright,
   rangeUnion,
 } from "./range.ts";
-import { atPosition, engineError } from "./errors.ts";
+import { engineError } from "./errors.ts";
 import { assignmentError, storeValue, typeError } from "./store.ts";
 import type { InputZone, ZoneRef } from "./timezone.ts";
 import { valueCmp } from "./window.ts";
@@ -816,41 +815,6 @@ export function mismatchLocation(
   return undefined;
 }
 
-// adaptLiteralsToEnum is PostgreSQL's unknown-literal rule for an enum in a unified expression list —
-// CASE results, COALESCE / GREATEST / LEAST arguments (spec/design/enum.md §2): when an expression of
-// the list is of an enum type, each bare string literal of the list reads as that enum (enum_in,
-// 22P02 at the literal for no such label), so the list unifies to the enum. exprs, nodes and types
-// are parallel; nodes and types are updated in place.
-export function adaptLiteralsToEnum(
-  exprs: readonly Expr[],
-  nodes: RExpr[],
-  types: ResolvedType[],
-): void {
-  const found = types.find((t) => t.kind === "enum" || t.kind === "host");
-  if (found === undefined) return;
-  if (found.kind === "host") {
-    // A host type reads each bare string literal by its input (host-types.md §3).
-    for (let i = 0; i < exprs.length; i++) {
-      const e = exprs[i]!;
-      if (e.kind === "literal" && e.literal.kind === "text") {
-        nodes[i] = hostLiteralConst(found.t, e);
-        types[i] = found;
-      }
-    }
-    return;
-  }
-  if (found.kind !== "enum") return;
-  const t = found.t;
-  for (let i = 0; i < exprs.length; i++) {
-    const e = exprs[i]!;
-    if (e.kind === "literal" && e.literal.kind === "text") {
-      const text = e.literal.text;
-      nodes[i] = { kind: "constEnum", value: atPosition(e.loc, () => t.parse(text)) };
-      types[i] = found;
-    }
-  }
-}
-
 export function unifyCaseTypes(arms: ResolvedType[], mismatch: string): ResolvedType {
   let acc: ResolvedType | null = null;
   for (const t of arms) {
@@ -1058,15 +1022,6 @@ export function coerceSetopRows(rows: Value[][], from: ResolvedType[], to: Resol
   for (let i = 0; i < to.length; i++) {
     const f = from[i]!;
     const t = to[i]!;
-    // A string-literal column of one operand unified with an enum column of the other reads its
-    // text by enum_in (spec/design/enum.md §2).
-    if (f.kind === "text" && t.kind === "enum") {
-      for (const row of rows) {
-        const v = row[i]!;
-        if (v.kind === "text") row[i] = { kind: "enum", e: t.t.parse(v.text) };
-      }
-      continue;
-    }
     const widens =
       (f.kind === "int" && t.kind === "decimal") ||
       (f.kind === "float" && f.ty === "f32" && t.kind === "float" && t.ty === "f64") ||

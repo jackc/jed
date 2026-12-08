@@ -83,6 +83,7 @@ import type { OnCommitAction } from "./catalog.ts";
 import { EngineError, engineError } from "./errors.ts";
 import { intervalQualifierByName } from "./interval.ts";
 import { lex, lexWithPositions } from "./lexer.ts";
+import { RESERVED_KEYWORDS } from "./pg_keywords_gen.ts";
 import type { Token, TokenKind } from "./token.ts";
 
 const I64_MIN = -9223372036854775808n;
@@ -95,6 +96,12 @@ const INTERVAL_FIELDS = ["year", "month", "day", "hour", "minute", "second"];
 // identifier (exact) — spec/design/grammar.md §3.
 function isIdentKind(k: TokenKind | undefined): boolean {
   return k === "word" || k === "quotedIdent";
+}
+
+// isReservedWord reports a bare word PostgreSQL reserves (pg_keywords.toml's `reserved` rows), which
+// never heads a typed literal (grammar.md §36). A quoted identifier is a name, never the keyword.
+function isReservedWord(t: Token): boolean {
+  return t.kind === "word" && RESERVED_KEYWORDS.has(t.word!);
 }
 
 // identName is the name an identifier token spells (a bare word's folded text, a quoted
@@ -6232,11 +6239,11 @@ class Parser {
       }
     }
     const tlKw = this.peekKeyword();
+    // A word PostgreSQL reserves never heads a typed literal (true/false/null are their own value
+    // literals; `CASE 'x' WHEN …` is a CASE), while a quoted identifier always may (grammar.md §36).
     if (
       isIdentKind(this.peek().kind) &&
-      tlKw !== "null" &&
-      tlKw !== "true" &&
-      tlKw !== "false" &&
+      !isReservedWord(this.peek()) &&
       this.tokens[this.pos + 1]?.kind === "str"
     )
       return this.parseTypedLiteral();
@@ -6507,12 +6514,11 @@ class Parser {
   }
 
   // atTypmodLiteral reports whether a `type(p[, s]) '…'` typed literal starts at the cursor: a
-  // type-naming word, `(`, one or two integers, `)`, then a string (grammar.md §36). true/false/null
-  // are excluded, as for `type '…'`.
+  // type-naming word, `(`, one or two integers, `)`, then a string (grammar.md §36). A reserved word
+  // is excluded, as for `type '…'`.
   private atTypmodLiteral(): boolean {
+    if (!isIdentKind(this.peek().kind) || isReservedWord(this.peek())) return false;
     const kw = this.peekKeyword();
-    if (!isIdentKind(this.peek().kind) || kw === "null" || kw === "true" || kw === "false")
-      return false;
     const kind = (i: number) => this.tokens[this.pos + i]?.kind;
     // An argument is an integer, optionally negated (`numeric(3, -2) '…'`): the index past it.
     const intAt = (i: number): number =>

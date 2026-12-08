@@ -2755,7 +2755,7 @@ pub(crate) fn adopt_container_param(
 /// Fold the bare string literal `s` as a value of the array or range type `other`, through
 /// `array_in` / `range_in` (22P02 on malformed input, positioned at the literal). `None` when `other`
 /// is neither.
-fn adapt_string_literal_to_container(
+pub(crate) fn adapt_string_literal_to_container(
     scope: &Scope,
     s: &str,
     pos: SrcPos,
@@ -8387,26 +8387,11 @@ fn resolve_node(
                     agg,
                     params,
                 )?;
-                if u.is_some() {
-                    result_types[last] = types[0].clone();
-                    result_types[..last].clone_from_slice(&types[1..]);
-                }
+                // A literal read as the common type (types.md §5) is converted in place either way.
+                result_types[last] = types[0].clone();
+                result_types[..last].clone_from_slice(&types[1..]);
                 u
             };
-            // A bare string literal result beside an enum one reads as that enum (enum.md §2), and
-            // beside a host one (uuid included) by that type's input (host-types.md §3).
-            if host_unified.is_none()
-                && result_types
-                    .iter()
-                    .any(|t| matches!(t, ResolvedType::Enum(_) | ResolvedType::Host(_)))
-            {
-                let null = Expr::Literal(Literal::Null, SrcPos::NONE);
-                let mut exprs: Vec<&Expr> = whens.iter().map(|(_, res)| res).collect();
-                exprs.push(els.as_deref().unwrap_or(&null));
-                let mut nodes: Vec<&mut RExpr> = arms.iter_mut().map(|(_, r)| r).collect();
-                nodes.push(&mut rels);
-                adapt_literals_to_enum(&exprs, &mut nodes, &mut result_types)?;
-            }
             // bpchar / text results unify by PostgreSQL's rule, which scans the ELSE first
             // (transformCaseExpr — bpchar.md §5).
             if host_unified.is_none() && result_types.contains(&ResolvedType::Bpchar) {
@@ -8496,11 +8481,6 @@ fn resolve_node(
             let unified = match host_unified {
                 Some(u) => u,
                 None => {
-                    adapt_literals_to_enum(
-                        &exprs,
-                        &mut rargs.iter_mut().collect::<Vec<_>>(),
-                        &mut arg_types,
-                    )?;
                     let order: Vec<usize> = (0..args.len()).collect();
                     adapt_bpchar_arms(
                         &exprs,
@@ -8576,11 +8556,6 @@ fn resolve_node(
             let unified = match host_unified {
                 Some(u) => u,
                 None => {
-                    adapt_literals_to_enum(
-                        &exprs,
-                        &mut rargs.iter_mut().collect::<Vec<_>>(),
-                        &mut arg_types,
-                    )?;
                     let order: Vec<usize> = (0..args.len()).collect();
                     adapt_bpchar_arms(
                         &exprs,

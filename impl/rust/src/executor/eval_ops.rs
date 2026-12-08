@@ -876,49 +876,6 @@ fn common_record(x: &CompositeRType, y: &CompositeRType) -> Option<Box<Composite
     Some(Box::new(CompositeRType { name: None, fields }))
 }
 
-/// Unify a CASE's result-arm types — or a COALESCE's (grammar.md §51) or GREATEST/LEAST's (§52)
-/// argument types — into one common type by folding `common_type`; NULL-typed arms are skipped, an
-/// all-NULL list is `text` (PostgreSQL's unknown rule), and a pair with no common type is 42804 with
-/// the caller's form-specific `mismatch` message.
-/// PostgreSQL's unknown-literal rule for an enum in a unified expression list — CASE results,
-/// COALESCE / GREATEST / LEAST arguments (spec/design/enum.md §2): when an expression of the list
-/// is of an enum type, each bare string literal of the list reads as that enum (`enum_in`, `22P02`
-/// at the literal for no such label), so the list unifies to the enum. `exprs`, `nodes` and `types`
-/// are parallel.
-pub(crate) fn adapt_literals_to_enum(
-    exprs: &[&Expr],
-    nodes: &mut [&mut RExpr],
-    types: &mut [ResolvedType],
-) -> Result<()> {
-    let Some(found) = types.iter().find_map(|t| match t {
-        ResolvedType::Enum(_) | ResolvedType::Host(_) => Some(t.clone()),
-        _ => None,
-    }) else {
-        return Ok(());
-    };
-    let t = match found {
-        ResolvedType::Enum(e) => e,
-        ResolvedType::Host(h) => {
-            // A host type reads each bare string literal by its input (host-types.md §3).
-            for (i, e) in exprs.iter().enumerate() {
-                if let Expr::Literal(Literal::Text(_), _) = e {
-                    *nodes[i] = host_literal_const(&h, e)?;
-                    types[i] = ResolvedType::Host(h.clone());
-                }
-            }
-            return Ok(());
-        }
-        _ => unreachable!("only an enum or host type is found"),
-    };
-    for (i, e) in exprs.iter().enumerate() {
-        if let Expr::Literal(Literal::Text(s), pos) = e {
-            *nodes[i] = RExpr::ConstEnum(t.parse(s).map_err(|e| e.with_position(pos.0))?);
-            types[i] = ResolvedType::Enum(t.clone());
-        }
-    }
-    Ok(())
-}
-
 /// Unify bpchar and text arms of a CASE / COALESCE / GREATEST / LEAST (spec/design/bpchar.md §5):
 /// when the arms are all text / bpchar / NULL and at least one is bpchar, the common type is the
 /// type of the FIRST arm in `order` that is not a bare string literal (PostgreSQL's
@@ -968,6 +925,10 @@ pub(crate) fn adapt_bpchar_arms(
     Ok(())
 }
 
+/// Unify a CASE's result-arm types — or a COALESCE's (grammar.md §51) or GREATEST/LEAST's (§52)
+/// argument types — into one common type by folding `common_type`; NULL-typed arms are skipped, an
+/// all-NULL list is `text` (PostgreSQL's unknown rule), and a pair with no common type is 42804 with
+/// the caller's form-specific `mismatch` message.
 pub(crate) fn unify_case_types(arms: &[ResolvedType], mismatch: &str) -> Result<ResolvedType> {
     let mut acc: Option<ResolvedType> = None;
     for t in arms.iter().filter(|t| **t != ResolvedType::Null) {
@@ -1120,16 +1081,6 @@ pub(crate) fn coerce_setop_rows(
     to: &[ResolvedType],
 ) -> Result<()> {
     for (i, (f, t)) in from.iter().zip(to.iter()).enumerate() {
-        // A string-literal column of one operand unified with an enum column of the other reads
-        // its text by `enum_in` (spec/design/enum.md §2).
-        if let (ResolvedType::Text, ResolvedType::Enum(e)) = (f, t) {
-            for row in rows.iter_mut() {
-                if let Value::Text(s) = &row[i] {
-                    row[i] = Value::Enum(e.parse(s)?);
-                }
-            }
-            continue;
-        }
         let widens = matches!(
             (f, t),
             (ResolvedType::Int(_), ResolvedType::Decimal)

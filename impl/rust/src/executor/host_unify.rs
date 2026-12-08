@@ -243,9 +243,9 @@ fn convert_to_common(
     (false, false)
 }
 
-/// Read a bare string literal as the common type: a host type's input, or the literal resolved in
-/// that type's context.
-fn adapt_literal_to_common(
+/// Read a bare string literal as the common type: a host type's input, an enum's, array's or
+/// range's input, or the literal resolved in that type's context.
+pub(crate) fn adapt_literal_to_common(
     scope: &Scope,
     e: &Expr,
     to: &ResolvedType,
@@ -259,6 +259,18 @@ fn adapt_literal_to_common(
                 unreachable!("a literal input is a bare string literal")
             };
             Ok((RExpr::ConstText(s.clone()), ResolvedType::Text))
+        }
+        ResolvedType::Enum(_) | ResolvedType::Array(_) | ResolvedType::Range(_) => {
+            let Expr::Literal(Literal::Text(s), pos) = e else {
+                unreachable!("a literal input is a bare string literal")
+            };
+            match adapt_string_literal_to_container(scope, s, *pos, to, params)? {
+                Some(out) => Ok(out),
+                None => Err(EngineError::new(
+                    SqlState::CannotCoerce,
+                    format!("could not convert type text to {}", to.type_name()),
+                )),
+            }
         }
         _ => {
             let (node, t) = resolve(scope, e, ctx_of(to), agg, params)?;
@@ -286,9 +298,43 @@ pub(crate) fn literal_mask(exprs: &[&Expr]) -> Option<Vec<bool>> {
     marks.contains(&true).then_some(marks)
 }
 
+/// Whether a bare string literal at a common-type site is read as the common type `t` (types.md
+/// §5): a string-native type (category `U`, `D` or `T`), an enum, an array or a range. A numeric or
+/// boolean common type keeps the literal text (the site's 42804), and text and bpchar unify by their
+/// own rule.
+pub(crate) fn literal_adapts_to(t: &ResolvedType) -> bool {
+    matches!(type_category(t).0, b'U' | b'D' | b'T' | b'E' | b'A' | b'R')
+}
+
+/// The type the bare string literals among a site's inputs are read as when no host-registered type
+/// is among them (types.md §5; host-types.md §5.3 step 1): the form's built-in rule folded over the
+/// other inputs, a bare NULL taking no part, when `literal_adapts_to` it. `None` when there is no
+/// literal, no other typed input, the others do not unify (the form's own rule then reports it) or
+/// the common type keeps the literal text.
+pub(crate) fn builtin_literal_common(
+    types: &[ResolvedType],
+    literal: Option<&[bool]>,
+    builtin: BuiltinUnify,
+) -> Option<ResolvedType> {
+    let literal = literal?;
+    let mut common: Option<ResolvedType> = None;
+    for (i, t) in types.iter().enumerate() {
+        if literal[i] || matches!(t, ResolvedType::Null) {
+            continue;
+        }
+        common = Some(match common {
+            None => t.clone(),
+            Some(c) => builtin(&c, t)?,
+        });
+    }
+    common.filter(literal_adapts_to)
+}
+
 /// §5.3 for a form whose inputs are resolved nodes (`CASE`, `COALESCE`, `GREATEST`/`LEAST`,
 /// `ARRAY[…]`, a `VALUES` column): `exprs`, `nodes` and `types` are parallel and in PostgreSQL's scan
-/// order. `Ok(None)` (nothing changed) when §5.3 does not apply. Otherwise each input not of the
+/// order. `Ok(None)` when §5.3 does not apply, the form's built-in rule then deciding: each bare
+/// string literal is first read in place as the built-in common type of the other inputs when that
+/// type takes one (`builtin_literal_common`), `types` updated. Otherwise each input not of the
 /// common type is converted in place (a literal read as the common type, a host value wrapped in its
 /// implicit cast) and `types` updated; a failure is located at its input.
 #[allow(clippy::too_many_arguments)]
@@ -305,6 +351,19 @@ pub(crate) fn unify_host_inputs(
 ) -> Result<Option<ResolvedType>> {
     let literal = literal_mask(exprs);
     if !host_unify_applies(types, literal.as_deref()) {
+        let Some(common) = builtin_literal_common(types, literal.as_deref(), builtin) else {
+            return Ok(None);
+        };
+        let literal = literal.expect("a literal input");
+        for i in 0..types.len() {
+            if !literal[i] || types[i] == common {
+                continue;
+            }
+            let (node, t) = adapt_literal_to_common(scope, exprs[i], &common, agg, params)
+                .map_err(|e| e.with_position(exprs[i].location().0))?;
+            *nodes[i] = node;
+            types[i] = t;
+        }
         return Ok(None);
     }
     let registry = host_registry(scope);

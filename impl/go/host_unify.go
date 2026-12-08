@@ -153,8 +153,8 @@ func convertToCommon(reg *hostRegistry, node *rExpr, from, to resolvedType) (out
 	return node, false
 }
 
-// adaptLiteralToCommon reads a bare string literal as the common type: a host type's input, or the
-// literal resolved in that type's context.
+// adaptLiteralToCommon reads a bare string literal as the common type: a host type's input, an
+// enum's, array's or range's input, or the literal resolved in that type's context.
 func adaptLiteralToCommon(s *scope, e exprNode, to resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	if to.kind == rtHost {
 		node, err := hostLiteralConst(to.host, e)
@@ -162,6 +162,13 @@ func adaptLiteralToCommon(s *scope, e exprNode, to resolvedType, ag *aggCtx, par
 	}
 	if to.kind == rtText {
 		return &rExpr{kind: reConstText, cText: e.Literal.Str}, to, nil
+	}
+	if to.kind == rtEnum || to.kind == rtArray || to.kind == rtRange {
+		node, t, ok, err := adaptStringLiteralToContainer(s, e.Literal.Str, exprLocation(e), to, params)
+		if err != nil || ok {
+			return node, t, err
+		}
+		return nil, resolvedType{}, newError(CannotCoerce, fmt.Sprintf("could not convert type text to %s", rtName(to)))
 	}
 	ctx := ctxOf(to)
 	node, t, err := resolve(s, e, ctx, ag, params)
@@ -188,14 +195,73 @@ func literalMask(exprs []exprNode) []bool {
 	return out
 }
 
+// literalAdaptsTo reports a common type a bare string literal at a common-type site is read as
+// (types.md §5): a string-native type (category U, D or T), an enum, an array or a range. A numeric
+// or boolean common type keeps the literal text (the site's 42804), and text and bpchar unify by
+// their own rule.
+func literalAdaptsTo(t resolvedType) bool {
+	switch cat, _ := typeCategory(t); cat {
+	case 'U', 'D', 'T', 'E', 'A', 'R':
+		return true
+	}
+	return false
+}
+
+// builtinLiteralCommon is the type the bare string literals among a site's inputs are read as when
+// no host-registered type is among them (types.md §5; host-types.md §5.3 step 1): the form's
+// built-in rule folded over the other inputs, a bare NULL taking no part, when literalAdaptsTo it.
+// ok is false when there is no literal, no other typed input, the others do not unify (the form's
+// own rule then reports it) or the common type keeps the literal text.
+func builtinLiteralCommon(types []resolvedType, literal []bool, builtin builtinUnify) (resolvedType, bool) {
+	if literal == nil {
+		return resolvedType{}, false
+	}
+	var common resolvedType
+	have := false
+	for i, t := range types {
+		if literal[i] || t.kind == rtNull {
+			continue
+		}
+		if !have {
+			common, have = t, true
+			continue
+		}
+		u, ok := builtin(common, t)
+		if !ok {
+			return resolvedType{}, false
+		}
+		common = u
+	}
+	if !have || !literalAdaptsTo(common) {
+		return resolvedType{}, false
+	}
+	return common, true
+}
+
 // unifyHostInputs is §5.3 for a form whose inputs are resolved nodes (CASE, COALESCE,
 // GREATEST/LEAST, ARRAY[…], a VALUES column): exprs, nodes and types are parallel and in
-// PostgreSQL's scan order. done=false (nothing changed) when §5.3 does not apply. Otherwise each
-// input not of the common type is converted in place (a literal read as the common type, a host
-// value wrapped in its implicit cast) and types updated; a failure is located at its input.
+// PostgreSQL's scan order. done=false when §5.3 does not apply, the form's built-in rule then
+// deciding: each bare string literal is first read in place as the built-in common type of the
+// other inputs when that type takes one (builtinLiteralCommon), types updated. Otherwise each input
+// not of the common type is converted in place (a literal read as the common type, a host value
+// wrapped in its implicit cast) and types updated; a failure is located at its input.
 func unifyHostInputs(s *scope, exprs []exprNode, nodes []**rExpr, types []resolvedType, builtin builtinUnify, form string, mismatch func(a, b resolvedType) error, ag *aggCtx, params *paramTypes) (resolvedType, bool, error) {
 	literal := literalMask(exprs)
 	if !hostUnifyApplies(types, literal) {
+		common, ok := builtinLiteralCommon(types, literal, builtin)
+		if !ok {
+			return resolvedType{}, false, nil
+		}
+		for i := range types {
+			if !literal[i] || resolvedTypeEqual(types[i], common) {
+				continue
+			}
+			node, t, err := adaptLiteralToCommon(s, exprs[i], common, ag, params)
+			if err != nil {
+				return resolvedType{}, false, positionError(err, exprLocation(exprs[i]))
+			}
+			*nodes[i], types[i] = node, t
+		}
 		return resolvedType{}, false, nil
 	}
 	reg := hostRegistryOf(s)

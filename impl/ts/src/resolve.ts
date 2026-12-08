@@ -101,7 +101,6 @@ import {
   resolveTypeAndTypmod,
   scalarForParamHint,
   unifyCaseTypes,
-  adaptLiteralsToEnum,
   castLocationDecided,
   castNoopVerdicts,
   commonType,
@@ -3487,28 +3486,13 @@ function resolveCaseExpr(
       ag,
       params,
     );
-    if (hostUnified !== null) {
-      els = nodes[0]!;
-      resultTypes[last] = types[0]!;
-      arms.forEach((arm, i) => {
-        arm.result = nodes[i + 1]!;
-        resultTypes[i] = types[i + 1]!;
-      });
-    }
-  }
-  // A bare string literal result beside an enum one reads as that enum (enum.md §2), and beside a
-  // host one (uuid's included) by that type's input (host-types.md §3).
-  if (hostUnified === null && resultTypes.some((t) => t.kind === "enum" || t.kind === "host")) {
-    const exprs: Expr[] = [
-      ...e.whens.map((w) => w.result),
-      e.els ?? { kind: "literal", literal: { kind: "null" } },
-    ];
-    const nodes: RExpr[] = [...arms.map((a) => a.result), els];
-    adaptLiteralsToEnum(exprs, nodes, resultTypes);
+    // A literal read as the common type (types.md §5) is converted in place either way.
+    els = nodes[0]!;
+    resultTypes[last] = types[0]!;
     arms.forEach((arm, i) => {
-      arm.result = nodes[i]!;
+      arm.result = nodes[i + 1]!;
+      resultTypes[i] = types[i + 1]!;
     });
-    els = nodes[nodes.length - 1]!;
   }
   // bpchar / text results unify by PostgreSQL's rule, which scans the ELSE first (transformCaseExpr
   // — bpchar.md §5).
@@ -3596,7 +3580,6 @@ function resolveCoalesceExpr(
     params,
   );
   if (unified === null) {
-    adaptLiteralsToEnum(e.args, args, argTypes);
     adaptBpcharArms(
       e.args,
       args,
@@ -3667,7 +3650,6 @@ function resolveGreatestLeastExpr(
       params,
     );
     if (unified === null) {
-      adaptLiteralsToEnum(e.args, nodes, types);
       adaptBpcharArms(
         e.args,
         nodes,

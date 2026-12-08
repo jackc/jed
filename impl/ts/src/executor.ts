@@ -24402,7 +24402,15 @@ export class Engine {
       const r = rhs.columnTypes[i]!;
       // A host-registered type among the two columns unifies by select_common_type, each arm's
       // values converted to it at execution (host-types.md §5.3).
-      const host = unifyHostSetopColumn(hostReg, so, i, l, r, ptypes);
+      const host = unifyHostSetopColumn(
+        hostReg,
+        so,
+        i,
+        l,
+        r,
+        new Scope([], this, parent, true),
+        ptypes,
+      );
       if (host !== null) {
         if (host.lhs !== null || host.rhs !== null) {
           if (lhsConvert === null || rhsConvert === null) {
@@ -24414,10 +24422,6 @@ export class Engine {
         }
         return host.type;
       }
-      // A string-literal column facing an enum column takes the enum (PostgreSQL's unknown
-      // literal, spec/design/enum.md §2); its text is read at execution.
-      if (l.kind === "enum" && r.kind === "text" && outputColumnIsStringLiteral(so.rhs, i)) return l;
-      if (l.kind === "text" && r.kind === "enum" && outputColumnIsStringLiteral(so.lhs, i)) return r;
       // A string-literal column facing a bpchar one adapts to bpchar (an unknown literal is skipped
       // by select_common_type — bpchar.md §5).
       if (l.kind === "text" && r.kind === "bpchar" && outputColumnIsStringLiteral(so.lhs, i))
@@ -24528,8 +24532,18 @@ export class Engine {
     meter.accrued = left.cost + right.cost;
     if (plan.lhsConvert !== null && plan.rhsConvert !== null) {
       const reg = this.session.environment.hostFunctions();
-      applySetopConverts(reg, plan.lhsConvert, left.rows, meter);
-      applySetopConverts(reg, plan.rhsConvert, right.rows, meter);
+      const env: EvalEnv = {
+        params,
+        outer,
+        runSubquery: (p, o) => this.execHiddenQueryPlan(p, o, params, ctes),
+        runSubquerySteps: (p, o) => this.execHiddenQueryPlanSteps(p, o, params, ctes),
+        environment: this.session.environment,
+        rng: new StmtRng(),
+        ctes,
+        exec: this,
+      };
+      applySetopConverts(reg, plan.lhsConvert, left.rows, env, meter);
+      applySetopConverts(reg, plan.rhsConvert, right.rows, env, meter);
     }
     coerceSetopRows(left.rows, left.columnTypes, plan.columnTypes);
     coerceSetopRows(right.rows, right.columnTypes, plan.columnTypes);
@@ -24664,45 +24678,16 @@ export class Engine {
         });
         continue;
       }
+      // A bare string literal read as the column's string-native, enum, array or range type
+      // (types.md §5) was converted in place.
+      resolvedRows.forEach((r, ri) => {
+        r[ci] = nodes[ri]!;
+        cellTypes[ri]![ci] = types[ri]!;
+      });
       rows.forEach((row, ri) => {
         const val = row[ci]!;
-        let node = resolvedRows[ri]![ci]!;
-        let type = cellTypes[ri]![ci]!;
-        // An enum column reads a bare string literal by enum_in (spec/design/enum.md §2), in either
-        // order: a literal after the column became an enum adapts at once, and an enum after
-        // literal-only rows adapts those rows.
-        if (ri > 0) {
-          const ct = colTypes[ci]!;
-          if (ct.kind === "enum" && val.kind === "literal" && val.literal.kind === "text") {
-            const text = val.literal.text;
-            node = { kind: "constEnum", value: atPosition(val.loc, () => ct.t.parse(text)) };
-            type = ct;
-          } else if (
-            type.kind === "enum" &&
-            ct.kind === "text" &&
-            rows
-              .slice(0, ri)
-              .every(
-                (r) =>
-                  r[ci]!.kind === "literal" &&
-                  ((r[ci] as Extract<Expr, { kind: "literal" }>).literal.kind === "text" ||
-                    (r[ci] as Extract<Expr, { kind: "literal" }>).literal.kind === "null"),
-              )
-          ) {
-            const et = type.t;
-            for (let pi = 0; pi < ri; pi++) {
-              const pe = rows[pi]![ci]!;
-              if (pe.kind === "literal" && pe.literal.kind === "text") {
-                const text = pe.literal.text;
-                resolvedRows[pi]![ci] = {
-                  kind: "constEnum",
-                  value: atPosition(pe.loc, () => et.parse(text)),
-                };
-              }
-            }
-            colTypes[ci] = type;
-          }
-        }
+        const node = resolvedRows[ri]![ci]!;
+        const type = cellTypes[ri]![ci]!;
         if (ri === 0) colTypes[ci] = type;
         else if (
           type.kind === "bpchar" &&

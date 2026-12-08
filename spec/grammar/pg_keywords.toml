@@ -8,19 +8,20 @@
 # quote_ident('abort') stays bare. Reasoning: ../design/string-functions.md §3 (quote_ident) — read it
 # before editing this file.
 #
-# jed itself reserves no keywords (../design/grammar.md §3). This list exists only so the SQL
-# functions that build identifier text produce PostgreSQL's output byte for byte; it does not affect
-# what jed's parser accepts.
+# jed itself reserves no keywords (../design/grammar.md §3). This list exists so the SQL functions
+# that build identifier text produce PostgreSQL's output byte for byte, and for one parser rule: a
+# `reserved` word never heads a typed string literal (`CASE 'x' …` is a CASE, grammar.md §36).
 #
 # Build-time input to per-language codegen (scripts/gen_keywords.rb → the per-core
-# `QUOTED_KEYWORDS` table); never parsed at runtime. The lookup that reads it is hand-written per
-# core.
+# `QUOTED_KEYWORDS` and `RESERVED_KEYWORDS` tables); never parsed at runtime. The lookups that read
+# them are hand-written per core.
 #
 # --- conventions -------------------------------------------------------------
 # word      the keyword: lowercase ASCII letters and `_`. The list is in strictly ascending byte
 #           order, as kwlist.h is; the generator checks this.
 # category  PostgreSQL's keyword category: `reserved`, `col_name`, or `type_func_name`. All three are
-#           quoted alike; the category is kept for fidelity to kwlist.h.
+#           quoted alike; the `reserved` rows are also generated as their own list (the per-core
+#           `RESERVED_KEYWORDS` table), the words that never head a typed literal.
 
 source = "postgres REL_18_STABLE src/include/parser/kwlist.h"
 

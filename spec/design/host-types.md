@@ -679,7 +679,10 @@ converted (step 3) is PostgreSQL's `42846` *FORM could not convert type X to Y*
 `VALUES`, `UNION`, `INTERSECT` or `EXCEPT`): `COALESCE(label_col, bpchar_col)` (§11.1), both of
 category `S` with no implicit cast either way. Each is located at the input PostgreSQL names. A set
 operation unifies its two arms pairwise, the left arm's column first. With no host-registered type
-among the inputs (a preloaded type is a built-in one, §2.2), the built-in rule is unchanged.
+among the inputs (a preloaded type is a built-in one, §2.2), the built-in rule decides, and step 1
+holds for it too, for a common type of category `U`, `D` or `T`, an enum, an array or a range
+([types.md](types.md) §5): `ARRAY['…'::uuid, '…']` is a `uuid[]` as `ARRAY['10.0.0.1'::inet,
+'10.0.0.2']` is an `inet[]`.
 
 So `COALESCE(cidr_col, inet_col)`, `CASE … THEN cidr … ELSE inet … END`, `GREATEST`, `ARRAY[…]`,
 `VALUES` and `UNION` over `cidr` and `inet` are `inet`, and `COALESCE(inet_col, text_col)` is

@@ -598,7 +598,11 @@ way to substitute a default (`coalesce(nickname, name)`) or make an empty aggreg
 as needed — a `1/0` in an unreached branch or argument never runs — and the branch/argument types
 must unify to one common type (numerics promote, `f32` with `f64` is `f64`, and identical types of
 any kind — `jsonb`, ranges, arrays, composites — always unify; mixing, say, an integer and a text
-branch is an error). `UNION`/`INTERSECT`/`EXCEPT` and `VALUES` columns unify by the same rule; the
+branch is an error). A bare string literal takes its type from the other branches, as in PostgreSQL,
+when that type is a date/time type, `interval`, `uuid`, `bytea`, a JSON type, an enum, an array or a
+range — `coalesce(due_date, '2025-01-01')` is a `date`, `ARRAY['…'::uuid, '…']` a `uuid[]` — but
+never a number or a boolean (`coalesce(n, '0')` is still `42804`). `UNION`/`INTERSECT`/`EXCEPT` and
+`VALUES` columns unify by the same rule; the
 deduplicating set operations (all but `UNION ALL`) also need an equality operator, so they reject a
 `json` or `jsonpath` column — use `jsonb`, or `UNION ALL`.
 

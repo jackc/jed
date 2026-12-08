@@ -1265,11 +1265,11 @@ impl Engine {
         {
             // A host-registered type among the two columns unifies by select_common_type, each
             // arm's values converted to it at execution (host-types.md §5.3).
-            if let Some((t, lc, rc)) = self.unify_host_setop_column(so, i, l, r, ptypes)? {
-                if lc != SetopConvert::None || rc != SetopConvert::None {
+            if let Some((t, lc, rc)) = self.unify_host_setop_column(so, i, l, r, parent, ptypes)? {
+                if !matches!(lc, SetopConvert::None) || !matches!(rc, SetopConvert::None) {
                     let c = convert.get_or_insert_with(|| SetopConverts {
-                        lhs: vec![SetopConvert::None; width],
-                        rhs: vec![SetopConvert::None; width],
+                        lhs: (0..width).map(|_| SetopConvert::None).collect(),
+                        rhs: (0..width).map(|_| SetopConvert::None).collect(),
                     });
                     c.lhs[i] = lc;
                     c.rhs[i] = rc;
@@ -1278,19 +1278,7 @@ impl Engine {
                 continue;
             }
             let t = (|| {
-                // A string-literal column facing an enum column takes the enum (PostgreSQL's
-                // unknown literal, spec/design/enum.md §2); its text is read at execution.
                 match (l, r) {
-                    (ResolvedType::Enum(_), ResolvedType::Text)
-                        if output_column_is_string_literal(&so.rhs, i) =>
-                    {
-                        return Ok(l.clone());
-                    }
-                    (ResolvedType::Text, ResolvedType::Enum(_))
-                        if output_column_is_string_literal(&so.lhs, i) =>
-                    {
-                        return Ok(r.clone());
-                    }
                     // A string-literal column facing a bpchar one adapts to bpchar (an unknown
                     // literal is skipped by select_common_type — bpchar.md §5).
                     (ResolvedType::Text, ResolvedType::Bpchar)
@@ -1386,15 +1374,17 @@ impl Engine {
     }
 
     /// host-types.md §5.3 for output column `i` of a set operation whose arms' column types are `l`
-    /// and `r`: `None` when it does not apply (no host-registered type among them). Otherwise the
-    /// common type and each arm's conversion to it. A bare string literal column is unknown-typed and
-    /// read by the common type's input; a failure is located at the arm's column.
-    fn unify_host_setop_column(
-        &self,
+    /// and `r`: `None` when it does not apply (no host-registered type among them, and no bare
+    /// string literal column read as the other arm's built-in type). Otherwise the common type and
+    /// each arm's conversion to it. A bare string literal column is unknown-typed and read by the
+    /// common type's input; a failure is located at the arm's column.
+    fn unify_host_setop_column<'a>(
+        &'a self,
         so: &SetOp,
         i: usize,
         l: &ResolvedType,
         r: &ResolvedType,
+        parent: Option<&Scope<'a>>,
         ptypes: &mut ParamTypes,
     ) -> Result<Option<(ResolvedType, SetopConvert, SetopConvert)>> {
         let types = [l.clone(), r.clone()];
@@ -1402,11 +1392,34 @@ impl Engine {
             *l == ResolvedType::Text && output_column_is_string_literal(&so.lhs, i),
             *r == ResolvedType::Text && output_column_is_string_literal(&so.rhs, i),
         ];
+        let arms = [&so.lhs, &so.rhs];
         if !host_unify_applies(&types, Some(&literal)) {
-            return Ok(None);
+            // With no host-registered type, a literal column beside a string-native, enum, array
+            // or range column is read as that type (types.md §5): resolved here, its error located
+            // at the literal, and the value replacing each of the arm's rows' text when they arrive.
+            let Some(common) = builtin_literal_common(&types, Some(&literal), common_type) else {
+                return Ok(None);
+            };
+            let mut conv = [SetopConvert::None, SetopConvert::None];
+            for k in 0..types.len() {
+                if !literal[k] {
+                    continue;
+                }
+                let mut scope = Scope::empty(self);
+                scope.parent = parent;
+                scope.allow_subquery = true;
+                let item = output_column_unknown_item(arms[k], i)
+                    .expect("a literal column is a select item");
+                let mut agg = AggCtx::Forbidden;
+                let (node, _) =
+                    adapt_literal_to_common(&scope, &item.expr, &common, &mut agg, ptypes)
+                        .map_err(|e| e.with_position(item.expr.location().0))?;
+                conv[k] = SetopConvert::Literal(Box::new(node));
+            }
+            let [lc, rc] = conv;
+            return Ok(Some((common, lc, rc)));
         }
         let registry = self.session.env.functions();
-        let arms = [&so.lhs, &so.rhs];
         let common = select_host_common_type(registry, &types, Some(&literal), common_type)
             .map_err(|f| {
                 let mismatch = |a: &ResolvedType, b: &ResolvedType| {
@@ -1563,35 +1576,14 @@ impl Engine {
                 col_types.push(u);
                 continue;
             }
+            // A bare string literal read as the column's string-native, enum, array or range type
+            // (types.md §5) was converted in place.
+            for (ri, t) in types.into_iter().enumerate() {
+                cell_types[ri][ci] = t;
+            }
             for (ri, row) in rows.iter().enumerate() {
                 let val = &row[ci];
-                let mut ty = cell_types[ri][ci].clone();
-                // An enum column reads a bare string literal by `enum_in` (spec/design/enum.md §2),
-                // in either order: a literal after the column became an enum adapts at once, and an
-                // enum after literal-only rows adapts those rows.
-                if ri > 0 {
-                    if let ResolvedType::Enum(t) = &col_types[ci]
-                        && let Expr::Literal(Literal::Text(s), pos) = val
-                    {
-                        resolved_rows[ri][ci] =
-                            RExpr::ConstEnum(t.parse(s).map_err(|e| e.with_position(pos.0))?);
-                        ty = col_types[ci].clone();
-                    } else if let ResolvedType::Enum(t) = &ty
-                        && matches!(col_types[ci], ResolvedType::Text)
-                        && rows[..ri].iter().all(|r| {
-                            matches!(r[ci], Expr::Literal(Literal::Text(_) | Literal::Null, _))
-                        })
-                    {
-                        for (prev, prev_row) in resolved_rows.iter_mut().zip(&rows[..ri]) {
-                            if let Expr::Literal(Literal::Text(s), pos) = &prev_row[ci] {
-                                prev[ci] = RExpr::ConstEnum(
-                                    t.parse(s).map_err(|e| e.with_position(pos.0))?,
-                                );
-                            }
-                        }
-                        col_types[ci] = ty.clone();
-                    }
-                }
+                let ty = cell_types[ri][ci].clone();
                 if ri == 0 {
                     col_types.push(ty);
                 } else if ty == ResolvedType::Bpchar
@@ -1724,8 +1716,17 @@ impl Engine {
         meter.accrued = left.cost + right.cost;
         if let Some(convert) = &plan.convert {
             let registry = self.session.env.functions();
-            apply_setop_converts(registry, &convert.lhs, &mut left_rows, &mut meter)?;
-            apply_setop_converts(registry, &convert.rhs, &mut right_rows, &mut meter)?;
+            let stmt_rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+            let env = EvalEnv {
+                exec: self,
+                params,
+                outer,
+                rng: &stmt_rng,
+                ctes,
+                host_batch: None,
+            };
+            apply_setop_converts(registry, &convert.lhs, &mut left_rows, &env, &mut meter)?;
+            apply_setop_converts(registry, &convert.rhs, &mut right_rows, &env, &mut meter)?;
         }
         coerce_setop_rows(&mut left_rows, &left.column_types, &plan.column_types)?;
         coerce_setop_rows(&mut right_rows, &right.column_types, &plan.column_types)?;
@@ -1789,19 +1790,30 @@ impl Engine {
     }
 }
 
-/// Convert an arm's rows in place by its columns' host conversions (host-types.md §5.3), in row
-/// order: each non-NULL value of a cast column is charged the cast function's declared cost before
-/// its call, as an element of an array cast is; a literal column's text is read by the type's input.
-/// Every cast column's run prefetches in chunks (extensibility.md §4.2.1).
+/// Convert an arm's rows in place by its columns' conversions (host-types.md §5.3), in row order:
+/// each non-NULL value of a cast column is charged the cast function's declared cost before its
+/// call, as an element of an array cast is; a literal column's text is read by the host type's
+/// input, or replaced by the literal resolved as the built-in type, evaluated for each row as the
+/// arm's item would be had it been written of that type (free for a constant; types.md §5). Every
+/// cast column's run prefetches in chunks (extensibility.md §4.2.1).
 fn apply_setop_converts(
     registry: &crate::extension::ExtensionRegistry,
     conv: &[SetopConvert],
     rows: &mut [Vec<Value>],
+    env: &EvalEnv,
     m: &mut Meter,
 ) -> Result<()> {
     for (pos, c) in conv.iter().enumerate() {
         match c {
             SetopConvert::None => {}
+            SetopConvert::Literal(node) => {
+                for row in rows.iter_mut() {
+                    if !matches!(row[pos], Value::Text(_)) {
+                        continue;
+                    }
+                    row[pos] = node.eval(&[], env, m)?;
+                }
+            }
             SetopConvert::Cast(id) => {
                 let hf = registry.function(*id);
                 let mut run = HostValueRun::new(registry, *id);

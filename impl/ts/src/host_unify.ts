@@ -20,6 +20,8 @@ import {
 import { HostValueRun } from "./host_batch.ts";
 import {
   type AggCtx,
+  type EvalEnv,
+  evalExpr,
   familyMatches,
   familyParamType,
   isAggregateName,
@@ -45,7 +47,12 @@ import {
   sigOfResolved,
   sigResolved,
 } from "./host_resolve.ts";
-import { ctxOf, isAdaptableOperand, unifyArrayElementTypes } from "./kernels.ts";
+import {
+  adaptStringLiteralToContainer,
+  ctxOf,
+  isAdaptableOperand,
+  unifyArrayElementTypes,
+} from "./kernels.ts";
 import { scalarLayout } from "./layout.ts";
 import { OPERATORS } from "./operators.ts";
 import { bpcharToText, markProbe, resolve, rewindProbe } from "./resolve.ts";
@@ -355,9 +362,9 @@ function convertToCommon(
   return { out: node, cast: false };
 }
 
-// adaptLiteralToCommon reads a bare string literal as the common type: a host type's input, or the
-// literal resolved in that type's context.
-function adaptLiteralToCommon(
+// adaptLiteralToCommon reads a bare string literal as the common type: a host type's input, an
+// enum's, array's or range's input, or the literal resolved in that type's context.
+export function adaptLiteralToCommon(
   scope: Scope,
   e: Expr,
   to: ResolvedType,
@@ -367,6 +374,15 @@ function adaptLiteralToCommon(
   if (to.kind === "host") return { node: hostLiteralConst(to.t, e), type: to };
   if (to.kind === "text" && e.kind === "literal" && e.literal.kind === "text") {
     return { node: { kind: "constText", value: e.literal.text }, type: to };
+  }
+  if (
+    (to.kind === "enum" || to.kind === "array" || to.kind === "range") &&
+    e.kind === "literal" &&
+    e.literal.kind === "text"
+  ) {
+    const r = adaptStringLiteralToContainer(scope, e.literal.text, exprLocation(e), to, params);
+    if (r !== null) return r;
+    throw engineError("cannot_coerce", `could not convert type text to ${rtName(to)}`);
   }
   const r = resolve(scope, e, ctxOf(to), ag, params);
   if (!resolvedTypeEqual(r.type, to)) {
@@ -388,11 +404,57 @@ export function literalMask(exprs: readonly Expr[]): boolean[] | null {
   return out;
 }
 
+// literalAdaptsTo reports a common type a bare string literal at a common-type site is read as
+// (types.md §5): a string-native type (category U, D or T), an enum, an array or a range. A numeric
+// or boolean common type keeps the literal text (the site's 42804), and text and bpchar unify by
+// their own rule.
+function literalAdaptsTo(t: ResolvedType): boolean {
+  switch (typeCategory(t).cat) {
+    case "U":
+    case "D":
+    case "T":
+    case "E":
+    case "A":
+    case "R":
+      return true;
+  }
+  return false;
+}
+
+// builtinLiteralCommon is the type the bare string literals among a site's inputs are read as when
+// no host-registered type is among them (types.md §5; host-types.md §5.3 step 1): the form's
+// built-in rule folded over the other inputs, a bare NULL taking no part, when literalAdaptsTo it.
+// null when there is no literal, no other typed input, the others do not unify (the form's own rule
+// then reports it) or the common type keeps the literal text.
+export function builtinLiteralCommon(
+  types: readonly ResolvedType[],
+  literal: readonly boolean[] | null,
+  builtin: BuiltinUnify,
+): ResolvedType | null {
+  if (literal === null) return null;
+  let common: ResolvedType | null = null;
+  for (let i = 0; i < types.length; i++) {
+    const t = types[i]!;
+    if (literal[i] || t.kind === "null") continue;
+    if (common === null) {
+      common = t;
+      continue;
+    }
+    const u = builtin(common, t);
+    if (u === null) return null;
+    common = u;
+  }
+  if (common === null || !literalAdaptsTo(common)) return null;
+  return common;
+}
+
 // unifyHostInputs is §5.3 for a form whose inputs are resolved nodes (CASE, COALESCE,
 // GREATEST/LEAST, ARRAY[…], a VALUES column): exprs, nodes and types are parallel and in PostgreSQL's
-// scan order. null (nothing changed) when §5.3 does not apply. Otherwise each input not of the common
-// type is converted in place (a literal read as the common type, a host value wrapped in its implicit
-// cast) and types updated, and the common type is returned; a failure is located at its input.
+// scan order. null when §5.3 does not apply, the form's built-in rule then deciding: each bare string
+// literal is first read in place as the built-in common type of the other inputs when that type takes
+// one (builtinLiteralCommon), nodes and types updated. Otherwise each input not of the common type is
+// converted in place (a literal read as the common type, a host value wrapped in its implicit cast)
+// and types updated, and the common type is returned; a failure is located at its input.
 export function unifyHostInputs(
   scope: Scope,
   exprs: readonly Expr[],
@@ -405,7 +467,23 @@ export function unifyHostInputs(
   params: ParamTypes,
 ): ResolvedType | null {
   const literal = literalMask(exprs);
-  if (!hostUnifyApplies(types, literal)) return null;
+  if (!hostUnifyApplies(types, literal)) {
+    const common = builtinLiteralCommon(types, literal, builtin);
+    if (common === null) return null;
+    for (let i = 0; i < types.length; i++) {
+      if (!literal![i] || resolvedTypeEqual(types[i]!, common)) continue;
+      const e = exprs[i]!;
+      let r: { node: RExpr; type: ResolvedType };
+      try {
+        r = adaptLiteralToCommon(scope, e, common, ag, params);
+      } catch (err) {
+        throw positionedAt(err, exprLocation(e));
+      }
+      nodes[i] = r.node;
+      types[i] = r.type;
+    }
+    return null;
+  }
   const reg = hostRegistryOf(scope);
   const sel = selectHostCommonType(reg, types, literal, builtin);
   if ("fail" in sel) {
@@ -572,21 +650,28 @@ export function hostSlotArgs(
 
 // ---- set operations (host-types.md §5.3) -----------------------------------------------------
 
-// SetopConvert is one arm column's conversion to a set operation's host common type (host-types.md
-// §5.3): a registered implicit cast's function (fn), or a bare string literal column read by the
-// type's input (input). null converts nothing.
-export type SetopConvert = { kind: "cast"; fn: number } | { kind: "input"; input: HostTypeEntry };
+// SetopConvert is one arm column's conversion to a set operation's common type (host-types.md
+// §5.3): a registered implicit cast's function (fn), a bare string literal column read by a host
+// type's input (input), or one read as a built-in type at resolve (literal, the resolved literal,
+// types.md §5). null converts nothing.
+export type SetopConvert =
+  | { kind: "cast"; fn: number }
+  | { kind: "input"; input: HostTypeEntry }
+  | { kind: "literal"; node: RExpr };
 
 // unifyHostSetopColumn is host-types.md §5.3 for output column i of a set operation whose arms'
-// column types are l and r: null when it does not apply (no host-registered type among them).
-// Otherwise it returns the common type and each arm's conversion to it. A bare string literal column
-// is unknown-typed and read by the common type's input; a failure is located at the arm's column.
+// column types are l and r: null when it does not apply (no host-registered type among them, and no
+// bare string literal column read as the other arm's built-in type). Otherwise it returns the common
+// type and each arm's conversion to it. A bare string literal column is unknown-typed and read by the
+// common type's input; a failure is located at the arm's column. scope resolves a literal column
+// read as a built-in type.
 export function unifyHostSetopColumn(
   reg: HostFunctions | null,
   so: SetOp,
   i: number,
   l: ResolvedType,
   r: ResolvedType,
+  scope: Scope,
   ptypes: ParamTypes,
 ): { type: ResolvedType; lhs: SetopConvert | null; rhs: SetopConvert | null } | null {
   const types = [l, r];
@@ -594,8 +679,33 @@ export function unifyHostSetopColumn(
     l.kind === "text" && outputColumnIsStringLiteral(so.lhs, i),
     r.kind === "text" && outputColumnIsStringLiteral(so.rhs, i),
   ];
-  if (!hostUnifyApplies(types, literal)) return null;
   const arms = [so.lhs, so.rhs];
+  if (!hostUnifyApplies(types, literal)) {
+    // With no host-registered type, a literal column beside a string-native, enum, array or range
+    // column is read as that type (types.md §5): resolved here, its error located at the literal,
+    // and the value replacing each of the arm's rows' text when they arrive.
+    const common = builtinLiteralCommon(types, literal, commonType);
+    if (common === null) return null;
+    const conv: (SetopConvert | null)[] = [null, null];
+    for (let k = 0; k < 2; k++) {
+      if (!literal[k]) continue;
+      const item = outputColumnUnknownItem(arms[k]!, i)!;
+      let r: { node: RExpr; type: ResolvedType };
+      try {
+        r = adaptLiteralToCommon(
+          scope,
+          item.expr,
+          common,
+          { collecting: false, groupKeys: [], specs: [] },
+          ptypes,
+        );
+      } catch (err) {
+        throw positionedAt(err, exprLocation(item.expr));
+      }
+      conv[k] = { kind: "literal", node: r.node };
+    }
+    return { type: common, lhs: conv[0]!, rhs: conv[1]! };
+  }
   const sel = selectHostCommonType(reg, types, literal, commonType);
   if ("fail" in sel) {
     const mismatch = (a: ResolvedType, b: ResolvedType): EngineError =>
@@ -630,20 +740,28 @@ export function unifyHostSetopColumn(
   return { type: common, lhs: conv[0]!, rhs: conv[1]! };
 }
 
-// applySetopConverts converts an arm's rows in place by its columns' host conversions, in row order:
+// applySetopConverts converts an arm's rows in place by its columns' conversions, in row order:
 // each non-NULL value of a cast column is charged the cast function's declared cost before its call,
 // as an element of an array cast is (host-types.md §5.3); a literal column's text is read by the
-// type's input. Every cast column's run prefetches in chunks (extensibility.md §4.2.1).
+// host type's input, or replaced by the literal resolved as the built-in type, evaluated for each
+// row as the arm's item would be had it been written of that type (free for a constant). Every cast
+// column's run prefetches in chunks (extensibility.md §4.2.1).
 export function applySetopConverts(
   reg: HostFunctions | null,
   conv: readonly (SetopConvert | null)[],
   rows: Value[][],
+  env: EvalEnv,
   m: Meter,
 ): void {
   for (let pos = 0; pos < conv.length; pos++) {
     const c = conv[pos];
     if (c === null || c === undefined) continue;
-    if (c.kind === "cast") {
+    if (c.kind === "literal") {
+      for (const row of rows) {
+        if (row[pos]!.kind !== "text") continue;
+        row[pos] = evalExpr(c.node, [], env, m);
+      }
+    } else if (c.kind === "cast") {
       const hf = reg!.functionAt(c.fn);
       const run = new HostValueRun(hf);
       const at = (k: number): Value => rows[k]![pos]!;

@@ -2078,13 +2078,11 @@ impl Parser {
     }
 
     /// Whether a `type(p[, s]) '…'` typed literal starts at the cursor: a type-naming word, `(`,
-    /// one or two integers, `)`, then a string (grammar.md §36). `true`/`false`/`null` are
-    /// excluded, as for `type '…'`.
+    /// one or two integers, `)`, then a string (grammar.md §36). A reserved word is excluded, as
+    /// for `type '…'`.
     fn at_typmod_literal(&self) -> bool {
         let tok = |i: usize| self.tokens.get(self.pos + i);
-        if !is_ident(self.peek())
-            || matches!(self.peek(), Token::Word(w) if matches!(w.as_str(), "null" | "true" | "false"))
-        {
+        if !is_ident(self.peek()) || is_reserved_word(self.peek()) {
             return false;
         }
         // An argument is an integer, optionally negated (`numeric(3, -2) '…'`).
@@ -7600,9 +7598,10 @@ impl Parser {
         // immediately followed by a string (`INTERVAL '1 day'`, `TIMESTAMP '...'`, `INTEGER '42'`,
         // `NUMERIC '1.5'`, `BOOLEAN 'true'`, `BYTEA '\xDE'`, …). Recognized only when the next token
         // is a string — a one-token lookahead — so the word stays usable as a column / function
-        // name otherwise (`SELECT interval FROM t`). `true`/`false`/`null` are excluded: they are
-        // their own value literals (handled below), not type names. The type name is resolved (and
-        // the string coerced to it) at resolve time; an unknown type is 42704 there.
+        // name otherwise (`SELECT interval FROM t`). A word PostgreSQL reserves never heads one
+        // (`true`/`false`/`null` are their own value literals, handled below; `CASE 'x' WHEN …` is a
+        // CASE), while a quoted identifier always may. The type name is resolved (and the string
+        // coerced to it) at resolve time; an unknown type is 42704 there.
         // `char 'x'` / `character 'x'` / `national character 'x'` — the blank-padded typed literal.
         // With no length it is UNBOUNDED, `CAST('x' AS bpchar)` — PostgreSQL's ConstCharacter rule
         // (bpchar.md §1), unlike `'x'::char`, which is char(1).
@@ -7629,7 +7628,7 @@ impl Parser {
         }
         if is_ident(self.peek())
             && matches!(self.tokens.get(self.pos + 1), Some(Token::Str(_)))
-            && !matches!(self.peek(), Token::Word(w) if matches!(w.as_str(), "null" | "true" | "false"))
+            && !is_reserved_word(self.peek())
         {
             return outline(|| {
                 let type_pos = self.here();
@@ -9007,6 +9006,13 @@ fn render_token(t: &Token) -> String {
 /// Whether a token can be an identifier: a bare word or a quoted identifier (grammar.md §3).
 fn is_ident(t: &Token) -> bool {
     matches!(t, Token::Word(_) | Token::QuotedIdent(_))
+}
+
+/// Whether a token is a bare word PostgreSQL reserves (pg_keywords.toml's `reserved` rows), which
+/// never heads a typed literal (grammar.md §36). A quoted identifier is a name, never the keyword.
+fn is_reserved_word(t: &Token) -> bool {
+    matches!(t, Token::Word(w)
+        if crate::pg_keywords_gen::RESERVED_KEYWORDS.binary_search(&w.as_str()).is_ok())
 }
 
 fn syntax(msg: impl Into<String>) -> EngineError {

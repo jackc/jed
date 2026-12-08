@@ -702,7 +702,11 @@ extension. Typmods change the format, so they land on their own as 5b. 5a decide
    is among the inputs of `CASE`, `COALESCE`, `GREATEST`/`LEAST`, an `ARRAY[…]` constructor, a
    `VALUES` column or a set-operation column ([host-types.md §5.3](host-types.md)). Inputs of
    different categories do not unify. With no host type among them, jed's built-in rule
-   ([types.md](types.md)) is unchanged.
+   ([types.md](types.md)) is unchanged — except for a bare string literal, decided as a
+   follow-on (2026-12-08): it takes no part in choosing the common type at any of these sites and
+   is read as that type when the type is string-native (category `U`, `D`, `T`), an enum, an array
+   or a range, as step 1 of host-types.md §5.3 reads it for a host type, so `ARRAY['…'::uuid, '…']`
+   answers as `ARRAY['…'::inet, '…']` does. Numbers and `boolean` stay strict (types.md §5).
 5. **A host value reaches a built-in function's slot** through a registered implicit cast, at
    cost 10, the cost §6.2 gives the same conversion into a host slot
    ([arg-coercion.md §4.2](arg-coercion.md)). Built-in operators do not take it: operators are

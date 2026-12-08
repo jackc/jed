@@ -1,0 +1,341 @@
+# A bare string literal at a common-type site — CASE results, COALESCE, GREATEST/LEAST, the elements
+# of ARRAY[…], a VALUES column and a set-operation column — takes no part in choosing the common type
+# (PostgreSQL's select_common_type): the other inputs choose it, and when it is string-native
+# (category U, D or T: bytea, uuid, json, jsonb, jsonpath, date, time, timestamp, timestamptz,
+# interval), an enum, an array or a range, the literal is read through that type's input, its error
+# raised at the literal (spec/design/types.md §5, host-types.md §5.3 step 1). A numeric or boolean
+# common type keeps the literal text and the site's 42804 (jed's strictness, ledgered in
+# oracle_overrides.toml); inputs that are all bare literals are text. Also here: a reserved word
+# never heads a typed literal, so `CASE 'x' WHEN …` is a simple CASE (grammar.md §36).
+# Oracle-checked against PostgreSQL 18.
+# Format: ../../../design/conformance.md.
+# requires: expr.common_type_literal, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.order_by, query.where_eq, query.union, query.intersect, query.except, query.values, expr.case, expr.coalesce, expr.greatest_least, types.i32, types.text, types.boolean, types.date, types.time, types.timestamp, types.timestamptz, types.interval, types.uuid, types.bytea, types.json, types.jsonb, types.jsonpath, types.enum, types.array, types.range, cast.explicit, cast.operator, resource.cost_metering
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, d date, u uuid, b bytea, m mood, a i32[], r int4range)
+
+statement ok
+INSERT INTO t VALUES (1, '2020-01-01', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '\x01', 'ok', '{1,2}', '[1,3)'), (2, NULL, NULL, NULL, NULL, NULL, NULL)
+
+# ---- a reserved word never heads a typed literal ----------------------------------------------------
+
+query I nosort
+SELECT CASE 'x' WHEN 'x' THEN 1 END
+----
+1
+
+query I nosort
+SELECT CASE 'x' WHEN 'y' THEN 1 ELSE 2 END
+----
+2
+
+query T nosort
+SELECT CASE 'b' WHEN 'a' THEN 'first' WHEN 'b' THEN 'second' END
+----
+second
+
+# A quoted identifier is a name, not the keyword: a typed literal of the (missing) type "case".
+statement error 42704
+SELECT "case" 'x'
+
+statement error 42601
+SELECT ARRAY 'x'
+
+statement error 42601
+SELECT user 'x'
+
+# NOT reads the string as an operand, and a bare string never becomes boolean (types.md §5).
+statement error 42804
+SELECT NOT 'true'
+
+# ---- ARRAY[…] ---------------------------------------------------------------------------------------
+
+# types: uuid[]
+query T nosort
+SELECT ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12']
+----
+{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12}
+
+# The literal may come first.
+# types: uuid[]
+query T nosort
+SELECT ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid]
+----
+{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12,a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}
+
+# types: bytea[]
+query T nosort
+SELECT ARRAY['\x01'::bytea, '\xff']
+----
+{"\\x01","\\xff"}
+
+# types: date[]
+query T nosort
+SELECT ARRAY['2020-01-01'::date, '2020-01-02']
+----
+{2020-01-01,2020-01-02}
+
+# A NULL among the inputs takes no part.
+# types: date[]
+query T nosort
+SELECT ARRAY[NULL, '2020-01-02', d] FROM t WHERE id = 1
+----
+{NULL,2020-01-02,2020-01-01}
+
+query T nosort
+SELECT ARRAY['{"a":1}'::jsonb, '{}']
+----
+{"{\"a\": 1}","{}"}
+
+query T nosort
+SELECT ARRAY[m, 'happy'] FROM t WHERE id = 1
+----
+{ok,happy}
+
+# A sub-array beside an array literal: the literal reads as the sub-array's type.
+query T nosort
+SELECT ARRAY[ARRAY[1, 2], '{3,4}']
+----
+{{1,2},{3,4}}
+
+statement error 22P02
+SELECT ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid, 'not-a-uuid']
+
+# ---- COALESCE ---------------------------------------------------------------------------------------
+
+# types: date
+query T rowsort
+SELECT COALESCE(d, '2019-06-01') FROM t
+----
+2019-06-01
+2020-01-01
+
+query T rowsort
+SELECT COALESCE(u, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12') FROM t
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12
+
+query T rowsort
+SELECT COALESCE(b, '\xbeef') FROM t
+----
+\x01
+\xbeef
+
+query T rowsort
+SELECT COALESCE(m, 'sad') FROM t
+----
+ok
+sad
+
+query T rowsort
+SELECT COALESCE(a, '{7,8}') FROM t
+----
+{1,2}
+{7,8}
+
+query T rowsort
+SELECT COALESCE(r, '[5,9)') FROM t
+----
+[1,3)
+[5,9)
+
+query T nosort
+SELECT COALESCE(NULL, '2020-01-02', '2020-01-01'::date)
+----
+2020-01-02
+
+query T nosort
+SELECT COALESCE('{"a":1}'::json, '[]')
+----
+{"a":1}
+
+query T nosort
+SELECT COALESCE(NULL::jsonpath, '$.b')
+----
+$."b"
+
+query T nosort
+SELECT COALESCE(NULL::time, '11:30')
+----
+11:30:00
+
+query T nosort
+SELECT COALESCE(NULL::timestamp, '2020-01-02 03:04:05')
+----
+2020-01-02 03:04:05
+
+query T nosort
+SELECT COALESCE(NULL::timestamptz, '2020-01-02 03:04:05+00')
+----
+2020-01-02 03:04:05+00
+
+query T nosort
+SELECT COALESCE(NULL::interval, '2 hours')
+----
+02:00:00
+
+# A malformed literal is its type's input error.
+statement error 22007
+SELECT COALESCE(d, 'garbage') FROM t
+
+statement error 22P02
+SELECT COALESCE(m, 'angry') FROM t
+
+statement error 22P02
+SELECT COALESCE(a, '{1,x}') FROM t
+
+statement error 22P02
+SELECT COALESCE(r, '[1,') FROM t
+
+# ---- CASE and GREATEST / LEAST ---------------------------------------------------------------------
+
+query T rowsort
+SELECT CASE WHEN id = 1 THEN d ELSE '2020-06-01' END FROM t
+----
+2020-01-01
+2020-06-01
+
+query T rowsort
+SELECT CASE WHEN id = 1 THEN '2020-06-01' ELSE d END FROM t
+----
+2020-06-01
+NULL
+
+query T nosort
+SELECT CASE WHEN false THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid ELSE 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12' END
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12
+
+query T nosort
+SELECT GREATEST('2020-01-01'::date, '2020-01-02')
+----
+2020-01-02
+
+query T nosort
+SELECT LEAST('2020-01-01'::date, '2020-01-02', '2019-12-31')
+----
+2019-12-31
+
+query T nosort
+SELECT GREATEST(interval '1 day', '25 hours')
+----
+25:00:00
+
+query T nosort
+SELECT LEAST(m, 'sad', 'happy') FROM t WHERE id = 1
+----
+sad
+
+# ---- VALUES -----------------------------------------------------------------------------------------
+
+query T nosort
+SELECT d FROM (VALUES ('2020-01-01'::date), ('2020-01-02')) v(d) ORDER BY d
+----
+2020-01-01
+2020-01-02
+
+# The typed value may come after the literal.
+query T nosort
+SELECT d FROM (VALUES ('2020-01-03'), ('2020-01-02'::date), (NULL)) v(d) ORDER BY d
+----
+2020-01-02
+2020-01-03
+NULL
+
+query T nosort
+SELECT x FROM (VALUES ('[1,2)'::int4range), ('[0,1)')) v(x) ORDER BY x
+----
+[0,1)
+[1,2)
+
+statement error 22008
+SELECT * FROM (VALUES ('2020-01-01'::date), ('2020-13-45')) v(d)
+
+# ---- set operations ---------------------------------------------------------------------------------
+
+# A literal column of a plain SELECT arm reads as the other arm's type; ORDER BY sorts by that type.
+query T nosort
+SELECT d FROM t WHERE id = 1 UNION SELECT '2019-06-01' ORDER BY 1
+----
+2019-06-01
+2020-01-01
+
+query T nosort
+SELECT '2021-02-03' UNION SELECT d FROM t ORDER BY 1
+----
+2020-01-01
+2021-02-03
+NULL
+
+query T nosort
+SELECT '2020-01-01'::date UNION SELECT '2020-01-01'
+----
+2020-01-01
+
+query T nosort
+SELECT d FROM t INTERSECT SELECT '2020-01-01'
+----
+2020-01-01
+
+query T nosort
+SELECT u FROM t WHERE id = 1 EXCEPT SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12'
+----
+a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+
+query T nosort
+SELECT m FROM t WHERE id = 1 UNION ALL SELECT 'happy' ORDER BY 1
+----
+ok
+happy
+
+query T nosort
+SELECT a FROM t WHERE id = 1 UNION ALL SELECT '{3}' ORDER BY 1
+----
+{1,2}
+{3}
+
+# A malformed literal arm fails when the statement is resolved, even over no rows.
+statement error 22007
+SELECT d FROM t UNION SELECT 'garbage' WHERE false
+
+# ---- numbers and boolean stay strict; all-literal inputs are text -----------------------------------
+
+statement error 42804
+SELECT COALESCE(1, '2')
+
+statement error 42804
+SELECT ARRAY[1, '2']
+
+statement error 42804
+SELECT CASE WHEN true THEN 1 ELSE '2' END
+
+statement error 42804
+SELECT 1 UNION SELECT '2'
+
+statement error 42804
+SELECT * FROM (VALUES (1), ('2')) v(x)
+
+statement error 42804
+SELECT COALESCE(true, 'false')
+
+# types: text
+query T nosort
+SELECT COALESCE(NULL, 'b')
+----
+b
+
+# types: text[]
+query T nosort
+SELECT ARRAY['a', 'b']
+----
+{a,b}
+
+query T nosort
+SELECT 'b' UNION SELECT 'a' ORDER BY 1
+----
+a
+b

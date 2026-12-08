@@ -153,6 +153,15 @@ All notable changes to jed are documented here. The format follows
 
 ### Changed
 
+- **A bare string literal takes its type from its neighbours in `CASE`, `COALESCE`,
+  `GREATEST`/`LEAST`, `ARRAY[…]`, `VALUES` and `UNION`/`INTERSECT`/`EXCEPT`**
+  ([types.md §5](spec/design/types.md)), as in PostgreSQL, when that type is a date/time type,
+  `interval`, `uuid`, `bytea`, a JSON type, an enum, an array or a range:
+  `COALESCE(due_date, '2025-01-01')` is a `date` and `ARRAY['…'::uuid, '…']` a `uuid[]`, where both
+  used to be `42804`. A malformed literal raises its type's input error. Beside a number or a
+  boolean the literal stays text and the statement is still `42804`. Separately, a word PostgreSQL
+  reserves no longer reads as the type of a typed literal, so `CASE 'x' WHEN 'x' THEN 1 END` is a
+  simple `CASE` instead of a syntax error ([grammar.md §36](spec/design/grammar.md)).
 - **Host types are planned and metered like `bytea`** (step 0 of
   [layout-classes.md](spec/design/layout-classes.md)). A comparison, `IN` list, `= ANY` or join on a
   host-typed primary key or B-tree index key now seeks the index instead of scanning the table, and
