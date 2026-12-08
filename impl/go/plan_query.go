@@ -2411,7 +2411,7 @@ func (db *engine) unifyHostSetopColumn(op setOpKind, lhs, rhs queryExpr, i int, 
 		r.kind == rtText && outputColumnIsStringLiteral(rhs, i),
 	}
 	arms := []queryExpr{lhs, rhs}
-	if !hostUnifyApplies(types, literal) {
+	if !selectCommonApplies(types, literal) {
 		// With no host-registered type, a literal column beside a string-native, enum, array or
 		// range column is read as that type (types.md §5): resolved here, its error located at the
 		// literal, and the value replacing each of the arm's rows' text when they arrive.
@@ -2438,7 +2438,7 @@ func (db *engine) unifyHostSetopColumn(op setOpKind, lhs, rhs queryExpr, i int, 
 	if db.session.env != nil {
 		reg = db.session.env.hosts
 	}
-	common, fail := selectHostCommonType(reg, types, literal, commonType)
+	common, fail := selectHostCommonType(reg, types, literal, withArrayRule(commonType))
 	if fail != nil {
 		mismatch := func(a, b resolvedType) error {
 			return newError(DatatypeMismatch, fmt.Sprintf("%s types %s and %s cannot be matched", setopName(op), rtName(a), rtName(b)))
@@ -3042,15 +3042,22 @@ func scalarForParamHint(rt resolvedType) *scalarType {
 }
 
 // coerceSetopRows converts each row's values in place to the unified set-operation column types
-// (widenToUnified — integer → decimal, f32 → f64; a NULL stays NULL). Only columns whose type
-// actually changed are touched.
+// (widenToUnified — integer → decimal, f32 → f64, bpchar and text; a NULL stays NULL), an array
+// column's each element so (types.md §4; a NULL array or element stays NULL, dimensions and bounds
+// kept). Only columns whose type actually changed are touched; like the scalar conversions, the
+// element-wise one charges nothing (cost.md §3).
 func coerceSetopRows(rows [][]Value, from, to []resolvedType) error {
 	for i := range to {
-		widens := (from[i].kind == rtInt && to[i].kind == rtDecimal) ||
-			(from[i].kind == rtFloat32 && to[i].kind == rtFloat64) ||
-			(from[i].kind == rtText && to[i].kind == rtBpchar) ||
-			(from[i].kind == rtBpchar && to[i].kind == rtText)
-		if !widens {
+		if from[i].kind == rtArray && to[i].kind == rtArray {
+			if !unifyWidens(*from[i].elem, *to[i].elem) {
+				continue
+			}
+			for r := range rows {
+				rows[r][i] = widenArrayToUnified(rows[r][i], *to[i].elem)
+			}
+			continue
+		}
+		if !unifyWidens(from[i], to[i]) {
 			continue
 		}
 		for r := range rows {
@@ -3058,6 +3065,20 @@ func coerceSetopRows(rows [][]Value, from, to []resolvedType) error {
 		}
 	}
 	return nil
+}
+
+// widenArrayToUnified converts each element of the array v to the common element type elem by
+// widenToUnified; a NULL array is returned as is.
+func widenArrayToUnified(v Value, elem resolvedType) Value {
+	if v.kind != ValArray {
+		return v
+	}
+	src := v.arrayVal()
+	out := make([]Value, len(src.Elements))
+	for k, el := range src.Elements {
+		out[k] = widenToUnified(el, elem)
+	}
+	return arrayValueOf(&ArrayVal{Dims: src.Dims, Lbounds: src.Lbounds, Elements: out})
 }
 
 // combineSetop combines the operands' rows per the set operator + ALL flag (spec/design/grammar.md

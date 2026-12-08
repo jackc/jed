@@ -66,7 +66,10 @@ SELECT * FROM t WHERE xs = ARRAY[40, 50]
   type always **renders** and reports (`# types:`) as `T[]` regardless of any value's
   dimensionality — one canonical name per type (determinism, [types.md §2](types.md)).
 - **Two constructors, both PG.** `ARRAY[e1, e2, …]` (the expression constructor — elements are
-  arbitrary expressions, unified to one element type) and the `'{…}'` text literal coerced by a
+  arbitrary expressions, unified to one element type; in the nested form `ARRAY[ARRAY[…], …]` the
+  sub-arrays unify as two array types do at any common-type site, [types.md §4](types.md), so
+  `ARRAY[ARRAY[1::i32], ARRAY[2::i64]]` is an `i64[]` and `ARRAY[ARRAY[1], ARRAY['a'::text]]` is
+  `42846` *ARRAY could not convert type text[] to i64[]*) and the `'{…}'` text literal coerced by a
   named type (`'{1,2,3}'::i32[]`, `i32[] '{1,2,3}'`). `ARRAY[]::i32[]` is the empty array;
   `'{}'` is the empty array (zero elements, `ndim = 0` — §4).
 - **Subscripting** `a[i]` reads the *i*-th element, **1-based**, returning the element type;
@@ -238,8 +241,8 @@ width**; any other pair is `42804` at resolve time, for every comparison form (`
 the scalar pairs compare** (`f32` widens to `f64`, `i32` promotes to `decimal`): PostgreSQL has no
 cross-element-type array operator (`real[] = double precision[]` is its `42883` — the code difference
 is ledgered), so jed does not invent an element-wise widening. The integer-width exception is the one
-difference that leaves every element value untouched (the same one set-operation unification admits,
-[grammar.md](grammar.md) §25), and it is what lets a bare `ARRAY[1,2]` — an `i64[]`, because a bare
+difference that leaves every element value untouched (unification at a common-type site goes further,
+converting each element — [types.md](types.md) §4, [grammar.md](grammar.md) §25), and it is what lets a bare `ARRAY[1,2]` — an `i64[]`, because a bare
 integer literal defaults to `i64` ([types.md](types.md) §6) — compare with an `i32[]` column
 (`xs = ARRAY[1,2]`) the way PostgreSQL's `int4`-typed literal does. Its one visible divergence: two
 *typed* integer-width arrays (`'{1}'::i32[] = '{1}'::i64[]`) compare by value, where PostgreSQL has no
@@ -528,6 +531,7 @@ corpus lands.
 |---|---|
 | Unknown element type in a `T[]` declaration | `42704` undefined_object |
 | Non-unifiable elements in `ARRAY[…]` / comparing an array with an array of a different element type (other than an integer-width difference, §5) | `42804` datatype_mismatch |
+| Two array types whose element types do not unify at a common-type site — the nested `ARRAY[ARRAY[…], …]`, `CASE`, `COALESCE`, `GREATEST`/`LEAST`, `VALUES`, a set operation ([types.md](types.md) §4) | `42846` cannot_coerce |
 | Subscripting a non-array base | `42804` datatype_mismatch |
 | Element value out of range (via element coercion) | `22003` numeric_value_out_of_range |
 | Malformed array text literal (`array_in`), incl. non-rectangular `'{{…},{…}}'` / declared-dims mismatch | `22P02` invalid_text_representation |

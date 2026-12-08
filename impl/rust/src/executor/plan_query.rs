@@ -1438,7 +1438,7 @@ impl Engine {
             *r == ResolvedType::Text && output_column_is_string_literal(rhs, i),
         ];
         let arms = [lhs, rhs];
-        if !host_unify_applies(&types, Some(&literal)) {
+        if !select_common_applies(&types, Some(&literal)) {
             // With no host-registered type, a literal column beside a string-native, enum, array
             // or range column is read as that type (types.md §5): resolved here, its error located
             // at the literal, and the value replacing each of the arm's rows' text when they arrive.
@@ -1465,22 +1465,27 @@ impl Engine {
             return Ok(Some((common, lc, rc)));
         }
         let registry = self.session.env.functions();
-        let common = select_host_common_type(registry, &types, Some(&literal), common_type)
-            .map_err(|f| {
-                let mismatch = |a: &ResolvedType, b: &ResolvedType| {
-                    EngineError::new(
-                        SqlState::DatatypeMismatch,
-                        format!(
-                            "{} types {} and {} cannot be matched",
-                            setop_name(op),
-                            a.type_name(),
-                            b.type_name()
-                        ),
-                    )
-                };
-                f.err(setop_name(op), &mismatch)
-                    .with_position(output_column_location(arms[f.at], i).0)
-            })?;
+        let common = select_host_common_type(
+            registry,
+            &types,
+            Some(&literal),
+            &with_array_rule(common_type),
+        )
+        .map_err(|f| {
+            let mismatch = |a: &ResolvedType, b: &ResolvedType| {
+                EngineError::new(
+                    SqlState::DatatypeMismatch,
+                    format!(
+                        "{} types {} and {} cannot be matched",
+                        setop_name(op),
+                        a.type_name(),
+                        b.type_name()
+                    ),
+                )
+            };
+            f.err(setop_name(op), &mismatch)
+                .with_position(output_column_location(arms[f.at], i).0)
+        })?;
         let mut conv = [SetopConvert::None, SetopConvert::None];
         for (k, t) in types.iter().enumerate() {
             if literal[k] {

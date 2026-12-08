@@ -2113,8 +2113,10 @@ cannot drift apart. The pair `(X, Y)` unifies to:
 - float widths **promoted** to the widest: `f32 ∪ f64` → **`f64`** (oracle: `float4 ∪ float8` →
   `double precision`). Float never meets integer/`decimal` — that pair stays `42804`, the float
   island ([float.md](float.md) §6; PostgreSQL would promote to `double precision`);
-- two **arrays** element-wise, when their elements differ **only in integer width** (`i32[] ∪
-  i64[]` → `i64[]`, a value no-op);
+- two **arrays** by their element types under this same rule, each input converted element-wise
+  (`i32[] ∪ i64[]` → `i64[]`, a value no-op; `i32[] ∪ decimal[]` → `decimal[]`; `f32[] ∪ f64[]` →
+  `f64[]`; [types.md](types.md) §4); two arrays whose element types do not unify are **`42846`**
+  "could not convert type `X[]` to `Y[]`" at the input that cannot be converted, as in PostgreSQL;
 - two **anonymous records** (`ROW(…)` results) of the same arity field-wise, by the same
   integer-width rule (`ROW(1::i32) ∪ ROW(2::i64)` → a record of `i64`, a value no-op —
   [composite.md](composite.md) §13);
@@ -2124,7 +2126,7 @@ cannot drift apart. The pair `(X, Y)` unifies to:
   `date`, `interval`, `f32`, arrays (`json[]` included), every range, every composite (oracle: each
   such pair is accepted by PostgreSQL in `VALUES`, `UNION ALL`, `CASE`, and `COALESCE`);
 - any other pairing is **`42804`** (PostgreSQL: "UNION types `X` and `Y` cannot be matched").
-  `json ∪ jsonb`, `i32range ∪ i64range`, `i32[] ∪ text[]`, two different named composites, and a
+  `json ∪ jsonb`, `i32range ∪ i64range`, two different named composites, and a
   named composite with an anonymous `ROW(…)` are all `42804` — PostgreSQL rejects each too, as
   `42846` "could not convert type" for the same-category pairs (jed's standing `42804` convention for
   an unconvertible pair — types.md §9).
@@ -2133,13 +2135,13 @@ A column that is **`NULL`-typed in every operand** stays untyped in a set operat
 resolves it to `text` — the type is not observed in output, see `setops/types.test`); an all-`NULL`
 `CASE`/`COALESCE`/`GREATEST`/`LEAST` is `text`.
 
-**Deliberate narrowing — element-wise array widening that rewrites elements.** PostgreSQL unifies
-array element types by its full coercion lattice (`int[] ∪ numeric[]` → `numeric[]`, `float4[] ∪
-float8[]` → `float8[]`). jed unifies array elements only across integer widths, the one widening
-that leaves every element value untouched; a pair whose unification would convert each element
-(int → `decimal`, `f32` → `f64`, inside an array or a composite field) is `42804` — deferred, not
-foreclosed (recorded in the override ledger). Likewise an anonymous `ROW(…)` unifies only with an
-anonymous `ROW(…)` of the same arity whose fields differ at most in integer width. PostgreSQL types
+**Deliberate narrowing — record field widening that rewrites fields.** PostgreSQL unifies array
+element types by its full coercion lattice, and jed by this rule (the float island aside: `decimal[]
+∪ f64[]` is jed's `42846`, ledgered). A record is narrower: an anonymous `ROW(…)` unifies only with
+an anonymous `ROW(…)` of the same arity whose fields differ at most in integer width — a pair whose
+unification would convert a field (int → `decimal`, `f32` → `f64`) is `42804`, deferred, not
+foreclosed (recorded in the override ledger), and so is an array of such records (`42804`, the
+record rule's code, not the two-array rule's `42846`). PostgreSQL types
 every anonymous record as `record` and accepts any mix, keeping each row's own field types — so it
 then cannot compare two rows whose field types differ (`42804` *cannot compare dissimilar column
 types*), where jed's widened column compares.
@@ -3867,7 +3869,8 @@ SELECT GREATEST(low, NULL, high)                 -- NULLs are skipped; = GREATES
   dropped; an **all-NULL `GREATEST`/`LEAST` is `text`** (PostgreSQL's all-unknown rule); numerics
   promote (decimal if any argument is decimal, else the widest integer; an integer winner widens
   to decimal at eval), **float widths promote to the widest** (the mixed-width `f32`/`f64` set
-  widens to `f64` so the comparator sees one width), arrays unify across element integer widths,
+  widens to `f64` so the comparator sees one width), arrays unify by their element types
+  ([types.md](types.md) §4),
   and any other family must be **identical** (same element type for `range`, same shape for
   `composite`). Because the fold compares its winner, the common type must additionally be
   **orderable**, so the resolved type is gated through the comparability matrix — a **non-orderable** type (`json`/`jsonpath`, which ship

@@ -617,11 +617,15 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
       `COALESCE`, `CASE`, `GREATEST`/`LEAST`, `ARRAY[…]`, `VALUES`, set operations and recursive CTE
       terms over `cidr[]` and `inet[]` are `inet[]`, and `inet[]` beside `text[]` is `42846`
       (host-types.md §5.3; `types/host_inet.test`, oracle-checked, `types/host_inet_cost_jed.test`).
-    - [ ] _follow-on (every core, a wrong result found with the one above):_ the nested `ARRAY[…]`
-      constructor's built-in rule accepts any two array types and keeps the first:
-      `ARRAY[ARRAY[1::i32], ARRAY['a'::text]]` is `{{1},{a}}` (PostgreSQL `42846`), and
-      `ARRAY[ARRAY[1::i32], ARRAY[3000000000::i64]]` is an `i32[]` holding an out-of-range value
-      (PostgreSQL `bigint[]`). Unify the sub-arrays as `ARRAY`'s elements (types.md §5).
+    - [x] _follow-on (every core, a wrong result found with the one above):_ two built-in array
+      types unify by their element types, converted element-wise, or are `42846` at the input
+      that cannot be converted (types.md §4, array.md §1): the nested `ARRAY[…]` constructor kept
+      the first sub-array's type (`ARRAY[ARRAY[1::i32], ARRAY['a'::text]]` was `{{1},{a}}`, and an
+      `i32[]` could hold `3000000000`), and the other common-type sites gave `42804`
+      (`types/array_unify.test`, `types/array_multidim.test`, oracle-checked).
+    - [ ] _follow-on (every core):_ the flat `ARRAY[1, 1.5]` / `ARRAY[3.5, 4]` is `42804` under the
+      flat-element narrowing, where PostgreSQL gives `numeric[]` (`COALESCE(1, 1.5)` already
+      unifies).
   - [x] Step 5b — typmods (§13.5; format v70: descriptor flags bit 5 + an i32; all three cores;
     the simulation's `host_layouts` knob). _(size: L)_ Follow-ons: a store re-applies a typmod the
     value already has (a pin, one `operator_eval`); a third modifier is `42601` where PG passes it

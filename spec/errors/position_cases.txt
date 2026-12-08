@@ -1632,6 +1632,56 @@ run: SELECT COALESCE('{1}'::int[], '{x}')
 code: 22P02
 position: 31
 
+# Two array types whose element types do not unify (types.md §4): both are of category A, so the
+# input that cannot be converted to the common type is 42846, at that input (a CASE's ELSE result is
+# scanned first, so a THEN result is the one converted). An array beside a non-array is 42804, the
+# categories checked across every input first.
+
+case: ARRAY sub-arrays of element types that do not unify
+run: SELECT ARRAY[ARRAY[1], ARRAY['a'::text]]
+code: 42846
+position: 24
+
+case: ARRAY later sub-array of an element type that does not unify
+run: SELECT ARRAY[ARRAY[1], ARRAY[2], ARRAY['a'::text]]
+code: 42846
+position: 34
+
+case: COALESCE arrays of element types that do not unify
+run: SELECT COALESCE(ARRAY[1], ARRAY['x'::text])
+code: 42846
+position: 27
+
+case: CASE arrays of element types that do not unify
+run: SELECT CASE WHEN true THEN ARRAY[1] ELSE ARRAY['x'::text] END
+code: 42846
+position: 28
+
+case: GREATEST arrays of element types that do not unify
+run: SELECT GREATEST(ARRAY[1], ARRAY['x'::text])
+code: 42846
+position: 27
+
+case: VALUES arrays of element types that do not unify
+run: VALUES (ARRAY[1]), (ARRAY['x'::text])
+code: 42846
+position: 21
+
+case: UNION arrays of element types that do not unify
+run: SELECT ARRAY[1] UNION SELECT ARRAY['x'::text]
+code: 42846
+position: 30
+
+case: recursive CTE term arrays of element types that do not unify
+run: WITH RECURSIVE r(x) AS (SELECT ARRAY[1] UNION ALL SELECT ARRAY['x'::text] FROM r) SELECT x FROM r
+code: 42846
+position: 58
+
+case: COALESCE arrays beside a non-array
+run: SELECT COALESCE(ARRAY[1], ARRAY['x'::text], 5)
+code: 42804
+position: 45
+
 # --- assignments (42804) -------------------------------------------------------------------------
 # A value of the wrong type for its target column points at the value and carries PostgreSQL's
 # assignment hint (error-fields.md §11.7).

@@ -5,8 +5,9 @@ import "fmt"
 // Unifying a host type with other types (spec/design/host-types.md §5.3): where a host-registered
 // type is among the inputs of CASE, COALESCE, GREATEST/LEAST, ARRAY[…], a VALUES column or a
 // set-operation column, PostgreSQL's select_common_type over categories (§2.4) and implicit casts
-// replaces jed's built-in rule. With no host-registered type among the inputs the built-in rule
-// runs unchanged.
+// replaces jed's built-in rule. Two array types of different element types among the inputs take
+// the same scan, with the built-in rule over their element types (types.md §4). With neither among
+// the inputs the built-in rule runs unchanged.
 
 // builtinUnify is a form's built-in pairwise rule (commonType, or the array-element rule), which
 // answers "an implicit cast reaches Y from X" for two built-in types.
@@ -27,6 +28,51 @@ func isHostRegistered(t resolvedType) bool {
 // among a common-type site's inputs (§5.3 "Arrays of host types").
 func isHostArray(t resolvedType) bool {
 	return t.kind == rtArray && t.elem != nil && isHostRegistered(*t.elem)
+}
+
+// commonArrayType is the built-in rule over two array types (types.md §4): their element types unify
+// by commonType, the result being the unified element type's array.
+func commonArrayType(a, b resolvedType) (resolvedType, bool) {
+	elem, ok := commonType(*a.elem, *b.elem)
+	if !ok {
+		return resolvedType{}, false
+	}
+	return resolvedType{kind: rtArray, elem: &elem}, true
+}
+
+// withArrayRule is a form's built-in pairwise rule with two array types unified by commonArrayType.
+func withArrayRule(builtin builtinUnify) builtinUnify {
+	return func(a, b resolvedType) (resolvedType, bool) {
+		if a.kind == rtArray && b.kind == rtArray && a.elem != nil && b.elem != nil {
+			return commonArrayType(a, b)
+		}
+		return builtin(a, b)
+	}
+}
+
+// arraysDiffer reports two array types of different element types among the inputs types that are
+// not bare string literals (literal, nil for none): they unify by PostgreSQL's scan, where both are
+// of category A and an input whose elements do not convert is 42846 (types.md §4). An array of
+// anonymous records takes no part: it keeps the record rule and its 42804 (grammar.md §25).
+func arraysDiffer(types []resolvedType, literal []bool) bool {
+	var first *resolvedType
+	for i := range types {
+		if (literal != nil && literal[i]) || types[i].kind != rtArray || isAnonymousRecord(*types[i].elem) {
+			continue
+		}
+		if first == nil {
+			first = &types[i]
+		} else if !resolvedTypeEqual(*first, types[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// selectCommonApplies reports whether PostgreSQL's select_common_type scan (selectHostCommonType)
+// decides the common type of the inputs types: §5.3 applies, or two array types differ.
+func selectCommonApplies(types []resolvedType, literal []bool) bool {
+	return hostUnifyApplies(types, literal) || arraysDiffer(types, literal)
 }
 
 // hostUnifyApplies reports whether §5.3 decides the common type of the inputs types: a
@@ -161,9 +207,10 @@ func fixedMismatch(msg string) func(a, b resolvedType) error {
 // convertToCommon converts node, an input of type from, to the common type to (§5.3 "Conversion"):
 // wrapped in the registered implicit cast when either is host-registered, or in the element-wise
 // array cast through it when either is an array of a host-registered type (a call of the cast's
-// function per element, §5.2); a bpchar to text is stripped. Any other built-in pair is converted
-// by the form itself (an integer to decimal, an f32 to f64), so node is returned unchanged. cast
-// reports a host cast was applied.
+// function per element, §5.2); an array of built-in elements whose values change converts
+// element-wise by the built-in element cast (builtinArrayConvert); a bpchar to text is stripped.
+// Any other built-in pair is converted by the form itself (an integer to decimal, an f32 to f64),
+// so node is returned unchanged. cast reports a host cast was applied.
 func convertToCommon(reg *hostRegistry, node *rExpr, from, to resolvedType) (out *rExpr, cast bool) {
 	if resolvedTypeEqual(from, to) || from.kind == rtNull {
 		return node, false
@@ -175,6 +222,9 @@ func convertToCommon(reg *hostRegistry, node *rExpr, from, to resolvedType) (out
 		elem := c.target.colType()
 		return &rExpr{kind: reArrayCast, operand: node, castElem: &elem, hostElemMode: hostElemCall, hostElemFn: c.fn, unifyCast: true}, true
 	}
+	if from.kind == rtArray && to.kind == rtArray {
+		return builtinArrayConvert(node, *from.elem, *to.elem), false
+	}
 	if isHostRegistered(from) || isHostRegistered(to) {
 		if c := hostImplicitCast(reg, from, to); c != nil {
 			return hostCastNode(reg, c, node), true
@@ -185,6 +235,30 @@ func convertToCommon(reg *hostRegistry, node *rExpr, from, to resolvedType) (out
 		return bpcharToText(node), false
 	}
 	return node, false
+}
+
+// builtinArrayConvert converts node, an array of element type from, to an array of the common
+// element type to (types.md §4): when the elements' values change (unifyWidens — an integer to
+// decimal, an f32 to f64, bpchar and text), node is wrapped in the element-wise array cast to the
+// unconstrained element type, a unifying cast that charges nothing (no operator_eval, as the scalar
+// conversions to a common type charge none); a NULL array stays NULL and a NULL element NULL, and the
+// dimensions and bounds are kept. Integer widths and an anonymous record's integer fields change no
+// value, so node is returned unchanged.
+func builtinArrayConvert(node *rExpr, from, to resolvedType) *rExpr {
+	if !unifyWidens(from, to) {
+		return node
+	}
+	st, _ := resolvedToScalar(to)
+	return &rExpr{kind: reArrayCast, operand: node, castElem: &colType{Scalar: st}, unifyCast: true}
+}
+
+// unifyWidens reports whether a value of type from changes on its conversion to the common type to:
+// an integer to decimal, an f32 to f64, or bpchar and text either way (grammar.md §25, bpchar.md §5).
+func unifyWidens(from, to resolvedType) bool {
+	return (from.kind == rtInt && to.kind == rtDecimal) ||
+		(from.kind == rtFloat32 && to.kind == rtFloat64) ||
+		(from.kind == rtText && to.kind == rtBpchar) ||
+		(from.kind == rtBpchar && to.kind == rtText)
 }
 
 // adaptLiteralToCommon reads a bare string literal as the common type: a host type's input, an
@@ -274,14 +348,15 @@ func builtinLiteralCommon(types []resolvedType, literal []bool, builtin builtinU
 
 // unifyHostInputs is §5.3 for a form whose inputs are resolved nodes (CASE, COALESCE,
 // GREATEST/LEAST, ARRAY[…], a VALUES column): exprs, nodes and types are parallel and in
-// PostgreSQL's scan order. done=false when §5.3 does not apply, the form's built-in rule then
-// deciding: each bare string literal is first read in place as the built-in common type of the
-// other inputs when that type takes one (builtinLiteralCommon), types updated. Otherwise each input
-// not of the common type is converted in place (a literal read as the common type, a host value
-// wrapped in its implicit cast) and types updated; a failure is located at its input.
+// PostgreSQL's scan order. done=false when neither §5.3 applies nor two array types differ
+// (selectCommonApplies), the form's built-in rule then deciding: each bare string literal is first
+// read in place as the built-in common type of the other inputs when that type takes one
+// (builtinLiteralCommon), types updated. Otherwise each input not of the common type is converted
+// in place (a literal read as the common type, a host value wrapped in its implicit cast, an array
+// converted element-wise) and types updated; a failure is located at its input.
 func unifyHostInputs(s *scope, exprs []exprNode, nodes []**rExpr, types []resolvedType, builtin builtinUnify, form string, mismatch func(a, b resolvedType) error, ag *aggCtx, params *paramTypes) (resolvedType, bool, error) {
 	literal := literalMask(exprs)
-	if !hostUnifyApplies(types, literal) {
+	if !selectCommonApplies(types, literal) {
 		common, ok := builtinLiteralCommon(types, literal, builtin)
 		if !ok {
 			return resolvedType{}, false, nil
@@ -299,7 +374,7 @@ func unifyHostInputs(s *scope, exprs []exprNode, nodes []**rExpr, types []resolv
 		return resolvedType{}, false, nil
 	}
 	reg := hostRegistryOf(s)
-	common, fail := selectHostCommonType(reg, types, literal, builtin)
+	common, fail := selectHostCommonType(reg, types, literal, withArrayRule(builtin))
 	if fail != nil {
 		return resolvedType{}, true, positionError(fail.err(form, mismatch), exprLocation(exprs[fail.at]))
 	}

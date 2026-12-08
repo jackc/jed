@@ -2821,8 +2821,9 @@ pub(crate) fn require_text_or_null(ty: &ResolvedType) -> Result<()> {
 /// mix (e.g. integer and text) is 42804.
 /// Unify the element types of an `ARRAY[…]` constructor into one element type (spec/design/array.md
 /// §1). All-NULL → text (the PG unknown rule). All integer → the widest via the promotion tower (no
-/// runtime coercion — every integer is an i64 value). Otherwise every element must be the SAME
-/// family — a cross-family mix (including int + decimal) is a documented `42804` narrowing this
+/// runtime coercion — every integer is an i64 value). All arrays (the nested form) → the two-array
+/// rule (`common_array_type`, types.md §4; the caller converts the sub-arrays). Otherwise every
+/// element must be the SAME family — a cross-family mix (including int + decimal) is a documented `42804` narrowing this
 /// slice (the representation-changing coercion is deferred with `numeric(p,s)[]`).
 pub(crate) fn unify_array_element_types(types: &[ResolvedType]) -> Result<ResolvedType> {
     let non_null: Vec<&ResolvedType> = types.iter().filter(|t| **t != ResolvedType::Null).collect();
@@ -2836,18 +2837,25 @@ pub(crate) fn unify_array_element_types(types: &[ResolvedType]) -> Result<Resolv
         }
         return Ok(acc);
     }
+    let mut first = first.clone();
     for t in &non_null[1..] {
+        if let (ResolvedType::Array(_), ResolvedType::Array(_)) = (&first, *t) {
+            first = common_array_type(&first, t).ok_or_else(|| {
+                type_error("array elements must all be of the same type".to_string())
+            })?;
+            continue;
+        }
         // Two preloaded types (uuid, bytea) share the host variant, so a host element must be
         // the same host type.
-        if std::mem::discriminant(*t) != std::mem::discriminant(first)
-            || (matches!(first, ResolvedType::Host(_)) && *t != first)
+        if std::mem::discriminant(*t) != std::mem::discriminant(&first)
+            || (matches!(first, ResolvedType::Host(_)) && **t != first)
         {
             return Err(type_error(
                 "array elements must all be of the same type".to_string(),
             ));
         }
     }
-    Ok(first.clone())
+    Ok(first)
 }
 
 /// A `2202E` array-subscript error (spec/design/array.md §11).

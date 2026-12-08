@@ -18,9 +18,11 @@ import (
 
 // unifyArrayElementTypes unifies the element types of an ARRAY[...] constructor into one element
 // type (spec/design/array.md §1). All-NULL → text (the PG unknown rule). All integer → the widest
-// via the promotion tower (no runtime coercion — every integer is an i64 value). Otherwise every
-// element must be the SAME family — a cross-family mix (including int + decimal) is a documented
-// 42804 narrowing this slice (the representation-changing coercion is deferred with numeric(p,s)[]).
+// via the promotion tower (no runtime coercion — every integer is an i64 value). All arrays (the
+// nested form) → the two-array rule (commonArrayType, types.md §4; the caller converts the
+// sub-arrays). Otherwise every element must be the SAME family — a cross-family mix (including
+// int + decimal) is a documented 42804 narrowing this slice (the representation-changing coercion
+// is deferred with numeric(p,s)[]).
 func unifyArrayElementTypes(types []resolvedType) (resolvedType, error) {
 	nonNull := make([]resolvedType, 0, len(types))
 	for _, t := range types {
@@ -47,6 +49,14 @@ func unifyArrayElementTypes(types []resolvedType) (resolvedType, error) {
 	}
 	first := nonNull[0]
 	for _, t := range nonNull[1:] {
+		if first.kind == rtArray && t.kind == rtArray {
+			u, ok := commonArrayType(first, t)
+			if !ok {
+				return resolvedType{}, typeError("array elements must all be of the same type")
+			}
+			first = u
+			continue
+		}
 		// Two preloaded types (uuid, bytea) share the host kind: the type is the host entry.
 		if t.kind != first.kind || t.host != first.host {
 			return resolvedType{}, typeError("array elements must all be of the same type")

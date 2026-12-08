@@ -277,7 +277,13 @@ compare. The full contract — value conversion, per-value display scale, NULL-s
 is in grammar.md §25 and [cost.md](cost.md) §3. When a host type is among the inputs (of a set operation, `CASE`,
 `COALESCE`, `GREATEST`/`LEAST`, `VALUES` or `ARRAY[…]`), PostgreSQL's `select_common_type` over
 categories and implicit casts decides instead ([host-types.md §5.3](host-types.md)); this rule is
-its built-in step.
+its built-in step. **Two array types** unify by their element types under this rule, the result
+being the unified element type's array, each input converted element-wise (`i32[]` beside `i64[]` is
+`i64[]`); two array types whose element types do not unify are `42846` *FORM could not convert type
+X[] to Y[]* at the input that cannot be converted, as in PostgreSQL, where both are of category `A`
+(`COALESCE(ARRAY[1], ARRAY['x'::text])`); an array beside a non-array stays `42804`. The element-wise
+conversion charges nothing, as the scalar conversions to a common type charge none
+([cost.md](cost.md) §3).
 
 ## 5. Coercion / casts
 

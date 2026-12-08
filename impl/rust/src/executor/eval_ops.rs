@@ -1073,25 +1073,27 @@ pub(crate) fn widen_to_unified(v: Value, to: &ResolvedType) -> Value {
 }
 
 /// Convert each row's values in place to the unified set-operation column types (`widen_to_unified`
-/// — integer → decimal, f32 → f64; a NULL stays NULL). Only columns whose type actually changed are
-/// touched.
+/// — integer → decimal, f32 → f64, bpchar and text; a NULL stays NULL), an array column's each
+/// element so (types.md §4; a NULL array or element stays NULL, dimensions and bounds kept). Only
+/// columns whose type actually changed are touched; like the scalar conversions, the element-wise
+/// one charges nothing (cost.md §3).
 pub(crate) fn coerce_setop_rows(
     rows: &mut [Vec<Value>],
     from: &[ResolvedType],
     to: &[ResolvedType],
 ) -> Result<()> {
     for (i, (f, t)) in from.iter().zip(to.iter()).enumerate() {
-        let widens = matches!(
-            (f, t),
-            (ResolvedType::Int(_), ResolvedType::Decimal)
-                | (
-                    ResolvedType::Float(ScalarType::Float32),
-                    ResolvedType::Float(ScalarType::Float64)
-                )
-                | (ResolvedType::Text, ResolvedType::Bpchar)
-                | (ResolvedType::Bpchar, ResolvedType::Text)
-        );
-        if widens {
+        if let (ResolvedType::Array(fe), ResolvedType::Array(te)) = (f, t) {
+            if !unify_widens(fe, te) {
+                continue;
+            }
+            for row in rows.iter_mut() {
+                let v = std::mem::replace(&mut row[i], Value::Null);
+                row[i] = widen_array_to_unified(v, te);
+            }
+            continue;
+        }
+        if unify_widens(f, t) {
             for row in rows.iter_mut() {
                 let v = std::mem::replace(&mut row[i], Value::Null);
                 row[i] = widen_to_unified(v, t);
@@ -1099,6 +1101,24 @@ pub(crate) fn coerce_setop_rows(
         }
     }
     Ok(())
+}
+
+/// Convert each element of the array `v` to the common element type `elem` by `widen_to_unified`; a
+/// NULL array is returned as is.
+fn widen_array_to_unified(v: Value, elem: &ResolvedType) -> Value {
+    let Value::Array(a) = v else {
+        return v;
+    };
+    let elements = a
+        .elements
+        .into_iter()
+        .map(|el| widen_to_unified(el, elem))
+        .collect();
+    Value::Array(ArrayVal {
+        dims: a.dims,
+        lbounds: a.lbounds,
+        elements,
+    })
 }
 
 /// Combine the operands' rows per the set operator + ALL flag (spec/design/grammar.md §25). Rows

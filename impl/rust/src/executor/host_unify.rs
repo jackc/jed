@@ -2,8 +2,9 @@
 //! built-in function's slot (§5.2). Where a host-registered type is among the inputs of `CASE`,
 //! `COALESCE`, `GREATEST`/`LEAST`, `ARRAY[…]`, a `VALUES` column or a set-operation column,
 //! PostgreSQL's `select_common_type` over categories (§2.4) and implicit casts replaces jed's built-in
-//! rule. With no host-registered type among the inputs the built-in rule runs unchanged. Mirrors
-//! impl/go host_unify.go.
+//! rule. Two array types of different element types among the inputs take the same scan, with the
+//! built-in rule over their element types (types.md §4). With neither among the inputs the built-in
+//! rule runs unchanged. Mirrors impl/go host_unify.go.
 
 use super::*;
 use crate::extension::ExtensionRegistry;
@@ -71,6 +72,58 @@ pub(crate) fn sig_category(registry: &ExtensionRegistry, t: &SigType) -> (u8, bo
     }
 }
 
+/// The built-in rule over two array types (types.md §4): their element types unify by `common_type`,
+/// the result being the unified element type's array.
+pub(crate) fn common_array_type(a: &ResolvedType, b: &ResolvedType) -> Option<ResolvedType> {
+    let (ResolvedType::Array(ae), ResolvedType::Array(be)) = (a, b) else {
+        return None;
+    };
+    common_type(ae, be).map(|e| ResolvedType::Array(Box::new(e)))
+}
+
+/// A form's built-in pairwise rule `builtin` with two array types unified by `common_array_type`.
+pub(crate) fn with_array_rule(
+    builtin: BuiltinUnify,
+) -> impl Fn(&ResolvedType, &ResolvedType) -> Option<ResolvedType> {
+    move |a, b| {
+        if matches!(a, ResolvedType::Array(_)) && matches!(b, ResolvedType::Array(_)) {
+            return common_array_type(a, b);
+        }
+        builtin(a, b)
+    }
+}
+
+/// Whether two array types of different element types are among the inputs `types` that are not
+/// bare string literals (`literal`, `None` for none): they unify by PostgreSQL's scan, where both
+/// are of category A and an input whose elements do not convert is 42846 (types.md §4). An array of
+/// anonymous records takes no part: it keeps the record rule and its 42804 (grammar.md §25).
+pub(crate) fn arrays_differ(types: &[ResolvedType], literal: Option<&[bool]>) -> bool {
+    let mut first: Option<&ResolvedType> = None;
+    for (i, t) in types.iter().enumerate() {
+        if literal.is_some_and(|l| l[i]) {
+            continue;
+        }
+        let ResolvedType::Array(e) = t else {
+            continue;
+        };
+        if matches!(&**e, ResolvedType::Composite(c) if c.name.is_none()) {
+            continue;
+        }
+        match first {
+            None => first = Some(t),
+            Some(f) if f != t => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+/// Whether PostgreSQL's `select_common_type` scan (`select_host_common_type`) decides the common
+/// type of the inputs `types`: §5.3 applies, or two array types differ.
+pub(crate) fn select_common_applies(types: &[ResolvedType], literal: Option<&[bool]>) -> bool {
+    host_unify_applies(types, literal) || arrays_differ(types, literal)
+}
+
 /// Whether §5.3 decides the common type of the inputs `types`: a host-registered type or an array of
 /// one is among the inputs that are neither a bare NULL nor a bare string literal (`literal` marks
 /// those, `None` for none), and they are not all one type or a literal is to adapt.
@@ -103,7 +156,7 @@ fn host_reaches(
     registry: &ExtensionRegistry,
     x: &ResolvedType,
     y: &ResolvedType,
-    builtin: BuiltinUnify,
+    builtin: &dyn Fn(&ResolvedType, &ResolvedType) -> Option<ResolvedType>,
 ) -> bool {
     if x == y {
         return true;
@@ -195,7 +248,7 @@ pub(crate) fn select_host_common_type(
     registry: &ExtensionRegistry,
     types: &[ResolvedType],
     literal: Option<&[bool]>,
-    builtin: BuiltinUnify,
+    builtin: &dyn Fn(&ResolvedType, &ResolvedType) -> Option<ResolvedType>,
 ) -> std::result::Result<ResolvedType, HostUnifyFailure> {
     let skip = |i: usize| matches!(types[i], ResolvedType::Null) || literal.is_some_and(|l| l[i]);
     let mut cand: Option<usize> = None;
@@ -253,9 +306,10 @@ pub(crate) fn fixed_mismatch(
 /// Convert `node`, an input of type `from`, to the common type `to` (§5.3 "Conversion"): wrapped in
 /// the registered implicit cast when either is host-registered, or in the element-wise array cast
 /// through it when either is an array of a host-registered type (a call of the cast's function per
-/// element, §5.2); a bpchar to text is stripped. Any other built-in pair is converted by the form
-/// itself (an integer to decimal, an f32 to f64), so `node` is left unchanged. Returns (changed, a
-/// host cast was applied).
+/// element, §5.2); an array of built-in elements whose values change converts element-wise by the
+/// built-in element cast (`builtin_array_convert`); a bpchar to text is stripped. Any other built-in
+/// pair is converted by the form itself (an integer to decimal, an f32 to f64), so `node` is left
+/// unchanged. Returns (changed, a host cast was applied).
 fn convert_to_common(
     registry: &ExtensionRegistry,
     node: &mut RExpr,
@@ -279,6 +333,9 @@ fn convert_to_common(
         };
         return (true, true);
     }
+    if let (ResolvedType::Array(fe), ResolvedType::Array(te)) = (from, to) {
+        return (builtin_array_convert(node, fe, te), false);
+    }
     if is_host_registered(from) || is_host_registered(to) {
         if let Some(c) = host_implicit_cast(registry, from, to) {
             let arg = std::mem::replace(node, RExpr::ConstNull);
@@ -293,6 +350,44 @@ fn convert_to_common(
         return (true, false);
     }
     (false, false)
+}
+
+/// Convert `node`, an array of element type `from`, to an array of the common element type `to`
+/// (types.md §4): when the elements' values change (`unify_widens` — an integer to decimal, an f32
+/// to f64, bpchar and text), `node` is wrapped in the element-wise array cast to the unconstrained
+/// element type, a unifying cast that charges nothing (no `operator_eval`, as the scalar conversions
+/// to a common type charge none); a NULL array stays NULL and a NULL element NULL, and the
+/// dimensions and bounds are kept. Integer widths and an anonymous record's integer fields change no
+/// value, so `node` is left unchanged. Returns whether `node` was wrapped.
+fn builtin_array_convert(node: &mut RExpr, from: &ResolvedType, to: &ResolvedType) -> bool {
+    if !unify_widens(from, to) {
+        return false;
+    }
+    let st = resolved_to_scalar(to).expect("a widened element type is a scalar");
+    let arg = std::mem::replace(node, RExpr::ConstNull);
+    *node = RExpr::ArrayCast {
+        inner: Box::new(arg),
+        to_elem: Some(ColType::Scalar(st)),
+        typmod: None,
+        host: None,
+        unify: true,
+    };
+    true
+}
+
+/// Whether a value of type `from` changes on its conversion to the common type `to`: an integer to
+/// decimal, an f32 to f64, or bpchar and text either way (grammar.md §25, bpchar.md §5).
+pub(crate) fn unify_widens(from: &ResolvedType, to: &ResolvedType) -> bool {
+    matches!(
+        (from, to),
+        (ResolvedType::Int(_), ResolvedType::Decimal)
+            | (
+                ResolvedType::Float(ScalarType::Float32),
+                ResolvedType::Float(ScalarType::Float64)
+            )
+            | (ResolvedType::Text, ResolvedType::Bpchar)
+            | (ResolvedType::Bpchar, ResolvedType::Text)
+    )
 }
 
 /// Read a bare string literal as the common type: a host type's input, an enum's, array's or
@@ -384,11 +479,12 @@ pub(crate) fn builtin_literal_common(
 
 /// §5.3 for a form whose inputs are resolved nodes (`CASE`, `COALESCE`, `GREATEST`/`LEAST`,
 /// `ARRAY[…]`, a `VALUES` column): `exprs`, `nodes` and `types` are parallel and in PostgreSQL's scan
-/// order. `Ok(None)` when §5.3 does not apply, the form's built-in rule then deciding: each bare
-/// string literal is first read in place as the built-in common type of the other inputs when that
-/// type takes one (`builtin_literal_common`), `types` updated. Otherwise each input not of the
-/// common type is converted in place (a literal read as the common type, a host value wrapped in its
-/// implicit cast) and `types` updated; a failure is located at its input.
+/// order. `Ok(None)` when neither §5.3 applies nor two array types differ (`select_common_applies`),
+/// the form's built-in rule then deciding: each bare string literal is first read in place as the
+/// built-in common type of the other inputs when that type takes one (`builtin_literal_common`),
+/// `types` updated. Otherwise each input not of the common type is converted in place (a literal
+/// read as the common type, a host value wrapped in its implicit cast, an array converted
+/// element-wise) and `types` updated; a failure is located at its input.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn unify_host_inputs(
     scope: &Scope,
@@ -402,7 +498,7 @@ pub(crate) fn unify_host_inputs(
     params: &mut ParamTypes,
 ) -> Result<Option<ResolvedType>> {
     let literal = literal_mask(exprs);
-    if !host_unify_applies(types, literal.as_deref()) {
+    if !select_common_applies(types, literal.as_deref()) {
         let Some(common) = builtin_literal_common(types, literal.as_deref(), builtin) else {
             return Ok(None);
         };
@@ -419,11 +515,16 @@ pub(crate) fn unify_host_inputs(
         return Ok(None);
     }
     let registry = host_registry(scope);
-    let common =
-        select_host_common_type(registry, types, literal.as_deref(), builtin).map_err(|f| {
-            f.err(form, mismatch)
-                .with_position(exprs[f.at].location().0)
-        })?;
+    let common = select_host_common_type(
+        registry,
+        types,
+        literal.as_deref(),
+        &with_array_rule(builtin),
+    )
+    .map_err(|f| {
+        f.err(form, mismatch)
+            .with_position(exprs[f.at].location().0)
+    })?;
     for i in 0..types.len() {
         if literal.as_ref().is_some_and(|l| l[i]) {
             if types[i] == common {

@@ -420,6 +420,13 @@ file = "expr/array_compatible.test"
 sql = "SELECT array_append(ds, f) FROM t"
 reason = "jed: a decimal[] meeting an f64 has no common element type (the float island, float.md §6; grammar.md §25): 42883. PostgreSQL's anycompatible resolution widens numeric with float8 to float8 and returns {1.5,2.25}."
 
+# --- two array types at a common-type site (types.md §4): their element types unify by jed's built-in
+# rule, where float never meets an integer or decimal (the float island, float.md §6).
+[[override]]
+file = "types/array_unify.test"
+sql = "SELECT d FROM t INTERSECT SELECT g FROM t"
+reason = "jed: decimal[] and f64[] have no common element type — float never meets decimal implicitly (the float island, float.md §6; grammar.md §25) — so the f64[] column cannot be converted: 42846, as for any two array types whose elements do not unify (types.md §4). PostgreSQL's implicit numeric → float8 cast makes float8[] the common type and returns the matching rows. The same strictness jed applies to `decimal UNION f64` (42804)."
+
 # --- anonymous record columns (composite.md §1): jed's record type is static — a derived relation's
 # record column carries its field list — so field access always resolves. PostgreSQL's `record` is
 # dynamic: it keeps the field list only where the planner still sees the ROW(…) expression (a plain
@@ -1445,8 +1452,8 @@ sql = "UPDATE rp SET id = 2"
 reason = "jed: NO ACTION and RESTRICT share final action-closure validation and its 23503 error, among temp tables as among main-database tables; PostgreSQL 18 raises 23001 for RESTRICT. The single validation/error path is the documented simplification in constraints.md §6.7."
 
 # --- type unification (setops/unify_types.test, grammar.md §25): a pair with no common type is
-# 42804 in jed where PostgreSQL reports 42846 for a same-category unconvertible pair; and jed
-# unifies array elements only across integer widths (no per-element int -> decimal rewrite).
+# 42804 in jed where PostgreSQL reports 42846 for a same-category unconvertible pair (two array types
+# excepted: they are 42846 in jed too, types.md §4).
 [[override]]
 file = "setops/unify_types.test"
 sql = "SELECT x FROM (VALUES ('1'::json), ('1'::jsonb)) v(x)"
@@ -1455,11 +1462,6 @@ reason = "jed reports an unconvertible pair at a type-unification position as 42
 [[override]]
 file = "setops/unify_types.test"
 sql = "SELECT x FROM (VALUES ('[1,2)'::int4range), ('[1,2)'::int8range)) v(x)"
-reason = "jed reports an unconvertible pair at a type-unification position as 42804 datatype_mismatch (grammar.md §25 — jed's standing convention for an unconvertible pair, types.md §9); PostgreSQL rejects the same pair as 42846 cannot_coerce (\"could not convert type\"). Both reject; only the SQLSTATE differs."
-
-[[override]]
-file = "setops/unify_types.test"
-sql = "SELECT x FROM (VALUES (ARRAY[1::i32]), (ARRAY['a'::text])) v(x)"
 reason = "jed reports an unconvertible pair at a type-unification position as 42804 datatype_mismatch (grammar.md §25 — jed's standing convention for an unconvertible pair, types.md §9); PostgreSQL rejects the same pair as 42846 cannot_coerce (\"could not convert type\"). Both reject; only the SQLSTATE differs."
 
 [[override]]
@@ -1474,22 +1476,12 @@ reason = "jed reports an unconvertible pair at a type-unification position as 42
 
 [[override]]
 file = "setops/unify_types.test"
-sql = "SELECT ARRAY[1::i32] UNION ALL SELECT ARRAY['a'::text]"
-reason = "jed reports an unconvertible pair at a type-unification position as 42804 datatype_mismatch (grammar.md §25 — jed's standing convention for an unconvertible pair, types.md §9); PostgreSQL rejects the same pair as 42846 cannot_coerce (\"could not convert type\"). Both reject; only the SQLSTATE differs."
-
-[[override]]
-file = "setops/unify_types.test"
 sql = "SELECT '[1,2)'::int4range UNION ALL SELECT '[1,2)'::int8range"
 reason = "jed reports an unconvertible pair at a type-unification position as 42804 datatype_mismatch (grammar.md §25 — jed's standing convention for an unconvertible pair, types.md §9); PostgreSQL rejects the same pair as 42846 cannot_coerce (\"could not convert type\"). Both reject; only the SQLSTATE differs."
 
 [[override]]
 file = "setops/unify_types.test"
 sql = "SELECT '(main,1)'::uaddr UNION ALL SELECT '(main,1)'::uaddr2"
-reason = "jed reports an unconvertible pair at a type-unification position as 42804 datatype_mismatch (grammar.md §25 — jed's standing convention for an unconvertible pair, types.md §9); PostgreSQL rejects the same pair as 42846 cannot_coerce (\"could not convert type\"). Both reject; only the SQLSTATE differs."
-
-[[override]]
-file = "setops/unify_types.test"
-sql = "SELECT CASE WHEN true THEN ARRAY[1::i32] ELSE ARRAY['a'::text] END"
 reason = "jed reports an unconvertible pair at a type-unification position as 42804 datatype_mismatch (grammar.md §25 — jed's standing convention for an unconvertible pair, types.md §9); PostgreSQL rejects the same pair as 42846 cannot_coerce (\"could not convert type\"). Both reject; only the SQLSTATE differs."
 
 [[override]]
@@ -1506,11 +1498,6 @@ reason = "jed reports an unconvertible pair at a type-unification position as 42
 file = "setops/unify_types.test"
 sql = "SELECT COALESCE('1'::json, '1'::jsonb)"
 reason = "jed reports an unconvertible pair at a type-unification position as 42804 datatype_mismatch (grammar.md §25 — jed's standing convention for an unconvertible pair, types.md §9); PostgreSQL rejects the same pair as 42846 cannot_coerce (\"could not convert type\"). Both reject; only the SQLSTATE differs."
-
-[[override]]
-file = "setops/unify_types.test"
-sql = "SELECT x FROM (VALUES (ARRAY[1::i32]), (ARRAY[1.5])) v(x)"
-reason = "jed unifies array element types only across integer widths, the one widening that leaves every element value untouched (grammar.md §25 'Deliberate narrowing'); an i32[] with a decimal[] would need a per-element int -> decimal rewrite, so it is 42804. PostgreSQL unifies the pair to numeric[] and returns {1}, {1.5}. Deferred, not foreclosed."
 
 # --- bare select-list labels (grammar.md §8): jed's no-bare-label set is PostgreSQL's AS_LABEL
 # keywords, but two word groups still diverge. (1) jed has no postfix ISNULL / NOTNULL, so

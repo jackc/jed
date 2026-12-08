@@ -3,20 +3,24 @@
 //
 // Unifying a host type with other types (§5.3): where a host-registered type is among the inputs of
 // CASE, COALESCE, GREATEST/LEAST, ARRAY[…], a VALUES column or a set-operation column, PostgreSQL's
-// select_common_type over categories (§2.4) and implicit casts replaces jed's built-in rule. With no
-// host-registered type among the inputs the built-in rule runs unchanged.
+// select_common_type over categories (§2.4) and implicit casts replaces jed's built-in rule. Two array
+// types of different element types among the inputs take the same scan, with the built-in rule over
+// their element types (types.md §4). With neither among the inputs the built-in rule runs unchanged.
 
 import type { Expr, QueryExpr, SetOpKind } from "./ast.ts";
 import type { Meter } from "./cost.ts";
 import { EngineError, engineError, positionedAt } from "./errors.ts";
 import {
+  commonArrayType,
   commonType,
   exprLocation,
+  isAnonymousRecord,
   outputColumnIsStringLiteral,
   outputColumnLocation,
   outputColumnUnknownItem,
   setopName,
   unifySetopColumn,
+  unifyWidens,
 } from "./eval_ops.ts";
 import { HostValueRun } from "./host_batch.ts";
 import {
@@ -220,6 +224,38 @@ export function isHostArray(t: ResolvedType): t is { kind: "array"; elem: Resolv
   return t.kind === "array" && isHostRegistered(t.elem);
 }
 
+// withArrayRule is a form's built-in pairwise rule with two array types unified by commonArrayType.
+function withArrayRule(builtin: BuiltinUnify): BuiltinUnify {
+  return (a, b) => {
+    if (a.kind === "array" && b.kind === "array") return commonArrayType(a, b);
+    return builtin(a, b);
+  };
+}
+
+// arraysDiffer reports two array types of different element types among the inputs types that are
+// not bare string literals (literal, null for none): they unify by PostgreSQL's scan, where both are
+// of category A and an input whose elements do not convert is 42846 (types.md §4). An array of
+// anonymous records takes no part: it keeps the record rule and its 42804 (grammar.md §25).
+function arraysDiffer(types: readonly ResolvedType[], literal: readonly boolean[] | null): boolean {
+  let first: ResolvedType | null = null;
+  for (let i = 0; i < types.length; i++) {
+    const t = types[i]!;
+    if (literal?.[i] || t.kind !== "array" || isAnonymousRecord(t.elem)) continue;
+    if (first === null) first = t;
+    else if (!resolvedTypeEqual(first, t)) return true;
+  }
+  return false;
+}
+
+// selectCommonApplies reports whether PostgreSQL's select_common_type scan (selectHostCommonType)
+// decides the common type of the inputs types: §5.3 applies, or two array types differ.
+function selectCommonApplies(
+  types: readonly ResolvedType[],
+  literal: readonly boolean[] | null,
+): boolean {
+  return hostUnifyApplies(types, literal) || arraysDiffer(types, literal);
+}
+
 // hostUnifyApplies reports whether §5.3 decides the common type of the inputs types: a
 // host-registered type or an array of one is among the inputs that are neither a bare NULL nor a
 // bare string literal (literal marks those, null for none), and they are not all one type or a
@@ -376,9 +412,10 @@ export function fixedMismatch(msg: string): (a: ResolvedType, b: ResolvedType) =
 // convertToCommon converts node, an input of type from, to the common type to (§5.3 "Conversion"):
 // wrapped in the registered implicit cast when either is host-registered, or in the element-wise
 // array cast through it when either is an array of a host-registered type (a call of the cast's
-// function per element, §5.2); a bpchar to text is stripped. Any other built-in pair is converted
-// by the form itself (an integer to decimal, an f32 to f64), so node is returned unchanged. cast
-// reports a host cast was applied.
+// function per element, §5.2); an array of built-in elements whose values change converts
+// element-wise by the built-in element cast (builtinArrayConvert); a bpchar to text is stripped.
+// Any other built-in pair is converted by the form itself (an integer to decimal, an f32 to f64),
+// so node is returned unchanged. cast reports a host cast was applied.
 function convertToCommon(
   reg: HostFunctions | null,
   node: RExpr,
@@ -400,6 +437,9 @@ function convertToCommon(
     };
     return { out, cast: true };
   }
+  if (from.kind === "array" && to.kind === "array") {
+    return { out: builtinArrayConvert(node, from.elem, to.elem), cast: false };
+  }
   if (isHostRegistered(from) || isHostRegistered(to)) {
     const c = hostImplicitCast(reg, from, to);
     if (c !== null && reg !== null) return { out: hostCastNode(reg, c, node), cast: true };
@@ -407,6 +447,25 @@ function convertToCommon(
   }
   if (from.kind === "bpchar" && to.kind === "text") return { out: bpcharToText(node), cast: false };
   return { out: node, cast: false };
+}
+
+// builtinArrayConvert converts node, an array of element type from, to an array of the common
+// element type to (types.md §4): when the elements' values change (unifyWidens — an integer to
+// decimal, an f32 to f64, bpchar and text), node is wrapped in the element-wise array cast to the
+// unconstrained element type, a unifying cast that charges nothing (no operator_eval, as the scalar
+// conversions to a common type charge none); a NULL array stays NULL and a NULL element NULL, and
+// the dimensions and bounds are kept. Integer widths and an anonymous record's integer fields change
+// no value, so node is returned unchanged.
+function builtinArrayConvert(node: RExpr, from: ResolvedType, to: ResolvedType): RExpr {
+  if (!unifyWidens(from, to)) return node;
+  const st = resolvedToScalar(to)!;
+  return {
+    kind: "arrayCast",
+    toElem: { kind: "scalar", scalar: st },
+    operand: node,
+    typmod: null,
+    unifyCast: true,
+  };
 }
 
 // adaptLiteralToCommon reads a bare string literal as the common type: a host type's input, an
@@ -497,11 +556,12 @@ export function builtinLiteralCommon(
 
 // unifyHostInputs is §5.3 for a form whose inputs are resolved nodes (CASE, COALESCE,
 // GREATEST/LEAST, ARRAY[…], a VALUES column): exprs, nodes and types are parallel and in PostgreSQL's
-// scan order. null when §5.3 does not apply, the form's built-in rule then deciding: each bare string
-// literal is first read in place as the built-in common type of the other inputs when that type takes
-// one (builtinLiteralCommon), nodes and types updated. Otherwise each input not of the common type is
-// converted in place (a literal read as the common type, a host value wrapped in its implicit cast)
-// and types updated, and the common type is returned; a failure is located at its input.
+// scan order. null when neither §5.3 applies nor two array types differ (selectCommonApplies), the
+// form's built-in rule then deciding: each bare string literal is first read in place as the built-in
+// common type of the other inputs when that type takes one (builtinLiteralCommon), nodes and types
+// updated. Otherwise each input not of the common type is converted in place (a literal read as the
+// common type, a host value wrapped in its implicit cast, an array converted element-wise) and types
+// updated, and the common type is returned; a failure is located at its input.
 export function unifyHostInputs(
   scope: Scope,
   exprs: readonly Expr[],
@@ -514,7 +574,7 @@ export function unifyHostInputs(
   params: ParamTypes,
 ): ResolvedType | null {
   const literal = literalMask(exprs);
-  if (!hostUnifyApplies(types, literal)) {
+  if (!selectCommonApplies(types, literal)) {
     const common = builtinLiteralCommon(types, literal, builtin);
     if (common === null) return null;
     for (let i = 0; i < types.length; i++) {
@@ -532,7 +592,7 @@ export function unifyHostInputs(
     return null;
   }
   const reg = hostRegistryOf(scope);
-  const sel = selectHostCommonType(reg, types, literal, builtin);
+  const sel = selectHostCommonType(reg, types, literal, withArrayRule(builtin));
   if ("fail" in sel) {
     throw positionedAt(hostUnifyError(sel.fail, form, mismatch), exprLocation(exprs[sel.fail.at]!));
   }
@@ -771,7 +831,7 @@ export function unifyHostSetopColumn(
     r.kind === "text" && outputColumnIsStringLiteral(rhs, i),
   ];
   const arms = [lhs, rhs];
-  if (!hostUnifyApplies(types, literal)) {
+  if (!selectCommonApplies(types, literal)) {
     // With no host-registered type, a literal column beside a string-native, enum, array or range
     // column is read as that type (types.md §5): resolved here, its error located at the literal,
     // and the value replacing each of the arm's rows' text when they arrive.
@@ -797,7 +857,7 @@ export function unifyHostSetopColumn(
     }
     return { type: common, lhs: conv[0]!, rhs: conv[1]! };
   }
-  const sel = selectHostCommonType(reg, types, literal, commonType);
+  const sel = selectHostCommonType(reg, types, literal, withArrayRule(commonType));
   if ("fail" in sel) {
     const mismatch = (a: ResolvedType, b: ResolvedType): EngineError =>
       engineError(

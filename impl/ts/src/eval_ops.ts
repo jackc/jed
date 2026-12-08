@@ -884,8 +884,18 @@ function commonArrayElement(x: ResolvedType, y: ResolvedType): ResolvedType | nu
   return resolvedTypeEqual(x, y) ? x : null;
 }
 
+// commonArrayType is the built-in rule over two array types (types.md §4): their element types unify
+// by commonType, the result being the unified element type's array.
+export function commonArrayType(
+  a: ResolvedType & { kind: "array" },
+  b: ResolvedType & { kind: "array" },
+): ResolvedType | null {
+  const elem = commonType(a.elem, b.elem);
+  return elem === null ? null : { kind: "array", elem };
+}
+
 // isAnonymousRecord reports whether t is an anonymous record (a ROW(…) result's type).
-function isAnonymousRecord(t: ResolvedType): boolean {
+export function isAnonymousRecord(t: ResolvedType): boolean {
   return t.kind === "composite" && t.name === null;
 }
 
@@ -1016,20 +1026,41 @@ export function widenToUnified(v: Value, to: ResolvedType): Value {
 }
 
 // coerceSetopRows converts each row's values in place to the unified set-operation column types
-// (widenToUnified — integer → decimal, f32 → f64; a NULL stays NULL). Only columns whose type
-// actually changed are touched.
+// (widenToUnified — integer → decimal, f32 → f64, bpchar and text; a NULL stays NULL), an array
+// column's each element so (types.md §4; a NULL array or element stays NULL, dimensions and bounds
+// kept). Only columns whose type actually changed are touched; like the scalar conversions, the
+// element-wise one charges nothing (cost.md §3).
 export function coerceSetopRows(rows: Value[][], from: ResolvedType[], to: ResolvedType[]): void {
   for (let i = 0; i < to.length; i++) {
     const f = from[i]!;
     const t = to[i]!;
-    const widens =
-      (f.kind === "int" && t.kind === "decimal") ||
-      (f.kind === "float" && f.ty === "f32" && t.kind === "float" && t.ty === "f64") ||
-      (f.kind === "text" && t.kind === "bpchar") ||
-      (f.kind === "bpchar" && t.kind === "text");
-    if (!widens) continue;
+    if (f.kind === "array" && t.kind === "array") {
+      if (!unifyWidens(f.elem, t.elem)) continue;
+      for (const row of rows) row[i] = widenArrayToUnified(row[i]!, t.elem);
+      continue;
+    }
+    if (!unifyWidens(f, t)) continue;
     for (const row of rows) row[i] = widenToUnified(row[i]!, t);
   }
+}
+
+// unifyWidens reports whether a value of type from changes on its conversion to the common type to:
+// an integer to decimal, an f32 to f64, or bpchar and text either way (grammar.md §25, bpchar.md §5).
+export function unifyWidens(from: ResolvedType, to: ResolvedType): boolean {
+  return (
+    (from.kind === "int" && to.kind === "decimal") ||
+    (from.kind === "float" && from.ty === "f32" && to.kind === "float" && to.ty === "f64") ||
+    (from.kind === "text" && to.kind === "bpchar") ||
+    (from.kind === "bpchar" && to.kind === "text")
+  );
+}
+
+// widenArrayToUnified converts each element of the array v to the common element type elem by
+// widenToUnified; a NULL array is returned as is.
+function widenArrayToUnified(v: Value, elem: ResolvedType): Value {
+  if (v.kind !== "array") return v;
+  const elements = v.elements.map((el) => widenToUnified(el, elem));
+  return { kind: "array", dims: v.dims, lbounds: v.lbounds, elements };
 }
 
 // combineSetop combines the operands' rows per the set operator + ALL flag (spec/design/grammar.md

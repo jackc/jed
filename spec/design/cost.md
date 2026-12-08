@@ -1842,7 +1842,8 @@ operation's trailing `ORDER BY` charges its keys like any sort (`sort_key`), and
 is unmetered (§ "What is NOT metered"). The integer→`decimal` and
 `f32`→`f64` value conversions that type unification may apply before keying (grammar.md §25) are
 structural, like a JOIN's NULL-extension, and charge nothing — as do the same conversions on a
-`VALUES`-body column. (A `CASE`/`COALESCE`/`GREATEST`/`LEAST` mixed-width float arm is instead
+`VALUES`-body column, and an array's element-wise conversion to the common array type at any
+common-type site ([types.md](types.md) §4). (A `CASE`/`COALESCE`/`GREATEST`/`LEAST` mixed-width float arm is instead
 wrapped in an ordinary `f32 → f64` cast, whose `operator_eval` is charged when that arm evaluates.)
 
 This **follows the `INSERT … SELECT` precedent** (§24, where the wrapping statement adds nothing

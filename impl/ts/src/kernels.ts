@@ -33,7 +33,7 @@ import {
 import type { BinaryOp, Expr, SrcLoc, TypeMod } from "./ast.ts";
 import type { AggCtx, RExpr, ResolvedType } from "./executor.ts";
 import { EngineError, atPosition, engineError, positionedAt } from "./errors.ts";
-import { assignableTo, exprLocation } from "./eval_ops.ts";
+import { assignableTo, commonArrayType, exprLocation } from "./eval_ops.ts";
 import { foldConstants } from "./fold.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { emptyRangeValue, parseRecordTokens } from "./value.ts";
@@ -1661,9 +1661,11 @@ export function requireTextOrNull(t: ResolvedType): void {
 
 // unifyArrayElementTypes unifies the element types of an ARRAY[...] constructor into one element
 // type (spec/design/array.md §1). All-NULL → text (the PG unknown rule). All integer → the widest
-// via the promotion tower (no runtime coercion — every integer is a bigint). Otherwise every element
-// must be the SAME family — a cross-family mix (including int + decimal) is a documented 42804
-// narrowing this slice (the representation-changing coercion is deferred with numeric(p,s)[]).
+// via the promotion tower (no runtime coercion — every integer is a bigint). All arrays (the nested
+// form) → the two-array rule (commonArrayType, types.md §4; the caller converts the sub-arrays).
+// Otherwise every element must be the SAME family — a cross-family mix (including int + decimal) is a
+// documented 42804 narrowing this slice (the representation-changing coercion is deferred with
+// numeric(p,s)[]).
 export function unifyArrayElementTypes(types: ResolvedType[]): ResolvedType {
   const nonNull = types.filter((t) => t.kind !== "null");
   if (nonNull.length === 0) return { kind: "text" };
@@ -1672,8 +1674,14 @@ export function unifyArrayElementTypes(types: ResolvedType[]): ResolvedType {
     for (const t of nonNull.slice(1)) acc = { kind: "int", ty: promote(acc, t) };
     return acc;
   }
-  const first = nonNull[0]!;
+  let first: ResolvedType = nonNull[0]!;
   for (const t of nonNull.slice(1)) {
+    if (first.kind === "array" && t.kind === "array") {
+      const u = commonArrayType(first, t);
+      if (u === null) throw typeError("array elements must all be of the same type");
+      first = u;
+      continue;
+    }
     // Two host types (bytea and uuid, the preloaded ones, among them) are one family only when
     // they are one type.
     if (t.kind !== first.kind || (t.kind === "host" && first.kind === "host" && t.t !== first.t))

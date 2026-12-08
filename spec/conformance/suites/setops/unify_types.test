@@ -3,8 +3,9 @@
 # COALESCE argument all fold. Its core promise: IDENTICAL TYPES ALWAYS UNIFY, whatever the family —
 # json, jsonb, jsonpath, date, interval, f32/f64, arrays, ranges, composites — not only the
 # text/boolean/bytea/uuid/timestamp scalars the rule once enumerated. Beyond identity it promotes
-# integer widths (also inside an array element), int with decimal to decimal, and f32 with f64 to
-# f64 (the narrower values widened). Anything else is 42804.
+# integer widths, int with decimal to decimal, and f32 with f64 to f64 (the narrower values widened);
+# two arrays unify by the same rule over their element types, each converted element-wise, and are
+# 42846 when their element types do not unify (types.md §4). Anything else is 42804.
 #
 # Unifying is not matching: every set operation except UNION ALL matches rows, so each column also
 # needs an EQUALITY operator — json and jsonpath ship none (nor does an array or composite holding
@@ -140,7 +141,8 @@ SELECT x FROM (VALUES ('1'::json), ('1'::jsonb)) v(x)
 statement error 42804
 SELECT x FROM (VALUES ('[1,2)'::int4range), ('[1,2)'::int8range)) v(x)
 
-statement error 42804
+# Two arrays whose element types do not unify are 42846, as in PostgreSQL (types.md §4).
+statement error 42846
 SELECT x FROM (VALUES (ARRAY[1::i32]), (ARRAY['a'::text])) v(x)
 
 statement error 42804
@@ -149,10 +151,14 @@ SELECT x FROM (VALUES ('(main,1)'::uaddr), ('(main,1)'::uaddr2)) v(x)
 statement error 42804
 SELECT x FROM (VALUES ('2024-01-01'::date), ('1 day'::interval)) v(x)
 
-# An element-wise int -> decimal (or f32 -> f64) widening inside an array is a deferred narrowing
-# (PostgreSQL unifies to numeric[]): jed unifies array elements only across integer widths.
-statement error 42804
+# Two arrays unify by their element types (types.md §4): int with decimal is decimal, the i32[]
+# converted element-wise.
+# types: decimal[]
+query T rowsort
 SELECT x FROM (VALUES (ARRAY[1::i32]), (ARRAY[1.5])) v(x)
+----
+{1.5}
+{1}
 
 # --- UNION ALL: identical types concatenate, no equality needed ------------------------------
 
@@ -255,7 +261,7 @@ SELECT '1'::json UNION SELECT NULL
 statement error 42804
 SELECT '1'::json UNION ALL SELECT '1'::jsonb
 
-statement error 42804
+statement error 42846
 SELECT ARRAY[1::i32] UNION ALL SELECT ARRAY['a'::text]
 
 statement error 42804
@@ -298,7 +304,7 @@ SELECT COALESCE(NULL::f32, 2.5::f64), COALESCE(1.1::f32, 2.5::f64)
 2.5
 1.100000023841858
 
-statement error 42804
+statement error 42846
 SELECT CASE WHEN true THEN ARRAY[1::i32] ELSE ARRAY['a'::text] END
 
 statement error 42804
