@@ -429,6 +429,8 @@ type typeDirSlot struct {
 	// to entry once the directory is final.
 	typmods map[int32]bool
 	refs    []*hostTypeRef
+	// used is set by the first reference read through the slot; an entry no reference uses is XX001.
+	used bool
 }
 
 // typeDirLoad is a file's directory as the loader resolves it.
@@ -682,6 +684,7 @@ func (ld *typeDirLoad) readSlot(buf []byte, pos *int) (*typeDirSlot, int32, erro
 	if tm < -1 {
 		return nil, 0, newError(DataCorrupted, "a negative type modifier")
 	}
+	ld.slots[i].used = true
 	return ld.slots[i], tm, nil
 }
 
@@ -777,9 +780,13 @@ func (ld *typeDirLoad) readSig(buf []byte, pos *int) (hostSigType, error) {
 
 // finish completes resolution once every reference is read: a registered type whose references use a
 // typmod it takes none of, or a typmod its rule maps to another class than the entry's, is unavailable;
-// a pair no reference uses is XX001. Then every host reference is bound to its slot's entry.
+// an entry or a pair no reference uses is XX001. Then every host reference is bound to its slot's
+// entry.
 func (ld *typeDirLoad) finish() error {
 	for _, s := range ld.slots {
+		if !s.used {
+			return newError(DataCorrupted, "type directory entry "+s.name+": no reference uses it")
+		}
 		for _, p := range s.pairs {
 			if !s.typmods[p.typmod] {
 				return newError(DataCorrupted, "type directory entry "+s.name+": a class-rule pair no reference uses")

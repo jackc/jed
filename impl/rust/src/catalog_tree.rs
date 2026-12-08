@@ -56,6 +56,9 @@ pub(crate) const CAT_GROUP_VIEW: u8 = 7;
 pub(crate) const CAT_GROUP_ENUM: u8 = 8;
 /// The domain entries (format v58, spec/design/domain.md §7).
 pub(crate) const CAT_GROUP_DOMAIN: u8 = 9;
+/// The type directory entries (format v74, format.md *Type directory entry*; layout-classes.md
+/// §13.8).
+pub(crate) const CAT_GROUP_TYPE_DIR: u8 = 10;
 
 /// One catalog entry, or one edit of the tree: `body` `None` deletes the key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +94,10 @@ pub(crate) struct CatSync {
     pub(crate) root: u32,
     maps: CatalogMaps,
     state: Arc<HashMap<String, CatTableState>>,
+    /// The type directory the tree holds (format.md *Type directory entry*): the index its
+    /// references are written by, and its entries in key order.
+    dir: Arc<TypeDirIndex>,
+    dir_entries: Arc<Vec<CatEntry>>,
     /// The sync that built this added an entry or lengthened a body: the catalog tree's form of "the
     /// commit grows the catalog" in the storage limit's repair exemption (memory.md §8.3).
     pub(crate) grew: bool,
@@ -275,8 +282,8 @@ pub(crate) fn cat_diff_grows(have: &[CatEntry], want: Vec<CatEntry>) -> (Vec<Cat
 }
 
 impl Snapshot {
-    fn cat_table_def(&self, table: &Table) -> CatEntry {
-        let entry = table_entry_bytes(table);
+    fn cat_table_def(&self, table: &Table, w: DirWriter) -> CatEntry {
+        let entry = table_entry_bytes(table, w);
         CatEntry::put(
             cat_key(CAT_GROUP_TABLE, &table.name),
             cat_strip_name(&entry).to_vec(),
@@ -314,15 +321,29 @@ impl Snapshot {
 
     /// Every entry of the snapshot's catalog, in key order. `facts` is each table's state, parallel
     /// to `keys` (the table names).
-    fn cat_all_entries(
+    pub(crate) fn cat_all_entries(
         &self,
         keys: &[String],
         facts: &[CatTableState],
         cap: Cap,
     ) -> Result<Vec<CatEntry>> {
+        let (dir, dir_entries) = self.type_directory()?;
+        self.cat_all_entries_with(&dir, &dir_entries, keys, facts, cap)
+    }
+
+    /// [`Self::cat_all_entries`] with the snapshot's type directory already collected.
+    fn cat_all_entries_with(
+        &self,
+        dir: &TypeDirIndex,
+        dir_entries: &[CatEntry],
+        keys: &[String],
+        facts: &[CatTableState],
+        cap: Cap,
+    ) -> Result<Vec<CatEntry>> {
+        let w = DirWriter::Index(dir);
         let mut out = vec![CatEntry::put(vec![CAT_GROUP_DATABASE], Vec::new())];
         for ct in self.composite_types_sorted() {
-            let entry = composite_type_entry_bytes(ct);
+            let entry = composite_type_entry_bytes(ct, w);
             out.push(CatEntry::put(
                 cat_key(CAT_GROUP_TYPE, &ct.name),
                 cat_strip_name(&entry).to_vec(),
@@ -342,7 +363,7 @@ impl Snapshot {
                 &table.name, k,
                 "catalog tree: a table is not keyed by its name"
             );
-            out.push(self.cat_table_def(table));
+            out.push(self.cat_table_def(table, w));
             out.push(CatEntry::put(
                 cat_key(CAT_GROUP_STATE, k),
                 cat_state_body(st, cap),
@@ -367,9 +388,10 @@ impl Snapshot {
         for d in self.domains_sorted() {
             out.push(CatEntry::put(
                 cat_key(CAT_GROUP_DOMAIN, &d.name),
-                crate::format::domain_entry_body(d),
+                crate::format::domain_entry_body(d, w),
             ));
         }
+        out.extend_from_slice(dir_entries);
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
     }
@@ -393,11 +415,29 @@ impl Snapshot {
         let mut ops: Vec<CatEntry> = Vec::new();
         let mut grew = false;
         let root_page = cat_root_page(store);
-        let described =
-            sync.filter(|s| s.root == root_page && !(s.root == 0 && store.tree_root().is_some()));
+        // The type directory (format.md *Type directory entry*) is a function of the table
+        // definitions, composite types and domains, so a commit that changed none of them keeps the
+        // one the tree holds. A directory that changed may renumber references in entries whose
+        // objects did not change, so the whole catalog is compared then (DDL that adds or drops a
+        // type's last use is rare).
+        let (dir, dir_entries) = match sync {
+            Some(s) if typed_objects_same(&s.maps, &maps) => {
+                (Arc::clone(&s.dir), Arc::clone(&s.dir_entries))
+            }
+            _ => {
+                let (dir, entries) = self.type_directory()?;
+                (Arc::new(dir), Arc::new(entries))
+            }
+        };
+        let w = DirWriter::Index(&dir);
+        let described = sync.filter(|s| {
+            s.root == root_page
+                && !(s.root == 0 && store.tree_root().is_some())
+                && (Arc::ptr_eq(&s.dir_entries, &dir_entries) || s.dir_entries == dir_entries)
+        });
         let state = match described {
             None => {
-                let want = self.cat_all_entries(keys, facts, cap)?;
+                let want = self.cat_all_entries_with(&dir, &dir_entries, keys, facts, cap)?;
                 let have = cat_scan(store, None)?;
                 (ops, grew) = cat_diff_grows(&have, want);
                 Arc::new(keys.iter().cloned().zip(facts.iter().cloned()).collect())
@@ -431,7 +471,7 @@ impl Snapshot {
                                     .zip(&ct.fields)
                                     .all(|(a, b)| a.ty.same_host_uses(&b.ty))
                         }) {
-                            let entry = composite_type_entry_bytes(ct);
+                            let entry = composite_type_entry_bytes(ct, w);
                             let (key, want) =
                                 one(CAT_GROUP_TYPE, name, Some(cat_strip_name(&entry)));
                             candidate(&key, want)?;
@@ -466,7 +506,7 @@ impl Snapshot {
                             .get(name)
                             .is_some_and(|o| o == d && o.ty.same_host_uses(&d.ty))
                         {
-                            let body = crate::format::domain_entry_body(d);
+                            let body = crate::format::domain_entry_body(d, w);
                             let (key, want) = one(CAT_GROUP_DOMAIN, name, Some(&body));
                             candidate(&key, want)?;
                         }
@@ -528,7 +568,7 @@ impl Snapshot {
                                     .all(|(a, b)| a.ty.same_host_uses(&b.ty))
                         }) {
                             changed.insert(name.as_str());
-                            let def = self.cat_table_def(table);
+                            let def = self.cat_table_def(table, w);
                             let key = def.key.clone();
                             candidate(&key, vec![def])?;
                         }
@@ -636,6 +676,8 @@ impl Snapshot {
             root: cat_root_page(store),
             maps,
             state,
+            dir,
+            dir_entries,
             grew,
         })
     }
@@ -660,10 +702,48 @@ impl Snapshot {
             root: cat_root_page(&loaded.store),
             maps,
             state: Arc::new(state),
+            dir: Arc::new(TypeDirIndex::of_entries(&loaded.directory)),
+            dir_entries: Arc::new(loaded.directory),
             grew: false,
         }));
         self.set_cat_store(loaded.store);
     }
+}
+
+/// Whether two catalogs' table definitions, composite types and domains — the objects whose entries
+/// hold type references — are the same, so their type directories are. Type equality ignores a host
+/// use's typmod and class, which the references record (host-types.md §8).
+fn typed_objects_same(old: &CatalogMaps, new: &CatalogMaps) -> bool {
+    let tables = Arc::ptr_eq(&old.tables, &new.tables)
+        || old.tables.len() == new.tables.len()
+            && new.tables.iter().all(|(k, t)| {
+                old.tables.get(k).is_some_and(|o| {
+                    o == t
+                        && o.columns
+                            .iter()
+                            .zip(&t.columns)
+                            .all(|(a, b)| a.ty.same_host_uses(&b.ty))
+                })
+            });
+    let types = Arc::ptr_eq(&old.types, &new.types)
+        || old.types.len() == new.types.len()
+            && new.types.iter().all(|(k, ct)| {
+                old.types.get(k).is_some_and(|o| {
+                    o == ct
+                        && o.fields
+                            .iter()
+                            .zip(&ct.fields)
+                            .all(|(a, b)| a.ty.same_host_uses(&b.ty))
+                })
+            });
+    let domains = Arc::ptr_eq(&old.domains, &new.domains)
+        || old.domains.len() == new.domains.len()
+            && new.domains.iter().all(|(k, d)| {
+                old.domains
+                    .get(k)
+                    .is_some_and(|o| o == d && o.ty.same_host_uses(&d.ty))
+            });
+    tables && types && domains
 }
 
 /// Put the database entry with the body it already holds, dirtying its leaf and the path to it
@@ -829,6 +909,9 @@ pub(crate) struct CatLoaded {
     /// `ends[i]` is where entry `i` ends in `payload`: its decoder must stop exactly there.
     pub(crate) ends: Vec<usize>,
     pub(crate) state: HashMap<Vec<u8>, CatTableState>,
+    /// The type directory's entries (group 10) in key order, which the loader resolves before any
+    /// entry that references a type (format.md *Load*).
+    pub(crate) directory: Vec<CatEntry>,
 }
 
 /// Drop the catalog leaves under `n` from the pool: the load is the only reader of most of them
@@ -864,6 +947,7 @@ pub(crate) fn load_catalog_tree(
         items: 0,
         ends: Vec::new(),
         state: HashMap::new(),
+        directory: Vec::new(),
     };
     // Each body is given back the fields its key carries, led by a kind byte (the entry stream the
     // loader's entry loop reads: 0 table, 1 type, 2 sequence, 3 collation, 4 statistics, 5 view,
@@ -897,6 +981,10 @@ pub(crate) fn load_catalog_tree(
             CAT_GROUP_STATE => {
                 out.state
                     .insert(e.key.clone(), decode_cat_state(&body, cap)?);
+                continue;
+            }
+            CAT_GROUP_TYPE_DIR => {
+                out.directory.push(CatEntry::put(e.key, body));
                 continue;
             }
             CAT_GROUP_TYPE => {
@@ -962,14 +1050,14 @@ pub(crate) fn load_catalog_tree(
 }
 
 /// Split a catalog key (format.md *Catalog*, *Keys*) into its group, the name its `name_key` encodes
-/// (empty for the database entry) and its suffix. A group above 9, a malformed or unterminated
+/// (empty for the database entry) and its suffix. A group above 10, a malformed or unterminated
 /// `name_key`, a suffix of the wrong length for the group, or a name that is not valid UTF-8 is
 /// corruption.
 pub(crate) fn cat_split_key(key: &[u8]) -> Result<(u8, String, &[u8])> {
     let Some(&group) = key.first() else {
         return Err(corrupt("empty catalog key"));
     };
-    if group > CAT_GROUP_DOMAIN {
+    if group > CAT_GROUP_TYPE_DIR {
         return Err(corrupt("unknown catalog entry group"));
     }
     if group == CAT_GROUP_DATABASE {

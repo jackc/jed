@@ -36,16 +36,18 @@ pub(crate) fn collect_check_host_deps(
     Ok(deps)
 }
 
-/// A stable on-disk / cross-core order (CLAUDE.md §8): sort dependencies by (name, on-disk arg-type
-/// codes) so registration order never leaks into the file bytes.
+/// A stable on-disk / cross-core order (CLAUDE.md §8): sort dependencies by name, then by the
+/// argument types' names compared one by one (a list before every list it is a prefix of), so neither
+/// registration order nor a file's type directory numbering leaks into the order (format.md *Version
+/// scope*, v31 and v74).
 fn sort_host_deps(deps: &mut [HostFuncDep]) {
     let dep_sort_key = |d: &HostFuncDep| {
         (
             d.name.clone(),
             d.arg_types
                 .iter()
-                .flat_map(crate::format::sig_type_bytes)
-                .collect::<Vec<u8>>(),
+                .map(crate::host_type::SigType::canonical_name)
+                .collect::<Vec<String>>(),
         )
     };
     deps.sort_by_cached_key(dep_sort_key);
@@ -2165,11 +2167,7 @@ impl Engine {
             for c in &table.columns {
                 // An enum type lives in the main catalog too (enum.md §1), as does a domain
                 // (domain.md §1).
-                if c.ty.is_composite()
-                    || c.ty.enum_ref().is_some()
-                    || c.domain.is_some()
-                    || c.ty.has_host()
-                {
+                if c.ty.is_composite() || c.ty.enum_ref().is_some() || c.domain.is_some() {
                     return Err(EngineError::new(
                         SqlState::FeatureNotSupported,
                         "a composite-typed column on an attached-database table is not supported yet",
@@ -5439,8 +5437,7 @@ impl Engine {
             && (ty.is_composite()
                 || ty.enum_ref().is_some()
                 || erased.is_some()
-                || collation.is_some()
-                || ty.has_host())
+                || collation.is_some())
         {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,

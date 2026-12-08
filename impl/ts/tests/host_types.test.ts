@@ -19,6 +19,7 @@ import { after, test } from "node:test";
 import { registerInet } from "../src/hostext/inet.ts";
 import { registerLayouts } from "../src/hostext/layouts.ts";
 import {
+  attachFile,
   attachMemory,
   createDatabase,
   createMemoryDatabase,
@@ -35,7 +36,12 @@ import {
   type Value,
 } from "../src/lib.ts";
 import { Engine, execute, loadEngine } from "../src/tooling.ts";
-import { toImage, typeCodeForScalar } from "../src/format.ts";
+import { toImage } from "../src/format.ts";
+import {
+  decodeTypeDirEntry,
+  PRELOADED_TYPE_VERSION,
+  preloadedDirIdent,
+} from "../src/type_directory.ts";
 import {
   BOOL_HOST,
   BPCHAR_HOST,
@@ -65,7 +71,8 @@ import {
   TIME_HOST,
   TIMESTAMP_HOST,
   TIMESTAMPTZ_HOST,
-  validHostDescriptor,
+  type TypmodParts,
+  NO_TYPMOD_PARTS,
 } from "../src/host_type.ts";
 import { colTypeHost, hostColType, scalarColType, storeColType } from "../src/catalog.ts";
 import {
@@ -76,7 +83,6 @@ import {
   scalarTypeFromName,
   typeAsScalar,
   typeCanonicalName,
-  typeHasHost,
   typeIsBytea,
   typeIsCollatable,
   typeIsDecimal,
@@ -91,6 +97,7 @@ import {
   typeIsTextLike,
   typeKeyScalar,
   typeScalar,
+  type Type,
 } from "../src/types.ts";
 import {
   boolValue,
@@ -148,8 +155,13 @@ function stateOf(fn: () => unknown): string {
 function run(db: Database, sql: string, params: Value[] = []): string {
   try {
     const out: string[] = [];
-    for (const row of db.query(sql, params))
-      out.push(row.map((v) => (v.kind === "null" ? "NULL" : render(v))).join("|"));
+    const rows = db.query(sql, params);
+    try {
+      for (const row of rows)
+        out.push(row.map((v) => (v.kind === "null" ? "NULL" : render(v))).join("|"));
+    } finally {
+      rows.close(); // release the cursor's reader pin (a live one blocks a later detach)
+    }
     return out.join("; ");
   } catch (e) {
     if (e instanceof EngineError) return `ERROR ${e.message}`;
@@ -277,17 +289,18 @@ test("host type registration errors", () => {
     }
     // A kernel result of another type is 22000 (the checked-result rule).
     assert.match(run(db, "SELECT blob_bad(v) FROM t"), /^ERROR 22000:/);
-    // A table in an attached database cannot use a host type (0A000, as for every user type).
+    // A table in an attached database may use a host type (layout-classes.md §13.8 item 8): each
+    // file resolves its own type directory against the handle's one registry.
     db.attach("aux", attachMemory(), false);
-    for (const [sql, want] of [
-      ["CREATE TABLE aux.t (v blob)", "0A000"],
-      ["CREATE TABLE aux.u (v blob[])", "0A000"],
-      ["CREATE TABLE aux.w (id i32)", ""],
-      ["ALTER TABLE aux.w ADD COLUMN v blob", "0A000"],
-    ] as const) {
+    for (const sql of [
+      "CREATE TABLE aux.t (v blob)",
+      "CREATE TABLE aux.u (v blob[])",
+      "CREATE TABLE aux.w (id i32)",
+      "ALTER TABLE aux.w ADD COLUMN v blob",
+    ]) {
       assert.equal(
         stateOf(() => db.execute(sql)),
-        want,
+        "",
         sql,
       );
     }
@@ -427,16 +440,12 @@ test("bytea is a preloaded type", () => {
 // never host values, a host function over one resolves, and a host integer-class type stays an
 // island beside them. Mirrors Go's TestIntegersArePreloadedTypes.
 test("the integers are preloaded types", () => {
-  for (const [e, st, code, cls, lookup] of [
+  for (const [e, st, _code, cls, lookup] of [
     [I16_HOST, "i16", 1, "int16", "smallint"],
     [I32_HOST, "i32", 2, "int32", "integer"],
     [I64_HOST, "i64", 3, "int64", "bigint"],
   ] as const) {
-    assert.ok(
-      e.preloaded() && e.inline && e.scalar === st && e.typeCode === code && e.cls === cls,
-      `${st}: entry`,
-    );
-    assert.equal(e.typeCode, typeCodeForScalar(st), `${st}: stable code`);
+    assert.ok(e.preloaded() && e.inline && e.scalar === st && e.cls === cls, `${st}: entry`);
     assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
     assert.equal(e.category, "N", `${st}: category`);
     assert.equal(e.preferred, false, `${st}: preferred`);
@@ -591,7 +600,7 @@ test("the integers are preloaded types", () => {
 // timestamptz are not i64) nor a host type of its class. Mirrors Go's
 // TestTemporalTypesArePreloadedTypes.
 test("the temporal types are preloaded types", () => {
-  for (const [e, st, code, cls, preferred, lookup, input, kind, output] of [
+  for (const [e, st, _code, cls, preferred, lookup, input, kind, output] of [
     [DATE_HOST, "date", 16, "int32", false, "date", " 2026-12-07 ", "date", "2026-12-07"],
     [
       TIME_HOST,
@@ -627,11 +636,7 @@ test("the temporal types are preloaded types", () => {
       "2026-12-07 06:05:06+00",
     ],
   ] as const) {
-    assert.ok(
-      e.preloaded() && e.inline && e.scalar === st && e.typeCode === code && e.cls === cls,
-      `${st}: entry`,
-    );
-    assert.equal(e.typeCode, typeCodeForScalar(st), `${st}: stable code`);
+    assert.ok(e.preloaded() && e.inline && e.scalar === st && e.cls === cls, `${st}: entry`);
     assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
     assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
     assert.equal(e.category, "D", `${st}: category`);
@@ -843,6 +848,86 @@ test("the temporal types are preloaded types", () => {
     const tsa = cols[6]!;
     assert.ok(tsa.type.kind === "array" && tsa.type.elem === scalarT("timestamp"), "tsa");
     assert.equal(tsa.temporal?.precision, 2, "timestamp(2)[]");
+  }
+});
+
+// A host-typed column on a file-backed attachment's table persists in that file's own type directory
+// (layout-classes.md §13.8 item 8, attached-databases.md §8): it reads back through the attachment
+// and standalone, and the type's availability is decided per file — the attachment of the file to a
+// handle without the type, or with another version, opens, and its host-typed columns are XX002. A
+// composite, enum or domain column there stays 0A000. Mirrors Go's TestHostTypeOnAttachedFile.
+test("host type on an attached file", () => {
+  const env = (v: number): Environment => {
+    const b = Environment.builder();
+    if (v !== 0) b.registerType(blobType(v));
+    return b.build();
+  };
+  const auxPath = join(scratch, "aux_attached.jed");
+  createDatabase(auxPath, { skipFsync: true }).close();
+  const attached = (v: number): Database => {
+    const db = createMemoryDatabase({ environment: env(v) });
+    db.attach("aux", attachFile(auxPath), false);
+    return db;
+  };
+
+  let db = attached(1);
+  try {
+    for (const sql of [
+      "CREATE TABLE aux.t (id i32 PRIMARY KEY, v blob, vs blob[], n varchar(4))",
+      "INSERT INTO aux.t VALUES (1, 'one', '{a,b}', 'x'), (2, NULL, NULL, NULL)",
+      "CREATE INDEX t_v ON aux.t (v)",
+      "CREATE TYPE pr AS (a i32)",
+      "CREATE TYPE mood AS ENUM ('a')",
+      "CREATE DOMAIN dm AS blob",
+    ])
+      db.execute(sql);
+    for (const sql of [
+      "CREATE TABLE aux.c (p pr)",
+      "CREATE TABLE aux.e (m mood)",
+      "CREATE TABLE aux.d (d dm)",
+    ])
+      assert.equal(
+        stateOf(() => db.execute(sql)),
+        "0A000",
+        sql,
+      );
+    assert.equal(
+      run(db, "SELECT id, v, vs, n FROM aux.t ORDER BY id"),
+      "1|one|{a,b}|x; 2|NULL|NULL|NULL",
+    );
+    db.detach("aux");
+  } finally {
+    db.close();
+  }
+
+  // Standalone, with the type registered: the rows and the column types read back.
+  db = openDatabase(auxPath, { skipFsync: true, environment: env(1) });
+  try {
+    assert.equal(
+      run(db, "SELECT name, type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"),
+      "id|i32; v|blob; vs|blob[]; n|varchar(4)",
+    );
+    assert.equal(run(db, "SELECT id FROM t WHERE v = 'one'"), "1");
+  } finally {
+    db.close();
+  }
+
+  // Attached to a handle without the type, or with another version: the attachment opens, its blob
+  // columns are XX002, and the others read.
+  for (const v of [0, 2]) {
+    const db = attached(v);
+    try {
+      for (const sql of ["SELECT v FROM aux.t", "SELECT vs FROM aux.t"])
+        assert.equal(
+          stateOf(() => db.query(sql).close()),
+          "XX002",
+          `version ${v}: ${sql}`,
+        );
+      assert.equal(run(db, "SELECT id, n FROM aux.t ORDER BY id"), "1|x; 2|NULL", `version ${v}`);
+      db.detach("aux");
+    } finally {
+      db.close();
+    }
   }
 });
 
@@ -1132,6 +1217,109 @@ test("host_layouts_table.jed: reads back, and is XX002 without the extension", (
   }
 });
 
+// The type_directory_table.jed statements (format v74, format.md *Type directory entry*;
+// layout-classes.md §13.8) under the layouts example extension: every kind of type reference in one
+// catalog — a host type with a class-rule pair and one without a typmod, varchar(n), numeric(p,s), an
+// interval qualifier with a precision, timestamp(p), an array of varchar(n), a range, a composite's
+// fields and a domain's base. Must match spec/fileformat/verify.rb's TYPE_DIRECTORY_TABLE.
+const TYPE_DIRECTORY_GOLDEN_SQL = [
+  "CREATE TYPE tdpair AS (q numeric(6,2), h tag(2))",
+  "CREATE DOMAIN tdcode AS char(3)",
+  "CREATE TABLE t (id i32 PRIMARY KEY, name varchar(8), amt numeric(10,2), " +
+    "iv interval day to second(2), ts timestamp(3), tz timestamptz, tags varchar(4)[], r tsrange, " +
+    "p tdpair, c tdcode, k tag(3), sc scaled)",
+  "INSERT INTO t VALUES (1, 'alpha', 12.5, '1 day 02:03:04.5', '2024-01-01 12:00:00.125', NULL, " +
+    "'{ab,cd}', NULL, ROW(1.5, 'a'), 'xy', 'ab', NULL), " +
+    "(2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+];
+
+const TYPE_DIRECTORY_FIXTURE = specPath("fileformat/fixtures/type_directory_table.jed");
+
+test("type_directory_table.jed: the TS core writes the golden byte-identically", () => {
+  const db = new Engine(layoutsEnv());
+  db.pageSize = HOST_LAYOUTS_GOLDEN_PAGE_SIZE;
+  for (const sql of TYPE_DIRECTORY_GOLDEN_SQL) execute(db, sql);
+  const image = toImage(db, HOST_LAYOUTS_GOLDEN_PAGE_SIZE, 1n);
+  const want = new Uint8Array(readFileSync(TYPE_DIRECTORY_FIXTURE));
+  assert.ok(
+    bytesEqual(image, want),
+    `type_directory_table.jed: serialized bytes differ (got ${image.length} B, want ${want.length} B)`,
+  );
+});
+
+// The golden opens with the extension and reads back every column's type and typmod and its rows;
+// without the extension it opens, the host-typed columns are XX002 and the rest read.
+test("type_directory_table.jed: reads back, and is XX002 per column without the extension", () => {
+  const path = join(scratch, "type_directory.jed");
+  writeFileSync(path, readFileSync(TYPE_DIRECTORY_FIXTURE));
+  let db = openDatabase(path, { skipFsync: true, environment: layoutsEnv() });
+  try {
+    for (const [sql, want] of [
+      [
+        "SELECT name, type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal",
+        "id|i32; name|varchar(8); amt|decimal(10,2); iv|interval day to second(2); ts|timestamp(3); " +
+          "tz|timestamptz; tags|varchar(4)[]; r|tsrange; p|tdpair; c|tdcode; k|tag(3); sc|scaled",
+      ],
+      ["SELECT name, type FROM jed_type_fields ORDER BY name", "h|tag(2); q|decimal(6,2)"],
+      [
+        "SELECT id, name, amt, iv, ts, tags, p, c, k FROM t ORDER BY id",
+        '1|alpha|12.50|1 day 02:03:04.5|2024-01-01 12:00:00.125|{ab,cd}|(1.50,"a ")|xy |ab ; ' +
+          "2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL",
+      ],
+    ] as const)
+      assert.equal(run(db, sql), want, sql);
+  } finally {
+    db.close();
+  }
+  db = openDatabase(path, { skipFsync: true, environment: new Environment() });
+  try {
+    for (const sql of ["SELECT k FROM t", "SELECT sc FROM t", "SELECT p FROM t"])
+      assert.equal(
+        stateOf(() => db.query(sql).close()),
+        "XX002",
+        sql,
+      );
+    assert.equal(run(db, "SELECT id, name, amt FROM t ORDER BY id"), "1|alpha|12.50; 2|NULL|NULL");
+  } finally {
+    db.close();
+  }
+});
+
+// Every preloaded type's directory typmod packing (layout-classes.md §13.8): unpack(pack(tm)) == tm,
+// none packs to −1, and every preloaded type is a directory identity with an empty component at
+// version 1. Mirrors Go's TestPreloadedTypmodRoundTrip.
+test("preloaded typmod round trip", () => {
+  for (const st of ALL_SCALAR_TYPES) {
+    const e = preloadedOfScalar(st);
+    if (e === null) continue;
+    const id = preloadedDirIdent(e);
+    assert.ok(
+      id.componentId === "" && id.version === PRELOADED_TYPE_VERSION && id.name === e.name,
+      `${e.name}: directory identity`,
+    );
+    assert.equal(e.typmodOf(NO_TYPMOD_PARTS), -1, `${e.name}: no typmod packs to -1`);
+  }
+  const parts = (p: Partial<TypmodParts>): TypmodParts => ({ ...NO_TYPMOD_PARTS, ...p });
+  for (const [e, tm, v] of [
+    [TEXT_HOST, parts({ varcharLen: 1 }), 1],
+    [TEXT_HOST, parts({ varcharLen: 10485760 }), 10485760],
+    [BPCHAR_HOST, parts({ varcharLen: 3 }), 3],
+    [DECIMAL_HOST, parts({ decimal: { precision: 10, scale: 2 } }), (10 << 16) | 2],
+    [DECIMAL_HOST, parts({ decimal: { precision: 5, scale: -3 } }), (5 << 16) | 0xfffd],
+    [TIMESTAMP_HOST, parts({ temporal: { fields: 0, precision: 3 } }), 3],
+    [TIMESTAMPTZ_HOST, parts({ temporal: { fields: 0, precision: 0 } }), 0],
+    [TIME_HOST, parts({ temporal: { fields: 0, precision: 6 } }), 6],
+    [INTERVAL_HOST, parts({ temporal: { fields: 0, precision: 2 } }), 2],
+    [INTERVAL_HOST, parts({ temporal: { fields: 1, precision: null } }), (1 << 16) | 0xffff],
+  ] as const) {
+    const got = e.typmodOf(tm);
+    assert.equal(got, v, `${e.name} packs`);
+    assert.deepStrictEqual(e.typmodPacking!.unpack(got), tm, `${e.name} ${got} unpacks`);
+  }
+  assert.equal(TEXT_HOST.typmodPacking!.unpack(0), null, "text typmod 0");
+  assert.equal(TIMESTAMP_HOST.typmodPacking!.unpack(7), null, "timestamp typmod 7");
+});
+
 const decimalIn = (s: string): bigint => BigInt(s);
 const decimalOut = (v: bigint): string => v.toString();
 
@@ -1255,9 +1443,37 @@ test("host type key kinds", () => {
   }
 });
 
-// The descriptor's flags bits (host-types.md §8, format v70): bits 0–4 are a kind — 0, 0x07 (custom
-// key) or 0x18 (not comparable), the last two on varbytes only — beside bit 5 (a typmod follows) and
-// bit 6; anything else is XX001.
+// validHostDescriptor reports whether a type directory entry recording a host type of this identity
+// decodes (format.md *Type directory entry*, v74).
+function validHostDescriptor(
+  name: string,
+  comp: string,
+  classCode: number,
+  width: number,
+  flags: number,
+): boolean {
+  const c = UTF8.encode(comp);
+  const body = [c.length >> 8, c.length & 0xff, ...c, 0, 0, 0, 1, classCode];
+  if (classCode === 7) body.push(width);
+  body.push(flags);
+  try {
+    decodeTypeDirEntry(name, Uint8Array.from(body));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// typeIsHostOnly reports whether t is a registered host type or an array of one (a preloaded type is
+// not).
+function typeIsHostOnly(t: Type): boolean {
+  if (t.kind === "array") return typeIsHostOnly(t.elem);
+  return t.kind === "host" && (t.entry === null || !t.entry.preloaded());
+}
+
+// A directory entry's flags bits (host-types.md §8, format.md *Type directory entry*): bits 0–4 are a
+// kind — 0, 0x07 (custom key) or 0x18 (not comparable), the last two on varbytes only — beside bit 5
+// (class-rule pairs follow, so an entry without them is short) and bit 6; anything else is XX001.
 test("host type descriptor kind bits", () => {
   const varbytes = 0;
   const bytes = 7;
@@ -1270,9 +1486,9 @@ test("host type descriptor kind bits", () => {
     [varbytes, 0, 0x58, true],
     [varbytes, 0, 0x01, false],
     [varbytes, 0, 0x1f, false],
-    [varbytes, 0, 0x20, true],
-    [int32, 0, 0x20, true],
-    [varbytes, 0, 0x67, true],
+    [varbytes, 0, 0x20, false],
+    [int32, 0, 0x20, false],
+    [varbytes, 0, 0x67, false],
     [varbytes, 0, 0x80, false],
     [bytes, 16, 0x07, false],
     [bytes, 16, 0x18, false],
@@ -1680,11 +1896,17 @@ test("host type typmod", () => {
     db.close();
   }
 
-  // A registration without the typmod: the uses recorded with one are unavailable (XX002); the column
-  // of the same type without one stays readable.
+  // A registration without the typmod: the file's directory entry for lim is unavailable, so every
+  // use of it is (XX002) — the column of the same type without a typmod too (layout-classes.md §13.8
+  // item 7: availability is per directory entry).
   db = openDatabase(path, { skipFsync: true, environment: env(false) });
   try {
-    for (const sql of ["SELECT v FROM t", "SELECT vs FROM t", "SELECT * FROM t"]) {
+    for (const sql of [
+      "SELECT v FROM t",
+      "SELECT vs FROM t",
+      "SELECT * FROM t",
+      "SELECT w FROM t",
+    ]) {
       assert.throws(
         () => db.query(sql),
         (e: unknown) =>
@@ -1696,7 +1918,8 @@ test("host type typmod", () => {
         sql,
       );
     }
-    assert.equal(run(db, "SELECT id, w FROM t"), "1|unbounded");
+    // The table's other columns stay readable.
+    assert.equal(run(db, "SELECT id FROM t"), "1");
   } finally {
     db.close();
   }
@@ -1708,11 +1931,7 @@ test("host type typmod", () => {
 // TestBooleanIsAPreloadedType.
 test("boolean is a preloaded type", () => {
   const e = BOOL_HOST;
-  assert.ok(
-    e.preloaded() && e.inline && e.scalar === "boolean" && e.typeCode === 5 && e.cls === "bool",
-    "entry",
-  );
-  assert.equal(e.typeCode, typeCodeForScalar("boolean"), "stable code");
+  assert.ok(e.preloaded() && e.inline && e.scalar === "boolean" && e.cls === "bool", "entry");
   assert.equal(preloadedOfScalar("boolean"), e, "preloadedOfScalar");
   assert.equal(bodyPreloadedOfScalar("boolean"), null, "not body-held");
   assert.equal(e.category, "B", "category");
@@ -1844,20 +2063,14 @@ test("boolean is a preloaded type", () => {
 // values, a host function over one resolves and receives the inline value, and each type's identity
 // is its own (f32 is never f64, and neither is an integer). Mirrors Go's TestFloatsArePreloadedTypes.
 test("the floats are preloaded types", () => {
-  for (const [e, st, code, cls, preferred, aliases, intSibling] of [
+  for (const [e, st, _code, cls, preferred, aliases, intSibling] of [
     [F32_HOST, "f32", 13, "float32", false, ["real", "float4"], I32_HOST],
     [F64_HOST, "f64", 12, "float64", true, ["double precision", "float", "float8"], I64_HOST],
   ] as const) {
     assert.ok(
-      e.preloaded() &&
-        e.inline &&
-        e.scalar === st &&
-        e.typeCode === code &&
-        e.cls === cls &&
-        e.name === st,
+      e.preloaded() && e.inline && e.scalar === st && e.cls === cls && e.name === st,
       `${st}: entry`,
     );
-    assert.equal(e.typeCode, typeCodeForScalar(st), `${st}: stable code`);
     assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
     assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
     assert.ok(e.cls !== intSibling.cls, `${st}: not an integer class`);
@@ -2072,20 +2285,14 @@ test("the floats are preloaded types", () => {
 // bpchar, bytea or json; varchar(n) is text with a typmod). Mirrors Go's
 // TestStringTypesArePreloadedTypes.
 test("the string types are preloaded types", () => {
-  for (const [e, st, code, preferred, aliases] of [
+  for (const [e, st, _code, preferred, aliases] of [
     [TEXT_HOST, "text", 4, true, ["varchar", "character varying", "string"]],
     [BPCHAR_HOST, "bpchar", 23, false, []],
   ] as const) {
     assert.ok(
-      e.preloaded() &&
-        e.inline &&
-        e.scalar === st &&
-        e.typeCode === code &&
-        e.cls === "varbytes" &&
-        e.name === st,
+      e.preloaded() && e.inline && e.scalar === st && e.cls === "varbytes" && e.name === st,
       `${st}: entry`,
     );
-    assert.equal(e.typeCode, typeCodeForScalar(st), `${st}: stable code`);
     assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
     assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
     assert.equal(preloadedNamed(st), null, `${st}: not named as a body-held type`);
@@ -2106,7 +2313,7 @@ test("the string types are preloaded types", () => {
     assert.equal(colTypeHost(hostColType(e)), null, `${st}: stored inline`);
     assert.equal(sigType([], st), st, `${st}: signature`);
     const at = arrayT(dt);
-    assert.ok(typeIsCollatable(at) && !typeHasHost(at), `${st}: array type`);
+    assert.ok(typeIsCollatable(at) && !typeIsHostOnly(at), `${st}: array type`);
     // The input is textin/bpcharin: the text as written (an unbounded bpchar keeps its trailing
     // spaces; padding is the length typmod's), checked as UTF-8 without NUL (22021). The output is
     // the text itself, and the value the type's own inline form.
@@ -2310,20 +2517,14 @@ test("the string types are preloaded types", () => {
 // identity is its own (decimal is never interval nor an integer), and decimal's entry carries its
 // rule from typmod to stored width (7h item 2). Mirrors Go's TestDecimalIntervalArePreloadedTypes.
 test("decimal and interval are preloaded types", () => {
-  for (const [e, st, code, category, preferred, aliases] of [
+  for (const [e, st, _code, category, preferred, aliases] of [
     [DECIMAL_HOST, "decimal", 6, "N", false, ["numeric", "dec"]],
     [INTERVAL_HOST, "interval", 11, "T", true, []],
   ] as const) {
     assert.ok(
-      e.preloaded() &&
-        e.inline &&
-        e.scalar === st &&
-        e.typeCode === code &&
-        e.cls === st &&
-        e.name === st,
+      e.preloaded() && e.inline && e.scalar === st && e.cls === st && e.name === st,
       `${st}: entry`,
     );
-    assert.equal(e.typeCode, typeCodeForScalar(st), `${st}: stable code`);
     assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
     assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
     assert.equal(preloadedNamed(st), null, `${st}: not named as a body-held type`);
@@ -2359,7 +2560,7 @@ test("decimal and interval are preloaded types", () => {
     assert.equal(colTypeHost(hostColType(e)), null, `${st}: stored inline`);
     assert.equal(sigType([], st), st, `${st}: signature`);
     const at = arrayT(dt);
-    assert.ok(at.kind === "array" && at.elem === dt && !typeHasHost(at), `${st}: array type`);
+    assert.ok(at.kind === "array" && at.elem === dt && !typeIsHostOnly(at), `${st}: array type`);
   }
   // decimal's input is numeric_in (decimal.md §6, 22P02 and the value caps' 22003), its output the
   // value at its display scale; the value is the inline decimal.
@@ -2667,7 +2868,7 @@ test("decimal and interval are preloaded types", () => {
 // inline value of a string literal, each type's identity is its own, and jsonpath's entry records its
 // staged not-storable limitation (7j item 2). Mirrors Go's TestJSONTypesArePreloadedTypes.
 test("json, jsonb and jsonpath are preloaded types", () => {
-  for (const [e, st, code, cls, comparable] of [
+  for (const [e, st, _code, cls, comparable] of [
     [JSON_HOST, "json", 18, "varbytes", false],
     [JSONB_HOST, "jsonb", 19, "jsonb", true],
     [JSONPATH_HOST, "jsonpath", 20, "varbytes", false],
@@ -2676,13 +2877,11 @@ test("json, jsonb and jsonpath are preloaded types", () => {
       e.preloaded() &&
         e.inline &&
         e.scalar === st &&
-        e.typeCode === code &&
         e.cls === cls &&
         e.name === st &&
         e.family === st,
       `${st}: entry`,
     );
-    assert.equal(e.typeCode, typeCodeForScalar(st), `${st}: stable code`);
     assert.equal(preloadedOfScalar(st), e, `${st}: preloadedOfScalar`);
     assert.equal(bodyPreloadedOfScalar(st), null, `${st}: not body-held`);
     assert.equal(preloadedNamed(st), null, `${st}: not named as a body-held type`);
@@ -2719,7 +2918,7 @@ test("json, jsonb and jsonpath are preloaded types", () => {
     assert.equal(colTypeHost(hostColType(e)), null, `${st}: stored inline`);
     assert.equal(sigType([], st), st, `${st}: signature`);
     const at = arrayT(dt);
-    assert.ok(at.kind === "array" && at.elem === dt && !typeHasHost(at), `${st}: array type`);
+    assert.ok(at.kind === "array" && at.elem === dt && !typeIsHostOnly(at), `${st}: array type`);
   }
   // Every other built-in scalar is storable; no host may claim jsonb's class, varbytes is open
   // (7j item 5).

@@ -37,10 +37,15 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 fn refresh_test_page_crc(image: &mut [u8], page_start: usize) {
+    refresh_page_crc_at(image, page_start, GOLDEN_PAGE_SIZE as usize);
+}
+
+/// Recompute the CRC of the `page_size`-byte page at `page_start`.
+fn refresh_page_crc_at(image: &mut [u8], page_start: usize, page_size: usize) {
     let mut crc = 0xffff_ffffu32;
     for byte in image[page_start..page_start + 12]
         .iter()
-        .chain(image[page_start + 16..page_start + GOLDEN_PAGE_SIZE as usize].iter())
+        .chain(image[page_start + 16..page_start + page_size].iter())
     {
         crc ^= u32::from(*byte);
         for _ in 0..8 {
@@ -3172,9 +3177,10 @@ fn patched_domain_image(find: &[u8], patch: &[(usize, u8)]) -> Vec<u8> {
     image
 }
 
-/// The `posint` domain entry body (format.md *Domain entry*): base `i32` (code 2), flags 0, one
-/// check `posint_check` (flags 0, text `value > 0`).
-const POSINT_ENTRY: &[u8] = b"\x02\x00\x00\x01\x00\x0cposint_check\x00\x00\x09value > 0";
+/// The `posint` domain entry body (format.md *Domain entry*): base `i32` (a v74 type reference: code
+/// 26, directory index 0, typmod −1), flags 0, one check `posint_check` (flags 0, text `value > 0`).
+const POSINT_ENTRY: &[u8] =
+    b"\x1a\x00\x00\xff\xff\xff\xff\x00\x00\x01\x00\x0cposint_check\x00\x00\x09value > 0";
 /// The `small` domain entry body's head: base domain `posint` (code 22), flags (not_null, default).
 const SMALL_ENTRY_HEAD: &[u8] = b"\x16\x00\x06posint\x03\x00\x0esmall_not_null";
 /// Column `id`'s entry: code 22, flags (not_null), the domain name `small`.
@@ -3189,16 +3195,28 @@ fn domain_entry_corruption_is_rejected() {
         Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
     };
     rejected(
-        patched_domain_image(POSINT_ENTRY, &[(1, 0x08)]),
+        patched_domain_image(POSINT_ENTRY, &[(7, 0x08)]),
         "a reserved domain flag",
     );
     rejected(
-        patched_domain_image(POSINT_ENTRY, &[(18, 0x02)]),
+        patched_domain_image(POSINT_ENTRY, &[(24, 0x02)]),
         "a reserved domain check flag",
     );
     rejected(
         patched_domain_image(POSINT_ENTRY, &[(0, 0x63)]),
         "an unknown domain base type code",
+    );
+    rejected(
+        patched_domain_image(POSINT_ENTRY, &[(0, 0x02)]),
+        "a retired domain base type code",
+    );
+    rejected(
+        patched_domain_image(POSINT_ENTRY, &[(1, 0x7f)]),
+        "a domain base reference past the directory",
+    );
+    rejected(
+        patched_domain_image(POSINT_ENTRY, &[(3, 0), (4, 0), (5, 0), (6, 0x05)]),
+        "a typmod on a type that takes none",
     );
     rejected(
         patched_domain_image(SMALL_ENTRY_HEAD, &[(8, b'x')]),
@@ -3243,19 +3261,25 @@ fn patched_bpchar_image(pattern: &[u8], replacement: &[u8]) -> Vec<u8> {
     image
 }
 
-/// A corrupt bpchar entry is `XX001` (format.md v60): a column or composite field whose type code
-/// 23 becomes the unassigned 25 fails the load, and a stored bpchar value that is not UTF-8 fails
-/// the read, as a text value does.
+/// A corrupt bpchar entry is `XX001` (format.md v60, v74): a column or composite field whose type
+/// reference becomes the retired code 23 (bpchar's code before v74) or 25 (the retired host
+/// descriptor) fails the load, and a stored bpchar value that is not UTF-8 fails the read, as a text
+/// value does.
 #[test]
 fn bpchar_entry_corruption_is_rejected() {
     for (pattern, replacement, what) in [
         (
-            &b"\x00\x01b\x17"[..],
+            &b"\x00\x01b\x1a"[..],
             &b"\x00\x01b\x19"[..],
             "a column type code 25",
         ),
         (
-            &b"\x00\x01f\x17"[..],
+            &b"\x00\x01b\x1a"[..],
+            &b"\x00\x01b\x17"[..],
+            "a column type code 23",
+        ),
+        (
+            &b"\x00\x01f\x1a"[..],
             &b"\x00\x01f\x19"[..],
             "a field type code 25",
         ),
@@ -3279,22 +3303,25 @@ fn bpchar_entry_corruption_is_rejected() {
     assert!(db.query_outcome("SELECT b FROM t", &[]).is_ok());
 }
 
-/// A corrupt time entry is `XX001` (format.md v66): a column whose type code 24 becomes the
-/// unassigned 25, or whose precision typmod becomes 7, fails the load; the unpatched fixture loads.
+/// A corrupt time entry is `XX001` (format.md v66, v74): column `a`'s reference code 26 becomes the
+/// retired 24 (time's code before v74), or its typmod 3 becomes 7, and fails the load; the unpatched
+/// fixture (the same pattern written back unchanged) loads.
 #[test]
 fn time_entry_corruption_is_rejected() {
-    // column `a`: name, type code 24, the u8 precision 3.
+    // column `a time(3)`: name, code 26, flags 0, directory index 0, typmod 3.
+    let a: &[u8] = b"\x00\x01a\x1a\x00\x00\x01\x00\x00\x00\x03";
     for (pattern, replacement, what) in [
         (
-            &b"\x00\x01a\x18"[..],
-            &b"\x00\x01a\x19"[..],
-            "a column type code 25",
+            a,
+            &b"\x00\x01a\x18\x00\x00\x01\x00\x00\x00\x03"[..],
+            "a column type code 24",
         ),
         (
-            &b"\x00\x01a\x18"[..],
-            &b"\x00\x01a\x18"[..],
-            "the unpatched fixture",
+            a,
+            &b"\x00\x01a\x1a\x00\x00\x01\x00\x00\x00\x07"[..],
+            "a time precision above 6",
         ),
+        (a, a, "the unpatched fixture"),
     ] {
         let mut image = fixture("time_table.jed");
         let at = image
@@ -3322,17 +3349,19 @@ fn time_entry_corruption_is_rejected() {
 /// and serves the partial read.
 #[test]
 fn gist_followon_entry_corruption_is_rejected() {
-    // name `t_span_live`, one key (column 2), flags bit1 has_predicate, kind 2 (GiST).
+    // name `t_span_live`, one key (column 2), flags bit1 has_predicate, kind 2 (GiST). From v74 the
+    // golden's table entry is long enough to be stored compressed, so the patch goes into the same
+    // catalog written at a page size that keeps it inline.
+    const PS: usize = 4096;
     let pattern = b"t_span_live\x00\x01\x00\x02\x02\x02";
     let replacement = b"t_span_live\x00\x01\x00\x02\x02\x01";
-    let mut image = fixture("gist_followon_table.jed");
+    let mut image = gist_followon_table_db().to_image(PS as u32, 1).unwrap();
     let at = image
         .windows(pattern.len())
         .position(|bytes| bytes == pattern)
         .expect("locate the index entry");
     image[at..at + pattern.len()].copy_from_slice(replacement);
-    let page_start = at / GOLDEN_PAGE_SIZE as usize * GOLDEN_PAGE_SIZE as usize;
-    refresh_test_page_crc(&mut image, page_start);
+    refresh_page_crc_at(&mut image, at / PS * PS, PS);
     match Database::from_image(&image, golden_env()) {
         Ok(_) => panic!("a partial GIN index must be rejected"),
         Err(error) => assert_eq!(error.code(), "XX001", "{}", error.message),
@@ -3363,51 +3392,66 @@ fn patched_array_typmod_image(pattern: &[u8], replacement: &[u8]) -> Vec<u8> {
     image
 }
 
-/// An array element descriptor whose typmod is out of range is `XX001` at load (format.md v59): a
-/// decimal precision above 1000 or an `i16` scale outside ±1000 (v61), a timestamp precision above 6, an
-/// unknown interval qualifier, a precision on a qualifier without SECOND — on a column, and on a
-/// composite's array field.
+/// An array element reference whose typmod is not one its preloaded type packs is `XX001` at load
+/// (format.md v59, v74 *Type reference*): a decimal precision above 1000 or an `i16` scale outside
+/// ±1000 (v61), a timestamp precision above 6, an unknown interval qualifier, a precision on a
+/// qualifier without SECOND, a typmod below −1 — on a column, and on a composite's array field — and
+/// the retired scalar element codes.
 #[test]
 fn array_element_typmod_corruption_is_rejected() {
-    // Column `n decimal(5,2)[]`: name, code 15, flags, element code 6, precision, scale.
-    let n = b"\x00\x01n\x0f\x00\x06\x00\x05\x00\x02";
-    let cases: [(&[u8], &[u8], &str); 7] = [
+    // Column `n decimal(5,2)[]`: name, code 15, flags, element reference code 26, index 0, typmod
+    // 5<<16|2.
+    let n: &[u8] = b"\x00\x01n\x0f\x00\x1a\x00\x00\x00\x05\x00\x02";
+    // Column `ts timestamp(2)[]`: element reference index 4, typmod 2.
+    let ts: &[u8] = b"\x00\x02ts\x0f\x00\x1a\x00\x04\x00\x00\x00\x02";
+    // Column `iv interval day to second(1)[]`: element reference index 2, typmod 10<<16|1.
+    let iv: &[u8] = b"\x00\x02iv\x0f\x00\x1a\x00\x02\x00\x0a\x00\x01";
+    let cases: [(&[u8], &[u8], &str); 9] = [
         (
             n,
-            b"\x00\x01n\x0f\x00\x06\x03\xe9\x00\x02",
+            b"\x00\x01n\x0f\x00\x1a\x00\x00\x03\xe9\x00\x02",
             "a decimal element precision above 1000",
         ),
         (
             n,
-            b"\x00\x01n\x0f\x00\x06\x00\x05\x03\xe9",
+            b"\x00\x01n\x0f\x00\x1a\x00\x00\x00\x05\x03\xe9",
             "a decimal element scale above 1000",
         ),
         (
             n,
-            b"\x00\x01n\x0f\x00\x06\x00\x05\xfc\x17",
+            b"\x00\x01n\x0f\x00\x1a\x00\x00\x00\x05\xfc\x17",
             "a decimal element scale below -1000",
         ),
-        // Column `ts timestamp(2)[]`: element code 9, precision.
         (
-            b"\x00\x02ts\x0f\x00\x09\x02",
-            b"\x00\x02ts\x0f\x00\x09\x07",
+            n,
+            b"\x00\x01n\x0f\x00\x1a\x00\x00\xff\xff\xff\xfe",
+            "a typmod below -1",
+        ),
+        (
+            n,
+            b"\x00\x01n\x0f\x00\x06\x00\x00\x00\x05\x00\x02",
+            "a retired element type code 6",
+        ),
+        (
+            ts,
+            b"\x00\x02ts\x0f\x00\x1a\x00\x04\x00\x00\x00\x07",
             "a timestamp element precision above 6",
         ),
-        // Column `iv interval day to second(1)[]`: element code 11, qualifier 10, precision.
         (
-            b"\x00\x02iv\x0f\x00\x0b\x0a\x01",
-            b"\x00\x02iv\x0f\x00\x0b\x0e\x01",
+            iv,
+            b"\x00\x02iv\x0f\x00\x1a\x00\x02\x00\x0e\x00\x01",
             "an unknown interval element qualifier",
         ),
         (
-            b"\x00\x02iv\x0f\x00\x0b\x0a\x01",
-            b"\x00\x02iv\x0f\x00\x0b\x01\x01",
+            iv,
+            b"\x00\x02iv\x0f\x00\x1a\x00\x02\x00\x01\x00\x01",
             "an interval element precision without SECOND",
         ),
-        // Composite field `xs decimal(4,1)[]`: code 15, element code 6, precision, scale, flags.
+        // Composite field `xs decimal(4,1)[]`: code 15, element reference index 0, typmod
+        // 4<<16|1, flags.
         (
-            b"\x00\x02xs\x0f\x06\x00\x04\x00\x01\x00",
-            b"\x00\x02xs\x0f\x06\x00\x04\xfc\x17\x00",
+            b"\x00\x02xs\x0f\x1a\x00\x00\x00\x04\x00\x01\x00",
+            b"\x00\x02xs\x0f\x1a\x00\x00\x00\x04\xfc\x17\x00",
             "a composite array field's element scale below -1000",
         ),
     ];
@@ -4123,4 +4167,166 @@ fn host_layouts_golden_read() {
     drop(s);
     drop(db);
     let _ = std::fs::remove_file(&path);
+}
+
+/// The statements that build type_directory_table.jed. Must match spec/fileformat/verify.rb's
+/// TYPE_DIRECTORY_TABLE.
+const TYPE_DIRECTORY_GOLDEN_SQL: &[&str] = &[
+    "CREATE TYPE tdpair AS (q numeric(6,2), h tag(2))",
+    "CREATE DOMAIN tdcode AS char(3)",
+    "CREATE TABLE t (id i32 PRIMARY KEY, name varchar(8), amt numeric(10,2), \
+     iv interval day to second(2), ts timestamp(3), tz timestamptz, tags varchar(4)[], r tsrange, \
+     p tdpair, c tdcode, k tag(3), sc scaled)",
+    "INSERT INTO t VALUES (1, 'alpha', 12.5, '1 day 02:03:04.5', '2024-01-01 12:00:00.125', NULL, \
+     '{ab,cd}', NULL, ROW(1.5, 'a'), 'xy', 'ab', NULL), \
+     (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+];
+
+/// type_directory_table.jed (format v74, spec/fileformat/format.md *Type directory entry*;
+/// layout-classes.md §13.8): every kind of type reference in one catalog — a host type with a
+/// class-rule pair and one without a typmod, varchar(n), numeric(p,s), an interval qualifier with a
+/// precision, timestamp(p), an array of varchar(n), a range, a composite's fields and a domain's
+/// base. Mirrors impl/go/type_directory_golden_test.go.
+fn type_directory_table_db() -> Session {
+    let mut db = Database::create_memory(MemoryOptions {
+        environment: layouts_env(),
+        page_size: HOST_LAYOUTS_GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    for sql in TYPE_DIRECTORY_GOLDEN_SQL {
+        run(&mut db, sql);
+    }
+    db
+}
+
+/// The Rust core writes type_directory_table.jed byte-identically.
+#[test]
+fn type_directory_golden_write() {
+    let image = type_directory_table_db()
+        .to_image(HOST_LAYOUTS_GOLDEN_PAGE_SIZE, 1)
+        .unwrap();
+    let want = fixture("type_directory_table.jed");
+    assert!(
+        image == want,
+        "type_directory_table.jed: Rust's image differs from the golden ({} vs {} bytes)",
+        image.len(),
+        want.len()
+    );
+}
+
+/// Rows of `sql` as `a|b; c|d`, or `ERROR code` on an error.
+fn joined_rows(s: &mut Session, sql: &str) -> String {
+    match s.query_outcome(sql, &[]) {
+        Err(e) => format!("ERROR {}", e.code()),
+        Ok(jed::Outcome::Statement { .. }) => String::new(),
+        Ok(jed::Outcome::Query { rows, .. }) => rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|v| match v {
+                        Value::Null => "NULL".to_string(),
+                        v => v.render(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    }
+}
+
+/// The golden opens with the extension and reads back every column's type and typmod and its rows;
+/// without the extension it opens, the host-typed columns are XX002 and the rest read.
+#[test]
+fn type_directory_golden_read() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("type_directory_golden_{}.jed", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    std::fs::write(&path, fixture("type_directory_table.jed")).unwrap();
+    let db = Database::open_with_options(
+        &path,
+        jed::OpenOptions {
+            environment: layouts_env(),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("open: {}", e.message));
+    let mut s = db.session(SessionOptions::default());
+    for (sql, want) in [
+        (
+            "SELECT name, type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal",
+            "id|i32; name|varchar(8); amt|decimal(10,2); iv|interval day to second(2); \
+             ts|timestamp(3); tz|timestamptz; tags|varchar(4)[]; r|tsrange; p|tdpair; c|tdcode; \
+             k|tag(3); sc|scaled",
+        ),
+        (
+            "SELECT name, type FROM jed_type_fields ORDER BY name",
+            "h|tag(2); q|decimal(6,2)",
+        ),
+        (
+            "SELECT id, name, amt, iv, ts, tags, p, c, k FROM t ORDER BY id",
+            "1|alpha|12.50|1 day 02:03:04.5|2024-01-01 12:00:00.125|{ab,cd}|(1.50,\"a \")|xy |ab ; \
+             2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL",
+        ),
+    ] {
+        assert_eq!(joined_rows(&mut s, sql), want, "{sql}");
+    }
+    drop(s);
+    drop(db);
+
+    // Without the extension the database opens: tag and scaled are unavailable (XX002), and the
+    // columns of preloaded types read.
+    let db = Database::open_with_options(&path, jed::OpenOptions::default())
+        .unwrap_or_else(|e| panic!("open without the extension: {}", e.message));
+    let mut s = db.session(SessionOptions::default());
+    for sql in ["SELECT k FROM t", "SELECT sc FROM t", "SELECT p FROM t"] {
+        assert_eq!(joined_rows(&mut s, sql), "ERROR XX002", "{sql}");
+    }
+    assert_eq!(
+        joined_rows(&mut s, "SELECT id, name, amt FROM t ORDER BY id"),
+        "1|alpha|12.50; 2|NULL|NULL"
+    );
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A type directory entry no reference uses is `XX001` at load (format.md *Type directory entry*):
+/// type_directory_table's catalog, written at a page size that keeps its table entry inline, with
+/// column `tz`'s reference (the only use of `timestamptz`) re-pointed at `ts`'s entry (`timestamp`),
+/// leaves the `timestamptz` entry unused. The unpatched image loads.
+#[test]
+fn unused_type_directory_entry_is_rejected() {
+    const PS: usize = 4096;
+    let image = type_directory_table_db().to_image(PS as u32, 1).unwrap();
+    // A column: name ‖ code 26 ‖ flags ‖ u16 directory index ‖ i32 typmod.
+    let locate = |name: &[u8]| {
+        let mut head = (name.len() as u16).to_be_bytes().to_vec();
+        head.extend_from_slice(name);
+        head.push(0x1a);
+        let at = image
+            .windows(head.len())
+            .position(|bytes| bytes == head.as_slice())
+            .unwrap_or_else(|| panic!("locate column {}", String::from_utf8_lossy(name)));
+        at + head.len() + 1
+    };
+    let (ts, tz) = (locate(b"ts"), locate(b"tz"));
+    assert_ne!(image[ts..ts + 2], image[tz..tz + 2]);
+    assert!(Database::from_image(&image, layouts_env()).is_ok());
+    let mut patched = image.clone();
+    patched.copy_within(ts..ts + 2, tz);
+    refresh_page_crc_at(&mut patched, tz / PS * PS, PS);
+    match Database::from_image(&patched, layouts_env()) {
+        Ok(_) => panic!("an unused directory entry must be rejected"),
+        Err(error) => {
+            assert_eq!(error.code(), "XX001", "{}", error.message);
+            assert!(
+                error.message.contains("no reference uses it"),
+                "{}",
+                error.message
+            );
+        }
+    }
 }

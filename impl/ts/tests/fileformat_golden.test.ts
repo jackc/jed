@@ -2007,11 +2007,11 @@ function rows(db: Engine, sql: string): Value[][] {
 
 // refreshPageCrc recomputes the per-page CRC of the page containing byte `at` after a forged edit,
 // so the edit reaches the catalog decoder instead of failing at the checksum guard.
-function refreshPageCrc(image: Uint8Array, at: number): void {
-  const pageStart = Math.floor(at / GOLDEN_PAGE_SIZE) * GOLDEN_PAGE_SIZE;
-  const covered = new Uint8Array(GOLDEN_PAGE_SIZE - 4);
+function refreshPageCrc(image: Uint8Array, at: number, pageSize = GOLDEN_PAGE_SIZE): void {
+  const pageStart = Math.floor(at / pageSize) * pageSize;
+  const covered = new Uint8Array(pageSize - 4);
   covered.set(image.subarray(pageStart, pageStart + 12), 0);
-  covered.set(image.subarray(pageStart + 16, pageStart + GOLDEN_PAGE_SIZE), 12);
+  covered.set(image.subarray(pageStart + 16, pageStart + pageSize), 12);
   new DataView(image.buffer, image.byteOffset, image.byteLength).setUint32(
     pageStart + 12,
     crc32Ieee(covered),
@@ -2238,42 +2238,35 @@ function patchedDomainImage(find: Uint8Array, patch: [number, number][]): Uint8A
 }
 
 const ascii = (s: string): number[] => [...s].map((c) => c.charCodeAt(0));
-// The posint domain entry body (format.md *Domain entry*): base i32 (code 2), flags 0, one check
-// posint_check (flags 0, text `value > 0`).
-const POSINT_ENTRY = Uint8Array.from([
-  2,
-  0,
-  0,
-  1,
-  0,
-  12,
-  ...ascii("posint_check"),
-  0,
-  0,
-  9,
-  ...ascii("value > 0"),
-]);
+// The posint domain entry body (format.md *Domain entry*): base i32 (a v74 type reference: code 26,
+// directory index 0, typmod −1), flags 0, one check posint_check (flags 0, text `value > 0`).
+const POSINT_ENTRY = Uint8Array.from(
+  ascii("\x1a\x00\x00\xff\xff\xff\xff\x00\x00\x01\x00\x0cposint_check\x00\x00\x09value > 0"),
+);
 // The small domain entry body's head: base domain posint (code 22), flags (not_null, default).
-const SMALL_ENTRY_HEAD = Uint8Array.from([
-  22,
-  0,
-  6,
-  ...ascii("posint"),
-  3,
-  0,
-  14,
-  ...ascii("small_not_null"),
-]);
+const SMALL_ENTRY_HEAD = Uint8Array.from(ascii("\x16\x00\x06posint\x03\x00\x0esmall_not_null"));
 // Column id's entry: code 22, flags (not_null), the domain name small.
-const ID_COLUMN = Uint8Array.from([2, ...ascii("id"), 22, 2, 0, 5, ...ascii("small")]);
+const ID_COLUMN = Uint8Array.from(ascii("\x02id\x16\x02\x00\x05small"));
 
 // A corrupt domain entry, or a type code 22 that names no domain, is XX001 at load (format.md
-// *Domain entry*).
+// *Domain entry*, *Type reference*).
 test("domain entry corruption is rejected", () => {
   const cases: [string, Uint8Array, [number, number][]][] = [
-    ["a reserved domain flag", POSINT_ENTRY, [[1, 0x08]]],
-    ["a reserved domain check flag", POSINT_ENTRY, [[18, 0x02]]],
+    ["a reserved domain flag", POSINT_ENTRY, [[7, 0x08]]],
+    ["a reserved domain check flag", POSINT_ENTRY, [[24, 0x02]]],
     ["an unknown domain base type code", POSINT_ENTRY, [[0, 0x63]]],
+    ["a retired domain base type code", POSINT_ENTRY, [[0, 0x02]]],
+    ["a domain base reference past the directory", POSINT_ENTRY, [[1, 0x7f]]],
+    [
+      "a typmod on a type that takes none",
+      POSINT_ENTRY,
+      [
+        [3, 0],
+        [4, 0],
+        [5, 0],
+        [6, 0x05],
+      ],
+    ],
     ["a domain base naming no domain", SMALL_ENTRY_HEAD, [[8, 0x78]]],
     ["a column type code 22 naming no domain", ID_COLUMN, [[7, 0x78]]],
   ];
@@ -2311,13 +2304,15 @@ function patchedBpcharImage(pattern: number[], replacement: number[]): Uint8Arra
   return image;
 }
 
-// A corrupt bpchar entry is XX001 (format.md v60): a column or composite field whose type code 23
-// becomes the unassigned 25 fails the load, and a stored bpchar value that is not UTF-8 fails the
-// read, as a text value does.
+// A corrupt bpchar entry is XX001 (format.md v60, v74): a column or composite field whose type
+// reference becomes the retired code 23 (bpchar's code before v74) or 25 (the retired host
+// descriptor) fails the load, and a stored bpchar value that is not UTF-8 fails the read, as a text
+// value does.
 test("bpchar entry corruption is rejected", () => {
   const cases: [number[], number[], string][] = [
-    [[0x00, 0x01, ...ascii("b"), 0x17], [0x00, 0x01, ...ascii("b"), 0x19], "a column type code 25"],
-    [[0x00, 0x01, ...ascii("f"), 0x17], [0x00, 0x01, ...ascii("f"), 0x19], "a field type code 25"],
+    [ascii("\x00\x01b\x1a"), ascii("\x00\x01b\x19"), "a column type code 25"],
+    [ascii("\x00\x01b\x1a"), ascii("\x00\x01b\x17"), "a column type code 23"],
+    [ascii("\x00\x01f\x1a"), ascii("\x00\x01f\x19"), "a field type code 25"],
   ];
   for (const [pattern, replacement, what] of cases) {
     assert.throws(
@@ -2336,25 +2331,31 @@ test("bpchar entry corruption is rejected", () => {
   rows(loadEngine(fixture("bpchar_table.jed"), GOLDEN_ENV), "SELECT b FROM t");
 });
 
-// A corrupt time entry is XX001 (format.md v66): a column whose type code 24 becomes the unassigned
-// 25 fails the load; the unpatched fixture loads.
+// A corrupt time entry is XX001 (format.md v66, v74): column a's reference code 26 becomes the
+// retired 24 (time's code before v74), or its typmod 3 becomes 7, and fails the load; the unpatched
+// fixture (the same pattern written back unchanged) loads.
 test("time entry corruption is rejected", () => {
-  // column `a`: name, type code 24, the u8 precision 3.
-  const pattern = [0x00, 0x01, ...ascii("a"), 0x18];
+  // column `a time(3)`: name, code 26, flags 0, directory index 0, typmod 3.
+  const a = ascii("\x00\x01a\x1a\x00\x00\x01\x00\x00\x00\x03");
   const patched = (replacement: number[]): Uint8Array => {
     const image = fixture("time_table.jed");
-    const at = findBytes(image, Uint8Array.from(pattern));
+    const at = findBytes(image, Uint8Array.from(a));
     image.set(replacement, at);
     refreshPageCrc(image, at);
     return image;
   };
-  assert.throws(
-    () => loadEngine(patched([0x00, 0x01, ...ascii("a"), 0x19]), GOLDEN_ENV),
-    (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
-    "a column type code 25",
-  );
-  // The unpatched fixture loads, so the rejection is the patch's doing.
-  loadEngine(patched(pattern), GOLDEN_ENV);
+  for (const [replacement, what] of [
+    [ascii("\x00\x01a\x18\x00\x00\x01\x00\x00\x00\x03"), "a column type code 24"],
+    [ascii("\x00\x01a\x1a\x00\x00\x01\x00\x00\x00\x07"), "a time precision above 6"],
+  ] as const) {
+    assert.throws(
+      () => loadEngine(patched(replacement), GOLDEN_ENV),
+      (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+      what,
+    );
+  }
+  // The unpatched fixture loads, so each rejection is the patch's doing.
+  loadEngine(patched(a), GOLDEN_ENV);
 });
 
 // A partial GiST index that no exclusion names is legal from v65 (gist.md §5.1), but a partial index
@@ -2362,12 +2363,15 @@ test("time entry corruption is rejected", () => {
 // kind patched from GiST (2) to GIN (1) fails the load. The unpatched fixture loads and serves the
 // partial read.
 test("gist follow-on entry corruption is rejected", () => {
-  // name t_span_live, one key (column 2), flags bit1 has_predicate, kind 2 (GiST).
+  // name t_span_live, one key (column 2), flags bit1 has_predicate, kind 2 (GiST). From v74 the
+  // golden's table entry is long enough to be stored compressed, so the patch goes into the same
+  // catalog written at a page size that keeps it inline.
+  const ps = 4096;
   const pattern = [...ascii("t_span_live"), 0x00, 0x01, 0x00, 0x02, 0x02, 0x02];
-  const image = fixture("gist_followon_table.jed");
+  const image = toImage(gistFollowonTableDB(), ps, 1n);
   const at = findBytes(image, Uint8Array.from(pattern));
   image[at + pattern.length - 1] = 0x01;
-  refreshPageCrc(image, at);
+  refreshPageCrc(image, at, ps);
   assert.throws(
     () => loadEngine(image, GOLDEN_ENV),
     (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
@@ -2389,41 +2393,56 @@ function patchedArrayTypmodImage(pattern: number[], replacement: number[]): Uint
   return image;
 }
 
-// An array element descriptor whose typmod is out of range is XX001 at load (format.md v59): a
-// decimal precision above 1000 or an i16 scale outside ±1000 (v61), a timestamp precision above 6, an
-// unknown interval qualifier, a precision on a qualifier without SECOND — on a column, and on a
-// composite's array field.
+// An array element reference whose typmod is out of range, or a retired element code, is XX001 at
+// load (format.md v59, v74 *Type reference*): a decimal precision above 1000 or an i16 scale outside
+// ±1000 (v61), a timestamp precision above 6, an unknown interval qualifier, a precision on a
+// qualifier without SECOND, a typmod below −1 — on a column, and on a composite's array field — and
+// the retired scalar element codes.
 test("array element typmod corruption is rejected", () => {
-  // Column `n decimal(5,2)[]`: name, code 15, flags, element code 6, precision, scale.
-  const n = [0x00, 0x01, ...ascii("n"), 0x0f, 0x00, 0x06, 0x00, 0x05, 0x00, 0x02];
-  const ts = [0x00, 0x02, ...ascii("ts"), 0x0f, 0x00, 0x09];
-  const iv = [0x00, 0x02, ...ascii("iv"), 0x0f, 0x00, 0x0b];
-  const xs = [0x00, 0x02, ...ascii("xs"), 0x0f, 0x06, 0x00, 0x04, 0x00];
+  // Column `n decimal(5,2)[]`: name, code 15, flags, element reference code 26, index 0, typmod
+  // 5<<16|2.
+  const n = ascii("\x00\x01n\x0f\x00\x1a\x00\x00\x00\x05\x00\x02");
+  // Column `ts timestamp(2)[]`: element reference index 4, typmod 2.
+  const ts = ascii("\x00\x02ts\x0f\x00\x1a\x00\x04\x00\x00\x00\x02");
+  // Column `iv interval day to second(1)[]`: element reference index 2, typmod 10<<16|1.
+  const iv = ascii("\x00\x02iv\x0f\x00\x1a\x00\x02\x00\x0a\x00\x01");
   const cases: [number[], number[], string][] = [
     [
       n,
-      [0x00, 0x01, ...ascii("n"), 0x0f, 0x00, 0x06, 0x03, 0xe9, 0x00, 0x02],
+      ascii("\x00\x01n\x0f\x00\x1a\x00\x00\x03\xe9\x00\x02"),
       "a decimal element precision above 1000",
     ],
     [
       n,
-      [0x00, 0x01, ...ascii("n"), 0x0f, 0x00, 0x06, 0x00, 0x05, 0x03, 0xe9],
+      ascii("\x00\x01n\x0f\x00\x1a\x00\x00\x00\x05\x03\xe9"),
       "a decimal element scale above 1000",
     ],
     [
       n,
-      [0x00, 0x01, ...ascii("n"), 0x0f, 0x00, 0x06, 0x00, 0x05, 0xfc, 0x17],
+      ascii("\x00\x01n\x0f\x00\x1a\x00\x00\x00\x05\xfc\x17"),
       "a decimal element scale below -1000",
     ],
-    // Column `ts timestamp(2)[]`: element code 9, precision.
-    [[...ts, 0x02], [...ts, 0x07], "a timestamp element precision above 6"],
-    // Column `iv interval day to second(1)[]`: element code 11, qualifier 10, precision.
-    [[...iv, 0x0a, 0x01], [...iv, 0x0e, 0x01], "an unknown interval element qualifier"],
-    [[...iv, 0x0a, 0x01], [...iv, 0x01, 0x01], "an interval element precision without SECOND"],
-    // Composite field `xs decimal(4,1)[]`: code 15, element code 6, precision, scale, flags.
+    [n, ascii("\x00\x01n\x0f\x00\x1a\x00\x00\xff\xff\xff\xfe"), "a typmod below -1"],
+    [n, ascii("\x00\x01n\x0f\x00\x06\x00\x00\x00\x05\x00\x02"), "a retired element type code 6"],
     [
-      [...xs, 0x01, 0x00],
-      [...xs.slice(0, -1), 0xfc, 0x17, 0x00],
+      ts,
+      ascii("\x00\x02ts\x0f\x00\x1a\x00\x04\x00\x00\x00\x07"),
+      "a timestamp element precision above 6",
+    ],
+    [
+      iv,
+      ascii("\x00\x02iv\x0f\x00\x1a\x00\x02\x00\x0e\x00\x01"),
+      "an unknown interval element qualifier",
+    ],
+    [
+      iv,
+      ascii("\x00\x02iv\x0f\x00\x1a\x00\x02\x00\x01\x00\x01"),
+      "an interval element precision without SECOND",
+    ],
+    // Composite field `xs decimal(4,1)[]`: code 15, element reference index 0, typmod 4<<16|1, flags.
+    [
+      ascii("\x00\x02xs\x0f\x1a\x00\x00\x00\x04\x00\x01\x00"),
+      ascii("\x00\x02xs\x0f\x1a\x00\x00\x00\x04\xfc\x17\x00"),
       "a composite array field's element scale below -1000",
     ],
   ];
@@ -2436,4 +2455,28 @@ test("array element typmod corruption is rejected", () => {
   }
   // The unpatched fixture loads, so each rejection is the patch's doing.
   loadEngine(patchedArrayTypmodImage(n, n), GOLDEN_ENV);
+});
+
+// A type directory entry no reference uses is XX001 at load (format.md v74 *Type directory entry*;
+// layout-classes.md §13.8 item 2). type_directory_table.jed's column `sc scaled` is the only reference
+// to `scaled` (index 4: bpchar, decimal, i32, interval, scaled, …); pointing it at `i32` (index 2, which
+// takes no typmod either) leaves the `scaled` entry unused.
+test("a type directory entry no reference uses is rejected", () => {
+  const image = fixture("type_directory_table.jed");
+  const pattern = [0x00, 0x02, 0x73, 0x63, 0x1a, 0x00, 0x00, 0x04, 0xff, 0xff, 0xff, 0xff];
+  const find = (from: number): number => {
+    for (let i = from; i + pattern.length <= image.length; i++) {
+      if (pattern.every((b, j) => image[i + j] === b)) return i;
+    }
+    return -1;
+  };
+  const at = find(0);
+  assert.ok(at >= 0 && find(at + 1) < 0, "locate the one `sc` column reference");
+  image[at + 7] = 0x02;
+  refreshPageCrc(image, at, 1024);
+  assert.throws(
+    () => loadEngine(image, GOLDEN_ENV),
+    (e: unknown) =>
+      e instanceof Error && e.message.startsWith("XX001") && e.message.includes("scaled"),
+  );
 });

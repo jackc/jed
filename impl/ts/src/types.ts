@@ -555,8 +555,8 @@ export type Type =
   // type is named in DDL. `entry` is null until bound.
   // `layout` is its recorded layout class, bytes width and GiST-opclass flag (host-types.md §8).
   // `typmod` is this use's type modifier (host-types.md §2.5: a column, field, element or domain base
-  // declared `bounded(3)`), absent or null for none — the descriptor's flags bit 5 and its i32 (§8,
-  // format v70). It is part of the use, not of the type's identity.
+  // declared `bounded(3)`), absent or null for none — the type reference's i32 (format.md *Type
+  // reference*, v74). It is part of the use, not of the type's identity.
   | {
       kind: "host";
       name: string;
@@ -686,16 +686,8 @@ export function typeHostEntry(t: Type & { kind: "host" }): HostTypeEntry {
   );
 }
 
-// typeHasHost reports whether t is a host-registered type or an array of one — the column types an
-// attached-database table refuses (0A000, host-types.md §4). A preloaded type (uuid, bytea) is always
-// available, so it never counts (host-types.md §2.2).
-export function typeHasHost(t: Type): boolean {
-  if (t.kind === "array") return typeHasHost(t.elem);
-  return t.kind === "host" && !typePreloaded(t);
-}
-
 // typePreloaded reports a preloaded type on the host-type path (uuid, bytea — host-types.md §2.2): a
-// built-in type whose values are host values, persisted by its stable type code. Every other
+// built-in type whose values are host values, persisted through the type directory like every type. Every other
 // preloaded type (the integers, temporal types, boolean, floats, string types, decimal, interval and
 // json types) is a scalar Type bound to its entry, never counted here.
 export function typePreloaded(t: Type): boolean {

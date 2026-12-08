@@ -276,15 +276,16 @@ fn host_type_registration_errors() {
     }
     // A kernel result of another type is 22000 (the checked-result rule).
     assert_eq!(exec_state(&db, "SELECT blob_bad(v) FROM t", &[]), "22000");
-    // A table in an attached database cannot use a host type (0A000, as for every user type).
+    // A table in an attached database may use a host type (layout-classes.md §13.8 item 8): each
+    // file resolves its own type directory against the handle's one registry.
     db.attach("aux", AttachSource::memory(), false).unwrap();
-    for (sql, want) in [
-        ("CREATE TABLE aux.t (v blob)", "0A000"),
-        ("CREATE TABLE aux.u (v blob[])", "0A000"),
-        ("CREATE TABLE aux.w (id i32)", ""),
-        ("ALTER TABLE aux.w ADD COLUMN v blob", "0A000"),
+    for sql in [
+        "CREATE TABLE aux.t (v blob)",
+        "CREATE TABLE aux.u (v blob[])",
+        "CREATE TABLE aux.w (id i32)",
+        "ALTER TABLE aux.w ADD COLUMN v blob",
     ] {
-        assert_eq!(exec_state(&db, sql, &[]), want, "{sql}");
+        assert_eq!(exec_state(&db, sql, &[]), "", "{sql}");
     }
     // A leaf bound over 1024 bytes is 54000 at the write.
     let long = |n: usize| [Value::Text("x".repeat(n))];
@@ -347,6 +348,92 @@ fn host_type_version_mismatch() {
     );
     db.close().unwrap();
     let _ = std::fs::remove_file(&path);
+}
+
+/// A host-typed column on a file-backed attachment's table persists in that file's own type
+/// directory (layout-classes.md §13.8 item 8, attached-databases.md §8): it reads back through the
+/// attachment and standalone, and the type's availability is decided per file — the attachment of
+/// the file to a handle without the type, or with another version, opens, and its host-typed columns
+/// are XX002. A composite, enum or domain column there stays 0A000. Mirrors impl/go
+/// TestHostTypeOnAttachedFile.
+#[test]
+fn host_type_on_attached_file() {
+    let aux_path = tmp("attached_aux.jed");
+    let env = |v: u32| -> Environment {
+        let b = Environment::builder();
+        if v == 0 {
+            return b.build();
+        }
+        b.register_type(blob_type(v)).unwrap().build()
+    };
+    Database::create(&aux_path, CreateOptions::default())
+        .unwrap()
+        .close()
+        .unwrap();
+    let attached = |v: u32| -> Database {
+        let db = Database::create_memory(MemoryOptions {
+            environment: env(v),
+            ..Default::default()
+        })
+        .unwrap();
+        db.attach("aux", AttachSource::file(&aux_path), false)
+            .unwrap_or_else(|e| panic!("attach: {}", e.message));
+        db
+    };
+
+    let db = attached(1);
+    for sql in [
+        "CREATE TABLE aux.t (id i32 PRIMARY KEY, v blob, vs blob[], n varchar(4))",
+        "INSERT INTO aux.t VALUES (1, 'one', '{a,b}', 'x'), (2, NULL, NULL, NULL)",
+        "CREATE INDEX t_v ON aux.t (v)",
+        "CREATE TYPE pr AS (a i32)",
+        "CREATE TYPE mood AS ENUM ('a')",
+        "CREATE DOMAIN dm AS blob",
+    ] {
+        assert_eq!(run(&db, sql), "", "{sql}");
+    }
+    for sql in [
+        "CREATE TABLE aux.c (p pr)",
+        "CREATE TABLE aux.e (m mood)",
+        "CREATE TABLE aux.d (d dm)",
+    ] {
+        assert_eq!(exec_state(&db, sql, &[]), "0A000", "{sql}");
+    }
+    assert_eq!(
+        run(&db, "SELECT id, v, vs, n FROM aux.t ORDER BY id"),
+        "1|one|{a,b}|x; 2|NULL|NULL|NULL"
+    );
+    db.detach("aux").unwrap();
+    db.close().unwrap();
+
+    // Standalone, with the type registered: the rows and the column types read back.
+    let alone = open(&aux_path, env(1));
+    assert_eq!(
+        run(
+            &alone,
+            "SELECT name, type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal"
+        ),
+        "id|i32; v|blob; vs|blob[]; n|varchar(4)"
+    );
+    assert_eq!(run(&alone, "SELECT id FROM t WHERE v = 'one'"), "1");
+    alone.close().unwrap();
+
+    // Attached to a handle without the type, or with another version: the attachment opens, its
+    // blob columns are XX002, and the others read.
+    for v in [0, 2] {
+        let db = attached(v);
+        for sql in ["SELECT v FROM aux.t", "SELECT vs FROM aux.t"] {
+            assert_eq!(exec_state(&db, sql, &[]), "XX002", "version {v}: {sql}");
+        }
+        assert_eq!(
+            run(&db, "SELECT id, n FROM aux.t ORDER BY id"),
+            "1|x; 2|NULL",
+            "version {v}"
+        );
+        db.detach("aux").unwrap();
+        db.close().unwrap();
+    }
+    let _ = std::fs::remove_file(&aux_path);
 }
 
 fn open(path: &PathBuf, environment: Environment) -> Database {
@@ -1089,10 +1176,16 @@ fn host_type_typmod() {
     }
     db.close().unwrap();
 
-    // A registration without the typmod: the uses recorded with one are unavailable (XX002); the
-    // column of the same type without one stays readable.
+    // A registration without the typmod: the file's directory entry for lim is unavailable, so every
+    // use of it is (XX002) — the column of the same type without a typmod too (layout-classes.md
+    // §13.8 item 7: availability is per directory entry).
     let db = open(&path, env(false));
-    for sql in ["SELECT v FROM t", "SELECT vs FROM t", "SELECT * FROM t"] {
+    for sql in [
+        "SELECT v FROM t",
+        "SELECT vs FROM t",
+        "SELECT * FROM t",
+        "SELECT w FROM t",
+    ] {
         let got = run(&db, sql);
         assert!(
             got.starts_with("ERROR XX002: ")
@@ -1102,7 +1195,8 @@ fn host_type_typmod() {
             "{sql}: got {got}"
         );
     }
-    assert_eq!(run(&db, "SELECT id, w FROM t"), "1|unbounded");
+    // The table's other columns stay readable.
+    assert_eq!(run(&db, "SELECT id FROM t"), "1");
     db.close().unwrap();
     let _ = std::fs::remove_file(&path);
 }

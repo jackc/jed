@@ -2623,3 +2623,29 @@ func TestArrayElementTypmodCorruptionIsRejected(t *testing.T) {
 		t.Fatalf("the unpatched fixture must load: %v", err)
 	}
 }
+
+// A type directory entry no reference uses is XX001 at load (format.md v74 *Type directory entry*;
+// layout-classes.md §13.8 item 2). type_directory_table.jed's column `sc scaled` is the only
+// reference to `scaled` (index 4: bpchar, decimal, i32, interval, scaled, …); pointing it at `i32`
+// (index 2, which takes no typmod either) leaves the `scaled` entry unused.
+func TestTypeDirectoryUnusedEntryIsRejected(t *testing.T) {
+	const pageSize = 1024 // hostLayoutsGoldenPageSize
+	image := fixture(t, "type_directory_table.jed")
+	pattern := []byte("\x00\x02sc\x1a\x00\x00\x04\xff\xff\xff\xff")
+	at := bytes.Index(image, pattern)
+	if at < 0 || bytes.Index(image[at+1:], pattern) >= 0 {
+		t.Fatal("locate the one `sc` column reference")
+	}
+	image[at+7] = 0x02
+	pageStart := at / pageSize * pageSize
+	covered := append([]byte(nil), image[pageStart:pageStart+12]...)
+	covered = append(covered, image[pageStart+16:pageStart+pageSize]...)
+	binary.BigEndian.PutUint32(image[pageStart+12:pageStart+16], crc32IEEE(covered))
+	_, err := loadEngine(image, goldenEnv())
+	if ee, ok := err.(*EngineError); !ok || ee.Code() != "XX001" {
+		t.Fatalf("an unused directory entry: want XX001, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "scaled") {
+		t.Fatalf("the error names the entry: %v", err)
+	}
+}

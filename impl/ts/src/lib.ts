@@ -459,6 +459,8 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // qualifier: CREATE TABLE/INDEX into an attachment, INSERT/UPDATE/DELETE/SELECT/JOIN across
   // attachments, N-root commit (attached-databases.md §5/§6, Slice 1b).
   "attach.in_memory",
+  // A host-typed column on an attachment table (layout-classes.md §13.8 item 8).
+  "attach.host_types",
   "query.correlated_pushdown",
   "query.join_pushdown",
   // Stage-2 WHERE rewrites (spec/design/planner.md §3): contradiction detection and join pushdown.

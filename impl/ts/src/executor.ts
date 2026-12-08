@@ -384,9 +384,7 @@ import {
   recordCompressUnits,
   resolveUnfetchedSelf,
   resolveUnfetchedSelfSteps,
-  typeCodeForScalar,
   compareViewDeps,
-  hostDepArgCodes,
 } from "./format.ts";
 import {
   commitDurableAttachmentSteps,
@@ -655,7 +653,6 @@ import {
   scalarT,
   scalarTypeFromName,
   typeCanonicalName,
-  typeHasHost,
   hostT,
   hostTypmodOf,
   withHostTypmod,
@@ -9006,12 +9003,7 @@ export class Engine {
       // secondary btree indexes are fully supported.
       for (const c of table.columns) {
         // An enum type lives in the main catalog too (enum.md §1), as does a domain (domain.md §1).
-        if (
-          c.type.kind === "composite" ||
-          enumRefName(c.type) !== null ||
-          c.domain != null ||
-          typeHasHost(c.type)
-        ) {
+        if (c.type.kind === "composite" || enumRefName(c.type) !== null || c.domain != null) {
           throw engineError(
             "feature_not_supported",
             "a composite-typed column on an attached-database table is not supported yet",
@@ -12499,8 +12491,7 @@ export class Engine {
       (type.kind === "composite" ||
         enumRefName(type) !== null ||
         erased !== null ||
-        collation !== null ||
-        typeHasHost(type))
+        collation !== null)
     )
       throw engineError(
         "feature_not_supported",
@@ -44482,21 +44473,33 @@ function hostDepMatches(hf: HostFuncEntry, deps: readonly HostFuncDep[]): boolea
   );
 }
 
-// hostDepSortKey renders a dependency's on-disk sort key — its name UTF-8 bytes then its arg-type
-// codes (spec/design/extensibility.md §8.1) — so the persisted list order matches Rust/Go byte for
-// byte (a stable order, CLAUDE.md §8; registration order must never leak). Name comparison is
-// byte-lexicographic (matching Rust's String Ord) via the UTF-8 bytes, then the type-code vector.
+// compareHostDeps fixes a dependency list's stable on-disk / cross-core order (CLAUDE.md §8;
+// extensibility.md §8.1): by name, then by the argument types' names compared one by one (a list
+// before every list it is a prefix of), so neither registration order nor a file's type directory
+// numbering leaks into the order (format.md *Version scope*, v31 and v74). Names compare by their
+// UTF-8 bytes (matching Rust's String Ord and Go's strings.Compare).
 function compareHostDeps(a: HostFuncDep, b: HostFuncDep): number {
-  const an = SQL_BYTE_ENCODER.encode(a.name);
-  const bn = SQL_BYTE_ENCODER.encode(b.name);
+  const c = compareUtf8(a.name, b.name);
+  if (c !== 0) return c;
+  const n = Math.min(a.argTypes.length, b.argTypes.length);
+  for (let i = 0; i < n; i++) {
+    const x = a.argTypes[i]!;
+    const y = b.argTypes[i]!;
+    const t = compareUtf8(typeof x === "string" ? x : x.name, typeof y === "string" ? y : y.name);
+    if (t !== 0) return t;
+  }
+  return a.argTypes.length - b.argTypes.length;
+}
+
+// compareUtf8 orders two strings by their UTF-8 bytes.
+function compareUtf8(a: string, b: string): number {
+  const an = SQL_BYTE_ENCODER.encode(a);
+  const bn = SQL_BYTE_ENCODER.encode(b);
   const nl = Math.min(an.length, bn.length);
   for (let i = 0; i < nl; i++) {
     if (an[i]! !== bn[i]!) return an[i]! - bn[i]!;
   }
-  if (an.length !== bn.length) return an.length - bn.length;
-  // The on-disk argument type bytes (a host type's code 25 and descriptor included), compared
-  // bytewise.
-  return compareBytea(hostDepArgCodes(a.argTypes), hostDepArgCodes(b.argTypes));
+  return an.length - bn.length;
 }
 
 export function collectTouched(e: RExpr, depth: number, touched: boolean[]): void {

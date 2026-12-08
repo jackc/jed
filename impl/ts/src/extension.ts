@@ -570,6 +570,16 @@ export class HostFunctions {
     return this.typesByName.get(name) ?? null;
   }
 
+  // sharedPlaceholder is the unavailable placeholder cached under key, made by make on first use, so
+  // every file's directory entry of one identity and reason shares one (layout-classes.md §13.8).
+  sharedPlaceholder(key: string, make: () => HostTypeEntry): HostTypeEntry {
+    const cached = this.placeholders.get(key);
+    if (cached !== undefined) return cached;
+    const p = make();
+    this.placeholders.set(key, p);
+    return p;
+  }
+
   // bindType binds a persisted host type identity to this environment: the registered entry when the
   // name, component, version and layout (class, width, GiST flag and kind) match — and, for a use
   // recorded with a typmod, the registered type takes one (host-types.md §2.5) — else an unavailable

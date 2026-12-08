@@ -229,7 +229,13 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // for an integer type, `varbytes` or `bytes(n)` for a bytes type), which may differ from the class
 // of a use without one, and every byte rule of that use follows the recorded class; no byte layout
 // change (spec/design/host-types.md §2.5, §8; layout-classes.md §13.7 7i).
-pub(crate) const FORMAT_VERSION: u16 = 73;
+// v74: a per-file type directory — catalog group 10 holds one entry per scalar type the catalog's
+// references name (preloaded or registered: name, component, version, class, flags, class-rule
+// pairs), and every scalar type reference is code 26 ‖ u16 directory index ‖ i32 typmod; the scalar
+// type codes 1–13, 16, 18–20, 23–25 and the per-use host descriptor are retired, and a dependency
+// list's signature types are references too (format.md *Type directory entry*, *Type reference*;
+// layout-classes.md §13.8).
+pub(crate) const FORMAT_VERSION: u16 = 74;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -242,6 +248,9 @@ pub(crate) use catalog_tree::{
     load_catalog_tree,
 };
 use catalog_tree::{cat_migrate, cat_migrate_target, cat_touch, new_cat_store};
+#[path = "type_directory.rs"]
+pub(crate) mod type_directory;
+use type_directory::{DirWriter, TYPE_REF_SCALAR, TypeDirIndex, TypeDirLoad};
 #[path = "leaf_compact.rs"]
 mod leaf_compact;
 #[path = "leaf_lazy.rs"]
@@ -634,99 +643,23 @@ const S_COMPRESS: usize = 32;
 /// root is **relocatable** thereafter — a reader follows `meta.root_page`, never assumes `2`.
 pub(crate) const ROOT_PAGE: u32 = 2;
 
-/// Stable on-disk type code for a scalar type — independent of the in-memory enum
-/// discriminant (which may be reordered). See spec/fileformat/format.md.
-pub(crate) fn type_code_for_scalar(ty: ScalarType) -> u8 {
-    match ty {
-        ScalarType::Int16 => 1,
-        ScalarType::Int32 => 2,
-        ScalarType::Int64 => 3,
-        ScalarType::Text => 4,
-        ScalarType::Bool => 5,
-        ScalarType::Decimal => 6,
-        ScalarType::Bytea => 7,
-        ScalarType::Uuid => 8,
-        ScalarType::Timestamp => 9,
-        ScalarType::Timestamptz => 10,
-        ScalarType::Interval => 11,
-        ScalarType::Float64 => 12,
-        ScalarType::Float32 => 13,
-        ScalarType::Date => 16,
-        // 14 (composite) / 15 (array) / 17 (range) are container element-type codes, not scalars.
-        ScalarType::Json => 18,
-        ScalarType::Jsonb => 19,
-        // `jsonpath`: type code 20. A jsonpath table column is not storable yet (layout-classes.md
-        // §13.7 7j item 2), so the code is written only as an array element, composite field or
-        // domain base type, which holds only NULL — a storable jsonpath column is a P1a follow-on.
-        ScalarType::JsonPath => 20,
-        // `bpchar` (spec/design/bpchar.md §8, format v60): a text-shaped body and typmod slot.
-        ScalarType::Bpchar => 23,
-        // `time` (spec/design/time.md §5, format v66): a timestamp's body and typmod slot.
-        ScalarType::Time => 24,
-    }
-}
-
 /// A scalar typmod's three catalog parts — the `numeric(p,s)`, the `varchar(n)` length, and the
 /// temporal precision / qualifier — as a column, field, or domain carries them. For an array type
-/// they are its element's (spec/design/array.md §13).
+/// they are its element's (spec/design/array.md §13). A type reference packs them into one `i32`
+/// (format.md *Type reference*, v74).
 pub(crate) type TypmodParts = (Option<DecimalTypmod>, Option<u32>, Option<TemporalTypmod>);
 
-/// Append a scalar's typmod slot (format.md): a decimal's `u16 precision ‖ u16 scale` (`0` =
-/// unconstrained), a text's `u32 varchar_max_len` (`0` = unbounded), a timestamp's or interval's
-/// temporal slot ([`push_temporal_typmod`]); nothing for any other scalar.
-fn push_scalar_typmod(out: &mut Vec<u8>, s: ScalarType, tm: TypmodParts) {
-    let (dec, vlen, temporal) = tm;
-    if s.is_decimal() {
-        let (p, sc) = dec.map_or((0u16, 0i16), |t| (t.precision, t.scale));
-        out.extend_from_slice(&p.to_be_bytes());
-        out.extend_from_slice(&sc.to_be_bytes());
-    }
-    if s.is_text_like() {
-        out.extend_from_slice(&vlen.unwrap_or(0).to_be_bytes());
-    }
-    push_temporal_typmod(out, s, temporal);
-}
-
-/// Read the typmod slot [`push_scalar_typmod`] writes for `s` (an out-of-range typmod is `XX001`).
-fn read_scalar_typmod(buf: &[u8], pos: &mut usize, s: ScalarType) -> Result<TypmodParts> {
-    let dec = if s.is_decimal() {
-        read_decimal_typmod(buf, pos)?
-    } else {
-        None
-    };
-    let vlen = if s.is_text_like() {
-        let n = read_u32(buf, pos)?;
-        (n != 0).then_some(n)
-    } else {
-        None
-    };
-    let temporal = read_temporal_typmod(buf, pos, s)?;
-    Ok((dec, vlen, temporal))
-}
-
-/// Append an array's **element type descriptor** (spec/design/array.md §3): the element's type
-/// code, then a composite's or enum's name, or (v59) a scalar element's typmod slot — the element
-/// typmod `tm` (array.md §13). A nested array element is rejected (multidimensionality is a value
-/// property, not array-of-array — §2).
-fn push_array_element_type(out: &mut Vec<u8>, elem: &Type, tm: TypmodParts) {
+/// Append an array's **element type reference** (spec/design/array.md §3, format.md *Type
+/// reference*): a composite's (14) or enum's (21) name, else the element's scalar reference (26)
+/// with its typmod — `tm` for a preloaded element (array.md §13), a host element's own (its
+/// reference's). A nested array element is rejected (multidimensionality is a value property, not
+/// array-of-array — §2).
+fn push_array_element_type(out: &mut Vec<u8>, w: DirWriter<'_>, elem: &Type, tm: TypmodParts) {
     match elem {
-        Type::Scalar(s) => {
-            out.push(type_code_for_scalar(*s));
-            push_scalar_typmod(out, *s, tm);
-        }
-        Type::Composite(r) => {
-            out.push(14);
-            let tn = r.name.as_bytes();
-            out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
-            out.extend_from_slice(tn);
-        }
+        Type::Scalar(_) | Type::Host(_) => w.type_ref(out, elem, tm),
+        Type::Composite(r) => push_named_type(out, 14, &r.name),
         // An enum element (v57): type code 21 + the enum type's name (enum.md §4).
-        Type::Enum(r) => {
-            out.push(21);
-            let tn = r.name.as_bytes();
-            out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
-            out.extend_from_slice(tn);
-        }
+        Type::Enum(r) => push_named_type(out, 21, &r.name),
         Type::Array(_) => {
             unreachable!("nested array element (array-of-array) is not a jed type — §2")
         }
@@ -734,172 +667,7 @@ fn push_array_element_type(out: &mut Vec<u8>, elem: &Type, tm: TypmodParts) {
             unreachable!("array-of-range is not storable yet (range columns land in R2)")
         }
         Type::Record(_) => unreachable!("an anonymous record is never stored (composite.md §1)"),
-        // A host-type element (v67): type code 25 + the type's descriptor (host-types.md §8).
-        Type::Host(h) => push_host_type(out, h),
     }
-}
-
-/// Append `code 25 ‖ u16 name_len ‖ name ‖ u16 component_len ‖ component_id ‖ u32 version ‖ u8 class
-/// ‖ u8 n (bytes only) ‖ u8 flags` — a host type's persisted identity and layout (host-types.md §8).
-pub(crate) fn push_host_type(out: &mut Vec<u8>, h: &crate::host_type::HostTypeRef) {
-    // A preloaded type (uuid) persists as its own stable type code alone (host-types.md §2.2).
-    if let Some(s) = preloaded_scalar(h) {
-        out.push(type_code_for_scalar(s));
-        return;
-    }
-    out.push(crate::host_type::TYPE_CODE_HOST);
-    push_host_descriptor(out, &h.name, &h.component_id, h.version, h.layout, h.typmod);
-}
-
-/// The family scalar a preloaded host type persists as (its stable type code — host-types.md §2.2),
-/// or `None` for a host-registered type (code 25 and its descriptor).
-fn preloaded_scalar(h: &crate::host_type::HostTypeRef) -> Option<ScalarType> {
-    h.entry
-        .as_ref()
-        .filter(|e| e.preloaded())
-        .and_then(|e| scalar_for_type_code(e.type_code))
-}
-
-/// The descriptor after a host type's code 25 (format v68): the identity, then `u8 class ‖ u8 n
-/// (class bytes only) ‖ u8 flags` (bits 0–4 the kind, format v69; bit 5 a typmod, format v70; bit 6
-/// the own-GiST flag) ‖ `i32 typmod` (bit 5 only, big-endian).
-fn push_host_descriptor(
-    out: &mut Vec<u8>,
-    name: &str,
-    component_id: &str,
-    version: u32,
-    layout: crate::host_type::HostLayout,
-    typmod: Option<i32>,
-) {
-    push_string(out, name);
-    push_string(out, component_id);
-    out.extend_from_slice(&version.to_be_bytes());
-    out.push(layout.code);
-    if let Some(n) = layout.bytes_width() {
-        out.push(n as u8);
-    }
-    let mut flags = layout.kind;
-    if layout.gist {
-        flags |= crate::host_type::HOST_FLAG_GIST;
-    }
-    match typmod {
-        None => out.push(flags),
-        Some(tm) => {
-            out.push(flags | crate::host_type::HOST_FLAG_TYPMOD);
-            out.extend_from_slice(&tm.to_be_bytes());
-        }
-    }
-}
-
-/// Read a host type's descriptor (after its code 25) and the typmod of its use; a malformed name, an
-/// empty component, a class a host may not claim, a `bytes` width of 0, a flags bit other than 0–6,
-/// bit 6 on an integer class, a kind (bits 0–4) other than class, custom key or not comparable — the
-/// latter two on class `varbytes` only — or a negative typmod (host-types.md §8) is `XX001`.
-fn read_host_descriptor(
-    buf: &[u8],
-    pos: &mut usize,
-) -> Result<(crate::host_type::HostIdent, Option<i32>)> {
-    let name = read_string(buf, pos)?;
-    let component_id = read_string(buf, pos)?;
-    let version = read_u32(buf, pos)?;
-    let code = read_u8(buf, pos)?;
-    let class = crate::layout::host_class_of_code(code);
-    let mut width = 0u8;
-    if class == Some(crate::layout_gen::LayoutClass::Bytes) {
-        width = read_u8(buf, pos)?;
-    }
-    let flags = read_u8(buf, pos)?;
-    let mut typmod = None;
-    if flags & crate::host_type::HOST_FLAG_TYPMOD != 0 {
-        let tm = read_u32(buf, pos)? as i32;
-        if tm < 0 {
-            return Err(corrupt("invalid host type descriptor"));
-        }
-        typmod = Some(tm);
-    }
-    let layout = crate::host_type::HostLayout {
-        code,
-        width,
-        gist: flags & crate::host_type::HOST_FLAG_GIST != 0,
-        kind: flags & crate::host_type::HOST_KIND_MASK,
-    };
-    let kind_ok = match layout.kind {
-        crate::host_type::HOST_KIND_CLASS => true,
-        crate::host_type::HOST_KIND_CUSTOM_KEY | crate::host_type::HOST_KIND_NOT_COMPARABLE => {
-            class == Some(crate::layout_gen::LayoutClass::Varbytes)
-        }
-        _ => false,
-    };
-    if !crate::host_type::is_host_type_name(&name)
-        || crate::host_type::builtin_type_name(&name)
-        || component_id.is_empty()
-        || class.is_none()
-        || (class == Some(crate::layout_gen::LayoutClass::Bytes) && width == 0)
-        || flags
-            & !(crate::host_type::HOST_FLAG_GIST
-                | crate::host_type::HOST_FLAG_TYPMOD
-                | crate::host_type::HOST_KIND_MASK)
-            != 0
-        || (layout.gist && (layout.is_int() || class == Some(crate::layout_gen::LayoutClass::Bool)))
-        || !kind_ok
-    {
-        return Err(corrupt("invalid host type descriptor"));
-    }
-    Ok((
-        crate::host_type::HostIdent {
-            name,
-            component_id,
-            version,
-            layout,
-        },
-        typmod,
-    ))
-}
-
-/// Read a host type's descriptor as an unbound catalog type; the loader binds it to the environment
-/// (host-types.md §9).
-fn read_host_type(buf: &[u8], pos: &mut usize) -> Result<Type> {
-    let (id, typmod) = read_host_descriptor(buf, pos)?;
-    Ok(Type::Host(crate::host_type::HostTypeRef {
-        name: id.name,
-        component_id: id.component_id,
-        version: id.version,
-        layout: id.layout,
-        typmod,
-        entry: None,
-    }))
-}
-
-/// Write one host-function dependency type: a scalar's type code, or code 25 and the host type's
-/// descriptor (v67).
-fn push_sig_type(out: &mut Vec<u8>, t: &crate::host_type::SigType) {
-    match t {
-        crate::host_type::SigType::Scalar(s) => out.push(type_code_for_scalar(*s)),
-        crate::host_type::SigType::Host(h) => {
-            out.push(crate::host_type::TYPE_CODE_HOST);
-            push_host_descriptor(out, &h.name, &h.component_id, h.version, h.layout, None);
-        }
-    }
-}
-
-/// The bytes [`push_sig_type`] writes — the dependency sort's tie-break key.
-pub(crate) fn sig_type_bytes(t: &crate::host_type::SigType) -> Vec<u8> {
-    let mut out = Vec::new();
-    push_sig_type(&mut out, t);
-    out
-}
-
-/// Read [`push_sig_type`]'s bytes.
-fn read_sig_type(buf: &[u8], pos: &mut usize, what: &str) -> Result<crate::host_type::SigType> {
-    let tc = read_u8(buf, pos)?;
-    if tc == crate::host_type::TYPE_CODE_HOST {
-        return Ok(crate::host_type::SigType::Host(std::sync::Arc::new(
-            read_host_descriptor(buf, pos)?.0,
-        )));
-    }
-    scalar_for_type_code(tc)
-        .map(crate::host_type::SigType::Scalar)
-        .ok_or_else(|| corrupt(&format!("invalid host-dep {what} type code")))
 }
 
 /// Append `code ‖ u16 name_len ‖ name` — a by-name type reference (composite 14, enum 21, domain 22).
@@ -909,12 +677,13 @@ fn push_named_type(out: &mut Vec<u8>, code: u8, name: &str) {
     out.extend_from_slice(name.as_bytes());
 }
 
-/// Decode an array element descriptor that may name a **domain** (code 22, v58 — domain.md §7):
+/// Decode an array element reference that may name a **domain** (code 22, v58 — domain.md §7):
 /// `Ok((placeholder, Some(name), none))` for a domain element, whose erased type (and typmod) the
 /// loader fills in.
 fn read_array_element_decl(
     buf: &[u8],
     pos: &mut usize,
+    ld: &mut TypeDirLoad,
 ) -> Result<(Type, Option<String>, TypmodParts)> {
     if buf.get(*pos) == Some(&22) {
         *pos += 1;
@@ -925,84 +694,53 @@ fn read_array_element_decl(
             (None, None, None),
         ));
     }
-    let (elem, tm) = read_array_element_type(buf, pos)?;
+    let (elem, tm) = read_array_element_type(buf, pos, ld)?;
     Ok((elem, None, tm))
 }
 
-/// Decode an array's element type descriptor and its (v59) element typmod (inverse of
+/// Decode an array's element type reference and its element typmod (inverse of
 /// [`push_array_element_type`]).
-fn read_array_element_type(buf: &[u8], pos: &mut usize) -> Result<(Type, TypmodParts)> {
-    let code = read_u8(buf, pos)?;
-    if code == 14 {
-        let name = read_string(buf, pos)?;
-        Ok((
-            Type::Composite(crate::types::CompositeRef { name }),
+fn read_array_element_type(
+    buf: &[u8],
+    pos: &mut usize,
+    ld: &mut TypeDirLoad,
+) -> Result<(Type, TypmodParts)> {
+    match read_u8(buf, pos)? {
+        14 => Ok((
+            Type::Composite(crate::types::CompositeRef {
+                name: read_string(buf, pos)?,
+            }),
             (None, None, None),
-        ))
-    } else if code == 21 {
-        let name = read_string(buf, pos)?;
-        Ok((
-            Type::Enum(crate::types::EnumRef { name }),
+        )),
+        21 => Ok((
+            Type::Enum(crate::types::EnumRef {
+                name: read_string(buf, pos)?,
+            }),
             (None, None, None),
-        ))
-    } else if code == crate::host_type::TYPE_CODE_HOST {
-        Ok((read_host_type(buf, pos)?, (None, None, None)))
-    } else {
-        let s = scalar_for_type_code(code).ok_or_else(|| corrupt("invalid array element code"))?;
-        let tm = read_scalar_typmod(buf, pos, s)?;
-        Ok((Type::of_scalar(s), tm))
+        )),
+        TYPE_REF_SCALAR => ld.read_type(buf, pos),
+        _ => Err(corrupt("invalid array element type reference")),
     }
 }
 
-/// Append a range column's **element type descriptor** (spec/design/ranges.md §3): a single `u8`
-/// scalar type code. A range element is always one of the six scalar subtypes (`i32`/`i64`/
-/// `decimal`/`timestamp`/`timestamptz`/`date`) — never composite, array, or nested range — and
-/// `numrange`'s element is the *unconstrained* `decimal`, so no typmod is stored (the type name
-/// fully determines the element). The element descriptor is self-describing: it identifies which of
+/// Append a range's **element type reference** (spec/design/ranges.md §3): the scalar reference of
+/// one of the six range subtypes (`i32`/`i64`/`decimal`/`timestamp`/`timestamptz`/`date`), with no
+/// typmod — `numrange`'s element is the *unconstrained* `decimal`. The reference identifies which of
 /// the six ranges the column is.
-fn push_range_element_type(out: &mut Vec<u8>, elem: &Type) {
+fn push_range_element_type(out: &mut Vec<u8>, w: DirWriter<'_>, elem: &Type) {
     match elem {
-        Type::Scalar(s) => out.push(type_code_for_scalar(*s)),
+        Type::Scalar(_) => w.type_ref(out, elem, (None, None, None)),
         _ => unreachable!("a range element is always a scalar subtype (ranges.md §2)"),
     }
 }
 
-/// Decode a range column's element type descriptor (inverse of [`push_range_element_type`]): one
-/// scalar code, validated to be one of the six range element subtypes (else `XX001`).
-fn read_range_element_type(buf: &[u8], pos: &mut usize) -> Result<Type> {
-    let code = read_u8(buf, pos)?;
-    let s = scalar_for_type_code(code).ok_or_else(|| corrupt("invalid range element code"))?;
-    if crate::range::range_for_element(s).is_none() {
-        return Err(corrupt("type code is not a valid range element subtype"));
+/// Decode a range's element type reference (inverse of [`push_range_element_type`]): one of the
+/// six range subtypes with no typmod (else `XX001`).
+fn read_range_element_type(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Result<Type> {
+    if read_u8(buf, pos)? != TYPE_REF_SCALAR {
+        return Err(corrupt("invalid range element type reference"));
     }
-    Ok(Type::Scalar(s))
-}
-
-/// Inverse of `type_code_for_scalar`; None for an unknown code.
-fn scalar_for_type_code(code: u8) -> Option<ScalarType> {
-    match code {
-        1 => Some(ScalarType::Int16),
-        2 => Some(ScalarType::Int32),
-        3 => Some(ScalarType::Int64),
-        4 => Some(ScalarType::Text),
-        5 => Some(ScalarType::Bool),
-        6 => Some(ScalarType::Decimal),
-        7 => Some(ScalarType::Bytea),
-        8 => Some(ScalarType::Uuid),
-        9 => Some(ScalarType::Timestamp),
-        10 => Some(ScalarType::Timestamptz),
-        11 => Some(ScalarType::Interval),
-        12 => Some(ScalarType::Float64),
-        13 => Some(ScalarType::Float32),
-        16 => Some(ScalarType::Date),
-        18 => Some(ScalarType::Json),
-        19 => Some(ScalarType::Jsonb),
-        // `jsonpath`: code 20 (an element, field or domain base type only; 7j item 2).
-        20 => Some(ScalarType::JsonPath),
-        23 => Some(ScalarType::Bpchar),
-        24 => Some(ScalarType::Time),
-        _ => None,
-    }
+    ld.read_range_element(buf, pos)
 }
 
 const CRC32_IEEE_POLYNOMIAL: u32 = 0xEDB8_8320;
@@ -3876,6 +3614,43 @@ impl Engine {
         // row count come from its state entry.
         let tree_cat = load_catalog_tree(&paging, cat_page, &remap)?;
         let payload: &[u8] = &tree_cat.payload;
+        // The type directory (group 10) is resolved against the registry first: it sorts last, but
+        // every table definition, composite type and domain references it (format.md *Load*).
+        // Those entries are decoded before any is built, so the availability their references
+        // decide (a typmod, a class rule's class) is final when the first table takes its column
+        // types.
+        let mut ld = TypeDirLoad::load(&tree_cat.directory, &env.functions().hosts)?;
+        let mut predecoded: Vec<Option<Predecoded>> = Vec::with_capacity(tree_cat.items);
+        let mut start = 0usize;
+        for i in 0..tree_cat.items {
+            let mut p = start;
+            start = tree_cat.ends[i];
+            let obj = match payload.get(p) {
+                Some(0) => {
+                    p += 1;
+                    Predecoded::Table(decode_table_entry(payload, &mut p, &mut ld)?)
+                }
+                Some(1) => {
+                    p += 1;
+                    Predecoded::Composite(decode_composite_type_entry(payload, &mut p, &mut ld)?)
+                }
+                Some(7) => {
+                    p += 1;
+                    Predecoded::Domain(decode_domain_entry(payload, &mut p, &mut ld)?)
+                }
+                _ => {
+                    predecoded.push(None);
+                    continue;
+                }
+            };
+            if p != start {
+                return Err(corrupt(
+                    "a catalog entry's body is not the length its fields give",
+                ));
+            }
+            predecoded.push(Some(obj));
+        }
+        ld.finish()?;
         let mut pos = 0usize;
         for i in 0..tree_cat.items {
             if i > 0 && pos != tree_cat.ends[i - 1] {
@@ -3890,8 +3665,11 @@ impl Engine {
             if kind == 7 {
                 // A domain entry (v58): collected, then erased together once every domain is read
                 // (they lead the stream after the enums, before any type or table names one).
-                let mut d = decode_domain_entry(payload, &mut pos)?;
-                env.functions().hosts.bind_data_type(&mut d.ty);
+                let Some(Predecoded::Domain(mut d)) = predecoded[i].take() else {
+                    unreachable!("a domain entry is predecoded");
+                };
+                pos = tree_cat.ends[i];
+                ld.bind_data_type(&mut d.ty);
                 pending_domains.push(d);
                 continue;
             }
@@ -3906,9 +3684,12 @@ impl Engine {
                 continue;
             }
             if kind == 1 {
-                let mut ct = decode_composite_type_entry(payload, &mut pos)?;
+                let Some(Predecoded::Composite(mut ct)) = predecoded[i].take() else {
+                    unreachable!("a composite-type entry is predecoded");
+                };
+                pos = tree_cat.ends[i];
                 for f in &mut ct.fields {
-                    env.functions().hosts.bind_data_type(&mut f.ty);
+                    ld.bind_data_type(&mut f.ty);
                 }
                 if snap.domain(&ct.name).is_some() {
                     return Err(corrupt(&format!(
@@ -3957,9 +3738,12 @@ impl Engine {
             if kind != 0 {
                 return Err(corrupt("unknown catalog entry kind"));
             }
-            let mut table = decode_table_entry(payload, &mut pos)?;
+            let Some(Predecoded::Table(mut table)) = predecoded[i].take() else {
+                unreachable!("a table entry is predecoded");
+            };
+            pos = tree_cat.ends[i];
             for c in &mut table.columns {
-                env.functions().hosts.bind_data_type(&mut c.ty);
+                ld.bind_data_type(&mut c.ty);
                 if let (Type::Host(h), Some(d)) = (&c.ty, &mut c.default)
                     && let Some(e) = &h.entry
                 {
@@ -5938,26 +5722,32 @@ fn check_table_row_count(root_data_page: u32, row_count: i64) -> Result<()> {
     Ok(())
 }
 
-/// One table's definition: its name (`u16` length, then the bytes), then the body of its table
-/// definition entry (format.md *Table definition entry*), whose key carries the name. The table's
-/// roots and row count are not here: they are its table state entry's
-/// (`catalog_tree::cat_state_body`).
-/// The scalar a column of type `ty` persists as under the scalar column entry: a scalar's own, or a
-/// preloaded host type's family scalar (host-types.md §2.2).
+/// The built-in scalar of a column of type `ty` whose values take a built-in scalar's codec: a
+/// scalar's own, or a preloaded host type's family scalar (host-types.md §2.2); `None` for a
+/// host-registered type or a placeholder, whose values take its class's codec.
 fn stored_scalar(ty: &Type) -> Option<ScalarType> {
     match ty {
         Type::Scalar(s) => Some(*s),
-        Type::Host(h) => preloaded_scalar(h),
+        Type::Host(h) => h
+            .entry
+            .as_ref()
+            .filter(|e| e.preloaded())
+            .and_then(|e| e.family_scalar()),
         _ => None,
     }
 }
 
-/// Append a scalar column's entry after its name: the stable type code, flags, typmod, default and
-/// collation (format.md). A column of a preloaded host type (uuid) takes this path with its family
-/// scalar — its stable type code, no code-25 descriptor (host-types.md §2.2).
-fn push_scalar_column(out: &mut Vec<u8>, col: &Column) {
-    let s = &stored_scalar(&col.ty).expect("a scalar or preloaded column type");
-    out.push(type_code_for_scalar(*s));
+/// Append a scalar column's entry after its name (format.md *Table definition entry*, v74): code
+/// 26, the flags, the rest of its type reference (`u16` directory index ‖ `i32` typmod, *Type
+/// reference*), then the default and collation — for a preloaded and a host type alike.
+fn push_scalar_column(out: &mut Vec<u8>, w: DirWriter<'_>, col: &Column) {
+    let mut type_ref = Vec::with_capacity(7);
+    w.type_ref(
+        &mut type_ref,
+        &col.ty,
+        (col.decimal, col.varchar_len, col.temporal),
+    );
+    out.push(type_ref[0]);
     let mut flags = 0u8;
     if col.not_null {
         flags |= 0b10;
@@ -5992,32 +5782,18 @@ fn push_scalar_column(out: &mut Vec<u8>, col: &Column) {
         }
     }
     out.push(flags);
-    // A decimal column appends its typmod (precision, scale) — only for type_code 6,
-    // so non-decimal entries are byte-unchanged. `precision 0` = unconstrained.
-    if s.is_decimal() {
-        let (precision, scale) = match col.decimal {
-            Some(t) => (t.precision, t.scale),
-            None => (0u16, 0i16),
-        };
-        out.extend_from_slice(&precision.to_be_bytes());
-        out.extend_from_slice(&scale.to_be_bytes());
-    }
-    // A text column appends its `varchar(n)` max length — only for type_code 4 (v22).
-    // `0` = unbounded, so a plain `text` column carries `0`. spec/design/types.md §15.
-    if s.is_text_like() {
-        out.extend_from_slice(&col.varchar_len.unwrap_or(0).to_be_bytes());
-    }
-    // A timestamp / timestamptz / interval column appends its precision / qualifier
-    // typmod (v43, spec/design/timestamp.md §8, interval.md §6.1).
-    push_temporal_typmod(out, *s, col.temporal);
-    // A column with a constant DEFAULT (flags bit2) appends its pre-evaluated default
-    // value via the value codec rows use — AFTER the typmod, presence-gated. A
-    // `DEFAULT NULL` is one 0x01. An EXPRESSION default (flags bit3, v8) instead
-    // appends its expr-text (u16 length + UTF-8) there — bit2/bit3 are exclusive.
+    out.extend_from_slice(&type_ref[1..]);
+    // A column with a constant DEFAULT (flags bit2) appends its pre-evaluated default value via the
+    // value codec rows use — AFTER the type reference, presence-gated. A `DEFAULT NULL` is one 0x01.
+    // An EXPRESSION default (flags bit3, v8) instead appends its expr-text (u16 length + UTF-8)
+    // there — bit2/bit3 are exclusive.
     if let Some(d) = &col.default {
-        // A column DEFAULT is always a scalar value (composite columns carry no
-        // default this slice — composite.md §12), so encode the scalar body directly.
-        out.extend_from_slice(&encode_scalar(*s, d));
+        match (stored_scalar(&col.ty), &col.ty) {
+            (Some(s), _) => out.extend_from_slice(&encode_scalar(s, d)),
+            // A host column's default is in its use's class codec (host-types.md §8).
+            (None, Type::Host(h)) => out.extend_from_slice(&encode_host_default(h.layout, d)),
+            _ => unreachable!("a scalar column of no scalar or host type"),
+        }
     } else if let Some(de) = col.default_expr.as_ref().or(col.generated.as_ref()) {
         let et = de.expr_text.as_bytes();
         out.extend_from_slice(&(et.len() as u16).to_be_bytes());
@@ -6032,7 +5808,12 @@ fn push_scalar_column(out: &mut Vec<u8>, col: &Column) {
     }
 }
 
-fn table_entry_bytes(table: &Table) -> Vec<u8> {
+/// One table's definition: its name (`u16` length, then the bytes), then the body of its table
+/// definition entry (format.md *Table definition entry*), whose key carries the name. The table's
+/// roots and row count are not here: they are its table state entry's
+/// (`catalog_tree::cat_state_body`). `w` writes the type references (a collecting writer gathers the
+/// type directory).
+fn table_entry_bytes(table: &Table, w: DirWriter<'_>) -> Vec<u8> {
     let mut out = Vec::new();
     let name = table.name.as_bytes();
     out.extend_from_slice(&(name.len() as u16).to_be_bytes());
@@ -6049,60 +5830,31 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
             continue;
         }
         match &col.ty {
-            Type::Host(h) if preloaded_scalar(h).is_some() => push_scalar_column(&mut out, col),
-            Type::Composite(_) | Type::Enum(_) | Type::Host(_) => {
-                // A composite column (v9): type_code 14, then flags, then the type name in the
-                // typmod slot (spec/fileformat/format.md). A composite DEFAULT is always an
-                // EXPRESSION default (v44, flags bit3): its expr-text follows the type name. Bit2
-                // (a constant default) is never set. An enum column (v57) is the same with
-                // type_code 21 (spec/design/enum.md §4).
-                // A host-type column (v67) is the same with type_code 25 and the type's
-                // descriptor in the typmod slot (host-types.md §8).
+            Type::Composite(_) | Type::Enum(_) => {
+                // A composite column (v9): type_code 14, then flags, then the type name
+                // (spec/fileformat/format.md). A composite DEFAULT is always an EXPRESSION default
+                // (v44, flags bit3): its expr-text follows the type name. Bit2 (a constant default)
+                // is never set. An enum column (v57) is the same with type_code 21
+                // (spec/design/enum.md §4).
                 let (code, tname) = match &col.ty {
-                    Type::Composite(r) => (14u8, Some(&r.name)),
-                    Type::Enum(r) => (21u8, Some(&r.name)),
-                    Type::Host(_) => (crate::host_type::TYPE_CODE_HOST, None),
+                    Type::Composite(r) => (14u8, &r.name),
+                    Type::Enum(r) => (21u8, &r.name),
                     _ => unreachable!(),
                 };
                 out.push(code);
                 let mut flags = if col.not_null { 0b10u8 } else { 0 };
-                // bit2 has_default (v68): a host column's constant default (host-types.md §8).
-                if col.default.is_some() {
-                    flags |= 0b100;
-                }
                 if col.default_expr.is_some() {
                     flags |= 0b1000;
                 }
                 // bit7 is_generated (v55): the generation expression takes the expr-text slot.
-                // bit0 generated_virtual (v62): a host type may back a virtual column
-                // (host-types.md §4); a composite or enum column is never virtual.
                 if col.generated.is_some() {
                     flags |= 0b1000_1000;
-                    if col.generated_virtual {
-                        flags |= 0b1;
-                    }
                 }
                 out.push(flags);
-                match (tname, &col.ty) {
-                    (Some(tname), _) => {
-                        let tn = tname.as_bytes();
-                        out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
-                        out.extend_from_slice(tn);
-                    }
-                    (None, Type::Host(h)) => push_host_descriptor(
-                        &mut out,
-                        &h.name,
-                        &h.component_id,
-                        h.version,
-                        h.layout,
-                        h.typmod,
-                    ),
-                    _ => unreachable!(),
-                }
-                if let (Some(d), Type::Host(h)) = (&col.default, &col.ty) {
-                    // The class's value codec, as a row stores the value (a NULL is one 0x01).
-                    out.extend_from_slice(&encode_host_default(h.layout, d));
-                } else if let Some(de) = col.default_expr.as_ref().or(col.generated.as_ref()) {
+                let tn = tname.as_bytes();
+                out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
+                out.extend_from_slice(tn);
+                if let Some(de) = col.default_expr.as_ref().or(col.generated.as_ref()) {
                     let et = de.expr_text.as_bytes();
                     out.extend_from_slice(&(et.len() as u16).to_be_bytes());
                     out.extend_from_slice(et);
@@ -6130,6 +5882,7 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
                 out.push(flags);
                 push_array_element_type(
                     &mut out,
+                    w,
                     elem,
                     (col.decimal, col.varchar_len, col.temporal),
                 );
@@ -6155,13 +5908,14 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
                     }
                 }
                 out.push(flags);
-                push_range_element_type(&mut out, elem);
+                push_range_element_type(&mut out, w, elem);
                 push_generated_text(&mut out, col);
             }
             Type::Record(_) => {
                 unreachable!("an anonymous record is never stored (composite.md §1)")
             }
-            Type::Scalar(_) => push_scalar_column(&mut out, col),
+            // A scalar column (v74): a preloaded or a host type, its type reference code 26.
+            Type::Scalar(_) | Type::Host(_) => push_scalar_column(&mut out, w, col),
         }
     }
     // The primary key (v5): count, then the member column ordinals in KEY order
@@ -6187,7 +5941,7 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
             out.push(0);
         } else {
             out.push(1);
-            push_host_deps(&mut out, &check.host_deps);
+            push_host_deps(&mut out, w, &check.host_deps);
         }
     }
     // Secondary indexes (v5): count, then per index the name, key-column ordinals
@@ -6237,7 +5991,7 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
         // when bit2 is set. Already sorted by (name, arg-type codes) at CREATE INDEX (a stable order,
         // CLAUDE.md §8).
         if !idx.host_deps.is_empty() {
-            push_host_deps(&mut out, &idx.host_deps);
+            push_host_deps(&mut out, w, &idx.host_deps);
         }
         if !idx.timezone_deps.is_empty() {
             out.push(u8::from(idx.timezone_deps.dynamic));
@@ -8279,12 +8033,12 @@ pub(crate) fn decode_leaf_node(
     Ok(Node::leaf_loaded_packed(packed, page))
 }
 
-/// Serialize a composite-type catalog entry's BODY (after its `entry_kind = 1` byte): name,
-/// field count, then per field — name, type code, [type name when code 14 (nested composite), the
-/// element descriptor when code 15 (array) or 17 (range)], flags (bit0 `not_null`), [decimal
-/// typmod when code 6] (spec/fileformat/format.md
+/// Serialize a composite-type catalog entry's BODY (after its `entry_kind = 1` byte): name, field
+/// count, then per field — name, its type reference (a nested composite's (14) or enum's (21) name,
+/// an array's (15) or range's (17) element reference, a domain's (22) name, a scalar's (26)
+/// directory index and typmod), then flags (bit0 `not_null`) (spec/fileformat/format.md
 /// *Composite-type entry*).
-fn composite_type_entry_bytes(ct: &CompositeType) -> Vec<u8> {
+fn composite_type_entry_bytes(ct: &CompositeType, w: DirWriter<'_>) -> Vec<u8> {
     let mut out = Vec::new();
     let name = ct.name.as_bytes();
     out.extend_from_slice(&(name.len() as u16).to_be_bytes());
@@ -8294,67 +8048,38 @@ fn composite_type_entry_bytes(ct: &CompositeType) -> Vec<u8> {
         let fname = f.name.as_bytes();
         out.extend_from_slice(&(fname.len() as u16).to_be_bytes());
         out.extend_from_slice(fname);
+        let tm = (f.decimal, f.varchar_len, f.temporal);
         if let Some(du) = &f.domain {
             // A domain-typed field (v58): code 22 + name, or an array of a domain (15, 22 + name);
-            // the domain carries the typmod, so none follows the flags.
+            // the domain carries the typmod.
             if du.element {
                 out.push(15);
             }
             push_named_type(&mut out, 22, &du.name);
-            out.push(if f.not_null { 0b1 } else { 0 });
-            continue;
-        }
-        match &f.ty {
-            Type::Composite(r) => {
-                out.push(14);
-                let tn = r.name.as_bytes();
-                out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
-                out.extend_from_slice(tn);
-            }
-            // An enum-typed field (v57): type code 21 + the enum's name, like a nested composite.
-            Type::Enum(r) => {
-                out.push(21);
-                let tn = r.name.as_bytes();
-                out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
-                out.extend_from_slice(tn);
-            }
-            Type::Scalar(s) => out.push(type_code_for_scalar(*s)),
-            // A host-typed field (v67): type code 25 + the type's descriptor (host-types.md §8).
-            Type::Host(h) => push_host_type(&mut out, h),
-            // An array-typed field (spec/design/array.md §12): type_code 15, then the same
-            // inline element-type descriptor an array column uses (§3), placed before the flags
-            // byte — mirroring where a nested-composite field's name sits.
-            Type::Array(elem) => {
-                out.push(15);
-                push_array_element_type(&mut out, elem, (f.decimal, f.varchar_len, f.temporal));
-            }
-            // A range-typed field (v41): type_code 17, then the same one-byte element descriptor
-            // a range column uses (spec/design/ranges.md §3), before the flags byte.
-            Type::Range(elem) => {
-                out.push(17);
-                push_range_element_type(&mut out, elem);
-            }
-            Type::Record(_) => {
-                unreachable!("an anonymous record is never stored (composite.md §1)")
+        } else {
+            match &f.ty {
+                Type::Composite(r) => push_named_type(&mut out, 14, &r.name),
+                // An enum-typed field (v57): type code 21 + the enum's name, like a nested composite.
+                Type::Enum(r) => push_named_type(&mut out, 21, &r.name),
+                Type::Scalar(_) | Type::Host(_) => w.type_ref(&mut out, &f.ty, tm),
+                // An array-typed field (spec/design/array.md §12): code 15, then the same element
+                // reference an array column uses (§3), its element typmod included.
+                Type::Array(elem) => {
+                    out.push(15);
+                    push_array_element_type(&mut out, w, elem, tm);
+                }
+                // A range-typed field (v41): code 17, then the same element reference a range
+                // column uses (spec/design/ranges.md §3).
+                Type::Range(elem) => {
+                    out.push(17);
+                    push_range_element_type(&mut out, w, elem);
+                }
+                Type::Record(_) => {
+                    unreachable!("an anonymous record is never stored (composite.md §1)")
+                }
             }
         }
         out.push(if f.not_null { 0b1 } else { 0 });
-        if let Type::Scalar(s) = &f.ty {
-            if s.is_decimal() {
-                let (p, sc) = match f.decimal {
-                    Some(t) => (t.precision, t.scale),
-                    None => (0u16, 0i16),
-                };
-                out.extend_from_slice(&p.to_be_bytes());
-                out.extend_from_slice(&sc.to_be_bytes());
-            }
-            // A text field appends its `varchar(n)` max length (v22); `0` = unbounded — §15.
-            if s.is_text_like() {
-                out.extend_from_slice(&f.varchar_len.unwrap_or(0).to_be_bytes());
-            }
-            // A timestamp / timestamptz / interval field appends its typmod (v43).
-            push_temporal_typmod(&mut out, *s, f.temporal);
-        }
     }
     out
 }
@@ -8362,7 +8087,11 @@ fn composite_type_entry_bytes(ct: &CompositeType) -> Vec<u8> {
 /// Decode a composite-type catalog entry's body (inverse of `composite_type_entry_bytes`); the
 /// caller has already consumed the `entry_kind` byte. Nested composite fields hold the referenced
 /// type's NAME (resolved/validated after the whole catalog is read — the two-pass load).
-fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeType> {
+fn decode_composite_type_entry(
+    buf: &[u8],
+    pos: &mut usize,
+    ld: &mut TypeDirLoad,
+) -> Result<CompositeType> {
     let name = read_string(buf, pos)?;
     let field_count = read_u16(buf, pos)? as usize;
     // CREATE TYPE requires a field. A zero-field body is zero bytes, so an array of them would decode
@@ -8375,77 +8104,56 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
         let fname = read_string(buf, pos)?;
         let tc = read_u8(buf, pos)?;
         let mut domain: Option<crate::catalog::DomainUse> = None;
-        // An array field's element typmod (v59) rides its element descriptor.
-        let mut elem_tm: TypmodParts = (None, None, None);
-        let (ty, mut decimal) = if tc == 22 {
+        let mut tm: TypmodParts = (None, None, None);
+        let ty = if tc == 22 {
             // A domain-typed field (v58): the loader fills in the erased type (domain.md §7).
             domain = Some(crate::catalog::DomainUse {
                 name: read_string(buf, pos)?,
                 element: false,
             });
-            (Type::Scalar(ScalarType::Int32), None)
+            Type::Scalar(ScalarType::Int32)
         } else if tc == 15 && buf.get(*pos) == Some(&22) {
-            let (_, name, _) = read_array_element_decl(buf, pos)?;
+            let (_, name, _) = read_array_element_decl(buf, pos, ld)?;
             domain = Some(crate::catalog::DomainUse {
                 name: name.expect("a code-22 element names a domain"),
                 element: true,
             });
-            (Type::Scalar(ScalarType::Int32), None)
+            Type::Scalar(ScalarType::Int32)
         } else if tc == 14 {
-            let tn = read_string(buf, pos)?;
-            (
-                Type::Composite(crate::types::CompositeRef { name: tn }),
-                None,
-            )
+            Type::Composite(crate::types::CompositeRef {
+                name: read_string(buf, pos)?,
+            })
         } else if tc == 21 {
-            let tn = read_string(buf, pos)?;
-            (Type::Enum(crate::types::EnumRef { name: tn }), None)
-        } else if tc == crate::host_type::TYPE_CODE_HOST {
-            (read_host_type(buf, pos)?, None)
+            Type::Enum(crate::types::EnumRef {
+                name: read_string(buf, pos)?,
+            })
         } else if tc == 15 {
-            // An array-typed field (spec/design/array.md §12): the element-type descriptor, then
-            // (below) the flags byte — the inverse of the `Type::Array` arm above.
-            let (elem, tm) = read_array_element_type(buf, pos)?;
-            elem_tm = tm;
-            (Type::Array(Box::new(elem)), None)
+            // An array-typed field (spec/design/array.md §12): the element reference and its typmod.
+            let (elem, etm) = read_array_element_type(buf, pos, ld)?;
+            tm = etm;
+            Type::Array(Box::new(elem))
         } else if tc == 17 {
-            // A range-typed field (v41): the one-byte range element descriptor — the inverse of
-            // the `Type::Range` arm above.
-            let elem = read_range_element_type(buf, pos)?;
-            (Type::Range(Box::new(elem)), None)
+            // A range-typed field (v41): the range element reference.
+            Type::Range(Box::new(read_range_element_type(buf, pos, ld)?))
+        } else if tc == TYPE_REF_SCALAR {
+            let (ty, stm) = ld.read_type(buf, pos)?;
+            tm = stm;
+            ty
         } else {
-            let s = scalar_for_type_code(tc).ok_or_else(|| corrupt("unknown field type code"))?;
-            (Type::of_scalar(s), None)
+            return Err(corrupt("unknown field type code"));
         };
         let flags = read_u8(buf, pos)?;
         if flags & !0b1 != 0 {
             return Err(corrupt("reserved composite field flag set"));
         }
-        let not_null = flags & 0b1 != 0;
-        let mut varchar_len: Option<u32> = None;
-        let mut temporal: Option<TemporalTypmod> = None;
-        if let (Type::Scalar(s), None) = (&ty, &domain) {
-            if s.is_decimal() {
-                decimal = read_decimal_typmod(buf, pos)?;
-            }
-            // A text field carries its `varchar(n)` max length (v22); `0` = unbounded — §15.
-            if s.is_text_like() {
-                let n = read_u32(buf, pos)?;
-                varchar_len = if n == 0 { None } else { Some(n) };
-            }
-            // A timestamp / timestamptz / interval field carries its typmod (v43).
-            temporal = read_temporal_typmod(buf, pos, *s)?;
-        }
-        if ty.is_array() {
-            (decimal, varchar_len, temporal) = elem_tm;
-        }
+        let (decimal, varchar_len, temporal) = tm;
         fields.push(CompositeField {
             name: fname,
             ty,
             decimal,
             varchar_len,
             temporal,
-            not_null,
+            not_null: flags & 0b1 != 0,
             domain,
         });
     }
@@ -9189,7 +8897,7 @@ fn decode_domain_column(buf: &[u8], pos: &mut usize, cname: String) -> Result<Co
 
 /// A domain entry's body (format.md *Domain entry*, v58): the base type descriptor, the flags, the
 /// NOT NULL name, default text and collation as flagged, then the checks in name order.
-pub(crate) fn domain_entry_body(d: &crate::catalog::DomainType) -> Vec<u8> {
+pub(crate) fn domain_entry_body(d: &crate::catalog::DomainType, w: DirWriter<'_>) -> Vec<u8> {
     let mut out = Vec::new();
     let put_str = |out: &mut Vec<u8>, s: &str| {
         out.extend_from_slice(&(s.len() as u16).to_be_bytes());
@@ -9202,31 +8910,18 @@ pub(crate) fn domain_entry_body(d: &crate::catalog::DomainType) -> Vec<u8> {
         }
         Some(u) => push_named_type(&mut out, 22, &u.name),
         None => match &d.ty {
-            Type::Scalar(s) => {
-                out.push(type_code_for_scalar(*s));
-                if s.is_decimal() {
-                    let (p, sc) = match d.decimal {
-                        Some(t) => (t.precision, t.scale),
-                        None => (0u16, 0i16),
-                    };
-                    out.extend_from_slice(&p.to_be_bytes());
-                    out.extend_from_slice(&sc.to_be_bytes());
-                }
-                if s.is_text_like() {
-                    out.extend_from_slice(&d.varchar_len.unwrap_or(0).to_be_bytes());
-                }
-                push_temporal_typmod(&mut out, *s, d.temporal);
+            Type::Scalar(_) | Type::Host(_) => {
+                w.type_ref(&mut out, &d.ty, (d.decimal, d.varchar_len, d.temporal))
             }
             Type::Composite(r) => push_named_type(&mut out, 14, &r.name),
             Type::Enum(r) => push_named_type(&mut out, 21, &r.name),
-            Type::Host(h) => push_host_type(&mut out, h),
             Type::Array(elem) => {
                 out.push(15);
-                push_array_element_type(&mut out, elem, (d.decimal, d.varchar_len, d.temporal));
+                push_array_element_type(&mut out, w, elem, (d.decimal, d.varchar_len, d.temporal));
             }
             Type::Range(elem) => {
                 out.push(17);
-                push_range_element_type(&mut out, elem);
+                push_range_element_type(&mut out, w, elem);
             }
             Type::Record(_) => unreachable!("a domain is never over an anonymous record"),
         },
@@ -9262,7 +8957,11 @@ pub(crate) fn domain_entry_body(d: &crate::catalog::DomainType) -> Vec<u8> {
 
 /// Decode a domain entry (the loader's kind-7 stream entry: the name, then the body). The erased
 /// base of a domain over a domain is a placeholder until [`resolve_loaded_domains`] fills it in.
-fn decode_domain_entry(buf: &[u8], pos: &mut usize) -> Result<crate::catalog::DomainType> {
+fn decode_domain_entry(
+    buf: &[u8],
+    pos: &mut usize,
+    ld: &mut TypeDirLoad,
+) -> Result<crate::catalog::DomainType> {
     let name = read_string(buf, pos)?;
     let code = read_u8(buf, pos)?;
     let mut base_domain = None;
@@ -9283,8 +8982,7 @@ fn decode_domain_entry(buf: &[u8], pos: &mut usize) -> Result<crate::catalog::Do
         21 => Type::Enum(crate::types::EnumRef {
             name: read_string(buf, pos)?,
         }),
-        crate::host_type::TYPE_CODE_HOST => read_host_type(buf, pos)?,
-        15 => match read_array_element_decl(buf, pos)? {
+        15 => match read_array_element_decl(buf, pos, ld)? {
             (_, Some(n), _) => {
                 base_domain = Some(crate::catalog::DomainUse {
                     name: n,
@@ -9297,20 +8995,13 @@ fn decode_domain_entry(buf: &[u8], pos: &mut usize) -> Result<crate::catalog::Do
                 Type::Array(Box::new(elem))
             }
         },
-        17 => Type::Range(Box::new(read_range_element_type(buf, pos)?)),
-        _ => {
-            let s = scalar_for_type_code(code)
-                .ok_or_else(|| corrupt("unknown domain base type code"))?;
-            if s.is_decimal() {
-                decimal = read_decimal_typmod(buf, pos)?;
-            }
-            if s.is_text_like() {
-                let n = read_u32(buf, pos)?;
-                varchar_len = (n != 0).then_some(n);
-            }
-            temporal = read_temporal_typmod(buf, pos, s)?;
-            Type::of_scalar(s)
+        17 => Type::Range(Box::new(read_range_element_type(buf, pos, ld)?)),
+        TYPE_REF_SCALAR => {
+            let (ty, tm) = ld.read_type(buf, pos)?;
+            (decimal, varchar_len, temporal) = tm;
+            ty
         }
+        _ => return Err(corrupt("unknown domain base type code")),
     };
     let flags = read_u8(buf, pos)?;
     if flags & !0b111 != 0 {
@@ -9567,7 +9258,7 @@ fn container_generated_flag(flags: u8) -> Result<bool> {
 /// Decode one table definition as [`table_entry_bytes`] writes it: the name, then the definition
 /// entry's body, giving the `Table` with its pk list, checks and index definitions. The roots and
 /// the row count come from the table's state entry (`catalog_tree::decode_cat_state`).
-fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
+fn decode_table_entry(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Result<Table> {
     let name = read_string(buf, pos)?;
     let col_count = read_u16(buf, pos)? as usize;
     let mut columns = Vec::with_capacity(col_count);
@@ -9578,50 +9269,20 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             columns.push(decode_domain_column(buf, pos, cname)?);
             continue;
         }
-        if tc == 14 || tc == 21 || tc == crate::host_type::TYPE_CODE_HOST {
+        if tc == 14 || tc == 21 {
             // A composite column (v9): flags, then the type name (spec/fileformat/format.md), then
-            // (v44, flags bit3) the expression DEFAULT's text. Only bit1 (not_null) and bit3
-            // (default_is_expr) may be set — a composite never has a constant default, an
-            // identity, or a collation.
+            // (v44, flags bit3) the expression DEFAULT's text. Only bit1 (not_null), bit3
+            // (default_is_expr) and bit7 (is_generated, with bit3) may be set — a composite never
+            // has a constant default, an identity, a collation or a virtual generation.
             let flags = read_u8(buf, pos)?;
-            // bit0 generated_virtual (v62) is legal only on a host column, and only with bit7
-            // is_generated: a composite or enum column is never virtual (generated-columns.md §2).
-            if flags & 0b01 != 0
-                && (tc != crate::host_type::TYPE_CODE_HOST || flags & 0b1000_0000 == 0)
-            {
-                if tc == crate::host_type::TYPE_CODE_HOST {
-                    return Err(corrupt("generated_virtual set without is_generated"));
-                }
+            if flags & 0b01 != 0 {
                 return Err(corrupt("reserved column flag bit0 set"));
             }
-            // bit2 has_default (v68) is legal only on a host column (host-types.md §8).
-            if flags & !0b1000_1011 != 0
-                && (tc != crate::host_type::TYPE_CODE_HOST || flags & !0b1000_1111 != 0)
-            {
+            if flags & !0b1000_1011 != 0 {
                 return Err(corrupt("invalid composite column flags"));
             }
-            if flags & 0b1100 == 0b1100 {
-                return Err(corrupt(
-                    "column has both a constant and an expression default",
-                ));
-            }
-            let mut gflags = flags;
-            if tc == crate::host_type::TYPE_CODE_HOST {
-                gflags &= !0b100; // a host column's has_default (v68), checked above against bit3
-            }
-            let is_generated = container_generated_flag(gflags)?;
-            // A host-type column (v67): its descriptor in the typmod slot (host-types.md §8).
-            let (tname, host_ty) = if tc == crate::host_type::TYPE_CODE_HOST {
-                (String::new(), Some(read_host_type(buf, pos)?))
-            } else {
-                (read_string(buf, pos)?, None)
-            };
-            let default = match &host_ty {
-                Some(Type::Host(h)) if flags & 0b100 != 0 => {
-                    Some(read_host_default(h.layout, buf, pos)?)
-                }
-                _ => None,
-            };
+            let is_generated = container_generated_flag(flags)?;
+            let tname = read_string(buf, pos)?;
             // Text this binary cannot parse is kept, unparsed (unparsable-definitions.md).
             let mut default_expr = if flags & 0b1000 != 0 {
                 Some(read_stored_expr(buf, pos)?)
@@ -9635,9 +9296,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             };
             // An enum column (v57, type code 21) takes the composite column's layout and flag
             // rules (spec/design/enum.md §4).
-            let ty = if let Some(h) = host_ty {
-                h
-            } else if tc == 21 {
+            let ty = if tc == 21 {
                 Type::Enum(crate::types::EnumRef { name: tname })
             } else {
                 Type::Composite(crate::types::CompositeRef { name: tname })
@@ -9650,7 +9309,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
                 temporal: None,
                 primary_key: false,
                 not_null: flags & 0b10 != 0,
-                default,
+                default: None,
                 default_expr,
                 identity: None,
                 collation: None,
@@ -9658,7 +9317,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
                 collation_conflict: false,
                 domain: None,
                 generated,
-                generated_virtual: flags & 0b1 != 0,
+                generated_virtual: false,
             });
             continue;
         }
@@ -9674,7 +9333,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
                 return Err(corrupt("default_is_expr set on an array column"));
             }
             let (elem, elem_domain, (decimal, varchar_len, temporal)) =
-                read_array_element_decl(buf, pos)?;
+                read_array_element_decl(buf, pos, ld)?;
             let generated = if flags & 0b1000_0000 != 0 {
                 Some(read_stored_expr(buf, pos)?)
             } else {
@@ -9726,7 +9385,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             {
                 return Err(corrupt("invalid range column flags"));
             }
-            let elem = read_range_element_type(buf, pos)?;
+            let elem = read_range_element_type(buf, pos, ld)?;
             let generated = if flags & 0b1000_0000 != 0 {
                 Some(read_stored_expr(buf, pos)?)
             } else {
@@ -9752,8 +9411,21 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             });
             continue;
         }
-        let ty = scalar_for_type_code(tc).ok_or_else(|| corrupt("unknown type code"))?;
+        if tc != TYPE_REF_SCALAR {
+            return Err(corrupt("unknown type code"));
+        }
+        // A scalar column (v74): flags, then the rest of its type reference — u16 directory index ‖
+        // i32 typmod (format.md *Type reference*).
         let flags = read_u8(buf, pos)?;
+        let (ty, (decimal, varchar_len, temporal)) = ld.read_type(buf, pos)?;
+        // A host column's use of a registered type (a non-empty component): no identity and no
+        // collation (host-types.md §8).
+        if let Type::Host(h) = &ty
+            && !h.component_id.is_empty()
+            && flags & 0b111_0000 != 0
+        {
+            return Err(corrupt("invalid host column flags"));
+        }
         // bit0 was the primary_key flag through v4; v5 retired it (the pk list below is the
         // authority) and reserves it as must-be-zero. bit6 is has_collation (v17); bit7 is
         // is_generated (v55): always with bit3, never with bit2 or bit4 (generated-columns.md §9).
@@ -9779,23 +9451,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
         } else {
             None
         };
-        // A decimal column carries its typmod (precision, scale); precision 0 = unconstrained.
-        let decimal = if ty.is_decimal() {
-            read_decimal_typmod(buf, pos)?
-        } else {
-            None
-        };
-        // A text column carries its `varchar(n)` max length (v22); 0 = unbounded (types.md §15).
-        let varchar_len = if ty.is_text_like() {
-            let n = read_u32(buf, pos)?;
-            if n == 0 { None } else { Some(n) }
-        } else {
-            None
-        };
-        // A timestamp / timestamptz / interval column carries its precision / qualifier typmod
-        // (v43, spec/design/timestamp.md §8, interval.md §6.1).
-        let temporal = read_temporal_typmod(buf, pos, ty)?;
-        // The default follows the typmod (spec/fileformat/format.md): a CONSTANT default
+        // The default follows the type reference (spec/fileformat/format.md): a CONSTANT default
         // (flags bit2) is a value via the same value codec rows use — never externalized, so no
         // overflow reader is needed (a `0x02` tag here would be a corrupt catalog). An
         // EXPRESSION default (flags bit3, v8) is instead the expr-text (u16 length + UTF-8),
@@ -9807,9 +9463,15 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             ));
         }
         let default = if flags & 0b100 != 0 {
-            let mut sink = Vec::new();
-            // A constant default is a scalar value (this branch is the scalar type path).
-            Some(read_value(&ColType::Scalar(ty), buf, pos, None, &mut sink)?)
+            match (stored_scalar(&ty), &ty) {
+                (Some(s), _) => {
+                    let mut sink = Vec::new();
+                    Some(read_value(&ColType::Scalar(s), buf, pos, None, &mut sink)?)
+                }
+                // A host column's default is in its use's class codec (host-types.md §8).
+                (None, Type::Host(h)) => Some(read_host_default(h.layout, buf, pos)?),
+                _ => unreachable!("a scalar reference reads a scalar or host type"),
+            }
         } else {
             None
         };
@@ -9833,7 +9495,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
         };
         columns.push(Column {
             name: cname,
-            ty: Type::of_scalar(ty),
+            ty,
             decimal,
             varchar_len,
             temporal,
@@ -9877,7 +9539,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             return Err(corrupt("a check_flags reserved bit is set"));
         }
         let host_deps = if cflags & 1 != 0 {
-            read_host_deps(buf, pos)?
+            read_host_deps(buf, pos, ld)?
         } else {
             Vec::new()
         };
@@ -9974,7 +9636,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             ));
         }
         let host_deps = if has_host_deps {
-            read_host_deps(buf, pos)?
+            read_host_deps(buf, pos, ld)?
         } else {
             Vec::new()
         };
@@ -11038,92 +10700,34 @@ fn read_u32_at(buf: &[u8], at: usize) -> Result<u32> {
     ]))
 }
 
-/// Read a decimal column/field typmod (`u16 precision ‖ i16 scale`, v61; precision 0 =
-/// unconstrained, with scale 0). DDL admits only `1 <= p <= MAX_PRECISION` and
-/// `-MAX_PRECISION <= s <= MAX_PRECISION` (decimal.md §2), so any other pair is `XX001`.
-fn read_decimal_typmod(buf: &[u8], pos: &mut usize) -> Result<Option<DecimalTypmod>> {
-    let precision = read_u16(buf, pos)?;
-    let scale = read_u16(buf, pos)? as i16;
-    let max = crate::decimal::MAX_PRECISION as i32;
-    if precision == 0 {
-        if scale != 0 {
-            return Err(corrupt("invalid decimal typmod"));
-        }
-        return Ok(None);
-    }
-    if i32::from(precision) > max || !(-max..=max).contains(&i32::from(scale)) {
-        return Err(corrupt("invalid decimal typmod"));
-    }
-    Ok(Some(DecimalTypmod { precision, scale }))
-}
-
-/// The "no precision" byte of a temporal typmod slot (format.md v43).
-const NO_TEMPORAL_PRECISION: u8 = 0xFF;
-
-/// Append a timestamp / timestamptz / interval column's or field's typmod slot (format.md v43): a
-/// timestamp writes `u8 precision`, an interval `u8 interval_fields ‖ u8 precision`, with precision
-/// `0xFF` for none and fields `0` for no qualifier. Other types write nothing.
-fn push_temporal_typmod(out: &mut Vec<u8>, s: ScalarType, tm: Option<TemporalTypmod>) {
-    let precision = tm
-        .and_then(|t| t.precision)
-        .unwrap_or(NO_TEMPORAL_PRECISION);
-    if s.is_timestamp() || s.is_timestamptz() || s.is_time() {
-        out.push(precision);
-    } else if s.is_interval() {
-        out.push(tm.map_or(0, |t| t.fields));
-        out.push(precision);
-    }
-}
-
-/// Read the typmod slot [`push_temporal_typmod`] writes. A precision above 6 (other than `0xFF`),
-/// an unknown qualifier code, or a precision on a qualifier that does not end in SECOND is XX001.
-fn read_temporal_typmod(
-    buf: &[u8],
-    pos: &mut usize,
-    s: ScalarType,
-) -> Result<Option<TemporalTypmod>> {
-    let is_ts = s.is_timestamp() || s.is_timestamptz() || s.is_time();
-    if !is_ts && !s.is_interval() {
-        return Ok(None);
-    }
-    let fields = if is_ts { 0 } else { read_u8(buf, pos)? };
-    let precision = match read_u8(buf, pos)? {
-        NO_TEMPORAL_PRECISION => None,
-        p if p <= crate::timestamp::MAX_TIMESTAMP_PRECISION => Some(p),
-        _ => return Err(corrupt("invalid timestamp or interval precision")),
-    };
-    if fields != 0 {
-        let q = crate::interval::qualifier(fields)
-            .ok_or_else(|| corrupt("unknown interval qualifier"))?;
-        if precision.is_some() && q.least != "second" {
-            return Err(corrupt("interval precision on a qualifier without SECOND"));
-        }
-    }
-    if is_ts && precision.is_none() || !is_ts && fields == 0 && precision.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(TemporalTypmod { fields, precision }))
-}
-
 fn read_string(buf: &[u8], pos: &mut usize) -> Result<String> {
     let len = read_u16(buf, pos)? as usize;
     let bytes = take(buf, pos, len)?.to_vec();
     String::from_utf8(bytes).map_err(|_| corrupt("non-UTF-8 name"))
 }
 
+/// A catalog entry the load decodes before building anything, so its type references are resolved
+/// against the whole type directory first (format.md *Load*).
+enum Predecoded {
+    Table(Table),
+    Composite(crate::catalog::CompositeType),
+    Domain(crate::catalog::DomainType),
+}
+
 /// Write the v31 host-function dependency list (spec/design/extensibility.md §8.1), shared by an index
 /// (v31) and a CHECK (v35, §7.1.3): `u16 dep_count`, then per dependency `name ‖ u16 arg_count ‖ arg
-/// type codes ‖ result type code ‖ component_id ‖ u32 semantic_version`. The caller has already
-/// sorted `deps` by `(name, arg-type codes)`.
-fn push_host_deps(out: &mut Vec<u8>, deps: &[HostFuncDep]) {
+/// type references ‖ result type reference ‖ component_id ‖ u32 semantic_version`; each reference is
+/// a v74 *Type reference* with typmod −1. The caller has already sorted `deps` by `(name, arg-type
+/// names)` (layout-classes.md §13.8 item 11 (f)).
+fn push_host_deps(out: &mut Vec<u8>, w: DirWriter, deps: &[HostFuncDep]) {
     out.extend_from_slice(&(deps.len() as u16).to_be_bytes());
     for dep in deps {
         push_string(out, &dep.name);
         out.extend_from_slice(&(dep.arg_types.len() as u16).to_be_bytes());
         for a in &dep.arg_types {
-            push_sig_type(out, a);
+            w.sig_ref(out, a);
         }
-        push_sig_type(out, &dep.result);
+        w.sig_ref(out, &dep.result);
         push_string(out, &dep.component_id);
         out.extend_from_slice(&dep.semantic_version.to_be_bytes());
     }
@@ -11131,7 +10735,7 @@ fn push_host_deps(out: &mut Vec<u8>, deps: &[HostFuncDep]) {
 
 /// Read a list [`push_host_deps`] wrote. An empty list is `XX001`: a flag bit announces it, so a
 /// writer never emits a zero count.
-fn read_host_deps(buf: &[u8], pos: &mut usize) -> Result<Vec<HostFuncDep>> {
+fn read_host_deps(buf: &[u8], pos: &mut usize, ld: &mut TypeDirLoad) -> Result<Vec<HostFuncDep>> {
     let dep_count = read_u16(buf, pos)? as usize;
     if dep_count == 0 {
         return Err(corrupt(
@@ -11144,9 +10748,9 @@ fn read_host_deps(buf: &[u8], pos: &mut usize) -> Result<Vec<HostFuncDep>> {
         let ac = read_u16(buf, pos)? as usize;
         let mut arg_types = Vec::with_capacity(ac.min(64));
         for _ in 0..ac {
-            arg_types.push(read_sig_type(buf, pos, "argument")?);
+            arg_types.push(ld.read_sig(buf, pos)?);
         }
-        let result = read_sig_type(buf, pos, "result")?;
+        let result = ld.read_sig(buf, pos)?;
         let component_id = read_string(buf, pos)?;
         let semantic_version = read_u32(buf, pos)?;
         deps.push(HostFuncDep {
@@ -11432,104 +11036,6 @@ mod tests {
         assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
     }
 
-    /// The descriptor flags byte (host-types.md §8, format v70): bits 0–4 the kind, bit 5 a typmod,
-    /// bit 6 the own-GiST flag. Each legal kind and a typmod round-trip; a kind on a class other than
-    /// varbytes, a set of bits 0–4 other than the three kinds, bit 7, bit 5 without its i32, bit 6 on
-    /// an integer or bool class (v71) and a negative typmod are `XX001`.
-    #[test]
-    fn host_descriptor_kind_bits() {
-        use crate::host_type::{
-            HOST_FLAG_GIST, HOST_KIND_CLASS, HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE,
-            HostLayout,
-        };
-        use crate::layout_gen::LayoutClass;
-        let bytes = |layout: HostLayout| {
-            let mut out = Vec::new();
-            push_host_descriptor(&mut out, "k", "test/k", 3, layout, None);
-            out
-        };
-        let read = |buf: &[u8]| {
-            let mut pos = 0;
-            read_host_descriptor(buf, &mut pos).map(|(id, _)| (id.layout, pos == buf.len()))
-        };
-        for (class, width, gist, kind) in [
-            (LayoutClass::Varbytes, 0, false, HOST_KIND_CLASS),
-            (LayoutClass::Varbytes, 0, false, HOST_KIND_CUSTOM_KEY),
-            (LayoutClass::Varbytes, 0, true, HOST_KIND_CUSTOM_KEY),
-            (LayoutClass::Varbytes, 0, false, HOST_KIND_NOT_COMPARABLE),
-            (LayoutClass::Bytes, 4, true, HOST_KIND_CLASS),
-            (LayoutClass::Int32, 0, false, HOST_KIND_CLASS),
-            // The bool class (format v71, layout-classes.md §13.7 7d).
-            (LayoutClass::Bool, 0, false, HOST_KIND_CLASS),
-        ] {
-            let layout = HostLayout {
-                gist,
-                kind,
-                ..HostLayout::of_class(class, width)
-            };
-            let buf = bytes(layout);
-            let flags = *buf.last().unwrap();
-            assert_eq!(flags, kind | if gist { HOST_FLAG_GIST } else { 0 });
-            assert_eq!(read(&buf).unwrap(), (layout, true), "{layout:?}");
-        }
-        let varbytes = bytes(HostLayout::VARBYTES);
-        let with_flags = |base: &[u8], flags: u8| {
-            let mut b = base.to_vec();
-            *b.last_mut().unwrap() = flags;
-            b
-        };
-        // Bit 5 (a typmod, format v70) without its i32 is truncated.
-        for flags in [
-            0x01,
-            0x03,
-            0x08,
-            0x10,
-            0x1F,
-            0x0F,
-            0x20,
-            0x80,
-            0x07 | 0x20,
-            0x80 | 0x20,
-        ] {
-            let err = read(&with_flags(&varbytes, flags)).unwrap_err();
-            assert_eq!(err.code(), "XX001", "flags {flags:#04x}");
-        }
-        for class in [LayoutClass::Int64, LayoutClass::Bool, LayoutClass::Bytes] {
-            let base = bytes(HostLayout::of_class(class, 8));
-            for kind in [HOST_KIND_CUSTOM_KEY, HOST_KIND_NOT_COMPARABLE] {
-                let err = read(&with_flags(&base, kind)).unwrap_err();
-                assert_eq!(err.code(), "XX001", "{class:?} kind {kind:#04x}");
-            }
-        }
-        // The own-GiST flag on an integer or bool class (which take the scalar `=` opclass) is
-        // XX001 (format v71).
-        for class in [LayoutClass::Int16, LayoutClass::Bool] {
-            let base = bytes(HostLayout::of_class(class, 0));
-            let err = read(&with_flags(&base, HOST_FLAG_GIST)).unwrap_err();
-            assert_eq!(err.code(), "XX001", "{class:?} with the GiST flag");
-        }
-        // A typmod (format v70): bit 5 and a big-endian i32 after the flags byte, round-tripped
-        // beside the GiST flag and a kind; a negative typmod is XX001.
-        let layout = HostLayout {
-            gist: true,
-            kind: HOST_KIND_CUSTOM_KEY,
-            ..HostLayout::VARBYTES
-        };
-        let mut buf = Vec::new();
-        push_host_descriptor(&mut buf, "k", "test/k", 3, layout, Some(300));
-        assert_eq!(
-            buf[buf.len() - 5..],
-            [HOST_KIND_CUSTOM_KEY | HOST_FLAG_GIST | 0x20, 0, 0, 1, 44]
-        );
-        let mut pos = 0;
-        let (id, typmod) = read_host_descriptor(&buf, &mut pos).unwrap();
-        assert_eq!((id.layout, typmod, pos), (layout, Some(300), buf.len()));
-        let mut buf = Vec::new();
-        push_host_descriptor(&mut buf, "k", "test/k", 3, HostLayout::VARBYTES, Some(-1));
-        let err = read(&buf).unwrap_err();
-        assert_eq!(err.code(), "XX001", "negative typmod");
-    }
-
     fn crc32_slow_update(mut crc: u32, data: &[u8]) -> u32 {
         for &byte in data {
             crc ^= u32::from(byte);
@@ -11629,18 +11135,6 @@ mod tests {
         assert_eq!(err.code(), "XX002");
         assert!(err.message.contains("zz-absent-collation"));
         assert!(err.message.contains("17.0.0/48"));
-    }
-
-    #[test]
-    fn type_codes_round_trip() {
-        for ty in ScalarType::all() {
-            assert_eq!(scalar_for_type_code(type_code_for_scalar(ty)), Some(ty));
-        }
-        assert_eq!(scalar_for_type_code(0), None);
-        // 12 = f64, 13 = f32 (spec/fileformat/format.md); 14 is the next unassigned code.
-        assert_eq!(scalar_for_type_code(12), Some(ScalarType::Float64));
-        assert_eq!(scalar_for_type_code(13), Some(ScalarType::Float32));
-        assert_eq!(scalar_for_type_code(14), None);
     }
 
     /// The 16-byte slot (format.md v61) is the 128-bit integer body — big-endian, sign bit flipped
