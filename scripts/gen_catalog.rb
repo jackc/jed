@@ -369,6 +369,21 @@ def rust_file(ops, aggs, srfs, wins)
     #{non_trapping_casts.map { |f, t, pe| "    CastTrapDesc { from: #{rust_str(f)}, to: #{rust_str(t)}, preserves_equality: #{pe} }," }.join("\n")}
     ];
 
+    /// One row of spec/types/casts.toml: a preloaded entry of every environment's cast registry
+    /// (layout-classes.md §13.9 item 1), applying in `context` ("explicit", "assignment" or
+    /// "implicit").
+    pub struct CastRowDesc {
+        pub from: &'static str,
+        pub to: &'static str,
+        pub context: &'static str,
+    }
+
+    /// Every row of casts.toml, in file order.
+    #[rustfmt::skip]
+    pub const CAST_ROWS: &[CastRowDesc] = &[
+    #{cast_rows.map { |f, t, m| "    CastRowDesc { from: #{rust_str(f)}, to: #{rust_str(t)}, context: #{rust_str(m)} }," }.join("\n")}
+    ];
+
     /// One row of the argument-coercion cost table (spec/types/compare.toml, arg-coercion.md §3): an
     /// argument from `from` (a scalar id, or "integer_literal" / "decimal_literal") may stand in a slot
     /// of scalar type `to` at `cost`.
@@ -923,6 +938,19 @@ def ts_file(ops, aggs, srfs, wins)
     // planner.md §3.5). A cast absent from this table may trap.
     export const NON_TRAPPING_CASTS: readonly CastTrapDesc[] = [
     #{non_trapping_casts.map { |f, t, pe| "  { from: #{ts_str(f)}, to: #{ts_str(t)}, preservesEquality: #{pe} }," }.join("\n")}
+    ];
+
+    // One row of spec/types/casts.toml: a preloaded entry of every environment's cast registry
+    // (layout-classes.md §13.9 item 1), applying in `context`.
+    export interface CastRowDesc {
+      from: string;
+      to: string;
+      context: "explicit" | "assignment" | "implicit";
+    }
+
+    // Every row of casts.toml, in file order.
+    export const CAST_ROWS: readonly CastRowDesc[] = [
+    #{cast_rows.map { |f, t, m| "  { from: #{ts_str(f)}, to: #{ts_str(t)}, context: #{ts_str(m)} }," }.join("\n")}
     ];
 
     // One row of the argument-coercion cost table (spec/types/compare.toml, arg-coercion.md §3): an
