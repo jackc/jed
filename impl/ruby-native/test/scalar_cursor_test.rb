@@ -437,7 +437,9 @@ module NativeScalarCursorTests
 
   def integer_fold_callbacks
     calls = []
-    environment = JedNative::Environment.new.register_function(name: 'fold_probe', args: ['i64'], returns: 'i64', volatility: :immutable, cost: 3) do |value|
+    # Volatile: an immutable host call of constants folds at plan time (planner.md §3.7), and this
+    # probe checks the scalar cursor's lazy, ordered evaluation of calls left to run.
+    environment = JedNative::Environment.new.register_function(name: 'fold_probe', args: ['i64'], returns: 'i64', volatility: :volatile, cost: 3) do |value|
       calls << value
       raise JedNative::Error.new('22023', 'fold probe failed') if value == 99
       value

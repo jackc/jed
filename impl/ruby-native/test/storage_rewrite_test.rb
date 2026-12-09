@@ -15,7 +15,7 @@ module RubyRewriteTest
       name = File.basename(path)
       next if name.match?(/collation|expr_index|partial_index|timezone_index|hostfunc_index|exclude_followon|rekey/)
       bytes = File.binread(path)
-      page_size = 256
+      page_size = bytes.byteslice(8, 4).unpack1('N') # the header's page size (format.md)
       codec = JedNative::FileFormat.new
       if name.start_with?('encrypted_')
         # The golden is its own from-scratch image: rewriting it node for node under a fresh stream

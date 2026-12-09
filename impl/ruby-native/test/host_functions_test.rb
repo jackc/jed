@@ -27,12 +27,16 @@ module NativeHostFunctionTests
     JedNative.memory(environment: env) do |core|
       s = core.session
       assert(s.execute("select twice(3),twice('a'),abs(-4)").rows == [[6,'aa',4]], 'signature overload and built-in priority')
-      assert(s.execute('select twice(3)').cost == 4, 'declared call cost plus row produced')
+      # An immutable call of constants folds at plan time and charges nothing (planner.md §3.7);
+      # over a column it charges its declared cost per call.
+      assert(s.execute('select twice(3)').cost == 1, 'folded immutable call charges only the row produced')
+      column = 'from (values (3::i64)) v(x)'
+      assert(s.execute("select twice(x) #{column}").cost - s.execute("select x #{column}").cost == 3, 'declared call cost per call')
       assert(s.execute("select greet(NULL::text)").rows == [[nil]] && calls.empty?, 'strict NULL skips host kernel')
       assert(s.execute('select greet($1)', 'hello').rows == [['HELLO']], 'host signature infers parameter type')
       assert(s.execute('select twice(3::i32)').rows == [[6]], 'host i64 slot admits a coerced i32 argument')
       s.max_cost = 3
-      error('54P01') { s.execute('select twice(3)') }
+      error('54P01') { s.execute("select twice(x) #{column}") }
       s.max_cost = 0
       s.execute('create table t(x i64 default twice(4), check(twice(x)>0))')
       s.execute('insert into t default values')

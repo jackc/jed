@@ -9,7 +9,8 @@ module JedNative
     OPERATORS = %w[+ - * / % ^ & | # << >> || = <> != < <= > >= and or is\ distinct\ from is\ not\ distinct\ from].to_h { |operator| [operator, true] }.freeze
     # Text length/position utilities also have stateless bytea overloads. Their
     # text form is safe here; bytea expression inputs still use ordinary Rows.
-    FAMILIES = %w[integer decimal float boolean text bytea any anycompatible].freeze
+    # A bpchar overload is never chosen here: every argument expression is of a TYPES type.
+    FAMILIES = %w[integer decimal float boolean text bpchar bytea any anycompatible].freeze
     FUNCTIONS = FunctionCatalog::SIGNATURES.filter_map do |name, signatures|
       next if name.start_with?('regexp_') || %w[like ilike like_escape similar_to_escape].include?(name)
       next unless FunctionCatalog::VOLATILITY[name]&.all? { |_, volatility| volatility == 'immutable' }
