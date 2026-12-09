@@ -337,8 +337,11 @@ export class EnvironmentBuilder {
   }
 
   // registerFunction registers a host scalar function (spec/design/extensibility.md §4.2/§7): exact
-  // signatures, strict, a single-row or batch kernel. 22023 on a negative cost or not exactly one
-  // kernel, 42704 on an unknown type, 42723 on a duplicate (name, argTypes) signature.
+  // signatures, strict, a single-row or batch kernel. A name may be overloaded across argument types,
+  // a built-in function's name included. 22023 on a negative cost, an empty component identity
+  // (reserved for jed's own registrations) or not exactly one kernel, 42704 on an unknown type, 42723
+  // on a duplicate (name, argTypes) signature or a name that is a built-in or host aggregate's, a
+  // built-in window function's or a built-in set-returning function's.
   registerFunction(spec: HostFunctionSpec): this {
     const entry = newHostFunction(
       this.contents.functions,
@@ -355,9 +358,10 @@ export class EnvironmentBuilder {
   // argument types. 42704 for an unknown argument, state or result type name; 22023 for a negative
   // cost, no argument types, not exactly one of step / laneStep, a lane step over a type with no lane
   // form, no final when the state type is not the result type, no initial state when the first
-  // argument type is not the state type, or an initial state that is NULL or not of the state type;
-  // 42723 when an aggregate with the same name and argument types is already registered or the name is
-  // a built-in function's (other than a plain aggregate's) or a host function's.
+  // argument type is not the state type, an initial state that is NULL or not of the state type, or an
+  // empty component identity; 42723 when an aggregate with the same name and argument types is already
+  // registered or a built-in or host function of another kind (a scalar, set-returning or window
+  // function, or an ordered-set aggregate) has the name.
   registerAggregate(spec: HostAggregateSpec): this {
     const entry = newHostAggregate(
       this.contents.aggregates,

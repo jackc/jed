@@ -173,18 +173,16 @@ func generatedExprChildren(e *exprNode) []*exprNode {
 }
 
 // isSetReturningName reports the set-returning built-ins a scalar call position can name
-// (functions.md §10). In a generation expression each is 0A000, PostgreSQL's rejection.
+// (functions.md §10): catalog.toml's [[set_returning]] names and hand_resolved_set_returning. In a
+// generation expression each is 0A000, PostgreSQL's rejection.
 func isSetReturningName(name string) bool {
-	switch name {
-	case "generate_series", "generate_subscripts", "unnest", "regexp_matches",
-		"regexp_split_to_table", "string_to_table", "json_array_elements",
-		"json_array_elements_text", "jsonb_array_elements", "jsonb_array_elements_text",
-		"json_each", "json_each_text", "jsonb_each", "jsonb_each_text", "json_object_keys",
-		"jsonb_object_keys", "jsonb_path_query", "json_populate_recordset",
-		"jsonb_populate_recordset", "json_to_recordset", "jsonb_to_recordset":
-		return true
+	for i := range setReturning {
+		if setReturning[i].Name == name {
+			return true
+		}
 	}
-	return false
+	_, ok := slices.BinarySearch(handResolvedSetReturning, name)
+	return ok
 }
 
 // rexprCallsHost reports whether a resolved expression calls a host function anywhere.

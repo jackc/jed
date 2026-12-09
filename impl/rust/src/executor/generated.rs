@@ -178,35 +178,6 @@ fn index_expr_has_subquery_shallow(e: &Expr) -> bool {
     )
 }
 
-/// The set-returning built-ins a scalar call position can name (functions.md §10). In a
-/// generation expression each is `0A000`, PostgreSQL's rejection.
-fn is_set_returning_name(name: &str) -> bool {
-    matches!(
-        name,
-        "generate_series"
-            | "generate_subscripts"
-            | "unnest"
-            | "regexp_matches"
-            | "regexp_split_to_table"
-            | "string_to_table"
-            | "json_array_elements"
-            | "json_array_elements_text"
-            | "jsonb_array_elements"
-            | "jsonb_array_elements_text"
-            | "json_each"
-            | "json_each_text"
-            | "jsonb_each"
-            | "jsonb_each_text"
-            | "json_object_keys"
-            | "jsonb_object_keys"
-            | "jsonb_path_query"
-            | "json_populate_recordset"
-            | "jsonb_populate_recordset"
-            | "json_to_recordset"
-            | "jsonb_to_recordset"
-    )
-}
-
 impl Engine {
     /// Admit column `ci`'s generation expression against `table` (generated-columns.md §2), in
     /// PostgreSQL's order: the structural pre-walk; name and type resolution (`42703`, operator

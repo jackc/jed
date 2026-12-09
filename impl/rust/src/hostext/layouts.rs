@@ -9,8 +9,10 @@
 //! class's bytes, keys and plans, a host type's unification with a built-in one, and typmods — three
 //! functions over the json types, so a preloaded type is a host function's parameter (host-types.md
 //! §2.2) — six functions with lane kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane
-//! form — and six aggregates
-//! (extensibility.md §4.2.3) covering the folding rules. It has no PostgreSQL counterpart.
+//! form — six aggregates (extensibility.md §4.2.3) covering the folding rules — and `lower(icase)`,
+//! `mod(ord64, ord64)` and `twice(text)`: overloads of names dedicated resolvers own and a
+//! collatable host result (builtin-registration.md §3.8, §3.3 item 8). It has no PostgreSQL
+//! counterpart.
 //!
 //! ```
 //! let env = jed::hostext::layouts::register(jed::Environment::builder())?.build();
@@ -525,7 +527,8 @@ fn component_of(name: &str, args: &[&str]) -> String {
     format!("{COMPONENT_ID}/{name}({})", args.join(","))
 }
 
-/// Add the fourteen types, their functions, `json_size`, `jsonb_count` and `path_size`, the
+/// Add the fourteen types, their functions, `json_size`, `jsonb_count`, `path_size`,
+/// `lower(icase)`, `mod(ord64, ord64)` and `twice(text)`, the
 /// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the `boolean → decimal` and `i16 → boolean` casts between
 /// built-in types, `ord64 + i64`, the six lane-kernel functions and the six aggregates to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
@@ -562,6 +565,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     }
     let ord64 = types[2].handle();
     let agg_ord64 = ord64.clone();
+    let mod_ord64 = ord64.clone();
     fs.push(Function {
         name: "ord_add",
         args: vec!["ord64", "i64"],
@@ -611,7 +615,9 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     }
     // icase and opaque are varbytes types of the two kinds of host-types.md §2.3: icase compares by
     // a custom key (its text with ASCII letters lowered), opaque is not comparable.
-    types.push(HostType::new("icase", COMPONENT_ID, text_input, text_output).with_key(icase_key));
+    let icase = HostType::new("icase", COMPONENT_ID, text_input, text_output).with_key(icase_key);
+    let icase_handle = icase.handle();
+    types.push(icase);
     types.push(HostType::new("opaque", COMPONENT_ID, text_input, text_output).not_comparable());
     // label is a varbytes type of PostgreSQL's string category S, not preferred, with an implicit
     // cast to text: it unifies with text and fills a built-in text slot as varchar does.
@@ -757,6 +763,48 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         // A jsonpath value's canonical text.
         kernel: Box::new(|args| Ok(Value::Int(text_len(&args[0])))),
     });
+    // lower(icase) → icase and mod(ord64, ord64) → ord64 overload names a dedicated resolver owns
+    // (lower/upper's, and mod's among hand_resolved_functions): each is called once the resolver
+    // declines the call (extensibility.md §4.2 "A name a dedicated resolver owns").
+    fs.push(Function {
+        name: "lower",
+        args: vec!["icase"],
+        result: "icase",
+        kernel: Box::new(move |args| {
+            Ok(icase_handle.value(icase_key(args[0].host_body().unwrap_or_default())))
+        }),
+    });
+    fs.push(Function {
+        name: "mod",
+        args: vec!["ord64", "ord64"],
+        result: "ord64",
+        kernel: Box::new(move |args| {
+            let a = args[0].as_host_int().unwrap_or_default();
+            let b = args[1].as_host_int().unwrap_or_default();
+            match b {
+                0 => Err(EngineError::new(
+                    SqlState::DivisionByZero,
+                    "division by zero",
+                )),
+                -1 => Ok(mod_ord64.int_value(0)),
+                _ => Ok(mod_ord64.int_value(a % b)),
+            }
+        }),
+    });
+    // twice(text) → text: the text written twice, a host function with a collatable result, so the
+    // call carries its argument's collation (collation.md §1 "Function results").
+    fs.push(Function {
+        name: "twice",
+        args: vec!["text"],
+        result: "text",
+        kernel: Box::new(|args| {
+            let t = match &args[0] {
+                Value::Text(t) => t.as_str(),
+                _ => "",
+            };
+            Ok(Value::Text(format!("{t}{t}")))
+        }),
+    });
     let (agg_hex8, agg_label) = (types[4].handle(), types[8].handle());
     for t in types {
         b = b.register_type(t)?;
@@ -765,7 +813,6 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         let id = component_of(f.name, &f.args);
         let hf = HostFunction::new(f.name, f.args, f.result, f.kernel)
             .volatility(Volatility::Immutable)
-            .cross_core(true)
             .component_id(id);
         b = b.register_function(hf)?;
     }
@@ -783,7 +830,6 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         let id = component_of(f.name, &f.args);
         let hf = HostFunction::lanes(f.name, f.args, f.result, f.kernel)
             .volatility(Volatility::Immutable)
-            .cross_core(true)
             .component_id(id);
         b = b.register_function(hf)?;
     }

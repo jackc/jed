@@ -13,7 +13,6 @@ export function configure(builder: EnvironmentBuilder): void {
     argTypes: ['i64', 'i64'],
     result: 'i64',
     volatility: 'immutable', // same inputs ⇒ same output
-    crossCore: true, // results are byte-identical on every core
     cost: 2n,
     componentId: 'com.example/discount', // a stable identity for index-backing
     semanticVersion: 1, // bump when a formula change would invalidate stored index keys

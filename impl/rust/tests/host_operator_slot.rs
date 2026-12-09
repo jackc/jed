@@ -58,7 +58,6 @@ fn operator_slot_env() -> Environment {
             }),
         )
         .volatility(Volatility::Immutable)
-        .cross_core(true)
         .component_id(format!("test/{func}"));
         b = b
             .register_function(f)

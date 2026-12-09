@@ -495,8 +495,10 @@ import {
   hostLiteralConst,
   hostOperandStep,
   hostRegistryOf,
+  GENERIC_FUNC_CALL,
   isHandResolvedName,
   polymorphicFamily,
+  resolveFuncCallWithHosts,
   resolveHandRoutedCall,
   setReturningFamilies,
   sigColType,
@@ -39743,8 +39745,8 @@ export function rexprIsSiblingExpression(e: RExpr, colOk: (index: number) => boo
 }
 
 // rexprAvailable reports whether e is evaluable once before the scan — reading only the columns colOk
-// admits, outer columns when outer, literals, params, and pure (non-volatile, non-host) operations
-// over them.
+// admits, outer columns when outer, literals, params, and non-volatile operations over them, built-in
+// or host.
 export function rexprAvailable(
   e: RExpr,
   colOk: (index: number) => boolean,
@@ -39826,6 +39828,12 @@ export function rexprAvailable(
       // value per evaluation, so it is never a one-time constant: an index operand built from it
       // would be evaluated once for the gather and again per row by the residual (gin.md §6).
       if (VOLATILE_SCALAR_FUNCS.has(e.func)) return false;
+      return e.args.every(av);
+    case "hostFunc":
+      // A host function, operator or registered cast is a plan-time constant over constant
+      // arguments exactly as a built-in call is: unless it is declared volatile (planner.md §3.7,
+      // builtin-registration.md §3.3 item 2).
+      if (e.volatile) return false;
       return e.args.every(av);
     case "greatestLeast":
     case "nullIf":
@@ -45826,7 +45834,8 @@ export type RExpr =
   //
   // `op` marks a host OPERATOR call (`name` its symbol, extensibility.md §4.2.2); `argTypes` are the
   // function's declared argument types, so a GiST match can check an operator's operand types
-  // without the registry.
+  // without the registry; `volatile` that the function is declared volatile, so the call is never a
+  // plan-time constant (rexprAvailable), as a volatile built-in is not.
   | {
       kind: "hostFunc";
       id: number;
@@ -45835,6 +45844,7 @@ export type RExpr =
       result: HostSig;
       op: boolean;
       argTypes: readonly HostSig[];
+      volatile: boolean;
     }
   // A polymorphic array-function call (spec/design/array-functions.md §3), evaluated per row.
   // Distinct from "scalarFunc": it resolves over anyarray/anyelement (§2) and its builders return an
@@ -53084,6 +53094,14 @@ export function aggregatePlan(
 // NULL-valued row), threaded onto the AggSpec / WindowSpec so newAcc can build the matching Acc.
 export type JsonAggFlags = { asJson: boolean; strict: boolean };
 
+// FuncCallMode is the part of resolveFuncCall that runs: "call" the whole resolution; "dispatch" a
+// resolver-routed call's resolution as written (resolveHandRoutedCall), past the aggregate-only
+// modifier checks and the host slot conversion; "builtinFirst" that dispatch without the host
+// functions of a name a dedicated resolver owns (the resolver's outcome stands); "byName" the
+// dedicated resolvers alone, throwing GENERIC_FUNC_CALL when none owns the call
+// (resolveFuncCallWithHosts).
+export type FuncCallMode = "call" | "dispatch" | "builtinFirst" | "byName";
+
 // FuncCallArgs is the part of a function call resolveFuncCall reads.
 export type FuncCallArgs = {
   name: string;
@@ -53100,22 +53118,21 @@ export type FuncCallArgs = {
 // function (abs/round/…, spec/design/functions.md §9), the named/defaulted make_interval (§11), or
 // 42883 for any other name. Aggregates and scalar functions share the call syntax (grammar.md §17);
 // they are distinguished here. Named notation (name => value) is valid only for a function that
-// declares parameter names (make_interval); on every other function it is 42883. routed is a
-// resolver-routed call's resolution by resolveHandRoutedCall, past the aggregate-only modifier
-// checks and the host slot conversion: the per-name dispatch alone. (One function rather than a
-// prelude and a dispatch, so an ordinary call adds no stack frame per nesting level: the depth
-// limit's stack budget, depth_limit.test.ts.)
+// declares parameter names (make_interval); on every other function it is 42883. mode is what part
+// of the resolution runs (FuncCallMode). (One function rather than a prelude and a dispatch, so an
+// ordinary call adds no stack frame per nesting level: the depth limit's stack budget,
+// depth_limit.test.ts.)
 export function resolveFuncCall(
   scope: Scope,
   e: FuncCallArgs,
   ag: AggCtx,
   params: ParamTypes,
-  routed = false,
+  mode: FuncCallMode = "call",
 ): { node: RExpr; type: ResolvedType } {
   const lname = e.name;
   // A host aggregate's name is an aggregate's here too (extensibility.md §4.2.3).
-  const isAgg = !routed && isAggregateCall(lname, hostRegistryOf(scope));
-  if (!routed) {
+  const isAgg = mode === "call" && isAggregateCall(lname, hostRegistryOf(scope));
+  if (mode === "call") {
     // DISTINCT is an aggregate-only modifier: `abs(DISTINCT x)` is 42809 (PG's wrong_object_type,
     // "DISTINCT specified, but <fn> is not an aggregate function" — aggregates.md §5). Checked
     // before the per-kind dispatch so it covers every non-aggregate path (scalar, array, …).
@@ -53157,6 +53174,15 @@ export function resolveFuncCall(
       // written declines (host-types.md §5.2 "A resolver-routed function's argument").
       if (isHandResolvedName(lname)) return resolveHandRoutedCall(scope, orig, e, ag, params);
     }
+  }
+  // A scalar call whose name has host functions tries the dedicated resolver, then the host
+  // functions, then the resolver over converted host arguments (resolveFuncCallWithHosts).
+  if (
+    (mode === "call" || mode === "dispatch") &&
+    !isAgg &&
+    (hostRegistryOf(scope)?.hasFunction(lname) ?? false)
+  ) {
+    return resolveFuncCallWithHosts(scope, e, ag, params);
   }
   // merge_action() reads the action slot of a MERGE's RETURNING scope — here, or an enclosing level
   // for a sublink in the list (spec/design/merge.md §7); anywhere else it is 42601.
@@ -53423,6 +53449,8 @@ export function resolveFuncCall(
     if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
     return resolveWidthBucketArray(scope, e.args[0]!, e.args[1]!, ag, params);
   }
+  // No dedicated resolver owns the call: resolveFuncCallWithHosts resolves it as below.
+  if (mode === "byName") throw GENERIC_FUNC_CALL;
   // A built-in scalar function OR a host-registered one (extensibility.md §4.2 — a host-only name
   // routes here too; resolveScalarFunc tries the built-in catalog first, then the host registry).
   // Host functions are positional-only, so rejectNamed applies to them as well.

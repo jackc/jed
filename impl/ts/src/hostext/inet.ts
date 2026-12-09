@@ -70,7 +70,6 @@ export function registerInet(b: EnvironmentBuilder): EnvironmentBuilder {
       result: f.result,
       kernel: f.kernel,
       volatility: "immutable",
-      crossCore: true,
       componentId: `${INET_COMPONENT_ID}/${f.name}(${f.args.join(",")})`,
     });
   }

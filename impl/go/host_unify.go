@@ -407,11 +407,20 @@ func unifyHostInputs(s *scope, exprs []exprNode, nodes []**rExpr, types []resolv
 // argument no catalog row of the call's name and arity accepts as it is, and whose implicit casts
 // reach the slot's family in those rows by exactly one cast, is read through that cast. A call with
 // host functions of its name and arity is left to the argument-coercion pass, which scores the
-// same conversion against them (arg-coercion.md §4.2). fc is returned unchanged when nothing
-// converts; otherwise a copy with the converted arguments.
+// same conversion against them (arg-coercion.md §4.2), or, for a name a dedicated resolver owns, to
+// resolveFuncCallDispatch, which converts after the host functions decline (hostSlotConvert). fc is
+// returned unchanged when nothing converts; otherwise a copy with the converted arguments.
 func hostSlotArgs(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) *funcCallExpr {
+	if reg := hostRegistryOf(s); reg != nil && len(reg.overloads(fc.Name, len(fc.Args))) > 0 {
+		return fc
+	}
+	return hostSlotConvert(s, fc, ag, params)
+}
+
+// hostSlotConvert is hostSlotArgs whether or not the call's name has host functions.
+func hostSlotConvert(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) *funcCallExpr {
 	reg := hostRegistryOf(s)
-	if reg == nil || !reg.castsHostToBuiltin() || len(fc.Args) == 0 || fc.Star || len(reg.overloads(fc.Name, len(fc.Args))) > 0 {
+	if reg == nil || !reg.castsHostToBuiltin() || len(fc.Args) == 0 || fc.Star {
 		return fc
 	}
 	var rows []*operatorDesc

@@ -30,8 +30,11 @@ func (db *engine) hostRegistry() *hostRegistry {
 // host operator spelled label.
 func hostCallNode(reg *hostRegistry, id int, label string, rargs []*rExpr, op bool) (*rExpr, resolvedType) {
 	fn := reg.function(id)
-	return &rExpr{kind: reHostFunc, index: id, cText: label, sargs: rargs, result: fn.result.scalar, hostOp: op, hostArgs: fn.argTypes},
-		fn.result.resolved()
+	node := &rExpr{
+		kind: reHostFunc, index: id, cText: label, sargs: rargs, result: fn.result.scalar, hostOp: op, hostArgs: fn.argTypes,
+		hostVolatile: fn.volatility == VolatilityVolatile,
+	}
+	return node, fn.result.resolved()
 }
 
 // hostCastNode wraps arg in the registered cast's function call.
@@ -352,10 +355,12 @@ func isHandResolvedName(name string) bool {
 
 // resolveHandRoutedCall resolves a call of a resolver-routed built-in function (fc, after
 // hostSlotArgs; orig is the call as parsed, the memo key) by its dedicated resolver over the
-// arguments as written, then, when that declines them, once more with each host argument converted
+// arguments as written, then, when that declines them, by the host functions of the name
+// (resolveFuncCallDispatch), then once more by the resolver with each host argument converted
 // through its one implicit cast into a built-in type: host-types.md §5.2 "A resolver-routed
-// function's argument". Such a function has no catalog rows to name a family, so every built-in
-// type is one; the first error stands when the retry fails too.
+// function's argument" — the order of a built-in operator's steps (extensibility.md §4.2.2). Such a
+// function has no catalog rows to name a family, so every built-in type is one; the first error
+// stands when the retry fails too.
 func resolveHandRoutedCall(s *scope, orig, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	return hostOperandStep(s, orig, fc.Args, anyBuiltinFamily,
 		func(ops []exprNode) (*rExpr, resolvedType, error) {
@@ -367,8 +372,50 @@ func resolveHandRoutedCall(s *scope, orig, fc *funcCallExpr, ag *aggCtx, params 
 			for i := range ops {
 				cp.Args[i] = &ops[i]
 			}
-			return resolveFuncCallDispatch(s, &cp, false, ag, params)
+			return resolveFuncCallBuiltinFirst(s, &cp, false, ag, params)
 		}, ag, params)
+}
+
+// resolveHostFunctionCall matches a call against the host functions of its name alone, as
+// resolveScalarFunc matches its host half (extensibility.md §4.2): an exact signature, the
+// argument-coercion pass, then the bare-string-literal retry. It serves a name a dedicated resolver
+// owns once that resolver declines the call (resolveFuncCallDispatch). ok=false when none matches,
+// and for a call no host function can take (named arguments, `*`, VARIADIC).
+func resolveHostFunctionCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	if fc.Star || fc.Variadic {
+		return nil, resolvedType{}, false, nil
+	}
+	for _, n := range fc.ArgNames {
+		if n != nil {
+			return nil, resolvedType{}, false, nil
+		}
+	}
+	reg := hostRegistryOf(s)
+	ids := reg.overloads(fc.Name, len(fc.Args))
+	if len(ids) == 0 {
+		return nil, resolvedType{}, false, nil
+	}
+	rargs := make([]*rExpr, len(fc.Args))
+	tys := make([]resolvedType, len(fc.Args))
+	for i, a := range fc.Args {
+		r, t, err := resolveArg(s, *a, nil, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, false, err
+		}
+		rargs[i], tys[i] = r, t
+	}
+	if id, ok := hostExactMatch(reg, ids, tys); ok {
+		params.attemptUnsafe = true
+		r, t := hostCallNode(reg, id, fc.Name, rargs, false)
+		return r, t, true, nil
+	}
+	if r, t, ok, err := resolveCoercedHostCall(s, fc, ids, rargs, tys, false, ag, params); err != nil || ok {
+		return r, t, ok, err
+	}
+	if literals := bareStringLiterals(fc.Args); literals != nil {
+		return resolveHostLiteralCall(s, fc, ids, rargs, tys, literals, false, ag, params)
+	}
+	return nil, resolvedType{}, false, nil
 }
 
 // anyBuiltinFamily is the slot family of a resolver-routed function's argument: every built-in type.

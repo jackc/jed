@@ -1,9 +1,10 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: decided (2026-12-09), not built.** An audit (§1) and a design (§2–§6). Every decision
-> of §4 was reviewed and decided on 2026-12-09; most were refined or revised from the first proposal.
-> Nothing here is built. The contract docs describe what the cores do today; §7's steps would
-> change them, each in the same change as its code.
+> **Status: decided (2026-12-09); step 0 built (2026-12-09), the rest not built.** An audit (§1)
+> and a design (§2–§6). Every decision of §4 was reviewed and decided on 2026-12-09; most were
+> refined or revised from the first proposal. §7 step 0 (the consistency fixes) is built; nothing
+> later is. The contract docs describe what the cores do today; §7's steps change them, each in the
+> same change as its code.
 >
 > The goal, set by the maintainer: the only difference between a built-in and a host-provided
 > type, function, operator, aggregate or cast is that the built-in one is registered automatically.
@@ -55,10 +56,11 @@ beats `sqrt(decimal)` for an `i32` argument (arg-coercion.md §4.2).
 
 **4. Several rules treat a host registration worse than the same declaration would justify, and
 one treats it better.** A non-volatile host call is never a plan-time constant
-(`access_path.go:2378`, its comment stale), so `inet_col = $1::cidr` gets no index bound. A host
+(`access_path.go:2378`, its comment stale), so `inet_col = $1::cidr` gets no index bound (fixed in
+step 0 for GIN and GiST operands; the B-tree half is §8 item 5). A host
 call is never safe to discard (`batch.go:1385`), so it never runs in the columnar lanes. A host
 text result derives no collation, because collation is looked up by catalog *name*
-(`resolve.go:5166`). A host's declared cost is invisible to the estimator and to conjunct order
+(`resolve.go:5166`; fixed in step 0). A host's declared cost is invisible to the estimator and to conjunct order
 (`estimator.go:1697`). The other way: an immutable host call folds even when it may raise
 (`fold.go:195`), while a built-in folds only when the catalog says `traps = false` (`fold.go:229`).
 Folding is cost-observable, so registering a built-in as a plain immutable host function would
@@ -69,7 +71,8 @@ built-in's exact signature is documented as dead (`environment.go:149`), but so,
 any host overload under a name a dedicated resolver owns: `lower(host_type)` reaches
 `resolveLowerUpper`, which returns `42883`. The same holds for a host function named after a
 built-in aggregate or window function. Operators reject the equivalent case (`42723`), casts too
-(`42710`): three rules for one situation.
+(`42710`): three rules for one situation. (Fixed in step 0: the resolver-owned overloads are
+reachable and the other-kind names are `42723`.)
 
 **6. Persistence already separates the two, and mostly harmlessly.** A persisted expression
 (`DEFAULT`, `CHECK`, generated column, view, index key, partial predicate) is SQL text resolved
@@ -215,7 +218,15 @@ so.
    does not preserve equality. S.
 2. **Plan-time constant.** A non-volatile call of constant arguments is a plan-time constant
    whatever its origin, so index bounds, GIN and GiST operands and estimator literals see through
-   it (fixes `inet_col = $1::cidr`). S.
+   it (fixes `inet_col = $1::cidr`). S. *Built 2026-12-09 (step 0)* as the built-in rule: a host
+   function, operator or registered cast not declared `volatile` (a `stable` one included, as a
+   stable built-in is) is part of a constant, so `addr << network($1)` takes a GiST bound
+   ([gin.md §6](gin.md)). The B-tree half is not built: a B-tree bound source is a literal, a
+   parameter, an outer or sibling column — never an evaluated call, for a built-in either
+   (`dec_col = $1::i32` and `k = abs($1)` take no bound) — so `inet_col = $1::cidr`, whose
+   parameter reaches the key through the call `inet($1)`, still takes none, while
+   `inet_col = '10.0.0.1'::cidr` folds to a constant and bounds already. Estimator literals do not
+   see through a call of any registrant either. §8 item 5.
 3. **One fold rule.** A call folds when it is immutable, for every registrant, under the fold's
    existing bounds (§4 D7). `traps` no longer gates folding; it stays the conjunct-order and
    pushdown fact of item 1. S, with corpus cost and `EXPLAIN` churn.
@@ -229,9 +240,17 @@ so.
 6. **Commutator and negator** on operators, read where `flipCompare`, `negateCompare` and the GIN
    `@>`/`<@` swap are hard-coded today. S–M.
 7. **An `EXPLAIN` label** (a name, or infix rendering for an operator). A host operator renders
-   `&&(a, b)` today. S.
+   `&&(a, b)` today. S. *Built 2026-12-09 (step 0)*: an operator renders infix with its symbol,
+   `(a && b)`, whoever registered it ([explain.md](explain.md)); a function renders by its name. No
+   separate label field is needed until prefix operators (§3.4 item 2) or a call whose SQL name
+   differs from its registration.
 8. **Collation by result type.** A text result derives its inputs' collation by its resolved type,
    not by catalog name (collation.md §1), for every registrant; `aggResultCollatable` likewise. S.
+   *Built 2026-12-09 (step 0)* for host registrations by their declared result type: a call whose
+   name and arity (an operator: symbol) have a host function, aggregate or operator declaring a
+   collatable result combines its arguments' derivations. Built-ins keep the catalog-name rule
+   unchanged; collation is derived over the parse tree, so "resolved" is approximated by the
+   declared results of the name's candidates of that arity, which is exact whenever they agree.
 9. **Dependency classes.** The argument-sensitive volatility and environment-data dependencies of
    index-dependencies.md (session time zone, a named zone and its tzdata, Unicode version pins), as
    declarable properties. M; a format change only if a host may record a new kind.
@@ -289,7 +308,9 @@ so.
    so preloaded ids stay constant and interning stays process-wide. M.
 3. **The reserved component.** Only `registerBuiltins` may register under the empty component, so a
    built-in's identity on disk stays what format.md already writes. The empty component is
-   rejected for host functions now (`WithComponentID("")` is accepted today). S.
+   rejected for host functions now (`WithComponentID("")` is accepted today). S. *Built 2026-12-09
+   (step 0)*: `WithComponentID("")` on a host function or aggregate is `22023` at registration, as
+   on a host type (operators and casts take their function's identity).
 4. **Collatable host types** (a `citext`): a `collatable` property of the `varbytes` class with its
    key image. Under D8 a case-insensitive `LIKE` for such a type comes from its collation, not an
    operator overload; whether jed's `LIKE` honors a collation's case rules is to be checked here.
@@ -318,11 +339,20 @@ so.
    window function under a scalar or set-returning function's name, is `42723` at registration
    (D10). A host overload of the same kind under a name a dedicated resolver owns (`lower(host_type)`)
    is reachable: when the resolver declines, resolution falls through to the registry's later
-   overloads, as for any name (D1).
+   overloads, as for any name (D1). *Built 2026-12-09*: one kind per name, built-in or host
+   ([extensibility.md §4.2](extensibility.md)); a resolver-owned name tries the resolver as written,
+   then the host functions, then the resolver over host arguments converted by their implicit casts
+   — a built-in operator's order (extensibility.md §4.2.2), which leaves every existing call as it
+   resolved.
 2. `hand_resolved_functions` lists every FROM-only name (`json_to_record`, `jsonb_to_record`,
    `json[b]_populate_record`, `jsonb_path_query_tz`); `isSetReturningName` is read from data.
+   *Built 2026-12-09*: catalog.toml also gains `hand_resolved_set_returning` (the hand-resolved
+   names that return a set), from which with the `[[set_returning]]` names every core reads its
+   set-returning names; `jsonb_path_query_tz` in a generation expression is now PostgreSQL's
+   `0A000`.
 3. `WithCrossCore` is recorded and never read; extensibility.md §10's taint is unbuilt. Either
-   build it or drop the field from the docs' promises.
+   build it or drop the field from the docs' promises. *Dropped 2026-12-09*: the field is gone from
+   every core's API and the docs; §10 stays as design, marked not built.
 
 ## 4. Decisions
 
@@ -569,7 +599,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 
 0. **Consistency fixes** (§3.8, §3.3 items 2, 7, 8): unreachable host overloads and one kind per
    name (D10), the reserved function component, the FROM-only names, plan-time constants,
-   collation by result type, the `EXPLAIN` label. No new API beyond the label.
+   collation by result type, the `EXPLAIN` label. No new API beyond the label. *Built 2026-12-09*
+   (corpus `types/host_consistency_jed.test`); `WithCrossCore` removed; the B-tree half of
+   plan-time constants left open (§8 item 5).
 1. **Declared properties** (§3.3 items 1, 3–6; §3.5 item 1), with D2 and D7. The built-ins' values
    come from the catalog fields they already have. D7 changes planner.md §3.7's admitted kinds to
    every immutable call and re-pins the corpus costs and `EXPLAIN` output that folding moves, the
@@ -608,3 +640,8 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 4. Whether to take PostgreSQL's preferred types in more categories after D9 (`timestamptz` in `D`,
    and `decimal` rather than `f64` in `N`, keeping arg-coercion.md §6's stance), so `abs(NULL)` and
    `date_trunc('day', $1)` resolve instead of `42725`. A behavior change, decided on its own.
+5. Whether a B-tree key bound takes a plan-time-constant *expression* as its source, evaluated once
+   at scan open (PostgreSQL's runtime index keys), for every registrant. Today a bound source is a
+   literal, a parameter, an outer or a sibling column, so `inet_col = $1::cidr` (the key compared
+   to `inet($1)`), `dec_col = $1::i32` and `k = abs($1)` scan in full. Taking it moves built-in plans
+   and costs too, so it is decided on its own, not as step 0's host-symmetry fix (§3.3 item 2).

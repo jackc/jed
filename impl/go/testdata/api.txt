@@ -494,7 +494,6 @@ method (*HostAggregate) WithFinal(HostAggregateFinal) *HostAggregate
 method (*HostAggregate) WithInitial(Value) *HostAggregate
 method (*HostFunction) WithComponentID(string) *HostFunction
 method (*HostFunction) WithCost(int64) *HostFunction
-method (*HostFunction) WithCrossCore(bool) *HostFunction
 method (*HostFunction) WithSemanticVersion(uint32) *HostFunction
 method (*HostFunction) WithVolatility(Volatility) *HostFunction
 method (*HostType) BoolValue(bool) Value

@@ -40,7 +40,6 @@ func Register(b *jed.EnvironmentBuilder) error {
 	for _, f := range functions() {
 		hf := jed.NewHostFunction(f.name, f.args, f.result, f.kernel).
 			WithVolatility(jed.VolatilityImmutable).
-			WithCrossCore(true).
 			WithComponentID(ComponentID + "/" + f.name + "(" + strings.Join(f.args, ",") + ")")
 		if err := b.RegisterFunction(hf); err != nil {
 			return err

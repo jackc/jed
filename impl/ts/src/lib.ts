@@ -1120,6 +1120,8 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "host.builtin_casts",
   // A host function's json, jsonb or jsonpath parameter (host-types.md §2.2).
   "host.json_args",
+  // A host registration behaves as jed's own (builtin-registration.md §7 step 0).
+  "host.registration_consistency",
   // The `# attach: <name>` directive attaches a fresh empty read-write in-memory database to the
   // running handle before the records run, so the corpus can populate + join across attachments
   // (spec/design/attached-databases.md §6). In-memory attachments cannot survive the disk reopen, so

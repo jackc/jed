@@ -66,7 +66,6 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
         let id = format!("{COMPONENT_ID}/{}({})", f.name, f.args.join(","));
         let hf = HostFunction::new(f.name, f.args, f.result, f.kernel)
             .volatility(Volatility::Immutable)
-            .cross_core(true)
             .component_id(id);
         b = b.register_function(hf)?;
     }

@@ -65,6 +65,7 @@ pub(crate) fn host_call_node(
             args,
             result: f.result.clone(),
             op_right,
+            volatile: f.volatility == crate::extension::Volatility::Volatile,
         },
         sig_resolved(registry, &f.result),
     )
@@ -512,18 +513,21 @@ pub(crate) fn is_hand_resolved_name(name: &str) -> bool {
 }
 
 /// Resolve a call of a resolver-routed built-in function (`args` after `host_slot_args`) by
-/// `dispatch`, its dedicated resolver, over the arguments as written, then, when that declines them,
-/// once more with each host argument converted through its one implicit cast into a built-in type:
-/// host-types.md §5.2 "A resolver-routed function's argument". Such a function has no catalog rows
-/// to name a family, so every built-in type is one; the first error stands when the retry fails
-/// too. Its own never-inlined frame, off the recursive path of a call without host casts
-/// registered (spec/design/cost.md §7.1).
+/// `dispatch`: over the arguments as written (`None`; its dedicated resolver, then the host
+/// functions of the name — [`resolve_host_overloaded_call`](super::resolve_host_overloaded_call)),
+/// then, when that declines them, once more by the resolver alone with each host argument converted
+/// through its one implicit cast into a built-in type (`Some`): host-types.md §5.2 "A
+/// resolver-routed function's argument" — the order of a built-in operator's steps
+/// (extensibility.md §4.2.2). Such a function has no catalog rows to name a family, so every
+/// built-in type is one; the first error stands when the retry fails too. Its own never-inlined
+/// frame, off the recursive path of a call without host casts registered (spec/design/cost.md
+/// §7.1).
 #[inline(never)]
 pub(crate) fn resolve_hand_routed_call(
     scope: &Scope,
     name: &str,
     args: &[Expr],
-    dispatch: &dyn Fn(&[Expr], &mut AggCtx, &mut ParamTypes) -> Result<(RExpr, ResolvedType)>,
+    dispatch: &OperandResolver,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
@@ -533,10 +537,63 @@ pub(crate) fn resolve_hand_routed_call(
         OperandStepForm::Call(name.to_string()),
         &operands,
         &any_builtin_family,
-        &|ops, agg, params| dispatch(ops.unwrap_or(args), agg, params),
+        dispatch,
         agg,
         params,
     )
+}
+
+/// Match a call against the host functions of its name alone, as [`resolve_scalar_func`] matches
+/// its host half (extensibility.md §4.2): an exact signature, the argument-coercion pass, then the
+/// bare-string-literal retry. It serves a name a dedicated resolver owns once that resolver
+/// declines the call ([`resolve_host_overloaded_call`](super::resolve_host_overloaded_call)).
+/// `None` when none matches, and for a call no host function can take (named arguments, `*`,
+/// `VARIADIC`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_host_function_call(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    arg_names: Option<&[Option<String>]>,
+    star: bool,
+    variadic: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(RExpr, ResolvedType)>> {
+    if star || variadic || arg_names.is_some_and(|n| n.iter().any(Option::is_some)) {
+        return Ok(None);
+    }
+    let registry = host_registry(scope);
+    let ids: Vec<usize> = registry
+        .overloads(name, args.len())
+        .map(|(id, _)| id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let mut rargs = Vec::with_capacity(args.len());
+    let mut tys = Vec::with_capacity(args.len());
+    for a in args {
+        let (r, t) = resolve_arg(scope, a, None, agg, params)?;
+        rargs.push(r);
+        tys.push(t);
+    }
+    if let Some(id) = host_exact_match(registry, &ids, &tys) {
+        params.attempt_unsafe = true;
+        return Ok(Some(host_call_node(registry, id, name, rargs, false)));
+    }
+    if let Some(r) = resolve_coerced_host_call(
+        scope, name, args, &ids, &mut rargs, &tys, false, agg, params,
+    )? {
+        return Ok(Some(r));
+    }
+    if let Some(literals) = bare_string_literals(args) {
+        return resolve_host_literal_call(
+            scope, name, args, &ids, rargs, &tys, &literals, false, agg, params,
+        );
+    }
+    Ok(None)
 }
 
 /// The slot family of a resolver-routed function's argument: every built-in type.
@@ -634,7 +691,7 @@ pub(crate) fn host_families_cast<'r>(
 
 /// Whether a built-in resolution error says the operand types do not fit the operator (so a host
 /// operator may still match), not that an operand itself is wrong.
-fn is_operator_mismatch(err: &EngineError) -> bool {
+pub(crate) fn is_operator_mismatch(err: &EngineError) -> bool {
     matches!(
         err.state,
         SqlState::UndefinedFunction | SqlState::DatatypeMismatch | SqlState::AmbiguousFunction
@@ -1413,4 +1470,94 @@ pub(crate) fn host_call_elements(
         lbounds: a.lbounds,
         elements,
     }))
+}
+
+/// Registration rules of builtin-registration.md §7 step 0 the corpus and the public API cannot
+/// reach (CLAUDE.md §7): jed's own function kinds are disjoint (D10), and a host call is a plan-time
+/// constant by its volatility (§3.3 item 2). The public half is tests/host_registration.rs. Mirrors
+/// impl/go/host_registration_test.go.
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    use crate::extension::{HostFunction, Volatility};
+
+    /// jed's own catalog gives no name two kinds (D10), and every name a built-in data list holds
+    /// has a kind.
+    #[test]
+    fn builtin_func_kinds_disjoint() {
+        let mut names: BTreeSet<String> = BTreeSet::new();
+        names.extend(AGGREGATES.iter().map(|a| a.surface.to_ascii_lowercase()));
+        names.extend(WINDOWS.iter().map(|w| w.surface.to_ascii_lowercase()));
+        names.extend(SET_RETURNING.iter().map(|d| d.name.to_string()));
+        names.extend(
+            OPERATORS
+                .iter()
+                .filter(|o| o.kind == "function")
+                .map(|o| o.name.to_string()),
+        );
+        names.extend(
+            crate::operators::HAND_RESOLVED_FUNCTIONS
+                .iter()
+                .map(|n| n.to_string()),
+        );
+        for n in &names {
+            let kinds = [
+                is_window_only_name(n),
+                is_aggregate_name(n),
+                is_set_returning_name(n),
+                is_scalar_func_name(n),
+            ]
+            .iter()
+            .filter(|k| **k)
+            .count();
+            assert!(kinds <= 1, "built-in name {n} has {kinds} kinds");
+            assert!(
+                builtin_func_kind(n).is_some(),
+                "built-in name {n} has no kind"
+            );
+        }
+        for n in crate::operators::HAND_RESOLVED_SET_RETURNING {
+            assert_eq!(
+                builtin_func_kind(n),
+                Some(FuncKind::SetReturning),
+                "{n}: want set-returning"
+            );
+        }
+    }
+
+    /// A host call of constant arguments is a plan-time constant unless declared volatile — the
+    /// built-in rule (only a volatile built-in is excluded), so a stable host call is one too
+    /// (builtin-registration.md §3.3 item 2).
+    #[test]
+    fn host_call_plan_time_constant_by_volatility() {
+        for (v, want) in [
+            (Volatility::Immutable, true),
+            (Volatility::Stable, true),
+            (Volatility::Volatile, false),
+        ] {
+            let f = HostFunction::new(
+                "hf",
+                vec![ScalarType::Int64],
+                ScalarType::Int64,
+                Box::new(|args: &[Value]| Ok(args[0].clone())),
+            )
+            .volatility(v);
+            let env = crate::Environment::builder()
+                .register_function(f)
+                .expect("register hf")
+                .build();
+            let reg = env.functions();
+            let (call, _) = host_call_node(reg, 0, "hf", vec![RExpr::Param(0)], false);
+            assert_eq!(
+                rexpr_is_constant(&call),
+                want,
+                "volatility {v:?} over a parameter"
+            );
+            let (col, _) = host_call_node(reg, 0, "hf", vec![RExpr::Column(0)], false);
+            assert!(
+                !rexpr_is_constant(&col),
+                "volatility {v:?} over a column: constant, want not"
+            );
+        }
+    }
 }

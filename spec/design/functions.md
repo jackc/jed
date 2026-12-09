@@ -521,7 +521,12 @@ fixed output `column` name with its `column_source`, and `null = "empty_on_null"
 the `anyarray` argument" — `unnest`, the polymorphic SRF, [array-functions.md §9](array-functions.md)).
 Like the aggregate dispatch, the resolve path is hand-written per core (dispatched by name —
 `generate_series` and `unnest` branches); the catalog row is the shared registry data
-(CLAUDE.md §5). The codegen emits a `SET_RETURNING` descriptor table per core (a §8 drift
+(CLAUDE.md §5). The set-returning functions resolved by hand with no row of their own
+(`json[b]_to_recordset`, `json[b]_populate_recordset`, `jsonb_path_query_tz`, …) are listed in
+catalog.toml's `hand_resolved_set_returning`; with the `[[set_returning]]` names they are every
+built-in set-returning name, read from data wherever a core asks (a generation expression's
+`0A000`, the one-kind-per-name rule of [extensibility.md §4.2](extensibility.md)). The codegen
+emits a `SET_RETURNING` descriptor table per core (a §8 drift
 test cross-checks it), and `verify.rb` validates the array on its own branch (`promote`
 there requires each operand family to have a promotion rule — an SRF widens its *own* args
 among themselves, it never compares two families, the one divergence from the operator

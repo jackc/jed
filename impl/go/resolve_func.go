@@ -3800,8 +3800,76 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 }
 
 // resolveFuncCallDispatch is resolveFuncCall past its aggregate-only modifier checks and the host
-// slot conversion: the per-name dispatch.
+// slot conversion: the per-name dispatch. A scalar call whose name a dedicated resolver owns tries
+// that resolver first, over the arguments as written, as jed's registrations precede a host's
+// (builtin-registration.md D1); when it declines the call (an operator mismatch: 42883, 42804 or
+// 42725), the host functions of the name are matched as any host function is
+// (resolveHostFunctionCall); when none matches, the resolver runs once more over the host arguments
+// converted into its catalog rows' slots (hostSlotConvert, which hostSlotArgs skipped because the
+// name has host functions); and failing that the resolver's first error stands — a built-in
+// operator's steps (extensibility.md §4.2 "A name a dedicated resolver owns", §4.2.2). A
+// hand-routed name leaves the conversion to resolveHandRoutedCall's retry.
 func resolveFuncCallDispatch(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	if isAgg || !hostRegistryOf(s).hasFunction(fc.Name) {
+		return resolveFuncCallBuiltinFirst(s, fc, isAgg, ag, params)
+	}
+	m := markProbe(ag, params)
+	r, t, err := resolveFuncCallByName(s, fc, false, ag, params)
+	if err == errGenericFuncCall {
+		return resolveGenericFuncCall(s, fc, ag, params)
+	}
+	if err == nil || !isOperatorMismatch(err) {
+		return r, t, err
+	}
+	rewindProbe(ag, params, m)
+	if hr, ht, ok, herr := resolveHostFunctionCall(s, fc, ag, params); herr != nil || ok {
+		return hr, ht, herr
+	}
+	rewindProbe(ag, params, m)
+	if !isHandResolvedName(fc.Name) {
+		if conv := hostSlotConvert(s, fc, ag, params); conv != fc {
+			if cr, ct, cerr := resolveFuncCallBuiltinFirst(s, conv, false, ag, params); cerr == nil {
+				return cr, ct, nil
+			}
+			rewindProbe(ag, params, m)
+		}
+	}
+	return nil, resolvedType{}, err
+}
+
+// resolveFuncCallBuiltinFirst is resolveFuncCallDispatch without the host functions of a name a
+// dedicated resolver owns: the resolver's outcome stands.
+func resolveFuncCallBuiltinFirst(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	r, t, err := resolveFuncCallByName(s, fc, isAgg, ag, params)
+	if err == errGenericFuncCall {
+		return resolveGenericFuncCall(s, fc, ag, params)
+	}
+	return r, t, err
+}
+
+// errGenericFuncCall is resolveFuncCallByName's report that no dedicated resolver owns the call: the
+// catalog's scalar rows and the host functions resolve it (resolveGenericFuncCall).
+var errGenericFuncCall = errors.New("no dedicated resolver")
+
+// resolveGenericFuncCall resolves a call no dedicated resolver owns: a built-in scalar function or a
+// host-registered one (extensibility.md §4.2 — a host-only name routes here too; resolveScalarFunc
+// tries the built-in catalog first, then the host registry). Host functions are positional-only, so
+// rejectNamed applies to them as well.
+func resolveGenericFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	name := fc.Name
+	if isScalarFuncName(name) || s.catalog.session.env.hosts.hasFunction(name) {
+		if err := rejectNamed(name, fc.ArgNames); err != nil {
+			return nil, resolvedType{}, err
+		}
+		return resolveScalarFunc(s, fc, ag, params)
+	}
+	return nil, resolvedType{}, newError(UndefinedFunction, "function does not exist: "+fc.Name).
+		hinted(hintFunctionNoMatch)
+}
+
+// resolveFuncCallByName is the per-name dispatch to the dedicated resolvers (and the aggregates);
+// errGenericFuncCall when none owns the call.
+func resolveFuncCallByName(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
 	name := fc.Name
 	// merge_action() reads the action slot of a MERGE's RETURNING scope — here, or an enclosing level
 	// for a sublink in the list (spec/design/merge.md §7); anywhere else it is 42601.
@@ -4128,17 +4196,7 @@ func resolveFuncCallDispatch(s *scope, fc *funcCallExpr, isAgg bool, ag *aggCtx,
 		}
 		return resolveBinary(s, &binaryExpr{Op: opMod, Lhs: *fc.Args[0], Rhs: *fc.Args[1]}, ag, params)
 	}
-	// A built-in scalar function OR a host-registered one (extensibility.md §4.2 — a host-only name
-	// routes here too; resolveScalarFunc tries the built-in catalog first, then the host registry).
-	// Host functions are positional-only, so rejectNamed applies to them as well.
-	if isScalarFuncName(name) || s.catalog.session.env.hosts.hasFunction(name) {
-		if err := rejectNamed(name, fc.ArgNames); err != nil {
-			return nil, resolvedType{}, err
-		}
-		return resolveScalarFunc(s, fc, ag, params)
-	}
-	return nil, resolvedType{}, newError(UndefinedFunction, "function does not exist: "+fc.Name).
-		hinted(hintFunctionNoMatch)
+	return nil, resolvedType{}, errGenericFuncCall
 }
 
 // rejectNamed errors 42883 if any argument is named — named notation is valid only for a function

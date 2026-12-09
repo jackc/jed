@@ -20,15 +20,15 @@
 //     rows and replays the row-at-a-time evaluation against it, so cost, error order, and results are
 //     identical to batch-of-one by construction.
 //
-// `volatility` and `crossCore` are RECORDED forward-compat (only "immutable" will later admit
-// constant-folding / index-backing; `crossCore` governs the §10 determinism ledger — jed has no
-// runtime taint yet, for floats or anything). `cost` IS enforced: the declared static weight
-// (cost.md §6 design (a)) is charged per call.
+// `volatility` is read by the planner (folding, index admission, plan-time constants, batch
+// prefetch). `cost` IS enforced: the declared static weight (cost.md §6 design (a)) is charged per
+// call. extensibility.md §10's cross-core declaration and its taint are design only, not built, so
+// the API has no such declaration.
 
 import { type EngineError, engineError } from "./errors.ts";
-import type { HostAggEntry } from "./host_aggregate.ts";
+import { checkComponentId, checkNameKind, type HostAggEntry } from "./host_aggregate.ts";
 import { type CastEntry, CastIndex, lookupPreloadedCast } from "./cast_registry.ts";
-import type { ScalarType, Type } from "./types.ts";
+import { isTextLike, type ScalarType, type Type } from "./types.ts";
 import { Decimal } from "./decimal.ts";
 import { byteaValue, decimalValue, float64Value, type Value } from "./value.ts";
 import { readHostJsonValue } from "./store.ts";
@@ -117,8 +117,8 @@ function coercesValue(t: ScalarType, v: Value): boolean {
 }
 
 // The spec a host passes to EnvironmentBuilder.registerFunction. `argTypes`/`result` are canonical
-// ScalarType names ("i64", "text", …) or the names of registered host types (host-types.md §2). Optional fields default to safe values (Volatile, not
-// cross-core, unit cost) — matching Rust/Go so a function registered identically on every core
+// ScalarType names ("i64", "text", …) or the names of registered host types (host-types.md §2). Optional fields default to safe values (Volatile,
+// unit cost) — matching Rust/Go so a function registered identically on every core
 // accrues the same cost.
 export interface HostFunctionSpec {
   name: string;
@@ -132,7 +132,6 @@ export interface HostFunctionSpec {
   batchKernel?: HostBatchKernel;
   laneKernel?: HostLaneKernel;
   volatility?: Volatility;
-  crossCore?: boolean;
   cost?: bigint;
   // The COMPONENT IDENTITY (extensibility.md §7, delivery step 4) — a stable string the host chooses
   // (e.g. "com.example.geo/geo_hash") that names this function's *implementation* independently of its
@@ -140,7 +139,8 @@ export interface HostFunctionSpec {
   // the function in a PERSISTED index expression (§8.1), where it + semanticVersion form the resolved
   // dependency the file records and re-checks on reopen. Two registrations of the same SQL
   // name+signature but a different componentId are different implementations (a mismatch on reopen
-  // makes a dependent index unusable, never a silent stale-key read).
+  // makes a dependent index unusable, never a silent stale-key read). The empty identity is reserved
+  // for jed's own registrations: registering it fails with 22023.
   componentId?: string;
   // The SEMANTIC VERSION (extensibility.md §7) — bump it whenever a change to the function's results
   // would invalidate values/keys derived from it (a changed formula, a bug fix). A dependent index
@@ -155,7 +155,6 @@ export class HostFuncEntry {
   readonly argTypes: HostSig[];
   readonly result: HostSig;
   readonly volatility: Volatility;
-  readonly crossCore: boolean;
   readonly cost: bigint;
   // The host's stable component identity at registration, or null for an ad-hoc-query-only function
   // (extensibility.md §7, step 4). Required to back a persisted index (§8.1).
@@ -209,7 +208,6 @@ export class HostFuncEntry {
     this.argTypes = argTypes;
     this.result = result;
     this.volatility = spec.volatility ?? "volatile";
-    this.crossCore = spec.crossCore ?? false;
     this.cost = cost;
     this.componentId = spec.componentId ?? null;
     this.semanticVersion = spec.semanticVersion ?? 0;
@@ -438,12 +436,14 @@ export function coerceSigArg(t: HostSig, v: Value): Value {
 
 // newHostFunction validates a host scalar-function registration against the functions already
 // registered (`existing`) and returns its defaults-resolved entry — the check behind
-// EnvironmentBuilder.registerFunction (spec/design/environment.md §5). Throws on a negative cost or not
-// exactly one of kernel / batchKernel / laneKernel (22023), an unknown argument/result type (42704), a
-// lane kernel over a type with no lane form (22023), or a second
-// function with an identical (name, argTypes) signature or a host aggregate's name (42723 —
-// signature-level, not name-level: a host may overload a name across argument types, §4.2). A signature that shadows a built-in is
-// accepted but never reached (built-ins win).
+// EnvironmentBuilder.registerFunction (spec/design/environment.md §5). Throws on a negative cost, an
+// empty component identity (reserved for jed's own registrations) or not exactly one of kernel /
+// batchKernel / laneKernel (22023), an unknown argument/result type (42704), a lane kernel over a
+// type with no lane form (22023), or a second function with an identical (name, argTypes) signature
+// or a name of another kind — a built-in or host aggregate's, a built-in window or set-returning
+// function's (42723 — signature-level otherwise: a host may overload a name across argument types, a
+// built-in function's name included, §4.2). A signature that shadows a built-in is accepted but never
+// reached (built-ins win).
 export function newHostFunction(
   existing: readonly HostFuncEntry[],
   types: readonly HostTypeEntry[],
@@ -457,6 +457,7 @@ export function newHostFunction(
       "invalid_parameter_value",
       `host function ${name}: cost must be non-negative`,
     );
+  checkComponentId("host function", name, spec.componentId);
   const kernel = spec.kernel ?? null;
   const batchKernel = spec.batchKernel ?? null;
   const laneKernel = spec.laneKernel ?? null;
@@ -486,12 +487,15 @@ export function newHostFunction(
     );
   }
   const laneForms = laneKernel === null ? null : resolveLaneForms(name, argTypes, result);
-  // A host aggregate's name is an aggregate's (extensibility.md §4.2.3): no function may take it.
-  if (aggregateNames.includes(name))
-    throw engineError(
-      "duplicate_function",
-      `host function ${name}: a host aggregate has this name`,
-    );
+  // One kind per name (builtin-registration.md D10): no host function under a built-in or host
+  // aggregate's, a window function's or a set-returning function's name.
+  checkNameKind(
+    "host function",
+    name,
+    "scalar",
+    aggregateNames,
+    existing.map((g) => g.name),
+  );
   for (const g of existing)
     if (g.name === name && sameSig(g.argTypes, argTypes))
       throw engineError(
@@ -509,6 +513,12 @@ export function newHostFunction(
     laneKernel,
     laneForms,
   );
+}
+
+// sigCollatable reports a signature type that carries a collation (text or bpchar, collation.md §1);
+// a host type carries none.
+function sigCollatable(t: HostSig): boolean {
+  return typeof t === "string" && isTextLike(t);
 }
 
 // HostFunctions is the immutable set of host scalar functions an Environment carries
@@ -546,6 +556,27 @@ export class HostFunctions {
     this.castIndex = new CastIndex(casts);
     this.operators = operators;
     this.aggregates = aggregates;
+  }
+
+  // functionResultCollatable reports whether a host function of this name and arity declares a
+  // collatable result (collation.md §1 "Function results": its call carries its arguments'
+  // collation).
+  functionResultCollatable(name: string, arity: number): boolean {
+    return this.functions.some(
+      (f) => f.name === name && f.argTypes.length === arity && sigCollatable(f.result),
+    );
+  }
+
+  // aggregateResultCollatable is functionResultCollatable for the host aggregates.
+  aggregateResultCollatable(name: string, arity: number): boolean {
+    return this.aggregates.some(
+      (a) => a.name === name && a.argTypes.length === arity && sigCollatable(a.result),
+    );
+  }
+
+  // operatorResultCollatable is functionResultCollatable for the host operators of a symbol.
+  operatorResultCollatable(symbol: string): boolean {
+    return this.operatorsFor(symbol).some((o) => sigCollatable(this.functionAt(o.fn).result));
   }
 
   // isAggregate reports whether a host aggregate of this name is registered — the classification

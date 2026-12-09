@@ -1652,7 +1652,11 @@ func renderRExpr(e *rExpr) string {
 		return explainExprCall(explainScalarFunc(e.sfunc), e.sargs)
 	case reHostFunc:
 		// The host function name is carried on the node (cText) so EXPLAIN renders it without the
-		// registry (extensibility.md §5.1).
+		// registry (extensibility.md §5.1). A host operator renders infix with its symbol, as a
+		// built-in operator does (extensibility.md §4.2.2).
+		if e.hostOp && len(e.sargs) == 2 {
+			return hostOperatorText(e.cText, renderRExpr(e.sargs[0]), renderRExpr(e.sargs[1]))
+		}
 		return explainExprCall(e.cText, e.sargs)
 	case reArrayFunc:
 		return explainExprCall(explainArrayFunc(e.afunc), e.sargs)

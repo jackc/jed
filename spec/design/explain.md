@@ -209,7 +209,10 @@ The verbose printer consumes resolved expressions, not source text, after plan-t
 `(#1 = 6)`; a folded array prints as its text literal, `'{1,5}'`), and a conjunct that folding drops
 (`1 = 1 AND …`) is absent from both `filter=<expr>` and the `conjuncts=N` count. It uses zero-based column slots
 (`#0`), `outer(level,index)`, one-based parameters (`$1`), lowercase function/operator names,
-canonical quoted constants, and full parentheses around compound operators. It prints every
+canonical quoted constants, and full parentheses around compound operators. An operator renders
+infix with its symbol, `(<l> <op> <r>)`, whoever registered it: a host operator
+([extensibility.md](extensibility.md) §4.2.2) prints `(#1 << '10.0.0.0/8')` as a built-in operator
+does, and a host function call prints as `name(args)`. It prints every
 resolved expression variant explicitly; adding a new resolved variant without a printer arm is a
 core implementation error, not a generic fallback string. This makes aliases, whitespace, and
 parser spelling irrelevant while keeping structure byte-assertable. SQL/JSON query functions spell

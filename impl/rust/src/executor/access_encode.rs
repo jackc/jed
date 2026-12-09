@@ -5468,7 +5468,7 @@ pub(crate) fn rexpr_is_sibling_expression(e: &RExpr, col_ok: &dyn Fn(usize) -> b
 }
 
 /// Is `e` evaluable once before the scan — reading only the columns `col_ok` admits, outer columns
-/// when `outer`, literals, params, and pure (non-volatile, non-host) operations over them?
+/// when `outer`, literals, params, and non-volatile operations over them, built-in or host?
 pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: bool) -> bool {
     match e {
         RExpr::Column(i) => col_ok(*i),
@@ -5483,10 +5483,10 @@ pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: 
         // zone) — conservatively not a "constant", so no plan-time consumer ever evaluates it
         // without a live statement environment (date.md §6).
         RExpr::DateClock { .. } => false,
-        // A host function is conservatively NEVER constant (extensibility.md §4.2): it may be
-        // volatile, and this slice folds none, so it must not be treated as a literal for
-        // estimator selectivity nor as a one-time constant operand for a GiST/GIN index match.
-        RExpr::HostFunc { .. } => false,
+        // A host function, operator or registered cast is a plan-time constant over constant
+        // arguments exactly as a built-in call is: unless it is declared volatile (planner.md §3.7,
+        // builtin-registration.md §3.3 item 2).
+        RExpr::HostFunc { volatile: true, .. } => false,
         // A volatile built-in (entropy, the per-call clock, the sequence functions) yields a new
         // value per evaluation, so it is never a one-time constant: an index operand built from it
         // would be evaluated once for the gather and again per row by the residual (gin.md §6).
@@ -5576,6 +5576,7 @@ pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: 
         | RExpr::GreatestLeast { args, .. }
         | RExpr::NullIf { args, .. }
         | RExpr::ScalarFunc { args, .. }
+        | RExpr::HostFunc { args, .. }
         | RExpr::EnumFunc { args, .. }
         | RExpr::ArrayFunc { args, .. }
         | RExpr::RangeFunc { args, .. }

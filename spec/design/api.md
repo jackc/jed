@@ -1646,13 +1646,15 @@ synchronous core that the worker configures.
 
 - **Register.** A function carries a name (taken **verbatim**, never folded — register a lowercase
   name to make it callable with a bare spelling, grammar.md §3), an exact scalar argument signature, a scalar result type,
-  a kernel, and three declarations: **`volatility`** (`immutable`/`stable`/`volatile`, recorded
-  forward-compat — not yet enforced), **`cross_core`** (recorded — governs the future determinism
-  ledger; jed has no runtime taint yet), and **`cost`** (a non-negative declared static weight,
-  cost.md §6 design (a)). Registration errors: a negative cost is `22023`; an unknown type name is
-  `42704` (Go/TS, which name types by string); a second function with an **identical** `(name,
-  arg-types)` signature is `42723` (signature-level — a host may overload a name across argument
-  types).
+  a kernel, and two declarations: **`volatility`** (`immutable`/`stable`/`volatile`: an immutable
+  call of constants folds and may back an index, a non-volatile one over constants or parameters is
+  a plan-time constant — extensibility.md §4.2) and **`cost`** (a non-negative declared static
+  weight, cost.md §6 design (a)). There is no cross-core declaration (extensibility.md §10 is design,
+  not built). Registration errors: a negative cost or an empty component identity is `22023`; an
+  unknown type name is `42704` (Go/TS, which name types by string); a second function with an
+  **identical** `(name, arg-types)` signature, or a name of another kind (a built-in or host
+  aggregate's, a window function's, a set-returning function's), is `42723` (signature-level — a
+  host may overload a name across argument types).
 - **Batch kernels.** A function may instead carry a **batch kernel** — column-major arguments
   (`args[j][i]` is argument `j` of row `i`, never NULL) in, one appended result per row out; on
   error, the count of results appended is the failing row (extensibility.md §4.2.1). Where the

@@ -71,29 +71,127 @@ pub(crate) fn resolve_func_call(
     let args = slot_args.as_deref().unwrap_or(args);
     // A resolver-routed function converts a host argument by a retry once its resolution as
     // written declines (host-types.md §5.2 "A resolver-routed function's argument").
+    // The as-written attempt tries the host functions of the name once its resolver declines; the
+    // converted retry is the resolver's alone.
     if !is_agg && is_hand_resolved_name(&lname) && casts_host_to_builtin(host_registry(scope)) {
         return resolve_hand_routed_call(
             scope,
             &lname,
             args,
-            &|a, agg, params| {
-                resolve_func_call_dispatch(
-                    scope, name, a, arg_names, star, distinct, filter, agg_order, variadic, is_agg,
-                    agg, params,
-                )
+            &|conv, agg, params| match conv {
+                None if host_registry(scope).has_function(name) => resolve_host_overloaded_call(
+                    scope, name, args, arg_names, star, distinct, filter, agg_order, variadic, agg,
+                    params,
+                ),
+                _ => resolve_func_call_dispatch(
+                    scope,
+                    name,
+                    conv.unwrap_or(args),
+                    arg_names,
+                    star,
+                    distinct,
+                    filter,
+                    agg_order,
+                    variadic,
+                    is_agg,
+                    agg,
+                    params,
+                    None,
+                ),
             },
             agg,
             params,
         );
     }
+    if !is_agg && host_registry(scope).has_function(&lname) {
+        return resolve_host_overloaded_call(
+            scope, name, args, arg_names, star, distinct, filter, agg_order, variadic, agg, params,
+        );
+    }
     resolve_func_call_dispatch(
         scope, name, args, arg_names, star, distinct, filter, agg_order, variadic, is_agg, agg,
-        params,
+        params, None,
     )
 }
 
+/// A scalar call of a name with host functions: a name a dedicated resolver owns tries that
+/// resolver first, over the arguments as written, as jed's registrations precede a host's
+/// (builtin-registration.md D1); when it declines the call (an operator mismatch: `42883`, `42804`
+/// or `42725`), the host functions of the name are matched as any host function is
+/// ([`resolve_host_function_call`]); when none matches, the resolver runs once more over the host
+/// arguments converted into its catalog rows' slots ([`host_slot_convert`], which
+/// [`host_slot_args`] skipped because the name has host functions); and failing that the
+/// resolver's first error stands — a built-in operator's steps (extensibility.md §4.2 "A name a
+/// dedicated resolver owns", §4.2.2). A hand-routed name leaves the conversion to
+/// [`resolve_hand_routed_call`]'s retry. A name no dedicated resolver owns resolves as before
+/// ([`resolve_scalar_func`] tries the built-in catalog, then the host functions). Its own
+/// never-inlined frame, off the recursive path of a call of a name with no host functions.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_host_overloaded_call(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    arg_names: Option<&[Option<String>]>,
+    star: bool,
+    distinct: bool,
+    filter: Option<&Expr>,
+    agg_order: Option<&[OrderKey]>,
+    variadic: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let m = mark_probe(agg, params);
+    let generic = std::cell::Cell::new(false);
+    let first = resolve_func_call_dispatch(
+        scope,
+        name,
+        args,
+        arg_names,
+        star,
+        distinct,
+        filter,
+        agg_order,
+        variadic,
+        false,
+        agg,
+        params,
+        Some(&generic),
+    );
+    if generic.get() {
+        // No dedicated resolver owns the call: the built-in scalar rows, then the host functions.
+        reject_named(name, arg_names)?;
+        return resolve_scalar_func(scope, name, args, star, agg, params);
+    }
+    let err = match first {
+        Err(err) if is_operator_mismatch(&err) => err,
+        r => return r,
+    };
+    rewind_probe(agg, params, &m);
+    if let Some(r) =
+        resolve_host_function_call(scope, name, args, arg_names, star, variadic, agg, params)?
+    {
+        return Ok(r);
+    }
+    rewind_probe(agg, params, &m);
+    if !is_hand_resolved_name(name)
+        && let Some(conv) = host_slot_convert(scope, name, args, star, agg, params)
+    {
+        if let Ok(r) = resolve_func_call_dispatch(
+            scope, name, &conv, arg_names, star, distinct, filter, agg_order, variadic, false, agg,
+            params, None,
+        ) {
+            return Ok(r);
+        }
+        rewind_probe(agg, params, &m);
+    }
+    Err(err)
+}
+
 /// [`resolve_func_call`] past its aggregate-only modifier checks and the host slot conversion: the
-/// per-name dispatch.
+/// per-name dispatch to the dedicated resolvers (and the aggregates), then the generic scalar path.
+/// With `generic` set, a call no dedicated resolver owns is not resolved: `generic` is set to `true`
+/// and the (placeholder) error is the caller's to discard ([`resolve_host_overloaded_call`]).
 #[allow(clippy::too_many_arguments)]
 fn resolve_func_call_dispatch(
     scope: &Scope,
@@ -108,6 +206,7 @@ fn resolve_func_call_dispatch(
     is_agg: bool,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
+    generic: Option<&std::cell::Cell<bool>>,
 ) -> Result<(RExpr, ResolvedType)> {
     let lname = name.to_string();
     // `merge_action()` reads the action slot of a MERGE's RETURNING scope — here, or an enclosing
@@ -509,6 +608,10 @@ fn resolve_func_call_dispatch(
             ));
         }
         return resolve_binary(scope, BinaryOp::Mod, &args[0], &args[1], agg, params);
+    }
+    if let Some(g) = generic {
+        g.set(true);
+        return Err(no_func_overload(name));
     }
     // A built-in scalar function OR a host-registered one (extensibility.md §4.2 — a host-only name
     // routes here too; `resolve_scalar_func` tries the built-in catalog first, then the host
@@ -3966,6 +4069,14 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             ..
         } => binary(&args[0], "||", &args[1]),
         RExpr::ScalarFunc { func, args, .. } => explain_call(explain_scalar_func(*func), args),
+        // A host operator renders infix with its symbol, as a built-in operator does
+        // (extensibility.md §4.2.2); a host function call by its name (§5.1).
+        RExpr::HostFunc {
+            name,
+            args,
+            op_right: Some(_),
+            ..
+        } if args.len() == 2 => binary(&args[0], name, &args[1]),
         RExpr::HostFunc { name, args, .. } => explain_call(name, args),
         RExpr::ArrayFunc { func, args } => explain_call(explain_array_func(func), args),
         RExpr::RangeFunc { func, args } => explain_call(explain_range_func(*func), args),
@@ -8792,8 +8903,11 @@ pub(crate) enum Deriv {
 /// general rule: a scalar function whose catalog result is `text` ([`function_result_collatable`]), a
 /// cast to text, the `CASE` results, `COALESCE` / `GREATEST` / `LEAST`, an input-typed aggregate or
 /// window function ([`agg_result_collatable`]), and a scalar subquery (its output column, implicit).
-/// A literal and every other shape derive `None` (no collation — takes a neighbour's). A persisted
-/// index expression's scope (`storage_collation`) keeps the earlier rule (column, `COLLATE`, `||`).
+/// A host function, aggregate or operator does so by its declared result type (collation.md §1
+/// "Function results"): when a host registration the call can resolve to (its name and arity, or
+/// its symbol) returns a collatable type. A literal and every other shape derive `None` (no
+/// collation — takes a neighbour's). A persisted index expression's scope (`storage_collation`)
+/// keeps the earlier rule (column, `COLLATE`, `||`).
 pub(crate) fn derive_collation(scope: &Scope, e: &Expr) -> Result<Deriv> {
     Ok(match e {
         Expr::Collate { collation, pos, .. } => Deriv::Explicit(collation.clone(), *pos),
@@ -8803,12 +8917,13 @@ pub(crate) fn derive_collation(scope: &Scope, e: &Expr) -> Result<Deriv> {
             name,
             pos,
         } => column_deriv(scope, scope.resolve_qualified(qualifier, name).ok(), *pos),
-        Expr::Binary {
-            op: BinaryOp::Concat,
-            lhs,
-            rhs,
-            ..
-        } => combine_deriv(derive_collation(scope, lhs)?, derive_collation(scope, rhs)?)?,
+        Expr::Binary { op, lhs, rhs, .. }
+            if *op == BinaryOp::Concat
+                || !scope.storage_collation
+                    && host_registry(scope).operator_result_collatable(binary_op_symbol(*op)) =>
+        {
+            combine_deriv(derive_collation(scope, lhs)?, derive_collation(scope, rhs)?)?
+        }
         Expr::FuncCall {
             name,
             args,
@@ -8819,7 +8934,10 @@ pub(crate) fn derive_collation(scope: &Scope, e: &Expr) -> Result<Deriv> {
             within_group: None,
             agg_order: None,
             ..
-        } if !scope.storage_collation && function_result_collatable(name) => {
+        } if !scope.storage_collation
+            && (function_result_collatable(name)
+                || host_registry(scope).function_result_collatable(name, args.len())) =>
+        {
             combine_derivs(scope, args)?
         }
         _ if scope.storage_collation => Deriv::None,
@@ -8875,7 +8993,11 @@ pub(crate) fn derive_collation(scope: &Scope, e: &Expr) -> Result<Deriv> {
             star: false,
             within_group: None,
             ..
-        } if agg_result_collatable(name) => combine_derivs(scope, args)?,
+        } if agg_result_collatable(name)
+            || host_registry(scope).aggregate_result_collatable(name, args.len()) =>
+        {
+            combine_derivs(scope, args)?
+        }
         // An ordered-set aggregate returning its key's type (mode / percentile_disc): the one key.
         Expr::FuncCall {
             name,

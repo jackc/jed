@@ -2065,6 +2065,12 @@ impl SigType {
         matches!(self, SigType::Host(_))
     }
 
+    /// Whether a value of this type carries a collation (`text` or `bpchar`, collation.md §1); a
+    /// host type carries none.
+    pub(crate) fn collatable(&self) -> bool {
+        matches!(self, SigType::Scalar(s) if s.is_text_like())
+    }
+
     /// The scalar type (a host type's class carrier, whose byte rules its values take).
     pub(crate) fn scalar(&self) -> ScalarType {
         match self {

@@ -1038,6 +1038,10 @@ func hostSig(e *hostTypeEntry) hostSigType {
 // (host-types.md §2.2).
 func (t hostSigType) isHost() bool { return t.host != nil && !t.host.preloaded() }
 
+// collatable reports a signature type that carries a collation (text or bpchar, collation.md §1); a
+// host type carries none.
+func (t hostSigType) collatable() bool { return t.host == nil && t.scalar.IsTextLike() }
+
 func (t hostSigType) equal(o hostSigType) bool {
 	if t.host != nil || o.host != nil {
 		return t.host != nil && o.host != nil && t.host.name == o.host.name

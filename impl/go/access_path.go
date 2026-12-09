@@ -2349,8 +2349,8 @@ func rexprIsSiblingExpression(e *rExpr, colOK func(int) bool) bool {
 }
 
 // rexprAvailable reports whether e is evaluable once before the scan — reading only the columns
-// colOK admits, outer columns when outer, literals, params, and pure (non-volatile, non-host)
-// operations over them.
+// colOK admits, outer columns when outer, literals, params, and non-volatile operations over them,
+// built-in or host.
 func rexprAvailable(e *rExpr, colOK func(int) bool, outer bool) bool {
 	if e == nil {
 		return true
@@ -2376,10 +2376,12 @@ func rexprAvailable(e *rExpr, colOK func(int) bool, outer bool) bool {
 		// live statement environment (date.md §6).
 		return false
 	case reHostFunc:
-		// A host function is conservatively NEVER constant (extensibility.md §4.2): it may be
-		// volatile, and this slice folds none, so it must not be treated as a literal for estimator
-		// selectivity nor as a one-time constant operand for a GiST/GIN index match.
-		return false
+		// A host function, operator or registered cast is a plan-time constant over constant
+		// arguments exactly as a built-in call is: unless it is declared volatile (planner.md §3.7,
+		// builtin-registration.md §3.3 item 2).
+		if e.hostVolatile {
+			return false
+		}
 	case reScalarFunc:
 		// A volatile built-in (entropy, the per-call clock, the sequence functions) yields a new
 		// value per evaluation, so it is never a one-time constant: an index operand built from it

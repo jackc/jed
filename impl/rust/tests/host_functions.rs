@@ -26,7 +26,6 @@ fn add_i64() -> HostFunction {
         }),
     )
     .volatility(Volatility::Immutable)
-    .cross_core(true)
 }
 
 /// `host_add(text, text) -> text` — concatenation, a same-name overload on a different signature.
@@ -456,7 +455,6 @@ fn geo_hash(component: &str, version: u32) -> HostFunction {
         }),
     )
     .volatility(Volatility::Immutable)
-    .cross_core(true)
     .component_id(component.to_string())
     .semantic_version(version)
 }
@@ -710,7 +708,6 @@ fn geo_hash_coarse(component: &str, version: u32) -> HostFunction {
         }),
     )
     .volatility(Volatility::Immutable)
-    .cross_core(true)
     .component_id(component.to_string())
     .semantic_version(version)
 }

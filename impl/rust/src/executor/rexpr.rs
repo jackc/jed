@@ -1385,6 +1385,9 @@ pub(crate) enum RExpr {
         /// declared type of its right operand, so a GiST match can check the operator's operand
         /// types without the registry. `None` for a function call.
         op_right: Option<Box<crate::host_type::SigType>>,
+        /// The function is declared volatile, so the call is never a plan-time constant
+        /// (`rexpr_available`), as a volatile built-in is not.
+        volatile: bool,
     },
     /// A polymorphic array-function call (spec/design/array-functions.md §3). Resolved over the
     /// `anyarray`/`anyelement` pseudo-families (§2); the resolved element/array type lives in the

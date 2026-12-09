@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::cost::Meter;
 use crate::error::{EngineError, Result, SqlState};
+use crate::executor::FuncKind;
 use crate::extension::{Lane, LaneError, LaneForm};
 use crate::host_type::{DeclaredType, HostEntry, SigType};
 use crate::types::ScalarType;
@@ -171,7 +172,8 @@ impl HostAggregate {
 
     /// Set the component identity, a stable string naming the aggregate's implementation
     /// independently of its SQL name. Recorded only: an aggregate is never part of a persisted
-    /// expression.
+    /// expression. The empty identity is reserved for jed's own registrations: registering it is
+    /// `22023`.
     pub fn component_id(mut self, id: impl Into<String>) -> Self {
         self.component_id = Some(id.into());
         self
@@ -182,24 +184,15 @@ impl crate::extension::ExtensionRegistry {
     /// Register a host aggregate (extensibility.md §4.2.3): `42704` for an unknown argument, state or
     /// result type; `22023` for a negative cost, no argument types, a lane step over a type with no
     /// lane form, no final function when the state type is not the result type, no initial state
-    /// when the first argument type is not the state type, or an initial state that is NULL or not
-    /// of the state type; `42723` for a name and argument types already a host aggregate's, or a
-    /// name that is a built-in function's (other than a plain aggregate's) or a host function's.
+    /// when the first argument type is not the state type, an initial state that is NULL or not
+    /// of the state type, or an empty component identity (reserved for jed's own registrations);
+    /// `42723` for a name and argument types already a host aggregate's, or a name a built-in or
+    /// host function of another kind (a scalar, set-returning or window function, or an ordered-set
+    /// aggregate) has.
     pub(crate) fn register_aggregate(&mut self, mut a: HostAggregate) -> Result<()> {
         self.resolve_host_aggregate(&mut a)?;
         let dup = |msg: String| Err(EngineError::new(SqlState::DuplicateFunction, msg));
-        if crate::executor::builtin_function_name(&a.name) {
-            return dup(format!(
-                "host aggregate {}: a built-in function has this name",
-                a.name
-            ));
-        }
-        if self.has_function(&a.name) {
-            return dup(format!(
-                "host aggregate {}: a host function has this name",
-                a.name
-            ));
-        }
+        self.check_name_kind("host aggregate", &a.name, FuncKind::Aggregate)?;
         if self
             .aggregates
             .iter()
@@ -227,6 +220,7 @@ impl crate::extension::ExtensionRegistry {
         if a.cost < 0 {
             return refuse("cost must be non-negative");
         }
+        check_component_id("host aggregate", &a.name, a.component_id.as_deref())?;
         if a.declared_args.is_empty() {
             return refuse("an aggregate takes at least one argument");
         }
@@ -295,6 +289,37 @@ impl crate::extension::ExtensionRegistry {
         a.state = state;
         a.result = result;
         Ok(())
+    }
+
+    /// The kind of `name` in this registry: a built-in name's (`true`), else the kind of the host
+    /// registration that took it first (a host function's or a host aggregate's).
+    pub(crate) fn name_kind(&self, name: &str) -> Option<(FuncKind, bool)> {
+        if let Some(k) = crate::executor::builtin_func_kind(name) {
+            return Some((k, true));
+        }
+        if self.is_aggregate(name) {
+            return Some((FuncKind::Aggregate, false));
+        }
+        if self.has_function(name) {
+            return Some((FuncKind::Scalar, false));
+        }
+        None
+    }
+
+    /// The one-kind-per-name rule at registration (builtin-registration.md D10): `what` (a "host
+    /// function" or a "host aggregate") registers a name of kind `want`; `42723` when a built-in or
+    /// an earlier host registration fixed the name as another kind.
+    pub(crate) fn check_name_kind(&self, what: &str, name: &str, want: FuncKind) -> Result<()> {
+        match self.name_kind(name) {
+            Some((k, builtin)) if k != want => {
+                let origin = if builtin { "a built-in" } else { "a host" };
+                Err(EngineError::new(
+                    SqlState::DuplicateFunction,
+                    format!("{what} {name}: {origin} {} has this name", k.describe()),
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether a host aggregate of this name is registered — the classification gate beside the
@@ -529,4 +554,16 @@ pub(crate) fn check_sig_value(
             crate::executor::read_host_json_value(v, None)
         }
     }
+}
+
+/// Reject the reserved empty component identity (builtin-registration.md D5, §3.6 item 3): it is
+/// jed's own registrations', so a host's must name one (`22023`, as for a host type).
+pub(crate) fn check_component_id(what: &str, name: &str, id: Option<&str>) -> Result<()> {
+    if id == Some("") {
+        return Err(EngineError::new(
+            SqlState::InvalidParameterValue,
+            format!("{what} {name}: component identity must not be empty"),
+        ));
+    }
+    Ok(())
 }

@@ -4679,9 +4679,12 @@ func derivAt(d deriv, pos srcPos) deriv {
 // operands. Every other text-valued node carries its inputs' collation, PostgreSQL's general rule: a
 // scalar function whose catalog result is text (functionResultCollatable), a cast to text, the CASE
 // results, COALESCE / GREATEST / LEAST, an input-typed aggregate or window function
-// (aggResultCollatable), and a scalar subquery (its output column, implicit). A literal and every
-// other shape derive none (no collation — takes a neighbour's). A persisted index expression's scope
-// (storageCollation) keeps the earlier rule (column, COLLATE, ||).
+// (aggResultCollatable), and a scalar subquery (its output column, implicit). A host function,
+// aggregate or operator does so by its declared result type (collation.md §1 "Function results"):
+// when a host registration the call can resolve to (its name and arity, or its symbol) returns a
+// collatable type. A literal and every other shape derive none (no collation — takes a neighbour's).
+// A persisted index expression's scope (storageCollation) keeps the earlier rule (column, COLLATE,
+// ||).
 func deriveCollation(s *scope, e exprNode) (deriv, error) {
 	switch e.Kind {
 	case exprCollate:
@@ -4693,7 +4696,7 @@ func deriveCollation(s *scope, e exprNode) (deriv, error) {
 		r, err := s.resolveQualified(e.Qualifier, e.Column)
 		return derivAt(columnDeriv(s, r, err), e.Pos), nil
 	case exprBinary:
-		if e.Binary.Op == opConcat {
+		if e.Binary.Op == opConcat || (!s.storageCollation && hostRegistryOf(s).operatorResultCollatable(binaryOpSymbol(e.Binary.Op))) {
 			l, err := deriveCollation(s, e.Binary.Lhs)
 			if err != nil {
 				return deriv{}, err
@@ -4714,9 +4717,10 @@ func deriveCollation(s *scope, e exprNode) (deriv, error) {
 		f := e.FuncCall
 		switch {
 		case !f.Star && f.Filter == nil && f.Over == nil && f.OverName == "" && f.WithinGroup == nil &&
-			functionResultCollatable(f.Name):
+			(functionResultCollatable(f.Name) || hostRegistryOf(s).functionResultCollatable(f.Name, len(f.Args))):
 			return combineDerivPtrs(s, f.Args)
-		case !f.Star && f.WithinGroup == nil && aggResultCollatable(f.Name):
+		case !f.Star && f.WithinGroup == nil &&
+			(aggResultCollatable(f.Name) || hostRegistryOf(s).aggregateResultCollatable(f.Name, len(f.Args))):
 			// An input-typed aggregate / window function (min/max, lag/lead/first_value/…): its value
 			// arguments. FILTER, OVER and an in-aggregate ORDER BY contribute nothing.
 			return combineDerivPtrs(s, f.Args)

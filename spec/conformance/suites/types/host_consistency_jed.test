@@ -1,0 +1,201 @@
+# A host registration behaves as jed's own registration of the same declaration would
+# (spec/design/builtin-registration.md §7 step 0, its §3.8 item 1 and §3.3 items 2, 7 and 8):
+#   - a host overload under a name a dedicated resolver owns (lower, and mod among
+#     hand_resolved_functions) is called once that resolver declines the call, and the resolver's
+#     error stands when no host function matches either (extensibility.md §4.2);
+#   - a non-volatile host call of constant arguments (a parameter included) is a plan-time constant,
+#     so it is a GiST operand evaluated once at scan open, as a built-in call is (planner.md §3.7);
+#   - EXPLAIN renders a host operator infix, as a built-in operator (extensibility.md §4.2.2);
+#   - a host function whose result is collatable carries its arguments' collation
+#     (collation.md §1 "Function results").
+# Through the layouts extension's lower(icase), mod(ord64, ord64), twice(text) and `ord64 + i64`,
+# and the inet extension (host-types.md §11). jed-only (the extensions have no PostgreSQL
+# counterpart, and EXPLAIN and cost are jed's own); cross-core-checked.
+# requires: host.types, host.operators, host.gist_opclass, host.registration_consistency, ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.collate_column, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.select_no_from, query.order_by, query.where_eq, query.explain, query.gist_scan, expr.collate, query.set_returning, cast.explicit, cast.string_literal, types.i32, types.text, resource.cost_metering, harness.params
+# load-extension: layouts
+# load-extension: inet
+# load-collation: unicode = collation/17.0.0/root.allkeys
+
+# ---- a host overload under a name a dedicated resolver owns ------------------------------------
+
+statement ok
+CREATE TABLE ic (id i32 PRIMARY KEY, v icase, o ord64, t text)
+
+statement ok
+INSERT INTO ic VALUES (1, 'MiXed', '#7', 'Ab'), (2, NULL, '#-7', NULL), (3, 'abc', NULL, 'aB')
+
+# lower's resolver takes text and the range types; it declines an icase argument, and the host
+# lower(icase) is called. A text argument stays the built-in's.
+query TT nosort
+SELECT lower(v), lower(t) FROM ic ORDER BY id
+----
+mixed
+ab
+NULL
+NULL
+abc
+ab
+
+query T nosort
+SELECT lower('XYZ'::icase)::text || lower('XYZ')
+----
+xyzxyz
+
+# A label argument matches no host lower: the resolver runs again over it converted through its
+# implicit cast to text (host-types.md §5.2), so it stays the built-in lower(text).
+query T nosort
+SELECT lower('AbC'::label)
+----
+abc
+
+# The result is the host function's type: icase compares by its key.
+query B nosort
+SELECT lower('MiXed'::icase) = 'MIXED'::icase
+----
+true
+
+# upper has no host overload: the resolver's error stands.
+statement error 42883
+SELECT upper(v) FROM ic
+
+# mod is resolved by the arithmetic `%`, which declines two ord64 operands; the host mod(ord64,
+# ord64) is called. Two integers stay the built-in's.
+query TI nosort
+SELECT mod(o, '#3'::ord64), mod(7, 3) FROM ic ORDER BY id
+----
+#1
+1
+#-1
+1
+NULL
+1
+
+# A bare literal adopts the host slot's type, as for any host function.
+query T nosort
+SELECT mod('#9'::ord64, '#4')
+----
+#1
+
+# A host function's error is raised as written.
+statement error 22012
+SELECT mod('#9'::ord64, '#0'::ord64)
+
+# No host overload takes ord64 with an integer: the resolver's error stands (`%`'s 42804, as for
+# `'#9'::ord64 % 4`).
+statement error 42804
+SELECT mod('#9'::ord64, 4)
+
+statement error 42804
+SELECT '#9'::ord64 % 4
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT lower(v), mod(o, '#3') FROM ic
+----
+0
+Scan ic
+Full scan; touched=2; output=[lower(#1), mod(#2, '#3')]
+
+# ---- a host operator renders infix ---------------------------------------------------------------
+
+query ITT nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT id FROM ic WHERE o + 1 = '#8'
+----
+0
+Filter
+filter=((#2 + 1) = '#8'); output=[#0]
+1
+Scan ic
+Full scan; touched=2
+
+# ---- a non-volatile host call of a parameter is a plan-time constant ----------------------------
+
+statement ok
+CREATE TABLE hosts (id i32 PRIMARY KEY, addr inet)
+
+statement ok
+INSERT INTO hosts SELECT g, ('10.' || (g % 20)::text || '.' || (g % 7)::text || '.1/24')::inet FROM generate_series(1, 400) g
+
+statement ok
+CREATE INDEX hosts_addr ON hosts USING gist (addr)
+
+# network(…) of a parameter is evaluated once at scan open, as a GiST operand: the scan is bounded,
+# as for the literal (which folds).
+# params: '10.3.9.9/16'
+query ITTII nosort
+EXPLAIN SELECT id FROM hosts WHERE addr << network($1)
+----
+0
+Filter
+conjuncts=1
+4
+150
+1
+Scan hosts
+GiST bound: using hosts_addr; touched=2
+4
+138
+
+query ITTII nosort
+EXPLAIN SELECT id FROM hosts WHERE addr << network('10.3.9.9/16')
+----
+0
+Filter
+conjuncts=1
+4
+146
+1
+Scan hosts
+GiST bound: using hosts_addr; touched=2
+4
+138
+
+# params: '10.3.9.9/16'
+# cost: 825
+query I nosort
+SELECT count(*) FROM hosts WHERE addr << network($1)
+----
+20
+
+# cost: 805
+query I nosort
+SELECT count(*) FROM hosts WHERE addr << network('10.3.9.9/16')
+----
+20
+
+# ---- a collatable host result carries its arguments' collation ----------------------------------
+
+statement ok
+CREATE TABLE ct (id i32 PRIMARY KEY, s text COLLATE "unicode", c text)
+
+statement ok
+INSERT INTO ct VALUES (1, 'b', 'b'), (2, 'A', 'A'), (3, 'a', 'a'), (4, 'B', 'B')
+
+# twice(s) sorts by s's implicit "unicode" collation (a < A < b < B); twice(c) by C (A < B < a < b).
+query T nosort
+SELECT twice(s) FROM ct ORDER BY twice(s)
+----
+aa
+AA
+bb
+BB
+
+query T nosort
+SELECT twice(c) FROM ct ORDER BY twice(c)
+----
+AA
+BB
+aa
+bb
+
+# An explicit COLLATE on the argument carries through the call.
+query T nosort
+SELECT twice(c COLLATE "unicode") AS x FROM ct ORDER BY x
+----
+aa
+AA
+bb
+BB
+
+# Two different implicit collations meeting in a comparison: 42P22, as for a built-in text call.
+statement error 42P22
+SELECT id FROM ct WHERE twice(s) < twice(c)

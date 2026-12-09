@@ -3828,7 +3828,9 @@ export function renderRExpr(e: RExpr): string {
       return explainCall(e.func, e.args);
     case "hostFunc":
       // The host function name is carried on the node so EXPLAIN renders it without the registry
-      // (extensibility.md §5.1).
+      // (extensibility.md §5.1). A host operator renders infix with its symbol, as a built-in
+      // operator does (extensibility.md §4.2.2).
+      if (e.op && e.args.length === 2) return binary(e.args[0]!, e.name, e.args[1]!);
       return explainCall(e.name, e.args);
     case "arrayFunc":
       return explainCall(e.func, e.args);

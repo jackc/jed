@@ -29,10 +29,10 @@ import (
 //     sites that hold a chunk of rows and replays the row-at-a-time evaluation against it, so cost,
 //     error order, and results are identical to batch-of-one by construction.
 //
-// `Volatility` and `CrossCore` are RECORDED forward-compat (only Immutable will later admit
-// constant-folding / index-backing; CrossCore governs the §10 determinism ledger — jed has no
-// runtime taint yet, for floats or anything). `Cost` IS enforced: the declared static weight
-// (cost.md §6 design (a)) is charged per call.
+// `Volatility` is read by the planner (folding, index admission, plan-time constants, batch
+// prefetch). `Cost` IS enforced: the declared static weight (cost.md §6 design (a)) is charged per
+// call. extensibility.md §10's cross-core declaration and its taint are design only, not built, so
+// the API has no such declaration.
 
 // Volatility declares how stable a host function's results are, as PostgreSQL's function
 // volatility does. Set it with [HostFunction.WithVolatility]; the default is VolatilityVolatile.
@@ -173,7 +173,6 @@ type HostFunction struct {
 	argTypeNames []string
 	resultName   string
 	volatility   Volatility
-	crossCore    bool
 	cost         int64
 	// componentID is the host's stable COMPONENT IDENTITY (extensibility.md §7, step 4) — a string
 	// naming this function's IMPLEMENTATION independently of its SQL name (e.g. "com.example/geo_hash").
@@ -196,7 +195,7 @@ type HostFunction struct {
 }
 
 // NewHostFunction returns a host function named name that takes arguments of argTypes, returns
-// resultType, and computes each row with kernel. It starts volatile, not cross-core, with cost 1
+// resultType, and computes each row with kernel. It starts volatile, with cost 1
 // and no component identity. Use [NewHostBatchFunction] to process many rows per call instead.
 func NewHostFunction(name string, argTypes []string, resultType string, kernel HostKernel) *HostFunction {
 	return &HostFunction{
@@ -204,7 +203,6 @@ func NewHostFunction(name string, argTypes []string, resultType string, kernel H
 		argTypeNames: argTypes,
 		resultName:   resultType,
 		volatility:   VolatilityVolatile,
-		crossCore:    false,
 		cost:         1,
 		kernel:       kernel,
 	}
@@ -218,7 +216,6 @@ func NewHostBatchFunction(name string, argTypes []string, resultType string, ker
 		argTypeNames: argTypes,
 		resultName:   resultType,
 		volatility:   VolatilityVolatile,
-		crossCore:    false,
 		cost:         1,
 		batchKernel:  kernel,
 	}
@@ -234,7 +231,6 @@ func NewHostLaneFunction(name string, argTypes []string, resultType string, kern
 		argTypeNames: argTypes,
 		resultName:   resultType,
 		volatility:   VolatilityVolatile,
-		crossCore:    false,
 		cost:         1,
 		laneKernel:   kernel,
 	}
@@ -242,10 +238,6 @@ func NewHostLaneFunction(name string, argTypes []string, resultType string, kern
 
 // WithVolatility sets the function's volatility (default VolatilityVolatile) and returns f.
 func (f *HostFunction) WithVolatility(v Volatility) *HostFunction { f.volatility = v; return f }
-
-// WithCrossCore declares whether the function returns byte-identical results in every jed
-// implementation (default false) and returns f. It is currently recorded only.
-func (f *HostFunction) WithCrossCore(b bool) *HostFunction { f.crossCore = b; return f }
 
 // WithCost sets the cost charged to the statement's execution-cost meter for each call (default
 // 1) and returns f. A negative cost fails at registration with SQLSTATE 22023.
@@ -255,7 +247,8 @@ func (f *HostFunction) WithCost(c int64) *HostFunction { f.cost = c; return f }
 // string naming the implementation independently of its SQL name, such as
 // "com.example/geo_hash". It is required to use the function in an index expression or a CHECK
 // constraint (otherwise creating the index or constraint fails with SQLSTATE 42P17); the database
-// records it and checks it when the index or constraint is used. Default unset.
+// records it and checks it when the index or constraint is used. Default unset. The empty identity
+// is reserved for jed's own registrations: registering it fails with SQLSTATE 22023.
 func (f *HostFunction) WithComponentID(id string) *HostFunction { f.componentID = &id; return f }
 
 // WithSemanticVersion sets the function's semantic version (default 0) and returns f. Increase it
@@ -273,7 +266,6 @@ type hostFuncEntry struct {
 	argTypes   []hostSigType
 	result     hostSigType
 	volatility Volatility
-	crossCore  bool
 	cost       int64
 	// componentID / semanticVersion carry the step-4 identity (extensibility.md §7/§8.1): the stable
 	// implementation id + version an index-backing function pins into the file's dependency list. nil
@@ -891,6 +883,9 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 	if f.cost < 0 {
 		return hostFuncEntry{}, newError(InvalidParameterValue, "host function "+f.name+": cost must be non-negative")
 	}
+	if err := checkComponentID("host function", f.name, f.componentID); err != nil {
+		return hostFuncEntry{}, err
+	}
 	argTypes := make([]hostSigType, len(f.argTypeNames))
 	for i, n := range f.argTypeNames {
 		st, err := b.sigType(n)
@@ -915,7 +910,6 @@ func (b *EnvironmentBuilder) resolveHostFunction(f *HostFunction) (hostFuncEntry
 		argTypes:        argTypes,
 		result:          result,
 		volatility:      f.volatility,
-		crossCore:       f.crossCore,
 		cost:            f.cost,
 		componentID:     f.componentID,
 		semanticVersion: f.semanticVersion,
@@ -969,6 +963,47 @@ func (r *hostRegistry) overloads(name string, arity int) []int {
 		}
 	}
 	return ids
+}
+
+// functionResultCollatable reports whether a host function of this name and arity declares a
+// collatable result (collation.md §1 "Function results": its call carries its arguments'
+// collation). nil-safe.
+func (r *hostRegistry) functionResultCollatable(name string, arity int) bool {
+	if r == nil {
+		return false
+	}
+	for i := range r.functions {
+		if f := &r.functions[i]; f.name == name && len(f.argTypes) == arity && f.result.collatable() {
+			return true
+		}
+	}
+	return false
+}
+
+// aggregateResultCollatable is functionResultCollatable for the host aggregates. nil-safe.
+func (r *hostRegistry) aggregateResultCollatable(name string, arity int) bool {
+	if r == nil {
+		return false
+	}
+	for i := range r.aggregates {
+		if a := &r.aggregates[i]; a.name == name && len(a.argTypes) == arity && a.result.collatable() {
+			return true
+		}
+	}
+	return false
+}
+
+// operatorResultCollatable is functionResultCollatable for the host operators of a symbol. nil-safe.
+func (r *hostRegistry) operatorResultCollatable(symbol string) bool {
+	if r == nil {
+		return false
+	}
+	for _, o := range r.operatorsFor(symbol) {
+		if r.function(o.fn).result.collatable() {
+			return true
+		}
+	}
+	return false
 }
 
 // function returns the registered function at id (an index from resolveHost).

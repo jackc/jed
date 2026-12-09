@@ -330,6 +330,32 @@ must carry:
   without one is `42725`, and the argument adopts the selected slot's declared type. The built-in
   overloads are tried first, so a host overload never changes how a call that has a built-in
   candidate resolves.
+- **A name a dedicated resolver owns** (`lower`, `upper`, `mod`, `date_trunc`, `timezone`, the
+  jsonpath and JSON-image functions — every built-in scalar name whose call a hand-written resolver
+  types rather than the catalog's rows) takes host overloads like any name. The resolver runs first,
+  over the arguments as written, as jed's registrations precede a host's
+  ([builtin-registration.md](builtin-registration.md) D1). When it declines the call — `42883`,
+  `42804` or `42725`, the decline set of a built-in operator's step 1 (§4.2.2) — the host functions
+  of the name are matched as above (an exact signature, the coercion pass, unknown arguments); when
+  none matches, a host argument's implicit-cast retry runs if the name has one
+  ([host-types.md §5.2](host-types.md) *A resolver-routed function's argument*), and failing that
+  the resolver's own error is raised. This is a built-in operator's order (§4.2.2 steps 1–4), so
+  `lower(icase_value)` reaches a host `lower(icase)` and `lower(text_value)` stays the built-in's.
+  A host function with a built-in's exact signature is still never called.
+- **One kind per name** ([builtin-registration.md](builtin-registration.md) D10). A name's kind —
+  aggregate, ordered-set aggregate, window function, set-returning function, or other (scalar)
+  function — is fixed by jed's own registration under it, else by the first host registration. A
+  host scalar function under a built-in aggregate's, window function's or set-returning function's
+  name is `42723` at registration, as is a host function under a host aggregate's name (and the
+  reverse, §4.2.3). The built-in kinds are shared data: catalog.toml's `[[aggregate]]`, `[[window]]`
+  and `[[set_returning]]` rows, its `hand_resolved_set_returning` list (the hand-resolved
+  set-returning functions), the ordered-set aggregates and the `json[b]_object_agg` family; every
+  other name in its function rows, the range constructors and `hand_resolved_functions` is scalar.
+  Overloads of the same kind stay open (`lower(icase)`, `json_to_record(…)` — a FROM-only record
+  function is a scalar name).
+- **The reserved component.** A component identity, when given, must not be empty: the empty
+  component is jed's own (builtin-registration.md D5), so `WithComponentID("")` on a host function
+  or aggregate is `22023` at registration, as a host type's empty component is.
 - **A vectorized / batched signature** — column-in → column-out. This is the single decision
   [cores.md](cores.md) §2.1 says keeps a *wrapped* core viable (it amortizes the per-row FFI upcall
   for Swift/Java/C#). Define the **batch ABI now**, but the executor may call it with a **batch of
@@ -339,12 +365,13 @@ must carry:
 - **A cost contract** — one of the three [cost.md](cost.md) §6 designs (§9 below). Without one, the
   function is admissible **only** on a handle with `max_cost = 0` — i.e. *not* the untrusted-query
   surface (CLAUDE.md §13).
-- **Volatility + cross-core declaration** — two independent axes:
-  - **volatility** (`immutable` / `stable` / `volatile`, PG's notion) governs planning: only an
-    `immutable` function may back an index expression (§8.1) or be constant-folded.
-  - **cross-core-deterministic?** (default **no**) governs G2: an `immutable` function can *still* be
-    non-cross-core (e.g. it calls the platform libm). Only a function declared *and harness-verified*
-    cross-core-deterministic produces untainted results (§10).
+- **Volatility** (`immutable` / `stable` / `volatile`, PG's notion) governs planning: only an
+  `immutable` function may back an index expression (§8.1) or be constant-folded
+  ([planner.md §3.7](planner.md)), and any but a `volatile` one is a plan-time constant over constant
+  arguments — a GIN or GiST operand evaluated once at scan open ([gin.md §6](gin.md)) — exactly as a
+  non-volatile built-in call is. A cross-core declaration (whether an `immutable` function is also
+  byte-identical on every core, governing G2) is part of §10's design and is **not built**: the
+  registration API has no such field, and nothing taints a host result today.
 - **A checked result.** jed's strict type system is the engine's own invariant, so it does not take a
   kernel's word for its result (CLAUDE.md §13 — the host owns its consequences, but jed's codecs,
   comparators, and key encodings must never see a type violation). Every non-NULL result is checked
@@ -625,7 +652,7 @@ register_operator(symbol, function_name, [left_type, right_type])
 
 The named function must already be registered with exactly that two-argument signature. The operator
 takes everything else from the function: its kernel (single-row or batch), result type, strictness,
-`volatility`, `cross_core`, cost, and component identity. A resolved `a && b` is the call node
+`volatility`, cost, and component identity. A resolved `a && b` is the call node
 `f(a, b)`, so it is evaluated, charged (declared cost, guarded against `max_cost`), batched (§4.2.1),
 type-checked (§4.2 checked result), and recorded as a dependency (§7/§7.1/§8.1) exactly as the
 call is. The function stays callable by its own name too, as PostgreSQL's operator functions are.
@@ -686,9 +713,12 @@ built-in resolution over the two declared types, implicit promotions included.
 
 **What the operator does not carry.** PostgreSQL's `COMMUTATOR`, `NEGATOR`, `RESTRICT`, `JOIN`,
 `HASHES` and `MERGES` clauses are not part of a registration. The planner treats a host operator as
-the opaque function call it is: it is never index-matched until §8.2 opclasses reference it, never
-constant-folded (§4.2), and estimated as the same call written with the function name would be.
-Error messages, `EXPLAIN`, and persisted expression text keep the operator spelling. A `CHECK`,
+the opaque function call it is: it is never index-matched until §8.2 opclasses reference it, folded
+and treated as a plan-time constant by its function's volatility (§4.2), and estimated as the same
+call written with the function name would be. Error messages, `EXPLAIN`, and persisted expression
+text keep the operator spelling: `EXPLAIN` renders it infix with its symbol, `(a && b)`, as a
+built-in operator ([explain.md](explain.md)); a host operator's result of a collatable type carries
+its operands' collation, as `||`'s does ([collation.md §1](collation.md)). A `CHECK`,
 index expression, or view body is stored as its token sequence, so `a && b` is re-resolved through
 the registry on every statement. The dependency it records is the resolved function's identity, so
 rebinding the symbol to a different function is a dependency mismatch (§7.1, §11), not a silent
@@ -753,12 +783,15 @@ NULL ends the fold as the row step's NULL does.)
 no argument types, or a lane step over a type without a lane form `22023` (as for a host function
 and a lane kernel); the two `22023` rules above; an initial value that is NULL or not of the state
 type `22023` (no initial state is how a NULL one is declared); `42723` for a name and argument
-types already a host aggregate's, or a name that is any built-in function's other than a plain
-aggregate's or a host function's (and a later host function named as a host aggregate is `42723`
-too). The built-in names are shared data: the catalog's scalar, set-returning and window functions,
-the range constructors, and the names [catalog.toml](../functions/catalog.toml) lists in
+types already a host aggregate's, or a name of another kind (§4.2 *One kind per name*): any built-in
+function's other than a plain aggregate's, or a host function's (and a later host function named as
+a host aggregate is `42723` too); an empty component identity `22023` (§4.2 *The reserved
+component*). The built-in names are shared data: the catalog's scalar, set-returning and window
+functions, the range constructors, and the names [catalog.toml](../functions/catalog.toml) lists in
 `hand_resolved_functions` (dedicated resolvers such as `timezone` and `jsonb_set`, the ordered-set
-and hypothetical-set aggregates, `grouping`). Whether a call is an aggregate is decided from its
+and hypothetical-set aggregates, `grouping`, the FROM-only functions such as `json_to_record`). A
+host aggregate whose declared result is collatable carries its arguments' collation
+([collation.md §1](collation.md)). Whether a call is an aggregate is decided from its
 name before its arguments are resolved (every core's aggregate detection is syntactic), so the
 names of aggregates and other functions do not overlap. PostgreSQL lets them overlap with different
 argument types; jed restricts the host API, not SQL. A host aggregate may overload a built-in aggregate's name
@@ -1277,6 +1310,11 @@ cross-core-identical*, not *safe*.
 
 ## 10. Determinism — the host-extension ledger and containment
 
+> **Status: design, not built.** No core has the cross-core declaration or the taint below: the
+> registration API has no cross-core field (the recorded-only `WithCrossCore` was dropped,
+> builtin-registration.md §3.8 item 3), and a host result flows like any value. Building it needs
+> the declaration, the harness verification of §12 and the taint propagation together.
+
 Host code is the ultimate nondeterminism risk, so it slots into the default-deny model of
 [determinism.md](determinism.md) §1/§4/§9:
 
@@ -1429,9 +1467,9 @@ cleanup, not a prerequisite. A suggested sequence:
    (design (a) static weight) charged per call + guarded against the ceiling; wrong-typed kernel
    results caught (`22000`), and integer results outside the declared width (`22003`); `42723` for a duplicate registration. **Since landed:** the
    vectorized/batched kernel ABI (§4.2.1). **Deferred to later slices**: non-strict host functions, host
-   functions over container args, and runtime *enforcement* of the `volatility`/`cross_core`
-   declarations (recorded but not yet acted on — no host function is constant-folded, and there is no
-   runtime taint mechanism yet, matching how `float` is handled at the spec layer, §2).
+   functions over container args, and the cross-core declaration and its taint (§10, not built; the
+   recorded-only field was dropped). `volatility` is acted on since: an immutable host call folds
+   and a non-volatile one is a plan-time constant (§4.2).
 4. **Versioned functions + resolved-dependency persistence** for expression/partial indexes
    (§7/§8.1) ✅ **landed (all three cores, `format_version` 31)** — the soundness fix that lets an
    immutable host function back a persisted index. **Model B** (§7): the registry gains

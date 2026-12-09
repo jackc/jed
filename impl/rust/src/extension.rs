@@ -25,11 +25,10 @@
 //     a batch at the sites that hold a chunk of rows and replays the row-at-a-time evaluation against
 //     it, so cost, error order, and results are identical to batch-of-one by construction.
 //
-// `volatility` is enforced: only `Immutable` admits plan-time constant folding (planner.md §3.7) and
-// an index-backing expression. One forward-looking declaration is RECORDED but not yet enforced:
-// `cross_core` (governs the determinism ledger / taint containment of §10 — jed has no runtime taint
-// mechanism yet, for floats or anything else, so this is carried for the future, not enforced). `cost`
-// IS enforced: a host function's declared static weight is charged per call (cost.md §6 design (a)).
+// `volatility` is read by the planner (folding, index admission, plan-time constants, batch
+// prefetch). `cost` IS enforced: a host function's declared static weight is charged per call
+// (cost.md §6 design (a)). extensibility.md §10's cross-core declaration and its taint are design
+// only, not built, so the API has no such declaration.
 
 use crate::error::{EngineError, Result, SqlState};
 use crate::host_type::{DeclaredType, HostTypeRegistry, SigType};
@@ -334,7 +333,7 @@ pub type HostLaneKernel =
     Box<dyn Fn(&[Lane<'_>], &mut LaneOut<'_>) -> std::result::Result<(), LaneError> + Send + Sync>;
 
 /// One registered host scalar function (extensibility.md §4.2). Built with [`HostFunction::new`]
-/// (safe defaults: `Volatile`, not cross-core, unit cost) and refined with the builder setters.
+/// (safe defaults: `Volatile`, unit cost) and refined with the builder setters.
 pub struct HostFunction {
     /// The exact function name (host-API names are verbatim — grammar.md §3).
     pub(crate) name: String,
@@ -348,7 +347,6 @@ pub struct HostFunction {
     /// The declared result type. The engine checks the kernel's returned value against it.
     pub(crate) result: SigType,
     pub(crate) volatility: Volatility,
-    pub(crate) cross_core: bool,
     /// The declared static cost weight (cost.md §6 design (a)), charged once per call. Non-negative.
     pub(crate) cost: i64,
     /// The **component identity** (extensibility.md §7, step 4) — a stable string the host chooses
@@ -417,9 +415,8 @@ pub(crate) fn call_scratch_addresses() -> (Vec<usize>, usize) {
 }
 
 impl HostFunction {
-    /// A host scalar function with a **single-row** kernel and safe defaults — `Volatile`, not
-    /// cross-core-deterministic, unit cost. Refine with [`volatility`](Self::volatility) /
-    /// [`cross_core`](Self::cross_core) / [`cost`](Self::cost). A batch evaluation calls it once per
+    /// A host scalar function with a **single-row** kernel and safe defaults — `Volatile`, unit
+    /// cost. Refine with [`volatility`](Self::volatility) / [`cost`](Self::cost). A batch evaluation calls it once per
     /// row (§4.2.1); use [`batched`](Self::batched) to take a whole column per call instead.
     ///
     /// An argument or result type is a [`ScalarType`] or a type name ([`DeclaredType`]) — a host
@@ -476,7 +473,6 @@ impl HostFunction {
             declared_args,
             declared_result: result,
             volatility: Volatility::Volatile,
-            cross_core: false,
             cost: 1,
             component_id: None,
             semantic_version: 0,
@@ -491,13 +487,6 @@ impl HostFunction {
         self
     }
 
-    /// Declare the function's results cross-core byte-identical (default `false`). Recorded for the
-    /// determinism ledger (§10); not enforced this slice.
-    pub fn cross_core(mut self, yes: bool) -> Self {
-        self.cross_core = yes;
-        self
-    }
-
     /// Declare the per-call static cost weight (default `1`; cost.md §6 design (a)). Must be
     /// non-negative.
     pub fn cost(mut self, weight: i64) -> Self {
@@ -507,7 +496,8 @@ impl HostFunction {
 
     /// Declare the **component identity** (extensibility.md §7, step 4) — a stable string that names
     /// this function's implementation independently of its SQL name. Required to use the function in a
-    /// persisted index expression (§8.1). Default `None`.
+    /// persisted index expression (§8.1). Default `None`. The empty identity is reserved for jed's
+    /// own registrations: registering it is `22023`.
     pub fn component_id(mut self, id: impl Into<String>) -> Self {
         self.component_id = Some(id.into());
         self
@@ -1129,11 +1119,13 @@ pub(crate) struct ExtensionRegistry {
 }
 
 impl ExtensionRegistry {
-    /// Register a host scalar function. Errors on a **negative cost** (`22023`), an unknown type
-    /// name (`42704`), a lane kernel over a type with no lane form (`22023`), or a second function
-    /// with an **identical `(name, arg_types)` signature** (`42723` — signature-level, not
-    /// name-level: a host may overload a name across argument types, §4.2). A signature that shadows a
-    /// built-in is accepted but never reached at resolve (built-ins win, §4.2).
+    /// Register a host scalar function. Errors on a **negative cost** or an empty component identity
+    /// (`22023`), an unknown type name (`42704`), a lane kernel over a type with no lane form
+    /// (`22023`), a name a built-in or host function of another kind has (an aggregate, window or
+    /// set-returning function, `42723`), or a second function with an **identical
+    /// `(name, arg_types)` signature** (`42723` — signature-level, not name-level: a host may
+    /// overload a name across argument types, a built-in function's included, §4.2). A signature
+    /// that shadows a built-in is accepted but never reached at resolve (built-ins win, §4.2).
     pub(crate) fn register_function(&mut self, mut f: HostFunction) -> Result<()> {
         if f.cost < 0 {
             return Err(EngineError::new(
@@ -1141,6 +1133,11 @@ impl ExtensionRegistry {
                 format!("host function {}: cost must be non-negative", f.name),
             ));
         }
+        crate::host_aggregate::check_component_id(
+            "host function",
+            &f.name,
+            f.component_id.as_deref(),
+        )?;
         // Resolve the declared type names (a host type must be registered first, host-types.md §2).
         let mut arg_types = Vec::with_capacity(f.declared_args.len());
         for d in &f.declared_args {
@@ -1170,13 +1167,9 @@ impl ExtensionRegistry {
         }
         f.arg_types = arg_types;
         f.result = result;
-        // Whether a call is an aggregate is decided from its name alone (extensibility.md §4.2.3).
-        if self.is_aggregate(&f.name) {
-            return Err(EngineError::new(
-                SqlState::DuplicateFunction,
-                format!("host function {}: a host aggregate has this name", f.name),
-            ));
-        }
+        // One kind per name (builtin-registration.md D10): whether a call is an aggregate, window
+        // or set-returning function is decided from its name alone (extensibility.md §4.2.3).
+        self.check_name_kind("host function", &f.name, crate::executor::FuncKind::Scalar)?;
         if self
             .functions
             .iter()
@@ -1273,6 +1266,28 @@ impl ExtensionRegistry {
     /// the frozen environment's lifetime).
     pub(crate) fn function(&self, id: usize) -> &HostFunction {
         &self.functions[id]
+    }
+
+    /// Whether a host function of this name and arity declares a collatable result (collation.md
+    /// §1 "Function results": its call carries its arguments' collation).
+    pub(crate) fn function_result_collatable(&self, name: &str, arity: usize) -> bool {
+        self.overloads(name, arity)
+            .any(|(_, f)| f.result.collatable())
+    }
+
+    /// [`function_result_collatable`](Self::function_result_collatable) for the host aggregates.
+    pub(crate) fn aggregate_result_collatable(&self, name: &str, arity: usize) -> bool {
+        self.aggregates
+            .iter()
+            .any(|a| a.name == name && a.arg_types.len() == arity && a.result.collatable())
+    }
+
+    /// [`function_result_collatable`](Self::function_result_collatable) for the host operators of
+    /// a symbol.
+    pub(crate) fn operator_result_collatable(&self, symbol: &str) -> bool {
+        self.hosts
+            .operators_for(symbol)
+            .any(|o| self.function(o.func).result.collatable())
     }
 }
 

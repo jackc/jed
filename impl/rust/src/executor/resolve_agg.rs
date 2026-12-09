@@ -3337,17 +3337,66 @@ pub(crate) fn is_aggregate_call(name: &str, hosts: &crate::extension::ExtensionR
     is_aggregate_name(name) || hosts.is_aggregate(name)
 }
 
-/// Whether `name` is a built-in function's other than a plain aggregate's: a catalog scalar,
-/// set-returning or window function, a range constructor, or a name catalog.toml lists in
-/// `hand_resolved_functions` (extensibility.md §4.2.3). Whether a call is an aggregate is decided
-/// from its name before resolution, so a host aggregate may not take one.
-pub(crate) fn builtin_function_name(name: &str) -> bool {
-    is_scalar_func_name(name)
+/// The kind of a function name (builtin-registration.md D10): every registration under a name is
+/// of the kind the first one fixed, and jed's own names come first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FuncKind {
+    /// A scalar function, a dedicated resolver's included.
+    Scalar,
+    /// A plain aggregate.
+    Aggregate,
+    /// An ordered-set aggregate (`WITHIN GROUP`).
+    OrderedSet,
+    /// A window function (the hypothetical-set names included).
+    Window,
+    /// A set-returning function.
+    SetReturning,
+}
+
+impl FuncKind {
+    /// The kind's name in a registration error.
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            FuncKind::Scalar => "function",
+            FuncKind::Aggregate => "aggregate",
+            FuncKind::OrderedSet => "ordered-set aggregate",
+            FuncKind::Window => "window function",
+            FuncKind::SetReturning => "set-returning function",
+        }
+    }
+}
+
+/// The kind of a built-in function name, from the shared data: catalog.toml's `[[window]]`,
+/// `[[aggregate]]` (and the hand-resolved `json[b]_object_agg` family and ordered-set aggregates),
+/// `[[set_returning]]` and `hand_resolved_set_returning` names, and, for the scalar kind, its
+/// function rows, the range constructors and `hand_resolved_functions` (extensibility.md §4.2.3).
+/// `None` when no built-in function has the name.
+pub(crate) fn builtin_func_kind(name: &str) -> Option<FuncKind> {
+    if is_window_only_name(name) {
+        Some(FuncKind::Window)
+    } else if is_ordered_set_aggregate_name(name) {
+        Some(FuncKind::OrderedSet)
+    } else if is_aggregate_name(name) {
+        Some(FuncKind::Aggregate)
+    } else if is_set_returning_name(name) {
+        Some(FuncKind::SetReturning)
+    } else if is_scalar_func_name(name)
         || is_variadic_func_name(name)
-        || is_window_only_name(name)
         || is_range_ctor_name(name)
-        || SET_RETURNING.iter().any(|d| d.name == name)
-        || crate::operators::HAND_RESOLVED_FUNCTIONS
+        || crate::executor::is_hand_resolved_name(name)
+    {
+        Some(FuncKind::Scalar)
+    } else {
+        None
+    }
+}
+
+/// The set-returning built-ins a scalar call position can name (functions.md §10): catalog.toml's
+/// `[[set_returning]]` names and `hand_resolved_set_returning`. In a generation expression each is
+/// `0A000`, PostgreSQL's rejection.
+pub(crate) fn is_set_returning_name(name: &str) -> bool {
+    SET_RETURNING.iter().any(|d| d.name == name)
+        || crate::operators::HAND_RESOLVED_SET_RETURNING
             .binary_search(&name)
             .is_ok()
 }

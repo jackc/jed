@@ -1492,6 +1492,9 @@ type rExpr struct {
 	// reHostFunc: the call is a host OPERATOR (cText its symbol), rendered infix (extensibility.md
 	// §4.2.2).
 	hostOp bool
+	// reHostFunc: the function is declared volatile, so the call is never a plan-time constant
+	// (rexprAvailable), as a volatile built-in is not.
+	hostVolatile bool
 	// reHostFunc: the function's declared argument types (shared with the registry entry), so a
 	// GiST match can check an operator's operand types without the registry.
 	hostArgs []hostSigType

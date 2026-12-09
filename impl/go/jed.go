@@ -798,6 +798,8 @@ var supportedCapabilities = []string{
 	"host.builtin_casts",
 	// A host function's json, jsonb or jsonpath parameter (host-types.md §2.2).
 	"host.json_args",
+	// A host registration behaves as jed's own (builtin-registration.md §7 step 0).
+	"host.registration_consistency",
 	"func.local_clock",
 	"grammar.datetime_typmod_zone_literal",
 	// interval ± interval → interval and unary minus (interval.md §5).

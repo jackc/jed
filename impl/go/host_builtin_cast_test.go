@@ -19,7 +19,7 @@ func boolToDecimal(component string, version uint32) *HostFunction {
 		_ = a[0].Scan(&b)
 		d, _ := ParseDecimal(map[bool]string{true: "1", false: "0"}[b])
 		return DecimalValue(d), nil
-	}).WithVolatility(VolatilityImmutable).WithCrossCore(true).WithComponentID(component).WithSemanticVersion(version)
+	}).WithVolatility(VolatilityImmutable).WithComponentID(component).WithSemanticVersion(version)
 }
 
 // i16ToBool is i16 → boolean (nonzero true), as the layouts extension's i16_to_bool.
@@ -28,7 +28,7 @@ func i16ToBool() *HostFunction {
 		var n int64
 		_ = a[0].Scan(&n)
 		return BoolValue(n != 0), nil
-	}).WithVolatility(VolatilityImmutable).WithCrossCore(true).WithComponentID("test/i16_to_bool")
+	}).WithVolatility(VolatilityImmutable).WithComponentID("test/i16_to_bool")
 }
 
 // builtinCastEnv registers the two casts between built-in types: boolean → decimal explicit (when
@@ -244,7 +244,7 @@ func TestBuiltinCastLiteralStores(t *testing.T) {
 		var n int64
 		_ = a[0].Scan(&n)
 		return BoolValue(n != 0), nil
-	}).WithVolatility(VolatilityImmutable).WithCrossCore(true).WithComponentID("test/i64_to_bool")
+	}).WithVolatility(VolatilityImmutable).WithComponentID("test/i64_to_bool")
 	if err := b.RegisterFunction(f); err != nil {
 		t.Fatal(err)
 	}

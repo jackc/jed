@@ -8,9 +8,10 @@
 // so the corpus can exercise every class's bytes, keys and plans, a host type's unification with a
 // built-in one, and typmods — three functions over the json types, so a preloaded type is a host
 // function's parameter (host-types.md §2.2) — six functions with lane kernels (extensibility.md
-// §4.2.1 "Lane kernels"), one or more per lane form — and six aggregates (extensibility.md §4.2.3) covering the
-// folding rules. It has no PostgreSQL
-// counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
+// §4.2.1 "Lane kernels"), one or more per lane form — six aggregates (extensibility.md §4.2.3)
+// covering the folding rules — and lower(icase), mod(ord64, ord64) and twice(text): overloads of
+// names dedicated resolvers own and a collatable host result (builtin-registration.md §3.8, §3.3
+// item 8). It has no PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
 // errors.
 //
 //   const b = new EnvironmentBuilder();
@@ -327,6 +328,24 @@ function functions(): Fn[] {
     // A jsonpath value's canonical text, in UTF-8 bytes.
     return intValue(BigInt(UTF8_ENCODER.encode(v.text).length));
   });
+  // lower(icase) → icase and mod(ord64, ord64) → ord64 overload names a dedicated resolver owns
+  // (lower/upper's, and mod's among hand_resolved_functions): each is called once the resolver
+  // declines the call (extensibility.md §4.2 "A name a dedicated resolver owns").
+  add("lower", ["icase"], "icase", (args) => hostValue("icase", icaseKey(hostBody(args[0]!))));
+  add("mod", ["ord64", "ord64"], "ord64", (args) => {
+    const a = hostIntArg(args[0]!);
+    const b = hostIntArg(args[1]!);
+    if (b === 0n) throw new EngineError("division_by_zero", "division by zero");
+    if (b === -1n) return hostIntValue("ord64", 0n);
+    return hostIntValue("ord64", a % b);
+  });
+  // twice(text) → text: the text written twice, a host function with a collatable result, so the
+  // call carries its argument's collation (collation.md §1 "Function results").
+  add("twice", ["text"], "text", (args) => {
+    const v = args[0]!;
+    const t = v.kind === "text" ? v.text : "";
+    return textValue(t + t);
+  });
   return fs;
 }
 
@@ -559,7 +578,8 @@ function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
 }
 
-// registerLayouts adds the fourteen types, their functions, json_size, jsonb_count and path_size, the
+// registerLayouts adds the fourteen types, their functions, json_size, jsonb_count, path_size,
+// lower(icase), mod(ord64, ord64) and twice(text), the
 // i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean → decimal
 // and i16 → boolean casts between built-in types, `ord64 + i64`, the six lane-kernel functions and the
 // six aggregates to b.
@@ -669,7 +689,6 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
       result: f.result,
       kernel: f.kernel,
       volatility: "immutable",
-      crossCore: true,
       componentId: componentOf(f.name, f.args),
     });
   }
@@ -695,7 +714,6 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
       result: f.result,
       laneKernel: f.kernel,
       volatility: "immutable",
-      crossCore: true,
       componentId: componentOf(f.name, f.args),
     });
   }

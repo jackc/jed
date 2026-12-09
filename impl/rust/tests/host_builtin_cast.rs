@@ -215,7 +215,6 @@ fn bool_to_decimal(component: &str, version: u32) -> HostFunction {
         }),
     )
     .volatility(Volatility::Immutable)
-    .cross_core(true)
     .component_id(component)
     .semantic_version(version)
 }
@@ -229,7 +228,6 @@ fn i16_to_bool() -> HostFunction {
         Box::new(|a: &[Value]| Ok(Value::Bool(!matches!(a[0], Value::Int(0))))),
     )
     .volatility(Volatility::Immutable)
-    .cross_core(true)
     .component_id("test/i16_to_bool")
 }
 
@@ -514,7 +512,6 @@ fn builtin_cast_literal_stores() {
                 Box::new(|a: &[Value]| Ok(Value::Bool(!matches!(a[0], Value::Int(0))))),
             )
             .volatility(Volatility::Immutable)
-            .cross_core(true)
             .component_id("test/i64_to_bool"),
         )
         .unwrap()

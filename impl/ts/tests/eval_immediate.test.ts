@@ -38,6 +38,7 @@ const host: RExpr = {
   result: "i64",
   op: false,
   argTypes: [],
+  volatile: true,
 };
 
 function fixture() {

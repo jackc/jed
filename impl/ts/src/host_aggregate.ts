@@ -28,8 +28,16 @@ import {
   sigType,
   uuidHostValue,
 } from "./host_type.ts";
-import { HAND_RESOLVED_FUNCTIONS, OPERATORS, SET_RETURNING, WINDOWS } from "./operators.ts";
-import { rangeByName } from "./range.ts";
+import {
+  isAggregateName,
+  isOrderedSetAggregateName,
+  isRangeCtorName,
+  isScalarFuncName,
+  isVariadicFuncName,
+  isWindowOnlyName,
+} from "./executor.ts";
+import { isSetReturningName } from "./generated.ts";
+import { isHandResolvedName } from "./host_resolve.ts";
 import { canonicalName, inRange } from "./types.ts";
 import { byteaValue, type Value } from "./value.ts";
 
@@ -285,9 +293,10 @@ export function checkSigValue(v: Value, t: HostSig, mismatch: (() => EngineError
 // Throws 42704 for an unknown argument, state or result type name; 22023 for a negative cost, no
 // argument types, not exactly one step, a lane step over a type with no lane form, no final when the
 // state type is not the result type, no initial state when the first argument type is not the state
-// type, or an initial state that is NULL or not of the state type; and 42723 when an aggregate with
-// the same name and argument types is already registered or the name is a built-in function's (other
-// than a plain aggregate's) or a host function's.
+// type, an initial state that is NULL or not of the state type, or an empty component identity
+// (reserved for jed's own registrations); and 42723 when an aggregate with the same name and argument
+// types is already registered or a built-in or host function of another kind (a scalar,
+// set-returning or window function, or an ordered-set aggregate) has the name.
 export function newHostAggregate(
   existing: readonly HostAggEntry[],
   functionNames: readonly string[],
@@ -299,6 +308,7 @@ export function newHostAggregate(
     engineError("invalid_parameter_value", `host aggregate ${name}: ${msg}`);
   const cost = spec.cost ?? 1n;
   if (cost < 0n) throw refuse("cost must be non-negative");
+  checkComponentId("host aggregate", name, spec.componentId);
   if (spec.args.length === 0) throw refuse("an aggregate takes at least one argument");
   const step = spec.step ?? null;
   const laneStep = spec.laneStep ?? null;
@@ -355,18 +365,13 @@ export function newHostAggregate(
       throw refuse(`the initial state is not a value of type ${sigName(state)}`);
     }
   }
-  if (builtinFunctionName(name)) {
-    throw engineError(
-      "duplicate_function",
-      `host aggregate ${name}: a built-in function has this name`,
-    );
-  }
-  if (functionNames.includes(name)) {
-    throw engineError(
-      "duplicate_function",
-      `host aggregate ${name}: a host function has this name`,
-    );
-  }
+  checkNameKind(
+    "host aggregate",
+    name,
+    "aggregate",
+    existing.map((a) => a.name),
+    functionNames,
+  );
   for (const a of existing) {
     if (
       a.name === name &&
@@ -395,14 +400,86 @@ export function newHostAggregate(
   );
 }
 
-// builtinFunctionName reports whether name is a built-in function's other than a plain aggregate's: a
-// catalog scalar, set-returning or window function, a range constructor, or a name catalog.toml lists
-// in hand_resolved_functions (extensibility.md §4.2.3). Whether a call is an aggregate is decided from
-// its name before resolution, so a host aggregate may not take one.
-export function builtinFunctionName(name: string): boolean {
-  if (OPERATORS.some((o) => o.kind === "function" && o.name === name)) return true;
-  if (WINDOWS.some((w) => w.surface.toLowerCase() === name)) return true;
-  if (rangeByName(name) !== undefined) return true;
-  if (SET_RETURNING.some((d) => d.name === name)) return true;
-  return HAND_RESOLVED_FUNCTIONS.includes(name);
+// FuncKind is the kind of a function name (builtin-registration.md D10): every registration under a
+// name is of the kind the first one fixed, and jed's own names come first. "none" when no function
+// has the name; "scalar" includes a dedicated resolver's; "window" the hypothetical-set names.
+export type FuncKind = "none" | "scalar" | "aggregate" | "orderedSet" | "window" | "setReturning";
+
+// describeFuncKind names a kind for a registration error.
+function describeFuncKind(k: FuncKind): string {
+  switch (k) {
+    case "aggregate":
+      return "aggregate";
+    case "orderedSet":
+      return "ordered-set aggregate";
+    case "window":
+      return "window function";
+    case "setReturning":
+      return "set-returning function";
+    default:
+      return "function";
+  }
+}
+
+// builtinFuncKind is the kind of a built-in function name, from the shared data: catalog.toml's
+// [[window]], [[aggregate]] (and the hand-resolved json[b]_object_agg family and ordered-set
+// aggregates), [[set_returning]] and hand_resolved_set_returning names, and, for the scalar kind, its
+// function rows, the range constructors and hand_resolved_functions (extensibility.md §4.2.3).
+// "none" when no built-in function has the name.
+export function builtinFuncKind(name: string): FuncKind {
+  if (isWindowOnlyName(name)) return "window";
+  if (isOrderedSetAggregateName(name)) return "orderedSet";
+  if (isAggregateName(name)) return "aggregate";
+  if (isSetReturningName(name)) return "setReturning";
+  if (
+    isScalarFuncName(name) ||
+    isVariadicFuncName(name) ||
+    isRangeCtorName(name) ||
+    isHandResolvedName(name)
+  )
+    return "scalar";
+  return "none";
+}
+
+// nameKind is the kind of name among the registrations so far: a built-in name's, else the kind of
+// the host registration that took it first (a host aggregate's or a host function's).
+function nameKind(
+  name: string,
+  hostAggregateNames: readonly string[],
+  hostFunctionNames: readonly string[],
+): { kind: FuncKind; builtin: boolean } {
+  const k = builtinFuncKind(name);
+  if (k !== "none") return { kind: k, builtin: true };
+  if (hostAggregateNames.includes(name)) return { kind: "aggregate", builtin: false };
+  if (hostFunctionNames.includes(name)) return { kind: "scalar", builtin: false };
+  return { kind: "none", builtin: false };
+}
+
+// checkNameKind is the one-kind-per-name rule at registration (builtin-registration.md D10): what (a
+// "host function" or a "host aggregate") registers a name of kind want, 42723 when a built-in or an
+// earlier host registration fixed the name as another kind.
+export function checkNameKind(
+  what: string,
+  name: string,
+  want: FuncKind,
+  hostAggregateNames: readonly string[],
+  hostFunctionNames: readonly string[],
+): void {
+  const { kind, builtin } = nameKind(name, hostAggregateNames, hostFunctionNames);
+  if (kind === "none" || kind === want) return;
+  const origin = builtin ? "a built-in " : "a host ";
+  throw engineError(
+    "duplicate_function",
+    `${what} ${name}: ${origin}${describeFuncKind(kind)} has this name`,
+  );
+}
+
+// checkComponentId rejects the reserved empty component identity (builtin-registration.md D5, §3.6
+// item 3): it is jed's own registrations', so a host's must name one (22023, as for a host type).
+export function checkComponentId(what: string, name: string, id: string | undefined): void {
+  if (id === "")
+    throw engineError(
+      "invalid_parameter_value",
+      `${what} ${name}: component identity must not be empty`,
+    );
 }

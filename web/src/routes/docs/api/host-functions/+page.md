@@ -89,17 +89,17 @@ application thread.
 ## A function's shape
 
 Each registered function carries a name, an **exact scalar argument signature**, a scalar result
-type, a kernel, and three declarations:
+type, a kernel, and two declarations:
 
 - **`cost`** — a non-negative static weight, charged once per call. This is the load-bearing one: it
   is **guarded against a session's `max_cost`**, so a heavy host function aborts `54P01` *before its
   kernel runs*. This admits the declared work under the [cost ceiling](../resource-limits/); the host
   remains responsible for the kernel's actual work and memory use. (Defaults to `1`.)
 - **`volatility`** — `immutable` / `stable` / `volatile` (PostgreSQL's notion). An **`immutable`**
-  function may back a persisted index (below); `stable`/`volatile` may not. Defaults to `volatile`
-  (the safe assumption).
-- **`cross_core`** — whether the function's results are byte-identical on every core. Recorded for the
-  determinism ledger; not yet enforced. Defaults to `false`.
+  function may back a persisted index (below) and is computed once at planning when its arguments
+  are constants; any but a `volatile` one is computed once per scan when its arguments are constants
+  or parameters, so `addr << network($1)` can use a GiST index as a built-in call would. Defaults to
+  `volatile` (the safe assumption).
 
 Two behaviors are guaranteed and free:
 
@@ -211,7 +211,9 @@ Go, `NewHostLaneAggregate`).
 
 An aggregate's name must be new or a built-in plain aggregate's. Registering one under any other
 built-in function's name or a host function's name is `42723`, and so is registering a host
-function under a host aggregate's name. A state or result value of the wrong type is caught as a host function's result
+function under a host aggregate's name. A name has one kind: a host function may not take a
+built-in aggregate's, window function's or set-returning function's name either (`42723`). A host
+aggregate whose result type is `text` carries its arguments' collation, as a function's does. A state or result value of the wrong type is caught as a host function's result
 is (`22000`, `22003`). Like built-in aggregates, a host aggregate cannot appear in `WHERE`, a
 `CHECK`, a `DEFAULT`, an index expression or a generated column, so it never becomes part of a
 stored dependency.
@@ -224,6 +226,12 @@ A host name — or a host **overload** of a built-in name over a *new* argument 
 **after** the built-in catalog. So a built-in always wins an exact-signature collision (registering a
 host `abs(i64)` is accepted but never reached), and overloading is by signature: `discount(i64, i64)`
 and `discount(text, text)` are two different functions under one name.
+
+That holds for the built-in names with their own typing rules too (`lower`, `upper`, `mod`,
+`date_trunc`, `timezone`, the JSON and jsonpath functions): jed's own rules run first, and only when
+they reject the arguments are your overloads tried. A host `lower(my_type)` is called for
+`lower(my_type_col)`, while `lower(text_col)` stays the built-in's; when no overload of yours
+matches either, the built-in's error is raised.
 
 A call that matches no signature exactly goes through the same implicit argument coercion built-ins
 use. jed picks the host function (or built-in) whose arguments need the cheapest conversions:
@@ -249,9 +257,14 @@ The registered name is used exactly as given. SQL folds a bare name to lowercase
 in lowercase: a function registered as `discount` is called as `discount(…)` or `DISCOUNT(…)`, but
 one registered as `Discount` can only be called with quotes, as `"Discount"(…)`.
 
-Registration itself rejects three mistakes up front: a **negative cost** is `22023`, an **unknown
+A function whose result type is `text` carries its arguments' collation, as a built-in's does:
+`ORDER BY my_text_fn(name)` sorts by `name`'s collation, and `my_text_fn(name COLLATE "x")` by `"x"`.
+
+Registration itself rejects these mistakes up front: a **negative cost** or an **empty
+`component_id`** (the empty identity is reserved for jed's own functions) is `22023`, an **unknown
 type name** is `42704` (Go and TypeScript name argument types by string), and a **second function
-with an identical `(name, arg-types)` signature** is `42723`.
+with an identical `(name, arg-types)` signature**, or a name that is an aggregate's, a window
+function's or a set-returning function's (`count`, `rank`, `generate_series`), is `42723`.
 
 ## Backing an index
 

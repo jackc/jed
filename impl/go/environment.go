@@ -142,19 +142,19 @@ func (b *EnvironmentBuilder) LoadTimeZoneData(data []byte) error {
 }
 
 // RegisterFunction adds the host scalar function f, callable from SQL by its name. A name may be
-// overloaded across argument types. It fails with SQLSTATE 22023 for a negative cost, 42704 for
-// an unknown argument or result type name, and 42723 when a function with the same name and
-// argument types is already registered or a host aggregate has its name. A function with the same
+// overloaded across argument types, a built-in function's name included. It fails with SQLSTATE
+// 22023 for a negative cost or an empty component identity (reserved for jed's own registrations),
+// 42704 for an unknown argument or result type name, and 42723 when a function with the same name
+// and argument types is already registered or the name is a built-in or host aggregate's, a
+// built-in window function's or a built-in set-returning function's. A function with the same
 // signature as a built-in is accepted but never called: the built-in wins.
 func (b *EnvironmentBuilder) RegisterFunction(f *HostFunction) error {
 	entry, err := b.resolveHostFunction(f)
 	if err != nil {
 		return err
 	}
-	for i := range b.aggregates {
-		if b.aggregates[i].name == entry.name {
-			return newError(DuplicateFunction, "host function "+f.name+": a host aggregate has this name")
-		}
+	if err := b.checkNameKind("host function", entry.name, funcKindScalar); err != nil {
+		return err
 	}
 	for i := range b.functions {
 		if b.functions[i].name == entry.name && sameSig(b.functions[i].argTypes, entry.argTypes) {

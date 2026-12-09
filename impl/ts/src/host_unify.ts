@@ -690,8 +690,9 @@ export function castsHostToBuiltin(reg: HostFunctions | null): boolean {
 // catalog row of the call's name and arity accepts as it is, and whose implicit casts reach the
 // slot's family in those rows by exactly one cast, is read through that cast. A call with host
 // functions of its name and arity is left to the argument-coercion pass, which scores the same
-// conversion against them (arg-coercion.md §4.2). args is returned unchanged when nothing converts;
-// otherwise a copy with the converted arguments.
+// conversion against them (arg-coercion.md §4.2), or, for a name a dedicated resolver owns, to
+// resolveFuncCall's dispatch, which converts after the host functions decline (hostSlotConvert).
+// args is returned unchanged when nothing converts; otherwise a copy with the converted arguments.
 export function hostSlotArgs(
   scope: Scope,
   name: string,
@@ -701,13 +702,21 @@ export function hostSlotArgs(
   params: ParamTypes,
 ): Expr[] {
   const reg = hostRegistryOf(scope);
-  if (
-    reg === null ||
-    !castsHostToBuiltin(reg) ||
-    args.length === 0 ||
-    star ||
-    reg.overloads(name, args.length).length > 0
-  ) {
+  if (reg !== null && reg.overloads(name, args.length).length > 0) return args;
+  return hostSlotConvert(scope, name, args, star, ag, params);
+}
+
+// hostSlotConvert is hostSlotArgs whether or not the call's name has host functions.
+export function hostSlotConvert(
+  scope: Scope,
+  name: string,
+  args: Expr[],
+  star: boolean,
+  ag: AggCtx,
+  params: ParamTypes,
+): Expr[] {
+  const reg = hostRegistryOf(scope);
+  if (reg === null || !castsHostToBuiltin(reg) || args.length === 0 || star) {
     return args;
   }
   const rows = OPERATORS.filter(

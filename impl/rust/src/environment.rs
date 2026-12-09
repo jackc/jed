@@ -134,11 +134,13 @@ impl EnvironmentBuilder {
         Ok(self)
     }
 
-    /// Register a host scalar function (spec/design/extensibility.md §4.2). Errors on a **negative
-    /// cost** (`22023`), a second function with an **identical `(name, arg_types)` signature**
-    /// (`42723` — a host may overload a name across argument types), or a name a host aggregate has
-    /// (`42723`). A signature that shadows a
-    /// built-in is accepted but never reached (built-ins win).
+    /// Register a host scalar function (spec/design/extensibility.md §4.2). A name may be overloaded
+    /// across argument types, a built-in function's name included. Errors on a **negative cost** or
+    /// an empty component identity (`22023`, the empty identity is reserved for jed's own
+    /// registrations), an unknown argument or result type name (`42704`), a second function with an
+    /// **identical `(name, arg_types)` signature** (`42723`), or a name that is a built-in or host
+    /// aggregate's, a built-in window function's or a built-in set-returning function's (`42723`).
+    /// A signature that shadows a built-in is accepted but never reached (built-ins win).
     pub fn register_function(mut self, f: HostFunction) -> Result<Self> {
         Arc::make_mut(&mut self.contents.functions).register_function(f)?;
         Ok(self)
@@ -149,9 +151,10 @@ impl EnvironmentBuilder {
     /// Fails with `42704` for an unknown argument, state or result type; `22023` for a negative cost,
     /// no argument types, a lane step over a type with no lane form, no final function when the
     /// state type is not the result type, no initial state when the first argument type is not the
-    /// state type, or an initial state that is NULL or not of the state type; and `42723` when an
-    /// aggregate with the same name and argument types is already registered or the name is a
-    /// built-in function's (other than a plain aggregate's) or a host function's.
+    /// state type, an initial state that is NULL or not of the state type, or an empty component
+    /// identity (reserved for jed's own registrations); and `42723` when an aggregate with the same
+    /// name and argument types is already registered or a built-in or host function of another kind
+    /// (a scalar, set-returning or window function, or an ordered-set aggregate) has the name.
     pub fn register_aggregate(mut self, a: crate::host_aggregate::HostAggregate) -> Result<Self> {
         Arc::make_mut(&mut self.contents.functions).register_aggregate(a)?;
         Ok(self)

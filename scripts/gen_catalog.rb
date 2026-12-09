@@ -142,6 +142,19 @@ def hand_resolved_functions
   names
 end
 
+# The hand-resolved names that return a set (catalog.toml hand_resolved_set_returning): sorted, each
+# one of hand_resolved_functions and none a [[set_returning]] row's.
+def hand_resolved_set_returning
+  names = TomlRB.load_file(CATALOG)["hand_resolved_set_returning"] || []
+  fail!("#{CATALOG}: hand_resolved_set_returning is empty") if names.empty?
+  fail!("#{CATALOG}: hand_resolved_set_returning is not sorted and unique") if names != names.uniq.sort
+  stray = names - hand_resolved_functions
+  fail!("#{CATALOG}: hand_resolved_set_returning names outside hand_resolved_functions: #{stray.join(', ')}") unless stray.empty?
+  rows = names & set_returning.map { |r| r["name"] }
+  fail!("#{CATALOG}: hand_resolved_set_returning names with a [[set_returning]] row: #{rows.join(', ')}") unless rows.empty?
+  names
+end
+
 def op_traps(op) = op.fetch("traps", true)
 def op_preserves_equality(op) = op_traps(op) ? false : op.fetch("preserves_equality")
 
@@ -406,6 +419,10 @@ def rust_file(ops, aggs, srfs, wins)
     /// Built-in function names resolved by hand (catalog.toml `hand_resolved_functions`).
     #[rustfmt::skip]
     pub const HAND_RESOLVED_FUNCTIONS: &[&str] = #{rust_slice(hand_resolved_functions)};
+
+    /// The hand-resolved names that return a set (catalog.toml `hand_resolved_set_returning`).
+    #[rustfmt::skip]
+    pub const HAND_RESOLVED_SET_RETURNING: &[&str] = #{rust_slice(hand_resolved_set_returning)};
   RS
 end
 
@@ -695,6 +712,10 @@ def go_file(ops, aggs, srfs, wins)
     // handResolvedFunctions are the built-in function names resolved by hand (catalog.toml
     // hand_resolved_functions).
     var handResolvedFunctions = #{go_slice(hand_resolved_functions)}
+
+    // handResolvedSetReturning are the hand-resolved names that return a set (catalog.toml
+    // hand_resolved_set_returning).
+    var handResolvedSetReturning = #{go_slice(hand_resolved_set_returning)}
   GO
 end
 
@@ -972,6 +993,9 @@ def ts_file(ops, aggs, srfs, wins)
 
     // Built-in function names resolved by hand (catalog.toml hand_resolved_functions).
     export const HAND_RESOLVED_FUNCTIONS: readonly string[] = #{ts_arr(hand_resolved_functions)};
+
+    // The hand-resolved names that return a set (catalog.toml hand_resolved_set_returning).
+    export const HAND_RESOLVED_SET_RETURNING: readonly string[] = #{ts_arr(hand_resolved_set_returning)};
   TS
 end
 

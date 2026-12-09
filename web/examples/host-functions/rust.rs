@@ -24,7 +24,6 @@ fn main() -> jed::Result<()> {
             }),
         )
         .volatility(Volatility::Immutable) // same inputs ⇒ same output
-        .cross_core(true) // results are byte-identical on every core
         .cost(2)
         .component_id("com.example/discount") // a stable identity for index-backing
         .semantic_version(1), // bump when a formula change would invalidate stored index keys

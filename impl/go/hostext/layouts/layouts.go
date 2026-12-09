@@ -8,8 +8,10 @@
 // casts and an operator, so the corpus can exercise every class's bytes, keys and plans, a host
 // type's unification with a built-in one, and typmods — three functions over the json types, so a
 // preloaded type is a host function's parameter (host-types.md §2.2) — six functions with lane
-// kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane form — and six aggregates
-// (extensibility.md §4.2.3) covering the folding rules. It has no PostgreSQL counterpart.
+// kernels (extensibility.md §4.2.1 "Lane kernels"), one or more per lane form — six aggregates
+// (extensibility.md §4.2.3) covering the folding rules — and lower(icase), mod(ord64, ord64) and
+// twice(text): overloads of names dedicated resolvers own and a collatable host result
+// (builtin-registration.md §3.8, §3.3 item 8). It has no PostgreSQL counterpart.
 package layouts
 
 import (
@@ -369,6 +371,29 @@ func functions() []function {
 		// A jsonpath value's canonical text.
 		return jed.IntValue(int64(len(args[0].String()))), nil
 	})
+	// lower(icase) → icase and mod(ord64, ord64) → ord64 overload names a dedicated resolver owns
+	// (lower/upper's, and mod's among hand_resolved_functions): each is called once the resolver
+	// declines the call (extensibility.md §4.2 "A name a dedicated resolver owns").
+	add("lower", []string{"icase"}, "icase", func(args []jed.Value) (jed.Value, error) {
+		return icase.Value(icaseKey(args[0].HostBody())), nil
+	})
+	add("mod", []string{"ord64", "ord64"}, "ord64", func(args []jed.Value) (jed.Value, error) {
+		a, _ := args[0].HostInt()
+		b, _ := args[1].HostInt()
+		if b == 0 {
+			return jed.Value{}, &jed.EngineError{State: jed.DivisionByZero, Message: "division by zero"}
+		}
+		if b == -1 {
+			return ord64.IntValue(0), nil
+		}
+		return ord64.IntValue(a % b), nil
+	})
+	// twice(text) → text: the text written twice, a host function with a collatable result, so the
+	// call carries its argument's collation (collation.md §1 "Function results").
+	add("twice", []string{"text"}, "text", func(args []jed.Value) (jed.Value, error) {
+		t := args[0].String()
+		return jed.TextValue(t + t), nil
+	})
 	return fs
 }
 
@@ -555,7 +580,8 @@ func componentOf(name string, args []string) string {
 	return ComponentID + "/" + name + "(" + strings.Join(args, ",") + ")"
 }
 
-// Register adds the fourteen types, their functions, json_size, jsonb_count and path_size, the
+// Register adds the fourteen types, their functions, json_size, jsonb_count, path_size, lower(icase),
+// mod(ord64, ord64) and twice(text), the
 // i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean →
 // decimal and i16 → boolean casts between built-in types, `ord64 + i64`, the six lane-kernel
 // functions and the six aggregates to b.
@@ -568,7 +594,6 @@ func Register(b *jed.EnvironmentBuilder) error {
 	for _, f := range functions() {
 		hf := jed.NewHostFunction(f.name, f.args, f.result, f.kernel).
 			WithVolatility(jed.VolatilityImmutable).
-			WithCrossCore(true).
 			WithComponentID(componentOf(f.name, f.args))
 		if err := b.RegisterFunction(hf); err != nil {
 			return err
@@ -607,7 +632,6 @@ func Register(b *jed.EnvironmentBuilder) error {
 	for _, f := range laneFunctions() {
 		hf := jed.NewHostLaneFunction(f.name, f.args, f.result, f.kernel).
 			WithVolatility(jed.VolatilityImmutable).
-			WithCrossCore(true).
 			WithComponentID(componentOf(f.name, f.args))
 		if err := b.RegisterFunction(hf); err != nil {
 			return err

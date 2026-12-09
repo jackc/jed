@@ -147,6 +147,8 @@ mod host_json_input;
 mod host_lane;
 #[path = "../tests/host_operator_slot.rs"]
 mod host_operator_slot;
+#[path = "../tests/host_registration.rs"]
+mod host_registration;
 #[path = "../tests/host_step0.rs"]
 mod host_step0;
 #[path = "../tests/host_types.rs"]

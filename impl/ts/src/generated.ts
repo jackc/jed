@@ -24,6 +24,7 @@ import {
   resolvedTypeOfCol,
 } from "./executor.ts";
 import { resolveContainerAssignTy } from "./kernels.ts";
+import { HAND_RESOLVED_SET_RETURNING, SET_RETURNING } from "./operators.ts";
 import { resolve, typmodEqual, typmodOfColumn, TYPMOD_NONE } from "./resolve.ts";
 import { unparsableGeneratedError } from "./unparsed.ts";
 
@@ -151,34 +152,10 @@ function exprChildren(e: Expr): Expr[] {
 }
 
 // isSetReturningName reports the set-returning built-ins a scalar call position can name
-// (functions.md §10). In a generation expression each is 0A000, PostgreSQL's rejection.
-function isSetReturningName(name: string): boolean {
-  switch (name) {
-    case "generate_series":
-    case "generate_subscripts":
-    case "unnest":
-    case "regexp_matches":
-    case "regexp_split_to_table":
-    case "string_to_table":
-    case "json_array_elements":
-    case "json_array_elements_text":
-    case "jsonb_array_elements":
-    case "jsonb_array_elements_text":
-    case "json_each":
-    case "json_each_text":
-    case "jsonb_each":
-    case "jsonb_each_text":
-    case "json_object_keys":
-    case "jsonb_object_keys":
-    case "jsonb_path_query":
-    case "json_populate_recordset":
-    case "jsonb_populate_recordset":
-    case "json_to_recordset":
-    case "jsonb_to_recordset":
-      return true;
-    default:
-      return false;
-  }
+// (functions.md §10): catalog.toml's [[set_returning]] names and hand_resolved_set_returning. In a
+// generation expression each is 0A000, PostgreSQL's rejection.
+export function isSetReturningName(name: string): boolean {
+  return SET_RETURNING.some((d) => d.name === name) || HAND_RESOLVED_SET_RETURNING.includes(name);
 }
 
 // generatedRecomputeSet reports which generated columns an UPDATE recomputes (§3.2): exactly the

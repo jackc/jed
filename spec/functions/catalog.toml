@@ -26,21 +26,34 @@ overloadable_operators = [
 # Built-in function names resolved by hand, outside an [[operator]] / [[aggregate]] / [[set_returning]]
 # / [[window]] row of their own (or beside one): dedicated resolvers, the JSON image and jsonpath
 # functions, the ordered-set and hypothetical-set aggregates, the hand-classified set-returning
-# functions. With the catalog's function, set-returning and window names and the range constructors,
-# they are the names a host aggregate may not take (extensibility.md §4.2.3). Sorted. Codegen'd per
-# core (HAND_RESOLVED_FUNCTIONS).
+# functions and every function callable only in FROM (json_to_record, json_populate_record, …). With
+# the catalog's function, aggregate, set-returning and window names and the range constructors, they
+# fix the kind of every built-in function name, which a host registration may not change
+# (builtin-registration.md D10, extensibility.md §4.2.3). Sorted. Codegen'd per core
+# (HAND_RESOLVED_FUNCTIONS).
 hand_resolved_functions = [
   "array_to_json", "cume_dist", "date_trunc", "dense_rank", "div", "gcd", "generate_series",
   "generate_subscripts", "grouping", "json_array_elements", "json_array_elements_text",
-  "json_each", "json_each_text", "json_object", "json_object_keys", "json_populate_recordset",
-  "json_scalar", "json_to_recordset", "jsonb_array_elements", "jsonb_array_elements_text",
-  "jsonb_each", "jsonb_each_text", "jsonb_insert", "jsonb_object", "jsonb_object_keys",
-  "jsonb_path_exists", "jsonb_path_exists_tz", "jsonb_path_match", "jsonb_path_match_tz",
-  "jsonb_path_query", "jsonb_path_query_array", "jsonb_path_query_array_tz",
-  "jsonb_path_query_first", "jsonb_path_query_first_tz", "jsonb_populate_recordset", "jsonb_set",
-  "jsonb_set_lax", "jsonb_to_recordset", "lcm", "merge_action", "mod", "mode", "percent_rank",
-  "percentile_cont", "percentile_disc", "rank", "regexp_matches", "regexp_split_to_table",
-  "row_to_json", "string_to_table", "timezone", "to_json", "to_jsonb", "unnest", "width_bucket",
+  "json_each", "json_each_text", "json_object", "json_object_keys", "json_populate_record",
+  "json_populate_recordset", "json_scalar", "json_to_record", "json_to_recordset",
+  "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_each", "jsonb_each_text",
+  "jsonb_insert", "jsonb_object", "jsonb_object_keys", "jsonb_path_exists", "jsonb_path_exists_tz",
+  "jsonb_path_match", "jsonb_path_match_tz", "jsonb_path_query", "jsonb_path_query_array",
+  "jsonb_path_query_array_tz", "jsonb_path_query_first", "jsonb_path_query_first_tz",
+  "jsonb_path_query_tz", "jsonb_populate_record", "jsonb_populate_recordset", "jsonb_set",
+  "jsonb_set_lax", "jsonb_to_record", "jsonb_to_recordset", "lcm", "merge_action", "mod", "mode",
+  "percent_rank", "percentile_cont", "percentile_disc", "rank", "regexp_matches",
+  "regexp_split_to_table", "row_to_json", "string_to_table", "timezone", "to_json", "to_jsonb",
+  "unnest", "width_bucket",
+]
+
+# The names of hand_resolved_functions that return a set and have no [[set_returning]] row of their
+# own. With the [[set_returning]] names they are the built-in set-returning functions (functions.md
+# §10): 0A000 in a generation expression, and a name no host scalar function or aggregate may take.
+# Sorted; each is in hand_resolved_functions. Codegen'd per core (HAND_RESOLVED_SET_RETURNING).
+hand_resolved_set_returning = [
+  "generate_subscripts", "json_populate_recordset", "json_to_recordset", "jsonb_path_query_tz",
+  "jsonb_populate_recordset", "jsonb_to_recordset", "string_to_table",
 ]
 
 # field doc -------------------------------------------------------------------

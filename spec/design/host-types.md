@@ -685,7 +685,15 @@ and otherwise every built-in type (`gcd(amt_col, 6)` through `amt → i64`,
 `date_trunc(label_col, ts)` through `label → text`). An argument that fails to resolve, no argument
 that converts, or a second resolution that fails too leaves the first error. The cast is charged as
 a call where it is evaluated. `mod(a, b)` is the `%` operator's resolution, so it converts as an
-operand does.
+operand does. When the name has host functions, they are tried between the two resolutions, as a
+built-in operator's host operators are (extensibility.md §4.2 *A name a dedicated resolver owns*):
+a host `date_trunc(label, timestamp)` would take `date_trunc(label_col, ts)` before the conversion.
+The same order holds for a name whose dedicated resolver has catalog rows (`lower`, `upper`, the
+array, range and regex functions): with no host function of the call's name and arity, a host
+argument converts into the rows' slots before the resolver runs (*A built-in function's slot*,
+above); with one, the resolver runs over the arguments as written, then the host functions, then
+the resolver over the converted arguments, so a host `lower(icase)` leaves `lower(label_col)` the
+built-in `lower(text)`.
 
 **Registration errors**, checked in this order:
 
@@ -1109,6 +1117,8 @@ input does not check an `ord16` or `ord32` value's range: that is the engine's c
 | `json_size(json)` → `i64` | the length in bytes of the value's text, as stored (whitespace and key order kept) |
 | `jsonb_count(jsonb)` → `i64` | the number of an object's members or an array's elements; `0` for a scalar |
 | `path_size(jsonpath)` → `i64` | the length in bytes of the path's canonical text |
+| `mod(ord64, ord64)` → `ord64` | the remainder, its sign the dividend's (`22012` *division by zero* for `#0`); a host overload of a name a dedicated resolver owns (extensibility.md §4.2; corpus `types/host_consistency_jed.test`) |
+| `twice(text)` → `text` | the text repeated twice: a host function of a collatable result (collation.md §1) |
 
 **Casts:** `i64 → ord64` assignment (via `ord64`), `ord64 → i64` explicit (via `ord_value`);
 `bool → flag` assignment (via `flag`), `flag → bool` explicit (via `flag_value`), so no implicit
@@ -1125,6 +1135,9 @@ Two `varbytes` types exercise §2.3's kinds:
 |---|---|---|
 | `icase` | custom key: the body with ASCII `A`–`Z` lowered, so `'Abc' = 'aBC'` and `'a' < 'B'` | any text, kept as written (the body is its UTF-8) |
 | `opaque` | not comparable | any text, kept as written |
+
+`lower(icase)` → `icase` (immutable) lowers the body's ASCII letters: a host overload of the
+built-in `lower`, reached when its resolver declines (extensibility.md §4.2).
 
 Two types exercise §2.5's class rules, one per lane value (layout-classes.md §13.7 7i item 8):
 

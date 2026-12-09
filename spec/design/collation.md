@@ -157,7 +157,13 @@ SELECT 'ä' < 'z' COLLATE "de"                      -- per-expression collation 
   scalar function with an overload whose `result` is `text`
   ([../functions/catalog.toml](../functions/catalog.toml)) — a non-text argument derives nothing, so
   the range overloads of `lower`/`upper` are unaffected, and a function returning a non-text type
-  (`length`, `strpos`) carries no collation. **Persisted index expressions keep the earlier rule**:
+  (`length`, `strpos`) carries no collation. A **host** function, operator or aggregate follows the
+  same rule by its declared result type, whoever registered it
+  ([builtin-registration.md](builtin-registration.md) §3.3 item 8): a call whose name and arity (an
+  operator: whose symbol) have a host registration declaring a collatable result (`text`, `bpchar`)
+  combines its arguments' (operands') derivations, so `ORDER BY twice(name)` over a host
+  `twice(text) → text` sorts by `name`'s collation. A host type is not collatable (a host-typed
+  argument derives nothing). **Persisted index expressions keep the earlier rule**:
   an expression key's collation and a partial-index predicate's comparisons derive with the function
   rule — and every expression rule below — off (only a column, `COLLATE`, and `||` derive), so an
   index over `lower(name)` stays `C`-keyed and its stored bytes and membership never change meaning.

@@ -22,7 +22,7 @@ func hostAdd() *HostFunction {
 	return NewHostFunction("host_add", []string{"i64", "i64"}, "i64",
 		func(args []Value) (Value, error) {
 			return IntValue(args[0].num + args[1].num), nil
-		}).WithVolatility(VolatilityImmutable).WithCrossCore(true)
+		}).WithVolatility(VolatilityImmutable)
 }
 
 // hostAddText is host_add(text, text) -> text — a same-name overload on a different signature.
@@ -384,7 +384,7 @@ func contains(haystack, needle string) bool {
 func geoHash(component string, version uint32) *HostFunction {
 	return NewHostFunction("geo_hash", []string{"i64"}, "i64",
 		func(args []Value) (Value, error) { return IntValue(args[0].num * 10), nil }).
-		WithVolatility(VolatilityImmutable).WithCrossCore(true).
+		WithVolatility(VolatilityImmutable).
 		WithComponentID(component).WithSemanticVersion(version)
 }
 
@@ -550,7 +550,7 @@ func TestHostFuncIndexReopenMissingFunction(t *testing.T) {
 func geoHashCoarse(component string, version uint32) *HostFunction {
 	return NewHostFunction("geo_hash", []string{"i64"}, "i64",
 		func(args []Value) (Value, error) { return IntValue(args[0].num / 10), nil }).
-		WithVolatility(VolatilityImmutable).WithCrossCore(true).
+		WithVolatility(VolatilityImmutable).
 		WithComponentID(component).WithSemanticVersion(version)
 }
 

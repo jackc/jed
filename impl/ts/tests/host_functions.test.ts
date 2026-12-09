@@ -40,7 +40,6 @@ const hostAdd: HostFunctionSpec = {
   result: "i64",
   kernel: (args) => intValue(asInt(args[0]!) + asInt(args[1]!)),
   volatility: "immutable",
-  crossCore: true,
 };
 
 // host_add(text, text) -> text — a same-name overload on a different signature.
@@ -384,7 +383,6 @@ function geoHash(component: string, version: number): HostFunctionSpec {
     result: "i64",
     kernel: (args) => intValue(asInt(args[0]!) * 10n),
     volatility: "immutable",
-    crossCore: true,
     componentId: component,
     semanticVersion: version,
   };
@@ -543,7 +541,6 @@ function geoHashCoarse(component: string, version: number): HostFunctionSpec {
     result: "i64",
     kernel: (args) => intValue(asInt(args[0]!) / 10n),
     volatility: "immutable",
-    crossCore: true,
     componentId: component,
     semanticVersion: version,
   };

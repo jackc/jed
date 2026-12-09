@@ -38,7 +38,6 @@ function operatorSlotEnv(): Environment {
         return dst === "text" ? textValue(n.toString()) : intValue(n);
       },
       volatility: "immutable",
-      crossCore: true,
       componentId: `test/${fn}`,
     });
     b.registerCast({ source: src, target: dst, function: fn, context: "implicit" });

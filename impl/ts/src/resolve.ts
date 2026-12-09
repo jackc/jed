@@ -3858,16 +3858,24 @@ export type Deriv =
 // combines its operands. Every other text-valued node carries its inputs' collation, PostgreSQL's
 // general rule: a scalar function whose catalog result is text (functionResultCollatable), a cast
 // to text, the CASE results, COALESCE / GREATEST / LEAST, an input-typed aggregate or window
-// function (aggResultCollatable), and a scalar subquery (its output column, implicit). A literal
-// and every other shape derive none (no collation — takes a neighbour's). A persisted index
-// expression's scope (storageCollation) keeps the earlier rule (column, COLLATE, ||).
+// function (aggResultCollatable), and a scalar subquery (its output column, implicit). A host
+// function, aggregate or operator does so by its declared result type (collation.md §1 "Function
+// results"): when a host registration the call can resolve to (its name and arity, or its symbol)
+// returns a collatable type. A literal and every other shape derive none (no collation — takes a
+// neighbour's). A persisted index expression's scope (storageCollation) keeps the earlier rule
+// (column, COLLATE, ||).
 export function deriveCollation(scope: Scope, e: Expr): Deriv {
   if (e.kind === "collate") return { kind: "explicit", name: e.collation, loc: e.loc };
   if (e.kind === "column") return columnDeriv(scope, () => scope.resolveBare(e.name), e.loc);
   if (e.kind === "qualifiedColumn") {
     return columnDeriv(scope, () => scope.resolveQualified(e.qualifier, e.name), e.loc);
   }
-  if (e.kind === "binary" && e.op === "concat") {
+  if (
+    e.kind === "binary" &&
+    (e.op === "concat" ||
+      (!scope.storageCollation &&
+        (hostRegistryOf(scope)?.operatorResultCollatable(binaryOpSymbol(e.op)) ?? false)))
+  ) {
     return combineDeriv(deriveCollation(scope, e.lhs), deriveCollation(scope, e.rhs));
   }
   if (
@@ -3878,7 +3886,8 @@ export function deriveCollation(scope: Scope, e: Expr): Deriv {
     (e.overName ?? null) === null &&
     (e.withinGroup ?? null) === null &&
     !scope.storageCollation &&
-    functionResultCollatable(e.name)
+    (functionResultCollatable(e.name) ||
+      (hostRegistryOf(scope)?.functionResultCollatable(e.name, e.args.length) ?? false))
   ) {
     return combineDerivs(scope, e.args);
   }
@@ -3918,7 +3927,12 @@ export function deriveCollation(scope: Scope, e: Expr): Deriv {
   if (e.kind === "funcCall") {
     // An input-typed aggregate / window function (min/max, lag/lead/first_value/…): its value
     // arguments. FILTER and an in-aggregate ORDER BY contribute nothing.
-    if (!e.star && (e.withinGroup ?? null) === null && aggResultCollatable(e.name)) {
+    if (
+      !e.star &&
+      (e.withinGroup ?? null) === null &&
+      (aggResultCollatable(e.name) ||
+        (hostRegistryOf(scope)?.aggregateResultCollatable(e.name, e.args.length) ?? false))
+    ) {
       return combineDerivs(scope, e.args);
     }
     // An ordered-set aggregate returning its key's type (mode / percentile_disc): the one key.

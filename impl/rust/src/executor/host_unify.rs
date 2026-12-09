@@ -567,8 +567,10 @@ pub(crate) fn unify_host_inputs(
 /// row of the call's name and arity accepts as it is, and whose implicit casts reach the slot's
 /// family in those rows by exactly one cast, is read through that cast. A call with host functions
 /// of its name and arity is left to the argument-coercion pass, which scores the same conversion
-/// against them (arg-coercion.md §4.2). `None` when nothing converts; otherwise the arguments with
-/// the converted ones wrapped in a cast.
+/// against them (arg-coercion.md §4.2), or, for a name a dedicated resolver owns, to
+/// [`resolve_host_overloaded_call`], which converts after the host functions decline
+/// ([`host_slot_convert`]). `None` when nothing converts; otherwise the arguments with the
+/// converted ones wrapped in a cast.
 pub(crate) fn host_slot_args(
     scope: &Scope,
     name: &str,
@@ -577,12 +579,27 @@ pub(crate) fn host_slot_args(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Option<Vec<Expr>> {
-    let registry = host_registry(scope);
-    if !casts_host_to_builtin(registry)
-        || args.is_empty()
-        || star
-        || registry.overloads(name, args.len()).next().is_some()
+    if host_registry(scope)
+        .overloads(name, args.len())
+        .next()
+        .is_some()
     {
+        return None;
+    }
+    host_slot_convert(scope, name, args, star, agg, params)
+}
+
+/// [`host_slot_args`] whether or not the call's name has host functions.
+pub(crate) fn host_slot_convert(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    star: bool,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Option<Vec<Expr>> {
+    let registry = host_registry(scope);
+    if !casts_host_to_builtin(registry) || args.is_empty() || star {
         return None;
     }
     let rows: Vec<&'static OperatorDesc> = OPERATORS

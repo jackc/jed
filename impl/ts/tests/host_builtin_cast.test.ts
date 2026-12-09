@@ -55,7 +55,6 @@ function boolToDecimal(componentId: string, semanticVersion: number): HostFuncti
       return decimalValue(Decimal.fromBigInt(v.kind === "bool" && v.value ? 1n : 0n));
     },
     volatility: "immutable",
-    crossCore: true,
     componentId,
     semanticVersion,
   };
@@ -72,7 +71,6 @@ function i16ToBool(): HostFunctionSpec {
       return boolValue(v.kind === "int" && v.int !== 0n);
     },
     volatility: "immutable",
-    crossCore: true,
     componentId: "test/i16_to_bool",
   };
 }
@@ -288,7 +286,6 @@ test("a bare literal in a store is typed as the store types it", () => {
         return boolValue(v.kind === "int" && v.int !== 0n);
       },
       volatility: "immutable",
-      crossCore: true,
       componentId: "test/i64_to_bool",
     })
     .registerCast({

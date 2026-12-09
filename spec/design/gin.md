@@ -667,9 +667,11 @@ query operand is a constant** — the plan bounds the scan through the GIN index
 built from literals and `$N` parameters by operators, casts, constructors, subscripts and built-in
 function calls (`Q` an array literal, `ARRAY['a', $1]`, `ARRAY[abs(-1)]`, `(ARRAY[1, 2])[1:1]`, or a
 literal/`$N`-param `jsonb`; `c`/`k` a scalar or key; `K` a `text[]`). It contains no column of the
-query's own relations, subquery, clock read, host function
-([extensibility.md](extensibility.md) §4.2), or call to a built-in the catalog marks `volatile`
-(`nextval`, `uuidv4`, `clock_timestamp`, …). It **may** read **outer columns** of an enclosing query
+query's own relations, subquery, clock read, or call declared `volatile`: a built-in the catalog
+marks `volatile` (`nextval`, `uuidv4`, `clock_timestamp`, …), or a host function, operator or
+registered cast registered `volatile` ([extensibility.md](extensibility.md) §4.2). A non-volatile
+host call is part of a constant as a non-volatile built-in call is (`addr << network($1)` takes a
+GiST bound, [gist.md](gist.md)). It **may** read **outer columns** of an enclosing query
 (capability `query.gin_correlated`): inside a correlated subquery an outer column is fixed for one
 execution, so the operand is evaluated once each time the subquery's scan opens — PostgreSQL's
 parameterized Bitmap Index Scan in a SubPlan (`… WHERE d.tags @> o.q`, `… WHERE o.k = ANY(d.tags)`,

@@ -3,7 +3,6 @@ package jed
 import (
 	"errors"
 	"fmt"
-	"slices"
 )
 
 // Host aggregates (spec/design/extensibility.md §4.2.3, layout-classes.md §7.5 / §13.6 step 6b): a
@@ -101,7 +100,8 @@ func (a *HostAggregate) WithCost(c int64) *HostAggregate { a.cost = c; return a 
 
 // WithComponentID sets the aggregate's component identity, a stable string naming its
 // implementation independently of its SQL name, and returns a. It is recorded only: an aggregate is
-// never part of a persisted expression.
+// never part of a persisted expression. The empty identity is reserved for jed's own registrations:
+// registering it fails with SQLSTATE 22023.
 func (a *HostAggregate) WithComponentID(id string) *HostAggregate { a.componentID = &id; return a }
 
 // hostAggEntry is a registered host aggregate with its types resolved.
@@ -126,21 +126,18 @@ type hostAggEntry struct {
 // aggregate may be called. A name may be overloaded across argument types. It fails with SQLSTATE
 // 42704 for an unknown argument, state or result type name; 22023 for a negative cost, no argument
 // types, a lane step over a type with no lane form, no final function when the state type is not the
-// result type, no initial state when the first argument type is not the state type, or an initial
-// state that is NULL or not of the state type; and 42723 when an aggregate with the same name and
-// argument types is already registered or the name is a built-in or host scalar function's.
+// result type, no initial state when the first argument type is not the state type, an initial
+// state that is NULL or not of the state type, or an empty component identity (reserved for jed's
+// own registrations); and 42723 when an aggregate with the same name and argument types is already
+// registered or a built-in or host function of another kind (a scalar, set-returning or window
+// function, or an ordered-set aggregate) has the name.
 func (b *EnvironmentBuilder) RegisterAggregate(a *HostAggregate) error {
 	entry, err := b.resolveHostAggregate(a)
 	if err != nil {
 		return err
 	}
-	if builtinFunctionName(entry.name) {
-		return newError(DuplicateFunction, "host aggregate "+a.name+": a built-in function has this name")
-	}
-	for i := range b.functions {
-		if b.functions[i].name == entry.name {
-			return newError(DuplicateFunction, "host aggregate "+a.name+": a host function has this name")
-		}
+	if err := b.checkNameKind("host aggregate", entry.name, funcKindAggregate); err != nil {
+		return err
 	}
 	for i := range b.aggregates {
 		if b.aggregates[i].name == entry.name && sameSig(b.aggregates[i].argTypes, entry.argTypes) {
@@ -159,6 +156,9 @@ func (b *EnvironmentBuilder) resolveHostAggregate(a *HostAggregate) (hostAggEntr
 	}
 	if a.cost < 0 {
 		return refuse("cost must be non-negative")
+	}
+	if err := checkComponentID("host aggregate", a.name, a.componentID); err != nil {
+		return hostAggEntry{}, err
 	}
 	if len(a.argTypeNames) == 0 {
 		return refuse("an aggregate takes at least one argument")
@@ -223,21 +223,97 @@ func (b *EnvironmentBuilder) resolveHostAggregate(a *HostAggregate) (hostAggEntr
 	return entry, nil
 }
 
-// builtinFunctionName reports whether name is a built-in function's other than a plain aggregate's: a
-// catalog scalar, set-returning or window function, a range constructor, or a name catalog.toml lists
-// in hand_resolved_functions (extensibility.md §4.2.3). Whether a call is an
-// aggregate is decided from its name before resolution, so a host aggregate may not take one.
-func builtinFunctionName(name string) bool {
-	if isScalarFuncName(name) || isVariadicFuncName(name) || isWindowOnlyName(name) || isRangeCtorName(name) {
-		return true
+// funcKind is the kind of a function name (builtin-registration.md D10): every registration under a
+// name is of the kind the first one fixed, and jed's own names come first.
+type funcKind int
+
+const (
+	funcKindNone         funcKind = iota // no function has the name
+	funcKindScalar                       // a scalar function, a dedicated resolver's included
+	funcKindAggregate                    // a plain aggregate
+	funcKindOrderedSet                   // an ordered-set aggregate (WITHIN GROUP)
+	funcKindWindow                       // a window function (the hypothetical-set names included)
+	funcKindSetReturning                 // a set-returning function
+)
+
+// describe names a kind for a registration error.
+func (k funcKind) describe() string {
+	switch k {
+	case funcKindAggregate:
+		return "aggregate"
+	case funcKindOrderedSet:
+		return "ordered-set aggregate"
+	case funcKindWindow:
+		return "window function"
+	case funcKindSetReturning:
+		return "set-returning function"
+	default:
+		return "function"
 	}
-	for i := range setReturning {
-		if setReturning[i].Name == name {
-			return true
+}
+
+// builtinFuncKind is the kind of a built-in function name, from the shared data: catalog.toml's
+// [[window]], [[aggregate]] (and the hand-resolved json[b]_object_agg family and ordered-set
+// aggregates), [[set_returning]] and hand_resolved_set_returning names, and, for the scalar kind, its
+// function rows, the range constructors and hand_resolved_functions (extensibility.md §4.2.3).
+// funcKindNone when no built-in function has the name.
+func builtinFuncKind(name string) funcKind {
+	switch {
+	case isWindowOnlyName(name):
+		return funcKindWindow
+	case isOrderedSetAggregateName(name):
+		return funcKindOrderedSet
+	case isAggregateName(name):
+		return funcKindAggregate
+	case isSetReturningName(name):
+		return funcKindSetReturning
+	case isScalarFuncName(name) || isVariadicFuncName(name) || isRangeCtorName(name) || isHandResolvedName(name):
+		return funcKindScalar
+	}
+	return funcKindNone
+}
+
+// nameKind is the kind of name in the builder: a built-in name's, else the kind of the host
+// registration that took it first (a host function's or a host aggregate's).
+func (b *EnvironmentBuilder) nameKind(name string) (funcKind, bool) {
+	if k := builtinFuncKind(name); k != funcKindNone {
+		return k, true
+	}
+	for i := range b.aggregates {
+		if b.aggregates[i].name == name {
+			return funcKindAggregate, false
 		}
 	}
-	_, ok := slices.BinarySearch(handResolvedFunctions, name)
-	return ok
+	for i := range b.functions {
+		if b.functions[i].name == name {
+			return funcKindScalar, false
+		}
+	}
+	return funcKindNone, false
+}
+
+// checkNameKind is the one-kind-per-name rule at registration (builtin-registration.md D10): what (a
+// "host function" or a "host aggregate") registers a name of kind want, 42723 when a built-in or an
+// earlier host registration fixed the name as another kind.
+func (b *EnvironmentBuilder) checkNameKind(what, name string, want funcKind) error {
+	k, builtin := b.nameKind(name)
+	if k == funcKindNone || k == want {
+		return nil
+	}
+	origin := "a host "
+	if builtin {
+		origin = "a built-in "
+	}
+	return newError(DuplicateFunction, what+" "+name+": "+origin+k.describe()+" has this name")
+}
+
+// checkComponentID rejects the reserved empty component identity (builtin-registration.md D5, §3.6
+// item 3): it is jed's own registrations', so a host's must name one (22023, as for a host type).
+func checkComponentID(what, name string, id *string) error {
+	if id != nil && *id == "" {
+		return newError(InvalidParameterValue, what+" "+name+": component identity must not be empty")
+	}
+	return nil
 }
 
 // checkSigValue checks a value a host kernel returned against declared type t, as a host function's

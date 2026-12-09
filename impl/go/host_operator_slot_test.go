@@ -33,7 +33,7 @@ func operatorSlotEnv(t *testing.T) *Environment {
 				return TextValue(strconv.FormatInt(n, 10)), nil
 			}
 			return IntValue(n), nil
-		}).WithVolatility(VolatilityImmutable).WithCrossCore(true).WithComponentID("test/" + fn)
+		}).WithVolatility(VolatilityImmutable).WithComponentID("test/" + fn)
 	}
 	casts := []struct{ fn, src, dst string }{
 		{"amt_i64", "amt", "i64"},

@@ -50,7 +50,12 @@ import {
   BYTEA_HOST,
 } from "./host_type.ts";
 import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
-import { castsHostToBuiltin, isHostRegistered, probeHostArg } from "./host_unify.ts";
+import {
+  castsHostToBuiltin,
+  hostSlotConvert,
+  isHostRegistered,
+  probeHostArg,
+} from "./host_unify.ts";
 import {
   HAND_RESOLVED_FUNCTIONS,
   OPERATORS,
@@ -143,7 +148,16 @@ export function hostCallNode(
 ): { node: RExpr; type: ResolvedType } {
   const fn = reg.functionAt(id);
   return {
-    node: { kind: "hostFunc", id, name: label, args, result: fn.result, op, argTypes: fn.argTypes },
+    node: {
+      kind: "hostFunc",
+      id,
+      name: label,
+      args,
+      result: fn.result,
+      op,
+      argTypes: fn.argTypes,
+      volatile: fn.volatility === "volatile",
+    },
     type: sigResolved(fn.result),
   };
 }
@@ -507,10 +521,12 @@ export function isHandResolvedName(name: string): boolean {
 
 // resolveHandRoutedCall resolves a call of a resolver-routed built-in function (e, after
 // hostSlotArgs; key is the call as parsed, the memo key) by its dedicated resolver over the
-// arguments as written, then, when that declines them, once more with each host argument converted
-// through its one implicit cast into a built-in type: host-types.md §5.2 "A resolver-routed
-// function's argument". Such a function has no catalog rows to name a family, so every built-in
-// type is one; the first error stands when the retry fails too.
+// arguments as written, then, when that declines them, by the host functions of the name
+// (resolveFuncCall's "dispatch" mode), then once more by the resolver with each host argument
+// converted through its one implicit cast into a built-in type: host-types.md §5.2 "A
+// resolver-routed function's argument" — the order of a built-in operator's steps
+// (extensibility.md §4.2.2). Such a function has no catalog rows to name a family, so every
+// built-in type is one; the first error stands when the retry fails too.
 export function resolveHandRoutedCall(
   scope: Scope,
   key: object,
@@ -523,10 +539,109 @@ export function resolveHandRoutedCall(
     key,
     e.args,
     anyBuiltinFamily,
-    (ops) => resolveFuncCall(scope, ops === null ? e : { ...e, args: ops }, ag, params, true),
+    (ops) =>
+      ops === null
+        ? resolveFuncCall(scope, e, ag, params, "dispatch")
+        : resolveFuncCall(scope, { ...e, args: ops }, ag, params, "builtinFirst"),
     ag,
     params,
   );
+}
+
+// GENERIC_FUNC_CALL is resolveFuncCall's "byName" report that no dedicated resolver owns the call:
+// the catalog's scalar rows and the host functions resolve it (resolveScalarFunc).
+export const GENERIC_FUNC_CALL = new Error("no dedicated resolver");
+
+// resolveFuncCallWithHosts is resolveFuncCall's dispatch for a scalar call whose name has host
+// functions. A name a dedicated resolver owns tries that resolver first, over the arguments as
+// written, as jed's registrations precede a host's (builtin-registration.md D1); when it declines
+// the call (an operator mismatch: 42883, 42804 or 42725), the host functions of the name are matched
+// as any host function is (resolveHostFunctionCall); when none matches, the resolver runs once more
+// over the host arguments converted into its catalog rows' slots (hostSlotConvert, which
+// hostSlotArgs skipped because the name has host functions); and failing that the resolver's first
+// error stands — a built-in operator's steps (extensibility.md §4.2 "A name a dedicated resolver
+// owns", §4.2.2). A hand-routed name leaves the conversion to resolveHandRoutedCall's retry. A name
+// no dedicated resolver owns resolves as before (resolveScalarFunc: the built-in rows, then the host
+// functions).
+export function resolveFuncCallWithHosts(
+  scope: Scope,
+  e: FuncCallArgs,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const m = markProbe(ag, params);
+  let firstErr: unknown;
+  try {
+    return resolveFuncCall(scope, e, ag, params, "byName");
+  } catch (err) {
+    if (err === GENERIC_FUNC_CALL) return resolveFuncCall(scope, e, ag, params, "builtinFirst");
+    if (!isOperatorMismatch(err)) throw err;
+    firstErr = err;
+  }
+  rewindProbe(ag, params, m);
+  const h = resolveHostFunctionCall(scope, e, ag, params);
+  if (h !== null) return h;
+  rewindProbe(ag, params, m);
+  if (!isHandResolvedName(e.name)) {
+    const conv = hostSlotConvert(scope, e.name, e.args, e.star, ag, params);
+    if (conv !== e.args) {
+      try {
+        return resolveFuncCall(scope, { ...e, args: conv }, ag, params, "builtinFirst");
+      } catch (err) {
+        if (!(err instanceof EngineError)) throw err;
+      }
+      rewindProbe(ag, params, m);
+    }
+  }
+  throw firstErr;
+}
+
+// resolveHostFunctionCall matches a call against the host functions of its name alone, as
+// resolveScalarFunc matches its host half (extensibility.md §4.2): an exact signature, the
+// argument-coercion pass, then the bare-string-literal retry. It serves a name a dedicated resolver
+// owns once that resolver declines the call (resolveFuncCall). null when none matches, and for a
+// call no host function can take (named arguments, `*`, VARIADIC).
+export function resolveHostFunctionCall(
+  scope: Scope,
+  e: FuncCallArgs,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } | null {
+  if (e.star || e.variadic || e.argNames.some((n) => n !== null)) return null;
+  const reg = hostRegistryOf(scope);
+  if (reg === null) return null;
+  const ids = reg.overloads(e.name, e.args.length).map((o) => o.id);
+  if (ids.length === 0) return null;
+  const rargs: RExpr[] = [];
+  const tys: ResolvedType[] = [];
+  for (const a of e.args) {
+    const r = resolveArg(scope, a, null, ag, params);
+    rargs.push(r.node);
+    tys.push(r.type);
+  }
+  const exact = hostExactMatch(reg, ids, tys);
+  if (exact !== null) {
+    params.attemptUnsafe = true;
+    return hostCallNode(reg, exact, e.name, rargs, false);
+  }
+  const coerced = resolveCoercedHostCall(scope, e.name, ids, false, e.args, rargs, tys, ag, params);
+  if (coerced !== null) return coerced;
+  const literals = bareStringLiterals(e.args);
+  if (literals !== null) {
+    return resolveHostLiteralCall(
+      scope,
+      e.name,
+      ids,
+      false,
+      e.args,
+      rargs,
+      tys,
+      literals,
+      ag,
+      params,
+    );
+  }
+  return null;
 }
 
 // anyBuiltinFamily is the slot family of a resolver-routed function's argument: every built-in type.
@@ -600,7 +715,7 @@ export function hostFamiliesCast(
 
 // isOperatorMismatch reports whether a built-in resolution error says the operand types do not fit
 // the operator (so a host operator may still match), not that an operand itself is wrong.
-function isOperatorMismatch(err: unknown): boolean {
+export function isOperatorMismatch(err: unknown): boolean {
   if (!(err instanceof EngineError)) return false;
   return (
     err.state === "undefined_function" ||
