@@ -76,7 +76,7 @@ internal static class PointAccess
                 var a = Points(expression.Args[0]); var b = Points(expression.Args[1]);
                 return a is null || b is null ? null : a.Concat(b).ToList();
             }
-            Resolved? column = null; IEnumerable<SqlValue>? values = null;
+            Resolved? column = null; IEnumerable<SqlValue>? values = null; var arrayForm = expression.Op == "quantified";
             if (expression.Op == "in_list") { column = expression.Args[0]; values = expression.Args.Skip(1).Select(item => item.Constant); }
             else if (expression.Op == "=")
             {
@@ -99,7 +99,7 @@ internal static class PointAccess
             var result = new List<byte[]>();
             foreach (var value in values)
             {
-                if (!AccessConstant.Point(value, type, out var point)) return null;
+                if (!AccessConstant.Point(value, type, out var point, arrayForm)) return null;
                 if (point is not null) result.Add(KeyEncoding.Encode(point.Value, collation: table.Columns[slot].CollationData));
             }
             return result;

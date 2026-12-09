@@ -42,19 +42,7 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
             if (streaming)
             {
                 var needed = plan.Limit == 0 ? 0 : Estimate.Add(plan.Offset, plan.Limit!.Value);
-                // Invert the ordered, rounded selectivity program. Scaling the final
-                // cardinality loses intermediate rounding and changes small-table choices.
-                if (Estimate.Rows(table, storage.Catalog, plan.Filter, pulled) >= needed)
-                {
-                    long low = 0, high = pulled;
-                    while (low < high)
-                    {
-                        var middle = low + (high - low) / 2;
-                        if (Estimate.Rows(table, storage.Catalog, plan.Filter, middle) >= needed) high = middle;
-                        else low = middle + 1;
-                    }
-                    pulled = low;
-                }
+                pulled = Estimate.LimitPull(pulled, matched, needed, plan.Filter is not null);
             }
             var output = Math.Max(0, matched - plan.Offset);
             if (plan.Limit is { } limit) output = Math.Min(output, limit);
@@ -63,14 +51,14 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
                 pages = Math.Min(pages, Math.Clamp(pulled, tree.Height, Math.Max(tree.Height, tree.NodeCount)));
             if (pulled == 0) pages = 0;
             var fetch = access.Kind is AccessKind.Btree or AccessKind.Gin or AccessKind.Gist or AccessKind.IndexIntervals ? tree.Height + 1L + Costs.IndexFetch : 1;
-            var cost = Estimate.Add(Estimate.Add(pages, access.EstimatedEntries), Estimate.Multiply(pulled, Estimate.Add(fetch, filterNodes)));
+            var cost = Estimate.Add(Estimate.Add(Estimate.Add(pages, access.EstimatedEntries), access.FetchCost(pulled)), Estimate.Multiply(pulled, Estimate.Add(fetch, filterNodes)));
             if (!naturallyOrdered) cost = Estimate.Add(cost, Estimate.Multiply(matched, order.Aggregate(0L, (count, key) => Estimate.Add(count, PredicatePlan.Nodes(key.Expression)))));
             cost = Estimate.Add(cost, Estimate.Multiply(output, projection));
             var active = naturallyOrdered ? plan with { Order = [] } : plan;
             var reverse = naturallyOrdered && !indexOrder && pk.Scan.Reverse;
             active = active with { Access = access, ScanReverse = reverse, AccessOrdering = naturallyOrdered, BeforeZeroLimit = streaming && plan.Limit == 0 ? () => access.Prime(table, tree, storage, meter, StorageTouchedColumns.Collect(plan), meter.Cancellation) : null };
             var choice = new SinglePipeline(access, active, naturallyOrdered, reverse, cost);
-            if (best is null || choice.Cost < best.Cost) best = choice;
+            if (best is null || choice.Cost < best.Cost || choice.Cost == best.Cost && access.ProvablyEmpty && !best.Access.ProvablyEmpty) best = choice;
         }
         return best!;
     }

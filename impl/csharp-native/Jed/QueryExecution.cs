@@ -21,7 +21,7 @@ internal static class QueryExecution
         scan ??= new();
         if (scan.Empty) yield break;
         meter.Checkpoint();
-        meter.Charge(await tree.CountRangePagesAsync(scan.Lower, scan.LowerInclusive, scan.Upper, scan.UpperInclusive, cancellationToken).ConfigureAwait(false));
+        meter.Charge(await tree.CountRangePagesAsync(scan.Lower, scan.LowerInclusive, scan.Upper, scan.UpperInclusive, cancellationToken).ConfigureAwait(false) + KeyIntervals.PointFetch(tree, scan));
         if (tree.HasValueReadUnits(touched))
             await foreach (var record in tree.ScanRangeAsync(scan.Lower, scan.LowerInclusive, scan.Upper, scan.UpperInclusive, cancellationToken: cancellationToken).ConfigureAwait(false))
                 meter.Charge(tree.ValueReadUnits(record, touched));

@@ -10,6 +10,11 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
     long EstimatedCost, Resolved? Predicate = null, CatalogIndex? Index = null, TableScan? Scan = null,
     TableScan[]? Ranges = null, SecondaryAccess? Btree = null, GistAccess? Gist = null, GinAccess? Gin = null, bool Ordered = false, bool Streaming = false, IndexSetAccess? IndexSet = null)
 {
+    // estimator.md §8.1: the PK point descents this candidate makes, each one index_fetch.
+    internal long Fetches { get; init; }
+    // estimator.md §9.1: a candidate that provably reads nothing wins an exact cost tie.
+    internal bool ProvablyEmpty { get; init; }
+    internal long FetchCost(long pulled) => Estimate.Multiply(Streaming && Kind == AccessKind.PrimaryIntervals || pulled == 0 ? Math.Min(Fetches, pulled) : Fetches, Costs.IndexFetch);
     internal static AccessPlan Primary(CatalogTable table, StorageTree tree, Resolved? filter, Catalog? catalog = null)
     {
         var scan = TableAccess.Bounds(filter, table); var facts = TableAccess.Predicate(filter, table);
@@ -17,15 +22,16 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
         var rows = scan.Empty ? 0 : catalog is null ? Estimate.Rows(table.RowCount, facts.Predicate) : Estimate.Rows(table, catalog, facts.Predicate);
         if (facts.Unique) rows = Math.Min(1, rows);
         var pages = rows == 0 ? 0 : facts.Unique ? tree.Height : Math.Clamp(catalog is null ? Estimate.Rows(tree.NodeCount, facts.Predicate) : Estimate.Rows(table, catalog, facts.Predicate, tree.NodeCount), tree.Height, tree.NodeCount);
+        var fetches = facts.Unique && !scan.Empty && KeyIntervals.Point(scan) && tree.Height >= 2 ? 1 : 0;
         return new(bounded ? AccessKind.Primary : AccessKind.Full, rows, pages, 0,
-            ScanCost(rows, pages, filter), facts.Predicate, Scan: scan);
+            Estimate.Add(ScanCost(rows, pages, filter), Estimate.Multiply(fetches, Costs.IndexFetch)), facts.Predicate, Scan: scan) { Fetches = fetches, ProvablyEmpty = scan.Empty };
     }
     internal static long ScanCost(long rows, long pages, Resolved? filter) =>
         Estimate.Add(pages, Estimate.Multiply(rows, Estimate.Add(1, filter is null ? 0 : PredicatePlan.Nodes(filter))));
 
     internal static AccessPlan Select(CatalogTable table, StorageTree tree, Resolved? filter, QueryStorage storage, Meter meter)
     {
-        var selected = Inventory(table, tree, filter, storage, meter).OrderBy(candidate => candidate.EstimatedCost).ThenBy(candidate => candidate.Kind).ThenBy(candidate => candidate.Index?.Name ?? "", Utf8NameComparer.Instance).First();
+        var selected = Inventory(table, tree, filter, storage, meter).OrderBy(candidate => candidate.EstimatedCost).ThenBy(candidate => !candidate.ProvablyEmpty).ThenBy(candidate => candidate.Kind).ThenBy(candidate => candidate.Index?.Name ?? "", Utf8NameComparer.Instance).First();
         return selected with { Ordered = selected.Kind is AccessKind.Btree or AccessKind.IndexIntervals };
     }
 
@@ -96,7 +102,9 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
                 Collation: CollationRules.Collatable(table.Columns[slot].Type.Type) ? new(table.Columns[slot].Collation ?? "C", Table: table.Columns[slot].CollationData) : null)).ToArray();
             rows = KeySetEstimate.Rows(table, storage.Catalog, filter!, keys, true, table.RowCount);
             pages = rows == 0 ? 0 : Math.Clamp(KeySetEstimate.Rows(table, storage.Catalog, filter!, keys, true, tree.NodeCount), tree.Height, tree.NodeCount);
-            yield return new(AccessKind.PrimaryIntervals, rows, pages, 0, ScanCost(rows, pages, filter), filter, Ranges: ranges);
+            var fetches = tree.Height >= 2 ? ranges.Count(range => !range.Empty && KeyIntervals.Point(range)) : 0;
+            yield return new(AccessKind.PrimaryIntervals, rows, pages, 0, Estimate.Add(ScanCost(rows, pages, filter), Estimate.Multiply(fetches, Costs.IndexFetch)), filter, Ranges: ranges)
+                { Fetches = fetches, ProvablyEmpty = ranges.All(range => range.Empty) };
         }
         foreach (var set in IndexSetAccess.Candidates(table, tree, filter, storage))
             yield return new(AccessKind.IndexIntervals, set.EstimatedRows, set.EstimatedPages, 0, set.EstimatedCost,
@@ -137,7 +145,7 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
     private static async ValueTask ChargeRange(StorageTree tree, TableScan range, Meter meter, IReadOnlySet<int>? touched, CancellationToken token)
     {
         if (range.Empty) return;
-        meter.Charge(await tree.CountRangePagesAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, token).ConfigureAwait(false));
+        meter.Charge(await tree.CountRangePagesAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, token).ConfigureAwait(false) + KeyIntervals.PointFetch(tree, range));
         if (tree.HasValueReadUnits(touched))
             await foreach (var record in tree.ScanRangeAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, cancellationToken: token).ConfigureAwait(false))
                 meter.Charge(tree.ValueReadUnits(record, touched));
@@ -175,14 +183,14 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
             {
                 meter.Checkpoint(token);
                 foreach (var range in ranges)
-                    if (!range.Empty) meter.Charge(await tree.CountRangePagesAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, token).ConfigureAwait(false));
+                    if (!range.Empty) meter.Charge(await tree.CountRangePagesAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, token).ConfigureAwait(false) + KeyIntervals.PointFetch(tree, range));
                 meter.Checkpoint(token);
             }
             foreach (var range in reverse ? ranges.Reverse() : ranges)
             {
                 if (range.Empty) continue;
                 if (Streaming && Ranges is not null)
-                    meter.Charge(await tree.CountRangePagesAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, token).ConfigureAwait(false));
+                    meter.Charge(await tree.CountRangePagesAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, token).ConfigureAwait(false) + KeyIntervals.PointFetch(tree, range));
                 // Keep the single-descent point path. General ranges cross an
                 // async boundary only at leaves; each emitted row still owns
                 // its values and observes cancellation before its row charge.
@@ -249,7 +257,7 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
         foreach (var range in ranges)
         {
             if (range.Empty) continue;
-            meter.Charge(await tree.CountRangePagesAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, token).ConfigureAwait(false));
+            meter.Charge(await tree.CountRangePagesAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, token).ConfigureAwait(false) + KeyIntervals.PointFetch(tree, range));
             if (tree.HasValueReadUnits(touched))
                 await foreach (var record in tree.ScanRangeAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, cancellationToken: token).ConfigureAwait(false))
                     meter.Charge(tree.ValueReadUnits(record, touched));

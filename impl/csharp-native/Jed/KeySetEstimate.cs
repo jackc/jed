@@ -31,6 +31,33 @@ internal static class KeySetEstimate
         }
         return unique && allPoints && consumed == keys.Length ? Math.Min(rows, probes) : rows;
     }
+    // estimator.md §8.1: the PK point descents of a key set whose sources are not all readable.
+    internal static long Descents(Resolved filter, Resolved[] keys)
+    {
+        var terms = PredicatePlan.Conjuncts(filter).ToArray();
+        long product = 1; var consumed = 0;
+        foreach (var key in keys)
+        {
+            var sets = terms.Select(term => Expand(term, key)).Where(expanded => expanded is not null).ToArray();
+            var clips = terms.Where(term => Comparison(term, key)).ToArray();
+            if (sets.Length == 0 && clips.Length == 0) break;
+            var alternatives = sets.FirstOrDefault();
+            long count;
+            if (alternatives is null) count = clips.Any(term => term.Op == "=") && clips.All(term => term.Op == "=") ? 1 : -1;
+            else if (keys.Length == 1)
+                count = alternatives.Count(term => PredicatePlan.Conjuncts(term).All(part => part.Op == "=") && !Contradiction.Proves(term));
+            else
+            {
+                if (alternatives.Length == 0) return 0;
+                count = alternatives.All(term => PredicatePlan.Conjuncts(term).All(part => part.Op == "=")) ? alternatives.Length : -1;
+            }
+            if (consumed != 0 && count > 1 && product > 65536 / count) break;
+            if (count < 0) return 0;
+            if (keys.Length == 1) return count;
+            product = Estimate.Multiply(product, count); consumed++;
+        }
+        return consumed == keys.Length ? product : 0;
+    }
     internal static Resolved[]? Expand(Resolved term, Resolved key)
     {
         if (IndexSetAccess.Expand(term, key) is { } known) return known;
@@ -59,10 +86,19 @@ internal static class AccessConstant
     internal static bool NumericFamilies(SqlType left, SqlType right) =>
         (left.IsInteger() || left == SqlType.Decimal) && (right.IsInteger() || right == SqlType.Decimal);
     internal static bool Compatible(Resolved value, SqlType key) => value.Type == key || value.Type.IsInteger() && key.IsInteger() || value.BoundSource && NumericFamilies(value.Type, key);
-    internal static bool Point(SqlValue value, SqlType type, out SqlValue? point)
+    internal static bool Point(SqlValue value, SqlType type, out SqlValue? point, bool floatPair = false)
     {
         point = null;
         if (value.IsNull) return true;
+        // cost.md §3 "OR / IN-list": an array source also promotes the float pair —
+        // f32 widens exactly to an f64 key; f64 narrows to an f32 key only when exact.
+        if (floatPair && value.Type == SqlType.F32 && type == SqlType.F64) { point = SqlValue.Float(value.AsFloat(), SqlType.F64); return true; }
+        if (floatPair && value.Type == SqlType.F64 && type == SqlType.F32)
+        {
+            var wide = value.AsFloat(); var narrow = (float)wide;
+            if (double.IsNaN(wide) || narrow == wide) point = SqlValue.Float(double.IsNaN(wide) ? double.NaN : narrow, SqlType.F32);
+            return true;
+        }
         if (value.Type != type && !((value.Type.IsInteger() || value.Type == SqlType.Decimal) && (type.IsInteger() || type == SqlType.Decimal))) return false;
         try
         {

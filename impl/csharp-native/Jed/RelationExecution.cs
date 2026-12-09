@@ -588,7 +588,7 @@ PreparedRelation Build(SelectPlan requested)
     if (buffers.Count > 0) result = CteBuffer.DisposeAfter(buffers, result, cancellationToken);
     if (outputPlan is not null && !ReferenceEquals(outputPlan, active.Observation?.Root)) result = ExplainObservation.Rows(result, outputPlan, meter, cancellationToken, inclusive: true);
     if (active.Observation is { } observation) result = ExplainObservation.Rows(result, observation.Root, meter, cancellationToken, inclusive: true);
-    var prepared = new PreparedRelation(outputColumns, result, Initialize, dependencies.ToArray(), Constants, EstimatedRows: Estimate.Output(requested, baseInput?.Table.RowCount ?? preparedInput?.EstimatedRows ?? (query.Relation is null ? 1 : PlannerFacts.SrfRows), baseInput?.Table, catalog), MemoryOutput: identityValues || derived || buffers.Count != 0, Plan: active.Observation?.Root);
+    var prepared = new PreparedRelation(outputColumns, result, Initialize, dependencies.ToArray(), derived ? null : Constants, EstimatedRows: Estimate.Output(requested, baseInput?.Table.RowCount ?? preparedInput?.EstimatedRows ?? (query.Relation is null ? 1 : PlannerFacts.SrfRows), baseInput?.Table, catalog), MemoryOutput: identityValues || derived || buffers.Count != 0, Plan: active.Observation?.Root);
     if (query.With is not null || query.ValuesQuery || requested.Limit is not null || requested.Offset != 0) return prepared;
     return prepared with { PushFilter = filter =>
     {

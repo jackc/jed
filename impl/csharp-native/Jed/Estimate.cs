@@ -4,6 +4,14 @@ internal static partial class Estimate
 {
     internal static long Add(long a, long b) => a > long.MaxValue - b ? long.MaxValue : a + b;
     internal static long Multiply(long a, long b) => b != 0 && a > long.MaxValue / b ? long.MaxValue : a * b;
+    // estimator.md §8.3: the rows a stream pulls to emit T of S survivors spread over N rows.
+    internal static long LimitPull(long rows, long survivors, long needed, bool filtered)
+    {
+        if (!filtered) return Math.Min(rows, needed);
+        if (survivors < needed) return rows;
+        var numerator = (Int128)needed * Add(rows, 1); var denominator = (Int128)Add(survivors, 1);
+        return (long)Int128.Min(rows, (numerator + denominator - 1) / denominator);
+    }
     internal static long Scale(long count, long numerator, long denominator)
     {
         var value = (Int128)count * numerator;
@@ -82,7 +90,9 @@ internal static partial class Estimate
             if (predicate.Op == "quantified_init" && predicate.Text is not ("= any" or "<> all")) return false;
             complement = predicate.Op == "in_init" ? predicate.Text == "not" : predicate.Text == "<> all";
             var cell = predicate.Subquery!;
-            if (complement && !cell.Initialized) return false;
+            // estimator.md §7: before it runs, an uncorrelated scalar membership subquery has
+            // default_array_elements unknown entries, NOT IN included.
+            if (!cell.Initialized && (cell.IsCorrelated || predicate.Args[0].Type.Kind == SqlKind.Composite && predicate.Args[0].Op == "row")) return false;
             elements = cell.Initialized ? cell.Values.Select(value => new Resolved("constant", value.Type, value, [])).ToArray() :
                 Enumerable.Repeat(new Resolved("constant", predicate.Args[0].Type, default, [], ParameterUnbound: true), (int)PlannerFacts.ArrayElements).ToArray();
             return true;
@@ -111,7 +121,8 @@ internal static partial class Estimate
             elements = Enumerable.Repeat(new Resolved("constant", array.Type.Element!, default, [], ParameterUnbound: true), (int)PlannerFacts.ArrayElements).ToArray();
             return true;
         }
-        if (!GinQuery.Value(array, out var arrayValue) || arrayValue.Type.Kind != SqlKind.Array) return false;
+        // planner.md §3.7: an array cast is never folded, so it is no plan-time array.
+        if (array.Op == "cast" || !GinQuery.Value(array, out var arrayValue) || arrayValue.Type.Kind != SqlKind.Array) return false;
         nullArray = arrayValue.IsNull;
         if (!nullArray) elements = arrayValue.AsArray().Values.Select(item => new Resolved("constant", item.Type, item, [])).ToArray();
         return true;

@@ -109,7 +109,7 @@ internal sealed record IndexSetAccess(CatalogIndex Index, StorageTree Tree, Tabl
             if (value.Constant.IsNull) continue;
             if (value.Type != key.Type)
             {
-                if (!AccessConstant.Point(value.Constant, key.Type, out var point)) return null;
+                if (!AccessConstant.Point(value.Constant, key.Type, out var point, term.Op == "quantified")) return null;
                 if (point is null) continue;
                 value = new("constant", key.Type, point.Value, []);
             }

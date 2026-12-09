@@ -74,7 +74,7 @@ internal sealed record IndexNestedLoop(BaseRelationAccess Source, Resolved[] Bou
         var best = AccessPlan.Inventory(Source.Table, Source.Tree, GenericPredicate(), Source.Storage, meter).Min(access =>
         {
             var fetch = access.Kind is AccessKind.Btree or AccessKind.IndexIntervals or AccessKind.Gin or AccessKind.Gist ? Source.Tree.Height + 1L + Costs.IndexFetch : 1;
-            return Estimate.Add(Estimate.Add(access.EstimatedPages, access.EstimatedEntries), Estimate.Multiply(access.EstimatedRows, fetch + nodes + sourceNodes));
+            return Estimate.Add(Estimate.Add(Estimate.Add(access.EstimatedPages, access.EstimatedEntries), Estimate.Multiply(access.Fetches, Costs.IndexFetch)), Estimate.Multiply(access.EstimatedRows, fetch + nodes + sourceNodes));
         });
         return Estimate.Multiply(outerRows, best);
     }

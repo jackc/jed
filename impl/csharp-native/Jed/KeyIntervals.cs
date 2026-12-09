@@ -5,6 +5,10 @@ internal static class KeyIntervals
 {
     internal static bool Point(TableScan range) => range.Lower is not null && range.Upper is not null &&
         range.LowerInclusive && range.UpperInclusive && range.Lower.AsSpan().SequenceEqual(range.Upper);
+    // cost.md §3 "index_fetch": a whole-key PK point descent charges one, hit or miss,
+    // except into a one-leaf tree; a range (merged points included) charges none.
+    internal static long PointFetch(StorageTree tree, TableScan range) =>
+        !range.Empty && Point(range) && tree.Height >= 2 ? Costs.IndexFetch : 0;
     internal static TableScan? Intersect(TableScan a, TableScan b)
     {
         var lower = a.Lower; var li = a.LowerInclusive;

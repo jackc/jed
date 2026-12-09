@@ -41,7 +41,7 @@ internal sealed record PackedAggregateInput(CatalogTable Table, StorageTree Tree
         if (!Scan.Empty && !plan.Empty)
         {
             meter.Checkpoint(token);
-            meter.Charge(await Tree.CountRangePagesAsync(Scan.Lower, Scan.LowerInclusive, Scan.Upper, Scan.UpperInclusive, token).ConfigureAwait(false));
+            meter.Charge(await Tree.CountRangePagesAsync(Scan.Lower, Scan.LowerInclusive, Scan.Upper, Scan.UpperInclusive, token).ConfigureAwait(false) + KeyIntervals.PointFetch(Tree, Scan));
             meter.Checkpoint(token);
             await foreach (var chunk in Tree.ScanRangeChunksAsync(Scan.Lower, Scan.LowerInclusive, Scan.Upper, Scan.UpperInclusive, Reverse, token).ConfigureAwait(false))
             {

@@ -171,7 +171,7 @@ internal static class NWayPlanning
                         var metadata = new PreparedRelation(combinedColumns, source.Rows, EstimatedRows: rows);
                         var fetch = access.Kind is AccessKind.Btree or AccessKind.IndexIntervals or AccessKind.Gin or AccessKind.Gist ? inl.Source.Tree.Height + 1L + Costs.IndexFetch : 1;
                         var nodes = (on is null ? 0 : PredicatePlan.Nodes(on)) + (inl.Source.Filter is null ? 0 : PredicatePlan.Nodes(inl.Source.Filter));
-                        var work = Estimate.Multiply(outerRows, Estimate.Add(Estimate.Add(access.EstimatedPages, access.EstimatedEntries), Estimate.Multiply(access.EstimatedRows, fetch + nodes)));
+                        var work = Estimate.Multiply(outerRows, Estimate.Add(Estimate.Add(Estimate.Add(access.EstimatedPages, access.EstimatedEntries), Estimate.Multiply(access.Fetches, Costs.IndexFetch)), Estimate.Multiply(access.EstimatedRows, fetch + nodes)));
                         var cost = Estimate.Add(previous.Cost, work);
                         yield return new(sequence, slots, metadata, cost, rows, access, previous, on, Inl: inl with { PinnedAccess = access }, Kind: kind, Ordered: previous.Ordered);
                     }

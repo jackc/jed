@@ -277,14 +277,14 @@ internal static class ExplainPlanning
             var needed = Estimate.Add(plan.Offset, bounded);
             var output = plan.Filter is null ? input.EstimatedRows : input.Table is { } table && input.Catalog is { } catalog
                 ? Estimate.Rows(table, catalog, plan.Filter) : Estimate.Rows(input.LogicalRows, plan.Filter);
-            var pulled = output == 0 ? input.EstimatedRows : Math.Min(input.EstimatedRows, Estimate.Scale(input.EstimatedRows, needed, output));
+            var pulled = Estimate.LimitPull(input.EstimatedRows, Math.Min(output, input.EstimatedRows), needed, plan.Filter is not null);
             if (bounded == 0) pulled = 0;
             var pages = pulled == 0 ? 0 : access.Kind is AccessKind.Full or AccessKind.Primary or AccessKind.PrimaryIntervals
                 ? Math.Min(access.EstimatedPages, Math.Max(input.ScanHeight, pulled))
                 : access.EstimatedPages;
             var fetch = access.Kind is AccessKind.Btree or AccessKind.IndexIntervals or AccessKind.Gin or AccessKind.Gist ? input.ScanHeight + 1L + Costs.IndexFetch : 1;
             input.EstimatedRows = pulled;
-            input.EstimatedCost = Estimate.Add(Estimate.Add(pages, access.EstimatedEntries), Estimate.Multiply(pulled, fetch));
+            input.EstimatedCost = Estimate.Add(Estimate.Add(Estimate.Add(pages, access.EstimatedEntries), (access with { Streaming = true }).FetchCost(pulled)), Estimate.Multiply(pulled, fetch));
         }
         if (plan.Empty) foreach (var (_, child) in node.Traverse()) { child.EstimatedRows = 0; child.EstimatedCost = 0; child.LogicalRows = 0; }
         if (plan.Filter is { } predicate)
