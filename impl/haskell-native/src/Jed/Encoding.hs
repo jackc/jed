@@ -81,7 +81,7 @@ fixedWidth t = case tKind t of
   KTimestamptz -> 8
   KUuid -> 16
   KInterval -> 16
-  KDecimal -> if tPrecision t < 0 || tPrecision t > 18 then 0 else if tPrecision t <= 4 then 2 else if tPrecision t <= 9 then 4 else 8
+  KDecimal -> if tPrecision t < 0 || tPrecision t > 38 then 0 else if tPrecision t <= 4 then 2 else if tPrecision t <= 9 then 4 else if tPrecision t <= 18 then 8 else 16
   _ -> 0
 
 -- | text/bytea-terminated-escape: each 0x00 becomes 0x00 0xFF, then 0x00 0x01.

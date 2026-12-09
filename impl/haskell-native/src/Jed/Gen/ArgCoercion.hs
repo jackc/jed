@@ -9,6 +9,7 @@ argCoercions =
   , ("i32", "i64", 1)
   , ("i16", "i64", 2)
   , ("f32", "f64", 1)
+  , ("bpchar", "text", 3)
   , ("integer_literal", "i32", 1)
   , ("integer_literal", "i16", 2)
   , ("i16", "decimal", 3)

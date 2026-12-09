@@ -50,7 +50,7 @@ functionFacts =
   , FunctionFact "cos" 1 ["float"] "f64" [] [] True "immutable" False
   , FunctionFact "tan" 1 ["float"] "f64" [] [] True "immutable" False
   , FunctionFact "cbrt" 1 ["float"] "f64" [] [] True "immutable" False
-  , FunctionFact "pi" 0 [] "f64" [] [] True "immutable" False
+  , FunctionFact "pi" 0 [] "f64" [] [] False "immutable" True
   , FunctionFact "radians" 1 ["float"] "f64" [] [] True "immutable" False
   , FunctionFact "degrees" 1 ["float"] "f64" [] [] True "immutable" False
   , FunctionFact "asin" 1 ["float"] "f64" [] [] True "immutable" False
@@ -64,12 +64,12 @@ functionFacts =
   , FunctionFact "asinh" 1 ["float"] "f64" [] [] True "immutable" False
   , FunctionFact "acosh" 1 ["float"] "f64" [] [] True "immutable" False
   , FunctionFact "atanh" 1 ["float"] "f64" [] [] True "immutable" False
-  , FunctionFact "sign" 1 ["decimal"] "decimal" [] [] True "immutable" False
-  , FunctionFact "sign" 1 ["float"] "f64" [] [] True "immutable" False
+  , FunctionFact "sign" 1 ["decimal"] "decimal" [] [] False "immutable" True
+  , FunctionFact "sign" 1 ["float"] "f64" [] [] False "immutable" True
   , FunctionFact "factorial" 1 ["integer"] "decimal" [] [] True "immutable" False
-  , FunctionFact "scale" 1 ["decimal"] "i32" [] [] True "immutable" False
-  , FunctionFact "min_scale" 1 ["decimal"] "i32" [] [] True "immutable" False
-  , FunctionFact "trim_scale" 1 ["decimal"] "decimal" [] [] True "immutable" False
+  , FunctionFact "scale" 1 ["decimal"] "i32" [] [] False "immutable" False
+  , FunctionFact "min_scale" 1 ["decimal"] "i32" [] [] False "immutable" True
+  , FunctionFact "trim_scale" 1 ["decimal"] "decimal" [] [] False "immutable" True
   , FunctionFact "make_interval" 7 ["integer", "integer", "integer", "integer", "integer", "integer", "float"] "interval" ["years", "months", "weeks", "days", "hours", "mins", "secs"] ["0", "0", "0", "0", "0", "0", "0"] True "immutable" False
   , FunctionFact "justify_hours" 1 ["interval"] "interval" [] [] True "immutable" False
   , FunctionFact "justify_days" 1 ["interval"] "interval" [] [] True "immutable" False
@@ -87,6 +87,10 @@ functionFacts =
   , FunctionFact "date_part" 2 ["text", "timestamp"] "f64" [] [] True "immutable" False
   , FunctionFact "date_part" 2 ["text", "timestamptz"] "f64" [] [] True "stable" False
   , FunctionFact "date_part" 2 ["text", "interval"] "f64" [] [] True "immutable" False
+  , FunctionFact "make_time" 3 ["integer", "integer", "float"] "time" ["hour", "min", "sec"] [] True "immutable" False
+  , FunctionFact "date_part" 2 ["text", "time"] "f64" [] [] True "immutable" False
+  , FunctionFact "localtime" 0 [] "time" [] [] True "stable" False
+  , FunctionFact "localtimestamp" 0 [] "timestamp" [] [] True "stable" False
   , FunctionFact "to_char" 2 ["timestamp", "text"] "text" [] [] True "immutable" False
   , FunctionFact "to_char" 2 ["timestamptz", "text"] "text" [] [] True "stable" False
   , FunctionFact "to_char" 2 ["interval", "text"] "text" [] [] True "immutable" False
@@ -97,8 +101,8 @@ functionFacts =
   , FunctionFact "to_date" 2 ["text", "text"] "date" [] [] True "immutable" False
   , FunctionFact "to_number" 2 ["text", "text"] "decimal" [] [] True "immutable" False
   , FunctionFact "to_timestamp" 1 ["float"] "timestamptz" [] [] True "immutable" False
-  , FunctionFact "uuid_extract_version" 1 ["uuid"] "i16" [] [] True "immutable" False
-  , FunctionFact "uuid_extract_timestamp" 1 ["uuid"] "timestamptz" [] [] True "immutable" False
+  , FunctionFact "uuid_extract_version" 1 ["uuid"] "i16" [] [] False "immutable" True
+  , FunctionFact "uuid_extract_timestamp" 1 ["uuid"] "timestamptz" [] [] False "immutable" True
   , FunctionFact "uuidv4" 0 [] "uuid" [] [] True "volatile" False
   , FunctionFact "gen_random_uuid" 0 [] "uuid" [] [] True "volatile" False
   , FunctionFact "uuidv7" 0 [] "uuid" [] [] True "volatile" False
@@ -136,14 +140,22 @@ functionFacts =
   , FunctionFact "string_to_array" 3 ["text", "text", "text"] "text[]" [] [] True "immutable" False
   , FunctionFact "lower" 1 ["anyrange"] "anyelement" [] [] False "immutable" True
   , FunctionFact "upper" 1 ["anyrange"] "anyelement" [] [] False "immutable" True
+  , FunctionFact "enum_first" 1 ["anyenum"] "anyenum" [] [] True "stable" False
+  , FunctionFact "enum_last" 1 ["anyenum"] "anyenum" [] [] True "stable" False
+  , FunctionFact "enum_range" 1 ["anyenum"] "anyenumarray" [] [] True "stable" False
+  , FunctionFact "enum_range" 2 ["anyenum", "anyenum"] "anyenumarray" [] [] True "stable" False
   , FunctionFact "lower" 1 ["text"] "text" [] [] False "immutable" True
   , FunctionFact "upper" 1 ["text"] "text" [] [] False "immutable" True
   , FunctionFact "length" 1 ["text"] "i32" [] [] False "immutable" True
   , FunctionFact "length" 1 ["bytea"] "i32" [] [] False "immutable" True
   , FunctionFact "char_length" 1 ["text"] "i32" [] [] False "immutable" True
   , FunctionFact "character_length" 1 ["text"] "i32" [] [] False "immutable" True
-  , FunctionFact "octet_length" 1 ["text"] "i32" [] [] False "immutable" True
-  , FunctionFact "octet_length" 1 ["bytea"] "i32" [] [] False "immutable" True
+  , FunctionFact "octet_length" 1 ["text"] "i32" [] [] False "immutable" False
+  , FunctionFact "octet_length" 1 ["bytea"] "i32" [] [] False "immutable" False
+  , FunctionFact "length" 1 ["bpchar"] "i32" [] [] False "immutable" True
+  , FunctionFact "char_length" 1 ["bpchar"] "i32" [] [] False "immutable" True
+  , FunctionFact "character_length" 1 ["bpchar"] "i32" [] [] False "immutable" True
+  , FunctionFact "octet_length" 1 ["bpchar"] "i32" [] [] False "immutable" False
   , FunctionFact "bit_length" 1 ["text"] "i32" [] [] False "immutable" True
   , FunctionFact "bit_length" 1 ["bytea"] "i32" [] [] False "immutable" True
   , FunctionFact "substr" 2 ["text", "integer"] "text" [] [] True "immutable" False
@@ -160,8 +172,8 @@ functionFacts =
   , FunctionFact "overlay" 4 ["text", "text", "integer", "integer"] "text" [] [] True "immutable" False
   , FunctionFact "overlay" 3 ["bytea", "bytea", "integer"] "bytea" [] [] True "immutable" False
   , FunctionFact "overlay" 4 ["bytea", "bytea", "integer", "integer"] "bytea" [] [] True "immutable" False
-  , FunctionFact "left" 2 ["text", "integer"] "text" [] [] True "immutable" False
-  , FunctionFact "right" 2 ["text", "integer"] "text" [] [] True "immutable" False
+  , FunctionFact "left" 2 ["text", "integer"] "text" [] [] False "immutable" True
+  , FunctionFact "right" 2 ["text", "integer"] "text" [] [] False "immutable" True
   , FunctionFact "lpad" 2 ["text", "integer"] "text" [] [] True "immutable" False
   , FunctionFact "lpad" 3 ["text", "integer", "text"] "text" [] [] True "immutable" False
   , FunctionFact "rpad" 2 ["text", "integer"] "text" [] [] True "immutable" False
@@ -187,7 +199,7 @@ functionFacts =
   , FunctionFact "ascii" 1 ["text"] "i32" [] [] False "immutable" True
   , FunctionFact "chr" 1 ["integer"] "text" [] [] True "immutable" False
   , FunctionFact "initcap" 1 ["text"] "text" [] [] False "immutable" True
-  , FunctionFact "to_hex" 1 ["integer"] "text" [] [] True "immutable" False
+  , FunctionFact "to_hex" 1 ["integer"] "text" [] [] False "immutable" True
   , FunctionFact "encode" 2 ["bytea", "text"] "text" [] [] True "immutable" False
   , FunctionFact "decode" 2 ["text", "text"] "bytea" [] [] True "immutable" False
   , FunctionFact "get_byte" 2 ["bytea", "integer"] "i32" [] [] True "immutable" False
@@ -196,10 +208,10 @@ functionFacts =
   , FunctionFact "set_bit" 3 ["bytea", "integer", "integer"] "bytea" [] [] True "immutable" False
   , FunctionFact "md5" 1 ["text"] "text" [] [] False "immutable" True
   , FunctionFact "md5" 1 ["bytea"] "text" [] [] False "immutable" True
-  , FunctionFact "sha224" 1 ["bytea"] "bytea" [] [] True "immutable" False
-  , FunctionFact "sha256" 1 ["bytea"] "bytea" [] [] True "immutable" False
-  , FunctionFact "sha384" 1 ["bytea"] "bytea" [] [] True "immutable" False
-  , FunctionFact "sha512" 1 ["bytea"] "bytea" [] [] True "immutable" False
+  , FunctionFact "sha224" 1 ["bytea"] "bytea" [] [] False "immutable" True
+  , FunctionFact "sha256" 1 ["bytea"] "bytea" [] [] False "immutable" True
+  , FunctionFact "sha384" 1 ["bytea"] "bytea" [] [] False "immutable" True
+  , FunctionFact "sha512" 1 ["bytea"] "bytea" [] [] False "immutable" True
   , FunctionFact "quote_literal" 1 ["text"] "text" [] [] True "immutable" False
   , FunctionFact "quote_ident" 1 ["text"] "text" [] [] True "immutable" False
   , FunctionFact "quote_nullable" 1 ["text"] "text" [] [] True "immutable" False

@@ -68,6 +68,7 @@ data Kind
   | KRange
   | KUnknown
   | KRecord
+  | KTime
   deriving (Eq, Ord, Show, Enum, Bounded)
 
 data Field = TField {fieldName :: String, fieldType :: SqlType, fieldNotNull :: Bool}

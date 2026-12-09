@@ -1,4 +1,4 @@
--- | Reading an on-disk database image (spec/fileformat/format.md, format_version 56): meta-slot
+-- | Reading an on-disk database image (spec/fileformat/format.md, format_version 75): meta-slot
 -- selection with commit-manifest and remap-list validation (design/validated-cow.md), the catalog
 -- tree (design/catalog-tree.md), and the B+tree walk. Every structural failure is XX001. The engine materializes the
 -- decoded catalog itself ('Jed.Engine.openImage').
@@ -69,6 +69,8 @@ data TypeDesc
   | TComposite String
   | TArray TypeDesc
   | TRange Int
+  | TEnum String
+  | TDomain String
   deriving (Eq, Show)
 
 data CatColumn = CatColumn
@@ -180,7 +182,7 @@ metaSlot bytes ps slot = do
   when (B.length bytes < (slot + 1) * ps) $ bad "short meta"
   let m = slice (slot * ps) ps bytes
   unless (B.take 4 m == B.pack [0x4A, 0x45, 0x44, 0x42]) $ bad "bad magic"
-  unless (u16At m 4 == 56) $ bad "unsupported format version"
+  unless (u16At m 4 == 75) $ bad "unsupported format version"
   unless (u16At m 6 == 0) $ bad "reserved meta field"
   unless (u32At m 8 == ps) $ bad "page size mismatch"
   unless (crc32Update (crc32 (B.take 32 m)) (B.drop 36 m) == fromIntegral (u32At m 32)) $ bad "meta checksum mismatch"
@@ -361,7 +363,7 @@ splitKey k = case B.uncons k of
   Nothing -> bad "empty catalog key"
   Just (g0, rest) -> do
     let g = fromIntegral g0 :: Int
-    when (g > 7) $ bad "catalog key group"
+    when (g > 10) $ bad "catalog key group"
     if g == 0
       then do
         unless (B.null rest) $ bad "database entry key"
@@ -417,10 +419,11 @@ catalog im = do
         (x, n) <- runP p b 0
         unless (n == B.length b) $ bad "catalog entry length"
         Right x
-  types <- forM [(n, b) | (1, n, _, b) <- keyed] $ \(n, b) -> whole (typeP n) b
+  dir <- forM [(n, b) | (10, n, _, b) <- keyed] $ \(n, b) -> whole (directoryP n) b
+  types <- forM [(n, b) | (1, n, _, b) <- keyed] $ \(n, b) -> whole (typeP dir n) b
   seqs <- forM [(n, b) | (2, n, _, b) <- keyed] $ \(n, b) -> whole (seqP n) b
   colls <- forM [(n, b) | (3, n, _, b) <- keyed] $ \(n, b) -> whole (collationP n) b
-  defs <- forM [(n, b) | (4, n, _, b) <- keyed] $ \(n, b) -> whole (tableP n) b
+  defs <- forM [(n, b) | (4, n, _, b) <- keyed] $ \(n, b) -> whole (tableP dir n) b
   let states = M.fromList [(n, b) | (5, n, _, b) <- keyed]
       defNames = S.fromList (map ctbName defs)
   forM_ (M.keys states) $ \n -> unless (S.member n defNames) $ bad "table state entry without a definition"
@@ -452,18 +455,18 @@ stateP t = do
   roots <- forM (ctbIndexes t) (const p32)
   pure t {ctbRoot = root, ctbRowCount = rows, ctbIndexes = [ix {ciRoot = r} | (ix, r) <- zip (ctbIndexes t) roots]}
 
--- | A composite-type entry's body (group 1).
-typeP :: String -> P (String, [(String, TypeDesc, Bool)])
-typeP name = do
+-- | A composite-type entry's body (group 1): per field its name, its type reference, then its flags
+-- (format.md "Composite-type entry", v74).
+typeP :: Dir -> String -> P (String, [(String, TypeDesc, Bool)])
+typeP dir name = do
   n <- p16
   when (n < 1) $ pFail "empty composite type"
   fs <- forM [1 .. n] $ \_ -> do
     fname <- pStr
     code <- p8
-    td0 <- typeTail code
+    td <- typeRef dir code
     fl <- p8
     when (fl .&. 0xFE /= 0) $ pFail "composite field flags"
-    td <- typmods td0
     pure (fname, td, fl .&. 1 /= 0)
   pure (name, fs)
 
@@ -491,37 +494,106 @@ collationP name = do
   _ <- pStr
   pure (CatCollation name (fl .&. 1 /= 0) uv cv)
 
--- | A type code's descriptor tail (a composite name, an array element, a range element).
-typeTail :: Int -> P TypeDesc
-typeTail code = case code of
+-- | The type directory (group 10, format.md "Type directory entry", v74): each entry's name and
+-- layout class, in key order, so a reference's index is its rank.
+type Dir = [(String, Int)]
+
+directoryP :: String -> P (String, Int)
+directoryP name = do
+  comp <- pStr
+  _ <- p32
+  cls <- p8
+  when (cls > 10) $ pFail "unknown layout class"
+  when (cls == 7) $ do
+    w <- p8
+    when (w == 0) $ pFail "bytes(0) class"
+  fl <- p8
+  when (fl .&. 0x80 /= 0) $ pFail "type directory flags"
+  let kind = fl .&. 0x1F
+  unless (kind `elem` [0, 0x07, 0x18]) $ pFail "type directory kind"
+  when (kind /= 0 && cls /= 0) $ pFail "custom kind on a fixed class"
+  when (fl .&. 0x20 /= 0) $ do
+    n <- p16
+    when (n == 0) $ pFail "empty pair list"
+    forM_ [1 .. n] $ \_ -> do
+      _ <- p32
+      c <- p8
+      when (c == 7) (() <$ p8)
+  when (null comp && lookup name preloadedCodes == Nothing) $ pFail ("unknown preloaded type " ++ name)
+  pure (name, cls)
+
+-- | The pre-v74 stable code this core's descriptors use for a preloaded type's directory name.
+preloadedCodes :: [(String, Int)]
+preloadedCodes =
+  [ ("i16", 1), ("i32", 2), ("i64", 3), ("text", 4), ("boolean", 5), ("decimal", 6), ("bytea", 7), ("uuid", 8)
+  , ("timestamp", 9), ("timestamptz", 10), ("interval", 11), ("f64", 12), ("f32", 13), ("date", 16)
+  , ("json", 18), ("jsonb", 19), ("jsonpath", 20), ("bpchar", 23), ("time", 24)
+  ]
+
+pI32 :: P Int
+pI32 = (\u -> if u >= 2147483648 then u - 4294967296 else u) <$> p32
+
+-- | A type reference after its code (format.md "Type reference", v74).
+typeRef :: Dir -> Int -> P TypeDesc
+typeRef dir code = case code of
+  26 -> scalarRef dir
   14 -> TComposite <$> pStr
+  21 -> TEnum <$> pStr
+  22 -> TDomain <$> pStr
   15 -> do
     ec <- p8
-    when (ec == 15 || ec == 0 || ec > 19) $ pFail "array element type"
-    TArray <$> (if ec == 14 then TComposite <$> pStr else pure (TScalar ec 0 0 0 0 0))
+    unless (ec `elem` [26, 14, 21, 22]) $ pFail "array element type"
+    TArray <$> typeRef dir ec
   17 -> do
     ec <- p8
-    unless (ec `elem` [2, 3, 6, 9, 10, 16]) $ pFail "range element type"
-    pure (TRange ec)
-  _ | code >= 1 && code <= 19 -> pure (TScalar code 0 0 0 0 0)
+    unless (ec == 26) $ pFail "range element type"
+    ix <- p16
+    tm <- pI32
+    when (ix >= length dir || tm /= -1) $ pFail "range element type"
+    case lookup (fst (dir !! ix)) preloadedCodes of
+      Just c | c `elem` [2, 3, 6, 9, 10, 16] -> pure (TRange c)
+      _ -> pFail "range element type"
   _ -> pFail "unknown type code"
 
--- | A scalar's typmod fields (format.md "Each catalog entry").
-typmods :: TypeDesc -> P TypeDesc
-typmods td = case td of
-  TScalar 6 _ _ _ _ _ -> (\p s -> TScalar 6 p s 0 0 0) <$> p16 <*> p16
-  TScalar 4 _ _ _ _ _ -> (\v -> TScalar 4 0 0 v 0 0) <$> p32
-  TScalar c _ _ _ _ _ | c `elem` [9, 10] -> (\tp -> TScalar c 0 0 0 tp 0) <$> p8
-  TScalar 11 _ _ _ _ _ -> do
-    f <- p8
-    pr <- p8
-    when (f > 13) $ pFail "interval qualifier"
-    pure (TScalar 11 0 0 0 f pr)
-  _ -> pure td
+-- | A code-26 reference: the directory entry and its typmod, unpacked into this core's descriptor.
+scalarRef :: Dir -> P TypeDesc
+scalarRef dir = do
+  ix <- p16
+  tm <- pI32
+  when (ix >= length dir) $ pFail "type index past the directory"
+  when (tm < -1) $ pFail "typmod below -1"
+  let name = fst (dir !! ix)
+      none = tm == -1
+  case lookup name preloadedCodes of
+    Nothing -> pFail ("host type " ++ name ++ " is not available")
+    Just c -> case c of
+      6
+        | none -> pure (TScalar 6 0 0 0 0 0)
+        | otherwise -> do
+            let p = tm `div` 65536
+                s0 = tm `mod` 65536
+                s = if s0 >= 32768 then s0 - 65536 else s0
+            when (p < 1 || p > 1000 || s < -1000 || s > 1000) $ pFail "decimal typmod"
+            pure (TScalar 6 p s 0 0 0)
+      _ | c `elem` [4, 23] -> do
+            when (not none && (tm < 1 || tm > 10485760)) $ pFail "length typmod"
+            pure (TScalar c 0 0 (if none then 0 else tm) 0 0)
+        | c `elem` [9, 10, 24] -> do
+            when (not none && tm > 6) $ pFail "precision typmod"
+            pure (TScalar c 0 0 0 (if none then 0xFF else tm) 0)
+        | c == 11 ->
+            if none then pure (TScalar 11 0 0 0 0 0xFF) else do
+              let f = tm `div` 65536
+                  pr = tm `mod` 65536
+              when (f > 13 || (pr /= 0xFFFF && pr > 6) || (f == 0 && pr == 0xFFFF)) $ pFail "interval typmod"
+              pure (TScalar 11 0 0 0 f (if pr == 0xFFFF then 0xFF else pr))
+        | otherwise -> do
+            unless none $ pFail "typmod on a type without one"
+            pure (TScalar c 0 0 0 0 0)
 
 -- | A table definition entry's body (group 4); the roots and row count come from its state entry.
-tableP :: String -> P CatTable
-tableP name = do
+tableP :: Dir -> String -> P CatTable
+tableP dir name = do
   ncol <- p16
   cols <- forM [1 .. ncol] $ \_ -> do
     cname <- pStr
@@ -532,8 +604,7 @@ tableP name = do
     when (fl .&. 0x20 /= 0 && fl .&. 0x10 == 0) $ pFail "identity_always without identity"
     when (fl .&. 0x10 /= 0 && (fl .&. 0x0A /= 0x0A)) $ pFail "identity flags"
     when (fl .&. 0x80 /= 0 && (fl .&. 0x08 == 0 || fl .&. 0x14 /= 0)) $ pFail "generated column flags"
-    td0 <- typeTail code
-    td <- typmods td0
+    td <- typeRef dir code
     case td of
       TComposite _ -> when (fl .&. complementBits [1, 3, 7] /= 0) $ pFail "composite column flags"
       TArray _ -> when (fl .&. 0x34 /= 0) $ pFail "array column flags"
@@ -612,15 +683,19 @@ tableP name = do
       forM_ [1 .. n] $ \_ -> do
         _ <- pStr
         na <- p16
-        _ <- pBytes na
-        _ <- p8
+        forM_ [0 .. na] $ \_ -> do
+          c <- p8
+          unless (c == 26) $ pFail "host dependency type"
+          _ <- p16
+          tm <- pI32
+          unless (tm == -1) $ pFail "host dependency typmod"
         _ <- pStr
         p32
 
 collatableDesc :: TypeDesc -> Bool
 collatableDesc td = case td of
-  TScalar 4 _ _ _ _ _ -> True
-  TArray (TScalar 4 _ _ _ _ _) -> True
+  TScalar c _ _ _ _ _ -> c `elem` [4, 23]
+  TArray (TScalar c _ _ _ _ _) -> c `elem` [4, 23]
   _ -> False
 
 -- | The value-codec bytes of a constant default: a presence tag, then the type's body. Only the
@@ -640,10 +715,10 @@ valueBytes td = do
       TScalar c _ _ _ _ _
         | c `elem` [1] -> () <$ pBytes 2
         | c `elem` [2, 13, 16] -> () <$ pBytes 4
-        | c `elem` [3, 9, 10, 12] -> () <$ pBytes 8
+        | c `elem` [3, 9, 10, 12, 24] -> () <$ pBytes 8
         | c == 5 -> () <$ pBytes 1
         | c `elem` [8, 11] -> () <$ pBytes 16
-        | c `elem` [4, 7, 18, 20] -> p16 >>= \n -> () <$ pBytes n
+        | c `elem` [4, 7, 18, 20, 23] -> p16 >>= \n -> () <$ pBytes n
         | c == 6 -> do
             _ <- p8
             _ <- p16

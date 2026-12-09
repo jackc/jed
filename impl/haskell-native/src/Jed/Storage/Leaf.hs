@@ -8,6 +8,7 @@ module Jed.Storage.Leaf
   , leafPayloadSize
   , encodeLeaf
   , decodeLeaf
+  , leafKeys
   ) where
 
 import Control.Monad (forM, forM_, unless, when)
@@ -100,7 +101,11 @@ layout lc entries sizing = do
         cells <- columnCellsFixed c
         let t = lcTypes lc !! c
             w = fixedWidth t
-        pure (if w > 0 then fixedRegion t cells w sizing else variableRegion t cells sizing)
+        pure
+          ( if tKind t == KBool && n >= 2
+              then bitsRegion cells sizing
+              else if w > 0 then fixedRegion t cells w sizing else variableRegion t cells sizing
+          )
   let dirStart = headSize + 2 * (ncols + 1)
       offsets = scanl (+) dirStart (map fst regions)
       total = last offsets
@@ -133,12 +138,30 @@ layout lc entries sizing = do
               else case (tKind t, vDatum v) of
                 (KDecimal, DDec d) -> do
                   let s = tScale t
-                      unscaled = dCoef d * 10 ^ (s - dScale d)
+                      unscaled = if s >= dScale d then dCoef d * 10 ^ (s - dScale d) else dCoef d `quot` 10 ^ (dScale d - s)
                   Right (Just (build (putSigned unscaled w)))
                 _ -> Just <$> encodeBody v
 
+-- | Kinds 1 and 6 take an integer-bodied slot of at most 8 bytes; a 16-byte decimal slot is always
+-- kind 0 (format.md "Fixed-width column slot", v61).
 offsettable :: SqlType -> Bool
-offsettable t = tKind t `elem` [KI16, KI32, KI64, KDate, KTimestamp, KTimestamptz, KDecimal]
+offsettable t = tKind t `elem` [KI16, KI32, KI64, KDate, KTime, KTimestamp, KTimestamptz, KDecimal] && fixedWidth t <= 8
+
+-- | Kind 7 (v72): a bool-class column of a leaf of two or more records, a null bitmap then a value
+-- bitmap, both MSB-first.
+bitsRegion :: [Maybe B.ByteString] -> Bool -> (Int, B.ByteString)
+bitsRegion cells sizing =
+  let n = length cells
+      len = (n + 7) `div` 8
+      arr = listArray (0, n - 1) cells :: Array Int (Maybe B.ByteString)
+      bitmap f = B.pack [foldl (\a j -> if f (arr ! (i * 8 + j)) then a .|. (0x80 `shiftR` j) else a) 0 [0 .. min 7 (n - i * 8 - 1)] | i <- [0 .. len - 1]]
+      nulls = bitmap isNothing
+      values = bitmap (maybe False (\b -> B.length b == 1 && B.head b /= 0))
+   in (1 + 2 * len, if sizing then B.empty else build (BB.word8 7 <> BB.byteString nulls <> BB.byteString values))
+
+-- | An array whose element has an integer layout class packs as kind 4 (format.md "Leaf node", v68).
+packableElement :: SqlType -> Bool
+packableElement e = isInteger e || tKind e `elem` [KDate, KTime, KTimestamp, KTimestamptz]
 
 -- | Narrowest of 0, 1, 2, 4 holding the span (or 8 when none does).
 forWidth :: Integer -> Int
@@ -229,7 +252,7 @@ variableRegion t cells sizing =
       plainSize = 1 + 2 * n + sum [B.length c | Just c <- cells]
       plain = (plainSize, if sizing then B.empty else plainBytes)
       plainBytes = build (BB.word8 0 <> mconcat [BB.word16BE (fromIntegral o) | o <- drop 1 (scanl (+) 0 [maybe 0 B.length c | c <- cells])] <> mconcat [BB.byteString c | Just c <- cells])
-   in if tKind t == KArray && maybe False isInteger (tElement t)
+   in if tKind t == KArray && maybe False packableElement (tElement t)
         then case packedArrays (fromMaybe tI64 (tElement t)) cells sizing of
           Just (s, b) | s < plainSize -> (s, b)
           _ -> plain
@@ -305,28 +328,38 @@ packedArrays element cells sizing = do
 
 -- Decoding ----------------------------------------------------------------------------------------
 
-decodeLeaf :: LeafCodec -> Int -> B.ByteString -> Int -> Result [Entry]
-decodeLeaf lc tagBytes payload count = do
+-- | The keys of a leaf and where its column directory starts, from the structural head alone.
+leafKeys :: LeafCodec -> B.ByteString -> Int -> Result ([B.ByteString], Int)
+leafKeys lc payload count = do
   when (count <= 0 || count > B.length payload) $ Left (corrupt "invalid leaf count")
   let at i = fromIntegral (B.index payload i) :: Int
       u16 i = at i * 256 + at (i + 1)
   let flags = at 0
-  when (flags .&. complementMask /= 0) $ Left (corrupt "reserved leaf flags")
+  when (flags .&. 0xFC /= 0) $ Left (corrupt "reserved leaf flags")
   let p0 = 1
       (width, p1) = if flags .&. 1 /= 0 then (u16 p0, p0 + 2) else (0, p0)
   when (width /= lcFixedKey lc) $ Left (corrupt "leaf key width disagrees with schema")
   let (prefix, p2) = if flags .&. 2 /= 0 then let l = u16 p1 in (B.take l (B.drop (p1 + 2) payload), p1 + 2 + l) else (B.empty, p1)
   when (flags .&. 2 /= 0 && B.null prefix) $ Left (corrupt "invalid key prefix")
+  when (p2 + (if width > 0 then 0 else 2 * count) > B.length payload) $ Left (corrupt "invalid key directory")
   let (ends, p3) =
         if width > 0
           then ([(i + 1) * (width - B.length prefix) | i <- [0 .. count - 1]], p2)
           else ([u16 (p2 + 2 * i) | i <- [0 .. count - 1]], p2 + 2 * count)
   unless (and (zipWith (<) (0 : ends) ends)) $ Left (corrupt "invalid key directory")
+  when (p3 + last ends > B.length payload) $ Left (corrupt "invalid key directory")
   let blob = B.drop p3 payload
       keys = [B.append prefix (B.take (e - s) (B.drop s blob)) | (s, e) <- zip (0 : ends) ends]
-      p4 = p3 + last ends
+  Right (keys, p3 + last ends)
+
+decodeLeaf :: LeafCodec -> Int -> B.ByteString -> Int -> Result [Entry]
+decodeLeaf lc tagBytes payload count = do
+  (keys, p4) <- leafKeys lc payload count
+  let at i = fromIntegral (B.index payload i) :: Int
+      u16 i = at i * 256 + at (i + 1)
       ncols = length (lcTypes lc)
       colDir = [u16 (p4 + 2 * c) | c <- [0 .. ncols]]
+  when (p4 + 2 * (ncols + 1) > B.length payload) $ Left (corrupt "invalid column directory")
   when (head colDir /= p4 + 2 * (ncols + 1)) $ Left (corrupt "invalid first column offset")
   columns <- forM [0 .. ncols - 1] $ \c -> do
     let s = colDir !! c
@@ -344,8 +377,6 @@ decodeLeaf lc tagBytes payload count = do
           Right (Cell t (Just v) 0 B.empty 0 0 0 B.empty (fixedBytesOf v))
       else decodeRegion t tagBytes region count
   pure [Entry k (Row [columns !! c !! i | c <- [0 .. ncols - 1]]) | (i, k) <- zip [0 ..] keys]
-  where
-    complementMask = 0xFC
 
 decodeRegion :: SqlType -> Int -> B.ByteString -> Int -> Result [Cell]
 decodeRegion t tagBytes region n = do
@@ -360,7 +391,8 @@ decodeRegion t tagBytes region n = do
           if tKind t == KDecimal
             then do
               let u = beSigned bytes
-              Right (Value t (DDec (Decimal u (tScale t))))
+                  s = tScale t
+              Right (Value t (DDec (if s >= 0 then Decimal u s else Decimal (u * 10 ^ negate s) 0)))
             else runReader (decodeBody t) bytes
         Right (Cell t (Just v) 0 B.empty 0 0 0 B.empty (fixedBytesOf v))
       nullCell = Cell t (Just (nullOf t)) 0 B.empty 0 0 0 B.empty Nothing
@@ -369,6 +401,17 @@ decodeRegion t tagBytes region n = do
       let bm = B.take bitmapLen body
           rest = B.drop bitmapLen body
       case kind of
+        7 | tKind t == KBool -> do
+          unless (B.length body == 2 * bitmapLen) $ Left (corrupt "bits region extent")
+          let valueBit i = isNullAt rest i
+              pad = [i | i <- [n .. bitmapLen * 8 - 1], valueBit i]
+          unless (null pad) $ Left (corrupt "bits region padding")
+          forM [0 .. n - 1] $ \i ->
+            if isNullAt bm i
+              then if valueBit i then Left (corrupt "value bit set on a NULL") else Right nullCell
+              else mk (B.singleton (if valueBit i then 1 else 0))
+        7 -> Left (corrupt "bits region on a non-bool column")
+        _ | kind == 1 || kind == 6, not (offsettable t) -> Left (corrupt "offset region on a column without one")
         0 -> forM [0 .. n - 1] $ \i -> if isNullAt bm i then Right nullCell else mk (B.take w (B.drop (i * w) rest))
         1 -> do
           let base = beUnsigned (B.take w rest)

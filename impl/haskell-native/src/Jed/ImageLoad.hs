@@ -22,7 +22,7 @@ import Jed.Env
 import Jed.Error
 import Jed.FileImage
 import Jed.Storage.Cell (Cell (..), Row (..))
-import Jed.Storage.Leaf (Entry (..), decodeLeaf, indexCodec, tableCodec)
+import Jed.Storage.Leaf (Entry (..), decodeLeaf, indexCodec, leafKeys, tableCodec)
 import Jed.Storage.Tree (Tree (..), emptyTree, treeEntries, treePut)
 import Jed.Types
 import Jed.Ast (Expr (Unparsed), Statement (SUnparsed))
@@ -284,7 +284,13 @@ loadRows db im t = when (ctbRoot t /= 0) $ do
   entries <- fmap concat . forM leaves $ \(_, payload, n, lower) -> do
     -- the leaf's structure (keys, directories, stored bytes) is checked now, its values later
     r <- try (either throwIO pure (decodeLeaf codec 0 payload n) >>= \es -> es <$ evaluate (sum [B.length (eKey e) + sum [cTag c + B.length (cStored c) | c <- rowCells (eRow e)] | e <- es]))
-    pure (either (\(err :: SqlError) -> [placeholder err lower]) id r)
+    -- every record of a leaf whose keys still read faults on touch; a leaf whose head does not read
+    -- stands as one record at its lower bound
+    pure $ case r of
+      Right es -> es
+      Left (err :: SqlError) -> case leafKeys codec payload n of
+        Right (ks, _) -> [(placeholder err lower) {eKey = k} | k <- ks]
+        Left _ -> [placeholder err lower]
   let fill e = e {eRow = Row (map fillCell (rowCells (eRow e)))}
       fillCell c
         | cFirstPage c /= 0 && B.null (cStored c) = c {cStored = either throw id (overflowBytes im (cFirstPage c) (cStoredLen c)), cFirstPage = cFirstPage c}
