@@ -53,9 +53,7 @@ public final class Check {
                 AttachmentHostTest.main(new String[0]);
                 GinPostingRunsTest.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "encoding/gin_posting_runs.toml").toString() });
                 EncodingTest.main(new String[0]);
-                // The vectors postdate the 637bd3e7a check baseline; fall back to the checkout's own spec until the pin moves.
-                Path jsonbVectors = Path.of(args.length == 2 ? args[1] : "spec", "encoding/jsonb.toml");
-                JsonbKeyTest.main(new String[] { (java.nio.file.Files.exists(jsonbVectors) ? jsonbVectors : Path.of("spec/encoding/jsonb.toml")).toString() });
+                JsonbKeyTest.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "encoding/jsonb.toml").toString() });
                 RowSpoolTest.main(new String[0]);
                 StoredRowTest.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "fileformat/fixtures").toString() });
                 TableLeafCodecTest.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "fileformat/fixtures").toString() });
