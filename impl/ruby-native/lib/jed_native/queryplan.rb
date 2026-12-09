@@ -275,11 +275,15 @@ module JedNative
         rows = group_expressions.empty? ? 1 : estimate_distinct_rows(node.rows, group_expressions)
         cost = node.cost + node.rows * (aggregate_calls.length + group_expressions.sum { |expression| expression_work(expression) } + aggregate_calls.sum { |expression| expression.args.sum { |argument| expression_work(argument) } })
         detail = "groups=#{group_expressions.length} aggs=#{aggregate_calls.length}"
+        # Above the Aggregate, VERBOSE reads its output frame: the grouping keys, then the
+        # aggregate calls, as slots (explain.md §5).
+        frame = group_expressions + aggregate_calls
         if having
           cost += rows * expression_work(having)
           rows = estimate_predicate(rows, having)
-          detail += @explain_options[:verbose] ? "; having=#{plan_expression(having)}" : "; having:conjuncts=#{conjunctions(having).length}"
+          detail += @explain_options[:verbose] ? "; having=#{plan_expression(aggregate_frame_expression(having, frame))}" : "; having:conjuncts=#{conjunctions(having).length}"
         end
+        verbose_outputs = outputs.map { |expression| aggregate_frame_expression(expression, frame) } if @explain_options[:verbose]
         node = plan_node('Aggregate', detail, rows, cost, [node], :aggregate)
       end
       if outputs.any? { |expression| expression_nodes(expression).any? { |part| part.kind == :window } } || !(statement[:windows] || {}).empty?
@@ -314,7 +318,7 @@ module JedNative
       end
       node.cost = [MAX_ESTIMATE, node.cost + node.rows * (1 + outputs.sum { |expression| expression_work(expression) })].min
       if @explain_options[:verbose]
-        text = "output=[#{outputs.map { |expression| plan_expression(expression) }.join(', ')}]"
+        text = "output=[#{(verbose_outputs || outputs).map { |expression| plan_expression(expression) }.join(', ')}]"
         node.detail = node.detail == '-' ? text : "#{node.detail}; #{text}"
       end
       node.lane = streaming_order == :blocking ? 'buffered' : 'streaming'
@@ -447,6 +451,17 @@ module JedNative
       ordered = (statement[:order_by] || []).map { |order| identity.call(resolve.call(order[:expr]).first) }
       appended = keys.reject { |expression, _| ordered.include?(identity.call(expression)) }
       { keys: keys.map(&:first), appended: appended.length, work: appended.sum { |expression, output| output ? 0 : expression_work(expression) } }
+    end
+
+    # An expression over an Aggregate's input rewritten to read its output frame: a subtree equal
+    # to a grouping key or an aggregate call becomes that frame slot.
+    def aggregate_frame_expression(expression, frame)
+      return expression unless expression.is_a?(Expression)
+      slot = frame.index(expression)
+      return Expression.new(kind: :column, type: expression.type, value: slot) if slot
+      return expression unless expression.args.is_a?(Array) && !expression.args.empty?
+      args = expression.args.map { |argument| argument.is_a?(Expression) ? aggregate_frame_expression(argument, frame) : argument }
+      args.each_with_index.all? { |argument, index| argument.equal?(expression.args[index]) } ? expression : expression.dup.tap { |copy| copy.args = args }
     end
 
     def expression_work(expression)
