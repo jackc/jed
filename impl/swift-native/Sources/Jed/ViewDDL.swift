@@ -25,6 +25,7 @@ extension CatalogDDL {
         var image = snapshot.catalog
         if occupied {
             guard syntax.replace else { throw JedError("42P07", "relation \(name) already exists") }
+            if image.isMaterializedTable(name) { throw JedError("42809", "\"\(name)\" is not a view") }
             guard let index = image.views.firstIndex(where: { $0.name == name }) else {
                 if settings.targetDomain == DomainNames.temporary,
                    settings.domains?.snapshots[DomainNames.main]?.catalog.views.contains(where: { $0.name == name }) == true {
@@ -60,7 +61,11 @@ extension CatalogDDL {
     static func alterView(_ syntax: SQLAlterView, source: SQLText, snapshot: inout DomainSnapshot,
                           settings: SessionSettings, context: ExpressionContext) throws {
         try SystemRelationPlan.rejectTarget(syntax.name.name)
+        if syntax.materialized {
+            try MaterializedViews.alter(syntax, snapshot: &snapshot, settings: settings, context: context); return
+        }
         let name = try CatalogDomain.name(syntax.name, settings: settings)
+        if snapshot.catalog.isMaterializedTable(name) { throw JedError("42809", "\"\(name)\" is not a view") }
         guard let index = snapshot.catalog.views.firstIndex(where: { $0.name == name }) else {
             if CatalogSQL.relationNames(snapshot.catalog).contains(name) { throw JedError("42809", "\(name) is not a view") }
             if syntax.ifExists { return }
@@ -148,8 +153,9 @@ extension CatalogDDL {
             }
         }
         guard !removed.isEmpty else { return }
-        var image = snapshot.catalog; image.views.removeAll { removed.contains($0.name) }
+        var image = snapshot.catalog; let before = image; _ = image.removeViews(removed)
         try snapshot.updateCatalog(image, schemaChanged: true)
+        snapshot.forgetDroppedMaterializedHalves(before)
     }
     private static func viewColumn(_ name: SQLText, view: CatalogView) throws -> Int {
         guard let position = view.columns.firstIndex(where: { $0.name == name }) else { throw JedError("42703", "column \(name) of relation \(view.name) does not exist") }

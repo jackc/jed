@@ -144,7 +144,7 @@ internal enum AlterColumnDDL {
                 if view.dependencies.contains(where: { $0.kind == 1 && views.contains($0.name) }) { views.insert(view.name); changed = true }
             }
         }
-        image.views.removeAll { views.contains($0.name) }
+        _ = image.removeViews(views)
         try ViewRewrite.droppingColumn(in: &image, table: table.name, ordinal: ordinal, domain: domain)
         table.checks.removeAll { checks.contains($0.name) }
         table.indexes.removeAll { indexes.contains($0.name) }

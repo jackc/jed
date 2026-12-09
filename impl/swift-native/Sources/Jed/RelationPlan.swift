@@ -146,7 +146,7 @@ internal final class RelationPlan {
                 do { selected = try domains.relation(name) }
                 catch let error as JedError where error.code == "42P01" { throw error.at(name.span.position) }
                 let owner = selected.snapshot
-                if let view = owner.catalog.views.first(where: { $0.name == name.name }) {
+                if let view = owner.catalog.views.first(where: { $0.name == name.name && !$0.materialized }) {
                     guard !DomainNames.isAttachment(selected.name) || domains.implicitDomain == selected.name else {
                         throw JedError("0A000", "views in attached databases are not supported")
                     }

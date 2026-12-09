@@ -27,6 +27,8 @@ internal enum StatementDomain {
         case .createTable(let value):
             try created(value.name, temporary: value.temporary)
             if value.withData, let query = value.query { try nested(.query(query)) }
+        case .createView(let value) where value.materialized: append(DomainNames.main)
+        case .refreshMaterializedView: append(DomainNames.main)
         case .createView(let value): append(try ViewDomain.created(value, domains: domains))
         case .createType(let value): try created(value.name)
         case .alterType, .alterDomain: append(DomainNames.main)

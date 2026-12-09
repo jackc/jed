@@ -4,7 +4,7 @@ internal struct SystemRelationPlan {
     enum Kind: String {
         case tables = "jed_tables", columns = "jed_columns", indexes = "jed_indexes"
         case constraints = "jed_constraints", statistics = "jed_statistics", sequences = "jed_sequences"
-        case types = "jed_types", fields = "jed_type_fields", views = "jed_views"
+        case types = "jed_types", fields = "jed_type_fields", views = "jed_views", matviews = "jed_matviews"
     }
     let kind: Kind
     let snapshot: DomainSnapshot
@@ -45,6 +45,7 @@ internal struct SystemRelationPlan {
         case .fields: definition = [("type_name", text), ("name", text), ("ordinal", i32), ("type", text), ("not_null", bool)]
         case .views: definition = [("name", text), ("definition", text), ("columns", .array(text)), ("check_option", text),
             ("security_barrier", bool), ("security_invoker", bool)]
+        case .matviews: definition = [("name", text), ("definition", text), ("columns", .array(text)), ("populated", bool)]
         }
         return SystemRelationPlan(kind: kind, snapshot: owner, sourceDomain: sourceDomain, settings: settings,
             columns: definition.enumerated().map { ExpressionColumn(name: sqlText($0.element.0), qualifier: alias ?? name.name,
@@ -66,7 +67,7 @@ internal struct SystemRelationPlan {
         }
         switch kind {
         case .tables:
-            for table in tables { try row([.text(table.name)]) }
+            for table in tables where !catalog.isMaterializedTable(table.name) { try row([.text(table.name)]) }
         case .columns:
             for table in tables {
                 let types = try snapshot.tableTypes(table)
@@ -83,7 +84,7 @@ internal struct SystemRelationPlan {
             // Attached catalog views are inspectable, but their definitions
             // cannot be resolved as attached query relations (introspection §5).
             if sourceDomain != DomainNames.main && sourceDomain != DomainNames.temporary { break }
-            for view in catalog.views.sorted(by: { $0.name < $1.name }) {
+            for view in catalog.views.sorted(by: { $0.name < $1.name }) where !view.materialized {
                 var unrestricted = settings
                 unrestricted.domains = try QueryDomains.statement(snapshot: snapshot, settings: settings).viewScope(owner: sourceDomain)
                 unrestricted.targetDomain = sourceDomain
@@ -160,8 +161,12 @@ internal struct SystemRelationPlan {
                         Self.text(Self.typeText(try field.type.resolve(snapshot.types))), .boolean(field.notNull)])
                 }
             }
+        case .matviews:
+            for view in catalog.views.sorted(by: { $0.name < $1.name }) where view.materialized {
+                try row([.text(view.name), .text(view.definition), try names(view.columns.map(\.name)), .boolean(view.populated)])
+            }
         case .views:
-            for view in catalog.views.sorted(by: { $0.name < $1.name }) {
+            for view in catalog.views.sorted(by: { $0.name < $1.name }) where !view.materialized {
                 try row([.text(view.name), .text(view.definition), try names(view.columns.map(\.name)),
                     Self.text(view.checkOption == 1 ? "LOCAL" : view.checkOption == 2 ? "CASCADED" : "NONE"),
                     .boolean(view.securityBarrier), .boolean(view.securityInvoker)])

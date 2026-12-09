@@ -304,6 +304,39 @@ internal struct CatalogView: Sendable {
     var checkOption: UInt8 = 0
     var securityBarrier = false
     var securityInvoker = false
+    /// A materialized view's view half (materialized-views.md §5); its rows
+    /// are the same-named table.
+    var materialized = false
+    var populated = false
+}
+
+extension CatalogImage {
+    /// The materialized view named `name`, if any.
+    func materializedView(_ name: SQLText) -> CatalogView? {
+        views.first { $0.name == name && $0.materialized }
+    }
+    func isMaterializedTable(_ name: SQLText) -> Bool { materializedView(name) != nil }
+    /// Removes views and, for a materialized one, its table half.
+    mutating func removeViews(_ names: Set<SQLText>) -> [CatalogTable] {
+        let halves = tables.filter { table in views.contains { $0.name == table.name && $0.materialized && names.contains($0.name) } }
+        views.removeAll { names.contains($0.name) }
+        let removed = Set(halves.map(\.name))
+        tables.removeAll { removed.contains($0.name) }
+        statistics.removeAll { removed.contains($0.table) }
+        return halves
+    }
+}
+
+extension DomainSnapshot {
+    /// Forgets the stores of materialized table halves a view drop removed
+    /// (materialized-views.md §9): a table no longer in the catalog.
+    mutating func forgetDroppedMaterializedHalves(_ before: CatalogImage) {
+        let kept = Set(catalog.tables.map(\.name))
+        for table in before.tables where !kept.contains(table.name) && before.isMaterializedTable(table.name) {
+            setTableStore(table.name, nil)
+            for index in table.indexes { setIndexStore(index.name, nil); setGistTree(index.name, nil) }
+        }
+    }
 }
 
 internal struct CatalogImage: Sendable {

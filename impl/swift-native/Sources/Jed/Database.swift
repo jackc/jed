@@ -404,7 +404,7 @@ public final class Session {
                 transaction.savepoints.removeSubrange(index...)
                 return emptyRows("RELEASE", meter: meter)
             case .explain(let options, let body):
-                return try explain(options, statement: body, parameters: parameters, meter: meter, cancellation: cancellation)
+                return try explain(options, statement: body, source: text, parameters: parameters, meter: meter, cancellation: cancellation)
             case .query(let query):
                 if WritableCTEPlan.containsWrite(statement) {
                     return try write(statement, source: text, parameters: parameters, meter: meter, cancellation: cancellation)
@@ -417,6 +417,7 @@ public final class Session {
                         var admission = settings; admission.domains = pin.domains; admission.planningParameters = parameters
                         try StatementPrivileges.check(statement, snapshot: try pin.domains.snapshot(DomainNames.main), settings: admission)
                     }
+                    if prepared.selectCache?.point != nil { try MaterializedViews.requirePopulated(statement, domains: pin.domains) }
                     if let (point, bound) = try prepared.pointRead(core: database.core.planIdentity, domains: pin.domains,
                            supplied: parameters, timeZone: settings.timeZone),
                        let cursor = try point.open(domains: pin.domains, bound: bound, meter: meter) {
@@ -430,6 +431,7 @@ public final class Session {
                     var planning = settings; planning.domains = pin.domains; planning.planningParameters = parameters
                     let snapshot = try pin.domains.snapshot(DomainNames.main)
                     try StatementPrivileges.check(statement, snapshot: snapshot, settings: planning)
+                    try MaterializedViews.requirePopulated(statement, domains: pin.domains)
                     let services = StatementServices(settings: planning, meter: meter)
                     var context = services.context()
                     let committed = transaction?.writer?.initial ?? transaction?.pin?.domains ?? pin.domains
@@ -469,19 +471,20 @@ public final class Session {
     private func emptyRows(_ command: String, meter: CostMeter = CostMeter()) -> Rows {
         Rows(columns: [], meter: meter, command: command, pull: { nil })
     }
-    private func explain(_ options: SQLExplain, statement: SQLStatement, parameters: [SQLValue],
+    private func explain(_ options: SQLExplain, statement: SQLStatement, source: SQLText, parameters: [SQLValue],
                          meter: CostMeter, cancellation: CancellationToken?) throws -> Rows {
         let pin = try readBundle(), active = transaction
         do {
             var planning = settings; planning.domains = pin.domains
             let snapshot = try pin.domains.snapshot(DomainNames.main)
             try StatementPrivileges.check(statement, snapshot: snapshot, settings: planning)
+            if options.analyze, MaterializedViews.gated(statement) { try MaterializedViews.requirePopulated(statement, domains: pin.domains) }
             let services = StatementServices(settings: planning, meter: meter)
-            let plan = try ExplainPlan.resolve(options, statement: statement, snapshot: snapshot,
+            let plan = try ExplainPlan.resolve(options, statement: statement, source: source, snapshot: snapshot,
                 settings: planning, context: services.context(), parameters: parameters)
             if options.analyze && plan.writes {
                 pin.close()
-                return try explainWriting(options, statement: statement, parameters: parameters,
+                return try explainWriting(options, statement: statement, source: source, parameters: parameters,
                     meter: meter, cancellation: cancellation)
             }
             var cost: Int64 = 0, count: Int64 = 0
@@ -509,7 +512,7 @@ public final class Session {
             return active?.own(rows) ?? rows
         } catch { pin.close(); throw error }
     }
-    private func explainWriting(_ options: SQLExplain, statement: SQLStatement, parameters: [SQLValue],
+    private func explainWriting(_ options: SQLExplain, statement: SQLStatement, source: SQLText, parameters: [SQLValue],
                                 meter: CostMeter, cancellation: CancellationToken?) throws -> Rows {
         let statement = CreateTableAs.normalize(statement)
         let active = transaction
@@ -529,7 +532,7 @@ public final class Session {
         let snapshot = try working.snapshot(DomainNames.main)
         try StatementPrivileges.check(statement, snapshot: snapshot, settings: planning)
         let services = StatementServices(settings: planning, meter: meter)
-        let plan = try ExplainPlan.resolve(options, statement: statement, snapshot: snapshot,
+        let plan = try ExplainPlan.resolve(options, statement: statement, source: source, snapshot: snapshot,
             settings: planning, context: services.context(), parameters: parameters)
         let inner = CostMeter(limit: meter.limit, lifetime: meter.lifetime,
             resources: meter.resources, cancellation: meter.cancellation)
@@ -620,6 +623,7 @@ public final class Session {
         var insertCandidate: PreparedInsertPlan?
         var mutationCandidate: PreparedMutationPlan?
         try StatementPrivileges.check(statement, snapshot: working.snapshot(target), settings: executionSettings)
+        if MaterializedViews.gated(statement) { try MaterializedViews.requirePopulated(statement, domains: working) }
         defer { meter.pendingDomainBase = 0; meter.pendingDomainExcluded = false }
         if case .reindex(let syntax) = statement {
             guard parameters.isEmpty else { throw JedError("42601", "REINDEX takes no bind parameters") }
@@ -634,6 +638,12 @@ public final class Session {
                 settings: executionSettings, context: context)
             working.snapshots[target] = snapshot
             result = MutationResult(command: tag.command, hasAffectedRows: true, meter: meter)
+        } else if case .createView(let definition) = statement, definition.materialized {
+            result = try MaterializedViews.create(definition, source: source, working: &working, settings: executionSettings,
+                context: context, parameters: parameters, requireWritable: frame.requireWritable)
+        } else if case .refreshMaterializedView(let definition) = statement {
+            result = try MaterializedViews.refresh(definition, working: &working, settings: executionSettings,
+                context: context, parameters: parameters, requireWritable: frame.requireWritable)
         } else if case .createTable(let definition) = statement, definition.query != nil {
             result = try CreateTableAs.execute(definition, working: &working, settings: executionSettings,
                 context: context, parameters: parameters, requireWritable: frame.requireWritable)

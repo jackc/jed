@@ -5,7 +5,7 @@ internal extension CatalogDDL {
                         settings: SessionSettings, context: ExpressionContext, meter: CostMeter,
                         requireWritable: (SQLText) throws -> Void) throws -> CommandTag? {
         if case .drop(let definition) = statement,
-           ["table", "view", "index", "sequence", "type", "domain"].contains(definition.object) {
+           ["table", "view", "index", "sequence", "type", "domain", "materialized view"].contains(definition.object) {
             return try dropDomains(definition, source: source, working: &working, settings: settings,
                                    context: context, meter: meter, requireWritable: requireWritable)
         }
@@ -53,11 +53,28 @@ internal extension CatalogDDL {
             let snapshot = try working.snapshot(owner), image = snapshot.catalog
             var scoped = settings; scoped.targetDomain = owner
             let name = try CatalogDomain.name(input, settings: scoped)
-            if definition.object == "table" || definition.object == "view" { try SystemRelationPlan.rejectTarget(name, dropping: true) }
+            if ["table", "view", "materialized view"].contains(definition.object) { try SystemRelationPlan.rejectTarget(name, dropping: true) }
             let exists: Bool
             switch definition.object {
-            case "table": exists = image.tables.contains { $0.name == name }
-            case "view": exists = image.views.contains { $0.name == name }
+            case "table":
+                exists = image.tables.contains { $0.name == name } && !image.isMaterializedTable(name)
+                if image.isMaterializedTable(name) {
+                    throw JedError("42809", "\"\(name)\" is not a table").hinted("Use DROP MATERIALIZED VIEW to remove a materialized view.")
+                }
+            case "view":
+                exists = image.views.contains { $0.name == name && !$0.materialized }
+                if image.isMaterializedTable(name) {
+                    throw JedError("42809", "\"\(name)\" is not a view").hinted("Use DROP MATERIALIZED VIEW to remove a materialized view.")
+                }
+            case "materialized view":
+                exists = image.isMaterializedTable(name)
+                if !exists, CatalogSQL.relationNames(image).contains(name) {
+                    let hint = image.views.contains(where: { $0.name == name }) ? "Use DROP VIEW to remove a view."
+                        : image.tables.contains(where: { $0.name == name }) ? "Use DROP TABLE to remove a table."
+                        : image.sequences.contains(where: { $0.name == name }) ? "Use DROP SEQUENCE to remove a sequence." : "Use DROP INDEX to remove an index."
+                    throw JedError("42809", "\"\(name)\" is not a materialized view").hinted(hint)
+                }
+                if !exists && !definition.ifExists { throw JedError("42P01", "materialized view \"\(name)\" does not exist") }
             case "sequence": exists = image.sequences.contains { $0.name == name }
             case "type": exists = image.composites.contains { $0.name == name } || image.enums.contains { $0.name == name } || image.domains.contains { $0.name == name }
             case "domain":
@@ -96,7 +113,7 @@ internal extension CatalogDDL {
         func visible(_ referenced: SQLText, from owner: SQLText) -> Bool {
             owner == referenced || owner == DomainNames.temporary && referenced == DomainNames.main
         }
-        var removedViews: Set<DropKey> = definition.object == "view" ? targets : []
+        var removedViews: Set<DropKey> = ["view", "materialized view"].contains(definition.object) ? targets : []
         var droppedSequences: Set<DropKey> = definition.object == "sequence" ? targets : []
         if definition.object == "table" {
             for target in targets {
@@ -162,11 +179,13 @@ internal extension CatalogDDL {
             guard !names.isEmpty else { continue }
             try requireWritable(owner)
             var snapshot = frame.snapshots[owner]!, image = snapshot.catalog
-            image.views.removeAll { names.contains($0.name) }
+            let before = image
+            _ = image.removeViews(names)
             try snapshot.updateCatalog(image, schemaChanged: true)
+            snapshot.forgetDroppedMaterializedHalves(before)
             frame.snapshots[owner] = snapshot
         }
-        if definition.object != "view" {
+        if definition.object != "view" && definition.object != "materialized view" {
             // FK dependency admission is main first, then temp, then attachments.
             let ordered = groups.keys.sorted { left, right in
                 func rank(_ value: SQLText) -> Int { value == DomainNames.main ? 0 : value == DomainNames.temporary ? 1 : 2 }

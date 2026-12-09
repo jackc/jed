@@ -6,6 +6,9 @@ internal struct ExplainPlan {
         case mutation(MutationExecutor.Preparation)
         case writableWith(ExplainWithPlan)
         case createTable(SQLCreateTable, CreateTableAs.Preparation, ExplainWithPlan?)
+        /// EXPLAIN CREATE MATERIALIZED VIEW (materialized-views.md §7): the
+        /// body's plan, nil when IF NOT EXISTS skips a taken name.
+        case materializedView(SQLCreateView, SelectPlan?, SQLText)
     }
     let options: SQLExplain
     let statement: SQLStatement
@@ -17,10 +20,10 @@ internal struct ExplainPlan {
     let targetDomain: SQLText
     var query: SelectPlan? { if case .query(let query) = body { query } else { nil } }
     var writes: Bool {
-        switch body { case .query(let plan): SequenceExecution.mutates(plan.expressions); case .mutation, .writableWith, .createTable: true }
+        switch body { case .query(let plan): SequenceExecution.mutates(plan.expressions); case .mutation, .writableWith, .createTable, .materializedView: true }
     }
 
-    static func resolve(_ options: SQLExplain, statement: SQLStatement, snapshot: DomainSnapshot,
+    static func resolve(_ options: SQLExplain, statement: SQLStatement, source: SQLText = SQLText(validatedUTF8: []), snapshot: DomainSnapshot,
                         settings: SessionSettings, context: ExpressionContext,
                         parameters: [SQLValue]) throws -> Self {
         let statement = CreateTableAs.normalize(statement.queryBody.map(SQLStatement.query) ?? statement)
@@ -35,6 +38,16 @@ internal struct ExplainPlan {
             planning.targetDomain = try StatementDomain.target(statement, in: domains)
             body = .writableWith(try ExplainWithPlan(withPlan, snapshot: snapshot, settings: planning, context: context))
             types = withPlan.parameters; skipped = false
+        } else if case .createView(let definition) = statement, definition.materialized {
+            planning.targetDomain = DomainNames.main
+            let plan: SelectPlan?
+            if let prepared = try MaterializedViews.prepare(definition, source: source, working: domains, settings: planning,
+                                                            context: context, parameters: nil, requireWritable: { _ in }) {
+                var scoped = planning; scoped.domains = try domains.viewScope(owner: DomainNames.main)
+                plan = try SelectPlan.resolve(ViewDefinition.query(prepared.view), snapshot: prepared.snapshot,
+                                              settings: scoped, scalar: context.scalar)
+            } else { plan = nil }
+            body = .materializedView(definition, plan, source); types = []; skipped = plan == nil
         } else if case .createTable(let definition) = statement, definition.query != nil {
             planning.targetDomain = try StatementDomain.target(statement, in: domains)
             let preparation = try CreateTableAs.prepare(definition, working: domains, settings: planning, context: context,
@@ -62,6 +75,7 @@ internal struct ExplainPlan {
         case .query(let plan): root = try tree.query(plan)
         case .mutation(let plan): root = try tree.mutation(plan)
         case .writableWith(let prepared): root = try tree.writableWith(prepared)
+        case .materializedView(_, let plan, _): root = try plan.map { try tree.query($0) }
         case .createTable(_, let preparation, let withPlan):
             if skipped { root = nil }
             else if let withPlan { root = try tree.writableWith(withPlan) }
@@ -123,6 +137,9 @@ internal struct ExplainPlan {
         case .writableWith(let prepared):
             result = try WritableCTEExecution.execute(prepared.plan, working: &working, settings: scoped,
                 context: context, parameters: parameters, requireWritable: requireWritable, prepared: prepared)
+        case .materializedView(let definition, _, let source):
+            result = try MaterializedViews.create(definition, source: source, working: &working,
+                settings: scoped, context: context, parameters: parameters, requireWritable: requireWritable)
         case .createTable(let definition, let prepared, let withPlan):
             try requireWritable(targetDomain)
             result = try CreateTableAs.execute(definition, prepared: prepared, working: &working,

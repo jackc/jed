@@ -15,7 +15,10 @@ internal enum MutationTarget {
         let privilege: PrivilegeSet = operation == "merge" ? .select : operation == "insert into" ? .insert : operation == "update" ? .update : .delete
         let relation: MutationExecutor.Relation
         var inherited = settings
-        if let definition = selected.snapshot.catalog.views.first(where: { $0.name == name.name }) {
+        if selected.snapshot.catalog.isMaterializedTable(name.name) && settings.fillingMaterializedView != name.name {
+            throw JedError("42809", "cannot change materialized view \"\(name.name)\"")
+        }
+        if let definition = selected.snapshot.catalog.views.first(where: { $0.name == name.name && !$0.materialized }) {
             guard !DomainNames.isAttachment(selected.name) else { throw JedError("0A000", "writes through attached views are not supported") }
             if selected.name != DomainNames.temporary { try settings.privileges.require(privilege, on: definition.name) }
             var scoped = settings; scoped.targetDomain = selected.name; scoped.domains = domains

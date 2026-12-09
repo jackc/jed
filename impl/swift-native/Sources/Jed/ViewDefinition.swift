@@ -186,10 +186,14 @@ internal enum ViewDefinition {
                     } else {
                         let owner = try domains.relation(name)
                         if let table = owner.snapshot.catalog.tables.first(where: { $0.name == name.name }) {
-                            add(0, name.name)
+                            // A materialized view is a view dependency with no
+                            // columns (materialized-views.md §5).
+                            let materialized = owner.snapshot.catalog.isMaterializedTable(name.name)
+                            add(materialized ? 1 : 0, name.name)
                             let types = try owner.snapshot.tableTypes(table)
                             columns = table.columns.enumerated().map { index, column in
-                                Binding(label: name.name, name: column.name, type: types[index], table: name.name, column: column.name)
+                                Binding(label: name.name, name: column.name, type: types[index],
+                                        table: materialized ? nil : name.name, column: materialized ? nil : column.name)
                             }
                         } else if let view = owner.snapshot.catalog.views.first(where: { $0.name == name.name }) {
                             add(1, name.name)

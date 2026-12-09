@@ -105,10 +105,16 @@ internal struct UpdatableView {
             let columns = plan.columns.enumerated().map { ResultColumn(name: current.columns[$0.offset].name, type: $0.element.type ?? TypeDescriptor(.scalar(.text))) }
             layers.append(Layer(view: current, owner: currentOwner, baseDomain: selected.name, base: base, columns: columns, projections: plan.projections,
                                 predicate: plan.completePredicate ?? plan.predicate, mapping: mapping, settings: bodySettings))
+            if selected.snapshot.catalog.isMaterializedTable(base.name) {
+                // A materialized view is not an updatable base (§6).
+                throw JedError("55000", "cannot \(operation) view \"\(current.name)\"")
+                    .detailed("Views that do not select from a single table or view are not automatically updatable.")
+                    .hinted("To enable \(operation == "insert into" ? "inserting into" : operation == "update" ? "updating" : "deleting from") the view, provide an INSTEAD OF \(operation == "insert into" ? "INSERT" : operation == "update" ? "UPDATE" : "DELETE") trigger or an unconditional ON \(operation == "insert into" ? "INSERT" : operation == "update" ? "UPDATE" : "DELETE") DO INSTEAD rule.")
+            }
             if let table = selected.snapshot.catalog.tables.first(where: { $0.name == base.name }) {
                 return UpdatableView(layers: layers, table: table, tableDomain: selected.name, operation: operation)
             }
-            guard let nested = selected.snapshot.catalog.views.first(where: { $0.name == base.name }) else { throw JedError("42P01", "relation does not exist: \(base.name)") }
+            guard let nested = selected.snapshot.catalog.views.first(where: { $0.name == base.name && !$0.materialized }) else { throw JedError("42P01", "relation does not exist: \(base.name)") }
             current = nested; currentOwner = selected.name; currentSnapshot = selected.snapshot
         }
     }

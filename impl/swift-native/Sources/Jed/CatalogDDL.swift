@@ -11,8 +11,8 @@ internal enum CatalogDDL {
             case .createTable: command = "CREATE TABLE"
             case .createIndex: command = "CREATE INDEX"
             case .createSequence: command = "CREATE SEQUENCE"
-            case .createView: command = "CREATE VIEW"
-            case .alterView: command = "ALTER VIEW"
+            case .createView(let value) where !value.materialized: command = "CREATE VIEW"
+            case .alterView(let value): command = value.materialized ? "ALTER MATERIALIZED VIEW" : "ALTER VIEW"
             case .alterSequence: command = "ALTER SEQUENCE"
             case .alterTable: command = "ALTER TABLE"
             case .drop(let drop) where ["type", "domain", "table", "index", "sequence", "view"].contains(drop.object): command = "DROP " + drop.object.uppercased()
@@ -503,7 +503,9 @@ internal enum CatalogDDL {
                 }
             }
         }
-        image.views.removeAll { views.contains($0.name) }
+        let beforeViews = image
+        _ = image.removeViews(views)
+        defer { snapshot.forgetDroppedMaterializedHalves(beforeViews) }
         if typeLike {
             image.composites.removeAll { targets.contains($0.name) }
             image.enums.removeAll { targets.contains($0.name) }

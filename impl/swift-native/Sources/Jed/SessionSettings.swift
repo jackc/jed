@@ -93,6 +93,7 @@ internal struct SessionSettings {
         var domains: QueryDomains?
         var scratchFileHost: (any ScratchFileHost)?
         var planningParameters: [SQLValue]?
+        var fillingMaterializedView: SQLText?
         var planningProbe: PlanningProbe?
         var targetDomain: SQLText
         var options: SessionOptions
@@ -119,6 +120,7 @@ internal struct SessionSettings {
         func copy() -> Storage {
             let copy = Storage(environment: environment, domains: domains, scratchFileHost: scratchFileHost, planningParameters: planningParameters, planningProbe: planningProbe, targetDomain: targetDomain, options: options, lifetime: lifetime, privileges: privileges, variables: variables, timeZone: timeZone, timeZoneName: timeZoneName)
             copy.clocks = clocks
+            copy.fillingMaterializedView = fillingMaterializedView
             return copy
         }
     }
@@ -141,6 +143,12 @@ internal struct SessionSettings {
     var planningParameters: [SQLValue]? {
         get { storage.planningParameters }
         _modify { unique(); yield &storage.planningParameters }
+    }
+    /// The materialized view whose fill is the statement's one permitted
+    /// writer of its table half (materialized-views.md §3.1).
+    var fillingMaterializedView: SQLText? {
+        get { storage.fillingMaterializedView }
+        _modify { unique(); yield &storage.fillingMaterializedView }
     }
     var planningProbe: PlanningProbe? {
         get { storage.planningProbe }

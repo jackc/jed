@@ -5,6 +5,19 @@ extension CatalogDDL {
                            settings: SessionSettings, context: ExpressionContext) throws {
         try SystemRelationPlan.rejectTarget(definition.name.name)
         let name = try CatalogDomain.name(definition.name, settings: settings)
+        if snapshot.catalog.isMaterializedTable(name) {
+            // §6: only the renames apply to a materialized view.
+            let actions = try definition.actions.map { action -> SQLAlterViewAction in
+                switch action {
+                case .renameTable(let new): return .rename(new)
+                case .renameColumn(let old, let new): return .renameColumn(old, new)
+                default: throw JedError("42809", "ALTER action cannot be performed on relation \"\(name)\"")
+                        .detailed("This operation is not supported for materialized views.")
+                }
+            }
+            return try MaterializedViews.alter(SQLAlterView(name: definition.name, ifExists: definition.ifExists, actions: actions, materialized: true),
+                                               snapshot: &snapshot, settings: settings, context: context)
+        }
         if snapshot.catalog.views.contains(where: { $0.name == name }) {
             let actions = try definition.actions.map { action -> SQLAlterViewAction in
                 switch action {
@@ -372,6 +385,7 @@ extension CatalogDDL {
         table.foreignKeys.sort { $0.name < $1.name }; table.exclusions.sort { $0.name < $1.name }
         image.tables[position] = table
         try snapshot.updateCatalog(image, schemaChanged: true)
+        snapshot.forgetDroppedMaterializedHalves(before.catalog)
         if table.name != name { snapshot.setTableStore(name, nil) }
         if rewriting || table.name != name { snapshot.setTableStore(table.name, tableStore) }
         for name in removedIndexes { snapshot.setIndexStore(name, nil); snapshot.setGistTree(name, nil) }

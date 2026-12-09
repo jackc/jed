@@ -80,6 +80,7 @@ internal enum CatalogDomain {
         if name.name == child.name, name.database == nil || name.database == settings.targetDomain { return child }
         let owner = try domains.relation(name)
         let catalog = owner.name == settings.targetDomain ? image : owner.snapshot.catalog
+        if catalog.isMaterializedTable(name.name) { throw JedError("42809", "referenced relation \"\(name.name)\" is not a table") }
         guard let parent = catalog.tables.first(where: { $0.name == name.name }) else {
             if CatalogSQL.relationNames(catalog).contains(name.name) { throw JedError("42809", "referenced relation \(name.name) is not a table") }
             throw JedError("42P01", "table does not exist: \(name.name)")

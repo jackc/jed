@@ -94,8 +94,9 @@ extension CatalogDDL {
         }
         var image = catalog
         image.sequences.removeAll { targets.contains($0.name) }
-        image.views.removeAll { views.contains($0.name) }
+        _ = image.removeViews(views)
         try snapshot.updateCatalog(image, schemaChanged: true)
+        snapshot.forgetDroppedMaterializedHalves(catalog)
     }
 }
 

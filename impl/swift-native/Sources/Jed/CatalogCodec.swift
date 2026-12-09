@@ -301,7 +301,8 @@ internal enum CatalogCodec {
                 w.u8(dep.kind); try short(dep.name, &w); try count(dep.columns.count, &w)
                 for column in dep.columns { try short(column, &w) }
             }
-            w.u8(value.checkOption); w.u8((value.securityBarrier ? 1 : 0) | (value.securityInvoker ? 2 : 0))
+            w.u8(value.checkOption); w.u8((value.securityBarrier ? 1 : 0) | (value.securityInvoker ? 2 : 0)
+                | (value.materialized ? 4 : 0) | (value.populated ? 8 : 0))
         }
         return w.bytes
     }
@@ -384,9 +385,13 @@ internal enum CatalogCodec {
                 deps.append(.init(kind: kind, name: name, columns: columns))
             }
             let check = try r.u8(), flags = try r.u8()
-            guard check <= 2, flags & ~3 == 0 else { throw JedError.corruption("invalid view flags") }
+            guard check <= 2, flags & ~15 == 0, flags & 8 == 0 || flags & 4 != 0,
+                  flags & 4 == 0 || (check == 0 && flags & 3 == 0 && columns.allSatisfy { $0.defaultText == nil }) else {
+                throw JedError.corruption("invalid view flags")
+            }
             return .view(CatalogView(name: name, columns: columns, definition: definition, dependencies: deps,
-                checkOption: check, securityBarrier: flags & 1 != 0, securityInvoker: flags & 2 != 0))
+                checkOption: check, securityBarrier: flags & 1 != 0, securityInvoker: flags & 2 != 0,
+                materialized: flags & 4 != 0, populated: flags & 8 != 0))
         default: throw JedError.corruption("invalid catalog entry kind")
         }
     }

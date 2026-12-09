@@ -42,7 +42,7 @@ static func written(_ name: SQLName, domains: QueryDomains) throws -> SQLText {
     var visited: Set<SQLText> = []
     for _ in 0..<256 {
         let owner = try scope.relation(reference)
-        guard let view = owner.snapshot.catalog.views.first(where: { $0.name == reference.name }),
+        guard let view = owner.snapshot.catalog.views.first(where: { $0.name == reference.name && !$0.materialized }),
               visited.insert(view.name).inserted, let query = try? ViewDefinition.query(view),
               case .select(let select) = query.body, select.from.count == 1,
               let from = select.from.first, from.joins.isEmpty, case .table(let base) = from.source else {

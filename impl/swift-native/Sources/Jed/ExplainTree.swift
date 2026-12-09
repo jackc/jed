@@ -472,15 +472,19 @@ internal final class ExplainTree {
     private func catalogRows(_ plan: SystemRelationPlan) -> Int64 {
         let image = plan.snapshot.catalog
         switch plan.kind {
-        case .tables: return Int64(image.tables.count)
-        case .columns: return Int64(image.tables.reduce(0) { $0 + $1.columns.count } + image.views.reduce(0) { $0 + $1.columns.count })
+        case .tables: return Int64(image.tables.filter { !image.isMaterializedTable($0.name) }.count)
+        case .columns:
+            let views = plan.sourceDomain == DomainNames.main || plan.sourceDomain == DomainNames.temporary
+                ? image.views.filter { !$0.materialized }.reduce(0) { $0 + $1.columns.count } : 0
+            return Int64(image.tables.reduce(0) { $0 + $1.columns.count } + views)
         case .indexes: return Int64(image.tables.reduce(0) { $0 + $1.indexes.count })
         case .constraints: return Int64(image.tables.reduce(0) { $0 + $1.checks.count + $1.foreignKeys.count + $1.exclusions.count + $1.indexes.filter { $0.unique && $0.isConstraint }.count })
         case .statistics: return Int64(image.statistics.count)
         case .sequences: return Int64(image.sequences.count)
         case .types: return Int64(image.composites.count)
         case .fields: return Int64(image.composites.reduce(0) { $0 + $1.fields.count })
-        case .views: return Int64(image.views.count)
+        case .views: return Int64(image.views.filter { !$0.materialized }.count)
+        case .matviews: return Int64(image.views.filter(\.materialized).count)
         }
     }
 }

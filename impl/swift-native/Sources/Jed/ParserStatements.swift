@@ -25,6 +25,7 @@ extension SQLParser {
             advance()
             if eat("table") { return .alterTable(try alterTable()) }
             if eat("view") { return .alterView(try alterView()) }
+            if word() == "materialized" && word(1) == "view" { advance(); advance(); return .alterView(try alterMaterializedView()) }
             if eat("sequence") { return .alterSequence(try alterSequence()) }
             if eat("domain") { return .alterDomain(try alterDomain()) }
             if eat("type") {
@@ -46,6 +47,7 @@ extension SQLParser {
             let columns = try eatSymbol("(") ? identifierList() : []
             return .analyze(name, columns: columns)
         case "reindex": return .reindex(try reindex())
+        case "refresh": return .refreshMaterializedView(try refreshMaterializedView())
         case "explain": return try explain()
         case "begin", "start":
             advance()
@@ -161,10 +163,17 @@ extension SQLParser {
         }
         let replace = eat("or"); if replace { try expect("replace") }
         let temporary = eat("temp") || eat("temporary")
+        if word() == "materialized" && word(1) == "view" {
+            if replace || temporary { throw syntax("syntax error at or near \"materialized\"") }
+            advance(); advance()
+            return .createView(try createMaterializedView())
+        }
         let recursive = eat("recursive")
         if eat("view") { return .createView(try createView(replace: replace, temporary: temporary, recursive: recursive)) }
-        if word() == "materialized" { throw error("0A000", "this form of CREATE VIEW is not supported") }
-        if eat("unlogged") { throw error("0A000", "UNLOGGED tables are not supported") }
+        if eat("unlogged") {
+            if word() == "materialized" { throw error("0A000", "materialized views cannot be unlogged") }
+            throw error("0A000", "UNLOGGED tables are not supported")
+        }
         if replace || recursive { throw syntax("expected keyword 'view'") }
         try expect("table")
         let skip = try ifNotExists(); let name = try qualifiedName()
@@ -399,8 +408,9 @@ extension SQLParser {
     }
     func drop() throws -> SQLDrop {
         try expect("drop")
-        let object = word()
-        guard ["table", "view", "index", "sequence", "type", "domain"].contains(object) else { throw syntax("expected keyword 'table'") }
+        var object = word()
+        if object == "materialized" && word(1) == "view" { advance(); object = "materialized view" }
+        guard ["table", "view", "index", "sequence", "type", "domain", "materialized view"].contains(object) else { throw syntax("expected keyword 'table'") }
         advance()
         let skip = try object == "index" ? false : ifExists()
         var names = [try qualifiedName()]
@@ -497,6 +507,41 @@ extension SQLParser {
         } while eatSymbol(",")
         try expectSymbol(")"); return result
     }
+    func createMaterializedView() throws -> SQLCreateView {
+        let skip = try ifNotExists()
+        let name = try qualifiedName()
+        let columns = try eatSymbol("(") ? identifierList() : []
+        if word() == "with" || word() == "using" || word() == "tablespace" { throw syntax("syntax error at or near \"\(word())\"") }
+        try expect("as")
+        let oldAllowed = intoAllowed; let oldView = intoView
+        intoAllowed = true; intoView = true
+        try deepen(); let body = try nestedQuery(); depth -= 1
+        intoAllowed = oldAllowed; intoView = oldView
+        var withData = true
+        if eat("with") { withData = !eat("no"); try expect("data") }
+        var result = SQLCreateView(name: name, ifNotExists: skip, columns: columns, query: body)
+        result.materialized = true; result.withData = withData
+        return result
+    }
+    func refreshMaterializedView() throws -> SQLRefreshMaterializedView {
+        try expect("refresh"); try expect("materialized"); try expect("view")
+        let concurrently = eat("concurrently")
+        let name = try qualifiedName()
+        var withData = true
+        if eat("with") { withData = !eat("no"); try expect("data") }
+        return SQLRefreshMaterializedView(name: name, concurrently: concurrently, withData: withData)
+    }
+    func alterMaterializedView() throws -> SQLAlterView {
+        let skip = try ifExists(); let name = try qualifiedName()
+        var actions: [SQLAlterViewAction] = []
+        if eat("rename") {
+            if eat("to") { actions.append(.rename(try identifier())) }
+            else { eat("column"); let old = try identifier(); try expect("to"); actions.append(.renameColumn(old, try identifier())) }
+        } else if ["alter", "set", "reset", "cluster", "owner", "depends", "no"].contains(word()) {
+            throw error("0A000", "this form of ALTER MATERIALIZED VIEW is not supported")
+        } else { throw syntax("expected an ALTER MATERIALIZED VIEW action") }
+        return SQLAlterView(name: name, ifExists: skip, actions: actions, materialized: true)
+    }
     func createView(replace: Bool, temporary: Bool, recursive: Bool) throws -> SQLCreateView {
         let skip = try ifNotExists()
         if replace && skip { throw syntax("CREATE OR REPLACE VIEW cannot be combined with IF NOT EXISTS") }
@@ -567,6 +612,7 @@ extension SQLParser {
         case .query, .with, .insert, .update, .delete, .merge: break
         case .createTable(let table):
             guard table.query != nil else { throw syntax("EXPLAIN requires a query or DML statement") }
+        case .createView(let view) where view.materialized: break
         default: throw syntax("EXPLAIN requires a query or DML statement")
         }
         return .explain(options, body)

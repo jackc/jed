@@ -146,7 +146,20 @@ internal extension CatalogImage {
             }
         }
         let types = try resolvedTypes(catalogID: catalogID, borrowedTypes: borrowedTypes)
-        try unique(tables.map(\.name) + views.map(\.name) + sequences.map(\.name))
+        try unique(tables.map(\.name) + views.filter { !$0.materialized }.map(\.name) + sequences.map(\.name))
+        try unique(views.map(\.name))
+        // A materialized view's two halves (materialized-views.md §5).
+        for view in views where view.materialized {
+            guard let table = tables.first(where: { $0.name == view.name }),
+                  table.columns.map(\.name) == view.columns.map(\.name) else {
+                throw JedError.corruption("materialized view has no matching table half")
+            }
+            guard table.primaryKey.isEmpty, table.checks.isEmpty, table.foreignKeys.isEmpty, table.exclusions.isEmpty,
+                  table.columns.allSatisfy({ !$0.notNull && $0.defaultValue == nil && $0.identity == nil && $0.generated == nil }) else {
+                throw JedError.corruption("invalid materialized view table half")
+            }
+            guard view.populated || table.rowCount == 0 else { throw JedError.corruption("unpopulated materialized view holds rows") }
+        }
         try unique(collations.map(\.name))
         try unique(composites.map(\.name) + enums.map(\.name) + domains.map(\.name))
         guard collations.filter(\.isDefault).count <= 1 else { throw JedError.corruption("multiple default collations") }
@@ -210,6 +223,7 @@ internal extension CatalogImage {
                 try unique(dep.columns)
                 switch dep.kind {
                 case 0:
+                    if views.contains(where: { $0.name == dep.name && $0.materialized }) { throw JedError.corruption("table dependency names a materialized view") }
                     let columns = tableMap[dep.name].map { Set($0.columns.map(\.name)) } ?? borrowedReferences.tables[dep.name]
                     guard let columns, dep.columns.allSatisfy(columns.contains) else {
                         throw JedError.corruption("view references missing table or column")

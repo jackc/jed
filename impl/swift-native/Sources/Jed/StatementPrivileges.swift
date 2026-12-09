@@ -79,6 +79,19 @@ internal final class StatementPrivileges {
         case .createTable(let value):
             ddl = true; temporary = value.temporary
             if value.withData, let body = value.query { query(body, locals: locals) }
+        case .createView(let value) where value.materialized:
+            // materialized-views.md §8: SELECT on what the body reads and
+            // EXECUTE on what it calls, under WITH NO DATA too.
+            ddl = true; query(value.query, locals: locals)
+        case .refreshMaterializedView(let value):
+            ddl = true
+            if let main = domains.snapshots[DomainNames.main], value.name.database == nil || value.name.database == DomainNames.main,
+               let view = main.catalog.materializedView(value.name.name), let body = try? ViewDefinition.parsed(view),
+               let scope = try? domains.viewScope(owner: DomainNames.main) {
+                let nested = StatementPrivileges(domains: scope); nested.observeCall = observeCall
+                nested.query(body.query); nested.collectViewFunctions()
+                for name in nested.functions { function(name) }
+            }
         case .createView(let value): ddl = true; temporary = value.temporary || value.name.database?.description == "temp"
         case .createType, .alterType, .createDomain, .alterDomain, .createSequence, .alterSequence, .createIndex, .alterTable, .alterView, .drop: ddl = true
         case .analyze(let name, _): ddl = true; need(name, .select)
@@ -244,7 +257,7 @@ internal final class StatementPrivileges {
         collectViewFunctions()
         collectStoredExpressions(settings: settings)
     }
-    private func collectViewFunctions() {
+    func collectViewFunctions() {
         let originalTables = tables
         let writeTargets = originalTables.filter { !$0.privileges.intersection([.insert, .update, .delete]).isEmpty }.map(\.name)
         var pending = reads + writeTargets

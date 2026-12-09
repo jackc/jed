@@ -217,11 +217,14 @@ internal indirect enum SQLStatement: Sendable {
     case createSequence(SQLCreateSequence), alterSequence(SQLAlterSequence)
     case createView(SQLCreateView), alterView(SQLAlterView)
     case drop(SQLDrop), reindex(SQLReindex), analyze(SQLName, columns: [SQLText])
+    case refreshMaterializedView(SQLRefreshMaterializedView)
     case insert(SQLInsert), update(SQLUpdate), delete(SQLDelete), merge(SQLMerge)
     case explain(SQLExplain, SQLStatement)
     case begin(writable: Bool?), commit, rollback
     case savepoint(SQLText), release(SQLText), rollbackTo(SQLText)
 }
+/// REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA] (materialized-views.md §3.2).
+internal struct SQLRefreshMaterializedView: Sendable { var name: SQLName; var concurrently: Bool; var withData: Bool }
 internal struct SQLExplain: Sendable { var analyze = false; var verbose = false; var costs = true; var lane = false }
 internal struct SQLDrop: Sendable { var object: String; var names: [SQLName]; var ifExists: Bool; var cascade: Bool }
 internal struct SQLReindex: Sendable {
@@ -354,8 +357,11 @@ internal struct SQLCreateView: Sendable {
     var options: [SQLViewOption] = []
     var query: SQLQuery
     var checkOption: String?
+    /// CREATE MATERIALIZED VIEW (materialized-views.md §1).
+    var materialized = false
+    var withData = true
 }
-internal struct SQLAlterView: Sendable { var name: SQLName; var ifExists: Bool; var actions: [SQLAlterViewAction] }
+internal struct SQLAlterView: Sendable { var name: SQLName; var ifExists: Bool; var actions: [SQLAlterViewAction]; var materialized = false }
 internal enum SQLAlterViewAction: Sendable {
     case rename(SQLText), renameColumn(SQLText, SQLText)
     case setDefault(SQLText, SQLExpression), dropDefault(SQLText)
