@@ -983,9 +983,9 @@ module JedNative
       case base(type)
       when 'decimal' then value.to_s
       when 'date'
-        value.days.infinite? ? (value.days.positive? ? (1 << 31) - 1 : -(1 << 31)) : value.days - PG_EPOCH_DAYS
+        value.days.infinite? ? (value.days.positive? ? (1 << 31) - 1 : -(1 << 31)) : value.days
       when 'timestamp', 'timestamptz'
-        value.micros.infinite? ? (value.micros.positive? ? (1 << 63) - 1 : -(1 << 63)) : value.micros - PG_EPOCH_DAYS * TimestampValue::DAY
+        value.micros.infinite? ? (value.micros.positive? ? (1 << 63) - 1 : -(1 << 63)) : value.micros
       when 'interval' then [value.months, value.days, value.micros]
       when 'json', 'jsonpath' then value.to_s
       when 'jsonb' then json_storage_node(value.value)
@@ -1018,10 +1018,10 @@ module JedNative
       case base(type)
       when 'decimal' then Decimal.parse(value)
       when 'date'
-        days = value == -(1 << 31) ? -Float::INFINITY : value == (1 << 31) - 1 ? Float::INFINITY : value + PG_EPOCH_DAYS
+        days = value == -(1 << 31) ? -Float::INFINITY : value == (1 << 31) - 1 ? Float::INFINITY : value
         DateValue.new(days)
       when 'timestamp', 'timestamptz'
-        micros = value == -(1 << 63) ? -Float::INFINITY : value == (1 << 63) - 1 ? Float::INFINITY : value + PG_EPOCH_DAYS * TimestampValue::DAY
+        micros = value == -(1 << 63) ? -Float::INFINITY : value == (1 << 63) - 1 ? Float::INFINITY : value
         TimestampValue.new(micros, zoned: type == 'timestamptz')
       when 'interval' then IntervalValue.new(*value)
       when 'bytea' then Bytea.new(value)
