@@ -217,10 +217,11 @@ escapeTerminated bs = B.append (B.concatMap (\b -> if b == 0 then B.pack [0, 255
 elementTerm :: Value -> Maybe B.ByteString
 elementTerm v = case vDatum v of
   DNull -> Nothing
-  DText s -> Just (escapeTerminated (B.take 128 (encode s)))
+  DText s | tKind (vType v) == KBpchar -> Just (escapeTerminated (B.take 128 (encode (cmpText v))))
+  DText s | tKind (vType v) /= KEnum -> Just (escapeTerminated (B.take 128 (encode s)))
   DBytes b -> Just (escapeTerminated (B.take 128 b))
-  DDec _ -> either (const Nothing) (Just . B.take 128) (encodeKey v)
-  _ -> either (const Nothing) Just (encodeKey v)
+  -- decimal, enum, composite and jsonb keys keep their first 128 bytes (gin.md §4.3, §4.6)
+  _ -> either (const Nothing) (Just . B.take 128) (encodeKey v)
 
 -- | The distinct non-NULL element terms of an array value, byte-ordered.
 -- | A GIN-indexed value's term set: array elements, or a jsonb document's jsonb_ops terms.

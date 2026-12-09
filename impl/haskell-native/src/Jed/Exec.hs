@@ -3043,9 +3043,14 @@ ginOpclass :: SqlType -> IO ()
 ginOpclass t
   | tKind t == KJsonb = pure ()
   | tKind t == KArray = case tElement t of
-      Just et | tKind et `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KF32, KF64, KInterval, KText, KBytea, KDecimal] -> pure ()
+      Just et | tKind et `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KTime, KF32, KF64, KInterval, KText, KBpchar, KBytea, KDecimal, KEnum, KJsonb] -> pure ()
+      Just et | tKind et == KJson -> throwIO (undefinedFunction "could not identify an equality operator for type json")
+      -- a composite element whose every field is a key type (gin.md §4.6)
+      Just et | tKind et == KComposite && all (keyField . fieldType) (tFields et) -> pure ()
       _ -> throwIO (featureNotSupported ("GIN index on " ++ typeName t ++ " is not supported"))
   | otherwise = throwIO (sqlError "42704" ("data type " ++ typeName t ++ " has no default operator class for access method gin"))
+  where
+    keyField ft = tKind ft `notElem` [KJson, KJsonb, KJsonpath, KRecord, KUnknown] && not (tKind ft == KArray && maybe False ((== KComposite) . tKind) (tElement ft)) && (tKind ft /= KComposite || all (keyField . fieldType) (tFields ft))
 
 -- | Index expressions and predicates admit no subqueries, aggregates or window functions.
 -- | The admission contract of index-dependencies.md: session, clock, entropy and state
