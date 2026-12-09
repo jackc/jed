@@ -111,15 +111,50 @@ module JedNative
     end
 
     def scan_constant?(expression)
-      expression.kind == :outer || constant_expression?(expression)
+      expression.kind == :outer || scan_constant_tree?(expression)
     end
 
+    # An uncorrelated subquery is a constant operand (an initplan read when
+    # the scan opens, cost.md "Subqueries").
+    def scan_constant_tree?(value)
+      case value
+      when Array then value.all? { |child| scan_constant_tree?(child) }
+      when Expression
+        return true if value.kind == :initplan
+        return constant_expression?(value) unless initplan_inside?(value.args)
+        case value.kind
+        when :column, :outer, :subquery, :exists, :array_query, :query_compare, :query_value, :query_membership, :row_query_compare then false
+        when :call
+          entries = FunctionCatalog::VOLATILITY[value.value]
+          (!entries || entries.all? { |_, volatility| volatility == 'immutable' }) && scan_constant_tree?(value.args)
+        else scan_constant_tree?(value.args)
+        end
+      else true
+      end
+    end
+
+    def initplan_inside?(value)
+      case value
+      when Array then value.any? { |child| initplan_inside?(child) }
+      when Expression then value.kind == :initplan || initplan_inside?(value.args)
+      else false
+      end
+    end
+
+    # Term extraction is unmetered, but a subquery first run there still
+    # charges the statement (cost.md "Subqueries").
     def scan_constant_value(expression)
       cost, lifetime, maximum, lifetime_maximum = @cost, @lifetime_cost, @max_cost, @lifetime_max_cost
+      spent = @native_initplan_spent || 0
       @max_cost, @lifetime_max_cost = 0, 0
-      evaluate(expression, [])
-    ensure
+      value = evaluate(expression, [])
       @cost, @lifetime_cost, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum
+      cost = nil
+      ran = (@native_initplan_spent || 0) - spent
+      charge(ran) if ran.positive?
+      value
+    ensure
+      @cost, @lifetime_cost, @max_cost, @lifetime_max_cost = cost, lifetime, maximum, lifetime_maximum if cost
     end
 
     def gin_query_terms(stored, name, arm)

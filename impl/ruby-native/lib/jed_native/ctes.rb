@@ -240,7 +240,7 @@ module JedNative
         end
       end
       raise Error.new('42P19', 'recursive term must reference itself once') unless cte_reference_count(recursive, name) == 1
-      raise Error.new('42P19', 'aggregate in recursive term') if contains_aggregate?(recursive)
+      raise Error.new('42P19', 'aggregate in recursive term') if recursive_term_aggregate?(recursive)
       left_self = (recursive[:from] || []).any? { |source| cte_reference_count(source, name).positive? }
       (recursive[:joins] || []).each do |join|
         right_self = cte_reference_count(join[:relation], name).positive?
@@ -497,6 +497,17 @@ module JedNative
           node.values.sum { |child| cte_reference_count(child, name) }
         end
       else 0
+      end
+    end
+
+    # An aggregate of the term's own level; a subquery's aggregates are its own.
+    def recursive_term_aggregate?(node)
+      case node
+      when Array then node.any? { |child| recursive_term_aggregate?(child) }
+      when Hash
+        return true if node[:kind] == :call && Functions.aggregate?(node[:name]) && !node[:over]
+        node.any? { |key, child| key != :query && recursive_term_aggregate?(child) }
+      else false
       end
     end
   end

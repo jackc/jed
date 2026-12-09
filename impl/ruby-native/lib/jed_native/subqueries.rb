@@ -8,9 +8,32 @@ module JedNative
 
     def run(statement, params = [])
       @subquery_hoists = {}.compare_by_identity
+      @initplan_values = {}.compare_by_identity
+      @native_top_statement = statement
       super
     ensure
-      @subquery_hoists = nil
+      @subquery_hoists = @initplan_values = @native_top_statement = nil
+    end
+
+    # Any WITH but the statement's own leading one is a nested WITH node.
+    def select(statement)
+      nested = statement.is_a?(Hash) && !(statement[:with] || statement[:ctes] || []).empty? &&
+               @native_top_statement && !statement.equal?(@native_top_statement)
+      previous = @native_nested_with
+      @native_nested_with = true if nested
+      super
+    ensure
+      @native_nested_with = previous
+    end
+
+    # A WHERE / ON's key-bound sources run when its block is set up (cost.md
+    # "Subqueries — Key-bound sources"): an uncorrelated, non-negated
+    # `col IN (SELECT …)` / `col = ANY (SELECT …)` over a bare column whose
+    # values are point-capable, reached from the root through AND / OR alone.
+    def compile_filter(node, columns)
+      expression = super
+      run_key_bound_sources(expression) if expression
+      expression
     end
 
     def compile(node, columns)
@@ -34,6 +57,7 @@ module JedNative
       when :row
         values = super
         CompositeValue.new(values, type_name: 'record', field_names: values.each_index.map { |index| "f#{index + 1}" })
+      when :initplan then initplan_value(expression)
       when :query_value
         charge
         relation = correlated(expression.extra[:scope], row) { select(expression.value) }
@@ -62,13 +86,19 @@ module JedNative
         unknown ? nil : all
       when :query_membership
         charge
-        left = evaluate(expression.args.first, row, group)
         data = expression.extra
-        choices = if data[:correlated] || data[:native_unfolded]
-                    query_relation = correlated(data[:scope], row) { select(expression.value) }
-                    query_relation.rows
+        # An uncorrelated source runs on first use, before its left operand.
+        choices = if data[:correlated]
+                    nil
+                  elsif data[:native_unfolded]
+                    hoisted_query(expression.value).rows
                   else data[:rows]
                   end
+        left = evaluate(expression.args.first, row, group)
+        if data[:correlated]
+          query_relation = correlated(data[:scope], row) { select(expression.value) }
+          choices = query_relation.rows
+        end
         all = data[:quantifier] == 'all'
         result = all
         unknown = false
@@ -112,15 +142,46 @@ module JedNative
              end
       type = 'text' if type == 'unknown'
       type += '[]' if kind == :array_query
-      if metadata[:correlated] || @native_values_order_subquery
+      if metadata[:correlated] || nested_with_subquery?
         Expression.new(kind: :query_value, type: type, value: query,
                        extra: { scope: columns, query_kind: kind, row_value: !!row_fields, negated: node[:negated] })
       else
-        before = @cost
-        relation = hoisted_query(query)
-        value = query_expression_value(kind, relation, type, !!row_fields, node[:negated])
-        Expression.new(kind: :literal, type: type, value: value, extra: { subquery_origin: true, subquery_cost: @cost - before })
+        # An initplan: run at most once per statement, on first use.
+        Expression.new(kind: :initplan, type: type, value: query,
+                       extra: { query_kind: kind, row_value: !!row_fields, negated: node[:negated] })
       end
+    end
+
+    # A nested WITH node's subqueries run each time evaluated (cost.md
+    # "Where an uncorrelated subquery is not folded").
+    def nested_with_subquery? = !!@native_nested_with
+
+    def initplan_value(expression)
+      query = expression.value
+      entries = @initplan_values && (@initplan_values[query] ||= {})
+      scope = subquery_cte_scope(query)
+      return entries[scope] if entries&.key?(scope)
+      data = expression.extra
+      before = @cost
+      relation = hoisted_query(query)
+      @native_initplan_spent = (@native_initplan_spent || 0) + (@cost - before)
+      value = query_expression_value(data[:query_kind], relation, expression.type, data[:row_value], data[:negated])
+      entries[scope] = value if entries
+      value
+    end
+
+    def run_key_bound_sources(expression)
+      if expression.kind == :binary && (expression.value == 'and' || expression.value == 'or')
+        expression.args.each { |argument| run_key_bound_sources(argument) }
+      elsif expression.kind == :query_membership && expression.extra[:native_unfolded] && key_bound_source?(expression)
+        expression.extra = expression.extra.merge(rows: hoisted_query(expression.value).rows, native_unfolded: false)
+      end
+    end
+
+    def key_bound_source?(expression)
+      data = expression.extra
+      !data[:correlated] && !data[:negated] && !data[:row_value] && data[:op] == '=' && data[:quantifier] != 'all' &&
+        expression.args.first.kind == :column && interval_set_source?(expression)
     end
 
     def query_expression_value(kind, relation, type, row_value, negated)
@@ -149,8 +210,9 @@ module JedNative
         raise Error.new('42883', 'quantified comparison has incompatible operands') if quantified && error.sqlstate == '42804'
         raise
       end
-      deferred = @native_derived_membership && !metadata[:correlated]
-      rows = hoisted_query(query).rows unless metadata[:correlated] || deferred
+      # Uncorrelated sources run on first use unless key-bound (compile_filter).
+      deferred = !metadata[:correlated]
+      rows = nil
       Expression.new(kind: :query_membership, type: 'boolean', value: query, args: [left],
                      extra: { scope: columns, correlated: metadata[:correlated], rows: rows, row_value: row_value,
                               native_unfolded: deferred, element_type: metadata[:columns].first[:type],
@@ -161,9 +223,16 @@ module JedNative
     def hoisted_query(query)
       return select(query) unless @subquery_hoists
       entries = (@subquery_hoists[query] ||= {})
-      scope = @ctes.map { |name, relation| [name, relation.object_id] }
+      scope = subquery_cte_scope(query)
       entries[scope] ||= select(query)
     end
+
+    # The visible CTE bindings a subquery reads: its value changes only with them.
+    def subquery_cte_scope(query)
+      return EMPTY_SCOPE if @ctes.empty?
+      @ctes.filter_map { |name, relation| [name, relation.object_id] if cte_reference_count(query, name).positive? }
+    end
+    EMPTY_SCOPE = [].freeze
   end
   Engine.prepend(Subqueries)
 end

@@ -150,6 +150,8 @@ module JedNative
     end
 
     def statistics_operand(expression, type)
+      # An unrun subquery is not a statistics operand (estimator.md §9.3).
+      return :unsupported if expression.kind == :initplan
       value = plan_constant(expression)
       return value if value.nil? || value == :unknown
       return value if expression.type == type

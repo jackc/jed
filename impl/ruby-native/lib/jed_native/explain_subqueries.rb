@@ -55,7 +55,9 @@ module JedNative
       type = 'text' if type == 'unknown'
       type += '[]' if kind == :array_query
       body = plan_subquery_body(node, query, columns, metadata[:correlated])
-      Expression.new(kind: :query_value, type: type, value: query,
+      # An uncorrelated one is an initplan, marked but never run by EXPLAIN.
+      initplan = !metadata[:correlated] && !nested_with_subquery?
+      Expression.new(kind: initplan ? :initplan : :query_value, type: type, value: query,
                      extra: { scope: columns, query_kind: kind, row_value: !!row_fields,
                               negated: node[:negated], correlated: metadata[:correlated],
                               native_subplan: body, subquery_origin: true })
@@ -122,7 +124,7 @@ module JedNative
     def plan_expression(expression)
       case expression.kind
       when :numeric_context then plan_expression(expression.args.first)
-      when :query_value
+      when :query_value, :initplan
         case expression.extra[:query_kind]
         when :exists then "#{expression.extra[:negated] ? 'not ' : ''}exists(<subquery>)"
         when :array_query then 'array(<subquery>)'
