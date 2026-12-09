@@ -5621,7 +5621,7 @@ recordSrf r fname defs args = do
           _ -> coerceJsonItem m (JString str) t
         _ -> case tKind t of
           KJson -> pure (Value t (DJson (rawText raw)))
-          KJsonb -> either throwIO (\j -> pure (Value t (DJsonb j))) (parseJson True (rawText raw))
+          KJsonb -> castValue (Just m) (vText (rawText raw)) t
           KComposite -> throwIO (featureNotSupported "a composite/array record column is not supported yet")
           KArray -> throwIO (featureNotSupported "a composite/array record column is not supported yet")
           _ -> unmetered m (literalValue (Just m) (rawText raw) t)
