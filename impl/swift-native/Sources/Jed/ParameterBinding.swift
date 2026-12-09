@@ -39,6 +39,9 @@ internal enum ParameterBinding {
     private static func value(_ value: SQLValue, to type: TypeDescriptor, context: ScalarCasts.Context, depth: Int) throws -> SQLValue {
         guard depth <= 64 else { throw JedError("54001", "container parameter nesting limit exceeded") }
         if value.isNull { return .null }
+        if case .text(let text) = value, type.type == .scalar(.bpchar) {
+            return try ScalarCasts.applyTypmod(.bpchar(text), descriptor: type, explicit: false)
+        }
         if case .text(let text) = value, type.type != .scalar(.text) {
             if case .scalar(let target) = type.type,
                ![.bytea, .uuid, .date, .timestamp, .timestamptz, .interval, .f32, .f64, .json, .jsonb, .jsonpath].contains(target) {
@@ -52,6 +55,7 @@ internal enum ParameterBinding {
             switch value {
             case .integer: source = .i64
             case .text: source = .text
+            case .bpchar: source = .bpchar
             case .boolean: source = .boolean
             case .decimal: source = .decimal
             case .bytea: source = .bytea

@@ -29,7 +29,8 @@ internal enum ContainerCasts {
                   ![.json, .jsonb, .jsonpath].contains(old), ![.json, .jsonb, .jsonpath].contains(new) else {
                 throw JedError("0A000", "casts between arrays of these element types are not supported")
             }
-            guard mode == .explicit, TypeRules.admitsCast(from: oldElement, to: newElement, mode: mode) else {
+            guard mode == .explicit || TypeRules.admitsCast(from: source.type, to: target.type, mode: mode),
+                  TypeRules.admitsCast(from: oldElement, to: newElement, mode: mode) else {
                 throw cannotCast(source.type, target.type)
             }
             if value.isNull { return .null }
@@ -118,7 +119,7 @@ internal enum ContainerCasts {
             let matches: Bool
             switch (scalar, value) {
             case (.i16, .integer), (.i32, .integer), (.i64, .integer), (.boolean, .boolean),
-                 (.text, .text), (.decimal, .decimal), (.bytea, .bytea), (.uuid, .uuid),
+                 (.text, .text), (.bpchar, .bpchar), (.decimal, .decimal), (.bytea, .bytea), (.uuid, .uuid),
                  (.date, .date), (.timestamp, .timestamp), (.timestamptz, .timestamptz),
                  (.interval, .interval), (.f32, .f32), (.f64, .f64),
                  (.json, .json), (.jsonb, .jsonb), (.jsonpath, .jsonpath): matches = true

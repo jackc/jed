@@ -22,7 +22,8 @@ internal enum ContainerFunctionResolver {
         }
         // lower/upper share a name with ordinary text functions. Unknowns follow
         // the text-preference rule of the scalar resolver.
-        if ["lower", "upper"].contains(call.name.description), originals.first?.type == nil || originals.first?.type?.type == .scalar(.text) { return nil }
+        if ["lower", "upper"].contains(call.name.description), originals.first?.type == nil || originals.first?.type?.type == .scalar(.text)
+            || originals.first?.type?.type == .scalar(.bpchar) { return nil }
         guard !call.star, !call.distinct, call.orderBy.isEmpty, call.withinGroup.isEmpty,
               call.filter == nil, call.over == nil, call.overName == nil,
               call.arguments.allSatisfy({ $0.name == nil && !$0.variadic }) else {

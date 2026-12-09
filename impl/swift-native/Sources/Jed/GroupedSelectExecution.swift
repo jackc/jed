@@ -536,6 +536,7 @@ internal enum ValueEqualityKey {
             writer.u8(5); let value = Double(bitPattern: raw)
             writer.u64(value == 0 ? 0 : ValueCodec.canonicalFloat64(raw))
         case .text(let value): writer.u8(6); bytes(value.utf8, to: &writer)
+        case .bpchar(let value): writer.u8(19); bytes(value.strippedTrailingSpaces.utf8, to: &writer)
         case .bytea(let value): writer.u8(7); bytes(value, to: &writer)
         case .uuid(let value): writer.u8(8); writer.append(value.bytes)
         case .date(let value): writer.u8(9); writer.u32(UInt32(bitPattern: value))

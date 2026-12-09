@@ -317,6 +317,7 @@ internal struct AggregateQueryPlan {
                     }
                 }
             }
+            if call.name.description == "string_agg" { arguments = arguments.map(ExpressionResolver.strippedBpchar) }
             if call.name.description == "array_agg", arguments.first?.type == nil { throw JedError("42725", "aggregate input type is ambiguous") }
             var types = arguments.map { $0.type ?? TypeDescriptor(.scalar(.text)) }
             if call.distinct { for argument in arguments { try equalityType(argument) } }

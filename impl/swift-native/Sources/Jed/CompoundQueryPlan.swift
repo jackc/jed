@@ -12,6 +12,20 @@ internal final class CompoundQueryPlan {
         StatementServices(settings: settings, meter: parent.meter).install(into: &context)
         return context
     }
+    /// Whether a set-operation arm's output column is a bare string literal.
+    static func bareString(_ query: SQLQuery, _ index: Int) -> Bool {
+        func bare(_ expression: SQLExpression) -> Bool {
+            switch expression.kind { case .string: true; case .parenthesized(let child): bare(child); default: false }
+        }
+        switch query.body {
+        case .select(let select):
+            guard index < select.items.count, !select.items.contains(where: \.star), let expression = select.items[index].expression else { return false }
+            return bare(expression)
+        case .values(let rows): return rows.allSatisfy { index < $0.count && bare($0[index]) }
+        case .nested(let child), .with(_, let child): return bareString(child, index)
+        case .set: return false
+        }
+    }
     static func resolve(_ query: SQLQuery, snapshot: DomainSnapshot, settings: SessionSettings,
                         scalar: ScalarCasts.Context, using shared: ExpressionResolver?, finalizeParameters: Bool) throws -> SelectPlan {
         let resolver = shared ?? ExpressionResolver(composites: snapshot.types, scalar: scalar)
@@ -37,6 +51,10 @@ internal final class CompoundQueryPlan {
                 }
                 if case .enumType = b.type?.type, literal(a) {
                     return ResolvedExpression(type: b.type, node: .column(index), position: 0, location: a.location, collation: nil)
+                }
+                // A literal arm beside a bpchar arm adapts to unbounded bpchar (bpchar.md §5).
+                if a.type?.type == .scalar(.bpchar) && bareString(rhs, index) || b.type?.type == .scalar(.bpchar) && bareString(lhs, index) {
+                    return ResolvedExpression(type: TypeDescriptor(.scalar(.bpchar)), node: .column(index), position: 0, location: a.location, collation: nil)
                 }
                 let type = try ResolutionDiagnostics.common(a.type?.type, b)
                 if matching { try ResolutionDiagnostics.comparable(type, at: a.location, ordering: false) }

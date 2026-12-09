@@ -53,7 +53,7 @@ internal enum CollationDerivation: Equatable {
 
 internal enum ExpressionCollation {
     static func collatable(_ type: SQLType?) -> Bool {
-        type == .scalar(.text) || type == .array(.scalar(.text))
+        type == .scalar(.text) || type == .array(.scalar(.text)) || type == .scalar(.bpchar) || type == .array(.scalar(.bpchar))
     }
     static func combine(_ expressions: [ResolvedExpression], storage: Bool = false) throws -> CollationDerivation {
         try expressions.reduce(.none) { try CollationDerivation.combine($0, derive($1, storage: storage)) }

@@ -45,7 +45,8 @@ internal enum ValueCodec {
     /// self-describing and retain their ordinary body bytes.
     static func encodeRawBody(_ value: SQLValue, type: TypeDescriptor) throws -> [UInt8] {
         switch (type.type, value) {
-        case (.scalar(.text), .text(let text)), (.scalar(.json), .json(let text)), (.scalar(.jsonpath), .jsonpath(let text)):
+        case (.scalar(.text), .text(let text)), (.scalar(.json), .json(let text)), (.scalar(.jsonpath), .jsonpath(let text)),
+             (.scalar(.bpchar), .bpchar(let text)):
             return text.utf8
         case (.scalar(.bytea), .bytea(let bytes)): return bytes
         default: return try encodeBody(value, type: type)
@@ -54,10 +55,11 @@ internal enum ValueCodec {
 
     static func decodeRawBody(_ bytes: [UInt8], type: TypeDescriptor) throws -> SQLValue {
         switch type.type {
-        case .scalar(.text), .scalar(.json), .scalar(.jsonpath):
+        case .scalar(.text), .scalar(.json), .scalar(.jsonpath), .scalar(.bpchar):
             let text: SQLText
             do { text = try SQLText(utf8: bytes) } catch { throw JedError.corruption("invalid UTF-8 in stored text") }
             if type.type == .scalar(.text) { return .text(text) }
+            if type.type == .scalar(.bpchar) { return .bpchar(text) }
             return type.type == .scalar(.json) ? .json(text) : .jsonpath(text)
         case .scalar(.bytea): return .bytea(bytes)
         default: return try decodeBody(bytes, type: type)
@@ -122,7 +124,8 @@ internal enum ValueCodec {
             writer.u64(UInt64(bitPattern: number) ^ 0x8000_0000_0000_0000)
         case (.scalar(.date), .date(let day)): writer.u32(UInt32(bitPattern: day) ^ 0x8000_0000)
         case (.scalar(.boolean), .boolean(let value)): writer.u8(value ? 1 : 0)
-        case (.scalar(.text), .text(let text)), (.scalar(.json), .json(let text)), (.scalar(.jsonpath), .jsonpath(let text)):
+        case (.scalar(.text), .text(let text)), (.scalar(.json), .json(let text)), (.scalar(.jsonpath), .jsonpath(let text)),
+             (.scalar(.bpchar), .bpchar(let text)):
             // SQL input validation/typmod coercion precedes storage. In
             // particular, json is stored verbatim and is reparsed at structural use.
             try writeShort(text.utf8, into: &writer)
@@ -196,9 +199,9 @@ internal enum ValueCodec {
                 let byte = try reader.u8()
                 guard byte <= 1 else { throw JedError.corruption("invalid boolean body") }
                 return .boolean(byte == 1)
-            case .text, .json, .jsonpath:
+            case .text, .json, .jsonpath, .bpchar:
                 let count = Int(try reader.u16()); let text = try reader.text(count)
-                return scalar == .text ? .text(text) : scalar == .json ? .json(text) : .jsonpath(text)
+                return scalar == .text ? .text(text) : scalar == .bpchar ? .bpchar(text) : scalar == .json ? .json(text) : .jsonpath(text)
             case .bytea: let count = Int(try reader.u16()); return .bytea(Array(try reader.take(count)))
             case .uuid: return .uuid(try SQLUUID(bytes: Array(reader.take(16))))
             case .decimal: return .decimal(try readDecimal(&reader))

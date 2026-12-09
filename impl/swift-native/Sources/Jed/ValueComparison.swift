@@ -30,6 +30,14 @@ internal enum ValueComparison {
                 return try bytes(collatedKey(a, collation), collatedKey(b, collation))
             }
             return order(a, b)
+        case (.bpchar(let a), .bpchar(let b)):
+            // bpchar compares its stripped strings (bpchar.md §4).
+            let a = a.strippedTrailingSpaces, b = b.strippedTrailingSpaces
+            if !equality, let collation = type.collation, collation.utf8 != [67] {
+                guard let collatedKey else { throw JedError("XX002", "collation data is unavailable") }
+                return try bytes(collatedKey(a, collation), collatedKey(b, collation))
+            }
+            return order(a, b)
         case (.bytea(let a), .bytea(let b)): return bytes(a, b)
         case (.uuid(let a), .uuid(let b)): return bytes(a.bytes, b.bytes)
         case (.date(let a), .date(let b)): return order(a, b)

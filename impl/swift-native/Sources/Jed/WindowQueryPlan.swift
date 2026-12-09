@@ -242,6 +242,7 @@ internal final class WindowQueryBuilder {
                 let family: SQLType = concrete.contains(.scalar(.bytea)) ? .scalar(.bytea) : .scalar(.text)
                 for index in arguments.indices where unknown(call.arguments[index].value) { arguments[index] = try argument(index, expected: TypeDescriptor(family)) }
             }
+            if name == "string_agg" { arguments = arguments.map(ExpressionResolver.strippedBpchar) }
             if name == "array_agg", arguments.first?.type == nil { throw JedError("42725", "aggregate input type is ambiguous") }
             var types = arguments.map { $0.type ?? TypeDescriptor(.scalar(.text)) }
             if ["min", "max"].contains(name), !types.isEmpty { types[0].collation = try ExpressionCollation.derive(arguments[0]).comparisonName() }

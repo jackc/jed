@@ -15,6 +15,7 @@ internal enum ScalarCasts {
         let value: SQLValue
         switch type {
         case .text: value = .text(text)
+        case .bpchar: value = .bpchar(text)
         case .i16, .i32, .i64: value = .integer(try integer(text, type: type))
         case .decimal: value = .decimal(try SQLDecimal.parse(text.description))
         case .boolean: value = .boolean(try boolean(text))
@@ -53,6 +54,12 @@ internal enum ScalarCasts {
                 result = .integer(try checkedInteger(number, type: target))
             } else { result = value }
         }
+        else if case .bpchar(let text) = value {
+            // bpchar -> text strips; -> T is T's input over the padded string
+            // (bpchar.md §6).
+            if target == .text { result = .text(text.strippedTrailingSpaces) }
+            else { return try input(text, to: descriptor, explicit: mode == .explicit, context: context) }
+        }
         else if case .text(let text) = value {
             var inputContext = context
             if mode != .explicit {
@@ -70,6 +77,8 @@ internal enum ScalarCasts {
             return try input(text, to: descriptor, explicit: mode == .explicit, context: inputContext)
         } else if target == .text {
             result = .text(try render(value, context: context, growth: true))
+        } else if target == .bpchar {
+            result = .bpchar(try render(value, context: context, growth: true))
         } else {
             switch (value, target) {
             case (.integer(let n), .i16), (.integer(let n), .i32), (.integer(let n), .i64):
@@ -122,6 +131,24 @@ internal enum ScalarCasts {
         return value
     }
 
+    /// bpchar.md §3: assignment pads a shorter value and traps a longer one
+    /// unless the excess is spaces; an explicit cast pads or cuts.
+    static func bpcharLength(_ text: SQLText, limit: Int, explicit: Bool) throws -> SQLText {
+        var offset = 0, count = 0
+        while offset < text.utf8.count && count < limit {
+            offset += 1
+            while offset < text.utf8.count && text.utf8[offset] & 0xc0 == 0x80 { offset += 1 }
+            count += 1
+        }
+        if offset < text.utf8.count {
+            guard explicit || text.utf8[offset...].allSatisfy({ $0 == 32 }) else {
+                throw JedError("22001", "value too long for type character(\(limit))").withDataType("bpchar(\(limit))")
+            }
+            return SQLText(validatedUTF8: Array(text.utf8[..<offset]))
+        }
+        if count < limit { return SQLText(validatedUTF8: text.utf8 + Array(repeating: 32, count: limit - count)) }
+        return text
+    }
     static func applyTypmod(_ value: SQLValue, descriptor: TypeDescriptor, explicit: Bool) throws -> SQLValue {
         switch value {
         case .decimal(let decimal):
@@ -141,6 +168,8 @@ internal enum ScalarCasts {
                     return .text(SQLText(validatedUTF8: Array(text.utf8[..<offset])))
                 }
             }
+        case .bpchar(let text):
+            if let limit = descriptor.textLimit { return .bpchar(try bpcharLength(text, limit: limit, explicit: explicit)) }
         case .timestamp(let n):
             if let p = descriptor.temporal?.precision { return .timestamp(try Temporal.roundedTimestamp(n, precision: p)) }
         case .timestamptz(let n):
@@ -159,7 +188,7 @@ internal enum ScalarCasts {
         case .integer(let n): text = String(n)
         case .boolean(let b): text = containerBoolean ? (b ? "t" : "f") : (b ? "true" : "false")
         case .decimal(let n): text = n.description
-        case .text(let s), .json(let s), .jsonpath(let s): return s
+        case .text(let s), .json(let s), .jsonpath(let s), .bpchar(let s): return s
         case .enumValue(let value): return value.label
         case .jsonb(let json): return try SQLJSON.render(json, meter: context.meter, growth: growth)
         case .f32, .f64: return try FloatText.render(value)

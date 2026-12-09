@@ -56,6 +56,14 @@ internal enum KeyEncoding {
                                    collatedKey: CollatedKey?) throws -> [UInt8] {
         var writer = ByteWriter()
         switch (type.type, value) {
+        case (.scalar(.bpchar), .bpchar(let padded)):
+            // The text key of the stripped value (encoding.md §2.18).
+            let text = padded.strippedTrailingSpaces
+            if let collation = type.collation, collation.utf8 != [67] {
+                guard let collatedKey else { throw JedError("XX002", "required collation is not loaded") }
+                return try collatedKey(text, collation)
+            }
+            return terminated(text.utf8)
         case (.scalar(.text), .text(let text)):
             if let collation = type.collation, collation.utf8 != [67] {
                 guard let collatedKey else { throw JedError("XX002", "required collation is not loaded") }

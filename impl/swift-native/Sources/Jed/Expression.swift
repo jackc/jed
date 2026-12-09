@@ -565,6 +565,8 @@ internal struct ExpressionContext {
                 meter.charge(saturatingAdd(Int64(a.scalarCount), Int64(b.scalarCount)))
             } else { meter.charge(Int64(max(0, min(a.scalarCount, b.scalarCount) - 1))) }
             try meter.guardCost()
+        case (.bpchar(let a), .bpchar(let b)):
+            try comparisonWork(op, .text(a.strippedTrailingSpaces), .text(b.strippedTrailingSpaces), type: type)
         case (.bytea(let a), .bytea(let b)):
             meter.charge(Int64(max(0, min(a.count, b.count) - 1))); try meter.guardCost()
         case (.array(let a), .array(let b)):

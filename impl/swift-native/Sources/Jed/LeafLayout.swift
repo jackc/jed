@@ -38,7 +38,7 @@ internal enum LeafValue {
         return ValueCodec.fixedWidth(type.type)
     }
     static func bare(_ type: SQLType) -> Bool {
-        type == .scalar(.text) || type == .scalar(.bytea) || type == .scalar(.json)
+        type == .scalar(.text) || type == .scalar(.bytea) || type == .scalar(.json) || type == .scalar(.bpchar)
     }
     static func integer(_ type: TypeDescriptor) -> Bool {
         switch type.type {

@@ -92,6 +92,8 @@ internal enum ResolutionDiagnostics {
         return error.at(position)
     }
     static func common(_ left: SQLType?, _ right: ResolvedExpression) throws -> SQLType? {
+        // The common type of bpchar and text is the first input's (bpchar.md §5).
+        if left == .scalar(.bpchar) && right.type?.type == .scalar(.text) || left == .scalar(.text) && right.type?.type == .scalar(.bpchar) { return left }
         do { return try TypeRules.common(left, right.type?.type) }
         catch let error as JedError { throw error.at(right.location) }
     }

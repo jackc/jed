@@ -25,7 +25,7 @@ internal enum ContainerText {
             var values: [SQLValue] = []
             let field = elementDescriptor(descriptor, element: element)
             for token in tokens {
-                values.append(try token.map { try input($0, to: field, explicit: false, context: fieldContext, depth: depth + 1) } ?? .null)
+                values.append(try token.map { try input($0, to: field, explicit: explicit, context: fieldContext, depth: depth + 1) } ?? .null)
             }
             return .array(try SQLArray(dimensions: dimensions, lowerBounds: lowerBounds, elements: values))
         case .composite, .record:

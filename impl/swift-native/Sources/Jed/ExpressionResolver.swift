@@ -150,6 +150,11 @@ internal final class ExpressionResolver {
             }
             return result(TypeDescriptor(.scalar(type)), .constant(value))
         case .string(let text):
+            if let expected, expected.type == .scalar(.bpchar) {
+                // A literal adapted to bpchar is the unbounded type (bpchar.md §3).
+                var unbounded = expected; unbounded.textLimit = nil
+                return result(unbounded, .constant(.bpchar(text)))
+            }
             if let expected, adaptsString(to: expected.type) {
                 return try literalInput(text, type: expected, position: syntax.position)
             }
@@ -321,7 +326,14 @@ internal final class ExpressionResolver {
             return negated ? result(boolean, .unary("not", resolved)) : resolved
         case .member(let source, let candidates, let negated):
             var accumulated: ResolvedExpression?
-            for candidate in candidates {
+            // x IN (...) resolves by the common type with x first: a bpchar x
+            // reads a text element as bpchar (bpchar.md §5).
+            let bpcharSource = !adaptable(source) && (try? resolve(source))?.type?.type == .scalar(.bpchar)
+            for var candidate in candidates {
+                if bpcharSource, !adaptable(candidate), (try? resolve(candidate))?.type?.type == .scalar(.text) {
+                    candidate = SQLExpression(kind: .cast(candidate, SQLTypeSyntax(name: SQLText(validatedUTF8: Array("bpchar".utf8)), span: candidate.span)),
+                                              span: candidate.span, position: candidate.position)
+                }
                 let comparison = try resolve(SQLExpression(kind: .binary("=", source, candidate), span: syntax.span, position: syntax.position))
                 if let previous = accumulated { accumulated = result(boolean, .binary("or", previous, comparison, boolean)) }
                 else { accumulated = comparison }
@@ -539,7 +551,11 @@ internal final class ExpressionResolver {
     /// In a unified list, a bare string literal reads as the enum any member
     /// has (enum.md §6).
     func adaptEnumLiterals(_ sources: [SQLExpression], _ outputs: [ResolvedExpression]) throws -> [ResolvedExpression] {
-        guard let target = outputs.first(where: { if case .enumType = $0.type?.type { true } else { false } })?.type else { return outputs }
+        // A bare string literal beside an enum or a bpchar input reads as it
+        // (enum.md §6, bpchar.md §5).
+        guard var target = outputs.first(where: { if case .enumType = $0.type?.type { true } else { false } })?.type
+                ?? outputs.first(where: { $0.type?.type == .scalar(.bpchar) })?.type else { return outputs }
+        target.textLimit = nil
         return try zip(sources, outputs).map { source, output in
             stringLiteral(source) != nil ? try resolve(source, expected: target) : output
         }
@@ -616,6 +632,12 @@ internal final class ExpressionResolver {
         }
         return (try promote(a, to: type, floatCast: floatCast), try promote(b, to: type, floatCast: floatCast), type)
     }
+    /// A bpchar argument to a text slot, stripped by a charged cast (bpchar.md §7).
+    static func strippedBpchar(_ expression: ResolvedExpression) -> ResolvedExpression {
+        guard expression.type?.type == .scalar(.bpchar) else { return expression }
+        let text = TypeDescriptor(.scalar(.text))
+        return ResolvedExpression(type: text, node: .cast(expression, text, .implicitCast), position: expression.position, location: expression.location)
+    }
     private func temporalResult(_ op: String, _ left: SQLType?, _ right: SQLType?) -> ScalarType? {
         guard case .scalar(let a) = left, case .scalar(let b) = right else { return nil }
         if (op == "*" || op == "/") && a == .interval && (b.integerWidth != nil || b == .decimal) { return .interval }
@@ -646,12 +668,18 @@ internal final class ExpressionResolver {
                 return ResolvedExpression(type: type, node: .binary("||", a, b, type), position: position)
             }
         }
-        guard a.type == nil || b.type == nil || a.type?.type == text.type || b.type?.type == text.type else {
+        // A bpchar side is stripped to text (bpchar.md §7).
+        let bpchar = SQLType.scalar(.bpchar)
+        guard a.type == nil || b.type == nil || a.type?.type == text.type || b.type?.type == text.type
+                || a.type?.type == bpchar || b.type?.type == bpchar else {
             throw JedError("42883", "operator does not exist for concatenation operands")
         }
         func asText(_ syntax: SQLExpression, _ value: ResolvedExpression) throws -> ResolvedExpression {
             if value.type == nil { return try resolve(syntax, expected: text) }
             if value.type?.type == text.type { return value }
+            if value.type?.type == bpchar {
+                return ResolvedExpression(type: text, node: .cast(value, text, .implicitCast), position: syntax.position)
+            }
             switch value.type?.type {
             case .scalar, .enumType: break
             default: throw JedError("0A000", "container text concatenation is not supported")
@@ -679,6 +707,11 @@ internal final class ExpressionResolver {
         if expression.type == nil { var output = expression; output.type = target; return output }
         if expression.type?.type == target.type { return expression }
         if TypeRules.fields(expression.type!.type) != nil && TypeRules.fields(target.type) != nil { return expression }
+        if expression.type?.type == .scalar(.bpchar) && target.type == .scalar(.text)
+            || expression.type?.type == .scalar(.text) && target.type == .scalar(.bpchar) {
+            // An implicit bpchar/text conversion is an ordinary charged cast (bpchar.md §11).
+            return ResolvedExpression(type: target, node: .cast(expression, target, .implicitCast), position: expression.position, location: expression.location)
+        }
         if expression.type?.type == .scalar(.f32) && target.type == .scalar(.f64) && floatCast {
             return ResolvedExpression(type: target, node: .cast(expression, target, .implicitCast), position: expression.position, location: expression.location)
         }

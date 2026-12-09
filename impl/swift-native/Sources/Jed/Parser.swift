@@ -165,9 +165,34 @@ internal final class SQLParser {
         let s = raw.lowercased()
         return s.hasPrefix("0x") || s.hasPrefix("0o") || s.hasPrefix("0b") || (!s.contains(".") && !s.contains("e"))
     }
+    /// The character-type keyword sequence at the cursor (bpchar.md §1):
+    /// `char`, `character`, `nchar` (1) or `national char[acter]` (2); bare
+    /// words only.
+    func charKeywordCount(_ offset: Int = 0) -> Int {
+        switch word(offset) {
+        case "char", "character", "nchar": return 1
+        case "national" where ["char", "character"].contains(word(offset + 1)): return 2
+        default: return 0
+        }
+    }
     func typeSyntax() throws -> SQLTypeSyntax {
         let start = cursor
         var name: SQLText
+        let charWords = charKeywordCount()
+        if charWords > 0 {
+            for _ in 0..<charWords { advance() }
+            let varying = word() == "varying"
+            if varying { advance() }
+            var result = SQLTypeSyntax(name: SQLText(validatedUTF8: Array((varying ? "varchar" : "bpchar").utf8)), span: span(start))
+            if eatSymbol("(") {
+                result.modifiers.append(try integerSpelling(signed: true))
+                if eatSymbol(",") { result.modifiers.append(try integerSpelling(signed: true)) }
+                try expectSymbol(")")
+            } else if !varying { result.modifiers = ["1"] }
+            while eatSymbol("[") { try expectSymbol("]"); result.arrayDimensions += 1 }
+            result.span = span(start)
+            return result
+        }
         if (word() == "double" && word(1) == "precision") || (word() == "character" && word(1) == "varying") {
             let first = word(); advance()
             let second = word(); advance()

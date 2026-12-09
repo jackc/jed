@@ -194,6 +194,7 @@ internal struct SystemRelationPlan {
         switch type.type {
         case .array(let element): return typeText(ContainerText.elementDescriptor(type, element: element)) + "[]"
         case .scalar(.text) where type.textLimit != nil: return "varchar(\(type.textLimit!))"
+        case .scalar(.bpchar) where type.textLimit != nil: return "bpchar(\(type.textLimit!))"
         case .scalar(.decimal) where type.decimal != nil: return "decimal(\(type.decimal!.precision),\(type.decimal!.scale))"
         default: break
         }

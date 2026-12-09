@@ -41,6 +41,14 @@ extension ExpressionResolver {
         do { try TypeRules.comparable(value.type?.type, element) }
         catch { throw JedError("42883", "ANY/ALL comparison operator does not exist") }
         let compared = try TypeRules.common(value.type?.type, element) ?? element
+        if compared == .scalar(.text) {
+            // bpchar against text compares as text, the bpchar side stripped (bpchar.md §5).
+            value = ExpressionResolver.strippedBpchar(value)
+            if element == .scalar(.bpchar) {
+                let target = TypeDescriptor(.array(.scalar(.text)))
+                array = ResolvedExpression(type: target, node: .cast(array, target, .implicitCast), position: array.position, location: array.location)
+            }
+        }
         return ResolvedExpression(type: TypeDescriptor(.scalar(.boolean)),
             node: .quantified(operation, all: all, value, array, TypeDescriptor(compared)), position: position)
     }

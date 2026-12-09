@@ -45,6 +45,11 @@ internal enum TypeRules {
                 guard modifiers[0] >= 1 else { throw JedError("22023", "length for type varchar must be at least 1") }
                 guard modifiers[0] <= 10_485_760 else { throw JedError("22023", "length for type varchar cannot exceed 10485760") }
                 result.textLimit = Int(modifiers[0])
+            case .scalar(.bpchar):
+                guard modifiers.count == 1 else { throw JedError("42601", "char takes exactly one type modifier (a length)") }
+                guard modifiers[0] >= 1 else { throw JedError("22023", "length for type char must be at least 1") }
+                guard modifiers[0] <= 10_485_760 else { throw JedError("22023", "length for type char cannot exceed 10485760") }
+                result.textLimit = Int(modifiers[0])
             case .scalar(.timestamp), .scalar(.timestamptz), .scalar(.interval):
                 guard modifiers.count <= 1 else { throw JedError("42601", "a timestamp or interval takes at most one precision") }
                 var fields: UInt8 = 0
@@ -165,6 +170,7 @@ internal enum TypeRules {
             switch scalarComparison(a, b) {
             case "promote": return .scalar(rank(a) >= rank(b) ? a : b)
             case "promote-to-decimal": return .scalar(.decimal)
+            case "promote-to-text": return .scalar(.text)
             default: break
             }
         case (.array(let a), .array(let b)): return .array(try commonElement(a, b))
@@ -207,6 +213,8 @@ internal enum TypeRules {
             }
         case (.array(.scalar(let a)), .array(.scalar(let b))):
             if [.json, .jsonb, .jsonpath].contains(a) || [.json, .jsonb, .jsonpath].contains(b) { return false }
+            // bpchar[] <-> text[] casts as its element does (bpchar.md §6).
+            if [a, b].contains(.bpchar) && [a, b].allSatisfy({ $0 == .bpchar || $0 == .text }) { return admitsCast(from: .scalar(a), to: .scalar(b), mode: mode) }
             return mode == .explicit && admitsCast(from: .scalar(a), to: .scalar(b), mode: mode)
         case (.scalar(.text), .array), (.array, .scalar(.text)), (.scalar(.text), .composite), (.composite, .scalar(.text)), (.record, .scalar(.text)):
             return mode == .explicit

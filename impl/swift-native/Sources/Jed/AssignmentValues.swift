@@ -8,6 +8,7 @@ internal enum AssignmentValues {
         case (.scalar(let a), .scalar(let b)):
             return a.integerWidth != nil && (b.integerWidth != nil || b == .decimal)
                 || a == .f32 && b == .f64 || a == .jsonb && b == .json
+                || a == .text && b == .bpchar || a == .bpchar && b == .text
         default: return false
         }
     }

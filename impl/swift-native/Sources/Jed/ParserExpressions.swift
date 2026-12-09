@@ -197,6 +197,24 @@ extension SQLParser {
             try expect("from"); let value = try expression(); try expectSymbol(")")
             return expressionNode(.extract(field.asciiLowercased, value), from: start)
         }
+        // `char 'x'` is the unbounded bpchar cast; `char varying 'x'` a
+        // varchar typed literal (bpchar.md §1).
+        let charWords = charKeywordCount()
+        if charWords > 0, case .string(let body) = peek(charWords).kind {
+            for _ in 0..<charWords { advance() }
+            let typeSpan = span(start)
+            let literalStart = cursor, bodyPosition = sourcePosition(cursor)
+            advance()
+            let literal = expressionNode(.string(body), from: literalStart)
+            return expressionNode(.cast(literal, SQLTypeSyntax(name: SQLText(validatedUTF8: Array("bpchar".utf8)), span: typeSpan)), from: start, at: bodyPosition)
+        }
+        if charWords > 0, word(charWords) == "varying", case .string(let body) = peek(charWords + 1).kind {
+            for _ in 0...charWords { advance() }
+            let typeSpan = span(start)
+            let bodyPosition = sourcePosition(cursor)
+            advance()
+            return expressionNode(.typedString(SQLTypeSyntax(name: SQLText(validatedUTF8: Array("varchar".utf8)), span: typeSpan), body), from: start, at: bodyPosition)
+        }
         let twoWordType = (keyword == "double" && word(1) == "precision") || (keyword == "character" && word(1) == "varying")
         let timestampType = keyword == "timestamp" && ["with", "without"].contains(word(1)) && word(2) == "time" && word(3) == "zone"
         if isIdentifier() && !["true", "false", "null"].contains(keyword),
@@ -216,7 +234,9 @@ extension SQLParser {
         // `type(p[, s]) '…'` is CAST('…' AS type(p[, s])) (grammar.md §36),
         // recognized by the lookahead name ( integer [, integer] ) string.
         if isIdentifier() && !["true", "false", "null"].contains(keyword), let count = typmodLiteralLookahead() {
-            let name = try identifier()
+            let isChar = charKeywordCount() == 1
+            var name = try identifier()
+            if isChar { name = SQLText(validatedUTF8: Array("bpchar".utf8)) }
             var type = SQLTypeSyntax(name: name, span: span(start))
             try expectSymbol("(")
             type.modifiers.append(try integerSpelling(signed: true))

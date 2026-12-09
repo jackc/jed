@@ -148,6 +148,9 @@ internal enum ScalarFunctions {
             let bytes: Int, characters: Int
             switch values[0] {
             case .text(let text): bytes = text.utf8.count; characters = text.scalarCount
+            case .bpchar(let text):
+                // length counts the stripped value, octet_length the padded one (bpchar.md §7).
+                bytes = text.utf8.count; characters = text.strippedTrailingSpaces.scalarCount
             case .bytea(let data): bytes = data.count; characters = bytes
             default: throw JedError("42804", "string argument required")
             }

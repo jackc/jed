@@ -164,7 +164,12 @@ internal enum FunctionResolver {
             else { argument = try resolve(syntax, target.map { TypeDescriptor(.scalar($0)) }) }
             if let target, argument.type?.type != .scalar(target) {
                 let descriptor = TypeDescriptor(.scalar(target))
-                argument = ResolvedExpression(type: descriptor, node: .convert(argument, descriptor), position: argument.position)
+                if argument.type?.type == .scalar(.bpchar) && target == .text {
+                    // The bpchar -> text strip is an ordinary charged cast (bpchar.md §11).
+                    argument = ResolvedExpression(type: descriptor, node: .cast(argument, descriptor, .implicitCast), position: argument.position)
+                } else {
+                    argument = ResolvedExpression(type: descriptor, node: .convert(argument, descriptor), position: argument.position)
+                }
             }
             arguments.append(argument)
         }

@@ -45,7 +45,7 @@ internal enum IndexKeyBoundary {
         }
         if let width = ValueCodec.fixedWidth(type.type) { try skip(width, &offset); return }
         switch type.type {
-        case .scalar(.text):
+        case .scalar(.text), .scalar(.bpchar):
             if let collation = type.collation, collation.description != "C" {
                 for _ in 0..<3 {
                     while true {

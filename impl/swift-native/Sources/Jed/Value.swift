@@ -9,6 +9,9 @@ public enum SQLValue: Sendable {
     case integer(Int64)
     case boolean(Bool)
     case text(SQLText)
+    /// A bpchar value keeps its padding; equality, hashing and order are the
+    /// trailing-space-stripped string's (bpchar.md §2).
+    case bpchar(SQLText)
     indirect case decimal(SQLDecimal)
     case bytea([UInt8])
     case uuid(SQLUUID)
@@ -138,4 +141,15 @@ public enum SQLJSONValue: Sendable {
     indirect case number(SQLDecimal)
     case array([SQLJSONValue])
     case object([SQLJSONMember])
+}
+
+extension SQLText {
+    /// The string without its trailing U+0020 spaces (bpchar.md §2).
+    var strippedTrailingSpaces: SQLText {
+        var end = utf8.count
+        while end > 0 && utf8[end - 1] == 32 { end -= 1 }
+        return end == utf8.count ? self : SQLText(validatedUTF8: Array(utf8[..<end]))
+    }
+    /// The number of code points.
+    var codePointCount: Int { utf8.reduce(0) { $0 + ($1 & 0xc0 == 0x80 ? 0 : 1) } }
 }

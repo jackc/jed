@@ -22,7 +22,7 @@ internal struct GistOpclass: Sendable {
         case .scalar(.i64), .scalar(.timestamp), .scalar(.timestamptz): scalarWidth = 8
         case .scalar(.boolean): scalarWidth = 1
         case .scalar(.uuid): scalarWidth = 16
-        case .scalar(.text), .scalar(.bytea), .scalar(.decimal), .scalar(.interval):
+        case .scalar(.text), .scalar(.bpchar), .scalar(.bytea), .scalar(.decimal), .scalar(.interval):
             throw JedError("0A000", "GiST operator class is not supported yet for \(type.type.name)")
         default: throw JedError("42704", "type \(type.type.name) has no default GiST operator class")
         }

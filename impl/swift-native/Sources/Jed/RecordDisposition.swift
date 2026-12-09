@@ -30,7 +30,7 @@ internal enum RecordDisposition {
 
     private static func shortLength(_ type: SQLType) -> Bool {
         switch type {
-        case .scalar(.text), .scalar(.bytea), .scalar(.json), .scalar(.jsonpath): true
+        case .scalar(.text), .scalar(.bytea), .scalar(.json), .scalar(.jsonpath), .scalar(.bpchar): true
         default: false
         }
     }

@@ -19,7 +19,9 @@ internal final class ResolvedPattern {
     func evaluate(context: ExpressionContext) throws -> SQLValue {
         let source = try context.evaluate(subject), value = try context.evaluate(pattern)
         if source.isNull || value.isNull { return .null }
-        guard case .text(let sourceText) = source, case .text(let patternText) = value else {
+        let subjectText: SQLText?
+        switch source { case .text(let text), .bpchar(let text): subjectText = text; default: subjectText = nil }
+        guard let sourceText = subjectText, case .text(let patternText) = value else {
             throw JedError("42804", "pattern operands must be text")
         }
         let matched: Bool
@@ -93,12 +95,18 @@ extension ExpressionResolver {
     func patternExpression(_ operation: String, _ source: SQLExpression, _ syntax: SQLExpression,
                            escape: SQLExpression? = nil, negated: Bool = false, position: Int) throws -> ResolvedExpression {
         let text = TypeDescriptor(.scalar(.text)), boolean = TypeDescriptor(.scalar(.boolean))
-        func operand(_ syntax: SQLExpression, code: String = "42804") throws -> ResolvedExpression {
+        func operand(_ syntax: SQLExpression, code: String = "42804", subject: Bool = false) throws -> ResolvedExpression {
             let value = try resolve(syntax, expected: text)
+            if value.type?.type == .scalar(.bpchar) {
+                // A bpchar subject matches its padded value through a charged
+                // identity cast; any other bpchar operand is stripped (bpchar.md §7, §11).
+                let target = subject ? TypeDescriptor(.scalar(.bpchar)) : text
+                return ResolvedExpression(type: target, node: .cast(value, target, .implicitCast), position: value.position, location: value.location)
+            }
             guard value.type == nil || value.type?.type == text.type else { throw JedError(code, "pattern operands must be text").hinted(code == "42883" ? ErrorHints.function : ErrorHints.operatorBinary) }
             return value
         }
-        let subject = try operand(source)
+        let subject = try operand(source, subject: true)
         var pattern = try operand(syntax)
         let like = operation == "like" || operation == "ilike", similar = operation == "similar"
         if similar || escape != nil {

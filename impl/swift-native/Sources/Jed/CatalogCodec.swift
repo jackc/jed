@@ -134,14 +134,14 @@ internal enum CatalogCodec {
         case .domain:
             guard flags & ~202 == 0 else { throw JedError.corruption("invalid domain column flags") }
         case .array(let element):
-            guard flags & ~202 == 0, flags & 64 == 0 || element == .scalar(.text),
+            guard flags & ~202 == 0, flags & 64 == 0 || element == .scalar(.text) || element == .scalar(.bpchar),
                   (flags & 8 != 0) == generated else {
                 throw JedError.corruption("invalid array column flags")
             }
         case .range:
             guard flags & ~138 == 0, (flags & 8 != 0) == generated else { throw JedError.corruption("invalid range column flags") }
         case .scalar(let scalar):
-            guard flags & 64 == 0 || scalar == .text else { throw JedError.corruption("collation on a non-text column") }
+            guard flags & 64 == 0 || scalar == .text || scalar == .bpchar else { throw JedError.corruption("collation on a non-text column") }
             if flags & 16 != 0 {
                 guard scalar.integerWidth != nil, flags & 10 == 10 else { throw JedError.corruption("invalid identity column") }
                 column.identity = flags & 32 != 0

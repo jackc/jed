@@ -173,7 +173,7 @@ extension CatalogTypeUse {
     }
     var packedTypmod: Int32 {
         switch typmodScalar {
-        case .scalar(.text): return textLimit.map { Int32($0) } ?? -1
+        case .scalar(.text), .scalar(.bpchar): return textLimit.map { Int32($0) } ?? -1
         case .scalar(.decimal):
             guard let decimal else { return -1 }
             return Int32(decimal.precision) << 16 | Int32(UInt16(bitPattern: Int16(decimal.scale)))
@@ -190,7 +190,7 @@ extension CatalogTypeUse {
         guard typmod != -1 else { return }
         guard typmod >= 0 else { throw JedError.corruption("a typmod below -1") }
         switch typmodScalar {
-        case .scalar(.text):
+        case .scalar(.text), .scalar(.bpchar):
             guard typmod >= 1, typmod <= 10_485_760 else { throw JedError.corruption("invalid varchar limit") }
             textLimit = Int(typmod)
         case .scalar(.decimal):
