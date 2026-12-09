@@ -8,10 +8,17 @@ module JedNative
     def common_type(left, right)
       left, right = Types.normalize(left), Types.normalize(right)
       if left.end_with?('[]') && right.end_with?('[]')
+        # Two arrays unify by their element types (types.md §4, array.md §5);
+        # an input that cannot be converted is 42846.
         a, b = left[0...-2], right[0...-2]
-        compatible = a == b || Types::INTEGER_BITS.key?(a) && Types::INTEGER_BITS.key?(b) || %w[f32 f64].include?(a) && %w[f32 f64].include?(b)
-        raise Error.new('42804', "types #{left} and #{right} cannot be matched") unless compatible
-        return "#{common_type(a, b)}[]"
+        return left if a == b
+        raise Error.new('42804', "types #{left} and #{right} cannot be matched") if a == 'record' || b == 'record'
+        begin
+          return "#{common_type(a, b)}[]"
+        rescue Error => error
+          raise unless error.sqlstate == '42804'
+          raise Error.new('42846', "could not convert type #{right} to #{left}")
+        end
       end
       super(left, right)
     end
@@ -26,6 +33,8 @@ module JedNative
           compile(node, [])
         end
       end
+      # A VALUES column is a common-type site: bare literals read as its type.
+      width.times { |index| adapt_site_literals(compiled.map { |row| row[index] }) }
       types = Array.new(width, 'unknown')
       memory_owner = query_memory_owner if @query_memory
       rows = compiled.map do |row|
@@ -60,15 +69,26 @@ module JedNative
     def select_set(stmt)
       left, right = select(stmt[:left]), select(stmt[:right])
       raise Error.new('42601', 'set-operation width mismatch') unless left.columns.length == right.columns.length
+      literal_sides = {}
       columns = left.columns.each_with_index.map do |column, index|
+        if (literal = set_literal_column(stmt[:left], stmt[:right], index, column[:type], right.columns[index][:type]))
+          literal_sides[index] = literal.last
+          next column.merge(type: literal.first, table: nil)
+        end
         column.merge(type: common_type(column[:type], right.columns[index][:type]), table: nil)
       end
       operation = stmt[:op].to_s
       unless operation == 'union' && stmt[:all]
         columns.each { |column| require_set_equality(column[:type]) }
       end
-      lrows, rrows = [left, right].map do |relation|
-        relation.rows.map { |row| row.each_with_index.map { |value, index| cast_value(value, columns[index][:type]) } }
+      lrows, rrows = [[left, :left], [right, :right]].map do |relation, side|
+        relation.rows.map do |row|
+          row.each_with_index.map do |value, index|
+            # A bare literal arm is read through the column type's input.
+            source = literal_sides[index] == side ? 'text' : nil
+            cast_value(value, columns[index][:type], source_type: source)
+          end
+        end
       end
       unless operation == 'union' && stmt[:all]
         lrows.each { |row| charge_hash_keys(row) }

@@ -14,8 +14,8 @@ module JedNative
           additions = cte_search_cycle_columns(cte, seed)
           ctes[cte[:name]] = seed + additions.map { |column| column.merge(star_hidden: true) }
           recursive = view_query_columns(body[:right], ctes, outer)
-          seed.zip(recursive).each do |left, right|
-            if right && (left[:type] != common_type(left[:type], right[:type]) || left[:type_mod] != right[:type_mod])
+          seed.zip(recursive).each_with_index do |(left, right), index|
+            if right && (left[:type] != recursive_column_type(body[:left], body[:right], index, left[:type], right[:type]) || left[:type_mod] != right[:type_mod])
               raise Error.new('42804', 'recursive term widens the anchor column type')
             end
           end

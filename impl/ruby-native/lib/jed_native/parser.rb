@@ -29,6 +29,17 @@ module JedNative
       '?' => 40, '?|' => 40, '?&' => 40, '#-' => 40, '@?' => 40, '@@' => 40,
       '+' => 50, '-' => 50, '*' => 60, '/' => 60, '%' => 60
     }.freeze
+    # PostgreSQL's reserved keywords (spec/grammar/pg_keywords.toml, category
+    # `reserved`): one never heads a typed string literal (grammar.md §36).
+    RESERVED_WORDS = %w[
+      all analyse analyze and any array as asc asymmetric both case cast check collate column
+      constraint create current_catalog current_date current_role current_time current_timestamp
+      current_user default deferrable desc distinct do else end except false fetch for foreign from
+      grant group having in initially intersect into lateral leading limit localtime localtimestamp
+      not null offset on only or order placing primary references returning select session_user some
+      symmetric system_user table then to trailing true union unique user using variadic when where
+      window with
+    ].to_h { |word| [word, true] }.freeze
     TYPE_ALIASES = {
       'smallint' => 'i16', 'int2' => 'i16', 'int' => 'i32', 'integer' => 'i32', 'int4' => 'i32',
       'bigint' => 'i64', 'int8' => 'i64', 'numeric' => 'decimal', 'bool' => 'boolean',
@@ -901,27 +912,31 @@ module JedNative
         end
       end
       name = 'double precision' if !quoted && name == 'double' && accept('precision')
-      if !quoted && name == 'timestamp' && (at?('with') || at?('without'))
+      if !quoted && (name == 'timestamp' || name == 'time' && at?('time', 1) && at?('zone', 2)) && (at?('with') || at?('without'))
         zone = advance.value
         expect('time')
         expect('zone')
-        name = "timestamp #{zone} time zone"
+        name = "#{name} #{zone} time zone"
       end
       name = 'character varying' if !quoted && name == 'character' && accept('varying')
-      if current.kind == :string
+      if current.kind == :string && (quoted || !RESERVED_WORDS.key?(name))
         value = { kind: :cast, expr: literal(advance.value, 'text'), type: TYPE_ALIASES.fetch(name, name), type_mod: nil }
         value[:type_mod] = interval_modifier if name == 'interval' && interval_field?
         return value
       end
-      return typmod_literal(name) if at?('(') && typmod_literal?
+      return typmod_literal(name) if at?('(') && (quoted || !RESERVED_WORDS.key?(name)) && typmod_literal?(name)
       return function_call(name, quoted) if at?('(')
       { kind: :column, name: name, quoted: quoted }
     end
 
     # type ( int [, int] ) 'string' is CAST('string' AS type(p[, s]))
     # (grammar.md §36); anything else after name( is a function call.
-    def typmod_literal?
+    def typmod_literal?(name = nil)
       return false unless token(1).kind == :integer
+      if at?(')', 2) && %w[timestamp time].include?(name) && (at?('with', 3) || at?('without', 3))
+        # TIMESTAMP(p) WITH|WITHOUT TIME ZONE 'string' (grammar.md §36)
+        return at?('time', 4) && at?('zone', 5) && token(6).kind == :string
+      end
       return token(3).kind == :string if at?(')', 2)
       at?(',', 2) && token(3).kind == :integer && at?(')', 4) && token(5).kind == :string
     end
@@ -931,6 +946,12 @@ module JedNative
       precision = advance.value
       scale = accept(',') ? advance.value : nil
       expect(')')
+      if %w[timestamp time].include?(name) && (at?('with') || at?('without'))
+        zone = advance.value
+        expect('time')
+        expect('zone')
+        name = "#{name} #{zone} time zone"
+      end
       type = TYPE_ALIASES.fetch(name, name)
       if type == 'interval'
         syntax('interval takes one precision') if scale

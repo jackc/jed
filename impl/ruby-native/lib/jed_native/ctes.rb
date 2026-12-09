@@ -267,8 +267,11 @@ module JedNative
       @ctes[cte[:name]] = Relation.new(columns: recursive_scope, rows: relation.rows)
       recursive_columns = view_query_columns(body[:right], nil, @outer.flat_map(&:first))
       raise Error.new('42601', 'recursive query column count differs') unless columns.length == recursive_columns.length
-      columns.zip(recursive_columns).each do |anchor, recursive|
-        if common_type(anchor[:type], recursive[:type]) != anchor[:type] || anchor[:type_mod] && anchor[:type_mod] != recursive[:type_mod]
+      literal_columns = {}
+      columns.zip(recursive_columns).each_with_index do |(anchor, recursive), index|
+        literal = set_literal_column(body[:left], body[:right], index, anchor[:type], recursive[:type])
+        literal_columns[index] = true if literal&.last == :right
+        if recursive_column_type(body[:left], body[:right], index, anchor[:type], recursive[:type]) != anchor[:type] || anchor[:type_mod] && anchor[:type_mod] != recursive[:type_mod]
           raise Error.new('42804', 'recursive term widens the anchor column type')
         end
         require_set_equality(anchor[:type]) unless body[:all]
@@ -302,7 +305,7 @@ module JedNative
         next_relation = select(recursive_query)
         query_memory_release(working_owner) if @query_memory
         working = next_relation.rows.filter_map do |row|
-          own = row.first(columns.length).each_with_index.map { |value, index| cast_value(value, columns[index][:type]) }
+          own = row.first(columns.length).each_with_index.map { |value, index| cast_value(value, columns[index][:type], source_type: literal_columns[index] ? 'text' : nil) }
           context = own + row.drop(columns.length)
           next if cycle_filter && evaluate(cycle_filter, context) != true
           own + step_expressions.map { |expression| evaluate(expression, context) }

@@ -991,8 +991,10 @@ module JedNative
     def parse_array(source, element_type)
       text = source.strip
       dimensions, lower_bounds = [], []
-      while (match = /\A\[(-?\d+):(-?\d+)\]/.match(text))
-        lower, upper = match[1].to_i, match[2].to_i
+      # Each dimension is [u] or [l:u] with optionally signed bounds;
+      # whitespace may separate dimensions and precede the `=` (array.md §7).
+      while (match = /\A\[([+-]?\d+)(?::([+-]?\d+))?\]\s*/.match(text))
+        lower, upper = match[2] ? [match[1].to_i, match[2].to_i] : [1, match[1].to_i]
         raise Error.new('2202E', 'upper bound cannot be less than lower bound') if upper < lower
         raise Error.new('54000', 'array bound out of range') unless lower.between?(-2**31, 2**31 - 1) && upper < 2**31 - 1 && (upper - lower + 1) < 2**31
         dimensions << upper - lower + 1
@@ -1026,20 +1028,37 @@ module JedNative
             subshape = shape
           else
             quoted, escaped, was_quoted, value = false, false, false, +''
+            had_escape, closed, kept = false, false, 0
             while index < text.length
               char = text[index]
               break if !quoted && !escaped && [',', '}'].include?(char)
               index += 1
-              if escaped then value << char; escaped = false
-              elsif char == '\\' then escaped = true
-              elsif char == '"' then quoted = !quoted; was_quoted = true
-              else value << char
+              if escaped
+                value << char
+                escaped = false
+                kept = value.length
+              elsif closed
+                # Only whitespace may follow a closing quote.
+                raise Error.new('22P02', 'malformed array literal') unless /\s/.match?(char)
+              elsif char == '\\'
+                escaped = had_escape = true
+              elsif char == '"'
+                # A quote opens only at the element's start.
+                raise Error.new('22P02', 'malformed array literal') if !quoted && (!value.empty? || had_escape)
+                closed = quoted
+                quoted = !quoted
+                was_quoted = true
+              else
+                value << char
+                kept = value.length if quoted || !/\s/.match?(char)
               end
             end
             raise Error.new('22P02', 'malformed array literal') if quoted || escaped
-            value = value.strip unless was_quoted
-            raise Error.new('22P02', 'malformed array literal') if value.empty? && !was_quoted
-            values << (!was_quoted && value.upcase == 'NULL' ? nil : block_given? ? yield(value) : cast(value, element_type))
+            # Unescaped trailing whitespace is dropped; an escaped one is kept.
+            value = value[0, kept] unless was_quoted
+            raise Error.new('22P02', 'malformed array literal') if value.empty? && !was_quoted && !had_escape
+            null = !was_quoted && !had_escape && value.upcase == 'NULL'
+            values << (null ? nil : block_given? ? yield(value) : cast(value, element_type))
           end
           count += 1
           index += 1 while index < text.length && /\s/.match?(text[index])

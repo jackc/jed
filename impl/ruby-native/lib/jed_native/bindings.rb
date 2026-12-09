@@ -21,6 +21,35 @@ module JedNative
       @type_revision = 0
       @expression_types = {}.compare_by_identity
       @external_columns = []
+      # Resolution order (functions.md §9.1 "A parameter an earlier occurrence
+      # typed"): each parameter occurrence has a position, and a function
+      # argument sees only a type fixed at an earlier position.
+      @node_positions = {}.compare_by_identity
+      @first_typed = {}
+      @position_path = []
+      @clause_rank = 0
+      @position_seq = 0
+    end
+
+    def occurrence_position(node)
+      @node_positions[node] ||= @position_path + [@clause_rank, @position_seq += 1]
+    end
+
+    def in_clause(rank)
+      previous = @clause_rank
+      @clause_rank = rank
+      yield
+    ensure
+      @clause_rank = previous
+    end
+
+    # True when a parameter argument's known type was fixed only by an
+    # occurrence after this one.
+    def typed_later?(node)
+      return false unless node[:kind] == :param
+      first = @first_typed[node[:index] - 1]
+      position = @node_positions[node]
+      first && position && (first <=> position) == 1
     end
 
     def highest_parameter(node)
@@ -186,6 +215,8 @@ module JedNative
       end
       @type_revision += 1 if old != type
       @types[index] = type
+      position = occurrence_position(node)
+      @first_typed[index] = position if @first_typed[index].nil? || (position <=> @first_typed[index]) == -1
       (@modifiers[index] ||= []) << modifier if modifier && !(@modifiers[index] || []).include?(modifier)
       @not_null[index] = true if not_null
     end
@@ -202,6 +233,9 @@ module JedNative
       @metadata_depth = stack_depth + 1
       previous_depth = @scope_depth
       @scope_depth += 1
+      previous_position = [@position_path, @clause_rank, @position_seq]
+      @position_path = @position_path + [@clause_rank, @position_seq += 1]
+      @clause_rank, @position_seq = 0, 0
       previous_ctes = @ctes.dup
       (node[:with] || []).each do |cte|
         additions = []
@@ -219,7 +253,8 @@ module JedNative
       when :select
         scope = input_columns(node, outer)
         scope = scope.map { |column| column.merge(binding_scope: @scope_depth) } + outer
-        expression(node[:where], scope, 'boolean') if node[:where]
+        in_clause(4) { expression(node[:where], scope, 'boolean') } if node[:where]
+        @clause_rank = 2
         output = (node[:columns] || []).each_with_index.flat_map do |projection, output_index|
           expr = projection[:expr]
           assignment(expr, targets&.[](output_index), scope) if targets
@@ -234,8 +269,9 @@ module JedNative
         end
         group_output = output.map { |column| column.merge(binding_scope: @scope_depth - 0.5) }
         order_output = output.map { |column| column.merge(binding_scope: @scope_depth + 0.5) }
-        (node[:group_by] || []).each { |expr| expression(expr, scope + group_output) }
-        expression(node[:having], scope + group_output, 'boolean') if node[:having]
+        in_clause(1) { (node[:group_by] || []).each { |expr| expression(expr, scope + group_output) } }
+        in_clause(3) { expression(node[:having], scope + group_output, 'boolean') } if node[:having]
+        @clause_rank = 5
         (node[:order_by] || []).each { |order| expression(order[:expr], order_output + scope) }
         expression(node[:limit], scope, 'i64') if node[:limit].is_a?(Hash)
         expression(node[:offset], scope, 'i64') if node[:offset].is_a?(Hash)
@@ -252,7 +288,7 @@ module JedNative
         expression(node[:limit], outer, 'i64') if node[:limit].is_a?(Hash)
         expression(node[:offset], outer, 'i64') if node[:offset].is_a?(Hash)
         left, right = statement(node[:left], outer, targets), statement(node[:right], outer, targets)
-        left.each_with_index.map { |column, i| column.merge(type: common(column[:type], right[i]&.dig(:type)), record_fields: common_record_fields([column[:record_fields], right[i]&.dig(:record_fields)])) }
+        left.each_with_index.map { |column, i| column.merge(type: (right[i] && @engine.set_literal_column(node[:left], node[:right], i, column[:type], right[i][:type])&.first) || common(column[:type], right[i]&.dig(:type)), record_fields: common_record_fields([column[:record_fields], right[i]&.dig(:record_fields)])) }
       when :insert, :update, :delete
         view = @engine.send(:plain_view, node[:table])
         table = view ? { name: node[:table], columns: @engine.send(:view_schema, view) } : @engine.table(node[:table])
@@ -296,6 +332,7 @@ module JedNative
     ensure
       @ctes = previous_ctes if previous_ctes
       @scope_depth = previous_depth if previous_depth
+      @position_path, @clause_rank, @position_seq = previous_position if previous_position
       @metadata_depth = stack_depth
     end
 
@@ -392,6 +429,7 @@ module JedNative
       return UNKNOWN unless node.is_a?(Hash)
       case node[:kind]
       when :param
+        occurrence_position(node)
         constrain(node, wanted)
         # Bind once at the widest inferred integer width, while each use keeps
         # its own context (for example i16 arithmetic beside an i64 cast).
@@ -555,11 +593,12 @@ module JedNative
       # constructors, so reuse its type for the same scope/hint/binding revision.
       @expression_types ||= {}.compare_by_identity if @count.positive?
       types = nodes.map { |node| expression(node, scope) }
-      container = types.find { |t| t.end_with?('[]') || Types::RANGES.key?(t) }
-      if container
-        nodes.each_with_index do |node, i|
-          types[i] = container if node[:kind] == :literal && node[:untyped] && node[:value].is_a?(String)
-        end
+      # A bare string literal takes the type the other inputs choose when that
+      # type reads it (types.md §5 "At a common-type site").
+      bare = nodes.each_index.select { |i| nodes[i][:kind] == :literal && nodes[i][:untyped] && nodes[i][:value].is_a?(String) }
+      unless bare.empty? || bare.length == nodes.length
+        chosen = types.each_index.reject { |i| bare.include?(i) }.map { |i| types[i] }.reduce(UNKNOWN) { |a, b| common(a, b) }
+        bare.each { |i| types[i] = chosen } if known?(chosen) && @engine.site_literal_target?(chosen)
       end
       type = types.reduce(wanted || UNKNOWN) { |a, b| common(a, b) }
       nodes.each { |node| expression(node, scope, type) } if @count.positive? && known?(type)
@@ -589,6 +628,13 @@ module JedNative
         return unify(args, scope, wanted)
       end
       types = args.map { |arg| expression(arg, scope) }
+      args.each_with_index { |arg, index| types[index] = UNKNOWN if typed_later?(arg) }
+      if (dedicated = DEDICATED_ARGUMENTS[name])
+        args.each_with_index do |arg, index|
+          slot = dedicated[[index, dedicated.length - 1].min]
+          types[index] = expression(arg, scope, slot) if arg[:kind] == :param && !known?(types[index])
+        end
+      end
       # These JSON image functions contextually type an untyped pretty flag.
       # Keep the actual cast in compile so invalid text retains its 22P02 error.
       if %w[array_to_json row_to_json].include?(name) && args.length == 2 &&
@@ -611,6 +657,9 @@ module JedNative
               family_match?(family, types[index], signature[2], types)
             end
           end
+          # A parameter an earlier occurrence typed selects overloads as a typed
+          # argument does; only a parameter-only conflict is 42804.
+          conflict &&= args.none? { |arg| arg[:kind] == :param && @first_typed[arg[:index] - 1] && @node_positions[arg] && (@first_typed[arg[:index] - 1] <=> @node_positions[arg]) == -1 }
           raise Error.new(conflict ? '42804' : '42883', "function #{name} has no matching overload")
         end
         args.each_with_index do |arg, index|
@@ -629,11 +678,53 @@ module JedNative
           target = { 'integer' => 'i64', 'float' => 'f64' }.fetch(family, family)
           types[index] = expression(arg, scope, target)
         end
+        polymorphic_parameters(name, args, types, candidates.first, scope) if candidates.length == 1
       end
       expression(node[:filter], scope, 'boolean') if node[:filter]
       window_expressions(node[:over], scope) if node[:over].is_a?(Hash)
       (node[:order_by] || []).each { |order| expression(order[:expr], scope) }
       Functions.return_type(name, types)
+    end
+
+    # Dedicated resolvers' concrete slots (functions.md §9.1).
+    DEDICATED_ARGUMENTS = {
+      'jsonb_set' => %w[jsonb text[] jsonb boolean],
+      'jsonb_insert' => %w[jsonb text[] jsonb boolean],
+      'jsonb_set_lax' => %w[jsonb text[] jsonb boolean text],
+      'json_object' => %w[text[] text[]]
+    }.freeze
+
+    # A polymorphic slot takes the type the other arguments fix; with nothing
+    # to fix it an anycompatible family is text and a strict one 42804.
+    def polymorphic_parameters(name, args, types, signature, scope)
+      families = signature[0]
+      slot = ->(index) { families[[index, families.length - 1].min] }
+      element = range = nil
+      types.each_with_index do |type, index|
+        next unless known?(type)
+        case slot.call(index)
+        when 'anyarray', 'anycompatiblearray' then element ||= type.delete_suffix('[]') if type.end_with?('[]')
+        when 'anyelement', 'anycompatible' then element ||= type
+        when 'anyrange' then range ||= type
+        end
+      end
+      compatible = families.any? { |family| family.start_with?('anycompatible') }
+      element ||= 'text' if compatible
+      args.each_with_index do |arg, index|
+        next unless arg[:kind] == :param && !known?(types[index])
+        family = slot.call(index)
+        target = case family
+                 when 'anyarray', 'anycompatiblearray' then element && element + '[]'
+                 when 'anyelement', 'anycompatible' then element
+                 when 'anyrange' then range
+                 else next
+                 end
+        if target
+          types[index] = expression(arg, scope, target)
+        elsif @final
+          raise Error.new('42804', "could not determine polymorphic type for #{name}")
+        end
+      end
     end
 
     def family_match?(family, type, promote, types)

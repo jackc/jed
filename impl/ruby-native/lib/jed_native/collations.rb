@@ -143,6 +143,9 @@ module JedNative
       elsif expression.kind == :outer
         column = @outer[-1 - expression.value[0]][0][expression.value[1]]
         label = column[:collation_label] || (collation_label(column[:collation]) if column[:collation])
+      elsif expression.kind == :initplan && collatable_type?(expression.type) && @environment && !@environment.collations.empty?
+        # An initplan's value carries its subquery column's collation.
+        label = view_query_columns(expression.value, nil, []).first&.dig(:collation_label)
       else
         children = if expression.kind == :case
           expression.args[1].map(&:last) + [expression.args[2]]

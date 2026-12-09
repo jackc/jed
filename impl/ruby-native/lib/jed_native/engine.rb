@@ -1436,6 +1436,74 @@ module JedNative
       desc ? -n : n
     end
 
+    # At a common-type site (CASE, COALESCE, GREATEST/LEAST, ARRAY[...]) a bare
+    # string literal takes no part in choosing the type; when the other inputs
+    # choose a string-native type, an array or a range, it is read as that type
+    # (types.md §5). Otherwise the site unifies every input as before.
+    SITE_LITERAL_SCALARS = %w[bytea uuid date timestamp timestamptz interval json jsonb jsonpath].freeze
+
+    def site_common_type(expressions)
+      adapt_site_literals(expressions)
+      expressions.map(&:type).reduce('unknown') { |a, b| common_type(a, b) }
+    end
+
+    def adapt_site_literals(expressions)
+      bare = expressions.select { |e| site_bare_literal?(e) }
+      return if bare.empty? || bare.length == expressions.length
+      chosen = expressions.reject { |e| bare.include?(e) }.map(&:type).reduce('unknown') { |a, b| common_type(a, b) }
+      bare.each { |literal| adapt_site_literal(literal, chosen) } if site_literal_target?(chosen)
+    end
+
+    # A set-operation column whose arm is a bare string literal takes the other
+    # arm's type when that type reads it (types.md §5). Answers the column type
+    # and which side (:left, :right) converts, or nil to unify as before.
+    def set_literal_column(left_stmt, right_stmt, index, left_type, right_type)
+      left_bare, right_bare = set_arm_bare_literal?(left_stmt, index), set_arm_bare_literal?(right_stmt, index)
+      return nil if left_bare == right_bare
+      other = Types.normalize(left_bare ? right_type : left_type)
+      return nil unless site_literal_target?(other)
+      # The literal is read when the statement is resolved, even over no rows.
+      text = (left_bare ? left_stmt : right_stmt)[:columns][index][:expr][:value]
+      unless other == 'date' && respond_to?(:date_clock_offset) && date_clock_offset(text) || SITE_CLOCK_WORDS.include?(text.strip.downcase)
+        cast_value(text, other)
+      end
+      [other, left_bare ? :left : :right]
+    end
+    SITE_CLOCK_WORDS = %w[now today tomorrow yesterday].freeze
+
+    # A recursive term unifies with the anchor as a UNION of the two does.
+    def recursive_column_type(left_stmt, right_stmt, index, anchor_type, recursive_type)
+      set_literal_column(left_stmt, right_stmt, index, anchor_type, recursive_type)&.first || common_type(anchor_type, recursive_type)
+    end
+
+    def set_arm_bare_literal?(stmt, index)
+      return false unless stmt.is_a?(Hash) && stmt[:kind] == :select && !stmt[:group_by]&.any? && !stmt[:distinct]
+      item = stmt[:columns]&.[](index)
+      expr = item && item[:expr]
+      expr.is_a?(Hash) && expr[:kind] == :literal && expr[:untyped] && expr[:value].is_a?(String) &&
+        stmt[:columns].none? { |column| column[:expr].is_a?(Hash) && column[:expr][:kind] == :star }
+    end
+
+    def site_bare_literal?(expression)
+      expression.kind == :literal && expression.extra&.dig(:untyped) && expression.value.is_a?(String) &&
+        %w[text unknown].include?(Types.normalize(expression.type))
+    end
+
+    def site_literal_target?(type)
+      type = Types.normalize(type)
+      SITE_LITERAL_SCALARS.include?(type) || Types::RANGES.key?(type) || type.end_with?('[]') && !type.start_with?('record')
+    end
+
+    def adapt_site_literal(literal, type)
+      type = Types.normalize(type)
+      if type == 'date' && respond_to?(:date_clock_offset) && (offset = date_clock_offset(literal.value))
+        literal.kind, literal.type, literal.value = :date_clock, 'date', offset
+      else
+        literal.value = cast_value(literal.value, type)
+        literal.type = type
+      end
+    end
+
     def common_type(a, b)
       return b if a == 'unknown'
       return a if b == 'unknown' || a == b
@@ -1505,6 +1573,8 @@ module JedNative
         arg = compile(node[:expr] || node[:operand], columns)
         op = node[:op].to_s.downcase
         type = op.start_with?('is ') || op == 'not' ? 'boolean' : arg.type
+        # A bare string never becomes boolean (types.md §5).
+        raise Error.new('42804', 'argument of NOT must be type boolean') if op == 'not' && !%w[boolean unknown null].include?(Types.normalize(arg.type))
         Expression.new(kind: kind, type: type, value: op, args: [arg])
       when :binary
         left, right = compile(node[:left], columns), compile(node[:right], columns)
@@ -1525,7 +1595,14 @@ module JedNative
         when 'avg' then %w[f32 f64].include?(args[0]&.type) ? 'f64' : 'decimal'
         when 'min', 'max' then args[0]&.type
         when 'nextval', 'currval', 'setval', 'lastval' then 'i64'
-        when 'coalesce', 'greatest', 'least', 'nullif' then args.map(&:type).reduce('unknown') { |a, b| common_type(a, b) }
+        when 'coalesce', 'greatest', 'least', 'nullif'
+          # Categories are checked before any conversion: an array beside a
+          # non-array is 42804 even when two arrays could not convert.
+          known = args.reject { |a| a.kind == :literal && a.extra&.dig(:untyped) }.map(&:type).reject { |t| %w[unknown null].include?(t) }
+          if known.any? { |t| t.end_with?('[]') } && (other = known.find { |t| !t.end_with?('[]') })
+            raise Error.new('42804', "types #{known.find { |t| t.end_with?('[]') }} and #{other} cannot be matched")
+          end
+          site_common_type(args)
         else Functions.return_type(name, args.map(&:type))
         end
         extra = node.merge(filter_expr: compile_boolean_value(node[:filter], columns))
@@ -1537,7 +1614,7 @@ module JedNative
           [compile(condition, columns), compile(value, columns)]
         end
         fallback = node[:else] ? compile(node[:else], columns) : Expression.new(kind: :literal, type: 'unknown', value: nil)
-        type = (branches.map { |_, e| e.type } + [fallback.type]).reduce('unknown') { |a, b| common_type(a, b) }
+        type = site_common_type(branches.map { |_, e| e } + [fallback])
         Expression.new(kind: kind, type: type, args: [operand, branches, fallback])
       when :in
         args = [compile(node[:expr] || node[:left], columns)]
@@ -1547,7 +1624,7 @@ module JedNative
         Expression.new(kind: kind, type: 'boolean', args: [compile(node[:expr], columns), compile(node[:low] || node[:lower], columns), compile(node[:high] || node[:upper], columns)], extra: node)
       when :array, :row
         args = (node[:elements] || node[:args] || node[:values]).map { |e| compile(e, columns) }
-        type = kind == :row ? 'record' : "#{args.map(&:type).reduce('unknown') { |a, b| common_type(a, b) }}[]"
+        type = kind == :row ? 'record' : "#{site_common_type(args)}[]"
         Expression.new(kind: kind, type: type, args: args)
       when :subquery, :exists
         Expression.new(kind: kind, type: kind == :exists ? 'boolean' : 'unknown', value: node[:query], extra: { scope: columns, negated: node[:negated] })

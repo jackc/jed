@@ -53,6 +53,15 @@ module JedNative
         list.each do |object|
           json_require_container(object, :object)
           data = object.decoded_value
+          unless object.binary
+            # A json document's members convert from their source text
+            # (json-table.md §2); the last duplicate key wins.
+            text = object.to_s
+            data = {}
+            object.tree[:children].each do |key, child, start, finish|
+              data[JsonParser.new(text[start...finish]).parse] = JsonSourceMember.new(text[child[:start]...child[:finish]])
+            end
+          end
           rows << columns.each_with_index.map do |column, index|
             key = source[:definitions]&.[](index)&.dig(:name) || column[:name]
             if !data.key?(key) && name.include?('_populate_') && values[0]
@@ -102,9 +111,29 @@ module JedNative
       raise Error.new('22023', "JSON function requires an #{kind}")
     end
 
+    JsonSourceMember = Struct.new(:source)
+
     def json_record_field(item, column)
       return nil if item.nil?
       type = column[:type]
+      if item.is_a?(JsonSourceMember)
+        source = item.source
+        parsed = JsonParser.new(source).parse
+        return nil if parsed.nil?
+        if type == 'json'
+          return parsed.is_a?(String) ? json_result_value(parsed, type) : JsonValue.new(parsed, binary: false, source: source)
+        end
+        return JsonValue.parse(source, binary: true) if type == 'jsonb'
+        if parsed.is_a?(String) || !(type.end_with?('[]') || @types.key?(type))
+          item = parsed.is_a?(String) ? parsed : JsonSourceMember.new(source)
+          value = item.is_a?(String) ? item : item.source
+          result = cast_value(value, type)
+          modifier = column[:type_mod]
+          result = Types.cast(result, "decimal(#{modifier[:precision]},#{modifier[:scale] || 0})") if modifier && type == 'decimal'
+          return result
+        end
+        item = parsed
+      end
       return json_result_value(item, type) if %w[json jsonb].include?(type)
       value = item.is_a?(String) ? item : JsonValue.render(item)
       result = cast_value(value, type)

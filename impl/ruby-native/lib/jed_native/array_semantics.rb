@@ -44,7 +44,34 @@ module JedNative
         name = left.type.end_with?('[]') ? (right.type.end_with?('[]') ? 'array_cat' : 'array_append') : 'array_prepend'
         expression.kind, expression.value, expression.extra = :call, name, {}
       end
+      unknown_polymorphic_arguments(expression) if expression.kind == :call && node[:kind] == :call
       expression
+    end
+
+    # functions.md §9.1 "Functions with their own resolvers": when every
+    # polymorphic argument is unknown, an anycompatible family is text and a
+    # strict anyarray/anyrange family is 42804; otherwise an unknown range
+    # slot takes the range another argument fixes.
+    POLY_COMPATIBLE_ARRAY = %w[array_append array_prepend array_cat array_remove].freeze
+    POLY_STRICT_ARRAY = %w[array_ndims array_length cardinality array_dims array_lower array_upper].freeze
+    POLY_STRICT_RANGE = %w[range_merge isempty lower_inc upper_inc lower_inf upper_inf].freeze
+
+    def unknown_polymorphic_arguments(expression)
+      name = expression.value
+      unknown = ->(arg) { arg.is_a?(Expression) && %w[null unknown].include?(arg.type) }
+      if POLY_COMPATIBLE_ARRAY.include?(name)
+        expression.type = 'text[]' if expression.type == 'unknown[]'
+      elsif POLY_STRICT_ARRAY.include?(name)
+        raise Error.new('42804', "could not determine polymorphic type for #{name}") if expression.args.first && unknown.call(expression.args.first)
+      elsif POLY_STRICT_RANGE.include?(name)
+        slots = name == 'range_merge' ? expression.args.first(2) : expression.args.first(1)
+        if slots.all?(&unknown)
+          raise Error.new('42804', "could not determine polymorphic type for #{name}")
+        end
+        if name == 'range_merge' && %w[null unknown].include?(expression.type)
+          expression.type = slots.find { |arg| !unknown.call(arg) }.type
+        end
+      end
     end
 
     def contextual_binary(operator, left, right)
@@ -63,6 +90,9 @@ module JedNative
             value.value, value.type = cast_value(value.value, target), target
           end
           next unless value.kind == :array
+          # For @> / <@ / && the element hint comes from the left operand
+          # (array-functions.md §10.2): only a right-hand ARRAY[...] adapts.
+          next if operator != '||' && value.equal?(left) && sibling.equal?(right)
           if value.args.all? { |child| child.kind == :literal && child.extra&.dig(:untyped) && literal_adapts?(child, target) }
             value.args.each { |child| child.value = cast_value(child.value, target); child.type = target }
             value.type = sibling.type
