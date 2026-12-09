@@ -291,6 +291,9 @@ internal sealed partial class Parser
             if (!quoted && name is "char" or "character" or "nchar" && (token.Kind == TokenKind.String || Is("(") && TypedLiteralModifierLength() > 0)) name = "bpchar";
             if (!quoted && name is "timestamp" or "time" && (Is("with") || Is("without")) && Peek().Text == "time") name = ZoneSuffix(name);
             if (!quoted && name == "timetz" && token.Kind == TokenKind.String) throw TimeZoneUnsupported();
+            // A reserved keyword (user, current_user, …) is no type name: its typed-literal form is a syntax error.
+            if (!quoted && token.Kind == TokenKind.String && name is "user" or "current_user" or "session_user" or "current_role" or "current_catalog" or "current_schema")
+                throw Errors.Syntax($"syntax error at or near '{token.Text}'");
             if (token.Kind == TokenKind.String)
             {
                 var literal = Node("text", Take().Text);

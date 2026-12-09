@@ -12,6 +12,9 @@ internal static class OpenValue
             catch (SqlException) { throw new SqlException(SqlStates.CannotCoerce, $"could not convert type {right.Name()} to {left.Name()}"); }
         }
         if (left.Kind == SqlKind.Array && right.Kind == SqlKind.Array && left.Element!.IsInteger() && right.Element!.IsInteger()) return SqlType.Array(Resolve.Common(left.Element!, right.Element!));
+        // grammar.md §25: arrays of anonymous records unify field-wise by the record rule.
+        if (left.Kind == SqlKind.Array && right.Kind == SqlKind.Array && left.Element!.Kind is SqlKind.Composite or SqlKind.Array && right.Element!.Kind == left.Element.Kind)
+            return SqlType.Array(Common(left.Element!, right.Element!));
         if (left.Kind == SqlKind.Composite && right.Kind == SqlKind.Composite && left.Identity == "record" && right.Identity == "record" && left.Fields.Count == right.Fields.Count)
             return SqlType.Record(left.Fields.Select((field, index) => new SqlField(field.Name, Resolve.Common(field.Type, right.Fields[index].Type))));
         throw Errors.Type("incompatible open value types");

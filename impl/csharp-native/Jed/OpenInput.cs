@@ -144,6 +144,7 @@ internal static class OpenInput
     {
         private int position;
         private readonly List<SqlValue> values = [];
+        private char Peek() { var at = position; while (at < text.Length && White(text[at])) at++; position = at; return at < text.Length ? text[at] : '\0'; }
         private void Space() { while (position < text.Length && White(text[position])) position++; }
         private void Expect(char c) { if (position == text.Length || text[position++] != c) throw Invalid(); }
         internal SqlArray Parse()
@@ -153,7 +154,10 @@ internal static class OpenInput
             while (position < text.Length && text[position] == '[')
             {
                 if (lengths.Count == 6) throw Invalid();
-                position++; Space(); var lower = Bound(); Space(); Expect(':'); Space(); var upper = Bound(); Space(); Expect(']'); Space();
+                // array.md §7 (PG 18 array_in): [u] means [1:u]; no whitespace inside the brackets.
+                position++; var lower = Bound(); var upper = lower;
+                if (position < text.Length && text[position] == ':') { position++; upper = Bound(); } else lower = 1;
+                Expect(']'); Space();
                 if (upper < lower) throw new SqlException(SqlStates.ArraySubscriptError, "array upper bound is smaller than lower bound");
                 if (upper == int.MaxValue || (long)upper - lower + 1 > int.MaxValue) throw new SqlException(SqlStates.ProgramLimitExceeded, "array bound is too large");
                 lengths.Add((int)((long)upper - lower + 1)); bounds.Add(lower);
@@ -189,6 +193,8 @@ internal static class OpenInput
                 if (nested)
                 {
                     var shape = Dimension(nesting + 1);
+                    // `{{}}` is the empty array, like `{}`.
+                    if (shape.Length == 0 && childShape is null && length == 0 && position < text.Length && Peek() == '}') { position++; return []; }
                     if (shape.Length == 0) throw Invalid();
                     if (childShape is null) childShape = shape;
                     else if (!childShape.SequenceEqual(shape)) throw Invalid();

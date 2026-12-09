@@ -47,6 +47,8 @@ internal static partial class Resolve
 {
     private static Resolved Constant(SqlValue value) => new("constant", value.Type, value, []);
     private static Resolved Node(string op, SqlType type, params Resolved[] args) => new(op, type, default, args);
+    private static bool BareLeaves(Expression expression) => expression.Op is not ("array" or "row") ||
+        expression.Args.All(arg => arg.Op is "integer" or "decimal" or "text" or "null" or "parameter" || arg.Op is "array" or "row" && BareLeaves(arg));
     private static bool Adaptable(Expression expression) => expression.Op is "integer" or "decimal" or "text" or "null" or "array" or "row" or "parameter";
 
     internal static SelectPlan Select(SelectSyntax syntax, BoundColumn[]? columns = null)
@@ -487,6 +489,9 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
             return (Row(pairs.Select(pair => pair.Item1)), Row(pairs.Select(pair => pair.Item2)));
         }
         if (operation is "@>" or "<@" or "&&" && left.Op == "array" && right.Op == "array") return (Expr(left), Expr(right));
+        // array-functions.md §10.2 (pin): the element hint comes from the left operand whenever it is an array.
+        if (operation is "@>" or "<@" or "&&" && left.Op == "array" && Expr(left) is { Type.Kind: SqlKind.Array } leftArray)
+            return (leftArray, right.Op == "null" ? Expr(right) : Expr(right, leftArray.Type));
         if (operation is "like" or "ilike" or "~" or "~*" or "!~" or "!~*") return (Expr(left, SqlType.Text), Expr(right, SqlType.Text));
         if (operation == "||" && left.Op == "parameter" && right.Op == "parameter") return (Expr(left, SqlType.Text), Expr(right, SqlType.Text));
         if (left.Op == "parameter" && Adaptable(right))
@@ -529,6 +534,14 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
     // with no implicit cast either way cannot be converted (42846); other mismatches stay 42804.
     internal static SqlType UnifyCommon(SqlType left, SqlType right)
     {
+        // types.md §4: two array types unify by their element types, each input converted element-wise;
+        // elements that do not unify are 42846. An array of anonymous records keeps the record rule.
+        if (left.Kind == SqlKind.Array && right.Kind == SqlKind.Array && left != right && !AnonymousRecords(left) && !AnonymousRecords(right))
+        {
+            try { return SqlType.Array(UnifyCommon(left.Element!, right.Element!)); }
+            catch (SqlException error) when (error.SqlState is SqlStates.DatatypeMismatch or SqlStates.CannotCoerce)
+            { throw new SqlException(SqlStates.CannotCoerce, $"could not convert type {right.Name()} to {left.Name()}"); }
+        }
         try { return Common(left, right); }
         catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch && (left.IsHost || right.IsHost) &&
             left.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Unknown) && right.Kind is not (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Unknown) &&
@@ -541,23 +554,52 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         var common = SqlType.Unknown;
         for (var i = 0; i < expressions.Length; i++)
         {
-            // types.md §5: a bare string literal takes no part in choosing the common type.
-            if (Adaptable(expressions[i])) continue;
-            cache[i] = Expr(expressions[i]); common = UnifyCommon(common, cache[i]!.Type);
+            // types.md §5: a bare string literal takes no part in choosing the common type; nor does a
+            // constructor of bare literals. One holding a typed element does (types.md §4).
+            if (Adaptable(expressions[i]) && BareLeaves(expressions[i])) continue;
+            cache[i] = Expr(expressions[i]);
         }
+        // types.md §4: an array beside a non-array is a category mismatch (42804) before any
+        // element conversion is tried.
+        if (cache.Any(value => value?.Type.Kind == SqlKind.Array) &&
+            (cache.Any(value => value is not null && value.Type != SqlType.Unknown && value.Type.Kind != SqlKind.Array) || commonSite && expressions.Any(expression => expression.Op is "integer" or "decimal")))
+            throw Errors.Type("array beside a non-array at a common-type site");
+        foreach (var value in cache) if (value is not null) common = UnifyCommon(common, value.Type);
         // grammar.md §23/§25: at a common-type site a bare integer literal keeps its natural width
         // (i64) and a decimal literal is decimal; beside a float they adapt.
         if (commonSite && (common == SqlType.Unknown || common.IsInteger() || common == SqlType.Decimal))
             foreach (var expression in expressions)
                 if (NumericLiteral(expression) is { } natural) common = UnifyCommon(common, natural);
+        // types.md §4: likewise a constructor of bare literals holding a decimal literal beside an
+        // integer or decimal array is a decimal array (VALUES (ARRAY[1::i32]), (ARRAY[1.5])).
+        static bool DecimalLeaf(Expression expression) => expression.Op == "decimal" || expression.Op == "array" && expression.Args.Any(DecimalLeaf);
+        if (commonSite && common.Kind == SqlKind.Array && common.Element is { } leaf && (leaf.IsInteger() || leaf == SqlType.Decimal) &&
+            expressions.Any(expression => expression.Op == "array" && BareLeaves(expression) && DecimalLeaf(expression)))
+            common = UnifyCommon(common, SqlType.Array(SqlType.Decimal));
+        // With no typed input, a bare constructor fixes the type a string literal beside it is read as.
+        if (common == SqlType.Unknown && expressions.Any(expression => expression.Op == "text"))
+            foreach (var expression in expressions)
+                if (expression.Op is "array" or "row" && Expr(expression) is { Type: var natural } && natural != SqlType.Unknown) { common = UnifyCommon(common, natural); }
         if (common == SqlType.Unknown && expressions.Any(expression => expression.Op == "text")) common = SqlType.Text;
         var values = expressions.Select((expression, index) => cache[index] ?? Expr(expression, !adaptFloatLiterals && common.IsFloat() && expression.Op is "integer" or "decimal" ? SqlType.Unknown : common)).ToArray();
         common = values.Aggregate(common, (type, value) => UnifyCommon(type, value.Type));
         if (common == SqlType.Unknown) common = SqlType.Text;
         for (var i = 0; i < values.Length; i++) if (expressions[i].Op == "parameter" && common != SqlType.Unknown) values[i] = Expr(expressions[i], common);
-        return values.Select(v => v.Type == common ? v : (HostCasts.Hosted(v.Type) || HostCasts.Hosted(common)) && v.Type != SqlType.Unknown ? HostCasts.Reconcile(v, common) : v.Type.Kind is SqlKind.Text or SqlKind.Bpchar && common.Kind is SqlKind.Text or SqlKind.Bpchar
+        return values.Select(v => v.Type == common ? v : (HostCasts.Hosted(v.Type) || HostCasts.Hosted(common)) && v.Type != SqlType.Unknown ? HostCasts.Reconcile(v, common) :
+            v.Type.Kind == SqlKind.Array && common.Kind == SqlKind.Array && !AnonymousRecords(common) ? ConvertArray(v, common) : v.Type.Kind is SqlKind.Text or SqlKind.Bpchar && common.Kind is SqlKind.Text or SqlKind.Bpchar
             ? CollationRules.Derive(new Resolved("cast", common, default, [v], Target: new(common)))
             : Node(v.Type == SqlType.F32 && common == SqlType.F64 ? "float_widen" : "promote", common, v)).ToArray();
+    }
+    private static bool AnonymousRecords(SqlType array) => array.Element is { } element && (element.Kind == SqlKind.Composite && element.Identity == "record" || element.Kind == SqlKind.Array && AnonymousRecords(element));
+    // types.md §4: an array converts to the common array type element-wise when its values change
+    // (integer to decimal, f32 to f64, bpchar and text); an integer-width difference changes none.
+    internal static Resolved ConvertArray(Resolved value, SqlType common)
+    {
+        static SqlType Leaf(SqlType type) => type.Kind == SqlKind.Array ? Leaf(type.Element!) : type;
+        var from = Leaf(value.Type); var to = Leaf(common);
+        var changes = from.IsInteger() && to == SqlType.Decimal || from == SqlType.F32 && to == SqlType.F64 ||
+            from.Kind is SqlKind.Text or SqlKind.Bpchar && to.Kind is SqlKind.Text or SqlKind.Bpchar && from.Kind != to.Kind;
+        return changes ? new Resolved("host_array_cast", common, default, [value]) : Node("promote", common, value);
     }
     private static SqlType? NumericLiteral(Expression expression) => expression.Op switch
     {

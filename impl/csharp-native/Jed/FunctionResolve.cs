@@ -105,7 +105,7 @@ internal static class FunctionResolve
                 for (var i = 0; i < args.Length; i++)
                 {
                     var family = fact.Families[Math.Min(i, fact.Families.Length - 1)];
-                    if (args[i].Op is "null" or "parameter" || family == "any") continue;
+                    if (args[i].Op == "null" || UnknownParameter(args[i]) || family == "any") continue;
                     if (args[i].Op == "text" && stringFallback)
                     {
                         if (family is "text" or "bytea" or "uuid" or "date" or "timestamp" or "timestamptz" or "interval" or "json" or "jsonb" or "jsonpath") continue;
@@ -129,7 +129,7 @@ internal static class FunctionResolve
         // surviving signature must determine one family, without a host default.
         for (var i = 0; i < expression.Args.Length && candidates.Count > 1; i++)
         {
-            if (expression.Args[i].Op is not ("null" or "parameter") && !(stringFallback && expression.Args[i].Op == "text")) continue;
+            if (expression.Args[i].Op != "null" && !UnknownParameter(expression.Args[i]) && !(stringFallback && expression.Args[i].Op == "text")) continue;
             var position = i;
             if (candidates.Any(c => c.Fact.Families[Math.Min(position, c.Fact.Families.Length - 1)] == "text"))
                 candidates.RemoveAll(c => c.Fact.Families[Math.Min(position, c.Fact.Families.Length - 1)] != "text");
@@ -310,4 +310,6 @@ internal static class FunctionResolve
         if (ScalarCatalog.KnownNames.Contains(result, StringComparer.Ordinal)) return SqlTypes.Parse(result);
         throw Errors.Unsupported($"function result {result}");
     }
+    // functions.md §9.1: a bind parameter an earlier occurrence typed is typed here.
+    private static bool UnknownParameter(Expression argument) => argument.Op == "parameter" && (argument.Parameter?.Type ?? SqlType.Unknown) == SqlType.Unknown;
 }

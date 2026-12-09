@@ -42,8 +42,12 @@ internal static class RecursiveExecution
         for (var i = 0; i < columns.Length; i++)
         {
             // recursive-cte.md §2: a bare string literal adapts to the anchor type, read once now.
+            // recursive-cte.md §2: a bare anchor literal is read as the UNION's common type first, so a
+            // malformed one is that type's input error; a well-formed one still changes the column (42804).
+            if (columns[i].Literal is { } anchorLiteral && step.Columns[i].Literal is null && Resolve.AdaptsBareLiteral(step.Columns[i].Type) && step.Columns[i].Type != columns[i].Type)
+                _ = Resolve.Cast(anchorLiteral.Constant, step.Columns[i].Type);
             if (step.Columns[i].Literal is { } literal && Resolve.AdaptsBareLiteral(columns[i].Type)) _ = Resolve.Cast(literal.Constant, columns[i].Type);
-            else if (Resolve.Common(columns[i].Type, step.Columns[i].Type) != columns[i].Type)
+            else if (Resolve.UnifyCommon(columns[i].Type, step.Columns[i].Type) != columns[i].Type)
                 throw Errors.Type("recursive term widens its anchor column type");
             if (!set.All) Resolve.RequireOrderable(columns[i].Type);
             var common = CollationRules.Merge(new[] { columns[i].Collation, step.Columns[i].Collation })?.Implicit();

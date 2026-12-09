@@ -45,6 +45,8 @@ internal sealed class ParameterSlot(int index)
             return SqlValue.Array(new(target.Element!, []));
         if (value.Type == SqlType.Text && target == SqlType.Bpchar) return SqlValue.Bpchar(value.AsText());
         if (value.Type == SqlType.Text && target.Kind is SqlKind.Text or SqlKind.Bytea or SqlKind.Uuid or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Interval or SqlKind.Array or SqlKind.Range or SqlKind.Composite or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath) return TemporalText.Parse(value.AsText(), target, temporal);
+        // enum.md §2: a bound text value for an enum slot is read by enum_in (22P02 for a non-label).
+        if (value.Type == SqlType.Text && target.Kind == SqlKind.Enum) return Jed.Resolve.Cast(value, target);
         if (value.Type == target) return value;
         if (value.Type.IsInteger() && (target.IsInteger() || target == SqlType.Decimal) || value.Type == SqlType.F32 && target == SqlType.F64 || target.IsFloat() && (value.Type.IsInteger() || value.Type == SqlType.Decimal))
             return Jed.Resolve.Cast(value, target);

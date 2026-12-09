@@ -48,6 +48,10 @@ internal static class OpenResolve
         SqlType? hint = null;
         for (var i = 0; i < resolved.Length; i++)
             if (fact.Families[i] is "anyarray" or "anycompatiblearray" or "anyrange" && resolved[i].Type.Kind is SqlKind.Array or SqlKind.Range) { hint = resolved[i].Type.Element; break; }
+        // functions.md §9.1: else the element another argument fixes.
+        if (hint is null)
+            for (var i = 0; i < resolved.Length; i++)
+                if (fact.Families[i] is "anyelement" or "anycompatible" && resolved[i].Type != SqlType.Unknown) { hint = resolved[i].Type; break; }
         if (hint is not null)
             for (var i = 0; i < resolved.Length; i++)
             {
@@ -61,6 +65,7 @@ internal static class OpenResolve
                     resolved[i] = Resolve.Adapt(expression.Args[i], resolved[i], SqlType.Array(hint));
                 }
                 else if (family is "anyelement" or "anycompatible") resolved[i] = Resolve.Adapt(expression.Args[i], resolved[i], hint);
+                else if (family == "anyrange" && resolved[i].Type == SqlType.Unknown) resolved[i] = Resolve.Adapt(expression.Args[i], resolved[i], SqlType.Range(hint));
             }
         var element = SqlType.Unknown;
         for (var i = 0; i < resolved.Length; i++)
@@ -74,7 +79,12 @@ internal static class OpenResolve
             }
             else if (family is not ("anyelement" or "anycompatible"))
             {
-                if (type == SqlType.Unknown && family == "text") { resolved[i] = Resolve.Adapt(expression.Args[i], resolved[i], SqlType.Text); continue; }
+                // functions.md §9.1: an unknown argument in a concrete slot takes its family.
+                if (type == SqlType.Unknown)
+                {
+                    var concrete = family switch { "integer" => SqlType.I64, "float" => SqlType.F64, _ => SqlTypes.Parse(family) };
+                    resolved[i] = Resolve.Adapt(expression.Args[i], resolved[i], concrete); continue;
+                }
                 if (family == "integer" ? !type.IsInteger() : type.Name() != family) throw Undefined();
                 continue;
             }
@@ -84,7 +94,17 @@ internal static class OpenResolve
             { try { element = Resolve.Common(element, type); } catch (SqlException) { throw Undefined(); } }
             else if (element != type) throw Undefined();
         }
-        if (element == SqlType.Unknown) throw new SqlException(expression.Text == "array_to_string" ? SqlStates.DatatypeMismatch : SqlStates.IndeterminateDatatype, "cannot determine polymorphic element type");
+        // functions.md §9.1: every polymorphic argument unknown — an anycompatible family resolves as
+        // text; a strict anyarray / anyrange family cannot determine its type (42804).
+        if (element == SqlType.Unknown)
+        {
+            if (fact.Families.Any(family => family is "anyarray" or "anyelement" or "anyrange") || !fact.Families.Any(family => family is "anycompatible" or "anycompatiblearray"))
+                throw new SqlException(SqlStates.DatatypeMismatch, "cannot determine polymorphic element type");
+            element = SqlType.Text;
+            for (var i = 0; i < resolved.Length; i++)
+                if (fact.Families[i] is "anycompatible" or "anycompatiblearray")
+                    resolved[i] = Resolve.Adapt(expression.Args[i], resolved[i], fact.Families[i] == "anycompatible" ? SqlType.Text : SqlType.Array(SqlType.Text));
+        }
         for (var i = 0; i < resolved.Length; i++)
         {
             var family = fact.Families[i];

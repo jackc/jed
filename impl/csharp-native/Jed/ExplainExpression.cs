@@ -67,7 +67,20 @@ internal static class ExplainExpression
             case "initplan": return Literal(expression.Subquery!.Value);
             case "json_sql": return Json(expression);
             case "is_json": return "(" + Arg(0) + (expression.Json!.Negated ? " is not json " : " is json ") + expression.Json.Kind + (expression.Json.Unique ? " with unique keys" : "") + ")";
-            case "json_binary": case "json_path_binary": case "open_predicate": case "range_set": return Binary(expression.Text);
+            case "open_predicate" when expression.Args[0].Type.Kind == SqlKind.Array && expression.Args[1].Type.Kind == SqlKind.Array:
+                return (expression.Text switch { "@>" => "contains", "<@" => "contained_by", _ => "overlaps" }) + "(" + Arg(0) + ", " + Arg(1) + ")";
+            case "open_predicate" when expression.Args[0].Type.Kind == SqlKind.Range || expression.Args[1].Type.Kind == SqlKind.Range:
+            {
+                var name = expression.Text switch
+                {
+                    "@>" => expression.Args[1].Type.Kind == SqlKind.Range ? "contains" : "contains_elem",
+                    "<@" => expression.Args[0].Type.Kind == SqlKind.Range ? "contained_by" : "elem_contained_by",
+                    "&&" => "overlaps", "<<" => "before", ">>" => "after", "&<" => "overleft", "&>" => "overright", _ => "adjacent",
+                };
+                return "range_" + name + "(" + Arg(0) + ", " + Arg(1) + ")";
+            }
+            case "range_set": return "range_" + (expression.Text switch { "+" => "union", "*" => "intersect", _ => "difference" }) + "(" + Arg(0) + ", " + Arg(1) + ")";
+            case "json_binary": case "json_path_binary": case "open_predicate": return Binary(expression.Text);
             case "similar": return Binary("similar to");
             case "regex": return Binary(expression.Text);
             case "+": case "-": case "*": case "/": case "%": case "^": case "||":
