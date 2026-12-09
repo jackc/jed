@@ -276,6 +276,9 @@ module JedNative
       registry = host_registry
       return super if registry.empty?
       case node[:kind]
+      when :quantified
+        rebuilt = host_quantified_conversion(node, columns)
+        return super(rebuilt, columns) if rebuilt
       when :cast
         resolved = compile_host_cast(node, columns)
         return resolved if resolved.is_a?(Expression)
@@ -285,6 +288,7 @@ module JedNative
           resolved = compile_host_function_call(node, columns)
           return resolved if resolved
         end
+        return host_builtin_slot_call(node, columns) { |call| super(call, columns) }
       when :binary
         op = node[:op].to_s.downcase
         return super unless HostTypeRegistration::OVERLOADABLE_OPERATORS.include?(op) || COMPARISON_OPERATORS.include?(op)
@@ -314,6 +318,43 @@ module JedNative
       array = base.end_with?('[]')
       base = base.sub(/(\[\])+\z/, '')
       [base.sub(/\(.*\)\z/, ''), array]
+    end
+
+    # A built-in function's slot takes a host argument through its implicit registered cast to a
+    # built-in type (host-types.md §5.2), tried after the call resolves no other way.
+    SLOT_KEPT_KINDS = %i[literal null param star named_arg resolved_expression].freeze
+
+    def host_builtin_slot_call(node, columns)
+      implicit = host_registry.casts.values.select { |cast| cast.context == :implicit && host_type?(cast.source) && !host_type?(cast.target) }
+      return yield(node) if implicit.empty? || !node[:args].is_a?(Array) || node[:star] || node[:over] ||
+                      Functions.aggregate?(node[:name].to_s.downcase)
+      # Each argument compiles once (nested calls stay linear); a host argument retries through its cast.
+      compiled = node[:args].map do |arg|
+        next nil unless arg.is_a?(Hash) && !SLOT_KEPT_KINDS.include?(arg[:kind]) && !host_subquery?(arg)
+        compile(arg, columns)
+      end
+      return yield(node) if compiled.none?
+      resolved = node[:args].each_with_index.map { |arg, i| compiled[i] ? { kind: :resolved_expression, expression: compiled[i] } : arg }
+      begin
+        yield(node.merge(args: resolved))
+      rescue Error => error
+        raise unless error.sqlstate == '42883'
+        converted = false
+        args = resolved.each_with_index.map do |arg, i|
+          cast = compiled[i] && implicit.find { |candidate| candidate.source == compiled[i].type }
+          next arg unless cast
+          converted = true
+          { kind: :resolved_expression, expression: host_unify_conversion(compiled[i], cast.target) }
+        end
+        raise unless converted
+        yield(node.merge(args: args))
+      end
+    end
+
+    def host_subquery?(node)
+      return false unless node.is_a?(Hash)
+      return true if %i[subquery exists].include?(node[:kind]) || node[:query]
+      node.each_value.any? { |value| value.is_a?(Hash) ? host_subquery?(value) : value.is_a?(Array) && value.any? { |v| host_subquery?(v) } }
     end
 
     def registered_cast(source, target)
@@ -665,9 +706,14 @@ module JedNative
     # compiled (compiling it again would run it twice); any other is recompiled from its node.
     def host_rebuilt_binary(node, left, right, converted)
       changes = {}
-      changes[:left] = { kind: :resolved_expression, expression: left } if converted || host_subquery_node?(node[:left])
-      changes[:right] = { kind: :resolved_expression, expression: right } if converted || host_subquery_node?(node[:right])
+      changes[:left] = { kind: :resolved_expression, expression: left } if converted || host_resolve_operand?(node[:left])
+      changes[:right] = { kind: :resolved_expression, expression: right } if converted || host_resolve_operand?(node[:right])
       changes.empty? ? node : node.merge(changes)
+    end
+
+    # An operand compiles once: anything but a leaf passes on resolved, so nesting stays linear.
+    def host_resolve_operand?(node)
+      node.is_a?(Hash) && !SLOT_KEPT_KINDS.include?(node[:kind]) && !%i[column outer].include?(node[:kind])
     end
 
     def host_subquery_node?(node)
@@ -809,7 +855,7 @@ module JedNative
                                            extra: { kind: :literal })
         end
       end
-      if host_involved?(target)
+      if host_involved?(target) || types.any? { |type| host_involved?(type) }
         typed.each do |index|
           expression = compiled[index]
           next if expression.type == target
@@ -878,7 +924,7 @@ module JedNative
 
     # An implicit conversion of a value to a host type (a set-operation column, a recursive term).
     def cast_value(value, type, source_type: nil)
-      if (value.is_a?(HostValue) || value.is_a?(ArrayValue)) && host_involved?(type.to_s)
+      if (value.is_a?(HostValue) || value.is_a?(ArrayValue)) && (host_involved?(type.to_s) || value.is_a?(HostValue) && registered_cast(value.type_name, type.to_s))
         converted = host_convert_value(value, type)
         return converted unless converted.equal?(NOT_CONVERTED)
       end
@@ -924,6 +970,25 @@ module JedNative
     end
 
     # `x op ANY (ARRAY['…', …])`: the constructor's bare literals take x's adopting type.
+    # x op ANY/ALL (array) of a host type and a built-in one: the implicit registered cast in one
+    # direction converts the scalar or the array (element-wise), as a comparison does (§5.2).
+    def host_quantified_conversion(node, columns)
+      return nil if host_registry.casts.empty? || !node[:right].is_a?(Hash) || node[:right][:query] || node[:right][:kind] == :subquery
+      return nil if host_subquery_node?(node[:left]) || host_subquery_node?(node[:right])
+      left, right = compile(node[:left], columns), compile(node[:right], columns)
+      return nil unless right.type.to_s.end_with?('[]')
+      element = right.type.to_s[0...-2]
+      return nil if element == left.type || !(host_involved?(element) || host_involved?(left.type))
+      if (cast = registered_cast(element, left.type)) && cast.context == :implicit
+        right = host_unify_conversion(right, "#{left.type}[]")
+      elsif (cast = registered_cast(left.type, element)) && cast.context == :implicit
+        left = host_unify_conversion(left, element)
+      else
+        return nil
+      end
+      node.merge(left: { kind: :resolved_expression, expression: left }, right: { kind: :resolved_expression, expression: right })
+    end
+
     def adopt_quantified_literals(node, columns)
       array = node[:right]
       return nil unless array.is_a?(Hash) && array[:kind] == :array && array[:args].is_a?(Array) && !array[:args].empty?
@@ -1122,6 +1187,30 @@ module JedNative
           column[:type] = HostTypmodName.new(column[:type], typmod)
         end
       end
+    end
+
+    # A host function call in a domain check or default is 0A000 (domain.md §1).
+    def validate_domain_check(domain, node)
+      super
+      host_refuse_domain_call(node, domain_value_scope(domain), 'check')
+    end
+
+    def validate_domain_default(domain, node)
+      super
+      host_refuse_domain_call(node, [], 'default')
+    end
+
+    def host_refuse_domain_call(node, scope, where)
+      return if host_registry.empty? && @environment&.functions.to_a.empty?
+      expression = without_outer_scope { compile(node, scope) }
+      found = false
+      walk = lambda do |e|
+        return unless e.is_a?(Expression)
+        found ||= %i[host_call host_cast].include?(e.kind) || (e.kind == :call && e.value.is_a?(HostFunction))
+        Array(e.args).each { |arg| walk.call(arg) }
+      end
+      walk.call(expression)
+      raise Error.new('0A000', "a host function in a domain #{where} is not supported") if found
     end
 
     # A host value in JSON is a string of its output (host-types.md §4).

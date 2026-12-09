@@ -495,7 +495,7 @@ module JedNative
         branches.each { |condition, value| text << " when #{plan_expression(condition)} then #{plan_expression(value)}" }
         text << " else #{plan_expression(fallback)} end)"
       when :quantified
-        "(#{plan_expression(args[0])} #{expression.extra[:op]} #{expression.extra[:quantifier]}(#{plan_expression(args[1])}))"
+        "#{plan_expression(args[0])} #{expression.extra[:op]} #{expression.extra[:quantifier]}(#{plan_expression(args[1])})"
       when :field then "(#{plan_expression(args[0])}).#{expression.value}"
       when :json_sql then plan_json_expression(expression)
       else raise Error.new('0A000', "resolved expression #{expression.kind} has no EXPLAIN renderer")
