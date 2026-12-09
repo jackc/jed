@@ -145,6 +145,29 @@ module JedNative
       end.join.b
     end
 
+    # cost.md §3 "index_fetch": a PK point descent — a read of one whole
+    # storage key — charges one index_fetch, unless the tree is one leaf.
+    def primary_point_fetch(table, lower = nil, upper = nil, point: nil)
+      metadata = table[:native_primary_metadata]
+      return 0 unless metadata && (metadata[:height] || 0) >= 2
+      point = lower && upper && upper == prefix_successor(lower) && primary_whole_key?(table, lower) if point.nil?
+      point ? CostSchedule::INDEX_FETCH : 0
+    end
+
+    def primary_whole_key?(table, key)
+      metadata = table[:native_primary_metadata]
+      codec = table[:native_primary_codec]
+      return false if metadata[:columns].empty? || !codec
+      offset = 0
+      metadata[:types].each_with_index do |type, index|
+        return false if offset >= key.bytesize
+        offset = codec.skip_key_body(type, key, offset, metadata[:collations]&.[](index))
+      end
+      offset == key.bytesize
+    rescue Error
+      false
+    end
+
     def primary_page_count(table, lower = nil, upper = nil)
       tree_page_count(table.fetch(:native_primary_metadata)[:tree], lower, upper)
     end

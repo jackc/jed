@@ -122,7 +122,7 @@ module JedNative
           bits = Types::INTEGER_BITS[key_type]
           key = nil if key && bits && !key.between?(-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
         end
-        charge(stored.dig(:native_primary_metadata, :height) || 1) unless key.nil? || stored[:rows].empty?
+        charge((stored.dig(:native_primary_metadata, :height) || 1) + primary_point_fetch(stored, point: true)) unless key.nil? || stored[:rows].empty?
         row = key.nil? ? nil : plan.index[key]
         if row.is_a?(PagedRow)
           charge_scan_payload(stored, [row])
@@ -336,7 +336,7 @@ module JedNative
       bits = Types::INTEGER_BITS.fetch(stored[:columns][stored[:native_primary_ordinal]][:type])
       PointRead.new(expression: right, index: stored[:native_primary_index],
         minimum: -(1 << (bits - 1)), maximum: (1 << (bits - 1)) - 1,
-        pages: stored[:rows].empty? ? 0 : stored.dig(:native_primary_metadata, :height) || 1)
+        pages: stored[:rows].empty? ? 0 : (stored.dig(:native_primary_metadata, :height) || 1) + primary_point_fetch(stored, point: true))
     end
 
     # A bare-column cursor retains the ordinary projection lane's gathered

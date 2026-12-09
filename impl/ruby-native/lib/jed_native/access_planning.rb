@@ -320,7 +320,7 @@ module JedNative
       offset = statement && statement[:offset] ? plan_constant(plan_compile(statement[:offset], [])) || 0 : 0
       if order != :blocking && limit.is_a?(Integer)
         target = [limit + offset, 0].max
-        cap = required_scan_input(predicate, target, rows)
+        cap = required_scan_input(predicate, target, rows, count)
         rows = [rows, cap].min
         if %i[full primary primary_interval].include?(access[:kind]) && rows < original_rows
           pages = rows.zero? ? 0 : [pages, [rows, structure[:height]].max].min
@@ -329,6 +329,11 @@ module JedNative
         end
       end
       fetches = %i[secondary secondary_interval gin gist].include?(access[:kind]) ? rows * (structure[:height] + CostSchedule::INDEX_FETCH) : 0
+      probes = pk_point_probes(stored, access, predicate)
+      # A streaming PK interval set starts only the intervals its prefix needs.
+      probes = [probes, rows].min if order != :blocking && limit.is_a?(Integer) && access[:kind] == :primary_interval
+      access[:point_probes] = probes
+      fetches += probes * CostSchedule::INDEX_FETCH
       access[:scan_rows] = rows
       access[:scan_cost] = [pages + fetches + rows + work, QueryPlans::MAX_ESTIMATE].min
       access[:output_rows] = [rows, estimate_predicate(count, predicate)].min
@@ -337,15 +342,77 @@ module JedNative
       access
     end
 
-    def required_scan_input(predicate, target, maximum)
-      return 0 if target.zero? || maximum.zero?
-      return maximum if estimate_predicate(maximum, predicate) < target
-      low, high = 0, maximum
-      while low < high
-        middle = low + (high - low) / 2
-        estimate_predicate(middle, predicate) >= target ? high = middle : low = middle + 1
+    # A PK candidate's point descents (estimator.md §8.1, cost.md §3
+    # "index_fetch"): none in a one-leaf tree; 1 for a possible whole-key
+    # equality; the exact whole-key point intervals of an interval set whose
+    # sources are readable at plan time; otherwise a structural count.
+    def pk_point_probes(stored, access, predicate)
+      return 0 unless %i[primary primary_interval].include?(access[:kind])
+      metadata = stored[:native_primary_metadata]
+      return 0 unless metadata && (metadata[:height] || 0) >= 2
+      if access[:kind] == :primary
+        parts = access[:parts]
+        return 0 unless parts.length == metadata[:columns].length && parts.all? { |part| part[:point] }
+        return parts.any? { |part| tuple_impossible_disjunct?(part[:terms], part[:key]) } ? 0 : 1
       end
-      low
+      if access[:terms].all? { |term| pk_plan_readable?(term) }
+        intervals = pk_plan_intervals(stored, predicate, access)
+        if intervals
+          return intervals.count { |lower, upper| lower && upper == prefix_successor(lower) && primary_whole_key?(stored, lower) }
+        end
+      end
+      if (members = access[:tuple_members])
+        product, consumed = 1, 0
+        members.each do |member|
+          quantity = tuple_disjunct_count(member[:source], member[:key])
+          return 0 if quantity.zero?
+          break if consumed.positive? && quantity > 1 && product * quantity > TupleIntervals::MAX_KEY_SET_PROBES
+          return 0 unless member[:point]
+          product *= quantity
+          consumed += 1
+        end
+        return consumed == metadata[:columns].length ? product : 0
+      end
+      return 0 unless metadata[:columns].length == 1
+      key = access[:key]
+      tuple_estimator_disjuncts(access[:source], key).count do |terms|
+        !terms.empty? && terms.all? { |term| term.kind == :binary && term.value == '=' } && !tuple_impossible_disjunct?(terms, key)
+      end
+    end
+
+    def pk_plan_readable?(expression)
+      case expression.kind
+      when :literal, :param, :column then true
+      when :query_membership
+        !!expression.extra&.dig(:rows) && !expression.extra[:native_unfolded] && pk_plan_readable?(expression.args[0])
+      when :binary, :unary, :quantified, :array, :cast then (expression.args || []).all? { |argument| pk_plan_readable?(argument) }
+      else false
+      end
+    end
+
+    def pk_plan_intervals(stored, predicate, access)
+      saved = [@cost, @lifetime_cost]
+      if access[:tuple_members]
+        tuple_scan_intervals(stored, access)
+      else
+        key = access[:key]
+        scan_intervals(predicate, key, ->(value) { primary_prefix_key(stored, [value]) })
+      end
+    rescue Error, StandardError
+      nil
+    ensure
+      @cost, @lifetime_cost = saved
+    end
+
+    # The expected position of the T-th of S survivors among N delivered
+    # rows, min(N, ceil(T(N+1)/(S+1))); S < T pulls all N (estimator.md §8.3).
+    # S applies the WHERE once to the logical population, capped by N.
+    def required_scan_input(predicate, target, maximum, logical = nil)
+      return 0 if target.zero? || maximum.zero?
+      return [target, maximum].min unless predicate
+      survivors = [estimate_predicate(logical || maximum, predicate), maximum].min
+      return maximum if survivors < target
+      [maximum, (target * (maximum + 1) + survivors) / (survivors + 1)].min
     end
 
     def candidate_selectivity(count, access, stored)
@@ -407,7 +474,7 @@ module JedNative
       intervals = intervals.reverse if @native_reverse_scan
       iterator = Enumerator.new do |output|
         intervals.each do |lower, upper|
-          charge(name ? secondary_page_count(stored, name, lower, upper) : primary_page_count(stored, lower, upper))
+          charge(name ? secondary_page_count(stored, name, lower, upper) : primary_page_count(stored, lower, upper) + primary_point_fetch(stored, lower, upper))
           if stored[:rows].is_a?(PagedRows)
             ordinals = paged_scan_ordinals(stored, name, lower: lower, upper: upper)
           else

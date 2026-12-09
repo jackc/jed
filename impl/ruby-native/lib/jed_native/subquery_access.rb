@@ -45,7 +45,16 @@ module JedNative
     end
 
     def estimate_predicate(rows, expression)
-      return (rows + 2) / 3 if @native_estimate_membership && expression&.kind == :query_membership
+      if expression&.kind == :query_membership && (@native_estimate_membership || !expression.extra[:rows] && !expression.extra[:correlated])
+        data = expression.extra
+        # Before it runs, an uncorrelated `x [NOT] IN (SELECT ...)` or `x = ANY
+        # (SELECT ...)` has default_array_elements unknown values (estimator.md §7).
+        if !data[:correlated] && !data[:row_value] && data[:op] == '=' && data[:quantifier] != 'all'
+          estimate = [rows, 10 * ((rows + 199) / 200)].min
+          return data[:negated] ? rows - estimate : estimate
+        end
+        return (rows + 2) / 3
+      end
       return super unless expression&.kind == :query_membership && !expression.extra[:correlated] && expression.extra[:rows]
       data = expression.extra
       values = data[:rows].map(&:first)

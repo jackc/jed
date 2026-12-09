@@ -30,7 +30,7 @@ module JedNative
       intervals = intervals.reverse if @native_reverse_scan
       iterator = Enumerator.new do |output|
         intervals.each do |lower, upper|
-          charge(name ? secondary_page_count(stored, name, lower, upper) : primary_page_count(stored, lower, upper))
+          charge(name ? secondary_page_count(stored, name, lower, upper) : primary_page_count(stored, lower, upper) + primary_point_fetch(stored, lower, upper))
           if stored[:rows].is_a?(PagedRows)
             found = paged_scan_ordinals(stored, name, lower: lower, upper: upper)
           else

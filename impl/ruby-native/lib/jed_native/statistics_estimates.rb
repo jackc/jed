@@ -355,7 +355,7 @@ module JedNative
       if access[:order] != :blocking && statement&.dig(:limit, :kind) == :literal
         limit = statement[:limit][:value]
         offset = statement[:offset]&.dig(:value) || 0
-        rows = [rows, required_scan_input(predicate, limit + offset, rows)].min if limit.is_a?(Integer)
+        rows = [rows, required_scan_input(predicate, limit + offset, rows, stored[:rows].length)].min if limit.is_a?(Integer)
       end
       access[:scan_rows] = rows
       access[:scan_cost] = [QueryPlans::MAX_ESTIMATE, pages + estimate[:entries] + rows * (stored[:native_primary_metadata][:height] + 1 + CostSchedule::INDEX_FETCH)].min

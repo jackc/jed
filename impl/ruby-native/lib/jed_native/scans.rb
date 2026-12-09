@@ -191,7 +191,7 @@ module JedNative
         last = upper ? entries.bsearch_index { |key, _| key >= upper } || entries.length : entries.length
         ordinals = entries[first...last].map(&:last)
       end
-      charge(primary_page_count(stored, lower, upper))
+      charge(primary_page_count(stored, lower, upper) + primary_point_fetch(stored, lower, upper))
       charge_scan_payload(stored, ordinals)
       scan_rows(stored, ordinals)
     end
