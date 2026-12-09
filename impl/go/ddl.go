@@ -2399,6 +2399,10 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 		return outcome{}, newError(FeatureNotSupported, "renaming table "+at.Name+" is not supported while function "+
 			db.readSnap().tableRowTypeFunctions(at.Name)[0].display()+" names its row type")
 	}
+	if set := db.readSnap().tableRowTypeDefinitions(at.Name); rowTyped && !set.empty() && at.RenameTable != "" {
+		return outcome{}, newError(FeatureNotSupported, "renaming table "+at.Name+" is not supported while "+
+			set.firstDesc()+" names its row type")
+	}
 	out, err := db.executeAlterTableBody(at)
 	if err != nil || !rowTyped {
 		return out, err

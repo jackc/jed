@@ -127,6 +127,30 @@ type hostAggEntry struct {
 	// def is the database's aggregate definition this entry binds (opdef.go), nil for a preloaded
 	// one: its step and final call the functions the definition names.
 	def *aggDef
+	// argRTs and resultRT are a database aggregate's argument and result types (a database type, an
+	// array or a range has no signature type: argTypes and result hold noSig there); nil otherwise.
+	argRTs   []resolvedType
+	resultRT *resolvedType
+}
+
+// resultType is the aggregate's result type.
+func (h *hostAggEntry) resultType() resolvedType {
+	if h.resultRT != nil {
+		return *h.resultRT
+	}
+	return h.result.resolved()
+}
+
+// argResolved is the aggregate's argument types.
+func (h *hostAggEntry) argResolved() []resolvedType {
+	if h.argRTs != nil {
+		return h.argRTs
+	}
+	out := make([]resolvedType, len(h.argTypes))
+	for i, t := range h.argTypes {
+		out[i] = t.resolved()
+	}
+	return out
 }
 
 // RegisterAggregate adds the host aggregate a, callable from SQL by its name wherever a built-in
@@ -398,11 +422,15 @@ func (h *hostAggEntry) fold(cur Value, started bool, v Value, m *costMeter, ctx 
 	if err := m.Poll(); err != nil {
 		return cur, started, err
 	}
-	next, err = checkSigValue(next, h.state, func() error {
-		return newError(DataException, "host aggregate "+h.name+" returned a state not of its declared state type "+h.state.CanonicalName())
-	})
-	if err != nil {
-		return cur, started, err
+	if h.def == nil {
+		// A database aggregate's step is its transition function's call, whose result is checked
+		// against the function's type, the state type.
+		next, err = checkSigValue(next, h.state, func() error {
+			return newError(DataException, "host aggregate "+h.name+" returned a state not of its declared state type "+h.state.CanonicalName())
+		})
+		if err != nil {
+			return cur, started, err
+		}
 	}
 	return next, true, nil
 }
@@ -446,6 +474,9 @@ func (h *hostAggEntry) finalize(state Value, m *costMeter, ctx *HostContext) (Va
 	}
 	if err != nil {
 		return Value{}, err
+	}
+	if h.def != nil {
+		return out, nil // checked by the final function's call
 	}
 	return checkSigValue(out, h.result, func() error {
 		return newError(DataException, "host aggregate "+h.name+" returned a value not matching its declared result type "+h.result.CanonicalName())

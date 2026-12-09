@@ -937,6 +937,8 @@ const KernelPrefix = ComponentID + "."
 //     describeType renders it, so one kernel serves every signature a definition gives it;
 //   - int_sum(family:integer, family:integer) → i64, immutable: the sum (22003 past i64);
 //   - label_of(enum ('sad', 'ok', 'happy')) → text, immutable, traps = false: "label:" and the label;
+//   - later(enum ('sad', 'ok', 'happy'), the same) → the same enum, immutable, traps = false: the
+//     later of its two labels, PostgreSQL's enum_larger;
 //   - pair_text(composite (x i32, y text)) → text, immutable, traps = false: the row's text;
 //   - twice(domain over i32) → i64, immutable, traps = false: twice the value;
 //   - echo(text) → text, stable, traps = false, cost 3: its argument;
@@ -962,6 +964,14 @@ func kernels() []*jed.Kernel {
 		jed.NewKernel(KernelPrefix+"label_of", []jed.KernelSlot{jed.KernelEnum("sad", "ok", "happy")}, t("text"),
 			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
 				return jed.TextValue("label:" + args[0].String()), nil
+			}).WithVolatility(jed.VolatilityImmutable).WithTraps(false),
+		jed.NewKernel(KernelPrefix+"later", []jed.KernelSlot{jed.KernelEnum("sad", "ok", "happy"), jed.KernelEnum("sad", "ok", "happy")}, jed.KernelEnum("sad", "ok", "happy"),
+			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {
+				rank := map[string]int{"sad": 0, "ok": 1, "happy": 2}
+				if rank[args[1].String()] > rank[args[0].String()] {
+					return args[1], nil
+				}
+				return args[0], nil
 			}).WithVolatility(jed.VolatilityImmutable).WithTraps(false),
 		jed.NewKernel(KernelPrefix+"pair_text", []jed.KernelSlot{jed.KernelComposite(jed.KernelField{Name: "x", Type: "i32"}, jed.KernelField{Name: "y", Type: "text"})}, t("text"),
 			func(_ *jed.HostContext, args []jed.Value) (jed.Value, error) {

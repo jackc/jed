@@ -99,30 +99,33 @@ func (db *engine) executeCreateOperator(co *createOperator) error {
 	}
 	snap := db.readSnap()
 	d := &operDef{Name: sym, Function: co.Function, Commutator: co.Commutator, Negator: co.Negator}
-	var lsig, rsig hostSigType
+	var lt, rt defType
 	var err error
 	if !prefix {
-		if d.Left, lsig, err = snap.defSigType("an operator", *co.Left); err != nil {
+		if lt, err = snap.declaredDefType("an operator", *co.Left); err != nil {
 			return err
 		}
+		d.Left = lt.sp
 	}
-	if d.Right, rsig, err = snap.defSigType("an operator", *co.Right); err != nil {
+	if rt, err = snap.declaredDefType("an operator", *co.Right); err != nil {
 		return err
 	}
-	args := []hostSigType{rsig}
+	d.Right = rt.sp
+	args := []defType{rt}
 	if !prefix {
-		args = []hostSigType{lsig, rsig}
+		args = []defType{lt, rt}
 	}
 	reg := db.hostRegistry()
-	fn, ok := reg.exactFunction(co.Function, args)
+	fn, ok := snap.defFunction(reg, co.Function, args)
 	if !ok {
-		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", co.Function, sigDisplay(args)))
+		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", co.Function, defTypesDisplay(args)))
 	}
-	if snap.operators[d.key()] != nil || operatorIndex(reg.operators, sym, lsig, rsig, prefix) >= 0 ||
-		(!prefix && builtinOperatorAccepts(symbolBinaryOperator(sym), lsig, rsig)) {
+	if snap.operators[d.key()] != nil || operatorIndex(reg.operators, sym, lt, rt, prefix) >= 0 ||
+		(!prefix && builtinOperatorAcceptsDef(sym, lt, rt)) {
 		return newError(DuplicateFunction, fmt.Sprintf("operator %s already exists", sym))
 	}
-	boolean := isBoolSig(reg.function(fn).result)
+	res, _ := snap.functionResult(reg.function(fn))
+	boolean := res.kind == rtBool
 	if co.HasRestrict {
 		sel, ok := selectivityNamed(co.Restrict)
 		if !ok {
@@ -148,16 +151,16 @@ func (db *engine) executeCreateOperator(co *createOperator) error {
 	// The partners: one that exists must not be linked to another operator (PostgreSQL's
 	// OperatorUpd), and a negator must return boolean.
 	ops := reg.operators
-	if d.Commutator != "" && !(d.Commutator == sym && lsig.equal(rsig)) {
-		if j := operatorIndex(ops, d.Commutator, rsig, lsig, false); j >= 0 {
+	if d.Commutator != "" && !(d.Commutator == sym && lt.same(rt)) {
+		if j := operatorIndex(ops, d.Commutator, rt, lt, false); j >= 0 {
 			if c := effectiveLink(ops[j].commutator, ops[j].def, true); c != "" && c != sym {
 				return newError(InvalidFunctionDefinition, fmt.Sprintf("commutator operator %s is already the commutator of operator %s", d.Commutator, c))
 			}
 		}
 	}
 	if d.Negator != "" {
-		if j := operatorIndex(ops, d.Negator, lsig, rsig, prefix); j >= 0 {
-			if !isBoolSig(reg.function(ops[j].fn).result) {
+		if j := operatorIndex(ops, d.Negator, lt, rt, prefix); j >= 0 {
+			if pr, _ := snap.functionResult(reg.function(ops[j].fn)); pr.kind != rtBool {
 				return newError(InvalidFunctionDefinition, "only boolean operators can have negators")
 			}
 			if n := effectiveLink(ops[j].negator, ops[j].def, false); n != "" && n != sym {
@@ -214,7 +217,7 @@ func (db *engine) executeDropOperator(do *dropOperator) error {
 	var set defSet
 	for _, r := range do.Ops {
 		left, right := "", ""
-		var lsig, rsig hostSigType
+		var lt, rt defType
 		var err error
 		if r.Left != nil {
 			if left, err = snap.funcTypeSpelling(r.Left.TypeName, r.Left.Array); err != nil {
@@ -223,7 +226,7 @@ func (db *engine) executeDropOperator(do *dropOperator) error {
 				}
 				return err
 			}
-			lsig, _ = snap.sigOfSpelling(left)
+			lt, _ = snap.defTypeOf(left)
 		}
 		if right, err = snap.funcTypeSpelling(r.Right.TypeName, r.Right.Array); err != nil {
 			if do.IfExists && isMissingType(err) {
@@ -231,12 +234,12 @@ func (db *engine) executeDropOperator(do *dropOperator) error {
 			}
 			return err
 		}
-		rsig, _ = snap.sigOfSpelling(right)
+		rt, _ = snap.defTypeOf(right)
 		d := snap.operators[operDefKey(r.Name, left, right)]
 		if d == nil {
 			prefix := r.Left == nil
-			if operatorIndex(base.operators, r.Name, lsig, rsig, prefix) >= 0 ||
-				(!prefix && overloadableSymbol(r.Name) && builtinOperatorAccepts(symbolBinaryOperator(r.Name), lsig, rsig)) {
+			if operatorIndex(base.operators, r.Name, lt, rt, prefix) >= 0 ||
+				(!prefix && overloadableSymbol(r.Name) && builtinOperatorAcceptsDef(r.Name, lt, rt)) {
 				return newError(DependentObjectsStillExist, fmt.Sprintf("cannot drop operator %s because it is required by the database system", r.Name))
 			}
 			if do.IfExists {
@@ -281,51 +284,64 @@ func (db *engine) executeCreateAggregate(ca *createAggregate) error {
 	}
 	snap := db.readSnap()
 	d := &aggDef{Name: ca.Name, SFunc: ca.SFunc, FinalFunc: ca.FinalFunc, InitCond: ca.InitCond}
-	args := make([]hostSigType, len(ca.Args))
+	args := make([]defType, len(ca.Args))
 	for i, a := range ca.Args {
-		sp, sig, err := snap.defSigType("an aggregate", a)
+		t, err := snap.declaredDefType("an aggregate", a)
 		if err != nil {
 			return err
 		}
-		d.Args = append(d.Args, sp)
-		args[i] = sig
+		d.Args = append(d.Args, t.sp)
+		args[i] = t
 	}
-	sp, state, err := snap.defSigType("an aggregate", *ca.SType)
+	state, err := snap.declaredDefType("an aggregate", *ca.SType)
 	if err != nil {
 		return err
 	}
-	d.SType = sp
-	stepArgs := append([]hostSigType{state}, args...)
-	sf, ok := reg.exactFunction(ca.SFunc, stepArgs)
+	d.SType = state.sp
+	stepArgs := append([]defType{state}, args...)
+	sf, ok := snap.defFunction(reg, ca.SFunc, stepArgs)
 	if !ok {
-		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", ca.SFunc, sigDisplay(stepArgs)))
+		return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", ca.SFunc, defTypesDisplay(stepArgs)))
 	}
 	sfn := reg.function(sf)
-	if !sfn.result.equal(state) {
-		return newError(DatatypeMismatch, fmt.Sprintf("return type of transition function %s is not %s", ca.SFunc, state.CanonicalName()))
+	if res, _ := snap.functionResult(sfn); !resolvedTypeEqual(res, state.rt()) {
+		return newError(DatatypeMismatch, fmt.Sprintf("return type of transition function %s is not %s", ca.SFunc, state.sp))
 	}
 	if why := aggFunctionUsable(sfn); why != "" {
 		return newError(FeatureNotSupported, fmt.Sprintf("function %s cannot be an aggregate's transition function: %s", ca.SFunc, why))
 	}
 	if ca.FinalFunc != "" {
-		ff, ok := reg.exactFunction(ca.FinalFunc, []hostSigType{state})
+		ff, ok := snap.defFunction(reg, ca.FinalFunc, []defType{state})
 		if !ok {
-			return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", ca.FinalFunc, state.CanonicalName()))
+			return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", ca.FinalFunc, state.sp))
 		}
 		if why := aggFunctionUsable(reg.function(ff)); why != "" {
 			return newError(FeatureNotSupported, fmt.Sprintf("function %s cannot be an aggregate's final function: %s", ca.FinalFunc, why))
 		}
 	}
 	if ca.InitCond != nil {
-		if _, err := parseSigText(state, *ca.InitCond); err != nil {
+		v, err := snap.parseDefText(state, *ca.InitCond)
+		if err != nil {
 			return err
 		}
-	} else if !args[0].equal(state) {
+		if state.b.domain != "" {
+			// PostgreSQL reads the initial condition by the domain's input, its constraints
+			// included (23514).
+			plan, err := db.domainPlanFor(dataType{}, &domainUse{Name: state.b.domain, Element: state.b.domainArray}, &paramTypes{})
+			if err != nil {
+				return err
+			}
+			if err := db.applyDomainPlan(plan, v, nil, newMeter()); err != nil {
+				return err
+			}
+		}
+	} else if !resolvedTypeEqual(args[0].rt(), state.rt()) {
 		return newError(InvalidFunctionDefinition, "must not omit initial value when transition function is strict and transition type is not compatible with input type")
 	}
 	dup := snap.aggregates[d.key()] != nil
 	for i := range reg.aggregates {
-		if reg.aggregates[i].name == d.Name && sameSig(reg.aggregates[i].argTypes, args) {
+		a := &reg.aggregates[i]
+		if a.name == d.Name && a.def == nil && resolvedTypesEqual(a.argResolved(), defRTs(args)) {
 			dup = true
 		}
 	}
@@ -365,12 +381,12 @@ func (db *engine) executeDropAggregate(da *dropAggregate) error {
 			if f := snap.functions[key]; f != nil {
 				return newError(WrongObjectType, "function "+f.display()+" is not an aggregate")
 			}
-			sigs, ok := snap.sigsOfSpellings(types)
+			dts, ok := snap.defTypesOf(types)
 			if isAggregateName(r.Name) {
 				return newError(DependentObjectsStillExist, fmt.Sprintf("cannot drop function %s(%s) because it is required by the database system", r.Name, strings.Join(types, ", ")))
 			}
 			for i := range base.aggregates {
-				if ok && base.aggregates[i].name == r.Name && sameSig(base.aggregates[i].argTypes, sigs) {
+				if ok && base.aggregates[i].name == r.Name && resolvedTypesEqual(base.aggregates[i].argResolved(), defRTs(dts)) {
 					return newError(DependentObjectsStillExist, fmt.Sprintf("cannot drop function %s(%s) because it is required by the database system", r.Name, strings.Join(types, ", ")))
 				}
 			}
@@ -390,15 +406,15 @@ func (db *engine) executeDropAggregate(da *dropAggregate) error {
 
 func (db *engine) executeCreateCast(cc *createCast) error {
 	snap := db.readSnap()
-	srcSp, src, err := snap.defSigType("a cast", cc.Source)
+	src, err := snap.declaredDefType("a cast", cc.Source)
 	if err != nil {
 		return err
 	}
-	dstSp, dst, err := snap.defSigType("a cast", cc.Target)
+	dst, err := snap.declaredDefType("a cast", cc.Target)
 	if err != nil {
 		return err
 	}
-	if src.equal(dst) {
+	if src.same(dst) {
 		return newError(InvalidObjectDefinition, "source data type and target data type are the same")
 	}
 	reg := db.hostRegistry()
@@ -407,13 +423,13 @@ func (db *engine) executeCreateCast(cc *createCast) error {
 		if len(cc.FuncArgs) != 1 {
 			return newError(FeatureNotSupported, fmt.Sprintf("a cast function taking %d arguments is not supported: it takes the source value alone", len(cc.FuncArgs)))
 		}
-		_, sig, err := snap.defSigType("a cast function", cc.FuncArgs[0])
+		t, err := snap.declaredDefType("a cast function", cc.FuncArgs[0])
 		if err != nil {
 			return err
 		}
-		id, ok := reg.exactFunction(cc.Function, []hostSigType{sig})
+		id, ok := snap.defFunction(reg, cc.Function, []defType{t})
 		if !ok {
-			return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", cc.Function, sig.CanonicalName()))
+			return newError(UndefinedFunction, fmt.Sprintf("function %s(%s) does not exist", cc.Function, t.sp))
 		}
 		fn = id
 	} else {
@@ -434,25 +450,37 @@ func (db *engine) executeCreateCast(cc *createCast) error {
 		}
 	}
 	f := reg.function(fn)
-	if f.generic() || len(f.argTypes) != 1 {
-		return newError(FeatureNotSupported, fmt.Sprintf("function %s cannot back a cast: it takes the source value alone, of a built-in or host type", cc.Function))
+	args := snap.functionArgTypes(f)
+	if len(args) != 1 || (f.generic() && f.def == nil) {
+		return newError(FeatureNotSupported, fmt.Sprintf("function %s cannot back a cast: it takes the source value alone, of a concrete type", cc.Function))
 	}
-	if !f.argTypes[0].equal(src) {
+	// PostgreSQL's rule: the argument matches the source or is binary-coercible from it (a domain
+	// is from its base), and the result matches the target or is binary-coercible to it.
+	if !resolvedTypeEqual(args[0], src.rt()) {
 		return newError(InvalidObjectDefinition, "argument of cast function must match or be binary-coercible from source data type")
 	}
-	if !f.result.equal(dst) {
+	if res, _ := snap.functionResult(f); !resolvedTypeEqual(res, dst.rt()) {
 		return newError(InvalidObjectDefinition, "return data type of cast function must match or be binary-coercible to target data type")
 	}
 	if why := castFunctionUsable(f); why != "" {
 		return newError(FeatureNotSupported, fmt.Sprintf("function %s cannot back a cast: %s", cc.Function, why))
 	}
-	d := &castDef{Source: srcSp, Target: dstSp, Function: cc.Function, Context: cc.Context}
-	if _, ok := reg.lookupCast(src, dst); ok || snap.casts[d.key()] != nil {
-		return newError(DuplicateObject, fmt.Sprintf("cast from type %s to type %s already exists", src.CanonicalName(), dst.CanonicalName()))
+	d := &castDef{Source: src.sp, Target: dst.sp, Function: cc.Function, Context: cc.Context}
+	ssig, sok := src.sig()
+	dsig, dok := dst.sig()
+	exists := snap.casts[d.key()] != nil
+	if sok && dok {
+		_, found := reg.lookupCast(ssig, dsig)
+		exists = exists || found
 	}
-	if cc.Context == CastImplicit && isBuiltinCastSig(src) && isBuiltinCastSig(dst) {
+	if exists {
+		return newError(DuplicateObject, fmt.Sprintf("cast from type %s to type %s already exists", src.sp, dst.sp))
+	}
+	if cc.Context == CastImplicit && builtinCastType(src) && builtinCastType(dst) {
 		return newError(FeatureNotSupported, "an implicit cast between two built-in types is not supported")
 	}
+	// A cast to or from a domain is created and ignored, as in PostgreSQL ("cast will be ignored
+	// because the source data type is a domain"): every cast applies to the domain's base.
 	db.working().putCast(d)
 	return nil
 }
@@ -477,9 +505,11 @@ func (db *engine) executeDropCast(dc *dropCast) error {
 	}
 	d := snap.casts[castDefKey(src, dst)]
 	if d == nil {
-		s, ok1 := snap.sigOfSpelling(src)
-		t, ok2 := snap.sigOfSpelling(dst)
-		if ok1 && ok2 {
+		st, ok1 := snap.defTypeOf(src)
+		tt, ok2 := snap.defTypeOf(dst)
+		s, ok3 := st.sig()
+		t, ok4 := tt.sig()
+		if ok1 && ok2 && ok3 && ok4 {
 			if _, ok := db.session.env.hosts.lookupCast(s, t); ok {
 				return newError(DependentObjectsStillExist, fmt.Sprintf("cannot drop cast from %s to %s because it is required by the database system", src, dst))
 			}
@@ -519,6 +549,63 @@ func dedupeDefs[T any](in []*T) []*T {
 }
 
 func (s defSet) empty() bool { return len(s.ops)+len(s.aggs)+len(s.casts) == 0 }
+
+// definitionsNamingType are the operators, aggregates and casts whose own signature names type name
+// (or an array of it): an operand, argument, state, source or target type (D12b).
+func (s *snapshot) definitionsNamingType(name string) defSet {
+	names := func(ts ...string) bool {
+		for _, t := range ts {
+			if b, _ := cutArraySuffix(t); b == name {
+				return true
+			}
+		}
+		return false
+	}
+	var set defSet
+	for _, d := range s.operatorsSorted() {
+		if names(d.Left, d.Right) {
+			set.ops = append(set.ops, d)
+		}
+	}
+	for _, d := range s.aggregatesSorted() {
+		if names(append([]string{d.SType}, d.Args...)...) {
+			set.aggs = append(set.aggs, d)
+		}
+	}
+	for _, d := range s.castsSorted() {
+		if names(d.Source, d.Target) {
+			set.casts = append(set.casts, d)
+		}
+	}
+	return set
+}
+
+// tableRowTypeDefinitions is definitionsNamingType for table name's row type, when no type or
+// domain of the name shadows the table (tableRowTypeFunctions).
+func (s *snapshot) tableRowTypeDefinitions(name string) defSet {
+	if _, ok := s.table(name); !ok || s.domains[name] != nil {
+		return defSet{}
+	}
+	if _, ok := s.userType(name); ok {
+		return defSet{}
+	}
+	return s.definitionsNamingType(name)
+}
+
+// dependencyLines are the set's "… depends on type T" detail lines (PostgreSQL's).
+func (s defSet) dependencyLines(typeName string) []string {
+	var out []string
+	for _, d := range s.ops {
+		out = append(out, "operator "+d.display()+" depends on type "+typeName)
+	}
+	for _, d := range s.aggs {
+		out = append(out, "function "+d.display()+" depends on type "+typeName)
+	}
+	for _, d := range s.casts {
+		out = append(out, d.display()+" depends on type "+typeName)
+	}
+	return out
+}
 
 // firstDesc names the set's first object as a dependency message does.
 func (s defSet) firstDesc() string {
@@ -789,4 +876,45 @@ func (s *snapshot) definitionsUsing(f *funcDef) defSet {
 		}
 	}
 	return out
+}
+
+// defRTs is the types of ts.
+func defRTs(ts []defType) []resolvedType {
+	out := make([]resolvedType, len(ts))
+	for i, t := range ts {
+		out[i] = t.rt()
+	}
+	return out
+}
+
+// builtinCastType reports a type made only of built-in types (a built-in scalar, or an array or
+// range of one), between two of which an implicit cast is refused as RegisterCast refuses it.
+func builtinCastType(t defType) bool {
+	if sig, ok := t.sig(); ok {
+		return isBuiltinCastSig(sig)
+	}
+	if t.b.domain != "" || t.b.table != "" {
+		return false
+	}
+	rt := t.rt()
+	for rt.kind == rtArray && rt.elem != nil {
+		rt = *rt.elem
+	}
+	if rt.kind == rtRange {
+		return true
+	}
+	sig, ok := sigOfResolved(rt)
+	return ok && isBuiltinCastSig(sig)
+}
+
+// builtinOperatorAcceptsDef reports whether a built-in operator of symbol sym accepts operands of
+// types l and r (CREATE OPERATOR's 42723): the built-in resolution's answer over signature types; an
+// array's || (array concatenation); nothing else over a database type, an array or a range.
+func builtinOperatorAcceptsDef(sym string, l, r defType) bool {
+	ls, lok := l.sig()
+	rs, rok := r.sig()
+	if lok && rok {
+		return builtinOperatorAccepts(symbolBinaryOperator(sym), ls, rs)
+	}
+	return sym == "||" && (l.rt().kind == rtArray || r.rt().kind == rtArray)
 }

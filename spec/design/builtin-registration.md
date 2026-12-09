@@ -967,20 +967,29 @@ weakens the first and third.
      Go core* (Rust and TypeScript following): corpus `ddl/create_operator_jed.test`,
      `ddl/create_operator_facts_jed.test`, `ddl/create_operator_tx_jed.test`,
      `ddl/create_aggregate_jed.test`, `ddl/create_aggregate_host_jed.test` and
-     `ddl/create_cast_jed.test`; capabilities `ddl.create_operator`, `ddl.create_aggregate` and
+     `ddl/create_cast_jed.test`, `ddl/create_definition_types_jed.test`; capabilities `ddl.create_operator`, `ddl.create_aggregate` and
      `ddl.create_cast`; format v77 (catalog groups 12, 13 and 14, format.md *Operator entry*,
      *Aggregate entry*, *Cast entry*); grammar.md §63. As built:
      - **The registry view.** A database's operators, aggregates and casts are bound into its view
        of the registry after the preloaded ones, once per catalog generation, and resolve as the
        preloaded tier's do (`RegisterOperator`, `RegisterAggregate`, `RegisterCast`). A preloaded
        entry with the same key masks the file's (D1). Each names its functions by name and exact
-       argument types, found among the preloaded functions and then the file's definitions
-       (non-generic only), and its types by their spellings.
-     - **Signature types.** An operand, argument, state, source or target type is a built-in
-       scalar or a host type, as a preloaded registration's is. An array, a pseudo-type or a
-       database's own type (an enum, composite, domain or table row type) is `0A000`. Operators,
-       aggregates and casts over database types are a follow-on: they need the registry's operator,
-       aggregate and cast slots to take catalog types as 3a's function slots do.
+       argument types, found among the preloaded functions and then the file's definitions (a
+       definition by its parameters' spellings), and its types by their spellings.
+     - **Signature types.** An operand, argument, state, source or target type is any type D12a's
+       `CREATE FUNCTION` takes as a concrete parameter: a built-in scalar, a host type, an enum, a
+       composite, a domain, a table's row type, or an array of any of these. A pseudo-type is
+       `0A000` (nothing polymorphic is defined). An operator or aggregate over a database type binds
+       its function's catalog slots as a call does: a domain operand or argument is coerced to the
+       domain, its checks included, and an aggregate keeps its catalog argument, state and result
+       types (a domain state's `INITCOND` is checked at `CREATE`, `23514`). A cast between two
+       signature types joins the registered casts; one over a database type is kept in a list of
+       catalog casts matched by type, consulted before the registered ones in an explicit cast, an
+       assignment (a column of the target type, a container's element) and an implicit conversion
+       of a host function's or operator's argument. A cast to or from a domain is created and never
+       applied, PostgreSQL's effective behaviour (it warns "cast will be ignored because the source
+       data type is a domain"; jed has no warnings). Implicit catalog casts do not reach a built-in
+       function's or operator's arguments or a comparison, which resolve without the registry.
      - **`CREATE OPERATOR`.** `FUNCTION` (or `PROCEDURE`) names a function over exactly the operand
        types (`42883`); omitting `LEFTARG` makes a prefix operator, and omitting `RIGHTARG` is
        `42P13` (PostgreSQL 14 removed postfix operators). A symbol that is not an operator is
@@ -1015,8 +1024,9 @@ weakens the first and third.
        REPLACE`, the old `BASETYPE` syntax, `*`, `VARIADIC`, ordered-set (`ORDER BY` in the argument
        list), the moving-aggregate, combine, serial, `SORTOP` and `PARALLEL` options are `0A000`.
      - **`CREATE CAST … WITH FUNCTION f[(type)]`** in the three contexts (default explicit, `AS
-       ASSIGNMENT`, `AS IMPLICIT`). The function takes the source exactly and returns the target
-       (`42P17`, also for a cast of a type to itself); a bare name with several overloads is `42725`.
+       ASSIGNMENT`, `AS IMPLICIT`). The function takes the source exactly (a domain source: its
+       base) and returns the target (`42P17`, also for a cast of a type to itself); a bare name with
+       several overloads is `42725`.
        `RegisterCast`'s rules hold: an engine kernel's function or a prepare hook is `0A000`, a pair
        that already has a cast (preloaded, built-in or the database's) is `42710`, and an implicit
        cast between two built-in types is `0A000`. `WITHOUT FUNCTION` and `WITH INOUT` are `0A000`. A
@@ -1028,7 +1038,10 @@ weakens the first and third.
        changes (an error, another operator, or a fallback such as the I/O cast) is a dependent:
        `2BP01`, with `CASCADE` dropping the views and `0A000` for a stored expression, as D12a's
        `DROP FUNCTION`. `DROP FUNCTION` of a function an operator, aggregate or cast names is
-       `2BP01`, `CASCADE` dropping them; `ALTER FUNCTION … RENAME TO` is `0A000` while one names it;
+       `2BP01`, `CASCADE` dropping them; `ALTER FUNCTION … RENAME TO` is `0A000` while one names it.
+       `DROP TYPE`, `DROP DOMAIN` and `DROP TABLE` of a type an operator's, aggregate's or cast's
+       signature names is `2BP01`, listing it as PostgreSQL does, and `CASCADE` drops it; `ALTER
+       TABLE … RENAME TO` is `0A000` while one names the table's row type, as for D12a's functions;
        `CREATE OR REPLACE FUNCTION` re-checks the aggregate and cast requirements (`0A000`). A
        preloaded operator, aggregate or cast is the system's (`2BP01` on `DROP`); `DROP AGGREGATE` of
        a function is `42809`, and `DROP FUNCTION` of an aggregate is `42809`.
@@ -1042,8 +1055,8 @@ weakens the first and third.
      - **Introspection.** `jed_operators`, `jed_aggregates` and `jed_casts` (introspection.md
        §5.7–§5.9), each with a `definition` that recreates the row. A dump writes types, then
        functions, operators, aggregates and casts.
-     - **Divergences from PostgreSQL** (ledgered in `oracle_overrides.toml`): the signature types
-       above; `RESTRICT` as a class; an unknown attribute `42601` (PostgreSQL warns); a built-in
+     - **Divergences from PostgreSQL** (ledgered in `oracle_overrides.toml`): a pseudo-type
+       signature type; `RESTRICT` as a class; an unknown attribute `42601` (PostgreSQL warns); a built-in
        operator that accepts the types `42723`; `DROP CAST` with dependents `2BP01` (PostgreSQL's
        uses reference the function, so its `DROP CAST` has none); `CASCADE` not dropping stored
        expressions; `INITCOND`'s UTC reading. EXPLAIN renders a prefix operator `(!! #0)`.

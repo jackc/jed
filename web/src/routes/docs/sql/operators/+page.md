@@ -35,8 +35,10 @@ SELECT !! 5;             -- -5
 
 The function must take exactly the operand types (`42883` otherwise). Leaving out `LEFTARG` makes a
 prefix operator; a postfix operator (no `RIGHTARG`) is `42P13`, as in PostgreSQL since version 14.
-The operand types are built-in and application (host) types; an array or a database's own enum,
-composite or domain type is not supported yet (`0A000`).
+The operand types may be built-in or application (host) types, the database's own enums,
+composite types, domains and table row types, or arrays of these. A domain operand is checked
+against the domain's constraints, as a function argument is. Dropping a type an operator names is
+`2BP01` unless `CASCADE` drops the operator too.
 
 - The symbol is any operator jed's lexer reads (`###`, `@~@`, `<->`). Comparison and pattern
   operators (`=`, `<`, `~~`, …) are closed (`0A000`), and so is a prefix form of a symbol the grammar

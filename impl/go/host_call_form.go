@@ -507,6 +507,9 @@ func buildHostCall(s *scope, fc *funcCallExpr, form *hostCallForm, rargs []*rExp
 		}
 		if call != nil {
 			r, t := genericHostCallNode(reg, id, fc.Name, rargs, call.sigs, call.ctys, call.result)
+			if op {
+				r.hostOperator = reg.operatorOf(fc.Name, id)
+			}
 			return r, t, nil
 		}
 		r, t := hostCallNode(reg, id, fc.Name, rargs, op)

@@ -156,6 +156,8 @@ type funcBoundType struct {
 	// table is the table whose row type the type names (D12 item 1: a table's row type is a
 	// composite of its columns), or "".
 	table string
+	// dt is the concrete type's declaration (a domain's base), for reading a value of it from text.
+	dt dataType
 }
 
 // class is the layout class of a concrete scalar or host type.
@@ -274,6 +276,7 @@ func (s *snapshot) funcType(text string) (funcBoundType, error) {
 	if array {
 		dt = arrayT(dt)
 	}
+	out.dt = dt
 	out.rt = resolvedTypeOfCol(dt, s)
 	return out, nil
 }

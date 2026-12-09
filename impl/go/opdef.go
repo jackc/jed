@@ -246,62 +246,143 @@ func (s *snapshot) aggregateNamed(name string) bool {
 
 // ---- types ------------------------------------------------------------------------------------------
 
-// sigOfSpelling is the signature type a stored spelling names: a built-in scalar or a host type
-// (ok=false for a database's own type, a pseudo-type or an array, and for a spelling no type of the
-// database or the environment has).
-func (s *snapshot) sigOfSpelling(text string) (hostSigType, bool) {
-	t, err := s.funcType(text)
-	if err != nil || t.pseudo || t.domain != "" || t.table != "" {
-		return hostSigType{}, false
-	}
-	if t.rt.kind == rtArray || t.rt.kind == rtComposite || t.rt.kind == rtEnum {
-		return hostSigType{}, false
-	}
-	return sigOfResolved(t.rt)
+// defType is a type an operator, aggregate or cast definition names: its stored spelling (a
+// *Function entry* type spelling) and its binding in the database, as a function definition's
+// parameter type is bound (funcType): a built-in or host type, a database's enum, composite or
+// domain type, a table's row type, or an array of one.
+type defType struct {
+	sp string
+	b  funcBoundType
 }
 
-// defSigType resolves a declared type of an operator, aggregate or cast definition to its stored
-// spelling and signature type: 42704 for a type that does not exist, 0A000 for one that is no
-// signature type (a database's enum, composite, domain or table row type, a pseudo-type, an array).
-func (s *snapshot) defSigType(what string, decl funcParamDecl) (string, hostSigType, error) {
-	sp, err := s.funcTypeSpelling(decl.TypeName, decl.Array)
-	if err != nil {
-		return "", hostSigType{}, positionError(err, decl.TypePos)
+// rt is the type's value type (a domain's base, as a definition's parameter takes it).
+func (t defType) rt() resolvedType { return t.b.rt }
+
+// sig is the type as a signature type: ok only for a built-in scalar or host type that is not a
+// domain (a database type, an array or a range has none).
+func (t defType) sig() (hostSigType, bool) {
+	if t.b.domain != "" || t.b.table != "" {
+		return hostSigType{}, false
 	}
-	sig, ok := s.sigOfSpelling(sp)
-	if !ok {
-		return "", hostSigType{}, positionError(newError(FeatureNotSupported,
-			what+" over type "+sp+" is not supported: its types are built-in and host types"), decl.TypePos)
+	sl := t.b.slot()
+	if !sl.concreteScalar() {
+		return hostSigType{}, false
 	}
-	return sp, sig, nil
+	return sl.sig, true
 }
 
-// sigsOfSpellings maps spellings to signature types (ok=false when one names none).
-func (s *snapshot) sigsOfSpellings(texts []string) ([]hostSigType, bool) {
-	out := make([]hostSigType, len(texts))
+// same reports two definition types naming one type.
+func (t defType) same(o defType) bool { return t.sp == o.sp }
+
+// defTypeOf binds a stored spelling (ok=false when it no longer resolves, or names a pseudo-type).
+func (s *snapshot) defTypeOf(text string) (defType, bool) {
+	b, err := s.funcType(text)
+	if err != nil || b.pseudo {
+		return defType{}, false
+	}
+	return defType{sp: text, b: b}, true
+}
+
+// defTypesOf binds stored spellings (ok=false when one does not resolve).
+func (s *snapshot) defTypesOf(texts []string) ([]defType, bool) {
+	out := make([]defType, len(texts))
 	for i, t := range texts {
-		sig, ok := s.sigOfSpelling(t)
+		d, ok := s.defTypeOf(t)
 		if !ok {
 			return nil, false
 		}
-		out[i] = sig
+		out[i] = d
 	}
 	return out, true
 }
 
-// exactFunction is the id of the function named name taking exactly args (a concrete signature),
-// preloaded functions first; ok=false for none.
-func (r *hostRegistry) exactFunction(name string, args []hostSigType) (int, bool) {
+// declaredDefType resolves a declared type of an operator, aggregate or cast definition to its
+// stored spelling and binding: 42704 for a type that does not exist, 0A000 for a pseudo-type (a
+// definition's types are concrete, as a preloaded registration's are).
+func (s *snapshot) declaredDefType(what string, decl funcParamDecl) (defType, error) {
+	sp, err := s.funcTypeSpelling(decl.TypeName, decl.Array)
+	if err != nil {
+		return defType{}, positionError(err, decl.TypePos)
+	}
+	t, ok := s.defTypeOf(sp)
+	if !ok {
+		return defType{}, positionError(newError(FeatureNotSupported, what+" over pseudo-type "+sp+" is not supported"), decl.TypePos)
+	}
+	return t, nil
+}
+
+// defTypesDisplay is a type list for a message.
+func defTypesDisplay(ts []defType) string {
+	parts := make([]string, len(ts))
+	for i, t := range ts {
+		parts[i] = t.sp
+	}
+	return strings.Join(parts, ", ")
+}
+
+// defFunction is the id of the function named name taking exactly the types ts, PostgreSQL's
+// LookupFuncName with the argument types given: a preloaded function over the same built-in or host
+// types first, then the database's definition whose parameters are spelled ts (a domain, a database
+// type or an array matches only a definition naming it). ok=false for none.
+func (s *snapshot) defFunction(r *hostRegistry, name string, ts []defType) (int, bool) {
 	if r == nil {
 		return -1, false
 	}
+	sigs := make([]hostSigType, len(ts))
+	plain := true
+	for i, t := range ts {
+		sig, ok := t.sig()
+		plain = plain && ok
+		sigs[i] = sig
+	}
 	for i := range r.functions {
 		f := &r.functions[i]
-		if f.name == name && !f.generic() && sameSig(f.argTypes, args) {
+		if f.name != name {
+			continue
+		}
+		if f.def == nil {
+			if plain && !f.generic() && sameSig(f.argTypes, sigs) {
+				return i, true
+			}
+			continue
+		}
+		if len(f.def.Params) != len(ts) {
+			continue
+		}
+		match := true
+		for j, p := range f.def.Params {
+			match = match && p.Type == ts[j].sp
+		}
+		if match {
 			return i, true
 		}
 	}
 	return -1, false
+}
+
+// functionResult is function fn's result type: a definition's declared type (bound in s), a
+// preloaded function's signature type.
+func (s *snapshot) functionResult(fn *hostFuncEntry) (resolvedType, string) {
+	if fn.def != nil {
+		if t, ok := s.defTypeOf(fn.def.Result); ok {
+			return t.rt(), t.sp
+		}
+	}
+	return fn.result.resolved(), fn.result.CanonicalName()
+}
+
+// functionArgTypes is function fn's argument types as its kernel receives them.
+func (s *snapshot) functionArgTypes(fn *hostFuncEntry) []resolvedType {
+	out := make([]resolvedType, len(fn.argTypes))
+	for i, a := range fn.argTypes {
+		out[i] = a.resolved()
+		if fn.def != nil && i < len(fn.def.Params) {
+			if t, ok := s.defTypeOf(fn.def.Params[i].Type); ok {
+				out[i] = t.rt()
+			}
+		}
+	}
+	return out
 }
 
 // ---- binding into the database's registry view ------------------------------------------------------
@@ -321,15 +402,35 @@ func (s *snapshot) bindDefinitions(r *hostRegistry) {
 }
 
 // operatorIndex is the index in ops of the binary (or, with prefix, prefix) operator symbol over
-// (left, right), or -1.
-func operatorIndex(ops []hostOperatorEntry, symbol string, left, right hostSigType, prefix bool) int {
+// (left, right), or -1: a database's operator by its types' spellings, a preloaded one by signature
+// types (which a database type, an array or a domain never matches).
+func operatorIndex(ops []hostOperatorEntry, symbol string, left, right defType, prefix bool) int {
+	ls, lok := left.sig()
+	rs, rok := right.sig()
 	for i := range ops {
 		o := &ops[i]
-		if o.symbol == symbol && o.prefix == prefix && (prefix || o.left.equal(left)) && o.right.equal(right) {
+		if o.symbol != symbol || o.prefix != prefix {
+			continue
+		}
+		if o.def != nil {
+			if (prefix || o.def.Left == left.sp) && o.def.Right == right.sp {
+				return i
+			}
+			continue
+		}
+		if rok && (prefix || lok) && (prefix || o.left.equal(ls)) && o.right.equal(rs) {
 			return i
 		}
 	}
 	return -1
+}
+
+// sigOrNone is t's signature type, or noSig for a type that has none.
+func sigOrNone(t defType) hostSigType {
+	if sig, ok := t.sig(); ok {
+		return sig
+	}
+	return noSig
 }
 
 // bindOperators appends the database's operators, then links each declared commutator and negator
@@ -338,31 +439,39 @@ func operatorIndex(ops []hostOperatorEntry, symbol string, left, right hostSigTy
 func (s *snapshot) bindOperators(r *hostRegistry) {
 	ops := slices.Clone(r.operators)
 	first := len(ops)
+	var types [][2]defType
 	for _, d := range s.operatorsSorted() {
-		sigs, ok := s.sigsOfSpellings(d.argTypes())
+		ts, ok := s.defTypesOf(d.argTypes())
 		if !ok {
 			continue
 		}
-		fn, ok := r.exactFunction(d.Function, sigs)
+		fn, ok := s.defFunction(r, d.Function, ts)
 		if !ok {
 			continue
 		}
-		e := hostOperatorEntry{symbol: d.Name, right: sigs[len(sigs)-1], fn: fn, selectivity: d.Restrict, prefix: d.prefix(), def: d}
+		var left defType
+		right := ts[len(ts)-1]
 		if !d.prefix() {
-			e.left = sigs[0]
+			left = ts[0]
 		}
-		if operatorIndex(ops, e.symbol, e.left, e.right, e.prefix) >= 0 {
+		if operatorIndex(ops, d.Name, left, right, d.prefix()) >= 0 {
 			continue // a preloaded operator of the same symbol and types masks it (D1)
 		}
+		e := hostOperatorEntry{symbol: d.Name, right: sigOrNone(right), fn: fn, selectivity: d.Restrict, prefix: d.prefix(), def: d}
+		if !d.prefix() {
+			e.left = sigOrNone(left)
+		}
 		ops = append(ops, e)
+		types = append(types, [2]defType{left, right})
 	}
 	for i := first; i < len(ops); i++ {
 		e := &ops[i]
 		d := e.def
+		left, right := types[i-first][0], types[i-first][1]
 		if d.Commutator != "" && !e.prefix {
-			if d.Commutator == d.Name && e.left.equal(e.right) {
+			if d.Commutator == d.Name && left.same(right) {
 				e.commutator = d.Name
-			} else if j := operatorIndex(ops, d.Commutator, e.right, e.left, false); j >= 0 {
+			} else if j := operatorIndex(ops, d.Commutator, right, left, false); j >= 0 {
 				e.commutator = d.Commutator
 				if ops[j].commutator == "" {
 					ops[j].commutator = d.Name
@@ -370,7 +479,7 @@ func (s *snapshot) bindOperators(r *hostRegistry) {
 			}
 		}
 		if d.Negator != "" {
-			if j := operatorIndex(ops, d.Negator, e.left, e.right, e.prefix); j >= 0 {
+			if j := operatorIndex(ops, d.Negator, left, right, e.prefix); j >= 0 {
 				e.negator = d.Negator
 				if ops[j].negator == "" {
 					ops[j].negator = d.Name
@@ -400,10 +509,10 @@ func aggFunctionUsable(fn *hostFuncEntry) string {
 // aggFunctionCall calls function id of r over one row's values for an aggregate's step or final,
 // under the aggregate context's meter, charged as a call of it in SQL is: a callback's declared cost
 // (a final's here; a step's is the aggregate's cost, which the fold charges) and size-scaled cost, its
-// kernel, and its result checked against its declared type; an engine kernel's built-in node over the
-// values as columns, charging what the node charges. env is the environment whose casing table a
-// casing kernel reads.
-func aggFunctionCall(env *Environment, r *hostRegistry, id int, final bool) func(ctx *HostContext, vals []Value) (Value, error) {
+// kernel, and its result checked against its type (args and result: the types a definition over a
+// database type binds); an engine kernel's built-in node over the values as columns, charging what
+// the node charges. env is the environment whose casing table a casing kernel reads.
+func aggFunctionCall(env *Environment, r *hostRegistry, id int, final bool, args []resolvedType, result resolvedType) func(ctx *HostContext, vals []Value) (Value, error) {
 	fn := r.function(id)
 	if fn.ekernel != nil {
 		cols := make([]*rExpr, len(fn.argTypes))
@@ -415,6 +524,10 @@ func aggFunctionCall(env *Environment, r *hostRegistry, id int, final bool) func
 		return func(ctx *HostContext, vals []Value) (Value, error) {
 			return node.eval(storedRow(vals), ev, ctx.meter)
 		}
+	}
+	info := fn.static
+	if fn.generic() {
+		info = callInfoOf(args, result)
 	}
 	return func(ctx *HostContext, vals []Value) (Value, error) {
 		m := ctx.meter
@@ -428,13 +541,16 @@ func aggFunctionCall(env *Environment, r *hostRegistry, id int, final bool) func
 			return Value{}, err
 		}
 		var sc hostCallScratch
-		sc.ctx.bindFunc(fn, nil, nil, m, nil, fn.static, false)
+		sc.ctx.bindFunc(fn, nil, nil, m, nil, info, false)
 		out, err := fn.callOneIn(&sc.ctx, &sc, vals, fn.argTypes)
 		if err != nil {
 			return Value{}, err
 		}
 		if out.IsNull() {
 			return out, nil
+		}
+		if fn.generic() {
+			return checkGenericResult(fn, out, result)
 		}
 		return fn.checkResult(out)
 	}
@@ -452,33 +568,39 @@ func aggFunctionCost(fn *hostFuncEntry) int64 {
 // bindAggregate is the registry entry of aggregate d over r's functions; ok=false when its types or
 // functions are not all available.
 func (s *snapshot) bindAggregate(r *hostRegistry, d *aggDef) (hostAggEntry, bool) {
-	args, ok := s.sigsOfSpellings(d.Args)
+	args, ok := s.defTypesOf(d.Args)
 	if !ok {
 		return hostAggEntry{}, false
 	}
-	state, ok := s.sigOfSpelling(d.SType)
+	state, ok := s.defTypeOf(d.SType)
 	if !ok {
 		return hostAggEntry{}, false
 	}
-	sf, ok := r.exactFunction(d.SFunc, append([]hostSigType{state}, args...))
+	sf, ok := s.defFunction(r, d.SFunc, append([]defType{state}, args...))
 	if !ok {
 		return hostAggEntry{}, false
 	}
 	sfn := r.function(sf)
-	if !sfn.result.equal(state) || aggFunctionUsable(sfn) != "" {
+	if rt, _ := s.functionResult(sfn); !resolvedTypeEqual(rt, state.rt()) || aggFunctionUsable(sfn) != "" {
 		return hostAggEntry{}, false
 	}
-	call := aggFunctionCall(s.env, r, sf, false)
+	call := aggFunctionCall(s.env, r, sf, false, s.functionArgTypes(sfn), state.rt())
 	e := hostAggEntry{
-		name: d.Name, argTypes: args, state: state, result: state, cost: aggFunctionCost(sfn), def: d,
+		name: d.Name, state: sigOrNone(state), result: sigOrNone(state), cost: aggFunctionCost(sfn), def: d,
 		step: func(ctx *HostContext, st Value, a []Value) (Value, error) {
 			vals := make([]Value, 0, 1+len(a))
 			vals = append(vals, st)
 			return call(ctx, append(vals, a...))
 		},
 	}
+	e.argTypes = make([]hostSigType, len(args))
+	e.argRTs = make([]resolvedType, len(args))
+	for i, a := range args {
+		e.argTypes[i], e.argRTs[i] = sigOrNone(a), a.rt()
+	}
+	resultRT := state.rt()
 	if d.FinalFunc != "" {
-		ff, ok := r.exactFunction(d.FinalFunc, []hostSigType{state})
+		ff, ok := s.defFunction(r, d.FinalFunc, []defType{state})
 		if !ok {
 			return hostAggEntry{}, false
 		}
@@ -486,12 +608,18 @@ func (s *snapshot) bindAggregate(r *hostRegistry, d *aggDef) (hostAggEntry, bool
 		if aggFunctionUsable(ffn) != "" {
 			return hostAggEntry{}, false
 		}
-		fcall := aggFunctionCall(s.env, r, ff, true)
-		e.result = ffn.result
+		rt, _ := s.functionResult(ffn)
+		fcall := aggFunctionCall(s.env, r, ff, true, s.functionArgTypes(ffn), rt)
+		e.result = noSig
+		if sig, ok := sigOfResolved(rt); ok && !ffn.generic() {
+			e.result = sig
+		}
+		resultRT = rt
 		e.final = func(ctx *HostContext, st Value) (Value, error) { return fcall(ctx, []Value{st}) }
 	}
+	e.resultRT = &resultRT
 	if d.InitCond != nil {
-		v, err := parseSigText(state, *d.InitCond)
+		v, err := s.parseDefText(state, *d.InitCond)
 		if err != nil {
 			return hostAggEntry{}, false
 		}
@@ -510,7 +638,7 @@ func (s *snapshot) bindAggregates(r *hostRegistry) {
 		}
 		masked := false
 		for i := range aggs {
-			if aggs[i].name == e.name && sameSig(aggs[i].argTypes, e.argTypes) {
+			if aggs[i].def == nil && aggs[i].name == e.name && sameSig(aggs[i].argTypes, e.argTypes) {
 				masked = true
 			}
 		}
@@ -534,26 +662,41 @@ func castFunctionUsable(fn *hostFuncEntry) string {
 	return ""
 }
 
-// bindCasts appends the database's casts and rebuilds the view's cast index. A cast over a pair the
-// preloaded registry already has is left out (D1: the preloaded tier first).
+// bindCasts appends the database's casts and rebuilds the view's cast index: a cast between two
+// signature types to the registered casts (a pair the preloaded registry already has is left out, D1:
+// the preloaded tier first), one over a catalog type to the catalog casts. A cast to or from a domain
+// is kept but never applied, as PostgreSQL ignores one ("cast will be ignored because the source data
+// type is a domain").
 func (s *snapshot) bindCasts(r *hostRegistry) {
 	casts := slices.Clone(r.casts)
+	var catalog []hostCastEntry
 	for _, d := range s.castsSorted() {
-		src, ok1 := s.sigOfSpelling(d.Source)
-		dst, ok2 := s.sigOfSpelling(d.Target)
-		if !ok1 || !ok2 {
+		src, ok1 := s.defTypeOf(d.Source)
+		dst, ok2 := s.defTypeOf(d.Target)
+		if !ok1 || !ok2 || src.b.domain != "" || dst.b.domain != "" {
 			continue
 		}
-		if _, ok := r.lookupCast(src, dst); ok {
+		fn, ok := s.defFunction(r, d.Function, []defType{src})
+		if !ok || castFunctionUsable(r.function(fn)) != "" {
 			continue
 		}
-		fn, ok := r.exactFunction(d.Function, []hostSigType{src})
-		if !ok || !r.function(fn).result.equal(dst) || castFunctionUsable(r.function(fn)) != "" {
+		if rt, _ := s.functionResult(r.function(fn)); !resolvedTypeEqual(rt, dst.rt()) {
 			continue
 		}
-		casts = append(casts, hostCastEntry{source: src, target: dst, fn: fn, context: d.Context})
+		ssig, sok := src.sig()
+		dsig, dok := dst.sig()
+		if !sok || !dok {
+			srt, drt := src.rt(), dst.rt()
+			catalog = append(catalog, hostCastEntry{source: noSig, target: noSig, fn: fn, context: d.Context, srcRT: &srt, dstRT: &drt})
+			continue
+		}
+		if _, ok := r.lookupCast(ssig, dsig); ok {
+			continue
+		}
+		casts = append(casts, hostCastEntry{source: ssig, target: dsig, fn: fn, context: d.Context})
 	}
 	r.casts = casts
+	r.catalogCasts = catalog
 	r.castIndex, r.builtinCastTargets = nil, nil
 	r.indexCasts()
 }
@@ -571,4 +714,45 @@ func parseSigText(t hostSigType, text string) (Value, error) {
 		return Value{}, err
 	}
 	return node.eval(nil, &evalEnv{}, newMeter())
+}
+
+// parseDefText reads text as a value of definition type t (an aggregate's INITCOND): a signature
+// type as parseSigText does, else by the type's input (enum_in, record_in, array_in, range_in), a
+// domain by its base's, in UTC as parseSigText.
+func (s *snapshot) parseDefText(t defType, text string) (Value, error) {
+	if sig, ok := t.sig(); ok {
+		return parseSigText(sig, text)
+	}
+	if t.b.domain != "" && !t.b.domainArray {
+		if sig, ok := sigOfResolved(t.rt()); ok {
+			return parseSigText(sig, text)
+		}
+	}
+	iz := &inputZone{zone: zoneRef{Fixed: true}}
+	if t.b.dt.IsRange() {
+		elem, _ := t.b.dt.RangeElement()
+		desc, ok := rangeForElement(elem.Scalar)
+		if !ok {
+			return Value{}, newError(FeatureNotSupported, "an initial condition of type "+t.sp+" is not supported")
+		}
+		node, _, err := coerceStringToRangeExpr(text, desc, iz)
+		if err != nil {
+			return Value{}, err
+		}
+		return node.eval(nil, &evalEnv{}, newMeter())
+	}
+	return coerceArrayElementText(text, resolveColType(t.b.dt, s.types, s.enums), iz)
+}
+
+// resolvedTypesEqual reports two type lists equal position by position.
+func resolvedTypesEqual(a, b []resolvedType) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !resolvedTypeEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
 }

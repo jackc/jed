@@ -1461,7 +1461,7 @@ host-types.md §8) — a `varbytes` host type is a `bytea`.
 > (format v76, catalog group 11) with its kernel's name and version; the file opens without the
 > kernel and a call of the function is `XX002`. Operators, aggregates and casts are defined the same
 > way (D12b, format v77: `CREATE OPERATOR`, `CREATE AGGREGATE`, `CREATE CAST … WITH FUNCTION`) over
-> built-in and host types, bound after the preloaded `RegisterOperator`, `RegisterAggregate` and
+> built-in, host and the database's own types, bound after the preloaded `RegisterOperator`, `RegisterAggregate` and
 > `RegisterCast` entries and held to their rules. Model B survives as the preloaded tier.
 
 The two moving parts, and how they stay separate:

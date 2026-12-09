@@ -41,8 +41,9 @@ SELECT g, s1(x), s2(x) FROM t GROUP BY g;
   is `NULL`, without calling the final function.
 - `INITCOND` is read as a string literal of the state type, so a host type's input syntax works.
   A `timestamptz` without a zone reads as UTC.
-- The argument and state types are built-in and application (host) types; an array or a database's
-  own enum, composite or domain type is not supported yet (`0A000`).
+- The argument and state types may be built-in or application (host) types, the database's own
+  enums, composite types, domains and table row types, or arrays of these. A domain state's
+  `INITCOND` must satisfy the domain's constraints (`23514`).
 
 An aggregate works wherever a built-in one does: `GROUP BY`, `HAVING`, `FILTER (WHERE …)`
 and `ORDER BY` inside the call. Each row charges the transition function's cost, and the final

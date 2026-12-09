@@ -538,6 +538,9 @@ func slotConversion(reg *hostRegistry, sl hostSlot, a callArg) (cost int, target
 		}
 		// An array whose elements widen implicitly fills an array slot (PostgreSQL's implicit array
 		// coercion over the element's implicit cast), at the element conversion's cost.
+		if hc := reg.catalogCast(a.ty, *sl.ctype, CastImplicit); hc != nil {
+			return hostCastCost, *sl.ctype, hc, false, true
+		}
 		if sl.ctype.kind == rtArray && a.ty.kind == rtArray {
 			if st, ok := resolvedToScalar(*a.ty.elem); ok {
 				to, tok := resolvedToScalar(*sl.ctype.elem)
@@ -553,6 +556,12 @@ func slotConversion(reg *hostRegistry, sl hostSlot, a callArg) (cost int, target
 	own, ok := a.src.sig()
 	if ok && own.equal(sl.sig) {
 		return 0, sl.sig.resolved(), nil, true, true
+	}
+	if !ok && a.src.kind == argTyped && a.src.host == nil {
+		if hc := reg.catalogCast(a.ty, sl.sig.resolved(), CastImplicit); hc != nil {
+			return hostCastCost, sl.sig.resolved(), hc, false, true
+		}
+		return 0, resolvedType{}, nil, false, false
 	}
 	if sl.sig.isHost() || a.src.host != nil {
 		if !ok {
@@ -856,7 +865,7 @@ func adoptGeneric(s *scope, fc *funcCallExpr, fn *hostFuncEntry, b genericBindin
 			ctys[i] = t
 		case b.casts[i] != nil:
 			rargs[i] = hostCastNode(reg, b.casts[i], rargs[i])
-			ctys[i] = b.casts[i].target.resolved()
+			ctys[i] = b.casts[i].targetType()
 			noteHostCall(params, reg, b.casts[i].fn)
 		case a.numericLiteral() && !resolvedTypeEqual(a.ty, target) && target.kind != rtDecimal:
 			// A bare numeric constant is re-resolved in its target type (literal adaptation).

@@ -148,11 +148,12 @@ CREATE AGGREGATE bad(text) (SFUNC = glued, STYPE = text, FINALFUNC = described)
 statement error 0A000
 CREATE AGGREGATE bad(text) (SFUNC = glued, STYPE = text, FINALFUNC = echoed)
 
-# A database's own type is no argument or state type (0A000).
+# An enum argument takes a transition function over it (42883: glued takes text, text), as in
+# PostgreSQL; ddl/create_definition_types_jed.test covers aggregates over a database's types.
 statement ok
 CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
 
-statement error 0A000
+statement error 42883
 CREATE AGGREGATE bad(mood) (SFUNC = glued, STYPE = text)
 
 # A preloaded aggregate's name and argument types are taken (42723), and it is the system's (2BP01).

@@ -150,7 +150,7 @@ SELECT !# o FROM a WHERE id = 7
 ----
 7
 
-# ---- a database's own type is no operand type ----------------------------------------------------------
+# ---- a prefix operator over a database's own type ------------------------------------------------------
 
 statement ok
 CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
@@ -158,5 +158,13 @@ CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
 statement ok
 CREATE FUNCTION mood_label(mood) RETURNS text LANGUAGE internal AS 'jed.example/layouts.label_of'
 
-statement error 0A000
+statement ok
 CREATE OPERATOR !# (FUNCTION = mood_label, RIGHTARG = mood)
+
+# The enum operand takes the new operator; the ord16 operand keeps the host one.
+# types: text, i64
+query TI nosort
+SELECT !# 'ok'::mood, !# o FROM a WHERE id = 7
+----
+label:ok
+7

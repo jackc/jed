@@ -295,6 +295,16 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	sigOf := func(id int) []hostSigType { return reg.aggregate(id).argTypes }
 	id, ok := hostExactSigMatch(sigOf, ids, tys)
 	if !ok {
+		// A database aggregate over a database type, an array or a range matches its arguments'
+		// types exactly (builtin-registration.md D12b).
+		for _, cand := range ids {
+			if a := reg.aggregate(cand); a.argRTs != nil && resolvedTypesEqual(a.argRTs, tys) {
+				id, ok = cand, true
+				break
+			}
+		}
+	}
+	if !ok {
 		chosen, _, matched, err := matchCoerced(s, fc, ids, sigOf, nil, false, false, rargs, tys, sub, params, nil)
 		if err != nil {
 			return nil, nil, resolvedType{}, nil, err
@@ -314,8 +324,8 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	}
 	h := reg.aggregate(id)
 	if fc.Distinct {
-		for _, t := range h.argTypes {
-			if err := rejectJSONDistinct(t.resolved()); err != nil {
+		for _, t := range h.argResolved() {
+			if err := rejectJSONDistinct(t); err != nil {
 				return nil, nil, resolvedType{}, nil, err
 			}
 		}
@@ -326,7 +336,7 @@ func resolveHostAggregate(s *scope, fc *funcCallExpr, sub *aggCtx, params *param
 	if len(rargs) > 1 {
 		operand = &rExpr{kind: reRow, sargs: rargs}
 	}
-	return operand, rargs, h.result.resolved(), h, nil
+	return operand, rargs, h.resultType(), h, nil
 }
 
 // rejectJSONDistinct: DISTINCT de-duplicates an aggregate's argument by equality, and json has none
@@ -1647,7 +1657,7 @@ func convertAggregateArgs(s *scope, name string, args []*rExpr, tys []resolvedTy
 		if cargs == nil {
 			cargs, ctys = slices.Clone(args), slices.Clone(tys)
 		}
-		cargs[i], ctys[i] = hostCastNode(reg, c, args[i]), c.target.resolved()
+		cargs[i], ctys[i] = hostCastNode(reg, c, args[i]), c.targetType()
 	}
 	if cargs == nil {
 		return nil, nil, false

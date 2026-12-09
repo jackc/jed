@@ -1863,6 +1863,32 @@ type hostCastEntry struct {
 	source, target hostSigType
 	fn             int // the host function id
 	context        CastContext
+	// srcRT and dstRT are a catalog cast's source and target (hostRegistry.catalogCasts), whose
+	// signature types are noSig; nil for a registered cast.
+	srcRT, dstRT *resolvedType
+}
+
+// targetType is the type the cast converts to.
+func (c *hostCastEntry) targetType() resolvedType {
+	if c.dstRT != nil {
+		return *c.dstRT
+	}
+	return c.target.resolved()
+}
+
+// catalogCast is a database's catalog cast from from to to that applies in context ctx (an
+// assignment cast in an assignment, an implicit one anywhere), or nil (builtin-registration.md D12b).
+func (r *hostRegistry) catalogCast(from, to resolvedType, ctx CastContext) *hostCastEntry {
+	if r == nil {
+		return nil
+	}
+	for i := range r.catalogCasts {
+		c := &r.catalogCasts[i]
+		if c.context >= ctx && resolvedTypeEqual(*c.srcRT, from) && resolvedTypeEqual(*c.dstRT, to) {
+			return c
+		}
+	}
+	return nil
 }
 
 // hostOperatorEntry is a registered host operator (extensibility.md §4.2.2) with its declared

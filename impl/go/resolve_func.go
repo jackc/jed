@@ -4872,6 +4872,7 @@ type argSource struct {
 	scalar   scalarType     // argTyped: the value's scalar type (when isScalar)
 	scalarOK bool           // argTyped: false for a container type
 	host     *hostTypeEntry // argTyped: a host type (scalarOK false)
+	rt       resolvedType   // argTyped: the value's type
 	lit      int64          // argIntLiteral: the constant
 }
 
@@ -4885,10 +4886,10 @@ func argSourceOf(e *exprNode, t resolvedType) argSource {
 		return argSource{kind: argDecimalLiteral}
 	}
 	if t.kind == rtHost {
-		return argSource{kind: argTyped, host: t.host}
+		return argSource{kind: argTyped, host: t.host, rt: t}
 	}
 	st, ok := resolvedToScalar(t)
-	return argSource{kind: argTyped, scalar: st, scalarOK: ok}
+	return argSource{kind: argTyped, scalar: st, scalarOK: ok, rt: t}
 }
 
 // sig is a typed source's host signature type; ok=false for an unknown or container argument. A
@@ -5052,6 +5053,17 @@ func scoreHost(reg *hostRegistry, id int, argTypes []hostSigType, srcs []argSour
 		}
 		own, ok := srcs[i].sig()
 		if ok && own.equal(slot) {
+			continue
+		}
+		if !ok && srcs[i].kind == argTyped && srcs[i].host == nil {
+			// A catalog type's value reaches a slot only through a database's implicit catalog cast
+			// (builtin-registration.md D12b).
+			hc := reg.catalogCast(srcs[i].rt, slot.resolved(), CastImplicit)
+			if hc == nil {
+				return coercedCandidate{}, false
+			}
+			c.score += hostCastCost
+			c.casts[i] = hc
 			continue
 		}
 		if slot.isHost() || srcs[i].host != nil {
@@ -5235,7 +5247,7 @@ func matchCoerced(s *scope, fc *funcCallExpr, hostIDs []int, sigOf hostSigsOf, g
 	for i := range chosen.targets {
 		if chosen.casts != nil && chosen.casts[i] != nil {
 			rargs[i] = hostCastNode(reg, chosen.casts[i], rargs[i])
-			ctys[i] = chosen.casts[i].target.resolved()
+			ctys[i] = chosen.casts[i].targetType()
 			noteHostCall(params, reg, chosen.casts[i].fn)
 			continue
 		}

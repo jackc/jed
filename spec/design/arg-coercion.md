@@ -288,6 +288,8 @@ column was `42883`; the pass gives them the same implicit conversions built-ins 
   scored set and the built-in-first tie rule then apply as for any candidate. A database's
   implicit cast (`CREATE CAST … AS IMPLICIT`, [builtin-registration.md](builtin-registration.md)
   D12b) is such a registered cast, and an assignment cast applies on store as a registered one does.
+  One from a database type (an enum, composite, table row type, or an array) is a catalog cast,
+  matched by type: it converts an argument of a host function or operator, not of a built-in one.
 - **Unknown arguments among host candidates** are narrowed by category and preferred type
   ([host-types.md §6.2](host-types.md)), PostgreSQL's `func_select_candidate` rule, in place of
   §9.1 step 3's family rule; built-in candidates keep §9.1's rule.

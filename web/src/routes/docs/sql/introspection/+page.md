@@ -36,7 +36,7 @@ The `jed_` catalog relations describe a database *from SQL*. They are ordinary r
 relations — select from them, filter them, join them — whose rows are computed on the fly from
 the database's catalog. Nothing is stored, so they are always current.
 
-Nine relations ship today:
+Fourteen relations ship today:
 
 - **`jed_tables`** — one row per user table: `name` (the resolved table name: unquoted identifiers are folded to lowercase).
 - **`jed_columns`** — one row per column of every user table and [view](../views/): `table_name`

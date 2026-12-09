@@ -1098,6 +1098,10 @@ type hostRegistry struct {
 	types       []*hostTypeEntry
 	typesByName map[string]*hostTypeEntry
 	casts       []hostCastEntry
+	// catalogCasts are a database's casts whose source or target is no signature type (an enum,
+	// composite or table row type, an array or a range: CREATE CAST, builtin-registration.md D12b),
+	// matched by resolved type (catalogCast). Only a database's registry view has them.
+	catalogCasts []hostCastEntry
 	// castIndex is the cast registry (layout-classes.md §13.9): casts.toml's preloaded entries and
 	// every registered cast, by (source, target) name; built once by indexCasts.
 	castIndex map[castKey]castEntry

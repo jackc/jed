@@ -103,6 +103,12 @@ func noteHostCall(params *paramTypes, reg *hostRegistry, id int) {
 // hostCastNode wraps arg in the registered cast's function call, which is strict whatever the
 // function declares (HostFunction.WithStrict).
 func hostCastNode(reg *hostRegistry, c *hostCastEntry, arg *rExpr) *rExpr {
+	if c.dstRT != nil {
+		fn := reg.function(c.fn)
+		n, _ := genericHostCallNode(reg, c.fn, fn.name, []*rExpr{arg}, fn.argTypes, []resolvedType{*c.srcRT}, *c.dstRT)
+		n.hostCast = true
+		return n
+	}
 	n, _ := hostCallNode(reg, c.fn, reg.function(c.fn).name, []*rExpr{arg}, false)
 	n.hostCast = true
 	return n
@@ -256,6 +262,9 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 	}
 	if id, ok := hostExactMatch(reg, ids, tys); ok {
 		noteHostCall(params, reg, id)
+		if err := coerceDomainArgs(s, reg.function(id), rargs, params); err != nil {
+			return nil, resolvedType{}, false, err
+		}
 		r, t := hostCallNode(reg, id, sym, rargs, true)
 		return r, t, true, completeHostCall(s, params, r, fc.Args)
 	}
@@ -282,6 +291,9 @@ func resolveHostOperatorCall(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx
 			}
 			tys[i] = t
 			noteHostCall(params, reg, id)
+			if err := coerceDomainArgs(s, reg.function(id), rargs, params); err != nil {
+				return nil, resolvedType{}, false, err
+			}
 			r, rt := hostCallNode(reg, id, sym, rargs, true)
 			return r, rt, true, completeHostCall(s, params, r, fc.Args)
 		}
@@ -314,6 +326,9 @@ func resolveHostPrefixOperator(s *scope, sym string, operand exprNode, ag *aggCt
 	rargs, tys := []*rExpr{r0}, []resolvedType{t0}
 	if id, ok := hostExactMatch(reg, ids, tys); ok {
 		noteHostCall(params, reg, id)
+		if err := coerceDomainArgs(s, reg.function(id), rargs, params); err != nil {
+			return nil, resolvedType{}, false, err
+		}
 		r, t := hostCallNode(reg, id, sym, rargs, true)
 		return r, t, true, completeHostCall(s, params, r, fc.Args)
 	}
@@ -780,6 +795,10 @@ func hostOperatorText(sym string, l, r string) string { return fmt.Sprintf("(%s 
 // done=false leaves every other cast to the built-in resolution. A registered cast of the pair
 // wins over the I/O casts.
 func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	// A database's cast over a catalog type (CREATE CAST, builtin-registration.md D12b).
+	if r, t, done, err := resolveCatalogCast(s, e, ag, params); done {
+		return r, t, true, err
+	}
 	// A registered cast between two built-in types (layout-classes.md §13.9 item 5).
 	if r, t, done, err := resolveBuiltinRegisteredCast(s, e, ag, params); done {
 		return r, t, true, err
@@ -809,6 +828,54 @@ func resolveHostCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rEx
 		return hostTypmodNode(node, h, htm, deriveTypmod(s, in), false), t, done, nil
 	}
 	return resolveCastFromHost(s, reg, e, ag, params)
+}
+
+// resolveCatalogCast resolves CAST(x AS T) by a database's catalog cast of the pair (a CREATE CAST
+// whose source or target is an enum, composite or table row type, an array or a range,
+// builtin-registration.md D12b): the cast function's call. As in PostgreSQL, a database cast of the
+// pair wins over jed's own (an I/O cast, an element-wise array cast). done=false leaves the cast to
+// the other resolutions: an untyped literal, NULL or parameter operand (read by the target's input,
+// not cast), a target with a modifier or a domain target, or no catalog cast of the pair, rewinding
+// what the probe collected.
+func resolveCatalogCast(s *scope, e exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	reg := hostRegistryOf(s)
+	if reg == nil || len(reg.catalogCasts) == 0 {
+		return nil, resolvedType{}, false, nil
+	}
+	c := e.Cast
+	if isAdaptableOperand(c.Inner) || c.Inner.Kind == exprParam || c.TypeMod != nil {
+		return nil, resolvedType{}, false, nil
+	}
+	snap := s.catalog.readSnap()
+	sp, err := snap.funcTypeSpelling(c.TypeName, false)
+	if err != nil {
+		return nil, resolvedType{}, false, nil
+	}
+	t, ok := snap.defTypeOf(sp)
+	if !ok || t.b.domain != "" {
+		return nil, resolvedType{}, false, nil
+	}
+	target := t.rt()
+	into := false
+	for i := range reg.catalogCasts {
+		into = into || resolvedTypeEqual(*reg.catalogCasts[i].dstRT, target)
+	}
+	if !into {
+		return nil, resolvedType{}, false, nil
+	}
+	m := markProbe(ag, params)
+	rinner, ity, err := resolve(s, c.Inner, nil, ag, params)
+	if err != nil {
+		rewindProbe(ag, params, m)
+		return nil, resolvedType{}, false, nil
+	}
+	cc := reg.catalogCast(ity, target, CastExplicit)
+	if cc == nil {
+		rewindProbe(ag, params, m)
+		return nil, resolvedType{}, false, nil
+	}
+	noteHostCall(params, reg, cc.fn)
+	return hostCastNode(reg, cc, rinner), target, true, nil
 }
 
 // resolveCastToHost resolves a cast of in to host type h (host-types.md §5): a registered cast of
@@ -907,6 +974,9 @@ func resolveCastFromHost(s *scope, reg *hostRegistry, e exprNode, ag *aggCtx, pa
 // assignment or implicit cast (host-types.md §5.2); ok=false when none applies.
 func hostAssignCast(s *scope, node *rExpr, from, to resolvedType) (*rExpr, bool) {
 	reg := hostRegistryOf(s)
+	if c := reg.catalogCast(from, to, CastAssignment); c != nil {
+		return hostCastNode(reg, c, node), true
+	}
 	src, ok1 := sigOfResolved(from)
 	dst, ok2 := sigOfResolved(to)
 	if reg == nil || !ok1 || !ok2 {
@@ -937,9 +1007,13 @@ func hostAssignToScalar(s *scope, node *rExpr, ty resolvedType, target scalarTyp
 		cast = c
 	} else {
 		// A built-in value stores through a registered cast between two built-in types
-		// (layout-classes.md §13.9 item 5), which exists only for a pair the built-in gate refuses.
+		// (layout-classes.md §13.9 item 5), which exists only for a pair the built-in gate refuses;
+		// a catalog type's value through a database's catalog cast (D12b).
 		reg := hostRegistryOf(s)
-		hc := registeredBuiltinCast(reg, ty, to, CastAssignment)
+		hc := reg.catalogCast(ty, to, CastAssignment)
+		if hc == nil {
+			hc = registeredBuiltinCast(reg, ty, to, CastAssignment)
+		}
 		if hc == nil {
 			return node, ty, false
 		}

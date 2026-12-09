@@ -153,9 +153,13 @@ CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i32, RIGHTARG = i32)
 statement error 42704
 CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64, RIGHTARG = nosuchtype)
 
-# Operand types are built-in and host types: an array is 0A000.
-statement error 0A000
+# An array operand takes a function over the array (42883: add8 takes i64, i64), as in PostgreSQL;
+# a pseudo-type is no operand type (0A000).
+statement error 42883
 CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = i64[], RIGHTARG = i64)
+
+statement error 0A000
+CREATE OPERATOR @@@ (FUNCTION = add8, LEFTARG = anyelement, RIGHTARG = i64)
 
 # An attribute PostgreSQL does not know is 42601 (PostgreSQL warns and ignores it); JOIN, HASHES and
 # MERGES are 0A000.

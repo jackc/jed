@@ -1918,8 +1918,9 @@ func resolveContainerAssignWith(s *scope, colTy dataType, colName string, e expr
 	if colTy.IsComposite() && ty.kind == rtComposite && !ty.comp.named {
 		return nil, positionError(recordCastError(colTy.Comp.Name, ""), exprLocation(e))
 	}
-	if colRT.kind == rtHost && !containerAssignable(ty, colRT) {
-		// A registered assignment or implicit cast converts the value (host-types.md §5.2).
+	if !containerAssignable(ty, colRT) {
+		// A registered assignment or implicit cast converts the value (host-types.md §5.2), as a
+		// database's catalog cast does (builtin-registration.md D12b).
 		if node, ok := hostAssignCast(s, node, ty, colRT); ok {
 			return node, nil
 		}

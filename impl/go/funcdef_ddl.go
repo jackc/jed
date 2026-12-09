@@ -527,8 +527,10 @@ func (s *snapshot) functionsNamingType(name string) []*funcDef {
 // dropTypeFunctions handles the function definitions naming a type a DROP TYPE or DROP DOMAIN
 // drops: 2BP01 under RESTRICT, dropped with their users under CASCADE (D12 item 3).
 func (db *engine) dropTypeFunctions(typeName string, cascade bool) error {
-	defs := db.readSnap().functionsNamingType(typeName)
-	if len(defs) == 0 {
+	snap := db.readSnap()
+	defs := snap.functionsNamingType(typeName)
+	set := snap.definitionsNamingType(typeName)
+	if len(defs) == 0 && set.empty() {
 		return nil
 	}
 	if !cascade {
@@ -536,8 +538,17 @@ func (db *engine) dropTypeFunctions(typeName string, cascade bool) error {
 		for i, d := range defs {
 			lines[i] = "function " + d.display() + " depends on type " + typeName
 		}
+		lines = append(lines, set.dependencyLines(typeName)...)
 		return newError(DependentObjectsStillExist, "cannot drop type "+typeName+" because other objects depend on it").
 			withDetail(strings.Join(lines, "\n")).hinted(hintDropCascade)
+	}
+	// The operators, aggregates and casts naming the type (D12b), then the functions with what
+	// uses them.
+	if err := db.dropDefinitions(set, true); err != nil {
+		return err
+	}
+	if len(defs) == 0 {
+		return nil
 	}
 	return db.dropFunctions(defs, true)
 }
@@ -560,9 +571,16 @@ func (s *snapshot) tableRowTypeFunctions(name string) []*funcDef {
 func (db *engine) dropTableFunctions(tables []string, cascade bool) error {
 	var defs []*funcDef
 	var lines []string
+	var set defSet
 	first := ""
 	seen := map[string]bool{}
 	for _, name := range tables {
+		ts := db.readSnap().tableRowTypeDefinitions(name)
+		if !ts.empty() && first == "" {
+			first = name
+		}
+		set.ops, set.aggs, set.casts = append(set.ops, ts.ops...), append(set.aggs, ts.aggs...), append(set.casts, ts.casts...)
+		lines = append(lines, ts.dependencyLines(name)...)
 		for _, d := range db.readSnap().tableRowTypeFunctions(name) {
 			if seen[d.key()] {
 				continue
@@ -575,12 +593,19 @@ func (db *engine) dropTableFunctions(tables []string, cascade bool) error {
 			lines = append(lines, "function "+d.display()+" depends on type "+name)
 		}
 	}
-	if len(defs) == 0 {
+	set.dedupe()
+	if len(defs) == 0 && set.empty() {
 		return nil
 	}
 	if !cascade {
 		return newError(DependentObjectsStillExist, "cannot drop table "+first+" because other objects depend on it").
 			withDetail(strings.Join(lines, "\n")).hinted(hintDropCascade)
+	}
+	if err := db.dropDefinitions(set, true); err != nil {
+		return err
+	}
+	if len(defs) == 0 {
+		return nil
 	}
 	return db.dropFunctions(defs, true)
 }

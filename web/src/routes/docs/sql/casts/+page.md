@@ -33,10 +33,11 @@ several definitions is ambiguous (`42725`). The **context** says where the cast 
   implicit cast does.
 
 A cast between two types that already have one (built in, preloaded by the application, or the
-database's) is `42710`, and an implicit cast between two built-in types is `0A000`. The types are
-built-in and application (host) types; an array or a database's own enum, composite or domain type
-is not supported yet (`0A000`). The function must be one with a callback (an application's) rather
-than one of jed's engine kernels (`0A000`). `WITHOUT FUNCTION` and `WITH INOUT` are `0A000`.
+database's) is `42710`, and an implicit cast between two built-in types is `0A000`. The types may
+be built-in or application (host) types, the database's own enums, composite types, domains and
+table row types, or arrays of these. As in PostgreSQL, a cast to or from a domain is created but
+never applied: a domain value converts as its base type does. The function must be one with a
+callback (an application's) rather than one of jed's engine kernels (`0A000`). `WITHOUT FUNCTION` and `WITH INOUT` are `0A000`.
 
 ## DROP CAST
 

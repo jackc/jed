@@ -221,7 +221,9 @@ CREATE CAST (i64 AS ord16) WITH INOUT
 statement ok
 CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
 
-statement error 0A000
+# The function must take the source (42P17, as PostgreSQL); casts over a database's types:
+# ddl/create_definition_types_jed.test.
+statement error 42P17
 CREATE CAST (mood AS i64) WITH FUNCTION json_size(json)
 
 # DROP CAST: 42704 for no such cast (IF EXISTS skips it, an unknown type too); a preloaded cast is

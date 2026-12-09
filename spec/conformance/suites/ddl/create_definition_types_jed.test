@@ -1,0 +1,308 @@
+# Operators, aggregates and casts over a database's own types (spec/design/builtin-registration.md
+# D12 item 7, step D12b): a domain, an enum, a composite type, a table's row type and arrays take part
+# as CREATE FUNCTION's signature types do.
+# The functions name jed kernels, so the oracle cannot run the file. Its rows were checked by hand
+# against PostgreSQL 18 (jed_oracle, 2026-12-09) with stand-ins: int8pl and int8um for the domain
+# functions, enum_larger for later, SQL functions over enum_out and record_out for label_of and
+# pair_text. Every result, error and 2BP01 matches, except the refused ALTER TABLE RENAME, which
+# follows D12a (PostgreSQL renames the table under the operator).
+# requires: ddl.create_operator, ddl.create_aggregate, ddl.create_cast, ddl.create_function, ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, query.order_by, query.aggregates, types.i32, types.i64, types.text, types.enum, types.composite, types.domain, types.array, host.typed_kernels
+# load-extension: layouts
+
+# ---- a domain ---------------------------------------------------------------------------------------------
+
+statement ok
+CREATE DOMAIN posint AS i64 CHECK (VALUE > 0)
+
+statement ok
+CREATE FUNCTION padd(posint, posint) RETURNS posint LANGUAGE internal AS 'int64_add'
+
+statement ok
+CREATE FUNCTION pneg(posint) RETURNS i64 LANGUAGE internal AS 'int64_neg'
+
+statement ok
+CREATE OPERATOR ### (FUNCTION = padd, LEFTARG = posint, RIGHTARG = posint)
+
+statement ok
+CREATE OPERATOR !! (FUNCTION = pneg, RIGHTARG = posint)
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a posint, b i64)
+
+statement ok
+INSERT INTO t VALUES (1, 2, 3), (2, 5, NULL), (3, 7, -1)
+
+# types: i32, i64, i64
+query III nosort
+SELECT id, a ### a, !! a FROM t ORDER BY id
+----
+1
+4
+-2
+2
+10
+-5
+3
+14
+-7
+
+# An i64 operand is coerced to the domain, its CHECK included (23514 for -1).
+# types: i32, i64
+query II nosort
+SELECT id, a ### b FROM t WHERE id < 3 ORDER BY id
+----
+1
+5
+2
+NULL
+
+statement error 23514
+SELECT id, a ### b FROM t ORDER BY id
+
+statement ok
+CREATE AGGREGATE psum(posint) (SFUNC = padd, STYPE = posint)
+
+statement ok
+CREATE AGGREGATE psum2(posint) (SFUNC = padd, STYPE = posint, INITCOND = '10')
+
+# types: i64, i64
+query II nosort
+SELECT psum(a), psum2(a) FROM t
+----
+14
+24
+
+# The initial condition is read by the domain's input, its CHECK included (23514, as PostgreSQL).
+statement error 23514
+CREATE AGGREGATE pbad(posint) (SFUNC = padd, STYPE = posint, INITCOND = '0')
+
+# A cast from a domain is created and ignored, as PostgreSQL ignores it ("cast will be ignored because
+# the source data type is a domain"): the domain's value converts as its base's does, not doubled.
+statement ok
+CREATE DOMAIN small AS i32 CHECK (VALUE < 100)
+
+statement ok
+CREATE FUNCTION tw(small) RETURNS i64 LANGUAGE internal AS 'jed.example/layouts.twice'
+
+statement ok
+CREATE CAST (small AS i64) WITH FUNCTION tw(small)
+
+# types: i64, i64
+query II nosort
+SELECT CAST(3::small AS i64), tw(3)
+----
+3
+6
+
+# types: text, text, text
+query TTT nosort
+SELECT source, target, function FROM jed_casts
+----
+small
+i64
+tw
+
+# ---- an enum ----------------------------------------------------------------------------------------------
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE FUNCTION m2(mood, mood) RETURNS mood LANGUAGE internal AS 'jed.example/layouts.later'
+
+statement ok
+CREATE AGGREGATE mmax(mood) (SFUNC = m2, STYPE = mood)
+
+statement ok
+CREATE AGGREGATE mmax2(mood) (SFUNC = m2, STYPE = mood, INITCOND = 'ok')
+
+statement ok
+CREATE TABLE e (id i32 PRIMARY KEY, m mood)
+
+statement ok
+INSERT INTO e VALUES (1, 'sad'), (2, 'happy'), (3, NULL)
+
+# types: mood, mood
+query TT nosort
+SELECT mmax(m), mmax2(m) FROM e
+----
+happy
+happy
+
+# types: mood
+query T nosort
+SELECT mmax2(m) FROM e WHERE m = 'sad'
+----
+ok
+
+statement ok
+CREATE OPERATOR <^> (FUNCTION = m2, LEFTARG = mood, RIGHTARG = mood, COMMUTATOR = <^>)
+
+# An untyped literal operand takes the other operand's type.
+# types: mood, mood
+query TT nosort
+SELECT 'sad'::mood <^> 'ok'::mood, m <^> 'ok' FROM e ORDER BY id
+----
+ok
+ok
+ok
+happy
+ok
+NULL
+
+# A cast from an enum through a function wins over the I/O cast, as in PostgreSQL, and an
+# assignment cast stores the enum into a text column.
+statement ok
+CREATE FUNCTION lbl(mood) RETURNS text LANGUAGE internal AS 'jed.example/layouts.label_of'
+
+statement ok
+CREATE CAST (mood AS text) WITH FUNCTION lbl(mood) AS ASSIGNMENT
+
+# types: text, text
+query TT nosort
+SELECT CAST(m AS text), m::text FROM e ORDER BY id
+----
+label:sad
+label:sad
+label:happy
+label:happy
+NULL
+NULL
+
+statement ok
+CREATE TABLE et (id i32 PRIMARY KEY, s text)
+
+statement ok
+INSERT INTO et VALUES (1, (SELECT m FROM e WHERE id = 2))
+
+# types: text
+query T nosort
+SELECT s FROM et
+----
+label:happy
+
+# ---- a composite type and an implicit cast ----------------------------------------------------------------
+
+statement ok
+CREATE TYPE pair AS (x i32, y text)
+
+statement ok
+CREATE FUNCTION ptxt(pair) RETURNS text LANGUAGE internal AS 'jed.example/layouts.pair_text'
+
+statement ok
+CREATE FUNCTION shout(text) RETURNS text LANGUAGE internal AS 'text_upper'
+
+# Without a cast a pair is no text argument (42883).
+statement error 42883
+SELECT shout(ROW(1, 'a')::pair)
+
+statement ok
+CREATE CAST (pair AS text) WITH FUNCTION ptxt(pair) AS IMPLICIT
+
+# types: text
+query T nosort
+SELECT shout(ROW(1, 'a')::pair)
+----
+(1,A)
+
+# ---- a table's row type -----------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE pt (x i32, y text)
+
+statement ok
+INSERT INTO pt VALUES (2, 'b')
+
+statement ok
+CREATE FUNCTION prow(pt) RETURNS text LANGUAGE internal AS 'jed.example/layouts.pair_text'
+
+statement ok
+CREATE OPERATOR <#> (FUNCTION = prow, RIGHTARG = pt)
+
+# types: text
+query T nosort
+SELECT <#> r FROM pt r
+----
+(2,b)
+
+statement error 0A000
+ALTER TABLE pt RENAME TO pt2
+
+statement error 2BP01
+DROP TABLE pt
+
+# ---- arrays -----------------------------------------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION pa(text, text[]) RETURNS text LANGUAGE internal AS 'jed.example/layouts.prefix_all'
+
+statement ok
+CREATE AGGREGATE cat_arrays(text[]) (SFUNC = pa, STYPE = text, INITCOND = '>')
+
+# types: text
+query T nosort
+SELECT cat_arrays(v ORDER BY v) FROM (VALUES (ARRAY['c']), (ARRAY['a', 'b']), (NULL)) AS q(v)
+----
+>{a,b}{c}
+
+# ---- introspection ----------------------------------------------------------------------------------------
+
+# types: text
+query T nosort
+SELECT definition FROM jed_operators ORDER BY name
+----
+CREATE OPERATOR !! (FUNCTION = pneg, RIGHTARG = posint)
+CREATE OPERATOR ### (FUNCTION = padd, LEFTARG = posint, RIGHTARG = posint)
+CREATE OPERATOR <#> (FUNCTION = prow, RIGHTARG = pt)
+CREATE OPERATOR <^> (FUNCTION = m2, LEFTARG = mood, RIGHTARG = mood, COMMUTATOR = <^>)
+
+# ---- dependencies ---------------------------------------------------------------------------------------
+
+statement ok
+DROP TABLE e
+
+statement ok
+DROP TABLE et
+
+# The functions, operator, aggregates and cast name mood: 2BP01; CASCADE drops them all.
+statement error 2BP01
+DROP TYPE mood
+
+statement ok
+DROP TYPE mood CASCADE
+
+# types: i64, i64, i64
+query III nosort
+SELECT (SELECT count(*) FROM jed_operators WHERE name = '<^>'), (SELECT count(*) FROM jed_aggregates WHERE state_type = 'mood'), (SELECT count(*) FROM jed_casts WHERE source = 'mood')
+----
+0
+0
+0
+
+# A cast from a domain names it: 2BP01, and CASCADE drops it with its function.
+statement error 2BP01
+DROP DOMAIN small
+
+statement ok
+DROP DOMAIN small CASCADE
+
+# types: text
+query T nosort
+SELECT source FROM jed_casts
+----
+pair
+
+statement ok
+DROP TABLE pt CASCADE
+
+statement ok
+DROP TABLE t
+
+statement ok
+DROP DOMAIN posint CASCADE
+
+# types: i64
+query I nosort
+SELECT count(*) FROM jed_operators
+----
+0
