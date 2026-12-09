@@ -56,7 +56,7 @@ internal struct PreparedAccessPlan {
         case intervals(Intervals)
         case gist(CatalogIndex, [GistScanPlan.Component], [ResolvedExpression])
         case gin(CatalogIndex, Int, Int, [GinPredicate])
-        case ginAcross([(CatalogIndex, Int, Int, GinPredicate)])
+        case ginAcross([(CatalogIndex, Int, Int, GinPredicate)], Bool)
     }
     let domain: SQLText
     let table: SQLText
@@ -71,7 +71,7 @@ internal struct PreparedAccessPlan {
         case .primaryIntervals(let value), .orderedIntervals(let value, _): path = .intervals(Intervals(value))
         case .gist(let value): path = .gist(value.index, value.components, value.partialConjuncts)
         case .gin(let value):
-            if let parts = value.parts { path = .ginAcross(parts.map { ($0.index, $0.column, $0.keyOrdinal, $0.arm) }) }
+            if let parts = value.parts { path = .ginAcross(parts.map { ($0.index, $0.column, $0.keyOrdinal, $0.arm) }, value.combined) }
             else { path = .gin(value.index, value.column, value.keyOrdinal, value.arms) }
         }
     }
@@ -102,10 +102,12 @@ internal struct PreparedAccessPlan {
             current = .gist(GistScanPlan(index: definition, tree: tree, components: components, partialConjuncts: partial))
         case .gin(let definition, let column, let ordinal, let arms):
             current = .gin(GinScanPlan(index: definition, store: try index(definition.name), column: column, keyOrdinal: ordinal, arms: arms))
-        case .ginAcross(let parts):
-            current = .gin(GinScanPlan(parts: try parts.map {
+        case .ginAcross(let parts, let combined):
+            var plan = GinScanPlan(parts: try parts.map {
                 GinScanPlan.Part(index: $0.0, store: try index($0.0.name), column: $0.1, keyOrdinal: $0.2, arm: $0.3)
-            }))
+            })
+            plan.combined = combined
+            current = .gin(plan)
         }
         return ScanCandidate(path: current, table: table, store: store, snapshot: snapshot, predicate: predicate, check: check)
     }

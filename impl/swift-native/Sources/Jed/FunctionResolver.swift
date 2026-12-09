@@ -378,10 +378,13 @@ internal enum FunctionResolver {
     /// DELETE marks them before choosing its access path; execution marks
     /// them outside a nested WITH (cost.md "Subqueries").
     static func isConstant(_ expression: ResolvedExpression) -> Bool { isConstant(expression, subqueries: false) }
-    static func isConstant(_ expression: ResolvedExpression, subqueries: Bool) -> Bool {
-        func isConstant(_ expression: ResolvedExpression) -> Bool { FunctionResolver.isConstant(expression, subqueries: subqueries) }
+    /// `outer` admits an enclosing query's (or an INL sibling's) column, fixed
+    /// for one evaluation of the operand (gin.md §6/§6.1).
+    static func isConstant(_ expression: ResolvedExpression, subqueries: Bool, outer: Bool = false) -> Bool {
+        func isConstant(_ expression: ResolvedExpression) -> Bool { FunctionResolver.isConstant(expression, subqueries: subqueries, outer: outer) }
         switch expression.node {
         case .constant, .parameter: return true
+        case .outerColumn: return outer
         case .subquery(let query):
             guard subqueries, !query.correlated else { return false }
             if case .membership(_, _, _, _, let operand) = query.kind { return isConstant(operand) }

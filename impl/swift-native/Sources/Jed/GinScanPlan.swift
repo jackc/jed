@@ -15,11 +15,15 @@ internal struct GinPredicate {
             return nil
         }
         func source(_ expression: ResolvedExpression) -> Bool {
-            // A join probe may read one bare earlier column. Constructed
-            // sibling expressions remain residual, even when row independent
-            // after binding that particular outer row.
-            if allowOuter { if case .outerColumn = expression.node { return true }; return false }
-            return FunctionResolver.isConstant(expression, subqueries: subqueryOperands)
+            // A join probe's operand is an expression over earlier siblings that
+            // reads at least one of them (gin.md §6.1); otherwise an operand may
+            // read an enclosing query's columns, fixed per execution (§6).
+            if allowOuter {
+                var reads = false
+                StoredExpressionDependencies.walk([expression]) { if case .outerColumn = $0.node { reads = true } }
+                return reads && FunctionResolver.isConstant(expression, subqueries: false, outer: true)
+            }
+            return FunctionResolver.isConstant(expression, subqueries: subqueryOperands, outer: true)
         }
         func result(_ key: ResolvedExpression, _ value: ResolvedExpression, operation: String, member: Bool = false) -> GinPredicate? {
             guard let ordinal = column(key), source(value), let opclass = try? GinOpclass(type: types[ordinal]) else { return nil }
@@ -122,8 +126,10 @@ internal struct GinScanPlan {
     let column: Int
     let keyOrdinal: Int
     let arms: [GinPredicate]
-    /// Non-nil for a multi-arm bound across indexes or key columns.
+    /// Non-nil for a multi-arm bound across indexes or key columns, or for a
+    /// combined multi-column AND bound when `combined` (gin.md §4.4/§6.3).
     var parts: [Part]? = nil
+    var combined = false
     var columns: [Int] { Self.keyColumns(index) }
     static func keyColumns(_ index: CatalogIndex) -> [Int] {
         index.keys.compactMap { if case .column(let ordinal) = $0 { return ordinal }; return nil }
@@ -184,12 +190,25 @@ internal struct GinScanPlan {
         let columns = index.keys.compactMap { if case .column(let ordinal) = $0 { return ordinal }; return nil }
         guard columns.count == index.keys.count else { return nil }
         let conjuncts = QueryEstimate.conjuncts(predicate)
+        // Every key column's first accelerable conjunct, in key order: one is the
+        // ordinary bound, two or more one combined gather (gin.md §4.4). A sibling
+        // probe tries each key column alone.
+        var matched: [Part] = []
         for ordinal in columns.indices {
             for conjunct in conjuncts {
                 if let arm = GinPredicate.match(conjunct, columns: [columns[ordinal]], types: types, allowOuter: allowOuter, subqueryOperands: subqueryOperands) {
-                    return GinScanPlan(index: index, store: store, column: columns[ordinal], keyOrdinal: ordinal, arms: [arm])
+                    if allowOuter { return GinScanPlan(index: index, store: store, column: columns[ordinal], keyOrdinal: ordinal, arms: [arm]) }
+                    matched.append(Part(index: index, store: store, column: columns[ordinal], keyOrdinal: ordinal, arm: arm))
+                    break
                 }
             }
+        }
+        if matched.count == 1 {
+            return GinScanPlan(index: index, store: store, column: matched[0].column, keyOrdinal: matched[0].keyOrdinal, arms: [matched[0].arm])
+        }
+        if matched.count > 1 {
+            var plan = GinScanPlan(parts: matched); plan.combined = true
+            return plan
         }
         guard !allowOuter else { return nil } // sibling disjunctions are outside the frozen INL grammar
         for ordinal in columns.indices {
@@ -219,6 +238,23 @@ internal struct GinScanPlan {
             let index = try GinIndex(tree: store.tree)
             return try queries(context).map { ($0, index) }
         }
+        if combined {
+            // Each column's terms in key order: a provably-empty column empties the
+            // bound, a full-scan column bounds nothing; the rest join under one AND.
+            var trees: [GinQueryTree] = [], empty = false
+            for part in parts {
+                switch try part.arm.query(context) {
+                case .empty: empty = true
+                case .fullScan: continue
+                case .gather(let tree): trees.append(try tree.tagged(column: part.keyOrdinal, columnCount: part.index.keys.count))
+                }
+            }
+            let index = try GinIndex(tree: store.tree)
+            if empty { return [(.empty, index)] }
+            guard !trees.isEmpty else { return [(.fullScan, index)] }
+            guard let tree = GinQueryTree.all(trees).normalized() else { return [(.empty, index)] }
+            return [(.gather(tree), index)]
+        }
         var result: [(GinQuery, GinIndex)] = []
         for part in parts {
             let query = try part.arm.query(context), index = try GinIndex(tree: part.store.tree)
@@ -237,6 +273,7 @@ internal struct GinScanPlan {
     }
 
     func estimate(parameters: [SQLValue]?, table: CatalogTable, snapshot: DomainSnapshot, planningProbe: PlanningProbe? = nil) throws -> PlanEstimate {
+        if let parts, combined { return try Self.estimateCombined(parts, parameters: parameters, table: table, snapshot: snapshot, planningProbe: planningProbe) }
         if let parts { return try Self.estimateAcross(parts, parameters: parameters, table: table, snapshot: snapshot, planningProbe: planningProbe) }
         let nodes = Int64(store.tree.nodeCount), height = Int64(store.tree.height)
         let tableHeight = Int64(snapshot.tables[table.name]?.tree.height ?? 0)
@@ -258,6 +295,43 @@ internal struct GinScanPlan {
             pages = statistics.pages(indexNodes: nodes, indexHeight: height,
                 totalEntries: GinEstimate.totalEntries(columns: columns, table: table, snapshot: snapshot))
         } else { pages = rows == 0 ? 0 : min(nodes, max(height, structural(nodes))) }
+        let gather = saturatingAdd(pages, entries)
+        let work = CandidateEstimate(kind: .gin, scanRows: rows, outputRows: rows,
+            accessPages: pages, tableHeight: tableHeight, accessWork: entries)
+        return PlanEstimate(rows: rows, cost: work.cost,
+            logicalRows: table.rowCount, prefix: .init(scanPages: gather, minimumScanPages: height,
+                pointFetchPagesPerRow: tableHeight, pagePolicy: .retained))
+    }
+
+    /// gin.md §4.4: the AND fold of the columns' classes in key order, or with
+    /// term statistics on every column their estimates folded like an AND node.
+    private static func estimateCombined(_ parts: [Part], parameters: [SQLValue]?, table: CatalogTable,
+                                         snapshot: DomainSnapshot, planningProbe: PlanningProbe?) throws -> PlanEstimate {
+        let store = parts[0].store, index = parts[0].index
+        let nodes = Int64(store.tree.nodeCount), height = Int64(store.tree.height)
+        let tableHeight = Int64(snapshot.tables[table.name]?.tree.height ?? 0)
+        func structural(_ population: Int64) -> Int64 {
+            parts.reduce(population) { rows, _ in QueryEstimate.fraction("matching", rows: rows) }
+        }
+        var folded: (rows: Int64, entries: Int64)?
+        for part in parts {
+            guard snapshot.catalog.statistics.contains(where: { $0.table == table.name && $0.column == part.column && $0.termEligible && $0.analyzed > 0 }),
+                  let query = try part.arm.knownQuery(parameters: parameters, planningProbe: planningProbe),
+                  let value = GinEstimate.resolve(query, column: part.column, table: table, snapshot: snapshot) else { folded = nil; break }
+            if let current = folded {
+                folded = (QueryEstimate.scale(current.rows, numerator: value.rows, denominator: table.rowCount),
+                          saturatingAdd(current.entries, value.entries))
+            } else { folded = (value.rows, value.entries) }
+        }
+        let rows: Int64, entries: Int64, pages: Int64
+        if let folded {
+            rows = folded.rows; entries = folded.entries
+            let total = GinEstimate.totalEntries(columns: keyColumns(index), table: table, snapshot: snapshot)
+            pages = min(nodes, max(height, QueryEstimate.scale(nodes, numerator: entries, denominator: max(1, total))))
+        } else {
+            rows = structural(table.rowCount); entries = rows
+            pages = rows == 0 ? 0 : min(nodes, max(height, structural(nodes)))
+        }
         let gather = saturatingAdd(pages, entries)
         let work = CandidateEstimate(kind: .gin, scanRows: rows, outputRows: rows,
             accessPages: pages, tableHeight: tableHeight, accessWork: entries)
