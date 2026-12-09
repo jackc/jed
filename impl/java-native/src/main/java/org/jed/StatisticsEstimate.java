@@ -278,6 +278,8 @@ final class StatisticsEstimate {
     }
     /** statistics.md §6.2: the types with a numeric distance interpolate within a histogram bucket. */
     private static boolean interpolating(SqlType type) {
+        // An integer-class host type interpolates as its built-in does; bytes(n) is step-only (format.md v68).
+        if (type.kind() == SqlType.Kind.HOST) return type.hostStorageClass().integer();
         return switch (type.kind()) { case I16, I32, I64, DATE, TIMESTAMP, TIMESTAMPTZ, TIME, DECIMAL -> true; default -> false; };
     }
     /** floor(S × (v − lo) / (hi − lo)) for lo < v < hi, exactly (a 128-bit product; decimals exactly). */
@@ -295,7 +297,7 @@ final class StatisticsEstimate {
         return d.multiply(java.math.BigInteger.valueOf(scaleS)).divide(w).longValueExact();
     }
     private static long numeric(SqlValue value) {
-        return switch (value.type().kind()) { case DATE -> value.asDate(); case TIMESTAMP, TIMESTAMPTZ -> value.asTimestamp(); case TIME -> value.asTime(); default -> value.asInteger(); };
+        return switch (value.type().kind()) { case HOST -> value.hostInt(); case DATE -> value.asDate(); case TIMESTAMP, TIMESTAMPTZ -> value.asTimestamp(); case TIME -> value.asTime(); default -> value.asInteger(); };
     }
     private static java.math.BigInteger unscaled(Decimal value, int scale) {
         java.math.BigInteger digits = new java.math.BigInteger(value.coefficientDigits()).multiply(java.math.BigInteger.TEN.pow(scale - value.scale()));

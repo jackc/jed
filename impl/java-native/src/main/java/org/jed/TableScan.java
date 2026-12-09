@@ -278,6 +278,9 @@ final class TableScan implements AutoCloseable {
                     }
                     resolved = SqlValue.ofInteger(target, resolved.asInteger());
                 }
+                Moved move = moved(resolved, target, op);
+                if (move.value() == null) { if (move.op().equals("none")) return new Bounds(null, null, true); continue; }
+                resolved = move.value(); op = move.op();
                 resolved = keyValue(resolved, target);
                 if (resolved == null) { if (op.equals("=")) return new Bounds(null, null, true); continue; }
                 byte[] encoded = concat(prefix, IndexCollations.key(resolved, collation, meter.environment()));
@@ -425,8 +428,41 @@ final class TableScan implements AutoCloseable {
         if (source.kind() == SqlType.Kind.HOST || target.kind() == SqlType.Kind.HOST) return source.kind() == target.kind() && source.hostType().equals(target.hostType());
         return source.kind() == target.kind() || (source.isInteger() || source.kind() == SqlType.Kind.DECIMAL) && (target.isInteger() || target.kind() == SqlType.Kind.DECIMAL);
     }
+    /**
+     * layout-classes.md §13.7 7i item 6: a range bound from another use of a host type, moved to the
+     * nearest bound the indexed use's class holds. Returns the bound unchanged when it fits; a pair
+     * {value, operator}; {null, "drop"} for a bound that keeps every row; {null, "none"} for none.
+     */
+    record Moved(SqlValue value, String op) {}
+    static Moved moved(SqlValue value, SqlType target, String op) {
+        if (target.kind() != SqlType.Kind.HOST || value.isNull() || value.type().kind() != SqlType.Kind.HOST || !value.type().hostType().equals(target.hostType())) return new Moved(value, op);
+        HostType.HostClass c = target.hostStorageClass();
+        boolean lower = op.startsWith(">");
+        if (c.integer()) {
+            long v = value.hostInt();
+            if (v >= c.min() && v <= c.max()) return new Moved(value, op);
+            boolean below = v < c.min();
+            if (op.equals("=")) return new Moved(null, "none");
+            if (lower) return below ? new Moved(null, "drop") : new Moved(null, "none");
+            return below ? new Moved(null, "none") : new Moved(null, "drop");
+        }
+        if (!c.isBytes()) return new Moved(value, op);
+        byte[] body = value.hostBody(); int n = c.width();
+        if (body.length == n) return new Moved(value, op);
+        if (op.equals("=")) return new Moved(null, "none");
+        byte[] moved = Arrays.copyOf(body, n); boolean shorter = body.length < n;
+        String next = lower ? (shorter ? ">=" : ">") : (shorter ? "<" : "<=");
+        return new Moved(SqlValue.ofHostBytes(target, moved), next);
+    }
     static SqlValue keyValue(SqlValue value, SqlType target) {
         if (value.type().equals(target)) return value;
+        if (target.kind() == SqlType.Kind.HOST) {
+            // Another use of the same host type: the value keys into this use's class only if it fits (7i item 6).
+            if (value.type().kind() != SqlType.Kind.HOST || !value.type().hostType().equals(target.hostType())) return null;
+            HostType.HostClass c = target.hostStorageClass();
+            if (c.integer() && (value.hostInt() < c.min() || value.hostInt() > c.max()) || c.isBytes() && value.hostBody().length != c.width()) return null;
+            return value.relabelHost(target);
+        }
         if (!keyCompatible(value.type(), target)) return null;
         try {
             SqlValue converted = SqlCasts.cast(value, target);

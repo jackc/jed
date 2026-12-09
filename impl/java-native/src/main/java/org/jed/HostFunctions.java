@@ -82,6 +82,11 @@ final class HostFunctions {
         if (value.isNull()) return SqlValue.nullValue(type);
         if (type.isInteger() && value.type().isInteger()) return SqlValue.ofInteger(type, value.asInteger());
         if (value.type().kind() != type.kind()) throw new SqlException("22000", "host function returned the wrong value kind");
+        if (type.kind() == SqlType.Kind.HOST) {
+            // The engine checks a kernel's host result against its class (host-types.md §2.1).
+            if (!value.type().hostType().equals(type.hostType())) throw new SqlException("22000", "host function returned a value of another host type");
+            return type.hostType().checkClass(value.relabelHost(type), type.hostType().hostClass());
+        }
         return value.relabel(type);
     }
     private static int builtinScore(SqlParser.Call syntax, List<ScalarPlan.Expression> arguments) {

@@ -258,14 +258,16 @@ public final class SqlValue {
             return a == b || (Double.isNaN(a) && Double.isNaN(b));
         }
         if (type.kind() == SqlType.Kind.BYTEA) return Arrays.equals((byte[]) payload, (byte[]) value.payload);
-        if (type.kind() == SqlType.Kind.HOST && payload instanceof byte[] mine) return Arrays.equals(mine, (byte[]) value.payload);
+        // A custom-key host type's equality is its key's (host-types.md §2.3).
+        if (type.kind() == SqlType.Kind.HOST && payload instanceof byte[] mine) return Arrays.equals(type.hostType().compareBytes(mine), type.hostType().compareBytes((byte[]) value.payload));
         if (type.kind() == SqlType.Kind.BPCHAR) return Bpchar.strip((String) payload).equals(Bpchar.strip((String) value.payload));
         return bits == value.bits && Objects.equals(payload, value.payload);
     }
 
     @Override public int hashCode() {
         if (isNull) return type.hashCode();
-        int payloadHash = payload instanceof byte[] raw ? Arrays.hashCode(raw)
+        int payloadHash = type.kind() == SqlType.Kind.HOST && payload instanceof byte[] body ? Arrays.hashCode(type.hostType().compareBytes(body))
+            : payload instanceof byte[] raw ? Arrays.hashCode(raw)
             : type.kind() == SqlType.Kind.BPCHAR ? Bpchar.strip((String) payload).hashCode() : Objects.hashCode(payload);
         long hashBits = bits;
         if (type.isFloat()) {

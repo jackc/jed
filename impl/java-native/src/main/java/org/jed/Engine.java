@@ -807,6 +807,8 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         SqlParser.Expr expression = literal != null ? literal : DefaultExpression.unwrap(syntax);
         if (literal != null && literal.kind() == Lexer.Kind.STRING && (type.isInteger() || type.kind() == SqlType.Kind.DECIMAL || type == SqlType.BOOLEAN))
             throw SqlException.typeMismatch("text literal default cannot be assigned to " + type);
+        // A host typmod is applied per row, so its default persists as expression text and is checked when applied (layout-classes.md §13.7 7i item 3).
+        if (type.kind() == SqlType.Kind.HOST && type.hostTypmod() >= 0) { assignment(environment.resolver(), expression, type.hostBase()); return nullLiteral ? null : syntax; }
         ScalarPlan.Expression value = assignment(environment.resolver(), expression, type);
         if (literal != null && literal.kind() == Lexer.Kind.STRING && type == SqlType.DATE && Temporal.clockDate(literal.text())) return syntax;
         if (literal != null && !type.isComposite() && type.kind() != SqlType.Kind.ENUM && !type.hasDomain()) return new SqlParser.StoredValue(value.run(environment.meter()));
@@ -2469,7 +2471,11 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         if (target.isComposite() && source.type().kind() == SqlType.Kind.RECORD) throw CompositeValues.cannotCast();
         if (target.kind() == SqlType.Kind.ARRAY && source.type().kind() == SqlType.Kind.ARRAY && !sameElement(source.type().element(), target.element()) && !(bpcharArray && source.type().element().isString())
             || target.kind() == SqlType.Kind.RANGE && source.type().kind() == SqlType.Kind.RANGE && !source.type().equals(target)) throw SqlException.typeMismatch("array assignment requires the same element type");
-        if (source.type() != SqlType.UNKNOWN && !source.type().equals(target) && !(source.type().isInteger() && target.isInteger())
+        if ((source.type().kind() == SqlType.Kind.HOST || target.kind() == SqlType.Kind.HOST) && source.type() != SqlType.UNKNOWN && !HostCasts.base(source.type()).equals(HostCasts.base(target))) {
+            // host-types.md §5.2: a host assignment needs a registered assignment (or implicit) cast, or a string source's I/O.
+            boolean registered = HostCasts.find(HostCasts.registry(resolver), source.type(), target, HostRegistry.CastContext.ASSIGNMENT) != null;
+            if (!registered && !(target.kind() == SqlType.Kind.HOST && source.type().isString())) throw SqlException.typeMismatch("cannot assign " + source.type() + " to " + target);
+        } else if (source.type() != SqlType.UNKNOWN && !source.type().equals(target) && !(source.type().isInteger() && target.isInteger())
                 && !(source.type().isInteger() && target.kind() == SqlType.Kind.DECIMAL)
                 && !(source.type() == SqlType.F32 && target == SqlType.F64)
                 && !(source.type() == SqlType.JSONB && target == SqlType.JSON)
@@ -2481,6 +2487,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
                 // An array typmod coerces every element as the scalar assignment would (array.md §13).
                 if (target.element().kind() == SqlType.Kind.TEXT && target.element().maxLength() >= 0)
                     for (SqlValue element : value.asArray().elements()) if (!element.isNull()) varcharAssignment(element.asText(), target.element());
+                if (target.element().kind() == SqlType.Kind.HOST) return SqlCasts.assign(value, target, meter);
                 return SqlCasts.cast(value, target, meter);
             }
             if (!value.isNull() && target.kind() == SqlType.Kind.TEXT && target.maxLength() >= 0) {
@@ -2499,12 +2506,14 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
     static SqlType unmodified(SqlType type) {
         return switch (type.kind()) {
             case DECIMAL -> SqlType.DECIMAL; case TEXT -> type.name() == null ? SqlType.TEXT : type; case TIMESTAMP -> SqlType.TIMESTAMP; case TIMESTAMPTZ -> SqlType.TIMESTAMPTZ; case INTERVAL -> SqlType.INTERVAL;
+            case HOST -> type.hostBase();
             default -> type;
         };
     }
     /** Array assignment needs the same element type up to its typmod (array.md §13). */
     private static boolean sameElement(SqlType source, SqlType target) {
         if (source.equals(target)) return true;
+        if (source.kind() == SqlType.Kind.HOST && target.kind() == SqlType.Kind.HOST) return source.hostType().equals(target.hostType());
         return source.kind() == target.kind() && switch (source.kind()) { case DECIMAL, TEXT, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> true; default -> false; };
     }
     /** A varchar(n) assignment: 22001 unless every excess code point is a space. */

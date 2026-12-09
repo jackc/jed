@@ -212,6 +212,9 @@ final class KeyIntervals {
             }
             value = SqlValue.ofInteger(type, value.asInteger());
         }
+        TableScan.Moved move = TableScan.moved(value, type, operator);
+        if (move.value() == null) return move.op().equals("none") ? List.of() : List.of(new Interval(null, null, null));
+        value = move.value(); operator = move.op();
         value = TableScan.keyValue(value, type);
         if (value == null) return operator.equals("=") ? List.of() : List.of(new Interval(null, null, null));
         byte[] key = IndexCollations.key(value, collation, meter.environment()), after = successor(key);

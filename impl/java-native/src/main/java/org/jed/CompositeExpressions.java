@@ -71,6 +71,8 @@ final class CompositeExpressions {
         if (a.kind() == SqlType.Kind.COMPOSITE && b.kind() == SqlType.Kind.COMPOSITE && !a.name().equals(b.name())) throw SqlException.typeMismatch("different named composite types");
         for (int i = 0; i < a.fields().size(); i++) {
             SqlType x = a.fields().get(i).type(), y = b.fields().get(i).type();
+            // A non-comparable host field makes the record non-comparable (host-types.md §2.3).
+            if (!HostTypes.comparable(x) || !HostTypes.comparable(y)) throw new SqlException("42883", "could not identify an equality operator for type " + (HostTypes.comparable(x) ? y : x));
             try { ScalarPlan.compatible(x, y); } catch (SqlException failure) { throw SqlException.typeMismatch("incompatible record fields"); }
         }
     }

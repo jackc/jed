@@ -415,11 +415,13 @@ final class AggregatePlan implements QueryPlan {
             if (call.distinct() && call.args().stream().noneMatch(arg -> arg.equals(key.expression()) || arg instanceof SqlParser.Name a && key.expression() instanceof SqlParser.Name b && a.parts().getLast().equals(b.parts().getLast()) && (a.parts().size() == 1 || b.parts().size() == 1 || a.parts().equals(b.parts())))) throw new SqlException("42P10", "DISTINCT aggregate ORDER BY must appear in argument list");
             ScalarPlan.Expression resolved = input.resolve(key.expression(), null);
             if (resolved.type() == SqlType.JSON) throw new SqlException("42883", "json has no ordering operator");
+            if (!HostTypes.comparable(resolved.type())) throw new SqlException("42883", "could not identify an ordering operator for type " + resolved.type());
             CollationDerivation.requireSort(resolved, key.expression()); orderKeys.add(resolved);
         }
         if (input.outerOnlySince(usage)) throw new SqlException("42803", "outer-level aggregate is not supported");
         SqlType type = operand == null ? SqlType.I64 : operand.type();
         if (call.distinct() && type == SqlType.JSON) throw new SqlException("42883", "json has no equality operator");
+        if (call.distinct() && !HostTypes.comparable(type)) throw new SqlException("42883", "could not identify an equality operator for type " + type);
         SqlType result = switch (call.name()) {
             case "count", "regr_count" -> SqlType.I64;
             case "corr", "covar_pop", "covar_samp", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy", "regr_slope", "regr_intercept", "regr_r2" -> SqlType.F64;

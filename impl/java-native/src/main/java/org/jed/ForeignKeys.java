@@ -99,6 +99,7 @@ final class ForeignKeys {
     private static int action(String name) { return name == null ? 0 : switch (name) { case "restrict" -> 1; case "cascade" -> 2; case "set_null" -> 3; case "set_default" -> 4; default -> 0; }; }
     static boolean comparable(SqlType child, SqlType parent) {
         if (child.equals(parent)) return true;
+        if (child.kind() == SqlType.Kind.HOST || parent.kind() == SqlType.Kind.HOST) return child.kind() == parent.kind() && child.hostType().equals(parent.hostType()) && HostTypes.comparable(child);
         if (child.isInteger()) return parent.isInteger() || parent.kind() == SqlType.Kind.DECIMAL;
         if (child.isFloat()) return parent.isFloat();
         return child.kind() == parent.kind() && List.of(SqlType.Kind.TEXT, SqlType.Kind.DECIMAL, SqlType.Kind.TIMESTAMP, SqlType.Kind.TIMESTAMPTZ, SqlType.Kind.INTERVAL).contains(child.kind());
@@ -113,6 +114,8 @@ final class ForeignKeys {
     }
     private static SqlValue equalAs(SqlValue value, SqlType target) {
         if (value.isNull()) return null;
+        // Another use of a host type keys into the parent's class only if it fits (layout-classes.md §13.7 7i item 6).
+        if (target.kind() == SqlType.Kind.HOST) return TableScan.keyValue(value, target);
         if (value.type().kind() == target.kind()) return value;
         try {
             SqlValue cast = SqlCasts.cast(value, target);

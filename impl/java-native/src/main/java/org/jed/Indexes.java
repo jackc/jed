@@ -44,6 +44,7 @@ final class Indexes {
     static boolean keyable(SqlType type) {
         return switch (type.kind()) {
             case JSON, JSONPATH, UNKNOWN, RECORD -> false;
+            case HOST -> HostTypes.comparable(type);
             case ARRAY, RANGE -> keyable(type.element());
             case COMPOSITE -> type.fields().stream().allMatch(field -> keyable(field.type()));
             default -> true;

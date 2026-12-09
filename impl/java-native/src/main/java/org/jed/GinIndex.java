@@ -18,6 +18,8 @@ final class GinIndex {
         SqlType element=type.element();
         // json has no equality, so array containment cannot compare its elements (PostgreSQL's 42883).
         if(element.kind()==SqlType.Kind.JSON)throw new SqlException("42883","could not identify a comparison function for type json");
+        // A host element of any class (host-types.md §4); a non-comparable one has no equality.
+        if(element.kind()==SqlType.Kind.HOST){ if(!HostTypes.comparable(element))throw new SqlException("42883","could not identify an equality operator for type "+element);return; }
         boolean admitted=switch(element.kind()) {
             case I16,I32,I64,BOOLEAN,UUID,DATE,TIME,TIMESTAMP,TIMESTAMPTZ,F32,F64,INTERVAL,TEXT,BPCHAR,BYTEA,DECIMAL,JSONB,ENUM -> true;
             // A keyable composite: every field, recursively, a key type (gin.md §3/§4.6).
@@ -94,6 +96,8 @@ final class GinIndex {
             case TEXT -> escaped(cut(SqlText.encode(value.asText())));
             case BPCHAR -> escaped(cut(SqlText.encode(Bpchar.strip(value.asText()))));
             case BYTEA -> escaped(cut(value.asBytes()));
+            // A host element terms as the built-in type of its class: a varbytes one as a bytea, over its key bytes.
+            case HOST -> value.type().hostStorageClass().isVarbytes() ? escaped(cut(value.type().hostType().compareBytes(value.hostBody()))) : Encoding.key(value);
             // Composite and jsonb elements term by the first 128 bytes of their key (gin.md §4.6).
             case DECIMAL,COMPOSITE,JSONB,ENUM -> cut(Encoding.key(value));
             default -> Encoding.key(value);

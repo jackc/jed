@@ -197,10 +197,12 @@ final class IndexAccess {
                                 if (!CollationDerivation.merge(CollationDerivation.implicit(key.collation()), resolved.collation()).require().equals(key.collation())) continue;
                                 SqlValue constant = meter.unmetered(() -> resolved.run(meter));
                                 if (constant.isNull()) { lower = upper; break; }
-                                constant = TableScan.keyValue(constant, key.type());
+                                TableScan.Moved move = TableScan.moved(constant, key.type(), comparison.operator());
+                                if (move.value() == null) { if (move.op().equals("none")) { lower = upper; break; } continue; }
+                                constant = TableScan.keyValue(move.value(), key.type());
                                 if (constant == null) continue;
                                 byte[] bound = concat(prefix, Indexes.slot(constant, key, meter.environment()));
-                                String operator = key.descending() ? reverse(comparison.operator()) : comparison.operator();
+                                String operator = key.descending() ? reverse(move.op()) : move.op();
                                 if (operator.equals(">") || operator.equals(">=")) {
                                     byte[] candidate = operator.equals(">") ? Indexes.after(bound) : bound;
                                     if (candidate == null) { lower = upper; break; }
