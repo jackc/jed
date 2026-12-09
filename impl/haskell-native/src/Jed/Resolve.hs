@@ -1091,7 +1091,60 @@ filterWritten r syntax exprs = do
       foldWith r e {exNode = NAnd l rr}
 
 binaryWritten :: Resolver -> String -> Expr -> Expr -> Bool -> IO Expression
-binaryWritten r op a b filterCtx = do
+binaryWritten r op a b filterCtx
+  | not (null (hostOpsFor (hostRegistry r) op)) = do
+      -- the built-in resolution runs first; its error stands when no host operator matches
+      -- (extensibility.md §4.2.2, host-types.md §6)
+      undo <- hkInitMark (rHooks r)
+      res <- try (binaryBuiltin r op a b filterCtx)
+      case res of
+        Right e -> pure e
+        Left (err :: SqlError) -> do
+          undo
+          h <- hostOperator r op a b
+          maybe (throwIO err) pure h
+  | otherwise = binaryBuiltin r op a b filterCtx
+
+-- | A host operator (host-types.md §6.2): an unknown operand first assumes the other's type; else
+-- every registration it fits, the cheapest winning, ties narrowed by category; two unknown operands
+-- of a symbol with built-in operators are 42725.
+hostOperator :: Resolver -> String -> Expr -> Expr -> IO (Maybe Expression)
+hostOperator r op a b = do
+  let reg = hostRegistry r
+      cands = hostOpsFor reg op
+      unknownArg x = isBareString x || isNullLit x || case unwrap x of
+        Param _ -> True
+        _ -> False
+  ta <- if unknownArg a then pure Nothing else Just <$> resolve r a Nothing
+  tb <- if unknownArg b then pure Nothing else Just <$> resolve r b Nothing
+  let ambiguous = throwIO (sqlError "42725" ("operator is not unique: " ++ maybe "unknown" (typeName . exType) ta ++ " " ++ op ++ " " ++ maybe "unknown" (typeName . exType) tb))
+      same t = [c | c <- cands, withoutModifiers (hoLeft c) == withoutModifiers t, withoutModifiers (hoRight c) == withoutModifiers t]
+      fits = [(ca + cb, c) | c <- cands, Just ca <- [slotCost reg ta (hoLeft c)], Just cb <- [slotCost reg tb (hoRight c)], not ((isNothing ta || isNothing tb) && ca + cb > 0)]
+      builtinSymbols = ["+", "-", "*", "/", "%", "^", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"]
+  pick <- case (ta, tb) of
+    (Nothing, Nothing)
+      | op `elem` builtinSymbols -> ambiguous
+      | otherwise -> pure (narrowOps [0, 1] (map snd fits))
+    (Just x, Nothing) | (c : _) <- same (exType x) -> pure [c]
+    (Nothing, Just y) | (c : _) <- same (exType y) -> pure [c]
+    _ -> case fits of
+      [] -> pure []
+      _ -> do
+        let best = minimum (map fst fits)
+            tied = [c | (k, c) <- fits, k == best]
+        pure (if length tied == 1 then tied else narrowOps [i | (i, Nothing) <- zip [0 ..] [ta, tb]] tied)
+  case pick of
+    [] -> if null fits then pure Nothing else ambiguous
+    [c] -> do
+      x <- maybe (resolve r a (Just (hoLeft c))) (\e -> coerceArg r e (hoLeft c)) ta
+      y <- maybe (resolve r b (Just (hoRight c))) (\e -> coerceArg r e (hoRight c)) tb
+      Just <$> hostCall r (hoFunc c) [x, y]
+    _ -> ambiguous
+  where
+    narrowOps ps cs = let fs = narrowByCategory ps [(hoFunc c) {hfArgs = [hoLeft c, hoRight c]} | c <- cs] in [c | c <- cs, any (\f -> hfArgs f == [hoLeft c, hoRight c]) fs]
+
+binaryBuiltin :: Resolver -> String -> Expr -> Expr -> Bool -> IO Expression
+binaryBuiltin r op a b filterCtx = do
   rowCmp <- case (a, b) of
     (RowCtor _, Subquery _) | op `elem` ["=", "<>", "!=", "<", ">", "<=", ">="] -> Just <$> hkRowComparison (rHooks r) r op a b
     _ -> pure Nothing
@@ -1751,6 +1804,102 @@ retype t x
 
 callExpr :: Resolver -> FuncCall -> IO Expression
 callExpr r f = do
+  let hostCands = hostFuncsNamed (hostRegistry r) (fName f)
+  hosted <- if null hostCands || fStar f || fDistinct f || not (null (fOrder f)) || isJust (fFilter f) then pure Nothing else hostFunction r (fName f) hostCands (fArgs f)
+  case hosted of
+    Just e -> pure e
+    Nothing -> callBuiltin r f
+
+-- | A call that resolves to a host function (host-types.md §6.2, arg-coercion.md §4): candidates of
+-- the call's arity whose every slot the argument fills — exactly, by a built-in integer widening, or
+-- by a registered implicit cast (cost 10) — the cheapest winning, PostgreSQL's category rule
+-- narrowing ties over unknown arguments. Nothing when no candidate takes the arguments.
+hostFunction :: Resolver -> String -> [HostFunc] -> [Expr] -> IO (Maybe Expression)
+hostFunction r name cands argsSyn = do
+  typed <- forM argsSyn $ \a -> if unknownArg a then pure Nothing else Just <$> resolve r a Nothing
+  let reg = hostRegistry r
+      anyUnknown = any isNothing typed
+      -- an unknown argument beside a typed one that needs a coercion does not match (host-types.md §12)
+      fits = [(sum cs, c) | c <- cands, length (hfArgs c) == length argsSyn, Just cs <- [mapM (uncurry (slotCost reg)) (zip typed (hfArgs c))], not (anyUnknown && any (> 0) cs)]
+  case fits of
+    [] -> pure Nothing
+    _ -> do
+      let best = minimum (map fst fits)
+          tied = [c | (k, c) <- fits, k == best]
+      chosen <- case tied of
+        [c] -> pure c
+        _ -> case narrowByCategory [i | (i, Nothing) <- zip [0 ..] typed] tied of
+          [c] -> pure c
+          _ -> throwIO (sqlError "42725" ("function " ++ name ++ "(" ++ intercalate ", " (map (maybe "unknown" (typeName . exType)) typed) ++ ") is not unique"))
+      args <- forM (zip3 argsSyn typed (hfArgs chosen)) $ \(a, te, slot) -> case te of
+        Nothing -> resolve r a (Just slot)
+        Just e -> coerceArg r e slot
+      Just <$> hostCall r chosen args
+  where
+    unknownArg a = isBareString a || isNullLit a || case unwrap a of
+      Param _ -> True
+      _ -> False
+
+-- | The cost of an argument in a host slot: 0 exact or unknown, 1 a built-in integer widening, 10 a
+-- registered implicit cast (host-types.md §6.2); Nothing when it does not fit.
+slotCost :: HostRegistry -> Maybe Expression -> SqlType -> Maybe Int
+slotCost reg te slot = case te of
+  Nothing -> Just 0
+  Just e
+    | withoutModifiers (exType e) == withoutModifiers slot -> Just 0
+    | isInteger (exType e) && isInteger slot && intRank (exType e) <= intRank slot -> Just 1
+    -- an integer constant adapts to a narrower integer slot it fits, as a literal does
+    | isInteger (exType e) && isInteger slot, Just v <- exFolded e, DInt n <- vDatum v, let (lo, hi) = integerBounds (tKind slot), n >= lo && n <= hi -> Just 1
+    | implicitCastReaches reg (exType e) slot -> Just 10
+    | otherwise -> Nothing
+  where
+    intRank t = case tKind t of
+      KI16 -> 1 :: Int
+      KI32 -> 2
+      _ -> 3
+
+-- | PostgreSQL's func_select_candidate over the unknown positions (host-types.md §6.2).
+narrowByCategory :: [Int] -> [HostFunc] -> [HostFunc]
+narrowByCategory positions cands0 = foldl step cands0 positions
+  where
+    cat t = maybe (builtinCategory t) hiCategory (hostInfo t)
+    pref t = maybe (builtinPreferred t) hiPreferred (hostInfo t)
+    step cs i =
+      let slots = [hfArgs c !! i | c <- cs]
+          cats = map cat slots
+          want
+            | 'S' `elem` cats = Just 'S'
+            | all (== head cats) cats = Just (head cats)
+            | otherwise = Nothing
+       in case want of
+            Nothing -> []
+            Just w ->
+              let kept = [c | c <- cs, cat (hfArgs c !! i) == w]
+                  prefd = [c | c <- kept, pref (hfArgs c !! i)]
+               in if null prefd then kept else prefd
+    builtinCategory t = case tKind t of
+      k | k `elem` [KI16, KI32, KI64, KF32, KF64, KDecimal] -> 'N'
+      k | k `elem` [KText, KBpchar] -> 'S'
+      KBool -> 'B'
+      k | k `elem` [KDate, KTime, KTimestamp, KTimestamptz] -> 'D'
+      KInterval -> 'T'
+      KArray -> 'A'
+      KRange -> 'R'
+      KComposite -> 'C'
+      KEnum -> 'E'
+      _ -> 'U'
+    builtinPreferred t = tKind t `elem` [KText, KF64, KTimestamptz, KInterval, KBool]
+
+-- | Convert an argument to its slot: unchanged when it already is, a registered implicit cast's call,
+-- or a built-in integer widening.
+coerceArg :: Resolver -> Expression -> SqlType -> IO Expression
+coerceArg r e slot
+  | withoutModifiers (exType e) == withoutModifiers slot = pure e
+  | Just c <- hostCastBetween (hostRegistry r) (exType e) slot = hostCall r (hcFunc c) [e]
+  | otherwise = foldWith r (mkExpr slot (\m -> exRun e m >>= \v -> castValue (Just m) v slot)) {exNode = NAdmitted "cast" [e], exConstant = exConstant e}
+
+callBuiltin :: Resolver -> FuncCall -> IO Expression
+callBuiltin r f = do
   fam <- hkCall (rHooks r) r f
   case fam of
     Just e -> foldWith r e
