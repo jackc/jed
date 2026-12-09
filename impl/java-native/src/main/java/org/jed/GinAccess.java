@@ -12,12 +12,14 @@ import org.jed.storage.PersistentTree;
 final class GinAccess {
     /**
      * terms are posting prefixes; emptyItem marks a gather whose last term is the empty item (no term estimate);
-     * multi marks a multi-arm bound whose arms use several GIN indexes or key columns (gin.md §6.3).
+     * multi marks a multi-arm bound whose arms use several GIN indexes or key columns (gin.md §6.3); columns
+     * lists a combined multi-column bound's per-column bounds in key order (gin.md §4.4).
      */
-    record Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound> arms,boolean fullScan,SqlParser.Expr predicate,boolean emptyItem,boolean multi) {
+    record Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound> arms,boolean fullScan,SqlParser.Expr predicate,boolean emptyItem,boolean multi,List<Bound>columns) {
+        Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound>arms,boolean fullScan,SqlParser.Expr predicate,boolean emptyItem,boolean multi) { this(index,terms,any,arms,fullScan,predicate,emptyItem,multi,List.of()); }
         Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound>arms,boolean fullScan,SqlParser.Expr predicate,boolean emptyItem) { this(index,terms,any,arms,fullScan,predicate,emptyItem,false); }
         Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound>arms,boolean fullScan) { this(index,terms,any,arms,fullScan,null,false); }
-        Bound withPredicate(SqlParser.Expr expression) { return new Bound(index,terms,any,arms,fullScan,expression,emptyItem,multi); }
+        Bound withPredicate(SqlParser.Expr expression) { return new Bound(index,terms,any,arms,fullScan,expression,emptyItem,multi,columns); }
         Bound(Engine.Index index,List<byte[]>terms,boolean any,List<Bound>arms) { this(index,terms,any,arms,false); }
         Bound(Engine.Index index,List<byte[]>terms,boolean any) { this(index,terms,any,List.of()); }
         /** The distinct indexes a bound reads, in first-arm order. */
@@ -40,6 +42,15 @@ final class GinAccess {
         List<SqlParser.Expr>conjuncts=FilterRules.terms(predicate);
         for(Engine.Index index:table.indexes().stream().filter(value->value.kind()==1 && StoredDefinitions.parsed(value)).sorted((a,b)->SqlText.compare(a.name(),b.name())).toList()) {
             if(onlyColumn==null && index.predicate()!=null && FilterRules.terms(index.predicate().expression()).stream().anyMatch(required->conjuncts.stream().noneMatch(required::equals)))continue;
+            if(onlyColumn==null && index.keys().size()>1) {
+                // Every key column, in key order, with an accelerable conjunct: one is the ordinary bound, two or
+                // more one combined gather (gin.md §4.4, query.gin_multi_column_and).
+                List<Bound>matched=new ArrayList<>();
+                for(int k=0;k<index.keys().size();k++){Bound column=find(table.withIndexes(List.of(index)),names,alias,predicate,constants,meter,k,false,knownOnly);if(column!=null)matched.add(column);}
+                if(matched.size()==1)return matched.getFirst();
+                if(matched.size()>1)return combined(index,matched);
+                continue;
+            }
             for(int k=0;k<index.keys().size();k++) {
                 if(onlyColumn!=null && onlyColumn!=k)continue;
                 var key=index.keys().get(k);String name=names.get(key.column());
@@ -109,6 +120,26 @@ final class GinAccess {
             }
         }
         return null;
+    }
+    /**
+     * A combined multi-column bound (gin.md §4.4): a provably-empty column empties it, a full-scan fallback column
+     * contributes no tree (every one falling back is the full scan), and the rest join under one AND normalized as
+     * a term tree — every ALL-mode or one-term column's terms merge into one skip-scan, ANY columns are children.
+     */
+    private static Bound combined(Engine.Index index,List<Bound>columns) {
+        SqlParser.Expr predicate=null;for(Bound column:columns)predicate=predicate==null?column.predicate():new SqlParser.Binary("and",predicate,column.predicate());
+        TreeSet<byte[]>leaves=new TreeSet<>(Arrays::compareUnsigned);List<Bound>rest=new ArrayList<>();boolean empty=false,any=false;
+        for(Bound column:columns) {
+            if(column.fullScan())continue;
+            any=true;
+            if(column.terms().isEmpty() && column.arms().isEmpty()){empty=true;continue;}
+            if(column.arms().isEmpty() && column.terms().size()==1 || !column.any()){leaves.addAll(column.terms());rest.addAll(column.arms());}
+            else rest.add(column);
+        }
+        if(!any)return new Bound(index,List.of(),false,List.of(),true,predicate,false,false,columns);
+        if(empty)return new Bound(index,List.of(),false,List.of(),false,predicate,false,false,columns);
+        if(leaves.isEmpty() && rest.size()==1){Bound only=rest.getFirst();return new Bound(only.index(),only.terms(),only.any(),only.arms(),false,predicate,false,false,columns);}
+        return new Bound(index,List.copyOf(leaves),false,List.copyOf(rest),false,predicate,false,false,columns);
     }
     /**
      * The multi-arm bound across GIN indexes and key columns (gin.md §6.3, query.gin_bitmap_or): the first OR

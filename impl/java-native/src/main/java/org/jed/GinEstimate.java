@@ -25,8 +25,10 @@ final class GinEstimate {
             if (bound == null) continue;
             found = true;
             boolean known = knownOperand(bound.predicate(), names, alias);
-            long n = table.rows().size(); long fallback = PlanEstimate.scale(n, EstimatorFacts.MATCHING); Terms terms = known ? terms(table, bound) : new Terms(fallback, fallback, 0, false); var facts = index.entries().structuralFacts();
-            long pages = terms.rows() == 0 ? 0 : Math.min(facts.nodeCount(), Math.max(facts.height(), terms.statistics() && terms.totalEntries() > 0 ? StatisticsEstimate.scale(facts.nodeCount(), terms.entries(), terms.totalEntries()) : PlanEstimate.scale(facts.nodeCount(), EstimatorFacts.MATCHING)));
+            // A combined multi-column bound's structural selectivity is the AND fold of its columns' classes (gin.md §4.4).
+            int folds = Math.max(1, bound.columns().size());
+            long n = table.rows().size(); long fallback = fold(n, folds); Terms terms = known ? terms(table, bound) : new Terms(fallback, fallback, 0, false); var facts = index.entries().structuralFacts();
+            long pages = terms.rows() == 0 ? 0 : Math.min(facts.nodeCount(), Math.max(facts.height(), terms.statistics() && terms.totalEntries() > 0 ? StatisticsEstimate.scale(facts.nodeCount(), terms.entries(), terms.totalEntries()) : fold(facts.nodeCount(), folds)));
             pages = PlanEstimate.add(pages, PlanEstimate.mul(terms.rows(), table.rows().height()));
             long scan = PlanEstimate.add(pages, PlanEstimate.add(terms.entries(), PlanEstimate.mul(terms.rows(), 1 + Costs.INDEX_FETCH)));
             long cost = PlanEstimate.add(scan, PlanEstimate.mul(terms.rows(), PlanEstimate.operations(predicate, constants, meter)));
@@ -84,6 +86,8 @@ final class GinEstimate {
         for (Engine.Index index : indexes) { var facts = index.entries().structuralFacts(); pages = PlanEstimate.add(pages, clamp(Math.min(facts.nodeCount(), PlanEstimate.mul(arms, PlanEstimate.scale(facts.nodeCount(), EstimatorFacts.MATCHING))), facts.nodeCount(), facts.height())); }
         return new Multi(rows, rows, pages);
     }
+    /** n under the AND fold of {@code folds} matching classes (estimator.md §7.1). */
+    private static long fold(long n, int folds) { for (int i = 0; i < folds; i++) n = PlanEstimate.scale(n, EstimatorFacts.MATCHING); return n; }
     private static long clamp(long rows, long nodes, long height) { return rows == 0 || nodes == 0 ? 0 : Math.min(nodes, Math.max(height, rows)); }
     /** The table column an arm's matched conjunct reads among its index's key columns. */
     private static Integer armColumn(GinAccess.Bound arm, List<String> names, String alias) {
@@ -113,6 +117,20 @@ final class GinEstimate {
     private static boolean column(SqlParser.Expr expression, List<String> names, String alias) { return expression instanceof SqlParser.Name name && names.contains(name.parts().getLast()) && (name.parts().size() == 1 || name.parts().size() == 2 && name.parts().getFirst().equals(alias)); }
     private static Terms terms(Engine.Table table, GinAccess.Bound bound) {
         long n = table.rows().size();
+        if (!bound.columns().isEmpty()) {
+            // A combined multi-column bound folds its columns' estimates in key order like an AND node; any column
+            // without a term estimate keeps the structural default (gin.md §4.4, statistics.md §6.1).
+            long rows = 0, entries = 0; boolean first = true;
+            for (GinAccess.Bound column : bound.columns()) {
+                Terms child = terms(table, column);
+                if (!child.statistics()) { long fallback = fold(n, bound.columns().size()); return new Terms(fallback, fallback, 0, false); }
+                if (first) { rows = child.rows(); entries = child.entries(); first = false; }
+                else { rows = n == 0 ? 0 : StatisticsEstimate.scale(rows, child.rows(), n); entries = PlanEstimate.add(entries, child.entries()); }
+            }
+            long total = 0;
+            for (Engine.IndexKey key : bound.index().keys()) { ColumnStatistics fact = table.statistics().get(key.column()); if (fact != null && fact.terms() != null && fact.analyzedRows() != 0) total = PlanEstimate.add(total, StatisticsEstimate.scale(n, fact.terms().occurrences(), fact.analyzedRows())); }
+            return new Terms(rows, entries, Math.max(1, total), true);
+        }
         if (bound.fullScan() || bound.emptyItem()) { long rows = PlanEstimate.scale(n, EstimatorFacts.MATCHING); return new Terms(rows, rows, 0, false); }
         List<Long> counts = new ArrayList<>(); long total = 0, nonnull = n; boolean statistics = true;
         for (byte[] encoded : bound.terms()) {
