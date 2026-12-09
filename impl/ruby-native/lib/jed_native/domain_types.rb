@@ -135,7 +135,8 @@ module JedNative
 
     def compile(node, columns)
       if node[:kind] == :cast && (erased = domain_erase(node[:type], node[:type_mod]))
-        inner = super(node.merge(type: erased[0], type_mod: erased[1]), columns)
+        # The erased cast compiles from the top, so a host base type's cast (and typmod) applies.
+        inner = compile(node.merge(type: erased[0], type_mod: erased[1]), columns)
         domain_plan(erased[2].delete_suffix('[]'))
         return Expression.new(kind: :domain_check, type: inner.type, value: erased[2], args: [inner],
                               extra: { charge: inner.kind != :cast, type_mod: inner.extra.is_a?(Hash) ? inner.extra[:type_mod] : nil })

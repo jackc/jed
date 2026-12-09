@@ -343,7 +343,42 @@ module JedNative
       host.value(result)
     end
 
+    # A query column's host typmod (host-types.md §2.5): a typmod coercion's, a column's, or the one
+    # every arm of a set operation agrees on.
+    def view_query_columns(query, *rest)
+      columns = super
+      return columns if host_registry.types.empty? || !query.is_a?(Hash)
+      if %i[set_operation setop].include?(query[:kind]) && query[:left] && query[:right]
+        left = view_query_columns(query[:left], *rest)
+        right = view_query_columns(query[:right], *rest)
+        return columns.each_with_index.map do |column, index|
+          next column unless host_type(column[:type].to_s.sub(/(\[\])+\z/, ''))
+          a, b = host_column_typmod(left[index]), host_column_typmod(right[index])
+          a && a == b ? column.merge(type_mod: left[index][:type_mod]) : column.merge(type_mod: nil)
+        end
+      end
+      columns.map do |column|
+        mod = column[:type_mod]
+        next column unless mod.is_a?(Hash) && !mod.key?(:host)
+        host = host_type(column[:type].to_s.sub(/(\[\])+\z/, ''))
+        next column unless host
+        column.merge(type_mod: mod.merge(host: host_resolve_typmod(host, mod.dup)))
+      end
+    end
+
+    # A default is checked against the column's typmod when applied, not when it is shown.
+    def introspection_default(column)
+      return super unless host_column_typmod(column)
+      deferred, @host_typmod_deferred = @host_typmod_deferred, true
+      begin
+        super
+      ensure
+        @host_typmod_deferred = deferred
+      end
+    end
+
     def introspection_type(column)
+      return super if column[:domain]
       base = column[:type].to_s.sub(/(\[\])+\z/, '')
       if (host = host_type(base))
         typmod = host_column_typmod(column)
@@ -1714,11 +1749,26 @@ module JedNative
         source = Expression.new(kind: :source, type: target)
       end
       result = super(value, column, source)
+      if result.is_a?(ArrayValue) && column[:type].to_s.end_with?('[]') && (element_host = host_type(column[:type].to_s.delete_suffix('[]'))) &&
+         result.any? { |element| element.is_a?(String) }
+        # An ARRAY[...] of bare literals stored to a host array reads each element by the type's input.
+        result = host_array_from_text(result, element_host)
+      end
       if !result.nil? && !@host_typmod_deferred && !column[:type].to_s.end_with?('[]') &&
          (typmod = host_column_typmod(column)) && (host = host_type(column[:type].to_s))
         result = host_apply_typmod(result, host, typmod, false)
       end
       result
+    end
+
+    def host_array_from_text(array, host)
+      elements = array.map do |element|
+        if element.is_a?(ArrayValue) then host_array_from_text(element, host)
+        elsif element.is_a?(String) then cast_value(element, host.name, source_type: 'text')
+        else element
+        end
+      end
+      ArrayValue.new(elements, element_type: host.name, dimensions: array.dimensions, lower_bounds: array.lower_bounds)
     end
 
     # A value through the registered cast from its static type (element-wise over an array).
