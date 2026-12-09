@@ -1291,8 +1291,11 @@ where_clause   ::= "WHERE" expr
  * tighter than the one above. The precedence is mirrored as authored data in
  * ../functions/catalog.toml (the `precedence` field) — the hand-written parsers
  * and that table must agree (see ../design/functions.md). Levels:
- *   OR  <  AND  <  NOT  <  comparison/IS NULL  <  concat (|| @> <@ &&)  <  additive  <  multiplicative
- *       <  AT TIME ZONE  <  unary minus  <  postfix (`::` cast, `.field`/`.*` field selection)  <  primary
+ *   OR  <  AND  <  NOT  <  comparison/IS NULL  <  concat (|| @> <@ && … and every generic operator)
+ *       <  additive  <  multiplicative  <  AT TIME ZONE  <  unary minus  <  postfix (`::` cast,
+ *       `.field`/`.*` field selection)  <  primary
+ * A prefix operator (`unary`'s `prefix_op`) applies to an `additive` operand, so it reaches as far
+ * right as the "any other operator" rung allows (PostgreSQL's `qual_Op a_expr %prec Op`).
  */
 expr           ::= or_expr
 
@@ -1356,27 +1359,35 @@ comparison     ::= concat ( compare_op ( ("ANY" | "SOME" | "ALL") "(" ( subquery
                             | "NOT"? "SIMILAR" "TO" concat ("ESCAPE" concat)?
                             | regex_op concat )?
 
-compare_op     ::= "=" | "<" | ">" | "<=" | ">=" | "<>" | "!="   /* "<>" and "!=" are one not-equal operator; the lexer folds "!=" to "<>" */
+compare_op     ::= "=" | "<" | ">" | "<=" | ">=" | "<>" | "!="   /* "<>" and "!=" are one not-equal operator; the lexer folds "!=" to "<>" (`operator`, lexical layer) */
 
 /* Regular-expression match (../design/grammar.md §22b, ../design/regex.md). PUNCTUATION operators at
  * the comparison level (precedence 35, like LIKE) — NOT in `compare_op` (they are text-pattern
  * operators returning boolean, not value comparisons): `~` matches, `~*` matches case-insensitively,
  * `!~`/`!~*` are their negations (carried on the AST `Regex.negated` flag, like NOT LIKE — there is
- * no `NOT ~` keyword spelling). The lexer reads these as single tokens: `~*`/`!~*` are one token, and
- * the `!` arm must try `!~`/`!~*` before falling to the lone-`!` error (and before `!=` → `<>`). The
+ * no `NOT ~` keyword spelling). Each is one operator token (see `operator` in the lexical layer). The
  * pattern operand is a `concat` expression (same rung as LIKE's). */
 regex_op       ::= "~" | "~*" | "!~" | "!~*"
 
-/* The "any other operator" rung (../design/array-functions.md §8/§10) — PostgreSQL's precedence
- * level shared by `||` and the array containment/overlap operators, all left-associative and
- * binding tighter than the comparisons but looser than additive (precedence 37 in
+/* The "any other operator" rung (../design/array-functions.md §8/§10) — PostgreSQL's `Op` precedence
+ * level, shared by `||`, the containment/overlap operators, the range position operators, the JSON
+ * and jsonpath operators, and every GENERIC operator (../design/grammar.md §4): all left-associative
+ * and binding tighter than the comparisons but looser than additive (precedence 37 in
  * ../functions/catalog.toml). `||` is array concatenation (three polymorphic overloads —
  * array||array, array||element, element||array) or text / bytea / jsonb concatenation
- * (../design/string-functions.md §4/§5); `@>`/`<@`/`&&` are array
- * containment (contains), contained-by, and overlap, each `anyarray <op> anyarray → boolean`. The
- * production keeps the name `concat` (its first inhabitant). Mixing kinds in one rung parses
- * left-associatively (`a || b @> c` is `(a || b) @> c`), matching PostgreSQL. */
-concat         ::= additive ( ( "||" | "@>" | "<@" | "&&" ) additive )*
+ * (../design/string-functions.md §4/§5); `@>`/`<@`/`&&` are array (and range) containment
+ * (contains), contained-by, and overlap; `<< >> &< &> -|-` the range position operators
+ * (../design/range-functions.md §3); `-> ->> #> #>> ? ?| ?& #-` the jsonb operators
+ * (../design/json-sql-functions.md §1); `@? @@` the jsonpath operators (../design/jsonpath.md §6). A
+ * `generic_operator` has no built-in meaning: it resolves against the host operators registered for
+ * its spelling (../design/extensibility.md §4.2.2), and is 42883 when none matches. The production
+ * keeps the name `concat` (its first inhabitant). Mixing kinds in one rung parses left-associatively
+ * (`a || b @> c` is `(a || b) @> c`, `a <-> b || c` is `(a <-> b) || c`), matching PostgreSQL. */
+concat         ::= additive ( any_other_op additive )*
+
+any_other_op   ::= "||" | "@>" | "<@" | "&&" | "<<" | ">>" | "&<" | "&>" | "-|-"
+                 | "->" | "->>" | "#>" | "#>>" | "?" | "?|" | "?&" | "#-" | "@?" | "@@"
+                 | generic_operator
 
 additive       ::= multiplicative ( ("+" | "-") multiplicative )*
 
@@ -1389,8 +1400,16 @@ multiplicative ::= at_time_zone ( ("*" | "/" | "%") at_time_zone )*
  * matched as a three-token sequence, so a column named at/time/zone is unaffected. */
 at_time_zone   ::= unary ( "AT" "TIME" "ZONE" unary )*
 
+/* A prefix operator (../design/grammar.md §4): any operator token PostgreSQL lexes as its `Op` — a
+ * generic operator, a pattern operator, or an `any_other_op` — written before an `additive` operand
+ * (`@ 1 + 2` is `@ (1 + 2)`; `@ 1 = 2` is `(@ 1) = 2`; `@ 1 || 2` is `(@ 1) || 2`). No prefix operator
+ * is registrable yet, so each is 42883 (../design/builtin-registration.md §3.4 item 2). The
+ * arithmetic and comparison tokens and `=>` are never prefix operators (unary `-` is its own rule). */
 unary          ::= "-" unary
+                 | prefix_op additive
                  | postfix
+
+prefix_op      ::= any_other_op | regex_op
 
 /* The PostgreSQL `::` typecast operator — `expr :: type_name` is exactly
  * `CAST(expr AS type_name)` (../design/grammar.md §37, types.md §5), reusing the whole cast
@@ -1806,6 +1825,20 @@ exponent       ::= ( "e" | "E" ) ( "+" | "-" )? decinteger
  * `<word> <decimal>` and rejected at parse (42601); no qualified form needs it. A bare "."
  * with no digit after and no identifier before/after is still a 42601. */
 dot            ::= "."
+
+/* An operator token — PostgreSQL's `{operator}` rule (scan.l; ../design/grammar.md §4). At an
+ * `op_char` that does not start a comment (`--` / `/*`), the lexer takes the LONGEST run of op_chars,
+ * then (1) cuts it before the first `/*` or `--` inside it; (2) when the run is longer than one
+ * character, ends in `+` or `-`, and holds none of `~ ! @ # ^ & | ` ? %`, gives each trailing `+`/`-`
+ * back to the input (re-checking after each), so `*-1` is `*` `-` `1` while `@-1` is `@-` `1`; (3)
+ * rejects a run longer than 63 bytes (42601 "operator too long"). The run is ONE token: `!=` is `<>`;
+ * a spelling this grammar names in quotes (`=`, `<>`, `<`, `>`, `<=`, `>=`, `+`, `-`, `*`, `/`, `%`,
+ * `=>`, a `regex_op`, an `any_other_op`) is that token; any other run is a `generic_operator`.
+ * Lexing never consults the registry, so a statement tokenizes identically in every environment. */
+op_char        ::= "~" | "!" | "@" | "#" | "^" | "&" | "|" | "`" | "?" | "+" | "-" | "*" | "/" | "%"
+                 | "<" | ">" | "="
+operator       ::= op_char+
+generic_operator ::= operator   /* a run that is none of the spellings the grammar names */
 
 /* The `::` PostgreSQL typecast operator token — exactly two colons, scanned greedily. A LONE
  * `:` is the array-slice bound separator `a[m:n]` (../design/array.md §6, the `subscript` above);

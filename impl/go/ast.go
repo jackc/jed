@@ -1766,6 +1766,10 @@ const (
 	opNeg unaryOp = iota
 	// OpNot is logical negation `NOT x`.
 	opNot
+	// OpGenericPrefix is a prefix operator spelled by unaryExpr.Sym (spec/design/grammar.md §4): any
+	// operator symbol written as a prefix. It resolves against the registry by its symbol; with no
+	// registration (none names a prefix operator yet) it is 42883.
+	opGenericPrefix
 )
 
 // BinaryOp is a binary operator (arithmetic, comparison, or logical).
@@ -1841,10 +1845,10 @@ const (
 	// OpJsonPathMatch is the `@@` jsonpath-match operator (`jsonb @@ jsonpath` = `jsonb_path_match`)
 	// — jsonpath.md §6.
 	opJsonPathMatch
-	// OpStrictlyLeftEq / OpStrictlyRightEq are `<<=` / `>>=`: no built-in operator uses them; they
-	// resolve only to a host operator (spec/design/host-types.md §6.1).
-	opStrictlyLeftEq
-	opStrictlyRightEq
+	// OpGeneric is a generic infix operator spelled by binaryExpr.Sym (spec/design/grammar.md §4): a
+	// symbol the grammar does not rank, at the "any other operator" rung. No built-in operator uses
+	// one; it resolves against the host operators of its symbol, else 42883.
+	opGeneric
 )
 
 // Expr is a general expression, shared by the SELECT list, WHERE, and UPDATE ... SET.
@@ -1995,12 +1999,14 @@ type collateExpr struct {
 // UnaryExpr is Op applied to Operand.
 type unaryExpr struct {
 	Op      unaryOp
+	Sym     string // OpGenericPrefix: the operator's spelling
 	Operand exprNode
 }
 
 // BinaryExpr is Lhs Op Rhs.
 type binaryExpr struct {
 	Op  binaryOp
+	Sym string // OpGeneric: the operator's spelling
 	Lhs exprNode
 	Rhs exprNode
 }

@@ -1888,6 +1888,16 @@ pub enum Expr {
         rhs: Box<Expr>,
         pos: SrcPos,
     },
+    /// A generic operator (spec/design/grammar.md §4): a symbol the grammar does not rank, or any
+    /// operator symbol written as a prefix — infix `lhs symbol rhs` at the "any other operator"
+    /// rung, or prefix `symbol rhs` (`lhs` `None`). It resolves against the registry by `symbol`;
+    /// with no registration it is `42883`. `pos` is the operator token's character position.
+    Operator {
+        symbol: String,
+        lhs: Option<Box<Expr>>,
+        rhs: Box<Expr>,
+        pos: SrcPos,
+    },
     IsNull {
         operand: Box<Expr>,
         negated: bool,
@@ -2226,6 +2236,8 @@ impl Expr {
             | Expr::InSubquery { lhs, .. }
             | Expr::Quantified { lhs, .. }
             | Expr::QuantifiedSubquery { lhs, .. } => lhs.location(),
+            // An infix operator is located at its left operand, a prefix one at the operator.
+            Expr::Operator { lhs, pos, .. } => lhs.as_ref().map_or(*pos, |l| l.location()),
             _ => SrcPos::NONE,
         }
     }
@@ -2347,10 +2359,6 @@ pub enum BinaryOp {
     JsonPathExists,
     /// The `@@` jsonpath-match operator (`jsonb @@ jsonpath` = `jsonb_path_match`) — jsonpath.md §6.
     JsonPathMatch,
-    /// `<<=` / `>>=`: no built-in operator uses them; they resolve only to a host operator
-    /// (spec/design/host-types.md §6.1).
-    StrictlyLeftEq,
-    StrictlyRightEq,
 }
 
 /// One ORDER BY sort key, in one of three modes resolved at parse time (spec/design/grammar.md §10):

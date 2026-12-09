@@ -89,6 +89,8 @@ fn every_nesting_vector_aborts_not_crashes() {
         format!("SELECT {}1{} FROM t", "ARRAY[".repeat(n), "]".repeat(n)),
         format!("SELECT {}true FROM t", "NOT ".repeat(n)),
         format!("SELECT {}1 FROM t", "- ".repeat(n)),
+        format!("SELECT {}1 FROM t", "@ ".repeat(n)),
+        format!("SELECT {} FROM t", vec!["1"; n + 1].join(" <-> ")),
         format!("SELECT {}1{} FROM t", "(SELECT ".repeat(n), ")".repeat(n)),
         format!("SELECT 1{} FROM t", "::int4".repeat(n)),
         format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(n)),
@@ -378,6 +380,48 @@ fn every_nesting_vector_fits_the_stack_budget() {
                 stmts.push((sh.shape)(MAX_EXPR_DEPTH * 2));
                 assert_eq!(
                     run_all(&mut db(), &stmts),
+                    "54001",
+                    "{} past the limit",
+                    sh.name
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn generic_operators_fit_the_stack_budget() {
+    // A prefix operator and a right-nested generic infix operator (grammar.md §4) recurse through the
+    // parser and the resolver like unary minus and parentheses do. With no operator registered the
+    // statement fails 42883 — at the innermost level, after the whole recursion — and past the depth
+    // limit it is 54001, on a thread of exactly the documented budget.
+    std::thread::Builder::new()
+        .stack_size(TEST_STACK)
+        .spawn(|| {
+            let generic: [Shape; 2] = [
+                Shape {
+                    name: "prefix operator",
+                    shape: |n| format!("SELECT {}1 FROM t", "@ ".repeat(n)),
+                    setup: no_setup,
+                },
+                Shape {
+                    name: "generic operator operand",
+                    shape: |n| format!("SELECT {} FROM t", nest("(1 <-> ", "1", ")", n)),
+                    setup: no_setup,
+                },
+            ];
+            for sh in generic {
+                let n = deepest_accepted(&sh);
+                assert_eq!(
+                    code(&mut db(), &(sh.shape)(n)),
+                    "42883",
+                    "{} at depth {n}",
+                    sh.name
+                );
+                assert_eq!(
+                    code(&mut db(), &(sh.shape)(MAX_EXPR_DEPTH * 2)),
                     "54001",
                     "{} past the limit",
                     sh.name

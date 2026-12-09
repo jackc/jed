@@ -26,10 +26,14 @@ On the same environment builder, a host also registers:
   types that have none, such as `boolean` to `numeric`: it only makes statements that failed work.
   Registering one for a pair that already has a cast is `42710`, and an implicit one between two
   built-in types is `0A000`.
-- **Operators**: overloads of jed's existing binary operator symbols (`&&`, `<<`, `+`, `||`, …, and
-  the `<<=` / `>>=` tokens that exist for this purpose) over the host's types, each bound to a
-  registered host function. The comparisons `=`, `<`, … are not overloadable; they compare bodies,
-  or keys for a type with a custom key (below).
+- **Operators**: binary operators over the host's types, each bound to a registered host function.
+  The symbol is one of jed's existing operators (`&&`, `<<`, `+`, `||`, …) or any new one that reads
+  as a single operator token (`<<=`, `>>=`, `<->`, `#`, up to 63 characters; see
+  the operator tokens section of the Querying page). A new symbol parses at the
+  "any other operator" precedence, like `||`. A symbol that is not one operator token is `42601`;
+  the comparisons `=` `<>` `!=` `<` `>` `<=` `>=` and the pattern operators `~` `~*` `!~` `!~*`
+  `~~` `~~*` `!~~` `!~~*` are not registrable (`0A000`) — they compare bodies, or keys for a type
+  with a custom key (below).
 - **A GiST operator class** that lets `CREATE INDEX … USING gist` accelerate some of those
   operators. The host supplies a leaf key, a `union` of two bounds and a `consistent` test; the
   tree, its splits and its pages are jed's. Every candidate row is rechecked with the operator, so

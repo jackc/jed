@@ -111,8 +111,8 @@ func TestContainmentErrors(t *testing.T) {
 		"SELECT ARRAY[1] @> 5":                "42883",
 		"SELECT ARRAY[1,2] @> ARRAY['a','b']": "42883", // element-type mismatch
 		"SELECT ARRAY[1] && 5":                "42883",
-		"SELECT 1 @ 2":                        "42601", // lone @ — no unary-@
-		"SELECT 1 & 2":                        "42601", // lone & — no bitwise-and
+		"SELECT 1 @ 2":                        "42883", // lone @ — a generic operator nothing defines
+		"SELECT 1 & 2":                        "42883", // lone & — no bitwise-and
 	}
 	for sql, want := range errs {
 		if got := errArray(t, db, sql); got != want {

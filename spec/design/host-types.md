@@ -59,8 +59,8 @@ The other decisions:
 - **The GiST opclass is part of the type's registration** (one default opclass per type), so the
   type's identity covers it. Its routines are `leaf_key`, `union` and `consistent`; jed keeps its
   own deterministic `penalty` and `picksplit` (§7).
-- **Host operators are built as decided** in [extensibility.md §4.2.2](extensibility.md), with two
-  new lexed symbols, `<<=` and `>>=`, that have no built-in meaning (§6.1).
+- **Host operators are built as decided** in [extensibility.md §4.2.2](extensibility.md). `<<=` and
+  `>>=`, which have no built-in meaning, are generic operators ([grammar.md §4](grammar.md), §6.1).
 
 ## 2. Registering a type
 
@@ -778,14 +778,19 @@ operator matches" are as written there. The overloadable symbols are carried as 
 |---|---|---|---|
 | register | `EnvironmentBuilder.RegisterOperator(symbol, function, left, right)` | `register_operator(symbol, function, left, right)` | `registerOperator({ symbol, function, left, right })` |
 
-### 6.1 Two new symbols: `<<=` and `>>=`
+### 6.1 Symbols with no built-in meaning: `<<=`, `>>=` and the rest
 
-The lexer gains `<<=` and `>>=` as single tokens at the "any other operator" precedence (the rung of
-`<<` and `&&`, left-associative). **No built-in operator uses them**: they exist so that a host can
-overload them, as PostgreSQL's `inet` does (*is contained by or equals*, *contains or equals*). This
-does not make lexing depend on the environment — the tokens are lexed always — and it changes no
-SQL that parsed before: `a <<= b` was `a << = b`, a syntax error. `->>=` still lexes as `->>` `=`
-and `#>>=` as `#>>` `=`. With no host overload, `a <<= b` is `42883` *operator does not exist*.
+`<<=` and `>>=` — PostgreSQL's `inet` *is contained by or equals* and *contains or equals* — have no
+built-in operator in jed. They are **generic operators** ([grammar.md §4](grammar.md),
+builtin-registration.md D11): any run of the operator characters is one token by PostgreSQL's
+lexing rule, and a symbol the grammar does not rank sits at the "any other operator" rung (the
+rung of `<<` and `&&`, left-associative), where it resolves against the host operators registered
+for it. So a host may bind `<<=`, `>>=`, or any other symbol that lexes as one operator token
+(`<->` for a vector type, `#`, `|/`) except the closed comparison and pattern symbols
+([extensibility.md §4.2.2](extensibility.md)). Lexing never depends on the environment: the run
+is one token whatever is registered, and only its resolution differs. With no host overload that
+matches, `a <<= b` is `42883` *operator does not exist*. Unspaced SQL lexes as PostgreSQL lexes it:
+`a->>='x'` is the one operator `->>=` (`42883`), not `->>` then `=`.
 
 ### 6.2 Implicit casts in matching
 
@@ -1106,6 +1111,7 @@ input does not check an `ord16` or `ord32` value's range: that is the engine's c
 | `ord16(i64)`, `ord32(i64)`, `ord64(i64)` | the argument as the type's value, unchecked, so the engine's range check applies |
 | `ord_value(ord16)`, `ord_value(ord32)`, `ord_value(ord64)` → `i64` | the value |
 | `ord_add(ord64, i64)` → `ord64` | the sum; on overflow the kernel raises `22003` *ord64 out of range* |
+| `ord_distance(ord64, ord64)` → `i64` | the absolute difference; on overflow the kernel raises `22003` *ord_distance out of range* |
 | `hex3(bytea)`, `hex8(bytea)`, `hex16(bytea)` | the bytes as the type's value, unchecked, so the engine's length check applies |
 | `hex_bytes(hex3)`, `hex_bytes(hex8)`, `hex_bytes(hex16)` → `bytea` | the value's bytes |
 | `flag(bool)` | the boolean as a `flag` |
@@ -1127,7 +1133,9 @@ Two casts between built-in types that have none in jed or PostgreSQL (§5.2,
 [layout-classes.md §13.9](layout-classes.md); corpus `types/host_builtin_cast_jed.test`):
 `boolean → decimal` explicit (via `bool_to_decimal`) and `i16 → boolean` assignment (via
 `i16_to_bool`), registered after the `flag` casts.
-**Operator:** `+ (ord64, i64)` via `ord_add`.
+**Operators:** `+ (ord64, i64)` via `ord_add`, and the generic operator `<-> (ord64, ord64)` via
+`ord_distance`, registered after it — a symbol jed has no built-in for ([grammar.md §4](grammar.md);
+corpus `types/host_generic_operator_jed.test`).
 
 Two `varbytes` types exercise §2.3's kinds:
 

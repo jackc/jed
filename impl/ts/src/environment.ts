@@ -45,6 +45,7 @@ import {
   registerHostType,
   remapSig,
 } from "./host_type.ts";
+import { isOperatorSymbol, operatorToken } from "./lexer.ts";
 import { OVERLOADABLE_OPERATORS } from "./operators.ts";
 import { crc32Ieee } from "./format.ts";
 import {
@@ -396,7 +397,8 @@ export class EnvironmentBuilder {
 
   // registerOperator binds a binary operator symbol, for operands of the given types, to a registered
   // host function taking exactly (left, right) (extensibility.md §4.2.2). Built-in operators always
-  // resolve first. 42601 for a symbol jed does not lex, 0A000 for one that cannot be overloaded,
+  // resolve first. 42601 for a symbol that does not lex as one operator, 0A000 for one that cannot be
+  // overloaded (a comparison or pattern symbol),
   // 42704 for an unknown type, 42883 when no such function is registered, 42723 when the operator is
   // already registered or a built-in operator already accepts the operand types.
   registerOperator(spec: HostOperatorSpec): this {
@@ -404,6 +406,7 @@ export class EnvironmentBuilder {
       this.contents.hosts,
       this.contents.functions,
       OVERLOADABLE_OPERATORS,
+      { lexes: isOperatorSymbol, generic: (s) => operatorToken(s).kind === "op" },
       spec,
     );
     return this;

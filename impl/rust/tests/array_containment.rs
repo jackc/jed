@@ -161,7 +161,8 @@ fn lexing_lone_punctuation() {
     let mut db = Database::create_memory(MemoryOptions::default())
         .unwrap()
         .session(SessionOptions::default());
-    // A lone `@` / `&` is a 42601 syntax error (jed has no unary-@ / bitwise-and).
-    assert_eq!(err(&mut db, "SELECT 1 @ 2"), "42601");
-    assert_eq!(err(&mut db, "SELECT 1 & 2"), "42601");
+    // A lone `@` / `&` is a generic operator (grammar.md §4), and jed has no `@` or bitwise-and
+    // operator: 42883, as PostgreSQL reports a symbol it has no operator for.
+    assert_eq!(err(&mut db, "SELECT 1 @ 2"), "42883");
+    assert_eq!(err(&mut db, "SELECT 1 & 2"), "42883");
 }

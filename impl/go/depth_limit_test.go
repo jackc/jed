@@ -104,6 +104,8 @@ func TestDepthEveryVectorAbortsNotCrashes(t *testing.T) {
 		fmt.Sprintf("SELECT %s1%s FROM t", strings.Repeat("ARRAY[", n), strings.Repeat("]", n)),
 		fmt.Sprintf("SELECT %strue FROM t", strings.Repeat("NOT ", n)),
 		fmt.Sprintf("SELECT %s1 FROM t", strings.Repeat("- ", n)),
+		fmt.Sprintf("SELECT %s1 FROM t", strings.Repeat("@ ", n)),
+		fmt.Sprintf("SELECT %s1 FROM t", strings.Repeat("1 <-> ", n)),
 		fmt.Sprintf("SELECT %s1%s FROM t", strings.Repeat("(SELECT ", n), strings.Repeat(")", n)),
 		fmt.Sprintf("SELECT 1%s FROM t", strings.Repeat("::int4", n)),
 		fmt.Sprintf("SELECT 1%s", strings.Repeat(" UNION ALL SELECT 1", n)),
@@ -111,6 +113,36 @@ func TestDepthEveryVectorAbortsNotCrashes(t *testing.T) {
 	for _, sql := range vectors {
 		if c := codeOf(db, sql); c != "54001" {
 			t.Errorf("a %d-deep vector = %s, want 54001 (%.40q)", n, c, sql)
+		}
+	}
+}
+
+func TestDepthGenericOperatorsAreBounded(t *testing.T) {
+	t.Parallel()
+	// A prefix operator and a right-nested generic infix operator (grammar.md §4) recurse through the
+	// parser and the resolver like unary minus and parentheses do. With no operator registered the
+	// statement fails 42883 at its deepest accepted depth — at the innermost level, after the whole
+	// recursion — and past the depth limit it is 54001.
+	db := depthDB(t)
+	shapes := []struct {
+		name  string
+		shape func(n int) string
+	}{
+		{"prefix operator", func(n int) string { return fmt.Sprintf("SELECT %s1 FROM t", strings.Repeat("@ ", n)) }},
+		{"generic operator operand", func(n int) string {
+			return fmt.Sprintf("SELECT %s1%s FROM t", strings.Repeat("(1 <-> ", n), strings.Repeat(")", n))
+		}},
+	}
+	for _, sh := range shapes {
+		n := maxExprDepth
+		for n > 0 && codeOf(db, sh.shape(n)) == "54001" {
+			n--
+		}
+		if c := codeOf(db, sh.shape(n)); c != "42883" {
+			t.Errorf("%s at depth %d = %s, want 42883", sh.name, n, c)
+		}
+		if c := codeOf(db, sh.shape(maxExprDepth*2)); c != "54001" {
+			t.Errorf("%s past the limit = %s, want 54001", sh.name, c)
 		}
 	}
 }

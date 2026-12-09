@@ -4694,6 +4694,9 @@ pub(crate) fn expr_calls_seq_mutator(e: &Expr) -> bool {
         | Expr::Regex { lhs, rhs, .. } => {
             expr_calls_seq_mutator(lhs) || expr_calls_seq_mutator(rhs)
         }
+        Expr::Operator { lhs, rhs, .. } => {
+            lhs.as_deref().is_some_and(expr_calls_seq_mutator) || expr_calls_seq_mutator(rhs)
+        }
         Expr::In { lhs, list, .. } => {
             expr_calls_seq_mutator(lhs) || list.iter().any(expr_calls_seq_mutator)
         }
@@ -5226,6 +5229,12 @@ pub(crate) fn collect_expr_privs(e: &Expr, req: &mut PrivReq, locals: &HashSet<S
             collect_expr_privs(lhs, req, locals);
             collect_expr_privs(rhs, req, locals);
         }
+        Expr::Operator { lhs, rhs, .. } => {
+            if let Some(lhs) = lhs {
+                collect_expr_privs(lhs, req, locals);
+            }
+            collect_expr_privs(rhs, req, locals);
+        }
         Expr::In { lhs, list, .. } => {
             collect_expr_privs(lhs, req, locals);
             for x in list {
@@ -5324,6 +5333,9 @@ pub(crate) fn expr_reads_columns(e: &Expr) -> bool {
         | Expr::IsDistinctFrom { lhs, rhs, .. }
         | Expr::Like { lhs, rhs, .. }
         | Expr::Regex { lhs, rhs, .. } => expr_reads_columns(lhs) || expr_reads_columns(rhs),
+        Expr::Operator { lhs, rhs, .. } => {
+            lhs.as_deref().is_some_and(expr_reads_columns) || expr_reads_columns(rhs)
+        }
         Expr::In { lhs, list, .. } => {
             expr_reads_columns(lhs) || list.iter().any(expr_reads_columns)
         }
@@ -6336,11 +6348,30 @@ fn locate_node_error(err: EngineError, e: &Expr) -> EngineError {
             op: UnaryOp::Neg,
             operand,
             pos,
+        }
+        | Expr::Operator {
+            lhs: None,
+            rhs: operand,
+            pos,
+            ..
         } if operator_error => {
             operator_hint = Some(if is_unknown_literal(operand) {
                 error_hint::OPERATOR_AMBIGUOUS
             } else {
                 error_hint::OPERATOR_NO_MATCH_PREFIX
+            });
+            *pos
+        }
+        Expr::Operator {
+            lhs: Some(lhs),
+            rhs,
+            pos,
+            ..
+        } if operator_error => {
+            operator_hint = Some(if is_unknown_literal(lhs) && is_unknown_literal(rhs) {
+                error_hint::OPERATOR_AMBIGUOUS
+            } else {
+                error_hint::OPERATOR_NO_MATCH
             });
             *pos
         }
@@ -8301,6 +8332,9 @@ fn resolve_node(
             ))
         }),
         Expr::Binary { op, lhs, rhs, .. } => resolve_binary(scope, *op, lhs, rhs, agg, params),
+        Expr::Operator {
+            symbol, lhs, rhs, ..
+        } => resolve_generic_operator(scope, symbol, lhs.as_deref(), rhs, agg, params),
         Expr::Quantified {
             op,
             all,

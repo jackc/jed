@@ -629,14 +629,16 @@ results back from the output lane; whether a core does so by copying or by viewi
 directly is per-core and unobservable. Results, cost and errors are identical to a single-row kernel
 over the same rows, by construction.
 
-### 4.2.2 Host operators — new overloads of the built-in symbols (decided 2026-12-05, not built)
+### 4.2.2 Host operators — overloads of the built-in symbols and new symbols (decided 2026-12-05; new symbols decided 2026-12-09, builtin-registration.md D11)
 
-> **Decided:** a host may bind an existing binary operator symbol to a registered host function for
-> operand types the built-in operators do not accept. It may not invent a symbol. PostgreSQL's
-> `CREATE OPERATOR` allows both; jed takes only the first. A new symbol would make the lexer and the
-> precedence tower depend on the environment, so the same SQL text would parse differently under two
-> environments. Overloading a symbol the grammar already lexes changes resolution only, and
-> resolution already depends on the environment through host functions.
+> **Decided:** a host may bind a binary operator symbol to a registered host function for operand
+> types the built-in operators do not accept — an existing symbol, or a **new** one. The lexer reads
+> operators by PostgreSQL's rule ([grammar.md §4](grammar.md)): any run of operator characters is one
+> token whatever is registered, and a symbol the grammar does not rank is a *generic operator* at
+> the "any other operator" rung. So a new symbol changes neither lexing nor precedence: the same SQL
+> text parses identically under every environment, and only its resolution differs — as it already
+> does through host functions. (Until D11 the lexer knew a fixed token set, and a host could bind
+> only a symbol it already lexed.)
 
 The motivating use is host types (§4.3): `geo_point && geo_point` reads better than
 `geo_overlaps(a, b)`, and a host opclass (§8.2) maps operators to strategies, so it needs operators
@@ -657,17 +659,22 @@ takes everything else from the function: its kernel (single-row or batch), resul
 type-checked (§4.2 checked result), and recorded as a dependency (§7/§7.1/§8.1) exactly as the
 call is. The function stays callable by its own name too, as PostgreSQL's operator functions are.
 
-**Which symbols.** Every binary punctuation operator the grammar lexes, except the comparisons:
+**Which symbols.** Any symbol that lexes as exactly one operator token ([grammar.md §4](grammar.md)),
+except the closed comparison and pattern symbols below:
 
-| Overloadable | Symbols |
+| Registrable | Symbols |
 |---|---|
 | arithmetic | `+` `-` `*` `/` `%` |
 | concatenation, containment, overlap | `\|\|` `@>` `<@` `&&` |
 | range position | `<<` `>>` `&<` `&>` `-\|-` |
 | JSON | `->` `->>` `#>` `#>>` `?` `?\|` `?&` `#-` `@?` `@@` |
+| generic | any other operator run: `<->`, `<<=`, `>>=`, `#`, `\|/`, `@-`, … (at most 63 bytes) |
 
-An operator keeps the precedence and associativity its symbol already has ([functions.md
-§6](functions.md), [grammar.ebnf](../grammar/grammar.ebnf)). PostgreSQL also fixes precedence by
+The ranked symbols with a built-in meaning that an overload extends are shared data
+(`overloadable_operators` in [../functions/catalog.toml](../functions/catalog.toml)); a generic
+symbol has no built-in meaning. An operator keeps the precedence and associativity its symbol
+already has ([functions.md §6](functions.md), [grammar.ebnf](../grammar/grammar.ebnf)): a ranked
+symbol its rung, a generic one the "any other operator" rung. PostgreSQL also fixes precedence by
 symbol rather than by operator.
 
 Not overloadable:
@@ -676,11 +683,15 @@ Not overloadable:
   what they mean: index matching, equivalence classes, hash and merge joins, sort elision. A host type
   gets them from its Equatable and Ordered methods (§3.2), never from an operator registration.
 - **The regex operators** `~` `~*` `!~` `!~*`. `!~` is `~` with a negation flag, and `SIMILAR TO`
-  desugars to `~`, so these are not independent symbols.
+  desugars to `~`, so these are not independent symbols. PostgreSQL's LIKE spellings `~~` `~~*`
+  `!~~` `!~~*` are closed too (builtin-registration.md D8), though jed lexes them as generic
+  operators.
 - **Keyword and structural forms**: `AND` `OR` `NOT`, `IS`, `IN`, `BETWEEN`, `LIKE`/`ILIKE`,
   `AT TIME ZONE`, `::`, `COLLATE`, subscripts, field selection.
-- **Prefix operators**: only binary operators can be registered. A prefix form (unary `-` over a host
-  type) can be added later without changing anything here.
+- **Prefix operators**: only binary operators can be registered. Every operator symbol already
+  parses as a prefix operator ([grammar.md §4](grammar.md)) and resolves to `42883`; registering a
+  prefix form (builtin-registration.md §3.4 item 2) can be added later without changing anything
+  here.
 
 **Resolution: the built-in operators go first.** With both operands resolved:
 
@@ -702,8 +713,8 @@ Not overloadable:
 
 | Case | SQLSTATE |
 |---|---|
-| A symbol the grammar does not lex | `42601` |
-| A lexed symbol outside the overloadable set (a comparison, a regex operator) | `0A000` |
+| A symbol that does not lex as exactly one operator token (`=>`, `<->-`, a word, a comment start, longer than 63 bytes) | `42601` |
+| A closed comparison or pattern symbol (`=` `<>` `!=` `<` `>` `<=` `>=` `~` `~*` `!~` `!~*` `~~` `~~*` `!~~` `!~~*`) | `0A000` |
 | No registered function of that name with exactly that two-argument signature | `42883` |
 | A second binding of the same `(symbol, left, right)` | `42723` |
 | A built-in operator already accepts `(left, right)` for that symbol | `42723` |
@@ -1549,7 +1560,7 @@ When a section here is ratified, update **in the same change** (mirrors [determi
 | §3 | The `TypeExpr` model + the capability ladder + the closed container axis | **proposed** (composite arm is **landed**) |
 | §4.1 | Composite types (derived codec, G2 free, self-describing) | **landed as a type**; composite-**as-key** **landed** (§14 step 2, `composite-field-slots` [encoding.md §2.15](encoding.md); array-of-composite element the lone remaining `0A000`) |
 | §4.2 | Host scalar functions (registry, signature overloads, vectorized, cost, volatility) | **landed** (all 3 cores): registry + resolve + eval seam, exact-signature overloading, cost charged/gated, strict, wrong-type-caught, 42723 (§14 step 3); **plus** `component_id`/`semantic_version` + index-backing (§14 step 4); **plus** the batched column-in/column-out kernel ABI (§4.2.1), batched at the buffered projection, the streaming primary-key scan (projection + `WHERE`), and the streaming sort/spool emission. Non-strict, container args, cross-core *taint enforcement*, and batching at the remaining sites still deferred |
-| §4.2.2 | Host operators — overloads of existing binary symbols, bound to host functions | **landed** (all 3 cores, §14 step 4c; [host-types.md §6](host-types.md)) |
+| §4.2.2 | Host operators — overloads of existing binary symbols and new (generic) symbols, bound to host functions | **landed** (all 3 cores, §14 step 4c; [host-types.md §6](host-types.md)) |
 | §4.3 | Host scalar types (Storable→Indexed ladder, `type_code 25`, opaque) | **landed** in the byte-order form of [host-types.md](host-types.md) (all 3 cores, `format_version` 67; a type directory entry from v74); a host comparator is a follow-on |
 | §5 | Dispatch — registry the many, inline the few (§5.1 splits the **seam** from the **dogfood**; function seam first) | **built** for built-in scalar functions + aggregates *and* the **host function injection seam** (§14 step 3, all 3 cores): a host kernel is reached by id through the frozen registry alongside the inlined built-in arms. Type-vtable depth (Fork A) + the type-method seam (step 5) **proposed** |
 | §6 | Persisted host-type catalog + on-disk representation (`type_code 25`) | **landed** at `format_version` 67 as an inline per-use identity (name, component, version — [host-types.md §8](host-types.md)), not a separate catalog; from v74 a per-file type directory (catalog group 10) that each use references by index |

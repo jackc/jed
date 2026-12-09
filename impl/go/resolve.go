@@ -2610,7 +2610,7 @@ func locateNodeError(err error, e exprNode) error {
 			pos = e.Pos
 		}
 	case exprUnary:
-		if operatorError && e.Unary.Op == opNeg {
+		if operatorError && (e.Unary.Op == opNeg || e.Unary.Op == opGenericPrefix) {
 			operatorHint = hintOperatorNoMatchPrefix
 			if isUnknownLiteral(e.Unary.Operand) {
 				operatorHint = hintOperatorAmbiguous
@@ -4146,6 +4146,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		resultRt := resolvedTypeOf(target)
 		return &rExpr{kind: reCast, operand: inner, result: target, typmod: decTypmod, trap: castTrapClass(ity, target, decTypmod)}, resultRt, nil
 	case exprUnary:
+		if e.Unary.Op == opGenericPrefix {
+			return resolveGenericOperator(s, e.Unary.Sym, nil, e.Unary.Operand, ag, params)
+		}
 		if e.Unary.Op == opNeg {
 			rop, ty, err := resolve(s, e.Unary.Operand, ctx, ag, params)
 			if err != nil {
@@ -5821,18 +5824,6 @@ func resolveBuiltinBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramType
 				fmt.Sprintf("operator does not exist: %s #- text[]", rtName(baseTy)))
 		}
 		return resolveJSONbDelete(s, true, b.Rhs, rbase, ag, params)
-	case opStrictlyLeftEq, opStrictlyRightEq:
-		// No built-in operator uses `<<=` / `>>=` (host-types.md §6.1).
-		_, lt, err := resolve(s, b.Lhs, nil, ag, params)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		_, rt, err := resolve(s, b.Rhs, nil, ag, params)
-		if err != nil {
-			return nil, resolvedType{}, err
-		}
-		return nil, resolvedType{}, newError(UndefinedFunction,
-			fmt.Sprintf("operator does not exist: %s %s %s", rtName(lt), binaryOpSymbol(b.Op), rtName(rt))).hinted(hintOperatorNoMatch)
 	default: // OpAnd, OpOr
 		rl, lt, err := resolve(s, b.Lhs, nil, ag, params)
 		if err != nil {

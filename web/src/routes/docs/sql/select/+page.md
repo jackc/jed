@@ -649,6 +649,22 @@ element. Matching is strict — a `NULL` element matches nothing, including anot
 
 <LiveSql demo="containmentExample" query={containmentExample} rows={2} />
 
+## Operator tokens and precedence
+
+Operators are read the way PostgreSQL reads them. Any run of the characters
+``~ ! @ # ^ & | ` ? + - * / % < > =`` is **one** operator, cut before a `--` or `/*` comment
+inside it; a trailing `+` or `-` is split off only when the run holds none of ``~ ! @ # ^ & | ` ? %``.
+So `1*-1` is `1 * -1` and `1<>-1` is `1 <> -1`, but `'a'||-1` is the operator `||-`, `5%-2` is
+`%-`, and `a->>='x'` is `->>=` — each "operator does not exist" (`42883`), exactly as in
+PostgreSQL. Put a space between two operators to keep them apart: `a ->> 'k' = 'x'`.
+
+From loosest to tightest: `OR`, `AND`, `NOT`, the comparisons (`=`, `<>`/`!=`, `<`, `>`, `<=`,
+`>=`, `LIKE`, `~`, `BETWEEN`, `IN`, `IS`), then every other operator (`||`, `@>`, `<@`, `&&`, the
+JSON and range operators, and any operator a host registers under a new symbol, such as `<->`),
+then `+` `-`, then `*` `/` `%`, then `AT TIME ZONE`, unary `-`, and `::`. An operator jed has no
+built-in meaning for (`!`, `@`, `#`, `<->`, …) parses at the "other operator" rung and is `42883`
+unless a host operator (see Host types) is registered for its operand types.
+
 ## Quantified comparisons (`ANY` / `ALL`)
 
 A comparison operator followed by `ANY` (or its synonym `SOME`) or `ALL` over an array tests it

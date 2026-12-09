@@ -75,8 +75,9 @@ SELECT v FROM t WHERE id = 1 /* outer /* inner */ still open
 statement error 42601
 SELECT v FROM t WHERE id = 1 /*/
 
-# A stray `*/` with no opener is NOT comment syntax — it lexes as `*` `/` and fails at parse.
-statement error 42601
+# A stray `*/` with no opener is NOT comment syntax — it is an operator run, the generic operator
+# `*/` (grammar.md §4), and no such operator exists (42883, as in PostgreSQL).
+statement error 42883
 SELECT v */ 1 FROM t
 
 # Comment-only input is "no statement": the one-statement-per-input rule (grammar.md §1)

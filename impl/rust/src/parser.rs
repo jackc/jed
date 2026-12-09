@@ -7030,9 +7030,10 @@ impl Parser {
         lhs
     }
 
-    /// Whether the next token is an operator of the "any other operator" rung (parse_concat).
+    /// Whether the next token is an operator of the "any other operator" rung (parse_concat): a
+    /// symbol the grammar ranks there, or a generic operator (grammar.md §4).
     fn at_concat_op(&self) -> bool {
-        Self::concat_op(self.peek()).is_some()
+        Self::concat_op(self.peek()).is_some() || matches!(self.peek(), Token::Op(_))
     }
 
     /// The binary operator a token denotes at the "any other operator" rung.
@@ -7046,8 +7047,6 @@ impl Parser {
             Token::Overlaps => BinaryOp::Overlaps,
             Token::StrictlyLeft => BinaryOp::StrictlyLeft,
             Token::StrictlyRight => BinaryOp::StrictlyRight,
-            Token::StrictlyLeftEq => BinaryOp::StrictlyLeftEq,
-            Token::StrictlyRightEq => BinaryOp::StrictlyRightEq,
             Token::NotExtendRight => BinaryOp::NotExtendRight,
             Token::NotExtendLeft => BinaryOp::NotExtendLeft,
             Token::Adjacent => BinaryOp::Adjacent,
@@ -7069,12 +7068,23 @@ impl Parser {
     fn parse_concat_tail(&mut self, lhs: Result<Expr>) -> Result<Expr> {
         let mut lhs = lhs?;
         let base = self.depth;
-        while let Some(op) = Self::concat_op(self.peek()) {
+        while self.at_concat_op() {
             self.deepen()?; // each chained operator is one more AST level
             let pos = self.here();
-            self.bump();
+            let op = Self::concat_op(self.peek());
+            let tok = self.advance();
             let rhs = self.parse_additive()?;
-            lhs = binary(op, lhs, rhs, pos);
+            lhs = match (op, tok) {
+                (Some(op), _) => binary(op, lhs, rhs, pos),
+                // A generic operator: left-associative at this rung, as PostgreSQL's `Op`.
+                (None, Token::Op(symbol)) => Expr::Operator {
+                    symbol,
+                    lhs: Some(Box::new(lhs)),
+                    rhs: Box::new(rhs),
+                    pos,
+                },
+                (None, _) => unreachable!("at_concat_op admitted the token"),
+            };
         }
         self.depth = base;
         Ok(lhs)
@@ -7198,7 +7208,31 @@ impl Parser {
         if matches!(self.peek(), Token::Minus) {
             return self.parse_negation();
         }
+        if prefix_operator_symbol(self.peek()).is_some() {
+            return self.parse_prefix_operator();
+        }
         self.parse_postfix()
+    }
+
+    /// A prefix operator (grammar.md §4, PostgreSQL's `qual_Op a_expr`): any operator token that is
+    /// not one of the arithmetic or comparison symbols, applied to everything to its right that
+    /// binds tighter than the "any other operator" rung — an additive expression, so `@ 1 + 2` is
+    /// `@ (1 + 2)` and `@ 1 || 2` is `(@ 1) || 2`. Its own frame (spec/design/cost.md §7.1).
+    #[inline(never)]
+    fn parse_prefix_operator(&mut self) -> Result<Expr> {
+        let pos = self.here();
+        let symbol = prefix_operator_symbol(self.peek()).expect("a prefix operator token");
+        self.bump();
+        // each chained prefix operator is one more AST level, as unary `-`.
+        self.deepen()?;
+        let operand = self.parse_additive()?;
+        self.undeepen();
+        Ok(Expr::Operator {
+            symbol,
+            lhs: None,
+            rhs: Box::new(operand),
+            pos,
+        })
     }
 
     /// A unary `-` and its operand, in its own frame (spec/design/cost.md §7.1).
@@ -8982,8 +9016,6 @@ fn render_token(t: &Token) -> String {
         Token::Overlaps => "&&".into(),
         Token::StrictlyLeft => "<<".into(),
         Token::StrictlyRight => ">>".into(),
-        Token::StrictlyLeftEq => "<<=".into(),
-        Token::StrictlyRightEq => ">>=".into(),
         Token::NotExtendRight => "&<".into(),
         Token::NotExtendLeft => "&>".into(),
         Token::Adjacent => "-|-".into(),
@@ -8999,6 +9031,7 @@ fn render_token(t: &Token) -> String {
         Token::TildeStar => "~*".into(),
         Token::BangTilde => "!~".into(),
         Token::BangTildeStar => "!~*".into(),
+        Token::Op(s) => s.clone(),
         Token::Eof => String::new(),
     }
 }
@@ -9352,6 +9385,39 @@ fn is_table_ref_stop_keyword(kw: &str) -> bool {
 }
 
 /// Build a binary-operator expression node.
+/// The spelling of an operator token usable as a prefix operator (grammar.md §4): PostgreSQL's `Op`
+/// tokens — a generic operator, or a symbol jed ranks at the "any other operator" or pattern rung —
+/// and not the arithmetic, comparison or `=>` tokens. Unary `-` is parsed by its own rule.
+fn prefix_operator_symbol(t: &Token) -> Option<String> {
+    match t {
+        Token::Op(s) => Some(s.clone()),
+        Token::Concat
+        | Token::Contains
+        | Token::JsonPathExists
+        | Token::JsonPathMatch
+        | Token::ContainedBy
+        | Token::Overlaps
+        | Token::StrictlyLeft
+        | Token::StrictlyRight
+        | Token::NotExtendRight
+        | Token::NotExtendLeft
+        | Token::Adjacent
+        | Token::Arrow
+        | Token::ArrowText
+        | Token::HashArrow
+        | Token::HashArrowText
+        | Token::Question
+        | Token::QuestionPipe
+        | Token::QuestionAmp
+        | Token::HashMinus
+        | Token::Tilde
+        | Token::TildeStar
+        | Token::BangTilde
+        | Token::BangTildeStar => Some(render_token(t)),
+        _ => None,
+    }
+}
+
 fn binary(op: BinaryOp, lhs: Expr, rhs: Expr, pos: SrcPos) -> Expr {
     Expr::Binary {
         op,

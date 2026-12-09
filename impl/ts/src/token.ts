@@ -58,10 +58,6 @@ export type TokenKind =
   | "overlaps" // && — the array overlap operator (a && b — do a and b share an element); two "&"
   //              scanned greedily, a lone "&" is a 42601 syntax error (spec/design/grammar.md §40)
   | "strictlyLeft" // << — the range strictly-left operator (a << b). Two "<". See range-functions.md §3 (RF3).
-  // <<= / >>= — lexed operators with no built-in meaning, for a host to overload
-  // (spec/design/host-types.md §6.1).
-  | "strictlyLeftEq"
-  | "strictlyRightEq"
   | "strictlyRight" // >> — the range strictly-right operator (a >> b). Two ">". See range-functions.md §3 (RF3).
   | "notExtendRight" // &< — the range not-extend-right operator (a &< b). "&" then "<". See range-functions.md §3.
   | "notExtendLeft" // &> — the range not-extend-left operator (a &> b). "&" then ">". See range-functions.md §3.
@@ -72,6 +68,10 @@ export type TokenKind =
   | "bangTilde" // !~ — the negated regex match operator (s !~ p). "!" then "~", checked before "!="→"ne".
   | "bangTildeStar" // !~* — the negated case-insensitive regex match operator (s !~* p). "!" "~" "*".
   | "param" // a bind parameter $N — `paramIndex` holds the 1-based index (spec/design/api.md §5)
+  // a generic operator (spec/design/grammar.md §4, PostgreSQL's Op): any other run of the operator
+  // characters ~ ! @ # ^ & | ` ? + - * / % < > =, cut by PostgreSQL's rule (lexer.ts); `sym` holds
+  // its spelling. Infix at the "any other operator" rung or prefix, resolved by its spelling.
+  | "op"
   | "eof"; // end of input
 
 // Token is a lexed token. `word` holds the text for "word"; `int` holds the unsigned
@@ -88,4 +88,5 @@ export type Token = {
   decDigits?: string;
   decScale?: number;
   paramIndex?: number; // for "param": the 1-based bind-parameter index
+  sym?: string; // for "op": the generic operator's spelling
 };

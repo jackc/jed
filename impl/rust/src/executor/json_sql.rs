@@ -264,6 +264,7 @@ pub(crate) fn json_default_shape_ok(e: &Expr) -> bool {
             over, over_name, ..
         } => over.is_none() && over_name.is_none(),
         Expr::Binary { op, .. } => !matches!(op, BinaryOp::And | BinaryOp::Or),
+        Expr::Operator { .. } => true,
         Expr::Unary { op, .. } => !matches!(op, UnaryOp::Not),
         Expr::Cast { inner, .. } | Expr::Collate { inner, .. } => json_default_shape_ok(inner),
         _ => false,

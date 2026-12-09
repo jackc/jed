@@ -100,9 +100,27 @@ func TestHostTypeRegistrationErrors(t *testing.T) {
 		sym, fn, l, r string
 		want          string
 	}{
-		{"&", "blob_has", "blob", "blob", "42601"},
+		// A symbol must lex as exactly one operator token (grammar.md §4).
+		{"", "blob_has", "blob", "blob", "42601"},
+		{"a", "blob_has", "blob", "blob", "42601"},
+		{" <->", "blob_has", "blob", "blob", "42601"},
+		{"<->-", "blob_has", "blob", "blob", "42601"},
+		{"=>", "blob_has", "blob", "blob", "42601"},
+		{"--", "blob_has", "blob", "blob", "42601"},
+		{"/*", "blob_has", "blob", "blob", "42601"},
+		{strings.Repeat("@", 64), "blob_has", "blob", "blob", "42601"},
+		// The closed comparison and pattern symbols (builtin-registration.md D8).
 		{"=", "blob_has", "blob", "blob", "0A000"},
+		{"!=", "blob_has", "blob", "blob", "0A000"},
 		{"~", "blob_has", "blob", "blob", "0A000"},
+		{"!~*", "blob_has", "blob", "blob", "0A000"},
+		{"~~", "blob_has", "blob", "blob", "0A000"},
+		// A generic operator: any other symbol (D11).
+		{"&", "blob_has", "blob", "blob", ""},
+		{"<->", "blob_has", "blob", "blob", ""},
+		{"@-", "blob_has", "blob", "blob", ""},
+		{strings.Repeat("@", 63), "blob_has", "blob", "blob", ""},
+		{"<->", "blob_has", "blob", "blob", "42723"},
 		{"@>", "blob_has", "blob", "nope", "42704"},
 		{"@>", "missing", "blob", "blob", "42883"},
 		{"@>", "blob_has", "blob", "blob", ""},

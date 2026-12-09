@@ -530,7 +530,7 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// Add the fourteen types, their functions, `json_size`, `jsonb_count`, `path_size`,
 /// `lower(icase)`, `mod(ord64, ord64)` and `twice(text)`, the
 /// `i64`/`ord64`, `i64`/`step64` and `boolean`/`flag` casts, the implicit `label → text` cast, the `boolean → decimal` and `i16 → boolean` casts between
-/// built-in types, `ord64 + i64`, the six lane-kernel functions and the six aggregates to `b`.
+/// built-in types, `ord64 + i64`, `ord64 <-> ord64`, the six lane-kernel functions and the six aggregates to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -577,6 +577,22 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
                 None => Err(EngineError::new(
                     SqlState::NumericValueOutOfRange,
                     "ord64 out of range",
+                )),
+            }
+        }),
+    });
+    fs.push(Function {
+        name: "ord_distance",
+        args: vec!["ord64", "ord64"],
+        result: "i64",
+        kernel: Box::new(|args| {
+            let a = args[0].as_host_int().unwrap_or_default();
+            let b = args[1].as_host_int().unwrap_or_default();
+            match a.checked_sub(b).and_then(i64::checked_abs) {
+                Some(d) => Ok(Value::Int(d)),
+                None => Err(EngineError::new(
+                    SqlState::NumericValueOutOfRange,
+                    "ord_distance out of range",
                 )),
             }
         }),
@@ -820,6 +836,7 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     b = b.register_cast("ord64", "i64", "ord_value", CastContext::Explicit)?;
     b = b.register_cast("label", "text", "label_text", CastContext::Implicit)?;
     b = b.register_operator("+", "ord_add", "ord64", "i64")?;
+    b = b.register_operator("<->", "ord_distance", "ord64", "ord64")?;
     b = b.register_cast("i64", "step64", "step64", CastContext::Assignment)?;
     b = b.register_cast("step64", "i64", "step_value", CastContext::Explicit)?;
     b = b.register_cast("bool", "flag", "flag", CastContext::Assignment)?;

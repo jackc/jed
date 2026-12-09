@@ -2,9 +2,10 @@
 // cost.md §7.1). Not a `*.test.ts` file, so the runner does not execute it directly: the test spawns
 // `node --stack-size=<budget> tests/depth_stack_child.ts [shape…]`, which runs every nesting vector
 // (or the named ones) at the deepest depth the parser accepts, and just past it, on a fresh session,
-// and prints one JSON line per shape: { name, depth, deepest, past }. `deepest` is "ok" when the
-// accepted form runs end to end, `past` is "54001" when the over-limit form is rejected, and either
-// is "overflow" when V8 throws a RangeError (the stack budget is exceeded). The argument `long in
+// and prints one JSON line per shape: { name, depth, deepest, want, past }. `deepest` is "ok" when
+// the accepted form runs end to end (else its SQLSTATE; `want` is what the shape expects there, "ok"
+// unless it fails by design after the whole recursion), `past` is "54001" when the over-limit form is
+// rejected, and either is "overflow" when V8 throws a RangeError (the stack budget is exceeded). The argument `long in
 // list` instead runs longInList's statements, one JSON line each: { sql, code, ms }.
 
 import { EngineError, type Session } from "../src/tooling.ts";
@@ -16,6 +17,9 @@ interface Shape {
   name: string;
   shape: (n: number) => string;
   setup?: (n: number) => string[];
+  // The outcome at the deepest accepted depth when it is not "ok": a generic operator nothing defines
+  // fails 42883 at the innermost level, after the whole recursion.
+  want?: string;
 }
 
 function nest(open: string, inner: string, close: string, n: number): string {
@@ -75,6 +79,14 @@ export const SHAPES: Shape[] = [
   ),
   s("comparison operand", (n) => `SELECT ${nest("(true = ", "true", ")", n)} FROM t`),
   s("cast chain", (n) => `SELECT 1${"::int4".repeat(n)} FROM t`),
+  // A prefix operator and a right-nested generic infix operator (grammar.md §4) recurse through the
+  // parser and the resolver like unary minus and parentheses do.
+  { name: "prefix operator", shape: (n) => `SELECT ${"@ ".repeat(n)}1 FROM t`, want: "42883" },
+  {
+    name: "generic operator operand",
+    shape: (n) => `SELECT ${nest("(1 <-> ", "1", ")", n)} FROM t`,
+    want: "42883",
+  },
   s("CAST", (n) => `SELECT ${nest("CAST(", "1", " AS i64)", n)} FROM t`),
   s("function call", (n) => `SELECT ${nest("abs(", "1", ")", n)} FROM t`),
   s("COALESCE", (n) => `SELECT ${nest("coalesce(NULL, ", "1", ")", n)} FROM t`),
@@ -241,10 +253,12 @@ for (const sh of SHAPES) {
     const depth = deepestAccepted(sh);
     const deepest = runAll(statements(sh, depth));
     const past = runAll(statements(sh, MAX_EXPR_DEPTH * 2));
-    console.log(JSON.stringify({ name: sh.name, depth, deepest, past }));
+    console.log(JSON.stringify({ name: sh.name, depth, deepest, want: sh.want ?? "ok", past }));
   } catch (e) {
     if (!(e instanceof RangeError)) throw e;
-    console.log(JSON.stringify({ name: sh.name, depth: 0, deepest: "overflow", past: "" }));
+    console.log(
+      JSON.stringify({ name: sh.name, depth: 0, deepest: "overflow", want: "ok", past: "" }),
+    );
   }
 }
 if (wanted.size === 0 || wanted.has("view chain")) console.log(JSON.stringify(viewChain()));

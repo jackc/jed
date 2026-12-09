@@ -169,6 +169,124 @@ fn scan_number(sql: &str, start: usize) -> Result<(Token, usize)> {
     Ok((Token::Decimal(digits, scale), end))
 }
 
+/// Is `c` one of PostgreSQL's operator characters (scan.l `op_chars`: `~ ! @ # ^ & | ` ? + - * / %
+/// < > =`)?
+fn is_op_char(c: u8) -> bool {
+    matches!(
+        c,
+        b'~' | b'!'
+            | b'@'
+            | b'#'
+            | b'^'
+            | b'&'
+            | b'|'
+            | b'`'
+            | b'?'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'<'
+            | b'>'
+            | b'='
+    )
+}
+
+/// The longest operator a statement may spell: PostgreSQL's `NAMEDATALEN - 1` bytes (grammar.md §4).
+pub const MAX_OPERATOR_LENGTH: usize = 63;
+
+/// The end of the operator starting at `sql[start]` (an operator character that does not start a
+/// comment) — PostgreSQL's `{operator}` rule (scan.l, grammar.md §4): the longest run of operator
+/// characters, cut before the first `/*` or `--` inside it; then, when the run is longer than one
+/// character and ends in `+` or `-`, those trailing signs are given back one by one unless the run
+/// holds one of `~ ! @ # ^ & | ` ? %` (so `*-` is `*` then `-`, while `@-` stays one operator). An
+/// operator longer than [`MAX_OPERATOR_LENGTH`] is 42601.
+fn scan_operator(sql: &str, start: usize) -> Result<usize> {
+    let bytes = sql.as_bytes();
+    let mut end = start + 1;
+    while end < bytes.len() && is_op_char(bytes[end]) {
+        let pair = (bytes[end - 1], bytes[end]);
+        if pair == (b'/', b'*') || pair == (b'-', b'-') {
+            end -= 1;
+            break;
+        }
+        end += 1;
+    }
+    let run = &bytes[start..end];
+    if run.len() > 1 && matches!(run[run.len() - 1], b'+' | b'-') {
+        let qualifies = run.iter().any(|c| b"~!@#^&|`?%".contains(c));
+        if !qualifies {
+            while end - start > 1 && matches!(bytes[end - 1], b'+' | b'-') {
+                end -= 1;
+            }
+        }
+    }
+    if end - start > MAX_OPERATOR_LENGTH {
+        return Err(syntax(format!(
+            "operator too long at or near \"{}\"",
+            &sql[start..end]
+        )));
+    }
+    Ok(end)
+}
+
+/// Whether `symbol` lexes as exactly one operator token (grammar.md §4): a run of operator
+/// characters that starts no comment, is cut nowhere by PostgreSQL's rule, and is not `=>` (the
+/// named-argument arrow). What a host may name in an operator registration.
+pub(crate) fn is_operator_symbol(symbol: &str) -> bool {
+    !symbol.is_empty()
+        && symbol.bytes().all(is_op_char)
+        && !symbol.starts_with("--")
+        && !symbol.starts_with("/*")
+        && symbol != "=>"
+        && matches!(scan_operator(symbol, 0), Ok(end) if end == symbol.len())
+}
+
+/// The token for an operator spelling: the token the grammar places for it (the comparisons, the
+/// arithmetic operators, `=>`, and the symbols jed ranks — grammar.ebnf), else a generic operator.
+/// `!=` is `<>`.
+pub(crate) fn operator_token(sym: &str) -> Token {
+    match sym {
+        "+" => Token::Plus,
+        "-" => Token::Minus,
+        "*" => Token::Star,
+        "/" => Token::Slash,
+        "%" => Token::Percent,
+        "=" => Token::Eq,
+        "<" => Token::Lt,
+        ">" => Token::Gt,
+        "<=" => Token::Le,
+        ">=" => Token::Ge,
+        "<>" | "!=" => Token::Ne,
+        "=>" => Token::FatArrow,
+        "||" => Token::Concat,
+        "@>" => Token::Contains,
+        "@?" => Token::JsonPathExists,
+        "@@" => Token::JsonPathMatch,
+        "<@" => Token::ContainedBy,
+        "&&" => Token::Overlaps,
+        "<<" => Token::StrictlyLeft,
+        ">>" => Token::StrictlyRight,
+        "&<" => Token::NotExtendRight,
+        "&>" => Token::NotExtendLeft,
+        "-|-" => Token::Adjacent,
+        "->" => Token::Arrow,
+        "->>" => Token::ArrowText,
+        "#>" => Token::HashArrow,
+        "#>>" => Token::HashArrowText,
+        "?" => Token::Question,
+        "?|" => Token::QuestionPipe,
+        "?&" => Token::QuestionAmp,
+        "#-" => Token::HashMinus,
+        "~" => Token::Tilde,
+        "~*" => Token::TildeStar,
+        "!~" => Token::BangTilde,
+        "!~*" => Token::BangTildeStar,
+        _ => Token::Op(sym.to_string()),
+    }
+}
+
 /// The largest bind-parameter index a statement may name (`$65535`, spec/design/api.md §5):
 /// PostgreSQL's wire-protocol limit on the parameters of one statement. A fixed, cross-core-identical
 /// bound, like `MAX_EXPR_DEPTH` — the parameter table a statement allocates is sized by its largest
@@ -283,83 +401,44 @@ fn lex_raw(sql: &str, starts: &mut Vec<usize>, tok_start: &mut usize) -> Result<
                 tokens.push(Token::RBracket);
                 i += 1;
             }
-            b'*' => {
-                tokens.push(Token::Star);
-                i += 1;
-            }
-            b'+' => {
-                tokens.push(Token::Plus);
-                i += 1;
-            }
-            b'-' => {
-                // `-|-` is the range adjacency operator (range-functions.md §3), scanned greedily and
-                // checked FIRST so it is never mistaken for `-` (Minus) `|-`. Its middle `|` keeps it
-                // disjoint from the `--` line comment (which needs a second `-`).
-                if bytes.get(i + 1) == Some(&b'|') && bytes.get(i + 2) == Some(&b'-') {
-                    tokens.push(Token::Adjacent);
-                    i += 3;
-                } else if bytes.get(i + 1) == Some(&b'>') && bytes.get(i + 2) == Some(&b'>') {
-                    // `->>` is the jsonb accessor-as-text operator (json-sql-functions.md §1),
-                    // scanned greedily BEFORE `->` so it is never `-> >`.
-                    tokens.push(Token::ArrowText);
-                    i += 3;
-                } else if bytes.get(i + 1) == Some(&b'>') {
-                    // `->` is the jsonb accessor operator (json-sql-functions.md §1).
-                    tokens.push(Token::Arrow);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'-') {
-                    // `--` starts a line comment running to the end of the line; comments are
-                    // whitespace (grammar.md §33). Two hyphens ALWAYS start a comment outside a
-                    // string, even abutting a token (`1--2` is `1` — PG behavior).
-                    i += 2;
-                    while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                        i += 1;
-                    }
-                } else {
-                    tokens.push(Token::Minus);
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                // `--` starts a line comment running to the end of the line; comments are
+                // whitespace (grammar.md §33). Two hyphens ALWAYS start a comment outside a string,
+                // even abutting a token (`1--2` is `1` — PG behavior); inside an operator run the
+                // run is cut before them (`scan_operator`).
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                     i += 1;
                 }
             }
-            b'/' => {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 // `/*` starts a block comment; blocks NEST (PG / the SQL standard), so a depth
                 // counter tracks open/close pairs. End of input at depth >= 1 is 42601
-                // (grammar.md §33). A `*/` with no opener is NOT comment syntax — it lexes as
-                // `*` `/` and fails at parse.
-                if bytes.get(i + 1) == Some(&b'*') {
-                    i += 2;
-                    let mut depth = 1;
-                    while depth > 0 {
-                        if i + 1 >= bytes.len() {
-                            return Err(syntax("unterminated /* comment".to_string()));
-                        }
-                        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                            depth += 1;
-                            i += 2;
-                        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                            depth -= 1;
-                            i += 2;
-                        } else {
-                            i += 1;
-                        }
+                // (grammar.md §33). A `*/` with no opener is NOT comment syntax: it is an operator
+                // run, the generic operator `*/`.
+                i += 2;
+                let mut depth = 1;
+                while depth > 0 {
+                    if i + 1 >= bytes.len() {
+                        return Err(syntax("unterminated /* comment".to_string()));
                     }
-                } else {
-                    tokens.push(Token::Slash);
-                    i += 1;
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                 }
             }
-            b'%' => {
-                tokens.push(Token::Percent);
-                i += 1;
-            }
-            b'|' => {
-                // `||` is the array concatenation operator (grammar.md §39), scanned greedily as one
-                // token; a lone `|` is not part of jed's surface (no bitwise-or) — 42601.
-                if bytes.get(i + 1) == Some(&b'|') {
-                    tokens.push(Token::Concat);
-                    i += 2;
-                } else {
-                    return Err(syntax("unexpected character '|'".to_string()));
-                }
+            _ if is_op_char(c) => {
+                // An operator: PostgreSQL's `{operator}` rule (grammar.md §4), then the token the
+                // grammar places for that spelling, else a generic operator.
+                let end = scan_operator(sql, i)?;
+                tokens.push(operator_token(&sql[i..end]));
+                i = end;
             }
             b':' => {
                 // `::` is the PostgreSQL typecast operator (grammar.md §37), scanned greedily as
@@ -370,155 +449,6 @@ fn lex_raw(sql: &str, starts: &mut Vec<usize>, tok_start: &mut usize) -> Result<
                 } else {
                     tokens.push(Token::Colon);
                     i += 1;
-                }
-            }
-            b'=' => {
-                // `=>` is the named-argument arrow (grammar.md §17), scanned greedily as one
-                // token; a bare `=` is the equality operator.
-                if bytes.get(i + 1) == Some(&b'>') {
-                    tokens.push(Token::FatArrow);
-                    i += 2;
-                } else {
-                    tokens.push(Token::Eq);
-                    i += 1;
-                }
-            }
-            b'<' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    tokens.push(Token::Le);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'>') {
-                    // `<>` is the not-equal operator (grammar.md §4), scanned greedily; its `!=`
-                    // alias is handled in the `!` arm and folds to the same token.
-                    tokens.push(Token::Ne);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'@') {
-                    // `<@` is the array contained-by operator (grammar.md §40), scanned greedily.
-                    tokens.push(Token::ContainedBy);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'=') {
-                    // `<<=` has no built-in meaning: a host may overload it (host-types.md §6.1).
-                    tokens.push(Token::StrictlyLeftEq);
-                    i += 3;
-                } else if bytes.get(i + 1) == Some(&b'<') {
-                    // `<<` is the range strictly-left operator (range-functions.md §3), scanned greedily.
-                    tokens.push(Token::StrictlyLeft);
-                    i += 2;
-                } else {
-                    tokens.push(Token::Lt);
-                    i += 1;
-                }
-            }
-            b'!' => {
-                // `!~*` / `!~` are the negated regex match operators (grammar.md §22b), checked
-                // greedily BEFORE the `!=`→`Ne` alias and the lone-`!` error. `!=` is the
-                // PostgreSQL alias for `<>` (grammar.md §4); both fold to `Token::Ne`. A lone `!`
-                // is not part of jed's surface (no factorial / boolean-not) — 42601.
-                if bytes.get(i + 1) == Some(&b'~') && bytes.get(i + 2) == Some(&b'*') {
-                    tokens.push(Token::BangTildeStar);
-                    i += 3;
-                } else if bytes.get(i + 1) == Some(&b'~') {
-                    tokens.push(Token::BangTilde);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'=') {
-                    tokens.push(Token::Ne);
-                    i += 2;
-                } else {
-                    return Err(syntax("unexpected character '!'".to_string()));
-                }
-            }
-            b'~' => {
-                // `~*` is the case-insensitive regex match operator (grammar.md §22b), scanned
-                // greedily as one token (never `~` `Star`); a bare `~` is the case-sensitive form.
-                if bytes.get(i + 1) == Some(&b'*') {
-                    tokens.push(Token::TildeStar);
-                    i += 2;
-                } else {
-                    tokens.push(Token::Tilde);
-                    i += 1;
-                }
-            }
-            b'@' => {
-                // `@>` array containment (grammar.md §40); `@?` / `@@` are the jsonpath
-                // exists / match operators (jsonpath.md §6). Scanned greedily; a lone `@` is not
-                // jed's surface — 42601.
-                if bytes.get(i + 1) == Some(&b'>') {
-                    tokens.push(Token::Contains);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'?') {
-                    tokens.push(Token::JsonPathExists);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'@') {
-                    tokens.push(Token::JsonPathMatch);
-                    i += 2;
-                } else {
-                    return Err(syntax("unexpected character '@'".to_string()));
-                }
-            }
-            b'&' => {
-                // `&&` is the array overlap operator (grammar.md §40); `&<` (not-extend-right) and
-                // `&>` (not-extend-left) are the range positional operators (range-functions.md §3).
-                // Each scanned greedily; a lone `&` is not part of jed's surface (no bitwise-and) — 42601.
-                if bytes.get(i + 1) == Some(&b'&') {
-                    tokens.push(Token::Overlaps);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'<') {
-                    tokens.push(Token::NotExtendRight);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'>') {
-                    tokens.push(Token::NotExtendLeft);
-                    i += 2;
-                } else {
-                    return Err(syntax("unexpected character '&'".to_string()));
-                }
-            }
-            b'>' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    tokens.push(Token::Ge);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'>') && bytes.get(i + 2) == Some(&b'=') {
-                    // `>>=` has no built-in meaning: a host may overload it (host-types.md §6.1).
-                    tokens.push(Token::StrictlyRightEq);
-                    i += 3;
-                } else if bytes.get(i + 1) == Some(&b'>') {
-                    // `>>` is the range strictly-right operator (range-functions.md §3), scanned greedily.
-                    tokens.push(Token::StrictlyRight);
-                    i += 2;
-                } else {
-                    tokens.push(Token::Gt);
-                    i += 1;
-                }
-            }
-            b'?' => {
-                // `?|` (any-key) / `?&` (all-keys) / `?` (key-exists) are the jsonb key-existence
-                // operators (json-sql-functions.md §1), scanned greedily. A lone `?` is the
-                // key-exists operator (jed binds parameters as `$N`, never `?`).
-                if bytes.get(i + 1) == Some(&b'|') {
-                    tokens.push(Token::QuestionPipe);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'&') {
-                    tokens.push(Token::QuestionAmp);
-                    i += 2;
-                } else {
-                    tokens.push(Token::Question);
-                    i += 1;
-                }
-            }
-            b'#' => {
-                // `#>>` / `#>` (get-at-path) and `#-` (delete-at-path) are the jsonb path operators
-                // (json-sql-functions.md §1), scanned greedily (`#>>` before `#>`). A lone `#` is not
-                // part of jed's surface — 42601.
-                if bytes.get(i + 1) == Some(&b'>') && bytes.get(i + 2) == Some(&b'>') {
-                    tokens.push(Token::HashArrowText);
-                    i += 3;
-                } else if bytes.get(i + 1) == Some(&b'>') {
-                    tokens.push(Token::HashArrow);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'-') {
-                    tokens.push(Token::HashMinus);
-                    i += 2;
-                } else {
-                    return Err(syntax("unexpected character '#'".to_string()));
                 }
             }
             b'\'' => {

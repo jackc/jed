@@ -202,9 +202,9 @@ A name that fits is unchanged — `t_a_key` stays `t_a_key`. Every auto-name is 
 so this changes only what newly created objects are called; existing databases keep their stored
 names (no format change).
 
-## 4. Lexical edges: the minus operator and two-character operators
+## 4. Lexical edges: the minus operator and operator tokens
 
-Two lexer facts are easy to get subtly wrong across cores, so the grammar pins them:
+These lexer facts are easy to get subtly wrong across cores, so the grammar pins them:
 
 - **`-` is a unary/binary operator, not part of the literal.** An `integer` token is an
   *unsigned* magnitude of digits; `-5` is the unary-minus operator applied to `5`, and
@@ -218,12 +218,44 @@ Two lexer facts are easy to get subtly wrong across cores, so the grammar pins t
     the operand of unary minus, where it folds to `-9223372036854775808` (`i64::MIN`); a
     bare `2^63` fits no signed integer type and traps `22003` at resolve time (deterministic,
     before any row is scanned).
-- **`<=`, `>=`, and `<>` are single tokens**, lexed greedily. The comparison operators are
-  `=`, `<>` (not-equal), `<`, `>`, `<=`, `>=`. **`!=` is an alias for `<>`** (PostgreSQL's
-  alternate spelling): the lexer scans `!=` and folds it to the same not-equal token, so the two
-  spellings are indistinguishable past the lexer (a lone `!` is `42601`). The
-  arithmetic operators `+ - * / %` are each single-character tokens; `*` is shared with the
-  `SELECT *` glob and disambiguated by grammatical position (only the first select item).
+- **Operators are lexed by PostgreSQL's rule** (`scan.l`'s `{operator}`, builtin-registration.md
+  D11). The operator characters are `~ ! @ # ^ & | ` ? + - * / % < > =`. At an operator character
+  that does not start a comment (`--`, `/*`, §33), the lexer takes the **longest run** of operator
+  characters, then:
+  1. cuts the run before the first `/*` or `--` inside it (`2/*c*/-1` is `2 - 1`; `2--1` is `2`);
+  2. if the run is longer than one character and ends in `+` or `-`, and holds none of
+     `~ ! @ # ^ & | ` ? %`, gives the trailing `+`/`-` characters back to the input one at a time
+     (re-checking after each), so `1*-1` is `*` then `-`, `1<>-1` is `<>` then `-`, while `'a'||-1`
+     is the single operator `||-` and `@-1` the single operator `@-`;
+  3. rejects a run longer than **63 bytes** (PostgreSQL's `NAMEDATALEN - 1`): `42601`
+     *operator too long*.
+
+  The run is then one token. The spellings the grammar **ranks** keep their own tokens: the
+  comparisons `=`, `<>`, `<`, `>`, `<=`, `>=` (**`!=` is an alias for `<>`**, PostgreSQL's alternate
+  spelling, folded to the same not-equal token so the two are indistinguishable past the lexer);
+  the arithmetic operators `+ - * / %` (`*` is shared with the `SELECT *` glob and disambiguated by
+  grammatical position); `=>` (the named-argument arrow, §17); the pattern operators `~ ~* !~ !~*`
+  (§22b); and the "any other operator" symbols jed has built-ins for — `||`, `@>`, `<@`, `&&`, `<<`,
+  `>>`, `&<`, `&>`, `-|-`, `->`, `->>`, `#>`, `#>>`, `?`, `?|`, `?&`, `#-`, `@?`, `@@` (§39–§40,
+  [json-sql-functions.md §1](json-sql-functions.md), [jsonpath.md §6](jsonpath.md),
+  [range-functions.md §3](range-functions.md)). **Every other run is a generic operator** —
+  PostgreSQL's `Op`: `<->`, `!`, `@`, `#`, `|`, `&`, `^`, `` ` ``, `*/`, `<<=`, `->>=`, … It sits at the
+  "any other operator" rung (grammar.ebnf `concat`: tighter than the comparisons, looser than
+  `+`/`-`, left-associative), and it, or any operator token PostgreSQL lexes as `Op` (a generic
+  operator, a pattern operator, or one of the ranked "any other operator" symbols), may also be
+  written as a **prefix** operator over an additive operand (`@ 1 + 2` is `@ (1 + 2)`, `@ 1 = 2` is
+  `(@ 1) = 2`, PostgreSQL's `qual_Op a_expr`). A generic infix operator resolves against the host
+  operators registered for its symbol ([extensibility.md §4.2.2](extensibility.md)); with none that
+  matches it is `42883` *operator does not exist*, PostgreSQL's report for a symbol it has no
+  operator for. A prefix operator is `42883` too (no prefix operator is registrable yet,
+  builtin-registration.md §3.4 item 2). **Lexing never reads the registry**: a statement tokenizes
+  and parses identically in every environment, and only its resolution differs. So some
+  unspaced SQL is a single operator where a reader might see two: `a->>='x'` is `->>=` (write
+  `a ->> 'k' = 'x'`), `1!=-1` is `!=-`, `5%-2` is `%-` — each `42883`, as in PostgreSQL. A lone
+  `!` is a generic operator (`1 ! 2` is `42883`; `1 !` with no operand is `42601`).
+  - **Narrowing.** PostgreSQL ranks `^` (exponentiation) on a rung of its own, tighter than
+    `* / %`; jed has no `^` operator, and lexes `^` as a generic operator at the "any other
+    operator" rung (D11). A host binding `^` therefore gets that rung, not PostgreSQL's.
 - **PostgreSQL 16+'s number forms, with PostgreSQL's scanner rules.** An integer literal may be
   written with a **radix prefix** — `0x`/`0X` hexadecimal, `0o`/`0O` octal, `0b`/`0B` binary
   (`0x1F` = `31`) — and every digit run (a decimal integer, a fraction, an exponent, a radix
@@ -1876,8 +1908,9 @@ determinism + untrusted-query safety (the engine is a linear-time **Pike VM**, i
   too-large** compiled program (> `MAX_REGEX_PROGRAM`, 32768 instrs after `{n,m}` unroll) is
   **54001** (`statement_too_complex`, regex.md §6). For a constant pattern both surface at resolve;
   for a per-row pattern, at eval.
-- **Lexer note.** `~*`/`!~*` are single tokens; the `!` arm must match `!~`/`!~*` *before* the
-  lone-`!` error and the `!=`→`<>` fold (regex.md, grammar.ebnf `regex_op`).
+- **Lexer note.** `~*`/`!~*` are single tokens, each one operator run (§4); `~~`, `!~~` and their
+  `*` forms — PostgreSQL's operator spellings of `LIKE` — are generic operators in jed, `42883`.
+  A pattern operator written as a prefix (`~ x`) is a prefix operator (§4), `42883`.
 - **Cost** ([cost.md](cost.md) §3): one `operator_eval` for the `Regex` node, plus `regex_compile`
   (`|program|`, once for a constant pattern — §5) and `regex_step` (per Pike-VM thread-step) — the
   per-step work LIKE's matcher leaves unmetered (regex is program × input, LIKE input alone). Output
@@ -2842,9 +2875,10 @@ The lexer treats SQL comments as whitespace, exactly as PostgreSQL does. Two for
   error (`unterminated /* comment`).
 
 Comment openers inside a `'...'` string literal are ordinary text (`'--x /*y*/'` is just
-characters). A stray star-slash with **no** opener is *not* comment syntax — it lexes as
-the two operator tokens `*` `/` and fails at parse (`42601`), matching the spirit of
-PostgreSQL's rejection.
+characters). A stray star-slash with **no** opener is *not* comment syntax — it is an
+operator run, the generic operator `*/` (§4), and with no such operator it is `42883`, as in
+PostgreSQL. Inside an operator run a comment opener still starts a comment: the run is cut
+before it (§4).
 
 Because a comment is whitespace, it is also a **token separator**: `SELECT/*c*/v` lexes
 as `SELECT v`. Comments carry no semantic content anywhere in the engine — they do not
@@ -3183,8 +3217,8 @@ operator spelling of the AF1 builders, with three polymorphic overloads (`array 
 `array_cat`, `array || element` → `array_append`, `element || array` → `array_prepend`). It is the
 one grammar change AF2 makes:
 
-- **Token.** Two `|` are scanned greedily into a single `||` token (like `::` / `=>`). A lone `|`
-  is a `42601` syntax error — jed has no bitwise-or operator.
+- **Token.** `||` is one operator run (§4). A lone `|` is a generic operator — jed has no
+  bitwise-or operator, so `1 | 2` is `42883`.
 - **Precedence.** A new `concat` rung sits between the comparison level and the additive level
   ([grammar.ebnf](../grammar/grammar.ebnf) `concat`; `precedence = 37` in
   [../functions/catalog.toml](../functions/catalog.toml)). This is PostgreSQL's "any other
@@ -3206,9 +3240,8 @@ one grammar change AF2 makes:
 operators** ([array-functions.md §10](array-functions.md)) — three polymorphic
 `anyarray <op> anyarray → boolean` operators, the one grammar change AF4 makes:
 
-- **Tokens.** `@>` is `@` then `>`; `<@` is `<` then `@`; `&&` is two `&`. Each is scanned greedily
-  into a single token. A lone `@` and a lone `&` are `42601` syntax errors (jed has no
-  unary-`@`/bitwise-and); a lone `<` stays the comparison `<` (only `<@` and `<=` extend it).
+- **Tokens.** `@>`, `<@` and `&&` are each one operator run (§4). A lone `@` and a lone `&` are
+  generic operators (jed has no prefix `@` or bitwise-and, so they are `42883`).
 - **Precedence.** They join the existing `concat` rung (the "any other operator" level, `precedence
   = 37`) — sharing `||`'s precedence, **left-associative**, binding **tighter than the comparisons**
   and **looser than `+`/`-`**. The `concat` production gains them as alternatives

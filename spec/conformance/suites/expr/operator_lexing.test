@@ -1,0 +1,186 @@
+# PostgreSQL's generic operator lexing (spec/design/grammar.md §4, builtin-registration.md D11).
+# Any run of the operator characters ~ ! @ # ^ & | ` ? + - * / % < > = is ONE operator token, cut
+# before a `--` or `/*` inside it; when the run is longer than one character and ends in `+` or `-`,
+# those trailing signs are given back unless the run holds one of ~ ! @ # ^ & | ` ? %. `!=` is
+# `<>`. A symbol the grammar does not rank is a generic operator: infix at the "any other operator"
+# rung (looser than `+` and `*`, tighter than the comparisons, left-associative) or prefix over an
+# additive operand; jed has no built-in one, so with no host operator it is 42883, as PostgreSQL
+# reports a symbol it has no operator for. Lexing never reads the registry. Oracle-checked.
+# requires: query.select, types.i32, types.text, types.jsonb, func.jsonb_access, expr.arithmetic, expr.unary_minus, expr.precedence, expr.not_equal, expr.comparison_value, expr.text_concat, expr.generic_operator
+
+# ---- trailing + and - ---------------------------------------------------------------------------
+
+# `*-` holds none of the qualifying characters: the `-` is given back, so this is `1 * -1`.
+query I nosort
+SELECT 1*-1
+----
+-1
+
+query I nosort
+SELECT 2- -1
+----
+3
+
+# Each comparison gives a trailing `-` back the same way.
+query BBBBBB nosort
+SELECT 1<>-1, 1<-1, 1=-1, 1>=-1, 1<=-1, 1>-1
+----
+true
+false
+false
+true
+false
+true
+
+# `||-` holds `|`, so it is one operator, and no `||-` exists: written `'a' || -1` it is concatenation.
+statement error 42883
+SELECT 'a'||-1
+
+statement error 42883
+SELECT ARRAY[1]||-1
+
+query T nosort
+SELECT 'a' || -1
+----
+a-1
+
+# `%-` holds `%`: one operator.
+statement error 42883
+SELECT 5%-2
+
+query I nosort
+SELECT 5 % -2
+----
+1
+
+# `@-` holds `@`: one operator, infix or prefix.
+statement error 42883
+SELECT 1 @- 2
+
+statement error 42883
+SELECT @-1
+
+# ---- comments inside a run ----------------------------------------------------------------------
+
+# `--` starts a comment even inside an operator run: this is `2 + 10`.
+query I nosort
+SELECT 2--1
++ 10
+----
+12
+
+# A block comment cuts the run: `2 - 1`.
+query I nosort
+SELECT 2/*c*/-1
+----
+1
+
+# A `*/` with no opener is an operator run, not comment syntax.
+statement error 42883
+SELECT 1 */ 2
+
+# ---- != and the ranked symbols ------------------------------------------------------------------
+
+query B nosort
+SELECT 1 != 2
+----
+true
+
+# `!=-` holds `!`: one operator, not `!=` then `-1`.
+statement error 42883
+SELECT 1!=-1
+
+query B nosort
+SELECT 1 != -1
+----
+true
+
+query T nosort
+SELECT '{"a":"x"}'::jsonb->>'a'
+----
+x
+
+query B nosort
+SELECT '{"a":"x"}'::jsonb->>'a'<>'y'
+----
+true
+
+# `->>=` is one operator; with a space it is `->>` then `=`.
+statement error 42883
+SELECT '{"a":"x"}'::jsonb->>='x'
+
+query B nosort
+SELECT '{"a":"x"}'::jsonb->>'a' = 'x'
+----
+true
+
+# `->-` gives its `-` back: `->` then `-1`.
+query T nosort
+SELECT '[1,2]'::jsonb->-1
+----
+2
+
+# ---- symbols jed has no operator for ------------------------------------------------------------
+
+statement error 42883
+SELECT 1 <-> 2
+
+statement error 42883
+SELECT 1 ! 2
+
+statement error 42883
+SELECT !1
+
+statement error 42883
+SELECT 1 ` 2
+
+statement error 42883
+SELECT 1 &&& 2
+
+statement error 42883
+SELECT 1 ~~ 2
+
+# A ranked symbol written as a prefix is a prefix operator too, and none exists.
+statement error 42883
+SELECT || 1
+
+statement error 42883
+SELECT ~ 'a'::text
+
+statement error 42883
+SELECT ? 1
+
+# A lone `!` with no operand is a syntax error.
+statement error 42601
+SELECT 1 !
+
+# 63 characters is the longest operator; 64 is 42601.
+statement error 42883
+SELECT 1 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ 2
+
+statement error 42601
+SELECT 1 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ 2
+
+# ---- precedence ---------------------------------------------------------------------------------
+
+# Each operand resolves before its operator is looked up, so which error a statement raises shows how
+# it parsed: an unknown column (42703) inside an operand, or the missing operator (42883).
+
+# A generic operator binds looser than `+` and `*`: `1 <-> (2 + nocol)`, not `(1 <-> 2) + nocol`.
+statement error 42703
+SELECT 1 <-> 2 + nocol
+
+statement error 42703
+SELECT 1 <-> 2 * nocol
+
+# ... and tighter than the comparisons: `(1 <-> 2) = nocol`, not `1 <-> (2 = nocol)`.
+statement error 42883
+SELECT 1 <-> 2 = nocol
+
+# A prefix operator's operand is everything that binds tighter than its rung: `@- (1 + nocol)` ...
+statement error 42703
+SELECT @- 1 + nocol
+
+# ... and not a comparison: `(@- 1) = nocol`.
+statement error 42883
+SELECT @- 1 = nocol

@@ -99,12 +99,13 @@ fn unterminated_block_comment_is_42601() {
 #[test]
 fn stray_close_is_not_comment_syntax() {
     let mut db = setup();
-    // `*/` with no opener lexes as `*` `/` and fails at parse.
+    // `*/` with no opener is an operator run, the generic operator `*/` (grammar.md §4), which
+    // does not exist.
     assert_eq!(
         db.query_outcome("SELECT v */ 1 FROM t", &[])
             .unwrap_err()
             .code(),
-        "42601"
+        "42883"
     );
 }
 

@@ -1097,6 +1097,7 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "expr.precedence",
     "expr.comparison_value",
     "expr.not_equal",
+    "expr.generic_operator",
     "query.logical_connectives",
     "query.filter_conjunct_order",
     "query.is_distinct_from",

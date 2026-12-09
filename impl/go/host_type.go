@@ -2123,13 +2123,13 @@ func (b *EnvironmentBuilder) RegisterCast(source, target, function string, conte
 // unknown type, 42883 when no such function is registered, and 42723 when the operator is already
 // registered or a built-in operator already accepts the operand types.
 func (b *EnvironmentBuilder) RegisterOperator(symbol, function, left, right string) error {
-	op, ok := lexedBinaryOperator(symbol)
-	if !ok {
+	if !isOperatorSymbol(symbol) {
 		return newError(SyntaxError, fmt.Sprintf("%q is not an operator", symbol))
 	}
-	if !overloadableOperator(op) {
+	if !overloadableSymbol(symbol) {
 		return newError(FeatureNotSupported, fmt.Sprintf("operator %s cannot be overloaded", symbol))
 	}
+	op := symbolBinaryOperator(symbol)
 	l, err := b.sigType(left)
 	if err != nil {
 		return err

@@ -97,8 +97,9 @@ func TestUnterminatedBlockCommentIs42601(t *testing.T) {
 func TestStrayCloseIsNotCommentSyntax(t *testing.T) {
 	t.Parallel()
 	db := commentsSetup(t)
-	// `*/` with no opener lexes as `*` `/` and fails at parse.
-	wantErr(t, db, "SELECT v */ 1 FROM t", "42601")
+	// `*/` with no opener is an operator run — the generic operator `*/` (grammar.md §4), which
+	// nothing defines: 42883, as in PostgreSQL.
+	wantErr(t, db, "SELECT v */ 1 FROM t", "42883")
 }
 
 func TestCommentOnlyInputIsNoStatement(t *testing.T) {

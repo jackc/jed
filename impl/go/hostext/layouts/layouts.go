@@ -286,6 +286,18 @@ func functions() []function {
 		}
 		return ord64.IntValue(s), nil
 	})
+	add("ord_distance", []string{"ord64", "ord64"}, "i64", func(args []jed.Value) (jed.Value, error) {
+		a, _ := args[0].HostInt()
+		b, _ := args[1].HostInt()
+		d := a - b
+		if (b > 0 && d > a) || (b < 0 && d < a) || d == math.MinInt64 {
+			return jed.Value{}, &jed.EngineError{State: jed.NumericValueOutOfRange, Message: "ord_distance out of range"}
+		}
+		if d < 0 {
+			d = -d
+		}
+		return jed.IntValue(d), nil
+	})
 	for _, tn := range []struct {
 		t    *jed.HostType
 		name string
@@ -583,8 +595,8 @@ func componentOf(name string, args []string) string {
 // Register adds the fourteen types, their functions, json_size, jsonb_count, path_size, lower(icase),
 // mod(ord64, ord64) and twice(text), the
 // i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean →
-// decimal and i16 → boolean casts between built-in types, `ord64 + i64`, the six lane-kernel
-// functions and the six aggregates to b.
+// decimal and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`, the six
+// lane-kernel functions and the six aggregates to b.
 func Register(b *jed.EnvironmentBuilder) error {
 	for _, t := range []*jed.HostType{ord16, ord32, ord64, hex3, hex8, hex16, icase, opaque, label, bounded, step64, flag, tag, scaled} {
 		if err := b.RegisterType(t); err != nil {
@@ -609,6 +621,9 @@ func Register(b *jed.EnvironmentBuilder) error {
 		return err
 	}
 	if err := b.RegisterOperator("+", "ord_add", "ord64", "i64"); err != nil {
+		return err
+	}
+	if err := b.RegisterOperator("<->", "ord_distance", "ord64", "ord64"); err != nil {
 		return err
 	}
 	if err := b.RegisterCast("i64", "step64", "step64", jed.CastAssignment); err != nil {

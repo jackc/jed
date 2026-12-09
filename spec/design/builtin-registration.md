@@ -1,10 +1,11 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: decided (2026-12-09); step 0 built (2026-12-09), the rest not built.** An audit (§1)
-> and a design (§2–§6). Every decision of §4 was reviewed and decided on 2026-12-09; most were
-> refined or revised from the first proposal. §7 step 0 (the consistency fixes) is built; nothing
-> later is. The contract docs describe what the cores do today; §7's steps change them, each in the
-> same change as its code.
+> **Status: decided (2026-12-09); step 0 and §3.4 item 8 built (2026-12-09), the rest not built.**
+> An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on 2026-12-09;
+> most were refined or revised from the first proposal. §7 step 0 (the consistency fixes) and step
+> 4's item 8 (generic operator lexing, D11) are built in all three cores; nothing else is. The
+> contract docs describe what the cores do today; §7's steps change them, each in the same change as
+> its code.
 >
 > The goal, set by the maintainer: the only difference between a built-in and a host-provided
 > type, function, operator, aggregate or cast is that the built-in one is registered automatically.
@@ -273,10 +274,12 @@ so.
    comparison comes from implicit casts.
 7. **GIN opclasses** and an `=` strategy for GiST (so `EXCLUDE` takes a host opclass); opclasses for
    the integer and `bool` classes. L; a format change (a persisted opclass identity).
-8. **New operator symbols** (D11): PostgreSQL's generic operator lexing, so a host registers an
-   operator under any symbol PostgreSQL could (`<->` for a vector type), not only the 26
-   `overloadable_operators`. The lexer, grammar.ebnf's operator layer and all three parsers change;
-   no registry code. M per core.
+8. **New operator symbols** (D11) — **built**: PostgreSQL's generic operator lexing, so a host
+   registers an operator under any symbol PostgreSQL could (`<->` for a vector type), not only the
+   `overloadable_operators`. The lexer, grammar.ebnf's operator layer and all three parsers changed
+   ([grammar.md §4](grammar.md)); registration validates a symbol by the same lexing rule
+   ([extensibility.md §4.2.2](extensibility.md)). Every operator symbol also parses as a prefix
+   operator, `42883` until item 2 lets one be registered.
 
 ### 3.5 Casts
 
@@ -557,8 +560,8 @@ Each is a guarantee that exists today *because* origin is distinguished. All wer
   operator" rung, infix or prefix (§3.4 item 2), resolved against the registry and `42883` when
   nothing is registered. Lexing never reads the registry, so a statement parses the same in every
   environment and only its resolution differs, as today. The `<<=`/`>>=` special case retires into
-  the rule. Some SQL that parses today changes, toward PostgreSQL: `a->>='x'` (now `->>` then `=`)
-  and `'a'||-1` (now `||` then `-1`) lex as the single operators `->>=` and `||-`, `42883` as in
+  the rule. Some SQL that parsed before changes, toward PostgreSQL: `a->>='x'` (was `->>` then `=`)
+  and `'a'||-1` (was `||` then `-1`) lex as the single operators `->>=` and `||-`, `42883` as in
   PostgreSQL, so they need a space; backward compatibility is not a constraint (CLAUDE.md §10), and
   the lexing edge cases (trailing `+`/`-`, a comment start inside a run, `!=` still `<>`) are corpus
   entries oracle-checked against PostgreSQL. No runtime cost. Rejected: grammar-owned symbols (a
@@ -612,8 +615,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
 3. **Signature language** (§3.1 items 1–5; §3.2 items 3–4): family, polymorphic and container
    slots, result rules, named parameters, defaults, `VARIADIC`, prepare hooks.
 4. **Kinds** (§3.4 items 1–5 and 8), each its own sub-step. Item 8, generic operator lexing (D11),
-   depends on no other step and may land first; it changes which SQL lexes, with its corpus
-   entries oracle-checked.
+   depends on no other step and landed first (**built**, all three cores): it changes which SQL
+   lexes, with its corpus entries oracle-checked (`expr/operator_lexing.test`) and a host operator
+   under a new symbol in the `layouts` test extension (`types/host_generic_operator_jed.test`).
 5. **Casts and types** (§3.5, with item 5's cast ownership; §3.6 items 1–3 and 5): the role list
    in `scalars.toml` (D6); preloaded types and casts through `RegisterType` and `RegisterCast` naming engine kernels, role
    types first; one registry seeded by `registerBuiltins`; the non-role `scalarType` members

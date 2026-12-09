@@ -9117,7 +9117,7 @@ var argCoercions = []argCoercionDesc{
 
 // overloadableOperators are the binary operator symbols a host may overload (catalog.toml
 // overloadable_operators).
-var overloadableOperators = []string{"+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "<<=", ">>=", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"}
+var overloadableOperators = []string{"+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@"}
 
 // handResolvedFunctions are the built-in function names resolved by hand (catalog.toml
 // hand_resolved_functions).

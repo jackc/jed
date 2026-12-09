@@ -192,6 +192,137 @@ export function lex(sql: string): Token[] {
   return lexRaw(sql, { starts: [], tokStart: 0 });
 }
 
+// isOpChar: is c one of PostgreSQL's operator characters (scan.l `op_chars`:
+// ~ ! @ # ^ & | ` ? + - * / % < > =)?
+function isOpChar(c: string): boolean {
+  switch (c) {
+    case "~":
+    case "!":
+    case "@":
+    case "#":
+    case "^":
+    case "&":
+    case "|":
+    case "`":
+    case "?":
+    case "+":
+    case "-":
+    case "*":
+    case "/":
+    case "%":
+    case "<":
+    case ">":
+    case "=":
+      return true;
+    default:
+      return false;
+  }
+}
+
+// MAX_OPERATOR_LENGTH is the longest operator a statement may spell: PostgreSQL's NAMEDATALEN − 1
+// bytes (grammar.md §4).
+export const MAX_OPERATOR_LENGTH = 63;
+
+// scanOperator returns the end of the operator starting at sql[start] (an operator character that
+// does not start a comment) — PostgreSQL's `{operator}` rule (scan.l, grammar.md §4): the longest
+// run of operator characters, cut before the first `/*` or `--` inside it; then, when the run is
+// longer than one character and ends in `+` or `-`, those trailing signs are given back one by one
+// unless the run holds one of ~ ! @ # ^ & | ` ? % (so `*-` is `*` then `-`, while `@-` stays one
+// operator). An operator longer than MAX_OPERATOR_LENGTH is 42601. Operator characters are ASCII, so
+// UTF-16 offsets here are byte offsets.
+function scanOperator(sql: string, start: number): number {
+  let end = start + 1;
+  while (end < sql.length && isOpChar(sql[end]!)) {
+    const a = sql[end - 1];
+    const b = sql[end];
+    if ((a === "/" && b === "*") || (a === "-" && b === "-")) {
+      end--;
+      break;
+    }
+    end++;
+  }
+  const last = sql[end - 1];
+  if (end - start > 1 && (last === "+" || last === "-")) {
+    let qualifies = false;
+    for (let k = start; k < end; k++) {
+      if ("~!@#^&|`?%".includes(sql[k]!)) {
+        qualifies = true;
+        break;
+      }
+    }
+    if (!qualifies) {
+      while (end - start > 1 && (sql[end - 1] === "+" || sql[end - 1] === "-")) end--;
+    }
+  }
+  if (end - start > MAX_OPERATOR_LENGTH) {
+    throw engineError("syntax_error", `operator too long at or near "${sql.slice(start, end)}"`);
+  }
+  return end;
+}
+
+// isOperatorSymbol: does symbol lex as exactly one operator token (grammar.md §4)? A run of operator
+// characters that starts no comment, is cut nowhere by PostgreSQL's rule, and is not `=>` (the
+// named-argument arrow). What a host may name in an operator registration.
+export function isOperatorSymbol(symbol: string): boolean {
+  if (symbol === "" || symbol === "=>" || symbol.startsWith("--") || symbol.startsWith("/*")) {
+    return false;
+  }
+  for (const c of symbol) if (!isOpChar(c)) return false;
+  try {
+    return scanOperator(symbol, 0) === symbol.length;
+  } catch {
+    return false;
+  }
+}
+
+// PLACED_OPERATORS maps each operator spelling the grammar places (the comparisons, the arithmetic
+// operators, `=>`, and the symbols jed ranks — grammar.ebnf) to its token; `!=` is `<>`.
+const PLACED_OPERATORS: ReadonlyMap<string, Token["kind"]> = new Map<string, Token["kind"]>([
+  ["+", "plus"],
+  ["-", "minus"],
+  ["*", "star"],
+  ["/", "slash"],
+  ["%", "percent"],
+  ["=", "eq"],
+  ["<", "lt"],
+  [">", "gt"],
+  ["<=", "le"],
+  [">=", "ge"],
+  ["<>", "ne"],
+  ["!=", "ne"],
+  ["=>", "fatArrow"],
+  ["||", "concat"],
+  ["@>", "contains"],
+  ["@?", "jsonPathExists"],
+  ["@@", "jsonPathMatch"],
+  ["<@", "containedBy"],
+  ["&&", "overlaps"],
+  ["<<", "strictlyLeft"],
+  [">>", "strictlyRight"],
+  ["&<", "notExtendRight"],
+  ["&>", "notExtendLeft"],
+  ["-|-", "adjacent"],
+  ["->", "arrow"],
+  ["->>", "arrowText"],
+  ["#>", "hashArrow"],
+  ["#>>", "hashArrowText"],
+  ["?", "question"],
+  ["?|", "questionPipe"],
+  ["?&", "questionAmp"],
+  ["#-", "hashMinus"],
+  ["~", "tilde"],
+  ["~*", "tildeStar"],
+  ["!~", "bangTilde"],
+  ["!~*", "bangTildeStar"],
+]);
+
+// operatorToken: the token for an operator spelling — the token the grammar places for it, else a
+// generic operator ("op", its spelling in `sym`).
+export function operatorToken(sym: string): Token {
+  const kind = PLACED_OPERATORS.get(sym);
+  return kind === undefined ? { kind: "op", sym } : { kind };
+}
+
 // MAX_PARAM_INDEX is the largest bind-parameter index a statement may name ($65535, spec/design/api.md
 // §5): PostgreSQL's wire-protocol limit on the parameters of one statement. A fixed, cross-core-
 // identical bound, like MAX_EXPR_DEPTH — the parameter table a statement allocates is sized by its
@@ -324,80 +455,43 @@ function lexRaw(sql: string, st: LexState): Token[] {
     } else if (c === "]") {
       tokens.push({ kind: "rbracket" });
       i++;
-    } else if (c === "*") {
-      tokens.push({ kind: "star" });
-      i++;
-    } else if (c === "+") {
-      tokens.push({ kind: "plus" });
-      i++;
-    } else if (c === "-") {
-      // `-|-` is the range adjacency operator (range-functions.md §3), scanned greedily and
-      // checked FIRST so it is never mistaken for `-` (minus) `|-`. Its middle `|` keeps it
-      // disjoint from the `--` line comment (which needs a second `-`).
-      if (i + 2 < n && sql[i + 1] === "|" && sql[i + 2] === "-") {
-        tokens.push({ kind: "adjacent" });
-        i += 3;
-      } else if (i + 2 < n && sql[i + 1] === ">" && sql[i + 2] === ">") {
-        // `->>` is the jsonb accessor-as-text operator (json-sql-functions.md §1), scanned
-        // greedily BEFORE `->` so it is never `-> >`.
-        tokens.push({ kind: "arrowText" });
-        i += 3;
-      } else if (i + 1 < n && sql[i + 1] === ">") {
-        // `->` is the jsonb accessor operator (json-sql-functions.md §1).
-        tokens.push({ kind: "arrow" });
-        i += 2;
-      } else if (i + 1 < n && sql[i + 1] === "-") {
-        // `--` starts a line comment running to the end of the line; comments are
-        // whitespace (grammar.md §33). Two hyphens ALWAYS start a comment outside a
-        // string, even abutting a token (`1--2` is `1` — PG behavior).
-        i += 2;
-        while (i < n && sql[i] !== "\n" && sql[i] !== "\r") {
-          cancellationCheckpoint();
+    } else if (c === "-" && i + 1 < n && sql[i + 1] === "-") {
+      // `--` starts a line comment running to the end of the line; comments are whitespace
+      // (grammar.md §33). Two hyphens ALWAYS start a comment outside a string, even abutting a
+      // token (`1--2` is `1` — PG behavior); inside an operator run the run is cut before them
+      // (scanOperator).
+      i += 2;
+      while (i < n && sql[i] !== "\n" && sql[i] !== "\r") {
+        cancellationCheckpoint();
+        i++;
+      }
+    } else if (c === "/" && i + 1 < n && sql[i + 1] === "*") {
+      // `/*` starts a block comment; blocks NEST (PG / the SQL standard), so a depth counter
+      // tracks open/close pairs. End of input at depth >= 1 is 42601 (grammar.md §33). A `*/` with
+      // no opener is NOT comment syntax: it is an operator run, the generic operator `*/`.
+      i += 2;
+      let depth = 1;
+      while (depth > 0) {
+        cancellationCheckpoint();
+        if (i + 1 >= n) {
+          throw engineError("syntax_error", "unterminated /* comment");
+        }
+        if (sql[i] === "/" && sql[i + 1] === "*") {
+          depth++;
+          i += 2;
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
+          depth--;
+          i += 2;
+        } else {
           i++;
         }
-      } else {
-        tokens.push({ kind: "minus" });
-        i++;
       }
-    } else if (c === "/") {
-      // `/*` starts a block comment; blocks NEST (PG / the SQL standard), so a depth
-      // counter tracks open/close pairs. End of input at depth >= 1 is 42601
-      // (grammar.md §33). A `*/` with no opener is NOT comment syntax — it lexes as
-      // `*` `/` and fails at parse.
-      if (i + 1 < n && sql[i + 1] === "*") {
-        i += 2;
-        let depth = 1;
-        while (depth > 0) {
-          cancellationCheckpoint();
-          if (i + 1 >= n) {
-            throw engineError("syntax_error", "unterminated /* comment");
-          }
-          if (sql[i] === "/" && sql[i + 1] === "*") {
-            depth++;
-            i += 2;
-          } else if (sql[i] === "*" && sql[i + 1] === "/") {
-            depth--;
-            i += 2;
-          } else {
-            i++;
-          }
-        }
-      } else {
-        tokens.push({ kind: "slash" });
-        i++;
-      }
-    } else if (c === "%") {
-      tokens.push({ kind: "percent" });
-      i++;
-    } else if (c === "|") {
-      // `||` is the array concatenation operator (grammar.md §39), scanned greedily as one token;
-      // a lone `|` is not part of jed's surface (no bitwise-or) — 42601.
-      if (i + 1 < n && sql[i + 1] === "|") {
-        tokens.push({ kind: "concat" });
-        i += 2;
-      } else {
-        throw engineError("syntax_error", "unexpected character '|'");
-      }
+    } else if (isOpChar(c)) {
+      // An operator: PostgreSQL's `{operator}` rule (grammar.md §4), then the token the grammar
+      // places for that spelling, else a generic operator.
+      const end = scanOperator(sql, i);
+      tokens.push(operatorToken(sql.slice(i, end)));
+      i = end;
     } else if (c === ":") {
       // `::` is the PostgreSQL typecast operator (grammar.md §37), scanned greedily as one
       // token; a lone `:` is the array-slice separator a[m:n] (array.md §6).
@@ -406,144 +500,6 @@ function lexRaw(sql: string, st: LexState): Token[] {
         i += 2;
       } else {
         tokens.push({ kind: "colon" });
-        i++;
-      }
-    } else if (c === "=") {
-      // `=>` is the named-argument arrow (grammar.md §17), scanned greedily as one token;
-      // a bare `=` is the equality operator.
-      if (i + 1 < n && sql[i + 1] === ">") {
-        tokens.push({ kind: "fatArrow" });
-        i += 2;
-      } else {
-        tokens.push({ kind: "eq" });
-        i++;
-      }
-    } else if (c === "<") {
-      if (i + 1 < n && sql[i + 1] === "=") {
-        tokens.push({ kind: "le" });
-        i += 2;
-      } else if (i + 1 < n && sql[i + 1] === ">") {
-        // `<>` is the not-equal operator (grammar.md §4), scanned greedily; its `!=` alias is
-        // handled in the `!` branch and folds to the same token.
-        tokens.push({ kind: "ne" });
-        i += 2;
-      } else if (i + 1 < n && sql[i + 1] === "@") {
-        // `<@` is the array contained-by operator (grammar.md §40), scanned greedily.
-        tokens.push({ kind: "containedBy" });
-        i += 2;
-      } else if (i + 2 < n && sql[i + 1] === "<" && sql[i + 2] === "=") {
-        // `<<=` has no built-in meaning: a host may overload it (host-types.md §6.1).
-        tokens.push({ kind: "strictlyLeftEq" });
-        i += 3;
-      } else if (i + 1 < n && sql[i + 1] === "<") {
-        // `<<` is the range strictly-left operator (range-functions.md §3), scanned greedily.
-        tokens.push({ kind: "strictlyLeft" });
-        i += 2;
-      } else {
-        tokens.push({ kind: "lt" });
-        i++;
-      }
-    } else if (c === "!") {
-      // `!~*` / `!~` are the negated regex match operators (grammar.md §22b), checked greedily
-      // BEFORE the `!=`→`ne` alias and the lone-`!` error. `!=` is the PostgreSQL alias for `<>`.
-      // A lone `!` is not part of jed's surface (no factorial / boolean-not) — 42601.
-      if (i + 2 < n && sql[i + 1] === "~" && sql[i + 2] === "*") {
-        tokens.push({ kind: "bangTildeStar" });
-        i += 3;
-      } else if (i + 1 < n && sql[i + 1] === "~") {
-        tokens.push({ kind: "bangTilde" });
-        i += 2;
-      } else if (i + 1 < n && sql[i + 1] === "=") {
-        tokens.push({ kind: "ne" });
-        i += 2;
-      } else {
-        throw engineError("syntax_error", "unexpected character '!'");
-      }
-    } else if (c === "~") {
-      // `~*` is the case-insensitive regex match operator (grammar.md §22b), scanned greedily as
-      // one token (never `~` `star`); a bare `~` is the case-sensitive form.
-      if (i + 1 < n && sql[i + 1] === "*") {
-        tokens.push({ kind: "tildeStar" });
-        i += 2;
-      } else {
-        tokens.push({ kind: "tilde" });
-        i += 1;
-      }
-    } else if (c === "@") {
-      // `@>` array containment (grammar.md §40); `@?` / `@@` the jsonpath exists / match operators
-      // (jsonpath.md §6). Scanned greedily; a lone `@` is not part of jed's surface — 42601.
-      if (i + 1 < n && sql[i + 1] === ">") {
-        tokens.push({ kind: "contains" });
-        i += 2;
-      } else if (i + 1 < n && sql[i + 1] === "?") {
-        tokens.push({ kind: "jsonPathExists" });
-        i += 2;
-      } else if (i + 1 < n && sql[i + 1] === "@") {
-        tokens.push({ kind: "jsonPathMatch" });
-        i += 2;
-      } else {
-        throw engineError("syntax_error", "unexpected character '@'");
-      }
-    } else if (c === "#") {
-      // `#>>` / `#>` (get-at-path) and `#-` (delete-at-path) are the jsonb path operators
-      // (json-sql-functions.md §1), scanned greedily (`#>>` before `#>`). A lone `#` is not
-      // part of jed's surface — 42601.
-      if (i + 2 < n && sql[i + 1] === ">" && sql[i + 2] === ">") {
-        tokens.push({ kind: "hashArrowText" });
-        i += 3;
-      } else if (i + 1 < n && sql[i + 1] === ">") {
-        tokens.push({ kind: "hashArrow" });
-        i += 2;
-      } else if (i + 1 < n && sql[i + 1] === "-") {
-        tokens.push({ kind: "hashMinus" });
-        i += 2;
-      } else {
-        throw engineError("syntax_error", "unexpected character '#'");
-      }
-    } else if (c === "?") {
-      // `?|` (any-key) / `?&` (all-keys) / `?` (key-exists) are the jsonb key-existence operators
-      // (json-sql-functions.md §1), scanned greedily. A lone `?` is the key-exists operator (jed
-      // binds parameters as `$N`, never `?`).
-      if (i + 1 < n && sql[i + 1] === "|") {
-        tokens.push({ kind: "questionPipe" });
-        i += 2;
-      } else if (i + 1 < n && sql[i + 1] === "&") {
-        tokens.push({ kind: "questionAmp" });
-        i += 2;
-      } else {
-        tokens.push({ kind: "question" });
-        i += 1;
-      }
-    } else if (c === "&") {
-      // `&&` is the array overlap operator (grammar.md §40); `&<` (not-extend-right) and `&>`
-      // (not-extend-left) are the range positional operators (range-functions.md §3). Each
-      // scanned greedily; a lone `&` is not part of jed's surface (no bitwise-and) — 42601.
-      if (i + 1 < n && sql[i + 1] === "&") {
-        tokens.push({ kind: "overlaps" });
-        i += 2;
-      } else if (i + 1 < n && sql[i + 1] === "<") {
-        tokens.push({ kind: "notExtendRight" });
-        i += 2;
-      } else if (i + 1 < n && sql[i + 1] === ">") {
-        tokens.push({ kind: "notExtendLeft" });
-        i += 2;
-      } else {
-        throw engineError("syntax_error", "unexpected character '&'");
-      }
-    } else if (c === ">") {
-      if (i + 1 < n && sql[i + 1] === "=") {
-        tokens.push({ kind: "ge" });
-        i += 2;
-      } else if (i + 2 < n && sql[i + 1] === ">" && sql[i + 2] === "=") {
-        // `>>=` has no built-in meaning: a host may overload it (host-types.md §6.1).
-        tokens.push({ kind: "strictlyRightEq" });
-        i += 3;
-      } else if (i + 1 < n && sql[i + 1] === ">") {
-        // `>>` is the range strictly-right operator (range-functions.md §3), scanned greedily.
-        tokens.push({ kind: "strictlyRight" });
-        i += 2;
-      } else {
-        tokens.push({ kind: "gt" });
         i++;
       }
     } else if (c === "'") {

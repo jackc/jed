@@ -1916,9 +1916,35 @@ export function hostKindOK(kind: number, classCode: number): boolean {
 
 // ---- registration ----------------------------------------------------------------------------
 
-// The binary operator symbols jed lexes that are not overloadable (comparisons and the regular
-// expression operators), for registerOperator's 42601-vs-0A000 split.
-const NON_OVERLOADABLE_SYMBOLS = ["=", "<>", "!=", "<", ">", "<=", ">=", "~", "~*", "!~", "!~*"];
+// The comparison and pattern symbols no registration may bind (builtin-registration.md D8): their
+// meaning comes from a type's equality and order, or is the regex / LIKE match. `~~` and its
+// relatives are PostgreSQL's spellings of LIKE, which jed lexes as generic operators.
+const CLOSED_OPERATORS = [
+  "=",
+  "<>",
+  "!=",
+  "<",
+  ">",
+  "<=",
+  ">=",
+  "~",
+  "~*",
+  "!~",
+  "!~*",
+  "~~",
+  "~~*",
+  "!~~",
+  "!~~*",
+];
+
+// OperatorLexing is what registerHostOperator needs from the lexer (passed in by environment.ts:
+// host_type.ts importing lexer.ts would close an import cycle). lexes: does the symbol lex as exactly
+// one operator token (grammar.md §4)? generic: is that token a generic operator (one the grammar does
+// not rank)?
+export type OperatorLexing = {
+  lexes: (symbol: string) => boolean;
+  generic: (symbol: string) => boolean;
+};
 
 // HostRegistration is the mutable host-extension state of an EnvironmentBuilder.
 export type HostRegistration = {
@@ -2313,21 +2339,27 @@ export function registerHostCast(
 }
 
 // registerHostOperator binds a binary operator symbol (extensibility.md §4.2.2): 42601 for a symbol
-// jed does not lex, 0A000 for one that cannot be overloaded, 42704 for an unknown type, 42883 when no
-// such function is registered, and 42723 when the operator is already registered or a built-in
-// operator already accepts the operand types.
+// that does not lex as one operator, 0A000 for one that cannot be overloaded, 42704 for an unknown
+// type, 42883 when no such function is registered, and 42723 when the operator is already registered
+// or a built-in operator already accepts the operand types. A host may bind a generic operator (a
+// symbol the grammar does not rank), or a ranked symbol whose built-in meaning an overload extends
+// (catalog.toml `overloadable_operators`) — never a closed comparison or pattern symbol.
 export function registerHostOperator(
   reg: HostRegistration,
   functions: readonly FnSig[],
   overloadable: readonly string[],
+  lexing: OperatorLexing,
   o: HostOperatorSpec,
 ): void {
   const symbol = o.symbol;
-  if (!overloadable.includes(symbol)) {
-    if (NON_OVERLOADABLE_SYMBOLS.includes(symbol)) {
-      throw engineError("feature_not_supported", `operator ${symbol} cannot be overloaded`);
-    }
-    throw engineError("syntax_error", `${JSON.stringify(symbol)} is not an operator`);
+  if (!lexing.lexes(symbol)) {
+    throw engineError("syntax_error", `"${symbol}" is not an operator`);
+  }
+  if (
+    CLOSED_OPERATORS.includes(symbol) ||
+    !(overloadable.includes(symbol) || lexing.generic(symbol))
+  ) {
+    throw engineError("feature_not_supported", `operator ${symbol} cannot be overloaded`);
   }
   const l = sigType(reg.types, o.left);
   const r = sigType(reg.types, o.right);

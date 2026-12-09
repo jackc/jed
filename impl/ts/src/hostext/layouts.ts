@@ -269,6 +269,16 @@ function functions(): Fn[] {
     }
     return hostIntValue("ord64", s);
   });
+  // ord_distance(ord64, ord64) → i64: |a − b|, the kernel of the generic operator `<->`; 22003 when
+  // the difference or its magnitude leaves i64.
+  add("ord_distance", ["ord64", "ord64"], "i64", (args) => {
+    const d = hostIntArg(args[0]!) - hostIntArg(args[1]!);
+    const m = d < 0n ? -d : d;
+    if (m > I64_MAX) {
+      throw new EngineError("numeric_value_out_of_range", "ord_distance out of range");
+    }
+    return intValue(m);
+  });
   for (const name of ["hex3", "hex8", "hex16"]) {
     add(name, ["bytea"], name, (args) => {
       const v = args[0]!;
@@ -581,8 +591,8 @@ function componentOf(name: string, args: string[]): string {
 // registerLayouts adds the fourteen types, their functions, json_size, jsonb_count, path_size,
 // lower(icase), mod(ord64, ord64) and twice(text), the
 // i64/ord64, i64/step64 and boolean/flag casts, the implicit label → text cast, the boolean → decimal
-// and i16 → boolean casts between built-in types, `ord64 + i64`, the six lane-kernel functions and the
-// six aggregates to b.
+// and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`, the six lane-kernel
+// functions and the six aggregates to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -696,6 +706,7 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   b.registerCast({ source: "ord64", target: "i64", function: "ord_value", context: "explicit" });
   b.registerCast({ source: "label", target: "text", function: "label_text", context: "implicit" });
   b.registerOperator({ symbol: "+", function: "ord_add", left: "ord64", right: "i64" });
+  b.registerOperator({ symbol: "<->", function: "ord_distance", left: "ord64", right: "ord64" });
   b.registerCast({ source: "i64", target: "step64", function: "step64", context: "assignment" });
   b.registerCast({ source: "step64", target: "i64", function: "step_value", context: "explicit" });
   b.registerCast({ source: "bool", target: "flag", function: "flag", context: "assignment" });

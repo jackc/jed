@@ -103,10 +103,6 @@ pub enum Token {
     StrictlyLeft,
     /// The `>>` range strictly-right operator (`a >> b`). Two `>`. See range-functions.md §3 (RF3).
     StrictlyRight,
-    /// `<<=` / `>>=`: lexed operators with no built-in meaning, for a host to overload
-    /// (spec/design/host-types.md §6.1).
-    StrictlyLeftEq,
-    StrictlyRightEq,
     /// The `&<` range not-extend-right operator (`a &< b`). `&` then `<`. See range-functions.md §3.
     NotExtendRight,
     /// The `&>` range not-extend-left operator (`a &> b`). `&` then `>`. See range-functions.md §3.
@@ -126,6 +122,11 @@ pub enum Token {
     /// The `!~*` negated case-insensitive regex match operator (`s !~* p`). `!` `~` `*`, scanned
     /// greedily. See grammar.md §22b.
     BangTildeStar,
+    /// A generic operator (spec/design/grammar.md §4, PostgreSQL's `Op`): any other run of the
+    /// operator characters `~ ! @ # ^ & | ` ? + - * / % < > =`, cut by PostgreSQL's rule
+    /// ([`crate::lexer`]). It has no rung of its own: infix at the "any other operator" rung, or
+    /// prefix, and resolved against the registry by its spelling.
+    Op(String),
     /// End of input.
     Eof,
 }

@@ -138,6 +138,7 @@ SELECT id FROM w WHERE s <> 100000
 statement error 42601
 SELECT id FROM t WHERE a <> b <> b
 
-# A lone `!` (not followed by `=`) is not part of the surface — a lex error.
-statement error 42601
+# A lone `!` (not followed by `=`) is a generic operator (grammar.md §4), and no `!` operator
+# exists — 42883, as in PostgreSQL.
+statement error 42883
 SELECT id FROM t WHERE a ! b

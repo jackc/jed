@@ -128,6 +128,7 @@ import {
   reconcileHostComparison,
   reconcileHostMembership,
   resolveBinaryWithHosts,
+  resolveGenericOperator,
   hostTypeNamed,
   resolveHostArrayCast,
   resolveHostCast,
@@ -1303,7 +1304,7 @@ function locateNodeError(err: EngineError, e: Expr): EngineError {
       }
       break;
     case "unary":
-      if (operatorError && e.op === "neg") {
+      if (operatorError && (e.op === "neg" || e.op === "generic")) {
         operatorHint = isUnknownLiteral(e.operand) ? OPERATOR_AMBIGUOUS : OPERATOR_NO_MATCH_PREFIX;
         pos = e.loc;
       }
@@ -1499,6 +1500,10 @@ function resolveNode(
     case "isDistinct":
       return resolveIsDistinctExpr(scope, e, ag, params);
     case "binary":
+      // A generic operator (grammar.md §4) has no built-in meaning: only a host operator binds it.
+      if (e.op === "generic") {
+        return resolveGenericOperator(scope, e.symbol!, e.lhs, e.rhs, ag, params);
+      }
       // The built-in resolution directly unless a host operator could bind the symbol or a host
       // operand could convert (extensibility.md §4.2.2), so a deep operator chain spends no extra
       // frame per level (cost.md §7.1).
@@ -3137,6 +3142,10 @@ function resolveUnaryExpr(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
+  // A prefix generic operator (grammar.md §4): no registration names a prefix operator.
+  if (e.op === "generic") {
+    return resolveGenericOperator(scope, e.symbol!, null, e.operand, ag, params);
+  }
   if (e.op === "neg") {
     const r = resolve(scope, e.operand, ctx, ag, params);
     try {
@@ -4675,16 +4684,9 @@ export function resolveBuiltinBinary(
     case "notExtendLeft":
     case "adjacent":
       return resolveSetOp(scope, op, lhs, rhs, ag, params);
-    case "strictlyLeftEq":
-    case "strictlyRightEq": {
-      // No built-in operator uses `<<=` / `>>=` (host-types.md §6.1).
-      const lt = resolve(scope, lhs, null, ag, params).type;
-      const rt = resolve(scope, rhs, null, ag, params).type;
-      throw engineError(
-        "undefined_function",
-        `operator does not exist: ${rtName(lt)} ${binaryOpSymbol(op)} ${rtName(rt)}`,
-      );
-    }
+    case "generic":
+      // Dispatched to resolveGenericOperator before here (it carries the operator's spelling).
+      throw new Error("generic operator reached the built-in resolution");
     // The jsonb accessor operators (spec/design/json-sql-functions.md §1, J4).
     case "jsonGet":
     case "jsonGetText":
@@ -6370,10 +6372,9 @@ export function binaryOpSymbol(op: BinaryOp): string {
       return "@?";
     case "jsonPathMatch":
       return "@@";
-    case "strictlyLeftEq":
-      return "<<=";
-    case "strictlyRightEq":
-      return ">>=";
+    case "generic":
+      // A generic operator's spelling is on its node (Expr.symbol), never derived from the op.
+      throw new Error("binaryOpSymbol of a generic operator");
   }
 }
 

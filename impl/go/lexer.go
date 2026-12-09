@@ -294,6 +294,88 @@ func charCount(s string) int32 {
 	return n
 }
 
+// isOpChar reports whether c is one of PostgreSQL's operator characters (scan.l op_chars:
+// ~ ! @ # ^ & | ` ? + - * / % < > =).
+func isOpChar(c byte) bool {
+	switch c {
+	case '~', '!', '@', '#', '^', '&', '|', '`', '?', '+', '-', '*', '/', '%', '<', '>', '=':
+		return true
+	}
+	return false
+}
+
+// maxOperatorLength is the longest operator a statement may spell: PostgreSQL's NAMEDATALEN - 1
+// bytes (grammar.md §4).
+const maxOperatorLength = 63
+
+// scanOperator returns the end of the operator starting at sql[start] (an operator character that
+// does not start a comment) — PostgreSQL's {operator} rule (scan.l, grammar.md §4): the longest run
+// of operator characters, cut before the first `/*` or `--` inside it; then, when the run is longer
+// than one character and ends in `+` or `-`, those trailing signs are given back one by one unless
+// the run holds one of ~ ! @ # ^ & | ` ? % (so `*-` is `*` then `-`, while `@-` stays one
+// operator). An operator longer than maxOperatorLength is 42601.
+func scanOperator(sql string, start int) (int, error) {
+	end := start + 1
+	for end < len(sql) && isOpChar(sql[end]) {
+		p, q := sql[end-1], sql[end]
+		if (p == '/' && q == '*') || (p == '-' && q == '-') {
+			end--
+			break
+		}
+		end++
+	}
+	if end-start > 1 && (sql[end-1] == '+' || sql[end-1] == '-') {
+		if !strings.ContainsAny(sql[start:end], "~!@#^&|`?%") {
+			for end-start > 1 && (sql[end-1] == '+' || sql[end-1] == '-') {
+				end--
+			}
+		}
+	}
+	if end-start > maxOperatorLength {
+		return 0, newError(SyntaxError, fmt.Sprintf("operator too long at or near %q", sql[start:end]))
+	}
+	return end, nil
+}
+
+// isOperatorSymbol reports whether symbol lexes as exactly one operator token (grammar.md §4): a run
+// of operator characters that starts no comment, is cut nowhere by PostgreSQL's rule, and is not
+// `=>` (the named-argument arrow). What a host may name in an operator registration.
+func isOperatorSymbol(symbol string) bool {
+	if symbol == "" || symbol == "=>" || strings.HasPrefix(symbol, "--") || strings.HasPrefix(symbol, "/*") {
+		return false
+	}
+	for i := 0; i < len(symbol); i++ {
+		if !isOpChar(symbol[i]) {
+			return false
+		}
+	}
+	end, err := scanOperator(symbol, 0)
+	return err == nil && end == len(symbol)
+}
+
+// placedOperatorTokens maps the operator spellings the grammar places (the comparisons, the
+// arithmetic operators, `=>`, and the symbols jed ranks — grammar.ebnf) to their tokens. `!=` is
+// `<>`.
+var placedOperatorTokens = map[string]tokenKind{
+	"+": tokPlus, "-": tokMinus, "*": tokStar, "/": tokSlash, "%": tokPercent,
+	"=": tokEq, "<": tokLt, ">": tokGt, "<=": tokLe, ">=": tokGe, "<>": tokNe, "!=": tokNe,
+	"=>": tokFatArrow, "||": tokConcat, "@>": tokContains, "@?": tokJsonPathExists,
+	"@@": tokJsonPathMatch, "<@": tokContainedBy, "&&": tokOverlaps, "<<": tokStrictlyLeft,
+	">>": tokStrictlyRight, "&<": tokNotExtendRight, "&>": tokNotExtendLeft, "-|-": tokAdjacent,
+	"->": tokArrow, "->>": tokArrowText, "#>": tokHashArrow, "#>>": tokHashArrowText,
+	"?": tokQuestion, "?|": tokQuestionPipe, "?&": tokQuestionAmp, "#-": tokHashMinus,
+	"~": tokTilde, "~*": tokTildeStar, "!~": tokBangTilde, "!~*": tokBangTildeStar,
+}
+
+// operatorToken is the token for an operator spelling: the token the grammar places for it, else a
+// generic operator.
+func operatorToken(sym string) token {
+	if k, ok := placedOperatorTokens[sym]; ok {
+		return token{Kind: k}
+	}
+	return token{Kind: tokOp, Word: sym}
+}
+
 // lexRaw is the lexer proper: it appends each token's start byte offset to starts, and keeps
 // tokStart at the byte where the lexeme being scanned began, so the caller can position an error.
 func lexRaw(sql string, starts *[]int, tokStart *int) ([]token, error) {
@@ -333,79 +415,45 @@ func lexRaw(sql string, starts *[]int, tokStart *int) ([]token, error) {
 		case c == ']':
 			tokens = append(tokens, token{Kind: tokRBracket})
 			i++
-		case c == '*':
-			tokens = append(tokens, token{Kind: tokStar})
-			i++
-		case c == '+':
-			tokens = append(tokens, token{Kind: tokPlus})
-			i++
-		case c == '-':
-			// `-|-` is the range adjacency operator (range-functions.md §3), scanned greedily and
-			// checked FIRST so it is never mistaken for `-` (Minus) `|-`. Its middle `|` keeps it
-			// disjoint from the `--` line comment (which needs a second `-`).
-			if i+2 < len(b) && b[i+1] == '|' && b[i+2] == '-' {
-				tokens = append(tokens, token{Kind: tokAdjacent})
-				i += 3
-			} else if i+2 < len(b) && b[i+1] == '>' && b[i+2] == '>' {
-				// `->>` is the jsonb accessor-as-text operator (json-sql-functions.md §1),
-				// scanned greedily BEFORE `->` so it is never `-> >`.
-				tokens = append(tokens, token{Kind: tokArrowText})
-				i += 3
-			} else if i+1 < len(b) && b[i+1] == '>' {
-				// `->` is the jsonb accessor operator (json-sql-functions.md §1).
-				tokens = append(tokens, token{Kind: tokArrow})
-				i += 2
-			} else if i+1 < len(b) && b[i+1] == '-' {
-				// `--` starts a line comment running to the end of the line; comments are
-				// whitespace (grammar.md §33). Two hyphens ALWAYS start a comment outside a
-				// string, even abutting a token (`1--2` is `1` — PG behavior).
-				i += 2
-				for i < len(b) && b[i] != '\n' && b[i] != '\r' {
+		case c == '-' && i+1 < len(b) && b[i+1] == '-':
+			// `--` starts a line comment running to the end of the line; comments are whitespace
+			// (grammar.md §33). Two hyphens ALWAYS start a comment outside a string, even abutting a
+			// token (`1--2` is `1` — PG behavior); inside an operator run the run is cut before them
+			// (scanOperator).
+			i += 2
+			for i < len(b) && b[i] != '\n' && b[i] != '\r' {
+				i++
+			}
+		case c == '/' && i+1 < len(b) && b[i+1] == '*':
+			// `/*` starts a block comment; blocks NEST (PG / the SQL standard), so a depth counter
+			// tracks open/close pairs. End of input at depth >= 1 is 42601 (grammar.md §33). A `*/`
+			// with no opener is NOT comment syntax: it is an operator run, the generic operator `*/`.
+			i += 2
+			depth := 1
+			for depth > 0 {
+				if i+1 >= len(b) {
+					return nil, newError(SyntaxError, "unterminated /* comment")
+				}
+				switch {
+				case b[i] == '/' && b[i+1] == '*':
+					depth++
+					i += 2
+				case b[i] == '*' && b[i+1] == '/':
+					depth--
+					i += 2
+				default:
 					i++
 				}
-			} else {
-				tokens = append(tokens, token{Kind: tokMinus})
-				i++
 			}
-		case c == '/':
-			// `/*` starts a block comment; blocks NEST (PG / the SQL standard), so a depth
-			// counter tracks open/close pairs. End of input at depth >= 1 is 42601
-			// (grammar.md §33). A `*/` with no opener is NOT comment syntax — it lexes as
-			// `*` `/` and fails at parse.
-			if i+1 < len(b) && b[i+1] == '*' {
-				i += 2
-				depth := 1
-				for depth > 0 {
-					if i+1 >= len(b) {
-						return nil, newError(SyntaxError, "unterminated /* comment")
-					}
-					switch {
-					case b[i] == '/' && b[i+1] == '*':
-						depth++
-						i += 2
-					case b[i] == '*' && b[i+1] == '/':
-						depth--
-						i += 2
-					default:
-						i++
-					}
-				}
-			} else {
-				tokens = append(tokens, token{Kind: tokSlash})
-				i++
+		case isOpChar(c):
+			// An operator: PostgreSQL's {operator} rule (grammar.md §4), then the token the grammar
+			// places for that spelling, else a generic operator.
+			end, err := scanOperator(sql, i)
+			if err != nil {
+				return nil, err
 			}
-		case c == '%':
-			tokens = append(tokens, token{Kind: tokPercent})
-			i++
-		case c == '|':
-			// `||` is the array concatenation operator (grammar.md §39), scanned greedily as one
-			// token; a lone `|` is not part of jed's surface (no bitwise-or) — 42601.
-			if i+1 < len(b) && b[i+1] == '|' {
-				tokens = append(tokens, token{Kind: tokConcat})
-				i += 2
-			} else {
-				return nil, newError(SyntaxError, "unexpected character '|'")
-			}
+			tokens = append(tokens, operatorToken(sql[i:end]))
+			i = end
 		case c == ':':
 			// `::` is the PostgreSQL typecast operator (grammar.md §37), scanned greedily as one
 			// token; a lone `:` is the array-slice separator a[m:n] (array.md §6).
@@ -414,144 +462,6 @@ func lexRaw(sql string, starts *[]int, tokStart *int) ([]token, error) {
 				i += 2
 			} else {
 				tokens = append(tokens, token{Kind: tokColon})
-				i++
-			}
-		case c == '=':
-			// `=>` is the named-argument arrow (grammar.md §17), scanned greedily as one token;
-			// a bare `=` is the equality operator.
-			if i+1 < len(b) && b[i+1] == '>' {
-				tokens = append(tokens, token{Kind: tokFatArrow})
-				i += 2
-			} else {
-				tokens = append(tokens, token{Kind: tokEq})
-				i++
-			}
-		case c == '<':
-			if i+1 < len(b) && b[i+1] == '=' {
-				tokens = append(tokens, token{Kind: tokLe})
-				i += 2
-			} else if i+1 < len(b) && b[i+1] == '>' {
-				// `<>` is the not-equal operator (grammar.md §4), scanned greedily; its `!=`
-				// alias is handled in the `!` case and folds to the same token.
-				tokens = append(tokens, token{Kind: tokNe})
-				i += 2
-			} else if i+1 < len(b) && b[i+1] == '@' {
-				// `<@` is the array contained-by operator (grammar.md §40), scanned greedily.
-				tokens = append(tokens, token{Kind: tokContainedBy})
-				i += 2
-			} else if i+2 < len(b) && b[i+1] == '<' && b[i+2] == '=' {
-				// `<<=` has no built-in meaning: a host may overload it (host-types.md §6.1).
-				tokens = append(tokens, token{Kind: tokStrictlyLeftEq})
-				i += 3
-			} else if i+1 < len(b) && b[i+1] == '<' {
-				// `<<` is the range strictly-left operator (range-functions.md §3), scanned greedily.
-				tokens = append(tokens, token{Kind: tokStrictlyLeft})
-				i += 2
-			} else {
-				tokens = append(tokens, token{Kind: tokLt})
-				i++
-			}
-		case c == '!':
-			// `!~*` / `!~` are the negated regex match operators (grammar.md §22b), checked greedily
-			// BEFORE the `!=`→TokNe alias and the lone-`!` error. `!=` is the PostgreSQL alias for
-			// `<>`. A lone `!` is not part of jed's surface (no factorial / boolean-not) — 42601.
-			if i+2 < len(b) && b[i+1] == '~' && b[i+2] == '*' {
-				tokens = append(tokens, token{Kind: tokBangTildeStar})
-				i += 3
-			} else if i+1 < len(b) && b[i+1] == '~' {
-				tokens = append(tokens, token{Kind: tokBangTilde})
-				i += 2
-			} else if i+1 < len(b) && b[i+1] == '=' {
-				tokens = append(tokens, token{Kind: tokNe})
-				i += 2
-			} else {
-				return nil, newError(SyntaxError, "unexpected character '!'")
-			}
-		case c == '~':
-			// `~*` is the case-insensitive regex match operator (grammar.md §22b), scanned greedily
-			// as one token (never `~` TokStar); a bare `~` is the case-sensitive form.
-			if i+1 < len(b) && b[i+1] == '*' {
-				tokens = append(tokens, token{Kind: tokTildeStar})
-				i += 2
-			} else {
-				tokens = append(tokens, token{Kind: tokTilde})
-				i++
-			}
-		case c == '@':
-			// `@>` array containment (grammar.md §40); `@?` / `@@` are the jsonpath exists / match
-			// operators (jsonpath.md §6). Scanned greedily; a lone `@` is not jed's surface — 42601.
-			if i+1 < len(b) && b[i+1] == '>' {
-				tokens = append(tokens, token{Kind: tokContains})
-				i += 2
-			} else if i+1 < len(b) && b[i+1] == '?' {
-				tokens = append(tokens, token{Kind: tokJsonPathExists})
-				i += 2
-			} else if i+1 < len(b) && b[i+1] == '@' {
-				tokens = append(tokens, token{Kind: tokJsonPathMatch})
-				i += 2
-			} else {
-				return nil, newError(SyntaxError, "unexpected character '@'")
-			}
-		case c == '#':
-			// `#>>` / `#>` (get-at-path) and `#-` (delete-at-path) are the jsonb path operators
-			// (json-sql-functions.md §1), scanned greedily (`#>>` before `#>`). A lone `#` is not
-			// part of jed's surface — 42601.
-			if i+2 < len(b) && b[i+1] == '>' && b[i+2] == '>' {
-				tokens = append(tokens, token{Kind: tokHashArrowText})
-				i += 3
-			} else if i+1 < len(b) && b[i+1] == '>' {
-				tokens = append(tokens, token{Kind: tokHashArrow})
-				i += 2
-			} else if i+1 < len(b) && b[i+1] == '-' {
-				tokens = append(tokens, token{Kind: tokHashMinus})
-				i += 2
-			} else {
-				return nil, newError(SyntaxError, "unexpected character '#'")
-			}
-		case c == '?':
-			// `?|` (any-key) / `?&` (all-keys) / `?` (key-exists) are the jsonb key-existence
-			// operators (json-sql-functions.md §1), scanned greedily. A lone `?` is the key-exists
-			// operator (jed binds parameters as `$N`, never `?`).
-			if i+1 < len(b) && b[i+1] == '|' {
-				tokens = append(tokens, token{Kind: tokQuestionPipe})
-				i += 2
-			} else if i+1 < len(b) && b[i+1] == '&' {
-				tokens = append(tokens, token{Kind: tokQuestionAmp})
-				i += 2
-			} else {
-				tokens = append(tokens, token{Kind: tokQuestion})
-				i++
-			}
-		case c == '&':
-			// `&&` is the array overlap operator (grammar.md §40); `&<` (not-extend-right) and `&>`
-			// (not-extend-left) are the range positional operators (range-functions.md §3). Each
-			// scanned greedily; a lone `&` is not part of jed's surface (no bitwise-and) — 42601.
-			if i+1 < len(b) && b[i+1] == '&' {
-				tokens = append(tokens, token{Kind: tokOverlaps})
-				i += 2
-			} else if i+1 < len(b) && b[i+1] == '<' {
-				tokens = append(tokens, token{Kind: tokNotExtendRight})
-				i += 2
-			} else if i+1 < len(b) && b[i+1] == '>' {
-				tokens = append(tokens, token{Kind: tokNotExtendLeft})
-				i += 2
-			} else {
-				return nil, newError(SyntaxError, "unexpected character '&'")
-			}
-		case c == '>':
-			if i+1 < len(b) && b[i+1] == '=' {
-				tokens = append(tokens, token{Kind: tokGe})
-				i += 2
-			} else if i+2 < len(b) && b[i+1] == '>' && b[i+2] == '=' {
-				// `>>=` has no built-in meaning: a host may overload it (host-types.md §6.1).
-				tokens = append(tokens, token{Kind: tokStrictlyRightEq})
-				i += 3
-			} else if i+1 < len(b) && b[i+1] == '>' {
-				// `>>` is the range strictly-right operator (range-functions.md §3), scanned greedily.
-				tokens = append(tokens, token{Kind: tokStrictlyRight})
-				i += 2
-			} else {
-				tokens = append(tokens, token{Kind: tokGt})
 				i++
 			}
 		case c == '\'':

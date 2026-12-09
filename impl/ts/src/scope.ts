@@ -3624,10 +3624,9 @@ function explainOp(op: BinaryOp): string {
       return "<<";
     case "strictlyRight":
       return ">>";
-    case "strictlyLeftEq":
-      return "<<=";
-    case "strictlyRightEq":
-      return ">>=";
+    case "generic":
+      // A generic operator resolves to a host call, never to a binary node.
+      throw new Error("explainOp of a generic operator");
     case "notExtendRight":
       return "&<";
     case "notExtendLeft":

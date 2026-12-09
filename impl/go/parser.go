@@ -7705,10 +7705,6 @@ func (p *parser) parseConcat() (exprNode, error) {
 			op = opStrictlyLeft
 		case tokStrictlyRight:
 			op = opStrictlyRight
-		case tokStrictlyLeftEq:
-			op = opStrictlyLeftEq
-		case tokStrictlyRightEq:
-			op = opStrictlyRightEq
 		case tokNotExtendRight:
 			op = opNotExtendRight
 		case tokNotExtendLeft:
@@ -7733,6 +7729,9 @@ func (p *parser) parseConcat() (exprNode, error) {
 			op = opJsonHasAllKeys
 		case tokHashMinus:
 			op = opJsonDeletePath
+		// A generic operator (grammar.md §4): left-associative at this rung, as PostgreSQL's Op.
+		case tokOp:
+			op = opGeneric
 		default:
 			p.depth = base
 			return lhs, nil
@@ -7741,12 +7740,15 @@ func (p *parser) parseConcat() (exprNode, error) {
 			return exprNode{}, err
 		}
 		pos := p.here()
-		p.advance()
+		sym := p.advance().Word
 		rhs, err := p.parseAdditive()
 		if err != nil {
 			return exprNode{}, err
 		}
 		lhs = newBinaryExpr(op, lhs, rhs, pos)
+		if op == opGeneric {
+			lhs.Binary.Sym = sym
+		}
 	}
 }
 
@@ -7883,7 +7885,46 @@ func (p *parser) parseUnary() (exprNode, error) {
 		p.undeepen()
 		return exprNode{Kind: exprUnary, Unary: &unaryExpr{Op: opNeg, Operand: operand}, Pos: minus}, nil
 	}
+	if _, ok := prefixOperatorSymbol(p.peek()); ok {
+		return p.parsePrefixOperator()
+	}
 	return p.parsePostfix()
+}
+
+// parsePrefixOperator parses a prefix operator (grammar.md §4, PostgreSQL's `qual_Op a_expr`): any
+// operator token that is not one of the arithmetic or comparison symbols, applied to everything to
+// its right that binds tighter than the "any other operator" rung — an additive expression, so
+// `@ 1 + 2` is `@ (1 + 2)` and `@ 1 || 2` is `(@ 1) || 2`.
+func (p *parser) parsePrefixOperator() (exprNode, error) {
+	pos := p.here()
+	sym, _ := prefixOperatorSymbol(p.advance())
+	// each chained prefix operator is one more AST level, as unary `-`.
+	if err := p.deepen(); err != nil {
+		return exprNode{}, err
+	}
+	operand, err := p.parseAdditive()
+	if err != nil {
+		return exprNode{}, err
+	}
+	p.undeepen()
+	return exprNode{Kind: exprUnary, Unary: &unaryExpr{Op: opGenericPrefix, Sym: sym, Operand: operand}, Pos: pos}, nil
+}
+
+// prefixOperatorSymbol is the spelling of an operator token usable as a prefix operator
+// (grammar.md §4): PostgreSQL's Op tokens — a generic operator, or a symbol jed ranks at the "any
+// other operator" or pattern rung — and not the arithmetic, comparison or `=>` tokens. Unary `-` is
+// parsed by its own rule.
+func prefixOperatorSymbol(t token) (string, bool) {
+	switch t.Kind {
+	case tokOp:
+		return t.Word, true
+	case tokConcat, tokContains, tokJsonPathExists, tokJsonPathMatch, tokContainedBy, tokOverlaps,
+		tokStrictlyLeft, tokStrictlyRight, tokNotExtendRight, tokNotExtendLeft, tokAdjacent,
+		tokArrow, tokArrowText, tokHashArrow, tokHashArrowText, tokQuestion, tokQuestionPipe,
+		tokQuestionAmp, tokHashMinus, tokTilde, tokTildeStar, tokBangTilde, tokBangTildeStar:
+		return renderToken(t), true
+	}
+	return "", false
 }
 
 // parsePostfix parses a primary optionally followed by one or more postfix operators, applied
@@ -9818,10 +9859,6 @@ func renderToken(t token) string {
 		return "<<"
 	case tokStrictlyRight:
 		return ">>"
-	case tokStrictlyLeftEq:
-		return "<<="
-	case tokStrictlyRightEq:
-		return ">>="
 	case tokNotExtendRight:
 		return "&<"
 	case tokNotExtendLeft:
@@ -9852,6 +9889,8 @@ func renderToken(t token) string {
 		return "!~"
 	case tokBangTildeStar:
 		return "!~*"
+	case tokOp:
+		return t.Word
 	default: // TokEof — never inside the parentheses
 		return ""
 	}

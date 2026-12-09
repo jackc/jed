@@ -102,9 +102,8 @@ func adoptHostSlot(s *scope, arg exprNode, literal bool, slot hostSigType, r **r
 // resolveHostOperator resolves `lhs SYMBOL rhs` against the host operators registered for the
 // symbol, as host functions are matched (extensibility.md §4.2.2 step 2). ok=false when none
 // matches.
-func resolveHostOperator(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+func resolveHostOperator(s *scope, sym string, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	reg := hostRegistryOf(s)
-	sym := binaryOpSymbol(b.Op)
 	var ids []int
 	for _, o := range reg.operatorsFor(sym) {
 		ids = append(ids, o.fn)
@@ -112,7 +111,6 @@ func resolveHostOperator(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes
 	if len(ids) == 0 {
 		return nil, resolvedType{}, false, nil
 	}
-	lhs, rhs := b.Lhs, b.Rhs
 	fc := &funcCallExpr{Name: sym, Args: []*exprNode{&lhs, &rhs}}
 	rargs := make([]*rExpr, 2)
 	tys := make([]resolvedType, 2)
@@ -170,6 +168,9 @@ func resolveHostOperator(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes
 // §4.2.2). An operand of a host type skips straight to the host operators, since the built-ins
 // accept none (except `||` beside text, which they keep when no host operator matches).
 func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	if b.Op == opGeneric {
+		return resolveGenericOperator(s, b.Sym, &b.Lhs, b.Rhs, ag, params)
+	}
 	reg := hostRegistryOf(s)
 	if reg == nil || !overloadableOperator(b.Op) || len(reg.operatorsFor(binaryOpSymbol(b.Op))) == 0 {
 		return resolveBuiltinBinaryStep(s, b, ag, params)
@@ -204,7 +205,7 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 		builtinErr = err
 		rewindProbe(ag, params, m)
 	}
-	r, t, ok, err := resolveHostOperator(s, b, ag, params)
+	r, t, ok, err := resolveHostOperator(s, binaryOpSymbol(b.Op), b.Lhs, b.Rhs, ag, params)
 	if err != nil || ok {
 		return r, t, err
 	}
@@ -216,6 +217,38 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 	}
 	// No operand is of a host-registered type: step 3 converts nothing.
 	return nil, resolvedType{}, builtinErr
+}
+
+// resolveGenericOperator resolves a generic operator (grammar.md §4): `lhs SYMBOL rhs`, or the prefix
+// form `SYMBOL rhs` when lhs is nil. No built-in operator uses a generic symbol, so an infix one
+// resolves against the host operators registered for it (extensibility.md §4.2.2) and is otherwise
+// PostgreSQL's 42883 naming the operand types; no registration names a prefix operator, so a prefix
+// one is always 42883.
+func resolveGenericOperator(s *scope, sym string, lhs *exprNode, rhs exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	if lhs == nil {
+		_, t, err := resolve(s, rhs, nil, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		return nil, resolvedType{}, newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s", sym, rtName(t)))
+	}
+	if reg := hostRegistryOf(s); reg != nil && len(reg.operatorsFor(sym)) > 0 {
+		m := markProbe(ag, params)
+		r, t, ok, err := resolveHostOperator(s, sym, *lhs, rhs, ag, params)
+		if err != nil || ok {
+			return r, t, err
+		}
+		rewindProbe(ag, params, m)
+	}
+	_, lt, err := resolve(s, *lhs, nil, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	_, rt, err := resolve(s, rhs, nil, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	return nil, resolvedType{}, newError(UndefinedFunction, fmt.Sprintf("operator does not exist: %s %s %s", rtName(lt), sym, rtName(rt)))
 }
 
 // resolveBuiltinBinaryStep is the built-in resolution of a binary operator followed, when that
@@ -502,40 +535,38 @@ func isOperatorMismatch(err error) bool {
 	return false
 }
 
-// overloadableSymbols is the set of binary symbols a host may overload (extensibility.md §4.2.2,
-// host-types.md §6.1): catalog.toml's overloadable_operators.
-var overloadableSymbols = overloadableOperators
+// closedOperators are the comparison and pattern symbols no registration may bind
+// (builtin-registration.md D8): their meaning comes from a type's equality and order, or is the
+// regex / LIKE match. `~~` and its relatives are PostgreSQL's spellings of LIKE, which jed lexes as
+// generic operators.
+var closedOperators = []string{"=", "<>", "!=", "<", ">", "<=", ">=", "~", "~*", "!~", "!~*", "~~", "~~*", "!~~", "!~~*"}
 
-// lexedBinarySymbols is every binary operator symbol jed lexes (the comparisons and regex operators
-// included), for RegisterOperator's 42601-vs-0A000 split.
-var lexedBinarySymbols = append([]string{"=", "<>", "!=", "<", ">", "<=", ">=", "~", "~*", "!~", "!~*"}, overloadableSymbols...)
+// overloadableSymbol reports whether a host may bind symbol (extensibility.md §4.2.2): a generic
+// operator (a symbol the grammar does not rank), or a ranked symbol whose built-in meaning an
+// overload extends (catalog.toml overloadable_operators) — never a closed comparison or pattern
+// symbol.
+func overloadableSymbol(symbol string) bool {
+	if slices.Contains(closedOperators, symbol) {
+		return false
+	}
+	return slices.Contains(overloadableOperators, symbol) || operatorToken(symbol).Kind == tokOp
+}
 
-// lexedBinaryOperator maps a symbol to its binary operator; ok=false for a symbol jed does not
-// lex as a binary operator.
-func lexedBinaryOperator(symbol string) (binaryOp, bool) {
-	for op := opAdd; op <= opStrictlyRightEq; op++ {
-		if op == opAnd || op == opOr {
-			continue
-		}
-		if binaryOpSymbol(op) == symbol {
-			return op, true
+// symbolBinaryOperator maps an overloadable symbol to its binary operator: the ranked operator it
+// spells, else opGeneric.
+func symbolBinaryOperator(symbol string) binaryOp {
+	for op := opAdd; op < opGeneric; op++ {
+		if op != opAnd && op != opOr && binaryOpSymbol(op) == symbol {
+			return op
 		}
 	}
-	for _, s := range lexedBinarySymbols {
-		if s == symbol {
-			return -1, true // a regex operator: lexed, not a binaryOp
-		}
-	}
-	return 0, false
+	return opGeneric
 }
 
 // overloadableOperator reports whether a host may bind op.
 func overloadableOperator(op binaryOp) bool {
-	if op < 0 {
-		return false
-	}
 	switch op {
-	case opEq, opNe, opLt, opGt, opLe, opGe, opAnd, opOr:
+	case opEq, opNe, opLt, opGt, opLe, opGe, opAnd, opOr, opGeneric:
 		return false
 	}
 	return true
@@ -545,6 +576,9 @@ func overloadableOperator(op binaryOp) bool {
 // left and right (extensibility.md §4.2.2: a registration it would always shadow is 42723). It runs
 // the built-in resolution over two typed NULLs.
 func builtinOperatorAccepts(op binaryOp, left, right hostSigType) bool {
+	if op == opGeneric {
+		return false // no built-in operator uses a generic symbol
+	}
 	if left.isHost() || right.isHost() {
 		// The built-ins accept a host operand only in `||` beside text (host-types.md §3).
 		if op != opConcat {

@@ -73,10 +73,11 @@ test("an unterminated block comment is 42601", () => {
 
 test("a stray close is not comment syntax", () => {
   const db = setup();
-  // `*/` with no opener lexes as `*` `/` and fails at parse.
+  // `*/` with no opener is an operator run — the generic operator `*/` (grammar.md §4), which
+  // nothing defines: 42883, as in PostgreSQL.
   assert.equal(
     errCode(() => db.execute("SELECT v */ 1 FROM t")),
-    "42601",
+    "42883",
   );
 });
 

@@ -637,6 +637,7 @@ pub(crate) fn cte_refs_expr(e: &Expr, shadowed: &[&str], visit: &mut CteRefVisit
         | Expr::IsDistinctFrom { lhs, rhs, .. }
         | Expr::Like { lhs, rhs, .. }
         | Expr::Regex { lhs, rhs, .. } => sub(lhs) + sub(rhs),
+        Expr::Operator { lhs, rhs, .. } => lhs.as_deref().map_or(0, &mut sub) + sub(rhs),
         Expr::In { lhs, list, .. } => sub(lhs) + list.iter().map(&mut sub).sum::<usize>(),
         Expr::Quantified { lhs, array, .. } => sub(lhs) + sub(array),
         Expr::Between { lhs, lo, hi, .. } => sub(lhs) + sub(lo) + sub(hi),

@@ -228,7 +228,7 @@ export function adoptHostSlot(
 // symbol, as host functions are matched (extensibility.md §4.2.2 step 2). null when none matches.
 function resolveHostOperator(
   scope: Scope,
-  op: BinaryOp,
+  sym: string,
   lhs: Expr,
   rhs: Expr,
   ag: AggCtx,
@@ -236,7 +236,6 @@ function resolveHostOperator(
 ): { node: RExpr; type: ResolvedType } | null {
   const reg = hostRegistryOf(scope);
   if (reg === null) return null;
-  const sym = binaryOpSymbol(op);
   const ids = reg.operatorsFor(sym).map((o) => o.fn);
   if (ids.length === 0) return null;
   const args = [lhs, rhs];
@@ -278,6 +277,38 @@ function resolveHostOperator(
     return resolveHostLiteralCall(scope, sym, ids, true, args, rargs, tys, literals, ag, params);
   }
   return null;
+}
+
+// resolveGenericOperator resolves a generic operator (spec/design/grammar.md §4): no built-in operator
+// has its symbol, so an infix one is matched against the host operators registered for the symbol as
+// extensibility.md §4.2.2 step 2 matches them, and is otherwise 42883, as is every prefix one (no
+// registration names a prefix operator). The operands resolve first, so an operand's own error
+// stands. lhs is null for a prefix operator.
+export function resolveGenericOperator(
+  scope: Scope,
+  symbol: string,
+  lhs: Expr | null,
+  rhs: Expr,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  if (lhs === null) {
+    const t = resolve(scope, rhs, null, ag, params).type;
+    throw engineError("undefined_function", `operator does not exist: ${symbol} ${rtName(t)}`);
+  }
+  const reg = hostRegistryOf(scope);
+  if (reg !== null && reg.operatorsFor(symbol).length > 0) {
+    const m = markProbe(ag, params);
+    const r = resolveHostOperator(scope, symbol, lhs, rhs, ag, params);
+    if (r !== null) return r;
+    rewindProbe(ag, params, m);
+  }
+  const lt = resolve(scope, lhs, null, ag, params).type;
+  const rt = resolve(scope, rhs, null, ag, params).type;
+  throw engineError(
+    "undefined_function",
+    `operator does not exist: ${rtName(lt)} ${symbol} ${rtName(rt)}`,
+  );
 }
 
 // overloadableOperator reports whether a host may bind op.
@@ -362,7 +393,7 @@ export function resolveBinaryWithHosts(
     }
     rewindProbe(ag, params, m);
   }
-  const r = resolveHostOperator(scope, op, lhs, rhs, ag, params);
+  const r = resolveHostOperator(scope, binaryOpSymbol(op), lhs, rhs, ag, params);
   if (r !== null) return r;
   rewindProbe(ag, params, m);
   // The built-in resolution of the operands as written (step 1 for a host operand), then step 3's
@@ -740,8 +771,6 @@ const OVERLOADABLE_BINARY_OPS: readonly BinaryOp[] = [
   "notExtendRight",
   "notExtendLeft",
   "adjacent",
-  "strictlyLeftEq",
-  "strictlyRightEq",
   "jsonGet",
   "jsonGetText",
   "jsonGetPath",

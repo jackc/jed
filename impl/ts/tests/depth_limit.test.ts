@@ -84,6 +84,10 @@ test("every nesting vector aborts, not crashes", () => {
     `SELECT ${"ARRAY[".repeat(n)}1${"]".repeat(n)} FROM t`,
     `SELECT ${"NOT ".repeat(n)}true FROM t`,
     `SELECT ${"- ".repeat(n)}1 FROM t`,
+    `SELECT ${"@ ".repeat(n)}1 FROM t`,
+    `SELECT ${Array(n + 1)
+      .fill("1")
+      .join(" <-> ")} FROM t`,
     `SELECT ${"(SELECT ".repeat(n)}1${")".repeat(n)} FROM t`,
     `SELECT 1${"::int4".repeat(n)} FROM t`,
     `SELECT 1${" UNION ALL SELECT 1".repeat(n)}`,
@@ -125,11 +129,18 @@ test("every nesting vector fits the stack budget", () => {
     .trim()
     .split("\n")
     .map(
-      (line) => JSON.parse(line) as { name: string; depth: number; deepest: string; past: string },
+      (line) =>
+        JSON.parse(line) as {
+          name: string;
+          depth: number;
+          deepest: string;
+          want?: string;
+          past: string;
+        },
     );
   assert.ok(results.length >= 35, `only ${results.length} shapes ran`);
-  for (const { name, depth, deepest, past } of results) {
-    assert.strictEqual(deepest, "ok", `${name} at depth ${depth}`);
+  for (const { name, depth, deepest, want, past } of results) {
+    assert.strictEqual(deepest, want ?? "ok", `${name} at depth ${depth}`);
     assert.strictEqual(past, "54001", `${name} past the limit`);
     // A written subquery or subscript level takes two counted levels (the expression and the query
     // or index inside it), so those chains stop near MAX_EXPR_DEPTH / 2.

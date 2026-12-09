@@ -526,9 +526,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 - [ ] **Built-ins as registrations** — jed's types, functions, operators and casts registered
   through the public API by a generated `registerBuiltins`, precedence by component order.
-  → [builtin-registration.md](spec/design/builtin-registration.md) (**decided**, not built;
-  decisions D1–D11, delivery steps 0–7; step 0 and §3.4 item 8's generic operator lexing may land
-  first). _(size: L)_
+  → [builtin-registration.md](spec/design/builtin-registration.md) (**decided**, being built;
+  decisions D1–D11, delivery steps 0–7; §3.4 item 8's generic operator lexing (D11) **landed** in
+  all three cores; step 0 may land next). _(size: L)_
 - [x] **Runtime function registry.** → [extensibility.md §5](spec/design/extensibility.md)
   - [ ] _follow-on:_ built-in type-vtable dogfood (Fork A).
 - [x] **Batched host scalar functions.** → [extensibility.md §4.2/§5.1](spec/design/extensibility.md)

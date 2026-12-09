@@ -108,6 +108,7 @@ fn expr_children(e: &Expr) -> Vec<&Expr> {
         | Expr::IsDistinctFrom { lhs, rhs, .. }
         | Expr::Like { lhs, rhs, .. }
         | Expr::Regex { lhs, rhs, .. } => vec![lhs, rhs],
+        Expr::Operator { lhs, rhs, .. } => lhs.iter().map(|l| &**l).chain([&**rhs]).collect(),
         Expr::In { lhs, list, .. } => {
             let mut v: Vec<&Expr> = vec![lhs];
             v.extend(list.iter());

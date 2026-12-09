@@ -99,6 +99,10 @@ pub(crate) fn expr_has_aggregate(e: &Expr, hosts: &ExtensionRegistry) -> bool {
         Expr::Binary { lhs, rhs, .. } | Expr::IsDistinctFrom { lhs, rhs, .. } => {
             expr_has_aggregate(lhs, hosts) || expr_has_aggregate(rhs, hosts)
         }
+        Expr::Operator { lhs, rhs, .. } => {
+            lhs.as_deref().is_some_and(|l| expr_has_aggregate(l, hosts))
+                || expr_has_aggregate(rhs, hosts)
+        }
         Expr::In { lhs, list, .. } => {
             expr_has_aggregate(lhs, hosts) || list.iter().any(|x| expr_has_aggregate(x, hosts))
         }
@@ -209,6 +213,9 @@ pub(crate) fn expr_has_window(e: &Expr) -> bool {
         }
         Expr::Binary { lhs, rhs, .. } | Expr::IsDistinctFrom { lhs, rhs, .. } => {
             expr_has_window(lhs) || expr_has_window(rhs)
+        }
+        Expr::Operator { lhs, rhs, .. } => {
+            lhs.as_deref().is_some_and(expr_has_window) || expr_has_window(rhs)
         }
         Expr::In { lhs, list, .. } => expr_has_window(lhs) || list.iter().any(expr_has_window),
         Expr::Quantified { lhs, array, .. } => expr_has_window(lhs) || expr_has_window(array),
@@ -406,6 +413,12 @@ pub(crate) fn desugar_named_windows(e: &mut Expr, windows: &[(String, WindowDef)
         }
         Expr::Binary { lhs, rhs, .. } | Expr::IsDistinctFrom { lhs, rhs, .. } => {
             desugar_named_windows(lhs, windows)?;
+            desugar_named_windows(rhs, windows)?;
+        }
+        Expr::Operator { lhs, rhs, .. } => {
+            if let Some(lhs) = lhs {
+                desugar_named_windows(lhs, windows)?;
+            }
             desugar_named_windows(rhs, windows)?;
         }
         Expr::In { lhs, list, .. } => {

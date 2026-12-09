@@ -113,10 +113,6 @@ const (
 	tokStrictlyLeft
 	// TokStrictlyRight is the ">>" range strictly-right operator (a >> b). Two ">". range-functions.md §3 (RF3).
 	tokStrictlyRight
-	// TokStrictlyLeftEq / TokStrictlyRightEq are "<<=" / ">>=": lexed operators with no built-in
-	// meaning, for a host to overload (spec/design/host-types.md §6.1).
-	tokStrictlyLeftEq
-	tokStrictlyRightEq
 	// TokNotExtendRight is the "&<" range not-extend-right operator (a &< b). "&" then "<". range-functions.md §3.
 	tokNotExtendRight
 	// TokNotExtendLeft is the "&>" range not-extend-left operator (a &> b). "&" then ">". range-functions.md §3.
@@ -139,6 +135,11 @@ const (
 	// leading zero ($01), and $ with no following digit (42601). Bound by the host API, not the
 	// corpus (spec/design/api.md, grammar.md §5).
 	tokParam
+	// TokOp is a generic operator (spec/design/grammar.md §4, PostgreSQL's Op): any other run of the
+	// operator characters ~ ! @ # ^ & | ` ? + - * / % < > =, cut by PostgreSQL's rule (lexer.go).
+	// Word holds its spelling. It has no rung of its own: infix at the "any other operator" rung, or
+	// prefix, and resolved against the registry by its spelling.
+	tokOp
 	// TokEof marks end of input.
 	tokEof
 )

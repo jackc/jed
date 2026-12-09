@@ -1737,6 +1737,10 @@ id = "expr.precedence"
 description = "Operator precedence across logical / comparison / arithmetic levels"
 
 [[capability]]
+id = "expr.generic_operator"
+description = "PostgreSQL's generic operator lexing (spec/design/grammar.md §4): any run of the operator characters ~ ! @ # ^ & | ` ? + - * / % < > = is one operator token, cut before -- or /*, a trailing + or - given back unless the run holds one of ~ ! @ # ^ & | ` ? %; != is <>; an operator longer than 63 bytes is 42601. A symbol the grammar does not rank is a generic operator: infix at the \"any other operator\" rung (left-associative, looser than + and tighter than the comparisons), or prefix over an additive operand, as is any operator symbol PostgreSQL lexes as Op; it resolves against the host operators of its symbol and is 42883 when none matches (every prefix use, for now)"
+
+[[capability]]
 id = "expr.comparison_value"
 description = "Comparisons produce boolean values usable in the SELECT list and nested expressions"
 

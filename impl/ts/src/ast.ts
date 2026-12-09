@@ -52,8 +52,10 @@ export function renderTypeMod(tm: TypeMod): string {
   return prec === "" ? ` ${q.name}` : ` ${q.name} ${prec}`;
 }
 
-// UnaryOp: arithmetic negation `-x` or logical negation `NOT x`.
-export type UnaryOp = "neg" | "not";
+// UnaryOp: arithmetic negation `-x`, logical negation `NOT x`, or a prefix generic operator
+// (spec/design/grammar.md §4: any operator symbol PostgreSQL lexes as Op, written as a prefix; the
+// node's `symbol` holds its spelling — 42883, since no prefix operator is registrable yet).
+export type UnaryOp = "neg" | "not" | "generic";
 
 // JsonPredicateKind: the optional kind word of an `IS JSON` predicate
 // (spec/design/json-sql-functions.md §5). "value" (or absent) = any well-formed JSON; "scalar" = a
@@ -146,10 +148,10 @@ export type BinaryOp =
   // jsonPathMatch is the `@@` jsonpath-match operator (`jsonb @@ jsonpath` = `jsonb_path_match`)
   // — spec/design/jsonpath.md §6. Reuses the path-match kernel.
   | "jsonPathMatch"
-  // strictlyLeftEq / strictlyRightEq are `<<=` / `>>=`: no built-in operator uses them; they resolve
-  // only to a host operator (spec/design/host-types.md §6.1).
-  | "strictlyLeftEq"
-  | "strictlyRightEq";
+  // generic is a generic operator (spec/design/grammar.md §4): a symbol the grammar does not rank, at
+  // the "any other operator" rung; the node's `symbol` holds its spelling. It resolves against the
+  // host operators of that symbol, and is 42883 when none matches.
+  | "generic";
 
 // Expr is a general expression, shared by the SELECT list, WHERE, and UPDATE ... SET.
 // The parser builds it via a precedence ladder (spec/grammar/grammar.ebnf `expr`). A
@@ -204,8 +206,9 @@ export type Expr =
   | { kind: "collate"; inner: Expr; collation: string; loc?: SrcLoc }
   // An operator node's `loc` is the operator token's source character position — the NOT of NOT IN /
   // NOT BETWEEN / NOT LIKE, the IS of IS DISTINCT FROM (spec/design/error-fields.md §10.2).
-  | { kind: "unary"; op: UnaryOp; operand: Expr; loc?: SrcLoc }
-  | { kind: "binary"; op: BinaryOp; lhs: Expr; rhs: Expr; loc?: SrcLoc }
+  // `symbol` is set only for op "generic" (the operator's spelling).
+  | { kind: "unary"; op: UnaryOp; operand: Expr; loc?: SrcLoc; symbol?: string }
+  | { kind: "binary"; op: BinaryOp; lhs: Expr; rhs: Expr; loc?: SrcLoc; symbol?: string }
   | { kind: "isNull"; operand: Expr; negated: boolean }
   // `operand IS [NOT] JSON [VALUE|SCALAR|ARRAY|OBJECT] [(WITH|WITHOUT) UNIQUE [KEYS]]` — the SQL/JSON
   // well-formedness predicate (spec/design/json-sql-functions.md §5): is `operand` (a character

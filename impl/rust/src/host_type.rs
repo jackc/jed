@@ -2739,20 +2739,30 @@ pub(crate) struct HostOperatorEntry {
     pub(crate) func: usize,
 }
 
-/// The binary symbols jed lexes that are not overloadable (comparisons, regex operators).
-pub(crate) const LEXED_NON_OVERLOADABLE: &[&str] = &[
-    "=", "<>", "!=", "<", ">", "<=", ">=", "~", "~*", "!~", "!~*",
+/// The comparison and pattern symbols no registration may bind (builtin-registration.md D8): their
+/// meaning comes from a type's equality and order, or is the regex / LIKE match. `~~` and its
+/// relatives are PostgreSQL's spellings of LIKE, which jed lexes as generic operators.
+pub(crate) const CLOSED_OPERATORS: &[&str] = &[
+    "=", "<>", "!=", "<", ">", "<=", ">=", "~", "~*", "!~", "!~*", "~~", "~~*", "!~~", "!~~*",
 ];
 
-/// Whether `symbol` is a binary operator jed lexes.
+/// Whether `symbol` lexes as exactly one operator token (grammar.md §4).
 pub(crate) fn lexed_binary_symbol(symbol: &str) -> bool {
-    LEXED_NON_OVERLOADABLE.contains(&symbol)
-        || crate::operators::OVERLOADABLE_OPERATORS.contains(&symbol)
+    crate::lexer::is_operator_symbol(symbol)
 }
 
-/// Whether a host may bind `symbol`.
+/// Whether a host may bind `symbol` (extensibility.md §4.2.2): a generic operator (a symbol the
+/// grammar does not rank), or a ranked symbol whose built-in meaning an overload extends
+/// (catalog.toml `overloadable_operators`) — never a closed comparison or pattern symbol.
 pub(crate) fn overloadable_symbol(symbol: &str) -> bool {
+    if CLOSED_OPERATORS.contains(&symbol) {
+        return false;
+    }
     crate::operators::OVERLOADABLE_OPERATORS.contains(&symbol)
+        || matches!(
+            crate::lexer::operator_token(symbol),
+            crate::token::Token::Op(_)
+        )
 }
 
 /// The registry-side state of the host types, casts and operators (the functions live beside them

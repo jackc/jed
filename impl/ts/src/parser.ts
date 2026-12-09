@@ -282,6 +282,43 @@ function foldInt(magnitude: bigint, negate: boolean): bigint {
 
 // binaryExpr builds a binary-operator expression node; loc is the operator's source character
 // position (spec/design/error-fields.md §10.2).
+// prefixOperatorSymbol: the spelling of an operator token usable as a prefix operator
+// (grammar.md §4) — PostgreSQL's Op tokens: a generic operator, or a symbol jed ranks at the "any
+// other operator" or pattern rung; never the arithmetic, comparison or `=>` tokens (unary `-` has its
+// own rule). null for any other token.
+function prefixOperatorSymbol(t: Token): string | null {
+  switch (t.kind) {
+    case "op":
+      return t.sym!;
+    case "concat":
+    case "contains":
+    case "jsonPathExists":
+    case "jsonPathMatch":
+    case "containedBy":
+    case "overlaps":
+    case "strictlyLeft":
+    case "strictlyRight":
+    case "notExtendRight":
+    case "notExtendLeft":
+    case "adjacent":
+    case "arrow":
+    case "arrowText":
+    case "hashArrow":
+    case "hashArrowText":
+    case "question":
+    case "questionPipe":
+    case "questionAmp":
+    case "hashMinus":
+    case "tilde":
+    case "tildeStar":
+    case "bangTilde":
+    case "bangTildeStar":
+      return renderToken(t);
+    default:
+      return null;
+  }
+}
+
 function binaryExpr(op: BinaryOp, lhs: Expr, rhs: Expr, loc: SrcLoc | undefined): Expr {
   return { kind: "binary", op, lhs, rhs, loc };
 }
@@ -5914,8 +5951,6 @@ class Parser {
       else if (k === "overlaps") op = "overlaps";
       else if (k === "strictlyLeft") op = "strictlyLeft";
       else if (k === "strictlyRight") op = "strictlyRight";
-      else if (k === "strictlyLeftEq") op = "strictlyLeftEq";
-      else if (k === "strictlyRightEq") op = "strictlyRightEq";
       else if (k === "notExtendRight") op = "notExtendRight";
       else if (k === "notExtendLeft") op = "notExtendLeft";
       else if (k === "adjacent") op = "adjacent";
@@ -5931,14 +5966,20 @@ class Parser {
       else if (k === "questionAmp") op = "jsonHasAllKeys";
       // The jsonb delete-at-path operator (json-sql-functions.md §1, J6) — same precedence level.
       else if (k === "hashMinus") op = "jsonDeletePath";
+      // A generic operator (grammar.md §4): left-associative at this rung, as PostgreSQL's `Op`.
+      else if (k === "op") op = "generic";
       else {
         this.depth = base;
         return lhs;
       }
       this.deepen(); // each chained operator is one more AST level
       const loc = this.here();
-      this.advance();
-      lhs = binaryExpr(op, lhs, this.parseAdditive(), loc);
+      const tok = this.advance();
+      const rhs = this.parseAdditive();
+      lhs =
+        op === "generic"
+          ? { kind: "binary", op, symbol: tok.sym!, lhs, rhs, loc }
+          : binaryExpr(op, lhs, rhs, loc);
     }
   }
 
@@ -6000,7 +6041,13 @@ class Parser {
   // resolver/evaluator/cost have one path for the operator and the bare call. AT/TIME/ZONE are
   // non-reserved (matched as a three-token sequence), so a bare column named at/time/zone is unaffected.
   private parseAtTimeZone(): Expr {
-    const lhs = this.peek().kind === "minus" ? this.parseNegation() : this.parsePostfix();
+    // parseUnary, inlined (one frame less per level of a nested operand — cost.md §7.1).
+    const lhs =
+      this.peek().kind === "minus"
+        ? this.parseNegation()
+        : prefixOperatorSymbol(this.peek()) !== null
+          ? this.parsePrefixOperator()
+          : this.parsePostfix();
     return this.peekKeyword() === "at" ? this.parseAtTimeZoneChain(lhs) : lhs;
   }
 
@@ -6035,7 +6082,22 @@ class Parser {
 
   private parseUnary(): Expr {
     if (this.peek().kind === "minus") return this.parseNegation();
+    if (prefixOperatorSymbol(this.peek()) !== null) return this.parsePrefixOperator();
     return this.parsePostfix();
+  }
+
+  // parsePrefixOperator parses a prefix operator (grammar.md §4, PostgreSQL's `qual_Op a_expr`): any
+  // operator token that is not one of the arithmetic or comparison symbols, applied to everything to
+  // its right that binds tighter than the "any other operator" rung — an additive expression, so
+  // `@ 1 + 2` is `@ (1 + 2)` and `@ 1 || 2` is `(@ 1) || 2`.
+  private parsePrefixOperator(): Expr {
+    const loc = this.here();
+    const symbol = prefixOperatorSymbol(this.advance())!;
+    // each chained prefix operator is one more AST level, as unary `-`.
+    this.deepen();
+    const operand = this.parseAdditive();
+    this.undeepen();
+    return { kind: "unary", op: "generic", symbol, operand, loc };
   }
 
   // parseNegation parses a unary `-` and its operand (the parseUnary arm).
@@ -7945,10 +8007,6 @@ function renderToken(t: Token): string {
       return "<<";
     case "strictlyRight":
       return ">>";
-    case "strictlyLeftEq":
-      return "<<=";
-    case "strictlyRightEq":
-      return ">>=";
     case "notExtendRight":
       return "&<";
     case "notExtendLeft":
@@ -7979,6 +8037,8 @@ function renderToken(t: Token): string {
       return "!~";
     case "bangTildeStar":
       return "!~*";
+    case "op":
+      return t.sym!;
     case "eof": // never inside the parentheses
       return "";
   }

@@ -140,14 +140,13 @@ pub(crate) fn adopt_host_slot(
 #[inline(never)]
 fn resolve_host_operator(
     scope: &Scope,
-    op: BinaryOp,
+    sym: &str,
     lhs: &Expr,
     rhs: &Expr,
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<Option<(RExpr, ResolvedType)>> {
     let registry = host_registry(scope);
-    let sym = binary_op_symbol(op);
     let ids: Vec<usize> = registry.hosts.operators_for(sym).map(|o| o.func).collect();
     if ids.is_empty() {
         return Ok(None);
@@ -202,6 +201,51 @@ fn resolve_host_operator(
         );
     }
     Ok(None)
+}
+
+/// Resolve a generic operator (spec/design/grammar.md §4): no built-in operator has its symbol, so
+/// an infix one is matched against the host operators registered for the symbol as extensibility.md
+/// §4.2.2 step 2 matches them, and is otherwise `42883`, as is every prefix one (no registration
+/// names a prefix operator). The operands resolve first, so an operand's own error stands. Its own
+/// never-inlined frame: it is on the recursive path of an operator chain (spec/design/cost.md §7.1).
+#[inline(never)]
+pub(crate) fn resolve_generic_operator(
+    scope: &Scope,
+    symbol: &str,
+    lhs: Option<&Expr>,
+    rhs: &Expr,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let Some(lhs) = lhs else {
+        let (_, t) = resolve(scope, rhs, None, agg, params)?;
+        return Err(EngineError::new(
+            SqlState::UndefinedFunction,
+            format!("operator does not exist: {symbol} {}", t.type_name()),
+        ));
+    };
+    if host_registry(scope)
+        .hosts
+        .operators_for(symbol)
+        .next()
+        .is_some()
+    {
+        let m = mark_probe(agg, params);
+        if let Some(r) = resolve_host_operator(scope, symbol, lhs, rhs, agg, params)? {
+            return Ok(r);
+        }
+        rewind_probe(agg, params, &m);
+    }
+    let (_, lt) = resolve(scope, lhs, None, agg, params)?;
+    let (_, rt) = resolve(scope, rhs, None, agg, params)?;
+    Err(EngineError::new(
+        SqlState::UndefinedFunction,
+        format!(
+            "operator does not exist: {} {symbol} {}",
+            lt.type_name(),
+            rt.type_name()
+        ),
+    ))
 }
 
 /// Whether a host may bind `op`.
@@ -285,7 +329,7 @@ fn resolve_binary_with_host_operators(
         }
         rewind_probe(agg, params, &m);
     }
-    if let Some(r) = resolve_host_operator(scope, op, lhs, rhs, agg, params)? {
+    if let Some(r) = resolve_host_operator(scope, binary_op_symbol(op), lhs, rhs, agg, params)? {
         return Ok(r);
     }
     rewind_probe(agg, params, &m);
@@ -724,8 +768,6 @@ const BINARY_OPS: &[BinaryOp] = &[
     BinaryOp::JsonDeletePath,
     BinaryOp::JsonPathExists,
     BinaryOp::JsonPathMatch,
-    BinaryOp::StrictlyLeftEq,
-    BinaryOp::StrictlyRightEq,
 ];
 
 /// Whether the built-in resolution of the binary operator spelled `symbol` accepts operands of

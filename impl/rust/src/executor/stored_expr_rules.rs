@@ -68,6 +68,12 @@ pub(crate) fn reject_check_structure(e: &Expr, hosts: &ExtensionRegistry) -> Res
             reject_check_structure(lhs, hosts)?;
             reject_check_structure(rhs, hosts)
         }
+        Expr::Operator { lhs, rhs, .. } => {
+            if let Some(lhs) = lhs {
+                reject_check_structure(lhs, hosts)?;
+            }
+            reject_check_structure(rhs, hosts)
+        }
         Expr::In { lhs, list, .. } => {
             reject_check_structure(lhs, hosts)?;
             list.iter()
@@ -196,6 +202,12 @@ pub(crate) fn reject_default_structure(e: &Expr, hosts: &ExtensionRegistry) -> R
             reject_default_structure(lhs, hosts)?;
             reject_default_structure(rhs, hosts)
         }
+        Expr::Operator { lhs, rhs, .. } => {
+            if let Some(lhs) = lhs {
+                reject_default_structure(lhs, hosts)?;
+            }
+            reject_default_structure(rhs, hosts)
+        }
         Expr::In { lhs, list, .. } => {
             reject_default_structure(lhs, hosts)?;
             list.iter()
@@ -302,6 +314,12 @@ pub(crate) fn check_referenced_columns(e: &Expr, columns: &[Column]) -> Vec<usiz
             | Expr::Like { lhs, rhs, .. }
             | Expr::Regex { lhs, rhs, .. } => {
                 walk(lhs, columns, out);
+                walk(rhs, columns, out);
+            }
+            Expr::Operator { lhs, rhs, .. } => {
+                if let Some(lhs) = lhs {
+                    walk(lhs, columns, out);
+                }
                 walk(rhs, columns, out);
             }
             Expr::In { lhs, list, .. } => {
@@ -440,6 +458,10 @@ pub(crate) fn index_expr_first_param(e: &Expr) -> Option<u32> {
         | Expr::Regex { lhs, rhs, .. } => {
             index_expr_first_param(lhs).or_else(|| index_expr_first_param(rhs))
         }
+        Expr::Operator { lhs, rhs, .. } => lhs
+            .as_deref()
+            .and_then(index_expr_first_param)
+            .or_else(|| index_expr_first_param(rhs)),
         Expr::In { lhs, list, .. } => {
             index_expr_first_param(lhs).or_else(|| list.iter().find_map(index_expr_first_param))
         }
@@ -524,6 +546,9 @@ pub(crate) fn index_expr_has_subquery(e: &Expr) -> bool {
         | Expr::Like { lhs, rhs, .. }
         | Expr::Regex { lhs, rhs, .. } => {
             index_expr_has_subquery(lhs) || index_expr_has_subquery(rhs)
+        }
+        Expr::Operator { lhs, rhs, .. } => {
+            lhs.as_deref().is_some_and(index_expr_has_subquery) || index_expr_has_subquery(rhs)
         }
         Expr::In { lhs, list, .. } => {
             index_expr_has_subquery(lhs) || list.iter().any(index_expr_has_subquery)

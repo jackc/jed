@@ -65,20 +65,6 @@ pub(crate) fn resolve_builtin_binary(
             }
             resolve_jsonb_delete(scope, true, lhs, rhs, rbase, agg, params)
         }),
-        // No built-in operator uses `<<=` / `>>=` (host-types.md §6.1).
-        BinaryOp::StrictlyLeftEq | BinaryOp::StrictlyRightEq => outline(|| {
-            let (_, lt) = resolve(scope, lhs, None, agg, params)?;
-            let (_, rt) = resolve(scope, rhs, None, agg, params)?;
-            Err(EngineError::new(
-                SqlState::UndefinedFunction,
-                format!(
-                    "operator does not exist: {} {} {}",
-                    lt.type_name(),
-                    binary_op_symbol(op),
-                    rt.type_name()
-                ),
-            ))
-        }),
         // `jsonb @? jsonpath` = jsonb_path_exists, `jsonb @@ jsonpath` = jsonb_path_match
         // (jsonpath.md §6). Both reuse the jsonpath kernels.
         BinaryOp::JsonPathExists | BinaryOp::JsonPathMatch => outline(|| {
@@ -1811,8 +1797,6 @@ pub(crate) fn binary_op_symbol(op: BinaryOp) -> &'static str {
         BinaryOp::JsonDeletePath => "#-",
         BinaryOp::JsonPathExists => "@?",
         BinaryOp::JsonPathMatch => "@@",
-        BinaryOp::StrictlyLeftEq => "<<=",
-        BinaryOp::StrictlyRightEq => ">>=",
     }
 }
 

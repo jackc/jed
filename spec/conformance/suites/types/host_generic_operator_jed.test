@@ -1,0 +1,109 @@
+# A host operator under a NEW symbol (spec/design/grammar.md §4, builtin-registration.md D11,
+# extensibility.md §4.2.2): the `layouts` test extension (host-types.md §11.1) binds the generic
+# operator `<->` to `ord_distance(ord64, ord64) → i64`, the absolute difference. A generic operator
+# sits at the "any other operator" rung — looser than `+`, tighter than the comparisons, left-
+# associative beside `||` — and resolves against the host operators of its symbol as an existing
+# symbol's overloads do. No prefix operator is registrable yet, so a prefix use is 42883. jed-only
+# (the extension has no PostgreSQL counterpart); cross-core-checked.
+# requires: host.types, host.operators, expr.generic_operator, ddl.create_table, ddl.primary_key, ddl.check, ddl.view, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, query.explain, expr.arithmetic, expr.text_concat, types.i32, types.i64, types.text
+# load-extension: layouts
+
+statement ok
+CREATE TABLE g (id i32 PRIMARY KEY, a ord64, b ord64)
+
+statement ok
+INSERT INTO g VALUES (1, '#10', '#3'), (2, '#-5', '#5'), (3, NULL, '#1')
+
+query II nosort
+SELECT id, a <-> b FROM g ORDER BY id
+----
+1
+7
+2
+10
+3
+NULL
+
+# Written with no spaces it lexes the same: `<->` is one operator token.
+query I nosort
+SELECT a<->b FROM g WHERE id = 1
+----
+7
+
+# A bare string literal operand takes the other operand's type, as for any host operator.
+query I nosort
+SELECT a <-> '#4' FROM g WHERE id = 1
+----
+6
+
+# Looser than `+` (the extension's `ord64 + i64`): `a <-> (b + 1)` and `(a + 1) <-> b`.
+query II nosort
+SELECT a <-> b + 1, a + 1 <-> b FROM g WHERE id = 1
+----
+6
+8
+
+# Tighter than the comparisons: `(a <-> b) = 7`.
+query B nosort
+SELECT a <-> b = 7 FROM g WHERE id = 1
+----
+true
+
+# The rung of `||`, left-associative: `(a <-> b) || 'x'`.
+query T nosort
+SELECT a <-> b || 'x' FROM g WHERE id = 1
+----
+7x
+
+query I nosort
+SELECT id FROM g WHERE a <-> b > 8 ORDER BY id
+----
+2
+
+# EXPLAIN keeps the operator spelling.
+query ITTII nosort
+EXPLAIN (VERBOSE, COSTS FALSE) SELECT a <-> b FROM g WHERE a <-> b > 8
+----
+0
+Filter
+filter=(<->(#1, #2) > 8); output=[<->(#1, #2)]
+1
+Scan g
+Full scan; touched=2
+
+# The kernel's own error.
+statement error 22003
+SELECT '#9223372036854775807'::ord64 <-> '#-1'::ord64
+
+# No registration for these operand types, and none for a prefix `<->`.
+statement error 42883
+SELECT 1 <-> 2
+
+statement error 42883
+SELECT a <-> 1 FROM g
+
+statement error 42883
+SELECT <-> a FROM g
+
+# Stored text re-lexes the operator: a view and a CHECK constraint.
+statement ok
+CREATE VIEW gv AS SELECT id, a<->b AS d FROM g
+
+query II nosort
+SELECT id, d FROM gv ORDER BY id
+----
+1
+7
+2
+10
+3
+NULL
+
+statement ok
+CREATE TABLE gc (id i32 PRIMARY KEY, a ord64, b ord64, CHECK (a <-> b < 100))
+
+statement ok
+INSERT INTO gc VALUES (1, '#0', '#99')
+
+statement error 23514
+INSERT INTO gc VALUES (2, '#0', '#100')

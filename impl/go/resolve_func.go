@@ -3636,10 +3636,6 @@ func binaryOpSymbol(op binaryOp) string {
 		return "#-"
 	case opJsonPathExists:
 		return "@?"
-	case opStrictlyLeftEq:
-		return "<<="
-	case opStrictlyRightEq:
-		return ">>="
 	default: // OpJsonPathMatch
 		return "@@"
 	}
