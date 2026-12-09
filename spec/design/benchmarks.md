@@ -2716,6 +2716,11 @@ Built-in array unification by element type, against `f874a2588`, same lanes: wit
 every core; Go `setop_pushdown_pk_residual`'s +9.0% on the minimum is one fast base run (27.8 ms),
 with the head median lower (31.1 vs 32.6 ms).
 
+Flat `ARRAY[…]` element unification, against `c7d5df45b`, same lanes, a noisier run: medians flat in
+every core; Go `setop_pushdown_pk_residual` +7.1% on the minimum (+3% median) and TS
+`setop_pushdown_pk` +7.6% on the minimum (equal medians) — set operations are untouched by this
+change, and the first lane read +9% / noise in the two records above.
+
 ## 12. Page-service benchmarks
 
 `mise run bench:page_service [cores]` measures the page service ([page-service.md](page-service.md)
