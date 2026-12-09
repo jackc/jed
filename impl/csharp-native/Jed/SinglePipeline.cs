@@ -34,6 +34,7 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
             var access = original with { Ordered = original.Kind is AccessKind.Btree or AccessKind.IndexIntervals };
             var indexOrder = simple && order.Length != 0 && access.Index is { } index && (access.Btree is not null || access.IndexSet is not null) && IndexOrder(table, index, order, storage.Catalog);
             var naturallyOrdered = indexOrder || pkOrder && access.Btree is null && access.IndexSet is null;
+            if (indexOrder) access = access with { Backward = IndexWalk(table, access.Index!, order, storage.Catalog) < 0 };
             var streaming = simple && plan.Limit is not null && (order.Length == 0 || naturallyOrdered);
             access = access with { Streaming = streaming };
             if ((access.Btree is not null || access.IndexSet is not null) && (indexOrder || streaming)) access = access with { Ordered = true };
@@ -63,17 +64,30 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
         return best!;
     }
     private static bool FixedKey(SqlType type) => type.Kind is SqlKind.Boolean or SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.F32 or SqlKind.F64 or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Time or SqlKind.Uuid or SqlKind.Interval;
-    internal static bool IndexOrder(CatalogTable table, CatalogIndex index, SortPlan[] order, Catalog catalog)
+    internal static bool IndexOrder(CatalogTable table, CatalogIndex index, SortPlan[] order, Catalog catalog) => IndexWalk(table, index, order, catalog) != 0;
+    // indexes.md §11, §11.1: 1 walks the index forward, -1 backward (every element
+    // inverted), 0 neither. Keys past the elements must be a leading ASC PK prefix.
+    internal static int IndexWalk(CatalogTable table, CatalogIndex index, SortPlan[] order, Catalog catalog)
     {
-        if (index.Kind != 0 || index.Keys.Length != order.Length || table.PrimaryKey.Length == 0 || !table.PrimaryKey.All(slot => FixedKey(table.Columns[slot].Type.Type)) ||
-            !StatementExecution.IndexDependenciesUsable(index, catalog)) return false;
-        for (var i = 0; i < order.Length; i++)
+        if (index.Kind != 0 || order.Length < index.Keys.Length || order.Length > index.Keys.Length + table.PrimaryKey.Length || table.PrimaryKey.Length == 0 ||
+            !table.PrimaryKey.All(slot => FixedKey(table.Columns[slot].Type.Type)) || !StatementExecution.IndexDependenciesUsable(index, catalog)) return 0;
+        var direction = 0;
+        for (var i = 0; i < index.Keys.Length; i++)
         {
             var key = index.Keys[i];
             if (key.Expression is not null || key.CollationSkew || SortPlan.Column(order[i].Expression) != key.Column ||
-                order[i].Descending != ((key.Options & 1) != 0) || order[i].NullsFirst != ((key.Options & 2) != 0) ||
-                !TableAccess.Compatible(order[i].Expression, table.Columns[key.Column])) return false;
+                !TableAccess.Compatible(order[i].Expression, table.Columns[key.Column])) return 0;
+            var descending = (key.Options & 1) != 0; var nullsFirst = (key.Options & 2) != 0;
+            var element = order[i].Descending == descending && order[i].NullsFirst == nullsFirst ? 1 :
+                order[i].Descending != descending && order[i].NullsFirst != nullsFirst ? -1 : 0;
+            if (element == 0 || direction != 0 && element != direction) return 0;
+            direction = element;
         }
-        return true;
+        for (var i = index.Keys.Length; i < order.Length; i++)
+        {
+            var slot = table.PrimaryKey[i - index.Keys.Length];
+            if (SortPlan.Column(order[i].Expression) != slot || order[i].Descending || !TableAccess.Compatible(order[i].Expression, table.Columns[slot])) return 0;
+        }
+        return direction;
     }
 }

@@ -131,12 +131,37 @@ internal sealed record SecondaryAccess(CatalogIndex Index, StorageTree Tree, Tab
             if (prefix[i] != 255) { var next = prefix[..(i + 1)]; next[i]++; return next; }
         return null;
     }
+    // indexes.md §11.1: backward over tie groups (entries equal before the storage-key
+    // suffix), forward within each, so ties stay PK-ascending. Keeps two keys, no rows.
+    internal static async IAsyncEnumerable<StorageRecord> Walk(StorageTree tree, CatalogTable table, CatalogIndex index, Catalog catalog, TableScan range,
+        bool backward, [EnumeratorCancellation] CancellationToken token)
+    {
+        if (!backward)
+        {
+            await foreach (var entry in tree.ScanRangeAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, cancellationToken: token).ConfigureAwait(false))
+                yield return entry;
+            yield break;
+        }
+        var upper = range.Upper; var upperInclusive = range.UpperInclusive;
+        while (true)
+        {
+            StorageRecord? highest = null;
+            await foreach (var entry in tree.ScanRangeAsync(range.Lower, range.LowerInclusive, upper, upperInclusive, reverse: true, cancellationToken: token).ConfigureAwait(false))
+            { highest = entry; break; }
+            if (highest is not { } top) yield break;
+            var suffix = StatementExecution.IndexStorageKey(table, index, top.Key, catalog).Length;
+            var group = top.Key[..(top.Key.Length - suffix)];
+            await foreach (var entry in tree.ScanRangeAsync(group, true, top.Key, true, cancellationToken: token).ConfigureAwait(false))
+                yield return entry;
+            upper = group; upperInclusive = false;
+        }
+    }
     internal async IAsyncEnumerable<StorageRecord> OrderedRecords(CatalogTable table, StorageTree primary, Catalog catalog, Meter meter,
-        IReadOnlySet<int>? touched, [EnumeratorCancellation] CancellationToken token)
+        IReadOnlySet<int>? touched, [EnumeratorCancellation] CancellationToken token, bool backward = false)
     {
         if (Scan.Empty) yield break;
         meter.Charge(Tree.CountRangeNodes(Scan.Lower, Scan.LowerInclusive, Scan.Upper, Scan.UpperInclusive)); meter.Checkpoint(token);
-        await foreach (var entry in Tree.ScanRangeAsync(Scan.Lower, Scan.LowerInclusive, Scan.Upper, Scan.UpperInclusive, cancellationToken: token).ConfigureAwait(false))
+        await foreach (var entry in Walk(Tree, table, Index, catalog, Scan, backward, token).ConfigureAwait(false))
         {
             var key = StatementExecution.IndexStorageKey(table, Index, entry.Key, catalog);
             meter.Charge(primary.Height + Costs.IndexFetch); meter.Checkpoint(token);

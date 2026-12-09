@@ -515,7 +515,7 @@ PreparedRelation Build(SelectPlan requested)
         {
             inputPlan = ExplainPlanning.Scan(source.Table, pipeline.Access, active.Filter, StorageTouchedColumns.Collect(requested), false, meter, catalog, source.Tree.Height);
             if (pipeline.Ordered)
-                inputPlan.Append(pipeline.Access.Ordered ? "ordered: index order: " + pipeline.Access.Index!.Name : "ordered: pk ordered" + (pipeline.Reverse ? " (reverse)" : ""));
+                inputPlan.Append(pipeline.Access.Ordered ? "ordered: index order: " + pipeline.Access.Index!.Name + (pipeline.Access.Backward ? " (reverse)" : "") : "ordered: pk ordered" + (pipeline.Reverse ? " (reverse)" : ""));
         }
         rows = QueryExecution.DeferredTableSource(source.Table, source.Tree, active, meter, cancellationToken, source.Storage);
         if (inputPlan is not null) rows = ExplainObservation.Rows(rows, inputPlan, meter, cancellationToken);

@@ -120,13 +120,13 @@ internal sealed record IndexSetAccess(CatalogIndex Index, StorageTree Tree, Tabl
         return result.ToArray();
     }
     internal async IAsyncEnumerable<StorageRecord> Records(CatalogTable table, StorageTree primary, Catalog catalog,
-        Meter meter, IReadOnlySet<int>? touched, bool streaming, [EnumeratorCancellation] CancellationToken token)
+        Meter meter, IReadOnlySet<int>? touched, bool streaming, [EnumeratorCancellation] CancellationToken token, bool backward = false)
     {
         var buffered = streaming ? null : new List<StorageRecord>();
-        foreach (var range in Ranges)
+        foreach (var range in backward ? Enumerable.Reverse(Ranges) : Ranges)
         {
             meter.Charge(Tree.CountRangeNodes(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive)); meter.Checkpoint(token);
-            await foreach (var entry in Tree.ScanRangeAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, cancellationToken: token).ConfigureAwait(false))
+            await foreach (var entry in SecondaryAccess.Walk(Tree, table, Index, catalog, range, backward, token).ConfigureAwait(false))
             {
                 var key = StatementExecution.IndexStorageKey(table, Index, entry.Key, catalog);
                 meter.Charge(primary.Height + Costs.IndexFetch); meter.Checkpoint(token);

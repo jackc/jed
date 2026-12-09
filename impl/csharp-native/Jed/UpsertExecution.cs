@@ -13,27 +13,8 @@ internal static partial class StatementExecution
         SqlKind.Composite => "record_ops", SqlKind.Range => "range_ops", SqlKind.Jsonb => "jsonb_ops", _ => ""
     };
     private static IEnumerable<Resolved> Conjuncts(Resolved value) => value.Op == "and" ? value.Args.SelectMany(Conjuncts) : [value];
-    private static bool PredicateImplies(Resolved premise, Resolved required)
-    {
-        var premises = Conjuncts(premise).ToArray();
-        return Conjuncts(required).All(target => premises.Any(source => ImpliesAtom(source, target)));
-    }
-    private static bool ImpliesAtom(Resolved source, Resolved target)
-    {
-        if (Resolve.Equivalent(source, target)) return true;
-        if (source.Args.Length != 2 || target.Args.Length != 2 ||
-            !Resolve.Equivalent(source.Args[0], target.Args[0]) || source.Args[1].Op != "constant" || target.Args[1].Op != "constant" ||
-            source.Args[1].Constant.IsNull || target.Args[1].Constant.IsNull) return false;
-        var comparison = Evaluate.Compare(source.Args[1].Constant, target.Args[1].Constant);
-        return target.Op switch
-        {
-            ">" => source.Op is ">" or ">=" or "=" && comparison > 0 || source.Op == ">" && comparison == 0,
-            ">=" => source.Op is ">" or ">=" or "=" && comparison >= 0,
-            "<" => source.Op is "<" or "<=" or "=" && comparison < 0 || source.Op == "<" && comparison == 0,
-            "<=" => source.Op is "<" or "<=" or "=" && comparison <= 0,
-            _ => false
-        };
-    }
+    // upsert.md §2: arbiter inference shares the partial-index prover (indexes.md §9.1).
+    private static bool PredicateImplies(Resolved premise, Resolved required) => IndexImplication.Proves(premise, required);
     private static bool KnownBtreeClass(string name) => name is "int2_ops" or "int4_ops" or "int8_ops" or "bool_ops" or "text_ops" or "varchar_ops" or "numeric_ops" or "bytea_ops" or "uuid_ops" or "timestamp_ops" or "timestamptz_ops" or "time_ops" or "interval_ops" or "float4_ops" or "float8_ops" or "date_ops" or "jsonb_ops" or "array_ops" or "range_ops" or "record_ops";
     private static ConflictArbiter[] ConflictArbiters(CatalogTable table, ConflictSyntax syntax, Catalog catalog, Meter meter)
     {

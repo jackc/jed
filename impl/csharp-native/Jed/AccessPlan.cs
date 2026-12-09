@@ -12,6 +12,8 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
 {
     // estimator.md §8.1: the PK point descents this candidate makes, each one index_fetch.
     internal long Fetches { get; init; }
+    // indexes.md §11.1: an ordered secondary walk taken backward by tie group.
+    internal bool Backward { get; init; }
     // estimator.md §9.1: a candidate that provably reads nothing wins an exact cost tie.
     internal bool ProvablyEmpty { get; init; }
     internal long FetchCost(long pulled) => Estimate.Multiply(Streaming && Kind == AccessKind.PrimaryIntervals || pulled == 0 ? Math.Min(Fetches, pulled) : Fetches, Costs.IndexFetch);
@@ -45,7 +47,7 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
         if (selected.Kind == AccessKind.Full)
             return selected with { Scan = new() };
         var rebound = Inventory(table, tree, filter, storage, meter).FirstOrDefault(candidate => candidate.Kind == selected.Kind && candidate.Index?.Name == selected.Index?.Name);
-        if (rebound is not null) return rebound with { Ordered = selected.Ordered, Streaming = selected.Streaming };
+        if (rebound is not null) return rebound with { Ordered = selected.Ordered, Streaming = selected.Streaming, Backward = selected.Backward };
         // A promoted fractional range endpoint drops its half-bound. Keep the
         // chosen physical tree even when the remaining range spans that tree.
         if (selected.Btree is { } btree)
@@ -221,12 +223,12 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
     {
         if (IndexSet is not null)
         {
-            await foreach (var record in IndexSet.Records(table, tree, storage.Catalog, meter, touched, Streaming || Ordered, token).ConfigureAwait(false)) yield return record;
+            await foreach (var record in IndexSet.Records(table, tree, storage.Catalog, meter, touched, Streaming || Ordered, token, Ordered && Backward).ConfigureAwait(false)) yield return record;
             yield break;
         }
         if (Btree is not null)
         {
-            await foreach (var row in (Ordered ? Btree.OrderedRecords(table, tree, storage.Catalog, meter, touched, token) : Btree.Records(table, tree, storage.Catalog, meter, touched, token, reverse)).ConfigureAwait(false)) yield return row;
+            await foreach (var row in (Ordered ? Btree.OrderedRecords(table, tree, storage.Catalog, meter, touched, token, Backward) : Btree.Records(table, tree, storage.Catalog, meter, touched, token, reverse)).ConfigureAwait(false)) yield return row;
             yield break;
         }
         if (Gist is not null)

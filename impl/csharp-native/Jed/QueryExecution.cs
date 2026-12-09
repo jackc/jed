@@ -61,7 +61,7 @@ internal static class QueryExecution
                 var compatible = AccessPlan.Inventory(table, tree, initialized.Filter, storage, meter).Where(candidate =>
                     ordered.Ordered ? candidate.Index == ordered.Index && candidate.Kind is AccessKind.Btree or AccessKind.IndexIntervals :
                     candidate.Kind is AccessKind.Primary or AccessKind.PrimaryIntervals or AccessKind.Full);
-                selected = compatible.OrderBy(candidate => candidate.EstimatedCost).First() with { Ordered = ordered.Ordered, Streaming = ordered.Streaming };
+                selected = compatible.OrderBy(candidate => candidate.EstimatedCost).First() with { Ordered = ordered.Ordered, Streaming = ordered.Streaming, Backward = ordered.Backward };
             }
             await foreach (var row in selected.Rows(table, tree, storage, meter, touched, cancellationToken, initialized.Access is null ? TableAccess.Prepare(initialized, table).Scan.Reverse : initialized.ScanReverse,
                 meter.HostBatches.ScanFor(initialized)).ConfigureAwait(false)) yield return row;
