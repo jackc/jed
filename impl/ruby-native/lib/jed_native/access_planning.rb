@@ -192,7 +192,21 @@ module JedNative
             end
           end
         end
-        return [rows, estimate_predicate(rows, left) + estimate_predicate(rows, right)].min if operator == 'or'
+        if operator == 'or'
+          # The OR rule over the flattened disjuncts, a repeated equality of
+          # one operand and canonically equal literal counted once (estimator.md §7).
+          seen = Hash.new { |hash, key| hash[key] = [] }
+          total = 0
+          or_disjuncts(expression).each do |disjunct|
+            if (key = estimate_equality_key(disjunct))
+              operand, literal = key
+              next if seen[literal].any? { |prior| same_key_expression?(prior, operand) }
+              seen[literal] << operand
+            end
+            total += estimate_predicate(rows, disjunct)
+          end
+          return [rows, total].min
+        end
         return 0 if %w[= <> != < > <= >=].include?(operator) && expression.args.any? { |argument| plan_constant_null?(argument) }
         return rows - (rows + 199) / 200 if %w[<> !=].include?(operator)
         denominator = %w[= like ilike ~ ~* !~ !~*].include?(operator) ? 200 : %w[< <= > >=].include?(operator) ? 3 : nil
@@ -216,6 +230,39 @@ module JedNative
       bare = %i[column param call].include?(expression.kind) && expression.type == 'boolean'
       denominator = bare ? 2 : 3
       (rows + denominator - 1) / denominator
+    end
+
+    def or_disjuncts(expression)
+      result, stack = [], [expression]
+      until stack.empty?
+        node = stack.pop
+        if node.kind == :binary && node.value == 'or'
+          stack.push(node.args[1], node.args[0])
+        else
+          result << node
+        end
+      end
+      result
+    end
+
+    # [operand, literal key] of an `operand = literal` disjunct whose literal
+    # is an integer, text, boolean or NULL constant; nil otherwise.
+    def estimate_equality_key(expression)
+      return nil unless expression.kind == :binary && expression.value == '='
+      left, right = expression.args
+      [[left, right], [right, left]].each do |operand, literal|
+        next unless %i[literal param].include?(literal.kind) && !constant_expression?(operand)
+        return nil unless literal.kind == :literal
+        value = literal.value
+        key = case value
+        when Integer then [:int, value]
+        when String then literal.type == 'text' ? [:text, value] : nil
+        when true, false then [:bool, value]
+        when nil then [:null]
+        end
+        return key && [operand, key]
+      end
+      nil
     end
 
     def estimate_comparison(expression)

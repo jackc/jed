@@ -687,8 +687,11 @@ module JedNative
       { kind: :literal, value: value, type: type, untyped: untyped }
     end
 
+    MAX_IN_LIST_EXPANSION = 1_048_576
+
     def expression(minimum = 0)
       nested do
+        start = @index
         left = prefix
         chain = 0
         compared = false
@@ -697,6 +700,7 @@ module JedNative
                                 (at?('not') && (%w[in between like ilike].any? { |word| at?(word, 1) } || similar_to?(1))))
             syntax('comparison predicates cannot be chained') if compared
             compared = true
+            @left_tokens = @index - start
             left = predicate(left)
           elsif minimum <= 65 && at?('at') && at?('time', 1) && at?('zone', 2)
             @index += 3
@@ -761,8 +765,13 @@ module JedNative
           right = { kind: :subquery, query: at?('with') ? with_statement : query }
           node = { kind: :in, expr: left, query: right[:query], negated: negated }
         else
+          left_tokens = @left_tokens || 1
           values = separated { expression(31) }
-          raise Error.new('54001', 'IN list exceeds 1000 entries') if values.length > 1000
+          # Each element's `x = v` copies the left operand: its tokens times
+          # the elements is bounded (cost.md §7f, MAX_IN_LIST_EXPANSION).
+          if values.length > 1 && left_tokens * values.length > MAX_IN_LIST_EXPANSION
+            raise Error.new('54001', 'statement too complex: IN list expansion exceeds 1048576')
+          end
           node = { kind: :in, expr: left, values: values, negated: negated }
         end
         expect(')')

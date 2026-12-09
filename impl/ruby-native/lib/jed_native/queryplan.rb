@@ -464,7 +464,7 @@ module JedNative
       case expression.kind
       when :literal
         value = expression.value
-        return 'null' if value.nil?
+        return 'NULL' if value.nil?
         return value ? 'true' : 'false' if value == true || value == false
         return plan_string(Types.format(value, expression.type)) if %w[text uuid date timestamp timestamptz interval bytea json jsonb jsonpath].include?(expression.type) || value.is_a?(Array) || value.is_a?(RangeValue)
         Types.format(value, expression.type)
