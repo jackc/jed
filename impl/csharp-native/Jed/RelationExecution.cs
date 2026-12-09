@@ -545,6 +545,7 @@ PreparedRelation Build(SelectPlan requested)
         }
         rows = input.Rows; sourceMemory = input.MemoryOutput; boundedInput = input.BoundedOutput;
         inputPlan = input.Plan;
+        if (inputPlan is not null && inputPlan.Table is null) { inputPlan.JoinColumns = input.Columns; inputPlan.JoinCatalog = catalog; }
         if (meter.Explain is not null && !derived && query.ValuesQuery && inputPlan is { Label: "Values" })
             inputPlan = new("Subquery *VALUES*", "-", inputPlan.EstimatedRows, inputPlan.EstimatedCost, inputPlan);
     }

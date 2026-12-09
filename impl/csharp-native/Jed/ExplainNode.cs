@@ -15,6 +15,9 @@ internal sealed class ExplainNode(string label, string detail, long rows, long c
     internal Catalog? Catalog { get; init; }
     internal AccessPlan? Access { get; init; }
     internal int ScanHeight { get; init; }
+    // A join's bound columns and catalog: the estimator's owner rule for its Filter.
+    internal BoundColumn[]? JoinColumns { get; set; }
+    internal Catalog? JoinCatalog { get; set; }
     internal IReadOnlyList<ExplainNode> Children { get; } = children;
     private long measuredActual;
     private long localActual;

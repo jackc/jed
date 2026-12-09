@@ -15,7 +15,7 @@ internal static partial class StatementExecution
         ?? throw new SqlException(SqlStates.UndefinedTable, $"table does not exist: {name}");
     internal static BoundColumn[] Columns(CatalogTable table, string? alias = null)
     {
-        var source = new object();
+        var source = new BaseColumnSource(table);
         return table.Columns.Select((c, i) => new BoundColumn(c.Name, c.Type.Type, alias ?? table.Name,
             BaseSource: source, PrimaryKey: table.PrimaryKey.Contains(i), RowName: c.Name, NotNull: c.NotNull || table.PrimaryKey.Contains(i),
             Collation: CollationRules.Collatable(c.Type.Type) ? new(Name: c.Collation ?? "C", Table: c.CollationData) : null) { Virtual = c.Virtual ? new(table, i) : null, Typmod = c.Type.Typmod }).ToArray();
@@ -513,4 +513,11 @@ internal static partial class StatementExecution
             if (!result.IsNull && !result.AsBoolean()) throw new SqlException(SqlStates.CheckViolation, $"check failed: {check.Name}");
         }
     }
+}
+
+// A base relation's identity on its bound columns (BoundColumn.BaseSource): compared by
+// reference, and naming the table its slots read for the estimator's owner rule.
+internal sealed class BaseColumnSource(CatalogTable table)
+{
+    internal CatalogTable Table { get; } = table;
 }

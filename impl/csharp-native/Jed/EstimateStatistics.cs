@@ -38,6 +38,94 @@ internal static partial class Estimate
         return rows;
     }
 
+    // statistics.md §6, estimator.md §7: a predicate over a join's columns. A bare-column equality
+    // across two analyzed relations uses the NDV join rule; a part whose columns all belong to one
+    // base relation is priced by that relation's statistics; AND, OR, NOT and an IN chain descend
+    // (the chain's longest single-owner prefix, then each later element); the rest is structural.
+    internal static long JoinFilterRows(long count, Resolved predicate, BoundColumn[] columns, Catalog catalog)
+    {
+        if (count == 0) return 0;
+        if (predicate.Op == "=" && predicate.Args is [{ Op: "column" } x, { Op: "column" } y] &&
+            Owner(x, columns) is { } xs && Owner(y, columns) is { } ys && !ReferenceEquals(xs.Source, ys.Source) &&
+            ColumnStatistics.DistributionEligible(x.Type) && ColumnStatistics.DistributionEligible(y.Type) &&
+            StatisticsView.Find(catalog, xs.Source.Table, x.Slot - xs.Start) is { } left &&
+            StatisticsView.Find(catalog, ys.Source.Table, y.Slot - ys.Start) is { } right)
+        {
+            var population = Multiply(left.Population, right.Population);
+            var rows = Math.Min(population, Scale(left.NonnullRows, right.NonnullRows, Math.Max(1, Math.Max(left.DistinctValues, right.DistinctValues))));
+            return rows <= 0 || population <= 0 ? 0 : rows >= population ? count : Scale(count, rows, population);
+        }
+        var (state, owner) = ExpressionOwner(predicate, columns);
+        if (state == 1) return StatisticalRows(count, owner!.Source.Table, catalog, PredicatePlan.Shift(predicate, -owner.Start));
+        switch (predicate.Op)
+        {
+            case "and":
+                foreach (var term in PredicatePlan.Conjuncts(predicate)) count = JoinFilterRows(count, term, columns, catalog);
+                return count;
+            case "or":
+                return Math.Min(count, Add(JoinFilterRows(count, predicate.Args[0], columns, catalog), JoinFilterRows(count, predicate.Args[1], columns, catalog)));
+            case "not":
+                return count - JoinFilterRows(count, predicate.Args[0], columns, catalog);
+            case "in_list":
+            {
+                var lhs = predicate.Args[0]; var values = predicate.Args.Skip(1).ToArray();
+                Resolved Equality(Resolved value) => new("=", SqlType.Boolean, default, [lhs, value]);
+                var states = new int[values.Length]; var owners = new OwnerSlot?[values.Length];
+                for (var i = 0; i < values.Length; i++)
+                {
+                    var (s, o) = ExpressionOwner(Equality(values[i]), columns);
+                    (states[i], owners[i]) = i == 0 ? (s, o) : MergeOwner(states[i - 1], owners[i - 1], s, o);
+                }
+                var k = values.Length - 1; long rows;
+                while (true)
+                {
+                    if (k <= 1) { rows = JoinFilterRows(count, Equality(values[0]), columns, catalog); k = 1; break; }
+                    if (states[k - 1] == 1)
+                    {
+                        var prefix = predicate with { Args = [lhs, .. values.Take(k)] };
+                        rows = StatisticalRows(count, owners[k - 1]!.Source.Table, catalog, PredicatePlan.Shift(prefix, -owners[k - 1]!.Start));
+                        break;
+                    }
+                    k--;
+                }
+                foreach (var value in values.Skip(k)) rows = Math.Min(count, Add(rows, JoinFilterRows(count, Equality(value), columns, catalog)));
+                return rows;
+            }
+            default:
+                return Rows(count, predicate);
+        }
+    }
+    internal sealed record OwnerSlot(BaseColumnSource Source, int Start);
+    private static OwnerSlot? Owner(Resolved column, BoundColumn[] columns)
+    {
+        if ((uint)column.Slot >= (uint)columns.Length || columns[column.Slot].BaseSource is not BaseColumnSource source) return null;
+        var start = Array.FindIndex(columns, item => ReferenceEquals(item.BaseSource, source));
+        return start + source.Table.Columns.Length <= columns.Length &&
+            Enumerable.Range(start, source.Table.Columns.Length).All(slot => ReferenceEquals(columns[slot].BaseSource, source)) ? new(source, start) : null;
+    }
+    private static (int State, OwnerSlot? Owner) MergeOwner(int aState, OwnerSlot? a, int bState, OwnerSlot? b) =>
+        aState == 2 || bState == 2 || aState == 1 && bState == 1 && !ReferenceEquals(a!.Source, b!.Source) ? (2, null) :
+        aState == 1 ? (1, a) : bState == 1 ? (1, b) : (0, null);
+    // The relation an expression reads (state 0 none, 1 one, 2 several), as estimator.md's owner:
+    // columns under comparisons, IS [NOT] DISTINCT FROM, AND, OR, NOT, null tests and IN lists.
+    private static (int State, OwnerSlot? Owner) ExpressionOwner(Resolved expression, BoundColumn[] columns)
+    {
+        switch (expression.Op)
+        {
+            case "column":
+                return Owner(expression, columns) is { } owner ? (1, owner) : (2, null);
+            case "=" or "<>" or "!=" or "<" or "<=" or ">" or ">=" or "distinct" or "not_distinct" or "and" or "or" or "in_list":
+            {
+                (int, OwnerSlot?) merged = (0, null);
+                foreach (var arg in expression.Args) { var next = ExpressionOwner(arg, columns); merged = MergeOwner(merged.Item1, merged.Item2, next.State, next.Owner); }
+                return merged;
+            }
+            case "not" or "is_null" or "is_not_null":
+                return ExpressionOwner(expression.Args[0], columns);
+            default:
+                return (0, null);
+        }
+    }
     private static long StatisticalRows(long count, CatalogTable table, Catalog catalog, Resolved? predicate)
     {
         if (count == 0 || predicate is null) return count;

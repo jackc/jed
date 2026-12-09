@@ -291,7 +291,8 @@ internal static class ExplainPlanning
         if (plan.Empty) foreach (var (_, child) in node.Traverse()) { child.EstimatedRows = 0; child.EstimatedCost = 0; child.LogicalRows = 0; }
         if (plan.Filter is { } predicate)
         {
-            var rows = Math.Min(node.EstimatedRows, node.Table is { } table && node.Catalog is { } catalog ? Estimate.Rows(table, catalog, predicate) : Estimate.Rows(node.LogicalRows, predicate));
+            var rows = Math.Min(node.EstimatedRows, node.Table is { } table && node.Catalog is { } catalog ? Estimate.Rows(table, catalog, predicate) :
+                node.JoinColumns is { } joinColumns && node.JoinCatalog is { } joinCatalog ? Estimate.JoinFilterRows(node.LogicalRows, predicate, joinColumns, joinCatalog) : Estimate.Rows(node.LogicalRows, predicate));
             filter = node = new("Filter", Predicate(predicate, meter.Explain!.Verbose) + (plan.Empty ? "; contradiction" : ""), rows,
                 Estimate.Add(Uncorrelated([predicate]), Estimate.Add(node.EstimatedCost, Estimate.Multiply(node.EstimatedRows, Expressions([predicate])))), node);
             var hidden = Subqueries(predicate).Where(cell => !cell.IsCorrelated && cell.KeyBound).Distinct().ToArray();
