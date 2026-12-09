@@ -116,6 +116,28 @@ module JedNative
         return nil unless distribution
         return expression.value == 'is null' ? distribution[:nulls] : distribution[:nonnull]
       end
+      # NOT of a statistics leaf complements within current_nonnull
+      # (statistics.md §6): a bare boolean column, or a column comparison.
+      if expression.kind == :unary && expression.value == 'not'
+        inner = expression.args[0]
+        if inner.kind == :column && inner.type == 'boolean'
+          distribution = statistics_distribution(stored, inner.value)
+          if distribution && distribution[:ndv]
+            rows = statistics_comparison(distribution, stored, inner.value, '=', true)
+            return rows && distribution[:nonnull] - rows
+          end
+        elsif inner.kind == :binary && %w[= <> != < <= > >=].include?(inner.value) && inner.args.any? { |arg| arg.kind == :column }
+          rows = statistics_predicate(inner, stored)
+          if rows
+            left, right = inner.args
+            column = left.kind == :column ? left : right
+            distribution = statistics_distribution(stored, column.value)
+            operand = left.kind == :column ? right : left
+            return 0 if plan_constant_null?(operand)
+            return distribution[:nonnull] - rows if distribution
+          end
+        end
+      end
       if expression.kind == :column && expression.type == 'boolean'
         distribution = statistics_distribution(stored, expression.value)
         return nil unless distribution && distribution[:ndv]
