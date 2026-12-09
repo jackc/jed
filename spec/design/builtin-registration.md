@@ -99,14 +99,28 @@ operators and aggregates alike) and a later cast over a pair that has one is `42
 that resolves without it, except by a strictly cheaper match (§1 finding 3) — holds exactly as far
 as it holds today, with no notion of origin (§4 D1).
 
-**Kernels: a host callback or an intrinsic handle.** A registration names its kernel. A host
-supplies a callback, as today. jed's routine supplies an **intrinsic handle**: a value that names
-an engine kernel (`int_add`, `text_lower`, the regex matcher), constructible only inside the core.
-The engine binds an intrinsic exactly as it binds a catalog row today — an inlined arm or a
-dedicated node kind — so no built-in pays the host call path, and plan-time binding of host
-kernels stays layout-classes §14 item 2's open question. The handle is the one place the API
-distinguishes the two, and it is a difference in *what the kernel is*, not in how it is
-registered, resolved, persisted or planned (§4 D3).
+**Kernels: a callback or a named engine kernel, for any registrant.** A registration names its
+kernel in one of two ways. A **callback** is code the registrant supplies, as a host's is today.
+An **engine kernel** is code compiled into the core, named from a public catalog
+(`Intrinsic("int64_add")`, `Intrinsic("text_lower")`, the regex matcher). Either registrant may use
+either: `registerBuiltins` registers `+ (i32, i32)` with `int32_add`, and a host registers
+`+ (money, money)` for its `int64`-class `money` with `int64_add` and gets the same inlined
+addition. The engine binds an engine kernel exactly as it binds a catalog row today — an inlined
+arm or a dedicated node kind — so nothing pays the callback path that does not choose it, and
+plan-time binding of callbacks stays layout-classes §14 item 2's open question.
+
+Each engine kernel declares the **contract** its compiled code assumes: the layout classes of its
+arguments and result (`int64_add`: two `int64`-class values, an `int64`-class result), or, for a
+kernel that relies on a value invariant no class guarantees, the specific types whose values
+satisfy it (`text_lower` reads valid UTF-8, so it takes `text` and the types whose input guarantees
+it). A registration whose types do not meet its kernel's contract is `22023` at registration. The
+check is not a security boundary — a callback already runs arbitrary host code (CLAUDE.md §13) —
+it turns what would otherwise be a wrong result or a panic inside the engine (integer code reading
+a byte string) into an error where the mistake is made. A result is checked against its declared
+type as any value of that type is (the class's range, the type's own apply step), so `int64_add`
+over a narrower host type still raises that type's out-of-range error. The kernel catalog is shared
+data (`spec/functions/kernels.toml`, codegen'd per core like catalog.toml), so every core accepts
+the same names with the same contracts (§4 D3).
 
 **Properties are declared, not inferred from origin.** Every fact the planner, the meter, the
 estimator or the persistence layer reads about a built-in becomes a registration field with a
@@ -116,10 +130,10 @@ extensions (§4 D2).
 
 **catalog.toml stays the source of jed's registrations.** The data-over-code rule (CLAUDE.md §5)
 holds: per-core codegen turns catalog.toml, casts.toml and scalars.toml into the body of
-`registerBuiltins` — a list of `Register*` calls with intrinsic handles — instead of into lookup
+`registerBuiltins` — a list of `Register*` calls naming engine kernels — instead of into lookup
 tables the resolver reads. A dedicated resolver retires when the signature language (§3.1) can
-state its function; until then its names are registered with a **resolver hook**, an intrinsic
-that types the call itself (§3.1 item 7), so even those names are registry entries.
+state its function; until then its names are registered with a **resolver hook**, an engine
+kernel that types the call itself (§3.1 item 7), so even those names are registry entries.
 
 ## 3. What the public API must gain
 
@@ -147,11 +161,14 @@ so.
    constructors, `IS JSON`), but those that PostgreSQL resolves as ordinary overloadable calls
    become calls: `EXTRACT(f FROM x)` → `extract(text, T)`, as `AT TIME ZONE` already desugars to
    `timezone()`. S each.
-7. **Resolver hooks.** An intrinsic that receives the call's argument types and returns a resolved
-   signature or a decline — the escape hatch for a name the signature language cannot state yet.
-   Only an intrinsic handle may be a resolver hook (a host one would let a host replace typing
-   rules). It exists so step 6 (§7) can move every name into the registry before the signature
-   language is complete. M.
+7. **Resolver hooks.** An engine kernel that receives the call's argument types and returns a
+   resolved signature or a decline — the escape hatch for a name the signature language cannot
+   state yet. Like every engine kernel it is public and named (a host may register its own
+   function with `date_trunc`'s typing), but the catalog marks resolver hooks **provisional**:
+   each retires when the signature language covers it, so a host that names one accepts that it may
+   go away. A callback resolver hook is not offered: it would let a host replace typing rules
+   per call, which the declared signature is there to prevent. It exists so step 6 (§7) can move
+   every name into the registry before the signature language is complete. M.
 
 ### 3.2 Kernels
 
@@ -169,6 +186,10 @@ so.
 4. **Prepare on constant arguments.** A hook run at resolve time on the constant arguments, whose
    result the kernel receives on every call (regex precompilation, jsonpath compilation, a pinned
    time zone) — PostgreSQL's `fn_extra`. M.
+5. **The engine-kernel catalog** (§2): the named kernels and their contracts as shared data, the
+   registration-time contract check (`22023`), and a lookup a host can enumerate. Its names are
+   public API from then on: renaming or retiring one is a compatibility change, as renaming a
+   function is, except for the provisional resolver hooks (§3.1 item 7). M.
 
 ### 3.3 Declared properties the planner, meter and estimator read
 
@@ -223,7 +244,7 @@ so.
    promotion and argument-coercion data are registrations too (layout-classes §13.9 item 2 keeps
    them separate today). M.
 3. **Kernel-less casts.** A preloaded cast has no SQL-callable function (`i32 → i64`);
-   `RegisterCast` requires one. An intrinsic handle may serve as the cast's kernel directly. S.
+   `RegisterCast` requires one. A named engine kernel serves as the cast's kernel directly (§2). S.
 4. **I/O casts.** A host type's text casts are rules a registration replaces; a preloaded type's
    are casts.toml entries (`42710`). One rule for both, so a type moving between preloaded and
    registered does not change which casts may be replaced. S.
@@ -233,7 +254,8 @@ so.
 1. **Preloaded types through `RegisterType`.** The fields a preloaded entry carries that
    `HostType` cannot (intrinsic I/O for the float, decimal, interval and jsonb classes, the
    session-aware input of `timestamptz`, typmod packing, the family binding, `inline`) become
-   registration fields, an intrinsic handle supplying the engine's codec. L.
+   registration fields, a named engine kernel supplying the codec, which a host type of the same
+   class may name too. L.
 2. **Process-wide identity.** Value constructors (`UUIDValue`, `ByteaValue`), decoders and memory
    sizing hard-code preloaded ids. `registerBuiltins` must return the same entry every time it runs,
    so preloaded ids stay constant and interning stays process-wide. M.
@@ -273,10 +295,17 @@ marked; nothing is decided.
 - **D2. Who vouches.** *Recommended: the registrant.* A host may declare `traps = false`, safe to
   discard, a selectivity class or a size-scaled cost, and the planner trusts it; a false
   declaration is the host's bug (CLAUDE.md §13 binds jed's own surface only; extensibility.md §2).
-  The alternative reserves planner-moving facts for intrinsic handles, which keeps a permanent
-  built-in-only capability.
-- **D3. Kernels.** *Recommended: intrinsic handles* (§2), with plan-time binding of host kernels
-  left to layout-classes §14 item 2. The alternative — every kernel a callback — needs plan-time
+  The alternative reserves planner-moving facts for jed's own registrations, which keeps a
+  permanent built-in-only capability.
+- **D3. Kernels.** *Recommended: a public catalog of named engine kernels* (§2, §3.2 item 5). A
+  registration's kernel is a callback or the name of an engine kernel, for jed's routine and a host
+  alike, checked against the kernel's declared contract at registration (`22023`). `registerBuiltins`
+  and a host make the same call, and a host type of a built-in's layout class can reuse its inlined
+  kernels. Plan-time binding of callbacks stays layout-classes §14 item 2's question. The cost: the
+  catalog's names and contracts become public API that changes only as a compatibility change.
+  Two alternatives were weighed and are not recommended. **Engine kernels private to the core**
+  (a handle only jed's code can construct) keeps a built-in-only capability for no safety gain,
+  since a callback already runs arbitrary host code. **Every kernel a callback** needs plan-time
   binding first and risks the large losses the perf bar rules out (an indirect call costs 5–155 ns
   per row, benchmarks.md §8.2).
 - **D4. Kernel context.** *Recommended: expose it* (§3.2 item 1), clock and entropy only through
@@ -312,20 +341,23 @@ marked; nothing is decided.
    typing produce, exist before any registration runs.
 2. **Grammar forms** (§3.1 item 6) and the parameterized-type machinery of arrays, ranges and
    composites, as the maintainer's goal allows.
-3. **Intrinsic handles** (D3): what a kernel is, and who vouches for it being pure, metered and
-   byte-identical across cores (layout-classes §12 item 3). The registration path is the same.
+3. **Where kernels come from**, not who may use them (D3): engine kernels are compiled into the
+   core, and jed vouches for them being pure, metered and byte-identical across cores
+   (layout-classes §12 item 3); a callback is the registrant's code and the registrant's
+   responsibility. Either registrant may name either kind.
 
 ## 6. Determinism, cost and safety
 
-- **Cost.** Registering a built-in through the public API changes no charge: an intrinsic charges
+- **Cost.** Registering a built-in through the public API changes no charge: an engine kernel charges
   what it charges today, and the cost pins (spec-tiers.md) are untouched. A step that would move a
   corpus cost is wrong by construction (D7, D9).
 - **Determinism.** Registration order is fixed by `registerBuiltins` and by the host's call order;
   resolution reads no map iteration order (CLAUDE.md §8). `registerBuiltins` is generated from
   shared data, so every core registers the same entries in the same order.
 - **Untrusted SQL (CLAUDE.md §13).** jed's own registrations keep their guarantees because their
-  intrinsics are jed's code, held by the corpus. A host kernel gains the means to be metered
-  (§3.2) but the guarantees still bind jed's surface only.
+  engine kernels are jed's code, held by the corpus, and keep them when a host names the same
+  kernel. A callback gains the means to be metered (§3.2) but the guarantees still bind jed's
+  surface only.
 
 ## 7. Delivery order
 
@@ -337,12 +369,14 @@ cost unless it says so. Benchmarks per layout-classes' bar.
    `EXPLAIN` label. No new API beyond the label.
 1. **Declared properties** (§3.3 items 1, 3–6; §3.5 item 1), with D2 and D7. The built-ins' values
    come from the catalog fields they already have.
-2. **Kernel context and NULL handling** (§3.2 items 1–2; §3.1 item 3), with D4.
+2. **Kernel context, NULL handling and the engine-kernel catalog** (§3.2 items 1–2 and 5; §3.1
+   item 3), with D3 and D4. The first named kernels are the ones a host type of an existing layout
+   class can reuse (the integer arithmetic, the text functions).
 3. **Signature language** (§3.1 items 1–5; §3.2 items 3–4): family, polymorphic and container
    slots, result rules, named parameters, defaults, `VARIADIC`, prepare hooks.
 4. **Kinds** (§3.4 items 1–5), each its own sub-step.
 5. **Casts and types** (§3.5, §3.6 items 1–3): preloaded types and casts through `RegisterType`
-   and `RegisterCast` with intrinsic handles; one registry seeded by `registerBuiltins`; D9.
+   and `RegisterCast` naming engine kernels; one registry seeded by `registerBuiltins`; D9.
 6. **Functions and operators through the registry**: catalog.toml codegen emits `registerBuiltins`
    calls instead of resolver tables; resolution reads only the registry (D1); dedicated resolvers
    become resolver hooks (§3.1 item 7), then retire one by one as step 3's language covers them.
