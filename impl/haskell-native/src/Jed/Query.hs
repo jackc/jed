@@ -2516,7 +2516,9 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
     , shDistinctOn = if distinctOn then Just (take dedupN orderKeys) else Nothing
     }
   tchAll <- touched r
-  let orderCols = if distinctOn then Nothing else forM (zip orderKeys (selOrder sel)) $ \(k, o) -> case exNode k of
+  -- a DISTINCT ON plan keeps its effective sort (the ORDER BY with the unmatched ON keys appended)
+  -- for the order rules (planner.md §4)
+  let orderCols = forM (zip orderKeys dirs) $ \(k, o) -> case exNode k of
         NColumn i | Nothing <- exFolded k, storedOrder i k -> Just (i, oDesc o, maybe (oDesc o) id (oNullsFirst o))
         _ -> Nothing
       -- a key under another collation than its column's does not follow the stored key order
@@ -2554,7 +2556,8 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
           OrdNone -> Nothing
         _ -> if distinctOn then Nothing else pkOrderElided rel (selOrder sel) orderSyntax
       reverseScan = elided == Just True
-      blockingSort = distinctOn || (not (null (selOrder sel)) && isNothing elided)
+      blockingSort = (distinctOn && isNothing elided) || (not (null (selOrder sel)) && isNothing elided)
+      streamDistinctOn = distinctOn && isJust elided
       types = map exType projections
       colls = map exColl projections
       contradiction = whereContradiction wh
@@ -2673,6 +2676,35 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
             then case joinChoice of
               Just jc -> chRunZero jc m
               Nothing -> forM_ phys (\ph -> physStart ph m)
+          else if streamDistinctOn
+            then do
+              -- DISTINCT ON over the scan order: a row whose ON key equals the previous kept row's is
+              -- dropped unprojected (unmetered compare); the scan stops when the window fills
+              -- (cost.md §3 "SELECT DISTINCT ON")
+              prevRef <- newIORef Nothing
+              skipRef <- newIORef skipN
+              remRef <- newIORef limitN
+              let same a b = (isNull a && isNull b) || (not (isNull a) && not (isNull b) && compareValues a b == EQ)
+              source m $ \vals -> do
+                setFrame pf vals
+                ok <- passes m
+                if not ok
+                  then pure True
+                  else do
+                    ks <- atStage m (Just (prSort probes)) (mapM (\k' -> exRun k' m) (take dedupN orderKeys))
+                    prev <- readIORef prevRef
+                    case prev of
+                      Just p | and (zipWith same p ks) -> pure True
+                      _ -> do
+                        writeIORef prevRef (Just ks)
+                        s <- readIORef skipRef
+                        if s > 0
+                          then writeIORef skipRef (s - 1) >> pure True
+                          else do
+                            continue <- produce m out
+                            modifyIORef' remRef (subtract 1)
+                            rm <- readIORef remRef
+                            pure (continue && rm > 0)
           else if streamDistinct
             then do
               -- DISTINCT served by PK scan order dedups streaming and stops when the window fills
@@ -5363,7 +5395,7 @@ pushIntoBodies0 ctx sel = case selWhere sel of
       SQueryTail i _ Nothing Nothing -> armMappings i
       _ -> Nothing
     bodyPushable s =
-      isNothing (selLimit s) && isNothing (selOffset s) && null (selDistinctOn s)
+      isNothing (selLimit s) && isNothing (selOffset s)
         && groupingOk s
     isStar e = case e of
       Star _ -> True
@@ -5399,8 +5431,16 @@ pushIntoBodies0 ctx sel = case selWhere sel of
       e@(ColName _)
         | not (null (selGroup s)) && e `notElem` selGroup s && not (pkDependent s e) -> Nothing
         | not (windowsPartitionBy s e) -> Nothing
+        -- a DISTINCT ON body pushes only into a bare ON key's column (planner.md §3.2)
+        | not (null (selDistinctOn s)) && not (any (onKeyMatches s it) (selDistinctOn s)) -> Nothing
         | otherwise -> Just e
       _ -> Nothing
+    onKeyMatches s it k = case (k, itemExpr it) of
+      (ColName a, ColName b) | a == b -> True
+      (ColName [a], ColName b) | a == last b && (maybe True (== a) (itemAlias it)) -> True
+      (ColName [a], _) | itemAlias it == Just a -> True
+      (Lit LInteger n, _) | Just pos <- lookup it (zip (selItems s) [1 :: Int ..]) -> show pos == n
+      _ -> False
     -- a column of a table whose whole primary key is grouped is a grouping column too (functional
     -- dependency, grammar.md §11)
     pkDependent s e = case (selFrom s, e) of

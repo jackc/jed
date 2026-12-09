@@ -220,6 +220,7 @@ choosePhys t preds sh orderKeys =
       orderOnly =
         [ (Candidate AkBtree (ixName ix) BFull False 0, OrdIndex ix b)
         | isJust (shLimit sh)
+        , isNothing (shDistinctOn sh)
         , (ix, b) <- ixOrders
         , ixName ix `notElem` [cName c | (c, _) <- base, cKind c == AkBtree]
         ]
