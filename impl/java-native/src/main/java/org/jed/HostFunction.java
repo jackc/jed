@@ -32,6 +32,12 @@ public final class HostFunction {
             for (int row = 0; row < count; row++) { var values = new ArrayList<SqlValue>(columns.size()); for (var column : columns) values.add(column.get(row)); output.add(kernel.apply(List.copyOf(values))); }
         }, false, 1, Volatility.VOLATILE, false, null, 0);
     }
+    /** A function with a lane kernel only (extensibility.md §4.2.1 "Lane kernels"); it runs on the batch path. */
+    public static HostFunction lane(String name, List<SqlType> arguments, SqlType result, HostLane.Kernel kernel) {
+        for (SqlType type : arguments) HostLane.form(type);
+        HostLane.form(result);
+        return new HostFunction(name, arguments, result, HostLane.batch(List.copyOf(arguments), result, Objects.requireNonNull(kernel)), true, 1, Volatility.VOLATILE, false, null, 0);
+    }
     public static HostFunction batched(String name, List<SqlType> arguments, SqlType result, BatchKernel kernel) { return new HostFunction(name, arguments, result, kernel, true, 1, Volatility.VOLATILE, false, null, 0); }
     public HostFunction cost(long value) { return copy(value, volatility, crossCore, componentId, semanticVersion); }
     public HostFunction volatility(Volatility value) { return copy(cost, value, crossCore, componentId, semanticVersion); }
@@ -50,6 +56,7 @@ public final class HostFunction {
     BatchKernel kernel() { return kernel; }
     private static void scalarType(SqlType type) {
         if (type == null || type == SqlType.UNKNOWN || type == SqlType.JSONPATH || type.kind() == SqlType.Kind.ARRAY || type.kind() == SqlType.Kind.RANGE || type.isComposite()) throw new SqlException("0A000", "host functions require scalar argument and result types");
+        if (type.kind() == SqlType.Kind.HOST) { if (type.hostTypmod() >= 0) throw new SqlException("0A000", "host function signatures do not carry type modifiers"); return; }
         SqlType bare = SqlType.named(type.kind().name().toLowerCase(java.util.Locale.ROOT));
         if (!bare.equals(type)) throw new SqlException("0A000", "host function signatures do not carry type modifiers");
     }

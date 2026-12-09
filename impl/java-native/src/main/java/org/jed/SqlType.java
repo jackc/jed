@@ -13,7 +13,9 @@ public final class SqlType {
         /** A user-defined enum (enum.md): {@link #name()} and its label table. */
         ENUM,
         /** A domain's catalog definition (domain.md); never an expression's type. */
-        DOMAIN
+        DOMAIN,
+        /** A host-registered type (host-types.md); {@link #name()} and {@link #hostType()}. */
+        HOST
     }
 
     /**
@@ -71,6 +73,7 @@ public final class SqlType {
     private final DomainDefinition definition;
     /** For an annotated type, the same type without its top-level annotation (kept canonical for identity tests). */
     private final SqlType bare;
+    private final HostType host;
 
     private SqlType(Kind kind, int precision, int scale, int maxLength,
                     SqlType element, String name, List<Field> fields) {
@@ -83,6 +86,11 @@ public final class SqlType {
     }
     private SqlType(Kind kind, int precision, int scale, int maxLength,
                     SqlType element, String name, List<Field> fields, EnumLabels labels, String domain, DomainDefinition definition, SqlType bare) {
+        this(kind, precision, scale, maxLength, element, name, fields, labels, domain, definition, bare, null);
+    }
+    private SqlType(Kind kind, int precision, int scale, int maxLength,
+                    SqlType element, String name, List<Field> fields, EnumLabels labels, String domain, DomainDefinition definition, SqlType bare, HostType host) {
+        this.host = host;
         this.bare = bare;
         this.kind = kind;
         this.precision = precision;
@@ -112,6 +120,7 @@ public final class SqlType {
     String domain() { return domain; }
     /** This type as a Direct use of domain {@code name}. */
     SqlType withDomain(String name) {
+        if (kind == Kind.HOST) return new SqlType(kind, precision, scale, maxLength, element, this.name, fields, labels, name, definition, erased(), host);
         return new SqlType(kind, precision, scale, maxLength, element, this.name, fields, labels, name, definition, erased());
     }
     /** The type with every domain annotation removed at its top level and on array elements (domain.md §2). */
@@ -236,6 +245,27 @@ public final class SqlType {
         return new SqlType(Kind.COMPOSITE, -1, -1, -1, null, SqlText.validate(name), fields);
     }
 
+    /** A use of a host type; {@code typmod} −1 for none (host-types.md §2.5). */
+    static SqlType host(HostType type, int typmod) {
+        return new SqlType(Kind.HOST, -1, -1, typmod, null, type.name(), List.of(), null, null, null, null, type);
+    }
+    public boolean isHost() { return kind == Kind.HOST; }
+    /** The registered host type of a host use. */
+    public HostType hostType() { return host; }
+    /** A host use's typmod, −1 for none. */
+    int hostTypmod() { return kind == Kind.HOST ? maxLength : -1; }
+    /** The class a host use stores in (its class rule's for a typmod). */
+    HostType.HostClass hostStorageClass() { return host.useClass(maxLength); }
+    /** A host use without its typmod. */
+    SqlType hostBase() { return maxLength < 0 ? this : host.type(); }
+    /** Whether this type is or contains a host-registered type. */
+    boolean containsHost() {
+        if (kind == Kind.HOST) return true;
+        if (element != null) return element.containsHost();
+        for (Field f : fields) if (f.type().containsHost()) return true;
+        return false;
+    }
+
     public static SqlType named(String name) {
         for (ScalarCatalog.Fact fact : ScalarCatalog.FACTS) {
             if (!fact.aliases().contains(name)) continue;
@@ -320,6 +350,7 @@ public final class SqlType {
                 default -> throw new IllegalStateException("invalid range type");
             };
             case COMPOSITE, ENUM, DOMAIN -> name;
+            case HOST -> maxLength < 0 ? name : name + host.typmodOut(maxLength);
             default -> kind.name().toLowerCase(Locale.ROOT);
         };
     }

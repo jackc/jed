@@ -108,6 +108,8 @@ outputs["FunctionCatalog.java"] = header + <<~JAVA
       public static final java.util.List<Fact> FACTS = java.util.List.of(
   #{facts.join(",\n")}
       );
+      /** The binary operator symbols a host may overload (extensibility.md §4.2.2). */
+      public static final java.util.Set<String> OVERLOADABLE_OPERATORS = java.util.Set.of(#{TomlRB.load_file(File.join(spec, "functions/catalog.toml")).fetch("overloadable_operators").map { quote.call(_1) }.join(", ")});
   }
 JAVA
 srfs = TomlRB.load_file(File.join(spec, "functions/catalog.toml")).fetch("set_returning")

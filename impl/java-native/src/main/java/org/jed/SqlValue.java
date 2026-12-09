@@ -62,6 +62,54 @@ public final class SqlValue {
         return new SqlValue(SqlType.BYTEA, false, 0, value.clone());
     }
 
+    /** A host value of a bytes-lane class (varbytes, bytes(n)); the class's width is the caller's check. */
+    public static SqlValue ofHostBytes(SqlType type, byte[] body) {
+        if (type.kind() != SqlType.Kind.HOST || !type.hostType().hostClass().bytesLane()) throw new SqlException("22000", "a value of host type " + type.name() + " must be built from " + form(type));
+        return new SqlValue(type, false, 0, Objects.requireNonNull(body, "body").clone());
+    }
+    /** A host value of an integer class, checked against the registered class's range. */
+    public static SqlValue ofHostInt(SqlType type, long value) {
+        SqlValue v = ofHostIntUnchecked(type, value);
+        return type.hostType().checkClass(v, type.hostType().hostClass());
+    }
+    static SqlValue ofHostIntUnchecked(SqlType type, long value) {
+        if (type.kind() != SqlType.Kind.HOST || !type.hostType().hostClass().integer()) throw new SqlException("22000", "a value of host type " + type.name() + " must be built from " + form(type));
+        return new SqlValue(type, false, value, null);
+    }
+    public static SqlValue ofHostBool(SqlType type, boolean value) {
+        if (type.kind() != SqlType.Kind.HOST || !type.hostType().hostClass().isBool()) throw new SqlException("22000", "a value of host type " + type.name() + " must be built from " + form(type));
+        return new SqlValue(type, false, value ? 1 : 0, null);
+    }
+    private static String form(SqlType type) {
+        if (type.kind() != SqlType.Kind.HOST) return "its own form";
+        HostType.HostClass c = type.hostType().hostClass();
+        return c.integer() ? "an integer" : c.isBool() ? "a boolean" : "bytes";
+    }
+    /** The host value's body (a copy); a bytes-lane class only. */
+    public byte[] hostBody() { return hostBodyUnsafe().clone(); }
+    byte[] hostBodyUnsafe() {
+        if (isNull) throw new SqlException("22004", "SQL NULL has no payload");
+        if (type.kind() != SqlType.Kind.HOST || !(payload instanceof byte[] b)) throw SqlException.typeMismatch("expected a bytes host value, got " + type);
+        return b;
+    }
+    public long hostInt() {
+        if (isNull) throw new SqlException("22004", "SQL NULL has no payload");
+        if (type.kind() != SqlType.Kind.HOST || !type.hostType().hostClass().integer()) throw SqlException.typeMismatch("expected an integer host value, got " + type);
+        return bits;
+    }
+    public boolean hostBool() {
+        if (isNull) throw new SqlException("22004", "SQL NULL has no payload");
+        if (type.kind() != SqlType.Kind.HOST || !type.hostType().hostClass().isBool()) throw SqlException.typeMismatch("expected a bool host value, got " + type);
+        return bits != 0;
+    }
+    /** The host type's name, or null for a value of another type. */
+    public String hostTypeName() { return type.kind() == SqlType.Kind.HOST ? type.hostType().name() : null; }
+    /** The same host value under another use of its type (another typmod). */
+    SqlValue relabelHost(SqlType target) {
+        if (target.kind() != SqlType.Kind.HOST || type.kind() != SqlType.Kind.HOST || !target.hostType().equals(type.hostType())) throw SqlException.typeMismatch("incompatible host relabel");
+        return new SqlValue(target, isNull, bits, payload);
+    }
+
     public static SqlValue ofDate(int days) { return new SqlValue(SqlType.DATE, false, days, null); }
     public int asDate() { require(SqlType.Kind.DATE); return (int) bits; }
     public static SqlValue ofTimestamp(SqlType type, long micros) {
@@ -180,6 +228,7 @@ public final class SqlValue {
             case F64 -> Double.longBitsToDouble(bits);
             case BYTEA -> ((byte[]) payload).clone();
             case ENUM -> ((EnumLabels.Label) payload).text;
+            case HOST -> this;
             default -> payload;
         };
     }
@@ -196,6 +245,7 @@ public final class SqlValue {
             case F32 -> SqlFloat.render(Double.longBitsToDouble(bits), true);
             case F64 -> SqlFloat.render(Double.longBitsToDouble(bits), false);
             case BYTEA -> "\\x" + java.util.HexFormat.of().formatHex((byte[]) payload);
+            case HOST -> type.hostType().output(this);
             default -> payload.toString();
         };
     }
@@ -208,13 +258,14 @@ public final class SqlValue {
             return a == b || (Double.isNaN(a) && Double.isNaN(b));
         }
         if (type.kind() == SqlType.Kind.BYTEA) return Arrays.equals((byte[]) payload, (byte[]) value.payload);
+        if (type.kind() == SqlType.Kind.HOST && payload instanceof byte[] mine) return Arrays.equals(mine, (byte[]) value.payload);
         if (type.kind() == SqlType.Kind.BPCHAR) return Bpchar.strip((String) payload).equals(Bpchar.strip((String) value.payload));
         return bits == value.bits && Objects.equals(payload, value.payload);
     }
 
     @Override public int hashCode() {
         if (isNull) return type.hashCode();
-        int payloadHash = type.kind() == SqlType.Kind.BYTEA ? Arrays.hashCode((byte[]) payload)
+        int payloadHash = payload instanceof byte[] raw ? Arrays.hashCode(raw)
             : type.kind() == SqlType.Kind.BPCHAR ? Bpchar.strip((String) payload).hashCode() : Objects.hashCode(payload);
         long hashBits = bits;
         if (type.isFloat()) {

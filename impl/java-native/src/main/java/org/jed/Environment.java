@@ -8,15 +8,19 @@ public final class Environment {
     private final List<HostFunction> functions;
     public List<HostFunction> functions() { return functions; }
     public HostFunction exactFunction(String name, List<SqlType> arguments) { for (HostFunction function : functions) if (function.name().equals(name) && function.arguments().equals(arguments)) return function; return null; }
+    private final HostRegistry hosts;
+    HostRegistry hosts() { return hosts; }
+    /** A registered host type by name, or null. */
+    public HostType hostType(String name) { return hosts.type(name); }
     private final List<TimeZoneData> timeZones;
     private final List<UnicodeData> unicode;
     private final java.util.function.Consumer<byte[]> random;
     private final java.util.function.LongSupplier clock;
     private final java.util.function.Supplier<java.util.function.Consumer<byte[]>> keyEntropy;
-    private Environment(Builder builder) { this.functions = List.copyOf(builder.functions); this.unicode = List.copyOf(builder.unicode); this.timeZones = List.copyOf(builder.timeZones); random = builder.random; clock = builder.clock; keyEntropy = builder.keyEntropy; }
+    private Environment(Builder builder) { this.functions = List.copyOf(builder.functions); this.hosts = builder.hosts.copy(); this.unicode = List.copyOf(builder.unicode); this.timeZones = List.copyOf(builder.timeZones); random = builder.random; clock = builder.clock; keyEntropy = builder.keyEntropy; }
     public static Environment empty() { return builder().build(); }
     public static Builder builder() { return new Builder(); }
-    public Builder toBuilder() { Builder builder = new Builder(); builder.functions.addAll(functions); builder.unicode.addAll(unicode); builder.timeZones.addAll(timeZones); builder.random = random; builder.clock = clock; builder.keyEntropy = keyEntropy; return builder; }
+    public Builder toBuilder() { Builder builder = new Builder(); builder.functions.addAll(functions); builder.hosts = hosts.copy(); builder.unicode.addAll(unicode); builder.timeZones.addAll(timeZones); builder.random = random; builder.clock = clock; builder.keyEntropy = keyEntropy; return builder; }
     public static final class Builder {
         private final List<HostFunction> functions = new ArrayList<>();
         public Builder registerFunction(HostFunction function) {
@@ -24,6 +28,20 @@ public final class Environment {
             for (HostFunction prior : functions) if (prior.name().equals(function.name()) && prior.arguments().equals(function.arguments())) throw new SqlException("42723", "duplicate host function signature: " + function.name());
             functions.add(function); return this;
         }
+        private HostRegistry hosts = new HostRegistry();
+        /** Registers a host type (host-types.md §2); register it before the functions that name it. */
+        public Builder registerType(HostType type) { hosts.registerType(java.util.Objects.requireNonNull(type)); return this; }
+        /** Registers a cast backed by a registered one-argument host function (§5.2). Context: explicit, assignment or implicit. */
+        public Builder registerCast(String source, String target, String function, String context) {
+            HostRegistry.CastContext c = switch (context) { case "explicit" -> HostRegistry.CastContext.EXPLICIT; case "assignment" -> HostRegistry.CastContext.ASSIGNMENT; case "implicit" -> HostRegistry.CastContext.IMPLICIT; default -> throw new SqlException("22023", "invalid cast context " + context); };
+            hosts.registerCast(functions, source, target, function, c); return this;
+        }
+        /** Binds an overloadable binary symbol to a registered two-argument host function (§6). */
+        public Builder registerOperator(String symbol, String function, String left, String right) { hosts.registerOperator(functions, symbol, function, left, right); return this; }
+        /** Registers the default GiST operator class of a host type (§7). */
+        /** Registers a host aggregate (extensibility.md §4.2.3). */
+        public Builder registerAggregate(HostAggregate aggregate) { hosts.registerAggregate(functions, java.util.Objects.requireNonNull(aggregate)); return this; }
+        public Builder registerGistOpclass(String type, HostGistOpclass opclass) { hosts.registerGistOpclass(type, java.util.Objects.requireNonNull(opclass)); return this; }
         private final List<TimeZoneData> timeZones = new ArrayList<>();
         private final List<UnicodeData> unicode = new ArrayList<>();
         public Builder loadUnicodeData(byte[] bytes) {

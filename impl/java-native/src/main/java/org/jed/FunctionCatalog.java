@@ -268,4 +268,6 @@ public final class FunctionCatalog {
         new Fact("jsonb_build_object", 1, java.util.List.of("any"), "jsonb", java.util.List.of(), java.util.List.of(), true, "immutable", false),
         new Fact("json_build_object", 1, java.util.List.of("any"), "json", java.util.List.of(), java.util.List.of(), true, "immutable", false)
     );
+    /** The binary operator symbols a host may overload (extensibility.md §4.2.2). */
+    public static final java.util.Set<String> OVERLOADABLE_OPERATORS = java.util.Set.of("+", "-", "*", "/", "%", "||", "@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-", "<<=", ">>=", "->", "->>", "#>", "#>>", "?", "?|", "?&", "#-", "@?", "@@");
 }

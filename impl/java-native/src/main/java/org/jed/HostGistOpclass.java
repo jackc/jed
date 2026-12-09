@@ -1,0 +1,39 @@
+package org.jed;
+
+import java.util.List;
+import java.util.Objects;
+
+/**
+ * A host type's GiST operator class (host-types.md §7): the operators it accelerates and the three
+ * routines over bounds. The tree, penalty and split are jed's.
+ */
+public final class HostGistOpclass {
+    /** An accelerated operator {@code (symbol, this type, right)}. */
+    public record Operator(String symbol, String right) {
+        public Operator { Objects.requireNonNull(symbol); Objects.requireNonNull(right); }
+    }
+    @FunctionalInterface public interface LeafKey { byte[] key(byte[] body); }
+    @FunctionalInterface public interface Union { byte[] union(byte[] a, byte[] b); }
+    @FunctionalInterface public interface Consistent { boolean consistent(byte[] bound, String symbol, SqlValue query); }
+
+    private final String name;
+    private final List<Operator> operators;
+    private final LeafKey leafKey;
+    private final Union union;
+    private final Consistent consistent;
+
+    public HostGistOpclass(String name, List<Operator> operators, LeafKey leafKey, Union union, Consistent consistent) {
+        this.name = name; this.operators = operators == null ? List.of() : List.copyOf(operators);
+        this.leafKey = leafKey; this.union = union; this.consistent = consistent;
+    }
+    public String name() { return name; }
+    public List<Operator> operators() { return operators; }
+    LeafKey leafKey() { return leafKey; }
+    Union union() { return union; }
+    Consistent consistent() { return consistent; }
+    byte[] leaf(byte[] body) { return leafKey == null ? body.clone() : leafKey.key(body.clone()); }
+    boolean accelerates(String symbol, String right) {
+        for (Operator o : operators) if (o.symbol().equals(symbol) && o.right().equals(right)) return true;
+        return false;
+    }
+}
