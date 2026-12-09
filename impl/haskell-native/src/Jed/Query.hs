@@ -1156,7 +1156,12 @@ membershipExpr ctx r subj st neg = do
               if isNull sv || isNull v
                 then go matched True rest
                 else do
-                  o <- compareM m sv v
+                  -- the membership charges decimal_work per element, never varlen_compare (cost.md
+                  -- "Subqueries": the folded value-list membership it stands for)
+                  o <- case (vDatum sv, vDatum v) of
+                    (DText _, DText _) -> pure (compareValues sv v)
+                    (DBytes _, DBytes _) -> pure (compareValues sv v)
+                    _ -> compareM m sv v
                   go (matched || o == EQ) unknown rest
         go False False rows
   -- the trailing typed NULL marks the subquery's element type (no nodes, no cost) for the lane's

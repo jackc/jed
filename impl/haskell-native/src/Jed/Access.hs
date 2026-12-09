@@ -1454,6 +1454,7 @@ bodyLength :: SqlType -> B.ByteString -> Int
 bodyLength t bs = case tKind t of
   KText -> term 0
   KBytea -> term 0
+  KHost -> term 0 -- a varbytes host body keys as bytea (host-types.md §4)
   KDecimal -> case B.uncons bs of
     Just (4, _) -> 1
     Just (5, rest) -> 1 + 4 + decTerm 0 (B.drop 4 rest) 0

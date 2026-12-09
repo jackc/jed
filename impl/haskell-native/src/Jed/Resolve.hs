@@ -1308,7 +1308,8 @@ binaryBuiltin r op a b filterCtx = do
       Lit LString _ -> True
       _ -> False
     temporalStringContext s sibling = op == "+" && tKind sibling `elem` [KTimestamp, KTimestamptz, KTime] && case s of Lit LString _ -> True; _ -> False
-    comparison x y = do
+    comparison x1 y1 = do
+      (x, y) <- hostReconcile r x1 y1
       throwR (compatible (exType x) (exType y))
       coll <- throwR (collComparison (exColl x) (exColl y) >>= collRequire)
       collation <- case rMeter r of
@@ -1866,6 +1867,18 @@ hostFunction r name cands argsSyn = do
     unknownArg a = isBareString a || isNullLit a || case unwrap a of
       Param _ -> True
       _ -> False
+
+-- | Two operands of different host types meet at their common type, each other side converted by
+-- its implicit cast (host-types.md §5.3): a cidr column against an inet value compares inet(n).
+hostReconcile :: Resolver -> Expression -> Expression -> IO (Expression, Expression)
+hostReconcile r x y
+  | isHost tx && isHost ty && withoutModifiers tx /= withoutModifiers ty = do
+      t <- throwR (common tx ty)
+      (,) <$> coerceArg r x t <*> coerceArg r y t
+  | otherwise = pure (x, y)
+  where
+    tx = exType x
+    ty = exType y
 
 -- | The cost of an argument in a host slot: 0 exact or unknown, 1 a built-in integer widening, 10 a
 -- registered implicit cast (host-types.md §6.2); Nothing when it does not fit.
