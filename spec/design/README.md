@@ -133,6 +133,9 @@ Historical records: [durable-commit-experiments.md](durable-commit-experiments.m
 - [host-types.md](host-types.md) — host types, casts, operators and GiST opclasses.
 - [layout-classes.md](layout-classes.md) — **decided, not built**: one scalar type model for
   built-in and host types, keyed on layout classes, with room for SIMD column kernels.
+- [builtin-registration.md](builtin-registration.md) — **proposed**: jed's types, functions,
+  operators and casts registered through the public API, so a built-in differs from a host
+  registration only in being registered automatically; audit, gaps, decisions, delivery order.
 - [ts-runtime.md](ts-runtime.md) — the async TypeScript runtime for browsers and Node.
 - [cli.md](cli.md) — the `jed` CLI.
 - [ruby.md](ruby.md) — the Ruby gem.

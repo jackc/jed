@@ -1,0 +1,359 @@
+# Built-ins as registrations — one registry for jed's and a host's types, functions and casts
+
+> **Status: proposed (2026-12-09), not approved.** An audit (§1) and a design (§2–§6) for review.
+> Nothing here is built. The contract docs describe what the cores do today; §7's steps would
+> change them, each in the same change as its code.
+>
+> The goal, set by the maintainer: the only difference between a built-in and a host-provided
+> type, function, operator, aggregate or cast is that the built-in one is registered automatically.
+> Ideally, building an environment calls one internal `register built-ins` routine, and that routine
+> only calls the public registration functions a host calls. Bootstrapping may force a few
+> exceptions; the design names each one (§5) and tries to keep the list short. Arrays, ranges and
+> composites keep their engine machinery, but an array or range of a host type must behave as one
+> of a built-in type.
+>
+> This extends [layout-classes.md](layout-classes.md), whose goal covers scalar types only and
+> which keeps jed's functions, operators and casts as engine intrinsics (its §11, §12). Its rule
+> carries over unchanged: **symmetry is reached by the public API gaining capability, never by
+> built-ins losing speed or function.** The perf bar is layout-classes' too: no large losses,
+> incidental ones may be fixed later.
+
+## 1. What the audit found
+
+A read-only audit of the three cores (2026-12-09, master `0a4f06dcd`; Go in depth, Rust and TS
+spot-checked and matching unless noted) compared what jed's own registrations get with what the
+public API (`EnvironmentBuilder.Register*` in Go, the Rust and TS builders) can express. Six
+findings shape the design; the full inventory is §3.
+
+**1. Built-ins are not registrations today, even the preloaded types.** The preloaded types of
+layout-classes §13.2 are process-global entries with constant ids 1–19, interned at package
+initialization (`host_type.go` `preloadedEntry`, `init`). They never pass through `RegisterType`,
+and every lookup checks them first (`hostTypeNamed` → `preloadedNamed`). The preloaded cast
+entries are casts.toml rows with a context and no function (`cast_registry.go`). jed's functions
+and operators are codegen'd catalog rows plus about sixty names that a dedicated resolver types by
+hand (`resolveFuncCallDispatch`, `srf.go`, `aggregate_resolve.go`). Host-types.md §2.2's "entered
+by the engine through this section's path" overstates what the code does.
+
+**2. The public API can express a fraction of what a built-in is.** A host function is a name,
+exact scalar argument types, one result type, a volatility, a static cost and an identity; its
+kernel receives its arguments and nothing else (`extension.go:60`, `:171`). A built-in is also:
+a family or polymorphic slot (26 catalog names), a result computed from its arguments, a NULL
+class other than strict (28 names), named parameters, defaults and `VARIADIC` (9 names), planner
+facts (`traps`, `preserves_equality`), a kernel that reads the meter, the memory accounts, the
+session and the entropy and clock seam, and whole kinds a host cannot register at all:
+set-returning functions, window functions, ordered-set and hypothetical-set aggregates, prefix
+operators and the comparison operators.
+
+**3. The guarantee "a host registration never changes what an existing statement means" rests on
+origin.** Built-in exact matches are tried first, built-in rows decide a call with unknown
+arguments, a built-in wins a coercion-pass tie, built-in operators resolve before host ones, a host
+implicit cast is a last-step fallback at cost 10, an implicit cast between two built-in types is
+`0A000`, and a casts.toml pair is `42710`. Each rule names the built-in/host distinction. Under one
+registry, the guarantee needs another basis (§4 D1). It is partial already: a host `sqrt(i32)`
+beats `sqrt(decimal)` for an `i32` argument (arg-coercion.md §4.2).
+
+**4. Several rules treat a host registration worse than the same declaration would justify, and
+one treats it better.** A non-volatile host call is never a plan-time constant
+(`access_path.go:2378`, its comment stale), so `inet_col = $1::cidr` gets no index bound. A host
+call is never safe to discard (`batch.go:1385`), so it never runs in the columnar lanes. A host
+text result derives no collation, because collation is looked up by catalog *name*
+(`resolve.go:5166`). A host's declared cost is invisible to the estimator and to conjunct order
+(`estimator.go:1697`). The other way: an immutable host call folds even when it may raise
+(`fold.go:195`), while a built-in folds only when the catalog says `traps = false` (`fold.go:229`).
+Folding is cost-observable, so registering a built-in as a plain immutable host function would
+change existing costs.
+
+**5. Some host registrations are accepted and can never be called.** A host function with a
+built-in's exact signature is documented as dead (`environment.go:149`), but so, undocumented, is
+any host overload under a name a dedicated resolver owns: `lower(host_type)` reaches
+`resolveLowerUpper`, which returns `42883`. The same holds for a host function named after a
+built-in aggregate or window function. Operators reject the equivalent case (`42723`), casts too
+(`42710`): three rules for one situation.
+
+**6. Persistence already separates the two, and mostly harmlessly.** A persisted expression
+(`DEFAULT`, `CHECK`, generated column, view, index key, partial predicate) is SQL text resolved
+again on use. A host function in an index or `CHECK` also records a dependency (component id,
+version; format v31/v35); a built-in records nothing and is versioned by `format_version`. A host
+function, operator or registered cast is `0A000` in a generated column or a domain's `CHECK` or
+`DEFAULT` (`generated.go:254`, `domain_ddl.go:100`), even a registered cast between two built-in
+types (`boolean → decimal`). A directory entry with the reserved empty component resolves only
+against the preloaded set (`type_directory.go:582`), and a host cannot register under it, so
+layout-classes §14 item 13's promise (a type moves between preloaded and registered without
+changing how a file spells it) does not yet hold.
+
+## 2. The model
+
+**One registry per environment, seeded first.** `NewEnvironmentBuilder` starts by calling
+`registerBuiltins(builder)`, which registers every jed type, cast, function, operator and aggregate
+through the same `Register*` calls a host uses, in a fixed order, before the host's first call.
+The environment stays immutable and shared (environment.md §3); open and create keep taking a built
+environment. The places that run with no environment today (a nil environment, the cast lookup's
+fallback, a directory load with no registry) take the one process-wide built-in environment, built
+once by the same routine.
+
+**Registration order is the precedence, not origin.** Every rule of §1 finding 3 is restated in
+terms of *earlier* and *later* registrations: an earlier registration's exact match is tried first,
+an earlier registration wins a tie, an identical signature registered later is `42723` (functions,
+operators and aggregates alike) and a later cast over a pair that has one is `42710`. Since
+`registerBuiltins` runs first, today's guarantee — a host registration does not capture a call
+that resolves without it, except by a strictly cheaper match (§1 finding 3) — holds exactly as far
+as it holds today, with no notion of origin (§4 D1).
+
+**Kernels: a host callback or an intrinsic handle.** A registration names its kernel. A host
+supplies a callback, as today. jed's routine supplies an **intrinsic handle**: a value that names
+an engine kernel (`int_add`, `text_lower`, the regex matcher), constructible only inside the core.
+The engine binds an intrinsic exactly as it binds a catalog row today — an inlined arm or a
+dedicated node kind — so no built-in pays the host call path, and plan-time binding of host
+kernels stays layout-classes §14 item 2's open question. The handle is the one place the API
+distinguishes the two, and it is a difference in *what the kernel is*, not in how it is
+registered, resolved, persisted or planned (§4 D3).
+
+**Properties are declared, not inferred from origin.** Every fact the planner, the meter, the
+estimator or the persistence layer reads about a built-in becomes a registration field with a
+conservative default, and every rule reads the field (§3.3). A host may declare the same facts;
+when it declares them falsely, it owns the consequence, as CLAUDE.md §13 already says of host
+extensions (§4 D2).
+
+**catalog.toml stays the source of jed's registrations.** The data-over-code rule (CLAUDE.md §5)
+holds: per-core codegen turns catalog.toml, casts.toml and scalars.toml into the body of
+`registerBuiltins` — a list of `Register*` calls with intrinsic handles — instead of into lookup
+tables the resolver reads. A dedicated resolver retires when the signature language (§3.1) can
+state its function; until then its names are registered with a **resolver hook**, an intrinsic
+that types the call itself (§3.1 item 7), so even those names are registry entries.
+
+## 3. What the public API must gain
+
+Each item lists what it closes and its size (S, M, L). None needs a format change unless it says
+so.
+
+### 3.1 Signatures
+
+1. **Family slots.** A slot that admits every member of a scalars.toml family at no conversion
+   cost (`integer`, `text`, `float`), as a catalog row's does. Today a host slot is one exact
+   type and widening has a cost (arg-coercion.md §4.2). M.
+2. **Polymorphic slots and result rules.** `anyelement`, `anyarray`, `anycompatible`,
+   `anycompatiblearray`, `anyrange`, `anyenum`, with PostgreSQL's binding rule, and result rules:
+   a fixed type, *same as argument n*, *array of*, *element of*, *promoted over the arguments*
+   (`gcd`, the arithmetic). Container argument types (arrays, ranges, composites, enums, domains)
+   as fixed slots too (extensibility.md §16 defers them). Gates about 60% of the dedicated
+   resolvers. L.
+3. **NULL handling.** A non-strict flag (the catalog's `null = none`, `detects`, `kleene`,
+   `null_safe`): the kernel then sees NULL arguments. S.
+4. **Named parameters, defaults and `VARIADIC`** (`make_interval`, `jsonb_set`, `concat`,
+   `format`). S–M; `VARIADIC "any"` needs item 2.
+5. **Adapting literals into non-scalar slots** (a bare `'{a,b}'` as `text[]`, a jsonpath literal
+   compiled at resolve). Follows from item 2 plus a resolve-time hook (§3.2 item 4). M.
+6. **Grammar forms stay grammar** (`EXTRACT`, `merge_action()`, `GROUPING`, the SQL/JSON
+   constructors, `IS JSON`), but those that PostgreSQL resolves as ordinary overloadable calls
+   become calls: `EXTRACT(f FROM x)` → `extract(text, T)`, as `AT TIME ZONE` already desugars to
+   `timezone()`. S each.
+7. **Resolver hooks.** An intrinsic that receives the call's argument types and returns a resolved
+   signature or a decline — the escape hatch for a name the signature language cannot state yet.
+   Only an intrinsic handle may be a resolver hook (a host one would let a host replace typing
+   rules). It exists so step 6 (§7) can move every name into the registry before the signature
+   language is complete. M.
+
+### 3.2 Kernels
+
+1. **A call context.** A handle passed to every kernel: `charge(n units)` against the
+   deterministic meter with the guard part-way through (extensibility.md §9's design (c), unbuilt),
+   reservations against the memory accounts and the scalar-byte allowance (cost.md §8.1), the
+   session settings a kernel may read (time zone, `DateStyle`), the input collation, cancellation,
+   the transaction clock and the entropy seam (entropy.md). Built-in kernels already read all of
+   these; a host kernel reads none. Exposing the clock and entropy only through the seams keeps
+   simulation runs deterministic. M–L.
+2. **A size-scaled cost declaration** for kernels that do not call `charge`: a cost as a function
+   of argument byte sizes (extensibility.md §9's design (b)). S–M.
+3. **Typed kernels.** A kernel that receives its arguments' resolved static types (`to_json` reads
+   a composite's field names). S.
+4. **Prepare on constant arguments.** A hook run at resolve time on the constant arguments, whose
+   result the kernel receives on every call (regex precompilation, jsonpath compilation, a pinned
+   time zone) — PostgreSQL's `fn_extra`. M.
+
+### 3.3 Declared properties the planner, meter and estimator read
+
+1. **`traps` and `preserves_equality`** on functions, operators and casts, read by
+   `nodeTrapClass`, `conjunctLossy` and `castTrapClass` (planner.md §3.2, §3.5). Default: may trap,
+   does not preserve equality. S.
+2. **Plan-time constant.** A non-volatile call of constant arguments is a plan-time constant
+   whatever its origin, so index bounds, GIN and GiST operands and estimator literals see through
+   it (fixes `inet_col = $1::cidr`). S.
+3. **One fold rule.** A call folds when it is immutable and declares `traps = false`, for every
+   registrant (§4 D7). S.
+4. **Safe to discard** (layout-classes §4), read by `discardSafe`, admitting the declaring
+   function to the columnar lanes. The hand-written `volatileScalarFuncs` list becomes the
+   volatility field. S–M.
+5. **Estimator facts.** A selectivity class for an operator (the estimator.md §4 classes: `match`,
+   `matching`, `opaque`), a cardinality estimate for a set-returning function, and the declared
+   cost counted in the estimate and in conjunct order (estimator.md §2's rule that the estimate
+   follows the runtime schedule). S each.
+6. **Commutator and negator** on operators, read where `flipCompare`, `negateCompare` and the GIN
+   `@>`/`<@` swap are hard-coded today. S–M.
+7. **An `EXPLAIN` label** (a name, or infix rendering for an operator). A host operator renders
+   `&&(a, b)` today. S.
+8. **Collation by result type.** A text result derives its inputs' collation by its resolved type,
+   not by catalog name (collation.md §1), for every registrant; `aggResultCollatable` likewise. S.
+9. **Dependency classes.** The argument-sensitive volatility and environment-data dependencies of
+   index-dependencies.md (session time zone, a named zone and its tzdata, Unicode version pins), as
+   declarable properties. M; a format change only if a host may record a new kind.
+
+### 3.4 Kinds a host cannot register today
+
+1. **Set-returning functions** in `FROM`: a streaming row producer (no full materialization,
+   CLAUDE.md §9), declared output columns and their naming source, `empty_on_null`, the
+   column-definition-list contract, a per-row cost and a cardinality estimate. L.
+2. **Prefix operators** (unary `-`, PostgreSQL's `~inet`). S–M.
+3. **Aggregate extras**: non-strict transition, the `count(*)` form, polymorphic arguments and
+   results, collation-aware comparison, an inverse transition for sliding frames, a merge step, and
+   a declared "keeps its inputs" for query-memory charging. M.
+4. **Ordered-set and hypothetical-set aggregates** (`WITHIN GROUP`, direct arguments). L.
+5. **Window functions**: a partition, peer-group and frame accessor, the `frame_sensitive` and
+   `requires_order` flags. L.
+6. **Comparison and pattern operators** (`=`, `<`, `LIKE`, `~`, `IS DISTINCT FROM`): see §4 D8.
+7. **GIN opclasses** and an `=` strategy for GiST (so `EXCLUDE` takes a host opclass); opclasses for
+   the integer and `bool` classes. L; a format change (a persisted opclass identity).
+
+### 3.5 Casts
+
+1. **Cast properties**: `traps`, `preserves_equality`, overflow behavior (casts.toml's fields on
+   `RegisterCast`). S.
+2. **Implicit-cast grading.** A registered implicit cast's cost is a flat 10, so a host's own
+   widening chain ties (`42725`). A declared rank or PostgreSQL's preferred-type rule, and the
+   literal-adaptation rows (an integer literal to `i32`), become registrable so compare.toml's
+   promotion and argument-coercion data are registrations too (layout-classes §13.9 item 2 keeps
+   them separate today). M.
+3. **Kernel-less casts.** A preloaded cast has no SQL-callable function (`i32 → i64`);
+   `RegisterCast` requires one. An intrinsic handle may serve as the cast's kernel directly. S.
+4. **I/O casts.** A host type's text casts are rules a registration replaces; a preloaded type's
+   are casts.toml entries (`42710`). One rule for both, so a type moving between preloaded and
+   registered does not change which casts may be replaced. S.
+
+### 3.6 Types
+
+1. **Preloaded types through `RegisterType`.** The fields a preloaded entry carries that
+   `HostType` cannot (intrinsic I/O for the float, decimal, interval and jsonb classes, the
+   session-aware input of `timestamptz`, typmod packing, the family binding, `inline`) become
+   registration fields, an intrinsic handle supplying the engine's codec. L.
+2. **Process-wide identity.** Value constructors (`UUIDValue`, `ByteaValue`), decoders and memory
+   sizing hard-code preloaded ids. `registerBuiltins` must return the same entry every time it runs,
+   so preloaded ids stay constant and interning stays process-wide. M.
+3. **The reserved component.** Only `registerBuiltins` may register under the empty component, so a
+   built-in's identity on disk stays what format.md already writes. The empty component is
+   rejected for host functions now (`WithComponentID("")` is accepted today). S.
+4. **Collatable host types** (a `citext`): a `collatable` property of the `varbytes` class with its
+   key image. M, possibly a format change.
+
+### 3.7 Persistence
+
+1. **Generated columns and domains** record host dependencies as index and `CHECK` expressions do,
+   lifting today's `0A000`. M, a format change.
+2. **`EXCLUDE` with a host operator** persists the operator's identity instead of a built-in
+   strategy byte. M, a format change.
+3. **Built-in functions stay unrecorded** (§4 D5). No format change.
+
+### 3.8 Consistency fixes, independent of everything else
+
+1. A host function under a name a dedicated resolver, built-in aggregate or window function owns
+   is `42723` at registration (or the resolver falls through to it; §7 step 0 picks one).
+2. `hand_resolved_functions` lists every FROM-only name (`json_to_record`, `jsonb_to_record`,
+   `json[b]_populate_record`, `jsonb_path_query_tz`); `isSetReturningName` is read from data.
+3. `WithCrossCore` is recorded and never read; extensibility.md §10's taint is unbuilt. Either
+   build it or drop the field from the docs' promises.
+
+## 4. Decisions
+
+Each is a guarantee that exists today *because* origin is distinguished. Recommendations are
+marked; nothing is decided.
+
+- **D1. Precedence.** *Recommended: registration order.* Earlier registrations win exact matches,
+  unknown-argument decisions and ties; a later identical signature is `42723`; a later cast over a
+  pair that has one is `42710`. With built-ins registered first, every statement that resolves
+  today resolves the same in every environment. The alternative, PostgreSQL's best-match-wins with
+  no tiers, lets a host overload capture existing calls and persisted expressions' meaning.
+- **D2. Who vouches.** *Recommended: the registrant.* A host may declare `traps = false`, safe to
+  discard, a selectivity class or a size-scaled cost, and the planner trusts it; a false
+  declaration is the host's bug (CLAUDE.md §13 binds jed's own surface only; extensibility.md §2).
+  The alternative reserves planner-moving facts for intrinsic handles, which keeps a permanent
+  built-in-only capability.
+- **D3. Kernels.** *Recommended: intrinsic handles* (§2), with plan-time binding of host kernels
+  left to layout-classes §14 item 2. The alternative — every kernel a callback — needs plan-time
+  binding first and risks the large losses the perf bar rules out (an indirect call costs 5–155 ns
+  per row, benchmarks.md §8.2).
+- **D4. Kernel context.** *Recommended: expose it* (§3.2 item 1), clock and entropy only through
+  the seams. It widens what a host kernel can reach, but only to inputs jed's own kernels already
+  read, and makes host kernels meterable.
+- **D5. Built-in versioning.** *Recommended: unversioned.* Built-ins keep the reserved component and
+  stay versioned by `format_version` (compatibility.md's per-function semantic version stays an
+  unratified proposal); no dependency entries for built-ins, no format change.
+- **D6. Role types.** *Recommended: preloaded by role.* The types the grammar and engine name
+  (`boolean` for `WHERE`, the integer of `LIMIT`, `text`, the literal types) are registered by
+  `registerBuiltins` like any other, but no host registration may stand in for one
+  (layout-classes §12 item 1). This is the bootstrap core of §5.
+- **D7. One fold rule.** *Recommended: immutable and `traps = false`.* It changes host folding
+  (an immutable host call that may raise stops folding, a cost-observable change for host
+  functions only) and leaves every built-in's cost unchanged.
+- **D8. Comparison and pattern operators.** *Recommended: keep them closed.* Their meaning is the
+  type's class or custom key (layout-classes §4), and the planner relies on it. Cross-type
+  comparisons (compare.toml `[[comparable]]`) become registrable as declared comparable pairs
+  instead of overloads.
+- **D9. Unknown-argument and unification rules.** Today PostgreSQL's category and preferred-type
+  rules run only when a host type is involved (`host_unify.go`, host-types.md §6.2), and built-in
+  resolution follows functions.md §9.1's family rule. *Recommended: one algorithm*, with the
+  built-in types' categories, preferred flags and ranks chosen so the corpus is unchanged; where no
+  choice reproduces it, the built-in rule is kept and recorded as an exception here.
+- **D10. Aggregate and function names.** *Recommended: keep* jed's syntactic split (a name is an
+  aggregate's or a function's, never both; extensibility.md §4.2.3).
+- **D11. New operator symbols.** *Recommended: keep them grammar-owned.* A symbol is lexed and has a
+  precedence; a new one (`<<=` for `inet`) is an engine release.
+
+## 5. What stays different by nature
+
+1. **The bootstrap core** (D6): the role types, and the scalarType enum the parser and literal
+   typing produce, exist before any registration runs.
+2. **Grammar forms** (§3.1 item 6) and the parameterized-type machinery of arrays, ranges and
+   composites, as the maintainer's goal allows.
+3. **Intrinsic handles** (D3): what a kernel is, and who vouches for it being pure, metered and
+   byte-identical across cores (layout-classes §12 item 3). The registration path is the same.
+
+## 6. Determinism, cost and safety
+
+- **Cost.** Registering a built-in through the public API changes no charge: an intrinsic charges
+  what it charges today, and the cost pins (spec-tiers.md) are untouched. A step that would move a
+  corpus cost is wrong by construction (D7, D9).
+- **Determinism.** Registration order is fixed by `registerBuiltins` and by the host's call order;
+  resolution reads no map iteration order (CLAUDE.md §8). `registerBuiltins` is generated from
+  shared data, so every core registers the same entries in the same order.
+- **Untrusted SQL (CLAUDE.md §13).** jed's own registrations keep their guarantees because their
+  intrinsics are jed's code, held by the corpus. A host kernel gains the means to be metered
+  (§3.2) but the guarantees still bind jed's surface only.
+
+## 7. Delivery order
+
+Each step is independently testable, lands in all three cores, and changes no corpus result or
+cost unless it says so. Benchmarks per layout-classes' bar.
+
+0. **Consistency fixes** (§3.8, §3.3 items 2, 7, 8): unreachable host overloads, the reserved
+   function component, the FROM-only names, plan-time constants, collation by result type, the
+   `EXPLAIN` label. No new API beyond the label.
+1. **Declared properties** (§3.3 items 1, 3–6; §3.5 item 1), with D2 and D7. The built-ins' values
+   come from the catalog fields they already have.
+2. **Kernel context and NULL handling** (§3.2 items 1–2; §3.1 item 3), with D4.
+3. **Signature language** (§3.1 items 1–5; §3.2 items 3–4): family, polymorphic and container
+   slots, result rules, named parameters, defaults, `VARIADIC`, prepare hooks.
+4. **Kinds** (§3.4 items 1–5), each its own sub-step.
+5. **Casts and types** (§3.5, §3.6 items 1–3): preloaded types and casts through `RegisterType`
+   and `RegisterCast` with intrinsic handles; one registry seeded by `registerBuiltins`; D9.
+6. **Functions and operators through the registry**: catalog.toml codegen emits `registerBuiltins`
+   calls instead of resolver tables; resolution reads only the registry (D1); dedicated resolvers
+   become resolver hooks (§3.1 item 7), then retire one by one as step 3's language covers them.
+7. **Persistence** (§3.7 items 1–2, §3.4 item 7, §3.6 item 4): the format changes, each with its
+   format bump.
+
+## 8. Open questions
+
+1. Whether a registration should be able to *replace* a built-in (PostgreSQL allows
+   `CREATE OR REPLACE` of nothing built in; D1 forbids it) — recommended no.
+2. Whether the web function reference, generated from catalog.toml, should also list an
+   environment's host registrations (the CLI's `\df` equivalent).
+3. Whether a host may claim the `float*`, `decimal` and `interval` layout classes before §3.6 item 1
+   gives them registrable codecs (layout-classes §14 item 5 defers them).
