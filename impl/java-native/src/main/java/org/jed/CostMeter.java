@@ -25,6 +25,11 @@ final class CostMeter {
     <T> T unmetered(java.util.function.Supplier<T> operation) {
         unmetered++; try { return operation.get(); } finally { unmetered--; }
     }
+    /** Charges the statement even inside unmetered work: an initplan's first use (cost.md "Subqueries"). */
+    <T> T metered(java.util.function.Supplier<T> operation) {
+        int saved = unmetered; unmetered = 0;
+        try { return operation.get(); } finally { unmetered = saved; }
+    }
     private final MemoryAccount memory;
     private final long scalarLimit;
     private long scalarUsed;

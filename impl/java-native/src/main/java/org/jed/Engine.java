@@ -1935,6 +1935,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         CheckEvaluator checks = new CheckEvaluator(table, environment);
         ScalarPlan.Frame frame = new ScalarPlan.Frame();
         ScalarPlan.Resolver resolver = environment.resolver(table.bindings(command.alias()), frame);
+        environment.keySources(command.where());
         ScalarPlan.Expression predicate = predicate(resolver, command.where());
         List<ScalarPlan.Expression> assignments = new ArrayList<>(); List<Integer> targets = new ArrayList<>(); List<Integer> generatedDefaults = new ArrayList<>();
         for (SqlParser.Assignment assignment : command.assignments()) {
@@ -2020,6 +2021,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
         Table table = table(snapshot, command.table());
         ScalarPlan.Frame frame = new ScalarPlan.Frame();
         ScalarPlan.Resolver resolver = environment.resolver(table.bindings(command.alias()), frame);
+        environment.keySources(command.where());
         ScalarPlan.Expression predicate = predicate(resolver, command.where());
         long beforeInitialize = meter.cost(); environment.initialize(meter); meter.writePhase("Filter", beforeInitialize);
         boolean[] touched = resolver.touched();
@@ -2055,6 +2057,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
 
     private QueryPlan select(SqlParser.Select query, Snapshot snapshot, SqlValue[] args, QueryEnvironment environment) {
         Snapshot roots = environment.readRoot == null ? snapshot : environment.readRoot;
+        environment.keySources(query.where()); environment.keySources(query.from());
         QueryPlan nested = NestedSelectPlan.resolve(query, environment, name -> Matviews.plain(DomainRouting.readDomain(roots, name), name(name)), (body, scope) -> read(body, roots, args, scope), database.scratchDirectory(), session.workMem());
         if (nested != null) return nested;
         boolean contradictory = Contradictions.proven(query.where(), args);
@@ -2147,9 +2150,11 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
     private QueryEnvironment withScope(SqlParser.With with, Snapshot snapshot, SqlValue[] args, QueryEnvironment environment) {
         QueryEnvironment scope = environment.fork();
         java.util.Set<String> names = new java.util.HashSet<>();
-        for (int i = 0; i < with.ctes().size(); i++) {
+        for (SqlParser.Cte cte : with.ctes()) if (!names.add(cte.name())) throw new SqlException("42712", "duplicate CTE name");
+        List<Integer> order = with.recursive() ? recursiveOrder(with.ctes()) : java.util.stream.IntStream.range(0, with.ctes().size()).boxed().toList();
+        for (int position = 0; position < order.size(); position++) {
+            int i = order.get(position);
             SqlParser.Cte cte = with.ctes().get(i);
-            if (!names.add(cte.name())) throw new SqlException("42712", "duplicate CTE name");
             SearchCycle.requireRecursive(cte, with.recursive());
             if (with.recursive() && CteReferences.count(cte.body(), cte.name()) != 0) {
                 QueryEnvironment recursiveScope = scope.fork();
@@ -2158,8 +2163,8 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             }
             int references = CteReferences.count(with.body(), cte.name());
             boolean readReference = references != 0 && !writes(with.body());
-            for (int j = i + 1; j < with.ctes().size(); j++) {
-                SqlParser.Statement body = with.ctes().get(j).body(); int count = CteReferences.count(body, cte.name());
+            for (int later = position + 1; later < order.size(); later++) {
+                SqlParser.Statement body = with.ctes().get(order.get(later)).body(); int count = CteReferences.count(body, cte.name());
                 references += count; if (count != 0 && !writes(body)) readReference = true;
             }
             boolean materialized = writes(cte.body()) || "materialized".equals(cte.materialization()) || references > 1 && !"not_materialized".equals(cte.materialization());
@@ -2167,6 +2172,29 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             scope.cte(cte.name(), new CtePlan(() -> read(cte.body(), snapshot, args, bodyScope), cte.columns(), materialized).correlated(bodyScope.correlated).inline(references == 1 && readReference ? cte.body() : null, bodyScope));
         }
         return scope;
+    }
+    /**
+     * A WITH RECURSIVE list's planning order (recursive-cte.md §3): PostgreSQL's topological sort. Each
+     * CTE depends on the other CTEs of the list its body names; position by position, the first
+     * remaining CTE with no unplaced dependency is swapped in. None left is mutual recursion, 0A000.
+     */
+    private static List<Integer> recursiveOrder(List<SqlParser.Cte> ctes) {
+        List<java.util.Set<Integer>> dependencies = new ArrayList<>();
+        for (int i = 0; i < ctes.size(); i++) {
+            java.util.Set<Integer> set = new java.util.HashSet<>();
+            for (int j = 0; j < ctes.size(); j++) if (j != i && CteReferences.count(ctes.get(i).body(), ctes.get(j).name()) != 0) set.add(j);
+            dependencies.add(set);
+        }
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < ctes.size(); i++) order.add(i);
+        for (int i = 0; i < order.size(); i++) {
+            int found = -1;
+            for (int k = i; k < order.size(); k++) if (dependencies.get(order.get(k)).isEmpty()) { found = k; break; }
+            if (found < 0) throw new SqlException("0A000", "mutual recursion between WITH items is not implemented");
+            int placed = order.get(found); order.set(found, order.get(i)); order.set(i, placed);
+            for (int k = i + 1; k < order.size(); k++) dependencies.get(order.get(k)).remove(placed);
+        }
+        return order;
     }
 
     private QueryPlan read(SqlParser.Statement query, Snapshot snapshot, SqlValue[] args, QueryEnvironment environment) {

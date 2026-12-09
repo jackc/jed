@@ -9,21 +9,34 @@ final class QueryEnvironment implements AutoCloseable {
     Engine.Snapshot readRoot;
     ScalarPlan.Expression mergeAction;
     interface Planner { QueryPlan resolve(SqlParser.Statement statement, QueryEnvironment environment); }
+    /**
+     * An uncorrelated subquery (an initplan): it runs at most once per statement, on its first use
+     * (grammar.md §26, cost.md §3 "Subqueries"). A key-bound source runs when its block is set up
+     * ({@link #initialize}). A discarded lane attempt forgets the runs it made (cost.md §6.1).
+     */
     private static final class Init {
         QueryPlan plan;
+        final java.util.function.Supplier<QueryPlan> factory;
+        final List<Init> ran;
         final boolean exists;
         final SqlType type;
         final boolean membership;
         final CollationDerivation collation;
+        boolean keyBound;
+        boolean attemptSafe = true;
         SqlValue value;
         RowSpool rows;
-        Init(QueryPlan plan, boolean exists, SqlType type) { this(plan, exists, type, false); }
-        Init(QueryPlan plan, boolean exists, SqlType type, boolean membership) { this.plan = plan; this.exists = exists; this.type = type; this.membership = membership; this.collation = exists ? CollationDerivation.NONE : plan.collations().getFirst().asColumn(); }
+        boolean done;
+        Init(QueryPlan plan, java.util.function.Supplier<QueryPlan> factory, List<Init> ran, boolean exists, SqlType type, boolean membership) { this.plan = plan; this.factory = factory; this.ran = ran; this.exists = exists; this.type = type; this.membership = membership; this.collation = exists ? CollationDerivation.NONE : plan.collations().getFirst().asColumn(); }
         void evaluate(CostMeter meter) {
-            if (value != null || rows != null) return;
-            try { rows = collect(plan, meter); if (!membership) value = consume(rows, exists, type); }
-            finally { plan.close(); plan = null; }
+            if (done) return;
+            if (plan == null) plan = factory.get();
+            RowSpool collected = null;
+            QueryPlan source = plan;
+            try { collected = meter.metered(() -> collect(source, meter)); if (!membership) value = consume(collected, exists, type); rows = collected; collected = null; done = true; ran.add(this); }
+            finally { if (collected != null) collected.close(); plan.close(); plan = null; }
         }
+        void reset() { if (rows != null) rows.close(); rows = null; value = null; done = false; }
     }
     private static final class Shared {
         final List<CtePlan> ctes = new ArrayList<>();
@@ -33,6 +46,8 @@ final class QueryEnvironment implements AutoCloseable {
         java.util.Map<String, SqlType> namedTypes = java.util.Map.of();
         final IdentityHashMap<SqlParser.Expr, Init> bySyntax = new IdentityHashMap<>();
         final List<Init> ordered = new ArrayList<>();
+        final List<Init> ran = new ArrayList<>();
+        final IdentityHashMap<SqlParser.Expr, Boolean> keySources = new IdentityHashMap<>();
         boolean explainProbe;
         boolean estimateCapture;
         final IdentityHashMap<SqlParser.Expr, SqlParser.Expr> estimateOrigins = new IdentityHashMap<>();
@@ -193,16 +208,17 @@ final class QueryEnvironment implements AutoCloseable {
     }
     private ScalarPlan.Expression subquery(SqlParser.Expr syntax, SqlParser.Statement statement, boolean exists, ScalarPlan.Resolver scope, int rowWidth) {
         Init cached = runtimeBody || estimateOnly ? null : shared.bySyntax.get(syntax);
-        if (cached != null) return new ScalarPlan.Expression(cached.type, meter -> { initialize(meter); return cached.value; }, true, cached.collation);
+        if (cached != null) return new ScalarPlan.Expression(cached.type, meter -> { cached.evaluate(meter); return cached.value; }, true, cached.collation);
         QueryEnvironment child = child(scope);
         QueryPlan plan = packed(planner.resolve(statement, child), rowWidth);
         if (!exists && plan.types().size() != 1) { plan.close(); throw new SqlException("42601", "scalar subquery must have one column"); }
         SqlType type = exists ? SqlType.BOOLEAN : plan.types().getFirst();
         CollationDerivation collation = exists ? CollationDerivation.NONE : plan.collations().getFirst().asColumn();
         if (!estimateOnly && !runtimeBody && !child.correlated) {
-            Init init = new Init(plan, exists, type);
+            Init init = new Init(plan, () -> packed(planner.resolve(statement, child(scope)), rowWidth), shared.ran, exists, type, false);
+            init.attemptSafe = attemptSafe(statement);
             register(syntax, init);
-            return new ScalarPlan.Expression(type, meter -> { initialize(meter); return init.value; }, true, collation);
+            return new ScalarPlan.Expression(type, meter -> { init.evaluate(meter); return init.value; }, true, collation);
         }
         if (shared.explainProbe || shared.estimateCapture) { shared.dynamicEstimates.put(syntax, plan.explain(false).cost()); if (!child.correlated) shared.dynamicOnce.put(syntax, Boolean.TRUE); }
         plan.close();
@@ -249,10 +265,15 @@ final class QueryEnvironment implements AutoCloseable {
         ScalarPlan.compatible(subject.type(), element);
         CollationDerivation.comparison(subject.collation(), init == null ? plan.collations().getFirst().asColumn() : init.collation).require();
         if (init != null || !estimateOnly && !runtimeBody && !child.correlated) {
-            if (init == null) { init = new Init(plan, false, element, true); register(syntax, init); }
+            if (init == null) {
+                init = new Init(plan, () -> packed(planner.resolve(syntax.query(), child(scope)), rowWidth), shared.ran, false, element, true);
+                init.attemptSafe = attemptSafe(syntax.query());
+                init.keyBound = shared.keySources.containsKey(syntax) && !syntax.negated() && rowWidth < 0 && bareColumn(syntax.subject()) && pointCapable(subject.type(), element);
+                register(syntax, init);
+            }
             Init folded = init;
             return new ScalarPlan.Expression(SqlType.BOOLEAN, meter -> {
-                initialize(meter);
+                folded.evaluate(meter);
                 return member(folded.rows, subject, syntax.negated(), false, meter);
             });
         }
@@ -278,10 +299,15 @@ final class QueryEnvironment implements AutoCloseable {
         String collationName = CollationDerivation.comparison(subject.collation(), init == null ? plan.collations().getFirst().asColumn() : init.collation).require();
         Collation collation = meter().environment().collation(collationName);
         if (init != null || !estimateOnly && !runtimeBody && !child.correlated) {
-            if (init == null) { init = new Init(plan, false, element, true); register(syntax, init); }
+            if (init == null) {
+                init = new Init(plan, () -> packed(planner.resolve(syntax.query(), child(scope)), rowWidth), shared.ran, false, element, true);
+                init.attemptSafe = attemptSafe(syntax.query());
+                init.keyBound = shared.keySources.containsKey(syntax) && syntax.operator().equals("=") && !syntax.quantifier().equals("all") && rowWidth < 0 && bareColumn(syntax.subject()) && pointCapable(subject.type(), element);
+                register(syntax, init);
+            }
             Init folded = init;
             return new ScalarPlan.Expression(SqlType.BOOLEAN, meter -> {
-                initialize(meter); meter.operation();
+                folded.evaluate(meter); meter.operation();
                 return quantify(folded.rows, subject.run(meter), syntax, meter, collation);
             });
         }
@@ -342,13 +368,68 @@ final class QueryEnvironment implements AutoCloseable {
         Init init = runtimeBody || estimateOnly ? null : shared.bySyntax.get(syntax);
         return init != null && init.membership ? init.rows : null;
     }
+    /** Runs the key-bound sources registered so far (grammar.md §26); every other initplan waits for its first use. */
     void initialize(CostMeter meter) {
         if (initializers.initializing) return;
         initializers.initializing = true;
         try {
-            while (initializers.initialized < initializers.ordered.size()) initializers.ordered.get(initializers.initialized++).evaluate(meter);
+            while (initializers.initialized < initializers.ordered.size()) { Init init = initializers.ordered.get(initializers.initialized++); if (init.keyBound) init.evaluate(meter); }
         } finally { initializers.initializing = false; }
     }
+    /** Marks the IN / = ANY subqueries a WHERE or ON filter reaches from its root through AND / OR alone. */
+    void keySources(SqlParser.Expr filter) {
+        ArrayList<SqlParser.Expr> stack = new ArrayList<>();
+        if (filter != null) stack.add(filter);
+        while (!stack.isEmpty()) {
+            SqlParser.Expr expression = stack.removeLast();
+            if (expression instanceof SqlParser.Binary binary && (binary.op().equalsIgnoreCase("and") || binary.op().equalsIgnoreCase("or"))) { stack.add(binary.right()); stack.add(binary.left()); }
+            else if (expression instanceof SqlParser.In in && in.query() != null || expression instanceof SqlParser.Quantified quantified && quantified.query() != null) shared.keySources.put(expression, Boolean.TRUE);
+        }
+    }
+    void keySources(List<SqlParser.From> from) {
+        ArrayList<SqlParser.From> stack = new ArrayList<>(from);
+        while (!stack.isEmpty()) if (stack.removeLast() instanceof SqlParser.Join join) { keySources(join.on()); stack.add(join.left()); stack.add(join.right()); }
+    }
+    private static boolean bareColumn(SqlParser.Expr subject) {
+        while (subject instanceof SqlParser.Collate collate) subject = collate.value();
+        return subject instanceof SqlParser.Name || subject instanceof SqlParser.ColumnSlot;
+    }
+    /** Values that could be the column's key points (memory.md §5.4 "Folded membership lists"). */
+    static boolean pointCapable(SqlType subject, SqlType element) {
+        boolean numeric = (subject.isInteger() || subject.kind() == SqlType.Kind.DECIMAL) && (element.isInteger() || element.kind() == SqlType.Kind.DECIMAL);
+        if (numeric) return true;
+        return subject.kind() == element.kind() && !java.util.Set.of(SqlType.Kind.ARRAY, SqlType.Kind.COMPOSITE, SqlType.Kind.RANGE, SqlType.Kind.UNKNOWN, SqlType.Kind.RECORD).contains(subject.kind());
+    }
+    /** Starts a lane attempt's record of the initplans it runs; {@link #discardAttempt} forgets them. */
+    int attemptMark() { return shared.ran.size(); }
+    void discardAttempt(int mark) { while (shared.ran.size() > mark) shared.ran.removeLast().reset(); }
+    /** Whether a discarded attempt may have run this initplan: its body calls nothing volatile, host or regex (cost.md §6.1). */
+    boolean initAttemptSafe(SqlParser.Expr syntax) { Init init = runtimeBody ? null : shared.bySyntax.get(syntax); return init != null && init.attemptSafe; }
+    SqlType initType(SqlParser.Expr syntax) { Init init = runtimeBody || estimateOnly ? null : shared.bySyntax.get(syntax); return init == null ? null : init.type; }
+    private static boolean attemptSafe(Object node) {
+        ArrayList<Object> stack = new ArrayList<>(); stack.add(node);
+        while (!stack.isEmpty()) {
+            Object current = stack.removeLast();
+            if (current == null) continue;
+            if (current instanceof List<?> list) { stack.addAll(list); continue; }
+            if (current instanceof SqlParser.Call call) {
+                String name = call.name().toLowerCase(java.util.Locale.ROOT);
+                if (name.startsWith("regexp") || name.contains("similar")) return false;
+                boolean found = false;
+                for (FunctionCatalog.Fact fact : FunctionCatalog.FACTS) if (fact.name().equals(name)) { found = true; if (fact.volatility().equals("volatile")) return false; }
+                if (!found && !AggregatePlan.aggregateName(name) && !java.util.Set.of("coalesce", "nullif", "greatest", "least").contains(name)) return false;
+            }
+            if (current instanceof SqlParser.Binary binary && java.util.Set.of("~", "~*", "!~", "!~*", "similar to", "not similar to").contains(binary.op().toLowerCase(java.util.Locale.ROOT))) return false;
+            if (current instanceof Record record) {
+                for (java.lang.reflect.RecordComponent component : record.getClass().getRecordComponents()) {
+                    try { Object value = component.getAccessor().invoke(record); if (value instanceof Record || value instanceof List<?>) stack.add(value); }
+                    catch (ReflectiveOperationException failure) { throw new IllegalStateException(failure); }
+                }
+            }
+        }
+        return true;
+    }
+
     QueryPlan wrap(QueryPlan plan) {
         return new QueryPlan() {
             private long initializerCost;

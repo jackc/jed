@@ -42,7 +42,7 @@ final class CteReferences {
         return spec.partition().stream().mapToInt(e -> expr(e, name)).sum() + spec.order().stream().mapToInt(o -> expr(o.expression(), name)).sum()
             + (spec.frame() == null ? 0 : expr(spec.frame().start().offset(), name) + expr(spec.frame().end().offset(), name));
     }
-    private static int expr(SqlParser.Expr expression, String name) {
+    static int expr(SqlParser.Expr expression, String name) {
         if (expression instanceof SqlParser.Window w) return expr(w.function(), name) + window(w.spec(), name);
         if (expression instanceof SqlParser.Subquery q) return count(q.query(), name);
         if (expression instanceof SqlParser.Exists q) return count(q.query(), name);

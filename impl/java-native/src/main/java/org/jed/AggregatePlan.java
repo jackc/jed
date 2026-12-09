@@ -542,9 +542,12 @@ final class AggregatePlan implements QueryPlan {
         if (!lane) { build(meter, false); return; }
         if (environment != null) environment.initialize(meter);
         meter.guard(); CostMeter.Checkpoint saved = meter.checkpoint();
+        int initMark = environment == null ? 0 : environment.attemptMark();
         try { build(meter, true); meter.guard(); }
         catch (SqlException failure) {
             if (failure.sqlState().equals("57014")) throw failure;
+            // A discarded attempt forgets the initplans it ran; the row path runs them afresh (cost.md §6.1).
+            if (environment != null) environment.discardAttempt(initMark);
             discardBuild(); meter.restore(saved); metrics.clear(); build(meter, false);
         }
     }
@@ -564,14 +567,14 @@ final class AggregatePlan implements QueryPlan {
         if (syntax != null && grouping.contains(normalize(syntax))) return true;
         if (syntax == null) return true;
         syntax = DefaultExpression.unwrap(syntax);
-        if (syntax instanceof SqlParser.Subquery || syntax instanceof SqlParser.Exists) return environment != null && environment.hasInit(syntax);
+        if (syntax instanceof SqlParser.Subquery || syntax instanceof SqlParser.Exists) return environment != null && environment.hasInit(syntax) && environment.initAttemptSafe(syntax);
         if (syntax instanceof SqlParser.In in && in.query() != null) {
-            if (environment == null || !environment.hasInit(syntax)) return false;
-            RowSpool values = environment.foldedMembership(syntax);
-            if (values == null) return false;
+            if (environment == null || !environment.hasInit(syntax) || !environment.initAttemptSafe(syntax)) return false;
+            SqlType element = environment.initType(syntax);
+            if (element == null) return false;
             SqlType subject = inputResolver.resolve(in.subject(), null).type();
-            // Exact-type folded membership is also a retained point source.
-            if (subject.equals(values.types().getFirst())) return false;
+            // A list that could be a key's point source is excluded (memory.md §5.4 "Folded membership lists").
+            if (QueryEnvironment.pointCapable(subject, element)) return false;
         }
         if (syntax instanceof SqlParser.Call call) {
             if (!aggregateName(call.name()) && !Set.of("coalesce", "nullif").contains(call.name())) {

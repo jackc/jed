@@ -49,6 +49,7 @@ final class MergePlan {
         }
         List<ScalarPlan.Binding> bindings = new ArrayList<>(table.bindings(command.alias())); bindings.addAll(source.bindings());
         pairResolver = environment.resolver(bindings, pair); sourceResolver = environment.resolver(source.bindings(), sourceFrame);
+        environment.keySources(command.on());
         on = predicate(pairResolver, command.on());
         targetFilter = predicate(environment.resolver(table.bindings(command.alias()), targetFrame), command.targetWhere());
         nullTarget = table.types().stream().map(SqlValue::nullValue).toList();

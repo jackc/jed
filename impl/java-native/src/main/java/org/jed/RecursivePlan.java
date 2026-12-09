@@ -37,7 +37,7 @@ final class RecursivePlan implements QueryPlan {
         try {
             if (!all) for (SqlType type : types) ScalarPlan.requireComparable(type);
             scope.cte(definition.name(), new CtePlan(this::workingReference, this.names, types, this.collations));
-            step = searchCycle == null ? union.right() : searchCycle.recursive((SqlParser.Select)union.right(), definition.name(), scope);
+            step = searchCycle == null ? union.right() : searchCycleStep(union.right(), definition.name(), scope);
             preparedStep = scope.plan(step);
             if (preparedStep.types().size() != types.size()) throw new SqlException("42601", "recursive terms have different column counts");
             for (int i = 0; i < types.size(); i++) {
@@ -47,31 +47,27 @@ final class RecursivePlan implements QueryPlan {
             }
         } catch (RuntimeException | Error failure) { close(); throw failure; }
     }
+    /** PostgreSQL's checkWellFormedRecursion order (recursive-cte.md §6, §9.3). */
     private static SqlParser.SetOperation validate(SqlParser.Cte definition) {
-        if (SearchCycle.present(definition) && definition.body() instanceof SqlParser.SetOperation shape) {
-            if (!(shape.left() instanceof SqlParser.Select)) throw new SqlException("0A000", "SEARCH/CYCLE anchor must be one SELECT");
-            if (!(shape.right() instanceof SqlParser.Select)) throw new SqlException("42601", "SEARCH/CYCLE recursive term must be one SELECT");
+        if (definition.body() instanceof SqlParser.QueryTail tail && tail.query() instanceof SqlParser.SetOperation set && set.kind().equals("union")) throw new SqlException("0A000", "recursive query ORDER BY/LIMIT/OFFSET");
+        if (!(definition.body() instanceof SqlParser.SetOperation union) || !union.kind().equals("union")) throw invalid("recursive query \"" + definition.name() + "\" does not have the form non-recursive-term UNION [ALL] recursive-term");
+        new RecursionWalk(definition.name()).query(union.left(), RecursionWalk.Context.NON_RECURSIVE, false);
+        boolean searchCycle = SearchCycle.present(definition);
+        if (searchCycle) {
+            if (!(union.left() instanceof SqlParser.Select)) throw new SqlException("0A000", "with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT");
+            if (union.right() instanceof SqlParser.SetOperation) throw new SqlException("42601", "with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT");
         }
-        if (definition.body() instanceof SqlParser.QueryTail) throw new SqlException("0A000", "recursive query ORDER BY/LIMIT/OFFSET");
-        if (!(definition.body() instanceof SqlParser.SetOperation union) || !union.kind().equals("union")) throw invalid("recursive query requires an anchor UNION recursive term");
-        if (CteReferences.count(union.left(), definition.name()) != 0) throw invalid("self reference in recursive anchor");
-        if (CteReferences.count(union.right(), definition.name()) != 1) throw invalid("recursive term must reference itself exactly once");
-        if (!(union.right() instanceof SqlParser.Select select)) throw new SqlException("0A000", "recursive term query shape");
-        if (AggregatePlan.needed(select)) throw invalid("aggregate in recursive term");
-        int direct = 0;
-        for (SqlParser.From from : select.from()) direct += direct(from, definition.name(), false);
-        if (direct != 1) throw invalid("recursive reference inside expression subquery");
+        RecursionWalk walk = new RecursionWalk(definition.name());
+        walk.query(union.right(), RecursionWalk.Context.OK, false);
+        if (walk.aggregateLevel) throw invalid("aggregate functions are not allowed in a recursive query's recursive term");
+        if (searchCycle && RecursionWalk.searchCycleSelect(union.right(), definition.name()) == null)
+            throw new SqlException("0A000", "with a SEARCH or CYCLE clause, the recursive reference to WITH query \"" + definition.name() + "\" must be at the top level of its right-hand SELECT");
         return union;
     }
-    private static int direct(SqlParser.From from, String name, boolean nullable) {
-        if (from instanceof SqlParser.Table table && table.name().parts().equals(List.of(name))) {
-            if (nullable) throw invalid("recursive reference on nullable join side"); return 1;
-        }
-        if (from instanceof SqlParser.Grouped group) return direct(group.source(), name, nullable);
-        if (from instanceof SqlParser.JsonTable && CteReferences.from(from, name) != 0) throw invalid("recursive reference inside JSON_TABLE expression subquery");
-        if (from instanceof SqlParser.Derived derived && CteReferences.count(derived.query(), name) != 0) throw new SqlException("0A000", "recursive reference in derived relation");
-        if (from instanceof SqlParser.Join join) return direct(join.left(), name, nullable || join.kind().equals("right") || join.kind().equals("full")) + direct(join.right(), name, nullable || join.kind().equals("left") || join.kind().equals("full"));
-        return 0;
+    /** Adds the SEARCH / CYCLE columns to the SELECT that reads the self-reference, inside a wrapping WITH too. */
+    private SqlParser.Statement searchCycleStep(SqlParser.Statement term, String name, QueryEnvironment scope) {
+        if (term instanceof SqlParser.With with) return new SqlParser.With(with.recursive(), with.ctes(), searchCycleStep(with.body(), name, scope));
+        return searchCycle.recursive((SqlParser.Select)term, name, scope);
     }
     private static SqlException invalid(String message) { return new SqlException("42P19", message); }
     private QueryPlan workingReference() {
