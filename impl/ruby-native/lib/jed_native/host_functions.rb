@@ -35,6 +35,7 @@ module JedNative
     def call(arguments)
       arguments = arguments.map { |value| HostValues.copy(value) }
       return @kernel.call(*arguments) if @kernel
+      return call_lane(arguments) if @lane_kernel
       out = []
       begin
         @batch_kernel.call(arguments.map { |value| [value] }, out)
@@ -45,6 +46,40 @@ module JedNative
       raise Error.new('22000', 'batch kernel must append one result per row') unless out.length == 1
       out.first
     end
+    # A lane value of an argument (extensibility.md §4.2.1): a host value's lane, the bytes of a
+    # bytes-class built-in, else the value itself.
+    def self.lane_of(value)
+      case value
+      when HostValue then value.lane.is_a?(String) ? value.lane.dup : value.lane
+      when Bytea then value.to_s.b
+      when UUID then [value.to_s.delete('-')].pack('H*')
+      when String then value.b
+      else value
+      end
+    end
+
+    # One row through a lane kernel: one lane per argument, the row's result in out[0].
+    def call_lane(arguments)
+      out = [nil]
+      begin
+        @lane_kernel.call(arguments.map { |value| [HostFunction.lane_of(value)] }, out)
+      rescue HostLaneError => failure
+        raise failure.error.is_a?(Error) ? failure.error : Error.new('22000', failure.message)
+      end
+      HostFunction.lane_result(@result, out[0])
+    end
+
+    def self.lane_result(type, lane)
+      return nil if lane.nil?
+      host = HostRegistry.current.type(type)
+      return host.value(lane) if host
+      case type
+      when 'bytea' then Bytea.new(lane.b)
+      when 'text' then lane.dup.force_encoding(Encoding::UTF_8)
+      else lane
+      end
+    end
+
     def call_one(argument)
       return call([argument]) unless @kernel
       @kernel.call(HostValues.copy(argument))

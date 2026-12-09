@@ -284,6 +284,9 @@ module JedNative
         return resolved if resolved.is_a?(Expression)
         return super(resolved, columns)
       when :call
+        if host_aggregate_name?(node[:name])
+          return compile_host_aggregate(node, columns) { |call| super(call, columns) }
+        end
         if host_function_name?(node[:name])
           resolved = compile_host_function_call(node, columns)
           return resolved if resolved
@@ -451,7 +454,82 @@ module JedNative
 
     # The MIN/MAX fold over host values compares each input with the running extreme, metered as
     # GREATEST/LEAST meter theirs (cost.md "Aggregate folds").
+    # --- host aggregates (extensibility.md §4.2.3) ------------------------------------------------------
+
+    def host_aggregate_name?(name)
+      aggregates = host_registry.aggregates
+      !aggregates.empty? && aggregates.key?(name.to_s.downcase)
+    end
+
+    # The aggregate a call's argument types select: an exact match, else the one candidate that an
+    # untyped literal or NULL argument can take.
+    def select_host_aggregate(name, types)
+      candidates = host_registry.aggregates.fetch(name.to_s.downcase, [])
+      exact = candidates.find { |aggregate| aggregate.args == types }
+      return exact if exact
+      loose = candidates.select do |aggregate|
+        aggregate.args.length == types.length &&
+          aggregate.args.zip(types).all? { |want, have| want == have || %w[unknown null].include?(have) || host_assignable_implicit?(have, want) }
+      end
+      loose.length == 1 ? loose.first : nil
+    end
+
+    def host_assignable_implicit?(source, target)
+      cast = registered_cast(source, target)
+      cast && cast.context == :implicit
+    end
+
+    # A host aggregate call compiles as a built-in count over its arguments (every clause count takes:
+    # FILTER, DISTINCT, ORDER BY, OVER) and then names the host aggregate; a built-in aggregate of the
+    # name wins an exact signature (sum(i64) stays the built-in).
+    def compile_host_aggregate(node, columns)
+      name = node[:name].to_s.downcase
+      args = node[:args] || []
+      if node[:within_group]
+        raise Error.new('42883', "function #{name} does not exist")
+      end
+      if args.empty? || args.any? { |arg| arg.is_a?(Hash) && arg[:kind] == :star }
+        return yield(node) if FunctionCatalog::SIGNATURES.key?(name) || Functions::AGGREGATES.include?(name)
+        raise Error.new('42883', "function #{name}(*) does not exist")
+      end
+      if Functions::AGGREGATES.include?(name) || AggregateCatalog::EXTRA_AGGREGATES.include?(name)
+        begin
+          return yield(node)
+        rescue Error => error
+          raise unless %w[42883 42804].include?(error.sqlstate)
+        end
+      end
+      compiled = args.map { |arg| compile(arg, columns) }
+      types = compiled.each_with_index.map { |expression, index| untyped_string_node?(args[index]) ? 'unknown' : expression.type }
+      aggregate = select_host_aggregate(name, types)
+      unless aggregate
+        raise Error.new('42883', "function #{name}(#{compiled.map(&:type).join(', ')}) does not exist")
+      end
+      converted = compiled.each_with_index.map do |expression, index|
+        want = aggregate.args[index]
+        if untyped_string_node?(args[index])
+          Expression.new(kind: :literal, type: want, value: cast_value(args[index][:value], want, source_type: 'text'), extra: { kind: :literal })
+        elsif expression.type == want then expression
+        elsif %w[unknown null].include?(expression.type)
+          expression.kind == :literal ? Expression.new(kind: :literal, type: want, value: expression.value.nil? ? nil : cast_value(expression.value, want, source_type: 'text'), extra: { kind: :literal }) : expression
+        else host_unify_conversion(expression, want)
+        end
+      end
+      resolved = converted.map { |expression| { kind: :resolved_expression, expression: expression } }
+      first = converted.first.equal?(compiled.first) && !host_subquery_node?(args.first) ? args.first : { kind: :resolved_expression, expression: converted.first }
+      expression = yield(node.merge(name: 'count', args: [first]))
+      expression.value = name
+      expression.type = aggregate.result
+      expression.args = converted if converted.length > 1
+      expression.extra = (expression.extra || {}).merge(host_aggregate: aggregate)
+      expression.extra[:aggregate_cache_id] = node.object_id if expression.extra.key?(:aggregate_cache_id)
+      expression.extra[:window_id] = node.object_id if expression.extra.key?(:window_id)
+      _ = resolved
+      expression
+    end
+
     def compute_aggregate(expression, group)
+      return host_fold_aggregate(expression, group) if expression.extra.is_a?(Hash) && expression.extra[:host_aggregate]
       name = expression.value
       argument = expression.args&.first
       unless %w[min max].include?(name) && argument && host_scalar_type?(argument.type) && !expression.extra[:within_group]
@@ -470,6 +548,58 @@ module JedNative
         extreme = value if name == 'min' ? comparison.negative? : comparison.positive?
       end
       extreme
+    end
+
+    # The strict-transition fold (extensibility.md §4.2.3): a NULL argument skips the row; with no
+    # initial state the first passing row's first argument is the state; a NULL state stays NULL.
+    def host_fold_aggregate(expression, group)
+      aggregate = expression.extra[:host_aggregate]
+      rows = aggregate_inputs(expression, group)
+      state = aggregate.initial
+      started = !state.nil?
+      dead = false
+      rows.each do |values|
+        next if values.any?(&:nil?)
+        next if dead
+        unless started
+          state = values.first
+          started = true
+          next
+        end
+        aggregate.cost.times { charge } if aggregate.cost.positive?
+        state = host_aggregate_step(aggregate, state, values)
+        dead = true if state.nil?
+      end
+      return nil if state.nil?
+      return host_bind_lane(aggregate.result, state) unless aggregate.final
+      host_bind_lane(aggregate.result, aggregate.final.call(host_aggregate_copy(state)))
+    end
+
+    def host_aggregate_step(aggregate, state, values)
+      result = if aggregate.lane_step
+                 begin
+                   aggregate.lane_step.call(host_aggregate_copy(state), values.map { |value| [HostFunction.lane_of(value)] })
+                 rescue HostLaneError => failure
+                   raise failure.error.is_a?(Error) ? failure.error : Error.new('22000', failure.message)
+                 end
+               else
+                 aggregate.step.call(host_aggregate_copy(state), values.map { |value| HostValues.copy(value) })
+               end
+      host_bind_lane(aggregate.state, result)
+    end
+
+    def host_aggregate_copy(value) = HostValues.copy(value)
+
+    # A host kernel's result bound to its declared type: a host type's value from a lane, a built-in
+    # value as is (bytes as bytea, a string as text).
+    def host_bind_lane(type, value)
+      return nil if value.nil?
+      host = host_type(type)
+      if host
+        return host.value(value.lane) if value.is_a?(HostValue)
+        return host.value(value)
+      end
+      HostFunction.lane_result(type, value.is_a?(HostValue) ? value.lane : value)
     end
 
     def host_scalar_type?(type) = type.is_a?(String) && !type.end_with?('[]') && host_type?(type)
@@ -1296,6 +1426,19 @@ end
 JedNative::Engine.prepend(JedNative::HostEngine)
 
 module JedNative
+  # A host aggregate's name is an aggregate's wherever the current environment registers it.
+  module HostAggregateNames
+    def aggregate?(name)
+      super || begin
+        aggregates = HostRegistry.current.aggregates
+        !aggregates.empty? && aggregates.key?(name.to_s.downcase)
+      end
+    end
+  end
+  Functions.singleton_class.prepend(HostAggregateNames)
+end
+
+module JedNative
   # Statement typing (the metadata pass) of host constructs reads the compiled expression's type, and
   # a bare string literal beside an adopting type is read as that type (host-types.md §5.3).
   module HostBindings
@@ -1327,6 +1470,19 @@ module JedNative
         raise Error.new('42883', "operator does not exist: #{left.type} #{op} #{right.type}") unless operator
         operator.function.result
       when :call
+        if @engine.host_aggregate_name?(node[:name]) && !(node[:args] || []).empty?
+          types = (node[:args] || []).map { |arg| arg.is_a?(Hash) && arg[:kind] == :star ? nil : expression(arg, scope) }
+          unless types.include?(nil)
+            builtin = begin
+              super
+            rescue Error
+              nil
+            end
+            return builtin if builtin && !(builtin == 'unknown')
+            aggregate = @engine.select_host_aggregate(node[:name], types)
+            return aggregate.result if aggregate
+          end
+        end
         return super unless @engine.host_function_name?(node[:name])
         args = node[:args] || []
         return super if args.any? { |arg| arg[:kind] == :star || arg[:kind] == :param }
