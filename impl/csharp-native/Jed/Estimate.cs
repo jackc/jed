@@ -12,6 +12,10 @@ internal static partial class Estimate
         var numerator = (Int128)needed * Add(rows, 1); var denominator = (Int128)Add(survivors, 1);
         return (long)Int128.Min(rows, (numerator + denominator - 1) / denominator);
     }
+    // estimator.md §7: canonically equal literals de-duplicate. An interval literal is its
+    // fields, not its span, so '3 days' and '72:00:00' stay two entries.
+    private static string LiteralIdentity(SqlValue value) => !value.IsNull && value.Type.Kind == SqlKind.Interval
+        ? $"interval:{value.AsInterval().Months}:{value.AsInterval().Days}:{value.AsInterval().Micros}" : GroupExecution.Identity([value]);
     internal static long Scale(long count, long numerator, long denominator)
     {
         var value = (Int128)count * numerator;
@@ -53,7 +57,7 @@ internal static partial class Estimate
             foreach (var value in predicate.Args.Skip(1))
             {
                 if (value.Op == "constant" && !value.ParameterUnbound && value.Constant.IsNull) continue;
-                var identity = value.ParameterIndex > 0 ? "$" + value.ParameterIndex : value.Op == "constant" ? GroupExecution.Identity([value.Constant]) : null;
+                var identity = value.ParameterIndex > 0 ? "$" + value.ParameterIndex : value.Op == "constant" ? LiteralIdentity(value.Constant) : null;
                 if (identity is null || seen.Add(identity)) rows = Math.Min(count, Add(rows, Fraction(count, "equality")));
             }
             return rows;

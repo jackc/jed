@@ -52,6 +52,10 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
             var pages = access.EstimatedPages;
             if (streaming && access.Kind is AccessKind.Full or AccessKind.Primary or AccessKind.PrimaryIntervals && pulled != 0)
                 pages = Math.Min(pages, Math.Clamp(pulled, tree.Height, Math.Max(tree.Height, tree.NodeCount)));
+            // estimator.md §8.3: an unbounded secondary-index order walk prices the expected
+            // index prefix, clamp(pulled, index height, index nodes), not the whole index.
+            if (streaming && indexOrder && access.Btree is { Predicate: null } walk && pulled != 0)
+                pages = Math.Min(Math.Max(pulled, walk.Tree.Height), walk.Tree.NodeCount);
             if (pulled == 0) pages = 0;
             var fetch = access.Kind is AccessKind.Btree or AccessKind.Gin or AccessKind.Gist or AccessKind.IndexIntervals ? tree.Height + 1L + Costs.IndexFetch : 1;
             var cost = Estimate.Add(Estimate.Add(Estimate.Add(pages, access.EstimatedEntries), access.FetchCost(pulled)), Estimate.Multiply(pulled, Estimate.Add(fetch, filterNodes)));

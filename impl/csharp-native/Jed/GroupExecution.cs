@@ -52,8 +52,9 @@ internal static class GroupExecution
 
     internal static bool Lane(SelectPlan plan) => plan.Group is { Aggregates.Length: > 0 } group && !plan.Empty && plan.Access?.Kind is null or AccessKind.Full or AccessKind.Primary && !plan.Distinct && plan.DistinctOnCount == 0 && plan.Windows is null &&
         group.Sets is not { Length: > 1 } && group.GroupingColumns is not { Length: > 0 } &&
-        // memory.md §5.4: one integer key, a bare column or an allowlisted expression.
-        (group.Keys.Length == 0 || group.Keys is [var key] && key.Type.IsInteger() && (key.Op == "column" || AggregateLanePlan.DiscardSafe(key))) &&
+        // memory.md §5.4: one key of an integer layout class (the integers, date, time and the
+        // timestamps — layout-classes.md §3), a bare column or an allowlisted expression.
+        (group.Keys.Length == 0 || group.Keys is [var key] && (key.Type.IsInteger() || key.Type.Kind is SqlKind.Date or SqlKind.Time or SqlKind.Timestamp or SqlKind.Timestamptz) && (key.Op == "column" || AggregateLanePlan.DiscardSafe(key))) &&
         group.Aggregates.All(aggregate => aggregate.Name is "count" or "sum" or "avg" or "min" or "max" && !aggregate.Distinct &&
             aggregate.Filter is null && aggregate.Order is not { Length: > 0 } && aggregate.WithinOrder is null &&
             (aggregate.Name is not ("sum" or "avg") || aggregate.Argument?.Type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Decimal or SqlKind.F32 or SqlKind.F64) &&

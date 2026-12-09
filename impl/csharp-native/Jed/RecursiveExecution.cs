@@ -79,7 +79,7 @@ internal static class RecursiveExecution
         var seen = new HashSet<byte[]>(ByteKeyComparer.Instance); long seenBytes = 0;
         async ValueTask<List<SqlValue[]>> Collect(PreparedRelation source)
         {
-            var result = new List<SqlValue[]>();
+            var result = new List<SqlValue[]>(); var produced = new List<SqlValue[]>();
             if (source.Initialize is { } initialize) await initialize().ConfigureAwait(false);
             await foreach (var values in source.Rows.WithCancellation(cancellationToken).ConfigureAwait(false))
             {
@@ -100,13 +100,8 @@ internal static class RecursiveExecution
                     var added = expressions.Select(expression => Evaluate.Expr(expression, meter, row: row)).ToArray();
                     row = [.. row.Take(columns.Length), .. added]; meter.Checkpoint(cancellationToken);
                 }
-                if (!all)
-                {
-                    foreach (var value in row) GroupExecution.ChargeKey(value, meter);
-                    if (!seen.Add(GroupExecution.EncodedIdentity(row)))
-                    { if (source.MemoryOutput && meter.Memory.Enabled) meter.Memory.Release(MemorySize.RowBytes(values)); continue; }
-                    if (meter.Memory.Enabled) { var bytes = MemorySize.EntryBytes(row); meter.Memory.Reserve(bytes); seenBytes = Meter.Add(seenBytes, bytes); }
-                }
+                // memory.md §5.3: the term's rows are charged as it produces them; the scan
+                // copies it took are released when it finishes, before dedup runs below.
                 if (meter.Memory.Enabled)
                 {
                     var bytes = MemorySize.RowBytes(row);
@@ -117,6 +112,20 @@ internal static class RecursiveExecution
                         if (bytes > oldBytes) meter.Memory.Reserve(bytes - oldBytes); else meter.Memory.Release(oldBytes - bytes);
                     }
                 }
+                produced.Add(row);
+            }
+            // Rows in the order the term produced them: a duplicate is released at once; a kept
+            // row reserves its dedup entry, then its result copy, and is the next working table.
+            foreach (var row in produced)
+            {
+                if (!all)
+                {
+                    foreach (var value in row) GroupExecution.ChargeKey(value, meter);
+                    if (!seen.Add(GroupExecution.EncodedIdentity(row)))
+                    { if (meter.Memory.Enabled) meter.Memory.Release(MemorySize.RowBytes(row)); continue; }
+                    if (meter.Memory.Enabled) { var bytes = MemorySize.EntryBytes(row); meter.Memory.Reserve(bytes); seenBytes = Meter.Add(seenBytes, bytes); }
+                }
+                if (meter.Memory.Enabled) meter.Memory.Reserve(MemorySize.RowBytes(row));
                 result.Add(row);
             }
             return result;
@@ -130,7 +139,7 @@ internal static class RecursiveExecution
             working.Rows = await Collect(anchor).ConfigureAwait(false);
             while (working.Rows.Count != 0)
             {
-                foreach (var row in working.Rows) { meter.Memory.ReserveRow(row); yield return row.ToArray(); }
+                foreach (var row in working.Rows) yield return row.ToArray();
                 meter.Checkpoint(cancellationToken);
                 var next = await Collect(step).ConfigureAwait(false);
                 ReleaseRows(working.Rows); working.Rows = next;

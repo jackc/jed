@@ -281,6 +281,8 @@ internal static class ExplainPlanning
             if (bounded == 0) pulled = 0;
             var pages = pulled == 0 ? 0 : access.Kind is AccessKind.Full or AccessKind.Primary or AccessKind.PrimaryIntervals
                 ? Math.Min(access.EstimatedPages, Math.Max(input.ScanHeight, pulled))
+                : access is { Kind: AccessKind.Btree, Ordered: true, Btree: { Predicate: null } walk }
+                ? Math.Min(Math.Max(pulled, walk.Tree.Height), walk.Tree.NodeCount)
                 : access.EstimatedPages;
             var fetch = access.Kind is AccessKind.Btree or AccessKind.IndexIntervals or AccessKind.Gin or AccessKind.Gist ? input.ScanHeight + 1L + Costs.IndexFetch : 1;
             input.EstimatedRows = pulled;
