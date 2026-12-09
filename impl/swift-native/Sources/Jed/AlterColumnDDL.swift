@@ -37,7 +37,7 @@ internal enum AlterColumnDDL {
             }
         }
         if serial != nil || !identities.isEmpty {
-            guard case .scalar(let scalar) = descriptor.type, scalar.integerWidth != nil else { throw JedError("22023", "identity column type must be smallint, integer, or bigint") }
+            guard case .scalar(let scalar) = descriptor.type, scalar.integerWidth != nil, descriptor.domain == nil else { throw JedError("22023", "identity column type must be smallint, integer, or bigint") }
             let reserved = Set(syntax.constraints.compactMap { constraint -> SQLText? in
                 if case .unique = constraint.kind { return constraint.name }; return nil
             })

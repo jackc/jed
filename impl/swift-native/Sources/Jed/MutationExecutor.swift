@@ -24,12 +24,16 @@ internal enum MutationExecutor {
         let types: [TypeDescriptor]
         let store: TableStore
         let view: UpdatableView?
+        let namespace: TypeNamespace
+        /// Per-column domain check plans (domain.md §4), built on first use.
+        let domainPlans = DomainPlanCache()
         init(_ name: SQLName, snapshot: DomainSnapshot, tableOverride: CatalogTable? = nil, view: UpdatableView? = nil, domain: SQLText = DomainNames.main) throws {
             guard name.database == nil || name.database == domain,
                   let table = tableOverride ?? snapshot.catalog.tables.first(where: { $0.name == name.name }),
                   let store = snapshot.tables[name.name] else { throw JedError("42P01", "relation does not exist: \(name.name)").at(name.span.position) }
             self.table = table; self.store = store; self.view = view
             types = try snapshot.tableTypes(table)
+            namespace = snapshot.types
         }
         var visibleCount: Int { view?.layers.first?.columns.count ?? types.count }
         func columns(qualifier: SQLText? = nil, offset: Int = 0, qualifiedOnly: Bool = false, physical: Bool = false) -> [ExpressionColumn] {
@@ -69,8 +73,13 @@ internal enum MutationExecutor {
             return key
         }
         func coerce(_ value: SQLValue, expression: ResolvedExpression, column: Int, context: ExpressionContext) throws -> SQLValue {
-            do { return try AssignmentValues.store(value, expression: expression, to: types[column], context: context) }
+            let stored: SQLValue
+            do { stored = try AssignmentValues.store(value, expression: expression, to: types[column], context: context) }
             catch let error as JedError { throw error.storing(table: table.name, column: table.columns[column], type: types[column]) }
+            if let plan = try domainPlans.plan(column, type: types[column], namespace: namespace, context: context) {
+                try plan.apply(stored, context: context)
+            }
+            return stored
         }
         func validateNotNull(_ columns: [Int], value: (Int) throws -> SQLValue, context: ExpressionContext) throws {
             for column in columns where table.columns[column].notNull || table.primaryKey.contains(column) {
@@ -93,7 +102,14 @@ internal enum MutationExecutor {
     }
     static func defaultExpression(_ column: Int, relation: Relation, resolver: ExpressionResolver) throws -> ResolvedExpression {
         switch relation.table.columns[column].defaultValue {
-        case .none: return ResolvedExpression(type: relation.types[column], node: .constant(.null), position: 0)
+        case .none:
+            if case .direct(let name) = relation.types[column].domain, let domain = resolver.composites.domains[name],
+               let definition = domain.defaultExpression {
+                guard let syntax = definition.parsed else { throw JedError("XX003", "default expression of domain \(name) cannot be parsed") }
+                let oldColumns = resolver.columns; resolver.columns = []; defer { resolver.columns = oldColumns }
+                return try AssignmentValues.resolve(syntax, to: relation.types[column], resolver: resolver)
+            }
+            return ResolvedExpression(type: relation.types[column], node: .constant(.null), position: 0)
         case .constant(let value): return ResolvedExpression(type: relation.types[column], node: .constant(value), position: 0)
         case .expression(let definition):
             guard let syntax = definition.parsed else { throw JedError("XX003", "stored default expression cannot be parsed") }

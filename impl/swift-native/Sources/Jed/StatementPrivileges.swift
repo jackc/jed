@@ -65,7 +65,7 @@ internal final class StatementPrivileges {
         case .alterTable(let value): return temporary(value.name)
         case .alterView(let value): return temporary(value.name)
         case .alterSequence(let value): return temporary(value.name)
-        case .drop(let value) where value.object != "type": return value.names.contains(where: temporary)
+        case .drop(let value) where value.object != "type" && value.object != "domain": return value.names.contains(where: temporary)
         case .explain(_, let body): return targetsTemporaryDDL(body)
         default: return false
         }
@@ -80,7 +80,7 @@ internal final class StatementPrivileges {
             ddl = true; temporary = value.temporary
             if value.withData, let body = value.query { query(body, locals: locals) }
         case .createView(let value): ddl = true; temporary = value.temporary || value.name.database?.description == "temp"
-        case .createType, .alterType, .createSequence, .alterSequence, .createIndex, .alterTable, .alterView, .drop: ddl = true
+        case .createType, .alterType, .createDomain, .alterDomain, .createSequence, .alterSequence, .createIndex, .alterTable, .alterView, .drop: ddl = true
         case .analyze(let name, _): ddl = true; need(name, .select)
         case .reindex(let value):
             ddl = true

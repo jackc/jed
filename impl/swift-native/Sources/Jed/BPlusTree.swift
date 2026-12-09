@@ -230,6 +230,14 @@ internal struct BPlusTree: Sendable {
 
     /// `ALTER TYPE … ADD VALUE` grows an enum's label table (enum.md §4):
     /// the same nominal types with the new labels; nothing stored changes.
+    /// A domain rename changes only the declared names riding on the
+    /// descriptors; the erased layout is unchanged (domain.md §5).
+    mutating func refreshDomainNames(_ refreshed: [TypeDescriptor]) {
+        precondition(refreshed.count == types.count && zip(refreshed, types).allSatisfy {
+            var a = $0, b = $1; a.domain = nil; b.domain = nil; return a == b
+        })
+        types = refreshed
+    }
     mutating func refreshEnumLabels(_ refreshed: [TypeDescriptor]) {
         precondition(refreshed == types)
         types = refreshed

@@ -52,6 +52,7 @@ internal struct TableStore: Sendable {
         storage = Storage(tree: tree, nextRowID: nextRowID, pendingBytes: 0, pendingKeys: PendingKeyMap(), revision: StorageRevision())
     }
     mutating func refreshEnumLabels(_ types: [TypeDescriptor]) { tree.refreshEnumLabels(types) }
+    mutating func refreshDomainNames(_ types: [TypeDescriptor]) { tree.refreshDomainNames(types) }
     var count: Int64? { tree.count }
     func get(_ key: [UInt8]) throws -> PackedRecord? { try tree.get(key) }
     func cursor(lower: TreeBound? = nil, upper: TreeBound? = nil, descending: Bool = false) -> TreeCursor {

@@ -37,6 +37,9 @@ internal enum ExplainExpression {
             case .cast(let source, let target, _):
                 pieces = [.text("cast("), .node(source), .text(" as \(SystemRelationPlan.typeText(target)))")]
             case .convert(let source, _): pieces = [.node(source)]
+            case .domainCheck(let source, _):
+                if case .cast = source.node { pieces = [.node(source)] }
+                else { pieces = [.text("cast("), .node(source), .text(" as \(SystemRelationPlan.typeText(expression.type ?? TypeDescriptor(.scalar(.text)))))")] }
             case .unary(let op, let source): pieces = [.text("(\(op) "), .node(source), .text(")")]
             case .binary(let op, let a, let b, _), .rangeOperation(let op, let a, let b, _): pieces = binary(op, a, b)
             case .isNull(let source, let negated): pieces = [.text("("), .node(source), .text(negated ? " is not null)" : " is null)")]

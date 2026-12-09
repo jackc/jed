@@ -69,7 +69,7 @@ internal enum ExpressionCollation {
         case .cast(let child, let target, _):
             if target.textLimit != nil { return try combine([child], storage: storage) }
             return try derive(child, storage: storage)
-        case .convert(let child, _): return try derive(child, storage: storage)
+        case .convert(let child, _), .domainCheck(let child, _): return try derive(child, storage: storage)
         case .conditional(let branches, let fallback): return try combine(branches.map(\.1) + (fallback.map { [$0] } ?? []), storage: storage)
         case .coalesce(let values), .extreme(let values, _), .array(let values, _): return try combine(values, storage: storage)
         case .nullif(let a, let b, _): return try combine([a, b], storage: storage)

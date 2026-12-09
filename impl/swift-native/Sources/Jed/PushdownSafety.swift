@@ -7,6 +7,7 @@ internal enum PushdownSafety {
         case .constant(let value): if case .composite = value { return false }; return true
         case .cast(let source, let target, _), .convert(let source, let target):
             return value(source) && cast(source.type, target, fact: "traps") == false
+        case .domainCheck: return false
         case .call(let function):
             return function.hostID == nil && !FunctionResolver.strings(function.metadata.metadata, "arg_families").contains(where: { $0.hasPrefix("any") })
                 && function.metadata.metadata["traps"] == .boolean(false)
@@ -84,6 +85,7 @@ internal enum PushdownSafety {
         case .distinct(let a, let b, let type, let negated): result.node = .distinct(child(a), child(b), type, negated)
         case .cast(let input, let type, let mode): result.node = .cast(child(input), type, mode)
         case .convert(let input, let type): result.node = .convert(child(input), type)
+        case .domainCheck(let input, let plan): result.node = .domainCheck(child(input), plan)
         case .call(var function): function.arguments = function.arguments.map(child); result.node = .call(function)
         case .pattern(let pattern):
             result.node = .pattern(ResolvedPattern(subject: child(pattern.subject), pattern: child(pattern.pattern),

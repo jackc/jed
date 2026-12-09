@@ -30,6 +30,7 @@ internal enum ConstantFolding {
                 output.node = .constant(converted)
             }
             return output
+        case .domainCheck(let source, let plan): output.node = .domainCheck(f(source), plan)
         case .unary(let op, let source): output.node = .unary(op, f(source))
         case .binary(let op, let a, let b, let type): output.node = .binary(op, f(a), f(b), type)
         case .isNull(let source, let negated): output.node = .isNull(f(source), negated)

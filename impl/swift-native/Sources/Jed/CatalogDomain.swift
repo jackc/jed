@@ -28,6 +28,27 @@ internal enum CatalogDomain {
         let permitted = temporary ? (settings.options.allowTemporaryDDL ?? settings.options.allowDDL) : settings.options.allowDDL
         guard permitted else { throw JedError("42501", "DDL is not permitted in this session") }
     }
+    /// A domain lives in main's catalog, so an attached table cannot use one
+    /// (domain.md §1, attached-databases.md §8).
+    static func refuseMainTypes(_ statement: SQLStatement, snapshot: DomainSnapshot, settings: SessionSettings) throws {
+        guard DomainNames.isAttachment(settings.targetDomain), let main = settings.domains?.snapshots[DomainNames.main] else { return }
+        var types: [SQLTypeSyntax] = []
+        switch statement {
+        case .createTable(let value): types = value.columns.map(\.type)
+        case .alterTable(let value):
+            for action in value.actions {
+                switch action {
+                case .addColumn(let column, _): types.append(column.type)
+                case .setType(_, let type, _): types.append(type)
+                default: break
+                }
+            }
+        default: return
+        }
+        for type in types where main.types.domains[type.name] != nil && !snapshot.types.contains(name: type.name) {
+            throw JedError("0A000", "domain columns are not supported on an attached table")
+        }
+    }
     static func validateTable(_ table: CatalogTable, sequences: [CatalogSequence] = [],
                               settings: SessionSettings, types: TypeNamespace) throws {
         let attached = DomainNames.isAttachment(settings.targetDomain)

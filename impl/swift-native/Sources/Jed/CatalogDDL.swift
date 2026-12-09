@@ -15,15 +15,22 @@ internal enum CatalogDDL {
             case .alterView: command = "ALTER VIEW"
             case .alterSequence: command = "ALTER SEQUENCE"
             case .alterTable: command = "ALTER TABLE"
-            case .drop(let drop) where ["type", "table", "index", "sequence", "view"].contains(drop.object): command = "DROP " + drop.object.uppercased()
+            case .drop(let drop) where ["type", "domain", "table", "index", "sequence", "view"].contains(drop.object): command = "DROP " + drop.object.uppercased()
+            case .createDomain: command = "CREATE DOMAIN"
+            case .alterDomain: command = "ALTER DOMAIN"
             default: return nil
             }
             try CatalogDomain.requireDDL(settings, statement: statement)
+            try CatalogDomain.refuseMainTypes(statement, snapshot: snapshot, settings: settings)
             var work = snapshot
             if settings.targetDomain == DomainNames.temporary, let main = settings.domains?.snapshots[DomainNames.main] { try work.borrow(main) }
             switch statement {
             case .createType(let definition): try createType(definition, snapshot: &work, settings: settings)
             case .alterType(let definition): try alterType(definition, snapshot: &work, settings: settings)
+            case .createDomain(let definition):
+                try DomainTypeDDL.create(definition, source: source, snapshot: &work, settings: settings, context: context)
+            case .alterDomain(let definition):
+                try DomainTypeDDL.alter(definition, source: source, snapshot: &work, settings: settings, context: context)
             case .createTable(let definition):
                 try createTable(definition, source: source, snapshot: &work, settings: settings, context: context)
             case .createIndex(let definition):
@@ -206,7 +213,7 @@ internal enum CatalogDDL {
                 }
             }
             if serial != nil || !identities.isEmpty {
-                guard case .scalar(let scalar) = descriptor.type, scalar.integerWidth != nil else {
+                guard case .scalar(let scalar) = descriptor.type, scalar.integerWidth != nil, descriptor.domain == nil else {
                     throw JedError("22023", "identity column type must be smallint, integer, or bigint")
                 }
                 let identity = identities.first
@@ -372,6 +379,12 @@ internal enum CatalogDDL {
         try CatalogExpressionPolicy.validate(expression, isDefault: true)
         var literal = expression
         while case .parenthesized(let inner) = literal.kind { literal = inner }
+        if target.domain != nil {
+            // A default on a domain column is always an expression default
+            // (domain.md §7); an explicit NULL masks the domain's default.
+            _ = try AssignmentValues.resolve(expression, to: target, resolver: resolver, assignmentPosition: 0)
+            return .expression(try CatalogSQL.expression(expression, source: source))
+        }
         if case .null = literal.kind { return nil }
         if case .array = target.type { throw JedError("0A000", "array columns support only DEFAULT NULL") }
         if case .range = target.type { throw JedError("0A000", "range columns support only DEFAULT NULL") }
@@ -425,36 +438,49 @@ internal enum CatalogDDL {
     private static func drop(_ definition: SQLDrop, snapshot: inout DomainSnapshot, settings: SessionSettings) throws {
         var targets: Set<SQLText> = []
         let relations = CatalogSQL.relationNames(snapshot.catalog)
+        let typeLike = definition.object == "type" || definition.object == "domain"
         for input in definition.names {
             if definition.object == "table" { try SystemRelationPlan.rejectTarget(input.name, dropping: true) }
             let name = try CatalogDomain.name(input, settings: settings)
-            let exists = definition.object == "type" ? snapshot.types[name] != nil || snapshot.types.enums[name] != nil : snapshot.catalog.tables.contains { $0.name == name }
+            let isDomain = snapshot.types.domains[name] != nil
+            let exists: Bool
+            switch definition.object {
+            case "type": exists = snapshot.types[name] != nil || snapshot.types.enums[name] != nil || isDomain
+            case "domain":
+                if !isDomain && (snapshot.types[name] != nil || snapshot.types.enums[name] != nil) { throw JedError("42809", "\"\(name)\" is not a domain") }
+                exists = isDomain
+            default: exists = snapshot.catalog.tables.contains { $0.name == name }
+            }
             if exists { targets.insert(name) }
             else if definition.object == "table" && relations.contains(name) { throw JedError("42809", "\(name) is not a table") }
-            else if !definition.ifExists { throw JedError(definition.object == "type" ? "42704" : "42P01", "\(definition.object) does not exist: \(name)") }
+            else if !definition.ifExists { throw JedError(typeLike ? "42704" : "42P01", typeLike ? "type \"\(name)\" does not exist" : "\(definition.object) does not exist: \(name)") }
         }
         if targets.isEmpty { return }
         var image = snapshot.catalog
         func references(_ type: CatalogType) -> Bool {
             switch type {
-            case .composite(let name), .enumType(let name): targets.contains(name)
+            case .composite(let name), .enumType(let name), .domain(let name): targets.contains(name)
             case .array(let element): references(element)
             default: false
             }
         }
-        if definition.object == "type" {
+        if typeLike {
             let used = image.composites.contains { !targets.contains($0.name) && $0.fields.contains { references($0.type.type) } }
                 || image.tables.contains { $0.columns.contains { references($0.type.type) } }
-                || image.domains.contains { references($0.base.type) }
-            let temporaryUse = settings.domains?.snapshots[DomainNames.temporary]?.catalog.tables.contains {
+                || image.domains.contains { !targets.contains($0.name) && references($0.base.type) }
+            let temporary = settings.targetDomain == DomainNames.temporary ? nil : settings.domains?.snapshots[DomainNames.temporary]?.catalog
+            let temporaryUse = temporary?.tables.contains {
                 $0.columns.contains { references($0.type.type) }
             } ?? false
             if used || temporaryUse { throw JedError(definition.cascade ? "0A000" : "2BP01", "cannot drop type because other objects depend on it") }
+            if let dependent = StoredTypeReferences.firstDependent(on: targets, image: image, temporary: temporary, skippingDomains: targets) {
+                throw JedError(definition.cascade ? "0A000" : "2BP01", "cannot drop type because \(dependent) depends on it")
+            }
         } else {
             let dependent = image.tables.contains { !targets.contains($0.name) && $0.foreignKeys.contains { targets.contains($0.referencedTable) } }
             if dependent && !definition.cascade { throw JedError("2BP01", "cannot drop table because other objects depend on it").hinted(DependencyDiagnostics.cascade) }
         }
-        let dependencyKind: UInt8 = definition.object == "table" ? 0 : 3
+        let dependencyKind: UInt8 = typeLike ? 3 : 0
         var views: Set<SQLText> = []
         var changed = true
         while changed {
@@ -467,9 +493,10 @@ internal enum CatalogDDL {
             }
         }
         image.views.removeAll { views.contains($0.name) }
-        if definition.object == "type" {
+        if typeLike {
             image.composites.removeAll { targets.contains($0.name) }
             image.enums.removeAll { targets.contains($0.name) }
+            image.domains.removeAll { targets.contains($0.name) }
         }
         else {
             for table in image.tables where targets.contains(table.name) {

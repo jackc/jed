@@ -54,7 +54,20 @@ internal enum ViewDefinition {
         for column in plan.columns {
             let type = column.type ?? TypeDescriptor(.scalar(.text))
             addType(type.type)
+            switch type.domain {
+            case .direct(let name), .element(let name): add(3, name)
+            case nil: break
+            }
         }
+        // Every user-defined type the body names as a type: a cast target or
+        // a typed literal (composite.md §7, views.md §6.2).
+        try ViewSyntax.walk(query, expression: { expression in
+            switch expression.kind {
+            case .cast(_, let type), .typedString(let type, _):
+                if snapshot.types.contains(name: type.name) { add(3, type.name) }
+            default: break
+            }
+        })
         var edits: [(SQLSourceSpan, [UInt8])] = []
         struct Binding {
             var label: SQLText?

@@ -7,7 +7,7 @@ internal enum AlterColumnType {
         if ExpressionCollation.collatable(target.type) { target.collation = image.collations.first(where: \.isDefault)?.name }
         if table.primaryKey.contains(ordinal) { try KeyEncoding.validateType(target.type) }
         if old.identity != nil {
-            guard case .scalar(let scalar) = target.type, scalar.integerWidth != nil else {
+            guard case .scalar(let scalar) = target.type, scalar.integerWidth != nil, target.domain == nil else {
                 throw JedError("22023", "identity column type must be smallint, integer, or bigint")
             }
         }
@@ -21,12 +21,23 @@ internal enum AlterColumnType {
         case .constant(let value):
             // Resolve through a typed column, preserving the ordinary explicit
             // cast charge even though the saved default value is a constant.
-            let cast = try resolver.resolve(SQLExpression(kind: .cast(column, syntax), span: syntax.span, position: syntax.span.position))
+            var cast = try resolver.resolve(SQLExpression(kind: .cast(column, syntax), span: syntax.span, position: syntax.span.position))
+            // A domain target converts the constant to its erased base; the
+            // domain's constraints apply when the default is applied (domain.md §4).
+            if case .domainCheck(let inner, _) = cast.node { cast = inner }
             let meter = CostMeter(limit: context.meter.limit, lifetime: context.meter.lifetime,
                 resources: context.meter.resources, cancellation: context.meter.cancellation)
             var execution = ExpressionContext(meter: meter, timezone: context.scalar.timezone, column: { _ in value })
             execution.scalar = context.scalar; execution.scalar.meter = meter; execution.collatedKey = context.collatedKey
-            replacement.defaultValue = .constant(try execution.evaluate(cast))
+            let converted = try execution.evaluate(cast)
+            if target.domain != nil || { if case .enumType = target.type { return true }; return false }() {
+                // An enum or domain column keeps no constant default: the
+                // converted value becomes its literal's expression default.
+                var base = target; base.domain = nil
+                replacement.defaultValue = converted.isNull ? nil : .expression(CatalogExpression(try ViewOptions.literal(converted, type: base)))
+            } else {
+                replacement.defaultValue = .constant(converted)
+            }
             preparationCost = saturatingAdd(preparationCost, meter.accrued)
         case .expression(let stored):
             guard let parsed = stored.parsed else { throw JedError("XX003", "stored default expression cannot be parsed") }

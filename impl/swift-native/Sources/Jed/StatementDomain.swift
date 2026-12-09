@@ -29,7 +29,8 @@ internal enum StatementDomain {
             if value.withData, let query = value.query { try nested(.query(query)) }
         case .createView(let value): append(try ViewDomain.created(value, domains: domains))
         case .createType(let value): try created(value.name)
-        case .alterType: append(DomainNames.main)
+        case .alterType, .alterDomain: append(DomainNames.main)
+        case .createDomain(let value): try created(value.name)
         case .createSequence(let value): try created(value.name)
         case .createIndex(let value): try existing(value.table)
         case .alterTable(let value): try existing(value.name)
@@ -38,7 +39,7 @@ internal enum StatementDomain {
         case .analyze(let name, _): try existing(name)
         case .reindex(let value):
             if let name = value.name { try existing(name) } else { append(DomainNames.main) }
-        case .drop(let value) where value.object == "type": append(DomainNames.main)
+        case .drop(let value) where value.object == "type" || value.object == "domain": append(DomainNames.main)
         case .drop(let value): for name in value.names { try existing(name) }
         case .with, .query:
             if let part = WritableCTEPlan.extract(statement) {

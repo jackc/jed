@@ -163,8 +163,16 @@ internal struct TypeDirectory: Sendable {
 
 /// Typmod packing (format.md *Type reference*, *Typmods*).
 extension CatalogTypeUse {
-    var packedTypmod: Int32 {
+    /// The scalar a typmod applies to: the type itself or an array's element.
+    private var typmodScalar: CatalogType? {
         switch type {
+        case .scalar: type
+        case .array(.scalar(let scalar)): .scalar(scalar)
+        default: nil
+        }
+    }
+    var packedTypmod: Int32 {
+        switch typmodScalar {
         case .scalar(.text): return textLimit.map { Int32($0) } ?? -1
         case .scalar(.decimal):
             guard let decimal else { return -1 }
@@ -181,7 +189,7 @@ extension CatalogTypeUse {
     mutating func unpackTypmod(_ typmod: Int32) throws {
         guard typmod != -1 else { return }
         guard typmod >= 0 else { throw JedError.corruption("a typmod below -1") }
-        switch type {
+        switch typmodScalar {
         case .scalar(.text):
             guard typmod >= 1, typmod <= 10_485_760 else { throw JedError.corruption("invalid varchar limit") }
             textLimit = Int(typmod)

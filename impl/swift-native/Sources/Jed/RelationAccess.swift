@@ -99,6 +99,8 @@ internal enum RelationAccess {
             guard let value = child(value) else { return nil }; result.node = .convert(value, type)
         case .cast(let value, let type, let mode):
             guard let value = child(value) else { return nil }; result.node = .cast(value, type, mode)
+        case .domainCheck(let value, let plan):
+            guard let value = child(value) else { return nil }; result.node = .domainCheck(value, plan)
         case .unary(let op, let value):
             guard let value = child(value) else { return nil }; result.node = .unary(op, value)
         case .isNull(let value, let negated):

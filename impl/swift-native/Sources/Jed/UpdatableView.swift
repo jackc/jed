@@ -222,6 +222,7 @@ internal struct UpdatableView {
         case .binary(let operation, let a, let b, let type):
             output.node = .binary(operation, scanExpression(a, level: level), scanExpression(b, level: level), type)
         case .convert(let value, let type): output.node = .convert(scanExpression(value, level: level), type)
+        case .domainCheck(let value, let plan): output.node = .domainCheck(scanExpression(value, level: level), plan)
         default: break
         }
         return output

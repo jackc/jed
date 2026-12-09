@@ -21,7 +21,14 @@ internal enum AlterRowRewrite {
             return .append(column, type, try AssignmentValues.resolve(syntax, to: type, resolver: resolver))
         }
         switch column.defaultValue {
-        case .none: expression = ResolvedExpression(type: type, node: .constant(.null), position: 0)
+        case .none:
+            if case .direct(let name) = type.domain, let definition = snapshot.types.domains[name]?.defaultExpression {
+                guard let syntax = definition.parsed else { throw JedError("XX003", "default expression of domain \(name) cannot be parsed") }
+                let resolver = try CatalogDDL.resolver(snapshot: snapshot, settings: settings, context: context)
+                expression = try AssignmentValues.resolve(syntax, to: type, resolver: resolver)
+            } else {
+                expression = ResolvedExpression(type: type, node: .constant(.null), position: 0)
+            }
         case .constant(let value): expression = ResolvedExpression(type: type, node: .constant(value), position: 0)
         case .expression(let definition):
             guard let syntax = definition.parsed else { throw JedError("XX003", "stored default expression cannot be parsed") }
@@ -39,6 +46,7 @@ internal enum AlterRowRewrite {
         var allocation = TableStore(tree: BPlusTree(codec: original.tree.codec, types: types, pool: original.tree.pool, layout: .table(types: types, primaryKey: table.primaryKey)),
                                     nextRowID: rekey && table.primaryKey.isEmpty ? 0 : original.nextRowID)
         var rows: [Row] = [], keys: Set<[UInt8]> = []
+        let plans = DomainPlanCache()
         let compression = CostMeter(resources: context.meter.resources, cancellation: context.meter.cancellation)
         try ScanCost.charge(original, touched: Array(original.tree.types.indices), meter: context.meter)
         var cursor = original.cursor(); defer { cursor.close() }
@@ -46,12 +54,16 @@ internal enum AlterRowRewrite {
             try context.meter.step(); context.meter.charge(1)
             let source = ScanRecord(record, types: original.tree.types, pager: original.tree.pool?.pager)
             var values = try original.tree.types.indices.map { try source.value($0) }
-            for step in steps {
+            for (stepIndex, step) in steps.enumerated() {
                 switch step {
                 case .append(let column, let type, let expression):
                     var execution = context; let stable = values
                     execution.column = { stable[$0] }
                     let value = try AssignmentValues.store(execution.evaluate(expression), expression: expression, to: type, context: context)
+                    // Each existing row's new value is checked (domain.md §4).
+                    if let plan = try plans.plan(stepIndex, type: type, namespace: snapshot.types, context: context) {
+                        try plan.apply(value, context: context)
+                    }
                     if column.notNull && value.isNull { throw JedError("23502", "column \(column.name) contains null values").object(table: table.name, column: column.name) }
                     values.append(value)
                 case .remove(let ordinal): values.remove(at: ordinal)

@@ -5,12 +5,12 @@ internal extension CatalogDDL {
                         settings: SessionSettings, context: ExpressionContext, meter: CostMeter,
                         requireWritable: (SQLText) throws -> Void) throws -> CommandTag? {
         if case .drop(let definition) = statement,
-           ["table", "view", "index", "sequence", "type"].contains(definition.object) {
+           ["table", "view", "index", "sequence", "type", "domain"].contains(definition.object) {
             return try dropDomains(definition, source: source, working: &working, settings: settings,
                                    context: context, meter: meter, requireWritable: requireWritable)
         }
         switch statement {
-        case .createType, .alterType, .createTable, .createIndex, .createSequence, .createView, .alterView, .alterSequence, .alterTable: break
+        case .createType, .alterType, .createDomain, .alterDomain, .createTable, .createIndex, .createSequence, .createView, .alterView, .alterSequence, .alterTable: break
         default: return nil
         }
         let owner = settings.targetDomain
@@ -48,7 +48,8 @@ internal extension CatalogDDL {
         for owner in owners { try requireWritable(owner) }
         var groups: [SQLText: [SQLName]] = [:], targets: Set<DropKey> = []
         for input in definition.names {
-            let owner = definition.object == "type" ? DomainNames.main : try working.relation(input).name
+            let typeLike = definition.object == "type" || definition.object == "domain"
+            let owner = typeLike ? DomainNames.main : try working.relation(input).name
             let snapshot = try working.snapshot(owner), image = snapshot.catalog
             var scoped = settings; scoped.targetDomain = owner
             let name = try CatalogDomain.name(input, settings: scoped)
@@ -58,7 +59,12 @@ internal extension CatalogDDL {
             case "table": exists = image.tables.contains { $0.name == name }
             case "view": exists = image.views.contains { $0.name == name }
             case "sequence": exists = image.sequences.contains { $0.name == name }
-            case "type": exists = image.composites.contains { $0.name == name } || image.enums.contains { $0.name == name }
+            case "type": exists = image.composites.contains { $0.name == name } || image.enums.contains { $0.name == name } || image.domains.contains { $0.name == name }
+            case "domain":
+                exists = image.domains.contains { $0.name == name }
+                if !exists && (image.composites.contains { $0.name == name } || image.enums.contains { $0.name == name }) {
+                    throw JedError("42809", "\"\(name)\" is not a domain")
+                }
             default:
                 let table = image.tables.first { $0.indexes.contains { $0.name == name } }
                 let index = table?.indexes.first { $0.name == name }
@@ -72,8 +78,8 @@ internal extension CatalogDDL {
                     throw JedError("42809", "\(name) is not a \(definition.object)")
                 }
                 if !definition.ifExists {
-                    throw JedError(definition.object == "type" || definition.object == "index" ? "42704" : "42P01",
-                                   "\(definition.object) does not exist: \(name)")
+                    throw JedError(typeLike || definition.object == "index" ? "42704" : "42P01",
+                                   typeLike ? "type \"\(name)\" does not exist" : "\(definition.object) does not exist: \(name)")
                 }
                 continue
             }
@@ -139,7 +145,7 @@ internal extension CatalogDDL {
                 let depends = view.dependencies.contains { dependency in
                     if dependency.kind == 1, removedViews.contains(where: { $0.name == dependency.name && visible($0.owner, from: owner) }) { return true }
                     if dependency.kind == 2, droppedSequences.contains(where: { $0.name == dependency.name && visible($0.owner, from: owner) }) { return true }
-                    let kind: UInt8? = definition.object == "table" ? 0 : definition.object == "type" ? 3 : nil
+                    let kind: UInt8? = definition.object == "table" ? 0 : ["type", "domain"].contains(definition.object) ? 3 : nil
                     return dependency.kind == kind && targets.contains { $0.name == dependency.name && visible($0.owner, from: owner) }
                 }
                 if depends {

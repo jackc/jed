@@ -59,8 +59,10 @@ internal enum CatalogCodec {
         switch code {
         case 26:
             let scalar = try dir.scalar(at: r.u16()), typmod = try r.i32()
+            let outer = use.type
             use.type = .scalar(scalar)
             try use.unpackTypmod(typmod)
+            use.type = outer
             return .scalar(scalar)
         case 14: return .composite(try short(&r))
         case 21: return .enumType(try short(&r))

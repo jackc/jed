@@ -213,6 +213,7 @@ internal indirect enum SQLStatement: Sendable {
     case query(SQLQuery), with(SQLWith, SQLStatement)
     case createTable(SQLCreateTable), alterTable(SQLAlterTable)
     case createIndex(SQLCreateIndex), createType(SQLCreateType), alterType(SQLAlterType)
+    case createDomain(SQLCreateDomain), alterDomain(SQLAlterDomain)
     case createSequence(SQLCreateSequence), alterSequence(SQLAlterSequence)
     case createView(SQLCreateView), alterView(SQLAlterView)
     case drop(SQLDrop), reindex(SQLReindex), analyze(SQLName, columns: [SQLText])
@@ -283,6 +284,33 @@ internal struct SQLCreateType: Sendable {
     var fields: [SQLColumnDefinition]
     /// `AS ENUM (…)` labels (enum.md §1); nil for a composite type.
     var enumLabels: [SQLText]? = nil
+}
+/// `CREATE DOMAIN` (domain.md §1): clauses in written order.
+internal struct SQLCreateDomain: Sendable {
+    var name: SQLName
+    var base: SQLTypeSyntax
+    var collations: [SQLText] = []
+    var defaults: [SQLExpression] = []
+    var constraints: [SQLDomainConstraint] = []
+}
+internal struct SQLDomainConstraint: Sendable {
+    enum Kind: Sendable { case notNull, null, check(SQLExpression) }
+    var name: SQLText?
+    var kind: Kind
+    var notValid = false
+}
+internal struct SQLAlterDomain: Sendable {
+    enum Action: Sendable {
+        case setDefault(SQLExpression), dropDefault, setNotNull, dropNotNull
+        case addConstraint(SQLDomainConstraint)
+        case dropConstraint(SQLText, ifExists: Bool)
+        case renameConstraint(SQLText, SQLText)
+        case validateConstraint(SQLText)
+        case rename(SQLText)
+        case unsupported
+    }
+    var name: SQLName
+    var action: Action
 }
 /// `ALTER TYPE name ADD VALUE …` (enum.md §1.1); a nil label is any other
 /// ALTER TYPE form, which is 0A000 after the type is found.

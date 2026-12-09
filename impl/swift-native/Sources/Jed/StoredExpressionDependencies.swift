@@ -53,7 +53,8 @@ internal enum StoredExpressionDependencies {
     }
     static func children(_ expression: ResolvedExpression) -> [ResolvedExpression] {
         switch expression.node {
-        case .cast(let value, _, _), .convert(let value, _), .unary(_, let value), .isNull(let value, _), .field(let value, _): return [value]
+        case .cast(let value, _, _), .convert(let value, _), .unary(_, let value), .isNull(let value, _), .field(let value, _),
+             .domainCheck(let value, _): return [value]
         case .binary(_, let a, let b, _), .distinct(let a, let b, _, _), .nullif(let a, let b, _),
              .rangeOperation(_, let a, let b, _), .quantified(_, _, let a, let b, _): return [a, b]
         case .conditional(let arms, let fallback): return arms.flatMap { [$0.0, $0.1] } + (fallback.map { [$0] } ?? [])

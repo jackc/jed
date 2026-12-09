@@ -45,6 +45,8 @@ internal final class ExpressionResolver {
     }
     var scalar: ScalarCasts.Context
     var hostFunctions: [HostFunctionSignature] = []
+    /// Nested domain check compiles (domain.md §3: bounded at 32).
+    var domainPlanDepth = 0
     var unicode = UnicodeDatabase()
     var storageCollation = false
     var referencedColumns: Set<Int> = []
@@ -190,7 +192,9 @@ internal final class ExpressionResolver {
         case .currentDate: return result(TypeDescriptor(.scalar(.date)), .currentDate)
         case .typedString(let target, let text):
             let type = try TypeRules.resolve(target, composites: composites)
-            return try literalInput(text, type: type, position: syntax.position)
+            let base = try literalInput(text, type: type, position: syntax.position)
+            guard DomainChecks.involved(type), let plan = try domainPlan(type) else { return base }
+            return ResolvedExpression(type: type, node: .domainCheck(base, plan), position: base.position)
         default: throw JedError("XX000", "invalid expression resolver dispatch")
         }
     }
@@ -445,7 +449,12 @@ internal final class ExpressionResolver {
     /// A constructor cast is a typed ROW whose fields are ordinary explicit
     /// casts. It adds no synthetic outer operation or dynamic record coercion.
     private func explicitCast(_ source: SQLExpression, to type: TypeDescriptor) throws -> ResolvedExpression {
-        if case .parenthesized(let child) = source.kind { return try explicitCast(child, to: type) }
+        let base = try explicitCastBase(source, to: type)
+        guard DomainChecks.involved(type), let plan = try domainPlan(type) else { return base }
+        return ResolvedExpression(type: type, node: .domainCheck(base, plan), position: base.position)
+    }
+    private func explicitCastBase(_ source: SQLExpression, to type: TypeDescriptor) throws -> ResolvedExpression {
+        if case .parenthesized(let child) = source.kind { return try explicitCastBase(child, to: type) }
         func result(_ type: TypeDescriptor?, _ node: ResolvedExpression.Node) -> ResolvedExpression {
             ResolvedExpression(type: type, node: node, position: source.position)
         }
@@ -460,7 +469,7 @@ internal final class ExpressionResolver {
         }
         if case .composite(let composite) = type.type, case .row(let fields) = source.kind {
             guard fields.count == composite.fields.count else { throw JedError("42846", "cannot cast type record to \(composite.name)") }
-            let children = try zip(fields, composite.fields).map { try finishCollation(explicitCast($0, to: $1.descriptor)) }
+            let children = try zip(fields, composite.fields).map { try finishCollation(explicitCastBase($0, to: $1.descriptor)) }
             return result(type, .row(children))
         }
         let hint: TypeDescriptor?

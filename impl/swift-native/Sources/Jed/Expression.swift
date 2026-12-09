@@ -84,6 +84,9 @@ internal struct ResolvedExpression {
         case quantified(String, all: Bool, ResolvedExpression, ResolvedExpression, TypeDescriptor)
         case json(ResolvedJSONExpression)
         case pattern(ResolvedPattern)
+        /// A cast to a type with domains in it: the operand, then the plan
+        /// (domain.md §3, §4.6). Renders and costs as its operand.
+        case domainCheck(ResolvedExpression, DomainCheckPlan)
     }
 }
 
@@ -248,6 +251,11 @@ internal struct ExpressionContext {
             return parameters[index - 1]
         case .convert(let source, let target):
             return try convert(evaluate(source), from: source.type?.type, to: target)
+        case .domainCheck(let source, let plan):
+            if case .cast = source.node {} else { meter.charge(1); try meter.step() }
+            let value = try evaluate(source)
+            try plan.apply(value, context: self)
+            return value
         case .binary(let op, let left, let right, _):
             meter.charge(1); try meter.step()
             return try evaluateBinary(op, left, right, expression)
@@ -267,7 +275,7 @@ internal struct ExpressionContext {
             return try evaluateContainer(expression)
         case .json, .pattern, .call:
             return try evaluateDelegated(expression)
-        case .constant, .column, .parameter, .convert, .outerColumn, .subquery, .binary: throw JedError("XX000", "invalid expression dispatch")
+        case .constant, .column, .parameter, .convert, .outerColumn, .subquery, .binary, .domainCheck: throw JedError("XX000", "invalid expression dispatch")
         }
     }
 

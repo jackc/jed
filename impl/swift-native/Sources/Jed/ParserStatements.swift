@@ -26,6 +26,7 @@ extension SQLParser {
             if eat("table") { return .alterTable(try alterTable()) }
             if eat("view") { return .alterView(try alterView()) }
             if eat("sequence") { return .alterSequence(try alterSequence()) }
+            if eat("domain") { return .alterDomain(try alterDomain()) }
             if eat("type") {
                 let name = try qualifiedName()
                 guard word() == "add" && word(1) == "value" else {
@@ -72,6 +73,64 @@ extension SQLParser {
         guard word() == "if" && word(1) == "exists" else { return false }
         advance(); advance(); return true
     }
+    func createDomain() throws -> SQLCreateDomain {
+        let name = try qualifiedName(); eat("as")
+        var domain = SQLCreateDomain(name: name, base: try typeSyntax())
+        while true {
+            if eat("collate") { domain.collations.append(try quotedCollation()); continue }
+            if eat("default") { domain.defaults.append(try expression()); continue }
+            if word() == "constraint" || word() == "not" || word() == "null" || word() == "check" {
+                let constraint = try domainConstraint()
+                if constraint.notValid { throw syntax("NOT VALID is not allowed in CREATE DOMAIN") }
+                domain.constraints.append(constraint); continue
+            }
+            break
+        }
+        return domain
+    }
+    func domainConstraint() throws -> SQLDomainConstraint {
+        let name = try eat("constraint") ? identifier() : nil
+        var constraint: SQLDomainConstraint
+        if eat("not") { try expect("null"); constraint = SQLDomainConstraint(name: name, kind: .notNull) }
+        else if eat("null") { constraint = SQLDomainConstraint(name: name, kind: .null) }
+        else {
+            try expect("check"); try expectSymbol("(")
+            let value = try expression(); try expectSymbol(")")
+            constraint = SQLDomainConstraint(name: name, kind: .check(value))
+        }
+        if word() == "not" && word(1) == "valid" { advance(); advance(); constraint.notValid = true }
+        return constraint
+    }
+    func alterDomain() throws -> SQLAlterDomain {
+        let name = try qualifiedName()
+        let action: SQLAlterDomain.Action
+        if eat("set") {
+            if eat("default") { action = .setDefault(try expression()) }
+            else if eat("not") { try expect("null"); action = .setNotNull }
+            else { action = .unsupported; while !symbol(";") && peek().kind != .end { advance() } }
+        } else if eat("drop") {
+            if eat("default") { action = .dropDefault }
+            else if eat("not") { try expect("null"); action = .dropNotNull }
+            else {
+                try expect("constraint")
+                let skip = try ifExists(), constraint = try identifier()
+                _ = cascade()
+                action = .dropConstraint(constraint, ifExists: skip)
+            }
+        } else if eat("add") {
+            action = .addConstraint(try domainConstraint())
+        } else if eat("rename") {
+            if eat("constraint") {
+                let old = try identifier(); try expect("to"); action = .renameConstraint(old, try identifier())
+            } else { try expect("to"); action = .rename(try identifier()) }
+        } else if eat("validate") {
+            try expect("constraint"); action = .validateConstraint(try identifier())
+        } else {
+            action = .unsupported
+            while !symbol(";") && peek().kind != .end { advance() }
+        }
+        return SQLAlterDomain(name: name, action: action)
+    }
     func stringLiteral() throws -> SQLText {
         guard case .string(let value) = peek().kind else { throw syntax("expected a string literal") }
         advance(); return value
@@ -81,6 +140,7 @@ extension SQLParser {
         try expect("create")
         if eat("unique") { try expect("index"); return .createIndex(try createIndex(unique: true)) }
         if eat("index") { return .createIndex(try createIndex(unique: false)) }
+        if eat("domain") { return .createDomain(try createDomain()) }
         if eat("type") {
             let name = try qualifiedName(); try expect("as")
             if eat("enum") {
@@ -340,7 +400,7 @@ extension SQLParser {
     func drop() throws -> SQLDrop {
         try expect("drop")
         let object = word()
-        guard ["table", "view", "index", "sequence", "type"].contains(object) else { throw syntax("expected keyword 'table'") }
+        guard ["table", "view", "index", "sequence", "type", "domain"].contains(object) else { throw syntax("expected keyword 'table'") }
         advance()
         let skip = try object == "index" ? false : ifExists()
         var names = [try qualifiedName()]

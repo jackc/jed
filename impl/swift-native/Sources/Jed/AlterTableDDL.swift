@@ -125,8 +125,8 @@ extension CatalogDDL {
                 }
                 table.columns[ordinal].notNull = enabled
             case .addIdentity(let name, let identity):
-                let ordinal = try column(name), target = try table.columns[ordinal].type.resolve(snapshot.types).type
-                guard case .scalar(let scalar) = target, scalar.integerWidth != nil else { throw JedError("22023", "identity column type must be smallint, integer, or bigint") }
+                let ordinal = try column(name), resolvedTarget = try table.columns[ordinal].type.resolve(snapshot.types), target = resolvedTarget.type
+                guard case .scalar(let scalar) = target, scalar.integerWidth != nil, resolvedTarget.domain == nil else { throw JedError("22023", "identity column type must be smallint, integer, or bigint") }
                 let sequence = try SequenceDefinition.owned(table: table.name, column: name, ordinal: ordinal,
                     type: scalar, options: identity.options, taken: CatalogSQL.relationNames(image), composites: snapshot.types)
                 guard table.columns[ordinal].notNull, table.columns[ordinal].identity == nil, table.columns[ordinal].defaultValue == nil else {

@@ -186,6 +186,11 @@ internal struct SystemRelationPlan {
         }
     }
     static func typeText(_ type: TypeDescriptor) -> String {
+        switch type.domain {
+        case .direct(let name): return name.description
+        case .element(let name): return name.description + "[]"
+        case nil: break
+        }
         switch type.type {
         case .array(let element): return typeText(ContainerText.elementDescriptor(type, element: element)) + "[]"
         case .scalar(.text) where type.textLimit != nil: return "varchar(\(type.textLimit!))"
