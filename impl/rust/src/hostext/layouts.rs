@@ -17,8 +17,9 @@
 //! 1–2, §3.1 item 3; extensibility.md §4.2.4) — and twelve functions naming engine kernels instead
 //! of callbacks, four of them bound to operators (builtin-registration.md §3.2 item 5, D3;
 //! extensibility.md §4.2.5) — and generic signatures (§3.1 items 1–2, extensibility.md §4.2.6) and
-//! call notation: named parameters, defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7). It
-//! has no PostgreSQL counterpart.
+//! call notation: named parameters, defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7) —
+//! and typed kernels, a prepare hook and VARIADIC "any" (§3.2 items 3–4, extensibility.md §4.2.8).
+//! It has no PostgreSQL counterpart.
 //!
 //! ```
 //! let env = jed::hostext::layouts::register(jed::Environment::builder())?.build();
@@ -28,7 +29,8 @@
 use crate::{
     CastContext, EngineError, EnvironmentBuilder, HostAggregate, HostBatchKernel, HostClass,
     HostContext, HostFunction, HostIntClass, HostKernel, HostLaneKernel, HostOperator, HostType,
-    HostTypeHandle, Lane, LaneError, LaneOut, Result, Selectivity, SqlState, Value, Volatility,
+    HostTypeHandle, Lane, LaneError, LaneOut, PreparedState, Result, Selectivity, SqlState,
+    TypeInfo, TypeKind, Value, Volatility,
 };
 
 /// The component identity recorded for every type and function.
@@ -766,8 +768,8 @@ fn component_of(name: &str, args: &[&str]) -> String {
 /// built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`, `ord64 ## ord64` (ord_near),
 /// ord_heavy (declared cost 25), the six lane-kernel functions, the six aggregates, the seven
 /// context functions, the twelve engine-kernel functions with their four operators, the thirteen
-/// generic-signature functions ([`signature_functions`]) and the nine call-notation functions
-/// ([`notation_functions`]) to `b`.
+/// generic-signature functions ([`signature_functions`]), the nine call-notation functions
+/// ([`notation_functions`]) and the five typed functions ([`typed_functions`]) to `b`.
 pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     let ints = [
         ("ord16", HostIntClass::Int16),
@@ -1184,7 +1186,175 @@ pub fn register(mut b: EnvironmentBuilder) -> Result<EnvironmentBuilder> {
     for f in notation_functions() {
         b = b.register_function(f)?;
     }
+    for f in typed_functions() {
+        b = b.register_function(f)?;
+    }
     Ok(b)
+}
+
+/// The host functions whose kernels read their call's types or a prepared state
+/// (builtin-registration.md §3.2 items 3–4, §3.1 item 4; extensibility.md §4.2.8), registered last
+/// in this order, all immutable with their component identities:
+///
+/// - `describe(anyelement) → text`, non-strict: the argument's type as [`describe_type`] renders
+///   it;
+/// - `zero_of(anyelement) → anyelement`, non-strict: the zero of the call's result type (0, 0.0,
+///   false, the empty string), NULL for any other type;
+/// - `any_type("any") → text`, non-strict: the argument's type name;
+/// - `join_any(sep text, VARIADIC "any") → text`, non-strict: each variadic argument rendered as its
+///   value's text, `::` and its type's name, joined by sep — through the VARIADIC keyword, each
+///   element of the array with the element type — and NULL when sep (or the VARIADIC array) is
+///   NULL;
+/// - `matches(text, text) → boolean`, strict: whether the subject contains one of the pattern's
+///   `|`-separated alternatives. Compiling a pattern charges 10 units and fails on an empty
+///   alternative (`2201B`); a prepare hook compiles a constant pattern once, and the kernel compiles
+///   a non-constant one per call.
+fn typed_functions() -> Vec<HostFunction> {
+    fn text(v: &Value) -> &str {
+        match v {
+            Value::Text(s) => s.as_str(),
+            _ => "",
+        }
+    }
+    fn render(v: &Value, t: TypeInfo<'_>) -> String {
+        format!("{}::{}", v.render(), t.name())
+    }
+    let f = |name: &'static str, args: &[&'static str], result: &'static str, k: HostKernel| {
+        HostFunction::new(name, args.to_vec(), result, k)
+            .volatility(Volatility::Immutable)
+            .component_id(component_of(name, args))
+    };
+    vec![
+        f(
+            "describe",
+            &["anyelement"],
+            "text",
+            Box::new(|ctx, _a| Ok(Value::Text(describe_type(ctx.arg_type(0))))),
+        )
+        .strict(false),
+        f(
+            "zero_of",
+            &["anyelement"],
+            "anyelement",
+            Box::new(|ctx, _a| Ok(zero_of(ctx.result_type()))),
+        )
+        .strict(false),
+        f(
+            "any_type",
+            &["any"],
+            "text",
+            Box::new(|ctx, _a| Ok(Value::Text(ctx.arg_type(0).name().to_string()))),
+        )
+        .strict(false),
+        f(
+            "join_any",
+            &["text", "any"],
+            "text",
+            Box::new(|ctx, a| {
+                if matches!(a[0], Value::Null) {
+                    return Ok(Value::Null);
+                }
+                let mut parts: Vec<String> = Vec::new();
+                if ctx.variadic() {
+                    // The VARIADIC keyword passed one array: its elements are the values.
+                    let Value::Array(arr) = &a[1] else {
+                        return Ok(Value::Null);
+                    };
+                    let elem = ctx.arg_type(1).elem();
+                    for e in &arr.elements {
+                        parts.push(render(e, elem));
+                    }
+                } else {
+                    for (i, v) in a.iter().enumerate().skip(1) {
+                        parts.push(render(v, ctx.arg_type(i)));
+                    }
+                }
+                Ok(Value::Text(parts.join(text(&a[0]))))
+            }),
+        )
+        .param_names(&["sep", ""])
+        .variadic()
+        .strict(false),
+        f(
+            "matches",
+            &["text", "text"],
+            "boolean",
+            Box::new(|ctx, a| {
+                let compiled;
+                let alts: &[String] =
+                    match ctx.prepared().and_then(|p| p.downcast_ref::<Vec<String>>()) {
+                        Some(alts) => alts,
+                        None => {
+                            compiled = compile_pattern(ctx, text(&a[1]))?;
+                            &compiled
+                        }
+                    };
+                let subject = text(&a[0]);
+                Ok(Value::Bool(
+                    alts.iter().any(|alt| subject.contains(alt.as_str())),
+                ))
+            }),
+        )
+        .prepare(Box::new(|ctx| {
+            let pattern = match ctx.const_arg(1) {
+                Some(Value::Text(p)) => p.clone(),
+                _ => return Ok(None),
+            };
+            let alts = compile_pattern(ctx, &pattern)?;
+            Ok(Some(Box::new(alts) as PreparedState))
+        })),
+    ]
+}
+
+/// `matches`' pattern compilation: its `|`-separated alternatives, charging 10 units; an empty
+/// alternative is `2201B`.
+fn compile_pattern(ctx: &mut HostContext<'_>, pattern: &str) -> Result<Vec<String>> {
+    ctx.charge(10)?;
+    let alts: Vec<String> = pattern.split('|').map(str::to_string).collect();
+    if alts.iter().any(String::is_empty) {
+        return Err(EngineError::new(
+            SqlState::InvalidRegularExpression,
+            "invalid pattern: empty alternative",
+        ));
+    }
+    Ok(alts)
+}
+
+/// A type as `describe` reports it: a scalar's name (a host type's followed by `@` and its
+/// component identity), an array's or range's name and its element type in angle brackets, an
+/// enum's name and labels in braces, and a composite's name and fields in parentheses.
+fn describe_type(t: TypeInfo<'_>) -> String {
+    match t.kind() {
+        TypeKind::Array | TypeKind::Range => {
+            format!("{}<{}>", t.name(), describe_type(t.elem()))
+        }
+        TypeKind::Composite => {
+            let parts: Vec<String> = (0..t.num_fields())
+                .map(|i| format!("{} {}", t.field_name(i), describe_type(t.field_type(i))))
+                .collect();
+            format!("{}({})", t.name(), parts.join(", "))
+        }
+        TypeKind::Enum => {
+            let labels: Vec<&str> = (0..t.num_labels()).map(|i| t.label(i)).collect();
+            format!("{}{{{}}}", t.name(), labels.join(","))
+        }
+        _ => match t.component_id() {
+            "" => t.name().to_string(),
+            c => format!("{}@{c}", t.name()),
+        },
+    }
+}
+
+/// `zero_of`'s value: the zero of an integer, float, boolean or text type, NULL for any other.
+fn zero_of(t: TypeInfo<'_>) -> Value {
+    match t.name() {
+        "i16" | "i32" | "i64" => Value::Int(0),
+        "f32" => Value::Float32(0.0),
+        "f64" => Value::Float64(0.0),
+        "boolean" => Value::Bool(false),
+        "text" => Value::Text(String::new()),
+        _ => Value::Null,
+    }
 }
 
 /// The host functions with named parameters, defaults and a VARIADIC parameter

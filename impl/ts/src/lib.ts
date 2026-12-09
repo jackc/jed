@@ -1140,6 +1140,9 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // Host functions with named parameters, defaults and VARIADIC, and bare literals adapting into
   // container slots (builtin-registration.md §3.1 items 4–5, extensibility.md §4.2.7).
   "host.call_notation",
+  // Typed kernels, prepare hooks and VARIADIC "any" (builtin-registration.md §3.2 items 3–4, §3.1
+  // item 4, extensibility.md §4.2.8).
+  "host.typed_kernels",
   // The `# attach: <name>` directive attaches a fresh empty read-write in-memory database to the
   // running handle before the records run, so the corpus can populate + join across attachments
   // (spec/design/attached-databases.md §6). In-memory attachments cannot survive the disk reopen, so
@@ -1268,6 +1271,11 @@ export { engineKernels } from "./engine_kernel.ts";
 export type { EngineKernelInfo, EngineKernelSlot } from "./engine_kernel.ts";
 // The host kernel call context (extensibility.md §4.2.4): every kernel's first parameter.
 export type { HostContext } from "./host_context.ts";
+// Typed kernels and prepare hooks (extensibility.md §4.2.8): a call's resolved types as a kernel reads
+// them (HostContext.argType / resultType), and HostFunctionSpec.prepare.
+export { TypeInfo } from "./host_typeinfo.ts";
+export type { TypeKind } from "./host_typeinfo.ts";
+export type { HostPrepare } from "./host_prepare.ts";
 // Lane kernels (extensibility.md §4.2.1 "Lane kernels"): a host function over typed columns.
 export { HostLaneError } from "./host_lane.ts";
 export type { FixedLane, HostLaneKernel, Lane, LaneOut, VarLane } from "./host_lane.ts";

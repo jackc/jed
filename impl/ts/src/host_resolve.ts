@@ -51,6 +51,8 @@ import {
   BYTEA_HOST,
 } from "./host_type.ts";
 import { hostTypmodIn, hostTypmodNode } from "./host_typmod.ts";
+import { prepareHostCall } from "./host_prepare.ts";
+import { callInfoOf } from "./host_typeinfo.ts";
 import { genericResult, NO_SIG } from "./host_signature.ts";
 import {
   callForms,
@@ -177,7 +179,15 @@ export function hostCallNode(
       fn.rule.kind === "sameAs"
         ? sigResolved(fn.argTypes[fn.rule.arg]!)
         : genericResult(fn, null, null);
-    return genericHostCallNode(reg, id, label, args, fn.argTypes, result);
+    return genericHostCallNode(
+      reg,
+      id,
+      label,
+      args,
+      fn.argTypes,
+      fn.argTypes.map(sigResolved),
+      result,
+    );
   }
   return {
     node: {
@@ -194,20 +204,23 @@ export function hostCallNode(
       operator: op ? reg.operatorOf(label, id) : null,
       strict: fn.strict,
       coll: null,
+      info: fn.staticInfo,
     },
     type: sigResolved(fn.result),
   };
 }
 
 // genericHostCallNode builds the call node of generic host function id (extensibility.md §4.2.6) for
-// one call: argSigs are the per-call types its arguments convert to and result the type its rule
-// decided, which the kernel's result is checked against.
+// one call: argSigs are the per-call types its arguments convert to, argTypes the types its kernel
+// receives them as (HostContext.argType), and result the type its rule decided, which the kernel's
+// result is checked against.
 export function genericHostCallNode(
   reg: HostFunctions,
   id: number,
   label: string,
   args: RExpr[],
   argSigs: readonly HostSig[],
+  argTypes: readonly ResolvedType[],
   result: ResolvedType,
 ): { node: RExpr; type: ResolvedType } {
   const fn = reg.functionAt(id);
@@ -227,6 +240,7 @@ export function genericHostCallNode(
       strict: fn.strict,
       coll: null,
       res: result,
+      info: callInfoOf(argTypes, result),
     },
     type: result,
   };
@@ -277,6 +291,18 @@ export function hostCastNode(reg: HostFunctions, c: HostCastEntry, arg: RExpr): 
   const node = hostCallNode(reg, c.fn, reg.functionAt(c.fn).name, [arg], false).node;
   (node as RExpr & { kind: "hostFunc" }).strict = true;
   return node;
+}
+
+// completeHostCall finishes host call node r of a call or operator whose arguments are args as
+// written: its input collation, then its prepare hook (host_prepare.ts), which may read it.
+export function completeHostCall(
+  scope: Scope,
+  params: ParamTypes | null,
+  r: RExpr,
+  args: readonly Expr[],
+): void {
+  noteHostInputCollation(scope, r, args);
+  prepareHostCall(scope, params, r);
 }
 
 // noteHostInputCollation records host call node r's input collation (HostContext.collation): the
@@ -406,7 +432,9 @@ function resolveHostOperatorCall(
   const exact = hostExactMatch(reg, ids, tys);
   if (exact !== null) {
     noteHostCall(params, reg, exact);
-    return hostCallNode(reg, exact, sym, rargs, true);
+    const r = hostCallNode(reg, exact, sym, rargs, true);
+    completeHostCall(scope, params, r.node, args);
+    return r;
   }
   // PostgreSQL's operator rule: an unknown-typed operand (a bare string literal, NULL or $N) is
   // first assumed to have the other operand's type, and an exact match on that wins before any
@@ -425,7 +453,9 @@ function resolveHostOperatorCall(
       rargs[i] = r.node;
       tys[i] = r.type;
       noteHostCall(params, reg, id);
-      return hostCallNode(reg, id, sym, rargs, true);
+      const call = hostCallNode(reg, id, sym, rargs, true);
+      completeHostCall(scope, params, call.node, args);
+      return call;
     }
   }
   const forms = plainForms(reg, ids);
@@ -815,7 +845,7 @@ export function resolveHostFunctionCall(
   }
   const exact = hostExactSigMatch(formSigs(forms), formIndexes(forms), tys);
   if (exact !== null)
-    return finishHostCall(scope, e.name, forms[exact]!, rargs, null, false, params);
+    return finishHostCall(scope, e.name, forms[exact]!, rargs, null, false, params, e.args);
   const coerced = resolveCoercedHostCall(
     scope,
     e.name,

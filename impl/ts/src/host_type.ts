@@ -1577,6 +1577,7 @@ export const POLYMORPHIC_TYPE_NAMES: readonly string[] = [
   "anycompatiblearray",
   "anyrange",
   "anyenum",
+  "any",
 ];
 
 // builtinTypeName reports whether name is a built-in type name or alias.
@@ -2346,6 +2347,7 @@ type FnSig = {
   result: HostSig;
   ekernel?: object | null;
   slots?: readonly object[] | null;
+  prepare?: unknown;
 };
 
 // concreteFn reports a function a cast or operator may bind: one of concrete scalar types.
@@ -2391,6 +2393,14 @@ export function registerHostCast(
     throw engineError(
       "feature_not_supported",
       `function ${c.function} names an engine kernel, which cannot back a registered cast yet`,
+    );
+  }
+  if ((functions[fn]!.prepare ?? null) !== null) {
+    // A cast is applied where no call is resolved as a call (extensibility.md §4.2.8): its prepare
+    // hook would have nowhere to run.
+    throw engineError(
+      "feature_not_supported",
+      `function ${c.function} has a prepare hook, which cannot back a registered cast`,
     );
   }
   if (

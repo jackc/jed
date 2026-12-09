@@ -358,6 +358,19 @@ pub type HostLaneKernel = Box<
         + Sync,
 >;
 
+/// The state a prepare hook returns ([`HostFunction::prepare`]), which every kernel call of the
+/// prepared call reads through [`HostContext::prepared`] (downcast to its type).
+pub type PreparedState = Box<dyn std::any::Any + Send + Sync>;
+
+/// A host function's prepare hook ([`HostFunction::prepare`]). It runs once when a call of the
+/// function is resolved, with the context describing the call: [`HostContext::num_args`],
+/// [`HostContext::arg_type`] and [`HostContext::result_type`] give its types and
+/// [`HostContext::const_arg`] the arguments the call passes as constants. It returns the state
+/// every kernel call of this call reads through [`HostContext::prepared`] (`None`: no state). The
+/// context is valid only during the hook.
+pub type HostPrepare =
+    Box<dyn Fn(&mut HostContext<'_>) -> Result<Option<PreparedState>> + Send + Sync>;
+
 /// One registered host scalar function (extensibility.md §4.2). Built with [`HostFunction::new`]
 /// (safe defaults: `Volatile`, unit cost) and refined with the builder setters.
 pub struct HostFunction {
@@ -428,6 +441,16 @@ pub struct HostFunction {
     pub(crate) defaults: Vec<Value>,
     pub(crate) variadic: bool,
     pub(crate) var_elem: Option<crate::executor::GenSlot>,
+    /// A VARIADIC `"any"` last parameter (extensibility.md §4.2.8): a spread passes each trailing
+    /// argument as its own kernel argument, of its own type, not collected in an array. Set at
+    /// registration.
+    pub(crate) variadic_any: bool,
+    /// The prepare hook ([`prepare`](Self::prepare)), or `None`.
+    pub(crate) prepare: Option<HostPrepare>,
+    /// A concrete function's declared types as its calls' kernels read them
+    /// ([`HostContext::arg_type`]), shared by every call without types or prepared state of its
+    /// own; `None` for a generic function. Built at registration.
+    pub(crate) static_types: Option<std::sync::Arc<crate::executor::HostCallTypes>>,
 }
 
 /// The kernel a host registered — any shape serves every evaluation (§4.2.1): a single-row kernel
@@ -592,6 +615,9 @@ impl HostFunction {
             defaults: Vec::new(),
             variadic: false,
             var_elem: None,
+            variadic_any: false,
+            prepare: None,
+            static_types: None,
         }
     }
 
@@ -688,11 +714,36 @@ impl HostFunction {
     /// (`T[]`, `anyarray` or `anycompatiblearray`), and a call passes it either as one or more
     /// trailing arguments of its element type, which the engine collects into an array of their
     /// bound element type — `f(1, 2, 3)` — or, with the VARIADIC keyword before the last argument,
-    /// as an array directly — `f(VARIADIC ARRAY[1, 2, 3])`. A VARIADIC parameter that is not an
-    /// array, or a function with no parameter, fails at registration with SQLSTATE `42P13`. A call
-    /// in named notation does not reach a variadic function.
+    /// as an array directly — `f(VARIADIC ARRAY[1, 2, 3])`. The parameter may instead be `"any"`
+    /// (VARIADIC `"any"`): a call passes one or more trailing arguments, each to the kernel as its
+    /// own argument of its own type, unconverted ([`HostContext::arg_type`]), or with the keyword
+    /// one array, which [`HostContext::variadic`] reports. A VARIADIC parameter that is neither, or
+    /// a function with no parameter, fails at registration with SQLSTATE `42P13`. A call in named
+    /// notation does not reach a variadic function.
     pub fn variadic(mut self) -> Self {
         self.variadic = true;
+        self
+    }
+
+    /// Give the function a prepare hook: PostgreSQL's `fn_extra`, made deterministic. The hook runs
+    /// once when a call of the function is resolved — once per statement execution — with the
+    /// call's resolved types and the arguments it passes as constants ([`HostContext::const_arg`];
+    /// a column, an expression or a bind parameter is absent), and the state it returns is what
+    /// every kernel call of that call reads through [`HostContext::prepared`]: a pattern compiled
+    /// once instead of per row, a parsed path, a resolved zone.
+    ///
+    /// The hook is part of the function: it must be a deterministic function of the call's types
+    /// and constants. It may charge the statement's meter through its context (counted as it runs,
+    /// and charged to the statement once, when the call is first evaluated; a call never evaluated
+    /// charges nothing) and read the session time zone and the input collation as the function's
+    /// volatility permits. It cannot reserve scalar bytes or read the transaction clock or the
+    /// random source (`0A000`): those belong where the statement's evaluation reaches the call. An
+    /// error it returns is not raised at resolve: it is the call's error where execution first
+    /// reaches the call, so a call no row reaches raises nothing, as a constant-pattern error does
+    /// in PostgreSQL. A function naming an engine kernel cannot have a prepare hook (`22023`), nor
+    /// can one that backs a registered cast (`0A000`).
+    pub fn prepare(mut self, hook: HostPrepare) -> Self {
+        self.prepare = Some(hook);
         self
     }
 
@@ -1068,7 +1119,7 @@ impl HostFunction {
 /// `f64` one. Integer widths share one value form, so integer widening needs nothing. The kernel only
 /// ever sees values of its call's types: a function's declared types, or for a generic function the
 /// types its call's binding decided (the placeholder converts nothing).
-fn coerce_sig_arg(slot: &SigType, v: Value) -> Value {
+pub(crate) fn coerce_sig_arg(slot: &SigType, v: Value) -> Value {
     match (slot, v) {
         (SigType::Scalar(ScalarType::Decimal), Value::Int(n)) => {
             Value::Decimal(crate::decimal::Decimal::from_i64(n))
@@ -1459,6 +1510,15 @@ impl ExtensionRegistry {
             f.ekernel = Some(crate::engine_kernel::resolve_engine_kernel(
                 &mut f, &kernel,
             )?);
+            if f.prepare.is_some() {
+                return Err(EngineError::new(
+                    SqlState::InvalidParameterValue,
+                    format!(
+                        "host function {}: a function naming an engine kernel cannot have a prepare hook",
+                        f.name
+                    ),
+                ));
+            }
         }
         // The call notation: names, defaults and VARIADIC (extensibility.md §4.2.7).
         crate::executor::resolve_call_notation(&self.hosts, &mut f)?;
@@ -1478,6 +1538,18 @@ impl ExtensionRegistry {
                     f.name
                 ),
             ));
+        }
+        // A concrete function's types, which every call of it shares (extensibility.md §4.2.8).
+        if f.generic.is_none() {
+            let args: Vec<crate::executor::ResolvedType> = f
+                .arg_types
+                .iter()
+                .map(|t| crate::executor::hosts_resolved(&self.hosts, t))
+                .collect();
+            let result = crate::executor::hosts_resolved(&self.hosts, &f.result);
+            f.static_types = Some(std::sync::Arc::new(crate::executor::HostCallTypes::of(
+                &args, &result,
+            )));
         }
         self.result_entries.push(self.result_entry(&f.result));
         self.functions.push(std::sync::Arc::new(f));
@@ -1714,6 +1786,16 @@ impl ExtensionRegistry {
                 SqlState::FeatureNotSupported,
                 format!(
                     "function {function} names an engine kernel, which cannot back a registered cast yet"
+                ),
+            ));
+        }
+        if self.functions[func].prepare.is_some() {
+            // A cast is applied where no call is resolved as a call (extensibility.md §4.2.8): its
+            // prepare hook would have nowhere to run.
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!(
+                    "function {function} has a prepare hook, which cannot back a registered cast"
                 ),
             ));
         }

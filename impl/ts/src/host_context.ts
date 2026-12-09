@@ -13,11 +13,13 @@
 import { cancellationCheckpoint } from "./cancel.ts";
 import type { Meter } from "./cost.ts";
 import { COSTS } from "./costs.ts";
-import { engineError } from "./errors.ts";
+import { type EngineError, engineError } from "./errors.ts";
 import { INDETERMINATE_COLLATION } from "./error_hint.ts";
 import type { Engine } from "./executor.ts";
 import type { HostFuncEntry, Volatility } from "./extension.ts";
 import type { HostAggEntry } from "./host_aggregate.ts";
+import type { HostPrepareCall } from "./host_prepare.ts";
+import { type HostCallInfo, type TypeInfo, UNKNOWN_TYPE_INFO } from "./host_typeinfo.ts";
 import type { StmtRng } from "./seam.ts";
 import { floorDivBig, offsetAtRef } from "./timezone.ts";
 import type { Value } from "./value.ts";
@@ -66,6 +68,12 @@ export class HostContext {
   private agg: HostAggEntry | null = null;
   // The call's input collation, recorded on the call node at resolve; null for none.
   private coll: HostInputColl | null = null;
+  // The call's types, VARIADIC-keyword flag and prepared state (host_typeinfo.ts), from the call node
+  // or the function's registration; null for an aggregate.
+  private info: HostCallInfo | null = null;
+  // Set while a prepare hook runs at resolve (host_prepare.ts): the call's constant arguments, and
+  // the inputs a prepare may not read.
+  private prep: HostPrepareCall | null = null;
   // speculative marks a call the batch prefetch makes ahead of replay (extensibility.md §4.2.1): a
   // charge, a reservation, a time-zone read (which charges), a first transaction-clock read or a
   // random draw would happen at a different point than in the one-row evaluation, so it abandons
@@ -77,13 +85,16 @@ export class HostContext {
   private failed: unknown = null;
   private hasFailed = false;
 
-  // bindFunc readies the context for one call of host function fn under meter m (engine-internal).
+  // bindFunc readies the context for one call of host function fn under meter m: info is the call's
+  // types and prepared state (the call node's, or fn.staticInfo for a call with none of its own)
+  // (engine-internal).
   bindFunc(
     fn: HostFuncEntry,
     exec: Engine | null,
     rng: StmtRng | null,
     m: Meter | null,
     coll: HostInputColl | null,
+    info: HostCallInfo | null,
     speculative: boolean,
   ): void {
     this.meter = m;
@@ -92,6 +103,8 @@ export class HostContext {
     this.fn = fn;
     this.agg = null;
     this.coll = coll;
+    this.info = info;
+    this.prep = null;
     this.speculative = speculative;
     this.abandoned = false;
     this.failed = null;
@@ -107,10 +120,27 @@ export class HostContext {
     this.fn = null;
     this.agg = agg;
     this.coll = null;
+    this.info = null;
+    this.prep = null;
     this.speculative = false;
     this.abandoned = false;
     this.failed = null;
     this.hasFailed = false;
+  }
+
+  // bindPrepare readies the context for host function fn's prepare hook at resolve (host_prepare.ts):
+  // the call's types in info, its constant arguments in call, its charges counted on m
+  // (engine-internal).
+  bindPrepare(
+    fn: HostFuncEntry,
+    exec: Engine,
+    m: Meter,
+    coll: HostInputColl | null,
+    info: HostCallInfo,
+    call: HostPrepareCall,
+  ): void {
+    this.bindFunc(fn, exec, null, m, coll, info, false);
+    this.prep = call;
   }
 
   // throwUnreported raises the failure a one-row call raises although its kernel returned: a
@@ -189,6 +219,7 @@ export class HostContext {
         engineError("invalid_parameter_value", `${this.who()}: a reservation must be non-negative`),
       );
     }
+    if (this.prep !== null) this.fail(this.notInPrepare("reserve scalar bytes"));
     if (this.speculative) this.abandon();
     const m = this.meter;
     if (m === null) return;
@@ -257,6 +288,7 @@ export class HostContext {
   // stable or volatile function may read it: from any other registration it throws SQLSTATE 38004.
   transactionTime(): bigint {
     this.needs(READS_STABLE, "the transaction clock");
+    if (this.prep !== null) this.fail(this.notInPrepare("read the transaction clock"));
     const exec = this.exec!;
     const rng = this.rng ?? exec.session.statementRng();
     if (this.speculative && !rng.tx.resolved) this.abandon();
@@ -268,12 +300,80 @@ export class HostContext {
   // registration it throws SQLSTATE 38004.
   randomFill(buf: Uint8Array): void {
     this.needs(READS_VOLATILE, "the random source");
+    if (this.prep !== null) this.fail(this.notInPrepare("read the random source"));
     if (this.speculative) this.abandon();
     try {
       this.exec!.session.environment.randomSource().fill(buf);
     } catch (e) {
       this.fail(e);
     }
+  }
+
+  // notInPrepare is the error of a context method a prepare hook may not use: what it reads or
+  // reserves would happen at resolve instead of where the statement's evaluation reaches it.
+  private notInPrepare(what: string): EngineError {
+    return engineError("feature_not_supported", `${this.who()}: a prepare hook cannot ${what}`);
+  }
+
+  // numArgs is the number of arguments the kernel receives: the function's parameter count, or for a
+  // VARIADIC "any" function called with a spread, its fixed parameters plus the spread arguments. It
+  // is 0 in a host aggregate's context.
+  numArgs(): number {
+    return this.info === null ? 0 : this.info.args.length;
+  }
+
+  // argType describes the resolved static type of argument i (0-based) as the kernel receives it: the
+  // declared type of a concrete parameter, and for a family, polymorphic or "any" parameter the type
+  // the call bound (an enum's labels, a composite's fields, an array's element type, a range's
+  // subtype, a host type's name and component) — PostgreSQL's get_fn_expr_argtype. It allocates
+  // nothing. It throws a RangeError when i is out of range, and an Error in a host aggregate's
+  // context, which has no argument types.
+  argType(i: number): TypeInfo {
+    const info = this.info;
+    if (info === null) {
+      throw new Error("jed: HostContext.argType: a host aggregate's context has no argument types");
+    }
+    if (!Number.isInteger(i) || i < 0 || i >= info.args.length) {
+      throw new RangeError(
+        `jed: HostContext.argType: index ${i} out of range [0, ${info.args.length})`,
+      );
+    }
+    return info.args[i]!;
+  }
+
+  // resultType describes the call's resolved result type: the declared one, or for a generic function
+  // the type its result rule decided for the call (PostgreSQL's get_call_result_type). The kernel's
+  // result is checked against it. The unknown TypeInfo in a host aggregate's context.
+  resultType(): TypeInfo {
+    return this.info === null ? UNKNOWN_TYPE_INFO : this.info.result;
+  }
+
+  // variadic reports whether the call passed its VARIADIC parameter as one array with the VARIADIC
+  // keyword — f(VARIADIC ARRAY[1, 2]) — rather than as a spread of arguments (PostgreSQL's
+  // get_fn_expr_variadic). A VARIADIC "any" function reads it to tell f(VARIADIC ARRAY[1, 2]), whose
+  // one argument is the array of values, from f(ARRAY[1, 2]), whose one value is an array.
+  variadic(): boolean {
+    return this.info?.variadic ?? false;
+  }
+
+  // prepared returns the state the function's prepare hook returned for this call (see
+  // HostFunctionSpec.prepare), or undefined when it has none. The state is the call's, made once per
+  // statement execution; the kernel must not modify it, since a batch of rows and every row of the
+  // statement share it.
+  prepared(): unknown {
+    const p = this.info?.prep ?? null;
+    return p === null ? undefined : p.state;
+  }
+
+  // constArg returns the value of argument i (0-based) when the call passes a constant there — a
+  // literal, NULL, or an omitted parameter's default, converted to its parameter's type — and
+  // undefined when the argument is computed per row (a column, an expression, a bind parameter). It
+  // reads the call's constants in a prepare hook (see HostFunctionSpec.prepare); in a kernel call,
+  // which receives the values, it returns undefined.
+  constArg(i: number): Value | undefined {
+    const p = this.prep;
+    if (p === null || p.isConst[i] !== true) return undefined;
+    return p.consts[i];
   }
 }
 

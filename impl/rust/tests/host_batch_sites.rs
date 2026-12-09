@@ -671,7 +671,14 @@ fn host_call_path_reuses_its_storage() {
         let f = functions.function(0);
         let call = || {
             let mut args = [Value::Int(1), Value::Int(2)];
-            let mut ctx = jed::HostContext::for_func(f, None, None, None, None);
+            let mut ctx = jed::HostContext::for_func(
+                f,
+                None,
+                None,
+                None,
+                None,
+                jed::executor::HostCallView::of(f, None),
+            );
             let out = f
                 .call_one(&mut ctx, &mut args, &f.arg_types)
                 .and_then(|out| functions.checked_result(0, out))

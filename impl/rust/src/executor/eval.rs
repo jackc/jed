@@ -2226,6 +2226,7 @@ impl RExpr {
                 strict,
                 coll,
                 generic,
+                info,
                 ..
             } => outline(|| {
                 eval_host_func(
@@ -2235,6 +2236,7 @@ impl RExpr {
                     *strict,
                     coll.as_deref(),
                     generic.as_deref(),
+                    info.as_deref(),
                     row,
                     env,
                     m,
@@ -4110,6 +4112,7 @@ fn eval_host_func(
     strict: bool,
     coll: Option<&HostInputColl>,
     generic: Option<&GenericCall>,
+    info: Option<&HostCallInfo>,
     row: &[Value],
     env: &EvalEnv,
     m: &mut Meter,
@@ -4136,6 +4139,11 @@ fn eval_host_func(
                 m.charge(size);
                 m.guard()?;
             }
+            // A prepared call's prepare is charged at its first kernel call, where the batch-of-one
+            // call charges it (a call whose prepare failed is never prefetched).
+            if let Some(p) = info.and_then(|i| i.prep.as_deref()) {
+                p.settle(m)?;
+            }
             outcome?
         }
         // STRICT (the default, and every registered cast): every argument is evaluated, then a NULL
@@ -4155,7 +4163,7 @@ fn eval_host_func(
             if any_null && strict {
                 return Ok(Value::Null); // NULL propagates
             }
-            call_host_one(hf, coll, vals, arg_types, env, m)?
+            call_host_one(hf, coll, info, vals, arg_types, env, m)?
         }
         None => {
             let mut vals = Vec::with_capacity(args.len());
@@ -4165,7 +4173,7 @@ fn eval_host_func(
             if strict && vals.iter().any(|v| matches!(v, Value::Null)) {
                 return Ok(Value::Null); // NULL propagates
             }
-            call_host_one(hf, coll, &mut vals, arg_types, env, m)?
+            call_host_one(hf, coll, info, &mut vals, arg_types, env, m)?
         }
     };
     m.poll()?;
@@ -4192,19 +4200,26 @@ fn eval_host_func(
 }
 
 /// Call host function `hf` for one row over its evaluated arguments `vals`: charge its size-scaled
-/// cost and guard (extensibility.md §9 design (b)), then call the kernel under a context on `m`
-/// (§4.2.4). Its own never-inlined frame, so the context stays off the recursive evaluation path.
+/// cost and guard (extensibility.md §9 design (b)), charge a prepared call's prepare at its first
+/// call and raise its error there (§4.2.8), then call the kernel under a context on `m` (§4.2.4)
+/// reading the call's types and prepared state `info`. Its own never-inlined frame, so the context
+/// stays off the recursive evaluation path.
 #[inline(never)]
 fn call_host_one(
     hf: &crate::extension::HostFunction,
     coll: Option<&HostInputColl>,
+    info: Option<&HostCallInfo>,
     vals: &mut [Value],
     arg_types: &[SigType],
     env: &EvalEnv,
     m: &mut Meter,
 ) -> Result<Value> {
     hf.charge_size(m, vals)?;
-    let mut ctx = HostContext::for_func(hf, Some(env.exec), Some(env.rng), Some(m), coll);
+    if let Some(p) = info.and_then(|i| i.prep.as_deref()) {
+        p.settle(m)?;
+    }
+    let call = HostCallView::of(hf, info);
+    let mut ctx = HostContext::for_func(hf, Some(env.exec), Some(env.rng), Some(m), coll, call);
     hf.call_one(&mut ctx, vals, arg_types)
 }
 

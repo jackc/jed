@@ -69,6 +69,11 @@ func TestTypeInfoDescribesCallTypes(t *testing.T) {
 	if got.FieldName(1) != "tags" || got.FieldType(1).Kind() != TypeKindArray || got.FieldType(1).Elem().Name() != "text" {
 		t.Fatalf("composite field: %q %q", got.FieldName(1), got.FieldType(1).Name())
 	}
+	// A preloaded type is jed's own: its component identity is "", not the reserved component's name.
+	oneVal(t, s, "SELECT cap('00000000-0000-0000-0000-000000000000'::uuid)")
+	if got.Kind() != TypeKindScalar || got.Name() != "uuid" || got.ComponentID() != "" {
+		t.Fatalf("uuid: %v %q component %q", got.Kind(), got.Name(), got.ComponentID())
+	}
 	oneVal(t, s, "SELECT cap('ok'::mood)")
 	if got.Kind() != TypeKindEnum || got.NumLabels() != 2 || got.Label(0) != "sad" || got.Label(1) != "ok" {
 		t.Fatalf("enum: %v %d", got.Kind(), got.NumLabels())

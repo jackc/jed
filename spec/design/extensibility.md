@@ -1212,7 +1212,7 @@ reads its `text[]` path: `arr_total('{1,2,3}')` over `arr_total(i64[])`, `span_l
 
 Exercised by the `layouts` extension's call-notation functions (`types/host_call_notation_jed.test`).
 
-### 4.2.8 Typed kernels, prepare hooks and `VARIADIC "any"` ([builtin-registration.md](builtin-registration.md) §3.2 items 3–4, §3.1 item 4; step 3c, built in the Go core 2026-12-09, Rust and TypeScript following)
+### 4.2.8 Typed kernels, prepare hooks and `VARIADIC "any"` ([builtin-registration.md](builtin-registration.md) §3.2 items 3–4, §3.1 item 4; step 3c, built 2026-12-09)
 
 **Typed kernels.** The kernel context (§4.2.4) describes the call's resolved static types, as
 PostgreSQL's `get_fn_expr_argtype` and `get_call_result_type` describe a call's: `NumArgs`,

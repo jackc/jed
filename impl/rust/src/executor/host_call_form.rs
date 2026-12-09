@@ -72,6 +72,19 @@ pub(crate) fn resolve_call_notation(hosts: &HostTypeRegistry, f: &mut HostFuncti
         let elem = match (last.kind, &last.ctype) {
             (GenSlotKind::AnyArray, _) => GenSlot::of_kind(GenSlotKind::AnyElement),
             (GenSlotKind::AnyCompatibleArray, _) => GenSlot::of_kind(GenSlotKind::AnyCompatible),
+            (GenSlotKind::Any, _) => {
+                // VARIADIC "any": each spread argument is its own argument, of its own type
+                // (extensibility.md §4.2.8).
+                if let Some(g) = &f.generic
+                    && matches!(g.rule, GenResultRule::SameAs(p) if p == arity - 1)
+                {
+                    return Err(invalid(
+                        "same_as_input cannot name a VARIADIC \"any\" parameter".to_string(),
+                    ));
+                }
+                f.variadic_any = true;
+                GenSlot::of_kind(GenSlotKind::Any)
+            }
             (GenSlotKind::Exact, Some(ResolvedType::Array(e))) => match sig_of_resolved(e) {
                 Some(sig) => GenSlot::exact(sig),
                 None => GenSlot {
@@ -158,6 +171,9 @@ pub(crate) struct HostCallForm<'a> {
     /// The form stands for two functions whose forms the call cannot tell apart (PostgreSQL's
     /// oid-0 candidate): selecting it is 42725.
     ambiguous: bool,
+    /// The call passes the variadic parameter as one array with the VARIADIC keyword
+    /// (`HostContext::variadic`, extensibility.md §4.2.8).
+    keyword: bool,
 }
 
 impl<'a> HostCallForm<'a> {
@@ -232,6 +248,7 @@ pub(crate) fn plain_forms<'a>(reg: &'a ExtensionRegistry, ids: &[usize]) -> Vec<
                 nvargs: 0,
                 ndargs: 0,
                 ambiguous: false,
+                keyword: false,
             }
         })
         .collect()
@@ -301,6 +318,7 @@ fn call_form<'a>(
         nvargs: 0,
         ndargs: 0,
         ambiguous: false,
+        keyword: variadic_kw,
     };
     // The form's slots in call order; `None` for an identity form (the declared slots).
     let eff: Option<Vec<GenSlot>> = if named {
@@ -471,11 +489,47 @@ pub(crate) fn named_call_no_match(
 
 /// Build the call node of the chosen form: the call's arguments (`rargs`, already converted for the
 /// form's slots) laid out in declared parameter order, an omitted parameter's default as a
-/// constant, and the spread variadic arguments collected into one array of their bound element type.
-/// `call` is a generic form's per-call types (call order), `None` for a concrete form. A form
-/// standing for two functions is 42725.
+/// constant, and the spread variadic arguments collected into one array of their bound element type
+/// — or, for a VARIADIC `"any"` parameter, passed each as its own argument. `call` is a generic
+/// form's per-call types (call order), `None` for a concrete form. A form standing for two
+/// functions is 42725. A call through the VARIADIC keyword is marked on the node
+/// (`HostContext::variadic`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_host_call(
+    scope: &Scope,
+    name: &str,
+    form: &HostCallForm,
+    rargs: Vec<RExpr>,
+    call: Option<GenericCall>,
+    op: bool,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let (mut r, t) = build_host_call(scope, name, form, rargs, call, op, params)?;
+    if form.keyword
+        && let RExpr::HostFunc { id, info, .. } = &mut r
+    {
+        // The VARIADIC keyword passed the variadic parameter's array (HostContext::variadic).
+        let mut own = match info.take() {
+            Some(i) => *i,
+            None => HostCallInfo {
+                types: host_registry(scope)
+                    .function(*id)
+                    .static_types
+                    .clone()
+                    .expect("a concrete function's types are described at registration"),
+                variadic: false,
+                prep: None,
+            },
+        };
+        own.variadic = true;
+        *info = Some(Box::new(own));
+    }
+    Ok((r, t))
+}
+
+/// [`finish_host_call`]'s node.
+#[allow(clippy::too_many_arguments)]
+fn build_host_call(
     scope: &Scope,
     name: &str,
     form: &HostCallForm,
@@ -490,17 +544,34 @@ pub(crate) fn finish_host_call(
     }
     let id = form.id;
     note_host_call(params, reg, id);
-    if form.identity() {
+    let f = reg.function(id);
+    if f.variadic_any && form.keyword {
+        // VARIADIC "any" with the keyword: the last argument is passed as it is, and must be an
+        // array (PostgreSQL's ParseFuncOrColumn), a bare NULL included.
+        let is_array = call
+            .as_ref()
+            .and_then(|c| c.ctys.last())
+            .is_some_and(|t| matches!(t, ResolvedType::Array(_)));
+        if !is_array {
+            return Err(variadic_not_array());
+        }
+    }
+    if form.identity() || (f.variadic_any && form.nvargs > 0) {
+        // The arguments are the parameters as declared, or a VARIADIC "any" spread, each its own
+        // argument of its own type.
         return Ok(match call {
             Some(c) => generic_host_call_node(reg, id, name, rargs, c),
             None => host_call_node(reg, id, name, rargs, op),
         });
     }
-    let f = reg.function(id);
     let arity = f.arg_types.len();
     let mut out: Vec<Option<RExpr>> = (0..arity).map(|_| None).collect();
     let mut sigs: Vec<SigType> = match call {
         Some(_) => vec![no_sig(); arity],
+        None => Vec::new(),
+    };
+    let mut types: Vec<ResolvedType> = match call {
+        Some(_) => vec![ResolvedType::Null; arity],
         None => Vec::new(),
     };
     let fixed = if form.nvargs > 0 {
@@ -514,6 +585,7 @@ pub(crate) fn finish_host_call(
         out[p] = rest.next();
         if let Some(c) = &call {
             sigs[p] = c.args[k].clone();
+            types[p] = c.ctys[k].clone();
         }
     }
     if form.nvargs > 0 {
@@ -523,6 +595,15 @@ pub(crate) fn finish_host_call(
         let elem = call.as_ref().map(|c| &c.args[fixed]);
         let coerce_decimal = matches!(elem, Some(SigType::Scalar(ScalarType::Decimal)));
         let widen_float = matches!(elem, Some(SigType::Scalar(ScalarType::Float64)));
+        if let Some(c) = &call {
+            // The collected array: of the bound element type (every spread argument converted to
+            // it).
+            let slots = signature_slots(f);
+            types[arity - 1] = match &slots[arity - 1].ctype {
+                Some(ct) => fresh_type(reg, ct),
+                None => array_of_type(&c.ctys[fixed]).unwrap_or(ResolvedType::Null),
+            };
+        }
         out[arity - 1] = Some(RExpr::Array {
             elems: rest.collect(),
             nested: false,
@@ -537,6 +618,11 @@ pub(crate) fn finish_host_call(
         *slot = Some(value_to_rexpr(&default_value(reg, f, p)));
         if call.is_some() {
             sigs[p] = f.arg_types[p].clone();
+            let slots = signature_slots(f);
+            types[p] = match &slots[p].ctype {
+                Some(ct) => fresh_type(reg, ct),
+                None => sig_resolved(reg, &slots[p].sig),
+            };
         }
     }
     let out: Vec<RExpr> = out
@@ -553,6 +639,7 @@ pub(crate) fn finish_host_call(
                 out,
                 GenericCall {
                     args: sigs,
+                    ctys: types,
                     result: c.result,
                 },
             );

@@ -159,6 +159,11 @@ pub(crate) use host_batch::{HostBatch, HostValueRun, ReadAhead, RowWindow, read_
 mod host_context;
 pub use host_context::HostContext;
 pub(crate) use host_context::HostInputColl;
+mod host_prepare;
+pub(crate) use host_prepare::*;
+mod host_typeinfo;
+pub(crate) use host_typeinfo::{HostCallInfo, HostCallTypes, HostCallView, HostPrepared};
+pub use host_typeinfo::{TypeInfo, TypeKind};
 mod snapshot;
 mod statistics;
 pub(crate) use statistics::*;

@@ -1,7 +1,7 @@
 # Built-ins as registrations — one registry for jed's and a host's types, functions and casts
 
-> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b, 3a, 3b and 3c and §3.4 item 8 built (2026-12-09;
-> step 3c in the Go core, Rust and TypeScript following), the rest not built; D12 (kernels in the
+> **Status: decided (2026-12-09); steps 0, 1a, 1b, 2a, 2b, 3a, 3b and 3c and §3.4 item 8 built (2026-12-09),
+> the rest not built; D12 (kernels in the
 > environment, definitions in SQL) was decided 2026-12-09 and adds steps D12a and D12b after 3c.** An audit (§1) and a design (§2–§6). Every decision of §4 was reviewed and decided on
 > 2026-12-09; most were refined or revised from the first proposal. §7 step 0 (the consistency
 > fixes), step 1a (declared `traps` and `preserves_equality`, D7's fold rule), step 1b (discard
@@ -1012,9 +1012,9 @@ cost unless it says so. Benchmarks per layout-classes' bar.
      `types/host_call_notation_jed.test`, capability `host.call_notation`); `VARIADIC "any"` moved to
      3c with the typed kernels it needs. No built-in resolver migrates.
    - **3c** (§3.2 items 3–4): typed kernels and prepare hooks, and `VARIADIC "any"` (§3.1 item 4),
-     which needs the typed kernels. *Built 2026-12-09* in the Go core (corpus
-     `types/host_typed_kernels_jed.test`, capability `host.typed_kernels`); Rust and TypeScript
-     follow. No built-in resolver migrates.
+     which needs the typed kernels. *Built 2026-12-09* (corpus
+     `types/host_typed_kernels_jed.test`, capability `host.typed_kernels`). No built-in resolver
+     migrates.
    Under D12 (decided) 3a and 3b's resolution serves SQL definitions and their builder API serves
    the preloaded tier; 2b's weaker-facts path is removed (D12 sub-question c; *built 2026-12-09*
    in all three cores: a differing declared fact is `22023`); D12a and D12b follow

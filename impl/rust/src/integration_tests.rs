@@ -163,6 +163,8 @@ mod host_registration;
 mod host_signature;
 #[path = "../tests/host_step0.rs"]
 mod host_step0;
+#[path = "../tests/host_typed_kernel.rs"]
+mod host_typed_kernel;
 #[path = "../tests/host_types.rs"]
 mod host_types;
 #[path = "../tests/identity.rs"]

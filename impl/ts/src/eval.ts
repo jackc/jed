@@ -2328,7 +2328,7 @@ function evalHostFuncNode(e: Of<"hostFunc">, row: Row, env: EvalEnv, m: Meter): 
   // STRICT (the default, and every registered cast): every argument is evaluated, then a NULL one
   // yields NULL before the kernel runs (§4.2), exactly like the built-in scalar-function arm. A
   // function declared non-strict receives its NULL arguments (builtin-registration.md §3.1 item 3).
-  const frame = hf.takeFrame();
+  const frame = hf.takeFrame(e.args.length);
   const args = frame.args;
   for (let i = 0; i < args.length; i++) {
     const v = evalExprMaybeSteps(e.args[i]!, row, env, m);
@@ -2375,7 +2375,11 @@ function finishHostCall(
     }
   }
   hf.chargeSize(m, frame.args);
-  frame.ctx.bindFunc(hf, env.exec, env.rng, m, e.coll, false);
+  // A prepare hook's charge reaches the statement at the call's first kernel call, and its error is
+  // the call's there (host_prepare.ts).
+  const info = e.info ?? null;
+  if (info !== null && info.prep !== null) info.prep.settle(m);
+  frame.ctx.bindFunc(hf, env.exec, env.rng, m, e.coll, info, false);
   return hostCallResult(e, hf, hf.callFrame(frame, e.argTypes));
 }
 

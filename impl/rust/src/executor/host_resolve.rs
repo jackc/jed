@@ -63,6 +63,11 @@ pub(crate) fn host_call_node(
         // is a fixed (container) type or the type of one of them (extensibility.md §4.2.6).
         let call = GenericCall {
             args: f.arg_types.clone(),
+            ctys: f
+                .arg_types
+                .iter()
+                .map(|t| sig_resolved(registry, t))
+                .collect(),
             result: exact_generic_result(registry, f),
         };
         return generic_host_call_node(registry, id, label, args, call);
@@ -86,6 +91,7 @@ pub(crate) fn host_call_node(
             coll: None,
             generic: None,
             call_sigs: None,
+            info: None,
         },
         sig_resolved(registry, &f.result),
     )
@@ -208,6 +214,7 @@ pub(crate) fn note_host_input_collation<'e>(
         id,
         coll,
         call_sigs,
+        generic,
         ..
     } = r
     else {
@@ -215,10 +222,11 @@ pub(crate) fn note_host_input_collation<'e>(
     };
     let f = host_registry(scope).function(*id);
     // A call reached through its notation derives over its arguments as written (extensibility.md
-    // §4.2.7).
-    let sigs: &[SigType] = match call_sigs {
-        Some(s) => &s.sigs,
-        None => &f.arg_types,
+    // §4.2.7); a generic call over its per-call types.
+    let sigs: &[SigType] = match (call_sigs, generic) {
+        (Some(s), _) => &s.sigs,
+        (None, Some(g)) => &g.args,
+        (None, None) => &f.arg_types,
     };
     if args.len() != sigs.len() {
         return Ok(());
@@ -259,7 +267,7 @@ fn resolve_host_operator(
     let Some((mut r, t)) = resolve_host_operator_call(scope, sym, lhs, rhs, agg, params)? else {
         return Ok(None);
     };
-    note_host_input_collation(scope, &mut r, [lhs, rhs].into_iter())?;
+    complete_host_call(scope, params, &mut r, [lhs, rhs].into_iter())?;
     Ok(Some((r, t)))
 }
 

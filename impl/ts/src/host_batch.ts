@@ -123,9 +123,11 @@ function collect(e: RExpr, registry: HostFunctions, out: Slot[]): void {
     case "hostFunc":
       // A zero-argument call is never prefetched: its kernel receives no columns, so it could not
       // learn the batch's row count.
+      // A call whose prepare failed fails at its first call, which replay reaches.
       if (
         e.args.length > 0 &&
         registry.functionAt(e.id).batchable() &&
+        !(e.info?.prep?.failed ?? false) &&
         e.args.every(triviallyEvaluable)
       ) {
         out.push({
@@ -225,6 +227,10 @@ export class HostBatch {
         m.charge(slot.sizes[b]!);
         m.guard();
       }
+      // A prepared call's prepare is charged at its first kernel call, where the batch-of-one call
+      // charges it (a call whose prepare failed is never prefetched).
+      const prep = slot.node.info?.prep ?? null;
+      if (prep !== null) prep.settle(m);
       if (settled) return slot.results[b];
       throw slot.failure!.error;
     }
@@ -296,7 +302,7 @@ export class HostBatch {
       member[k] = batchRows++;
     }
     if (batchRows === 0) return;
-    slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.coll, true);
+    slot.ctx.bindFunc(hf, env.exec, env.rng, meter, call.coll, call.info ?? null, true);
     slot.failure = hf.callBatch(slot.ctx, cols, batchRows, slot.results, slot.lanes, call.argTypes);
     if (slot.ctx.abandoned) {
       // The kernel charged, reserved or failed through its context: those must happen at replay's
@@ -506,7 +512,15 @@ export class HostValueRun {
     const hf = this.hf;
     const frame = hf.takeFrame();
     frame.args[0] = v;
-    frame.ctx.bindFunc(hf, this.exec, this.exec.session.statementRng(), meter, null, false);
+    frame.ctx.bindFunc(
+      hf,
+      this.exec,
+      this.exec.session.statementRng(),
+      meter,
+      null,
+      hf.staticInfo,
+      false,
+    );
     return checkHostResult(hf.result, hf.callFrame(frame));
   }
 
@@ -565,7 +579,7 @@ export class HostValueRun {
     }
     if (col.length === 0) return;
     const ctx = this.ctx;
-    ctx.bindFunc(hf, this.exec, this.exec.session.statementRng(), meter, null, true);
+    ctx.bindFunc(hf, this.exec, this.exec.session.statementRng(), meter, null, hf.staticInfo, true);
     this.failure = hf.callBatch(ctx, this.col, col.length, this.results, this.lanes);
     if (ctx.abandoned) {
       this.noBatch = true;

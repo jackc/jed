@@ -724,6 +724,7 @@ import {
 } from "./operator_facts.ts";
 import { type StmtRng, newTxClock } from "./seam.ts";
 import type { HostInputColl } from "./host_context.ts";
+import type { HostCallInfo } from "./host_typeinfo.ts";
 import { ginJsonbIndexTerms, ginJsonbKeyTerm } from "./gin_jsonb.ts";
 import {
   ginDecodeRun,
@@ -46017,6 +46018,11 @@ export type RExpr =
       // its input collation is derived; absent when the call's arguments are the parameters as
       // declared.
       callSigs?: readonly HostSig[];
+      // What the kernel's context reads beyond the registration (host_typeinfo.ts): the call's
+      // argument and result types, its VARIADIC-keyword flag and its prepared state. The function's
+      // shared static description for a concrete call with none of its own (null for a generic
+      // function's, which always has its own); absent on a node built elsewhere.
+      info?: HostCallInfo | null;
     }
   // A polymorphic array-function call (spec/design/array-functions.md §3), evaluated per row.
   // Distinct from "scalarFunc": it resolves over anyarray/anyelement (§2) and its builders return an
@@ -54145,7 +54151,7 @@ export function resolveScalarFunc(
     const forms = callForms(hostRegistryOf(scope), e.name, tys.length, null, false);
     const exact = hostExactSigMatch(formSigs(forms), formIndexes(forms), tys);
     if (exact !== null) {
-      return finishHostCall(scope, e.name, forms[exact]!, rargs, null, false, params);
+      return finishHostCall(scope, e.name, forms[exact]!, rargs, null, false, params, e.args);
     }
     // No signature matches as written: the cheapest implicit argument coercions select among the
     // built-in and host overloads (arg-coercion.md §4) — sqrt(2) takes sqrt(decimal), sin(1)
@@ -54504,7 +54510,7 @@ function resolveCoercedCallWith(
   );
   if (chosen === null) return null;
   if (chosen.builtin !== null) return { desc: chosen.builtin };
-  return finishHostCall(scope, name, forms[chosen.host]!, rargs, chosen.call, op, params);
+  return finishHostCall(scope, name, forms[chosen.host]!, rargs, chosen.call, op, params, args);
 }
 
 // HostGenericOf reads host candidate id's generic function (extensibility.md §4.2.6), or null for a
@@ -54708,7 +54714,7 @@ export function resolveHostLiteralCall(
     params,
   );
   if (m === null) return null;
-  return finishHostCall(scope, name, forms[m.id]!, rargs, m.call, op, params);
+  return finishHostCall(scope, name, forms[m.id]!, rargs, m.call, op, params, args);
 }
 
 // matchHostLiteral is resolveHostLiteralCall's matching over the candidates cands, whose argument

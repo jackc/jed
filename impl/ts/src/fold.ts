@@ -33,6 +33,10 @@ function foldNode(e: RExpr, env: EvalEnv): RExpr {
   if (foldOperandsConstant(e)) {
     let v: Value | null = null;
     const m = new Meter(FOLD_COST_LIMIT);
+    // A prepared host call charges its prepare at its first evaluation (host_prepare.ts): a fold that
+    // leaves the call as written gives that first evaluation back to execution.
+    const prep = e.kind === "hostFunc" ? (e.info?.prep ?? null) : null;
+    const charged = prep?.charged ?? false;
     try {
       v = evalExpr(e, [], env, m);
     } catch (err) {
@@ -46,6 +50,7 @@ function foldNode(e: RExpr, env: EvalEnv): RExpr {
     if (v !== null && !foldReservedScalar(m) && foldValueInDomain(v) && foldSizeOk(e, v)) {
       return valueToRExpr(v);
     }
+    if (prep !== null) prep.charged = charged;
   }
   return pruneArms(foldConnective(e));
 }

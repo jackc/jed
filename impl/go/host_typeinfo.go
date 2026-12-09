@@ -130,7 +130,11 @@ func describeType(t resolvedType) *typeDesc {
 	case rtNull:
 		return &typeDesc{kind: TypeKindUnknown, name: "unknown"}
 	case rtHost:
-		return &typeDesc{kind: TypeKindScalar, name: t.host.name, componentID: t.host.componentID}
+		comp := t.host.componentID
+		if t.host.isPreloaded {
+			comp = "" // jed's own types report the reserved component as "" (extensibility.md §4.2.8)
+		}
+		return &typeDesc{kind: TypeKindScalar, name: t.host.name, componentID: comp}
 	case rtArray:
 		d := &typeDesc{kind: TypeKindArray, name: rtName(t)}
 		if t.elem != nil {

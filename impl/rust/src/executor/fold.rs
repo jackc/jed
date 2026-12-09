@@ -40,11 +40,21 @@ fn fold_node(engine: &Engine, e: &mut RExpr) {
             host_batch: None,
         };
         let mut meter = Meter::with_limit(FOLD_COST_LIMIT);
+        // A prepared host call charges its prepare at its first evaluation (host_prepare.rs): a
+        // fold that leaves the call as written gives that first evaluation back to execution.
+        let prep = match e {
+            RExpr::HostFunc { info: Some(i), .. } => i.prep.clone(),
+            _ => None,
+        };
+        let charged = prep.as_ref().is_some_and(|p| p.charged());
         if let Ok(v) = e.eval(&[], &env, &mut meter) {
             if !fold_reserved_scalar(&meter) && fold_value_in_domain(&v) && fold_size_ok(e, &v) {
                 *e = value_to_rexpr(&v);
                 return;
             }
+        }
+        if let Some(p) = prep {
+            p.set_charged(charged);
         }
     }
     fold_connective(e);

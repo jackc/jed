@@ -114,7 +114,7 @@ test("a call reuses its context: no per-call object", () => {
   for (let i = 0; i < 200; i++) {
     const frame = hf.takeFrame();
     frame.args[0] = intValue(7n);
-    frame.ctx.bindFunc(hf, null, null, m, null, false);
+    frame.ctx.bindFunc(hf, null, null, m, null, hf.staticInfo, false);
     hf.callFrame(frame);
   }
   assert.equal(seen.size, 1);

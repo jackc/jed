@@ -16,9 +16,10 @@
 // cost (builtin-registration.md §3.2 items 1–2, §3.1 item 3; extensibility.md §4.2.4) — twelve
 // functions naming engine kernels instead of callbacks, four of them bound to operators
 // (builtin-registration.md §3.2 item 5, D3; extensibility.md §4.2.5) — thirteen functions with
-// family, polymorphic and container signatures (extensibility.md §4.2.6) — and nine with call
-// notation: named parameters, defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7). It has
-// no PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
+// family, polymorphic and container signatures (extensibility.md §4.2.6) — nine with call
+// notation: named parameters, defaults and VARIADIC (§3.1 item 4, extensibility.md §4.2.7) — and
+// five typed functions: typed kernels, a prepare hook and VARIADIC "any" (§3.2 items 3–4,
+// extensibility.md §4.2.8). It has no PostgreSQL counterpart. A port of impl/go/hostext/layouts: identical inputs, outputs and
 // errors.
 //
 //   const b = new EnvironmentBuilder();
@@ -29,6 +30,7 @@ import type { EnvironmentBuilder } from "../environment.ts";
 import { EngineError } from "../errors.ts";
 import type { HostBatchKernel, HostFunctionSpec, HostKernel, Volatility } from "../extension.ts";
 import type { HostContext } from "../host_context.ts";
+import type { TypeInfo } from "../host_typeinfo.ts";
 import type { HostAggregateSpec } from "../host_aggregate.ts";
 import { type FixedLane, type HostLaneKernel, HostLaneError, type VarLane } from "../host_lane.ts";
 import { hostBoolValue, hostIntValue, hostValue } from "../host_type.ts";
@@ -38,6 +40,8 @@ import {
   boolValue,
   byteaValue,
   decimalValue,
+  float32Value,
+  float64Value,
   intValue,
   nullValue,
   render,
@@ -963,6 +967,145 @@ function notationFunctions(): HostFunctionSpec[] {
   ];
 }
 
+// typedFunctions are the host functions whose kernels read their call's types or a prepared state
+// (builtin-registration.md §3.2 items 3–4, §3.1 item 4; extensibility.md §4.2.8), registered last in
+// this order, all immutable with their component identities:
+//
+//   - describe(anyelement) → text, non-strict: the argument's type as describeType renders it;
+//   - zero_of(anyelement) → anyelement, non-strict: the zero of the call's result type (0, 0.0,
+//     false, the empty string), NULL for any other type;
+//   - any_type("any") → text, non-strict: the argument's type name;
+//   - join_any(sep text, VARIADIC "any") → text, non-strict: each variadic argument rendered as its
+//     value's text, "::" and its type's name, joined by sep — through the VARIADIC keyword, each
+//     element of the array with the element type — and NULL when sep (or the VARIADIC array) is NULL;
+//   - matches(text, text) → boolean, strict: whether the subject contains one of the pattern's
+//     '|'-separated alternatives. Compiling a pattern charges 10 units and fails on an empty
+//     alternative (2201B); a prepare hook compiles a constant pattern once, and the kernel compiles a
+//     non-constant one per call.
+function typedFunctions(): HostFunctionSpec[] {
+  const fn = (
+    name: string,
+    args: string[],
+    result: string,
+    kernel: HostKernel,
+  ): HostFunctionSpec => ({
+    name,
+    argTypes: args,
+    result,
+    kernel,
+    volatility: "immutable",
+    componentId: componentOf(name, args),
+  });
+  const text = (v: Value): string => (v.kind === "text" ? v.text : "");
+  const show = (v: Value, t: TypeInfo): string => `${render(v)}::${t.name()}`;
+  return [
+    {
+      ...fn("describe", ["anyelement"], "text", (ctx) => textValue(describeType(ctx.argType(0)))),
+      strict: false,
+    },
+    {
+      ...fn("zero_of", ["anyelement"], "anyelement", (ctx) => zeroOf(ctx.resultType())),
+      strict: false,
+    },
+    {
+      ...fn("any_type", ["any"], "text", (ctx) => textValue(ctx.argType(0).name())),
+      strict: false,
+    },
+    {
+      ...fn("join_any", ["text", "any"], "text", (ctx, a) => {
+        if (a[0]!.kind === "null") return nullValue();
+        const parts: string[] = [];
+        if (ctx.variadic()) {
+          // The VARIADIC keyword passed one array: its elements are the values.
+          const arr = a[1]!;
+          if (arr.kind === "null") return nullValue();
+          const elem = ctx.argType(1).elem();
+          if (arr.kind === "array") for (const e of arr.elements) parts.push(show(e, elem));
+        } else {
+          for (let i = 1; i < a.length; i++) parts.push(show(a[i]!, ctx.argType(i)));
+        }
+        return textValue(parts.join(text(a[0]!)));
+      }),
+      paramNames: ["sep", ""],
+      variadic: true,
+      strict: false,
+    },
+    {
+      ...fn("matches", ["text", "text"], "boolean", (ctx, a) => {
+        let alts = ctx.prepared() as string[] | undefined;
+        if (alts === undefined) alts = compilePattern(ctx, text(a[1]!));
+        const subject = text(a[0]!);
+        for (const alt of alts) {
+          if (subject.includes(alt)) return boolValue(true);
+        }
+        return boolValue(false);
+      }),
+      prepare: (ctx) => {
+        const pattern = ctx.constArg(1);
+        if (pattern === undefined || pattern.kind === "null") return undefined;
+        return compilePattern(ctx, text(pattern));
+      },
+    },
+  ];
+}
+
+// compilePattern is matches' pattern compilation: its '|'-separated alternatives, charging 10 units;
+// an empty alternative is 2201B.
+function compilePattern(ctx: HostContext, pattern: string): string[] {
+  ctx.charge(10n);
+  const alts = pattern.split("|");
+  for (const alt of alts) {
+    if (alt === "") {
+      throw new EngineError("invalid_regular_expression", "invalid pattern: empty alternative");
+    }
+  }
+  return alts;
+}
+
+// describeType renders a type as describe reports it: a scalar's name (a host type's followed by "@"
+// and its component identity), an array's or range's name and its element type in angle brackets,
+// an enum's name and labels in braces, and a composite's name and fields in parentheses.
+function describeType(t: TypeInfo): string {
+  switch (t.kind()) {
+    case "array":
+    case "range":
+      return `${t.name()}<${describeType(t.elem())}>`;
+    case "composite": {
+      const parts: string[] = [];
+      for (let i = 0; i < t.numFields(); i++) {
+        parts.push(`${t.fieldName(i)} ${describeType(t.fieldType(i))}`);
+      }
+      return `${t.name()}(${parts.join(", ")})`;
+    }
+    case "enum": {
+      const labels: string[] = [];
+      for (let i = 0; i < t.numLabels(); i++) labels.push(t.label(i));
+      return `${t.name()}{${labels.join(",")}}`;
+    }
+  }
+  const c = t.componentId();
+  return c !== "" ? `${t.name()}@${c}` : t.name();
+}
+
+// zeroOf is zero_of's value: the zero of an integer, float, boolean or text type, NULL for any other.
+function zeroOf(t: TypeInfo): Value {
+  switch (t.name()) {
+    case "i16":
+    case "i32":
+    case "i64":
+      return intValue(0n);
+    case "f32":
+      return float32Value(0);
+    case "f64":
+      return float64Value(0);
+    case "boolean":
+      return boolValue(false);
+    case "text":
+      return textValue("");
+  }
+  return nullValue();
+}
+
 // componentOf is a function's component identity: the extension's, its name and its argument types.
 function componentOf(name: string, args: string[]): string {
   return `${LAYOUTS_COMPONENT_ID}/${name}(${args.join(",")})`;
@@ -974,8 +1117,8 @@ function componentOf(name: string, args: string[]): string {
 // and i16 → boolean casts between built-in types, `ord64 + i64`, `ord64 <-> ord64`, `ord64 ^ ord64`,
 // `ord64 ## ord64` (ord_near), ord_heavy (declared cost 25), the six lane-kernel functions, the six
 // aggregates, the seven context functions, the twelve engine-kernel functions with their four
-// operators, the thirteen generic-signature functions (signatureFunctions) and the nine
-// call-notation functions (notationFunctions) to b.
+// operators, the thirteen generic-signature functions (signatureFunctions), the nine call-notation
+// functions (notationFunctions) and the five typed functions (typedFunctions) to b.
 // Throws an EngineError when a registration is rejected.
 export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
   for (const [name, cls] of [
@@ -1191,5 +1334,6 @@ export function registerLayouts(b: EnvironmentBuilder): EnvironmentBuilder {
     });
   }
   for (const f of notationFunctions()) b.registerFunction(f);
+  for (const f of typedFunctions()) b.registerFunction(f);
   return b;
 }

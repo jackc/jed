@@ -26,6 +26,9 @@ pub(crate) enum GenSlotKind {
     AnyCompatibleArray,
     AnyRange,
     AnyEnum,
+    /// PostgreSQL's `"any"` (extensibility.md §4.2.8): one argument of any type, passed as it is,
+    /// bound to nothing; as a VARIADIC parameter, any number of them, each its own argument.
+    Any,
 }
 
 /// A family slot's spelling: `family:integer`. The family names are scalars.toml's; the prefix
@@ -118,6 +121,7 @@ fn polymorphic_slot_name(k: GenSlotKind) -> &'static str {
         GenSlotKind::AnyCompatibleArray => "anycompatiblearray",
         GenSlotKind::AnyRange => "anyrange",
         GenSlotKind::AnyEnum => "anyenum",
+        GenSlotKind::Any => "any",
         GenSlotKind::Exact | GenSlotKind::Family => "",
     }
 }
@@ -131,6 +135,7 @@ fn polymorphic_slot_kind(name: &str) -> Option<GenSlotKind> {
         "anycompatiblearray" => GenSlotKind::AnyCompatibleArray,
         "anyrange" => GenSlotKind::AnyRange,
         "anyenum" => GenSlotKind::AnyEnum,
+        "any" => GenSlotKind::Any,
         _ => return None,
     })
 }
@@ -336,6 +341,12 @@ fn parse_host_result(
             "a family is not a result type; declare promoted or same_as_input".into(),
         ));
     }
+    if name == "any" {
+        return Err(invalid(
+            "\"any\" is not a result type; declare same_as_input to return an \"any\" argument's type"
+                .into(),
+        ));
+    }
     if let Some(k) = polymorphic_slot_kind(name) {
         let has = |pred: &dyn Fn(&GenSlot) -> bool| slots.iter().any(pred);
         match k {
@@ -472,7 +483,7 @@ pub(crate) fn result_may_collate(f: &HostFunction) -> bool {
             let sl = &g.slots[*i];
             matches!(
                 sl.kind,
-                GenSlotKind::AnyElement | GenSlotKind::AnyCompatible
+                GenSlotKind::AnyElement | GenSlotKind::AnyCompatible | GenSlotKind::Any
             ) || (sl.concrete_scalar() && sl.sig.collatable())
         }
         GenResultRule::Poly(k) => matches!(k, GenSlotKind::AnyElement | GenSlotKind::AnyCompatible),
@@ -560,12 +571,19 @@ pub(crate) fn bind_generic(
     };
     for (i, a) in args.iter().enumerate() {
         let sl = &sig.slots[i];
-        b.unknown[i] =
-            matches!(a.src, ArgSource::Unknown) || (a.literal && (retry || sl.polymorphic()));
+        // A bare string literal is text to an "any" slot, as to jed's own concat (functions.md
+        // §9.1): unknown only in the literal retry.
+        b.unknown[i] = matches!(a.src, ArgSource::Unknown)
+            || (a.literal && (retry || (sl.polymorphic() && sl.kind != GenSlotKind::Any)));
     }
     // Concrete and family slots, position by position.
     for (i, a) in args.iter().enumerate() {
         let sl = &sig.slots[i];
+        if sl.kind == GenSlotKind::Any && !b.unknown[i] {
+            // "any" takes the argument as it is, at no cost, and never counts as an exact match.
+            b.target[i] = Some(a.ty.clone());
+            continue;
+        }
         if sl.polymorphic() {
             continue;
         }
@@ -927,6 +945,9 @@ pub(crate) fn slot_pairs(reg: &ExtensionRegistry, slots: &[GenSlot]) -> Vec<(u8,
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct GenericCall {
     pub(crate) args: Vec<SigType>,
+    /// Each argument's type after conversion, as the kernel receives it (its context's
+    /// `arg_type`, extensibility.md §4.2.8).
+    pub(crate) ctys: Vec<ResolvedType>,
     pub(crate) result: ResolvedType,
 }
 
@@ -982,6 +1003,16 @@ pub(crate) fn adopt_generic(
                 GenSlotKind::AnyCompatible => b.compat.clone().expect("settled above"),
                 GenSlotKind::AnyCompatibleArray => {
                     array_of_type(b.compat.as_ref().expect("settled above"))?
+                }
+                // An unknown argument in an "any" slot: a bare NULL (or string literal, in the
+                // literal retry) is text, as jed's own concat reads one; a bare $N stays
+                // undetermined, 42P18 when the statement's parameter types are settled, as
+                // PostgreSQL leaves it.
+                GenSlotKind::Any => {
+                    if matches!(exprs[i], Expr::Param(..)) {
+                        continue;
+                    }
+                    ResolvedType::Text
                 }
                 // An unknown argument in a concrete or family slot takes the slot's type, a family
                 // its parameter type (functions.md §9.1).
@@ -1050,12 +1081,19 @@ pub(crate) fn adopt_generic(
         })
         .collect();
     let result = generic_result(reg, name, sig, &b, &ctys)?;
-    Ok((ctys, GenericCall { args: sigs, result }))
+    Ok((
+        ctys.clone(),
+        GenericCall {
+            args: sigs,
+            ctys,
+            result,
+        },
+    ))
 }
 
 /// The array type over element type `t`. An array has no array type of its own (an array value
 /// carries its dimensions), so an array element is PostgreSQL's 42704.
-fn array_of_type(t: &ResolvedType) -> Result<ResolvedType> {
+pub(crate) fn array_of_type(t: &ResolvedType) -> Result<ResolvedType> {
     if matches!(t, ResolvedType::Array(_)) {
         return Err(EngineError::new(
             SqlState::UndefinedObject,
@@ -1209,6 +1247,12 @@ pub(crate) fn generic_host_call_node(
 ) -> (RExpr, ResolvedType) {
     let f = registry.function(id);
     let result = call.result.clone();
+    // The call's types as its kernel reads them (extensibility.md §4.2.8), described once here.
+    let info = HostCallInfo {
+        types: std::sync::Arc::new(HostCallTypes::of(&call.ctys, &result)),
+        variadic: false,
+        prep: None,
+    };
     (
         RExpr::HostFunc {
             id,
@@ -1223,6 +1267,7 @@ pub(crate) fn generic_host_call_node(
             coll: None,
             generic: Some(Box::new(call)),
             call_sigs: None,
+            info: Some(Box::new(info)),
         },
         result,
     )

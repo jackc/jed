@@ -14,6 +14,7 @@
 use super::*;
 use crate::extension::{HostFunction, LaneCols, Volatility};
 use crate::seam::StmtRng;
+use std::any::Any;
 
 /// The call context a host kernel receives as its first parameter. It meters the kernel's own work
 /// against the statement's deterministic cost meter and scalar-byte allowance, checks cancellation,
@@ -35,6 +36,12 @@ pub struct HostContext<'a> {
     /// A lane kernel's argument lanes, whose NULL masks [`lane_nulls`](Self::lane_nulls) reads;
     /// empty for every other call.
     lanes: &'a [LaneCols],
+    /// The call's types, VARIADIC-keyword flag and prepared state (executor/host_typeinfo.rs), from
+    /// the call node or the function's registration; empty for an aggregate.
+    call: HostCallView<'a>,
+    /// Set while a prepare hook runs at resolve (executor/host_prepare.rs): the call's constant
+    /// arguments (`None` where an argument is computed per row). `None` in a kernel call.
+    consts: Option<&'a [Option<Value>]>,
     /// A call the batch prefetch makes ahead of replay (extensibility.md §4.2.1): a charge, a
     /// reservation, a time-zone read (which charges), a first transaction-clock read, a random draw
     /// or a failure would happen at a different point than in the one-row evaluation, so it
@@ -78,13 +85,15 @@ const READS_VOLATILE: u8 = 2;
 
 impl<'a> HostContext<'a> {
     /// The context of one call of host function `f`, charging `meter` (`None`: an unmetered
-    /// loop), reading the session through `exec` and `rng`, with input collation `coll`.
+    /// loop), reading the session through `exec` and `rng`, with input collation `coll` and the
+    /// call's types and prepared state `call`.
     pub(crate) fn for_func(
         f: &'a HostFunction,
         exec: Option<&'a Engine>,
         rng: Option<&'a StmtRng>,
         meter: Option<&'a mut Meter>,
         coll: Option<&'a HostInputColl>,
+        call: HostCallView<'a>,
     ) -> Self {
         HostContext {
             meter: match meter {
@@ -96,9 +105,28 @@ impl<'a> HostContext<'a> {
             who: Who::Func(f),
             coll,
             lanes: &[],
+            call,
+            consts: None,
             speculative: false,
             abandoned: false,
             failed: None,
+        }
+    }
+
+    /// The context of host function `f`'s prepare hook for one call at resolve
+    /// (executor/host_prepare.rs): charging `meter`, reading the session of `exec`, with the call's
+    /// input collation `coll`, its types `call` and its constant arguments `consts`.
+    pub(crate) fn for_prepare(
+        f: &'a HostFunction,
+        exec: &'a Engine,
+        meter: &'a mut Meter,
+        coll: Option<&'a HostInputColl>,
+        call: HostCallView<'a>,
+        consts: &'a [Option<Value>],
+    ) -> Self {
+        HostContext {
+            consts: Some(consts),
+            ..HostContext::for_func(f, Some(exec), None, Some(meter), coll, call)
         }
     }
 
@@ -110,6 +138,7 @@ impl<'a> HostContext<'a> {
         rng: Option<&'a StmtRng>,
         meter: Option<&'a Meter>,
         coll: Option<&'a HostInputColl>,
+        call: HostCallView<'a>,
     ) -> Self {
         HostContext {
             meter: match meter {
@@ -121,6 +150,8 @@ impl<'a> HostContext<'a> {
             who: Who::Func(f),
             coll,
             lanes: &[],
+            call,
+            consts: None,
             speculative: true,
             abandoned: false,
             failed: None,
@@ -140,6 +171,8 @@ impl<'a> HostContext<'a> {
             who: Who::Agg(name),
             coll: None,
             lanes: &[],
+            call: HostCallView::default(),
+            consts: None,
             speculative: false,
             abandoned: false,
             failed: None,
@@ -161,6 +194,8 @@ impl<'a> HostContext<'a> {
             who: self.who,
             coll: self.coll,
             lanes,
+            call: self.call,
+            consts: self.consts,
             speculative: self.speculative,
             abandoned: false,
             failed: None,
@@ -231,6 +266,16 @@ impl<'a> HostContext<'a> {
         e
     }
 
+    /// The error of a context method a prepare hook may not use (`0A000`): what it reads or
+    /// reserves would happen at resolve instead of where the statement's evaluation reaches it.
+    fn not_in_prepare(&mut self, what: &str) -> EngineError {
+        let e = EngineError::new(
+            SqlState::FeatureNotSupported,
+            format!("{}: a prepare hook cannot {what}", self.who()),
+        );
+        self.fail(e)
+    }
+
     /// Mark a speculative call abandoned (see `speculative`).
     fn abandon(&mut self) -> EngineError {
         self.abandoned = true;
@@ -277,6 +322,9 @@ impl<'a> HostContext<'a> {
                 format!("{}: a reservation must be non-negative", self.who()),
             );
             return Err(self.fail(e));
+        }
+        if self.consts.is_some() {
+            return Err(self.not_in_prepare("reserve scalar bytes"));
         }
         if self.speculative {
             return Err(self.abandon());
@@ -366,6 +414,9 @@ impl<'a> HostContext<'a> {
     /// VOLATILE function may read it: from any other registration it fails with SQLSTATE `38004`.
     pub fn transaction_time(&mut self) -> Result<i64> {
         self.needs(READS_STABLE, "the transaction clock")?;
+        if self.consts.is_some() {
+            return Err(self.not_in_prepare("read the transaction clock"));
+        }
         let Some(exec) = self.exec else {
             return Ok(0);
         };
@@ -388,6 +439,9 @@ impl<'a> HostContext<'a> {
     /// registration it fails with SQLSTATE `38004`.
     pub fn random_fill(&mut self, buf: &mut [u8]) -> Result<()> {
         self.needs(READS_VOLATILE, "the random source")?;
+        if self.consts.is_some() {
+            return Err(self.not_in_prepare("read the random source"));
+        }
         if self.speculative {
             return Err(self.abandon());
         }
@@ -397,6 +451,62 @@ impl<'a> HostContext<'a> {
             return Err(self.fail(e));
         }
         Ok(())
+    }
+
+    /// The number of arguments the kernel receives: the function's parameter count, or for a
+    /// VARIADIC `"any"` function called with a spread, its fixed parameters plus the spread
+    /// arguments (extensibility.md §4.2.8). 0 in a host aggregate's context.
+    pub fn num_args(&self) -> usize {
+        self.call.types.map_or(0, |t| t.args.len())
+    }
+
+    /// The resolved static type of argument `i` (0-based) as the kernel receives it: the declared
+    /// type of a concrete parameter, and for a family, polymorphic or `"any"` parameter the type the
+    /// call bound (an enum's labels, a composite's fields, an array's element type, a range's
+    /// subtype, a host type's name and component) — PostgreSQL's `get_fn_expr_argtype`. It
+    /// allocates nothing. Panics when `i` is out of range, as an index expression does; a host
+    /// aggregate's context has no argument types.
+    pub fn arg_type(&self, i: usize) -> TypeInfo<'a> {
+        let types = self
+            .call
+            .types
+            .expect("jed: HostContext::arg_type: a host aggregate's context has no argument types");
+        TypeInfo::of(&types.args[i])
+    }
+
+    /// The call's resolved result type: the declared one, or for a generic function the type its
+    /// result rule decided for the call (PostgreSQL's `get_call_result_type`). The kernel's result
+    /// is checked against it. The default [`TypeInfo`] in a host aggregate's context.
+    pub fn result_type(&self) -> TypeInfo<'a> {
+        match self.call.types {
+            Some(t) => TypeInfo::of(&t.result),
+            None => TypeInfo::default(),
+        }
+    }
+
+    /// Whether the call passed its VARIADIC parameter as one array with the VARIADIC keyword —
+    /// `f(VARIADIC ARRAY[1, 2])` — rather than as a spread of arguments (PostgreSQL's
+    /// `get_fn_expr_variadic`). A VARIADIC `"any"` function reads it to tell
+    /// `f(VARIADIC ARRAY[1, 2])`, whose one argument is the array of values, from
+    /// `f(ARRAY[1, 2])`, whose one value is an array.
+    pub fn variadic(&self) -> bool {
+        self.call.variadic
+    }
+
+    /// The state the function's prepare hook returned for this call (see
+    /// [`HostFunction::prepare`]), or `None` when it has none. The state is the call's, made once
+    /// per statement execution and shared by every row of it; downcast it to the hook's type.
+    pub fn prepared(&self) -> Option<&'a (dyn Any + Send + Sync)> {
+        self.call.prepared
+    }
+
+    /// The value of argument `i` (0-based) when the call passes a constant there — a literal,
+    /// `NULL`, or an omitted parameter's default, converted to its parameter's type — and `None`
+    /// when the argument is computed per row (a column, an expression, a bind parameter). It reads
+    /// the call's constants in a prepare hook (see [`HostFunction::prepare`]); in a kernel call,
+    /// which receives the values, it is `None`.
+    pub fn const_arg(&self, i: usize) -> Option<&'a Value> {
+        self.consts.and_then(|c| c[i].as_ref())
     }
 
     /// Argument `j`'s NULL mask in a lane kernel's call: `None` when no row of the lane is NULL,

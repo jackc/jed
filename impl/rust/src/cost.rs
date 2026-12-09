@@ -486,6 +486,16 @@ impl Meter {
         }
     }
 
+    /// A fresh meter with ceiling `limit` (`limit <= 0` ⇒ unlimited) and the cancellation `cancel`,
+    /// unattached to any session total: a host prepare hook's at resolve, whose units reach the
+    /// statement's meter where the call is first evaluated (extensibility.md §4.2.8).
+    pub(crate) fn unattached(limit: i64, cancel: Option<CancellationToken>) -> Self {
+        Meter {
+            cancel,
+            ..Meter::with_limit(limit)
+        }
+    }
+
     /// A fresh meter for a statement run on a session (spec/design/session.md §5.4): the per-statement
     /// `limit` (`max_cost`), the session lifetime budget the meter live-charges into, and the session's
     /// optional cancellation poll (`57014`, spec/design/api.md §11.4). Built by

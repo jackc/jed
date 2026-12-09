@@ -82,7 +82,10 @@ export type HostSlotKind =
   | "anycompatible"
   | "anycompatiblearray"
   | "anyrange"
-  | "anyenum";
+  | "anyenum"
+  // PostgreSQL's "any" (extensibility.md §4.2.8): one argument of any type, passed as it is, bound
+  // to nothing; as a VARIADIC parameter, any number of them, each its own argument.
+  | "any";
 
 // HostSlot is one declared argument slot of a generic host function.
 export type HostSlot = {
@@ -264,6 +267,11 @@ function parseHostResult(
   if (name.startsWith(FAMILY_SLOT_PREFIX)) {
     throw invalid("a family is not a result type; declare promoted or same_as_input");
   }
+  if (name === "any") {
+    throw invalid(
+      '"any" is not a result type; declare same_as_input to return an "any" argument\'s type',
+    );
+  }
   const k = polymorphicSlotKind(name);
   if (k !== null) {
     if (k === "anyrange") {
@@ -413,6 +421,7 @@ export function resultMayCollate(f: HostFuncEntry): boolean {
       return (
         sl.kind === "anyelement" ||
         sl.kind === "anycompatible" ||
+        sl.kind === "any" ||
         (concreteScalar(sl) && collatable(sl.sig))
       );
     }
@@ -454,9 +463,10 @@ export type CallArg = {
   literal: boolean; // a bare string literal
 };
 
-// GenericCall is a chosen generic candidate's per-call types: the types its arguments convert to and
-// its result type (adoptGeneric).
-export type GenericCall = { sigs: HostSig[]; result: ResolvedType };
+// GenericCall is a chosen generic candidate's per-call types: the types its arguments convert to
+// (sigs), each argument's type after conversion as the kernel receives it (ctys, call order), and its
+// result type (adoptGeneric).
+export type GenericCall = { sigs: HostSig[]; ctys: ResolvedType[]; result: ResolvedType };
 
 // numericLiteral reports a bare integer or decimal constant, which adapts to its context's type.
 function numericLiteral(a: CallArg): boolean {
@@ -490,14 +500,23 @@ export function bindGeneric(
     elem: null,
     rng: null,
     compat: null,
+    // A bare string literal is text to an "any" slot, as to jed's own concat (functions.md §9.1):
+    // unknown only in the literal retry.
     unknown: args.map(
-      (a, i) => a.src.kind === "unknown" || (a.literal && (retry || slotPolymorphic(slots[i]!))),
+      (a, i) =>
+        a.src.kind === "unknown" ||
+        (a.literal && (retry || (slotPolymorphic(slots[i]!) && slots[i]!.kind !== "any"))),
     ),
   };
   // Concrete and family slots, position by position.
   for (let i = 0; i < n; i++) {
     const sl = slots[i]!;
     const a = args[i]!;
+    if (sl.kind === "any" && !b.unknown[i]) {
+      // "any" takes the argument as it is, at no cost, and never counts as an exact match.
+      b.target[i] = a.ty;
+      continue;
+    }
     if (slotPolymorphic(sl)) continue;
     if (b.unknown[i]) {
       if (a.literal && !literalFits(sl)) return null;
@@ -817,6 +836,13 @@ export function adoptGeneric(
         case "anycompatiblearray":
           target = arrayOfType(b.compat!);
           break;
+        case "any":
+          // An unknown argument in an "any" slot: a bare NULL (or string literal, in the literal
+          // retry) is text, as jed's own concat reads one; a bare $N stays undetermined, 42P18 when
+          // the statement's parameter types are settled, as PostgreSQL leaves it.
+          if (args[i]!.kind === "param") continue;
+          target = { kind: "text" };
+          break;
         default:
           // An unknown argument in a concrete or family slot takes the slot's type, a family its
           // parameter type (functions.md §9.1).
@@ -863,15 +889,15 @@ export function adoptGeneric(
       ctys[i] = target;
     }
   }
-  const sigs = ctys.map((t) => sigOfResolved(t) ?? NO_SIG);
+  const sigs = ctys.map((t) => (t.kind === "null" ? null : sigOfResolved(t)) ?? NO_SIG);
   const result = genericResult(fn, b, ctys);
   for (let i = 0; i < ctys.length; i++) tys[i] = ctys[i]!;
-  return { sigs, result };
+  return { sigs, ctys, result };
 }
 
 // arrayOfType is the array type over element type t. An array has no array type of its own (an array
 // value carries its dimensions), so an array element is PostgreSQL's 42704.
-function arrayOfType(t: ResolvedType): ResolvedType {
+export function arrayOfType(t: ResolvedType): ResolvedType {
   if (t.kind === "array") {
     throw engineError("undefined_object", `could not find array type for data type ${rtName(t)}`);
   }

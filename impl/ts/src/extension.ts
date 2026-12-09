@@ -71,6 +71,9 @@ import {
   uuidHostValue,
 } from "./host_type.ts";
 import { resolveCallNotation } from "./host_call_form.ts";
+import type { HostPrepare } from "./host_prepare.ts";
+import { describeType, type HostCallInfo } from "./host_typeinfo.ts";
+import { sigResolved } from "./host_resolve.ts";
 import {
   type HostResultRule,
   type HostSlot,
@@ -233,21 +236,44 @@ export interface HostFunctionSpec {
   // is an array (T[], anyarray or anycompatiblearray), and a call passes it either as one or more
   // trailing arguments of its element type, which the engine collects into an array of their bound
   // element type — f(1, 2, 3) — or, with the VARIADIC keyword before the last argument, as an array
-  // directly — f(VARIADIC ARRAY[1, 2, 3]). A VARIADIC parameter that is not an array, or a function
-  // with no parameter, fails registration with 42P13. A call in named notation does not reach a
-  // variadic function.
+  // directly — f(VARIADIC ARRAY[1, 2, 3]). The parameter may instead be "any" (VARIADIC "any"): a call
+  // passes one or more trailing arguments, each to the kernel as its own argument of its own type,
+  // unconverted (HostContext.argType), or with the keyword one array, which HostContext.variadic
+  // reports. A VARIADIC parameter that is neither, or a function with no parameter, fails
+  // registration with 42P13. A call in named notation does not reach a variadic function.
   variadic?: boolean;
+  // A prepare hook (default none): PostgreSQL's fn_extra, made deterministic. The hook runs once when
+  // a call of the function is resolved — once per statement execution — with the call's resolved
+  // types and the arguments it passes as constants (HostContext.constArg; a column, an expression or
+  // a bind parameter is absent), and the value it returns is what every kernel call of that call
+  // reads through HostContext.prepared: a pattern compiled once instead of per row, a parsed path, a
+  // resolved zone. Kernels must not modify it.
+  //
+  // The hook is part of the function: it must be a deterministic function of the call's types and
+  // constants and must not keep ctx. It may charge the statement's meter through ctx (counted as it
+  // runs, and charged to the statement once, when the call is first evaluated; a call never
+  // evaluated charges nothing) and read the session time zone and the input collation as the
+  // function's volatility permits. It cannot reserve scalar bytes or read the transaction clock or
+  // the random source (0A000): those belong where the statement's evaluation reaches the call. An
+  // error it throws is not raised at resolve: it is the call's error where execution first reaches
+  // the call, so a call no row reaches raises nothing, as a constant-pattern error does in
+  // PostgreSQL. A function naming an engine kernel cannot have a prepare hook (22023), nor can one
+  // that backs a registered cast (0A000).
+  prepare?: HostPrepare;
 }
 
 // CallNotation is a registered function's call notation (builtin-registration.md §3.1 item 4,
 // extensibility.md §4.2.7; host_call_form.ts): its parameter names (null: none), the defaults of its
 // trailing parameters (validated against their types at registration), and whether its last
-// parameter collects trailing arguments (variadic; varElem is its element slot).
+// parameter collects trailing arguments (variadic; varElem is its element slot). variadicAny marks a
+// VARIADIC "any" last parameter (extensibility.md §4.2.8): a spread passes each trailing argument as
+// its own kernel argument, of its own type, not collected in an array.
 export type CallNotation = {
   paramNames: readonly string[] | null;
   defaults: readonly Value[];
   variadic: boolean;
   varElem: HostSlot | null;
+  variadicAny: boolean;
 };
 
 // NO_NOTATION is the call notation of a function declaring none.
@@ -256,6 +282,7 @@ export const NO_NOTATION: CallNotation = {
   defaults: [],
   variadic: false,
   varElem: null,
+  variadicAny: false,
 };
 
 // A registered host function (the internal, defaults-resolved form).
@@ -293,8 +320,10 @@ export class HostFuncEntry {
   // Whether any declared argument type may need coerceArg (a host, decimal, f64 or uuid parameter of
   // a kernel other than a lane kernel).
   private readonly coerces: boolean;
-  // The free batch-of-one call frames (HostCallFrame).
+  // The free batch-of-one call frames (HostCallFrame) of the function's arity, and of the other
+  // argument counts a VARIADIC "any" spread passes (by count, made on first use).
   private readonly frames: HostCallFrame[] = [];
+  private spreadFrames: Map<number, HostCallFrame[]> | null = null;
   // slots and rule are a generic function's signature (host_signature.ts, extensibility.md §4.2.6): a
   // family, polymorphic or container slot, or a result rule. null for a function of concrete scalar
   // types, whose argTypes and result then say everything; for a generic one argTypes and result hold
@@ -308,6 +337,12 @@ export class HostFuncEntry {
   readonly defaults: readonly Value[];
   readonly variadic: boolean;
   readonly varElem: HostSlot | null;
+  readonly variadicAny: boolean;
+  // The prepare hook (HostFunctionSpec.prepare), or null.
+  readonly prepare: HostPrepare | null;
+  // A concrete function's declared types as its calls' kernels read them (HostContext.argType),
+  // shared by every call without types or prepared state of its own; null for a generic function.
+  readonly staticInfo: HostCallInfo | null;
 
   // withSigs is this entry with its signature types re-pointed (freezing / thawing a registry's host
   // type entries), or (host_call_form.ts) with its slots and result rule in a call's order.
@@ -378,6 +413,8 @@ export class HostFuncEntry {
     this.defaults = notation.defaults;
     this.variadic = notation.variadic;
     this.varElem = notation.varElem;
+    this.variadicAny = notation.variadicAny;
+    this.prepare = spec.prepare ?? null;
     this.spec = spec;
     this.argTypes = argTypes;
     this.result = result;
@@ -399,6 +436,15 @@ export class HostFuncEntry {
       this.perByte = spec.sizeCost ?? 0n;
     }
     this.cost = cost;
+    this.staticInfo =
+      slots === null
+        ? {
+            args: argTypes.map((t) => describeType(sigResolved(t))),
+            result: describeType(sigResolved(result)),
+            variadic: false,
+            prep: null,
+          }
+        : null;
     this.componentId = spec.componentId ?? null;
     this.semanticVersion = spec.semanticVersion ?? 0;
     this.kernel = kernel;
@@ -427,14 +473,27 @@ export class HostFuncEntry {
 
   // takeFrame hands out reusable storage for one batch-of-one call (HostCallFrame): a free frame of
   // this function's, or a new one when every frame is in use (a call of this function nested in
-  // another's arguments, or one held across an asynchronous argument).
-  takeFrame(): HostCallFrame {
-    return this.frames.pop() ?? new HostCallFrame(this.argTypes.length);
+  // another's arguments, or one held across an asynchronous argument). n is the call's argument
+  // count: the function's arity, or a VARIADIC "any" spread's.
+  takeFrame(n: number = this.argTypes.length): HostCallFrame {
+    return this.freeFrames(n).pop() ?? new HostCallFrame(n);
+  }
+
+  // freeFrames is the free list of frames of n arguments.
+  private freeFrames(n: number): HostCallFrame[] {
+    if (n === this.argTypes.length) return this.frames;
+    this.spreadFrames ??= new Map();
+    let fs = this.spreadFrames.get(n);
+    if (fs === undefined) {
+      fs = [];
+      this.spreadFrames.set(n, fs);
+    }
+    return fs;
   }
 
   // releaseFrame returns a frame whose call ended without reaching the kernel (a NULL argument).
   releaseFrame(frame: HostCallFrame): void {
-    this.frames.push(frame);
+    this.freeFrames(frame.args.length).push(frame);
   }
 
   // callFrame calls the kernel for ONE row — the batch-of-one path of every site that does not
@@ -467,7 +526,7 @@ export class HostFuncEntry {
       out = results[0]!;
       results.length = 0;
     }
-    this.frames.push(frame);
+    this.releaseFrame(frame);
     return out;
   }
 
@@ -722,8 +781,14 @@ export function newHostFunction(
   const { argTypes, result } = sig;
   const laneForms = laneKernel === null ? null : resolveLaneForms(name, argTypes, result);
   const kfacts = namesKernel ? resolveEngineKernel(spec, argTypes, result) : null;
+  if (namesKernel && spec.prepare !== undefined) {
+    throw engineError(
+      "invalid_parameter_value",
+      `host function ${name}: a function naming an engine kernel cannot have a prepare hook`,
+    );
+  }
   // The call notation (extensibility.md §4.2.7), checked as CREATE FUNCTION checks it.
-  const notation = resolveCallNotation(spec, { slots: sig.slots, argTypes });
+  const notation = resolveCallNotation(spec, { slots: sig.slots, argTypes, rule: sig.rule });
   // One kind per name (builtin-registration.md D10): no host function under a built-in or host
   // aggregate's, a window function's or a set-returning function's name.
   checkNameKind(

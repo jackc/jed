@@ -9,6 +9,7 @@
 // (finishHostCall): the defaults as constants, the spread arguments collected into an array.
 // Mirrors impl/go/host_call_form.go.
 
+import type { Expr } from "./ast.ts";
 import { engineError, type EngineError } from "./errors.ts";
 import {
   ambiguousFuncOverload,
@@ -21,6 +22,7 @@ import {
 import type { CallNotation, HostFuncEntry, HostFunctions, HostFunctionSpec } from "./extension.ts";
 import { FUNCTION_NO_MATCH } from "./error_hint.ts";
 import {
+  completeHostCall,
   genericHostCallNode,
   hostCallNode,
   hostRegistryOf,
@@ -29,6 +31,7 @@ import {
   sigResolved,
 } from "./host_resolve.ts";
 import {
+  arrayOfType,
   checkValueOf,
   type GenericCall,
   type HostResultRule,
@@ -40,17 +43,23 @@ import {
   slotPolymorphic,
 } from "./host_signature.ts";
 import { type HostSig, type HostTypeEntry, sigName } from "./host_type.ts";
+import { ownCallInfo } from "./host_typeinfo.ts";
 import type { ParamTypes, Scope } from "./scope.ts";
 import type { Value } from "./value.ts";
 
 // resolveCallNotation validates a host function's parameter names, defaults and VARIADIC marking at
 // registration (newHostFunction), as PostgreSQL's CREATE FUNCTION does: 42P13 for a name count that
-// is not the parameter count, a name used twice, more defaults than parameters, or a VARIADIC
-// parameter that is no array (or no parameter at all); 0A000 for a default of a family or polymorphic
-// parameter; 42804 for a default that is no value of its parameter's type.
+// is not the parameter count, a name used twice, more defaults than parameters, a VARIADIC parameter
+// that is neither an array nor "any" (or no parameter at all), or a same_as_input result naming a
+// VARIADIC "any" parameter; 0A000 for a default of a family or polymorphic parameter; 42804 for a
+// default that is no value of its parameter's type.
 export function resolveCallNotation(
   spec: HostFunctionSpec,
-  sig: { slots: readonly HostSlot[] | null; argTypes: readonly HostSig[] },
+  sig: {
+    slots: readonly HostSlot[] | null;
+    argTypes: readonly HostSig[];
+    rule: HostResultRule | null;
+  },
 ): CallNotation {
   const name = spec.name;
   const invalid = (msg: string): EngineError =>
@@ -73,6 +82,7 @@ export function resolveCallNotation(
     paramNames = names.slice();
   }
   let variadic = false;
+  let variadicAny = false;
   let varElem: HostSlot | null = null;
   if (spec.variadic === true) {
     if (arity === 0) throw invalid("a VARIADIC function needs a parameter");
@@ -81,6 +91,13 @@ export function resolveCallNotation(
       varElem = { kind: "anyelement", sig: NO_SIG, ctype: null, family: "" };
     } else if (last.kind === "anycompatiblearray") {
       varElem = { kind: "anycompatible", sig: NO_SIG, ctype: null, family: "" };
+    } else if (last.kind === "any") {
+      // VARIADIC "any": each spread argument is its own argument, of its own type.
+      if (sig.rule !== null && sig.rule.kind === "sameAs" && sig.rule.arg === arity - 1) {
+        throw invalid('same_as_input cannot name a VARIADIC "any" parameter');
+      }
+      varElem = { kind: "any", sig: NO_SIG, ctype: null, family: "" };
+      variadicAny = true;
     } else if (last.kind === "exact" && last.ctype !== null && last.ctype.kind === "array") {
       const elem = last.ctype.elem;
       const s = sigOfResolved(elem);
@@ -117,7 +134,7 @@ export function resolveCallNotation(
     }
     defaults.push(c);
   }
-  return { paramNames, defaults, variadic, varElem };
+  return { paramNames, defaults, variadic, varElem, variadicAny };
 }
 
 // slotType is the type a concrete (exact or container) slot names.
@@ -140,6 +157,7 @@ export function remapNotation(
     defaults: n.defaults.map((v, i) => checkValueOf(v, slotType(slots[first + i]!)) ?? v),
     variadic: n.variadic,
     varElem: n.varElem === null ? null : remapSlot(n.varElem, remap),
+    variadicAny: n.variadicAny,
   };
 }
 
@@ -163,6 +181,9 @@ export type HostCallForm = {
   // ambiguous marks a form standing for two functions whose forms the call cannot tell apart
   // (PostgreSQL's oid-0 candidate): selecting it is 42725.
   ambiguous: boolean;
+  // variadicKw marks a form taking the call's VARIADIC keyword: its last argument is the variadic
+  // parameter's array (HostContext.variadic).
+  variadicKw: boolean;
 };
 
 // formIdentity reports a form that passes the call's arguments to the parameters as written.
@@ -182,6 +203,7 @@ export function plainForms(reg: HostFunctions, ids: readonly number[]): HostCall
       nvargs: 0,
       ndargs: 0,
       ambiguous: false,
+      variadicKw: false,
     };
   });
 }
@@ -256,6 +278,7 @@ function callForm(
     nvargs: 0,
     ndargs: 0,
     ambiguous: false,
+    variadicKw: false,
   };
   let eff: readonly HostSlot[];
   if (named) {
@@ -286,6 +309,7 @@ function callForm(
     eff = params.map((p) => slots[p]!);
   } else if (variadicKw) {
     if (!f.variadic || nargs !== arity) return null;
+    form.variadicKw = true;
     eff = slots;
   } else if (f.variadic && nargs >= arity) {
     form.nvargs = nargs - arity + 1;
@@ -414,9 +438,34 @@ export function namedCallNoMatch(reg: HostFunctions | null, e: FuncCallArgs): En
 // finishHostCall builds the call node of the chosen form: the call's arguments (rargs, already
 // converted for the form's slots) laid out in declared parameter order, an omitted parameter's
 // default as a constant, and the spread variadic arguments collected into one array of their bound
-// element type. call is a generic form's per-call types (call order), null for a concrete form. A
-// form standing for two functions is 42725.
+// element type — or, for a VARIADIC "any" parameter, passed each as its own argument. call is a
+// generic form's per-call types (call order), null for a concrete form. A form standing for two
+// functions is 42725. The node is then completed (completeHostCall) over args, the call's arguments
+// as written: its input collation and its prepare hook.
 export function finishHostCall(
+  scope: Scope,
+  name: string,
+  form: HostCallForm,
+  rargs: RExpr[],
+  call: GenericCall | null,
+  op: boolean,
+  params: ParamTypes | null,
+  args: readonly Expr[],
+): { node: RExpr; type: ResolvedType } {
+  const r = buildHostCall(scope, name, form, rargs, call, op, params);
+  if (form.variadicKw && r.node.kind === "hostFunc") {
+    // The VARIADIC keyword passed the variadic parameter's array (HostContext.variadic).
+    const shared = hostRegistryOf(scope)!.functionAt(form.id).staticInfo;
+    const info = ownCallInfo(r.node.info ?? null, shared);
+    info.variadic = true;
+    r.node.info = info;
+  }
+  completeHostCall(scope, params, r.node, args);
+  return r;
+}
+
+// buildHostCall is finishHostCall's node.
+function buildHostCall(
   scope: Scope,
   name: string,
   form: HostCallForm,
@@ -429,20 +478,37 @@ export function finishHostCall(
   if (form.ambiguous) throw ambiguousFuncOverload(name);
   const id = form.id;
   noteHostCall(params, reg, id);
-  if (formIdentity(form)) {
-    if (call !== null) return genericHostCallNode(reg, id, name, rargs, call.sigs, call.result);
+  const fn = reg.functionAt(id);
+  if (fn.variadicAny && form.variadicKw) {
+    // VARIADIC "any" with the keyword: the last argument is passed as it is, and must be an array
+    // (PostgreSQL's ParseFuncOrColumn), a bare NULL included.
+    const last = call !== null && call.ctys.length > 0 ? call.ctys[call.ctys.length - 1]! : null;
+    if (last === null || last.kind !== "array") {
+      throw engineError("datatype_mismatch", "VARIADIC argument must be an array");
+    }
+  }
+  if (formIdentity(form) || (fn.variadicAny && form.nvargs > 0)) {
+    // The arguments are the parameters as declared, or a VARIADIC "any" spread, each its own
+    // argument of its own type.
+    if (call !== null) {
+      return genericHostCallNode(reg, id, name, rargs, call.sigs, call.ctys, call.result);
+    }
     return hostCallNode(reg, id, name, rargs, op);
   }
-  const fn = reg.functionAt(id);
   const arity = fn.argTypes.length;
   const out = new Array<RExpr | null>(arity).fill(null);
   const sigs: HostSig[] | null = call !== null ? new Array<HostSig>(arity).fill(NO_SIG) : null;
+  const types: ResolvedType[] | null =
+    call !== null ? new Array<ResolvedType>(arity).fill({ kind: "null" }) : null;
   let callSigs: readonly HostSig[] = call !== null ? call.sigs : form.argTypes;
   const fixed = form.nvargs > 0 ? arity - 1 : rargs.length;
   for (let k = 0; k < fixed; k++) {
     const p = paramOf(form, k);
     out[p] = rargs[k]!;
-    if (sigs !== null) sigs[p] = call!.sigs[k]!;
+    if (sigs !== null) {
+      sigs[p] = call!.sigs[k]!;
+      types![p] = call!.ctys[k]!;
+    }
   }
   if (form.nvargs > 0) {
     const node: RExpr & { kind: "array" } = {
@@ -453,18 +519,34 @@ export function finishHostCall(
     };
     if (call !== null && call.sigs[fixed] !== NO_SIG) node.elemSig = call.sigs[fixed]!;
     out[arity - 1] = node;
-    if (sigs !== null) sigs[arity - 1] = NO_SIG;
+    if (sigs !== null) {
+      sigs[arity - 1] = NO_SIG;
+      // The collected array: of the bound element type (every spread argument converted to it).
+      const sl = fn.slots![arity - 1]!;
+      if (sl.ctype !== null) {
+        types![arity - 1] = sl.ctype;
+      } else {
+        try {
+          types![arity - 1] = arrayOfType(call!.ctys[fixed]!);
+        } catch {
+          // an array element has no array type: the kernel reads the array's type as unknown
+        }
+      }
+    }
   }
   const firstDefault = arity - fn.defaults.length;
   for (let p = 0; p < arity; p++) {
     if (out[p] !== null) continue;
     out[p] = valueToRExpr(fn.defaults[p - firstDefault]!);
-    if (sigs !== null) sigs[p] = fn.argTypes[p]!;
+    if (sigs !== null) {
+      sigs[p] = fn.argTypes[p]!;
+      types![p] = slotType(signatureSlots(fn)[p]!);
+    }
   }
   const args = out as RExpr[];
   const r =
     call !== null
-      ? genericHostCallNode(reg, id, name, args, sigs!, call.result)
+      ? genericHostCallNode(reg, id, name, args, sigs!, types!, call.result)
       : hostCallNode(reg, id, name, args, op);
   if (call === null) callSigs = form.argTypes;
   // The call's input collation is derived over its arguments as written (noteHostInputCollation).

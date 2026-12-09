@@ -399,9 +399,11 @@ an enum's or composite's name), a host type's `ComponentID()`, an array's elemen
 subtype (`Elem()`), a composite's fields (`NumFields`, `FieldName`, `FieldType`) and an enum's labels
 (`NumLabels`, `Label`). For a generic parameter (`anyelement`, a family, `"any"`) that is the type
 the call bound, so a `NULL::mood` argument still tells the kernel its enum. A domain reads as its
-base type. Reading types allocates nothing.
+base type. Reading types allocates nothing. The methods are named in each core's idiom: Rust
+`ctx.arg_type(i)` / `result_type()` / `variadic()` and `TypeInfo::kind()`, TypeScript
+`ctx.argType(i)` / `resultType()` / `variadic()` and `typeInfo.kind()`.
 
-**Prepare hooks** (`WithPrepare`). A hook runs once per call per statement, before any row, with the
+**Prepare hooks** (Go `WithPrepare`, Rust `.prepare(…)`, TypeScript `prepare:`). A hook runs once per call per statement, before any row, with the
 call's types and its constant arguments (`ctx.ConstArg(i)`: a literal, `NULL` or default; a column
 or bind parameter is absent), and returns a state the kernel reads with `ctx.Prepared()` — a pattern
 compiled once instead of on every row. The hook may `Charge`; its units reach the statement's cost
@@ -414,8 +416,7 @@ no conversion; a bare string literal or `NULL` arrives as `text`, and an untyped
 `42P18`. A last `"any"` parameter with `WithVariadic` takes one or more trailing arguments, each
 passed to the kernel as its own argument of its own type — PostgreSQL's form for `concat` and
 `format`. With the `VARIADIC` keyword the kernel receives one array instead, and `ctx.Variadic()`
-reports it; the argument must be an array (`42804`). The Rust and TypeScript cores do not have these
-yet.
+reports it; the argument must be an array (`42804`).
 
 <CodeTabs topic="host-typed-kernels" />
 

@@ -6933,8 +6933,8 @@ fn resolve_node(
                 params,
             )?;
             // A host call's input collation (HostContext::collation), from its arguments as
-            // written.
-            note_host_input_collation(scope, &mut r, args.iter())?;
+            // written, then its prepare hook (extensibility.md §4.2.8).
+            complete_host_call(scope, params, &mut r, args.iter())?;
             Ok((r, t))
         }),
         Expr::Literal(Literal::Null, _) => Ok((RExpr::ConstNull, ResolvedType::Null)),

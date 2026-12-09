@@ -1448,6 +1448,11 @@ pub(crate) enum RExpr {
         /// which its input collation is derived; `None` when the call's arguments are the
         /// parameters as declared.
         call_sigs: Option<Box<HostCallSigs>>,
+        /// What the kernel's context reads beyond the registration (executor/host_typeinfo.rs):
+        /// the call's argument and result types, its VARIADIC-keyword flag and its prepared state.
+        /// `None` for a concrete call with none of its own, whose context reads the function's
+        /// shared types.
+        info: Option<Box<super::HostCallInfo>>,
     },
     /// A polymorphic array-function call (spec/design/array-functions.md §3). Resolved over the
     /// `anyarray`/`anyelement` pseudo-families (§2); the resolved element/array type lives in the

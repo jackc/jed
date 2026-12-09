@@ -200,7 +200,14 @@ fn host_context_charges_through_a_batch_of_one_call() {
     let mut m = jed::cost::Meter::new();
     for _ in 0..101 {
         let mut args = [Value::Int(7)];
-        let mut ctx = HostContext::for_func(hf, None, None, Some(&mut m), None);
+        let mut ctx = HostContext::for_func(
+            hf,
+            None,
+            None,
+            Some(&mut m),
+            None,
+            jed::executor::HostCallView::of(hf, None),
+        );
         let out = hf.call_one(&mut ctx, &mut args, &hf.arg_types).unwrap();
         assert_eq!(out, Value::Int(7));
     }

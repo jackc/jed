@@ -36,6 +36,9 @@ struct Slot {
     /// The call node's NULL handling and input collation (extensibility.md §4.2.4).
     strict: bool,
     coll: Option<HostInputColl>,
+    /// The call's types, VARIADIC-keyword flag and prepared state (extensibility.md §4.2.8), as
+    /// its kernel's context reads them; `None` for a concrete call with none of its own.
+    info: Option<HostCallInfo>,
     /// The call's argument types, to which the kernel's arguments are converted: the function's
     /// declared types, or a generic call's per-call types (extensibility.md §4.2.6).
     arg_types: Vec<SigType>,
@@ -156,12 +159,19 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
             strict,
             coll,
             generic,
+            info,
             ..
         } => {
             // A zero-argument call is never prefetched: its kernel receives no columns, so it could
-            // not learn the batch's row count.
+            // not learn the batch's row count. A call whose prepare failed fails at its first call,
+            // which replay reaches.
+            let prepare_failed = info
+                .as_ref()
+                .and_then(|i| i.prep.as_ref())
+                .is_some_and(|p| p.err.is_some());
             if ext.function(*id).batchable()
                 && !args.is_empty()
+                && !prepare_failed
                 && args.iter().all(trivially_evaluable)
             {
                 out.push(Slot {
@@ -170,6 +180,7 @@ fn collect(e: &RExpr, ext: &crate::extension::ExtensionRegistry, out: &mut Vec<S
                     args: args.iter().map(clone_trivial).collect(),
                     strict: *strict,
                     coll: coll.as_deref().cloned(),
+                    info: info.as_deref().cloned(),
                     arg_types: generic
                         .as_deref()
                         .map_or_else(|| ext.function(*id).arg_types.clone(), |g| g.args.clone()),
@@ -364,8 +375,15 @@ fn prefetch<'r>(
         return;
     }
     let mut out = slot.out.borrow_mut();
-    let mut ctx =
-        HostContext::speculative(hf, env.exec, Some(env.rng), Some(meter), slot.coll.as_ref());
+    let call = HostCallView::of(hf, slot.info.as_ref());
+    let mut ctx = HostContext::speculative(
+        hf,
+        env.exec,
+        Some(env.rng),
+        Some(meter),
+        slot.coll.as_ref(),
+        call,
+    );
     let error = hf.call_batch_into(
         &mut ctx,
         &cols,
@@ -490,7 +508,8 @@ impl<'r> HostValueRun<'r> {
     fn call_one(&self, v: Value, meter: &mut Meter) -> Result<Value> {
         let hf = self.registry.function(self.id);
         let mut one = [v];
-        let mut ctx = HostContext::for_func(hf, Some(self.exec), None, Some(meter), None);
+        let call = HostCallView::of(hf, None);
+        let mut ctx = HostContext::for_func(hf, Some(self.exec), None, Some(meter), None, call);
         let out = hf.call_one(&mut ctx, &mut one, &hf.arg_types)?;
         self.registry.checked_result(self.id, out)
     }
@@ -574,7 +593,8 @@ impl<'r> HostValueRun<'r> {
             col.push(x);
         }
         let rows = col.len();
-        let mut ctx = HostContext::speculative(hf, self.exec, None, Some(meter), None);
+        let call = HostCallView::of(hf, None);
+        let mut ctx = HostContext::speculative(hf, self.exec, None, Some(meter), None, call);
         self.error = hf.call_batch_into(
             &mut ctx,
             &self.col,

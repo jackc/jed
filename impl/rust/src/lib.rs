@@ -134,8 +134,8 @@ pub use executor::{
     DEFAULT_TEMP_BUFFERS, ScriptSummary, SessionOptions, TxStatus,
 };
 // The host kernel call context (spec/design/extensibility.md §4.2.4): every host kernel's first
-// parameter.
-pub use executor::HostContext;
+// parameter, and the call's resolved types it describes (§4.2.8).
+pub use executor::{HostContext, TypeInfo, TypeKind};
 // The environment (spec/design/environment.md) — every input from outside the engine except storage:
 // loaded Unicode and time-zone data, host functions, and the random and clock sources. A host builds
 // one and hands it to `create_memory`/`create`/`open` via `MemoryOptions`/`OpenOptions`.
@@ -143,7 +143,8 @@ pub use environment::{Environment, EnvironmentBuilder};
 // Host extensibility (spec/design/extensibility.md §4.2) — the host registers scalar functions on an
 // `EnvironmentBuilder`.
 pub use extension::{
-    HostBatchKernel, HostFunction, HostKernel, HostLaneKernel, Lane, LaneError, LaneOut, Volatility,
+    HostBatchKernel, HostFunction, HostKernel, HostLaneKernel, HostPrepare, Lane, LaneError,
+    LaneOut, PreparedState, Volatility,
 };
 // The engine kernels a host function may name instead of a callback (extensibility.md §4.2.5).
 pub use engine_kernel::{EngineKernelInfo, EngineKernelSlot, engine_kernels};
@@ -1102,6 +1103,9 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // Host functions with named parameters, defaults and VARIADIC, and bare literals adapting into
     // container slots (builtin-registration.md §3.1 items 4–5, extensibility.md §4.2.7).
     "host.call_notation",
+    // Typed kernels, prepare hooks and VARIADIC "any" (builtin-registration.md §3.2 items 3–4, §3.1
+    // item 4, extensibility.md §4.2.8).
+    "host.typed_kernels",
     "func.local_clock",
     "grammar.datetime_typmod_zone_literal",
     // interval ± interval → interval and unary minus (interval.md §5).
