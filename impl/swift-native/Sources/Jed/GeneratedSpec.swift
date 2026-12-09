@@ -46,8 +46,8 @@ struct RangeSpecFact: Equatable, Sendable {
 }
 
 enum GeneratedSpec {
-    static let baseline = "c7d5df45b37f4fb14339ef8118e4d889cc2513f1"
-    static let fingerprint = "d074ef1fa0d80d99501b026c96c307fdd12b27e6fe8a48df80c4bf5724aac3c9"
+    static let baseline = "6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f"
+    static let fingerprint = "886a289cc036857c73d1b223c6955ca76f0a0d02b23dfb6b33f23c58b9de85b4"
     static let sourceHashes: [String: String] = [
         "spec/integrity/findings.toml": "b4c32341b4c61985c8f2e074985b2b79b2af0b5dd5aaf37d27a5af78789653fd",
         "spec/types/scalars.toml": "22a26d6dce57446717c19a0b47f7e305a86c93ffc78aba673d37241c0016e905",
@@ -96,7 +96,7 @@ enum GeneratedSpec {
         "spec/collation/vectors/compiler.toml": "f0440bc29f75140f9a6a3e5da66438f895890e10aa35745f7d30d93843b90eb2",
         "spec/collation/vectors/sortkey.toml": "a2a8dfe8780341fab00f792d0b7cfc6f37c7934c4237e2a68f66511a5c0344eb",
         "spec/errors/detail_cases.txt": "9d696a9105ada28d4e7c724d5b7fb4cc8391dee20bde859fee10366edf5d8fb3",
-        "spec/errors/position_cases.txt": "1929bad9b33c0db12e6222f3952ce880064b8bf69dbd94cdfb0d00a8af7e30e8",
+        "spec/errors/position_cases.txt": "8e0e65c4e88a853dfcb802d7f4091ac5f532be2c349ef22881088e43573dfbe8",
         "spec/fileformat/fixtures/array_composite_table.jed": "261ba72787f5fbbaf46dd374cb94c8f395612db4cf7acc42ad1cc5c12a5a0e98",
         "spec/fileformat/fixtures/array_pk_table.jed": "c1c0fe0c357e0cdca67283371d583fd798b835f2a06d5b1db9409541508a2fcd",
         "spec/fileformat/fixtures/array_table.jed": "dde220f287ef431de0f7c82fea43880de2c2758bfe7c1bfc2059f69586419ced",
@@ -1072,8 +1072,8 @@ enum GeneratedSpec {
         "spec/conformance/suites/types/array_multidim.test": "e06065c83b9dbaa5f0d3cf8ba8baf546b274b477997022cf467648da39958723",
         "spec/conformance/suites/types/array_slice.test": "ad52160ed78eafa782eba7913f745e952ae6bc5eb1834c07c085e025bef8fc04",
         "spec/conformance/suites/types/array_typmod.test": "e9be206f6fdc05b7436b9c1211e56b49472c33496c70fd135d343724ea3b3647",
-        "spec/conformance/suites/types/array_unify.test": "0b1120e966cc57bb514d55110d6528711a8f3ebd87db81e7f9702a29eb477cf6",
-        "spec/conformance/suites/types/array_unify_cost_jed.test": "1e2d4aaeb054e6135515122b033adfefabf4297b26557f1c75b9ac5d3914342c",
+        "spec/conformance/suites/types/array_unify.test": "b79e955d6e2c310d51c198bc48af5c54e0eb9d32e4a91f485fd7133506ab65f5",
+        "spec/conformance/suites/types/array_unify_cost_jed.test": "221df75664cfedf67a82a022765bd0de825c7b1386935ad6b09d73f9816bc612",
         "spec/conformance/suites/types/boolean.test": "0d7cf370b34989b1cf27b45752c4fed8aa4d246078b71a64d3c0e3fffff26165",
         "spec/conformance/suites/types/boolean_container_text.test": "f49dc3c8a883af64380538a82e5dedac75a839ad1a86536dbdaf5a1a3c9b041d",
         "spec/conformance/suites/types/bpchar.test": "3b10dda8a1c36e761c13bc649e09c71bc3ceb2e669b55e1102b75cc587d56b04",

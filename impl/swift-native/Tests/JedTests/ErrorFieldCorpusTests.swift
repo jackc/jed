@@ -185,5 +185,5 @@ final class ErrorFieldCorpusTests: XCTestCase {
         }
     }
     func testAllSharedDetailCases() throws { try check("detail_cases", count: 185, position: false) }
-    func testAllSharedPositionHintCases() throws { try check("position_cases", count: 422, position: true) }
+    func testAllSharedPositionHintCases() throws { try check("position_cases", count: 424, position: true) }
 }

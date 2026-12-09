@@ -14,7 +14,7 @@ require "fileutils"
 
 module SwiftSpecGenerator
   ROOT = File.expand_path("../../..", __dir__)
-  BASELINE = "c7d5df45b37f4fb14339ef8118e4d889cc2513f1"
+  BASELINE = "6788ec9b6d4e5ed97de2874c7a6ebe90b36acf2f"
   INPUTS = %w[
     spec/integrity/findings.toml
     spec/types/scalars.toml

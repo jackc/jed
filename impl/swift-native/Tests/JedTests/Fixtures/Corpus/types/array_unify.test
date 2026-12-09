@@ -5,10 +5,13 @@
 # array or element staying NULL and the dimensions and bounds kept. Both are of PostgreSQL's category
 # A, so element types that do not unify are 42846 "<FORM> could not convert type X[] to Y[]" at the
 # input that cannot be converted (coerce_to_common_type); an array beside a non-array stays 42804.
-# The nested ARRAY[ARRAY[…], …] constructor is in array_multidim.test.
+# The flat ARRAY[…] constructor's elements unify by the same rule, COALESCE's (array.md §1): an integer
+# beside a decimal is decimal (each integer converted scale-0), an f32 beside an f64 is f64, bpchar
+# and text as the first; float never meets an integer or a decimal (float.md §6, ledgered). The nested
+# ARRAY[ARRAY[…], …] constructor is in array_multidim.test.
 # Oracle-checked against PostgreSQL 18.
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.order_by, query.where_eq, query.union, query.intersect, query.except, query.values, query.cte, query.cte_recursive, expr.case, expr.coalesce, expr.greatest_least, types.i32, types.i64, types.decimal, types.f32, types.f64, types.text, types.bpchar, types.array, types.array_multidim, cast.explicit
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.order_by, query.where_eq, query.union, query.intersect, query.except, query.values, query.cte, query.cte_recursive, expr.case, expr.coalesce, expr.greatest_least, types.i32, types.i64, types.decimal, types.f32, types.f64, types.text, types.bpchar, types.array, types.array_multidim, types.enum, types.range, types.composite, func.array_quantified, expr.array_subscript, ddl.create_table_as, cast.explicit
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a i32[], b i64[], d decimal[], f f32[], g f64[], s text[], c bpchar[])
@@ -322,3 +325,205 @@ SELECT COALESCE(ARRAY[1::i32], 5)
 
 statement error 42804
 SELECT ARRAY[1::i32] UNION SELECT 5
+
+# ---- the flat ARRAY[…] constructor ------------------------------------------------------------------
+
+# types: decimal[]
+query T nosort
+SELECT ARRAY[1, 1.5]
+----
+{1,1.5}
+
+# types: decimal[]
+query T nosort
+SELECT ARRAY[3.5, 4]
+----
+{3.5,4}
+
+# types: decimal[]
+query T nosort
+SELECT ARRAY[1::i32, 1.5]
+----
+{1,1.5}
+
+# types: decimal[]
+query T nosort
+SELECT ARRAY[1::i16, 2::i64, 3.25]
+----
+{1,2,3.25}
+
+# An integer converts scale-0; a decimal keeps its own scale.
+# types: decimal[]
+query T nosort
+SELECT ARRAY[-1, 1.50, 2::i64]
+----
+{-1,1.50,2}
+
+# types: decimal
+query D nosort
+SELECT (ARRAY[1::i32, 1.5])[1]
+----
+1
+
+# types: decimal[]
+query T nosort
+SELECT ARRAY[NULL, 1, NULL, 1.5]
+----
+{NULL,1,NULL,1.5}
+
+# types: decimal[]
+query T nosort
+SELECT ARRAY[1, NULL::decimal]
+----
+{1,NULL}
+
+# types: i64[]
+query T nosort
+SELECT ARRAY[1::i16, 2::i64]
+----
+{1,2}
+
+# types: f64[]
+query T nosort
+SELECT ARRAY[1.1::f32, 2::f64]
+----
+{1.100000023841858,2}
+
+# types: f64[]
+query T nosort
+SELECT ARRAY[2.5::f64, NULL, 1.1::f32]
+----
+{2.5,NULL,1.100000023841858}
+
+# types: bpchar[]
+query T nosort
+SELECT ARRAY['a'::bpchar(3), 'b'::text]
+----
+{"a  ",b}
+
+# types: text[]
+query T nosort
+SELECT ARRAY['a'::text, 'b  '::bpchar(3)]
+----
+{a,b}
+
+statement ok
+CREATE TABLE e (id i32 PRIMARY KEY, a i32, d decimal(5,2), f f32, g f64, xs decimal[])
+
+statement ok
+INSERT INTO e VALUES (1, 1, 1.50, 1.1, 2.5, '{1,1.5}'), (2, NULL, 3.25, NULL, 0.1, '{1.0,1.50}'), (3, 7, NULL, 3.4028235e38, NULL, '{2}')
+
+# types: i32, decimal[]
+query IT nosort
+SELECT id, ARRAY[a, d] FROM e ORDER BY id
+----
+1
+{1,1.50}
+2
+{NULL,3.25}
+3
+{7,NULL}
+
+# types: i32, decimal[]
+query IT nosort
+SELECT id, ARRAY[d, a + 1, 0.5] FROM e ORDER BY id
+----
+1
+{1.50,2,0.5}
+2
+{3.25,NULL,0.5}
+3
+{NULL,8,0.5}
+
+# The f32 values widen exactly, as COALESCE's do.
+# types: i32, f64[], f64
+query ITR nosort
+SELECT id, ARRAY[f, g], COALESCE(f, g) FROM e ORDER BY id
+----
+1
+{1.100000023841858,2.5}
+1.100000023841858
+2
+{NULL,0.1}
+0.1
+3
+{3.4028234663852886e+38,NULL}
+3.4028234663852886e+38
+
+# types: i32
+query I nosort
+SELECT id FROM e WHERE xs = ARRAY[1, 1.5] ORDER BY id
+----
+1
+2
+
+# types: i32
+query I nosort
+SELECT id FROM e WHERE d = ANY(ARRAY[1, 1.5]) ORDER BY id
+----
+1
+
+# types: i32
+query I nosort
+SELECT id FROM e WHERE a = ANY(ARRAY[7, 1.5]) ORDER BY id
+----
+3
+
+statement ok
+INSERT INTO e (id, xs) VALUES (4, ARRAY[2, 2.5])
+
+# types: decimal[]
+query T nosort
+SELECT xs FROM e WHERE id = 4
+----
+{2,2.5}
+
+# ARRAY[…] keeps a typmod only when every element has it (array.md §13): an integer beside a
+# decimal(5,2) has none, two decimal(5,2) elements keep it.
+statement ok
+CREATE TABLE ex AS SELECT ARRAY[a, d] AS ad, ARRAY[d, d] AS dd FROM e
+
+statement ok
+INSERT INTO ex (ad) VALUES ('{1000.125}')
+
+statement error 22003
+INSERT INTO ex (dd) VALUES ('{1000}')
+
+# types: decimal[]
+query T nosort
+SELECT ad FROM ex WHERE ad = '{1000.125}'
+----
+{1000.125}
+
+statement error 42804
+SELECT ARRAY[1, 'a'::text]
+
+statement error 42804
+SELECT ARRAY[1, 1.5, 'a'::text]
+
+# float never meets an integer or a decimal (float.md §6): ledgered, PostgreSQL widens to float8.
+statement error 42804
+SELECT ARRAY[1.5::f64, 2]
+
+statement error 42804
+SELECT ARRAY[1.5::decimal, 2.5::f64]
+
+statement error 42804
+SELECT ARRAY[a, g] FROM e
+
+statement error 42804
+SELECT ARRAY['[1,2)'::int4range, '[1,2)'::int8range]
+
+statement ok
+CREATE TYPE mood AS ENUM ('ok')
+
+statement ok
+CREATE TYPE tone AS ENUM ('ok')
+
+statement error 42804
+SELECT ARRAY['ok'::mood, 'ok'::tone]
+
+# Two anonymous records unify field-wise by integer width only (composite.md §13): ledgered,
+# PostgreSQL's dynamic record accepts any mix.
+statement error 42804
+SELECT ARRAY[ROW(1), ROW('a'::text)]

@@ -28,7 +28,13 @@ extension ExpressionResolver {
             // hint reaches them; the all-NULL text fallback is not a bind hint.
             if let sourceType = children[index].type, sourceType.type != common {
                 let source = children[index]
-                children[index] = ResolvedExpression(type: descriptor, node: .convert(source, descriptor), position: source.position)
+                // A flat element unifies as a COALESCE arm does (array.md §1):
+                // an f32 beside f64, and bpchar/text, take an ordinary charged cast.
+                if !nested, case .scalar = common, case .scalar = sourceType.type {
+                    children[index] = try promote(source, to: descriptor, floatCast: true)
+                } else {
+                    children[index] = ResolvedExpression(type: descriptor, node: .convert(source, descriptor), position: source.position)
+                }
             }
         }
         // ARRAY[...] has the typmod every element has (array.md §13).

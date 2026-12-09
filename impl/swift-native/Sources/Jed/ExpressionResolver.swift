@@ -1039,7 +1039,7 @@ internal final class ExpressionResolver {
         }
         return descriptor
     }
-    private func promote(_ expression: ResolvedExpression, to target: TypeDescriptor, floatCast: Bool) throws -> ResolvedExpression {
+    func promote(_ expression: ResolvedExpression, to target: TypeDescriptor, floatCast: Bool) throws -> ResolvedExpression {
         if expression.type == nil { var output = expression; output.type = target; return output }
         if expression.type?.type == target.type { return expression }
         if TypeRules.fields(expression.type!.type) != nil && TypeRules.fields(target.type) != nil { return expression }

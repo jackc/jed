@@ -4,7 +4,7 @@
 # number. So COALESCE, CASE, the nested ARRAY[…] constructor and a set operation over an i32[] and a
 # decimal[] cost what they cost over two decimal[]s, and an i32[] beside an i64[] (whose values do not
 # change) what it did before. Cross-core-checked, not oracle-checked (cost is jed's own).
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.union, expr.case, expr.coalesce, types.i32, types.i64, types.decimal, types.array, types.array_multidim, cast.explicit, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_no_from, query.union, expr.case, expr.coalesce, types.i32, types.i64, types.decimal, types.f32, types.f64, types.array, types.array_multidim, cast.explicit, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a i32[], b i64[], d decimal[])
@@ -105,3 +105,69 @@ NULL
 {1.5,2,3}
 {{0.5,1},{NULL,2}}
 {{1,NULL},{3,4}}
+
+# ---- the flat ARRAY[…] constructor (array.md §1) ----------------------------------------------------
+
+# Its elements convert as COALESCE's arguments do: an integer element of a decimal[] for nothing (the
+# conversion is inside the constructor node, like COALESCE's), an f32 element of an f64[] through the
+# ordinary f32 → f64 cast, one operator_eval each time it is evaluated (cost.md "Mixed-width floats"),
+# so three rows charge three more than over two f64s, as COALESCE does. A constructor of constants
+# folds (planner.md §3.7).
+
+statement ok
+CREATE TABLE s (id i32 PRIMARY KEY, a i32, d decimal, f f32, g f64)
+
+statement ok
+INSERT INTO s VALUES (1, 1, 1, 1.5, 2.5), (2, 2, 2, NULL, 0.5), (3, NULL, NULL, 3, NULL)
+
+# cost: 266
+query T rowsort
+SELECT ARRAY[d, d] FROM s
+----
+{1,1}
+{2,2}
+{NULL,NULL}
+
+# cost: 266
+query T rowsort
+SELECT ARRAY[a, d] FROM s
+----
+{1,1}
+{2,2}
+{NULL,NULL}
+
+# cost: 250
+query T rowsort
+SELECT ARRAY[g, g] FROM s
+----
+{0.5,0.5}
+{2.5,2.5}
+{NULL,NULL}
+
+# cost: 253
+query T rowsort
+SELECT ARRAY[f, g] FROM s
+----
+{1.5,2.5}
+{3,NULL}
+{NULL,0.5}
+
+# cost: 13
+query R rowsort
+SELECT COALESCE(f, g) FROM s
+----
+0.5
+1.5
+3
+
+# cost: 1
+query T nosort
+SELECT ARRAY[1, 1.5]
+----
+{1,1.5}
+
+# cost: 1
+query T nosort
+SELECT ARRAY[1::f32, 2::f64]
+----
+{1,2}
