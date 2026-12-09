@@ -768,11 +768,15 @@ weakens the first and third.
      3a's registry is the preloaded tier.
 5. **Untrusted SQL (CLAUDE.md §13).**
    - `CREATE FUNCTION` and its kin are DDL and need `allow_ddl` (session.md).
-   - A definition naming a kernel outside the reserved component additionally needs a new envelope
-     capability, off by default, optionally narrowed to an allow-list of kernel names, because it
-     lets SQL decide where host code is called. One naming one of jed's own kernels needs
-     `allow_ddl` alone: those keep jed's guarantees (pure, metered, identical across cores). The
-     gate reads the kernel's component, not a language.
+   - A definition naming a kernel outside the reserved component additionally needs the envelope
+     capability **`allow_host_kernels`** (session.md bucket A), which defaults to `allow_ddl`'s
+     value as `allow_temp_ddl` does, and is `42501` when off. One naming one of jed's own kernels
+     needs `allow_ddl` alone: those keep jed's guarantees (pure, metered, identical across cores).
+     The gate reads the kernel's component, not a language.
+   - Only a kernel the host registers **by name** (`RegisterKernel`) is visible to SQL. A
+     preloaded definition registered with an inline callback, as `RegisterFunction` does today,
+     has no kernel name SQL can use, so registering a named kernel is the host's opt-in, kernel by
+     kernel, and the envelope needs no allow-list.
    - Calling a function needs `EXECUTE`, as it does today.
    - The contract check makes every binding type-safe, and a definition cannot make the planner
      trust a fact the kernel's registrant did not declare.
@@ -819,7 +823,8 @@ weakens the first and third.
   Installable, versioned extension scripts (`CREATE EXTENSION`, `ALTER EXTENSION UPDATE`) are not
   built; they can be added later without changing this, since an installed definition would be a
   file definition with a version tag.
-- (b) The envelope capability's name and whether it carries a kernel allow-list.
+- (b) *Settled 2026-12-09:* one boolean, `allow_host_kernels`, defaulting to `allow_ddl`'s value;
+  no allow-list, since only a kernel registered by name is visible to SQL (item 5).
 - (c) How jed's own facts are spelled in SQL. `traps = false` is close to PostgreSQL's `LEAKPROOF`:
   a function that raises for some inputs is not leakproof, and PostgreSQL marks `int8pl` and
   `int8abs` not leakproof. `preserves_equality` needs a jed clause.
