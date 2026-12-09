@@ -75,30 +75,36 @@ module JedNative
         labels = [source[:alias] || source[:name]]
         labels.concat(%w[old new]) if mutation
         ordinals = []
-        visit = lambda do |node, nested = false|
-          case node
-          when Array then node.each { |child| visit.call(child, nested) }
-          when Hash
-            if node[:kind] == :column && (node[:table] ? labels.include?(node[:table]) : !nested)
-              ordinal = stored[:columns].index { |column| column[:name] == node[:name] }
-              if ordinal && stored[:columns][ordinal][:virtual]
-                # A virtual column reads as its expression over the stored
-                # columns (generated-columns.md §5.1).
-                visit.call(stored[:columns][ordinal][:generated], false)
-              elsif ordinal
-                ordinals << ordinal
-              elsif !node[:table] && labels.include?(node[:name])
+        # An explicit stack: the order is immaterial (the ordinals are sorted),
+        # and a cursor walks its statement on a fiber's small stack.
+        visit = lambda do |root, root_nested = false|
+          stack = [[root, root_nested]]
+          until stack.empty?
+            node, nested = stack.pop
+            case node
+            when Array then node.each { |child| stack.push([child, nested]) }
+            when Hash
+              if node[:kind] == :column && (node[:table] ? labels.include?(node[:table]) : !nested)
+                ordinal = stored[:columns].index { |column| column[:name] == node[:name] }
+                if ordinal && stored[:columns][ordinal][:virtual]
+                  # A virtual column reads as its expression over the stored
+                  # columns (generated-columns.md §5.1).
+                  stack.push([stored[:columns][ordinal][:generated], false])
+                elsif ordinal
+                  ordinals << ordinal
+                elsif !node[:table] && labels.include?(node[:name])
+                  ordinals.concat(stored[:columns].each_index.to_a)
+                end
+              elsif node[:kind] == :star && (node[:table] ? labels.include?(node[:table]) : !nested)
                 ordinals.concat(stored[:columns].each_index.to_a)
+              elsif node[:kind] == :call && node[:name] == 'count' && node[:args]&.first&.dig(:kind) == :star
+                stack.push([node[:filter], nested])
+              elsif (survivors = fold_surviving_nodes(node))
+                # Constant folding (planner.md §3.7) prunes arms the touched set never reads.
+                survivors.each { |child| stack.push([child, nested]) }
+              else
+                node.each { |key, child| stack.push([child, nested || key == :query]) }
               end
-            elsif node[:kind] == :star && (node[:table] ? labels.include?(node[:table]) : !nested)
-              ordinals.concat(stored[:columns].each_index.to_a)
-            elsif node[:kind] == :call && node[:name] == 'count' && node[:args]&.first&.dig(:kind) == :star
-              visit.call(node[:filter], nested)
-            elsif (survivors = fold_surviving_nodes(node))
-              # Constant folding (planner.md §3.7) prunes arms the touched set never reads.
-              survivors.each { |child| visit.call(child, nested) }
-            else
-              node.each { |key, child| visit.call(child, nested || key == :query) }
             end
           end
         end

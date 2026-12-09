@@ -92,14 +92,19 @@ module JedNative
       :unknown
     end
 
+    # An explicit stack: a cursor types its statement on a fiber's small stack.
     def fold_ast_closed?(node)
-      case node
-      when Hash
-        return false if FOLD_AST_OPAQUE.include?(node[:kind]) || node.key?(:query)
-        node.each_value.all? { |child| fold_ast_closed?(child) }
-      when Array then node.all? { |child| fold_ast_closed?(child) }
-      else true
+      stack = [node]
+      until stack.empty?
+        current = stack.pop
+        case current
+        when Hash
+          return false if FOLD_AST_OPAQUE.include?(current[:kind]) || current.key?(:query)
+          current.each_value { |child| stack.push(child) if child.is_a?(Hash) || child.is_a?(Array) }
+        when Array then current.each { |child| stack.push(child) if child.is_a?(Hash) || child.is_a?(Array) }
+        end
       end
+      true
     end
 
     # Long legal trees fold on fresh VM stacks, as compile does (DeepStack).
