@@ -112,6 +112,24 @@ internal extension CatalogDDL {
         }
         let tag = CommandTag(command: "DROP " + definition.object.uppercased(), rowsAffected: 0, cost: meter.accrued)
         guard !targets.isEmpty else { return tag }
+        let before = working
+        // An identity column's sequence is internal to the column: PostgreSQL's
+        // findDependentObjects refusal, before any other name's dependency (§11.9).
+        if definition.object == "sequence" {
+            for input in definition.names {
+                for owner in groups.keys.sorted() where groups[owner]!.contains(where: { $0.span == input.span }) {
+                    let image = try working.snapshot(owner).catalog
+                    let name = groups[owner]!.first { $0.span == input.span }!.name
+                    guard let sequence = image.sequences.first(where: { $0.name == name }), let link = sequence.owner,
+                          let table = image.tables.first(where: { $0.name == link.table }), table.columns.indices.contains(link.column),
+                          table.columns[link.column].identity != nil else { continue }
+                    let column = "column \(table.columns[link.column].name) of table \(DependentObjects.quoted(table.name))"
+                    throw JedError("2BP01", "cannot drop sequence \(DependentObjects.quoted(name)) because \(column) requires it")
+                        .hinted("You can drop \(column) instead.")
+                }
+            }
+        }
+        do {
         var frame = working
         // The name-only catalog dependency contract is scoped: main never reads
         // temp, a private view can read either, and an attachment is isolated.
@@ -214,5 +232,35 @@ internal extension CatalogDDL {
         }
         working = frame
         return tag
+        } catch var error as JedError where error.code == "2BP01" && error.detail == nil && error.hint?.hasPrefix("You can drop") != true {
+            error.detail = dependentsDetail(definition, groups: groups, domains: before)
+            throw error
+        }
+    }
+
+    /// The 2BP01 Detail of a refused DROP (error-fields.md §9.11), from the
+    /// catalogs as they were before the statement.
+    private static func dependentsDetail(_ definition: SQLDrop, groups: [SQLText: [SQLName]], domains: QueryDomains) -> String? {
+        for owner in groups.keys.sorted() {
+            guard let image = try? domains.snapshot(owner).catalog else { continue }
+            var images = [image]
+            if owner != DomainNames.temporary, let temporary = try? domains.snapshot(DomainNames.temporary).catalog { images.append(temporary) }
+            let names = groups[owner]!.map(\.name)
+            let detail: String?
+            switch definition.object {
+            case "table": detail = DependentObjects.tables(names, images: images)
+            case "view", "materialized view": detail = DependentObjects.views(names, images: images)
+            case "type", "domain":
+                let dropping = Set(names.filter { name in image.domains.contains { $0.name == name } })
+                detail = names.lazy.compactMap { DependentObjects.type($0, dropping: dropping, images: images) }.first
+            case "sequence":
+                detail = names.lazy.compactMap { name in
+                    image.sequences.first { $0.name == name }.flatMap { DependentObjects.sequence($0, withOwner: true, images: images) }
+                }.first
+            default: detail = nil
+            }
+            if let detail { return detail }
+        }
+        return nil
     }
 }

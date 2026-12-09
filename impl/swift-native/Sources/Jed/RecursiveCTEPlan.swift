@@ -248,7 +248,10 @@ internal struct RecursiveCTEPlan {
         guard term.columns.count == anchor.columns.count + carried else { throw JedError("42601", "each UNION query must have the same number of columns") }
         for index in anchor.columns.indices {
             let a = anchor.projections[index], b = term.projections[index]
-            let common = try TypeRules.common(a.type?.type, b.type?.type)
+            // No common type: a set operation's right operand's column (§10.2).
+            let common: SQLType?
+            do { common = try TypeRules.common(a.type?.type, b.type?.type) }
+            catch let error as JedError { throw error.at(b.location) }
             guard common == a.type?.type else { throw JedError("42804", "recursive term widens its anchor column type").hinted(ErrorHints.recursiveType).at(a.location) }
             if let type = a.type, type.decimal != nil || type.textLimit != nil || type.temporal != nil {
                 guard type.decimal == b.type?.decimal, type.textLimit == b.type?.textLimit, type.temporal == b.type?.temporal else {

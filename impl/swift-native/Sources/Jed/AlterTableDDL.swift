@@ -5,6 +5,13 @@ extension CatalogDDL {
                            settings: SessionSettings, context: ExpressionContext) throws {
         try SystemRelationPlan.rejectTarget(definition.name.name)
         let name = try CatalogDomain.name(definition.name, settings: settings)
+        /// The catalogs a 2BP01 Detail walks: this one, then the temporary
+        /// one whose private views may read it (error-fields.md §9.11).
+        func dependentImages(_ image: CatalogImage) -> [CatalogImage] {
+            guard settings.targetDomain != DomainNames.temporary,
+                  let temporary = settings.domains?.snapshots[DomainNames.temporary]?.catalog else { return [image] }
+            return [image, temporary]
+        }
         if snapshot.catalog.isMaterializedTable(name) {
             // §6: only the renames apply to a materialized view.
             let actions = try definition.actions.map { action -> SQLAlterViewAction in
@@ -209,7 +216,9 @@ extension CatalogDDL {
                 }
                 let owned = try ownedSequence(ordinal), sequenceName = image.sequences[owned].name
                 guard !(image.views + externalViews).contains(where: { $0.dependencies.contains { $0.kind == 2 && $0.name == sequenceName } }) else {
-                    throw JedError("2BP01", "cannot drop identity because other objects depend on its sequence")
+                    var error = JedError("2BP01", "cannot drop identity because other objects depend on its sequence")
+                    error.detail = DependentObjects.sequence(image.sequences[owned], withOwner: false, images: dependentImages(image))
+                    throw error
                 }
                 image.sequences.remove(at: owned)
                 table.columns[ordinal].identity = nil; table.columns[ordinal].defaultValue = nil
@@ -226,10 +235,11 @@ extension CatalogDDL {
                         dependents.append(other.name)
                     }
                 }
-                if let dependent = dependents.first, !cascade {
+                // Every dependent is listed (error-fields.md §9.11), and a
+                // primary-key column with dependents is 2BP01 before jed's 0A000.
+                if !cascade, let detail = DependentObjects.column(table, ordinal: target, images: dependentImages(image)) {
                     throw JedError("2BP01", "cannot drop column \(name) of table \(table.name) because other objects depend on it")
-                        .detailed("column \(dependent) of table \(table.name) depends on column \(name) of table \(table.name)")
-                        .hinted(DependencyDiagnostics.cascade)
+                        .detailed(detail).hinted(DependencyDiagnostics.cascade)
                 }
                 for dropped in dependents + [name] {
                 let ordinal = table.columns.firstIndex(where: { $0.name == dropped })!
@@ -255,12 +265,11 @@ extension CatalogDDL {
                 table.checks.removeAll { $0.name == name }; table.foreignKeys.removeAll { $0.name == name }; table.exclusions.removeAll { $0.name == name }
                 addedConstraints.remove(name)
                 image.tables[position] = table
+                if !cascade { try refuseKeyDependents(image, table: table, index: name, message: "foreign key depends on the constraint") }
                 for child in image.tables.indices {
                     var kept: [CatalogForeignKey] = []
                     for foreign in image.tables[child].foreignKeys {
-                        if foreign.referencedTable == table.name && !uniqueCover(foreign.referencedColumns, table: table) {
-                            guard cascade else { throw JedError("2BP01", "foreign key depends on the constraint").hinted(DependencyDiagnostics.cascade) }
-                        } else { kept.append(foreign) }
+                        if !(foreign.referencedTable == table.name && !uniqueCover(foreign.referencedColumns, table: table)) { kept.append(foreign) }
                     }
                     image.tables[child].foreignKeys = kept
                 }
@@ -279,11 +288,13 @@ extension CatalogDDL {
                 guard !table.primaryKey.isEmpty else { throw JedError("42704", "table has no primary key") }
                 table.primaryKey = []
                 image.tables[position] = table
+                if !cascade {
+                    try refuseKeyDependents(image, table: table, index: SQLText(validatedUTF8: Array("\(table.name)_pkey".utf8)), message: "foreign key depends on the primary key")
+                }
                 for child in image.tables.indices {
                     var kept: [CatalogForeignKey] = []
                     for foreign in image.tables[child].foreignKeys {
                         if foreign.referencedTable == table.name && !uniqueCover(foreign.referencedColumns, table: table) {
-                            guard cascade else { throw JedError("2BP01", "foreign key depends on the primary key").hinted(DependencyDiagnostics.cascade) }
                             if child == position { addedConstraints.remove(foreign.name) }
                         } else { kept.append(foreign) }
                     }
@@ -404,5 +415,18 @@ extension CatalogDDL {
         try context.sequences?.apply(to: &snapshot)
         try revalidateViews(dependingOn: name, old: before, new: snapshot, settings: settings, context: context, replacement: false)
         try context.meter.syncPending(snapshot.pendingBytes)
+    }
+
+    /// A dropped primary key or unique constraint that foreign keys rely on:
+    /// 2BP01 listing them against the key's index (error-fields.md §9.11).
+    private static func refuseKeyDependents(_ image: CatalogImage, table: CatalogTable, index: SQLText, message: String) throws {
+        var foreignKeys: [(name: SQLText, table: SQLText)] = []
+        for child in image.tables {
+            for foreign in child.foreignKeys where foreign.referencedTable == table.name && !uniqueCover(foreign.referencedColumns, table: table) {
+                foreignKeys.append((foreign.name, child.name))
+            }
+        }
+        guard !foreignKeys.isEmpty else { return }
+        throw JedError("2BP01", message).detailed(DependentObjects.key(index, foreignKeys: foreignKeys) ?? "").hinted(DependencyDiagnostics.cascade)
     }
 }

@@ -199,9 +199,7 @@ internal struct JSONDocument {
             let first = text.utf8[parser.position]
             if (first == 91 && expectedRoot != "array") || (first == 123 && expectedRoot != "object") { throw rootError }
         }
-        let root = try parser.value(depth: 0)
-        parser.whitespace()
-        guard parser.position == text.utf8.count else { throw parser.invalid() }
+        let root = try parser.document()
         if let expectedRoot, let rootError, root.kind != expectedRoot { throw rootError }
         self.text = text; self.root = root
     }
@@ -235,88 +233,153 @@ internal struct JSONDocument {
     }
 }
 
+/// PostgreSQL's pg_parse_json (error-fields.md §9.9.3): a recursive descent
+/// over one token of lookahead. The next token is lexed when the current one
+/// is consumed, so a lexing error is reported where that token is reached.
 private struct JSONTextParser {
     let bytes: [UInt8]
     let decodeStrings: Bool
     let uniqueKeys: Bool
     let validateNumbers: Bool
     var position = 0
+    enum Kind: Equatable { case punctuation(UInt8), string, number, null, boolean(Bool), end }
+    var kind: Kind = .end
+    var start = 0
+    var decoded: SQLText?
 
+    init(bytes: [UInt8], decodeStrings: Bool, uniqueKeys: Bool, validateNumbers: Bool) {
+        self.bytes = bytes; self.decodeStrings = decodeStrings; self.uniqueKeys = uniqueKeys; self.validateNumbers = validateNumbers
+    }
     func invalid(_ detail: String? = nil) -> JedError {
         var error = JedError("22P02", "invalid input syntax for type json")
         error.detail = detail
         return error
     }
+    func invalidToken(_ end: Int) -> JedError {
+        invalid("Token \"\(String(decoding: bytes[start..<end], as: UTF8.self))\" is invalid.")
+    }
+    /// An `Expected …` error naming the current token, or the end of input.
+    func expected(_ what: String) -> JedError {
+        if kind == .end { return invalid("The input string ended unexpectedly.") }
+        return invalid("Expected \(what), but found \"\(String(decoding: bytes[start..<position], as: UTF8.self))\".")
+    }
     mutating func whitespace() {
         while position < bytes.count && [9, 10, 13, 32].contains(bytes[position]) { position += 1 }
     }
-    mutating func take(_ byte: UInt8) -> Bool {
-        if position < bytes.count && bytes[position] == byte { position += 1; return true }
-        return false
+    static func wordByte(_ byte: UInt8) -> Bool {
+        (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) || byte == 95 || byte >= 128
     }
-    mutating func value(depth: Int) throws -> JSONSourceNode {
-        whitespace()
-        let start = position
-        guard position < bytes.count else { throw invalid("The input string ended unexpectedly.") }
+    /// Lexes the next token into kind/start/position.
+    mutating func lex() throws {
+        whitespace(); start = position; decoded = nil
+        guard position < bytes.count else { kind = .end; return }
         let first = bytes[position]
-        if first == 91 || first == 123 { try SQLJSON.checkDepth(depth + 1) }
-        if take(91) {
-            var elements: [JSONSourceNode] = []; whitespace()
-            if !take(93) {
-                repeat { elements.append(try value(depth: depth + 1)); whitespace() } while take(44)
-                guard take(93) else { throw invalid() }
-            }
-            return .array(elements, start..<position)
-        }
-        if take(123) {
-            var members: [JSONSourceMember] = []; var keys = Set<SQLText>(); whitespace()
-            if !take(125) {
-                repeat {
-                    whitespace(); guard position < bytes.count && bytes[position] == 34 else { throw invalid() }
-                    let key = try string(); whitespace(); guard take(58) else { throw invalid() }
-                    let member = try value(depth: depth + 1)
-                    if uniqueKeys, let key, !keys.insert(key).inserted { throw JedError("22030", "duplicate JSON object key value") }
-                    members.append(JSONSourceMember(key: key, value: member)); whitespace()
-                } while take(44)
-                guard take(125) else { throw invalid() }
-            }
-            return .object(members, start..<position)
-        }
-        if first == 34 { let decoded = try string(); return .string(decoded, start..<position) }
-        if first == 45 || (48...57).contains(first) {
-            _ = take(45)
-            if !take(48) {
-                guard position < bytes.count && (49...57).contains(bytes[position]) else { throw invalid() }
+        switch first {
+        case 123, 125, 91, 93, 44, 58: position += 1; kind = .punctuation(first)
+        case 34: decoded = try string(); kind = .string
+        case 45, 48...57:
+            // A missing digit sequence marks the token invalid without ending it.
+            var valid = true
+            if bytes[position] == 45 { position += 1 }
+            if position < bytes.count && bytes[position] == 48 { position += 1 }
+            else if position < bytes.count && (49...57).contains(bytes[position]) {
                 while position < bytes.count && (48...57).contains(bytes[position]) { position += 1 }
-            }
-            if take(46) {
+            } else { valid = false }
+            if position < bytes.count && bytes[position] == 46 {
+                position += 1
                 let fraction = position
                 while position < bytes.count && (48...57).contains(bytes[position]) { position += 1 }
-                guard position > fraction else { throw invalid() }
+                if position == fraction { valid = false }
             }
-            if take(101) || take(69) {
-                if !take(43) { _ = take(45) }
+            if position < bytes.count && (bytes[position] == 101 || bytes[position] == 69) {
+                position += 1
+                if position < bytes.count && (bytes[position] == 43 || bytes[position] == 45) { position += 1 }
                 let exponent = position
                 while position < bytes.count && (48...57).contains(bytes[position]) { position += 1 }
-                guard position > exponent else { throw invalid() }
+                if position == exponent { valid = false }
             }
-            if validateNumbers { _ = try SQLDecimal.parse(String(decoding: bytes[start..<position], as: UTF8.self)) }
-            return .number(start..<position)
-        }
-        for word in ["null", "true", "false"] {
-            let token = Array(word.utf8)
-            if bytes[position...].starts(with: token) {
-                position += token.count
-                return word == "null" ? .null(start..<position) : .boolean(word == "true", start..<position)
+            while position < bytes.count && Self.wordByte(bytes[position]) { position += 1; valid = false }
+            guard valid else { throw invalidToken(position) }
+            kind = .number
+        default:
+            while position < bytes.count && Self.wordByte(bytes[position]) { position += 1 }
+            guard position > start else { throw invalidToken(start + 1) }
+            switch Array(bytes[start..<position]) {
+            case Array("true".utf8): kind = .boolean(true)
+            case Array("false".utf8): kind = .boolean(false)
+            case Array("null".utf8): kind = .null
+            default: throw invalidToken(position)
             }
         }
-        throw invalid()
+    }
+    mutating func document() throws -> JSONSourceNode {
+        try lex()
+        let root = try value(depth: 0)
+        guard kind == .end else { throw expected("end of input") }
+        return root
+    }
+    mutating func value(depth: Int) throws -> JSONSourceNode {
+        let opening = start
+        switch kind {
+        case .punctuation(91):
+            try SQLJSON.checkDepth(depth + 1)
+            try lex()
+            var elements: [JSONSourceNode] = []
+            if kind != .punctuation(93) {
+                while true {
+                    elements.append(try value(depth: depth + 1))
+                    guard kind == .punctuation(44) else { break }
+                    try lex()
+                }
+            }
+            guard kind == .punctuation(93) else { throw expected("\",\" or \"]\"") }
+            let end = position; try lex()
+            return .array(elements, opening..<end)
+        case .punctuation(123):
+            try SQLJSON.checkDepth(depth + 1)
+            try lex()
+            var members: [JSONSourceMember] = [], keys = Set<SQLText>()
+            if kind != .punctuation(125) {
+                guard kind == .string else { throw expected("string or \"}\"") }
+                while true {
+                    guard kind == .string else { throw expected("string") }
+                    let key = decoded
+                    try lex()
+                    guard kind == .punctuation(58) else { throw expected("\":\"") }
+                    try lex()
+                    let member = try value(depth: depth + 1)
+                    if uniqueKeys, let key, !keys.insert(key).inserted { throw JedError("22030", "duplicate JSON object key value") }
+                    members.append(JSONSourceMember(key: key, value: member))
+                    guard kind == .punctuation(44) else { break }
+                    try lex()
+                }
+            }
+            guard kind == .punctuation(125) else { throw expected("\",\" or \"}\"") }
+            let end = position; try lex()
+            return .object(members, opening..<end)
+        case .string:
+            let text = decoded, span = start..<position
+            try lex()
+            return .string(text, span)
+        case .number:
+            let span = start..<position
+            try lex()
+            if validateNumbers { _ = try SQLDecimal.parse(String(decoding: bytes[span], as: UTF8.self)) }
+            return .number(span)
+        case .null:
+            let span = start..<position; try lex(); return .null(span)
+        case .boolean(let value):
+            let span = start..<position; try lex(); return .boolean(value, span)
+        default:
+            throw expected("JSON value")
+        }
     }
 
     mutating func hex4() throws -> UInt32 {
-        guard bytes.count - position >= 4 else { throw invalid("\"\\u\" must be followed by four hexadecimal digits.") }
         var value: UInt32 = 0
         for _ in 0..<4 {
+            // Running out inside the escape leaves the token incomplete.
+            guard position < bytes.count else { throw invalidToken(bytes.count) }
             let byte = bytes[position]; position += 1
             let digit: UInt32
             switch byte {
@@ -331,7 +394,7 @@ private struct JSONTextParser {
     }
 
     mutating func string() throws -> SQLText? {
-        guard take(34) else { throw invalid() }
+        position += 1
         var output: [UInt8] = []
         var high: UInt32?
         func surrogate(_ detail: String) -> JedError { invalid(detail) }
@@ -341,13 +404,16 @@ private struct JSONTextParser {
                 if high != nil { throw surrogate("Unicode low surrogate must follow a high surrogate.") }
                 return decodeStrings ? SQLText(validatedUTF8: output) : nil
             }
-            guard byte >= 32 else { throw invalid("Character with value \(byte) must be escaped.") }
+            guard byte >= 32 else {
+                let hex = String(byte, radix: 16)
+                throw invalid("Character with value 0x\(hex.count == 1 ? "0" + hex : hex) must be escaped.")
+            }
             if byte != 92 {
                 if high != nil { throw surrogate("Unicode low surrogate must follow a high surrogate.") }
                 if decodeStrings { output.append(byte) }
                 continue
             }
-            guard position < bytes.count else { throw invalid() }
+            guard position < bytes.count else { throw invalidToken(bytes.count) }
             let escaped = bytes[position]; position += 1
             if escaped == 117 {
                 var scalar = try hex4()
@@ -378,10 +444,14 @@ private struct JSONTextParser {
             case 110: decoded = 10
             case 114: decoded = 13
             case 116: decoded = 9
-            default: throw invalid("Escape sequence \"\\\(String(Unicode.Scalar(escaped)))\" is invalid.")
+            default:
+                // The whole character, however many bytes encode it.
+                var end = position
+                while end < bytes.count && bytes[end] & 0xC0 == 0x80 { end += 1 }
+                throw invalid("Escape sequence \"\\\(String(decoding: bytes[(position - 1)..<end], as: UTF8.self))\" is invalid.")
             }
             if decodeStrings { output.append(decoded) }
         }
-        throw invalid("The input string ended unexpectedly.")
+        throw invalidToken(bytes.count)
     }
 }

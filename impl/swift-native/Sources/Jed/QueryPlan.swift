@@ -362,12 +362,15 @@ internal struct SelectPlan {
                 for column in selected {
                     // An unavailable host type fails where a column of it is read (host-types.md §9).
                     try HostTypeReference.requireAvailable(column.type.type)
-                    if let expansion = try resolver.starExpansion(column, position: item.span.position) {
+                    // A `*`-expanded column's collation is located at the `*`, or
+                    // the qualifier of `t.*` (error-fields.md §10.2).
+                    if var expansion = try resolver.starExpansion(column, position: item.span.position) {
+                        if let collation = expansion.collation { expansion.collation = collation.located(item.span.position) }
                         projections.append(expansion)
                     } else {
                     resolver.referencedColumns.insert(column.index)
                     projections.append(ResolvedExpression(type: column.unresolved ? nil : column.type, node: .column(column.index), position: item.span.position,
-                        collation: ExpressionCollation.collatable(column.type.type) ? .implicit(column.type.collation ?? SQLText(validatedUTF8: [67])) : nil))
+                        collation: ExpressionCollation.collatable(column.type.type) ? .implicit(column.type.collation ?? SQLText(validatedUTF8: [67]), at: item.span.position) : nil))
                     }
                     columns.append(ResultColumn(name: column.name, type: column.unresolved ? nil : column.type))
                     projectionSyntax.append(nil)

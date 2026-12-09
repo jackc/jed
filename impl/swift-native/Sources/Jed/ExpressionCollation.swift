@@ -1,19 +1,41 @@
 /// Query provenance is separate from the persisted descriptor's concrete name.
 /// An indeterminate expression differs from a synthetic column which has lost
 /// its collation: the latter yields when an ordinary expression combines it.
+///
+/// Each derivation carries a location (error-fields.md §10.2): a column
+/// reference's, a COLLATE keyword's, or the input's it came from; a conflict's
+/// is the input that brought the second collation (0 = none). Equality
+/// ignores locations.
 internal enum CollationDerivation: Equatable {
     case none
-    case implicit(SQLText)
-    case explicit(SQLText)
-    case indeterminate(SQLText, SQLText)
+    case implicit(SQLText, at: Int = 0)
+    case explicit(SQLText, at: Int = 0)
+    case indeterminate(SQLText, SQLText, at: Int = 0)
     case conflicted
 
+    static func == (left: Self, right: Self) -> Bool {
+        switch (left, right) {
+        case (.none, .none), (.conflicted, .conflicted): true
+        case (.implicit(let a, _), .implicit(let b, _)), (.explicit(let a, _), .explicit(let b, _)): a == b
+        case (.indeterminate(let a, let b, _), .indeterminate(let c, let d, _)): a == c && b == d
+        default: false
+        }
+    }
+    /// A leaf derivation without a location takes the expression's.
+    func located(_ location: Int) -> Self {
+        switch self {
+        case .implicit(let name, 0): .implicit(name, at: location)
+        case .explicit(let name, 0): .explicit(name, at: location)
+        default: self
+        }
+    }
+
     var name: SQLText? {
-        switch self { case .implicit(let name), .explicit(let name): name; default: nil }
+        switch self { case .implicit(let name, _), .explicit(let name, _): name; default: nil }
     }
     var asColumn: CollationDerivation {
         switch self {
-        case .implicit(let name), .explicit(let name): .implicit(name)
+        case .implicit(let name, let at), .explicit(let name, let at): .implicit(name, at: at)
         case .indeterminate, .conflicted: .conflicted
         case .none: .none
         }
@@ -21,14 +43,15 @@ internal enum CollationDerivation: Equatable {
     static func combine(_ left: Self, _ right: Self) throws -> Self {
         switch (left, right) {
         case (.conflicted, let other), (let other, .conflicted): return other
-        case (.explicit(let a), .explicit(let b)):
-            guard a == b else { throw JedError("42P21", "collation mismatch between explicit collations \"\(a)\" and \"\(b)\"") }
+        case (.explicit(let a, _), .explicit(let b, let at)):
+            // Positioned at the second COLLATE keyword.
+            guard a == b else { throw JedError("42P21", "collation mismatch between explicit collations \"\(a)\" and \"\(b)\"").at(at) }
             return left
         case (.explicit, _): return left
         case (_, .explicit): return right
         case (.indeterminate, _): return left
         case (_, .indeterminate): return right
-        case (.implicit(let a), .implicit(let b)): return a == b ? left : .indeterminate(a, b)
+        case (.implicit(let a, _), .implicit(let b, let at)): return a == b ? left : .indeterminate(a, b, at: at)
         case (.implicit, .none): return left
         case (.none, .implicit): return right
         case (.none, .none): return .none
@@ -44,8 +67,8 @@ internal enum CollationDerivation: Equatable {
     /// A sort/group expression diagnoses an implicit conflict at planning time;
     /// reading a conflicted synthetic column still diagnoses missing collation.
     func orderingName() throws -> SQLText? {
-        if case .indeterminate(let a, let b) = self {
-            throw JedError("42P21", "collation mismatch between implicit collations \"\(a)\" and \"\(b)\"").hinted(ErrorHints.implicitCollation)
+        if case .indeterminate(let a, let b, let at) = self {
+            throw JedError("42P21", "collation mismatch between implicit collations \"\(a)\" and \"\(b)\"").hinted(ErrorHints.implicitCollation).at(at)
         }
         return try comparisonName()
     }
@@ -116,11 +139,11 @@ extension ExpressionResolver {
         if let name { _ = try unicode.resolve(name) }
         return name
     }
-    func collateExpression(_ source: SQLExpression, name: SQLText) throws -> ResolvedExpression {
+    func collateExpression(_ source: SQLExpression, name: SQLText, at position: Int = 0) throws -> ResolvedExpression {
         var value = try resolve(source)
         guard value.type == nil || ExpressionCollation.collatable(value.type?.type) else { throw JedError("42804", "collations are not supported by this type") }
         _ = try unicode.resolve(name)
-        value.collation = .explicit(name); value.type?.collation = name
+        value.collation = .explicit(name, at: position); value.type?.collation = name
         return value
     }
 }

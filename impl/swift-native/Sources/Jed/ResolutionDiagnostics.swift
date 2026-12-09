@@ -1,3 +1,4 @@
+import Synchronization
 /// Shared diagnostic metadata is selected at the innermost resolution site.
 /// It never evaluates an expression or contributes SQL work.
 internal enum ErrorHints {
@@ -41,9 +42,16 @@ extension SQLExpression {
             case .binary(_, let left, _), .isDistinct(let left, _, _), .member(let left, _, _),
                  .memberQuery(let left, _, _), .between(let left, _, _, _), .pattern(_, let left, _, _, _),
                  .quantified(_, let left, _, _), .quantifiedQuery(_, let left, _, _): current = left
-            case .cast(let child, _):
-                if current.position != current.span.position || child.unknownLiteral { current = child }
-                else { return 0 }
+            case .cast(let child, let type):
+                // A `::` cast and a cast of a string or NULL literal are located
+                // at the operand; any other CAST(x AS t) at x when it is a no-op
+                // and at CAST otherwise, unlocated before it resolves (§10.2).
+                if current.position != current.span.position || child.unknownLiteral { current = child; continue }
+                switch type.castVerdict?.value.load(ordering: .relaxed) {
+                case CastVerdict.noop: current = child
+                case CastVerdict.converts: return current.position
+                default: return 0
+                }
             default: return current.position
             }
         }

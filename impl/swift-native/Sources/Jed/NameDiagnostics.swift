@@ -35,15 +35,17 @@ internal enum NameDiagnostics {
             return $0.offset < $1.offset
         }
         for (_, column) in ordered {
-            guard let label = column.qualifier, !hidden || !column.hintSkipHidden else { continue }
+            guard let label = column.qualifier, !hidden || !column.hintSkipHidden || column.hintJoinInner != nil else { continue }
             if grouped[label] == nil { labels.append(label) }
             grouped[label, default: []].append(column)
         }
-        return labels.map { label in
+        return labels.flatMap { label -> [NameHintRelation] in
             let fields = grouped[label]!, first = fields[0]
-            return NameHintRelation(label: label, columns: fields.map(\.name), catalog: first.hintSubrelation ? nil : first.catalogName,
+            // An aliased join is skipped; its inner relations stand in its place.
+            if let inner = first.hintJoinInner { return inner }
+            return [NameHintRelation(label: label, columns: fields.map(\.name), catalog: first.hintSubrelation ? nil : first.catalogName,
                 visible: !hidden, lateralOK: hidden && !first.lateralDenied,
-                qualifiedOnly: hidden && first.hintQualifiedOnly)
+                qualifiedOnly: hidden && first.hintQualifiedOnly)]
         }
     }
 

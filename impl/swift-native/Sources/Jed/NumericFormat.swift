@@ -359,7 +359,13 @@ internal enum NumericFormat {
         if d.roman { throw JedError("22P02", "invalid Roman numeral") }
         guard digits.contains(where: FormatTemplate.digit) else { throw JedError("22P02", "invalid input syntax for type numeric") }
         var value = try SQLDecimal.parse((negative ? "-" : "") + String(decoding: digits, as: UTF8.self))
-        if !value.isZero && value.precision - value.scale > d.before + d.multiplier { throw JedError("22003", "numeric field overflow") }
+        if !value.isZero && value.precision - value.scale > d.before + d.multiplier {
+            // numeric_in's typmod (formatting.md §7): its apply_typmod Detail (error-fields.md §9.10).
+            let fraction = scale, precision = d.before + d.multiplier + fraction, exponent = precision - fraction
+            var error = JedError("22003", "numeric field overflow")
+            error.detail = "A field with precision \(precision), scale \(fraction) must round to an absolute value less than \(exponent == 0 ? "1" : "10^\(exponent)")."
+            throw error
+        }
         if d.multiplier > 0 {
             let factor = try DecimalFunctions.call(name: "power", args: [SQLDecimal(10), SQLDecimal(-Int64(d.multiplier))], meter: meter)
             value = try value.multiplying(factor)

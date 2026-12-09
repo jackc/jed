@@ -190,7 +190,8 @@ extension SQLParser {
         }
         if keyword == "cast" {
             advance(); try expectSymbol("("); let value = try expression(); try expect("as")
-            let type = try typeSyntax(); try expectSymbol(")")
+            var type = try typeSyntax(); try expectSymbol(")")
+            type.castVerdict = CastVerdict()
             return expressionNode(.cast(value, type), from: start)
         }
         if keyword == "extract" && symbol("(", 1) {

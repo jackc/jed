@@ -25,7 +25,11 @@ internal enum CatalogDDL {
             var work = snapshot
             if settings.targetDomain == DomainNames.temporary, let main = settings.domains?.snapshots[DomainNames.main] { try work.borrow(main) }
             switch statement {
-            case .createType(let definition): try createType(definition, snapshot: &work, settings: settings)
+            case .createType(let definition):
+                // PostgreSQL's DefineCompositeType passes no parse state: its
+                // errors carry no position (error-fields.md §10.2).
+                do { try createType(definition, snapshot: &work, settings: settings) }
+                catch let error as JedError { var unplaced = error; unplaced.position = nil; throw unplaced.at(0) }
             case .alterType(let definition): try alterType(definition, snapshot: &work, settings: settings)
             case .createDomain(let definition):
                 try DomainTypeDDL.create(definition, source: source, snapshot: &work, settings: settings, context: context)

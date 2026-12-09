@@ -379,7 +379,7 @@ internal enum ViewDefinition {
         guard ExpressionCollation.collatable(expression.type?.type ?? .scalar(.text)) else { return .none }
         switch try ExpressionCollation.derive(expression) {
         case .none: return .implicit(image.collations.first(where: \.isDefault)?.name ?? SQLText(validatedUTF8: [67]))
-        case .implicit(let name), .explicit(let name): return .implicit(name)
+        case .implicit(let name, _), .explicit(let name, _): return .implicit(name)
         case .indeterminate, .conflicted: return .conflicted
         }
     }

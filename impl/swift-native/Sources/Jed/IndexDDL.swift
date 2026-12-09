@@ -149,13 +149,19 @@ extension CatalogDDL {
         for position in image.tables.indices {
             image.tables[position].indexes.removeAll { targets.contains($0.name) }
         }
+        var failing: [(name: SQLText, table: SQLText, parent: SQLText)] = []
         for child in image.tables {
             for foreign in child.foreignKeys {
                 guard let parent = image.tables.first(where: { $0.name == foreign.referencedTable }) else { continue }
-                guard uniqueCover(foreign.referencedColumns, table: parent) else {
-                    throw JedError("2BP01", "cannot drop index because other objects depend on it: constraint \(foreign.name) on table \(child.name)").hinted(DependencyDiagnostics.cascade)
-                }
+                if !uniqueCover(foreign.referencedColumns, table: parent) { failing.append((foreign.name, child.name, parent.name)) }
             }
+        }
+        if let first = failing.first {
+            // The foreign keys the dropped index backed (error-fields.md §9.11).
+            let index = catalog.tables.first { $0.name == first.parent }?.indexes.first { targets.contains($0.name) }?.name ?? first.parent
+            var error = JedError("2BP01", "cannot drop index because other objects depend on it: constraint \(first.name) on table \(first.table)").hinted(DependencyDiagnostics.cascade)
+            error.detail = DependentObjects.key(index, foreignKeys: failing.filter { $0.parent == first.parent }.map { ($0.name, $0.table) })
+            throw error
         }
         try snapshot.updateCatalog(image, schemaChanged: true)
         for name in targets.sorted() { snapshot.setIndexStore(name, nil); snapshot.setGistTree(name, nil) }

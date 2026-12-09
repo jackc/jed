@@ -71,7 +71,7 @@ internal final class RelationPlan {
                 unresolved: column.unresolved, scalarFunction: column.scalarFunction, hiddenFromStar: column.hiddenFromStar,
                 ambiguousRelation: column.ambiguousRelation, lateralDenied: column.lateralDenied,
                 ungroupedAncestor: column.ungroupedAncestor, catalogName: column.catalogName,
-                hintSubrelation: column.hintSubrelation, hintQualifiedOnly: column.hintQualifiedOnly, hintSkipHidden: column.hintSkipHidden, rowName: column.rowName, rowNotNull: column.rowNotNull, rowNullable: column.rowNullable, virtual: column.virtual)
+                hintSubrelation: column.hintSubrelation, hintQualifiedOnly: column.hintQualifiedOnly, hintSkipHidden: column.hintSkipHidden, hintJoinInner: column.hintJoinInner, rowName: column.rowName, rowNotNull: column.rowNotNull, rowNullable: column.rowNullable, virtual: column.virtual)
         }
         func source(_ input: SQLFrom, preceding: [ExpressionColumn] = [], predicateOffset: Int = 0) throws -> RelationPlan {
             let result: RelationPlan
@@ -107,7 +107,7 @@ internal final class RelationPlan {
                     qualifiedOnly: old.qualifiedOnly, unresolved: old.unresolved,
                     scalarFunction: old.scalarFunction, hiddenFromStar: old.hiddenFromStar,
                     catalogName: old.catalogName, hintSubrelation: old.hintSubrelation,
-                    hintQualifiedOnly: old.hintQualifiedOnly, hintSkipHidden: old.hintSkipHidden, rowName: old.rowName, rowNotNull: old.rowNotNull, rowNullable: old.rowNullable, virtual: old.virtual)
+                    hintQualifiedOnly: old.hintQualifiedOnly, hintSkipHidden: old.hintSkipHidden, hintJoinInner: old.hintJoinInner, rowName: old.rowName, rowNotNull: old.rowNotNull, rowNullable: old.rowNullable, virtual: old.virtual)
             }
             var combined = RelationPlan(body: result.body, columns: columns, functionalDependencies: result.functionalDependencies, baseTable: result.baseTable,
                 lateralColumns: result.lateralColumns, precedingWidth: result.precedingWidth,
@@ -120,7 +120,7 @@ internal final class RelationPlan {
                         index: preceding.count + column.index, collation: column.collation, qualifiedOnly: column.qualifiedOnly,
                         unresolved: column.unresolved, scalarFunction: column.scalarFunction, hiddenFromStar: column.hiddenFromStar,
                         lateralDenied: denied, catalogName: column.catalogName, hintSubrelation: column.hintSubrelation,
-                        hintQualifiedOnly: denied && (joinOrdinal > 0 || column.hintSubrelation), hintSkipHidden: column.hintSkipHidden, rowName: column.rowName, rowNotNull: column.rowNotNull, rowNullable: column.rowNullable, virtual: column.virtual)
+                        hintQualifiedOnly: denied && (joinOrdinal > 0 || column.hintSubrelation), hintSkipHidden: column.hintSkipHidden, hintJoinInner: column.hintJoinInner, rowName: column.rowName, rowNotNull: column.rowNotNull, rowNullable: column.rowNullable, virtual: column.virtual)
                 }
                 combined = try combine(combined, source(join.right, preceding: scope), kind: join.kind, syntax: join.condition,
                     natural: join.natural, using: join.using, precedingWidth: preceding.count, predicateOffset: predicateOffset, unseen: Array(preceding.dropFirst(hintFrameWidth)))
@@ -256,9 +256,12 @@ internal final class RelationPlan {
                 scan: BaseScanPlan(predicate: nil, keys: [], types: []), relation: input)
             // An alias makes a parenthesized join a SELECT * boundary: merged
             // USING columns occur once, and all inner labels become hidden.
+            let inner = aliased ? NameDiagnostics.relations(input.columns).map { relation in
+                var relation = relation; relation.visible = false; relation.lateralOK = false; relation.qualifiedOnly = false; return relation
+            } : nil
             let columns = aliased ? physical.enumerated().map { index, column in
                 ExpressionColumn(name: column.name, qualifier: nil, type: column.type, index: index,
-                    collation: column.collation?.asColumn, unresolved: column.unresolved, hintSkipHidden: true)
+                    collation: column.collation?.asColumn, unresolved: column.unresolved, hintSkipHidden: true, hintJoinInner: inner)
             } : input.columns.map { column in
                 var column = column; column.hintSubrelation = true; return column
             }
@@ -279,7 +282,7 @@ internal final class RelationPlan {
                     index: left.columns.count + column.index, collation: column.collation, qualifiedOnly: column.qualifiedOnly, unresolved: column.unresolved,
                     scalarFunction: column.scalarFunction, hiddenFromStar: column.hiddenFromStar,
                     catalogName: column.catalogName, hintSubrelation: column.hintSubrelation,
-                    hintQualifiedOnly: column.hintQualifiedOnly, hintSkipHidden: column.hintSkipHidden, rowName: column.rowName, rowNotNull: column.rowNotNull, rowNullable: column.rowNullable, virtual: column.virtual))
+                    hintQualifiedOnly: column.hintQualifiedOnly, hintSkipHidden: column.hintSkipHidden, hintJoinInner: column.hintJoinInner, rowName: column.rowName, rowNotNull: column.rowNotNull, rowNullable: column.rowNullable, virtual: column.virtual))
             }
             for index in columns.indices {
                 if index < left.columns.count ? (kind == "right" || kind == "full") : (kind == "left" || kind == "full") {

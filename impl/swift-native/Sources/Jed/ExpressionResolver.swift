@@ -21,6 +21,9 @@ internal struct ExpressionColumn {
     var hintSubrelation = false
     var hintQualifiedOnly = false
     var hintSkipHidden = false
+    /// An aliased parenthesized join's inner relations, which the hint walk
+    /// visits hidden in the join's place (error-fields.md §11.8).
+    var hintJoinInner: [NameHintRelation]? = nil
     /// RETURNING relation order is independent of its old/new storage slots.
     /// Ordinary FROM scopes retain their existing physical-order walk.
     var hintRelationOrder = 0
@@ -123,6 +126,8 @@ internal final class ExpressionResolver {
     /// Query stages may substitute an already-materialized expression value.
     /// Input expressions temporarily disable this hook while they resolve.
     var rewriteResolved: ((ResolvedExpression) throws -> ResolvedExpression)?
+    /// The resolved type of the operand of the CAST being resolved (§10.2).
+    var castOperand: TypeDescriptor??
 
     init(columns: [ExpressionColumn] = [], composites: TypeNamespace = [:], scalar: ScalarCasts.Context = .init()) {
         self.columns = columns; self.composites = composites; self.scalar = scalar
@@ -134,6 +139,7 @@ internal final class ExpressionResolver {
             var expression = try finishCollation(resolveInner(syntax, expected: expected, operands: operands))
             expression = try rewriteResolved?(expression) ?? expression
             expression.location = syntax.expressionLocation
+            if let collation = expression.collation { expression.collation = collation.located(expression.location) }
             return expression
         }
         catch let error as JedError { throw ResolutionDiagnostics.locate(locateName(error, syntax: syntax), syntax: syntax) }
@@ -295,9 +301,15 @@ internal final class ExpressionResolver {
         let boolean = TypeDescriptor(.scalar(.boolean))
         switch syntax.kind {
         case .parenthesized(let value): return try child(0, value, expected: expected)
-        case .collate(let source, let name): return try collateExpression(source, name: name)
+        case .collate(let source, let name): return try collateExpression(source, name: name, at: syntax.position)
         case .cast(let source, let target):
-            return try explicitCast(source, to: TypeRules.resolve(target, composites: composites))
+            let type = try TypeRules.resolve(target, composites: composites)
+            castOperand = nil
+            let cast = try explicitCast(source, to: type)
+            if let verdict = target.castVerdict {
+                verdict.value.store(castVerdict(source, target: type, operand: castOperand), ordering: .relaxed)
+            }
+            return cast
         case .unary(let op, let source):
             let value = try child(0, source, expected: op == "not" ? boolean : expected)
             if op == "not" { try requireBoolean(value); return result(boolean, .unary(op, value)) }
@@ -616,6 +628,7 @@ internal final class ExpressionResolver {
             hint = nil
         }
         let child = try resolve(source, expected: hint)
+        castOperand = .some(child.type)
         if let hosted = try hostCast(child, to: type) { return hosted }
         if child.type?.type == type.type {
             switch type.type {
@@ -730,6 +743,36 @@ internal final class ExpressionResolver {
         throw JedError("42846", "cannot cast type \(from.name) to \(type.type.name)")
     }
 
+    /// Whether a CAST(x AS t) is a no-op — PostgreSQL's coerce_to_target_type
+    /// returning x itself (error-fields.md §10.2): x's type is exactly t's and
+    /// so is its typmod. A numeric literal has PostgreSQL's literal type, a
+    /// bind parameter is never a no-op, and a domain is its own type.
+    private func castVerdict(_ source: SQLExpression, target: TypeDescriptor, operand: TypeDescriptor??) -> UInt8 {
+        var source = source
+        while case .parenthesized(let child) = source.kind { source = child }
+        func verdict(_ noop: Bool) -> UInt8 { noop ? CastVerdict.noop : CastVerdict.converts }
+        // The domain x is typed by syntactically: a column of it, or a cast to it.
+        var operandDomain: SQLText?
+        switch source.kind {
+        case .column, .cast: if case .direct(let name) = operand??.domain { operandDomain = name }
+        default: break
+        }
+        if case .direct(let name) = target.domain { return verdict(operandDomain == name) }
+        let type: TypeDescriptor
+        switch source.kind {
+        case .parameter, .row: return CastVerdict.converts
+        case .number(let text):
+            if text.contains(where: { $0 == "." || $0 == "e" || $0 == "E" }) { type = TypeDescriptor(.scalar(.decimal)) }
+            else if let value = Int64(text) { type = TypeDescriptor(.scalar(Int32(exactly: value) != nil ? .i32 : .i64)) }
+            else { type = TypeDescriptor(.scalar(.decimal)) }
+        default:
+            guard let resolved = operand, let resolved else { return CastVerdict.unresolved }
+            type = resolved
+        }
+        if operandDomain != nil { return CastVerdict.converts }
+        return verdict(type.type == target.type && type.decimal == target.decimal && type.textLimit == target.textLimit
+                       && type.temporal == target.temporal && type.hostTypmod == target.hostTypmod)
+    }
     private func requireBoolean(_ expression: ResolvedExpression) throws {
         if let type = expression.type, type.type != .scalar(.boolean) { throw JedError("42804", "boolean expression required").at(expression.location) }
     }

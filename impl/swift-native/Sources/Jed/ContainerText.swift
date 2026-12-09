@@ -26,14 +26,12 @@ internal enum ContainerText {
             return parsed
         case .array(let element):
             _ = try ValueCodec.arrayElement(element)
-            var parser = ArrayInput(bytes: text.utf8)
-            let (dimensions, lowerBounds, tokens) = try parser.parse()
-            var values: [SQLValue] = []
             let field = elementDescriptor(descriptor, element: element)
-            for token in tokens {
-                values.append(try token.map { try input($0, to: field, explicit: explicit, context: fieldContext, depth: depth + 1) } ?? .null)
+            var parser = ArrayInput(bytes: text.utf8) { token in
+                try token.map { try input($0, to: field, explicit: explicit, context: fieldContext, depth: depth + 1) } ?? .null
             }
-            return .array(try SQLArray(dimensions: dimensions, lowerBounds: lowerBounds, elements: values))
+            let (dimensions, lowerBounds) = try parser.parse()
+            return .array(try SQLArray(dimensions: dimensions, lowerBounds: lowerBounds, elements: parser.values))
         case .composite, .record:
             guard let fields = TypeRules.fields(descriptor.type) else { throw JedError("42804", "expected composite type") }
             let tokens = try recordTokens(text, emptyRecord: fields.isEmpty)
@@ -44,16 +42,14 @@ internal enum ContainerText {
             }
             return .composite(values)
         case .range(let element):
-            let bytes = Temporal.trimmed(text.utf8)
-            if bytes.map(Temporal.asciiLower) == Array("empty".utf8) { return .range(SQLRange(empty: true)) }
-            guard bytes.count >= 3, bytes[0] == 91 || bytes[0] == 40,
-                  bytes.last == 93 || bytes.last == 41 else { throw malformedRange(text) }
-            let tokens = try rangeTokens(Array(bytes[1..<bytes.count - 1]), source: text)
-            let bounds = try tokens.map { token in
+            let parsed = try rangeParse(text)
+            guard let parsed else { return .range(SQLRange(empty: true)) }
+            // Every structural error precedes the conversions: lower, then upper.
+            let bounds = try [parsed.lower, parsed.upper].map { token in
                 try token.map { try input($0, to: TypeDescriptor(element), explicit: false, context: fieldContext, depth: depth + 1) }
             }
             return .range(try RangeFunctions.canonicalize(SQLRange(lower: bounds[0], upper: bounds[1],
-                                                                   lowerInclusive: bytes[0] == 91, upperInclusive: bytes.last == 93), element: element))
+                                                                   lowerInclusive: parsed.lowerInclusive, upperInclusive: parsed.upperInclusive), element: element))
         }
     }
 
@@ -178,126 +174,202 @@ internal enum ContainerText {
         return tokens
     }
 
-    private static func malformedRange(_ source: SQLText) -> JedError { JedError("22P02", "malformed range literal: \"\(source)\"") }
-    private static func rangeTokens(_ bytes: [UInt8], source: SQLText) throws -> [SQLText?] {
-        var tokens: [SQLText?] = [], token: [UInt8] = [], position = 0, quote = false, touched = false
-        while position < bytes.count {
-            let byte = bytes[position]; position += 1
-            if byte == 92 {
-                guard position < bytes.count else { throw malformedRange(source) }
-                token.append(bytes[position]); position += 1; touched = true
-            } else if byte == 34 {
-                if quote && position < bytes.count && bytes[position] == 34 { token.append(34); position += 1 }
-                else { quote.toggle() }
-                touched = true
-            } else if !quote && byte == 44 {
-                guard tokens.isEmpty else { throw malformedRange(source) }
-                tokens.append(touched ? SQLText(validatedUTF8: token) : nil); token = []; touched = false
-            } else {
-                guard quote || ![40, 41, 91, 93].contains(byte) else { throw malformedRange(source) }
-                token.append(byte); touched = true
-            }
+    private static func malformedRange(_ source: SQLText, _ detail: String) -> JedError {
+        JedError("22P02", "malformed range literal: \"\(source)\"").detailed(detail)
+    }
+    /// PostgreSQL's range_parse (error-fields.md §9.9.1): nil is `empty`.
+    private static func rangeParse(_ source: SQLText) throws
+        -> (lower: SQLText?, upper: SQLText?, lowerInclusive: Bool, upperInclusive: Bool)? {
+        let bytes = source.utf8
+        var position = 0
+        func spaces() { while position < bytes.count, Temporal.space(bytes[position]) { position += 1 } }
+        spaces()
+        if bytes.count - position >= 5, bytes[position..<position + 5].map(Temporal.asciiLower) == Array("empty".utf8) {
+            position += 5; spaces()
+            guard position == bytes.count else { throw malformedRange(source, "Junk after \"empty\" key word.") }
+            return nil
         }
-        guard !quote && tokens.count == 1 else { throw malformedRange(source) }
-        tokens.append(touched ? SQLText(validatedUTF8: token) : nil)
-        return tokens
+        guard position < bytes.count, bytes[position] == 91 || bytes[position] == 40 else {
+            throw malformedRange(source, "Missing left parenthesis or bracket.")
+        }
+        let lowerInclusive = bytes[position] == 91; position += 1
+        func bound() throws -> SQLText? {
+            if position < bytes.count, [44, 41, 93].contains(bytes[position]) { return nil }
+            var output: [UInt8] = [], quote = false
+            while true {
+                guard position < bytes.count else { throw malformedRange(source, "Unexpected end of input.") }
+                let byte = bytes[position]
+                if !quote && (byte == 44 || byte == 41 || byte == 93) { break }
+                position += 1
+                if byte == 92 {
+                    guard position < bytes.count else { throw malformedRange(source, "Unexpected end of input.") }
+                    output.append(bytes[position]); position += 1
+                } else if byte == 34 {
+                    if !quote { quote = true }
+                    else if position < bytes.count && bytes[position] == 34 { output.append(34); position += 1 }
+                    else { quote = false }
+                } else { output.append(byte) }
+            }
+            return SQLText(validatedUTF8: output)
+        }
+        let lower = try bound()
+        guard position < bytes.count, bytes[position] == 44 else { throw malformedRange(source, "Missing comma after lower bound.") }
+        position += 1
+        let upper = try bound()
+        guard bytes[position] == 93 || bytes[position] == 41 else { throw malformedRange(source, "Too many commas.") }
+        let upperInclusive = bytes[position] == 93; position += 1; spaces()
+        guard position == bytes.count else { throw malformedRange(source, "Junk after right parenthesis or bracket.") }
+        return (lower, upper, lowerInclusive, upperInclusive)
     }
 
+    /// PostgreSQL 18's array_in (error-fields.md §9.9.2): dimensions, then a
+    /// token loop that converts each element as it is read, so an element's
+    /// own error precedes a structural error later in the literal.
     private struct ArrayInput {
         let bytes: [UInt8]
+        let convert: (SQLText?) throws -> SQLValue
         var position = 0
-        var tokens: [SQLText?] = []
+        var values: [SQLValue] = []
+        var declared = false
+        init(bytes: [UInt8], convert: @escaping (SQLText?) throws -> SQLValue) { self.bytes = bytes; self.convert = convert }
         var peek: UInt8? { position < bytes.count ? bytes[position] : nil }
-        func invalid() -> JedError { JedError("22P02", "malformed array literal: \"\(String(decoding: bytes, as: UTF8.self))\"") }
+        func malformed(_ detail: String?) -> JedError {
+            let error = JedError("22P02", "malformed array literal: \"\(String(decoding: bytes, as: UTF8.self))\"")
+            return detail.map { error.detailed($0) } ?? error
+        }
+        func dimensionError() -> JedError {
+            malformed(declared ? "Specified array dimensions do not match array contents."
+                : "Multidimensional arrays must have sub-arrays with matching dimensions.")
+        }
         mutating func spaces() { while let byte = peek, Temporal.space(byte) { position += 1 } }
-        mutating func parse() throws -> ([Int], [Int32], [SQLText?]) {
-            spaces()
+        mutating func parse() throws -> ([Int], [Int32]) {
             var lengths: [Int] = [], lowers: [Int32] = []
-            while peek == 91 {
-                // Whitespace may separate dimensions, never sit inside one.
-                guard lengths.count < 6 else { throw invalid() }; position += 1
-                let first = try bound()
+            while true {
+                spaces()
+                guard peek == 91 else { break }
+                // A seventh dimension is jed's 22P02 with no Detail (§9.7).
+                guard lengths.count < 6 else { throw malformed(nil) }; position += 1
+                guard let first = try bound() else { throw malformed("\"[\" must introduce explicitly-specified array dimensions.") }
                 let lower: Int32, upper: Int32
-                if peek == 58 { position += 1; lower = first; upper = try bound() }
-                else { lower = 1; upper = first }
-                guard peek == 93 else { throw invalid() }; position += 1; spaces()
+                if peek == 58 {
+                    position += 1; lower = first
+                    guard let second = try bound() else { throw malformed("Missing array dimension value.") }
+                    upper = second
+                } else { lower = 1; upper = first }
+                guard peek == 93 else { throw malformed("Missing \"]\" after array dimensions.") }; position += 1
                 guard upper >= lower else { throw JedError("2202E", "upper bound cannot be less than lower bound") }
                 guard upper < Int32.max else { throw JedError("54000", "array upper bound is too large: \(upper)") }
                 let length = Int64(upper) - Int64(lower) + 1
                 guard length <= 134_217_727 else { throw JedError("54000", "array size exceeds the maximum allowed (134217727)") }
                 lengths.append(Int(length)); lowers.append(lower)
             }
-            if !lengths.isEmpty { guard peek == 61 else { throw invalid() }; position += 1; spaces() }
-            let dimensions = try dimension(depth: 0); spaces()
-            guard peek == nil else { throw invalid() }
-            if !lengths.isEmpty { guard lengths == dimensions else { throw invalid() } }
-            else { lowers = Array(repeating: 1, count: dimensions.count) }
-            return (dimensions, lowers, tokens)
+            declared = !lengths.isEmpty
+            if declared {
+                guard peek == 61 else { throw malformed("Missing \"=\" after array dimensions.") }
+                position += 1; spaces()
+                guard peek == 123 else { throw malformed("Array contents must start with \"{\".") }
+            } else {
+                guard peek == 123 else { throw malformed("Array value must start with \"{\" or dimension information.") }
+            }
+            let dimensions = try contents(lengths)
+            spaces()
+            guard peek == nil else { throw malformed("Junk after closing right brace.") }
+            if values.isEmpty { return ([], []) }
+            return (dimensions, declared ? lowers : Array(repeating: 1, count: dimensions.count))
         }
-        mutating func bound() throws -> Int32 {
+        /// An optional sign, then decimal digits; nil when there is no integer.
+        mutating func bound() throws -> Int32? {
+            guard let first = peek, (48...57).contains(first) || first == 43 || first == 45 else { return nil }
             var negative = false
-            if peek == 43 || peek == 45 { negative = peek == 45; position += 1 }
+            if first == 43 || first == 45 { negative = first == 45; position += 1 }
             var value: Int64 = 0, count = 0
             while let byte = peek, (48...57).contains(byte) {
                 value = value * 10 + Int64(byte - 48); position += 1; count += 1
                 guard value <= 2_147_483_648 else { throw JedError("54000", "array bound is out of integer range") }
             }
-            guard count > 0 else { throw invalid() }
+            guard count > 0 else { return nil }
             guard negative || value <= Int32.max else { throw JedError("54000", "array bound is out of integer range") }
             return Int32(negative ? -value : value)
         }
-        mutating func dimension(depth: Int) throws -> [Int] {
-            guard depth < 6, peek == 123 else { throw invalid() }; position += 1; spaces()
-            if peek == 125 { position += 1; return [] }
-            let nested = peek == 123
-            var inner: [Int]?, count = 0
-            while true {
-                if nested {
-                    let shape = try dimension(depth: depth + 1)
-                    if let inner { guard shape == inner else { throw invalid() } }
-                    else { inner = shape }
-                } else {
-                    guard peek != 123 else { throw invalid() }
-                    tokens.append(try element())
-                }
-                count += 1; spaces()
-                if peek == 125 { position += 1; break }
-                guard peek == 44 else { throw invalid() }; position += 1; spaces()
-            }
-            if nested && inner!.isEmpty { return [] }
-            return [count] + (inner ?? [])
-        }
-        mutating func element() throws -> SQLText? {
+        enum Token { case open, close, delimiter, element(SQLText?) }
+        mutating func token() throws -> Token {
             spaces()
-            if peek == 34 {
+            guard let byte = peek else { throw malformed("Unexpected end of input.") }
+            switch byte {
+            case 123: position += 1; return .open
+            case 125: position += 1; return .close
+            case 44: position += 1; return .delimiter
+            case 34:
                 position += 1
-                var output: [UInt8] = [], closed = false
-                while let byte = peek {
+                var output: [UInt8] = []
+                while true {
+                    guard let next = peek else { throw malformed("Unexpected end of input.") }
                     position += 1
-                    if byte == 34 { closed = true; break }
-                    if byte == 92 { guard let escaped = peek else { throw invalid() }; output.append(escaped); position += 1 }
-                    else { output.append(byte) }
+                    if next == 34 { break }
+                    if next == 92 {
+                        guard let escaped = peek else { throw malformed("Unexpected end of input.") }
+                        output.append(escaped); position += 1
+                    } else { output.append(next) }
                 }
-                guard closed else { throw invalid() }; spaces()
-                guard peek == 44 || peek == 125 else { throw invalid() }
-                return SQLText(validatedUTF8: output)
-            }
-            var output: [UInt8] = [], significant = 0, escaped = false
-            while let byte = peek, byte != 44 && byte != 125 {
-                position += 1
-                if byte == 92 {
-                    guard let next = peek else { throw invalid() }
-                    output.append(next); position += 1; significant = output.count; escaped = true
-                } else {
-                    guard byte != 34 && byte != 123 else { throw invalid() }
-                    output.append(byte)
-                    if !Temporal.space(byte) { significant = output.count }
+                spaces()
+                guard let next = peek else { throw malformed("Unexpected end of input.") }
+                guard next == 44 || next == 123 || next == 125 else { throw malformed("Incorrectly quoted array element.") }
+                return .element(SQLText(validatedUTF8: output))
+            default:
+                var output: [UInt8] = [], significant = 0, escaped = false
+                while true {
+                    guard let next = peek else { throw malformed("Unexpected end of input.") }
+                    if next == 44 || next == 125 { break }
+                    position += 1
+                    switch next {
+                    case 123: throw malformed("Unexpected \"{\" character.")
+                    case 34: throw malformed("Incorrectly quoted array element.")
+                    case 92:
+                        guard let escapedByte = peek else { throw malformed("Unexpected end of input.") }
+                        output.append(escapedByte); position += 1; significant = output.count; escaped = true
+                    default:
+                        output.append(next)
+                        if !Temporal.space(next) { significant = output.count }
+                    }
                 }
+                output.removeSubrange(significant..<output.count)
+                if !escaped && output.map(Temporal.asciiLower) == [110, 117, 108, 108] { return .element(nil) }
+                return .element(SQLText(validatedUTF8: output))
             }
-            guard significant > 0 else { throw invalid() }
-            output.removeSubrange(significant..<output.count)
-            if !escaped && output.map(Temporal.asciiLower) == [110, 117, 108, 108] { return nil }
-            return SQLText(validatedUTF8: output)
+        }
+        mutating func contents(_ declaredLengths: [Int]) throws -> [Int] {
+            var level = 0, dimensions = declaredLengths.count, frozen = declared, expectDelimiter = false
+            var lengths: [Int?] = declaredLengths.map { $0 } + Array(repeating: nil, count: 6 - declaredLengths.count)
+            var counts = Array(repeating: 0, count: 6)
+            repeat {
+                switch try token() {
+                case .open:
+                    guard !expectDelimiter else { throw malformed("Unexpected \"{\" character.") }
+                    guard level < 6 else { throw malformed(nil) }
+                    counts[level] = 0; level += 1
+                    if level > dimensions {
+                        guard !frozen else { throw dimensionError() }
+                        dimensions = level
+                    }
+                case .close:
+                    guard counts[level - 1] == 0 || expectDelimiter else { throw malformed("Unexpected \"}\" character.") }
+                    level -= 1
+                    if level > 0 { counts[level - 1] += 1 }
+                    if let length = lengths[level] { guard counts[level] == length else { throw dimensionError() } }
+                    else { lengths[level] = counts[level] }
+                    expectDelimiter = true
+                case .delimiter:
+                    guard expectDelimiter else { throw malformed("Unexpected \",\" character.") }
+                    expectDelimiter = false
+                case .element(let text):
+                    guard !expectDelimiter else { throw malformed("Unexpected array element.") }
+                    values.append(try convert(text))
+                    frozen = true
+                    guard level == dimensions else { throw dimensionError() }
+                    counts[level - 1] += 1; expectDelimiter = true
+                }
+            } while level > 0
+            return lengths[0..<dimensions].map { $0 ?? 0 }
         }
     }
 }

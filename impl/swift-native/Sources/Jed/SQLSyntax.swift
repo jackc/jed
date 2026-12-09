@@ -1,3 +1,4 @@
+import Synchronization
 /// Unresolved, handwritten syntax. Names and literal text retain byte identity;
 /// no catalog lookup, coercion, execution policy, or persistence lives here.
 internal struct SQLSourceSpan: Sendable, Equatable {
@@ -18,6 +19,16 @@ internal struct SQLTypeSyntax: Sendable {
     var arrayDimensions = 0
     var intervalFields: [String] = []
     var span: SQLSourceSpan
+    /// A CAST(x AS t)'s no-op verdict, which decides its location
+    /// (error-fields.md §10.2); shared by every copy of the node.
+    var castVerdict: CastVerdict?
+}
+
+/// The resolver's verdict on a CAST(x AS t): unresolved, a no-op (located at
+/// x), or a conversion (located at CAST). An AST may be shared across sessions.
+internal final class CastVerdict: Sendable {
+    static let unresolved: UInt8 = 0, noop: UInt8 = 1, converts: UInt8 = 2
+    let value = Atomic<UInt8>(0)
 }
 
 internal struct SQLExpression: Sendable {

@@ -32,6 +32,10 @@ final class ErrorFieldCorpusTests: XCTestCase {
             let i = result.count - 1
             switch key {
             case "setup": result[i].setup.append(value)
+            case "detail+":
+                // A multi-line Detail (error-fields.md §9.11): a newline, then the text.
+                guard let detail = result[i].fields["detail"] else { throw SQLCorpusError("detail+ without detail: \(raw)") }
+                result[i].fields["detail"] = detail + "\n" + value
             case "attach" where position: result[i].attach.append(value)
             case "grant" where !position: result[i].grants.append(value)
             case "revoke" where !position: result[i].revokes.append(value)
@@ -180,6 +184,6 @@ final class ErrorFieldCorpusTests: XCTestCase {
             } catch { XCTFail("object diagnostic/\(item.name): \(error)") }
         }
     }
-    func testAllSharedDetailCases() throws { try check("detail_cases", count: 61, position: false) }
-    func testAllSharedPositionHintCases() throws { try check("position_cases", count: 346, position: true) }
+    func testAllSharedDetailCases() throws { try check("detail_cases", count: 185, position: false) }
+    func testAllSharedPositionHintCases() throws { try check("position_cases", count: 422, position: true) }
 }
