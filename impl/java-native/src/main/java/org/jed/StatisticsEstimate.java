@@ -66,7 +66,15 @@ final class StatisticsEstimate {
             if (fact != null && fact.statistics.distinctCount() != null) { Long result = compare(fact, op, value); if (result != null) return scale(n, result, population); }
         }
         if (expression instanceof SqlParser.In in && in.query() == null) {
-            Fact fact = fact(in.subject()); if (fact != null && fact.statistics.distinctCount() != null) { Long result = in(fact, in.values(), in.negated(), n); if (result != null) return result; }
+            Fact fact = fact(in.subject()); if (fact != null && fact.statistics.distinctCount() != null) {
+                Long result = in(fact, in.values(), in.negated(), n); if (result != null) return result;
+                if (!in.negated()) {
+                    // The list is its OR chain (cost.md §7f): the OR rule over its equalities.
+                    long rows = 0;
+                    for (SqlParser.Expr item : in.values()) rows = Math.min(n, PlanEstimate.add(rows, estimate(new SqlParser.Binary("=", in.subject(), item), n, unique)));
+                    return rows;
+                }
+            }
         }
         if (expression instanceof SqlParser.Quantified quantified && quantified.query() == null && PlanEstimate.arrayOperand(quantified.array()) && (quantified.operator().equals("=") && !quantified.quantifier().equals("all") || quantified.operator().equals("<>") && quantified.quantifier().equals("all"))) {
             Fact fact = fact(quantified.subject());

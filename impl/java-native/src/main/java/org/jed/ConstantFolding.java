@@ -167,6 +167,26 @@ final class ConstantFolding {
     SqlParser.Expr node(SqlParser.Expr expression) {
         if (expression == null) return null;
         SqlParser.Expr rebuilt = children(expression);
+        // An IN list folds as its left-deep OR chain of `x = v` does (cost.md §7f): only when an
+        // element comparison is closed; otherwise the flat node stays.
+        if (rebuilt instanceof SqlParser.In in && in.query() == null && !in.values().isEmpty() && !(in.subject() instanceof SqlParser.RowConstructor)
+            && constant(in.subject()) && in.values().stream().anyMatch(ConstantFolding::constant)) {
+            SqlParser.Expr chain = null;
+            for (SqlParser.Expr value : in.values()) {
+                SqlParser.Expr equal = new SqlParser.Binary("=", in.subject(), value);
+                chain = chain == null ? node(equal) : fold(new SqlParser.Binary("or", chain, node(equal)));
+            }
+            return in.negated() ? fold(new SqlParser.Unary("not", chain)) : chain;
+        }
+        if (admitted(rebuilt) && operandsConstant(rebuilt)) {
+            SqlParser.Expr value = evaluate(rebuilt);
+            if (value != null) return value;
+        }
+        return connective(rebuilt);
+    }
+
+    /** One node whose operands are already folded. */
+    private SqlParser.Expr fold(SqlParser.Expr rebuilt) {
         if (admitted(rebuilt) && operandsConstant(rebuilt)) {
             SqlParser.Expr value = evaluate(rebuilt);
             if (value != null) return value;

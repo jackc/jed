@@ -152,8 +152,9 @@ final class KeySetEstimate {
         }
         if (expression instanceof SqlParser.In in && !in.negated() && column(in.subject(), name)) {
             if (in.query() != null) return resolver.queryEnvironment() != null && resolver.queryEnvironment().hasPlanInit(expression) ? unknownArray() : null;
-            List<List<Term>> branches = new ArrayList<>(); List<SqlParser.Expr> seen = new ArrayList<>();
-            for (SqlParser.Expr value : in.values()) { if (!source(value)) return null; if (!seen.contains(value)) { seen.add(value); branches.add(List.of(new Term("=", value))); } }
+            // The list is its OR chain's disjuncts, a repeated element included (cost.md §7f).
+            List<List<Term>> branches = new ArrayList<>();
+            for (SqlParser.Expr value : in.values()) { if (!source(value)) return null; branches.add(List.of(new Term("=", value))); }
             return new Set(branches, branches.size(), 0);
         }
         if (expression instanceof SqlParser.Quantified q && q.operator().equals("=") && !q.quantifier().equals("all") && column(q.subject(), name)) {

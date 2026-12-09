@@ -28,7 +28,7 @@ final class PlanEstimate {
         if (syntax instanceof SqlParser.Cast cast && cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null") && cast.target().dimensions() > 0) return 0;
         // ROW(...)::type resolves to one row node with per-field casts (composite.md §8): the cast adds no operation.
         long count = syntax instanceof SqlParser.Collate || syntax instanceof SqlParser.Cast rowCast && DefaultExpression.unwrap(rowCast.value()) instanceof SqlParser.RowConstructor ? 0 : syntax instanceof SqlParser.Between ? 3 : 1;
-        if (syntax instanceof SqlParser.In in && in.query() == null) count = Math.max(1, 2L * in.values().size() - 1);
+        if (syntax instanceof SqlParser.In in && in.query() == null) count = Math.max(1, 2L * in.values().size() - 1) + (in.negated() ? 1 : 0);
         if (syntax instanceof SqlParser.Quantified value && value.array() instanceof SqlParser.ArrayConstructor array) count = add(count, array.values().size());
         if (syntax instanceof SqlParser.Quantified value && value.query() == null && value.array() instanceof SqlParser.StoredValue stored && stored.value().type().kind() == SqlType.Kind.ARRAY)
             count = add(count, stored.value().isNull() ? 0 : stored.value().asArray().elements().size());
@@ -43,7 +43,7 @@ final class PlanEstimate {
         if (syntax instanceof SqlParser.Cast cast && cast.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null") && cast.target().dimensions() > 0) return 0;
         // ROW(...)::type resolves to one row node with per-field casts (composite.md §8): the cast adds no operation.
         long count = syntax instanceof SqlParser.Collate || syntax instanceof SqlParser.Cast rowCast && DefaultExpression.unwrap(rowCast.value()) instanceof SqlParser.RowConstructor ? 0 : syntax instanceof SqlParser.Between ? 3 : 1;
-        if (syntax instanceof SqlParser.In in && in.query() == null) count = Math.max(1, 2L * in.values().size() - 1);
+        if (syntax instanceof SqlParser.In in && in.query() == null) count = Math.max(1, 2L * in.values().size() - 1) + (in.negated() ? 1 : 0);
         if (syntax instanceof SqlParser.Quantified q && q.query() == null) {
             Long length = q.array() instanceof SqlParser.ArrayConstructor array ? (long)array.values().size() : null;
             if (length == null && arrayOperand(q.array()) && StatisticsEstimate.literalSyntax(q.array())) {
@@ -64,6 +64,7 @@ final class PlanEstimate {
     private static long orderedRows(SqlParser.Expr syntax, long n, List<String> uniqueColumns) {
         if (syntax == null || n == 0) return n; syntax = DefaultExpression.unwrap(syntax);
         if (syntax instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD) return literal.text().equals("true") ? n : 0;
+        if (syntax instanceof SqlParser.StoredValue stored && (stored.value().isNull() || stored.value().type() == SqlType.BOOLEAN)) return !stored.value().isNull() && stored.value().asBoolean() ? n : 0;
         if (syntax instanceof SqlParser.Unary unary && (unary.op().equals("is null") || unary.op().equals("is not null"))) {
             long nulls = scale(n, EstimatorFacts.NULL_TEST); return unary.op().equals("is null") ? nulls : n - nulls;
         }
